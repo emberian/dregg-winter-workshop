@@ -7,7 +7,7 @@ import {
   base64ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
   asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
-import { associationWitness, readNetworkStatus, readSync } from "./sync";
+import { associationWitness, readNetworkStatus, readSyncPages, scanTree, sealTransfer } from "./sync";
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
@@ -253,13 +253,22 @@ function renderBalances(): void {
 }
 
 async function syncNotes(): Promise<void> {
-  requireVault();
+  const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
   const syncButton = button("refresh-sync");
   setBusy(syncButton, true);
   try {
-    const raw = await api.sync(0);
-    const next = readSync(raw);
+    const next = await readSyncPages(cursor => api.sync(cursor));
     if (!network) throw new Error("Connect to the daemon before scanning notes.");
+    if (descriptor !== activeDescriptor) return;
+    const scope = next.poolScope ?? network.poolScope;
+    if (!scope) throw new Error("The daemon must provide pool_scope.");
+    const depth = next.poolDepth ?? network.poolDepth;
+    const started = performance.now();
+    const found = await scanTree(activeVault, scope, "pool5_l1", depth, next);
+    if (next.spine) found.push(...await scanTree(activeVault, scope, "layerless_spine", depth, next.spine));
+    if (descriptor !== activeDescriptor) return;
+    // Only publish a completed snapshot. A failed placement check must leave
+    // both the old spend witnesses and their original roots intact.
     network = {
       ...network,
       poolRoot: next.poolRoot ?? network.poolRoot,
@@ -271,20 +280,14 @@ async function syncNotes(): Promise<void> {
       cleanAssociationRoot: next.cleanAssociationRoot ?? network.cleanAssociationRoot,
       badGapRoot: next.badGapRoot ?? network.badGapRoot,
     };
-    const { vault: activeVault } = requireVault();
-    const { scope } = requirePool();
-    const started = performance.now();
-    const spineEnvelopes = next.spine?.envelopes ?? [];
-    const found: OwnedNote[] = [
-      ...(await activeVault.scan(scope, next.envelopes)).map((note) => ({ ...note, tree: "pool5_l1" as const })),
-      ...(await activeVault.scan(scope, spineEnvelopes)).map((note) => ({ ...note, tree: "layerless_spine" as const })),
-    ];
-    for (const note of found) notes.set(`${note.tree}:${bytesToHex(note.commitment)}`, note);
+    notes.clear();
+    for (const note of found) notes.set(`${note.tree}:${note.leafIndex}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
     syncState = next;
     const elapsed = performance.now() - started;
-    const envelopeCount = next.envelopes.length + spineEnvelopes.length;
-    setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms · ${notes.size} total this session`);
+    const envelopeCount = next.envelopes.length + (next.spine?.envelopes.length ?? 0)
+      + 2 * (next.placements.length + (next.spine?.placements.length ?? 0));
+    setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
     cipherclerk.emit("sync", { envelopes: envelopeCount, found: found.length, ownedTotal: notes.size });
@@ -568,12 +571,10 @@ async function send(event: SubmitEvent): Promise<void> {
     if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
     const out0 = makeStandardNote(asset.id, amount, recipient.ownerRoot);
     const out1 = makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot);
-    // Outputs land in the tree the settlement route inserts into; memos seal that tree's indices.
-    const nextLeaf = BigInt(settlementMode === "direct_l1" ? network.leafCount : network.spineLeafCount);
-    const memos = [
-      await activeVault.sealMemo(recipient, out0, nextLeaf),
-      await activeVault.sealMemo(activeDescriptor, out1, nextLeaf + 1n),
-    ];
+    const { memos, relayFields } = await sealTransfer(
+      activeVault, scope, [recipient, activeDescriptor], [out0, out1],
+      settlementMode === "direct_l1" ? "pool5_l1" : "layerless_spine",
+    );
     busSalts = [randomBytes(32), randomBytes(32)];
     const activeBusSalts = busSalts;
     const joinSplitStarted = performance.now();
@@ -610,11 +611,11 @@ async function send(event: SubmitEvent): Promise<void> {
     const response = await api.relayJoinSplit({
       joinsplit: spendProofToJson(proof, depth),
       memo_hash: bytesToHex(proof.memoHash),
-      drgdisc2_memos: memos.map(bytesToBase64),
+      ...relayFields,
       association_proofs: poiProofs.map(associationProofToJson),
       poi_mode: poiMode, settlement_mode: settlementMode,
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
-      expected_leaf_index: nextLeaf.toString(),
+      input_tree: tree,
     });
     const verified = objectBoolean(response, "poi_verified") === true;
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");

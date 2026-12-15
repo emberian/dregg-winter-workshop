@@ -2486,6 +2486,31 @@ impl WalletPublicDescriptor {
     }
 }
 
+/// Seal a standard JoinSplit output before an append position exists.
+/// Call once per output. Bind the ordered framed pair with
+/// [`dreggference_wire::pool5_joinsplit::pool5_joinsplit_memo_hash`].
+pub fn seal_dreggfi_joinsplit_memo(
+    recipient: &WalletPublicDescriptor,
+    pool_scope: &[u8; 32],
+    notes: &[DrgPool5Note; 2],
+    tree: u8,
+    slot: u8,
+) -> Result<Vec<u8>, DreggFiRouterError> {
+    use dreggference_wire::pool5_discovery::{frame_v3, v3_plaintext};
+
+    recipient.verify()?;
+    let pt = v3_plaintext(pool_scope, notes, tree, slot)
+        .ok_or_else(|| DreggFiRouterError::Passkey("invalid JoinSplit discovery context".into()))?;
+    if !ct_eq_32(&recipient.owner_root, &notes[slot as usize].owner_root) {
+        return Err(DreggFiRouterError::Passkey("JoinSplit recipient mismatch".into()));
+    }
+    let env = seal_note_discovery(&recipient.ek_1024, &recipient.dir_id, &pt)
+        .and_then(|env| env.encode())
+        .map_err(|e| DreggFiRouterError::Passkey(format!("{e:?}")))?;
+    frame_v3(&env, tree, slot)
+        .ok_or_else(|| DreggFiRouterError::Passkey("invalid JoinSplit discovery frame".into()))
+}
+
 /// Encode `DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8 LE) || app_metadata`
 /// and seal it into a fixed `2,126 B` (`512 B`-bucket-padded) `DRGDISC2` FIPS 203 `ML-KEM-1024`
 /// discovery envelope using fresh OS `/dev/urandom` encapsulation entropy.
@@ -2695,6 +2720,43 @@ impl DreggFiClientWallet {
             nonce[0] = 1;
         }
         Ok((fill_secret, nonce))
+    }
+
+    /// Recover a V3 JoinSplit pair using the authenticated append record
+    /// and a trusted snapshot from the same tree. The caller must verify
+    /// finality and deduplicate by (tree, leaf index) across records.
+    #[allow(clippy::too_many_arguments)]
+    pub fn scan_joinsplit_memos(
+        &self,
+        pool_scope: &[u8; 32],
+        tree: u8,
+        root: &[u8; 32],
+        first_index: u64,
+        commitments: &[[u8; 32]; 2],
+        paths: [&[dreggference_wire::pool_spend::QuadStep]; 2],
+        memo_hash: &[u8; 32],
+        envelopes: [&[u8]; 2],
+    ) -> Result<Vec<DiscoveredInterchainNote>, DreggFiRouterError> {
+        let opened = dreggference_wire::pool5_discovery::open_v3_pair(
+            pool_scope, tree, root, first_index, commitments, paths, memo_hash, envelopes,
+            |raw| self.custody.open_note_discovery(&NoteDiscoveryEnvelope::decode(raw).ok()?).ok(),
+        )
+        .map_err(|e| DreggFiRouterError::Passkey(e.into()))?;
+        let owner = self.owner_root();
+        Ok(opened.into_iter()
+            .filter(|(_, _, note)| ct_eq_32(&note.owner_root, &owner))
+            .map(|(memo_index, leaf_idx, note)| {
+                let commitment = commitments[memo_index];
+                DiscoveredInterchainNote {
+                    memo_index,
+                    note,
+                    leaf_idx,
+                    commitment,
+                    nullifier: pool5_nullifier(self.custody.sk_spend(), &commitment, leaf_idx, pool_scope),
+                    app_metadata: Vec::new(),
+                }
+            })
+            .collect())
     }
 
     /// Linearly scan serialized `DRGDISC2` envelopes against an authenticated [`ChainShieldedPool`],

@@ -5,7 +5,8 @@ A self-contained Vite + strict TypeScript frontend for hardware-passkey custody,
 ## Run
 
 ```sh
-npm install
+rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
+npm ci
 npm run dev
 ```
 
@@ -24,19 +25,15 @@ npm run build
 npm run preview
 ```
 
-`npm run build` runs `tsc --noEmit` before Vite. Deploy `dist/` with a MIME type of `application/wasm` for `.wasm` files and preserve the Content Security Policy in `index.html`.
+`npm run build` builds both Rust vaults and runs `tsc --noEmit` before Vite. Deploy `dist/` with a MIME type of `application/wasm` for `.wasm` files and preserve the Content Security Policy in `index.html`.
 
 Serve every response with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (the Vite dev and preview servers already do). Those two headers make the page cross-origin isolated, which is what lets the wallet prove on several threads; without them it proves on one.
 
 ## Browser vault
 
-The committed `public/dreggfi_vault.wasm` and `public/dreggfi_vault_mt.wasm` are the actual protocol implementation, not a JavaScript substitute. To rebuild both from the adjacent protocol sources (stable Rust, no nightly):
-
-```sh
-rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
-npm run build:wasm
-npm run build
-```
+Both `npm run dev` and `npm run build` compile the vaults into the local
+`public/` directory. To refresh just the Wasm files after editing Rust,
+run `npm run build:wasm`.
 
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
@@ -53,7 +50,25 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - Recipient descriptors are validated in WASM before notes are sealed to them.
 - The relay receives public statements, proofs, and encrypted memos—not bus salts or dummy-input indicators.
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
-- Balances are sums of authenticated, unspent standard notes found by the local DRGDISC2 scanner. Typed intent and channel notes are not counted as ordinary balances.
+- Balances sum locally discovered unspent standard notes in the daemon snapshot. Typed intent and channel notes are not counted as ordinary balances.
+
+### Restoring payments after concurrent transfers
+
+The wallet scans individual deposit and proceeds envelopes alongside
+[JoinSplit pairs](API.md#post-v1relayjoinsplit). A payment binds its
+destination tree and both outputs before proving. The recipient learns
+the leaf positions on sync. An unrelated append can move the payment
+without making the encrypted messages stale. Changes to input membership
+or association roots can still require another proof.
+The devnet wallet checks membership against the supplied tree root and
+relies on the daemon for the snapshot. Spine balances have separate
+settlement semantics from direct Solana deposits.
+
+To exercise discovery with the local single-threaded Wasm vault, run
+`node scripts/discovery-check.mjs --prove` from this directory with
+Foundry's `cast` on PATH. The script seals two pairs at the same initial
+tip, appends them in reverse order and uses the recovered notes in a new
+local proof. It does not submit a transaction.
 
 ## Verification claims
 
