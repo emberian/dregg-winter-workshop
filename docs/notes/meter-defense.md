@@ -114,3 +114,13 @@ sensor provenance, the quality of an inference, continuous availability
 of court material or a right to payment. The worker integration lives in
 the node's test configuration. The normal release node does not start a
 meter or transmit telemetry.
+
+## Two encrypted answers from one worker
+
+On Persvati the two Everyday80 epoch proofs were 231,403 and 231,803
+bytes. The first took 3.87 s to generate and the second 0.89 s in this
+run. Individual verification took 6.67 and 6.89 ms. The two-epoch replay
+after court expiry took 13.35 ms. Each retained a 96-byte ticket and a
+2,420-byte signature. Each defense payload was 24,746 bytes and each
+receipt was 4,028 bytes. These are local process timings for the node
+test above, excluding network and settlement.
