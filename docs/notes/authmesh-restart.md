@@ -4,6 +4,10 @@ An approver's signature answers one question. The deployment decides which
 calls need that approver, and the host records which approvals have already
 been spent. A restart needs all three facts before the first replayed call.
 
+The [private node handoff](personal-log.md) now covers a fixed PQTLSN
+deployment. The ordinary genesis path below remains available for
+non-folded calls.
+
 ## What survives today
 
 The
@@ -47,7 +51,7 @@ the journal's request bytes identical.
    the complete checkpoint for `restore_checkpoint` and use a fresh base
    with the current authority roots. A retained digest cannot replace
    the deployment material.
-3. **Remaining daemon work.** Bind the policy commitment into genesis.
+3. **Generalizing beyond the fixed handoff.** Bind the policy commitment into genesis.
    An optional tagged extension must coexist with the existing optional
    `WIVC0001` suffix. Keep old empty-policy encodings stable. Compare the
    genesis frame tag to a trusted deployment pin covering the chain ID,
@@ -108,14 +112,14 @@ DSIG_THREADS=1 "$out/check"
 
 This exercises a grant with an ordinary signed discharge. The daemon wire
 can carry session and PQ TLS transcripts on chain or slot calls. The
-baseline daemon's folded proof type is `Infallible`, and the turn carries
-no Bonsai receipt. The embedded check below uses an explicit folded-call codec.
-Journal admission and full replay of folded calls in the daemon remain open.
+ordinary genesis uses the original keyring. The [delegated node](personal-log.md)
+uses opcode 21 and a distinct pinned genesis, with full journal replay.
+Neither path here carries a Bonsai receipt.
 
 ## A cold verifier for a folded call
 
 The [Everyday80 regression](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs)
-runs two [child processes](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold/tests/cold.rs).
+runs two embedded checks in [child processes](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold/tests/cold.rs).
 Each receives public deployment material, a checkpoint, a
 [folded call](../../panzk/crates/panzk-zkvm/src/uniform_blind_vc/wire.rs)
 and the test harness's expected digests and verdict. The harness plays the

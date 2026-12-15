@@ -26,6 +26,11 @@
 //! | `18`   | `EXPORT_SHEETPAN_TIP`                     | [`SheetpanTipExport`]        |
 //! | `19`   | `SUBMIT_TRANSITION`: next count, state, public advice, SSP1 | empty |
 //! | `20`   | `EXPORT_TRANSITION`                       | optional [`TransitionTip`] |
+//! | `21`   | `SUBMIT_FOLDED` (delegated deployment only) | [`TurnOutcome`] |
+//!
+//! With `cap-fold`, `delegation::Deployment` opens a fixed-policy private
+//! node. It admits mutations 3 and 21, with the embedded Bushel signature
+//! domain. Ordinary genesis continues to use MLDSA44_AUTH_CONTEXT.
 //!
 //! A registered transition has an independent application tip. The daemon
 //! checks the next public advice against its local state and the cumulative
@@ -107,6 +112,12 @@ use crate::spine_sheetpan::{
     SHEETPAN_CURSOR_BYTES, SheetpanCursor, SpineSheetpanCheckpoint, verify_spine_sheetpan_checkpoint,
 };
 
+#[cfg(feature = "cap-fold")]
+pub mod delegation;
+#[cfg(feature = "cap-fold")]
+type NodeProof = crate::uniform_blind_vc::UniformBlindVcPresentation;
+#[cfg(not(feature = "cap-fold"))]
+type NodeProof = core::convert::Infallible;
 mod journal;
 mod snapshot;
 mod transition;
@@ -153,6 +164,7 @@ pub const OP_SUBMIT_SHEETPAN_CHECKPOINT: u8 = 17;
 pub const OP_EXPORT_SHEETPAN_TIP: u8 = 18;
 pub const OP_SUBMIT_TRANSITION: u8 = 19;
 pub const OP_EXPORT_TRANSITION: u8 = 20;
+pub const OP_SUBMIT_FOLDED: u8 = 21;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
@@ -1033,8 +1045,43 @@ impl CallAuthenticator for Mldsa44Keyring {
     }
 }
 
-/// The host a daemon runs.
+/// The ordinary host returned by SpinedGenesis::build_host.
 pub type SpinedHost = LayerlessSpineHost<Mldsa44Keyring, SharedZkLeanFloors>;
+
+/// A deployment chooses exactly one signature domain, including for
+/// direct calls and oracle registrations. Never retry a failed signature
+/// in the other domain.
+#[derive(Clone)]
+pub enum NodeAuthenticator {
+    Ordinary(Mldsa44Keyring),
+    #[cfg(feature = "cap-fold")]
+    Delegated(Arc<crate::bushel_cap_fold::ZkUniformBlindVcAuthenticator>),
+}
+
+impl CallAuthenticator for NodeAuthenticator {
+    type Folded = NodeProof;
+
+    fn verify_folded(&self, root: PrincipalId, caller: PrincipalId, msg: &Digest50, proof: &NodeProof) -> Option<AuthGrant> {
+        match self {
+            Self::Ordinary(_) => {
+                let _ = (root, caller, msg, proof);
+                None
+            },
+            #[cfg(feature = "cap-fold")]
+            Self::Delegated(auth) => auth.verify_folded(root, caller, msg, proof),
+        }
+    }
+
+    fn verify(&self, principal: PrincipalId, message: &[u8], tag: &[u8]) -> bool {
+        match self {
+            Self::Ordinary(keys) => keys.verify(principal, message, tag),
+            #[cfg(feature = "cap-fold")]
+            Self::Delegated(auth) => auth.verify(principal, message, tag),
+        }
+    }
+}
+
+pub type DaemonHost = LayerlessSpineHost<NodeAuthenticator, SharedZkLeanFloors>;
 
 /// A worker eligible to sign the daemon's first DPWT checkpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1272,6 +1319,11 @@ impl SpinedGenesis {
     /// [`host_bound_message`](crate::bushel_host::host_bound_message) of `chain_id`, so the zero
     /// id, which binds nothing, is refused.
     pub fn build_host(&self) -> Result<SpinedHost, SpinedError> {
+        self.build_at(BinZkProfile::Standard128, |keys| keys)
+    }
+
+    fn build_at<A: CallAuthenticator + Clone>(&self, profile: BinZkProfile, wrap: impl FnOnce(Mldsa44Keyring) -> A)
+        -> Result<LayerlessSpineHost<A, SharedZkLeanFloors>, SpinedError> {
         if self.chain_id == crate::bushel_host::UNBOUND_HOST_ID {
             return Err(SpinedError::Genesis("chain_id is zero: it names no deployment".into()));
         }
@@ -1298,13 +1350,14 @@ impl SpinedGenesis {
             current_measure: 0,
         };
         let mut bushel_host = BushelHost::new(
-            keyring,
+            wrap(keyring),
             SharedZkLeanFloors(Arc::new(floors)),
             meta,
             AnchorView { root_era: 1, now_era: 1 },
         );
         bushel_host.bind_pay_vaults(self.chain_id);
-        let params = self.spine_params();
+        let mut params = self.spine_params();
+        params.zk_profile = profile;
         let asert = AsertParams::new(
             self.asert_target_spacing_ms,
             self.asert_halflife_ms,
@@ -1453,7 +1506,7 @@ struct ProvenSheetpanTip {
 }
 
 struct SpinedState {
-    host: Arc<SpinedHost>,
+    host: Arc<DaemonHost>,
     journal: File,
     path: PathBuf,
     format: JournalFormat,
@@ -1626,7 +1679,7 @@ pub struct SpinedHostGuard<'a> {
 }
 
 impl std::ops::Deref for SpinedHostGuard<'_> {
-    type Target = SpinedHost;
+    type Target = DaemonHost;
 
     fn deref(&self) -> &Self::Target {
         &self.state.host
@@ -1659,6 +1712,8 @@ impl ApplyTestGate {
 /// A spine host and the state file it is a replay of, shared by independent connection workers.
 #[derive(Clone)]
 pub struct Spined {
+    #[cfg(feature = "cap-fold")]
+    advance: Option<Arc<delegation::Advance>>,
     transition: Arc<Mutex<Option<transition::Stream>>>,
     state: Arc<Mutex<SpinedState>>,
     #[cfg(test)]
@@ -1697,7 +1752,7 @@ impl Spined {
         let mut scan = journal::Scan::new(OpenOptions::new().read(true).write(true).open(path)?)?;
         let genesis = scan.next()?.ok_or(SpinedError::Malformed("state file has no genesis"))?;
         let config = SpinedGenesis::from_bytes(genesis)?;
-        let base = config.build_host()?;
+        let base = config.build_at(BinZkProfile::Standard128, NodeAuthenticator::Ordinary)?;
         let begin = || config.transition.clone().map(transition::Stream::begin_restore).transpose();
         let mut transition = begin()?;
         let restore_record = |stream: &mut Option<transition::Stream>, frame: &[u8]| {
@@ -1752,6 +1807,11 @@ impl Spined {
         }
         let replayed_frames = usize::try_from(scan.count - replay_from)
             .map_err(|_| SpinedError::Malformed("journal frame count exceeds usize"))?;
+        Self::resume(path, scan, host, transition, snapshot_every, replayed_frames)
+    }
+
+    fn resume(path: &Path, scan: journal::Scan, host: DaemonHost, transition: Option<transition::Stream>,
+              snapshot_every: u64, replayed_frames: usize) -> Result<Self, SpinedError> {
         let (format, head, frames, valid) = (scan.format, scan.head, scan.count, scan.valid);
         let mut journal = scan.finish();
         journal.set_len(valid)?;
@@ -1769,6 +1829,8 @@ impl Spined {
             sheetpan_tip: None,
         };
         let spined = Self {
+            #[cfg(feature = "cap-fold")]
+            advance: None,
             transition: Arc::new(Mutex::new(transition)),
             state: Arc::new(Mutex::new(state)),
             #[cfg(test)]
@@ -1824,6 +1886,14 @@ impl Spined {
     /// head. Only the Arc pin, version check, durable append and checkpoint are serialized.
     /// Deep copying and reclaiming the old host both occur outside the lock.
     fn handle_mutation(&self, request: &[u8]) -> io::Result<Vec<u8>> {
+        #[cfg(feature = "cap-fold")]
+        if self.advance.is_none() && request.first() == Some(&OP_SUBMIT_FOLDED) {
+            return Ok(err_response("no folded deployment"));
+        }
+        #[cfg(feature = "cap-fold")]
+        if self.advance.is_some() && !delegation::is_turn(request) {
+            return Ok(err_response("fixed delegated deployment accepts only Bushel turns"));
+        }
         if let Err(error) = parse_mutation(request) {
             return Ok(err_response(&error.to_string()));
         }
@@ -1870,7 +1940,16 @@ impl Spined {
                 continue;
             }
             let response = mutation_response(&applied);
-            state.append(request)?;
+            let (_len, _previous) = state.append(request)?;
+            #[cfg(feature = "cap-fold")]
+            if let Some(advance) = &self.advance {
+                // A failed publication may have succeeded remotely. Keep the
+                // synced frame for recovery and never acknowledge or fork it.
+                if let Err(error) = advance(_previous, state.head) {
+                    state.poisoned = true;
+                    return Err(error);
+                }
+            }
             state.mutations_since_snapshot = state.mutations_since_snapshot.saturating_add(1);
             if applied.is_ok() {
                 state.host = Arc::new(staged_host);
@@ -1893,6 +1972,7 @@ impl Spined {
             request.first(),
             Some(
                 &OP_SUBMIT_TURN
+                    | &OP_SUBMIT_FOLDED
                     | &OP_SETTLE_PAYWORD_VOUCHER
                     | &OP_ACCEPT_CO_RECEIPT
                     | &OP_ACCEPT_BATCH_CO_RECEIPT
@@ -1908,6 +1988,10 @@ impl Spined {
             .state
             .lock()
             .map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
+        #[cfg(feature = "cap-fold")]
+        if self.advance.is_some() && state.poisoned {
+            return Err(io::Error::other("reconcile the delegated journal before reading state"));
+        }
         state.handle_query(request)
     }
 
@@ -2092,7 +2176,7 @@ impl Spined {
 
 /// A state-changing request, parsed.
 enum Mutation {
-    Call(Box<SignedCall>),
+    Call(Box<SignedCall<NodeProof>>),
     Voucher {
         bushel_id: BushelId,
         instance_id: InstanceId,
@@ -2135,10 +2219,25 @@ fn malformed_settlement(error: crate::wire::WireError) -> SpinedError {
     SpinedError::Remote(format!("malformed settlement: {error}"))
 }
 
+fn node_call(mut call: SignedCall) -> SignedCall<NodeProof> {
+    let authority = match std::mem::replace(&mut call.authority, CallAuthority::Chain(Vec::new())) {
+        CallAuthority::Chain(chain) => CallAuthority::Chain(chain),
+        CallAuthority::Slot(slot) => CallAuthority::Slot(slot),
+        CallAuthority::Folded(never) => match never {},
+    };
+    call.with_authority(authority)
+}
+
 fn parse_mutation(request: &[u8]) -> Result<Mutation, SpinedError> {
     let mut d = Dec(request);
     let mutation = match d.u8()? {
-        OP_SUBMIT_TURN => Mutation::Call(Box::new(get_signed_call(&mut d)?)),
+        OP_SUBMIT_TURN => Mutation::Call(Box::new(node_call(get_signed_call(&mut d)?))),
+        #[cfg(feature = "cap-fold")]
+        OP_SUBMIT_FOLDED => {
+            let call = crate::uniform_blind_vc::decode_folded_call(d.0).map_err(malformed_settlement)?;
+            d.0 = &[];
+            Mutation::Call(Box::new(call))
+        }
         OP_SETTLE_PAYWORD_VOUCHER => {
             Mutation::Voucher {
                 bushel_id: d.u64()?,
@@ -2189,9 +2288,11 @@ fn parse_mutation(request: &[u8]) -> Result<Mutation, SpinedError> {
     Ok(mutation)
 }
 
-fn apply(host: &mut SpinedHost, request: &[u8]) -> Result<MutationOutcome, SpinedError> {
+fn apply(host: &mut DaemonHost, request: &[u8]) -> Result<MutationOutcome, SpinedError> {
     match parse_mutation(request)? {
         Mutation::Checkpoint { block, batch } => {
+            #[cfg(feature = "cap-fold")]
+            let block = delegation::lift_block(*block);
             // The wire carries the producer's `block.now_ms` only as block metadata. Timestamp
             // validity is checked against this validator's own system clock (`F11-POW-F3`).
             let validator_now_ms = SystemTime::now()
@@ -2237,7 +2338,7 @@ fn apply(host: &mut SpinedHost, request: &[u8]) -> Result<MutationOutcome, Spine
     }
 }
 
-fn state_view(host: &SpinedHost) -> SpineStateView {
+fn state_view(host: &DaemonHost) -> SpineStateView {
     let s = host.state();
     SpineStateView {
         height: s.height,
@@ -2255,7 +2356,7 @@ fn state_view(host: &SpinedHost) -> SpineStateView {
     }
 }
 
-fn query(host: &SpinedHost, request: &[u8]) -> Result<Vec<u8>, SpinedError> {
+fn query(host: &DaemonHost, request: &[u8]) -> Result<Vec<u8>, SpinedError> {
     let mut d = Dec(request);
     let mut out = Vec::new();
     match d.u8()? {
@@ -3267,9 +3368,9 @@ mod tests {
         trailing.push(0);
         assert!(AssembledCoReceipt::from_wire_bytes(&trailing).is_err());
         assert!(client.accept_co_receipt(&single).unwrap().accepted());
-        // Tooth H-2: Replaying the ordinary co-receipt through SpinedHost MUST be rejected!
+        // Tooth H-2: Replaying the ordinary co-receipt through DaemonHost MUST be rejected!
         assert!(client.accept_co_receipt(&single).is_err());
-        // Tooth H-1: Corrupted conservation proof on co-receipt through SpinedHost MUST be rejected!
+        // Tooth H-1: Corrupted conservation proof on co-receipt through DaemonHost MUST be rejected!
         let mut bad_cons = (*single).clone();
         bad_cons.conservation.fee ^= 1;
         assert!(client.accept_co_receipt(&bad_cons).is_err());

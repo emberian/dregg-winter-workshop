@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use dsig_field::keccak::digest50_framed;
 
-use super::{Dec, Digest50, SNAPSHOT_MAGIC, SpinedError, SpinedHost};
+use super::{Dec, Digest50, SNAPSHOT_MAGIC, SpinedError, DaemonHost};
 
 pub(super) struct LoadedSnapshot {
     pub(super) frame_idx: u64,
-    pub(super) host: SpinedHost,
+    pub(super) host: DaemonHost,
 }
 
 pub(super) fn path_for(journal: &Path) -> PathBuf {
@@ -29,7 +29,7 @@ fn temporary_path(snapshot: &Path) -> PathBuf {
 /// Malformation is returned separately from I/O so the caller can fall back to full replay.
 pub(super) fn read(
     journal: &Path,
-    base: &SpinedHost,
+    base: &DaemonHost,
     journal_head_at: impl FnOnce(u64) -> Result<Option<Digest50>, SpinedError>,
 ) -> Result<Option<LoadedSnapshot>, SpinedError> {
     let path = path_for(journal);
@@ -62,7 +62,7 @@ pub(super) fn read(
     // A malformed snapshot is not a reason to panic during daemon startup. The caller discards
     // this error and performs a complete authenticated journal replay instead.
     let host = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        SpinedHost::from_snapshot_bytes(base, state)
+        DaemonHost::from_snapshot_bytes(base, state)
     }))
     .map_err(|_| SpinedError::Malformed("snapshot host decoder panicked"))??;
     Ok(Some(LoadedSnapshot { frame_idx, host }))
@@ -73,7 +73,7 @@ pub(super) fn write(
     journal: &Path,
     frame_idx: u64,
     head: &Digest50,
-    host: &SpinedHost,
+    host: &DaemonHost,
 ) -> Result<(), SpinedError> {
     let state = host.snapshot_bytes()?;
     let mut bytes = SNAPSHOT_MAGIC.to_vec();
