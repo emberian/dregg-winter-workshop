@@ -1539,6 +1539,24 @@ impl ClosedFixedPointRecursiveProver {
                 let previous: usize = child_entries[..i].iter().filter(|c| c.trace.pcs_view.is_some())
                     .map(|c| c.trace.uniform_plan.params.bit_vars).sum();
                 assert_eq!(bad.activation_counts.last(), Some(&(previous + 1)));
+                // The new schedule must catch an inconsistent product
+                // weight before the shared reverse walk or the PCS digest.
+                let bits = child.trace.uniform_plan.params.bit_vars;
+                if child.is_recursive || bits == 20 || pair || self_prog.name() == "fixed_point_with_upgrade_opening" {
+                    let end = last + 1;
+                    let slot = if child.is_recursive {
+                        // Final channel's alpha immediately precedes its cross pad.
+                        masks - 2 * bits - 2
+                    } else {
+                        // Entry sends 56 words followed by product, alpha, cross.
+                        57
+                    };
+                    let mut changed = arena.clone();
+                    changed[end - 5 * (masks - slot)] ^= 1;
+                    let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                    assert_eq!(bad.statement.outcome, SemOutcome::Trap, "child {i} product weight");
+                    assert_eq!(bad.activation_counts.last(), Some(&previous));
+                }
                 // Perturb each role independently.
                 for word in [vp - 1, vp + 13, batch + 11] {
                     let mut changed = arena.clone();

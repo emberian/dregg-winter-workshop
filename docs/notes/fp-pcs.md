@@ -1,7 +1,7 @@
 # Checking recursive openings in the SemVM guest
 
-The main workload is a zkLean proof of an upgrade. A separate
-four-step counter tests whether the verifier can consume its own opening
+The main workloads are a zkLean upgrade and two HOL proofs from
+a pinned prime library. A separate five-step counter tests whether the verifier can consume its own opening
 under one registration. The standard 13-region verifier remains unchanged.
 Both experimental routes use the fixed-point counter's Qrom148 budget.
 
@@ -54,6 +54,94 @@ processes and prints the location of the receipts and their logs.
 scripts/check-recursive-guest --upgrade "$D/upgrade" "$TEST_BINARY"
 ```
 
+## Two independently issued HOL certificates
+
+The [pair guest](../../panzk/crates/panzk-zkvm/src/fp_hol.rs) checks
+the ordered results P(2026), P(2033), where P(n) means there exists a
+prime at least n. Each producer replays the [OpenTheory article](math-hol.md),
+specializes the approved unbounded-primes result, checks its conclusion
+against a separately constructed target and issues a hiding certificate.
+The receiver pins both full sequent hashes and the common theory.
+These are public, unpadded trace classes. The two existential statements
+can share a prime.
+
+Both proofs have width q27. The book uses one compiled parameter schedule
+and two relocated opening programs with distinct Shift(0) origins. Position
+selects a program. Both leaves must be ordinary theorem entries under the
+same theory binding. The first frontier half binds that theory and empty
+ports. The second binds the two goal commitments in order. The cold check
+rejected swapped goals, a duplicate first goal and a changed theory.
+The result is a pair of sequents. Converting that pair to a single HOL
+formula needs an introduction rule.
+
+| Measurement | Result |
+|---|---:|
+| Child certificates | 553,408 + 552,992 B |
+| Guest opening checks / native suffix checks during wrapping | 2 / 0 |
+| Host preflight / prefix and advice / matrices | 7.6 / 42 / 289 ms |
+| Matrix source claims → final groups | 44 → 22 |
+| Guest execution / parent proving | 323 ms / 17.43 s |
+| Tiled words / parent masks | 17,709,723 / 30,777 |
+| Complete q31 parent including 620,472 B opening | 1,887,320 B |
+| Cold decision including setup | 508 ms |
+
+A producer with both derivations can instead run `hol_library` with
+two bounds and one `--guest` path. Both direct routes were decoded
+and checked against the independently constructed targets on seven
+warm passes at Qrom148. Two separate checks took a median 35.683 ms
+and used 1,106,400 B. One ordered HOL bundle took 20.522 ms and
+607,784 B. Its shared derivation used 40 steps, 168 nodes and 153
+memos versus 42, 220 and 152 in total for the separate derivations.
+The bundle proves one selector equality. It needs access to both
+derivations and cannot replace two already sealed proofs in place.
+These warm times exclude registry setup and are not directly comparable
+to a cold parent check.
+
+The parent costs 780,920 B more than the two children. It moves both
+opening checks into one execution. The [Everyday80 diamond](hol-diamond.md)
+instead verifies four certificates on the host, reusing a shared bundle
+and discharging the two projections into a single HOL formula. The two
+experiments use different claims, profiles and disclosure policies.
+
+After building the test executable and emitter below, use a fresh directory.
+Only producers need the article. The harness puts the book and parent in
+a separate directory for the cold check.
+
+```sh
+article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
+"$D/emit-fp-pcs" --hol-pair "$D/pair"
+cargo build --offline --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
+for n in 2026 2033; do
+  target/debug/examples/hol_library --prime-at-least "$n" --guest "$D/pair/$n.zolean" "$article"
+done
+scripts/check-recursive-guest "$D/pair" "$TEST_BINARY" --hol-pair "$D/pair"
+```
+
+## What changed in the bank
+
+Each coefficient weights five consecutive physical words. The new
+`mergeBankWeights` groups the five limb contributions by column pairs,
+then by groups of four after the low bits have been consumed. Upper
+equality-table reads and products are shared only within a group. A
+row rollover preserves these group boundaries when the reserved pad
+is aligned. Otherwise the compiler skips that merge. On q31 and q32,
+the per-slot region went from 66 to 42 cell reads, 40 to 29 field slots
+and 467 to 328 body words before tiling. The bank hash still consumes
+every coefficient in order.
+
+The [query schedule](guest-bank-power.md) now derives the terminal scale
+for each registered leaf from the authenticated λ and fixed run grammar.
+This also checks the last product pair for each product-bearing run.
+Two runs can have identical slot counts but different query counts.
+Dynamic predecessors still owe the absolute query ordinal.
+
+
+The same 906,136-byte upgrade child above also ran through the new
+slot code and registered query schedule. The q31 guest used 13,843,984
+tiled words, including 4,816,896 for slots and pointers. Its complete
+parent grew by 1,512 B to 1,485,824 B and verified cold. These are
+different registrations. Local runtime varies with concurrent work.
+
 ## Which child work moved in the sequential book
 
 * The first step has one q20 leaf opening. Later steps require a predecessor
@@ -77,7 +165,9 @@ scripts/check-recursive-guest --upgrade "$D/upgrade" "$TEST_BINARY"
   the row requires c₀ = s and c₂ = sr + sr², then passes sr to the
   preceding round. This works at r = 0 and r = 1. The first scale read
   is the last c₀. Its zero status must match λ since earlier queries
-  precede ClaimBatch. Its precise exponent remains to be derived.
+  precede ClaimBatch. The exact exponent is checked for the three
+  registered leaf schedules. The predecessor checks only the final
+  channel pair relative to this scale.
 * Each enabled role is tested separately. A changed last c₂ must trap
   in the first reverse row for that child, before hashing its bank.
   Additional tests change the bank digest, opening lane and relocation
@@ -90,7 +180,26 @@ openings requires a joint hiding analysis including the published shape.
 These results measure guest execution for a particular registered chain.
 They do not establish arbitrary-depth induction.
 
-## How far the parent recurred
+## Five steps with factored slot arithmetic
+
+The same 14,785,885-byte registration ran throughout. Each child after
+the first came from a different producer process. At step five the guest
+also rejected a changed entry product weight and a changed predecessor
+channel weight before the respective reverse walks.
+
+| Step | Width | Data words | Output masks | Opening B | Complete B | Prove s |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 28 | 2,268,928 | 16,152 | 453,584 | 1,108,656 | 2.42 |
+| 2 | 31 | 18,611,152 | 28,160 | 624,408 | 1,764,880 | 18.31 |
+| 3 | 32 | 33,483,126 | 29,294 | 697,304 | 1,883,496 | 36.55 |
+| 4 | 32 | 33,169,142 | 29,335 | 692,504 | 1,880,336 | 36.70 |
+| 5 | 32 | 33,169,142 | 29,335 | 694,296 | 1,882,128 | 35.17 |
+
+All five cold checks passed. See the [capacity analysis](guest-capacity.md)
+for which bounds are conditional and [Lean induction](guest-induction.md)
+for the remaining implementation and extraction premises.
+
+## Earlier comparison before factoring the slots
 
 A single 14,714,405-byte verifier registration handled four successive
 producers. Each successor used only the preceding public receipt, the
@@ -125,15 +234,15 @@ region's ordinary lane class.
 
 ## Plan for the next guest
 
-1. **Reduce the bank first.** The step-four profile charges 26,028,032
+1. **Reduce the bank first.** The new step-four profile charges 17,325,056
    words to the two slot regions and their Arena pointers, followed by
-   7,323,648 for the duplex and its pointers. Together they use 79% of
-   the layout. The reverse check itself takes 8,320 words with pointers.
+   7,323,648 for the duplex and its pointers. Together they use 74% of
+   the layout. The reverse check itself takes 7,680 words with pointers.
    Derive the sparse query order and exact λ powers per family. Generate
    coefficients at their consumers, retaining a checked accumulator for
    overlapping slots. Compare to the native sparse query including zeros
-   and pad crossings. A first performance experiment can factor common
-   equality products across five adjacent limbs, splitting at carries.
+   and pad crossings. The five-limb factoring above leaves the digest
+   chain and a repeated stream of dynamic table reads.
    Keep the complete bank commitment until the replacement binds every
    coefficient and its order.
 2. **Price a closed envelope.** Price the worst-case merged paths,
@@ -143,7 +252,7 @@ region's ordinary lane class.
    needs the same checked placement in producer and verifier. Compare
    complete receipts and powers of two crossed, including the new
    obligations from step one.
-3. **Move from a line to a proof DAG.** Use the [HOL linker](math-linker.md)
+3. **Move the shared dependency into the guest.** Use the [HOL diamond](hol-diamond.md)
    as the reference. Bind each imported sequent to a previously checked
    exported conclusion under the same theory. Prove a projection and a
    join, then test a diamond with one common lemma. A visited set on the
@@ -152,7 +261,7 @@ region's ordinary lane class.
    distinct checked interface. Distinguish reusable mathematical facts
    from single-use Lair effects. Anchorcall and Powercall policy still
    owns authorization, effect identity and settlement.
-4. **Establish the induction statement.** Relate the guest checker to
+4. **Instantiate the induction theorem.** Relate the guest checker to
    actual accepted child verification including the transcript grammar,
    every hidden equation, matrix points, bank and opening. Prove the
    base and recursive cases with an explicit remaining assumption set
@@ -177,7 +286,7 @@ cargo test --offline --locked -j2 -p panzk-zkvm --no-default-features --lib --no
 TEST_BINARY=$(python3 -c 'import json,sys
 print(next(x["executable"] for x in map(json.loads,sys.stdin)
     if x.get("executable") and x["target"]["name"]=="panzk_zkvm" and x["profile"]["test"]))' < "$D/build.jsonl")
-scripts/check-recursive-guest "$D" "$TEST_BINARY" --steps 4
+scripts/check-recursive-guest "$D" "$TEST_BINARY" --steps 5
 ```
 
 Use [the shape profiler](../../scripts/profile-recursive-shape) on each
