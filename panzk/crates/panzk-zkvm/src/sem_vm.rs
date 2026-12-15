@@ -5749,9 +5749,9 @@ impl SemVmProgram {
                 let hs = $co.hidden_shape(layout);
                 let (hid, qs) = dsig_slab::hidden::run_coprocessor_verifier($co, layout, $pf, mask_base, &mut t)
                     .map_err(|e| SemVmError::Rejected { coprocessor: $label.into(), reason: format!("{e:?}") })?;
-                let (a_cross_off, o_seal_chal_off) = if hs.products > 0 {
+                let (a_cross_off, seal_squeeze) = if hs.products > 0 {
                     let (_, n_sq, _) = dsig_field::duplex::duplex_tap_cursor();
-                    (cur_a(&t) - 10 * hs.products, 18 * (n_sq - 1))
+                    (cur_a(&t) - 10 * hs.products, n_sq - 1)
                 } else {
                     (0, 0)
                 };
@@ -5761,7 +5761,7 @@ impl SemVmProgram {
                     products: hs.products,
                     a_run_off,
                     a_cross_off,
-                    o_seal_chal_off,
+                    seal_squeeze,
                 });
                 mask_base += hs.slots().max(1);
                 all_claims.extend(hid);
@@ -5822,7 +5822,7 @@ impl SemVmProgram {
         // absorbed `5` words (`opening.batch.value`).
         let a_batch_final_val_off = a_cb_start + 1 + 5 * all_claims.len() + 10 * opening.batch.rounds.len();
         debug_assert_eq!(cur_a(&t), a_batch_final_val_off + 5);
-        let first_rho_word = 18 * (sq_before_cb + 1);
+        let first_rho_squeeze = sq_before_cb + 1;
         let (rho, batch_final_val) = reduced;
         let batch_offset_c = batch_q.as_ref().map_or(BinExt::ZERO, |q| q.value);
 
@@ -5862,7 +5862,7 @@ impl SemVmProgram {
             a_root_off,
             snapshot_call_idx,
             aligned_duplex_state,
-            first_rho_word,
+            first_rho_squeeze,
             a_cb_start,
             batch_weight,
             a_batch_final_val_off,
@@ -5930,7 +5930,7 @@ pub(crate) struct ExtractedCoprocessorStep {
     pub products: usize,
     pub a_run_off: usize,
     pub a_cross_off: usize,
-    pub o_seal_chal_off: usize,
+    pub seal_squeeze: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -5944,7 +5944,7 @@ pub(crate) struct ExtractedChildZkTrace {
     pub a_root_off: usize,
     pub snapshot_call_idx: usize,
     pub aligned_duplex_state: DuplexState,
-    pub first_rho_word: usize,
+    pub first_rho_squeeze: usize,
     pub a_cb_start: usize,
     pub batch_weight: BinExt,
     pub a_batch_final_val_off: usize,
