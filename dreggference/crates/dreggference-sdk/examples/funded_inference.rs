@@ -6,6 +6,8 @@
 mod escrow;
 #[path = "funded_inference/http.rs"]
 mod http;
+#[path = "funded_inference/model.rs"]
+mod model;
 #[path = "../tests/support/observer.rs"]
 mod observer;
 #[path = "funded_inference/worker.rs"]
@@ -13,8 +15,8 @@ mod worker;
 
 use dark_pouw::xof::SeedSource;
 use dreggference_node::bonsai_engine::{
+    BonsaiRunConfig, StapledReplayModel,
     meter::{InferenceCall, InferenceMeter, InferencePolicy},
-    synth_bonsai_model, BonsaiRunConfig, StapledReplayModel,
 };
 use dreggference_sdk::dreggfi_router::{AuctionDelivery, ChainShieldedPool};
 use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms as Terms;
@@ -31,8 +33,6 @@ use zeroize::Zeroizing;
 // Public, reproducible fixture values only. Fresh payment and journal keys
 // come from the controller's OS entropy on each reservation.
 const QUOTE: [u8; 32] = [9; 32];
-const SEED: u64 = 0x57A9_1ED1;
-const PROMPT: &[u32] = &[3, 4, 5, 6, 7, 8, 9];
 const TEMP: u32 = 65536;
 const BOOK: [u8; 50] = [0x47; 50];
 
@@ -114,7 +114,7 @@ impl<'a> Lease<'a> {
         let client = InferenceMeter::new(
             model,
             &config(),
-            PROMPT,
+            model::prompt(),
             TEMP,
             host.pool_scope(),
             5,
@@ -255,7 +255,7 @@ impl<'a> Lease<'a> {
         let client = InferenceMeter::resume(
             model,
             &config(),
-            PROMPT,
+            model::prompt(),
             TEMP,
             self.escrow.scope,
             self.terms,
@@ -348,7 +348,12 @@ impl<'a> Demo<'a> {
         Ok(())
     }
 
-    fn snapshot(&self, version: &str, error: Option<String>) -> String {
+    fn snapshot(
+        &self,
+        weights: &dreggference_node::bonsai_engine::BonsaiGgufModel,
+        version: &str,
+        error: Option<String>,
+    ) -> String {
         let lease = self.lease.as_ref();
         let phase = match lease {
             None => "ready",
@@ -357,6 +362,9 @@ impl<'a> Demo<'a> {
             _ => "offline",
         };
         let tokens = lease.map_or(&[][..], |l| l.receipts.as_slice());
+        let decoded = weights
+            .decode_tokens_lossy(&tokens.iter().map(|t| t.token).collect::<Vec<_>>())
+            .unwrap_or_default();
         let rows = tokens
             .iter()
             .enumerate()
@@ -390,7 +398,11 @@ impl<'a> Demo<'a> {
             },
         );
         format!(
-            r#"{{"version":"{version}","phase":"{phase}","tier":"{:?}","pid":{pid},"paid":{paid},"recovered":{recovered},"pending":{pending},"tokens":[{rows}],"error":{error}}}"#,
+            r#"{{"version":"{version}","modelCommitment":"{}","outputHex":"{}","real2b":{},"projections":{},"phase":"{phase}","tier":"{:?}","pid":{pid},"paid":{paid},"recovered":{recovered},"pending":{pending},"tokens":[{rows}],"error":{error}}}"#,
+            hex(&self.model.model_commitment()),
+            hex(decoded.as_bytes()),
+            model::real(),
+            self.model.projection_count(),
             tier()
         )
     }
@@ -400,13 +412,31 @@ fn main() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
         return worker::serve();
     }
-    let model = synth_bonsai_model(false, &mut { SEED });
+    match (model::real(), std::env::args().nth(1).as_deref()) {
+        (true, None) => eprintln!(
+            "Checking Ternary Bonsai 2B and committing 97 projections. Cold setup can take several minutes."
+        ),
+        (false, Some("--synthetic")) => eprintln!("Synthetic four-layer test fixture"),
+        _ => {
+            return Err(format!(
+                "Set {} to the 2B GGUF, or unset it and pass --synthetic for the small test fixture",
+                model::PATH
+            ));
+        }
+    }
+    let model = model::load()?;
     let committed = StapledReplayModel::commit(&model).map_err(err)?;
+    eprintln!(
+        "Bonsai layers={} projections={} commitment={}",
+        model.layers.len(),
+        committed.projection_count(),
+        hex(&committed.model_commitment())
+    );
     let mut demo = Demo::new(&committed)?;
     // A lost HTTP response or stale tab must never buy a second token.
     let fresh = || hex(&SeedSource::OsEntropy.draw(b"funded-demo/view")[..16]);
     let mut version = fresh();
-    http::run(move |op, expected| {
+    http::run(|op, expected| {
         let error = if op == "state" {
             None
         } else if expected != Some(version.as_str()) {
@@ -415,6 +445,6 @@ fn main() -> Result<(), String> {
             version = fresh();
             demo.apply(op).err()
         };
-        demo.snapshot(&version, error)
+        demo.snapshot(&model, &version, error)
     })
 }

@@ -1,13 +1,13 @@
 //! The parent sends the channel opening over a private pipe and supplies
 //! the public funding snapshot. The worker independently opens the expected note.
-use super::{config, PROMPT, QUOTE, SEED, TEMP};
+use super::{QUOTE, TEMP, config, model};
 use dreggference_node::bonsai_engine::{
+    STAPLED_REPLAY_MAGIC,
     meter::{VrfServerCommitment, WorkerJournal, WorkerMeter},
-    synth_bonsai_model, STAPLED_REPLAY_MAGIC,
 };
 use dreggference_wire::{
     pool5_payword::Pool5PayWordChannelTerms,
-    tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES as FRAME},
+    tab_voucher::{TAB_TICK_WIRE_BYTES as FRAME, TabTickFrame},
 };
 use panzk_passkey_wasm::pool5::WasmPool5Vault;
 use std::{
@@ -29,7 +29,9 @@ const PENDING: u8 = 6;
 const REFUSED: u8 = 255;
 const SLOT: u64 = 400;
 // The local four-layer model's compact proofs are under 2 MiB.
-const LIMIT: usize = 4 * 1024 * 1024;
+fn limit() -> usize {
+    (if model::real() { 64 } else { 4 }) * 1024 * 1024
+}
 
 fn read<const N: usize>(input: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -57,10 +59,11 @@ impl Worker {
             .arg("--worker")
             .arg(path)
             .env_clear()
+            .envs(env::var_os(model::PATH).map(|path| (model::PATH, path)))
             .env("DSIG_THREADS", "2")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::inherit())
             .spawn()
             .map_err(pipe_error)?;
         let mut worker = Self { child };
@@ -106,7 +109,7 @@ impl Worker {
         let valid = match op {
             OPEN | ACK => len == 0,
             OFFER => len == 32,
-            RESPOND | PENDING => (8..=LIMIT).contains(&len),
+            RESPOND | PENDING => (8..=limit()).contains(&len),
             VOUCHER => len == FRAME,
             _ => false,
         };
@@ -194,7 +197,7 @@ fn admit(input: &mut impl Read, path: &Path) -> io::Result<WorkerMeter> {
 }
 
 fn reply(output: &mut impl Write, op: u8, bytes: &[u8]) -> io::Result<()> {
-    if bytes.len() > LIMIT {
+    if bytes.len() > limit() {
         return Err(io::ErrorKind::InvalidData.into());
     }
     output.write_all(&[op])?;
@@ -224,8 +227,17 @@ fn run(path: &Path) -> io::Result<()> {
         let response = match op {
             OFFER => {
                 if generation.is_none() {
-                    let weights = model.get_or_init(|| synth_bonsai_model(false, &mut { SEED }));
-                    generation = meter.generation(weights, &config(), PROMPT, TEMP).ok();
+                    let weights = model
+                        .get_or_init(model::load)
+                        .as_ref()
+                        .map_err(|e| io::Error::other(e.clone()))?;
+                    generation = Some(
+                        meter
+                            .generation(weights, &config(), model::prompt(), TEMP)
+                            .map_err(|e| {
+                                io::Error::other(format!("initialize Bonsai generation: {e:?}"))
+                            })?,
+                    );
                 }
                 if generation.is_some() {
                     meter
@@ -241,6 +253,7 @@ fn run(path: &Path) -> io::Result<()> {
                 generation.as_mut().and_then(|active| {
                     active
                         .respond(&mut meter, nonce, SLOT)
+                        .inspect_err(|e| eprintln!("Bonsai response failed: {e:?}"))
                         .ok()
                         .map(|(_, bytes)| bytes)
                 })
