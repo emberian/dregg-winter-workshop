@@ -119,8 +119,36 @@ pub fn prove_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (BoundaryStates, GkrProof) {
     let (trace, outputs, midpoints) = Trace::build(variant, inputs);
+    let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, r0, ch);
+    (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
+}
+
+/// Prove a stack of equal-size low (RC 0..12) and high (RC 12..24) halves.
+/// `stacked` holds the low inputs followed by the high inputs. Each half has
+/// power-of-two length B. Use `Keccak24Checkpointed` with B instances to draw
+/// r0 and verify. The four boundary claims, in order, are high output, low
+/// output, high input and low input. The two `Midpoint` claims may refer to
+/// different tables. Bind their layout before r0 and discharge both, using
+/// identical committed words wherever both halves form a full permutation.
+#[must_use = "all four boundary claims must be discharged"]
+pub fn prove_paired_with_r0<C: GkrChannel>(
+    stacked: &[State],
+    r0: &[BinExt],
+    ch: &mut C,
+) -> (Vec<BoundaryClaim>, GkrProof) {
+    let trace = Trace::paired(stacked);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch);
+    (claims, proof)
+}
+
+fn prove_boundaries<C: GkrChannel>(
+    variant: Variant,
+    trace: &Trace,
+    r0: &[BinExt],
+    ch: &mut C,
+) -> (Vec<BinExt>, Vec<BinExt>, Vec<BoundaryClaim>, GkrProof) {
     let (proof, top_point, bottom_point, true_top, true_below) =
-        prove_trace_with_r0(variant, &trace, r0, ch);
+        prove_trace_with_r0(variant, trace, r0, ch);
     let claims = if variant.mixed() {
         vec![
             BoundaryClaim { table: Boundary::Output, point: top_point.clone(), value: true_top[1] },
@@ -134,7 +162,7 @@ pub fn prove_with_r0<C: GkrChannel>(
             BoundaryClaim { table: Boundary::Input, point: bottom_point.clone(), value: true_below[0] },
         ]
     };
-    (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
+    (top_point, bottom_point, claims, proof)
 }
 /// Commit `inputs` and `outputs` into one 1-bit-per-bit `TurboSHAKE400` Merkle tree (`BinPcs`),
 /// prove the batched Keccak GKR (binding `(target, commitment.root)` before squeezing challenges),

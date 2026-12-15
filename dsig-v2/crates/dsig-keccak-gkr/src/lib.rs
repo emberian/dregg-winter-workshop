@@ -54,7 +54,7 @@ pub use proof::{GkrProof, gkr_element_count};
 pub use power::generates;
 pub use prover::{
     BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with,
-    prove_with_r0,
+    prove_paired_with_r0, prove_with_r0,
 };
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, KeccakDeferredAdvice, KeccakDeferredObligations, bind_and_draw_r0,
