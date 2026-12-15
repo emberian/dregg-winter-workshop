@@ -5587,6 +5587,18 @@ impl SemVmProgram {
         profile: BinZkProfile,
         proof: &SemVmZkProof,
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
+        self.record_zk_child(stmt, profile, proof, #[cfg(test)] None)
+    }
+
+    // The test-only inline book consumes the opening inside its own
+    // execution. Only this explicit branch can defer the native PCS check.
+    pub(crate) fn record_zk_child(
+        &self,
+        stmt: &SemVmStatement,
+        profile: BinZkProfile,
+        proof: &SemVmZkProof,
+        #[cfg(test)] inline: Option<&std::path::Path>,
+    ) -> Result<ExtractedChildZkTrace, SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, true)?;
         let plan = self.build_zk_systems_and_layout(shape, false)?;
@@ -5755,14 +5767,23 @@ impl SemVmProgram {
         );
 
         #[cfg(test)]
-        query_tests::fp_pcs::check(&uplan, opening, aligned_duplex_state, &code_point_rho, batch_final_val, num_masks, word_claim.as_ref());
+        let pcs_view = query_tests::fp_pcs::prepare(
+            &uplan, opening, aligned_duplex_state, &code_point_rho, batch_final_val,
+            num_masks, word_claim.as_ref(), inline,
+        );
 
         // The book consumes the aligned prefix. Verify the host-only PCS
         // suffix immediately on this transcript without copying the proof.
-        dsig_field::duplex::without_duplex_tap(|| {
+        let check_opening = || dsig_field::duplex::without_duplex_tap(|| {
             uplan.verify_bound(&bound, &opening.commitment, &[(rho, batch_final_val)],
                 word_claim.as_ref(), &opening.pcs, &mut t)
-        }).map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))?;
+        }).map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")));
+        #[cfg(not(test))]
+        check_opening()?;
+        #[cfg(test)]
+        if pcs_view.is_none() {
+            check_opening()?;
+        }
 
         Ok(ExtractedChildZkTrace {
             uniform_plan: uplan,
@@ -5783,6 +5804,8 @@ impl SemVmProgram {
             code_point_rho,
             opening_stmt_digest,
             coprocessors: cop_steps,
+            #[cfg(test)]
+            pcs_view,
         })
     }
 }
@@ -5848,6 +5871,8 @@ pub(crate) struct ExtractedCoprocessorStep {
 #[derive(Clone, Debug)]
 pub(crate) struct ExtractedChildZkTrace {
     pub uniform_plan: dsig_binfield::pcs::uniform::UniformPlan,
+    #[cfg(test)]
+    pub pcs_view: Option<([u64;4], Vec<u64>)>,
     pub stmt_total_words: usize,
     pub a_params_off: usize,
     pub a_uniform_off: usize,

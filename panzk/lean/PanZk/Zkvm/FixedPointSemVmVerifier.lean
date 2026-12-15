@@ -267,11 +267,16 @@ def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
   let _ ← SP.arg0
   SP.arg1
 
-set_option maxRecDepth 2048 in
+/-- Optional registered opening subprogram. Given chain mode, recursive
+flag, subarena pointer, ordinary opening digest and current VP accumulator,
+check the extra obligation and return the extended accumulator. -/
+abbrev OpeningCheck := Nat → Nat → Nat → (Nat × Nat × Nat × Nat) → List Nat → SP (List Nat)
+
+set_option maxRecDepth 4096 in
 /-- Region 3 (`fp_child_plan_row`, `ncarry = 25`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
-def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
+def fpChildPlanRowWith (opening : Option OpeningCheck) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
   let selfId ← SP.const 3#64; let spId ← SP.const 2#64
   let cpId ← SP.const 4#64; let sinkId ← SP.const 7#64
@@ -368,6 +373,9 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
     ← SP.ltu certQrom reqQrom, ← SP.ltu certRbr reqRbr, ← SP.ltu lirQPow reqRbr,
     ← SP.isZero (← SP.ltu z childCops)]
 
+  -- Reject malformed lengths before reading a relocated subarena.
+  if opening.isSome then SP.trapIf badPlan
+
   -- 3. `params_digest` (`0x2D`) & `binpcs_opening_stmt_digest` (`0x2E`) reconstruction in-circuit!
   let descLen ← SP.addK nFolds 10#64
   let pDigPtr ← SP.callC one spId (← SP.add pAbsorbed aParamsOff) descLen
@@ -413,7 +421,8 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let weight ← SP.extFromWords ((batch.drop 1).take 5)
   let offset ← SP.extFromWords ((batch.drop 6).take 5)
   let diff ← SP.extAdd red (← SP.extAdd (← SP.extMul (← SP.extFromWords batchVal5) weight) offset)
-  SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff, ← SP.neZero (batch.getD 11 z)])
+  SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff,
+    ← if opening.isSome then pure z else SP.neZero (batch.getD 11 z)])
   let openLen ← SP.addK fiveBv 40#64
   let openPtr ← SP.callC one spId openMsgBase openLen (List.replicate 25 z ++ [← SP.const 0x2E#64])
   let (od0, od1, od2, od3) ← SP.hashRead one openPtr
@@ -499,7 +508,10 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
     badMode])
 
   let vpMid ← ts12Al (vpAcc.getD 0 z) (vpAcc.getD 1 z) (vpAcc.getD 2 z) (vpAcc.getD 3 z) cs0 cs1 cs2 cs3
-  let nextVpAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
+  let ordinaryAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
+  let nextVpAcc ← match opening with
+    | none => pure ordinaryAcc
+    | some check => check chainMode isRec (batch.getD 11 z) (od0,od1,od2,od3) ordinaryAcc
   let nextCops ← SP.add cumCops childCops
   let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nChildren; let fin ← SP.isZero more
   SP.trapIf (← SP.and fin (← neqWords [nextRec] [nRec]))
@@ -513,6 +525,8 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let pM ← SP.consAlloc fin pVp nextCops
   let pTop ← SP.consAlloc fin pM pF
   SP.mux more r pTop
+
+def fpChildPlanRowSrc : SemSrc := fpChildPlanRowWith none
 
 /-- Region 5 (`fp_coprocessor_chain_row`, `ncarry = 6`): verifies multi-coprocessor word-duplex
 `LABEL_RUN` chaining (`0 .. N-1`), `seal_verifier` product transcripts, and disjoint `MaskBank`

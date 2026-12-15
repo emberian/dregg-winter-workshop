@@ -176,6 +176,14 @@ pub fn fixed_point_settled_root(
     ]))
 }
 
+// One test process registers exactly one fixed-point verifier book. The
+// consumer independently selects the same book before reading any receipt.
+#[cfg(test)]
+fn inline_pcs_dir() -> Option<&'static std::path::Path> {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| std::env::var_os("DWW_FP_PCS_INLINE").map(std::path::PathBuf::from)).as_deref()
+}
+
 /// Cached Lean-emitted `fixed_point_semvm_verifier` program with its zero-column `ChannelCo`
 /// conserving verified child opening tokens from `fp_child_plan_row` (Region 3) to
 /// `fp_vp_token_sink` (Region 7).
@@ -184,7 +192,17 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     if let Some(p) = PROG.get() {
         return Ok(p);
     }
-    let base = SemVmProgram::from_lean_book_bytes(FIXED_POINT_SEMVM_VERIFIER_SEMBOOK)?;
+    let book = FIXED_POINT_SEMVM_VERIFIER_SEMBOOK;
+    #[cfg(test)]
+    let experimental = inline_pcs_dir().map(|dir| std::fs::read(dir.join("fp_with_leaf.sembook")))
+        .transpose().map_err(|e| SemVmError::InvalidProgram(format!("inline PCS book: {e}")))?;
+    #[cfg(test)]
+    let book = experimental.as_deref().unwrap_or(book);
+    let base = SemVmProgram::from_lean_book_bytes(book)?;
+    #[cfg(test)]
+    if experimental.is_some() && base.name() != "fixed_point_with_leaf_opening" {
+        return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
+    }
     let r3 = &base.regions()[3];
     let r7 = &base.regions()[7];
     let zero_carry_port = r3
@@ -547,6 +565,12 @@ fn build_fixed_point_arena(
         batch[0] = c.trace.a_cb_start as u64;
         batch[1..6].copy_from_slice(&ext_to_words(c.trace.batch_weight));
         batch[6..11].copy_from_slice(&ext_to_words(c.trace.batch_offset_c));
+        #[cfg(test)]
+        if let Some((digest, view)) = &c.trace.pcs_view {
+            arena.resize(arena.len().next_multiple_of(4), 0);
+            arena.extend(digest);
+            batch[11] = alloc_even(&mut arena, view) as u64;
+        }
         let batch_cell = alloc_even(&mut arena, &batch);
 
         let params_dig = crate::sem_vm::binpcs_params_digest(&c.trace.uniform_plan.params);
@@ -1128,7 +1152,11 @@ impl ClosedFixedPointRecursiveProver {
                         vp_settled_root,
                         twist_turn,
                     } => {
-                        let trace = program.verify_zk_and_record(statement, profile, zk_proof)?;
+                        let trace = program.record_zk_child(
+                            statement, profile, zk_proof,
+                            #[cfg(test)]
+                            if chain_transitions { inline_pcs_dir() } else { None },
+                        )?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
                                 return Err(DagPcdError::StatementMismatch(
@@ -1305,6 +1333,11 @@ impl ClosedFixedPointRecursiveProver {
             ]);
             let od = c.trace.opening_stmt_digest;
             vp_acc = ts12([vp_mid[0], vp_mid[1], vp_mid[2], vp_mid[3], od[0], od[1], od[2], od[3]]);
+            #[cfg(test)]
+            if let Some((digest, _)) = &c.trace.pcs_view {
+                vp_acc = ts12([vp_acc[0], vp_acc[1], vp_acc[2], vp_acc[3],
+                    digest[0], digest[1], digest[2], digest[3]]);
+            }
 
             if idx == 0 {
                 front_pre = c.pre_state;
@@ -1424,7 +1457,24 @@ impl ClosedFixedPointRecursiveProver {
             child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>(),
             recorded_groups.iter().map(|g| g.summary.num_source_claims).sum::<usize>()
                 - child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>());
+        #[cfg(test)]
+        if steps > 0 && inline_pcs_dir().is_some() {
+            let last = 2 * arena[9] as usize + 36 * (children.len() - 1);
+            let batch = 2 * arena[last + 34] as usize;
+            let vp = 2 * arena[batch + 11] as usize;
+            // Change bank digest, opening proof lane, or base alignment.
+            for word in [vp - 1, vp + 13, batch + 11] {
+                let mut changed = arena.clone();
+                changed[word] ^= 1;
+                let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "inline PCS word {word}");
+            }
+        }
         let exec = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena)?;
+        #[cfg(test)]
+        if inline_pcs_dir().is_some() {
+            eprintln!("inline PCS arena={} activations={:?}", exec.arena_words.len(), exec.activation_counts);
+        }
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(DagPcdError::ComplianceTrap(
                 "fixed_point_semvm_verifier.sembook trapped on execution",
