@@ -6,7 +6,7 @@
 //! Solana's existing Wiedemann tower, whose u64 encoding is different.
 
 use super::{DRAWS, HEIGHT};
-use crate::field::{Ext5, GF2_64};
+use crate::field::{Ext5, GF2_64, PreMulGf64, SlabExt};
 use crate::keccak::Keccak256Oracle;
 use crate::transcript::sort_distinct_queries;
 
@@ -88,12 +88,76 @@ pub fn wire_word(word: u64) -> u64 {
     convert(word, &TO_WIRE)
 }
 
+/// The three lowest subspace coordinates repeat 1,140, 570, and 285
+/// times respectively at each position. Each is a binary-linear map, like the
+/// wire conversion above. Generate its 2 KiB nibble table by tower
+/// doubling. Multiplying by X_i adds 2^i to a basis index whose bit i
+/// is clear. Every row must have its zero slot pre-initialized.
+#[inline(never)]
+fn prepare_table(t: &mut [[u64; 16]; 16], x: u64) {
+    use crate::field::{mul_x0_u64, mul_x1_u64, mul_x2_u64, mul_x3_u64, mul_x4_u64, mul_x5_u64};
+    t[0][1] = x;
+    macro_rules! double {
+        ($n:literal,$f:ident) => {
+            for i in 0..$n {
+                t[$n + i][1] = $f(t[i][1]);
+            }
+        };
+    }
+    double!(1, mul_x2_u64);
+    double!(2, mul_x3_u64);
+    double!(4, mul_x4_u64);
+    double!(8, mul_x5_u64);
+    for row in t {
+        let a = row[1];
+        let b = mul_x0_u64(a);
+        let c = mul_x1_u64(a);
+        let d = mul_x0_u64(c);
+        row[2] = b;
+        row[3] = a ^ b;
+        for i in 0..4 {
+            row[i + 4] = row[i] ^ c;
+            row[i + 8] = row[i] ^ d;
+            row[i + 12] = row[i] ^ c ^ d;
+        }
+    }
+}
+
+#[inline(never)]
 fn convert(word: u64, table: &[[u64; 16]; 16]) -> u64 {
     let mut result = 0;
     for (i, row) in table.iter().enumerate() {
         result ^= row[((word >> (4 * i)) & 15) as usize];
     }
     result
+}
+
+// Expand the two most heavily reused 4-bit maps into 8-bit maps.
+// Each table is overwritten completely before use. The layout permits
+// unaligned account slices and never requires a 16 KiB stack object.
+const TABLE_BYTES: usize = 8 * 256 * 8;
+#[inline(never)]
+fn table8(out: &mut [u8; TABLE_BYTES], x: u64) {
+    let mut table = [[0u64; 16]; 16];
+    prepare_table(&mut table, x);
+    for (b, row) in out.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
+        let lo = table[2 * b];
+        let hi = table[2 * b + 1];
+        for (r, &h) in row.as_chunks_mut::<128>().0.iter_mut().zip(&hi) {
+            for (word, &l) in r.as_chunks_mut::<8>().0.iter_mut().zip(&lo) {
+                word.copy_from_slice(&(h ^ l).to_le_bytes());
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn mult8(w: u64, t: &[u8; TABLE_BYTES]) -> u64 {
+    let mut sum = 0;
+    for (r, byte) in t.as_chunks::<2048>().0.iter().zip(w.to_le_bytes()) {
+        sum ^= u64::from_le_bytes(r.as_chunks::<8>().0[byte as usize]);
+    }
+    sum
 }
 
 /// Lift each coefficient separately. Both bases use Y^5 + Y^2 + 1.
@@ -239,6 +303,13 @@ pub struct Projection<'a> {
 
 impl<'a> Projection<'a> {
     fn new(coeffs: &'a [Ext5; 456]) -> Self {
+        Self {
+            coeffs,
+            scales: Self::scales(),
+        }
+    }
+
+    fn scales() -> [GF2_64; 13] {
         // Subspaces::coset(23, 14) in the equivalent tower coordinates.
         // Each step maps x to (x²+x)/b where b is the transformed next
         // basis element. Compute its inverse just once per projection.
@@ -250,41 +321,91 @@ impl<'a> Projection<'a> {
             }
             scales[j] = (x.square() ^ x).inverse();
         }
-        Self { coeffs, scales }
+        scales
     }
 
     /// Evaluate the projection directly, with no quotient or supplied claims.
     /// The first five dimensions are already folded into the 32-row selector.
     pub fn at(&self, position: u32) -> Option<Ext5> {
+        let point = Self::coordinates(position, &self.scales)?;
+        Some(Self::evaluate(
+            &point,
+            |i| self.coeffs[i],
+            |a| a.mul_gf64(point[0]),
+            |a| a.mul_gf64(point[1]),
+            |a| a.mul_gf64(point[2]),
+        ))
+    }
+
+    fn coordinates(position: u32, scales: &[GF2_64; 13]) -> Option<[GF2_64; 9]> {
         if position >= (1 << HEIGHT) {
             return None;
         }
         let mut x = GF2_64(tower_word((1 << 23) | (u64::from(position) << 5)));
-        for &scale in &self.scales[..5] {
+        for &scale in &scales[..5] {
             x = (x.square() ^ x) * scale;
         }
         let mut point = [x; 9];
         for j in 1..9 {
-            x = (x.square() ^ x) * self.scales[j + 4];
+            x = (x.square() ^ x) * scales[j + 4];
             point[j] = x;
         }
 
+        Some(point)
+    }
+
+    #[inline(never)]
+    fn at_staged(
+        position: u32,
+        scales: &[GF2_64; 13],
+        coefficients: &[u8],
+        tables: &mut [u8],
+    ) -> Option<Ext5> {
+        let point = Self::coordinates(position, scales)?;
+        let [low, mid] = tables.as_chunks_mut::<TABLE_BYTES>().0 else {
+            return None;
+        };
+        table8(low, point[0].0);
+        table8(mid, point[1].0);
+        let mut top = [[0u64; 16]; 16];
+        prepare_table(&mut top, point[2].0);
+        Some(Self::evaluate(
+            &point,
+            |i| Ext5::read_le(coefficients, i * 40),
+            |a| Ext5(a.0.map(|limb| mult8(limb, low))),
+            |a| Ext5(a.0.map(|limb| mult8(limb, mid))),
+            |a| Ext5(a.0.map(|limb| convert(limb, &top))),
+        ))
+    }
+
+    #[inline(never)]
+    fn evaluate(
+        point: &[GF2_64; 9],
+        coeff: impl Fn(usize) -> Ext5,
+        low: impl Fn(Ext5) -> Ext5,
+        mid: impl Fn(Ext5) -> Ext5,
+        top: impl Fn(Ext5) -> Ext5,
+    ) -> Ext5 {
         // Every trailing one closes a completed pair of equal-sized
         // subtrees. 456 leaves leave blocks of sizes 256, 128, 64, 8.
+        let pre = point.map(PreMulGf64::new);
+        let multiply = |v: Ext5, j: usize| Ext5(v.0.map(|limb| pre[j].mul_u64(limb)));
         let mut left = [Ext5::ZERO; 9];
-        for (i, &coeff) in self.coeffs.iter().enumerate() {
-            let mut value = coeff;
+        let pair = |i| coeff(i) ^ low(coeff(i + 1));
+        let four = |i| pair(i) ^ mid(pair(i + 2));
+        for i in 0..57usize {
+            let mut value = four(8 * i) ^ top(four(8 * i + 4));
             let merges = i.trailing_ones() as usize;
-            for j in 0..merges {
-                value = left[j] ^ value.mul_gf64(point[j]);
+            for j in 3..merges + 3 {
+                value = left[j] ^ multiply(value, j);
             }
-            left[merges] = value;
+            left[merges + 3] = value;
         }
         let mut tail = left[3];
         for j in 6..=8 {
-            tail = left[j] ^ tail.mul_gf64(point[j]);
+            tail = left[j] ^ multiply(tail, j);
         }
-        Some(tail)
+        tail
     }
 }
 
@@ -374,11 +495,52 @@ pub struct Boundary {
 pub fn verify_compressed(
     h: &impl Keccak256Oracle,
     boundary: &Boundary,
-    mut bytes: &[u8],
+    bytes: &[u8],
     coeffs: &mut [Ext5; 456],
     weights: &mut [Ext5; 32],
     mut weight: impl FnMut(&[Ext5; 5], usize) -> Ext5,
 ) -> Option<()> {
+    let raw = parse(bytes)?;
+    let draws = raw.sample(h, boundary)?;
+    let packed = raw.packed;
+    let siblings = raw.siblings;
+    let projection = draws.check_scalar(coeffs, |i| weight(&draws.point, i))?;
+    draws.row_weights(weights);
+    let decoder = Decoder::new(weights)?;
+    super::verify(
+        h,
+        &boundary.root,
+        draws.positions(),
+        siblings,
+        |i, position| Some(decoder.recover(weights, projection.at(position)?, &packed[i])),
+    )
+    .then_some(())
+}
+
+struct Raw<'a> {
+    rounds: &'a [[u8; 80]; 5],
+    y: &'a [u8; 456 * 40],
+    nonce: &'a [u8; 8],
+    packed: &'a [[u8; 216]],
+    siblings: &'a [[u8; 48]],
+}
+
+impl<'a> Raw<'a> {
+    fn sample(&self, h: &impl Keccak256Oracle, boundary: &Boundary) -> Option<Draws<'a>> {
+        let draws = sample(
+            h,
+            boundary.schedule,
+            &boundary.prior_chain,
+            boundary.scalar,
+            self.rounds,
+            self.y,
+            self.nonce,
+        )?;
+        (self.packed.len() == draws.count).then_some(draws)
+    }
+}
+
+fn parse(mut bytes: &[u8]) -> Option<Raw<'_>> {
     fn take<'a, const N: usize>(input: &mut &'a [u8]) -> Option<&'a [u8; N]> {
         let (value, rest) = input.split_first_chunk()?;
         *input = rest;
@@ -417,27 +579,159 @@ pub fn verify_compressed(
     if count(&mut bytes)? != 0 || !bytes.is_empty() {
         return None;
     }
-    let draws = sample(
-        h,
-        boundary.schedule,
-        &boundary.prior_chain,
-        boundary.scalar,
+
+    Some(Raw {
         rounds,
         y,
         nonce,
-    )?;
-    if packed.len() != draws.positions().len() {
+        packed,
+        siblings: siblings.as_chunks::<48>().0,
+    })
+}
+
+// A stage stores the converted projection once. There are no per-query
+// columns in the continuation, just one pending digest per level.
+const POINT: usize = 8;
+const CLAIM: usize = POINT + 5 * 40;
+const Y: usize = CLAIM + 40;
+const WEIGHTS: usize = Y + 456 * 40;
+const POSITIONS: usize = WEIGHTS + 32 * 40;
+const SCALES: usize = POSITIONS + 4 * DRAWS;
+const INVERSE: usize = SCALES + 13 * 8;
+const TREE: usize = INVERSE + 25 * 8;
+/// 21,200 persistent bytes plus 32,768 temporary bytes for the two
+/// multiplication tables, reusing earlier verification scratch.
+pub const SCRATCH_BYTES: usize = TREE + super::FRONTIER_BYTES + 2 * TABLE_BYTES;
+const PER_CRANK: usize = 4;
+
+/// Read after a successful suffix crank. The terminal check consumes both
+/// this point and the projection with the same original 56-slot omission.
+pub fn point(scratch: &[u8]) -> [Ext5; 5] {
+    core::array::from_fn(|i| Ext5::read_le(scratch, POINT + 40 * i))
+}
+
+pub fn terminal_scalar(scratch: &[u8]) -> Ext5 {
+    Ext5::read_le(scratch, CLAIM)
+}
+
+/// Little-endian tower coordinates. The first 72 entries are columns 0..72
+/// and the remainder are 128..512.
+pub fn projection(scratch: &[u8]) -> &[u8] {
+    &scratch[Y..WEIGHTS]
+}
+
+#[inline(never)]
+fn initialize(
+    h: &impl Keccak256Oracle,
+    boundary: &Boundary,
+    raw: &Raw<'_>,
+    s: &mut [u8],
+) -> Option<()> {
+    let draws = raw.sample(h, boundary)?;
+    super::init_frontier(&mut s[TREE..], draws.positions(), raw.siblings.len())?;
+    for (i, pos) in draws.positions().iter().enumerate() {
+        let off = POSITIONS + 4 * i;
+        s[off..off + 4].copy_from_slice(&pos.to_le_bytes());
+    }
+    for (i, &x) in draws.point.iter().enumerate() {
+        x.write_le(s, POINT + 40 * i);
+    }
+    draws.terminal_scalar.write_le(s, CLAIM);
+    for (i, word) in raw.y.as_chunks::<40>().0.iter().enumerate() {
+        tower_element(word).write_le(s, Y + 40 * i);
+    }
+    let mut weights = [Ext5::ZERO; 32];
+    draws.row_weights(&mut weights);
+    for (i, &w) in weights.iter().enumerate() {
+        w.write_le(s, WEIGHTS + 40 * i);
+    }
+    let decoder = Decoder::new(&weights)?;
+    s[3..8].copy_from_slice(&decoder.pivots.map(|i| i as u8));
+    for (slot, x) in s[INVERSE..TREE]
+        .chunks_exact_mut(8)
+        .zip(decoder.inverse.iter().flatten())
+    {
+        slot.copy_from_slice(&x.to_bytes());
+    }
+    for (slot, x) in s[SCALES..INVERSE]
+        .chunks_exact_mut(8)
+        .zip(Projection::scales())
+    {
+        slot.copy_from_slice(&x.to_bytes());
+    }
+    s[0] = 1;
+    s[1] = 0;
+    s[2] = draws.count as u8;
+    Some(())
+}
+
+#[inline(never)]
+fn advance(
+    h: &impl Keccak256Oracle,
+    boundary: &Boundary,
+    raw: &Raw<'_>,
+    s: &mut [u8],
+) -> Option<bool> {
+    let (s, frontier) = s.split_at_mut(TREE);
+    let (frontier, tables) = frontier.split_at_mut(super::FRONTIER_BYTES);
+    let first = usize::from(s[1]);
+    let count = usize::from(s[2]);
+    if first >= count || count != raw.packed.len() {
         return None;
     }
-    let projection = draws.check_scalar(coeffs, |i| weight(&draws.point, i))?;
-    draws.row_weights(weights);
-    let decoder = Decoder::new(weights)?;
-    super::verify(
-        h,
-        &boundary.root,
-        draws.positions(),
-        siblings.as_chunks::<48>().0,
-        |i, position| Some(decoder.recover(weights, projection.at(position)?, &packed[i])),
-    )
-    .then_some(())
+    let read = |off: usize| GF2_64::from_bytes(s[off..off + 8].try_into().unwrap());
+    let decoder = Decoder {
+        pivots: core::array::from_fn(|i| s[3 + i] as usize),
+        inverse: core::array::from_fn(|i| {
+            core::array::from_fn(|j| read(INVERSE + 8 * (5 * i + j)))
+        }),
+    };
+    let scales = core::array::from_fn(|i| read(SCALES + 8 * i));
+    let weights = core::array::from_fn(|i| Ext5::read_le(s, WEIGHTS + 40 * i));
+    let position = |i: usize| {
+        let off = POSITIONS + 4 * i;
+        u32::from_le_bytes(s[off..off + 4].try_into().unwrap())
+    };
+    // The first call also pays for the transcript and basis conversion.
+    let batch = if first == 0 { 2 } else { PER_CRANK };
+    let end = (first + batch).min(count);
+    for i in first..end {
+        let pos = position(i);
+        let value = Projection::at_staged(pos, &scales, projection(s), tables)?;
+        let column = decoder.recover(&weights, value, &raw.packed[i]);
+        let next = (i + 1 < count).then(|| position(i + 1));
+        super::push_column(h, frontier, raw.siblings, pos, next, &column)?;
+    }
+    s[1] = end as u8;
+    if end == count {
+        if frontier[super::LEFT..super::LEFT + 48] != boundary.root {
+            return None;
+        }
+        s[0] = 2;
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// One bounded step. Start with zeroed program-owned scratch and freeze
+/// boundary and bytes across all steps. Any failure must abort the stage
+/// or roll back the step. Success authenticates reconstructed leaves and
+/// passes the nonce check. The caller must still check the terminal scalar
+/// against independently derived weights using the same point and Y.
+pub fn crank(
+    h: &impl Keccak256Oracle,
+    boundary: &Boundary,
+    bytes: &[u8],
+    scratch: &mut [u8],
+) -> Option<bool> {
+    let s = scratch.get_mut(..SCRATCH_BYTES)?;
+    let raw = parse(bytes)?;
+    match s[0] {
+        0 => {
+            initialize(h, boundary, &raw, s)?;
+            advance(h, boundary, &raw, s)
+        }
+        1 => advance(h, boundary, &raw, s),
+        _ => None,
+    }
 }

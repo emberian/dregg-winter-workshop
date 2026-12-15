@@ -1,0 +1,155 @@
+//! Experimental single-statement JSP2 row account. Separate seed, magic and
+//! status from PQSLAB02. There is no path to a Pool5 receipt or MMR here.
+use crate::{keccak::Keccak256Oracle, row_tree::suffix::Schedule};
+pub const MAGIC: &[u8; 8] = b"DRGROW01";
+pub const INIT: u8 = 21;
+pub const WRITE: u8 = 22;
+pub const CRANK: u8 = 23;
+pub const CLOSE: u8 = 24;
+pub const WRITER: usize = 8;
+pub const EXPECTED: usize = 40;
+pub const PROFILE: usize = 72;
+pub const PHASE: usize = 73;
+/// Scheduling hint only. Spend authorization requires COMPLETE.
+pub const SCALAR_DONE: usize = 74;
+pub const SCALAR_STEPS: u8 = 8;
+pub const LENGTH: usize = 76;
+pub const WRITTEN: usize = 80;
+pub const HEADER: usize = 88;
+pub const STATEMENT: usize = 509;
+pub const MAX_PROOF: usize = 96_200;
+pub const PREFIX: usize = 160_000;
+#[cfg(feature = "row-verifier")]
+const TEMP: usize = 142_312;
+pub const WORK: usize = PREFIX + BANK_OUTPUT;
+pub const BANK_OUTPUT: usize = 579 * 40;
+pub const WRITING: u8 = 0;
+pub const REPLAY: u8 = 1;
+pub const REDUCE: u8 = 2;
+pub const BIND: u8 = 3;
+pub const OPEN: u8 = 4;
+pub const SCALAR: u8 = 5;
+pub const COMPLETE: u8 = 6;
+
+pub fn profile(schedule: Schedule) -> u8 {
+    match schedule {
+        Schedule::Everyday80 => 1,
+        Schedule::Standard128 => 2,
+    }
+}
+pub fn schedule(tag: u8) -> Option<Schedule> {
+    match tag {
+        1 => Some(Schedule::Everyday80),
+        2 => Some(Schedule::Standard128),
+        _ => None,
+    }
+}
+pub fn tag(schedule: Schedule) -> &'static [u8; 8] {
+    match schedule {
+        Schedule::Everyday80 => b"JSPER42\0",
+        Schedule::Standard128 => b"JSPQR56\0",
+    }
+}
+/// A consumer must compute this independently. A writer-supplied statement
+/// alone cannot establish which chain, pool root or public effects to accept.
+pub fn expected(
+    h: &impl Keccak256Oracle,
+    schedule: Schedule,
+    statement: &[u8],
+) -> Option<[u8; 32]> {
+    if statement.len() != STATEMENT {
+        return None;
+    }
+    Some(h.keccak256_slices(&[MAGIC, tag(schedule), statement]))
+}
+pub fn size(payload: usize) -> Option<usize> {
+    (STATEMENT + 8..=STATEMENT + MAX_PROOF)
+        .contains(&payload)
+        .then_some(HEADER + WORK + payload)
+}
+
+/// One deterministic transition. The account owner guarantees that scratch
+/// starts zero, and only successful steps are committed to the account.
+#[cfg(feature = "row-verifier")]
+#[inline(never)]
+pub fn step(
+    h: &impl Keccak256Oracle,
+    phase: u8,
+    sched: Schedule,
+    statement: &[u8],
+    proof: &[u8],
+    scratch: &mut [u8],
+) -> Option<u8> {
+    use crate::{row_bank as bank, row_prefix as prefix, row_scalar as scalar, row_tree::suffix};
+    const {
+        assert!(prefix::SCRATCH_BYTES <= PREFIX);
+        assert!(bank::SCRATCH <= TEMP);
+        assert!(suffix::SCRATCH_BYTES + scalar::SCRATCH <= TEMP);
+    }
+    let (pre, b) = scratch.get_mut(..WORK)?.split_at_mut(PREFIX);
+    let pre = &mut pre[..prefix::SCRATCH_BYTES];
+    let done = match phase {
+        REPLAY => {
+            prefix::replay(h, sched, statement, proof, pre)?;
+            // Reuse the contiguous hash preimage area. Challenges before
+            // it and continuation fields after it remain live.
+            let (frames, tmp) = pre.split_at_mut(prefix::FRAMES_BYTES);
+            tmp[..bank::SCRATCH].fill(0);
+            // The WordAnd outer and public wiring factors fit the upload tail.
+            if bank::step(statement, proof, frames, &mut tmp[..bank::SCRATCH])? {
+                return None;
+            }
+            true
+        }
+        REDUCE => {
+            let (frames, tmp) = pre.split_at_mut(prefix::FRAMES_BYTES);
+            let ok = bank::step(statement, proof, frames, &mut tmp[..bank::SCRATCH])?;
+            if ok {
+                b.copy_from_slice(&tmp[..BANK_OUTPUT]);
+                // Expand the last residual immediately, leaving BIND to
+                // check the lanes and derive the initial scalar.
+                if prefix::step(h, sched, statement, proof, b, pre)? {
+                    return None;
+                }
+            }
+            ok
+        }
+        BIND => {
+            let ok = prefix::step(h, sched, statement, proof, b, pre)?;
+            if ok {
+                pre[prefix::FRAMES_BYTES..][..suffix::SCRATCH_BYTES + scalar::SCRATCH].fill(0);
+            }
+            ok
+        }
+        OPEN | SCALAR => {
+            let result = prefix::result(sched, proof, pre)?;
+            let bank = b;
+            let work = &mut pre[prefix::FRAMES_BYTES..][..TEMP];
+            let (opening, rest) = work.split_at_mut(suffix::SCRATCH_BYTES);
+            if phase == OPEN {
+                suffix::crank(
+                    h,
+                    &result.boundary,
+                    proof.get(result.suffix_offset..)?,
+                    opening,
+                )?
+            } else {
+                match scalar::step(
+                    &mut rest[..scalar::SCRATCH],
+                    &result.point,
+                    &suffix::point(opening),
+                    result.eta,
+                    result.alpha,
+                    &bank[40..],
+                    suffix::projection(opening),
+                )? {
+                    None => false,
+                    Some(sum) if sum == suffix::terminal_scalar(opening) => true,
+                    Some(_) => return None,
+                }
+            }
+        }
+        _ => return None,
+    };
+    Some(phase + u8::from(done))
+}
