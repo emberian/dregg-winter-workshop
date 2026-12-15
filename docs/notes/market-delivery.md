@@ -13,13 +13,19 @@ Keep the inner encryption. The courier handles opaque fixed-size objects. A reci
 | Wallet | Both encrypted discovery frames in their original order | Pool, tree, memo digest, commitments, actual append positions, root, openings and local ownership. Check non-consumption before spending. |
 | Replacement watcher | Encrypted watch state for the new custodian | Expected latest digest from the controller, original lease terms, recipient custody and current ledger observations. A collection recommendation grants no spending authority. |
 
-The ticket handoff and the independent expectations are explicit test inputs. A real channel needs to authenticate the sender, bind the intended object and pool, and protect against rollback. The [discovery directory](../../dragons-breath/crates/dragons-breath-condenser/src/dead_drop/discovery.rs) allows 163 opaque bytes on an established channel, enough for the ticket. First contact has only 59 opaque bytes after the hybrid capsule and fixed fields. Establish the channel first, then deliver the ticket. Its current variants name a CoReceipt or salted leaf. A general courier should use a distinct, versioned delivery type if neither describes the object. Test overflow and redelivery before relying on unsolicited contact.
+The watcher’s ticket goes through the [scoped name resolver and a pinned recipient](authmesh-journeys.md#a-named-watcher). The wallet ticket and independent expectations are explicit test inputs. A real channel needs to authenticate the sender, bind the intended object and pool, and protect against rollback. The [discovery directory](../../dragons-breath/crates/dragons-breath-condenser/src/dead_drop/discovery.rs) allows 163 opaque bytes on an established channel, enough for the ticket. First contact has only 59 opaque bytes after the hybrid capsule and fixed fields. Establish the channel first, then deliver the ticket. Its current variants name a CoReceipt or salted leaf. A general courier should use a distinct, versioned delivery type if neither describes the object. Test overflow and redelivery before relying on unsolicited contact.
 
 ## Observed in the loopback test
 
 The watcher recovered a 2,126-byte handoff and recommended collecting 6 units for three ticks. A different custodian and a stale digest failed. Both wallets retrieved the same 4,272-byte encrypted pair. An unrelated append shifted the outputs to indices 2 and 3. The predicted placement and wrong memo hash failed. Fresh wallet instances recovered only their own amounts of 6 and 4. The watcher wallet found neither. The test supplies the append history separately and does not apply a settlement instruction.
 
 Pickup failed before freezing, succeeded through the fourth retained epoch and failed after eviction. A wallet could still validate its previously saved copy. The test does not establish durable replication across server restarts.
+
+## Recovering a courier submission
+
+The local `dragon_dead_drop submit` CLI keeps an owner-only outbox beside each ticket. Use a private directory for one ordered batch, and keep that directory across crashes. The pending record contains the original epoch, key and ciphertext. Retry with the same bytes, order, replica addresses and admission mode. A completed record can restore a missing ticket without posting again. A frozen unpaid post can be checked by private lookup. Preserve the pending record if the result remains ambiguous. Paid post recovery across rollover still requires separate reconciliation.
+
+The `pickup` command refuses an existing output path. The DPF mode accepts one `--pickup-credential FILE` per replica in replica order for admitted reads. Receipt, outbox and result files are private. Completion of an upload is independent of the board's retention period.
 
 ## Transport cost and lifetime
 

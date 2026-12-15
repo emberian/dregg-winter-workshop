@@ -12,6 +12,10 @@
 //!
 //! `dragon_dead_drop submit --replica A --replica B --out-dir DIR --result FILE... [--deposit-credential FILE...]`
 //! seals each file, posts it to both replicas and writes `DIR/ticket-<i>`.
+//! Use a private directory for one batch. Retry with the same ordered inputs
+//! and replicas. Keep hidden outbox files private, they contain decryption keys.
+//! Only hand the recipient their ticket. Use a new directory for a new batch.
+//! An interrupted paid post may have spent a stamp. No new credential is minted.
 //!
 //! `dragon_dead_drop rollover --replica A --admin-token HEX64 [--replica B --admin-token HEX64
 //! --sync-token HEX64 --sync-token HEX64]` freezes the active epoch immutably for PIR pickup and
@@ -20,6 +24,11 @@
 //! and quarantined on each replica), and freezes both under one fence digest.
 //!
 //! `dragon_dead_drop pickup --replica A [--replica B] --mode dpf|rlwe|xor --ticket FILE --out FILE`
+//! Publish privately without replacing other files. For paid DPF pickup, add
+//! one `--pickup-credential FILE` per replica in order.
+
+#[path = "dragon_dead_drop/delivery.rs"]
+mod delivery;
 
 use std::io::Write;
 use std::net::{SocketAddr, TcpListener};
@@ -29,7 +38,7 @@ use std::sync::Arc;
 use dragons_breath_condenser::dead_drop::{os_rng, Board};
 use dragons_breath_condenser::dead_drop_net::{
     pickup_dpf_tcp, pickup_rlwe_tcp, pickup_xor_tcp, rollover_replicated_with_admin_token,
-    rollover_tcp_with_admin_token, submit, submit_with_credential, unseal, Replica, ReplicaTokens, Ticket,
+    rollover_tcp_with_admin_token, pickup_dpf_tcp_with_credentials, unseal, Replica, ReplicaTokens, Ticket,
     DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_PIR_INFLIGHT,
 };
 use dregg_onion::stamps::{
@@ -150,18 +159,13 @@ fn run() -> Result<(), String> {
             if !credentials.is_empty() && credentials.len() != results.len() {
                 return Err("provide one --deposit-credential per --result, or none".into());
             }
+            if results.is_empty() || r[0] == r[1] {
+                return Err("submit requires a result and two distinct replicas".into());
+            }
             for (i, p) in results.iter().enumerate() {
                 let result = std::fs::read(p).map_err(|e| io(p, e))?;
-                let ticket = match credentials.get(i) {
-                    Some(path) => {
-                        let credential = std::fs::read(path).map_err(|e| io(path, e))?;
-                        submit_with_credential(r, &credential, &result)
-                    }
-                    None => submit(r, &result),
-                }
-                .map_err(|e| e.to_string())?;
-                let out = dir.join(format!("ticket-{i}"));
-                std::fs::write(&out, ticket.to_bytes()).map_err(|e| io(&out.display().to_string(), e))?;
+                let credential = credentials.get(i).map(|p| std::fs::read(p).map_err(|e| io(p,e))).transpose()?;
+                let out = delivery::submit_once(dir, i, r, &result, credential.as_deref())?;
                 println!("{}", out.display());
             }
             Ok(())
@@ -191,17 +195,34 @@ fn run() -> Result<(), String> {
             let r = args.replicas()?;
             let t = args.need("--ticket")?;
             let ticket = Ticket::from_bytes(&std::fs::read(t).map_err(|e| io(t, e))?).ok_or("not a ticket")?;
+            let out = std::path::Path::new(args.need("--out")?);
+            let credentials: Vec<_> = args.all("--pickup-credential").collect();
+            if credentials.is_empty() {
+                delivery::preflight(out, true)?;
+            } else {
+                if args.need("--mode")? != "dpf" || credentials.len() != 2 {
+                    return Err("paid pickup requires dpf and two --pickup-credential files".into());
+                }
+                delivery::preflight(out, false)?;
+            }
+            if r.len() == 2 && r[0] == r[1] {
+                return Err("pickup requires distinct replicas".into());
+            }
             let mut rng = os_rng();
             let sealed = match (args.need("--mode")?, r.as_slice()) {
+                ("dpf", [a,b]) if !credentials.is_empty() => {
+                    let ca = std::fs::read(credentials[0]).map_err(|e|io(credentials[0],e))?;
+                    let cb = std::fs::read(credentials[1]).map_err(|e|io(credentials[1],e))?;
+                    pickup_dpf_tcp_with_credentials([*a,*b], [&ca,&cb], &ticket.receipt, &mut rng)
+                }
                 ("dpf", [a, b]) => pickup_dpf_tcp([*a, *b], &ticket.receipt, &mut rng),
-                ("rlwe", [a, ..]) => pickup_rlwe_tcp(*a, &ticket.receipt, &mut rng),
+                ("rlwe", [a]) => pickup_rlwe_tcp(*a, &ticket.receipt, &mut rng),
                 ("xor", [a, b]) => pickup_xor_tcp([*a, *b], &ticket.receipt, &mut rng),
                 _ => return Err("--mode dpf|xor needs two --replica, --mode rlwe one".into()),
             }
             .map_err(|e| e.to_string())?;
             let plain = unseal(&ticket.key, ticket.receipt.epoch, &sealed).map_err(|e| e.to_string())?;
-            let out = args.need("--out")?;
-            std::fs::write(out, plain).map_err(|e| io(out, e))
+            delivery::publish(out, &plain)
         }
         c => Err(format!("unknown command {c}")),
     }
