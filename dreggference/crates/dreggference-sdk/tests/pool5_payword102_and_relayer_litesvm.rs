@@ -560,7 +560,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof1.proof_bytes,
-        85,
+        76,
     );
     let refund_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: refund_stmt1.pool_root,
@@ -605,7 +605,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        85,
+        76,
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -764,7 +764,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        85,
+        76,
     );
     send_meta(
         &mut svm,
@@ -895,7 +895,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &spend_proved.statements_root,
         ZK_RECEIPT_TIER,
         &spend_proved.proof_bytes,
-        55,
+        52,
     );
 
     // Negative: Relayer attempting to redirect `3,500` Token-2022 withdrawal to `relayer_hijack_tok` fails!
@@ -1128,7 +1128,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        61,
+        56,
     );
     let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
 
@@ -1268,7 +1268,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        61,
+        56,
     );
     let replay_err = send_err(
         &mut svm,
