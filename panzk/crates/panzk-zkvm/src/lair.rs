@@ -373,8 +373,9 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
     /// current one; when the class's `ratchet_min_drop` is positive the caller need not be the
     /// controller. The bounty is all-or-nothing with the ratchet: its terms are checked and its
     /// cell turn is settled on a staged copy of the ledger before the ratchet is submitted, and the
-    /// staged ledger replaces the live one only if the ratchet is accepted. A refused ratchet pays
-    /// nothing and leaves the ledger as it was.
+    /// host calls the latch only after all refusal checks. A latch error leaves the class, host
+    /// journal and ledger untouched, so the identical call can be retried. A refused ratchet
+    /// records only the refusal and signs nothing.
     pub fn ratchet_optimize_class(
         &mut self,
         call: &SignedCall<A::Folded>,
@@ -407,22 +408,26 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
                     &b.in_witnesses,
                     &b.bus_salt,
                 )?;
-                Some((ledger, rcpt))
+                Some((ledger, rcpt, b.max_new_measure))
             }
         };
-        let submitted = self.bushel.ratchet_bushel_vk(call)?;
-        let bounty = match (submitted.accepted(), staged) {
-            (Some(_), Some((ledger, rcpt))) => {
+        let mut bounty = None;
+        let submitted = self.bushel.ratchet_bushel_vk_with(call, |next| {
+            if let Some((ledger, rcpt, max_measure)) = staged {
+                // Bind the payout to the measure the host will actually install.
+                if next.current_measure > max_measure {
+                    return Err(LairError::BountyTermsUnmet("new measure above the bounty target"));
+                }
                 let digest = digest50(
                     b"lair.ratchet.bounty.v1",
                     &[&rcpt.bus_commit48, &rcpt.journal_head, &rcpt.post_state_commit],
                 );
                 let latch_entry = self.latch.emit(signer, digest)?;
                 self.pool5 = Some(ledger);
-                Some((rcpt, latch_entry))
+                bounty = Some((rcpt, latch_entry));
             }
-            _ => None,
-        };
+            Ok(())
+        })?;
         Ok(RatchetOutcome { submitted, bounty })
     }
 
@@ -643,8 +648,7 @@ mod tests {
         c
     }
 
-    #[test]
-    fn lair_ratchet_is_open_to_strangers_and_takes_only_ratchets() {
+    fn registered_ratchet_lair() -> (Lair<MacKeyring, CheapFloor>, MlDsa44VatSigner, MacKeyring) {
         let signer = MlDsa44VatSigner::from_seed([0x44; 32]);
         let mut k = MacKeyring::new();
         k.enroll(1, [1u8; 32]);
@@ -667,7 +671,12 @@ mod tests {
         let reg = signed_meta(&k, 1, 5, 0, HostOp::Register { genesis: genesis.clone(), cert: Vec::new() });
         let r = lair.bushel.register_bushel(&reg).unwrap();
         assert!(r.accepted().is_some(), "{:?}", r.refusal());
+        (lair, signer, k)
+    }
 
+    #[test]
+    fn lair_ratchet_is_open_to_strangers_and_takes_only_ratchets() {
+        let (mut lair, signer, k) = registered_ratchet_lair();
         let table = vec![crate::bushel_host::MethodEntry { selector: 1, circuit: [7u8; 50], confluent: false, reads_era: false }];
         let upgrade = signed_meta(&k, 2, 5, 1, HostOp::Meta(MetaOp::UpgradeVk { new_table: table.clone(), new_layout: [1u8; 50], cert: Vec::new() }));
         assert!(matches!(lair.ratchet_optimize_class(&upgrade, None, &signer), Err(LairError::NotARatchet)));
@@ -679,6 +688,126 @@ mod tests {
         let cls = lair.bushel.class(5).unwrap();
         assert_eq!((cls.vk, cls.current_measure, cls.controller), (table_digest(&table), 10, 1));
         assert_eq!(lair.latch.next_seq(), 0);
+    }
+
+    /// A shielded note transfer coupled to a real, signed cell state change.
+    fn funded_ratchet_bounty(signer: &MlDsa44VatSigner) -> (UnifiedPool5CellLedger, RatchetBounty) {
+        use crate::pool5_cell_port::{AnchorDepositReceipt, CellAuthorityPolicy, Pool5AssetRegistry};
+        use crate::prefix_umem::{BlindFrameSpine, VerifiedUmemTransition};
+        use dreggference_wire::pool5::{DrgPool5Note, pool5_owner_root, pool5_pk_prf};
+
+        let scope = [3; 32];
+        let mut registry = Pool5AssetRegistry::new();
+        let asset = registry.register_canonical_bushel_asset(&scope, 7).unwrap();
+        let mut ledger = UnifiedPool5CellLedger::new(3, scope, registry).unwrap();
+        ledger.enroll_deposit_anchor(signer.public_key());
+        let owner = |seed| pool5_owner_root(&pool5_pk_prf(&[seed; 32]), &[4; 32]);
+        let note = DrgPool5Note::standard(asset, 25, owner(1), [1; 24]);
+        let payout = DrgPool5Note::standard(asset, 25, owner(2), [2; 24]);
+        let deposit = AnchorDepositReceipt::sign_with_mldsa44(signer, [8; 32], scope, &note, 1).unwrap();
+        let (leaf_idx, root) = ledger.deposit_shielded_note(note, &deposit).unwrap();
+        let in_witnesses = vec![Pool5NoteSpendInput {
+            note,
+            leaf_idx,
+            sk_spend: [1; 32],
+            guardian_policy_root: [4; 32],
+            path: ledger.pool_tree().opening(leaf_idx).unwrap().0,
+        }];
+
+        let cell_id = (5, 1);
+        let leaf = |value| PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
+            carrier_digest: [value; 50],
+        });
+        let pre = PrefixRadixUmem::branch(leaf(1), leaf(2));
+        let post = PrefixRadixUmem::branch(leaf(3), leaf(2));
+        ledger.register_cell(cell_id, pre.root(), CellAuthorityPolicy::MlDsa44Key(signer.public_key()));
+        let spine = BlindFrameSpine::of_step(cell_id, &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
+        let authorized_turn = AuthorizedCellTurn::sign_mldsa44(
+            signer, cell_id, 1, vec![], VerifiedUmemTransition::PublicClimb(spine),
+        ).unwrap();
+        let bus_salt = [9; 32];
+        let (port, _) = Pool5CellValuePort::build_with_salt(
+            ledger.registry(), cell_id, pre.root(), post.root(), root, scope,
+            vec![], &in_witnesses, vec![payout], bus_salt,
+        ).unwrap();
+        (ledger, RatchetBounty {
+            class_id: 5,
+            max_new_measure: 10,
+            port,
+            authorized_turn,
+            in_witnesses,
+            bus_salt,
+        })
+    }
+
+    #[test]
+    fn lair_ratchet_bounty_signing_failure_is_atomic_and_retryable() {
+        use crate::bushel_host::{AuthFailure, MethodEntry, Refusal};
+
+        struct OfflineSigner<'a>(&'a MlDsa44VatSigner, std::cell::Cell<u32>);
+        impl WormholeSigner for OfflineSigner<'_> {
+            fn public_key(&self) -> [u8; MLDSA44_PK_LEN] {
+                self.0.public_key()
+            }
+            fn sign(&self, _: &[u8], _: &[u8]) -> Result<[u8; MLDSA44_SIG_LEN], CapTpError> {
+                self.1.set(self.1.get() + 1);
+                Err(CapTpError::SigningFailed)
+            }
+        }
+
+        let (mut lair, signer, k) = registered_ratchet_lair();
+        let (ledger, bounty) = funded_ratchet_bounty(&signer);
+        lair.attach_pool5_ledger(ledger);
+        let offline = OfflineSigner(&signer, std::cell::Cell::new(0));
+        let op = HostOp::Meta(MetaOp::RatchetOptimize {
+            new_table: vec![MethodEntry { selector: 1, circuit: [7; 50], confluent: false, reads_era: false }],
+            new_layout: [1; 50],
+            cert: vec![],
+        });
+        let original = lair.bushel.class(5).unwrap().clone();
+        let latch_head = lair.latch.head();
+
+        // Never sign a refused attempt at a sequence that a later success will reuse.
+        let stale = signed_meta(&k, 2, 5, 0, op.clone());
+        let refused = lair.ratchet_optimize_class(&stale, Some(&bounty), &offline).unwrap();
+        assert_eq!(refused.submitted.refusal(), Some(Refusal::Auth(AuthFailure::WrongSequence)));
+        assert!(refused.bounty.is_none());
+        assert_eq!(offline.1.get(), 0);
+        let head = lair.bushel.log_head();
+        assert_eq!(lair.bushel.log().len(), 2);
+
+        let call = signed_meta(&k, 2, 5, 1, op);
+        let err = lair.ratchet_optimize_class(&call, Some(&bounty), &offline).unwrap_err();
+        assert_eq!(err, LairError::LatchSigningFailed);
+        assert_eq!(offline.1.get(), 1);
+        assert_eq!(lair.bushel.class(5), Some(&original));
+        assert_eq!(lair.bushel.class_seq(5), Some(1));
+        assert_eq!(lair.bushel.log_head(), head);
+        assert_eq!(lair.bushel.log().len(), 2);
+        assert_eq!(lair.latch.head(), latch_head);
+        assert_eq!(lair.latch.next_seq(), 0);
+        assert!(lair.latch.history().is_empty());
+        let port = &bounty.port;
+        let ledger = lair.pool5.as_ref().unwrap();
+        assert_eq!(ledger.cell_root(port.cell_id), Some(port.pre_state_commit));
+        assert_eq!(ledger.pool_root(), port.pool_root);
+        assert!(!ledger.is_nullifier_spent(&port.in_nullifiers[0]));
+        assert!(!ledger.has_commitment(&port.out_commitments[0]));
+        assert!(ledger.journal().is_empty());
+
+        let retry = lair.ratchet_optimize_class(&call, Some(&bounty), &signer).unwrap();
+        assert!(retry.submitted.accepted().is_some());
+        assert_eq!(lair.bushel.class(5).unwrap().current_measure, 10);
+        assert_eq!(lair.bushel.class_seq(5), Some(2));
+        assert_eq!(lair.bushel.log().len(), 3);
+        let (receipt, entry) = retry.bounty.unwrap();
+        let ledger = lair.pool5.as_ref().unwrap();
+        assert_eq!(ledger.cell_root(port.cell_id), Some(port.post_state_commit));
+        assert!(ledger.is_nullifier_spent(&port.in_nullifiers[0]));
+        assert!(ledger.has_commitment(&port.out_commitments[0]));
+        assert_eq!(ledger.journal(), &[receipt]);
+        assert!(entry.verify(&signer.public_key()));
+        assert_eq!(lair.latch.history(), &[entry]);
     }
 
     #[test]
