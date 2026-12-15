@@ -316,6 +316,11 @@ pub struct SumcheckMap {
 
 impl SumcheckMap {
     pub fn build() -> Self {
+        Self::for_batch(BATCH_LANE_VARS)
+    }
+
+    fn for_batch(lane_vars: usize) -> Self {
+        let extra = BATCH_LANE_VARS - lane_vars;
         let mut cur = StepGadgets::layer1_layout().end_lane();
         let deg2_start = cur;
         fn take(cur: &mut usize, n: usize) -> usize {
@@ -323,14 +328,14 @@ impl SumcheckMap {
             *cur += n + 1;
             s
         }
-        let batch_inner = take(&mut cur, 12);
+        let batch_inner = take(&mut cur, 12 + extra);
         let keccak_in = take(&mut cur, KECCAK_IN_ROUNDS);
         let bshout_k = take(&mut cur, STEP_BSHOUT_LOG_K);
         let rf_sc0 = take(&mut cur, RF_I_VARS);
         let uni_inner = take(&mut cur, STEP_BIT_VARS);
         let pcs_ring_sc = take(&mut cur, STEP_WORD_VARS);
         let deg2_free = cur;
-        cur += DEG2_FREE_LANES;
+        cur += DEG2_FREE_LANES - extra;
         let deg2_end = cur;
 
         let deg2_lag_start = cur;
@@ -565,7 +570,13 @@ pub struct ParentSlots {
 
 impl ParentSlots {
     pub fn build() -> Self {
-        let sc = SumcheckMap::build();
+        Self::for_batch(BATCH_LANE_VARS)
+    }
+
+    /// Every bit traded from SIMD lanes doubles word width and row capacity.
+    /// The outer dimension stays 17 and the batch claim stays 18 variables.
+    pub(crate) fn for_batch(lane_vars: usize) -> Self {
+        let sc = SumcheckMap::for_batch(lane_vars);
 
         // Free slots on Deg-2 `[c0, c2]` lanes `sc.deg2_start .. sc.deg2_end` (`245` lanes):
         // - `const_slots` (`192 + CONST_SLOT7_LANES`): `slot 5` of `d0 .. d0 + 128` (`128`) + `slot 6` of
@@ -658,8 +669,8 @@ impl ParentSlots {
         let chal_slot_start = cur_slot as SlotId;
 
         let batch_tau_j = alloc_n(&mut cur_slot, 6);
-        let batch_tau_i = alloc_n(&mut cur_slot, 5);
-        let batch_tau_l = alloc_n(&mut cur_slot, BATCH_LANE_VARS);
+        let batch_tau_i = alloc_n(&mut cur_slot, 11 - lane_vars);
+        let batch_tau_l = alloc_n(&mut cur_slot, lane_vars);
         let batch_gamma = alloc1(&mut cur_slot);
 
         let keccak_r0 = alloc_n(&mut cur_slot, 11 + STEP_KECCAK_LOG_INSTANCES);
@@ -1011,6 +1022,10 @@ fn genesis_zero_trees() -> &'static (BinDigest, Vec<BinDigest>, BinDigest, Vec<B
 /// Build a canonical self-consistent all-zero dummy [`ParentProofInput`] used both by
 /// `StepVk::build()` (to capture exact static transcript structure) and by `height == 0` genesis steps!
 pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
+    genesis_dummy_for_batch(step_vk_digest, BATCH_LANE_VARS)
+}
+
+pub(crate) fn genesis_dummy_for_batch(step_vk_digest: Digest, lane_vars: usize) -> ParentProofInput {
     let (root0, canopy0, root1, canopy1) = genesis_zero_trees();
     let (root0, canopy0, root1, canopy1) = (*root0, canopy0.clone(), *root1, canopy1.clone());
 
@@ -1022,7 +1037,7 @@ pub fn build_genesis_dummy_parent(step_vk_digest: Digest) -> ParentProofInput {
     let batch = SimdWordAndProof {
         outer: vec![vec![BinExt::ZERO; 3]; 17],
         finals: [BinExt::ZERO; 3],
-        inner: vec![[BinExt::ZERO; 2]; 12],
+        inner: vec![[BinExt::ZERO; 2]; 18 - lane_vars],
         seg_val: BinExt::ZERO,
     };
 
@@ -1135,7 +1150,13 @@ pub fn record_parent_transcript(
     parent: &ParentProofInput,
 ) -> Result<ParentTranscriptTrace, &'static str> {
     let keccak = &parent.keccak;
-    if keccak.variant() != Variant::TurboShake12
+    let lane_vars = slots.batch_tau_l.len();
+    let inner_rounds = 18 - lane_vars;
+    let lane_start = 17 - lane_vars;
+    if parent.batch.outer.len() != 17
+        || parent.batch.outer.iter().any(|row| row.len() != 3)
+        || parent.batch.inner.len() != inner_rounds
+        || keccak.variant() != Variant::TurboShake12
         || keccak.num_instances() != STEP_KECCAK_INSTANCES
         || keccak.layers().len() != KECCAK_GKR_LAYERS
         || keccak.layers().iter().any(|lp| lp.packs.len() != 2 * KECCAK_PACK_ROUNDS)
@@ -1236,7 +1257,7 @@ pub fn record_parent_transcript(
         out
     };
     rec.absorb_const_digest32(&batch_sys_digest);
-    rec.absorb_const_word(BATCH_LANE_VARS as u64);
+    rec.absorb_const_word(lane_vars as u64);
     rec.absorb_const_word(segs.batch.0 as u64);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_j);
     let _ = squeeze_vec(&mut rec, segs.alg_main, &slots.batch_tau_i);
@@ -1250,7 +1271,7 @@ pub fn record_parent_transcript(
     rec.absorb_witness_exts(segs.alg_main, slot_word(slots.batch_finals[0]), &parent.batch.finals);
     let _ = squeeze_to_slot(&mut rec, segs.alg_main, slots.batch_gamma);
 
-    let mut batch_rho_step = Vec::with_capacity(12);
+    let mut batch_rho_step = Vec::with_capacity(inner_rounds);
     for (k, msg) in parent.batch.inner.iter().enumerate() {
         rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_inner + k, 1), msg);
         batch_rho_step.push(squeeze_to_loc(&mut rec, segs.alg_main, slots.sc.batch_inner + k, 3));
@@ -1376,13 +1397,13 @@ pub fn record_parent_transcript(
     // Absorb 5 prior claims `(z, v)` directly from their existing challenge/value witness slots + constant selector bits!
     rec.absorb_const_count(STEP_NUM_PRIOR_CLAIMS);
 
-    // Prior claim 0: `batch` (`word_vars = 6, row_vars = 5, lane_vars = 6 -> 18` bit vars)
+    // Prior claim 0: inner challenges followed by lane challenges, 18 coordinates.
     {
-        for k in 0..12 {
+        for k in 0..inner_rounds {
             rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_inner + k, 3), &batch_rho_step[k..k + 1]);
         }
-        for k in 0..6 {
-            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_outer + 11 + k, 4), &batch_r_outer[11 + k..12 + k]);
+        for k in lane_start..17 {
+            rec.absorb_witness_exts(segs.alg_main, loc_word(slots.sc.batch_outer + k, 4), &batch_r_outer[k..k + 1]);
         }
         rec.absorb_const_exts(&sel_const_exts(segs.batch, 18, 0));
         rec.absorb_witness_exts(segs.alg_main, slot_word(slots.batch_seg_val), &[parent.batch.seg_val]);

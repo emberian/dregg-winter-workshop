@@ -137,14 +137,16 @@ pub fn try_compile_parent_verifier_vm(
     let beta_0_rho = vm.tilde_beta_frob(0, &uni_rho[..SLOT_BIT_VARS]);
 
     // --------------------------------------------------------------------------------------------
-    // 1. Parent Coprocessor 0: `SimdWordAndCo` (`S_BATCH`, 22 rows, 64 words, 64 lanes)
+    // 1. Parent Coprocessor 0: `SimdWordAndCo` (`S_BATCH`, 4096 words)
     // --------------------------------------------------------------------------------------------
     let batch_r_outer = SumcheckMap::deg3_chals(sc.batch_outer, 17);
-    let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, 12);
+    let lane_start = 17 - slots.batch_tau_l.len();
+    let inner_rounds = 18 - slots.batch_tau_l.len();
+    let batch_rho_step = SumcheckMap::deg2_chals(sc.batch_inner, inner_rounds);
     {
         let r_j = &batch_r_outer[0..6];
-        let r_i = &batch_r_outer[6..11];
-        let rho_lane = &batch_r_outer[11..17];
+        let r_i = &batch_r_outer[6..lane_start];
+        let rho_lane = &batch_r_outer[lane_start..];
 
         vm.assert_zero_if_nz(SumcheckMap::deg2_init(sc.batch_outer));
         let eq_j = vm.eq_eval(&slots.batch_tau_j, r_j);
@@ -185,7 +187,7 @@ pub fn try_compile_parent_verifier_vm(
 
         // `eval_step_weight` grouped by `(word_idx, op)`.
         let rho_step_j = &batch_rho_step[..6];
-        let rho_step_w = &batch_rho_step[6..12];
+        let rho_step_w = &batch_rho_step[6..];
         let eq_rho_w = vm.eq_table(rho_step_w);
         let side_g = [vm.one(), g, g2];
         let mut op_sb_cache: HashMap<u32, SlotId> = HashMap::new();
@@ -216,7 +218,7 @@ pub fn try_compile_parent_verifier_vm(
         }
         let w_rho = vm.dot(&wa, &wb);
         let exp_inner = vm.mul(w_rho, slots.batch_seg_val);
-        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, 12), exp_inner);
+        vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, inner_rounds), exp_inner);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -824,10 +826,10 @@ pub fn try_compile_parent_verifier_vm(
 
         // (i) 5 prior claims weights (`sc_prior[i] * seg_sel * eq_eval(z_local, rho_local)`).
         {
-            // Prior 0: `batch` (`batch_rho_step[12] || batch_r_outer[11..17]`)
+            // Prior 0: `batch` (`batch_rho_step || batch_r_outer[lane_start..]`)
             let mut z0 = Vec::with_capacity(18);
             z0.extend_from_slice(&batch_rho_step);
-            z0.extend_from_slice(&batch_r_outer[11..17]);
+            z0.extend_from_slice(&batch_r_outer[lane_start..]);
             let eq0 = vm.eq_eval(&z0, &uni_rho[..18]);
             let sel0 = seg_selector_eq(&mut vm, layout, segs.batch, &uni_rho);
             let s0 = vm.mul(sc_prior[0], sel0);

@@ -34,7 +34,7 @@ use crate::circuit_layout::{
     SW_W_L_SH, SW_W_L_T0, SW_W_L_T1, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
     SW_W_QIDX, SW_W_RAW_Q, SW_W_TOP0, SW_W_TOP1, SW_W_TW0_BASE, SW_W_TW0_SUB, SW_W_TW5_ALIGNED,
     SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, WF_PAIR_BASE,
-    verifier_coprocessors, build_genesis_dummy_parent, build_step_layout, build_step_pcs_params,
+    verifier_coprocessors, genesis_dummy_for_batch, build_step_layout, build_step_pcs_params,
     genesis_zero_subtree_siblings, record_parent_transcript,
 };
 use crate::circuit_vm::try_compile_parent_verifier_vm;
@@ -370,13 +370,14 @@ impl StepVk {
             Some((sys, ports)) => (sys, Some(ports)),
             None => (crate::receipt_step::receipt_slot_word_system(), None),
         };
-        let slots = ParentSlots::build();
+        let lane_vars = 12 - batch_sys.transparent_word_vars();
+        let slots = ParentSlots::for_batch(lane_vars);
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
 
         // 1. Replay the dummy parent transcript to capture exact static word-duplex call schedule,
         //    `const_runs`, `witness_spans`, and `squeeze_dst_spans`.
-        let dummy_parent = build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
+        let dummy_parent = genesis_dummy_for_batch([0u8; DIGEST_BYTES], lane_vars);
         let trace = record_parent_transcript(
             &layout,
             &segs,
@@ -1645,7 +1646,7 @@ fn build_links(
 
     // 2. Only these links depend on the application.
     match ports {
-        Some(ports) => ports.link(&mut lr, segs.batch, segs.words,
+        Some(ports) => ports.link(&mut lr, segs.batch, segs.words, 12 - slots.batch_tau_l.len(),
             SW_CTRL_LANE * 32 + CTRL_PREV_STATE, SW_SELF_WORDS_LANE * 32 + 11),
         None => link_receipt_chain(&mut lr, segs, kp, k_out_base),
     }
@@ -2304,13 +2305,13 @@ pub fn synthesize_step_witness(
         return Err(StepError::BadStatement("current_state mismatch with batch execution"));
     }
 
-    let slots = core::array::from_fn(|i| absorbed[i].slot);
+    let slots: [_; BATCH_LANES] = core::array::from_fn(|i| absorbed[i].slot);
     let openings = core::array::from_fn(|i| match i {
         BATCH_LANES => prev.opening,
         i if i == BATCH_LANES + 1 => genesis.opening,
         _ => absorbed[i].tip.opening,
     });
-    synthesize_application(vk, stmt, prev_state, &slots, Some(&openings), parent_opt)
+    synthesize_application(vk, stmt, prev_state, slots.as_flattened(), Some(&openings), parent_opt)
 }
 
 /// Both applications use the identical recursive verifier and PCS. The
@@ -2319,7 +2320,7 @@ pub(crate) fn synthesize_application(
     vk: &StepVk,
     stmt: &StepStmt,
     prev_state: &[u8; 32],
-    batch: &[[u64; 64]; BATCH_LANES],
+    batch: &[u64],
     openings: Option<&[[u64; 40]; RECEIPT_PERMS]>,
     parent_opt: Option<&ParentProofInput>,
 ) -> Result<Vec<u64>, StepError> {
@@ -2331,7 +2332,7 @@ pub(crate) fn synthesize_application(
         if *prev_state != stmt.genesis_state || stmt.total_txs != BATCH_LANES as u64 {
             return Err(StepError::BadStatement("invalid genesis statement"));
         }
-        owned_dummy = build_genesis_dummy_parent(vk.step_vk_digest);
+        owned_dummy = genesis_dummy_for_batch(vk.step_vk_digest, vk.slots.batch_tau_l.len());
         &owned_dummy
     } else {
         let p = parent_opt.ok_or(StepError::BadParent("height >= 1 requires parent proof"))?;
@@ -2372,7 +2373,7 @@ pub(crate) fn synthesize_application(
     let sc = &slots.sc;
     let mut words = vec![0u64; layout.words()];
 
-    words[layout.word_range(segs.batch)].copy_from_slice(batch.as_flattened());
+    words[layout.word_range(segs.batch)].copy_from_slice(batch);
 
     // 4. Fill `S_WORDS` control plane, queries, `parent_stmt` bytes/words, `self_stmt` words.
     let mut pos0s = Vec::with_capacity(STEP_Q);
@@ -2988,7 +2989,7 @@ pub(crate) fn synthesize_application(
             let g = rd(am, slots.batch_gamma);
             let g2 = g.square();
             let eq_rj = dsig_binfield::poly::eq_table(&trace.batch_r_outer[..6]);
-            let eq_ri = dsig_binfield::poly::eq_table(&trace.batch_r_outer[6..11]);
+            let eq_ri = dsig_binfield::poly::eq_table(&trace.batch_r_outer[6..17 - slots.batch_tau_l.len()]);
             let mut cs = BinExt::ZERO;
             for i in 0..vk.batch_sys.num_rows() {
                 let [ca, cb, cc] = vk.batch_sys.consts[i];
@@ -3120,7 +3121,7 @@ pub(crate) fn synthesize_application(
         fill_sumcheck_deg2(am, sc.pcs_ring_sc, sigma_val, &chain_msgs, &trace.pcs_r_prime);
 
         // Deg-2 block boundary lanes (`batch_inner -> keccak_in -> bshout_k -> rf_sc0 -> uni_inner -> pcs_ring_sc`).
-        fill_sumcheck_deg2_boundary(am, sc.batch_inner + 12, batch_inner_fin, kg_in_init);
+        fill_sumcheck_deg2_boundary(am, sc.batch_inner + trace.batch_rho_step.len(), batch_inner_fin, kg_in_init);
         fill_sumcheck_deg2_boundary(am, sc.keccak_in + KECCAK_IN_ROUNDS, kg_end_in, bs_p.read);
         fill_sumcheck_deg2_boundary(am, sc.bshout_k + STEP_BSHOUT_LOG_K, bshout_k_fin, rf_p.w_eval);
         fill_sumcheck_deg2_boundary(am, sc.rf_sc0 + RF_I_VARS, rf_sc0_fin, uni_inner_init);
@@ -3456,7 +3457,7 @@ mod tests {
         let slots = ParentSlots::build();
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
-        let dummy_parent = build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
+        let dummy_parent = crate::circuit_layout::build_genesis_dummy_parent([0u8; DIGEST_BYTES]);
         let trace = record_parent_transcript(
             &layout, &segs, &pcs_params, &batch_sys, &slots, &[0u8; DIGEST_BYTES], &dummy_parent,
         ).unwrap();

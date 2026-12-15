@@ -20,7 +20,7 @@ use crate::circuit_layout::{
     CANOPY_DEPTH, CANOPY_LEAVES, ParentProofInput, STEP_PROTOCOL_LABEL,
 };
 use crate::receipt_step::{BushelReceipt, ReceiptChainTip, ReceiptStepError, execute_receipt_batch};
-use crate::stmt::{BATCH_LANE_VARS, BATCH_LANES, STEP_STMT_WIRE_BYTES, StepStmt};
+use crate::stmt::{BATCH_LANES, STEP_STMT_WIRE_BYTES, StepStmt};
 use crate::unified::{UnifiedStepCo, UnifiedStepProof};
 
 /// Canonical 4-byte wire tag for [`SheetpanStepProof::to_bytes`].
@@ -255,7 +255,7 @@ pub fn prove_sheetpan_step_from_witness(
     )
     .map_err(|e| StepError::Prover(format!("commit_with_params failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, BATCH_LANE_VARS)
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Prover(format!("batch_co init failed: {e:?}")))?;
     let batch = sp
         .run(&batch_co, &mut rng, &mut t)
@@ -343,7 +343,7 @@ pub fn verify_sheetpan_step(vk: &StepVk, proof: &SheetpanStepProof) -> Result<()
     )
     .map_err(|e| StepError::Verifier(format!("new_with_params failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, BATCH_LANE_VARS)
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Verifier(format!("batch_co init failed: {e:?}")))?;
     sv.run(&batch_co, &proof.batch, &mut t)
         .map_err(|e| StepError::Verifier(format!("batch verify failed: {e:?}")))?;
@@ -397,7 +397,7 @@ pub fn prove_sheetpan_akita_tip(
     )
     .map_err(|e| StepError::Prover(format!("akita commit failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, BATCH_LANE_VARS)
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Prover(format!("batch_co init failed: {e:?}")))?;
     let batch = sp
         .run(&batch_co, &mut rng, &mut t)
@@ -449,7 +449,7 @@ pub fn verify_sheetpan_akita_tip(
     )
     .map_err(|e| StepError::Verifier(format!("akita verifier init failed: {e:?}")))?;
 
-    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, BATCH_LANE_VARS)
+    let batch_co = SimdWordAndCo::new(&vk.layout, "batch", &vk.batch_sys, vk.slots.batch_tau_l.len())
         .map_err(|e| StepError::Verifier(format!("batch_co init failed: {e:?}")))?;
     sv.run(&batch_co, &proof.batch, &mut t)
         .map_err(|e| StepError::Verifier(format!("akita batch verify failed: {e:?}")))?;
