@@ -1,4 +1,5 @@
 import PanZk.Zkvm.FixedPointSemVmSpec
+import PanZk.Zkvm.FpBank
 
 /-!
 # `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 13-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
@@ -91,9 +92,9 @@ def mulLir6SP (lir q : Nat) : SP Nat := do
   r ← SP.mux (← SP.eq lir (← SP.const 6#64)) q6 r
   return r
 
-/-- Region 1 (`fp_duplex_row`, `ncarry = 30`): replays `0x30` word-duplex blocks and authenticates
+/-- Region 1 (`fp_duplex_row`, `ncarry = 32`): replays `0x30` word-duplex blocks and authenticates
 aligned 25-word child `DuplexState` handoff snapshots whenever `snapshotCell != 0`. -/
-def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 30 do
+def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 32 do
   let one ← SP.const 1#64; let z ← SP.const 0#64
   let two ← SP.const 2#64; let seventeen ← SP.const 17#64
   let dom30 ← SP.const 0x30#64; let hi80 ← SP.const 0x8000000000000000#64
@@ -104,6 +105,11 @@ def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 30 do
   let aCur ← SP.carryIn 25; let oCur ← SP.carryIn 26
   let pDuplex ← SP.carryIn 27; let pAbsorbed ← SP.carryIn 28; let pSqueezed ← SP.carryIn 29
 
+  -- A sequential node starts at phase 1. Odd phases expect a fresh
+  -- child and even phases continue it up to its opening snapshot. Phase
+  -- zero leaves parallel/Twist framing and the matrix grammar separate.
+  let phase ← SP.carryIn 30; let bounds ← SP.carryIn 31
+  let sequential ← SP.neZero phase
   -- A zero descriptor pointer selects the matrix grammar. In this mode
   -- idx is the number of rounds and nDuplex is the remaining prefix length.
   -- Squeeze exactly at the prefix boundary and after each 10-word round.
@@ -153,18 +159,31 @@ def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 30 do
 
   let hasSnap ← SP.neZero snapshotCell
   let snapWords ← readCells hasSnap snapshotCell 13
-  let badSnap ← SP.and hasSnap (← neqWords snapWords (out ++ [z]))
+  -- Keep the child start and its first squeeze end in the snapshot's
+  -- alignment word. Every earlier non-squeeze call must have been full.
+  let starts ← SP.and sequential rstMask
+  let firstEnd ← SP.shr bounds 32
+  let inPrefix ← SP.or starts (← SP.isZero firstEnd)
+  let firstDraw ← SP.and sequential (← SP.and inPrefix sqMask)
+  let baseBounds ← SP.mux starts aCur bounds
+  let nextBounds ← SP.or baseBounds (← SP.and firstDraw (← SP.shl nextACur 32))
+  let nextPhase ← SP.add phase (← SP.and sequential (← SP.or resetFlag (← SP.and hasSnap one)))
+  let badStream ← SP.and sequential (← orAll [
+    ← SP.xor rstMask (← SP.bit0 phase), ← SP.and rstMask hasSnap,
+    ← SP.and (← SP.isZero isSqueeze) (← SP.ltu blkLen (← SP.const 16#64)),
+    ← SP.and hasSnap (← SP.isZero firstEnd)])
+  let badSnap ← SP.and hasSnap (← neqWords snapWords (out ++ [nextBounds]))
 
   SP.trapIf (← orAll [← SP.isZero okRst, ← SP.isZero okSq, ← SP.isZero okLen,
-    badIdx0, badRstEmpty, badFmt, badSq, badSnap,
+    badIdx0, badRstEmpty, badFmt, badSq, badSnap, badStream,
     ← SP.and generic (← SP.neZero (← SP.shr drawEnd 32))])
   let nextOCur ← SP.add oCur isSqueeze
   let idx1 ← SP.addK idx 1#64
   let more ← SP.mux matrix (← SP.isZero (← SP.ltu idx nextOCur)) (← SP.ltu idx1 nDuplex)
   let nextIdx ← SP.mux matrix idx idx1
   let nextLen ← SP.mux matrix (← SP.sub nDuplex prefixLen) nDuplex
-  let r ← SP.callNext more selfId nextIdx nextLen (out ++ [nextACur, nextOCur, pDuplex, pAbsorbed, pSqueezed])
-  SP.mux more r nextOCur
+  let r ← SP.callNext more selfId nextIdx nextLen (out ++ [nextACur, nextOCur, pDuplex, pAbsorbed, pSqueezed, nextPhase, nextBounds])
+  SP.mux more r (← SP.or nextOCur (← SP.shl nextPhase 32))
 
 /-- Region 2 (`fp_sponge17_row`, `ncarry = 26`): dynamic-length 17-word-rate `TurboSHAKE256`
 (`Keccak-p[1600, 12]`) hashing any dynamic arena slice `(curWordOff, remWords)` under `domByte`. -/
@@ -354,7 +373,8 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let pDigPtr ← SP.callC one spId (← SP.add pAbsorbed aParamsOff) descLen
     (List.replicate 25 z ++ [← SP.const 0x2D#64])
   let (pd0, pd1, pd2, pd3) ← SP.hashRead one pDigPtr
-  let snapSt := (← readCells one snapCell 13).take 25
+  let snap ← readCells one snapCell 13
+  let snapSt := snap.take 25
   let root6 ← arenaWordsDyn one (← SP.add pAbsorbed aRootOff) 6
   let batchVal5 ← arenaWordsDyn one (← SP.add pAbsorbed aBatchValOff) 5
   let openHead35 ← arenaWordsDyn one openMsgBase 35
@@ -385,6 +405,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
     ← SP.neZero (← SP.shr aBatchValOff 32), ← SP.neZero (← SP.shr rhoIdx 31),
     ← SP.ltu childDraws endDraw, ← neqWords [gammaEnd] [msgPtr],
     ← neqWords [countEnd] [← SP.sub aBatchValOff msgWords]])
+  FpBank.checkBankDraw rhoIdx bitVars aBatchValOff snapCell pAbsorbed pSqueezed gammaCall
   let initial ← SP.callC one (← SP.const 12#64) z nClaims
     (List.replicate 5 z ++ [msgPtr, gammaPtr])
   let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ (← unpackExt5 one initial) ++ [nextCall])
@@ -410,6 +431,54 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   -- transition or exactly [receipt for n-1, transition]. The leaf book
   -- settles H(pre,post). The old receipt must bind its own positive count.
   let sequential ← SP.bit0 chainMode
+  -- With at most two children, the predecessor's end is always the
+  -- first descriptor's final value plus five words. The bank handoff
+  -- pins this child's snapshot to the call immediately after its last ρ.
+  let (_, prevBatchEnd) ← SP.consRead (← SP.and sequential notFirst) (← SP.addK pChildren 4#64)
+  let streamStart ← SP.mux isFirst z (← SP.addK prevBatchEnd 5#64)
+  let streamHeader ← arenaWordsDyn sequential (← SP.add pAbsorbed streamStart) 10
+  let firstDrawEnd ← SP.addK aRootOff 8#64
+  let runSeg ← arenaWordsDyn sequential (← SP.add pAbsorbed (← SP.addK aRootOff 6#64)) 2
+  let shapeCount ← arenaWordsDyn sequential (← SP.add pAbsorbed (← SP.addK aUnifOff 3#64)) 1
+  let shapeEnd ← SP.add (← SP.addK aUnifOff 4#64) (← SP.add childCops (← SP.shl childCops 1))
+  let expectedBounds ← SP.or streamStart (← SP.shl firstDrawEnd 32)
+  let fmt ← SP.const (BitVec.ofNat 64 Dsig.Spine.BinPcsVerify.Transcript.formatWord)
+  -- `BinTranscript::new(PROTOCOL_ZK)` and uniform mode, little endian.
+  let badPrefix ← neqWords streamHeader [fmt, ← SP.const 24#64, ← SP.const 0x6b7a2d6b7a6e6170#64,
+    ← SP.const 0x762d6d65732f6d76#64, ← SP.const 0x3031762f6b7a2f6d#64,
+    ← SP.const 28#64, ← SP.const 0x6970732d67697364#64, ← SP.const 0x63702f6b7a2f656e#64,
+    ← SP.const 0x726f66696e752f73#64, ← SP.const 0x31762f6d#64]
+  let large ← orAll (← [streamStart, childCops, aStmtHdrOff, stmtTotalWords, firstDrawEnd].mapM
+    fun w => do SP.neZero (← SP.shr w 31))
+  SP.trapIf (← SP.and sequential (← orAll [
+    large, badPrefix, ← neqWords runSeg [z, z], ← neqWords shapeCount [childCops],
+    ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 3#64), ← SP.ltu start firstDrawEnd,
+    ← neqWords [snap.getD 25 z, aParamsOff, aUnifOff, aProfOff, aRootOff]
+      [expectedBounds, ← SP.addK streamStart 10#64, ← SP.add aParamsOff descLen,
+       ← SP.addK (← SP.add aStmtHdrOff stmtTotalWords) 1#64, ← SP.addK aProfOff 1#64]]))
+  -- Bind this child's shape table to its first coprocessor. The
+  -- plain entry circuits both use four row and five word variables.
+  -- Run + segment, then 10*3 outer coefficients, three finals,
+  -- 11*2 inner coefficients and the masked segment evaluation.
+  let (_, pCops) ← SP.consRead sequential (← SP.const 5#64)
+  let entry ← readCells sequential (← SP.add pCops (← mul5NoMulSP cumCops)) 5
+  let run ← SP.addK aRootOff 6#64
+  let segValOff ← SP.addK run 277#64
+  let segVal ← arenaWordsDyn sequential (← SP.add pAbsorbed segValOff) 5
+  let firstClaim ← arenaWordsDyn sequential (← SP.addK (← SP.add pAbsorbed start) 1#64) 5
+  let entryShape ← neqWords ((entry.take 7) ++ entry.drop 8)
+    [one, z, z, ← SP.const 56#64, one, run, ← SP.addK run 287#64,
+      ← SP.addK aUnifOff 2#64, ← SP.addK aParamsOff 1#64]
+  let layoutHdr ← arenaWordsDyn sequential (← SP.add pAbsorbed shapeEnd) 5
+  -- The first segment of every ordinary SemVM layout is `entry`.
+  let layoutVars := layoutHdr.getD 0 z
+  SP.trapIf (← SP.and sequential (← orAll [
+    entryShape, ← neqWords firstClaim segVal,
+    ← SP.ltu start (← SP.addK run 297#64),
+    ← SP.ltu aStmtHdrOff (← SP.addK shapeEnd 7#64),
+    ← SP.ltu layoutVars (← SP.const 11#64), ← SP.ltu (← SP.const 40#64) layoutVars,
+    ← SP.isZero (layoutHdr.getD 1 z),
+    ← neqWords (layoutHdr.drop 2) [← SP.const 5#64, ← SP.const 0x7972746e65#64, ← SP.const 11#64]]))
   let isStep ← SP.ltu one steps
   let wantRec ← SP.and isFirst isStep
   let badShape ← SP.xor wantRec recMask
@@ -459,7 +528,7 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
   let cw ← readCells one (← SP.add pCops (← mul5NoMulSP gIdx)) 5
   let isFirst := cw.getD 0 z; let isLast := cw.getD 1 z; let famTag := cw.getD 2 z
   let sends := cw.getD 3 z; let products := cw.getD 4 z; let aRunOff := cw.getD 5 z
-  let aCrossOff := cw.getD 6 z; let oSealOff := cw.getD 7 z
+  let aCrossOff := cw.getD 6 z; let sealIdx := cw.getD 7 z
   let aNumMasksOff := cw.getD 8 z; let aBvOff := cw.getD 9 z
 
   let okF ← SP.ltu isFirst two; let okL ← SP.ltu isLast two
@@ -473,8 +542,7 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
   let badRun ← neqWords streamRun [effRun]
 
   let hasProd ← SP.neZero products
-  let badProdOff ← SP.and hasProd (← SP.isZero (← SP.ltu aRunOff aCrossOff))
-  let _ ← arenaWordsDyn hasProd (← SP.add (← SP.shl pSqueezed 1) oSealOff) 5
+  FpBank.checkSeal hasProd products aRunOff aCrossOff sealIdx pAbsorbed pSqueezed
 
   let p3 ← SP.add (← SP.shl products 1) products
   let rawSlots ← SP.add sends p3
@@ -487,13 +555,34 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
   let wantMasks ← SP.add nextBase (← SP.shl (bvW.getD 0 z) 1)
   let badMasks ← SP.and lMask (← neqWords [wantMasks] [nmW.getD 0 z])
 
+  -- One hidden-shape block per coprocessor. All runs of a sequential
+  -- child must use the same UniformPlan, in the order bound in its
+  -- shape vector. A product-bearing run ends with p opened values.
+  let (mode, _) ← SP.consRead one (← SP.const 19#64)
+  let sequential ← SP.bit0 mode
+  let shapeBase ← SP.addK (← SP.add pAbsorbed aNumMasksOff) 1#64
+  let nRuns := (← arenaWordsDyn sequential shapeBase 1).getD 0 z
+  let runShape ← arenaWordsDyn sequential (← SP.addK (← idx3 shapeBase effRun) 1#64) 3
+  let continueRun ← SP.and sequential (← SP.isZero lMask)
+  let nextCop ← SP.addK (← SP.add pCops (← mul5NoMulSP gIdx)) 5#64
+  let (nextNm, nextBv) ← SP.consRead continueRun (← SP.addK nextCop 4#64)
+  let (_, nextRunOff) ← SP.consRead continueRun (← SP.addK nextCop 2#64)
+  let nextIdx ← SP.addK effRun 1#64
+  let openedEnd ← SP.add aCrossOff (← SP.shl (← mul5NoMulSP products) 1)
+  SP.trapIf (← SP.and sequential (← orAll [
+    ← SP.neZero (← SP.shr sends 32), ← SP.neZero (← SP.shr aRunOff 32),
+    ← neqWords runShape [one, one, ← SP.subK slots 1#64],
+    ← SP.xor lMask (← SP.eq nextIdx nRuns), ← SP.ltu nRuns nextIdx,
+    ← SP.and continueRun (← orAll [
+      ← neqWords [aNumMasksOff, aBvOff] [nextNm, nextBv],
+      ← SP.isZero (← SP.ltu aRunOff nextRunOff),
+      ← SP.and hasProd (← neqWords [openedEnd] [nextRunOff])])]))
   let g1 ← SP.addK gIdx 1#64; let more ← SP.ltu g1 nCops
   let badFinalLast ← SP.and (← SP.isZero more) (← SP.isZero isLast)
   SP.trapIf (← orAll [← SP.isZero okF, ← SP.isZero okL, badBoundary, ← SP.isZero okFam,
-    badRun, badProdOff, badMasks, badFinalLast])
+    badRun, badMasks, badFinalLast])
 
-  let nextRun ← SP.addK effRun 1#64
-  let r ← SP.callNext more selfId g1 nCops [isLast, nextRun, nextBase, pCops, pAbsorbed, pSqueezed]
+  let r ← SP.callNext more selfId g1 nCops [isLast, nextIdx, nextBase, pCops, pAbsorbed, pSqueezed]
   SP.mux more r nextBase
 
 /-- Reverse Horner on the absorbed child claim constants. The count
@@ -635,7 +724,7 @@ def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
     ← SP.neZero (← SP.shr (gw.getD 1 z) 32), ← SP.ltu aHeadOff five,
     ← SP.and isMulti (← SP.or badCtx (← SP.ltu aFvalOff (← SP.add msgWords aClaimsOff)))])
   let _ ← SP.callC isMulti (← SP.const 1#64) nVars (← SP.sub msgPtr ctxPtr)
-    (List.replicate 25 z ++ [z, z, z, ctxPtr, alphaCell])
+    (List.replicate 25 z ++ [z, z, z, ctxPtr, alphaCell, z, z])
   let alphaPtr ← SP.shl alphaCell 1
   let rhoPtr ← SP.addK alphaPtr 6#64
   SP.trapIf (← orAll [← SP.and isMulti (← SP.ltu aFvalOff msgWords),
@@ -704,7 +793,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let claimedRoot ← readCells one rootCell 2
 
   let draws ← SP.callRow0 one 1 z nDuplex
-    (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
+    (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed, chainMode, z])
   let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
   let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
     (selfBook.getD 3 z) (selfBook.getD 4 z) (selfBook.getD 5 z)
@@ -722,7 +811,9 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let (po0, po1, po2, po3) ← SP.hashRead one pPo
 
   let _ ← SP.callRow0 one 5 z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
-  SP.trapIf (← neqWords [draws] [childDraws])
+  let wantPhase ← SP.and (← SP.bit0 chainMode) (← SP.addK (← SP.shl nChildren 1) 1#64)
+  SP.trapIf (← orAll [← SP.neZero (← SP.shr childDraws 31), ← SP.neZero (← SP.shr pAbsorbed 32),
+    ← neqWords [draws] [← SP.or childDraws (← SP.shl wantPhase 32)]])
   let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, z]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr
 
