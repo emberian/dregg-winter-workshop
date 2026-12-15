@@ -17,9 +17,9 @@ try {
     await page.goto(vite.resolvedUrls.local[0]+"#lab");
     const owner=await page.evaluate(async seed=>{
       const {VaultWasm}=await import("/src/vault.ts");
-      const {bytesToHex}=await import("/src/encoding.ts");
+      const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");
       const vault=await VaultWasm.load({threads:1});
-      const {ownerRoot}=await vault.open(new Uint8Array(32).fill(seed));
+      const {ownerRoot}=await vault.open(typeof seed==="string"?hexToBytes(seed,32):new Uint8Array(32).fill(seed));
       window.fixture={vault,ownerRoot};
       return bytesToHex(ownerRoot);
     },seed);

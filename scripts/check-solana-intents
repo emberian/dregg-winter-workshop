@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Local Anvil and LiteSVM only. Use existing verifier and browser artifacts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 CARGO_BUILD_JOBS=2 RAYON_NUM_THREADS=2
+mode="${1:---both}"
+case "$mode" in
+  --both|--reverse|--forward) ;;
+  *) echo "usage: scripts/check-solana-intents [--both|--reverse|--forward]" >&2; exit 2 ;;
+esac
+(cd dreggference/web && node -e 'require.resolve("playwright")')
+test -s dreggference/web/public/dreggfi_vault.wasm || (cd dreggference/web && bash scripts/build-wasm.sh)
+if [[ "$mode" != --reverse ]]; then
+  for name in dreggference-program dreggference-fill-adapter; do
+    if [[ "$name" == dreggference-program && -n "${DREGG_PROGRAM_SO:-}" ]]; then continue; fi
+    if [[ "$name" == dreggference-fill-adapter && -n "${DREGG_FILL_ADAPTER_SO:-}" ]]; then continue; fi
+    (cd "dreggference/crates/$name" && cargo-build-sbf --offline --arch v3 -j2)
+  done
+  (cd dreggference/web && node scripts/evm-check.mjs --solana-exit)
+fi
+if [[ "$mode" != --forward ]]; then
+  if [[ -z "${DSIG_SOLANA_SBF_SO:-}" ]]; then
+    dir="$PWD/dsig-v2/crates/dsig-solana-sbf/target/row-verifier"
+    (cd dsig-v2/crates/dsig-solana-sbf &&
+      cargo-build-sbf --offline --arch v3 -j2 --features row-verifier --sbf-out-dir "$dir")
+    export DSIG_SOLANA_SBF_SO="$dir/dsig_solana_sbf.so"
+  fi
+  if [[ -z "${ROW_STAGE_TEST_BINARY:-}" ]]; then
+    ROW_STAGE_TEST_BINARY=$(cargo test --locked --offline -j2 -p dreggference-sdk \
+      --test row_stage --no-run --message-format=json-render-diagnostics |
+      python3 -c 'import sys,json
+artifacts = (json.loads(line) for line in sys.stdin)
+exe, = (a["executable"] for a in artifacts if a.get("executable") and a["target"]["name"]=="row_stage")
+print(exe)')
+  fi
+  python3 -B dreggference/scripts/reverse_order.py --row-test "$ROW_STAGE_TEST_BINARY"
+fi

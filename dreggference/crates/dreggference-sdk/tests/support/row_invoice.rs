@@ -12,12 +12,25 @@ const FEE: u64 = 3_500_000;
 const EXIT_CAPS: [u64; 3] = [40_000, 120_000, 1_700_000];
 type Invoice = [u8; 169];
 
-fn decode(s: &str) -> Vec<u8> {
+pub(super) fn decode(s: &str) -> Vec<u8> {
     assert_eq!(s.len() % 2, 0);
     (0..s.len())
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
         .collect()
+}
+
+pub(super) fn marker(vm: &LiteSVM, vault: RowVault, nf: &str) -> bool {
+    let key = vault.spent_marker(&decode(nf).try_into().unwrap());
+    match vm.get_account(&key) {
+        None => false,
+        Some(a) if a.owner == Address::default() && a.data.is_empty() => false,
+        Some(a) => {
+            assert_eq!(a.owner, vault.verifier);
+            assert_eq!(a.data, v::SPENT);
+            true
+        }
+    }
 }
 
 /// Each call opens exactly one wallet, in its own Chrome process. Test
@@ -43,16 +56,7 @@ fn wallet(vm: &LiteSVM, vault: RowVault, request: &str) -> (Option<Vec<u8>>, usi
     let out = loop {
         let line = lines.next().expect("missing wallet reply").unwrap();
         if let Some(nf) = line.strip_prefix('?') {
-            let key = vault.spent_marker(&decode(nf).try_into().unwrap());
-            let spent = match vm.get_account(&key) {
-                None => false,
-                Some(a) if a.owner == Address::default() && a.data.is_empty() => false,
-                Some(a) => {
-                    assert_eq!(a.owner, vault.verifier);
-                    assert_eq!(a.data, v::SPENT);
-                    true
-                }
-            };
+            let spent = marker(vm, vault, nf);
             hits += usize::from(spent);
             writeln!(input, "{}", u8::from(spent)).unwrap();
         } else {
@@ -84,6 +88,18 @@ fn order(
     to: Address,
     exit: Option<RowExitQuote>,
 ) -> (Option<Vec<u8>>, usize) {
+    let request = payment_request(vm, vault, payee, to, exit);
+    wallet(vm, vault, &format!("{owner} {request}"))
+}
+
+/// Public part of the wallet request, independent of recipient custody.
+pub(super) fn payment_request(
+    vm: &LiteSVM,
+    vault: RowVault,
+    payee: Option<&Invoice>,
+    to: Address,
+    exit: Option<RowExitQuote>,
+) -> String {
     let s = vault
         .snapshot(64, |key| vm.get_account(&key).map(|a| (a.owner, a.data)))
         .unwrap();
@@ -113,16 +129,12 @@ fn order(
         hints.extend_from_slice(&index.to_le_bytes());
         hints.extend_from_slice(&capsule);
     }
-    wallet(
-        vm,
-        vault,
-        &format!(
-            "{owner} {fee} - {recipient} {pin} {} {} {} {}{terms}",
-            hex(to.as_ref()),
-            hex(&s.root),
-            hex(&s.leaves),
-            hex(&hints)
-        ),
+    format!(
+        "{fee} - {recipient} {pin} {} {} {} {}{terms}",
+        hex(to.as_ref()),
+        hex(&s.root),
+        hex(&s.leaves),
+        hex(&hints)
     )
 }
 
