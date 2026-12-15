@@ -902,7 +902,7 @@ fn absorb_quad<T: WordChannel>(tr: &mut T, claim: &OuterQuadClaim) {
 // ---------------------------------------------------------------------------------------------
 // Core helpers.
 
-fn commit_mat(mat: &[Vec<Ring71Ntt>], v: &[Ring71Ntt]) -> Ring71Commit {
+pub(crate) fn commit_mat(mat: &[Vec<Ring71Ntt>], v: &[Ring71Ntt]) -> Ring71Commit {
     par::map_range(mat.len(), 1, |r| dot71(&mat[r][..v.len()], v))
 }
 
@@ -1062,7 +1062,7 @@ fn fold_blocks(u: &[Ring71Ntt], bw: usize, cs: &[Ring71Ntt]) -> Vec<Ring71Coeff>
 }
 
 /// Fold linear form `lane` alone (used on the final round).
-fn fold_lane_only(lane: &[Ring71Ntt], bw: usize, cs: &[Ring71Ntt]) -> Vec<Ring71Ntt> {
+pub(crate) fn fold_lane_only(lane: &[Ring71Ntt], bw: usize, cs: &[Ring71Ntt]) -> Vec<Ring71Ntt> {
     let arity = cs.len();
     par::map_range(bw, 4, |j| {
         let mut acc = [0u128; NTT71_LEN];
@@ -1091,6 +1091,7 @@ fn build_next_lane(
     h_msg: &HCommitMsg,
     cs: &[Ring71Ntt],
     alpha: &Ring71Ntt,
+    pending: Option<&mut crate::verifier::setup::Trace>,
 ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
     let bw = rp.bw;
     let arity = rp.arity;
@@ -1203,6 +1204,7 @@ fn build_next_lane(
     // Single parallel pass covering `z`, `g_t`, and `g_h` together (one thread-pool dispatch!).
     let n_out = bw + len_t + len_h;
     debug_assert_eq!(n_out, rp.n_out());
+    let defer = pending.is_some();
     let lane_next: Vec<Ring71Ntt> = par::map_range(n_out, 4, |idx| {
         if idx < bw {
             let mut acc = [0u128; NTT71_LEN];
@@ -1222,17 +1224,19 @@ fn build_next_lane(
                     }
                 }
             }
-            for r in 0..rp.rank_a {
-                let ar = &rcrs.a_mat[r][idx];
-                let wr = &alpha_a[r];
-                for s in 0..NTT71_LEN {
-                    acc[s] += ar.0[s].value() as u128 * wr.0[s].value() as u128;
-                }
-                cnt += 1;
-                if cnt % 32 == 0 {
+            if !defer {
+                for r in 0..rp.rank_a {
+                    let ar = &rcrs.a_mat[r][idx];
+                    let wr = &alpha_a[r];
                     for s in 0..NTT71_LEN {
-                        out.0[s] += Fp::from_u128(acc[s]);
-                        acc[s] = 0;
+                        acc[s] += ar.0[s].value() as u128 * wr.0[s].value() as u128;
+                    }
+                    cnt += 1;
+                    if cnt % 32 == 0 {
+                        for s in 0..NTT71_LEN {
+                            out.0[s] += Fp::from_u128(acc[s]);
+                            acc[s] = 0;
+                        }
                     }
                 }
             }
@@ -1245,11 +1249,13 @@ fn build_next_lane(
             let ring_idx = col / rp.digits;
             let d = col % rp.digits;
             let mut acc = [0u128; NTT71_LEN];
-            for o in 0..rp.rank_o {
-                let bo = &rcrs.b_t_mat[o][col];
-                let wo = &alpha_bt[o];
-                for s in 0..NTT71_LEN {
-                    acc[s] += bo.0[s].value() as u128 * wo.0[s].value() as u128;
+            if !defer {
+                for o in 0..rp.rank_o {
+                    let bo = &rcrs.b_t_mat[o][col];
+                    let wo = &alpha_bt[o];
+                    for s in 0..NTT71_LEN {
+                        acc[s] += bo.0[s].value() as u128 * wo.0[s].value() as u128;
+                    }
                 }
             }
             let mut out = Ring71Acc(acc.map(Fp::from_u128));
@@ -1260,11 +1266,13 @@ fn build_next_lane(
             let ring_idx = col / rp.digits;
             let d = col % rp.digits;
             let mut acc = [0u128; NTT71_LEN];
-            for o in 0..rp.rank_o {
-                let bo = &rcrs.b_h_mat[o][col];
-                let wo = &alpha_bh[o];
-                for s in 0..NTT71_LEN {
-                    acc[s] += bo.0[s].value() as u128 * wo.0[s].value() as u128;
+            if !defer {
+                for o in 0..rp.rank_o {
+                    let bo = &rcrs.b_h_mat[o][col];
+                    let wo = &alpha_bh[o];
+                    for s in 0..NTT71_LEN {
+                        acc[s] += bo.0[s].value() as u128 * wo.0[s].value() as u128;
+                    }
                 }
             }
             let mut out = Ring71Acc(acc.map(Fp::from_u128));
@@ -1273,6 +1281,9 @@ fn build_next_lane(
         }
     });
 
+    if let Some(trace) = pending {
+        trace.weights.push([alpha_a, alpha_bt, alpha_bh]);
+    }
     (lane_next, rhs_next)
 }
 
@@ -1600,7 +1611,7 @@ pub fn prove_after_round0_jl<T: WordChannel + Clone>(
         }
 
         let alpha = sample_uniform71(tr, &round_label(rnd, 0x200)).to_ntt();
-        let (lane_next, rhs_next) = build_next_lane(rcrs, rp, &lane, &rhs, &t_msg, &h_msg, &cs, &alpha);
+        let (lane_next, rhs_next) = build_next_lane(rcrs, rp, &lane, &rhs, &t_msg, &h_msg, &cs, &alpha, None);
 
         let mut next_u = Vec::with_capacity(rp.n_out());
         next_u.extend(z_coeff);
@@ -1632,8 +1643,34 @@ pub fn prove_after_round0_jl<T: WordChannel + Clone>(
     unreachable!("plan is non-empty")
 }
 
+pub(crate) fn decode_final(rp: &OuterRoundPlan, packed: &[u8]) -> Result<Vec<Ring71Ntt>, TailError> {
+    let count = rp.bw.checked_mul(DEG71).ok_or(TailError::Shape)?;
+    let flat = unpack_l2_witness(packed, count).ok_or(TailError::Shape)?;
+    let norm_sq = flat.iter().fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
+    if norm_sq > rp.out_bound_sq {
+        return Err(TailError::FinalL2Bound);
+    }
+    let z_ntt: Vec<Ring71Ntt> = par::map_range(rp.bw, 4, |j| {
+        let chunk: &[i64; DEG71] = flat[j * DEG71..(j + 1) * DEG71].try_into().unwrap();
+        Ring71Coeff::from_signed(chunk).to_ntt()
+    });
+    Ok(z_ntt)
+}
+
 /// Step 3 (Verifier): verify round 0's folding and all remaining rounds `1..k-1`.
 pub fn verify_after_round0_jl<T: WordChannel>(
+    crs: &OuterLabCrs,
+    plan: &OuterLabPlan,
+    tr: &mut T,
+    lane: Vec<Ring71Ntt>,
+    rhs: Ring71Coeff,
+    proof: &OuterLabProof,
+    quad: Option<&OuterQuadClaim>,
+) -> Result<(), TailError> {
+    verify_after_round0_jl_inner(crs, plan, tr, lane, rhs, proof, quad, None)
+}
+
+pub(crate) fn verify_after_round0_jl_inner<T: WordChannel>(
     crs: &OuterLabCrs,
     plan: &OuterLabPlan,
     tr: &mut T,
@@ -1641,7 +1678,11 @@ pub fn verify_after_round0_jl<T: WordChannel>(
     mut rhs: Ring71Coeff,
     proof: &OuterLabProof,
     quad: Option<&OuterQuadClaim>,
+    mut pending: Option<&mut crate::verifier::setup::Trace>,
 ) -> Result<(), TailError> {
+    if pending.is_some() && quad.is_some() {
+        return Err(TailError::Shape);
+    }
     if proof.rounds.len() != plan.rounds.len() || crs.rounds.len() != plan.rounds.len() {
         return Err(TailError::Shape);
     }
@@ -1731,16 +1772,7 @@ pub fn verify_after_round0_jl<T: WordChannel>(
 
         let cs = sample_fold_chals(tr, rnd, rp.arity, plan.tier);
         if is_last {
-            let count = rp.bw.checked_mul(DEG71).ok_or(TailError::Shape)?;
-            let flat = unpack_l2_witness(&proof.final_witness, count).ok_or(TailError::Shape)?;
-            let norm_sq = flat.iter().fold(0u128, |acc, &v| acc.saturating_add((v as i128 * v as i128) as u128));
-            if norm_sq > rp.out_bound_sq {
-                return Err(TailError::FinalL2Bound);
-            }
-            let z_ntt: Vec<Ring71Ntt> = par::map_range(rp.bw, 4, |j| {
-                let chunk: &[i64; DEG71] = flat[j * DEG71..(j + 1) * DEG71].try_into().unwrap();
-                Ring71Coeff::from_signed(chunk).to_ntt()
-            });
+            let z_ntt = decode_final(rp, &proof.final_witness)?;
             let lf = fold_lane_only(&lane, rp.bw, &cs);
             let HCommitMsg::Direct(hs) = &step.h_msg else {
                 return Err(TailError::Shape);
@@ -1750,7 +1782,7 @@ pub fn verify_after_round0_jl<T: WordChannel>(
             if let Some(q) = &quad_rt {
                 lhs = lhs.add(&q.final_term(&z_ntt));
             }
-            if lhs != rhs_f {
+            if pending.is_none() && lhs != rhs_f {
                 return Err(TailError::LinearLane);
             }
             let TCommitMsg::Direct(ts) = &step.t_msg else {
@@ -1765,6 +1797,12 @@ pub fn verify_after_round0_jl<T: WordChannel>(
                     acc.reduce()
                 })
                 .collect();
+            if let Some(trace) = pending {
+                trace.folds.push(cs);
+                trace.residual = rhs_f.sub(&lhs);
+                trace.expected_t = expected_t;
+                return Ok(());
+            }
             if commit_mat(&rcrs.a_mat, &z_ntt) != expected_t {
                 return Err(TailError::AjtaiCommitment);
             }
@@ -1772,7 +1810,12 @@ pub fn verify_after_round0_jl<T: WordChannel>(
         }
 
         let alpha = sample_uniform71(tr, &round_label(rnd, 0x200)).to_ntt();
-        let (lane_next, rhs_next) = build_next_lane(rcrs, rp, &lane, &rhs, &step.t_msg, &step.h_msg, &cs, &alpha);
+        let (lane_next, rhs_next) = build_next_lane(
+            rcrs, rp, &lane, &rhs, &step.t_msg, &step.h_msg, &cs, &alpha, pending.as_deref_mut(),
+        );
+        if let Some(trace) = pending.as_deref_mut() {
+            trace.folds.push(cs);
+        }
         let lane_next = match &quad_rt {
             Some(q) => {
                 let np = &plan.rounds[rnd + 1];

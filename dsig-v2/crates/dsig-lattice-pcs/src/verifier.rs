@@ -1,5 +1,8 @@
 //! 2-tier `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail PCS verifier (`verifier.rs`).
 
+pub(crate) mod setup;
+pub use setup::PendingSetup;
+
 use dsig_field::ext5::Ext5;
 use dsig_field::fp::Fp;
 use dsig_field::poly::{eq_eval, eq_table};
@@ -11,7 +14,7 @@ use crate::fold_rel::{
     AkitaFoldPublic, BridgeMaskClaim, build_eval_duals, build_round0_extra_traces, limb_weights,
 };
 use crate::jl::TailError;
-use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl, verify_round0_jl};
+use crate::outer_lab::{absorb_round0_commit, verify_after_round0_jl_inner, verify_round0_jl};
 use crate::params::{AkitaParams, ColumnKind, LEAF_SCALARS_PER_RING};
 use crate::prover::{
     AkitaProof, LinearForm, absorb_linear_header, absorb_open_header, sample_opening_terms,
@@ -62,7 +65,41 @@ pub fn verify_open<T: WordChannel>(
         None,
         proof,
         tr,
+        None,
     )
+}
+
+/// Run the transcript-dependent part of an MLE opening. The caller must complete
+/// both outstanding equations with [`PendingSetup::decide`] before accepting.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_open_deferred<'p, T: WordChannel>(
+    params: &'p AkitaParams,
+    root: &AkitaCommitment,
+    point: &[Ext5],
+    v_claim: Ext5,
+    expected_kind: ColumnKind,
+    max_weight: Option<u128>,
+    proof: &'p AkitaProof,
+    tr: &mut T,
+) -> Result<PendingSetup<'p>, AkitaVerifyError> {
+    if point.len() != params.shape.num_vars || params.shape.mask_counts != 0 {
+        return Err(AkitaVerifyError::Shape);
+    }
+    let mut pending = PendingSetup::new(params, expected_kind, &proof.outer_lab.final_witness);
+    verify_open_with(
+        params,
+        root,
+        |tr| absorb_open_header(tr, params, expected_kind, root, point),
+        |z| eq_eval(point, z),
+        v_claim,
+        expected_kind,
+        max_weight,
+        None,
+        proof,
+        tr,
+        Some(&mut pending.trace),
+    )?;
+    Ok(pending)
 }
 
 /// Verify an opening of the linear form `sum_x W(x) f(x) = v_claim`.
@@ -91,6 +128,7 @@ pub fn verify_open_linear<T: WordChannel>(
         None,
         proof,
         tr,
+        None,
     )
 }
 
@@ -126,6 +164,7 @@ pub fn verify_open_linear_with_mask<T: WordChannel>(
         mask_claim,
         proof,
         tr,
+        None,
     )
 }
 
@@ -141,6 +180,7 @@ fn verify_open_with<T: WordChannel>(
     mask_claim: Option<BridgeMaskClaim<'_>>,
     proof: &AkitaProof,
     tr: &mut T,
+    mut pending: Option<&mut setup::Trace>,
 ) -> Result<(), AkitaVerifyError> {
     let s = &params.shape;
     let kind = expected_kind;
@@ -243,7 +283,14 @@ fn verify_open_with<T: WordChannel>(
         h_duals: &h_duals,
     };
     let padded_len = plan.rounds[0].arity * plan.rounds[0].bw;
-    let (lane0, rhs0) =
-        fold_pub.aggregated_lane(&alpha0, &gammas0, &ws0, &proof.outer_lab.rounds[0].jl.trace_elems, padded_len);
-    verify_after_round0_jl(crs, plan, tr, lane0, rhs0, &proof.outer_lab, None).map_err(AkitaVerifyError::Tail)
+    let (lane0, rhs0) = fold_pub.aggregated_lane_inner(
+        &alpha0,
+        &gammas0,
+        &ws0,
+        &proof.outer_lab.rounds[0].jl.trace_elems,
+        padded_len,
+        pending.as_deref_mut(),
+    );
+    verify_after_round0_jl_inner(crs, plan, tr, lane0, rhs0, &proof.outer_lab, None, pending)
+        .map_err(AkitaVerifyError::Tail)
 }
