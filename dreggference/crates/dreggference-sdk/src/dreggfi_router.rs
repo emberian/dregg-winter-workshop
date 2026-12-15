@@ -479,11 +479,79 @@ impl ChainShieldedPool {
         )
     }
 
-    fn apply_verified_outputs<const N: usize>(
+    /// Check an independent depth-12 PayWord proof against this Solana pool
+    /// and the caller's actual account and memo bindings. Consume one channel
+    /// and issue its nonzero shielded outputs without a public vault debit.
+    /// Returns the first inserted index and the number of new leaves.
+    /// Store the proof-bound envelopes alongside the leaves. Only recipients
+    /// can check the plaintext and independently authenticate their opening.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_payword(
+        &mut self,
+        stmt: &dreggference_wire::pool5_payword::Pool5PayWordSettlePublic,
+        proof: &ProvedSlab,
+        min_tier: SolanaSecurityTier,
+        now_slot: u64,
+        recipient: [u8; 32],
+        recipient_tok: [u8; 32],
+        envelopes: Vec<Vec<u8>>,
+    ) -> Result<(u32, usize), DreggFiRouterError> {
+        use dreggference_wire::pool5_payword::{pool5_payword_binding, pool5_payword_d12_vk};
+        let ChainDomain::Solana { program_id, pool_id, .. } = self.chain else {
+            return Err(DreggFiRouterError::InvalidConfig("expected a Solana PayWord pool"));
+        };
+        if self.depth() != dreggference_wire::pool5::POOL5_QUAD_DEPTH {
+            return Err(Pool5Error::InvalidDepth.into());
+        }
+        stmt.check_onchain_invariants(now_slot)
+            .map_err(|e| DreggFiRouterError::RelayerRejected(format!("{e:?}")))?;
+        let pay = stmt.payee_proceeds_cm;
+        let refund = stmt.payer_refund_cm;
+        let n = usize::from(pay != [0; 32]) + usize::from(refund != [0; 32]);
+        use dreggference_wire::pool5_discovery::{v3_envelope, TREE_POOL5_L1};
+        let framed = match envelopes.as_slice() {
+            [single] => NoteDiscoveryEnvelope::decode(single).is_ok(),
+            [first, second] => v3_envelope(first, TREE_POOL5_L1, 0).is_some()
+                && v3_envelope(second, TREE_POOL5_L1, 1).is_some(),
+            _ => false,
+        };
+        if envelopes.len() != n || !framed {
+            return Err(DreggFiRouterError::InvalidConfig("expected one delivery per PayWord output"));
+        }
+        let frames: Vec<_> = envelopes.iter().map(Vec::as_slice).collect();
+        let memo_hash = dreggference_wire::pool5_joinsplit::pool5_joinsplit_memo_hash(&frames);
+        let binding = pool5_payword_binding(
+            &program_id, &pool_id, &self.pool_scope, stmt.expiry_slot, stmt.settle_mode,
+            &recipient, &recipient_tok, &memo_hash,
+        );
+        let (vk, digest) = pool5_payword_d12_vk();
+        if stmt.binding != binding || stmt.pool_scope != self.pool_scope
+            || proof.vk_digest != *digest || proof.batch_count != 1
+            || proof.statements_root != stmt.statements_root()
+        {
+            return Err(DreggFiRouterError::TamperDetected("PayWord settlement binding".into()));
+        }
+        dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk, proof, min_tier)
+            .map_err(|e| DreggFiRouterError::RelayerRejected(format!("{e:?}")))?;
+        let first = self.tree.len();
+        if n == 1 {
+            // The mode check above requires at least one output.
+            let cm = if pay == [0; 32] { refund } else { pay };
+            self.apply_verified_outputs(stmt.pool_scope, stmt.pool_root, [stmt.nf], [0; 32], 0, [cm])?;
+        } else {
+            self.apply_verified_outputs(
+                stmt.pool_scope, stmt.pool_root, [stmt.nf], [0; 32], 0, [pay, refund],
+            )?;
+        }
+        self.published_memos.extend(envelopes);
+        Ok((first, n))
+    }
+
+    fn apply_verified_outputs<const N: usize, const M: usize>(
         &mut self,
         scope: [u8; 32],
         root: [u8; 32],
-        [nf0, nf1]: [[u8; 32]; 2],
+        nullifiers: [[u8; 32]; M],
         asset: [u8; 32],
         pub_out: u64,
         outputs: [[u8; 32]; N],
@@ -496,13 +564,13 @@ impl ChainShieldedPool {
         if !self.is_known_root(&root) {
             return Err(Pool5Error::UnknownRoot.into());
         }
-        if nf0 == [0u8; 32] || nf1 == [0u8; 32] {
+        if nullifiers.contains(&[0; 32]) {
             return Err(Pool5Error::ZeroNullifier.into());
         }
-        if ct_eq_32(&nf0, &nf1) {
+        if nullifiers.iter().enumerate().any(|(i, nf)| nullifiers[..i].contains(nf)) {
             return Err(Pool5Error::DuplicateNullifier.into());
         }
-        if self.spent_nullifiers.contains(&nf0) || self.spent_nullifiers.contains(&nf1) {
+        if nullifiers.iter().any(|nf| self.spent_nullifiers.contains(nf)) {
             return Err(Pool5Error::NullifierAlreadySpent.into());
         }
         let new_bal = if pub_out > 0 {
@@ -525,8 +593,7 @@ impl ChainShieldedPool {
         if let Some(bal) = new_bal {
             self.vault_balances.insert(asset, bal);
         }
-        self.spent_nullifiers.insert(nf0);
-        self.spent_nullifiers.insert(nf1);
+        self.spent_nullifiers.extend(nullifiers);
         let mut indices = [0u32; N];
         for (i, cm) in outputs.into_iter().enumerate() {
             let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
