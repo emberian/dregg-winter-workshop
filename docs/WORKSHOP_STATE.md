@@ -2,6 +2,10 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## Second round of construction tests
+
+[Findings, measurements and links](notes/second-round.md). After fixing the projected polynomial and samples, one free uniform direction plus 15 existing pad coordinates reached rank 365 on the bank-shaped controls. Test six uniform rows with the earlier claim batch intact. The [adjoint](notes/packing-adjoint.md) and [blocked schedule](notes/packing-bsgs.md) can be evaluated independently. For the [RV64 merge](notes/rv64-vertical.md), count reservations and pre-existing roots separately from new witness rows.
+
 ## Which openings can disappear?
 
 Before fusing two stages, identify what must be fixed before the next challenge, who retains the witness, and who can proceed if that prover disappears. An early commitment can support a later opening. A root alone cannot answer a fresh query. [Questions H and I](foundations/questions-for-gemini.md#6-when-can-we-defer-a-decision-across-independent-provers) apply this to independent payers and ordered VM execution.
