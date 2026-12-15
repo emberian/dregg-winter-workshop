@@ -12,11 +12,10 @@ from concurrent.futures import ThreadPoolExecutor
 import tempfile
 from urllib.request import Request, urlopen
 
+from funded_build import BUILD, check_fresh
+
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "debug/examples/funded_inference"
-
-
-BUILD = "DSIG_THREADS=2 cargo build --profile test --offline --locked -j2 -p dreggference-sdk --example funded_inference"
 
 
 def interrupt(controller, tmp, request, step):
@@ -166,16 +165,9 @@ if __name__ == "__main__":
         parser.error("--interrupt requires --synthetic")
     if args.synthetic and args.registered:
         parser.error("--registered requires the pinned GGUF")
-    if not EXE.exists():
-        raise SystemExit(f"Missing {EXE}. Build with {BUILD}")
-    sdk = ROOT / "dreggference/crates/dreggference-sdk"
-    node = sdk.parent / "dreggference-node/src/bonsai_engine"
-    inputs = [sdk / "examples/funded_inference.rs", sdk / "tests/support/auction.rs",
-              node.with_suffix(".rs"), node / "meter.rs",
-              *node.glob("meter/*.rs"), *(sdk / "examples/funded_inference").glob("*.*")]
-    newest = max(inputs, key=lambda p: p.stat().st_mtime_ns)
-    if newest.stat().st_mtime_ns > EXE.stat().st_mtime_ns:
-        raise SystemExit(f"{EXE} predates {newest.name}. Rebuild with {BUILD}")
+    if not __debug__:
+        parser.error("enable assertions for measurement controls")
+    check_fresh(ROOT, EXE)
     with tempfile.TemporaryDirectory() as tmp:
         env = {**os.environ, "DSIG_THREADS": "2", "TMPDIR": tmp}
         cmd = [EXE]

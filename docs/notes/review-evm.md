@@ -12,6 +12,8 @@
 
 Run `python3 -B docs/notes/review-evm.py --gate` to check the current checkout. The initial gate exited 1. The sample substitution tests the reporting path only. An operator must independently establish which executable produced a new measurement.
 
+Both normal and optimized Python now pass the gate. Receipt validation survives optimization. Saving requires a declared revision and the resulting file can be replayed. The declaration alone cannot identify the executable.
+
 ## One shared evidence format
 
 Emit a typed record per measured operation. A receiving tool should reconstruct the claim from the request and evidence rather than trust a free-form success label.

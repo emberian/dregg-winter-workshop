@@ -23,7 +23,7 @@ For dimensions 0, 1, 2, 4 and 6 the independent definition expands the full Bool
 | 21 | 2.681 | 0.321 |
 | 22 | 2.678 | 0.169 |
 
-Nine-call medians on hbox with shared coefficient preparation excluded from both. The common-coordinate search is included. Record the *actual* histogram of shared coordinates across a verifier's claims before changing the production path. Independent random points offer little leverage. The all-identical case can already disappear upstream when requests are deduplicated.
+First run of nine-call medians on hbox with shared coefficient preparation excluded from both. A second run with reversed-coordinate controls and explicit cancellation against the surviving list also passed. At 16 shared coordinates that run measured 2.718 ms direct and 0.883 ms combined. The common-coordinate search is included. Record the *actual* histogram of shared coordinates across a verifier's claims before changing the production path. Independent random points offer little leverage. The all-identical case can already disappear upstream when requests are deduplicated.
 
 ## Reproduce
 

@@ -62,7 +62,12 @@ export function stage(
     const i = Number(cursor.value),
       e = events[i]!,
       row = rows[i];
-    const bytes = row?.phase === "upload" ? " · bytes " + num(rows[i - 1]!.end) + "–" + num(row.end - 1) : "";
+    const previous = rows[i - 1];
+    const bytes = row?.phase !== "upload" ? "" :
+      previous && Number.isSafeInteger(previous.end) && previous.end >= 0 &&
+        Number.isSafeInteger(row.end) && row.end > previous.end
+        ? " · bytes " + num(previous.end) + "–" + num(row.end - 1)
+        : " · byte range unavailable";
     el("position").textContent =
       "#" +
       (i + 1) +

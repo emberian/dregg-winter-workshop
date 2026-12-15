@@ -244,6 +244,7 @@ const el = {
   prTape: document.getElementById("pr-tape"),
   prAttest: document.getElementById("pr-attest"),
   claimResult: document.getElementById("claim-result"),
+  exportResult: document.createElement("div"),
   tamperResult: document.getElementById("tamper-result"),
 
   // Mapmaker
@@ -262,6 +263,10 @@ const el = {
   btnImportCode: document.getElementById("btn-import-code"),
 };
 
+// A copy confirmation must never replace the daemon's claim reference.
+el.exportResult.className = "probe-out hidden";
+el.exportResult.setAttribute("role", "status");
+el.claimResult.before(el.exportResult);
 const gctx = el.gameCanvas.getContext("2d");
 const mmctx = el.mmCanvas.getContext("2d");
 
@@ -298,6 +303,7 @@ function resetRunUIState() {
   el.proofResult.classList.add("hidden");
   el.tamperResult.classList.add("hidden");
   el.claimResult.classList.add("hidden");
+  el.exportResult.classList.add("hidden");
   el.voleCheatOut.classList.add("hidden");
   el.keeperCheatOut.classList.add("hidden");
   el.btnTamperScore.disabled = true;
@@ -1090,6 +1096,15 @@ function tickLoop(ts) {
 // Actions & Event Wiring
 // ============================================================================
 function switchTab(tab) {
+  if (tab === "mapmaker") {
+    // FD-08 can withhold the map. Keep the current tab and controls intact.
+    try {
+      editorTiles = wasm.readEditorTiles();
+    } catch {
+      merkleToast = { text: "Map unavailable. Finish the current run first.", ttl: 2 };
+      return;
+    }
+  }
   activeTab = tab;
   el.tabPlay.classList.toggle("active", tab === "play");
   el.tabMapmaker.classList.toggle("active", tab === "mapmaker");
@@ -1098,7 +1113,6 @@ function switchTab(tab) {
   el.panelPlay.classList.toggle("active", tab === "play");
   el.panelMapmaker.classList.toggle("active", tab === "mapmaker");
   if (tab === "mapmaker") {
-    editorTiles = wasm.readEditorTiles();
     refreshMapmakerExport();
     renderMapmaker();
   }
@@ -1130,6 +1144,7 @@ function runSealProof() {
   el.proofResult.classList.remove("hidden");
   el.tamperResult.classList.add("hidden");
   el.claimResult.classList.add("hidden");
+  el.exportResult.classList.add("hidden");
   el.btnTamperScore.disabled = false;
   el.btnExportProof.disabled = false;
   el.btnClaimBounty.disabled = !res.bountyClaimable;
@@ -1156,26 +1171,36 @@ function runSealProof() {
 
 async function exportPortableProof() {
   if (!wasm || !lastSealedProof) return null;
+  const submitted = lastSealedProof;
   const bundle = wasm.exportSealedProof();
   const payload = JSON.stringify(bundle, null, 2);
-  if (navigator.clipboard) {
-    await navigator.clipboard.writeText(payload).catch(() => {});
+  let copied = false;
+  try {
+    if (navigator.clipboard) {
+      await navigator.clipboard.writeText(payload);
+      copied = true;
+    }
+  } catch {
+    // A denied clipboard write still leaves the bundle available to the caller.
   }
-  el.claimResult.classList.remove("hidden");
-  el.claimResult.className = "probe-out reject-ok";
-  el.claimResult.textContent =
-    `Exported ${bundle.format} portable proof (${bundle.wireBytes.toLocaleString()} B, nullifier ${shortHex(bundle.bountyNullifier)})`;
+  if (submitted !== lastSealedProof) return bundle;
+  el.exportResult.className = copied ? "probe-out reject-ok" : "probe-out";
+  el.exportResult.textContent = copied
+    ? `Copied ${bundle.format} proof (${bundle.wireBytes.toLocaleString()} B, nullifier ${shortHex(bundle.bountyNullifier)})`
+    : "Proof was not copied. Allow clipboard access and try again.";
   return bundle;
 }
 
 async function submitBountyClaim(overrideUrl = null) {
-  if (!wasm || !lastSealedProof) return null;
+  if (!wasm || !lastSealedProof || el.btnClaimBounty.disabled) return null;
   const bundle = wasm.exportSealedProof();
   const submitted = lastSealedProof;
   const endpoint = (overrideUrl || el.inputClaimUrl?.value || "http://127.0.0.1:47920/v1/flappy/bounty").trim();
   el.claimResult.classList.remove("hidden");
   el.claimResult.className = "probe-out";
   el.claimResult.textContent = `Submitting FDRP0002 proof to ${endpoint}…`;
+  el.btnClaimBounty.disabled = true;
+  let accepted = false;
   try {
     const resp = await fetch(endpoint, {
       method: "POST",
@@ -1202,13 +1227,15 @@ async function submitBountyClaim(overrideUrl = null) {
       `Daemon accepted proof · local reference ${data.claim_tx_id} · nullifier ${shortHex(data.bounty_nullifier_hex)}`;
     el.prBounty.textContent = `PROOF ACCEPTED · NO PAYOUT CONFIRMED`;
     el.prBounty.style.color = "var(--green)";
-    el.btnClaimBounty.disabled = true;
+    accepted = true;
     return { ok: true, status: resp.status, data };
   } catch (err) {
     if (submitted !== lastSealedProof) return { ok: false, error: String(err) };
     el.claimResult.className = "probe-out";
     el.claimResult.textContent = `Claim outcome unknown · ${err.message || err}`;
     return { ok: false, error: String(err) };
+  } finally {
+    if (!accepted && submitted === lastSealedProof) el.btnClaimBounty.disabled = false;
   }
 }
 

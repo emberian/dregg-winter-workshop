@@ -71,7 +71,11 @@ def schedule(mode, xs, width, shift, plus):
     if mode == 'binary':
         stride = 1
         while len(xs) > 1:
-            xs = [plus(x, shift(y, stride)) for x, y in zip(xs[::2], xs[1::2])]
+            # An odd tail keeps its position until the next larger stride.
+            paired = [plus(x, shift(y, stride)) for x, y in zip(xs[::2], xs[1::2])]
+            if len(xs) % 2:
+                paired.append(xs[-1])
+            xs = paired
             stride *= 2
         return xs[0]
     if mode == 'serial':

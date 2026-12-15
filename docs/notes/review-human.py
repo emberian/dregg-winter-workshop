@@ -40,7 +40,7 @@ const game = () => {
     matchesClaim, shortHex: value => value.slice(0,8),
     fetch: () => { const req = deferred(); network.push(req); return req.promise; },
     navigator:{clipboard:{writeText:()=>copy.promise}},
-    el:{btnClaimBounty:{disabled:false},prBounty:{style:{}},
+    el:{btnClaimBounty:{disabled:false},prBounty:{style:{}},exportResult:{textContent:''},
         claimResult:{classList:{remove(){}},textContent:''}},
     lastSealedProof: {}, wasm:{exportSealedProof:()=>bundle}
   };
@@ -52,16 +52,48 @@ function check(label, condition) {
   if (!condition) issues.push(label);
   console.log(condition ? 'PASS' : 'GAP ',label);
 }
-for (const order of [[0,1],[1,0]]) {
+// The second activation used to issue a duplicate. Force the API call
+// directly as well as checking the button so both entry points are covered.
+{
   const {ctx,network} = game();
   const first = ctx.submitBountyClaim();
-  const second = ctx.el.btnClaimBounty.disabled ? undefined : ctx.submitBountyClaim();
-  if (network.length === 1) { network[0].release(ok); await first; }
-  else for (const i of order) {
-    network[i].release(i === 0 ? ok : duplicate);
-    await [first,second][i];
-  }
-  check('accepted reference remains visible after replies ' + order,
+  const second = ctx.submitBountyClaim();
+  check('one pending claim per proof',network.length===1 && ctx.el.btnClaimBounty.disabled);
+  network[0].release(ok);
+  await first;
+  network[1]?.release(duplicate);
+  await second;
+  check('accepted reference survives duplicate activation',
+        ctx.el.claimResult.textContent.includes(receipt.claim_tx_id) && ctx.el.btnClaimBounty.disabled);
+  const after=ctx.submitBountyClaim();
+  if(network.length>1)network.at(-1).release(duplicate);
+  await after;
+  check('accepted claim stays closed',network.length===1 &&
+        ctx.el.claimResult.textContent.includes(receipt.claim_tx_id));
+}
+{
+  const {ctx,network,copy} = game();
+  const refused=ctx.submitBountyClaim();
+  network[0].release(duplicate);
+  await refused;
+  check('refusal releases retry control',!ctx.el.btnClaimBounty.disabled);
+  const retry=ctx.submitBountyClaim();
+  const copying=ctx.exportPortableProof();
+  network[1].release(ok);
+  await retry;
+  copy.release();
+  await copying;
+  check('copy confirmation and accepted reference coexist',
+        ctx.el.claimResult.textContent.includes(receipt.claim_tx_id) &&
+        ctx.el.exportResult.textContent.includes('Copied'));
+  ctx.navigator.clipboard=undefined;
+  await ctx.exportPortableProof();
+  check('clipboard unavailable reported',ctx.el.exportResult.textContent.includes('not copied'));
+  ctx.navigator.clipboard={writeText:async()=>{throw Error('permission denied')}};
+  ctx.el.exportResult.textContent='';
+  const result=await ctx.exportPortableProof();
+  check('denied clipboard returns proof and preserves reference',result===bundle &&
+        ctx.el.exportResult.textContent.includes('not copied') &&
         ctx.el.claimResult.textContent.includes(receipt.claim_tx_id));
 }
 for(const kind of ['claim','clipboard']){
@@ -69,25 +101,34 @@ for(const kind of ['claim','clipboard']){
   const activity=kind==='claim'?ctx.submitBountyClaim():ctx.exportPortableProof();
   // Simulate the identity change performed by resetRunUIState.
   ctx.lastSealedProof=null;
+  ctx.el.btnClaimBounty.disabled=true;
   ctx.el.claimResult.textContent='new run';
+  ctx.el.exportResult.textContent='new run';
   if(kind==='claim')network[0].release(ok); else copy.release();
   await activity;
-  check('old '+kind+' completion leaves new run alone',ctx.el.claimResult.textContent==='new run');
+  check('old '+kind+' completion leaves new run alone',
+        ctx.el.claimResult.textContent==='new run' && ctx.el.exportResult.textContent==='new run' &&
+        ctx.el.btnClaimBounty.disabled);
 }
 // Withheld editor reads are a documented outcome of active fog play.
 const element = () => ({setAttribute(){},classList:{toggle(){}},style:{},children:[],
   append(...nodes){this.children.push(...nodes)},replaceChildren(){this.children=[];},
   dispatchEvent(){this.oninput()}});
-const ctx = {activeTab:'play', el:{tabPlay:element(),tabMapmaker:element(),
+const ctx = {activeTab:'play',merkleToast:{}, el:{tabPlay:element(),tabMapmaker:element(),
   panelPlay:element(),panelMapmaker:element()},wasm:{readEditorTiles(){throw Error('readEditorTiles failed')}}};
 runInNewContext(select('switchTab'),ctx);
 try {
   ctx.switchTab('mapmaker');
-  check('withheld editor read leaves consistent tab',ctx.activeTab==='play');
+  check('withheld editor read leaves consistent tab',ctx.activeTab==='play' && ctx.merkleToast.ttl>0);
 } catch(err) {
   if (err.message!=='readEditorTiles failed') throw err;
   check('withheld editor read leaves consistent tab',false);
 }
+ctx.wasm.readEditorTiles=()=>new Uint8Array(768);
+ctx.refreshMapmakerExport=()=>{};
+ctx.renderMapmaker=()=>{};
+ctx.switchTab('mapmaker');
+check('successful editor read opens tab',ctx.activeTab==='mapmaker');
 // Exercise the actual stage renderer and a partial archive with no predecessor.
 const dom = new Map();
 globalThis.document={
@@ -100,11 +141,13 @@ stage([event,event],{rows:[{...upload,phase:'init',end:0},upload]},1,1);
 check('staged upload has a byte interval',dom.get('position').textContent.includes('bytes 0'));
 try {
   stage([event],{rows:[upload]},1,1);
-  check('partial upload archive renders safely',true);
+  check('partial upload archive renders safely',dom.get('position').textContent.includes('byte range unavailable'));
 } catch(err) {
   if(!(err instanceof TypeError) || !err.message.includes('end'))throw err;
   check('partial upload archive renders safely',false);
 }
+stage([event,event],{rows:[upload,{...upload,end:4}]},1,1);
+check('regressed byte interval is unavailable',dom.get('position').textContent.includes('byte range unavailable'));
 // Interleave visibility changes and two replies. This fixture has no API timeout.
 // The live client sets 5 s against a 15 s polling interval.
 const timers=new Map();

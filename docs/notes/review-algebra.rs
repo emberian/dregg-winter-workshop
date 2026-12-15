@@ -126,10 +126,22 @@ fn main() {
                     println!("shared={shared} direct_ns={old} combined_ns={new}");
                 }
                 if n > 0 {
+                    // Move common coordinates away from the prefix in lockstep.
+                    let mut reversed = r.clone();
+                    reversed.reverse();
+                    for (z, _) in &mut rows {
+                        z.reverse();
+                    }
+                    assert_eq!(combined(&f, &reversed, &rows), want);
+                    for (z, _) in &mut rows {
+                        z.reverse();
+                    }
                     rows[0].1 = E::ZERO;
+                    let rest = direct(&f, &r, &rows[1..]);
+                    assert_eq!(combined(&f, &r, &rows), rest);
                     rows.push((rows[0].0.clone(), E::ONE));
                     rows.push((rows[0].0.clone(), E::ONE));
-                    assert_eq!(combined(&f, &r, &rows), direct(&f, &r, &rows));
+                    assert_eq!(combined(&f, &r, &rows), rest);
                 }
                 cases += 1;
             }

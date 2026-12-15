@@ -1,6 +1,6 @@
 # Can the participant still see the right receipt?
 
-15 December 2026. The human-facing review covered 26 leads. Ten warrant a change, four need a targeted test, two suggest a new interface and one needs measurement. Three were already resolved and six were dismissed after checking callers. Four gaps reproduced in the [offline schedule probe](review-human.py). The remaining recommendations come from reading the implementation.
+15 December 2026. The human-facing review covered 26 leads. Ten warrant a change, four need a targeted test, two suggest a new interface and one needs measurement. Three were already resolved and six were dismissed after checking callers. Four gaps reproduced in the [offline schedule probe](review-human.py) and have since been fixed. The remaining recommendations come from reading the implementation.
 
 ## The workflow rule
 
@@ -17,19 +17,21 @@ python3 docs/notes/review-human.py
 python3 docs/notes/review-human.py --strict
 ```
 
-The first invocation reports each gap. Strict mode exits nonzero on any gap. Measured on Node 26.13.0, the current code passed five cases and failed four. The probe imports the current [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](../../dreggference/web/src/stage.ts) and [poller](../../dreggference/web/src/payword.ts). It runs three current [game handlers](../../dreggference/flappy-dreggon/app.js) in a local VM context with simulated collaborators. The extractor assumes top-level function declarations with unindented closing braces. A change to those boundaries requires updating the adapter. This is a handler-level control with no browser, daemon, actual clipboard, Wasm execution or financial effect.
+The first invocation reports each gap. Strict mode exits nonzero on any gap. The original baseline passed five cases and failed four. The expanded probe passes all 16 checks on Node 26.13.0. The probe imports the current [receipt matcher](../../dreggference/flappy-dreggon/claim-receipt.mjs), [timeline renderer](../../dreggference/web/src/stage.ts) and [poller](../../dreggference/web/src/payword.ts). It runs three current [game handlers](../../dreggference/flappy-dreggon/app.js) in a local VM context with simulated collaborators. The extractor assumes top-level function declarations with unindented closing braces. A change to those boundaries requires updating the adapter. This is a handler-level control with no browser, daemon, actual clipboard, Wasm execution or financial effect.
 
-| Schedule | Observation |
+| Schedule | Current behavior |
 | --- | --- |
-| Accepted claim, then duplicate refusal for the same run | Gap. The visible reference disappears. |
-| Duplicate refusal, then accepted claim | Pass. The reference survives. |
-| Replace the run before the claim completes | Pass. The old completion leaves the new view alone. |
-| Replace the run before clipboard completion | Gap. An old export message appears in the new view. |
-| Enter Mapmaker while the editor read is withheld | Gap. The expected [Wasm refusal](../../dreggference/flappy-dreggon/wasm/src/lib.rs#L690) produces an exception after the tab change. |
-| Select an upload after the initial allocation | Pass. The byte interval renders. |
-| Select an upload at the start of a partial archive | Gap. Reading the predecessor throws. The shipped capture starts with allocation. |
-| Hide, show, complete the second poll, then the first | Pass. The older poll cannot replace the latest visible report. |
-| Hide the view | Pass. The interval is released. |
+| Activate the same claim twice before the first reply, then again after acceptance | Only one request leaves the view. The local reference remains visible. |
+| Refusal, then retry and copy while the retry is in flight | Retry is available. A successful copy and the accepted claim appear separately. |
+| Missing clipboard or denied write | The view reports the failure. The caller can still use the returned bundle. |
+| Replace the run before a claim or clipboard write completes | Neither completion writes into the new view or enables claims. |
+| Enter Mapmaker during [withheld editor reads](../../dreggference/flappy-dreggon/wasm/src/lib.rs#L690), then try after release | The first attempt leaves Play selected with a notice. The second opens Mapmaker. |
+| Select an upload after initial allocation | The byte interval renders. |
+| Select an upload without a predecessor or with a regressed cursor | The timeline marks the byte range unavailable. The shipped capture starts with allocation. |
+| Hide, show, complete the second poll, then the first | The older poll cannot replace the latest visible report. |
+| Hide the view | The interval is released. |
+
+The claim guard lasts for the current sealed proof in this view. Resealing, reloading or opening a second tab creates a different view. A lost HTTP response can still leave the participant unsure whether the daemon recorded a claim. Recovery across those boundaries requires looking up the original acknowledgement by operation identity.
 
 The game’s acknowledgement describes a daemon recording. The separate LiteSVM payout command does not supply the HTTP response. Do not display a paid state merely because an acknowledgement matched.
 
@@ -43,7 +45,7 @@ Start with three independent policies.
 * **Mutation.** Serialize conflicting commands for the same object. Retry the same operation with its existing reference. Retain accepted evidence separately from an error on the latest attempt.
 * **Recovery.** Restart the browser and conductor. Supply only the records that a participant really retains. Require a new scan to distinguish placement, host confirmation and independently spendable proceeds.
 
-Counterexample to a uniform “latest wins” policy: the poller correctly ignores its late first reply, but a claim handler discarding that same late reply would lose an accepted reference if the second attempt already returned a duplicate refusal. The regression must test the participant’s permitted next action, not just whether the last request completed.
+The poller correctly ignores a late first reply. Applying that same rule to claims would lose an accepted reference when the second attempt already returned a duplicate refusal. Test the participant’s permitted next action after every completion.
 
 ## Why the review needed callers
 
