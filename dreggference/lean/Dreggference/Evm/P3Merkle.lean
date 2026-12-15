@@ -1,0 +1,112 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.CompileSound
+import Dsig.Tactics.StdAxioms
+
+/-!
+Keccak MMCS component for a single P3 binary WHIR profile on Osaka.
+
+Three fixed frames, each root || rows || indices, then all sibling tapes.
+Indices are big-endian u32 in transcript order, including repetitions.
+Rows contain the little-endian Poly64 coordinates in hash order.
+Siblings have P3 PrunedMerklePaths order, with no count or index tags.
+
+This kernel authenticates the supplied rows at the supplied indices.
+The caller still owes the transcript, the position check, all arithmetic
+and the binding to the intended commitment. No payment authority.
+-/
+namespace Dreggference.Evm.P3Merkle
+set_option autoImplicit false
+open Dreggference.Evm EvmDsl
+
+private def c := pushNat
+private def g (a : Nat) := eMload (c a)
+private def put (a : Nat) := mstore (c a)
+private def plus (v : EvmStmt) (k : Nat) := eAdd v (c k)
+private def inc (a k : Nat) := put a (plus (g a) k)
+private def check (p : EvmStmt) := require p "InvalidP3Merkle()"
+
+private def cur := 0x200
+private def indexAt := 0x220
+private def endRows := 0x240
+private def depth := 0x260
+private def stop := 0x280
+private def readPtr := 0x2a0
+private def writePtr := 0x2c0
+private def idx := 0x2e0
+private def root := 0x300
+private def sibling := 0x320
+private def buf := 0x400
+private def rows := 0x600
+
+-- The sorted frontier stores one (index,digest) per distinct position.
+-- P3 retains repeated draws in the fold. Check identical leaf hashes here.
+private def insertLeaf (width : Nat) : EvmStmt :=
+  let prev := eSub (g writePtr) (c 64)
+  let hasPrev := eGt (g writePtr) (c rows)
+  let leaf := eKeccakMem (c buf) (c width)
+  seqList [
+    put idx (eShr (eCalldataLoad (g indexAt)) (c 224)), inc indexAt 4,
+    check (eLt (g idx) (eShl (c 1) (g depth))),
+    calldataCopy (c buf) (g cur) (c width), inc cur width,
+    put writePtr (g stop),
+    whileDo (eAnd hasPrev (eGt (eMload prev) (g idx))) (put writePtr prev),
+    ifThenElse (eAnd hasPrev (eEq (eMload prev) (g idx)))
+      (check (eEq leaf (eMload (plus prev 32))))
+      (seqList [
+        mcopy (plus (g writePtr) 64) (g writePtr) (eSub (g stop) (g writePtr)),
+        mstore (g writePtr) (g idx),
+        mstore (plus (g writePtr) 32) leaf,
+        inc stop 64])]
+
+-- At each depth one parent consumes either an adjacent pair or one
+-- frontier node plus one boundary digest. Parent hashes have no prefix.
+private def parent : EvmStmt :=
+  let side := eShl (eAnd (g idx) (c 1)) (c 5)
+  let other := eSub (c (buf+32)) side
+  let value := eMload (plus (g readPtr) 32)
+  seqList [
+    put idx (eMload (g readPtr)),
+    mstore (plus side buf) value, inc readPtr 64,
+    ifThenElse (eAnd (eLt (g readPtr) (g stop))
+      (eEq (eMload (g readPtr)) (eXor (g idx) (c 1))))
+      (seqList [mstore other value, inc readPtr 64])
+      (seqList [mstore other (eCalldataLoad (g sibling)), inc sibling 32]),
+    mstore (g writePtr) (eShr (g idx) (c 1)),
+    mstore (plus (g writePtr) 32) (eKeccakMem (c buf) (c 64)),
+    inc writePtr 64]
+
+private def tree (height count width : Nat) : EvmStmt := seqList [
+  put root (eCalldataLoad (g cur)), inc cur 32,
+  put depth (c height), put stop (c rows),
+  put endRows (plus (g cur) (count*width)), put indexAt (g endRows),
+  whileDo (eLt (g cur) (g endRows)) (insertLeaf width),
+  put cur (g indexAt),
+  whileDo (g depth) (seqList [
+    put readPtr (c rows), put writePtr (c rows),
+    whileDo (eLt (g readPtr) (g stop)) parent,
+    put stop (g writePtr), put depth (eSub (g depth) (c 1))]),
+  check (eEq (g stop) (c (rows+64))),
+  check (eEq (g (rows+32)) (g root))]
+
+-- 17 packed variables, initial log inverse rate 5. Four variables
+-- per fold. The codeword domain loses two bits, then one.
+private def siblingOffset :=
+  3*32 + 43*(128+4) + (31+22)*(384+4)
+
+def prog : EvmProg := {
+  fns := #[]
+  main := seqList [
+    check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
+    tree 18 43 128, tree 16 31 384, tree 15 22 384,
+    check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
+    put 0 (c 1), c 32, c 0, .halt .returnOp]
+}
+
+theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (prog.eval ctx s) :=
+  evmCompile_sound_jaune_exit prog code hc ctx hCode s hEmpty
+
+#assert_std_axioms prog_refines
+end Dreggference.Evm.P3Merkle
