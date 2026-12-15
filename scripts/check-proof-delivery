@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Search a public HOL goal, then check whole and ZODA recovery via loopback DPF pickup."""
+import argparse
+import contextlib
+import hashlib
+import os
+from pathlib import Path
+import secrets
+import shutil
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--article", type=Path, default=Path.home() / "dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art")
+parser.add_argument("--receipt", type=Path, help="reuse a previously searched prime-2026 receipt")
+parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
+args = parser.parse_args()
+tools = args.bin_dir.resolve()
+hol = tools / "examples/hol_library"
+repo = tools / "examples/proof_repository"
+drop = tools / "dragon_dead_drop"
+env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+article = args.article.resolve()
+
+
+def run(*cmd, refusal=None):
+    result = subprocess.run(cmd, cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
+    if refusal is not None:
+        if result.returncode == 0 or refusal not in result.stderr:
+            raise RuntimeError(f"expected {refusal!r}, got {result.stderr}")
+        print("refused", refusal)
+    elif result.returncode:
+        raise RuntimeError(f"{cmd[0]} failed: {result.stderr}")
+    return result.stdout.strip()
+
+
+def verify(path, goal=2026, refusal=None):
+    return run(hol, "--prime-at-least", str(goal), "--verify", path, article, refusal=refusal)
+
+
+@contextlib.contextmanager
+def replicas(slot):
+    servers, peers, controls = [], [], []
+    try:
+        for _ in range(2):
+            tokens = ["--admin-token", secrets.token_hex(32), "--sync-token", secrets.token_hex(32)]
+            proc = subprocess.Popen([drop, "serve", "--epoch", "7", "--slots", "8",
+                                     "--slot-bytes", str(slot), "--listen", "127.0.0.1:0", *tokens],
+                                    stdout=subprocess.PIPE, text=True, env=env)
+            servers.append(proc)
+            line = proc.stdout.readline().strip()
+            if not line.startswith("LISTENING 127.0.0.1:"):
+                raise RuntimeError("loopback replica did not start")
+            peers.extend(["--replica", line.split()[1]])
+            controls.extend(tokens)
+        yield peers, controls
+    finally:
+        for proc in servers:
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+
+
+def transport(work, objects, wanted):
+    # Public fixtures. Size the board to the largest object plus seal and slot headers.
+    # DPF response body per replica includes a 32-byte board digest.
+    slot = ((max(p.stat().st_size for p in objects) + 64 + 63) // 64) * 64
+    work.mkdir()
+    with replicas(slot) as (peers, controls):
+        run(drop, "submit", *peers, "--out-dir", work, *[x for p in objects for x in ("--result", p)])
+        run(drop, "rollover", *peers, *controls)
+        for idx, dest in wanted.items():
+            dest.parent.mkdir(exist_ok=True, parents=True)
+            run(drop, "pickup", *peers, "--mode", "dpf", "--ticket", work / f"ticket-{idx}", "--out", dest)
+    print(work.name, "slot", slot, "B, posts", len(objects), "pickups", len(wanted),
+          "DPF response bodies", 2 * (32 + slot) * len(wanted), "B")
+
+
+def check(work):
+    src = work / "publisher"
+    src.mkdir()
+    proof = src / "prime.zolean"
+    if args.receipt:
+        shutil.copyfile(args.receipt, proof)
+    else:
+        report = run(hol, "--prime-at-least", "2026", "--search", "--save", proof, article)
+        print("\n".join(x for x in report.splitlines() if "produce " in x or "trials in" in x))
+    # Pin the verifier's independently constructed public request, never a courier-supplied policy.
+    permits = [x for x in verify(proof).splitlines() if x.startswith("admit ")]
+    if not permits:
+        raise RuntimeError("missing independently verified permit")
+    policy = work / "policy"
+    policy.write_text("\n".join(permits) + "\n")
+    tip = run(repo, src, policy, "add", proof)
+    digest = hashlib.sha256(proof.read_bytes()).hexdigest()
+    manifest, = (src / "da").iterdir()
+    reader = work / "reader"
+    # Small public metadata is pinned separately. Only the private pickup path is exercised here.
+    for sub in ("releases", "da"):
+        shutil.copytree(src / sub, reader / sub)
+    direct = work / "direct.zolean"
+    transport(work / "whole", [proof], {0: direct})
+    groups = [src / f"shard-{i}" / manifest.name for i in range(4)]
+    second = work / "second"
+    transport(work / "coded", groups, {2: reader / "shard-2" / manifest.name, 3: second})
+    # Only this temporary publisher's files are discarded. Both boards have already exited.
+    shutil.rmtree(src)
+    print(next(line for line in verify(direct).splitlines() if line.startswith("Verified ")))
+    verify(direct, 2027, "goal_expr_hash is not the expected goal")
+    direct.unlink()
+    run(repo, reader, policy, "audit", tip, refusal="DA recovery needs two valid shards")
+    (reader / "shard-3").mkdir()
+    second.rename(reader / "shard-3" / manifest.name)
+    out = work / "recovered"
+    print(run(repo, reader, policy, "audit", tip, out))
+    recovered = out / digest
+    if hashlib.sha256(recovered.read_bytes()).hexdigest() != digest:
+        raise RuntimeError("changed realization")
+    print(next(line for line in verify(recovered).splitlines() if line.startswith("Verified ")))
+
+
+with tempfile.TemporaryDirectory(prefix="dregg-delivery-") as tmp:
+    check(Path(tmp))
