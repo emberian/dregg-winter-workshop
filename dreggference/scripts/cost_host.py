@@ -44,6 +44,12 @@ def args(*parts):
     return bytes(head+tail)
 
 
+def summed_transport(calls):
+    tokens = sum(4*len(data)-3*data.count(0) for data in calls)
+    flat = 21000*len(calls)
+    return dict(calldata=sum(map(len,calls)),intrinsic=flat+4*tokens,floor=flat+10*tokens)
+
+
 def altered(v):
     return v[:-1]+bytes([v[-1]^1])
 
@@ -358,7 +364,7 @@ def ports(c):
         assert c.rpc('evm_revert',snap)
         gas = sum(int(r['gasUsed'],16) for r in singles)
         c.rows.append(dict(name=f'separate {n}',scope='registered',items=n,transactions=n,
-                           gas=gas,calldata=sum(map(len,calls)),proof=0))
+                           gas=gas,proof=0,**summed_transport(calls)))
         r = c.send(f'packed {n}',helper,packed,count=n,scope='registered')
         assert r['logs'] and len(r['logs'])==n
         for i,(log,ref) in enumerate(zip(r['logs'],singles,strict=True)):
@@ -398,7 +404,8 @@ def funding(c):
         rows = [c.send(None,vault,direct+enc(owner,0,salt),qty) for owner,salt,qty in notes[:n]]
         root = c.read(vault,'currentRoot()')
         c.rows.append(dict(name=f'individual deposits {n}',scope='deposit',transactions=n,items=n,
-                           calldata=n*100,gas=sum(int(r['gasUsed'],16) for r in rows),proof=0))
+                           gas=sum(int(r['gasUsed'],16) for r in rows),proof=0,
+                           **summed_transport([direct+enc(o,0,s) for o,s,_ in notes[:n]])))
         assert c.rpc('evm_revert',snapshot)
         snapshot = c.rpc('evm_snapshot')
         packed = sig('bundle(address,(bytes32,bytes24,uint128)[])')+enc(pool,64,n)

@@ -552,8 +552,10 @@
       "items": 1,
       "transactions": 1,
       "gas": 62774,
+      "proof": 0,
       "calldata": 324,
-      "proof": 0
+      "intrinsic": 24108,
+      "floor": 28770
     },
     {
       "name": "packed 1",
@@ -583,8 +585,10 @@
       "items": 2,
       "transactions": 2,
       "gas": 127082,
+      "proof": 0,
       "calldata": 712,
-      "proof": 0
+      "intrinsic": 49252,
+      "floor": 60130
     },
     {
       "name": "packed 2",
@@ -614,8 +618,10 @@
       "items": 4,
       "transactions": 4,
       "gas": 257260,
+      "proof": 0,
       "calldata": 1552,
-      "proof": 0
+      "intrinsic": 100600,
+      "floor": 125500
     },
     {
       "name": "packed 4",
@@ -645,8 +651,10 @@
       "items": 8,
       "transactions": 8,
       "gas": 520560,
+      "proof": 0,
       "calldata": 3360,
-      "proof": 0
+      "intrinsic": 205248,
+      "floor": 261120
     },
     {
       "name": "packed 8",
@@ -676,8 +684,10 @@
       "items": 16,
       "transactions": 16,
       "gas": 1053396,
+      "proof": 0,
       "calldata": 7232,
-      "proof": 0
+      "intrinsic": 418772,
+      "floor": 542930
     },
     {
       "name": "packed 16",
@@ -729,8 +739,10 @@
       "items": 32,
       "transactions": 32,
       "gas": 2131132,
+      "proof": 0,
       "calldata": 15488,
-      "proof": 0
+      "intrinsic": 853916,
+      "floor": 1126790
     },
     {
       "name": "packed 32",
@@ -760,8 +772,10 @@
       "items": 64,
       "transactions": 64,
       "gas": 4311788,
+      "proof": 0,
       "calldata": 33024,
-      "proof": 0
+      "intrinsic": 1741356,
+      "floor": 2337390
     },
     {
       "name": "packed 64",
@@ -828,9 +842,11 @@
       "scope": "deposit",
       "transactions": 1,
       "items": 1,
-      "calldata": 100,
       "gas": 154582,
-      "proof": 0
+      "proof": 0,
+      "calldata": 100,
+      "intrinsic": 22120,
+      "floor": 23800
     },
     {
       "name": "fund + publish 1",
@@ -848,9 +864,11 @@
       "scope": "deposit",
       "transactions": 4,
       "items": 4,
-      "calldata": 400,
       "gas": 477419,
-      "proof": 0
+      "proof": 0,
+      "calldata": 400,
+      "intrinsic": 88468,
+      "floor": 95170
     },
     {
       "name": "fund + publish 4",
@@ -868,9 +886,11 @@
       "scope": "deposit",
       "transactions": 16,
       "items": 16,
-      "calldata": 1600,
       "gas": 1653819,
-      "proof": 0
+      "proof": 0,
+      "calldata": 1600,
+      "intrinsic": 353896,
+      "floor": 380740
     },
     {
       "name": "fund + publish 16",
@@ -888,9 +908,11 @@
       "scope": "deposit",
       "transactions": 64,
       "items": 64,
-      "calldata": 6400,
       "gas": 6361147,
-      "proof": 0
+      "proof": 0,
+      "calldata": 6400,
+      "intrinsic": 1415572,
+      "floor": 1522930
     },
     {
       "name": "fund + publish 64",

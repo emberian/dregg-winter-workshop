@@ -31,7 +31,8 @@ def costs(snapshot):
     def action(group,name,evidence,*keys,units=1):
         parts = [measurements[k] for k in keys]
         return add(group,name,evidence,sum(r['gas'] for r in parts),
-                   sum(r['transactions'] for r in parts),units,data=sum(r['calldata'] for r in parts))
+                   sum(r['transactions'] for r in parts),units,components=keys,data=sum(r['calldata'] for r in parts),
+                   **{k:sum(r[k] for r in parts) for k in ('floor','intrinsic') if all(k in r for r in parts)})
 
     # Cumulative rows include all earlier verification and publication calls.
     g = 'EVM · Wallets and trades'

@@ -3,6 +3,16 @@ import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
 
+// Keep the gas and actual zero/nonzero byte counts together. The same
+// proof shape with fresh randomness can have a different multiproof.
+function wireCost(data,gas) {
+  const input=Buffer.from(data.slice(2),"hex");
+  const zeros=input.reduce((total,b)=>total+Number(b===0),0);
+  const floor=21000+10*(4*input.length-3*zeros);
+  assert.ok(gas>=floor && gas<=2**24);
+  return {bytes:input.length,zeros,floor,gas};
+}
+
 export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) {
   const relay = (mode,input) => JSON.parse(execFileSync("python3",[
     "-B",fileURLToPath(new URL("../../scripts/row_relay.py",import.meta.url)),mode,tier
@@ -64,18 +74,18 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     const receipt=await transact(data,"0x0",verifier);
     const gas=Number(BigInt(receipt.gasUsed));
     assert.ok(!await ready(left) && !await ready(right));
-    return {transactions:1,gas,peak:gas,bytes:(data.length-2)/2,hash:receipt.transactionHash};
+    return {wire:[wireCost(data,gas)],transactions:1,gas,peak:gas,bytes:(data.length-2)/2,hash:receipt.transactionHash};
   }
   async function run(vault,result,paired) {
     const prefix = result.statement+result.proof.slice(0,23392*2);
     const y = result.proof.slice(26384*2,44624*2);
     const {tree,hint} = relay("expand",Buffer.from(result.statement+result.proof,"hex"));
     const gas = [];
-    const sizes = [];
+    const wire = [];
     const send = async (target,data) => {
       const receipt=await transact(data,"0x0",target);
       gas.push(Number(BigInt(receipt.gasUsed)));
-      sizes.push((data.length-2)/2);
+      wire.push(wireCost(data,gas.at(-1)));
       return receipt;
     };
     const stage = data=>send(verifier,data);
@@ -126,7 +136,7 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     await reject(vault,call);
     if (paired) assert.ok(await ready(result));
     return {transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
-      bytes:sizes.reduce((a,b)=>a+b),hash:receipt.transactionHash,
+      wire,bytes:wire.reduce((sum,r)=>sum+r.bytes,0),hash:receipt.transactionHash,
       ...(paired?{openingOnlyGas:gas.at(-1)}:{openingAndVaultGas:gas.at(-1)})};
   }
   const spend=(vault,result)=>run(vault,result,false);
