@@ -50,6 +50,21 @@ pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     Ok(e)
 }
 
+/// Threads for one scoped parallel stage, at most `cap`. Natively the host's available
+/// parallelism (4 when unknown); on shared-memory wasm (`wasm-threads`), `DSIG_THREADS`, which the
+/// browser host sets (1 when unset).
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
+fn scoped_threads(cap: usize) -> usize {
+    #[cfg(not(target_arch = "wasm32"))]
+    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
+    #[cfg(target_arch = "wasm32")]
+    let n = std::env::var("DSIG_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1);
+    n.clamp(1, cap.max(1))
+}
+
 #[cfg(target_arch = "wasm32")]
 pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     Err(std::io::Error::new(
@@ -123,11 +138,11 @@ trait ProverTier: Sync {
     type F: SlabExt + Send + Sync;
     type T: SlabTranscript<Self::F>;
 
-    const TIER: SolanaSecurityTier;
     const DIGEST_BYTES: usize;
     const SALT_BYTES: usize;
 
-    fn params(wv_total: usize) -> Option<BaseFoldParams>;
+    /// Parameters of `tier` at `wv_total`, `None` unless `tier` uses this field/digest layout.
+    fn params(tier: SolanaSecurityTier, wv_total: usize) -> Option<BaseFoldParams>;
     fn next_elem(tape: &mut ProverTape) -> Self::F;
     fn push_elem(elem: Self::F, out: &mut Vec<u8>);
     fn hash_stage0(m0: GF2_64, m1: GF2_64, w0: Self::F, w1: Self::F, salt: &[u8]) -> DigBuf;
@@ -145,13 +160,13 @@ impl ProverTier for ProverE80 {
     type F = Ext3;
     type T = KeccakTranscript;
 
-    const TIER: SolanaSecurityTier = SolanaSecurityTier::Everyday80;
     const DIGEST_BYTES: usize = DIGEST32_BYTES;
     const SALT_BYTES: usize = STAGE0_SALT_BYTES;
 
+    /// Every `Ext3` / `32 B` tier: `Everyday80`, `EvmUnique80`, `EvmJohnson128`.
     #[inline]
-    fn params(wv_total: usize) -> Option<BaseFoldParams> {
-        BaseFoldParams::everyday80(wv_total)
+    fn params(tier: SolanaSecurityTier, wv_total: usize) -> Option<BaseFoldParams> {
+        if tier.is_ext3_layout() { BaseFoldParams::for_tier(tier, wv_total) } else { None }
     }
 
     #[inline]
@@ -207,13 +222,15 @@ impl ProverTier for ProverS128 {
     type F = Ext5;
     type T = KeccakTranscript48;
 
-    const TIER: SolanaSecurityTier = SolanaSecurityTier::Standard128;
     const DIGEST_BYTES: usize = DIGEST48_BYTES;
     const SALT_BYTES: usize = STAGE0_SALT_BYTES_S128;
 
     #[inline]
-    fn params(wv_total: usize) -> Option<BaseFoldParams> {
-        BaseFoldParams::standard128(wv_total)
+    fn params(tier: SolanaSecurityTier, wv_total: usize) -> Option<BaseFoldParams> {
+        match tier {
+            SolanaSecurityTier::Standard128 => BaseFoldParams::standard128(wv_total),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -269,12 +286,9 @@ impl<P: ProverTier> MerkleTree<P> {
             let prev = levels.last().unwrap();
             let pairs = prev.len() / (2 * d);
             let mut next = vec![0u8; pairs * d];
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
             if pairs >= 2_048 {
-                let n_threads = std::thread::available_parallelism()
-                    .map(|n| n.get())
-                    .unwrap_or(4)
-                    .min(8);
+                let n_threads = scoped_threads(8);
                 let chunk_pairs = pairs.div_ceil(n_threads);
                 std::thread::scope(|s| {
                     for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
@@ -462,32 +476,42 @@ fn build_stage0_cache<P: ProverTier>(
 
     let code_w_opt = if keep_code_w {
         let mut code_w = vec![P::F::ZERO; 1usize << d0];
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
         {
+            // Contiguous runs of blocks per worker: one block each when there are threads to spare.
+            let blocks_per_worker = n_blocks.div_ceil(scoped_threads(n_blocks));
             std::thread::scope(|s| {
-                for (u, ((cm_u, cw_u), sr_u)) in code_m
-                    .chunks_mut(block_m)
-                    .zip(code_w.chunks_mut(block_m))
-                    .zip(sub_roots.chunks_mut(st_count * d))
+                for (wid, ((cm_grp, cw_grp), sr_grp)) in code_m
+                    .chunks_mut(blocks_per_worker * block_m)
+                    .zip(code_w.chunks_mut(blocks_per_worker * block_m))
+                    .zip(sub_roots.chunks_mut(blocks_per_worker * st_count * d))
                     .enumerate()
                 {
                     s.spawn(move || {
-                        encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
-                        encode_coset_block_ext(omega_coeffs, u, dom, cw_u);
-                        hash_stage0_block_subtrees::<P>(
-                            cm_u,
-                            cw_u,
-                            u,
-                            leaves_per_block,
-                            subtree_h,
-                            salts_seed,
-                            sr_u,
-                        );
+                        for (local_u, ((cm_u, cw_u), sr_u)) in cm_grp
+                            .chunks_mut(block_m)
+                            .zip(cw_grp.chunks_mut(block_m))
+                            .zip(sr_grp.chunks_mut(st_count * d))
+                            .enumerate()
+                        {
+                            let u = wid * blocks_per_worker + local_u;
+                            encode_coset_block_gf64(p_m_coeffs, u, dom, cm_u);
+                            encode_coset_block_ext(omega_coeffs, u, dom, cw_u);
+                            hash_stage0_block_subtrees::<P>(
+                                cm_u,
+                                cw_u,
+                                u,
+                                leaves_per_block,
+                                subtree_h,
+                                salts_seed,
+                                sr_u,
+                            );
+                        }
                     });
                 }
             });
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
         {
             for u in 0..n_blocks {
                 let off = u * block_m;
@@ -509,7 +533,7 @@ fn build_stage0_cache<P: ProverTier>(
     } else {
         // Stream `blk_w` (`2.5 MiB` per worker, capped at 4 workers -> `<= 10 MiB` transient) so
         // `S128 m=16` never materializes the `20 MiB` `code_w` buffer!
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
         {
             let workers = n_blocks.min(4);
             let blocks_per_worker = n_blocks.div_ceil(workers);
@@ -544,7 +568,7 @@ fn build_stage0_cache<P: ProverTier>(
                 }
             });
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
         {
             let mut blk_w = vec![P::F::ZERO; block_m];
             for u in 0..n_blocks {
@@ -575,12 +599,9 @@ fn build_stage0_cache<P: ProverTier>(
         let prev = levels.last().unwrap();
         let pairs = prev.len() / (2 * d);
         let mut next = vec![0u8; pairs * d];
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
         if pairs >= 2_048 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8);
+            let n_threads = scoped_threads(8);
             let chunk_pairs = pairs.div_ceil(n_threads);
             std::thread::scope(|s| {
                 for (tid, out_chunk) in next.chunks_mut(chunk_pairs * d).enumerate() {
@@ -876,7 +897,7 @@ fn pow_template_ok(base: &[u64; 25], k: usize, dom_u32: u64, nonce: u64, pow_bit
 /// without OS thread-spawn overhead. For heavier `pow_bits > 18` (`Standard128`), searches across
 /// worker threads and returns the strictly minimal winning nonce so proofs are 100% deterministic
 /// given `(witness, entropy)`.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
 fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
         return 0;
@@ -892,7 +913,7 @@ fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
         }
     }
     use std::sync::atomic::{AtomicU64, Ordering};
-    let n_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(24);
+    let n_threads = scoped_threads(24);
     let best = AtomicU64::new(u64::MAX);
     std::thread::scope(|s| {
         for tid in 0..n_threads {
@@ -918,7 +939,7 @@ fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     best.load(Ordering::SeqCst)
 }
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
 fn grind_pow_generic(state: &[u8], domain: &[u8; 4], pow_bits: u32) -> u64 {
     if pow_bits == 0 {
         return 0;
@@ -1218,13 +1239,10 @@ pub fn prove_solana_slab_batch_with_tier(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> ProvedSlab {
-    match tier {
-        SolanaSecurityTier::Everyday80 => {
-            prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, entropy)
-        }
-        SolanaSecurityTier::Standard128 => {
-            prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, entropy)
-        }
+    if tier.is_ext3_layout() {
+        prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, tier, entropy)
+    } else {
+        prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, tier, entropy)
     }
 }
 
@@ -1888,6 +1906,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     vk_payload: &[u8],
     witnesses: &[&[u64]],
     pub_words_batch: &[&[(u16, u64)]],
+    tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> ProvedSlab {
     let batch_count = witnesses.len();
@@ -1909,11 +1928,11 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
 
     let vk_digest = host_keccak256(vk_payload);
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
-    let wv_s = vk.wprg.word_vars_for_tier(P::TIER.tag());
+    let wv_s = vk.wprg.word_vars_for_tier(tier.tag());
     let rv_s = vk.row_vars();
     let wv_total = wv_s + log_b;
     let rv_total = rv_s + log_b;
-    let params = P::params(wv_total).expect("supported word_vars_total in 8..=14");
+    let params = P::params(tier, wv_total).expect("supported word_vars_total in 8..=14");
     let m = params.code_word_vars;
     let d0 = params.d0();
     let h = HostKeccak256;
@@ -1938,7 +1957,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     loop {
         let mut rng = ProverTape::derive(
             entropy,
-            P::TIER.tag(),
+            tier.tag(),
             &vk_digest,
             &statements_root,
             &witness_digest,
@@ -2290,12 +2309,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         // 6. Interleaved mask fold + Lockstep BaseFold sumcheck & Merkle commitments.
         let mut w_rs = vec![P::F::ZERO; 1usize << m];
         let active_y = 1usize << (wv_total + 1);
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
         if active_y >= 2_048 {
-            let n_threads = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4)
-                .min(8);
+            let n_threads = scoped_threads(8);
             let chunk = active_y.div_ceil(n_threads);
             let eq_ref = &eq_zhi[..active_y];
             std::thread::scope(|s| {
@@ -2312,7 +2328,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
             }
         }
-        #[cfg(target_arch = "wasm32")]
+        #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
         for y in 0..active_y {
             w_rs[y] = eval_phi_f(alpha_rs, eq_zhi[y]);
         }
@@ -2360,12 +2376,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
             let next_code: Vec<P::F> = if step == 0 {
                 if let Some(cw) = code_w_opt.as_deref() {
                     let mut folded = vec![P::F::ZERO; n_leaves0];
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
                     if n_leaves0 >= 8_192 {
-                        let n_threads = std::thread::available_parallelism()
-                            .map(|n| n.get())
-                            .unwrap_or(4)
-                            .min(8);
+                        let n_threads = scoped_threads(8);
                         let chunk = n_leaves0.div_ceil(n_threads);
                         let dom_ref = &dom;
                         let cm_ref = &code_m;
@@ -2404,7 +2417,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             *dst = fm ^ P::F::pre_mul_apply(&pre_gamma_bf, fw);
                         }
                     }
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                     for (j, dst) in folded.iter_mut().enumerate() {
                         let tw = dom.twiddle(0, j);
                         let fm =
@@ -2421,7 +2434,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                     let n_blocks = 1usize << (d0 - m);
                     let leaves_per_block = block_m >> 1;
                     let mut folded = vec![P::F::ZERO; n_leaves0];
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
                     {
                         let workers = n_blocks.min(4);
                         let blocks_per_worker = n_blocks.div_ceil(workers);
@@ -2464,7 +2477,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                             }
                         });
                     }
-                    #[cfg(target_arch = "wasm32")]
+                    #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                     {
                         let mut blk_w = vec![P::F::ZERO; block_m];
                         for u in 0..n_blocks {
@@ -2498,12 +2511,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 };
                 let half_n = prev.len() / 2;
                 let mut folded = vec![P::F::ZERO; half_n];
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
                 if half_n >= 8_192 {
-                    let n_threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8);
+                    let n_threads = scoped_threads(8);
                     let chunk = half_n.div_ceil(n_threads);
                     let dom_ref = &dom;
                     std::thread::scope(|s| {
@@ -2528,7 +2538,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                         *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                 for (j, dst) in folded.iter_mut().enumerate() {
                     *dst = P::F::pre_fold_pair(&pre_r, prev[2 * j], prev[2 * j + 1], dom.twiddle(step, j));
                 }
@@ -2542,12 +2552,9 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                 let n_inner_leaves = committed.len() / 4;
                 let d_bytes = P::DIGEST_BYTES;
                 let mut leaves = vec![0u8; n_inner_leaves * d_bytes];
-                #[cfg(not(target_arch = "wasm32"))]
+                #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
                 if n_inner_leaves >= 2_048 {
-                    let n_threads = std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(4)
-                        .min(8);
+                    let n_threads = scoped_threads(8);
                     let chunk = n_inner_leaves.div_ceil(n_threads);
                     let com_ref = &committed;
                     std::thread::scope(|s| {
@@ -2575,7 +2582,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
                         leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
                     }
                 }
-                #[cfg(target_arch = "wasm32")]
+                #[cfg(all(target_arch = "wasm32", not(feature = "wasm-threads")))]
                 for (k, ch) in committed.chunks_exact(4).enumerate() {
                     let dig = P::hash_inner4(&[ch[0], ch[1], ch[2], ch[3]]);
                     leaves[k * d_bytes..(k + 1) * d_bytes].copy_from_slice(&dig[..d_bytes]);
@@ -3692,5 +3699,103 @@ mod hvzk_tests {
             SolanaSecurityTier::Standard128,
         )
         .unwrap();
+    }
+
+    /// `EvmUnique80` / `EvmJohnson128` (`Ext3`, `rho = 1/16`, `174` / `59` queries, `20` PoW bits):
+    /// round trip, the tier gate in both directions, relabelling across the three `Ext3` tiers
+    /// (the params descriptor in the transcript differs, so every relabel fails), a body tamper,
+    /// and the size order the query counts promise.
+    #[test]
+    fn evm_tiers_roundtrip_relabel_and_gate() {
+        use crate::pcs::{TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80};
+        let (vk_payload, _) = encode_vk_payload(&secret_word_circuit(), &[], &[]);
+        let (a, b) = (0x1357_9BDF_2468_ACE0u64, 0xFFFF_0000_FFFF_0000u64);
+        let w = [a, b, a & b, 0x0BAD_F00D_0000_0003];
+        let pubs = [(2u16, a & b)];
+        let prove = |tier| prove_solana_slab_with_tier(&vk_payload, &w, &pubs, tier, &[0xA5; 32]);
+        let e80 = prove(SolanaSecurityTier::Everyday80);
+        let u80 = prove(SolanaSecurityTier::EvmUnique80);
+        let j128 = prove(SolanaSecurityTier::EvmJohnson128);
+        let j106 = prove(SolanaSecurityTier::EvmJohnson106);
+        assert_eq!(j106.proof_bytes[5], crate::pcs::TIER_EVM_JOHNSON106);
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &j106, SolanaSecurityTier::EvmJohnson106),
+            Ok(SolanaSecurityTier::EvmJohnson106)
+        );
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &j106, SolanaSecurityTier::EvmJohnson128),
+            Err(ERR_TIER_DOWNGRADE)
+        );
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &j128, SolanaSecurityTier::EvmJohnson106),
+            Ok(SolanaSecurityTier::EvmJohnson128)
+        );
+        assert_eq!((u80.security_tier, u80.proof_bytes[5]), (TIER_EVM_UNIQUE80, TIER_EVM_UNIQUE80));
+        assert_eq!((j128.security_tier, j128.proof_bytes[5]), (TIER_EVM_JOHNSON128, TIER_EVM_JOHNSON128));
+        for (p, t) in [(&u80, SolanaSecurityTier::EvmUnique80), (&j128, SolanaSecurityTier::EvmJohnson128)] {
+            assert_eq!(verify_solana_slab_host_min_tier(&vk_payload, p, t), Ok(t));
+            for other in [SolanaSecurityTier::Everyday80, SolanaSecurityTier::Standard128] {
+                assert_eq!(verify_solana_slab_host_min_tier(&vk_payload, p, other), Err(ERR_TIER_DOWNGRADE));
+            }
+        }
+        assert_eq!(
+            verify_solana_slab_host_min_tier(&vk_payload, &e80, SolanaSecurityTier::EvmJohnson128),
+            Err(ERR_TIER_DOWNGRADE)
+        );
+
+        // Relabel each proof as each other `Ext3` tier (stage tier and header byte together).
+        for src in [&e80, &u80, &j128, &j106] {
+            for tag in [TIER_EVERYDAY80, TIER_EVM_UNIQUE80, TIER_EVM_JOHNSON128, crate::pcs::TIER_EVM_JOHNSON106] {
+                if tag == src.security_tier {
+                    continue;
+                }
+                let mut relabelled = src.clone();
+                relabelled.security_tier = tag;
+                relabelled.proof_bytes[5] = tag;
+                assert!(host_verify(&vk_payload, &relabelled).is_err(), "{} as {tag}", src.security_tier);
+            }
+        }
+
+        // One flipped bit in the last opening.
+        for p in [&u80, &j128, &j106] {
+            let mut t = p.clone();
+            let at = t.proof_bytes.len() - 9;
+            t.proof_bytes[at] ^= 0x01;
+            assert!(host_verify(&vk_payload, &t).is_err());
+        }
+        assert!(j128.proof_bytes.len() < u80.proof_bytes.len());
+        assert!(j128.proof_bytes.len() < e80.proof_bytes.len());
+        assert!(j106.proof_bytes.len() < j128.proof_bytes.len());
+    }
+
+    /// `word_vars = 14` (`m = 16`, `d0 = 20` at `rho = 1/16`): the final code has `2^7` points,
+    /// twice what the `Everyday80` final check ever held, and the Stage-0 tree `2^19` leaves.
+    #[test]
+    fn evm_tiers_at_m16_verify_the_128_point_final_code() {
+        let mut b = LeanWprgBuilder::new(2);
+        let w2 = b.alloc_word();
+        b.num_words = 12_000;
+        b.push_row(0, vec![(0, LeanShiftOp::Id)], 0, vec![(1, LeanShiftOp::Id)], 0, vec![(w2, LeanShiftOp::Id)]);
+        let (vk_payload, _) = encode_vk_payload(&b.encode(), &[], &[]);
+        assert_eq!(VkView::parse(&vk_payload).unwrap().wprg.word_vars(), 14);
+        let mut w = vec![0u64; 12_000];
+        for (i, x) in w.iter_mut().enumerate() {
+            *x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+        w[2] = w[0] & w[1];
+        for tier in [
+            SolanaSecurityTier::EvmUnique80,
+            SolanaSecurityTier::EvmJohnson128,
+            SolanaSecurityTier::EvmJohnson106,
+        ] {
+            let p = BaseFoldParams::for_tier(tier, 14).unwrap();
+            assert_eq!((p.d0(), p.d_final()), (20, 7));
+            let proved = prove_solana_slab_with_tier(&vk_payload, &w, &[(2, w[2])], tier, &[0xC3; 32]);
+            assert_eq!(verify_solana_slab_host_min_tier(&vk_payload, &proved, tier), Ok(tier));
+            let mut t = proved.clone();
+            let at = t.proof_bytes.len() - 1;
+            t.proof_bytes[at] ^= 0x80;
+            assert!(host_verify(&vk_payload, &t).is_err());
+        }
     }
 }

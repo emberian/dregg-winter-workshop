@@ -28,6 +28,7 @@ pub mod mldsa44;
 pub mod pay_channel;
 pub mod pool5;
 pub mod pool5_joinsplit;
+pub mod pool5_joinsplit_evm;
 pub mod pool5_payword;
 pub mod pool_spend;
 pub mod pq_receipt;

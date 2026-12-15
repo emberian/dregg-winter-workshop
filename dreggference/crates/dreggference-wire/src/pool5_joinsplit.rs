@@ -13,13 +13,15 @@ use dsig_field::keccak::keccak_p12;
 use dsig_field::keccak::{round, RC12};
 
 use crate::anon_pool::keccak256_hash;
+/// Tree hash family selector shared with the EVM-vault JoinSplit (`pool5_joinsplit_evm`).
+pub use crate::pool5_joinsplit_evm::Pool5HashMode;
 #[cfg(feature = "alloc")]
 use crate::coreceipt_flash::ShieldedCoReceiptTerms;
 use crate::pool5::{absorb_one_block, pool5_owner_root, DrgPool5Note};
 #[cfg(feature = "alloc")]
 use crate::pool5::{
     pool5_nullifier, pool5_pk_prf, Pool5Error, POOL5_NOTE_TAG, POOL5_NULLIFIER_TAG,
-    POOL5_OWNER_TAG, POOL5_PK_TAG, POOL5_QUAD_DEPTH,
+    POOL5_OWNER_TAG, POOL5_PK_TAG,
 };
 #[cfg(feature = "alloc")]
 use crate::pool_spend::{QuadStep, POOL_NODE_TAG};
@@ -54,9 +56,58 @@ pub const POOL5_JOINSPLIT_PUB_IO_BYTES: usize = 2 + 10 * POOL5_JOINSPLIT_PUB_WOR
 /// Number of public `u64` words in `pool5AssociationProofCircuit` (`18` words).
 pub const POOL5_POI_PUB_WORDS: usize = 18;
 
+/// Largest 4-ary depth with an emitted `pool5JoinSplitCircuit` (`d = 16`: `4^16 = 2^32` leaves,
+/// `15,752` words, still the `2^14`-word table of `d = 12`). The deployed `DRGPOOL5` tree is
+/// [`crate::pool5::POOL5_QUAD_DEPTH`] deep; a JoinSplit witness may be built for any emitted depth.
+pub const POOL5_JOINSPLIT_MAX_DEPTH: usize = 16;
+
 /// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit(depth)`.
 pub const fn pool5_joinsplit_words(depth: usize) -> usize {
     4_712 + 690 * depth
+}
+
+/// One-block `TurboSHAKE256` calls of a depth-`depth` JoinSplit (Lean `jsKeccakSlots`): per input
+/// `pkPrf, ownerRoot, cmIn, nf, poiLink` and `depth` Merkle steps, then `cmOut0, cmOut1, routeHash,
+/// binding`. Call `k` (in this order) is bank slot `k` of the banked circuit.
+pub const fn pool5_joinsplit_keccak_slots(depth: usize) -> usize {
+    2 * (5 + depth) + 4
+}
+
+/// Slot stride of `pool5JoinSplitBankedStd` (Lean `jsBankStride`, `16 * 21`): slot `k` holds its
+/// 13 Keccak states at words `bank + 336 k ..< bank + 336 k + 325`.
+pub const POOL5_JOINSPLIT_BANK_STRIDE: usize = 336;
+
+/// Words of one Keccak call's 13 states.
+const KECCAK_SLOT_WORDS: usize = 325;
+
+/// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedStd(depth)`:
+/// the public words, the bank, and the `120 + 40 depth` words of the body outside Keccak calls.
+pub const fn pool5_joinsplit_banked_words(depth: usize) -> usize {
+    POOL5_JOINSPLIT_PUB_WORDS
+        + pool5_joinsplit_keccak_slots(depth) * POOL5_JOINSPLIT_BANK_STRIDE
+        + 120
+        + 40 * depth
+}
+
+/// Which compiled form of `Pool5JoinSplit` a witness, VK and proof belong to. Both forms constrain
+/// the same statement (`ValidPool5JoinSplit`, one Lean body `pool5JoinSplitBody`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Pool5JoinSplitForm {
+    /// `pool5JoinSplitCircuit d`: every Keccak call inline, `WPRG` v1 (the devnet circuit).
+    Flat,
+    /// `pool5JoinSplitBankedStd d`: Keccak calls in a chunked `UniformRowBlock` bank, `SLBC` v2,
+    /// lowered by the `SLIR` verifier.
+    Banked,
+}
+
+impl Pool5JoinSplitForm {
+    /// Lean witness trace length at `depth`.
+    pub const fn words(self, depth: usize) -> usize {
+        match self {
+            Self::Flat => pool5_joinsplit_words(depth),
+            Self::Banked => pool5_joinsplit_banked_words(depth),
+        }
+    }
 }
 
 /// Exact witness trace length of `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit(depth)`.
@@ -67,6 +118,13 @@ pub const fn pool5_poi_words(depth: usize) -> usize {
 const _: () = {
     assert!(pool5_joinsplit_words(2) == 6_092);
     assert!(pool5_joinsplit_words(12) == 12_992);
+    assert!(pool5_joinsplit_words(16) == 15_752);
+    assert!(pool5_joinsplit_words(POOL5_JOINSPLIT_MAX_DEPTH) <= 1 << 14);
+    assert!(KECCAK_SLOT_WORDS <= POOL5_JOINSPLIT_BANK_STRIDE);
+    assert!(pool5_joinsplit_banked_words(2) == 6_290);
+    assert!(pool5_joinsplit_banked_words(12) == 13_410);
+    assert!(pool5_joinsplit_banked_words(16) == 16_258);
+    assert!(pool5_joinsplit_banked_words(POOL5_JOINSPLIT_MAX_DEPTH) <= 1 << 14);
     assert!(pool5_poi_words(2) == 2_397);
     assert!(pool5_poi_words(6) == 5_157);
     assert!(pool5_poi_words(12) == 9_297);
@@ -592,8 +650,61 @@ impl Pool5JoinSplitInput {
     }
 }
 
+/// `(statement, [out_note0, out_note1], Lean witness trace)`; the trace holds both inputs'
+/// `sk_spend` and is zeroized when dropped.
+#[cfg(feature = "alloc")]
+pub type Pool5JoinSplitStatementAndTrace =
+    (Pool5JoinSplitPublic, [DrgPool5Note; 2], zeroize::Zeroizing<Vec<u64>>);
+
+/// Sequential `SlabM` word cursor of `pool5JoinSplitM` / `pool5JoinSplitBankedM`. A Keccak call
+/// appends its 325 words (flat) or fills the next bank slot (banked).
+#[cfg(feature = "alloc")]
+struct JsTrace {
+    w: zeroize::Zeroizing<Vec<u64>>,
+    /// First bank word (banked form only).
+    bank: Option<usize>,
+    calls: usize,
+}
+
+#[cfg(feature = "alloc")]
+impl JsTrace {
+    fn push(&mut self, x: u64) {
+        self.w.push(x);
+    }
+    fn push_words(&mut self, xs: &[u64]) {
+        self.w.extend_from_slice(xs);
+    }
+    fn push32(&mut self, v: &[u8; 32]) {
+        self.push_words(&bytes32_to_words(v));
+    }
+    fn push24(&mut self, v: &[u8; 24]) {
+        for i in 0..3 {
+            self.w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
+        }
+    }
+    /// One-block `TurboSHAKE256(tag || body)`: the 13 states of `Keccak-p[1600, 12]`.
+    fn hash(&mut self, tag: &[u8], body: &[u8]) -> [u8; 32] {
+        let at = match self.bank {
+            None => {
+                let at = self.w.len();
+                self.w.resize(at + KECCAK_SLOT_WORDS, 0);
+                at
+            }
+            Some(bank) => bank + self.calls * POOL5_JOINSPLIT_BANK_STRIDE,
+        };
+        self.calls += 1;
+        let mut st = absorb_one_block(tag, body);
+        self.w[at..at + 25].copy_from_slice(&st);
+        for (k, &rc) in RC12.iter().enumerate() {
+            round(&mut st, rc);
+            self.w[at + 25 * (k + 1)..at + 25 * (k + 2)].copy_from_slice(&st);
+        }
+        limbs_to_32(&st, 0)
+    }
+}
+
 /// Complete witness of a `2-in / 2-out` gasless `Pool5JoinSplit` matching
-/// `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit` (`SlabM`).
+/// `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBody` (`SlabM`).
 #[cfg(feature = "alloc")]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5JoinSplitWitness {
@@ -645,12 +756,21 @@ impl Pool5JoinSplitWitness {
     /// Validate all `DRGPOOL5` JoinSplit invariants (dummy zero-value, standard real inputs,
     /// distinct nullifiers, overflow-free conservation with `relayer_fee`, output asset uniformity,
     /// standard `out_note1`, and in-circuit `relayer_recipient_binding`), materializing
-    /// `(Pool5JoinSplitPublic, [out_note0, out_note1], witness_trace)` matching `pool5JoinSplitM`.
-    /// The trace embeds both inputs' `sk_spend` and is zeroized when dropped.
+    /// `(Pool5JoinSplitPublic, [out_note0, out_note1], witness_trace)` matching the flat
+    /// `pool5JoinSplitM`. The trace embeds both inputs' `sk_spend` and is zeroized when dropped.
     pub fn build_statement_and_trace(
         &self,
-    ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], zeroize::Zeroizing<Vec<u64>>), Pool5Error> {
-        if self.depth == 0 || self.depth > POOL5_QUAD_DEPTH {
+    ) -> Result<Pool5JoinSplitStatementAndTrace, Pool5Error> {
+        self.build_statement_and_trace_in(Pool5JoinSplitForm::Flat)
+    }
+
+    /// [`Self::build_statement_and_trace`] for either circuit form: the same checks and statement,
+    /// and the Lean trace of `pool5JoinSplitM` (flat) or `pool5JoinSplitBankedM` (banked).
+    pub fn build_statement_and_trace_in(
+        &self,
+        form: Pool5JoinSplitForm,
+    ) -> Result<Pool5JoinSplitStatementAndTrace, Pool5Error> {
+        if self.depth == 0 || self.depth > POOL5_JOINSPLIT_MAX_DEPTH {
             return Err(Pool5Error::InvalidDepth);
         }
         let max_idx = 1u64 << (2 * self.depth);
@@ -764,64 +884,56 @@ impl Pool5JoinSplitWitness {
             poi_link_commit1: poi_links[1],
         };
 
-        // Sequential `SlabM` cursor matching `PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitM`:
-        let mut w = zeroize::Zeroizing::new(Vec::with_capacity(pool5_joinsplit_words(self.depth)));
-        let push32 = |w: &mut Vec<u64>, v: &[u8; 32]| {
-            for i in 0..4 {
-                w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
-            }
-        };
-        let push24 = |w: &mut Vec<u64>, v: &[u8; 24]| {
-            for i in 0..3 {
-                w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
-            }
-        };
-        let push_hash = |w: &mut Vec<u64>, tag: &[u8], body: &[u8]| -> [u8; 32] {
-            let mut st = absorb_one_block(tag, body);
-            w.extend_from_slice(&st);
-            for &rc in &RC12 {
-                round(&mut st, rc);
-                w.extend_from_slice(&st);
-            }
-            limbs_to_32(&st, 0)
+        // Sequential `SlabM` cursor matching `pool5JoinSplitM` / `pool5JoinSplitBankedM`:
+        let words = form.words(self.depth);
+        let mut tr = JsTrace {
+            w: zeroize::Zeroizing::new(Vec::with_capacity(words)),
+            bank: None,
+            calls: 0,
         };
 
-        // 1. Public statement (`42` words):
-        w.extend_from_slice(&stmt.public_words());
+        // 1. Public statement (`42` words), then (banked) the Keccak bank:
+        tr.push_words(&stmt.public_words());
+        if form == Pool5JoinSplitForm::Banked {
+            let bank = tr.w.len();
+            let bank_words = pool5_joinsplit_keccak_slots(self.depth) * POOL5_JOINSPLIT_BANK_STRIDE;
+            tr.w.resize(bank + bank_words, 0);
+            tr.bank = Some(bank);
+        }
         // 2. Shared `txAsset` (`4`) + `poiSchemaW` (`1`):
-        push32(&mut w, &self.tx_asset_id);
-        w.push(POOL5_POI_BUS_SCHEMA_V1);
+        tr.push32(&self.tx_asset_id);
+        tr.push(POOL5_POI_BUS_SCHEMA_V1);
 
         // 3. Input slots 0 & 1 (`joinSplitInputW`):
         for (i, inp) in self.inputs.iter().enumerate() {
             let is_dummy_mask = if inp.is_dummy { u64::MAX } else { 0 };
             let dummy_flag = u64::from(inp.is_dummy);
             let is_real_mask = !is_dummy_mask;
-            w.push(is_dummy_mask);
-            w.push(dummy_flag);
-            w.push(is_real_mask);
-            push32(&mut w, &inp.sk_spend);
-            push32(&mut w, &inp.guardian_policy_root);
-            push32(&mut w, &inp.note.asset_id);
-            w.push(inp.note.amount);
-            push32(&mut w, &inp.note.app_tag);
-            push24(&mut w, &inp.note.salt);
-            w.push(inp.leaf_idx);
-            push32(&mut w, &inp.bus_salt);
+            tr.push(is_dummy_mask);
+            tr.push(dummy_flag);
+            tr.push(is_real_mask);
+            tr.push32(&inp.sk_spend);
+            tr.push32(&inp.guardian_policy_root);
+            tr.push32(&inp.note.asset_id);
+            tr.push(inp.note.amount);
+            tr.push32(&inp.note.app_tag);
+            tr.push24(&inp.note.salt);
+            tr.push(inp.leaf_idx);
+            tr.push32(&inp.bus_salt);
 
-            let pk_out = push_hash(&mut w, POOL5_PK_TAG, &inp.sk_spend);
+            let pk_out = tr.hash(POOL5_PK_TAG, &inp.sk_spend);
             debug_assert_eq!(pk_out, pks[i]);
             let mut own_body = [0u8; 64];
             own_body[0..32].copy_from_slice(&pks[i]);
             own_body[32..64].copy_from_slice(&inp.guardian_policy_root);
-            let own_out = push_hash(&mut w, POOL5_OWNER_TAG, &own_body);
+            let own_out = tr.hash(POOL5_OWNER_TAG, &own_body);
             debug_assert_eq!(own_out, owners[i]);
 
             let circuit_note = DrgPool5Note {
                 owner_root: owners[i],
                 ..inp.note
             };
-            let cm_out = push_hash(&mut w, POOL5_NOTE_TAG, &circuit_note.body_bytes());
+            let cm_out = tr.hash(POOL5_NOTE_TAG, &circuit_note.body_bytes());
             debug_assert_eq!(cm_out, cms_in[i]);
 
             let mut nf_body = [0u8; 104];
@@ -829,7 +941,7 @@ impl Pool5JoinSplitWitness {
             nf_body[32..64].copy_from_slice(&cm_out);
             nf_body[64..72].copy_from_slice(&inp.leaf_idx.to_le_bytes());
             nf_body[72..104].copy_from_slice(&self.pool_scope);
-            let nf_out = push_hash(&mut w, POOL5_NULLIFIER_TAG, &nf_body);
+            let nf_out = tr.hash(POOL5_NULLIFIER_TAG, &nf_body);
             debug_assert_eq!(nf_out, nfs[i]);
 
             let mut poi_body = [0u8; 120];
@@ -839,7 +951,7 @@ impl Pool5JoinSplitWitness {
             poi_body[48..80].copy_from_slice(&self.pool_scope);
             poi_body[80..88].copy_from_slice(&dummy_flag.to_le_bytes());
             poi_body[88..120].copy_from_slice(&inp.bus_salt);
-            let poi_out = push_hash(&mut w, POOL5_POI_BUS_TAG, &poi_body);
+            let poi_out = tr.hash(POOL5_POI_BUS_TAG, &poi_body);
             debug_assert_eq!(poi_out, poi_links[i]);
 
             let mut cur = cm_out;
@@ -849,15 +961,15 @@ impl Pool5JoinSplitWitness {
                     return Err(Pool5Error::MerklePathMismatch);
                 }
                 for p in 0..4u8 {
-                    w.push(if p == expected_pos { u64::MAX } else { 0 });
+                    tr.push(if p == expected_pos { u64::MAX } else { 0 });
                 }
                 let children = step.children(&cur);
                 let mut nd_body = [0u8; 128];
                 for (p, child) in children.iter().enumerate() {
-                    push32(&mut w, child);
+                    tr.push32(child);
                     nd_body[32 * p..32 * (p + 1)].copy_from_slice(child);
                 }
-                cur = push_hash(&mut w, POOL_NODE_TAG, &nd_body);
+                cur = tr.hash(POOL_NODE_TAG, &nd_body);
             }
             if !inp.is_dummy && !ct_eq_32(&cur, &self.pool_root) {
                 return Err(Pool5Error::MerklePathMismatch);
@@ -870,64 +982,65 @@ impl Pool5JoinSplitWitness {
         let mut diffs = [0u64; 4];
         for k in 0..4 {
             diffs[k] = nf0_w[k] ^ nf1_w[k];
-            w.push(diffs[k]);
+            tr.push(diffs[k]);
         }
         let mut masks = [0u64; 4];
         for k in 0..4 {
             let c = carry_word(diffs[k], u64::MAX, false);
             let m = ((c as i64) >> 63) as u64;
-            w.push(c);
-            w.push(m);
+            tr.push(c);
+            tr.push(m);
             masks[k] = m;
         }
-        w.push((!masks[0]) & (!masks[1]));
-        w.push((!masks[2]) & (!masks[3]));
+        tr.push((!masks[0]) & (!masks[1]));
+        tr.push((!masks[2]) & (!masks[3]));
 
         // 5. Output 0 (arbitrary `out_app_tag0`):
-        w.push(self.out_note0.amount);
-        push32(&mut w, &self.out_note0.owner_root);
-        push32(&mut w, &self.out_note0.app_tag);
-        push24(&mut w, &self.out_note0.salt);
-        let cm0_calc = push_hash(&mut w, POOL5_NOTE_TAG, &self.out_note0.body_bytes());
+        tr.push(self.out_note0.amount);
+        tr.push32(&self.out_note0.owner_root);
+        tr.push32(&self.out_note0.app_tag);
+        tr.push24(&self.out_note0.salt);
+        let cm0_calc = tr.hash(POOL5_NOTE_TAG, &self.out_note0.body_bytes());
         debug_assert_eq!(cm0_calc, cm_out0);
 
         // 6. Output 1 (standard change/recipient note, `out_app_tag1 = 0`):
-        w.push(self.out_note1.amount);
-        push32(&mut w, &self.out_note1.owner_root);
-        w.extend_from_slice(&[0u64; 4]);
-        push24(&mut w, &self.out_note1.salt);
-        let cm1_calc = push_hash(&mut w, POOL5_NOTE_TAG, &self.out_note1.body_bytes());
+        tr.push(self.out_note1.amount);
+        tr.push32(&self.out_note1.owner_root);
+        tr.push_words(&[0u64; 4]);
+        tr.push24(&self.out_note1.salt);
+        let cm1_calc = tr.hash(POOL5_NOTE_TAG, &self.out_note1.body_bytes());
         debug_assert_eq!(cm1_calc, cm_out1);
 
         // 7. Conservation & `isNonZeroMaskW pubAndFeeSum`:
-        w.push(in_sum);
-        w.push(out_notes_sum);
-        w.push(pub_and_fee_sum);
+        tr.push(in_sum);
+        tr.push(out_notes_sum);
+        tr.push(pub_and_fee_sum);
         let c_pf = carry_word(pub_and_fee_sum, u64::MAX, false);
         let has_pub_flow = ((c_pf as i64) >> 63) as u64;
-        w.push(c_pf);
-        w.push(has_pub_flow);
+        tr.push(c_pf);
+        tr.push(has_pub_flow);
 
         // 8. In-circuit gasless relayer + recipient + chain-scope + memo binding:
-        push32(&mut w, &self.relayer_terms.recipient);
-        push32(&mut w, &self.relayer_terms.relayer);
-        push32(&mut w, &self.relayer_terms.target_chain_scope);
-        push32(&mut w, &self.relayer_terms.memo_hash);
+        tr.push32(&self.relayer_terms.recipient);
+        tr.push32(&self.relayer_terms.relayer);
+        tr.push32(&self.relayer_terms.target_chain_scope);
+        tr.push32(&self.relayer_terms.memo_hash);
         let mut route_body = [0u8; 96];
         route_body[0..32].copy_from_slice(&self.relayer_terms.recipient);
         route_body[32..64].copy_from_slice(&self.relayer_terms.relayer);
         route_body[64..96].copy_from_slice(&self.relayer_terms.target_chain_scope);
-        let route_hash = push_hash(&mut w, POOL5_JS_ROUTE_TAG, &route_body);
+        let route_hash = tr.hash(POOL5_JS_ROUTE_TAG, &route_body);
         let mut bind_body = [0u8; 80];
         bind_body[0..32].copy_from_slice(&route_hash);
         bind_body[32..40].copy_from_slice(&self.relayer_terms.relayer_fee.to_le_bytes());
         bind_body[40..48].copy_from_slice(&self.relayer_terms.public_withdraw_amount.to_le_bytes());
         bind_body[48..80].copy_from_slice(&self.relayer_terms.memo_hash);
-        let bind_calc = push_hash(&mut w, POOL5_JS_BIND_TAG, &bind_body);
+        let bind_calc = tr.hash(POOL5_JS_BIND_TAG, &bind_body);
         debug_assert_eq!(bind_calc, relayer_recipient_binding);
 
-        debug_assert_eq!(w.len(), pool5_joinsplit_words(self.depth));
-        Ok((stmt, [self.out_note0, self.out_note1], w))
+        debug_assert_eq!(tr.w.len(), words);
+        debug_assert_eq!(tr.calls, pool5_joinsplit_keccak_slots(self.depth));
+        Ok((stmt, [self.out_note0, self.out_note1], tr.w))
     }
 }
 
@@ -936,7 +1049,7 @@ impl Pool5JoinSplitWitness {
 #[cfg(feature = "alloc")]
 pub fn synthesize_pool5_joinsplit_witness(
     wit: &Pool5JoinSplitWitness,
-) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], zeroize::Zeroizing<Vec<u64>>), Pool5Error> {
+) -> Result<Pool5JoinSplitStatementAndTrace, Pool5Error> {
     wit.build_statement_and_trace()
 }
 
@@ -952,6 +1065,13 @@ pub static POOL5_JOINSPLIT_D2_WPRG_GZ: &[u8] =
 pub static POOL5_JOINSPLIT_D12_WPRG_GZ: &[u8] =
     include_bytes!("../artifacts/pool5_joinsplit_d12.wprg.gz");
 
+/// Single-source Lean-emitted depth-16 (`4^16 = 2^32` leaves) `2-in / 2-out` gasless
+/// `Pool5JoinSplit` `WPRG` v1 circuit (`15,752` words, `15,882` AND rows, `42` public words),
+/// gzip-compressed (`489 KiB`).
+#[cfg(feature = "std")]
+pub static POOL5_JOINSPLIT_D16_WPRG_GZ: &[u8] =
+    include_bytes!("../artifacts/pool5_joinsplit_d16.wprg.gz");
+
 #[cfg(feature = "std")]
 static POOL5_JOINSPLIT_D2_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
     std::sync::OnceLock::new();
@@ -961,29 +1081,108 @@ static POOL5_JOINSPLIT_D12_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
     std::sync::OnceLock::new();
 
 #[cfg(feature = "std")]
-fn inflate_joinsplit_vk(gz_bytes: &[u8], expected_raw: usize) -> (Vec<u8>, [u8; 32]) {
+static POOL5_JOINSPLIT_D16_VK: std::sync::OnceLock<(Vec<u8>, [u8; 32])> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "std")]
+fn inflate_gz(gz_bytes: &[u8], expected_raw: usize) -> Vec<u8> {
     use std::io::Read;
     let mut dec = flate2::read::GzDecoder::new(gz_bytes);
-    let mut wprg = Vec::with_capacity(expected_raw);
-    dec.read_to_end(&mut wprg)
-        .expect("embedded Lean pool5_joinsplit wprg.gz must decompress");
-    dsig_solana_wire::prover::encode_vk_payload(&wprg, &[], &[])
+    let mut raw = Vec::with_capacity(expected_raw);
+    dec.read_to_end(&mut raw)
+        .expect("embedded Lean pool5_joinsplit artifact must decompress");
+    raw
+}
+
+#[cfg(feature = "std")]
+fn inflate_joinsplit_vk(gz_bytes: &[u8], expected_raw: usize) -> (Vec<u8>, [u8; 32]) {
+    dsig_solana_wire::prover::encode_vk_payload(&inflate_gz(gz_bytes, expected_raw), &[], &[])
+}
+
+/// Single-source Lean-emitted banked `SLBC` v2 `pool5JoinSplitBankedStd 2` (`18` Keccak slots in
+/// sub-banks `16 + 2`, `6,290` words, `582` flat AND rows, `20` blocks), gzip-compressed.
+#[cfg(feature = "std")]
+pub static POOL5_JOINSPLIT_BANKED_D2_SLBC_GZ: &[u8] =
+    include_bytes!("../artifacts/pool5_joinsplit_banked_d2.slbc.gz");
+
+/// Banked `pool5JoinSplitBankedStd 12` (`38 = 32 + 4 + 2` slots, `13,410` words, `1,522` flat
+/// AND rows, `30` blocks), gzip-compressed.
+#[cfg(feature = "std")]
+pub static POOL5_JOINSPLIT_BANKED_D12_SLBC_GZ: &[u8] =
+    include_bytes!("../artifacts/pool5_joinsplit_banked_d12.slbc.gz");
+
+/// Banked `pool5JoinSplitBankedStd 16` (`46 = 32 + 8 + 4 + 2` slots, `16,258` words, `1,898` flat
+/// AND rows, `40` blocks), gzip-compressed.
+#[cfg(feature = "std")]
+pub static POOL5_JOINSPLIT_BANKED_D16_SLBC_GZ: &[u8] =
+    include_bytes!("../artifacts/pool5_joinsplit_banked_d16.slbc.gz");
+
+/// SHA-256 of the raw banked `SLBC` bytes at depth 2, 12 and 16, as emitted by Lean
+/// `emitPool5JoinSplitBankedSlbc`.
+pub const POOL5_JOINSPLIT_BANKED_SLBC_SHA256: [(usize, &str); 3] = [
+    (2, "712fa83313a23fb1e3b4a62cbb3d9d42a345393fb7592a0c0b973c303d03085c"),
+    (12, "52335ed54da5019e8f11f16ce990f531bfae38d04edb1d8a96be4543c2485e5e"),
+    (16, "1e2660f7bc4f0e095a03a1fc36c0a51a478b1fbffcc6caea633aa9dfa3fb9834"),
+];
+
+#[cfg(feature = "std")]
+type CachedVk = std::sync::OnceLock<(Vec<u8>, [u8; 32])>;
+
+#[cfg(feature = "std")]
+static POOL5_JOINSPLIT_BANKED_VK: [CachedVk; 3] =
+    [CachedVk::new(), CachedVk::new(), CachedVk::new()];
+
+#[cfg(feature = "std")]
+fn lower_banked_vk(gz_bytes: &[u8]) -> (Vec<u8>, [u8; 32]) {
+    dsig_solana_wire::prover::encode_slbc_vk_payload(&inflate_gz(gz_bytes, 420_000))
+        .expect("the banked Lean JoinSplit lowers to the SLIR verifier")
 }
 
 /// Lazily decompress and return the cached `(vk_payload, vk_digest)` of `pool5JoinSplitCircuit(depth)`.
 #[cfg(feature = "std")]
 pub fn pool5_joinsplit_vk(depth: usize) -> Option<&'static (Vec<u8>, [u8; 32])> {
-    match depth {
-        2 => Some(
+    pool5_joinsplit_vk_in(depth, Pool5JoinSplitForm::Flat)
+}
+
+/// Cached `(vk_payload, vk_digest)` of the `form` circuit at `depth` (2, 12 or 16). The banked
+/// payload is `[slbc_len u32][SLBC][SLIR]` (`encode_slbc_vk_payload`).
+#[cfg(feature = "std")]
+pub fn pool5_joinsplit_vk_in(
+    depth: usize,
+    form: Pool5JoinSplitForm,
+) -> Option<&'static (Vec<u8>, [u8; 32])> {
+    match (form, depth) {
+        (Pool5JoinSplitForm::Flat, 2) => Some(
             POOL5_JOINSPLIT_D2_VK
                 .get_or_init(|| inflate_joinsplit_vk(POOL5_JOINSPLIT_D2_WPRG_GZ, 1_330_000)),
         ),
-        12 => Some(
+        (Pool5JoinSplitForm::Flat, 12) => Some(
             POOL5_JOINSPLIT_D12_VK
                 .get_or_init(|| inflate_joinsplit_vk(POOL5_JOINSPLIT_D12_WPRG_GZ, 2_825_000)),
         ),
+        (Pool5JoinSplitForm::Flat, 16) => Some(
+            POOL5_JOINSPLIT_D16_VK
+                .get_or_init(|| inflate_joinsplit_vk(POOL5_JOINSPLIT_D16_WPRG_GZ, 3_418_000)),
+        ),
+        (Pool5JoinSplitForm::Banked, 2) => Some(
+            POOL5_JOINSPLIT_BANKED_VK[0].get_or_init(|| lower_banked_vk(POOL5_JOINSPLIT_BANKED_D2_SLBC_GZ)),
+        ),
+        (Pool5JoinSplitForm::Banked, 12) => Some(
+            POOL5_JOINSPLIT_BANKED_VK[1].get_or_init(|| lower_banked_vk(POOL5_JOINSPLIT_BANKED_D12_SLBC_GZ)),
+        ),
+        (Pool5JoinSplitForm::Banked, 16) => Some(
+            POOL5_JOINSPLIT_BANKED_VK[2].get_or_init(|| lower_banked_vk(POOL5_JOINSPLIT_BANKED_D16_SLBC_GZ)),
+        ),
         _ => None,
     }
+}
+
+/// The raw `SLBC` bytes inside a banked VK payload.
+#[cfg(feature = "std")]
+pub fn pool5_joinsplit_banked_slbc(depth: usize) -> Option<&'static [u8]> {
+    let (vk, _) = pool5_joinsplit_vk_in(depth, Pool5JoinSplitForm::Banked)?;
+    let len = u32::from_le_bytes(vk[0..4].try_into().ok()?) as usize;
+    vk.get(4..4 + len)
 }
 
 /// Synthesize a `2-in / 2-out` gasless `Pool5JoinSplit` witness, prove it using fresh OS
@@ -1000,7 +1199,7 @@ pub fn prove_pool5_joinsplit(
     prove_pool5_joinsplit_with_entropy(wit, tier, &entropy)
 }
 
-/// Prove and self-verify a `2-in / 2-out` gasless `Pool5JoinSplit` with explicit non-zero entropy.
+/// Prove and self-verify a flat `2-in / 2-out` gasless `Pool5JoinSplit` with explicit non-zero entropy.
 #[cfg(feature = "std")]
 pub fn prove_pool5_joinsplit_with_entropy(
     wit: &Pool5JoinSplitWitness,
@@ -1008,11 +1207,33 @@ pub fn prove_pool5_joinsplit_with_entropy(
     entropy: &[u8; 32],
 ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), Pool5Error>
 {
-    let (vk_payload, vk_digest) = pool5_joinsplit_vk(wit.depth).ok_or(Pool5Error::InvalidDepth)?;
+    prove_pool5_joinsplit_in(wit, Pool5JoinSplitForm::Flat, tier, entropy)
+}
+
+/// Prove and self-verify a `2-in / 2-out` gasless `Pool5JoinSplit` in circuit form `form`.
+#[cfg(feature = "std")]
+pub fn prove_pool5_joinsplit_in(
+    wit: &Pool5JoinSplitWitness,
+    form: Pool5JoinSplitForm,
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), Pool5Error>
+{
+    let (vk_payload, vk_digest) = pool5_joinsplit_vk_in(wit.depth, form).ok_or(Pool5Error::InvalidDepth)?;
     if is_zero_32(entropy) {
         return Err(Pool5Error::InvalidSpendGate);
     }
-    let (stmt, out_notes, trace) = synthesize_pool5_joinsplit_witness(wit)?;
+    let (stmt, out_notes, lean_trace) = wit.build_statement_and_trace_in(form)?;
+    let trace = match form {
+        Pool5JoinSplitForm::Flat => lean_trace,
+        Pool5JoinSplitForm::Banked => {
+            let slbc = pool5_joinsplit_banked_slbc(wit.depth).ok_or(Pool5Error::InvalidDepth)?;
+            zeroize::Zeroizing::new(
+                dsig_solana_wire::prover::extend_slbc_witness(slbc, &lean_trace)
+                    .map_err(|_| Pool5Error::InvalidSpendGate)?,
+            )
+        }
+    };
     let pub_raw = stmt.public_words();
     let mut pub_words = [(0u16, 0u64); POOL5_JOINSPLIT_PUB_WORDS];
     for (i, &word) in pub_raw.iter().enumerate() {
@@ -1033,8 +1254,9 @@ pub fn prove_pool5_joinsplit_with_entropy(
     Ok((stmt, out_notes, proved))
 }
 
-/// Verify a `Pool5JoinSplit` proof against the pinned Lean VK, minimum security tier, and expected
-/// on-chain [`Pool5JoinSplitRelayerTerms`] (refusing any relayer redirect or `relayer_fee` inflation!).
+/// Verify a flat `Pool5JoinSplit` proof against the pinned Lean VK, minimum security tier, and
+/// expected on-chain [`Pool5JoinSplitRelayerTerms`] (refusing any relayer redirect or `relayer_fee`
+/// inflation!).
 #[cfg(feature = "std")]
 pub fn verify_pool5_joinsplit(
     depth: usize,
@@ -1043,7 +1265,20 @@ pub fn verify_pool5_joinsplit(
     min_tier: dsig_solana_wire::pcs::SolanaSecurityTier,
     proved: &dsig_solana_wire::prover::ProvedSlab,
 ) -> Result<(), Pool5Error> {
-    let (vk_payload, vk_digest) = pool5_joinsplit_vk(depth).ok_or(Pool5Error::InvalidDepth)?;
+    verify_pool5_joinsplit_in(depth, Pool5JoinSplitForm::Flat, stmt, expected_terms, min_tier, proved)
+}
+
+/// [`verify_pool5_joinsplit`] for either circuit form.
+#[cfg(feature = "std")]
+pub fn verify_pool5_joinsplit_in(
+    depth: usize,
+    form: Pool5JoinSplitForm,
+    stmt: &Pool5JoinSplitPublic,
+    expected_terms: &Pool5JoinSplitRelayerTerms,
+    min_tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    proved: &dsig_solana_wire::prover::ProvedSlab,
+) -> Result<(), Pool5Error> {
+    let (vk_payload, vk_digest) = pool5_joinsplit_vk_in(depth, form).ok_or(Pool5Error::InvalidDepth)?;
     if !stmt.verify_relayer_terms(expected_terms) {
         return Err(Pool5Error::InvalidSpendGate);
     }
@@ -1064,6 +1299,120 @@ mod tests {
     use crate::coreceipt_flash::ShieldedCoReceiptTerms;
     use crate::pool5::SparsePool5Tree;
     use dsig_solana_wire::pcs::SolanaSecurityTier;
+
+    /// Two real notes in a fresh depth-`depth` tree, `20` relayer fee, `80` public withdrawal.
+    fn two_real_witness(depth: usize) -> (Pool5JoinSplitWitness, Pool5JoinSplitRelayerTerms) {
+        let (sk, guard, usdc, scope) = ([0x41u8; 32], [0x52u8; 32], [0x07u8; 32], [0xAAu8; 32]);
+        let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
+        let mut tree = SparsePool5Tree::new(depth).unwrap();
+        let n0 = DrgPool5Note::standard(usdc, 700, owner, [0x11; 24]);
+        let n1 = DrgPool5Note::standard(usdc, 500, owner, [0x22; 24]);
+        let idx0 = tree.insert(n0.commitment()).unwrap().0;
+        let idx1 = tree.insert(n1.commitment()).unwrap().0;
+        let input = |note: DrgPool5Note, idx: u32, salt: u8| Pool5JoinSplitInput {
+            is_dummy: false,
+            sk_spend: sk,
+            guardian_policy_root: guard,
+            note,
+            leaf_idx: u64::from(idx),
+            path: tree.opening(idx).unwrap().0,
+            bus_salt: [salt; 32],
+        };
+        let terms = Pool5JoinSplitRelayerTerms {
+            recipient: [0xDD; 32],
+            relayer: [0xCC; 32],
+            relayer_fee: 20,
+            public_withdraw_amount: 80,
+            target_chain_scope: [0xBB; 32],
+            memo_hash: [0xEE; 32],
+        };
+        let wit = Pool5JoinSplitWitness {
+            depth,
+            pool_root: tree.root(),
+            pool_scope: scope,
+            tx_asset_id: usdc,
+            inputs: [input(n0, idx0, 0xA1), input(n1, idx1, 0xA2)],
+            out_note0: DrgPool5Note::standard(usdc, 1_000, owner, [0x55; 24]),
+            out_note1: DrgPool5Note::standard(usdc, 100, owner, [0x56; 24]),
+            relayer_terms: terms,
+        };
+        (wit, terms)
+    }
+
+    #[test]
+    fn banked_joinsplit_pins_lowers_and_proves_the_flat_statement() {
+        use sha2::{Digest, Sha256};
+        for (depth, want) in POOL5_JOINSPLIT_BANKED_SLBC_SHA256 {
+            let slbc = pool5_joinsplit_banked_slbc(depth).expect("banked VK lowers");
+            let got: String = Sha256::digest(slbc).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got, want, "depth {depth} SLBC pin");
+            let num_words = u32::from_le_bytes(slbc[8..12].try_into().unwrap()) as usize;
+            assert_eq!(num_words, pool5_joinsplit_banked_words(depth));
+        }
+
+        let depth = 2;
+        let (wit, terms) = two_real_witness(depth);
+        let (stmt_f, _, trace_f) = wit.build_statement_and_trace_in(Pool5JoinSplitForm::Flat).unwrap();
+        let (stmt_b, _, trace_b) = wit.build_statement_and_trace_in(Pool5JoinSplitForm::Banked).unwrap();
+        assert_eq!(stmt_f, stmt_b, "both forms prove one statement");
+        assert_eq!(trace_f.len(), pool5_joinsplit_words(depth));
+        assert_eq!(trace_b.len(), pool5_joinsplit_banked_words(depth));
+
+        // The lowered rows hold on the honest trace and refuse a changed chi state, a capacity
+        // limb (pinned by the bank template) and an absorbed limb (pinned by a flat row).
+        let slbc = pool5_joinsplit_banked_slbc(depth).unwrap();
+        let (vk_payload, _) = pool5_joinsplit_vk_in(depth, Pool5JoinSplitForm::Banked).unwrap();
+        let vk = dsig_solana_wire::wprg::VkView::parse(vk_payload).unwrap();
+        let rows = dsig_solana_wire::prover::host_rows(&vk);
+        let ext = dsig_solana_wire::prover::extend_slbc_witness(slbc, &trace_b).unwrap();
+        assert!(dsig_solana_wire::prover::host_rows_hold(&rows, &ext));
+        let bank = POOL5_JOINSPLIT_PUB_WORDS;
+        let slot = |k: usize| bank + k * POOL5_JOINSPLIT_BANK_STRIDE;
+        for (what, word) in [
+            ("round-7 state of the last slot", slot(pool5_joinsplit_keccak_slots(depth) - 1) + 25 * 7 + 3),
+            ("capacity limb 22 of slot 5", slot(5) + 22),
+            ("absorbed limb 2 of slot 0", slot(0) + 2),
+            ("digest limb of the binding slot", slot(pool5_joinsplit_keccak_slots(depth) - 1) + 300),
+        ] {
+            let mut bad = ext.clone();
+            bad[word] ^= 1 << 17;
+            assert!(!dsig_solana_wire::prover::host_rows_hold(&rows, &bad), "{what} must be constrained");
+        }
+        // Words past 325 in a slot are padding: no row reads them.
+        let mut pad = ext.clone();
+        pad[slot(3) + KECCAK_SLOT_WORDS + 4] = 0xDEAD;
+        assert!(dsig_solana_wire::prover::host_rows_hold(&rows, &pad));
+
+        let (stmt, _, proved) = prove_pool5_joinsplit_in(
+            &wit,
+            Pool5JoinSplitForm::Banked,
+            SolanaSecurityTier::Everyday80,
+            &[0x5A; 32],
+        )
+        .unwrap();
+        assert_eq!(stmt, stmt_f);
+        verify_pool5_joinsplit_in(
+            depth,
+            Pool5JoinSplitForm::Banked,
+            &stmt,
+            &terms,
+            SolanaSecurityTier::Everyday80,
+            &proved,
+        )
+        .unwrap();
+        assert_eq!(
+            verify_pool5_joinsplit_in(
+                depth,
+                Pool5JoinSplitForm::Flat,
+                &stmt,
+                &terms,
+                SolanaSecurityTier::Everyday80,
+                &proved,
+            ),
+            Err(Pool5Error::InvalidSpendGate),
+            "a banked proof is not a proof for the flat VK"
+        );
+    }
 
     #[test]
     fn joinsplit_2x2_gasless_atomic_coreceipt_and_dummy_indistinguishability() {

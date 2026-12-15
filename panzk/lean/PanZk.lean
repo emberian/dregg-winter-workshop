@@ -185,6 +185,8 @@ import PanZk.Authmesh.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
 import PanZk.Authmesh.Pool5PayWordSlabEmit
 import PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit
+import PanZk.Authmesh.Keccak256Slab
+import PanZk.Authmesh.Pool5JoinSplitEvmSlabEmit
 import PanZk.Bushel.DefeasibleReasonsAndIntention
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.EqSatAndCfgBooks

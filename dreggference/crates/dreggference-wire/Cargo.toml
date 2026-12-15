@@ -23,6 +23,7 @@ ed25519-dalek = "2.2"
 qsag-core = { workspace = true, features = ["testing-ephemeral"] }
 qsag-accel = { workspace = true, features = ["alloc"] }
 qsag-cred = { workspace = true }
+sha3 = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }
@@ -32,3 +33,13 @@ default = ["alloc"]
 alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2", "dep:zeroize"]
 std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std", "dep:dsig-solana-wire", "dep:flate2"]
 pq-sign = ["alloc", "dep:qsag-cred"]
+# Verifier operation counts in `examples/evm_fixtures.rs`.
+opcount = ["std", "dsig-solana-wire/opcount"]
+
+[[example]]
+name = "evm_fixtures"
+required-features = ["std"]
+
+[[example]]
+name = "evm_joinsplit_keccak256"
+required-features = ["std"]

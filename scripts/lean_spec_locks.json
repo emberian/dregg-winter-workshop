@@ -311,6 +311,27 @@
       "theorem": "PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit_sound",
       "artifact_const": "PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit",
       "target_const": "PanZk.Authmesh.UniformBlindVc.ValidUniformBlindVc"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit",
+      "theorem": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit",
+      "target_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.Pool5JoinSplitAndPoiSlabEmit",
+      "theorem": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound",
+      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit",
+      "target_const": "PanZk.Authmesh.Pool5JoinSplitAndPoi.ValidPool5JoinSplit"
+    },
+    {
+      "package": "panzk/lean",
+      "module": "PanZk.Authmesh.Pool5JoinSplitEvmSlabEmit",
+      "theorem": "PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit_sat_implies_valid",
+      "artifact_const": "PanZk.Authmesh.Pool5JoinSplitEvm.pool5JoinSplitEvmCircuit",
+      "target_const": "PanZk.Authmesh.Pool5JoinSplitEvm.ValidPool5JoinSplitEvm"
     }
   ]
 }
