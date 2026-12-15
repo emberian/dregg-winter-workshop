@@ -267,3 +267,14 @@ impl<T: Eq> ReadyQueue<T> {
             .checked_mul(packets)
     }
 }
+
+/// Inclusive interval of robust service quotes preserving a positive,
+/// wallet-selected minimum payout. Costs must include the desired
+/// allowance for retries, durable state and capital for each operator.
+pub fn exit_range(
+    a: u16, b: u16, costs: [u64; 3], gross: u64, min_net: u64,
+) -> Option<std::ops::RangeInclusive<u64>> {
+    let floor = minimum_robust(a, b, costs)?;
+    let ceiling = gross.checked_sub(min_net.max(1))?;
+    (floor <= ceiling).then_some(floor..=ceiling)
+}

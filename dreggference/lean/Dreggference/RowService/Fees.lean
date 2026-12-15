@@ -367,4 +367,45 @@ theorem merge {x y a b : Nat} (hx : 0 < x) (hy : 0 < y)
 theorem merge_tight :
     feeShares 3499999 200 600 = some ⟨69999,209999,3220001⟩ ∧
     feeShares (3499999 + 3499999) 200 600 = some ⟨139999,419999,6440000⟩ := by decide
+
+/-- The SDK accepts an interval of quotes that covers all three cost caps
+even if the operator raises its price, up to the wallet's net floor. The
+proof still binds a single exact price. -/
+def exitRange (a b : Nat) (cost : Shares) (gross floor : Nat) : Option (Nat × Nat) :=
+  let lo := minimum a b cost
+  if lo + max 1 floor ≤ gross then some (lo, gross - max 1 floor) else none
+
+theorem exit_range_iff {a b gross floor fee : Nat} {cost : Shares} :
+    (∃ lo hi, exitRange a b cost gross floor = some (lo, hi) ∧ lo ≤ fee ∧ fee ≤ hi) ↔
+    (∀ t, fee ≤ t → t < 2^64 → Funded a b cost t) ∧
+    fee < gross ∧ floor ≤ gross - fee := by
+  have hm : minimum a b cost ≤ fee ↔ ∀ t, fee ≤ t → t < 2^64 → Funded a b cost t := by
+    simpa only [← funded_iff] using minimum_spec a b cost fee
+  rw [← hm]
+  unfold exitRange
+  dsimp only
+  split
+  · simp only [Option.some.injEq, Prod.mk.injEq]
+    constructor
+    · rintro ⟨lo, hi, ⟨rfl, rfl⟩, _, _⟩
+      omega
+    · intro h
+      exact ⟨_, _, ⟨rfl,rfl⟩, h.1, by omega⟩
+  · constructor
+    · rintro ⟨_, _, he, _⟩
+      contradiction
+    · intro h
+      exfalso
+      omega
+
+theorem exit_conserves {a b gross floor fee : Nat} {cost : Shares}
+    (hg : gross < 2^64)
+    (h : ∃ lo hi, exitRange a b cost gross floor = some (lo, hi) ∧ lo ≤ fee ∧ fee ≤ hi) :
+    ∃ s, feeShares fee a b = some s ∧ Covers s cost ∧
+      0 < gross - fee ∧ floor ≤ gross - fee ∧
+      gross - fee + s.capital + s.upload + s.closer = gross := by
+  obtain ⟨hf, _, _⟩ := exit_range_iff.mp h
+  obtain ⟨s, hs, hc⟩ := funded_iff.mp (hf fee (Nat.le_refl _) (by omega))
+  have := (conserves hs).1
+  exact ⟨s, hs, hc, by omega, by omega, by omega⟩
 end Dreggference.RowService.Fees

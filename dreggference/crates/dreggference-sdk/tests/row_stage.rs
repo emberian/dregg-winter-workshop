@@ -144,7 +144,7 @@ fn browser_rows() {
     replay("ROW_STANDARD", Schedule::Standard128);
 }
 
-use dreggference_sdk::pool_tab::row::{RowFeeQuote, RowVault};
+use dreggference_sdk::pool_tab::row::{RowExitQuote, RowFeeQuote, RowVault};
 use dsig_solana_wire::row_vault as v;
 
 fn hex(b: &[u8]) -> String {
@@ -1023,5 +1023,11 @@ mod row_invoice;
 #[test]
 #[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
 fn funded_browser_invoice_route() {
-    row_invoice::exercise();
+    row_invoice::exercise(false);
+}
+
+#[test]
+#[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
+fn funded_browser_paid_invoice_route() {
+    row_invoice::exercise(true);
 }

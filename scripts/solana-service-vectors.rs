@@ -9,7 +9,7 @@ use market::{Offer, Request};
 use std::io::{self, BufRead};
 
 fn main() {
-    let mut counts = [0usize; 5];
+    let mut counts = [0usize; 6];
     let mut risk = market::RiskAccount::new(0);
     let (mut issues, mut resolved, mut queues) = (0, 0, 0);
     for line in io::stdin().lock().lines() {
@@ -145,6 +145,12 @@ fn main() {
                 );
                 4
             }
+            ("exit", &[a,b,x,y,z,g,f,ref tail @ ..]) => {
+                let range = market::exit_range(a as u16, b as u16, [x,y,z], g, f);
+                let values = range.map(|r| vec![*r.start(),*r.end()]).unwrap_or_default();
+                assert_eq!(values, tail, "{line}");
+                5
+            }
             _ => panic!("unrecognized vector {line}"),
         };
         counts[kind] += 1;
@@ -152,9 +158,9 @@ fn main() {
     assert_eq!((issues, queues), (320, 90));
     assert!(resolved > 0);
     println!("Checked {issues} risk decisions, {resolved} resolutions plus replay controls, {queues} queue transitions.");
-    assert_eq!(counts, [1, 750, 1053, 468, 88]);
+    assert_eq!(counts, [1, 750, 1053, 468, 88, 528]);
     println!(
-        "Lean and Rust agree on bond terms, {} rent advances, {} fee splits, {} offer books and {} robust minima.",
-        counts[1], counts[2], counts[3], counts[4]
+        "Lean and Rust agree on bond terms, {} rent advances, {} fee splits, {} offer books, {} robust minima and {} exit ranges.",
+        counts[1], counts[2], counts[3], counts[4], counts[5]
     );
 }

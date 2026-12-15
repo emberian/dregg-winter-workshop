@@ -16,6 +16,7 @@ run one of the following.
 scripts/check-solana-rows
 scripts/check-solana-rows --standard128
 scripts/check-solana-rows --invoice
+scripts/check-solana-rows --invoice-paid
 ```
 
 The script reuses the browser WASM when available. Rebuild it with
@@ -24,8 +25,9 @@ predates row proving. Set `DSIG_SOLANA_SBF_SO` to an absolute path to
 reuse an existing `row-verifier` build. The feature is opt-in. The
 ordinary slab program has no native row custody instructions.
 
-The [invoice route](solana-invoice.md) uses fresh salts and scans for
-spendable leaves after a concurrent append. The original
+The [invoice routes](solana-invoice.md) use fresh salts and scan for
+spendable leaves after a concurrent append. The paid variant deducts a
+quoted fee at withdrawal. The original
 [browser fixture](../../dreggference/web/scripts/solana-rows.mjs)
 uses test PRFs, fixed amounts, funded note salts and leaf positions.
 Both use fresh dummy input and empty output salts. No live RPC,
