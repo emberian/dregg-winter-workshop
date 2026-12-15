@@ -1,4 +1,4 @@
-"""Compare single-payer bundles to separate transactions on a fresh Prague Anvil.
+"""Compare single-payer bundles to separate transactions on a fresh Anvil.
 
 Run with Python 3 and Foundry after emitting DreggFiVault.bin. Includes intrinsic
 gas and calldata. The last leaf tests publication of a one-note tail at every
@@ -7,6 +7,7 @@ group. "separate" adds a commit transaction. "bundle" funds the entire group
 in one transaction. Each published snapshot must agree with per-note publication.
 """
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
@@ -79,6 +80,22 @@ def bench(port, bundle_code, vault_code):
     bundle = selector("bundle(address,(bytes32,bytes24,uint128)[])")
     getters = list(map(selector, ["nextLeafIndex()", "committedLeafCount()", "currentRoot()"]))
     roots = {}
+    # Isolate a fresh deposit and a funded repeat from publication.
+    # Setup and initialization are outside the timed receipts.
+    vault = "0x" + "eb" * 20
+    rpc("anvil_setCode", vault, vault_code)
+    send(vault, init)
+    rows = {}
+    for index in range(2):
+        owner, salt, value = item(index)
+        data = deposit + owner + word(0) + salt
+        key = "deposit-eth-idle" if index else "deposit-eth-first"
+        rows[key] = dict(gas=send(vault, data, value), calldataBytes=(len(data)-2)//2)
+    rows["commit-root"] = dict(gas=send(vault, commit), calldataBytes=4)
+    if int(rpc("eth_call", {"to": vault, "data": getters[1]}, "latest"), 16) != 2:
+        raise RuntimeError("Expected a two-leaf root")
+    roots[2] = int(rpc("eth_call", {"to": vault, "data": getters[2]}, "latest"), 16)
+    print(json.dumps(rows))
 
     print("mode      size    first group    gas/leaf (leaves 64..127)    one-note tail")
     for group, mode in enumerate(["direct", "bundle", "separate"]):
@@ -110,10 +127,20 @@ def bench(port, bundle_code, vault_code):
                 if nxt != end or count != end or root != roots.setdefault(end, root):
                     raise RuntimeError(f"Snapshot mismatch after {end} deposits")
             steady = sum(costs[64 // size : -1]) / 64
+            if size == 1 and mode == "direct":
+                rows["deposit-eth-first-and-commit"] = dict(gas=costs[0], calldataBytes=100)
+                rows["deposit-eth-repeat-and-commit"] = dict(gas=costs[1], calldataBytes=100)
             print(f"{mode:8} {size:5} {costs[0]:14} {steady:28.1f} {costs[-1]:16}")
 
 
+    return rows
+
+
 if __name__ == "__main__":
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("--hardfork", choices=["prague", "osaka"], default="prague")
+    cli.add_argument("--json", type=Path, help="save the standalone receipt measurements")
+    args = cli.parse_args()
     command("forge", "build", "--offline", "test/DepositBundle.sol")
     artifact = json.loads((EVM / "out/DepositBundle.sol/DepositBundle.json").read_text())
     code = artifact["deployedBytecode"]["object"]
@@ -122,10 +149,14 @@ if __name__ == "__main__":
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
     with subprocess.Popen(
-        ["anvil", "--host", "127.0.0.1", "--port", str(port), "--hardfork", "prague", "--silent"],
+        ["anvil", "--host", "127.0.0.1", "--port", str(port), "--hardfork", args.hardfork, "--silent"],
         stdout=subprocess.DEVNULL,
     ) as node:
         try:
-            bench(port, code, "0x" + runtime.hex())
+            rows = bench(port, code, "0x" + runtime.hex())
+            if args.json:
+                report = dict(hardfork=args.hardfork, anvil=command("anvil", "--version").splitlines()[0],
+                              runtimeSha256=hashlib.sha256(runtime).hexdigest(), receipts=rows)
+                args.json.write_text(json.dumps(report, indent=2) + "\n")
         finally:
             node.terminate()
