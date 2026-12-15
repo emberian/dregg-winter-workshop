@@ -8,6 +8,8 @@ use crate::interchain::{
     EvmOutboxPayoutClaim, InterchainError, SolanaOpenFill, SolanaOpenOrder, SolanaToEvmScope,
 };
 
+pub mod origin;
+
 type Word = [u8; 32];
 const FILL_SELECTOR: [u8; 4] = [0xc7, 0x9b, 0x6b, 0x83];
 const EVENT: &[u8] =
@@ -92,26 +94,7 @@ impl SolanaFillLane {
         if data[64..96] != note.commitment() {
             return Err(InterchainError::ProceedsCommitmentMismatch);
         }
-        let claim = EvmOutboxPayoutClaim {
-            outbox_root: [0; 32],
-            spine_scope: self.spine_scope,
-            target_chain_scope: terms.target_chain_scope,
-            intent_id: id,
-            fill_key: key,
-            asset: terms.sell_asset,
-            recipient: [0; 20],
-            amount: 0,
-            payout_nonce: key,
-            fill_timestamp,
-            drglink_bus_commit48: terms.drglink_bus_commit48,
-        };
-        Ok((
-            SolanaOpenFill {
-                claim,
-                payout_account,
-            },
-            note,
-        ))
+        Ok((origin::open_fill(terms, self.spine_scope, payout_account, fill_timestamp), note))
     }
 }
 

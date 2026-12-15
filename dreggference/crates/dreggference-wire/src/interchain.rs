@@ -319,7 +319,7 @@ impl SolanaToEvmScope {
         }
     }
 
-    fn check_terms(
+    pub(crate) fn check_terms(
         self,
         terms: &CrossChainCoReceiptTerms,
         expected_nonce: [u8; 32],
@@ -822,7 +822,6 @@ pub struct InterchainSettlementVerifier {
     pub filled_on_target: BTreeSet<[u8; 32]>,
 }
 
-#[cfg(feature = "alloc")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EscrowLifecycle {
     Open,
@@ -842,8 +841,7 @@ pub enum EscrowLifecycle {
 
 /// First actionable origin timestamp after an inclusive waiting period.
 /// Both phases need this extra tick. See docs/notes/EscrowWindow.lean.
-#[cfg(feature = "alloc")]
-fn after_grace(start: u64, grace: u64) -> Result<u64, InterchainError> {
+pub(crate) fn after_grace(start: u64, grace: u64) -> Result<u64, InterchainError> {
     start.checked_add(grace).and_then(|t| t.checked_add(1)).ok_or(InterchainError::Overflow)
 }
 
@@ -934,6 +932,17 @@ impl InterchainSettlementVerifier {
         let amount = scope.check_terms(terms, order.intent_nonce(scope)?)?;
         if is_zero_bytes(&fill.payout_account) {
             return Err(InterchainError::InvalidTerms);
+        }
+        // Match the native origin exactly. A path to a different kind of
+        // Spine claim cannot authorize a second, independent SOL transfer.
+        let mut expected = crate::solana_fill::origin::open_fill(
+            terms, self.spine_scope, fill.payout_account, fill.claim.fill_timestamp,
+        );
+        expected.claim.outbox_root = fill.claim.outbox_root;
+        if *fill != expected || merkle_proof.len() > 64
+            || (merkle_proof.len() < 64 && leaf_index >> merkle_proof.len() != 0)
+        {
+            return Err(InterchainError::InvalidMerkleProof);
         }
         let payout = SolanaOriginPayout {
             account: fill.payout_account,
@@ -1352,22 +1361,7 @@ mod tests {
             Err(InterchainError::ScopeMismatch)
         );
         let id = v.escrow_open_solana_origin(scope, &order, terms, 1).unwrap();
-        let mut fill = SolanaOpenFill {
-            payout_account: [19; 32],
-            claim: EvmOutboxPayoutClaim {
-                outbox_root: [0; 32],
-                spine_scope,
-                target_chain_scope: scope.target,
-                intent_id: id,
-                fill_key: terms.fill_key(),
-                asset: INTERCHAIN_NATIVE_ASSET,
-                recipient: [20; 20],
-                amount: 0,
-                payout_nonce: [21; 32],
-                fill_timestamp: 100,
-                drglink_bus_commit48: terms.drglink_bus_commit48,
-            },
-        };
+        let mut fill = crate::solana_fill::origin::open_fill(&terms, spine_scope, [19; 32], 100);
         let path = [[23; 32]];
         let legacy = evm_merkle_node_hash(&path[0], &fill.claim.leaf_hash());
         let open = evm_merkle_node_hash(&path[0], &fill.leaf_hash());
@@ -1380,7 +1374,11 @@ mod tests {
         fill.claim.outbox_root = open;
         let mut altered = fill;
         altered.payout_account[31] ^= 1;
-        for bad in [legacy_fill, altered] {
+        let mut other = fill;
+        other.claim.amount = 1;
+        other.claim.outbox_root = evm_merkle_node_hash(&path[0], &other.leaf_hash());
+        v.finalized_outbox_roots.insert(other.claim.outbox_root);
+        for bad in [legacy_fill, altered, other] {
             assert_eq!(
                 v.settle_open_solana_origin_and_apply(scope, &order, &terms, &bad, 1, &path, |_| {
                     panic!("unauthenticated payout")

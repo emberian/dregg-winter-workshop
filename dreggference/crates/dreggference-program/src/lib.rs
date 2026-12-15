@@ -16,6 +16,7 @@ pub mod bond_dispute;
 pub mod coreceipt_flash;
 pub mod cpi;
 pub mod ed448_slash;
+mod origin;
 pub mod pay_channel;
 pub mod pq_receipt;
 pub mod pq_tab;

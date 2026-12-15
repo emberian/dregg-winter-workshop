@@ -883,3 +883,6 @@ mod tests {
         assert!(outbox.payout_witness(&program, 5, 5).is_none());
     }
 }
+
+/// Open-solver native SOL reservations.
+pub mod origin;
