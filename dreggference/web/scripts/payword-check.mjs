@@ -39,5 +39,55 @@ try {
     assert.equal(state.textContent, "No current client report");
     assert.deepEqual(requests, Array(2).fill(["http://localhost/v1/inference/status", "GET", undefined]));
   } finally { show(false); }
-  console.log("Pinned model, freshness, tick bounds and read-only refresh passed");
+  // Fake clock and manually settled RPCs exercise a stalled event loop.
+  const tasks = new Map();
+  const pending = [];
+  let calls = 0;
+  globalThis.window = {
+    setTimeout(f, delay) { assert.equal(delay, 15000); tasks.set(++calls, f); return calls; },
+    clearTimeout(id) { tasks.delete(id); },
+  };
+  function nextPoll() {
+    const [id, tick] = tasks.entries().next().value;
+    tasks.delete(id);
+    tick();
+  }
+  const slow = watchInference({
+    inferenceStatus() { return new Promise((resolve, reject) => pending.push({ resolve, reject })); }
+  }, state, ticks, refresh);
+  slow(true);
+  slow(true);
+  refresh.onclick();
+  // No poll has even been scheduled until this one finishes.
+  assert.equal(tasks.size, 0);
+  assert.equal(pending.length, 1);
+  assert.equal(refresh.disabled, true);
+  slow(false);
+  assert.equal(refresh.disabled, false);
+  slow(true);
+  assert.equal(pending.length, 1);
+  pending.shift().resolve(sample);
+  await Promise.resolve();
+  assert.equal(pending.length, 1);
+  assert.equal(state.textContent, "Checking client…");
+  assert.equal(refresh.disabled, true);
+  pending.shift().reject(new Error("timeout"));
+  await Promise.resolve();
+  assert.equal(refresh.disabled, false);
+  assert.equal(state.textContent, "No current client report");
+  assert.equal(tasks.size, 1);
+  nextPoll();
+  pending.shift().resolve(sample);
+  await Promise.resolve();
+  assert.equal(state.textContent, "Proving");
+  assert.equal(tasks.size, 1);
+  refresh.onclick();
+  assert.equal(tasks.size, 0);
+  slow(false);
+  pending.shift().resolve({});
+  await Promise.resolve();
+  assert.equal(refresh.disabled, false);
+  assert.equal(tasks.size, 0);
+  assert.equal(state.textContent, "Proving");
+  console.log("Pinned model, single-flight status, timeout recovery and visibility passed");
 } finally { await server.close(); }

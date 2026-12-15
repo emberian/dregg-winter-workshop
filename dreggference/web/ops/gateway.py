@@ -3,6 +3,7 @@ import http.server, mimetypes, os, urllib.error, urllib.request
 
 ROOT = "/opt/dreggfi-demo"
 UPSTREAM = "http://100.64.0.2:47920"
+CHUNK = 64 * 1024
 MAX_BODY = 8 * 1024 * 1024
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("text/javascript", ".js")
@@ -29,11 +30,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _proxy(self):
-        clen = int(self.headers.get("Content-Length", "0") or "0")
-        if clen < 0 or clen > MAX_BODY:
+        # The upstream accepts a single length-delimited request body.
+        lengths = self.headers.get_all("Content-Length", [])
+        raw = lengths[0].strip() if lengths else "0"
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1 or not (raw.isascii() and raw.isdecimal()):
+            self.close_connection = True
+            self.send_error(400, "Expected a single decimal Content-Length")
+            return
+        raw = raw.lstrip("0") or "0"
+        if len(raw) > len(str(MAX_BODY)) or int(raw) > MAX_BODY:
+            self.close_connection = True
             self.send_error(413, "Payload Too Large")
             return
-        body = self.rfile.read(clen) if clen > 0 else None
+        clen = int(raw)
+        body = self.rfile.read(clen) if clen else None
+        if clen and len(body) != clen:
+            self.close_connection = True
+            self.send_error(400, "Incomplete request body")
+            return
         req = urllib.request.Request(
             UPSTREAM + self.path,
             data=body,
@@ -41,29 +55,43 @@ class Handler(http.server.BaseHTTPRequestHandler):
             headers={"Content-Type": self.headers.get("Content-Type", "application/json"), "Accept": "application/json"},
         )
         try:
-            with urllib.request.urlopen(req, timeout=180) as resp:
-                data = resp.read()
-                self.send_response(resp.status)
-                self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                if self.command != "HEAD":
-                    self.wfile.write(data)
-        except urllib.error.HTTPError as e:
-            data = e.read()
-            self.send_response(e.code)
-            self.send_header("Content-Type", e.headers.get("Content-Type", "application/json"))
-            self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(data)
-        except Exception as e:
-            msg = (f"{{\"error\":\"upstream_unreachable\",\"detail\":\"{str(e)}\"}}").encode()
+            resp = urllib.request.urlopen(req, timeout=180)
+        except urllib.error.HTTPError as error:
+            resp = error
+        except (OSError, ValueError, http.client.HTTPException):
+            msg = b'{"error":"upstream_unreachable"}'
             self.send_response(502)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(msg)))
             self.end_headers()
-            self.wfile.write(msg)
+            if self.command != "HEAD":
+                self.wfile.write(msg)
+            return
+
+        # urllib decodes chunked responses. Delimit unknown lengths by EOF.
+        with resp:
+            size = resp.headers.get("Content-Length", "")
+            known = "Transfer-Encoding" not in resp.headers and size.isascii() and size.isdecimal()
+            self.send_response(resp.getcode())
+            self.send_header("Content-Type", resp.headers.get("Content-Type", "application/json"))
+            if known:
+                self.send_header("Content-Length", size)
+            else:
+                self.close_connection = True
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            sent = 0
+            try:
+                while chunk := resp.read1(CHUNK):
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
+                if known and str(sent) != (size.lstrip("0") or "0"):
+                    self.close_connection = True
+            except (OSError, http.client.HTTPException):
+                # The response headers have already gone out. Do not append a 502.
+                self.close_connection = True
 
     def _serve_static(self):
         path = self.path.split("?", 1)[0].split("#", 1)[0]
@@ -92,14 +120,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(404, "Not Found")
             return
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
-        data = open(full, "rb").read()
-        self.send_response(200)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "public, max-age=300" if full.endswith(".wasm") else "no-cache")
-        self.end_headers()
-        if self.command != "HEAD":
-            self.wfile.write(data)
+        with open(full, "rb") as src:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(os.fstat(src.fileno()).st_size))
+            self.send_header("Cache-Control", "public, max-age=300" if full.endswith(".wasm") else "no-cache")
+            self.end_headers()
+            if self.command != "HEAD":
+                while chunk := src.read(CHUNK):
+                    self.wfile.write(chunk)
 
     def do_GET(self):
         if self.path.partition("?")[0] == "/v1/inference/status":

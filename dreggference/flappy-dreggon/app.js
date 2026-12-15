@@ -273,10 +273,14 @@ const mmctx = el.mmCanvas.getContext("2d");
 // ============================================================================
 // Sync & UI Updates (once per rendered frame, dirty-checked DOM writes, #30)
 // ============================================================================
-function syncPlayBuffersFromWasm() {
+function syncDecisionInputs() {
   hud = wasm.getHud();
   visibleTiles = wasm.readVisibleTiles();
   ashTimers = wasm.readAshTimers();
+}
+
+function syncPlayBuffersFromWasm() {
+  syncDecisionInputs();
   collectedCrystals = wasm.readCollectedCrystals();
 }
 
@@ -1070,6 +1074,8 @@ function tickLoop(ts) {
     let substeps = 0;
     let advancedAny = false;
     while (accumMs >= FIXED_DT_MS && substeps < 3) {
+      // Only the autopilot needs intermediate state. Keep DOM and effects per RAF.
+      if (substeps > 0 && autopilotOn) syncDecisionInputs();
       if (!stepSubstepCore()) break;
       advancedAny = true;
       accumMs -= FIXED_DT_MS;
@@ -1250,6 +1256,27 @@ function runTamperScore9999() {
   return res;
 }
 
+function applyBountyTerms(requested, fallback) {
+  try {
+    const microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || fallback);
+    const enable = requested && microDrg > 0n;
+    // FD-04 locks terms at genesis. Even a failed set after restart retires the old proof.
+    if (hud && hud.tick > 0) wasm.restartRun(el.chkFog.checked);
+    try {
+      wasm.setBounty(enable, enable ? microDrg : 0n);
+      el.chkBounty.checked = enable;
+    } finally {
+      syncPlayBuffersFromWasm();
+      resetRunUIState();
+    }
+    el.mmShareStatus.textContent = enable
+      ? `Set ${formatMicroDrg(microDrg)} DRG target in run terms`
+      : "Bounty disabled";
+  } catch (err) {
+    el.mmShareStatus.textContent = `Bounty error: ${err.message}`;
+  }
+}
+
 function wireEvents() {
   el.tabPlay.addEventListener("click", () => switchTab("play"));
   el.tabMapmaker.addEventListener("click", () => switchTab("mapmaker"));
@@ -1270,22 +1297,7 @@ function wireEvents() {
     resetRunUIState();
   });
 
-  el.chkBounty.addEventListener("change", () => {
-    try {
-      const microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || "250");
-      const enable = el.chkBounty.checked && microDrg > 0n;
-      el.chkBounty.checked = enable;
-      if (hud && hud.tick > 0) {
-        // Bounty terms lock at run genesis (`FD-04`); start a fresh run with new terms.
-        wasm.restartRun(el.chkFog.checked);
-      }
-      wasm.setBounty(enable, enable ? microDrg : 0n);
-      syncPlayBuffersFromWasm();
-      updateHudDom();
-    } catch (err) {
-      el.mmShareStatus.textContent = `Bounty error: ${err.message}`;
-    }
-  });
+  el.chkBounty.addEventListener("change", () => applyBountyTerms(el.chkBounty.checked, "250"));
 
   el.btnAutopilot.addEventListener("click", () => {
     autopilotOn = !autopilotOn;
@@ -1407,22 +1419,7 @@ function wireEvents() {
     switchTab("play");
   });
 
-  el.btnApplyBounty.addEventListener("click", () => {
-    try {
-      const microDrg = parseDrgToMicroDrg(el.inputBountyDrg.value || "0");
-      const enable = microDrg > 0n;
-      el.chkBounty.checked = enable;
-      if (hud && hud.tick > 0) {
-        wasm.restartRun(el.chkFog.checked);
-      }
-      wasm.setBounty(enable, microDrg);
-      syncPlayBuffersFromWasm();
-      updateHudDom();
-      el.mmShareStatus.textContent = `Set ${formatMicroDrg(microDrg)} DRG target in run terms`;
-    } catch (err) {
-      el.mmShareStatus.textContent = `Invalid bounty amount: ${err.message}`;
-    }
-  });
+  el.btnApplyBounty.addEventListener("click", () => applyBountyTerms(true, "0"));
 
   el.btnCopyCode.addEventListener("click", async () => {
     const exp = wasm.exportLevelCode();

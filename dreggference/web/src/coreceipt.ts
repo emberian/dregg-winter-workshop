@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha2.js";
+import type { Archive } from "./stage";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import {
@@ -7,6 +9,7 @@ import {
   utf8ToBytes as text,
 } from "@noble/hashes/utils.js";
 
+const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 export const PROGRAM = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
 export const POOL = "2gYTLsbLGVQgEqkcQHNteHWmCDHVAaXJoQvS7pdD2QDS";
 export const VERIFIER = "2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14";
@@ -65,6 +68,17 @@ export type Tx = {
 export type Account = { context: { slot: number }; value: { owner: string; data: [string, string] } };
 export type Event = { slot: number; signature: string; blockTime: number };
 export type Capture = { transaction: Tx; pool: Account; history: Event[]; path: Step[]; leaf: number };
+
+// scripts/rebuild-coreceipt.py emits this digest for the featured capture.
+// Pin ordered signatures AND all cost fields, separately from the replay proof hash.
+const COST_CAPTURE = "83ee6ea9c0682ebc77c4e94f747cd621c7e838ffa7082ea77d20f96a0aa88185";
+export function capturedCosts(history: Event[], archive: Archive, finalFee: number): Archive | undefined {
+  if (!Array.isArray(archive?.rows) || archive.rows.length !== history.length ||
+      archive.rows.at(-1)?.fee !== finalFee ||
+      !archive.rows.every(row => Number.isSafeInteger(row?.fee) && row.fee >= 0)) return;
+  const evidence = JSON.stringify([history.map(e => e.signature), archive]);
+  return hex(sha256(text(evidence))) === COST_CAPTURE ? archive : undefined;
+}
 
 export function poolInfo(p: Account) {
   const b = base64(p.value.data[0]);
@@ -133,12 +147,15 @@ export function inspect(tx: Tx, p: Account, sig: string) {
   const ix = m.instructions,
     at = ix.findIndex((i) => keys[i.programIdIndex] === PROGRAM && base58(i.data)[0] === 99);
   const begin = ix[at],
-    end = ix[at + 2],
-    swap = ix[at + 1];
+    swap = ix[at + 1],
+    second = ix[at + 2],
+    paired = second && keys[second.programIdIndex] === TOKEN_2022,
+    end = ix[at + (paired ? 3 : 2)];
   check(
     at >= 0 && begin && end && swap && keys[end.programIdIndex] === PROGRAM,
-    "Expected a CoReceipt begin, exchange and settlement",
+    "Expected a CoReceipt begin, single exchange or paired Token-2022 transfers, and settlement",
   );
+  check(paired || keys[swap.programIdIndex] !== TOKEN_2022, "Expected both Token-2022 exchange transfers");
   const account = (i: Ix, n: number) => keys[i.accounts[n]!]!;
   const solver = account(begin, 0),
     stage = account(begin, 1);
@@ -272,6 +289,24 @@ export function inspect(tx: Tx, p: Account, sig: string) {
     hex(base58(sellMint)) === hex(b.slice(65, 97)) && hex(base58(buyMint)) === hex(b.slice(97, 129)),
     "Wrong token mints",
   );
+  if (paired) {
+    // Support the direct two-transfer exchange only for the unlinked SPL layout
+    // checked above. Linked MMR fills have different keys and statement inputs.
+    const transfer = (i: Ix, mint: string, amount: bigint, decimals: number) => {
+      const data = base58(i.data);
+      check(keys[i.programIdIndex] === TOKEN_2022 && i.accounts.length === 4 &&
+        account(i, 1) === mint && data.length === 10 && data[0] === 12 &&
+        hex(data.slice(1, 9)) === hex(word(amount)) && data[9] === decimals &&
+        i.accounts[3]! < m.header.numRequiredSignatures &&
+        account(i, 0) && account(i, 2) && account(i, 0) !== account(i, 2),
+        "Expected a matching Token-2022 TransferChecked");
+    };
+    transfer(swap, sellMint, sold, b[465]!);
+    transfer(second, buyMint, buy, settle[9]!);
+    check(account(begin, 12) === TOKEN_2022 && account(end, 8) === TOKEN_2022 &&
+      account(swap, 3) === solver && account(swap, 0) === account(begin, 11) &&
+      account(second, 2) === account(end, 6), "Token-2022 exchange account mismatch");
+  }
   movement(begin.accounts[10]!, sellMint, -sold, b[465]!);
   movement(end.accounts[7]!, buyMint, buy, settle[9]!);
   // CoReceipt FlashBegin accounts 1, 4 and 5 are the stage, nullifier and flash lock.

@@ -92,7 +92,10 @@ for e in example["history"]:
     rows.append(dict(stage=meta["postBalances"][index],phase=phase,cu=meta["computeUnitsConsumed"],fee=meta["fee"],end=len(proof)))
 assert phase == "settle"
 (public/"coreceipt-proof.bin").write_bytes(proof)
-(public/"coreceipt-cost.json").write_text(json.dumps(dict(rows=rows,sha256=hashlib.sha256(proof).hexdigest()),separators=(",",":")))
+archive = dict(rows=rows, sha256=hashlib.sha256(proof).hexdigest())
+(public/"coreceipt-cost.json").write_text(json.dumps(archive, separators=(",", ":")))
+evidence = [[e["signature"] for e in example["history"]], archive]
+print("COST_CAPTURE", hashlib.sha256(json.dumps(evidence, separators=(",", ":")).encode()).hexdigest())
 for k in dict.fromkeys(row["phase"] for row in rows):
     group = [r for r in rows if r["phase"] == k]
     print(k,len(group),sum(r["cu"] for r in group),sum(r["fee"] for r in group))

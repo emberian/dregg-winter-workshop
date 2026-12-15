@@ -179,7 +179,10 @@ export function objectNumber(value: unknown, ...keys: string[]): number | undefi
   for (const key of keys) {
     const item = objectValue(value, key);
     if (typeof item === "number" && Number.isFinite(item)) return item;
-    if (typeof item === "string" && /^\d+$/.test(item)) return Number(item);
+    if (typeof item === "string" && /^\d+$/.test(item)) {
+      const number = Number(item);
+      if (Number.isFinite(number)) return number;
+    }
   }
   return undefined;
 }

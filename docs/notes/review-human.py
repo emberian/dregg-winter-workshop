@@ -1,7 +1,7 @@
 """Probe browser operation lifetimes using production handlers and deterministic replies.
 
 Run with Python 3 and Node 22.18+ from any directory. --strict exits nonzero for
-any mismatch. No browser, endpoints, accounts or built Wasm are needed.
+any mismatch. --wasm also exercises the checked-in engine. No browser or endpoints.
 """
 import argparse
 import subprocess
@@ -11,6 +11,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PROGRAM = r"""
 import {readFileSync} from 'node:fs';
 import {runInNewContext} from 'node:vm';
+import {LabActions} from './dreggference/web/src/lab-actions.ts';
+import {FlappyWasm,STATUS,computeAutopilotFlap} from './dreggference/flappy-dreggon/engine.mjs';
 import {matchesClaim} from './dreggference/flappy-dreggon/claim-receipt.mjs';
 import {stage} from './dreggference/web/src/stage.ts';
 import {watchInference} from './dreggference/web/src/payword.ts';
@@ -151,30 +153,120 @@ check('regressed byte interval is unavailable',dom.get('position').textContent.i
 // Interleave visibility changes and two replies. This fixture has no API timeout.
 // The live client sets 5 s against a 15 s polling interval.
 const timers=new Map();
-globalThis.window={setInterval:f=>{timers.set(f,true);return f},clearInterval:id=>timers.delete(id)};
+globalThis.window={setTimeout:f=>{timers.set(f,true);return f},clearTimeout:id=>timers.delete(id)};
 const jobs=[],state={},ticks={},refresh={};
 const show=watchInference({inferenceStatus(){
   const j=deferred();jobs.push(j);return j.promise;
 }},state,ticks,refresh);
 show(true);show(false);show(true);
-jobs.at(-1).release({});
-await new Promise(r=>setImmediate(r));
-const text=state.textContent;
+check('reopening waits for the pending poll',jobs.length===1 && refresh.disabled);
 jobs[0].release({model:'Ternary-Bonsai-2-2B',
   model_commitment:'24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e',
   phase:'ready',ready:true,verified_ticks:1,max_ticks:2,updated_unix_s:Math.floor(Date.now()/1000)});
 await new Promise(r=>setImmediate(r));
-check('superseded poll leaves current view usable',text==='No current client report' &&
-      state.textContent===text && !refresh.disabled);
+check('superseded poll triggers a single replacement',jobs.length===2 &&
+      state.textContent==='Checking client…' && refresh.disabled);
+jobs[1].release({});
+await new Promise(r=>setImmediate(r));
+check('replacement restores manual refresh',state.textContent==='No current client report' &&
+      !refresh.disabled && timers.size===1);
 show(false);
 check('hidden view releases periodic timer',timers.size===0);
+// Exercise the same route grouping as ProtocolLab.runner. A forced event on
+// a disabled peer cannot reach the daemon or run the view's after callback.
+{
+  const actions = new LabActions(), response = deferred(), writes = [];
+  const bind = (path, name, run) => {
+    const button={disabled:false,classList:{add(){},remove(){}},addEventListener(_,f){this.click=f}};
+    actions.bind(path,button,async()=>{ writes.push(name); await run(); writes.push(name+' done'); });
+    return button;
+  };
+  const step=bind('poa','step',()=>response.promise), reset=bind('poa','reset',()=>{});
+  const trial=bind('lair','trial',()=>{throw Error('failed render')});
+  const first=step.click();
+  await reset.click();
+  check('pending POA step blocks sibling reset only',step.disabled && reset.disabled &&
+        !trial.disabled && writes.join()==='step');
+  try { await trial.click() } catch(err) { if(err.message!=='failed render') throw err }
+  check('lab failure releases the affected route',!trial.disabled && reset.disabled);
+  response.release();
+  await first;
+  await reset.click();
+  check('lab retry after result callback',!step.disabled && !reset.disabled &&
+        writes.join()==='step,trial,step done,reset,reset done');
+}
+{
+  const css = readFileSync('dreggference/web/src/styles.css','utf8');
+  const luminance = key => {
+    const hex=css.match(new RegExp('--'+key+': #([a-f0-9]{6});'))[1];
+    const linear=hex.match(/../g).map(c=>parseInt(c,16)/255)
+      .map(v=>v<=.04045 ? v/12.92 : ((v+.055)/1.055)**2.4);
+    return linear.reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+  };
+  const minimum = Math.min(...['bg','bg-raised','panel','panel-soft']
+    .map(bg=>(luminance('dim')+.05)/(luminance(bg)+.05)));
+  check('dim text contrast across base panels ('+minimum.toFixed(2)+')',minimum>=4.5);
+}
+if(process.argv.includes('--wasm')){
+  const mod=await WebAssembly.compile(readFileSync('dreggference/flappy-dreggon/public/flappy_dreggon.wasm'));
+  function run(batched){
+    const wasm=new FlappyWasm(new WebAssembly.Instance(mod));
+    wasm.loadBuiltin(0,true,true,250000000n);
+    const tape=[];
+    const advance=wasm.stepFrame.bind(wasm);
+    wasm.stepFrame=flap=>{const moved=advance(flap);if(moved)tape.push(Number(flap));return moved};
+    let paints=0;
+    const el=new Proxy({}, {get(obj,key){
+      return obj[key]??={classList:{add(){},remove(){}}};
+    }});
+    const state={wasm,el,STATUS,performance,computeAutopilotFlap,activeTab:'play',armed:false,
+      queuedFlap:false,autopilotOn:true,voleSamplesUs:[],particles:[],lastRafTs:1,animClock:0,
+      fpsEma:60,accumMs:0,FIXED_DT_MS:1000/60,requestAnimationFrame(){},renderArena(){},
+      setTextIfChanged(){},updateHudDom(){},MICRO_DRG_SCALE:1000000n,U64_MAX:(1n<<64n)-1n,
+      syncAndRenderFrameEffects(){state.syncPlayBuffersFromWasm(); paints++}};
+    runInNewContext(['syncDecisionInputs','syncPlayBuffersFromWasm','stepSubstepCore','stepOneFrame',
+      'tickLoop','resetRunUIState','applyBountyTerms','parseDrgToMicroDrg','formatMicroDrg']
+      .map(select).join('\n'),state);
+    state.syncPlayBuffersFromWasm();
+    let frames=0;
+    while(state.hud.status===STATUS.RUNNING && frames<1600){
+      frames++;
+      if(batched)state.tickLoop(1+frames*50);
+      else state.stepOneFrame();
+    }
+    return {state,frames,paints,tape:tape.join('')};
+  }
+  const reference=run(false), grouped=run(true), final=grouped.state.hud;
+  check('50ms catch-up matches single steps ('+final.tick+' ticks)',reference.tape===grouped.tape &&
+        final.inputTapeCommit===reference.state.hud.inputTapeCommit && final.status===STATUS.CLEARED &&
+        final.voleTicksVerified===final.tick && final.voleFailures===0 &&
+        final.score===reference.state.hud.score && final.tick===reference.state.hud.tick);
+  check('one effects pass per catch-up frame',grouped.frames===grouped.paints &&
+        grouped.frames<reference.frames/2);
+  const {state}=grouped;
+  state.el.chkFog.checked=true;
+  state.el.inputBountyDrg.value='7.25';
+  for(const enabled of [false,true]){
+    state.lastSealedProof={};
+    state.el.btnExportProof.disabled=state.el.btnClaimBounty.disabled=false;
+    const tick=state.hud.tick;
+    state.applyBountyTerms(enabled,'0');
+    check('bounty edit retires proof at tick '+tick,state.lastSealedProof===null &&
+      state.el.btnExportProof.disabled && state.el.btnClaimBounty.disabled &&
+      state.hud.tick===0 && state.hud.bountyEnabled===enabled &&
+      state.hud.bountyAmountStr===(enabled?'7250000':'0'));
+  }
+}
 if(process.argv.includes('--strict') && issues.length)process.exitCode=1;
 """
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--strict", action="store_true")
+    parser.add_argument("--wasm", action="store_true", help="compare complete runs using checked-in Wasm")
     args = parser.parse_args()
     cmd = ["node", "--input-type=module", "-"]
+    if args.wasm:
+        cmd.append("--wasm")
     if args.strict:
         cmd.append("--strict")
     raise SystemExit(subprocess.run(cmd, input=PROGRAM, text=True, cwd=ROOT, timeout=15).returncode)

@@ -1,12 +1,12 @@
+import { freshAuctionSlot, SwapReview, SWAP_UNCERTAIN } from "./swap-review";
 import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, refreshAfterReceipt, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import { watchInference } from "./payword";
 import {
-  DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
+  DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean,
   objectString, objectValue, responseSignature,
 } from "./api";
-import type { JsonObject } from "./api";
 import {
   bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
   asArrayBuffer, parseDecimal, randomBytes, textBytes,
@@ -341,14 +341,43 @@ async function syncNotes(): Promise<void> {
   }
 }
 
+let walletEpoch = 0;
+let unlocking = false;
+let cleanup = Promise.resolve();
+let cleanupFailed = false;
+
+function clearCustody(module: VaultWasm, announce: boolean): void {
+  cleanup = module.clear().then(() => {
+    if (announce) toast("Vault locked. In-memory spend custody cleared.");
+  }, () => {
+    cleanupFailed = true;
+    module.dispose();
+    toast("Wallet locked. Vault cleanup failed. Reload before unlocking again.", true);
+  });
+}
+
 async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
+  if (vault || unlocking) return;
+  unlocking = true;
+  const epoch = ++walletEpoch;
+  let opening: VaultWasm | undefined;
   const activeButton = button(kind === "create" ? "create-passkey" : kind === "existing" ? "unlock-passkey" : "demo-passkey");
   setBusy(activeButton, true);
   let secret: ReturnType<typeof createDemoPasskey> | undefined;
   try {
+    await cleanup;
+    if (epoch !== walletEpoch) return;
+    if (cleanupFailed) throw new Error("Vault cleanup failed. Reload before unlocking again.");
     secret = kind === "create" ? await createHardwarePasskey() : kind === "existing" ? await unlockHardwarePasskey() : createDemoPasskey();
     const module = await modulePromise;
+    if (epoch !== walletEpoch) return;
+    opening = module;
     const opened = await module.open(secret.prf);
+    secret.prf.fill(0);
+    if (epoch !== walletEpoch) {
+      clearCustody(module, true);
+      return;
+    }
     vault = module;
     descriptor = opened;
     credentialId = secret.credentialId;
@@ -369,11 +398,12 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
     // A failed daemon scan does not invalidate a locally opened wallet.
     renderBalances();
-    await syncNotes().catch(error => toast(errorMessage(error), true));
+    if (epoch === walletEpoch) void syncNotes().catch(error => {
+      if (epoch === walletEpoch) toast(errorMessage(error), true);
+    });
   } catch (error) {
-    if (vault) {
-      try { await vault.clear(); } catch { /* Preserve the original failure. */ }
-    }
+    if (opening) clearCustody(opening, false);
+    if (epoch !== walletEpoch) return;
     vault = undefined;
     descriptor = undefined;
     clearContacts();
@@ -383,15 +413,18 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     toast(errorMessage(error), true);
   } finally {
     secret?.prf.fill(0);
+    unlocking = false;
     setBusy(activeButton, false);
   }
 }
 
 function lockWallet(): void {
-  if (vault) vault.clear().catch((error: unknown) => toast(errorMessage(error), true));
+  ++walletEpoch;
+  const closing = vault;
   vault = undefined;
   descriptor = undefined;
   credentialId = "";
+  if (closing) clearCustody(closing, true);
   cipherclerk.emit("lock", {});
   notes.clear();
   spentNullifiers = new Set();
@@ -411,7 +444,9 @@ function lockWallet(): void {
   setText("scan-status-text", "No scan performed this session");
   byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
   renderBalances();
-  toast("Vault locked. In-memory spend custody cleared.");
+  byId("swap-result").replaceChildren();
+  byId("swap-result").hidden = true;
+  if (closing) toast("Wallet locked. Clearing custody…");
 }
 
 function zeroPath(depth: number): QuadPathStep[] {
@@ -491,23 +526,12 @@ async function faucet(event: SubmitEvent): Promise<void> {
   }
 }
 
-async function currentSlot(): Promise<bigint> {
-  if (network?.currentSlot !== undefined) return network.currentSlot;
-  if (!network?.rpcUrl) throw new Error("The daemon status needs current_slot or rpc_url to time a Dutch auction.");
-  const response = await fetch(network.rpcUrl, {
-    method: "POST", headers: { "Content-Type": "application/json" }, credentials: "omit", referrerPolicy: "no-referrer",
-    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getSlot", params: [{ commitment: "confirmed" }] }),
-  });
-  if (!response.ok) throw new Error(`Solana getSlot returned HTTP ${response.status}.`);
-  const payload = await response.json() as JsonObject;
-  const slot = objectNumber(payload, "result");
-  if (slot === undefined || !Number.isSafeInteger(slot)) throw new Error("Solana getSlot returned an invalid slot.");
-  return BigInt(slot);
-}
-
 async function swap(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("swap-submit");
+  if (submit.disabled) return;
+  const session = descriptor;
+  let orderId: string | undefined;
   setBusy(submit, true);
   showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof…" });
   let submitted = false;
@@ -515,6 +539,14 @@ async function swap(event: SubmitEvent): Promise<void> {
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    if (session !== activeDescriptor) return;
+    const { scope, depth } = requirePool();
+    const review = new SwapReview(scope, activeDescriptor.ownerRoot, sessionStorage);
+    const pending = review.current();
+    if (pending !== null && !window.confirm(`Previous order: ${pending}\n\n${SWAP_UNCERTAIN}\n\nHave you confirmed its outcome and want to create another order?`)) {
+      showResult("swap-result", { title: "Previous order needs review", fields: [["Order ID", pending]], output: SWAP_UNCERTAIN, error: true });
+      return;
+    }
     const sell = requireAsset(select("swap-sell-asset").value as AssetKey);
     const buy = requireAsset(select("swap-buy-asset").value as AssetKey);
     if (sell.key === buy.key) throw new Error("Sell and buy assets must differ.");
@@ -527,9 +559,10 @@ async function swap(event: SubmitEvent): Promise<void> {
     // The CoReceipt proof is checked against DRGPOOL5 roots, so only DRGPOOL5 notes can fund it.
     const { inputs, root } = selectInputs(sell, totalSell + fee, ["pool5_l1"]);
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
-    const { scope, depth } = requirePool();
-    const startSlot = await currentSlot();
     const durationSeconds = BigInt(input("swap-duration").value);
+    const netting = input("swap-netting").checked;
+    const startSlot = await freshAuctionSlot(api, scope);
+    if (descriptor !== session) return;
     const endSlot = startSlot + durationSeconds * 5n / 2n;
     const termsInput = {
       sellMint: sell.id, buyMint: buy.id, totalSell, startMinBuy, endMinBuy,
@@ -541,13 +574,14 @@ async function swap(event: SubmitEvent): Promise<void> {
     fillSecret = randomBytes(32);
     const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
     const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
+    const orderSalt = randomBytes(24);
     const proof = await activeVault.proveCoReceipt({
       depth, tier: spendTier(), poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
-      orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
+      orderSalt, changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
     });
+    if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the order.");
-    submitted = true;
-    const response = await api.swap({
+    const request = {
       ownerRoot5: bytesToHex(activeDescriptor.ownerRoot),
       receive_descriptor: bytesToBase64(activeDescriptor.raw),
       sell_asset: sell.key, buy_asset: buy.key,
@@ -558,17 +592,25 @@ async function swap(event: SubmitEvent): Promise<void> {
         min_lot: "1", receive_precommit: bytesToHex(activeDescriptor.receivePrecommit),
         owner_root: bytesToHex(activeDescriptor.ownerRoot), nonce: bytesToHex(termsInput.nonce),
       },
-      terms_bytes: bytesToBase64(terms), fill_secret: bytesToHex(fillSecret),
+      terms_bytes: bytesToBase64(terms), fill_secret: bytesToHex(fillSecret), order_salt: bytesToHex(orderSalt),
       coreceipt_proof: spendProofToJson(proof, depth),
-      allow_dark_cow_netting: input("swap-netting").checked,
+      allow_dark_cow_netting: netting,
       settlement_mode: "atomic_flash_swap",
-    });
+    };
+    orderId = proof.statement.cm_out0;
+    if (!orderId) throw new Error("Missing order commitment.");
+    review.begin(orderId, pending);
+    submitted = true;
+    const response = await api.swap(request);
+    if (descriptor !== session) return;
     const outcome = swapOutcome(response);
     if (outcome.kind === "queued") {
-      showResult("swap-result", { title: "Order queued · awaiting a match", fields: [["Order ID", outcome.id]] });
+      if (outcome.id !== orderId) throw new Error("Relay returned a different order reference.");
+      showResult("swap-result", { title: "Order queued · awaiting a match", fields: [["Order ID", outcome.id]], output: SWAP_UNCERTAIN });
       return;
     }
     if (outcome.kind === "unknown") throw new Error("Incomplete swap receipt.");
+    review.filled(orderId);
     const signature = responseSignature(response);
     const { sold: soldAmount, delivered, route } = outcome;
     const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
@@ -587,7 +629,11 @@ async function swap(event: SubmitEvent): Promise<void> {
     await refreshAfterReceipt(refreshStatus, syncNotes, error =>
       toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
-    showResult("swap-result", relayFailure(error, submitted ? "Swap outcome unknown · sync before retrying" : "Swap was not submitted"));
+    if (descriptor !== session) return;
+    const failure = relayFailure(error, submitted ? "Swap outcome unknown" : "Swap was not submitted");
+    showResult("swap-result", submitted && orderId
+      ? { ...failure, fields: [["Order ID", orderId]], output: `${failure.output}\n${SWAP_UNCERTAIN}` }
+      : failure);
   } finally {
     fillSecret?.fill(0);
     setBusy(submit, false);

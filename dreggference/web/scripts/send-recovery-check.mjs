@@ -2,29 +2,60 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
+import { checkBenchmarkTimeout, checkClear, loseOrder, refuseBlindRetry } from "./wallet-lifecycle-check.mjs";
 const { chromium } = createRequire(import.meta.url)("playwright");
-const browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
-const server = await createServer({ server: { host: "127.0.0.1", port: 0, strictPort: false } });
+const launch = () => chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
+let browser = await launch();
+// Only this isolated Vite fixture reuses a random synthetic wallet between
+// processes. The production demo has a new owner on each unlock.
+const fixtureOwner = [...randomBytes(32)];
+// A test-only transform needs its own cache when other wallet checks run.
+const cacheDir = mkdtempSync(join(tmpdir(), "dregg-send-test-"));
+const server = await createServer({
+  cacheDir,
+  server: { host: "127.0.0.1", port: 0, strictPort: false },
+  plugins: [{
+    name: "test-reopen-same-demo-wallet",
+    enforce: "pre",
+    transform(source, id) {
+      if (!id.endsWith("/src/webauthn_prf.ts")) return;
+      const marker = "const prf = randomBytes(32);";
+      assert.ok(source.includes(marker));
+      return source.replace(marker, `const prf = Uint8Array.of(${fixtureOwner.join(",")});`);
+    }
+  }]
+});
 try {
   await server.listen();
   const base = server.resolvedUrls.local[0];
   const url = new URL(base);
   url.searchParams.set("api", url.origin);
-  const page = await browser.newPage();
-  const errors = [];
-  page.on("pageerror", error => errors.push(error.message));
+  const errors = [], requests = [];
   let online = false;
+  let slot = 100;
   let snapshot = {};
-  await page.route("**/*", route => new URL(route.request().url()).origin === url.origin ? route.continue() : route.abort());
-  const requests = [];
-  await page.route("**/v1/**", route => {
-    const req = route.request();
-    requests.push([req.method(), new URL(req.url()).pathname + new URL(req.url()).search]);
-    return route.fulfill(online ? { json: { network: "devnet", min_security_tier: "Everyday80", pool_scope: "02".repeat(32), pool_depth: 12, ...(req.url().includes("/v1/sync?") ? snapshot : {}) } }
-      : { status: 503, json: { error: "Unavailable" } });
-  });
+  async function walletPage(context) {
+    const page = await context.newPage();
+    page.setDefaultTimeout(10000);
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("**/*", route => new URL(route.request().url()).origin === url.origin ? route.continue() : route.abort());
+    await page.route("**/v1/**", route => {
+      const req = route.request();
+      requests.push([req.method(), new URL(req.url()).pathname + new URL(req.url()).search]);
+      return route.fulfill(online ? { json: { network: "devnet", current_slot: String(slot), assets: { wsol: "01".repeat(32), usdc: "03".repeat(32) }, min_security_tier: "Everyday80", pool_scope: "02".repeat(32), pool_depth: 12, ...(req.url().includes("/v1/sync?") ? snapshot : {}) } }
+        : { status: 503, json: { error: "Unavailable" } });
+    });
+    return page;
+  }
+
+  const firstContext = await browser.newContext();
+  let page = await walletPage(firstContext);
   await page.goto(url.href);
   await page.click("#demo-passkey");
   await page.waitForFunction(() => document.querySelector("#scan-status-text").textContent.includes("Scan unavailable"));
@@ -94,7 +125,7 @@ try {
   await page.selectOption("#recovered-send", "12");
   assert.equal(await page.inputValue("#send-reference"), memo);
   assert.match(await page.textContent("#send-placement"), /leaves 0 and 1.*Pool5/);
-  assert.match(await page.textContent("#recovered-send"), /change 13 base units/);
+  assert.match(await page.textContent("#recovered-send"), /change 0\.000000013 wSOL/);
   assert.equal(requests.length, prior);
   assert.ok(requests.every(([method, path]) => method === "GET" && !path.includes(memo)));
   await page.check("#require-standard");
@@ -108,14 +139,56 @@ try {
   online = true;
   await page.click("#check-send");
   await page.locator("#recovered-send").waitFor({ state: "visible", timeout: 7000 });
+  slot = 850;
+  await loseOrder(page, slot);
   await page.click("#tab-wallet");
   await page.click("#lock-wallet");
   assert.equal(await page.inputValue("#send-reference"), "");
   assert.equal(await page.textContent("#send-placement"), "");
   assert.equal(await page.locator("#recovered-send option").count(), 0);
+  async function recover(page) {
+    assert.equal(await page.inputValue("#send-reference"), "");
+    assert.equal(await page.locator("#recovered-send option").count(), 0);
+    await page.click("#demo-passkey");
+    await page.click("#tab-send");
+    await page.click("#send-lookup summary");
+    await page.locator("#recovered-send").waitFor({ state: "visible" });
+    await page.click("#recovered-next");
+    await page.selectOption("#recovered-send", "12");
+    assert.equal(await page.inputValue("#send-reference"), memo);
+    assert.match(await page.textContent("#send-placement"), /leaves 0 and 1.*Pool5/);
+    assert.match(await page.textContent("#recovered-send"), /change 0\.000000013 wSOL/);
+  }
+  await page.reload();
+  await recover(page);
+  // An empty second scan cannot establish that the previous swap did not land.
+  const beforeEviction = snapshot;
+  snapshot = { ...snapshot, drgdisc3_pairs: [] };
+  await page.click("#check-send");
+  await page.waitForFunction(() => document.querySelector("#send-placement").textContent.includes("may still settle"));
+  await refuseBlindRetry(page);
+  snapshot = beforeEviction;
+  await page.close();
+  page = await walletPage(firstContext);
+  await page.goto(url.href);
+  await recover(page);
+  await browser.close();
+  browser = await launch();
+  page = await walletPage(await browser.newContext());
+  await page.goto(url.href);
+  await recover(page);
+  // The same root and paths without the old deliveries cannot recover them.
+  snapshot = { ...snapshot, drgdisc3_pairs: [] };
+  await page.click("#check-send");
+  await page.waitForFunction(() => document.querySelector("#send-placement").textContent.includes("may still settle"));
+  assert.equal(await page.locator("#recovered-send option").count(), 0);
+  assert.ok(requests.every(([method, path]) => method === "GET" && !path.includes(memo)));
+  await checkClear(page);
+  await checkBenchmarkTimeout(page);
   assert.deepEqual(errors, []);
-  console.log("Offline unlock, lost send reference recovery across pages, failed refresh and lock passed.");
+  console.log("Offline unlock, reload, new tab, fresh browser, evicted delivery, fresh auction slot, lost order reply, serialized lock and benchmark timeout passed.");
 } finally {
   await browser.close();
   await server.close();
+  rmSync(cacheDir, { recursive: true, force: true });
 }
