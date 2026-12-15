@@ -203,8 +203,18 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     if experimental.is_some() && base.name() != "fixed_point_with_leaf_opening" {
         return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
     }
-    let r3 = &base.regions()[3];
-    let r7 = &base.regions()[7];
+    let wired = attach_fixed_point_channel(base)?;
+    Ok(PROG.get_or_init(|| wired))
+}
+
+/// Add the verifier's opening token channel to its compiled regions.
+/// This also lets a capacity probe reproduce a registration without
+/// changing the cached verifier or its independently pinned book.
+pub fn attach_fixed_point_channel(base: SemVmProgram) -> Result<SemVmProgram, SemVmError> {
+    let r3 = base.regions().get(3).filter(|r| r.name == "fp_child_plan_row")
+        .ok_or_else(|| SemVmError::InvalidProgram("missing fp_child_plan_row".into()))?;
+    let r7 = base.regions().get(7).filter(|r| r.name == "fp_vp_token_sink")
+        .ok_or_else(|| SemVmError::InvalidProgram("missing fp_vp_token_sink".into()))?;
     let zero_carry_port = r3
         .exec_ports
         .iter()
@@ -216,12 +226,11 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
         tuple_words: vec![zero_carry_port.val_words[2], zero_carry_port.val_words[3]],
     };
     let recv_port = SemChannelPort::region_header_cap(7, r7);
-    let wired = base.with_channel(SemChannelSpec {
+    base.with_channel(SemChannelSpec {
         name: "fixed_point_vp_opening_token_channel".into(),
         emit: vec![emit_port],
         recv: vec![recv_port],
-    })?;
-    Ok(PROG.get_or_init(|| wired))
+    })
 }
 
 /// Optional companion hiding `UmemTwistCo` (`Twist` coprocessor, `familyTag = 10`) turn proof
