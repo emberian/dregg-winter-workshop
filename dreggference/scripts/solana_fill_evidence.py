@@ -174,7 +174,8 @@ def manual_mining(rpc):
 
 
 def generate(out, position=0, anvil_port=None, *, order=None, payout=None, delivery=None,
-             delayed=False, legacy=False, before=2, between=1, publish_each=False):
+             delayed=False, legacy=False, before=2, between=1, publish_each=False,
+             osaka=local_osaka):
     if not __debug__:
         raise RuntimeError("Evidence generation requires assertions enabled")
     if not 0 <= position <= 4096:
@@ -212,7 +213,7 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
     declared = delivery - 1 if fixture else minimum
     # --anvil-port is the private Anvil created by web/scripts/evm-check.mjs.
     # That path has already deployed and initialized the actual row verifier.
-    chain = local_osaka() if anvil_port is None else nullcontext(loopback_rpc(anvil_port))
+    chain = osaka() if anvil_port is None else nullcontext(loopback_rpc(anvil_port))
     with chain as rpc:
         assert int(rpc("eth_chainId"), 16) == int.from_bytes(prefix[96:104], "big") == 31337
         assert "anvil" in rpc("web3_clientVersion").lower()
