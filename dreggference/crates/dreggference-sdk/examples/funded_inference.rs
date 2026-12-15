@@ -1,0 +1,420 @@
+//! Local auction → verified inference workshop. No RPC, external funds or
+//! deployment. Run with cargo run --profile test -p dreggference-sdk --example funded_inference.
+//! The controller keeps the ledger and the latest Lair checkpoint alive.
+//! Disconnect destroys the payer session and terminates the worker process.
+#[path = "funded_inference/escrow.rs"]
+mod escrow;
+#[path = "funded_inference/http.rs"]
+mod http;
+#[path = "../tests/support/observer.rs"]
+mod observer;
+#[path = "funded_inference/worker.rs"]
+mod worker;
+
+use dark_pouw::xof::SeedSource;
+use dreggference_node::bonsai_engine::{
+    meter::{InferenceCall, InferenceMeter, InferencePolicy},
+    synth_bonsai_model, BonsaiRunConfig, StapledReplayModel,
+};
+use dreggference_sdk::dreggfi_router::{AuctionDelivery, ChainShieldedPool};
+use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms as Terms;
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+use panzk_passkey_wasm::pool5::WasmPool5Vault;
+use panzk_zkvm::{
+    anchor_powercall::AnchorPortalHost, bushel_host::MacKeyring, captp_vat::MembraneRegistry,
+    lair::Lair,
+};
+use std::{path::PathBuf, time::Instant};
+use worker::Worker;
+use zeroize::Zeroizing;
+
+// Public, reproducible fixture values only. Fresh payment and journal keys
+// come from the controller's OS entropy on each reservation.
+const QUOTE: [u8; 32] = [9; 32];
+const SEED: u64 = 0x57A9_1ED1;
+const PROMPT: &[u32] = &[3, 4, 5, 6, 7, 8, 9];
+const TEMP: u32 = 65536;
+const BOOK: [u8; 50] = [0x47; 50];
+
+fn config() -> BonsaiRunConfig {
+    BonsaiRunConfig {
+        chunk_w: 8,
+        ..BonsaiRunConfig::default()
+    }
+}
+
+fn tier() -> SolanaSecurityTier {
+    match std::env::var("DREGG_AUCTION_TIER").as_deref() {
+        Ok("Standard128") => SolanaSecurityTier::Standard128,
+        Ok("Everyday80") | Err(std::env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
+        _ => panic!("DREGG_AUCTION_TIER must be Everyday80 or Standard128"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn err(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
+struct PrivateDirectory(PathBuf);
+impl PrivateDirectory {
+    fn create() -> Result<Self, String> {
+        let name = SeedSource::OsEntropy.draw(b"funded-demo/directory");
+        let path = std::env::temp_dir().join(format!("funded-demo-{}", hex(&name[..16])));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).map_err(err)?;
+        Ok(Self(path))
+    }
+}
+impl Drop for PrivateDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Receipt {
+    token: u32,
+    bytes: usize,
+    digest: [u8; 32],
+    ms: u128,
+}
+
+struct Lease<'a> {
+    client: Option<InferenceMeter<'a>>,
+    worker: Option<Worker>,
+    escrow: escrow::Escrow,
+    terms: Terms,
+    custody: Zeroizing<[u8; 32]>,
+    portal: AnchorPortalHost,
+    lair: Lair<MacKeyring, observer::Fixed>,
+    registry: MembraneRegistry,
+    last_call: Option<InferenceCall>,
+    receipts: Vec<Receipt>,
+    pending: bool,
+    recovered: Option<u64>,
+    dir: PrivateDirectory,
+}
+
+impl<'a> Lease<'a> {
+    fn fund(
+        model: &'a StapledReplayModel<'a>,
+        host: ChainShieldedPool,
+        delivery: AuctionDelivery,
+    ) -> Result<Self, String> {
+        let dir = PrivateDirectory::create()?;
+        let custody = Zeroizing::new(SeedSource::OsEntropy.draw(b"funded-demo/custody"));
+        let client = InferenceMeter::new(
+            model,
+            &config(),
+            PROMPT,
+            TEMP,
+            host.pool_scope(),
+            5,
+            2,
+            500,
+            WasmPool5Vault::open([43; 32], None)?.owner_root(),
+            WasmPool5Vault::open([42; 32], None)?.owner_root(),
+            &dir.0.join("client"),
+            &custody,
+        )
+        .map_err(err)?;
+        let terms = *client.terms();
+        let escrow = escrow::fund(host, delivery, terms)?;
+        let lair = observer::observer(400);
+        let mut registry = MembraneRegistry::new();
+        registry
+            .create_membrane(1, lair.lair_id, BOOK)
+            .map_err(err)?;
+        let portal = AnchorPortalHost::new([0x61; 32], 400, 6, false).map_err(err)?;
+        let worker = Worker::start(&dir.0.join("worker"), &escrow, terms, None)?;
+        Ok(Self {
+            client: Some(client),
+            worker: Some(worker),
+            escrow,
+            terms,
+            custody,
+            portal,
+            lair,
+            registry,
+            last_call: None,
+            receipts: vec![],
+            pending: false,
+            recovered: None,
+            dir,
+        })
+    }
+
+    fn policy(&mut self) -> InferencePolicy<'_, MacKeyring, observer::Fixed> {
+        InferencePolicy {
+            portal: &mut self.portal,
+            lair: &mut self.lair,
+            registry: &self.registry,
+            membrane: 1,
+            constraint_book: BOOK,
+        }
+    }
+
+    fn pin(&mut self) -> Result<(u32, [u8; 32]), String> {
+        let Some(call) = self.last_call.take() else {
+            return if self.receipts.is_empty() {
+                Ok((0, [0; 32]))
+            } else {
+                Err("Missing payment checkpoint".into())
+            };
+        };
+        let pin = self.policy().checkpoint(&call).map_err(err);
+        self.last_call = Some(call);
+        pin
+    }
+
+    fn disconnect(&mut self) {
+        self.client = None;
+        self.worker = None;
+    }
+
+    fn step(&mut self, lose_payment: bool) -> Result<(), String> {
+        let start = Instant::now();
+        let client = self.client.as_mut().ok_or("Client disconnected")?;
+        let worker = self.worker.as_mut().ok_or("Worker disconnected")?;
+        let mut policy = InferencePolicy {
+            portal: &mut self.portal,
+            lair: &mut self.lair,
+            registry: &self.registry,
+            membrane: 1,
+            constraint_book: BOOK,
+        };
+        let call = policy.request(client, worker.offer()?).map_err(err)?;
+        let response = worker.respond(call.nonce())?;
+        let bytes = response.len();
+        let (token, frame) = policy.fulfill(client, &call, response).map_err(err)?;
+        let (tick, digest) = policy.checkpoint(&call).map_err(err)?;
+        if tick != frame.tick || digest != client.last_response_digest() {
+            return Err("Receipt mismatch".into());
+        }
+        self.receipts.push(Receipt {
+            token,
+            digest,
+            bytes,
+            ms: start.elapsed().as_millis(),
+        });
+        self.last_call = Some(call);
+        self.pending = true;
+        if lose_payment {
+            self.disconnect();
+            return Ok(());
+        }
+        worker.ack(&frame.to_wire_bytes())?;
+        self.pending = false;
+        Ok(())
+    }
+
+    // Opening the child with a pinned paid frontier distinguishes a lost
+    // packet from an acknowledgement lost after the worker synced it.
+    fn reopen(&mut self) -> Result<Worker, String> {
+        let (tick, digest) = self.pin()?;
+        let path = self.dir.0.join("worker");
+        let open = |n| Worker::start(&path, &self.escrow, self.terms, Some(n));
+        let worker = match open(tick) {
+            Ok(w) => w,
+            Err(_) if self.pending && tick > 0 => {
+                let mut w = open(tick - 1)?;
+                let bytes = w.pending_response()?;
+                if dreggference_wire::receipt::sha256(&[&bytes]) != digest {
+                    return Err("Pending proof changed".into());
+                }
+                let (_, frame) = InferenceMeter::recover_payment(
+                    &self.dir.0.join("client"),
+                    self.escrow.scope,
+                    self.terms,
+                    &bytes,
+                )
+                .map_err(err)?;
+                if frame.tick != tick {
+                    return Err("Payment cursor mismatch".into());
+                }
+                w.ack(&frame.to_wire_bytes())?;
+                w
+            }
+            Err(e) => return Err(e),
+        };
+        self.pending = false;
+        Ok(worker)
+    }
+
+    fn resume(&mut self, model: &'a StapledReplayModel<'a>) -> Result<(), String> {
+        let (tick, digest) = self.pin()?;
+        let worker = self.reopen()?;
+        let client = InferenceMeter::resume(
+            model,
+            &config(),
+            PROMPT,
+            TEMP,
+            self.escrow.scope,
+            self.terms,
+            &self.dir.0.join("client"),
+            &self.custody,
+            tick,
+            digest,
+            None,
+        )
+        .map_err(err)?;
+        if !client
+            .tokens()
+            .iter()
+            .copied()
+            .eq(self.receipts.iter().map(|r| r.token))
+        {
+            return Err("Restored history differs from receipts".into());
+        }
+        self.worker = Some(worker);
+        self.client = Some(client);
+        Ok(())
+    }
+
+    fn collect(&mut self) -> Result<(), String> {
+        let mut worker = self.reopen()?;
+        let voucher = worker.voucher()?;
+        drop(worker);
+        let (paid, recovered) = self.escrow.collect(self.terms, &voucher)?;
+        if paid != self.receipts.len() as u64 * self.terms.unit_price || paid + recovered != 140 {
+            return Err("Ledger and paid history disagree".into());
+        }
+        self.recovered = Some(recovered);
+        Ok(())
+    }
+}
+
+struct Demo<'a> {
+    model: &'a StapledReplayModel<'a>,
+    auction: (ChainShieldedPool, AuctionDelivery),
+    lease: Option<Lease<'a>>,
+}
+impl<'a> Demo<'a> {
+    fn new(model: &'a StapledReplayModel<'a>) -> Result<Self, String> {
+        Ok(Self {
+            model,
+            auction: escrow::auction()?,
+            lease: None,
+        })
+    }
+
+    fn apply(&mut self, op: &str) -> Result<(), String> {
+        if op == "state" {
+            return Ok(());
+        }
+        let Some(lease) = self.lease.as_mut() else {
+            if op != "fund" {
+                return Err("Fund the lease first".into());
+            }
+            self.lease = Some(Lease::fund(
+                self.model,
+                self.auction.0.clone(),
+                self.auction.1,
+            )?);
+            return Ok(());
+        };
+        if lease.recovered.is_some() {
+            if op != "reset" {
+                return Err("Lease already closed".into());
+            }
+            *self = Self::new(self.model)?;
+            return Ok(());
+        }
+        let live = lease.client.is_some();
+        match op {
+            "disconnect" if live => lease.disconnect(),
+            "step" | "drop" if live && lease.receipts.len() < 5 => {
+                if let Err(e) = lease.step(op == "drop") {
+                    lease.disconnect();
+                    return Err(e);
+                }
+            }
+            "resume" if !live => lease.resume(self.model)?,
+            "collect" if !live && !lease.receipts.is_empty() => lease.collect()?,
+            "refund" if !live && lease.receipts.is_empty() => {
+                lease.portal.advance_era(500).map_err(err)?;
+                lease.recovered = Some(lease.escrow.refund(lease.terms)?);
+            }
+            _ => return Err("Action unavailable at this point in the lease".into()),
+        }
+        Ok(())
+    }
+
+    fn snapshot(&self, version: &str, error: Option<String>) -> String {
+        let lease = self.lease.as_ref();
+        let phase = match lease {
+            None => "ready",
+            Some(l) if l.recovered.is_some() => "settled",
+            Some(l) if l.client.is_some() => "live",
+            _ => "offline",
+        };
+        let tokens = lease.map_or(&[][..], |l| l.receipts.as_slice());
+        let rows = tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    r#"{{"token":{},"tick":{},"bytes":{},"sha256":"{}","ms":{}}}"#,
+                    t.token,
+                    i + 1,
+                    t.bytes,
+                    hex(&t.digest),
+                    t.ms
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let pid = lease
+            .and_then(|l| l.worker.as_ref())
+            .map_or("null".to_string(), |w| w.pid().to_string());
+        let paid = lease.map_or(0, |l| l.terms.unit_price * tokens.len() as u64);
+        let recovered = lease.and_then(|l| l.recovered).unwrap_or(0);
+        let pending = lease.is_some_and(|l| l.pending);
+        let error = error.map_or_else(
+            || "null".to_string(),
+            |e| {
+                let clean: String = e
+                    .chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || " .:-_".contains(*c))
+                    .take(200)
+                    .collect();
+                format!(r#""{clean}""#)
+            },
+        );
+        format!(
+            r#"{{"version":"{version}","phase":"{phase}","tier":"{:?}","pid":{pid},"paid":{paid},"recovered":{recovered},"pending":{pending},"tokens":[{rows}],"error":{error}}}"#,
+            tier()
+        )
+    }
+}
+
+fn main() -> Result<(), String> {
+    if std::env::args().nth(1).as_deref() == Some("--worker") {
+        return worker::serve();
+    }
+    let model = synth_bonsai_model(false, &mut { SEED });
+    let committed = StapledReplayModel::commit(&model).map_err(err)?;
+    let mut demo = Demo::new(&committed)?;
+    // A lost HTTP response or stale tab must never buy a second token.
+    let fresh = || hex(&SeedSource::OsEntropy.draw(b"funded-demo/view")[..16]);
+    let mut version = fresh();
+    http::run(move |op, expected| {
+        let error = if op == "state" {
+            None
+        } else if expected != Some(version.as_str()) {
+            Some("This action was stale. The current balances are shown.".into())
+        } else {
+            version = fresh();
+            demo.apply(op).err()
+        };
+        demo.snapshot(&version, error)
+    })
+}

@@ -1,5 +1,21 @@
 # Buying Bonsai inference with auction change
 
+## Try the local market
+
+```sh
+DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-sdk --example funded_inference
+```
+
+Open the loopback URL printed by the [controller](../../dreggference/crates/dreggference-sdk/examples/funded_inference.rs). Fund 10 quote, verify one token and choose **Test lost payment**. The native client accepts the second token but its payment never reaches the worker. The worker process exits. Choose **Resume & retry** and compare the new process ID with the old one. Two tokens should still cost four quote. Generate a third, disconnect and collect six. The buyer recovers 134 including change.
+
+The controller can also collect an interrupted last payment without resuming generation. Try a new auction with no work to return the full 140 at expiry. The web controls share one local session. A stale tab gets current balances without repeating the charge. Refreshing the page reads state. Use Disconnect to close the client and worker. Stopping the controller ends the demo and loses the in-memory pool, custody and policy history.
+
+The browser shows token IDs, response digests and balances. The native client verifies the proofs. A [separate worker](../../dreggference/crates/dreggference-sdk/examples/funded_inference/worker.rs) receives its opening and service terms over a bounded local pipe. The controller keeps the payment authority and handles the two test wallets. The process boundary exercises restart and independent model computation. Local processes share an OS account and the example uses public fixture identities.
+
+After building, `python3 scripts/check-funded-inference.py` exercises the browser API on a new private loopback instance. It covers stale requests, changed worker PID, interrupted payment, partial payout, exhaustion and no-service recovery. The [two-worker regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) uses the same auction, but reserves 20 quote and also proves withdrawals.
+
+## Two workers and a shared cap
+
 Run the [funded lifecycle](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) from the workspace root.
 
 ```sh
@@ -10,7 +26,7 @@ Pool5 defaults to Everyday80. Set `DREGG_AUCTION_TIER=Standard128` for the stron
 
 ## What earns a tick
 
-The buyer and each worker separately construct the engine's four-layer PTQ1_0 test model. Each worker handles a distinct prompt. One tick buys one sampled token, including every projection through the language model head. The first pass consumes the prompt and each later pass consumes the preceding selected token. These are two independent generations with synthetic weights, running locally in one process.
+The buyer and each worker separately construct the engine's four-layer PTQ1_0 test model. Each worker handles a distinct prompt. One tick buys one sampled token, including every projection through the language model head. The first pass consumes the prompt and each later pass consumes the preceding selected token. These are independent local generations with synthetic weights. The second crosses a process boundary after tick two.
 
 The [client and worker meters](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter.rs) exchange a server commitment, a fresh channel-specific challenge, compact DRGRPLY1 bytes and a cumulative DTIK0001 payment. The client derives the input to each projection from its own forward state. It checks the model commitment, projection proofs, scales, step chain and sampling against its own expectations. Only whole-pass replay releases a preimage. A worker that proves a different continuation or repeats an old response earns nothing. The worker waits for a valid payment before offering another step.
 
@@ -24,31 +40,37 @@ The callback checks the request commitment, liveness, constraint book and membra
 
 The policy identifier and portal are local. Neither the authority of the registry nor its history is proven to a third party. The reference adapter stages admission by copying the portal. A persistent implementation needs transactional updates and a consistent clock. Keep the owner identifiers in this local policy context private.
 
-## Lost responses, payments and acknowledgements
+## Restarting the generation
 
-[The journal](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/journal.rs) uses a separate exclusive lock, a temporary file, file sync, atomic replacement and directory sync. Use one stable path per role and lease in a private directory. Resume fails on a missing, truncated, wrong-role or wrong-channel snapshot. The checksum detects damage. Anyone with write access can replace or roll back the file.
+Keep the weights, prompt, channel opening and custody outside the [journal](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/journal.rs). The client uses independent payment and checkpoint keys derived from custody, a fresh per-lease salt and the exact job. A fully exhausted PayWord chain reveals its final seed. That seed cannot serve as the custody or history authentication key.
 
-| Party | State saved before delivery | Retry |
-| --- | --- | --- |
-| Worker | Last frame plus the one outstanding proof, if any, and checksum | Return the same response. The next offer waits for payment. Acknowledgement compacts the file to 140 bytes. |
-| Client | Response digest, selected token, payment and checksum, 176 bytes | Return the saved payment only for the identical response. No payer seed is stored. |
+[The replay helper](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/replay.rs) rebuilds the hidden state by computing the original quantized projections locally. Restoring k paid ticks takes k passes. The prompt goes through one pass. Each remaining pass consumes one previously selected token. The latest draw stays pending. The helper shares the prover's activation quantization, packed integer multiplication and dequantization. It never samples, proves or pays while rebuilding. A change to fused output widths invalidates the job even if the weight commitment is unchanged.
 
-The test drops B's fourth payment after client verification. A fresh process reopens the pending worker response at tick three, refuses altered bytes, redelivers payment four twice, then exits without destructors. The parent collects from disk. Repeating an acknowledgement never clears a newer outstanding response. The test also leaves A with a rejected response outstanding and collects its earlier earned amount.
+The regression starts B with seven prompt tokens and an eight-position chunk. It restarts the client with a challenge outstanding and compares the resulting state bit for bit with the live worker. At the chunk flush it compares reconstructed and uninterrupted states before stopping both parties. A new process resumes at tick two. It reopens a committed worker offer at tick three. After verification a second process recovers the lost fourth payment without loading the model, delivers it twice, and exits without destructors. The parent collects from disk.
 
-These files support redelivery and collection. New generation after a restart would require additional replay state and payer custody. The local snapshots and the portal callback are separate writes. They do not provide distributed atomic commit. A worker who delivers a result to a client that never authorizes it still bears that last step's risk.
+| Snapshot after k paid tokens | Bytes at rest | Additional pending data |
+| --- | ---: | --- |
+| [Client](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume.rs) | 236 + 4k | 64 bytes for the worker commitment and client challenge |
+| [Worker](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/worker_resume.rs) | 172 + 4k | 33 bytes for the offer, or 5 bytes plus the outstanding proof |
+
+Measured at tick two, the files were **244 and 180 bytes**. This excludes the weights, original prompt, wallet secrets, controller, ledger and file-system overhead. Use a private directory. The files contain plaintext tokens and payment material. Atomic replacement and file locks protect local writes. The client verifies a keyed MAC before resuming. Redelivery without custody trusts the local response mapping and checks the PayWord.
+
+The controller obtains the accepted tick and response digest from a resolved Lair call and the matching fulfilled Powercall. Supply the latest authenticated values to `InferenceMeter::resume` and the pending call nonce if one exists. The worker checks the expected paid tick with `ResumeAt` and must compare any outstanding offer to the retained commitment. A historical receipt or a valid file MAC alone cannot establish freshness. A bare worker `Resume` permits collection and payment acknowledgement only.
+
+The controller must retain in-flight calls. Its callback and the journal are separate writes. An interruption between writing a payment and committing its callback still requires reconciliation. The demo deliberately drops payment delivery after the callback resolves. A worker who delivers a result to a client that never authorizes it still bears that last step's risk.
 
 ## A measured run
 
-The December 15 crash-recovery run used a 268,448-byte Everyday80 funding proof. Its six paid responses totaled 6,293,028 bytes. Each tick released two quote. The Standard128 control used a 574,360-byte funding proof.
+The December 15 restart run used a 264,792-byte Everyday80 funding proof. Its six paid responses totaled 6,691,095 bytes. Each tick released two quote. The Standard128 control used a 580,240-byte funding proof.
 
 | Worker | Tick | Token | Response bytes | SHA-256 prefix |
 | --- | ---: | ---: | ---: | --- |
-| A | 1 | 47 | 1,101,783 | `5f6c51fe3c2a9192` |
-| A | 2 | 62 | 1,022,445 | `ed1f3a5d2fd08cd2` |
-| B | 1 | 51 | 1,102,039 | `57d201de4b6686f2` |
-| B | 2 | 62 | 1,022,557 | `7af7aafe43c529e7` |
-| B | 3 | 37 | 1,022,502 | `a0df244dc15f577a` |
-| B | 4 | 27 | 1,021,702 | `c6f65c6841f63255` |
+| A | 1 | 61 | 1,101,785 | `e56deea724236a37` |
+| A | 2 | 32 | 1,021,910 | `10802b022769dfba` |
+| B | 1 | 47 | 1,501,119 | `3e5eadf6a66c1745` |
+| B | 2 | 47 | 1,022,025 | `2771b4546d08eb94` |
+| B | 3 | 34 | 1,022,257 | `161cda6184f2eb92` |
+| B | 4 | 34 | 1,021,999 | `7082a379d38aac26` |
 
 ## Who can leave
 
@@ -78,4 +100,4 @@ scripts/check-payword-keys
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features std --lib -- pool5_payword::tests --test-threads=1
 ```
 
-The host still trusts auction reserves and sees clearing amounts. The wallets use simulated WebAuthn inputs. The process boundary covers the payment retry. The pool remains live in the parent process. It exercises local proof verification and pool transitions without a browser, durable network service or live ledger.
+The host still trusts auction reserves and sees clearing amounts. The wallets use simulated WebAuthn inputs. The pool remains live in the parent process. These local runs do not deploy a verifier or transact on a live ledger.
