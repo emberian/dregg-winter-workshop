@@ -53,10 +53,10 @@ answer to the original table and preserve hiding.
 
 ## Where RV64 can actually lose an opening
 
-The [ELF fixture](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1862-L1999)
+The [ELF fixture](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1929-L2075)
 loads four words or subwords from a certified object, stores the quotient
 to stack cell 2 and reloads it. Only the last two operations enter Twist.
-The [.zolean export](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1800-L1833)
+The [.zolean export](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1867-L1901)
 matches one 48-byte mapped-object commitment. The [portal](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L659-L683)
 calls region 7 inside the same book. Its second 48-byte commitment has
 no separate proof consumer in this wrapper.
@@ -65,11 +65,11 @@ no separate proof consumer in this wrapper.
 hashes the ordered RAM events, including load values supplied as hints.
 [Boot](../../panzk/lean/PanZk/Zkvm/Rv64ImGptMmap.lean#L844-L916)
 reads both RAM roots from the arena and binds them alongside the final
-event digest. The [wrapper](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1753-L1799)
-checks those roots against Twist. It never asks Twist to establish the
-same event digest. The host supplies matching traces, but the two checks
-together leave equality of the ordered operations unproved. The caller
-also has to pin the initial RAM root to use this as a continuation.
+event digest. The [wrapper](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1809-L1865)
+checks both roots against Twist and requires the [caller's starting
+commitment and initial a0](../notes/rv64-boundary.md). The host supplies
+matching traces. Twist receives no event digest, so equality of the
+ordered operations remains unproved.
 
 **Experiment.** Put [UmemTwistCo](../../dsig-v2/crates/dsig-slab/src/twist.rs#L293-L354)
 in the SemVM slab. Keep the two endpoint openings, the theorem certificate
@@ -102,7 +102,7 @@ It gives no unbounded freshness guarantee. The [16-event benchmark and
 also differ. This control measures RAM alone.
 
 If another party must resume from epoch 6, retain that cut. The
-[chain](../../dsig-v2/crates/dsig-slab/src/twist.rs#L616-L715)
+[chain](../../dsig-v2/crates/dsig-slab/src/twist.rs#L616-L728)
 already opens each shared root once for both neighbors. The two claims
 require enough blinding, which this control obtains by growing the page
 from 16 to 32 words. If nobody consumes an intermediate epoch, a single

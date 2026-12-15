@@ -31,9 +31,11 @@ The interpreter and a static compiler experiment share the same backend.
    multiplication, and links calls, arena reads and hashes. The verifier
    checks the RAM continuation, recomputes the settled root, checks SemVM
    and checks the mapped-object theorem against the expected environment,
-   goal and shared 48-byte bus commitment. The caller must authenticate
-   those expectations. The test builds its own matching environment.
-   These checks run side by side. No recursive compression is timed here.
+   goal and shared 48-byte bus commitment. The [caller](../notes/rv64-boundary.md)
+   supplies the starting RAM root and initial a0 alongside the program
+   digest, environment, goal and profile. The test prepares those inputs
+   before proving. These checks run side by side. No recursive compression
+   is timed here.
 
 The accepted guest subset includes LD, LW, LWU, LBU, SD, SW, SB, MUL,
 MULHU, MULW, DIVU and REMU. Signed division, halfword loads, compressed

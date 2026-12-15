@@ -630,45 +630,64 @@ pub fn prove_umem_chain(
     }
     for _ in 0..UMEM_MAX_GP_RETRIES {
         let mut states = Vec::with_capacity(n_turns + 1);
-        let mut roots = Vec::with_capacity(n_turns + 1);
-        let (r0, st0) = dsig_twist::commit_umem_uniform(params.log_k, init_mem.clone(), profile, rng)?;
-        roots.push(r0);
-        states.push(st0);
-        for mem in &post_mems {
-            let (r, st) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, rng)?;
-            roots.push(r);
-            states.push(st);
+        for mem in core::iter::once(&init_mem).chain(&post_mems) {
+            let (_, state) = dsig_twist::commit_umem_uniform(params.log_k, mem.clone(), profile, rng)?;
+            states.push(state);
         }
-        let mut turns = Vec::with_capacity(n_turns);
-        for s in 0..n_turns {
-            let turn = prove_umem_turn(layout, prefix, params, s, &turn_traces[s], &states[s], &states[s + 1], profile, mode, rng)?;
-            turns.push(turn);
-        }
-        let mut boundary_openings = Vec::with_capacity(n_turns + 1);
-        let mut hit_gp = false;
-        for (s, st) in states.into_iter().enumerate() {
-            let mut claims = Vec::with_capacity(2);
-            if s > 0 {
-                claims.push(turns[s - 1].twist.final_claim.clone());
-            }
-            if s < n_turns {
-                claims.push(turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
-            }
-            let mut t = boundary_opening_transcript(s, roots[s]);
-            match dsig_twist::open_umem_uniform(st, &claims, &mut t) {
-                Ok(op) => boundary_openings.push(op),
-                Err(dsig_twist::UmemError::GeneralPosition) => {
-                    hit_gp = true;
-                    break;
-                }
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if !hit_gp {
-            return Ok(UmemChainProof { roots, turns, boundary_openings });
+        match prove_umem_chain_from_states(layout, prefix, params, states, turn_traces, mode, rng) {
+            Err(UmemChainError::Umem(dsig_twist::UmemError::GeneralPosition)) => continue,
+            result => return result,
         }
     }
     Err(UmemChainError::Umem(dsig_twist::UmemError::GeneralPosition))
+}
+
+/// Prove a chain over already committed snapshots in boundary order, preserving their roots.
+/// The first snapshot can be authenticated before execution. Each snapshot is consumed once,
+/// batching both neighbors' claims at an interior boundary. If a boundary opening fails the
+/// general-position check this returns the error instead of silently replacing a pinned root.
+/// Use [`prove_umem_chain`] for fresh roots and automatic resampling.
+pub fn prove_umem_chain_from_states(
+    layout: &Layout,
+    prefix: &str,
+    params: &TwistParams,
+    states: Vec<dsig_twist::UmemUniformState>,
+    turn_traces: &[TwistWitness],
+    mode: crate::zk::ZkPcsMode,
+    rng: &mut XofRng,
+) -> Result<UmemChainProof, UmemChainError> {
+    let n_turns = turn_traces.len();
+    if n_turns == 0 || states.len() != n_turns + 1 {
+        return Err(UmemChainError::Shape);
+    }
+    let profile = states[0].profile();
+    if states.iter().any(|st| st.profile() != profile || st.memory().log_k != params.log_k) {
+        return Err(UmemChainError::Shape);
+    }
+    let roots: Vec<_> = states.iter().map(|st| st.root()).collect();
+    let mut turns = Vec::with_capacity(n_turns);
+    for (s, trace) in turn_traces.iter().enumerate() {
+        let turn = prove_umem_turn(layout, prefix, params, s, trace, &states[s], &states[s + 1], profile, mode, rng)?;
+        turns.push(turn);
+    }
+    let mut boundary_openings = Vec::with_capacity(n_turns + 1);
+    for (s, st) in states.into_iter().enumerate() {
+        let claims = boundary_claims(&turns, s)?;
+        let mut t = boundary_opening_transcript(s, roots[s]);
+        boundary_openings.push(dsig_twist::open_umem_uniform(st, &claims, &mut t)?);
+    }
+    Ok(UmemChainProof { roots, turns, boundary_openings })
+}
+
+fn boundary_claims(turns: &[UmemTurnProof], s: usize) -> Result<Vec<dsig_twist::BoundaryClaim>, UmemChainError> {
+    let mut claims = Vec::with_capacity(2);
+    if s > 0 {
+        claims.push(turns[s - 1].twist.final_claim.clone());
+    }
+    if s < turns.len() {
+        claims.push(turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
+    }
+    Ok(claims)
 }
 
 /// Verify a complete multi-turn `umem` continuation chain in `O(S * log K)` boundary time with
@@ -693,13 +712,7 @@ pub fn verify_umem_chain(
         verify_umem_turn(layout, prefix, params, s, &proof.turns[s], profile, mode)?;
     }
     for s in 0..=n_turns {
-        let mut claims = Vec::with_capacity(2);
-        if s > 0 {
-            claims.push(proof.turns[s - 1].twist.final_claim.clone());
-        }
-        if s < n_turns {
-            claims.push(proof.turns[s].twist.init_claim.clone().ok_or(UmemChainError::Shape)?);
-        }
+        let claims = boundary_claims(&proof.turns, s)?;
         let mut t = boundary_opening_transcript(s, proof.roots[s]);
         dsig_twist::verify_umem_uniform(
             params.log_k,
