@@ -124,17 +124,7 @@ pub fn pack32(lo: u64, hi: u64) -> u64 {
     (lo & 0xFFFF_FFFF) | ((hi & 0xFFFF_FFFF) << 32)
 }
 
-pub fn words_to_digest48(words: [u64; 6]) -> BinDigest {
-    let mut out = [0u8; BIN_DIGEST_BYTES];
-    for (i, w) in words.into_iter().enumerate() {
-        out[8 * i..8 * (i + 1)].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-pub fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
-    core::array::from_fn(|i| u64::from_le_bytes(d[8 * i..8 * (i + 1)].try_into().unwrap()))
-}
+pub use dsig_field::drglink::{digest48_to_words, words_to_digest48};
 
 fn extend_to_digest48(lo: [u64; 4], ext_dom: u64, aux0: u64, aux1: u64) -> BinDigest {
     let hi = ts12([ext_dom, lo[0], lo[1], lo[2], lo[3], aux0, aux1, 0]);
@@ -311,7 +301,7 @@ pub struct ZoleanBusWitness {
 }
 
 impl ZoleanBusWitness {
-    /// Compute `TurboShake12("DRGLINK/BUS/v1" || schema || words || salt)` (full 384-bit / 48-byte [`BinDigest`]).
+    /// Commit with the three-block `PanZk.ZkLean.SemVmBook.drglinkBusCommit48` encoding.
     pub fn commit48(&self) -> BinDigest {
         crate::drglink_bus_commit48(self.schema, self.payload_words, self.salt)
     }
