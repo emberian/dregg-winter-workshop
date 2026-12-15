@@ -1,6 +1,9 @@
 //! Local policy for a single outstanding inference step. Pool5 already
 //! holds the funds, so no value moves through the callback itself.
 //! The reference host uses the pool slot as its era.
+mod controller;
+pub use controller::ControllerHistory;
+
 use super::{
     engine_err, sha256, InferenceError, InferenceMeter, TabTickFrame, VrfServerCommitment,
 };
@@ -94,6 +97,7 @@ pub struct InferencePolicy<'a, A: CallAuthenticator, F: FloorChecker> {
 
 /// The controller retains this handle. Only the challenge goes to the worker.
 pub struct InferenceCall {
+    admission: Option<controller::Admission>,
     publication_pin: Option<[u8; 32]>,
     request_port_commit48: [u8; 48],
     header: SoonPortHeader,
@@ -243,6 +247,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             return Err(fail());
         }
         let call = InferenceCall {
+            admission: None,
             publication_pin: self.publication_pin(),
             request_port_commit48: req.request_port_commit48,
             header: soon.header.clone(),
@@ -307,6 +312,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                     )
                     .map_err(fault)?;
                 Ok(InferenceCall {
+                    admission: Some(controller::Admission::capture(client, commit)),
                     publication_pin,
                     request_port_commit48: handle.request_port_commit48,
                     header: record.header,
@@ -509,6 +515,18 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         call: &InferenceCall,
         response: Vec<u8>,
     ) -> Result<(u32, TabTickFrame), InferenceError> {
+        self.fulfill_recorded(client, call, response, |_, _| Ok(()))
+    }
+
+    /// Persist the controller resolution before releasing payment. After
+    /// storage failure reopen against the pending snapshot and retry.
+    pub(crate) fn fulfill_recorded(
+        &mut self,
+        client: &mut InferenceMeter,
+        call: &InferenceCall,
+        response: Vec<u8>,
+        saved: impl FnOnce(&Self, &InferenceCall) -> Result<(), String>,
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
         let directory = self.publication;
         if call.publication_pin != self.publication_pin() {
             return Err(engine_err("changed inference publication authority"));
@@ -544,6 +562,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                     digest,
                 )?;
             }
+            saved(self, call).map_err(engine_err)?;
             return client.pay_confirmed(verdict, digest);
         }
         let output = words(digest);
@@ -625,6 +644,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         if self.checkpoint(call)? != (call.tick, digest) {
             return Err(engine_err("inference receipt mismatch"));
         }
+        saved(self, call).map_err(engine_err)?;
         client.pay_confirmed(verdict, digest)
     }
 }

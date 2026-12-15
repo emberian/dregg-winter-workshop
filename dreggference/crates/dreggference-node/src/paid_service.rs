@@ -1,6 +1,7 @@
 //! Native, registered-model inference. Private openings, proofs and
 //! approval stay off the status channel. The caller supplies an authenticated
 //! local pool snapshot and clock. No transport observation confers finality.
+pub mod checkpoint;
 mod client;
 mod collection;
 mod job;
@@ -101,7 +102,13 @@ impl LiveLease {
     pub(crate) fn reservation_binding(
         &self,
     ) -> ([u8; 32], [u8; 32], [u8; 32], Pool5PayWordChannelTerms, u64) {
-        (self.scope, self.asset, self.leaf, self.terms, self.observed_slot)
+        (
+            self.scope,
+            self.asset,
+            self.leaf,
+            self.terms,
+            self.observed_slot,
+        )
     }
 
     /// Trusted adapter boundary. The callback must check inclusion at index

@@ -6,13 +6,16 @@
 
 ## Forelog
 
+**[Restarting the controller](controller-restart.md)** now works for a dedicated, single-lease buyer with an independently retained checkpoint pin. The admission, verified callback, voucher and worker acknowledgement are separate events. This path does not reconstruct shared multi-provider Lair state or replace the ordering directory.
+
+
 **The new question is who can move a handoff forward when one controller has stale files.** A shared [portal decision](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs) now selects one successor before donor retirement. The market receiver names a predecessor by its scope and donor lease. The winning grant commits to the paid boundary and recipient. A retry with an older donor copy competes for the same record. A retired donor needs positive readback of the original decision. The service example checks the retained assignment before requesting work and again before payment.
 
 The [second cycle](market-cycle-dec15.md) now gives an in-flight callback and a transfer one common decision slot. Callback admission pins the controller configuration. A verified continuation and a transfer cannot both consume the same boundary in the shared directory. The delayed donor was refused in the local example after the transfer won. An outstanding decision still needs recovery if publication succeeds before the local resolution can be saved.
 
 The buyer can now persist a private transfer before closing a paid worker lease. The [controller](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) rechecks the last settled call, active delegation and successor expiry on retry. The [recovery path](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume/transfer.rs) checks both buyer journals and completes only missing writes. An already linked successor keeps its paid progress. The donor can redeliver its last voucher.
 
-The immediate operational question is what survives when the buyer disappears too. Extend the [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) to run the buyer and controller in separate processes. Kill the controller between receipt resolution and private record publication. Restore with only declared durable inputs. Compare the token sequence, per-lease billing frontier, claim receipts and final spendable balances with an uninterrupted purchase.
+The next operational question is how to retain the same guarantee across a change of provider. Extend the [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) to run the buyer and controller in separate processes. Kill the controller between receipt resolution and private record publication. Restore with only declared durable inputs. Compare the token sequence, per-lease billing frontier, claim receipts and final spendable balances with an uninterrupted purchase.
 
 Keep the private transfer until recovery finishes. Its accepted tokens reveal part of the prompt history. Journal authentication detects a changed record. It cannot recover a lost file or distinguish a complete rollback to older internally consistent files. Retain an independent current head and the original controller receipt.
 

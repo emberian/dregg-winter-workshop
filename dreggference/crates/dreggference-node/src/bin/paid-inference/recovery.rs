@@ -353,14 +353,11 @@ fn delivery_phase_distinguishes_lost_ack_from_unverified_work() {
     assert_eq!(delivery_phase(2, 4, false), "inconsistent");
 }
 
-/// Local reconciliation is deliberately separate from service resumption.
-/// It never issues a new tick and cannot create a missing worker journal.
-pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
+fn checked_request(p: &Purchase) -> Result<(Request, Terms)> {
     let dir = &p.session_dir;
     let r: Request = private_json(&dir.join("request.json"))?;
     let terms = r.terms(r.commitment)?;
-    if tick.is_some_and(|n| n == 0 || n > p.steps)
-        || r.scope.0 != p.scope.0
+    if r.scope.0 != p.scope.0
         || r.asset.0 != p.asset.0
         || r.program.0 != p.program.0
         || r.pool_id.0 != p.pool_id.0
@@ -371,7 +368,30 @@ pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
         || terms.payee_owner_root != p.worker_owner.0
         || terms.payer_refund_owner_root != p.refund_owner.0
     {
-        return Err("configuration differs from purchase or invalid paid tick".into());
+        return Err("configuration differs from purchase".into());
+    }
+    Ok((r, terms))
+}
+
+pub(super) fn reservation(
+    p: &Purchase,
+) -> Result<(Terms, Zeroizing<[u8; 32]>, Zeroizing<[u8; 24]>, [u8; 32])> {
+    let (r, terms) = checked_request(p)?;
+    Ok((
+        terms,
+        Zeroizing::new(r.channel_secret.0),
+        Zeroizing::new(r.channel_salt.0),
+        r.commitment.0,
+    ))
+}
+
+/// Local reconciliation is deliberately separate from service resumption.
+/// It never issues a new tick and cannot create a missing worker journal.
+pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
+    let dir = &p.session_dir;
+    let (r, terms) = checked_request(p)?;
+    if tick.is_some_and(|n| n == 0 || n > p.steps) {
+        return Err("invalid paid tick".into());
     }
     let plan = private_bytes(&dir.join("model.plan"))?;
     let plan = plan
@@ -436,15 +456,15 @@ pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
 )]
 mod bank;
 
-#[test]
-#[ignore = "verified pass, interrupted payment and three depth-12 proofs against a loopback bank"]
-fn cold_wallet_files_prepare_both_packages() {
-    use dreggference_node::bonsai_engine::{synth_bonsai_model, StapledReplayModel};
+#[cfg(test)]
+pub(super) fn test_purchase(d: &Path) -> Purchase {
     let base = bank::fixture(sbf_key_digest());
-    let scope = base.pool.scope;
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
-    let mut p = Purchase {
+    fixture_purchase(d, &base)
+}
+
+#[cfg(test)]
+fn fixture_purchase(d: &Path, base: &bank::Fixture) -> Purchase {
+    Purchase {
         version: 1,
         model_path: d.join("unavailable.gguf"),
         session_dir: d.to_owned(),
@@ -453,7 +473,7 @@ fn cold_wallet_files_prepare_both_packages() {
         program: Hex(base.pool.program.to_bytes()),
         pool_id: Hex(base.pool.pool_id),
         verifier: Hex(base.pool.verifier.to_bytes()),
-        scope: Hex(scope),
+        scope: Hex(base.pool.scope),
         asset: Hex(base.pool.asset),
         worker_owner: Hex(base.worker.owner_root(&[0; 32])),
         refund_owner: Hex(base.payer.owner_root(&[0; 32])),
@@ -472,7 +492,18 @@ fn cold_wallet_files_prepare_both_packages() {
         vat_public_key: Hex([4; MLDSA44_PK_LEN]),
         kernel: Hex([5; 32]),
         constraint_book: Hex([6; 50]),
-    };
+    }
+}
+
+#[test]
+#[ignore = "verified pass, interrupted payment and three depth-12 proofs against a loopback bank"]
+fn cold_wallet_files_prepare_both_packages() {
+    use dreggference_node::bonsai_engine::{synth_bonsai_model, StapledReplayModel};
+    let base = bank::fixture(sbf_key_digest());
+    let scope = base.pool.scope;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut p = fixture_purchase(d, &base);
     validate(&p).unwrap();
     let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
     let registered = StapledReplayModel::commit(&model).unwrap();
@@ -640,4 +671,105 @@ fn selected_contact_binds_destination_before_rpc() {
         bad["rawBase64"] = json!(STANDARD.encode(bytes));
         assert!(read(&bad).recipient(scope, owner).is_err());
     }
+}
+
+/// The funded controller was saved before the worker had a journal. Reopen
+/// through the CLI with a later confirmed bank and STOP already present.
+/// Run in a private terminal. The bank and approval are local test fixtures.
+#[test]
+#[ignore = "requires DREGG_BONSAI_2B_GGUF, a terminal and a loopback bank"]
+fn cold_cli_initial_resume_at_new_bank() {
+    let session = tempfile::tempdir().unwrap();
+    let trusted = tempfile::tempdir().unwrap();
+    let pin = trusted.path().join("latest");
+    let dir = session.path();
+    let mut p = test_purchase(dir);
+    p.model_path = PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").unwrap());
+    p.min_slot = 15;
+    let bank = {
+        let model = PaidModel::load(&p.model_path).unwrap();
+        let verifier = model.verifier().unwrap();
+        let mut buyer = PaidClient::new(
+            &verifier,
+            &p.prompt,
+            p.temperature_q16,
+            p.scope.0,
+            p.max_ticks,
+            p.unit_price,
+            p.expiry_slot,
+            p.worker_owner.0,
+            p.refund_owner.0,
+            &dir.join("client.journal"),
+            &p.custody.0,
+        )
+        .unwrap();
+        let grant = buyer.approval_summary(p.asset.0).unwrap();
+        buyer.approve(&grant).unwrap();
+        let terms = grant.terms;
+        let bank = bank::with_terms(sbf_key_digest(), Some(terms));
+        let mut initial = bank.good.clone();
+        initial["context"]["slot"] = json!(18);
+        let (lease, slot) = bank::at_url(&bank.keys, initial, |url| {
+            let mut rpc = RpcChainClient::new(&url).map_err(|e| format!("{e:?}"))?;
+            bank.pool
+                .admit(&mut rpc, 18, 1, terms, [7; 32], [8; 24], &bank.path)
+        })
+        .unwrap();
+        assert_eq!(slot, 18);
+        buyer.bind(&lease).unwrap();
+        let cm = save_request(dir, &bank.pool, &terms, 10, &[7; 32], &[8; 24]).unwrap();
+        let siblings: Vec<_> = bank
+            .path
+            .iter()
+            .map(|q| q.siblings.map(|x| hex(&x)))
+            .collect();
+        save(
+            &dir.join("opening.json"),
+            json!({
+                "version":1,"index":1,"commitment":hex(&cm),"siblings":siblings
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        save(&dir.join("model.plan"), &buyer.plan_digest()).unwrap();
+        let mut controller = lair(&p, slot);
+        let mut registry = MembraneRegistry::new();
+        registry
+            .create_membrane(p.membrane, p.lair_id, p.constraint_book.0)
+            .unwrap();
+        let mut portal = AnchorPortalHost::new(p.kernel.0, slot, POOL5_QUAD_DEPTH, false).unwrap();
+        let policy = InferencePolicy {
+            portal: &mut portal,
+            lair: &mut controller,
+            registry: &registry,
+            membrane: p.membrane,
+            constraint_book: p.constraint_book.0,
+            publication: None,
+        };
+        let mut history = ControllerHistory::new(&policy, p.scope.0, terms).unwrap();
+        let mut store = cold::Store::create(&p, &pin, cm, slot, 1).unwrap();
+        store
+            .publish(
+                slot,
+                buyer
+                    .checkpoint(&policy, &mut history, &p.custody.0)
+                    .unwrap(),
+            )
+            .unwrap();
+        bank
+    };
+    assert!(!dir.join("worker.journal").exists());
+    save(&dir.join("STOP"), b"").unwrap();
+    bank::at_url_with_preflight(&bank.keys, bank.good, true, |url| {
+        p.rpc_url = url;
+        validate(&p)?;
+        cold::validate_path(&p, &pin, true)?;
+        run(&p, Some(&pin), true)
+    })
+    .unwrap();
+    let (store, _, _) = cold::Store::resume(&p, &pin, bank.leaf, 1).unwrap();
+    assert_eq!((store.initial_slot(), store.floor()), (18, 20));
+    assert!(dir.join("worker.journal").is_file());
+    assert!(!p.collector_file.exists());
 }
