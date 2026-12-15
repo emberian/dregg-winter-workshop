@@ -178,6 +178,8 @@ impl Fixture<'_> {
             DreggError::NullifierAlreadySpent as u32,
             "late worker",
         );
+        let timeout_marker = other.get_account(&marker).unwrap();
+        let timeout_first = first;
         drop(other);
 
         let mut cost = Cost::default();
@@ -216,6 +218,21 @@ impl Fixture<'_> {
             tree.insert(note.commitment()).unwrap();
         }
         self.check_root(svm, &tree);
+        // A spent marker alone cannot reconstruct this close. At the
+        // same slot the two forks burn the same input, but their actual
+        // append roots distinguish collection from a full refund.
+        assert_eq!(first, timeout_first);
+        assert_ne!(tree.root(), other_tree.root());
+        eprintln!(
+            "short close slot={EXPIRY} same_marker={} distinct_roots=true",
+            marker_acc == timeout_marker
+        );
+        for (packet, wrong_tree) in [(&payment, &other_tree), (&refund, &tree)] {
+            assert!(
+                recover_outputs(&buyer_lease, index, EXPIRY, &packet.data, first, wrong_tree)
+                    .is_none()
+            );
+        }
         let funding = recover_outputs(&buyer_lease, index, EXPIRY, &payment.data, first, &tree)
             .unwrap()
             .map(|hit| {
