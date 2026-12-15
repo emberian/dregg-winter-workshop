@@ -7,13 +7,15 @@ from pathlib import Path
 
 book = Path.home() / ".config/dreggfi/wallets.json"
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("role", nargs="?", choices=["eth", "sol", "relay"])
+parser.add_argument("role", nargs="?", help="wallet alias from the local address book")
 parser.add_argument("--balances", action="store_true", help="read balances from public testnet RPCs")
 parser.add_argument("--all", action="store_true", help="also list inactive addresses")
 args = parser.parse_args()
 if not book.is_file():
     parser.error(f"Missing {book}. Locate the existing deployer records before funding.")
 wallets = json.loads(book.read_text())
+if args.role and args.role not in wallets:
+    parser.error("Unknown wallet. Available aliases: " + ", ".join(wallets))
 if args.role and not args.balances:
     print(wallets[args.role]["address"])
     raise SystemExit
@@ -45,7 +47,7 @@ def balance(w):
 
 
 failed = False
-for name in ([args.role] if args.role else ["eth", "sol", "relay"] + (["unused"] if args.all else [])):
+for name in ([args.role] if args.role else [k for k, v in wallets.items() if args.all or v.get("active", k != "unused")]):
     w = wallets[name]
     print(f"{name} · {w['network']} · {w['role']}\n  {w['address']}", flush=True)
     if args.balances:
