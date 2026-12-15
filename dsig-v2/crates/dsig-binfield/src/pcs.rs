@@ -3165,13 +3165,12 @@ fn verify_inner(
     queries.sort_unstable();
     queries.dedup();
 
-    let expanded;
-    let proof = if wire == FiberWire::Reduced {
-        expanded = reduced::expand(params, proof, &queries, &fold_challenges, &subs, &mut final_hyp)?;
-        &expanded
+    let expanded = if wire == FiberWire::Reduced {
+        Some(reduced::expand(params, proof, &queries, &fold_challenges, &subs, &mut final_hyp)?)
     } else {
-        proof
+        None
     };
+    let proof = expanded.as_ref().map_or(proof, |full| &full.proof);
     let fibers = OpenedFibers::rebuild(params, proof, queries, &fold_challenges, &subs)?;
     let mut d_cur = d0;
     for (stage_idx, stage) in fibers.stages.iter().enumerate() {
@@ -3201,17 +3200,18 @@ fn verify_inner(
         }
         d_cur -= k_fold;
     }
-    // One point costs 2^f scalar multiplies. The full FFT costs (f+1) * 2^(f+R-1).
-    // Keep the FFT for dense queries and reuse the sum-check buffer for sparse ones.
-    let crossover = (params.final_vars + 1) << (params.log_inv_rate - 1);
-    let full = (fibers.last_folds.len() > crossover).then(|| final_codeword(params, &proof.final_coeffs, &subs));
-    for &(pos, folded) in &fibers.last_folds {
-        let expected = match &full {
-            Some(code) => code[pos],
-            None => final_codeword_at(params, &proof.final_coeffs, &subs, pos, &mut final_hyp),
-        };
-        if expected != folded {
+    if let Some(full) = &expanded {
+        // Reduced openings have one stage. Expansion evaluated the final
+        // polynomial at these exact positions before rebuilding the fibers.
+        if full.expected != fibers.last_folds {
             return Err(BinPcsError::FinalPoly);
+        }
+    } else {
+        let mut evaluate = final_evaluator(params, &proof.final_coeffs, &subs, fibers.last_folds.len(), &mut final_hyp);
+        for &(pos, folded) in &fibers.last_folds {
+            if evaluate(pos) != folded {
+                return Err(BinPcsError::FinalPoly);
+            }
         }
     }
     #[cfg(feature = "verification-trace")]
@@ -3329,6 +3329,23 @@ fn verify_canopy_paths(
         }
     }
     Ok(())
+}
+
+/// One point costs 2^f scalar multiplies. The full FFT costs (f+1) * 2^(f+R-1).
+/// Keep the FFT for dense queries and reuse the sum-check buffer for sparse ones.
+fn final_evaluator<'a>(
+    params: &'a BinPcsParams,
+    coeffs: &'a [BinExt],
+    subs: &'a Subspaces,
+    queries: usize,
+    scratch: &'a mut [BinExt],
+) -> impl FnMut(usize) -> BinExt + 'a {
+    let crossover = (params.final_vars + 1) << (params.log_inv_rate - 1);
+    let full = (queries > crossover).then(|| final_codeword(params, coeffs, subs));
+    move |pos| match &full {
+        Some(code) => code[pos],
+        None => final_codeword_at(params, coeffs, subs, pos, scratch),
+    }
 }
 
 /// One entry of [`final_codeword`]. The low novel-basis coefficients are multilinear
@@ -3768,8 +3785,8 @@ mod tests {
     #[test]
     fn reduced_fibers_reconstruct_full_proof() {
         let mut rng = SplitMix64::new(0x5eed);
-        for f in [3, 5, 6] {
-            let p = BinPcsParams::new_with_schedule(12 + f, 3, vec![f], 6, BinTarget::Qrom128, 0).unwrap();
+        for (f, rate) in [(3, 3), (5, 3), (6, 3), (3, 7)] {
+            let p = BinPcsParams::new_with_schedule(12 + f, rate, vec![f], 6, BinTarget::Qrom128, 0).unwrap();
             let words: Vec<_> = (0..1 << p.word_vars).map(|_| rng.next_u64()).collect();
             let (comm, state) = commit(&p, &words);
             let z: Vec<_> = (0..p.bit_vars).map(|_| rand_ext(&mut rng)).collect();
@@ -3779,9 +3796,12 @@ mod tests {
             let mut short = full.clone();
             reduced::reduce(&p, &mut short, &coins).unwrap();
             assert_eq!(full.to_bytes().len() - short.to_bytes().len(), 40 * coins.queries.len());
+            let subs = p.subspaces(p.word_vars + 1);
             let reconstructed = reduced::expand(&p, &short, &coins.queries, &coins.folds,
-                &p.subspaces(p.word_vars + 1), &mut vec![BinExt::ZERO; 1 << p.final_vars]).unwrap();
-            assert_eq!(full, reconstructed);
+                &subs, &mut vec![BinExt::ZERO; 1 << p.final_vars]).unwrap();
+            assert_eq!(full, reconstructed.proof);
+            let code = final_codeword(&p, &full.final_coeffs, &subs);
+            assert!(reconstructed.expected.iter().copied().eq(coins.queries.iter().map(|&q| (q, code[q]))));
             let check = |proof: &BinPcsProof| verify_inner(Binding::Bare, &p, &comm, &claims, None, proof,
                 None, FiberWire::Reduced, &mut BinTranscript::new(b"fiber-test"));
             check(&short).unwrap();
