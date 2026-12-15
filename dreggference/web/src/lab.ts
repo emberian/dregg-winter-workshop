@@ -779,13 +779,27 @@ class ProtocolLab {
         field("Threads", threads, "threaded run only"), pageMemory.el),
       h("div", { class: "lab-actions" }, run), status, results,
       h("details", { class: "lab-drawer" }, h("summary", {}, "Report JSON"), json));
+    const network = selectOf([["inspect", "Selected wallet network · inspect only"], ["sepolia", "Sepolia · check deployment record"]]);
+    const scope = h("input", { placeholder: "0x…", autocomplete: "off" });
+    const spendKey = h("input", { placeholder: "0x…", autocomplete: "off" });
+    const verifier = h("input", { placeholder: "0x…", autocomplete: "off" });
+    const pins = h("div", {},
+      h("p", { class: "lab-blurb" }, "Use an independent deployment record. These checks compare configuration and require deployed code. They don’t verify the runtime bytecode or a spend."),
+      h("div", { class: "lab-form" }, field("Expected pool scope", scope), field("Expected verifier", verifier), field("Expected spend key digest", spendKey)));
+    pins.hidden = true;
     const address = h("input", { placeholder: "0x…", autocomplete: "off", id: "evm-vault" });
     const deployment = h("input", { type: "number", min: "0", placeholder: "Vault deployment block" });
     const index = h("input", { type: "number", min: "0", value: "0" });
     const check = h("button", { type: "button", class: "button ghost" }, "Check note inclusion");
     const result = h("p", { class: "lab-blurb", role: "status" });
     const details = h("pre", { class: "lab-json" });
+    const inputs = [network, scope, spendKey, verifier, address, deployment, index];
+    for (const input of inputs) input.addEventListener("input", () => {
+      pins.hidden = network.value !== "sepolia";
+      result.textContent = details.textContent = "";
+    });
     check.addEventListener("click", async () => {
+      for (const input of inputs) input.disabled = true;
       check.disabled = true;
       details.textContent = "";
       let reader: VaultWasm | undefined;
@@ -796,13 +810,19 @@ class ProtocolLab {
         result.textContent = "Reading the vault and rebuilding its published tree…";
         reader = await VaultWasm.load({ threads: 1 });
         const i = Number(index.value);
-        const snapshot = await readEvmSnapshot(provider, reader, address.value, BigInt(deployment.value), [i, i]);
+        const snapshot = await readEvmSnapshot(provider, reader, address.value, BigInt(deployment.value), [i, i],
+          network.value === "sepolia" ? { scope: scope.value, verifier: verifier.value, spendVkDigest: spendKey.value } : undefined);
         result.textContent = snapshot.state === "verified"
           ? `Leaf ${i} is included. The root rebuilt from the logs matches the vault. Ownership and spent status are separate checks.`
           : snapshot.state === "pending"
             ? `Leaf ${i} is pending. Anyone can publish the root by calling commitRoot() on the vault.`
             : `Leaf ${i} has not been inserted at this block.`;
         details.textContent = [
+          ...(snapshot.sepoliaPins ? [
+            "Sepolia deployment settings match the supplied record",
+            `Verifier ${snapshot.sepoliaPins.verifier}`,
+            `Spend key digest ${snapshot.sepoliaPins.spendVkDigest}`,
+          ] : ["Inspection only · deployment settings unchecked"]),
           `Chain ${BigInt(snapshot.chainId)} · block ${BigInt(snapshot.block)}`,
           `Published ${snapshot.count} of ${snapshot.total} leaves`,
           `Root ${snapshot.current}`,
@@ -812,11 +832,13 @@ class ProtocolLab {
         result.textContent = err instanceof Error ? err.message : "Could not read the vault.";
       } finally {
         reader?.dispose();
+        for (const input of inputs) input.disabled = false;
         check.disabled = false;
       }
     });
     const recovery = card("ETHEREUM · READ ONLY", "Check a vault snapshot",
       "Use the network selected in your Ethereum wallet. Your provider sees the vault and block range. The leaf index stays in this browser.",
+      field("Network check", network), pins,
       h("div", { class: "lab-form" }, field("Vault address", address), field("First block", deployment), field("Leaf index", index)),
       h("div", { class: "lab-actions" }, check), result, details);
     return h("div", { class: "lab-grid one" }, benchCard, recovery);

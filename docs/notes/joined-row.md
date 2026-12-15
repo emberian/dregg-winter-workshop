@@ -1,16 +1,18 @@
 # One payment fixture through the EVM row opening
 
-The depth-16, two-input, three-output Rust JoinSplit now produces a proof whose actual tree, transcript suffix, folded columns and projection pass one joined Forge instrument. It costs **11,159,032 execution gas** on seed 25. This is a partial verifier. It cannot authorize a payment.
+The depth-16, two-input, three-output Rust JoinSplit now produces a proof whose actual tree, transcript suffix, folded columns and projection pass one joined Forge instrument. It costs **9,825,412 execution gas** on seed 25. This is a partial verifier. It cannot authorize a payment.
 
 | Same execution, in order | Gas |
 | --- | ---: |
-| Replay five row challenges, derive 32 weights, check grind and 56 positions | 1,003,059 |
-| Check the native addressed tree including call overhead | 429,544 |
-| Pack authenticated columns and call the Lean subset fold | 2,037,265 |
-| Convert wire results and check the full GF320 quotient and interpolation weights | 7,689,164 |
-| Total between gas counters | 11,159,032 |
+| Replay five row challenges, derive 32 weights, check grind and 56 positions | 396,546 |
+| Check the native addressed tree including call overhead | 424,309 |
+| Pack authenticated columns and call the Lean subset fold | 2,037,172 |
+| Convert wire results and check the full GF320 quotient and interpolation weights | 6,967,385 |
+| Total between gas counters | 9,825,412 |
 
 This includes no fixture file reads, comparison to Rust reference outputs, transaction intrinsic costs, earlier circuit checks or vault writes. The 131.74M Quarter replay uses a different opening and different pins. Comparing these numbers as a speedup on the same operation would overstate the result.
+
+The preceding seed-25 implementation used 11,159,032 gas. The updated transcript replaces a separate multiplier call and sorted insertion. The quotient streams eight-coefficient groups with a 60-element scratch buffer. The 16,448-byte relayer hint now interleaves the first four tower limbs per quotient coefficient and uses separate RowPacked challenge labels. Regenerate hints when reproducing the run. The underlying native proof is unchanged.
 
 ## What the verifier knows
 
@@ -18,7 +20,7 @@ Rust verifies the full statement, then exports the reconstructed columns. The EV
 
 The fixture inputs total 81,616 bytes, comprising 46,448 tree bytes, 18,240 projection bytes, 480 transcript bytes and 16,448 hint bytes. They overlap the native proof. Do not add the entire fixture to the native proof. Expanding the omitted five words in each of 56 leaves costs 2,240 bytes. The hint adds another 16,448. With the 87,008-byte proof that makes 105,696 bytes before any framing changes, assuming indices are reconstructed. This is a size calculation, not a submitted transaction.
 
-The [tree](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) and [fold](../../dreggference/lean/Dreggference/Evm/RowFold.lean) are Lean-emitted runtimes. Their compiler theorems relate DSL execution to Jaune bytecode execution. Field correctness still relies on differential tests. The [transcript replay](../../dreggference/scripts/RowTranscript.sol.in) uses the existing Lean field multiplier. It and the [quotient](../../dreggference/scripts/row_quotient.py) are test instruments. To close the verifier, derive the frame and root from the statement and proof, verify hidden circuit and claim reductions, and enforce the sumcheck scalar recurrence and final dot product against the folded functional. Then connect the result to vault state and price an actual transaction.
+The [tree](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) and [fold](../../dreggference/lean/Dreggference/Evm/RowFold.lean) are Lean-emitted runtimes. Their compiler theorems relate DSL execution to Jaune bytecode execution. Field correctness still relies on differential tests. The [transcript replay](../../dreggference/scripts/RowTranscript.sol.in) uses inline carryless arithmetic and reuses the projection buffer for a query bitmap. It and the [quotient](../../dreggference/scripts/row_quotient.py) are test instruments. To close the verifier, derive the frame and root from the statement and proof, verify hidden circuit and claim reductions, and enforce the sumcheck scalar recurrence and final dot product against the folded functional. Then connect the result to vault state and price an actual transaction.
 
 ## What transfers
 
@@ -35,7 +37,7 @@ From the repository root with the local Rust, Lean and Forge toolchains, run
 
 ```sh
 (cd dreggference/lean && lake build Dreggference.Evm.EmitMain &&
-  for name in RowTree RowFold Zku1SemVmVerifier; do
+  for name in RowTree RowFold; do
     lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
   done)
 ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture

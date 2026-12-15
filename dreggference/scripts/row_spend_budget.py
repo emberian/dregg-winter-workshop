@@ -3,10 +3,27 @@ from row_quotient import make_hint
 from settlement_budget import FIXTURES, costs
 
 # Execution from the seed-25 joined instrument and the separate settlement test.
-OPENING = 11_159_032
+OPENING = 9_825_412
 VAULT_PROXY = 167_749
 CAP = 1 << 24
 REFERENCE = 4_456_311
+
+
+def targets(data, opening, vault):
+    """Maximum full verifier work allowed, including the measured opening.
+
+    A negative remainder is the minimum execution saving before adding the
+    omitted checks. These are necessary conditions, excluding call reserves.
+    """
+    intrinsic, floor, _ = costs(data)
+    for name, cap in [('Osaka', CAP), ('SEAL transfer', REFERENCE), ('3M target', 3_000_000)]:
+        if floor > cap:
+            # Each nonzero byte can save at most 40 gas at the floor.
+            print(f'{name}: calldata alone exceeds target by {floor-cap:,} gas, '
+                  f'reduce by the equivalent of at least {(floor-cap+39)//40:,} nonzero bytes at this encoding')
+            continue
+        limit = cap - intrinsic - vault
+        print(f'{name}: verifier budget {limit:,}, balance after opening {limit-opening:+,}')
 
 
 def estimate():
@@ -39,6 +56,13 @@ def estimate():
     print(f'intrinsic {intrinsic:,}, floor {floor:,}, subtotal {subtotal:,}')
     print(f'headroom to cap {CAP-subtotal:,}, verifier allowance at reference {REFERENCE-intrinsic-VAULT_PROXY:,}')
     print(f'reference minus floor {REFERENCE-floor:,}')
+    targets(data, OPENING, VAULT_PROXY)
+    # Compare the same three standalone calls in both systems. No withdrawal.
+    our_setup = 61_713 + 88_817
+    ref_setup = 120_484 + 1_028_479
+    print(f'funded deposit + standalone publication + send: reference {ref_setup+REFERENCE:,}, '
+          f'local subtotal before missing checks {our_setup+subtotal:,}')
+    print(f'break-even spend for that bundle {ref_setup+REFERENCE-our_setup:,}')
 
 
 if __name__ == '__main__':

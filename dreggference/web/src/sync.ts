@@ -270,12 +270,11 @@ export async function readSyncPages(load: (cursor: number) => Promise<JsonObject
 
 async function collectPages(
   load: (cursor: number) => Promise<JsonObject>,
-  consumeMemos?: (page: SyncInfo) => Promise<void>,
+  consume?: (page: SyncInfo, cursor: number) => Promise<void>,
+  replay?: { into: SyncInfo; before: number },
 ): Promise<SyncInfo> {
   let cursor = 0;
-  let raw = await load(cursor);
-  const all = readSync(raw);
-  await consumeMemos?.(all);
+  let all = replay?.into;
   const id = (x?: Uint8Array) => x && bytesToHex(x);
   const changed = () => new Error("The note trees changed during sync. Refresh to read the new snapshot.");
   function checkTree(base: TreeSync, page: TreeSync): void {
@@ -286,23 +285,37 @@ async function collectPages(
     base.envelopes.push(...page.envelopes);
     base.placements.push(...page.placements);
     base.associationWitnesses.push(...page.associationWitnesses);
-    for (const [index, path] of page.paths) base.paths.set(index, path);
+    for (const [index, path] of page.paths) {
+      if (!replay || !base.paths.has(index)) base.paths.set(index, path);
+    }
   }
-  while (objectBoolean(raw, "has_more")) {
+  for (;;) {
+    const raw = await load(cursor);
+    const page = readSync(raw);
+    if ((safeCount(raw, "page_after") ?? 0) !== cursor) throw changed();
+    if (all) {
+      if (id(page.poolScope) !== id(all.poolScope) || page.poolDepth !== all.poolDepth ||
+          page.poiDepth !== all.poiDepth || page.spineTip !== all.spineTip ||
+          Boolean(page.spine) !== Boolean(all.spine)) throw changed();
+      checkTree(all, page);
+      if (all.spine && page.spine) checkTree(all.spine, page.spine);
+    }
+    await consume?.(page, cursor);
+    if (!all) all = page;
+    else {
+      merge(all, page);
+      if (all.spine && page.spine) merge(all.spine, page.spine);
+      for (const nf of page.spentNullifiers) all.spentNullifiers.add(nf);
+    }
+    if (!objectBoolean(raw, "has_more")) {
+      if (replay) throw changed();
+      break;
+    }
     const next = safeCount(raw, "next_cursor");
     if (next === undefined || next <= cursor) throw new Error("Invalid sync page cursor.");
+    if (replay && next === replay.before) break;
+    if (replay && next > replay.before) throw changed();
     cursor = next;
-    raw = await load(cursor);
-    const page = readSync(raw);
-    if (safeCount(raw, "page_after") !== cursor || id(page.poolScope) !== id(all.poolScope) ||
-        page.poolDepth !== all.poolDepth || page.poiDepth !== all.poiDepth || page.spineTip !== all.spineTip ||
-        Boolean(page.spine) !== Boolean(all.spine)) throw changed();
-    checkTree(all, page);
-    if (all.spine && page.spine) checkTree(all.spine, page.spine);
-    await consumeMemos?.(page);
-    merge(all, page);
-    if (all.spine && page.spine) merge(all.spine, page.spine);
-    for (const nf of page.spentNullifiers) all.spentNullifiers.add(nf);
   }
   return all;
 }
@@ -328,37 +341,67 @@ export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTr
   return found.map(note => ({ ...note, tree }));
 }
 
-/** Scan ciphertexts one page at a time. Legacy memos and leaf paths have
- * independent page cursors, so prune witnesses only after the last page. */
+/** Retain one page plus owned witnesses. Pairs include both paths, but
+ * legacy memos and spent nullifiers paginate independently of leaf indices. */
 export async function scanSyncPages(
   vault: VaultWasm, load: (cursor: number) => Promise<JsonObject>,
   defaults: Pick<NetworkInfo, "poolScope" | "poolDepth">,
 ) {
   const found: Awaited<ReturnType<typeof scanTree>> = [];
+  const discovered: Record<LeafTree, Map<string, number>> = {
+    pool5_l1: new Map(), layerless_spine: new Map(),
+  };
+  const ownedNullifiers = new Set<string>();
   let envelopeCount = 0;
-  const sync = await collectPages(load, async page => {
+  let sawSpent = false;
+  let replayBefore = 0;
+
+  function prune(page: SyncInfo, cursor: number, replay: boolean) {
+    function retain(tree: LeafTree, data: TreeSync) {
+      // On replay only recover witnesses for notes discovered *after* this
+      // page. Never replace the paths already checked with a paired memo.
+      const keep = (key: string) => {
+        const first = discovered[tree].get(key);
+        return first !== undefined && (!replay || first > cursor);
+      };
+      for (const key of data.paths.keys()) if (!keep(key)) data.paths.delete(key);
+      data.associationWitnesses = data.associationWitnesses.filter(record => {
+        const index = objectString(record, "deposit_leaf_idx", "deposit_leaf_index", "leaf_index", "leaf_idx");
+        return index !== undefined && /^\d+$/.test(index) && keep(String(BigInt(index)));
+      });
+      data.envelopes = [];
+      data.placements = [];
+    }
+    retain("pool5_l1", page);
+    if (page.spine) retain("layerless_spine", page.spine);
+    for (const nf of page.spentNullifiers) if (!ownedNullifiers.has(nf)) page.spentNullifiers.delete(nf);
+  }
+
+  const sync = await collectPages(load, async (page, cursor) => {
     const scope = page.poolScope ?? defaults.poolScope;
     if (!scope) throw new Error("The daemon must provide pool_scope.");
     const depth = page.poolDepth ?? defaults.poolDepth;
     const consume = async (tree: LeafTree, data: TreeSync) => {
+      // Use public feed shape only. Even an empty wallet requests the same
+      // prefix and never asks the daemon for a particular owned leaf.
+      if (data.envelopes.length || (sawSpent && data.placements.length)) replayBefore = cursor;
       envelopeCount += data.envelopes.length + 2 * data.placements.length;
-      found.push(...await scanTree(vault, scope, tree, depth, data));
-      data.envelopes = [];
-      data.placements = [];
+      for (const note of await scanTree(vault, scope, tree, depth, data)) {
+        const key = String(note.leafIndex);
+        if (!discovered[tree].has(key)) discovered[tree].set(key, cursor);
+        ownedNullifiers.add(bytesToHex(note.nullifier));
+        found.push(note);
+      }
     };
     await consume("pool5_l1", page);
     if (page.spine) await consume("layerless_spine", page.spine);
+    sawSpent ||= page.spentNullifiers.size > 0;
+    prune(page, cursor, false);
   });
-  function retain(tree: LeafTree, data: TreeSync) {
-    const owned = new Set(found.filter(n => n.tree === tree).map(n => String(n.leafIndex)));
-    for (const key of data.paths.keys()) if (!owned.has(key)) data.paths.delete(key);
-    data.associationWitnesses = data.associationWitnesses.filter(record => {
-      const index = objectString(record, "deposit_leaf_idx", "deposit_leaf_index", "leaf_index", "leaf_idx");
-      return index !== undefined && /^\d+$/.test(index) && owned.has(String(BigInt(index)));
-    });
+  if (replayBefore) {
+    await collectPages(load, async (page, cursor) => prune(page, cursor, true),
+      { into: sync, before: replayBefore });
   }
-  retain("pool5_l1", sync);
-  if (sync.spine) retain("layerless_spine", sync.spine);
   return { sync, found, envelopeCount };
 }
 

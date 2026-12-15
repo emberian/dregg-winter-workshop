@@ -78,7 +78,65 @@ try {
     association_witnesses: [{ deposit_leaf_idx: "2" }, { deposit_leaf_idx: "3" }],
   } };
   const defaults = { poolScope: scope, poolDepth: 2 };
-  const compact = await scanSyncPages(vault, i => i === 0 ? first : end, defaults);
+  function trace(firstPage, lastPage, repeat = firstPage) {
+    const requests = [];
+    return {
+      requests,
+      load(cursor) {
+        requests.push(cursor);
+        if (requests.length > 3) throw new Error("Extra page read");
+        return cursor !== 0 ? lastPage : requests.length === 1 ? firstPage : repeat;
+      },
+    };
+  }
+  const owned = trace(first, end);
+  const compact = await scanSyncPages(vault, owned.load, defaults);
+  assert.deepEqual(owned.requests, [0, 2, 0]);
+  const emptyTrace = trace(first, end);
+  let pairsScanned = 0;
+  let envelopesScanned = 0;
+  const unrelated = await scanSyncPages({
+    async scan(_, memos) { envelopesScanned += memos.length; return []; },
+    async scanJoinSplitMemos() { ++pairsScanned; return []; },
+  }, emptyTrace.load, defaults);
+  assert.deepEqual(emptyTrace.requests, owned.requests);
+  assert.equal(pairsScanned, 3);
+  assert.equal(envelopesScanned, 1);
+  assert.equal(unrelated.sync.paths.size + unrelated.sync.spine.paths.size, 0);
+  assert.equal(unrelated.sync.spine.associationWitnesses.length, 0);
+
+  // A non-discovery tail (e.g. further spent records) needn't be replayed.
+  const pages = new Map([
+    [0, first], [2, { ...end, has_more: true, next_cursor: 4 }],
+    [4, { ...tree, page_after: 4, pool_depth: 2, pool_scope: page.pool_scope,
+      spine_tree: tree, spent_nullifiers: [bytesToHex(found[1].nullifier)] }],
+  ]);
+  const cursors = [];
+  const tail = await scanSyncPages(vault, cursor => {
+    cursors.push(cursor);
+    return pages.get(cursor);
+  }, defaults);
+  assert.deepEqual(cursors, [0, 2, 4, 0]);
+  assert.deepEqual([...tail.sync.spentNullifiers], [bytesToHex(found[1].nullifier)]);
+  assert.deepEqual(tail.sync.spine.paths.get("2"), compact.sync.spine.paths.get("2"));
+
+  // Paired outputs travel with their paths. Only an earlier spent list
+  // requires a second pass when there are no late legacy memos.
+  const pairEnd = { ...end, spine_tree: tree };
+  const aligned = trace(page, pairEnd);
+  await scanSyncPages(vault, aligned.load, defaults);
+  assert.deepEqual(aligned.requests, [0, 2]);
+  const spent = bytesToHex(found[2].nullifier);
+  const earlier = trace({ ...page, spent_nullifiers: [spent, bytesToHex(word(7))] }, pairEnd);
+  const filtered = await scanSyncPages(vault, earlier.load, defaults);
+  assert.deepEqual(earlier.requests, [0, 2, 0]);
+  assert.deepEqual([...filtered.sync.spentNullifiers], [spent]);
+
+  for (const update of [{ pool_root: bytesToHex(word(9)) }, { has_more: false }, { next_cursor: 3 }]) {
+    const changed = trace(first, end, { ...first, ...update });
+    await assert.rejects(() => scanSyncPages(vault, changed.load, defaults), /changed during sync/);
+  }
+
   assert.equal(compact.envelopeCount, 7);
   const ids = notes => notes.map(n => n.tree + ":" + bytesToHex(n.nullifier)).sort();
   assert.deepEqual(ids(compact.found), ids([...found, ...mixed]));
