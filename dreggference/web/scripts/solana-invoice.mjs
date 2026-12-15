@@ -14,7 +14,7 @@ export async function invoiceSession(open, scope, schedule) {
   try {
     process.stdout.write("ready\n");
     const [owner,amount,source,recipient,pin,destination,root,leaves,capsules,...exit]= (await read()).split(" ");
-    const {page}=await open(Number(owner));
+    const {page}=await open(owner.length===64?owner:Number(owner));
     await page.exposeFunction("rowSpent",async nf=>{
       process.stdout.write("?"+nf+"\n");
       const answer=await read();
@@ -26,7 +26,10 @@ export async function invoiceSession(open, scope, schedule) {
       const {bytesToHex,hexToBytes,readU64le}=await import("/src/encoding.ts");
       const {vault}=window.fixture;
       const chain={scope:hexToBytes(scope,32),schedule};
-      if(!source) return bytesToHex(await issueRecoverableInvoice(vault,chain,BigInt(amount)));
+      if(!source || source==="descriptor"){
+        const invoice=await issueRecoverableInvoice(vault,chain,BigInt(amount));
+        return bytesToHex(invoice)+(source==="descriptor"?bytesToHex((await vault.descriptor()).raw):"");
+      }
       if(source!=="-") throw new Error("Expected a cold wallet");
       const [verifier,sponsor,writer,capital,upload,net]=exit;
       const payment=exit.length?

@@ -1031,3 +1031,12 @@ fn funded_browser_invoice_route() {
 fn funded_browser_paid_invoice_route() {
     row_invoice::exercise(true);
 }
+
+#[path = "support/row_reverse_order.rs"]
+mod row_reverse_order;
+
+#[test]
+#[ignore = "interactive local bank for scripts/reverse_order.py"]
+fn reverse_order() {
+    row_reverse_order::exercise();
+}
