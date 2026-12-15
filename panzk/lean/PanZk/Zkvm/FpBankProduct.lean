@@ -1,4 +1,4 @@
-import PanZk.Zkvm.FpBank
+import PanZk.Zkvm.FpRaggedCore
 
 /-!
 Single-entry WordAnd and ClaimBatch mask bank differential fixture.
@@ -17,19 +17,6 @@ open PanZk.Zkvm.SemVmQueryPhase
 
 set_option autoImplicit false
 
-/-- Return the weighted public residual followed by coefficient deltas for
-A, B, product, α and cross. Neither the private masks nor their clear
-factors are supplied. The caller must authenticate the send and draw views. -/
-def productContribution (a b product cross opened e opensWeight tiesWeight : Nat) :
-    SP (List Nat) := do
-  let ca ← SP.extMul opensWeight e
-  let cb ← SP.extMul tiesWeight opened
-  let cp ← SP.extMul tiesWeight e
-  let opens ← SP.extAdd (← SP.extMul e a) opened
-  let ties ← SP.extAdd (← SP.extMul opened b) (← SP.extAdd (← SP.extMul e product) cross)
-  let residual ← SP.extAdd (← SP.extMul opensWeight opens) (← SP.extMul tiesWeight ties)
-  return [residual, ca, cb, cp, opensWeight, tiesWeight]
-
 /-- The first run of each non-oblivious SemVM proof uses `WordAndCo::bound`.
 The run index and segment number consume two words before the first send. -/
 def entryProduct (runPtr sealPtr lambdaPtr : Nat) : SP (List Nat) := do
@@ -45,27 +32,6 @@ def entryProduct (runPtr sealPtr lambdaPtr : Nat) : SP (List Nat) := do
     (← readExt (← addC runPtr (2 + 5 * 57)))
     (← readExt (← addC runPtr (2 + 5 * 58)))
     e l2 (← SP.extMul l2 l)
-
-/-- Reverse one padded quadratic round. The λ-weighted scale at the
-round output becomes the coefficient of m0. This works even at r=0,1. -/
-def batchPadCoefficients (scale rho : Nat) : SP (Nat × Nat × Nat) := do
-  let prev ← SP.extMul scale rho
-  let c2 ← SP.extAdd prev (← SP.extMul prev rho)
-  return (scale, c2, prev)
-
-/-- The outer check interpolates at 0,1,2,3 in characteristic two.
-All Lagrange denominators are 2·3. The message omits p(1), which is
-claim + p(0). Thus the first weight is L₀+L₁ and carry uses L₁. -/
-def cubicPadCoefficients (scale rho : Nat) : SP (List Nat × Nat) := do
-  let shifted2 ← SP.extLin (Dsig.BinField.BinExt320.ofWords 2 0 0 0 0) [(rho, 0)]
-  let shifted3 ← SP.extLin 1 [(shifted2, 0)]
-  let x ← SP.extScale scK2 scale
-  let c0 ← SP.extMul x (← SP.extMul shifted2 shifted3)
-  let carry ← SP.extMul c0 rho
-  let v ← SP.extMul x (← SP.extMul rho (← SP.extLin 1 [(rho, 0)]))
-  let c2 ← SP.extMul v shifted3
-  let c3 ← SP.extMul v shifted2
-  return ([c0, c2, c3], carry)
 
 /-- Independent fixture rows expose each public message and the native
 slot coefficient at that position. The same quadratic walk handles both
@@ -133,23 +99,6 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
     let msg ← SP.extFromWords (← arenaWordsAt one (2 + 5*i) 5)
     total ← SP.extAdd total (← SP.extMul msg k)
   SP.trapIf (← neqWords (← (slots ++ [total]).flatMapM SP.extToWords) (extra.drop 20))
-
-/-- The final ClaimBatch check follows all earlier sparse zero checks.
-Count is a fixture input, in [4,65536). -/
-def batchPower (l count : Nat) : SP Nat := do
-  let z ← SP.const 0#64
-  let one ← SP.const 1#64
-  SP.trapIf (← SP.or (← SP.ltu count (← SP.const 4#64)) (← SP.neZero (← SP.shr count 16)))
-  let mut scale ← SP.extConst 1
-  let mut power := l
-  for i in List.range 16 do
-    let bit ← SP.shr count i.toUInt8
-    let limbs ← SP.extToWords power
-    let factor ← (List.range 5).mapM fun j =>
-      SP.mux bit (limbs.getD j z) (if j = 0 then one else z)
-    scale ← SP.extMul scale (← SP.extFromWords factor)
-    power ← SP.extMul power power
-  return scale
 
 /-- Differential test book. Arena words 0..296 are the native absorbed
 run, 298..307 are the seal and folding challenges, then six expected values

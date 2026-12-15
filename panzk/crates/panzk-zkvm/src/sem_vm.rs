@@ -5776,6 +5776,8 @@ impl SemVmProgram {
         #[cfg(test)]
         let bank_start = std::env::var_os("DWW_FP_BANK").filter(|x| x == "1").map(|_| t.clone());
         step_co!(0, &entry_co, &proof.entry, "entry");
+        #[cfg(test)]
+        let ragged_start = bank_start.as_ref().map(|_| t.clone());
         step_co!(1, &regions_co, &proof.regions, "regions");
         for (fc, fp) in field_cos.iter().zip(&proof.fields) {
             step_co!(2, fc, fp, "field");
@@ -5815,6 +5817,8 @@ impl SemVmProgram {
         debug_assert_eq!(mask_base, cop_slots);
 
         // Record `ClaimBatchProof` rounds synchronously with `verify_claim_batch_hidden`!
+        #[cfg(test)]
+        let ragged_check = ragged_start.map(|start| (start, t.clone()));
         let a_cb_start = cur_a(&t);
         let (_, sq_before_cb, _) = dsig_field::duplex::duplex_tap_cursor();
         #[cfg(test)]
@@ -5852,6 +5856,13 @@ impl SemVmProgram {
         if let Some(start) = bank_start {
             crate::fp_bank::check_child(start, &plan.entry.sys, layout, &proof.entry, &all_sparse,
                 &opening.batch, &rho, _batch_initial, batch_weight, &reserved, mask_base,
+                word_claim.as_ref().expect("batch has an unshared final pad"), aligned_duplex_state);
+        }
+
+        #[cfg(test)]
+        if let Some((start, pre_batch)) = ragged_check {
+            crate::fp_ragged::check_child(start, pre_batch, &regions_co, layout, &proof.regions,
+                &all_sparse, &all_claims, &rho, &reserved,
                 word_claim.as_ref().expect("batch has an unshared final pad"), aligned_duplex_state);
         }
 

@@ -37,6 +37,8 @@ pub mod floor_checker;
 pub mod floor_hol;
 #[cfg(test)]
 mod fp_bank;
+#[cfg(test)]
+mod fp_ragged;
 pub mod gigacircuit_ram;
 #[cfg(feature = "full")]
 pub mod lair;
