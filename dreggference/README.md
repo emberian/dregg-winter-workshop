@@ -1,12 +1,18 @@
 # dreggference
 
-Post-quantum confidential Ternary Bonsai 2.5 (`PTQ1_0`) AI inference on Solana with **zero trusted setup, zero TEEs, and zero custodian committees**.
+Dreggference supports encrypted projection queries and independently verified Ternary Bonsai token generation. Start with the [participant guide](../docs/notes/dreggference-journeys.md) for wallet, buyer, operator and recovery flows. See [Authmesh](../docs/notes/authmesh-journeys.md) for named recipients and delegated access.
 
-The deployment topology uses what runs affordably today:
+| What you buy | What the worker sees | When payment can move |
+| --- | --- | --- |
+| [Encrypted matrix query](../docs/notes/inference-protocol-paths.md) | Masked activations and public weights | The direct client checks the signed answer, sketch and decryption. Packed mode may advance credit at connection. |
+| [Verified token](../docs/notes/paid-inference-cli.md) | The prompt and generation history | Lair accepts whole-pass replay before authorizing each cumulative Pool5 tick. The native command currently runs both roles locally. |
+| [Local multi-provider exercise](../docs/notes/funded-inference.md) | Authorized prompt and continuation | Separate processes earn ticks on two leases funded by auction change. The ledger and identities are fixtures. |
+
+### Encrypted projection architecture
 
 - **1 edge-sovereign client** runs all $O(d)$ nonlinearities locally in plaintext (`RMSNorm`, causal depthwise `conv1d + SiLU`, reciprocal-free `ChunkBufClear(W=32)` Gated DeltaNet with Decayed Error Feedback, partial NeoX RoPE + GQA KV cache, SwiGLU MLP activations, and optional `blk.64` MTP fusion/drafting) and masks every `PTQ1_0` linear projection under ephemeral 58-bit `StreamReinsPIRe` keys.
-- **1 untrusted commodity GPU worker** (plus optional warm standbys under `GrieflessStreamWorkerPool` failover) holds only public `PTQ1_0` weights and no secret keys, KV cache, or SSM state. It evaluates the linear projections over masked activations and returns compact `b*`-only responses plus signed receipts.
-- **Pre-decrypt verification & on-chain slashing:** Every response is checked strictly before decrypting or paying (`DirectStreamSketch`, `sk_reads == 0` on tamper, retired on first failure). Signed worker receipts bind `(channel, seq, query_root, ksk_root, y_root, b_star_root)` so any forged projection is convicted on-chain in Solana's `Dispute58` fraud court and slashed `50/50` from the operator's Token-2022 `$DREGG` bond without revealing plaintext prompts.
+- **1 untrusted commodity GPU worker** (plus optional warm standbys under `GrieflessStreamWorkerPool` failover) holds public `PTQ1_0` weights and uses a signing identity. The client retains its decryption keys, KV cache and SSM state. It evaluates the linear projections over masked activations and returns compact `b*`-only responses plus signed receipts.
+- **Verification and recourse.** The client verifies the sketch before decrypting a compact response and retires a failed sketch. Signed receipts bind the query and answer commitments. A rejected answer needs independent diagnosis. A bonded Dispute58 case also requires a matching deployment, challenge window, matrix opening and client authorization. The packed evidence export alone does not supply the court's Ed25519 authorization. See the [evidence path](../docs/notes/inference-protocol-paths.md).
 - **Post-quantum payment:** the client pays per tick with `108 B` `PayWord` preimages (`DTIK0001`, single-block `Keccak-256`, no per-tick signatures), and the worker settles them on chain against a `DRGTAB01` escrow with no Ed25519 voucher: the program re-walks the hash chain with the native `sol_keccak256` syscall.
 
 ## Architecture
