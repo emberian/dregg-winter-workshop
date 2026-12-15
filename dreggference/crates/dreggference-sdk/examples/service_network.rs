@@ -364,7 +364,7 @@ fn market() -> Result<()> {
         Ok("Everyday80") | Err(env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
         _ => return Err("unknown tier".into()),
     };
-    let (host, [_seller, delivery]) = escrow::auction()?;
+    let (host, deliveries) = escrow::auction()?;
     let scope = host.pool_scope();
     let mut evidence = Evidence {
         archive: Archive::default(),
@@ -397,7 +397,7 @@ fn market() -> Result<()> {
         assert_eq!(a.plan_digest(), plan.request.model_plan);
         let terms = [*a.terms(), *b.terms()];
         plan.check_terms(&terms)?;
-        let pool = escrow::fund(host, delivery, terms, tier)?;
+        let pool = escrow::fund(host, deliveries, terms, tier)?;
         assert_eq!(pool.pool().pool_scope(), scope);
         let mut lair = observer::observer(400);
         let mut registry = MembraneRegistry::new();

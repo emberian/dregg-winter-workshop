@@ -99,6 +99,7 @@ pub struct Escrow {
     openings: [Opening; 2],
     buyer: WalletPublicDescriptor,
     workers: [WalletPublicDescriptor; 2],
+    seller_delivery: AuctionDelivery,
     change_memo: usize,
     tier: SolanaSecurityTier,
 }
@@ -139,7 +140,7 @@ fn unspent(pool: &ChainShieldedPool, n: &DiscoveredPool5Note) -> bool {
 /// rate and maximum. All three commitments appear in the same spend.
 pub fn fund(
     mut host: ChainShieldedPool,
-    delivery: AuctionDelivery,
+    [seller_delivery, delivery]: [AuctionDelivery; 2],
     terms: [Terms; 2],
     tier: SolanaSecurityTier,
 ) -> Result<Escrow, String> {
@@ -258,6 +259,7 @@ pub fn fund(
         openings,
         buyer,
         workers,
+        seller_delivery,
         change_memo,
         tier,
     })
@@ -423,7 +425,7 @@ impl Escrow {
         pool: &mut ChainShieldedPool,
         i: usize,
         claim: &Claim,
-    ) -> Result<u64, String> {
+    ) -> Result<Option<AuctionDelivery>, String> {
         let o = self.openings[i];
         let (slot, expected) = if claim.ticks == 0 {
             (EXPIRY, WatchAction::Refund { amount: o.amount() })
@@ -493,44 +495,21 @@ impl Escrow {
             "wrong append count",
         )?;
         if claim.ticks == 0 {
-            return Ok(0);
+            return Ok(None);
         }
-
-        let wallet = WasmPool5Vault::open(WORKERS[i], None)?;
-        let received = if count == 2 {
-            let receipt = AuctionDelivery {
-                first_leaf,
-                first_memo,
-                memo_hash: claim.memo_hash,
-            };
-            if i == 1 {
-                let buyer = WasmPool5Vault::open(BUYER, None)?;
-                require(
-                    fixture::scan_pair(pool, receipt, &buyer)?.is_empty(),
-                    "expected unreadable buyer memo",
-                )?;
-            }
-            fixture::scan_pair(pool, receipt, &wallet)?
-        } else {
-            wallet.scan_pool5_discovery_memos(&o.scope, &[&pool.published_memos()[first_memo]])
+        let receipt = AuctionDelivery {
+            first_leaf,
+            first_memo,
+            memo_hash: claim.memo_hash,
         };
-        let [n] = received.as_slice() else {
-            return Err("missing encrypted worker proceeds".into());
-        };
-        // A single-output memo can carry a stale predicted position when
-        // another worker collects first. Bind to the actual ledger position.
-        let cm = n.note.commitment();
-        let nf = wallet.compute_nullifier(&cm, first_leaf.into(), &o.scope);
-        require(
-            n.note.asset_id == QUOTE
-                && n.note.amount == claim.due
-                && n.note.owner_root == o.terms.payee_owner_root
-                && cm == claim.statement.payee_proceeds_cm
-                && pool.leaf_commitment(first_leaf.into()) == Some(cm)
-                && !pool.is_nullifier_spent(&nf),
-            "worker proceeds not spendable",
-        )?;
-        Ok(n.note.amount)
+        if i == 1 && count == 2 {
+            let buyer = WasmPool5Vault::open(BUYER, None)?;
+            require(
+                fixture::scan_pair(pool, receipt, &buyer)?.is_empty(),
+                "expected unreadable buyer memo",
+            )?;
+        }
+        Ok(Some(receipt))
     }
 
     fn recovered(&self, pool: &ChainShieldedPool, claims: [&Claim; 2]) -> Result<u64, String> {
@@ -573,22 +552,38 @@ impl Escrow {
 
     // Both proofs come from the common funding root. Comparing alternate
     // schedules reuses proof bytes. Only one resulting pool is committed.
-    fn schedule(
-        &self,
-        order: [usize; 2],
-        claims: [&Claim; 2],
-    ) -> Result<(ChainShieldedPool, [u64; 2], u64), String> {
+    fn schedule(&self, order: [usize; 2], claims: [&Claim; 2]) -> Result<Schedule, String> {
         let mut pool = self.host.clone();
-        let mut paid = [0, 0];
+        let mut receipts = [None; 2];
         for i in order {
-            paid[i] = self.deliver(&mut pool, i, claims[i])?;
+            receipts[i] = self.deliver(&mut pool, i, claims[i])?;
+        }
+        // Scan against the final root, including the other claimant's appends.
+        let mut paid = [0, 0];
+        for (i, receipt) in receipts.iter().enumerate() {
+            if let Some(delivery) = receipt {
+                let wallet = WasmPool5Vault::open(WORKERS[i], None)?;
+                let n = reopen(&pool, &wallet, delivery, claims[i].envelopes.len())?;
+                require(
+                    n.note.amount == claims[i].due
+                        && n.note.owner_root == self.openings[i].terms.payee_owner_root
+                        && n.commitment == claims[i].statement.payee_proceeds_cm,
+                    "worker claim differs from delivered note",
+                )?;
+                paid[i] = n.note.amount;
+            }
         }
         let buyer = self.recovered(&pool, claims)?;
         require(
             paid[0] + paid[1] + buyer == 140 && pool.vault_balance(&QUOTE) == 250,
             "quote conservation",
         )?;
-        Ok((pool, paid, buyer))
+        Ok(Schedule {
+            pool,
+            paid,
+            buyer,
+            receipts,
+        })
     }
 
     /// Each frame must be the actual latest accepted cumulative payment on
@@ -625,14 +620,32 @@ impl Escrow {
             "worker claims conflict",
         )?;
         let collect = [&earned[0], &earned[1]];
-        let (mut next, paid, buyer) = self.schedule([0, 1], collect)?;
-        let (_, reverse_paid, reverse_buyer) = self.schedule([1, 0], collect)?;
+        let Schedule {
+            pool: mut next,
+            paid,
+            buyer,
+            receipts,
+        } = self.schedule([0, 1], collect)?;
+        let Schedule {
+            paid: reverse_paid,
+            buyer: reverse_buyer,
+            ..
+        } = self.schedule([1, 0], collect)?;
         require(
             (paid, buyer) == (reverse_paid, reverse_buyer),
             "claim order changed payouts",
         )?;
-        let (mut mixed, mixed_paid, mixed_buyer) = self.schedule([0, 1], [&earned[0], &idle[1]])?;
-        let (_, idle_paid, idle_buyer) = self.schedule([0, 1], [&idle[0], &idle[1]])?;
+        let Schedule {
+            pool: mut mixed,
+            paid: mixed_paid,
+            buyer: mixed_buyer,
+            ..
+        } = self.schedule([0, 1], [&earned[0], &idle[1]])?;
+        let Schedule {
+            paid: idle_paid,
+            buyer: idle_buyer,
+            ..
+        } = self.schedule([0, 1], [&idle[0], &idle[1]])?;
         require(
             mixed_paid == [paid[0], 0] && idle_paid == [0, 0] && idle_buyer == 140,
             "timeout balances disagree",
@@ -644,33 +657,39 @@ impl Escrow {
             "spent lease accepted again",
         )?;
 
-        // The fixture always publishes the seller's encrypted pair first.
         let seller_wallet = WasmPool5Vault::open([41; 32], None)?;
-        let seller_notes = fixture::scan_pair(
-            &next,
-            AuctionDelivery {
-                first_leaf: 0,
-                first_memo: 0,
-                memo_hash: pool5_joinsplit_memo_hash(&[
-                    &next.published_memos()[0],
-                    &next.published_memos()[1],
-                ]),
-            },
-            &seller_wallet,
+        let seller_notes = fixture::scan_pair(&next, self.seller_delivery, &seller_wallet)?;
+        let [goods, proceeds] = seller_notes.as_slice() else {
+            return Err("seller pair unavailable".into());
+        };
+        let seller = proceeds.note.amount;
+        require(
+            (goods.note.asset_id, goods.note.amount) == (fixture::GOODS, 0)
+                && unspent(&next, proceeds)
+                && seller == 110,
+            "seller credit changed",
         )?;
-        let seller = seller_notes
-            .iter()
-            .find(|n| unspent(&next, n))
-            .ok_or("seller proceeds unavailable")?
-            .note
-            .amount;
-        require(seller == 110, "seller credit changed")?;
         if earned[1].due < self.openings[1].amount() {
             eprintln!(
                 "Worker B bound an unreadable memo. Buyer recovered {} quote from B's ledger leaf.",
                 self.openings[1].amount() - earned[1].due
             );
         }
+        // Only exit from the selected history. B must obtain a new path after A exits.
+        for i in 0..2 {
+            withdraw_worker(
+                &mut next,
+                self.tier,
+                i,
+                receipts[i].as_ref().ok_or("missing paid delivery")?,
+                earned[i].envelopes.len(),
+                paid[i],
+            )?;
+        }
+        require(
+            self.recovered(&next, collect)? == buyer && unspent(&next, proceeds),
+            "worker exit changed another recipient's balance",
+        )?;
         self.host = next;
         eprintln!("Settlement: worker ticks [{}, {}], proof bytes [{}, {}], claim order independent. Replacement watcher reconciled lost replies from channel nullifiers.",
             earned[0].ticks,earned[1].ticks,earned[0].proof.proof_bytes.len(),earned[1].proof.proof_bytes.len());
@@ -683,4 +702,130 @@ impl Escrow {
             idle_buyer,
         })
     }
+}
+
+struct Schedule {
+    pool: ChainShieldedPool,
+    paid: [u64; 2],
+    buyer: u64,
+    receipts: [Option<AuctionDelivery>; 2],
+}
+
+// No voucher, channel secret or prior wallet state enters this scan.
+fn reopen(
+    pool: &ChainShieldedPool,
+    wallet: &WasmPool5Vault,
+    delivery: &AuctionDelivery,
+    count: usize,
+) -> Result<DiscoveredPool5Note, String> {
+    let mut notes = match count {
+        2 => fixture::scan_pair(pool, *delivery, wallet)?,
+        1 => {
+            let memo = pool
+                .published_memos()
+                .get(delivery.first_memo)
+                .ok_or("missing worker memo")?;
+            require(
+                pool5_joinsplit_memo_hash(&[memo]) == delivery.memo_hash,
+                "wrong single memo",
+            )?;
+            wallet.scan_pool5_discovery_memos(&pool.pool_scope(), &[memo])
+        }
+        _ => return Err("unexpected worker delivery size".into()),
+    };
+    require(notes.len() == 1, "expected one worker note")?;
+    let mut n = notes.pop().ok_or("missing worker proceeds")?;
+    // Single-output memos may predict a position before a competing append.
+    n.leaf_idx = delivery.first_leaf.into();
+    n.nullifier = wallet.compute_nullifier(&n.commitment, n.leaf_idx, &pool.pool_scope());
+    require(
+        n.note.owner_root == wallet.owner_root()
+            && n.note.commitment() == n.commitment
+            && unspent(pool, &n),
+        "worker proceeds missing or spent",
+    )?;
+    Ok(n)
+}
+
+fn withdraw_worker(
+    pool: &mut ChainShieldedPool,
+    tier: SolanaSecurityTier,
+    i: usize,
+    delivery: &AuctionDelivery,
+    count: usize,
+    amount: u64,
+) -> Result<(), String> {
+    let wallet = WasmPool5Vault::open(WORKERS[i], None)?;
+    let note = reopen(pool, &wallet, delivery, count)?;
+    require(
+        amount > 0 && note.note.amount == amount,
+        "unexpected worker amount",
+    )?;
+    let owner = wallet.owner_root();
+    let zero = || -> Result<_, String> {
+        Ok(DrgPool5Note::standard(
+            QUOTE,
+            0,
+            owner,
+            draw_os_bytes().map_err(err)?,
+        ))
+    };
+    let req = Pool5SpendRequest {
+        mode: Pool5DepthMode::ProductionD12,
+        tier,
+        pool_root: pool.current_root(),
+        pool_scope: pool.pool_scope(),
+        tx_asset_id: QUOTE,
+        inputs: [
+            Pool5VaultInput {
+                note: note.note,
+                is_dummy: false,
+                leaf_idx: note.leaf_idx,
+                path: pool
+                    .tree()
+                    .opening(delivery.first_leaf)
+                    .ok_or("missing worker opening")?
+                    .0,
+            },
+            Pool5VaultInput::dummy(12, owner, draw_os_bytes().map_err(err)?),
+        ],
+        outputs: [zero()?, zero()?, zero()?],
+        pub_out: amount,
+        reveal_pub_asset_when_zero: false,
+        // Local fixture program and pool, with distinct public payout destinations.
+        binding: pool5_spend_binding(&[1; 32], &[3; 32], &owner, &[91 + i as u8; 32], 0, &[0; 32]),
+    };
+    let proof = wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?;
+    proof.verify(tier)?;
+    let stmt = &proof.statement;
+    require(
+        stmt.pool_root == pool.current_root()
+            && stmt.pool_scope == pool.pool_scope()
+            && stmt.binding == req.binding
+            && stmt.nf0 == note.nullifier
+            && (stmt.pub_asset, stmt.pub_out) == (QUOTE, amount)
+            && stmt.cm_out == req.outputs.map(|n| n.commitment()),
+        "withdrawal statement mismatch",
+    )?;
+    let remaining = pool
+        .vault_balance(&QUOTE)
+        .checked_sub(amount)
+        .ok_or("worker overdraft")?;
+    pool.apply_spend_transition(stmt).map_err(err)?;
+    let root = pool.current_root();
+    require(
+        pool.is_nullifier_spent(&note.nullifier)
+            && pool.apply_spend_transition(stmt).is_err()
+            && pool.current_root() == root
+            && pool.vault_balance(&QUOTE) == remaining,
+        "worker withdrawal was not applied exactly once",
+    )?;
+    eprintln!(
+        "Worker {} withdrew {} quote, vault {}, replay refused, proof {} B",
+        i + 1,
+        amount,
+        remaining,
+        proof.proof_bytes.len()
+    );
+    Ok(())
 }
