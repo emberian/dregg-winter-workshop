@@ -6,9 +6,9 @@
 use crate::field::{Ext5 as F, SlabExt, eq_at_index_f, eq_eval_f, prefix_eq_dot_f};
 use crate::row_tree::suffix::tower_element;
 
-pub const SCRATCH: usize = 784 * 40;
+pub const SCRATCH: usize = 991 * 40;
 const CURSOR: usize = 5 * 40;
-const PLAN: &[u8] = include_bytes!("word/jsp2.bin");
+const PLAN: &[u8] = include_bytes!("word/jsp2_sbf.bin");
 
 fn draws<const N: usize>(frames: &[u8], start: usize, stride: usize) -> [F; N] {
     core::array::from_fn(|j| {
@@ -17,9 +17,11 @@ fn draws<const N: usize>(frames: &[u8], start: usize, stride: usize) -> [F; N] {
     })
 }
 
+use crate::row_stage::expand_eq as table;
+
 #[inline(never)]
-fn table(s: &mut [u8], offset: usize, r: &[F]) {
-    F::ONE.write_le(s, offset * 40);
+fn seeded_table(s: &mut [u8], offset: usize, r: &[F], seed: F) {
+    seed.write_le(s, offset * 40);
     for (k, x) in r.iter().enumerate() {
         let width = 1 << k;
         let pre = x.pre_mul();
@@ -78,7 +80,6 @@ fn setup(frames: &[u8], s: &mut [u8]) {
     let r = draws::<18>(frames, 12, 64);
     let rho = draws::<19>(frames, 31, 64);
     table(s, 8, &r[..6]);
-    table(s, 72, &rho[..6]);
     table(s, 136, &r[6..12]);
     // Three-bit factors of the bit position for the byte permuters.
     table(s, 424, &r[..3]);
@@ -87,30 +88,67 @@ fn setup(frames: &[u8], s: &mut [u8]) {
     table(s, 448, &rho[3..6]);
     // Row and word index partitions, from most to least significant.
     table(s, 200, &r[12..]);
-    table(s, 264, &rho[12..]);
-    table(s, 392, &r[6..9]);
-    table(s, 400, &rho[6..9]);
-    table(s, 408, &r[9..12]);
-    table(s, 416, &rho[9..12]);
+    // No addressed word exceeds 3904. Fold the unused high bit into
+    // the root of the 64 live entries before expanding the lower bits.
+    seeded_table(s, 264, &rho[12..18], F::ONE ^ rho[18]);
+    // Expand paired (row, word) selectors jointly. The low three
+    // address bits are word bits in the physical register number.
+    for (off, j) in [(72, 6), (328, 9)] {
+        table(
+            s,
+            off,
+            &[rho[j], rho[j + 1], rho[j + 2], r[j], r[j + 1], r[j + 2]],
+        );
+    }
 }
 
-#[inline(always)]
-fn index(at: &mut usize) -> usize {
-    let i = u16::from_le_bytes([PLAN[*at], PLAN[*at + 1]]);
-    *at += 2;
-    i as usize
-}
+// Compile register IDs to byte offsets and fix the crank boundaries
+// once. Slots are multiples of 40, so their low bits carry flags. Bit 0
+// assigns the destination or ends a source list. Bit 1 ends a crank.
+const WORDS: usize = PLAN.len() / 2;
+static CODE: [u16; WORDS] = {
+    assert!(PLAN.len() % 2 == 0);
+    let mut code = [0; WORDS];
+    let mut at = 0;
+    let mut budget = 0;
+    let mut last = 0;
+    while at < WORDS {
+        let dst = at;
+        let mut remaining = 2;
+        while remaining > 0 {
+            let x = u16::from_le_bytes([PLAN[2 * at], PLAN[2 * at + 1]]);
+            let offset = (x & 0x7fff) as usize * 40;
+            assert!(offset + 40 <= SCRATCH && offset <= u16::MAX as usize);
+            code[at] = offset as u16 | (x >> 15);
+            if at != dst && x >= 0x8000 {
+                remaining -= 1;
+            }
+            at += 1;
+        }
+        // Estimate intrinsic product cost and operand loads separately.
+        let price = 2600 + (at - dst) * 35;
+        if budget + price > 1_230_000 {
+            code[last] |= 2;
+            budget = 0;
+        }
+        budget += price;
+        last = dst;
+    }
+    code[last] |= 2;
+    code
+};
 
 #[inline(always)]
 fn sum(at: &mut usize, s: &[u8]) -> F {
-    let mut x = F::ZERO;
-    loop {
-        let i = index(at);
-        x ^= F::read_le(s, (i & 32767) * 40);
-        if i >= 32768 {
-            return x;
-        }
+    let mut i = CODE[*at];
+    *at += 1;
+    let mut x = F::read_le(s, (i & !1) as usize);
+    while i & 1 == 0 {
+        i = CODE[*at];
+        *at += 1;
+        x ^= F::read_le(s, (i & !1) as usize);
     }
+    x
 }
 
 /// Run one bounded crank. Scratch starts zeroed and is exclusively owned
@@ -135,33 +173,29 @@ pub fn step(statement: &[u8], frames: &[u8], s: &mut [u8]) -> Option<bool> {
         }
         _ => {
             let mut at = phase as usize - 2;
-            if at > PLAN.len() {
+            if at >= WORDS {
                 return None;
             }
-            let start = at;
-            // Static program, including variable-length XOR lists. Meter
-            // both the number of products and the operand bytes consumed.
-            for n in 0..335 {
-                if at == PLAN.len() || 3300 * n + 24 * (at - start) >= 1_200_000 {
-                    break;
-                }
-                let slot = index(&mut at);
-                let dst = (slot & 32767) * 40;
-                let x = sum(&mut at, s);
-                let y = sum(&mut at, s);
-                let product = x * y;
-                let result = if slot >= 32768 {
+            loop {
+                let slot = CODE[at];
+                at += 1;
+                let dst = (slot & !3) as usize;
+                let product = sum(&mut at, s) * sum(&mut at, s);
+                let value = if slot & 1 != 0 {
                     product
                 } else {
                     F::read_le(s, dst) ^ product
                 };
-                result.write_le(s, dst);
+                value.write_le(s, dst);
+                if slot & 2 != 0 {
+                    break;
+                }
             }
             next = 2 + at as u32;
         }
     }
     s[CURSOR..CURSOR + 4].copy_from_slice(&next.to_le_bytes());
-    Some(next as usize == 2 + PLAN.len())
+    Some(next as usize == 2 + WORDS)
 }
 
 #[inline]

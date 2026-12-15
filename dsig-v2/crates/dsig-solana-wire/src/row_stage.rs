@@ -12,7 +12,7 @@ pub const PROFILE: usize = 72;
 pub const PHASE: usize = 73;
 /// Scheduling hint only. Spend authorization requires COMPLETE.
 pub const SCALAR_DONE: usize = 74;
-pub const SCALAR_STEPS: u8 = 8;
+pub const SCALAR_STEPS: u8 = 5;
 pub const LENGTH: usize = 76;
 pub const WRITTEN: usize = 80;
 pub const HEADER: usize = 88;
@@ -68,6 +68,33 @@ pub fn size(payload: usize) -> Option<usize> {
         .then_some(HEADER + WORK + payload)
 }
 
+/// Build a full, unscaled equality table. Parent weights XOR to one,
+/// so the high children XOR to x. Recover the last child by addition
+/// on each level, including the very first level with no products.
+#[cfg(feature = "row-verifier")]
+#[inline(never)]
+pub(crate) fn expand_eq(s: &mut [u8], offset: usize, r: &[crate::field::Ext5]) {
+    use crate::field::{Ext5 as F, SlabExt};
+    F::ONE.write_le(s, offset * 40);
+    for (k, &x) in r.iter().enumerate() {
+        let width = 1 << k;
+        let last = offset + width - 1;
+        let mut rest = x;
+        if k != 0 {
+            let pre = x.pre_mul();
+            for i in offset..last {
+                let lo = F::read_le(s, i * 40);
+                let hi = F::pre_mul_apply(&pre, lo);
+                rest ^= hi;
+                hi.write_le(s, (i + width) * 40);
+                (lo ^ hi).write_le(s, i * 40);
+            }
+        }
+        rest.write_le(s, (last + width) * 40);
+        (F::read_le(s, last * 40) ^ rest).write_le(s, last * 40);
+    }
+}
+
 /// One deterministic transition. The account owner guarantees that scratch
 /// starts zero, and only successful steps are committed to the account.
 #[cfg(feature = "row-verifier")]
@@ -107,7 +134,7 @@ pub fn step(
             if ok {
                 b.copy_from_slice(&tmp[..BANK_OUTPUT]);
                 // Expand the last residual immediately, leaving BIND to
-                // check the lanes and derive the initial scalar.
+                // derive the initial scalar and prepare the shared map.
                 if prefix::step(h, sched, statement, proof, b, pre)? {
                     return None;
                 }
@@ -117,7 +144,13 @@ pub fn step(
         BIND => {
             let ok = prefix::step(h, sched, statement, proof, b, pre)?;
             if ok {
-                pre[prefix::FRAMES_BYTES..][..suffix::SCRATCH_BYTES + scalar::SCRATCH].fill(0);
+                // The lane equation has already written the alpha map in
+                // scalar scratch. Clear only the opening area.
+                let result = prefix::result(sched, proof, pre)?;
+                let (opening, rest) =
+                    pre[prefix::FRAMES_BYTES..][..TEMP].split_at_mut(suffix::SCRATCH_BYTES);
+                opening.fill(0);
+                scalar::init(&mut rest[..scalar::SCRATCH], &result.point);
             }
             ok
         }
@@ -137,7 +170,7 @@ pub fn step(
                 match scalar::step(
                     &mut rest[..scalar::SCRATCH],
                     &result.point,
-                    &suffix::point(opening),
+                    suffix::weights(opening),
                     result.eta,
                     result.alpha,
                     &bank[40..],

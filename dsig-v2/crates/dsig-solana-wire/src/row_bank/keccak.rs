@@ -5,13 +5,13 @@
 //! Like dsig_keccak_gkr::wiring we factor z from the 25 active lanes.
 //! Here we also pull the three chi sides and beta back through pi once per
 //! lane, sharing the result between the linear and round-constant claims.
-use crate::field::{Ext5 as F, SlabExt, eq_at_index_f, fill_eq_table_f, prefix_eq_dot_f};
+use crate::field::{Ext5 as F, SlabExt, eq_at_index_f};
 use crate::row_tree::suffix::tower_element;
 use dsig_field::keccak::{RC, RHO};
 
 const CURSOR: usize = 13 * 40;
 const WORK: usize = CURSOR + 8;
-pub const SCRATCH: usize = WORK + 40 * (64 + 25);
+pub const SCRATCH: usize = WORK + 40 * (64 + 25 + 32);
 
 fn draw(frames: &[u8], i: usize) -> F {
     tower_element(frames[64 * i..64 * i + 40].try_into().unwrap())
@@ -45,17 +45,44 @@ fn selectors(frames: &[u8], layer: usize) -> [F; 2] {
 }
 
 #[inline(never)]
-fn project(j: &[F; 11], beta: F, out: &mut [u8]) {
-    let mut w = [F::ZERO; 32];
-    fill_eq_table_f(&j[6..], &mut w);
+fn project(cached: &[u8], beta: F, out: &mut [u8]) {
+    let w = |i| F::read_le(cached, 40 * i);
     let b = beta.pre_mul();
     for i in 0..25 {
         let (x, y) = (i % 5, i / 5);
         let base = 5 * ((2 * x + 3 * y) % 5);
-        let t = w[base + (y + 4) % 5] ^ F::pre_mul_apply(&b, w[base + (y + 3) % 5]);
-        (w[base + y] ^ F::pre_mul_apply(&b, t)).write_le(out, 40 * i);
+        let t = w(base + (y + 4) % 5) ^ F::pre_mul_apply(&b, w(base + (y + 3) % 5));
+        (w(base + y) ^ F::pre_mul_apply(&b, t)).write_le(out, 40 * i);
     }
 }
+
+// Only the 40 shifts induced by rho and its theta successor occur.
+// For each odd child include both parent positions, for each even one
+// include only its direct parent. The masks are known before the proof.
+const SHIFTS: [u64; 5] = {
+    let mut m = [0u64; 5];
+    let mut i = 0;
+    while i < 25 {
+        m[0] |= 1 << RHO[i] | 1 << ((RHO[i] + 1) % 64);
+        i += 1;
+    }
+    let mut k = 1;
+    while k < 5 {
+        let n = 64 >> k;
+        let mut j = 0;
+        while j < n {
+            if (m[k - 1] >> (2 * j)) & 3 != 0 {
+                m[k] |= 1 << j;
+            }
+            if (m[k - 1] >> (2 * j)) & 2 != 0 {
+                m[k] |= 1 << ((j + 1) % n);
+            }
+            j += 1;
+        }
+        k += 1;
+    }
+    m
+};
 
 /// For offset t, sum_z eq(u,z) eq(j,z+t). At the next bit, the
 /// even offset has no carry. An odd offset has a carry iff z is odd.
@@ -72,46 +99,37 @@ fn rotations(u: &[F; 11], j: &[F; 11], out: &mut [u8]) {
         let mut neighbor = F::read_le(out, 0);
         for i in (0..n).rev() {
             let v = F::read_le(out, i * 40);
-            let mix = F::pre_mul_apply(&xy, v);
-            (v ^ mix).write_le(out, 80 * i);
-            (mix ^ F::pre_mul_apply(&carry, v ^ neighbor)).write_le(out, 80 * i + 40);
+            let live = (SHIFTS[k] >> (2 * i)) & 3;
+            if live != 0 {
+                let mix = F::pre_mul_apply(&xy, v);
+                (v ^ mix).write_le(out, 80 * i);
+                if live & 2 != 0 {
+                    (mix ^ F::pre_mul_apply(&carry, v ^ neighbor)).write_le(out, 80 * i + 40);
+                }
+            }
             neighbor = v;
         }
     }
 }
 
 #[inline(never)]
-fn linear(u: &[F; 11], r: &[u8], projected: &[u8]) -> F {
-    let mut w = [F::ZERO; 32];
-    fill_eq_table_f(&u[6..], &mut w);
+fn linear(cached: &[u8], r: &[u8], projected: &[u8]) -> F {
+    let w = |i| F::read_le(cached, 40 * i);
     let mut c = [F::ZERO; 5];
     for i in 0..25 {
-        c[i % 5] ^= w[i];
+        c[i % 5] ^= w(i);
     }
     let mut sum = F::ZERO;
     for i in 0..25 {
         let t = RHO[i] as usize;
-        let lane = (w[i] ^ c[(i + 4) % 5]) * F::read_le(r, 40 * t)
+        let lane = (w(i) ^ c[(i + 4) % 5]) * F::read_le(r, 40 * t)
             ^ c[(i + 1) % 5] * F::read_le(r, 40 * ((t + 1) % 64));
         sum ^= lane * F::read_le(projected, i * 40);
     }
     sum
 }
 
-#[inline(never)]
-fn eq_z(j: &[F; 11], z: &mut [u8]) {
-    F::ONE.write_le(z, 0);
-    for k in 0..6 {
-        let half = 1 << k;
-        let pre = j[k].pre_mul();
-        for i in 0..half {
-            let v = F::read_le(z, 40 * i);
-            let hi = F::pre_mul_apply(&pre, v);
-            (v ^ hi).write_le(z, 40 * i);
-            hi.write_le(z, 40 * (i + half));
-        }
-    }
-}
+fn expansion(j: &[F], z: &mut [u8]) { crate::row_stage::expand_eq(z, 0, j); }
 
 /// Quarter keeps all instance variables directly (kappa=1). A single
 /// round constant touches lane 0 before theta. Afterwards only columns
@@ -150,46 +168,102 @@ fn iota(layer: usize, sel: [F; 2], z: &[u8], projected: &[u8], high: F) -> F {
     lo ^ y * (lo ^ hi)
 }
 
+// Each ordinary layer has four continuations: chi projection,
+// rotations, theta evaluation and iota. Layer zero has just a prefix
+// dot and an iota. The bottom has no iota.
+#[inline(never)]
+fn top(f: &[u8], scratch: &mut [u8]) {
+    let (output, work) = scratch.split_at_mut(WORK);
+    let (z, rest) = work.split_at_mut(64 * 40);
+    let (projected, cache) = rest.split_at_mut(25 * 40);
+    let j = row(f, 0);
+    let u = row(f, 1);
+    let w = {
+        expansion(&u[6..], cache);
+        // 1600 = 1024 + 512 + 64. Factor the complete 6 low bits,
+        // then split the 25 lanes into blocks of 16, 8 and 1.
+        let eq = |i: usize| F::ONE ^ u[i] ^ j[i];
+        let mut common = eq(0);
+        for i in 1..6 {
+            common *= eq(i);
+        }
+        let mut lo = eq(6);
+        let mut zero = (F::ONE ^ j[6]) * (F::ONE ^ u[6]);
+        for i in 7..9 {
+            lo *= eq(i);
+            zero *= (F::ONE ^ j[i]) * (F::ONE ^ u[i]);
+        }
+        let a = j[9] * u[9];
+        let b = j[10] * u[10];
+        common * ((eq(10) ^ b) * eq(9) * lo ^ b * ((eq(9) ^ a) * lo ^ a * zero))
+    };
+    w.write_le(output, 6 * 40);
+    expansion(&j[..6], z);
+    iota(0, selectors(f, 0), z, projected, eq_at_index_f(&j[6..], 0)).write_le(output, 0);
+}
+
+#[inline(never)]
+fn layer(f: &[u8], s: &mut [u8], l: usize, start: u8, end: u8) {
+    let (output, work) = s.split_at_mut(WORK);
+    let (z, rest) = work.split_at_mut(64 * 40);
+    let (projected, cache) = rest.split_at_mut(25 * 40);
+    let j = row(f, l);
+    if start == 0 {
+        project(cache, draw(f, 109 + 20 * (l - 1)), projected);
+    }
+    if start < 3 && end > 1 {
+        let u = row(f, l + 1);
+        if start < 2 {
+            rotations(&u, &j, z);
+        }
+        if end > 2 {
+            expansion(&u[6..], cache);
+            linear(cache, z, projected).write_le(output, (6 + l) * 40);
+        }
+    }
+    if end > 3 {
+        expansion(&j[..6], z);
+        iota(l, selectors(f, l), z, projected, F::ZERO).write_le(output, l * 40);
+    }
+}
+
 /// Zero-initialize scratch once per proof. The first six tower elements
 /// hold iota shifts, followed by six layer weights and the bottom weight.
-#[inline(never)]
-pub fn step(frames: &[u8], scratch: &mut [u8]) -> Option<bool> {
-    if frames.len() < 264 * 64 || scratch.len() < SCRATCH {
-        return None;
+/// The high-lane equality table for u is the next layer's j table.
+pub fn step(f: &[u8], s: &mut [u8]) -> Option<bool> {
+    let f = f.get(..264 * 64)?;
+    let s = s.get_mut(..SCRATCH)?;
+    match s[CURSOR] {
+        0 => {
+            top(f, s);
+            layer(f, s, 1, 0, 4);
+        }
+        1 => {
+            layer(f, s, 2, 0, 4);
+            layer(f, s, 3, 0, 1);
+        }
+        2 => {
+            layer(f, s, 3, 1, 4);
+            layer(f, s, 4, 0, 2);
+        }
+        3 => {
+            layer(f, s, 4, 2, 4);
+            layer(f, s, 5, 0, 3);
+        }
+        4 => {
+            layer(f, s, 5, 3, 4);
+            layer(f, s, 6, 0, 3);
+        }
+        _ => return None,
     }
-    let layer = scratch[CURSOR] as usize;
-    if layer >= 7 {
-        return None;
-    }
-    let (output, work) = scratch.split_at_mut(WORK);
-    let (z, projected) = work.split_at_mut(64 * 40);
-    let j = row(frames, layer);
-    let u = row(frames, layer + 1);
-    let w = if layer == 0 {
-        prefix_eq_dot_f(&j, &u, 1600)
-    } else {
-        project(&j, draw(frames, 109 + 20 * (layer - 1)), projected);
-        rotations(&u, &j, z);
-        linear(&u, z, projected)
-    };
-    w.write_le(output, (6 + layer) * 40);
-    if layer < 6 {
-        eq_z(&j, z);
-        let high = if layer == 0 {
-            eq_at_index_f(&j[6..], 0)
-        } else {
-            F::ZERO
-        };
-        let shift = iota(layer, selectors(frames, layer), z, projected, high);
-        shift.write_le(output, layer * 40);
-    }
-    output[CURSOR] += 1;
-    Some(layer == 6)
+    s[CURSOR] += 1;
+    Some(s[CURSOR] == 5)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::field::fill_eq_table_f;
 
     /// Transpose pi, rho and theta bit-by-bit. Only this reference ever
     /// allocates 2^11-entry arrays. It exercises all thirteen factors,
@@ -208,8 +282,10 @@ mod tests {
         let top: [F; 19] = core::array::from_fn(|k| point(78 * 64 + k * 40));
         fill_eq_table_f(&top[..11], &mut weights);
         let mut segment = [top[17], top[18]];
+        for chunk in 0..5 {
+            assert_eq!(step(&frames, &mut scratch), Some(chunk == 4));
+        }
         for l in 0..7 {
-            assert_eq!(step(&frames, &mut scratch), Some(l == 6));
             let first = if l == 6 { 210 } else { 98 + 20 * l };
             let u: [F; 11] = core::array::from_fn(|k| point(64 * (first + k)));
             fill_eq_table_f(&u, &mut e);

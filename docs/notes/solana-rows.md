@@ -72,16 +72,16 @@ compute limit. Randomized proof lengths and PDA costs vary.
 
 | Profile and operation | Proof B | Signed B | Packets | CU | Peak CU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Everyday80 transfer | 77,264 | 92,737 | 67 | 53,069,068 | 1,294,865 |
-| Recipient exit | 77,696 | 93,201 | 67 | 53,070,719 | 1,290,417 |
-| Change exit | 77,264 | 92,769 | 67 | 53,066,369 | 1,293,433 |
-| Standard128 transfer | 87,344 | 104,193 | 73 | 56,903,451 | 1,287,408 |
-| Recipient exit | 87,488 | 104,391 | 73 | 56,908,744 | 1,288,959 |
-| Change exit | 87,488 | 104,391 | 73 | 56,918,488 | 1,293,476 |
+| Everyday80 transfer | 77,600 | 90,252 | 54 | 37,869,610 | 1,234,503 |
+| Recipient exit | 76,784 | 89,468 | 54 | 37,864,173 | 1,230,051 |
+| Change exit | 77,216 | 89,900 | 54 | 37,870,570 | 1,233,069 |
+| Standard128 transfer | 87,440 | 101,262 | 59 | 41,148,832 | 1,227,045 |
+| Recipient exit | 87,200 | 101,021 | 59 | 41,153,383 | 1,228,595 |
+| Change exit | 87,536 | 101,412 | 59 | 41,163,587 | 1,233,114 |
 
 The two deposits used two packets totaling 760 bytes. Counting those
-deposits gives 203 packets and 159,244,008 CU at Everyday80, or 221
-and 170,761,035 at Standard128. Peak packet sizes were 4,065 and
+deposits gives 164 packets and 113,642,205 CU at Everyday80, or 179
+and 123,496,154 at Standard128. Peak packet sizes were 4,065 and
 4,096 bytes. These totals exclude rejected probes, the independent
 replay branch, program deployment and browser proving. The local pool
 kept 8,778,240 lamports of rent plus separate permanent records and
@@ -93,27 +93,71 @@ temporarily required 1,325,661,560 lamports in this LiteSVM.
 
 Only a 509-byte statement and the compressed proof are uploaded. The
 77,072-byte transfer fixture used 21 packets through the first step,
-then 46 more. Its verification total was 53,021,374 CU. The following
-breakdown includes the write and freeze cost in the upload row.
+then 33 more. Its verification total fell from 53,021,374 CU to
+37,824,647 CU on the same bytes. That is a 28.7% reduction. The signed
+packets occupy 89,511 bytes through verification. The first step shares
+the last upload packet. Settlement fixtures exclude vault effects.
 
 | Phase | Packets | CU |
 | --- | ---: | ---: |
-| Upload, replay 264 paired hashes, first public factors | 21 | 1,186,475 |
-| Remaining hidden checks, bank and expansion | 26 | 29,425,478 |
-| Lane check and initial scalar | 1 | 1,096,496 |
-| Projection evaluation, recovered columns and Merkle paths | 11 | 12,094,080 |
-| Direct scalar contraction | 8 | 9,218,845 |
+| Upload, replay, lane check, first public factors | 21 | 1,023,001 |
+| Remaining hidden checks, bank and expansion | 18 | 19,519,915 |
+| Derive scalar, prepare shared map and equality factors | 1 | 1,057,809 |
+| Projection evaluation, recovered columns and Merkle paths | 9 | 10,198,791 |
+| Direct scalar contraction | 5 | 6,025,131 |
+
+### What did the interpreter cost?
+
+An intermediate control kept the original schedule and the new 13-product
+field formula. Generating straight-line Rust in blocks of sixteen operations
+for all 2,178 WordAnd products reduced transfer verification from 50,563,192
+to 50,096,581 CU. The ELF grew from 2,211,696 to 3,312,320 bytes. That
+experiment saved less than 1% overall. We kept compact operations, lowered
+register numbers to byte offsets and assigned page ends at compile time.
+
+The [operation census](../../dsig-v2/crates/dsig-solana-wire/tests/row_cost.rs)
+on the same proof explains the difference. The original verifier executed
+6,581 ordinary and 5,273 fixed-operand extension products. Including
+other base-field work, 94,058 ordinary and 91,532 prelogged GF64
+products ran. The original SBF instruction bodies took 219 and 166
+instructions respectively including nested calls. That accounts for
+roughly 35.8M instructions before outer operations, dispatch or memory
+traffic in the callers. The optimized census is 5,664 + 4,400 extension
+products and 74,932 + 69,030 base products. The base kernels now use
+179 and 143 instructions. This model counts straight-line function bodies
+and excludes lookup-table substitutions. The table above is measured.
+
+To reproduce the census set `ROW_TRANSFER` as below and run
+
+```sh
+cargo test -j2 -p dsig-solana-wire --features row-verifier,opcount --test row_cost -- --ignored --nocapture
+```
+
+The [field implementation](../../dsig-v2/crates/dsig-solana-wire/src/field.rs)
+combines multiplication and reduction modulo Y⁵ + Y² + 1. Each of
+thirteen products multiplies the same XOR of coefficients from both
+inputs. Checking all 25 basis pairs certifies the five XOR output maps
+by bilinearity. Scaling both 16-bit halves before log-table indexing
+and sharing table bases cuts the repeated GF64 work. A complete equality
+table also has a free last high child at each level, since the high
+children sum to the coordinate itself.
 
 The [bank](../../dsig-v2/crates/dsig-solana-wire/src/row_bank.rs)
 pulls 27 checks back to 578 slot coefficients and a public residual.
-The WordAnd contractions use a 23,078-byte fixed schedule compiled
-from the Lean book, with 784 live registers and 2,178 products.
+The WordAnd contractions use a 18,302-byte fixed schedule compiled
+from the Lean book, with 991 live registers and 1,746 products. Sparse
+binary elimination factors each incidence matrix into outer products.
+The EVM consumer retains its original 23,078-byte schedule.
 The [generator](../../dsig-v2/crates/dsig-solana-wire/src/row_bank/word/compile.py)
 checks the committed schedule by default. Keccak, pointer and padded
 batch factors derive from the replayed challenges. Reuse of the
 142,312-byte hash preimage space keeps total work storage at 183,160 bytes.
 The bank expands to 2,890 indexed terms before the row challenges.
-The checker authenticates Y by direct evaluation in the novel basis
+Lane consistency now rejects changed hidden messages on crank one instead
+of crank 28. The bank preserves tower coefficients for the terminal check.
+The initial scalar and terminal contraction share a 64-power map.
+The checker precomputes the affine address map of the sampled coset
+and authenticates Y by direct evaluation in the novel basis
 and recovers five omitted words per sampled column. It contracts the
 terminal scalar without an uploaded h, quotient hint or oracle of
 expanded leaves. Every continuation resides in the program-owned stage.
@@ -134,14 +178,14 @@ Across repeated Keccak rounds, the slab verifier now retains high equality
 prefixes and contracts contiguous outputs in 32-row tiles. The low five
 bits have only 63 signed displacements. Boundary rows fall back to
 individual products. The same scratch is reused by later phases.
-225 rows per weight crank applies only to the three profiled Everyday80
+260 rows per weight crank applies only to the three profiled Everyday80
 keys, including the new recoverable PayWord key.
 
 | Depth-two proof | Upload through first + remaining | Weights CU | Equality CU | Total stage CU |
 | --- | ---: | ---: | ---: | ---: |
-| PayWord settle | 70 + 85 | 48,772,721 | 21,247,775 | 84,029,574 |
-| Spend | 59 + 55 | 26,307,244 | 11,634,990 | 49,829,658 |
-| JoinSplit | 57 + 61 | 31,424,059 | 13,866,668 | 57,365,746 |
+| PayWord settle | 69 + 76 | 43,297,123 | 18,619,701 | 74,268,053 |
+| Spend | 58 + 52 | 23,457,498 | 10,198,818 | 44,152,068 |
+| JoinSplit | 59 + 56 | 27,930,193 | 12,151,976 | 50,924,316 |
 
 These stage prices exclude reusable key uploads and business instructions.
 The native JSP2 experiment and depth-two Pool5 have different trees,
