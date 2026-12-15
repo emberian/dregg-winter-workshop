@@ -72,7 +72,7 @@ fn recovered(host: &ChainShieldedPool, notes: &[DiscoveredPool5Note]) -> Result<
 }
 
 pub fn auction() -> Result<(ChainShieldedPool, AuctionDelivery), String> {
-    let (host, delivery) = fixture::auction()?;
+    let (host, [_, delivery]) = fixture::auction()?;
     // The ready screen reports decrypted, spendable auction outputs.
     buyer_quote(&host, delivery, &WasmPool5Vault::open(BUYER, None)?)?;
     Ok((host, delivery))

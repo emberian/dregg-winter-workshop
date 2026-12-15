@@ -1,6 +1,7 @@
 //! From a verified auction certificate to ordinary Pool5 spendability.
-//! Cleartext fixture. Trusted frozen funds and the recipient's trusted
-//! snapshot are inputs here. The spend proof does not prove auction issuance.
+//! Local cleartext host. The partial fill debits actual Pool5 inputs, the
+//! inference demo uses external reserves. The host still owns the ledger
+//! snapshot and the allocation-to-note step on both routes.
 use dreggference_sdk::dreggfi_router::{
     seal_dreggfi_discovery_memo, seal_dreggfi_joinsplit_memo, AuctionDelivery, ChainDomain,
     ChainShieldedPool, DreggFiClientWallet, PayWordStatus,
@@ -11,6 +12,8 @@ use dreggference_wire::{
 };
 #[path = "support/auction.rs"]
 mod auction;
+#[path = "support/auction_funding.rs"]
+mod funding;
 use auction::GOODS;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey_wasm::pool5::{
@@ -28,10 +31,6 @@ fn fixture_tier() -> SolanaSecurityTier {
     }
 }
 
-fn cleared_auction() -> (ChainShieldedPool, AuctionDelivery) {
-    auction::auction().unwrap()
-}
-
 fn scan_pair(
     host: &ChainShieldedPool,
     delivery: AuctionDelivery,
@@ -42,10 +41,11 @@ fn scan_pair(
 
 #[test]
 fn partial_fill_reopens_both_assets_and_spends_each_after_restart() {
-    let (mut host, delivery) = cleared_auction();
+    let (mut host, [seller_delivery, delivery]) = funding::backed_auction();
     // The committee and original note preimages are gone. Only the pool
     // and the public delivery record survive between wallet sessions.
     let auction_root = host.current_root();
+    let auction_len = host.tree().len();
     for (turn, (asset, amount)) in [(GOODS, 10), (QUOTE, 140)].into_iter().enumerate() {
         let root = host.current_root();
         if turn == 1 {
@@ -57,6 +57,7 @@ fn partial_fill_reopens_both_assets_and_spends_each_after_restart() {
             assert!(scan(&seller).is_empty());
         }
         let buyer = WasmPool5Vault::open([42; 32], None).unwrap();
+        assert!(scan_pair(&host, seller_delivery, &buyer).is_empty());
         let notes = scan(&buyer);
         assert_eq!(notes.len(), 2);
         // Discovery still sees both envelopes after withdrawal. The public
@@ -70,16 +71,41 @@ fn partial_fill_reopens_both_assets_and_spends_each_after_restart() {
         assert_eq!((input.note.asset_id, input.note.amount), (asset, amount));
         withdraw(&mut host, &buyer, input, None, 10 * turn as u8);
     }
-    assert_eq!(host.tree().len(), 4 + 2 * 3);
+    assert_eq!(host.tree().len(), auction_len + 2 * 3);
     assert_eq!(
         (host.vault_balance(&GOODS), host.vault_balance(&QUOTE)),
         (0, 110)
     );
+    collect_seller(&mut host, seller_delivery);
+    assert_eq!(host.tree().len(), auction_len + 3 * 3);
+}
+
+fn collect_seller(host: &mut ChainShieldedPool, delivery: AuctionDelivery) {
+    // Recover independently from the seller's PRF and the public state
+    // after the other wallets have exited. A full fill still has two slots.
+    let seller = WasmPool5Vault::open([41; 32], None).unwrap();
+    let notes = scan_pair(host, delivery, &seller);
+    let [goods, quote] = notes.as_slice() else {
+        panic!("expected both seller slots");
+    };
+    assert_eq!((goods.note.asset_id, goods.note.amount), (GOODS, 0));
+    assert_eq!((quote.note.asset_id, quote.note.amount), (QUOTE, 110));
+    assert!(!host.is_nullifier_spent(&quote.nullifier));
+    withdraw(host, &seller, quote, None, 60);
+    assert_eq!(
+        (host.vault_balance(&GOODS), host.vault_balance(&QUOTE)),
+        (0, 0)
+    );
+    // Discovery is durable. A new session must exclude the spent note.
+    let reopened = WasmPool5Vault::open([41; 32], None).unwrap();
+    let recovered = scan_pair(host, delivery, &reopened);
+    assert_eq!(recovered[1].nullifier, quote.nullifier);
+    assert!(host.is_nullifier_spent(&recovered[1].nullifier));
 }
 
 fn withdraw(
     host: &mut ChainShieldedPool,
-    buyer: &WasmPool5Vault,
+    wallet: &WasmPool5Vault,
     input: &DiscoveredPool5Note,
     other: Option<&DiscoveredPool5Note>,
     offset: u8,
@@ -123,7 +149,7 @@ fn withdraw(
             &[0; 32],
         ),
     };
-    let bundle = buyer.prove_spend(&request, &[97 + offset; 32]).unwrap();
+    let bundle = wallet.prove_spend(&request, &[97 + offset; 32]).unwrap();
     assert_eq!(bundle.verify(tier).unwrap(), tier);
     let stmt = bundle.statement;
     assert_eq!((stmt.pool_root, stmt.pool_scope), (root, scope));
@@ -223,7 +249,7 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
     std::fs::create_dir(&dir).unwrap();
     let journals = [0, 1].map(|i| dir.join(format!("worker{i}")));
 
-    let (mut host, delivery) = cleared_auction();
+    let (mut host, [seller_delivery, delivery]) = auction::auction().unwrap();
     let tier = fixture_tier();
     let scope = host.pool_scope();
     let descriptor = |id| {
@@ -679,5 +705,10 @@ fn auction_change_funds_meter_and_worker_collects_after_client_departure() {
     );
     withdraw(&mut host, &wallet, &change[0], None, 55);
     assert_eq!(host.vault_balance(&QUOTE), 110);
-    eprintln!("Pool5 {tier:?} workers=4+8 buyer=6+2+120 seller=110 idle=10+10");
+    let goods = scan_pair(&host, delivery, &wallet);
+    assert_eq!((goods[0].note.asset_id, goods[0].note.amount), (GOODS, 10));
+    withdraw(&mut host, &wallet, &goods[0], None, 58);
+    drop(wallet);
+    collect_seller(&mut host, seller_delivery);
+    eprintln!("Pool5 {tier:?} workers=4+8 buyer=6+2+120+10goods seller=110 idle=10+10 residual=0");
 }

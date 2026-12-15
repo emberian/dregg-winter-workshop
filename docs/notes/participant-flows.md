@@ -17,7 +17,7 @@ Use [Lair, Anchorcall and Powercall](portal-recursion.md) for policy, execution 
 | I closed my laptop after submitting | Wallet preserves a relay receipt across refresh errors and separates proof status from submission | Reopen by operation ID, reconcile host signature, spent inputs and owned outputs without issuing a second spend. Resume interrupted Solana proof uploads from the confirmed offset. |
 | My balance covers this but no two notes do | Browser selects inputs by tree | Offer a consolidation plan showing fees and trees. Rescan after each applied step. |
 | I want to leave an order overnight | Wallet distinguishes queued, netted and atomic responses | Create and fund the order, show outstanding quantity, cancel or expire it, discover both assets after a partial fill. Never silently turn an immediate swap into a resting order. |
-| The auction operators disconnected | [Local auction regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) recovers 10 goods and 140 quote through encrypted discovery and proves a withdrawal of the goods | Bind real reserves to admission. Compute recipient notes inside private clearing. Authenticate their insertion and exercise exclusive timeout recovery with all custodians offline. The regression still uses clear settlement amounts. |
+| The auction operators disconnected | [Local auction regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) debits both orders from Pool5, then recovers and spends the buyer’s 10 goods and 140 quote and the seller’s 110 quote. An alternate run refunds both after expiry. | Persist the reservations, account for capacity through exit, authenticate actual SPL custody and prove private allocation-to-note conversion. |
 | I want inference with a hard spending limit | [Native purchase](paid-inference-cli.md) requires a confirmed, backed lease and the registered 2B. [Local funded inference](funded-inference.md) splits 20 fixture quote across two workers. Use the local browser controls to stop the worker, resume a paid generation and recover a lost payment. Lair gates native Bonsai replay. The buyer can recover even with an unreadable memo. | Bind remote worker selection to the funded lease and wallet. Confirmed banks can roll back. Persist the policy controller and reconcile interrupted callbacks. Devnet registration alone locks nothing. |
 | I want to forget old data | Owned paths, delta history and projected refunds | Crash after each transition and recover solely from the retained data and promised public horizon. Test a missed delta window. Keep historical evidence for optional future disclosures only under an explicit policy. |
 
@@ -51,14 +51,34 @@ Run `docs/notes/check-recovery.sh` with the existing Lean projects built. The sc
 export DSIG_THREADS=2
 cargo test --offline --locked -j2 -p dreggference-wire --lib -- interchain::tests
 cargo test --offline --locked -j2 -p dreggference-node --lib -- tab_resumed_from_partial_settlement compacted_voucher tab_journal::tests restarted_worker_restores_escrow_bill --test-threads=1
-cargo test --offline --locked -j2 -p dreggference-sdk --test funded_pool5 -- --nocapture
+cargo test --offline --locked -j2 -p dreggference-sdk --test funded_pool5 -- --nocapture --test-threads=1
 ```
 
 Two strict inequalities put the earliest possible finalization at expiry + 2 × grace + 2. Refuse funding if that time is unrepresentable. A request made later starts its own window and must still have a representable finish. After the window ends, a qualifying solver receipt can still win until a refund actually succeeds. A rejected host credit leaves the request live. The host must roll back its own partial writes. Finality remains an input to this model.
 
 The inference worker can restart from a compacted voucher spanning more than one live step limit. It reuses the SDK's bounded settlement checkpoints, stages the entire replay and keeps the previously paid frontier. Replaying a long chain still costs work proportional to its unclaimed length. The journal saves storage.
 
-The SDK auction host stages all encrypted deliveries before inserting either asset. It still handles clear amounts and assumes authentic external locks and recipients. The in-memory commit does not supply durable storage. A persistent host must commit memo availability, reserve consumption and new state together.
+## Pool5 auction admission and exit
+
+The [backed fixture](../../dreggference/crates/dreggference-sdk/tests/support/auction_funding.rs) starts with two ordinary local Pool5 deposits. Each owner proves a depth-12 spend into the auction. Its binding covers the pool, ordered asset pair, batch, slot, terms, order, lock, owner, discovery directory, amounts and expiry. Changing the second expiry refuses the batch before either debit commits. A replacement discovery key with the same spend owner cannot redirect delivery.
+
+| Slot | Clearing run | Timeout run |
+| --- | --- | --- |
+| 6 | Debit 10 goods and 250 quote. Consume all four nullifiers, including the two dummy inputs. | Start with the same proofs, opening salts and initial pool. |
+| 7 | Clear one lot for 110 quote. Both recipients receive encrypted goods and quote slots, including a zero goods slot for the seller. | An early refund fails without inserting a leaf. |
+| 8 | Each refund fails because clearing consumed both reservations. | Clearing has expired. Discard the book and certificate. Each owner can recover from its refund opening and the host’s live state. |
+| Exit | Buyer withdraws 10 goods and 140 quote. Seller reopens after the buyer leaves and withdraws 110 quote. | Buyer withdraws 250 quote. Seller independently withdraws 10 goods. |
+
+Each branch ends with zero liabilities in both assets. Each withdrawal rejects replay. Run the `partial_fill_reopens` filter above with `DREGG_AUCTION_TIER=Standard128` for the stronger control. The default is Everyday80.
+
+One local run measured the following serialized proof payloads. The cleared branch includes two debits and three withdrawals. Timeout includes the same two debits and two withdrawals. The packet floor sums `ceil(proof_bytes / 4096)` per independent upload. Signed headers, instructions, verification cranks, discovery, state and deposits all add work. These counts assume uncompressed, separately staged proofs and exclude the alternative branch.
+
+| Tier | Both debits | Cleared through exit | Timeout through exit |
+| --- | ---: | ---: | ---: |
+| Everyday80 | 528,336 B | 1,319,408 B, at least 324 packets | 1,054,440 B, at least 259 packets |
+| Standard128 | 1,158,520 B | 2,888,880 B, at least 708 packets | 2,316,272 B, at least 568 packets |
+
+This experiment uses a trusted local ledger, clock and synthetic WebAuthn credentials. Admission reveals which asset and amount move into escrow. The committee certificate authenticates the clear allocation. The host constructs and publishes the output notes. A persistent implementation must atomically commit reserve consumption, delivery availability and pool changes, retain refund capacity and ensure wallets receive their openings before funds become unavailable. The separate inference regression and demos still use trusted external reserves. No SBF fee or settlement claim follows from this native test.
 
 ## Refund after the auction book disappears
 
