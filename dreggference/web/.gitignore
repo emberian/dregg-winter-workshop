@@ -2,3 +2,4 @@ node_modules/
 dist/
 wasm/target/
 *.log
+explorer/verify/target/

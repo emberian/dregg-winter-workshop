@@ -9,11 +9,14 @@
     "prebuild": "npm run build:wasm",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "build:wasm": "bash scripts/build-wasm.sh",
+    "build:wasm": "bash scripts/build-wasm.sh && bash scripts/build-explorer.sh",
     "check": "tsc --noEmit"
   },
   "devDependencies": {
     "typescript": "~5.9.3",
     "vite": "^7.3.1"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.0.1"
   }
 }

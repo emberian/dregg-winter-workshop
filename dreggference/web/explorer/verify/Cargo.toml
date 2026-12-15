@@ -1,0 +1,18 @@
+[package]
+name = "dregg-explorer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dsig-solana-wire = { path = "../../../../dsig-v2/crates/dsig-solana-wire", features = ["std"] }
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+lto = true
+strip = true

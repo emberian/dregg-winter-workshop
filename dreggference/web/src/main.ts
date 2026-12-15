@@ -183,7 +183,9 @@ function renderRecentTransactions(): void {
     try {
       const link = document.createElement("a");
       link.className = "transaction-link";
-      link.href = explorerTransactionUrl(signature);
+      const external = explorerTransactionUrl(signature);
+      link.href = objectString(entry, "kind")?.startsWith("flash_swap_")
+        ? "/explorer/#" + signature : external;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       const label = document.createElement("span");

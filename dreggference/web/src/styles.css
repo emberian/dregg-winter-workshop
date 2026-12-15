@@ -289,3 +289,10 @@ dialog form > label { margin: 1rem 0; }
 }
 .lab-trigger { border: 0; background: transparent; color: var(--dim); font: .7rem var(--mono); padding: 0 .2rem; opacity: .45; }
 .lab-trigger:hover, .lab-trigger:focus-visible { opacity: 1; color: var(--mint); }
+
+.topbar-right > a { font-size: .86rem; }
+@media (max-width: 580px) {
+  .topbar-right { gap: .6rem; }
+  .topbar-right > a { font-size: .76rem; }
+  .topbar-right > a span { display: none; }
+}
