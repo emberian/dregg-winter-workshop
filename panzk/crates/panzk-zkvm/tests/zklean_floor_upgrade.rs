@@ -4,10 +4,16 @@
 //! rule-hiding zkHOL proofs of the same gate's case table on `zkhol_semvm.sembook`.
 
 use dsig_binfield::BinZkProfile;
+use dsig_field::rng::XofRng;
+use dsig_hypergraph::kernel_receipt::{pinned, prove_compute};
+use dsig_hypergraph::pancake_catena_weld::Val;
 use dsig_slab::zk::ZkPcsMode;
+use panzk_zkvm::agent_continuation::{AgentPendingForm, ToolCallSpec, ToolEvidence, UmemBoundary, resume_message};
 use panzk_zkvm::bushel_host::*;
+use panzk_zkvm::co_receipt::HolePredicate;
 use panzk_zkvm::floor_checker::*;
 use panzk_zkvm::floor_hol::{GateStep, HolGateStatement, upgrade_gate_dag};
+use panzk_zkvm::prefix_umem::BitPrefix;
 use panzk_zkvm::zkhol::sample_dag;
 use panzk_zkvm::zklean::{self, ZkLeanTables, parse_zlpub};
 use panzk_zkvm::zolean::{
@@ -109,6 +115,73 @@ fn upgrade_call(k: &MacKeyring, seq: u64, table: &[MethodEntry], cert: Vec<u8>) 
 /// The layout of the class's instances; no upgrade here changes it.
 const LAYOUT: Digest50 = [1; 50];
 
+/// A valid floor proof can still strand a live call. Keep one call pinned
+/// to the old circuit while a verified Catena answer waits for the new one.
+fn pending_upgrade<F: FloorChecker>(
+    host: &mut BushelHost<MacKeyring, F>,
+    keys: &MacKeyring,
+    class: &MetaState,
+    upgrade: &FloorCert,
+    call: &SignedCall,
+) -> (AgentPendingForm, ToolEvidence, Vec<u8>) {
+    let sign = |who, digest: Digest50| keys.tag(who, &host_bound_message(&DEFAULT_LOCAL_HOST_ID, &digest)).unwrap();
+    let boundary = UmemBoundary::genesis([0x39; 50]);
+    let open = sign(PAYER, agent_open_message(PAYER, TAB_BUSHEL, 2, &boundary));
+    host.open_agent_instance(PAYER, TAB_BUSHEL, 2, boundary.clone(), &open).unwrap();
+    let kernel = pinned::catena_group_delta().unwrap();
+    let digest = host.register_region_kernel(kernel.clone());
+    let args = [7, 3, 5, 77, 210, 220, 17, 29, 31, 41, 2, 3, 11, 13, 19, 23, 128, 64];
+    let form = |id: u8, expiry| AgentPendingForm {
+        owner: PAYER,
+        bushel_id: TAB_BUSHEL,
+        instance_id: 2,
+        pre_boundary: boundary.clone(),
+        tool_use_id: vec![id],
+        spec: ToolCallSpec::Kernel { kernel: digest, args: args.to_vec() },
+        result_cell: BitPrefix::from_bits([true, false, id == 2]),
+        membrane_vk: None,
+        hole_predicate: HolePredicate::default(),
+        bounds: None,
+        expiry_era: Some(expiry),
+        parent: None,
+        profile: FLOOR_PROFILE,
+        mode: ZkPcsMode::Uniform,
+    };
+    let old = form(1, 1);
+    let future = form(2, 100);
+    let old_method = &class.method_table[1];
+    assert_eq!(old_method.selector, upgrade.table[1].selector);
+    assert_ne!(old_method.circuit, upgrade.table[1].circuit);
+    for (pending, method) in [(&old, old_method), (&future, &upgrade.table[2])] {
+        let message = agent_handler_message(pending, method);
+        let owner = sign(PAYER, message);
+        let controller = sign(ADMIN, message);
+        assert!(host.suspend_agent_for_method(pending, method, &owner, &owner).is_err());
+        assert!(host.suspend_agent_for_method(pending, method, &controller, &controller).is_err());
+        let different = MethodEntry { reads_era: !method.reads_era, ..*method };
+        assert!(host.suspend_agent_for_method(pending, &different, &owner, &controller).is_err());
+        let id = host.suspend_agent_for_method(pending, method, &owner, &controller).unwrap();
+        assert_eq!(id, pending.digest());
+    }
+    let id = future.digest();
+    let proof = prove_compute(&kernel, &args.map(Val::W), &id, &mut XofRng::from_seed([42; 32])).unwrap();
+    let evidence = ToolEvidence::Kernel(Box::new(proof));
+    host.park_agent_reply(TAB_BUSHEL, 2, &id, &evidence).unwrap();
+    let tag = sign(PAYER, resume_message(&future, &evidence, None));
+    assert!(host.resume_parked_agent(TAB_BUSHEL, 2, &id, None, &tag).is_err());
+    let rejected = host.upgrade_bushel_vk(call).unwrap();
+    assert_eq!(rejected.refusal(), Some(Refusal::Meta(MetaRefusal::PendingHandler)));
+    assert_eq!(host.class(TAB_BUSHEL), Some(class));
+    assert_eq!(host.class_seq(TAB_BUSHEL), Some(1));
+    assert_eq!(host.agent_pending_holes(TAB_BUSHEL, 2).unwrap().len(), 2);
+    assert_eq!(host.agent_boundary(TAB_BUSHEL, 2), Some(&boundary));
+    assert_eq!(host.agent_parked_reply(TAB_BUSHEL, 2, &id), Some(&evidence));
+    host.set_anchor(AnchorView { root_era: 2, now_era: 2 });
+    assert_eq!(host.evict_expired_agent_holes(TAB_BUSHEL, 2, 0), vec![old.digest()]);
+    assert_eq!(host.agent_pending(TAB_BUSHEL, 2), Some(&future));
+    (future, evidence, tag)
+}
+
 /// Register a class certified by `genesis`, open an escrow, refuse every certificate of `refused`,
 /// then accept `upgrade`: same bushel, same instance, same asset id.
 fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &FloorCert, upgrade: &FloorCert, refused: &[(&str, FloorCert)]) {
@@ -180,8 +253,11 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
     assert_eq!(h.class(TAB_BUSHEL), Some(&class0));
     assert_eq!(h.class_seq(TAB_BUSHEL), Some(1));
 
-    // The honest upgrade.
-    let r = h.upgrade_bushel_vk(&upgrade_call(&k, 1, &upgrade.table, upgrade.to_bytes())).unwrap();
+    // The ZkLean example changes the installed circuit. Retry the identical
+    // signed call after the only incompatible obligation has expired.
+    let call = upgrade_call(&k, 1, &upgrade.table, upgrade.to_bytes());
+    let pending = (genesis.table != upgrade.table).then(|| pending_upgrade(&mut h, &k, &class0, upgrade, &call));
+    let r = h.upgrade_bushel_vk(&call).unwrap();
     assert!(r.accepted().is_some());
     let class = h.class(TAB_BUSHEL).unwrap();
     assert_eq!(class.vk, table_digest(&upgrade.table));
@@ -190,6 +266,16 @@ fn upgrade_flow<F: FloorChecker>(checker: F, floor_spec: Digest50, genesis: &Flo
     assert_eq!(h.class_seq(TAB_BUSHEL), Some(2));
     assert_eq!(h.tab(TAB_BUSHEL, 1), Some(&escrow));
     assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().asset, TAB_BUSHEL);
+    if let Some((future, evidence, tag)) = pending {
+        let id = future.digest();
+        assert_eq!(h.agent_parked_reply(TAB_BUSHEL, 2, &id), Some(&evidence));
+        let post = future.pre_boundary.write(&future.result_cell, &future.spec, &evidence.output_digest()).unwrap();
+        let submitted = h.resume_parked_agent(TAB_BUSHEL, 2, &id, None, &tag).unwrap();
+        assert_eq!(submitted.accepted().unwrap().next_commit, post.root());
+        assert_eq!(h.agent_boundary(TAB_BUSHEL, 2), Some(&post));
+        assert_eq!(h.agent_parked_reply(TAB_BUSHEL, 2, &id), None);
+        assert!(h.resume_parked_agent(TAB_BUSHEL, 2, &id, None, &tag).is_err());
+    }
     assert!(h.verify_log());
 }
 
