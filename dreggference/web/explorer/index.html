@@ -109,10 +109,31 @@
           <div id="chosen">
             <strong id="position"></strong><a id="event" target="_blank" rel="noreferrer"></a>
           </div>
+          <p id="running"></p>
           <p id="resources"></p>
         </section>
         <section>
-          <small>05 &nbsp; / &nbsp; EVIDENCE</small>
+          <small>05 &nbsp; / &nbsp; SETTLEMENT CAPITAL</small>
+          <h2>What stays locked after a fill?</h2>
+          <div id="capital">
+            <div><small>Retained per fill</small><strong id="retained"></strong>
+              <a id="marker" target="_blank" rel="noreferrer">Spent-order marker ↗</a></div>
+            <div><small>Released at close</small><strong id="released"></strong>Proof staging account</div>
+            <div><small id="feeScope"></small><strong id="fees"></strong>Network fees paid</div>
+          </div>
+          <p>The nullifier marks this order as spent. Its account balance remains on Devnet after
+             settlement. The protocol has no scheduled epoch refund for this marker.</p>
+          <div id="forecast">
+            <label for="fills">Settled fills</label>
+            <input id="fills" type="range" min="1" max="10000" value="1000" />
+            <output id="growth" for="fills"></output>
+          </div>
+          <p>Projection assumes one new marker per fill at the observed funding level.
+             Sequential fills can reuse released SOL. Concurrent proofs each need their own stage.
+             Pool setup, shared verifier accounts and traded assets are excluded.</p>
+        </section>
+        <section>
+          <small>06 &nbsp; / &nbsp; EVIDENCE</small>
           <h2>Check the source</h2>
           <p id="limits"></p>
           <div class="controls">

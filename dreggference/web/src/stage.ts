@@ -1,6 +1,6 @@
 import type { Event as StageEvent } from "./coreceipt";
 
-type Cost = { phase: string; cu: number; fee: number; end: number };
+type Cost = { stage?: number; phase: string; cu: number; fee: number; end: number };
 export type Archive = { rows: Cost[]; sha256: string };
 const num = (n: number) => n.toLocaleString("en-US");
 export function stage(
@@ -8,7 +8,6 @@ export function stage(
   archive: Archive | undefined,
   fee: number,
   cu: number,
-  released: number,
 ) {
   const el = (id: string) => document.getElementById(id)!;
   const rail = el("rail"),
@@ -72,6 +71,9 @@ export function stage(
       " s · slot " +
       num(e.slot) +
       (row ? " · " + labels[row.phase] + " · " + num(row.cu) + " CU" + bytes : "");
+    el("running").textContent = row?.stage === undefined ? "" :
+      "After #" + num(i + 1) + " · " + num(row.stage) + " lamports in stage · " +
+      num(sum(rows.slice(0, i + 1), "fee")) + " lamports paid so far";
     const a = el("event") as HTMLAnchorElement;
     a.href = "https://explorer.solana.com/tx/" + encodeURIComponent(e.signature) + "?cluster=devnet";
     a.textContent = e.signature.slice(0, 9) + "…" + e.signature.slice(-8) + " ↗";
@@ -82,9 +84,7 @@ export function stage(
     (archive
       ? "Whole operation · " + num(sum(rows, "cu")) + " CU and " + num(sum(rows, "fee"))
       : "Final transaction · " + num(cu) + " CU and " + num(fee)) +
-    " lamports in fees. Another " +
-    num(released) +
-    " lamports held in the stage were released at close.";
+    " lamports in fees.";
 }
 
 let worker: Worker | undefined;
