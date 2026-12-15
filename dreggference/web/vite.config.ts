@@ -22,6 +22,7 @@ export default defineConfig({
   },
   build: {
     target: "es2022",
+    rollupOptions: { input: ["index.html", "explorer/index.html"] },
     sourcemap: false,
     assetsInlineLimit: 0,
   },

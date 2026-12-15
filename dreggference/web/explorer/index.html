@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Dregg · Protocol explorer</title>
+    <link href="/src/explorer.css" rel="stylesheet" />
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a href="/">◈ &nbsp; DreggFi</a><span>/ &nbsp; Protocol explorer</span><small>Solana Devnet</small>
+      </nav>
+    </header>
+    <main>
+      <form>
+        <label for="sig">CoReceipt swap</label
+        ><input
+          id="sig"
+          placeholder="Paste a Devnet transaction signature"
+          spellcheck="false"
+          autocomplete="off"
+        /><button>Inspect ↗</button><a href="/explorer/">Example</a>
+      </form>
+      <div id="notice" role="status">Reading transaction…</div>
+      <article hidden>
+        <section class="top">
+          <div>
+            <small>01 &nbsp; / &nbsp; SHIELDED INPUT · PUBLIC EXECUTION</small>
+            <h1><span id="sold"></span> <i>→</i> <span id="bought"></span></h1>
+            <p id="terms"></p>
+          </div>
+          <a id="tx" target="_blank" rel="noreferrer">Settlement on Solana ↗</a>
+        </section>
+        <section class="flow">
+          <div>
+            <small>Pool5 · Input</small>
+            <h3>Consume order</h3>
+            <p>The nullifier marks the order used. The fill does not identify the input leaf.</p>
+            <code id="nf"></code>
+          </div>
+          <div>
+            <small>Verifier · PQVERF02</small>
+            <h3 id="compress"></h3>
+            <p id="tier"></p>
+            <code id="vk"></code>
+          </div>
+          <div>
+            <small>Market · Atomic swap</small>
+            <h3>Exchange assets</h3>
+            <p id="exchange"></p>
+            <code id="venue"></code>
+          </div>
+          <div>
+            <small>Pool5 · Output</small>
+            <h3 id="leaf"></h3>
+            <p id="path"></p>
+            <code id="cm"></code>
+          </div>
+        </section>
+        <section id="verify" hidden>
+          <small>LOCAL REPLAY &nbsp; / &nbsp; EVERYDAY80</small>
+          <h2>Run the verifier yourself</h2>
+          <p>
+            Replay the reconstructed proof with the frozen key in a dedicated WebAssembly worker. Flip one bit
+            in a temporary copy to test rejection. No wallet or signature required.
+          </p>
+          <div class="controls">
+            <button id="run">Verify proof</button><button id="flip">Flip one bit &amp; verify</button>
+            <a href="/coreceipt-proof.bin" download>Proof ↓</a><a href="/coreceipt-vk.bin" download>Key ↓</a>
+          </div>
+          <p id="verdict" aria-live="polite"></p>
+        </section>
+        <section class="pair">
+          <div>
+            <small>02 &nbsp; / &nbsp; RECEIPT MICROSCOPE</small>
+            <h2>What did the proof bind?</h2>
+            <p>
+              These 80 bytes came back from the verifier inside the fill. Select a field to see its meaning.
+            </p>
+            <div id="bytes" aria-label="Hexadecimal verifier receipt"></div>
+            <div id="meaning" aria-live="polite"></div>
+          </div>
+          <div>
+            <small>03 &nbsp; / &nbsp; REPLAY THE PUBLIC STATEMENT</small>
+            <h2>Change the delivery</h2>
+            <p>
+              Rebuild the 50 public words with the solver, order terms, nullifier and output commitment held
+              fixed. Everything here runs locally.
+            </p>
+            <div id="tweak">
+              <button id="minus">−1 unit</button><output id="amount"></output
+              ><button id="reset">Reset</button>
+            </div>
+            <div class="digest">
+              <small>Computed statement root</small><code id="digest"></code
+              ><strong id="match" aria-live="polite"></strong>
+            </div>
+          </div>
+        </section>
+        <section id="journey">
+          <small>04 &nbsp; / &nbsp; PROOF STAGING</small>
+          <h2 id="span"></h2>
+          <p id="caption"></p>
+          <div id="cost"></div>
+          <div id="rail"></div>
+          <input type="range" id="cursor" min="0" aria-label="Select staging transaction" />
+          <div id="chosen">
+            <strong id="position"></strong><a id="event" target="_blank" rel="noreferrer"></a>
+          </div>
+          <p id="resources"></p>
+        </section>
+        <section>
+          <small>05 &nbsp; / &nbsp; EVIDENCE</small>
+          <h2>Check the source</h2>
+          <p id="limits"></p>
+          <div class="controls">
+            <button id="rpc">Refresh from Devnet RPC</button
+            ><a id="download" download="coreceipt.json">Download evidence ↓</a>
+          </div>
+          <details>
+            <summary>Public identifiers and roots</summary>
+            <dl id="ids"></dl>
+          </details>
+        </section>
+      </article>
+    </main>
+    <footer><a href="/">← Wallet</a><span>DreggFi &nbsp; / &nbsp; CoReceipt v1</span></footer>
+    <script type="module" src="/src/explorer.ts"></script>
+  </body>
+</html>
