@@ -93,4 +93,27 @@ __pycache__/
 *.swp
 *.swo
 *~
+
+# Foundry / EVM build outputs & regenerable proof/VK test fixtures
+**/out/
+**/cache/
+broadcast/
+**/broadcast/
+lcov.info
+dreggference/evm/test/fixtures/*
+!dreggference/evm/test/fixtures/SUMMARY.md
+
+# Node / Vite / Playwright
+**/node_modules/
+**/dist/
+playwright-report/
+test-results/
+
+# Local secrets & deployer wallets
+.env
+.env.*
+!**/.env.example
+*deployer*.json
+
 panzk/crates/panzk-zkvm/artifacts
+dreggference/evm/artifacts
