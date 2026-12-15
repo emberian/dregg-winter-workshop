@@ -13,6 +13,9 @@ use dreggference_wire::interchain::{EscrowLifecycle, InterchainSettlementVerifie
 use dsig_field::keccak::keccak256;
 
 pub const SCHEMA_ESCROW_OUTCOME_V1: u64 = u64::from_le_bytes(*b"XCESCR01");
+/// An open-solver settlement additionally commits the successful origin
+/// credit's full payout account. Legacy and refund observations remain v1.
+pub const SCHEMA_OPEN_SOLANA_PAYOUT_V1: u64 = u64::from_le_bytes(*b"XCSOLP01");
 /// Scalar outcome codes match the vault's terminal escrow statuses.
 pub const SETTLED_TO_SOLVER: i128 = 2;
 pub const REFUNDED_TO_MAKER: i128 = 3;
@@ -114,12 +117,14 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
                 rec.check_live(registry, now_era)?;
                 return Ok(None);
             }
-            EscrowLifecycle::SettledToSolver => SETTLED_TO_SOLVER,
+            EscrowLifecycle::SettledToSolver | EscrowLifecycle::SettledOpenSolana { .. } => {
+                SETTLED_TO_SOLVER
+            }
             EscrowLifecycle::RefundedToMaker => REFUNDED_TO_MAKER,
         };
         let header = rec.header.clone();
         let membranes = rec.membrane_stack.clone();
-        let digest = keccak256(
+        let common = keccak256(
             &[
                 b"DRG/LAIR/ESCROW/RESULT/v1".as_slice(),
                 &words_bytes(&header.payload_words()),
@@ -127,6 +132,20 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
             ]
             .concat(),
         );
+        let (schema, digest) = match status {
+            EscrowLifecycle::SettledOpenSolana { payout_account } => (
+                SCHEMA_OPEN_SOLANA_PAYOUT_V1,
+                keccak256(
+                    &[
+                        b"DRG/LAIR/ESCROW/SOLANA-PAYOUT/v1".as_slice(),
+                        &common,
+                        &payout_account,
+                    ]
+                    .concat(),
+                ),
+            ),
+            _ => (SCHEMA_ESCROW_OUTCOME_V1, common),
+        };
         let words = std::array::from_fn(|i| {
             u64::from_le_bytes(digest[8 * i..8 * i + 8].try_into().unwrap())
         });
@@ -151,7 +170,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
                     }
                     Ok(ZoleanBusWitness {
                         direction: BusPortDir::Export,
-                        schema: SCHEMA_ESCROW_OUTCOME_V1,
+                        schema,
                         payload_words,
                         salt,
                     }
