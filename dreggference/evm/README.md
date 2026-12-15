@@ -159,20 +159,42 @@ those values.
 | [Merkle opening](test/Jsp2Tree.t.sol) | 32,385,074 | 58 expanded leaves, 591 sibling digests, 648 internal hashes. The caller supplies indices and root. |
 | [Polynomial terminal](test/BinPcsTerminal.t.sol) | 6,573,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
 | [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
-| [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 2,334,296 | Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 2,213,366. |
+| [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 1,887,110 | n14 Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 1,767,394 in the same runtime. |
 
 **Direct route.** The native hash experiment changes the hash and
 implementation together. It does not establish a security bound, create a
 new full commitment or fix binary-field arithmetic costs. Even a free
-Merkle check leaves an expensive binary polynomial verifier. The prime-field
-route uses two 32-bit limbs per word and a public prefix padded to 128 cells.
-A challenge derived after commitment binds that prefix. A second valid
-opening for a different first limb fails the public check. The verifier
-still needs range and bitwise constraints, private rows, the actual Keccak
-relations, and their wiring to the same commitment. The first useful cost
-test is a complete six-round segment including limb decomposition, selector
-evaluation and its share of the final opening. Keep a direct one-user path.
-The Johnson128 accounting and Standard128 accounting differ.
+Merkle check leaves an expensive binary polynomial verifier.
+
+The [prime-field fixture](../crates/dreggference-wire/src/jsp2_whir.rs)
+splits each 64-bit word into two 32-bit limbs. The 44 public words occupy
+88 cells padded to 128. The other 6,132 words bring the total to **12,392
+cells**, fitting a 2¹⁴ table. The [verifier](../lean/Dreggference/Evm/Jsp2WhirPublic.lean)
+pins folds 5/3/2 with 25/17/15 queries. A challenge derived after commitment
+binds the public prefix. A valid opening for a different first limb fails
+the public check. The private rows remain unconstrained.
+
+The [calldata model](../crates/dreggference-wire/src/jsp2_whir.rs) batches
+all 180 six-round segments with sign-encoded bits and the current Libra
+degree padding. The direct GKR messages take 90,720 B. Sharing column
+corrections and splitting χ into AND and XOR gives 79,440 B, or 75,717 B
+with 61-bit packing. Adding the existing 43,136 B opening puts even that
+packed sample at **4,750,370 gas** on the Osaka calldata floor alone. This
+uses seeded masks over zero summands to model byte frequencies. It excludes
+wiring, mask claims, bit decomposition and execution. Exact-degree messages
+could take 59,520 B but require a new hiding argument and today's mask
+disclosures add 13,680 B. Screen other designs from the repository root with
+`cargo test -p dreggference-wire --features evm-whir-fixtures --lib -- quarter_calldata_screen --nocapture`.
+
+Keep the binary proof as the complete local spending check. Evaluate WHIR
+as an EVM option by proving a six-round Keccak segment over the same
+commitment, including limb ranges, bit operations, wiring and selectors.
+Require rejection of an incorrect intermediate state with correct public
+inputs. Measure the incremental calldata and execution gas including changes
+to the shared opening. Recompute the table size once the extra witness cells
+are known. Compare a single spend against the [receipt budget](COMPARISON.md#target-for-the-terminal-verifier)
+before counting any batching savings. Johnson128 and Standard128 use
+different security accounting.
 
 **Recursive route.** The [tree subproof](../crates/dreggference-wire/tests/jspq_recursive_tree.rs)
 constrains the real 880 Keccak-p12 permutations and their wiring. On the

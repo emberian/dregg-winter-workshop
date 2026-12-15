@@ -25,11 +25,11 @@ pub const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244;
 pub const DOM_DRGLINK_B: u64 = 0x0000_3176_2F53_5542;
 
 /// Domain separators matching `DreggFiTypes.sol` byte-for-byte.
-pub const EVM_POOL_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/EVM/SCOPE/v1";
+pub const EVM_POOL_SCOPE_DOMAIN: &[u8] = crate::pool5_joinsplit_evm::EVM_SCOPE_TAG;
 pub const SPINE_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/SPINE/SCOPE/v1";
 pub const PQTLSN_SCOPE_DOMAIN: &[u8] = b"DRGPOOL5/PQTLSN/SCOPE/v1";
-pub const EVM_NOTE_TAG: &[u8; 7] = b"DRGPN5K";
-pub const EVM_QUAD_NODE_TAG: &[u8; 7] = b"DRGQN5K";
+pub use crate::pool5_joinsplit_evm::EVM_NOTE_TAG;
+pub use crate::pool5_joinsplit_evm::EVM_NODE_TAG as EVM_QUAD_NODE_TAG;
 pub const EVM_NULLIFIER_TAG: &[u8; 7] = b"DRGNF5K";
 pub const EVM_PROCEEDS_SALT_DOMAIN: &[u8] = b"DRGCOREC/EVM/PSALT/v1";
 pub const EVM_REMAINDER_SALT_DOMAIN: &[u8] = b"DRGCOREC/EVM/RSALT/v1";
@@ -112,9 +112,7 @@ fn keccak_cat_512(parts: &[&[u8]]) -> [u8; 32] {
 
 /// Domain-separated EVM `DreggFiVault` `poolScope`, bit-identical to `DreggFiTypes.evmPoolScope`:
 /// `keccak256("DRGPOOL5/EVM/SCOPE/v1" || chain_id_be8 || vault_addr_20 || pool_id_32)`.
-pub fn evm_pool_scope(chain_id: u64, vault_addr: &[u8; 20], pool_id: &[u8; 32]) -> [u8; 32] {
-    keccak_cat_512(&[EVM_POOL_SCOPE_DOMAIN, &chain_id.to_be_bytes(), vault_addr, pool_id])
-}
+pub use crate::pool5_joinsplit_evm::evm_pool_scope;
 
 /// Canonical Solana `DRGPOOL5` `pool_scope` (reuses `crate::pool5::pool5_scope`).
 pub fn solana_pool_scope(
@@ -151,33 +149,8 @@ pub fn evm_asset_from_token(token_addr: &[u8; 20]) -> [u8; 32] {
 
 /// `DRGPOOL5`-compatible shielded note for EVM pure-Keccak custody (`amount: u128` fits both
 /// 18-decimal wei and Solana 64-bit lamports/SPL units losslessly).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EvmDreggFiNote {
-    pub asset: [u8; 32],
-    pub amount: u128,
-    pub owner_root: [u8; 32],
-    pub app_tag: [u8; 32],
-    pub salt: [u8; 24],
-}
-
-impl EvmDreggFiNote {
-    /// Bit-identical to `DreggFiTypes.noteCommitment`.
-    pub fn commitment(&self) -> [u8; 32] {
-        keccak_cat_512(&[
-            EVM_NOTE_TAG,
-            &self.asset,
-            &self.amount.to_be_bytes(),
-            &self.owner_root,
-            &self.app_tag,
-            &self.salt,
-        ])
-    }
-}
-
-/// Bit-identical to `DreggFiTypes.quadNodeHash`.
-pub fn evm_quad_node_hash(children: &[[u8; 32]; 4]) -> [u8; 32] {
-    keccak_cat_512(&[EVM_QUAD_NODE_TAG, &children[0], &children[1], &children[2], &children[3]])
-}
+pub use crate::pool5_joinsplit_evm::EvmNote as EvmDreggFiNote;
+pub use crate::pool5_joinsplit_evm::evm_quad_node as evm_quad_node_hash;
 
 /// Empty-subtree roots `zeros[0..=EVM_QUAD_DEPTH]` matching `DreggFiVault.zeroHashes`.
 pub fn evm_quad_zero_hashes() -> [[u8; 32]; EVM_QUAD_DEPTH + 1] {
@@ -406,7 +379,7 @@ pub struct CrossChainCoReceiptTerms {
 }
 
 impl CrossChainCoReceiptTerms {
-    /// Exact canonical packed byte length (`384 B`, matching Solidity `abi.encodePacked` field order).
+    /// Exact canonical packed byte length (`376 B`, matching Solidity `abi.encodePacked` field order).
     pub const LEN: usize = 32 * 9 + 16 * 2 + 8 + 48;
 
     pub fn validate(&self) -> Result<(), InterchainError> {
@@ -426,7 +399,7 @@ impl CrossChainCoReceiptTerms {
         Ok(())
     }
 
-    /// Encode in exact Solidity `abi.encodePacked` big-endian field layout (`384 B`).
+    /// Encode in exact Solidity `abi.encodePacked` big-endian field layout (`376 B`).
     pub fn encode(&self) -> [u8; Self::LEN] {
         let mut out = [0u8; Self::LEN];
         let mut p = 0usize;
@@ -516,18 +489,58 @@ impl CrossChainCoReceiptTerms {
         keccak_cat_512(&[XC_FILLKEY_DOMAIN, &id, &self.target_chain_scope])
     }
 
-    /// Deterministic B1-hardened target EVM `BuyProceedsNote` commitment for `buy_delivered`.
+    /// Recover the vault note from the actual amount received by the target.
+    /// The opening is derivable from public terms. Spending still needs the
+    /// key for `receive_precommit`. Check inclusion under a published root.
+    pub fn evm_proceeds(&self, delivered: u128) -> EvmDreggFiNote {
+        let salt = evm_derive_proceeds_salt(&self.fill_key(), &self.origin_nullifier, &self.target_chain_scope);
+        EvmDreggFiNote::standard(self.buy_asset, delivered, self.receive_precommit, salt)
+    }
+
     pub fn expected_evm_target_proceeds_cm(&self, buy_delivered: u128) -> [u8; 32] {
-        let fk = self.fill_key();
-        let salt = evm_derive_proceeds_salt(&fk, &self.origin_nullifier, &self.target_chain_scope);
-        EvmDreggFiNote {
-            asset: self.buy_asset,
-            amount: buy_delivered,
-            owner_root: self.receive_precommit,
-            app_tag: [0u8; 32],
-            salt,
+        self.evm_proceeds(buy_delivered).commitment()
+    }
+
+    /// Build target fill calldata and the corresponding note. Use the exact
+    /// delivered amount as msg.value for native ETH and zero for ERC-20.
+    /// This checks terms only. It does not attest origin funding or finality.
+    pub fn evm_target_fill(
+        &self, target_scope: &[u8; 32], delivered: u128, solver_recipient: &[u8; 20],
+    ) -> Result<([u8; 516], EvmDreggFiNote), InterchainError> {
+        self.validate()?;
+        if self.target_chain_scope != *target_scope {
+            return Err(InterchainError::ScopeMismatch);
         }
-        .commitment()
+        // An EVM buy asset is either native ETH or a left-padded token address.
+        // The origin asset can still be a full 32-byte Solana mint.
+        if !is_zero_bytes(&self.buy_asset[..12]) {
+            return Err(InterchainError::InvalidTerms);
+        }
+        if delivered < self.min_buy_amount {
+            return Err(InterchainError::ShortfallBuyDelivered);
+        }
+        let note = self.evm_proceeds(delivered);
+        if self.target_proceeds_cm != [0; 32] && self.target_proceeds_cm != note.commitment() {
+            return Err(InterchainError::ProceedsCommitmentMismatch);
+        }
+        // Same fourteen static ABI words as DreggFiVaultCrossChain. Numeric
+        // fields are right aligned, the final bytes16 of commit48 is left aligned.
+        let mut call = [0; 516];
+        call[..4].copy_from_slice(&[0x11, 0xd4, 0x6f, 0xda]);
+        for (slot, bytes) in call[4..].chunks_exact_mut(32).zip([
+            self.origin_chain_scope, self.target_chain_scope, self.origin_nullifier, self.sell_asset,
+            [0; 32], self.buy_asset, [0; 32], self.receive_precommit, self.owner_root, self.target_proceeds_cm,
+        ]) {
+            slot.copy_from_slice(&bytes);
+        }
+        call[148..164].copy_from_slice(&self.sell_amount.to_be_bytes());
+        call[212..228].copy_from_slice(&self.min_buy_amount.to_be_bytes());
+        call[348..356].copy_from_slice(&self.expiry_timestamp.to_be_bytes());
+        call[356..404].copy_from_slice(&self.drglink_bus_commit48);
+        call[420..452].copy_from_slice(&self.nonce);
+        call[468..484].copy_from_slice(&delivered.to_be_bytes());
+        call[496..516].copy_from_slice(solver_recipient);
+        Ok((call, note))
     }
 }
 
@@ -1011,7 +1024,7 @@ mod tests {
         let spine_scope = layerless_spine_scope(&[0x66; 32], &[0x77; 32]);
 
         let bus_commit48 = drglink_bus_commit48(3, [10, 20, 30, 40], [1, 2, 3, 4]);
-        let mut terms = CrossChainCoReceiptTerms {
+        let terms = CrossChainCoReceiptTerms {
             origin_chain_scope: sol_scope,
             target_chain_scope: evm_scope,
             origin_nullifier: [0x88; 32],
@@ -1026,9 +1039,35 @@ mod tests {
             drglink_bus_commit48: bus_commit48,
             nonce: [0xCC; 32],
         };
-        terms.target_proceeds_cm = terms.expected_evm_target_proceeds_cm(terms.min_buy_amount);
-
-        // Wire round-trip parity (384 B exact).
+        let delivered = terms.min_buy_amount + 1;
+        let solver = [0x12; 20];
+        assert_eq!(
+            terms.evm_target_fill(&sol_scope, delivered, &solver),
+            Err(InterchainError::ScopeMismatch)
+        );
+        assert_eq!(
+            terms.evm_target_fill(&evm_scope, delivered - 2, &solver),
+            Err(InterchainError::ShortfallBuyDelivered)
+        );
+        let bad_asset = CrossChainCoReceiptTerms { buy_asset: [1; 32], ..terms };
+        assert_eq!(
+            bad_asset.evm_target_fill(&evm_scope, delivered, &solver),
+            Err(InterchainError::InvalidTerms)
+        );
+        let (data, note) = terms.evm_target_fill(&evm_scope, delivered, &solver).unwrap();
+        assert_eq!(note.amount, delivered);
+        assert_eq!(note.owner_root, terms.receive_precommit);
+        assert_eq!(&data[496..], &solver);
+        assert_eq!(&data[356..404], &bus_commit48);
+        assert_eq!(note.commitment(), terms.expected_evm_target_proceeds_cm(delivered));
+        // A post-hoc pin changes the intent ID, fill key and note salt.
+        // Keep the original terms for the simulated origin settlement.
+        let bad = CrossChainCoReceiptTerms { target_proceeds_cm: note.commitment(), ..terms };
+        assert_eq!(
+            bad.evm_target_fill(&evm_scope, delivered, &solver),
+            Err(InterchainError::ProceedsCommitmentMismatch)
+        );
+        // Wire round-trip parity (376 B exact).
         let enc = terms.encode();
         assert_eq!(CrossChainCoReceiptTerms::decode(&enc), Some(terms));
 
@@ -1042,7 +1081,7 @@ mod tests {
             intent_id: id,
             fill_key: terms.fill_key(),
             asset: INTERCHAIN_NATIVE_ASSET,
-            recipient: [0x50; 20],
+            recipient: solver,
             amount: 0,
             payout_nonce: [0xD1; 32],
             fill_timestamp: 1_700_001_000, // strictly before expiry

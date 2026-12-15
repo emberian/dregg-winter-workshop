@@ -6,14 +6,15 @@ import Dreggference.Evm.WhirKeccakVerifier
 # Public-input subclaim for a direct prime-field d16 JoinSplit
 
 `jsp2WhirPublic(bytes32,bytes)` takes the expected vault digest and the
-eleven packed public words followed by one n16 Johnson128 ZK opening.
-It returns the verified opening digest. No binary proof or private inputs
+eleven packed public words followed by one n14 Johnson128 ZK opening.
+It returns the verified opening digest. The control selector
+`verifyWhirOpening` checks only the underlying opening for the same key. No binary proof or private inputs
 are passed to this contract.
 
 In the proposed table, each JSP2 u64 is two little-endian u32 limbs in Fp.
 Cells 0..87 hold the 44 public u64s, cells 88..127 are zero and the remaining
 6,132 trace words start at cell 128. After committing, sample seven Ext5
-coordinates bound to context, root and tree nonce. Fix the other nine
+coordinates bound to context, root and tree nonce. Fix the other seven
 coordinates to zero. Equality at this point checks the public subcube by
 multilinear polynomial identity testing. For a fixed unequal subcube the
 uniform independent point error is at most 7 / |Ext5|, before Fiat–Shamir
@@ -28,9 +29,12 @@ namespace Dreggference.Evm.Jsp2WhirPublic
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl WhirKeccak
 
-private def ps := WhirKeccak.Kat.profiles.filter (·.name == "n16_johnson128_zk")
-#guard ps.length == 1
-private def key := (ps.map vkOf).headD 0
+private def profile : WhirKeccak.Kat.Profile :=
+  { name := "jsp2_n14_johnson128_zk", vk := 0x8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459, numVars := 14, zk := true, vars := 15, blindCells := 1120, maskDim := 547,
+    regimeTag := 4, ood0 := 2, grind := 20, finalVars := 5, finalDim := 18,
+    rounds := [(5, 23, 25, 1), (3, 22, 17, 1), (2, 21, 15, 0)] }
+#guard profileFits profile && vkOf profile == profile.vk
+private def key := profile.vk
 private def pub := 100
 private def proof := pub + 352
 private def point := proof + 68
@@ -65,7 +69,7 @@ private def link : EvmStmt :=
       xCopy (gv vU) (c T2), inc vU 160, inc vS 8]),
     forUp vJ (c 44) (c 64) (seqList [xZero (gv vU), inc vU 160]),
     sv vHALF (c 32),
-    forUp vI (c 1) (c 16) (seqList [
+    forUp vI (c 1) (c profile.numVars) (seqList [
       loadExt (c T1) (eAdd (c point) (eMul (gv vI) (c 40))),
       ifThenElse (eLt (gv vI) (c 7)) (drawExt (c EA)) (xZero (c EA)),
       need (xEq (c T1) (c EA)),
@@ -77,12 +81,12 @@ private def link : EvmStmt :=
           xAdd (c T2) (c T2) (c EC), xCopy (gv vU) (c T2),
           inc vS 320, inc vU 160]),
         sv vHALF (eShr (gv vHALF) (c 1))])]),
-    loadExt (c T1) (c (point + 16 * 40)),
+    loadExt (c T1) (c (point + profile.numVars * 40)),
     need (xEq (c T1) (c FB))]
 
 private def run : EvmStmt :=
   seqList [
-    need (eIsZero eCallvalue), need (eGe eCalldataSize (c (point + 680))),
+    need (eIsZero eCallvalue), need (eGe eCalldataSize (c (point + (profile.numVars + 1) * 40))),
     need (eEq (atCd 36) (c 64)),
     need (eLe (atCd 68) (c 131072)),
     sv vPEND (eAdd (c pub) (atCd 68)),
@@ -97,8 +101,12 @@ private def run : EvmStmt :=
     .callFn fnVerify, link, returnWords [openingDigest]]
 
 def prog : EvmProg := {
-  fns := (whirKeccakProgFor ps).fns
-  main := selectorDispatch [("jsp2WhirPublic(bytes32,bytes)", run)] (revertErr "InvalidTerms()")
+  fns := (whirKeccakProgFor [profile]).fns
+  main := selectorDispatch [
+    ("jsp2WhirPublic(bytes32,bytes)", run),
+    ("verifyWhirOpening(bytes32,bytes32,bytes)",
+      seqList [decodeArgs, .callFn fnVerify, returnWords [openingDigest]])
+  ] (revertErr "InvalidTerms()")
 }
 
 #guard match prog.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
