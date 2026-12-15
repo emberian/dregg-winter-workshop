@@ -67,13 +67,14 @@ solana-signer = "3.0.1"
 # `bincode` gates the instruction builders (`create_account`); name it here instead of relying on
 # another dependency to switch it on.
 solana-system-interface = { version = "3.2.0", features = ["bincode"] }
-solana-transaction = { version = "4.1.5", features = ["verify", "serde"] }
+solana-transaction = { version = "4.1.5", features = ["verify", "serde", "wincode"] }
 spl-associated-token-account-interface = "2.0.0"
 spl-token-2022-interface = "4.0.0"
 spl-token-interface = "3.0.0"
 tempfile = "3"
 thiserror = "2.0"
 ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+wincode = "0.6.3"
 zeroize = "1"
 
 [features]

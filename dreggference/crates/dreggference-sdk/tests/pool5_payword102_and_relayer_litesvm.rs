@@ -19,15 +19,14 @@ use dreggference_sdk::coreceipt_flash::{
     ix_spend_pool5_private, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda,
 };
 use dreggference_sdk::pool_tab::{
-    build_zk_tx_auto, ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_init_stage_with_tier,
-    ix_zk_init_vk, ix_zk_verify_crank_auto, ixs_zk_grow_stage_packed, ixs_zk_write_stage,
-    ixs_zk_write_vk, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
+    build_zk_tx_auto, build_zk_tx_v1, ix_zk_freeze_vk, ix_zk_verify_crank_auto,
+    zk_vk_packets_v1, zk_stage_packets_v1, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
 };
 use dreggference_sdk::{
     dregg_mint_address, ix_compute_unit_limit, ix_init_config, loader_program_address,
     program_data_address, token_2022_program_address,
 };
-use dreggference_wire::anon_pool::{zk_stage_payload_off_for_tier, ZK_MAX_CHUNK, ZK_RECEIPT_TIER};
+use dreggference_wire::anon_pool::ZK_RECEIPT_TIER;
 use dreggference_wire::coreceipt_flash::{
     coreceipt_fill_d2_vk, DepositPool5NoteArgs, InitPool5Args, SettleOrRefundPool5PayWordArgs,
 };
@@ -194,14 +193,19 @@ fn upload_and_freeze_vk(
     vk_payload: &[u8],
 ) -> Address {
     let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
-    send_meta(
-        svm,
-        &[ix_zk_init_vk(verifier, &writer.pubkey(), salt, vk_payload.len() as u32)],
-        writer,
-        &[writer],
-    );
-    for ix in ixs_zk_write_vk(verifier, &writer.pubkey(), salt, vk_payload) {
-        send_meta(svm, &[ix], writer, &[writer]);
+    let packets = zk_vk_packets_v1(verifier, &writer.pubkey(), salt, vk_payload).unwrap();
+    for ixs in &packets {
+        svm.expire_blockhash();
+        let tx = build_zk_tx_v1(
+            ixs,
+            &writer.pubkey(),
+            &[writer],
+            svm.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .expect("v1 VK transaction");
+        svm.send_transaction(tx)
+            .unwrap_or_else(|e| panic!("VK upload failed: {:?} logs: {:?}", e.err, e.meta.logs));
     }
     for _ in 0..32 {
         if zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data) {
@@ -209,7 +213,10 @@ fn upload_and_freeze_vk(
         }
         send_meta(
             svm,
-            &[ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)],
+            &[
+                ix_compute_unit_limit(1_400_000),
+                ix_zk_freeze_vk(verifier, &writer.pubkey(), salt),
+            ],
             writer,
             &[writer],
         );
@@ -232,55 +239,41 @@ fn stage_and_crank_proof(
 ) -> Address {
     let stage_pda = zk_stage_pda(verifier, &writer.pubkey(), salt);
     let vk_view = VkView::parse(vk_payload).expect("valid vk_payload");
-    let payload_off = zk_stage_payload_off_for_tier(tier).expect("valid tier");
     let tail_len = vk_view.wprg.scratch_tail_bytes_for_tier(tier);
-    let full_len = payload_off + proof.len() + tail_len;
-
-    send_meta(
-        svm,
-        &[ix_zk_init_stage_with_tier(
-            verifier,
+    let packets = zk_stage_packets_v1(
+        verifier,
+        &writer.pubkey(),
+        vk_pda,
+        salt,
+        statements_root,
+        tier,
+        proof,
+        tail_len,
+        1,
+    )
+    .expect("v1 stage plan");
+    let mut peak = 0;
+    for ixs in &packets {
+        svm.expire_blockhash();
+        let tx = build_zk_tx_v1(
+            ixs,
             &writer.pubkey(),
-            vk_pda,
-            salt,
-            statements_root,
-            tier,
-            proof.len() as u32,
-        )],
-        writer,
-        &[writer],
-    );
-    let cur_len = svm.get_account(&stage_pda).unwrap().data.len();
-    let pre_target = payload_off + ZK_MAX_CHUNK;
-    if cur_len < pre_target {
-        let steps = (pre_target - cur_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
-            send_meta(svm, &batch, writer, &[writer]);
-        }
+            &[writer],
+            svm.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .expect("v1 stage transaction");
+        let meta = svm
+            .send_transaction(tx)
+            .unwrap_or_else(|e| panic!("stage failed: {:?} logs: {:?}", e.err, e.meta.logs));
+        peak = peak.max(meta.compute_units_consumed);
     }
-    for ix in ixs_zk_write_stage(verifier, &writer.pubkey(), &stage_pda, proof) {
-        send_meta(svm, &[ix], writer, &[writer]);
-    }
-    let post_len = svm.get_account(&stage_pda).unwrap().data.len();
-    if post_len < full_len {
-        let steps = (full_len - post_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
-            send_meta(svm, &batch, writer, &[writer]);
-        }
-    }
-    send_meta(
-        svm,
-        &[
-            ix_compute_unit_limit(1_400_000),
-            ix_zk_freeze_stage(verifier, &writer.pubkey(), vk_pda, &stage_pda),
-        ],
-        writer,
-        &[writer],
-    );
     let mut cranks = 0usize;
+    let mut total_cu = 0;
+    let mut peak_crank = 0;
     while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
         let acc = svm.get_account(&stage_pda).unwrap();
-        send_meta(
+        let meta = send_meta(
             svm,
             &[
                 ix_compute_unit_limit(1_400_000),
@@ -290,8 +283,16 @@ fn stage_and_crank_proof(
             &[writer],
         );
         cranks += 1;
+        total_cu += meta.compute_units_consumed;
+        peak_crank = peak_crank.max(meta.compute_units_consumed);
         assert!(cranks <= 1_500);
     }
+    eprintln!(
+        "v1 proof bytes={} tail={tail_len} packets={} peak_cu={peak} including first step, \
+         remaining cranks={cranks} cu={total_cu} peak_crank={peak_crank}",
+        proof.len(),
+        packets.len(),
+    );
     stage_pda
 }
 
