@@ -8,6 +8,14 @@ export interface Provider {
   request(args: { method: string; params: unknown[] }): Promise<unknown>;
 }
 
+/** The computed root is public. Callers can distinguish a mismatch from
+ * unavailable log data or a failure to start the wallet. */
+export class EvmRootMismatch extends Error {
+  constructor(readonly rebuilt: string) {
+    super("Rebuilt root differs from the vault.");
+  }
+}
+
 const inserted = "0x5ce0ba598187230f65a277f1004e92db75fd513d935ffd3e7810cbd7c656f1f7";
 const quantity = (n: bigint) => "0x" + n.toString(16);
 function hex(value: unknown, bytes?: number): string {
@@ -116,7 +124,8 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
     indices[0] = match.value;
   }
   const {root, paths} = await vault.evmPaths(leaves, ...indices);
-  if ("0x" + bytesToHex(root) !== current) throw new Error("Rebuilt root differs from the vault.");
+  const rebuilt = "0x" + bytesToHex(root);
+  if (rebuilt !== current) throw new EvmRootMismatch(rebuilt);
   await stable();
   const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
   return { ...status, state: "verified", root, paths, indices, commitments, poolScope: hexToBytes(scope, 32) } as const;

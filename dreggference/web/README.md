@@ -260,17 +260,37 @@ To reproduce the proof and cost table, run `python3 scripts/rebuild-coreceipt.py
 
 ### Ethereum settlement explorer
 
-The Ethereum tab at `/explorer/evm/` replays measurements from the local Everyday80
-browser payment and exit. To regenerate, use the prerequisites for the
+The Ethereum tab at `/explorer/evm/` compares four local Osaka payments through
+independent withdrawal. Use `#browser`, `#higher-redundancy`, `#unfolded` or
+`#staged` to open a particular run. The three [direct experiments](../../docs/notes/direct-p3-payment.md)
+use the reviewed [capture](../../docs/notes/direct-p3-payment.json). These
+Plonky3 measurements carry no Everyday80 designation. The table reports
+archived measurements. It does not reverify the spends.
+
+The recipient panel replays a separate Everyday80 run using the wallet's
+`readEvmSnapshot` and single-threaded WASM path builder. The archive contains
+the test invoice commitment and public read results, including the two
+block-hash reads. The reader finds the leaf locally. Changing an unrelated
+commitment preserves that match and changes the root. This establishes
+membership relative to the recorded root. Chain finality, ownership, and
+whether the note has already been spent require separate evidence.
+
+To regenerate both staged captures, use the prerequisites for the
 [Osaka rehearsal](../../docs/notes/joined-row.md) and run from this directory
 
 ```sh
-EVM_CAPITAL_OUT=/tmp/evm-capture.json DSIG_THREADS=2 node scripts/evm-check.mjs --settle
+EVM_RECOVERY_OUT=/tmp/evm-recovery.json EVM_CAPITAL_OUT=/tmp/evm-capture.json DSIG_THREADS=2 node scripts/evm-check.mjs --settle
 ```
 
-Choose an unused output filename. The harness compares nonzero storage in
+Choose unused output filenames. The harness compares nonzero storage in
 the vault and verifier across consecutive Anvil snapshots, starting after
 setup, and exports only aggregate changes, proof lengths, gas and calldata
 sizes. The transfer and exit each add two nullifiers. Root publication adds
 one known root. Frontier growth depends on the previous leaf count.
-The explorer builds the reviewed capture from `src/evm-capital.json`.
+The explorer reads `src/evm-capital.json` and `src/evm-recovery.json`. Keep the
+invoice archive restricted to synthetic local runs. Publishing even the
+commitment identifies which payment the test browser looked for.
+
+Run `node scripts/evm-explorer-check.mjs` with Playwright, Chrome and the
+wallet WASM available. Set `SETTLEMENT_BUILD` to a Vite output directory to
+exercise the built site instead. Both modes use loopback only.
