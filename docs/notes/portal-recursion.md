@@ -169,3 +169,16 @@ Use [stitched verification](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) as the
 The December 15 depth-two Qrom148 RAM rerun produced a 1,000,952-byte receipt. A fresh process rebuilt the registry and verified it in 52.89 ms on this run. The known registry now serves direct lookups instead of a fresh vector scan per group. Caller-supplied extras still use fallback search. SemVM also writes padded sponge witnesses directly into their slab slots. Both changes leave the proof format alone. None establishes recursive closure.
 
 A second application can use [auction proceeds](participant-flows.md) to fund a capped inference request. Start on the same chain so the experiment can isolate the actual metering boundary. Preserve the distinction between the Pool5 shielded channel and the DRGTAB01 escrow. Shared tick framing does not make their hash chains or settlement rules interchangeable. A response, client verification, latest voucher, worker collection and return of the unused reservation are five separate milestones.
+
+## Evidence across the cut · December 15 follow-up
+
+| Question | Reproducible result | Remaining test |
+|---|---|---|
+| What can survive a handoff? | [BoundaryReuse](BoundaryReuse.lean) separates the verifier's pin and consumption state from the successor's 32-word image. | Bind the digest construction and execution to the same entry and exit words. |
+| Can heterogeneous links share masked rounds? | [Shared round algebra](shared-round-algebra.md) shows the characteristic-two cancellation and checks a triangular alternative. | Measure terminal rank conditioned on every earlier constraint of the actual trace. |
+| Can Solana evaluate the projection in bulk? | [Multipoint experiment](sbf-multipoint.md) includes the conversion cost on both schedules. | Compare SBF compute, scratch traffic and stage boundaries. |
+| Can the EVM check the scalar directly? | [Direct contraction](row-direct-check.md) replays three browser exports and prices the transpose in XORs. | Compare bytecode against the staged verifier including preparation. |
+| How much history can the owner forget? | [Wallet experiment](provenance-retention.md) prices immediate spend and optional association witnesses separately. | Authenticate inherited origins through merges. |
+| Can workers collect independently? | [LeasePartition](LeasePartition.lean) proves conservation for separate funded leases and demonstrates overlapping dyadic keys. | Preserve atomic application and root availability on each settlement host. |
+
+The [sibling tape](merged-sibling-tape.md) controls the variable-length authentication portion. A shared algebraic transcript view still has to preserve all checked offsets and all disclosures jointly.
