@@ -2,6 +2,14 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## What the latest proposals actually changed
+
+* [Opening](notes/hybrid-row.md). Moving five basis rows outside the lane computation changes the target to 370. One uniform row and 30 existing pad coordinates reached it for three seeds and eight placements. Repeat with the full earlier claim batch and live spend before pricing the 896 B sample saving as a verified reduction.
+* [Ethereum](notes/quotient-hint.md). The projected quotient plus a batched check of interpolation weights measured 1,657,160 gas on packed arithmetic inputs. The 5,736 B of hints and omitted checks still need transaction pricing. A single 128-bit field check has insufficient margin for the existing profile.
+* [Virtual query](notes/hadamard-query.md). Lean proves a Walsh output query reduces to a single input product query. For nonzero denominators it reduces to one ordinary multilinear evaluation. This targets exact field transforms in the compiler.
+* [UMEM](notes/cutclaim.md). Bob continued in another process with a 259,728 B packet and separately pinned roots. The 288 B private portion reconstructs the intermediate image. The public receipt verified at 637,624 B for 32 cells, two 1,024-cycle turns and Everyday80. For [tiny RAM](notes/small-ram.md), price moving both snapshot digests into the turn itself.
+* [Handoff and deployment assumptions](notes/continuation-costs.md). Measure the evidence each participant can still produce after another goes offline.
+
 ## Second round of construction tests
 
 [Findings, measurements and links](notes/second-round.md). After fixing the projected polynomial and samples, one free uniform direction plus 15 existing pad coordinates reached rank 365 on the bank-shaped controls. Test six uniform rows with the earlier claim batch intact. The [adjoint](notes/packing-adjoint.md) and [blocked schedule](notes/packing-bsgs.md) can be evaluated independently. For the [RV64 merge](notes/rv64-vertical.md), count reservations and pre-existing roots separately from new witness rows.
