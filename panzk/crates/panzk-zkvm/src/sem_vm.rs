@@ -58,6 +58,10 @@
 //!   links are the transparent mode's coprocessors on the transparent mode's segments, run hiding
 //!   ([`ZkSlabProver::run_hidden`], `dsig_slab::hidden`).
 
+#[cfg(test)]
+#[path = "fp_weight.rs"]
+mod fp_weight;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -5811,6 +5815,8 @@ impl SemVmProgram {
         // Record `ClaimBatchProof` rounds synchronously with `verify_claim_batch_hidden`!
         let a_cb_start = cur_a(&t);
         let (_, sq_before_cb, _) = dsig_field::duplex::duplex_tap_cursor();
+        #[cfg(test)]
+        let weight_check = std::env::var_os("DREGG_WEIGHT_BOOK").map(|path| (path, t.clone()));
         let (reduced, batch_q, _batch_initial, batch_weight) =
             dsig_slab::claim_batch::verify_claim_batch_hidden_with_weights(
                 &reserved, &all_claims, mask_base, &opening.batch, &mut t,
@@ -5824,6 +5830,10 @@ impl SemVmProgram {
         debug_assert_eq!(cur_a(&t), a_batch_final_val_off + 5);
         let first_rho_squeeze = sq_before_cb + 1;
         let (rho, batch_final_val) = reduced;
+        #[cfg(test)]
+        if let Some((path, pre_batch)) = weight_check {
+            fp_weight::check(path.as_ref(), &reserved, &all_claims, pre_batch, &rho, batch_weight)?;
+        }
         let batch_offset_c = batch_q.as_ref().map_or(BinExt::ZERO, |q| q.value);
 
         if let Some(q) = batch_q {
