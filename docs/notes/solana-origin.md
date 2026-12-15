@@ -24,7 +24,7 @@ branch the maker and solver may both stay offline after funding.
   and exact record type. The program reconstructs the leaf from the
   funded terms, payee and timestamp. The leaf commits to target scope.
   For a generic outbox it checks that scope separately and folds up to
-  64 ordered siblings. For the native first-insertion adapter it requires
+  64 ordered siblings. For the native receipt adapter it requires
   a singleton path, a positive actual amount at least as large as the
   minimum and the exact expected leaf. Only the principal moves.
 
@@ -45,16 +45,17 @@ so the same intent cannot be opened twice under two rules.
   past expiry for recovery, the Solana clock and the pinned destination
   header. A single refund consumes the adapter's authenticated storage
   gap for that Spine and exact intent. A timer alone cannot make either
-  a request or a refund. A solver can present the timely first-fill
+  a request or a refund. A solver can present the timely fill
   receipt long after expiry. The tests resume one day late on both forks.
 
-**A strict order can get stuck.** The adapter only recognizes first
-insertion and same-block publication in the tested vault. An occupied
-key from another payout format, another leaf position or unavailable
-receipt path can preclude both outcomes. A stalled target or unavailable
-checkpoint can also block refund. The typed choice makes this tradeoff
-explicit. It does not prove universal progress. A general target would
-need persistent, format-bound outcomes that a later block can attest.
+**A strict order can get stuck.** The adapter recognizes an insertion
+at any depth-16 position with immediate root publication, provided the
+fill and publication are transactions 0 and 1 in the same Osaka block.
+An occupied key from the other payout format, a missing frontier,
+unavailable receipts or a later publication may preclude both outcomes.
+A stalled target or unavailable checkpoint can also block refund. The
+rule does not prove universal progress. A general target would need
+persistent, format-bound outcomes that a later block can attest.
 
 The two default tests **inject the adapter account** with a one- or two-leaf root.
 These local runs do not establish remote finality. A live
@@ -68,58 +69,56 @@ The [optional signed rehearsal](../../dreggference/crates/dreggference-sdk/tests
 injects only the checkpoint for destination authentication. Its 132 bytes
 contain a tag, a locally pinned Spine and the [92-byte Osaka pin](solana-fill-evidence.md).
 The [SDK relay](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter.rs)
-puts four instructions into a single v1 packet. It creates a temporary
-104-byte result, supplies the entire witness to the SBF adapter, executes
-the origin response and closes the result. The fee payer and temporary
-key sign. The adapter validates the target proof and writes the outbox
-root. The origin reads it directly from the new adapter-owned account.
-The relayer recovers all 1,178,560 lamports of temporary rent before
-the packet commits. The challenge account retains 3,296,920 lamports
-for 521 bytes. The strict account retains 3,378,200 for 537 bytes.
-The extra 16 bytes store the actual delivered amount on a successful
-first fill, otherwise zero.
+uses a direct packet for the original small witness. For a nonzero
+insertion it creates a temporary account for the exact evidence length
+and a 12-byte header. The payer and ephemeral result key sign each
+packet. Uploads are contiguous. An upload has no payout authority.
+The final packet verifies the proof, funds the extra permanent bytes
+if required, releases the principal and closes the scratch account.
+A failed last packet rolls back to the saved prefix. The scratch signer
+can abandon it and reclaim the temporary balance. Retain that signing
+key until the close is confirmed.
 
-| Signed v1 packet | Bytes | CU | Fee in lamports |
-| --- | ---: | ---: | ---: |
-| Strict reserve | 854 | 8,355 | 5,000 |
-| Strict payout | 3,962 | 53,699 | 10,000 |
-| Strict refund with absence | 2,977 | 29,865 | 10,000 |
-| Challenge reserve | 854 | 8,359 | 5,000 |
-| Challenge payout | 3,962 | 53,672 | 10,000 |
-| Voluntary gap with request | 2,943 | 29,131 | 10,000 |
-| Voluntary gap with refund | 2,976 | 29,221 | 10,000 |
+| Local path including funding | Signed packets | Signed bytes | Total CU | Peak CU | Fee, lamports |
+|---|---:|---:|---:|---:|---:|
+| Strict payout at index 0 | 2 | 4,816 | 63,242 | 54,835 | 15,000 |
+| Strict payout at index 5 | 3 | 5,285 | 63,755 | 54,998 | 25,000 |
+| Strict refund with absence | 2 | 3,831 | 38,376 | 29,969 | 15,000 |
+| Challenge payout at index 0 | 2 | 4,816 | 63,178 | 54,789 | 15,000 |
+| Challenge payout at index 5 | 3 | 5,235 | 63,293 | 54,554 | 25,000 |
+| Challenge refund, voluntarily proving both steps | 3 | 6,773 | 66,911 | 29,307 | 25,000 |
 
-With the strict rule, funding through payout costs **two packets,
-4,816 bytes, 62,054 CU and 15,000 lamports**. The corresponding refund
-costs two packets, 3,831 bytes, 38,220 CU and 15,000 lamports. In the
-challenge control the relay voluntarily proves absence twice. Funding
-through refund then takes three packets, 6,773 bytes, 66,711 CU and
-25,000 lamports. Each packet rejected altered witness bytes and a
-conflicting pinned Spine. The strict control also rejects treating a
-positive record as an absence and redirecting the maker refund. Failed
-attempts are excluded. PDA derivation costs vary with the address.
-
-These are local LiteSVM figures with no priority bid, excluding checkpoint
-publication, finality and the two [destination transactions](solana-fill-evidence.md).
-Both forks inject an authenticated checkpoint account. No running
-consensus mechanism chooses the canonical destination history.
+These signed controls use the checked-in witnesses. At position 5,
+the 3,562-byte witness cost 18,806,160 temporary lamports, returned in
+full. The fresh [browser withdrawal](solana-exit.md) ran against a
+different block with a 3,690-byte witness. Both used a 605-byte strict
+terminal account with 3,723,640 retained lamports. The controls exclude
+failed attempts, checkpoint publication and destination execution.
+PDA derivation and block evidence sizes vary.
 
 ## Recovering the destination note
 
-The strict test reconstructs the buyer's first-opening witness from an
-authenticated terminal PDA and independently retained policy without a
-saved event or amount. The vault actually credited 100 wei. Knowing only
-the declared amount of 99 would produce the wrong commitment.
-`Snapshot::destination_opening` derives the salt and note from funded
-terms and actual amount, then uses the shared EVM tree implementation to
-recover all 48 empty siblings. The reconstructed commitment and depth-16
-root match those verified at payout. Neither a refund nor a generic
-outbox claim authorizes this recovery method.
+The terminal account retains actual delivery. The vault credited 100
+wei against a declaration of 99. At index zero the 537-byte account
+supplies the full opening because all siblings are empty. At index i
+above zero, retain the big-endian four-byte index and just the occupied
+left siblings, bottom level first. The additional storage in bytes is
 
-The destination wallet still needs the spending secret and fresh checks
-of root acceptance and unspentness. The test verifies the path. It does
-not execute an EVM withdrawal. An immediate insertion root narrows the
-anonymity set. Prefer a later shared root if the history is available.
+    4 + 32 × sum(base-four digits of i)
+
+At position 5 the extra 68 bytes require a 345,440-lamport top-up
+from the relayer. Charge this explicitly when quoting. At position 15
+the extra 196 bytes cost 995,680 lamports. The depth-16 maximum is
+1,540 extra bytes. That bound covers account growth, not the availability
+of an authenticated frontier or the execution budget of every witness.
+
+The fresh process checks the funded account and policy, derives the note
+from the terms and actual delivery, reconstructs the missing right
+siblings from empty subtrees and exports 1,588 bytes. A separate browser
+checks ownership and the path, spends the note and reconciles balances.
+An immediate insertion root narrows anonymity. Prefer a later shared
+root when available. A refund or generic outbox record never supplies
+this opening.
 
 ## Recovering a pending reservation
 
@@ -132,7 +131,7 @@ uses public data. A replacement relayer can follow the same plan.
    the observed genesis, address, owner, bytes and last retained bytes.
    Reject noncanonical records, rollbacks, moved request deadlines and
    conflicting outcomes. Keep the new checkpoint before dispatch.
-3. At a pinned target block, `checked_fill` verifies the first native ETH
+3. At a pinned target block, `checked_fill` verifies the native ETH
    fill and publication and matches the full 596-byte order prefix,
    including the locally selected Spine. The positive rehearsal uses a
    3,432-byte witness. Wait for a valid adapter record. Pass that observation
@@ -166,11 +165,11 @@ a valid target fill. No bounded inclusion or fairness is assumed.
 
 | First result | Applied CU | Rejected CU | Total CU including reserve and request |
 | --- | ---: | ---: | ---: |
-| Solver paid | 6,383 | 4,207 | 23,334 |
-| Maker refunded | 4,475 | 4,245 | 21,464 |
+| Solver paid | 6,432 | 4,212 | 23,451 |
+| Maker refunded | 4,510 | 4,250 | 21,567 |
 
 Both schedules use four signed packets totaling 1,617 bytes, including
-a 298-byte singleton claim. Peak CU is 8,359. Block witnesses are
+a 298-byte singleton claim. Peak CU is 8,389. Block witnesses are
 checked off-chain and their publication and consensus costs are excluded.
 
 ## Reproduce locally

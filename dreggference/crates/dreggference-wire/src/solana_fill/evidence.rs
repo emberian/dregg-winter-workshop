@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Local Osaka execution evidence for the first fill of an empty vault.
+//! Local Osaka execution evidence for a fill and immediate root publication.
 //! The trusted input is a checkpoint selected independently of the witness.
 //! This does not choose a canonical chain, attest consensus or publish a
 //! Spine root. The caller must match the order and Spine to its reservation.
@@ -42,21 +42,29 @@ pub struct VerifiedFill {
     pub committed_root: Word,
     pub index: u32,
     pub count: u64,
+    pub frontier: Vec<u8>,
     pub checkpoint: Word,
 }
 
 impl VerifiedFill {
-    /// Singleton outbox plus the witness needed to reconstruct leaf zero.
-    /// The target scope and order are inside the authenticated leaf.
-    pub fn first_record(&self) -> Option<[u8; 104]> {
-        if self.index != 0 || self.count != 1 {
+    /// Singleton outbox containing the exact target note position.
+    pub fn record(&self) -> Option<Vec<u8>> {
+        if self.count != u64::from(self.index) + 1
+            || self.frontier.len() != origin::frontier_bytes(self.index)
+        {
             return None;
         }
-        let mut b = [0; 104];
-        b[..8].copy_from_slice(origin::FIRST_TAG);
+        let mut b = alloc::vec![0;104+self.frontier.len()];
+        b[..8].copy_from_slice(if self.index == 0 {
+            origin::FIRST_TAG
+        } else {
+            origin::INDEXED_TAG
+        });
         b[8..40].copy_from_slice(&self.fill.claim.spine_scope);
         b[40..56].copy_from_slice(&self.note.amount.to_be_bytes());
-        b[72..].copy_from_slice(&self.fill.leaf_hash());
+        b[56..60].copy_from_slice(&self.index.to_be_bytes());
+        b[72..104].copy_from_slice(&self.fill.leaf_hash());
+        b[104..].copy_from_slice(&self.frontier);
         Some(b)
     }
 }
@@ -362,22 +370,47 @@ fn bundle(bytes: &[u8]) -> Check<Item<'_>> {
     Item::parse(bytes)
 }
 
-/// Verify a two-transaction block containing a native fill and publication.
-/// The receipt keys are RLP(0) and RLP(1). Restrict this first fixture to
-/// leaf zero, so all 48 siblings are deterministic empty subtrees.
+/// The receipt keys are RLP(0) and RLP(1). The fill may follow
+/// unrelated appends. Publication must still commit exactly its prefix.
 #[inline(never)]
 pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
-    let [tag, order, header, account, scope, branch, a, b] = bundle(bytes)?.fields()?;
-    if tag.bytes()? != b"DRGFEV01" {
-        return Err("wrong evidence domain");
-    }
-    let prefix = array(order.bytes()?)?;
-    let ctx = context(pin, &prefix, header, account, scope)?;
+    let mut fields = bundle(bytes)?.items(9)?;
+    let tail = if fields.len() == 9 {
+        Some(fields.pop().unwrap().bytes()?)
+    } else {
+        None
+    };
+    let [tag, order, header, account, scope, branch, a, b]: [_; 8] =
+        fields.try_into().map_err(|_| "wrong arity")?;
+    let frontier = match (tag.bytes()?, tail) {
+        (b"DRGFEV01", None) => &[][..],
+        (b"DRGFEV02", Some(path)) if !path.is_empty() => path,
+        _ => return Err("wrong evidence domain"),
+    };
+    let prefix: &[u8; 596] = order
+        .bytes()?
+        .try_into()
+        .map_err(|_| "wrong order length")?;
+    let ctx = context(pin, prefix, header, account, scope)?;
+    verify_receipts(pin, &ctx, prefix, frontier, [branch, a, b])
+}
+
+#[inline(never)]
+fn verify_receipts(
+    pin: &Checkpoint,
+    ctx: &Context,
+    prefix: &[u8; 596],
+    frontier: &[u8],
+    receipts: [Item<'_>; 3],
+) -> Check<VerifiedFill> {
+    let [branch, a, b] = receipts;
     let first = logs(ctx.receipts, 0x80, branch, a, 2)?;
     let last = logs(ctx.receipts, 1, branch, b, 1)?;
     let ([_, idx, cm], empty) = event(first[0], pin.vault, b"NoteInserted(uint32,bytes32)")?;
-    if idx != [0; 32] || !empty.is_empty() {
-        return Err("expected first leaf");
+    let index = u32::from_be_bytes(array(&idx[28..])?);
+    if idx[..28] != [0; 28] || !empty.is_empty() || frontier.len() != origin::frontier_bytes(index)
+    {
+        return Err("bad insertion position or path length");
     }
     let (topics, data) = event::<4>(first[1], pin.vault, EVENT)?;
     let (fill, note) = ctx
@@ -389,25 +422,18 @@ pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
     }
     let ([_, count, root], stamp) =
         event(last[0], pin.vault, b"RootCommitted(uint64,bytes32,uint64)")?;
-    let mut one = [0; 32];
-    one[31] = 1;
-    if count != one
+    let published = u64::from(index) + 1;
+    if count[..24] != [0; 24]
+        || count[24..] != published.to_be_bytes()
         || stamp.len() != 32
         || stamp[..24] != [0; 24]
         || u64::from_be_bytes(array(&stamp[24..])?) != ctx.timestamp.max(1)
     {
         return Err("publication mismatch");
     }
-    let (mut current, mut zero) = (cm, [0; 32]);
-    for _ in 0..EVM_QUAD_DEPTH {
-        current = evm_quad_node(&[current, zero, zero, zero]);
-        zero = evm_quad_node(&[zero; 4]);
-    }
-    if current != root {
-        return Err("note not committed");
-    }
+    check_publication(cm, index, frontier, root)?;
     let mut legacy = [0; 852];
-    legacy[..596].copy_from_slice(&prefix);
+    legacy[..596].copy_from_slice(prefix);
     legacy[596..724].copy_from_slice(topics.as_flattened());
     legacy[724..].copy_from_slice(data);
     Ok(VerifiedFill {
@@ -415,8 +441,9 @@ pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
         fill,
         note,
         committed_root: root,
-        index: 0,
-        count: 1,
+        index,
+        count: published,
+        frontier: frontier.to_vec(),
         checkpoint: pin.block_hash,
     })
 }
@@ -453,4 +480,24 @@ pub fn verify_empty(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedEmpty> {
         timestamp: ctx.timestamp,
         checkpoint: pin.block_hash,
     })
+}
+
+#[inline(never)]
+fn check_publication(cm: Word, index: u32, frontier: &[u8], root: Word) -> Check<()> {
+    let (mut current, mut zero) = (cm, [0; 32]);
+    let mut left = frontier.chunks_exact(32);
+    for level in 0..EVM_QUAD_DEPTH {
+        let pos = ((index >> (2 * level)) & 3) as usize;
+        let mut children = [zero; 4];
+        for child in &mut children[..pos] {
+            *child = array(left.next().ok_or("missing sibling")?)?;
+        }
+        children[pos] = current;
+        current = evm_quad_node(&children);
+        zero = evm_quad_node(&[zero; 4]);
+    }
+    if current != root {
+        return Err("note not committed");
+    }
+    Ok(())
 }

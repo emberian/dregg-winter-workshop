@@ -6,9 +6,9 @@
 
 use dreggference_wire::solana_fill::{
     evidence::{verify, verify_empty, Checkpoint},
-    origin::{ABSENCE_TAG, FIRST_TAG},
+    origin::{ABSENCE_TAG, FIRST_TAG, INDEXED_TAG, STAGING_TAG},
 };
-use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
+use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult, Resize};
 
 #[cfg(target_os = "solana")]
 pinocchio::program_entrypoint!(process, 2);
@@ -32,7 +32,18 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     if data == [3] {
         return close(program, first, second);
     }
-    if !first.owned_by(&CHECKPOINT_PROGRAM) || !second.owned_by(program) {
+    if !second.owned_by(program) {
+        return Err(ProgramError::IncorrectProgramId);
+    }
+    let (op, body) = data.split_first().ok_or(BAD)?;
+    if *op == 4 {
+        if !first.is_signer() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        append(second, body)?;
+        return Ok(());
+    }
+    if !first.owned_by(&CHECKPOINT_PROGRAM) {
         return Err(ProgramError::IncorrectProgramId);
     }
     let checkpoint = first.try_borrow()?;
@@ -41,34 +52,74 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     }
     let spine = &checkpoint[8..40];
     let pin = Checkpoint::decode(&checkpoint[40..]).ok_or(ProgramError::InvalidAccountData)?;
+    if *op == 5 {
+        let n = append(second, body)?;
+        let packed = {
+            let data = second.try_borrow()?;
+            if n + 12 != data.len() {
+                return Err(BAD);
+            }
+            let v = verify(&pin, &data[12..]).map_err(|_| BAD)?;
+            if v.fill.claim.spine_scope != spine {
+                return Err(BAD);
+            }
+            v.record().ok_or(BAD)?
+        };
+        second.resize(packed.len())?;
+        second.try_borrow_mut()?.copy_from_slice(&packed);
+        return Ok(());
+    }
     let mut record = second.try_borrow_mut()?;
     if record.len() != 104 || record.iter().any(|&x| x != 0) {
         return Err(ProgramError::AccountAlreadyInitialized);
     }
-    let (op, proof) = data.split_first().ok_or(BAD)?;
-    let (tag, scope, digest) = match *op {
+    match *op {
         1 => {
-            let v = verify(&pin, proof).map_err(|_| BAD)?;
-            if v.fill.claim.spine_scope != spine {
+            let v = verify(&pin, body).map_err(|_| BAD)?;
+            if v.fill.claim.spine_scope != spine || v.index != 0 {
                 return Err(BAD);
             }
-            record.copy_from_slice(&v.first_record().ok_or(BAD)?);
-            return Ok(());
+            record.copy_from_slice(&v.record().ok_or(BAD)?);
         }
         2 => {
-            let v = verify_empty(&pin, proof).map_err(|_| BAD)?;
+            let v = verify_empty(&pin, body).map_err(|_| BAD)?;
             if &v.order[156..188] != spine {
                 return Err(BAD);
             }
-            (&ABSENCE_TAG[..], v.intent_id, v.checkpoint)
+            record[..8].copy_from_slice(ABSENCE_TAG);
+            record[8..40].copy_from_slice(spine);
+            record[40..72].copy_from_slice(&v.intent_id);
+            record[72..].copy_from_slice(&v.checkpoint);
         }
         _ => return Err(BAD),
-    };
-    record[..8].copy_from_slice(tag);
-    record[8..40].copy_from_slice(spine);
-    record[40..72].copy_from_slice(&scope);
-    record[72..].copy_from_slice(&digest);
+    }
     Ok(())
+}
+
+/// An upload is never an outbox record. The ephemeral signer alone
+/// appends at the confirmed cursor, verifies the suffix or aborts.
+fn append(scratch: &mut AccountView, body: &[u8]) -> Result<usize, ProgramError> {
+    if !scratch.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let (offset, chunk) = body.split_first_chunk::<4>().ok_or(BAD)?;
+    let start = u32::from_le_bytes(*offset) as usize;
+    let mut b = scratch.try_borrow_mut()?;
+    if !(104..=65547).contains(&b.len()) || chunk.is_empty() || start + 12 + chunk.len() > b.len() {
+        return Err(BAD);
+    }
+    if start == 0 {
+        if b[..12] != [0; 12] {
+            return Err(BAD);
+        }
+        b[..8].copy_from_slice(STAGING_TAG);
+    } else if &b[..8] != STAGING_TAG || b[8..12] != *offset {
+        return Err(BAD);
+    }
+    let end = start + chunk.len();
+    b[12 + start..12 + end].copy_from_slice(chunk);
+    b[8..12].copy_from_slice(&(end as u32).to_le_bytes());
+    Ok(end)
 }
 
 fn close(
@@ -81,7 +132,12 @@ fn close(
     }
     {
         let bytes = record.try_borrow()?;
-        if bytes.len() != 104 || (&bytes[..8] != FIRST_TAG && &bytes[..8] != ABSENCE_TAG) {
+        if bytes.len() < 104
+            || (&bytes[..8] != FIRST_TAG
+                && &bytes[..8] != ABSENCE_TAG
+                && &bytes[..8] != INDEXED_TAG
+                && &bytes[..8] != STAGING_TAG)
+        {
             return Err(ProgramError::InvalidAccountData);
         }
     }

@@ -14,6 +14,20 @@ pub const ROOT_TAG: &[u8] = b"DRGXCR01";
 /// First leaf of a previously empty native ETH vault. Only this shape
 /// lets a returning recipient reconstruct the entire path from the amount.
 pub const FIRST_TAG: &[u8; 8] = b"DRGXC101";
+/// A nonzero target index, with its bottom-up left frontier attached.
+pub const INDEXED_TAG: &[u8; 8] = b"DRGXC102";
+pub const STAGING_TAG: &[u8; 8] = b"DRGXUP01";
+/// At immediate publication the right siblings are all empty. A base-4
+/// digit is the number of nonempty left siblings at that level.
+pub fn frontier_bytes(mut index: u32) -> usize {
+    let mut n = 0;
+    while index != 0 {
+        n += (index & 3) as usize;
+        index >>= 2;
+    }
+    n * 32
+}
+
 pub const ABSENCE_TAG: &[u8; 8] = b"DRGXCA01";
 
 /// Chosen at funding. A zero timer word denotes proof-based recovery.
@@ -74,8 +88,9 @@ pub struct Reservation {
     pub spine: Word,
     pub rule: RefundRule,
     pub status: EscrowLifecycle,
-    /// Verified proceeds of a strict first-fill reservation, otherwise zero.
+    /// Verified proceeds of a strict reservation, otherwise zero.
     pub delivered: u128,
+    pub destination_index: u32,
 }
 
 impl Reservation {
@@ -84,9 +99,17 @@ impl Reservation {
 
     pub fn space(&self) -> usize {
         if self.rule == RefundRule::ProvenEmpty {
-            Self::FIRST_LEN
+            Self::FIRST_LEN + Self::growth(self.destination_index)
         } else {
             Self::LEN
+        }
+    }
+
+    pub fn growth(index: u32) -> usize {
+        if index == 0 {
+            0
+        } else {
+            4 + frontier_bytes(index)
         }
     }
 
@@ -139,11 +162,21 @@ impl Reservation {
             rule: RefundRule::decode(grace),
             status: EscrowLifecycle::Open,
             delivered: 0,
+            destination_index: 0,
         })
     }
 
     pub fn pack(&self, b: &mut [u8]) -> Option<()> {
-        if b.len() != self.space() {
+        self.pack_with_frontier(b, &[])
+    }
+
+    pub fn pack_with_frontier(&self, b: &mut [u8], frontier: &[u8]) -> Option<()> {
+        if b.len() != self.space()
+            || frontier.len() != frontier_bytes(self.destination_index)
+            || (self.destination_index != 0
+                && (self.rule != RefundRule::ProvenEmpty
+                    || !matches!(self.status, EscrowLifecycle::SettledOpenSolana { .. })))
+        {
             return None;
         }
         b[..8].copy_from_slice(SEED);
@@ -162,7 +195,12 @@ impl Reservation {
             EscrowLifecycle::SettledOpenSolana { payout_account } => {
                 b[489..Self::LEN].copy_from_slice(&payout_account);
                 if self.rule == RefundRule::ProvenEmpty {
-                    b[Self::LEN..].copy_from_slice(&self.delivered.to_be_bytes());
+                    b[Self::LEN..Self::FIRST_LEN].copy_from_slice(&self.delivered.to_be_bytes());
+                    if self.destination_index != 0 {
+                        let tail = &mut b[Self::FIRST_LEN..];
+                        tail[..4].copy_from_slice(&self.destination_index.to_be_bytes());
+                        tail[4..].copy_from_slice(frontier);
+                    }
                 }
                 2
             }
@@ -177,11 +215,23 @@ impl Reservation {
             return None;
         }
         let grace = u64::from_be_bytes(b[480..488].try_into().ok()?);
-        let delivered = match (grace, b.len()) {
-            (0, Self::FIRST_LEN) => u128::from_be_bytes(b[Self::LEN..].try_into().ok()?),
-            (0, _) => return None,
-            (_, Self::LEN) => 0,
-            _ => return None,
+        let (delivered, destination_index) = if grace == 0 {
+            let amount = u128::from_be_bytes(b.get(Self::LEN..Self::FIRST_LEN)?.try_into().ok()?);
+            let rest = &b[Self::FIRST_LEN..];
+            let index = if rest.is_empty() {
+                0
+            } else {
+                let i = u32::from_be_bytes(rest.get(..4)?.try_into().ok()?);
+                if b[488] != 2 || i == 0 || rest.len() != Self::growth(i) {
+                    return None;
+                }
+                i
+            };
+            (amount, index)
+        } else if b.len() == Self::LEN {
+            (0, 0)
+        } else {
+            return None;
         };
         let terms = CrossChainCoReceiptTerms::decode(&b[8..384])?;
         if grace == 0
@@ -212,6 +262,7 @@ impl Reservation {
         Some(Self {
             terms,
             delivered,
+            destination_index,
             maker: b[384..416].try_into().ok()?,
             adapter: b[416..448].try_into().ok()?,
             spine: b[448..480].try_into().ok()?,
@@ -274,7 +325,7 @@ impl Reservation {
             self.status,
             EscrowLifecycle::Open | EscrowLifecycle::RefundRequested { .. }
         ) || to == [0; 32]
-            || record.len() != 104
+            || record.len() < 104
             || record[8..40] != self.spine
             || proof.len() < 16
             || proof.len() > 16 + 64 * 32
@@ -284,12 +335,24 @@ impl Reservation {
         }
         // Target scope is already committed by the leaf hash below.
         // Never interpret a generic outbox root as a first-insertion receipt.
-        let amount = if &record[..8] == FIRST_TAG {
+        let index = if &record[..8] == INDEXED_TAG {
+            let i = u32::from_be_bytes(record[56..60].try_into().ok()?);
+            if i == 0 || record.len() != 104 + frontier_bytes(i) {
+                return None;
+            }
+            i
+        } else if record.len() == 104 {
+            0
+        } else {
+            return None;
+        };
+        let amount = if &record[..8] == FIRST_TAG || index != 0 {
             let amount = u128::from_be_bytes(record[40..56].try_into().ok()?);
             if self.terms.buy_asset != [0; 32]
                 || amount < self.terms.min_buy_amount
                 || amount == 0
-                || record[56..72] != [0; 16]
+                || record[60..72] != [0; 12]
+                || (index == 0 && record[56..60] != [0; 4])
                 || proof.len() != 16
             {
                 return None;
@@ -319,11 +382,12 @@ impl Reservation {
             };
             idx >>= 1;
         }
-        if idx != 0 || record[72..] != h {
+        if idx != 0 || record[72..104] != h {
             return None;
         }
         if self.rule == RefundRule::ProvenEmpty {
             self.delivered = amount;
+            self.destination_index = index;
         }
         self.status = EscrowLifecycle::SettledOpenSolana { payout_account: to };
         Some(())

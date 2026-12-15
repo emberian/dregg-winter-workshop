@@ -7,7 +7,7 @@ use pinocchio::{
     cpi::Seed,
     error::ProgramError,
     sysvars::{clock::Clock, Sysvar},
-    AccountView, Address, ProgramResult,
+    AccountView, Address, ProgramResult, Resize,
 };
 use pinocchio_system::instructions::Transfer;
 
@@ -62,5 +62,15 @@ pub fn process(program: &Address, a: &mut [AccountView], op: u8, body: &[u8]) ->
     if op != REQUEST {
         transfer_pda_lamports_indexed(a, 0, 1, r.terms.sell_amount as u64)?
     }
-    r.pack(&mut writable_data(&mut a[0])?).ok_or(BAD)
+    if r.destination_index != 0 {
+        // Only a successful strict claim can increase storage. A signed
+        // transfer in the same packet supplies the exact extra rent.
+        let (dst, rest) = a.split_first_mut().ok_or(BAD)?;
+        dst.resize(r.space())?;
+        let verified = rest[1].try_borrow()?;
+        r.pack_with_frontier(&mut writable_data(dst)?, &verified[104..])
+            .ok_or(BAD)
+    } else {
+        r.pack(&mut writable_data(&mut a[0])?).ok_or(BAD)
+    }
 }

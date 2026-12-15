@@ -2,7 +2,7 @@
 
 The [wire verifier](../../dreggference/crates/dreggference-wire/src/solana_fill/evidence.rs)
 checks two possible histories of a native ETH order. Both start from the
-same initialized, empty Lean vault on a private Osaka Anvil. The relayer
+same initialized Lean vault on a private Osaka Anvil. The relayer
 must independently select the checkpoint and match the funded order.
 Choosing a checkpoint is still the job of a finality adapter.
 
@@ -40,11 +40,11 @@ transport. The host and the optional SBF adapter use the same verifier.
    logs. The call declares 99 and delivers 100 wei. The actual amount
    reconstructs the proceeds commitment. Retain all 32 bytes of the winning
    payout, including the high twelve. Rebuild the depth-16 quaternary root
-   from leaf zero and its empty siblings. Demand count one, that root and
-   its stamp from the vault's [publication](../../dreggference/lean/Dreggference/Evm/DreggFiVault.lean#L177).
-   This specifically exercises first insertion and same-block publication.
-   Generalizing it needs arbitrary receipt paths, note siblings and evidence
-   relating different blocks when publication occurs later.
+   from the inserted note, its occupied left siblings and canonical
+   empty subtrees to the right. Check that the authenticated publication
+   has count exactly index + 1, the reconstructed root and matching
+   block timestamp. Transactions must still be 0 and 1 in the same
+   block. Later publications need different evidence.
 4. For a negative, require target time strictly past expiry. Check for a
    trie gap at `keccak256(keccak256(fillKey || uint256(103)))` under the
    authenticated storage root. Both target ABIs share [mapping
@@ -65,15 +65,24 @@ under that policy. No consensus client is included.
 
 The [SDK packet builder](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter.rs)
 has the relayer and a fresh ephemeral key sign a single v1 packet. They
-create a 104-byte adapter-owned account, invoke the adapter with the raw
-witness inline, submit the origin instruction and close the temporary
-record. The validator checks the entire sequence atomically.
+create an adapter-owned result, supply the witness and close the
+account atomically for small first-leaf and absence proofs. A larger
+positive witness can use a signed upload and a final verify-and-close
+packet. See [storage and costs](solana-origin.md#checking-the-target-witness-in-sbf).
 
-| Opcode | Accounts in order | Result |
-|---|---|---|
-| 1 followed by the fill witness | Read-only checkpoint, writable zeroed record | `DRGXC101` + Spine scope + actual amount (u128 BE) + 16 zero bytes + singleton leaf hash |
-| 2 followed by the gap witness | Read-only checkpoint, writable zeroed record | `DRGXCA01` + Spine scope + intent ID + execution block hash |
-| 3 alone | Writable signing record, writable refund recipient | Close record and return its lamports |
+| Opcode | Effect |
+|---|---|
+| 1 with inline first insertion | Write `DRGXC101`, Spine scope, actual u128 BE, 16 zeros and the singleton leaf |
+| 2 with inline gap | Write `DRGXCA01`, Spine scope, intent ID and execution block hash |
+| 3 | Close the signed result or unfinished stage, return its balance |
+| 4 with u32 LE offset and chunk | Append to an ephemeral signed `DRGXUP01` stage |
+| 5 with u32 LE offset and final chunk | Verify complete evidence, then shrink the stage to its authenticated record |
+
+The nonzero record uses `DRGXC102`. The first four padding bytes carry
+the position as u32 BE. Occupied left siblings follow the 104-byte header.
+The origin stores these extra fields only on the strict route. The
+program checks the exact record length and tag. An incomplete stage
+cannot be substituted for either kind of terminal record.
 
 The EVM note root, execution block hash and Spine outbox root serve
 different purposes. Only the singleton outbox root in a positive record
@@ -93,7 +102,9 @@ the RLP-encoded 21-field header as a byte string, the account path and
 the slot-2 path. Each state path is a list of byte strings containing
 encoded trie nodes. After that prefix, `DRGFEV01` carries three byte
 strings for a shared receipt branch and leaves at RLP(0) and RLP(1).
-`DRGNAE01` carries the fill-key storage path. The decoder bounds the
+`DRGFEV02` adds one RLP byte string containing exactly the occupied
+left siblings, lowest level first and left-to-right within a level.
+Pass `--position 5` to exercise it. `DRGNAE01` carries the fill-key storage path. The decoder bounds the
 bundle at 65,535 bytes and paths at 65 nodes. These are local test limits.
 
 Build the optional adapter independently. Its narrow `fill-evidence`

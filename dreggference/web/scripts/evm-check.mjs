@@ -13,7 +13,8 @@ const stream = process.argv.includes("--stream");
 const layers = process.argv.includes("--layers");
 if (stream && layers) throw new Error("--stream already includes the layer reduction.");
 const rfq = process.argv.includes("--rfq");
-const settle = rfq || process.argv.includes("--settle");
+const solanaExit = process.argv.includes("--solana-exit");
+const settle = solanaExit || rfq || process.argv.includes("--settle");
 if (service && (stream || layers || rfq || !settle || process.env.EVM_CAPITAL_OUT)) {
   throw new Error("Use --service only with --settle in the isolated local test.");
 }
@@ -21,7 +22,7 @@ const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
-if (native && (!settle || rfq || stream || layers || service || standard || process.argv.includes("--solana-exit")
+if (native && (!settle || rfq || stream || layers || service || standard
     || !process.env.P3_NATIVE_INIT || !process.env.P3_NATIVE_WASM)) {
   throw new Error("Launch the direct payment via p3_native.py with the matching WASM and verifier.");
 }
@@ -172,6 +173,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {fixtureByte, terms, fields:orderBytes.map(b => [...b])});
     return {page, owner};
   };
+  if (solanaExit) {
+    assert.ok(!rfq && !service && !layers && !stream);
+    return (await import("./solana-exit.mjs")).runExit({rpc, port, rows, reopen, tier, schedule, vault:to});
+  }
   if (rfq) {
     const { runQuote } = await import("./rfq-wallet.mjs");
     return runQuote({ rpc, transact, sig, word, tail, rows, reopen, tier, schedule, vault:to });
