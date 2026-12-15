@@ -5483,6 +5483,27 @@ pub type SharedStapledWeightCache = Arc<
     >,
 >;
 
+fn require_stapled_ptq1(w: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+    if w.quant != BonsaiWeightQuant::Ptq1_0 {
+        return Err(engine_err(format!(
+            "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
+            w.name, w.quant
+        )));
+    }
+    Ok(())
+}
+
+fn pack_stapled_weight(
+    w: &BonsaiPtq1Weight,
+) -> Result<bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary, InferenceError> {
+    bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_ptq1_0_blocks(
+        w.n,
+        w.k,
+        &w.raw_blocks,
+    )
+    .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))
+}
+
 /// Pre-pack and `Standard128` `Akita`-commit every `PTQ1_0` projection in `weights` ONCE at
 /// startup, returning `(shared_cache, pinned_model_commitment, expected_projection_count)`.
 /// Fails closed if any weight is not `PTQ1_0` (`F1.1d`).
@@ -5493,21 +5514,11 @@ pub fn precommit_stapled_model_weights(
     let mut entries: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> =
         Vec::with_capacity(weights.len());
     for &w in weights {
-        if w.quant != BonsaiWeightQuant::Ptq1_0 {
-            return Err(engine_err(format!(
-                "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
-                w.name, w.quant
-            )));
-        }
+        require_stapled_ptq1(w)?;
         let packed = if let Some((arc, _)) = map.get(&w.name) {
             Arc::clone(arc)
         } else {
-            let p = bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_ptq1_0_blocks(
-                w.n,
-                w.k,
-                &w.raw_blocks,
-            )
-            .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))?;
+            let p = pack_stapled_weight(w)?;
             let wc = p.commitment();
             let arc = Arc::new(p);
             map.insert(w.name.clone(), (Arc::clone(&arc), wc));
@@ -5624,12 +5635,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             if entries.len() >= limit {
                 break;
             }
-            if w.quant != BonsaiWeightQuant::Ptq1_0 {
-                return Err(engine_err(format!(
-                    "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
-                    w.name, w.quant
-                )));
-            }
+            require_stapled_ptq1(w)?;
             let (_, wc) = self.get_or_pack_weight(w)?;
             entries.push((w.name.as_str(), wc));
         }
@@ -5656,12 +5662,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
         if let Some(entry) = self.packed_cache.get(&w.name) {
             return Ok((Arc::clone(&entry.0), entry.1));
         }
-        let packed = bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary::from_ptq1_0_blocks(
-            w.n,
-            w.k,
-            &w.raw_blocks,
-        )
-        .map_err(|e| engine_err(format!("Four-Russians pack {}: {e}", w.name)))?;
+        let packed = pack_stapled_weight(w)?;
         let wc = packed.commitment();
         let arc = Arc::new(packed);
         self.packed_cache.insert(w.name.clone(), (Arc::clone(&arc), wc));
@@ -5796,12 +5797,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
 impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBackend<B> {
     fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         self.inner.prepare_weight(weight)?;
-        if weight.quant != BonsaiWeightQuant::Ptq1_0 {
-            return Err(engine_err(format!(
-                "stapled prover requires PTQ1_0 weights; '{}' has unsupported quant {:?}",
-                weight.name, weight.quant
-            )));
-        }
+        require_stapled_ptq1(weight)?;
         let _ = self.get_or_pack_weight(weight)?;
         Ok(())
     }
@@ -6030,8 +6026,22 @@ impl<'m> StapledReplayModel<'m> {
     /// Pack and commit every projection of `model` (expensive; do it once per model).
     pub fn commit(model: &'m BonsaiGgufModel) -> Result<Self, InferenceError> {
         let weights = model.worker_weights(false, true);
-        let (cache, model_commitment, projection_count) = precommit_stapled_model_weights(&weights)?;
-        Ok(Self::from_precommitted(model, &cache, model_commitment, projection_count))
+        // A verifier needs the scale tables, but never opens the packed trits itself.
+        // Drop each packed matrix before allocating the next one.
+        let mut scale_tables = bonsai_model::four_russians_sumcheck::ScaleTables::new();
+        let mut entries = Vec::with_capacity(weights.len());
+        for w in weights {
+            require_stapled_ptq1(w)?;
+            let packed = pack_stapled_weight(w)?;
+            entries.push((w.name.as_str(), packed.commitment()));
+            scale_tables.insert_from_packed(&packed);
+        }
+        Ok(Self {
+            model,
+            model_commitment: compute_stapled_model_commitment(&entries),
+            projection_count: entries.len(),
+            scale_tables,
+        })
     }
 
     /// Reuse a cache this party built itself with [`precommit_stapled_model_weights`].
@@ -16941,6 +16951,112 @@ pub(crate) mod tests {
         rerolled.vrf_sample.server_nonce[0] ^= 1;
         let mut replay = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
         assert!(replay.verify_next_step(&rerolled, client_nonce, server_commits[0], 0, temp).is_err());
+    }
+
+    #[test]
+    fn stapled_replay_checks_swiglu_at_down_input() {
+        use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
+
+        let mut shape = BonsaiConfig::tiny_test();
+        shape.num_layers = 1;
+        shape.full_attention_interval = 1;
+        shape.mtp = None;
+        let stock = synth_bonsai_model_with(shape, &mut 0x57A9_1ED1, synth_ptq1_weight);
+        let cfg = BonsaiRunConfig::default();
+        let prompt = [1, 2];
+        let digest = stapled_prompt_digest_for_tokens(&prompt);
+        let client = [0xA5; 32];
+        let server = [0x5A; 32];
+        let server_commit = VrfServerCommitment::commit(&server);
+        let temp = 65_536;
+        let committed = StapledReplayModel::commit(&stock).unwrap();
+        let exp = StapledExpectations {
+            model_commitment: committed.model_commitment(),
+            client_nonce: client,
+            server_commit,
+            step_index: 0,
+            temperature_q16: temp,
+            chain: StapledStepChain::new(digest),
+            projection_count: Some(committed.projection_count()),
+        };
+
+        // Every matrix and the sample are freshly proved, including the wrong program's.
+        let prove = |model: &BonsaiGgufModel| {
+            let mut prover = StapledBonsaiBackend::new(
+                ClearFp32Backend::default(),
+                &model.config.name,
+                cfg.act_bits,
+                None,
+            );
+            let mut state = BonsaiModelState::new_for_model(model, cfg.chunk_buf_config());
+            let pass = run_stapled_bonsai_pass(
+                model,
+                &mut prover,
+                &mut state,
+                &prompt,
+                &exp.chain,
+                temp,
+                client,
+                server_commit,
+                server,
+                0,
+                None,
+            )
+            .unwrap();
+            let wire = pass.bundle.to_bytes();
+            let bundle = StapledInferenceBundle::from_bytes(&wire).unwrap();
+            let spot = verify_stapled_spot_check(&bundle, &exp, Some(committed.scale_tables())).unwrap();
+            assert!(!spot.proves_whole_pass());
+            bundle
+        };
+
+        let honest = prove(&stock);
+        let mut twin = stock.clone();
+        twin.layers[0].ffn_mode = FfnMode::BilinearGlu;
+        let skipped = prove(&twin);
+        let layer = &stock.layers[0];
+        let down = honest
+            .projections
+            .iter()
+            .position(|p| p.layer_name == layer.ffn_down.name)
+            .unwrap();
+        assert_eq!(
+            honest.projections[down - 1].layer_name,
+            layer.ffn_gate_up.weight.name
+        );
+        for (a, b) in honest.projections[..down].iter().zip(&skipped.projections) {
+            assert_eq!(a.proof.x_vec, b.proof.x_vec);
+            assert_eq!(a.proof.y_vec, b.proof.y_vec);
+        }
+        let x = &honest.projections[down].proof.x_vec;
+        let wrong = &skipped.projections[down].proof.x_vec;
+        assert_eq!(x.len(), prompt.len() * stock.config.intermediate_size);
+        assert_eq!(x.len(), wrong.len());
+        let changed = x.iter().zip(wrong).filter(|(a, b)| a != b).count();
+        assert!(changed > 0);
+        eprintln!(
+            "SiLU omission changed {changed}/{} down inputs at projection {down}",
+            x.len()
+        );
+
+        let fresh = || StapledReplayVerifier::new(&committed, &cfg, &prompt, digest).unwrap();
+        assert!(fresh()
+            .verify_next_step(&honest, client, server_commit, 0, temp)
+            .unwrap()
+            .proves_whole_pass());
+        let mut verifier = fresh();
+        let err = verifier
+            .verify_next_step(&skipped, client, server_commit, 0, temp)
+            .unwrap_err();
+        let location = format!(
+            "projection {down} ('{}'): proved input is not the activation",
+            layer.ffn_down.name
+        );
+        assert!(
+            matches!(&err, StapledBundleError::ReplayMismatch(m) if m.contains(&location)),
+            "{err}"
+        );
+        assert_eq!(verifier.chain(), &exp.chain);
     }
 
     /// Convert a synthetic `BonsaiGgufModel` into a canonical `bonsai_model::algebraic::AlgebraicBonsaiModel`
