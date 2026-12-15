@@ -129,3 +129,13 @@ Reproduce the RAM test above and the accompanying checks with
 DSIG_THREADS=2 cargo test --locked --offline -j2 -p panzk-zkvm --lib -- ragged_points_follow_hidden_round_draws dag_pcd_reconvergent_diamond dag_pcd_qrom148_headroom fixed_point_exec_routing_matches_dense_scan hiding_static_reads_and_adjacent_chain_prove_and_refuse_lies delayed_delivery_and_refund --test-threads=1
 DSIG_THREADS=2 cargo test --locked --offline -j2 -p dsig-slab --lib -- pointer_link packed_pointer_hits_match_cartesian_product --test-threads=1
 ```
+
+### Changing what expiry asks for
+
+[OrderRecovery.lean](OrderRecovery.lean) separates an obligation of the current interface from a property of the market. For one offline submission of a whole order, the retained description must distinguish all funded notes. Two sellers at different limit ticks can have identical owner, expiry and reserve. Their refunds are identical, yet the old opening must distinguish them.
+
+Instead, derive an authenticated refund book at admission keyed by the original spend key. Retain only expiry, owner and held quantities in that projection. The theorem `refund_exact` proves that a lookup on this projection has the same success, destination, amount and projected successor as full-book recovery. The theorem `project_erase` shows that consuming an arbitrary list of keys, including a cleared batch, commutes with projection. This requires a single authoritative consumption decision. Two independently spendable books would violate that condition. Funding authentication, wallet authorization, access paths, hiding the projection and cryptographic note issuance are outside this model.
+
+```sh
+(cd dsig-v2/lean && LEAN_PATH=.lake/build/lib/lean lean ../../docs/notes/OrderRecovery.lean)
+```
