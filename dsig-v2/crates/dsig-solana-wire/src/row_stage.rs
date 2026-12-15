@@ -16,6 +16,12 @@ pub const SCALAR_STEPS: u8 = 5;
 /// A leased stage extends the ordinary header with the immutable
 /// funding address and the first slot in which anyone can sweep it.
 pub const LEASED: usize = 75;
+/// The writer posts this separately from rent. A successful spend
+/// refunds it. After expiry a sweeper earns 15k and the reserve keeps 10k.
+pub const BONDED: u8 = 2;
+pub const WRITER_BOND: u64 = 25_000;
+pub const SWEEP_REWARD: u64 = 15_000;
+const _: () = assert!(SWEEP_REWARD <= WRITER_BOND);
 pub const LENGTH: usize = 76;
 pub const WRITTEN: usize = 80;
 pub const HEADER: usize = 88;
@@ -26,7 +32,7 @@ pub const LEASE_HEADER: usize = DEADLINE + 8;
 pub fn payload_start(data: &[u8]) -> Option<usize> {
     match *data.get(LEASED)? {
         0 if data.len() >= HEADER => Some(HEADER),
-        1 if data.len() >= LEASE_HEADER => Some(LEASE_HEADER),
+        BONDED if data.len() >= LEASE_HEADER => Some(LEASE_HEADER),
         _ => None,
     }
 }

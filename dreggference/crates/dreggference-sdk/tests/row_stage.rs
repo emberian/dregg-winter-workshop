@@ -144,7 +144,7 @@ fn browser_rows() {
     replay("ROW_STANDARD", Schedule::Standard128);
 }
 
-use dreggference_sdk::pool_tab::row::RowVault;
+use dreggference_sdk::pool_tab::row::{RowFeeQuote, RowVault};
 use dsig_solana_wire::row_vault as v;
 
 fn hex(b: &[u8]) -> String {
@@ -198,16 +198,22 @@ fn history(vm: &LiteSVM, vault: RowVault) -> Vec<u8> {
 #[test]
 #[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
 fn funded_browser_round_trip() {
-    funded(Schedule::Everyday80)
+    funded(Schedule::Everyday80, false)
 }
 
 #[test]
 #[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
 fn funded_browser_standard128() {
-    funded(Schedule::Standard128)
+    funded(Schedule::Standard128, false)
 }
 
-fn funded(schedule: Schedule) {
+#[test]
+#[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
+fn funded_browser_service_quote() {
+    funded(Schedule::Everyday80, true)
+}
+
+fn funded(schedule: Schedule, paid: bool) {
     let verifier = Address::new_unique();
     let vault = RowVault {
         verifier,
@@ -240,10 +246,32 @@ fn funded(schedule: Schedule) {
     let mut prefix = history(&vm, vault);
     let mut sponsored = vm.clone();
     let actors = [Keypair::new(), Keypair::new(), Keypair::new()];
+    let quote = paid.then(|| RowFeeQuote {
+        total: 3_500_000,
+        capital_bps: 200,
+        upload_bps: 600,
+        sponsor: actors[0].pubkey(),
+        writer: actors[1].pubkey(),
+    });
+    // Named service operators have existing fee accounts on both forks.
+    // The small individual shares cannot create new rent-exempt accounts.
+    if let Some(q) = quote {
+        for key in [q.sponsor, q.writer] {
+            vm.airdrop(&key, 10_000_000).unwrap();
+        }
+    }
+    let fee = quote.map_or(0, |q| q.total);
+    let target = quote.map_or(recipient, |q| q.destination(verifier).unwrap());
     for (mode, to, known, next, remaining) in [
-        ("transfer", recipient, 1, 2, 100_000_000),
-        ("recipient", recipient, 2, 5, 30_000_000),
-        ("change", change, 2, 8, 0),
+        (
+            if paid { "paid" } else { "transfer" },
+            target,
+            1,
+            2,
+            100_000_000 - fee,
+        ),
+        ("recipient", recipient, 2, 5, 30_000_000 - fee),
+        (if paid { "paid-change" } else { "change" }, change, 2, 8, 0),
     ] {
         // Both independent spenders can use the same published five-leaf
         // prefix, even after the first withdrawal advances the root.
@@ -261,6 +289,7 @@ fn funded(schedule: Schedule) {
             proof,
             known,
             next,
+            quote.filter(|_| next == 2),
         );
         let payer = relayer.pubkey();
         let stage = RowStage::new(verifier, payer, vault.schedule, &statement).unwrap();
@@ -322,7 +351,19 @@ fn funded(schedule: Schedule) {
             &current[next as usize * 32..],
             &statement[89 + 128..89 + 224]
         );
-        if mode == "transfer" {
+        if next == 2 {
+            if let Some(q) = quote {
+                // Ordinary bare spend left the exact quote in the pot.
+                // Distribution is still possible without the sender.
+                assert_eq!(vm.get_balance(&target), Some(fee));
+                send(
+                    &mut vm,
+                    &maker,
+                    &[q.distribute(verifier, maker.pubkey()).unwrap()],
+                    &mut control,
+                );
+                assert!(vm.get_account(&target).is_none());
+            }
             prefix = current;
         }
         eprintln!(
@@ -331,10 +372,10 @@ fn funded(schedule: Schedule) {
         );
     }
     assert_eq!(sponsored.get_balance(&recipient), Some(70_000_000));
-    assert_eq!(sponsored.get_balance(&change), Some(30_000_000));
+    assert_eq!(sponsored.get_balance(&change), Some(30_000_000 - fee));
     assert_eq!(sponsored.get_balance(&vault.address()), Some(rent));
     assert_eq!(vm.get_balance(&recipient), Some(70_000_000));
-    assert_eq!(vm.get_balance(&change), Some(30_000_000));
+    assert_eq!(vm.get_balance(&change), Some(30_000_000 - fee));
 }
 
 /// Use real writes and a separate freeze so a mutation cannot "pass" by
@@ -438,6 +479,7 @@ fn leased_branch(
     proof: &[u8],
     known: u64,
     next: u64,
+    quote: Option<RowFeeQuote>,
 ) -> Vec<u8> {
     let [sponsor, writer, keeper] = actors;
     let initial = 3_000_000_000;
@@ -451,6 +493,21 @@ fn leased_branch(
     let stage = RowStage::new(vault.verifier, writer.pubkey(), vault.schedule, statement)
         .unwrap()
         .leased(sponsor.pubkey(), deadline);
+    if let Some(q) = quote {
+        q.check(&stage, statement).unwrap();
+        assert!(RowFeeQuote {
+            total: q.total + 1,
+            ..q
+        }
+        .check(&stage, statement)
+        .is_none());
+        assert!(RowFeeQuote {
+            upload_bps: q.upload_bps + 1,
+            ..q
+        }
+        .check(&stage, statement)
+        .is_none());
+    }
     let packets = stage.packets(statement, proof, true).unwrap();
     let mut price = Price::default();
     let mut checks = Price::default();
@@ -471,7 +528,9 @@ fn leased_branch(
     }
     assert_eq!(vm.get_balance(&reserve), Some(line));
     let post_setup = vm.get_balance(&sponsor.pubkey()).unwrap();
-    assert_eq!(post_setup + line, initial - 5000);
+    if next == 2 {
+        assert_eq!(post_setup + line, initial - 5000);
+    }
     let mut forged = packets[0][0].clone();
     forged.accounts[1].pubkey = keeper.pubkey();
     reject(vm, writer, forged);
@@ -484,7 +543,7 @@ fn leased_branch(
     reject(vm, keeper, reclaim(false));
     assert_eq!(vm.get_balance(&reserve), Some(line));
     send(vm, writer, &packets[0], &mut price);
-    let advance = vm.get_balance(&stage.address).unwrap();
+    let advance = vm.get_balance(&stage.address).unwrap() - WRITER_BOND;
     assert_eq!(vm.get_balance(&reserve), Some(line - advance));
     assert_eq!(vm.get_balance(&sponsor.pubkey()), Some(post_setup));
     // A second valid allocation of this size exceeds the available line.
@@ -503,7 +562,7 @@ fn leased_branch(
         if i == 1 {
             let mut abandoned = vm.clone();
             abandoned.warp_to_slot(deadline - 1);
-            reject(&mut abandoned, keeper, stage.close());
+            reject(&mut abandoned, keeper, stage.close_by(keeper.pubkey()));
             abandoned.warp_to_slot(deadline);
             let mut redirect = stage.close();
             redirect.accounts[0].pubkey = writer.pubkey();
@@ -515,6 +574,7 @@ fn leased_branch(
             let account = abandoned.get_account(&stage.address).unwrap();
             let discover = |slot| {
                 sweep_expired_stage(
+                    keeper.pubkey(),
                     vault.verifier,
                     stage.address,
                     account.owner,
@@ -524,7 +584,8 @@ fn leased_branch(
             };
             assert!(discover(deadline - 1).is_none());
             let recovered = discover(deadline).unwrap();
-            assert_eq!(recovered, stage.close());
+            assert_eq!(recovered, stage.close_by(keeper.pubkey()));
+            let before = abandoned.get_balance(&keeper.pubkey()).unwrap();
             let sweep = send(
                 &mut abandoned,
                 keeper,
@@ -533,19 +594,23 @@ fn leased_branch(
             );
             assert_eq!(
                 abandoned.get_balance(&sponsor.pubkey()),
-                Some(post_setup + line)
+                Some(post_setup + line + WRITER_BOND - SWEEP_REWARD)
+            );
+            assert_eq!(
+                abandoned.get_balance(&keeper.pubkey()),
+                Some(before + SWEEP_REWARD - 5000)
             );
             assert!(abandoned.get_account(&reserve).is_none());
             assert!(abandoned.get_account(&stage.address).is_none());
             assert_eq!(abandoned.get_account(&vault.address()).unwrap(), start);
-            reject(&mut abandoned, keeper, stage.close());
+            reject(&mut abandoned, keeper, stage.close_by(keeper.pubkey()));
             eprintln!(
                 "lease abandoned reserve={advance} sweep_cu={sweep} sweep_bytes={}",
                 checks.bytes
             );
         }
     }
-    let last = loop {
+    let mut last = loop {
         let acc = vm.get_account(&stage.address).unwrap();
         let packet = vault
             .next_packet_by(keeper.pubkey(), &stage, acc.owner, &acc.data, known, next)
@@ -565,21 +630,104 @@ fn leased_branch(
     let mut redirect = last[1].clone();
     redirect.accounts.last_mut().unwrap().pubkey = keeper.pubkey();
     reject(&mut stalled, keeper, redirect);
+    let mut redirect_rent = last[1].clone();
+    redirect_rent.accounts[9].pubkey = keeper.pubkey();
+    reject(&mut stalled, keeper, redirect_rent);
     assert_eq!(stalled.get_account(&vault.address()).unwrap(), start);
-    assert_eq!(stalled.get_balance(&stage.address), Some(advance));
+    assert_eq!(
+        stalled.get_balance(&stage.address),
+        Some(advance + WRITER_BOND)
+    );
     stalled.warp_to_slot(deadline);
     reject(&mut stalled, keeper, last[1].clone());
-    send(&mut stalled, keeper, &[stage.close()], &mut checks);
-    assert_eq!(stalled.get_balance(&reserve), Some(line));
+    send(
+        &mut stalled,
+        keeper,
+        &[stage.close_by(keeper.pubkey())],
+        &mut checks,
+    );
+    assert_eq!(
+        stalled.get_balance(&reserve),
+        Some(line + WRITER_BOND - SWEEP_REWARD)
+    );
     assert_eq!(stalled.get_account(&vault.address()).unwrap(), start);
+    if let Some(q) = quote {
+        let mut invalid = last.clone();
+        let mut split = q.distribute(vault.verifier, keeper.pubkey()).unwrap();
+        split.accounts[1].pubkey = keeper.pubkey();
+        invalid.push(split);
+        let before = vm.get_account(&stage.address).unwrap();
+        let mut fork = vm.clone();
+        fork.expire_blockhash();
+        let tx = build_zk_tx_v1(
+            &invalid,
+            &keeper.pubkey(),
+            &[keeper],
+            fork.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .unwrap();
+        let err = fork.send_transaction(tx).unwrap_err();
+        assert!(format!("{:?}", err.err).contains("InstructionError(2,"));
+        assert!(err.meta.compute_units_consumed < 1_400_000);
+        assert_eq!(fork.get_account(&stage.address).unwrap(), before);
+        assert_eq!(fork.get_account(&vault.address()).unwrap(), start);
+        assert_eq!(fork.get_balance(&reserve), Some(line - advance));
+        assert!(fork
+            .get_account(&q.destination(vault.verifier).unwrap())
+            .is_none());
+        last = q
+            .next_packet(
+                &vault,
+                &stage,
+                before.owner,
+                &before.data,
+                keeper.pubkey(),
+                known,
+                next,
+            )
+            .unwrap();
+        assert_eq!(last.len(), 3);
+    }
+    let uploader_before = vm.get_balance(&writer.pubkey()).unwrap();
+    let keeper_before = vm.get_balance(&keeper.pubkey()).unwrap();
     let cu = send(vm, keeper, &last, &mut price);
     assert_eq!(vm.get_balance(&reserve), Some(line));
-    assert_eq!(vm.get_balance(&sponsor.pubkey()), Some(post_setup));
+    let capital = quote.map_or(0, |q| q.shares().unwrap()[0]);
+    assert_eq!(
+        vm.get_balance(&sponsor.pubkey()),
+        Some(post_setup + capital)
+    );
+    if let Some(q) = quote {
+        let shares = q.shares().unwrap();
+        assert_eq!(shares, [70_000, 210_000, 3_220_000]);
+        assert_eq!(
+            vm.get_balance(&writer.pubkey()),
+            Some(uploader_before + WRITER_BOND + shares[1])
+        );
+        let durable: u64 = last[1].accounts[4..7]
+            .iter()
+            .map(|a| vm.get_balance(&a.pubkey).unwrap())
+            .sum();
+        assert_eq!(
+            vm.get_balance(&keeper.pubkey()),
+            Some(keeper_before + shares[2] - durable - 5000)
+        );
+        assert!(vm
+            .get_account(&q.destination(vault.verifier).unwrap())
+            .is_none());
+        reject(vm, keeper, last[2].clone());
+        eprintln!(
+            "fee split {shares:?} durable={durable} uploads={} finishing={}",
+            packets.len(),
+            price.packets - packets.len()
+        );
+    }
     let mut recall = vm.clone();
     send(&mut recall, sponsor, &[reclaim(true)], &mut checks);
     assert_eq!(
         recall.get_balance(&sponsor.pubkey()),
-        Some(post_setup + line - 5000)
+        Some(post_setup + capital + line - 5000)
     );
     assert!(recall.get_account(&reserve).is_none());
     assert!(vm.get_account(&stage.address).is_none());
@@ -588,4 +736,20 @@ fn leased_branch(
         proof.len()
     );
     history(vm, vault)
+}
+
+#[test]
+fn fee_rounding_conserves_lamports() {
+    assert!(v::fee_shares(0, 0, 0).is_none());
+    assert!(v::fee_shares(100, u16::MAX, u16::MAX).is_none());
+    assert!(v::fee_shares(100, 1, 9999).is_none());
+    for amount in [1, 9_999, 10_000, 10_001, 3_500_000, u64::MAX] {
+        for (i, j) in [(0, 0), (200, 600), (0, 9999), (4999, 5000)] {
+            let [a, b, c] = v::fee_shares(amount, i, j).unwrap();
+            assert_eq!(a as u128, amount as u128 * i as u128 / 10_000);
+            assert_eq!(b as u128, amount as u128 * j as u128 / 10_000);
+            assert_eq!(a + b + c, amount);
+            assert!(c > 0);
+        }
+    }
 }

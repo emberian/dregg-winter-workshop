@@ -17,7 +17,7 @@ pinocchio::no_allocator!();
 #[cfg(all(target_os = "solana",not(feature="row-verifier")))]
 pinocchio::program_entrypoint!(program::process, 4);
 #[cfg(all(target_os = "solana",feature="row-verifier"))]
-pinocchio::program_entrypoint!(program::process, 10);
+pinocchio::program_entrypoint!(program::process, 11);
 
 pub use dsig_solana_wire::*;
 

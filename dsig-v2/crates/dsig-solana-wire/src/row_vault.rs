@@ -90,3 +90,21 @@ pub fn append(h: &impl Keccak256Oracle, pool: &mut [u8], mut node: [u8; 32]) -> 
     pool[COUNT..COUNT + 8].copy_from_slice(&(count + 1).to_le_bytes());
     Some(node)
 }
+
+/// A quote routes a public withdrawal through a deterministic system PDA.
+/// Only its three-way distribution is authorized. The two named recipients
+/// are fixed before proving. The remaining amount rewards the closing payer.
+pub const SPLIT_FEE: u8 = 28;
+pub const FEE: &[u8; 8] = b"ROWFEE01";
+pub fn fee_shares(total: u64, capital_bps: u16, upload_bps: u16) -> Option<[u64; 3]> {
+    if total == 0 || u32::from(capital_bps) + u32::from(upload_bps) >= 10_000 {
+        return None;
+    }
+    let part = |bps: u16| {
+        let n = u64::from(bps);
+        (total / 10_000) * n + (total % 10_000) * n / 10_000
+    };
+    let a = part(capital_bps);
+    let b = part(upload_bps);
+    Some([a, b, total - a - b])
+}

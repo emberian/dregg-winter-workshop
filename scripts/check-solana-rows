@@ -6,8 +6,9 @@ export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
 test_name=funded_browser_round_trip
 case "${1:-}" in
   "") ;;
+  --paid) test_name=funded_browser_service_quote ;;
   --standard128) test_name=funded_browser_standard128 ;;
-  *) echo "usage: scripts/check-solana-rows [--standard128]" >&2; exit 2 ;;
+  *) echo "usage: scripts/check-solana-rows [--paid|--standard128]" >&2; exit 2 ;;
 esac
 if [[ ! -s dreggference/web/public/dreggfi_vault.wasm ]]; then
   (cd dreggference/web && npm run build:wasm)
