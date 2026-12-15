@@ -2,7 +2,7 @@
 //! enough public history for a stranger to rebuild paths after the writer
 //! closes the proof. One durable marker per nullifier, across all roots.
 use super::{BAD, STATE, create_pda_funded, credit, rd_u64};
-use crate::{keccak::SolKeccak256 as H, row_stage as stage, row_vault::*};
+use crate::{keccak::SolKeccak256 as H, row_order as order, row_stage as stage, row_vault::*};
 use pinocchio::{AccountView, Address, ProgramResult};
 use pinocchio_system::instructions::Transfer;
 
@@ -74,6 +74,68 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     .invoke()?;
     let leaf = deposit_leaf(&H, amount, owner, data[73..97].try_into().unwrap());
     publish(id, payer, pool, record, &leaf, &data[97..])
+}
+
+/// FILL takes the ordinary deposit accounts plus the outcome PDA. EXPIRE
+/// needs only payer, system and outcome, even if no pool exists yet.
+/// Both require the same uninitialized PDA. Solana rolls back its creation
+/// if the transfer, publication or any later instruction fails.
+#[inline(never)]
+fn settle_order(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
+    use order::{INVOICE, Order, Outcome, TERMS};
+    use pinocchio::sysvars::{Sysvar, clock::Clock};
+
+    let (marker, accounts) = a.split_last_mut().ok_or(BAD)?;
+    let [payer, .., system] = accounts else {
+        return Err(BAD);
+    };
+    if system.address() != &pinocchio_system::ID || data.len() < 33 + TERMS {
+        return Err(BAD);
+    }
+    let genesis: &[u8; 32] = data[..32].try_into().unwrap();
+    let tier = data[32];
+    stage::schedule(tier).ok_or(BAD)?;
+    let pool = Address::find_program_address(&[POOL, genesis, &[tier]], id).0;
+    let domain = scope(&H, id.as_array(), genesis, pool.as_array());
+    let (terms, extra) = data[33..].split_at(TERMS);
+    let terms = Order::parse(&H, terms, &domain).ok_or(BAD)?;
+    let (kind, payee) = match op {
+        order::FILL if extra.len() == INVOICE + 20 => {
+            (order::FILLED, extra[INVOICE..].try_into().unwrap())
+        }
+        order::EXPIRE if extra.is_empty() => (order::EXPIRED, [0; 20]),
+        _ => return Err(BAD),
+    };
+    let outcome = Outcome {
+        intent_id: terms.intent_id,
+        kind,
+        timestamp: Clock::get()?.unix_timestamp.try_into().map_err(|_| BAD)?,
+        payer: *payer.address().as_array(),
+        payee,
+    };
+    if !terms.accepts(&outcome) {
+        return Err(BAD);
+    }
+    create_pda_funded(
+        id,
+        payer,
+        marker,
+        &[order::MAGIC, &terms.intent_id],
+        Outcome::LEN,
+        Outcome::LEN,
+    )?;
+    match accounts {
+        [_, target, _, _] if kind == order::FILLED && target.address() == &pool => {
+            let payload = terms
+                .deposit(&H, genesis, tier, &extra[..INVOICE])
+                .ok_or(BAD)?;
+            deposit(id, accounts, &payload)?;
+        }
+        [_, _] if kind == order::EXPIRED => {}
+        _ => return Err(BAD),
+    }
+    marker.try_borrow_mut()?.copy_from_slice(&outcome.encode());
+    Ok(())
 }
 
 #[inline(never)]
@@ -241,6 +303,7 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
         DEPOSIT => deposit(id, a, data),
+        order::FILL | order::EXPIRE => settle_order(id, a, op, data),
         SPLIT_FEE => split_fee(id, a, data),
         SPEND => spend(id, a, data),
         _ => Err(BAD),

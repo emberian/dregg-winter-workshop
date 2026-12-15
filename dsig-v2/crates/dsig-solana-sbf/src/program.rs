@@ -88,7 +88,7 @@ fn rd_u64(b: &[u8], off: usize) -> u64 {
     ])
 }
 
-/// Create the PDA at `seeds` (`3` or `4` of them), topping up whatever lamports it already holds.
+/// Create the PDA at `seeds` (2 to 4), topping up whatever lamports it already holds.
 fn create_pda_funded(
     id: &Address,
     payer: &AccountView,
@@ -100,7 +100,7 @@ fn create_pda_funded(
     if !payer.is_signer() {
         return Err(ProgramError::MissingRequiredSignature);
     }
-    if seeds.len() != 3 && seeds.len() != 4 {
+    if !(2..=4).contains(&seeds.len()) {
         return Err(BAD);
     }
     let (address, bump) = Address::find_program_address(seeds, id);
@@ -116,7 +116,7 @@ fn create_pda_funded(
     let mut signer_seeds = [
         Seed::from(seeds[0]),
         Seed::from(seeds[1]),
-        Seed::from(seeds[2]),
+        Seed::from(seeds.get(2).copied().unwrap_or(&bump_arr)),
         Seed::from(&bump_arr),
         Seed::from(&bump_arr),
     ];
@@ -252,6 +252,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
     #[cfg(feature = "row-verifier")]
     if matches!(
         op, crate::row_vault::DEPOSIT | crate::row_vault::SPEND | crate::row_vault::SPLIT_FEE
+            | crate::row_order::FILL | crate::row_order::EXPIRE
     ) {
         return vault::process(id, accounts, op, data);
     }

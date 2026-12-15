@@ -1,5 +1,6 @@
 //! Row-lab uploads. Requires an SBF verifier built with `row-verifier`.
 pub mod market;
+pub mod order;
 use super::{
     system_program, upload_packets_v1, zk_ix, zk_write, AccountMeta, Address, Instruction,
 };
