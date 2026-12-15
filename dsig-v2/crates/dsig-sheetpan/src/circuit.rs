@@ -1,7 +1,7 @@
 //! Complete static verification key ([`StepVk`]) and witness synthesizer
-//! ([`synthesize_step_witness`]) for the flat block-wide linear IVC. The step relation (called
-//! `SpineStep` below) is `64` receipts absorbed into a receipt chain ([`crate::receipt_step`])
-//! plus the recursive verifier.
+//! for the flat recursive verifier. The application supplies its word
+//! system and state links. The default is the conservation receipt chain.
+//! [`crate::transition`] registers a caller-defined word relation.
 
 use std::collections::BTreeMap;
 
@@ -34,10 +34,12 @@ use crate::circuit_layout::{
     SW_W_L_SH, SW_W_L_T0, SW_W_L_T1, SW_W_OFF1, SW_W_POS0, SW_W_POS0_SH, SW_W_POS1, SW_W_QCARRY,
     SW_W_QIDX, SW_W_RAW_Q, SW_W_TOP0, SW_W_TOP1, SW_W_TW0_BASE, SW_W_TW0_SUB, SW_W_TW5_ALIGNED,
     SW_W_TW5_POS0, SW_W_TW5_T0, SW_W_TW5_T1, SW_W_TW5_T2, StepGadgets, StepSegs, WF_PAIR_BASE,
-    build_fixed_coprocessors, build_genesis_dummy_parent, build_step_layout, build_step_pcs_params,
+    verifier_coprocessors, build_genesis_dummy_parent, build_step_layout, build_step_pcs_params,
     genesis_zero_subtree_siblings, record_parent_transcript,
 };
-use crate::circuit_vm::compile_parent_verifier_vm;
+use crate::circuit_vm::try_compile_parent_verifier_vm;
+#[cfg(test)]
+use crate::{circuit_layout::build_fixed_coprocessors, circuit_vm::compile_parent_verifier_vm};
 use crate::fft_gkr::{eval_additive_fft_layers, write_planar_cw};
 use crate::gadgets::{
     emit_sumcheck_deg2_lagrange_rows, emit_sumcheck_deg2_rows, emit_sumcheck_deg3_monomial_rows,
@@ -61,6 +63,7 @@ use crate::structured::{
     StructWordLin, StructWordRegion, StructWordTerm,
 };
 use crate::transcript_tape::{ConstWordsTable, SqueezeCheckSpec, TranscriptCheckSpec};
+use crate::transition::TransitionPorts;
 use crate::unified::UnifiedStepSpec;
 use crate::vm::{EvalVmGeometry, EvalVmProgram, SlotId, VmAssertRange, VmLaneBank};
 
@@ -102,6 +105,7 @@ pub enum StepError {
     BadParent(&'static str),
     /// The receipts do not extend the chain, or a tip's opening is not its root's preimage.
     Receipt(ReceiptStepError),
+    Capacity(crate::vm::EvalVmCapacityError),
     WitnessCheck(String),
     Prover(String),
     Verifier(String),
@@ -350,11 +354,22 @@ fn build_vm_geometry(segs: &StepSegs, slots: &ParentSlots) -> EvalVmGeometry {
 }
 
 impl StepVk {
-    /// Build the canonical static `bit_vars = 26` [`StepVk`] in a single deterministic pass!
+    /// The conservation receipt application of the fixed recursive verifier.
     pub fn build() -> Self {
+        Self::build_application(None).expect("registered receipt key fits recursive verifier")
+    }
+
+    /// Freeze application gates and state links before compiling the parent
+    /// verifier. The application digest enters the transcript constants
+    /// hashed in P_PROG. The links enter the independently hashed spec.
+    pub(crate) fn build_application(application: Option<(WordSystem, &TransitionPorts)>) -> Result<Self, StepError> {
         let (layout, segs) = build_step_layout();
         let pcs_params = build_step_pcs_params();
-        let (batch_sys, keccak_co, canopy_co) = build_fixed_coprocessors(&layout, &segs);
+        let (keccak_co, canopy_co) = verifier_coprocessors(&layout, &segs);
+        let (batch_sys, ports) = match application {
+            Some((sys, ports)) => (sys, Some(ports)),
+            None => (crate::receipt_step::receipt_slot_word_system(), None),
+        };
         let slots = ParentSlots::build();
         let gadgets = StepGadgets::build(&segs);
         let geom = build_vm_geometry(&segs, &slots);
@@ -443,7 +458,7 @@ impl StepVk {
 
         // 5. Build ALL `LinkRangeRule`s and `LinkTripleRule`s (squeezed words handled by `SqueezeCheckSpec`!).
         let (link_ranges, link_triples) =
-            build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words);
+            build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports);
 
         // 6. Build `dynamic_positions` (the 17 `u64` words of `self_stmt.to_words()` in `SW_SELF_WORDS_LANE`).
         let sw_start = layout.word_range(segs.words).start;
@@ -494,7 +509,8 @@ impl StepVk {
         assert_eq!(pv, STEP_MIN_LINK_DIMS[2], "link p_vars exceeded ceiling ({pv})");
 
         // 8. Compile static `EvalVmProgram` against the frozen `spec`!
-        let vm_program = compile_parent_verifier_vm(&layout, &segs, &batch_sys, &slots, &spec, geom);
+        let vm_program = try_compile_parent_verifier_vm(&layout, &segs, &batch_sys, &slots, &spec, geom)
+            .map_err(StepError::Capacity)?;
 
         // 9. Pack `[const_words || canopy_tli || P_w || const_pool]` into `prog_words`, compute
         //    `spec_digest`, `prog_digest`, and `step_vk_digest`!
@@ -528,7 +544,7 @@ impl StepVk {
         let prog_digest = hash_prog_words(&prog_words);
         let step_vk_digest = hash_node(&spec_digest, &prog_digest);
 
-        Self {
+        Ok(Self {
             layout,
             segs,
             pcs_params,
@@ -549,7 +565,7 @@ impl StepVk {
             spec_digest,
             prog_digest,
             step_vk_digest,
-        }
+        })
     }
 }
 
@@ -1012,7 +1028,7 @@ fn build_word_regions(
         );
 
         // Recursive (`nz_mask`): `parent.step_vk_digest == self.step_vk_digest`, `parent.genesis == self.genesis`,
-        // `parent.current == prev_state`, `self.height == parent.height + 1`, `self.total_txs == parent.total_txs + 64`, PoW low 26 bits == 0!
+        // `parent.current == prev_state`, `self.height == parent.height + 1`, `self.total_txs == parent.total_txs + 64`, PoW low STEP_POW_BITS bits == 0.
         for i in 0..11usize {
             w_reg.push_and(
                 c,
@@ -1426,46 +1442,8 @@ fn build_binext_regions(
     vec![r_fold0, r_main, r_aux, r_ka, r_kb, r_kg_vm, r_can_vm, r_vm1, r_vm2, r_vm3]
 }
 
-/// Build ALL `LinkRangeRule`s and `LinkTripleRule`s wiring every segment and gadget together
-/// (squeezed transcript words are bound directly by `SqueezeCheckSpec`!).
-#[allow(clippy::too_many_arguments)]
-fn build_links(
-    segs: &StepSegs,
-    slots: &ParentSlots,
-    gadgets: &StepGadgets,
-    geom: &EvalVmGeometry,
-    kp: &KeccakPlan,
-    const_words_len: usize,
-    pw_words: usize,
-) -> (Vec<LinkRangeRule>, Vec<LinkTripleRule>) {
-    let mut lr = Vec::new();
-    let mut lt = Vec::new();
-    let q = STEP_Q;
-    let sc = &slots.sc;
-    let k_out_base = STEP_KECCAK_INSTANCES * 32;
-
-    let slot_word = |s: SlotId| -> usize { (s as usize) * 8 };
-    let loc_word = |lane: usize, slot: usize| -> usize { ((lane << 3) | slot) * 8 };
-    let ext_pairs = |src_s: usize, dst_s: usize| -> Vec<(usize, usize)> {
-        (0..5usize).map(|k| (src_s * 8 + k, dst_s * 8 + k)).collect()
-    };
-    let link_ext = |out: &mut Vec<LinkRangeRule>, s_seg: SegId, s_lane: usize, s_slot: usize, d_seg: SegId, d_lane: usize, d_slot: usize| {
-        out.push(LinkRangeRule {
-            src_seg: s_seg,
-            src_word_base: loc_word(s_lane, s_slot),
-            src_stride_log: 0,
-            dst_seg: d_seg,
-            dst_word_base: loc_word(d_lane, d_slot),
-            dst_stride_log: 0,
-            count: 1,
-            word_pairs: (0..5).map(|k| (k, k)).collect(),
-        });
-    };
-
-    // 1. `EvalVm` external bank output mirrors.
-    geom.emit_mirror_links(&mut lr);
-
-    // 2. The 400-bit `Digest50` receipt chain. `S_BATCH` block `l` is one 64-word receipt under
+fn link_receipt_chain(lr: &mut Vec<LinkRangeRule>, segs: &StepSegs, kp: &KeccakPlan, k_out_base: usize) {
+    // The 400-bit `Digest50` receipt chain. `S_BATCH` block `l` is one 64-word receipt under
     //    the Lean-emitted slot circuit; `keccak` permutations `(k_rcpt_b0 + l, k_rcpt_b1 + l,
     //    k_rcpt_b2 + l)` absorb the 320-byte message across 3 RFC 9861 `TurboSHAKE256` blocks
     //    (`In_0[0..4]` root before, `In_0[4..11]` 7-limb nullifier, `In_0[11..16]` asset/amounts/
@@ -1623,6 +1601,54 @@ fn build_links(
         count: RECEIPT_PERMS,
         word_pairs: (7..16).chain(17..25).map(|i| (i, i)).collect(),
     });
+}
+
+/// Build ALL `LinkRangeRule`s and `LinkTripleRule`s wiring every segment and gadget together
+/// (squeezed transcript words are bound directly by `SqueezeCheckSpec`!).
+#[allow(clippy::too_many_arguments)]
+fn build_links(
+    segs: &StepSegs,
+    slots: &ParentSlots,
+    gadgets: &StepGadgets,
+    geom: &EvalVmGeometry,
+    kp: &KeccakPlan,
+    const_words_len: usize,
+    pw_words: usize,
+    ports: Option<&TransitionPorts>,
+) -> (Vec<LinkRangeRule>, Vec<LinkTripleRule>) {
+    let mut lr = Vec::new();
+    let mut lt = Vec::new();
+    let q = STEP_Q;
+    let sc = &slots.sc;
+    let k_out_base = STEP_KECCAK_INSTANCES * 32;
+
+    let slot_word = |s: SlotId| -> usize { (s as usize) * 8 };
+    let loc_word = |lane: usize, slot: usize| -> usize { ((lane << 3) | slot) * 8 };
+    let ext_pairs = |src_s: usize, dst_s: usize| -> Vec<(usize, usize)> {
+        (0..5usize).map(|k| (src_s * 8 + k, dst_s * 8 + k)).collect()
+    };
+    let link_ext = |out: &mut Vec<LinkRangeRule>, s_seg: SegId, s_lane: usize, s_slot: usize, d_seg: SegId, d_lane: usize, d_slot: usize| {
+        out.push(LinkRangeRule {
+            src_seg: s_seg,
+            src_word_base: loc_word(s_lane, s_slot),
+            src_stride_log: 0,
+            dst_seg: d_seg,
+            dst_word_base: loc_word(d_lane, d_slot),
+            dst_stride_log: 0,
+            count: 1,
+            word_pairs: (0..5).map(|k| (k, k)).collect(),
+        });
+    };
+
+    // 1. `EvalVm` external bank output mirrors.
+    geom.emit_mirror_links(&mut lr);
+
+    // 2. Only these links depend on the application.
+    match ports {
+        Some(ports) => ports.link(&mut lr, segs.batch, segs.words,
+            SW_CTRL_LANE * 32 + CTRL_PREV_STATE, SW_SELF_WORDS_LANE * 32 + 11),
+        None => link_receipt_chain(&mut lr, segs, kp, k_out_base),
+    }
 
     // 3. `H1` `nz_bit` + `parent_stmt_ext` (`GF2_64` embedded words).
     lr.push(LinkRangeRule {
@@ -2249,7 +2275,7 @@ fn build_links(
     (compacted, lt)
 }
 
-/// Synthesize the complete `bit_vars = 26` witness table (`2^20 = 1,048,576` `u64` words = `8 MiB`)
+/// Synthesize the complete witness table
 /// for one `SpineStep` block (`height == 0` genesis OR `height >= 1` recursive step!).
 ///
 /// `genesis` and `prev` are the chain's genesis tip and the tip the step starts from, each with
@@ -2278,6 +2304,28 @@ pub fn synthesize_step_witness(
         return Err(StepError::BadStatement("current_state mismatch with batch execution"));
     }
 
+    let slots = core::array::from_fn(|i| absorbed[i].slot);
+    let openings = core::array::from_fn(|i| match i {
+        BATCH_LANES => prev.opening,
+        i if i == BATCH_LANES + 1 => genesis.opening,
+        _ => absorbed[i].tip.opening,
+    });
+    synthesize_application(vk, stmt, prev_state, &slots, Some(&openings), parent_opt)
+}
+
+/// Both applications use the identical recursive verifier and PCS. The
+/// general word circuit leaves the receipt hash lanes on canonical padding.
+pub(crate) fn synthesize_application(
+    vk: &StepVk,
+    stmt: &StepStmt,
+    prev_state: &[u8; 32],
+    batch: &[[u64; 64]; BATCH_LANES],
+    openings: Option<&[[u64; 40]; RECEIPT_PERMS]>,
+    parent_opt: Option<&ParentProofInput>,
+) -> Result<Vec<u64>, StepError> {
+    if stmt.step_vk_digest != vk.step_vk_digest {
+        return Err(StepError::BadStatement("step_vk_digest mismatch"));
+    }
     let owned_dummy;
     let parent: &ParentProofInput = if stmt.height == 0 {
         if *prev_state != stmt.genesis_state || stmt.total_txs != BATCH_LANES as u64 {
@@ -2290,8 +2338,8 @@ pub fn synthesize_step_witness(
         if p.stmt.step_vk_digest != stmt.step_vk_digest
             || p.stmt.genesis_state != stmt.genesis_state
             || p.stmt.current_state != *prev_state
-            || stmt.height != p.stmt.height + 1
-            || stmt.total_txs != p.stmt.total_txs + BATCH_LANES as u64
+            || p.stmt.height.checked_add(1) != Some(stmt.height)
+            || p.stmt.total_txs.checked_add(BATCH_LANES as u64) != Some(stmt.total_txs)
         {
             return Err(StepError::BadParent("parent statement chaining mismatch"));
         }
@@ -2324,13 +2372,7 @@ pub fn synthesize_step_witness(
     let sc = &slots.sc;
     let mut words = vec![0u64; layout.words()];
 
-    // 3. Fill `S_BATCH` (`64` receipt blocks x `64` words).
-    {
-        let bw = &mut words[layout.word_range(segs.batch)];
-        for (l, a) in absorbed.iter().enumerate() {
-            bw[l * 64..l * 64 + 64].copy_from_slice(&a.slot);
-        }
-    }
+    words[layout.word_range(segs.batch)].copy_from_slice(batch.as_flattened());
 
     // 4. Fill `S_WORDS` control plane, queries, `parent_stmt` bytes/words, `self_stmt` words.
     let mut pos0s = Vec::with_capacity(STEP_Q);
@@ -2611,25 +2653,14 @@ pub fn synthesize_step_witness(
             k_out[kp.k_prog + blk] = pst;
         }
     }
-    // 6e. Receipt chain: 3-block RFC 9861 `TurboSHAKE256` absorb per receipt, plus the blocks
-    //     behind `prev_state` and `genesis_state`.
-    for (l, a) in absorbed.iter().enumerate() {
-        let [p0, p1, p2] = absorb_permutations(&a.tip.opening);
+    // The shared Keccak region checks the domain and padding even for
+    // unused receipt lanes. Their application links exist only in receipt mode.
+    let padding = absorb_permutations(&[0; 40]);
+    for l in 0..RECEIPT_PERMS {
+        let [p0, p1, p2] = openings.map_or(padding, |o| absorb_permutations(&o[l]));
         (k_in[kp.k_rcpt_b0 + l], k_out[kp.k_rcpt_b0 + l]) = p0;
         (k_in[kp.k_rcpt_b1 + l], k_out[kp.k_rcpt_b1 + l]) = p1;
         (k_in[kp.k_rcpt_b2 + l], k_out[kp.k_rcpt_b2 + l]) = p2;
-    }
-    {
-        let [p0, p1, p2] = absorb_permutations(&prev.opening);
-        (k_in[kp.k_rcpt_prev_b0()], k_out[kp.k_rcpt_prev_b0()]) = p0;
-        (k_in[kp.k_rcpt_prev_b1()], k_out[kp.k_rcpt_prev_b1()]) = p1;
-        (k_in[kp.k_rcpt_prev_b2()], k_out[kp.k_rcpt_prev_b2()]) = p2;
-    }
-    {
-        let [p0, p1, p2] = absorb_permutations(&genesis.opening);
-        (k_in[kp.k_rcpt_genesis_b0()], k_out[kp.k_rcpt_genesis_b0()]) = p0;
-        (k_in[kp.k_rcpt_genesis_b1()], k_out[kp.k_rcpt_genesis_b1()]) = p1;
-        (k_in[kp.k_rcpt_genesis_b2()], k_out[kp.k_rcpt_genesis_b2()]) = p2;
     }
     words[layout.word_range(segs.keccak)].copy_from_slice(&dsig_keccak_gkr::stacked_boundary_words(&k_in, &k_out));
 
@@ -3446,7 +3477,7 @@ mod tests {
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
         let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes);
         let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
-        let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words);
+        let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
         let spec = UnifiedStepSpec {
             word_regions,
             binext_regions,

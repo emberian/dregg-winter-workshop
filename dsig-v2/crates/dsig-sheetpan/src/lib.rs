@@ -1,7 +1,12 @@
 //! `dsig-sheetpan`: single-field `(GF2_64, BinExt, TurboShake12)` proofs over block-wide steps
-//! of a conservation-receipt chain.
+//! of a conservation-receipt chain or a registered word transition.
 //!
-//! The step relation is one thing, authored and proved about in Lean
+//! [`transition::Transition`] uses a caller-selected word system, state
+//! ports and block width under the same parent-proof machinery. The
+//! public state is four words. The compiled recursive key pins the
+//! application, and the proof includes the data needed to extend it.
+//!
+//! The default receipt relation is authored and proved about in Lean
 //! (`Dsig.Spine.SheetpanReceiptSlabEmit`) and pinned as `SLBC` bytes: a receipt extends a chain
 //! when its nullifier is strictly above the chain's last, its deadline is not before the chain's
 //! anchor era, its asset is the chain's, and the chain's running balance stays exact and
@@ -25,7 +30,7 @@
 //!   step is a seal carrying the tree state and the digest of the block's object statements, so
 //!   the root a step proof is about commits to both, for every block back to genesis.
 //!
-//! What a [`SheetpanStepProof`] proves on its own is the receipt chain, from genesis. It does not
+//! Under the default key, a [`SheetpanStepProof`] proves the receipt chain from genesis. It does not
 //! prove that the object proof a receipt names (`step_proof_tag` under `vk_digest`) verifies,
 //! nor that a seal's tree transition is valid: the step circuit binds those words and checks
 //! neither. Both are checked per block by [`verify_sheetpan_block`], which is the only verifier
@@ -62,6 +67,7 @@ pub mod step;
 pub mod stmt;
 pub mod structured;
 pub mod transcript_tape;
+pub mod transition;
 pub mod unified;
 pub mod vm;
 
