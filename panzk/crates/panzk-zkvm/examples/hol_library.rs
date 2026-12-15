@@ -1,6 +1,10 @@
 //! OpenTheory v6 replay probe for the public HOL Light theorem articles.
 //! This is an untrusted translator for the selected subset. It checks
 //! derivations relative to their imports. It assumes local, well-formed files.
+//! Repeat --prime-at-least N to produce one ordered, shared HOL bundle.
+//! For an already admitted library, --verify with no article uses the pinned
+//! root and the symbol projection below. --compare prices separate receipts. Only use diagnostic counters
+//! and search timings on public fixtures.
 mod math_support;
 use dsig_binfield::BinZkProfile;
 use panzk_zkvm::zkhol::*;
@@ -57,21 +61,25 @@ fn main() {
     let mut exports = vec![];
     let mut args = std::env::args().skip(1);
     let mut files = Vec::new();
+    let mut ends = Vec::new();
     let mut search = false;
     let mut save = None;
     let mut verify = None;
-    let (mut query, mut prove, mut slices, mut axioms) = (None, false, false, false);
+    let mut queries = Vec::new();
+    let (mut compare, mut prove, mut slices, mut axioms) = (false, false, false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--prime-at-least" => {
-                query = Some(
-                    args.next()
-                        .expect("supply a natural bound")
-                        .parse::<u32>()
-                        .unwrap(),
-                )
-            }
+            "--prime-at-least" => queries.push(
+                args.next()
+                    .expect("supply a natural bound")
+                    .parse::<u32>()
+                    .unwrap(),
+            ),
             "--prove" => prove = true,
+            "--compare" => {
+                compare = true;
+                prove = true;
+            }
             "--verify" => {
                 verify = Some(std::path::PathBuf::from(
                     args.next().expect("supply receipt path"),
@@ -93,12 +101,24 @@ fn main() {
             _ => files.push(arg),
         }
     }
+    if files.is_empty() && !queries.is_empty() {
+        let path = verify.expect("supply either the article or --verify with an approved receipt");
+        assert!(!compare && !search && save.is_none());
+        let goal = requested_goal(&queries);
+        let classes = budgets(queries.len(), true);
+        math_support::verify(&prime_claim(goal, &classes), path);
+        return;
+    }
     assert!(!files.is_empty(), "supply OpenTheory article paths");
     assert!(
-        !prove || query.is_some(),
+        !prove || !queries.is_empty(),
         "--prove requires --prime-at-least N"
     );
-    if query.is_some() {
+    assert!(
+        !compare || (verify.is_none() && queries.len() > 1),
+        "comparison needs multiple queries and no --verify"
+    );
+    if !queries.is_empty() {
         assert_eq!(files.len(), 1, "use the pinned prime article alone");
     }
     for file in files {
@@ -115,7 +135,7 @@ fn main() {
             };
         }
         let article = std::fs::read_to_string(&file).unwrap();
-        if query.is_some() {
+        if !queries.is_empty() {
             let digest: String = dsig_realcrypto::sha256::sha256(article.as_bytes())
                 .iter()
                 .map(|b| format!("{b:02x}"))
@@ -288,15 +308,25 @@ fn main() {
             s.push(O::I(y))
         }
         assert!(s.is_empty());
+        ends.push(b.sequents().len());
     }
-    if let Some(n) = query {
+    if !queries.is_empty() {
         let k = *exports.last().unwrap();
         let start = b.sequents().len();
-        let p = specialize(&mut b, k, n, false);
+        let (p, parts) = specialize(&mut b, k, &queries, false, true);
         let count = b.sequents().len() - start;
-        let alternative = search.then(|| specialize(&mut b, k, n, true));
-        let full = b.finish();
-        check_dag(&full).unwrap();
+        let mut alternatives = vec![];
+        if search {
+            alternatives.push(("eq_mp", specialize(&mut b, k, &queries, true, true).0));
+            if queries.len() > 1 {
+                alternatives.push((
+                    "unshared-prefix",
+                    specialize(&mut b, k, &queries, false, false).0,
+                ));
+            }
+        }
+        ends.push(b.sequents().len());
+        let full = check_sections(b.finish(), &ends);
         let inline = slice(&full, p);
         assert!(matches!(
             full.w.view_at(full.steps[k as usize].hyps),
@@ -304,31 +334,52 @@ fn main() {
         ));
         // The checked earlier export becomes a local assumption only for the warm query.
         let warm = rebuild(&full, p, Some(k));
-        for a in [&inline, &warm] {
-            println!(
-                "extra={} ax={} steps={} nodes={} memo={} {}",
-                count,
-                a.axs.len(),
-                a.steps.len(),
-                a.w.ar.len(),
-                a.w.memo.len(),
-                pp(&a.w, a.steps.last().unwrap().concl)
-            )
-        }
-        // A wrong substitution or cut conclusion must fail even if well typed.
+        println!("{} requests, {count} new inference steps", queries.len());
+        println!(
+            "inline imports={} steps/nodes/memos={:?}",
+            inline.axs.len(),
+            counts(&inline)
+        );
+        rows("shared", &warm);
         assert_eq!(warm.axs.len(), 3);
-        let goal = verify_reuse(&full, &inline, &warm, k as usize, n);
+        let goal = verify_reuse(&full, &inline, &warm, k as usize, &queries);
+        let theory = HolTheory::from_dag(&warm);
+        assert_eq!(
+            theory.theory_root, PRIME_ROOT,
+            "unexpected checked library root"
+        );
+        if queries.len() > 1 {
+            let mut total = [0; 3];
+            for (&part, &n) in parts.iter().zip(&queries) {
+                let dag = rebuild(&full, part, Some(k));
+                assert_eq!(HolTheory::from_dag(&dag).theory_root, theory.theory_root);
+                let t = dag.steps.last().unwrap();
+                let claim = requested_goal(&[n]);
+                assert_eq!(claim, hol_sequent_hash48(&dag.w.ar, t.hyps, t.concl));
+                for (sum, value) in total.iter_mut().zip(counts(&dag)) {
+                    *sum += value;
+                }
+                if compare {
+                    compete(&[("independent", &dag)], claim, 1, None, None);
+                }
+            }
+            println!("independent sum steps/nodes/memos {total:?}");
+        }
+        let others: Vec<_> = alternatives
+            .into_iter()
+            .map(|(name, t)| {
+                let dag = rebuild(&full, t, Some(k));
+                assert_eq!(HolTheory::from_dag(&dag).theory_root, theory.theory_root);
+                let s = dag.steps.last().unwrap();
+                assert_eq!(goal, hol_sequent_hash48(&dag.w.ar, s.hyps, s.concl));
+                rows(name, &dag);
+                (name, dag)
+            })
+            .collect();
         if prove {
             let mut candidates = vec![("trans", &warm)];
-            let other = alternative.map(|p| rebuild(&full, p, Some(k)));
-            if let Some(other) = other.as_ref() {
-                assert_eq!(
-                    HolTheory::from_dag(other).theory_root,
-                    HolTheory::from_dag(&warm).theory_root
-                );
-                candidates.push(("eq_mp", other));
-            }
-            compete(&candidates, goal, save, verify);
+            candidates.extend(others.iter().map(|(name, d)| (*name, d)));
+            compete(&candidates, goal, queries.len(), save, verify);
         }
         let mut bad = warm.clone();
         let last = bad.steps.last_mut().unwrap();
@@ -337,8 +388,7 @@ fn main() {
         assert!(check_dag(&bad).is_err());
         return;
     }
-    let mut d = b.finish();
-    check_dag(&d).unwrap();
+    let mut d = check_sections(b.finish(), &ends);
     let mut hist = [0; 11];
     for m in &d.w.memo {
         hist[m.kind as usize] += 1
@@ -376,6 +426,35 @@ fn main() {
     d.steps[k].concl = u32::MAX;
     assert!(check_dag(&d).is_err());
 }
+// The pass over the shared tables is charged once. Section boundaries
+// describe steps only, after the complete immutable tables are available.
+fn check_sections(d: Dag, ends: &[usize]) -> Dag {
+    let start = std::time::Instant::now();
+    let Dag { w, axs, steps } = d;
+    let mut checked = CheckedDag::new(w, axs).unwrap();
+    let base = start.elapsed();
+    let start = std::time::Instant::now();
+    for &end in ends {
+        let delta = &steps[checked.dag().steps.len()..end];
+        #[cfg(not(target_arch = "wasm32"))]
+        if delta.len() >= 4096 {
+            checked.append_pair(delta).unwrap();
+            continue;
+        }
+        checked.append(delta).unwrap();
+    }
+    let elapsed = start.elapsed();
+    assert_eq!(checked.dag().steps, steps);
+    println!(
+        "{} sections, {} steps, frozen tables {:?}, incremental checks {:?}",
+        ends.len(),
+        steps.len(),
+        base,
+        elapsed
+    );
+    checked.into_dag()
+}
+
 // Rebuild a single target from just the transitive closure of its premises.
 struct Slice<'a> {
     cut: Option<u32>,
@@ -543,8 +622,56 @@ fn pp(w: &Witness, t: u32) -> String {
         _ => panic!(),
     }
 }
-// |- forall n. exists p. n <= p and prime p   ->   |- exists p. bound <= p and prime p
-fn specialize(b: &mut Builder, src: u32, bound: u32, chain_mp: bool) -> u32 {
+fn counts(d: &Dag) -> [usize; 3] {
+    [d.steps.len(), d.w.ar.len(), d.w.memo.len()]
+}
+fn rows(label: &str, d: &Dag) {
+    let (trace, _) =
+        panzk_zkvm::zolean::execute_hol_semvm(d, &HolTheory::from_dag(d), d.steps.len() - 1)
+            .unwrap();
+    assert_eq!(trace.statement.outcome, panzk_zkvm::sem_vm::SemOutcome::Ok);
+    println!(
+        "{label}: imports={} steps/nodes/memos={:?} activations={:?} hashes={} arena={}",
+        d.axs.len(),
+        counts(d),
+        trace.activation_counts,
+        trace.hash_ops.len(),
+        trace.arena_words.len()
+    );
+}
+
+// Specialize the same checked predicate repeatedly. All cached handles
+// belong to this builder, source sequent, and immutable environment.
+fn specialize(
+    b: &mut Builder,
+    src: u32,
+    bounds: &[u32],
+    chain_mp: bool,
+    share: bool,
+) -> (u32, Vec<u32>) {
+    let mut prefix = None;
+    let mut cache = HashMap::new();
+    let mut parts = Vec::with_capacity(bounds.len());
+    for &bound in bounds {
+        let (n, ext, tt) = *prefix.get_or_insert_with(|| universal(b, src, chain_mp));
+        let proof = *cache
+            .entry(bound)
+            .or_insert_with(|| instance(b, n, ext, tt, bound));
+        parts.push(proof);
+        if !share {
+            prefix = None;
+            cache.clear();
+        }
+    }
+    let root = if parts.len() == 1 {
+        parts[0]
+    } else {
+        b.bundle(&parts).unwrap()
+    };
+    (root, parts)
+}
+
+fn universal(b: &mut Builder, src: u32, chain_mp: bool) -> (u32, u32, u32) {
     let View::App(all, p, _) = b.view(b.seq(src).concl) else {
         panic!()
     };
@@ -586,6 +713,10 @@ fn specialize(b: &mut Builder, src: u32, bound: u32, chain_mp: bool) -> u32 {
         let defp = b.trans(app, beta);
         b.eq_mp(defp, src)
     };
+    (n, ext, tt)
+}
+
+fn instance(b: &mut Builder, n: u32, ext: u32, tt: u32, bound: u32) -> u32 {
     let arg = numeral(b, n, bound);
     let r = b.refl(arg);
     let app = b.app_thm(ext, r);
@@ -627,17 +758,49 @@ fn numeral(b: &mut Builder, n: u32, bound: u32) -> u32 {
     arg
 }
 
-// Construct the requested target independently of the proof's conclusion.
-// The approved article fixes the namespaces and the type of each symbol.
-fn requested_goal(table: &Tables, bound: u32) -> dsig_binfield::BinDigest {
+// Verifier-owned projection of the approved OpenTheory library.
+// Cold replay checks both the root and every symbol number. It preserves
+// the complete name tables when remapping private handles. A returning
+// verifier needs no intermediate proof terms, search plan or article.
+const PRIME_ROOT: dsig_binfield::BinDigest = [
+    8, 227, 127, 159, 211, 206, 60, 64, 227, 7, 50, 229, 118, 180, 141, 198, 79, 30, 1, 104, 9,
+    140, 130, 238, 45, 174, 28, 36, 55, 59, 183, 164, 197, 24, 167, 227, 91, 21, 3, 69, 2, 109, 89,
+    203, 22, 121, 243, 110,
+];
+const NAT: u32 = 4;
+const ZERO: u32 = 6;
+const BIT0: u32 = 27;
+const BIT1: u32 = 9;
+const EXISTS: u32 = 25;
+const AND: u32 = 8;
+const PRIME: u32 = 7;
+const LE: u32 = 33;
+
+fn check_signature(table: &Tables) {
+    assert_eq!(table.names[NAT as usize], ["Number", "Natural", "natural"]);
+    assert_eq!(table.names[ZERO as usize], ["Number", "Natural", "zero"]);
+    assert_eq!(table.names[BIT0 as usize], ["Number", "Natural", "bit0"]);
+    assert_eq!(table.names[BIT1 as usize], ["Number", "Natural", "bit1"]);
+    assert_eq!(table.names[EXISTS as usize], ["Data", "Bool", "?"]);
+    assert_eq!(table.names[AND as usize], ["Data", "Bool", "/\\"]);
+    assert_eq!(table.names[PRIME as usize], ["Number", "Natural", "prime"]);
+    assert_eq!(table.names[LE as usize], ["Number", "Natural", "<="]);
+}
+
+// Independent of the producer's binary string traversal.
+fn expected_numeral(b: &mut Builder, nat: u32, bound: u32) -> u32 {
+    if bound == 0 {
+        return b.konst(ZERO, nat);
+    }
+    let prefix = expected_numeral(b, nat, bound >> 1);
+    let endo = b.arrow(nat, nat);
+    let op = b.konst(if bound & 1 == 0 { BIT0 } else { BIT1 }, endo);
+    b.app(op, prefix)
+}
+
+fn requested_goal(bounds: &[u32]) -> dsig_binfield::BinDigest {
     let mut b = Builder::new();
-    for name in &table.names {
-        b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
-    }
-    for s in &table.strs {
-        b.str_handle(s);
-    }
-    let n = b.name(&["Number", "Natural", "natural"]);
+    let n = NAT;
     let nat = b.ty_op0(n);
     let bo = b.bool_ty();
     let pred = b.arrow(nat, bo);
@@ -645,26 +808,32 @@ fn requested_goal(table: &Tables, bound: u32) -> dsig_binfield::BinDigest {
     let quant = b.arrow(pred, bo);
     let bb = b.arrow(bo, bo);
     let conn = b.arrow(bo, bb);
-    let mut symbol = |path: &[&str], ty| {
-        let name = b.name(path);
-        b.konst(name, ty)
+    let exists = b.konst(EXISTS, quant);
+    let and = b.konst(AND, conn);
+    let prime = b.konst(PRIME, pred);
+    let le = b.konst(LE, cmp);
+    let goals: Vec<_> = bounds
+        .iter()
+        .map(|&bound| {
+            let arg = expected_numeral(&mut b, nat, bound);
+            let x = b.bvar(0, nat);
+            let partial = b.app(le, arg);
+            let lhs = b.app(partial, x);
+            let rhs = b.app(prime, x);
+            let conjunction = b.app(and, lhs);
+            let body = b.app(conjunction, rhs);
+            let abs = b.abs(nat, body);
+            b.app(exists, abs)
+        })
+        .collect();
+    let goal = if goals.len() == 1 {
+        goals[0]
+    } else {
+        b.bundle_goal(&goals).unwrap()
     };
-    let exists = symbol(&["Data", "Bool", "?"], quant);
-    let and = symbol(&["Data", "Bool", "/\\"], conn);
-    let prime = symbol(&["Number", "Natural", "prime"], pred);
-    let le = symbol(&["Number", "Natural", "<="], cmp);
-    let arg = numeral(&mut b, nat, bound);
-    let x = b.bvar(0, nat);
-    let partial = b.app(le, arg);
-    let lhs = b.app(partial, x);
-    let rhs = b.app(prime, x);
-    let conjunction = b.app(and, lhs);
-    let body = b.app(conjunction, rhs);
-    let abs = b.abs(nat, body);
-    let goal = b.app(exists, abs);
     let nil = b.hlist(&[]);
     let witness = b.finish().w;
-    assert_eq!(&witness.tb, table);
+    // Only node semantic hashes are requested here. Name IDs refer to PRIME_ROOT.
     hol_sequent_hash48(&witness.ar, nil, goal)
 }
 
@@ -676,9 +845,10 @@ fn verify_reuse(
     inline: &Dag,
     warm: &Dag,
     cut: usize,
-    bound: u32,
+    bounds: &[u32],
 ) -> dsig_binfield::BinDigest {
     let lit = |d: &Dag, h, c| hol_sequent_hash48(&d.w.ar, h, c);
+    check_signature(&full.w.tb);
     assert_eq!(full.w.tb, warm.w.tb);
     assert_eq!(full.w.tb, inline.w.tb);
     let s = full.steps[cut];
@@ -700,26 +870,24 @@ fn verify_reuse(
     }
     assert_eq!(used, 1);
     let t = inline.steps.last().unwrap();
-    let goal = requested_goal(&full.w.tb, bound);
+    let goal = requested_goal(bounds);
     assert_eq!(goal, lit(inline, t.hyps, t.concl));
-    assert_ne!(goal, requested_goal(&full.w.tb, bound ^ 1));
+    let mut wrong = bounds.to_vec();
+    wrong[0] ^= 1;
+    assert_ne!(goal, requested_goal(&wrong));
+    if bounds.len() > 1 {
+        assert_ne!(goal, requested_goal(&bounds[1..]));
+    }
     let q = warm.steps.last().unwrap();
     assert_eq!(goal, lit(warm, q.hyps, q.concl));
     goal
 }
 
-fn compete(
-    candidates: &[(&str, &Dag)],
-    goal: dsig_binfield::BinDigest,
-    save: Option<std::path::PathBuf>,
-    verify: Option<std::path::PathBuf>,
-) {
-    let theory = HolTheory::from_dag(candidates[0].1);
-    let profile = BinZkProfile::Everyday80;
+fn budgets(arity: usize, small: bool) -> Vec<(&'static str, ZoleanSmoothBucket)> {
     let class = |lanes: Vec<u8>, hash_log_instances| {
         let mut budget = ZoleanSmoothBucket {
             region_lane_vars: lanes,
-            arena_log_k: 14,
+            arena_log_k: if arity == 1 { 14 } else { 16 },
             hash_log_instances,
             fuel_bucket: 0,
         };
@@ -734,16 +902,41 @@ fn compete(
         "standard",
         class(vec![3, 7, 7, 10, 8, 8, 8, 7, 7, 7, 7, 3], 10),
     )];
-    if candidates.len() > 1 || verify.is_some() {
+    if arity > 1 {
+        // Public bucket. The proof uses this same shape regardless of
+        // repeated bounds, shared prefixes or internal rule choices.
+        classes = vec![(
+            "batch",
+            class(vec![3, 5, 5, 12, 10, 10, 10, 8, 9, 5, 5, 3], 11),
+        )];
+    } else if small {
         classes.push(("small", class(vec![3, 5, 5, 9, 8, 8, 7, 5, 6, 5, 5, 3], 9)));
     }
-    let mut s = Search::new(Claim {
+    classes
+}
+
+fn prime_claim(goal: dsig_binfield::BinDigest, classes: &[(&str, ZoleanSmoothBucket)]) -> Claim {
+    Claim {
         domain: ZoleanDomain::ZkHol,
-        root: theory.theory_root,
+        root: PRIME_ROOT,
         goal,
-        profile,
+        profile: BinZkProfile::Everyday80,
         budgets: classes.iter().map(|x| x.1.clone()).collect(),
-    });
+    }
+}
+
+fn compete(
+    candidates: &[(&str, &Dag)],
+    goal: dsig_binfield::BinDigest,
+    arity: usize,
+    save: Option<std::path::PathBuf>,
+    verify: Option<std::path::PathBuf>,
+) {
+    let theory = HolTheory::from_dag(candidates[0].1);
+    let profile = BinZkProfile::Everyday80;
+    assert_eq!(theory.theory_root, PRIME_ROOT);
+    let classes = budgets(arity, candidates.len() > 1 || verify.is_some());
+    let mut s = Search::new(prime_claim(goal, &classes));
     if let Some(path) = verify {
         math_support::verify(s.claim(), path);
         return;
