@@ -318,6 +318,25 @@ fn assert_receipt(
     assert_eq!(u32::from_le_bytes(rd[RECEIPT_PROOF_LEN..RECEIPT_BYTES].try_into().unwrap()), proof_len as u32);
 }
 
+/// Pack a fixed proof's consecutive measured steps, reserving 30k CU for
+/// transaction fusion. This is a replay benchmark, not a budget guarantee
+/// for arbitrary inputs. The packed verifier still runs under 1.4M CU.
+fn profiled_schedule(costs: &[u64]) -> Vec<u8> {
+    const LIMIT: u64 = 1_370_000;
+    let mut steps = Vec::new();
+    let mut used = 0;
+    for &cu in costs {
+        assert!(cu <= LIMIT);
+        if steps.is_empty() || used + cu > LIMIT {
+            steps.push(0u8);
+            used = 0;
+        }
+        used += cu;
+        *steps.last_mut().unwrap() += 1;
+    }
+    steps
+}
+
 struct SvmHarness {
     svm: LiteSVM,
     writer: Keypair,
@@ -460,6 +479,144 @@ impl SvmHarness {
             write_cus.push(r.unwrap().compute_units_consumed);
         }
         (stage_pda, init_cu, write_cus)
+    }
+
+    /// Both benchmark keys fit one validation pass. Allow the short
+    /// first write to share init, and freeze beside the final write.
+    fn fused_small_vk(&mut self, salt: [u8; 32], payload: &[u8], digest: Digest) -> (Address, usize) {
+        let vk = Address::find_program_address(&[VK_SEED, self.writer.pubkey().as_ref(), &salt], &PROGRAM).0;
+        let mut init = vec![OP_INIT_VK];
+        init.extend_from_slice(&salt);
+        init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut ixs = vec![Instruction {
+            program_id: PROGRAM, accounts: vec![self.signer(), rw(vk), ro(SYSTEM)], data: init,
+        }];
+        let count = payload.len().div_ceil(MAX_CHUNK_V1);
+        let mut start = 0;
+        let mut peak_bytes = 0;
+        let mut total_cu = 0;
+        for i in 0..count {
+            let end = payload.len() - (count - i - 1) * MAX_CHUNK_V1;
+            let mut data = vec![OP_WRITE_VK];
+            data.extend_from_slice(&(start as u32).to_le_bytes());
+            data.extend_from_slice(&payload[start..end]);
+            let op = |data| Instruction { program_id: PROGRAM, accounts: vec![self.signer(), rw(vk)], data };
+            ixs.push(op(data));
+            if end == payload.len() {
+                ixs.push(op(vec![OP_FREEZE_VK]));
+            }
+            let (res, bytes) = self.send_ixs_auto(&ixs, Some(400_000));
+            total_cu += res.unwrap().compute_units_consumed;
+            peak_bytes = peak_bytes.max(bytes);
+            ixs.clear();
+            start = end;
+        }
+        let frozen = self.svm.get_account(&vk).unwrap();
+        assert_eq!(frozen.data[VK_PHASE], PHASE_FROZEN);
+        assert_eq!(&frozen.data[VK_DIGEST..VK_PHASE], &digest);
+        println!("Fused VK: {} B, txs={count}, peak_bytes={peak_bytes}, total_CU={total_cu}", payload.len());
+        (vk, count)
+    }
+
+    /// Replay a profiled schedule through signed packets. For these two fixed
+    /// circuits all growth fits beside the short first chunk. Freeze and start
+    /// verification on the last write, then close beside the final crank.
+    fn fused_stage(
+        &mut self,
+        vk: Address,
+        salt: [u8; 32],
+        pf: &dsig_solana_sbf::prover::ProvedSlab,
+        schedule: &[u8],
+        row_chunk: u16,
+    ) -> usize {
+        println!("Profiled substeps per crank: {schedule:?}");
+        let writer = self.writer.pubkey();
+        let before = self.svm.get_balance(&writer).unwrap();
+        let stage = Address::find_program_address(&[STAGE_SEED, writer.as_ref(), &salt], &PROGRAM).0;
+        let payload = &pf.proof_bytes;
+        // A full v1 write leaves 75 bytes. A second short write shares
+        // its accounts, using 11 bytes of framing. Leave the final packet's
+        // slack for freeze and the first crank instead.
+        const MIDDLE: usize = MAX_CHUNK_V1 + 60;
+        let uploads = (payload.len() - MAX_CHUNK_V1).div_ceil(MIDDLE) + 1;
+        assert!(uploads >= 2 && schedule.len() >= 2);
+        let short = payload.len() - (uploads - 2) * MIDDLE - MAX_CHUNK_V1;
+        assert!(short <= MAX_CHUNK_V1);
+        let writes = uploads + (uploads - 2);
+        let off = stage_payload_off_for_tier(pf.security_tier).unwrap();
+        let frozen = self.svm.get_account(&vk).unwrap();
+        let view = VkView::from_frozen(&frozen.data[VK_HEADER_BYTES..]).unwrap();
+        let tail = view.wprg.scratch_tail_bytes_for_tier(pf.security_tier);
+        // Both init and every write resize by up to one step.
+        let grows = (off + short).div_ceil(MAX_RESIZE_STEP).saturating_sub(2)
+            .max((off + payload.len() + tail).div_ceil(MAX_RESIZE_STEP).saturating_sub(writes + 1));
+        let ix = |accounts, data| Instruction { program_id: PROGRAM, accounts, data };
+        let crank = |steps| {
+            let mut data = vec![OP_VERIFY_CRANK, steps];
+            data.extend_from_slice(&row_chunk.to_le_bytes());
+            ix(vec![ro(vk), rw(stage)], data)
+        };
+        let mut init = vec![OP_INIT_STAGE];
+        init.extend_from_slice(&salt);
+        init.extend_from_slice(&pf.statements_root);
+        init.extend_from_slice(&pf.batch_count.to_le_bytes());
+        init.push(pf.security_tier);
+        init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let mut ixs = vec![ix(vec![self.signer(), ro(vk), rw(stage), ro(SYSTEM)], init)];
+        for i in 0..grows {
+            let mut data = vec![OP_WRITE_STAGE];
+            data.extend_from_slice(&(u32::MAX - i as u32).to_le_bytes());
+            ixs.push(ix(vec![self.signer(), rw(stage)], data));
+        }
+
+        let mut packets = 0;
+        let mut peak_bytes = 0;
+        let mut peak_cu = 0;
+        let mut total_cu = 0;
+        let mut send = |host: &mut Self, ixs: &[Instruction]| {
+            let (res, bytes) = host.send_ixs_auto(ixs, Some(1_400_000));
+            let meta = res.unwrap_or_else(|e| panic!("fused packet {packets}: {e:?}"));
+            packets += 1;
+            peak_bytes = peak_bytes.max(bytes);
+            peak_cu = peak_cu.max(meta.compute_units_consumed);
+            total_cu += meta.compute_units_consumed;
+            meta
+        };
+        let mut start = 0;
+        for i in 0..uploads {
+            let end = (short + i * MIDDLE).min(payload.len());
+            for chunk in payload[start..end].chunks(MAX_CHUNK_V1) {
+                let mut data = vec![OP_WRITE_STAGE];
+                data.extend_from_slice(&(start as u32).to_le_bytes());
+                data.extend_from_slice(chunk);
+                ixs.push(ix(vec![self.signer(), rw(stage)], data));
+                start += chunk.len();
+            }
+            if end == payload.len() {
+                ixs.push(ix(vec![self.signer(), ro(vk), rw(stage)], vec![OP_FREEZE_STAGE]));
+                ixs.push(crank(schedule[0]));
+            }
+            let meta = send(self, &ixs);
+            if end == payload.len() {
+                println!("Last write + freeze + {} steps: {} CU", schedule[0], meta.compute_units_consumed);
+            }
+            ixs.clear();
+        }
+        assert_eq!(&self.svm.get_account(&stage).unwrap().data[off..off + payload.len()], payload);
+        for &steps in &schedule[1..schedule.len() - 1] {
+            send(self, &[crank(steps)]);
+        }
+        let close = ix(vec![self.signer(), rw(stage)], vec![OP_FINALIZE_EPHEMERAL_CLOSE]);
+        let meta = send(self, &[crank(*schedule.last().unwrap()), close]);
+        assert_receipt(&meta, pf.vk_digest, pf.statements_root, pf.batch_count, pf.security_tier, payload.len());
+        assert!(self.svm.get_account(&stage).is_none());
+        assert_eq!(before - self.svm.get_balance(&writer).unwrap(), packets as u64 * 5_000);
+        assert_eq!(packets, uploads + schedule.len() - 1);
+        println!(
+            "Fused {:?}: {} B, grows={grows} writes={writes} uploads={uploads} cranks={} txs={packets} peak_bytes={peak_bytes} peak_CU={peak_cu} total_CU={total_cu}",
+            pf.tier().unwrap(), payload.len(), schedule.len()
+        );
+        packets
     }
 
     fn freeze_stage(&mut self, vk_pda: Address, stage_pda: Address) -> TransactionResult {
@@ -859,7 +1016,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
         &proved.proof_bytes,
     );
     h.freeze_stage(vk_pda, st_prof).unwrap();
-    let mut prof_total = 0u64;
+    let mut costs = Vec::new();
     println!("  [Substep CU profile]:");
     loop {
         let acc = h.svm.get_account(&st_prof).unwrap();
@@ -868,10 +1025,10 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
         }
         let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
         let cu = h.crank(vk_pda, st_prof, 1, DEFAULT_ROW_CHUNK as u16).unwrap().compute_units_consumed;
-        prof_total += cu;
+        costs.push(cu);
         println!("    - {lbl}: {cu} CU");
     }
-    println!("  [Substep sum]: {prof_total} CU");
+    println!("  [Substep sum]: {} CU", costs.iter().sum::<u64>());
     let fin_prof = h.finalize_ephemeral_close(st_prof).unwrap();
     assert_receipt(&fin_prof, vk_digest, proved.statements_root, 1, TIER_EVERYDAY80, proved.proof_bytes.len());
     println!("  OP_FINALIZE_EPHEMERAL_CLOSE (0 permanent accounts, 0 lamports): {} CU", fin_prof.compute_units_consumed);
@@ -891,7 +1048,7 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
 
     let mut crank_cus = Vec::new();
     // 16 substeps (`word_vars = 8` commits at m = 11 since the HVZK mask; 4 inner trees) packed
-    // into 8 cranks (every crank strictly < 1.34M CU).
+    // into a fixed 8-crank control. The fused run below profiles its own schedule.
     let schedule = [
         (2u8, "Crank1:Outer+ShoutT"),
         (3u8, "Crank2:ShoutGKR+PubInner+WprgWeights"),
@@ -927,6 +1084,11 @@ fn litesvm_sbfv3_profile_substeps_and_benchmark1_zklean_b1() {
         total_txs * 5_000,
         "0 permanent lamports locked — 100% of temporary staging rent must be refunded!"
     );
+    let steps = profiled_schedule(&costs);
+    let (packed_vk, key_txs) = h.fused_small_vk([5; 32], &vk_payload, vk_digest);
+    let fused = h.fused_stage(packed_vk, [4; 32], &proved, &steps, DEFAULT_ROW_CHUNK as u16);
+    assert!(fused < total_txs as usize);
+    println!("Everyday80 cold txs including VK: {} -> {}", total_txs as usize + vk_upload_cus.len() + 1, key_txs + fused);
 }
 
 #[test]
@@ -2010,7 +2172,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
         s128.proof_bytes.len() as f64 / 1024.0
     );
 
-    let (stage_pda, _, _) = h.upload_stage_raw(
+    let (stage_pda, _, baseline_writes) = h.upload_stage_raw(
         vk_pda,
         [0x52; 32],
         s128.statements_root,
@@ -2022,6 +2184,7 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
 
     let mut by_step: Vec<(String, usize, u64)> = Vec::new();
     let mut cranks = 0usize;
+    let mut costs = Vec::new();
     loop {
         let acc = h.svm.get_account(&stage_pda).unwrap();
         if acc.data[STAGE_PHASE] == PHASE_VERIFIED {
@@ -2034,6 +2197,8 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
             .unwrap_or_else(|e| panic!("S128 crank [{lbl}] failed: {e:?}"));
         let cu = meta.compute_units_consumed;
         cranks += 1;
+        costs.push(cu);
+        println!("S128 substep {cranks} {lbl}: {cu} CU");
         assert!(cu <= 1_400_000, "S128 crank {lbl} exceeded 1.4M CU: {cu}");
         match by_step.iter_mut().find(|(l, _, _)| *l == lbl) {
             Some((_, n, mx)) => {
@@ -2047,6 +2212,15 @@ fn litesvm_sbfv3_standard128_roundtrip_mmr_and_downgrade_rejection() {
     for (lbl, n, mx) in &by_step {
         println!("    - S128 {lbl}: {n} sub-step(s), max {mx} CU");
     }
+
+    println!("S128 single-step sum: {} CU", costs.iter().sum::<u64>());
+    let steps = profiled_schedule(&costs);
+    let (packed_vk, key_txs) = h.fused_small_vk([0x5a; 32], &vk_payload, vk_digest);
+    let fused = h.fused_stage(packed_vk, [0x59; 32], &s128, &steps, 0);
+    let unfused = 1 + baseline_writes.len() + 1 + steps.len() + 1;
+    println!("S128 same packed schedule without fusion: {unfused} txs, single-step reference: {} txs", unfused - steps.len() + cranks);
+    assert!(fused < unfused);
+    println!("Standard128 cold txs including VK: {} -> {}", unfused + vk_payload.len().div_ceil(MAX_CHUNK) + 2, key_txs + fused);
 
     // 2. Finalize into MMR & verify 80 B PQVERF02 receipt carries TIER_STANDARD128 and passes S128 gate.
     let (mmr_pda, res) = h.init_mmr([0x53; 32], vk_digest);

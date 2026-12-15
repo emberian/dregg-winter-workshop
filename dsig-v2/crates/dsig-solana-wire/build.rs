@@ -85,11 +85,48 @@ fn find_primitive_t4_for_x3() -> u16 {
     panic!("no primitive generator with g^255 == X_3 found for T_4");
 }
 
+// The disjoint domains through d=20 live in T_5. Linearized reductions
+// preserve that subfield. Generate one maximal domain, including e_20, so
+// smaller domains select their own shift e_d in the same window table.
+fn coset_windows() -> [[u32; 80]; 16] {
+    fn mul(a: u32, b: u32) -> u32 {
+        let (a0, a1) = (a as u16, (a >> 16) as u16);
+        let (b0, b1) = (b as u16, (b >> 16) as u16);
+        let lo = mul_t4(a0, b0) ^ mul_t4(a1, b1);
+        let hi = mul_t4(a0 ^ a1, b0 ^ b1) ^ lo ^ mul_t4(mul_t4(a1, b1), 0x100);
+        (lo as u32) | ((hi as u32) << 16)
+    }
+    let mut basis: [u32; 21] = core::array::from_fn(|i| 1 << i);
+    let mut windows = [[0; 80]; 16];
+    for (step, row) in windows.iter_mut().enumerate() {
+        let mut inv = 1;
+        for _ in 0..31 {
+            inv = mul(inv, basis[0]);
+            inv = mul(inv, inv);
+        }
+        assert_eq!(mul(inv, basis[0]), 1);
+        for i in 0..20 - step {
+            let w = mul(basis[i + 1], inv);
+            basis[i] = mul(w, w) ^ w;
+            for mask in 0..16 {
+                if mask & (1 << (i % 4)) != 0 {
+                    row[16 * (i / 4) + mask] ^= w;
+                }
+            }
+        }
+    }
+    windows
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let out_dir = env::var("OUT_DIR").expect("OUT_DIR set");
     let out_path = Path::new(&out_dir);
 
+    fs::write(
+        out_path.join("coset_windows.rs"),
+        format!("static COSET_WINDOWS: [[u32; 80]; 16] = {:?};", coset_windows()),
+    ).expect("write coset_windows.rs");
     let generator = find_primitive_t4_for_x3();
     let mut base_exp = [0u16; 65535];
     let mut log16 = vec![0u32; 65536];
