@@ -90,3 +90,8 @@ exponents changed. Caching a schedule by width alone is unsound.
 | 2 | 31 | 68 | 27,558 | 429 | 2,403 |
 | 3 | 32 | 69 | 28,788 | 447 | 2,496 |
 | 4 | 32 | 69 | 28,807 | 447 | 2,496 |
+
+The [fixed registration experiment](registered-ordinals.md) now checks
+the absolute terminal scale in standalone Lean-emitted guest execution
+for four specific schedules. General shape derivation in the recursive
+book remains open.
