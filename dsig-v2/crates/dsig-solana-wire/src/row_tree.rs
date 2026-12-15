@@ -39,73 +39,111 @@ pub fn verify<C: Borrow<Column>>(
     siblings: &[Digest48],
     mut column: impl FnMut(usize, u32) -> Option<C>,
 ) -> bool {
-    let n = positions.len();
-    if n == 0 || n > DRAWS || positions[n - 1] >= (1 << HEIGHT) {
+    let mut state = [0; FRONTIER_BYTES];
+    if init_frontier(&mut state, positions, siblings.len()).is_none() {
         return false;
     }
+    for (i, &pos) in positions.iter().enumerate() {
+        let Some(bytes) = column(i, pos) else {
+            return false;
+        };
+        if push_column(
+            h,
+            &mut state,
+            siblings,
+            pos,
+            positions.get(i + 1).copied(),
+            bytes.borrow(),
+        )
+        .is_none()
+        {
+            return false;
+        }
+    }
+    state[LEFT..LEFT + 48] == *root
+}
 
+// Persist one pending digest and one u16 sibling index per level. Even
+// disjoint paths use at most 56*18 siblings. Slot zero holds the final root.
+const FRONTIER_BYTES: usize = 4 + (2 + 48) * HEIGHT;
+const LEFT: usize = 4 + 2 * HEIGHT;
+fn init_frontier(state: &mut [u8], positions: &[u32], siblings: usize) -> Option<()> {
+    let mut width = positions.len();
+    if width == 0 || width > DRAWS || positions[width - 1] >= 1 << HEIGHT {
+        return None;
+    }
     // Adjacent leaves split at the highest differing bit. Each such split is
     // exactly one parent with both children sampled. With m active children
     // and b splits, m - 2b siblings come from the wire and m - b parents remain.
-    // Overwrite the histogram with one independent sibling cursor per level.
     let mut cursor = [0usize; HEIGHT];
-    let mut stop = [HEIGHT as u8; DRAWS];
-    for (i, pair) in positions.windows(2).enumerate() {
-        if pair[0] >= pair[1] || pair[1] >= (1 << HEIGHT) {
-            return false;
+    for pair in positions.windows(2) {
+        if pair[0] >= pair[1] || pair[1] >= 1 << HEIGHT {
+            return None;
         }
-        let level = (pair[0] ^ pair[1]).ilog2() as usize;
-        stop[i] = level as u8;
-        cursor[level] += 1;
+        cursor[(pair[0] ^ pair[1]).ilog2() as usize] += 1;
     }
-    let mut width = n;
-    let mut required = 0;
-    for entry in &mut cursor {
-        let splits = *entry;
-        *entry = required;
-        required += width - 2 * splits;
+    let mut required = 0u16;
+    state[..4].fill(0);
+    for (slot, splits) in state[4..LEFT].chunks_exact_mut(2).zip(cursor) {
+        slot.copy_from_slice(&required.to_le_bytes());
+        required += (width - 2 * splits) as u16;
         width -= splits;
     }
-    if required != siblings.len() {
-        return false;
-    }
+    (usize::from(required) == siblings).then_some(())
+}
 
-    // A subtree is complete once the next sample lies outside it. Park it
-    // immediately below its first shared ancestor, then resume when that
-    // ancestor's right subtree finishes. Each level consumes siblings in order.
-    let mut left = [[0; 48]; HEIGHT];
-    let mut pending = 0u32;
-    for (draw, &pos) in positions.iter().enumerate() {
-        let Some(bytes) = column(draw, pos) else {
-            return false;
-        };
-        let mut digest = addressed(h, 0, pos, bytes.borrow());
-        let end = stop[draw] as usize;
-        let mut node = pos;
-        for level in 0..end {
-            let bit = 1 << level;
-            let pair = if pending & bit != 0 {
-                pending ^= bit;
-                [left[level], digest]
+// A subtree is complete once the next sample lies outside it. Park it
+// immediately below its first shared ancestor, then resume when that
+// ancestor's right subtree finishes. Each level consumes siblings in order.
+#[inline(never)]
+fn push_column(
+    h: &impl Keccak256Oracle,
+    state: &mut [u8],
+    siblings: &[Digest48],
+    pos: u32,
+    next: Option<u32>,
+    bytes: &Column,
+) -> Option<()> {
+    let end = match next {
+        Some(n) if n > pos => (n ^ pos).ilog2() as usize,
+        Some(_) => return None,
+        None => HEIGHT,
+    };
+    let mut digest = addressed(h, 0, pos, bytes);
+    let mut node = pos;
+    let mut pending = u32::from_le_bytes(state[..4].try_into().ok()?);
+    let (head, leaves) = state.split_at_mut(LEFT);
+    let leaves = leaves.as_chunks_mut::<48>().0;
+    for level in 0..end {
+        let bit = 1 << level;
+        let pair = if pending & bit != 0 {
+            pending ^= bit;
+            [*leaves.get(level)?, digest]
+        } else {
+            let slot = &mut head[4 + 2 * level..6 + 2 * level];
+            let cursor = u16::from_le_bytes(slot.try_into().ok()?);
+            let sibling = *siblings.get(usize::from(cursor))?;
+            slot.copy_from_slice(&(cursor + 1).to_le_bytes());
+            if node & 1 == 0 {
+                [digest, sibling]
             } else {
-                let sibling = siblings[cursor[level]];
-                cursor[level] += 1;
-                if node & 1 == 0 {
-                    [digest, sibling]
-                } else {
-                    [sibling, digest]
-                }
-            };
-            node >>= 1;
-            digest = addressed(h, level + 1, node, pair.as_flattened());
+                [sibling, digest]
+            }
+        };
+        node >>= 1;
+        digest = addressed(h, level + 1, node, pair.as_flattened());
+    }
+    if end == HEIGHT {
+        if pending != 0 {
+            return None;
         }
-        if end == HEIGHT {
-            return pending == 0 && &digest == root;
-        }
-        left[end] = digest;
+        leaves[0] = digest;
+    } else {
+        *leaves.get_mut(end)? = digest;
         pending |= 1 << end;
     }
-    false
+    head[..4].copy_from_slice(&pending.to_le_bytes());
+    Some(())
 }
 
 #[path = "row_suffix.rs"]

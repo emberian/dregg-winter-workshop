@@ -6,6 +6,7 @@ license = "Apache-2.0 OR MIT"
 description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier core, MMR accumulator, wire codecs, and host prover shared between dsig-solana-sbf and host SDKs."
 
 [features]
+row-verifier = []
 default = []
 # Host prover & lattice staging helpers (`alloc` keeps wasm32 builds thread/libc-free).
 std = ["dsig-field/alloc", "dsig-lattice-pcs/alloc"]

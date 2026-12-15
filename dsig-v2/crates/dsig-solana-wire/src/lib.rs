@@ -22,3 +22,13 @@ pub mod slbc;
 pub mod transcript;
 pub mod wire;
 pub mod wprg;
+
+pub mod row_stage;
+#[cfg(feature = "row-verifier")]
+pub mod row_bank;
+#[cfg(feature = "row-verifier")]
+pub mod row_prefix;
+#[cfg(feature = "row-verifier")]
+pub mod row_scalar;
+
+pub mod row_vault;

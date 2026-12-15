@@ -9,7 +9,7 @@ use dsig_solana_wire::{
     field::{Ext5, gf64_mul},
     keccak::{Digest48, HostKeccak256, Keccak256Oracle},
     row_tree::suffix::{
-        Boundary, Schedule, contract, sample, tower_element, tower_word, verify_compressed,
+        self, Boundary, Schedule, contract, sample, tower_element, tower_word, verify_compressed,
         wire_word,
     },
     row_tree::{Column, verify},
@@ -142,6 +142,24 @@ fn solana_tower_is_the_wire_field() {
     );
 }
 
+/// Simulate a process restart after each crank, preserving only stage bytes.
+fn resumed(boundary: &Boundary, raw: &[u8]) -> Option<Vec<u8>> {
+    let mut scratch = vec![0u8; suffix::SCRATCH_BYTES + 1];
+    // Deliberately unaligned. The account byte offset is a caller choice.
+    for _ in 0..=56 {
+        let mut resumed = scratch.clone();
+        if suffix::crank(&HostKeccak256, boundary, raw, &mut resumed[1..])? {
+            assert_eq!(
+                suffix::crank(&HostKeccak256, boundary, raw, &mut resumed[1..]),
+                None
+            );
+            return Some(resumed[1..].to_vec());
+        }
+        scratch = resumed;
+    }
+    panic!("suffix failed to terminate")
+}
+
 #[test]
 fn both_schedules_consume_raw_compressed_bytes() {
     // Fixed nonce for an all-zero frame input, rounds and projection.
@@ -192,8 +210,22 @@ fn both_schedules_consume_raw_compressed_bytes() {
             .is_some()
         };
         assert!(check(&raw));
+        let state = resumed(&boundary, &raw).unwrap();
+        assert_eq!(suffix::point(&state), draws.point);
+        assert_eq!(suffix::terminal_scalar(&state), Ext5::ZERO);
+        assert_eq!(suffix::projection(&state), &[0; 456 * 40]);
+        assert_eq!(
+            suffix::crank(
+                &HostKeccak256,
+                &boundary,
+                &raw,
+                &mut [0; suffix::SCRATCH_BYTES - 1]
+            ),
+            None
+        );
         raw[18_688] ^= 1;
         assert!(!check(&raw));
+        assert!(resumed(&boundary, &raw).is_none());
     }
 }
 
@@ -344,6 +376,17 @@ fn replay(path: &str, schedule: Schedule) {
         suffix.len(),
         timer.elapsed()
     );
+    let state = resumed(&boundary, suffix).unwrap();
+    assert_eq!(suffix::point(&state), draws.point);
+    assert_eq!(suffix::terminal_scalar(&state), draws.terminal_scalar);
+    for (a, b) in suffix::projection(&state)
+        .as_chunks::<40>()
+        .0
+        .iter()
+        .zip(y.as_chunks::<40>().0)
+    {
+        assert_eq!(Ext5::from_bytes(a), tower_element(b));
+    }
     assert!(!check(&suffix[..suffix.len() - 1]));
     let mut altered = suffix.to_vec();
     // First sumcheck coefficient, first Y coefficient, first packed
@@ -358,6 +401,7 @@ fn replay(path: &str, schedule: Schedule) {
     ] {
         altered[byte] ^= 1;
         assert!(!check(&altered));
+        assert!(resumed(&boundary, &altered).is_none());
         altered[byte] ^= 1;
     }
     altered.push(0);
