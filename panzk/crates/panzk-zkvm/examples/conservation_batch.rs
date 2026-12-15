@@ -15,6 +15,7 @@ fn main() {
 
 #[cfg(feature = "full")]
 fn main() {
+    use std::{hint::black_box, time::Instant};
     use dsig_binfield::BinZkProfile;
     use dsig_slab::{
         slab_circuit::{
@@ -24,7 +25,7 @@ fn main() {
     };
     use panzk_zkvm::layerless_spine::{
         EnvelopeBucket, NullifierClass, PermutedBatchMember, PermutedConservationK4Proof,
-        PermutedRawLeg, output_nf, pinned_permuted_conservation_k4_circuit,
+        PermutedRawLeg, build_permuted_conservation_witness, output_nf, pinned_permuted_conservation_k4_circuit,
         prove_permuted_conservation_k4_batch, prove_permuted_conservation_k4_proof,
         verify_permuted_conservation_k4_proof,
     };
@@ -98,14 +99,32 @@ fn main() {
         })
         .collect();
 
+    // A native participant who already has these public legs can reconstruct
+    // the entire witness. The builder runs the pinned circuit's check_witness.
+    // This checks arithmetic only. No evidence of authorization, context
+    // binding, ownership or membership is implied by successful reconstruction.
+    let mut changed = legs;
+    changed[0].amount += 1;
+    assert!(build_permuted_conservation_witness(target, &changed).is_err());
+    assert!(build_permuted_conservation_witness([1, 0, 11], &legs).is_err());
+    const SAMPLES: u128 = 2048;
+    let start = Instant::now();
+    for _ in 0..SAMPLES {
+        black_box(build_permuted_conservation_witness(black_box(target), black_box(&legs)).unwrap());
+    }
+    let direct_ns = start.elapsed().as_nanos() / SAMPLES;
+    eprintln!("public arithmetic only: {} statement bytes, 0 proof bytes, {direct_ns} ns/turn", pub_io.len() * 8);
     let mode = ZkPcsMode::Uniform;
     println!(
-        "profile,turns,separate_bytes,separate_openings_bytes,joint_bytes,joint_opening_bytes"
+        "profile,turns,separate_bytes,separate_openings_bytes,joint_bytes,joint_opening_bytes,separate_prove_us,separate_verify_us,joint_prove_us,joint_verify_us"
     );
     for profile in [BinZkProfile::Everyday80, BinZkProfile::Standard128] {
         let mut separate = 0;
         let mut openings = 0;
+        let mut proving = 0;
+        let mut verifying = 0;
         for (i, m) in members.iter().enumerate() {
+            let t = Instant::now();
             let mut single = prove_permuted_conservation_k4_proof(
                 m.anchor_tct_root,
                 m.era_idx,
@@ -121,6 +140,8 @@ fn main() {
             )
             .unwrap();
             let wire = single.slab_proof.to_bytes();
+            proving += t.elapsed().as_micros();
+            let t = Instant::now();
             single.slab_proof = SlabCircuitProof::from_bytes(&wire).unwrap();
             verify_permuted_conservation_k4_proof(
                 &single,
@@ -133,19 +154,24 @@ fn main() {
                 mode,
             )
             .unwrap();
+            verifying += t.elapsed().as_micros();
             separate += wire.len();
             openings += single.slab_proof.opening.to_bytes().len();
             let n = i + 1;
             if !matches!(n, 1 | 2 | 3 | 4 | 8 | 16) {
                 continue;
             }
+            let t = Instant::now();
             let batch = prove_permuted_conservation_k4_batch(&members[..n], profile, mode, [2; 32])
                 .unwrap();
             let wire = batch.to_wire_bytes();
+            let joint_proving = t.elapsed().as_micros();
+            let t = Instant::now();
             let decoded = SlabBatchProof::from_wire_bytes(&wire).unwrap();
             verify_slab_circuit_batch(&items[..n], profile, mode, &decoded).unwrap();
+            let joint_verifying = t.elapsed().as_micros();
             println!(
-                "{profile:?},{n},{separate},{openings},{},{}",
+                "{profile:?},{n},{separate},{openings},{},{},{proving},{verifying},{joint_proving},{joint_verifying}",
                 wire.len(),
                 decoded.opening.to_bytes().len()
             );
