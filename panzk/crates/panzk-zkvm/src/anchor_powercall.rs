@@ -35,6 +35,9 @@ use crate::sorted_gap_nft::{
 };
 use crate::drglink_bus_commit48;
 
+mod publication;
+pub use publication::{Publication, PublicationError};
+
 /// Canonical `DRGLINK/BUS/v1` schema ID for outbound `Powercall` async requests (`"PWRCALL1"` LE).
 pub const SCHEMA_POWERCALL_REQ_V1: u64 = 0x314C_4C41_4352_5750;
 /// Canonical `DRGLINK/BUS/v1` schema ID for synchronous consumed ports (`"PWRPORT1"` LE).
