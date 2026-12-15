@@ -62,7 +62,7 @@ contract RowStages {
         return out;
     }
 
-    function prepare(bytes calldata prefix,bytes calldata first) external {
+    function childInputs(bytes calldata prefix) private view returns(bytes memory header,bytes memory registers) {
         require(prefix.length == 352+23392);
         bytes32 digest = keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
             prefix[:256], prefix[272:288], prefix[300:352]));
@@ -79,7 +79,7 @@ contract RowStages {
         bytes memory wiring = compute("rowWiring()",bytes.concat(cut(pre,984+51*64,240),prefix[:352]),1760);
         bytes memory src = bytes.concat(cut(pre,984,16896),proof[:23392],statement,wiring);
         bytes memory offsets = hex"@INPUTS@";
-        bytes memory registers = bytes.concat(hex"@CONSTANTS@",new bytes(20*offsets.length));
+        registers = bytes.concat(hex"@CONSTANTS@",new bytes(20*offsets.length));
         assembly ("memory-safe") {
             let dest := add(registers,272)
             for {let i := 0} lt(i,mload(offsets)) {i := add(i,2)} {
@@ -88,7 +88,16 @@ contract RowStages {
                 dest := add(dest,40)
             }
         }
-        runPage(abi.encodePacked(keccak256(proof),digest,cut(pre,0,984)),program,registers,first);
+        return (abi.encodePacked(keccak256(proof),digest,cut(pre,0,984)),registers);
+    }
+
+    function prepare(bytes calldata prefix,bytes calldata first) external {
+        (bytes memory header,bytes memory registers) = childInputs(prefix);
+        runPage(header,program,registers,first);
+    }
+
+    function complete(bytes memory header,bytes memory out) private {
+        advance(11,bytes.concat(header,bytes32(0),out));
     }
 
     function step(bytes calldata state, bytes calldata blockData) external {
@@ -102,7 +111,8 @@ contract RowStages {
         (bool ok,bytes memory out) = page.staticcall(abi.encodePacked(
             bytes4(keccak256("rowPage()")),blockData[32:],registers));
         require(ok && out.length == uint16(bytes2(blockData[36:38]))*uint256(40),"arithmetic");
-        advance(successor==0 ? 11 : 10,bytes.concat(header,successor,out));
+        if (successor==0) complete(header,out);
+        else advance(10,bytes.concat(header,successor,out));
     }
 
     function start(bytes calldata state,bytes calldata proof) external {

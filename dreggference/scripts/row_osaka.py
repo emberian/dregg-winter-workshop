@@ -1,4 +1,5 @@
 """Measure staged proof verification in a fresh local Osaka Anvil."""
+from contextlib import contextmanager
 import json
 import socket
 import subprocess
@@ -36,6 +37,20 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
     prefix = envelope[:352+44624]
     first = calldata('prepare(bytes,bytes)',prefix[:352+23392],blocks[0])
 
+    with local_verifier(root,evm,profile) as (rpc,send,target,arithmetic,deploy):
+        relay = Relay(rpc,send,target)
+        state = continuation(relay.advance(first))
+        for i,block in enumerate(blocks[1:]):
+            if i==0:
+                relay.reject(calldata('step(bytes,bytes)',state,block[:-1]+bytes([block[-1]^1])))
+            state=continuation(relay.advance(calldata('step(bytes,bytes)',state,block)))
+        relay.finish(arithmetic,state,proof,tree,load,compact,hint)
+        print(json.dumps(dict(osakaVerified=True, settled=False, profile=profile, deploymentGas=deploy,
+                              calldata=relay.sizes, gas=relay.gas, totalGas=sum(relay.gas))))
+
+
+@contextmanager
+def local_verifier(root,evm,profile):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -96,67 +111,63 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
             receipt = send(bytes.fromhex(code[2:]) + addresses + word(0))
             target = receipt['contractAddress']
             deploy += int(receipt['gasUsed'], 16)
-            def reject(data):
-                try:
-                    rpc('eth_call', {'to':target, 'data':'0x'+data.hex()}, 'latest')
-                except ValueError as err:
-                    if 'revert' in str(err):
-                        return
-                    raise
-                raise AssertionError('unexpected stage acceptance')
-
-            def continuation(receipt):
-                raw = bytes.fromhex(receipt['logs'][-1]['data'][2:])
-                assert int.from_bytes(raw[:32], 'big') == 32
-                return raw[64:64+int.from_bytes(raw[32:64], 'big')]
-
-            gas, sizes = [], []
-            def advance(data):
-                receipt = send(data,target)
-                gas.append(int(receipt['gasUsed'],16))
-                sizes.append(len(data))
-                return receipt
-
-            state=continuation(advance(first))
-            digest=state[32:64]
-            for i,block in enumerate(blocks[1:]):
-                data=calldata('step(bytes,bytes)',state,block)
-                if i==0:
-                    reject(calldata('step(bytes,bytes)',state,block[:-1]+bytes([block[-1]^1])))
-                state=continuation(advance(data))
-                print('page',i+1,gas[-1],flush=True)
-            assert state[1120:]==compact[1032:-2560]
-            selector = subprocess.check_output(['cast','sig','rowResidual()'],text=True).strip()
-            check = selector + (state[1080:]+proof[:23344]).hex()
-            assert rpc('eth_call',{'to':arithmetic,'data':check},'latest') == '0x'+compact[984:1024].hex()
-            begin=advance(calldata('start(bytes,bytes)',state,proof[:44624]))
-            frame=bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
-            fs=frame+proof[25960:26360]+proof[-16:-8]
-            assert fs==load('fs')
-            second=calldata('finish(bytes32,bytes,bytes,bytes,bytes,bytes)',tree,fs,proof[26384:44624],hint,b'',fixed=digest)
-            changed=bytearray(second)
-            changed[4+192+32]^=1
-            reject(second)
-            state=continuation(begin)
-            for sig, args in [
-                ('basis(bytes)', []),
-                ('project(bytes,bytes)', [load('y')]),
-            ]:
-                data = calldata(sig, state, *args)
-                altered = bytearray(data)
-                altered[4+32*(len(args)+2)] ^= 1
-                reject(altered)
-                receipt = send(data, target)
-                gas.append(int(receipt['gasUsed'],16))
-                sizes.append(len(data))
-                if receipt['logs']:
-                    state = continuation(receipt)
-            reject(changed)
-            end = send(second, target)
-            reject(second)
-            gas.append(int(end['gasUsed'],16))
-            sizes.append(len(second))
-            print(json.dumps(dict(osakaVerified=True, settled=False, profile=profile, deploymentGas=deploy,
-                                  calldata=sizes, gas=gas, totalGas=sum(gas))))
+            yield rpc,send,target,arithmetic,deploy
         finally:
             node.terminate()
+
+
+def continuation(receipt,index=-1):
+    raw = bytes.fromhex(receipt['logs'][index]['data'][2:])
+    assert int.from_bytes(raw[:32], 'big') == 32
+    return raw[64:64+int.from_bytes(raw[32:64], 'big')]
+
+
+class Relay:
+    def __init__(self,rpc,send,target):
+        self.rpc,self.send,self.target=rpc,send,target
+        self.gas,self.sizes=[],[]
+
+    def reject(self,data):
+        try:
+            self.rpc('eth_call', {'to':self.target,'data':'0x'+data.hex()},'latest')
+        except ValueError as err:
+            if 'revert' in str(err):
+                return
+            raise
+        raise AssertionError('unexpected stage acceptance')
+
+    def advance(self,data):
+        receipt=self.send(data,self.target)
+        self.gas.append(int(receipt['gasUsed'],16))
+        self.sizes.append(len(data))
+        return receipt
+
+    def finish(self,arithmetic,state,proof,tree,load,compact,hint):
+        digest=state[32:64]
+        assert state[1120:]==compact[1032:-2560]
+        selector = subprocess.check_output(['cast','sig','rowResidual()'],text=True).strip()
+        check = selector + (state[1080:]+proof[:23344]).hex()
+        assert self.rpc('eth_call',{'to':arithmetic,'data':check},'latest') == '0x'+compact[984:1024].hex()
+        begin=self.advance(calldata('start(bytes,bytes)',state,proof[:44624]))
+        frame=bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
+        fs=frame+proof[25960:26360]+proof[-16:-8]
+        assert fs==load('fs')
+        second=calldata('finish(bytes32,bytes,bytes,bytes,bytes,bytes)',tree,fs,proof[26384:44624],hint,b'',fixed=digest)
+        changed=bytearray(second)
+        changed[4+192+32]^=1
+        self.reject(second)
+        state=continuation(begin)
+        for sig, args in [
+            ('basis(bytes)', []),
+            ('project(bytes,bytes)', [load('y')]),
+        ]:
+            data = calldata(sig, state, *args)
+            altered = bytearray(data)
+            altered[4+32*(len(args)+2)] ^= 1
+            self.reject(altered)
+            receipt = self.advance(data)
+            if receipt['logs']:
+                state = continuation(receipt)
+        self.reject(changed)
+        self.advance(second)
+        self.reject(second)

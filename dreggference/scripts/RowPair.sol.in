@@ -1,0 +1,26 @@
+    // Alternate preparation for the two-proof experiment only. The same
+    // registered circuit and tier apply to both ordered public inputs.
+    function preparePair(bytes calldata left,bytes calldata right,bytes calldata advice) external {
+        require(advice.length == @ADVICE@);
+        (bytes memory lh,bytes memory lr) = childInputs(left);
+        (bytes memory rh,bytes memory rr) = childInputs(right);
+        bytes32 root = keccak256(abi.encodePacked("JSP2/line/v1",program,
+            keccak256(left),keccak256(right),advice[:@ANSWERS@]));
+        bytes32 beta = keccak256(abi.encodePacked(bytes1(0),root));
+        bytes32 t = keccak256(abi.encodePacked(bytes1(0x01),root,advice[@ANSWERS@:]));
+        // The 256-bit samples occupy the low 32 bytes in the LE field encoding.
+        advance(10,abi.encodePacked(lh,rh,program,lr,rr,advice,beta,bytes8(0),t,bytes8(0)));
+    }
+
+    function complete(bytes memory header,bytes memory out) private {
+        require(out.length==40+2*23160);
+        require(keccak256(cut(out,0,40))==keccak256(new bytes(40)),"joint public map");
+        for(uint i; i<2; ++i) {
+            advance(11,bytes.concat(cut(header,i*1048,1048),bytes32(0),cut(out,40+i*23160,23160)));
+        }
+    }
+
+    function step(bytes calldata state,bytes calldata blockData) external {
+        consume(10,state);
+        runPage(state[:2096],bytes32(state[2096:2128]),state[2128:],blockData);
+    }

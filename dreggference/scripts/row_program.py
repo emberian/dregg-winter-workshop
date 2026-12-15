@@ -315,7 +315,7 @@ def initial_weight(scale, point):
     return scale
 
 
-def compile_bank():
+def compile_bank(*, expose_maps=False):
     global inputs,ops,memo,zero,one,ch,tau,top,wire,public
     inputs=[]
     ops=[]
@@ -365,7 +365,10 @@ def compile_bank():
     a,b,c=[transfer(ch[j:j+19],ch[243:263]) for j in (31,59,222)]
     residual ^= power[26]*value*(a^gamma*(b^gamma*c))
     # RowPage.rowResidual handles the final dot from the proof prefix.
-    return [residual]+slots
+    outputs=[residual]+slots
+    if expose_maps:
+        return [gate,const,inner,wiring,target,*weights,*shifts,link,pad,a,b,c],outputs
+    return outputs
 
 
 def encode_page(live, page, after, loaded):
@@ -479,7 +482,7 @@ def pages(outputs):
         live,loaded=after,len(needed)
 
 
-def check(root,outputs):
+def source_values(root,offsets):
     read=lambda n:(root/f'row-{n}.bin').read_bytes()
     pending=read('bind')
     from row_word import eq as wire_eq
@@ -491,7 +494,13 @@ def check(root,outputs):
         image=reduce(xor,(v for j,v in enumerate(lanes) if w>>j&1),0)
         projected.extend(image.to_bytes(40,'little'))
     src=frames+read('proof')[:23392]+statement+projected
-    values=[([0]+CONSTANTS)[65535-i] if i>65000 else int.from_bytes(src[i:i+40],'little') for i in inputs]
+    return [([0]+CONSTANTS)[65535-i] if i>65000 else int.from_bytes(src[i:i+40],'little') for i in offsets]
+
+
+def check(root,outputs):
+    read=lambda n:(root/f'row-{n}.bin').read_bytes()
+    pending=read('bind')
+    values=source_values(root,inputs)
     for k,a,b in ops:
         x,y=values[a],values[b]
         values.append(mul(x,y) if k==1 else x^y if k==0 else ((x>>(k-2))&1)*y)
@@ -514,19 +523,24 @@ if __name__=='__main__':
         check(Path(directory),out)
 
 
-def compile_stages(scripts,root):
+def program_blocks(outputs):
     import subprocess
-    outputs=compile_bank()
     chain=bytes(32)
     blocks=[]
     for page in reversed(list(pages(outputs))):
         block=chain+page
         blocks.append(block)
         chain=bytes.fromhex(subprocess.check_output(['cast','keccak','0x'+block.hex()],text=True).strip()[2:])
+    return chain,blocks[::-1]
+
+
+def compile_stages(scripts,root):
+    outputs=compile_bank()
+    chain,blocks=program_blocks(outputs)
     offsets=b''.join(struct.pack('>H',i) for i in inputs[6:])
     constants=b''.join(i.to_bytes(40,'little') for i in [0]+CONSTANTS)
     source=(scripts/'RowStages.sol.in').read_text()
     for name,data in [('PROGRAM',chain),('INPUTS',offsets),('CONSTANTS',constants)]:
         source=source.replace('@'+name+'@',data.hex())
     (root/'test/RowStages.sol').write_text(source)
-    return blocks[::-1]
+    return blocks
