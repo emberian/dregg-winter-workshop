@@ -6,7 +6,9 @@ Price a complete useful operation. For Dreggnet count client, prover, validator 
 
 [Gemini calibration and open questions](foundations/gemini-calibration.md) · [Bridge draft](papers/keccak-bridge/main.typ) · [Auction draft](papers/auction-locks/main.typ)
 
-The joined Quarter replay costs 139.48M gas with full leaves. It pins the earlier transcript. Replace those pins with verified PIOP and PCS inputs and check the final scalar before vault integration. The alternative bivariate replay fits 31,684 auxiliary bits. The primary WHIR opening alone costs 228,288 bytes on the measured schedule. Resolve digest strength and shared authentication before pricing a full spend.
+The joined Quarter replay costs 139.48M gas with full leaves. It pins the earlier transcript. Replace those pins with verified PIOP and PCS inputs and check the final scalar before vault integration. The alternative bivariate replay fits 31,684 auxiliary bits. After [tuning](notes/whir-capacity.md), two synthetic EVM WHIR openings cost 345,760 bytes and 15.71M execution gas. Native 400-bit staggered opening saved 107,651 bytes against two separate openings. Resolve digest strength and shared authentication before pricing a full spend.
+
+[Full native profile comparison](notes/seal-budgets.md) · [Succinct structures and Lean gas savings](notes/succinct-structures.md). The packed native pair measured 289,689 bytes before enforcing digit semantics. The row contraction kernel cost 3.53M gas. [Gemini follow-up](foundations/gemini-calibration.md) records scopes and remaining obligations.
 
 ## Full-strength synthesis
 

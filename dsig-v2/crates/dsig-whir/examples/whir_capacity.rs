@@ -8,24 +8,126 @@ use dsig_whir::{
 };
 use std::{path::PathBuf, time::Instant};
 
+// Expected bytes of the EVM statement and proof, including 4-byte counts. For independent
+// draws, the expected occupied prefixes at depth d are 2^d (1-(1-2^-d)^q).
+// Each occupied internal node contributes two children minus occupied children.
+fn expected(params: &WhirParams) -> f64 {
+    let s = &params.schedule;
+    let mut bytes = (68 + (s.config.num_vars + 1 + s.ood0 + s.final_dim) * 40) as f64;
+    for (i, r) in s.rounds.iter().enumerate() {
+        let height = r.log_domain - r.fold_vars;
+        let mut prev = 1.0;
+        for depth in 1..=height {
+            let width = (1u64 << depth) as f64;
+            let occupied = width * (1.0 - (1.0 - 1.0 / width).powi(r.queries as i32));
+            bytes += (2.0 * prev - occupied) * 32.0;
+            prev = occupied;
+        }
+        let leaf = if i == 0 {
+            (8 << r.fold_vars) + 72
+        } else {
+            40 << r.fold_vars
+        };
+        bytes += prev * leaf as f64;
+        bytes += (4 + 8 + 80 * r.fold_vars + 40 * r.ood_next) as f64;
+        if i == 0 {
+            bytes += 40.0;
+        }
+        if i + 1 < s.rounds.len() {
+            bytes += 32.0;
+        }
+    }
+    bytes
+}
+
+fn tune(p: EvmProfile, extra: usize) -> WhirParams {
+    let mut best = None;
+    for len in 1..=8 {
+        for mask in 0..(1usize << len) {
+            let folds: Vec<_> = (0..len)
+                .map(|i| (if i == 0 { 4 } else { 2 }) + ((mask >> i) & 1))
+                .collect();
+            let total = folds.iter().sum::<usize>();
+            // WhirKeccakVerifier.maxChal and maxFinal (at most 32 coefficients).
+            if total > p.num_vars.min(16) || total + 5 < p.num_vars {
+                continue;
+            }
+            let domains = (0..len).map(|i| p.num_vars + extra - i).collect();
+            let Ok(params) = WhirParams::with_plan_domains_grinding(
+                p.config(),
+                domains,
+                folds,
+                p.tier.grind_bits(),
+            ) else {
+                continue;
+            };
+            let s = &params.schedule;
+            if s.final_dim > 32
+                || s.rounds.iter().any(|r| r.queries > 152)
+                || s.ood0 + s.rounds.iter().map(|r| r.ood_next).sum::<usize>() > 8
+            {
+                continue;
+            }
+            let cost = expected(&params);
+            if best.as_ref().is_none_or(|(prev, _)| cost < *prev) {
+                best = Some((cost, params));
+            }
+        }
+    }
+    best.expect("no eligible plan").1
+}
+
 fn main() {
     let dir = PathBuf::from(std::env::args_os().nth(1).expect("new output directory"));
     std::fs::create_dir(&dir).unwrap();
+    let primary = std::env::var("WHIR_TUNE")
+        .ok()
+        .map(|x| x.parse::<usize>().unwrap());
+    let late = std::env::var("WHIR_TUNE_LATE")
+        .ok()
+        .map(|x| x.parse::<usize>().unwrap())
+        .or(primary);
+    for e in [primary, late].into_iter().flatten() {
+        assert!(
+            (4..=5).contains(&e),
+            "WHIR_TUNE selects 4 or 5 extra domain bits"
+        );
+    }
     let mut profiles = Vec::new();
+    let bridge = std::env::var("WHIR_BRIDGE").as_deref() == Ok("1");
     for (n, count, folds) in [
-        (20, 1 << 20, vec![4, 3, 3, 3, 3]),
-        (16, 49152, vec![4, 3, 3, 3]),
+        (
+            20,
+            if bridge { 584320 } else { 1 << 20 },
+            vec![4, 3, 3, 3, 3],
+        ),
+        if bridge {
+            (15, 31684, vec![4, 3, 3, 2])
+        } else {
+            (16, 49152, vec![4, 3, 3, 3])
+        },
     ] {
-        let tier = EvmTier::Qrom128;
+        let extra = if n == 20 { primary } else { late };
+        let tier = match std::env::var("WHIR_TIER").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("Qrom128") => EvmTier::Qrom128,
+            Ok("Johnson106") => EvmTier::Johnson106,
+            Ok("Johnson128") => EvmTier::Johnson128,
+            _ => panic!("expected Qrom128, Johnson106 or Johnson128"),
+        };
         let p = EvmProfile {
             num_vars: n,
             tier,
             zk: true,
         };
-        let domains = (0..folds.len()).map(|i| n + 4 - i).collect();
-        let params =
+
+        let params = if let Some(e) = extra {
+            tune(p, e)
+        } else {
+            let domains = (0..folds.len()).map(|i| n + 4 - i).collect();
             WhirParams::with_plan_domains_grinding(p.config(), domains, folds, tier.grind_bits())
-                .unwrap();
+                .unwrap()
+        };
+        println!("expected={:.1}", expected(&params));
         let s = &params.schedule;
         let vk = vk_digest(&params);
         let hex = vk.iter().map(|x| format!("{x:02x}")).collect::<String>();
@@ -51,7 +153,14 @@ fn main() {
             s.rbr_bits, s.qrom_bits
         );
         profiles.push(profile);
-        let mut rng = XofRng::from_seed(keccak256(p.name().as_bytes()));
+        let mut rng = XofRng::from_seed(keccak256(
+            EvmProfile {
+                tier: EvmTier::Qrom128,
+                ..p
+            }
+            .name()
+            .as_bytes(),
+        ));
         let mut bits = vec![Fp::ZERO; 1 << n];
         for x in &mut bits[..count] {
             if rng.next_u64() & 1 == 1 {
@@ -76,6 +185,17 @@ fn main() {
         verify(&params, &c, &claims, &proof, &mut channel()).unwrap();
         let check = start.elapsed();
         let bytes = encode_calldata(&params, &c, &claims, &proof);
+        let mut paths = 0;
+        let mut symbols = 0;
+        for r in &proof.rounds {
+            let o = &r.opening;
+            paths += 32 * o.siblings.len();
+            symbols += 8 * o.base.len() + 40 * o.ext.len() + 32 * o.salts.len();
+        }
+        println!(
+            "paths={paths} samples_with_salts={symbols} remainder={}",
+            bytes.len() - paths - symbols
+        );
         println!(
             "n={n} commit={commit:?} eval+open={:?} prove={prove:?} verify={check:?} bytes={}",
             prove - commit,
