@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Osaka cost and atomicity control ONLY. The constructor supplies two
+// synthetic authorizations. No certificate is checked in this experiment.
+interface EffectVault {
+    function nullifiers(bytes32 nf) external view returns (bool);
+    function commitRoot() external;
+}
+
+contract EffectsControl {
+    struct Row {
+        bytes32 inputRoot;
+        bytes32 nf0;
+        bytes32 nf1;
+        bytes32[3] outputs;
+        bytes32 memo;
+    }
+    EffectVault immutable pool;
+    bytes32 immutable first;
+    bytes32 immutable second;
+
+    event Applied(uint256 bitmap);
+
+    constructor(address vault,bytes32 a,bytes32 b) {
+        pool=EffectVault(vault);
+        first=a;
+        second=b;
+    }
+
+    function verifyReceipt(bytes32 vk,bytes32 digest,bytes calldata proof) external view returns(bool) {
+        bytes32 current;
+        assembly ("memory-safe") { current:=tload(0) }
+        return msg.sender==address(pool) && vk==bytes32(uint256(1)) &&
+            digest!=0 && current==digest && proof.length==0;
+    }
+
+    function applyList(Row[] calldata rows,bytes calldata delivery,bool atomic) external {
+        bytes32 listHash=keccak256(msg.data);
+        require(listHash==first || listHash==second);
+        require(rows.length!=0 && rows.length<=32 && delivery.length%rows.length==0);
+        uint256 stride=delivery.length/rows.length;
+        uint256 bitmap;
+        for(uint256 i;i<rows.length;i++) {
+            Row calldata row=rows[i];
+            require(keccak256(delivery[i*stride:(i+1)*stride])==row.memo);
+            if(pool.nullifiers(row.nf0) || pool.nullifiers(row.nf1)) {
+                require(!atomic,"stale group");
+                continue;
+            }
+            bytes memory params=abi.encode(row.inputRoot,row.nf0,row.nf1,row.outputs,
+                bytes32(0),uint128(0),address(0),row.memo);
+            (bool ok,bytes memory digest)=address(pool).staticcall(abi.encodePacked(
+                bytes4(keccak256("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))")),params));
+            require(ok && digest.length==32);
+            assembly ("memory-safe") { tstore(0,mload(add(digest,32))) }
+            (bool paid,)=address(pool).call(abi.encodePacked(bytes4(0x5db45e00),params,uint256(352),uint256(0)));
+            require(paid);
+            assembly ("memory-safe") { tstore(0,0) }
+            bitmap |= 1<<i;
+        }
+        require(bitmap!=0,"nothing applied");
+        pool.commitRoot();
+        emit Applied(bitmap);
+    }
+}

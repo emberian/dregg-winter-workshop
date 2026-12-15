@@ -1,0 +1,24 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Local benchmark router only. The arithmetic pages and their order are
+// fixed at compile time. No proof transcript, vault or acceptance signal.
+contract BinaryControl {
+    fallback() external {
+        assembly ("memory-safe") {
+            let buf := mload(0x40)
+            let size := @SIZE@
+            if iszero(eq(calldatasize(), @INPUT@)) { revert(0,0) }
+            calldatacopy(buf, 0, calldatasize())
+            let metrics := add(buf,size)
+            function page(p, n, addr, g) {
+                let before := gas()
+                if iszero(staticcall(gas(),addr,p,n,p,n)) { revert(0,0) }
+                if iszero(eq(returndatasize(),n)) { revert(0,0) }
+                mstore(g,sub(before,gas()))
+            }
+            @STEPS@
+            return(buf,add(size,@METRICS@))
+        }
+    }
+}
