@@ -1,0 +1,135 @@
+<div id="workshop-fees-v1" class="tabular-nums">
+  <style>
+    #workshop-fees-v1{display:grid;gap:14px;min-width:0;container-type:inline-size}
+    #workshop-fees-v1 .cost-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 16px;align-items:baseline}
+    #workshop-fees-v1 .cost-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;grid-column:1/-1}
+    #workshop-fees-v1 .cost-list{display:grid;gap:12px}
+    #workshop-fees-v1 .cost-line{height:5px;background:var(--muted);grid-column:1/-1;overflow:hidden;border-radius:3px}
+    #workshop-fees-v1 .cost-line span{display:block;height:100%;background:var(--viz-series-1)}
+    #workshop-fees-v1 .cost-price{text-align:end}
+    #workshop-fees-v1 .cost-line span.above{background:var(--orange)}
+    #workshop-fees-v1 .cost-entry strong{font-weight:500}
+    @container(max-width:410px){#workshop-fees-v1 .cost-entry{column-gap:6px}}
+  </style>
+  <h2>Workshop costs</h2>
+  <label class="form-label">Operation
+    <select id="cost-view" class="form-select"></select>
+  </label>
+  <div class="viz-controls" id="cost-controls"></div>
+  <div class="cost-meta text-small" id="cost-scale" aria-live="polite"></div>
+  <div id="cost-list" class="cost-list"></div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('workshop-fees-v1')
+  const [defaults, groups] = @SCENARIOS@
+  const keys = Object.keys(groups)
+  const choice = root.querySelector('#cost-view')
+  const controls = root.querySelector('#cost-controls')
+  const scale = root.querySelector('#cost-scale')
+  const list = root.querySelector('#cost-list')
+  const fields = {eth:'ETH price (USD)',gwei:'Gas price (gwei)',sol:'SOL price (USD)',bid:'Extra lamports / packet',budget:'Total fee budget (USD)'}
+  const integer = n => n.toLocaleString('en-US')
+  const usd = x => x.toLocaleString('en-US',{style:'currency',currency:'USD',maximumFractionDigits:x<0.1?5:x<1?4:2})
+  const element = (tag, value, cls) => {
+    const e = document.createElement(tag)
+    if (cls) e.className = cls
+    if (value !== undefined) e.textContent = value
+    return e
+  }
+  const valid = (k,x) => Number.isFinite(x) && x <= 1e12 && (x>0 || (x===0 && (k==='gwei'||k==='bid'))) && (k!=='bid'||Number.isInteger(x))
+  let state = {...defaults}
+  for(const name of keys) choice.add(new Option(name,name))
+  function draw(){
+    const group = choice.value
+    const local = group.startsWith('Host')
+    const sol = group.startsWith('Solana')
+    const price = sol ? (5000+state.bid)*state.sol/1e9 : state.gwei*state.eth/1e9
+    const rows = groups[group]
+    const cost = r => (sol?r.tx:r.gas)*price
+    const max = Math.max(...rows.map(r=>local?r.data:cost(r)),0.000001)
+    const active = rows.filter(r=>cost(r)<=state.budget).length
+    scale.replaceChildren()
+    if(local) scale.append(element('span','Local proof or certificate sizes and elapsed time'))
+    else {
+      scale.append(element('strong',active+' of '+rows.length+' totals within budget'))
+      scale.append(element('span',sol?'One signature per packet · fees only':'Local Osaka · total gas fees'))
+    }
+    list.replaceChildren()
+    for(const r of rows){
+      const item = element('div',undefined,'cost-entry')
+      const value = local?r.data:cost(r)
+      const priceText = local?integer(r.data)+' B':usd(value)
+      item.append(element('strong',r.name),element('strong',priceText,'cost-price'))
+      const line = element('div',undefined,'cost-line')
+      const mark = element('span')
+      mark.style.width=(value/max*100)+'%'
+      if(!local && value>state.budget) mark.className='above'
+      line.append(mark)
+      item.append(line)
+      const meta = element('div',undefined,'cost-meta text-small')
+      meta.append(element('span',r.evidence))
+      const work = local?integer(r.prove)+' ms prove · '+integer(r.verify)+' ms verify':
+        (sol && r.cu===null?'':integer(sol?r.cu:r.gas)+(sol?' CU · ':' gas · '))+r.tx+(sol?(r.tx===1?' packet':' packets'):' tx')
+      meta.append(element('span',work))
+      item.append(meta)
+      if(!local){
+        const extras = element('div',undefined,'cost-meta text-small')
+        const note = r.units>1 ? usd(value/r.units)+' each' : (r.data ? integer(r.data)+' B calldata' : '')
+        extras.append(element('span',note),element('span',value>state.budget?usd(value-state.budget)+' over':'Within budget'))
+        item.append(extras)
+        if(r.stage){
+          item.append(element('div',usd(r.stage*state.sol/1e9)+' refundable peak · '+usd(r.durable*state.sol/1e9)+' durable reserve','cost-meta text-small'))
+        }
+      }
+      list.append(item)
+    }
+  }
+  function save(){
+    window.openai?.setWidgetState?.({modelContent:{...state,group:choice.value},privateContent:null})?.catch(()=>{})
+  }
+  function restore(snapshot){
+    const saved = snapshot?.modelContent ?? {}
+    for(const k of Object.keys(defaults)) state[k]=valid(k,saved[k])?saved[k]:defaults[k]
+    const group = keys.includes(saved.group)?saved.group:'EVM · Anchorcalls and Powercalls'
+    const changed = group!==choice.value || !controls.children.length
+    choice.value=group
+    const visible = group.startsWith('Host')?[]:group.startsWith('Solana')?['sol','bid','budget']:['eth','gwei','budget']
+    if(changed) controls.replaceChildren()
+    controls.hidden=!visible.length
+    for(const k of visible){
+      let input=controls.querySelector('[name="'+k+'"]')
+      if(!input){
+        const label=element('label',fields[k],'form-label')
+        input=element('input',undefined,'form-control')
+        input.name=k
+        input.type='number'
+        input.step=k==='bid'?'1':'any'
+        input.max='1000000000000'
+        input.min=k==='bid'||k==='gwei'?'0':'0.000000001'
+        label.append(input)
+        controls.append(label)
+        input.addEventListener('input',()=>{
+          if(valid(k,input.valueAsNumber)){
+            state[k]=input.valueAsNumber
+            draw()
+            save()
+          }
+        })
+        input.addEventListener('change',()=>{if(!valid(k,input.valueAsNumber)) input.value=state[k]})
+      }
+      if(input.valueAsNumber!==state[k]) input.value=state[k]
+    }
+    draw()
+  }
+  choice.addEventListener('change',()=>{
+    controls.replaceChildren()
+    restore({modelContent:{...state,group:choice.value}})
+    save()
+  })
+  window.addEventListener('openai:set_globals',e=>{
+    if(e.detail?.globals && 'widgetState' in e.detail.globals) restore(e.detail.globals.widgetState)
+  })
+  restore(window.openai?.widgetState)
+})()
+</script>

@@ -188,16 +188,18 @@ def measure(rpc, model, layout, micro, code, bits=128):
 def main():
     check_field()
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--uniform',action='store_true',help='replace only the pointer polynomial')
+    layout_group = parser.add_mutually_exclusive_group()
+    layout_group.add_argument('--uniform',action='store_true',help='replace only the pointer polynomial')
+    layout_group.add_argument('--factored',action='store_true',help='use the Solana 4×4 + 1 rate layout')
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--wide',action='store_const',const=192,dest='bits')
     group.add_argument('--bits',type=int,choices=[128,192,256],default=128)
     parser.set_defaults(bits=128)
     args = parser.parse_args()
-    if args.uniform:
+    if args.uniform or args.factored:
         from row_uniform import check_gather, check_hashes, variant
-        model = variant()
-        check_gather(model)
+        model = variant(args.factored)
+        check_gather(model,args.factored)
     else:
         model = Map.payment()
     layout = allocate(model,args.bits)
@@ -205,8 +207,8 @@ def main():
     with TemporaryDirectory() as directory:
         micro, code = compile_pages(Path(directory), *layout[:2],bits=args.bits)
         with local_osaka() as rpc:
-            if args.uniform:
-                check_hashes(rpc)
+            if args.uniform or args.factored:
+                check_hashes(rpc,args.factored)
             measure(rpc, model, layout, micro, code,args.bits)
 
 
