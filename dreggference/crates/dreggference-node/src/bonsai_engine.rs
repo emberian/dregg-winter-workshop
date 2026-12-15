@@ -24,6 +24,8 @@
 //!   implements `bonsai_model::StreamReinsPIReExecutor` so 3-custodian `ZmExt2` sessions can
 //!   outsource linear projections over `StreamReinsPIRe` with checked `ZmExt2 <-> mod q` MAC2.
 
+pub mod meter;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -11588,38 +11590,25 @@ pub fn generate_greedy_verifiable<B: BonsaiProjectionBackend>(
 // Unit Tests + Live 24-Layer Bonsai-2-2B GGUF Confidential Parity Test
 // -----------------------------------------------------------------------------------------------
 
-#[cfg(test)]
-pub(crate) mod tests {
+// Share exactly the engine test weights with local SDK integration tests.
+#[cfg(any(test, feature = "litesvm-harness"))]
+mod fixtures {
     use super::*;
-    use std::net::TcpListener;
-    use std::thread;
 
-    use bonsai_model::{
-        LocalShareMatmul, ProjDescriptor, ProjKind, ProjR, ProjectionBackend, StreamReinsPIReBackend,
-    };
-    use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
-    use dark_3pc_core::mpc::Party;
-    use dark_3pc_core::net::Mesh;
-    use dark_pouw::stream_reinspire::{open_y_col, verify_y_col_opening, y_col_merkle_root};
-    use dreggference_wire::col_dispute::dispute58::{
-        addq58, Dispute58Status, FaultKind, DISPUTE58_CLOSED_MAGIC,
-    };
-    use crate::stream_dispute::{Verdict, DISPUTE58_LEGACY_TX_MTU};
-
-    fn lcg(seed: &mut u64) -> u64 {
+    pub(super) fn lcg(seed: &mut u64) -> u64 {
         *seed = seed
             .wrapping_mul(6364136223846793005)
             .wrapping_add(1442695040888963407);
         *seed >> 33
     }
 
-    fn pack_trits_128(trits: &[i8; 128]) -> [u8; 26] {
+    pub(super) fn pack_trits_128(trits: &[i8; 128]) -> [u8; 26] {
         bonsai_model::algebraic::pack_ptq1_0_block(trits, 0)[..26]
             .try_into()
             .unwrap()
     }
 
-    fn f32_to_f16_pos(val: f32) -> u16 {
+    pub(super) fn f32_to_f16_pos(val: f32) -> u16 {
         if val <= 0.0 {
             return 0;
         }
@@ -11652,7 +11641,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn synth_f32_vec(len: usize, lo: f32, hi: f32, seed: &mut u64) -> Vec<f32> {
+    pub(super) fn synth_f32_vec(len: usize, lo: f32, hi: f32, seed: &mut u64) -> Vec<f32> {
         (0..len)
             .map(|_| {
                 let u = (lcg(seed) % 10_000) as f32 / 10_000.0;
@@ -11662,7 +11651,7 @@ pub(crate) mod tests {
     }
 
     /// Build a complete synthetic Bonsai 2.5 model (`4` layers: `3 GDN + 1 GQA` + `blk.4` MTP head).
-    pub(crate) fn synth_bonsai_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
+    pub fn synth_bonsai_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
         let mut cfg = BonsaiConfig::tiny_test();
         if !with_mtp {
             cfg.mtp = None;
@@ -11674,7 +11663,8 @@ pub(crate) mod tests {
 
     /// Synthetic `PTQ1_0` weight from uniformly random packed trit bytes (no per-byte inversion search),
     /// for model-sized benchmarks.
-    fn synth_ptq1_weight_fast(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
+    #[cfg(test)]
+    pub(super) fn synth_ptq1_weight_fast(name: &str, k: usize, n: usize, scale: f32, rotated: bool, seed: &mut u64) -> BonsaiPtq1Weight {
         let kb = k / 128;
         let mut raw = Vec::with_capacity(n * kb * 28);
         for col in 0..n {
@@ -11699,6 +11689,7 @@ pub(crate) mod tests {
 
     /// Build a complete synthetic `Algebraic3` Bonsai model (`ChunkedPowerRetentionP2` +
     /// `BpMaxP4` + `BilinearGlu` + `TaperNorm` periodic anchors).
+    #[cfg(test)]
     pub(crate) fn synth_algebraic3_model(with_mtp: bool, seed: &mut u64) -> BonsaiGgufModel {
         let mut model = synth_bonsai_model(with_mtp, seed);
         let cfg = &model.config;
@@ -11886,6 +11877,29 @@ pub(crate) mod tests {
             tokenizer_tokens: None,
         }
     }
+}
+
+#[cfg(feature = "litesvm-harness")]
+pub use fixtures::synth_bonsai_model;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    pub(crate) use super::fixtures::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    use bonsai_model::{
+        LocalShareMatmul, ProjDescriptor, ProjKind, ProjR, ProjectionBackend, StreamReinsPIReBackend,
+    };
+    use dark_3pc_core::mpc::ring::{Aw, ZmExt2};
+    use dark_3pc_core::mpc::Party;
+    use dark_3pc_core::net::Mesh;
+    use dark_pouw::stream_reinspire::{open_y_col, verify_y_col_opening, y_col_merkle_root};
+    use dreggference_wire::col_dispute::dispute58::{
+        addq58, Dispute58Status, FaultKind, DISPUTE58_CLOSED_MAGIC,
+    };
+    use crate::stream_dispute::{Verdict, DISPUTE58_LEGACY_TX_MTU};
 
     /// Flip one trit of `weight` (block 0 of column 0, trit 0) by one quantization step.
     fn perturb_one_ptq1_trit(weight: &mut BonsaiPtq1Weight) {
