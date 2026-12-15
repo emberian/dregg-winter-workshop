@@ -49,30 +49,41 @@ function assertWebAuthn(): void {
   }
 }
 
-function prfFromCredential(credential: Credential | null): Uint8Array {
-  if (!(credential instanceof PublicKeyCredential)) throw new Error("The browser did not return a public-key credential.");
+function prfFromCredential(credential: PublicKeyCredential): Uint8Array {
   const extensions = credential.getClientExtensionResults() as PrfExtensionResults;
   const first = extensions.prf?.results?.first;
   if (!first) {
     throw new Error("This passkey did not return WebAuthn PRF output. Use a platform authenticator with PRF support; your keys were not changed.");
   }
-  const prf = new Uint8Array(first.slice(0));
+  const prf = new Uint8Array(first);
   if (prf.length !== 32) throw new Error(`WebAuthn PRF returned ${prf.length} bytes instead of 32.`);
   return prf;
 }
 
-async function evaluatePrf(credentialId: Uint8Array): Promise<Uint8Array> {
+async function evaluatePrf(credentialId?: Uint8Array): Promise<PasskeySecret> {
   const extensions: PrfRequestExtensions = { prf: { eval: { first: asArrayBuffer(PRF_SALT) } } };
   const credential = await navigator.credentials.get({
     publicKey: {
       challenge: asArrayBuffer(randomBytes(32)),
       rpId: relyingPartyId(),
-      allowCredentials: [{ id: asArrayBuffer(credentialId), type: "public-key", transports: ["internal"] }],
+      // Offer resident credential discovery after a browser profile reset.
+      // Keep an existing credential pinned when its ID is available.
+      allowCredentials: credentialId ? [{ id: asArrayBuffer(credentialId), type: "public-key", transports: ["internal"] }] : [],
       userVerification: "required",
       extensions,
     },
   });
-  return prfFromCredential(credential);
+  if (!(credential instanceof PublicKeyCredential)) throw new Error("No passkey selected.");
+  const id = bytesToBase64Url(new Uint8Array(credential.rawId));
+  if (credentialId && id !== bytesToBase64Url(credentialId)) throw new Error("Unexpected passkey.");
+  const prf = prfFromCredential(credential);
+  try {
+    localStorage.setItem(CREDENTIAL_STORAGE_KEY, id);
+  } catch (error) {
+    prf.fill(0);
+    throw error;
+  }
+  return { prf, credentialId: id, demo: false };
 }
 
 export async function createHardwarePasskey(): Promise<PasskeySecret> {
@@ -103,19 +114,13 @@ export async function createHardwarePasskey(): Promise<PasskeySecret> {
     },
   });
   if (!(credential instanceof PublicKeyCredential)) throw new Error("Passkey creation was cancelled or unsupported.");
-  const rawId = new Uint8Array(credential.rawId);
-  const prf = await evaluatePrf(rawId);
-  const credentialId = bytesToBase64Url(rawId);
-  localStorage.setItem(CREDENTIAL_STORAGE_KEY, credentialId);
-  return { prf, credentialId, demo: false };
+  return evaluatePrf(new Uint8Array(credential.rawId));
 }
 
 export async function unlockHardwarePasskey(): Promise<PasskeySecret> {
   assertWebAuthn();
   const credentialId = localStorage.getItem(CREDENTIAL_STORAGE_KEY);
-  if (!credentialId) throw new Error("No DreggFi passkey is registered in this browser. Create one first.");
-  const prf = await evaluatePrf(base64ToBytes(credentialId));
-  return { prf, credentialId, demo: false };
+  return evaluatePrf(credentialId === null ? undefined : base64ToBytes(credentialId));
 }
 
 export function createDemoPasskey(): PasskeySecret {

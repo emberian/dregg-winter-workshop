@@ -3,19 +3,23 @@
 //! though the two contracts deduplicate by the hash of the entire order.
 //! Changing seller, quote, origin or nonce cannot buy another attempt.
 //!
-//! All signers for this wallet must use the same trusted, private, durable
-//! directory. Local filesystems with atomic hard links and directory sync
-//! are supported. Checksums detect corruption. They cannot detect rollback,
-//! deletion, an untrusted filesystem, or another wallet paying independently.
-//! Use encrypted wallet storage. Records include the private invoice,
-//! local name and descriptor in plaintext, with no signing secrets.
+//! Every signer must use the same independently retained guard and wallet
+//! unlock. Both copies are encrypted. A stale working copy recovers from
+//! the guard on lookup. Use private local storage with reliable exclusive
+//! file locks, atomic rename and directory sync. Rolling back both copies,
+//! replacing the guard or paying from another book defeats deduplication.
 //! Keep entries after refund or expiry. Ask for a fresh invoice to pay again.
 
+mod reverse;
+pub mod solver;
+mod storage;
+pub use reverse::*;
+pub use storage::PaymentBook;
+use storage::{Records, Slot};
+
 use crate::{
-    capability_directory::ApprovedRoute,
-    dreggfi_router::{draw_os_bytes, ChainDomain},
-    named_recipient::ApprovedInvoice,
-    pool_tab::row::RowVault,
+    capability_directory::ApprovedRoute, dreggfi_router::ChainDomain,
+    named_recipient::ApprovedInvoice, pool_tab::row::RowVault,
 };
 use dreggference_wire::{
     interchain::{
@@ -24,11 +28,8 @@ use dreggference_wire::{
     receipt::sha256,
 };
 use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
-    path::{Path, PathBuf},
-};
+use std::io;
+use zeroize::Zeroizing;
 
 type Word = [u8; 32];
 
@@ -76,10 +77,6 @@ impl From<io::Error> for Error {
     }
 }
 
-pub struct PaymentBook {
-    dir: PathBuf,
-}
-
 /// A durable choice, not evidence of submission. Reconcile by intent_id()
 /// against the pinned origin before retry. Reauthorize the identical order
 /// with the current approved route and invoice for every funding attempt.
@@ -101,6 +98,21 @@ pub struct AuthorizedPayment {
 }
 
 impl AuthorizedPayment {
+    /// Maximum fee per gas for one funding attempt. Includes the entire
+    /// approved escrow value in the debit cap. The host must set both
+    /// transaction bounds before signing. A replacement needs a new
+    /// allowance for fees already sunk.
+    pub fn funding_price_limit(&self, max_debit_wei: u128, gas_limit: u64) -> Result<u128, Error> {
+        if self.terminal.is_some() {
+            return Err(Error::Conflict);
+        }
+        max_debit_wei
+            .checked_sub(self.terms.sell_amount)
+            .and_then(|n| n.checked_div(u128::from(gas_limit)))
+            .filter(|n| *n > 0)
+            .ok_or(Error::OverBudget)
+    }
+
     pub fn terms(&self) -> &Terms {
         &self.terms
     }
@@ -181,57 +193,64 @@ impl AuthorizedPayment {
         })
     }
 
-    // Exact ABI of Lean DreggFiVault.crossChainEscrows(intentId).
     fn status(&self, escrow: &[u8], deadline: u64) -> Result<EscrowLifecycle, Error> {
-        let t = &self.terms;
-        let mut expected = [0; 320];
-        expected[12..32].copy_from_slice(&self.wrapper);
-        expected[32..64].copy_from_slice(&t.sell_asset);
-        expected[80..96].copy_from_slice(&t.sell_amount.to_be_bytes());
-        expected[120..128].copy_from_slice(&t.expiry_timestamp.to_be_bytes());
-        expected[128..160].copy_from_slice(&t.target_chain_scope);
-        expected[160..192].copy_from_slice(&t.fill_key());
-        expected[192..224].copy_from_slice(&t.owner_root);
-        expected[224..272].copy_from_slice(&t.drglink_bus_commit48);
-        if escrow.len() != expected.len() || escrow[..319] != expected[..319] {
-            return Err(Error::WrongEscrow);
-        }
-        match (escrow[319], deadline) {
-            (1, 0) => Ok(EscrowLifecycle::Open),
-            (2, 0) => Ok(EscrowLifecycle::SettledToSolver),
-            (3, 0) => Ok(EscrowLifecycle::RefundedToMaker),
-            (4, challenge_deadline) => {
-                let requested_at = challenge_deadline
-                    .checked_sub(self.grace)
-                    .ok_or(Error::WrongEscrow)?;
-                let earliest = t
-                    .expiry_timestamp
-                    .checked_add(self.grace)
-                    .ok_or(Error::WrongEscrow)?;
-                if requested_at <= earliest {
-                    return Err(Error::WrongEscrow);
-                }
-                Ok(EscrowLifecycle::RefundRequested {
-                    requested_at,
-                    challenge_deadline,
-                })
+        escrow_status(&self.terms, self.wrapper, self.grace, escrow, deadline)
+    }
+}
+
+fn adapter_pin(vault: RowVault, t: &Terms) -> Word {
+    HostKeccak256.keccak256_slices(&[
+        vault.verifier.as_ref(),
+        &vault.genesis,
+        vault.outcome(t).as_ref(),
+    ])
+}
+
+// Exact ABI of Lean DreggFiVault.crossChainEscrows(intentId).
+fn escrow_status(
+    t: &Terms,
+    wrapper: [u8; 20],
+    grace: u64,
+    escrow: &[u8],
+    deadline: u64,
+) -> Result<EscrowLifecycle, Error> {
+    let mut expected = [0; 320];
+    expected[12..32].copy_from_slice(&wrapper);
+    expected[32..64].copy_from_slice(&t.sell_asset);
+    expected[80..96].copy_from_slice(&t.sell_amount.to_be_bytes());
+    expected[120..128].copy_from_slice(&t.expiry_timestamp.to_be_bytes());
+    expected[128..160].copy_from_slice(&t.target_chain_scope);
+    expected[160..192].copy_from_slice(&t.fill_key());
+    expected[192..224].copy_from_slice(&t.owner_root);
+    expected[224..272].copy_from_slice(&t.drglink_bus_commit48);
+    if escrow.len() != expected.len() || escrow[..319] != expected[..319] {
+        return Err(Error::WrongEscrow);
+    }
+    match (escrow[319], deadline) {
+        (1, 0) => Ok(EscrowLifecycle::Open),
+        (2, 0) => Ok(EscrowLifecycle::SettledToSolver),
+        (3, 0) => Ok(EscrowLifecycle::RefundedToMaker),
+        (4, challenge_deadline) => {
+            let requested_at = challenge_deadline
+                .checked_sub(grace)
+                .ok_or(Error::WrongEscrow)?;
+            let earliest = t
+                .expiry_timestamp
+                .checked_add(grace)
+                .ok_or(Error::WrongEscrow)?;
+            if requested_at <= earliest {
+                return Err(Error::WrongEscrow);
             }
-            _ => Err(Error::WrongEscrow),
+            Ok(EscrowLifecycle::RefundRequested {
+                requested_at,
+                challenge_deadline,
+            })
         }
+        _ => Err(Error::WrongEscrow),
     }
 }
 
 impl PaymentBook {
-    /// Use an existing wallet directory. Never silently initialize another
-    /// book if storage is unavailable during recovery.
-    pub fn open(dir: impl AsRef<Path>) -> io::Result<Self> {
-        let dir = dir.as_ref().canonicalize()?;
-        if !dir.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        Ok(Self { dir })
-    }
-
     pub fn authorize(
         &self,
         invoice: &ApprovedInvoice,
@@ -282,12 +301,7 @@ impl PaymentBook {
         if !route.matches(t) {
             return Err(Error::WrongRoute);
         }
-        let vault = invoice.vault();
-        let adapter_pin = HostKeccak256.keccak256_slices(&[
-            vault.verifier.as_ref(),
-            &vault.genesis,
-            vault.outcome(t).as_ref(),
-        ]);
+        let adapter_pin = adapter_pin(invoice.vault(), t);
         if adapter_pin == [0; 32] {
             return Err(Error::WrongInvoice);
         }
@@ -308,17 +322,18 @@ impl PaymentBook {
         };
         let id = invoice.commitment();
         // Publish the approval and its recovery material atomically.
-        let mut record = choice.encode();
-        record.extend_from_slice(&invoice.snapshot());
-        self.install(&self.path(id), &record)?;
-        let saved = self.lookup(id)?.ok_or(Error::Unknown)?;
+        let mut record = Zeroizing::new(choice.encode());
+        record.extend_from_slice(&Zeroizing::new(invoice.snapshot()));
+        let records = self.records()?;
+        records.put(id, Slot::Approval, &record)?;
+        let (saved, funded) = records.lookup(id)?.ok_or(Error::Unknown)?;
         if let Some(status) = saved.terminal {
             return Err(Error::Terminal(status));
         }
         if choice != saved {
             return Err(Error::Conflict);
         }
-        if self.path(id).with_extension("funded").try_exists()? {
+        if funded {
             return Err(Error::Funded);
         }
         Ok(saved)
@@ -339,8 +354,8 @@ impl PaymentBook {
             return Err(Error::WrongEscrow);
         }
         let id = payment.terms.target_proceeds_cm;
-        let current = self.lookup(id)?.ok_or(Error::Unknown)?;
-        if current.terminal.is_some() || self.path(id).with_extension("funded").try_exists()? {
+        let (current, funded) = self.records()?.lookup(id)?.ok_or(Error::Unknown)?;
+        if current.terminal.is_some() || funded {
             return Ok(false);
         }
         if &current != payment {
@@ -357,12 +372,10 @@ impl PaymentBook {
         payment: &AuthorizedPayment,
     ) -> Result<ApprovedInvoice, Error> {
         let id = payment.terms.target_proceeds_cm;
-        let path = self.path(id);
-        let record = read(
-            &path,
-            AuthorizedPayment::LEN + ApprovedInvoice::MAX_SNAPSHOT_LEN,
-        )?
-        .ok_or(Error::Unknown)?;
+        let record = self
+            .records()?
+            .get(id, Slot::Approval)?
+            .ok_or(Error::Unknown)?;
         let snapshot = record
             .strip_prefix(payment.encode().as_slice())
             .ok_or(Error::Conflict)?;
@@ -377,14 +390,16 @@ impl PaymentBook {
     /// Recover the original wire order and any terminal observation, even
     /// when the contact, grant, or price is no longer available.
     pub fn lookup(&self, invoice: Word) -> Result<Option<AuthorizedPayment>, Error> {
-        let path = self.path(invoice);
-        let decision = read(&path.with_extension("result"), 384)?;
-        let Some(record) = read(
-            &path,
-            AuthorizedPayment::LEN + ApprovedInvoice::MAX_SNAPSHOT_LEN,
-        )?
-        else {
-            return if decision.is_none() && !path.with_extension("funded").try_exists()? {
+        Ok(self.records()?.lookup(invoice)?.map(|(payment, _)| payment))
+    }
+}
+
+impl Records<'_> {
+    fn lookup(&self, invoice: Word) -> Result<Option<(AuthorizedPayment, bool)>, Error> {
+        let decision = self.get(invoice, Slot::Result)?;
+        let funded = self.get(invoice, Slot::Funded)?;
+        let Some(record) = self.get(invoice, Slot::Approval)? else {
+            return if decision.is_none() && funded.is_none() {
                 Ok(None)
             } else {
                 Err(Error::Corrupt)
@@ -409,9 +424,17 @@ impl PaymentBook {
             }
             payment.terminal = Some(status);
         }
-        Ok(Some(payment))
+        if funded
+            .as_ref()
+            .is_some_and(|id| id.as_slice() != payment.terms.intent_id())
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(Some((payment, funded.is_some())))
     }
+}
 
+impl PaymentBook {
     /// Feed a Lair's watch_escrow / poll_escrow from a current authenticated
     /// origin read. The caller authenticates the chain, code and finality.
     /// Read crossChainEscrows, refundDeadlines and the adapter pin for
@@ -426,7 +449,8 @@ impl PaymentBook {
         refund_deadline: u64,
         pin: Word,
     ) -> Result<InterchainSettlementVerifier, Error> {
-        let payment = self.lookup(invoice)?.ok_or(Error::Unknown)?;
+        let records = self.records()?;
+        let (payment, _) = records.lookup(invoice)?.ok_or(Error::Unknown)?;
         let status = payment.status(escrow, refund_deadline)?;
         if payment
             .terminal
@@ -440,22 +464,13 @@ impl PaymentBook {
         );
         if terminal && pin == [0; 32] {
             let checksum = sha256(&[&payment.encode(), escrow, &pin]);
-            self.install(
-                &self.path(invoice).with_extension("result"),
-                &[escrow, &pin, &checksum].concat(),
-            )?;
-            if self.lookup(invoice)?.and_then(|p| p.terminal) != Some(status) {
-                return Err(Error::Conflict);
-            }
+            records.put(invoice, Slot::Result, &[escrow, &pin, &checksum].concat())?;
         } else {
             if pin != payment.adapter_pin || status == EscrowLifecycle::SettledToSolver {
                 return Err(Error::WrongEscrow);
             }
             // A later stale zero read must not trigger another submission.
-            self.install(
-                &self.path(invoice).with_extension("funded"),
-                &payment.terms.intent_id(),
-            )?;
+            records.put(invoice, Slot::Funded, &payment.terms.intent_id())?;
             if status == EscrowLifecycle::RefundedToMaker {
                 return Err(Error::AwaitingCollection);
             }
@@ -465,57 +480,4 @@ impl PaymentBook {
             .insert(payment.terms.intent_id(), (payment.terms, status));
         Ok(view)
     }
-
-    fn path(&self, id: Word) -> PathBuf {
-        self.dir.join(format!(
-            "payment-{}",
-            solana_address::Address::new_from_array(id)
-        ))
-    }
-
-    // Publish only complete, synced files. A losing process must sync the
-    // directory too, since the winner could have crashed immediately after
-    // linking. Neither a crash nor a competing writer replaces the first pin.
-    fn install(&self, path: &Path, bytes: &[u8]) -> Result<(), Error> {
-        let random =
-            draw_os_bytes::<32>().map_err(|_| io::Error::other("missing wallet entropy"))?;
-        let tmp = self.dir.join(format!(
-            ".pending-{}",
-            solana_address::Address::new_from_array(random)
-        ));
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp)?;
-        let result = (|| -> io::Result<()> {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            match fs::hard_link(&tmp, path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(e),
-            }
-            File::open(&self.dir)?.sync_all()
-        })();
-        let _ = fs::remove_file(tmp);
-        result?;
-        Ok(())
-    }
-}
-
-fn read(path: &Path, len: usize) -> Result<Option<Vec<u8>>, Error> {
-    let mut bytes = Vec::new();
-    match File::open(path) {
-        Ok(f) => f.take(len as u64 + 1).read_to_end(&mut bytes)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    if bytes.len() > len {
-        return Err(Error::Corrupt);
-    }
-    Ok(Some(bytes))
 }

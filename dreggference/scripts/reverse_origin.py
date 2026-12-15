@@ -87,16 +87,33 @@ class Origin:
     def sig(self, name):
         return self.digest(name.encode())[:4]
 
-    def view(self, contract, name, data=b""):
+    def view(self, contract, name, data=b"", *, block="latest"):
         call = dict(to=addr(contract), data=addr(self.sig(name) + data))
-        return raw(self.rpc("eth_call", call, "latest"))
+        return raw(self.rpc("eth_call", call, block))
 
-    def balance(self, address):
-        return int(self.rpc("eth_getBalance", addr(address), "latest"), 16)
+    def observation(self, intent, block="latest"):
+        """One keyed ReverseObservation. Each participant makes its own read."""
+        header = self.rpc("eth_getBlockByNumber", block, False)
+        height = header["number"]
 
-    def send(self, name, sender, data, contract=None, value=0):
-        receipt = sender(data, addr(contract) if contract else None, value=value)
-        self.costs[name] = dict(gas=int(receipt["gasUsed"], 16), calldata=len(data),
+        def read(contract, name):
+            return self.view(contract, name + "(bytes32)", intent, block=height)
+
+        escrow = read(self.vault, "crossChainEscrows")
+        deadline = read(self.vault, "refundDeadlines")
+        pin = read(self.wrapper, "pin")
+        assert len(escrow) == 320 and len(deadline) == len(pin) == 32
+        assert self.rpc("eth_getBlockByNumber", height, False)["hash"] == header["hash"]
+        return header, escrow, int.from_bytes(deadline, "big"), pin
+
+    def balance(self, address, block="latest"):
+        return int(self.rpc("eth_getBalance", addr(address), block), 16)
+
+    def send(self, name, sender, data, contract=None, value=0, **options):
+        receipt = sender(data, addr(contract) if contract else None, value=value, **options)
+        gas = int(receipt["gasUsed"], 16)
+        self.costs[name] = dict(gas=gas, fee_wei=gas * int(receipt["effectiveGasPrice"], 16),
+                                calldata=len(data),
                                 tx=receipt["transactionHash"])
         return receipt
 
@@ -134,20 +151,30 @@ class Origin:
             args += target_scope + program + genesis + self.pool_id
             receipt = self.send("adapter", self.deploy, self.code + args)
             self.wrapper = raw(receipt["contractAddress"])
-        for name, expected in (("vault", padded(self.vault)), ("spine", padded(self.bridge)),
-                               ("target", target_scope), ("authority", padded(self.authority)),
-                               ("program", program), ("genesis", genesis)):
-            assert self.view(self.wrapper, name + "()") == expected
+            self.wrapper_code = raw(self.rpc("eth_getCode", addr(self.wrapper), "latest"))
+        self.verify_route(target_scope, program, genesis)
         self.spine = self.view(self.bridge, "spineScope()")
-        assert self.view(self.vault, "poolScope()") == self.scope
-        assert self.view(self.vault, "finalityGracePeriod()") == word(self.grace)
-        assert self.view(self.vault, "spineBridge()") == padded(self.wrapper)
-        assert self.view(self.vault, "proofVerifier()") == padded(self.wrapper)
-        assert self.view(self.bridge, "proofVerifier()") == padded(self.wrapper)
         self.key = self.digest(b"DRGXC/FILLKEY/v1" + self.id + target_scope)
         self.expected = (padded(self.wrapper) + bytes(32) + word(self.principal) + word(expiry)
                          + target_scope + self.key + padded(self.maker) + bus + bytes(16))
         return self.terms
+
+    def verify_route(self, target_scope, program, genesis, *, block="latest"):
+        """The local deployer pins the exact initialized adapter, including its immutables."""
+        def getter(contract, name):
+            return self.view(contract, name, block=block)
+
+        assert int(self.rpc("eth_chainId"), 16) == self.chain_id
+        assert self.wrapper_code and raw(self.rpc("eth_getCode", addr(self.wrapper), block)) == self.wrapper_code
+        for name, expected in (("vault", padded(self.vault)), ("spine", padded(self.bridge)),
+                               ("target", target_scope), ("authority", padded(self.authority)),
+                               ("program", program), ("genesis", genesis)):
+            assert getter(self.wrapper, name + "()") == expected
+        assert getter(self.vault, "poolScope()") == self.scope
+        assert getter(self.vault, "finalityGracePeriod()") == word(self.grace)
+        assert getter(self.vault, "spineBridge()") == padded(self.wrapper)
+        assert getter(self.vault, "proofVerifier()") == padded(self.wrapper)
+        assert getter(self.bridge, "proofVerifier()") == padded(self.wrapper)
 
     def escrow(self):
         return self.view(self.vault, "crossChainEscrows(bytes32)", self.id)
@@ -159,15 +186,34 @@ class Origin:
         assert self.view(self.vault, "vaultLiability(bytes32)", bytes(32)) == word(liability)
         assert self.balance(self.vault) == liability and self.balance(self.wrapper) == 0
 
-    def fund(self, terms):
+    def fund(self, terms, *, funding_limit=None):
         if self.terms != terms:
             raise ValueError("approval does not match the prepared terms")
         call = self.sig(f"fund({TERMS},bytes32)") + self.abi + self.account[-32:]
-        self.reject("wrong maker", self.courier, call, self.wrapper, self.principal)
-        self.reject("underfunded", self.funder, call, self.wrapper, self.principal - 1)
-        self.send("fund", self.funder, call, self.wrapper, self.principal)
+        # Fault controls run in a disposable branch. An intentionally
+        # rejected transaction must not spend the real order's fee budget.
+        def control(name, actor, value):
+            snapshot = self.rpc("evm_snapshot")
+            try:
+                self.reject(name, actor, call, self.wrapper, value)
+            finally:
+                if not self.rpc("evm_revert", snapshot):
+                    raise RuntimeError("could not restore control branch")
+        control("wrong maker", self.courier, self.principal)
+        control("underfunded", self.funder, self.principal - 1)
+        before = self.balance(self.maker)
+        receipt = self.send("fund", self.funder, call, self.wrapper, self.principal,
+                            funding_limit=funding_limit)
+        if funding_limit:
+            gas, price = funding_limit
+            tx = self.rpc("eth_getTransactionByHash", receipt["transactionHash"])
+            assert (int(tx["gas"], 16), int(tx["maxFeePerGas"], 16)) == (gas, price)
+            assert int(tx["maxPriorityFeePerGas"], 16) == 0
+        debit = before - self.balance(self.maker)
+        assert debit == self.principal + self.costs["fund"]["fee_wei"]
+        self.costs["fund"]["debit_wei"] = debit
         self.active[self.id] = self.principal
-        self.reject("duplicate funding", self.funder, call, self.wrapper, self.principal)
+        control("duplicate funding", self.funder, self.principal)
         self.check(1)
 
     def bank_proof(self, checkpoint, others):
@@ -199,7 +245,7 @@ class Origin:
     def collect(self):
         return self.sig(f"collect({TERMS})") + self.abi
 
-    def finish(self, checkpoint, others=(), *, split_refund=False):
+    def finish(self, checkpoint, others=(), *, split_refund=False, before_collect=None):
         """Publish only the trusted bank read. Anyone can relay its opening."""
         if len(checkpoint) != 197 or checkpoint[:136] != self.account + b"JSP2REV1" + self.id:
             raise ValueError("foreign target outcome")
@@ -273,7 +319,8 @@ class Origin:
                 assert self.balance(self.wrapper) == self.principal
                 assert self.balance(self.maker) == maker
                 challenge.update(uncollected=self.escrow().hex(), uncollected_pin=self.pin().hex())
-            self.send("refund", self.backup, self.collect(), self.wrapper)
+            collection = before_collect() if before_collect else self.collect()
+            self.send("refund", self.backup, collection, self.wrapper)
         del self.active[self.id]
         maker_delta = self.balance(self.maker) - maker
         solver_delta = self.balance(winner) - solver

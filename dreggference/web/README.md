@@ -10,7 +10,8 @@ npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`. The daemon defaults to `http://127.0.0.1:47920`; override it without rebuilding:
+For passkeys, open `http://localhost:5173` and return using the same hostname.
+WebAuthn needs a relying-party domain. The daemon defaults to `http://127.0.0.1:47920`; override it without rebuilding:
 
 ```text
 http://127.0.0.1:5173/?api=https://your-devnet-daemon.example
@@ -44,6 +45,7 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 ## Custody and privacy
 
 - Real unlock uses WebAuthn `navigator.credentials.create` and `navigator.credentials.get` with `prf.eval.first`.
+- After clearing site data, choose **Unlock existing passkey** and select the original resident passkey. The wallet rediscovers its public ID and uses the same PRF to reopen. Creating another passkey produces a different wallet.
 - Only the public credential ID is stored in `localStorage`. PRF output, spend keys, and viewing keys are not persisted.
 - The PRF buffer is zeroed after opening the WASM vault. Locking clears the browser vault.
 - The explicitly labeled **Devnet Demo Passkey Fallback** is available only when `navigator.webdriver` is true. It is a random test identity, not hardware custody.
@@ -51,6 +53,27 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - The relay receives public statements, proofs, and encrypted memos—not bus salts or dummy-input indicators.
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
 - Balances sum locally discovered unspent standard notes in the daemon snapshot. Typed intent and channel notes are not counted as ordinary balances.
+
+### Local EVM to SOL recipient rehearsal
+
+The [reverse order runner](../scripts/reverse_order.py) uses Chrome's virtual
+CTAP2 authenticator with simulated user verification. Chrome performs the
+WebAuthn PRF calls. The test keeps the virtual device and its tab alive,
+clears site storage, and navigates away between actions. This exercises loss
+of the page, Wasm vault and saved credential ID. Closing Chrome destroys
+the simulated device. The test covers neither physical hardware nor passkey
+sync across devices.
+
+The [recipient](scripts/solana-passkey.mjs) sends the invoice directly to
+the local billing signer over an inherited pipe. It recovers the note from
+the local bank's history and checks the invoice commitment, verifier, payout
+address and fee terms before querying markers or proving. Each invoice has
+its own native payout and onward addresses derived inside the browser.
+Chrome signs with Web Crypto Ed25519. Noble derives the public address.
+The signer accepts only a recent blockhash for a fixed 1,000,000-lamport
+transfer between those accounts. The bank reconstructs that transfer and
+verifies its signature. The bank supplies the local snapshot and sees the
+marker queries. A successful fill publishes the invoice, owner and salt.
 
 ### Pin a recipient for this session
 

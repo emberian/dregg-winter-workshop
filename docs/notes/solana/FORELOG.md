@@ -2,6 +2,16 @@
 
 [Horizonlog](HORIZONLOG.md) · [Aftlog](AFTLOG.md) · [Backlog](BACKLOG.md)
 
+[Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
+
+## Carried through the local rehearsal
+
+Fresh signed intake, maker exit before confirmation, standby solver
+admission, lost terminal response and a separately collected refund
+now run. The recipient rediscovered its credential on a virtual device.
+Indices 4,095 and 4,096 both paid. The next step is to exercise these
+cuts with independent storage, clocks and evidence providers.
+
 ## The next run I want to see
 
 A person asks their wallet to pay a scoped contact an exact **net**

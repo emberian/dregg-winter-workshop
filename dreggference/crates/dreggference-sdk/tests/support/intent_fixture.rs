@@ -12,13 +12,57 @@ use panzk_zkvm::{
     lair::interchain::{REFUNDED_TO_MAKER, SCHEMA_ESCROW_OUTCOME_V1, SETTLED_TO_SOLVER},
 };
 use solana_address::Address;
-use std::{path::Path, process::Command};
+use std::{
+    fs,
+    io::Write,
+    path::PathBuf,
+    process::{Command, Stdio},
+};
+use zeroize::Zeroizing;
+
+/// The fixture passes only an independent book unlock on the payer pipe.
+/// Production wallets retain the guard separately from ordinary wallet data.
+pub struct Wallet {
+    pub root: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl Wallet {
+    pub fn new(root: PathBuf, key: [u8; 32]) -> Self {
+        let wallet = Self::reopen(root, key);
+        fs::create_dir(wallet.root.join("records")).unwrap();
+        fs::create_dir(wallet.root.join("guard")).unwrap();
+        PaymentBook::initialize(
+            wallet.root.join("records"),
+            wallet.root.join("guard"),
+            &wallet.key,
+        )
+        .unwrap();
+        wallet
+    }
+
+    pub fn reopen(root: PathBuf, key: [u8; 32]) -> Self {
+        Self {
+            root,
+            key: Zeroizing::new(key),
+        }
+    }
+
+    pub fn open(&self) -> PaymentBook {
+        PaymentBook::open(
+            self.root.join("records"),
+            self.root.join("guard"),
+            &self.key,
+        )
+        .unwrap()
+    }
+}
 
 #[path = "observer.rs"]
 mod observer;
 
 pub fn approve(
-    dir: &Path,
+    dir: &Wallet,
     invoice: &ApprovedInvoice,
     route: &ApprovedRoute<'_>,
     limits: &PaymentLimits,
@@ -26,7 +70,7 @@ pub fn approve(
     now: u64,
 ) -> AuthorizedPayment {
     let id = invoice.commitment();
-    let book = PaymentBook::open(dir).unwrap();
+    let book = dir.open();
     assert!(book.lookup(id).unwrap().is_none());
     let try_order = |t: Terms| book.authorize(invoice, route, limits, &t, now);
     let try_policy = |l: PaymentLimits| book.authorize(invoice, route, &l, terms, now);
@@ -102,7 +146,7 @@ pub fn approve(
         .can_fund(&payment, &[0; 320], terms.expiry_timestamp)
         .unwrap());
     cold_read(dir, &payment);
-    let reopened = PaymentBook::open(dir).unwrap();
+    let reopened = dir.open();
     assert_eq!(
         reopened
             .authorize(invoice, route, limits, terms, now)
@@ -128,20 +172,24 @@ pub fn approve(
 }
 
 /// Run a new wallet process with only an existing directory and invoice ID.
-fn cold_read(dir: &Path, payment: &AuthorizedPayment) {
-    let out = Command::new(std::env::current_exe().unwrap())
+fn cold_read(dir: &Wallet, payment: &AuthorizedPayment) {
+    let mut child = Command::new(std::env::current_exe().unwrap())
         .args([
             "--ignored",
             "intent_fixture::reopen_authorized_payment",
             "--nocapture",
         ])
-        .env("DRG_TEST_PAYMENT_BOOK", dir)
+        .env("DRG_TEST_PAYMENT_BOOK", &dir.root)
         .env(
             "DRG_TEST_PAYMENT_ID",
             Address::new_from_array(payment.terms().target_proceeds_cm).to_string(),
         )
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
         .unwrap();
+    child.stdin.take().unwrap().write_all(&*dir.key).unwrap();
+    let out = child.wait_with_output().unwrap();
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(
         out.status.success(),
@@ -168,8 +216,11 @@ fn reopen_authorized_payment() {
         .unwrap()
         .parse()
         .unwrap();
-    let payment = PaymentBook::open(dir)
-        .unwrap()
+    use std::io::Read;
+    let mut key = [0; 32];
+    std::io::stdin().read_exact(&mut key).unwrap();
+    let payment = Wallet::reopen(dir.into(), key)
+        .open()
         .lookup(id.to_bytes())
         .unwrap()
         .unwrap();
@@ -180,8 +231,8 @@ fn reopen_authorized_payment() {
     );
 }
 
-pub fn check_funded(dir: &Path, payment: &AuthorizedPayment, funded: &[u8], pin: [u8; 32]) {
-    let book = PaymentBook::open(dir).unwrap();
+pub fn check_funded(dir: &Wallet, payment: &AuthorizedPayment, funded: &[u8], pin: [u8; 32]) {
+    let book = dir.open();
     let t = payment.terms();
     assert_eq!(
         book.lookup(t.target_proceeds_cm).unwrap().as_ref(),
@@ -207,7 +258,7 @@ pub fn check_funded(dir: &Path, payment: &AuthorizedPayment, funded: &[u8], pin:
         .observe_escrow(t.target_proceeds_cm, funded, 0, pin)
         .unwrap();
     assert_eq!(view.escrows[&t.intent_id()], (*t, EscrowLifecycle::Open));
-    let reopened = PaymentBook::open(dir).unwrap();
+    let reopened = dir.open();
     let now = t.expiry_timestamp - 1;
     assert!(!reopened.can_fund(payment, funded, now).unwrap());
     assert!(!reopened.can_fund(payment, &[0; 320], now).unwrap());
@@ -215,13 +266,13 @@ pub fn check_funded(dir: &Path, payment: &AuthorizedPayment, funded: &[u8], pin:
 }
 
 pub fn check_refund_request(
-    dir: &Path,
+    dir: &Wallet,
     payment: &AuthorizedPayment,
     requested: &[u8],
     deadline: u64,
     pin: [u8; 32],
 ) {
-    let book = PaymentBook::open(dir).unwrap();
+    let book = dir.open();
     let t = payment.terms();
     let id = t.target_proceeds_cm;
     assert!(book.observe_escrow(id, requested, 0, pin).is_err());
@@ -255,12 +306,12 @@ pub fn check_refund_request(
 }
 
 pub fn check_uncollected(
-    dir: &Path,
+    dir: &Wallet,
     payment: &AuthorizedPayment,
     uncollected: &[u8],
     pin: [u8; 32],
 ) {
-    let book = PaymentBook::open(dir).unwrap();
+    let book = dir.open();
     let id = payment.terms().target_proceeds_cm;
     assert!(matches!(
         book.observe_escrow(id, uncollected, 0, pin),
@@ -270,20 +321,23 @@ pub fn check_uncollected(
 }
 
 pub fn observe(
-    dir: &Path,
+    dir: &Wallet,
     payment: &AuthorizedPayment,
-    funded: &[u8],
-    pin: [u8; 32],
     decided: &[u8],
     final_pin: [u8; 32],
     paid: bool,
 ) {
-    let book = PaymentBook::open(dir).unwrap();
+    let book = dir.open();
     let t = payment.terms();
     let id = t.target_proceeds_cm;
     let registry = MembraneRegistry::new();
     let mut lair = observer::observer(10);
-    let open = book.observe_escrow(id, funded, 0, pin).unwrap();
+    let result = book.observe_escrow(id, decided, 0, final_pin).unwrap();
+    // Replay the watch from its pending state without feeding a stale
+    // open escrow into the wallet that already recorded the result.
+    let mut open = result.clone();
+    open.escrows
+        .insert(t.intent_id(), (*t, EscrowLifecycle::Open));
     let watch = lair
         .watch_escrow(
             &open,
@@ -300,13 +354,6 @@ pub fn observe(
         .poll_escrow(watch, &open, &registry, 11, [2; 4])
         .unwrap()
         .is_none());
-    if paid {
-        assert!(matches!(
-            book.observe_escrow(id, decided, 0, pin),
-            Err(Error::WrongEscrow)
-        ));
-    }
-    let result = book.observe_escrow(id, decided, 0, final_pin).unwrap();
     let value = lair
         .poll_escrow(watch, &result, &registry, 12, [3; 4])
         .unwrap()
@@ -323,7 +370,7 @@ pub fn observe(
     assert!(lair
         .poll_escrow(watch, &result, &registry, 13, [4; 4])
         .is_err());
-    let reopened = PaymentBook::open(dir).unwrap();
+    let reopened = dir.open();
     let recovered = reopened.lookup(id).unwrap().unwrap();
     assert_eq!(
         recovered.terminal(),
@@ -335,8 +382,10 @@ pub fn observe(
     );
     cold_read(dir, &recovered);
     assert!(reopened.observe_escrow(id, decided, 0, final_pin).is_ok());
+    let mut funded = decided.to_vec();
+    funded[319] = 1;
     assert!(matches!(
-        reopened.observe_escrow(id, funded, 0, pin),
+        reopened.observe_escrow(id, &funded, 0, [1; 32]),
         Err(Error::Conflict)
     ));
     let mut other = decided.to_vec();
@@ -407,11 +456,15 @@ fn one_approval_under_competing_solvers() {
         Address::new_unique()
     ));
     fs::create_dir(&path).unwrap();
+    let storage = Wallet::new(
+        path.clone(),
+        dreggference_sdk::dreggfi_router::draw_os_bytes().unwrap(),
+    );
     routes::with_route(&offer, 1, 4, [21; 20], |first| {
         routes::with_backup_route(&other, 1, 4, [22; 20], |second| {
             let wait = Barrier::new(2);
             let compete = |terms: &Terms, route: &ApprovedRoute<'_>| {
-                let wallet = PaymentBook::open(&path).unwrap();
+                let wallet = storage.open();
                 wait.wait();
                 wallet.authorize(&invoice, route, &limits, terms, 4)
             };
@@ -424,8 +477,8 @@ fn one_approval_under_competing_solvers() {
                 (Ok(p), Err(Error::Conflict)) | (Err(Error::Conflict), Ok(p)) => p,
                 other => panic!("two writers must agree on exactly one winner: {other:?}"),
             };
-            cold_read(&path, &winner);
-            let wallet = PaymentBook::open(&path).unwrap();
+            cold_read(&storage, &winner);
+            let wallet = storage.open();
             assert!(wallet.can_fund(&winner, &[0; 320], 4).unwrap());
             assert_eq!(
                 wallet
@@ -444,7 +497,17 @@ fn one_approval_under_competing_solvers() {
                 )
                 .is_err());
             assert_eq!(wallet.lookup(id).unwrap(), Some(winner));
-            let file = fs::read_dir(&path).unwrap().next().unwrap().unwrap().path();
+            let file = fs::read_dir(path.join("records"))
+                .unwrap()
+                .map(|f| f.unwrap().path())
+                .find(|f| {
+                    f.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("payment-")
+                })
+                .unwrap();
             let mut bytes = fs::read(&file).unwrap();
             let last = bytes.len() - 1;
             bytes[last] ^= 1;
@@ -462,5 +525,5 @@ fn one_approval_under_competing_solvers() {
             fs::remove_file(file).unwrap();
         })
     });
-    fs::remove_dir(path).unwrap();
+    fs::remove_dir_all(path).unwrap();
 }

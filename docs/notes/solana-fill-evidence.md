@@ -1,8 +1,9 @@
 # What an Osaka checkpoint tells a Solana relayer
 
 The [wire verifier](../../dreggference/crates/dreggference-wire/src/solana_fill/evidence.rs)
-checks two possible histories of a native ETH order. Both start from the
-same initialized Lean vault on a private Osaka Anvil. The relayer
+checks two possible histories of a native ETH order. The table below
+uses the original empty-vault fixtures. The [named browser journey](solana-exit.md)
+uses fresh orders and a later publication block. The relayer
 must independently select the checkpoint and match the funded order.
 Choosing a checkpoint is still the job of a finality adapter.
 
@@ -34,8 +35,10 @@ transport. The host and the optional SBF adapter use the same verifier.
    [SDK recovery path](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/recovery.rs)
    performs that check. The order is the first 596 bytes of the
    [browser export](../../dreggference/crates/dreggference-sdk/tests/fixtures/solana-fill.bin).
-3. For a positive, verify successful typed receipts at indices 0 and 1
-   under the same header's receipts root. Read the vault's insertion and
+3. For a positive, verify successful type-2 receipts against the authenticated
+   receipts roots. For a single block enforce fill index below publication
+   index. For adjacent blocks verify the parent hash, consecutive height
+   and strictly increasing time before reading the parent's receipts root. Read the vault's insertion and
    [Solana fill](../../dreggference/lean/Dreggference/Evm/DreggFiVaultCrossChain.lean#L109)
    logs. The call declares 99 and delivers 100 wei. The actual amount
    reconstructs the proceeds commitment. Retain all 32 bytes of the winning
@@ -43,8 +46,9 @@ transport. The host and the optional SBF adapter use the same verifier.
    from the inserted note, its occupied left siblings and canonical
    empty subtrees to the right. Check that the authenticated publication
    has count exactly index + 1, the reconstructed root and matching
-   block timestamp. Transactions must still be 0 and 1 in the same
-   block. Later publications need different evidence.
+   publication timestamp. The fill timestamp is checked against its own
+   header. Publication may come after expiry. The insertion must still
+   be the last note covered by the root.
 4. For a negative, require target time strictly past expiry. Check for a
    trie gap at `keccak256(keccak256(fillKey || uint256(103)))` under the
    authenticated storage root. Both target ABIs share [mapping
@@ -67,7 +71,7 @@ The [SDK packet builder](../../dreggference/crates/dreggference-sdk/src/spine_va
 has the relayer and a fresh ephemeral key sign a single v1 packet. They
 create an adapter-owned result, supply the witness and close the
 account atomically for small first-leaf and absence proofs. A larger
-positive witness can use a signed upload and a final verify-and-close
+positive or negative witness can use a signed upload and a final verify-and-close
 packet. See [storage and costs](solana-origin.md#checking-the-target-witness-in-sbf).
 
 | Opcode | Effect |
@@ -76,7 +80,8 @@ packet. See [storage and costs](solana-origin.md#checking-the-target-witness-in-
 | 2 with inline gap | Write `DRGXCA01`, Spine scope, intent ID and execution block hash |
 | 3 | Close the signed result or unfinished stage, return its balance |
 | 4 with u32 LE offset and chunk | Append to an ephemeral signed `DRGXUP01` stage |
-| 5 with u32 LE offset and final chunk | Verify complete evidence, then shrink the stage to its authenticated record |
+| 5 with u32 LE offset and final chunk | Verify complete fill evidence, then shrink the stage to its authenticated record |
+| 6 with the same framing | Verify post-expiry absence and shrink to a gap record |
 
 The nonzero record uses `DRGXC102`. The first four padding bytes carry
 the position as u32 BE. Occupied left siblings follow the 104-byte header.
@@ -104,7 +109,25 @@ encoded trie nodes. After that prefix, `DRGFEV01` carries three byte
 strings for a shared receipt branch and leaves at RLP(0) and RLP(1).
 `DRGFEV02` adds one RLP byte string containing exactly the occupied
 left siblings, lowest level first and left-to-right within a level.
-Pass `--position 5` to exercise it. `DRGNAE01` carries the fill-key storage path. The decoder bounds the
+Use `--legacy --position 5` for this framing. `DRGNAE01` carries the
+fill-key storage path.
+
+The default `DRGFEV03` instead carries two pairs of transaction index
+and ordered trie proof, then a byte string containing the frontier.
+`DRGFEV04` inserts the parent header just before those pairs. The
+common header and storage proofs concern the publication block. Each
+index is a canonical unsigned integer. Its trie key is the RLP encoding
+of that integer, so index zero encodes as 0x80 and 128 as 0x8180.
+The proof consumes only hashed children, since inline children are
+present in the authenticated parent. Extra nodes are rejected.
+
+The fixtures exercise transaction indices 2 and 4, then 128 and 130,
+and an adjacent-block pair at indices 2 and 1. To regenerate the large
+case with a populated storage trie, pass `--position 255 --publish-each
+--delayed`. Its 5,262-byte fill and 3,850-byte gap both took three
+signed packets through settlement including the reservation. The
+65,535-byte parser cap is not a guarantee that every admissible trie
+shape fits one SBF verification crank. The decoder bounds the
 bundle at 65,535 bytes and paths at 65 nodes. These are local test limits.
 
 Build the optional adapter independently. Its narrow `fill-evidence`
