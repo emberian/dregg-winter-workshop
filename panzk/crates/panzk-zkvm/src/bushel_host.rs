@@ -111,7 +111,7 @@ mod op_bond;
 mod pay_vault;
 mod snapshot;
 pub use agent::{
-    EXPIRY_BUCKET_STRIDE, agent_open_message, agent_twist_message, tool_call_tree_message,
+    AgentCallStatus, EXPIRY_BUCKET_STRIDE, agent_handler_message, agent_open_message, agent_twist_message, tool_call_tree_message,
 };
 pub use op_bond::{
     BOND_SLASH_BPS, BOND_UNBOND_ERAS, BondLedger, BondOp, BondOutcome, BondRefusal, OperatorBond, ScanSlashClaim,
@@ -1217,6 +1217,8 @@ pub enum MetaRefusal {
     /// The certificate does not show that the ratchet's code keeps every behaviour of the
     /// current code.
     GoodhartFeatureLoss,
+    /// A live continuation requires a method absent from the proposed table.
+    PendingHandler,
 }
 
 /// The certificate checks of a class upgrade (`PanZk.Bushel.FloorTheory`).
@@ -3214,6 +3216,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 match meta_step_on(&self.floor, (META_BUSHEL_ID, i), &ctx, ms, op) {
                     StepOutcome::Refused(r) => refuse(self, ctx.caller, era, Refusal::Meta(r)),
                     StepOutcome::Accepted(ms2) => {
+                        if matches!(op, MetaOp::UpgradeVk { .. } | MetaOp::RatchetOptimize { .. })
+                            && self.missing_agent_handler(i, &ms2.method_table).is_some()
+                        {
+                            return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::PendingHandler));
+                        }
                         if let Some(sub) = ensure_discharges_used(self) {
                             return Ok(sub);
                         }
