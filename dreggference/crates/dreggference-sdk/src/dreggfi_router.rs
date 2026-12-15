@@ -26,6 +26,8 @@
 //!    linear `DRGDISC2` scanning with 2-byte ephemeral blinded FMD hints (`~99.9985%` ML-KEM
 //!    decapsulation avoidance) + pool-scope & leaf-inclusion verification.
 
+pub mod inference_funding;
+
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;
 
