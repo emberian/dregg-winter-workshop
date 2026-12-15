@@ -2,6 +2,12 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## Private trading and reusable settlement
+
+* [Ethereum benchmarks](../dreggference/evm/COMPARISON.md). Price a transfer (4,456,311 gas reference) and an atomic two-leg RFQ (8,790,619 gas) separately. Require independent witnesses, bound terms and expiry, both payouts recoverable and spendable, and no partial debit on failure. Count all transactions. Neither row has a complete DreggFi receipt yet.
+* [Native auction](../panzk/crates/panzk-zkvm/src/dark_batch.rs). Clearing is proved. Settlement opens each participating order and compares public net flows. First try certifying a separate fill commitment inside clearing so owners can redeem without disclosing unused limits or original quantities. Measure extra work per admitted order versus a private proof per redemption. Public flows still expose executed quantities.
+* Reuse the host check across a trade and a paid DreggOS job. Bind the certified result to the authorized asset changes, recipient and a unique consumption key. Test restart, duplicate delivery and an absent counterparty. Keep proof of work performed separate from authorization to charge.
+
 ## What the latest proposals actually changed
 
 * [Opening](notes/hybrid-row.md). Moving five basis rows outside the lane computation changes the target to 370. One uniform row and 30 existing pad coordinates reached it for three seeds and eight placements. Repeat with the full earlier claim batch and live spend before pricing the 896 B sample saving as a verified reduction.
