@@ -2,6 +2,9 @@
 //! SOLANA_FILL_BIN replaces the log-only test fixture. SOLANA_FILL_PIN
 //! and SOLANA_FILL_EVIDENCE replace the positive pin and witness together
 //! for the same independently selected order in the deadline race.
+//! The signed adapter test runs both built-in positions or one fresh
+//! SOLANA_EVIDENCE_DIR. SOLANA_OPENING_BIN receives the last strict
+//! opening, exported by a child that sees only the terminal bank read.
 use dreggference_sdk::{pool_tab::build_zk_tx_v1, spine_vault::origin::*};
 use dreggference_wire::{
     interchain::*,
@@ -24,26 +27,54 @@ use panzk_zkvm::{
     lair::interchain::{SCHEMA_ESCROW_OUTCOME_V1, SCHEMA_OPEN_SOLANA_PAYOUT_V1},
 };
 
-fn send(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction, ok: bool) {
+#[derive(Clone, Copy, Debug)]
+struct Price {
+    packets: usize,
+    bytes: usize,
+    cu: u64,
+    fee: u64,
+}
+
+impl std::ops::AddAssign for Price {
+    fn add_assign(&mut self, rhs: Self) {
+        self.packets += rhs.packets;
+        self.bytes += rhs.bytes;
+        self.cu += rhs.cu;
+        self.fee += rhs.fee;
+    }
+}
+
+fn send(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction, ok: bool) -> Price {
+    packet(vm, &[ix], &[payer], ok)
+}
+
+fn packet(vm: &mut LiteSVM, ixs: &[Instruction], signers: &[&Keypair], ok: bool) -> Price {
     vm.expire_blockhash();
-    let op = ix.data[0];
+    let ops = ixs.iter().map(|ix| ix.data[0]).collect::<Vec<_>>();
     let tx = build_zk_tx_v1(
-        &[ix],
-        &payer.pubkey(),
-        &[payer],
+        ixs,
+        &signers[0].pubkey(),
+        signers,
         vm.latest_blockhash(),
         Some(1_400_000),
     )
     .unwrap();
     let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
-    assert!(bytes <= 4096);
-    let result = vm.send_transaction(tx);
-    if ok {
-        let meta = result.unwrap_or_else(|e| panic!("op={op} {e:?}"));
-        eprintln!("op={op} bytes={bytes} cu={}", meta.compute_units_consumed);
+    assert!(bytes <= 4096, "{bytes} signed bytes");
+    let sent = vm.send_transaction(tx);
+    let meta = if ok {
+        sent.unwrap_or_else(|e| panic!("ops={ops:?} signed bytes={bytes} {e:?}"))
     } else {
-        result.expect_err("unexpected success");
-    }
+        sent.expect_err("unexpected acceptance").meta
+    };
+    let price = Price {
+        packets: 1,
+        bytes,
+        cu: meta.compute_units_consumed,
+        fee: meta.fee,
+    };
+    eprintln!("ops={ops:?} ok={ok} {price:?}");
+    price
 }
 fn time(vm: &mut LiteSVM, t: u64) {
     let mut c = vm.get_sysvar::<Clock>();

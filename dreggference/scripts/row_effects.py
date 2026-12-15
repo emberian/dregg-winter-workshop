@@ -105,20 +105,25 @@ def exercise(rpc,code,n,stride,conflict=False):
     print(n, stride, count, sum(map(len,chunks)),sum(gas),gas,flush=True)
 
 
+def loopback_rpc(port):
+    def rpc(method,*params):
+        data = json.dumps(dict(jsonrpc='2.0',id=1,method=method,params=params)).encode()
+        req = urllib.request.Request(f'http://127.0.0.1:{port}',data,{'Content-Type':'application/json'})
+        with urllib.request.urlopen(req,timeout=10) as response:
+            obj = json.load(response)
+        if 'error' in obj:
+            raise RuntimeError(obj['error'])
+        return obj['result']
+    return rpc
+
+
 @contextmanager
 def local_osaka():
     with socket.socket() as s:
         s.bind(('127.0.0.1',0))
         port = s.getsockname()[1]
     with subprocess.Popen(['anvil','--host','127.0.0.1','--port',str(port),'--hardfork','osaka','--silent']) as proc:
-        def rpc(method,*params):
-            data = json.dumps(dict(jsonrpc='2.0',id=1,method=method,params=params)).encode()
-            req = urllib.request.Request(f'http://127.0.0.1:{port}',data,{'Content-Type':'application/json'})
-            with urllib.request.urlopen(req,timeout=10) as response:
-                obj = json.load(response)
-            if 'error' in obj:
-                raise RuntimeError(obj['error'])
-            return obj['result']
+        rpc = loopback_rpc(port)
         try:
             for _ in range(100):
                 if proc.poll() is not None:

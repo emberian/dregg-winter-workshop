@@ -125,3 +125,29 @@ fn authenticated_receipts_bind_the_quoted_intent() {
         Err("order mismatch")
     );
 }
+
+#[test]
+fn committed_nonzero_leaf_requires_exactly_the_left_frontier() {
+    let input = include_bytes!("fixtures/solana-fill-evidence/five-fill.bin");
+    let pin =
+        Checkpoint::decode(include_bytes!("fixtures/solana-fill-evidence/five-pin.bin")).unwrap();
+    let fill = verify(&pin, input).unwrap();
+    assert_eq!((fill.index, fill.count, fill.frontier.len()), (5, 6, 64));
+    assert_eq!(fill.legacy, *EXPORT);
+    let record = fill.record().unwrap();
+    assert_eq!(&record[104..], &fill.frontier);
+    assert_eq!(&record[56..60], &5u32.to_be_bytes());
+    for i in 0..64 {
+        let mut altered = *input;
+        altered[input.len() - 64 + i] ^= 1;
+        assert_eq!(verify(&pin, &altered), Err("note not committed"));
+    }
+    let mut reordered = *input;
+    reordered[input.len() - 64..].rotate_left(32);
+    assert!(verify(&pin, &reordered).is_err());
+    assert!(verify(&pin, &input[..input.len() - 1]).is_err());
+    assert_eq!(
+        dreggference_wire::solana_fill::origin::frontier_bytes(u32::MAX),
+        1536
+    );
+}

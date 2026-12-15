@@ -61,7 +61,13 @@ if __name__ == "__main__":
     ap.add_argument(
         "--wasm", type=Path, help="Direct-only wallet WASM for a fresh Osaka exercise"
     )
+    ap.add_argument(
+        "--solana-exit", action="store_true",
+        help="Withdraw the ETH note recovered from the local signed Solana reservation",
+    )
     args = ap.parse_args()
+    if args.solana_exit and (args.wasm is None or args.link):
+        ap.error("--solana-exit requires --wasm and a fresh deployment")
     profile = PROFILES[args.rate]
     if args.link:
         print("0x" + emit(args.link, profile, args.folded)[0].hex())
@@ -85,8 +91,9 @@ if __name__ == "__main__":
                 if args.export_public:
                     args.export_public.mkdir(mode=0o700)
                     env["P3_NATIVE_PUBLIC"] = str(args.export_public.resolve())
+                mode = "--solana-exit" if args.solana_exit else "--settle"
                 subprocess.run(
-                    ["node", "scripts/evm-check.mjs", "--settle", "--native"],
+                    ["node", "scripts/evm-check.mjs", mode, "--native"],
                     cwd=HERE.parent / "web",
                     env=env,
                     check=True,

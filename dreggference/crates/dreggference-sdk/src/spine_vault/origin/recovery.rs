@@ -29,6 +29,7 @@ pub struct OriginWatch {
 pub struct Snapshot<'a> {
     pub(super) watch: &'a OriginWatch,
     account: Reservation,
+    frontier: Vec<u8>,
 }
 
 pub struct Observation<'a> {
@@ -83,9 +84,14 @@ impl OriginWatch {
             let r = self
                 .policy
                 .read(self.program, self.intent, address, owner, bytes)?;
-            let mut canonical = [0; Reservation::FIRST_LEN];
-            r.pack(&mut canonical[..r.space()])?;
-            (&canonical[..r.space()] == bytes && r.maker == self.maker.to_bytes()).then_some(r)
+            let mut canonical = vec![0; r.space()];
+            let suffix = if r.destination_index == 0 {
+                &[][..]
+            } else {
+                bytes.get(Reservation::FIRST_LEN + 4..)?
+            };
+            r.pack_with_frontier(&mut canonical, suffix)?;
+            (canonical == bytes && r.maker == self.maker.to_bytes()).then_some(r)
         };
         let live = read(current)?;
         if let Some(old) = prior {
@@ -94,19 +100,23 @@ impl OriginWatch {
             match (prev.status, live.status) {
                 (Open, _)
                 | (RefundRequested { .. }, SettledOpenSolana { .. } | RefundedToMaker) => {}
-                (a, b) if a == b => {}
+                (a, b) if a == b && current == old => {}
                 _ => return None,
             }
         }
         Some(Snapshot {
             watch: self,
             account: live,
+            frontier: current
+                .get(Reservation::FIRST_LEN + 4..)
+                .unwrap_or_default()
+                .to_vec(),
         })
     }
 }
 
 impl Snapshot<'_> {
-    /// Reopen an authenticated strict first insertion from the terminal
+    /// Reopen an authenticated strict insertion from the terminal
     /// account alone. Check this root and the note's unspentness at the
     /// destination before spending. No spending secret travels here.
     pub fn destination_opening(&self) -> Option<DestinationOpening> {
@@ -117,12 +127,32 @@ impl Snapshot<'_> {
             return None;
         }
         let note = r.terms.evm_proceeds(r.delivered);
-        let (root, mut paths) =
-            dreggference_wire::pool5_joinsplit_evm::evm_paths_at(&[note.commitment()], &[0])?;
+        use dreggference_wire::{
+            interchain::{evm_quad_zero_hashes, EVM_QUAD_DEPTH},
+            pool5_joinsplit_evm::evm_path_root,
+            pool_spend::QuadStep,
+        };
+        let index = r.destination_index;
+        let zeros = evm_quad_zero_hashes();
+        let mut left = self.frontier.chunks_exact(32);
+        let mut path = Vec::with_capacity(EVM_QUAD_DEPTH);
+        for (level, zero) in zeros.iter().take(EVM_QUAD_DEPTH).enumerate() {
+            let position = ((index >> (2 * level)) & 3) as u8;
+            let mut siblings = [*zero; 3];
+            for h in &mut siblings[..position as usize] {
+                *h = left.next()?.try_into().ok()?;
+            }
+            path.push(QuadStep { position, siblings });
+        }
+        if !left.remainder().is_empty() || left.next().is_some() {
+            return None;
+        }
+        let root = evm_path_root(&note.commitment(), &path);
         Some(DestinationOpening {
             note,
+            index,
             root,
-            path: paths.pop()?,
+            path,
         })
     }
 
@@ -244,8 +274,9 @@ impl Snapshot<'_> {
     }
 }
 
-/// Index zero, bottom-up sibling path to the target publication.
+/// Authenticated position and bottom-up sibling path to the target publication.
 pub struct DestinationOpening {
+    pub index: u32,
     pub note: super::EvmDreggFiNote,
     pub root: [u8; 32],
     pub path: Vec<dreggference_wire::pool_spend::QuadStep>,

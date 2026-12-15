@@ -4,9 +4,10 @@ The expected checkpoint is emitted separately for offline test administration.
 A real verifier must obtain it independently. No chain consensus is modeled.
 """
 import argparse
+from contextlib import nullcontext
 from pathlib import Path
 
-from row_effects import VAULT, local_osaka, sig, transaction_sender, word
+from row_effects import VAULT, local_osaka, loopback_rpc, sig, transaction_sender, word
 
 ORDER = VAULT.parents[2] / "crates/dreggference-sdk/tests/fixtures/solana-fill.bin"
 
@@ -57,24 +58,54 @@ def target_call(terms, payout):
     return bytes.fromhex("c79b6b83") + enc + word(99) + payout
 
 
-def generate(out):
+def prefill(rpc, send, vault, position):
+    # These are ordinary, unrelated deposits. Capture the pre-fill frontier
+    # before the insertion can overwrite any row during a base-four carry.
+    deposit = sig("depositEth(bytes32,bytes32,bytes24)")
+    for i in range(position):
+        send(deposit + word(i + 1) + word(0) + word((i + 1) << 64), vault, value=i + 1)
+    if position:
+        send(sig("commitRoot()"), vault)
+    frontier = bytearray()
+    for level in range(16):
+        for child in range((position >> (level * 2)) & 3):
+            slot = 30 + 3 * level + child  # DreggFiVaultHelpers.vSlotFrontierBase
+            frontier.extend(raw(rpc("eth_getStorageAt", vault, hex(slot), "latest")))
+    return bytes(frontier)
+
+
+def generate(out, position=0, anvil_port=None):
+    if not __debug__:
+        raise RuntimeError("Evidence generation requires assertions enabled")
+    if not 0 <= position <= 4096:
+        raise ValueError("Rehearsal limits the number of local deposits to 4096")
     legacy = ORDER.read_bytes()
     assert len(legacy) == 852
     terms = legacy[220:596]
     expiry = int.from_bytes(terms[288:296], "big")
     timestamp = int.from_bytes(legacy[-32:], "big")
-    with local_osaka() as rpc:
+    # --anvil-port is the private Anvil created by web/scripts/evm-check.mjs.
+    # That path has already deployed and initialized the actual row verifier.
+    chain = local_osaka() if anvil_port is None else nullcontext(loopback_rpc(anvil_port))
+    with chain as rpc:
+        assert int(rpc("eth_chainId"), 16) == 31337
+        assert "anvil" in rpc("web3_clientVersion").lower()
         def digest(data):
             return raw(rpc("web3_sha3", "0x" + data.hex()))
 
-        rpc("anvil_setTime", (timestamp - 100) * 1000)
         send = transaction_sender(rpc)
-        vault = send(VAULT.read_bytes())["contractAddress"]
-        assert raw(vault) == legacy[104:124] and int(rpc("eth_chainId"), 16) == 31337
+        vault = "0x" + legacy[104:124].hex()
+        rpc("anvil_setTime", (timestamp - position - 100) * 1000)
+        if anvil_port is None:
+            deployed = send(VAULT.read_bytes())["contractAddress"]
+            assert deployed.lower() == vault
+            send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)")
+                 + b"".join(map(word, [123, 456, 789, 1, 2, 3600])), vault)
         code = VAULT.with_name("DreggFiVault.bin").read_bytes()
         assert raw(rpc("eth_getCode", vault, "latest")) == code
-        send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)")
-             + b"".join(map(word, [123, 456, 789, 1, 2, 3600])), vault)
+        assert int(rpc("eth_call", dict(to=vault, data="0x0be4f422"), "latest"), 16) == 0
+        siblings = prefill(rpc, send, vault, position)
+        out.mkdir(exist_ok=True, parents=True)
         clean = rpc("evm_snapshot")
 
         def checkpoint():
@@ -90,6 +121,28 @@ def generate(out):
             storage = proof["storageProof"][0]
             return [list(map(raw, proof["accountProof"])), list(map(raw, storage["proof"]))], int(storage["value"], 16)
 
+        rpc("evm_setAutomine", False)
+        # Two authenticated refusals. A positive state at expiry+1 and
+        # an empty state at expiry are both insufficient for a refund.
+        def empty_case(name, when, expected):
+            rpc("evm_setNextBlockTimestamp", when)
+            rpc("evm_mine")
+            b, h, pin = checkpoint()
+            assert int(b["timestamp"], 16) == when
+            state, scope = witness(b, word(2))
+            assert word(scope) == terms[32:64]
+            key = legacy[660:692]
+            path, value = witness(b, digest(key + word(103)))
+            assert value == expected
+            bundle = rlp([b"DRGNAE01", legacy[:596], h, *state, path[1]])
+            (out / (name + "-pin.bin")).write_bytes(pin)
+            (out / (name + ".bin")).write_bytes(bundle)
+            print(name, b["hash"], "bytes", len(bundle))
+
+        empty_case("at-expiry", expiry, 0)
+        empty_case("empty", expiry + 1, 0)
+        if not rpc("evm_revert", clean):
+            raise RuntimeError("could not restore pre-fill destination")
         rpc("evm_setAutomine", False)
         rpc("evm_setNextBlockTimestamp", timestamp)
         sender = rpc("eth_accounts")[0]
@@ -113,37 +166,23 @@ def generate(out):
         assert digest(root) == raw(b["receiptsRoot"])
         state, scope = witness(b, word(2))
         assert word(scope) == terms[32:64]
-        bundle = rlp([b"DRGFEV01", legacy[:596], h, *state, root, *leaves])
-        out.mkdir(exist_ok=True, parents=True)
+        assert int(rs[0]["logs"][0]["topics"][1], 16) == position
+        assert int(rs[1]["logs"][0]["topics"][1], 16) == position + 1
+        tag = b"DRGFEV02" if position else b"DRGFEV01"
+        bundle = rlp([tag, legacy[:596], h, *state, root, *leaves, *([siblings] if position else [])])
+        (out / "order.bin").write_bytes(legacy)
         (out / "pin.bin").write_bytes(pin)
         (out / "fill.bin").write_bytes(bundle)
         print("fill", b["hash"], "gas", [int(r["gasUsed"], 16) for r in rs], "bytes", len(bundle))
 
-        # Two authenticated refusals. A positive state at expiry+1 and
-        # an empty state at expiry are both insufficient for a refund.
-        def empty_case(name, when, expected):
-            rpc("evm_setNextBlockTimestamp", when)
-            rpc("evm_mine")
-            b, h, pin = checkpoint()
-            assert int(b["timestamp"], 16) == when
-            state, scope = witness(b, word(2))
-            assert word(scope) == terms[32:64]
-            key = raw(event["topics"][2])
-            path, value = witness(b, digest(key + word(103)))
-            assert value == expected
-            bundle = rlp([b"DRGNAE01", legacy[:596], h, *state, path[1]])
-            (out / (name + "-pin.bin")).write_bytes(pin)
-            (out / (name + ".bin")).write_bytes(bundle)
-            print(name, b["hash"], "bytes", len(bundle))
-
         empty_case("already-filled", expiry + 1, 1)
-        if not rpc("evm_revert", clean):
-            raise RuntimeError("could not restore empty destination")
-        empty_case("at-expiry", expiry, 0)
-        empty_case("empty", expiry + 1, 0)
+        rpc("evm_setAutomine", True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("out", type=Path)
-    generate(parser.parse_args().out)
+    parser.add_argument("--position", type=int, default=0)
+    parser.add_argument("--anvil-port", type=int, help="Use the initialized local evm-check harness")
+    args = parser.parse_args()
+    generate(args.out, args.position, args.anvil_port)
