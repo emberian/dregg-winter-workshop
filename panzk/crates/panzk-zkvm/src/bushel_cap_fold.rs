@@ -24,7 +24,9 @@
 //!
 //! **Caveats.** The leaf's operations mask, budget interval and expiry era become the call's
 //! [`AuthGrant`]: a capability's budget is the sub-interval `[offset, offset + budget)` of its
-//! parent's, which is the grant's slice. A folded grant has no third-party caveat.
+//! parent's, which is the grant's slice. The hidden hops encode no third-party caveats.
+//! The host can independently require oracle evidence for a delegated action with
+//! [`BushelHost::require_delegated_oracle`](crate::bushel_host::BushelHost::require_delegated_oracle).
 
 use std::collections::BTreeMap;
 
@@ -424,6 +426,17 @@ mod tests {
 
     #[test]
     fn uniform_blind_vc_authorizes_bushel_host_call_under_280kb() {
+        uniform_tab(dsig_binfield::BinZkProfile::Standard128, false);
+    }
+
+    #[test]
+    fn everyday80_folded_delegation_and_private_api_evidence_settle_one_tab_action() {
+        uniform_tab(dsig_binfield::BinZkProfile::Everyday80, true);
+    }
+
+    fn uniform_tab(profile: dsig_binfield::BinZkProfile, require_quote: bool) {
+        use crate::bushel_host::{DischargeToken, SignedDischarge, ThirdPartyCaveat};
+        use crate::zktls_oracle::{pqtlsn_discharge_message, tests::pqtlsn::discharge_pqtlsn_at_profile};
         use crate::uniform_blind_vc::{
             IssuerRootAttestation, QuadMerkleTree, UNIFORM_CRED_DEPTH, UniformBlindVcCircuit,
             UniformBlindVcPresentation, UniformBlindVcWitness, UniformBusLink, UniformCapRecord,
@@ -451,14 +464,14 @@ mod tests {
             registry.admit(&parent, &child, &s.verifier_key(), &sig).unwrap();
         }
 
-        let profile = dsig_binfield::BinZkProfile::Standard128;
         let mut auth = ZkUniformBlindVcAuthenticator::new(issuer.verifier_key(), registry.root(), profile).unwrap();
         auth.pin_issuer_snapshot(cred_tree.root(), 7);
         for (p, s) in &signers {
             auth.enroll(*p, s.verifier_key()).unwrap();
         }
         auth.pin_root(PAYER, &root, GrantScope::Object(TAB_BUSHEL, 1)).unwrap();
-        let mut host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 });
+        let mut host = BushelHost::new(auth, AnyFloor, class(), AnchorView { root_era: 0, now_era: 0 })
+            .with_zk_profile(profile);
 
         let make_own = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>,
                         signers: &mut BTreeMap<PrincipalId, TabSigner>,
@@ -499,7 +512,6 @@ mod tests {
             op: HostOp::Tab(TabOp::Settle { tick: 350 }),
             tag: Vec::new(),
         };
-        let msg = host.signing_message(&draft.message());
         let wit = UniformBlindVcWitness {
             schema_id: 42,
             issuer_epoch: 7,
@@ -518,13 +530,70 @@ mod tests {
             bus_link: Some(UniformBusLink { bus_schema: 0xB005, bus_salt: [0xAB; 32] }),
         };
         let circuit = UniformBlindVcCircuit::load().unwrap();
-        let pres = circuit
-            .present(&wit, &registry, att, signers.get_mut(&PAYEE).unwrap(), &msg, profile, [0x42; 32])
-            .unwrap();
-        assert!(pres.zk_proof_bytes() < 280 * 1024);
-        let mut call = draft.with_authority(CallAuthority::Folded(pres));
-        call.tag = ZkCapFoldAuthenticator::tag(signers.get_mut(&PAYEE).unwrap(), &msg).unwrap();
-        assert!(host.submit(&call).unwrap().accepted().is_some());
+        let mut prove = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>, draft: SignedCall<()>, seed| {
+            let msg = host.signing_message(&draft.message());
+            let holder = signers.get_mut(&PAYEE).unwrap();
+            let pres = circuit.present(&wit, &registry, att.clone(), holder, &msg, profile, [seed; 32]).unwrap();
+            assert!(pres.zk_proof_bytes() < 280 * 1024);
+            let mut call = draft.with_authority(CallAuthority::Folded(pres));
+            call.tag = ZkCapFoldAuthenticator::tag(holder, &msg).unwrap();
+            call
+        };
+        let mut call = prove(&host, draft.clone(), 0x42);
+        if require_quote {
+            let condition = ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 };
+            let target = (TAB_BUSHEL, 1);
+            let (terms, transcript) = discharge_pqtlsn_at_profile(
+                ADMIN, condition.caveat_id, panzk_zktls::GROUP_MLKEM1024, false, profile,
+            );
+            let digest = terms.digest();
+            assert!(terms.request_template.is_some());
+            assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &digest), Err(AuthFailure::BadOracleCaveat));
+            let mut notary = TabSigner::mldsa44([ADMIN as u8 + 10; 32]);
+            let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&digest)).unwrap();
+            host.register_pqtlsn_oracle_caveat(terms, &tag).unwrap();
+            assert_eq!(host.require_delegated_oracle(PAYER, target, condition, &[0; 50]), Err(AuthFailure::BadOracleCaveat));
+            host.require_delegated_oracle(PAYER, target, condition, &digest).unwrap();
+            let refused = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
+            assert_eq!(host.submit(&call).unwrap().refusal(), refused);
+            let mut authorize = |host: &BushelHost<ZkUniformBlindVcAuthenticator, AnyFloor>, mut d: SignedCall<()>, bind, seed| {
+                let token = DischargeToken {
+                    verifier: ADMIN, caveat_id: condition.caveat_id, subject: PAYEE,
+                    target_scope: GrantScope::Object(TAB_BUSHEL, 1), discharge_nonce: 73,
+                    call_bind: bind, expiry_era: 9,
+                };
+                let m = pqtlsn_discharge_message(&token, &transcript.wire_commitment());
+                let tag = ZkCapFoldAuthenticator::tag(&mut notary, &host.signing_message(&m)).unwrap();
+                d.evidence.discharges.push(SignedDischarge { token, tag, zktls: Some(Box::new(transcript.clone().into())) });
+                prove(host, d, seed)
+            };
+            // All controls have fresh, valid holder proofs for their own messages.
+            let bind = Some(draft.action_digest());
+            let unbound = authorize(&host, draft.clone(), None, 0x43);
+            assert_eq!(host.submit(&unbound).unwrap().refusal(), refused);
+            let mut other = draft.clone();
+            other.op = HostOp::Tab(TabOp::Settle { tick: 351 });
+            let changed = authorize(&host, other, bind, 0x44);
+            assert_eq!(host.submit(&changed).unwrap().refusal(), refused);
+            assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 0);
+            assert!(!host.discharge_consumed(ADMIN, 73));
+            call = authorize(&host, draft.clone(), bind, 0x45);
+            if let CallAuthority::Folded(p) = &call.authority {
+                eprintln!("Everyday80 proof payloads in bytes, delegation + credential {}, request {}, response {}",
+                    p.zk_proof_bytes(), transcript.receipt.request_receipt.byte_len(),
+                    transcript.receipt.response_receipt.byte_len());
+            }
+            assert!(host.submit(&call).unwrap().accepted().is_some());
+            assert!(host.discharge_consumed(ADMIN, 73));
+            let mut next = draft;
+            next.seq = 2;
+            next.op = HostOp::Tab(TabOp::Settle { tick: 351 });
+            let new_bind = Some(next.action_digest());
+            let replay = authorize(&host, next, new_bind, 0x46);
+            assert_eq!(host.submit(&replay).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeReplayed)));
+        } else {
+            assert!(host.submit(&call).unwrap().accepted().is_some());
+        }
         assert_eq!(host.tab(TAB_BUSHEL, 1).unwrap().settled, 350);
         assert!(host.verify_log());
     }

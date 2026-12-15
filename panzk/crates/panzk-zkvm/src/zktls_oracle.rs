@@ -1361,6 +1361,16 @@ pub(crate) mod tests {
             named_group: u16,
             use_mixed_jorts_quorum: bool,
         ) -> (PqTlsnOracleCaveat, PqTlsnOracleTranscript) {
+            discharge_pqtlsn_at_profile(notary, caveat_id, named_group, use_mixed_jorts_quorum, BinZkProfile::Standard128)
+        }
+
+        pub(crate) fn discharge_pqtlsn_at_profile(
+            notary: PrincipalId,
+            caveat_id: u64,
+            named_group: u16,
+            use_mixed_jorts_quorum: bool,
+            profile: BinZkProfile,
+        ) -> (PqTlsnOracleCaveat, PqTlsnOracleTranscript) {
             let (obs, shts, sats, release_binding, release_token, req_pt, req_hidden, resp_pt, resp_hh, resp_hj) =
                 build_observation(named_group, BEARER);
             let certs = panzk_zktls::key_schedule::test_server::pin_policy();
@@ -1501,7 +1511,7 @@ pub(crate) mod tests {
                     hidden_json_strings: &resp_hj,
                 },
                 Some(&[JsonPathSegment::Key(b"quote"), JsonPathSegment::Key(b"price_e6")][..]),
-                BinZkProfile::Standard128,
+                profile,
                 &mut XofRng::from_seed([0x79; 32]),
             )
             .unwrap();
@@ -1526,7 +1536,7 @@ pub(crate) mod tests {
                 ],
                 expected_value: b"187420000".to_vec(),
                 require_peek_resistant: true,
-                profile: BinZkProfile::Standard128,
+                profile,
             };
             (caveat, PqTlsnOracleTranscript { wire: obs.wire, receipt })
         }
