@@ -1,6 +1,6 @@
 # DreggFi Devnet web wallet
 
-A self-contained Vite + strict TypeScript frontend for hardware-passkey custody, DRGPOOL5 note discovery, CoReceipt atomic swaps, gasless 2×2 JoinSplit sends with linked association proofs, and PayWord inference ticks.
+A self-contained Vite + strict TypeScript frontend for hardware-passkey custody, DRGPOOL5 note discovery, CoReceipt atomic swaps, gasless 2×2 JoinSplit sends with linked association proofs, and native inference monitoring.
 
 ## Run
 
@@ -45,7 +45,7 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 
 - Real unlock uses WebAuthn `navigator.credentials.create` and `navigator.credentials.get` with `prf.eval.first`.
 - Only the public credential ID is stored in `localStorage`. PRF output, spend keys, and viewing keys are not persisted.
-- The PRF buffer is zeroed after opening the WASM vault. Locking clears both vault and PayWord session state.
+- The PRF buffer is zeroed after opening the WASM vault. Locking clears the browser vault.
 - The explicitly labeled **Devnet Demo Passkey Fallback** is available only when `navigator.webdriver` is true. It is a random test identity, not hardware custody.
 - Recipient descriptors are validated in WASM before notes are sealed to them.
 - The relay receives public statements, proofs, and encrypted memos—not bus salts or dummy-input indicators.
@@ -101,7 +101,7 @@ local proof. It does not submit a transaction.
 
 ## Verification claims
 
-The UI never creates transaction signatures or verification verdicts. Explorer links are constructed only from syntactically valid signatures returned by the daemon. A PoI badge requires `poi_verified: true`; an inference success badge requires an explicit verified receipt.
+The UI never creates transaction signatures or verification verdicts. Explorer links are constructed only from syntactically valid signatures returned by the daemon. A PoI badge requires `poi_verified: true`. The inference panel shows the native client’s report.
 
 Proof duration is measured with `performance.now()` and displayed as observed. The `<75 ms` association-proof figure is a target, not a hard-coded measurement. Browser runtime and hardware determine whether it is met.
 
@@ -197,3 +197,11 @@ self-checks JSPER42 (or JSPQR56 with `--standard128`). Set
 `ROW_BROWSER_ENVELOPE` to a new file for the public statement and proof.
 See [joined row replay](../../docs/notes/joined-row.md) for the independent
 native verifier and staged Osaka verification.
+
+## Public demo network
+
+The [gateway](ops/gateway.py) serves the web build, map and game on the workhorse behind Caddy. Wallet requests go to the hbox devnet daemon. The separate read-only model route goes to persvati over the private network. The public gateway rejects the old PayWord POSTs even if the upstream daemon predates their removal.
+
+On persvati install [model_status.py](ops/model_status.py) under `~/.local/lib/dreggfi-demo/` and [the user unit](ops/dreggfi-model.service) under `~/.config/systemd/user/`. Configure `~/.config/dreggfi-demo/model.env` with the private bind IP in `DEMO_BIND`, the gateway IP in `DEMO_GATEWAY`, the absolute pinned GGUF path in `DREGG_BONSAI_2B_GGUF` and a dedicated absolute demo heartbeat path in `DEMO_PUBLIC_STATUS`. Enable with `systemctl --user enable --now dreggfi-model`. Only a native client running a deliberately public demo should set `DREGG_INFERENCE_STATUS` to that same path. Never share a wallet journal or use a personal session. A stopped client should report offline or disappear from the display after 60 seconds.
+
+Check `/v1/status` for the Solana pool and current slot and `/v1/inference/status` for the independent model check. A file match makes no claim about an active worker, a funded lease or successful verification. The browser uses the native heartbeat for display only. The gateway carries no inference payloads.

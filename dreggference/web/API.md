@@ -273,29 +273,13 @@ Response:
 
 `output_tree` is `pool5_l1` for `direct_l1`.
 
-## `POST /v1/payword/open` & `POST /v1/payword/inference`
+## `GET /v1/inference/status`
 
-Channels must first be anchored to a real deposited pool leaf via `POST /v1/payword/open` (`tab_id`, `allowance_id`, `pay_root`, `chain_id`, `ownerRoot5`, `funding_leaf_index`, `funding_note_cm`, `max_ticks`, `unit_price`), then ticked via `POST /v1/payword/inference`:
+This read-only view exposes the native client's latest Ternary Bonsai 2B report. Set `DREGG_INFERENCE_STATUS` to the absolute path of the local client’s atomic status file only if the daemon’s readers may see session progress. Leave it unset on shared gateways. The daemon never needs wallet keys, tick preimages, prompts or proof bytes for this view.
 
-```json
-{
-  "tick_frame": "base64 108-byte DTIK0001 frame",
-  "tick": 1,
-  "tab_id": "64 hex digits",
-  "allowance_id": "64 hex digits",
-  "pay_root": "64 hex digits",
-  "chain_id": "64 hex digits",
-  "max_ticks": 1024,
-  "unit_price": "1",
-  "ownerRoot5": "64 hex digits",
-  "receive_precommit": "64 hex digits",
-  "model": "Devnet-Toy-Ternary-64x64",
-  "prompt": "text",
-  "prove": "stapled"
-}
-```
+The response contains `model`, `model_commitment`, `ready`, `phase`, `verified_ticks`, `max_ticks` and `updated_unix_s`. Missing, oversized, stale (>60 s), future-dated or mismatched reports return `{"ready":false,"phase":"unavailable"}`. The public demo gateway adds checked_unix_s and includes gguf_sha256 only when the model file matches. A model check can succeed without any session report. The browser refreshes every 15 seconds while visible. A report alone cannot authorize payment or establish on-chain settlement.
 
-The daemon verifies strict monotonic tick progression against the persisted funded channel and performs the requested toy-ternary inference with verifiable sumcheck round polynomials. Return `token_output`, optional `tx_signature`, and an explicit `receipt_verified` boolean plus the `receipt` object. The UI displays a verified badge only for `receipt_verified: true` (or `receipt.verified: true`).
+The old registration and tick submission endpoints have been removed. Existing records are preserved for historical accounting only. A deposit reference alone cannot establish a funded lease.
 
 ## `POST /v1/admin/sanction`
 

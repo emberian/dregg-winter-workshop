@@ -8,6 +8,8 @@ On persvati, the cold paid replay path verified token 11751 (“ Paris”) for t
 
 The second step produced token 13 (“.”) in 608,015 ms with 21,910,266 response bytes. The test deliberately interrupted payment after local verification. The response size is the full replay transport, including projection outputs. It is not a standalone proof size.
 
+After retrying payment and restarting the worker, the client verified token 198 (newline) in 979,467 ms with 21,910,326 response bytes. The worker collected 6 quote and the buyer recovered 134 of the original 140. Without work the buyer recovered all 140. This used local pipes and the in-memory Pool5 host with test identities. Live settlement and confidential execution are separate milestones.
+
 A separate persvati process loaded the same file with vocabulary loading disabled and ran `precommit_stapled_model_weights(&model.worker_weights(false, true))` with the compact ternary cache. It retained all 97 projections and reproduced `24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e`. With DSIG_THREADS and RAYON_NUM_THREADS set to 8, precommit took 298.89 seconds. Linux reported 2,300,976 KiB resident and a 2,330,416 KiB high water mark while the model and cache were live. The older paid worker was observed around 37.6 GiB during proving. These measurements cover different phases. The compact prover's peak during a live opening remains to be measured.
 
 The [window regression](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/replay/window.rs) uses the same pinned file and the local paid replay projection arithmetic. Run with the model path exported as in the funded demo.
@@ -18,7 +20,7 @@ DSIG_THREADS=4 cargo test -p dreggference-node --lib portable_window_matches_pai
 
 Use the fixed reference continuation [11751, 13, 198, 760]. The batch takes five prompt tokens and the first three continuation tokens. Rows 4 through 7 predict the four draws. The last draw is still pending. Compare each of the four complete 248,320-entry logit vectors with sequential replay. Check the trunk state at position eight, consume the pending token, and compare the fifth logit vector, activation digest, logit digest and resulting state. The test exercises the portable math mode explicitly. The public speculative helper selects platform math.
 
-The fixed continuation is a test input. The two paid-path outputs above were measured separately. This parity test neither samples nor generates proofs. Batch and sequential transcript bytes need not agree.
+The fixed continuation is a test input. The three paid-path outputs above were measured separately. This parity test neither samples nor generates proofs. Batch and sequential transcript bytes need not agree.
 
 ## What should cross a lease boundary
 

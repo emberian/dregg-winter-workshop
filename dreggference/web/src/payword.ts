@@ -1,85 +1,48 @@
-import type { DreggFiApi } from "./api";
-import { objectValue } from "./api";
-import { bytesToBase64, bytesToHex, randomBytes } from "./encoding";
-import type { DiscoveredNote, VaultWasm } from "./vault";
+import type { DreggFiApi, JsonObject } from "./api";
 
-export const TOY_MODEL = "Devnet-Toy-Ternary-64x64";
-
-type Terms = {
-  scope: Uint8Array;
-  ownerRoot: Uint8Array;
-  note: Pick<DiscoveredNote, "leafIndex" | "commitment" | "amount">;
-  maxTicks: number;
-  unitPrice: bigint;
-};
-
-function terms({ scope, ownerRoot, note, maxTicks, unitPrice }: Terms) {
-  if (!Number.isInteger(maxTicks) || maxTicks < 1 || maxTicks > 65535) {
-    throw new Error("Maximum ticks must be between 1 and 65,535.");
+const root = "24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e";
+const phases = new Set(["loading", "approval", "funding", "ready", "proving", "exhausted", "expired", "error", "offline"]);
+export function describe(s: JsonObject, now = Math.floor(Date.now() / 1000)): [string, string] {
+  const { phase, ready, verified_ticks: ticks, max_ticks: cap, updated_unix_s: updated } = s;
+  if (s.model !== "Ternary-Bonsai-2-2B" || s.model_commitment !== root ||
+      typeof updated !== "number" || !Number.isSafeInteger(updated) || now - updated > 60 || updated > now ||
+      typeof phase !== "string" || !phases.has(phase) || ready !== (phase === "ready") ||
+      typeof ticks !== "number" || !Number.isSafeInteger(ticks) || ticks < 0 ||
+      typeof cap !== "number" || !Number.isSafeInteger(cap) || cap < ticks || cap > 16) {
+    return ["No current client report", "Check the native client and daemon connection."];
   }
-  if (unitPrice < 1n || unitPrice * BigInt(maxTicks) > note.amount) {
-    throw new Error("Choose a note covering the full tick budget or lower the maximum.");
+  return [phase.charAt(0).toUpperCase() + phase.slice(1),
+    cap ? `${ticks} of ${cap} ticks verified by client` : "No active lease"];
+}
+
+export function modelStatus(s: JsonObject, now = Math.floor(Date.now() / 1000)): string {
+  const t = s.checked_unix_s;
+  if (typeof t !== "number" || !Number.isSafeInteger(t) || t > now || now - t > 60) return "Unavailable";
+  return s.gguf_sha256 === "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa" ? "File matched" : "Unconfirmed";
+}
+
+export function watchInference(api: DreggFiApi, state: HTMLElement, ticks: HTMLElement, refresh: HTMLButtonElement, model?: HTMLElement, phase?: HTMLElement) {
+  let timer: number | undefined;
+  let generation = 0;
+  async function update() {
+    const id = ++generation;
+    refresh.disabled = true;
+    const report = await api.inferenceStatus().catch(() => ({}));
+    if (id !== generation) return;
+    [state.textContent, ticks.textContent] = describe(report);
+    if (model) model.textContent = modelStatus(report);
+    if (phase) phase.textContent = state.textContent === "No current client report" ? "No report" : state.textContent;
+    refresh.disabled = false;
   }
-  // VaultWasm.openPaywordTab supplies poolScope for BOTH these tab_init fields.
-  return {
-    chain_id: bytesToHex(scope), allowance_id: bytesToHex(scope), ownerRoot5: bytesToHex(ownerRoot),
-    max_ticks: maxTicks, unit_price: String(unitPrice),
-    funding_leaf_index: String(note.leafIndex), funding_note_cm: bytesToHex(note.commitment),
+  refresh.onclick = () => void update();
+  return (visible: boolean) => {
+    window.clearInterval(timer);
+    generation++;
+    if (visible) {
+      state.textContent = "Checking client…";
+      ticks.textContent = "";
+      void update();
+      timer = window.setInterval(update, 15000);
+    }
   };
-}
-
-export async function registerPayword(
-  vault: VaultWasm, api: DreggFiApi, config: Terms, checkActive: () => void,
-) {
-  const anchor = terms(config);
-  const tabId = randomBytes(32);
-  const root = await vault.openPaywordTab(tabId, config.scope, config.maxTicks, config.unitPrice);
-  checkActive();
-  const body = { ...anchor, tab_id: bytesToHex(tabId), pay_root: bytesToHex(root) };
-  const opened = await api.openPayword(body);
-  checkActive();
-  if (opened.opened !== true || opened.model !== TOY_MODEL || opened.tab_id !== body.tab_id ||
-      opened.allowance_id !== body.allowance_id || opened.funding_leaf_index !== body.funding_leaf_index) {
-    throw new Error("The daemon did not confirm the selected PayWord anchor. No tick sent.");
-  }
-  return { tabId, body, next: 1, stopped: false };
-}
-
-export type PaywordChannel = Awaited<ReturnType<typeof registerPayword>>;
-
-export async function inferPayword(
-  vault: VaultWasm, api: DreggFiApi, channel: PaywordChannel, config: Terms,
-  prompt: string, checkActive: () => void,
-) {
-  const { body, next } = channel;
-  const expected = terms(config);
-  for (const key of Object.keys(expected) as (keyof typeof expected)[]) {
-    if (body[key] !== expected[key]) throw new Error("Forget this stream before changing its anchor or terms.");
-  }
-  if (channel.stopped || next > body.max_ticks) throw new Error("This stream is stopped or exhausted.");
-  checkActive();
-  // WASM advances before the HTTP request. A timeout leaves consumption
-  // uncertain. Never retry or advance again without a matching response.
-  channel.stopped = true;
-  const frame = await vault.emitPaywordTick(channel.tabId, next);
-  checkActive();
-  if (frame.tick !== next || bytesToHex(frame.tabId) !== body.tab_id ||
-      bytesToHex(frame.allowanceId) !== body.allowance_id) throw new Error("Unexpected PayWord frame.");
-  const response = await api.paywordInference({
-    ...body, tick_frame: bytesToBase64(frame.wire), tick: next,
-    model: TOY_MODEL, prompt, prove: "stapled",
-  });
-  checkActive();
-  const receipt = response.receipt;
-  const accrued = String(BigInt(next) * config.unitPrice);
-  if (response.accrued_payout !== accrued || objectValue(receipt, "accrued_payout") !== accrued ||
-      response.tick !== next || objectValue(receipt, "tick") !== next ||
-      objectValue(receipt, "model") !== TOY_MODEL || objectValue(receipt, "tab_id") !== body.tab_id ||
-      objectValue(receipt, "funding_leaf_index") !== body.funding_leaf_index ||
-      objectValue(receipt, "funding_note_cm") !== body.funding_note_cm ||
-      response.receipt_verified !== true || objectValue(receipt, "verified") !== true ||
-      typeof response.token_output !== "string") throw new Error("Missing or inconsistent daemon receipt.");
-  channel.next++;
-  channel.stopped = false;
-  return { output: response.token_output, receipt, tick: next };
 }
