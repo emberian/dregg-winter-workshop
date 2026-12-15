@@ -1,0 +1,204 @@
+use dsig_field::{Ext5, Fp, Transcript, poly::mle_eval_base, rng::XofRng};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+static USED: AtomicBool = AtomicBool::new(false);
+static OPT: AtomicBool = AtomicBool::new(false);
+static MICROS: AtomicUsize = AtomicUsize::new(0);
+
+fn compare(n: usize, selectors: usize, zk: bool, tier: SecurityTier) {
+    let cols = 1usize << selectors;
+    let rows = 1usize << (n - selectors);
+    let params = WhirParams::for_tier(n, zk, tier).unwrap();
+    let mut rng = XofRng::from_seed([82; 32]);
+    let evals: Vec<Fp> = (0..1 << n).map(|_| rng.fp()).collect();
+    let claims: Vec<_> = (0..cols)
+        .map(|i| {
+            let low: Vec<_> = (0..n - selectors).map(|_| rng.ext5()).collect();
+            let value = mle_eval_base(&evals[i * rows..(i + 1) * rows], &low);
+            (stacked_point(i, cols, &low), value)
+        })
+        .collect();
+    let transcript = || Transcript::new(b"shared-opening-experiment-v1");
+    let mut reference = Vec::new();
+    let mut records = [Vec::new(), Vec::new()];
+    // Recreate synthetic states with the same seed so each differential
+    // produces exactly the same proof. Never reuse blinders for other claims.
+    for run in 0..6 {
+        let optimized = [false, true, true, false, false, true][run];
+        OPT.store(optimized, Relaxed);
+        let (root, state) = commit(&params, &evals, &mut XofRng::from_seed([9; 32]));
+        if zk {
+            assert!(state.try_clone_transparent().is_none());
+        }
+        let started = std::time::Instant::now();
+        let pf = open(&params, state, &claims, &mut transcript()).unwrap();
+        let whole = started.elapsed().as_micros();
+        let group = MICROS.load(Relaxed);
+        assert_eq!(USED.load(Relaxed), optimized && selectors >= 4);
+        records[usize::from(optimized)].push((group, whole));
+        let raw = pf.to_bytes();
+        if run == 0 {
+            reference = raw;
+        } else {
+            assert_eq!(reference, raw);
+        }
+        verify(&params, &root, &claims, &pf, &mut transcript()).unwrap();
+        if run == 1 {
+            let mut bad = claims.clone();
+            bad[cols - 1].1 += Ext5::ONE;
+            assert!(verify(&params, &root, &bad, &pf, &mut transcript()).is_err());
+            if cols > 1 {
+                assert!(
+                    verify(&params, &root, &claims[..cols - 1], &pf, &mut transcript()).is_err()
+                );
+                let mut swapped = claims.clone();
+                swapped.swap(0, cols - 1);
+                assert!(verify(&params, &root, &swapped, &pf, &mut transcript()).is_err());
+            }
+        }
+    }
+    let stats = records.map(|v| {
+        let mut inside: Vec<_> = v.iter().map(|e| e.0).collect();
+        let mut whole: Vec<_> = v.iter().map(|e| e.1).collect();
+        inside.sort();
+        whole.sort();
+        (inside[1], whole[1])
+    });
+    println!(
+        "{tier:?} zk={zk} n={n} columns={cols} k={} proof_B={} group_us={} -> {} open_us={} -> {}",
+        params.schedule.rounds[0].fold_vars,
+        reference.len(),
+        stats[0].0,
+        stats[1].0,
+        stats[0].1,
+        stats[1].1
+    );
+}
+fn main() {
+    terminal_test();
+    one_vs_many();
+    let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
+    for s in [0, 4, 6, 8] {
+        compare(n, s, false, SecurityTier::Everyday80);
+    }
+    compare(n, 6, true, SecurityTier::Everyday80);
+    compare(n, 6, false, SecurityTier::Standard128);
+}
+
+// Isolated verifier-side arithmetic. For a contiguous power-of-two
+// selector family, gamma^(a+stride*j) factorizes across the selector
+// bits. Padded coordinates are fixed at zero. No inversions are needed.
+fn terminal_group(
+    common: &[Ext5],
+    d: usize,
+    pad: usize,
+    initial: Ext5,
+    ratio: Ext5,
+    r: &[Ext5],
+    poly: &[Ext5],
+) -> Ext5 {
+    let mut pairs: Vec<_> = common.iter().map(|&z| (Ext5::ONE - z, z)).collect();
+    let mut power = ratio;
+    for _ in 0..d {
+        pairs.push((Ext5::ONE, power));
+        power *= power;
+    }
+    pairs.extend(vec![(Ext5::ONE, Ext5::ZERO); pad]);
+    let mut c = initial;
+    for (&(a, b), &x) in pairs.iter().zip(r) {
+        c *= a * (Ext5::ONE - x) + b * x;
+    }
+    let mut scratch = poly.to_vec();
+    for &(a, b) in &pairs[r.len()..] {
+        for i in 0..scratch.len() / 2 {
+            scratch[i] = (a + b) * scratch[2 * i] + b * scratch[2 * i + 1];
+        }
+        scratch.truncate(scratch.len() / 2);
+    }
+    assert_eq!(scratch.len(), 1);
+    c * scratch[0]
+}
+
+fn terminal_test() {
+    use crate::sumcheck::{Term, final_weighted_sum};
+    let mut rng = XofRng::from_seed([21; 32]);
+    let mut checks = 0;
+    for d in [2, 4, 6, 8] {
+        for pad in [0, 1] {
+            for f in [0, 2, 5, 8] {
+                let z: Vec<_> = (0..16 - d).map(|_| rng.ext5()).collect();
+                let r: Vec<_> = (0..16 + pad - f).map(|_| rng.ext5()).collect();
+                let poly: Vec<_> = (0..1 << f).map(|_| rng.ext5()).collect();
+                for gamma in [Ext5::ZERO, Ext5::ONE, -Ext5::ONE, rng.ext5()] {
+                    let base = gamma * gamma;
+                    let ratio = base * gamma;
+                    let mut c = base;
+                    let terms: Vec<_> = (0..1 << d)
+                        .map(|i| {
+                            let mut point = stacked_point(i, 1 << d, &z);
+                            point.resize(16 + pad, Ext5::ZERO);
+                            let term = Term {
+                                coef: c,
+                                offset: 0,
+                                point,
+                            };
+                            c *= ratio;
+                            term
+                        })
+                        .collect();
+                    let expected = final_weighted_sum(&terms, &r, &poly, f);
+                    assert_eq!(expected, terminal_group(&z, d, pad, base, ratio, &r, &poly));
+                    checks += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(checks, 128);
+    println!("homogeneous selector terminal matches {checks} generic cases");
+}
+
+// Same commitment and ordered claims. Spend an opening per column, or
+// a single opening for the entire list. Transparent mode supports reuse.
+fn one_vs_many() {
+    const N: usize = 16;
+    const D: usize = 16;
+    let params = WhirParams::for_tier(N, false, SecurityTier::Everyday80).unwrap();
+    let mut rng = XofRng::from_seed([82; 32]);
+    let evals: Vec<Fp> = (0..1 << N).map(|_| rng.fp()).collect();
+    let (root, state) = commit(&params, &evals, &mut XofRng::from_seed([9; 32]));
+    let claims: Vec<_> = evals
+        .chunks_exact(evals.len() / D)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let low: Vec<_> = (0..12).map(|_| rng.ext5()).collect();
+            let value = mle_eval_base(chunk, &low);
+            (stacked_point(i, D, &low), value)
+        })
+        .collect();
+    let tr = || Transcript::new(b"shared-opening-experiment-v1");
+    OPT.store(true, Relaxed);
+    for count in [1, D] {
+        let mut open_us = 0;
+        let mut verify_us = 0;
+        let mut bytes = 0;
+        for list in claims.chunks_exact(count) {
+            let start = std::time::Instant::now();
+            let proof = open(
+                &params,
+                state.try_clone_transparent().unwrap(),
+                list,
+                &mut tr(),
+            )
+            .unwrap();
+            open_us += start.elapsed().as_micros();
+            bytes += proof.to_bytes().len();
+            let start = std::time::Instant::now();
+            verify(&params, &root, list, &proof, &mut tr()).unwrap();
+            verify_us += start.elapsed().as_micros();
+        }
+        println!(
+            "same root n={N} claims={D} openings={} proof_B={bytes} open_incl_clone_us={open_us} verify_us={verify_us}",
+            D / count
+        );
+    }
+}

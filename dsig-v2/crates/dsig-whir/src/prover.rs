@@ -1,5 +1,7 @@
 //! Commitment and opening.
 
+mod selector;
+
 use dsig_field::ext5::dot_base;
 use dsig_field::poly::{fold, horner};
 use dsig_field::sumcheck::quadratic_message;
@@ -471,12 +473,17 @@ pub(crate) fn round0_with_coeffs<T: WordChannel, H: WhirHash>(
 
     // Round 0 sumcheck, term by term on the k0-variate residues.
     let mono_len = r0.dim.div_ceil(1 << k0);
+    let selectors = selector::Selectors::prepare(coeffs, k0, claims);
     let mut tables: Vec<(Vec<Ext5>, Vec<Ext5>)> = par::map_range(points.len(), 4, |j| {
         let p = &points[j];
-        let mut res = residue(coeffs, k0, &mono_entries(&p[k0..], mono_len));
+        let mut res = match &selectors {
+            Some(slots) if j < claims.len() => slots.residue(p, k0),
+            _ => residue(coeffs, k0, &mono_entries(&p[k0..], mono_len)),
+        };
         zeta(&mut res);
         (res, dsig_field::poly::eq_table(&p[..k0]))
     });
+    drop(selectors);
     let mut first = RoundProof { sumcheck: Vec::new(), mask_claim: None, next_root: None, next_ood: Vec::new(), opening: Opening::default() };
     let mut r_round = Vec::with_capacity(k0);
     for _ in 0..k0 {
