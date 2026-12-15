@@ -1,0 +1,1054 @@
+{
+  "network": "local Osaka Anvil",
+  "scope": "Existing browser proof with a required public Plonky3 residual. No direct payment proof.",
+  "plonky3": "0d803737b681774186cd283b1fd2d8e493655c82",
+  "funded": {
+    "everyday": {
+      "tier": "Everyday80",
+      "settled": true,
+      "conditional": false,
+      "paidWei": 150,
+      "transfer": {
+        "p3Residual": {
+          "bytes": 100420,
+          "zeros": 1695,
+          "floor": 3986950,
+          "gas": 10269050
+        },
+        "swapRefused": true,
+        "joined": true,
+        "phiBytes": 6800,
+        "layerAdvice": 4840,
+        "answerNanos": 134375,
+        "quotientNanos": 1175583,
+        "transactions": 5,
+        "gas": 65528618,
+        "peak": 15378277,
+        "wire": [
+          {
+            "bytes": 28868,
+            "zeros": 781,
+            "floor": 1152290,
+            "gas": 15375487
+          },
+          {
+            "bytes": 13956,
+            "zeros": 429,
+            "floor": 566370,
+            "gas": 12697592
+          },
+          {
+            "bytes": 100420,
+            "zeros": 1695,
+            "floor": 3986950,
+            "gas": 10269050
+          },
+          {
+            "bytes": 70020,
+            "zeros": 631,
+            "floor": 2802870,
+            "gas": 11808212
+          },
+          {
+            "bytes": 79620,
+            "zeros": 2307,
+            "floor": 3136590,
+            "gas": 15378277
+          }
+        ],
+        "bytes": 292884,
+        "hash": "0x857cdaf5c37b07c2097bcc1205bf7d99b746a84bc9da5eadfd1d3ccdfb7a82fb",
+        "jointFinalGas": 15378277
+      },
+      "publication": 76021,
+      "withdrawal": {
+        "p3Residual": {
+          "bytes": 100548,
+          "zeros": 1673,
+          "floor": 3992730,
+          "gas": 10271451
+        },
+        "swapRefused": true,
+        "joined": true,
+        "phiBytes": 6800,
+        "layerAdvice": 4840,
+        "answerNanos": 127875,
+        "quotientNanos": 1174667,
+        "transactions": 5,
+        "gas": 65572694,
+        "peak": 15419412,
+        "wire": [
+          {
+            "bytes": 28868,
+            "zeros": 757,
+            "floor": 1153010,
+            "gas": 15375775
+          },
+          {
+            "bytes": 13956,
+            "zeros": 426,
+            "floor": 566460,
+            "gas": 12697628
+          },
+          {
+            "bytes": 100548,
+            "zeros": 1673,
+            "floor": 3992730,
+            "gas": 10271451
+          },
+          {
+            "bytes": 70020,
+            "zeros": 613,
+            "floor": 2803410,
+            "gas": 11808428
+          },
+          {
+            "bytes": 79044,
+            "zeros": 2277,
+            "floor": 3114450,
+            "gas": 15419412
+          }
+        ],
+        "bytes": 292436,
+        "hash": "0x44e7d5d3c774e69130ad80f37f63508e0a2be6b1f64527335c03cf2ff343692f",
+        "jointFinalGas": 15419412
+      },
+      "gas": 131177333,
+      "proofBytes": [
+        77792,
+        77216
+      ]
+    },
+    "standard": {
+      "tier": "Standard128",
+      "settled": true,
+      "conditional": false,
+      "paidWei": 150,
+      "transfer": {
+        "p3Residual": {
+          "bytes": 100644,
+          "zeros": 1687,
+          "floor": 3996150,
+          "gas": 10272158
+        },
+        "swapRefused": true,
+        "joined": true,
+        "phiBytes": 6800,
+        "layerAdvice": 4840,
+        "answerNanos": 126958,
+        "quotientNanos": 1203375,
+        "transactions": 5,
+        "gas": 66361986,
+        "peak": 16209088,
+        "wire": [
+          {
+            "bytes": 28868,
+            "zeros": 786,
+            "floor": 1152140,
+            "gas": 15375428
+          },
+          {
+            "bytes": 13956,
+            "zeros": 444,
+            "floor": 565920,
+            "gas": 12697412
+          },
+          {
+            "bytes": 100644,
+            "zeros": 1687,
+            "floor": 3996150,
+            "gas": 10272158
+          },
+          {
+            "bytes": 70020,
+            "zeros": 657,
+            "floor": 2802090,
+            "gas": 11807900
+          },
+          {
+            "bytes": 89636,
+            "zeros": 2764,
+            "floor": 3523520,
+            "gas": 16209088
+          }
+        ],
+        "bytes": 303124,
+        "hash": "0x96534d6b3abc9f6cf2254167405c08fca1bf4456a231baa8151180c54e0a8499",
+        "jointFinalGas": 16209088
+      },
+      "publication": 76021,
+      "withdrawal": {
+        "p3Residual": {
+          "bytes": 100516,
+          "zeros": 1709,
+          "floor": 3990370,
+          "gas": 10270394
+        },
+        "swapRefused": true,
+        "joined": true,
+        "phiBytes": 6800,
+        "layerAdvice": 4840,
+        "answerNanos": 126958,
+        "quotientNanos": 1143666,
+        "transactions": 5,
+        "gas": 66403952,
+        "peak": 16252374,
+        "wire": [
+          {
+            "bytes": 28868,
+            "zeros": 775,
+            "floor": 1152470,
+            "gas": 15375560
+          },
+          {
+            "bytes": 13956,
+            "zeros": 428,
+            "floor": 566400,
+            "gas": 12697604
+          },
+          {
+            "bytes": 100516,
+            "zeros": 1709,
+            "floor": 3990370,
+            "gas": 10270394
+          },
+          {
+            "bytes": 70020,
+            "zeros": 647,
+            "floor": 2802390,
+            "gas": 11808020
+          },
+          {
+            "bytes": 89156,
+            "zeros": 2741,
+            "floor": 3505010,
+            "gas": 16252374
+          }
+        ],
+        "bytes": 302516,
+        "hash": "0x02034a9be3c3dedf193d1ebf6fecef5ac81198a7619f3b6209fa1be963391faa",
+        "jointFinalGas": 16252374
+      },
+      "gas": 132841959,
+      "proofBytes": [
+        87248,
+        86768
+      ]
+    },
+    "without_layer_and_phi": {
+      "tier": "Everyday80",
+      "settled": true,
+      "conditional": false,
+      "paidWei": 150,
+      "transfer": {
+        "p3Residual": {
+          "bytes": 100516,
+          "zeros": 1710,
+          "floor": 3990340,
+          "gas": 10268890
+        },
+        "swapRefused": true,
+        "transactions": 8,
+        "gas": 83671694,
+        "peak": 12389893,
+        "wire": [
+          {
+            "bytes": 23940,
+            "zeros": 491,
+            "floor": 963870,
+            "gas": 12228325
+          },
+          {
+            "bytes": 13636,
+            "zeros": 394,
+            "floor": 554620,
+            "gas": 9903900
+          },
+          {
+            "bytes": 17412,
+            "zeros": 427,
+            "floor": 704670,
+            "gas": 12389893
+          },
+          {
+            "bytes": 100516,
+            "zeros": 1710,
+            "floor": 3990340,
+            "gas": 10268890
+          },
+          {
+            "bytes": 69028,
+            "zeros": 668,
+            "floor": 2762080,
+            "gas": 10222498
+          },
+          {
+            "bytes": 1092,
+            "zeros": 186,
+            "floor": 59100,
+            "gas": 10658945
+          },
+          {
+            "bytes": 31812,
+            "zeros": 394,
+            "floor": 1281660,
+            "gas": 9803160
+          },
+          {
+            "bytes": 71812,
+            "zeros": 2044,
+            "floor": 2832160,
+            "gas": 8196083
+          }
+        ],
+        "bytes": 329248,
+        "hash": "0x30946cd1147f52ef1e149a7225f345104910c0e9262a284b4ea2f7daff22d837",
+        "openingAndVaultGas": 8196083
+      },
+      "publication": 76021,
+      "withdrawal": {
+        "p3Residual": {
+          "bytes": 100260,
+          "zeros": 1716,
+          "floor": 3979920,
+          "gas": 10262724
+        },
+        "swapRefused": true,
+        "transactions": 8,
+        "gas": 83733155,
+        "peak": 12390001,
+        "wire": [
+          {
+            "bytes": 23940,
+            "zeros": 478,
+            "floor": 964260,
+            "gas": 12228481
+          },
+          {
+            "bytes": 13636,
+            "zeros": 388,
+            "floor": 554800,
+            "gas": 9903972
+          },
+          {
+            "bytes": 17412,
+            "zeros": 418,
+            "floor": 704940,
+            "gas": 12390001
+          },
+          {
+            "bytes": 100260,
+            "zeros": 1716,
+            "floor": 3979920,
+            "gas": 10262724
+          },
+          {
+            "bytes": 69028,
+            "zeros": 654,
+            "floor": 2762500,
+            "gas": 10222666
+          },
+          {
+            "bytes": 1092,
+            "zeros": 185,
+            "floor": 59130,
+            "gas": 10658957
+          },
+          {
+            "bytes": 31812,
+            "zeros": 367,
+            "floor": 1282470,
+            "gas": 9803484
+          },
+          {
+            "bytes": 72036,
+            "zeros": 1993,
+            "floor": 2842650,
+            "gas": 8262870
+          }
+        ],
+        "bytes": 329216,
+        "hash": "0x1497f56dae7059d8c01305af6166e3f06c63e700407888fc19421a62355b4602",
+        "openingAndVaultGas": 8262870
+      },
+      "gas": 167480870,
+      "proofBytes": [
+        76976,
+        77216
+      ]
+    }
+  },
+  "components": {
+    "source-rate8": [
+      {
+        "mode": "words",
+        "rate": 8,
+        "fixture": "wallet",
+        "gas": 4876989,
+        "bytes": 52556,
+        "zeros": 507,
+        "floor": 2108030,
+        "intrinsic": 855812,
+        "execution": {
+          "products": 410730,
+          "transcript": 33906,
+          "merkle": 419726,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs",
+          "substituted-pcs",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "mode": "words",
+        "rate": 8,
+        "fixture": "panzk",
+        "gas": 4884246,
+        "bytes": 52844,
+        "zeros": 547,
+        "floor": 2118350,
+        "intrinsic": 859940,
+        "execution": {
+          "products": 410730,
+          "transcript": 33906,
+          "merkle": 422855,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs",
+          "substituted-pcs",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "mode": "words",
+        "rate": 8,
+        "fixture": "hol11-words",
+        "gas": 4879628,
+        "bytes": 52876,
+        "zeros": 1049,
+        "floor": 2104570,
+        "intrinsic": 854428,
+        "execution": {
+          "products": 410730,
+          "transcript": 33906,
+          "merkle": 423749,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs",
+          "substituted-pcs",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "mode": "words",
+        "rate": 8,
+        "fixture": "zero",
+        "gas": 4624900,
+        "bytes": 52556,
+        "zeros": 21522,
+        "floor": 1477580,
+        "intrinsic": 603632,
+        "execution": {
+          "products": 410730,
+          "transcript": 33906,
+          "merkle": 419817,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "substituted-pcs",
+          "substituted-pcs",
+          "substituted-pcs"
+        ]
+      }
+    ],
+    "bits8": [
+      {
+        "mode": "folded",
+        "dot": false,
+        "rate": 8,
+        "fixture": "wallet",
+        "gas": 7299321,
+        "bytes": 57876,
+        "zeros": 538,
+        "floor": 2319900,
+        "intrinsic": 940560,
+        "execution": {
+          "products": 410730,
+          "transcript": 39039,
+          "merkle": 420234,
+          "ring": 2386765,
+          "fold": 1855764,
+          "constraints": 1246079
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "ring-advice",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "mode": "folded",
+        "dot": false,
+        "rate": 8,
+        "fixture": "panzk",
+        "gas": 7304870,
+        "bytes": 58068,
+        "zeros": 590,
+        "floor": 2326020,
+        "intrinsic": 943008,
+        "execution": {
+          "products": 410730,
+          "transcript": 39039,
+          "merkle": 422957,
+          "ring": 2387143,
+          "fold": 1855764,
+          "constraints": 1246079
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "ring-advice",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      }
+    ],
+    "joined-folded": [
+      {
+        "mode": "folded",
+        "rate": 5,
+        "fixture": "wallet",
+        "gas": 8643251,
+        "bytes": 68724,
+        "zeros": 684,
+        "floor": 2749440,
+        "intrinsic": 1112376,
+        "execution": {
+          "products": 410730,
+          "transcript": 46250,
+          "merkle": 507204,
+          "ring": 2386135,
+          "fold": 2519639,
+          "constraints": 1660767
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "ring-advice",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "mode": "folded",
+        "rate": 5,
+        "fixture": "panzk",
+        "gas": 8647501,
+        "bytes": 68756,
+        "zeros": 744,
+        "floor": 2748920,
+        "intrinsic": 1112168,
+        "execution": {
+          "products": 410730,
+          "transcript": 46250,
+          "merkle": 511284,
+          "ring": 2386513,
+          "fold": 2519639,
+          "constraints": 1660767
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "ring-advice",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      }
+    ],
+    "r8dot": [
+      {
+        "mode": "words",
+        "dot": true,
+        "rate": 8,
+        "fixture": "dot",
+        "gas": 4886855,
+        "bytes": 52500,
+        "zeros": 1116,
+        "floor": 2087520,
+        "intrinsic": 847608,
+        "execution": {
+          "products": 429309,
+          "transcript": 33902,
+          "merkle": 419230,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": []
+      },
+      {
+        "mode": "words",
+        "dot": true,
+        "rate": 8,
+        "fixture": "dot-swap",
+        "gas": 4889987,
+        "bytes": 52660,
+        "zeros": 1107,
+        "floor": 2094190,
+        "intrinsic": 850276,
+        "execution": {
+          "products": 429309,
+          "transcript": 33902,
+          "merkle": 419694,
+          "ring": 31,
+          "fold": 1855764,
+          "constraints": 1300870
+        },
+        "refused": []
+      }
+    ],
+    "words": [
+      {
+        "mode": "words",
+        "fixture": "wallet-words",
+        "gas": 6378491,
+        "bytes": 63532,
+        "zeros": 660,
+        "floor": 2542480,
+        "intrinsic": 1029592,
+        "execution": {
+          "products": 539659,
+          "transcript": 41117,
+          "merkle": 506720,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1741583
+        },
+        "refused": []
+      },
+      {
+        "mode": "words",
+        "fixture": "panzk-words",
+        "gas": 6375477,
+        "bytes": 63372,
+        "zeros": 742,
+        "floor": 2533620,
+        "intrinsic": 1026048,
+        "execution": {
+          "products": 539659,
+          "transcript": 41117,
+          "merkle": 507250,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1741583
+        },
+        "refused": []
+      },
+      {
+        "mode": "words",
+        "fixture": "zero-words",
+        "gas": 6021228,
+        "bytes": 63020,
+        "zeros": 28958,
+        "floor": 1673060,
+        "intrinsic": 681824,
+        "execution": {
+          "products": 539659,
+          "transcript": 41117,
+          "merkle": 497225,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1741583
+        },
+        "refused": []
+      }
+    ],
+    "cmp-negative": [
+      {
+        "fixture": "wallet",
+        "gas": 13537750,
+        "bytes": 65100,
+        "zeros": 672,
+        "floor": 2604840,
+        "intrinsic": 1054536,
+        "execution": {
+          "products": 539659,
+          "transcript": 46250,
+          "merkle": 507204,
+          "ring": 6678265,
+          "fold": 2975879,
+          "constraints": 1735807
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      },
+      {
+        "fixture": "panzk",
+        "gas": 13542048,
+        "bytes": 65132,
+        "zeros": 728,
+        "floor": 2604440,
+        "intrinsic": 1054376,
+        "execution": {
+          "products": 539659,
+          "transcript": 46250,
+          "merkle": 511284,
+          "ring": 6678643,
+          "fold": 2975879,
+          "constraints": 1735807
+        },
+        "refused": [
+          "selector",
+          "subject",
+          "root",
+          "first_round",
+          "first_open",
+          "tensor",
+          "tree0-ood",
+          "pcs-sumcheck0",
+          "tree1-root",
+          "tree1-ood",
+          "pcs-sumcheck1",
+          "tree2-root",
+          "tree2-ood",
+          "pcs-sumcheck2",
+          "final-poly",
+          "pcs-sumcheck3",
+          "rows0",
+          "rows1",
+          "rows2",
+          "boundary0",
+          "boundary1",
+          "boundary2",
+          "truncated",
+          "trailing",
+          "swap",
+          "substituted-pcs"
+        ]
+      }
+    ],
+    "rate5_matched": [
+      {
+        "mode": "words",
+        "dot": false,
+        "rate": 5,
+        "fixture": "wallet-words",
+        "gas": 6223537,
+        "bytes": 63532,
+        "zeros": 660,
+        "floor": 2542480,
+        "intrinsic": 1029592,
+        "execution": {
+          "products": 410730,
+          "transcript": 41117,
+          "merkle": 506720,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1715558
+        },
+        "refused": []
+      },
+      {
+        "mode": "words",
+        "dot": false,
+        "rate": 5,
+        "fixture": "panzk-words",
+        "gas": 6220523,
+        "bytes": 63372,
+        "zeros": 742,
+        "floor": 2533620,
+        "intrinsic": 1026048,
+        "execution": {
+          "products": 410730,
+          "transcript": 41117,
+          "merkle": 507250,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1715558
+        },
+        "refused": []
+      },
+      {
+        "mode": "words",
+        "dot": false,
+        "rate": 5,
+        "fixture": "zero-words",
+        "gas": 5866274,
+        "bytes": 63020,
+        "zeros": 28958,
+        "floor": 1673060,
+        "intrinsic": 681824,
+        "execution": {
+          "products": 410730,
+          "transcript": 41117,
+          "merkle": 497225,
+          "ring": 31,
+          "fold": 2519639,
+          "constraints": 1715558
+        },
+        "refused": []
+      }
+    ]
+  },
+  "native_wallet_runs": [
+    {
+      "log_inverse_rate": 5,
+      "real_seconds": 0.14,
+      "user_seconds": 0.11,
+      "peak_rss": 106807296
+    },
+    {
+      "log_inverse_rate": 8,
+      "real_seconds": 0.98,
+      "user_seconds": 0.86,
+      "peak_rss": 754335744
+    },
+    {
+      "log_inverse_rate": 8,
+      "real_seconds": 1.12,
+      "user_seconds": 0.92,
+      "peak_rss": 750927872
+    },
+    {
+      "log_inverse_rate": 5,
+      "real_seconds": 0.13,
+      "user_seconds": 0.11,
+      "peak_rss": 106512384
+    },
+    {
+      "log_inverse_rate": 5,
+      "real_seconds": 0.13,
+      "user_seconds": 0.11,
+      "peak_rss": 106971136
+    },
+    {
+      "log_inverse_rate": 8,
+      "real_seconds": 0.94,
+      "user_seconds": 0.84,
+      "peak_rss": 752009216
+    }
+  ]
+}
