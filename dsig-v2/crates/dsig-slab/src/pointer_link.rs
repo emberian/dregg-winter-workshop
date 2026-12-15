@@ -359,7 +359,65 @@ fn read_batch(r: &mut Reader<'_>) -> Option<ClaimBatchProof> {
     Some(ClaimBatchProof { rounds: r.rounds()?, value: r.ext()? })
 }
 
+/// Counterfactual sizes for one link, excluding the outer slab, framing outside
+/// `PointerLinkProof`, and hidden product messages (unchanged in this model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedHostCost {
+    pub hosts: usize,
+    pub wire_before: usize,
+    pub wire_shared: usize,
+    pub row_bytes_before: usize,
+    pub row_bytes_shared: usize,
+    pub batch_bytes_before: usize,
+    pub batch_bytes_shared: usize,
+    pub pad_slots_saved: usize,
+}
+
 impl PointerLinkProof {
+    /// Price a ragged host reduction from a well-shaped proof. The index and
+    /// target batches are already shared. Keep **all** shares, per-host finals,
+    /// terminal segment values and hidden products. Replace only the round lists:
+    ///
+    /// 1. After absorbing every share, randomly combine the host row claims.
+    /// 2. After absorbing all row finals, randomly combine *both* the host and
+    ///    pointer segment dot products (each has degree two).
+    ///
+    /// Each shorter claim enters the running sum at the round with exactly
+    /// its number of variables remaining. At the terminal use the corresponding
+    /// challenge suffix. In particular a zero-variable host enters at the
+    /// terminal itself. Repeating a shorter summand across a Boolean dummy
+    /// variable would cancel it in characteristic two.
+    ///
+    /// This is a size model, not a codec. The proposed two stages need fresh
+    /// independent mixing coins and a new verifier and soundness argument.
+    pub fn shared_host_cost(&self) -> SharedHostCost {
+        use dsig_binfield::BIN_EXT_BYTES;
+        let price = |lists: Vec<&[Vec<BinExt>]>| {
+            let fields = lists.iter().flat_map(|rs| rs.iter()).map(Vec::len).sum::<usize>();
+            // Within each stage valid proofs have one common width.
+            let shared = lists.iter().map(|rs| rs.iter().map(Vec::len).sum::<usize>()).max().unwrap_or(0);
+            // Writer::rounds stores two u64s even for an empty list.
+            (fields * BIN_EXT_BYTES + lists.len() * 16,
+             shared * BIN_EXT_BYTES + if lists.is_empty() { 0 } else { 16 },
+             fields - shared)
+        };
+        let (row_bytes_before, row_bytes_shared, row_slots) =
+            price(self.hosts.iter().map(|h| h.row_rounds.as_slice()).collect());
+        let (batch_bytes_before, batch_bytes_shared, batch_slots) =
+            price(self.hosts.iter().flat_map(|h| [h.host_batch.rounds.as_slice(), h.ptr_batch.rounds.as_slice()]).collect());
+        let wire_before = self.to_bytes().len();
+        SharedHostCost {
+            hosts: self.hosts.len(),
+            wire_before,
+            wire_shared: wire_before - row_bytes_before - batch_bytes_before + row_bytes_shared + batch_bytes_shared,
+            row_bytes_before,
+            row_bytes_shared,
+            batch_bytes_before,
+            batch_bytes_shared,
+            pad_slots_saved: row_slots + batch_slots,
+        }
+    }
+
     /// Bytes of all field elements carried by this proof.
     pub fn byte_len(&self) -> usize {
         let batch = |b: &ClaimBatchProof| b.rounds.iter().map(Vec::len).sum::<usize>() + 1;

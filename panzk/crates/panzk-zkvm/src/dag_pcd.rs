@@ -2136,6 +2136,56 @@ pub struct DagPcdAllocation<'a> {
     pub incoming: &'a [u64],
 }
 
+/// A host-pinned merge statement. The Bushel journal is scoped to a specific
+/// host and includes writes outside Spine turns. This is not a full world root.
+#[cfg(feature = "full")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DagPcdBushelCut {
+    pub vk_domain: u64,
+    pub sink: BinDigest,
+    pub units: u64,
+    pub host_id: crate::bushel_host::HostId,
+    pub journal_head: crate::bushel_host::Digest50,
+}
+
+#[cfg(feature = "full")]
+impl DagPcdBushelCut {
+    /// Fixed-width statement for an external authorization or checkpoint.
+    pub fn digest(&self) -> crate::bushel_host::Digest50 {
+        crate::bushel_host::digest50(b"dag-pcd.bushel-resource-cut/v1", &[
+            &self.vk_domain.to_le_bytes(), &self.sink, &self.units.to_le_bytes(),
+            &self.host_id, &self.journal_head,
+        ])
+    }
+
+    /// Verify an independently pinned cut against a live host before applying
+    /// effects. The caller must serialize verification and application. The
+    /// SemVM certificates alone attest neither this journal nor its finality.
+    pub fn verify_current<A: crate::bushel_host::CallAuthenticator, F: crate::bushel_host::FloorChecker>(
+        &self,
+        host: &crate::bushel_host::BushelHost<A, F>,
+        budget: DagPcdSecurityBudget,
+        nodes: &[DagPcdCertificate],
+        parent_indices: &[Vec<usize>],
+        openings: &[&DagPcdPrivateOpening],
+        authorized: &BTreeMap<BinDigest, DagPcdAllocation<'_>>,
+    ) -> Result<u64, DagPcdError> {
+        if self.host_id != *host.host_id() || self.journal_head != host.log_head() {
+            return Err(DagPcdError::StatementMismatch("Bushel journal checkpoint mismatch"));
+        }
+        if self.sink != nodes.last().ok_or(DagPcdError::EmptyBatch)?.export_bus_port.commit {
+            return Err(DagPcdError::StatementMismatch("resource sink mismatch"));
+        }
+        let units = DagPcdEngine::verify_resource_frontier_with_budget(
+            self.vk_domain, budget, nodes, parent_indices, openings, authorized,
+        )?;
+        if units != self.units {
+            return Err(DagPcdError::StatementMismatch("resource checkpoint amount mismatch"));
+        }
+        Ok(units)
+    }
+}
+
 /// General Causal-Cone DAG Proof-Carrying Data Engine.
 pub struct DagPcdEngine;
 
@@ -3131,6 +3181,49 @@ mod tests {
             [0x33; 32],
         )
         .unwrap();
+
+        // An accepted Bushel write between fork and merge changes neither parent port.
+        #[cfg(feature = "full")]
+        let (host, prior_head) = {
+            use crate::bushel_host::*;
+            struct TestFloor;
+            impl FloorChecker for TestFloor {
+                fn check(&self, _: &Digest50, floor: &Digest50, cert: &[u8]) -> bool {
+                    cert == floor
+                }
+            }
+            let mut keys = MacKeyring::new();
+            keys.enroll(10, [7; 32]);
+            let class = MetaState {
+                vk: table_digest(&[]),
+                floor_spec: [3; 50],
+                controller: 10,
+                default_domain: Some(OrderingDomain::LocalPeer),
+                min_conservation_grade: CertGrade::ImmediateZk,
+                transfer_hook: None,
+                method_table: vec![],
+                layout: [1; 50],
+                layout_epoch: 0,
+                ratchet_min_drop: None,
+                current_measure: 0,
+            };
+            let mut host = BushelHost::new(
+                keys.clone(), TestFloor, class.clone(), AnchorView { root_era: 0, now_era: 0 },
+            );
+            let prior_head = host.log_head();
+            let mut register = SignedCall {
+                caller: 10, root: 10, authority: CallAuthority::Chain(vec![]),
+                evidence: CallEvidence::default(), bushel_id: META_BUSHEL_ID,
+                instance_id: 7, seq: 0, tag: vec![],
+                op: HostOp::Register { genesis: class, cert: vec![3; 50] },
+            };
+            register.tag = keys.tag(10, &host.signing_message(&register.message())).unwrap();
+            assert!(host.register_bushel(&register).unwrap().accepted().is_some());
+            assert!(host.verify_log());
+            assert_ne!(prior_head, host.log_head());
+            (host, prior_head)
+        };
+
         let (cert3, open3) = DagPcdEngine::prove_node_zk_with_budget(
             &DagPcdNode {
                 vk_domain,
@@ -3164,12 +3257,27 @@ mod tests {
             (nodes[2].export_bus_port.commit, DagPcdAllocation { local_delta: 30, incoming: &[0] }),
             (nodes[3].export_bus_port.commit, DagPcdAllocation { local_delta: 10, incoming: &[60, 30] }),
         ]);
-        assert_eq!(
-            DagPcdEngine::verify_resource_frontier_with_budget(
-                vk_domain, budget, &nodes, &edges, &[&open0, &open1, &open2, &open3], &allocations,
-            ),
-            Ok(100)
-        );
+        let openings = [&open0, &open1, &open2, &open3];
+        #[cfg(feature = "full")]
+        {
+            let current = DagPcdBushelCut {
+                vk_domain, sink: cert3.export_bus_port.commit, units: 100,
+                host_id: *host.host_id(), journal_head: host.log_head(),
+            };
+            let check = |cut: DagPcdBushelCut| {
+                cut.verify_current(&host, budget, &nodes, &edges, &openings, &allocations)
+            };
+            assert_eq!(check(current), Ok(100));
+            let stale = DagPcdBushelCut { journal_head: prior_head, ..current };
+            assert_ne!(current.digest(), stale.digest());
+            assert_eq!(check(stale), Err(DagPcdError::StatementMismatch("Bushel journal checkpoint mismatch")));
+            assert!(check(DagPcdBushelCut { sink: nodes[1].export_bus_port.commit, ..current }).is_err());
+            assert!(check(DagPcdBushelCut { host_id: [42; 32], ..current }).is_err());
+        }
+        #[cfg(not(feature = "full"))]
+        assert_eq!(DagPcdEngine::verify_resource_frontier_with_budget(
+            vk_domain, budget, &nodes, &edges, &openings, &allocations,
+        ), Ok(100));
 
         // Tooth 1: A zero-headroom `Standard128` node proof is REFUSED under the `2^20`-cone budget!
         let (std_cert0, _) = DagPcdEngine::prove_node_zk(

@@ -18,9 +18,20 @@ over just the block's turn list would miss those earlier RPC mutations.
 Either include such mutations in the authenticated ordering or explicitly
 exclude those services from the history claim.
 
-The [three-turn test](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L5145-L5219)
+The [block-only regression](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L5249)
+starts two hosts from the same Spined genesis. One processes the single
+receipt and the four-party ring through the direct Bushel methods. Both
+apply the same content-bound block. The test requires identical checkpoint
+results, spine state and Sheetpan cursors, then checks all ten input
+commitments against the two Bushel spent sets. Only the host missing the
+earlier operations accepts the single receipt again. This models a peer
+given an incomplete history. The normal journal replay test above includes
+the two operations. Run `standard128_checkpoint_omits_prior_bushel_receipts`
+with `--nocapture` for the three encoded request sizes before TCP framing.
+
+The [three-turn test](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L5172-L5244)
 checks order, omission, unauthorized mint and unchanged state on failure.
-Its [fixture](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L4321)
+Its [fixture](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L4348)
 uses Everyday80. Use its negative cases with the RPC profile. The existing
 batch builder takes every member's private legs, so measure independently
 produced proofs separately. A payer who goes offline after sending a proof
@@ -30,7 +41,7 @@ has made no commitment to answer a later opening challenge.
 
 | Mechanism | Work shared | Work still required |
 | --- | --- | --- |
-| [Batched checkpoint](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L3133-L3215) | One slab opening for ordered compatible claims | Check each envelope, authority where applicable, era fee, conservation statement, ephemeral links, eternal and mortal spends, commitment updates and DPWT content against local chain state and validator time. |
+| [Batched checkpoint](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs#L3143-L3225) | One slab opening for ordered compatible claims | Check each envelope, authority where applicable, era fee, conservation statement, ephemeral links, eternal and mortal spends, commitment updates and DPWT content against local chain state and validator time. |
 | [Recursive claim folder](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs#L866-L939) | Fold deferred public evaluations by matrix ID and decide the roots against public oracles | The builder runs child verification on the host and passes an empty sumcheck list to the circuit. Bind the ordered expected child digests independently and account for every remaining child check. This API consumes SemVM BinPCS children, so applying it to spine slab proofs requires a new connection. |
 | [DAG frontier](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs#L2318-L2426) | Check each distinct included ancestor once at a reconvergence | The linked verifier requires earlier indices for every import and checks every supplied node. A warm cache needs a separate check against previously accepted exports under the same domain, policy and environment. Pin the requested tip and allowed sources externally. |
 | [Sheetpan cursor](../../panzk/crates/panzk-zkvm/src/spine_sheetpan.rs#L231-L271) | Group up to 64 eternal insertions per proof and accumulate declared fees | Pin the prior cursor and authenticate the state view. Verify the actual charged fee and its originating turns separately. A block without insertions carries its fee forward. |
