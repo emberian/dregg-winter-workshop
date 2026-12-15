@@ -1,0 +1,96 @@
+# Resuming a checked application history
+
+The [journal](semvm-journal.md) commits to successful statements. A
+receiver that acts on them needs a current application state and an
+interpretation of the registered program's output. The
+[checkpoint proof](../../panzk/lean/PanZk/Zkvm/JournalCheckpoint.lean)
+lets a receiver verify only the new suffix. The old history is a witness
+to an invariant, so the receiver need not replay it.
+
+## Receiver contract
+
+The [Rust consumer](../../panzk/crates/panzk-zkvm/src/fp_checkpoint.rs)
+chooses a registration and holds its current pin independently of the
+checkpoint image. A 68-byte image encodes the 36-byte statement head
+and a 32-byte application root. At genesis the head bytes are zero.
+The Lean `Cursor` uses a 32-bit count, digest and state. An absent head
+has count zero. The Rust decoder additionally enforces canonical bytes.
+
+For each entry the receiver chooses the operation. Its `EndpointCall`
+fixes the entry, arguments, fuel in and out, and return value. The
+receiver reconstructs a successful statement using the retained state
+as pre-root and the registered application sponge on the ordered pair
+of retained and proposed states as settled root. The statement hash also
+binds the book, sponge, channels and public trace shape. In Lean, take
+`S` to include that entire statement input. The proposed state travels
+separately.
+
+| Check | Lean result |
+|---|---|
+| One up-front length and cone check | `preflight` supplies the bounds for every intermediate increment. `Guards.exact` rules out 32-bit wrap. |
+| Extend a retained head | `Prepared.anchor` agrees with appending the suffix to the original [inductive history](../../panzk/lean/PanZk/Zkvm/JournalInduction.lean). |
+| Split work across restarts | `Prepared.compose` and `Path.compose` concatenate adjacent parts while preserving their exact operation order. |
+| Bound the registered history | `qrom148_limit` gives at most 524,288 statements under the current 2²⁰-node allowance, which charges two nodes per statement. This is an upper bound on count, with no guarantee that every intermediate shape fits. |
+| Keep the original application's invariant | `Path.extendRun` extends an existing legal run by precisely the number of added entries. `resume` gives that result for the recursive route with explicit failure alternatives. |
+
+## Two evidence paths
+
+Both paths require `Realizes`. For every valid invocation matching the
+requested operation, the registered program must have settled some
+ordered pair of roots for which the operation is legal. This is a
+program-specific proof obligation. It makes no assumption about the
+post-state proposed by the supplier. For the
+[payment book](../../panzk/crates/panzk-zkvm/tests/sem_payment/PaymentBook.lean)
+it requires relating the actual reads, checked debits, credits and fees
+to the hashed endpoints. The public pre-root alone cannot establish
+the starting contents of the guest heap.
+
+* **Native verification.** Given validity of each new leaf, `native_path`
+  proves an operation-labelled path from the retained state to the new
+  state or locates an alternative legal pair of roots hashing to the
+  same settled digest. The validity assumption must be justified by
+  native proof verification. This is the path used for live effects.
+* **Recursive verification.** Given only the final receipt's acceptance
+  for the computed head, `recover` walks backward over the suffix. It
+  recovers acceptance of the previous head when present and validity
+  for every new statement, or locates a failed local rule, statement
+  collision or link collision. `recursive_path` additionally checks
+  the endpoint interpretation. Each failure identifies a prefix of
+  this suffix and the actual next entry. No global hash injectivity
+  is assumed. Proving the local rule for concrete receipt bytes and
+  bounding the failure probabilities remain open.
+
+## Why a sibling cannot advance the same receiver twice
+
+For the two payment statements from the same 100-unit balance, a
+receiver that advances to the 82-unit state cannot verify the original
+sibling against its new pre-root. `fork_refused` proves this when the
+root changes. If both branches were verified in advance, the decisive
+check is the final comparison of the current pin with the staged pin.
+`Prepared.stale_pin` shows that a successful nonempty advance changes
+the count even if the application state cycles. Reusing the original
+pin then fails or exhibits two distinct positions with the same pin.
+`commit_path` combines that check with native validity. A matching pin
+gives the exact application path from the current registration and
+position or a concrete pin or endpoint clash.
+
+This argument assumes an independently retained current pin and a
+single serialized decision on it. A pin binds the registration digest,
+so linking that digest to an intended policy also requires binding of
+the registration encoding and hash. The caller still has to authorize
+the operation at commit time, apply the corresponding effect, and
+persist the effect and new pin consistently. The proof models no storage
+crashes, independent concurrent replicas or joint hiding guarantee.
+
+## Recheck
+
+With warm Lean dependencies, use a private output directory from
+`panzk/lean`. The main results pass `#assert_std_axioms`.
+
+```sh
+export DSIG_THREADS=2 LEAN_NUM_THREADS=2
+D=$(mktemp -d)
+mkdir -p "$D/PanZk/Zkvm"
+lake env lean -j2 -o "$D/PanZk/Zkvm/JournalInduction.olean" PanZk/Zkvm/JournalInduction.lean
+lake env sh -c 'LEAN_PATH="$1:$LEAN_PATH" lean -j2 PanZk/Zkvm/JournalCheckpoint.lean' sh "$D"
+```
