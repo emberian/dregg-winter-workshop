@@ -129,3 +129,24 @@ interactive challenges from C in the Ring71 field. This argument does
 not extract short witnesses, cover adaptive Fiat–Shamir search or prove
 hiding. Rewinding one challenge can change every later message. The
 one-round extraction argument needs replacing before adopting the mode.
+
+[SequentialMixed.lean](../../dsig-v2/lean/Dsig/Crypto/SequentialMixed.lean)
+proves the recurrence over a commutative ring, the root counts over an
+integral domain and the complete adaptive count. For n + 1 fixed rows and
+a specified last false diagonal, the number of accepting n-coin tuples
+times |C| is at most (n + 1) |C|ⁿ. The mixed message may be any function
+of the earlier coins. The result assumes a duplicate-free challenge list.
+
+### Does the same fold help Akita?
+
+[OuterLab](../../dsig-v2/crates/dsig-lattice-pcs/src/outer_lab.rs)
+knows the sum of the diagonals. For a linear round of arity r, keep the
+r − 1 fresh diagonals dᵢ and update Y by (cᵢ² − 1)dᵢ + cᵢ hᵢ. If the
+round sends its cross terms directly this could save (r − 1)(r − 2)/2
+ring elements, zero at r = 2. Across the direct rounds of the six
+[Lean schedules](../../dsig-v2/lean/Dsig/Crypto/OuterLabSound.lean)
+this models 1,068–2,136 B per proof. Committed rounds pay for an image
+of the terms and carry their digits. At r = 12 replacing five committed
+elements by 22 direct elements would add 9,078 B to that message.
+Revisit the schedule, grinding retries and extraction together. The
+sequential experiment has no effect on existing Akita or BinPcs receipts.
