@@ -857,6 +857,10 @@ mod hiding {
     use dsig_binfield::BIN_EXT_BYTES;
 
     fn sent_in_order(proof: &PointerLinkProof) -> Vec<BinExt> {
+        sent_for(proof, false)
+    }
+
+    fn sent_for(proof: &PointerLinkProof, shared: bool) -> Vec<BinExt> {
         let mut log = Vec::new();
         log.push(proof.rv);
         log.extend(proof.index_rounds.iter().flatten().copied());
@@ -876,12 +880,35 @@ mod hiding {
             log.extend(&h.coords);
             log.extend(&h.chunk);
             log.extend(&h.mirror);
-            log.extend(h.host_batch.rounds.iter().flatten().copied());
-            log.push(h.host_batch.value);
-            log.extend(h.ptr_batch.rounds.iter().flatten().copied());
-            log.push(h.ptr_batch.value);
+            if !shared {
+                log.extend(h.host_batch.rounds.iter().flatten().copied());
+                log.push(h.host_batch.value);
+                log.extend(h.ptr_batch.rounds.iter().flatten().copied());
+                log.push(h.ptr_batch.value);
+            }
+        }
+        if shared {
+            log.extend(proof.hosts[0].host_batch.rounds.iter().flatten().copied());
+            for h in &proof.hosts {
+                log.extend([h.host_batch.value, h.ptr_batch.value]);
+            }
         }
         log
+    }
+
+    #[test]
+    fn shared_segment_batches_hidden_roundtrip_and_view() {
+        let f = fixture(2);
+        let b = fixture(92);
+        let co = f.co.experimental_shared_batches();
+        let proof = harness::run(&f.layout, &f.words, &co, ZkPcsMode::Uniform, Cheat::default()).unwrap();
+        assert_eq!(sent_for(&proof.inner, true).len(), co.hidden_shape(&f.layout).sends);
+        harness::one_view_two_witnesses(&f.layout, &co, &f.words, &b.words, &|p| sent_for(p, true));
+        let err = harness::run_tampered(
+            &f.layout, &f.words, &co, ZkPcsMode::Uniform, Cheat::default(),
+            &|p| p.inner.hosts[0].host_batch.rounds[0][0] ^= BinExt::ONE,
+        ).unwrap_err();
+        assert!(err.starts_with("finish: "), "{err}");
     }
 
     #[test]
@@ -1067,4 +1094,44 @@ fn shared_host_ragged_dot_products() {
         claim = c0 ^ x * (claim ^ c2 ^ x * c2);
     }
     assert_eq!(claim, expected);
+}
+
+#[test]
+fn shared_segment_batches_roundtrip_and_keep_all_terminals() {
+    let mut f = fixture(73);
+    let (baseline, opening) = prove(&f, f.words.clone());
+    verify(&f, &baseline, &opening).unwrap();
+    let prior = f.co.hidden_shape(&f.layout);
+    let first_coin = |co: PointerLinkCo| {
+        let mut t = BinTranscript::new(b"shared-header");
+        co.bound().bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap().tau_b[0]
+    };
+    let old_coin = first_coin(f.co.clone());
+    f.co = f.co.experimental_shared_batches();
+    assert_ne!(old_coin, first_coin(f.co.clone()));
+    let after = f.co.hidden_shape(&f.layout);
+    assert_eq!(prior.products, after.products);
+    assert_eq!(prior.sends - after.sends, 2 * (6 + 8 + 6));
+    assert!(verify(&f, &baseline, &opening).is_err());
+    let (proof, opening) = prove(&f, f.words.clone());
+    let wire = proof.to_bytes();
+    assert_eq!(baseline.to_bytes().len() - wire.len(), (prior.sends - after.sends) * dsig_binfield::BIN_EXT_BYTES);
+    let decoded = PointerLinkProof::from_bytes(&wire).unwrap();
+    assert_eq!(decoded, proof);
+    verify(&f, &decoded, &opening).unwrap();
+    for k in 0..2 {
+        for host in [false, true] {
+            let mut changed = decoded.clone();
+            let hp = &mut changed.hosts[k];
+            let b = if host { &mut hp.host_batch } else { &mut hp.ptr_batch };
+            b.value ^= BinExt::ONE;
+            assert!(verify(&f, &changed, &opening).is_err());
+        }
+    }
+    let mut extra = decoded.clone();
+    extra.hosts[1].ptr_batch.rounds.push(vec![BinExt::ZERO; 2]);
+    assert!(verify(&f, &extra, &opening).is_err());
+    let mut wrong = f.words.clone();
+    wrong[host_word(&f, 1, 0, 2)] ^= 1;
+    assert!(check(&f, wrong).is_err());
 }

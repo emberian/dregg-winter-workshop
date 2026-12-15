@@ -1,5 +1,7 @@
 # From a private computation to a single authorized effect
 
+[Updated fixed-point book, transcript views and shared Arena measurements](fixed-point-fusion.md). The independent child receipt path provides a reference for authorized effects. Host-side child obligations remain open.
+
 The first general recursion milestone is an independently checkable transition that a host can consume once after the original participants leave. Use a funded order that either clears or expires. Reuse the same machinery for a job completion, a treasury action and an interchain settlement. Measure how much work and information survives each handoff.
 
 ## Where the program belongs

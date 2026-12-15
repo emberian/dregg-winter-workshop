@@ -1,7 +1,7 @@
 import PanZk.Zkvm.FixedPointSemVmSpec
 
 /-!
-# `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 13-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
+# `PanZk.Zkvm.FixedPointSemVmVerifier` — Single-Source 12-Region Closed Fixed-Point `SemVmZkProof` & `UniformPlan` Verifier Book
 
 Imports the mechanized soundness theorems and negative teeth from `PanZk.Zkvm.FixedPointSemVmSpec`
 and authors `fixedPointSemVmVerifierBook` (`fixed_point_semvm_verifier.sembook`) single-source in
@@ -18,7 +18,7 @@ open Dsig.BinField
 
 set_option autoImplicit false
 
-/-! ## 4. Single-Source Lean-Authored 13-Region `SemBook` (`fixedPointSemVmVerifierBook`) -/
+/-! ## 4. Single-Source Lean-Authored 12-Region `SemBook` (`fixedPointSemVmVerifierBook`) -/
 
 def domFpVk : BitVec 64 := 0x314B5650464D4553#64       -- "SEMFP_VK" / "SEMFPVK1"
 def domFpSettled : BitVec 64 := 0x31545350464D4553#64  -- "SEMFPST1"
@@ -183,18 +183,28 @@ def fpSponge17RowSrc : SemSrc := SP.regionC 2 "fp_sponge17_row" 1 26 do
   let ptr ← SP.hashAlloc isFinal (out.getD 0 z) (out.getD 1 z) (out.getD 2 z) (out.getD 3 z)
   SP.mux more r ptr
 
-/-- Region 4 (`fp_code_point_row`, `ncarry = 5`): verifies `UniformPlan.code_point(rho)` across
-all `j = 0 .. bitVars - 1` against the squeezed `ClaimBatch` challenges in `pSqueezed`. -/
-def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 5 do
+/-- Both hidden ClaimBatch and the public matrix fold use quadratic messages. -/
+def fpQuadraticStep (claimW rhoW msgW : List Nat) : SP (List Nat) := do
+  let r ← SP.extFromWords rhoW
+  let claim ← SP.extFromWords claimW
+  let m0 ← SP.extFromWords (msgW.take 5)
+  let m2 ← SP.extFromWords ((msgW.drop 5).take 5)
+  let rm2 ← SP.extMul r m2
+  SP.extToWords (← SP.extAdd m0 (← SP.extMul r (← SP.extLin 0 [(claim, 0), (m2, 0), (rm2, 0)])))
+
+/-- Region 4 checks the opening point and reduces the child ClaimBatch together.
+Every message consumes ten absorbed words and each rho starts a fresh 18-word
+squeeze block. No separate sumcheck routing or choice of recurrence. -/
+def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 10 do
   let one ← SP.const 1#64; let six ← SP.const 6#64
   let selfId ← SP.const 4#64
   let j ← SP.arg0; let bitVars ← SP.arg1
   let f0 ← SP.carryIn 0; let rowBits ← SP.carryIn 1
-  let pBatchRounds ← SP.carryIn 2; let pSqueezed ← SP.carryIn 3
+  let rhoPtr ← SP.carryIn 2; let msgPtr ← SP.carryIn 3
   let openMsgBase ← SP.carryIn 4
-
-  let (_, oChalWordOff) ← SP.consRead one (← SP.add pBatchRounds j)
-  let rhoJ ← arenaWordsDyn one (← SP.add (← SP.shl pSqueezed 1) oChalWordOff) 5
+  let claimW ← (List.range 5).mapM fun k => SP.carryIn (5+k)
+  let rhoJ ← arenaWordsDyn one rhoPtr 5
+  let nextW ← fpQuadraticStep claimW rhoJ (← arenaWordsDyn one msgPtr 10)
   let lt6 ← SP.ltu j six
   let sixPlusRow ← SP.add six rowBits
   let ltMid ← SP.ltu j sixPlusRow
@@ -206,8 +216,9 @@ def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 5 do
   SP.trapIf (← neqWords rhoJ claimedCoord)
 
   let j1 ← SP.addK j 1#64; let more ← SP.ltu j1 bitVars
-  let r ← SP.callNext more selfId j1 bitVars [f0, rowBits, pBatchRounds, pSqueezed, openMsgBase]
-  SP.mux more r j1
+  let r ← SP.callNext more selfId j1 bitVars
+    ([f0, rowBits, ← SP.addK rhoPtr 18#64, ← SP.addK msgPtr 10#64, openMsgBase] ++ nextW)
+  SP.mux more r (← packExt5 (← SP.isZero more) nextW)
 
 /-- Region 7 (`fp_vp_token_sink`): zero-column `ChannelCo` sink for verified child opening tokens. -/
 def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
@@ -234,13 +245,13 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let isRec := cw.getD 0 z; let aParamsOff := cw.getD 1 z; let aUnifOff := cw.getD 2 z
   let aStmtHdrOff := cw.getD 3 z; let stmtTotalWords := cw.getD 4 z
   let aProfOff := cw.getD 5 z; let aRootOff := cw.getD 6 z; let snapCell := cw.getD 7 z
-  let pBatchRounds := cw.getD 8 z; let aBatchValOff := cw.getD 9 z; let openMsgBase := cw.getD 10 z
+  let rhoOff := cw.getD 8 z; let aBatchValOff := cw.getD 9 z; let openMsgBase := cw.getD 10 z
   let multiples := cw.getD 11 z; let certQrom := cw.getD 12 z; let certRbr := cw.getD 13 z
   let childCops := cw.getD 14 z; let hasVp := cw.getD 15 z
   let vpDig := (cw.drop 16).take 4
   let cPre := (cw.drop 20).take 4; let cPost := (cw.drop 24).take 4
   let recVpBus48 := (cw.drop 28).take 6; let recMatAcc := (cw.drop 34).take 4
-  let padA := cw.getD 38 z; let padB := cw.getD 39 z
+  let batchCell := cw.getD 38 z; let padB := cw.getD 39 z
 
   -- 1. Child `SemVmStatement` reconstruction & self-VK / leaf-VK check in `pAbsorbed`.
   let selfBook ← readCells one (← SP.const 8#64) 3
@@ -322,7 +333,18 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let openHead35 ← arenaWordsDyn one openMsgBase 35
   let fiveBv ← mul5NoMulSP bitVars
   let openTail5 ← arenaWordsDyn one (← SP.add openMsgBase (← SP.addK fiveBv 35#64)) 5
-  let _ ← SP.callC one cpId z bitVars [f0, rowBits, pBatchRounds, pSqueezed, openMsgBase]
+  -- Terminal weight, initial claim and offset remain inputs to this relation.
+  -- The child now has exactly bitVars rounds ending immediately before its own value.
+  let batch ← readCells one batchCell 8
+  let msgWords ← SP.shl fiveBv 1
+  let msgPtr ← SP.add pAbsorbed (← SP.sub aBatchValOff msgWords)
+  let rhoPtr ← SP.add (← SP.shl pSqueezed 1) rhoOff
+  let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ batch.take 5)
+  let red ← SP.extFromWords (← unpackExt5 one redPtr)
+  let weight ← SP.extFromWords ((batch.drop 5).take 5)
+  let offset ← SP.extFromWords ((batch.drop 10).take 5)
+  let diff ← SP.extAdd red (← SP.extAdd (← SP.extMul (← SP.extFromWords batchVal5) weight) offset)
+  SP.trapIf (← orAll [← SP.ltu aBatchValOff msgWords, ← extNonZeroMask diff, ← SP.neZero (batch.getD 15 z)])
   let openLen ← SP.addK fiveBv 40#64
   let openPtr ← SP.callC one spId openMsgBase openLen (List.replicate 25 z ++ [← SP.const 0x2E#64])
   let (od0, od1, od2, od3) ← SP.hashRead one openPtr
@@ -345,7 +367,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
 
   SP.trapIf (← orAll [← SP.isZero okRec, ← SP.isZero okVpF, ← SP.isZero okStLen,
     badStBytes, badBook, badOutcome, badRecPin, badPlan, badOpen, badChain,
-    ← SP.neZero padA, ← SP.neZero padB])
+    ← SP.neZero padB])
 
   let vpMid ← ts12Al (vpAcc.getD 0 z) (vpAcc.getD 1 z) (vpAcc.getD 2 z) (vpAcc.getD 3 z) cs0 cs1 cs2 cs3
   let nextVpAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
@@ -413,90 +435,33 @@ def fpCoprocessorChainRowSrc : SemSrc := SP.regionC 5 "fp_coprocessor_chain_row"
   let r ← SP.callNext more selfId g1 nCops [isLast, nextRun, nextBase, pCops, pAbsorbed, pSqueezed]
   SP.mux more r nextBase
 
-/-- Reuse `SemVmQueryPhase` sumcheck & `CarriedMatrixClaim` RLC regions shifted to region IDs `6, 8..12`. -/
-def fpSumcheckRoundSrc : SemSrc := SP.regionC 8 "fp_sumcheck_round" 1 9 do
-  let one ← SP.const 1#64; let z ← SP.const 0#64; let four ← SP.const 4#64
-  let selfId ← SP.const 8#64
+/-- Quadratic public matrix fold. -/
+def fpSumcheckRoundSrc : SemSrc := SP.regionC 8 "fp_sumcheck_round" 1 7 do
+  let one ← SP.const 1#64; let selfId ← SP.const 8#64
   let t ← SP.arg0; let nRounds ← SP.arg1
   let claimW ← (List.range 5).mapM SP.carryIn
-  let mode ← SP.carryIn 5; let pRounds ← SP.carryIn 6
-  let pAbsorbed ← SP.carryIn 7; let pSqueezed ← SP.carryIn 8
-  SP.trapIf (← SP.isZero (← SP.ltu mode four))
-  let (aMsgOff, oChalWordOff) ← SP.consRead one (← SP.add pRounds t)
-  let r ← SP.extFromWords (← arenaWordsDyn one (← SP.add (← SP.shl pSqueezed 1) oChalWordOff) 5)
-  let msgW ← arenaWordsDyn one (← SP.add pAbsorbed aMsgOff) 15
-  let m0 ← SP.extFromWords (msgW.take 5)
-  let m1 ← SP.extFromWords ((msgW.drop 5).take 5)
-  let m2 ← SP.extFromWords ((msgW.drop 10).take 5)
-  let claim ← SP.extFromWords claimW
-  let rc2 ← SP.extMul r m1
-  let out0 ← SP.extAdd m0 (← SP.extMul r (← SP.extLin 0 [(claim, 0), (m1, 0), (rc2, 0)]))
-  let d10 ← SP.extAdd m1 m0
-  let c2_1 ← SP.extLinC 0 [(claim, 0, scK1), (d10, 0, scK2)]
-  let out1 ← SP.extAdd m0 (← SP.extMul r (← SP.extAdd claim (← SP.extMul c2_1 (← SP.extLin 1 [(r, 0)]))))
-  let s3 ← SP.extLin 0 [(claim, 0), (m1, 0), (m2, 0)]
-  let a3 ← SP.extLinC 0 [(s3, 0, scK2)]
-  let a2 ← SP.extLinC 0 [(c2_1, 0, 1), (a3, 0, BinExt320.ofWords 3 0 0 0 0)]
-  let a1 ← SP.extLin 0 [(claim, 0), (a2, 0), (a3, 0)]
-  let out2 ← SP.extAdd m0 (← SP.extMul r (← SP.extAdd a1 (← SP.extMul r (← SP.extAdd a2 (← SP.extMul r a3)))))
-  let out3 ← SP.extAdd m0 (← SP.extMul r (← SP.extAdd s3 (← SP.extMul r (← SP.extAdd m1 (← SP.extMul r m2)))))
-  let w0 ← SP.extToWords out0; let w1 ← SP.extToWords out1
-  let w2 ← SP.extToWords out2; let w3 ← SP.extToWords out3
-  let isM1 ← SP.eq mode one; let isM2 ← SP.eq mode (← SP.const 2#64); let isM3 ← SP.eq mode (← SP.const 3#64)
-  let nextW ← (List.range 5).mapM fun k => do
-    SP.mux isM3 (w3.getD k z) (← SP.mux isM2 (w2.getD k z) (← SP.mux isM1 (w1.getD k z) (w0.getD k z)))
+  let msgPtr ← SP.carryIn 5; let rhoPtr ← SP.carryIn 6
+  let rhoW ← arenaWordsDyn one rhoPtr 5
+  let nextW ← fpQuadraticStep claimW rhoW (← arenaWordsDyn one msgPtr 10)
   let t1 ← SP.addK t 1#64; let more ← SP.ltu t1 nRounds; let fin ← SP.isZero more
-  let rNext ← SP.callNext more selfId t1 nRounds (nextW ++ [mode, pRounds, pAbsorbed, pSqueezed])
+  let rNext ← SP.callNext more selfId t1 nRounds (nextW ++ [← SP.addK msgPtr 10#64, ← SP.addK rhoPtr 18#64])
   SP.mux more rNext (← packExt5 fin nextW)
 
-def fpSumcheckLoopSrc : SemSrc := SP.regionC 6 "fp_sumcheck_loop" 1 3 do
-  let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
-  let selfId ← SP.const 6#64; let roundId ← SP.const 8#64
-  let idx ← SP.arg0; let nSc ← SP.arg1
-  let pSc ← SP.carryIn 0; let pAbsorbed ← SP.carryIn 1; let pSqueezed ← SP.carryIn 2
-  let sw ← readCells one (← SP.add pSc (← mul6SP idx)) 6
-  let mode := sw.getD 0 z; let nRounds := sw.getD 1 z; let pRounds := sw.getD 2 z
-  let initCell := sw.getD 3 z; let valAOff := sw.getD 4 z; let wtCell := sw.getD 5 z
-  let offCell := sw.getD 6 z; let zInit := sw.getD 7 z; let aInitOff := sw.getD 8 z
-  let chkAInit := sw.getD 9 z; let p0 := sw.getD 10 z; let p1 := sw.getD 11 z
-  let initW := (← readCells one initCell 3).take 5
-  let initStreamW ← arenaWordsDyn one (← SP.add pAbsorbed aInitOff) 5
-  let redPtr ← SP.callC one roundId z nRounds (initW ++ [mode, pRounds, pAbsorbed, pSqueezed])
-  let red ← SP.extFromWords (← unpackExt5 one redPtr)
-  let valA ← SP.extFromWords (← arenaWordsDyn one (← SP.add pAbsorbed valAOff) 5)
-  let wtB ← SP.extFromWords ((← readCells one wtCell 3).take 5)
-  let offC ← SP.extFromWords ((← readCells one offCell 3).take 5)
-  let diff ← SP.extAdd red (← SP.extAdd (← SP.extMul valA wtB) offC)
-  SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nRounds), ← SP.isZero (← SP.ltu zInit two),
-    ← SP.isZero (← SP.ltu chkAInit two), ← SP.neZero p0, ← SP.neZero p1,
-    ← SP.and (← SP.bit0 zInit) (← neqWords initW [z, z, z, z, z]),
-    ← SP.and (← SP.bit0 chkAInit) (← neqWords initW initStreamW),
-    ← extNonZeroMask diff])
-  let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nSc
-  let r ← SP.callNext more selfId idx1 nSc [pSc, pAbsorbed, pSqueezed]
-  SP.mux more r idx1
-
-def fpEqCoordRowSrc : SemSrc := SP.regionC 11 "fp_eq_coord_row" 1 11 do
+def fpEqCoordRowSrc : SemSrc := SP.regionC 11 "fp_eq_coord_row" 1 7 do
   let one ← SP.const 1#64; let selfId ← SP.const 11#64
   let j ← SP.arg0; let nVars ← SP.arg1
   let prodW ← (List.range 5).mapM SP.carryIn
-  let curPtOff ← SP.carryIn 5; let curRsOff ← SP.carryIn 6; let pRounds ← SP.carryIn 7
-  let k1Flag ← SP.carryIn 8; let pAbsorbed ← SP.carryIn 9; let pSqueezed ← SP.carryIn 10
-  let riW ← arenaWordsDyn one (← SP.add pAbsorbed curPtOff) 5
+  let curPtOff ← SP.carryIn 5; let curRsOff ← SP.carryIn 6
+  let riW ← arenaWordsDyn one curPtOff 5
   let rsW ← arenaWordsDyn one curRsOff 5
-  let multiMask ← SP.isZero k1Flag
-  let (_, oChalOff) ← SP.consRead multiMask (← SP.add pRounds j)
-  let chalW ← arenaWordsDyn multiMask (← SP.add (← SP.shl pSqueezed 1) oChalOff) 5
-  SP.trapIf (← SP.or (← SP.and (← SP.bit0 k1Flag) (← neqWords rsW riW))
-    (← SP.and multiMask (← neqWords rsW chalW)))
   let eq1 ← SP.extLin 1 [(← SP.extFromWords riW, 0), (← SP.extFromWords rsW, 0)]
   let nextW ← SP.extToWords (← SP.extMul (← SP.extFromWords prodW) eq1)
   let j1 ← SP.addK j 1#64; let more ← SP.ltu j1 nVars; let fin ← SP.isZero more
   let r ← SP.callNext more selfId j1 nVars
-    (nextW ++ [← SP.addK curPtOff 5#64, ← SP.addK curRsOff 5#64, pRounds, k1Flag, pAbsorbed, pSqueezed])
+    (nextW ++ [← SP.addK curPtOff 5#64, ← SP.addK curRsOff 18#64])
   SP.mux more r (← packExt5 fin nextW)
 
-def fpRlcClaimRowSrc : SemSrc := SP.regionC 10 "fp_rlc_claim_row" 1 27 do
+def fpRlcClaimRowSrc : SemSrc := SP.regionC 10 "fp_rlc_claim_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64
   let selfId ← SP.const 10#64; let eqId ← SP.const 11#64
   let i ← SP.arg0; let kClaims ← SP.arg1
@@ -504,67 +469,77 @@ def fpRlcClaimRowSrc : SemSrc := SP.regionC 10 "fp_rlc_claim_row" 1 27 do
   let alphaPowW ← (List.range 5).mapM fun k => SP.carryIn (5 + k)
   let rlcVW ← (List.range 5).mapM fun k => SP.carryIn (10 + k)
   let wAtW ← (List.range 5).mapM fun k => SP.carryIn (15 + k)
-  let nVars ← SP.carryIn 20; let curClaimOff ← SP.carryIn 21; let pRStarCell ← SP.carryIn 22
-  let pRounds ← SP.carryIn 23; let pAbsorbed ← SP.carryIn 24; let pSqueezed ← SP.carryIn 25
-  let fiveNVars ← SP.carryIn 26
-  let viW ← arenaWordsDyn one (← SP.add pAbsorbed (← SP.add curClaimOff fiveNVars)) 5
+  let nVars ← SP.carryIn 20; let curClaimOff ← SP.carryIn 21; let rhoBase ← SP.carryIn 22
+  let fiveNVars ← SP.carryIn 23; let msgPtr ← SP.carryIn 24
+  let viW ← arenaWordsDyn one (← SP.add curClaimOff fiveNVars) 5
   let eqPtr ← SP.callC one eqId z nVars
-    ([one, z, z, z, z] ++ [curClaimOff, ← SP.shl pRStarCell 1, pRounds, z, pAbsorbed, pSqueezed])
+    ([one, z, z, z, z] ++ [curClaimOff, rhoBase])
   let alpha ← SP.extFromWords alphaW; let alphaPow ← SP.extFromWords alphaPowW
   let nextRlcVW ← SP.extToWords (← SP.extAdd (← SP.extFromWords rlcVW) (← SP.extMul alphaPow (← SP.extFromWords viW)))
   let nextWAtW ← SP.extToWords (← SP.extAdd (← SP.extFromWords wAtW) (← SP.extMul alphaPow (← SP.extFromWords (← unpackExt5 one eqPtr))))
   let nextAlphaPowW ← SP.extToWords (← SP.extMul alphaPow alpha)
   let i1 ← SP.addK i 1#64; let more ← SP.ltu i1 kClaims; let fin ← SP.isZero more
+  let nextClaim ← SP.add curClaimOff (← SP.addK fiveNVars 5#64)
+  SP.trapIf (← SP.and fin (← neqWords [nextClaim] [msgPtr]))
   let r ← SP.callNext more selfId i1 kClaims
     (alphaW ++ nextAlphaPowW ++ nextRlcVW ++ nextWAtW ++
-      [nVars, ← SP.add curClaimOff (← SP.addK fiveNVars 5#64), pRStarCell, pRounds, pAbsorbed, pSqueezed, fiveNVars])
+      [nVars, nextClaim, rhoBase, fiveNVars, msgPtr])
   SP.mux more r (← SP.consAlloc fin (← packExt5 fin nextRlcVW) (← packExt5 fin nextWAtW))
 
-def fpRStarHashRowSrc : SemSrc := SP.regionC 12 "fp_rstar_hash_row" 1 5 do
-  let one ← SP.const 1#64; let z ← SP.const 0#64; let selfId ← SP.const 12#64
+def fpRStarHashRowSrc : SemSrc := SP.regionC 6 "fp_rstar_hash_row" 1 6 do
+  let one ← SP.const 1#64; let z ← SP.const 0#64; let selfId ← SP.const 6#64
   let j ← SP.arg0; let nVars ← SP.arg1
-  let acc ← (List.range 4).mapM SP.carryIn; let curRsOff ← SP.carryIn 4
+  let acc ← (List.range 4).mapM SP.carryIn; let curRsOff ← SP.carryIn 4; let stride ← SP.carryIn 5
   let rsW ← arenaWordsDyn one curRsOff 5
   let nextAcc := (← spongeState (acc ++ [j] ++ rsW) stmtDomain).take 4
   let j1 ← SP.addK j 1#64; let more ← SP.ltu j1 nVars; let fin ← SP.isZero more
-  let r ← SP.callNext more selfId j1 nVars (nextAcc ++ [← SP.addK curRsOff 5#64])
+  let r ← SP.callNext more selfId j1 nVars (nextAcc ++ [← SP.add curRsOff stride, stride])
   SP.mux more r (← SP.hashAlloc fin (nextAcc.getD 0 z) (nextAcc.getD 1 z) (nextAcc.getD 2 z) (nextAcc.getD 3 z))
 
 def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let four ← SP.const 4#64
   let selfId ← SP.const 9#64; let roundId ← SP.const 8#64
-  let rlcId ← SP.const 10#64; let eqId ← SP.const 11#64; let rsHashId ← SP.const 12#64
+  let rlcId ← SP.const 10#64; let rsHashId ← SP.const 6#64
   let g ← SP.arg0; let nGroups ← SP.arg1
   let acc ← (List.range 4).mapM SP.carryIn
   let pGroups ← SP.carryIn 4; let pAbsorbed ← SP.carryIn 5; let pSqueezed ← SP.carryIn 6
-  let gw ← readCells one (← SP.add pGroups (← mul9SP g)) 9
-  let mId := gw.take 6; let kindLen := gw.getD 6 z
-  let kt0 := gw.getD 7 z; let kt1 := gw.getD 8 z; let kt2 := gw.getD 9 z
-  let nVars := gw.getD 10 z; let kClaims := gw.getD 11 z; let aHeadOff := gw.getD 12 z
-  let oAlphaOff := gw.getD 13 z; let pRounds := gw.getD 14 z; let pRsCell := gw.getD 15 z
-  let aFvalOff := gw.getD 16 z; let pad0 := gw.getD 17 z
+  -- The host supplies offsets, not a second copy of the transcript header.
+  let gw ← readCells one (← SP.add pGroups (← SP.shl g 1)) 2
+  let kindLen := gw.getD 0 z; let aHeadOff := gw.getD 1 z
+  let oAlphaOff := gw.getD 2 z; let aFvalOff := gw.getD 3 z
   let hdrW ← arenaWordsDyn one (← SP.add pAbsorbed aHeadOff) 11
-  let bKl1 ← SP.and (← SP.eq kindLen one) (← neqWords ((hdrW.drop 6).take 3) [kt0, nVars, kClaims])
-  let bKl2 ← SP.and (← SP.eq kindLen (← SP.const 2#64)) (← neqWords ((hdrW.drop 6).take 4) [kt0, kt1, nVars, kClaims])
-  let bKl3 ← SP.and (← SP.eq kindLen (← SP.const 3#64)) (← neqWords ((hdrW.drop 6).take 5) [kt0, kt1, kt2, nVars, kClaims])
+  let mId := hdrW.take 6; let kt0 := hdrW.getD 6 z
+  let short ← SP.eq kindLen one; let long ← SP.eq kindLen (← SP.const 3#64)
+  let kt1 ← SP.mux short z (hdrW.getD 7 z)
+  let kt2 ← SP.mux long (hdrW.getD 8 z) z
+  let nVars ← SP.mux short (hdrW.getD 7 z) (← SP.mux long (hdrW.getD 9 z) (hdrW.getD 8 z))
+  let kClaims ← SP.mux short (hdrW.getD 8 z) (← SP.mux long (hdrW.getD 10 z) (hdrW.getD 9 z))
   let aClaimsOff ← SP.add aHeadOff (← SP.addK kindLen 8#64)
   let fiveNVars ← mul5NoMulSP nVars
-  let pRsWord0 ← SP.shl pRsCell 1
   let fvalW ← arenaWordsDyn one (← SP.add pAbsorbed aFvalOff) 5
   let isK1 ← SP.eq kClaims one; let isMulti ← SP.ltu one kClaims
-  let _ ← SP.callC isK1 eqId z nVars ([one, z, z, z, z] ++ [aClaimsOff, pRsWord0, pRounds, one, pAbsorbed, pSqueezed])
+  let claimPtr ← SP.add pAbsorbed aClaimsOff
+  let msgWords ← SP.shl fiveNVars 1
+  let msgPtr ← SP.add pAbsorbed (← SP.sub aFvalOff msgWords)
+  let rhoPtr ← SP.addK (← SP.add (← SP.shl pSqueezed 1) oAlphaOff) 18#64
+  SP.trapIf (← orAll [← SP.and isMulti (← SP.ltu aFvalOff msgWords),
+    ← SP.and isK1 (← neqWords [aFvalOff] [← SP.add aClaimsOff (← SP.addK fiveNVars 5#64)])])
+  -- The root point is a view of existing transcript words. A singleton
+  -- inherits the absorbed input. A fold uses exactly its round challenges.
+  let pointBase ← SP.mux isK1 claimPtr rhoPtr
+  let pointStride ← SP.mux isK1 (← SP.const 5#64) (← SP.const 18#64)
   let badK1 ← SP.and isK1 (← neqWords fvalW (← arenaWordsDyn isK1 (← SP.add pAbsorbed (← SP.add aClaimsOff fiveNVars)) 5))
   let alphaW ← arenaWordsDyn isMulti (← SP.add (← SP.shl pSqueezed 1) oAlphaOff) 5
   let pairPtr ← SP.callC isMulti rlcId z kClaims
-    (alphaW ++ [one, z, z, z, z] ++ List.replicate 10 z ++ [nVars, aClaimsOff, pRsCell, pRounds, pAbsorbed, pSqueezed, fiveNVars])
+    (alphaW ++ [one, z, z, z, z] ++ List.replicate 10 z ++ [nVars, claimPtr, rhoPtr, fiveNVars, msgPtr])
   let (pRlc, pWAt) ← SP.consRead isMulti pairPtr
-  let redPtr ← SP.callC isMulti roundId z nVars ((← unpackExt5 isMulti pRlc) ++ [z, pRounds, pAbsorbed, pSqueezed])
+  let redPtr ← SP.callC isMulti roundId z nVars ((← unpackExt5 isMulti pRlc) ++ [msgPtr, rhoPtr])
   let diff ← SP.extAdd (← SP.extFromWords (← unpackExt5 isMulti redPtr))
     (← SP.extMul (← SP.extFromWords fvalW) (← SP.extFromWords (← unpackExt5 isMulti pWAt)))
   SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nVars), ← SP.isZero (← SP.ltu z kClaims),
-    ← SP.isZero (← SP.ltu z kindLen), ← SP.isZero (← SP.ltu kindLen four), ← SP.neZero pad0,
-    ← neqWords (hdrW.take 6) mId, bKl1, bKl2, bKl3, badK1, ← SP.and isMulti (← extNonZeroMask diff)])
-  let rsDigPtr ← SP.callC one rsHashId z nVars [z, z, z, z, pRsWord0]
+    ← SP.isZero (← SP.ltu z kindLen), ← SP.isZero (← SP.ltu kindLen four),
+    badK1, ← SP.and isMulti (← extNonZeroMask diff)])
+  let rsDigPtr ← SP.callC one rsHashId z nVars [z, z, z, z, pointBase, pointStride]
   let (rd0, rd1, rd2, rd3) ← SP.hashRead one rsDigPtr
   let nextAcc := (← spongeState (acc ++ mId ++ [kindLen, kt0, kt1, kt2, nVars, kClaims, rd0, rd1, rd2, rd3] ++ fvalW) stmtDomain).take 4
   let g1 ← SP.addK g 1#64; let more ← SP.ltu g1 nGroups; let fin ← SP.isZero more
@@ -621,8 +596,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let (po0, po1, po2, po3) ← SP.hashRead one pPo
 
   let _ ← SP.callC one (← SP.const 5#64) z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
-  let hasSc ← SP.neZero nSc
-  let _ ← SP.callC hasSc (← SP.const 6#64) z nSc [pSc, pAbsorbed, pSqueezed]
+  SP.trapIf (← SP.or (← SP.neZero nSc) (← SP.neZero pSc))
   let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, pSqueezed]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr
 
@@ -654,8 +628,8 @@ def fixedPointSemVmVerifierBook : SemBook :=
     hashKind := .turboShake12
     rootMode := .arenaHashPtr
     srcs := [fpEntrySrc, fpDuplexRowSrc, fpSponge17RowSrc, fpChildPlanRowSrc, fpCodePointRowSrc,
-      fpCoprocessorChainRowSrc, fpSumcheckLoopSrc, fpVpTokenSinkSrc, fpSumcheckRoundSrc,
-      fpGroupLoopSrc, fpRlcClaimRowSrc, fpEqCoordRowSrc, fpRStarHashRowSrc] }
+      fpCoprocessorChainRowSrc, fpRStarHashRowSrc, fpVpTokenSinkSrc, fpSumcheckRoundSrc,
+      fpGroupLoopSrc, fpRlcClaimRowSrc, fpEqCoordRowSrc] }
 
 /-- Emit `fixed_point_semvm_verifier.sembook` to `outDir`. -/
 def emitFixedPointSemVmVerifierArtifacts (outDir : String) : IO Unit := do

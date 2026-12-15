@@ -680,3 +680,55 @@ in about 0.83M products and 59k permutations with a proof of about 0.7 MB): 855,
 
 Not done: the same change for the adjacent and static links (values per port and column) and
 for the permutations in place (25 values per port and boundary); the hiding link.
+
+## Experiment with one segment sumcheck per link
+
+`PointerLinkCo::experimental_shared_batches()` keeps the index, target batches,
+host row sumchecks and their finals. It changes the transcript domain and defers
+the host and pointer segment batches until **all** row finals are absorbed.
+In a test build of SemVM, `DSIG_SHARED_ARENA=1` selects this only for the
+hiding Arena link. Both sides must choose the same mode before allocating pads.
+
+For each segment group $g$, draw independent challenges $b_g$ and $c_g$.
+Use $b_g$ in the existing power batch over that segment's linear claims to
+obtain weights $W_g$, folded values $M_g$ and claimed dot product $v_g$.
+Write $n_g$ for its free variable count and $n$ for the maximum. Just before
+round $i$ (zero based), draw the fresh $c_g$ and add every $c_g v_g$ with $n_g = n-i$ to the running
+claim. Send two evaluations of the summed quadratic for all active groups.
+At the end, include any zero-variable groups and check against
+
+$$
+\sum_g c_g W_g(r_{n-n_g},\ldots,r_{n-1})
+          M_g(r_{n-n_g},\ldots,r_{n-1}).
+$$
+
+The verifier computes each weight evaluation itself. Each terminal $M_g$
+still goes to the slab at the lifted point with its own shared coordinates.
+No table gets an extra dummy Boolean dimension, which would sum to zero in
+characteristic two. The prover retains all host folds until this pass starts.
+The existing wire codec puts the joint rounds in the first host batch, with
+every other segment batch storing an empty round list and its terminal value.
+The verifier checks those lengths. Actual inner savings are
+$80(\sum_g n_g - n)$ bytes, excluding any changes in the slab opening.
+The cost model for fully shared hosts also removes redundant list headers
+and combines row rounds. Neither saving is counted here.
+
+An interactive error accounting check for this stage alone works as follows.
+Condition on committed tables and fixed row finals. Pick a segment with a
+false linear claim. Its batched discrepancy is a nonzero polynomial in $b_g$
+of degree at most the claim count minus one. Choose the first dimension
+with a false claim. When its groups enter, draw fresh $c_g$ **after** fixing
+the preceding rounds. This timing matters because in characteristic two a
+constant offset to a round polynomial cancels in its Boolean sum. A nonzero
+discrepancy is canceled at an insertion only with probability at most $1/|E|$.
+Between insertions each round with nonzero discrepancy has a nonzero difference
+polynomial of degree at most two, giving at most $2n/|E|$ total round error
+conditional on binding the terminal values. The padded channel and transcript-derived challenges still require
+composed analysis. The two-witness test exercises a fixed view before opening.
+
+Run from the repository root with a warm test build.
+
+```sh
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-slab --lib -- pointer_link::tests
+DSIG_THREADS=2 DSIG_SHARED_ARENA=1 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- gigacircuit_sparse_ram_qrom148 --nocapture
+```

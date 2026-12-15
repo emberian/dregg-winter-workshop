@@ -50,10 +50,89 @@ fn word(b: &[u8]) -> u64 {
     u64::from_le_bytes(b[..8].try_into().unwrap())
 }
 
+fn subprocess(role: &str) -> std::process::Child {
+    let child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "anchor_powercall::stitched::funded_stitched_service",
+            "--nocapture",
+        ])
+        .env("DRG_SHARD_TEST_WORKER", role)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+}
+
+// Independent consumer of the host-selected environment and both worker
+// outputs. EOF is part of the fixed two-shard frame.
+fn verify_from_pipe() {
+    use std::io::Read;
+    let mut pipe = std::io::stdin().lock();
+    let mut env = [0; 48];
+    pipe.read_exact(&mut env).unwrap();
+    let (plan, end) = Sharder::partition_continuations(env, &[INPUT], 4, 1).unwrap();
+    let mut shards = vec![];
+    for spec in plan {
+        let mut wire = [0; 32];
+        pipe.read_exact(&mut wire).unwrap();
+        assert_eq!(word(&wire), spec.egress[0].state_val);
+        let n = usize::try_from(word(&wire[24..])).unwrap();
+        assert!(n <= 2 * 1024 * 1024);
+        let mut body = vec![0; n];
+        pipe.read_exact(&mut body).unwrap();
+        let proof = SemVmZkProof::from_bytes(&body).unwrap();
+        eprintln!("worker={} proof_bytes={n}", spec.shard_index);
+        let statement = SemVmStatement {
+            entry_region: 0,
+            arg0: 0,
+            arg1: 0,
+            fuel_limit: 1 << 24,
+            pre_root: [0; 4],
+            ret0: word(&wire[8..]),
+            fuel_out: word(&wire[16..]),
+            outcome: SemOutcome::Ok,
+            settled_root: megacircuit_shard_settled_root(
+                spec.shard_index,
+                &spec.ingress,
+                &spec.egress,
+                &env,
+            ),
+        };
+        shards.push(MegacircuitShardProof {
+            shard_index: spec.shard_index,
+            env_root: env,
+            ingress: spec.ingress,
+            egress: spec.egress,
+            statement,
+            backend: ShardBackendProof::HidingZk {
+                profile: PROFILE,
+                proof,
+            },
+        });
+    }
+    assert_eq!(pipe.read(&mut [0]).unwrap(), 0);
+    let stitched = StitchedMegacircuitProof {
+        env_root: env,
+        external_ingress: vec![INPUT],
+        external_egress: end,
+        shards,
+        tree_fold_levels: vec![],
+    };
+    Sharder::verify_stitched_with_policy(&env, Some(PROFILE), None, &stitched).unwrap();
+    std::io::stdout()
+        .write_all(b"DRG-VERIFIED-SERVICE")
+        .unwrap();
+}
+
 #[test]
 fn funded_stitched_service() {
     if let Ok(worker) = std::env::var("DRG_SHARD_TEST_WORKER") {
         use std::io::Read;
+        if worker == "verify" {
+            return verify_from_pipe();
+        }
         let index: usize = worker.parse().unwrap();
         let mut input = [0; 56];
         std::io::stdin().read_exact(&mut input).unwrap();
@@ -117,19 +196,9 @@ fn funded_stitched_service() {
     let (plan, end) = Sharder::partition_continuations(env, &[INPUT], 4, 1).unwrap();
     assert_eq!(plan.len(), 2);
     let mut state = INPUT.state_val;
-    let mut shards = vec![];
+    let mut receipts = Vec::new();
     for spec in plan {
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "anchor_powercall::stitched::funded_stitched_service",
-                "--nocapture",
-            ])
-            .env("DRG_SHARD_TEST_WORKER", spec.shard_index.to_string())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut child = subprocess(&spec.shard_index.to_string());
         child
             .stdin
             .take()
@@ -148,54 +217,23 @@ fn funded_stitched_service() {
         state = word(wire);
         assert_eq!(state, spec.egress[0].state_val);
         let n = word(&wire[24..]) as usize;
-        let proof = SemVmZkProof::from_bytes(&wire[32..32 + n]).unwrap();
-        eprintln!("worker={} proof_bytes={n}", spec.shard_index);
-        let statement = SemVmStatement {
-            entry_region: 0,
-            arg0: 0,
-            arg1: 0,
-            fuel_limit: 1 << 24,
-            pre_root: [0; 4],
-            ret0: word(&wire[8..]),
-            fuel_out: word(&wire[16..]),
-            outcome: SemOutcome::Ok,
-            settled_root: megacircuit_shard_settled_root(
-                spec.shard_index,
-                &spec.ingress,
-                &spec.egress,
-                &env,
-            ),
-        };
-        shards.push(MegacircuitShardProof {
-            shard_index: spec.shard_index,
-            env_root: env,
-            ingress: spec.ingress,
-            egress: spec.egress,
-            statement,
-            backend: ShardBackendProof::HidingZk {
-                profile: PROFILE,
-                proof,
-            },
-        });
+        receipts.extend_from_slice(&wire[..32 + n]);
     }
     let result = response(end[0], &job.request_port_commit48);
-    let stitched = StitchedMegacircuitProof {
-        env_root: env,
-        external_ingress: vec![INPUT],
-        external_egress: end,
-        shards,
-        tree_fold_levels: vec![],
-    };
     let check = |_, req: &Digest48, resp: &Digest48, value| {
-        value == 0
-            && *resp == result
-            && Sharder::verify_stitched_with_policy(
-                &environment(req, &scope),
-                Some(PROFILE),
-                None,
-                &stitched,
-            )
-            .is_ok()
+        let expected = environment(req, &scope);
+        if expected != env || value != 0 || *resp != result {
+            return false;
+        }
+        let mut verifier = subprocess("verify");
+        {
+            let mut pipe = verifier.stdin.take().unwrap();
+            pipe.write_all(&expected).unwrap();
+            pipe.write_all(&receipts).unwrap();
+        }
+        let output = verifier.wait_with_output().unwrap();
+        let ack = b"DRG-VERIFIED-SERVICE";
+        output.status.success() && output.stdout.windows(ack.len()).any(|w| w == ack)
     };
     assert!(portal
         .fulfill_powercall(other.soon_id, 0, result, check)

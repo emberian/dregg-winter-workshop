@@ -406,7 +406,6 @@ struct ChildArenaEntry {
     is_recursive: bool,
     trace: ExtractedChildZkTrace,
     commitment_root: BinDigest,
-    batch_round_msgs: Vec<[BinExt; 2]>,
     certified_qrom_bits: u64,
     certified_rbr_bits: u64,
     vp_settled_root: Option<[u64; 4]>,
@@ -417,20 +416,10 @@ struct ChildArenaEntry {
     twist_trace: Option<ExtractedTwistTrace>,
 }
 
-struct RecordedFpSumcheck {
-    mode: u64,
-    rounds: Vec<(usize, usize)>,
-    init_claim: BinExt,
-    final_val_a_off: usize,
-    weight_b: BinExt,
-    offset_c: BinExt,
-}
-
 struct RecordedFpGroup {
     summary: FoldedMatrixGroupSummary,
     a_head_off: usize,
     o_alpha_off: usize,
-    rounds: Vec<(usize, usize)>,
     a_fval_off: usize,
 }
 
@@ -453,7 +442,6 @@ fn build_fixed_point_arena(
     settled_root: [u64; 4],
     tap: &DuplexTap,
     children: &[ChildArenaEntry],
-    sumchecks: &[RecordedFpSumcheck],
     groups: &[RecordedFpGroup],
 ) -> Vec<u64> {
     let (_, profile, target) = encode_budget_word(budget).expect("validated budget");
@@ -521,18 +509,19 @@ fn build_fixed_point_arena(
     }
     let p_squeezed = alloc_even(&mut arena, &sq_words);
 
-    // 5. Per-child `ClaimBatch` round tables, opening message buffers, descriptors (`20` cells = `40` words),
+    // 5. Per-child `ClaimBatch` scalar inputs, opening message buffers, descriptors (`20` cells = `40` words),
     //    and flattened coprocessor steps (`5` cells = `10` words per coprocessor).
     let mut child_words = Vec::with_capacity(40 * children.len());
     let mut cop_words = Vec::new();
     let mut total_cops = 0usize;
     for (c, &snap_cell) in children.iter().zip(&child_snap_cells) {
-        let mut br_w = Vec::with_capacity(2 * c.trace.batch_rounds.len());
-        for &(am, oc) in &c.trace.batch_rounds {
-            br_w.push(am as u64);
-            br_w.push(oc as u64);
-        }
-        let p_batch_rounds = alloc_even(&mut arena, &br_w);
+        // The book derives the fixed-stride stream addresses and checks the
+        // same rho in both the quadratic recurrence and UniformPlan point.
+        let mut batch = [0; 16];
+        batch[..5].copy_from_slice(&ext_to_words(c.trace.batch_initial));
+        batch[5..10].copy_from_slice(&ext_to_words(c.trace.batch_weight));
+        batch[10..15].copy_from_slice(&ext_to_words(c.trace.batch_offset_c));
+        let batch_cell = alloc_even(&mut arena, &batch);
 
         let params_dig = crate::sem_vm::binpcs_params_digest(&c.trace.uniform_plan.params);
         let root_w = digest48_to_words(&c.commitment_root);
@@ -567,7 +556,7 @@ fn build_fixed_point_arena(
             c.trace.a_profile_off as u64,
             c.trace.a_root_off as u64,
             snap_cell as u64,
-            p_batch_rounds as u64,
+            c.trace.first_rho_word as u64,
             c.trace.a_batch_final_val_off as u64,
             open_msg_word_base as u64,
             multiples,
@@ -581,7 +570,7 @@ fn build_fixed_point_arena(
         child_words.extend_from_slice(&c.post_state);
         child_words.extend_from_slice(&c.rec_vp_bus48);
         child_words.extend_from_slice(&c.rec_matrix_acc);
-        child_words.extend_from_slice(&[0, 0]);
+        child_words.extend_from_slice(&[batch_cell as u64, 0]);
 
         let a_nm = (c.trace.a_uniform_off + 2) as u64;
         let a_bv = (c.trace.a_params_off + 1) as u64;
@@ -618,74 +607,15 @@ fn build_fixed_point_arena(
     let p_children = alloc_even(&mut arena, &child_words);
     let p_cops = alloc_even(&mut arena, &cop_words);
 
-    // 6. Sumcheck descriptors (`6` cells = `12` words each).
-    let mut sc_ptrs = Vec::with_capacity(sumchecks.len());
-    for sc in sumchecks {
-        let mut rw = Vec::with_capacity(2 * sc.rounds.len());
-        for &(am, oc) in &sc.rounds {
-            rw.push(am as u64);
-            rw.push(oc as u64);
-        }
-        let p_r = alloc_even(&mut arena, &rw);
-        let ic = alloc_even(&mut arena, &ext_to_words(sc.init_claim));
-        let wc = alloc_even(&mut arena, &ext_to_words(sc.weight_b));
-        let oc = alloc_even(&mut arena, &ext_to_words(sc.offset_c));
-        sc_ptrs.push((p_r, ic, wc, oc));
-    }
-    let mut sc_words = Vec::with_capacity(12 * sumchecks.len());
-    for (sc, &(p_r, ic, wc, oc)) in sumchecks.iter().zip(&sc_ptrs) {
-        sc_words.extend_from_slice(&[
-            sc.mode,
-            sc.rounds.len() as u64,
-            p_r as u64,
-            ic as u64,
-            sc.final_val_a_off as u64,
-            wc as u64,
-            oc as u64,
-            0,
-            0,
-            0,
-            0,
-            0,
-        ]);
-    }
-    let p_sc = if sc_words.is_empty() { 0 } else { alloc_even(&mut arena, &sc_words) };
-
-    // 7. `CarriedMatrixClaim` RLC group descriptors (`9` cells = `18` words each).
-    let mut grp_ptrs = Vec::with_capacity(groups.len());
+    // The book reads ID, kind arguments and dimensions from the absorbed
+    // header. The point is the singleton claim or the strided round draws.
+    let mut grp_words = Vec::with_capacity(4 * groups.len());
     for g in groups {
-        let p_r = if g.rounds.is_empty() {
-            0
-        } else {
-            let mut rw = Vec::with_capacity(2 * g.rounds.len());
-            for &(am, oc) in &g.rounds {
-                rw.push(am as u64);
-                rw.push(oc as u64);
-            }
-            alloc_even(&mut arena, &rw)
-        };
-        let rstar_w: Vec<u64> = g.summary.root_claim.point.iter().flat_map(|e| ext_to_words(*e)).collect();
-        let p_rs = alloc_even(&mut arena, &rstar_w);
-        grp_ptrs.push((p_r, p_rs));
-    }
-    let mut grp_words = Vec::with_capacity(18 * groups.len());
-    for (g, &(p_r, p_rs)) in groups.iter().zip(&grp_ptrs) {
-        let mid_w = digest48_to_words(&g.summary.root_claim.matrix_id);
-        let kt = kind_tag_words(&g.summary.root_claim.kind);
-        grp_words.extend_from_slice(&mid_w);
         grp_words.extend_from_slice(&[
-            kt.len() as u64,
-            kt.first().copied().unwrap_or(0),
-            kt.get(1).copied().unwrap_or(0),
-            kt.get(2).copied().unwrap_or(0),
-            g.summary.root_claim.point.len() as u64,
-            g.summary.num_source_claims as u64,
+            kind_tag_words(&g.summary.root_claim.kind).len() as u64,
             g.a_head_off as u64,
             g.o_alpha_off as u64,
-            p_r as u64,
-            p_rs as u64,
             g.a_fval_off as u64,
-            0,
         ]);
     }
     let p_groups = alloc_even(&mut arena, &grp_words);
@@ -703,13 +633,12 @@ fn build_fixed_point_arena(
         p_children as u64,
         total_cops as u64,
         p_cops as u64,
-        sumchecks.len() as u64,
-        p_sc as u64,
+        0, // reserved, child ClaimBatch now runs inside the code-point walk
+        0,
         groups.len() as u64,
         p_groups as u64,
     ]);
     arena.resize(arena.len() + 64, 0);
-    let _ = &children[0].batch_round_msgs;
     arena
 }
 
@@ -847,6 +776,25 @@ fn leaf_word_claims(
         return Err(bad());
     }
     Ok(claims)
+}
+
+#[test]
+fn zero_child_opening_retains_query_weight() {
+    use dsig_slab::claim_batch::{ClaimBatchProof, Identity, verify_claim_batch_hidden_with_weights};
+    use dsig_slab::hidden::Hid;
+
+    // One claim at Boolean index zero on the all-zero table. All sends
+    // and pads are zero, so the weight cannot be inferred from the product.
+    let claims = [(vec![BinExt::ZERO; 7], Hid::from(BinExt::ZERO))];
+    let proof = ClaimBatchProof { rounds: vec![[BinExt::ZERO; 2]; 7], value: BinExt::ZERO };
+    let mut t = BinTranscript::new(b"panzk-zkvm/fixed-point/zero-child");
+    let ((rho, value), residual, init, weight) =
+        verify_claim_batch_hidden_with_weights(&Identity(7), &claims, 0, &proof, &mut t).unwrap();
+    assert_eq!(init, BinExt::ZERO);
+    assert_eq!(value, BinExt::ZERO);
+    assert_eq!(residual.unwrap().value, BinExt::ZERO);
+    assert_ne!(weight, BinExt::ZERO);
+    assert_eq!(weight, rho.iter().fold(BinExt::ONE, |acc, &r| acc * (BinExt::ONE ^ r)));
 }
 
 #[test]
@@ -1074,7 +1022,6 @@ impl ClosedFixedPointRecursiveProver {
                         entries.push(ChildArenaEntry {
                             is_recursive: false,
                             commitment_root: op.commitment.root,
-                            batch_round_msgs: op.batch.rounds.clone(),
                             certified_qrom_bits: cert_qrom,
                             certified_rbr_bits: cert_rbr,
                             vp_settled_root: *vp_settled_root,
@@ -1104,7 +1051,6 @@ impl ClosedFixedPointRecursiveProver {
                         entries.push(ChildArenaEntry {
                             is_recursive: true,
                             commitment_root: op.commitment.root,
-                            batch_round_msgs: op.batch.rounds.clone(),
                             certified_qrom_bits: cert_qrom,
                             certified_rbr_bits: cert_rbr,
                             vp_settled_root: *vp_settled_root,
@@ -1176,13 +1122,6 @@ impl ClosedFixedPointRecursiveProver {
                 let a_end = tap.absorbed.len() + duplex_tap_cursor().0 + ft.pending_len();
                 let a_fval_off = a_end - 5;
                 let o_alpha_off = 18 * sq_before;
-                let mut rounds = Vec::with_capacity(fpf.rounds.len());
-                if cs.len() >= 2 {
-                    let a_round0 = a_fval_off - 10 * fpf.rounds.len();
-                    for j in 0..fpf.rounds.len() {
-                        rounds.push((a_round0 + 10 * j, 18 * (sq_before + 1 + j)));
-                    }
-                }
                 ft.align();
                 groups.push(RecordedFpGroup {
                     summary: FoldedMatrixGroupSummary {
@@ -1191,7 +1130,6 @@ impl ClosedFixedPointRecursiveProver {
                     },
                     a_head_off,
                     o_alpha_off,
-                    rounds,
                     a_fval_off,
                 });
             }
@@ -1202,42 +1140,14 @@ impl ClosedFixedPointRecursiveProver {
         tap.absorbed.extend(fold_tap.absorbed);
         tap.squeezed.extend(fold_tap.squeezed);
 
-        // 3. Build `ClaimBatch` sumchecks from `tap.squeezed`, compute frontier + `vpBook` `DRGLINK/BUS/v1`
+        // 3. Compute the frontier and `vpBook` `DRGLINK/BUS/v1`
         //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,
         //    and prove in hiding `ZkPcsMode::Uniform` ZK!
-        let mut recorded_scs = Vec::with_capacity(child_entries.len());
         let mut vp_acc = [0u64; 4];
         let mut front_pre = [0u64; 4];
         let mut front_post = [0u64; 4];
 
         for (idx, c) in child_entries.iter().enumerate() {
-            let gamma_w: [u64; 5] = tap.squeezed[c.trace.gamma_squeeze_idx][0..5].try_into().unwrap();
-            let gamma = words_to_ext(gamma_w);
-            let mut pow = BinExt::ONE;
-            let mut init_claim = BinExt::ZERO;
-            for &cc in &c.trace.claim_cs {
-                init_claim ^= pow * cc;
-                pow *= gamma;
-            }
-            let mut running = init_claim;
-            for (sent, &r) in c.batch_round_msgs.iter().zip(&c.trace.rho) {
-                running = sent[0] ^ (r * (running ^ sent[1] ^ (r * sent[1])));
-            }
-            let prod = running ^ c.trace.batch_offset_c;
-            let weight_b = if c.trace.batch_final_val == BinExt::ZERO {
-                BinExt::ZERO
-            } else {
-                prod * c.trace.batch_final_val.inverse()
-            };
-            recorded_scs.push(RecordedFpSumcheck {
-                mode: 0,
-                rounds: c.trace.batch_rounds.clone(),
-                init_claim,
-                final_val_a_off: c.trace.a_batch_final_val_off,
-                weight_b,
-                offset_c: c.trace.batch_offset_c,
-            });
-
             let st_slice = &tap.absorbed[c.trace.a_stmt_hdr_off + 1..c.trace.a_stmt_hdr_off + 1 + c.trace.stmt_total_words];
             let child_stmt_dig = ts256_words(st_slice, DOMAIN_SEM_STATEMENT);
             let vp_mid = ts12([
@@ -1293,9 +1203,23 @@ impl ClosedFixedPointRecursiveProver {
             settled_root,
             &tap,
             &child_entries,
-            &recorded_scs,
             &recorded_groups,
         );
+        // Exercise the emitted relation itself with a changed child residual,
+        // keeping all transcript, opening and frontier words fixed. Only run
+        // once per process to avoid repeating the full execution at every node.
+        #[cfg(test)]
+        {
+            static CHECK: std::sync::Once = std::sync::Once::new();
+            CHECK.call_once(|| {
+                let mut changed = arena.clone();
+                let child = 2 * changed[9] as usize;
+                let batch = 2 * changed[child + 38] as usize;
+                changed[batch + 10] ^= 1;
+                let rejected = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed).unwrap();
+                assert_eq!(rejected.statement.outcome, SemOutcome::Trap);
+            });
+        }
         let exec = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena)?;
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(DagPcdError::ComplianceTrap(
@@ -1303,6 +1227,25 @@ impl ClosedFixedPointRecursiveProver {
             ));
         }
         debug_assert_eq!(exec.statement.settled_root, settled_root);
+        // Compare standalone terminal schedules on exactly the same execution.
+        // The causal-cone budget still selects the real proof below.
+        #[cfg(test)]
+        if children.iter().all(|c| matches!(c, FixedPointChildInput::Recursive { .. }))
+            && std::env::var_os("DSIG_FP_EVERYDAY80").is_some_and(|v| v == "1")
+        {
+            let seed = fresh_zk_seed(b"panzk-zkvm/fixed-point/terminal-demo/v1", caller_entropy)
+                .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
+            let start = std::time::Instant::now();
+            let demo = self_prog.prove_zk(&exec, BinZkProfile::Everyday80, seed)?;
+            let prove = start.elapsed();
+            let start = std::time::Instant::now();
+            self_prog.verify_zk(&exec.statement, BinZkProfile::Everyday80, &demo)?;
+            let verify = start.elapsed();
+            assert!(self_prog.verify_zk(&exec.statement, profile, &demo).is_err());
+            let wire = demo.encode_with_sizes(|_, _| {});
+            eprintln!("standalone terminal Everyday80 semvm_wire={} opening={} prove={prove:?} verify={verify:?} (outside recursive budget)",
+                wire.len(), demo.opening.byte_len());
+        }
         let step_entropy = fresh_zk_seed(b"panzk-zkvm/fixed-point/prove-zk/v1", caller_entropy)
             .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
         let zk_proof = self_prog.prove_zk(&exec, profile, step_entropy)?;
