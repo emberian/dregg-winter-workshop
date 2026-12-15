@@ -196,18 +196,28 @@ impl TabJournal {
             let frame = rest.get(..LENGTH_BYTES).and_then(|len| {
                 let length: [u8; LENGTH_BYTES] = len.try_into().ok()?;
                 let payload_len = u32::from_le_bytes(length) as usize;
-                (payload_len <= MAX_PAYLOAD).then_some(())?;
-                let payload = rest.get(LENGTH_BYTES..LENGTH_BYTES + payload_len)?;
-                let tag = rest.get(LENGTH_BYTES + payload_len..LENGTH_BYTES + payload_len + TAG_BYTES)?;
-                (tag == record_tag(&length, payload)).then_some(())?;
-                Some((LENGTH_BYTES + payload_len + TAG_BYTES, TabRecord::decode(payload)))
+                let frame_len = LENGTH_BYTES.checked_add(payload_len)?.checked_add(TAG_BYTES)?;
+                let frame = rest.get(..frame_len)?;
+                let payload = &frame[LENGTH_BYTES..frame_len - TAG_BYTES];
+                let decoded = if payload_len > MAX_PAYLOAD {
+                    Err("oversized record".into())
+                } else if frame[frame_len - TAG_BYTES..] != record_tag(&length, payload) {
+                    Err("bad record tag".into())
+                } else {
+                    TabRecord::decode(payload)
+                };
+                // Keep the boundary even if verification failed. A later torn
+                // append is still evidence this complete frame was not last.
+                Some((frame_len, decoded))
             });
             match frame {
                 Some((frame_len, Ok(record))) => {
                     records.push(record);
                     offset += frame_len;
                 }
-                Some((frame_len, Err(_))) if offset + frame_len == bytes.len() => {
+                Some((frame_len, Err(_)))
+                    if frame_len == rest.len() && !has_valid_frame_after(&bytes, offset) =>
+                {
                     truncate_tail(&mut file, offset as u64)?;
                     break;
                 }
@@ -454,6 +464,29 @@ mod tests {
                 answered_fee: (COMPACT_AFTER_APPENDS + 16) as u64 * 10,
             }
         );
+    }
+
+    #[test]
+    fn corrupt_complete_record_before_any_torn_append_is_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tabs.journal");
+        let (mut journal, _) = TabJournal::open(&path).unwrap();
+        let entries = records();
+        journal.append(&entries[0]).unwrap();
+        journal.append(&entries[2]).unwrap();
+        let boundary = std::fs::metadata(&path).unwrap().len() as usize;
+        journal.append(&entries[3]).unwrap();
+        drop(journal);
+        let mut data = std::fs::read(&path).unwrap();
+        data[boundary - 1] ^= 1;
+        for end in boundary + 1..=data.len() {
+            std::fs::write(&path, &data[..end]).unwrap();
+            assert!(TabJournal::open(&path).is_err(), "accepted suffix at {end}");
+            assert_eq!(std::fs::read(&path).unwrap(), &data[..end]);
+        }
+        // A complete bad tag really at EOF retains the documented tail policy.
+        std::fs::write(&path, &data[..boundary]).unwrap();
+        assert_eq!(TabJournal::open(&path).unwrap().1, entries[..1]);
     }
 
     #[test]

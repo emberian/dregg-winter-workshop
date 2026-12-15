@@ -816,14 +816,12 @@ impl<'a> StreamDisputeChallenger<'a> {
             self.model.scale_mode,
             self.model.scale_shift_s,
         )?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     pub fn honest_packing_cell(&self, row_t: usize, col_j: usize) -> Option<u64> {
         let dots = eval_case_a_column_dots(&self.model.h_cols[col_j], &self.ksk_rows[row_t])?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     /// Locate the first column `col_j` in `row_t` whose `b*` disagrees with honest `Y + H'_W ksk_b`.
@@ -1338,55 +1336,11 @@ impl<'a> StreamDisputeChallenger<'a> {
                 .map_err(|e| format!("CLAIM_TIMEOUT(WithholdCoarse) failed: {e:?}"))?;
             return finalize(&mut proc, case_kind, None, None, None);
         }
-        let mut worker_dots = match case_kind {
-            CaseKind::CaseBMatmul => defense
-                .case_b_dots(
-                    row_t,
-                    &self.model.w_col_blocks[col_j],
-                    self.model.scale_mode,
-                    self.model.scale_shift_s,
-                )
-                .ok_or_else(|| "worker defense case_b_dots failed".to_string())?,
-            CaseKind::CaseAPacking => defense
-                .case_a_dots(row_t, &self.model.h_cols[col_j])
-                .ok_or_else(|| "worker defense case_a_dots failed".to_string())?,
-            CaseKind::Unselected => unreachable!(),
-        };
-        let target_val = u64::from_le_bytes(
-            proc.state()[off::TARGET_VAL..off::TARGET_VAL + 8]
-                .try_into()
-                .unwrap(),
-        );
-        let (_, honest_coarse_check) = build_prefix_coarse_q58(&worker_dots);
-        let honest_total = *honest_coarse_check.last().unwrap_or(&0);
-        let delta = subq58(target_val, honest_total);
-        if delta != 0 {
-            if let WorkerCourtStrategy::BestDefense { lie_step } = strategy {
-                let idx = lie_step % worker_dots.len();
-                worker_dots[idx] = addq58(worker_dots[idx], delta);
-            } else {
-                // WithholdFine still needs valid coarse boundary to reach Round 5.
-                worker_dots[0] = addq58(worker_dots[0], delta);
-            }
-        }
-        let (worker_prefix, worker_coarse, _) = StreamWorkerDefense::post_coarse_args(&worker_dots);
-        proc.advance_slot(1);
-        let coarse_ix =
-            ix_d58_worker_post_coarse(&court_id, &expected_pda, &worker_addr, &worker_coarse);
-        proc.execute(&coarse_ix, &worker_addr)
-            .map_err(|e| format!("WORKER_POST_COARSE failed: {e:?}"))?;
-        if proc.status() == Some(Dispute58Status::SlashWorker) {
+        let Some((worker_prefix, c_star)) = local_coarse_rounds(
+            &mut proc, self, defense, strategy, &court_id, &expected_pda, &worker_addr, &challenger,
+        )? else {
             return finalize(&mut proc, case_kind, None, None, None);
-        }
-
-        // 8. Round 4 (`OP_CHALLENGER_PICK_CHUNK`).
-        proc.advance_slot(1);
-        let bad_chunk = self.pick_bad_chunk_args(proc.state(), case_kind, row_t, col_j);
-        let c_star = bad_chunk.as_ref().map(|(c, _)| *c).unwrap_or(0);
-        let pick_ix =
-            ix_d58_challenger_pick_chunk(&court_id, &expected_pda, &challenger, c_star as u32);
-        proc.execute(&pick_ix, &challenger)
-            .map_err(|e| format!("CHALLENGER_PICK_CHUNK failed: {e:?}"))?;
+        };
 
         // 9. Round 5 (`OP_WORKER_POST_FINE`, or slash via timeout if WithholdFine).
         if matches!(strategy, WorkerCourtStrategy::WithholdFine) {
@@ -1398,7 +1352,7 @@ impl<'a> StreamDisputeChallenger<'a> {
         }
         proc.advance_slot(1);
         let (fine_vals, _) =
-            StreamWorkerDefense::post_fine_args(&worker_prefix, worker_dots.len(), c_star);
+            StreamWorkerDefense::post_fine_args(&worker_prefix, worker_prefix.len() - 1, c_star);
         let fine_ix = ix_d58_worker_post_fine(&court_id, &expected_pda, &worker_addr, &fine_vals);
         proc.execute(&fine_ix, &worker_addr)
             .map_err(|e| format!("WORKER_POST_FINE failed: {e:?}"))?;
@@ -1667,56 +1621,10 @@ impl<'a> StreamDisputeChallenger<'a> {
             } => {
                 // Post-quantum gate: the worker's ML-DSA-44 attestation of this receipt is verified
                 // on chain in the challenger's job account before the dispute may open.
-                let job = mldsa_job_pda(program_id, &receipt_digest, &chal_addr);
-                let job_state = |exec: &E| -> Result<Option<u8>, String> {
-                    Ok(exec
-                        .account_data(&job)?
-                        .and_then(|d| d.get(pq_job::STATE).copied()))
-                };
-                if job_state(&*exec)?.is_none() {
-                    court_send(
-                        exec,
-                        &mut log,
-                        &[ix_open_mldsa_receipt_job(program_id, &chal_addr, &worker_addr, &receipt_digest)],
-                        challenger,
-                        "OPEN_MLDSA_RECEIPT_JOB",
-                    )?;
-                    for write_ix in
-                        ixs_write_mldsa_receipt_job(program_id, &chal_addr, &receipt_digest, &evidence.receipt.pq)
-                    {
-                        court_send(exec, &mut log, &[write_ix], challenger, "WRITE_MLDSA_RECEIPT_JOB")?;
-                    }
-                }
-                let rows = (*pq_step_rows).clamp(1, MAX_STEP_ROWS);
-                let mut accepted = false;
-                for _ in 0..=2 * MAX_STEP_ROWS {
-                    match job_state(&*exec)? {
-                        Some(pq_job_state::ACCEPTED) => {
-                            accepted = true;
-                            break;
-                        }
-                        Some(pq_job_state::REJECTED) => {
-                            return Err(
-                                "ML-DSA-44 receipt job REJECTED: the attestation is not the operator's pinned key over this receipt"
-                                    .into(),
-                            )
-                        }
-                        Some(_) => court_send(
-                            exec,
-                            &mut log,
-                            &[
-                                ix_compute_unit_limit(MLDSA_STEP_CU_LIMIT),
-                                ix_step_mldsa_receipt_job(program_id, &chal_addr, &worker_addr, &receipt_digest, rows),
-                            ],
-                            challenger,
-                            "STEP_MLDSA_RECEIPT_JOB",
-                        )?,
-                        None => return Err("ML-DSA-44 receipt job account is missing".into()),
-                    }
-                }
-                if !accepted {
-                    return Err("ML-DSA-44 receipt job did not reach a verdict".into());
-                }
+                ensure_receipt_job(
+                    exec, &mut log, program_id, challenger, &worker_addr,
+                    &receipt_digest, &evidence.receipt.pq, *pq_step_rows,
+                )?;
                 let bond_args = self.build_open_bond_args(
                     &evidence.receipt,
                     &evidence.auth,
@@ -2286,6 +2194,100 @@ fn court_send<E: DisputeTxExecutor + ?Sized>(
     Ok(())
 }
 
+/// Reconcile the staged v1 receipt upload from the actual job bytes. Writes
+/// may be out of order (the SDK emits the last chunk first), so a cursor or
+/// a count of locally acknowledged packets cannot establish completeness.
+fn ensure_receipt_job<E: DisputeTxExecutor + ?Sized>(
+    exec: &mut E,
+    log: &mut CourtTxLog,
+    program: &Address,
+    challenger: &Keypair,
+    operator: &Address,
+    digest: &[u8; 32],
+    attestation: &PqAttestation,
+    rows: u8,
+) -> Result<(), String> {
+    use dreggference_wire::pq_receipt::{decode_write, MldsaJobHeader, MldsaJobKind};
+
+    let owner = challenger.pubkey();
+    let job = mldsa_job_pda(program, digest, &owner);
+    let writes = ixs_write_mldsa_receipt_job(program, &owner, digest, attestation);
+    let rows = rows.clamp(1, MAX_STEP_ROWS);
+    // One creation, one repair pass, at most one step per verifier row,
+    // then read the terminal state. A stalled observer cannot spin forever.
+    let mut opened = false;
+    let mut repaired = false;
+    for _ in 0..usize::from(MAX_STEP_ROWS) + 3 {
+        let Some(data) = exec.account_data(&job)? else {
+            if opened {
+                return Err("ML-DSA-44 receipt job disappeared".into());
+            }
+            court_send(
+                exec, log, &[ix_open_mldsa_receipt_job(program, &owner, operator, digest)],
+                challenger, "OPEN_MLDSA_RECEIPT_JOB",
+            )?;
+            opened = true;
+            continue;
+        };
+        opened = true;
+        let header = MldsaJobHeader::unpack(&data).ok_or("invalid ML-DSA-44 receipt job")?;
+        if header.kind != MldsaJobKind::StreamReceipt
+            || header.owner != owner.to_bytes()
+            || header.operator != operator.to_bytes()
+            || header.receipt_digest != *digest
+            || header.cluster_genesis != [0; 32]
+        {
+            return Err("ML-DSA-44 receipt job identity mismatch".into());
+        }
+        match header.state {
+            pq_job_state::REJECTED => return Err("ML-DSA-44 receipt job REJECTED".into()),
+            pq_job_state::ACCEPTED => {
+                // Atomic jobs retain just the pin. A staged job keeps its
+                // payload, even after verification.
+                let pin = if data.len() == pq_job::TERMINAL_LEN {
+                    data[pq_job::CURSOR..].try_into().unwrap()
+                } else {
+                    sha256(&[&data[pq_job::PAYLOAD..pq_job::PAYLOAD + attestation.pk.len()]])
+                };
+                if pin != attestation.pk_hash(sha256) {
+                    return Err("accepted ML-DSA-44 receipt job key mismatch".into());
+                }
+                return Ok(());
+            }
+            pq_job_state::WRITING | pq_job_state::RUNNING => {
+                let payload = &data[pq_job::PAYLOAD..];
+                let mut changed = false;
+                for write in &writes {
+                    let (offset, chunk) = decode_write(&write.data[1..])
+                        .ok_or("invalid ML-DSA-44 receipt write")?;
+                    if payload[offset..offset + chunk.len()] == *chunk {
+                        continue;
+                    }
+                    if header.state != pq_job_state::WRITING || repaired {
+                        return Err("ML-DSA-44 receipt upload differs from signed evidence".into());
+                    }
+                    court_send(exec, log, std::slice::from_ref(write), challenger, "WRITE_MLDSA_RECEIPT_JOB")?;
+                    changed = true;
+                }
+                if changed {
+                    repaired = true;
+                    continue; // Read back all bytes before leaving WRITING.
+                }
+                court_send(
+                    exec, log,
+                    &[
+                        ix_compute_unit_limit(MLDSA_STEP_CU_LIMIT),
+                        ix_step_mldsa_receipt_job(program, &owner, operator, digest, rows),
+                    ],
+                    challenger, "STEP_MLDSA_RECEIPT_JOB",
+                )?;
+            }
+            _ => return Err("unknown ML-DSA-44 receipt job phase".into()),
+        }
+    }
+    Err("ML-DSA-44 receipt job did not reach a verdict".into())
+}
+
 fn court_state<E: DisputeTxExecutor + ?Sized>(exec: &E, pda: &Address) -> Result<Vec<u8>, String> {
     exec.account_data(pda)?
         .ok_or_else(|| "missing Dispute58 PDA account".to_string())
@@ -2312,6 +2314,71 @@ fn await_court_round<E: DisputeTxExecutor + ?Sized>(
     }
 }
 
+/// A single window can end before the final step. Compute the complete
+/// column total directly without allocating an additional prefix vector.
+fn complete_dot_total(dots: &[u64]) -> Option<u64> {
+    dots.iter().copied().reduce(addq58)
+}
+
+/// Apply the same defense and window schedule as the executor. A large
+/// case picks a super-chunk first, then a chunk inside that window.
+#[allow(clippy::too_many_arguments)]
+fn local_coarse_rounds(
+    proc: &mut Dispute58CourtProcessor,
+    challenge: &StreamDisputeChallenger<'_>,
+    defense: &StreamWorkerDefense,
+    strategy: WorkerCourtStrategy,
+    court: &Address,
+    pda: &Address,
+    worker: &Address,
+    challenger: &Address,
+) -> Result<Option<(Vec<u64>, usize)>, String> {
+    let st = proc.state();
+    let row = state_u32(st, off::ROW_T) as usize;
+    let col = state_u32(st, off::COL_J) as usize;
+    let case = CaseKind::from_u8(st[off::CASE_KIND]).ok_or("invalid court case")?;
+    let step = match strategy {
+        WorkerCourtStrategy::BestDefense { lie_step } => lie_step,
+        _ => 0,
+    };
+    let dots = court_worker_dots(defense, challenge.model, st, Some(step))?;
+    loop {
+        let st = proc.state();
+        let (prefix, coarse) =
+            build_prefix_coarse_window_q58(&dots, st[off::COARSE_LEVEL], st[off::SUPER_CHUNK]);
+        proc.advance_slot(1);
+        proc.execute(&ix_d58_worker_post_coarse(court, pda, worker, &coarse), worker)
+            .map_err(|e| format!("WORKER_POST_COARSE failed: {e:?}"))?;
+        if proc.status() == Some(Dispute58Status::SlashWorker) {
+            return Ok(None);
+        }
+        let pick = challenge.pick_bad_chunk_args(proc.state(), case, row, col)
+            .map_or(0, |(index, _)| index);
+        proc.advance_slot(1);
+        proc.execute(&ix_d58_challenger_pick_chunk(court, pda, challenger, pick as u32), challenger)
+            .map_err(|e| format!("CHALLENGER_PICK_CHUNK failed: {e:?}"))?;
+        match proc.status() {
+            Some(Dispute58Status::WaitingWorkerCoarse) => continue,
+            Some(Dispute58Status::WaitingWorkerFine) => {
+                return Ok(Some((prefix, global_picked_chunk(proc.state()))));
+            }
+            other => return Err(format!("unexpected status after chunk pick: {other:?}")),
+        }
+    }
+}
+
+/// The court fixes both the row offset and the geometry for shifted
+/// openings. The executor and the single-root local driver share this map.
+fn shifted_court_dots(st: &[u8], column: &[u64], ksk: &[u64]) -> Result<Vec<u64>, String> {
+    let shift = read_case_a_shift(st)
+        .map_err(|e| format!("read_case_a_shift: {e:?}"))?
+        .ok_or("missing BSGS shift")?;
+    let row = state_u32(st, off::ROW_T) as usize;
+    let absolute = shift.slice_offset.checked_add(row).ok_or("BSGS row overflow")?;
+    case_a_shifted_step_dots(column, ksk, shift.ring_n, shift.d_feat, absolute)
+        .ok_or_else(|| "case_a_shifted_step_dots failed".to_string())
+}
+
 /// The worker's per-step dot products for the cell and case recorded in the case state `st`.
 /// `lie_step = Some(s)` models a worker defending a wrong committed value: the gap to the court's
 /// `TARGET_VAL` is hidden in step `s % total_steps`, forcing the full two-round adjudication.
@@ -2331,19 +2398,9 @@ fn court_worker_dots(
             .case_b_dots(row_t, &model.w_col_blocks[col_j], model.scale_mode, model.scale_shift_s)
             .ok_or_else(|| "case_b_dots failed".to_string())?,
         Some(CaseKind::CaseAPacking) => {
-            if let Some(sh) =
-                read_case_a_shift(st).map_err(|e| format!("read_case_a_shift: {e:?}"))?
-            {
-                let ksk_row = defense
-                    .ksk_rows
-                    .first()
-                    .ok_or_else(|| "missing BSGS shared ksk_row0 in defense".to_string())?;
-                let t_abs = sh
-                    .slice_offset
-                    .checked_add(row_t)
-                    .ok_or_else(|| "BSGS t_abs overflow".to_string())?;
-                case_a_shifted_step_dots(&model.h_cols[col_j], ksk_row, sh.ring_n, sh.d_feat, t_abs)
-                    .ok_or_else(|| "case_a_shifted_step_dots failed".to_string())?
+            if read_case_a_shift(st).map_err(|e| format!("read_case_a_shift: {e:?}"))?.is_some() {
+                let ksk_row = defense.ksk_rows.first().ok_or("missing BSGS shared ksk_row0 in defense")?;
+                shifted_court_dots(st, &model.h_cols[col_j], ksk_row)?
             } else {
                 defense
                     .case_a_dots(row_t, &model.h_cols[col_j])
@@ -2353,9 +2410,11 @@ fn court_worker_dots(
         _ => return Err("Dispute58 case has no selected case kind".into()),
     };
     if let Some(lie_step) = lie_step {
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        let delta = subq58(state_u64(st, off::TARGET_VAL), *coarse.last().unwrap_or(&0));
-        if delta != 0 && !dots.is_empty() {
+        // A level-zero window ends after one super-chunk. Bind the lie
+        // to the full target even when the court first asks for level one.
+        let total = complete_dot_total(&dots).ok_or("empty worker dot product")?;
+        let delta = subq58(state_u64(st, off::TARGET_VAL), total);
+        if delta != 0 {
             let idx = lie_step % dots.len();
             dots[idx] = addq58(dots[idx], delta);
         }
@@ -4010,15 +4069,13 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
             self.model.scale_mode,
             self.model.scale_shift_s,
         )?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     pub fn honest_packing_cell(&self, row_slot: usize, col_j: usize) -> Option<u64> {
         let h_row = self.model.h_cols_per_row.get(row_slot)?.get(col_j)?;
         let dots = eval_case_a_column_dots(h_row, &self.ksk_flat)?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     /// Pinpoint the first column `col_j` in packed row slot `row_slot` whose `b*` disagrees with
@@ -4299,53 +4356,10 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
                     .map_err(|e| format!("CLAIM_TIMEOUT(Coarse) failed: {e:?}"))?;
                 finalize(&mut proc, case_kind, None, None, None)?
             } else {
-                let mut worker_dots = match case_kind {
-                    CaseKind::CaseBMatmul => defense
-                        .case_b_dots(
-                            0,
-                            &row_model.w_col_blocks[col_j],
-                            row_model.scale_mode,
-                            row_model.scale_shift_s,
-                        )
-                        .ok_or_else(|| "packed case_b_dots failed".to_string())?,
-                    CaseKind::CaseAPacking => defense
-                        .case_a_dots(0, &row_model.h_cols[col_j])
-                        .ok_or_else(|| "packed case_a_dots failed".to_string())?,
-                    CaseKind::Unselected => unreachable!(),
-                };
-                let target_val = u64::from_le_bytes(
-                    proc.state()[off::TARGET_VAL..off::TARGET_VAL + 8]
-                        .try_into()
-                        .unwrap(),
-                );
-                let (_, honest_coarse_check) = build_prefix_coarse_q58(&worker_dots);
-                let honest_total = *honest_coarse_check.last().unwrap_or(&0);
-                let delta = subq58(target_val, honest_total);
-                if delta != 0 {
-                    let idx = match strategy {
-                        WorkerCourtStrategy::BestDefense { lie_step } => lie_step % worker_dots.len(),
-                        _ => 0,
-                    };
-                    worker_dots[idx] = addq58(worker_dots[idx], delta);
-                }
-                let (worker_prefix, worker_coarse, _) =
-                    StreamWorkerDefense::post_coarse_args(&worker_dots);
-                proc.advance_slot(1);
-                let coarse_ix =
-                    ix_d58_worker_post_coarse(&court_id, &pda, &worker_addr, &worker_coarse);
-                proc.execute(&coarse_ix, &worker_addr)
-                    .map_err(|e| format!("WORKER_POST_COARSE failed: {e:?}"))?;
-                if proc.status() == Some(Dispute58Status::SlashWorker) {
-                    finalize(&mut proc, case_kind, None, None, None)?
-                } else {
-                    proc.advance_slot(1);
-                    let bad_chunk = row_chal.pick_bad_chunk_args(proc.state(), case_kind, 0, col_j);
-                    let c_star = bad_chunk.as_ref().map(|(c, _)| *c).unwrap_or(0);
-                    let pick_ix =
-                        ix_d58_challenger_pick_chunk(&court_id, &pda, &challenger, c_star as u32);
-                    proc.execute(&pick_ix, &challenger)
-                        .map_err(|e| format!("CHALLENGER_PICK_CHUNK failed: {e:?}"))?;
-
+                let rounds = local_coarse_rounds(
+                    &mut proc, &row_chal, defense, strategy, &court_id, &pda, &worker_addr, &challenger,
+                )?;
+                if let Some((worker_prefix, c_star)) = rounds {
                     if matches!(strategy, WorkerCourtStrategy::WithholdFine) {
                         proc.advance_slot(WORKER_ROUND_TIMEOUT_SLOTS + 1);
                         let to_ix = ix_d58_claim_timeout(&court_id, &pda, &challenger);
@@ -4356,7 +4370,7 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
                         proc.advance_slot(1);
                         let (fine_vals, _) = StreamWorkerDefense::post_fine_args(
                             &worker_prefix,
-                            worker_dots.len(),
+                            worker_prefix.len() - 1,
                             c_star,
                         );
                         let fine_ix =
@@ -4424,6 +4438,8 @@ impl<'a> PackedStreamDisputeChallenger<'a> {
                             }
                         }
                     }
+                } else {
+                    finalize(&mut proc, case_kind, None, None, None)?
                 }
             }
         };
@@ -4631,8 +4647,7 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
             self.model.scale_mode,
             self.model.scale_shift_s,
         )?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     /// Exact shifted Case A packing value `<H'_0[col_j], U^{-(slice_offset + dr)} ksk> mod Q_STREAM`
@@ -4647,8 +4662,7 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
             self.model.config.d_feat,
             t_abs,
         )?;
-        let (_, coarse) = build_prefix_coarse_q58(&dots);
-        coarse.last().copied()
+        complete_dot_total(&dots)
     }
 
     /// Locate the first slice cell `(dr, col_j)` whose `b*` disagrees with honest `Y + <H'_0, U^{-t_abs} ksk>`.
@@ -4718,6 +4732,16 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
         strategy: WorkerCourtStrategy,
         explicit_cell: Option<(usize, usize)>,
     ) -> Result<BsgsCaseACourtOutcome, String> {
+        let cells = self.query.active_rows.checked_mul(self.model.dim_n)
+            .ok_or("BSGS cell count overflow")?;
+        if worker_y_slice.len() != cells {
+            return Err(format!("BSGS worker Y length {}, expected {cells}", worker_y_slice.len()));
+        }
+        if self.response.b_star.len() != cells {
+            return Err("BSGS response length mismatch".into());
+        }
+        // At most two coarse windows, one fine round, and a timeout.
+        start_slot.checked_add(ROUND_TIMEOUT_SLOTS + 10).ok_or("BSGS slot overflow")?;
         let (dr, col_j) = match explicit_cell {
             Some(c) => c,
             None => self
@@ -4786,6 +4810,37 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
         )
         .map_err(|e| format!("init_dispute_state: {e:?}"))?;
 
+        let t_abs = self.query.row_offset.checked_add(dr).ok_or("BSGS row overflow")?;
+        let timeout = |st: &mut [u8], picked_chunk, expected| {
+            let deadline = state_u64(st, off::DEADLINE_SLOT);
+            apply_claim_timeout(st, deadline.checked_add(1).ok_or("BSGS timeout overflow")?)
+                .map_err(|e| format!("BSGS worker timeout: {e:?}"))?;
+            if check_state_magic(st) != Ok(Dispute58Status::SlashWorker)
+                || decode_fault_kind(st[off::FAULT_KIND]) != Some(expected)
+            {
+                return Err("wrong BSGS timeout verdict".to_string());
+            }
+            Ok(BsgsCaseACourtOutcome {
+                slice_offset: self.query.row_offset,
+                row_t: dr,
+                t_abs,
+                col_j,
+                h_mat_root,
+                ksk_root,
+                picked_chunk,
+                s_local: None,
+                s_global: None,
+                s_ksk: None,
+                negated: None,
+                resolve_args_bytes: 0,
+                extra_merkle_path_bytes: 0,
+                verdict: Verdict::SlashWorker,
+                fault_kind: expected,
+            })
+        };
+        if matches!(strategy, WorkerCourtStrategy::WithholdY) {
+            return timeout(&mut st, 0, FaultKind::WorkerTimeoutY);
+        }
         let y_val = worker_y_slice[cell];
         let mut open_y = Vec::with_capacity(8 + y_tree.depth * 32);
         open_y.extend_from_slice(&y_val.to_le_bytes());
@@ -4803,24 +4858,18 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
         apply_select_case(sha256v, &mut st, &sel, start_slot + 3)
             .map_err(|e| format!("apply_select_case(CaseA): {e:?}"))?;
 
-        let t_abs = self.query.row_offset + dr;
-        let honest_dots = case_a_shifted_step_dots(
-            &self.model.h0_cols[col_j],
-            &self.ksk_flat,
-            self.model.config.n,
-            self.model.config.d_feat,
-            t_abs,
-        )
-        .ok_or_else(|| "case_a_shifted_step_dots failed".to_string())?;
+        if matches!(strategy, WorkerCourtStrategy::WithholdCoarse) {
+            return timeout(&mut st, 0, FaultKind::WorkerTimeoutCoarse);
+        }
+        let honest_dots = shifted_court_dots(&st, &self.model.h0_cols[col_j], &self.ksk_flat)?;
         let total_steps = honest_dots.len();
         let target_sum = subq58(b_star_val, y_val);
         let (honest_prefix, _) = build_prefix_coarse_window_q58(&honest_dots, 0, 0);
         let honest_total = *honest_prefix.last().unwrap_or(&0);
         let lie_step = match strategy {
-            WorkerCourtStrategy::BestDefense { lie_step } => lie_step.min(total_steps.saturating_sub(1)),
-            WorkerCourtStrategy::WithholdY
-            | WorkerCourtStrategy::WithholdCoarse
-            | WorkerCourtStrategy::WithholdFine => 0,
+            WorkerCourtStrategy::BestDefense { lie_step } => lie_step % total_steps,
+            WorkerCourtStrategy::WithholdFine => 0, // Reach the fine round with a valid boundary.
+            _ => return Err("unexpected BSGS worker round".into()),
         };
         let mut worker_dots = honest_dots.clone();
         if target_sum != honest_total {
@@ -4847,6 +4896,9 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
         }
         let c_star = global_picked_chunk(&st);
 
+        if matches!(strategy, WorkerCourtStrategy::WithholdFine) {
+            return timeout(&mut st, c_star, FaultKind::WorkerTimeoutFine);
+        }
         let fine_vals = extract_fine_slice_q58(&worker_prefix, total_steps, c_star);
         let honest_fine = extract_fine_slice_q58(&honest_prefix, total_steps, c_star);
         let fine_bytes = encode_u64_le_vec(&fine_vals);
@@ -4943,6 +4995,114 @@ mod tests {
     use dark_pouw::stream_reinspire::{h_col_root, h_matrix_root, StreamSession};
     use dark_pouw::xof::SeedSource;
     use dreggference_wire::col_dispute::ptq1_0_encode;
+
+    #[test]
+    fn court_total_includes_the_second_coarse_window() {
+        use dreggference_wire::col_dispute::dispute58::SUPER_CHUNK_STEPS;
+        let mut dots = vec![0; SUPER_CHUNK_STEPS + 1];
+        dots[0] = 2;
+        dots[SUPER_CHUNK_STEPS] = 5;
+        assert_eq!(build_prefix_coarse_window_q58(&dots, 0, 0).1.last(), Some(&2));
+        assert_eq!(build_prefix_coarse_window_q58(&dots, 0, 1).1.last(), Some(&7));
+        assert_eq!(complete_dot_total(&dots), Some(7));
+        assert_eq!(complete_dot_total(&[]), None);
+    }
+
+    #[test]
+    fn staged_receipt_reopens_after_every_lost_upload_reply() {
+        use dreggference_wire::pq_receipt::{decode_write, ix, MldsaJobHeader, MldsaJobKind};
+
+        struct Ledger {
+            header: MldsaJobHeader,
+            account: Option<Vec<u8>>,
+            landed: Vec<u8>,
+            fail_after: usize,
+        }
+        impl DisputeTxExecutor for Ledger {
+            fn submit(&mut self, ixs: &[Instruction], signer: &dyn SolSigner) -> Result<(), DisputeTxError> {
+                let call = ixs.last().unwrap();
+                let op = call.data[0];
+                assert_eq!(signer.pubkey().to_bytes(), self.header.owner);
+                match op {
+                    ix::OPEN_MLDSA_RECEIPT_JOB => {
+                        assert!(self.account.is_none());
+                        assert_eq!(&call.data[1..], &self.header.receipt_digest);
+                        let mut data = vec![0; pq_job::LEN];
+                        self.header.pack(&mut data).unwrap();
+                        self.account = Some(data);
+                    }
+                    ix::WRITE_MLDSA_RECEIPT_JOB => {
+                        let data = self.account.as_mut().unwrap();
+                        assert_eq!(data[pq_job::STATE], pq_job_state::WRITING);
+                        let (at, bytes) = decode_write(&call.data[1..]).unwrap();
+                        let start = pq_job::PAYLOAD + at;
+                        data[start..start + bytes.len()].copy_from_slice(bytes);
+                    }
+                    ix::STEP_MLDSA_RECEIPT_JOB => {
+                        let data = self.account.as_mut().unwrap();
+                        let att = PqAttestation::read(&data[pq_job::PAYLOAD..]).unwrap();
+                        // Check the actual accumulated signature at the first step.
+                        assert!(att.verify(&self.header.receipt_digest));
+                        data[pq_job::STATE] = match data[pq_job::STATE] {
+                            pq_job_state::WRITING => pq_job_state::RUNNING,
+                            pq_job_state::RUNNING => pq_job_state::ACCEPTED,
+                            state => panic!("unexpected job state {state}"),
+                        };
+                    }
+                    _ => panic!("unexpected opcode {op}"),
+                }
+                self.landed.push(op);
+                if self.landed.len() == self.fail_after {
+                    return Err(DisputeTxError::Transport("lost confirmed reply".into()));
+                }
+                Ok(())
+            }
+            fn account_data(&self, _: &Address) -> Result<Option<Vec<u8>>, String> {
+                Ok(self.account.clone())
+            }
+            fn current_slot(&self) -> Result<u64, String> { unreachable!() }
+            fn wait_until_slot(&mut self, _: u64) -> Result<(), String> { unreachable!() }
+        }
+
+        let program = Address::new_from_array([8; 32]);
+        let operator = Address::new_from_array([7; 32]);
+        let challenger = Keypair::new();
+        let digest = [6; 32];
+        let attestation = ReceiptPqKey::from_xi(&[5; 32]).attest(&digest);
+        let header = MldsaJobHeader {
+            kind: MldsaJobKind::StreamReceipt,
+            state: pq_job_state::WRITING,
+            bump: 1,
+            owner: challenger.pubkey().to_bytes(),
+            operator: operator.to_bytes(),
+            receipt_digest: digest,
+            cluster_genesis: [0; 32],
+        };
+        let drive = |exec: &mut Ledger| ensure_receipt_job(
+            exec, &mut CourtTxLog::default(), &program, &challenger, &operator, &digest, &attestation, 2,
+        );
+        let writes = ixs_write_mldsa_receipt_job(&program, &challenger.pubkey(), &digest, &attestation);
+        let mut expected = vec![ix::OPEN_MLDSA_RECEIPT_JOB];
+        expected.extend(writes.iter().map(|_| ix::WRITE_MLDSA_RECEIPT_JOB));
+        expected.extend([ix::STEP_MLDSA_RECEIPT_JOB; 2]);
+        for fail_after in 1..=expected.len() {
+            let mut ledger = Ledger { header, account: None, landed: Vec::new(), fail_after };
+            assert!(drive(&mut ledger).unwrap_err().contains("lost confirmed reply"));
+            drive(&mut ledger).unwrap();
+            drive(&mut ledger).unwrap();
+            assert_eq!(ledger.landed, expected);
+            assert_eq!(ledger.account.unwrap()[pq_job::STATE], pq_job_state::ACCEPTED);
+        }
+        let mut ledger = Ledger { header, account: None, landed: Vec::new(), fail_after: 1 };
+        assert!(drive(&mut ledger).is_err());
+        let wrong = MldsaJobHeader { kind: MldsaJobKind::FraudStatement, ..header };
+        wrong.pack(ledger.account.as_mut().unwrap()).unwrap();
+        assert!(drive(&mut ledger).unwrap_err().contains("identity mismatch"));
+        let running = MldsaJobHeader { state: pq_job_state::RUNNING, ..header };
+        running.pack(ledger.account.as_mut().unwrap()).unwrap();
+        assert!(drive(&mut ledger).unwrap_err().contains("upload differs"));
+        assert_eq!(ledger.landed, [ix::OPEN_MLDSA_RECEIPT_JOB]);
+    }
 
     #[test]
     fn restart_progress_recovers_nonzero_chunk_and_rejects_inconsistent_state() {
@@ -6264,6 +6424,30 @@ mod tests {
         let chal_honest =
             BsgsStreamDisputeChallenger::new(&model, &query, session.ksk(), &honest_resp).unwrap();
         assert_eq!(chal_honest.locate_bad_cell(), None);
+
+        let drive = |y: &[u64], strategy| {
+            chal_honest.drive_case_a_single_root_dispute58(
+                [0xA1; 32], [0xB1; 32], [0xC1; 32], y, 2_000, strategy,
+                Some((active_rows - 1, dim_n - 1)),
+            )
+        };
+        let mut long = honest_y.clone();
+        long.push(0);
+        for y in [&[][..], &honest_y[..honest_y.len() - 1], &long[..]] {
+            let err = drive(y, WorkerCourtStrategy::BestDefense { lie_step: 0 }).unwrap_err();
+            assert!(err.contains("BSGS worker Y length"), "{err}");
+        }
+        for (strategy, expected) in [
+            (WorkerCourtStrategy::WithholdY, FaultKind::WorkerTimeoutY),
+            (WorkerCourtStrategy::WithholdCoarse, FaultKind::WorkerTimeoutCoarse),
+            (WorkerCourtStrategy::WithholdFine, FaultKind::WorkerTimeoutFine),
+        ] {
+            let outcome = drive(&honest_y, strategy).unwrap();
+            assert_eq!(outcome.verdict, Verdict::SlashWorker);
+            assert_eq!(outcome.fault_kind, expected);
+            assert_eq!(outcome.s_global, None);
+            assert_eq!(outcome.resolve_args_bytes, 0);
+        }
 
         // 1. Honest worker exoneration across non-zero t_abs = 6 (row_offset=4, dr=2) using single H'_0 root.
         let out_honest = chal_honest

@@ -33,12 +33,30 @@ use dregg_onion::hornet::{
 };
 use dreggference_node::binwire::{
     DrgBinFrame, PackedEd448ReceiptBundle, QueryPackedCompactBinReq, QueryPackedCompactBinResp, StagePackedKskBin,
-    FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_ED448_RECEIPT, FLAG_PACKED_MULTI_ROW, FRAME_HEADER_LEN,
+    FLAG_COMPACT_BSTAR_ONLY, FLAG_HAS_ED448_RECEIPT, FLAG_HAS_D58_OPEN_SIGS, FLAG_PACKED_MULTI_ROW, FRAME_HEADER_LEN,
     OP_QUERY_PACKED_COMPACT, OP_STAGE_PACKED_KSK,
 };
 use dreggference_node::onion_transport::{packed_query_reply_len, OnionExitBridge, OnionStreamClient};
 use dreggference_node::worker_ed448::{WorkerEd448Signer, WorkerQueryAuth, WorkerStreamReceipt};
 use dreggference_wire::pq_receipt::PqAttestation;
+use dreggference_node::inference::Ptq1MatrixWorker;
+use dreggference_node::stream_dispute::{
+    produce_packed_row_d58_sigs_and_defenses, Ed448StreamReceiptExpectation, PackedModelCommitments,
+    PendingPackedDispute58Evidence, StreamWorkerDefense, Verdict, WorkerCourtStrategy,
+};
+use dreggference_node::worker_signer::sign_packed_row_opens_with;
+use dreggference_wire::col_dispute::{dispute58::FaultKind, ptq1_0_encode, TILE};
+use ed25519_dalek::SigningKey;
+use solana_address::Address;
+
+const COURT: [u8; 32] = [0xd8; 32];
+
+struct CourtFixture {
+    model: PackedModelCommitments,
+    // The challenger receives no worker defense material in its reply.
+    // Supply it to the local court only after checking all signed evidence.
+    defense: Mutex<Option<Vec<StreamWorkerDefense>>>,
+}
 
 const WORKER_ID: u32 = 5_150;
 const BATCH: usize = 4;
@@ -54,6 +72,8 @@ struct Serving {
     srv: PackedStreamServerLayer,
     w: IntWeight,
     signer: Mutex<WorkerEd448Signer>,
+    court: Option<Arc<CourtFixture>>,
+    worker_ed25519: SigningKey,
     /// Requests answered with a corrupted, signed `b*`.
     lie_on: BTreeSet<usize>,
 }
@@ -71,7 +91,7 @@ fn serve(serving: &Serving, served: usize, request: &[u8]) -> Vec<u8> {
     assert_eq!(Some(auth.query_root), req.query.dispute58_query_root());
     assert_eq!(Some(auth.ksk_root), ksk_upload_dispute58_root(std::slice::from_ref(&stage.upload)));
 
-    let (mut resp, _record, _mask) = serving.srv.respond_packed_rows(&serving.w, &req.query, &stage.upload).unwrap();
+    let (mut resp, record, _mask) = serving.srv.respond_packed_rows(&serving.w, &req.query, &stage.upload).unwrap();
     if serving.lie_on.contains(&served) {
         resp.b_star[5] = (resp.b_star[5] + 1) % Q_STREAM;
     }
@@ -93,6 +113,32 @@ fn serve(serving: &Serving, served: usize, request: &[u8]) -> Vec<u8> {
     };
     let mut signer = serving.signer.lock().unwrap();
     let (receipt, commitment_sig, commitment_pq) = signer.sign_receipt_and_commitment(receipt).unwrap();
+    let mut flags = FLAG_PACKED_MULTI_ROW | FLAG_HAS_ED448_RECEIPT | FLAG_COMPACT_BSTAR_ONLY;
+    let (per_row_y_roots, per_row_d58_open_sigs) = if let Some(fixture) = &serving.court {
+        assert_eq!(req.court_id, COURT);
+        let model = &fixture.model;
+        let key = &serving.worker_ed25519;
+        let (roots, sigs, defenses) = produce_packed_row_d58_sigs_and_defenses(
+            &Address::new_from_array(COURT),
+            model.scale_mode,
+            model.scale_shift_s,
+            &receipt.digest(),
+            &model.w_mat_root(),
+            &model.h_mat_roots(),
+            model.case_a_len as u32,
+            &req.query,
+            &stage.upload,
+            &resp,
+            record.y(),
+            &key.verifying_key().to_bytes(),
+            |court, bodies| sign_packed_row_opens_with(key, court, bodies).map_err(|e| e.to_string()),
+        ).unwrap();
+        *fixture.defense.lock().unwrap() = Some(defenses);
+        flags |= FLAG_HAS_D58_OPEN_SIGS;
+        (roots, sigs)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let body = QueryPackedCompactBinResp {
         resp,
         ed448_bundle: Some(PackedEd448ReceiptBundle {
@@ -102,12 +148,11 @@ fn serve(serving: &Serving, served: usize, request: &[u8]) -> Vec<u8> {
             epoch: signer.epoch(),
             pq_root: signer.pq_root(),
         }),
-        per_row_y_roots: Vec::new(),
-        per_row_d58_open_sigs: Vec::new(),
+        per_row_y_roots,
+        per_row_d58_open_sigs,
     }
     .encode()
     .unwrap();
-    let flags = FLAG_PACKED_MULTI_ROW | FLAG_HAS_ED448_RECEIPT | FLAG_COMPACT_BSTAR_ONLY;
     let mut out = Vec::new();
     DrgBinFrame::response(query.stream_id, OP_QUERY_PACKED_COMPACT, flags, LAYER as u16, body).write_to(&mut out).unwrap();
     out
@@ -121,6 +166,7 @@ struct Client<'a> {
     sk: Ed448SigningKey,
     worker_key: dregg_id::ed448::Ed448VerifyingKey,
     seq: u64,
+    court_worker: Option<[u8; 32]>,
 }
 
 struct RoundTrip {
@@ -130,6 +176,7 @@ struct RoundTrip {
     down_bytes: usize,
     fwd_ticks: usize,
     reply_ticks: usize,
+    evidence: Option<PendingPackedDispute58Evidence>,
 }
 
 fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], rows: usize) -> RoundTrip {
@@ -152,11 +199,11 @@ fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], 
         tab: CHANNEL,
         seq: auth.seq,
         fee: auth.fee,
-        court_id: [0; 32],
+        court_id: if client.court_worker.is_some() { COURT } else { [0; 32] },
         min_slot: SLOT,
         session_id: "s".into(),
         qauth: Some(auth),
-        query,
+        query: query.clone(),
     }
     .encode()
     .unwrap();
@@ -166,7 +213,8 @@ fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], 
     ];
     let up_bytes: usize = frames.iter().map(|f| FRAME_HEADER_LEN + f.payload.len()).sum();
 
-    let expect_len = packed_query_reply_len(rows, client.plp.base.n_cols);
+    let expect_len = packed_query_reply_len(rows, client.plp.base.n_cols)
+        + if client.court_worker.is_some() { rows * (32 + 64) } else { 0 };
     let reply_ticks = onion.reply_ticks(expect_len);
     let first_tick = onion.next_tick();
     let mut replies = onion.call(&frames, expect_len).unwrap();
@@ -175,6 +223,8 @@ fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], 
     let frame = replies.pop().unwrap();
     let down_bytes = FRAME_HEADER_LEN + frame.payload.len();
     assert_eq!(frame.op, OP_QUERY_PACKED_COMPACT | 0x80);
+    assert_eq!(down_bytes, expect_len);
+    assert_eq!(frame.flags & FLAG_HAS_D58_OPEN_SIGS != 0, client.court_worker.is_some());
     let reply = QueryPackedCompactBinResp::decode(&frame.payload).unwrap();
     let bundle = reply.ed448_bundle.expect("receipt");
     let rc = bundle.receipt;
@@ -190,7 +240,34 @@ fn round_trip(client: &mut Client<'_>, onion: &mut OnionStreamClient, x: &[i8], 
     dreggference_node::worker_ed448::verify_stream_column_envelope(&commitment).unwrap();
     assert_eq!((rc.worker, rc.model_id, rc.matrix_idx, rc.y_root), (client.worker_key, MODEL_ID, LAYER as u32, reply.resp.y_root));
     let result = session.verify_and_decrypt_packed(pending, &client.plp, &reply.resp, client.mask, &client.sketch);
+    let evidence = client.court_worker.filter(|_| result.is_err()).map(|worker_ed25519| {
+        assert_eq!(session.sk_reads(), 0);
+        PendingPackedDispute58Evidence {
+            weight_name: "onion-packed".into(),
+            layer_id: LAYER,
+            model_id: MODEL_ID,
+            matrix_idx: LAYER as u32,
+            query_index: auth.seq as usize,
+            sk_reads_at_capture: session.sk_reads(),
+            reject_reason: result.as_ref().err().copied(),
+            court_id: Address::new_from_array(COURT),
+            worker_ed25519,
+            qauth: auth,
+            worker_receipt: rc,
+            ed448_commitment_sig: bundle.commitment_sig,
+            ed448_commitment_pq: bundle.commitment_pq(),
+            ed448_epoch: bundle.epoch,
+            ed448_pq_root: bundle.pq_root,
+            query,
+            upload_ksk: upload.clone(),
+            response: reply.resp,
+            per_row_y_roots: reply.per_row_y_roots,
+            per_row_d58_open_sigs: reply.per_row_d58_open_sigs,
+            per_row_worker_defense: None,
+        }
+    });
     RoundTrip {
+        evidence,
         result,
         sk_reads: session.sk_reads(),
         up_bytes,
@@ -218,12 +295,36 @@ fn weight_for_test() -> IntWeight {
 /// corrupted `b*`, which the onion delivers intact and the client rejects with no secret read.
 #[test]
 fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
+    run_stream(8, weight_for_test(), None);
+}
+
+#[test]
+fn packed_onion_signed_rejection_reaches_standalone_court() {
+    // A smaller real PTQ1 tile keeps the full per-row H trees bounded.
+    // Preserve the original high-volume transport exercise separately.
+    let rows = 2usize;
+    let mut tiles = Vec::new();
+    for col in 0..TILE {
+        let trits = std::array::from_fn(|i| ((i * 7 + col) % 3) as i8 - 1);
+        tiles.extend_from_slice(&ptq1_0_encode(&trits, 7));
+    }
+    tiles.extend_from_slice(&[7; TILE]);
+    let ptq = Ptq1MatrixWorker::new_with_k(rows as u32, TILE as u32, TILE as u32)
+        .unwrap().with_weight_tiles(tiles).unwrap();
+    let w = ptq.to_int_weight("onion-packed").unwrap();
+    let params = StreamReinsPireProfile::Everyday80.params();
+    let bc = default_packed_block_cols(params.n, w.k, rows).unwrap();
+    let model = PackedModelCommitments::from_ptq1_packed(
+        ptq.weight_tiles(), w.k, w.n, &w, &params, &CRS, LAYER, rows, bc,
+    ).unwrap();
+    run_stream(rows, w, Some(Arc::new(CourtFixture { model, defense: Mutex::new(None) })));
+}
+
+fn run_stream(rows: usize, w: IntWeight, court: Option<Arc<CourtFixture>>) {
     let class = CellClass::Stream40KiB;
     let params = CodeParams::new(2, 2).unwrap();
     let n = params.n();
     let p = StreamReinsPireProfile::Everyday80.params();
-    let rows = 8usize;
-    let w = weight_for_test();
     let bc = default_packed_block_cols(p.n, w.k, rows).unwrap();
     let t = Instant::now();
     let (srv, mask) = PackedStreamServerLayer::setup(&p, &CRS, LAYER, &w, rows, bc).unwrap();
@@ -235,9 +336,13 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
     let worker_wk = decapsulate_worker_session_key(&worker_kp, &capsule, WORKER_ID).unwrap();
     let worker_sk = Ed448SigningKey::from_seed([0x5a; 57]);
     let worker_key = worker_sk.verifying_key();
+    let worker_ed25519 = SigningKey::from_bytes(&[0x47; 32]);
+    let court_worker = court.as_ref().map(|_| worker_ed25519.verifying_key().to_bytes());
     let serving = Serving {
         srv,
-        w: weight_for_test(),
+        w: w.clone(),
+        worker_ed25519,
+        court: court.clone(),
         signer: Mutex::new(WorkerEd448Signer::new(worker_sk, 1, [0x77; 32])),
         lie_on: BTreeSet::from([1]),
     };
@@ -287,7 +392,7 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
     let shares = PackedDirectStreamSketch::sample_probe_shares(&plp, 2, 2, &SeedSource::OsEntropy).unwrap();
     let images: Vec<_> = shares.iter().map(|sh| PackedDirectStreamSketch::probe_images(&plp, &w, sh).unwrap()).collect();
     let sketch = PackedDirectStreamSketch::from_linear_shares(&plp, &shares, &images).unwrap();
-    let mut client = Client { plp, mask: &mask, sketch, sk: Ed448SigningKey::from_seed([0x1c; 57]), worker_key, seq: 0 };
+    let mut client = Client { plp, mask: &mask, sketch, sk: Ed448SigningKey::from_seed([0x1c; 57]), worker_key, seq: 0, court_worker };
 
     let x: Vec<i8> = (0..rows * w.k).map(|i| ((i * 13 + 5) % 15) as i8 - 7).collect();
     let xi: Vec<i64> = x.iter().map(|&v| v as i64).collect();
@@ -298,13 +403,37 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
     let honest_s = t.elapsed().as_secs_f64();
     assert_eq!(honest.result.as_deref(), Ok(truth.as_slice()));
     assert_eq!(honest.sk_reads, 1);
-    assert!(honest.up_bytes > 200 * 1024 && honest.down_bytes > 100 * 1024);
-    assert!(honest.fwd_ticks > 1 && honest.reply_ticks > 1);
+    assert!(honest.evidence.is_none());
+    if court.is_none() {
+        assert!(honest.up_bytes > 200 * 1024 && honest.down_bytes > 100 * 1024);
+        assert!(honest.fwd_ticks > 1 && honest.reply_ticks > 1);
+    }
 
     let liar = round_trip(&mut client, &mut onion, &x, rows);
     assert_eq!(liar.result, Err(StreamReject::Direct));
     assert_eq!(liar.sk_reads, 0, "a signed lie is rejected before any secret read");
     assert!(client.sketch.is_retired());
+
+    if let Some(fixture) = court {
+        let mut ev = liar.evidence.expect("signed rejection");
+        let expected = Ed448StreamReceiptExpectation {
+            worker: worker_key, model_id: MODEL_ID, matrix_idx: LAYER as u32, m_rows: rows as u32,
+        };
+        let worker_pk = court_worker.unwrap();
+        ev.verify_admissibility(&fixture.model, &expected, &worker_pk, SLOT, 4).unwrap();
+        ev.per_row_d58_open_sigs[0][0] ^= 1;
+        assert!(ev.verify_admissibility(&fixture.model, &expected, &worker_pk, SLOT, 4).is_err());
+        ev.per_row_d58_open_sigs[0][0] ^= 1;
+        ev.per_row_worker_defense = fixture.defense.lock().unwrap().take();
+        let challenge = ev.challenger(&fixture.model).unwrap();
+        assert_eq!(challenge.locate_bad_cell(), Some((0, 5)));
+        let outcome = challenge.drive_standalone_dispute58(
+            &ev, &expected, &worker_pk, Address::new_from_array([0x22; 32]),
+            SLOT + 1, SLOT, 4, WorkerCourtStrategy::BestDefense { lie_step: 0 }, None, None,
+        ).unwrap();
+        assert_eq!(outcome.court_outcome.verdict, Verdict::SlashWorker);
+        assert_eq!(outcome.court_outcome.fault_kind, FaultKind::CaseAStepFault);
+    }
 
     let failures = hub.take_failures();
     assert!(failures.is_empty(), "worker-side stream failures: {failures:?}");
@@ -312,8 +441,8 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
     let total_ticks = (honest.fwd_ticks + honest.reply_ticks + liar.fwd_ticks + liar.reply_ticks) as u64;
     assert_eq!(conveyors[0].r2_tamper_count.load(Ordering::Relaxed), total_ticks);
     eprintln!(
-        "ONION_INFER | Everyday80 R={rows} K=N=2048 | setup {setup_s:.2} s | up {:.1} KiB in {} ticks, down {:.1} KiB in {} ticks | honest round {honest_s:.2} s | {} cells/tick/circuit of {} B",
-        honest.up_bytes as f64 / 1024.0,
+        "ONION_INFER | Everyday80 R={rows} K={} N={} | setup {setup_s:.2} s | up {:.1} KiB in {} ticks, down {:.1} KiB in {} ticks | honest round {honest_s:.2} s | {} cells/tick/circuit of {} B",
+        w.k, w.n, honest.up_bytes as f64 / 1024.0,
         honest.fwd_ticks,
         honest.down_bytes as f64 / 1024.0,
         honest.reply_ticks,

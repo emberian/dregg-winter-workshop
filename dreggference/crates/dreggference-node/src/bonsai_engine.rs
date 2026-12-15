@@ -362,6 +362,42 @@ impl VerifiablePassTranscript {
         self.passes.last().expect("just pushed pass")
     }
 
+    /// Check every seeded draw against independently reproduced logit rows.
+    /// The DRGVTOK2 chain binds the selected tokens. The returned commitment
+    /// additionally binds the sampling policy even when different seeds pick
+    /// the same tokens. This does not establish model execution on its own.
+    pub fn verify_sampling(
+        &self,
+        seed: Option<[u8; 32]>,
+        temperature_q16: u32,
+        logits: &[&[f32]],
+    ) -> Result<[u8; 32], InferenceError> {
+        if seed.is_some() != (temperature_q16 != 0)
+            || self.sampling_seed != seed
+            || self.temperature_q16 != temperature_q16
+            || self.passes.len() != logits.len()
+        {
+            return Err(engine_err("sampling policy or row count mismatch"));
+        }
+        let tip = self.verify()?;
+        let seed = seed.unwrap_or_default();
+        for (index, (pass, row)) in self.passes.iter().zip(logits).enumerate() {
+            if row.is_empty()
+                || verifiable_logit_digest(row) != pass.logit_digest
+                || sample_verifiable_token(row, &seed, index as u64, temperature_q16) != pass.token_id
+            {
+                return Err(engine_err(format!("sampling mismatch at draw {index}")));
+            }
+        }
+        let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/sampling/v1");
+        h.update(&self.model_plan_digest);
+        h.update(&temperature_q16.to_le_bytes());
+        h.update(&seed);
+        h.update(&(logits.len() as u64).to_le_bytes());
+        h.update(&tip);
+        Ok(h.finalize().into())
+    }
+
     /// Verify every hash link, model-plan binding, monotonic position progression, autoregressive
     /// token linkage (`passes[i].input_token == passes[i - 1].token_id`), and tip digest.
     pub fn verify(&self) -> Result<[u8; 32], InferenceError> {
@@ -420,6 +456,12 @@ pub struct VerifiableGenerationResult {
     pub generation: BonsaiGenerationResult,
     pub token_proofs: Vec<VerifiableTokenProof>,
     pub transcript: VerifiablePassTranscript,
+}
+
+fn verifiable_logit_digest(logits: &[f32]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/logits/v1");
+    hash_f32_row(&mut h, logits);
+    h.finalize().into()
 }
 
 fn hash_f32_row(hasher: &mut blake3::Hasher, values: &[f32]) {
@@ -3572,6 +3614,7 @@ impl PendingWorkerEd448Evidence {
 /// [`TcpDarkPouwWorkerBackend`].
 pub struct WorkerEd448ReceiptRecorder {
     pub cfg: WorkerEd448AuthConfig,
+    slot_clock: Option<SlotClock>,
     next_seq: u64,
     next_matrix_idx: u32,
     matrix_indices: HashMap<String, u32>,
@@ -3586,6 +3629,7 @@ impl WorkerEd448ReceiptRecorder {
     pub fn new(cfg: WorkerEd448AuthConfig) -> Self {
         Self {
             cfg,
+            slot_clock: None,
             next_seq: 1,
             next_matrix_idx: 0,
             matrix_indices: HashMap::new(),
@@ -3625,6 +3669,15 @@ impl WorkerEd448ReceiptRecorder {
         self.cfg.current_slot = slot;
     }
 
+    /// Use the same live source for the signed query floor and receipt freshness.
+    pub fn set_slot_clock(&mut self, clock: SlotClock) {
+        self.slot_clock = Some(clock);
+    }
+
+    fn clock(&self) -> SlotClock {
+        self.slot_clock.clone().unwrap_or_else(|| SlotClock::manual(self.cfg.current_slot))
+    }
+
     pub fn sign_query_auth(
         &mut self,
         query: &StreamQuery,
@@ -3642,7 +3695,7 @@ impl WorkerEd448ReceiptRecorder {
             seq,
             query_root,
             ksk_root,
-            self.cfg.current_slot,
+            self.cfg.current_slot.max(self.clock().maybe_refresh()),
             self.cfg.fee_per_query,
             &self.cfg.client_sk,
         );
@@ -3671,7 +3724,7 @@ impl WorkerEd448ReceiptRecorder {
                 .dispute58_b_star_root()
                 .ok_or(InferenceError::StreamRejected(StreamReject::Direct))?;
             receipt
-                .verify_against_client_auth(auth, &b_root, self.cfg.current_slot, self.cfg.max_slot_skew)
+                .verify_against_client_auth(auth, &b_root, self.clock().maybe_refresh(), self.cfg.max_slot_skew)
                 .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
             return Ok(None);
         };
@@ -3687,7 +3740,7 @@ impl WorkerEd448ReceiptRecorder {
             },
             auth,
             resp,
-            &SlotClock::manual(self.cfg.current_slot),
+            &self.clock(),
         )
         .map_err(|_| InferenceError::StreamRejected(StreamReject::Direct))?;
         Ok(Some(verified))
@@ -4337,6 +4390,8 @@ impl InProcessStreamReinsPireBackend {
                         }
                     }
                 } else {
+                    // Every full-row query consumes the layer's packed slots.
+                    // Reusing this key on the next limb/chunk would be SecretReuse.
                     let sess = StreamSession::new_single(
                         &self.cfg.stream_params(),
                         &self.cfg.crs_seed,
@@ -5315,6 +5370,8 @@ impl BonsaiProjectionBackend for InProcessBsgsStreamReinsPireBackend {
                     .dispute58_ksk_root()
                     .ok_or_else(|| engine_err("non-canonical BSGS ksk root"))?;
 
+                self.stats.response_bytes += resp.wire_bytes();
+                let ksk_snapshot = ep.session.ksk().clone();
                 // Optional signed receipt verification BEFORE decryption and PayWord tick release.
                 let verified_receipt = if let Some(ref mut hook) = self.dispute {
                     let matrix_idx = hook.recorder.matrix_idx_for(&weight.name);
@@ -5371,16 +5428,29 @@ impl BonsaiProjectionBackend for InProcessBsgsStreamReinsPireBackend {
                         max_slot_skew: hook.recorder.cfg.max_slot_skew,
                     };
                     let clock = SlotClock::manual(hook.recorder.cfg.current_slot);
-                    Some(
-                        VerifiedReceipt::verify(&signed, expected, &auth, &env, &clock)
-                            .map_err(|e| engine_err(e.to_string()))?,
-                    )
+                    match VerifiedReceipt::verify(&signed, expected, &auth, &env, &clock) {
+                        Ok(receipt) => Some(receipt),
+                        Err(error) => {
+                            // The query already consumed the epoch slots. Discard
+                            // that epoch, retaining the untouched verifier sketch.
+                            let delta = ep.session.sk_reads() - before_reads;
+                            debug_assert_eq!(delta, 0);
+                            self.stats.rejected_queries += 1;
+                            self.stats.rejected_sk_reads += delta;
+                            if let Some(tab) = self.tab_session.as_mut() {
+                                tab.record_tamper_blocked();
+                                self.stats.tab_ticks_blocked += 1;
+                            }
+                            self.last_bsgs_exchange = Some((
+                                weight.name.clone(), query, ksk_snapshot, resp, y_mod_q,
+                            ));
+                            self.active_epoch = None;
+                            return Err(engine_err(error.to_string()));
+                        }
+                    }
                 } else {
                     None
                 };
-
-                self.stats.response_bytes += resp.wire_bytes();
-                let ksk_snapshot = ep.session.ksk().clone();
 
                 // Constant-time bitwise-OR 3-probe pre-decrypt sketch verification (`sk_reads == 0`
                 // on tamper, strictly BEFORE decryption and BEFORE PayWord tick release!).
@@ -8613,6 +8683,10 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                     matrix_idx,
                     m_rows: sess_rows as u32,
                 };
+                // The legacy WorkerReceipt authenticates the column tree.
+                // The signed stream reply carries the distinct Dispute58 Y
+                // tree used by the verifier, response fingerprint and court.
+                resp.y_root = signed_stream.y_root;
                 if let Err(err) =
                     rec.verify_receipt_pre_decrypt(&auth, &signed_stream, &resp, &expected)
                 {
@@ -8622,7 +8696,6 @@ impl BonsaiProjectionBackend for TcpDarkPouwWorkerBackend {
                     self.stats.rejected_queries += 1;
                     return Err(err);
                 }
-                resp.y_root = signed_stream.y_root;
                 Some((auth, matrix_idx, signed_stream))
             }
             _ => None,
@@ -9232,6 +9305,10 @@ impl StreamWorker<WorkerEd448Auth> for TcpDarkPouwStreamWorker {
         })
     }
 
+    // DPW1 has no release opcode. The C++ stream miner evicts beyond 32
+    // sessions (dpw-split.cpp, do_session), and its receipt tracker beyond
+    // MAX_TRACKED_SESSIONS (dark-pouw-worker.cpp, track_session). Closing
+    // the connection here would discard other still-active sessions.
     fn drop_session(&self, _session_id: u64) {}
 }
 
@@ -9280,7 +9357,7 @@ pub struct InProcessBonsaiStreamWorker {
     model_id: u64,
     layers: Mutex<HashMap<u64, (StreamServerLayer, IntWeight)>>,
     staged: Mutex<HashMap<u64, InProcessStagedSession>>,
-    defenses: Mutex<HashMap<u64, StreamWorkerDefense>>,
+    defenses: Mutex<HashMap<Digest, StreamWorkerDefense>>,
     #[cfg(test)]
     query_count: Mutex<usize>,
     #[cfg(test)]
@@ -9303,9 +9380,10 @@ impl InProcessBonsaiStreamWorker {
         })
     }
 
-    /// Take the retained [`StreamWorkerDefense`] for a prior `auth.seq` (for Dispute58 court tests).
-    pub fn take_defense(&self, seq: u64) -> Option<StreamWorkerDefense> {
-        self.defenses.lock().ok()?.remove(&seq)
+    /// The signed receipt digest identifies the channel, sequence, query
+    /// and actual response, even across clients using the same sequence.
+    pub fn take_defense(&self, receipt_digest: Digest) -> Option<StreamWorkerDefense> {
+        self.defenses.lock().ok()?.remove(&receipt_digest)
     }
 
     #[cfg(test)]
@@ -9485,7 +9563,8 @@ impl StreamWorker for InProcessBonsaiStreamWorker {
         self.defenses
             .lock()
             .map_err(|_| "worker defenses mutex poisoned".to_string())?
-            .insert(auth.seq, defense);
+            .entry(receipt.digest())
+            .or_insert(defense);
         Ok(WorkerReply { resp, receipt })
     }
 
@@ -9543,7 +9622,8 @@ impl InProcessBonsaiStreamWorker {
         self.defenses
             .lock()
             .map_err(|_| "worker defenses mutex poisoned".to_string())?
-            .insert(auth.seq, defense);
+            .entry(receipt.digest())
+            .or_insert(defense);
         Ok(WorkerReply { resp, receipt })
     }
 }
@@ -11269,11 +11349,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     )?;
     let activation_digest = transcript.map(|h| h.finalize().into());
     let logit_digest = match math {
-        TokenMathMode::Portable => {
-            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/logits/v1");
-            hash_f32_row(&mut h, &logits);
-            Some(h.finalize().into())
-        }
+        TokenMathMode::Portable => Some(verifiable_logit_digest(&logits)),
         TokenMathMode::Platform => None,
     };
     Ok(ForwardTokenOutput {
@@ -12185,11 +12261,43 @@ pub(crate) mod tests {
         assert_eq!(a.token_proofs[0].activation_digest, c.token_proofs[0].activation_digest);
         assert_eq!(a.token_proofs[0].logit_digest, c.token_proofs[0].logit_digest);
         assert_eq!(c.transcript.verify().unwrap(), c.transcript.final_pass_digest);
-        assert_ne!(
-            a.generation.generated_tokens, c.generation.generated_tokens,
-            "distinct VRF seeds should not reroll identical multi-token trajectories at T=1.0"
-        );
-        assert_ne!(a.transcript.final_pass_digest, c.transcript.final_pass_digest);
+        assert_eq!(c.transcript.sampling_seed, Some(seed_b));
+        for (result, seed) in [(&a, seed_a), (&c, seed_b)] {
+            let last = result.generation.generated_tokens.last().unwrap();
+            assert_eq!(
+                *last,
+                sample_verifiable_token(
+                    &result.generation.final_logits, &seed, (max_new - 1) as u64, temp_q16,
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn verifiable_sampled_same_tokens_still_bind_the_draw_policy() {
+        let rows: [&[f32]; 3] = [&[-1000.0, 1000.0], &[1000.0, -1000.0], &[1000.0, -1000.0]];
+        let temp = 65_536;
+        let a = [0xA5; 32];
+        let b = [0x5A; 32];
+        let build = |seed, last| {
+            let mut tr = VerifiablePassTranscript::new([3; 32], Some(seed), temp);
+            for (i, (&row, (input, selected))) in rows.iter().zip([(7, 1), (1, 0), (0, last)]).enumerate() {
+                tr.push_pass(i as u64, input, [4; 32], verifiable_logit_digest(row), selected);
+            }
+            tr
+        };
+        let left = build(a, 0);
+        let right = build(b, 0);
+        assert_eq!(left.verify().unwrap(), right.verify().unwrap());
+        let bound = left.verify_sampling(Some(a), temp, &rows).unwrap();
+        assert_ne!(bound, right.verify_sampling(Some(b), temp, &rows).unwrap());
+        assert!(left.verify_sampling(Some(b), temp, &rows).is_err());
+        assert!(left.verify_sampling(Some(a), temp + 1, &rows).is_err());
+        assert!(left.verify_sampling(Some(a), temp, &rows[..2]).is_err());
+        // A self-consistent hash chain cannot authorize a different draw.
+        let wrong = build(a, 1);
+        assert!(wrong.verify().is_ok());
+        assert!(wrong.verify_sampling(Some(a), temp, &rows).is_err());
     }
 
     #[test]
@@ -14168,7 +14276,7 @@ pub(crate) mod tests {
             client_sk,
             current_slot: 80_000,
             max_slot_skew: 10,
-            expected_mldsa44_pk_hash: None,
+            expected_mldsa44_pk_hash: Some(crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_sk).pk_hash()),
             retain_honest_evidence: false,
         });
 
@@ -14399,7 +14507,7 @@ pub(crate) mod tests {
             .expect("Dispute58Bundle b* opening must verify");
 
             let defense = primary
-                .take_defense(slash_ev.auth.seq)
+                .take_defense(slash_ev.receipt.digest())
                 .expect("primary worker defense captured for disputed seq");
             let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
             let expected = StreamReceiptExpectation {
@@ -14485,7 +14593,7 @@ pub(crate) mod tests {
             let commits = backend.commitments_for(target_w).unwrap();
             let bundle = slash_ev.package(&commits).expect("package Case A Dispute58Bundle");
             assert_eq!((bundle.row, bundle.col), (1, 645));
-            let defense = primary.take_defense(slash_ev.auth.seq).expect("primary Case A defense");
+            let defense = primary.take_defense(slash_ev.receipt.digest()).expect("primary Case A defense");
             let pending_ev = backend.slash_evidence_to_pending(&slash_ev, Some(defense));
             let expected = StreamReceiptExpectation {
                 worker: primary.worker_key(),
@@ -14927,6 +15035,38 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn worker_defenses_survive_same_sequence_across_channels() {
+        let cfg = verifiable_run_cfg(0, false);
+        let params = cfg.stream_params();
+        let w = synth_ptq1_weight("defense.weight", 256, 128, 0.05, false, &mut 0xD15A_0202);
+        let iw = w.to_col_max_norm7_int_weight().unwrap();
+        let (server, _) = StreamServerLayer::setup(&params, &cfg.crs_seed, 1, &iw, 4).unwrap();
+        let worker = InProcessBonsaiStreamWorker::new(SigningKey::from_bytes(&[41; 32]), 7);
+        worker.register_layers(&params, &cfg.crs_seed, 4, &[(1, &server.public, &iw)]).unwrap();
+        let mut receipts = Vec::new();
+        for channel in [1u8, 2] {
+            let session = StreamSession::new_single(&params, &cfg.crs_seed, &SeedSource::OsEntropy).unwrap();
+            let (query, _) = session.encrypt(&server.public, &vec![channel as i8; iw.k]).unwrap();
+            let auth = SignedStreamQueryAuth::sign(
+                [channel; 32], 1, &query, session.upload(), 500, 10,
+                &SigningKey::from_bytes(&[channel; 32]),
+            ).unwrap();
+            let id = u64::from(channel);
+            worker.stage(id, session.upload()).unwrap();
+            let reply = worker.query(id, &query, &auth).unwrap();
+            worker.drop_session(id);
+            receipts.push((reply.receipt.digest(), reply.receipt.receipt.y_root));
+        }
+        assert!(worker.staged.lock().unwrap().is_empty());
+        assert_ne!(receipts[0].0, receipts[1].0);
+        for (digest, root) in receipts {
+            let defense = worker.take_defense(digest).expect("retained independently");
+            assert_eq!(defense.y_tree.root(), root);
+            assert!(worker.take_defense(digest).is_none());
+        }
+    }
+
+    #[test]
     fn receipt_recorders_reject_wrong_identities_and_forward_mtp_rejects_zero_rows() {
         let mut seed = 0xD15A_9901u64;
         let w = synth_ptq1_weight("blk.0.attn_output.weight", 256, 128, 0.05, false, &mut seed);
@@ -15057,6 +15197,39 @@ pub(crate) mod tests {
             assert!(matches!(err, InferenceError::StreamRejected(StreamReject::Direct)));
         }
         assert_eq!(sess.sk_reads(), 0, "wrong Ed448 identities rejected with sk_reads == 0");
+
+        // The same remote recorder must advance well past the original
+        // skew window and reject a formerly valid receipt after re-anchoring.
+        let slot = Arc::new(std::sync::atomic::AtomicU64::new(700));
+        let rpc = Arc::clone(&slot);
+        recorder_ed448.set_slot_clock(SlotClock::sourced(500, Duration::ZERO, move || {
+            Some(rpc.load(std::sync::atomic::Ordering::Relaxed))
+        }));
+        recorder_ed448.cfg.expected_mldsa44_pk_hash =
+            Some(crate::receipt_pq::ReceiptPqKey::from_ed448(&worker_ed448).pk_hash());
+        let fresh = recorder_ed448.sign_query_auth(&query, sess.upload()).unwrap();
+        assert_eq!(fresh.min_slot, 700);
+        let (reply, _) = crate::stream_dispute::produce_worker_ed448_stream_receipt(
+            fresh.channel, 7, 0, fresh.seq, 700, fresh.fee, &query, sess.upload(), &resp,
+            rec.y(), &worker_ed448,
+        ).unwrap();
+        // The raw scan commitment is a different tree. Reconstruct the
+        // signed-stream root independently before testing the clock.
+        let mut stream_resp = resp.clone();
+        stream_resp.y_root = dreggference_wire::col_dispute::dispute58::host::build_y58_tree(rec.y())
+            .unwrap()
+            .root();
+        assert_eq!(stream_resp.y_root, reply.y_root);
+        assert_ne!(resp.y_root, stream_resp.y_root);
+        assert!(recorder_ed448.verify_receipt_pre_decrypt(&fresh, &reply, &resp, &expected_ed448).is_err());
+        let verified = recorder_ed448
+            .verify_receipt_pre_decrypt(&fresh, &reply, &stream_resp, &expected_ed448)
+            .expect("fresh receipt under the independently pinned worker")
+            .expect("a pinned receipt must yield a verified response");
+        assert_eq!(verified.digest(), reply.digest());
+        slot.store(900, std::sync::atomic::Ordering::Relaxed);
+        assert!(recorder_ed448.verify_receipt_pre_decrypt(&fresh, &reply, &stream_resp, &expected_ed448).is_err());
+        assert_eq!(recorder_ed448.sign_query_auth(&query, sess.upload()).unwrap().min_slot, 900);
 
         // forward_mtp with rows == 0 must return Err rather than underflowing `rows - 1`.
         let model = synth_bonsai_model(true, &mut seed);
@@ -15711,6 +15884,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn packed_fallback_charges_one_fresh_key_per_limb_and_chunk() {
+        let mut seed = 0x75A4_9201;
+        let weight = synth_ptq1_weight("fallback.weight", 256, 128, 0.05, false, &mut seed);
+        let width = 4;
+        let rows = 2 * width + 1;
+        let cfg = verifiable_run_cfg(width, false);
+        let params = cfg.stream_params();
+        let mut backend = InProcessStreamReinsPireBackend::new(cfg.clone());
+        backend.prepare_packed_weight(&weight, width).unwrap();
+        let key = (weight.name.clone(), width);
+        let prepared = Arc::get_mut(backend.packed_prepared.get_mut(&key).unwrap()).unwrap();
+        // Tighten the public bound to exercise two limbs even on this small
+        // fixture. Keep the encryption scale and actual weight unchanged.
+        let lp = &mut prepared.server.public.base;
+        lp.msg_abs_max = lp.msg_abs_max.min(31 * lp.col_l1_max as i64);
+        let (_, limbs, _) = public_balanced_radix_plan_i16(lp, 511).unwrap();
+        assert_eq!(limbs, 2);
+
+        let input = synth_f32_vec(rows * weight.k, -1.0, 1.0, &mut seed);
+        let output = backend.project_rotated(&weight, &input, rows).unwrap();
+        let expected = weight.apply_col_quant_rows(
+            &input, rows, ScaleQuantMode::ColMaxNorm7, cfg.act_bits,
+        ).unwrap();
+        assert_eq!(output, expected);
+        let stats = backend.stats();
+        assert_eq!(stats.total_limbs, limbs);
+        assert_eq!(stats.packed_queries, limbs * rows.div_ceil(width));
+        assert_eq!(stats.ksk_upload_bytes, stats.packed_queries * params.upload_bytes_per_row());
+
+        // A partial final chunk still consumes padded slots. A second
+        // encryption in the same layer under that session is disallowed.
+        let session = StreamSession::new_single(&params, &cfg.crs_seed, &SeedSource::OsEntropy).unwrap();
+        let plp = &backend.packed_prepared[&key].server.public;
+        let one = vec![1i16; weight.k];
+        session.query_packed_rows_i16(plp, &one, 1).unwrap();
+        assert!(matches!(
+            session.query_packed_rows_i16(plp, &one, 1),
+            Err(dark_pouw::stream_reinspire::StreamError::SecretReuse)
+        ));
+    }
+
+    #[test]
     fn packed_vs_unpacked_wan_bandwidth_measurement_t_4_8_16() {
         // 1. Live Everyday80 (n = 2048, 58-bit Q_STREAM) real PTQ1_0 ColMaxNorm7 tile parity at T = 8
         //    (8 rows x 256 cols packed into ONE single n = 2048 ring ciphertext + ONE n = 2048 output block!)
@@ -15750,8 +15965,17 @@ pub(crate) mod tests {
             "Everyday80 T=8 tile uplink reduction should exceed 10x, got {ratio_live:.2}x ({u_total_up} -> {p_total_up})"
         );
 
-        // 2. Exact full-model per-token WAN byte table for T = 4, 8, 16 on Bonsai 2 2B & Bonsai 2.5 27B
-        //    plus single-tile ring-slot packing (K = 128 on Everyday80, K = 256 on Standard128).
+        // Model compact StreamReinsPIRe payloads at full T-row occupancy.
+        // Excludes transport, receipts, setup hints and retries. A streamed
+        // head here scores every row, as in a speculative window. Last-row
+        // prefill and a partly filled final chunk have different costs.
+        let payload = |k: usize, n: usize, projections: usize, rows: usize, limbs: usize, packed: bool| {
+            let header = if packed { 24 } else { 8 };
+            let messages = projections * if packed { limbs } else { 1 };
+            let query = header * messages + (rows * limbs * k * 58).div_ceil(8);
+            let response = 40 * messages + (rows * limbs * n * 58).div_ceil(8);
+            (query, response)
+        };
         let cfg_2b = BonsaiConfig::bonsai_2b();
         let cfg_27b = BonsaiConfig::bonsai_27b();
         let model_dims = |c: &BonsaiConfig| -> (usize, usize, usize) {
@@ -15781,28 +16005,24 @@ pub(crate) mod tests {
         let p_ev80 = SecurityTier::Everyday80.stream_profile().params();
         let ksk_bytes = p_ev80.upload_bytes_per_row();
         for (label, c) in [("Bonsai-2-2B", &cfg_2b), ("Bonsai-2.5-27B", &cfg_27b)] {
-            let (k_sum, n_sum, n_proj) = model_dims(c);
-            for t in [4usize, 8, 16] {
-                // Unpacked (i8 limbs=2, T*2 independent KSKs per step)
-                let u_q_tok = (2 * k_sum * 58).div_ceil(8) + n_proj * 16 / t;
-                let u_ksk_tok = 2 * ksk_bytes;
-                let u_dn_tok = (2 * n_sum * 58).div_ceil(8) + n_proj * 40 / t;
-                // Packed (direct i16 limb-fused limbs=1, 1 shared KSK across all T tokens)
-                let p_q_tok = (k_sum * 58).div_ceil(8) + n_proj * 24 / t;
-                let p_ksk_tok = ksk_bytes / t;
-                let p_dn_tok = (n_sum * 58).div_ceil(8) + n_proj * 40 / t;
-                println!(
-                    "WAN_TABLE {label} T={t:2}: unpacked_up={:.3} MB/tok (q={:.3}+ksk={:.3}) -> packed_up={:.3} MB/tok (q={:.3}+ksk={:.4}) | unpacked_dn={:.3} -> packed_dn={:.3} MB/tok | ksk_cut={}x",
-                    (u_q_tok + u_ksk_tok) as f64 / 1e6,
-                    u_q_tok as f64 / 1e6,
-                    u_ksk_tok as f64 / 1e6,
-                    (p_q_tok + p_ksk_tok) as f64 / 1e6,
-                    p_q_tok as f64 / 1e6,
-                    p_ksk_tok as f64 / 1e6,
-                    u_dn_tok as f64 / 1e6,
-                    p_dn_tok as f64 / 1e6,
-                    (2 * t),
-                );
+            let (trunk_k, trunk_n, trunk_count) = model_dims(c);
+            assert_eq!(trunk_count, 4 * c.num_layers);
+            for (head, k_sum, n_sum, count) in [
+                ("local", trunk_k, trunk_n, trunk_count),
+                ("streamed", trunk_k + c.hidden_size, trunk_n + c.vocab_size, trunk_count + 1),
+            ] {
+                for t in [4usize, 8, 16] {
+                    // One wavefront over distinct layers. Unpacked uses two
+                    // limbs per row, packed uses one direct i16 limb.
+                    let (uq, ud) = payload(k_sum, n_sum, count, t, 2, false);
+                    let (pq, pd) = payload(k_sum, n_sum, count, t, 1, true);
+                    let per_token = |bytes: usize| bytes as f64 / t as f64;
+                    println!(
+                        "WAN_TABLE model={label} head={head} projections={count} T={t} estimated B/token (query,KSK,reply): unpacked=({:.1},{:.1},{:.1}) packed=({:.1},{:.1},{:.1})",
+                        per_token(uq), per_token(2 * t * ksk_bytes), per_token(ud),
+                        per_token(pq), per_token(ksk_bytes), per_token(pd),
+                    );
+                }
             }
         }
         println!(
@@ -15847,6 +16067,12 @@ pub(crate) mod tests {
             let mut pb = InProcessStreamReinsPireBackend::new(p_cfg_t);
             let yp = pb.project_rotated(&w_t, &x_t, t_rows).unwrap();
             assert_eq!(yp, yu, "Everyday80 128x128 T={t_rows} packed == unpacked bit-for-bit");
+            for (stats, packed) in [(ub.stats(), false), (pb.stats(), true)] {
+                let (q, d) = payload(k_t, n_t, 1, t_rows, stats.total_limbs, packed);
+                assert_eq!((stats.query_bytes, stats.response_bytes), (q, d));
+                let keys = if packed { stats.total_limbs } else { stats.total_limbs * t_rows };
+                assert_eq!(stats.ksk_upload_bytes, keys * ksk_bytes);
+            }
             let u_up = ub.stats().query_bytes + ub.stats().ksk_upload_bytes;
             let p_up = pb.stats().query_bytes + pb.stats().ksk_upload_bytes;
             let u_dn = ub.stats().response_bytes;
@@ -15866,25 +16092,48 @@ pub(crate) mod tests {
             );
         }
 
-        // 3. Sub-microsecond PQ PayWord tick verification benchmark (10,000 sequential ticks)
-        let mut bench_tab = TabTickSession::ephemeral_os_seeded(10_000, 1).unwrap();
-        let PayWordBackend::Tab { ref mut payer, ref mut verifier } = bench_tab.backend else {
+    }
+
+    #[test]
+    fn payword_tick_checks_progress_and_refuses_replay() {
+        let tab = TabTickSession::ephemeral_os_seeded(256, 1).unwrap();
+        let PayWordBackend::Tab { mut payer, mut verifier } = tab.backend else {
             unreachable!("ephemeral_os_seeded always creates PayWordBackend::Tab");
         };
-        let mut frames = Vec::with_capacity(10_000);
-        for _ in 0..10_000 {
-            frames.push(payer.next_tick().unwrap().to_wire_bytes());
+        for tick in 1..=256 {
+            let frame = payer.next_tick().unwrap().to_wire_bytes();
+            assert_eq!(verifier.verify_wire_tick(&frame).unwrap(), 1);
+            assert!(verifier.verify_wire_tick(&frame).is_err());
+            assert_eq!(verifier.highest_tick(), tick);
         }
-        let t_start = Instant::now();
-        for w in &frames {
-            assert_eq!(verifier.verify_wire_tick(w).unwrap(), 1);
+        assert!(payer.next_tick().is_err());
+    }
+
+    #[test]
+    #[ignore = "performance measurement only; use a controlled benchmark host"]
+    fn payword_tick_batch_latency() {
+        let tab = TabTickSession::ephemeral_os_seeded(10_000, 1).unwrap();
+        let PayWordBackend::Tab { mut payer, mut verifier } = tab.backend else {
+            unreachable!("ephemeral_os_seeded always creates PayWordBackend::Tab");
+        };
+        let frames: Vec<_> = (0..10_000)
+            .map(|_| payer.next_tick().unwrap().to_wire_bytes())
+            .collect();
+        // Warm one batch and measure 99 more, without timing key setup.
+        let mut samples = Vec::new();
+        for (i, batch) in frames.chunks_exact(100).enumerate() {
+            let start = Instant::now();
+            for frame in batch {
+                assert_eq!(verifier.verify_wire_tick(frame).unwrap(), 1);
+            }
+            if i > 0 {
+                samples.push(start.elapsed().as_nanos());
+            }
         }
-        let elapsed_ns = t_start.elapsed().as_nanos() as f64;
-        let ns_per_tick = elapsed_ns / 10_000.0;
-        println!("TAB_PAYWORD_VERIFY: 10000 ticks in {:.2} us ({:.1} ns/tick)", elapsed_ns / 1e3, ns_per_tick);
-        assert!(
-            ns_per_tick < 1000.0,
-            "expected sub-microsecond sequential PayWord verify, got {ns_per_tick:.1} ns/tick"
+        samples.sort_unstable();
+        println!(
+            "TAB_PAYWORD_VERIFY 99 batches of 100, median {:.1}, p95 {:.1} ns/tick",
+            samples[49] as f64 / 100.0, samples[94] as f64 / 100.0,
         );
     }
 
@@ -16894,6 +17143,34 @@ pub(crate) mod tests {
         assert_eq!(st.tab_ticks_blocked, 0);
         assert_eq!(st.tab_ticks_released, st.stream_queries as u32);
 
+        // Reject a different worker pin before touching the sketch or
+        // decrypting. Restoring the agreed pin must start a new epoch.
+        let mut mismatched = dispute_cfg.clone();
+        mismatched.expected_mldsa44_pk_hash = Some([0x77; 32]);
+        let mut retry = InProcessBsgsStreamReinsPireBackend::with_bsgs_config(cfg.clone(), bsgs_cfg)
+            .unwrap()
+            .with_dispute_recording(mismatched, worker_sk.clone())
+            .with_tab_tick_session(TabTickSession::ephemeral_os_seeded(64, 10).unwrap());
+        let probe = weights[0];
+        let input = vec![0.1f32; probe.k];
+        let error = retry.project_rotated(probe, &input, 1).unwrap_err();
+        assert!(error.to_string().contains("ML-DSA-44"), "{error}");
+        let rejected = retry.stats();
+        assert_eq!(rejected.rejected_queries, 1);
+        assert_eq!((rejected.sk_reads, rejected.rejected_sk_reads), (0, 0));
+        assert_eq!((rejected.tab_ticks_released, rejected.tab_ticks_blocked), (0, 1));
+        assert_eq!(retry.tab_tick_session().unwrap().blocked_on_tamper(), 1);
+        assert!(retry.active_epoch.is_none());
+        let (name, _, _, response, _) = retry.last_bsgs_exchange().unwrap();
+        assert_eq!(name, &probe.name);
+        assert_eq!(rejected.response_bytes, response.wire_bytes());
+        let hook = retry.dispute.as_mut().unwrap();
+        hook.recorder.cfg.expected_mldsa44_pk_hash = Some(hook.receipt_pq.pk_hash());
+        retry.project_rotated(probe, &input, 1).unwrap();
+        assert!(retry.epoch_rollovers() > 1);
+        assert!(retry.stats().tab_ticks_released > 0);
+        assert_eq!(retry.stats().tab_ticks_blocked, 1);
+
         // 3. Cross-row cancelling tamper (`+delta` on row 0, `-delta` on row 1) MUST be caught by
         //    constant-time bitwise-OR 3-probe sketch with `sk_reads == 0` AND `0` PayWord ticks released!
         let tab_t = TabTickSession::ephemeral_os_seeded(64, 10).unwrap();
@@ -16919,6 +17196,8 @@ pub(crate) mod tests {
         assert_eq!(tst.rejected_queries, 1);
         assert_eq!(tst.tab_ticks_released, 0, "0 PayWord ticks released on BSGS tamper");
         assert_eq!(tst.tab_ticks_blocked, 1, "PayWord tick blocked on BSGS tamper");
+        assert!(tamper_backend.active_epoch.is_none());
+        assert!(tamper_backend.last_bsgs_exchange().is_some());
     }
 
     /// Wraps the stapled prover and negates the last row of one projection's input before it is

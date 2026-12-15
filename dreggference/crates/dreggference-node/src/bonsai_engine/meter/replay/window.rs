@@ -2,7 +2,7 @@
 //! only. A paid window must additionally verify each draw and its predecessor.
 use super::{BonsaiGgufModel, BonsaiModelState, BonsaiRunConfig, LocalProjections};
 use crate::bonsai_engine::{
-    TokenMathMode, VerifiableTokenMode, forward_tokens_impl, forward_tokens_verifiable,
+    forward_tokens_impl, forward_tokens_verifiable, TokenMathMode, VerifiableTokenMode,
 };
 
 #[test]
@@ -16,10 +16,16 @@ fn portable_window_matches_paid_replay() {
         "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
     );
     let model = BonsaiGgufModel::load_reader(std::io::Cursor::new(bytes), false).unwrap();
-    check_window(&model);
+    check_window(&model, [760, 6511, 314, 9338, 369], [11751, 13, 198, 760]);
 }
 
-fn check_window(model: &BonsaiGgufModel) {
+#[test]
+fn synthetic_portable_window_matches_paid_replay() {
+    let model = crate::bonsai_engine::fixtures::synth_bonsai_model(false, &mut 0x57A9_1ED1);
+    check_window(&model, [1, 5, 11, 23, 7], [3, 9, 16, 17]);
+}
+
+fn check_window(model: &BonsaiGgufModel, prompt: [u32; 5], draws: [u32; 4]) {
     let config = BonsaiRunConfig {
         chunk_w: 8,
         ..Default::default()
@@ -27,10 +33,11 @@ fn check_window(model: &BonsaiGgufModel) {
     let mut backend = LocalProjections::new(&config, None);
     let state = || BonsaiModelState::new_for_model(model, config.try_chunk_buf_config().unwrap());
     let (mut sequential, mut batch) = (state(), state());
-    // The last prompt row predicts Paris. The last draw is withheld from
-    // the batch and becomes the first input after the ChunkBuf rollover.
-    let prompt = [760, 6511, 314, 9338, 369];
-    let draws = [11751, 13, 198, 760];
+    // The final draw is the first input after the ChunkBuf rollover.
+    assert!(prompt
+        .iter()
+        .chain(&draws)
+        .all(|&t| (t as usize) < model.config.vocab_size));
     let rows = [&prompt[..], &draws[..3]].concat();
     let outputs = forward_tokens_impl(
         model,
@@ -74,14 +81,14 @@ fn check_window(model: &BonsaiGgufModel) {
         );
     }
     assert!(sequential.state_bit_eq(&batch, false));
+    assert_eq!(batch.pos, config.chunk_w);
     let pending = &draws[3..];
     let (_, a, acts_a, hash_a) = step(&mut sequential, pending);
     let (_, b, acts_b, hash_b) = step(&mut batch, pending);
     assert_eq!((acts_a, hash_a), (acts_b, hash_b));
-    assert!(
-        a.iter()
-            .map(|x| x.to_bits())
-            .eq(b.iter().map(|x| x.to_bits()))
-    );
+    assert!(a
+        .iter()
+        .map(|x| x.to_bits())
+        .eq(b.iter().map(|x| x.to_bits())));
     assert!(sequential.state_bit_eq(&batch, false));
 }
