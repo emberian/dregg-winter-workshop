@@ -6,6 +6,7 @@ import Dreggference.Evm.Jsp2Expand
 import Dreggference.Evm.Jsp2Tree
 import Dreggference.Evm.Jsp2Keccak400
 import Dreggference.Evm.RowFold
+import Dreggference.Evm.RowScalar
 import Dreggference.Evm.Jsp2Statement
 import Dreggference.Evm.Jsp2WhirPublic
 import Dreggference.Evm.DreggFiYieldAdapter
@@ -76,6 +77,7 @@ def extraArtifacts : List (String × EvmProg) :=
    ("Jsp2Expand", Jsp2Expand.prog),
    ("RowTree", Jsp2Keccak400.rowProg),
    ("RowFold", RowFold.prog),
+   ("RowScalar", RowScalar.prog),
    ("Jsp2Keccak400", Jsp2Keccak400.prog),
    ("Jsp2Tree", Jsp2Tree.prog),
    ("Jsp2Statement", Jsp2Statement.prog),

@@ -18,10 +18,12 @@ contract RowJoined is RowQuotient, RowTranscript {
     VmRows constant vm = VmRows(address(uint160(uint256(keccak256("hevm cheat code")))));
     RowTree constant treeVerifier = RowTree(address(0xB177));
     address constant fold = address(0xB178);
+    address constant scalar = address(0xB179);
     event log_named_uint(string k, uint v);
 
     function setUp() public {
         vm.etch(address(treeVerifier), vm.readFileBinary("artifacts/RowTree.bin"));
+        vm.etch(scalar, vm.readFileBinary("artifacts/RowScalar.bin"));
         vm.etch(fold, vm.readFileBinary("artifacts/RowFold.bin"));
     }
 
@@ -50,11 +52,49 @@ contract RowJoined is RowQuotient, RowTranscript {
         return claims;
     }
 
+    // Upstream reduction still supplied by Rust. Keep sigma and h, skip all
+    // five exported challenges and the virtual zero subrange h[72..128].
+    function scalarInput(bytes memory fs, bytes memory coeff, bytes memory upstream)
+        private pure returns (bytes memory input)
+    {
+        require(fs.length == 480 && coeff.length == 18240 && upstream.length == 20720);
+        input = abi.encodePacked(bytes4(keccak256("rowScalar()")), new bytes(472 + 18240 + 40 + 18240));
+        assembly ("memory-safe") {
+            let p := add(input,36)
+            mcopy(p,add(fs,32),472)
+            mcopy(add(p,472),add(coeff,32),18240)
+            p := add(p,18712)
+            mcopy(p,add(upstream,32),40)
+            mcopy(add(p,40),add(upstream,272),2880)
+            mcopy(add(p,2920),add(upstream,5392),15360)
+        }
+    }
+
+    function checkScalar(bytes memory input) private view returns (bool) {
+        (bool ok,bytes memory result) = scalar.staticcall(input);
+        return ok && result.length == 32 && abi.decode(result,(bool));
+    }
+
+    function testScalarBinding() public view {
+        bytes memory input = scalarInput(load("fs"),load("y"),load("scalar"));
+        // Earlier frame, (c0,c2), Y, sigma and both sides of the gap in h.
+        uint[7] memory offsets = [uint(8),72,112,472,18712,18752+71*40,18752+72*40];
+        for (uint i; i < offsets.length; ++i) {
+            uint at = 4+offsets[i];
+            input[at] ^= 0x01;
+            require(!checkScalar(input));
+            input[at] ^= 0x01;
+        }
+        assembly ("memory-safe") { mstore(input,sub(mload(input),1)) }
+        require(!checkScalar(input));
+    }
+
     function testJoined() public {
         bytes memory tree = load("tree");
         bytes memory coeff = load("y");
         bytes memory hint = load("hint");
         bytes memory fs = load("fs");
+        bytes memory upstream = load("scalar");
         uint start = gasleft();
         bytes memory weights = deriveRowWeights(tree,coeff,fs);
         require(weights.length == 1280, "row transcript");
@@ -65,6 +105,10 @@ contract RowJoined is RowQuotient, RowTranscript {
         uint last = gasleft();
         require(verifyQuotient(tree,coeff,claims,hint),"quotient");
         uint end = gasleft();
+        require(checkScalar(scalarInput(fs, coeff, upstream)), "row scalar");
+        uint done = gasleft();
+        emit log_named_uint("pack + Lean scalar", end-done);
+        emit log_named_uint("joined incl scalar, upstream supplied", start-done);
         require(keccak256(weights) == keccak256(load("weights")));
         require(keccak256(claims) == keccak256(load("claims")));
         emit log_named_uint("row transcript",start-opened);
