@@ -62,7 +62,7 @@ Keep the current proof as a control. First require a win against 71,984 B at equ
 
 [Sheetpan](../../dsig-v2/crates/dsig-sheetpan/src/step.rs) already checks a parent for a specialized receipt. [DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) can verify an ancestor slice. [SemVM](../../panzk/crates/panzk-zkvm/src/sem_vm.rs) makes the program responsible for authenticating the initial heap against the prior root. A payment history proof needs all three concerns addressed.
 
-[PikkuFold](https://opencryptology.org/2026/1809) reports 5.7 KB beyond fresh commitments. Our [local lattice fixture](../map/MAP.md) spends 7,630 B on a fold, 9,408 B on a fresh commitment and 32 B on a seed. That 17,070 B step took 16,069,743 gas on Osaka. The smaller [bridge fixture](../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs) samples its witness independently of the statement. [Recording a periodic decision](../../dsig-v2/crates/dsig-lattice-pcs/src/pikkufold.rs) assumes a verified decision exists.
+[PikkuFold](https://opencryptology.org/2026/1809) reports 5.7 KB beyond fresh commitments. Our [local lattice fixture](../map/MAP.md) spends 7,630 B on a fold, 9,408 B on a fresh commitment and 32 B on a seed. That 17,070 B step took 12,949,738 gas on Osaka. The smaller [bridge fixture](../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs) samples its witness independently of the statement. [Recording a periodic decision](../../dsig-v2/crates/dsig-lattice-pcs/src/pikkufold.rs) assumes a verified decision exists.
 
 Pin a book, policy, chain and vault. Prove two authorized, consecutive state transitions including nullifiers, amounts, fees and outputs. Fold compatible obligations before opening each separately. Verify the accumulator updates and close the final relation, including the norm check. Give a fresh verifier the starting checkpoint, public parameters, final receipt and claimed effects, then disconnect the prover. Require acceptance and reject a mismatched intermediate root or omitted debit. Charge for any intervening chain calls.
 
@@ -79,3 +79,141 @@ For private selection bits eᵢ require total XOR one and eᵢ AND (XOR of earli
 Use separate domain tags to derive a commitment from a recipient secret and a nullifier from that secret and the immutable absolute position. Bind both to pool scope. A recipient can issue a commitment offline. Repeated commitments leak linkage but each funded position has a distinct spend. Bind the output, authenticated group, fee and chain to the payment proof, then update spent state and insert the output atomically.
 
 [SmallWood+, Table 1](https://opencryptology.org/2026/2880.pdf#page=53) models 20.7 KB for two constrained Keccak permutations. Its input and output constraints differ from ours. Price the actual sponge layout, selector, public data authentication, transcript, hiding and QROM obligations before drawing conclusions. Supplying 64 full 48 B commitments alone would add 3,072 B to calldata. This path can test a much cheaper payment without weakening the general JoinSplit or claiming full SemVM settlement.
+
+## December 14 experiments and decisions
+
+### Which improvement to the Johnson bound actually applies?
+
+The running [BinPcs code](../../dsig-v2/crates/dsig-binfield/src/accounting.rs)
+uses [CWYZ's affine combiner](https://arxiv.org/abs/2611.15128) already.
+It improves the exceptional-event bound within the Johnson regime. The
+screen above deliberately treats the agreement radius and the query count
+as independent of the rest of the protocol. Here are two important limits.
+
+First, the [uniform hiding layout](../../dsig-v2/crates/dsig-binfield/src/pcs_uniform.rs)
+reserves at least 16 entire rows and a power-of-two pad covering q+2 words
+in each remaining row. At q=58 a first fold of 5, 6 or 7 leaves 7,168, 9,216
+or 7,168 usable words. Quarter needs 9,120. The original ideal-Johnson optimum
+of 5 cannot hold this witness. The updated script also searches 254 ordered
+fold schedules at each of nine rates and elides already folded inner symbols.
+Under the same ideal Johnson assumptions the best fit costs 65,333 B for
+[6] and 89,453 B for [6,2]. Under hypothetical capacity and free authentication
+[6,1,1] falls to 19,765 B. These remain three-term estimates, before privacy
+rank checks or any added roots.
+
+Second, at 18 grinding bits the query term alone requires an agreement
+numerator at most 47,193 for 57 queries or 44,651 for 56, over 2²⁰. The
+Johnson boundary lies between 46,340 and 46,341. The current interpolation
+search finds no witness at 47,193 for the last three levels. A different
+proof of *the same fold* could get us to 57.
+
+Apply [Dao, Kominers and Thaler](https://opencryptology.org/2026/2056)
+Theorem 5.12 and Corollary 7.2 to the affine family with origin f and
+directions g and xg. Suppose the representatives F, G, H of degree at most
+d match f, g, xg simultaneously on the entire agreement set of a candidate
+P. More than d+1 points force H=XG by interpolation. This forces degree
+at most d−1 for G. The candidate equals F+(α+βX)G on the same set and thus
+identically. There is no loss of positions in this argument.
+
+* [AffineFamily.lean](../../dsig-v2/lean-proximity/DsigProximity/AffineFamily.lean)
+  proves that reduction, transfers the exception count and gives a counterexample
+  at exactly d+1 points. The probability bound from the paper remains an assumption.
+* [AffineFamilyBudget.lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/AffineFamilyBudget.lean)
+  checks the six levels with the conservative old agreement losses and charges
+  the affine denominator 2³²⁰−1. It checks the per-round and full QROM budgets.
+  At 47,000 and multiplicity 37 the former passes and the latter fails.
+  At 46,700 and multiplicity bound 68 both pass for the three alternatives below.
+
+| Queries | Grinding bits passing the existing CWYZ row checker | Passing the alternative numerical screen |
+| ---: | ---: | ---: |
+| 57 | 24 | 18 |
+| 58 | 16 | 10 |
+| 59 | 8 | 0 |
+| 60 | 0 | — |
+
+These are examples, not optimality claims. Quarter currently uses 58/18.
+The expected 256× reduction in grinding trials at 58/10 affects only the
+nonce search. To adopt the alternative, parameterize the exception bound
+in [QuerySoundness](../../dsig-v2/lean-proximity/DsigProximity/QuerySoundness.lean),
+connect the family theorem and the numeric bound to the same list and
+transcript, and reproduce the selected row in Rust. Keep the statement,
+verifier policy and proof profile pinned together. No production parameter
+has changed in this experiment.
+
+**Crossing Johnson.** [DEEP Revisited](https://opencryptology.org/2026/3053)
+and [BEEP](https://opencryptology.org/2026/2930) suggest paying for extra
+out-of-domain evaluations to prune candidate lists. Going from 58 to 56
+queries frees about 1,792 expected bytes at fixed shape. A design sending
+two 40-byte values per extra sample can afford only 22 such samples across
+all levels before paying for their authentication. The original bit-table
+list bound also enters the batching error. It must be addressed independently.
+
+A larger departure would make each 64-word leaf one folded Reed–Solomon
+symbol. At rate 16,385/2²³ and list size 48, [Chen and Zhang, Theorem 1.3](https://arxiv.org/abs/2408.15925)
+gives the agreement expression 1 − (48/49)(1 − 64·rate/17) ≈ 0.02761.
+If we could transfer it to lossless mutual agreement, 50 queries would
+suffice for the 255-bit query term. Charging all 64 symbols leaves about
+5.2 kB to link the blocks to the scalar terminal polynomial. That transfer,
+the replacement evaluation domain and the hiding argument are open.
+
+### What now runs
+
+* The [anchored SemVM book and measured workloads](../../panzk/docs/WORKLOADS.md)
+  exercise two separate proofs and a shared-witness invocation, with two
+  different opening schedules. Independent private-wallet aggregation remains
+  a distinct target. [ANNULAR](https://opencryptology.org/2026/2596) offers
+  a useful example of private leaves and transparent recursive joins.
+* The [fixed payment prototype](../../dreggference/crates/dreggference-wire/src/cohort.rs)
+  uses one selector, two SHAKE256 calls with a common 48-byte secret, and a
+  48-byte output commitment chosen by the recipient. The nullifier also
+  includes the absolute slot, so adding rows does not change it. The proof
+  transcript binds scope, prefix digest, nullifier, output and terms digest.
+  The verifier must check the terms and authenticate the prefix. A caller
+  must spend the nullifier and create the output atomically.
+* [CohortPayment.lean](../../panzk/lean/PanZk/Authmesh/CohortPayment.lean)
+  checks the abstract relation, including singleton availability given an
+  authenticated prefix, replay conditions and conservation of note count.
+  [EvmCohortPlan.lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmCohortPlan.lean)
+  checks the conditional opening bound. Neither theorem establishes the
+  cryptography or equivalence of the Rust circuit to the abstract ledger.
+
+| Funded rows | Native proof | Of which opening | Packed packet | Packet calldata floor | Standalone prefix check |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 72,992 B | 56,512 B | 73,241 B | 2,936,420 | 25,318 gas |
+| 16 | 73,472 B | 56,992 B | 74,441 B | 2,984,390 | 52,840 gas |
+| 64 | 74,048 B | 57,568 B | 77,321 B | 3,098,060 | 144,730 gas |
+
+All seeded cases use the same 3,248 B rows and framing plus 13,232 B for
+the two permutations. Even eliminating most hashes from the relation saves
+little when the proof is dominated by the opening. A singleton has no sender
+anonymity. The [prefix probe](../../dreggference/evm/test/CohortPrefix.t.sol)
+assumes a publisher, at about 43,900 gas per new digest in separate calls.
+It shares a known-answer vector with Rust. The packet is illustrative, with
+an 8-byte start, one-byte count, 192-byte statement, public rows and proof.
+It omits call framing, terms preimage and note delivery. The two gas columns
+cannot be added to obtain a transaction cost.
+
+```sh
+export COHORT_FIXTURES="$(mktemp -d)"
+DSIG_THREADS=2 cargo test --offline -j2 -p dreggference-wire --lib --features evm-proof cohort:: -- --nocapture
+python3 dreggference/scripts/cohort_budget.py "$COHORT_FIXTURES"
+(cd dreggference/evm && forge test --offline --match-path test/CohortPrefix.t.sol -vv)
+```
+
+### Where a different primitive might pay
+
+The direct lattice comparison must include the newer
+[SLBZ v2](../../dsig-v2/crates/dsig-compress/src/labinius71.rs) hiding path.
+A Standard128 size estimate for 2²⁰ standalone bits gives 148,941 B,
+including 119,939 B in OuterLab. Holding other costs fixed, the replacement
+terminal must come in below 42,982 B to beat the seeded Quarter opening.
+This is a shape estimate for a different workload. The more promising
+comparison may be [memory snapshots and recovery](tensor-openings.md).
+
+For a new full proof system, [OneVec](https://opencryptology.org/2026/3220)
+measures 15,017 B for a SHA3-256 preimage with a 32-byte secret in the
+classical random-oracle model. The reusable idea is to retain only the
+output words consumed by later constraints. Test shorter permutation
+segments after projecting final outputs and deriving input lanes from the
+existing wiring. Preserve every capacity word needed by an intermediate
+sponge state. Measure the real aligned mask bank before accepting a saving.

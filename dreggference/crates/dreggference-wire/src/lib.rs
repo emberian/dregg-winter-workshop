@@ -20,6 +20,8 @@ pub use hfhss_wire::erasure;
 pub use hfhss_wire::pouw;
 
 pub mod anon_pool;
+#[cfg(feature = "evm-proof")]
+pub mod cohort;
 pub mod coreceipt_flash;
 pub mod ed25519_strict;
 pub mod ed448_slash;
