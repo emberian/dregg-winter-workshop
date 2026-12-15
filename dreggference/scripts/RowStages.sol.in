@@ -14,7 +14,7 @@ contract RowStages {
     RowOpening immutable opening;
     address immutable page;
     bytes32 constant program = 0x@PROGRAM@;
-    mapping(bytes32 => bool) private accepted;
+    address immutable vault;
 
     address immutable front;
     address immutable replay;
@@ -26,7 +26,8 @@ contract RowStages {
     event Frame(bytes state);
     event Next(bytes state);
 
-    constructor(address f, address r, address b, address s, address math, RowOpening o, address arithmetic) {
+    constructor(address f, address r, address b, address s, address math, RowOpening o, address arithmetic, address pool) {
+        vault = pool;
         page = arithmetic;
         front = f;
         replay = r;
@@ -61,8 +62,8 @@ contract RowStages {
         return out;
     }
 
-    function prepare(bytes calldata prefix) external {
-        require(prefix.length == 352+44624);
+    function prepare(bytes calldata prefix,bytes calldata first) external {
+        require(prefix.length == 352+23392);
         bytes32 digest = keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
             prefix[:256], prefix[272:288], prefix[300:352]));
         (bool ok,bytes memory statement) = front.staticcall(abi.encodeWithSignature(
@@ -87,23 +88,26 @@ contract RowStages {
                 dest := add(dest,40)
             }
         }
-        advance(10,abi.encodePacked(keccak256(prefix),digest,cut(pre,0,984),program,registers));
+        runPage(abi.encodePacked(keccak256(proof),digest,cut(pre,0,984)),program,registers,first);
     }
 
     function step(bytes calldata state, bytes calldata blockData) external {
         consume(10,state);
-        require(keccak256(blockData)==bytes32(state[1048:1080]),"program page");
-        bytes32 successor = bytes32(blockData[:32]);
-        (bool ok,bytes memory out) = page.staticcall(abi.encodePacked(
-            bytes4(keccak256("rowPage()")),blockData[32:],state[1080:]));
-        require(ok && out.length == uint16(bytes2(blockData[36:38]))*uint256(40),"arithmetic");
-        advance(successor==0 ? 11 : 10,bytes.concat(state[:1048],successor,out));
+        runPage(state[:1048],bytes32(state[1048:1080]),state[1080:],blockData);
     }
 
-    function start(bytes calldata state,bytes calldata prefix) external {
+    function runPage(bytes memory header,bytes32 expected,bytes memory registers,bytes calldata blockData) private {
+        require(keccak256(blockData)==expected,"program page");
+        bytes32 successor = bytes32(blockData[:32]);
+        (bool ok,bytes memory out) = page.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowPage()")),blockData[32:],registers));
+        require(ok && out.length == uint16(bytes2(blockData[36:38]))*uint256(40),"arithmetic");
+        advance(successor==0 ? 11 : 10,bytes.concat(header,successor,out));
+    }
+
+    function start(bytes calldata state,bytes calldata proof) external {
         consume(11,state);
-        require(keccak256(prefix)==bytes32(state[:32]) && state.length==1080+23160);
-        bytes calldata proof=prefix[352:];
+        require(proof.length==44624 && keccak256(proof[:23392])==bytes32(state[:32]) && state.length==1080+23160);
         bytes calldata pre=state[64:1048];
         (bool reduced,bytes memory residual) = page.staticcall(abi.encodePacked(
             bytes4(keccak256("rowResidual()")),state[1080:],proof[:23344]));
@@ -124,31 +128,20 @@ contract RowStages {
             bytes4(keccak256("rowFinish()")),fs,sigma));
         require(checked && answer.length == 360);
         bytes32 key = keccak256(abi.encodePacked(state[32:64],proof[21688:21736],fs,y));
-        // key | H(Y) | alpha | low coordinates | sigma | challenges |
-        // high coordinates | eta | H(slot coefficients)
+        // All 578 coefficients and Y are still available in this call.
+        bytes memory challenges = cut(answer,0,200);
+        bytes memory delta = compute("rowBank()",bytes.concat(
+            cut(output,112,40),challenges,state[1120:],y),160);
+        for (uint j; j<160; ++j) delta[j] ^= answer[200+j];
         emit Frame(frame);
-        advance(1,abi.encodePacked(key,keccak256(y),cut(output,152,40),pre[384:744],
-            cut(answer,200,160),cut(answer,0,200),pre[744:944],cut(output,112,40),keccak256(state[1120:])));
-    }
-
-    function bank(bytes calldata state, bytes calldata slots, bytes calldata y) external {
-        consume(1,state);
-        require(keccak256(slots)==bytes32(state[1064:1096]) && keccak256(y)==bytes32(state[32:64]));
-        bytes memory delta = compute("rowBank()",bytes.concat(state[1024:1064],state[624:824],slots,y),160);
-        // Move the bank term to the other side of the terminal equation.
-        for (uint j; j<160; ++j) delta[j] ^= state[464+j];
-        advance(2,bytes.concat(state[:464],delta,state[624:1024]));
-    }
-
-    function seed(bytes calldata state) external {
-        consume(2,state);
-        bytes memory seeds = compute("rowSeed()",bytes.concat(state[64:104],state[624:]),7880);
-        advance(3,bytes.concat(state[:624],seeds));
+        advance(2,abi.encodePacked(key,keccak256(y),cut(output,152,40),pre[384:744],
+            delta,challenges,pre[744:944]));
     }
 
     function basis(bytes calldata state) external {
-        consume(3,state);
-        bytes memory map = compute("rowBasis()",bytes.concat(state[64:104],state[624:]),12800);
+        consume(2,state);
+        bytes memory seeds = compute("rowSeed()",bytes.concat(state[64:104],state[624:]),7880);
+        bytes memory map = compute("rowBasis()",bytes.concat(state[64:104],seeds),12800);
         advance(4,bytes.concat(state[:624],map));
     }
 
@@ -160,17 +153,27 @@ contract RowStages {
         partialChecks[bytes32(state[:32])] = true;
     }
 
-    function finish(bytes32 digest,bytes calldata tree, bytes calldata fs, bytes calldata y, bytes calldata hint) external {
+    function finish(bytes32 digest,bytes calldata tree, bytes calldata fs, bytes calldata y, bytes calldata hint,bytes calldata spend) external {
         require(fs.length == 480 && y.length == 18240);
         bytes32 key = keccak256(abi.encodePacked(digest,tree[:48],fs[:472],y));
         require(partialChecks[key], "missing stage");
         delete partialChecks[key];
         require(opening.check(tree,fs,y,hint));
-        accepted[digest]=true;
+        // A replay-only deployment has no vault or receipt authority.
+        if (vault == address(0)) { require(spend.length==0); return; }
+        require(spend.length==388 && bytes4(spend[:4])==0x5db45e00);
+        // Only the configured vault may consume this digest during the call.
+        assembly ("memory-safe") { tstore(0,digest) tstore(1,1) }
+        (bool paid,) = vault.call(spend);
+        require(paid,"vault refused spend");
+        assembly ("memory-safe") { tstore(0,0) tstore(1,0) }
     }
 
     function verifyReceipt(bytes32 vk,bytes32 digest,bytes calldata proof) external view returns(bool) {
-        return vk==program && proof.length==0 && accepted[digest];
+        bytes32 current;
+        bool active;
+        assembly ("memory-safe") { current := tload(0) active := tload(1) }
+        return msg.sender==vault && active && vk==program && proof.length==0 && current==digest;
     }
 }
 

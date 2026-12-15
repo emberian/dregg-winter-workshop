@@ -114,7 +114,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   to = await deploy("DreggFiVault");
   const rows = settle && await (await import("./row-settle.mjs")).deployRows({
-    tier,deploy,transact,rpc,sig,word,tail
+    tier,deploy,transact,rpc,sig,word,tail,pool:to
   });
   await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
   vite = await createServer({server:{ port: 0, host: "127.0.0.1", strictPort: false }});

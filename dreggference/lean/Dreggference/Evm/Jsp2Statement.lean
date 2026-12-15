@@ -36,7 +36,8 @@ private def statement (everyday row : Bool) : EvmStmt :=
     check (eIsZero eCallvalue),
     check (eEq (atCd 4) (pushNat vk)),
     check (eEq (atCd 68) (pushNat 96)),
-    check (eGe len (pushNat (352 + 21672 + 16240))),
+    -- RowPrefix needs only the hidden messages and claim batch.
+    check (eGe len (pushNat (352 + (if row then 23392 else 21672 + 16240)))),
     check (eLe len (pushNat (352 + 96200))),
     check (eIsZero (eMod len (pushNat 8))),
     check (eLe (eAdd (pushNat pub) len) eCalldataSize),

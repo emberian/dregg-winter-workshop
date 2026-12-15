@@ -17,15 +17,15 @@ recipient's +150 and the vault's −150 wei balance deltas.
 
 | Profile | Transfer | Root publication | Withdrawal | Total gas | Peak tx |
 |---|---:|---:|---:|---:|---:|
-| Everyday80 | 103,370,676 | 76,021 | 103,435,100 | 206,881,797 | 13,542,672 |
-| Standard128 | 104,410,119 | 76,021 | 104,478,286 | 208,964,426 | 13,542,804 |
+| Everyday80 | 101,589,007 | 76,021 | 101,649,933 | 203,314,961 | 13,942,063 |
+| Standard128 | 102,613,245 | 76,021 | 102,715,388 | 205,404,654 | 13,942,159 |
 
-Each spend uses 12 verification transactions and one vault transaction.
-The two spends and publication total 27 transactions. Everyday80 proofs
-were 77,936 and 77,984 bytes. Including continuation transport, programs
-and opening hints, the two spends used 474,228 and 474,260 calldata
-bytes. The final vault calls cost 117,304 and 176,643 gas. Standard128
-proofs were 87,056 and 87,200 bytes. Totals include calldata, logs, the
+Each spend uses nine transactions including the vault spend.
+The two spends and publication total 19 transactions. Everyday80 proofs
+were 77,792 and 77,744 bytes. Including continuation transport, programs
+and opening hints, the two spends used 385,284 and 385,252 calldata
+bytes. The combined opening and vault calls cost 9,024,075 and 9,081,821 gas. Standard128
+proofs were 86,432 and 87,680 bytes. Totals include calldata, logs, the
 stage registry and vault effects. Deployment, funding, earlier publications
 and unrelated deposits used to exercise root changes are separate.
 Fresh entropy changes the proof, tree size and gas.
@@ -42,11 +42,27 @@ verification, before the vault call.
 | Read the sends once at the final dot | 27 | 1,017,932 | 227,247,220 |
 | Also pack more operations per page | 21 | 845,588 | 216,479,411 |
 | Reuse scratch, specialize public maps and improve field arithmetic | 12 | 472,976 | 103,225,333 |
+| Fuse adjacent checks and shorten the initial transcript input | 9 | 384,164 | 101,471,079 |
 
 The first change moved the dot out of the pages. The latest kernel
 accumulates reduced Karatsuba products directly. The second raises the page arithmetic budget from 6M to 8.3M,
 leaving room for input conversion, memory, calldata and event logs.
 The maximum receipt in that replay was 14,197,225 gas.
+
+The nine-call replay takes the first 23,392 proof bytes at preparation.
+It binds them to the later bank input by hash. Preparation also runs the
+first arithmetic page. Four more calls complete the public maps. The
+sixth call derives the residual, runs the lane and scalar checks, and
+contracts the bank against the projection before discarding the coefficients.
+The seventh computes seeds and immediately expands the basis. The eighth
+checks the terminal equation. The final call verifies the opening and, on
+the funded deployment, executes the vault spend.
+
+On that same replay the first five calls cost 58,160,824 gas. The other
+four cost 43,310,255 gas. Even removing either group entirely would leave
+substantial work. Sharing one checkpoint across payments would have to
+compress both groups and charge for data availability, nullifiers, output
+publication and individual exits.
 
 The Forge test `testPageCost` holds the input and output counts, dispatch
 loop and register addresses fixed. It measures 337,298 gas for 512 XORs and
@@ -56,7 +72,7 @@ This is an incremental estimate for the earlier kernel. The current
 interpreter gives 5,449 gas for the same MUL-versus-XOR comparison.
 The 7,960 remaining page products alone add an estimated 43.37M gas at
 that rate. The opening still takes 8.93M on the same transfer, including
-transaction framing, calldata and publishing acceptance. Compiling dispatch
+transaction framing and calldata. Compiling dispatch
 away cannot recover the product bill.
 
 The 2.59M WHIR benchmark in COMPARISON.md covers a different opening and
@@ -119,11 +135,15 @@ RowBind derives the 2,890 addressed weights, checks the lane equation
 and derives the initial scalar. RowFunctional directly contracts the
 bank and projection without materializing h. The last opening checks the
 same root, frame, Y, grind, positions, expanded columns and quotient.
-Only its success publishes the spend digest. The Lean vault calls
+The verifier checks the opening and calls the configured vault atomically.
+It exposes the digest to that vault through transient storage during the
+call. A failed spend reverts consumption of the pending opening, so a relay
+can retry it. The replay-only harness deploys with a zero vault, runs the
+opening, and returns without issuing a receipt. The Lean vault calls
 verifyReceipt with its own digest and enforces known roots, nullifier
 freshness, liability and payment. The local test rejects a premature
 spend, a changed program page, changed leaf, changed quotient hint,
-changed memo and replay. The registry retains completed digests.
+changed memo and replay. The vault persists the spent nullifiers.
 
 The orchestration, opening transcript and quotient are experimental
 Solidity. The field kernels, prefix, arithmetic interpreter, tree, fold and

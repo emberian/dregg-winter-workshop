@@ -34,7 +34,7 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
     assert proof[26384:44624] == load('y')
     assert proof[-8:] == bytes(8)
     prefix = envelope[:352+44624]
-    first = calldata('prepare(bytes)',prefix)
+    first = calldata('prepare(bytes,bytes)',prefix[:352+23392],blocks[0])
 
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -93,7 +93,7 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
             deploy+=int(receipt['gasUsed'],16)
             addresses=addresses[:-96]+word(int(receipt['contractAddress'],16))+addresses[-32:]
             code = json.loads((root / 'out/RowStages.sol/RowStages.json').read_text())['bytecode']['object']
-            receipt = send(bytes.fromhex(code[2:]) + addresses)
+            receipt = send(bytes.fromhex(code[2:]) + addresses + word(0))
             target = receipt['contractAddress']
             deploy += int(receipt['gasUsed'], 16)
             def reject(data):
@@ -119,7 +119,7 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
 
             state=continuation(advance(first))
             digest=state[32:64]
-            for i,block in enumerate(blocks):
+            for i,block in enumerate(blocks[1:]):
                 data=calldata('step(bytes,bytes)',state,block)
                 if i==0:
                     reject(calldata('step(bytes,bytes)',state,block[:-1]+bytes([block[-1]^1])))
@@ -129,19 +129,16 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
             selector = subprocess.check_output(['cast','sig','rowResidual()'],text=True).strip()
             check = selector + (state[1080:]+proof[:23344]).hex()
             assert rpc('eth_call',{'to':arithmetic,'data':check},'latest') == '0x'+compact[984:1024].hex()
-            slots=state[1120:]
-            begin=advance(calldata('start(bytes,bytes)',state,prefix))
+            begin=advance(calldata('start(bytes,bytes)',state,proof[:44624]))
             frame=bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
             fs=frame+proof[25960:26360]+proof[-16:-8]
             assert fs==load('fs')
-            second=calldata('finish(bytes32,bytes,bytes,bytes,bytes)',tree,fs,proof[26384:44624],hint,fixed=digest)
+            second=calldata('finish(bytes32,bytes,bytes,bytes,bytes,bytes)',tree,fs,proof[26384:44624],hint,b'',fixed=digest)
             changed=bytearray(second)
-            changed[4+160+32]^=1
+            changed[4+192+32]^=1
             reject(second)
             state=continuation(begin)
             for sig, args in [
-                ('bank(bytes,bytes,bytes)', [slots, load('y')]),
-                ('seed(bytes)', []),
                 ('basis(bytes)', []),
                 ('project(bytes,bytes)', [load('y')]),
             ]:
