@@ -4724,6 +4724,62 @@ impl SemVmProgram {
         XofRng::bound(seed, b"panzk-zkvm/sem_vm/prove_zk/rng/v1", &[&public, &private, &fuel], &[&words, &exec.arena_words])
     }
 
+    #[cfg(test)]
+    pub(crate) fn profile_rv64_openings(&self, exec: &SemExecution) {
+        let shape = self.compute_shape(exec, true, false);
+        let layout = self.build_zk_systems_and_layout(&shape, false).unwrap().layout;
+        eprintln!("RV64 layout={} words min_bits={}", layout.words(), layout.committed_vars());
+        let profile = BinZkProfile::Standard128;
+        let target = dsig_slab::zk::uniform_target(profile);
+        let start = std::time::Instant::now();
+        let baseline = self.prove_zk(exec, profile, [0x90; 32]).unwrap();
+        let prove = start.elapsed();
+        let start = std::time::Instant::now();
+        self.verify_zk(&exec.statement, profile, &baseline).unwrap();
+        let verify = start.elapsed();
+        eprintln!("RV64 default proof={} opening={} prove={prove:.2?} verify={verify:.2?}",
+            baseline.to_bytes().len(), baseline.opening.to_bytes().len());
+        let mut verified = 0;
+        // Reduced fibers require a single fold stage. Limit the encoded table to 2^25 symbols.
+        for (bits, rate, folds) in [
+            (21, 9, vec![7]), (21, 9, vec![6]),
+            (22, 9, vec![6]), (22, 9, vec![7]),
+            (23, 8, vec![6]), (23, 8, vec![7]),
+            (23, 7, vec![6]), (23, 7, vec![7]),
+        ] {
+            let last = bits - 6 - folds.iter().sum::<usize>();
+            let params = BinPcsParams::new_with_schedule(bits, rate, folds.clone(), last, target, 18).unwrap();
+            eprint!("RV64 bits={bits} rate={rate} folds={folds:?} queries={} ", params.queries);
+            let schedule = || SemZkSchedule {
+                profile,
+                params: Some(params.clone()),
+                wire: FiberWire::Reduced,
+                protocol: b"panzk-zkvm/sem-vm/rv64-test/v1",
+            };
+            let start = std::time::Instant::now();
+            let result = self.prove_zk_with_shape(
+                exec, &exec.statement, shape.clone(), None, schedule(),
+                fresh_zk_seed([0x91; 32]).unwrap(), None,
+            );
+            if matches!(&result, Err(SemVmError::Prove(s)) if s == "zk commit: TableSize") {
+                eprintln!("TableSize");
+                continue;
+            }
+            let proof = result.unwrap();
+            let prove = start.elapsed();
+            let start = std::time::Instant::now();
+            self.verify_zk_inner(&exec.statement, None, None, schedule(), &proof).unwrap();
+            let verify = start.elapsed();
+            let mut wrong = exec.statement.clone();
+            wrong.settled_root[0] ^= 1;
+            assert!(self.verify_zk_inner(&wrong, None, None, schedule(), &proof).is_err());
+            verified += 1;
+            eprintln!("proof={} opening={} prove={prove:.2?} verify={verify:.2?}",
+                proof.to_bytes().len(), proof.opening.to_bytes().len());
+        }
+        assert!(verified > 0);
+    }
+
     /// `tamper` edits the table after every segment is filled and before the pointers are derived
     /// from it: the hiding counterpart of proving a doctored [`SemPlainTable`], for falsifiers.
     #[allow(clippy::too_many_arguments)]
