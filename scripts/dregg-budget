@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""Read-only testnet capacity estimates using the dregg-wallets address book."""
+import argparse
+import json
+import subprocess
+from decimal import Decimal
+from pathlib import Path
+from urllib.parse import quote
+
+
+def rpc(url, method, *params):
+    # Pass the endpoint through stdin so the Helius key stays out of argv and errors.
+    body = json.dumps(dict(jsonrpc="2.0", id=1, method=method, params=params))
+    response = subprocess.run(
+        ["curl", "-qfs", "--max-time", "12", "-K", "-", "-H",
+         "Content-Type: application/json", "-d", body],
+        input=f'url = "{url}"\n', capture_output=True, text=True)
+    if response.returncode:
+        raise SystemExit(f"{method} failed (curl {response.returncode})")
+    data = json.loads(response.stdout)
+    if "result" not in data:
+        raise SystemExit(f"{method} unavailable")
+    return data["result"]
+
+
+def peak(count, concurrent, stage, spent):
+    # All fees and new permanent records reserved up front. No stage reuse on abort.
+    return min(count, concurrent) * stage + count * spent
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--helius", action="store_true", help="use ~/.helius-key for Devnet reads")
+    parser.add_argument("--runs", type=int, default=1, help="runs of each alternative")
+    parser.add_argument("--parallel", type=int, default=1, help="simultaneous Solana stages")
+    parser.add_argument("--gwei", type=Decimal, help="override Sepolia effective gas price")
+    parser.add_argument("--buffer-bytes", type=int, default=0, help="additional temporary account size")
+    args = parser.parse_args()
+    if min(args.runs, args.parallel) < 1 or args.buffer_bytes < 0:
+        parser.error("use positive run counts and nonnegative bytes")
+    wallets = json.loads((Path.home() / ".config/dreggfi/wallets.json").read_text())
+    sol = "https://api.devnet.solana.com"
+    if args.helius:
+        key = (Path.home() / ".helius-key").read_text().strip()
+        sol = "https://devnet.helius-rpc.com/?api-key=" + quote(key, safe="")
+    if rpc(sol, "getGenesisHash") != "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG":
+        parser.error("unexpected Solana network")
+
+    def funds(chain, network):
+        for role, wallet in wallets.items():
+            if wallet["network"] == network and wallet.get("active", role != "unused"):
+                address = wallet["address"]
+                if network == "Solana Devnet":
+                    amount = rpc(chain, "getBalance", address)["value"]
+                else:
+                    amount = int(rpc(chain, "eth_getBalance", address, "latest"), 16)
+                yield role, amount
+
+    def rent(size):
+        return rpc(sol, "getMinimumBalanceForRentExemption", size)
+
+    buffer = rent(args.buffer_bytes) if args.buffer_bytes else 0
+    balances = dict(funds(sol, "Solana Devnet"))
+    print(f"Devnet · {args.runs} runs · up to {args.parallel} concurrent stages · "
+          f"extra account {buffer/1e9:.9f} SOL")
+    print("Assumes successful closes, 5,000 lamports per packet, no bids.")
+    # docs/notes/solana-terminal.md and web/public/coreceipt-devnet.json
+    spend = rent(176) + 2 * rent(8)
+    setup = rent(1600) + 2 * rent(112)
+    stage80 = rent(261357)
+    for label, stage, packets, records in [
+        ("Everyday80 local transfer", stage80, 54, spend),
+        ("Everyday80 local deposits + 3 spends", stage80, 164, setup + 3 * spend),
+        ("Dec 13 Devnet swap", 1765383950, 372, 721000),
+    ]:
+        need = buffer + peak(args.runs, args.parallel, stage, packets * 5000 + records)
+        print(f"{label} · stage {stage/1e9:.9f} · reserve {need/1e9:.9f} SOL")
+        for role, amount in balances.items():
+            print(f"  {role} {amount/1e9:.9f} SOL · margin {(amount-need)/1e9:+.9f}")
+    print("Excludes new program/VK, liquidity and retries.")
+    eth = "https://ethereum-sepolia-rpc.publicnode.com"
+    if int(rpc(eth, "eth_chainId"), 16) != 11155111:
+        parser.error("unexpected Ethereum network")
+    price = (args.gwei * 10**9 if args.gwei is not None
+             else Decimal(int(rpc(eth, "eth_gasPrice"), 16)))
+    if not price.is_finite() or price < 1 or price != int(price):
+        parser.error("gas price must be a positive whole number of wei")
+    # docs/notes/joined-row.md, Everyday80 Osaka Anvil receipts.
+    cost = 203314961 * int(price)
+    print(f"Sepolia · {price/10**9:f} gwei · local transfer, publish and exit · "
+          f"{args.runs*19} tx · {args.runs*cost/1e18:.9f} ETH")
+    for role, amount in funds(eth, "Ethereum Sepolia"):
+        print(f"  {role} {amount/1e18:.9f} ETH · {amount//cost} full cycles at this price")
+    print("Excludes deployment, funding, initial publication and retries.")
+
+
+if __name__ == "__main__":
+    main()
