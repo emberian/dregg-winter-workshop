@@ -60,11 +60,10 @@ polynomial-commitment opening: what the claims mean is the caller's statement, n
   per node, the `1/2` of every level dropped and `2^-k` applied once.
 * `Ext5`-by-base dot products and the final polynomial at base points (`fHornerBase`) run on packed
   lanes: two limbs per word (`c0 | c1 << 128`), three `MUL`s per term, one reduction at the end.
-* A query's `x_0^-1 = w^-q` and `y = w^(2^k q)` come from 4-bit window tables built once a round.
+* A query's `x_0^-1 = w^-q` and `y = w^(2^k q)` come from one table of powers of `gen 32`,
+  shared by all rounds. Exponents are shifted to that group and reduced to 32 bits by lookup.
 
-Measured on the real proofs (Foundry, `WhirKeccakEvmBench`), the `2^16`-variable `Johnson106`
-opening costs 1.83M gas of execution and 2.44M gas as an L1 transaction (37,208 B), its
-zero-knowledge form 2.04M and 2.80M (45,756 B).
+See `WhirKeccakEvmBench` for gas on real transparent and zero-knowledge openings.
 
 ## Known answers
 
@@ -181,7 +180,6 @@ def vT := 35
 def vNOODP := 36
 def vNT := 37
 def vXINV := 38
-def vZINV := 39
 def vSCALE := 40
 def vHALF := 41
 def vFLEN := 42
@@ -238,10 +236,7 @@ def BETA : Nat := 0x0a00
 
 /-- Node-hash scratch (64 bytes). -/
 def NODE : Nat := 0x1e00
-/-- `TI[j] = w^-(2^j)`, `TF[j] = w^(2^j)` for the round's domain generator `w`. -/
-def TI : Nat := 0x1e40
-def TF : Nat := 0x2240
-/-- Round table: per round `(fold, logDomain, queries, oodNext, w^-1, w)`, eight words a row. -/
+/-- Round table: per round `(fold, logDomain, queries, oodNext, zeta^-1, 2^-fold)`, eight words a row. -/
 def RT : Nat := 0x2640
 /-- Sumcheck challenges, then `1 - r` and `2 r - 1` (`Ext5` arrays). -/
 def RALL : Nat := 0x2e40
@@ -273,10 +268,8 @@ def TPK : Nat := 0x9140
 /-- The round's `zeta^-j` and the per-query twiddles `x_0^-1 zeta^-j` (16 words each). -/
 def ZT : Nat := 0x9d40
 def WT : Nat := 0x9f40
-/-- 4-bit window tables of the round's domain: `TIW[w][d] = w^-(d 16^w)`,
-`TFW[w][d] = (w^(2^K))^(d 16^w)` (at most `maxWin` windows of 16 words). -/
-def TIW : Nat := 0xa140
-def TFW : Nat := 0xad40
+/-- One table of powers of `gen 32`, eight windows of 16 words each. -/
+def POWERS : Nat := 0xa140
 /-- Constraint terms, eight words each: `kind, offset, coef (5), point`. -/
 def TERMS : Nat := 0xf240
 
@@ -287,8 +280,7 @@ def maxOod : Nat := 8
 def maxChal : Nat := 16
 /-- Bytes of one leaf (`LEAF`). -/
 def maxLeafBytes : Nat := 512
-/-- 4-bit windows of a query (`TIW`, `TFW`). -/
-def maxWin : Nat := 6
+#guard POWERS + 8 * 16 * 32 ≤ QA
 
 /-! ## 3. Raw stack helpers and expression sugar -/
 
@@ -509,14 +501,16 @@ def fPowSample : EvmFn := {
     forUp vI (c 0) (gv vQ) (seqList [
       .callFn fnDrawWord,
       sv vTMP (eAnd (gv vW) (eSub (eShl (c 1) (gv vHEIGHT)) (c 1))),
-      sv vJ (c 0),
-      whileDo (eAnd (eLt (gv vJ) (gv vNQ)) (eLt (eMload (wAt QA (gv vJ))) (gv vTMP))) (inc vJ),
-      unlessDo (eAnd (eLt (gv vJ) (gv vNQ)) (eEq (eMload (wAt QA (gv vJ))) (gv vTMP))) (seqList [
-        sv vS (gv vNQ),
-        whileDo (eGt (gv vS) (gv vJ)) (seqList [
-          mstore (wAt QA (gv vS)) (eMload (wAt QA (eSub (gv vS) (c 1)))),
-          dec vS]),
-        mstore (wAt QA (gv vJ)) (gv vTMP),
+      -- Before each draw NQ < Q ≤ maxQueries, so the sentinel fits in QA. A query is
+      -- below 2^HEIGHT ≤ 2^32. Stop at the first word ≥ the draw, including the sentinel.
+      sv vS (wAt QA (gv vNQ)),
+      mstore (gv vS) (c (2 ^ 32)),
+      sv vJ (c QA),
+      whileDo (eLt (eMload (gv vJ)) (gv vTMP)) (inc vJ 32),
+      unlessDo (eEq (eMload (gv vJ)) (gv vTMP)) (seqList [
+        -- Overlapping MCOPY moves the sorted suffix by one word, excluding the sentinel.
+        mcopy (addrOff (gv vJ) 32) (gv vJ) (eSub (gv vS) (gv vJ)),
+        mstore (gv vJ) (gv vTMP),
         inc vNQ])])]
 }
 
@@ -721,17 +715,23 @@ def fTerm : EvmFn := {
     xCopy (c ACC) (addrOff (gv vTPTR) 64),                                       -- coef
     whenDo (eEq (gv vS) (c 1)) (xCopy (c HP) (xAt OMS (gv vTMP2))),
     whenDo (eEq (gv vS) (c 2)) (sv vY (gv vTMP2)),
-    forUp vJ (c 0) (gv vHALF) (seqList [
-      ifThenElse (eEq (gv vS) (c 2))
-        (seqList [
-          xMulB (c FF) (xAt RB (eAdd (gv vE) (gv vJ))) (gv vY),
-          sv vY (mulMod (gv vY) (gv vY))])
-        (seqList [
-          whenDo (eIsZero (gv vS)) (loadExt (c HP) (eAdd (gv vTMP2) (eMul (gv vJ) (c 40)))),
-          xMul (c FF) (c HP) (xAt RB (eAdd (gv vE) (gv vJ))),
-          whenDo (eEq (gv vS) (c 1)) (xMul (c HP) (c HP) (c HP))]),
-      xAdd (c FF) (c FF) (xAt RA (eAdd (gv vE) (gv vJ))),
-      xMul (c ACC) (c ACC) (c FF)]),
+    ifThenElse (eEq (gv vS) (c 2))
+      -- The shift points are in the base field. Form each limb of RA + y RB in EB in
+      -- one reduction (raw value ≤ (p-1) + (p-1)^2 < 2^122), advancing both pointers together.
+      (seqList [
+        sv vU (xAt RA (gv vE)),
+        forUp vJ (c 0) (gv vHALF) (seqList [
+          limbs fun l => st (EB + 32 * l) (eMod
+            (eAdd (xld (gv vU) l) (eMul (gv vY) (eMload (addrOff (gv vU) (RB - RA + 32 * l))))) pP),
+          sv vY (mulMod (gv vY) (gv vY)),
+          xCopy (c EA) (c ACC), .callFn fnExtMul, xCopy (c ACC) (c EC),
+          inc vU 160])])
+      (forUp vJ (c 0) (gv vHALF) (seqList [
+        whenDo (eIsZero (gv vS)) (loadExt (c HP) (eAdd (gv vTMP2) (eMul (gv vJ) (c 40)))),
+        xMul (c FF) (c HP) (xAt RB (eAdd (gv vE) (gv vJ))),
+        whenDo (eEq (gv vS) (c 1)) (xMul (c HP) (c HP) (c HP)),
+        xAdd (c FF) (c FF) (xAt RA (eAdd (gv vE) (gv vJ))),
+        xMul (c ACC) (c ACC) (c FF)])),
     ifThenElse (eIsZero (gv vS)) (.callFn fnMleTail)
       (ifThenElse (eEq (gv vS) (c 1)) (.callFn fnHornerExt) (.callFn fnHornerBase)),
     xMul (c ACC) (c ACC) (c PV),
@@ -805,7 +805,28 @@ def fnRound : Nat := 20
 /-- Field `f` of round `RI`'s row. -/
 def rtField (f : Nat) : EvmStmt := eMload (eAdd (c (RT + 32 * f)) (eShl (gv vRI) (c 8)))
 
-/-- `fn 15`: round `RI`: its sumcheck, next root and out-of-domain answers (or the final
+/-- All domains embed into the subgroup generated by `g = gen 32` because
+`gen ld = g^(2^(32 - ld))`. Entry `16*i + d` is `g^(d * 16^i)`. -/
+def initPowers : EvmStmt :=
+  seqList ((List.range 128).map fun j =>
+    st (POWERS + 32 * j) (c (powMod (gen 32) ((j % 16) * 16 ^ (j / 16)) P)))
+
+/-- `(gen 32)^idx`. Extract just the eight low nibbles, so even a negative EVM
+exponent (modulo `2^256`) reduces modulo the order `2^32`. Scratch: `vU`. -/
+def lookupPower (idx : EvmStmt) : EvmStmt :=
+  seqList [sv vU (eShl idx (c 5)),
+    (List.range 8).foldl (fun a i =>
+      let off := eAnd (eShr (gv vU) (c (4 * i))) (c (15 * 32))
+      let v := eMload (eAdd (c (POWERS + 512 * i)) off)
+      if i == 0 then v else mulMod a v) (c 1)]
+
+/-- One byte per reversed 5-bit index. A 4-bit reversal is the same byte shifted right once. -/
+def bitRev5Table : Nat :=
+  (List.range 32).foldl (fun t i =>
+    let rev := (List.range 5).foldl (fun r j => 2 * r + i / 2 ^ j % 2) 0
+    t + rev * 256 ^ i) 0
+
+/-- `fn 20`: round `RI`: its sumcheck, next root and out-of-domain answers (or the final
 polynomial), proof of work and queries, the Merkle multi-opening, every fiber's fold, and the
 constraints the round adds (or, in the last round, the fold-against-final-polynomial checks). -/
 def fRound : EvmFn := {
@@ -850,26 +871,7 @@ def fRound : EvmFn := {
     sv vLB (eAdd (gv vLBV) (eMul (eShr (gv vZH) (c 5)) (c 72))),
     sv vLEAVES (gv vCUR), sv vCUR (eAdd (gv vCUR) (eMul (gv vNQ) (gv vLB))),
     sv vSIB (gv vCUR), sv vCUR (eAdd (gv vCUR) (eShl (gv vNSIB) (c 5))),
-    -- `TI[j] = w^-(2^j)`, `TF[j] = w^(2^j)`
-    st TI (rtField 4), st TF (rtField 5),
-    forUp vI (c 1) (gv vLD) (seqList [
-      mstore (wAt TI (gv vI)) (mulMod (eMload (wAt TI (eSub (gv vI) (c 1)))) (eMload (wAt TI (eSub (gv vI) (c 1))))),
-      mstore (wAt TF (gv vI)) (mulMod (eMload (wAt TF (eSub (gv vI) (c 1)))) (eMload (wAt TF (eSub (gv vI) (c 1)))))]),
-    sv vZINV0 (eMload (wAt TI (gv vHEIGHT))),
-    -- windows: `T` of them cover the `HEIGHT` bits of a query
-    sv vT (eShr (eAdd (gv vHEIGHT) (c 3)) (c 2)),
-    forUp vI (c 0) (gv vT) (seqList [
-      sv vU (eAdd (c TIW) (eShl (gv vI) (c 9))), sv vTMP2 (eAdd (c TFW) (eShl (gv vI) (c 9))),
-      mstore (gv vU) (c 1), mstore (gv vTMP2) (c 1),
-      mstore (addrOff (gv vU) 32) (eMload (wAt TI (eShl (gv vI) (c 2)))),
-      mstore (addrOff (gv vTMP2) 32) (eMload (wAt TF (eAdd (gv vK) (eShl (gv vI) (c 2))))),
-      forUp vS (c 2) (c 16) (seqList [
-        mstore (eAdd (gv vU) (eShl (gv vS) (c 5)))
-          (mulMod (eMload (eAdd (gv vU) (eShl (eSub (gv vS) (c 1)) (c 5)))) (eMload (addrOff (gv vU) 32))),
-        mstore (eAdd (gv vTMP2) (eShl (gv vS) (c 5)))
-          (mulMod (eMload (eAdd (gv vTMP2) (eShl (eSub (gv vS) (c 1)) (c 5)))) (eMload (addrOff (gv vTMP2) 32)))])]),
-    sv vINV2K (c 1),
-    forUp vI (c 0) (gv vK) (sv vINV2K (mulMod (gv vINV2K) (c INV2))),
+    sv vZINV0 (rtField 4), sv vINV2K (rtField 5),
     -- round 0: `R(m) = prod_{i in m} r_i` in `FB`, then `TPK[bitrev m] = 2^-K R(m)`, and `zeta^-j`
     whenDo (eIsZero (gv vRI)) (seqList [
       xOne (c FB),
@@ -878,9 +880,7 @@ def fRound : EvmFn := {
         forUp vJ (c 0) (gv vS)
           (xMul (xAt FB (eAdd (gv vJ) (gv vS))) (xAt FB (gv vJ)) (eAdd (gv vRPTR) (eMul (gv vI) (c 160))))]),
       forUp vJ (c 0) (gv vWIDTH) (seqList [
-        sv vE (gv vJ), sv vU (c 0),
-        forUp vI (c 0) (gv vK) (seqList [
-          sv vU (eOr (eShl (gv vU) (c 1)) (eAnd (gv vE) (c 1))), sv vE (eShr (gv vE) (c 1))]),
+        sv vU (eShr (eAnd (eShr (c bitRev5Table) (eShl (gv vJ) (c 3))) (c 31)) (eSub (c 5) (gv vK))),
         xMulB (c T1) (xAt FB (gv vJ)) (gv vINV2K),
         packExt (eAdd (c TPK) (eMul (gv vU) (c 96))) (c T1)]),
     ]),
@@ -905,14 +905,10 @@ def fRound : EvmFn := {
       sv vNOMS (eAdd (gv vNOMS) (gv vOODN))]),
     -- every fiber
     forUp vJ (c 0) (gv vNQ) (seqList [
-      -- `x_0^-1 = w^-q` and `y = (w^(2^K))^q` from the 4-bit windows of `q`
+      -- x_0^-1 = w^-q and y = w^(2^K q) in the common order-2^32 group.
       sv vE (eMload (wAt QA (gv vJ))),
-      sv vXINV (c 1), sv vY (c 1),
-      forUp vI (c 0) (gv vT) (seqList [
-        sv vU (eAdd (eShl (gv vI) (c 9)) (eShl (eAnd (eShr (gv vE) (eShl (gv vI) (c 2))) (c 15)) (c 5))),
-        sv vXINV (mulMod (gv vXINV) (eMload (eAdd (c TIW) (gv vU)))),
-        sv vY (mulMod (gv vY) (eMload (eAdd (c TFW) (gv vU))))]),
-      sv vZINV (gv vZINV0),
+      sv vXINV (lookupPower (eShl (eSub (c 0) (gv vE)) (eSub (c 32) (gv vLD)))),
+      sv vY (lookupPower (eShl (gv vE) (eSub (c 32) (gv vHEIGHT)))),
       sv vSRC (eAdd (eAdd (gv vLEAVES) (eMul (gv vJ) (gv vLB))) (gv vZH)),
       sv vDST (ifThenElse (eIsZero (gv vRI)) (c BV) (c FB)),
       .callFn fnLoadLeaf,
@@ -944,8 +940,8 @@ def bytesWords (bs : List UInt8) : List Nat :=
     let ch := (bs.drop (32 * i)).take 32
     bytesToNatBE (ch ++ List.replicate (32 - ch.length) 0)
 
-/-- Round row `r` of profile `p`: `(fold, logDomain, queries, oodNext, w^-1, w)`. -/
-def roundRow (k ld q oodn : Nat) : List Nat := [k, ld, q, oodn, invP (gen ld), gen ld]
+/-- Round row `r` of profile `p`: `(fold, logDomain, queries, oodNext, zeta^-1, 2^-fold)`. -/
+def roundRow (k ld q oodn : Nat) : List Nat := [k, ld, q, oodn, invP (gen k), powMod INV2 k P]
 
 /-- Load profile `p` (number `pid`) when `VK` is its digest. -/
 def selectProfile (pid : Nat) (p : Kat.Profile) : EvmStmt :=
@@ -1011,6 +1007,7 @@ def fVerify (ps : List Kat.Profile) : EvmFn := {
     sv vNOMS (gv vOOD0),
     sv vCUR (eAdd (gv vCUR) (eMul (gv vOOD0) (c 40))),
     -- the rounds
+    initPowers,
     forUp vRI (c 0) (gv vNR) (.callFn fnRound),
     require (eEq (gv vCUR) (gv vPEND)) "ProofLength()",
     -- `1 - r_i` and `2 r_i - 1`, then every constraint against the running claim
@@ -1083,7 +1080,7 @@ def profileFits (p : Kat.Profile) : Bool :=
   p.ood0 + (p.rounds.map fun (_, _, _, o) => o).foldl (· + ·) 0 ≤ maxOod &&
   p.numVars ≤ 32 && (p.rounds.map fun (k, _, _, _) => k).foldl (· + ·) 0 ≤ maxChal &&
   p.rounds.zipIdx.all fun ((k, ld, q, _), r) =>
-    q ≤ maxQueries && ld ≤ 32 && (ld - k + 3) / 4 ≤ maxWin &&
+    q ≤ maxQueries && k < ld && ld ≤ 32 &&
     (if r = 0 then k = 4 || k = 5 else k = 2 || k = 3) &&
     (if r = 0 then 8 * 2 ^ k + (if p.zk then 104 else 0) ≤ maxLeafBytes else 40 * 2 ^ k ≤ maxLeafBytes)
 
@@ -1102,8 +1099,11 @@ def profileFits (p : Kat.Profile) : Bool :=
   let w (b : List UInt8) (j : Nat) := bytesToNatBE ((b.drop (8 * j)).take 8)
   [w b0 0, w b0 1, w b0 2, w b0 3, w b1 0, w b1 1] == Kat.chanWords
 -- Field constants: `w = gen ld` has order exactly `2^ld`.
-#guard [24, 28].all fun ld => powMod (gen ld) (2 ^ ld) P == 1 && powMod (gen ld) (2 ^ (ld - 1)) P == P - 1
+#guard [24, 28, 32].all fun ld => powMod (gen ld) (2 ^ ld) P == 1 && powMod (gen ld) (2 ^ (ld - 1)) P == P - 1
 #guard [24, 28].all fun ld => gen ld * invP (gen ld) % P == 1
+#guard Kat.profiles.all fun p => p.rounds.all fun (k, ld, _, _) =>
+  powMod (gen 32) (2 ^ (32 - ld)) P == gen ld &&
+  powMod (invP (gen ld)) (2 ^ (ld - k)) P == invP (gen k)
 
 /-- The kernel alone: `extMul(uint256[10])` returns `a * b`. -/
 def kernelProg : EvmProg := {
