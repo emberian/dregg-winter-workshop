@@ -1,6 +1,6 @@
 # One Pool5 update for every existing wallet at the same checkpoint
 
-Local experiment, 15 December 2026. The [probe](pool5-path-refresh.rs) uses the actual [Pool5 account and sparse mirror](../../dreggference/crates/dreggference-wire/src/pool5.rs) with synthetic commitments. No RPC, transaction, service endpoint or change to the protocol.
+Local experiment, 15 December 2026. The [probe](pool5-path-refresh.rs) calls the [shared Pool5 refresh API](../../dreggference/crates/dreggference-wire/src/pool5/refresh.rs) against a [Pool5 account and sparse mirror](../../dreggference/crates/dreggference-wire/src/pool5.rs) with synthetic commitments. The experiment needs no RPC, transactions or service endpoints.
 
 **Question.** A worker keeps a membership path to its funded note and comes back after the pool has advanced. Can the same download update every retained path from that checkpoint, without sending the worker's leaf index to a mirror?
 
@@ -19,7 +19,7 @@ Yes, for an append-only tree and independently authenticated endpoints. One dire
 
 The two 32,768-append examples would each require 1 MiB for the new commitments alone. A full feed also serves other purposes, including reconstruction by a new mirror. The table prices only the job of refreshing an old path.
 
-The probe compares every account root with an independent sparse representation through 40,000 appends. It compares 25,337 updated paths with full mirror openings, including every old leaf for small intervals. Small cases also cover missing and extra hashes, wrong commitments, malformed positions, wrong target roots and a one-byte mutation in each transmitted hash. A mutation outside a wallet's branch can leave that wallet's path unchanged. Each transmitted hash mattered to at least one tested wallet in its small interval.
+The probe compares every account root with an independent sparse representation through 40,000 appends. It compares 25,337 updated paths with full mirror openings, including every old leaf for small intervals. Small cases also cover cross-pool substitutions, equal or reversed intervals, a short publication buffer, missing and extra hashes, wrong commitments, malformed positions, wrong endpoint roots and a one-byte mutation in each transmitted hash. A mutation outside a wallet's branch can leave that wallet's path unchanged. Each transmitted hash mattered to at least one tested wallet in its small interval.
 
 ## Why a single message works
 
@@ -27,18 +27,26 @@ Let N be the old count and M the new count. At any height only the parent contai
 
 A publisher needs the last old commitment and its opening at M. Walking up that one path gives the four children at each height. A wallet derives the same ordering from the counts. It replaces only sibling entries of matching parents, preserving all other entries. It checks the old path against its saved root and the candidate against the target before replacing anything. The publisher never needs the owned index.
 
+## Use the shared API
+
+1. Obtain each `Snapshot` from a separately authenticated depth-12 Pool5 account with `Snapshot::from_pool`. Retain the scope, count and root together. The host authenticates the program and bank. Equal scope alone cannot decide between forks.
+2. A mirror calls `update_len(old, new)` to plan the response. Use `publish` with the commitment at index `old.count - 1` and its opening at `new.count`. The publisher reconstructs the old root by restoring the empty right siblings of that leaf. Send only the occupied prefix of the output buffer. Its capacity can be fixed at `MAX_UPDATE_BYTES` (1,152 bytes).
+3. The wallet calls `refresh` with its own index, commitment and old path and the shared bytes. The returned path is valid for that leaf at the pinned target. Persist it and the new snapshot atomically. On any refusal, keep the prior pair. If a wallet has several notes, verify all required paths before advancing their shared checkpoint.
+
 ## Cost of serving wallets that missed different intervals
 
-The test uses checkpoints every 64 leaves, starting at 64 and ending at 40,000. Direct sizes are counted from the intervals. The two caches are actually constructed. For each of the 624 possible earlier checkpoints one retained path is advanced to the end and checked against the mirror.
+The test uses checkpoints every 64 leaves, starting at 64 and ending at 40,000. The probe prices all 195,000 possible intervals with `update_len`. For each of 624 earlier checkpoints, it generates the direct update to the current tip and advances one retained path. It then exercises both aligned caches on the same paths. All three routes must match the full mirror.
 
 | Publication policy | Total hash bytes | Objects | Median download to latest | Largest download | Max pieces |
 |---|---:|---:|---:|---:|---:|
-| Direct, every checkpoint pair | 55,480,992 | 195,000 | — | — | 1 |
-| Direct, only to current tip | 192,352 | 624 | — | — | 1 |
+| Direct, every checkpoint pair | 55,480,992 | 195,000 | 320 B | 448 B | 1 |
+| Direct, only to current tip | 192,352 | 624 | 320 B | 448 B | 1 |
 | Aligned lengths 64 × 2ᵏ | 134,048 | 1,235 | 672 B | 1,088 B | 13 |
 | Aligned lengths 64 × 4ᵏ | 87,264 | 826 | 864 B | 1,472 B | 18 |
 
 Each aligned interval starts at a multiple of its length. The client takes the largest aligned step that fits. The cache grows linearly in checkpoint count because each scale has geometrically fewer starts. Direct publication to the current tip regenerates objects whenever the tip advances. Direct generation on demand is also viable with a mirror retaining historical nodes.
+
+Direct updates require only the two pinned endpoints. The aligned routes in this probe require a pin at every intermediate hop. Prefer a direct update where authenticated historical snapshots are scarce or a wallet wakes infrequently. A cache can amortize old intervals across many tips.
 
 The table excludes request and framing overhead, metadata, root authentication, nullifier observations, encrypted deliveries and mirror storage. The probe supplies historical roots from the local run. A deployed client needs trusted scope, count, canonical history and freshness. A cache can withhold data. Batch the requested pieces in one response and measure against a direct on-demand opening. Never treat a cache's supplied root as a host observation.
 
