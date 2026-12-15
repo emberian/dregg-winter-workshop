@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pragma solidity ^0.8.24;
 
-import {DreggFiTypes, IDreggFiSpineBridge} from "../src/DreggFiTypes.sol";
+import {DreggFiTypes, IDreggFiSpineBridge, IDreggFiVault} from "../src/DreggFiTypes.sol";
+import {SpendWitness, VmLogs, WitnessSpendVerifier} from "./DreggFiWalkAwayExit.t.sol";
 import {DreggFiLeanFixture} from "./DreggFiTestHelpers.sol";
 
 /// @notice Fault court of the Lean-emitted `DreggFiSpineBridge` (`artifacts/DreggFiSpineBridge.bin`):
@@ -50,6 +51,18 @@ contract DreggFiSpineBridgeTest is DreggFiLeanFixture {
     }
 
     function _buildBlock(uint64 height, uint8 mutation) internal {
+        DreggFiTypes.OutboxPayoutClaim memory fill;
+        fill.spineScope = bridge.spineScope();
+        fill.targetChainScope = keccak256("target.scope");
+        fill.intentId = keccak256("xc.intent");
+        fill.fillKey = keccak256("xc.fillkey");
+        fill.recipient = SOLVER_EOA;
+        fill.payoutNonce = keccak256("xc.payout.1");
+        fill.fillTimestamp = uint64(block.timestamp);
+        _buildBlockWithFill(height, mutation, fill);
+    }
+
+    function _buildBlockWithFill(uint64 height, uint8 mutation, DreggFiTypes.OutboxPayoutClaim memory fill) internal {
         bytes32 scope = bridge.spineScope();
         payClaim = DreggFiTypes.OutboxPayoutClaim({
             outboxRoot: bytes32(0),
@@ -65,13 +78,7 @@ contract DreggFiSpineBridgeTest is DreggFiLeanFixture {
             drglinkBusCommitLo: bytes32(0),
             drglinkBusCommitHi: bytes16(0)
         });
-        fillClaim = payClaim;
-        fillClaim.targetChainScope = keccak256("target.scope");
-        fillClaim.intentId = keccak256("xc.intent");
-        fillClaim.fillKey = keccak256("xc.fillkey");
-        fillClaim.recipient = SOLVER_EOA;
-        fillClaim.amount = 0;
-        fillClaim.payoutNonce = keccak256("xc.payout.1");
+        fillClaim = fill;
         payLeaf = DreggFiTypes.outboxLeafHash(payClaim);
         fillLeaf = DreggFiTypes.outboxLeafHash(fillClaim);
         bytes32 r1 = DreggFiTypes.merkleNodeHash(DreggFiTypes.merkleNodeHash(payLeaf, bytes32(0)), emptyPair);
@@ -243,6 +250,170 @@ contract DreggFiSpineBridgeTest is DreggFiLeanFixture {
         bridge.finalizeOutboxPayout(fillClaim, 1, _two(payLeaf, emptyPair));
         assertTrue(bridge.verifyCrossChainFillProof(fillClaim, 1, _two(payLeaf, emptyPair)));
         assertFalse(bridge.verifyCrossChainFillProof(fillClaim, 0, _two(payLeaf, emptyPair)));
+    }
+
+    // Execute both vaults in one Foundry instance. The observer checks the target locally;
+    // the bridge's lane receipts still rely on the fixture's trusted registrar.
+    bytes32 internal constant BUYER_KEY = keccak256("target.buyer.key");
+    address internal constant SOLVER_ORIGIN = address(0x501F01);
+    bytes32 internal constant FILLED =
+        keccak256("CrossChainIntentFilledOnTarget(bytes32,bytes32,bytes32,address,uint128,bytes32,uint64)");
+
+    function _observeFill(IDreggFiVault target, DreggFiTypes.CrossChainCoReceiptTerms memory terms)
+        internal
+        returns (DreggFiTypes.OutboxPayoutClaim memory c, SpendWitness.Witness memory w)
+    {
+        VmLogs logs = VmLogs(address(vm));
+        vm.startPrank(SOLVER_EOA);
+        usdc.approve(address(target), 9_100e6);
+        logs.recordLogs();
+        target.fillCrossChainIntentOnTarget(terms, 9_100e6, SOLVER_ORIGIN);
+        vm.stopPrank();
+        VmLogs.Log[] memory events = logs.getRecordedLogs();
+        bytes32 cm;
+        uint128 amount;
+        for (uint256 i; i < events.length; ++i) {
+            VmLogs.Log memory e = events[i];
+            if (e.emitter != address(target) || e.topics.length != 4 || e.topics[0] != FILLED) continue;
+            assertEq(e.topics[3], terms.originChainScope);
+            c.intentId = e.topics[1];
+            c.fillKey = e.topics[2];
+            (c.recipient, amount, cm, c.fillTimestamp) = abi.decode(e.data, (address, uint128, bytes32, uint64));
+        }
+        c.targetChainScope = target.poolScope();
+        assertEq(c.intentId, DreggFiTypes.crossChainIntentId(terms));
+        assertEq(c.fillKey, DreggFiTypes.crossChainFillKey(c.intentId, c.targetChainScope));
+        assertTrue(target.targetChainFilled(c.fillKey));
+        assertEq(c.recipient, SOLVER_ORIGIN);
+        assertEq(c.fillTimestamp, block.timestamp);
+        assertEq(amount, 9_100e6);
+        assertEq(target.vaultLiability(terms.buyAsset), amount);
+        assertEq(usdc.balanceOf(address(target)), amount);
+
+        // Reconstruct the note and its depth-16 path independently of the fill's return values.
+        bytes24 salt = DreggFiTypes.deriveProceedsSalt(c.fillKey, terms.originNullifier, c.targetChainScope);
+        assertEq(cm, DreggFiTypes.noteCommitment(terms.buyAsset, amount, terms.receivePrecommit, bytes32(0), salt));
+        w.sk = BUYER_KEY;
+        w.inputs[0].asset = terms.buyAsset;
+        w.inputs[0].amount = amount;
+        w.inputs[0].salt = salt;
+        bytes32 z;
+        for (uint256 l; l < 16; ++l) {
+            w.inputs[0].siblings[l] = [z, z, z];
+            z = DreggFiTypes.quadNodeHash(z, z, z, z);
+        }
+        w.p.poolRoot = SpendWitness.pathRoot(cm, 0, w.inputs[0].siblings);
+        assertEq(target.commitRoot(), w.p.poolRoot);
+        assertEq(target.committedLeafCount(), 1);
+        w.inputs[1].dummy = true;
+        bytes32 dummy = DreggFiTypes.noteCommitment(bytes32(0), 0, terms.receivePrecommit, bytes32(0), bytes24(0));
+        w.p.nf0 = DreggFiTypes.noteNullifier(w.sk, cm, 0, c.targetChainScope);
+        w.p.nf1 = DreggFiTypes.noteNullifier(w.sk, dummy, 0, c.targetChainScope);
+        w.p.pubAsset = terms.buyAsset;
+        w.p.pubOut = amount;
+        w.p.recipient = RECIPIENT;
+        w.p.memoHash = keccak256("fill.withdrawal");
+
+        c.asset = terms.sellAsset;
+        c.drglinkBusCommitLo = terms.drglinkBusCommitLo;
+        c.drglinkBusCommitHi = terms.drglinkBusCommitHi;
+        c.payoutNonce = keccak256(abi.encode(c.fillKey, w.p.poolRoot, cm));
+    }
+
+    function test_ObservedTargetFillSurvivesCourtAndPreemptsRefund() public {
+        _settleObservedFill(false);
+    }
+
+    function test_ObservedTargetFillWithUpfrontReceiptPreemptsRefund() public {
+        _settleObservedFill(true);
+    }
+
+    function _finalizeWithReceipt() internal {
+        // Only the separate direct payout in slot 0 needs bridge treasury funding.
+        uint64 domain = 8453;
+        vm.prank(ASSERTER);
+        bridge.depositDomainInflow{value: payClaim.amount}(domain);
+        bytes32 scope = bridge.spineScope();
+        bytes memory foreign =
+            _makeSingleReceiptProof(LANE_VK, DreggFiTypes.spineTipValidityStatementsRoot(scope, tip, 1));
+        bytes32[] memory admission = _one(bytes32(0));
+        vm.expectRevert(IDreggFiSpineBridge.InvalidValidityProof.selector);
+        bridge.settleSpineTipVerified(tip, domain, LANE_VK, 0, admission, foreign);
+        assertEq(bridge.domainTotalOutflows(domain, payClaim.asset), 0);
+        bytes memory receipt =
+            _makeSingleReceiptProof(LANE_VK, DreggFiTypes.spineTipValidityStatementsRoot(scope, tip, domain));
+        bridge.settleSpineTipVerified(tip, domain, LANE_VK, 0, admission, receipt);
+        assertEq(bridge.domainTotalOutflows(domain, payClaim.asset), payClaim.amount);
+    }
+
+    function _settleObservedFill(bool upfront) internal {
+        DreggFiTypes.CrossChainCoReceiptTerms memory t;
+        t.originChainScope = vault.poolScope();
+        vm.chainId(8453);
+        bytes32 pool = keccak256("target.pool");
+        IDreggFiVault target = IDreggFiVault(_etchLean("DreggFiVault", pool));
+        target.initialize(
+            pool, address(new WitnessSpendVerifier(SPEND_VK)), address(bridge), SPEND_VK, FILL_VK, FINALITY_GRACE
+        );
+        t.targetChainScope = target.poolScope();
+        t.buyAsset = DreggFiTypes.assetFromToken(address(usdc));
+        vm.chainId(1);
+        t.originNullifier = keccak256("origin.nf");
+        t.sellAmount = 3 ether;
+        t.minBuyAmount = 9_000e6;
+        t.receivePrecommit = SpendWitness.ownerRootOf(BUYER_KEY);
+        t.ownerRoot = keccak256("maker.owner");
+        t.expiryTimestamp = uint64(block.timestamp + 30 minutes);
+        t.drglinkBusCommitLo = keccak256("link.lo");
+        t.drglinkBusCommitHi = bytes16(keccak256("link.hi"));
+        t.nonce = keccak256("order.nonce");
+        vm.prank(MAKER);
+        bytes32 intent = vault.escrowCrossChainIntent{value: t.sellAmount}(t);
+
+        vm.chainId(8453);
+        vm.warp(t.expiryTimestamp - 1);
+        (DreggFiTypes.OutboxPayoutClaim memory c, SpendWitness.Witness memory w) = _observeFill(target, t);
+        assertEq(c.intentId, intent);
+        vm.chainId(1);
+        vm.warp(t.expiryTimestamp + FINALITY_GRACE + 1);
+        vm.prank(MAKER);
+        vault.requestOriginRefund(t, "");
+        uint64 deadline = vault.refundDeadlines(intent);
+        c.spineScope = bridge.spineScope();
+        _buildBlockWithFill(1, MUT_NONE, c);
+        if (!upfront) _assertTip();
+        bytes32[] memory path = _two(payLeaf, emptyPair);
+        vm.expectRevert(IDreggFiVault.InvalidCrossChainClaim.selector);
+        vault.settleOriginEscrowViaSpine(t, fillClaim, 1, path);
+        if (upfront) {
+            _finalizeWithReceipt();
+        } else {
+            for (uint8 kind = 1; kind <= 4; ++kind) {
+                _challenge(kind, 1);
+                _answer(kind, 1);
+            }
+            vm.warp(uint256(bridge.pendingChallengeDeadline()) + 1);
+            bridge.finalizeSpineTip(tip);
+        }
+        assertTrue(block.timestamp < deadline);
+        assertEq(vault.vaultLiability(t.sellAsset), t.sellAmount);
+        uint256 before = SOLVER_ORIGIN.balance;
+        vault.settleOriginEscrowViaSpine(t, fillClaim, 1, path);
+        assertEq(SOLVER_ORIGIN.balance - before, t.sellAmount);
+        assertEq(vault.vaultLiability(t.sellAsset), 0);
+        assertEq(vault.refundDeadlines(intent), 0);
+        assertEq(bridge.outboxLiability(), payClaim.amount);
+        vm.warp(deadline + 1);
+        vm.prank(MAKER);
+        vm.expectRevert(IDreggFiVault.IntentNotOpen.selector);
+        vault.finalizeOriginRefund(t);
+
+        // The buyer can withdraw the improved amount with the independently rebuilt witness.
+        vm.chainId(8453);
+        target.spendPrivate(w.p, abi.encode(w));
+        assertEq(usdc.balanceOf(RECIPIENT), 9_100e6);
+        assertEq(target.vaultLiability(t.buyAsset), 0);
+        assertTrue(target.nullifiers(w.p.nf0));
     }
 
     // ---------------------------------------------------------------------------------------
