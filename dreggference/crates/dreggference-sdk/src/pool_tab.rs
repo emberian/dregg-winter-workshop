@@ -706,8 +706,7 @@ pub fn ix_zk_freeze_stage(
 
 /// Advance verification by `max_steps` sub-steps; anyone may send it. `row_chunk` overrides the
 /// verifier's default number of circuit rows per weight step. Repeat until
-/// [`zk_stage_verified`]; give each call the full compute budget. One sub-step of a pool-spend
-/// proof stays under `1.25M` compute units.
+/// [`zk_stage_verified`]; give each call the full compute budget.
 pub fn ix_zk_verify_crank(
     verifier: &Address,
     vk: &Address,
@@ -726,28 +725,54 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-/// Choose a compute-budget-packed `(max_steps, row_chunk)` `OP_VERIFY_CRANK` instruction from the
-/// live `StageBuffer` account bytes (`stage[136]` = tier, `stage[138]` = crank step) so every
-/// crank transaction uses the `1,400,000 CU` ceiling cleanly without overflowing!
+// These exact depth-two Pool5 keys have measured WPRG row costs. Refreshed
+// keys automatically fall back to the verifier defaults pending profiling.
+// See tests/pool5_payword102_and_relayer_litesvm.rs for the SBF measurements.
+fn profiled_pool5_weights(stage: &[u8]) -> bool {
+    use dsig_solana_wire::wire::{STAGE_STATEMENTS_ROOT, STAGE_VK_DIGEST};
+    const PAYWORD: [u8; 32] = [
+        18, 230, 207, 8, 204, 117, 255, 174, 118, 130, 164, 56, 205, 251, 122, 122,
+        229, 173, 180, 25, 71, 76, 119, 81, 32, 218, 190, 206, 136, 41, 7, 61,
+    ];
+    const SPEND: [u8; 32] = [
+        22, 239, 113, 29, 150, 167, 86, 22, 98, 34, 4, 151, 185, 218, 97, 44,
+        231, 189, 244, 232, 71, 109, 66, 1, 148, 48, 194, 114, 127, 77, 114, 10,
+    ];
+    const JOINSPLIT: [u8; 32] = [
+        0, 70, 90, 70, 253, 28, 78, 145, 249, 132, 54, 161, 198, 89, 136, 181,
+        109, 221, 180, 92, 92, 127, 163, 196, 231, 42, 93, 14, 23, 144, 163, 6,
+    ];
+    matches!(
+        stage.get(STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT).and_then(|d| <[u8; 32]>::try_from(d).ok()),
+        Some(PAYWORD | SPEND | JOINSPLIT)
+    )
+}
+
+/// Select the crank schedule from the stage header. An unprofiled VK keeps
+/// the verifier's default row chunk. Callers can use [`ix_zk_verify_crank`]
+/// directly to override a schedule after a verifier program upgrade.
 pub fn ix_zk_verify_crank_auto(
     verifier: &Address,
     vk: &Address,
     stage: &Address,
     stage_data: &[u8],
 ) -> Instruction {
-    let tier = stage_data.get(136).copied().unwrap_or(ZK_RECEIPT_TIER);
+    use dsig_solana_wire::slab::{STEP_INNER_FINAL, STEP_OUTER, STEP_OUTER_CONST, STEP_WPRG_WEIGHTS};
+    use dsig_solana_wire::wire::{STAGE_CRANK_STEP, STAGE_TIER};
+    let tier = stage_data.get(STAGE_TIER).copied().unwrap_or(ZK_RECEIPT_TIER);
     let phase = stage_data.get(ZK_STAGE_PHASE_OFF).copied().unwrap_or(ZK_PHASE_FROZEN);
     let step = if phase == ZK_PHASE_FROZEN {
-        0u8 // STEP_OUTER
+        STEP_OUTER
     } else {
-        stage_data.get(138).copied().unwrap_or(0)
+        stage_data.get(STAGE_CRANK_STEP).copied().unwrap_or(STEP_OUTER)
     };
     let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
-        // Everyday80 (`Ext3`, 32 B Keccak): pack proven-safe pairs under 1.3M CU even on large
-        // `word_vars >= 14` circuits (`Pool5PayWord`, `ProductionD12` `Pool5Spend`/`JoinSplit`),
-        // keeping `Tree0Leaves` (step 9) and `Tree0Merkle` (step 10) in separate cranks.
         match step {
-            5 => (2, None), // InnerFinal (~97k) + RingSwitch (~517k) = ~614k CU
+            // WPRG buckets consume most Pool5 cranks. 120 rows reached
+            // 1.272M CU in LiteSVM, below the 1.4M transaction budget.
+            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(120)),
+            STEP_OUTER_CONST if profiled_pool5_weights(stage_data) => (2, None),
+            STEP_INNER_FINAL => (2, None), // inner final and ring switch
             _ => (1, None),
         }
     } else {
