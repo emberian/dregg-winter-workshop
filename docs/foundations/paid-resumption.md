@@ -19,6 +19,22 @@ local work. An escrow has a finite lifetime balance. A release window paces
 new payments. Neither bounds the time a remote worker takes. Circuit row
 counts alone give no wall-clock deadline.
 
+### When a reservation becomes a claim
+
+For delegation to independent payees, [the manual, chapter 12](../manual/ch12-qsag-custody-and-credentials.typ#L472)
+already describes a funded design. QSAG's [`TabEscrowState`](../../qsag/crates/qsag-cred/src/tab.rs#L3098)
+registers disjoint intervals for allowances and sub-tabs. It records the
+highest valid voucher per allowance. A cooperative close or a two-phase
+expiry reclaim determines the payout and releases slack. The registry is
+append-only, so closing an allowance never makes its old interval reusable.
+[The Lean model](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1156) proves
+`escrow_registry_never_overcommits` and [payee protection within grace](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1434).
+
+The Dreggference payer below handles one worker and does not register these
+intervals. Sharing a tick format does not give it QSAG's settlement rules.
+Keep unissued local reservations cheap to cancel. For independent grants,
+use the registered allowance's lifecycle and its own PayWord domain.
+
 Keep the scope local first. [IdealVatWorld](../../panzk/lean/PanZk/Bushel/IdealVatWorld.lean)
 discards turn scratch. A refinement test should compare the durable form,
 result and debit across suspension. Public execution additionally needs a
@@ -63,10 +79,17 @@ deposit. Its replay check assumes exact recovery of the payer checkpoint and
 the sequence guard in `PqTabPayer::verify_stream`. Calling `pay(fee)` directly
 has no such guard. The model does not exercise disk recovery or Lair dispatch.
 
-* **Cancel B while A runs.** Another caller can use B's 40 units. A may
+* **Cancel B before dispatch.** With no grant issued or service owed, another
+  caller can use B's 40 units. A may
   finish for 51 units. With no prior release, the payer emits through tick
   six. The nine units of rounding credit stay on that tab. A repeat answer
   advances neither the tick nor the result.
+* **Cancel B after granting an allowance.** Run the same split in QSAG with
+  A at `[0, 60)` and B at `[60, 100)`. B's payee holds tick three at ten
+  units per tick. Cancel the local wait and check that all 40 units remain
+  reserved. After the claim deadline, initiate reclaim and submit the voucher
+  during the challenge window. Finalization must pay 30 and release only 10.
+  Refuse a new grant at the old offset even after close.
 * **Race expiry against completion.** Exercise both orders, including
   restart between durable payment and notification. Exactly one local
   outcome consumes the pending call. Refund only unused reservations.
