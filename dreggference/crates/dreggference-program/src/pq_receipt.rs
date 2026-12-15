@@ -9,9 +9,9 @@
 //!
 //! See [`dreggference_wire::pq_receipt`] for the lifecycle and the account layout.
 
-use dreggference_wire::mldsa44::{Mldsa44Cursor, MLDSA44_PK_LEN, MLDSA44_ROWS};
+use dreggference_wire::mldsa44::{prepare_key_half, Mldsa44Cursor, MLDSA44_PK_LEN, MLDSA44_ROWS, MLDSA44_SIG_LEN};
 use dreggference_wire::pq_receipt::{
-    decode_open_job, decode_write, job, job_state, MldsaJobHeader, MldsaJobKind, MAX_STEP_ROWS,
+    decode_open_job, decode_write, prepared, job, job_state, MldsaJobHeader, MldsaJobKind, PqAttestation, MAX_STEP_ROWS,
     SEED_MLDSA_JOB,
 };
 use dreggference_wire::ed448_slash::OperatorNodeIdentity;
@@ -59,11 +59,18 @@ fn open_kind(
     body: &[u8],
     kind: MldsaJobKind,
 ) -> ProgramResult {
-    if accounts.len() != 4 {
-        return Err(ProgramError::NotEnoughAccountKeys);
-    }
+    // In the atomic forms, append pk || signature or supply the prepared
+    // key halves at accounts 4 and 5 and append just the signature.
+    let payload_len = match accounts.len() {
+        4 if body.len() <= 64 => 0,
+        4 => PqAttestation::LEN,
+        6 => MLDSA44_SIG_LEN,
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
+    };
+    let at = body.len().checked_sub(payload_len).ok_or(err(DreggError::InvalidInstruction))?;
+    let (prefix, att) = body.split_at(at);
     let (digest, cluster_genesis) =
-        decode_open_job(body).ok_or(err(DreggError::InvalidInstruction))?;
+        decode_open_job(prefix).ok_or(err(DreggError::InvalidInstruction))?;
     let owner = *accounts[0].address().as_array();
     let id = load_node_id(&accounts[1], program)?;
     if id.mldsa44_pk_hash == [0u8; 32] {
@@ -74,7 +81,7 @@ fn open_kind(
     create_pda_account(
         &accounts[0],
         &accounts[2],
-        job::LEN,
+        if att.is_empty() { job::LEN } else { job::TERMINAL_LEN },
         program,
         &[
             Seed::from(SEED_MLDSA_JOB),
@@ -83,7 +90,7 @@ fn open_kind(
             Seed::from(&bump_s),
         ],
     )?;
-    MldsaJobHeader {
+    let mut header = MldsaJobHeader {
         kind,
         state: job_state::WRITING,
         bump,
@@ -91,9 +98,84 @@ fn open_kind(
         operator: id.operator,
         receipt_digest: digest,
         cluster_genesis,
+    };
+    if !att.is_empty() {
+        let deployment = header.deployment(*program.as_array());
+        let (pin, accepted) = if payload_len == MLDSA44_SIG_LEN {
+            let pin = key_pin(program, &accounts[4], 0)?;
+            if pin != key_pin(program, &accounts[5], 1)? || !id.accepts_mldsa_pin_at(Clock::get()?.slot, &pin) {
+                return Err(err(DreggError::MldsaKeyNotPinned));
+            }
+            let lo = accounts[4].try_borrow()?;
+            let hi = accounts[5].try_borrow()?;
+            let halves = [&lo[prepared::DATA..], &hi[prepared::DATA..]];
+            let valid = if let Some(domain) = deployment {
+                Mldsa44Cursor::verify_prepared(halves, &kind.attest_message_in(&domain, &digest), kind.ctx(), att)
+            } else {
+                Mldsa44Cursor::verify_prepared(halves, &kind.attest_message(&digest), kind.ctx(), att)
+            };
+            (pin, valid)
+        } else {
+            let (pk, sig) = att.split_at(MLDSA44_PK_LEN);
+            let pin = hashv(&[pk]).to_bytes();
+            if !id.accepts_mldsa_pin_at(Clock::get()?.slot, &pin) {
+                return Err(err(DreggError::MldsaKeyNotPinned));
+            }
+            let valid = begin(kind, deployment.as_ref(), &digest, pk, sig).is_some_and(|mut c| {
+                c.step_rows(pk, sig, MLDSA44_ROWS);
+                c.finish_in_place(sig)
+            });
+            (pin, valid)
+        };
+        header.state = if accepted { job_state::ACCEPTED } else { job_state::REJECTED };
+        writable_data(&mut accounts[2])?[job::CURSOR..].copy_from_slice(&pin);
     }
-    .pack(&mut writable_data(&mut accounts[2])?)
-    .ok_or(err(DreggError::MldsaJobInvalid))
+    header.pack(&mut writable_data(&mut accounts[2])?).ok_or(err(DreggError::MldsaJobInvalid))
+}
+
+/// Permissionless, immutable preparation. A sponsor can remove its
+/// copies; another sponsor can always derive the identical public rows.
+pub(crate) fn prepare_key(program: &Address, a: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    let [payer, half, _system] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if body.len() != 1 + MLDSA44_PK_LEN || body[0] > 1 {
+        return Err(ProgramError::InvalidInstructionData);
+    }
+    let pin = hashv(&[&body[1..]]).to_bytes();
+    let who = payer.address().as_ref();
+    let index = &body[..1];
+    let bump = [verify_pda(half.address(), &[prepared::MAGIC, who, &pin, index], program)?];
+    create_pda_account(payer, half, prepared::LEN, program, &[
+        Seed::from(prepared::MAGIC), Seed::from(who), Seed::from(&pin[..]),
+        Seed::from(index), Seed::from(&bump),
+    ])?;
+    let mut data = writable_data(half)?;
+    data[..8].copy_from_slice(prepared::MAGIC);
+    data[prepared::OWNER..prepared::PIN].copy_from_slice(who);
+    data[prepared::PIN..prepared::HALF].copy_from_slice(&pin);
+    data[prepared::HALF] = body[0];
+    prepare_key_half(&body[1..], body[0], &mut data[prepared::DATA..])
+        .ok_or(ProgramError::InvalidInstructionData)
+}
+
+fn key_pin(program: &Address, half: &AccountView, index: u8) -> Result<[u8;32], ProgramError> {
+    require_program_owned(half, program)?;
+    let data = half.try_borrow()?;
+    if data.len() != prepared::LEN || &data[..8] != prepared::MAGIC || data[prepared::HALF] != index {
+        return Err(ProgramError::InvalidAccountData);
+    }
+    let pin = &data[prepared::PIN..prepared::HALF];
+    verify_pda(half.address(), &[prepared::MAGIC, &data[prepared::OWNER..prepared::PIN], pin, &[index]], program)?;
+    Ok(pin.try_into().unwrap())
+}
+
+pub(crate) fn close_key(program: &Address, a: &mut [AccountView], body: &[u8]) -> ProgramResult {
+    let [payer, half] = a else { return Err(ProgramError::NotEnoughAccountKeys) };
+    if body.len() != 1 || body[0] > 1 {return Err(ProgramError::InvalidInstructionData)}
+    key_pin(program, half, body[0])?;
+    if !payer.is_signer() || payer.address().as_ref() != &half.try_borrow()?[prepared::OWNER..prepared::PIN] {
+        return Err(err(DreggError::Unauthorized));
+    }
+    close_pda_account(half, payer)
 }
 
 /// `WRITE_MLDSA_RECEIPT_JOB` (`31`), body `offset_le2 || bytes` into `pk || signature`.
@@ -165,6 +247,26 @@ pub(crate) fn step(program: &Address, accounts: &mut [AccountView], body: &[u8])
     }
 }
 
+#[inline(never)]
+fn begin(
+    kind: MldsaJobKind,
+    deployment: Option<&DeploymentDomain>,
+    digest: &[u8; 32],
+    pk: &[u8],
+    sig: &[u8],
+) -> Option<Mldsa44Cursor> {
+    match deployment {
+        Some(domain) => {
+            let msg = kind.attest_message_in(domain, digest);
+            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
+        }
+        None => {
+            let msg = kind.attest_message(digest);
+            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
+        }
+    }
+}
+
 /// Pin check, [`Mldsa44Cursor::begin`], and immediate `rows` step without a cursor serialize round-trip.
 #[inline(never)]
 fn begin_and_run_rows(
@@ -182,16 +284,7 @@ fn begin_and_run_rows(
     if !identity.accepts_mldsa_pin_at(slot, &hashv(&[pk]).to_bytes()) {
         return Err(err(DreggError::MldsaKeyNotPinned));
     }
-    let begun = match deployment {
-        Some(domain) => {
-            let msg = kind.attest_message_in(domain, digest);
-            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
-        }
-        None => {
-            let msg = kind.attest_message(digest);
-            Mldsa44Cursor::begin(pk, &msg, kind.ctx(), sig)
-        }
-    };
+    let begun = begin(kind, deployment, digest, pk, sig);
     let Some(mut cursor) = begun else {
         head[job::STATE] = job_state::REJECTED;
         return Ok(());
@@ -251,6 +344,10 @@ pub(crate) fn peek_job_pk_hash(program: &Address, job_acc: &AccountView) -> Opti
         return None;
     }
     let data = job_acc.try_borrow().ok()?;
+    if data.len() == job::TERMINAL_LEN {
+        MldsaJobHeader::unpack(&data)?;
+        return data[job::CURSOR..].try_into().ok();
+    }
     if data.len() != job::LEN {
         return None;
     }
@@ -281,13 +378,7 @@ pub(crate) fn consume_accepted(
     {
         return Err(err(DreggError::MldsaJobInvalid));
     }
-    let pk_hash = {
-        let data = job_acc.try_borrow()?;
-        let pk = data
-            .get(job::PAYLOAD..job::PAYLOAD + MLDSA44_PK_LEN)
-            .ok_or(err(DreggError::MldsaJobInvalid))?;
-        hashv(&[pk]).to_bytes()
-    };
+    let pk_hash = peek_job_pk_hash(program, job_acc).ok_or(err(DreggError::MldsaJobInvalid))?;
     close_pda_account(job_acc, challenger)?;
     Ok(pk_hash)
 }

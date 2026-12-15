@@ -97,11 +97,9 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
-use solana_message::Message;
 use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_signer::Signer;
-use solana_transaction::Transaction;
 use spl_token_2022_interface::state::{
     Account as TokenAccountState, AccountState, Mint as TokenMintState,
 };
@@ -5577,14 +5575,50 @@ fn mldsa_v1_and_v2_deployment_bound_host_to_program_roundtrip_and_wrong_deployme
     let challenger_dregg =
         create_token_account(&mut env.svm, dregg_mint_address(), challenger.pubkey(), 0);
 
+    use dreggference_sdk::pq_receipt::{
+        ix_verify_mldsa_job, ix_verify_mldsa_prepared, ixs_close_mldsa_key, ixs_prepare_mldsa_key,
+    };
+    let sponsor = Keypair::new();
+    env.svm.airdrop(&sponsor.pubkey(), 1_000_000_000).unwrap();
+    let send_v1 = |svm: &mut LiteSVM, payer: &Keypair, ixs: &[Instruction], label: &str| {
+        svm.expire_blockhash();
+        let tx = dreggference_sdk::pool_tab::build_zk_tx_v1(
+            ixs, &payer.pubkey(), &[payer], svm.latest_blockhash(), Some(1_400_000),
+        ).unwrap();
+        let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+        assert!(bytes <= 4096);
+        let meta = svm.send_transaction(tx).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        eprintln!("ML-DSA-44 {label} bytes={bytes} cu={}", meta.compute_units_consumed);
+        meta.compute_units_consumed
+    };
+    let pin = sha256(&[pq_key.pk()]);
+    let cache = ixs_prepare_mldsa_key(&pid, &sponsor.pubkey(), pq_key.pk());
+    for ix in &cache {
+        send_v1(&mut env.svm, &sponsor, std::slice::from_ref(ix), "prepare");
+    }
+    let rent: u64 = cache.iter().map(|ix| env.svm.get_balance(&ix.accounts[1].pubkey).unwrap()).sum();
+    eprintln!("ML-DSA-44 cache rent={rent}");
+
+    // Use the same two immutable accounts for both kinds of job. The cold
+    // branch must produce byte-identical records, including on rejection.
     let run_mldsa_job = |svm: &mut LiteSVM, open_ix: Instruction, digest: &[u8; 32], att: &PqAttestation| -> u8 {
-        send_tx(svm, &[open_ix], &challenger, &[&challenger]);
-        for ix in ixs_write_mldsa_receipt_job(&pid, &challenger.pubkey(), digest, att) {
-            send_tx(svm, &[ix], &challenger, &[&challenger]);
-        }
-        let step = ix_step_mldsa_receipt_job(&pid, &challenger.pubkey(), &worker_kp.pubkey(), digest, DEFAULT_STEP_ROWS);
-        send_tx(svm, &[ix_compute_unit_limit(1_400_000), step], &challenger, &[&challenger]);
-        svm.get_account(&mldsa_job_pda(&pid, digest, &challenger.pubkey())).unwrap().data[mldsa_job::STATE]
+        let mut cold = svm.clone();
+        let cached = ix_verify_mldsa_prepared(open_ix.clone(), &sponsor.pubkey(), att).unwrap();
+        let ix = ix_verify_mldsa_job(open_ix, att).unwrap();
+        let job = mldsa_job_pda(&pid, digest, &challenger.pubkey());
+        let mut reversed = cached.clone();
+        reversed.accounts.swap(4, 5);
+        send_tx_err(svm, &[reversed], &challenger, &[&challenger]);
+        assert!(svm.get_account(&job).is_none());
+        let raw = send_v1(&mut cold, &challenger, &[ix], "atomic");
+        let warm = send_v1(svm, &challenger, &[cached], "prepared");
+        assert!(warm < raw);
+        let account = svm.get_account(&job).unwrap();
+        assert_eq!(account.data.len(), mldsa_job::TERMINAL_LEN);
+        assert_eq!(cold.get_account(&job).unwrap().data, account.data);
+        let state = account.data[mldsa_job::STATE];
+        eprintln!("ML-DSA-44 state={state} verdict rent={}", account.lamports);
+        state
     };
 
     // -----------------------------------------------------------------------------------------
@@ -5890,6 +5924,15 @@ fn mldsa_v1_and_v2_deployment_bound_host_to_program_roundtrip_and_wrong_deployme
     .unwrap();
     assert_eq!(after_bond.slashed_count, before_bond.slashed_count + 1);
     assert!(token_balance(&env.svm, &challenger_dregg) > 0);
+    let close = ixs_close_mldsa_key(&pid, &sponsor.pubkey(), &pin);
+    let mut other = close[0].clone();
+    other.accounts[0].pubkey = challenger.pubkey();
+    let err = send_tx_err(&mut env.svm, &[other], &challenger, &[&challenger]);
+    expect_custom(&err, DreggError::Unauthorized);
+    let before = env.svm.get_balance(&sponsor.pubkey()).unwrap();
+    send_v1(&mut env.svm, &sponsor, &close, "close");
+    assert_eq!(env.svm.get_balance(&sponsor.pubkey()), Some(before + rent - 5000));
+    assert!(cache.iter().all(|ix| env.svm.get_account(&ix.accounts[1].pubkey).is_none()));
 }
 
 /// The owner holds every tick's preimage; seeing the payee's release in flight, it cannot pair

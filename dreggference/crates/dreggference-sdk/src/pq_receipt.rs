@@ -4,6 +4,8 @@
 //! (a stream receipt) and of `OPEN_ED448_FRAUD_SLASH` (one job per operator-signed
 //! `FraudStatement`). A job is keyed by its digest and owner, so the `WRITE`, `STEP` and `CLOSE`
 //! builders serve both kinds: pass the receipt digest or [`fraud_stmt_job_digest`].
+//! Use [`ix_verify_mldsa_job`] for a single 4 KiB v1 packet, or
+//! [`ix_verify_mldsa_prepared`] to reuse the public key expansion.
 
 use dreggference_wire::dregg_id::slash::FraudStatement;
 use dreggference_wire::ed448_slash::host_sha256;
@@ -109,6 +111,27 @@ pub fn ix_open_mldsa_fraud_stmt_job_in(
     let mut ix = ix_open_mldsa_fraud_stmt_job(program, owner, operator, stmt_digest);
     ix.data = data.to_vec();
     Some(ix)
+}
+
+fn validated_open(open: Instruction) -> Option<Instruction> {
+    let (&op, body) = open.data.split_first()?;
+    if !matches!(op, ix::OPEN_MLDSA_RECEIPT_JOB | ix::OPEN_MLDSA_FRAUD_STMT_JOB) {
+        return None;
+    }
+    dreggference_wire::pq_receipt::decode_open_job(body)?;
+    (open.accounts.len() == 4).then_some(open)
+}
+
+/// Append the entire attestation to a receipt or fraud-statement OPEN.
+/// Sign with the owner as sole payer using `pool_tab::build_zk_tx_v1` and
+/// an inline 1.4M CU limit. The resulting job is terminal in that packet.
+/// A rejected attestation can still be closed by its owner.
+pub fn ix_verify_mldsa_job(open: Instruction, att: &PqAttestation) -> Option<Instruction> {
+    let mut open = validated_open(open)?;
+    let start = open.data.len();
+    open.data.resize(start + PqAttestation::LEN, 0);
+    att.write(&mut open.data[start..]);
+    Some(open)
 }
 
 /// The `WRITE_MLDSA_RECEIPT_JOB` instructions staging `att` (`pk || signature`), one per
@@ -226,4 +249,63 @@ pub fn ix_close_mldsa_receipt_job(program: &Address, owner: &Address, receipt_di
         ],
         data: vec![ix::CLOSE_MLDSA_RECEIPT_JOB],
     }
+}
+
+/// Preparation is optional. Any sponsor can prepare the two public-key
+/// halves for unlimited reuse, then reclaim both accounts.
+pub fn mldsa_key_half(program: &Address, sponsor: &Address, pin: &[u8; 32], half: u8) -> Address {
+    use dreggference_wire::pq_receipt::prepared;
+    Address::find_program_address(&[prepared::MAGIC, sponsor.as_ref(), pin, &[half]], program).0
+}
+
+/// Each instruction needs its own signed v1 packet and a 1.4M CU limit.
+pub fn ixs_prepare_mldsa_key(
+    program: &Address,
+    sponsor: &Address,
+    pk: &[u8; dreggference_wire::mldsa44::MLDSA44_PK_LEN],
+) -> [Instruction; 2] {
+    let pin = host_sha256(&[pk]);
+    [0, 1].map(|half| {
+        let mut data = vec![ix::PREPARE_MLDSA_KEY, half];
+        data.extend_from_slice(pk);
+        Instruction {
+            program_id: *program,
+            accounts: vec![
+                AccountMeta::new(*sponsor, true),
+                AccountMeta::new(mldsa_key_half(program, sponsor, &pin, half), false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data,
+        }
+    })
+}
+
+/// Use the same OPEN instruction and terminal record, transmitting
+/// only the signature. The current operator pin is checked every time.
+pub fn ix_verify_mldsa_prepared(
+    open: Instruction,
+    sponsor: &Address,
+    att: &PqAttestation,
+) -> Option<Instruction> {
+    let mut ix = validated_open(open)?;
+    ix.data.extend_from_slice(&att.signature);
+    let pin = host_sha256(&[&att.pk]);
+    for half in [0, 1] {
+        ix.accounts.push(AccountMeta::new_readonly(
+            mldsa_key_half(&ix.program_id, sponsor, &pin, half), false,
+        ));
+    }
+    Some(ix)
+}
+
+/// Close both halves in one transaction.
+pub fn ixs_close_mldsa_key(program: &Address, sponsor: &Address, pin: &[u8; 32]) -> [Instruction; 2] {
+    [0, 1].map(|half| Instruction {
+        program_id: *program,
+        accounts: vec![
+            AccountMeta::new(*sponsor, true),
+            AccountMeta::new(mldsa_key_half(program, sponsor, pin, half), false),
+        ],
+        data: vec![ix::CLOSE_MLDSA_KEY, half],
+    })
 }
