@@ -19,6 +19,7 @@ dsig-solana-wire = { path = "../../../dsig-v2/crates/dsig-solana-wire", default-
 panzk-passkey = { workspace = true }
 panzk-zktls = { workspace = true }
 panzk-zkvm = { workspace = true }
+qsag-cred = { workspace = true }
 solana-address = { version = ">=2.7.0, <2.9", features = ["curve25519", "sha2"] }
 solana-compute-budget-interface = "~3.1.0"
 solana-instruction = "~3.5.0"
@@ -39,7 +40,6 @@ litesvm = "0.18.3"
 litesvm-token = { version = "0.18.3", features = ["token-2022"] }
 panzk-passkey-wasm = { path = "../../../panzk/crates/panzk-passkey-wasm" }
 panzk-zktls = { workspace = true, features = ["test-fixtures"] }
-qsag-cred = { workspace = true }
 share-fountain = { path = "../../../hfhss/crates/share-fountain" }
 solana-account = "4.3.0"
 solana-clock = "~3.2.0"

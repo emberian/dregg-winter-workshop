@@ -5,12 +5,15 @@ use crate::{
     dreggfi_router::WalletPublicDescriptor,
     oblivious_naming::{
         NamingScopeMode, ObliviousLookupResult, OnlinePirResolution, PetnameBook,
-        UnifiedAddressResolver,
+        ResolvedNameRecord, UnifiedAddressResolver,
     },
 };
+mod invoice;
+pub use invoice::*;
 
 /// Values pinned at enrolment. A name and an owner alone do not bind a
 /// particular ML-KEM encryption key. Reconfirm changes before retrying.
+#[derive(Clone, Copy)]
 pub struct ContactPin<'a> {
     pub petname: &'a str,
     pub directory_scope: [u8; 32],
@@ -48,6 +51,18 @@ impl UnifiedAddressResolver {
         current_era: u64,
         pir: OnlinePirResolution<'_>,
     ) -> Result<WalletPublicDescriptor, ContactError> {
+        Self::resolve_pinned_record(book, pin, mode, current_era, pir).map(|(wallet, _)| wallet)
+    }
+
+    /// Retain policy evidence from the same authenticated opening. Consumers
+    /// with additional checks can stage the cursor updates on a book clone.
+    pub(crate) fn resolve_pinned_record(
+        book: &mut PetnameBook,
+        pin: ContactPin<'_>,
+        mode: &NamingScopeMode,
+        current_era: u64,
+        pir: OnlinePirResolution<'_>,
+    ) -> Result<(WalletPublicDescriptor, ResolvedNameRecord), ContactError> {
         use ContactError::*;
         if pin.directory_scope == [0; 32] || pin.directory_scope != pir.trusted_root.directory_scope
         {
@@ -94,6 +109,6 @@ impl UnifiedAddressResolver {
         book.verify_resolved_mode_and_advance(mode, &resolved, pir.trusted_root.epoch)
             .map_err(|_| PinRejected)?
             .ok_or(UnknownContact)?;
-        Ok(recipient)
+        Ok((recipient, resolved))
     }
 }

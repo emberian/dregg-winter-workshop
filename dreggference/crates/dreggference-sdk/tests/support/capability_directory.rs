@@ -1,0 +1,317 @@
+//! Two privately named solvers and an independent issuer in one embedded
+//! Bushel. Synthetic keys. Only the encrypted challenge and response cross
+//! the participant boundary.
+use dark_pouw::{
+    stream_reinspire::{BsgsPrestagedMasks, BsgsSubringConfig},
+    xof::SeedSource,
+};
+use dregg_onion::hornet::{
+    AffineBackwardPacket, AffineSurbMode, AffineSurbState, ClientCircuit, RelayNode, TickDedupSet,
+    SURB_E2E_TAG_LEN,
+};
+use dreggference_sdk::{
+    capability_directory::*,
+    dreggfi_router::DreggFiClientWallet,
+    named_recipient::ContactPin,
+    oblivious_naming::{
+        DirectoryRoot, EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode,
+        ObliviousDirectory, OnlinePirResolution, PetnameBook,
+    },
+};
+use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
+use panzk_passkey::prf_custody::{FaceIdPrfCustody, NoteDiscoveryEnvelope};
+use panzk_zkvm::{
+    bushel_host::{cap_digest, cap_turn_message, AuthGrant, CapTable, CapTurn, GrantScope},
+    spined::{SpinedGenesis, SpinedHost, MLDSA44_AUTH_CONTEXT},
+};
+use qsag_cred::{ml_dsa_keygen_from_seed, ml_dsa_sign_deterministic, MlDsaLevel, MlDsaSigningKey};
+
+pub const SERVICE: SolverService = SolverService {
+    host_id: [95; 32],
+    issuer: 1,
+    target: (51, 17),
+};
+const LABELS: [&str; 2] = ["spruce", "willow"];
+const SCOPE: [u8; 32] = [61; 32];
+
+pub struct Fixture {
+    pub host: SpinedHost,
+    pub profiles: [SolverProfile; 2],
+    pub root: DirectoryRoot,
+    pub book: PetnameBook,
+    keys: [MlDsaSigningKey; 3],
+    mirror: EpochPirMirror,
+    client: EpochPirClient,
+    gap: BsgsPrestagedMasks,
+    records: BsgsPrestagedMasks,
+    relays: [RelayNode; 3],
+    circuits: Vec<(ClientCircuit, AffineSurbState)>,
+    seen: [TickDedupSet; 3],
+    pub spent: std::collections::BTreeSet<[u8; 32]>,
+}
+
+fn secret(i: usize) -> [u8; 32] {
+    [84 + i as u8; 32]
+}
+fn mode(i: usize) -> NamingScopeMode {
+    NamingScopeMode::ScopedSecret {
+        secret_salt: [66 + i as u8; 32],
+        label: LABELS[i].into(),
+    }
+}
+
+pub fn contact(i: usize) -> ContactPin<'static> {
+    let custody = FaceIdPrfCustody::from_prf_secret(secret(i)).unwrap();
+    ContactPin {
+        petname: LABELS[i],
+        directory_scope: SCOPE,
+        dir_id: custody.dir_id(),
+        guardian_policy_root: [0; 32],
+    }
+}
+
+impl Fixture {
+    pub fn new(payouts: [[u8; 20]; 2]) -> Self {
+        let mut genesis = SpinedGenesis::new(SERVICE.host_id, SERVICE.issuer);
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        let keys = [1, 2, 3].map(|id| {
+            let (pk, sk) = ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa44, &[id as u8; 32]);
+            genesis.principals.push((id, pk.try_into().unwrap()));
+            sk
+        });
+        let mut host = genesis.build_host().unwrap();
+        let edge = |root| AuthGrant {
+            holder: 1,
+            ops_mask: 0,
+            cap: 0,
+            ..AuthGrant::own(root)
+        };
+        assert!(host.bushel_host_mut().install_cap_genesis(
+            CapTable::genesis(&[(1, 0, AuthGrant::own(1)), (1, 1, edge(2)), (1, 2, edge(3))])
+                .unwrap()
+        ));
+
+        let mut dir = ObliviousDirectory::new(SCOPE, 8, 50).unwrap();
+        let mut book = PetnameBook::new();
+        let relays = [100, 101, 102].map(RelayNode::new);
+        let mut circuits = Vec::new();
+        let profiles = [0, 1].map(|i| {
+            let circuit = ClientCircuit::setup(&relays, 199, 1, 0, 100).unwrap();
+            let profile = SolverProfile {
+                service: SERVICE,
+                holder: 2 + i as u64,
+                slot: 3,
+                payout: payouts[i],
+                intro_tick: 7 + i as u64,
+            };
+            let (surb, state) = circuit.build_affine_surb_envelope(
+                AffineSurbMode::SingleMac,
+                profile.intro_tick,
+                SURB_E2E_TAG_LEN + NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES,
+            );
+            circuits.push((circuit, state));
+            let wallet = DreggFiClientWallet::from_webauthn_prf(secret(i), None)
+                .unwrap()
+                .descriptor();
+            let record = NamingRecord {
+                ek_mlkem1024: wallet.ek_1024,
+                pk_prf: wallet.pk_prf,
+                onion_intro_surb: surb.to_bytes(),
+                onion_surb_mode: AffineSurbMode::SingleMac,
+                owner_cap_commit: profile.commitment(),
+                lease_era: 100,
+                record_seq: 0,
+            };
+            let name = mode(i);
+            let NamingScopeMode::ScopedSecret { secret_salt, label } = &name else {
+                unreachable!()
+            };
+            dir.register_scoped_secret(
+                secret_salt,
+                label,
+                wallet.owner_root,
+                &record,
+                [70 + i as u8; 32],
+            )
+            .unwrap();
+            book.pin_petname(
+                label,
+                wallet.owner_root,
+                name.derive_name_key().unwrap(),
+                None,
+                0,
+            )
+            .unwrap();
+            profile
+        });
+        let root = dir.finalize_epoch(20).unwrap();
+        let cfg = BsgsSubringConfig::everyday80();
+        let crs = [65; 32];
+        let mirror =
+            EpochPirMirror::compile_snapshot(&dir, cfg, 3, crs, &SeedSource::OsEntropy).unwrap();
+        let client = EpochPirClient::new(cfg, crs, &SeedSource::OsEntropy).unwrap();
+        let (gap, records) = mirror.prestage_client(&client).unwrap();
+        Self {
+            host,
+            profiles,
+            root,
+            book,
+            keys,
+            mirror,
+            client,
+            gap,
+            records,
+            relays,
+            circuits,
+            seen: std::array::from_fn(|_| TickDedupSet::with_capacity(8)),
+            spent: Default::default(),
+        }
+    }
+    pub fn turn(&mut self, action: CapTurn) {
+        let host = self.host.bushel_host_mut();
+        let seq = host.cap_turn_seq(1);
+        let tag = ml_dsa_sign_deterministic(
+            &self.keys[0],
+            &host.signing_message(&cap_turn_message(1, seq, &action)),
+            MLDSA44_AUTH_CONTEXT,
+        )
+        .unwrap();
+        host.cap_turn(1, seq, &action, &tag).unwrap();
+    }
+    pub fn delegate(&mut self, i: usize) {
+        let p = self.profiles[i];
+        self.turn(CapTurn::Delegate {
+            cap_slot: 0,
+            via_slot: 1 + i as u32,
+            dst_slot: p.slot,
+            child: AuthGrant {
+                holder: p.holder,
+                scope: GrantScope::Object(SERVICE.target.0, SERVICE.target.1),
+                ops_mask: 1 << ENDORSE_ORDER,
+                cap: 0,
+                expiry_era: 80,
+                ..AuthGrant::own(1)
+            },
+        });
+    }
+    pub fn ask(
+        &mut self,
+        policy: RoutePolicy<'_>,
+        i: usize,
+        fee: u64,
+    ) -> Result<Solicitation, RouteError> {
+        policy.solicit(
+            self.host.bushel_host(),
+            &mut self.book,
+            contact(i),
+            &mode(i),
+            OnlinePirResolution {
+                client: &mut self.client,
+                mirror: &self.mirror,
+                prestaged_gap: &self.gap,
+                prestaged_record: &self.records,
+                trusted_root: &self.root,
+                scoped_public_reader: None,
+            },
+            self.profiles[i],
+            fee,
+        )
+    }
+    // Local packet path. The solver's SURB and its private matching
+    // circuit state are independent of its ML-KEM decryption key.
+    pub fn deliver(&mut self, i: usize, q: &mut Solicitation) -> Vec<u8> {
+        let packet = q.introduce(|id| self.spent.insert(id)).unwrap();
+        let wire = packet.to_wire();
+        let mut bwd = AffineBackwardPacket::from_wire(AffineSurbMode::SingleMac, &wire).unwrap();
+        for (hop, next) in [(2, 101), (1, 100), (0, 0)] {
+            assert_eq!(
+                self.relays[hop]
+                    .process_affine_backward_in_place_dedup(&mut bwd, &mut self.seen[hop])
+                    .unwrap(),
+                next
+            );
+        }
+        let mut duplicate =
+            AffineBackwardPacket::from_wire(AffineSurbMode::SingleMac, &wire).unwrap();
+        assert!(self.relays[2]
+            .process_affine_backward_in_place_dedup(&mut duplicate, &mut self.seen[2])
+            .is_err());
+        let (circuit, state) = &self.circuits[i];
+        let delivered = circuit.open_affine_surb_reply(state, &bwd).unwrap();
+        assert_eq!(delivered, q.encrypted());
+        delivered
+    }
+    pub fn reply(&self, i: usize, wire: &[u8], policy: RoutePolicy<'_>, fee: u64) -> Vec<u8> {
+        let p = self.profiles[i];
+        let custody = FaceIdPrfCustody::from_prf_secret(secret(i)).unwrap();
+        let q = Endorsement::open(&custody, p, wire, self.host.bushel_host(), policy).unwrap();
+        assert_eq!(*q.terms(), policy.offer(fee).unwrap());
+        assert_eq!(q.fee(), fee);
+        let slot = self
+            .host
+            .bushel_host()
+            .caps()
+            .slot(p.holder, p.slot)
+            .unwrap();
+        assert_eq!(cap_digest(slot), q.credential());
+        ml_dsa_sign_deterministic(&self.keys[i + 1], &q.message(), MLDSA44_AUTH_CONTEXT).unwrap()
+    }
+}
+
+fn exercise<T>(
+    i: usize,
+    terms: &Terms,
+    fee: u64,
+    now: u64,
+    payout: [u8; 20],
+    f: impl FnOnce(&ApprovedRoute<'_>) -> T,
+) -> T {
+    let mut payouts = [[91; 20], [92; 20]];
+    payouts[i] = payout;
+    let mut fixture = Fixture::new(payouts);
+    fixture.delegate(0);
+    fixture.delegate(1);
+    let policy = RoutePolicy {
+        service: SERVICE,
+        terms,
+        principal: terms.sell_amount.checked_sub(u128::from(fee)).unwrap(),
+        timestamp: now,
+        era: 20,
+    };
+    let mut q = fixture.ask(policy, i, fee).unwrap();
+    let delivered = fixture.deliver(i, &mut q);
+    let tag = fixture.reply(i, &delivered, policy, fee);
+    let selected = policy
+        .select(
+            fixture.host.bushel_host_mut(),
+            &fixture.book,
+            &fixture.root,
+            [(&q, contact(i), Some(tag.as_slice()))],
+        )
+        .unwrap();
+    assert_eq!(selected.payout(), payout);
+    f(&selected)
+}
+
+#[allow(dead_code)]
+pub fn with_route<T>(
+    terms: &Terms,
+    fee: u64,
+    now: u64,
+    payout: [u8; 20],
+    f: impl FnOnce(&ApprovedRoute<'_>) -> T,
+) -> T {
+    exercise(0, terms, fee, now, payout, f)
+}
+
+#[allow(dead_code)]
+pub fn with_backup_route<T>(
+    terms: &Terms,
+    fee: u64,
+    now: u64,
+    payout: [u8; 20],
+    f: impl FnOnce(&ApprovedRoute<'_>) -> T,
+) -> T {
+    exercise(1, terms, fee, now, payout, f)
+}
