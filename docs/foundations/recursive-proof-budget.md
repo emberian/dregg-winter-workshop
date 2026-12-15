@@ -95,6 +95,59 @@ account for the changed transcript. Measure that entire cost against the
 opening below. The [sequential Ring71 experiment](lattice-cross-terms.md#change-the-order-of-the-bilinear-fold)
 shows how changing the bilinear question can pay in a different field.
 
+### What a larger evaluation domain really buys
+
+Run the ignored [payment test](../../dreggference/crates/dreggference-wire/src/evm_joinsplit.rs)
+with enough RAM for a 512 MiB codeword plus tree and working space.
+
+```sh
+DSIG_THREADS=2 cargo test --locked --offline -j2 -p dreggference-wire --features evm-fixtures --lib -- quarter_expansion --ignored --nocapture
+```
+
+The witness, 20-bit table, six folds, eight terminal variables, Qrom128
+accounting and 18 grinding bits stay fixed. Each increment of r doubles
+the domain. Sizes below use seed 23. Times are medians over seeds 23–25
+on one Apple Silicon host with two threads and rustc opt-level 2. A
+separate comparison of Keccak digests matched all twelve serialized
+proofs before and after the FFT changes. Every row passed the matching
+verifier and rejected mutations. The default payment verifier accepts
+only the r = 9 control. Rates 7 and 8 leave 6,144 usable words after
+padding, too little for the 6,176 live words even before masks.
+
+| r | Queries | Opening | Full proof | Original prove | ARM + tiled prove | Verify |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 9 | 58 | 71,984 B | 93,656 B | 252 ms | 196 ms | 5.40 ms |
+| 10 | 52 | 69,728 B | 91,400 B | 374 ms | 259 ms | 5.22 ms |
+| 11 | 48 | 67,744 B | 89,416 B | 641 ms | 410 ms | 4.95 ms |
+| 12 | 44 | 65,232 B | 86,904 B | 1,228 ms | 735 ms | 4.87 ms |
+
+The r = 12 sample payload falls by 6,608 B. Paths fall by just 144 B
+because the tree gets deeper. Even this row exceeds the upper end of
+[SEAL's published proof range](../../dreggference/evm/COMPARISON.md)
+by 7,448 B. The EVM still needs a complete verifier. Use this as a
+control for an alternative commitment. Leave r = 9 as the default.
+
+[Lean](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean)
+checks the exact proximity witnesses, query tightness under this accounting,
+round error, QROM envelope and conditional opening theorem. It also checks
+16 grinding bits for r = 9 and 8 bits for r = 11 and 12. At r = 10 dropping
+to 16 fails the level check. The additional 16-bit r = 9 Rust control passed
+all three seeds. The tail plus grinding took 0.54–2.56 ms in one trace.
+End-to-end medians varied in both directions across runs. These checks do
+not establish the underlying proximity assumption or a complete security
+proof for the payment.
+
+[ARM carryless multiplication](../../dsig-v2/crates/dsig-binfield/src/clmul.rs)
+handles two adjacent butterflies through up to three layers. The
+[tiled encoder](../../dsig-v2/crates/dsig-binfield/src/pcs_tiled.rs)
+partitions the domain into independent cosets. High index bits adjust
+the constant in each affine twiddle table. Low bits use the original
+butterfly code. It applies to complete transforms with 11–14 word
+variables and at least four expansion bits. With ARM acceleration already
+on, tiling alone cut median r = 12 FFT time from 602 to 458 ms and peak
+process RSS from 1,124 to 613 MiB in a separate commitment benchmark.
+The output is still resident. Browser, x86 and GPU times were not measured.
+
 ### How far can one fold move?
 
 For 2¹⁴ packed words, let r be log₂ inverse rate and k the number of binary folds combined into a stage. Wider leaves cost more per query but halve the terminal polynomial with every extra fold. Screen r = 1…9 and k = 3…8. Assume q independent uniform draws with replacement. At depth i, the expected occupied node count is Oᵢ = 2ⁱ (1 − (1 − 2⁻ⁱ)ᵠ). Each occupied parent needs two children. Subtract the occupied children to get the missing siblings.

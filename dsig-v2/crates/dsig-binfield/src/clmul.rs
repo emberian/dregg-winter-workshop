@@ -1073,6 +1073,26 @@ unsafe fn additive_fft_chunk_vpclmul(
     }
 }
 
+/// Reduce a pair of carryless products modulo X^64 + X^4 + X^3 + X + 1.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[target_feature(enable = "neon")]
+fn reduce_pair_neon(p0: u128, p1: u128) -> core::arch::aarch64::uint64x2_t {
+    use core::arch::aarch64::*;
+    // SAFETY: little-endian 128-bit values reinterpret directly as `(lo, hi)` `uint64x2_t`.
+    let v0: uint64x2_t = unsafe { core::mem::transmute(p0) };
+    let v1: uint64x2_t = unsafe { core::mem::transmute(p1) };
+    let l = vuzp1q_u64(v0, v1);
+    let h = vuzp2q_u64(v0, v1);
+    let g = veorq_u64(
+        veorq_u64(h, vshrq_n_u64::<63>(h)),
+        veorq_u64(vshrq_n_u64::<61>(h), vshrq_n_u64::<60>(h)),
+    );
+    let lg = veorq_u64(l, g);
+    let g13 = veorq_u64(vshlq_n_u64::<1>(g), vshlq_n_u64::<3>(g));
+    veorq_u64(veorq_u64(lg, g13), vshlq_n_u64::<4>(g))
+}
+
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "aes")]
 unsafe fn additive_fft_chunk_arm(
@@ -1090,18 +1110,7 @@ unsafe fn additive_fft_chunk_arm(
     #[inline]
     #[target_feature(enable = "neon,aes")]
     unsafe fn reduce_pair_arm(p0: u128, p1: u128) -> [u64; 2] {
-        // SAFETY: little-endian 128-bit values reinterpret directly as `(lo, hi)` `uint64x2_t`.
-        let v0: uint64x2_t = unsafe { core::mem::transmute(p0) };
-        let v1: uint64x2_t = unsafe { core::mem::transmute(p1) };
-        let l = vuzp1q_u64(v0, v1);
-        let h = vuzp2q_u64(v0, v1);
-        let g = veorq_u64(
-            veorq_u64(h, vshrq_n_u64::<63>(h)),
-            veorq_u64(vshrq_n_u64::<61>(h), vshrq_n_u64::<60>(h)),
-        );
-        let lg = veorq_u64(l, g);
-        let g13 = veorq_u64(vshlq_n_u64::<1>(g), vshlq_n_u64::<3>(g));
-        let red = veorq_u64(veorq_u64(lg, g13), vshlq_n_u64::<4>(g));
+        let red = reduce_pair_neon(p0, p1);
         let mut out = [0u64; 2];
         // SAFETY: `out` is 16 writable bytes.
         unsafe { vst1q_u64(out.as_mut_ptr(), red) };
@@ -1187,6 +1196,8 @@ pub(crate) fn additive_fft_group_lanes() -> usize {
         SimdLevel::Avx512Vpclmul => 8,
         #[cfg(target_arch = "x86_64")]
         SimdLevel::VpclmulAvx2 | SimdLevel::PclmulAvx2 => 4,
+        #[cfg(target_arch = "aarch64")]
+        SimdLevel::ArmPmull => 2,
         _ => 1,
     }
 }
@@ -1213,6 +1224,10 @@ pub(crate) fn additive_fft_group(
     let lanes = additive_fft_group_lanes();
     assert!(half >= lanes && half.is_power_of_two(), "every half holds a run of lanes");
     assert!(dst_off.is_multiple_of(lanes << g) && dst.len().is_multiple_of(lanes << g), "whole runs");
+    // The SIMD loads below may span the entire input block even when this
+    // worker owns only a short output slice inside it.
+    assert!(half <= src.len() >> g && src.len().is_multiple_of(half << g), "whole input blocks");
+    assert!(dst_off <= src.len() && dst.len() <= src.len() - dst_off, "output within input");
     dsig_field::opcount::count(dsig_field::opcount::Op::BaseMul, (dst.len() / 2 * g) as u64);
     dsig_field::opcount::count(dsig_field::opcount::Op::Clmul, (dst.len() / 2 * g) as u64);
     macro_rules! dispatch {
@@ -1234,6 +1249,9 @@ pub(crate) fn additive_fft_group(
         #[cfg(target_arch = "x86_64")]
         // SAFETY: `pclmulqdq` + `avx2` verified by `simd_level`.
         SimdLevel::PclmulAvx2 => unsafe { dispatch!(additive_fft_group_pclmul_avx2) },
+        #[cfg(target_arch = "aarch64")]
+        // SAFETY: simd_level checks little-endian AES and PMULL.
+        SimdLevel::ArmPmull => unsafe { dispatch!(additive_fft_group_arm) },
         _ => dispatch!(additive_fft_group_scalar),
     }
 }
@@ -1337,6 +1355,38 @@ fn additive_fft_group_scalar<const G: usize>(
 
     // SAFETY: the body reads and writes `lanes` words where it passes a pointer.
     unsafe { additive_fft_group_body!(G, src, dst, dst_off, half, luts, 1, 0u64, load, store, xor, mul, set) }
+}
+
+/// Process adjacent butterflies together across up to three layers. Keep both
+/// products in NEON registers through reduction and the next layer's XOR.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,aes")]
+unsafe fn additive_fft_group_arm<const G: usize>(
+    src: &[crate::gf64::GF2_64],
+    dst: &mut [crate::gf64::GF2_64],
+    dst_off: usize,
+    half: usize,
+    luts: &[&[[crate::gf64::GF2_64; 256]; 4]],
+) {
+    use core::arch::aarch64::*;
+    #[inline]
+    #[target_feature(enable = "neon,aes")]
+    fn mul2(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        let p0 = vmull_p64(vgetq_lane_u64::<0>(a), vgetq_lane_u64::<0>(b));
+        let p1 = vmull_p64(vgetq_lane_u64::<1>(a), vgetq_lane_u64::<1>(b));
+        reduce_pair_neon(p0, p1)
+    }
+    let set = |w: &[u64; 2]| {
+        // SAFETY: each input contains two readable words.
+        unsafe { vld1q_u64(w.as_ptr()) }
+    };
+    // SAFETY: the group dispatch checks that every input and output run
+    // comprises whole pairs. Stage loads and scratch stores are unaligned.
+    unsafe {
+        additive_fft_group_body!(
+            G, src, dst, dst_off, half, luts, 2, vdupq_n_u64(0), vld1q_u64, vst1q_u64, veorq_u64, mul2, set
+        )
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2037,15 +2087,19 @@ mod tests {
         let mut luts = [[[GF2_64::ZERO; 256]; 4]; 3];
         for lut in &mut luts {
             for row in lut.iter_mut() {
-                for slot in row.iter_mut() {
-                    *slot = GF2_64(rng.next_u64());
+                // The grouped method factors twiddles as an affine function
+                // of the index. Each byte contributes an independent linear map.
+                let basis: [GF2_64; 8] = core::array::from_fn(|_| GF2_64(rng.next_u64()));
+                row[0] = GF2_64(rng.next_u64());
+                for i in 1usize..256 {
+                    row[i] = row[i & (i - 1)] ^ basis[i.trailing_zeros() as usize];
                 }
             }
         }
         let lanes = additive_fft_group_lanes();
         for g in 1..=3usize {
             let lut_refs: Vec<&[[GF2_64; 256]; 4]> = luts[..g].iter().collect();
-            for half_bits in 3..=6usize {
+            for half_bits in 0..=9usize {
                 let half = 1usize << half_bits;
                 if half < lanes {
                     continue;

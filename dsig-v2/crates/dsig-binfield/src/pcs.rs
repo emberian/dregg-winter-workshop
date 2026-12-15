@@ -48,6 +48,8 @@ use crate::transcript::BinTranscript;
 
 #[path = "pcs_reduced.rs"]
 mod reduced;
+#[path = "pcs_tiled.rs"]
+mod tiled;
 pub use reduced::FiberWire;
 
 pub const FINAL_VARS: usize = 6;
@@ -260,6 +262,16 @@ impl BinPcsParams {
         Self::build_params(bit_vars, log_inv_rate, fold_schedule, final_vars, target, pow_bits, None, None)
     }
 
+    /// Fixture-only expansion sweep. Keep the normal constructor's rate limit and
+    /// derive the query count from the same exact accounting as the deployed rows.
+    #[cfg(feature = "verification-trace")]
+    pub fn quarter_expansion_fixture(log_inv_rate: usize) -> Result<Self, BinPcsError> {
+        if !(10..=12).contains(&log_inv_rate) {
+            return Err(BinPcsError::Size);
+        }
+        Self::build_params(20, log_inv_rate, vec![6], 8, BinTarget::Qrom128, 18, None, None)
+    }
+
     /// Parameters with an explicit schedule, query count and proximity witness
     /// (`agreement, mca_m, mca_d`), taken as given (a table row's, [`crate::pcs_plan`]): the
     /// witness is checked, nothing is searched, and the levels are computed for reporting.
@@ -463,6 +475,13 @@ impl BinPcsParams {
     /// row for its size and target ([`crate::pcs_plan`]) takes the row's witness and query count;
     /// any other shape is sized by the accounting's search.
     pub fn canonical(&self) -> Result<Self, BinPcsError> {
+        // UniformPlan checks exact equality with the recomputed descriptor.
+        // Only recognize the three named test rows, never arbitrary rates.
+        #[cfg(feature = "verification-trace")]
+        if (10..=12).contains(&self.log_inv_rate) {
+            let row = Self::quarter_expansion_fixture(self.log_inv_rate)?;
+            return if self == &row { Ok(row) } else { Err(BinPcsError::Shape) };
+        }
         if let Some(row) = crate::pcs_plan::plan(self.bit_vars, self.target)
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
@@ -807,6 +826,11 @@ fn additive_fft_luts(coeffs_rev: &[GF2_64], d: usize, luts: &[[[GF2_64; 256]; 4]
     assert_eq!(coeffs_rev.len(), 1 << m);
     assert!(d >= m && luts.len() >= m);
     let n = 1usize << d;
+    if stop == 0 && (11..=14).contains(&m) && d >= m + 4 && d <= 32 {
+        let out = tiled::transform(coeffs_rev, d, luts);
+        dsig_field::traffic::stream(core::mem::size_of_val(coeffs_rev), core::mem::size_of_val(&out[..]));
+        return out;
+    }
     let spread = |off: usize, out: &mut [GF2_64]| {
         for (k, slot) in out.iter_mut().enumerate() {
             *slot = coeffs_rev[(off + k) >> (d - m)];
