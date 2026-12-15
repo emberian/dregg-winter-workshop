@@ -1,5 +1,7 @@
 # A payment fork under Lair policy
 
+[Direct endpoint recursion](endpoint-recursion.md) is now available under a separate transparent registration. This page records the hiding comparison and native controls.
+
 15 December 2026 · [Proof log](proof-log.md) · [Lean results](journal-checkpoint.md)
 
 The [SemVM journal](semvm-journal.md) accepts an ordered list of successful

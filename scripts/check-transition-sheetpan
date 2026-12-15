@@ -21,6 +21,7 @@ MODULES = [
     (NOTES, "CounterSheetpan"),
     (NOTES, "TransitionSheetpan"),
     (NOTES, "TransitionPacking"),
+    (NOTES, "EndpointInduction"),
 ]
 
 

@@ -1,4 +1,5 @@
 import RecursiveContinuity
+import Dsig.Compiler.SlabKeccak
 import PanZk.Zkvm.ScopedSheetpan
 import PanZk.Zkvm.WordCompile
 
@@ -60,6 +61,21 @@ instance (d : Scale) : NeZero (laneCount d) := ⟨Nat.ne_of_gt (capacity d).1⟩
 abbrev Lane (d : Scale) := Fin (width d) → Word
 abbrev Batch (d : Scale) := Fin (laneCount d) → Lane d
 
+/-- The 8-word / 4-word application sponge. The domain, final rate
+bit, and zero capacity are public constants of the registration. -/
+def hashPair (a b : State) : State := fun i =>
+  Dsig.Compiler.SlabKeccak.keccakP12 (fun j =>
+    if h : j < 4 then a ⟨j,h⟩
+    else if t : j < 8 then b ⟨j-4,by omega⟩
+    else if j = 8 then 0x1f#64
+    else if j = 16 then 0x8000000000000000#64
+    else 0#64) i.val
+
+structure HashPort (n : Nat) where
+  left : Fin 4 → Fin n
+  right : Fin 4 → Fin n
+  result : Fin 4 → Fin n
+
 /-- Port maps may alias. Registration fixes the port maps and the physical
 scale. The proofs cover any permitted scale, including the smallest fit. -/
 structure Program where
@@ -75,6 +91,7 @@ structure Program where
   k : Nat
   pos : 0 < k
   bound : k ≤ laneCount scale
+  hashes : List (HashPort circuit.numWords) := []
 
 variable (p : Program)
 
@@ -92,9 +109,23 @@ theorem maximal_batch (smallest : ∀ d, Fits p.circuit d → p.scale ≤ d) :
 def read (ports : Fin 4 → Fin p.circuit.numWords) (w : Nat → Word) : State :=
   fun i => w (ports i).val
 
+def HashesHold (w : Nat → Word) : Prop :=
+  ∀ port ∈ p.hashes, read p port.result w =
+    hashPair (read p port.left w) (read p port.right w)
+
+def LaneSat (w : Nat → Word) : Prop := p.circuit.Sat w ∧ HashesHold p w
+
+theorem hash_congr {u v : Nat → Word} (h : ∀ i < p.circuit.numWords, u i = v i)
+    (ok : HashesHold p u) : HashesHold p v := by
+  have rwPort (m : Fin 4 → Fin p.circuit.numWords) : read p m u = read p m v :=
+    funext fun i => h _ (m i).isLt
+  intro port mem
+  rw [← rwPort, ← rwPort, ← rwPort]
+  exact ok port mem
+
 /-- One application of the registered source relation. -/
 def Step (a b : State) : Prop :=
-  ∃ w, p.circuit.Sat w ∧ read p p.inputs w = a ∧ read p p.outputs w = b
+  ∃ w, LaneSat p w ∧ read p p.inputs w = a ∧ read p p.outputs w = b
 
 def laneWords {d : Scale} (l : Lane d) (i : Nat) : Word :=
   if h : i < width d then l ⟨i, h⟩ else 0#64
@@ -139,7 +170,8 @@ structure Linked (a b : State) (batch : Batch p.scale) : Prop where
   last : after p (batch ⟨p.k-1, by have hk := p.bound; have hp := p.pos; omega⟩) = b
 
 def RowsHold (batch : Batch p.scale) : Prop :=
-  ∀ i, ∀ r ∈ paddedRows p, r.Sat (laneWords (batch i))
+  (∀ i, ∀ r ∈ paddedRows p, r.Sat (laneWords (batch i))) ∧
+  (∀ i : Fin (laneCount p.scale), i.val < p.k → HashesHold p (laneWords (batch i)))
 
 /-- The prover fills spare physical lanes by repeating lane zero.
 This construction works for every legal nonempty live prefix. -/
@@ -147,14 +179,17 @@ def fill (live : Fin p.k → Lane p.scale) : Batch p.scale :=
   fun i => if hi : i.val < p.k then live ⟨i.val, hi⟩ else live ⟨0, p.pos⟩
 
 theorem fill_valid (live : Fin p.k → Lane p.scale)
-    (valid : ∀ i, p.circuit.Sat (laneWords (live i))) :
+    (valid : ∀ i, LaneSat p (laneWords (live i))) :
     RowsHold p (fill p live) ∧
       ∀ i : Fin p.k, fill p live ⟨i.val, Nat.lt_of_lt_of_le i.isLt p.bound⟩ = live i := by
   constructor
-  · intro i
-    apply (padded_exact p _ _ (fun _ _ => rfl)).mpr
-    unfold fill
-    split <;> exact valid _
+  · constructor
+    · intro i
+      apply (padded_exact p _ _ (fun _ _ => rfl)).mpr
+      unfold fill
+      split <;> exact (valid _).1
+    · intro i hi
+      simpa [fill,hi] using (valid ⟨i.val,hi⟩).2
   · intro i
     simp [fill, i.isLt]
 
@@ -168,9 +203,9 @@ theorem block_iff (a b : State) : blockOk p a b = true ↔ Block p a b := by
   unfold blockOk
   exact ⟨of_decide_eq_true, decide_eq_true⟩
 
-theorem lane_step {batch : Batch p.scale} (sat : RowsHold p batch) (i : Fin (laneCount p.scale)) :
+theorem lane_step {batch : Batch p.scale} (sat : RowsHold p batch) (i : Fin (laneCount p.scale)) (live : i.val < p.k) :
     Step p (before p (batch i)) (after p (batch i)) :=
-  ⟨laneWords (batch i), (padded_exact p _ _ (fun _ _ => rfl)).mp (sat i), rfl, rfl⟩
+  ⟨laneWords (batch i), ⟨(padded_exact p _ _ (fun _ _ => rfl)).mp (sat.1 i), sat.2 i live⟩, rfl, rfl⟩
 
 theorem block_run {a b : State} (block : Block p a b) : Run (Step p) p.k a b := by
   obtain ⟨batch, sat, links⟩ := block
@@ -183,12 +218,12 @@ theorem block_run {a b : State} (block : Block p a b) : Run (Step p) p.k a b := 
     | zero =>
       intro hi
       rw [← links.first]
-      exact .first (lane_step p sat 0)
+      exact .first (lane_step p sat 0 pos)
     | succ i ih =>
       intro hi
       have earlier := ih (by omega)
       rw [links.next i hi] at earlier
-      exact .more earlier (lane_step p sat ⟨i+1, by omega⟩)
+      exact .more earlier (lane_step p sat ⟨i+1, by omega⟩ hi)
   have full := prefixRun (p.k-1) (by omega)
   rw [links.last, Nat.sub_add_cancel pos] at full
   exact full
@@ -318,7 +353,7 @@ query. Both obligations refer to the same committed word table. -/
 structure Lowering (pcs : ScopedSheetpan.Pcs State D) (log : ScopedSheetpan.Log State D)
     (coin : SheetpanCoin) (vk : D) (g : State) (base : Nat) : Prop where
   /-- Padded WordAnd opening soundness on all physical lanes for the
-  chosen circuit, including the scaled layout and all source shifts. -/
+  chosen circuit, plus the linked Keccak inputs and outputs on live lanes. -/
   rows : ∀ cur h root, ScopedSheetpan.Accepts pcs coin vk g cur h root →
     ScopedSheetpan.Holds (pcs vk g cur h root) →
     RowsHold p (lanes p (tableAt base (pcs vk g cur h root)))

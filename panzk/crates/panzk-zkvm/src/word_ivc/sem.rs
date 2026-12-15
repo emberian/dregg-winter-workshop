@@ -1,0 +1,401 @@
+//! Compile an endpoint book to a transparent recursive relation. Each
+//! registered call consumes a fixed linear sequence of Arena cells, runs
+//! word gates and one-block hashes, and allocates an endpoint-pair hash.
+//! There are no SemVM proofs to import. The verifier checks the actual
+//! application equations and the predecessor in the same recursive key.
+use crate::sem_vm::{HashSpongeKind, SemEffect, SemOutcome, SemVmProgram, StateRootMode};
+use dsig_sheetpan::{
+    StepError,
+    transition::{HashPort, State, Transition, TransitionPorts},
+};
+use dsig_slab::word_ops::{ShiftOp, WordLin as L, WordSystemComposer};
+const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
+
+fn join(a: State, b: State) -> State {
+    HASH.hash64([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+/// Registered entry and public arguments. The entry cost fixes the fuel.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Invocation {
+    pub entry: usize,
+    pub args: [u64; 2],
+}
+
+/// State and digest of the preceding frontier plus this invocation.
+/// Every prior state is bound, including when two branches converge.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Frontier {
+    pub root: State,
+    pub history: State,
+}
+
+impl Frontier {
+    pub fn commitment(self) -> State {
+        join(self.root, self.history)
+    }
+}
+
+struct Arm {
+    base: usize,
+    cells: usize,
+    disabled: Vec<u64>,
+    hashes: Vec<(HashPort, [usize; 4])>,
+}
+
+/// A single static registration covers any mixture of the selected entries.
+/// The public scope includes the compiled key, genesis frontier, exact
+/// logical count and final frontier. Receipts are transparent.
+pub struct EndpointIvc<'a> {
+    program: &'a SemVmProgram,
+    relation: Transition,
+    arms: Vec<(usize, Arm)>,
+    io: usize,
+    bound: usize,
+}
+
+impl<'a> EndpointIvc<'a> {
+    /// All effects are checked. Unsupported shapes fail registration,
+    /// including implicit channels, dynamic calls and other hash variants.
+    pub fn register(
+        program: &'a SemVmProgram,
+        entries: &[usize],
+        lanes: usize,
+    ) -> Result<Self, StepError> {
+        let bad = StepError::BadStatement("expected a static TurboSHAKE12 endpoint book");
+        if program.hash_kind() != HASH
+            || program.root_mode() != StateRootMode::ArenaHashPtr
+            || !program.channels().is_empty()
+            || entries.is_empty()
+            || entries.windows(2).any(|p| p[0] >= p[1])
+        {
+            return Err(bad);
+        }
+        let mut composer = WordSystemComposer::empty();
+        let mut arms = Vec::new();
+        let mut ports = Vec::new();
+        for &k in entries {
+            let r = program.regions().get(k).ok_or(StepError::Codec)?;
+            if r.region_id != k as u64
+                || !r.carry_words().is_empty()
+                || r.field.is_some()
+                || r.cost == 0
+                || composer.word_count().saturating_add(r.system.word_count) > 4096
+            {
+                return Err(bad);
+            }
+            let base = composer.word_count();
+            let map = composer.alloc_vec(r.system.word_count);
+            composer
+                .embed(&r.system, &map)
+                .map_err(|_| StepError::Codec)?;
+            let empty = r
+                .disabled_lane_inputs(0, 0, 0)
+                .map_err(|_| StepError::Codec)?;
+            let mut arm = Arm {
+                base,
+                cells: 0,
+                disabled: r.jit.eval_1_vec(&empty),
+                hashes: Vec::new(),
+            };
+            let Some((SemEffect::Alloc { cells, .. }, ops)) = r.effects.split_last() else {
+                return Err(bad);
+            };
+            if cells.len() != 2 {
+                return Err(bad);
+            }
+            for op in ops {
+                match op {
+                    SemEffect::Read(_) => arm.cells += 1,
+                    SemEffect::Hash(h) => {
+                        let port = HashPort {
+                            input: h.in_words.map(|i| base + i),
+                            output: composer.alloc_words(),
+                        };
+                        arm.hashes.push((port, h.out_words.map(|i| base + i)));
+                        ports.push(port);
+                    }
+                    _ => return Err(bad),
+                }
+            }
+            if arm.cells % 2 != 0 || !matches!(ops.last(), Some(SemEffect::Hash(_))) {
+                return Err(bad);
+            }
+            arms.push((k, arm));
+        }
+        // Common lane wires: pre, post, operation, history, next history,
+        // incoming frontier commitment and outgoing frontier commitment.
+        let io = composer.word_count();
+        let pre = composer.alloc_words();
+        let post = composer.alloc_words();
+        let call = composer.alloc_words();
+        let history = composer.alloc_words();
+        let next = composer.alloc_words();
+        let input = composer.alloc_words();
+        let output = composer.alloc_words();
+        let pair = |a: [usize; 4], b: [usize; 4]| [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]];
+        ports.extend([
+            HashPort {
+                input: pair(input, call),
+                output: next,
+            },
+            HashPort {
+                input: pair(pre, history),
+                output: input,
+            },
+            HashPort {
+                input: pair(post, next),
+                output,
+            },
+        ]);
+        let mut sys = composer.finish().map_err(|_| StepError::Codec)?;
+        let z = L::zero();
+        let mut selectors = Vec::new();
+        let mut sum = L::from_const(u64::MAX);
+        for (k, arm) in &arms {
+            let r = &program.regions()[*k];
+            let w = |i| L::word(arm.base + i);
+            let en = w(r.en_word);
+            // A rotation-invariant selector is either all zero or all one.
+            // Pairwise exclusion and parity then enforce exactly one entry.
+            sys.push_lin(
+                &z,
+                &z,
+                &en.xor_with(&L::shifted(arm.base + r.en_word, ShiftOp::Rotr64(1))),
+            );
+            for prev in &selectors {
+                sys.push_lin(prev, &en, &z);
+            }
+            selectors.push(en.clone());
+            sum = sum.xor_with(&en);
+            for (hash, outs) in &arm.hashes {
+                for (raw, dst) in hash.output.into_iter().zip(*outs) {
+                    sys.push_lin(&en, &L::word(raw), &L::word(dst));
+                }
+            }
+            let mut require = |x: L, y: L| sys.push_lin(&en, &x.xor_with(&y), &z);
+            let constw = L::from_const;
+            require(w(r.region_id_word), constw(*k as u64));
+            require(w(r.status_word), z.clone());
+            require(w(r.fuel_in_word), constw(r.cost));
+            require(w(r.fuel_out_word), z.clone());
+            require(w(r.ret0_word), constw(arm.cells as u64));
+            for (src, dst) in r.record[1..5].iter().zip(call) {
+                require(w(*src), L::word(dst));
+            }
+            let mut cell = 0;
+            let (last, out) = arm.hashes.last().unwrap();
+            for (src, dst) in last.input.into_iter().zip(pair(pre, post)) {
+                require(L::word(src), L::word(dst));
+            }
+            for op in &r.effects {
+                let enable = match op {
+                    SemEffect::Read(p) => {
+                        require(w(p.addr_word), constw(cell));
+                        cell += 1;
+                        p.en_word
+                    }
+                    SemEffect::Hash(p) => p.en_word,
+                    SemEffect::Alloc {
+                        en_word,
+                        ptr_word,
+                        cells,
+                    } => {
+                        require(w(*ptr_word), constw(cell));
+                        for (i, [addr, fst, snd]) in cells.iter().enumerate() {
+                            require(w(*addr), constw(cell + i as u64));
+                            require(w(*fst), L::word(out[2 * i]));
+                            require(w(*snd), L::word(out[2 * i + 1]));
+                        }
+                        *en_word
+                    }
+                    _ => return Err(bad),
+                };
+                require(w(enable), constw(u64::MAX));
+            }
+        }
+        sys.push_lin(&z, &z, &sum);
+        let relation = Transition::with_hashes(
+            sys,
+            TransitionPorts {
+                input,
+                output,
+                lanes,
+            },
+            &ports,
+        )?;
+        let bound = relation.receipt_bound();
+        Ok(Self {
+            program,
+            relation,
+            arms,
+            io,
+            bound,
+        })
+    }
+
+    pub fn relation(&self) -> &Transition {
+        &self.relation
+    }
+    pub fn receipt_bound(&self) -> usize {
+        self.bound
+    }
+
+    fn op(&self, request: Invocation) -> Result<State, StepError> {
+        let k = request.entry;
+        if !self.arms.iter().any(|(i, _)| *i == k) {
+            return Err(StepError::BadStatement("entry outside registered set"));
+        }
+        Ok([
+            k as u64,
+            request.args[0],
+            request.args[1],
+            self.program.regions()[k].cost,
+        ])
+    }
+
+    pub(crate) fn program(&self) -> &'a SemVmProgram {
+        self.program
+    }
+
+    /// Reconstruct only the newly requested edges, with no witnesses.
+    pub fn extend(
+        &self,
+        mut cursor: Frontier,
+        steps: &[(Invocation, State)],
+    ) -> Result<Frontier, StepError> {
+        for &(request, root) in steps {
+            cursor = Frontier {
+                root,
+                history: join(cursor.commitment(), self.op(request)?),
+            };
+        }
+        Ok(cursor)
+    }
+
+    /// Complete receipt, including both canopies, a little-endian byte
+    /// count and canonical zero padding up to the registration's ceiling.
+    pub fn frame_bytes(&self) -> usize {
+        self.bound + 8
+    }
+
+    pub fn unframe<'b>(&self, bytes: &'b [u8]) -> Result<&'b [u8], StepError> {
+        if bytes.len() != self.frame_bytes() {
+            return Err(StepError::Codec);
+        }
+        let size = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+        if size == 0
+            || size > self.bound as u64
+            || bytes[8 + size as usize..].iter().any(|&b| b != 0)
+        {
+            return Err(StepError::Codec);
+        }
+        Ok(&bytes[8..8 + size as usize])
+    }
+
+    fn lane(
+        &self,
+        prior: Frontier,
+        request: Invocation,
+        arena: &[u64],
+    ) -> Result<(Frontier, Vec<u64>), StepError> {
+        let op = self.op(request)?;
+        let mut row = vec![0; self.relation.lane_words()];
+        let mut root = None;
+        for (k, arm) in &self.arms {
+            let r = &self.program.regions()[*k];
+            let dst = &mut row[arm.base..arm.base + r.system.word_count];
+            if *k == request.entry {
+                if arena.len() != 2 * arm.cells {
+                    return Err(StepError::BadStatement("wrong arena shape"));
+                }
+                let exec = self
+                    .program
+                    .execute(op[0], op[1], op[2], op[3], prior.root, arena.to_vec())
+                    .map_err(|_| StepError::BadStatement("execution failed"))?;
+                if exec.statement.outcome != SemOutcome::Ok {
+                    return Err(StepError::BadStatement("unsuccessful invocation"));
+                }
+                r.jit.eval_1(&exec.region_lane_inputs[*k][0], dst);
+                let last = arm.hashes.last().unwrap().0;
+                root = Some(core::array::from_fn(|i| row[last.input[i + 4]]));
+            } else {
+                dst.copy_from_slice(&arm.disabled);
+            }
+            for (port, _) in &arm.hashes {
+                let digest = HASH.hash64(port.input.map(|i| row[i]));
+                for (i, x) in port.output.into_iter().zip(digest) {
+                    row[i] = x;
+                }
+            }
+        }
+        let after = Frontier {
+            root: root.ok_or(StepError::Codec)?,
+            history: join(prior.commitment(), op),
+        };
+        for (i, part) in [
+            prior.root,
+            after.root,
+            op,
+            prior.history,
+            after.history,
+            prior.commitment(),
+            after.commitment(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            row[self.io + i * 4..self.io + i * 4 + 4].copy_from_slice(part);
+        }
+        Ok((after, row))
+    }
+
+    /// The old proof is untrusted witness data. No call verifies it on
+    /// the host before the parent checks it. Only verify() admits a tip.
+    pub fn append(
+        &self,
+        genesis: Frontier,
+        prior: Option<(u64, Frontier, &[u8])>,
+        block: &[(Invocation, Vec<u64>)],
+        seed: [u8; 32],
+    ) -> Result<(Frontier, Vec<u8>), StepError> {
+        if block.len() != self.relation.ports().lanes {
+            return Err(StepError::BadStatement("wrong block or receipt size"));
+        }
+        let mut cursor = prior.map_or(genesis, |(_, f, _)| f);
+        let mut rows = Vec::with_capacity(block.len());
+        for (request, arena) in block {
+            let (next, lane) = self.lane(cursor, *request, arena)?;
+            rows.push(lane);
+            cursor = next;
+        }
+        let predecessor = prior
+            .map(|(n, f, b)| self.unframe(b).map(|raw| (raw, n, f.commitment())))
+            .transpose()?;
+        let proof = self
+            .relation
+            .append_receipt(genesis.commitment(), predecessor, &rows, seed)?;
+        if proof.len() > self.bound {
+            return Err(StepError::Codec);
+        }
+        let mut frame = Vec::with_capacity(self.frame_bytes());
+        frame.extend((proof.len() as u64).to_le_bytes());
+        frame.extend_from_slice(&proof);
+        frame.resize(self.frame_bytes(), 0);
+        Ok((cursor, frame))
+    }
+
+    /// Pin both endpoints and the count from outside the proof.
+    pub fn verify(
+        &self,
+        genesis: Frontier,
+        steps: u64,
+        expected: Frontier,
+        proof: &[u8],
+    ) -> Result<(), StepError> {
+        let proof = self.unframe(proof)?;
+        self.relation
+            .verify(proof, genesis.commitment(), steps, expected.commitment())
+            .map(|_| ())
+    }
+}

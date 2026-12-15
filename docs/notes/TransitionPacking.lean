@@ -22,19 +22,20 @@ set_option autoImplicit false
 variable (p : Program) {a b : State}
 
 private theorem step_lane (edge : Step p a b) :
-    ∃ l : Lane p.scale, p.circuit.Sat (laneWords l) ∧ before p l = a ∧ after p l = b := by
+    ∃ l : Lane p.scale, LaneSat p (laneWords l) ∧ before p l = a ∧ after p l = b := by
   obtain ⟨w, sat, rfl, rfl⟩ := edge
   let l : Lane p.scale := fun i => w i.val
   have agree : ∀ i < p.circuit.numWords, laneWords l i = w i := by
     intro i hi
     simp [laneWords, Nat.lt_of_lt_of_le hi p.size, l]
-  exact ⟨l, (padded_exact p l _ (fun _ _ => rfl)).mp ((padded_exact p l w agree).mpr sat),
+  exact ⟨l, ⟨(padded_exact p l _ (fun _ _ => rfl)).mp ((padded_exact p l w agree).mpr sat.1),
+    hash_congr p (fun i h => (agree i h).symm) sat.2⟩,
     funext fun i => agree _ (p.inputs i).isLt, funext fun i => agree _ (p.outputs i).isLt⟩
 
 /-- Index the witnesses of the given path in execution order. -/
 private theorem run_lanes {n : Nat} (run : Run (Step p) n a b) :
     ∃ f : Nat → Lane p.scale, 0 < n ∧
-      (∀ i, i < n → p.circuit.Sat (laneWords (f i))) ∧
+      (∀ i, i < n → LaneSat p (laneWords (f i))) ∧
       before p (f 0) = a ∧
       (∀ i, i+1 < n → after p (f i) = before p (f (i+1))) ∧
       after p (f (n-1)) = b := by

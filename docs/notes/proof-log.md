@@ -8,11 +8,14 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Forelog
 
-The [payment fork](endpoint-journal.md) now exercises the difference
-between an authenticated statement and an authorized effect. The market
-lane uses the [shared predecessor decision](successor-publication.md)
-to select a worker handoff. The next milestone is to retire a native
-check in a consumer while preserving this distinction.
+The [direct recursive path](endpoint-recursion.md) now admits the
+latest proof for a registered endpoint book. A Lair consumed eight
+successive four-call blocks without native proofs of the leaves or a
+predecessor verdict. It uses transparent Sheetpan with TurboSHAKE12.
+The [hiding comparison](endpoint-journal.md) still requires native
+leaf verification. Its policy cannot substitute for an inductive proof.
+The market lane uses [shared decisions](successor-publication.md) to
+order worker handoffs across controller restarts.
 
 1. Connect the payment proof's remaining extraction premises to the
    emitted entry, heap reads, status and ordered account hashes. Check
@@ -59,6 +62,14 @@ history-independent verification criterion in the
 We have no basis for claiming superiority over Mina.
 
 ## Aftlog
+
+* **What closed recursively.** The registered [SemVM endpoint compiler](endpoint-recursion.md)
+  embeds both payment entries, the Arena layout, state links and all
+  hash ports in one recursively checked relation. Across 32 invocations
+  the last proof occupied 525,240 bytes including canopies, with a
+  616,960-byte fixed frame. A fresh verifier took 20 ms after setup.
+  [Lean](EndpointInduction.lean) derives the ordered suffix from the
+  registered hash ports under explicit lowering and local assumptions.
 
 * **What consumed the proof.** The [Lair payment run](endpoint-journal.md)
   signed two Anchorcalls for 100 → 82 → 58. The one-call alternative

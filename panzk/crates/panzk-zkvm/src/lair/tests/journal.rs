@@ -24,7 +24,7 @@ fn exercise(recursive: bool) {
     ))
     .unwrap();
     let policy = if recursive {
-        JournalPolicy::Recursive(DagPcdSecurityBudget::ZERO_LOSS_128_1M)
+        JournalPolicy::BudgetedLeaf(DagPcdSecurityBudget::ZERO_LOSS_128_1M)
     } else {
         JournalPolicy::default()
     };
@@ -235,4 +235,284 @@ fn exercise(recursive: bool) {
         live.checkpoint().len(),
         live.pin().len()
     );
+}
+
+mod induction {
+    use super::*;
+    use crate::word_ivc::sem::{EndpointIvc, Frontier, Invocation};
+    use dsig_sheetpan::StepError;
+    use std::path::Path;
+    type Root = [u64; 4];
+    const LANES: usize = 4;
+    const HASH: HashSpongeKind = HashSpongeKind::TurboShake12;
+    fn program() -> SemVmProgram {
+        SemVmProgram::from_lean_book_bytes(include_bytes!(
+            "../../../tests/sem_payment/payment.sembook"
+        ))
+        .unwrap()
+        .with_hash_kind(HASH)
+    }
+    fn root([a, b, c]: [u64; 3]) -> Root {
+        HASH.hash64([0x4452475041590001, a, b, c, 17, 19, 23, 29])
+    }
+    fn fresh<'a>(key: &'a EndpointIvc<'a>) -> EndpointJournal<'a> {
+        EndpointJournal::inductive(key, [7; 32], root([1_000_000, 0, 0])).unwrap()
+    }
+    // Independent public arithmetic for the expected checkpoint. Only the
+    // producer gets the arena. Both alternatives occur in every block.
+    fn block(
+        first: usize,
+        mut state: [u64; 3],
+    ) -> (
+        Vec<(Invocation, Vec<u64>)>,
+        Vec<(Invocation, Root)>,
+        [u64; 3],
+    ) {
+        let mut witness = vec![];
+        let mut requested = vec![];
+        for i in first..first + LANES {
+            let x = 17 + (i as u64 * 3) % 11;
+            let y = if i % 3 == 1 { 23 } else { 0 };
+            let op = Invocation {
+                entry: usize::from(y > 0),
+                args: [x, y],
+            };
+            let [a, b, c] = state;
+            witness.push((op, vec![a, b, c, 0, 17, 19, 23, 29]));
+            let fees = 1 + u64::from(y > 0);
+            state = [a - x - y - fees, b + x + y, c + fees];
+            requested.push((op, root(state)));
+        }
+        (witness, requested, state)
+    }
+    #[test]
+    fn registration() {
+        let p = program();
+        let key = EndpointIvc::register(&p, &[0, 1], LANES).unwrap();
+        let other = EndpointIvc::register(&p, &[0], LANES).unwrap();
+        assert_ne!(key.relation().key_digest(), other.relation().key_digest());
+        assert!(EndpointIvc::register(&p, &[0, 0], LANES).is_err());
+        assert!(EndpointIvc::register(&p, &[0, 1], 8).is_err());
+        assert!(
+            EndpointIvc::register(
+                &p.clone().with_hash_kind(HashSpongeKind::Keccak256),
+                &[0],
+                1
+            )
+            .is_err()
+        );
+        let j = fresh(&key);
+        let (g, _) = j.frontiers().unwrap();
+        let (mut witness, request, _) = block(0, [1_000_000, 0, 0]);
+        let mut wrong = request.clone();
+        wrong[0].1[0] ^= 1;
+        assert_ne!(
+            key.extend(g, &request).unwrap(),
+            key.extend(g, &wrong).unwrap()
+        );
+        witness[1].1.pop();
+        assert!(key.append(g, None, &witness, [0; 32]).is_err());
+        assert!(key.unframe(&vec![0; key.frame_bytes()]).is_err());
+        assert!(j.verify_extension(&request, &[]).is_err());
+    }
+
+    fn read_frontier(data: &[u8]) -> Frontier {
+        assert_eq!(data.len(), 64);
+        let word = |i: usize| u64::from_le_bytes(data[8 * i..8 * i + 8].try_into().unwrap());
+        Frontier {
+            root: core::array::from_fn(word),
+            history: core::array::from_fn(|i| word(4 + i)),
+        }
+    }
+
+    // Fresh processes have no verifier or prover cache. The only previous
+    // material supplied to an issuer is the frame and its public inputs.
+    #[test]
+    #[ignore = "worker for independent_processes"]
+    fn worker() {
+        let args = std::env::var("DWW_IVC_JOB").unwrap();
+        let args: Vec<u64> = args.split(',').map(|s| s.parse().unwrap()).collect();
+        let n = args[1] as usize;
+        let p = program();
+        let key = EndpointIvc::register(&p, &[0, 1], LANES).unwrap();
+        let (genesis, _) = fresh(&key).frontiers().unwrap();
+        let frontier = read_frontier(&std::fs::read("frontier").unwrap());
+        if args[0] == 1 {
+            assert!(!Path::new("prior").exists());
+            let frame = std::fs::read("tip").unwrap();
+            let t = std::time::Instant::now();
+            key.verify(genesis, n as u64, frontier, &frame).unwrap();
+            eprintln!(
+                "cold steps={n} verify={:?} SSP1={} frame={}",
+                t.elapsed(),
+                key.unframe(&frame).unwrap().len(),
+                frame.len()
+            );
+            let mut wrong = frontier;
+            wrong.history[1] ^= 1;
+            assert!(key.verify(genesis, n as u64, wrong, &frame).is_err());
+            assert!(
+                key.verify(genesis, (n + LANES) as u64, frontier, &frame)
+                    .is_err()
+            );
+            let mut changed = frame;
+            *changed.last_mut().unwrap() = 1;
+            assert!(key.verify(genesis, n as u64, frontier, &changed).is_err());
+            return;
+        }
+        let (witness, _, next_state) = block(n, [args[2], args[3], args[4]]);
+        let prior = (n > 0).then(|| std::fs::read("tip").unwrap());
+        if n == LANES {
+            // Require complete candidate bytes, then a verifier-side algebra
+            // failure at the exact claimed endpoint. No credit for a parse
+            // error, a host precheck, or a mismatching public statement.
+            let (continuation, _, _) = block(n + LANES, next_state);
+            let reject =
+                |label: &str, start: Frontier, prev: &[u8], rows: &[(Invocation, Vec<u64>)]| {
+                    let (end, bytes) = key
+                        .append(genesis, Some((n as u64, start, prev)), rows, [0; 32])
+                        .unwrap();
+                    // Give the next prover the bad proof BEFORE asking any
+                    // verifier about it. The new block itself is continuous.
+                    let (last, descendant) = key
+                        .append(
+                            genesis,
+                            Some(((n + LANES) as u64, end, &bytes)),
+                            &continuation,
+                            [1; 32],
+                        )
+                        .unwrap();
+                    let err = key
+                        .verify(genesis, (n + LANES) as u64, end, &bytes)
+                        .unwrap_err();
+                    assert!(matches!(err, StepError::Verifier(_)), "{err:?}");
+                    eprintln!("rejected {label}: bytes={} {err:?}", bytes.len());
+                    let err = key
+                        .verify(genesis, (n + 2 * LANES) as u64, last, &descendant)
+                        .unwrap_err();
+                    assert!(matches!(err, StepError::Verifier(_)), "{err:?}");
+                    eprintln!(
+                        "rejected descendant of {label}: bytes={} {err:?}",
+                        descendant.len()
+                    );
+                };
+            let valid = prior.as_ref().unwrap();
+            let mut wrong = frontier;
+            wrong.history[0] ^= 1;
+            reject("broken predecessor link", wrong, valid, &witness);
+            let mut changed = valid.clone();
+            let mut parent =
+                dsig_sheetpan::SheetpanStepProof::from_bytes(key.unframe(valid).unwrap()).unwrap();
+            parent.canopies[0][0][0] ^= 1;
+            let raw = parent.to_bytes();
+            changed[8..8 + raw.len()].copy_from_slice(&raw);
+            reject("changed predecessor canopy", frontier, &changed, &witness);
+            let mut fork = witness.clone();
+            fork[1].1[0] += 1;
+            reject("discontinuous account", frontier, valid, &fork);
+        }
+        let t = std::time::Instant::now();
+        let (_, bytes) = key
+            .append(
+                genesis,
+                prior.as_deref().map(|proof| (n as u64, frontier, proof)),
+                &witness,
+                [n as u8; 32],
+            )
+            .unwrap();
+        assert_eq!(bytes.len(), key.frame_bytes());
+        eprintln!(
+            "issued steps={} time={:?} SSP1={} frame={}",
+            n + LANES,
+            t.elapsed(),
+            key.unframe(&bytes).unwrap().len(),
+            bytes.len()
+        );
+        std::fs::write("next", &bytes).unwrap();
+    }
+
+    #[test]
+    #[ignore = "full recursive proving, about 12 GiB peak"]
+    fn independent_processes() {
+        let count: usize = std::env::var("DWW_IVC_BLOCKS").map_or(5, |v| v.parse().unwrap());
+        assert!((2..=4096).contains(&count));
+        let dir = std::env::temp_dir().join(format!(
+            "ivc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let p = program();
+        let key = EndpointIvc::register(&p, &[0, 1], LANES).unwrap();
+        let mut journal = fresh(&key);
+        let (mut home, signer) = make_test_lair(42, 16);
+        let mut portal =
+            AnchorPortalHost::new(home.journal_kernel(&journal), 16, 16, true).unwrap();
+        let mut state = [1_000_000, 0, 0];
+        let run = |job: String, f: Frontier| {
+            let words: Vec<_> = f
+                .root
+                .into_iter()
+                .chain(f.history)
+                .flat_map(u64::to_le_bytes)
+                .collect();
+            std::fs::write(dir.join("frontier"), words).unwrap();
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&dir)
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "lair::tests::journal::induction::worker",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("DWW_IVC_JOB", job)
+                .output()
+                .unwrap();
+            eprint!("{}", String::from_utf8_lossy(&result.stderr));
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed")
+            );
+        };
+        for i in 0..count {
+            let n = i * LANES;
+            let (a, b, c) = (state[0], state[1], state[2]);
+            run(format!("0,{n},{a},{b},{c}"), journal.frontiers().unwrap().1);
+            std::fs::rename(dir.join("next"), dir.join("tip")).unwrap();
+            let bytes = std::fs::read(dir.join("tip")).unwrap();
+            let (_, mut requests, end) = block(n, state);
+            let update = journal.verify_extension(&requests, &bytes).unwrap();
+            requests[0].1[0] ^= 1;
+            assert!(journal.verify_extension(&requests, &bytes).is_err());
+            requests[0].1[0] ^= 1;
+            requests.swap(0, 1);
+            assert!(journal.verify_extension(&requests, &bytes).is_err());
+            let (receipt, entry) = home
+                .anchor_journal(&mut portal, &mut journal, &update, &signer)
+                .unwrap();
+            assert_eq!(receipt.eternal_burned, 1);
+            assert!(entry.verify(&signer.public_key()));
+            assert!(
+                home.anchor_journal(&mut portal, &mut journal, &update, &signer)
+                    .is_err()
+            );
+            assert_eq!(home.latch.next_seq(), (i + 1) as u64);
+            state = end;
+            journal = fresh(&key)
+                .resume(&journal.checkpoint(), journal.pin())
+                .unwrap();
+            assert_eq!(journal.state(), root(state));
+            assert_eq!(journal.head().unwrap().count() as usize, n + LANES);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        }
+        run(
+            format!("1,{}", count * LANES),
+            journal.frontiers().unwrap().1,
+        );
+        eprintln!("Final state={state:?} retained {}", dir.display());
+    }
 }
