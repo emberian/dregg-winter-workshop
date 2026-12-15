@@ -10,8 +10,8 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | reached | 40 |
 | spec-welded | 0 |
 | proof-only | 14 |
-| test-only | 8 |
-| unreferenced | 2 |
+| test-only | 10 |
+| unreferenced | 0 |
 | **total** | **197** |
 
 `pub fn`s with no definition in `Funs.lean`: 0.
@@ -208,10 +208,10 @@ The analysis is lexical. Statuses are defined in the script docstring.
 
 | Function | Lean welds | Lean proofs | Crate tests | Same-named production fns |
 |---|---|---|---|---|
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::freeze_peer_commitment` | 0 | 1 | 1 | 0 |
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::new_awaiting_peer_commit` | 0 | 1 | 1 | 0 |
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::open_local_residual` | 0 | 1 | 1 | 0 |
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::verify_peer_opening` | 0 | 1 | 1 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::freeze_peer_commitment` | 0 | 1 | 2 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::new_awaiting_peer_commit` | 0 | 1 | 2 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::open_local_residual` | 0 | 1 | 2 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::verify_peer_opening` | 0 | 1 | 2 | 0 |
 | `qsag_verified::cred_and_hd_guards::toprf_majority_of_3_goldilocks` | 0 | 1 | 1 | 0 |
 | `qsag_verified::goldilocks::goldilocks_pow7` | 0 | 1 | 2 | 0 |
 | `qsag_verified::pants_and_quorum_guards::BeltQuorumCore::step` | 0 | 2 | 1 | 0 |
@@ -223,23 +223,18 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::threshold::rss_xor` | 0 | 1 | 1 | 0 |
 | `qsag_verified::threshold::shamir_degree_reduce_2of3_gf256` | 0 | 1 | 1 | 0 |
 
-## test-only (8)
+## test-only (10)
 
 | Function | Lean welds | Lean proofs | Crate tests | Same-named production fns |
 |---|---|---|---|---|
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::family_quarantined` | 0 | 0 | 1 | 0 |
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::session_id` | 0 | 0 | 1 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::family_quarantined` | 0 | 0 | 2 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::modulus_q` | 0 | 0 | 1 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::quarantine` | 0 | 0 | 1 | 0 |
+| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::session_id` | 0 | 0 | 2 | 0 |
 | `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::absorbed` | 0 | 0 | 1 | 0 |
 | `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::is_consumed` | 0 | 0 | 1 | 0 |
 | `qsag_verified::opening_guard::OpeningReleasePermit::openings` | 0 | 0 | 1 | 0 |
 | `qsag_verified::opening_guard::OpeningReleasePermit::round_id` | 0 | 0 | 1 | 0 |
 | `qsag_verified::threshold::EpochLatch::max_epoch` | 0 | 0 | 1 | 0 |
 | `qsag_verified::threshold::dkg_beaver_frobenius_share_shamir_gf256` | 0 | 0 | 1 | 0 |
-
-## unreferenced (2)
-
-| Function | Lean welds | Lean proofs | Crate tests | Same-named production fns |
-|---|---|---|---|---|
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::modulus_q` | 0 | 0 | 0 | 0 |
-| `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::quarantine` | 0 | 0 | 0 | 0 |
 

@@ -669,14 +669,20 @@ impl FileSlotStore {
 #[cfg(any(test, feature = "std"))]
 impl WotsSlotStore for FileSlotStore {
     fn reserve_next_slot(&mut self, tree_id: &Digest32) -> Result<u8, TabError> {
-        for slot in 0..FANOUT_SLOTS as u8 {
+        // Skip persisted slots without syncing the parent for each one. The bitmap
+        // is only a hint. Exclusive creation still decides every contested slot.
+        let mut used = self.used_slots(tree_id)?;
+        loop {
+            let slot = used.trailing_ones() as u8;
+            if usize::from(slot) >= FANOUT_SLOTS {
+                return Err(TabError::AuthoritySlotsExhausted);
+            }
             match self.reserve_slot(tree_id, slot) {
                 Ok(()) => return Ok(slot),
-                Err(TabError::SlotAlreadyUsed(_)) => continue,
+                Err(TabError::SlotAlreadyUsed(_)) => used |= 1u64 << slot,
                 Err(e) => return Err(e),
             }
         }
-        Err(TabError::AuthoritySlotsExhausted)
     }
 
     fn reserve_slot(&mut self, tree_id: &Digest32, slot: u8) -> Result<(), TabError> {
@@ -1808,6 +1814,12 @@ impl SignedSubTabGrant {
     }
 }
 
+fn allowance_revoked(a: &Allowance, revocation: &dyn RevocationCheck) -> bool {
+    revocation.is_revoked(&a.allowance_id)
+        || revocation.is_revoked(&a.worker_id)
+        || revocation.is_revoked(&a.scope.payee_id)
+}
+
 /// Offline verification of an arbitrary-depth delegation chain from a root escrow through
 /// `sub_grants` to a leaf `signed_allowance`. At every hop it checks signatures, that the child
 /// interval lies inside the parent escrow's `[0, budget)`, monotone expiry, ceiling attenuation
@@ -1857,7 +1869,7 @@ pub fn verify_delegation_chain(
     }
 
     let a = &signed_allowance.allowance;
-    if revocation.is_revoked(&a.allowance_id) || revocation.is_revoked(&a.worker_id) {
+    if allowance_revoked(a, revocation) {
         return Err(TabError::Revoked);
     }
     if signed_allowance.principal_vk != *cur_vk || !ct_eq_bytes32(&a.tab_id, &cur_tab_id) {
@@ -2305,7 +2317,9 @@ pub trait ProgressVerifier {
     fn verify_progress(&self, prev: &Allowance, milestone: &ProgressMilestone) -> Result<(), TabError>;
 }
 
-/// Progress predicate accepting milestones signed by one pinned verifier identity.
+/// Independent attestation by one pinned verifier. The work digest is opaque here.
+/// The signer decides what counts as progress and may attest to the same digest
+/// in multiple epochs. Metered renewal needs a verifier that checks usage as well.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SignedMilestoneVerifier {
     pub verifier_id: PartyId,
@@ -3107,10 +3121,7 @@ impl TabEscrowState {
         if self.open.contains_key(&a.allowance_id) || self.closed.contains_key(&a.allowance_id) {
             return Err(TabError::DuplicateAllowanceId);
         }
-        if self.revoked.contains(&a.allowance_id)
-            || self.revoked.contains(&a.worker_id)
-            || self.revoked.contains(&a.scope.payee_id)
-        {
+        if allowance_revoked(a, self) {
             return Err(TabError::Revoked);
         }
         if !a.scope.is_attenuation_of(&self.scope_ceiling) {
@@ -4488,6 +4499,41 @@ mod tests {
     }
 
     #[test]
+    fn file_slots_fill_sparse_holes_across_handles() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(std::format!("qsag-slots-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut first = FileSlotStore::open(&dir).unwrap();
+        let tree = [8; 32];
+        for slot in [0, 2, 63] {
+            first.reserve_slot(&tree, slot).unwrap();
+        }
+        let mut second = FileSlotStore::open(&dir).unwrap();
+        assert_eq!(second.reserve_next_slot(&tree), Ok(1));
+        let fill = |mut store: FileSlotStore| {
+            let mut acquired = 0u64;
+            loop {
+                match store.reserve_next_slot(&tree) {
+                    Ok(slot) => acquired |= 1u64 << slot,
+                    Err(TabError::AuthoritySlotsExhausted) => return acquired,
+                    Err(e) => panic!("reservation failed: {e:?}"),
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(|| fill(second));
+            let left = fill(first);
+            let right = other.join().unwrap();
+            assert_eq!(left & right, 0);
+            assert_eq!(left | right, (1u64 << 63) - 8);
+        });
+        let mut reopened = FileSlotStore::open(&dir).unwrap();
+        assert_eq!(reopened.used_slots(&tree), Ok(u64::MAX));
+        assert_eq!(reopened.reserve_next_slot(&tree), Err(TabError::AuthoritySlotsExhausted));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn tab_wots_restart_never_reuses_a_persisted_slot() {
         // Same seed, same durable store across a "restart": the second process continues at slot 1.
         let mut first = TabAuthorityKey::from_seed([0xC7; 32], Box::new(InMemorySlotStore::default()));
@@ -5022,10 +5068,20 @@ mod tests {
 
         let mut child_tab = Tab::from_sub_tab_grant(&sub).unwrap();
         let child = root_escrow.sub_tab_mut(&child_id).unwrap();
+        let mut pending_child = child.clone();
         let (mut payer, leaf) =
             grant_registered(&mut child_tab, child, &mut mid, [0xC1; 32], make_scope(payee.party_id(), 10, 50, 40), 5, 0xB4);
         let mut revoked = EraRevocationSet::new(1);
         verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &leaf, &revoked).unwrap();
+        let notice = SignedRevocation::sign(&mut mid, child_id, payee.party_id()).unwrap();
+        pending_child.revoke(&notice).unwrap();
+        assert_eq!(
+            verify_delegation_chain(
+                &root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &leaf, &pending_child,
+            ),
+            Err(TabError::Revoked)
+        );
+        assert_eq!(pending_child.register_allowance(&leaf), Err(TabError::Revoked));
         revoked.revoke(leaf.allowance.allowance_id);
         assert_eq!(
             verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[sub.clone()], &leaf, &revoked),
@@ -5075,6 +5131,10 @@ mod tests {
         let to_outsider = root_tab
             .grant_allowance(&mut root, [0xD1; 32], make_scope(outsider.party_id(), 1, 10, 40), 5, out_root, 1)
             .unwrap();
+        assert_eq!(
+            verify_delegation_chain(&root.verifier_key(), &root_tab.tab_id(), 5_000, 100, &[], &to_outsider, &root_escrow),
+            Err(TabError::Revoked)
+        );
         assert_eq!(root_escrow.register_allowance(&to_outsider), Err(TabError::Revoked));
 
         // Leaf spends 12 ticks; the sub-tab cannot be reclaimed before expiry + grace or while open.
@@ -5110,7 +5170,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_rolling_lease_requires_independent_progress_and_bounds_exposure() {
+    fn tab_rolling_lease_requires_independent_attestation_and_bounds_exposure() {
         let mut coord = TabSigner::mldsa44([0xE1; 32]);
         let mut worker = TabSigner::mldsa44([0xE2; 32]);
         let mut payee = TabSigner::mldsa44([0xE3; 32]);

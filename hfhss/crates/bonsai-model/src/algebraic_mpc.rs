@@ -48,7 +48,6 @@ use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dark_3pc_core::mpc::fliop::FlIopVerifyStats;
 use dark_3pc_core::mpc::ring::ext2::{
     m61_e2_add, m61_e2_mul, m61_e2_scale, m61_e2_sub, p61_add, p61_mul, p61_scale, p61_sub,
     ZmExt2Mac,
@@ -90,7 +89,9 @@ fn trunc_bits_for_shift(shift: u32) -> (u32, u32) {
     (bias_bits, mask_bits)
 }
 
-/// Exact critical-path round, bandwidth, and integrity metrics for an `Algebraic3` MPC pass.
+/// Session totals across every executed step. RTT fields are online-only
+/// full-duplex equivalents. The synchronous two-seat path also has the
+/// request/reply count below, including setup and inline preprocessing.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct AlgebraicMpcMetrics {
     pub model_name: String,
@@ -114,27 +115,39 @@ pub struct AlgebraicMpcMetrics {
     pub trunk_wan_rtts: f64,
     /// Full-duplex WAN RTTs (`0.5 * exchange`) for inference (`trunk + output_norm`).
     pub inference_wan_rtts: f64,
-    /// Full-duplex WAN RTTs (`0.5 * exchange`) including token-end FLIOP / MAC verification.
+    /// Online-only full-duplex equivalents including verification. For the
+    /// actual two-seat propagation model use serial_link_exchanges.
     pub total_wan_rtts: f64,
-    /// Total online wire bytes sent per custodian during this pass.
+    /// Executed token steps (one for a single MTP invocation).
+    pub steps: usize,
+    /// Both online and offline request/reply exchanges on the serial two-seat
+    /// link. Each waits for the opposite direction. Absent for the 3PC mesh.
+    pub serial_link_exchanges: Option<u64>,
+    /// Online bytes sent across all custodians, counting each direction once.
     pub online_wire_bytes: u64,
-    /// Total offline preprocessing wire bytes sent per custodian.
+    /// Offline bytes sent across all custodians, counting each direction once.
     pub offline_wire_bytes: u64,
     /// Number of degree-2 quadratic relations verified by the token-end FLIOP / check.
     pub fliop_quadratic_checks: usize,
     /// Number of companion triples burned during pre-online sacrifice audit (2-seat mode).
     pub sacrificed_companion_triples: usize,
-    /// Exact upper bound on `log2(soundness_error)` (`< -121.0`).
+    /// Worst single-batch log2 error bound, before composition across steps.
     pub soundness_error_log2: f64,
     /// Wall-clock execution time in milliseconds.
     pub elapsed_ms: f64,
 }
 
 impl AlgebraicMpcMetrics {
+    /// Propagation alone for the implemented two-seat request/reply schedule,
+    /// including inline preprocessing. Excludes compute and serialization.
+    pub fn serial_link_delay_ms(&self, rtt_ms: f64) -> Option<f64> {
+        self.serial_link_exchanges.map(|n| n as f64 * rtt_ms)
+    }
+
     /// Amortized full-duplex WAN RTTs per accepted token under `blk.24`/`blk.64` MTP drafting
     /// with `expected_accepted` tokens/pass (e.g., `3.05..=4.0`).
     pub fn amortized_wan_rtts_per_token(&self, expected_accepted: f64) -> f64 {
-        self.inference_wan_rtts / expected_accepted.max(1.0)
+        self.inference_wan_rtts / (self.steps.max(1) as f64 * expected_accepted.max(1.0))
     }
 
     /// Projected WAN RTT latency (`ms/token`) at `rtt_ms` (e.g., `20.0 ms`) and MTP acceptance.
@@ -253,26 +266,71 @@ fn zm_neg(a: (u64, u64)) -> (u64, u64) {
 struct QuantizedPublicProj {
     rows: usize,
     cols: usize,
-    w_q: Vec<i128>,
-    w_zm: Vec<(u64, u64)>,
+    weights: Vec<WeightRow>,
+}
+
+/// Keep the exact rounded integer once. An unusually large scale widens
+/// only its row. Never clip weights to fit the compact representation.
+#[derive(Clone, Debug)]
+enum WeightRow {
+    Small(Box<[i16]>),
+    Wide(Box<[i128]>),
+}
+
+impl WeightRow {
+    fn quantize(values: &[f32], scratch: &mut Vec<i128>) -> Self {
+        scratch.clear();
+        scratch.extend(values.iter().map(|&v| q_i128(f64::from(v), ALG_FRAC)));
+        if scratch.iter().all(|&v| i16::try_from(v).is_ok()) {
+            Self::Small(scratch.iter().map(|&v| v as i16).collect())
+        } else {
+            Self::Wide(scratch.clone().into_boxed_slice())
+        }
+    }
+
+    #[inline]
+    fn signed(&self, col: usize) -> i128 {
+        match self {
+            Self::Small(v) => i128::from(v[col]),
+            Self::Wide(v) => v[col],
+        }
+    }
+
+    #[inline]
+    fn residues(&self, col: usize) -> (u64, u64) {
+        match self {
+            Self::Small(v) => {
+                let n = v[col];
+                if n < 0 {
+                    let magnitude = u64::from(n.unsigned_abs());
+                    (P61 - magnitude, dark_nonlin::rns_trunc::M61 - magnitude)
+                } else {
+                    (n as u64, n as u64)
+                }
+            }
+            Self::Wide(v) => zm_of_i128(v[col]),
+        }
+    }
 }
 
 impl QuantizedPublicProj {
     fn from_ptq1(proj: &AlgebraicPtq1Proj, input_scale: Option<&[f32]>) -> Self {
-        let eff = proj.folded_effective_f32(input_scale);
-        let w_q: Vec<i128> = eff.iter().map(|&v| q_i128(f64::from(v), ALG_FRAC)).collect();
-        let w_zm: Vec<(u64, u64)> = w_q.iter().map(|&v| zm_of_i128(v)).collect();
-        Self { rows: proj.rows, cols: proj.cols, w_q, w_zm }
+        let mut weights = Vec::with_capacity(proj.rows);
+        let mut scratch = Vec::with_capacity(proj.cols);
+        proj.for_each_folded_row(input_scale, |row| {
+            weights.push(WeightRow::quantize(row, &mut scratch));
+        });
+        Self { rows: proj.rows, cols: proj.cols, weights }
     }
 
     fn apply_i128(&self, x: &[i128]) -> Vec<i128> {
         debug_assert_eq!(x.len(), self.cols);
         let mut out = vec![0i128; self.rows];
         for r in 0..self.rows {
-            let wr = &self.w_q[r * self.cols..(r + 1) * self.cols];
+            let wr = &self.weights[r];
             let mut acc = 0i128;
             for c in 0..self.cols {
-                acc += wr[c] * x[c];
+                acc += wr.signed(c) * x[c];
             }
             out[r] = acc;
         }
@@ -284,12 +342,14 @@ impl QuantizedPublicProj {
         let mut v = vec![(0u64, 0u64); self.rows];
         let mut m = vec![((0u64, 0u64), (0u64, 0u64)); self.rows];
         for r in 0..self.rows {
-            let wr = &self.w_zm[r * self.cols..(r + 1) * self.cols];
+            let wr = &self.weights[r];
             let (mut vp, mut vq) = (0u128, 0u128);
             let (mut mp0, mut mq0, mut mp1, mut mq1) = (0u128, 0u128, 0u128, 0u128);
             for c in 0..self.cols {
-                let (wp, wq) = wr[c];
-                if wp == 0 && wq == 0 {
+                let (wp, wq) = wr.residues(c);
+                // The reduction at each 32-column boundary is mandatory,
+                // even when the boundary coefficient itself is zero.
+                if wp == 0 && wq == 0 && (c & 31) != 31 {
                     continue;
                 }
                 let (xp, xq) = x.v[c];
@@ -322,12 +382,14 @@ impl QuantizedPublicProj {
         debug_assert_eq!(xs.len(), self.cols);
         let mut out = Vec::with_capacity(self.rows);
         for r in 0..self.rows {
-            let wr = &self.w_zm[r * self.cols..(r + 1) * self.cols];
+            let wr = &self.weights[r];
             let (mut vp, mut vq) = (0u128, 0u128);
             let (mut mp0, mut mp1, mut mq0, mut mq1) = (0u128, 0u128, 0u128, 0u128);
             for c in 0..self.cols {
-                let (wp, wq) = wr[c];
-                if wp == 0 && wq == 0 {
+                let (wp, wq) = wr.residues(c);
+                // The reduction at each 32-column boundary is mandatory,
+                // even when the boundary coefficient itself is zero.
+                if wp == 0 && wq == 0 && (c & 31) != 31 {
                     continue;
                 }
                 let e = xs[c];
@@ -355,6 +417,49 @@ impl QuantizedPublicProj {
         }
         out
     }
+}
+
+#[test]
+fn compact_projection_keeps_exact_weights_and_reduces_at_zero_boundaries() {
+    let mut scratch = Vec::new();
+    let row = WeightRow::quantize(&[-8.0, -0.25, 0.0, 0.5], &mut scratch);
+    assert!(matches!(row, WeightRow::Small(_)));
+    let wide = WeightRow::quantize(&[0.25, 8.0], &mut scratch);
+    assert!(matches!(wide, WeightRow::Wide(_)));
+    for (i, q) in [-32768, -1024, 0, 2048].into_iter().enumerate() {
+        assert_eq!(row.signed(i), q);
+        assert_eq!(row.residues(i), zm_of_i128(q));
+    }
+    assert_eq!(wide.residues(1), zm_of_i128(32768));
+
+    // Four consecutive zero boundary weights used to skip every reduction.
+    let trits = (0..128).map(|i| if i % 32 == 31 { 0 } else { -1 }).collect();
+    let proj = AlgebraicPtq1Proj::from_trits_scales(
+        "compact", 1, 128, trits, vec![1.0], vec![1; 128], 128, false,
+    ).unwrap();
+    let compiled = QuantizedPublicProj::from_ptq1(&proj, None);
+    let q = zm_of_i128(-1);
+    let input = Aw::<ZmExt2> { v: vec![q; 128], m: vec![(q, q); 128] };
+    let y = compiled.apply_aw_zm(&input);
+    let expected = zm_of_i128(124 * 4096);
+    assert_eq!(y.v[0], expected);
+    assert_eq!(y.m[0], (expected, expected));
+    assert_eq!(compiled.apply_i128(&[-1; 128]), vec![124 * 4096]);
+    let mut rotated = proj;
+    rotated.rotated = true;
+    rotated.signs[3] = -1;
+    let scale: Vec<_> = (0..128).map(|i| (i as f32 + 1.0) / 32.0).collect();
+    let rotated_q = QuantizedPublicProj::from_ptq1(&rotated, Some(&scale));
+    let expected_row = rotated.folded_effective_f32(Some(&scale));
+    for (i, v) in expected_row.into_iter().enumerate() {
+        let q = q_i128(f64::from(v), ALG_FRAC);
+        assert_eq!(rotated_q.weights[0].signed(i), q);
+        assert_eq!(rotated_q.weights[0].residues(i), zm_of_i128(q));
+    }
+    let x = Auth2Elem { vp: q.0, vq: q.1, mp: (q.0, q.0), mq: (q.1, q.1) };
+    let z = compiled.apply_auth2(&vec![x; 128])[0];
+    assert_eq!((z.vp, z.vq), expected);
+    assert_eq!((z.mp.1, z.mq.1), expected);
 }
 
 fn apply_partial_rope_i128(x: &[i128], heads: usize, head_dim: usize, rot_dim: usize, theta: f64, pos: usize) -> Vec<i128> {
@@ -1691,6 +1796,10 @@ fn run_layer_3pc(
                     vk2_dot_r_cl.as_deref(),
                 );
 
+                // The accumulator now owns its copies. Release these originals
+                // before allocating the batched state and truncation artifacts.
+                drop((vk2_dot_l_aw, vk2_dot_r_aw, vk2_dot_l_cl, vk2_dot_r_cl));
+
                 // 3) Assemble `s_new_all` across ALL `n_v` heads and open in **1 BATCHED EXCHANGE PER LAYER**
                 //    (`18` exchanges across 18 GDN layers instead of `288` sequential exchanges!)!
                 let mut s_new_all = Aw {
@@ -2466,7 +2575,9 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                 let mut out_norm_exchanges = 0u64;
                 let mut fss_trunk_calls = 0usize;
                 let mut fss_out_calls = 0usize;
-                let mut fliop_stats = FlIopVerifyStats::default();
+                let mut verify_rounds = 0;
+                let mut quadratic_checks = 0;
+                let mut worst_batch = f64::NEG_INFINITY;
 
                 for step_idx in 0..n_steps {
                     p.begin_fliop_batch();
@@ -2520,7 +2631,7 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                     }
                     st.pos += 1;
                     let rounds_after_trunk: u64 = p.net.stats.values().map(|s| s.rounds).sum();
-                    trunk_exchanges = rounds_after_trunk.saturating_sub(rounds_step_start);
+                    trunk_exchanges += rounds_after_trunk.saturating_sub(rounds_step_start);
 
                     let (x_last_hat, r_last_aw, r_last_cl) =
                         open_trunc_masked_3pc(&mut p, d, &h_raw, h_shift, &mut d_rng, false);
@@ -2605,9 +2716,12 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                         aw_scale_pub(&comp.lm_head_folded.apply_aw_zm(&x_last_aw), 1i128 << ALG_FRAC)
                     };
                     let rounds_after_head: u64 = p.net.stats.values().map(|s| s.rounds).sum();
-                    out_norm_exchanges = rounds_after_head.saturating_sub(rounds_after_trunk);
+                    out_norm_exchanges += rounds_after_head.saturating_sub(rounds_after_trunk);
 
-                    fliop_stats = p.verify_fliop_batch()?;
+                    let verified = p.verify_fliop_batch()?;
+                    verify_rounds += verified.verify_online_rounds;
+                    quadratic_checks += verified.quadratic_checks;
+                    worst_batch = worst_batch.max(verified.soundness_error_log2);
 
                     if step_idx + 1 == n_steps {
                         last_hidden_aw = Some(x_last_aw);
@@ -2623,7 +2737,7 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                 let flush_ex = p.net.stats.values().map(|s| s.rounds).sum::<u64>().saturating_sub(rounds_before_flush);
 
                 let audit = comp.model.operator_audit();
-                let verify_ex = fliop_stats.verify_online_rounds + flush_ex;
+                let verify_ex = verify_rounds + flush_ex;
                 let kappa = p.key_r::<ZmExt2>((id + 1) % 3);
                 let mut h_aw = h_aw;
                 let mut l_aw_trunc = l_aw.range(0..vocab);
@@ -2639,8 +2753,8 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                     bpmax_layers: audit.bpmax_layers,
                     bilinear_glu_layers: audit.bilinear_ffns,
                     taper_norm_barriers: audit.active_rmsnorms.saturating_sub(1),
-                    fss_trunk_invocations: fss_trunk_calls / n_steps,
-                    fss_output_norm_invocations: fss_out_calls / n_steps,
+                    fss_trunk_invocations: fss_trunk_calls,
+                    fss_output_norm_invocations: fss_out_calls,
                     public_proj_wire_bytes: 0,
                     trunk_online_exchanges: trunk_exchanges,
                     output_norm_online_exchanges: out_norm_exchanges,
@@ -2648,11 +2762,13 @@ fn run_algebraic3_3pc_rss_unopened_seeded(
                     trunk_wan_rtts: trunk_exchanges as f64 * 0.5,
                     inference_wan_rtts: (trunk_exchanges + out_norm_exchanges) as f64 * 0.5,
                     total_wan_rtts: (trunk_exchanges + out_norm_exchanges + verify_ex) as f64 * 0.5,
+                    steps: n_steps,
+                    serial_link_exchanges: None,
                     online_wire_bytes: p.net.stats.values().map(|s| s.online_sent).sum(),
                     offline_wire_bytes: p.net.stats.values().map(|s| s.offline_sent).sum(),
-                    fliop_quadratic_checks: fliop_stats.quadratic_checks,
+                    fliop_quadratic_checks: quadratic_checks,
                     sacrificed_companion_triples: 0,
-                    soundness_error_log2: fliop_stats.soundness_error_log2,
+                    soundness_error_log2: worst_batch,
                     elapsed_ms: 0.0,
                 };
                 Ok((id, kappa, h_aw, l_aw_trunc, metrics))
@@ -3075,6 +3191,8 @@ fn run_algebraic3_mtp_3pc_rss_seeded(
                     trunk_wan_rtts: inf_ex as f64 * 0.5,
                     inference_wan_rtts: inf_ex as f64 * 0.5,
                     total_wan_rtts: (inf_ex + verify_ex) as f64 * 0.5,
+                    steps: 1,
+                    serial_link_exchanges: None,
                     online_wire_bytes: p.net.stats.values().map(|s| s.online_sent).sum(),
                     offline_wire_bytes: p.net.stats.values().map(|s| s.offline_sent).sum(),
                     fliop_quadratic_checks: fliop_stats.quadratic_checks,
@@ -3171,12 +3289,68 @@ impl Auth2Elem {
     }
 }
 
+/// Geometry of one GDN chunk flush under the current dense protocols.
+/// Sizes are lower bounds on named live buffers, excluding working space,
+/// existing state, allocator overhead and concurrently executing parties.
+#[derive(Clone, Copy, Debug)]
+pub struct RolloverCost {
+    pub products: usize,
+    /// Two Aw operands, each one residue pair and two MAC pairs per product.
+    pub fliop_operand_bytes: usize,
+    /// Bytes in one receiver column matrix or its correction message for
+    /// the three Gilboa products per sacrificed Beaver triple.
+    pub gilboa_matrix_bytes: usize,
+    /// Largest mandatory KOS correction message, for eight authenticated
+    /// values per Beaver triple. The link rejects larger frames.
+    pub authentication_frame_bytes: usize,
+}
+
+fn kos_frame_bytes(bits: usize) -> Option<usize> {
+    bits.checked_add(128)?.div_ceil(8).checked_mul(128)
+}
+
+impl RolloverCost {
+    pub fn for_chunk(heads: usize, width: usize, steps: usize) -> Option<Self> {
+        let pairs = width.checked_mul(width.checked_add(1)?)? / 2;
+        let products = heads.checked_mul(width)?.checked_mul(pairs)?.checked_mul(steps)?;
+        if products == 0 {
+            return None;
+        }
+        Some(Self {
+            products,
+            fliop_operand_bytes: products.checked_mul(2 * 6 * 8)?,
+            gilboa_matrix_bytes: kos_frame_bytes(products.checked_mul(3 * 122)?)?,
+            authentication_frame_bytes: kos_frame_bytes(products.checked_mul(8 * 122)?)?,
+        })
+    }
+
+    /// Passing the frame limit is necessary, but does not establish that
+    /// this process has enough RAM for all simultaneously live buffers.
+    pub fn fits_two_seat_frame(&self) -> bool {
+        self.authentication_frame_bytes <= SeatLink::MAX_SEAT_FRAME_BYTES
+    }
+}
+
+#[test]
+fn rollover_preflight_prices_real_shapes_without_allocating_them() {
+    let small = RolloverCost::for_chunk(32, 4, 2).unwrap();
+    assert!(small.fits_two_seat_frame());
+    let real = RolloverCost::for_chunk(16, 128, 2).unwrap();
+    assert_eq!(real.products, 33_816_576);
+    assert_eq!(real.gilboa_matrix_bytes, real.products * 3 * 122 * 16 + 2048);
+    assert!(!real.fits_two_seat_frame());
+    let wide = RolloverCost::for_chunk(16, 128, 32).unwrap();
+    assert_eq!(wide.fliop_operand_bytes, 51_942_260_736);
+    assert!(RolloverCost::for_chunk(2, usize::MAX, 3).is_none());
+}
+
 /// Framed bidirectional OS socket link between two strictly isolated 2-seat threads.
 struct SeatLink {
     seat_id: usize,
     r: UnixStream,
     w: UnixStream,
     online_exchanges: u64,
+    offline_exchanges: u64,
     online_wire_bytes: u64,
     offline_wire_bytes: u64,
 }
@@ -3188,8 +3362,8 @@ impl SeatLink {
         let (w0, r1) = UnixStream::pair().map_err(|e| Algebraic2SeatError::Transport(e.to_string()))?;
         let (w1, r0) = UnixStream::pair().map_err(|e| Algebraic2SeatError::Transport(e.to_string()))?;
         Ok((
-            Self { seat_id: 0, r: r0, w: w0, online_exchanges: 0, online_wire_bytes: 0, offline_wire_bytes: 0 },
-            Self { seat_id: 1, r: r1, w: w1, online_exchanges: 0, online_wire_bytes: 0, offline_wire_bytes: 0 },
+            Self { seat_id: 0, r: r0, w: w0, online_exchanges: 0, offline_exchanges: 0, online_wire_bytes: 0, offline_wire_bytes: 0 },
+            Self { seat_id: 1, r: r1, w: w1, online_exchanges: 0, offline_exchanges: 0, online_wire_bytes: 0, offline_wire_bytes: 0 },
         ))
     }
 
@@ -3226,6 +3400,7 @@ impl SeatLink {
                 self.online_wire_bytes += wire_len;
             }
             Traffic::Offline => {
+                self.offline_exchanges += 1;
                 self.offline_wire_bytes += wire_len;
             }
         }
@@ -3520,6 +3695,9 @@ impl TwoSeatOtChannel {
     ) -> Result<(Vec<u128>, Vec<u128>), Algebraic2SeatError> {
         const KOS_EXTRA: usize = 128;
         let m = my_choices.len();
+        if kos_frame_bytes(m).is_none_or(|bytes| bytes > SeatLink::MAX_SEAT_FRAME_BYTES) {
+            return Err(Algebraic2SeatError::Shape("KOS correction exceeds seat frame".into()));
+        }
         let total_rows = m + KOS_EXTRA;
         let row_bytes = total_rows.div_ceil(8);
         let seq = self.ext_seq;
@@ -4883,6 +5061,25 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
     if token_ids.is_empty() {
         return Err(Algebraic2SeatError::Shape("need >= 1 token".into()));
     }
+    // Refuse an impossible wire shape before allocating state, exchanging
+    // base OT, or constructing dense products. Never change the transcript
+    // by silently splitting the sacrifice into independent batches.
+    for layer in &compiled.layers {
+        if let CompiledMixer::PowerRetention { chunk_size, .. } = &layer.mixer {
+            if token_ids.len() >= *chunk_size {
+                let cfg = &compiled.config;
+                let cost = RolloverCost::for_chunk(
+                    cfg.linear_num_value_heads, cfg.linear_head_dim, *chunk_size,
+                ).ok_or_else(|| Algebraic2SeatError::Shape("invalid rollover geometry".into()))?;
+                if !cost.fits_two_seat_frame() {
+                    return Err(Algebraic2SeatError::Shape(format!(
+                        "rollover requires a {}-byte KOS frame, limit {}",
+                        cost.authentication_frame_bytes, SeatLink::MAX_SEAT_FRAME_BYTES
+                    )));
+                }
+            }
+        }
+    }
     let t_start = Instant::now();
     let dim = compiled.config.hidden_size;
 
@@ -5576,7 +5773,7 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                     }
                     pos += 1;
                     let ex_after_trunk = node.link.online_exchanges;
-                    trunk_exchanges = ex_after_trunk - ex_start;
+                    trunk_exchanges += ex_after_trunk - ex_start;
 
                     // ---- Final `output_norm` + `lm_head` (`0` wire bytes on `lm_head`!) ----
                     let (x_last_hat, r_last_sh, _) = node.open_trunc_masked(&h_raw, h_shift, false)?;
@@ -5611,10 +5808,10 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                         TwoSeatNode::scale_vec(&comp.lm_head_folded.apply_auth2(&x_last_sh), 1i128 << ALG_FRAC)
                     };
                     let ex_after_head = node.link.online_exchanges;
-                    out_norm_exchanges = ex_after_head - ex_after_trunk;
+                    out_norm_exchanges += ex_after_head - ex_after_trunk;
 
                     // ---- TOKEN-END 2-EXCHANGE SPDZ `Ext2` MAC VERIFICATION (STRICTLY BEFORE OUTPUT OPENING!) ----
-                    verify_exchanges = node.verify_mac_batch_token_end(
+                    verify_exchanges += node.verify_mac_batch_token_end(
                         tamper == AlgebraicTamper::CorruptFliopPoly && step_idx == n_steps - 1,
                     )?;
 
@@ -5633,8 +5830,8 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                     bpmax_layers: audit.bpmax_layers,
                     bilinear_glu_layers: audit.bilinear_ffns,
                     taper_norm_barriers: audit.active_rmsnorms.saturating_sub(1),
-                    fss_trunk_invocations: fss_trunk_calls / n_steps,
-                    fss_output_norm_invocations: fss_out_calls / n_steps,
+                    fss_trunk_invocations: fss_trunk_calls,
+                    fss_output_norm_invocations: fss_out_calls,
                     public_proj_wire_bytes: 0,
                     trunk_online_exchanges: trunk_exchanges,
                     output_norm_online_exchanges: out_norm_exchanges,
@@ -5642,6 +5839,8 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
                     trunk_wan_rtts: trunk_exchanges as f64 * 0.5,
                     inference_wan_rtts: (trunk_exchanges + out_norm_exchanges) as f64 * 0.5,
                     total_wan_rtts: (trunk_exchanges + out_norm_exchanges + verify_exchanges) as f64 * 0.5,
+                    steps: n_steps,
+                    serial_link_exchanges: Some(node.link.online_exchanges + node.link.offline_exchanges),
                     online_wire_bytes: node.link.online_wire_bytes,
                     offline_wire_bytes: node.link.offline_wire_bytes,
                     fliop_quadratic_checks: node.verified_quads,
@@ -5674,7 +5873,10 @@ fn run_algebraic3_2seat_mpc_unopened_seeded(
         return Err(err);
     }
     let (dp0, dq0, h0, l0, mut metrics) = seat_res[0].take().unwrap();
-    let (dp1, dq1, h1, l1, _) = seat_res[1].take().unwrap();
+    let (dp1, dq1, h1, l1, peer) = seat_res[1].take().unwrap();
+    debug_assert_eq!(metrics.serial_link_exchanges, peer.serial_link_exchanges);
+    metrics.online_wire_bytes += peer.online_wire_bytes;
+    metrics.offline_wire_bytes += peer.offline_wire_bytes;
     metrics.elapsed_ms = t_start.elapsed().as_secs_f64() * 1e3;
     Ok(Unopened2SeatSessionOutput {
         prompt_commitment,
@@ -5740,7 +5942,10 @@ pub struct WanProjectionRow {
     pub rtt_speedup_vs_stock: f64,
 }
 
-/// Compute exact WAN round-count & latency projections at `rtt_ms` (e.g. `20.0 ms`) for both
+/// Illustrative online-only full-duplex equivalents for the specified layers.
+/// The two-seat runner performs synchronous preparation and half-duplex
+/// exchanges. Use AlgebraicMpcMetrics::serial_link_delay_ms for that path.
+/// Compute online WAN round-count & latency projections at `rtt_ms` (e.g. `20.0 ms`) for both
 /// `Ternary-Bonsai-2-2B` (24L) and `Ternary-Bonsai-2.5-27B` (64L).
 pub fn wan_round_projections(rtt_ms: f64) -> Vec<WanProjectionRow> {
     let stock_2b_rtts = 18 * 18 + 6 * 20 + 11; // 455 FD WAN RTTs (910 directional exchanges)
@@ -5773,7 +5978,7 @@ pub fn wan_round_projections(rtt_ms: f64) -> Vec<WanProjectionRow> {
         mk("Ternary-Bonsai-2-2B", "Stock 24L Masked-Wire (48 RMSNorm + SwiGLU + Softmax/GDN)", 24, 48, 2 * stock_2b_rtts, 1.0, stock_2b_rtts),
         mk("Ternary-Bonsai-2-2B", "Algebraic3 24L 3PC RSS Trunk + blk.24 MTP (3 TaperNorm barriers)", 24, 3, alg_2b_trunk_ex, 3.5, stock_2b_rtts),
         mk("Ternary-Bonsai-2-2B", "Algebraic3 24L 3PC RSS Full + OutputNorm + FLIOP Verify + MTP", 24, 3, alg_2b_3pc_full_ex, 3.5, stock_2b_rtts),
-        mk("Ternary-Bonsai-2-2B", "Algebraic3 24L 2-Seat Dishonest-Majority (Honest Online Beaver + Ext2 Verify)", 24, 3, alg_2b_2seat_full_ex, 3.5, stock_2b_rtts),
+        mk("Ternary-Bonsai-2-2B", "Algebraic3 24L 2-Seat (ideal online only, excludes synchronous preprocessing)", 24, 3, alg_2b_2seat_full_ex, 3.5, stock_2b_rtts),
         mk("Ternary-Bonsai-2.5-27B", "Algebraic3 64L 3PC RSS Full + 8 TaperNorm barriers + blk.64 MTP (K=8)", 64, 8, alg_27b_3pc_full_ex, 4.5, stock_27b_rtts),
     ]
 }
@@ -6318,6 +6523,13 @@ mod tests {
 
         let out_3pc = run_algebraic3_3pc_rss(Arc::clone(&compiled), &toks, true, AlgebraicTamper::None).unwrap();
         let out_2pc = run_algebraic3_2seat_mpc(Arc::clone(&compiled), &toks, true, AlgebraicTamper::None).unwrap();
+        assert_eq!(out_3pc.metrics.steps, 3);
+        assert_eq!(out_2pc.metrics.steps, 3);
+        assert!(out_3pc.metrics.serial_link_exchanges.is_none());
+        let m = &out_2pc.metrics;
+        assert!(m.serial_link_delay_ms(1.0).unwrap() > m.total_wan_rtts * 2.0);
+        assert_eq!(m.total_wan_rtts * 2.0,
+            (m.trunk_online_exchanges + m.output_norm_online_exchanges + m.verify_online_exchanges) as f64);
         let d3 = max_abs_diff(clear_last, &out_3pc.logits);
         let d2 = max_abs_diff(clear_last, &out_2pc.logits);
         assert!(d3 < 5e-2, "3PC multi-token rollover parity diff={d3:.4e}");
@@ -6360,15 +6572,15 @@ mod tests {
         let v = model.config.vocab_size;
         let clear_last = &clear_out.logits[32 * v..33 * v];
 
-        // On `toks_32`, the last step (`step 31`) is the `W = 32` chunk-flush step:
-        // `trunk_online_exchanges` on the flush step MUST be `77 + 18 = 95` (1 vectorized exchange
+        // The session consumes 32 steady steps plus one flush:
+        // 32 * 77 + 18 exchanges (1 vectorized exchange
         // per GDN layer = +18 exchanges, NOT `77 + 18 * 16 = 365` sequential exchanges!).
         let out_flush_step =
             run_algebraic3_3pc_rss_with_fixed_seed_for_testing(Arc::clone(&compiled), &toks_32, true, AlgebraicTamper::None, [0x71; 32])
                 .expect("32-token W=32 vectorized chunk-flush pass must succeed");
         assert_eq!(
             out_flush_step.metrics.trunk_online_exchanges,
-            77 + 18,
+            32 * 77 + 18,
             "W=32 chunk flush across 18 GDN layers x 16 heads must take +18 vectorized exchanges (got {})",
             out_flush_step.metrics.trunk_online_exchanges
         );
@@ -6377,7 +6589,8 @@ mod tests {
         let out_33 =
             run_algebraic3_3pc_rss_with_fixed_seed_for_testing(Arc::clone(&compiled), &toks_33, true, AlgebraicTamper::None, [0x72; 32])
                 .expect("33-token post-flush Algebraic3 pass must succeed");
-        assert_eq!(out_33.metrics.trunk_online_exchanges, 77);
+        assert_eq!(out_33.metrics.trunk_online_exchanges, out_flush_step.metrics.trunk_online_exchanges + 77);
+        assert_eq!(out_33.metrics.steps, 33);
         let diff_33 = max_abs_diff(clear_last, &out_33.logits);
         assert!(diff_33 < 7.5e-2, "seq=33 post-flush 24L 3PC logits parity diff={diff_33:.4e}");
         assert!(!out_33.evaluators_opened_cleartext_output);

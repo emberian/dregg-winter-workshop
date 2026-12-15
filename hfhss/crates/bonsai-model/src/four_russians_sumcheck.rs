@@ -755,16 +755,22 @@ impl PackedFourRussiansTernary {
     }
 
     /// Mutate one group-128 scale `M[row, group]` and invalidate the cached `Akita` commitment.
-    pub fn set_group_scale_i64(&mut self, row: usize, group: usize, val: i64) {
-        let num_groups = self.cols / PTQ1_0_BLOCK_ELEMS;
-        let idx = row * num_groups + group;
-        if let (Some(ref mut si), Some(ref mut sf)) =
-            (&mut self.group_scales_i64, &mut self.group_scales_fp)
-        {
-            si[idx] = val;
-            sf[idx] = fp_from_i64(val);
-            self.akita_cache = OnceLock::new();
+    /// Reject out-of-range or absent scales before changing either view or cache.
+    pub fn set_group_scale_i64(
+        &mut self, row: usize, group: usize, val: i64,
+    ) -> Result<(), SumcheckVerifyError> {
+        let groups = self.cols / PTQ1_0_BLOCK_ELEMS;
+        if row >= self.rows || group >= groups || val.unsigned_abs() >= PTQ1_0_SCALE_ABS_BOUND {
+            return Err(SumcheckVerifyError::InvalidShape("invalid scale coordinate or magnitude".into()));
         }
+        let (Some(si), Some(sf)) = (&mut self.group_scales_i64, &mut self.group_scales_fp) else {
+            return Err(SumcheckVerifyError::ScaleTableUnavailable);
+        };
+        let idx = row * groups + group;
+        si[idx] = val;
+        sf[idx] = fp_from_i64(val);
+        self.akita_cache = OnceLock::new();
+        Ok(())
     }
 
     /// Lazily build and cache the `Standard128` `Akita` `ColumnKind::Ternary` commitment state ONCE.
@@ -1821,6 +1827,12 @@ fn verify_weight_pcs_opening(
         let num_groups = proof.cols / PTQ1_0_BLOCK_ELEMS;
         let log_g = log2_ceil(num_groups);
         let num_rounds = log_g + log_n;
+        let expected = proof.rows.checked_mul(num_groups).ok_or(SumcheckVerifyError::WeightOpeningMismatch)?;
+        if so.num_groups != num_groups || so.round_polys.len() != num_rounds || log_k < 7
+            || (!so.scales_fp.is_empty() && so.scales_fp.len() != expected)
+        {
+            return Err(SumcheckVerifyError::WeightOpeningMismatch);
+        }
         let scales_fp: &[Fp] = if so.scales_fp.is_empty() {
             scale_source
                 .and_then(|src| src.scales_for(&so.scale_commit))
@@ -1833,11 +1845,7 @@ fn verify_weight_pcs_opening(
             }
             &so.scales_fp
         };
-        if so.num_groups != num_groups
-            || so.round_polys.len() != num_rounds
-            || scales_fp.len() != proof.rows.saturating_mul(num_groups)
-            || log_k < 7
-        {
+        if scales_fp.len() != expected {
             return Err(SumcheckVerifyError::WeightOpeningMismatch);
         }
         transcript.absorb_bytes(b"scale_commit", &so.scale_commit);
@@ -2938,6 +2946,29 @@ mod tests {
         assert!(proof.weight_opening.scale_opening.is_some());
         let mut vt = FourRussiansTranscript::new(b"ptq-scaled");
         verify_matmul_sumcheck_transcript(&mut vt, &proof).unwrap();
+
+        for len in [rows * blocks_per_row - 1, rows * blocks_per_row + 1] {
+            let mut wrong = proof.clone();
+            wrong.weight_opening.scale_opening.as_mut().unwrap().scales_fp.resize(len, Fp::ZERO);
+            let mut vt = FourRussiansTranscript::new(b"ptq-scaled");
+            assert!(matches!(
+                verify_matmul_sumcheck_transcript(&mut vt, &wrong),
+                Err(SumcheckVerifyError::WeightOpeningMismatch)
+            ));
+        }
+        let mut editable = w_ref;
+        let prior = editable.group_scales_i64().unwrap().to_vec();
+        for (row, group, value) in [(0, 2, 1), (rows, 0, 1), (0, 0, i64::MIN),
+            (0, 0, 1i64 << 40), (0, 0, -(1i64 << 40))] {
+            assert!(editable.set_group_scale_i64(row, group, value).is_err());
+            assert_eq!(editable.group_scales_i64().unwrap(), prior.as_slice());
+            assert_eq!(editable.commitment(), wc);
+        }
+        editable.set_group_scale_i64(0, 0, -1).unwrap();
+        assert_eq!(editable.group_scales_fp().unwrap()[0], fp_from_i64(-1));
+        assert_ne!(editable.commitment(), wc);
+        let mut unscaled = PackedFourRussiansTernary::from_trits(rows, cols, &dense).unwrap();
+        assert_eq!(unscaled.set_group_scale_i64(0, 0, 1), Err(SumcheckVerifyError::ScaleTableUnavailable));
 
         // Changing 1 f16 scale byte changes commitment AND breaks verification!
         let mut raw_mut = raw.clone();

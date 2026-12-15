@@ -32,30 +32,20 @@ Publication-grade landscape (`1600pt × 1000pt`) technical posters authored in p
 
 ---
 
+## 5. `$DREGG` Tokenomics — Utility, Demand Drivers & Supply Sinks
+
+**Typst source** [`05-dregg-tokenomics.typ`](05-dregg-tokenomics.typ)
+
+---
+
 ## Reproducible Build Commands (Typst `>= 0.15`)
 
-All three posters share the zero-dependency dark-editorial design primitives in [`_theme.typ`](_theme.typ). From the repository root:
+Run this from the repository root to rebuild every numbered poster. The glob excludes the shared [theme](_theme.typ).
 
 ```bash
-# Poster 01 — $DREGG (XkeTX) Tokenomics & Incentive Flywheel
-typst compile posters/01-tokenomics.typ posters/01-tokenomics.pdf
-typst compile --ppi 200 posters/01-tokenomics.typ posters/01-tokenomics.png
-
-# Poster 02 — On-Chain Solana Flows (Zero Central Infrastructure)
-typst compile posters/02-onchain-flows.typ posters/02-onchain-flows.pdf
-typst compile --ppi 200 posters/02-onchain-flows.typ posters/02-onchain-flows.png
-
-# Poster 03 — Off-Chain Cryptography That Makes It Real (No Hardware TEEs!)
-typst compile posters/03-offchain-crypto.typ posters/03-offchain-crypto.pdf
-typst compile --ppi 200 posters/03-offchain-crypto.typ posters/03-offchain-crypto.png
-```
-
-Or rebuild all three in one loop:
-
-```bash
-for name in 01-tokenomics 02-onchain-flows 03-offchain-crypto; do
-  typst compile "posters/${name}.typ" "posters/${name}.pdf"
-  typst compile --ppi 200 "posters/${name}.typ" "posters/${name}.png"
+for src in dreggference/posters/[0-9][0-9]-*.typ; do
+  typst compile "$src" "${src%.typ}.pdf" || exit 1
+  typst compile --ppi 200 "$src" "${src%.typ}.png" || exit 1
 done
 ```
 

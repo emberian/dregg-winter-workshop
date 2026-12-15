@@ -116,6 +116,15 @@ pub const TLS13_APP_DATA_CONTENT_TYPE: u8 = 0x17;
 /// RFC 8446 §5.2 TLS 1.3 legacy record version (`0x0303`).
 pub const TLS13_LEGACY_VERSION: [u8; 2] = [0x03, 0x03];
 
+/// Maximum TLS 1.3 ciphertext payload, including the authentication tag (RFC 8446 §5.2).
+pub const TLS13_MAX_RECORD_PAYLOAD: usize = (1 << 14) + 256;
+
+/// Word-spine application limits, also enforced for free-key RFC 8439 statements.
+/// Each proof covers one record. AAD may be arbitrary bytes up to one payload in size.
+pub const WORD_MAX_CIPHERTEXT_BYTES: usize = TLS13_MAX_RECORD_PAYLOAD - 16;
+/// TLS uses five AAD bytes. The free-key API also supports non-TLS AAD.
+pub const WORD_MAX_AAD_BYTES: usize = TLS13_MAX_RECORD_PAYLOAD;
+
 /// Maximum canonical `price_e6` (`10^16 - 1`).
 pub const MAX_PRICE_E6: u64 = 9_999_999_999_999_999;
 
@@ -153,13 +162,43 @@ pub enum ZkTlsError {
     Serialization(&'static str),
 }
 
+fn check_word_record_lengths(aad_len: usize, ct_len: usize, pt_len: usize) -> Result<(), ZkTlsError> {
+    if ct_len != pt_len {
+        return Err(ZkTlsError::InvalidStatement(format!("pt_len {pt_len} != ct.len() {ct_len}")));
+    }
+    // Counter zero derives the Poly1305 key. Encryption starts at counter one.
+    if u32::try_from(ct_len.div_ceil(64)).is_err() {
+        return Err(ZkTlsError::InvalidShape("ChaCha20 encryption counter exhausted".into()));
+    }
+    if ct_len > WORD_MAX_CIPHERTEXT_BYTES || aad_len > WORD_MAX_AAD_BYTES {
+        return Err(ZkTlsError::InvalidShape(format!(
+            "word record exceeds {WORD_MAX_CIPHERTEXT_BYTES} ciphertext bytes or {WORD_MAX_AAD_BYTES} AAD bytes"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn word_record_limits_cover_header_and_circuit_boundaries() {
+    let max = WORD_MAX_CIPHERTEXT_BYTES;
+    assert_eq!(tls13_record_aad(max).unwrap(), [0x17, 3, 3, 0x41, 0]);
+    assert!(check_word_record_lengths(WORD_MAX_AAD_BYTES, max, max).is_ok());
+    assert!(check_word_record_lengths(WORD_MAX_AAD_BYTES + 1, 0, 0).is_err());
+    assert!(check_word_record_lengths(5, max, max - 1).is_err());
+    for len in [max + 1, usize::MAX] {
+        assert!(tls13_record_aad(len).is_err());
+        assert!(check_word_record_lengths(5, len, len).is_err());
+    }
+}
+
 /// Construct the canonical 5-byte RFC 8446 §5.2 TLS 1.3 `TLSCiphertext` AAD header
 /// `[0x17, 0x03, 0x03, len_hi, len_lo]` where `len = inner_pt_bytes + 16`.
 pub fn tls13_record_aad(inner_pt_bytes: usize) -> Result<[u8; 5], ZkTlsError> {
     let record_len = inner_pt_bytes
         .checked_add(16)
-        .filter(|&n| n <= u16::MAX as usize)
-        .ok_or_else(|| ZkTlsError::InvalidShape("TLS 1.3 record length exceeds u16::MAX".into()))?;
+        .filter(|&n| n <= TLS13_MAX_RECORD_PAYLOAD)
+        .ok_or_else(|| ZkTlsError::InvalidShape("TLS 1.3 record length exceeds 2^14 + 256".into()))?;
     Ok([
         TLS13_APP_DATA_CONTENT_TYPE,
         TLS13_LEGACY_VERSION[0],
@@ -1055,7 +1094,8 @@ fn check_printable_ranges(ranges: &[Range<usize>], pt_len: usize) -> Result<(), 
 /// Prove an RFC 8439 / TLS 1.3 `ChaCha20-Poly1305` record natively on the unified word-spine
 /// (`WordAndCo` 64-bit ChaCha20 + Poly1305 reduction + `IntMulCo` `FixedBase` `IntMul130`
 /// + `Wiring`), hiding `(key, otk, pt)` under `profile` ([`BinZkProfile::Everyday80`] or
-/// [`BinZkProfile::Standard128`]).
+/// [`BinZkProfile::Standard128`]). All word-spine proofs and verifications enforce
+/// [`WORD_MAX_CIPHERTEXT_BYTES`] and [`WORD_MAX_AAD_BYTES`].
 #[allow(clippy::too_many_arguments)]
 pub fn prove_tls_record_word_spine(
     key: &[u8; 32],
@@ -1128,6 +1168,7 @@ pub(crate) fn prove_word_spine_with(
     rng: &mut XofRng,
 ) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
     let SpineOptions { reveals, printable, json_hidden, equal_bytes, .. } = *options;
+    check_word_record_lengths(aad.len(), ct.len(), pt.len())?;
     let (key, nonce, bound) = match keying {
         RecordKeying::Free { key, nonce } => (*key, *nonce, None),
         RecordKeying::Tls13 { handshake_secret, binding } => {
@@ -1150,13 +1191,6 @@ pub(crate) fn prove_word_spine_with(
     }
     if reveals.iter().any(|&(offset, slice)| &pt[offset..offset + slice.len()] != slice) {
         return Err(ZkTlsError::Witness("a revealed slice is not what the plaintext carries".into()));
-    }
-    if pt.len() != ct.len() {
-        return Err(ZkTlsError::InvalidStatement(format!(
-            "plaintext length {} != ciphertext length {}",
-            pt.len(),
-            ct.len()
-        )));
     }
     let (expected_ct, expected_tag) = chacha20_poly1305_encrypt(key, nonce, aad, pt);
     if expected_ct.as_slice() != ct || &expected_tag != tag {
@@ -1499,12 +1533,7 @@ pub(crate) fn verify_word_spine_with(
         RecordKeyingStatement::Free { nonce } => (*nonce, None),
         RecordKeyingStatement::Tls13 { binding } => ([0u8; 12], Some(binding)),
     };
-    if pt_len != ct.len() {
-        return Err(ZkTlsError::InvalidStatement(format!(
-            "pt_len {pt_len} != ct.len() {}",
-            ct.len()
-        )));
-    }
+    check_word_record_lengths(aad.len(), ct.len(), pt_len)?;
     check_reveal_ranges(reveals, pt_len)?;
     if equal_bytes.iter().any(|&(a, b)| a >= pt_len || b >= pt_len) {
         return Err(ZkTlsError::InvalidStatement("plaintext equality outside the record".into()));
@@ -1572,6 +1601,7 @@ pub(crate) fn verify_word_spine_with(
 /// Summary geometry of the native word-spine ChaCha20-Poly1305 circuit for `(aad, ct)`:
 /// `(word_count, word_entries, poly_steps, spine_bit_vars)`.
 pub fn word_chacha_poly_stats(aad: &[u8], ct: &[u8]) -> Result<(usize, usize, usize, usize), ZkTlsError> {
+    check_word_record_lengths(aad.len(), ct.len(), ct.len())?;
     let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, &[], &[], None);
     let n_poly = wlayout.poly_steps.len();
     let log_n = n_poly.max(4).next_power_of_two().trailing_zeros() as usize;
