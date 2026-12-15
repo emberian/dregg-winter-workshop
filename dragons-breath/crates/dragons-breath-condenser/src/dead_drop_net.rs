@@ -1743,7 +1743,9 @@ fn post_pinned_leg(
 /// next probe; a receipt is returned only when both replicas accepted the identical entry. Any
 /// leg that landed alone is reconciled into the other replica, or cleared, before the epoch
 /// freezes, and never shifts another entry's slot.
-fn post_replicated_at(
+/// Callers resuming an interrupted upload must supply the original epoch and
+/// exact sealed bytes. A spent admission credential may require reconciliation.
+pub fn post_replicated_at(
     replicas: [SocketAddr; 2],
     credential: Option<&[u8]>,
     epoch: u64,
