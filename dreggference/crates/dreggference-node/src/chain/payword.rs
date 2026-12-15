@@ -98,20 +98,99 @@ fn save(path: &Path, s: &State) -> Result<(), ChainError> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Submit the proof and invoke opcode 102.
+    Settle,
+    /// Abandon staging only. No channel payment or refund.
+    CloseStage,
+}
+
+pub use dreggference_sdk::pool_tab::payword::sbf_key_digest;
+
 impl Job {
+    pub fn route(&self) -> Route {
+        self.route
+    }
+
+    pub fn memo_hash(&self) -> [u8; 32] {
+        self.route.memo_hash
+    }
+
+    /// Check a persisted job before committing sponsor funds. This also
+    /// checks that the saved route and the envelope digest match the proof.
+    pub fn verify(&self) -> Result<(), ChainError> {
+        use dsig_solana_wire::prover::{verify_solana_slab_host, ProvedSlab};
+        let (a, root) = self.statement()?;
+        a.to_public(
+            self.scope,
+            self.route
+                .binding(&self.scope, a.expiry_slot, a.settle_mode),
+        )
+        .check_onchain_invariants(a.expiry_slot)
+        .map_err(|_| bad("invalid settlement"))?;
+        let (vk, _) = pool5_payword_d12_vk();
+        verify_solana_slab_host(
+            vk,
+            &ProvedSlab {
+                proof_bytes: self.proof.clone(),
+                statements_root: root,
+                vk_digest: sbf_key_digest(),
+                batch_count: 1,
+                security_tier: self.tier,
+            },
+        )
+        .map_err(|_| bad("invalid saved PayWord proof"))
+    }
+
+    fn statement(&self) -> Result<(Args, [u8; 32]), ChainError> {
+        let a = Args::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
+            .ok_or_else(|| bad("payword arguments"))?;
+        let r = self.route;
+        if !matches!(self.tier, 1 | 2)
+            || a.memo_hash != r.memo_hash
+            || self.args != a.encode_bytes()
+        {
+            return Err(bad("incorrect route or tier"));
+        }
+        let binding = r.binding(&self.scope, a.expiry_slot, a.settle_mode);
+        Ok((a, a.to_public(self.scope, binding).statements_root()))
+    }
+
+    /// Drive the same journal until terminal, waiting for expiry, or out
+    /// of polls. Each poll starts at most one new packet. Transport errors
+    /// return to the caller with the pending packet already persisted.
+    pub fn run(
+        &self,
+        rpc: &mut RpcChainClient,
+        payer: &dyn Signer,
+        journal: &Path,
+        action: Action,
+        polls: std::num::NonZeroUsize,
+        mut observe: impl FnMut(&Progress),
+    ) -> Result<Progress, ChainError> {
+        if action == Action::Settle {
+            self.verify()?;
+        }
+        for i in 1..=polls.get() {
+            let progress = self.drive(rpc, payer, journal, action == Action::CloseStage)?;
+            observe(&progress);
+            if i == polls.get() || !matches!(progress, Progress::Pending(_) | Progress::Advanced(_))
+            {
+                return Ok(progress);
+            }
+            if matches!(progress, Progress::Pending(_)) {
+                std::thread::sleep(Duration::from_millis(450));
+            }
+        }
+        unreachable!("nonzero poll budget")
+    }
+
     pub fn prove(
         route: Route,
         witness: &Pool5PayWordSettleWitness,
         tier: SolanaSecurityTier,
     ) -> Result<Self, ChainError> {
-        if witness.depth != POOL5_QUAD_DEPTH
-            || !matches!(
-                tier,
-                SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128
-            )
-        {
-            return Err(bad("expected D12 Solana tier"));
-        }
         let mut w = witness.clone();
         let mode = if w.k == 0 {
             PAYWORD_SETTLE_MODE_REFUND
@@ -119,7 +198,7 @@ impl Job {
             PAYWORD_SETTLE_MODE_TICKS
         };
         w.binding = route.binding(&w.pool_scope, w.terms.expiry_slot, mode);
-        let (p, proof) = prove_pool5_payword_settle_os(&w, tier)
+        let (p, proof) = dreggference_sdk::pool_tab::payword::prove_sbf(&w, tier)
             .map_err(|e| bad(&format!("PayWord proof: {e:?}")))?;
         let args = Args {
             pool_root: p.pool_root,
@@ -211,6 +290,21 @@ impl Job {
             return Err(bad("different job or signer"));
         }
         if let Some(signature) = s.settled {
+            // Confirmation is reversible. Recheck the exact receipt when
+            // resuming a completed journal, never infer it from a nullifier.
+            let result = rpc.rpc_call(
+                "getSignatureStatuses",
+                json!([[signature],{"searchTransactionHistory":true}]),
+            )?;
+            let status = &result["value"][0];
+            if !matches!(
+                status["confirmationStatus"].as_str(),
+                Some("confirmed" | "finalized")
+            ) || status["slot"].as_u64() != Some(s.slot)
+                || status.get("err") != Some(&Value::Null)
+            {
+                return Err(bad("saved settlement no longer confirmed"));
+            }
             return Ok(Progress::Confirmed {
                 signature,
                 slot: s.slot,
@@ -225,16 +319,11 @@ impl Job {
         let verifier = Address::from(r.verifier);
         let vk = Address::from(r.vk);
         let stage = zk_stage_pda(&verifier, &writer, &salt);
-        let args = Args::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
-            .ok_or_else(|| bad("payword arguments"))?;
+        let (args, root) = self.statement()?;
         let stmt = args.to_public(
             self.scope,
             r.binding(&self.scope, args.expiry_slot, args.settle_mode),
         );
-        if args.memo_hash != r.memo_hash || self.args != args.encode_bytes() {
-            return Err(bad("incorrect route"));
-        }
-        let root = stmt.statements_root();
         let app = Address::from(r.program);
         let consumer = ix_settle_or_refund_pool5_payword(
             &app,
@@ -264,7 +353,7 @@ impl Job {
                 || &d[..8] != STAGE_MAGIC
                 || &d[STAGE_WRITER..STAGE_VK_KEY] != writer.as_ref()
                 || &d[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.as_ref()
-                || d[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != pool5_payword_d12_vk().1
+                || d[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != sbf_key_digest()
                 || d[STAGE_STATEMENTS_ROOT..STAGE_TIER] != root
                 || d[STAGE_TIER] != self.tier
             {
@@ -293,7 +382,8 @@ impl Job {
                 .filter(|x| x.owner == app)
                 .and_then(|x| Pool5State::load(&x.data))
                 .ok_or_else(|| bad("missing Pool5"))?;
-            let (payload, key) = pool5_payword_d12_vk();
+            let (payload, _) = pool5_payword_d12_vk();
+            let key = &sbf_key_digest();
             if usize::from(pool.depth()) != POOL5_QUAD_DEPTH
                 || pool.pool_id() != &r.pool_id
                 || pool.pool_scope(&r.program) != self.scope
@@ -309,7 +399,7 @@ impl Job {
             }
             stmt.check_onchain_invariants(slot)
                 .map_err(|_| bad("invalid settlement"))?;
-            if (s.uploaded == 0) != data.is_none() {
+            if s.uploaded != 0 && data.is_none() {
                 return Err(bad("stage and journal disagree"));
             }
             if data.is_none() {
@@ -346,12 +436,7 @@ impl Job {
                         1,
                     )
                     .ok_or_else(|| bad("stage plan"))?;
-                    (
-                        Kind::Upload,
-                        plan.into_iter()
-                            .nth(s.uploaded)
-                            .ok_or_else(|| bad("upload exhausted"))?,
-                    )
+                    (Kind::Upload, next_upload(plan, data)?)
                 }
             }
         };
@@ -386,6 +471,36 @@ impl Job {
         save(path, &s)?;
         broadcast(rpc, s.pending.as_ref().unwrap())
     }
+}
+
+// A lost status can leave the chain ahead of the local counter. Every
+// planned packet writes at least one byte and grow-only instructions
+// have just the five-byte header. Resume at the exact next write.
+fn next_upload(
+    plan: Vec<Vec<Instruction>>,
+    data: Option<&[u8]>,
+) -> Result<Vec<Instruction>, ChainError> {
+    let written = match data {
+        None => 0,
+        Some(d) if d.get(STAGE_PHASE) == Some(&PHASE_WRITING) => {
+            let bytes = d
+                .get(STAGE_WRITTEN..STAGE_WRITTEN + 4)
+                .ok_or_else(|| bad("missing upload cursor"))?;
+            u32::from_le_bytes(bytes.try_into().unwrap())
+        }
+        _ => return Err(bad("unexpected stage phase")),
+    };
+    if data.is_some() && written == 0 {
+        return Err(bad("stage missing first write"));
+    }
+    plan.into_iter()
+        .find(|packet| {
+            packet
+                .iter()
+                .find(|ix| ix.data.len() > 5 && ix.data[0] == OP_WRITE_STAGE)
+                .is_some_and(|ix| ix.data[1..5] == written.to_le_bytes())
+        })
+        .ok_or_else(|| bad("stage cursor outside packet plan"))
 }
 
 // Use a common bank and one slice length for the whole batch. The pool
@@ -514,3 +629,6 @@ fn reconcile(
     save(path, s)?;
     Ok(progress)
 }
+
+#[cfg(test)]
+mod tests;
