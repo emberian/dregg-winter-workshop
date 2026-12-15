@@ -218,6 +218,35 @@ impl BeltLatch {
         &self.history
     }
 
+    /// Rebuild a single-signer latch from retained outbound records.
+    /// The expected tip must come from a trusted, current checkpoint.
+    /// A valid signature chain alone cannot distinguish a stale prefix.
+    pub fn from_signed_history(
+        lair_id: LairId,
+        genesis_head: Digest50,
+        expected_tip: (u64, Digest50),
+        expected_pk: &[u8; MLDSA44_PK_LEN],
+        history: Vec<BeltLatchEntry>,
+    ) -> Result<Self, LairError> {
+        let next_seq = u64::try_from(history.len()).map_err(|_| LairError::LatchSequenceExhausted)?;
+        if next_seq != expected_tip.0 {
+            return Err(LairError::Host("latch length differs from checkpoint".into()));
+        }
+        let mut head = genesis_head;
+        for (i, entry) in history.iter().enumerate() {
+            if entry.lair_id != lair_id || entry.seq != i as u64 || entry.prev_head != head
+                || !entry.verify(expected_pk)
+            {
+                return Err(LairError::Host("inconsistent signed latch history".into()));
+            }
+            head = entry.next_head;
+        }
+        if head != expected_tip.1 {
+            return Err(LairError::Host("latch head differs from checkpoint".into()));
+        }
+        Ok(Self { lair_id, next_seq, head, history })
+    }
+
     /// Monotonically advance the latch by one FIPS 204 `ML-DSA-44`-signed outbound commitment.
     pub fn emit(
         &mut self,
@@ -267,6 +296,13 @@ pub struct RatchetBounty {
     pub authorized_turn: AuthorizedCellTurn,
     pub in_witnesses: Vec<Pool5NoteSpendInput>,
     pub bus_salt: [u8; 32],
+}
+
+fn ratchet_bounty_digest(receipt: &Pool5CellPortReceipt) -> Digest50 {
+    digest50(
+        b"lair.ratchet.bounty.v1",
+        &[&receipt.bus_commit48, &receipt.journal_head, &receipt.post_state_commit],
+    )
 }
 
 /// What [`Lair::ratchet_optimize_class`] did: the host's verdict on the ratchet and, when a
@@ -348,19 +384,24 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
         notify_stream_id: Option<u64>,
         now_era: u64,
     ) -> Result<(Pool5CellPortReceipt, BeltLatchEntry), LairError> {
+        if let Some(stream) = notify_stream_id.and_then(|id| self.streams.get(&id)) {
+            stream.sequence_after_append()?;
+        }
         let ledger = self
             .pool5
             .as_mut()
             .ok_or(LairError::Pool5LedgerNotAttached)?;
-        let rcpt = ledger.settle_cell_port_turn(port, authorized_turn, in_witnesses, bus_salt)?;
+        let (rcpt, commit) = ledger.prepare_cell_port_turn(port, authorized_turn, in_witnesses, bus_salt)?;
         let digest = digest50(
             b"lair.pool5.receipt.v1",
             &[&rcpt.bus_commit48, &rcpt.journal_head, &rcpt.post_state_commit],
         );
         let latch_entry = self.latch.emit(signer, digest)?;
+        commit();
         if let Some(sid) = notify_stream_id {
             let stream = self.open_event_stream(sid);
-            let _ = stream.append(now_era, [rcpt.seq, port.cell_id.0, port.cell_id.1, 1]);
+            stream.append(now_era, [rcpt.seq, port.cell_id.0, port.cell_id.1, 1])
+                .expect("preflighted sequence under exclusive borrow");
         }
         Ok((rcpt, latch_entry))
     }
@@ -372,7 +413,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
     /// (`FloorChecker::check_preserves`), and to a measure at least the class's drop below the
     /// current one; when the class's `ratchet_min_drop` is positive the caller need not be the
     /// controller. The bounty is all-or-nothing with the ratchet: its terms are checked and its
-    /// cell turn is settled on a staged copy of the ledger before the ratchet is submitted, and the
+    /// cell turn is prepared under an exclusive ledger borrow before submission, and the
     /// host calls the latch only after all refusal checks. A latch error leaves the class, host
     /// journal and ledger untouched, so the identical call can be retried. A refused ratchet
     /// records only the refusal and signs nothing.
@@ -398,32 +439,29 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
                 if new_measure > b.max_new_measure {
                     return Err(LairError::BountyTermsUnmet("new measure above the bounty target"));
                 }
-                let mut ledger = self
+                let ledger = self
                     .pool5
-                    .clone()
+                    .as_mut()
                     .ok_or(LairError::Pool5LedgerNotAttached)?;
-                let rcpt = ledger.settle_cell_port_turn(
+                let (rcpt, commit) = ledger.prepare_cell_port_turn(
                     &b.port,
                     &b.authorized_turn,
                     &b.in_witnesses,
                     &b.bus_salt,
                 )?;
-                Some((ledger, rcpt, b.max_new_measure))
+                Some((commit, rcpt, b.max_new_measure))
             }
         };
         let mut bounty = None;
         let submitted = self.bushel.ratchet_bushel_vk_with(call, |next| {
-            if let Some((ledger, rcpt, max_measure)) = staged {
+            if let Some((commit, rcpt, max_measure)) = staged {
                 // Bind the payout to the measure the host will actually install.
                 if next.current_measure > max_measure {
                     return Err(LairError::BountyTermsUnmet("new measure above the bounty target"));
                 }
-                let digest = digest50(
-                    b"lair.ratchet.bounty.v1",
-                    &[&rcpt.bus_commit48, &rcpt.journal_head, &rcpt.post_state_commit],
-                );
+                let digest = ratchet_bounty_digest(&rcpt);
                 let latch_entry = self.latch.emit(signer, digest)?;
-                self.pool5 = Some(ledger);
+                commit();
                 bounty = Some((rcpt, latch_entry));
             }
             Ok(())
@@ -445,12 +483,13 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
     where
         P: FnOnce(&[u8; 32], &[u8; 32]) -> bool,
     {
-        let rcpt = portal.execute_anchorcall(frame, eternal_wit, mortal_wits, verify_kernel_proof)?;
+        let (rcpt, commit) = portal.prepare_anchorcall(frame, eternal_wit, mortal_wits, verify_kernel_proof)?;
         let dig = digest50(
             b"lair.anchorcall.receipt.v1",
             &[&rcpt.statement_digest, &rcpt.post_state_root, &rcpt.post_eternal_gap_root],
         );
         let latch_entry = self.latch.emit(signer, dig)?;
+        commit();
         Ok((rcpt, latch_entry))
     }
 
@@ -577,6 +616,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
 mod tests {
     mod interchain;
     mod funded_upgrade;
+    mod settlement;
     mod upgrade_live;
     mod upgrade_policy;
 
@@ -743,20 +783,20 @@ mod tests {
         })
     }
 
+    struct OfflineSigner<'a>(&'a MlDsa44VatSigner, std::cell::Cell<u32>);
+    impl WormholeSigner for OfflineSigner<'_> {
+        fn public_key(&self) -> [u8; MLDSA44_PK_LEN] {
+            self.0.public_key()
+        }
+        fn sign(&self, _: &[u8], _: &[u8]) -> Result<[u8; MLDSA44_SIG_LEN], CapTpError> {
+            self.1.set(self.1.get() + 1);
+            Err(CapTpError::SigningFailed)
+        }
+    }
+
     #[test]
     fn lair_ratchet_bounty_signing_failure_is_atomic_and_retryable() {
         use crate::bushel_host::{AuthFailure, MethodEntry, Refusal};
-
-        struct OfflineSigner<'a>(&'a MlDsa44VatSigner, std::cell::Cell<u32>);
-        impl WormholeSigner for OfflineSigner<'_> {
-            fn public_key(&self) -> [u8; MLDSA44_PK_LEN] {
-                self.0.public_key()
-            }
-            fn sign(&self, _: &[u8], _: &[u8]) -> Result<[u8; MLDSA44_SIG_LEN], CapTpError> {
-                self.1.set(self.1.get() + 1);
-                Err(CapTpError::SigningFailed)
-            }
-        }
 
         let (mut lair, signer, k) = registered_ratchet_lair();
         let (ledger, bounty) = funded_ratchet_bounty(&signer);

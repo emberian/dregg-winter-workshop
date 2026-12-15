@@ -621,6 +621,23 @@ impl AnchorPortalHost {
     where
         F: FnOnce(&[u8; 32], &[u8; 32]) -> bool,
     {
+        let (receipt, commit) = self.prepare_anchorcall(frame, eternal_wit, mortal_wits, verify_vk_kernel)?;
+        commit();
+        Ok(receipt)
+    }
+
+    /// Retain the staged portal update while a Lair signs the receipt.
+    /// Validation is complete before returning the infallible commit.
+    pub(crate) fn prepare_anchorcall<'a, F>(
+        &'a mut self,
+        frame: &AnchorcallFrame,
+        eternal_wit: Option<&BatchInsertWitness>,
+        mortal_wits: &BTreeMap<u64, BatchInsertWitness>,
+        verify_vk_kernel: F,
+    ) -> Result<(AnchorcallReceipt, impl FnOnce() + use<'a, F>), AnchorPowercallError>
+    where
+        F: FnOnce(&[u8; 32], &[u8; 32]) -> bool,
+    {
         if is_zero_32(&frame.vk_kernel) {
             return Err(AnchorPowercallError::ZeroSentinel("vk_kernel"));
         }
@@ -795,34 +812,36 @@ impl AnchorPortalHost {
         let mut staged_tct = self.tct.clone();
         let post_state_root = staged_tct.append_batch(&frame.emit_commits.commitments);
 
-        // Commit ALL staged state atomically!
+        // Prepare the receipt against the staged roots.
         let eternal_burned = eternal_nfs.len();
         let mortal_burned = frame.burn_nullifiers.len() - eternal_burned;
         let commits_emitted = frame.emit_commits.commitments.len();
 
-        self.nullifier_validator = staged_val;
-        if let Some(m) = staged_mirror {
-            self.prover_eternal_mirror = Some(m);
-        }
-        self.tct = staged_tct;
-        self.vault_reserves = staged_reserves;
-        self.recent_roots.push_back((cur_era, post_state_root));
-        while self.recent_roots.len() > self.max_recent_roots {
-            self.recent_roots.pop_front();
-        }
-        if !is_zero_32(&frame.host_io.public_ptlc_signal_digest) {
-            self.emitted_ptlc_signals.insert(frame.host_io.public_ptlc_signal_digest);
-        }
-
-        Ok(AnchorcallReceipt {
+        let receipt = AnchorcallReceipt {
             statement_digest: stmt_digest,
             post_state_root,
-            post_eternal_gap_root: self.eternal_gap_root(),
-            post_mortal_wheel_commit: self.mortal_wheel_commit(),
+            post_eternal_gap_root: staged_val.eternal_gap_root(),
+            post_mortal_wheel_commit: staged_val.mortal_wheel_commit(),
             eternal_burned,
             mortal_burned,
             commits_emitted,
-        })
+        };
+        let signal = frame.host_io.public_ptlc_signal_digest;
+        Ok((receipt, move || {
+            self.nullifier_validator = staged_val;
+            if let Some(m) = staged_mirror {
+                self.prover_eternal_mirror = Some(m);
+            }
+            self.tct = staged_tct;
+            self.vault_reserves = staged_reserves;
+            self.recent_roots.push_back((cur_era, post_state_root));
+            while self.recent_roots.len() > self.max_recent_roots {
+                self.recent_roots.pop_front();
+            }
+            if !is_zero_32(&signal) {
+                self.emitted_ptlc_signals.insert(signal);
+            }
+        }))
     }
 
     // ---------------------------------------------------------------------------------------------

@@ -1,5 +1,9 @@
 //! Same proposed table and proof bytes, independent hosts and authority.
-use super::upgrade_policy::{METHODS, Requirement, UpgradePolicy, bundle};
+mod restart;
+
+use super::upgrade_policy::{
+    MAX_NEW_MEASURE, METHODS, MIN_DROP, Requirement, UpgradePolicy, bundle,
+};
 use super::*;
 use crate::bushel_host::{
     CallAuthority, CallEvidence, MetaRefusal, MethodEntry, Refusal, TabParams, host_bound_message,
@@ -45,33 +49,26 @@ fn sign(
     c
 }
 
-fn setup(id: u8, policy: Requirement, genesis: &FloorCert) -> (Home, MacKeyring, MlDsa44VatSigner) {
+fn bare(id: u8, policy: Requirement) -> (Home, MacKeyring, MlDsa44VatSigner) {
     let mut keys = MacKeyring::new();
     for who in [ADMIN, CUSTOMER, CONTRIBUTOR] {
         keys.enroll(who, [id ^ who as u8; 32]);
     }
     let signer = MlDsa44VatSigner::from_seed([id; 32]);
-    let class = MetaState {
-        vk: table_digest(&genesis.table),
+    let meta = MetaState {
+        vk: table_digest(&[]),
         floor_spec: ZkLeanFloor::upgrade_gate().unwrap().digest,
         controller: ADMIN,
         default_domain: Some(OrderingDomain::LocalPeer),
         min_conservation_grade: CertGrade::ImmediateZk,
         transfer_hook: None,
-        method_table: genesis.table.clone(),
+        method_table: vec![],
         layout: LAYOUT,
         layout_epoch: 0,
-        ratchet_min_drop: Some(8),
-        current_measure: 9,
-    };
-    let meta = MetaState {
-        vk: table_digest(&[]),
-        method_table: vec![],
         ratchet_min_drop: None,
         current_measure: 0,
-        ..class.clone()
     };
-    let host = BushelHost::new(
+    let mut host = BushelHost::new(
         keys.clone(),
         UpgradePolicy::new(policy),
         meta,
@@ -81,7 +78,25 @@ fn setup(id: u8, policy: Requirement, genesis: &FloorCert) -> (Home, MacKeyring,
         },
     )
     .with_host_id([id; 32]);
-    let mut home = Lair::new(id.into(), ADMIN, signer.public_key(), host);
+    // Snapshot import requires the payment ledger to share the host domain.
+    assert!(host.bind_pay_vaults(*host.host_id()));
+    let home = Lair::new(id.into(), ADMIN, signer.public_key(), host);
+    (home, keys, signer)
+}
+
+fn setup(id: u8, policy: Requirement, genesis: &FloorCert) -> (Home, MacKeyring, MlDsa44VatSigner) {
+    let (mut home, keys, signer) = bare(id, policy);
+    let class = MetaState {
+        vk: table_digest(&genesis.table),
+        method_table: genesis.table.clone(),
+        ratchet_min_drop: Some(MIN_DROP),
+        current_measure: home
+            .bushel
+            .floor_checker()
+            .measure_of(&table_digest(&genesis.table)),
+        ..home.bushel.class(META_BUSHEL_ID).unwrap().clone()
+    };
+    assert_eq!(class.current_measure, 9);
     let reg = sign(
         &home,
         &keys,
@@ -131,6 +146,26 @@ fn candidate(home: &Home, k: &MacKeyring, table: &[MethodEntry], cert: Vec<u8>) 
     )
 }
 
+// Both cell authorities are fixed before committing the first checkpoint.
+fn funded(anchor: &MlDsa44VatSigner) -> (UnifiedPool5CellLedger, RatchetBounty) {
+    let (mut ledger, mut bounty) = funded_ratchet_bounty(anchor);
+    bounty.max_new_measure = MAX_NEW_MEASURE;
+    let signer = MlDsa44VatSigner::from_seed([0x32; 32]);
+    let cell = (CLASS, 9);
+    let leaf = |v| {
+        PrefixRadixUmem::Leaf(UmemRegionSlot::ConfluentJoin {
+            carrier_digest: [v; 50],
+        })
+    };
+    let pre = PrefixRadixUmem::branch(leaf(11), leaf(12));
+    ledger.register_cell(
+        cell,
+        pre.root(),
+        CellAuthorityPolicy::MlDsa44Key(signer.public_key()),
+    );
+    (ledger, bounty)
+}
+
 // Spend the minted output through a second cell controlled by the contributor.
 // The sponsor supplies neither a new authorization nor additional value.
 fn spend(
@@ -164,11 +199,7 @@ fn spend(
     };
     let pre = PrefixRadixUmem::branch(leaf(11), leaf(12));
     let post = PrefixRadixUmem::branch(leaf(13), leaf(12));
-    ledger.register_cell(
-        cell,
-        pre.root(),
-        CellAuthorityPolicy::MlDsa44Key(signer.public_key()),
-    );
+    assert_eq!(ledger.cell_root(cell), Some(pre.root()));
     let spine =
         BlindFrameSpine::of_step(cell, &BitPrefix::from_bits([false]), &pre, &post, None).unwrap();
     let turn = AuthorizedCellTurn::sign_mldsa44(
@@ -244,8 +275,7 @@ fn two_lairs_and_one_bounty() {
         .run(&original.vk, false, 13, 2, 8)
         .unwrap();
     assert_eq!(expected, (false, 5));
-    let (ledger, mut bounty) = funded_ratchet_bounty(&anchor);
-    bounty.max_new_measure = 1;
+    let (ledger, bounty) = funded(&anchor);
     let funded_root = ledger.pool_root();
     a.attach_pool5_ledger(ledger);
 

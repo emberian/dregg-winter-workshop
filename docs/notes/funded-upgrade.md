@@ -93,3 +93,51 @@ scripts/check-funded-upgrade "$TEST_BINARY" --producer target/debug/examples/upg
 
 Reuse the printed certificate directory with `--certs DIR` in place
 of `--producer PATH`. Every run creates new hosts and rechecks the evidence.
+
+## Reboot at each boundary
+
+[The restart control](../../scripts/check-funded-recovery) runs the paid
+path in five fresh processes. The first two take the original and new
+certificates, then just the new one. Later processes have no certificate
+files. The test reconstructs the same local keys and funded genesis,
+including both cell registrations. A fresh process does not reproduce the
+Catena proof or replay a prior payout. It authenticates the persisted host,
+ledger and signed latch as one object against the supervisor's current pin.
+
+| Cut after | Canonical bytes | Pool5 portion | Image bytes | Required proof object |
+|---|---:|---:|---:|---:|
+| Parking and refused installation | 48,705 | 76 | 2,874 | 45,868 B |
+| Successful installation and award | 51,035 | 266 | 5,204 | Same 45,868 B |
+| Delivery | 4,983 | 266 | 4,984 | None |
+| Contributor spend | 5,173 | 456 | 5,174 | None |
+
+Image bytes include a storage tag. The parked proof is stored once under
+its hash. The supervisor restores the exact canonical bytes, checks their
+digest and only advances the 33-byte head after a successful worker exit
+and durable image write. In the latest-only run a missing proof blocked
+delivery without changing the head. Supplying that object enabled delivery.
+Spending and final audit worked with only the current image, trusted head
+and local setup. A changed image failed.
+
+The [Pool5 codec](../../panzk/crates/panzk-zkvm/src/pool5_cell_port/snapshot.rs)
+replays committed public turns relative to an independently trusted funded
+prefix. It supports fixed ML-DSA cell authorities and no subsequent external
+deposits. A signed latch chain also needs its current tip. The host checks
+its deployment domain, local admission policy, class sequence and exact
+bounty. The [tests](../../panzk/crates/panzk-zkvm/src/lair/tests/settlement.rs)
+check that failed signatures leave ordinary Pool5 settlement and Anchorcall
+effects retryable. Bountied ratchets reuse prepared turns without cloning
+the whole ledger.
+
+This is a local single-writer model. It does not cover other active vat
+state, distributed commit, or rollback of the trusted supervisor itself.
+Publishing external effects before the checkpoint becomes durable would
+require an additional protocol. The fixture reconstructs signing keys and
+the funded prefix locally. It does not provide a key custody system.
+
+```sh
+scripts/check-funded-recovery "$TEST_BINARY" "$CERTS"
+store=$(mktemp -d)
+scripts/check-funded-upgrade "$TEST_BINARY" --certs "$CERTS" --restart "$store" --through 2
+scripts/check-funded-upgrade "$TEST_BINARY" --restart "$store"
+```
