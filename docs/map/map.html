@@ -280,7 +280,7 @@
 
 <header class="topbar">
   <div class="brand">
-    <h1>Dregg Winter Workshop Atlas <span class="pill-date">2026-12-13</span></h1>
+    <h1>Dregg Winter Workshop Atlas <span class="pill-date">2026-12-14</span></h1>
     <div class="sub">Post-Quantum Proofs · Semantic zkVM · 4-Tier PQ Encryption · AI &amp; Gaming · Mycelial Seams</div>
   </div>
   <nav class="tabs" role="tablist" aria-label="Atlas sections">
@@ -321,7 +321,7 @@
     </div>
     <div class="noun-card" style="border-left:3px solid var(--teal);">
       <div class="n-top"><span>Powercalls</span><span class="badge b-mpc">Upcall · L1 Contract → DreggOS</span></div>
-      <div class="n-desc">Upcalls from host smart contracts into a verified <code>DreggOS</code> portal (<code>STATICCALL</code> to <code>PikkuFoldVerifier.bin</code>, <code>RV64IM InvokePortal</code>, <code>CoReceipt</code> &amp; <code>Pool5CellBridge</code> callbacks).</div>
+      <div class="n-desc">Host contracts call DreggOS via <code>DreggPortal.powercallConsumePort</code> or <code>powercallSendAsync</code>. The Spine bridge separately calls a receipt verifier.</div>
     </div>
     <div class="noun-card" style="border-left:3px solid var(--violet);">
       <div class="n-top"><span>Soonvars</span><span class="badge b-qrom148">PendingHole · Pipelined Promise</span></div>
@@ -411,7 +411,7 @@
       <rect x="334" y="856" width="292" height="66" rx="7" fill="var(--teal-soft)" stroke="var(--teal)"/>
       <text x="346" y="875" font-size="11" font-weight="700" fill="var(--teal)" font-family="var(--font-mono)">Powercalls (Upcalls)</text>
       <text x="346" y="892" font-size="10" fill="var(--fg-soft)">Host L1 contracts → DreggOS portal</text>
-      <text x="346" y="907" font-size="10" fill="var(--muted)">(PikkuFold STATICCALL, RV64IM InvokePortal)</text>
+      <text x="346" y="907" font-size="10" fill="var(--muted)">(DreggPortal, RV64IM InvokePortal)</text>
 
       <rect x="642" y="856" width="292" height="66" rx="7" fill="var(--violet-soft)" stroke="var(--violet)"/>
       <text x="654" y="875" font-size="11" font-weight="700" fill="var(--violet)" font-family="var(--font-mono)">Soonvars (PendingHole Slots)</text>
@@ -489,7 +489,7 @@
         <li><strong>World A / World B Unified:</strong> Deduplicated <code>CoreCalculus.lean</code> onto <code>UmemPcm.lean</code> with a real <code>SVB6</code> <code>CoreToSemVmWitness</code>; deleted superseded <code>SurfaceSyntax.lean</code> (<code>-1,226</code> LOC) and landed the genuine Lean 4 <code>protocol_class</code> elaborator (<code>ProtocolClassElab.lean</code>, <code>17/17</code> <code>#assert_std_axioms</code>, <code>5 #tooth</code>).</li>
         <li><strong>Per-Cell <code>OrderingDomain</code> + <code>IssuerHook</code>:</strong> Moved mutable anchor custody off class-level <code>MetaState</code> onto per-cell <code>CellAnchorRecord</code> (<code>CellId = BushelId × InstanceId</code>) with <code>SVB6</code> <code>IssuerHook</code> enforcement on non-zero deltas (<code>tooth_missing_issuer_hook_rejected</code>).</li>
         <li><strong>Unified <code>DRGPOOL5 ↔ Cell</code> Value Bridge:</strong> <code>Pool5CellBridge.lean</code> (<code>16/16</code>) + <code>pool5_cell_port.rs</code> couple real <code>135 B</code> <code>DRGPN5</code> notes and stateful <code>PrefixRadixUmem</code> cells over <code>48 B</code> <code>DRGLINK/BUS/v1</code> conservation ports with zero inflation.</li>
-        <li><strong>Non-Blocking Soonvars (<code>PendingHoleMap</code> + <code>NotifyCap</code>):</strong> Replaced single-slot <code>VatStatus.suspended</code> with concurrent <code>PendingHoleMap</code> + asymmetric <code>NotifyCap</code> (<code>tooth_notifyCap_cannot_call_or_grant</code>) + bucketed expiry eviction. <em>Next host pass:</em> split <code>bushel_host.rs</code> (<code>9,443</code> LOC) and mount live <code>StatelessGapAccumulator</code>, <code>ClockWheel</code>, and <code>CapTpVat</code> (see Tab 5).</li>
+        <li><strong>Non-Blocking Soonvars (<code>PendingHoleMap</code> + <code>NotifyCap</code>):</strong> Replaced single-slot <code>VatStatus.suspended</code> with concurrent <code>PendingHoleMap</code> + asymmetric <code>NotifyCap</code> (<code>tooth_notifyCap_cannot_call_or_grant</code>) + bucketed expiry eviction. Bushel has separate agent, identity, bond, vault and snapshot modules. <code>Lair</code> hosts the vat and ledger. See <a href="../foundations/paid-resumption.md">paid resumption</a> for the proposed scheduling and payment boundary.</li>
       </ol>
     </div>
 
@@ -633,7 +633,7 @@
       <text x="868" y="220" font-size="10.8" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">To React Is To Spend The Soonvar</text>
       <text x="868" y="238" font-size="9.6" fill="var(--fg-soft)" font-family="var(--font-mono)">Soonvar   : PendingHoleMap[id] -&gt; ReactNullifier</text>
       <text x="868" y="255" font-size="9.6" fill="var(--fg-soft)" font-family="var(--font-mono)">Anchorcall: DreggOS -&gt; L1 (Op 91 / SpineBridge)</text>
-      <text x="868" y="272" font-size="9.6" fill="var(--fg-soft)" font-family="var(--font-mono)">Powercall : L1 Host -&gt; DreggOS portal (STATICCALL)</text>
+      <text x="868" y="272" font-size="9.6" fill="var(--fg-soft)" font-family="var(--font-mono)">Powercall : L1 Host -&gt; DreggOS portal</text>
       <text x="868" y="290" font-size="9.4" fill="var(--teal)" font-family="var(--font-mono)">Time: causal_after(node) | frame_within(F, era, ±δ)</text>
       <text x="868" y="308" font-size="9.4" fill="var(--muted)">4×64 MortalClockWheel evicts expired Soonvars in O(1)</text>
       <text x="868" y="323" font-size="9.4" fill="var(--muted)">to 0 B; NotifyCap grants at most {Reset,Receive,Notify}.</text>
@@ -692,14 +692,14 @@
   <div class="sec-head">
     <div>
       <h2>8 End-to-End Protocol Flows &amp; Executable-Style Pseudocode</h2>
-      <p>Walk through every major live protocol stack in the workshop — from zero-chain CapTP/Xanadu vats and 1-tx EVM SWAR DreggFi to 3.56 kHz KKT physics, 4-tier escrow-free PQ encryption, oblivious naming, and stateless clock-wheel accumulators.</p>
+      <p>Walk through every major live protocol stack in the workshop — from zero-chain CapTP/Xanadu vats and DreggFi bridge fixtures to 3.56 kHz KKT physics, 4-tier escrow-free PQ encryption, oblivious naming, and stateless clock-wheel accumulators.</p>
     </div>
     <button class="btn-icon" id="toggle-all-flows">Show All 8 Flows</button>
   </div>
 
   <div class="pill-row" id="flow-tabs">
     <button class="pill active" data-flow="flow-a">(A) CapTP/Xanadu Vats, Soonvars &amp; Pool5Bridge</button>
-    <button class="pill" data-flow="flow-b">(B) DreggFi, H=∞ PTLCs &amp; 1-tx Jaune EVM</button>
+    <button class="pill" data-flow="flow-b">(B) DreggFi, H=∞ PTLCs &amp; Jaune EVM receipts</button>
     <button class="pill" data-flow="flow-c">(C) Stapled AI, 3.56 kHz VOLE-KKT &amp; Flappy</button>
     <button class="pill" data-flow="flow-d">(D) Confidential AI: FHE/PIR vs MPC + ZK</button>
     <button class="pill" data-flow="flow-e">(E) pqtlsn Fiat CoReceipt &amp; 180B Onion SURBs</button>
@@ -800,12 +800,12 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
   <article class="flow-block hidden" id="flow-b">
     <div class="flow-header">
       <div>
-        <h3>(B) <code>DreggFi</code> Browser Cipherclerk → <code>H = ∞</code> <code>Ring71</code> PTLCs &amp; 5-Net CoW → <code>Anchorcalls</code> &amp; <code>Powercalls</code> (Solana + 1-tx <code>Jaune</code> EVM)</h3>
-        <div class="flow-sub">End-to-end PQ PrivacyFi: WASM <code>+simd128</code> <code>2.16×</code> <code>Qrom128</code> PoI (<code>610.1 ms</code> warm), blind <code>180 B</code> SURB ingress to <code>dreggfi-devnetd</code>, unbounded-hop (<code>H = ∞</code>, <code>beta = 769</code>, <code>0</code> norm growth) <code>Ring71</code> PTLCs + 5-network Dark CoW cycle clearing, upfront pessimistic <strong>Anchorcalls</strong> (Solana <code>Op 91</code>, EVM <code>settleSpineTipVerified</code>), and 1-tx SWAR <strong>Powercalls</strong> into <code>PikkuFoldVerifier.bin</code> (<code>15,874 B</code>, <code>12.77M–15.34M</code> gas).</div>
+        <h3>(B) <code>DreggFi</code> Browser Cipherclerk → <code>H = ∞</code> <code>Ring71</code> PTLCs &amp; 5-Net CoW → <code>Anchorcalls</code> &amp; <code>Powercalls</code> (Solana + <code>Jaune</code> EVM)</h3>
+        <div class="flow-sub">This diagram connects separately tested components. The browser proves locally. The SDK simulates the Solana and EVM venues. A local Ethereum vault can fill a public order with synthetic Solana terms and the recipient can recover the note. A private ETH ↔ SOL swap still needs verified origin funding, destination finality, private terms and a complete spend verifier.</div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <span class="badge b-std128">2.16× WASM SIMD128 PoI</span>
-        <span class="badge b-court">15,874 B 1-tx EVM SWAR</span>
+        <span class="badge b-court">17,294 B EVM verifier</span>
         <span class="badge b-muted">pq_ptlc.rs · PikkuFoldVerifier.lean</span>
       </div>
     </div>
@@ -823,7 +823,7 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
 
             <rect x="396" y="10" width="134" height="44" rx="6" fill="var(--amber-soft)" stroke="var(--amber)"/>
             <text x="463" y="27" text-anchor="middle" font-size="10.5" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">Solana + Jaune EVM</text>
-            <text x="463" y="42" text-anchor="middle" font-size="9.1" fill="var(--muted)">Op 91 · 1-tx PikkuFold</text>
+            <text x="463" y="42" text-anchor="middle" font-size="9.1" fill="var(--muted)">Op 91 · EVM receipt</text>
 
             <line x1="72" y1="54" x2="72" y2="300" stroke="var(--line-strong)" stroke-dasharray="3 3"/>
             <line x1="268" y1="54" x2="268" y2="300" stroke="var(--line-strong)" stroke-dasharray="3 3"/>
@@ -844,9 +844,9 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
             <text x="362" y="191" text-anchor="middle" font-size="9.3" fill="var(--amber)" font-family="var(--font-mono)">4. Anchorcall: Op 91 / settleSpineTip</text>
 
             <rect x="380" y="212" width="150" height="48" rx="5" fill="var(--amber-soft)" stroke="var(--amber)"/>
-            <text x="455" y="228" text-anchor="middle" font-size="9.3" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">Powercall STATICCALL</text>
-            <text x="455" y="242" text-anchor="middle" font-size="9" fill="var(--fg-soft)">PikkuFoldVerifier (15.9 KB)</text>
-            <text x="455" y="254" text-anchor="middle" font-size="8.8" fill="var(--emerald)">12.77-15.34M gas (1 tx!)</text>
+            <text x="455" y="228" text-anchor="middle" font-size="9.3" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">Bridge STATICCALL</text>
+            <text x="455" y="242" text-anchor="middle" font-size="9" fill="var(--fg-soft)">PikkuFoldVerifier (17.3 KB)</text>
+            <text x="455" y="254" text-anchor="middle" font-size="8.8" fill="var(--emerald)">13.36–16.07M receipt gas</text>
 
             <line x1="463" y1="284" x2="80" y2="284" stroke="var(--emerald)" stroke-width="1.8" marker-end="url(#arr-acc)"/>
             <text x="270" y="277" text-anchor="middle" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">5. Blind SURB Reply + DRGDISC2 + Upfront Finality</text>
@@ -858,7 +858,7 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
           <span class="badge b-std128">swarAdd4 = 674 gas</span>
         </div>
       </div>
-      <pre><span class="cm">// Browser Cipherclerk (+simd128) + H=∞ Ring71 PTLC + 1-tx Jaune EVM</span>
+      <pre><span class="cm">// Browser Cipherclerk (+simd128) + H=∞ Ring71 PTLC + Jaune EVM receipts</span>
 <span class="kw">let</span> (js_pf, poi_pf) = wasm_vault.<span class="fn">prove_joinsplit_and_poi_simd128</span>(in0, in1);
 <span class="cm">// wasm32 +simd128: 2-wide keccak_p12_x2 + i8x16_swizzle clmul64 -&gt; 610.1 ms warm!</span>
 
@@ -873,11 +873,11 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
   <span class="fn">lock_ptlc_with_fastbool_hop_proof</span>(hop, y_hop, grief_bond);
 }
 
-<span class="cm">// Anchorcall (DreggOS -&gt; L1) + Powercall (L1 -&gt; Verified PikkuFoldVerifier.bin)</span>
-<span class="cm">// Solana: OP_SETTLE_SPINE_TIP_VERIFIED (91) — 0 challenge window, pessimistic cap!</span>
-<span class="cm">// Jaune EVM (DreggFiSpineBridge.bin 19,240 B -&gt; PikkuFoldVerifier.bin 15,874 B):</span>
-bridge.<span class="fn">settleSpineTipVerified</span>(tip, cap_proof, pkfk_proof);
-<span class="cm">// 4-lane 49b SWAR (swarAdd4=674g) + 8g MULMOD + 30g KECCAK: 12.77M-15.34M gas (1 tx!)</span></pre>
+<span class="cm">// Anchorcall to a hired chain. A separate Powercall enters DreggPortal.</span>
+<span class="cm">// Solana Op 91 takes direct validity or an accumulator paired with a whole-tip stage.</span>
+<span class="cm">// Jaune EVM (DreggFiSpineBridge.bin 19,240 B -&gt; PikkuFoldVerifier.bin 17,294 B):</span>
+bridge.<span class="fn">settleSpineTipVerified</span>(tip, domain, vk, index, vk_path, proof);
+<span class="cm">// Isolated verifyReceipt calls cost 13.36–16.07M gas on local Osaka Anvil. Bridge work is extra.</span></pre>
     </div>
   </article>
 
@@ -1270,7 +1270,7 @@ meta_class.<span class="fn">upgrade_vk</span>(vk_new, zolean_floor_cert)?; <span
     <div class="flow-header">
       <div>
         <h3>(G) 4-Tier Escrow-Free PQ Encryption Matrix &amp; 1-Step Zero-Reveal <code>ObliviousNaming</code></h3>
-        <div class="flow-sub">Zero-PKG, post-quantum key distribution and encrypted discovery across every latency/trust regime: <strong>Tier 1</strong> <code>EpochPIR → DRGDISC2</code> (<code>1.6 KB</code>), <strong>Tier 2</strong> <code>DRGRABE1</code> zero-PKG Shared-U policy KEM (<code>≤ 3,940 B</code> for <code>1..12</code> roles), <strong>Tier 3</strong> <code>DRGWIBE1</code> unbounded-user (<code>Q = ∞</code>) <code>(t, N)</code> blind witness-KEM + <code>64 B</code> zero-NIZK <code>seed_i</code> fault slash + 1st-claim <code>DRGDISC2</code> graduation, <strong>Tier 4</strong> <code>DRGBLE1</code> 3-choice Cuckoo <code>Ring71</code> Module-BLE + <code>96 B</code> <code>PikkuFold</code> DA escrow, and 1-step zero-reveal <code>ObliviousNaming</code> + <code>PetnameBook</code>.</div>
+        <div class="flow-sub">Zero-PKG, post-quantum key distribution and encrypted discovery across every latency/trust regime: <strong>Tier 1</strong> <code>EpochPIR → DRGDISC2</code> (<code>1.6 KB</code>), <strong>Tier 2</strong> <code>DRGRABE1</code> zero-PKG Shared-U policy KEM (<code>≤ 3,940 B</code> for <code>1..12</code> roles), <strong>Tier 3</strong> <code>DRGWIBE1</code> unbounded-user (<code>Q = ∞</code>) <code>(t, N)</code> blind witness-KEM + <code>64 B</code> zero-NIZK <code>seed_i</code> fault slash + 1st-claim <code>DRGDISC2</code> graduation, <strong>Tier 4</strong> <code>DRGBLE1</code> 3-choice Cuckoo <code>Ring71</code> Module-BLE + a <code>96 B</code> anchor and three LNP-Lite proofs, and 1-step zero-reveal <code>ObliviousNaming</code> + <code>PetnameBook</code>.</div>
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <span class="badge b-std128">ObliviousNaming 29/29</span>
@@ -1303,7 +1303,7 @@ meta_class.<span class="fn">upgrade_vk</span>(vk_new, zolean_floor_cert)?; <span
             <rect x="276" y="112" width="244" height="64" rx="6" fill="var(--bg-card)" stroke="var(--amber)"/>
             <text x="286" y="129" font-size="9.8" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">T4: DRGBLE1 Cuckoo BLE</text>
             <text x="286" y="144" font-size="9" fill="var(--fg-soft)">0-query · 1.75 MiB ct · 3.12ms dec</text>
-            <text x="286" y="158" font-size="8.9" fill="var(--muted)">96 B L1 anchor + 6,062 B PikkuFold</text>
+            <text x="286" y="158" font-size="8.9" fill="var(--muted)">96 B anchor + 3 LNP-Lite proofs</text>
 
             <rect x="10" y="198" width="520" height="106" rx="8" fill="var(--sky-soft)" stroke="var(--sky)"/>
             <text x="22" y="217" font-size="10.4" font-weight="700" fill="var(--sky)" font-family="var(--font-mono)">1-STEP ZERO-REVEAL OBLIVIOUS NAMING &amp; PETNAME BOOK</text>
@@ -1331,7 +1331,7 @@ meta_class.<span class="fn">upgrade_vk</span>(vk_new, zolean_floor_cert)?; <span
         <div class="flow-metrics">
           <span class="badge b-std128">beta = 500 (132.5b q-SVP)</span>
           <span class="badge b-std128">AuthmeshPolicyGate 4/4</span>
-          <span class="badge b-court">96 B BLE Anchor (76,459× cut)</span>
+          <span class="badge b-court">96 B BLE anchor only</span>
         </div>
       </div>
       <pre><span class="cm">// 1-Step Zero-Reveal ObliviousNaming (oblivious_naming.rs + ObliviousNaming.lean)</span>
@@ -1348,8 +1348,8 @@ petnames.<span class="fn">pin_with_confusable_skeleton</span>(<span class="st">"
 <span class="kw">let</span> wibe_ct = <span class="fn">wibe1_encaps</span>(&amp;mpk_22984b, gate_id, recipient_id)?; <span class="cm">// 18,212 B ct</span>
 <span class="cm">// Bad seat -&gt; 64 B zero-NIZK seed_i slash; 1st claim graduates to DRGDISC2!</span>
 <span class="cm">// Tier 4 (DRGBLE1): 0-committee 3-choice Cuckoo Ring71 Module-BLE (3.12 ms dec)</span>
-<span class="kw">let</span> da_escrow = <span class="ty">DaIntermediatedBleEscrow</span>::<span class="fn">seal_with_pikkufold</span>(root_y, ct_1_75mib)?;
-<span class="cm">// On-chain L1 anchor = 96 B + 6,062 B PKFK proof (139.97 ms prove / 9.31 ms ver)</span></pre>
+<span class="kw">let</span> (anchor, ct, receipt) = <span class="ty">DaIntermediatedBleEscrow</span>::<span class="fn">prove</span>(ctx, root, id, key, rho, seed)?;
+<span class="cm">// 96 B anchor. Verification also consumes ciphertext and three LNP-Lite proofs.</span></pre>
     </div>
   </article>
 
@@ -1452,7 +1452,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
 <section id="tab-matrix" class="tab-panel">
   <div class="sec-head">
     <div>
-      <h2>Workshop Construction &amp; Assurance Matrix (Dec 13 Live Truth)</h2>
+      <h2>Workshop Construction &amp; Assurance Matrix (Dec 13 baselines · Dec 14 integration review)</h2>
       <p>Every live subsystem across <code>dsig-v2</code>, <code>panzk</code>, <code>dreggference</code>, <code>hfhss</code>, <code>dark-pouw</code>, <code>dregg-onion</code> / <code>dragons-breath</code>, <code>pqtlsn</code>, and <code>emberian/jaune</code> — with measured speeds, wire sizes, security tiers, Lean 4 mechanization depth, and exact repo paths. Click any row to open the full Node Inspector.</p>
     </div>
   </div>
@@ -1515,13 +1515,13 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
     </table>
   </div>
 
-  <h3>Honest Open Seams &amp; Live Engineering Boundaries (Dec 13)</h3>
+  <h3>Integration &amp; Verification Boundaries (Dec 14)</h3>
   <div class="card callout-info">
     <ul class="list-tight" style="margin-top:0;">
-      <li><strong>Single-Source Law #1 &amp; EVM Weld:</strong> <code>UniformZkByteVerify.lean</code> executes bit-for-bit on Rust <code>ZKU1</code> bytes; <code>emberian/jaune</code> emits all four Cancun EVM contracts single-source from Lean (<code>4,226/4,226</code> <code>Dreggference</code>+<code>Evm</code> AxiomGate theorems, <code>0</code> Mathlib, <code>0 solc</code>); <code>SLBC</code>/<code>WPRG</code>/<code>SVB6</code> artifacts are checked by <code>slab_law1_ast_gate</code> (<code>10/10</code> PASS). Outside emitted bytecode/circuits and Aeneas extraction (<code>qsag</code>), Rust host drivers agree with Lean models via compiled KATs and differential tests.</li>
-      <li><strong>On-Chain Standard128 Settlement Parity:</strong> Both L1 anchors now support upfront verified settlement with zero challenge window: Solana <code>SBPFv3</code> (<code>OP_SETTLE_SPINE_TIP_VERIFIED = 91</code>, <code>TTRP-PikkuFold</code> <code>14</code> txs = <code>$0.0105</code>) and Cancun EVM (<code>PikkuFoldVerifier.bin</code> <code>15,874 B</code> in <code>12.77M–15.34M</code> gas = 1 Ethereum tx via <code>DreggFiSpineBridge.bin</code> <code>settleSpineTipVerified</code>).</li>
+      <li><strong>Single-Source Law #1 &amp; EVM Weld:</strong> <code>UniformZkByteVerify.lean</code> executes bit-for-bit on Rust <code>ZKU1</code> bytes; <code>emberian/jaune</code> emits the EVM contracts from Lean (<code>4,226/4,226</code> <code>Dreggference</code>+<code>Evm</code> AxiomGate theorems, <code>0</code> Mathlib, <code>0 solc</code>); <code>SLBC</code>/<code>WPRG</code>/<code>SVB6</code> artifacts are checked by <code>slab_law1_ast_gate</code> (<code>10/10</code> PASS). Outside emitted bytecode/circuits and Aeneas extraction (<code>qsag</code>), Rust host drivers agree with Lean models via compiled KATs and differential tests.</li>
+      <li><strong>Different settlement claims.</strong> Solana <code>Op 91</code> consumes a verified stage. Its accumulator mode also requires a distinct whole-tip stage. The EVM bridge checks an admitted key and calls <code>verifyReceipt</code>. The direct <code>Jsp2WhirPublic</code> experiment checks a polynomial opening and public inputs for 2,594,318 gas on local Osaka Anvil. The private JoinSplit constraints and settlement are outside that measurement. See <a href="../../dreggference/evm/COMPARISON.md">the comparison tracker</a>.</li>
       <li><strong>Active Verification Boundaries:</strong> In <code>co_akita71.rs</code>, tightening aggregate 32-bit range rings pushed the conservative <code>nv = 8</code> estimator slightly above 64 KiB (<code>67,193 B</code>; <code>nv = 6</code> stays <code>62,613 B &lt; 64 KiB</code>), and in <code>dark-ram/src/malicious_tree.rs</code> the <code>n_bits = 20</code> multi-limb test currently exceeds <code>dark-3pc-core</code>'s <code>64 MiB</code> single-frame transport cap — both tracked explicitly for tightening without weakening assertions.</li>
-      <li><strong>Next-Pass Mycelial Integration Seams:</strong> See <strong>Tab 5 · Mycelial Seams</strong> for the 7 concrete cross-crate integration seams ready for the next wiring pass (Cipherclerk UI for onion/WIBE/RABE/BLE/naming, <code>CapTpVat ↔ Pool5CellPort &amp; Onion SURB</code>, <code>bushel_host.rs</code> decomposition, and L1 mounting of <code>96 B DRGBLE1</code> / <code>forced_box</code> / <code>StatelessGap</code>).</li>
+      <li><strong>Next-Pass Mycelial Integration Seams:</strong> See <strong>Tab 5 · Mycelial Seams</strong> for the 7 cross-crate integrations with work remaining (Cipherclerk UI for onion/WIBE/RABE/BLE/naming, <code>CapTpVat ↔ Pool5CellPort &amp; Onion SURB</code>, <code>bushel_host.rs</code> decomposition, and L1 mounting of <code>96 B DRGBLE1</code> / <code>forced_box</code> / <code>StatelessGap</code>).</li>
     </ul>
   </div>
 </section>
@@ -1533,7 +1533,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
   <div class="sec-head">
     <div>
       <h2>Mycelial Wiring &amp; Cross-Crate Seam Map</h2>
-      <p>How every cryptographic bus — <code>DRGLINK/BUS/v1</code>, <code>Pool5CellBridge</code>, <code>DaIntermediatedBleEscrow</code>, <code>AffineSurbEnvelope</code>, <code>PqTlsnFact</code>, <code>StatelessGapAccumulator</code>, <code>ClockWheel</code>, and <code>PikkuFoldKeccak</code> — connects crates across the 7 repositories, and which <strong>7 remaining cross-crate seams</strong> are ready for the next integration pass. Click any repo hub, bus edge, or ledger row to inspect.</p>
+      <p>How every cryptographic bus — <code>DRGLINK/BUS/v1</code>, <code>Pool5CellBridge</code>, <code>DaIntermediatedBleEscrow</code>, <code>AffineSurbEnvelope</code>, <code>PqTlsnFact</code>, <code>StatelessGapAccumulator</code>, <code>ClockWheel</code>, and <code>PikkuFoldKeccak</code> — connects crates across the 7 repositories, and where <strong>7 integrations need further work</strong>. Green marks a tested component connection. Amber includes partial integrations. Neither label certifies a full production flow. Click any repo hub, bus edge, or ledger row to inspect.</p>
     </div>
   </div>
 
@@ -1620,7 +1620,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
 
 <script>
 // ============================================================================
-// SINGLE-SOURCE DATA MODEL (100% Grounded in Dec 13 Primary Sources)
+// SINGLE-SOURCE DATA MODEL (Dec 13 survey with Dec 14 integration updates)
 // ============================================================================
 
 const TIER_BADGE = {
@@ -1638,11 +1638,11 @@ const CONSTRUCTIONS = [
     name: "Browser Cipherclerk & Devnetd",
     subsys: "dreggference",
     layer: "apps",
-    archPos: { x: 24, y: 40, w: 296, h: 74, sub: "+simd128 2.16x 610ms PoI · 10 routes", color: "var(--sky)" },
+    archPos: { x: 24, y: 40, w: 296, h: 74, sub: "+simd128 610ms PoI · Protocol Lab", color: "var(--sky)" },
     algebra: "WebAuthn PRF -> WasmPool5Vault, ML-KEM-1024 DRGDISC2 2B FMD, wasm32 +simd128 keccak_p12_x2 + i8x16_swizzle clmul64, dreggfi-devnetd Solana Devnet daemon",
     tier: "Standard128",
     tierText: "Standard128 / Qrom128",
-    metrics: "dreggfi_vault.wasm (9.41 MB, +simd128) · 2x Qrom128 PoI: 610.1 ms warm / 642.9 ms cold (2.16x cut from 1,319.8 ms) · FaceID PRF: 2.47 ms · 10 devnetd routes incl. /v1/onion/submit, /v1/wibe/*, /v1/rabe/*",
+    metrics: "dreggfi_vault.wasm (+simd128) · 2x Qrom128 PoI: 610.1 ms warm / 642.9 ms cold (2.16x cut from 1,319.8 ms) · FaceID PRF: 2.47 ms · devnetd includes /v1/onion/submit, /v1/wibe/{deposit,claim}, /v1/rabe/memo, /v1/flappy/bounty and /v1/lab/*",
     leanDepth: "circuit",
     leanSummary: "Pool5SpendSlabEmit.lean, Pool5ConsolidateSlabEmit.lean, Pool5JoinSplitAndPoiSlabEmit.lean (22/22 #assert_std_axioms, non-spendable vk_audit tooth)",
     role: "Zero-install browser sovereign vat and Solana Devnet daemon: hardware FaceID custody, SIMD128-accelerated Qrom128 Proof-of-Innocence, blind SURB ingress, DRGWIBE1/DRGRABE1 routes, and PayWord AI streaming.",
@@ -1948,14 +1948,14 @@ const CONSTRUCTIONS = [
     name: "DRGBLE1 Cuckoo Module-BLE",
     subsys: "dsig-v2",
     layer: "bus",
-    archPos: { x: 24, y: 334, w: 296, h: 74, sub: "3-Choice Ring71 · 96B PikkuFold DA", color: "var(--teal)" },
-    algebra: "Zero-PKG, zero-committee, zero-sender-query 3-choice Cuckoo ternary Ring71 Module-BLE (kappa=43, eta=4, beta=500) + DaIntermediatedBleEscrow (TensorZoda DA + PikkuFoldKeccak)",
+    archPos: { x: 24, y: 334, w: 296, h: 74, sub: "3-Choice Ring71 · 3 LNP-Lite proofs", color: "var(--teal)" },
+    algebra: "Zero-PKG, zero-committee, zero-sender-query 3-choice Cuckoo ternary Ring71 Module-BLE (kappa=43, eta=4, beta=500) + DaIntermediatedBleEscrow (Phi71LnpLiteZk)",
     tier: "Standard128",
     tierText: "Standard128 (beta=500, 132.5b q)",
-    metrics: "Raw ct (L=10, 59,049 slots): 1.75 MiB (4.00x smaller than 7 MiB) · Local decrypt: 3.12 ms · DaIntermediatedBleEscrow: 96 B on-chain anchor + 6,062 B PKFK proof (139.97 ms prove / 9.31 ms ver)",
+    metrics: "OnChainBleAnchor = note_commit (48 B) + da_root (48 B). DaEscrowReceipt::wire_bytes() counts the ciphertext digest, ring commitment, lengths and three path proofs. Ciphertext travels separately.",
     leanDepth: "proto",
     leanSummary: "CuckooModuleBleRbe.lean (31/31 #assert_std_axioms, 4 #tooth): ternary arity optimality, 4-bit nibble telescoping, multi-hop cross-space IND-CPA game reduction to MLWE across all 3 leaf cases, computable MSIS extractor, TensorZoda DA grief-freedom",
-    role: "Tier 4 of the 4-tier encryption matrix: send to any registered user knowing only their name and a single 96 B transparent root (0 PKG, 0 committee, 0 sender directory query).",
+    role: "Tier 4 senders encrypt against the directory root and recipient ID. A separate escrow anchor binds the note and ciphertext data root.",
     theorems: [
       "ble_arity_cost_minimized_at_ternary & ble_telescoping_nibble4_decrypt_correct",
       "cuckoo_ble_ind_cpa_security_bound (empty, target, & corrupted Cuckoo roommate leaf hops)",
@@ -2227,13 +2227,13 @@ const CONSTRUCTIONS = [
     subsys: "dsig-v2",
     layer: "proofs",
     archPos: { x: 520, y: 590, w: 240, h: 74, sub: "14tx SBF · PKFK EVM · Verkle", color: "var(--emerald)" },
-    algebra: "Ring71 = Fp61[X]/Phi_71, PikkuFold R_q49 (SHA256 for Solana SBF & Keccak256 PKFK for 1-tx Jaune EVM & DRGBLE1 DA), OuterLab 4-round, AjtaiVerkle71",
+    algebra: "Ring71 = Fp61[X]/Phi_71, PikkuFold R_q49 (SHA256 for Solana SBF & Keccak256 PKFK for Jaune EVM receipts), OuterLab 4-round, AjtaiVerkle71",
     tier: "Standard128",
     tierText: "Standard128 (>=128.2b q-SVP)",
-    metrics: "Solana TTRP-PikkuFold: 14 v1 txs ($0.0105, 6.65 KiB) · EVM PKFK proof: 6,062 B (12.77M-15.34M gas = 1 tx!) · OuterLab: 38 v1 txs ($0.0285) · AjtaiVerkle71 O(1) norm",
+    metrics: "Solana TTRP-PikkuFold: 14 v1 txs ($0.0105, 6.65 KiB) · EVM PKFK fixtures 12,366–17,070 B (verifyReceipt costs 13.36–16.07M gas on Osaka Anvil) · OuterLab: 38 v1 txs ($0.0285) · AjtaiVerkle71 O(1) norm",
     leanDepth: "proto",
     leanSummary: "FastBoolSumcheck.lean, AjtaiVerkleAndVolePsi.lean (21/21 #assert_std_axioms), PikkuFoldVerifier.lean (SWAR exactness), 4-round OLB_PLAN_BYTES_MAX=249 hardened",
-    role: "Post-quantum lattice folding engine powering both 14-tx Solana SBPFv3 settlement, single-tx Cancun EVM verification (PKFK), 96 B DRGBLE1 DA escrows, and constant-norm Verkle trees.",
+    role: "Lattice folding supports Solana verifier stages and Keccak-based EVM receipt verification. The two chains have distinct tip settlement interfaces.",
     theorems: [
       "updateDelta_eq_fullRecommit & norm_invariant_across_updates (AjtaiVerkle71)",
       "swar_add4_exact & swar_reduce4_32sum_exact (PikkuFoldVerifier.lean)"
@@ -2328,7 +2328,7 @@ const CONSTRUCTIONS = [
     algebra: "pinocchio #![no_std] SBPFv3 (0 B heap): SIMD-0385 4KB v1 staging, TTRP-PikkuFold / 4-round OuterLab -> 80 B PQVERF02, OP_SETTLE_SPINE_TIP_VERIFIED (91), DRGPOOL5, Dispute58",
     tier: "Standard128",
     tierText: "Std128 (Pikku/OLab) / Ev80 (Slab)",
-    metrics: "PikkuFold Std128: 14 v1 txs ($0.0105, 5.8M CU) · Upfront Op 91 Spine settlement (0 challenge window, pessimistic domain caps) · Solana v0 ALT atomic flash-swaps live in devnetd",
+    metrics: "PikkuFold Std128 verification benchmark 14 v1 txs (5.8M CU) · Op 91 accepts direct validity or paired accumulator and tip stages",
     leanDepth: "circuit",
     leanSummary: "VaultInvariants.lean + InterchainConservation.lean (4,226/4,226 Dreggference+Evm AxiomGate theorems): 10/90 slash, 3-way NoteKind isolation, Op 91/98..=103, pessimistic caps",
     role: "High-throughput L1 Anchorcall target, shielded pool (DRGPOOL5), upfront verified Spine bridge (Op 91), dual-note PayWord settlement (Op 102), and Dispute58 fraud court.",
@@ -2338,7 +2338,7 @@ const CONSTRUCTIONS = [
     ],
     paths: [
       "dsig-v2/crates/dsig-solana-sbf/src/program.rs",
-      "dreggference/crates/dreggference-program/src/{processor.rs,coreceipt_flash.rs}",
+      "dreggference/crates/dreggference-program/src/{processor.rs,coreceipt_flash.rs,spine_vault.rs}",
       "dreggference/lean/Dreggference/{VaultInvariants.lean,InterchainConservation.lean}"
     ],
     flows: ["flow-b", "flow-c"]
@@ -2348,14 +2348,14 @@ const CONSTRUCTIONS = [
     name: "Cancun EVM via Zero-Mathlib Jaune",
     subsys: "jaune",
     layer: "anchors",
-    archPos: { x: 856, y: 720, w: 400, h: 74, sub: "PikkuFold 15.9KB (1 tx) · Bridge 19.2KB · Vault 22.5KB", color: "var(--amber)" },
+    archPos: { x: 856, y: 720, w: 400, h: 74, sub: "PikkuFold 17.3KB · Bridge 19.2KB · Vault 24.0KB", color: "var(--amber)" },
     algebra: "Zero-Mathlib emberian/jaune@90038ce (73,686 EEST v21.0.2 tests) Law #1 EVM compiler + Elab/Tactics + 4-lane 49-bit SWAR PikkuFoldVerifier.bin + upfront settleSpineTipVerified + EIP-1153 TSTORE",
     tier: "Standard128",
-    tierText: "Std128 1-tx EVM + 0 solc",
-    metrics: "PikkuFoldVerifier.bin 15,874 B (swarAdd4 = 674 gas, 12.77M-15.34M gas = 1 Ethereum tx for N=2^28, 26/26 Foundry) · DreggFiSpineBridge.bin 19,240 B · DreggFiVault.bin 22,489 B · KeccakReceipt 2,630 B",
+    tierText: "Std128 receipt fixtures",
+    metrics: "PikkuFoldVerifier.bin 17,294 B · DreggFiSpineBridge.bin 19,240 B · DreggFiVault.bin 23,975 B (601 B EIP-170 headroom) · DreggPortal.bin 9,456 B · KeccakReceiptVerifier.bin 2,630 B",
     leanDepth: "byte",
     leanSummary: "CompileSound.lean (evmCompile_sound_jaune_entered directly against Jaune.Frame.run / settle), Elab.lean, Tactics.lean, PikkuFoldVerifier.lean — 4,226/4,226 AxiomGate theorems, 0 Mathlib, 0 solc",
-    role: "Zero-Solidity, formally verified Cancun EVM verifier & bridge: verifies Standard128 post-quantum PikkuFold proofs in 1 Ethereum tx via Powercall STATICCALL and settles Spine tips upfront with zero challenge window.",
+    role: "Lean-emitted verifier and bridge. The s128_lrp_n28 verifyReceipt transaction used 16,069,743 gas on Osaka Anvil. That measures one PKFK receipt. A separate Foundry fixture exercises the bridge. Browser JoinSplit settlement still needs full private verification.",
     theorems: [
       "evmCompile_sound_jaune & evmCompile_sound_jaune_entered (direct Jaune.Frame.run / settle)",
       "swar_add4_exact, swar_sub4_exact, swar_reduce4_32sum_exact & tooth_swar_add4_unreduced_noncanonical",
@@ -2364,7 +2364,7 @@ const CONSTRUCTIONS = [
     paths: [
       "dreggference/lean/Dreggference/Evm/{PikkuFoldVerifier.lean,Elab.lean,Tactics.lean,CompileSound.lean}",
       "dreggference/lean/Dreggference/Evm/{DreggFiVault.lean,DreggFiSpineBridge.lean,VaultRefine.lean}",
-      "dreggference/evm/artifacts/{PikkuFoldVerifier.bin,DreggFiSpineBridge.bin,DreggFiVault.bin,KeccakReceiptVerifier.bin}"
+      "dreggference/evm/artifacts/MANIFEST.txt", "dreggference/evm/COMPARISON.md", "dreggference/evm/test/PikkuFoldVerifier.t.sol"
     ],
     flows: ["flow-b"]
   }
@@ -2465,7 +2465,7 @@ const OPEN_WORLD_LAWS = [
     title: "Soonvars, Anchorcalls, Powercalls & Relativistic Time",
     eq: "Soonvar (PendingHole) -> spend ReactNullifier  |  Anchorcall (DreggOS -> L1)  |  Powercall (L1 -> DreggOS portal)",
     body: "Cells never head-of-line block: PendingHoleMap holds N concurrent Soonvars woken by asymmetric NotifyCap and evicted in O(1) by MortalClockWheel. Anchorcalls cross downward to hired chains; Powercalls cross upward into verified DreggOS portals.",
-    refs: "Soonvars (PendingHoleMap) · Anchorcalls (Op 91, settleSpineTipVerified) · Powercalls (PikkuFold STATICCALL, RV64IM InvokePortal)",
+    refs: "Soonvars (PendingHoleMap) · Anchorcalls (Op 91, settleSpineTipVerified) · Powercalls (DreggPortal, RV64IM InvokePortal)",
     paths: ["panzk/lean/PanZk/Bushel/IdealVatWorld.lean", "panzk/lean/PanZk/Bushel/ProtocolClassElab.lean", "dreggference/lean/Dreggference/Evm/DreggFiSpineBridge.lean"],
     theorems: ["PendingHoleMap.lookup_insert_same & tooth_notifyCap_cannot_call_or_grant", "tooth_promiseStreamAgent_double_resolve_traps", "evmCompile_sound_jaune_entered"]
   }
@@ -2482,7 +2482,7 @@ const REPO_HUBS = [
   { id: "hfhss",        label: "hfhss / dark-pouw",    sub: "Bonsai · EpochPIR · C127 FHE · 1TiB DORAM",  x: 845, y: 24,  w: 230, h: 66, color: "var(--teal)" },
   { id: "onion",        label: "onion / dragons-breath", sub: "DRGHOR03 · 180B SURB · Dead-Drop",         x: 185, y: 24,  w: 240, h: 66, color: "var(--teal)" },
   { id: "pqtlsn",       label: "pqtlsn",               sub: "1-RTT ConciseSats0Gram · Fiat TLS 1.3",      x: 185, y: 296, w: 235, h: 66, color: "var(--accent)" },
-  { id: "jaune",        label: "emberian/jaune (EVM)", sub: "0-Mathlib EVM · PikkuFold 1-tx · Bridge",    x: 845, y: 296, w: 235, h: 66, color: "var(--amber)" }
+  { id: "jaune",        label: "emberian/jaune (EVM)", sub: "0-Mathlib EVM · PKFK receipts · Bridge",    x: 845, y: 296, w: 235, h: 66, color: "var(--amber)" }
 ];
 
 const MYCELIAL_SEAMS = [
@@ -2523,10 +2523,10 @@ const MYCELIAL_SEAMS = [
     noun: "Anchorcall / Powercall",
     from: "dsig-v2", to: "jaune",
     crates: "dsig-lattice-pcs (PKFK) <-> emberian/jaune EVM <-> dreggference-program (Op 91)",
-    wire: "6,062 B PKFK proof -> 15,874 B PikkuFoldVerifier.bin (1 tx) + Op 91",
-    summary: "Upfront pessimistic Spine settlement with zero challenge window on both Solana (OP_SETTLE_SPINE_TIP_VERIFIED = 91) and Cancun EVM (DreggFiSpineBridge.bin STATICCALL -> PikkuFoldVerifier.bin in 12.77M-15.34M gas).",
+    wire: "EVM PKFK receipts and Solana Op 91 verified stage accounts",
+    summary: "The EVM bridge fixture admits a key and calls a PKFK verifier. Solana Op 91 accepts direct validity or requires a distinct whole-tip stage alongside PikkuFoldAccum. Neither test transfers value between the chains.",
     theorems: ["evmCompile_sound_jaune_entered & swar_add4_exact (4,226/4,226 AxiomGate)"],
-    paths: ["dsig-v2/crates/dsig-lattice-pcs/src/pikkufold.rs", "dreggference/lean/Dreggference/Evm/{PikkuFoldVerifier.lean,DreggFiSpineBridge.lean}", "dreggference/crates/dreggference-program/src/processor.rs"],
+    paths: ["dreggference/lean/Dreggference/Evm/DreggFiSpineBridge.lean", "dreggference/evm/test/PikkuFoldVerifier.t.sol", "dreggference/crates/dreggference-program/src/spine_vault.rs"],
     curve: 18
   },
   {
@@ -2564,11 +2564,11 @@ const MYCELIAL_SEAMS = [
     domain: "crypto",
     noun: "Anchorcall / DA",
     from: "dsig-v2", to: "dsig-v2",
-    crates: "dsig-dark-coord (cuckoo_module_ble) <-> dsig-lattice-pcs (PKFK) + dsig-binfield (TensorZoda)",
-    wire: "96 B on-chain anchor + 6,062 B PikkuFoldKeccak proof over 1.75 MiB raw BLE ct",
-    summary: "Collapses 3-choice Cuckoo Ring71 Module-BLE L1 footprint 76,459x down to 96 B with grief-free TensorZoda DA + PikkuFold proof verification (9.31 ms verify).",
+    crates: "dsig-dark-coord (cuckoo_module_ble) <-> dsig-lattice-pcs (lnp_lite)",
+    wire: "96 B anchor, ciphertext and DaEscrowReceipt",
+    summary: "Rust verifies three LNP-Lite proofs, each binding a Cuckoo path to the same note commitment. Publishing the 96 B anchor alone leaves ciphertext delivery and L1 verification open.",
     theorems: ["cuckoo_ble_ind_cpa_security_bound & da_proof_intermediated_ble_grief_free_sound (31/31)"],
-    paths: ["dsig-v2/crates/dsig-dark-coord/src/cuckoo_module_ble.rs", "dsig-v2/lean/Dsig/Crypto/CuckooModuleBleRbe.lean"],
+    paths: ["dsig-v2/crates/dsig-dark-coord/src/cuckoo_module_ble.rs", "dsig-v2/crates/dsig-lattice-pcs/src/lnp_lite.rs", "dsig-v2/lean/Dsig/Crypto/CuckooModuleBleRbe.lean"],
     curve: 0
   },
   {
@@ -2670,7 +2670,7 @@ const MYCELIAL_SEAMS = [
     curve: 0
   },
 
-  // --- 7 READY-FOR-NEXT-PASS CROSS-CRATE INTEGRATION SEAMS (Verified Zero-Wired Today) ---
+  // --- 7 CROSS-CRATE INTEGRATIONS WITH WORK REMAINING ---
   {
     id: "next-web-ui",
     name: "Cipherclerk Web UI <-> Onion / WIBE / RABE / Naming",
@@ -2679,10 +2679,10 @@ const MYCELIAL_SEAMS = [
     noun: "User Vat UI",
     from: "dreggference", to: "onion",
     crates: "dreggference/web/src/ -> dreggfi-devnetd (/v1/onion/submit, /v1/wibe/*, /v1/rabe/*) + ObliviousNaming",
-    wire: "Browser +simd128 WASM -> 180 B SURB submit + WIBE/RABE/BLE send + PetnameBook UI",
-    summary: "READY FOR NEXT PASS: Backend routes (/v1/onion/submit, /v1/wibe/{deposit,claim}, /v1/rabe/memo) and +simd128 PoI (610 ms) are live, while dreggference/web/src/ has 0 UI surfaces wired for blind SURB send, WIBE/RABE/BLE sends, or PetnameBook lookups.",
+    wire: "Lab forms and raw JSON requests to devnetd",
+    summary: "The Lab runs BLE and naming demos and accepts prepared WIBE, RABE and onion requests. The naming demo sends the query to the Lab server, which runs PIR. Next, build these artifacts and PetnameBook lookups inside the wallet and test what the server sees.",
     theorems: ["Backed by WitnessKemAndPolicyRabe (17/17), ObliviousNaming (29/29), OnionHybridKemGame"],
-    paths: ["dreggference/web/src/", "dreggference/web/API.md", "dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs"],
+    paths: ["dreggference/web/src/lab.ts", "dreggference/web/src/api.ts", "dreggference/web/src/cipherclerk.ts"],
     curve: 22
   },
   {
@@ -2692,11 +2692,11 @@ const MYCELIAL_SEAMS = [
     domain: "value",
     noun: "Soonvar / Transport",
     from: "panzk", to: "onion",
-    crates: "panzk-zkvm/captp_vat.rs -> pool5_cell_port.rs + dregg-onion (AffineSurbEnvelope)",
-    wire: "48 B DRGLINK border wormholes carrying 135 B DRGPN5 notes over 180 B SURB frames",
-    summary: "READY FOR NEXT PASS: captp_vat.rs speaks 48 B DRGLINK + Qrom148 DagPcd, but does not yet import Pool5CellValuePort (so Xanadu/CapTP border wormholes directly transfer shielded DRGPOOL5 notes) or dregg-onion SURBs as anonymous inter-vat wire transport.",
+    crates: "panzk-zkvm/lair.rs composes captp_vat.rs with pool5_cell_port.rs",
+    wire: "AuthorizedCellTurn -> Pool5CellPortReceipt + BeltLatchEntry",
+    summary: "Lair already hosts a CapTpVat and optional UnifiedPool5CellLedger. Its settle_pool5_cell_turn records authorized value movement locally. Next, test transfer between independent vats with onion transport, including duplicate delivery and recovery.",
     theorems: ["Backed by CapTpVatMesh (19/19) + Pool5CellBridge (16/16) + OnionHybridKemGame"],
-    paths: ["panzk/crates/panzk-zkvm/src/{captp_vat.rs,pool5_cell_port.rs}", "onion/crates/dregg-onion/src/hornet.rs"],
+    paths: ["panzk/crates/panzk-zkvm/src/lair.rs", "panzk/crates/panzk-zkvm/src/pool5_cell_port.rs", "panzk/crates/panzk-zkvm/src/captp_vat.rs"],
     curve: -22
   },
   {
@@ -2706,11 +2706,11 @@ const MYCELIAL_SEAMS = [
     domain: "exec",
     noun: "Soonvar / Host",
     from: "panzk", to: "dsig-v2",
-    crates: "panzk-zkvm/bushel_host.rs (9,443 LOC) -> StatelessGapAccumulator + ClockWheel + CapTpVat + Pool5CellPort",
-    wire: "Modular protocol_registry / vat_runtime / anchor_bridge / composition_bus",
-    summary: "READY FOR NEXT PASS: bushel_host.rs already tracks CellAnchorRecord, IssuerHook, PendingHoleMap, and NotifyCap, but remains a single 9,443-LOC file and does not yet delegate live nullifiers/expiries/remote vats/notes to StatelessGapAccumulator, HierarchicalClockWheel, CapTpVat, and Pool5CellValuePort.",
+    crates: "panzk-zkvm/bushel_host.rs + lair.rs + anchor_powercall.rs",
+    wire: "BushelHost + CapTpVat + SoonTable + optional Pool5 ledger",
+    summary: "Lair composes the host services. AnchorPortalHost already schedules Powercall refunds on a clock wheel. Separate a local promise timeout from a confirmed refund during host decomposition. Test that delayed evidence of a timely fill still resolves the correct escrow.",
     theorems: ["Backed by StatelessGapAndClockWheel (20/20) + Pool5CellBridge (16/16)"],
-    paths: ["panzk/crates/panzk-zkvm/src/bushel_host.rs", "dsig-v2/crates/dsig-sheetpan/src/{stateless_gap.rs,clock_wheel.rs}"],
+    paths: ["panzk/crates/panzk-zkvm/src/bushel_host.rs", "panzk/crates/panzk-zkvm/src/lair.rs", "panzk/crates/panzk-zkvm/src/anchor_powercall.rs", "dreggference/crates/dreggference-wire/src/interchain.rs"],
     curve: 50
   },
   {
@@ -2721,10 +2721,10 @@ const MYCELIAL_SEAMS = [
     noun: "Daemon API",
     from: "dreggference", to: "hfhss",
     crates: "dreggfi-devnetd.rs -> cuckoo_module_ble + oblivious_naming (EpochPIR) + pq_ptlc + stateless_gap",
-    wire: "Proposed routes: /v1/ble/escrow, /v1/name/{register,pir}, /v1/ptlc/cycle, /v1/gap/deltas",
-    summary: "READY FOR NEXT PASS: dreggfi-devnetd serves 10 live routes (incl. WIBE/RABE/onion), while DRGBLE1 96 B DA escrows, 2-phase EpochPIR ObliviousNaming, multi-network PqPtlc cycles, and StatelessGap delta feeds are not yet mounted as daemon endpoints.",
+    wire: "/v1/lab/ble/demo, /v1/lab/naming/register, /v1/lab/naming/pir-query, /v1/lab/lair/step",
+    summary: "The daemon dispatches /v1/lab/* separately from the ledger. The Lab uses its own naming directory. Durable BLE escrow, ledger-backed naming and feeds for PTLC cycles and gap deltas remain open.",
     theorems: ["Backed by CuckooModuleBleRbe (31/31) + ObliviousNaming (29/29) + PqPtlcUnboundedHops (17/17)"],
-    paths: ["dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs", "dsig-v2/crates/dsig-dark-coord/src/{cuckoo_module_ble.rs,pq_ptlc.rs}", "dreggference/crates/dreggference-sdk/src/oblivious_naming.rs"],
+    paths: ["dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs", "dreggference/crates/dreggference-node/src/protocol_lab/mod.rs"],
     curve: 24
   },
   {
@@ -2735,10 +2735,10 @@ const MYCELIAL_SEAMS = [
     noun: "Anchorcall / Powercall",
     from: "dreggference", to: "jaune",
     crates: "dreggference-program (SBF) & Dreggference/Evm (Jaune) <- DRGBLE1 96 B + forced_box + 48 B GapRoot",
-    wire: "96 B DaIntermediatedBleEscrow -> PikkuFoldVerifier STATICCALL; L1 forced_box; 48 B GapRoot",
-    summary: "READY FOR NEXT PASS: Both L1 anchors run upfront verified PikkuFold settlement, and are ready to host the 96 B DRGBLE1 DA escrow anchor (reusing PikkuFoldVerifier.bin Powercall), ObliviousNaming forced_box anti-censorship queue, and 48 B StatelessGapAccumulator root.",
+    wire: "Portal bytes32 roots, proposed 48 B GapRoot and 96 B BLE anchor",
+    summary: "DreggPortal binds bytes32 eternal gap and mortal wheel roots. Specify their connection to the 48 B accumulator digest. The BLE receipt needs an LNP-Lite verifier or a proved reduction. Add the forced_box queue and test inclusion on each anchor.",
     theorems: ["Backed by CuckooModuleBleRbe (31/31) + ObliviousNaming (29/29) + CompileSound (4,226/4,226)"],
-    paths: ["dreggference/crates/dreggference-program/src/processor.rs", "dreggference/lean/Dreggference/Evm/{DreggFiSpineBridge.lean,PikkuFoldVerifier.lean}"],
+    paths: ["dreggference/crates/dreggference-program/src/spine_vault.rs", "dreggference/lean/Dreggference/Evm/DreggPortal.lean", "dsig-v2/crates/dsig-dark-coord/src/cuckoo_module_ble.rs"],
     curve: -14
   },
   {
@@ -2749,10 +2749,10 @@ const MYCELIAL_SEAMS = [
     noun: "Powercall / Cert",
     from: "panzk", to: "panzk",
     crates: "zolean.rs (R_17..R_23) -> floor_checker.rs (MetaBushel) + rv64im_gpt.rs (CertifiedMmapProofObj)",
-    wire: "Custom-inductive .zolean certificates (615 ms prove / 23.8 ms ver) over 48 B DRGLINK",
-    summary: "READY FOR NEXT PASS: InductiveKernelCheck (R_17..R_23) is live in zolean.rs/zolean_export.rs/proof_compiler.rs and ready to certify custom-inductive protocol_class FloorLive upgrades in floor_checker.rs and zero-copy RV64IM mmap proof objects.",
+    wire: "Separate .zolean floor certificates, custom-inductive proofs and certified mmap receipts",
+    summary: "Floor verification and certified mmap already use .zolean. Test a custom inductive through both. Lair::ratchet_optimize_class can offer an optimization bounty, but concrete floor checkers still inherit measure_of = 0 and check_preserves = false. Exercise the production checker with a measured improvement.",
     theorems: ["Backed by InductiveKernelCheck (18/18) + Rv64ImGptMmap (23/23)"],
-    paths: ["panzk/crates/panzk-zkvm/src/{zolean.rs,floor_checker.rs,rv64im_gpt.rs}"],
+    paths: ["panzk/crates/panzk-zkvm/src/floor_checker.rs", "panzk/crates/panzk-zkvm/src/bushel_host.rs", "panzk/crates/panzk-zkvm/src/rv64im_gpt.rs", "panzk/crates/panzk-zkvm/src/lair.rs"],
     curve: 0
   },
   {
@@ -2763,8 +2763,8 @@ const MYCELIAL_SEAMS = [
     noun: "Anchorcall / Stream",
     from: "dreggference", to: "pqtlsn",
     crates: "dreggference/flappy-dreggon -> dreggfi-devnetd (DRGPOOL5 bounty) & CapTpVat (3.56 kHz KKT)",
-    wire: "34.9 ms Qrom128 MicroVoleith run proof -> DRGPOOL5 claim; causal VOLE ticks over CapTpVat",
-    summary: "READY FOR NEXT PASS: Flappy DREGGon locally proves Qrom128 run proofs bound to DRGPOOL5 bounty statements in 34.9 ms; next pass wires one-click bounty claim into dreggfi-devnetd and streams live 3.56 kHz KKT physics across P2P CapTpVat sessions.",
+    wire: "FDRP0002 proof -> POST /v1/flappy/bounty -> local claim ID",
+    summary: "The game submits a claim for a registered escrow. The daemon verifies the proof and persists the claim and nullifier. Next, check a spendable payout against a funded escrow and exercise live KKT multiplayer over CapTpVat.",
     theorems: ["Backed by StreamingVoleAndKkt (19/19) + CapTpVatMesh (19/19)"],
     paths: ["dreggference/flappy-dreggon/app.js", "dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs", "panzk/crates/panzk-zkvm/src/captp_vat.rs"],
     curve: 28
@@ -2834,7 +2834,7 @@ function renderMatrixKpis() {
     { val: String(ALL_ITEMS.length), lbl: "Live Protocol Modules Indexed" },
     { val: "100% PQ", lbl: "Zero Elliptic Curves in Proof Core" },
     { val: "4,226", lbl: "Dreggference + Jaune EVM AxiomGate" },
-    { val: "15.9 KB / 1 tx", lbl: "Cancun EVM Std128 PikkuFoldVerifier" },
+    { val: "17,294 B", lbl: "Cancun EVM Std128 PikkuFoldVerifier" },
     { val: `${weldedCount} / ${MYCELIAL_SEAMS.length}`, lbl: "Mycelial Cross-Crate Seams Welded" }
   ];
   document.getElementById("matrix-kpis").innerHTML = kpis.map(k =>
@@ -3069,7 +3069,7 @@ function openInspectorById(id) {
 
   const flowNames = {
     "flow-a": "(A) CapTP/Xanadu & Pool5Bridge",
-    "flow-b": "(B) DreggFi, H=∞ PTLC & 1-tx EVM",
+    "flow-b": "(B) DreggFi, H=∞ PTLC & EVM receipts",
     "flow-c": "(C) Stapled AI & 3.56 kHz Flappy",
     "flow-d": "(D) Confidential AI (FHE / MPC+ZK)",
     "flow-e": "(E) pqtlsn Fiat & 180B SURBs",
