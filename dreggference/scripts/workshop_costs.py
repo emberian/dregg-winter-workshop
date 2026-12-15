@@ -44,6 +44,12 @@ def costs(snapshot):
     add(g,'Quote through all four exits','Accepted · includes change',609773256,55)
     add(g,'Final pair call only','Requires two prior proofs',295807,1)
 
+    # Keep experimental verifier reductions distinct from the original route.
+    g = 'EVM · Funded verification experiments'
+    catalog = runpy.run_path(str(HERE/'spend_price.py'))['catalog']
+    for name,evidence,bill in catalog(json.loads((NOTES/'settlement-spends.json').read_text())):
+        add(g,name,evidence,**bill)
+
     g = 'EVM · Funding and yield'
     action(g,'ETH deposit and root','Same transaction','individual deposits 1')
     action(g,'ETH deposit then publish','Separate publication','first ETH deposit','publish first root')

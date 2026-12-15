@@ -1,5 +1,9 @@
 # Browser payment and independent withdrawal on Osaka Anvil
 
+See [the four-call verifier](incremental-sharing.md) for the newer local run,
+including an exact arithmetic control, interactive error bounds and
+an independent withdrawal. The figures below describe the original verifier.
+
 The local Lean vault accepted a fresh browser JoinSplit and paid 150 wei
 to the recipient on a second proof. The sender used a 100 wei deposit
 and a 100 wei target fill. Its outputs were 150 wei for the invoice,

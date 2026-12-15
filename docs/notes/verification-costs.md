@@ -4,7 +4,13 @@
 
 **Most of the measured host operations cost cents.** The expensive part is often proving the private computation that entitles someone to request the effect. This distinction matters for a design that puts policy in Lair, consumes evidence through an Anchorcall and waits for a response through a Powercall. The price of applying an independently verified result is a different line item from proving that result.
 
-The [calculator](../../dreggference/scripts/workshop_costs.py) has 112 scenarios. Its EVM inputs come from fresh [receipts](verification-costs.json) and the linked payment reports. The default scenario fixes ETH at $1,399.855, effective gas at 0.758122594 gwei, SOL at $56 and the fee budget at $30. This reprices measured work. No live quote, public transaction or deployment is involved. Gas and signed packets are the reproducible units. USD amounts change with the assumptions.
+The [calculator](../../dreggference/scripts/workshop_costs.py) has 122 scenarios. Its EVM inputs come from fresh [receipts](verification-costs.json) and the linked payment reports. The default scenario fixes ETH at $1,399.855, effective gas at 0.758122594 gwei, SOL at $56 and the fee budget at $30. This reprices measured work. No live quote, public transaction or deployment is involved. Gas and signed packets are the reproducible units. USD amounts change with the assumptions.
+
+The [funded verification experiments](incremental-sharing.md) add ten cases.
+The fastest individual transfer used 58,962,985 gas in four transactions.
+The calculator separates the original equations from new randomized checks.
+The [conditional market](dispute-market.md) requires an independent watcher and
+is excluded from that comparison.
 
 ## How to read a price
 
