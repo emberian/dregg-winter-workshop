@@ -6,7 +6,7 @@ use crate::soonvar::{BrokenReason, SoonError};
 use dreggference_wire::interchain::{
     CrossChainCoReceiptTerms, EscrowLifecycle, EvmOutboxPayoutClaim, EvmSpineTipFields,
     INTERCHAIN_NATIVE_ASSET, InterchainError, InterchainSettlementVerifier, evm_pool_scope,
-    layerless_spine_scope, solana_pool_scope,
+    layerless_spine_scope, solana_pool_scope, SolanaEvmPayoutRoute, SolanaToEvmScope,
 };
 
 #[test]
@@ -36,6 +36,13 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
     // Synthetic origin. The test never moves SOL or assumes an era is a timestamp.
     let spine_scope = layerless_spine_scope(&[1; 32], &[2; 32]);
     let mut source = InterchainSettlementVerifier::new(spine_scope, 10);
+    let scope = SolanaToEvmScope::new(&[3; 32], &[4; 32], &[5; 32], 8453, &[6; 20], &[7; 32]);
+    let route = SolanaEvmPayoutRoute {
+        payout_account: [0x91; 32],
+        solver_alias: [17; 20],
+        salt: [14; 32],
+    };
+    let alternate = SolanaEvmPayoutRoute { salt: [16; 32], ..route };
     let a = CrossChainCoReceiptTerms {
         origin_chain_scope: solana_pool_scope(&[3; 32], &[4; 32], &[5; 32]),
         target_chain_scope: evm_pool_scope(8453, &[6; 20], &[7; 32]),
@@ -49,15 +56,15 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         target_proceeds_cm: [0; 32],
         expiry_timestamp: 100,
         drglink_bus_commit48: crate::drglink_bus_commit48(3, [12; 4], [13; 4]),
-        nonce: [14; 32],
+        nonce: route.intent_nonce(scope).unwrap(),
     };
     let b = CrossChainCoReceiptTerms {
         origin_nullifier: [15; 32],
-        nonce: [16; 32],
+        nonce: alternate.intent_nonce(scope).unwrap(),
         ..a
     };
-    let id_a = source.escrow_on_origin(a, 90).unwrap();
-    let id_b = source.escrow_on_origin(b, 90).unwrap();
+    let id_a = source.escrow_solana_origin(scope, &route, a, 90).unwrap();
+    let id_b = source.escrow_solana_origin(scope, &alternate, b, 90).unwrap();
     let watch_a = lair
         .watch_escrow(&source, id_a, &reg, [9; 50], vec![], 10, 50, [1; 4])
         .unwrap();
@@ -130,7 +137,7 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
     };
     claim.outbox_root = claim.leaf_hash();
     assert_eq!(
-        source.settle_origin_escrow_via_spine(&a, &claim, 0, &[]),
+        source.settle_solana_origin_via_spine(scope, &route, &a, &claim, 0, &[]),
         Err(InterchainError::UnknownOutboxRoot)
     );
     // Synthetic one-leaf tip. The wire verifier assumes an upstream finality decision.
@@ -157,9 +164,11 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         lair.poll_escrow(watch_a, &source, &reg, 14, [4; 4]),
         Ok(None)
     );
-    source
-        .settle_origin_escrow_via_spine(&a, &claim, 0, &[])
+    let payout = source
+        .settle_solana_origin_via_spine(scope, &route, &a, &claim, 0, &[])
         .unwrap();
+    assert_eq!(payout.account, route.payout_account);
+    assert_eq!((payout.asset, payout.amount), (a.sell_asset, 500));
     let wrong = crate::lair::interchain::EscrowWatch {
         intent_id: id_a,
         ..watch_b
