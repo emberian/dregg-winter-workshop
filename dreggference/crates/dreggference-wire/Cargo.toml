@@ -6,6 +6,8 @@ license.workspace = true
 description = "Zero-alloc #![no_std] protocol layouts, DRGTAB01 post-quantum PayWord escrows, signed stream receipts, and PTQ1_0 admissibility helpers backed by dsig-field and hfhss-wire."
 
 [dependencies]
+dsig-binfield = { workspace = true, optional = true }
+dsig-slab = { workspace = true, optional = true }
 dsig-field = { workspace = true, default-features = false }
 hfhss-wire = { workspace = true, default-features = false }
 dregg-id = { path = "../../../identity/crates/dregg-id", default-features = false }
@@ -29,6 +31,7 @@ sha3 = { workspace = true }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }
 
 [features]
+evm-proof = ["std", "dep:dsig-binfield", "dep:dsig-slab"]
 default = ["alloc"]
 alloc = ["dsig-field/alloc", "hfhss-wire/alloc", "dregg-id/alloc", "dregg-tab/alloc", "dep:sha2", "dep:zeroize"]
 std = ["alloc", "dsig-field/std", "hfhss-wire/std", "dregg-id/std", "dregg-tab/std", "dep:dsig-solana-wire", "dep:flate2"]

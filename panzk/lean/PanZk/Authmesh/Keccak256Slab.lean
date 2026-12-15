@@ -249,12 +249,17 @@ def lastSlot : Option Nat → List Nat → Option Nat
   | prev, [] => prev
   | _, b :: bs => lastSlot (some b) bs
 
+/-- The sponge only needs the two boundaries of a permutation. A coprocessor
+can supply this equality without allocating the 23 interior states. -/
+def PortOk (w : Nat → BitVec 64) (base : Nat) : Prop :=
+  ∀ i, i < 25 → w (base + 600 + i) = keccakF (fun j => w (base + j)) i
+
 theorem spongeRows_sound (w : Nat → BitVec 64) (pfx : List UInt8) (msgWords : List Nat)
     (last : Nat) :
     ∀ (bs : List Nat) (k : Nat) (prev : Option Nat),
       (∀ j, j < 25 →
         prevVal w prev j = spongeState (padAt (pfx ++ (msgWords.map w).flatMap le8) 0x01 last) k j) →
-      (∀ b ∈ bs, PermOk w b) →
+      (∀ b ∈ bs, PortOk w b) →
       (∀ r ∈ spongeRows pfx msgWords last k prev bs, r.Sat w) →
       ∀ j, j < 25 →
         prevVal w (lastSlot prev bs) j =
@@ -283,7 +288,7 @@ theorem spongeRows_sound (w : Nat → BitVec 64) (pfx : List UInt8) (msgWords : 
           spongeState (padAt (pfx ++ (msgWords.map w).flatMap le8) 0x01 last) (k + 1) j := by
       intro j hj
       show w (b + 600 + j) = _
-      rw [(hperm b List.mem_cons_self).out j hj]
+      rw [hperm b List.mem_cons_self j hj]
       exact keccakFRounds_congr hin 24 j hj
     have ih := spongeRows_sound w pfx msgWords last bs (k + 1) (some b) hout
       (fun b' hb' => hperm b' (List.mem_cons_of_mem _ hb')) hrest
@@ -316,10 +321,10 @@ def keccak256SlotsW {n : Nat} (bases : List Nat) (pfx : List UInt8) (msg : WVec 
     (msg : WVec n) (s : SlabSt) :
     ((keccak256SlotsW bases pfx msg).run s).2.pubIoRev = s.pubIoRev := rfl
 
-theorem keccak256SlotsW_sound (w : Nat → BitVec 64) {n : Nat} (bases : List Nat)
+theorem keccak256PortsW_sound (w : Nat → BitVec 64) {n : Nat} (bases : List Nat)
     (pfx : List UInt8) (msg : WVec n)
     (hlen : bases.length = k256Blocks (pfx.length + 8 * n))
-    (hperm : ∀ b ∈ bases, PermOk w b) :
+    (hperm : ∀ b ∈ bases, PortOk w b) :
     SlabSound w (keccak256SlotsW bases pfx msg)
       (fun out => out.vals w = keccak256Words (pfx ++ (msg.vals w).flatMap le8)) := ⟨by
   intro s hsat
@@ -352,6 +357,14 @@ theorem keccak256SlotsW_sound (w : Nat → BitVec 64) {n : Nat} (bases : List Na
     w (outBase (b :: bs) + 3)] = keccak256Words _
   rw [e 0 (by decide), e 1 (by decide), e 2 (by decide), e 3 (by decide)]
   rfl⟩
+
+theorem keccak256SlotsW_sound (w : Nat → BitVec 64) {n : Nat} (bases : List Nat)
+    (pfx : List UInt8) (msg : WVec n)
+    (hlen : bases.length = k256Blocks (pfx.length + 8 * n))
+    (hperm : ∀ b ∈ bases, PermOk w b) :
+    SlabSound w (keccak256SlotsW bases pfx msg)
+      (fun out => out.vals w = keccak256Words (pfx ++ (msg.vals w).flatMap le8)) :=
+  keccak256PortsW_sound w bases pfx msg hlen (fun b hb => (hperm b hb).out)
 
 /-! ### Flat slots -/
 
