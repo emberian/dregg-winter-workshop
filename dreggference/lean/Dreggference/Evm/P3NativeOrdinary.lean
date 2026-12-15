@@ -140,6 +140,31 @@ def prog (addr : Nat) (p : Plan) : EvmProg :=
       need (eEq (ld pos) (c (tape+p.size))), need (eEq (ld dst) (c (reg p.slots))),
       returnWords [ld (reg p.constantAt), ld (reg p.matrixAt)]] }
 
+-- Component entry points for the independent-child batch experiment.
+-- Neither entry has payment authority. The projection must happen before
+-- folding. The 44 bit projections are nonlinear in the original inputs.
+def project (addr : Nat) (p : Plan) : EvmProg :=
+  { fns := P3Wide.fns
+    main := seqList [
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c 1456)),
+      fetch addr p.size p.digest, decode, bitWeights p.n p.first,
+      buildPart p.bits0 0, buildPart p.bits1 1, publicWords,
+      c (90*32), c (reg 2), .halt .returnOp] }
+
+-- The projected words now live in the extension field. The prefix only
+-- depends on u, so running it again recreates all intermediate registers
+-- for this single combined point without altering the folded inputs.
+def combined (addr : Nat) (p : Plan) : EvmProg :=
+  let more := eLt (ld pos) (c (tape+p.size))
+  { fns := P3Wide.fns
+    main := seqList [
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c (90*32))),
+      fetch addr p.size p.digest, put regs (c 0), put (reg 1) (c 1),
+      calldataCopy (c (reg 2)) (c 0) (c (90*32)), bitWeights p.n p.first,
+      whileDo more (seqList [run false, whenDo more (run true)]),
+      need (eEq (ld pos) (c (tape+p.size))), need (eEq (ld dst) (c (reg p.slots))),
+      returnWords [ld (reg p.constantAt), ld (reg p.matrixAt)]] }
+
 theorem book_refines (size : Nat) (words : List Nat) (code : ByteArray)
     (hc : (book size words).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code)

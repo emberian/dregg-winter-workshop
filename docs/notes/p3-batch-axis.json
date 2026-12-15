@@ -1,0 +1,69 @@
+{
+  "chain": "local Osaka Anvil 31337",
+  "scope": "ordinary public wiring evaluation only",
+  "format": "DWW/P3/axis/v1",
+  "profile": "DirectP3Lab, log inverse rate 5, folded",
+  "childProofBytes": [
+    69792,
+    70048,
+    69600,
+    69984,
+    70048,
+    70240,
+    69440,
+    69952
+  ],
+  "rows": [
+    {
+      "children": 2,
+      "rate": 5,
+      "fullyCheckedOffchain": true,
+      "ordinaryStandaloneTotal": 7777166,
+      "groupedDirectGas": 7759666,
+      "groupedTransactions": 1,
+      "axisGas": 4878447,
+      "perChild": 2439223.5,
+      "extraProofBytes": 1504,
+      "wireBytes": 4544,
+      "runtimeBytes": 9205,
+      "rejected": 12,
+      "fullPayment": false,
+      "roundConstructionMs": 0.87,
+      "savingAgainstGroupedPct": 37.131
+    },
+    {
+      "children": 4,
+      "rate": 5,
+      "fullyCheckedOffchain": true,
+      "ordinaryStandaloneTotal": 15554332,
+      "groupedDirectGas": 15492822,
+      "groupedTransactions": 1,
+      "axisGas": 6060758,
+      "perChild": 1515189.5,
+      "extraProofBytes": 3008,
+      "wireBytes": 9088,
+      "runtimeBytes": 10336,
+      "rejected": 12,
+      "fullPayment": false,
+      "roundConstructionMs": 2.468,
+      "savingAgainstGroupedPct": 60.88
+    },
+    {
+      "children": 8,
+      "rate": 5,
+      "fullyCheckedOffchain": true,
+      "ordinaryStandaloneTotal": 31108640,
+      "groupedDirectGas": 30985668,
+      "groupedTransactions": 2,
+      "axisGas": 8328922,
+      "perChild": 1041115.25,
+      "extraProofBytes": 4512,
+      "wireBytes": 16672,
+      "runtimeBytes": 11467,
+      "rejected": 12,
+      "fullPayment": false,
+      "roundConstructionMs": 5.628,
+      "savingAgainstGroupedPct": 73.12
+    }
+  ]
+}
