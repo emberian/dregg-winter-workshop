@@ -10,6 +10,7 @@ import sys
 import time
 
 HELP = """scripts/board [show | watch | history [LANE] | inbox LANE]
+scripts/board cluster     sample local, hbox, persvati and public demo status
 scripts/board start LANE 'outcome' 'next move'
 scripts/board update LANE REV working|blocked|done 'what changed or comes next'
 scripts/board post FROM all|LANE 'finding, evidence and implication'
@@ -145,6 +146,10 @@ def main():
         return
     ns = parser.parse_args()
     cmd, args = ns.cmd, ns.args
+    if cmd == 'cluster' and not args:
+        from board_cluster import report
+        print(report())
+        return
     arity = dict(show=0, watch=0, inbox=1, start=3, update=4, post=3, ask=3, reply=3, ack=2)
     check((cmd == 'history' and len(args) <= 1) or arity.get(cmd) == len(args), HELP)
     folder = Path(os.environ.get('DWW_BOARD_DIR', Path.home() / '.dww-board'))

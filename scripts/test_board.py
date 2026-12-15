@@ -5,6 +5,38 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import board_cluster
+else:
+    import board_cluster
+
+
+class ClusterTest(unittest.TestCase):
+    def test_file_presence_and_fresh_session_are_separate(self):
+        s = dict(checked_unix_s=100, ready=False, gguf_sha256='present', phase='unavailable')
+        with patch.object(board_cluster.time, 'time', return_value=101):
+            self.assertIn('public session unavailable', board_cluster.describe('model', s))
+            s['phase'] = 'ready'
+            self.assertIn('inconsistent', board_cluster.describe('model', s))
+            s['ready'] = True
+            self.assertIn('public session ready', board_cluster.describe('model', s))
+        with patch.object(board_cluster.time, 'time', return_value=180):
+            self.assertIn('public session stale', board_cluster.describe('model', s))
+
+    def test_partial_outage_keeps_other_rows(self):
+        def sample(name):
+            if name == 'pool':
+                return dict(network='solana-devnet', min_security_tier='Everyday80', leaf_count=10,
+                            spine_tip_height=2, dark_cow_resting_orders=0)
+            raise subprocess.TimeoutExpired('probe', 1)
+
+        with patch.object(board_cluster, 'sample', side_effect=sample):
+            report = board_cluster.report()
+        self.assertIn('Everyday80', report)
+        self.assertIn('persvati   unknown', report)
+        self.assertNotIn('0.00', report)
 
 
 class BoardTest(unittest.TestCase):
