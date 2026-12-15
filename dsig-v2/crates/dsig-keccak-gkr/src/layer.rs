@@ -15,6 +15,12 @@
 //! (`mu`, `weights` are `eq` tables); every later one has `mu` the RMFE weights of a point `s`
 //! and `weights` the transpose of the round's linear map applied to shifted `eq` tables.
 //!
+//! The compact checkpointed protocol instead takes one instance per pack. Then the
+//! embedding is the identity, `mu = [1]`, and the claim after iota removal already
+//! equals the starting value of the pack sum-check. No projection, product message
+//! or generator challenge is needed. This adds two coefficients per formerly packed
+//! variable and removes 47 product coefficients from every layer.
+//!
 //! # A layer
 //!
 //! A round is `A' = chi(u) + iota` with `u = L(A)` (theta, rho, pi) and, on the pack's sixteen
@@ -80,6 +86,21 @@ impl Shape {
         let pack_vars = log_instances.min(4);
         let y_vars = log_instances - pack_vars + mixed as usize;
         Self { pack_vars, y_vars, skip: y_vars.min(MAX_SKIP) }
+    }
+
+    pub(crate) fn for_mode(log_instances: usize, mixed: bool, compact: bool) -> Self {
+        if compact {
+            debug_assert!(mixed);
+            Self { pack_vars: 0, y_vars: log_instances + 1, skip: 0 }
+        } else {
+            Self::new(log_instances, mixed)
+        }
+    }
+
+    // Ordinary one-instance proofs still use the RMFE path. Their only possible
+    // shapes with pack_vars = 0 have either no pack variables or a nonzero skip.
+    fn identity(self) -> bool {
+        self.pack_vars == 0 && self.y_vars != 0 && self.skip == 0
     }
 
     pub(crate) fn pack(self) -> usize {
@@ -509,6 +530,23 @@ fn mixed_sums(trace: &Trace, layer: usize, shape: Shape, claim: &Claim, basis: &
 /// The table the remaining pack rounds fold: row `g`, position `j` holds
 /// `sum_k eq(rho, k) e(u_{g,k}[j])(s)`, the group's packs folded at the skip challenges `rho`.
 fn table(trace: &Trace, layer: usize, shape: Shape, rho: &[BinExt], mu: &[BinExt]) -> Vec<BinExt> {
+    if shape.identity() {
+        // Each trace block stores 64 instances, while tail_round expects one row
+        // per instance. Expand only this layer's linear image.
+        let mut rows = vec![BinExt::ZERO; trace.total_halves * STATE_BITS];
+        par::for_each_aligned_chunk_mut(&mut rows, 64 * STATE_BITS, 1, |off, chunk| {
+            for (i, group) in chunk.chunks_mut(64 * STATE_BITS).enumerate() {
+                let block = &trace.blocks[off / (64 * STATE_BITS) + i][layer];
+                let u = dsig_field::keccak::bitsliced::linear(block);
+                for (b, row) in group.chunks_exact_mut(STATE_BITS).enumerate() {
+                    for (entry, &bits) in row.iter_mut().zip(&u) {
+                        *entry = BinExt::from_bit((bits >> b) & 1 != 0);
+                    }
+                }
+            }
+        });
+        return rows;
+    }
     let (group, groups, mask) = (shape.group(), shape.groups(), shape.mask());
     let eq_k = eq_table(rho);
     // `half[h][v] = sum_{t : bit t of v} mu[8 h + t]`, then scaled per pack.
@@ -735,47 +773,52 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
     ch: &mut C,
 ) -> (LayerProof, Claim) {
     let skip = shape.skip;
-    let grid = Grid::new(skip);
-    // 2. The product polynomial.
-    let per_pack = product_sums(trace, layer - 1, shape, claim);
-    let eq_lo = eq_table(&claim.point[..skip]);
-    let product: Vec<BinExt> = (0..PRODUCT_BITS)
-        .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
-        .collect();
-    let sent_product = ch.send(LABEL_PRODUCT, &product);
-    // 3. The point.
-    let s = draw_generator_with(ch);
-    let (mu, kappa) = place_weights(s, shape.pack());
-    let mut value = poly_eval(&product, s);
-    let basis = PowerBasis::new(s).expect("a drawn s generates the field");
-
-    // 4a. The skip rounds, from the summand on `{0, 1, inf}^skip`.
-    let mut sums = vec![BinExt::ZERO; grid.size];
-    for (k, v) in per_pack.iter().enumerate() {
-        sums[Grid::ternary(k, skip)] = poly_eval(v, s);
-    }
-    if skip > 0 {
-        let mixed = mixed_sums(trace, layer - 1, shape, claim, &basis, &grid);
-        for (&tpt, v) in grid.mixed.iter().zip(mixed) {
-            sums[tpt] = v;
-        }
-    }
     let mut packs = Vec::with_capacity(2 * shape.y_vars);
     let mut rho_y = Vec::with_capacity(shape.y_vars);
-    for i in 0..skip {
-        let later = eq_table(&claim.point[i + 1..skip]);
-        let mut h = [BinExt::ZERO; 3];
-        for (b, &e) in later.iter().enumerate() {
-            let base = 3 * Grid::ternary(b, skip - i - 1);
-            for (d, h) in h.iter_mut().enumerate() {
-                *h ^= e * sums[base + d];
+    let (sent_product, mu, kappa, mut value) = if shape.identity() {
+        (Vec::new(), vec![BinExt::ONE], BinExt::ONE, claim.value)
+    } else {
+        let grid = Grid::new(skip);
+        // 2. The product polynomial.
+        let per_pack = product_sums(trace, layer - 1, shape, claim);
+        let eq_lo = eq_table(&claim.point[..skip]);
+        let product: Vec<BinExt> = (0..PRODUCT_BITS)
+            .map(|c| per_pack.iter().zip(&eq_lo).fold(BinExt::ZERO, |a, (v, &e)| a ^ e * v[c]))
+            .collect();
+        let sent_product = ch.send(LABEL_PRODUCT, &product);
+        // 3. The point.
+        let s = draw_generator_with(ch);
+        let (mu, kappa) = place_weights(s, shape.pack());
+        let mut value = poly_eval(&product, s);
+        let basis = PowerBasis::new(s).expect("a drawn s generates the field");
+
+        // 4a. The skip rounds, from the summand on `{0, 1, inf}^skip`.
+        let mut sums = vec![BinExt::ZERO; grid.size];
+        for (k, v) in per_pack.iter().enumerate() {
+            sums[Grid::ternary(k, skip)] = poly_eval(v, s);
+        }
+        if skip > 0 {
+            let mixed = mixed_sums(trace, layer - 1, shape, claim, &basis, &grid);
+            for (&tpt, v) in grid.mixed.iter().zip(mixed) {
+                sums[tpt] = v;
             }
         }
-        let x = pack_round_with(ch, &mut packs, h[0], h[1], h[2], &mut value);
-        rho_y.push(x);
-        sums = sums.chunks_exact(3).map(|v| quad_at(v[0], v[1], v[2], x)).collect();
-    }
+        for i in 0..skip {
+            let later = eq_table(&claim.point[i + 1..skip]);
+            let mut h = [BinExt::ZERO; 3];
+            for (b, &e) in later.iter().enumerate() {
+                let base = 3 * Grid::ternary(b, skip - i - 1);
+                for (d, h) in h.iter_mut().enumerate() {
+                    *h ^= e * sums[base + d];
+                }
+            }
+            let x = pack_round_with(ch, &mut packs, h[0], h[1], h[2], &mut value);
+            rho_y.push(x);
+            sums = sums.chunks_exact(3).map(|v| quad_at(v[0], v[1], v[2], x)).collect();
+        }
 
+        (sent_product, mu, kappa, value)
+    };
     // 4b. The remaining pack rounds, on the table.
     let mut rows = table(trace, layer - 1, shape, &rho_y, &mu);
     let lin = linear_coefficients(&claim.weights, kappa);
@@ -859,16 +902,23 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     t: &mut BinTranscript,
     eval_w_at: impl FnOnce(&[BinExt; ROW_VARS]) -> BinExt,
 ) -> Result<(A::V, Vec<BinExt>, Vec<BinExt>, [BinExt; ROW_VARS], BinExt), bool> {
-    // 2. The product polynomial meets the claim.
-    let pi = projection(mu_in);
-    let prod_v = alg.recv(t, LABEL_PRODUCT, &proof.product);
-    let projected = pi.iter().zip(&prod_v).fold(A::V::from(BinExt::ZERO), |a, (&p, u)| a + u.clone() * p);
-    if !alg.zero(projected + claim_val) {
-        return Err(true);
-    }
-    let s = draw_generator(t);
-    let (mu, kappa) = place_weights(s, shape.pack());
-    let mut value = poly_eval_v(&prod_v, s);
+    let (mu, kappa, mut value) = if shape.identity() {
+        if mu_in != [BinExt::ONE] || !proof.product.is_empty() {
+            return Err(true);
+        }
+        (vec![BinExt::ONE], BinExt::ONE, claim_val)
+    } else {
+        // 2. The product polynomial meets the claim.
+        let pi = projection(mu_in);
+        let prod_v = alg.recv(t, LABEL_PRODUCT, &proof.product);
+        let projected = pi.iter().zip(&prod_v).fold(A::V::from(BinExt::ZERO), |a, (&p, u)| a + u.clone() * p);
+        if !alg.zero(projected + claim_val) {
+            return Err(true);
+        }
+        let s = draw_generator(t);
+        let (mu, kappa) = place_weights(s, shape.pack());
+        (mu, kappa, poly_eval_v(&prod_v, s))
+    };
     // 4. The packs.
     let mut rho_y = Vec::with_capacity(shape.y_vars);
     for (c, &r) in proof.packs.chunks_exact(2).zip(point_in) {
@@ -967,7 +1017,7 @@ pub(crate) fn verify_layer_deferred(
 
 /// Elements of a layer's proof: `(product, packs, positions, values)`.
 pub(crate) fn layer_shape(shape: Shape) -> (usize, usize, usize, usize) {
-    (PRODUCT_BITS, 2 * shape.y_vars, 3 * ROW_VARS, 3)
+    (if shape.identity() { 0 } else { PRODUCT_BITS }, 2 * shape.y_vars, 3 * ROW_VARS, 3)
 }
 
 #[cfg(test)]

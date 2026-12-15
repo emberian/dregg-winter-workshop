@@ -851,6 +851,24 @@ impl UniformPlan {
         self.open_inner(Some(bound), state, claims, words, t).map(|(p, _)| p)
     }
 
+    /// Recode the final merged paths after the ordinary hiding checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_bound_encoded(
+        &self,
+        bound: &BoundStatement,
+        state: &BinProverState,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        wire: FiberWire,
+        t: &mut BinTranscript,
+    ) -> Result<BinPcsProof, UniformError> {
+        let (mut proof, coins) = self.open_bound_with_coins(bound, state, claims, words, t)?;
+        if wire == FiberWire::Reduced {
+            reduced::reduce(&self.params, &mut proof, &coins)?;
+        }
+        Ok(proof)
+    }
+
     /// [`Self::open_bound`], also returning the drawn [`OpeningCoins`].
     pub fn open_bound_with_coins(
         &self,
@@ -951,6 +969,21 @@ impl UniformPlan {
         proof: &BinPcsProof,
         t: &mut BinTranscript,
     ) -> Result<(), BinPcsError> {
+        self.verify_bound_encoded(bound, commitment, claims, words, proof, FiberWire::Full, t)
+    }
+
+    /// The enclosing protocol fixes the fiber encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_bound_encoded(
+        &self,
+        bound: &BoundStatement,
+        commitment: &BinCommitment,
+        claims: &[(Vec<BinExt>, BinExt)],
+        words: Option<&WordClaim>,
+        proof: &BinPcsProof,
+        wire: FiberWire,
+        t: &mut BinTranscript,
+    ) -> Result<(), BinPcsError> {
         self.validate()?;
         if claims.iter().any(|(z, _)| z.len() != self.params.bit_vars) {
             return Err(BinPcsError::Claims);
@@ -960,7 +993,7 @@ impl UniformPlan {
         }
         let claims = self.code_claims(claims);
         let words = words.map(|w| self.code_words(w));
-        verify_bound_with_words(bound, commitment, &claims, words.as_ref(), proof, t)
+        verify_bound_with_words(bound, commitment, &claims, words.as_ref(), proof, wire, t)
     }
 
     /// The numbers of [`Self::general_position`] for `claims` evaluation claims and `opened`

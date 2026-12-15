@@ -212,6 +212,7 @@ import Dsig.ConcreteSecurity.Whir
 import Dsig.ConcreteSecurity.WhirShipped
 import Dsig.ConcreteSecurity.BinPcsAffine
 import Dsig.ConcreteSecurity.BinPcsPlan
+import Dsig.ConcreteSecurity.EvmJoinSplitPlan
 import Dsig.ConcreteSecurity.BinPcsShipped
 import Dsig.ConcreteSecurity.BinPcsShippedTeeth
 import Dsig.ConcreteSecurity.BinZkPlan

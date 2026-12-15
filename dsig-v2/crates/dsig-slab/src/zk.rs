@@ -239,21 +239,39 @@ pub fn resolve_uniform_plan(
     cop_slots: usize,
     target: BinTarget,
 ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
+    select_uniform_plan(layout, cop_slots, target, None)
+}
+
+// A custom schedule is local policy on both sides, never read from the proof.
+// Rebuild the pad block and check the canonical query count and profile before
+// placing anything in the table.
+fn select_uniform_plan(
+    layout: &Layout,
+    cop_slots: usize,
+    target: BinTarget,
+    pinned: Option<pcs::BinPcsParams>,
+) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
     let min_bits = layout.committed_vars().max(16);
-    for bv in min_bits..=40 {
-        let Ok(plan) = UniformPlan::for_slab_128(bv, target) else {
-            continue;
-        };
-        let total_slots = cop_slots.checked_add(2 * bv).ok_or(ZkSlabError::TableSize)?;
-        let bank_words = total_slots.checked_mul(5).ok_or(ZkSlabError::TableSize)?;
-        let Ok(reserved) = layout.place_with_reserved(bv, &plan.reserved_blocks(), bank_words, 1usize << plan.pad_bits) else {
-            continue;
-        };
-        if reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS {
-            return Ok((plan, reserved));
+    let place = |plan: UniformPlan| {
+        let bv = plan.params.bit_vars;
+        let bank_words = cop_slots.checked_add(2 * bv)?.checked_mul(5)?;
+        let reserved = layout.place_with_reserved(bv, &plan.reserved_blocks(), bank_words, 1usize << plan.pad_bits).ok()?;
+        (reserved.bank_index_mask().count_ones() <= WORD_CLAIM_INDEX_BITS).then_some((plan, reserved))
+    };
+    if let Some(params) = pinned {
+        if params.target != target {
+            return Err(ZkSlabError::ProfileMismatch);
         }
+        if !(min_bits..=40).contains(&params.bit_vars) {
+            return Err(ZkSlabError::TableSize);
+        }
+        let plan = UniformPlan::from_params(params, dsig_binfield::pcs::uniform::MIN_UNIFORM_ROWS_128).map_err(|_| ZkSlabError::TableSize)?;
+        return place(plan).ok_or(ZkSlabError::TableSize);
     }
-    Err(ZkSlabError::TableSize)
+    (min_bits..=40)
+        .filter_map(|bv| UniformPlan::for_slab_128(bv, target).ok())
+        .find_map(place)
+        .ok_or(ZkSlabError::TableSize)
 }
 
 /// Fold every bank linear query (`SparseQuery`) by powers of one transcript challenge `lambda` into
@@ -479,6 +497,21 @@ impl ZkSlabProver {
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         let ZkPcsMode::Uniform = mode;
+        Self::commit_uniform_with_params(layout, data, shapes, statement, profile, None, rng, t)
+    }
+
+    /// As `commit_uniform`, with an optional application-pinned PCS schedule.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_uniform_with_params(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         if data.len() != layout.words() {
             return Err(ZkSlabError::TableSize);
         }
@@ -495,7 +528,7 @@ impl ZkSlabProver {
         let bit_vars = layout.bit_vars();
         let target = uniform_target(profile);
         let cop_slots = cop_mask_slots(shapes);
-        let (plan, reserved) = resolve_uniform_plan(&layout, cop_slots, target)?;
+        let (plan, reserved) = select_uniform_plan(&layout, cop_slots, target, params)?;
         let batch_slots = 2 * plan.params.bit_vars;
 
         let mut bank = MaskBank::new();
@@ -603,7 +636,16 @@ impl ZkSlabProver {
 
     /// Batch every hidden claim through the padded claim batch, fold every bank query into one
     /// [`WordClaim`], and open the single coset `BinPcs` commitment under [`UniformPlan`].
-    pub fn open_uniform(mut self, t: &mut BinTranscript) -> Result<ZkUniformOpening, ZkSlabError<core::convert::Infallible>> {
+    pub fn open_uniform(self, t: &mut BinTranscript) -> Result<ZkUniformOpening, ZkSlabError<core::convert::Infallible>> {
+        self.open_uniform_encoded(pcs::FiberWire::Full, t)
+    }
+
+    /// Apply the enclosing protocol's wire codec after generating the same opening.
+    pub fn open_uniform_encoded(
+        mut self,
+        wire: pcs::FiberWire,
+        t: &mut BinTranscript,
+    ) -> Result<ZkUniformOpening, ZkSlabError<core::convert::Infallible>> {
         if self.next != self.masks.len() || self.claims.is_empty() {
             return Err(ZkSlabError::Masks);
         }
@@ -645,7 +687,7 @@ impl ZkSlabProver {
         let pcs = self
             .uniform
             .plan
-            .open_bound(&self.uniform.bound, &self.uniform.pcs_state, &eval_claim, word_claim.as_ref(), t)
+            .open_bound_encoded(&self.uniform.bound, &self.uniform.pcs_state, &eval_claim, word_claim.as_ref(), wire, t)
             .map_err(|e| match e {
                 UniformError::GeneralPosition => ZkSlabError::GeneralPosition,
                 UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
@@ -723,6 +765,19 @@ impl ZkSlabVerifier {
         profile: BinZkProfile,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::new_uniform_with_params(layout, shapes, opening, statement, profile, None, t)
+    }
+
+    /// The verifier chooses this schedule independently of the opening.
+    pub fn new_uniform_with_params(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkUniformOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         if opening.profile != profile {
             return Err(ZkSlabError::ProfileMismatch);
         }
@@ -740,7 +795,7 @@ impl ZkSlabVerifier {
                     .collect()
             })
             .collect();
-        let (plan, reserved) = resolve_uniform_plan(&layout, slot, target)?;
+        let (plan, reserved) = select_uniform_plan(&layout, slot, target, params)?;
         let batch_slots = 2 * plan.params.bit_vars;
         let (batch_layout, num_masks) = MaskLayout::at(slot, &[batch_slots - 1]);
         let bound = bind_uniform_statement(t, &plan, shapes, num_masks, statement, &layout, profile, &opening.commitment);
@@ -803,8 +858,18 @@ impl ZkSlabVerifier {
     /// Check the padded claim batch, folded bank [`WordClaim`], and single coset `BinPcs`
     /// [`UniformPlan`] opening. Nothing a coprocessor accepted is established before this returns `Ok`.
     pub fn finish_uniform(
+        self,
+        opening: &ZkUniformOpening,
+        t: &mut BinTranscript,
+    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        self.finish_uniform_encoded(opening, pcs::FiberWire::Full, t)
+    }
+
+    /// The enclosing verifier pins the codec independently of the proof.
+    pub fn finish_uniform_encoded(
         mut self,
         opening: &ZkUniformOpening,
+        wire: pcs::FiberWire,
         t: &mut BinTranscript,
     ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
         if opening.profile != self.profile {
@@ -825,7 +890,7 @@ impl ZkSlabVerifier {
         }
         let word_claim = fold_bank_queries(&u.reserved, self.num_masks, &self.sparse, t)?;
         u.plan
-            .verify_bound(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, t)
+            .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
             .map_err(ZkSlabError::Pcs)
     }
 

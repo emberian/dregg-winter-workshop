@@ -7,11 +7,15 @@ use dsig_binfield::{BIN_EXT_BYTES, BinExt};
 use crate::layer::{LayerProof, Shape, layer_shape};
 use crate::layout::{ROW_VARS, Variant};
 
+/// Reserved wire and transcript tag for direct-bit checkpointed proofs.
+pub const COMPACT_TAG: u8 = 4;
+
 const MAX_LOG_INSTANCES: u8 = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GkrProof {
     pub(crate) variant: Variant,
+    pub(crate) compact: bool,
     pub(crate) log_instances: u8,
     pub(crate) top: Vec<BinExt>,
     pub(crate) layers: Vec<LayerProof>,
@@ -33,11 +37,17 @@ pub(crate) fn bottom_rounds(shape: Shape) -> usize {
 }
 
 pub fn gkr_element_count(variant: Variant, log_instances: usize) -> usize {
-    elements(variant, log_instances)
+    elements(variant, log_instances, false)
 }
 
-fn elements(variant: Variant, log_instances: usize) -> usize {
-    let shape = Shape::new(log_instances, variant.mixed());
+/// Number of messages for the direct-bit checkpointed shape.
+pub fn compact_gkr_element_count(variant: Variant, log_instances: usize) -> usize {
+    assert!(variant.mixed(), "compact GKR requires a checkpointed variant");
+    elements(variant, log_instances, true)
+}
+
+fn elements(variant: Variant, log_instances: usize, compact: bool) -> usize {
+    let shape = Shape::for_mode(log_instances, variant.mixed(), compact);
     let (a, b, c, d) = layer_shape(shape);
     2 * boundary_len(variant) + variant.gkr_rounds() * (a + b + c + d) + 2 * bottom_rounds(shape)
 }
@@ -60,11 +70,11 @@ impl GkrProof {
     }
 
     pub fn has_valid_shape(&self) -> bool {
-        if self.log_instances > MAX_LOG_INSTANCES {
+        if self.log_instances > MAX_LOG_INSTANCES || (self.compact && !self.variant.mixed()) {
             return false;
         }
         let log = self.log_instances as usize;
-        let shape = Shape::new(log, self.variant.mixed());
+        let shape = Shape::for_mode(log, self.variant.mixed(), self.compact);
         let (a, b, c, _) = layer_shape(shape);
         self.top.len() == boundary_len(self.variant)
             && self.layers.len() == self.variant.gkr_rounds()
@@ -95,7 +105,7 @@ impl GkrProof {
 
     /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
     pub fn encoded_len(variant: Variant, instances: usize) -> usize {
-        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize)
+        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize, false)
     }
 
     fn all(&self) -> impl Iterator<Item = &BinExt> {
@@ -112,7 +122,7 @@ impl GkrProof {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.proof_size_bytes());
-        w.flag(self.variant.tag());
+        w.flag(if self.compact { COMPACT_TAG } else { self.variant.tag() });
         w.flag(self.log_instances);
         self.all().for_each(|&e| w.ext(e));
         w.finish()
@@ -120,17 +130,19 @@ impl GkrProof {
 
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
-        let variant = Variant::from_tag(r.flag()?)?;
+        let tag = r.flag()?;
+        let compact = tag == COMPACT_TAG;
+        let variant = if compact { Variant::Keccak24Checkpointed } else { Variant::from_tag(tag)? };
         let log_instances = r.flag()?;
         if log_instances > MAX_LOG_INSTANCES {
             return None;
         }
         let log = log_instances as usize;
-        if r.remaining() != elements(variant, log).checked_mul(BIN_EXT_BYTES)? {
+        if r.remaining() != elements(variant, log, compact).checked_mul(BIN_EXT_BYTES)? {
             return None;
         }
         let mut take = |count: usize| r.exts(count).expect("length checked above");
-        let shape = Shape::new(log, variant.mixed());
+        let shape = Shape::for_mode(log, variant.mixed(), compact);
         let (a, b, c, _) = layer_shape(shape);
         let top = take(boundary_len(variant));
         let layers = (0..variant.gkr_rounds())
@@ -144,6 +156,6 @@ impl GkrProof {
             .collect();
         let bottom = take(2 * bottom_rounds(shape));
         let below = take(boundary_len(variant));
-        Some(Self { variant, log_instances, top, layers, bottom, below })
+        Some(Self { variant, compact, log_instances, top, layers, bottom, below })
     }
 }
