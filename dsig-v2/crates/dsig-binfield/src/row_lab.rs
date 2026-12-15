@@ -26,7 +26,7 @@ const ROUNDS: usize = 5;
 const ROWS: usize = 1 << ROUNDS;
 const COLS: usize = 512;
 // Two interleaved 64-word pads per physical row. Keep 36 words on
-// each side. After 58 samples this leaves 14 free base words for the
+// each side. After 56 samples this leaves 16 free base words for the
 // earlier batch (two 320-bit block evaluations need at least ten).
 const PAD: usize = 72;
 const PAD_END: usize = 128;
@@ -42,7 +42,9 @@ pub fn shorten(table: &mut [u64]) {
 }
 
 const DOMAIN: usize = 1 << 18;
-const QUERIES: usize = 58;
+// The row code evaluates 456 coefficients on 2^18 points. The original
+// Quarter descriptor below is used only to fix the shared slab allocation.
+pub const QUERIES: usize = 56;
 const POW: u32 = 18;
 type Evaluation = (Vec<E>, E);
 
@@ -80,7 +82,7 @@ fn bind(
     if dot(lanes, &eq_table(&eval.0[..6])) != eval.1 {
         return Err(Error::RingSwitch);
     }
-    t.absorb_header(b"row", b"Quarter/row/32x512/58/18/eta/72/v1");
+    t.absorb_header(b"row", b"Quarter/row/32x456/novel/56/18/eta/72");
     t.absorb_ext(b"eval", &eval.0);
     t.absorb_ext(b"values", &[eval.1, bank.value]);
     t.absorb_count(b"terms", bank.terms.len());
@@ -249,12 +251,13 @@ impl RowState {
     }
 }
 
-/// The original Quarter descriptor fixes the table and sampling budget.
-/// The additional row domain tag distinguishes the new code and folding rule.
+/// Pin the unmodified parent descriptor for layout and transcript binding.
+/// Row sampling is fixed separately under the row domain tag. The parent's
+/// 58-query soundness calculation does not apply to the 56-query code.
 pub fn is_quarter(p: &super::BinPcsParams) -> bool {
     p.bit_vars == 20
         && p.log_inv_rate == 9
-        && p.queries == QUERIES
+        && p.queries == 58
         && p.pow_bits == POW
         && p.fold_schedule == [6]
         && p.final_vars == 8

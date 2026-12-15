@@ -1,4 +1,4 @@
-"""Exact Quarter proof size counts under 58 independent uniform draws (17 or 18 bits).
+"""Exact Quarter proof size counts under independent uniform draws (17 or 18 bits).
 
 Model one draw sequence with replacement, before any selection for short proofs.
 This counts query shapes, without assuming every shape has a Fiat–Shamir preimage.
@@ -44,9 +44,9 @@ def row_bytes(distinct, siblings):
     return 21_672 + 4_760 + 456 * 40 + 27 * 8 * distinct + 48 * siblings
 
 
-def quarter_counts(height=17, size=proof_bytes):
+def quarter_counts(height=17, size=proof_bytes, draws=58):
     counts = Counter()
-    for (d, s), count in shape_counts(height, 58).items():
+    for (d, s), count in shape_counts(height, draws).items():
         counts[size(d, s)] += count
     return counts
 
@@ -62,18 +62,19 @@ def percentile(counts, percent):
     raise ValueError("Percentile out of range or empty distribution")
 
 
-def report(label, counts):
+def report(label, counts, draws=58):
     total = sum(counts.values())
     mean = sum(size * n for size, n in counts.items()) / total
-    print(f"{label} proof bytes for 58 independent uniform draws with replacement")
+    print(f"{label} proof bytes for {draws} independent uniform draws with replacement")
     print(f"Range {min(counts):,} to {max(counts):,} B, mean {mean:,.3f} B")
     for p in (1, 50, 99):
         print(f"p{p:02d}  {percentile(counts, p):,} B")
     for limit in (80_000, 90_000):
         prob = sum(n for size, n in counts.items() if size < limit) / total
-        print(f"Pr(size < {limit:,} B) = {prob:.9g} (about 2^{log2(prob):.2f})")
+        print(f"Pr(size < {limit:,} B) = {prob:.9g}" + (f" (about 2^{log2(prob):.2f})" if 0 < prob < 0.5 else ""))
 
 
 if __name__ == "__main__":
     report("JSPQ", quarter_counts())
-    report("Row lab", quarter_counts(18, row_bytes))
+    report("Row values", quarter_counts(18, row_bytes))
+    report("Row coefficients", quarter_counts(18, row_bytes, 56), 56)

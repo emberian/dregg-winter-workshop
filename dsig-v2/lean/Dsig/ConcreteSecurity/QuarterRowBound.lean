@@ -15,7 +15,7 @@ positions satisfies both claims. The external inputs to the calculation are
   list bound by pairwise intersection
 * per candidate, at most two roots for the mixed check (one for the separate
   word challenge), 319 for ring switching and two per sumcheck round
-* the final row fixed before 58 independent uniform column draws, with
+* the final row fixed before 58 (full) or 56 (projected) uniform independent draws, with
   replacement, and full authentication even for reconstructed symbols
 * for the QROM statement only, a round-by-round reduction with nine bits of
   credit on sampling alone for 18 grinding bits, and the project's CDHZ25
@@ -31,81 +31,156 @@ namespace Dsig.ConcreteSecurity.QuarterRowBound
 open Dsig.Spine (binPcsFieldSize frac_mul_le_mul qromEnvelope qromEnvelope_mono)
 
 def height : Nat := 5
-def degree : Nat := 512 - 1
 def columns : Nat := 512 * 2 ^ 9
-def threshold : Nat := 12000
-def multiplicity : Nat := 14
 def credit : Nat := 18 / 2
 
+structure Plan where
+  degree : Nat
+  threshold : Nat
+  multiplicity : Nat
+  queries : Nat
+
+namespace Plan
+
 /-- The squared version of (2m+1) sqrt(D n) ≤ 2m A. -/
-def sufficient (m : Nat) : Prop :=
-  (2 * m + 1)^2 * degree * columns ≤ (2 * m * threshold)^2
+abbrev sufficient (p : Plan) (m : Nat) : Prop :=
+  (2 * m + 1)^2 * p.degree * columns ≤ (2 * m * p.threshold)^2
 
-instance (m : Nat) : Decidable (sufficient m) := by unfold sufficient; infer_instance
+def listBound (p : Plan) : Nat :=
+  columns * (p.threshold - p.degree) / (p.threshold^2 - columns * p.degree)
 
-def listBound : Nat :=
-  columns * (threshold - degree) / (threshold^2 - columns * degree)
+def exceptions (p : Plan) : Frac :=
+  Frac.ofDiv (height * (2 * p.multiplicity + 1)^3 * columns^2) (3 * p.degree)
 
-def exceptions : Frac :=
-  Frac.ofDiv (height * (2 * multiplicity + 1)^3 * columns^2) (3 * degree)
-
-def foldError : Frac := exceptions * Frac.twoNeg 320
-def checksError : Frac := Frac.ofDiv (listBound * (2 + 319 + 2 * height)) binPcsFieldSize
+def foldError (p : Plan) : Frac := p.exceptions * Frac.twoNeg 320
+def checksError (p : Plan) : Frac := Frac.ofDiv (p.listBound * (2 + 319 + 2 * height)) binPcsFieldSize
 
 /-- Below threshold the agreement count is at most A−1. -/
-def sampling (a : Nat) : Frac := (Frac.ofDiv (a - 1) columns) ^ 58
+def sampling (p : Plan) : Frac := (Frac.ofDiv (p.threshold - 1) columns) ^ p.queries
 
-def budget (bits : Nat) : Frac :=
-  foldError + checksError + sampling threshold * Frac.twoNeg bits
+def budget (p : Plan) (bits : Nat) : Frac :=
+  p.foldError + p.checksError + p.sampling * Frac.twoNeg bits
 
-theorem parameters :
-    2^height = 32 ∧ columns = 2^18 ∧ binPcsFieldSize = 2^320 ∧
-    1 ≤ degree ∧ degree + 2 ≤ columns ∧ degree + 1 ≤ threshold ∧ threshold ≤ columns ∧
-    columns * degree < threshold^2 ∧ 3 ≤ multiplicity ∧
-    sufficient multiplicity ∧ ¬ sufficient (multiplicity - 1) ∧
-    listBound = 299 ∧ exceptions < 5466403516355 ∧ credit = 9 := by decide +kernel
+abbrev valid (p : Plan) : Prop :=
+  1 ≤ p.degree ∧ p.degree + 2 ≤ columns ∧ p.degree + 1 ≤ p.threshold ∧ p.threshold ≤ columns ∧
+  columns * p.degree < p.threshold^2 ∧ 3 ≤ p.multiplicity ∧
+  p.sufficient p.multiplicity ∧ ¬ p.sufficient (p.multiplicity - 1)
 
-set_option exponentiation.threshold 16384 in
-/-- The fractional bit counts 258.06 and 130.71 are checked by raising
-both sides to integer powers, avoiding logarithms and rounding. -/
-theorem numerical :
-    budget 0 ≤ Frac.twoNeg 258 ∧ (budget 0)^50 < Frac.twoNeg 12903 ∧
-    budget credit ≤ Frac.twoNeg 267 ∧
-    qromEnvelope 64 (budget credit) ≤ Frac.twoNeg 130 ∧
-    (qromEnvelope 64 (budget credit))^100 < Frac.twoNeg 13071 := by decide +kernel
-
-/-- The earlier byte screen's threshold already misses the envelope using
-the sampling term alone, even at zero charged rounds. -/
-theorem previous_threshold :
-    Frac.twoNeg 128 < qromEnvelope 0 (sampling 12447 * Frac.twoNeg credit) := by
-  decide +kernel
-
-theorem budget_of_terms {fold checks sample : Frac}
-    (hf : fold ≤ foldError) (hc : checks ≤ checksError) (hs : sample ≤ sampling threshold)
+theorem budget_of_terms (p : Plan) {fold checks sample : Frac}
+    (hf : fold ≤ p.foldError) (hc : checks ≤ p.checksError) (hs : sample ≤ p.sampling)
     (bits : Nat) :
-    fold + checks + sample * Frac.twoNeg bits ≤ budget bits :=
+    fold + checks + sample * Frac.twoNeg bits ≤ p.budget bits :=
   Frac.add_le_add (Frac.add_le_add hf hc) (frac_mul_le_mul hs (Frac.le_refl _))
 
-theorem interactive_bound {fold checks sample acceptance : Frac}
-    (hf : fold ≤ foldError) (hc : checks ≤ checksError) (hs : sample ≤ sampling threshold)
+theorem interactive_le (p : Plan) {fold checks sample acceptance : Frac}
+    (hf : fold ≤ p.foldError) (hc : checks ≤ p.checksError) (hs : sample ≤ p.sampling)
     (hunion : acceptance ≤ fold + checks + sample) :
-    acceptance ≤ Frac.twoNeg 258 := by
+    acceptance ≤ p.budget 0 := by
   have he : sample ≤ sample * Frac.twoNeg 0 := by
     rw [Frac.le_def]
     change sample.num * (sample.den * 1) ≤ sample.num * 1 * sample.den
     simp
   exact Frac.le_trans hunion (Frac.le_trans (Frac.add_le_add (Frac.le_refl _) he)
-    (Frac.le_trans (budget_of_terms hf hc hs 0) numerical.1))
+    (p.budget_of_terms hf hc hs 0))
+
+theorem qrom_le (p : Plan) {fold checks sample rbr advantage : Frac} {rounds : Nat}
+    (hf : fold ≤ p.foldError) (hc : checks ≤ p.checksError) (hs : sample ≤ p.sampling)
+    (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
+    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr)
+    {rbrBits bits : Nat} (he : p.budget credit ≤ Frac.twoNeg rbrBits)
+    (ha : qromEnvelope 64 (p.budget credit) ≤ Frac.twoNeg bits) :
+    rbr ≤ Frac.twoNeg rbrBits ∧ advantage ≤ Frac.twoNeg bits := by
+  have h := Frac.le_trans hrbr (p.budget_of_terms hf hc hs credit)
+  exact ⟨Frac.le_trans h he, Frac.le_trans hrom (Frac.le_trans (qromEnvelope_mono hk h) ha)⟩
+
+end Plan
+
+def full : Plan := ⟨512 - 1, 12000, 14, 58⟩
+
+theorem parameters :
+    2^height = 32 ∧ columns = 2^18 ∧ binPcsFieldSize = 2^320 ∧
+    full.valid ∧ full.listBound = 299 ∧ full.exceptions < 5466403516355 ∧ credit = 9 := by
+  decide +kernel
+
+set_option exponentiation.threshold 16384 in
+/-- The fractional bit counts 258.06 and 130.71 are checked by raising
+both sides to integer powers, avoiding logarithms and rounding. -/
+theorem numerical :
+    full.budget 0 ≤ Frac.twoNeg 258 ∧ (full.budget 0)^50 < Frac.twoNeg 12903 ∧
+    full.budget credit ≤ Frac.twoNeg 267 ∧
+    qromEnvelope 64 (full.budget credit) ≤ Frac.twoNeg 130 ∧
+    (qromEnvelope 64 (full.budget credit))^100 < Frac.twoNeg 13071 := by decide +kernel
+
+/-- The earlier byte screen's threshold already misses the envelope using
+the sampling term alone, even at zero charged rounds. -/
+theorem previous_threshold :
+    Frac.twoNeg 128 < qromEnvelope 0 (({ full with threshold := 12447 } : Plan).sampling * Frac.twoNeg credit) := by
+  decide +kernel
+
+theorem interactive_bound {fold checks sample acceptance : Frac}
+    (hf : fold ≤ full.foldError) (hc : checks ≤ full.checksError) (hs : sample ≤ full.sampling)
+    (hunion : acceptance ≤ fold + checks + sample) :
+    acceptance ≤ Frac.twoNeg 258 :=
+  Frac.le_trans (full.interactive_le hf hc hs hunion) numerical.1
 
 theorem qrom_bound {fold checks sample rbr advantage : Frac} {rounds : Nat}
-    (hf : fold ≤ foldError) (hc : checks ≤ checksError) (hs : sample ≤ sampling threshold)
+    (hf : fold ≤ full.foldError) (hc : checks ≤ full.checksError) (hs : sample ≤ full.sampling)
     (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
     (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr) :
-    rbr ≤ Frac.twoNeg 267 ∧ advantage ≤ Frac.twoNeg 130 := by
-  have h := Frac.le_trans hrbr (budget_of_terms hf hc hs credit)
-  exact ⟨Frac.le_trans h numerical.2.2.1,
-    Frac.le_trans hrom (Frac.le_trans (qromEnvelope_mono hk h) numerical.2.2.2.1)⟩
+    rbr ≤ Frac.twoNeg 267 ∧ advantage ≤ Frac.twoNeg 130 :=
+  full.qrom_le hf hc hs hrbr hk hrom numerical.2.2.1 numerical.2.2.2.1
 
 #assert_std_axioms parameters numerical previous_threshold interactive_bound qrom_bound
+
+/-! ## Projection onto 456 coefficients
+
+Assume positions 72 through 127 are fixed to zero in every 512-word
+physical row. Both the commitment and the verifier's check of Y must
+encode the retained words, in the same order, as novel-basis coefficients
+of degrees 0 through 455 on the original 2^18-point domain. The inverse
+map inserts the zeros for the table claims. Merely omitting zero symbols
+on the wire while encoding 512 values does not justify the degree bound.
+-/
+
+def projected : Plan := ⟨512 - (128 - 72) - 1, 10973, 106, 56⟩
+
+theorem projected_parameters :
+    projected.degree = 455 ∧ projected.valid ∧ projected.listBound = 2437 ∧
+    projected.exceptions < 2432517689478313 := by decide +kernel
+
+/-- At 55 draws even the first integer threshold strictly above the Johnson
+boundary misses the 264-bit round budget from sampling alone. -/
+theorem projected_55_draws :
+    10921^2 ≤ columns * projected.degree ∧ columns * projected.degree < 10922^2 ∧
+    Frac.twoNeg 264 <
+      ({ projected with threshold := 10922, queries := 55 } : Plan).sampling *
+        Frac.twoNeg credit := by decide +kernel
+
+set_option exponentiation.threshold 32768 in
+/-- Strictly more than 256.39 interactive bits, 265.27 credited bits and
+128.92 QROM bits. The exponents clear the decimal denominators exactly. -/
+theorem projected_numerical :
+    projected.budget 0 ≤ Frac.twoNeg 256 ∧ (projected.budget 0)^100 < Frac.twoNeg 25639 ∧
+    projected.budget credit ≤ Frac.twoNeg 265 ∧
+    qromEnvelope 64 (projected.budget credit) ≤ Frac.twoNeg 128 ∧
+    (projected.budget credit)^100 < Frac.twoNeg 26527 ∧
+    (qromEnvelope 64 (projected.budget credit))^25 < Frac.twoNeg 3223 := by decide +kernel
+
+theorem projected_interactive_bound {fold checks sample acceptance : Frac}
+    (hf : fold ≤ projected.foldError) (hc : checks ≤ projected.checksError)
+    (hs : sample ≤ projected.sampling) (hunion : acceptance ≤ fold + checks + sample) :
+    acceptance ≤ Frac.twoNeg 256 :=
+  Frac.le_trans (projected.interactive_le hf hc hs hunion) projected_numerical.1
+
+theorem projected_qrom_bound {fold checks sample rbr advantage : Frac} {rounds : Nat}
+    (hf : fold ≤ projected.foldError) (hc : checks ≤ projected.checksError)
+    (hs : sample ≤ projected.sampling)
+    (hrbr : rbr ≤ fold + checks + sample * Frac.twoNeg credit)
+    (hk : rounds ≤ 64) (hrom : advantage ≤ qromEnvelope rounds rbr) :
+    rbr ≤ Frac.twoNeg 265 ∧ advantage ≤ Frac.twoNeg 128 :=
+  projected.qrom_le hf hc hs hrbr hk hrom projected_numerical.2.2.1 projected_numerical.2.2.2.1
+
+#assert_std_axioms projected_parameters projected_55_draws projected_numerical
+#assert_std_axioms projected_interactive_bound projected_qrom_bound
 
 end Dsig.ConcreteSecurity.QuarterRowBound

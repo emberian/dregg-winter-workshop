@@ -3,11 +3,13 @@
 //! uniform rows. Its claimed value must agree between the tables compared.
 //! This concerns the linear messages only, excluding hashes and Fiat–Shamir.
 
-use super::{COLS, DOMAIN, PAD, ROUNDS, ROWS, row_tree, table_index};
+use super::{COLS, DOMAIN, PAD, PAD_END, ROUNDS, ROWS, row_tree, table_index};
 use crate::pcs::uniform::{FlatMatrix, eliminate};
 use crate::{BinExt as E, GF2_64 as K, clmul, ext, poly};
 
 const LANES: usize = 320;
+const FREE: usize = 128;
+const _: () = assert!(FREE >= PAD && PAD_END + FREE <= COLS);
 pub(super) const OUTPUTS: usize = LANES + 10 * ROUNDS;
 
 /// Image of a change confined to column j. Pack the 64 lanes into 320
@@ -59,20 +61,39 @@ pub(super) struct Kernels {
 
 impl Kernels {
     pub(super) fn new(indices: &[usize], r: &[E]) -> Option<Self> {
+        Self::build(indices, r, true)
+    }
+
+    fn build(indices: &[usize], r: &[E], full_rows: bool) -> Option<Self> {
         if r.len() != ROUNDS || indices.len() > PAD || indices.iter().any(|&i| i >= DOMAIN) {
             return None;
         }
         // Restore the sampled values row by row using the leading pads.
         // Retain 128 free columns in addition to the sample pivots for the
         // joint test. A witness on this subspace suffices.
-        let mut eval: Vec<_> = indices.iter().map(|&i| row_tree::weights(i)).collect();
+        // Only the shift solver needs the entire reduced evaluation matrix.
+        // Pivots depend on the first PAD entries alone. The joint rank uses
+        // q pivots and FREE other entries, skipping the fixed zero interval.
+        let width = if full_rows {
+            COLS
+        } else {
+            indices.len() + FREE + (PAD_END - PAD)
+        };
+        let mut eval: Vec<_> = indices
+            .iter()
+            .map(|&i| {
+                let mut row = row_tree::weights(i);
+                row.truncate(width);
+                row
+            })
+            .collect();
         let samples = eliminate(&mut eval, PAD);
         if samples.len() != indices.len() {
             return None;
         }
-        let free = (0..COLS)
-            .filter(|j| !(PAD..super::PAD_END).contains(j) && !samples.contains(j))
-            .take(128)
+        let free = (0..width)
+            .filter(|j| !(PAD..PAD_END).contains(j) && !samples.contains(j))
+            .take(FREE)
             .collect();
 
         // Once samples agree, the difference in Y vanishes on those samples.
@@ -130,16 +151,21 @@ impl Kernels {
         if right.len() != ROWS * COLS || w.len() != right.len() {
             return None;
         }
-        let width = self.width();
         let mut changes = FlatMatrix::zeros(self.shifts.len() * self.free.len(), OUTPUTS);
         let mut rows = changes.data.chunks_exact_mut(OUTPUTS);
         for shift in &self.shifts {
-            let units: Vec<_> = (0..width).map(|j| image(shift, j, right, w, r)).collect();
+            // Only the pivot images recur. Compute free images directly
+            // into their output rows, never evaluating fixed zero columns.
+            let units: Vec<_> = self
+                .samples
+                .iter()
+                .map(|&j| image(shift, j, right, w, r))
+                .collect();
             for &j in &self.free {
                 let dst = rows.next().expect("one row per kernel pair");
-                dst.copy_from_slice(&units[j]);
-                for (&p, row) in self.samples.iter().zip(&self.eval) {
-                    clmul::gf64_mul_add_slice(dst, &units[p], row[j]);
+                dst.copy_from_slice(&image(shift, j, right, w, r));
+                for (unit, row) in units.iter().zip(&self.eval) {
+                    clmul::gf64_mul_add_slice(dst, unit, row[j]);
                 }
             }
         }
@@ -151,7 +177,7 @@ pub(super) fn check(right: &[E], w: &[E], r: &[E], indices: &[usize]) -> bool {
     // One E relation fixes the final scalar from Y. Its last c0 has unit
     // coefficient. Spanning all remaining coordinates restores the lanes
     // (hence also the bit claim) and every round message jointly.
-    Kernels::new(indices, r)
+    Kernels::build(indices, r, false)
         .and_then(|kernels| kernels.changes(right, w, r))
         .is_some_and(|mut changes| changes.forward_rank(OUTPUTS) == OUTPUTS - 5)
 }
@@ -175,9 +201,18 @@ mod tests {
         let mut w: Vec<_> = right.iter().map(|&x| phi.apply(x)).collect();
         // Include a nonzero word term on a data word. It enters the later
         // rounds through the folds even for a shift confined to uniform rows.
-        w[super::super::PAD_END] ^= draw();
+        w[PAD_END] ^= draw();
         let samples: Vec<_> = (0..58).map(|i| i * 4507).collect();
-        assert!(check(&right, &w, &r, &samples));
+        for q in [56, 58] {
+            let short = Kernels::build(&samples[..q], &r, false).unwrap();
+            let full = Kernels::new(&samples[..q], &r).unwrap();
+            assert_eq!(short.samples, full.samples);
+            assert_eq!(short.free, full.free);
+            for (a, b) in short.eval.iter().zip(&full.eval) {
+                assert_eq!(a, &b[..full.width()]);
+            }
+            assert!(check(&right, &w, &r, &samples[..q]));
+        }
         assert!(!check(&right, &w, &r, &[17, 17]));
         let mut deficient = r;
         deficient[0] = E::ZERO; // just four uniform rows survive

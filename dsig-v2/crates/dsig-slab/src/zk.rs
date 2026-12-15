@@ -432,7 +432,7 @@ impl UniformBackend {
             }
             // The transcript ignores labels. Absorb the backend as header
             // bytes before the shared descriptor, statement and root.
-            _t.absorb_header(LABEL_STATEMENT, b"dsig-spine/zk/pcs/quarter-row-lab/v1");
+            _t.absorb_header(LABEL_STATEMENT, b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q56");
         }
         Ok((plan, reserved))
     }
@@ -1390,12 +1390,52 @@ mod tests {
         two_witnesses(UniformBackend::RowLab, BinZkProfile::Standard128, Some(params));
     }
 
+    /// Two distinct Keccak-f[1600] inputs sharing a public 16-bit prefix.
+    /// Include all four six-round segments in the joint fixed-coin comparison.
+    #[cfg(feature = "row-lab")]
+    #[test]
+    fn two_keccak_witnesses_one_whole_row_lab_proof_view() {
+        use crate::keccak_in_place::{KeccakInPlaceCo, PermHost, PermPort, QuarterPort};
+        use crate::layout::Axis;
+        use crate::wiring::Wiring;
+        use dsig_field::keccak::{RC, round};
+
+        let layout = Layout::tiled(&[("keccak", &[Axis::zero(7, 125)])]).unwrap();
+        let host = PermHost {
+            seg: layout.id("keccak").unwrap(),
+            lane_vars: 0,
+            stride_vars: 13,
+            ports: vec![QuarterPort {
+                port: PermPort { in_words: (0..25).collect(), out_words: (100..125).collect() },
+                checkpoints: (1..=3).map(|i| core::array::from_fn(|j| 25 * i + j)).collect(),
+            }],
+        };
+        let co = KeccakInPlaceCo::quarter(&layout, vec![host]).unwrap();
+        assert_eq!(co.hidden_shape(&layout).products, 6);
+        let mut wiring = Wiring::default();
+        wiring.fix_word(0, 0x1234, 16);
+        let witnesses = [1u64, 2].map(|secret| {
+            let mut data = vec![0; layout.words()];
+            let mut state = [0u64; 25];
+            state[0] = (secret << 16) | 0x1234;
+            data[..25].copy_from_slice(&state);
+            for (block, dest) in RC.chunks_exact(6).zip(data[25..125].chunks_exact_mut(25)) {
+                for &rc in block {
+                    round(&mut state, rc);
+                }
+                dest.copy_from_slice(&state);
+            }
+            data
+        });
+        assert_ne!(&witnesses[0][100..125], &witnesses[1][100..125]);
+        let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
+        compare_whole_views(UniformBackend::RowLab, BinZkProfile::Standard128, Some(params), layout, co, wiring, witnesses);
+    }
+
     fn two_witnesses(backend: UniformBackend, profile: BinZkProfile, params: Option<pcs::BinPcsParams>) {
-        use crate::claim_batch::claim_batch_clear_rounds_at;
         use crate::layout::Axis;
         use crate::wiring::Wiring;
         use crate::word_ops::WordAndCo;
-        use dsig_binfield::pcs::uniform::UniformShiftSolver;
 
         let (sys, wa, wb) = toy_word_and_wiring();
         let layout = Layout::tiled(&[("w", &[Axis::zero(3, 5)]), ("pad", &[Axis::whole(1)])]).unwrap();
@@ -1408,6 +1448,24 @@ mod tests {
         let mut data_b = vec![0u64; layout.words()];
         data_a[layout.word_range(wseg)][..5].copy_from_slice(&wa);
         data_b[layout.word_range(wseg)][..5].copy_from_slice(&wb);
+        compare_whole_views(backend, profile, params, layout, co, wiring, [data_a, data_b]);
+    }
+
+    fn compare_whole_views<C: Coprocessor>(
+        backend: UniformBackend,
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        layout: Layout,
+        co: C,
+        wiring: crate::wiring::Wiring,
+        [data_a, data_b]: [Vec<u64>; 2],
+    ) where
+        C::Proof: core::fmt::Debug + PartialEq,
+        C::Error: core::fmt::Debug,
+    {
+        use crate::claim_batch::claim_batch_clear_rounds_at;
+        use dsig_binfield::pcs::uniform::UniformShiftSolver;
+
         assert_ne!(data_a, data_b);
 
         let shape_co = co.hidden_shape(&layout);
@@ -1447,8 +1505,10 @@ mod tests {
             t.absorb_word(LABEL_RUN, 0);
             let mut rep0 = t.clone();
             let pads0 = &bank[base_co..base_co + shape_co.slots()];
-            let mut tx0 = Tx::padded(t, &pads0[..shape_co.sends]);
+            let mut sent0 = Vec::with_capacity(shape_co.sends);
+            let mut tx0 = Tx::recording(t, &pads0[..shape_co.sends], &mut sent0);
             let (inner0, _) = co.prove_in(&bits, &mut rng_c, &mut tx0).unwrap();
+            assert!(tx0.used_exactly(shape_co.sends));
             let mut rec0 = Recorder::prover(base_co, shape_co, pads0);
             let hid0 = co.verify_in(&layout, &inner0, &mut rec0, &mut rep0).unwrap();
             let ((p0, c0, o0), q0) = rec0.seal_prover(t).unwrap();
@@ -1456,8 +1516,10 @@ mod tests {
             t.absorb_word(LABEL_RUN, 1);
             let mut rep1 = t.clone();
             let pads1 = &bank[base_wr..base_wr + shape_wr.slots()];
-            let mut tx1 = Tx::padded(t, &pads1[..shape_wr.sends]);
+            let mut sent1 = Vec::with_capacity(shape_wr.sends);
+            let mut tx1 = Tx::recording(t, &pads1[..shape_wr.sends], &mut sent1);
             let (inner1, _) = wiring.prove_in(&bits, &mut rng_c, &mut tx1).unwrap();
+            assert!(tx1.used_exactly(shape_wr.sends));
             let mut rec1 = Recorder::prover(base_wr, shape_wr, pads1);
             let hid1 = wiring.verify_in(&layout, &inner1, &mut rec1, &mut rep1).unwrap();
             let ((p1, c1, o1), q1) = rec1.seal_prover(t).unwrap();
@@ -1466,10 +1528,10 @@ mod tests {
             claims.extend(hid1);
             let mut qs = q0;
             qs.extend(q1);
-            (hp0, hp1, claims, qs)
+            (hp0, hp1, claims, qs, [sent0, sent1])
         };
 
-        let (hp0_a, hp1_a, claims_a, mut queries_a) = run_co_prover(&data_a, &bank_a, &mut t_a);
+        let (hp0_a, hp1_a, claims_a, mut queries_a, sent_a) = run_co_prover(&data_a, &bank_a, &mut t_a);
         let t_before_batch = t_a.clone();
         let (batch_a, r_batch, batch_q_a) =
             prove_claim_batch_hidden(&reserved, &table_a, &claims_a, base_batch, &bank_a[base_batch..], &mut t_a).unwrap();
@@ -1502,30 +1564,6 @@ mod tests {
         };
         drop(state_a);
 
-        let sent0_a: Vec<BinExt> = hp0_a
-            .inner()
-            .outer
-            .iter()
-            .flatten()
-            .copied()
-            .chain(hp0_a.inner().finals)
-            .chain(hp0_a.inner().inner.iter().flatten().copied())
-            .chain(core::iter::once(hp0_a.inner().seg_val))
-            .collect();
-        let sent1_a: Vec<BinExt> = hp1_a
-            .inner()
-            .parts
-            .iter()
-            .map(|p| p.sum)
-            .chain(
-                hp1_a
-                    .inner()
-                    .parts
-                    .iter()
-                    .flat_map(|p| p.rounds.iter().flatten().copied().chain(core::iter::once(p.value))),
-            )
-            .collect();
-
         let mut bank_b = vec![BinExt::ZERO; total_slots];
         {
             let bits_b = crate::slab::Bits { layout: &layout, words: &data_b };
@@ -1533,7 +1571,7 @@ mod tests {
             let mut tb = t_post_root.clone();
             tb.absorb_word(LABEL_RUN, 0);
             let rep0 = tb.clone();
-            let mut tx0 = Tx::explaining(&mut tb, &sent0_a);
+            let mut tx0 = Tx::explaining(&mut tb, &sent_a[0]);
             let (inner0_b, _) = co.prove_in(&bits_b, &mut rng_c, &mut tx0).unwrap();
             assert_eq!(&inner0_b, hp0_a.inner());
             let mut pads0 = tx0.explained_pads();
@@ -1555,7 +1593,7 @@ mod tests {
             bank_b[base_co..base_co + shape_co.slots()].copy_from_slice(&pads0);
 
             tb.absorb_word(LABEL_RUN, 1);
-            let mut tx1 = Tx::explaining(&mut tb, &sent1_a);
+            let mut tx1 = Tx::explaining(&mut tb, &sent_a[1]);
             let (inner1_b, _) = wiring.prove_in(&bits_b, &mut rng_c, &mut tx1).unwrap();
             assert_eq!(&inner1_b, hp1_a.inner());
             let pads1 = tx1.explained_pads();
@@ -1641,7 +1679,7 @@ mod tests {
         let kernels = match &solver {
             Solver::Coset(s) => s.pad_kernel_shifts(160),
             #[cfg(feature = "row-lab")]
-            Solver::RowLab(s) => s.pad_kernel_shifts(336),
+            Solver::RowLab(s) => s.pad_kernel_shifts(384),
         }.expect("pad kernels");
         // Solve over GF(2). Each kernel has 64 scalar bits. Store their
         // combination densely alongside the reduced row, one word per
@@ -1722,8 +1760,9 @@ mod tests {
         );
 
         let mut t_b = t_post_root.clone();
-        let (hp0_b, hp1_b, claims_b, mut queries_b) = run_co_prover(&data_b, &bank_b, &mut t_b);
-        assert_eq!(hp0_a, hp0_b, "WordAndCo hiding proof identical");
+        let (hp0_b, hp1_b, claims_b, mut queries_b, sent_b) = run_co_prover(&data_b, &bank_b, &mut t_b);
+        assert_eq!(sent_a, sent_b, "all padded sends identical in transcript order");
+        assert_eq!(hp0_a, hp0_b, "coprocessor hiding proof identical");
         assert_eq!(hp1_a, hp1_b, "Wiring hiding proof identical");
         assert_eq!(claims_a, claims_b, "hidden claims identical");
 

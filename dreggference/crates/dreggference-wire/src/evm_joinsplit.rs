@@ -181,7 +181,7 @@ impl Protocol {
         match self {
             Self::Uniform(s) => (s, s.tag(), s.domain()),
             #[cfg(all(test, feature = "row-lab"))]
-            Self::RowLab(domain) => (Schedule::Quarter, b"JSPQRL1", domain),
+            Self::RowLab(domain) => (Schedule::Quarter, b"JSPQR56", domain),
         }
     }
 }
@@ -441,14 +441,14 @@ mod tests {
     }
 
     /// Full private transfer on both commitments. The row experiment reuses
-    /// Quarter's circuit, mask layout and PCS parameters for comparison only.
+    /// Quarter's circuit and allocation with a separate code and query count.
     #[cfg(all(test, feature = "row-lab"))]
     #[test]
     fn quarter_row_lab() {
         use dsig_binfield::{BinExt, GF2_64, BIN_DIGEST_BYTES, BIN_EXT_BYTES};
 
         let quarter = Schedule::Quarter;
-        let lab = Protocol::RowLab(b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/v1");
+        let lab = Protocol::RowLab(b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q56");
         let witness = fixture(0, 0);
         let check = |public: &Public, bytes: &[u8], protocol| {
             verify_with_params(public, bytes, protocol, || quarter.params()).is_some()
@@ -502,7 +502,11 @@ mod tests {
             assert_quarter_statement(&statement);
             assert_eq!(opening.pcs.sumcheck.len(), 5);
             assert_eq!(opening.pcs.final_coeffs.len(), dsig_binfield::pcs::row_lab::SENT);
-            assert_eq!(opening.pcs.openings[0].base_fibers.len() % 27, 0);
+            let words = opening.pcs.openings[0].base_fibers.len();
+            assert_eq!(words % 27, 0);
+            assert!(words / 27 <= dsig_binfield::pcs::row_lab::QUERIES);
+            // At most 680 siblings on 56 paths through an 18-level tree.
+            assert!(bytes.len() <= 44_672 + 56 * 27 * 8 + 680 * 48);
 
             // Cross-protocol wires fail at the tag. Change just the domain
             // while keeping the correct tag, decoder and commitment algorithm.

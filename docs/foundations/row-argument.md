@@ -40,10 +40,12 @@ Here φ_α replaces binary coordinates by powers of α. Apply the same
 address map to both weights and F. Although individual bit lanes are
 only binary-linear, L is K-linear in the packed table.
 
-Compare two data assignments with equal V. Use the first 64 of 72 leading random pad
-values per data row to cancel the differences at all distinct samples.
-In the value representation their polynomials are the degree-below-64
-space times the high-bit zero selector, nonvanishing on the chosen coset.
+Compare two data assignments with equal V. Use the 72 leading random pad
+positions per data row to cancel differences at all distinct samples.
+The original value encoding used the first 64 times a selector. The
+current encoder maps 72 pad positions to the first 72 novel-basis
+coefficients, which span all polynomials of degree below 72. At ≤56
+distinct sample points evaluation on these coefficients is surjective.
 Physical columns 72 through 127 are fixed to zero in every row before
 encoding. Hence these 56 entries of Y are also zero and can be omitted.
 The verifier restores them before evaluating Y. The sample locations
@@ -71,7 +73,20 @@ The second rank's failure probability remains open. In particular the
 also reads the pad-bearing table. Matching that transcript requires a
 joint shift, since changing opening pads can change its clear rounds.
 
-## Finite soundness screen for either mode
+## Degree 455 with the same layout
+
+[Row encoding](../../dsig-v2/crates/dsig-binfield/src/row_tree.rs) now
+reads the 456 retained slots as contiguous novel-basis coefficients.
+The verifier evaluates Y in that same order. Five row sumchecks still
+use physical indices. D = 455, n = 262,144, A = 10,973, m = 106
+give list size at most 2,437. With 56 independent draws the
+[conditional Lean calculation](../../dsig-v2/lean/Dsig/ConcreteSecurity/QuarterRowBound.lean)
+gives 256.39 interactive bits and 128.92 bits in the envelope below.
+The parent Quarter descriptor pins the allocation. A separate domain
+and fixed query schedule pin this experiment before the first challenge.
+The list bound increased substantially, so composition matters.
+
+## Original degree-511 screen for either mode
 
 Assume fixed authenticated columns before the claims and independent
 uniform challenges. Use a list of candidate tables agreeing in at least
