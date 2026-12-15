@@ -68,10 +68,12 @@ subcheck alone costs 32,385,074 gas.
 The [direct WHIR experiment](test/Jsp2WhirPublic.t.sol) uses different
 calldata and proves a smaller claim. The 57,252-byte call costs an
 estimated 3,260,852 gas including intrinsic gas in the Foundry model.
-The isolated Prague Anvil trace used 3,257,897 gas. The verifier checks
-an opening and the public words. That leaves roughly 1.03M gas for all
-private constraints, additional calldata, call overhead and any settlement
-cost above the proxy after reserving 167,749 gas. Recompute this once the
+On a local Osaka Anvil the opening-only transaction used 3,133,026 gas
+and the transaction including the public words used 3,257,897 gas. Run
+`(cd dreggference/web && node scripts/evm-check.mjs --terminal-only)`
+to reproduce both receipts without a browser. Reserving 167,749 gas for
+settlement leaves 1,030,665 gas for private constraints, additional
+calldata, call overhead and any settlement cost above the proxy. Recompute this once the
 proof includes the private rows. The [recursive tree experiment](README.md#settlement-experiments)
 also checks a partial claim and currently expands a single proof.
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Test vectors for the direct prime-field public-I/O check. The private rows
 //! are committed, but their constraints are outside this sub-verifier.
-//! After exporting the seeded quarter_opening fixture, use the same
+//! To export the seeded opening fixtures set the output
 //! JSP2_FIXTURES directory with cargo test -p dreggference-wire
 //! --features evm-whir-fixtures --lib -- jsp2_whir::public_prefix.
 use super::{tests::fixture, Relation, Schedule};
@@ -49,11 +49,10 @@ fn public_prefix() {
         t
     };
     let dir = std::env::var_os("JSP2_FIXTURES").map(std::path::PathBuf::from);
+    // Compare to the committed reference independently of test order.
+    assert_eq!(statement.as_slice(), include_bytes!("../../../evm/test/fixtures/jsp2-statement.bin"));
     if let Some(d) = &dir {
-        assert_eq!(
-            std::fs::read(d.join("jsp2-statement.bin")).unwrap(),
-            statement
-        );
+        std::fs::create_dir_all(d).unwrap();
     }
     let mut rng = XofRng::from_seed([37; 32]); // Test vector only.
     let expected = table[..128].to_vec();
