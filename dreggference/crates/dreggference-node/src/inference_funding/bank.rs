@@ -99,6 +99,12 @@ pub struct Fixture {
     pub vault_key: Address,
 }
 pub fn fixture(payword_vk: [u8; 32]) -> Fixture {
+    with_terms(payword_vk, None)
+}
+pub fn with_terms(
+    payword_vk: [u8; 32],
+    agreed: Option<dreggference_wire::pool5_payword::Pool5PayWordChannelTerms>,
+) -> Fixture {
     let program = Address::new_from_array([1; 32]);
     let pool_id = [3; 32];
     let scope = pool5_scope(program.as_array(), &[2; 32], &pool_id);
@@ -137,7 +143,7 @@ pub fn fixture(payword_vk: [u8; 32]) -> Fixture {
         payer.owner_root(&[0; 32]),
     )
     .unwrap();
-    let terms = *channel.terms();
+    let terms = agreed.unwrap_or(*channel.terms());
     let leaf = terms
         .channel_note(pool.asset, 10, &[7; 32], [8; 24])
         .commitment();

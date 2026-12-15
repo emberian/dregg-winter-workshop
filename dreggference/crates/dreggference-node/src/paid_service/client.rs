@@ -145,6 +145,9 @@ impl<'a> PaidClient<'a> {
     pub fn terms(&self) -> &Pool5PayWordChannelTerms {
         self.meter.terms()
     }
+    pub fn plan_digest(&self) -> Word {
+        self.meter.plan_digest()
+    }
     pub fn tokens(&self) -> &[u32] {
         self.meter.tokens()
     }

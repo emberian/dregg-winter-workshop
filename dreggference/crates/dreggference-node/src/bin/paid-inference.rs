@@ -38,6 +38,8 @@ use zeroize::{Zeroize, Zeroizing};
 
 const HELP: &str = "paid-inference check CONFIG.json   Validate a private purchase offline
 paid-inference run CONFIG.json     Approve at the terminal, wait for wallet funding, buy tokens
+paid-inference inspect CONFIG.json     Inspect authorized and acknowledged ticks offline
+paid-inference reconcile CONFIG.json TICK   Repair already paid outputs offline
 paid-inference prepare-collection WALLET.json   Prove a worker claim after disconnect
 paid-inference prepare-refund WALLET.json       Prove a buyer timeout at expiry
 Use - instead of CONFIG.json only for offline validation from a pipe.
@@ -374,6 +376,7 @@ fn run(p: &Purchase) -> Result<()> {
     let terms = approved.terms;
     let secret = Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "channel entropy unavailable")?);
     let salt = Zeroizing::new(draw_os_bytes::<24>().map_err(|_| "channel entropy unavailable")?);
+    save(&p.session_dir.join("model.plan"), &client.plan_digest())?;
     let cm = save_request(
         &p.session_dir,
         &pool,
@@ -461,7 +464,10 @@ fn run(p: &Purchase) -> Result<()> {
             .fulfill(&mut policy, response)
             .map_err(|_| "response refused by local policy or Bonsai verifier")?;
         let wire = Zeroizing::new(payment.to_wire_bytes());
-        if !worker.acknowledge(&*wire)? || worker.voucher().tick != payment.tick {
+        // An exact repeat already has a durable acknowledgement. The meter
+        // rejects changed bytes even when the tick number happens to match.
+        worker.acknowledge(&*wire)?;
+        if worker.voucher().tick != payment.tick {
             return Err("worker did not confirm the next payment".into());
         }
         save(&p.collector_file, &*wire)?;
@@ -486,6 +492,24 @@ fn command() -> Result<()> {
         Some("--help" | "-h" | "help") => {
             println!("{HELP}");
             return Ok(());
+        }
+        Some(mode @ ("reconcile" | "inspect")) => {
+            let path = PathBuf::from(args.next().ok_or(HELP)?);
+            let tick = if mode == "inspect" {
+                None
+            } else {
+                Some(
+                    args.next()
+                        .and_then(|s| s.to_str()?.parse::<u32>().ok())
+                        .ok_or(HELP)?,
+                )
+            };
+            if args.next().is_some() || path == Path::new("-") {
+                return Err(HELP.into());
+            }
+            let p: Purchase = private_json(&path)?;
+            validate(&p)?;
+            return recovery::reconcile(&p, tick);
         }
         Some(op @ ("prepare-collection" | "prepare-refund")) => {
             let path = PathBuf::from(args.next().ok_or(HELP)?);

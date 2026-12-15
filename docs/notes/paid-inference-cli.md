@@ -53,12 +53,27 @@ The CLI writes verified token IDs to `tokens.json` and the highest worker-acknow
 
 This CLI starts a new reservation per invocation. It does not recreate a lost controller from an old directory. Preserve the previous directory after interruption. An optional absolute `DREGG_INFERENCE_STATUS` path outside the session exposes only model identity and progress. Never reuse a private input, output or journal path for status.
 
-## Prepare a claim after disconnect
+## Inspect and repair a lost acknowledgement
 
-Either wallet can use its own private copy of the reservation request and a current Merkle opening. The [recovery commands](../../dreggference/crates/dreggference-node/src/bin/paid-inference/recovery.rs) do not load the GGUF, prompt, buyer session key or controller. Each reads a trusted non-mainnet RPC snapshot, checks backing and the unspent note, proves the requested transition, verifies it locally and saves a new package without overwriting a previous one.
+For a stopped native purchase, keep the original private configuration, `request.json`, `model.plan`, `client.journal` and `worker.journal` in their original locations. The two commands below run offline, without opening the model or contacting the ledger.
 
 ```sh
-# Worker, with the latest acknowledged DTIK
+target/debug/paid-inference inspect /private/purchase.json
+target/debug/paid-inference reconcile /private/purchase.json 1
+```
+
+`inspect` authenticates the buyer checkpoint against the original custody, scope, terms, model plan, prompt and temperature. It reports local counts only. For example, one authorized tick and zero acknowledged ticks can mean the first packet was lost. One of each can mean the worker accepted the payment before the collector file was written. A pending request by itself earns nothing.
+
+For `reconcile`, supply the latest authorized tick you independently expect. The example uses one. If the worker is one payment behind, the saved reply digest and selected token must match the authorized decision. If the worker already accepted the payment, the entire frame and paid prefix must match. Recovery preserves any subsequent pending work. It re-exports the acknowledged DTIK and `tokens.json` atomically per file. Repeat the command after an interrupted export.
+
+Protect both journals against rollback. Inspection cannot establish freshness if both copies were restored together. Neither command creates a new payment, advances generation, restores controller authority or establishes host settlement. The worker can prepare a claim without the buyer using the procedure below.
+
+## Prepare a claim after disconnect
+
+Either wallet can use its own private copy of the reservation request and a current Merkle opening. The [claim preparation commands](../../dreggference/crates/dreggference-node/src/bin/paid-inference/recovery.rs) do not load the GGUF, prompt, buyer session key or controller. Each reads a trusted non-mainnet RPC snapshot, checks backing and the unspent note, proves the requested transition, verifies it locally and saves a new package without overwriting a previous one.
+
+```sh
+# Worker, with its private journal or latest acknowledged DTIK
 target/debug/paid-inference prepare-collection /private/worker-wallet.json
 
 # Buyer, only if the channel remains unspent at or after expiry
@@ -76,10 +91,10 @@ Each command accepts a private JSON object with the same file and hexadecimal co
 | `prf`, `guardian_policy_root` | This wallet's private 32-byte PRF material and 32-byte guardian policy root. Use a zero root only for an unguarded wallet. Keep the PRF local to its owner. |
 | `vk`, `recipient`, `recipient_token` | Frozen D12 key account address, recipient address and optional token account address, 32 bytes each. The key address differs from the segmented key digest in the reservation. |
 | `first_index`, `tier` | Expected append index for output discovery. The optional tier defaults to `Everyday80` and also accepts `Standard128`. |
-| `collector_file`, `expected_tick` | Worker only. Absolute path to the private payment file and the latest tick from the retained worker history. An earlier cumulative payment cannot satisfy this check. |
+| `worker_journal` or `collector_file`, plus `expected_tick` | Worker only. Give exactly one absolute path. The worker can use its own journal after an interrupted export, even after expiry. Supply the independently expected latest tick. An older payment cannot satisfy this check. |
 | `buyer` | For a partial worker claim supply the refund wallet's public descriptor with 32-byte `pk_prf`, `guardian_policy_root`, `dir_id` and 1,568-byte `ek_1024`. Omit for a full claim or timeout. |
 
-For an offline check, run the following from the repository root. The test uses a loopback HTTP bank at the exact expiry slot and private files in a temporary directory. It exercises two alternative outcomes from the same unspent state.
+For an offline check, run the following from the repository root. The test uses a loopback HTTP bank at the exact expiry slot and private files in a temporary directory. It buys a verified token on the small test model under Lair, loses the payment packet and then interrupts export after worker acceptance. It checks independent collection from the worker journal, repeated reconciliation, collection from the repaired file and the alternative buyer timeout from the same unspent state.
 
 ```sh
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-node --bin paid-inference -- cold_wallet_files --ignored --test-threads=1

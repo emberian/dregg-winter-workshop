@@ -1,6 +1,8 @@
-//! Cold recovery never reads a prompt, buyer session key or GGUF.
+//! Claim preparation is independent of the buyer and GGUF. Offline reconciliation
+//! authenticates the buyer's already issued decision from both private journals.
 use super::*;
 use dreggference_node::{
+    bonsai_engine::meter::{InferenceMeter, WorkerMeter},
     chain::payword::{sbf_key_digest, Route},
     paid_service::SettlementPackage,
 };
@@ -39,6 +41,21 @@ impl Drop for Request {
     }
 }
 impl Request {
+    fn recover_worker(&self, terms: Terms, path: &Path) -> Result<WorkerMeter> {
+        WorkerMeter::open(
+            self.scope.0,
+            self.commitment.0,
+            self.asset.0,
+            terms.payee_owner_root,
+            terms.unit_price,
+            terms,
+            &self.channel_secret.0,
+            self.channel_salt.0,
+            WorkerJournal::Resume(path),
+        )
+        .map_err(|_| "worker journal unavailable, damaged or already open".into())
+    }
+
     fn terms(&self, expected: Word) -> Result<Terms> {
         let number = |s: &str| s.parse::<u64>().map_err(|_| "bad wallet amount");
         let t = Terms {
@@ -102,6 +119,7 @@ struct Wallet {
     recipient: Word,
     recipient_token: Option<Word>,
     collector_file: Option<PathBuf>,
+    worker_journal: Option<PathBuf>,
     buyer: Option<Recipient>,
     tier: Option<String>,
 }
@@ -122,7 +140,9 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
         || w.output.try_exists().map_err(|_| "cannot check output")?
         || w.first_index >= 1 << 24
         || w.expected_tick.is_some() != collect
-        || w.collector_file.is_some() != collect
+        || usize::from(w.collector_file.is_some()) + usize::from(w.worker_journal.is_some())
+            != usize::from(collect)
+        || w.worker_journal.as_ref().is_some_and(|p| !p.is_absolute())
         || w.collector_file.as_ref().is_some_and(|p| !p.is_absolute())
         || (!collect && w.buyer.is_some())
     {
@@ -187,8 +207,22 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
         memo_hash: [0; 32],
     };
     let mut rpc = RpcChainClient::new(&w.rpc_url).map_err(|_| "invalid RPC")?;
-    let package = if let Some(file) = &w.collector_file {
-        let frame = private_bytes(file)?;
+    // Hold the worker lock through durable publication so service cannot
+    // advance its local claim while we are preparing the terminal proof.
+    let worker = w
+        .worker_journal
+        .as_ref()
+        .map(|p| r.recover_worker(terms, p))
+        .transpose()?;
+    let package = if collect {
+        let frame = if let Some(worker) = &worker {
+            let frame = worker
+                .paid_frame()
+                .ok_or("no acknowledged worker payment")?;
+            Zeroizing::new(frame.to_wire_bytes().to_vec())
+        } else {
+            private_bytes(w.collector_file.as_ref().ok_or("missing payment source")?)?
+        };
         let lease = pool
             .for_collection(
                 &mut rpc,
@@ -246,6 +280,62 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
     Ok(())
 }
 
+/// Local reconciliation is deliberately separate from service resumption.
+/// It never issues a new tick and cannot create a missing worker journal.
+pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
+    let dir = &p.session_dir;
+    let r: Request = private_json(&dir.join("request.json"))?;
+    let terms = r.terms(r.commitment)?;
+    if tick.is_some_and(|n| n == 0 || n > p.steps)
+        || r.scope.0 != p.scope.0
+        || r.asset.0 != p.asset.0
+        || r.program.0 != p.program.0
+        || r.pool_id.0 != p.pool_id.0
+        || r.verifier.0 != p.verifier.0
+        || terms.max_ticks != u64::from(p.max_ticks)
+        || terms.unit_price != p.unit_price
+        || terms.expiry_slot != p.expiry_slot
+        || terms.payee_owner_root != p.worker_owner.0
+        || terms.payer_refund_owner_root != p.refund_owner.0
+    {
+        return Err("configuration differs from purchase or invalid paid tick".into());
+    }
+    let plan = private_bytes(&dir.join("model.plan"))?;
+    let plan = plan
+        .as_slice()
+        .try_into()
+        .map_err(|_| "invalid retained execution plan")?;
+    let mut worker = r.recover_worker(terms, &dir.join("worker.journal"))?;
+    let history = InferenceMeter::issued_history(
+        &dir.join("client.journal"),
+        p.scope.0,
+        terms,
+        plan,
+        &p.prompt,
+        p.temperature_q16,
+        &p.custody.0,
+    )
+    .map_err(|_| "buyer history could not be authenticated")?;
+    let Some(tick) = tick else {
+        println!(
+            "{}",
+            json!({"authorized_ticks":history.authorized(),"acknowledged_ticks":worker.voucher().tick,"pending_request":history.pending(),"host_checked":false})
+        );
+        return Ok(());
+    };
+    let tokens = history
+        .reconcile(tick, &mut worker)
+        .map_err(|_| "journals do not confirm the requested payment")?;
+    let frame = worker.paid_frame().ok_or("missing durable payment")?;
+    save(&p.collector_file, &*Zeroizing::new(frame.to_wire_bytes()))?;
+    save(
+        &dir.join("tokens.json"),
+        &serde_json::to_vec(&tokens).map_err(|_| "cannot encode tokens")?,
+    )?;
+    eprintln!("Reconciled {tick} acknowledged token(s). No new work or transaction.");
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "../../inference_funding/bank.rs"]
 #[allow(
@@ -255,21 +345,71 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
 mod bank;
 
 #[test]
-#[ignore = "two depth-12 proofs against an HTTP bank fixture"]
+#[ignore = "verified pass, interrupted payment and three depth-12 proofs against a loopback bank"]
 fn cold_wallet_files_prepare_both_packages() {
+    use dreggference_node::bonsai_engine::{synth_bonsai_model, StapledReplayModel};
+    let base = bank::fixture(sbf_key_digest());
+    let scope = base.pool.scope;
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    let mut p = Purchase {
+        version: 1,
+        model_path: d.join("unavailable.gguf"),
+        session_dir: d.to_owned(),
+        collector_file: d.join("tick.dtik"),
+        rpc_url: "http://127.0.0.1:1".into(),
+        program: Hex(base.pool.program.to_bytes()),
+        pool_id: Hex(base.pool.pool_id),
+        verifier: Hex(base.pool.verifier.to_bytes()),
+        scope: Hex(scope),
+        asset: Hex(base.pool.asset),
+        worker_owner: Hex(base.worker.owner_root(&[0; 32])),
+        refund_owner: Hex(base.payer.owner_root(&[0; 32])),
+        custody: Hex([51; 32]),
+        prompt: vec![3, 4],
+        temperature_q16: 65536,
+        max_ticks: 5,
+        steps: 5,
+        unit_price: 2,
+        min_slot: 18,
+        expiry_slot: 25,
+        wait_seconds: 60,
+        lair_id: 42,
+        principal: 1,
+        membrane: 1,
+        vat_public_key: Hex([4; MLDSA44_PK_LEN]),
+        kernel: Hex([5; 32]),
+        constraint_book: Hex([6; 50]),
+    };
+    validate(&p).unwrap();
+    let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+    let registered = StapledReplayModel::commit(&model).unwrap();
+    let cfg = dreggference_node::paid_service::config();
+    let mut client = InferenceMeter::new(
+        &registered,
+        &cfg,
+        &p.prompt,
+        p.temperature_q16,
+        scope,
+        5,
+        2,
+        25,
+        p.worker_owner.0,
+        p.refund_owner.0,
+        &d.join("client.journal"),
+        &p.custody.0,
+    )
+    .unwrap();
+    save(&d.join("model.plan"), &client.plan_digest()).unwrap();
+    let terms = *client.terms();
     let bank::Fixture {
         pool,
-        mut channel,
         path,
         keys,
         good,
         payer,
         ..
-    } = bank::fixture(sbf_key_digest());
-    let scope = pool.scope;
-    let terms = *channel.terms();
-    let tmp = tempfile::tempdir().unwrap();
-    let d = tmp.path();
+    } = bank::with_terms(sbf_key_digest(), Some(terms));
     let cm = save_request(d, &pool, &terms, 10, &[7; 32], &[8; 24]).unwrap();
     let siblings: Vec<_> = path.iter().map(|q| q.siblings.map(|x| hex(&x))).collect();
     let write =
@@ -278,12 +418,74 @@ fn cold_wallet_files_prepare_both_packages() {
         "opening.json",
         json!({"version":1,"index":1,"commitment":hex(&cm),"siblings":siblings}),
     );
-    save(
-        &d.join("tick.dtik"),
-        &channel.issue_tick(3).unwrap().to_wire_bytes(),
+    let worker_path = d.join("worker.journal");
+    let mut worker = WorkerMeter::open(
+        scope,
+        cm,
+        pool.asset,
+        p.worker_owner.0,
+        2,
+        terms,
+        &[7; 32],
+        [8; 24],
+        WorkerJournal::Create(&worker_path),
     )
     .unwrap();
-    for (name, seed, frontier) in [("stale", 10, 4), ("collect", 10, 3), ("refund", 11, 0)] {
+    let mut generation = worker
+        .generation(&model, &cfg, &p.prompt, p.temperature_q16)
+        .unwrap();
+    let mut controller = lair(&p, 20);
+    let mut registry = MembraneRegistry::new();
+    registry
+        .create_membrane(p.membrane, p.lair_id, p.constraint_book.0)
+        .unwrap();
+    let mut portal = AnchorPortalHost::new(p.kernel.0, 20, POOL5_QUAD_DEPTH, false).unwrap();
+    let mut policy = InferencePolicy {
+        portal: &mut portal,
+        lair: &mut controller,
+        registry: &registry,
+        membrane: p.membrane,
+        constraint_book: p.constraint_book.0,
+    };
+    let call = policy
+        .request(&mut client, worker.offer(20).unwrap())
+        .unwrap();
+    let (_, bytes) = generation.respond(&mut worker, call.nonce(), 20).unwrap();
+    let (token, frame) = policy.fulfill(&mut client, &call, bytes).unwrap();
+    // Lose the packet after durable authorization, before the worker sees it.
+    drop((worker, client, generation));
+    drop(registered);
+    drop(model);
+    reconcile(&p, None).unwrap();
+    assert!(reconcile(&p, Some(2)).is_err());
+    p.custody.0[0] ^= 1;
+    assert!(reconcile(&p, Some(1)).is_err());
+    p.custody.0[0] ^= 1;
+    assert!(!p.collector_file.exists());
+    // Fail the export after durable worker acceptance. No client export
+    // exists for the first claim and the model has been dropped.
+    fs::create_dir(&p.collector_file).unwrap();
+    assert!(reconcile(&p, Some(1)).is_err());
+    fs::remove_dir(&p.collector_file).unwrap();
+    reconcile(&p, None).unwrap();
+    for (name, seed, frontier) in [
+        ("journal", 10, 1),
+        ("stale", 10, 2),
+        ("collect", 10, 1),
+        ("refund", 11, 0),
+    ] {
+        if name == "journal" {
+            assert!(!p.collector_file.exists());
+        }
+        if name == "collect" {
+            reconcile(&p, Some(1)).unwrap();
+            reconcile(&p, Some(1)).unwrap();
+            assert_eq!(fs::read(&p.collector_file).unwrap(), frame.to_wire_bytes());
+            assert_eq!(
+                private_json::<Vec<u32>>(&d.join("tokens.json")).unwrap(),
+                vec![token]
+            );
+        }
         let mut response = good.clone();
         response["context"]["slot"] = json!(25);
         let output = d.join(name);
@@ -291,7 +493,11 @@ fn cold_wallet_files_prepare_both_packages() {
             let mut wallet = json!({"version":1,"request":d.join("request.json"),"opening":d.join("opening.json"),"output":output,"rpc_url":url,"min_slot":18,"index":1,"first_index":3,"commitment":hex(&cm),"scope":hex(&scope),"prf":hex(&[seed;32]),"guardian_policy_root":hex(&[0;32]),"vk":hex(&[6;32]),"recipient":hex(&[7;32])});
             if frontier > 0 {
                 wallet["expected_tick"] = json!(frontier);
-                wallet["collector_file"] = json!(d.join("tick.dtik"));
+                if name == "collect" {
+                    wallet["collector_file"] = json!(d.join("tick.dtik"));
+                } else {
+                    wallet["worker_journal"] = json!(worker_path);
+                }
                 wallet["buyer"] = json!({"pk_prf":hex(&payer.pk_prf()),"guardian_policy_root":hex(&[0;32]),"dir_id":hex(&payer.dir_id()),"ek_1024":hex(payer.mlkem1024_encapsulation_key())});
             }
             write("wallet.json", wallet);

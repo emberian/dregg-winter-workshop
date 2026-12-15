@@ -167,17 +167,8 @@ impl WorkerMeter {
 
     fn snapshot_prefix(&self) -> Vec<u8> {
         let mut data = vec![0; FRAME];
-        let v = self.voucher();
-        if v.tick != 0 {
-            data.copy_from_slice(
-                &TabTickFrame {
-                    tab_id: v.tab_id,
-                    allowance_id: v.allowance_id,
-                    tick: v.tick,
-                    preimage: v.preimage,
-                }
-                .to_wire_bytes(),
-            );
+        if let Some(frame) = self.paid_frame() {
+            data.copy_from_slice(&frame.to_wire_bytes());
         }
         data.extend_from_slice(&self.session);
         for token in &self.accepted {
@@ -188,6 +179,45 @@ impl WorkerMeter {
 
     pub fn voucher(&self) -> TabTickVoucher {
         self.verifier.current_voucher()
+    }
+
+    /// The last durable payment, even when a later response is awaiting payment.
+    /// A voucher's own wire encoding has a different magic from a tick frame.
+    pub fn paid_frame(&self) -> Option<TabTickFrame> {
+        let v = self.voucher();
+        (v.tick != 0).then_some(TabTickFrame {
+            tab_id: v.tab_id,
+            allowance_id: v.allowance_id,
+            tick: v.tick,
+            preimage: v.preimage,
+        })
+    }
+
+    /// Reconcile only an already issued buyer decision. Do not disturb a
+    /// newer pending offer or reply when the previous ACK was lost.
+    pub(super) fn reconcile(
+        &mut self,
+        frame: TabTickFrame,
+        tokens: &[u32],
+        digest: [u8; 32],
+    ) -> Result<(), InferenceError> {
+        let paid = self.accepted.len();
+        if !tokens.starts_with(&self.accepted) || tokens.len() != frame.tick as usize {
+            return Err(engine_err("paid token prefix differs"));
+        }
+        if tokens.len() != paid {
+            let Phase::AwaitingPayment(token) = self.phase else {
+                return Err(engine_err("missing unpaid reply"));
+            };
+            if tokens.len() != paid + 1
+                || tokens[paid] != token
+                || sha256(&[&self.pending_response()?]) != digest
+            {
+                return Err(engine_err("pending reply differs from authorized payment"));
+            }
+        }
+        self.acknowledge(&frame.to_wire_bytes())?;
+        Ok(())
     }
 
     pub fn accepted_tokens(&self) -> &[u32] {
@@ -350,12 +380,7 @@ impl WorkerMeter {
         let received = TabTickFrame::from_wire_bytes(frame)
             .map_err(|_| engine_err("invalid payment frame"))?;
         let v = self.voucher();
-        if v.tick != 0
-            && received.tick == v.tick
-            && received.preimage == v.preimage
-            && received.tab_id == v.tab_id
-            && received.allowance_id == v.allowance_id
-        {
+        if self.paid_frame() == Some(received) {
             return Ok(false);
         }
         let Phase::AwaitingPayment(token) = self.phase else {
