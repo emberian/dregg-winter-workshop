@@ -34,6 +34,51 @@ use crate::sem_vm::{
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
+/// Receiver's ordered commitment to successful SemVM claims. Retain this
+/// independently of the receipt. It does not authorize a state transition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatementHead {
+    count: u32,
+    digest: [u64; 4],
+}
+
+impl StatementHead {
+    pub fn count(self) -> u32 { self.count }
+    pub fn digest(self) -> [u64; 4] { self.digest }
+
+    /// Begin a journal or extend a previously pinned head. Every digest
+    /// commits to the actual program, sponge, statement and trace shape.
+    pub fn extend(
+        previous: Option<Self>,
+        program: &SemVmProgram,
+        statement: &SemVmStatement,
+        shape: &crate::sem_vm::SemTraceShape,
+    ) -> Result<Self, SemVmError> {
+        let y = program.statement_commitment(statement, shape)?;
+        let Some(prior) = previous else { return Ok(Self { count: 1, digest: y }); };
+        let count = prior.count.checked_add(1)
+            .ok_or_else(|| SemVmError::InvalidStatement("statement count exhausted".into()))?;
+        let x = prior.digest;
+        Ok(Self { count, digest: ts12([x[0],x[1],x[2],x[3],y[0],y[1],y[2],y[3]]) })
+    }
+
+    pub fn to_bytes(self) -> [u8; 36] {
+        let mut bytes = [0; 36];
+        bytes[..4].copy_from_slice(&self.count.to_le_bytes());
+        for (chunk, word) in bytes[4..].chunks_exact_mut(8).zip(self.digest) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        let bytes: &[u8; 36] = bytes.try_into().ok()?;
+        let count = u32::from_le_bytes(bytes[..4].try_into().ok()?);
+        let digest = core::array::from_fn(|i| u64::from_le_bytes(bytes[4 + 8*i..12 + 8*i].try_into().unwrap()));
+        (count != 0).then_some(Self { count, digest })
+    }
+}
+
 /// Single-source Lean-emitted `fixed_point_semvm_verifier.sembook`
 /// (`PanZk.Zkvm.FixedPointSemVmVerifier.fixedPointSemVmVerifierBook`).
 pub const FIXED_POINT_SEMVM_VERIFIER_SEMBOOK: &[u8] =
@@ -202,7 +247,7 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     #[cfg(test)]
     if experimental.is_some() && !matches!(base.name(),
         "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
-        | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair"
+        | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair" | "fixed_point_statement_journal"
     ) {
         return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
     }
@@ -1071,6 +1116,10 @@ impl ClosedFixedPointRecursiveProver {
         let pair = self_prog.name() == "fixed_point_with_hol_pair";
         #[cfg(not(test))]
         let pair = false;
+        #[cfg(test)]
+        let journal = self_prog.name() == "fixed_point_statement_journal";
+        #[cfg(not(test))]
+        let journal = false;
         let steps = match (chain_transitions, children) {
             #[cfg(test)]
             (true, [Leaf { twist_turn: None, .. }, Leaf { twist_turn: None, .. }]) if pair => 2,
@@ -1101,7 +1150,16 @@ impl ClosedFixedPointRecursiveProver {
                 }
             }
         }
-        if chain_transitions && !pair {
+        if journal {
+            let Some(Leaf { program, statement, zk_proof, pre_state, post_state, .. }) = children.last() else {
+                return Err(DagPcdError::StatementMismatch("journal must end in a statement"));
+            };
+            if !chain_transitions || *pre_state != [0; 4]
+                || *post_state != program.statement_commitment(statement, &zk_proof.trace_shape)? {
+                return Err(DagPcdError::StatementMismatch("journal statement mismatch"));
+            }
+        }
+        if chain_transitions && !pair && !journal {
             if let Some(Leaf { statement: st, pre_state: a, post_state: b, .. }) = children.last() {
                 let expected_entry = (0, 0, 0);
                 #[cfg(test)]
@@ -1237,7 +1295,7 @@ impl ClosedFixedPointRecursiveProver {
                         let statement = &child_fixed_point.statement;
                         let proof = &child_fixed_point.zk_proof;
                         #[cfg(test)]
-                        let inline = chain_transitions && self_prog.name() == "fixed_point_with_both_openings";
+                        let inline = chain_transitions && (journal || self_prog.name() == "fixed_point_with_both_openings");
                         #[cfg(not(test))]
                         let inline = false;
                         let trace = if inline {
@@ -1396,7 +1454,7 @@ impl ClosedFixedPointRecursiveProver {
             if idx == 0 {
                 front_pre = c.pre_state;
                 front_post = c.post_state;
-            } else if chain_transitions && !pair {
+            } else if chain_transitions && !pair && !journal {
                 if front_post != c.pre_state {
                     return Err(DagPcdError::StatementMismatch(
                         "non-contiguous child frontier pre/post transition",
@@ -1404,8 +1462,8 @@ impl ClosedFixedPointRecursiveProver {
                 }
                 front_post = c.post_state;
             } else {
-                if pair && front_pre != c.pre_state {
-                    return Err(DagPcdError::StatementMismatch("HOL theory mismatch"));
+                if (pair || journal) && front_pre != c.pre_state {
+                    return Err(DagPcdError::StatementMismatch("incompatible statement frontiers"));
                 }
                 front_post = ts12([
                     front_post[0], front_post[1], front_post[2], front_post[3],
@@ -1748,3 +1806,7 @@ mod upgrade;
 #[cfg(test)]
 #[path = "fp_hol.rs"]
 mod hol_pair;
+
+#[cfg(test)]
+#[path = "fp_journal.rs"]
+mod journal;
