@@ -215,11 +215,11 @@ theorem Row.credit_le (r : Row) : r.credit ≤ r.powBits := by
   · exact Nat.le_refl _
   · exact Nat.div_le_self _ _
 
-/-- **`Row.openingSound_of_meets`.** A row that meets its target has the verifier statement:
-`binPcs_pow_opening_sound` at the row's shape, the list size (at most the row's list bound, by
-the `CWYZ26` hypothesis) and the claim count, the bridge to the round-by-round error
-(`binPcsSoundnessErrorPow_le_rounds_mul_rbr`, `3 + wordVars` rounds), and the row's level. -/
-theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound := by
+/-- The conditional verifier argument uses the error and round bounds.
+Keeping those premises explicit allows a research schedule to be checked
+without expanding the production constructor's accepted shapes. -/
+theorem Row.openingSound_of_bounds {r : Row} (herr : r.rbr ≤ Frac.twoNeg r.rbrBits)
+    (hrounds : 3 + r.shape.wordVars ≤ 256) : r.OpeningSound := by
   intro N hN claims hK hclLen laneEvals ringP finalOf finalEval wEval baseFoldAccepts
     merkleCollision members hhonest hbf hfalse hnocoll
   intro p S AllCoins AllCoinsPow accPow
@@ -234,9 +234,16 @@ theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSoun
   have hrbr : binPcsRbrErrorPow r.shape r.credit members.length claims.length ≤
       Frac.twoNeg (r.openingBits + 8) := by
     rw [← Row.rbrBits_eq]
-    exact Frac.le_trans (binPcsRbrErrorPow_mono r.shape r.credit hl hK) (Row.rbr_le_of_meets h)
+    exact Frac.le_trans (binPcsRbrErrorPow_mono r.shape r.credit hl hK) herr
   exact Frac.le_trans hpow (Frac.le_trans hbridge
-    (rounds_mul_twoNeg _ r.openingBits (Row.rounds_le_256_of_meets h) _ hrbr))
+    (rounds_mul_twoNeg _ r.openingBits hrounds _ hrbr))
+
+/-- **`Row.openingSound_of_meets`.** A row that meets its target has the verifier statement:
+`binPcs_pow_opening_sound` at the row's shape, the list size (at most the row's list bound, by
+the `CWYZ26` hypothesis) and the claim count, the bridge to the round-by-round error
+(`binPcsSoundnessErrorPow_le_rounds_mul_rbr`, `3 + wordVars` rounds), and the row's level. -/
+theorem Row.openingSound_of_meets {r : Row} (h : r.meets = true) : r.OpeningSound :=
+  Row.openingSound_of_bounds (Row.rbr_le_of_meets h) (Row.rounds_le_256_of_meets h)
 
 /-- **`rows_opening_sound`.** Every row of a list whose rows all `meet` has the verifier
 statement `Row.OpeningSound`. -/
