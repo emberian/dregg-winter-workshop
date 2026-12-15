@@ -1275,3 +1275,6 @@ mod tests {
         assert_eq!(portal.powercall_wheel_live_bytes(), 0);
     }
 }
+
+#[cfg(test)]
+mod stitched;
