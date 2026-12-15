@@ -966,7 +966,7 @@ impl Pool5State<Box<[u8]>> {
     }
 }
 
-/// Per-asset `DRGPOOL5` accounting & custody vault PDA (`DRGPVLT5`, `112 B`).
+/// Per-asset `DRGPOOL5` accounting & custody vault PDA (`DRGPVLT5`, `104 B`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pool5AssetVault {
     pub pool_id: [u8; 32],
@@ -1025,7 +1025,7 @@ impl Pool5AssetVault {
     }
 
     pub fn credit(&mut self, amount: u64) -> Result<(), Pool5Error> {
-        self.liability = self
+        let liability = self
             .liability
             .checked_add(amount)
             .ok_or(Pool5Error::Overflow)?;
@@ -1033,11 +1033,12 @@ impl Pool5AssetVault {
             .total_inflow
             .checked_add(amount)
             .ok_or(Pool5Error::Overflow)?;
+        self.liability = liability;
         Ok(())
     }
 
     pub fn debit(&mut self, amount: u64) -> Result<(), Pool5Error> {
-        self.liability = self
+        let liability = self
             .liability
             .checked_sub(amount)
             .ok_or(Pool5Error::InsufficientVaultFunds)?;
@@ -1045,6 +1046,7 @@ impl Pool5AssetVault {
             .total_outflow
             .checked_add(amount)
             .ok_or(Pool5Error::Overflow)?;
+        self.liability = liability;
         Ok(())
     }
 }
@@ -1793,6 +1795,36 @@ mod tests {
     use super::*;
     use crate::pool_spend::{POOL_QUAD_DEPTH, POOL_QUAD_ZERO_HASHES};
     use dsig_field::keccak::turboshake256;
+
+    #[test]
+    fn rejected_vault_updates_preserve_all_counters() {
+        let mut v = Pool5AssetVault {
+            pool_id: [1; 32],
+            asset_mint: [2; 32],
+            liability: 0,
+            total_inflow: 0,
+            total_outflow: 0,
+            decimals: 0,
+            bump: 1,
+            token_vault_bump: 0,
+        };
+        v.credit(u64::MAX).unwrap();
+        v.debit(u64::MAX - 10).unwrap();
+        let before = v;
+        assert_eq!(v.credit(1), Err(Pool5Error::Overflow));
+        assert_eq!(v, before);
+        assert_eq!(v.debit(11), Err(Pool5Error::InsufficientVaultFunds));
+        assert_eq!(v, before);
+        v.debit(10).unwrap();
+        assert_eq!(v.liability, 0);
+        assert_eq!(v.total_outflow, v.total_inflow);
+
+        // Even an inconsistent imported state must stay unchanged on error.
+        let mut inconsistent = Pool5AssetVault { liability: 1, ..v };
+        let before = inconsistent;
+        assert_eq!(inconsistent.debit(1), Err(Pool5Error::Overflow));
+        assert_eq!(inconsistent, before);
+    }
 
     #[test]
     fn note_135b_and_nullifier_111b_match_reference_turboshake256() {
