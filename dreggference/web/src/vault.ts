@@ -40,6 +40,45 @@ export interface QuadPathStep {
   siblings: [Uint8Array, Uint8Array, Uint8Array];
 }
 
+/** DRGPN5K amounts are u128, and paths live in the Keccak vault tree. */
+export interface EvmNote {
+  amount: bigint;
+  ownerRoot: Uint8Array;
+  salt: Uint8Array;
+  appTag?: Uint8Array;
+}
+
+export interface EvmInput {
+  note: EvmNote;
+  index: number;
+  path: Uint8Array;
+  dummy?: boolean;
+}
+
+export interface EvmJoinSplit {
+  asset: Uint8Array;
+  poolScope: Uint8Array;
+  root: Uint8Array;
+  inputs: [EvmInput, EvmInput];
+  outputs: [EvmNote, EvmNote, EvmNote];
+  withdrawal: bigint;
+  recipient: Uint8Array;
+  memoHash: Uint8Array;
+}
+
+function amount128(value: bigint): Uint8Array {
+  if (value < 0n || value >= 1n << 128n) throw new Error("Amount outside uint128.");
+  const bytes = new Uint8Array(16);
+  const v = new DataView(bytes.buffer);
+  v.setBigUint64(0, value >> 64n);
+  v.setBigUint64(8, value & ((1n << 64n) - 1n));
+  return bytes;
+}
+
+function evmNoteFields(n: EvmNote): Uint8Array[] {
+  return [amount128(n.amount), n.ownerRoot, n.appTag ?? new Uint8Array(32), n.salt];
+}
+
 export interface VaultInput {
   note: Uint8Array;
   isDummy: boolean;
@@ -551,6 +590,36 @@ export class VaultWasm {
       },
       batchCount: batchCount(out[10]!), tier: out[11]![0]!, proofBytes: out[12]!,
     };
+  }
+
+  evmCommitment(asset: Uint8Array, note: EvmNote): Promise<Uint8Array> {
+    return this.call("dw_evm_commitment", [asset, ...evmNoteFields(note)]);
+  }
+
+  /** Use exactly the prefix covered by a RootCommitted snapshot. */
+  async evmPaths(prefix: Uint8Array, a: number, b: number) {
+    const fields = fieldsExactly(await this.call("dw_evm_paths", [prefix, u32le(a), u32le(b)]), 3, "EVM paths");
+    return { root: fields[0]!, paths: [fields[1]!, fields[2]!] as const };
+  }
+
+  /** Binary-field proof for local use. The EVM verifier has a different proof format. */
+  async proveEvm(input: EvmJoinSplit, schedule: "fast" | "small") {
+    const entropy = randomBytes(32);
+    try {
+      const fields = fieldsExactly(await this.call("dw_evm_prove", [
+        Uint8Array.of(Number(schedule === "small")), input.asset, input.poolScope, input.root,
+        ...input.inputs.flatMap(i => [
+          ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
+          u64le(BigInt(i.index)), i.path,
+        ]),
+        ...input.outputs.flatMap(evmNoteFields), amount128(input.withdrawal),
+        input.recipient, input.memoHash, entropy,
+      ]), 3, "EVM proof");
+      return { statement: expectLength(fields[0]!, 352, "Statement"),
+        digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes: fields[2]! };
+    } finally {
+      entropy.fill(0);
+    }
   }
 
   async proveJoinSplit(input: JoinSplitProveInput): Promise<JoinSplitProof> {

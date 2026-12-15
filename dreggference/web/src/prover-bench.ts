@@ -1,15 +1,15 @@
 // Browser prover benchmark: the same proofs on a fresh single-threaded vault and a fresh threaded
-// vault. Witnesses are dummy inputs (zero-value notes, zero paths), which run the same circuits as
-// real spends, so no daemon or pool state is needed.
+// vault. The EVM workload spends funded synthetic notes. Other workloads use dummy inputs.
 
-import { randomBytes } from "./encoding";
+import { concatBytes, randomBytes } from "./encoding";
 import { associationWitness } from "./sync";
 import {
-  type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
+  type EvmJoinSplit, type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
   type WalletDescriptor, defaultProverThreads, makeStandardNote, multiThreadAvailable,
 } from "./vault";
 
 export type BenchWorkload =
+  | { kind: "evm"; schedule: "fast" | "small"; action: "transfer" | "fee" | "withdraw" | "single" }
   | { kind: "poi"; depth: 2 | 6 | 12 }
   | { kind: "joinsplit"; depth: 2 | 12; tier: number };
 
@@ -18,6 +18,10 @@ export const JOINSPLIT_TIERS: [number, string][] = [
 ];
 
 export function workloadLabel(workload: BenchWorkload): string {
+  if (workload.kind === "evm") {
+    const label = { transfer: "2 notes · self", fee: "2 notes · fee note", withdraw: "2 notes · ETH exit + fee", single: "1 note · self" };
+    return `Ethereum · ${label[workload.action]} · Standard128 · d16 · ${workload.schedule}`;
+  }
   if (workload.kind === "poi") return `PoI · Qrom128 · depth ${workload.depth} · 2 statements`;
   const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1] ?? `tier ${workload.tier}`;
   return `Pool5JoinSplit · ${tier} · depth ${workload.depth}`;
@@ -36,6 +40,7 @@ export interface BenchRun {
   /** Median of the proofs after the first (the first when there is only one). */
   warmMs: number;
   proofBytes: number;
+  proofSizes: number[];
   /** Linear memory after the runs; it never shrinks, so it is the module's peak. */
   wasmPeakMiB: number;
   threadHighWater: number;
@@ -99,7 +104,34 @@ async function poiInput(vault: VaultWasm, owner: WalletDescriptor, depth: number
   };
 }
 
+async function evmInput(vault: VaultWasm, owner: WalletDescriptor,
+  action: Extract<BenchWorkload, {kind: "evm"}>["action"]): Promise<EvmJoinSplit> {
+  const asset = new Uint8Array(32);
+  const note = (amount: bigint, ownerRoot = owner.ownerRoot) => ({ amount, ownerRoot, salt: randomBytes(24) });
+  const a = note(700n);
+  const b = note(action === "single" ? 0n : 500n);
+  const first = await vault.evmCommitment(asset, a);
+  const leaves = action === "single" ? first : concatBytes(first, await vault.evmCommitment(asset, b));
+  const { root, paths } = await vault.evmPaths(leaves, 0, action === "single" ? 0 : 1);
+  const fee = action === "fee" || action === "withdraw" ? 5n : 0n;
+  const withdrawal = action === "withdraw" ? 895n : 0n;
+  const payment = a.amount + b.amount - 300n - fee - withdrawal;
+  return {
+    asset, root, poolScope: randomBytes(32), memoHash: randomBytes(32),
+    inputs: [{ note: a, index: 0, path: paths[0] },
+      { note: b, index: action === "single" ? 0 : 1, path: paths[1], dummy: action === "single" }],
+    outputs: [note(payment, randomBytes(32)), note(300n), note(fee, randomBytes(32))],
+    withdrawal, recipient: withdrawal ? randomBytes(20) : new Uint8Array(20),
+  };
+}
+
 async function proveOnce(vault: VaultWasm, owner: WalletDescriptor, workload: BenchWorkload): Promise<{ ms: number; bytes: number }> {
+  if (workload.kind === "evm") {
+    const input = await evmInput(vault, owner, workload.action);
+    const started = performance.now();
+    const proof = await vault.proveEvm(input, workload.schedule);
+    return { ms: performance.now() - started, bytes: proof.proofBytes.length };
+  }
   if (workload.kind === "poi") {
     const input = await poiInput(vault, owner, workload.depth);
     const started = performance.now();
@@ -153,18 +185,20 @@ async function benchMode(threads: number, options: BenchOptions): Promise<BenchR
     const owner = await vault.open(prf);
     const proofMs: number[] = [];
     let proofBytes = 0;
+    const proofSizes: number[] = [];
     for (let rep = 0; rep < Math.max(1, options.repetitions); rep += 1) {
       progress(`${label}: proof ${rep + 1} of ${options.repetitions}…`);
       await yieldToPage();
       const { ms, bytes } = await proveOnce(vault, owner, options.workload);
       proofMs.push(ms);
       proofBytes = bytes;
+      proofSizes.push(bytes);
     }
     const stats = await vault.stats();
     const pageMemory = options.measurePageMemory ? await pageMemoryMiB() : undefined;
     await vault.clear();
     return {
-      mode: info.mode, threads: info.threads, workers: info.workers, simd128: info.simd128, loadMs, proofMs,
+      mode: info.mode, threads: info.threads, workers: info.workers, simd128: info.simd128, loadMs, proofMs, proofSizes,
       coldMs: proofMs[0]!, warmMs: median(proofMs.length > 1 ? proofMs.slice(1) : proofMs), proofBytes,
       wasmPeakMiB: stats.memoryBytes / MIB, threadHighWater: stats.threadHighWater,
       ...(pageMemory !== undefined ? { pageMemoryMiB: pageMemory } : {}),

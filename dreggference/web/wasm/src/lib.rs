@@ -564,3 +564,82 @@ mod tests {
         assert_eq!(dw_result_len(), 0);
     }
 }
+
+use dreggference_wire::pool5_joinsplit_evm::{
+    EvmNote, Pool5JoinSplitEvmInput, Pool5JoinSplitEvmWitness, evm_paths_at,
+};
+
+fn evm_note(fields: &mut Fields<'_>, asset: [u8; 32]) -> Result<EvmNote, String> {
+    Ok(EvmNote {
+        asset,
+        amount: u128::from_be_bytes(fields.array("amount")?),
+        owner_root: fields.array("owner root")?,
+        app_tag: fields.array("app tag")?,
+        salt: fields.array("note salt")?,
+    })
+}
+
+fn evm_input(fields: &mut Fields<'_>, asset: [u8; 32]) -> Result<Pool5JoinSplitEvmInput, String> {
+    Ok(Pool5JoinSplitEvmInput {
+        note: evm_note(fields, asset)?,
+        is_dummy: boolean(fields.next()?)?,
+        leaf_idx: fields.u64("leaf index")?,
+        path: decode_quad_path(fields.next()?, 16)?,
+        sk_spend: [0; 32],
+        guardian_policy_root: [0; 32],
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_commitment(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let asset = f.array("asset")?;
+        let note = evm_note(&mut f, asset)?;
+        f.finish()?;
+        Ok(note.commitment().to_vec())
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_paths(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let (leaves, rem) = f.next()?.as_chunks::<32>();
+        if !rem.is_empty() { return Err("Truncated commitment".into()); }
+        let indices = [u32::from_le_bytes(f.array("leaf index")?), u32::from_le_bytes(f.array("leaf index")?)];
+        f.finish()?;
+        let (root, paths) = evm_paths_at(leaves, &indices).ok_or("Outside committed prefix")?;
+        use panzk_passkey_wasm::pool5::encode_quad_path;
+        Ok(pack(&[&root, &encode_quad_path(&paths[0]), &encode_quad_path(&paths[1])]))
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
+    use dreggference_wire::evm_joinsplit::Schedule;
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let schedule = if boolean(f.next()?)? { Schedule::Small } else { Schedule::Fast };
+        let asset = f.array("asset")?;
+        let w = Pool5JoinSplitEvmWitness {
+            depth: 16, tx_asset: asset, pool_scope: f.array("pool scope")?, pool_root: f.array("root")?,
+            inputs: [evm_input(&mut f, asset)?, evm_input(&mut f, asset)?],
+            outputs: [evm_note(&mut f, asset)?, evm_note(&mut f, asset)?, evm_note(&mut f, asset)?],
+            pub_out: u128::from_be_bytes(f.array("public amount")?),
+            recipient: f.array("recipient")?, memo_hash: f.array("memo hash")?,
+        };
+        let entropy = Zeroizing::new(f.array("entropy")?);
+        f.finish()?;
+        with_vault(|vault| {
+            let (public, proof) = vault.prove_evm_joinsplit(w, schedule, *entropy)?;
+            Ok(pack(&[&public.fields().concat(), &public.vault_spend_digest(), &proof]))
+        })
+    })
+}

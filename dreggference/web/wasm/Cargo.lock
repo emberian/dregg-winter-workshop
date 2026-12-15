@@ -310,7 +310,9 @@ version = "0.1.0"
 dependencies = [
  "dregg-id",
  "dregg-tab",
+ "dsig-binfield",
  "dsig-field",
+ "dsig-slab",
  "dsig-solana-wire",
  "flate2",
  "hfhss-wire",

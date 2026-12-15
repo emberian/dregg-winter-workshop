@@ -40,7 +40,7 @@ npm run build
 
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
 - `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
-- `#lab` → **Browser Prover** times both vaults on the same proofs in this browser (dummy-input witnesses, so no daemon is needed).
+- `#lab` → **Browser Prover** compares single-threaded and threaded Wasm on the same workload without a daemon.
 
 The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5Vault` for custody, memo scanning, spend and JoinSplit proving, and scoped viewing-key export. The PoI adapter compiles the exact association-proof source module and uses its Lean-emitted circuits with independent WebCrypto entropy and Qrom128. It locally verifies each proof before returning bytes.
 
@@ -62,3 +62,30 @@ The UI never creates transaction signatures or verification verdicts. Explorer l
 Proof duration is measured with `performance.now()` and displayed as observed. The `<75 ms` association-proof figure is a target, not a hard-coded measurement. Browser runtime and hardware determine whether it is met.
 
 All spending operations fail closed when assets, pool scope/root, note paths, association witnesses, or relay parameters are missing.
+
+## Ethereum in the Browser Prover
+
+Open `#lab` and choose **Browser Prover**. The Ethereum workloads construct
+funded synthetic Keccak notes for a transfer, fee payment or withdrawal.
+Both schedules include local verification. The report records the byte
+length for every proof. Warm timing excludes the first run when there is
+more than one. The memory figure is the linear-memory high-water mark.
+The native proof format still needs an EVM verifier.
+
+**Check a vault snapshot** reads the selected wallet network without
+requesting an account or a signature. Supply a DreggFiVault address, its
+deployment block and a zero-based leaf index. The browser distinguishes
+pending notes from absent ones, checks the chain and block hash again after
+reading the logs, and reconstructs only the requested paths. The reader
+assumes a trusted RPC endpoint, holds up to one million published leaves
+in memory and requests at most 2,000 blocks at once. Inclusion does not
+establish ownership, finality or unspent status.
+
+For an end-to-end local check, install Foundry, Chrome and Playwright
+(`npm install --no-save --package-lock=false playwright`). From this
+directory run `DSIG_THREADS=3 node scripts/evm-check.mjs`. The script starts
+a fresh Osaka Anvil and Vite server, tests a pending deposit and root
+publication, then proves two funded notes with an unpublished tail and
+compares the public digest to the Lean vault's `spendStatementsRoot`.
+It checks altered, missing and repeated log entries and prints JSON lines
+for the browser benchmarks. No proof is sent to a live network.
