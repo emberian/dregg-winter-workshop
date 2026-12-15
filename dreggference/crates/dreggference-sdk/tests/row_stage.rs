@@ -108,6 +108,13 @@ fn replay(var: &str, schedule: Schedule) {
         let a = vm.get_account(&stage.address).unwrap();
         let phase = stage.phase(a.owner, &a.data).unwrap();
         if phase == COMPLETE {
+            // The consumed proof prefix is the only part of the payload
+            // available to the bank. Consumers still need the statement.
+            let payload = &a.data[HEADER..HEADER + STATEMENT + proof.len()];
+            assert_eq!(&payload[..STATEMENT], &statement);
+            let remaining = &payload[STATEMENT..];
+            assert_ne!(&remaining[..BANK_OUTPUT], &proof[..BANK_OUTPUT]);
+            assert_eq!(&remaining[BANK_OUTPUT..], &proof[BANK_OUTPUT..]);
             break;
         }
         let p = &mut phases[phase as usize];
@@ -401,3 +408,6 @@ fn altered_browser_rows() {
         send(&mut vm, &writer, &[stage.close()], &mut cost);
     }
 }
+
+#[path = "support/uniform_meter.rs"]
+mod uniform_meter;
