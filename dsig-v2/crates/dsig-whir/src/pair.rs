@@ -31,7 +31,7 @@ use dsig_field::poly::{eq_eval, fold, horner};
 use dsig_field::sumcheck::quadratic_message;
 use dsig_field::{Ext5, Fp, Transcript};
 
-use crate::domain::{bit_reverse, fiber_point, pow_point};
+use crate::domain::{fiber_point, pow_point};
 use crate::merkle::{DIGEST_BYTES, Digest, TurboShake400};
 use crate::params::WhirParams;
 use crate::proof::{
@@ -607,15 +607,13 @@ pub fn open_pair_with_rem(
         } else {
             a_streamed.as_ref().unwrap().open_slice(&queries)
         };
+        let shift = crate::verifier::fold_opened(cur, &opening, &queries, &a_r_last, a_beta_last);
         if p == 0 {
             opening0_a = opening;
         } else {
             prefix_proofs[p - 1].opening = opening;
         }
         let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(cur.log_domain, cur.fold_vars, q)).collect();
-        let domain_shift = next.log_domain - (cur.log_domain - cur.fold_vars);
-        let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
-        let shift = nstream.cells(&shift_at);
         let gamma = t.challenge_ext();
         let cs = powers_from_one(gamma, omegas.len() + ys.len());
         a_sigma += cs.iter().zip(next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
@@ -859,9 +857,7 @@ pub fn open_pair_with_rem(
                 let queries = sample_queries(t, spec);
                 rp.opening = streamed.open_slice(&queries);
                 let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-                let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
-                let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
-                let shift = nstream.cells(&shift_at);
+                let shift = crate::verifier::fold_opened(*spec, &rp.opening, &queries, &r_round, None);
                 let gamma = t.challenge_ext();
                 let cs = powers_from_one(gamma, omegas.len() + ys.len());
                 sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();

@@ -26,12 +26,86 @@ pub struct ProverState<H: WhirHash = TurboShake400> {
     pub(crate) commitment: Commitment<H>,
     /// Monomial coefficients `c_f || B` of the committed polynomial.
     coeffs: Vec<Fp>,
-    /// The initial codeword in fiber order.
-    leaves: Vec<Fp>,
+    initial: Initial,
     blinding: Option<Blinding>,
-    /// `R^(y_j)` per initial leaf (zero knowledge only).
-    mask_values: Vec<Ext5>,
     pub(crate) tree: H::Tree,
+}
+
+#[derive(Clone)]
+enum Initial {
+    Stored { leaves: Vec<Fp>, masks: Vec<Ext5> },
+    Streamed(FirstBlocks),
+}
+
+/// The low k bits of a bit-reversed code index select the value within
+/// its fiber. Dropping them gives the bit-reversed index of the mask at
+/// the same fiber. Thus one base block and one mask block can be consumed
+/// together when their block counts agree.
+#[derive(Clone, Copy)]
+struct FirstBlocks {
+    log: usize,
+    k: usize,
+    count: usize,
+    per_block: usize,
+}
+
+impl FirstBlocks {
+    fn plan(dim: usize, mask_dim: usize, log: usize, k: usize) -> Option<Self> {
+        let (block, s) = encode_blocks(dim, log);
+        let (per_block, mask_s) = encode_blocks(mask_dim, log - k);
+        (s == mask_s && block == per_block << k).then_some(Self { log, k, count: 1 << s, per_block })
+    }
+
+    fn encode(self, b: usize, coeffs: &[Fp], blind: &Blinding) -> (Vec<Fp>, Vec<Ext5>) {
+        let mut base = encode_block(coeffs, self.log, b, false);
+        let mask = encode_block(&blind.mask, self.log - self.k, b, false);
+        // Only the within-fiber permutation is needed. The caller scatters
+        // the digest instead of permuting a full vector of field values.
+        crate::domain::order_fiber_values(&mut base, self.k);
+        (base, mask)
+    }
+
+    fn commit<H: WhirHash>(self, coeffs: &[Fp], blind: &Blinding) -> H::Tree {
+        let bits = self.log - self.k;
+        let leaves = 1 << bits;
+        let mut nodes = vec![H::zero(); 2 * leaves];
+        let wave = par::threads().min(self.count);
+        for start in (0..self.count).step_by(wave) {
+            let chunks = par::map_range(wave.min(self.count - start), 1, |i| {
+                let b = start + i;
+                let (base, mask) = self.encode(b, coeffs, blind);
+                base.chunks_exact(1 << self.k).zip(mask).enumerate().map(|(t, (fiber, m))| {
+                    let j = bit_reverse(b * self.per_block + t, bits);
+                    H::leaf0(Some(&blind.tree_nonce), Some(&blind.salts[j]), fiber, Some(m))
+                }).collect::<Vec<_>>()
+            });
+            for (i, chunk) in chunks.into_iter().enumerate() {
+                for (t, digest) in chunk.into_iter().enumerate() {
+                    let j = bit_reverse((start + i) * self.per_block + t, bits);
+                    nodes[leaves + j] = digest;
+                }
+            }
+        }
+        H::tree_from_heap_nodes(nodes)
+    }
+
+    fn open<H: WhirHash>(self, coeffs: &[Fp], blind: &Blinding, queries: &[usize], out: &mut Opening<H>) {
+        let width = 1 << self.k;
+        let mut positions: Vec<_> = queries.iter().enumerate()
+            .map(|(i, &q)| (bit_reverse(q, self.log - self.k), i)).collect();
+        positions.sort_unstable();
+        out.base.resize(queries.len() * width, Fp::ZERO);
+        out.ext.resize(queries.len(), Ext5::ZERO);
+        out.salts.extend(queries.iter().map(|&q| blind.salts[q]));
+        for group in positions.chunk_by(|a, b| a.0 / self.per_block == b.0 / self.per_block) {
+            let (base, mask) = self.encode(group[0].0 / self.per_block, coeffs, blind);
+            for &(position, i) in group {
+                let t = position % self.per_block;
+                out.base[i * width..(i + 1) * width].copy_from_slice(&base[t * width..(t + 1) * width]);
+                out.ext[i] = mask[t];
+            }
+        }
+    }
 }
 
 impl<H: WhirHash> ProverState<H> {
@@ -50,9 +124,8 @@ impl<H: WhirHash> ProverState<H> {
             params: self.params.clone(),
             commitment: self.commitment,
             coeffs: self.coeffs.clone(),
-            leaves: self.leaves.clone(),
+            initial: self.initial.clone(),
             blinding: None,
-            mask_values: Vec::new(),
             tree: self.tree.clone(),
         })
     }
@@ -72,6 +145,12 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
 
 /// [`commit`] in hash mode `H`.
 pub fn commit_with<H: WhirHash>(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment<H>, ProverState<H>) {
+    commit_inner(params, evals, rng, true)
+}
+
+fn commit_inner<H: WhirHash>(
+    params: &WhirParams, evals: &[Fp], rng: &mut XofRng, stream: bool,
+) -> (Commitment<H>, ProverState<H>) {
     let s = &params.schedule;
     assert_eq!(evals.len(), 1 << params.num_vars(), "evaluation table length");
     let r0 = s.rounds[0];
@@ -83,26 +162,38 @@ pub fn commit_with<H: WhirHash>(params: &WhirParams, evals: &[Fp], rng: &mut Xof
         coeffs.extend_from_slice(&b.blinders);
     }
     debug_assert_eq!(coeffs.len(), r0.dim);
-    let leaves = into_fibers(encode(&coeffs, r0.log_domain), r0.fold_vars);
-    let mask_values = match &blinding {
-        Some(b) => {
-            let log = r0.log_domain - r0.fold_vars;
-            let code = encode(&b.mask, log);
-            par::map_range(fibers, 1 << 12, |j| code[bit_reverse(j, log)])
-        }
-        None => Vec::new(),
-    };
-    let width = 1 << r0.fold_vars;
-    let digests = hash_leaves_with::<H>(fibers, |j| {
-        let values = &leaves[j * width..(j + 1) * width];
-        match &blinding {
-            Some(b) => H::leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
-            None => H::leaf0(None, None, values, None),
-        }
+    // A one-shot hiding commitment with many more blocks than queries
+    // can regenerate the touched blocks cheaply. Keep dense and reusable
+    // transparent tables materialized.
+    let blocks = blinding.as_ref().and_then(|b| {
+        FirstBlocks::plan(coeffs.len(), b.mask.len(), r0.log_domain, r0.fold_vars)
+            .filter(|plan| stream && plan.count >= r0.queries.saturating_mul(4))
+            .map(|plan| (plan, b))
     });
-    let tree = H::tree(digests);
+    let (initial, tree) = if let Some((plan, blind)) = blocks {
+        (Initial::Streamed(plan), plan.commit::<H>(&coeffs, blind))
+    } else {
+        let leaves = into_fibers(encode(&coeffs, r0.log_domain), r0.fold_vars);
+        let mask_values = match &blinding {
+            Some(b) => {
+                let log = r0.log_domain - r0.fold_vars;
+                let code = encode(&b.mask, log);
+                par::map_range(fibers, 1 << 12, |j| code[bit_reverse(j, log)])
+            }
+            None => Vec::new(),
+        };
+        let width = 1 << r0.fold_vars;
+        let digests = hash_leaves_with::<H>(fibers, |j| {
+            let values = &leaves[j * width..(j + 1) * width];
+            match &blinding {
+                Some(b) => H::leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
+                None => H::leaf0(None, None, values, None),
+            }
+        });
+        (Initial::Stored { leaves, masks: mask_values }, H::tree(digests))
+    };
     let commitment = Commitment { root: H::root(&tree), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
-    let state = ProverState { params: params.clone(), commitment, coeffs, leaves, blinding, mask_values, tree };
+    let state = ProverState { params: params.clone(), commitment, coeffs, initial, blinding, tree };
     (commitment, state)
 }
 
@@ -309,11 +400,16 @@ impl<H: WhirHash> Oracle<'_, H> {
             Oracle::Initial(st) => {
                 let width = 1 << st.params.schedule.rounds[0].fold_vars;
                 let mut o = Opening { siblings: H::open(&st.tree, queries), ..Opening::default() };
-                for &q in queries {
-                    o.base.extend_from_slice(&st.leaves[q * width..(q + 1) * width]);
-                    if let Some(b) = &st.blinding {
-                        o.ext.push(st.mask_values[q]);
-                        o.salts.push(b.salts[q]);
+                match &st.initial {
+                    Initial::Streamed(plan) => plan.open(&st.coeffs, st.blinding.as_ref().unwrap(), queries, &mut o),
+                    Initial::Stored { leaves, masks } => {
+                        for &q in queries {
+                            o.base.extend_from_slice(&leaves[q * width..(q + 1) * width]);
+                            if let Some(b) = &st.blinding {
+                                o.ext.push(masks[q]);
+                                o.salts.push(b.salts[q]);
+                            }
+                        }
                     }
                 }
                 o
@@ -343,12 +439,16 @@ pub(crate) struct Round0<H: WhirHash = TurboShake400> {
 
 pub(crate) fn round0<T: WordChannel, H: WhirHash>(params: &WhirParams, state: &mut ProverState<H>, claims: &[(Vec<Ext5>, Ext5)], t: &mut T) -> Round0<H> {
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
-    round0_with_coeffs(params, &mut state.coeffs, mask, claims, t)
+    let result = round0_with_coeffs(params, &state.coeffs, mask, claims, t);
+    if matches!(state.initial, Initial::Stored { .. }) {
+        state.coeffs = Vec::new();
+    }
+    result
 }
 
 pub(crate) fn round0_with_coeffs<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
-    coeffs: &mut Vec<Fp>,
+    coeffs: &[Fp],
     mask: Option<&[Ext5]>,
     claims: &[(Vec<Ext5>, Ext5)],
     t: &mut T,
@@ -407,9 +507,6 @@ pub(crate) fn round0_with_coeffs<T: WordChannel, H: WhirHash>(
         let hi = (lo + (1 << k0)).min(coeffs.len());
         dot_base(&mono_r[..hi - lo], &coeffs[lo..hi])
     });
-    // The coefficients are read for the last time above; only the initial codeword, its tree
-    // and the blinding are needed to answer the first round's queries.
-    *coeffs = Vec::new();
     let mut w = vec![Ext5::ZERO; 1 << rem0];
     for ((p, c), (_, te)) in points.iter().zip(&coefs).zip(&tables) {
         add_ext_term(&mut w, *c * te[0], &p[k0..]);
@@ -450,7 +547,7 @@ pub fn open<T: WordChannel, H: WhirHash>(
     let s = &params.schedule;
     let rounds = &s.rounds;
 
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } = round0(params, &mut state, claims, t);
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } = round0(params, &mut state, claims, t);
 
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
@@ -492,9 +589,9 @@ pub fn open<T: WordChannel, H: WhirHash>(
             let queries = sample_queries(t, spec);
             rp.opening = oracle.open(&queries);
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
-            let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
-            let shift = streamed.cells(&shift_at);
+            let shift = crate::verifier::fold_opened(
+                *spec, &rp.opening, &queries, &r_round, if i == 0 { beta } else { None },
+            );
             let gamma = t.challenge::<Ext5>();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
@@ -528,6 +625,28 @@ mod tests {
     use crate::verify;
     use dsig_field::Transcript;
 
+    #[test]
+    fn hiding_commitment_streams_the_same_fibers() {
+        use crate::evm::{EvmProfile, EvmTier};
+        let profile = EvmProfile { tier: EvmTier::Johnson128, num_vars: 10, zk: true };
+        let p = WhirParams::with_plan_domains_grinding(
+            profile.config(), vec![19, 18], vec![5, 2], profile.tier.grind_bits(),
+        ).unwrap();
+        let mut rng = XofRng::from_seed([21; 32]);
+        let evals: Vec<_> = (0..1 << 10).map(|_| rng.fp()).collect();
+        let generate = |stream| commit_inner::<crate::merkle::Keccak256>(
+            &p, &evals, &mut XofRng::from_seed([42; 32]), stream,
+        );
+        let (root, stored) = generate(false);
+        let (other, streamed) = generate(true);
+        assert!(matches!(streamed.initial, Initial::Streamed(_)));
+        assert_eq!(root, other);
+        let end = p.schedule.rounds[0].fibers() - 1;
+        // Include both ends, adjacent leaves and queries in the same NTT block.
+        let queries = [0, 1, 2, end / 2 + 1, end - 1, end];
+        assert_eq!(Oracle::Initial(&stored).open(&queries), Oracle::Initial(&streamed).open(&queries));
+    }
+
     /// A committed word far from the code: half the initial fibers replaced by noise, the tree
     /// rebuilt over them, everything else honest. The shift queries land on corrupted fibers.
     #[test]
@@ -536,18 +655,19 @@ mod tests {
             let params = WhirParams::new(10, zk).unwrap();
             let mut rng = XofRng::from_seed([4; 32]);
             let evals: Vec<Fp> = (0..1 << 10).map(|_| rng.fp()).collect();
-            let (_, mut st) = commit(&params, &evals, &mut rng);
+            let (_, mut st) = commit_inner::<TurboShake400>(&params, &evals, &mut rng, false);
+            let Initial::Stored { leaves, masks } = &mut st.initial else { unreachable!() };
             let r0 = params.schedule.rounds[0];
             let width = 1 << r0.fold_vars;
             for j in (0..r0.fibers()).step_by(2) {
-                for v in &mut st.leaves[j * width..(j + 1) * width] {
+                for v in &mut leaves[j * width..(j + 1) * width] {
                     *v = rng.fp();
                 }
             }
             let digests = hash_leaves(r0.fibers(), |j| {
-                let values = &st.leaves[j * width..(j + 1) * width];
+                let values = &leaves[j * width..(j + 1) * width];
                 match &st.blinding {
-                    Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(st.mask_values[j])),
+                    Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(masks[j])),
                     None => hash_leaf0(None, None, values, None),
                 }
             });

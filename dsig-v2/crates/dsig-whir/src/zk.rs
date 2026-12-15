@@ -83,9 +83,8 @@ impl Blinding {
         let mask = (0..mask_dim).map(|_| rng.ext5()).collect();
         let mut tree_nonce = [0u8; 32];
         rng.fill(&mut tree_nonce);
-        let mut flat = vec![0u8; 32 * leaves];
-        rng.fill(&mut flat);
-        let salts = flat.chunks_exact(32).map(|c| c.try_into().unwrap()).collect();
+        let mut salts = vec![[0u8; 32]; leaves];
+        rng.fill(salts.as_flattened_mut());
         Self { blinders, mask, tree_nonce, salts }
     }
 }

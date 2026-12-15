@@ -168,34 +168,56 @@ pub(crate) fn folded_values_at<H: WhirHash>(
         return Err(WhirError::Shape);
     }
     let mut leaves = Vec::with_capacity(d);
-    let mut values = Vec::with_capacity(d);
     for (k, &q) in queries.iter().enumerate() {
-        let fiber: Vec<Ext5>;
+        let range = k * width..(k + 1) * width;
         let digest = if round == 0 {
-            let base = &opening.base[k * width..(k + 1) * width];
-            fiber = base.iter().map(|v| Ext5::from_base(*v)).collect();
             if zk0 {
-                H::leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k]))
+                H::leaf0(nonce, Some(&opening.salts[k]), &opening.base[range], Some(opening.ext[k]))
             } else {
-                H::leaf0(None, None, base, None)
+                H::leaf0(None, None, &opening.base[range], None)
             }
         } else {
-            fiber = opening.ext[k * width..(k + 1) * width].to_vec();
-            H::leaf_ext(&fiber)
+            H::leaf_ext(&opening.ext[range])
         };
         leaves.push((q, digest));
-        let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
-        let mut v = fold_fiber(&fiber, x0, zeta, r);
-        if let (true, Some(b)) = (zk0, beta) {
-            v += b * opening.ext[k];
-        }
-        values.push(v);
     }
     let height = spec.log_domain - spec.fold_vars;
     if H::root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
-    Ok(values)
+    Ok(fold_opened(spec, opening, queries, r, if zk0 { beta } else { None }))
+}
+
+/// At y = x^(2^k) in the next domain, the shift value is exactly the
+/// current fiber folded with these k challenges (plus beta R(y) for the
+/// hiding first round). The prover already has this fiber in the opening.
+/// The verifier checks the shape and authenticates it before calling here.
+/// Final syndrome-compressed openings use their separate recovery path.
+pub(crate) fn fold_opened<H: WhirHash>(
+    spec: RoundSpec,
+    opening: &Opening<H>,
+    queries: &[usize],
+    r: &[Ext5],
+    beta: Option<Ext5>,
+) -> Vec<Ext5> {
+    let width = 1usize << spec.fold_vars;
+    let mut lifted = Vec::new();
+    queries.iter().enumerate().map(|(k, &q)| {
+        let range = k * width..(k + 1) * width;
+        let fiber = if opening.base.is_empty() {
+            &opening.ext[range]
+        } else {
+            lifted.clear();
+            lifted.extend(opening.base[range].iter().copied().map(Ext5::from_base));
+            &lifted[..]
+        };
+        let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
+        let value = fold_fiber(fiber, x0, zeta, r);
+        match beta {
+            Some(b) => value + b * opening.ext[k],
+            None => value,
+        }
+    }).collect()
 }
 
 /// Verify a compressed final-round (`round > 0`, `Ext5` leaves) opening where each queried leaf
