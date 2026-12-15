@@ -493,9 +493,12 @@ pub unsafe extern "C" fn dw_prove_poi(ptr: *const u8, len: usize) -> i32 {
         let second = poi_witness(&mut fields, depth, pool_scope, clean_assoc_root, bad_gap_root, mode)?;
         let entropy1 = fields.array::<32>("Second PoI entropy")?;
         fields.finish()?;
-        let proof0 = prove_one_poi(first, entropy0)?;
-        let proof1 = prove_one_poi(second, entropy1)?;
-        Ok(pack(&[&proof0, &proof1]))
+        // Independent statements: two pool threads in the threaded vault, in turn otherwise.
+        let (proof0, proof1) = dsig_field::par::join(
+            move || prove_one_poi(first, entropy0),
+            move || prove_one_poi(second, entropy1),
+        );
+        Ok(pack(&[&proof0?, &proof1?]))
     })
 }
 

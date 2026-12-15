@@ -1,19 +1,32 @@
 import { defineConfig } from "vite";
 
+// Cross-origin isolation: `SharedArrayBuffer`, and with it the threaded prover, exists only in a
+// page served with both headers. Production sets the same pair at the edge.
+const crossOriginIsolation = {
+  "Cross-Origin-Opener-Policy": "same-origin",
+  "Cross-Origin-Embedder-Policy": "require-corp",
+};
+
 export default defineConfig({
   server: {
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    headers: crossOriginIsolation,
   },
   preview: {
     host: "127.0.0.1",
     port: 4173,
     strictPort: true,
+    headers: crossOriginIsolation,
   },
   build: {
     target: "es2022",
     sourcemap: false,
     assetsInlineLimit: 0,
+  },
+  // The vault worker starts its own thread workers, which needs ES-module workers.
+  worker: {
+    format: "es",
   },
 });

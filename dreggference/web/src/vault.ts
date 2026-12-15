@@ -9,20 +9,12 @@ import {
   u32le,
   u64le,
   unpackFields,
-  utf8,
 } from "./encoding";
+import { type VaultExports, type VaultFamily, callVault, simd128Active } from "./vault-abi";
+import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "./vault-mt.worker";
 
 const NOTE_MAGIC = textBytes("DRGPN5\x01");
 const TICK_MAGIC = textBytes("DTIK0001");
-
-interface WasmFunction {
-  (...args: number[]): number;
-}
-
-interface VaultExports {
-  memory: WebAssembly.Memory;
-  [name: string]: WebAssembly.ExportValue;
-}
 
 export interface WalletDescriptor {
   raw: Uint8Array;
@@ -177,12 +169,6 @@ export interface PaywordTick {
   preimage: Uint8Array;
 }
 
-function functionExport(exports: VaultExports, name: string): WasmFunction {
-  const item = exports[name];
-  if (typeof item !== "function") throw new Error(`The vault module does not export ${name}. Rebuild the browser vault.`);
-  return item as WasmFunction;
-}
-
 function equalBytes(left: Uint8Array, right: Uint8Array): boolean {
   return left.length === right.length && left.every((byte, index) => byte === right[index]);
 }
@@ -300,10 +286,30 @@ export function associationProofToJson(proof: AssociationProof): Record<string, 
   };
 }
 
-export class VaultWasm {
-  private constructor(private readonly exports: VaultExports) {}
+/** How the vault proves: in this page on one thread, or in a worker over a shared-memory pool. */
+export interface ProverInfo {
+  mode: "mt" | "st";
+  /** Threads per parallel stage, the calling thread included. */
+  threads: number;
+  /** Pre-started workers that prover threads run on (0 in single-threaded mode). */
+  workers: number;
+  simd128: boolean;
+}
 
-  static async load(): Promise<VaultWasm> {
+export type ProverStats = VaultWorkerStats;
+
+interface VaultBackend {
+  readonly info: ProverInfo;
+  call(name: string, request: Uint8Array, family: VaultFamily): Promise<Uint8Array>;
+  stats(): Promise<ProverStats>;
+  dispose(): void;
+}
+
+/** The `+simd128` single-threaded module, instantiated in this page. */
+class InlineBackend implements VaultBackend {
+  private constructor(private readonly exports: VaultExports, readonly info: ProverInfo) {}
+
+  static async load(): Promise<InlineBackend> {
     const url = new URL("dreggfi_vault.wasm", document.baseURI);
     const response = await fetch(url, { credentials: "omit", cache: "no-cache" });
     if (!response.ok) throw new Error(`Could not load the browser vault (HTTP ${response.status}).`);
@@ -319,73 +325,184 @@ export class VaultWasm {
     }
     const exports = instance.exports as VaultExports;
     if (!(exports.memory instanceof WebAssembly.Memory)) throw new Error("The vault module has no linear memory export.");
-    return new VaultWasm(exports);
+    return new InlineBackend(exports, { mode: "st", threads: 1, workers: 0, simd128: simd128Active(exports) });
   }
 
-  private call(name: string, fields: Uint8Array[], family: "dw" | "pz" = "dw"): Uint8Array {
-    const request = packFields(fields);
-    const allocate = functionExport(this.exports, `${family}_alloc`);
-    const free = functionExport(this.exports, `${family}_free`);
-    const resultPointer = functionExport(this.exports, `${family}_result_ptr`);
-    const resultLength = functionExport(this.exports, `${family}_result_len`);
-    const clearResult = family === "dw" && typeof this.exports.dw_result_clear === "function"
-      ? (this.exports.dw_result_clear as WasmFunction)
-      : undefined;
-    const pointer = allocate(request.length);
+  call(name: string, request: Uint8Array, family: VaultFamily): Promise<Uint8Array> {
     try {
-      new Uint8Array(this.exports.memory.buffer, pointer, request.length).set(request);
-      const code = functionExport(this.exports, name)(pointer, request.length);
-      const length = resultLength();
-      const outputPointer = resultPointer();
-      const output = new Uint8Array(this.exports.memory.buffer, outputPointer, length).slice();
-      if (code !== 0) throw new Error(utf8(output) || `Vault operation ${name} failed with code ${code}.`);
-      return output;
-    } finally {
-      request.fill(0);
-      clearResult?.();
-      free(pointer, request.length);
+      return Promise.resolve(callVault(this.exports, name, request, family));
+    } catch (error) {
+      return Promise.reject(error);
     }
+  }
+
+  stats(): Promise<ProverStats> {
+    return Promise.resolve({ memoryBytes: this.exports.memory.buffer.byteLength, threadHighWater: 1 });
+  }
+
+  dispose(): void {}
+}
+
+/** The `wasm32-wasip1-threads` module in a worker that owns its thread pool. */
+class WorkerBackend implements VaultBackend {
+  private nextId = 1;
+  private readonly pending = new Map<number, { resolve: (value: VaultWorkerResponse) => void; reject: (error: Error) => void }>();
+  private failure: Error | undefined;
+
+  private constructor(private readonly worker: Worker, readonly info: ProverInfo) {
+    worker.onmessage = (event: MessageEvent<VaultWorkerResponse>) => {
+      const data = event.data;
+      if (data.type !== "result" && data.type !== "stats") return;
+      const entry = this.pending.get(data.id);
+      this.pending.delete(data.id);
+      entry?.resolve(data);
+    };
+    worker.onerror = (event) => this.fail(new Error(event.message || "The threaded vault worker stopped."));
+  }
+
+  static async start(threads: number): Promise<WorkerBackend> {
+    const worker = new Worker(new URL("./vault-mt.worker.ts", import.meta.url), { type: "module", name: "dreggfi-vault" });
+    // Persistent stage pools take `threads - 1` workers and a scoped stage up to `threads` more.
+    const workers = 2 * threads + 2;
+    try {
+      const ready = await new Promise<Extract<VaultWorkerResponse, { type: "ready" }>>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<VaultWorkerResponse>) => {
+          if (event.data.type === "ready") resolve(event.data);
+          else if (event.data.type === "failed") reject(new Error(event.data.message));
+        };
+        worker.onerror = (event) => reject(new Error(event.message || "The threaded vault worker failed to load."));
+        const init: VaultWorkerRequest = {
+          type: "init", wasmUrl: new URL("dreggfi_vault_mt.wasm", document.baseURI).href, threads, workers,
+        };
+        worker.postMessage(init);
+      });
+      return new WorkerBackend(worker, { mode: "mt", threads: ready.threads, workers: ready.workers, simd128: ready.simd128 });
+    } catch (error) {
+      worker.terminate();
+      throw error;
+    }
+  }
+
+  private fail(error: Error): void {
+    this.failure = error;
+    for (const entry of this.pending.values()) entry.reject(error);
+    this.pending.clear();
+  }
+
+  private send(request: Exclude<VaultWorkerRequest, { type: "init" }>, transfer: Transferable[] = []): Promise<VaultWorkerResponse> {
+    if (this.failure) return Promise.reject(this.failure);
+    return new Promise((resolve, reject) => {
+      this.pending.set(request.id, { resolve, reject });
+      this.worker.postMessage(request, transfer);
+    });
+  }
+
+  async call(name: string, request: Uint8Array, family: VaultFamily): Promise<Uint8Array> {
+    // Transferring the request leaves no copy of it in this page.
+    const response = await this.send({ type: "call", id: this.nextId++, name, family, request }, [request.buffer]);
+    if (response.type !== "result") throw new Error("The threaded vault answered out of order.");
+    if (!response.ok) throw new Error(response.message);
+    return response.output;
+  }
+
+  async stats(): Promise<ProverStats> {
+    const response = await this.send({ type: "stats", id: this.nextId++ });
+    if (response.type !== "stats") throw new Error("The threaded vault answered out of order.");
+    return { memoryBytes: response.memoryBytes, threadHighWater: response.threadHighWater };
+  }
+
+  dispose(): void {
+    this.fail(new Error("The threaded vault was shut down."));
+    this.worker.terminate();
+  }
+}
+
+/** True when this page may share memory with workers (`COOP: same-origin` + `COEP: require-corp`). */
+export function multiThreadAvailable(): boolean {
+  return globalThis.crossOriginIsolated === true && typeof SharedArrayBuffer === "function" && typeof Worker === "function";
+}
+
+export function defaultProverThreads(): number {
+  return Math.max(1, Math.min(navigator.hardwareConcurrency || 4, 8));
+}
+
+export interface VaultLoadOptions {
+  /** Threads per parallel stage; `1` selects the single-threaded module. */
+  threads?: number;
+}
+
+export class VaultWasm {
+  private constructor(private readonly backend: VaultBackend) {}
+
+  /**
+   * The threaded vault when the page is cross-origin isolated, else (or if it fails to start) the
+   * single-threaded `+simd128` vault in this page.
+   */
+  static async load(options: VaultLoadOptions = {}): Promise<VaultWasm> {
+    const threads = options.threads ?? defaultProverThreads();
+    if (threads > 1 && multiThreadAvailable()) {
+      try {
+        return new VaultWasm(await WorkerBackend.start(threads));
+      } catch (error) {
+        console.warn("Threaded vault unavailable; using the single-threaded vault.", error);
+      }
+    }
+    return new VaultWasm(await InlineBackend.load());
+  }
+
+  get prover(): ProverInfo {
+    return this.backend.info;
+  }
+
+  stats(): Promise<ProverStats> {
+    return this.backend.stats();
+  }
+
+  /** Stop the threaded vault's workers. The instance is unusable afterwards. */
+  dispose(): void {
+    this.backend.dispose();
+  }
+
+  private call(name: string, fields: Uint8Array[], family: VaultFamily = "dw"): Promise<Uint8Array> {
+    return this.backend.call(name, packFields(fields), family);
   }
 
   async open(prf: Uint8Array): Promise<WalletDescriptor> {
     expectLength(prf, 32, "WebAuthn PRF output");
-    const descriptor = descriptorFromFields(unpackFields(this.call("dw_vault_open", [prf, new Uint8Array(32)])));
-    this.call("chan_new", [u64le(1), randomBytes(32)], "pz");
-    this.call("session_open", [prf, randomBytes(12)], "pz");
+    const descriptor = descriptorFromFields(unpackFields(await this.call("dw_vault_open", [prf, new Uint8Array(32)])));
+    await this.call("chan_new", [u64le(1), randomBytes(32)], "pz");
+    await this.call("session_open", [prf, randomBytes(12)], "pz");
     return descriptor;
   }
 
-  clear(): void {
-    this.call("dw_vault_clear", []);
-    if (typeof this.exports.dw_result_clear === "function") {
-      (this.exports.dw_result_clear as WasmFunction)();
-    }
-    this.call("chan_clear", [], "pz");
+  /** `dw_vault_clear` also zeroizes the module's result buffer. */
+  async clear(): Promise<void> {
+    await this.call("dw_vault_clear", []);
+    await this.call("chan_clear", [], "pz");
   }
 
   simd128Active(): boolean {
-    if (typeof this.exports.dw_simd128_parity_check !== "function") return false;
-    return (this.exports.dw_simd128_parity_check as WasmFunction)() === 1;
+    return this.backend.info.simd128;
   }
 
-  descriptor(): WalletDescriptor {
-    return descriptorFromFields(unpackFields(this.call("dw_descriptor", [])));
+  async descriptor(): Promise<WalletDescriptor> {
+    return descriptorFromFields(unpackFields(await this.call("dw_descriptor", [])));
   }
 
-  validateDescriptor(raw: Uint8Array): WalletDescriptor {
-    return descriptorFromFields(fieldsExactly(this.call("dw_validate_descriptor", [raw]), 6, "Validated descriptor"));
+  async validateDescriptor(raw: Uint8Array): Promise<WalletDescriptor> {
+    return descriptorFromFields(fieldsExactly(await this.call("dw_validate_descriptor", [raw]), 6, "Validated descriptor"));
   }
 
-  noteCommitment(note: Uint8Array): Uint8Array {
-    return expectLength(this.call("dw_note_commitment", [note]), 32, "Note commitment");
+  async noteCommitment(note: Uint8Array): Promise<Uint8Array> {
+    return expectLength(await this.call("dw_note_commitment", [note]), 32, "Note commitment");
   }
 
-  exportScopedViewingKey(scope: ScopedViewingKeyExport["scope"]): ScopedViewingKeyExport {
+  async exportScopedViewingKey(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport> {
     const scopeId = new Uint8Array(32);
     const encodedScope = scope.scope_id;
     if (!/^[0-9a-f]{64}$/.test(encodedScope)) throw new Error("Scope ID must be 32 bytes of hexadecimal.");
     for (let i = 0; i < 32; i += 1) scopeId[i] = Number.parseInt(encodedScope.slice(i * 2, i * 2 + 2), 16);
-    const [vkAudit, pkPrf, dirId] = fieldsExactly(this.call("dw_export_viewing_key", [
+    const [vkAudit, pkPrf, dirId] = fieldsExactly(await this.call("dw_export_viewing_key", [
       scopeId, u64le(BigInt(scope.epoch_start)), u64le(BigInt(scope.epoch_end)),
       new Uint8Array([scope.allow_incoming ? 1 : 0]), new Uint8Array([scope.allow_outgoing ? 1 : 0]),
     ]), 3, "Scoped viewing key");
@@ -395,14 +512,14 @@ export class VaultWasm {
     };
   }
 
-  sealMemo(recipient: WalletDescriptor, note: Uint8Array, leafIndex: bigint, appMetadata = new Uint8Array()): Uint8Array {
-    return this.call("dw_seal_memo", [
+  async sealMemo(recipient: WalletDescriptor, note: Uint8Array, leafIndex: bigint, appMetadata = new Uint8Array()): Promise<Uint8Array> {
+    return await this.call("dw_seal_memo", [
       recipient.ek1024, recipient.dirId, note, u64le(leafIndex), appMetadata, randomBytes(32),
     ]);
   }
 
-  scan(poolScope: Uint8Array, envelopes: Uint8Array[]): DiscoveredNote[] {
-    const records = unpackFields(this.call("dw_scan", [poolScope, packFields(envelopes)]));
+  async scan(poolScope: Uint8Array, envelopes: Uint8Array[]): Promise<DiscoveredNote[]> {
+    const records = unpackFields(await this.call("dw_scan", [poolScope, packFields(envelopes)]));
     return records.map((record) => {
       const fields = fieldsExactly(record, 6, "Discovered note");
       const memoIndexBytes = expectLength(fields[0]!, 4, "Memo index");
@@ -415,7 +532,7 @@ export class VaultWasm {
     });
   }
 
-  proveCoReceipt(input: CoReceiptProveInput): SpendProof {
+  async proveCoReceipt(input: CoReceiptProveInput): Promise<SpendProof> {
     const fields = [
       new Uint8Array([input.depth]), new Uint8Array([input.tier]), input.poolRoot, input.poolScope,
       ...encodeInput(input.inputs[0], input.depth), ...encodeInput(input.inputs[1], input.depth),
@@ -423,7 +540,7 @@ export class VaultWasm {
       expectLength(input.orderSalt, 24, "Order salt"), input.changeNote, input.feeNote,
       expectLength(input.binding, 32, "Binding"), expectLength(input.entropy, 32, "Prover entropy"),
     ];
-    const out = fieldsExactly(this.call("dw_prove_coreceipt", fields), 13, "CoReceipt proof");
+    const out = fieldsExactly(await this.call("dw_prove_coreceipt", fields), 13, "CoReceipt proof");
     return {
       vkDigest: out[0]!, statementsRoot: out[1]!,
       statement: {
@@ -436,7 +553,7 @@ export class VaultWasm {
     };
   }
 
-  proveJoinSplit(input: JoinSplitProveInput): JoinSplitProof {
+  async proveJoinSplit(input: JoinSplitProveInput): Promise<JoinSplitProof> {
     const fields = [
       new Uint8Array([input.depth]), new Uint8Array([input.tier]), input.poolRoot, input.poolScope, input.assetId,
       ...encodeInput(input.inputs[0], input.depth, input.busSalts[0]),
@@ -445,7 +562,7 @@ export class VaultWasm {
       u64le(input.relayerFee), u64le(input.publicWithdrawAmount), input.targetChainScope,
       packFields(input.memos), input.entropy,
     ];
-    const out = fieldsExactly(this.call("dw_prove_joinsplit", fields), 18, "JoinSplit proof");
+    const out = fieldsExactly(await this.call("dw_prove_joinsplit", fields), 18, "JoinSplit proof");
     return {
       vkDigest: out[0]!, statementsRoot: out[1]!,
       statement: {
@@ -459,7 +576,7 @@ export class VaultWasm {
     };
   }
 
-  provePoi(input: PoiProveInput): [AssociationProof, AssociationProof] {
+  async provePoi(input: PoiProveInput): Promise<[AssociationProof, AssociationProof]> {
     const mode = { CleanInclusion: 0, BadGapExclusion: 1, Both: 2 }[input.mode];
     const fields: Uint8Array[] = [
       new Uint8Array([input.depth]), input.poolScope, input.cleanAssociationRoot,
@@ -473,7 +590,7 @@ export class VaultWasm {
         u64le(witness.gapSlotIndex), encodePath(witness.gapPath, input.depth), input.entropy[index]!,
       );
     });
-    const records = unpackFields(this.call("dw_prove_poi", fields));
+    const records = unpackFields(await this.call("dw_prove_poi", fields));
     if (records.length !== 2) throw new Error("PoI prover did not return exactly two proofs.");
     return records.map((record): AssociationProof => {
       const out = fieldsExactly(record, 7, "Association proof");
@@ -488,14 +605,14 @@ export class VaultWasm {
     }) as [AssociationProof, AssociationProof];
   }
 
-  openPaywordTab(tabId: Uint8Array, poolScope: Uint8Array, maxTicks: number, unitPrice: bigint): Uint8Array {
+  async openPaywordTab(tabId: Uint8Array, poolScope: Uint8Array, maxTicks: number, unitPrice: bigint): Promise<Uint8Array> {
     expectLength(tabId, 32, "PayWord tab ID");
     expectLength(poolScope, 32, "Pool scope");
-    return this.call("tab_init", [tabId, poolScope, poolScope, u32le(maxTicks), u64le(unitPrice)], "pz");
+    return await this.call("tab_init", [tabId, poolScope, poolScope, u32le(maxTicks), u64le(unitPrice)], "pz");
   }
 
-  emitPaywordTick(tabId: Uint8Array, tick: number): PaywordTick {
-    const wire = this.call("tab_emit_tick", [tabId, u32le(tick)], "pz");
+  async emitPaywordTick(tabId: Uint8Array, tick: number): Promise<PaywordTick> {
+    const wire = await this.call("tab_emit_tick", [tabId, u32le(tick)], "pz");
     expectLength(wire, 108, "PayWord tick");
     if (!equalBytes(wire.slice(0, 8), TICK_MAGIC)) throw new Error("Invalid DTIK0001 tick header.");
     return {

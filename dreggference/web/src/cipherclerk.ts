@@ -1,7 +1,7 @@
 import type { DreggFiApi, JsonObject } from "./api";
 import { bytesToBase64, bytesToHex } from "./encoding";
 import type { NetworkInfo } from "./sync";
-import type { ScopedViewingKeyExport, VaultWasm, WalletDescriptor } from "./vault";
+import type { ProverInfo, ScopedViewingKeyExport, VaultWasm, WalletDescriptor } from "./vault";
 
 export type CipherclerkEvent = "unlock" | "lock" | "sync" | "status";
 export type CipherclerkListener = (detail: JsonObject) => void;
@@ -22,6 +22,8 @@ export interface CipherclerkCapabilities {
   protocol: "dreggos-cipherclerk-v1";
   locked: boolean;
   simd128Active: boolean;
+  /** The loaded prover: threaded (`mt`) in a cross-origin-isolated page, else in-page (`st`). */
+  prover: ProverInfo | null;
   passkeySupported: boolean;
   apiBaseUrl: string;
   network: string | null;
@@ -65,6 +67,7 @@ export interface CipherclerkBridge {
 export interface CipherclerkHostBindings {
   api: DreggFiApi;
   getVault: () => VaultWasm | undefined;
+  getProver: () => ProverInfo | undefined;
   getDescriptor: () => WalletDescriptor | undefined;
   getNetwork: () => NetworkInfo | undefined;
   lockVault: () => void;
@@ -160,6 +163,7 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
         protocol: "dreggos-cipherclerk-v1",
         locked: !(activeVault && activeDescriptor),
         simd128Active: activeVault ? activeVault.simd128Active() : false,
+        prover: bindings.getProver() ?? null,
         passkeySupported: typeof PublicKeyCredential !== "undefined",
         apiBaseUrl: bindings.api.baseUrl,
         network: net?.network ?? null,

@@ -14,7 +14,7 @@ import {
   makeStandardNote, spendProofToJson,
 } from "./vault";
 import type {
-  DiscoveredNote, PoiWitnessInput, QuadPathStep, VaultInput, WalletDescriptor,
+  DiscoveredNote, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
 } from "./vault";
 import { installCipherclerkBridge } from "./cipherclerk";
 import {
@@ -107,7 +107,20 @@ function showResult(id: string, content: ResultContent): void {
 
 const api = new DreggFiApi(configuredApiBase());
 const modulePromise = VaultWasm.load();
-modulePromise.catch(() => undefined);
+let prover: ProverInfo | undefined;
+modulePromise.then((loaded) => {
+  prover = loaded.prover;
+  setText("prover-label", prover.mode === "mt"
+    ? `MT · ${prover.threads} threads`
+    : `ST · ${prover.simd128 ? "SIMD128" : "scalar"}`);
+  byId("prover-pill").title = prover.mode === "mt"
+    ? `Multi-threaded prover: ${prover.threads} threads per stage on ${prover.workers} shared-memory workers.`
+    : "Single-threaded prover in this page (multi-threading needs a cross-origin-isolated page).";
+  byId("prover-dot").classList.add("online");
+}, () => {
+  setText("prover-label", "PROVER · UNAVAILABLE");
+  byId("prover-dot").classList.add("offline");
+});
 
 let network: NetworkInfo | undefined;
 let syncState: SyncInfo | undefined;
@@ -263,8 +276,8 @@ async function syncNotes(): Promise<void> {
     const started = performance.now();
     const spineEnvelopes = next.spine?.envelopes ?? [];
     const found: OwnedNote[] = [
-      ...activeVault.scan(scope, next.envelopes).map((note) => ({ ...note, tree: "pool5_l1" as const })),
-      ...activeVault.scan(scope, spineEnvelopes).map((note) => ({ ...note, tree: "layerless_spine" as const })),
+      ...(await activeVault.scan(scope, next.envelopes)).map((note) => ({ ...note, tree: "pool5_l1" as const })),
+      ...(await activeVault.scan(scope, spineEnvelopes)).map((note) => ({ ...note, tree: "layerless_spine" as const })),
     ];
     for (const note of found) notes.set(`${note.tree}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
@@ -310,7 +323,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     await syncNotes();
   } catch (error) {
     if (vault) {
-      try { vault.clear(); } catch { /* Preserve the original failure. */ }
+      try { await vault.clear(); } catch { /* Preserve the original failure. */ }
     }
     vault = undefined;
     descriptor = undefined;
@@ -325,7 +338,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
 }
 
 function lockWallet(): void {
-  if (vault) vault.clear();
+  if (vault) vault.clear().catch((error: unknown) => toast(errorMessage(error), true));
   vault = undefined;
   descriptor = undefined;
   credentialId = "";
@@ -471,7 +484,7 @@ async function swap(event: SubmitEvent): Promise<void> {
     fillSecret = randomBytes(32);
     const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
     const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
-    const proof = activeVault.proveCoReceipt({
+    const proof = await activeVault.proveCoReceipt({
       depth, tier: 2, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
       orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
     });
@@ -542,7 +555,7 @@ async function send(event: SubmitEvent): Promise<void> {
   try {
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
     const asset = requireAsset(select("send-asset").value as AssetKey);
-    const recipient = activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
+    const recipient = await activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
     const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
     const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
     const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
@@ -558,13 +571,13 @@ async function send(event: SubmitEvent): Promise<void> {
     // Outputs land in the tree the settlement route inserts into; memos seal that tree's indices.
     const nextLeaf = BigInt(settlementMode === "direct_l1" ? network.leafCount : network.spineLeafCount);
     const memos = [
-      activeVault.sealMemo(recipient, out0, nextLeaf),
-      activeVault.sealMemo(activeDescriptor, out1, nextLeaf + 1n),
+      await activeVault.sealMemo(recipient, out0, nextLeaf),
+      await activeVault.sealMemo(activeDescriptor, out1, nextLeaf + 1n),
     ];
     busSalts = [randomBytes(32), randomBytes(32)];
     const activeBusSalts = busSalts;
     const joinSplitStarted = performance.now();
-    const proof = activeVault.proveJoinSplit({
+    const proof = await activeVault.proveJoinSplit({
       depth, tier: 2, poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
       outNotes: [out0, out1], recipient: new Uint8Array(32), relayer: network.relayer,
       relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
@@ -575,16 +588,16 @@ async function send(event: SubmitEvent): Promise<void> {
     const inputTree = treeSync(tree);
     const { cleanAssociationRoot, badGapRoot } = tree === "pool5_l1" ? network : inputTree;
     if (!cleanAssociationRoot || !badGapRoot) throw new Error(`The daemon must provide ${tree} clean_assoc_root and bad_gap_root.`);
-    const witnesses = inputs.map((item, index): PoiWitnessInput => {
+    const witnesses = await Promise.all(inputs.map(async (item, index): Promise<PoiWitnessInput> => {
       const realNote = real[index];
       if (!realNote) {
         const dummy = associationWitness([], undefined, true, activeBusSalts[index]!, poiDepth);
-        return { ...dummy, noteCommitment: activeVault.noteCommitment(item.note) };
+        return { ...dummy, noteCommitment: await activeVault.noteCommitment(item.note) };
       }
       return associationWitness(inputTree.associationWitnesses, realNote, false, activeBusSalts[index]!, poiDepth);
-    }) as [PoiWitnessInput, PoiWitnessInput];
+    })) as [PoiWitnessInput, PoiWitnessInput];
     const poiMode = select("poi-mode").value as "CleanInclusion" | "BadGapExclusion" | "Both";
-    const poiProofs = activeVault.provePoi({
+    const poiProofs = await activeVault.provePoi({
       depth: poiDepth, poolScope: scope, cleanAssociationRoot,
       badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
     });
@@ -643,13 +656,13 @@ async function inference(event: SubmitEvent): Promise<void> {
     if (!Number.isInteger(maxTicks) || maxTicks < 1 || maxTicks > 65535) throw new Error("Maximum ticks must be between 1 and 65,535.");
     if (!paywordChannel || paywordChannel.maxTicks !== maxTicks || paywordChannel.unitPrice !== unitPrice) {
       const tabId = randomBytes(32);
-      const payRoot = activeVault.openPaywordTab(tabId, scope, maxTicks, unitPrice);
+      const payRoot = await activeVault.openPaywordTab(tabId, scope, maxTicks, unitPrice);
       paywordChannel = { tabId, payRoot, nextTick: 1, maxTicks, unitPrice };
       setText("ai-channel-state", `Open · ${shortHash(payRoot)}`);
     }
     const channel = paywordChannel;
     if (channel.nextTick > channel.maxTicks) throw new Error("This PayWord channel is exhausted. Increase maximum ticks to open a new one.");
-    const tick = activeVault.emitPaywordTick(channel.tabId, channel.nextTick);
+    const tick = await activeVault.emitPaywordTick(channel.tabId, channel.nextTick);
     channel.nextTick += 1;
     setText("ai-tick-state", `Next tick ${channel.nextTick} / ${channel.maxTicks}`);
     const response = await api.paywordInference({
@@ -719,7 +732,7 @@ async function exportAuditKey(event: SubmitEvent): Promise<void> {
     const scopeDigest = new Uint8Array(await crypto.subtle.digest("SHA-256", asArrayBuffer(textBytes(`DreggFi audit scope: ${label}`))));
     const start = BigInt(input("audit-start").value);
     const end = BigInt(input("audit-end").value);
-    const exported = activeVault.exportScopedViewingKey({
+    const exported = await activeVault.exportScopedViewingKey({
       scope_id: bytesToHex(scopeDigest), epoch_start: start.toString(), epoch_end: end.toString(),
       allow_incoming: input("audit-incoming").checked, allow_outgoing: input("audit-outgoing").checked,
     });
@@ -780,6 +793,7 @@ input("endpoint-input").value = api.baseUrl;
 const cipherclerk = installCipherclerkBridge({
   api,
   getVault: () => vault,
+  getProver: () => prover,
   getDescriptor: () => descriptor,
   getNetwork: () => network,
   lockVault: lockWallet,

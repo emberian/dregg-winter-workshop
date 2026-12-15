@@ -17,6 +17,9 @@ alloc = []
 opcount = []
 # Count live heap bytes per prover phase (`memstat` module) with a counting global allocator.
 memstat = ["std"]
+# Shared-memory wasm (`wasm32-wasip1-threads`): run the `par` worker pool there too, with
+# `DSIG_THREADS` threads (the host sets it). Off, every wasm32 build is single-threaded.
+wasm-threads = ["std"]
 
 # `par` pins its workers to physical cores (`sched_getaffinity` / `sched_setaffinity`).
 [target.'cfg(target_os = "linux")'.dependencies]
