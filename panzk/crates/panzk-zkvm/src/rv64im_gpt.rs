@@ -9,7 +9,7 @@
 //!   `mmap_verified_proof_object_bus_sound`, `liftRv64BasicBlock_refines_steps`)
 //!
 //! Zero handwritten Rust circuit constraints: [`pinned_rv64im_gpt_program`] loads the canonical
-//! Lean-emitted 9-region `SVB6` book [`RV64IM_GPT_MMAP_SEMBOOK`] directly via
+//! Lean-emitted 10-region `SVB6` book [`RV64IM_GPT_MMAP_SEMBOOK`] directly via
 //! [`SemVmProgram::from_lean_book_bytes`] and proves executions in hiding `UniformPlan`
 //! `BinZkProfile::Standard128` (`BinTarget::Qrom128`) post-quantum zero-knowledge welded to
 //! [`dsig_slab::twist::UmemTwistCo`] and `.zolean` [`ZoleanCert`].
@@ -37,7 +37,7 @@ use crate::zolean::{
     ZoleanError, ZoleanExprKind, ZoleanFactRule, ZoleanFactStep, ZoleanLevelKind, ZoleanWitness,
 };
 
-/// Canonical Lean-emitted 9-region `SVB6` bytes of `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`.
+/// Canonical Lean-emitted 10-region `SVB6` bytes of `PanZk.Zkvm.Rv64ImGptMmap.rv64ImGptBook`.
 pub const RV64IM_GPT_MMAP_SEMBOOK: &[u8] =
     include_bytes!("../artifacts/rv64im/rv64im_gpt_mmap.sembook");
 
@@ -1918,7 +1918,7 @@ mod tests {
             mmap_proof_words8,
             1, // `PORTAL_TURBOSHAKE_POLY_MAC_V1`
             init_ram,
-            42_000, // guest secret `init_a0`
+            42_000, // guest `init_a0` is public in SemVmStatement.arg1
             0,
             BinZkProfile::Standard128,
             [0x77; 32],
@@ -1979,11 +1979,51 @@ mod tests {
         )
         .expect("Standard128 Qrom128 UniformPlan RV64IM+GPT+Mmap+Zolean proof must verify");
         let verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
+        // Compare the same serialized proof components as sem_vm_dreggos_profile.
+        // This subtotal excludes roots, public inputs, boundary claims and framing.
+        let [turn] = &cert.umem_chain.turns[..] else { panic!("expected one memory turn") };
+        let mut tw = dsig_binfield::wire::Writer::new();
+        turn.twist.twist.write_with(&mut tw, &turn.twist.twist.inner().to_bytes());
+        let ram = tw.finish().len();
+        let slab = turn.opening.to_bytes().len();
+        let boundaries: usize = cert.umem_chain.boundary_openings.iter().map(|b| b.to_bytes().len()).sum();
+        let vm = cert.sem_proof.to_bytes().len();
+        let theorem = cert.zolean_mmap_cert.to_bytes().len();
+        let crate::zolean::ZoleanProof::Zk(kernel) = &cert.zolean_mmap_cert.proof else {
+            panic!("expected a hiding theorem proof")
+        };
+        let opened = slab + boundaries + cert.sem_proof.opening.to_bytes().len() + kernel.opening.to_bytes().len();
         eprintln!(
-            "rv64im_gpt_mmap Standard128 (Qrom128 UniformPlan): steps={} prove={prove_ms:.1}ms verify={verify_ms:.1}ms sem_proof={}B",
-            trace.steps_executed,
-            cert.sem_proof.byte_len()
+            "rv64im_gpt_mmap Standard128 steps={} a0={} prove={prove_ms:.1}ms verify={verify_ms:.1}ms \
+             sem_proof={vm}B zolean={theorem}B twist={ram}B ram_opening={slab}B boundaries={boundaries}B \
+             proof_parts={}B of_which_openings={opened}B lanes={:?}",
+            trace.steps_executed, cert.final_a0, vm + theorem + ram + slab + boundaries,
+            cert.sem_proof.trace_shape.region_lane_vars
         );
+
+        // Test the same SemVM execution separately from the two other proofs.
+        let (ptr, arena) = pack_rv64_gpt_initial_arena(
+            &gpt,
+            3,
+            Some(4),
+            &expected_boot,
+            compress_rv64_umem_root(cert.pre_umem_root),
+            compress_rv64_umem_root(cert.post_umem_root),
+            &trace.step_hints,
+        );
+        let prog = pinned_rv64im_gpt_program().unwrap();
+        let exec = prog.execute(0, ptr, 42_000, 512, [0; 4], arena).unwrap();
+        assert_eq!(exec.statement, cert.sem_statement);
+        if std::env::var_os("RV64_PROFILE_OPENINGS").is_some() {
+            prog.profile_rv64_openings(&exec);
+        }
+        match prog.prove_zk_compact20(&exec, [0x67; 32]) {
+            Ok(proof) => prog.verify_zk_compact20(&exec.statement, &proof).unwrap(),
+            Err(SemVmError::Prove(reason)) if reason == "zk commit: TableSize" => {
+                eprintln!("rv64im_gpt_mmap exceeds the Compact20 table");
+            }
+            Err(err) => panic!("unexpected Compact20 failure: {err:?}"),
+        }
 
         // REVIEW_05 #6 negative tooth: wrong expected ELF/GPT digest must be rejected!
         let mut wrong_prog_gpt = expected_prog_gpt;
@@ -2033,10 +2073,36 @@ mod tests {
     #[test]
     fn rv64im_static_basic_block_lifter_and_ragged_zero_bits_standard128() {
         let prog = pinned_rv64im_gpt_program().unwrap();
+        let start = std::time::Instant::now();
         let (stmt, proof) = prove_static_lifted_bb_zk(5, 3, BinZkProfile::Standard128, [0x99; 32])
             .expect("static lifted basic block R_8 must prove in Standard128");
+        let prove = start.elapsed();
+        let start = std::time::Instant::now();
         prog.verify_zk_with_mode(&stmt, BinZkProfile::Standard128, ZkPcsMode::Uniform, &proof)
             .expect("static lifted basic block R_8 must verify in Standard128");
+
+        let verify = start.elapsed();
+        eprintln!(
+            "rv64_static_lift Standard128 ops=8 prove={prove:.2?} verify={verify:.2?} sem_proof={}B of_which_opening={}B",
+            proof.to_bytes().len(), proof.opening.to_bytes().len()
+        );
+
+        let start = std::time::Instant::now();
+        let exec = prog.execute(8, 5, 3, 16, [0; 4], vec![0; 4]).unwrap();
+        assert_eq!(exec.statement, stmt);
+        let compact = prog.prove_zk_compact20(&exec, [0x51; 32]).unwrap();
+        let prove = start.elapsed();
+        let start = std::time::Instant::now();
+        prog.verify_zk_compact20(&stmt, &compact).unwrap();
+        let verify = start.elapsed();
+        let mut wrong = stmt.clone();
+        wrong.settled_root[0] ^= 1;
+        assert!(prog.verify_zk_compact20(&wrong, &compact).is_err());
+        assert!(compact.to_bytes().len() < proof.to_bytes().len());
+        eprintln!(
+            "rv64_static_lift Compact20 ops=8 prove={prove:.2?} verify={verify:.2?} sem_proof={}B of_which_opening={}B",
+            compact.to_bytes().len(), compact.opening.to_bytes().len()
+        );
 
         // Ragged isolation: `R_0..R_7` are all `None` (`0` committed bits!):
         for r_id in 0..8 {

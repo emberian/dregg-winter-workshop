@@ -1,10 +1,70 @@
 # Where do the bytes go?
 
-A design map for the December 14 workshop. Each experiment below changes a
+A design map for the December 15 workshop. Each experiment below changes a
 different part of the service. The [atlas](../map/MAP.md) follows how a
 local proof becomes an authorized state transition. [Chapter 13](../manual/ch13-verifiable-inference-and-zoda.typ)
 explains verification of inference. The question here is how much evidence
 has to cross each boundary.
+
+## What does it cost to accept one result?
+
+* **Native Dregg.** In [public conservation](../../panzk/crates/panzk-zkvm/examples/conservation_batch.rs)
+  the verifier already has all 27 words (216 B). Reconstructing the
+  witness and running the pinned circuit took 0.258 ms per turn. Sixteen
+  separate Standard128 proofs consumed 1,896,560 B and 73 ms to check.
+  The joint proof took 476,008 B and 37.1 ms, including 207,800 B for its
+  opening. Direct checking costs about 4.1 ms for sixteen. It covers only
+  public conservation. Private legs, state and authorization still need
+  evidence. [Spine](../../panzk/crates/panzk-zkvm/src/layerless_spine.rs)
+  now checks the envelope and anchor before using Bushel's proof check
+  once per CoReceipt or batch.
+* **Programs.** [SemVM and the RISC-V interpreter](rv64-execution.md)
+  account separately for execution, mutable memory and mapped theorems.
+  [The comparison with Jolt and SP1](zkvm-comparison.md) describes how
+  the machines organize the work. No matched speed comparison yet.
+* **Ethereum.** The [SEAL comparison](../../dreggference/evm/COMPARISON.md)
+  includes both immediate verification and checkpoint budgets. The
+  [opening experiments](recursive-proof-budget.md#where-bilinear-compression-helps)
+  use the full two-input private payment on the native verifier. Ethereum
+  still lacks its complete verifier.
+* **Solana.** The [LiteSVM payout tests](../../dreggference/crates/dreggference-sdk/tests/svm_spine_vault.rs)
+  use different statements. Count initializing, growing, uploading and
+  freezing the proof account plus every verification crank. The table
+  reports the first proof per test, excluding key registration, anchoring,
+  finalization and replay controls. A transaction here means one harness
+  submission. Check network packet sizes separately before extrapolating.
+
+| Payout route | Proof / account bytes | Setup tx | Cranks | Total CU before payout | Payout CU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pool | 192,006 / 456,750 | 56 | 71 | 56,764,985 | 19,776 |
+| Prefix spine | 193,096 / 457,840 | 56 | 67 | 53,320,488 | 42,148 |
+
+**Public inference.** The [projection test](../../dragons-breath/crates/dragons-breath-condenser/tests/proved_projection.rs)
+uses six local TCP workers for the first 24 × 16 integer up projection of
+a synthetic language model. One run returned five droplets in 7.63 ms.
+The workers received 384 B and returned 48,372 B for a 96 B result.
+The host proved the returned trace in 3.65 ms. The adjoint proof reported
+3,309 B and verified in 0.119 ms. The graph exposes its inputs alongside
+its outputs so the verifier checks the agreed input as well. This public
+TestFast demo excludes startup, worker attribution, dequantization and
+the rest of inference. A next demo can connect the [same job](paid-resumption.md)
+to an authorized cell, let a user or agent cancel or replay it, and
+record one accepted effect.
+
+Reproduce from the workspace root with a fresh directory for the SBF
+programs. The compiler reported stack frame diagnostics in the q45
+and q49 radix-8 negacyclic multipliers outside these payout paths.
+
+```sh
+export DSIG_THREADS=2 CARGO_BUILD_JOBS=2
+cargo run --offline --locked --profile test -p panzk-zkvm --example conservation_batch
+cargo test --offline --locked -p dragons-breath-condenser --test proved_projection -- --nocapture
+sbf=$(mktemp -d)
+cargo-build-sbf --arch v3 --manifest-path dreggference/crates/dreggference-program/Cargo.toml --sbf-out-dir "$sbf"
+cargo-build-sbf --arch v3 --manifest-path dsig-v2/crates/dsig-solana-sbf/Cargo.toml --sbf-out-dir "$sbf"
+export DREGG_PROGRAM_SO="$sbf/dreggference_program.so" DSIG_SOLANA_SBF_SO="$sbf/dsig_solana_sbf.so"
+cargo test --offline --locked -p dreggference-sdk --test svm_spine_vault -- --test-threads=1 keyless_vault_funds a_vault_on_the_prefix --nocapture
+```
 
 ## What is fixed before the challenge?
 
@@ -17,38 +77,6 @@ has to cross each boundary.
 | Same public linear map or a low-dimensional family | [Recover lattice cross terms from the commitments](lattice-cross-terms.md) | The decoder still hands the ordinary proof to the verifier. Count fresh commitments and statement data. |
 | A memory window | [Virtual snapshots](tensor-openings.md#3-make-time-a-coordinate-of-memory) | Valid writes, hiding and all boundaries independently consumed by other parties. |
 | A funded root and its occupancy | [Compact note locks and hidden block selection](shielded-computation.md) | Same nullifier over every spending route, atomic successor insertion and an exit under churn. |
-
-## Two separate choices for a stranger's payment
-
-One decision concerns **when the recipient can rely on the money**. A
-second concerns **what authorizes that payment**. A user can want an
-independently provable result and still wait for a checkpoint. A client
-can also choose to send an ordinary payment that settles immediately.
-
-| Authorization | Immediate Ethereum validity | Local acceptance, checkpoint later |
-| --- | --- | --- |
-| Client releases a payment or tick | Verify the spend or funded channel close at the point of collection. The client can still withhold a tick. | Verify the funded reservation and latest cumulative claim locally. Retain the evidence needed for collection if the client disappears. |
-| Proof of a delivered correct result | Verify the bound computation, delivery condition and spend together. The worker should be able to submit alone. | Make the reservation non-revocable through the collection window. Preserve the worker's proof and recovery data until the checkpoint or unilateral exit. |
-
-The [two-service calculation](../../dreggference/evm/COMPARISON.md)
-prices the payment side. Immediate JSPQ would send 94,404 B for a
-3,771,660 gas floor. A hypothetical 4,648 B signed order alone costs
-206,920 gas at the all-nonzero floor. Each note still needs a unique
-order key and authorization of the full order, neither checked by today's
-circuit. Posting the same proof for availability with that order costs
-3,935,580 gas at minimum. For an eight-order checkpoint targeting one
-million gas per payment and off-chain proof delivery, 6,344,640 gas
-remains for all checkpoint calls **before** order execution. These are
-budgets. Neither proposal has a complete verifier and exit path here.
-
-A decisive test for local acceptance is two hops followed by an exit
-with both senders and the operator offline. Measure the data retained,
-the amount of history revealed and the worst-case cost to exit. For the
-[paid inference test](paid-resumption.md), cancel one of two sibling jobs,
-restart and deliver a late answer. Only the live form may resume. Never
-reissue an already released cumulative tick on restart. A local scheduler's
-replenishing time budget and an escrow's finite balance have different
-lifetimes.
 
 ## One real encrypted projection
 
