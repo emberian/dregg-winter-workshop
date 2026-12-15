@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Price native hiding layouts from fp_pcs or composed verifier trace logs."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def samples(log):
+    """Use post-execution lengths when available, and check the reported tiled total."""
+    rows = log.read_text().splitlines()
+    bits = None
+    for i, line in enumerate(rows):
+        header = re.search(r"child PCS shape \[\d+, (\d+),", line)
+        if header:
+            bits = int(header[1])
+        trace = re.search(r"(bank-aware child PCS Ok,|COMPOSED status=Ok,|inline PCS) arena=(\d+) (?:activations|lanes)=\[([0-9, ]+)\]", line)
+        if not trace:
+            continue
+        if trace[1] == "inline PCS":
+            yield "composed", "fp_with_leaf.sembook", trace[2], trace[3], "-"
+        elif trace[1].startswith("COMPOSED"):
+            yield "composed", "fixed_point_semvm_verifier.sembook", trace[2], trace[3], "-"
+        else:
+            post = re.match(r"opening verifier post-execution words=(\d+)", rows[i + 1]) if len(rows) > i + 1 else None
+            j = i + (3 if post else 2)
+            live = re.match(r"live committed words=(\d+)", rows[j]) if j < len(rows) else None
+            if not live or bits is None:
+                raise ValueError(f"incomplete PCS diagnostics at {log}:{i+1}")
+            yield str(bits), f"q{bits}.sembook", post[1] if post else trace[2], trace[3], live[1]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path, help="local diagnostic log (one test thread)")
+    parser.add_argument("--books", type=Path, help="emitted books (default log directory)")
+    parser.add_argument("--binary", type=Path, help="prebuilt profile_recursive_shape example")
+    parser.add_argument("--input", help="filter by input bit_vars, or 'composed'")
+    parser.add_argument("--bank-cap", type=int, help="price a public bank-lane ceiling and one repeated disabled lane")
+    parser.add_argument("--arena-cap", type=int, help="price a public Arena ceiling in words with a zero suffix")
+    args = parser.parse_args()
+    traces = [r for r in samples(args.log) if args.input in (None, r[0])]
+    if not traces:
+        parser.error("no matching activation vectors")
+    if len(traces) != 1 and (args.bank_cap is not None or args.arena_cap is not None):
+        parser.error("select one trace with --input when specifying cap")
+    binary = args.binary
+    if not binary:
+        root = Path(__file__).resolve().parents[1]
+        target = os.environ.get("CARGO_TARGET_DIR", "target")
+        subprocess.run(["cargo", "build", "--locked", "--offline", "-j2", "-p", "panzk-zkvm",
+                        "--example", "profile_recursive_shape"], cwd=root, check=True)
+        binary = root / target / "debug/examples/profile_recursive_shape"
+    for name, book, arena, counts, live in traces:
+        print(f"{name} input, arena={arena}, bank_cap={args.bank_cap}, arena_cap={args.arena_cap}", flush=True)
+        subprocess.run([binary, (args.books or args.log.parent) / book, arena, counts.replace(" ", ""),
+                        live,
+                        str(args.bank_cap) if args.bank_cap is not None else "-",
+                        str(args.arena_cap) if args.arena_cap is not None else "-"], check=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
+        sys.exit(str(error))

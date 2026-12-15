@@ -1454,6 +1454,15 @@ impl SemTraceShape {
     }
 }
 
+/// One run in the standard hiding schedule. The shared-batch count
+/// prices the experimental schedule with the same trace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SemMaskCost {
+    pub family: &'static str,
+    pub slots: usize,
+    pub experimental_shared_slots: usize,
+}
+
 /// Complete native execution trace of a [`SemVmProgram`], ready for 1-pass SIMD table assembly.
 #[derive(Clone, Debug)]
 pub struct SemExecution {
@@ -1771,6 +1780,11 @@ macro_rules! visit_hidden {
         visit_hidden!(@group $cos, $proof, $visit, 7, aligned, "aligned_link");
         $visit!(8, &$cos.wiring, &$proof.wiring, "wiring");
         visit_hidden!(@group $cos, $proof, $visit, 9, channels, "channel");
+    }};
+    (@group $cos:ident, without_messages, $visit:ident, $tag:tt, $field:ident, $label:literal) => {{
+        for co in $cos.$field.as_slice() {
+            $visit!($tag, co, (), $label);
+        }
     }};
     (@group $cos:ident, $proof:ident, $visit:ident, $tag:literal, $field:ident, $label:literal) => {{
         let runs = $cos.$field.as_slice();
@@ -4488,6 +4502,33 @@ impl SemVmProgram {
         let shape = self.compute_shape(exec, true, false);
         self.validate_shape(&shape, true)?;
         Ok(self.build_zk_systems_and_layout(&shape, false)?.layout)
+    }
+
+    /// Mask slots in verifier order for the standard hiding schedule.
+    /// Excludes the `2 * bit_vars` ClaimBatch slots added by the uniform
+    /// planner. This uses only shape and statement, without proving.
+    pub fn zk_mask_slots(&self, exec: &SemExecution) -> Result<Vec<SemMaskCost>, SemVmError> {
+        let shape = self.compute_shape(exec, true, false);
+        self.validate_shape(&shape, true)?;
+        let plan = self.build_zk_systems_and_layout(&shape, false)?;
+        let cos = self.hidden_coprocessors(&plan, &exec.statement, &shape, None)?;
+        let mut costs = Vec::new();
+        macro_rules! collect_slots {
+            (3, $co:expr, $message:expr, $label:expr) => {{
+                let shared = (*$co).clone().experimental_shared_batches();
+                costs.push(SemMaskCost {
+                    family: $label,
+                    slots: ($co).hidden_shape(&plan.layout).slots().max(1),
+                    experimental_shared_slots: shared.hidden_shape(&plan.layout).slots().max(1),
+                });
+            }};
+            ($tag:expr, $co:expr, $message:expr, $label:expr) => {{
+                let slots = ($co).hidden_shape(&plan.layout).slots().max(1);
+                costs.push(SemMaskCost { family: $label, slots, experimental_shared_slots: slots });
+            }};
+        }
+        visit_hidden!(cos, without_messages, collect_slots);
+        Ok(costs)
     }
 
     /// Prove a hiding zero-knowledge [`SemVmZkProof`] under the default [`ZkPcsMode::Uniform`]
@@ -8311,6 +8352,12 @@ mod tests {
         native.unwrap();
         let (recorded, prefix) = with_duplex_tap(|| prog.verify_zk_and_record(&exec.statement, profile, &proof));
         let trace = recorded.unwrap();
+        let costs = prog.zk_mask_slots(&exec).unwrap();
+        assert_eq!(costs.len(), trace.coprocessors.len());
+        for (cost, run) in costs.iter().zip(&trace.coprocessors) {
+            assert_eq!(cost.slots, (run.sends + 3 * run.products).max(1));
+            assert!(cost.experimental_shared_slots <= cost.slots);
+        }
         assert_eq!(trace.snapshot_call_idx + 1, prefix.calls.len());
         assert!(full.calls.starts_with(&prefix.calls));
         assert!(full.squeezed.starts_with(&prefix.squeezed));
