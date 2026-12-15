@@ -7,13 +7,15 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
-const rowLab = process.argv.includes("--row");
+const settle = process.argv.includes("--settle");
+const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
 const tier = standard ? "Standard128" : "Everyday80";
-const fillOnly = process.argv.includes("--fill-only");
+const fillOnly = settle || process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
+if (settle && withdrawFill) throw new Error("--settle exercises payment and exit together.");
 if (terminalOnly && (rowLab || withdrawFill)) throw new Error("Row and withdrawal checks require the browser.");
 if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
 
@@ -50,7 +52,7 @@ try {
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
   const transact = async (data, value, target) => {
-    const hash = await rpc("eth_sendTransaction", { from, ...(target ? {to:target} : {}), data, value, gas: "0x700000" });
+    const hash = await rpc("eth_sendTransaction", { from, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000" });
     for (let attempt = 0; attempt < 100; attempt++) {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
@@ -76,7 +78,7 @@ try {
   const fixed = evmHex("test/fixtures/jsp2-statement.bin");
   const descriptor = fixed.slice(445 * 2, 477 * 2);
   if (!fillOnly) await terminalChecks(send, descriptor, fixed, deploy);
-  if (!terminalOnly) await browserChecks(send, descriptor, deploy);
+  if (!terminalOnly) await browserChecks(send, descriptor, deploy, transact);
 } finally {
   local.kill();
   await browser?.close();
@@ -108,10 +110,13 @@ async function terminalChecks(send, descriptor, fixed, deploy) {
   }
 }
 
-async function browserChecks(send, descriptor, deploy) {
+async function browserChecks(send, descriptor, deploy, transact) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   to = await deploy("DreggFiVault");
-  await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,456,789,1,2,3600].map(word).join(""));
+  const rows = settle && await (await import("./row-settle.mjs")).deployRows({
+    tier,deploy,transact,rpc,sig,word,tail
+  });
+  await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
   vite = await createServer({server:{ port: 0, host: "127.0.0.1", strictPort: false }});
   await vite.listen();
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
@@ -149,6 +154,8 @@ async function browserChecks(send, descriptor, deploy) {
   let {page, owner} = await reopen(17);
   const recipient = await reopen(23);
   assert.notEqual(recipient.owner, owner);
+  // The recipient retains the invoice it issued before the sender proved.
+  const invoiceSalt = await recipient.page.evaluate(() => [...crypto.getRandomValues(new Uint8Array(24))]);
   await recipient.page.context().close();
   const deposit = async (i, publish = false) =>
     send(sig(`depositEth${publish ? "AndCommit" : ""}(bytes32,bytes32,bytes24)`) + owner + word(0)
@@ -198,7 +205,7 @@ async function browserChecks(send, descriptor, deploy) {
   const [event] = events;
   const publishGas = await send(sig("commitRoot()"));
   await deposit(3); // unpublished tail must not affect either path
-  const result = await page.evaluate(async ({address, event, payee, schedule, rowLab, withdrawFill}) => {
+  const result = await page.evaluate(async ({address, event, payee, schedule, rowLab, withdrawFill, invoiceSalt}) => {
     const { readEvmSnapshot, recoverEvmTargetNote } = await import("/src/evm-snapshot.ts");
     const { bytesToHex, randomBytes } = await import("/src/encoding.ts");
     const { vault, ownerRoot } = window.fixture;
@@ -247,13 +254,13 @@ async function browserChecks(send, descriptor, deploy) {
           recipient:new Uint8Array(20).fill(0x56), withdrawal:100n,
         } : {
           inputs: s.paths.map((path, index) => ({ index, path, note:index === 0 ? note(100n,1) : received.note })),
-          outputs:[{...note(150n,4), ownerRoot:new Uint8Array(payee)},note(45n,5),note(5n,6)],
+          outputs:[{...note(150n,4), salt:new Uint8Array(invoiceSalt), ownerRoot:new Uint8Array(payee)},note(45n,5),note(5n,6)],
           recipient:new Uint8Array(20), withdrawal:0n,
         }), memoHash: randomBytes(32),
       }, schedule, rowLab);
       return {candidate:bytesToHex(received.leaf), recoveryMs, proofMs:performance.now()-proofStart, statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
     } finally { await vault.clear(); vault.dispose(); }
-  }, {address:to, event, schedule, rowLab, withdrawFill, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
+  }, {address:to, event, schedule, rowLab, withdrawFill, invoiceSalt, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
   if (process.env.SOLANA_FILL_OUT) {
     writeFileSync(process.env.SOLANA_FILL_OUT, Buffer.concat([...orderBytes, Buffer.from(retainedOrder),
       ...[...event.topics,event.data].map(x => Buffer.from(x.slice(2),"hex"))]), {flag:"wx"});
@@ -265,7 +272,7 @@ async function browserChecks(send, descriptor, deploy) {
   assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
   // Independently reconstruct the JSP2 transcript input inside the EVM.
   // The raw statement result cannot be used as a vault receipt.
-  const front = await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
+  const front = rows.front || await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
   const vk = descriptor;
   const envelope = result.statement + result.proof;
   const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
@@ -281,6 +288,44 @@ async function browserChecks(send, descriptor, deploy) {
   assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
   if (process.env.ROW_BROWSER_ENVELOPE && rowLab) {
     writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
+  }
+  if (settle) {
+    await page.context().close();
+    const transfer = await rows.spend(to,result);
+    const publication = await send(sig("commitRoot()"));
+    console.log(JSON.stringify({tier,transfer,publication}));
+    const buyer = await reopen(23);
+    assert.equal(buyer.owner,recipient.owner);
+    const exit = await buyer.page.evaluate(async ({address,invoiceSalt,schedule})=>{
+      const {readEvmSnapshot} = await import("/src/evm-snapshot.ts");
+      const {bytesToHex,randomBytes} = await import("/src/encoding.ts");
+      const {vault,ownerRoot} = window.fixture;
+      const asset=new Uint8Array(32);
+      const note={ownerRoot,amount:150n,salt:new Uint8Array(invoiceSalt)};
+      const cm=await vault.evmCommitment(asset,note);
+      const s = await readEvmSnapshot({request:window.snapshotRpc},vault,address,0n,{invoice:cm});
+      if (s.state!=="verified") throw new Error("Expected a published payment");
+      if (bytesToHex(cm)!==bytesToHex(s.commitments[0])) throw new Error("Wrong invoice");
+      const empty=()=>({ownerRoot,amount:0n,salt:randomBytes(24)});
+      const {statement,digest,proofBytes}=await vault.proveEvm({
+        poolScope:s.poolScope,root:s.root,asset,
+        inputs:[{index:s.indices[0],path:s.paths[0],note},{index:0,path:s.paths[1],note:empty(),dummy:true}],
+        outputs:[empty(),empty(),empty()],withdrawal:150n,
+        recipient:new Uint8Array(20).fill(0x56),memoHash:randomBytes(32),
+      },schedule,true);
+      return {statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)};
+    },{address:to,invoiceSalt,schedule});
+    await buyer.page.context().close();
+    const destination="0x"+"56".repeat(20);
+    const balance = async a=>BigInt(await rpc("eth_getBalance",a,"latest"));
+    const before=await balance(destination);
+    const held=await balance(to);
+    const withdrawal=await rows.spend(to,exit);
+    assert.equal(await balance(destination)-before,150n);
+    assert.equal(held-await balance(to),150n);
+    console.log(JSON.stringify({tier,settled:true,paidWei:150,transfer,publication,withdrawal,
+      gas:transfer.gas+publication+withdrawal.gas,proofBytes:[result.bytes,exit.proof.length/2]}));
+    return;
   }
   console.log(JSON.stringify({chrome:browser.version(), tier, schedule, rowLab, withdrawFill, syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
     candidate:result.candidate, fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,

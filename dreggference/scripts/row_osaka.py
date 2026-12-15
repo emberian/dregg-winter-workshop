@@ -1,4 +1,4 @@
-"""Measure linked, partial EVM checks in a fresh local Osaka Anvil."""
+"""Measure staged proof verification in a fresh local Osaka Anvil."""
 import json
 import socket
 import subprocess
@@ -10,16 +10,16 @@ def word(n):
     return n.to_bytes(32, 'big')
 
 
-def calldata(sig, *parts):
+def calldata(sig, *parts, fixed=b''):
     selector = bytes.fromhex(subprocess.check_output(['cast', 'sig', sig], text=True).strip()[2:])
     offsets, tails = bytearray(), bytearray()
     for part in parts:
-        offsets.extend(word(32*len(parts) + len(tails)))
+        offsets.extend(word(len(fixed) + 32*len(parts) + len(tails)))
         tails.extend(word(len(part)) + part + bytes(-len(part) % 32))
-    return selector + offsets + tails
+    return selector + fixed + offsets + tails
 
 
-def measure(root, evm, envelope, profile, load, compact, hint):
+def measure(root, evm, envelope, profile, load, compact, hint, blocks):
     proof = load('proof')
     assert envelope[352:] == proof
     tree = load('tree')
@@ -33,7 +33,8 @@ def measure(root, evm, envelope, profile, load, compact, hint):
     assert proof[23392:25952] == compact[-2560:]
     assert proof[26384:44624] == load('y')
     assert proof[-8:] == bytes(8)
-    first = calldata('start(bytes,bytes)', envelope[:352+44624], compact[984:-2560])
+    prefix = envelope[:352+44624]
+    first = calldata('prepare(bytes)',prefix)
 
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -80,22 +81,20 @@ def measure(root, evm, envelope, profile, load, compact, hint):
             front = 'RowStatementEveryday' if profile == 'Everyday80' else 'RowStatement'
             deploy = 0
             addresses = bytearray()
-            for name in [front, front.replace('Statement', 'Prefix'), 'RowBind', 'RowScalar', 'RowFunctional', 'RowTree', 'RowFold']:
+            for name in [front, front.replace('Statement', 'Prefix'), 'RowBind', 'RowScalar', 'RowFunctional', 'RowTree', 'RowFold','RowPage']:
                 receipt = send((evm / f'artifacts/{name}.init.bin').read_bytes())
                 address = receipt['contractAddress']
                 assert rpc('eth_getCode', address, 'latest') == '0x'+(evm / f'artifacts/{name}.bin').read_bytes().hex()
                 addresses.extend(word(int(address, 16)))
                 deploy += int(receipt['gasUsed'], 16)
+            opening = json.loads((root / 'out/RowStages.sol/RowOpening.json').read_text())['bytecode']['object']
+            receipt=send(bytes.fromhex(opening[2:])+addresses[-96:-32])
+            deploy+=int(receipt['gasUsed'],16)
+            addresses=addresses[:-96]+word(int(receipt['contractAddress'],16))+addresses[-32:]
             code = json.loads((root / 'out/RowStages.sol/RowStages.json').read_text())['bytecode']['object']
             receipt = send(bytes.fromhex(code[2:]) + addresses)
             target = receipt['contractAddress']
             deploy += int(receipt['gasUsed'], 16)
-            begin = send(first, target)
-            frame = bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
-            fs = frame + proof[25960:26360] + proof[-16:-8]
-            assert fs == load('fs')
-            second = calldata('finish(bytes,bytes,bytes,bytes)', tree, fs, proof[26384:44624], hint)
-
             def reject(data):
                 try:
                     rpc('eth_call', {'to':target, 'data':'0x'+data.hex()}, 'latest')
@@ -105,20 +104,39 @@ def measure(root, evm, envelope, profile, load, compact, hint):
                     raise
                 raise AssertionError('unexpected stage acceptance')
 
-            changed = bytearray(second)
-            changed[4+128+32] ^= 1
-            reject(changed)
             def continuation(receipt):
                 raw = bytes.fromhex(receipt['logs'][-1]['data'][2:])
                 assert int.from_bytes(raw[:32], 'big') == 32
                 return raw[64:64+int.from_bytes(raw[32:64], 'big')]
 
+            gas, sizes = [], []
+            def advance(data):
+                receipt = send(data,target)
+                gas.append(int(receipt['gasUsed'],16))
+                sizes.append(len(data))
+                return receipt
+
+            state=continuation(advance(first))
+            digest=state[32:64]
+            for i,block in enumerate(blocks):
+                data=calldata('step(bytes,bytes)',state,block)
+                if i==0:
+                    reject(calldata('step(bytes,bytes)',state,block[:-1]+bytes([block[-1]^1])))
+                state=continuation(advance(data))
+                print('page',i+1,gas[-1],flush=True)
+            assert state[1080:1120]==compact[984:1024] and state[1120:]==compact[1032:-2560]
+            slots=state[1120:]
+            begin=advance(calldata('start(bytes,bytes)',state,prefix))
+            frame=bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
+            fs=frame+proof[25960:26360]+proof[-16:-8]
+            assert fs==load('fs')
+            second=calldata('finish(bytes32,bytes,bytes,bytes,bytes)',tree,fs,proof[26384:44624],hint,fixed=digest)
+            changed=bytearray(second)
+            changed[4+160+32]^=1
             reject(second)
-            gas = [int(begin['gasUsed'], 16)]
-            sizes = [len(first)]
-            state = continuation(begin)
+            state=continuation(begin)
             for sig, args in [
-                ('bank(bytes,bytes,bytes)', [compact[1032:-2560], load('y')]),
+                ('bank(bytes,bytes,bytes)', [slots, load('y')]),
                 ('seed(bytes)', []),
                 ('basis(bytes)', []),
                 ('project(bytes,bytes)', [load('y')]),
@@ -137,7 +155,7 @@ def measure(root, evm, envelope, profile, load, compact, hint):
             reject(second)
             gas.append(int(end['gasUsed'],16))
             sizes.append(len(second))
-            print(json.dumps(dict(osakaPartial=True, settled=False, profile=profile, deploymentGas=deploy,
+            print(json.dumps(dict(osakaVerified=True, settled=False, profile=profile, deploymentGas=deploy,
                                   calldata=sizes, gas=gas, totalGas=sum(gas))))
         finally:
             node.terminate()

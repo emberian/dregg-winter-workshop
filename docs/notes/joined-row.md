@@ -1,53 +1,102 @@
-# One payment fixture through the EVM row opening
+# Browser payment and independent withdrawal on Osaka Anvil
 
-## Browser proofs and derived row functional, December 15
+The local Lean vault accepted a fresh browser JoinSplit and paid 150 wei
+to the recipient on a second proof. The sender used a 100 wei deposit
+and a 100 wei target fill. Its outputs were 150 wei for the invoice,
+45 wei change and 5 wei in the fee slot. The receipt check, nullifier
+writes, leaf insertions and ETH exit ran on Osaka Anvil with the normal
+transaction limit. The Solana terms in this rehearsal are synthetic.
 
-The browser now produces the experimental row proof with fresh Web Crypto
-entropy. A separate native process verifies the statement and proof before
-exporting diagnostic fixtures. The recipient can reopen a separate identity
-and prove withdrawal of a public target fill. Private payment outputs still
-await vault acceptance and publication before they can be spent.
+The recipient issued an invoice before proving, retained its amount and
+random salt, and closed its browser context. After the sender closed and
+the relayer submitted the transfer and published the root, a fresh context
+reopened the recipient's test identity. It found the commitment locally
+among the published leaves, rebuilt the authentication path, and proved
+withdrawal with a zero dummy second input. The harness checked both the
+recipient's +150 and the vault's −150 wei balance deltas.
 
-Lean-emitted RowPrefix derives all 264 upstream transcript pairs from the
-statement and proof. Its fixed port addresses come from the existing Lean
-JSP2 descriptor, compressed into 972 bytes of runs. RowBind expands 578 bank
-coefficients into 2,890 addressed terms, checks the lane equation and derives
-eta, alpha, initial sigma and the row frame. RowFunctional computes the bank
-contribution and the binary map directly against Y, without supplied h.
+| Profile | Transfer | Root publication | Withdrawal | Total gas | Peak tx |
+|---|---:|---:|---:|---:|---:|
+| Everyday80 | 267,145,437 | 76,021 | 267,215,185 | 534,436,643 | 14,169,612 |
+| Standard128 | 268,214,106 | 76,021 | 268,320,054 | 536,610,181 | 14,169,636 |
 
-Six linked local Osaka transactions passed on three browser proofs. The
-continuation bytes are public event data authenticated by stage-specific
-hashes. Altered continuations and repeated finalization are rejected.
+Each spend uses 28 verification transactions and one vault transaction.
+The two spends and publication total 59 transactions. Everyday80 proofs
+were 77,456 and 77,408 bytes. Including continuation transport, programs
+and opening hints, the two spends used 1,529,492 and 1,529,428 calldata
+bytes. The final vault calls cost 117,280 and 176,631 gas. Standard128
+proofs were 86,672 and 87,824 bytes. Totals include calldata, logs, the
+stage registry and vault effects. Deployment, funding, earlier publications
+and unrelated deposits used to exercise root changes are separate.
+Fresh entropy changes the proof, tree size and gas.
 
-| Browser scenario | Native proof bytes | Six partial receipts, total gas |
-| --- | ---: | ---: |
-| Everyday80 transfer | 77,072 | 57,329,018 |
-| Everyday80 independent public-fill withdrawal | 76,880 | 57,323,881 |
-| Standard128 transfer | 87,680 | 58,437,379 |
+## Reproduce
 
-These receipts include transaction calldata, log writes and continuation
-checks. The peak was 14,170,144 gas. Deployment is separate. The receipts exclude
-vault state changes and the unresolved public circuit evaluations. The Solidity stage driver has no vault receipt
-selector and cannot authorize a spend.
+Use the local Rust, Lean, Foundry, Chrome, Playwright and web dependencies
+described in the [wallet instructions](../../dreggference/web/README.md).
+Emit the following contracts from the repository root if needed.
 
-The next Lean stage, RowSlots, reconstructs all 578 coefficients from replayed
-challenges, seven product openings and eleven still-supplied public terminal
-coefficients. Its 860 extension multiplications follow a fixed compiled
-arithmetic schedule. It matches the native coefficients in all three
-browser fixtures. Changing a terminal changes the derived coefficients.
-The six-transaction driver still supplies the reduced bank and its residual.
+```sh
+(cd dreggference/lean && export LEAN_NUM_THREADS=2 &&
+  lake build Dreggference.Evm.EmitMain &&
+  for name in DreggFiVault RowStatementEveryday RowStatement RowPrefixEveryday RowPrefix RowPage RowBind RowScalar RowFunctional RowTree RowFold RowSlots RowWord; do
+    lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
+  done)
+(cd dreggference/web && DSIG_THREADS=2 CARGO_BUILD_JOBS=2 npm run build:wasm)
+(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
+```
 
-RowWord checks the digest of the fixed 23,078-byte public WordAnd program
-compiled by Solana from the Lean JSP2 circuit descriptor. Its 2,178 products
-and equality-table construction derive the constant contribution and
-terminal weight from replayed challenges. Forge checks both outputs against
-a Python wire-field evaluator, checks the terminal weight against the native
-bank and rejects a changed program. This isolated call uses 29.53M gas.
-It needs a cheaper evaluation or bounded stages to fit Osaka. The
-remaining EVM work includes wiring, Keccak, pointer and claim-batch public
-evaluations, deriving the residual and connecting the verified statement
-to vault state. Solana's `row_bank` derives the whole bank and residual,
-and its separate SOL ledger now spends browser proofs after reopening.
+Add `--standard128` for the stronger control. The local relayer reuses
+the scoped Rust test exporter to reconstruct leaves and prepare quotient
+hints. Set `ROW_TEST_BINARY` to a warm dreggference-wire row-lab test
+executable to skip the cargo invocation. The relayer receives only public
+statement and proof bytes. Its acceptance decision has no EVM authority.
+
+## What the vault accepts
+
+The [stage contract](../../dreggference/scripts/RowStages.sol.in) is deployed
+before the browser proves. Its public program is compiled from the fixed
+JSP2 circuit, address tables and field equations. The vault fixes the
+verifier address and the program digest. The verifier builds the 509-byte
+statement from the spend inputs and binds the proof root in the transcript.
+RowPrefix replays 264 Keccak pairs. The 5,748 fixed address words compress
+to 972 bytes of runs in the runtime.
+
+The [arithmetic compiler](../../dreggference/scripts/row_program.py) emits
+32,586 operations including 11,169 extension products. It uses the same
+WordAnd plan as Solana. It evaluates public wiring, Keccak linear maps
+and round constants, pointer links, final claim batch, product openings
+and padded messages. Each of 21 pages commits to its successor. The
+[Lean page runtime](../../dreggference/lean/Dreggference/Evm/RowPage.lean)
+takes the authenticated registers still needed from earlier pages.
+The first page takes only the statement, proof, derived transcript and
+fixed constants. The last returns the bank residual and 578 coefficients.
+All three browser fixtures matched the Rust verifier element for element.
+
+RowBind derives the 2,890 addressed weights, checks the lane equation
+and derives the initial scalar. RowFunctional directly contracts the
+bank and projection without materializing h. The last opening checks the
+same root, frame, Y, grind, positions, expanded columns and quotient.
+Only its success publishes the spend digest. The Lean vault calls
+verifyReceipt with its own digest and enforces known roots, nullifier
+freshness, liability and payment. The local test rejects a premature
+spend, a changed program page, changed leaf, changed quotient hint,
+changed memo and replay. The registry retains completed digests.
+
+The orchestration, opening transcript and quotient are experimental
+Solidity. The field kernels, prefix, arithmetic interpreter, tree, fold and
+vault are Lean-emitted Jaune bytecode. Compiler refinement covers translation.
+Cryptographic soundness, hiding, formal coverage of the generated arithmetic
+schedule and production resource limits remain research questions. The
+browser uses simulated passkey identities and a prearranged invoice. A
+local relay submits the transactions. This run exercises direct vault
+settlement separately from Lair policy routing and remote finality.
+
+## Earlier measurements
+
+The older partial measurements used a supplied bank or supplied terminals. The current
+`--osaka` replay executes the full staged verification on the exported
+proof. Use `--settle` for the two browser spends and vault balance checks.
 
 To reproduce the browser-to-EVM path, use fresh output paths and the warm
 browser artifacts. From `dreggference/web`, run
@@ -66,7 +115,7 @@ DSIG_THREADS=2 python3 -B dreggference/scripts/row_quotient.py --fixtures /tmp/b
 
 Set `DREGG_ROW_TIER=Standard128` for both commands when using that control.
 Emit RowBind, RowPrefix, RowPrefixEveryday, RowStatement,
-RowStatementEveryday, RowScalar, RowFunctional, RowSlots and RowWord with EmitMain
+RowStatementEveryday, RowScalar, RowPage, RowFunctional, RowSlots and RowWord with EmitMain
 before running Forge. The earlier sections below retain the prior isolated
 measurements and their assumptions.
 
