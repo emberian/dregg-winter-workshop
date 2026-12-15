@@ -21,6 +21,8 @@ zero `solc`) verifying `Standard128` (`>= 128.2b` quantum Core-SVP) `TTRP-PikkuF
 2. **Native `8-gas MULMOD` (`0x09`) & `30-gas KECCAK256` (`0x20`)**:
    - Two-lane `K_8` convolution (32 `MUL`s, seven twiddle products and eight `MOD`s), 16-pt radix-2 negacyclic CRT, 384-bit dual-Keccak
      Fiat-Shamir duplex transcript, Kronecker-TT MLE, and exact float-free Q16 `||c||_op <= 18.0` check.
+   - The spectral check packs four odd frequencies (eight signed components) per word. Six traces
+     share one decoded JL array, and the emitter specializes the fixed DFT, sign and unpack loops.
 3. **Direct `IDreggFiProofVerifier` Interface (`verifyReceipt(bytes32,bytes32,bytes)`)**:
    - Enforces non-zero sentinels (`vkDigest != 0`, `statementsRoot != 0`), `Standard128` `PKFK`
      envelope integrity, and full cryptographic soundness with zero classical registrar key.
@@ -49,7 +51,7 @@ def pkfInv16 : Nat := 527765581329751
 def pkfInv2 : Nat := 281474976709201
 
 def pkfOp18MaxSq : Nat := Dsig.Crypto.PikkuFoldSound.op18Q16MaxSq.toNat -- (18 * 65536 - 57)^2
-def pkfCosBias : Nat := 1 <<< 32                  -- 2^32 per-lane bias for signed Q16 sum
+def pkfCosBias : Nat := 1 <<< 16                  -- 2^16 per-lane bias for signed Q16 sum
 def pkfCosBias80 : Nat := 80 * pkfCosBias
 
 def pkfBitrev4Packed : Nat := 0xF7B3D591E6A2C480
@@ -518,13 +520,14 @@ private def fnIdxFsAbsorb  : Nat := 6
 private def fnIdxFsNextU64 : Nat := 7
 private def fnIdxFsChalFq  : Nat := 8
 private def fnIdxFsChalK8  : Nat := 9
-private def fnIdxUnpackK8  : Nat := 10
-private def fnIdxDft16     : Nat := 11
-private def fnIdxInitTbls  : Nat := 12
-private def fnIdxRingToK8  : Nat := 13
-private def fnIdxDualK8    : Nat := 14
-private def fnIdxDotK8_32  : Nat := 15
-private def fnIdxChalOp18  : Nat := 16
+private def fnIdxBswap256  : Nat := 10
+private def fnIdxUnpackK8  : Nat := 11
+private def fnIdxDft16     : Nat := 12
+private def fnIdxInitTbls  : Nat := 13
+private def fnIdxRingToK8  : Nat := 14
+private def fnIdxDualK8    : Nat := 15
+private def fnIdxDotK8_32  : Nat := 16
+private def fnIdxChalOp18  : Nat := 17
 
 /-- Call `fn[0] = bswap64(x)` -> `var 43`. -/
 private def callBswap64 (x : EvmStmt) : EvmStmt :=
@@ -756,57 +759,49 @@ private def pkfFnFsChalK8 : EvmFn := {
   ]
 }
 
-/-- `fn[10] = _unpackK8`: unpack canonical `49 B` `K_8` at calldata `var 32` -> `(var 46, var 47)`,
-    `var 45 = 1` iff all 8 limbs are `< Q49`. -/
-private def pkfFnUnpackK8 : EvmFn := {
-  name := "_unpackK8"
-  body := seqList [
-    setVar 45 (pushNat 1),
-    setVar 46 (pushNat 0),
-    setVar 47 (pushNat 0),
-    setVar 33 (pushNat 0),
-    whileDo (eLt (getVar 33) (pushNat 8)) (seqList [
-      setVar 34 (eMul (getVar 33) (pushNat 49)),          -- bitPos
-      setVar 35 (eDiv (getVar 34) (pushNat 8)),           -- byteOff
-      setVar 36 (eAnd (getVar 34) (pushNat 7)),           -- bitShift
-      callBswap64 (eShr (eCalldataLoad (eAdd (getVar 32) (getVar 35))) (pushNat 192)),
-      setVar 37 (eAnd (eShr (getVar 43) (getVar 36)) (pushNat pkfQ49Mask)),
-      whenDo (eGe (getVar 37) (pushNat pkfQ49)) (setVar 45 (pushNat 0)),
-      ifThenElse (eLt (getVar 33) (pushNat 4))
-        (setVar 46 (eOr (getVar 46) (eShl (getVar 37) (eShl (getVar 33) (pushNat 6)))))
-        (setVar 47 (eOr (getVar 47) (eShl (getVar 37) (eShl (eSub (getVar 33) (pushNat 4)) (pushNat 6))))),
-      setVar 33 (eAdd (getVar 33) (pushNat 1))
-    ])
-  ]
-}
+/-- `fn[10] = _bswap256` reverses a calldata word held in variable 42.
+    Keep adjacent groups on the stack throughout the five swaps. -/
+private def pkfFnBswap256 : EvmFn :=
+  let op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
+  let swap (k : Nat) :=
+    let lo := pushNat ((2^256-1)/(2^k+1))
+    [op 0x80, lo, op 0x16, pushNat k, op 0x1b, op 0x90, pushNat k, op 0x1c, lo, op 0x16, op 0x17]
+  let body := [getVar 42] ++ [8,16,32,64].flatMap swap ++
+    [op 0x80, pushNat 128, op 0x1b, op 0x90, pushNat 128, op 0x1c, op 0x17]
+  { name := "_bswap256", body := setVar 43 (seqList body) }
 
-/-- `fn[11] = _dft16`: in-place 4-stage radix-2 16-pt DFT on `memDftLane`, twiddles at `var 32`. -/
-private def pkfFnDft16 : EvmFn := {
-  name := "_dft16"
-  body := seqList [
-    setVar 33 (pushNat 0), -- s = 0..3
-    whileDo (eLt (getVar 33) (pushNat 4)) (seqList [
-      setVar 34 (eShl (pushNat 1) (getVar 33)),           -- half = 1 << s
-      setVar 35 (eShl (getVar 34) (pushNat 1)),           -- stride = 2 * half
-      setVar 36 (pushNat 0),                              -- base = 0
-      whileDo (eLt (getVar 36) (pushNat 16)) (seqList [
-        setVar 37 (pushNat 0),                            -- j = 0
-        whileDo (eLt (getVar 37) (getVar 34)) (seqList [
-          setVar 38 (eAdd (pushNat memDftLane) (eShl (eAdd (getVar 36) (getVar 37)) (pushNat 5))),
-          setVar 39 (eAdd (getVar 38) (eShl (getVar 34) (pushNat 5))),
-          setVar 40 (eMload (getVar 38)),                 -- u
-          setVar 41 (eMload (eAdd (getVar 32) (eShl (eAdd (eShl (getVar 33) (pushNat 3)) (getVar 37)) (pushNat 5)))),
-          setVar 42 (pMulMod (eMload (getVar 39)) (getVar 41)), -- v
-          mstore (getVar 38) (pAddMod (getVar 40) (getVar 42)),
-          mstore (getVar 39) (pSubQ49 (getVar 40) (getVar 42)),
-          setVar 37 (eAdd (getVar 37) (pushNat 1))
-        ]),
-        setVar 36 (eAdd (getVar 36) (getVar 35))
-      ]),
-      setVar 33 (eAdd (getVar 33) (pushNat 1))
-    ])
-  ]
-}
+/-- `fn[11] = _unpackK8` reads two overlapping 25-byte windows. The
+    two 196-bit halves start respectively at bit 0 and 4 of these windows.
+    An addition of 2911 sets bit 49 exactly on a noncanonical limb. -/
+private def pkfFnUnpackK8 : EvmFn :=
+  let unpack (j : Nat) :=
+    let lane (k : Nat) :=
+      eAnd (eShr (getVar 43) (pushNat (4*j+49*k))) (pushNat pkfQ49Mask)
+    seqList [
+      setVar 42 (eCalldataLoad (eAdd (getVar 32) (pushNat (24*j)))),
+      .callFn fnIdxBswap256,
+      setVar (46+j) (ePack4 (lane 0) (lane 1) (lane 2) (lane 3))]
+  let carries (j : Nat) := eAdd (getVar j) (pushNat swarC49_4)
+  { name := "_unpackK8"
+    body := seqList [unpack 0, unpack 1,
+      setVar 45 (eIsZero (eAnd (eOr (carries 46) (carries 47)) (pushNat swarBit49_4)))] }
+
+/-- `fn[12] = _dft16`: in-place 4-stage radix-2 16-pt DFT on `memDftLane`, twiddles at `var 32`. -/
+private def pkfFnDft16 : EvmFn :=
+  let stage (s : Nat) :=
+    let half := 2^s
+    (List.range 8).map fun i =>
+      let j := i % half
+      let a := pushNat (memDftLane + (i / half * 2 * half + j) * 32)
+      let b := pushNat (memDftLane + (i / half * 2 * half + j + half) * 32)
+      let tw := eMload (eAdd (getVar 32) (pushNat ((8*s+j)*32)))
+      -- j=0 always uses the unit twiddle in either transform.
+      seqList [
+        setVar 40 (eMload a),
+        setVar 42 (if j == 0 then eMload b else pMulMod (eMload b) tw),
+        mstore a (pAddMod (getVar 40) (getVar 42)),
+        mstore b (pSubQ49 (getVar 40) (getVar 42))]
+  { name := "_dft16", body := seqList ((List.range 4).flatMap stage) }
 
 /-- Pack 16 `u16` values big-endian into one 256-bit word (for compact `COS_Q16_QUARTER` storage). -/
 private def pack16u16 (xs : List Nat) : Word :=
@@ -823,7 +818,49 @@ private def cosQuarterWords : List Word := [
   pack16u16 [11996, 11204, 10411, 9616,  8820,  8022,  7224,  6424,  5623,  4821,  4019,  3216,  2412,  1608,  804,   0]
 ]
 
-/-- `fn[12] = _initTables`: populate `CRT16` (`w32_pows`, `w32_inv_pows_div16`, `fwd_stage_w`,
+/-- Evaluate all odd frequencies modulo conjugation. Representatives
+1,5,…,509 hit exactly one member of every pair k and 512-k. Group four
+frequencies k+128*j (k = 1 mod 4) per EVM word. For a signed monomial
+u = exponent + 256*[negative], its angle a = k*u mod 512 already tells
+us u mod 4. Thus a single lookup can return all four rotated pairs:
+(k+128*j)*u = a + 128*j*(a mod 4) mod 512.
+Each component uses 32 bits. The 80-term sum fits even at +65536.
+The Q16 table has exact sign, conjugation and quarter-turn symmetries. -/
+private def fillSpectralQuad (i : Nat) : EvmStmt :=
+  let coord (x y : EvmStmt) := eOr x (eShl y (pushNat 32))
+  let pos (n : Nat) := eAdd (pushNat pkfCosBias) (getVar n)
+  let neg (n : Nat) := eSub (pushNat pkfCosBias) (getVar n)
+  let atPhase (r j : Nat) := getVar (33 + (r+j*i)%4)
+  seqList ([
+    setVar 31 (eMload (eAdd (pushNat (memCosQuarter + 32*i)) (getVar 30))),
+    setVar 32 (eMload (eSub (pushNat (memCosQuarter + 32*(128-i))) (getVar 30))),
+    setVar 33 (coord (pos 31) (pos 32)),
+    setVar 34 (coord (neg 32) (pos 31)),
+    setVar 35 (coord (neg 31) (neg 32)),
+    setVar 36 (coord (pos 32) (neg 31))
+  ] ++ ((List.range 4).map fun r =>
+    mstore (eAdd (pushNat (memCosSin + 32*(128*r+i))) (getVar 30))
+      (ePack4 (atPhase r 0) (atPhase r 1) (atPhase r 2) (atPhase r 3))))
+
+theorem pkf_spectral_phase (i j u : Nat) (hj : j < 4) :
+    ((4*i+1+128*j)*u) % 512 =
+      (((4*i+1)*u)%512 + (128*j)*(((4*i+1)*u)%512 % 4)) % 512 := by
+  have : j = 0 ∨ j = 1 ∨ j = 2 ∨ j = 3 := by omega
+  rcases this with h|h|h|h <;> subst j <;>
+    simp only [Nat.add_mul, Nat.mul_assoc, Nat.one_mul, Nat.zero_mul, Nat.reduceMul] <;> omega
+
+theorem pkf_spectral_cover (k : Nat) (hk : k < 256) (h : k % 2 = 1) :
+    ∃ i j : Nat, i < 32 ∧ j < 4 ∧ (k = 4*i + 1 + 128*j ∨ 512-k = 4*i + 1 + 128*j) := by
+  by_cases h' : k % 4 = 1
+  · refine ⟨(k % 128)/4,k/128,?_⟩
+    omega
+  · refine ⟨((512-k) % 128)/4,(512-k)/128,?_⟩
+    omega
+
+theorem pkf_spectral_lane_bound : 80 * (pkfCosBias + 65536) < 2^32 ∧
+    2 * (80 * 65536)^2 < 2^64 := by decide
+
+/-- `fn[13] = _initTables`: populate `CRT16` (`w32_pows`, `w32_inv_pows_div16`, `fwd_stage_w`,
     `inv_stage_w`, `scale_even`, `scale_even_inv`) and `512`-entry `memCosSin` in linear memory. -/
 private def pkfFnInitTables : EvmFn :=
   let unpackCosWords : List EvmStmt :=
@@ -915,42 +952,19 @@ private def pkfFnInitTables : EvmFn :=
       -- 4. Unpack `COS_Q16_QUARTER[0..128]` and build 512-entry `memCosSin`
       mstore (pushNat memCosQuarter) (pushNat 65536)
     ] ++ unpackCosWords ++ [
-      -- Fill `memCosSin[t]` with `((cos_q16(t) + BIAS) << 64) | (sin_q16(t) + BIAS)` for `t = 0..511`
       setVar 30 (pushNat 0),
-      whileDo (eLt (getVar 30) (pushNat 512)) (seqList [
-        -- Evaluate cos_q16(t) + BIAS into var 31
-        ifThenElse (eLe (getVar 30) (pushNat 128))
-          (setVar 31 (eAdd (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (getVar 30) (pushNat 5))))))
-          (ifThenElse (eLe (getVar 30) (pushNat 256))
-            (setVar 31 (eSub (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (pushNat 256) (getVar 30)) (pushNat 5))))))
-            (ifThenElse (eLe (getVar 30) (pushNat 384))
-              (setVar 31 (eSub (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (getVar 30) (pushNat 256)) (pushNat 5))))))
-              (setVar 31 (eAdd (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (pushNat 512) (getVar 30)) (pushNat 5)))))))),
-        -- Evaluate sin_q16(t) + BIAS = cos_q16((t + 384) & 511) + BIAS into var 32
-        setVar 33 (eAnd (eAdd (getVar 30) (pushNat 384)) (pushNat 511)),
-        ifThenElse (eLe (getVar 33) (pushNat 128))
-          (setVar 32 (eAdd (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (getVar 33) (pushNat 5))))))
-          (ifThenElse (eLe (getVar 33) (pushNat 256))
-            (setVar 32 (eSub (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (pushNat 256) (getVar 33)) (pushNat 5))))))
-            (ifThenElse (eLe (getVar 33) (pushNat 384))
-              (setVar 32 (eSub (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (getVar 33) (pushNat 256)) (pushNat 5))))))
-              (setVar 32 (eAdd (pushNat pkfCosBias) (eMload (eAdd (pushNat memCosQuarter) (eShl (eSub (pushNat 512) (getVar 33)) (pushNat 5)))))))),
-        mstore (eAdd (pushNat memCosSin) (eShl (getVar 30) (pushNat 5)))
-          (eOr (eShl (getVar 31) (pushNat 64)) (getVar 32)),
-        setVar 30 (eAdd (getVar 30) (pushNat 1))
+      whileDo (eLt (getVar 30) (pushNat (128 * 32))) (seqList [
+        fillSpectralQuad 0, fillSpectralQuad 1, fillSpectralQuad 2, fillSpectralQuad 3,
+        setVar 30 (eAdd (getVar 30) (pushNat 128))
       ])
     ])
   }
 
-/-- `fn[13] = _ringToK8`: `ring_to_k8_coords(memRingU -> memCoords)`. -/
+/-- `fn[14] = _ringToK8`: `ring_to_k8_coords(memRingU -> memCoords)`. -/
 private def pkfFnRingToK8 : EvmFn := {
   name := "_ringToK8"
   body := seqList [
-    setVar 28 (pushNat 0),
-    whileDo (eLt (getVar 28) (pushNat 64)) (seqList [
-      mstore (eAdd (pushNat memCoords) (eShl (getVar 28) (pushNat 5))) (pushNat 0),
-      setVar 28 (eAdd (getVar 28) (pushNat 1))
-    ]),
+    calldataCopy (pushNat memCoords) eCalldataSize (pushNat 2048),
     setVar 28 (pushNat 0), -- r = 0..15
     whileDo (eLt (getVar 28) (pushNat 16)) (seqList [
       setVar 29 (pushNat 0), -- q = 0..15
@@ -982,30 +996,24 @@ private def pkfFnRingToK8 : EvmFn := {
   ]
 }
 
-/-- `fn[14] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
+/-- `fn[15] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
     64 4-lane SWAR words at `memHSwar`! -/
 private def pkfFnDualK8 : EvmFn := {
   name := "_dualK8"
   body := seqList [
-    setVar 28 (pushNat 0),
-    whileDo (eLt (getVar 28) (pushNat 64)) (seqList [
-      mstore (eAdd (pushNat memYs) (eShl (getVar 28) (pushNat 5))) (pushNat 0),
-      setVar 28 (eAdd (getVar 28) (pushNat 1))
-    ]),
+    calldataCopy (pushNat memYs) eCalldataSize (pushNat 2048),
     setVar 28 (pushNat 0), -- r = 0..15
     whileDo (eLt (getVar 28) (pushNat 16)) (seqList [
-      setVar 29 (pushNat 0), -- q = 0..15
-      whileDo (eLt (getVar 29) (pushNat 16)) (seqList [
-        setVar 30 (eAnd (eShr (pushNat pkfBitrev4Packed) (eShl (getVar 29) (pushNat 2))) (pushNat 15)),
-        -- idx = 16*q + r; SWAR word = idx >> 2, lane = idx & 3 = r & 3!
-        setVar 31 (eAdd (eShl (getVar 29) (pushNat 4)) (getVar 28)),
-        setVar 33 (eAnd (eShr (eMload (eAdd (pushNat memHSwar) (eShl (eShr (getVar 31) (pushNat 2)) (pushNat 5))))
-                              (eShl (eAnd (getVar 28) (pushNat 3)) (pushNat 6)))
-                        (pushNat pkfMask64)),
-        mstore (eAdd (pushNat memDftLane) (eShl (getVar 30) (pushNat 5)))
-          (pMulMod (getVar 33) (eMload (eAdd (pushNat memCrtW32Inv) (eShl (getVar 29) (pushNat 5))))),
-        setVar 29 (eAdd (getVar 29) (pushNat 1))
-      ]),
+      -- idx = 16*q + r. All q share the same SWAR group offset
+      -- and lane shift. The DFT destination is known at compile time.
+      setVar 30 (eShl (eShr (getVar 28) (pushNat 2)) (pushNat 5)),
+      setVar 31 (eShl (eAnd (getVar 28) (pushNat 3)) (pushNat 6)),
+      seqList ((List.range 16).map fun q =>
+        let rev := (pkfBitrev4Packed >>> (4*q)) % 16
+        let bits := eMload (eAdd (pushNat (memHSwar + 128*q)) (getVar 30))
+        let scalar := eAnd (eShr bits (getVar 31)) (pushNat pkfMask64)
+        mstore (pushNat (memDftLane + 32*rev))
+          (pMulMod scalar (eMload (pushNat (memCrtW32Inv + 32*q))))),
       setVar 32 (pushNat memCrtInvW),
       .callFn fnIdxDft16,
       setVar 29 (pushNat 0), -- m = 0..15
@@ -1029,7 +1037,7 @@ private def pkfFnDualK8 : EvmFn := {
   ]
 }
 
-/-- `fn[15] = _dotK8_32`: `<memCoords[0..31], memYs[0..31]>` in `K_8` -> `(var 46, var 47)`. -/
+/-- `fn[16] = _dotK8_32`: `<memCoords[0..31], memYs[0..31]>` in `K_8` -> `(var 46, var 47)`. -/
 private def pkfFnDotK8_32 : EvmFn := {
   name := "_dotK8_32"
   body := seqList [
@@ -1054,7 +1062,28 @@ private def pkfFnDotK8_32 : EvmFn := {
   ]
 }
 
-/-- `fn[16] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
+-- With step already scaled by 32, a single AND reduces mod 512
+-- and gives the table offset. Keep the 16-term accumulator on-stack.
+private def spectralBlock : EvmStmt :=
+  let terms := (List.range 16).map fun j =>
+    let signedPos := eMload (eAdd (getVar 31) (pushNat (32*j)))
+    let off := eAnd (eMul signedPos (getVar 29)) (pushNat (511 * 32))
+    eMload (eAdd (pushNat memCosSin) off)
+  setVar 30 (terms.foldl eAdd (getVar 30))
+
+private def checkSpectral (j : Nat) : EvmStmt :=
+  let centered (k : Nat) :=
+    let v := eAnd (eShr (getVar 30) (pushNat (64*j+32*k))) (pushNat pkfMask32)
+    eSub v (pushNat pkfCosBias80)
+  -- Squaring a signed difference modulo 2^256 gives its ordinary
+  -- square, since its magnitude is at most 80 * 65536.
+  seqList [
+    setVar 36 (centered 0),
+    setVar 37 (centered 1),
+    whenDo (eGt (eAdd (eMul (getVar 36) (getVar 36)) (eMul (getVar 37) (getVar 37)))
+      (pushNat pkfOp18MaxSq)) (setVar 45 (pushNat 0))]
+
+/-- `fn[17] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
     var 33 = rejNonce)` and run the exact float-free Q16 spectral check across all 128 primitive
     512th roots -> `var 45 = 1` iff `max_{j<128} (re^2 + im^2) <= 1391434927281`. -/
 private def pkfFnChalOp18 : EvmFn :=
@@ -1123,36 +1152,22 @@ private def pkfFnChalOp18 : EvmFn :=
         setVar 36 (eAnd (eShr (getVar 35) (eSub (pushNat 248) (eShl (eShr (getVar 28) (pushNat 3)) (pushNat 3)))) (pushNat 0xff)),
         setVar 37 (eAnd (eShr (getVar 36) (eAnd (getVar 28) (pushNat 7))) (pushNat 1)), -- 1 => pos (+0), 0 => neg (+256)
         setVar 38 (eMload (eAdd (pushNat memChalItems) (eShl (getVar 28) (pushNat 5)))),
-        ifThenElse (getVar 37)
-          (mstore (eAdd (pushNat memChalItems) (eShl (getVar 28) (pushNat 5))) (eShl (getVar 38) (pushNat 16)))
-          (mstore (eAdd (pushNat memChalItems) (eShl (getVar 28) (pushNat 5))) (eOr (eShl (getVar 38) (pushNat 16)) (pushNat 256))),
+        -- An odd root acts on exponent+256 as negation.
+        mstore (eAdd (pushNat memChalItems) (eShl (getVar 28) (pushNat 5)))
+          (eAdd (getVar 38) (eShl (eIsZero (getVar 37)) (pushNat 8))),
         setVar 28 (eAdd (getVar 28) (pushNat 1))
       ]),
-      -- 4. Branchless packed `(re, im)` Q16 spectral check across all 128 primitive 512th roots!
       setVar 45 (pushNat 1),
-      setVar 28 (pushNat 0), -- j = 0..127
-      whileDo (eAnd (getVar 45) (eLt (getVar 28) (pushNat 128))) (seqList [
-        setVar 29 (eAdd (eShl (getVar 28) (pushNat 1)) (pushNat 1)), -- step = 2j + 1
-        setVar 30 (pushNat 0),                                       -- acc = (reSum << 64) | imSum
-        setVar 31 (pushNat 0),                                       -- k = 0..79
-        whileDo (eLt (getVar 31) (pushNat 80)) (seqList [
-          setVar 36 (eMload (eAdd (pushNat memChalItems) (eShl (getVar 31) (pushNat 5)))),
-          setVar 37 (eAnd (eAdd (eMul (eShr (getVar 36) (pushNat 16)) (getVar 29)) (eAnd (getVar 36) (pushNat 511))) (pushNat 511)),
-          setVar 30 (eAdd (getVar 30) (eMload (eAdd (pushNat memCosSin) (eShl (getVar 37) (pushNat 5))))),
-          setVar 31 (eAdd (getVar 31) (pushNat 1))
+      setVar 29 (pushNat 32),
+      whileDo (eAnd (getVar 45) (eLt (getVar 29) (pushNat (128*32)))) (seqList [
+        setVar 30 (pushNat 0),
+        setVar 31 (pushNat memChalItems),
+        whileDo (eLt (getVar 31) (pushNat (memChalItems + 80*32))) (seqList [
+          spectralBlock,
+          setVar 31 (eAdd (getVar 31) (pushNat (16*32)))
         ]),
-        -- Unbias `re` and `im` and check `re^2 + im^2 <= OP18_Q16_MAX_SQ`
-        setVar 36 (eShr (getVar 30) (pushNat 64)),
-        setVar 37 (eAnd (getVar 30) (pushNat pkfMask64)),
-        ifThenElse (eGe (getVar 36) (pushNat pkfCosBias80))
-          (setVar 36 (eSub (getVar 36) (pushNat pkfCosBias80)))
-          (setVar 36 (eSub (pushNat pkfCosBias80) (getVar 36))),
-        ifThenElse (eGe (getVar 37) (pushNat pkfCosBias80))
-          (setVar 37 (eSub (getVar 37) (pushNat pkfCosBias80)))
-          (setVar 37 (eSub (pushNat pkfCosBias80) (getVar 37))),
-        whenDo (eGt (eAdd (eMul (getVar 36) (getVar 36)) (eMul (getVar 37) (getVar 37))) (pushNat pkfOp18MaxSq))
-          (setVar 45 (pushNat 0)),
-        setVar 28 (eAdd (getVar 28) (pushNat 1))
+        checkSpectral 0, checkSpectral 1, checkSpectral 2, checkSpectral 3,
+        setVar 29 (eAdd (getVar 29) (pushNat (4*32)))
       ])
     ] }
 
@@ -1217,6 +1232,80 @@ private def fsSqueeze32 (domain : String) : EvmStmt :=
   ]
 
 private def pkfReturnFalse : EvmStmt := returnWords [pushNat 0]
+
+-- Reuse the future trigonometric buffer and its immediate successor
+-- for 544 sign-adjusted JL entries. It is dead before _initTables.
+private def memJl := memCosQuarter
+
+-- Eight i32 values per reversed calldata word. The intermediate
+-- square of a signed value is exact modulo 2^256 since it fits in
+-- 63 bits. Adding q keeps the cache positive for both possible signs.
+private def jlCache8 : EvmStmt :=
+  let unpack (j : Nat) :=
+    let raw := eAnd (eShr (getVar 43) (pushNat (32*j))) (pushNat pkfMask32)
+    let signed := eSub (eXor raw (pushNat (2^31))) (pushNat (2^31))
+    seqList [
+      setVar 25 signed,
+      setVar 22 (eAdd (getVar 22) (eMul (getVar 25) (getVar 25))),
+      mstore (eAdd (getVar 27) (pushNat (32*j))) (eAdd (getVar 25) (pushNat pkfQ49))]
+  seqList ([
+    setVar 42 (eCalldataLoad (eAdd (getVar 13) (eShl (getVar 23) (pushNat 2)))),
+    .callFn fnIdxBswap256,
+    setVar 27 (eAdd (pushNat memJl) (eShl (getVar 23) (pushNat 5)))] ++
+    (List.range 8).map unpack)
+
+theorem pkf_jl_cache_bounds : 32 * pkfQ49 * (pkfQ49 + 2^31) < 2^104 ∧
+    544 * (2^31)^2 < 2^72 ∧ memJl + 544*32 ≤ memFsScratch := by decide
+
+-- In the first sumcheck, a trace's 32 mu multipliers are shared by
+-- all 17 JL groups. Addresses advance in fixed 32-word rows. Delay MOD
+-- until the lam multiplier: 32 * q * (q + 2^31) < 2^104, including
+-- negative entries represented as q + signed(x).
+private def jlDot32 : EvmStmt :=
+  let terms := (List.range 32).map fun j =>
+    eMul (eMload (eAdd (getVar 26) (pushNat (32*j))))
+         (eMload (eAdd (getVar 27) (pushNat (32*j))))
+  seqList [
+    setVar 26 (eAdd (pushNat memMuRow) (eShl (getVar 22) (pushNat 10))),
+    setVar 27 (eAdd (pushNat memJl) (eShl (getVar 23) (pushNat 10))),
+    setVar 25 ((terms.drop 1).foldl eAdd (terms.headD (pushNat 0)))]
+
+-- A nibble selects four signs for one mu. In Z/(2^256) the packed
+-- answer is mu * (1 + B + B^2 + B^3) + (neg_mu - mu) * mask, B = 2^64.
+-- Expansion gives the four desired canonical digits, so even a wrapping
+-- intermediate subtraction is harmless. All j use the same 16 masks.
+private def pkfNibbleRow : EvmStmt :=
+  let mask (n : Nat) := ((List.range 4).map fun i =>
+    ((n >>> i) % 2) <<< (64*i)).sum
+  let lut := (List.range 16).map fun i =>
+    mstore (pushNat (memNibLut + 32*i))
+      (eAdd (getVar 26) (eMul (getVar 27) (pushNat (mask i))))
+  let accumulate := (List.range 64).map fun i =>
+    let off := 248 - i/2*8 + i%2*4
+    let shifted := if off ≥ 5 then eShr (getVar 24) (pushNat (off-5))
+                   else eShl (getVar 24) (pushNat (5-off))
+    let pick := eMload (eAdd (pushNat memNibLut) (eAnd shifted (pushNat 480)))
+    let dst := pushNat (memHSwar + 32*i)
+    mstore dst (eAdd (eMload dst) pick)
+  seqList ([
+    setVar 26 (eMul (getVar 24) (pushNat (mask 15))),
+    setVar 27 (eSub (getVar 25) (getVar 24))] ++ lut ++
+    [setVar 24 (eMload (eAdd (pushNat memHBits) (eShl (getVar 23) (pushNat 5))))] ++
+    accumulate)
+
+-- The 2^b multilinear weights sum to one: each split sends v*r to
+-- the high half and v - v*r to the low half. For any sign mask M
+-- the signed sum is thus 1 - 2*sum_{i in M} eq[i]. The 16 selections
+-- per word remain below 32*q after doubling, in the SWAR reduction range.
+private def signedCore (half : Nat) : EvmStmt :=
+  let terms := (List.range 16).map fun i =>
+    let bit := eAnd (eShr (getVar 24) (pushNat i)) (pushNat 1)
+    eMul bit (eMload (pushNat (memEqBuf + i*64 + half*32)))
+  let acc := (terms.drop 1).foldl eAdd (terms.headD (pushNat 0))
+  seqList [
+    callReduce4 (eShl acc (pushNat 1)),
+    callSub4 (pushNat (if half = 0 then 1 else 0)) (getVar 43),
+    mstore (pushNat (memTrace + half*32)) (getVar 43)]
 
 /-- Complete single-tx `Standard128` `PikkuFoldKeccak` verifier body for
     `verifyReceipt(bytes32 vkDigest, bytes32 statementsRoot, bytes proof) returns (bool)`. -/
@@ -1310,14 +1399,11 @@ private def pkfVerifyReceipt : EvmStmt :=
 
     -- W5_09 M8: canonical-validate ALL `kappa * 256` 49-bit limbs (`< pkfQ49`) of `cm_fresh_packed`!
     -- Keep `var 24` (`bFreshMax`) and `var 26` (`cm_fresh_dig`) intact for Fiat-Shamir absorption.
-    setVar 22 (pushNat 0),
-    setVar 27 (eShl (getVar 7) (pushNat 8)),
-    whileDo (eLt (getVar 22) (getVar 27)) (seqList [
-      setVar 23 (eMul (getVar 22) (pushNat 49)),
-      callBswap64 (eShr (eCalldataLoad (eAdd (eAdd (getVar 3) (pushNat 32)) (eDiv (getVar 23) (pushNat 8)))) (pushNat 192)),
-      setVar 25 (eAnd (eShr (getVar 43) (eAnd (getVar 23) (pushNat 7))) (pushNat pkfQ49Mask)),
-      whenDo (eGe (getVar 25) (pushNat pkfQ49)) pkfReturnFalse,
-      setVar 22 (eAdd (getVar 22) (pushNat 1))
+    setVar 22 (eAdd (getVar 3) (pushNat 32)),
+    whileDo (eLt (getVar 22) (getVar 10)) (seqList [
+      setVar 32 (getVar 22), .callFn fnIdxUnpackK8,
+      whenDo (eIsZero (getVar 45)) pkfReturnFalse,
+      setVar 22 (eAdd (getVar 22) (pushNat 49))
     ]),
 
     -- Compute section offsets inside `pkfk_proof`
@@ -1331,12 +1417,8 @@ private def pkfVerifyReceipt : EvmStmt :=
     setVar 22 (pushNat 0), -- jl_norm_sq
     setVar 23 (pushNat 0), -- idx = 0..543
     whileDo (eLt (getVar 23) (pushNat 544)) (seqList [
-      callBswap64 (eShr (eCalldataLoad (eAdd (getVar 13) (eShl (getVar 23) (pushNat 2)))) (pushNat 192)),
-      setVar 25 (eAnd (getVar 43) (pushNat pkfMask32)), -- u32 LE
-      whenDo (eGe (getVar 25) (pushNat (1 <<< 31)))
-        (setVar 25 (eSub (pushNat (1 <<< 32)) (getVar 25))), -- abs_v
-      setVar 22 (eAdd (getVar 22) (eMul (getVar 25) (getVar 25))),
-      setVar 23 (eAdd (getVar 23) (pushNat 1))
+      jlCache8,
+      setVar 23 (eAdd (getVar 23) (pushNat 8))
     ]),
     whenDo (eGt (getVar 22) (eMul (pushNat 544) (eMul (getVar 8) (getVar 8)))) pkfReturnFalse,
 
@@ -1414,19 +1496,7 @@ private def pkfVerifyReceipt : EvmStmt :=
       setVar 24 (pushNat 0), -- rhs
       setVar 23 (pushNat 0), -- g = 0..16
       whileDo (eLt (getVar 23) (pushNat 17)) (seqList [
-        setVar 25 (pushNat 0), -- row_sum
-        setVar 26 (pushNat 0), -- j = 0..31
-        whileDo (eLt (getVar 26) (pushNat 32)) (seqList [
-          setVar 27 (eAdd (eShl (getVar 23) (pushNat 5)) (getVar 26)),
-          callBswap64 (eShr (eCalldataLoad (eAdd (getVar 13) (eShl (getVar 27) (pushNat 2)))) (pushNat 192)),
-          setVar 27 (eAnd (getVar 43) (pushNat pkfMask32)),
-          whenDo (eGe (getVar 27) (pushNat (1 <<< 31)))
-            (setVar 27 (eSub (pushNat pkfQ49) (eSub (pushNat (1 <<< 32)) (getVar 27)))),
-          setVar 25 (pAddMod (getVar 25) (pMulMod
-            (eMload (eAdd (pushNat memMuRow) (eShl (eAdd (eShl (getVar 22) (pushNat 5)) (getVar 26)) (pushNat 5))))
-            (getVar 27))),
-          setVar 26 (eAdd (getVar 26) (pushNat 1))
-        ]),
+        jlDot32,
         setVar 24 (pAddMod (getVar 24) (pMulMod
           (eMload (eAdd (pushNat memLamGrp) (eShl (eAdd (eMul (getVar 22) (pushNat 17)) (getVar 23)) (pushNat 5))))
           (getVar 25))),
@@ -1517,14 +1587,16 @@ private def pkfVerifyReceipt : EvmStmt :=
     ]),
 
     -- Unpack canonical `u_fresh` (`256` 49-bit limbs `< Q49`) into `memRingU`
-    setVar 22 (pushNat 0),
-    whileDo (eLt (getVar 22) (pushNat 256)) (seqList [
-      setVar 23 (eMul (getVar 22) (pushNat 49)),
-      callBswap64 (eShr (eCalldataLoad (eAdd (getVar 15) (eDiv (getVar 23) (pushNat 8)))) (pushNat 192)),
-      setVar 24 (eAnd (eShr (getVar 43) (eAnd (getVar 23) (pushNat 7))) (pushNat pkfQ49Mask)),
-      whenDo (eGe (getVar 24) (pushNat pkfQ49)) pkfReturnFalse,
-      mstore (eAdd (pushNat memRingU) (eShl (getVar 22) (pushNat 5))) (getVar 24),
-      setVar 22 (eAdd (getVar 22) (pushNat 1))
+    setVar 22 (pushNat memRingU),
+    setVar 23 (getVar 15),
+    whileDo (eLt (getVar 22) (pushNat (memRingU+256*32))) (seqList [
+      setVar 32 (getVar 23), .callFn fnIdxUnpackK8,
+      whenDo (eIsZero (getVar 45)) pkfReturnFalse,
+      seqList ((List.range 8).map fun j =>
+        mstore (eAdd (getVar 22) (pushNat (32*j)))
+          (eSwarLane (getVar (46 + j/4)) (j%4))),
+      setVar 22 (eAdd (getVar 22) (pushNat 256)),
+      setVar 23 (eAdd (getVar 23) (pushNat 49))
     ]),
 
     -- Init CRT16 & COS_SIN tables, then transform `u_fresh` -> `memCoords`
@@ -1558,11 +1630,9 @@ private def pkfVerifyReceipt : EvmStmt :=
       setVar 26 (pushNat 1), -- len = 1
       setVar 27 (getVar 24), -- b = start..end-1
       whileDo (eLt (getVar 27) (getVar 25)) (seqList [
-        -- Store `rb` at `memTrace`, `one_minus = 1 - rb` at `memTrace + 64`
+        -- Store the shared split coordinate at memTrace.
         mstore (pushNat memTrace) (eMload (eAdd (pushNat memRSc) (eShl (getVar 27) (pushNat 6)))),
         mstore (pushNat (memTrace + 32)) (eMload (eAdd (pushNat (memRSc + 32)) (eShl (getVar 27) (pushNat 6)))),
-        callSub4 (pushNat 1) (eMload (pushNat memTrace)), mstore (pushNat (memTrace + 64)) (getVar 43),
-        callSub4 (pushNat 0) (eMload (pushNat (memTrace + 32))), mstore (pushNat (memTrace + 96)) (getVar 43),
         mstore (pushNat memDotTmp) (pushNat 0), -- j = 0..len-1
         whileDo (eLt (eMload (pushNat memDotTmp)) (getVar 26)) (seqList [
           mstore (pushNat (memDotTmp + 32)) (eShl (eMload (pushNat memDotTmp)) (pushNat 6)),
@@ -1575,11 +1645,11 @@ private def pkfVerifyReceipt : EvmStmt :=
                     (eMload (pushNat memTrace)) (eMload (pushNat (memTrace + 32))),
           mstore (eAdd (pushNat memEqBuf) (eMload (pushNat (memDotTmp + 64)))) (getVar 46),
           mstore (eAdd (pushNat (memEqBuf + 32)) (eMload (pushNat (memDotTmp + 64)))) (getVar 47),
-          -- eq[j] = v * (1 - rb)
-          callMulK8 (eMload (pushNat (memTrace + 128))) (eMload (pushNat (memTrace + 160)))
-                    (eMload (pushNat (memTrace + 64))) (eMload (pushNat (memTrace + 96))),
-          mstore (eAdd (pushNat memEqBuf) (eMload (pushNat (memDotTmp + 32)))) (getVar 46),
-          mstore (eAdd (pushNat (memEqBuf + 32)) (eMload (pushNat (memDotTmp + 32)))) (getVar 47),
+          -- eq[j] = v - eq[j + len]. This also preserves the total.
+          callSub4 (eMload (pushNat (memTrace + 128))) (getVar 46),
+          mstore (eAdd (pushNat memEqBuf) (eMload (pushNat (memDotTmp + 32)))) (getVar 43),
+          callSub4 (eMload (pushNat (memTrace + 160))) (getVar 47),
+          mstore (eAdd (pushNat (memEqBuf + 32)) (eMload (pushNat (memDotTmp + 32)))) (getVar 43),
           mstore (pushNat memDotTmp) (eAdd (eMload (pushNat memDotTmp)) (pushNat 1))
         ]),
         setVar 26 (eShl (getVar 26) (pushNat 1)),
@@ -1593,26 +1663,9 @@ private def pkfVerifyReceipt : EvmStmt :=
         setVar 25 (eShl (getVar 22) (pushNat 4)), -- 16 * s bits
         setVar 24 (eOr (eAnd (eShr (getVar 24) (eSub (pushNat 248) (getVar 25))) (pushNat 0xff))
                        (eShl (eAnd (eShr (getVar 24) (eSub (pushNat 240) (getVar 25))) (pushNat 0xff)) (pushNat 8))),
-        -- sum = (0, 0) in `memTrace + 0..32`
-        mstore (pushNat memTrace) (pushNat 0),
-        mstore (pushNat (memTrace + 32)) (pushNat 0),
-        setVar 25 (pushNat 0), -- a = 0..core_len-1
-        whileDo (eLt (getVar 25) (getVar 26)) (seqList [
-          ifThenElse (eIsZero (eAnd (eShr (getVar 24) (getVar 25)) (pushNat 1)))
-            (seqList [
-              callAdd4 (eMload (pushNat memTrace)) (eMload (eAdd (pushNat memEqBuf) (eShl (getVar 25) (pushNat 6)))),
-              mstore (pushNat memTrace) (getVar 43),
-              callAdd4 (eMload (pushNat (memTrace + 32))) (eMload (eAdd (pushNat (memEqBuf + 32)) (eShl (getVar 25) (pushNat 6)))),
-              mstore (pushNat (memTrace + 32)) (getVar 43)
-            ])
-            (seqList [
-              callSub4 (eMload (pushNat memTrace)) (eMload (eAdd (pushNat memEqBuf) (eShl (getVar 25) (pushNat 6)))),
-              mstore (pushNat memTrace) (getVar 43),
-              callSub4 (eMload (pushNat (memTrace + 32))) (eMload (eAdd (pushNat (memEqBuf + 32)) (eShl (getVar 25) (pushNat 6)))),
-              mstore (pushNat (memTrace + 32)) (getVar 43)
-            ]),
-          setVar 25 (eAdd (getVar 25) (pushNat 1))
-        ]),
+        -- Short final cores must ignore all unused selectors.
+        setVar 24 (eAnd (getVar 24) (eSub (eShl (pushNat 1) (getVar 26)) (pushNat 1))),
+        signedCore 0, signedCore 1,
         callMulK8
           (eMload (eAdd (pushNat memPiRing) (eShl (getVar 27) (pushNat 6))))
           (eMload (eAdd (pushNat (memPiRing + 32)) (eShl (getVar 27) (pushNat 6))))
@@ -1657,44 +1710,14 @@ private def pkfVerifyReceipt : EvmStmt :=
         setVar 23 (eAdd (getVar 23) (pushNat 1))
       ]),
       -- 2. Build `h_t` in `64` 4-lane SWAR words (`memHSwar[0..63]`) with ZERO inner reductions!
-      setVar 23 (pushNat 0),
-      whileDo (eLt (getVar 23) (pushNat 64)) (seqList [
-        mstore (eAdd (pushNat memHSwar) (eShl (getVar 23) (pushNat 5))) (pushNat 0),
-        setVar 23 (eAdd (getVar 23) (pushNat 1))
-      ]),
+      calldataCopy (pushNat memHSwar) eCalldataSize (pushNat 2048),
       setVar 23 (pushNat 0), -- j = 0..31
       whileDo (eLt (getVar 23) (pushNat 32)) (seqList [
         setVar 24 (eMload (eAdd (pushNat memMuRow) (eShl (eAdd (eShl (getVar 22) (pushNat 5)) (getVar 23)) (pushNat 5)))), -- muj
         ifThenElse (eIsZero (getVar 24))
           (setVar 25 (pushNat 0))
           (setVar 25 (eSub (pushNat pkfQ49) (getVar 24))), -- neg_muj
-        -- Populate 16-entry nibble LUT `memNibLut[0..15]` for this `(muj, neg_muj)`
-        setVar 26 (pushNat 0),
-        whileDo (eLt (getVar 26) (pushNat 16)) (seqList [
-          setVar 27 (pushNat 0),
-          ifThenElse (eAnd (getVar 26) (pushNat 1)) (setVar 27 (getVar 25)) (setVar 27 (getVar 24)),
-          ifThenElse (eAnd (getVar 26) (pushNat 2))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 25) (pushNat 64))))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 24) (pushNat 64)))),
-          ifThenElse (eAnd (getVar 26) (pushNat 4))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 25) (pushNat 128))))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 24) (pushNat 128)))),
-          ifThenElse (eAnd (getVar 26) (pushNat 8))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 25) (pushNat 192))))
-            (setVar 27 (eOr (getVar 27) (eShl (getVar 24) (pushNat 192)))),
-          mstore (eAdd (pushNat memNibLut) (eShl (getVar 26) (pushNat 5))) (getVar 27),
-          setVar 26 (eAdd (getVar 26) (pushNat 1))
-        ]),
-        -- Unreduced 4-lane SWAR accumulation across all 64 words (`32 * Q49 < 2^54 < 2^64`)!
-        setVar 24 (eMload (eAdd (pushNat memHBits) (eShl (getVar 23) (pushNat 5)))), -- wBits
-        setVar 26 (pushNat 0), -- k = 0..63
-        whileDo (eLt (getVar 26) (pushNat 64)) (seqList [
-          setVar 27 (eAnd (eShr (getVar 24) (eAdd (eSub (pushNat 248) (eShl (eShr (getVar 26) (pushNat 1)) (pushNat 3)))
-                                                  (eShl (eAnd (getVar 26) (pushNat 1)) (pushNat 2)))) (pushNat 15)),
-          setVar 25 (eAdd (pushNat memHSwar) (eShl (getVar 26) (pushNat 5))),
-          mstore (getVar 25) (eAdd (eMload (getVar 25)) (eMload (eAdd (pushNat memNibLut) (eShl (getVar 27) (pushNat 5))))),
-          setVar 26 (eAdd (getVar 26) (pushNat 1))
-        ]),
+        pkfNibbleRow,
         setVar 23 (eAdd (getVar 23) (pushNat 1))
       ]),
       -- Single branchless 4-lane SWAR reduction across all 64 words!
@@ -1778,6 +1801,7 @@ def pikkuFoldVerifierProg : EvmProg := {
     pkfFnFsNextU64,
     pkfFnFsChalFq,
     pkfFnFsChalK8,
+    pkfFnBswap256,
     pkfFnUnpackK8,
     pkfFnDft16,
     pkfFnInitTables,
@@ -1995,6 +2019,10 @@ theorem pkf_acceptance_inhabited_and_refuters :
 end Dreggference.Evm
 
 #assert_std_axioms
+  Dreggference.Evm.pkf_spectral_phase
+  Dreggference.Evm.pkf_spectral_cover
+  Dreggference.Evm.pkf_spectral_lane_bound
+  Dreggference.Evm.pkf_jl_cache_bounds
   Dreggference.Evm.swar_add4_exact
   Dreggference.Evm.swar_sub4_exact
   Dreggference.Evm.swar_reduce4_32sum_exact
