@@ -1,6 +1,7 @@
 import { stage, attachReplay, type Archive } from "./stage";
 import { DreggFiApi, explorerTransactionUrl } from "./api";
 import {
+  capturedCosts,
   inspect,
   pathRoot,
   SAMPLE,
@@ -241,16 +242,14 @@ async function load(refresh = false) {
     if (!/^[1-9A-HJ-NP-Za-km-z]{87,88}$/.test(sig)) throw Error("Enter a Devnet CoReceipt swap signature.");
     const data: Evidence = saved ? await (await fetch("/coreceipt-devnet.json")).json() : await live(sig);
     let archive: Archive | undefined;
-    if (sig === SAMPLE) {
-      const costs = await fetch("/coreceipt-cost.json");
-      if (costs.ok && costs.headers.get("content-type")?.includes("json")) {
-        const sample: Capture = saved
-          ? (data as Capture)
-          : await (await fetch("/coreceipt-devnet.json")).json();
-        const same =
-          data.history?.length === sample.history.length &&
-          data.history.every((e, i) => e.signature === sample.history[i]?.signature);
-        if (same) archive = await costs.json();
+    if (sig === SAMPLE && data.history) {
+      try {
+        const costs = await fetch("/coreceipt-cost.json");
+        if (costs.ok && costs.headers.get("content-type")?.includes("json")) {
+          archive = capturedCosts(data.history, await costs.json(), data.transaction.meta.fee);
+        }
+      } catch {
+        // Optional archive unavailable. Keep the final transaction and its own RPC fee.
       }
     }
     if (id !== generation) return;

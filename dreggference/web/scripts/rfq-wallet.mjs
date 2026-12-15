@@ -218,8 +218,12 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     await rpc("evm_setNextBlockTimestamp", Number(expiry+1n));
     expiredGas = await failPair();
     assert.ok(await clock() > expiry);
-    await receipt(clear, rows.verifier, bob);
-    assert.deepEqual(await ready(), [false,false]);
+    // An expired cleanup is idempotent. Neither attempt can change vault state.
+    for (const caller of [bob, relay]) {
+      await receipt(clear, rows.verifier, caller);
+      assert.deepEqual(await ready(), [false,false]);
+      assert.deepEqual(await snapshot(), initial);
+    }
   });
   await branch(async () => {
     await rows.spend(vault, rival);

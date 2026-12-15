@@ -8,10 +8,71 @@ const s = await createServer({
   optimizeDeps: { noDiscovery: true },
 });
 try {
-  const { SAMPLE, inspect, pathRoot } = await s.ssrLoadModule("/src/coreceipt.ts");
+  const { SAMPLE, capturedCosts, inspect, pathRoot } = await s.ssrLoadModule("/src/coreceipt.ts");
   const { replay } = await s.ssrLoadModule("/src/replay-proof.ts");
   const { transaction: tx, pool, path, leaf } = data;
   const fill = inspect(tx, pool, SAMPLE);
+  const costs = JSON.parse(file("coreceipt-cost.json"));
+  const captured = (history, archive, fee = tx.meta.fee) => capturedCosts(history, archive, fee);
+  assert.equal(captured(data.history, costs), costs);
+  assert.equal(captured(data.history.toReversed(), costs), undefined);
+  assert.equal(captured(data.history, costs, tx.meta.fee + 1), undefined);
+  for (const edit of [
+    rows => rows.pop(),
+    rows => rows[0].fee++,
+    rows => rows[0].fee = -1,
+    rows => rows[0].cu++,
+    rows => rows.reverse(),
+  ]) {
+    const changed = structuredClone(costs);
+    edit(changed.rows);
+    assert.equal(captured(data.history, changed), undefined);
+  }
+  console.log("Matched ordered costs and rejected altered history, rows, fees and compute units.");
+
+  // Synthetic unlinked route using the SDK swap1 layout. Keep the captured
+  // statement and vault deltas. The SDK's linked MMR statement remains unsupported.
+  function transferData(amount, decimals) {
+    const bytes = Buffer.alloc(10);
+    bytes[0] = 12;
+    bytes.writeBigUInt64LE(amount, 1);
+    bytes[9] = decimals;
+    let n = BigInt("0x" + bytes.toString("hex")), out = "";
+    while (n) {
+      out = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[Number(n % 58n)] + out;
+      n /= 58n;
+    }
+    return out;
+  }
+  const pair = structuredClone(tx);
+  const { message } = pair.transaction;
+  const token = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
+  const [ ,begin,swap,end] = message.instructions;
+  const programIdIndex = begin.accounts[12];
+  const { writable, readonly } = pair.meta.loadedAddresses;
+  const tokenIndex = programIdIndex - message.accountKeys.length - writable.length;
+  assert.equal(readonly[tokenIndex], "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
+  readonly[tokenIndex] = token;
+  message.instructions.splice(2, 1,
+    {programIdIndex,accounts:[begin.accounts[11],begin.accounts[9],swap.accounts[4],0],
+      data:transferData(fill.sold,fill.sellDecimals)},
+    {programIdIndex,accounts:[swap.accounts[5],end.accounts[5],end.accounts[6],0],
+      data:transferData(fill.buy,fill.buyDecimals)});
+  const paired = inspect(pair, pool, SAMPLE);
+  assert.equal(paired.exchange, token);
+  for (const field of ["sold","buy","retained","released","minimum","expected"]) assert.equal(paired[field],fill[field]);
+  for (const edit of [
+    ix => ix[2].accounts[0] = 3,
+    ix => ix[3].accounts[2] = 3,
+    ix => ix[3].data = transferData(fill.buy-1n,fill.buyDecimals),
+    ix => ix[4].accounts[3] = 2,
+    ix => ix.splice(2,0,swap),
+    ix => ix.splice(3,1),
+  ]) {
+    const changed = structuredClone(pair);
+    edit(changed.transaction.message.instructions);
+    assert.throws(() => inspect(changed, pool, SAMPLE));
+  }
   assert.equal(fill.retained, 721000);
   assert.equal(fill.released, 1765383950);
   assert.equal(fill.marker, "AVcpHSU891BUub1x9Sd5ENb4majydxrMgrTtJjp1aZQ2");
@@ -51,7 +112,6 @@ try {
       vk = file("coreceipt-vk.bin"),
       proof = file("coreceipt-proof.bin");
     assert.equal(fill.proofBytes, proof.length);
-    const costs = JSON.parse(file("coreceipt-cost.json"));
     assert.equal(costs.rows.length, data.history.length);
     assert.equal(costs.rows.reduce((n, row) => n + row.fee, 0), 1860000);
     assert(costs.rows.slice(0, -1).every((row) => row.stage === fill.released));

@@ -24,25 +24,49 @@ export function modelStatus(s: JsonObject, now = Math.floor(Date.now() / 1000)):
 export function watchInference(api: DreggFiApi, state: HTMLElement, ticks: HTMLElement, refresh: HTMLButtonElement, model?: HTMLElement, phase?: HTMLElement) {
   let timer: number | undefined;
   let generation = 0;
+  let visible = false;
+  let pending = false;
+
   async function update() {
-    const id = ++generation;
+    if (!visible || pending) return;
+    window.clearTimeout(timer);
+    pending = true;
+    const id = generation;
     refresh.disabled = true;
-    const report = await api.inferenceStatus().catch(() => ({}));
-    if (id !== generation) return;
+    let report: JsonObject;
+    try {
+      report = await api.inferenceStatus();
+    } catch {
+      report = {};
+    }
+    pending = false;
+    if (!visible) return;
+    if (id !== generation) {
+      // The view was hidden and reopened. Ignore the stale reply and
+      // start exactly one replacement after the previous request settles.
+      void update();
+      return;
+    }
     [state.textContent, ticks.textContent] = describe(report);
     if (model) model.textContent = modelStatus(report);
     if (phase) phase.textContent = state.textContent === "No current client report" ? "No report" : state.textContent;
     refresh.disabled = false;
+    timer = window.setTimeout(update, 15_000);
   }
+
   refresh.onclick = () => void update();
-  return (visible: boolean) => {
-    window.clearInterval(timer);
-    generation++;
-    if (visible) {
+  return (show: boolean) => {
+    if (visible === show) return;
+    visible = show;
+    ++generation;
+    window.clearTimeout(timer);
+    refresh.disabled = show;
+    if (show) {
       state.textContent = "Checking client…";
       ticks.textContent = "";
+      if (model) model.textContent = "Checking…";
+      if (phase) phase.textContent = "Checking…";
       void update();
-      timer = window.setInterval(update, 15000);
     }
   };
 }

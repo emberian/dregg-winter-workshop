@@ -4,6 +4,7 @@
 // bundle never carries it. The Prover tab runs locally and can read a vault snapshot
 // through the user's Ethereum provider. Server strings are written with textContent only.
 
+import { LabActions } from "./lab-actions";
 import labCssUrl from "./lab.css?url";
 import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
@@ -282,6 +283,7 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
 // The workbench.
 
 class ProtocolLab {
+  private readonly actions = new LabActions();
   private readonly root: HTMLElement;
   private readonly panels = new Map<string, HTMLElement>();
   private readonly tabs = new Map<string, HTMLButtonElement>();
@@ -376,17 +378,13 @@ class ProtocolLab {
   /** A button that runs one request and renders it into `view`. */
   private runner(label: string, kind: string, view: ResultView, path: string, body: () => JsonObject | null, visual?: (d: JsonObject) => Node | null, after?: (res: LabResponse) => void): HTMLButtonElement {
     const btn = h("button", { class: `button ${kind}`, type: "button" }, label);
-    btn.addEventListener("click", async () => {
+    this.actions.bind(path, btn, async () => {
       const payload = body();
       if (!payload) return;
-      btn.disabled = true;
-      btn.classList.add("is-busy");
       view.pending(label);
       const res = await this.call("POST", path, payload);
       view.show(res, visual);
       after?.(res);
-      btn.disabled = false;
-      btn.classList.remove("is-busy");
     });
     return btn;
   }

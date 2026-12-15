@@ -405,13 +405,30 @@ interface VaultBackend {
   dispose(): void;
 }
 
+/** Bound initialization only. A slow proof must never be replayed on another backend. */
+async function startup<T>(label: string, timeoutMs: number, load: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`The ${label} vault failed to start within ${timeoutMs} ms.`));
+      controller.abort();
+    }, timeoutMs);
+  });
+  try {
+    return await Promise.race([load(controller.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /** The `+simd128` single-threaded module, instantiated in this page. */
 class InlineBackend implements VaultBackend {
   private constructor(private readonly exports: VaultExports, readonly info: ProverInfo) {}
 
-  static async load(): Promise<InlineBackend> {
+  static async load(signal: AbortSignal): Promise<InlineBackend> {
     const url = new URL("dreggfi_vault.wasm", document.baseURI);
-    const response = await fetch(url, { credentials: "omit", cache: "no-cache" });
+    const response = await fetch(url, { credentials: "omit", cache: "no-cache", signal });
     if (!response.ok) throw new Error(`Could not load the browser vault (HTTP ${response.status}).`);
     let instance: WebAssembly.Instance;
     const fallbackResponse = response.clone();
@@ -419,6 +436,7 @@ class InlineBackend implements VaultBackend {
       const result = await WebAssembly.instantiateStreaming(response, {});
       instance = result.instance;
     } catch {
+      signal.throwIfAborted();
       const bytes = await fallbackResponse.arrayBuffer();
       const result = await WebAssembly.instantiate(bytes, {});
       instance = result.instance;
@@ -460,12 +478,13 @@ class WorkerBackend implements VaultBackend {
     worker.onerror = (event) => this.fail(new Error(event.message || "The threaded vault worker stopped."));
   }
 
-  static async start(threads: number): Promise<WorkerBackend> {
+  static async start(threads: number, timeoutMs: number): Promise<WorkerBackend> {
     const worker = new Worker(new URL("./vault-mt.worker.ts", import.meta.url), { type: "module", name: "dreggfi-vault" });
     // Persistent stage pools take `threads - 1` workers and a scoped stage up to `threads` more.
     const workers = 2 * threads + 2;
     try {
-      const ready = await new Promise<Extract<VaultWorkerResponse, { type: "ready" }>>((resolve, reject) => {
+      type Ready = Extract<VaultWorkerResponse, { type: "ready" }>;
+      const ready = await startup("threaded", timeoutMs, () => new Promise<Ready>((resolve, reject) => {
         worker.onmessage = (event: MessageEvent<VaultWorkerResponse>) => {
           if (event.data.type === "ready") resolve(event.data);
           else if (event.data.type === "failed") reject(new Error(event.data.message));
@@ -475,9 +494,11 @@ class WorkerBackend implements VaultBackend {
           type: "init", wasmUrl: new URL("dreggfi_vault_mt.wasm", document.baseURI).href, threads, workers,
         };
         worker.postMessage(init);
-      });
+      }));
       return new WorkerBackend(worker, { mode: "mt", threads: ready.threads, workers: ready.workers, simd128: ready.simd128 });
     } catch (error) {
+      worker.onmessage = null;
+      worker.onerror = null;
       worker.terminate();
       throw error;
     }
@@ -529,6 +550,8 @@ export function defaultProverThreads(): number {
 export interface VaultLoadOptions {
   /** Threads per parallel stage; `1` selects the single-threaded module. */
   threads?: number;
+  /** Per-backend startup budget, including fetching and instantiating the module. */
+  startupTimeoutMs?: number;
 }
 
 export class VaultWasm {
@@ -540,14 +563,18 @@ export class VaultWasm {
    */
   static async load(options: VaultLoadOptions = {}): Promise<VaultWasm> {
     const threads = options.threads ?? defaultProverThreads();
+    const timeout = options.startupTimeoutMs ?? 30_000;
+    if (!Number.isInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) {
+      throw new Error("Invalid vault startup timeout.");
+    }
     if (threads > 1 && multiThreadAvailable()) {
       try {
-        return new VaultWasm(await WorkerBackend.start(threads));
+        return new VaultWasm(await WorkerBackend.start(threads, timeout));
       } catch (error) {
         console.warn("Threaded vault unavailable; using the single-threaded vault.", error);
       }
     }
-    return new VaultWasm(await InlineBackend.load());
+    return new VaultWasm(await startup("single-threaded", timeout, signal => InlineBackend.load(signal)));
   }
 
   get prover(): ProverInfo {
