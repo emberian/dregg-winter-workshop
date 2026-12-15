@@ -377,6 +377,19 @@ mod tests {
         let max = prefix + fixed + 8 * (64 - 5) * q + dsig_binfield::BIN_DIGEST_BYTES * siblings;
         let floor = 21_000 + bytes.iter().map(|b| if *b == 0 { 10 } else { 40 }).sum::<usize>();
         println!("prefix={prefix} fixed={fixed} siblings={siblings} max={max} floor={floor}");
+        // Counterfactual calldata only. No EVM verifier accepts this wire yet.
+        let mut call = keccak256(b"spendPrivate((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32),bytes)")[..4].to_vec();
+        assert_eq!(call, [0x5d, 0xb4, 0x5e, 0x00]);
+        call.extend(public.fields()[1..].concat());
+        for value in [352, bytes.len()] {
+            call.extend([0; 24]);
+            call.extend((value as u64).to_be_bytes());
+        }
+        call.extend_from_slice(&bytes);
+        call.resize(388 + bytes.len().next_multiple_of(32), 0);
+        let tokens = call.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum::<usize>();
+        println!("spendPrivate bytes={} intrinsic={} floor={}", call.len(), 21_000 + 4 * tokens, 21_000 + 10 * tokens);
+        assert!(call.len() <= 108_452);
         assert_eq!(max, 108_040);
         assert!(bytes.len() <= max);
         let params = Schedule::Small.params().unwrap();
