@@ -12,7 +12,7 @@ parser.add_argument("--compiler", action="store_true", help="also check the full
 args = parser.parse_args()
 MODULES = ["SpineCert", "SlabDsl", "Flat", "SlabEmit", "SlabWitness"]
 if args.compiler:
-    MODULES += ["ProofCompiler", "SpineCut"]
+    MODULES += ["ProofCompiler", "SpineCut", "SharedCert"]
 with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
     # Lean resolves an entire namespace at once. Only shadow the local modules.
     cache = ROOT / ".lake/build/lib/lean/PanZk"
@@ -38,3 +38,4 @@ with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
     lean("--run", "tests/SpineBench.lean")
     if args.compiler:
         lean("tests/SpineCut.lean")
+        lean("tests/SharedCert.lean")

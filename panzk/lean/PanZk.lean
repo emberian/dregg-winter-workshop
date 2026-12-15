@@ -152,6 +152,7 @@ import PanZk.ZkHol.Arena
 import PanZk.ZkHol.SubstMemo
 import PanZk.ZkHol.RuleCheck
 import PanZk.ZkHol.Soundness
+import PanZk.ZkHol.Incremental
 import PanZk.ZkLean.Syntax
 import PanZk.ZkLean.LevelNorm
 import PanZk.ZkLean.InductiveSynth
@@ -202,6 +203,7 @@ import PanZk.ZkLean.SemVmBookLeafBounds
 import PanZk.ZkLean.SemVmBookSound
 import PanZk.ZkLean.ClosureNbeAndPropErasure
 import PanZk.ZkLean.SpineCut
+import PanZk.ZkLean.SharedCert
 import PanZk.Zkvm.PancakeSemVmWeld
 import PanZk.Zkvm.DagPcdAndMegacircuit
 import PanZk.Zkvm.FixedPointSemVmSpec
