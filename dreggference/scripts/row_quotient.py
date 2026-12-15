@@ -236,7 +236,7 @@ abstract contract RowQuotient {{
 SCHEDULES = {'Everyday80': 42, 'Standard128': 56}
 
 
-def benchmark(profile, fixtures):
+def benchmark(profile, fixtures, osaka=None):
     draws = SCHEDULES[profile]
 
     def load(name):
@@ -259,20 +259,39 @@ def benchmark(profile, fixtures):
         joined = scripts / 'RowJoined.t.sol.in'
         transcript = (scripts / 'RowTranscript.sol.in').read_text()
         (root / 'test/RowTranscript.sol').write_text(transcript.replace('@ROW_DRAWS@', str(draws)))
-        for name in ['RowFold', 'RowTree', 'RowScalar']:
+        for name in ['RowFold', 'RowTree', 'RowScalar', 'RowBind', 'RowFunctional', 'RowSlots', 'RowWord']:
             copy(EVM / f'artifacts/{name}.bin', root / 'artifacts')
-        for name in ['tree', 'y', 'weights', 'claims', 'fs', 'scalar']:
+        prefix = 'RowPrefixEveryday' if draws == 42 else 'RowPrefix'
+        copy(EVM / f'artifacts/{prefix}.bin', root / 'artifacts/RowPrefix.bin')
+        for name in ['tree', 'y', 'weights', 'claims', 'fs', 'scalar', 'proof', 'statement']:
             copy(fixtures / f'row-{name}.bin', root / 'test/fixtures')
+        pending = load('bind')
+        assert len(pending) == 142312
+        slots = b''.join(pending[i+8:i+48] for i in range(1032, len(pending)-2560, 240))
+        compact = pending[:1032] + slots + pending[-2560:]
+        (root / 'test/fixtures/row-bind.bin').write_bytes(compact)
+        from row_word import PLAN, evaluate
+        plan = PLAN.read_bytes()
+        (root / 'test/fixtures/row-word-plan.bin').write_bytes(plan)
+        (root / 'test/fixtures/row-word-expected.bin').write_bytes(evaluate(load('trace'), pending, plan))
+        from row_slots import hints
+        (root / 'test/fixtures/row-terminals.bin').write_bytes(hints(compact))
+        copy(scripts / 'RowContractions.sol.in', root / 'test/RowContractions.sol')
+        if osaka:
+            copy(scripts / 'RowStages.sol.in', root / 'test/RowStages.sol')
         (root / 'test/fixtures/row-hint.bin').write_bytes(hint)
         (root / 'test/RowQuotient.sol').write_text(code())
         copy(joined, root / 'test/RowJoined.t.sol')
-        result = run(['forge', 'test', '--offline', '--use', '0.8.30', '-vv'],
+        result = run(['forge', 'test', '-j2', '--offline', '--use', '0.8.30', '-vv'],
                      cwd=root, text=True, stdout=-1)
         print(result.stdout, end='')
         result.check_returncode()
-        totals = re.findall(r'joined incl scalar, upstream supplied:\s*(\d+)', result.stdout)
+        totals = re.findall(r'joined incl bind, claims and h supplied:\s*(\d+)', result.stdout)
         if len(totals) != 1:
             raise ValueError("Expected a single scalar-inclusive measurement")
+        if osaka:
+            from row_osaka import measure
+            measure(root, EVM, osaka.read_bytes(), profile, load, compact, hint)
         return int(totals[0])
 
 
@@ -280,9 +299,10 @@ def parse_args(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--profile', choices=SCHEDULES, default=os.getenv('DREGG_ROW_TIER', 'Everyday80'))
     parser.add_argument('--fixtures', type=Path, default=os.getenv('ROW_FIXTURES', EVM / 'test/fixtures'))
+    parser.add_argument('--osaka', type=Path, help="browser envelope for linked partial receipts")
     return parser.parse_args()
 
 
 if __name__ == '__main__':
     args = parse_args(__doc__)
-    benchmark(args.profile, args.fixtures)
+    benchmark(args.profile, args.fixtures, args.osaka)

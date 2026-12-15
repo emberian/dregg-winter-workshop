@@ -5,7 +5,7 @@ import Dsig.Tactics.StdAxioms
 
 /-!
 Compute the 509-byte slab statement for JSP2 from the vault's two digests
-and a candidate envelope (11 ABI words followed by the JSPQ or JSPE wire).
+and a candidate envelope (11 ABI words followed by the pinned Quarter wire).
 Each runtime pins a single wire tag and ZKU1 profile. Both consume the
 same public relation. Transcript consumers must separately pin the domain.
 Checks the pinned descriptor, amount/address widths and opening header.
@@ -22,8 +22,10 @@ private def atCd (i : Nat) := eCalldataLoad (pushNat i)
 private def check (cond : EvmStmt) := require cond "InvalidStatement()"
 private def put (atByte n : Nat) := mstore (pushNat (4096 + atByte)) (pushNat n)
 
-private def statement (everyday : Bool) : EvmStmt :=
-  let tag := if everyday then 0x4a53504500000000 else 0x4a53505100000000
+private def statement (everyday row : Bool) : EvmStmt :=
+  let tag := if row then
+      (if everyday then 0x4a53504552343200 else 0x4a53505152353600)
+    else if everyday then 0x4a53504500000000 else 0x4a53505100000000
   -- BinZkProfile::id is 0 for Everyday80 and 1 for Standard128.
   let header := if everyday then 0x5a4b5531000000000000000000000000 else 0x5a4b5531000000000100000000000000
   let len := atCd 100
@@ -52,13 +54,14 @@ private def statement (everyday : Bool) : EvmStmt :=
     calldataCopy (pushNat (4096 + 445)) (pushNat 4) (pushNat 64),
     pushNat 509, pushNat 4096, .halt .returnOp]
 
-private def forProfile (everyday : Bool) : EvmProg := {
+private def forProfile (everyday : Bool) (row : Bool := false) : EvmProg := {
   fns := #[]
-  main := selectorDispatch [("jsp2Statement(bytes32,bytes32,bytes)", statement everyday)] (revertErr "InvalidStatement()")
+  main := selectorDispatch [("jsp2Statement(bytes32,bytes32,bytes)", statement everyday row)] (revertErr "InvalidStatement()")
 }
 
-def prog : EvmProg := forProfile false
-def everydayProg : EvmProg := forProfile true
+def prog : EvmProg := forProfile false false
+def everydayProg : EvmProg := forProfile true false
+def rowProg (everyday : Bool) : EvmProg := forProfile everyday true
 
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
@@ -75,5 +78,13 @@ theorem everydayProg_refines (code : ByteArray) (hComp : everydayProg.compile = 
   evmCompile_sound_jaune_exit everydayProg code hComp ctx hCode s hEmpty
 
 #assert_std_axioms everydayProg_refines
+
+theorem rowProg_refines (everyday : Bool) (code : ByteArray) (hComp : (rowProg everyday).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((rowProg everyday).eval ctx s) :=
+  evmCompile_sound_jaune_exit (rowProg everyday) code hComp ctx hCode s hEmpty
+
+#assert_std_axioms rowProg_refines
 
 end Dreggference.Evm.Jsp2Statement

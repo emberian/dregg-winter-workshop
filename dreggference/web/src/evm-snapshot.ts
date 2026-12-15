@@ -1,7 +1,7 @@
 // Read only. No account request, signing or transaction submission. Fetch the
 // entire prefix so the RPC provider doesn't learn which leaves the wallet uses.
 import { bytesToHex, hexToBytes } from "./encoding";
-import type { VaultWasm } from "./vault";
+import type { SolanaOrder, VaultWasm } from "./vault";
 
 export interface Provider {
   request(args: { method: string; params: unknown[] }): Promise<unknown>;
@@ -113,28 +113,23 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
   return { ...status, state: "verified", root, paths, commitments, poolScope: hexToBytes(scope, 32) } as const;
 }
 
-const filled = "0xa0168129e7efccbfa22eefa7fb348a2c384c4fe593e92e9c7a0d75c97d646cf5";
-
 /** Recover a fill from public logs and the recipient's copy of the terms.
  * The log supplies the actual amount. Authenticate the resulting commitment
  * against the selected leaf of the rebuilt root before returning the note.
  * This establishes neither origin settlement nor the recipient's key ownership. */
-export async function recoverEvmTargetNote(vault: VaultWasm, packedTerms: Uint8Array,
+export async function recoverEvmTargetNote(vault: VaultWasm, order: SolanaOrder, packedTerms: Uint8Array,
   snapshot: Awaited<ReturnType<typeof readEvmSnapshot>>, position: 0 | 1,
   log: { address: string; topics: string[]; data: string; removed?: boolean }) {
   if (snapshot.state !== "verified") throw new Error("Await root publication.");
   if (log.removed || hex(log.address, 20) !== snapshot.to || log.topics.length !== 4
-      || hex(log.topics[0], 32) !== filled) throw new Error("Unexpected target fill event.");
-  const data = hex(log.data, 128).slice(2);
-  const solver = hexToBytes(data.slice(24, 64), 20);
-  const amount = BigInt("0x" + data.slice(64, 128));
-  const fill = await vault.evmTargetFill(packedTerms, snapshot.poolScope, amount, solver);
-  if (hex(log.topics[1], 32) !== "0x" + bytesToHex(fill.intentId)
-      || hex(log.topics[2], 32) !== "0x" + bytesToHex(fill.fillKey)
-      || hex(log.topics[3], 32) !== "0x" + bytesToHex(packedTerms.subarray(0, 32))
-      || data.slice(128, 192) !== bytesToHex(fill.commitment)
-      || bytesToHex(snapshot.commitments[position]!) !== bytesToHex(fill.commitment)) {
-    throw new Error("Fill does not match the terms and published leaf.");
+      || order.chainId !== BigInt(snapshot.chainId)
+      || bytesToHex(snapshot.poolScope) !== bytesToHex(packedTerms.slice(32, 64))) {
+    throw new Error("Unexpected target fill event.");
   }
-  return { note: fill.note, asset: fill.asset };
+  const fill = await vault.solanaFillCandidate(order, packedTerms, hexToBytes(log.address, 20),
+    log.topics.map(topic => hexToBytes(hex(topic, 32), 32)), hexToBytes(hex(log.data, 128), 128));
+  if (bytesToHex(snapshot.commitments[position]!) !== bytesToHex(fill.commitment)) {
+    throw new Error("Fill does not match the published leaf.");
+  }
+  return fill;
 }

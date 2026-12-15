@@ -10,6 +10,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [features]
+evm-row-lab = ["evm-proof", "dreggference-wire/row-lab"]
 evm-proof = ["dreggference-wire/evm-proof"]
 default = []
 wasm-bindgen = ["dep:wasm-bindgen"]

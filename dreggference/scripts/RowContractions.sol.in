@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+library RowContractions {
+    function contractions(address fold, bytes memory tree, bytes memory weights) internal view returns (bytes memory) {
+        require(tree.length >= 80);
+        uint n;
+        assembly ("memory-safe") { n := mload(add(tree,80)) }
+        require(n > 0 && n <= 56 && weights.length == 1280 && tree.length >= 80 + 288*n);
+        bytes memory input = abi.encodePacked(bytes4(keccak256("rowFold()")),weights,new bytes(n*256));
+        // Use the authenticated leaf bytes directly. Tree header = root48 + count32.
+        assembly ("memory-safe") {
+            let src := add(tree,144)
+            let dst := add(input,1316)
+            for { let j := 0 } lt(j,n) { j := add(j,1) } {
+                mcopy(dst,src,256)
+                src := add(src,288)
+                dst := add(dst,256)
+            }
+        }
+        (bool ok,bytes memory claims) = fold.staticcall(input);
+        require(ok && claims.length == n*40);
+        return claims;
+    }
+}

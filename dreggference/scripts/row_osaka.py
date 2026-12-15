@@ -1,0 +1,143 @@
+"""Measure linked, partial EVM checks in a fresh local Osaka Anvil."""
+import json
+import socket
+import subprocess
+import time
+import urllib.request
+
+
+def word(n):
+    return n.to_bytes(32, 'big')
+
+
+def calldata(sig, *parts):
+    selector = bytes.fromhex(subprocess.check_output(['cast', 'sig', sig], text=True).strip()[2:])
+    offsets, tails = bytearray(), bytearray()
+    for part in parts:
+        offsets.extend(word(32*len(parts) + len(tails)))
+        tails.extend(word(len(part)) + part + bytes(-len(part) % 32))
+    return selector + offsets + tails
+
+
+def measure(root, evm, envelope, profile, load, compact, hint):
+    proof = load('proof')
+    assert envelope[352:] == proof
+    tree = load('tree')
+    n = int.from_bytes(tree[48:80], 'big')
+    # The relay supplies expanded leaves. Compare the retained words and
+    # siblings with the browser wire before replacing the compressed suffix.
+    retained = b''.join(tree[i+72:i+288] for i in range(80, 80+288*n, 288))
+    assert proof[44640:44640+216*n] == retained
+    assert proof[44656+216*n:-16] == tree[80+288*n:]
+    assert tree[:48] == proof[21688:21736]
+    assert proof[23392:25952] == compact[-2560:]
+    assert proof[26384:44624] == load('y')
+    assert proof[-8:] == bytes(8)
+    first = calldata('start(bytes,bytes)', envelope[:352+44624], compact[984:-2560])
+
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        port = sock.getsockname()[1]
+    with subprocess.Popen(['anvil', '--host', '127.0.0.1', '--port', str(port),
+                           '--hardfork', 'osaka', '--silent']) as node:
+        try:
+            def rpc(method, *params):
+                payload = json.dumps(dict(jsonrpc='2.0', id=1, method=method, params=params)).encode()
+                req = urllib.request.Request(f'http://127.0.0.1:{port}', payload,
+                                             {'Content-Type': 'application/json'})
+                with urllib.request.urlopen(req, timeout=10) as response:
+                    obj = json.load(response)
+                if 'error' in obj:
+                    raise ValueError(obj['error'])
+                return obj['result']
+
+            for _ in range(100):
+                if node.poll() is not None:
+                    raise RuntimeError('local Anvil exited')
+                try:
+                    if rpc('eth_chainId') == '0x7a69':
+                        break
+                except OSError:
+                    time.sleep(.05)
+            else:
+                raise RuntimeError('local Anvil unavailable')
+            sender = rpc('eth_accounts')[0]
+
+            def send(data, target=None):
+                tx = {'from': sender, 'gas': '0x1000000', 'data': '0x'+data.hex()}
+                if target:
+                    tx['to'] = target
+                txid = rpc('eth_sendTransaction', tx)
+                for _ in range(100):
+                    receipt = rpc('eth_getTransactionReceipt', txid)
+                    if receipt:
+                        if receipt['status'] != '0x1':
+                            raise RuntimeError((txid, receipt['gasUsed']))
+                        return receipt
+                    time.sleep(.02)
+                raise RuntimeError('missing local receipt')
+
+            front = 'RowStatementEveryday' if profile == 'Everyday80' else 'RowStatement'
+            deploy = 0
+            addresses = bytearray()
+            for name in [front, front.replace('Statement', 'Prefix'), 'RowBind', 'RowScalar', 'RowFunctional', 'RowTree', 'RowFold']:
+                receipt = send((evm / f'artifacts/{name}.init.bin').read_bytes())
+                address = receipt['contractAddress']
+                assert rpc('eth_getCode', address, 'latest') == '0x'+(evm / f'artifacts/{name}.bin').read_bytes().hex()
+                addresses.extend(word(int(address, 16)))
+                deploy += int(receipt['gasUsed'], 16)
+            code = json.loads((root / 'out/RowStages.sol/RowStages.json').read_text())['bytecode']['object']
+            receipt = send(bytes.fromhex(code[2:]) + addresses)
+            target = receipt['contractAddress']
+            deploy += int(receipt['gasUsed'], 16)
+            begin = send(first, target)
+            frame = bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
+            fs = frame + proof[25960:26360] + proof[-16:-8]
+            assert fs == load('fs')
+            second = calldata('finish(bytes,bytes,bytes,bytes)', tree, fs, proof[26384:44624], hint)
+
+            def reject(data):
+                try:
+                    rpc('eth_call', {'to':target, 'data':'0x'+data.hex()}, 'latest')
+                except ValueError as err:
+                    if 'revert' in str(err):
+                        return
+                    raise
+                raise AssertionError('unexpected stage acceptance')
+
+            changed = bytearray(second)
+            changed[4+128+32] ^= 1
+            reject(changed)
+            def continuation(receipt):
+                raw = bytes.fromhex(receipt['logs'][-1]['data'][2:])
+                assert int.from_bytes(raw[:32], 'big') == 32
+                return raw[64:64+int.from_bytes(raw[32:64], 'big')]
+
+            reject(second)
+            gas = [int(begin['gasUsed'], 16)]
+            sizes = [len(first)]
+            state = continuation(begin)
+            for sig, args in [
+                ('bank(bytes,bytes,bytes)', [compact[1032:-2560], load('y')]),
+                ('seed(bytes)', []),
+                ('basis(bytes)', []),
+                ('project(bytes,bytes)', [load('y')]),
+            ]:
+                data = calldata(sig, state, *args)
+                altered = bytearray(data)
+                altered[4+32*(len(args)+2)] ^= 1
+                reject(altered)
+                receipt = send(data, target)
+                gas.append(int(receipt['gasUsed'],16))
+                sizes.append(len(data))
+                if receipt['logs']:
+                    state = continuation(receipt)
+            reject(changed)
+            end = send(second, target)
+            reject(second)
+            gas.append(int(end['gasUsed'],16))
+            sizes.append(len(second))
+            print(json.dumps(dict(osakaPartial=True, settled=False, profile=profile, deploymentGas=deploy,
+                                  calldata=sizes, gas=gas, totalGas=sum(gas))))
+        finally:
+            node.terminate()

@@ -35,7 +35,7 @@ private def swapLanes : EvmStmt := seqList ([8, 16, 32].map fun d =>
   seqList [op 0x80, c mask, op 0x16, c d, op 0x1b, op 0x90,
     c d, op 0x1c, c mask, op 0x16, op 0x17])
 
-private def loadExt (dst : Nat) : EvmStmt :=
+def loadExt (dst : Nat) : EvmStmt :=
   seqList [
     eCalldataLoad (getW vLDOFF), swapLanes,
     seqList ((List.range 3).map fun i => seqList [
@@ -85,9 +85,23 @@ private def runScalar : EvmStmt := seqList [
   limbs (fun j => need (eEq (getW (mCLAIM+j)) (getW (mER+j)))),
   putW 0 (c 1), c 32, c 0, .halt .returnOp]
 
+-- Produce the five challenges and terminal claim without any externally
+-- supplied functional. Check against the two independently contracted terms.
+private def finish : EvmStmt := seqList [
+  need (eIsZero eCallvalue), need (eEq eCalldataSize (c (yStart+40))),
+  need (eEq (eShr (eCalldataLoad (c 4)) (c 192)) (c 0x0400024452474631)),
+  .callFn fnInit, calldataCopy (c mOUT) (c 4) (c 72),
+  putW vLDOFF (c yStart), loadExt mCLAIM,
+  putW vLDOFF (c (4+72)), putW vT0 (c 0x7000),
+  whileDo (eLt (getW vLDOFF) (c yStart)) (seqList [
+    step, mcopy (getW vT0) (c (mOUT+8)) (c 40),
+    putW vT0 (eAdd (getW vT0) (c 40))]),
+  mcopy (c (0x7000+200)) (c mCLAIM) (c 160),
+  c 360, c 0x7000, .halt .returnOp]
+
 def prog : EvmProg := {
   fns := BinPcsTerminal.prog.fns
-  main := selectorDispatch [("rowScalar()", runScalar)] (revertErr "InvalidRowScalar()")
+  main := selectorDispatch [("rowScalar()", runScalar), ("rowFinish()", finish)] (revertErr "InvalidRowScalar()")
 }
 
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)

@@ -1,5 +1,75 @@
 # One payment fixture through the EVM row opening
 
+## Browser proofs and derived row functional, December 15
+
+The browser now produces the experimental row proof with fresh Web Crypto
+entropy. A separate native process verifies the statement and proof before
+exporting diagnostic fixtures. The recipient can reopen a separate identity
+and prove withdrawal of a public target fill. Private payment outputs still
+await vault acceptance and publication before they can be spent.
+
+Lean-emitted RowPrefix derives all 264 upstream transcript pairs from the
+statement and proof. Its fixed port addresses come from the existing Lean
+JSP2 descriptor, compressed into 972 bytes of runs. RowBind expands 578 bank
+coefficients into 2,890 addressed terms, checks the lane equation and derives
+eta, alpha, initial sigma and the row frame. RowFunctional computes the bank
+contribution and the binary map directly against Y, without supplied h.
+
+Six linked local Osaka transactions passed on three browser proofs. The
+continuation bytes are public event data authenticated by stage-specific
+hashes. Altered continuations and repeated finalization are rejected.
+
+| Browser scenario | Native proof bytes | Six partial receipts, total gas |
+| --- | ---: | ---: |
+| Everyday80 transfer | 77,072 | 57,329,018 |
+| Everyday80 independent public-fill withdrawal | 76,880 | 57,323,881 |
+| Standard128 transfer | 87,680 | 58,437,379 |
+
+These receipts include transaction calldata, log writes and continuation
+checks. The peak was 14,170,144 gas. Deployment is separate. The receipts exclude
+vault state changes and the unresolved public circuit evaluations. The Solidity stage driver has no vault receipt
+selector and cannot authorize a spend.
+
+The next Lean stage, RowSlots, reconstructs all 578 coefficients from replayed
+challenges, seven product openings and eleven still-supplied public terminal
+coefficients. Its 860 extension multiplications follow a fixed compiled
+arithmetic schedule. It matches the native coefficients in all three
+browser fixtures. Changing a terminal changes the derived coefficients.
+The six-transaction driver still supplies the reduced bank and its residual.
+
+RowWord checks the digest of the fixed 23,078-byte public WordAnd program
+compiled by Solana from the Lean JSP2 circuit descriptor. Its 2,178 products
+and equality-table construction derive the constant contribution and
+terminal weight from replayed challenges. Forge checks both outputs against
+a Python wire-field evaluator, checks the terminal weight against the native
+bank and rejects a changed program. This isolated call uses 29.53M gas.
+It needs a cheaper evaluation or bounded stages to fit Osaka. The
+remaining EVM work includes wiring, Keccak, pointer and claim-batch public
+evaluations, deriving the residual and connecting the verified statement
+to vault state. Solana's `row_bank` derives the whole bank and residual,
+and its separate SOL ledger now spends browser proofs after reopening.
+
+To reproduce the browser-to-EVM path, use fresh output paths and the warm
+browser artifacts. From `dreggference/web`, run
+
+```sh
+DSIG_THREADS=2 ROW_BROWSER_ENVELOPE=/tmp/browser-row.bin node scripts/evm-check.mjs --fill-only --row
+```
+
+Add `--withdraw-fill` for independent public-fill recovery or `--standard128`
+for the stronger control. From the repository root, run
+
+```sh
+ROW_BROWSER_ENVELOPE=/tmp/browser-row.bin ROW_FIXTURES=/tmp/browser-row DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::browser_row_replay --ignored --nocapture
+DSIG_THREADS=2 python3 -B dreggference/scripts/row_quotient.py --fixtures /tmp/browser-row --osaka /tmp/browser-row.bin
+```
+
+Set `DREGG_ROW_TIER=Standard128` for both commands when using that control.
+Emit RowBind, RowPrefix, RowPrefixEveryday, RowStatement,
+RowStatementEveryday, RowScalar, RowFunctional, RowSlots and RowWord with EmitMain
+before running Forge. The earlier sections below retain the prior isolated
+measurements and their assumptions.
+
 ## Everyday80 demo
 
 The default row generator now uses Everyday80. Set `DREGG_ROW_TIER=Standard128` for the control below, keeping the same setting across Rust and Python. Use a separate `ROW_FIXTURES` directory for each profile.

@@ -1,17 +1,20 @@
 // Run from web/ with Playwright, Chrome, Anvil and cast installed. No live RPC.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
+const rowLab = process.argv.includes("--row");
+const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
 const tier = standard ? "Standard128" : "Everyday80";
 const fillOnly = process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
+if (terminalOnly && (rowLab || withdrawFill)) throw new Error("Row and withdrawal checks require the browser.");
 if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
 
 const port = await new Promise((resolve, reject) => {
@@ -114,6 +117,11 @@ async function browserChecks(send, descriptor, deploy) {
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   // Reproduce a test passkey PRF after closing the entire browser context.
   // No live wallet material or browser storage is transferred.
+  const order = { program:Buffer.alloc(32,1), genesis:Buffer.alloc(32,2), originPool:Buffer.alloc(32,3),
+    chainId:31337n, vault:Buffer.from(to.slice(2),"hex"), targetPool:Buffer.from(word(123),"hex"),
+    spineScope:Buffer.alloc(32,4), salt:Buffer.alloc(32,5) };
+  const orderBytes = Object.values(order).map(x => typeof x === "bigint"
+    ? Buffer.from(word(x).slice(-16),"hex") : x);
   const reopen = async (fixtureByte, terms = []) => {
     const page = await browser.newPage();
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
@@ -126,14 +134,16 @@ async function browserChecks(send, descriptor, deploy) {
     assert.equal(await workloads.inputValue(), "js-1-12");
     await workloads.selectOption("evm-transfer-" + schedule);
     assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
-    const owner = await page.evaluate(async ({fixtureByte, terms}) => {
+    const owner = await page.evaluate(async ({fixtureByte, terms, fields}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
       const vault = await VaultWasm.load({threads:1});
       const { ownerRoot } = await vault.open(new Uint8Array(32).fill(fixtureByte));
-      window.fixture = {vault, ownerRoot, terms:new Uint8Array(terms)};
+      const [program,genesis,originPool,,address,targetPool,spineScope,salt] = fields.map(f => new Uint8Array(f));
+      const order = {program,genesis,originPool,chainId:31337n,vault:address,targetPool,spineScope,salt};
+      window.fixture = {vault, ownerRoot, terms:new Uint8Array(terms), order};
       return bytesToHex(ownerRoot);
-    }, {fixtureByte, terms});
+    }, {fixtureByte, terms, fields:orderBytes.map(b => [...b])});
     return {page, owner};
   };
   let {page, owner} = await reopen(17);
@@ -154,41 +164,41 @@ async function browserChecks(send, descriptor, deploy) {
   // Real target execution against a synthetic Solana origin. No SOL is locked.
   const scope = await rpc("eth_call", {to, data:sig("poolScope()")}, "latest");
   const block = await rpc("eth_getBlockByNumber", "latest", false);
-  const fill = await page.evaluate(async ({scope, expiry}) => {
-    const {vault, ownerRoot} = window.fixture;
+  const fill = await page.evaluate(async ({scope, expiry, destination}) => {
+    const {vault} = window.fixture;
     const {hexToBytes, bytesToHex} = await import("/src/encoding.ts");
     const bytes = (n, byte) => new Uint8Array(n).fill(byte);
     const uint = (x, n) => hexToBytes(x.toString(16).padStart(n * 2, "0"), n);
-    const origin = await vault.solanaPoolScope(bytes(32,0x11), bytes(32,0x22), bytes(32,0x33));
+    const origin = await vault.solanaPoolScope(bytes(32,1), bytes(32,2), bytes(32,3));
     const target = hexToBytes(scope, 32);
     const packed = Uint8Array.from([
       origin, target, bytes(32,0x88), bytes(32,0), uint(5_000_000_000n,16),
-      bytes(32,0), uint(90n,16), ownerRoot, bytes(32,0xbb), bytes(32,0),
-      uint(BigInt(expiry),8), bytes(48,0x44), bytes(32,0xcc),
+      bytes(32,0), uint(90n,16), new Uint8Array(destination), bytes(32,0xbb), bytes(32,0),
+      uint(BigInt(expiry),8), bytes(48,0x44), await vault.solanaOrderNonce(window.fixture.order),
     ].flatMap(v => Array.from(v)));
-    const f = await vault.evmTargetFill(packed, target, 100n, bytes(20,0x12));
+    const f = await vault.evmTargetFill(packed, window.fixture.order, 100n, bytes(32,0x12));
     window.fixture.terms = packed; // recipient keeps only the order, no solver output
     return {data:"0x"+bytesToHex(f.data), value:"0x"+f.value.toString(16),
       expected:"0x"+bytesToHex(f.intentId)+bytesToHex(f.fillKey)+bytesToHex(f.commitment)};
-  }, {scope, expiry:(BigInt(block.timestamp)+3600n).toString()});
+  }, {scope, destination:[...Buffer.from(withdrawFill ? recipient.owner : owner,"hex")], expiry:(BigInt(block.timestamp)+3600n).toString()});
   assert.equal(fill.value, "0x64");
   assert.equal(await rpc("eth_call", {to, data:fill.data, value:fill.value}, "latest"), fill.expected);
   const fillGas = await send(fill.data, fill.value);
   assert.equal(await state(1), "pending");
   const retainedOrder = await page.evaluate(() => Array.from(window.fixture.terms));
   await page.context().close();
-  const restored = await reopen(17, retainedOrder);
-  assert.equal(restored.owner, owner);
+  const restored = await reopen(withdrawFill ? 23 : 17, retainedOrder);
+  assert.equal(restored.owner, withdrawFill ? recipient.owner : owner);
   page = restored.page;
   const events = await rpc("eth_getLogs", {address:to, fromBlock:"0x0", toBlock:"latest",
     topics:[await rpc("web3_sha3", "0x"+Buffer.from(
-      "CrossChainIntentFilledOnTarget(bytes32,bytes32,bytes32,address,uint128,bytes32,uint64)"
+      "SolanaIntentFilledOnTarget(bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint64)"
     ).toString("hex"))]});
   assert.equal(events.length, 1);
   const [event] = events;
   const publishGas = await send(sig("commitRoot()"));
   await deposit(3); // unpublished tail must not affect either path
-  const result = await page.evaluate(async ({address, event, payee, schedule}) => {
+  const result = await page.evaluate(async ({address, event, payee, schedule, rowLab, withdrawFill}) => {
     const { readEvmSnapshot, recoverEvmTargetNote } = await import("/src/evm-snapshot.ts");
     const { bytesToHex, randomBytes } = await import("/src/encoding.ts");
     const { vault, ownerRoot } = window.fixture;
@@ -197,11 +207,15 @@ async function browserChecks(send, descriptor, deploy) {
       const started = performance.now();
       const s = await read(window.snapshotRpc);
       if (s.state !== "verified" || s.count !== 2n || s.total !== 3n) throw new Error("Wrong prefix");
-      const recover = (position, log) => recoverEvmTargetNote(vault, window.fixture.terms, s, position, log);
+      const recover = (position, log) => recoverEvmTargetNote(vault, window.fixture.order, window.fixture.terms, s, position, log);
       const received = await recover(1, event);
+      if (bytesToHex(received.payout) !== "12".repeat(32)) throw new Error("Truncated payout");
       const recoveryMs = performance.now() - started;
       if (received.note.amount !== 100n) throw new Error("Incorrect fill amount");
-      for (const [position, log] of [[0, event], [1, {...event, data:event.data.slice(0,66)
+      for (const [position, log] of [[0, event],
+          [1, {...event, data:"0x" + "00".repeat(32) + event.data.slice(66)}],
+          [1, {...event, topics:["0x"+"00".repeat(32),...event.topics.slice(1)]}],
+          [1, {...event, data:event.data.slice(0,-64) + "f".repeat(64)}], [1, {...event, data:event.data.slice(0,66)
           + "0".repeat(62) + "63" + event.data.slice(130)}]]) {
         let rejected = false;
         try { await recover(position, log); } catch { rejected = true; }
@@ -226,13 +240,24 @@ async function browserChecks(send, descriptor, deploy) {
       const proofStart = performance.now();
       const {statement, digest, proofBytes} = await vault.proveEvm({
         poolScope: s.poolScope, root: s.root, asset: received.asset,
-        inputs: s.paths.map((path, index) => ({ index, path, note:index === 0 ? note(100n,1) : received.note })),
-        outputs:[{...note(150n,4), ownerRoot:new Uint8Array(payee)},note(45n,5),note(5n,6)],
-        recipient:new Uint8Array(20), withdrawal:0n, memoHash: randomBytes(32),
-      }, schedule);
-      return {recoveryMs, proofMs:performance.now()-proofStart, statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
+        ...(withdrawFill ? {
+          inputs:[{index:1,path:s.paths[1],note:received.note},
+            {index:0,path:s.paths[0],note:note(0n,7),dummy:true}],
+          outputs:[note(0n,4),note(0n,5),note(0n,6)],
+          recipient:new Uint8Array(20).fill(0x56), withdrawal:100n,
+        } : {
+          inputs: s.paths.map((path, index) => ({ index, path, note:index === 0 ? note(100n,1) : received.note })),
+          outputs:[{...note(150n,4), ownerRoot:new Uint8Array(payee)},note(45n,5),note(5n,6)],
+          recipient:new Uint8Array(20), withdrawal:0n,
+        }), memoHash: randomBytes(32),
+      }, schedule, rowLab);
+      return {candidate:bytesToHex(received.leaf), recoveryMs, proofMs:performance.now()-proofStart, statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
     } finally { await vault.clear(); vault.dispose(); }
-  }, {address:to, event, schedule, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
+  }, {address:to, event, schedule, rowLab, withdrawFill, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
+  if (process.env.SOLANA_FILL_OUT) {
+    writeFileSync(process.env.SOLANA_FILL_OUT, Buffer.concat([...orderBytes, Buffer.from(retainedOrder),
+      ...[...event.topics,event.data].map(x => Buffer.from(x.slice(2),"hex"))]), {flag:"wx"});
+  }
   const data = sig("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))") + result.statement.slice(64);
   assert.equal(await rpc("eth_call", {to,data}, "latest"), result.digest);
   assert.ok(result.bytes <= 96200);
@@ -240,7 +265,7 @@ async function browserChecks(send, descriptor, deploy) {
   assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
   // Independently reconstruct the JSP2 transcript input inside the EVM.
   // The raw statement result cannot be used as a vault receipt.
-  const front = await deploy(standard ? "Jsp2Statement" : "Jsp2StatementEveryday");
+  const front = await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
   const vk = descriptor;
   const envelope = result.statement + result.proof;
   const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
@@ -254,10 +279,13 @@ async function browserChecks(send, descriptor, deploy) {
   }
   assert.equal(statement.length, 2 + 509 * 2);
   assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
-  console.log(JSON.stringify({chrome:browser.version(), tier, schedule, syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
-    fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,
+  if (process.env.ROW_BROWSER_ENVELOPE && rowLab) {
+    writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
+  }
+  console.log(JSON.stringify({chrome:browser.version(), tier, schedule, rowLab, withdrawFill, syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
+    candidate:result.candidate, fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,
     verifiedDigest:result.digest, proofBytes:result.bytes, settled:false}));
-  if (fillOnly) return;
+  if (fillOnly || rowLab || withdrawFill) return;
   const runs = ["transfer","single","fee","withdraw"].map(action => [action,schedule]);
   if (standard) runs.push(["transfer","small"],["transfer","fast"]);
   for (const [action, schedule] of runs) {

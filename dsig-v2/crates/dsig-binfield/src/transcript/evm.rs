@@ -10,6 +10,8 @@ const BASE: usize = HEADER + 64;
 pub(super) struct Chain {
     pub(super) frame: Vec<u8>,
     pos: Option<usize>,
+    #[cfg(feature = "verification-trace")]
+    trace: Option<Vec<Vec<u8>>>,
 }
 
 impl Chain {
@@ -17,7 +19,12 @@ impl Chain {
         let mut frame = vec![0; BASE];
         frame[0] = 4;
         frame[3..8].copy_from_slice(b"DRGF1");
-        Self { frame, pos: None }
+        Self {
+            frame,
+            pos: None,
+            #[cfg(feature = "verification-trace")]
+            trace: None,
+        }
     }
 
     pub(super) fn absorb(&mut self, word: u64) {
@@ -28,6 +35,10 @@ impl Chain {
     fn close(&mut self, op: u8) {
         self.frame[0] = 4;
         self.frame[1] = op;
+        #[cfg(feature = "verification-trace")]
+        if let Some(trace) = &mut self.trace {
+            trace.push(self.frame.clone());
+        }
         let lo = keccak256(&self.frame);
         self.frame[0] = 5;
         let hi = keccak256(&self.frame);
@@ -109,6 +120,25 @@ impl Chain {
             }
         });
         best.into_inner()
+    }
+}
+
+#[cfg(feature = "verification-trace")]
+impl super::BinTranscript {
+    /// Record public verifier permutation inputs for schedule comparisons.
+    /// A cloned transcript records its own subsequent draws independently.
+    pub fn start_evm_trace(&mut self) {
+        if let super::Engine::Evm(chain) = &mut self.0 {
+            chain.trace = Some(Vec::new());
+        }
+    }
+
+    /// Stop recording and return frames in execution order.
+    pub fn take_evm_trace(&mut self) -> Option<Vec<Vec<u8>>> {
+        match &mut self.0 {
+            super::Engine::Evm(chain) => chain.trace.take(),
+            super::Engine::Native(_) => None,
+        }
     }
 }
 

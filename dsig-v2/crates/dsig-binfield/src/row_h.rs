@@ -2,7 +2,14 @@
 //! No change to proof acceptance, transcript, or the release verifier.
 use super::{COLS, E, PhiLut, ROWS, WordClaim, eq_table, physical, powers_alpha, table_index};
 
-pub(super) fn compare(z: &[E], bank: &WordClaim, (eta, alpha): (E, E), r: &[E], dense: &[E]) {
+pub(super) fn compare(
+    z: &[E],
+    bank: &WordClaim,
+    (eta, alpha): (E, E),
+    r: &[E],
+    dense: &[E],
+    y: &[E],
+) {
     let row = eq_table(&z[9..]);
     let col = eq_table(&z[..9]);
     let lambda = eq_table(r);
@@ -88,6 +95,14 @@ pub(super) fn compare(z: &[E], bank: &WordClaim, (eta, alpha): (E, E), r: &[E], 
         last = Some((i, weight.mul_y(), term.mul_y()));
     }
     assert_eq!(dense, h);
+    let (actual, direct_runs, used_rows, bit_xors) = contract(y, &col, &basis, bank, &lambda, eta);
+    assert_eq!(actual, super::dot(y, dense));
+    assert_eq!(runs, direct_runs);
+    let active = super::SENT;
+    eprintln!(
+        "row direct: basis=320 runs={runs} rows={used_rows} transpose_xors={bit_xors} saved_mul={}",
+        active + ROWS - 320 - used_rows - 1
+    );
     // eq_table uses one product per internal node for nonzero coordinates.
     let nodes = |v: &[E]| -> usize {
         v.iter()
@@ -109,6 +124,66 @@ pub(super) fn compare(z: &[E], bank: &WordClaim, (eta, alpha): (E, E), r: &[E], 
         ROWS * COLS,
         5 * ROWS + COLS
     );
+}
+
+// Transpose the binary map before extension multiplication. For each bit
+// k, accumulate the projections whose column coordinate has bit k set.
+// No column weight is needed, even for repeated or irregular bank indices.
+fn contract(
+    y: &[E],
+    col: &[E],
+    basis: &[E; 320],
+    bank: &WordClaim,
+    lambda: &[E],
+    eta: E,
+) -> (E, usize, usize, usize) {
+    let mut sums = [E::ZERO; 320];
+    let mut xors = 0;
+    for (j, &value) in y.iter().enumerate() {
+        if (super::PAD..super::PAD_END).contains(&j) {
+            continue;
+        }
+        for (l, limb) in col[table_index(0, j)].0.iter().enumerate() {
+            let mut bits = limb.0;
+            while bits != 0 {
+                sums[64 * l + bits.trailing_zeros() as usize] ^= value;
+                bits &= bits - 1;
+                xors += 1;
+            }
+        }
+    }
+    // Reverse Horner within each run. The tower generator is cheap to
+    // apply to a projection even when both operands are full-width.
+    let mut rows = [None; ROWS];
+    let mut end = bank.terms.len();
+    let mut runs = 0;
+    while end > 0 {
+        let mut start = end - 1;
+        let k = physical(bank.terms[start].0);
+        let row = k / COLS;
+        let mut acc = y[k % COLS];
+        while start > 0 {
+            let (idx, weight) = bank.terms[start - 1];
+            let prev = physical(idx);
+            if prev / COLS != row || weight.mul_y() != bank.terms[start].1 {
+                break;
+            }
+            acc = acc.mul_y() ^ y[prev % COLS];
+            start -= 1;
+        }
+        *rows[row].get_or_insert(E::ZERO) ^= acc * bank.terms[start].1;
+        end = start;
+        runs += 1;
+    }
+    let mut bank_sum = E::ZERO;
+    let mut used = 0;
+    for (row, &scale) in rows.into_iter().zip(lambda) {
+        if let Some(value) = row {
+            bank_sum ^= value * scale;
+            used += 1;
+        }
+    }
+    (super::dot(&sums, basis) ^ bank_sum * eta, runs, used, xors)
 }
 
 #[test]
@@ -146,6 +221,8 @@ fn factored_matches_dense() {
         for &x in &r {
             fold(&mut dense, x);
         }
-        compare(&z[6..], &bank, claim.coins, &r, &dense);
+        let mut y = t.challenge_exts(COLS);
+        y[super::PAD..super::PAD_END].fill(E::ZERO);
+        compare(&z[6..], &bank, claim.coins, &r, &dense, &y);
     }
 }
