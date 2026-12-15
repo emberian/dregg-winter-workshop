@@ -1,5 +1,7 @@
 # Browser payment and independent withdrawal on Osaka Anvil
 
+The [direct Plonky3 route](direct-p3-payment.md) now settles in one local Osaka transaction per spend, with experimental blinding.
+
 See [the four-call verifier](incremental-sharing.md) for the newer local run,
 including an exact arithmetic control, interactive error bounds and
 an independent withdrawal. The figures below describe the original verifier.

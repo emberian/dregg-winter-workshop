@@ -145,6 +145,14 @@ def build(folder, release, p3_deps, prover, out, plan, rate, folded):
     src += f'\n#[allow(dead_code)] #[path = "{prover}"] mod p3_native;\n'
     generated.write_text(src)
     body = (WALLET / "pool5.rs").read_text()
+    # The isolated EVM build has no registered PayWord funding entry.
+    # A concurrent PayWord SDK change can require newer wire dependencies
+    # than the already-built browser. Exclude the unrelated constructor
+    # in the temporary copy only, keeping the shared wallet untouched.
+    body = body.replace(
+        "    pub fn fund_registered_payword_channel(",
+        '    #[cfg(feature = "payword")]\n    pub fn fund_registered_payword_channel(',
+    )
     begin = body.index("    /// Fill both input credentials inside the vault")
     end = body.index("    /// Shielded `receive_precommit`", begin)
     body = body[:begin] + body[end:]

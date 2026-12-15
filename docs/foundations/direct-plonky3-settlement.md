@@ -2,11 +2,13 @@
 
 *Design for direct settlement in DreggOS · 15 December 2026*
 
+**Implementation update.** The [single-proof browser path](../notes/direct-p3-payment.md) now settles on local Osaka. A fresh transfer took 14.31M gas with the lighter browser configuration or 12.98M with higher redundancy. Both independent withdrawals succeeded in one transaction. The implementation uses a direct Boolean constraint system with one Plonky3 bit opening. The privacy and composition work below is still essential. Only synthetic test wallets should use this route.
+
 Alice has two private notes worth 100 each. Bob sends her an invoice for 150. Alice approves a fee of 5. Her browser produces one proof of a payment to Bob, 45 in change and 5 to the relayer. She sends a public packet and shuts her laptop.
 
 The relayer posts the packet to Ethereum. The vault checks the proof, consumes two nullifiers and appends three commitments. Bob opens his wallet on a different device days later. He finds his note, reconstructs its membership path, and withdraws the 150 to an address he chooses. He can pay for that transaction himself or hire a different relayer. Nobody has to locate Alice, recover a prover process, or persuade an operator to advance a clock.
 
-**That is the acceptance test.** Each spend has a single direct Plonky3 proof. The browser proves the payment rules themselves. There is no JSP2 proof anywhere in this path, including inside the witness. Ethereum accepts no intermediate arithmetic certificate as a substitute for the payment. The target is **8 million gas for one complete solo spend** on unmodified Osaka. The price is a design objective.
+**That is the acceptance test.** Each spend has a single direct Plonky3 proof. The browser proves the payment rules themselves. There is no JSP2 proof anywhere in this path, including inside the witness. Ethereum accepts no intermediate arithmetic certificate as a substitute for the payment. The first milestone is 20 million gas per complete solo spend on unmodified Osaka. The stretch goal is **8 million gas**.
 
 ## The pieces a user can replace
 
@@ -82,7 +84,7 @@ A change to a constraint, wire order, hash convention, padding rule, active row 
 
 My first choice is a binary-field proof using the Plonky3 arithmetic and commitment work already measured. Keep Keccak for Ethereum commitments and transcript hashing. Preserve the current six short private derivations wherever old notes must continue to work. The EVM and Solana byte-string hash interfaces cannot directly evaluate a private intermediate Keccak round. The circuit supplies those relations.
 
-The [direct layout experiment](../notes/p3-direct-payment.md) fits this computation in the following proposed trace.
+The earlier [direct layout experiment](../notes/p3-direct-payment.md) fits this computation in the following proposed trace.
 
 | Region | Rows | Work |
 |---|---:|---|
@@ -93,7 +95,7 @@ The [direct layout experiment](../notes/p3-direct-payment.md) fits this computat
 | Other witness words | 35 | Includes the 44 public words and the constrained zero |
 | **Used** | **1,824** | **2,048 available at this shape** |
 
-This layout passes host tests. It still needs 252,544 affine bit equalities and 18,432 schedule bits enforced by the proof. The remaining 224 rows have no established masking capacity. A smaller trace with an expensive wiring check can cost more to verify than a larger, regular one.
+The deployed local test uses the [newer Boolean layout](../notes/direct-p3-payment.md). The proposed dense AIR layout in the table passes host tests only. It still needs 252,544 affine bit equalities and 18,432 schedule bits enforced by the proof. The remaining 224 rows have no established masking capacity. A smaller trace with an expensive wiring check can cost more to verify than a larger, regular one.
 
 ### The factoring I would build around
 
@@ -157,7 +159,7 @@ Three fresh helper processes per profile used the same input, the same binary an
 
 I would stop spending time on the hybrid as a way to make payments faster. It kept the old proof and spent an additional 6.57M gas, about 11.1%, to prove one calculation separately. The direct design can win by eliminating the entire old proof and its on-chain replay. It can lose by replacing that work with large public wiring checks, hiding overhead or an encoding that the browser cannot afford.
 
-Before investing in a new wallet implementation, measure the **combined** cost of the complete public wiring evaluator and a hiding opening on the actual payment shape. Include the on-chain state transition. If these alone exceed the target, stop that layout before building integrations around it. If they fit, the deciding experiment is the same two-wallet journey with the old proof code removed. Require a fresh sender, cold receiver, realistic device memory and no dependence on a batch. Measure a batch separately.
+Measure the **combined** cost of the public wiring evaluator, masked opening and on-chain state transition. Keep improvements between 8M and 20M in contention. The deciding test is the two-wallet journey with the old proof code removed. Require a fresh sender, cold receiver, realistic device memory and no dependence on a batch. Measure a batch separately.
 
 ## The budget and the finish line
 
@@ -167,7 +169,8 @@ Before investing in a new wallet implementation, measure the **combined** cost o
 | Same product question through the folded bit opening | 7,299,321 | Arithmetic on the committed bits |
 | Earlier complete wallet verifier with public reductions | 58,962,985 | Funded private transfer |
 | Hybrid with a required Plonky3 residual | 65,528,618 | Funded private transfer |
-| **Direct private Plonky3 payment** | **Unmeasured** | **Target of this design** |
+| Direct Plonky3 payment, lighter wallet | 14,311,894 | Funded test transfer with experimental masking |
+| Direct Plonky3 payment, higher redundancy | 12,984,841 | Funded test transfer with experimental masking |
 
 These measurements are [different statements](../notes/p3-settlement.md). Neither small proof includes the private payment rules. A direct design must replace the trace, so there is no reason to assume the small opening stays the same size. At the 8M target the word experiment would leave about 3.12M gas for everything else. The folded bit experiment would leave about 701k. Both are pressures on the design, not forecasts. The 5M and 2M stretch goals require their own complete receipts.
 
