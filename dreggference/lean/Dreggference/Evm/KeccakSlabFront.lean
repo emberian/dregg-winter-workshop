@@ -1,0 +1,669 @@
+-- SPDX-License-Identifier: AGPL-3.0-or-later
+import Dreggference.Evm.KeccakSlabKernels
+
+/-!
+# `Dreggference.Evm.KeccakSlabFront` — the constraint phases of the EVM `SolanaKeccakSlab` verifier
+
+Straight-line port of the `dsig-solana-wire/src/slab.rs` crank steps that check the AND-row
+constraint system of a `WPRG` verification key, for the `Everyday80` layout shared by the tiers
+`EvmUnique80` (3) and `EvmJohnson128` (4): `validate_proof_prefix`, `STEP_OUTER` (with
+`STEP_OUTER_EQ` / `STEP_OUTER_CONST`), `STEP_PUB_AND_INNER`, `STEP_INNER_EQ`, `STEP_WPRG_WEIGHTS`
+with `STEP_WEIGHT_FOLD`, and `STEP_INNER_FINAL`. The cranked Rust splits these steps across
+Solana transactions; the sums they accumulate are the same here in one pass.
+
+Refused (`SlabReject(16)`): `SLBC` payloads (`SLIR` blocks) and `ShoutRead` specifications, which
+this contract does not evaluate. Refused (`SlabReject(5)`): batched proofs (`log_b > 0`).
+
+The VK payload travels in calldata (`envelope = vkLen ‖ vkPayload ‖ slabProof`) and is bound by
+`keccak256(vkPayload) = vkDigest`; every CSR offset and term it supplies is range-checked while it
+is read, as `WprgView::parse` checks them when the Solana program freezes a VK.
+-/
+
+namespace Dreggference.Evm.KeccakSlab
+
+set_option autoImplicit false
+
+open Dreggference.Evm EvmDsl
+
+/-! ## 1. Front registers (`reg 40 .. reg 63`) and scratch slots (`fr k`) -/
+
+def rClaim : Nat := reg 40
+def rG0 : Nat := reg 41
+def rG2 : Nat := reg 42
+def rG3 : Nat := reg 43
+def rR : Nat := reg 44
+def rVa : Nat := reg 45
+def rVb : Nat := reg 46
+def rVc : Nat := reg 47
+def rScale : Nat := reg 48
+def rWordT : Nat := reg 49
+def rA1 : Nat := reg 50
+def rA2 : Nat := reg 51
+def rA3 : Nat := reg 52
+def rI : Nat := reg 53
+def rS : Nat := reg 54
+def rTi : Nat := reg 55
+def rRows : Nat := reg 56
+def rTerms : Nat := reg 57
+def rConsts : Nat := reg 58   -- calldata offset of the WPRG constants
+def rOffs : Nat := reg 59     -- calldata offset of the CSR offsets
+def rTermsB : Nat := reg 60   -- calldata offset of the terms
+def rEqRI : Nat := reg 61     -- memory address of eq(r_i, ·)
+def rEqRW : Nat := reg 62     -- memory address of eq(rho_w, ·)
+def rBK : Nat := reg 63       -- memory address of the (side, op) buckets
+
+/-- Front scratch slots. -/
+def fr (k : Nat) : Nat := 0x5200 + 32 * k
+def fNumWords : Nat := fr 0
+def fGamma2 : Nat := fr 1
+def fEi : Nat := fr 2
+def fAcc : Nat := fr 3
+def fS0 : Nat := fr 4
+def fS1 : Nat := fr 5
+def fS2 : Nat := fr 6
+def fRT : Nat := fr 7          -- memory address of the per-row slot accumulators
+def fSeen : Nat := fr 8        -- memory address of the per-row slot marks
+def fTouched : Nat := fr 9     -- memory address of the per-row touched-slot list
+def fNT : Nat := fr 10         -- touched count
+def fPrev : Nat := fr 11       -- previous CSR offset
+def fW : Nat := fr 12
+def fTag : Nat := fr 13
+def fArg : Nat := fr 14
+def fSlot : Nat := fr 15
+def fLo : Nat := fr 16
+def fHi : Nat := fr 17
+def fSB : Nat := fr 18
+def fDst : Nat := fr 19
+def fSrc : Nat := fr 20
+def fOk : Nat := fr 21
+def fPubTarget : Nat := fr 22
+def fEtaPub : Nat := fr 23
+def fEtaPow : Nat := fr 24
+def fBetaPub : Nat := fr 25
+def fMaskSum : Nat := fr 26
+def fRRb : Nat := fr 27
+def fWData : Nat := fr 28
+def fTp : Nat := fr 29         -- total public bytes
+def fNPub : Nat := fr 30
+def fInnerVars : Nat := fr 31
+def fFull : Nat := fr 32       -- 16 words: prefix products of prefix_eq_dot
+def fHiPref : Nat := fr 48
+def fT0 : Nat := fr 49
+def fT1 : Nat := fr 50
+def fT2 : Nat := fr 51
+def fPayloadEnd : Nat := fr 52
+def dpA : Nat := fr 53
+def dpB : Nat := fr 54
+def dpS : Nat := fr 55
+def dpNC : Nat := fr 56
+def dpC : Nat := fr 57
+def dpK : Nat := fr 58
+def dpP11 : Nat := fr 59
+def dpPeq : Nat := fr 60
+def dpT : Nat := fr 61
+
+/-- Word arrays. -/
+def mTauJ : Nat := 0x4800
+def mTauI : Nat := 0x4900
+def mROut : Nat := 0x4b00      -- r_outer: r_j (6), r_i (rv), r_rb
+def mRho : Nat := 0x4e00       -- rho: rho_j (6), rho_w (wv), rho_b
+def mTauJPub : Nat := 0x5100
+def mDesc : Nat := 0x51e0      -- 16-byte parameter descriptor (bytes)
+
+/-! ## 2. Function indices (after the kernels) -/
+
+def fnReject : Nat := kernelCount + 0
+def fnPExt : Nat := kernelCount + 1
+def fnDeg3 : Nat := kernelCount + 2
+def fnQuad : Nat := kernelCount + 3
+def fnPrefixDot : Nat := kernelCount + 4
+def fnDp : Nat := kernelCount + 5
+def fnShiftBil : Nat := kernelCount + 6
+def fnPrefix : Nat := kernelCount + 7
+def fnOuter : Nat := kernelCount + 8
+def fnConst : Nat := kernelCount + 9
+def fnPubInner : Nat := kernelCount + 10
+def fnWeights : Nat := kernelCount + 11
+def fnFold : Nat := kernelCount + 12
+def fnInnerFinal : Nat := kernelCount + 13
+def frontCount : Nat := 14
+
+/-- Revert `SlabReject(mem[fRej])` (one shared copy of the revert sequence). -/
+def fRej : Nat := 0x5200 + 32 * 63
+def fReject : EvmFn := {
+  name := "_reject"
+  body := seqList [
+    mstore (pushNat 0x0e00) (pushWord (abiSelectorLeftWord "SlabReject(uint256)")),
+    mstore (pushNat 0x0e04) (ld fRej),
+    pushNat 36, pushNat 0x0e00, .halt .revertOp]
+}
+
+/-- `need` through the shared revert. -/
+def needF (c : EvmStmt) (code : Nat) : EvmStmt :=
+  unlessDo c (seqList [sw fRej (pushNat code), .callFn fnReject])
+
+/-- `rCh := phi(proof Ext3 at the cursor)`; the cursor advances by 24. -/
+def fPExt : EvmFn := {
+  name := "_p_ext"
+  body := seqList [pExt (ld rCUR), pushNat rCh, opMstore, advance 24]
+}
+
+/-- Read the next proof `Ext3` into `dst`. -/
+def readExt (dst : Nat) : EvmStmt := seqList [.callFn fnPExt, sw dst (ld rCh)]
+
+/-- `rClaim := deg3_next_claim(rClaim, rG0, rG2, rG3, rR)` on nodes `{0, 1, X0, X0 + 1}`. -/
+def fDeg3 : EvmFn := {
+  name := "_deg3_next"
+  body := seqList [
+    -- p01 = r (r + 1) -> fT0 ; p23 = (r + X0)(r + X0 + 1) -> fT1
+    emul fT0 (ld rR) (eXor (ld rR) (pushNat 1)),
+    emul fT1 (eXor (ld rR) (pushNat pX0)) (eXor (ld rR) (pushNat pX0p1)),
+    -- a = g0 (r + 1) + (claim + g0) r -> fT2
+    emul fT2 (ld rG0) (eXor (ld rR) (pushNat 1)),
+    emul fAcc (eXor (ld rClaim) (ld rG0)) (ld rR),
+    sw fT2 (eXor (ld fT2) (ld fAcc)),
+    -- b = g2 (r + X0 + 1) + g3 (r + X0) -> fAcc
+    emul fAcc (ld rG2) (eXor (ld rR) (pushNat pX0p1)),
+    emul rClaim (ld rG3) (eXor (ld rR) (pushNat pX0)),
+    sw fAcc (eXor (ld fAcc) (ld rClaim)),
+    -- a p23 + b p01
+    emul fT2 (ld fT2) (ld fT1),
+    emul fAcc (ld fAcc) (ld fT0),
+    sw rClaim (eXor (ld fT2) (ld fAcc))]
+}
+
+/-- `rClaim := quad_next_claim(rClaim, rG0 = c0, rG2 = c2, rR) = c0 + r ((claim + c2) + r c2)`. -/
+def fQuad : EvmFn := {
+  name := "_quad_next"
+  body := seqList [
+    emul fT0 (ld rR) (ld rG2),
+    emul fT0 (ld rR) (xorList [ld rClaim, ld rG2, ld fT0]),
+    sw rClaim (eXor (ld rG0) (ld fT0))]
+}
+
+/-- `fT2 := prefix_eq_dot(tau = mTauI, r = mROut + 6, vars = hoRv, count = rRows)`. -/
+def fPrefixDot : EvmFn := {
+  name := "_prefix_eq_dot"
+  body :=
+    let tauAt (k : EvmStmt) := ldI mTauI k
+    let rAt (k : EvmStmt) := ldI (mROut + 6 * 32) k
+    seqList [
+      -- full[0] = 1, full[j + 1] = full[j] (1 + tau_j + r_j)
+      sw fFull (pushNat 1),
+      sw rI (pushNat 0),
+      whileDo (eLt (ld rI) (ld hoRv)) (seqList [
+        emul fT0 (ldI fFull (ld rI)) (xorList [pushNat 1, tauAt (ld rI), rAt (ld rI)]),
+        swI fFull (eAdd (ld rI) (pushNat 1)) (ld fT0),
+        inc rI]),
+      ifThenElse (eGe (ld rRows) (eShl (pushNat 1) (ld hoRv)))
+        (sw fT2 (ldI fFull (ld hoRv)))
+        (seqList [
+          sw fT2 (pushNat 0), sw fHiPref (pushNat 1),
+          sw rI (ld hoRv),
+          whileDo (ld rI) (seqList [
+            sw rI (eSub (ld rI) (pushNat 1)),
+            -- f0 = (1 + t)(1 + r), f1 = t r
+            emul fT0 (eXor (pushNat 1) (tauAt (ld rI))) (eXor (pushNat 1) (rAt (ld rI))),
+            ifThenElse (eAnd (eShr (ld rRows) (ld rI)) (pushNat 1))
+              (seqList [
+                emul fT1 (ld fHiPref) (ld fT0),
+                emul fT1 (ld fT1) (ldI fFull (ld rI)),
+                sw fT2 (eXor (ld fT2) (ld fT1)),
+                emul fT1 (tauAt (ld rI)) (rAt (ld rI)),
+                emul fHiPref (ld fHiPref) (ld fT1)])
+              (emul fHiPref (ld fHiPref) (ld fT0))])])]
+}
+
+/-- Source bit of destination bit `dst` (`fDst`) under the canonical op `(fTag, fArg)`:
+`fSrc`, with `fOk = 1` when it exists (`LeanShiftOp::src_bit`). -/
+def srcBitCode : EvmStmt :=
+  let dst := ld fDst
+  let a := ld fArg
+  let b := eAnd dst (pushNat 31)
+  let h := eAnd dst (pushNat 32)
+  let set (ok src : EvmStmt) := seqList [sw fOk ok, sw fSrc src]
+  -- tags 0, 1, 2 and 5 take the closed forms in `fShiftBil`
+  let byTag : List (Nat × EvmStmt) := [
+    (3, seqList [sw fOk (pushNat 1), sw fSrc (eAdd dst a),
+        whenDo (eGt (ld fSrc) (pushNat 63)) (sw fSrc (pushNat 63))]),
+    (4, set (pushNat 1) (eAdd h (eAnd (eAdd b a) (pushNat 31)))),
+    (6, set (eGe b a) (eSub (eAdd h b) a)),
+    (7, set (eLt (eAdd b a) (pushNat 32)) (eAdd (eAdd h b) a))]
+  byTag.foldr (fun (t, s) rest => ifThenElse (eEq (ld fTag) (pushNat t)) s rest) (seqList [sw fRej (pushNat errProofFormat), .callFn fnReject])
+
+/-- `(dpNC, dpC) := dp_shift_add_6(a = words at dpA, b = words at dpB, s = dpS)`: the
+carry automaton of `x + s` over the 6 index bits (`slab.rs` `dp_shift_add_6`). -/
+def fDp : EvmFn := {
+  name := "_dp_shift_add_6"
+  body :=
+    let ak := eMload (eAdd (ld dpA) (eShl (ld dpK) (pushNat 5)))
+    let bk := eMload (eAdd (ld dpB) (eShl (ld dpK) (pushNat 5)))
+    -- p10 = a + p11, p01 = b + p11, peq = 1 + a + b
+    let p10 := eXor ak (ld dpP11)
+    let p01 := eXor bk (ld dpP11)
+    seqList [
+      sw dpK (pushNat 0),
+      whileDo (eLt (ld dpK) (pushNat 6)) (seqList [
+        emul dpP11 ak bk,
+        sw dpPeq (xorList [pushNat 1, ak, bk]),
+        ifThenElse (eIsZero (eAnd (eShr (ld dpS) (ld dpK)) (pushNat 1)))
+          (ifThenElse (eIsZero (ld dpK))
+            (seqList [sw dpNC (ld dpPeq), sw dpC (pushNat 0)])
+            (seqList [
+              emul dpT (ld dpNC) (ld dpPeq),
+              emul dpNC (ld dpC) p10,
+              sw dpNC (eXor (ld dpNC) (ld dpT)),
+              emul dpC (ld dpC) p01]))
+          (ifThenElse (eIsZero (ld dpK))
+            (seqList [sw dpNC p10, sw dpC p01])
+            (seqList [
+              emul dpT (ld dpC) (ld dpPeq),
+              emul dpC (ld dpNC) p01,
+              sw dpC (eXor (ld dpC) (ld dpT)),
+              emul dpNC (ld dpNC) p10])),
+        inc dpK])]
+}
+
+/-- `fSB := sum_{dst, src = op.src_bit(dst)} eq(r_j, dst) eq(rho_j, src)` for the op `(fTag, fArg)`:
+closed forms for the identity, logical shifts and 64-bit rotations (`shift_bilinear_scratch`),
+the 64-term sum otherwise. -/
+def fShiftBil : EvmFn := {
+  name := "_shift_bilinear"
+  body :=
+    let isId := eOr (eIsZero (ld fTag))
+      (eAnd (eIsZero (ld fArg)) (eOr (eLt (ld fTag) (pushNat 4)) (eEq (ld fTag) (pushNat 5))))
+    seqList [
+      ifThenElse isId
+        (seqList [sw rEqA (pushNat mROut), sw rEqB (pushNat mRho), sw rEqN (pushNat 6), .callFn fnEqEval,
+          sw fSB (ld rEqOut)])
+        (ifThenElse (eEq (ld fTag) (pushNat 1))
+          (seqList [sw dpA (pushNat mROut), sw dpB (pushNat mRho), sw dpS (ld fArg), .callFn fnDp,
+            sw fSB (ld dpNC)])
+          (ifThenElse (eEq (ld fTag) (pushNat 2))
+            (seqList [sw dpA (pushNat mRho), sw dpB (pushNat mROut), sw dpS (ld fArg), .callFn fnDp,
+              sw fSB (ld dpNC)])
+            (ifThenElse (eEq (ld fTag) (pushNat 5))
+              (seqList [sw dpA (pushNat mRho), sw dpB (pushNat mROut), sw dpS (ld fArg), .callFn fnDp,
+                sw fSB (eXor (ld dpNC) (ld dpC))])
+              (seqList [
+                sw fSB (pushNat 0), sw fDst (pushNat 0),
+                whileDo (eLt (ld fDst) (pushNat 64)) (seqList [
+                  srcBitCode,
+                  whenDo (ld fOk) (seqList [
+                    emul fT0 (ldI mEqRJ (ld fDst)) (ldI mEqRhoJ (ld fSrc)),
+                    sw fSB (eXor (ld fSB) (ld fT0))]),
+                  inc fDst])]))))]
+}
+
+/-- Proof byte `i` (`0 ≤ i < 32`, absolute). -/
+def pByte (i : Nat) : EvmStmt := eShr (cd (pAt (pushNat i))) (pushNat 248)
+
+/-- `BaseFoldParams::evm(wv)` columns: `(code_word_vars, final_vars, num_trees)` (pad 9, the
+fold schedule `1, 2, 2, ...` over `num_trees` trees). -/
+def evmParams : List (Nat × Nat × Nat × Nat) :=
+  [(8, 11, 2, 5), (9, 11, 2, 5), (10, 12, 3, 5), (11, 13, 2, 6), (12, 14, 3, 6), (13, 15, 2, 7), (14, 16, 3, 7)]
+
+/-- Validate the envelope's VK and the proof prefix; fill the hand-off parameters, `rRows`,
+`rTerms`, the WPRG section offsets and `fNumWords`; the proof cursor `rCUR` ends after the
+public I/O. `tier`, `queries` and `pow` are the contract's fixed tier. -/
+def fPrefix (tier queries pow : Nat) : EvmFn := {
+  name := "_prefix"
+  body := seqList [
+    -- VK payload: keccak256 = vkDigest (copied above every other region, hashed, then dead)
+    calldataCopy (pushNat mFrontBig) (ld rVK) (ld rVKLEN),
+    needF (eEq (eKeccakMem (pushNat mFrontBig) (ld rVKLEN)) (ld rVKD)) errVk,
+    needF (eGe (ld rVKLEN) (pushNat (4 + 36 + 4))) errVk,
+    -- `[wprg_len u32 le][WPRG][shout spec]`; an `SLBC` payload has `SLBC` at bytes 4..8
+    sw fT0 (vLe 4 (pushNat 0)),
+    needF (eEq (eShr (cd (vAt (pushNat 4))) (pushNat 224)) (pushNat 0x57505247)) errVk,  -- "WPRG"
+    needF (eEq (vLe 4 (pushNat 8)) (pushNat 1)) errVk,
+    -- ShoutRead disabled: the 4 bytes after the WPRG are zero and end the payload
+    needF (eEq (ld rVKLEN) (eAdd (ld fT0) (pushNat 8))) errVk,
+    needF (isZ (eShr (cd (vAt (eAdd (ld fT0) (pushNat 4)))) (pushNat 224))) errVk,
+    sw fNumWords (vLe 4 (pushNat 12)),
+    sw rRows (vLe 4 (pushNat 28)),
+    sw rTerms (vLe 4 (pushNat 36)),
+    needF (isZ (vLe 4 (pushNat 32))) errVk,                       -- num_mul_rows = 0
+    needF (eAnd (eGt (ld fNumWords) (pushNat 0)) (eLe (ld fNumWords) (pushNat (2 ^ 14)))) errVk,
+    needF (eAnd (eGt (ld rRows) (pushNat 0)) (eLe (ld rRows) (pushNat (2 ^ 14)))) errVk,
+    needF (eLe (vLe 4 (pushNat 16)) (ld fNumWords)) errVk,          -- input_words
+    needF (eLe (eAdd (vLe 4 (pushNat 20)) (vLe 4 (pushNat 24))) (ld fNumWords)) errVk,
+    needF (eLt (ld rTerms) (pushNat (2 ^ 32))) errVk,
+    sw rConsts (vAt (pushNat (4 + 36))),
+    sw rOffs (eAdd (ld rConsts) (eMul (ld rRows) (pushNat 24))),
+    sw rTermsB (eAdd (ld rOffs) (eMul (eAdd (eMul (ld rRows) (pushNat 3)) (pushNat 1)) (pushNat 4))),
+    needF (eEq (ld fT0) (eSub (eAdd (ld rTermsB) (eMul (ld rTerms) (pushNat 6))) (vAt (pushNat 4)))) errVk,
+    -- word_vars = max(8, ceil log2 num_words); row_vars = ceil log2 max(rows, 16)
+    sw hoWv (pushNat 8),
+    whileDo (eLt (eShl (pushNat 1) (ld hoWv)) (ld fNumWords)) (inc hoWv),
+    sw hoRv (pushNat 4),
+    whileDo (eLt (eShl (pushNat 1) (ld hoRv)) (ld rRows)) (inc hoRv),
+    -- proof header: "SLAB", version 2, tier, wv, rv, log_b = 0, reserved 0
+    needF (eGe (ld rPLEN) (pushNat 46)) errProofFormat,
+    needF (eEq (eShr (cd (ld rP0)) (pushNat 224)) (pushNat 0x534c4142)) errProofFormat,
+    needF (eEq (pByte 4) (pushNat 2)) errProofFormat,
+    needF (eEq (pByte 5) (pushNat tier)) errTier,
+    needF (eEq (pByte 6) (ld hoWv)) errProofFormat,
+    needF (eEq (pByte 7) (ld hoRv)) errProofFormat,
+    needF (isZ (pByte 8)) errProofFormat,
+    needF (isZ (pByte 9)) errProofFormat,
+    sw fTp (pLe 2 (pushNat 10)),
+    needF (eLe (eAdd (pushNat 44) (ld fTp)) (ld rPLEN)) errProofFormat,
+    sw hoRoot0 (cd (pAt (pushNat 12))),
+    -- the single public block: u16 n (<= 64), n x (u16 word < num_words, u64 value)
+    sw fNPub (pLe 2 (pushNat 44)),
+    needF (eLe (ld fNPub) (pushNat 64)) errProofFormat,
+    needF (eEq (ld fTp) (eAdd (pushNat 2) (eMul (pushNat 10) (ld fNPub)))) errProofFormat,
+    sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (ld fNPub)) (seqList [
+      needF (eLt (pLe 2 (eAdd (pushNat 46) (eMul (pushNat 10) (ld rI)))) (ld fNumWords)) errProofFormat,
+      inc rI]),
+    -- statements_root = keccak256(u16_le(1) || keccak256(block))
+    calldataCopy (pushNat mFrontBig) (pAt (pushNat 44)) (ld fTp),
+    mstore (pushNat (mFrontBig + 2)) (eKeccakMem (pushNat mFrontBig) (ld fTp)),
+    mstore8 (pushNat mFrontBig) (pushNat 1), mstore8 (pushNat (mFrontBig + 1)) (pushNat 0),
+    needF (eEq (eKeccakMem (pushNat mFrontBig) (pushNat 34)) (ld rSTR)) errPublicIo,
+    sw rCUR (eAdd (pushNat 44) (ld fTp)),
+    -- BaseFoldParams::evm(wv)
+    sw hoTier (pushNat tier), sw hoQueries (pushNat queries), sw hoPow (pushNat pow),
+    sw hoLir (pushNat 4), sw hoPad (pushNat 9),
+    seqList (evmParams.map fun (wv, cwv, fin, trees) =>
+      whenDo (eEq (ld hoWv) (pushNat wv)) (seqList [
+        sw hoCwv (pushNat cwv), sw hoFinalVars (pushNat fin), sw hoTrees (pushNat trees)])),
+    -- descriptor = [tier, wv, cwv, pad, lir, final, trees, fs0..fs5, q_lo, q_hi, pow]
+    mstore (pushNat mDesc) (xorList [
+      pushNat (tier <<< 248), eShl (ld hoWv) (pushNat 240), eShl (ld hoCwv) (pushNat 232),
+      pushNat ((9 <<< 224) ||| (4 <<< 216)), eShl (ld hoFinalVars) (pushNat 208),
+      eShl (ld hoTrees) (pushNat 200),
+      -- fs0 = 1, fs1..fs5 = 2 while the tree exists
+      pushNat (1 <<< 192),
+      eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 1))) (pushNat 184),
+      eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 2))) (pushNat 176),
+      eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 3))) (pushNat 168),
+      eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 4))) (pushNat 160),
+      eShl (eMul (pushNat 2) (eGt (ld hoTrees) (pushNat 5))) (pushNat 152),
+      pushNat (((queries &&& 0xff) <<< 144) ||| ((queries >>> 8) <<< 136) ||| (pow <<< 128))])]
+}
+
+/-- Absorb the `n` proof `Ext3`s starting at proof byte `rSrc` (already absolute) under `tag`. -/
+def absorbFrom (tag n : Nat) : EvmStmt :=
+  seqList [sw rTag (pushNat tag), sw rCnt (pushNat n), .callFn fnTrAbsorbExtCd]
+
+/-- `STEP_OUTER`: transcript binding, the degree-3 outer zerocheck and its final evaluation. -/
+def fOuter : EvmFn := {
+  name := "_outer"
+  body := seqList [
+    sw rTRS (pushNat (trInitState "solana-keccak-slab")), sw rTRC (pushNat 0),
+    absorbWord 0x01 rVKD,
+    absorbWord 0x02 rSTR,
+    sw rTag (pushNat 0x05), sw rU64 (pushNat 1), .callFn fnTrAbsorbU64,
+    sw rTag (pushNat 0x03), sw rSrc (pushNat mDesc), sw rLen (pushNat 16), .callFn fnTrAbsorbMem,
+    sw rTag (pushNat 0x04), sw rSrc (pAt (pushNat 12)), sw rLen (pushNat 32), .callFn fnTrAbsorbCd,
+    fillChallenges mTauJ (pushNat 6),
+    fillChallenges mTauI (ld hoRv),
+    sw rClaim (pushNat 0), sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (eAdd (ld hoRv) (pushNat 7))) (seqList [
+      sw rSrc (pAt (ld rCUR)),
+      readExt rG0, readExt rG2, readExt rG3,
+      absorbFrom 0x10 3,
+      .callFn fnTrChal, sw rR (ld rCh), swI mROut (ld rI) (ld rR),
+      .callFn fnDeg3,
+      inc rI]),
+    sw rSrc (pAt (ld rCUR)),
+    readExt rVa, readExt rVb, readExt rVc,
+    absorbFrom 0x11 3,
+    .callFn fnTrChalNZ, sw hoGamma (ld rCh),
+    sw fRRb (ldI mROut (eAdd (ld hoRv) (pushNat 6))),
+    needF (eGt (ld fRRb) (pushNat 1)) errOuter,
+    sw rScale (eXor (ld fRRb) (pushNat 1)),
+    .callFn fnPrefixDot,
+    sw rEqA (pushNat mTauJ), sw rEqB (pushNat mROut), sw rEqN (pushNat 6), .callFn fnEqEval,
+    emul fT0 (ld rScale) (ld rEqOut),
+    emul fT0 (ld fT0) (ld fT2),
+    emul fT1 (ld rVa) (ld rVb),
+    emul fT0 (ld fT0) (eXor (ld fT1) (ld rVc)),
+    needF (eEq (ld rClaim) (ld fT0)) errOuter,
+    sw rEqDst (pushNat mEqRJ), sw rEqR (pushNat mROut), sw rEqN (pushNat 6), .callFn fnEqFill,
+    emul fGamma2 (ld hoGamma) (ld hoGamma),
+    emul fT0 (ld hoGamma) (ld rVb),
+    emul fT1 (ld fGamma2) (ld rVc),
+    sw rWordT (xorList [ld rVa, ld fT0, ld fT1]),
+    -- big-table layout: eq(r_i) | eq(rho_w) | buckets | row slots | marks | touched
+    sw rEqRI (pushNat mFrontBig),
+    sw rEqRW (eAdd (ld rEqRI) (eShl (pushNat 32) (ld hoRv))),
+    sw rBK (eAdd (ld rEqRW) (eShl (pushNat 32) (ld hoWv))),
+    sw fRT (eAdd (ld rBK) (pushNat (1536 * 32))),
+    sw fSeen (eAdd (ld fRT) (pushNat (1536 * 32))),
+    sw fTouched (eAdd (ld fSeen) (pushNat (1536 * 32)))]
+}
+
+/-- `STEP_OUTER_EQ` + `STEP_OUTER_CONST`: `word_target += scale_data * sum_i eq(r_i, i) *
+(mle(A_i) + gamma mle(B_i) + gamma^2 mle(C_i))` over the row constants. -/
+def fConst : EvmFn := {
+  name := "_outer_const"
+  body := seqList ([
+    sw rEqDst (ld rEqRI), sw rEqR (pushNat (mROut + 6 * 32)), sw rEqN (ld hoRv), .callFn fnEqFill,
+    sw fS0 (pushNat 0), sw fS1 (pushNat 0), sw fS2 (pushNat 0),
+    sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (ld rRows)) (seqList ([
+      sw fEi (eMload (eAdd (ld rEqRI) (eShl (ld rI) (pushNat 5))))] ++
+      ([fS0, fS1, fS2].zipIdx.map fun (acc, side) => seqList [
+        sw fW (leOfTop 8 (cd (eAdd (ld rConsts) (eAdd (eMul (ld rI) (pushNat 24)) (pushNat (8 * side)))))),
+        whenDo (ld fW) (seqList [
+          sw rMleW (ld fW), sw rMleTbl (pushNat mEqRJ), .callFn fnMleU64,
+          emul fT0 (ld fEi) (ld rMle),
+          sw acc (eXor (ld acc) (ld fT0))])]) ++
+      [inc rI])),
+    emul fT0 (ld hoGamma) (ld fS1),
+    emul fT1 (ld fGamma2) (ld fS2),
+    emul fT0 (ld rScale) (xorList [ld fS0, ld fT0, ld fT1]),
+    sw rWordT (eXor (ld rWordT) (ld fT0))])
+}
+
+/-- `STEP_PUB_AND_INNER` + `STEP_INNER_EQ`: public-I/O target, the masked inner sumcheck, and the
+`eq(rho_j)`, `eq(rho_w)` tables. -/
+def fPubInner : EvmFn := {
+  name := "_pub_and_inner"
+  body := seqList [
+    fillChallenges mTauJPub (pushNat 6),
+    .callFn fnTrChalNZ, sw fEtaPub (ld rCh),
+    .callFn fnTrChalNZ,                                   -- eta_batch (one instance)
+    sw rEqDst (pushNat mEqRhoJ), sw rEqR (pushNat mTauJPub), sw rEqN (pushNat 6), .callFn fnEqFill,
+    sw fPubTarget (pushNat 0), sw fEtaPow (pushNat 1), sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (ld fNPub)) (seqList [
+      sw fW (pLe 8 (eAdd (pushNat 48) (eMul (pushNat 10) (ld rI)))),
+      whenDo (ld fW) (seqList [
+        sw rMleW (ld fW), sw rMleTbl (pushNat mEqRhoJ), .callFn fnMleU64,
+        emul fT0 (ld fEtaPow) (ld rMle),
+        sw fPubTarget (eXor (ld fPubTarget) (ld fT0))]),
+      emul fEtaPow (ld fEtaPow) (ld fEtaPub),
+      inc rI]),
+    .callFn fnTrChalNZ, .callFn fnTrChalNZ, .callFn fnTrChalNZ,   -- beta_sv, beta_sa, beta_shi
+    .callFn fnTrChalNZ, sw fBetaPub (ld rCh),
+    emul fT0 (ld fBetaPub) (ld fPubTarget),
+    sw rClaim (eXor (ld rWordT) (ld fT0)),
+    sw rSrc (pAt (ld rCUR)), readExt fMaskSum, absorbFrom 0x32 1,
+    .callFn fnTrChalNZ, sw hoZkLambda (ld rCh),
+    emul fT0 (ld hoZkLambda) (ld fMaskSum),
+    sw rClaim (eXor (ld rClaim) (ld fT0)),
+    sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (eAdd (ld hoWv) (pushNat 7))) (seqList [
+      sw rSrc (pAt (ld rCUR)),
+      readExt rG0, readExt rG2,
+      absorbFrom 0x30 2,
+      .callFn fnTrChal, sw rR (ld rCh), swI mRho (ld rI) (ld rR),
+      .callFn fnQuad,
+      inc rI]),
+    sw rSrc (pAt (ld rCUR)), readExt hoSegVal, absorbFrom 0x31 1,
+    sw rSrc (pAt (ld rCUR)), readExt hoZkGEval, absorbFrom 0x33 1,
+    sw hoRhoB (ldI mRho (eAdd (ld hoWv) (pushNat 6))),
+    needF (eGt (ld hoRhoB) (pushNat 1)) errInner,
+    sw hoInnerClaim (ld rClaim),
+    mcopy (pushNat hoRhoJ) (pushNat mRho) (pushNat (6 * 32)),
+    mcopy (pushNat hoRhoW) (pushNat (mRho + 6 * 32)) (eShl (ld hoWv) (pushNat 5)),
+    sw rEqDst (pushNat mEqRhoJ), sw rEqR (pushNat mRho), sw rEqN (pushNat 6), .callFn fnEqFill,
+    sw rEqDst (ld rEqRW), sw rEqR (pushNat (mRho + 6 * 32)), sw rEqN (ld hoWv), .callFn fnEqFill]
+}
+
+/-- Clear `n` words at the address held in register `base`. -/
+def zeroWords (base : Nat) (n : Nat) : EvmStmt :=
+  calldataCopy (ld base) eCalldataSize (pushNat (32 * n))
+
+/-- CSR offset `lin` (absolute calldata of the VK). -/
+def csrAt (lin : EvmStmt) : EvmStmt := leOfTop 4 (cd (eAdd (ld rOffs) (eShl lin (pushNat 2))))
+
+/-- `STEP_WPRG_WEIGHTS`: `bucket[side, op] += eq(r_i, i) * sum_{terms (w, op) of row i, side}
+eq(rho_w, w)`, one product per distinct `(side, op)` of a row; every CSR offset and term is
+range-checked (`WprgView::offsets_valid`, `terms_valid`). -/
+def fWeights : EvmFn := {
+  name := "_wprg_weights"
+  body := seqList [
+    zeroWords rBK 1536, zeroWords fRT 1536, zeroWords fSeen 1536,
+    needF (isZ (csrAt (pushNat 0))) errVk,
+    sw fPrev (pushNat 0),
+    sw rS (pushNat 0),                 -- linear form index 3 i + side
+    sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (ld rRows)) (seqList [
+      sw fEi (eMload (eAdd (ld rEqRI) (eShl (ld rI) (pushNat 5)))),
+      sw fNT (pushNat 0),
+      sw fT2 (pushNat 0),              -- side
+      whileDo (eLt (ld fT2) (pushNat 3)) (seqList [
+        sw fLo (ld fPrev),
+        sw fHi (csrAt (eAdd (ld rS) (pushNat 1))),
+        needF (eLe (ld fLo) (ld fHi)) errVk,
+        needF (eLe (ld fHi) (ld rTerms)) errVk,
+        sw rTi (ld fLo),
+        whileDo (eLt (ld rTi) (ld fHi)) (seqList [
+          sw fW (cd (eAdd (ld rTermsB) (eMul (ld rTi) (pushNat 6)))),
+          sw fTag (eAnd (eShr (ld fW) (pushNat 216)) (pushNat 0xff)),
+          sw fArg (eAnd (eShr (ld fW) (pushNat 208)) (pushNat 0xff)),
+          sw fW (leOfTop 4 (ld fW)),
+          needF (eLt (ld fW) (ld fNumWords)) errVk,
+          needF (eLe (ld fTag) (pushNat 7)) errVk,
+          needF (eOr (ld fTag) (isZ (ld fArg))) errVk,
+          -- canonical amount (`bucket_amount`), fOk = 0 when the op maps every word to zero
+          sw fOk (pushNat 1),
+          whenDo (eOr (eEq (ld fTag) (pushNat 1)) (eEq (ld fTag) (pushNat 2)))
+            (whenDo (eGt (ld fArg) (pushNat 63)) (sw fOk (pushNat 0))),
+          whenDo (eEq (ld fTag) (pushNat 3)) (whenDo (eGt (ld fArg) (pushNat 63)) (sw fArg (pushNat 63))),
+          whenDo (eEq (ld fTag) (pushNat 4)) (sw fArg (eAnd (ld fArg) (pushNat 31))),
+          whenDo (eEq (ld fTag) (pushNat 5)) (sw fArg (eAnd (ld fArg) (pushNat 63))),
+          whenDo (eGt (ld fTag) (pushNat 5)) (whenDo (eGt (ld fArg) (pushNat 31)) (sw fOk (pushNat 0))),
+          whenDo (ld fOk) (seqList [
+            sw fSlot (xorList [eMul (ld fT2) (pushNat 512), eShl (ld fTag) (pushNat 6), ld fArg]),
+            sw fT0 (eAdd (ld fRT) (eShl (ld fSlot) (pushNat 5))),
+            mstore (ld fT0) (eXor (eMload (ld fT0)) (eMload (eAdd (ld rEqRW) (eShl (ld fW) (pushNat 5))))),
+            sw fT1 (eAdd (ld fSeen) (eShl (ld fSlot) (pushNat 5))),
+            whenDo (eNe (eMload (ld fT1)) (eAdd (ld rI) (pushNat 1))) (seqList [
+              mstore (ld fT1) (eAdd (ld rI) (pushNat 1)),
+              mstore (eAdd (ld fTouched) (eShl (ld fNT) (pushNat 5))) (ld fSlot),
+              inc fNT])]),
+          inc rTi]),
+        sw fPrev (ld fHi),
+        inc rS, inc fT2]),
+      -- bucket[slot] += eq(r_i, i) * row[slot]
+      sw rTi (pushNat 0),
+      whileDo (eLt (ld rTi) (ld fNT)) (seqList [
+        sw fSlot (eMload (eAdd (ld fTouched) (eShl (ld rTi) (pushNat 5)))),
+        sw fT0 (eAdd (ld fRT) (eShl (ld fSlot) (pushNat 5))),
+        emul fT1 (ld fEi) (eMload (ld fT0)),
+        mstore (ld fT0) (pushNat 0),
+        sw fT0 (eAdd (ld rBK) (eShl (ld fSlot) (pushNat 5))),
+        mstore (ld fT0) (eXor (eMload (ld fT0)) (ld fT1)),
+        inc rTi]),
+      inc rI]),
+    needF (eEq (ld fPrev) (ld rTerms)) errVk]
+}
+
+/-- `STEP_WEIGHT_FOLD`: `w_data = scale_data * sum_op (A_op + gamma B_op + gamma^2 C_op) *
+shift_bilinear(op)`. -/
+def fFold : EvmFn := {
+  name := "_weight_fold"
+  body := seqList [
+    sw fAcc (pushNat 0), sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (pushNat 512)) (seqList [
+      sw rVa (eMload (eAdd (ld rBK) (eShl (ld rI) (pushNat 5)))),
+      sw rVb (eMload (eAdd (ld rBK) (eShl (eAdd (ld rI) (pushNat 512)) (pushNat 5)))),
+      sw rVc (eMload (eAdd (ld rBK) (eShl (eAdd (ld rI) (pushNat 1024)) (pushNat 5)))),
+      whenDo (eOr (ld rVa) (eOr (ld rVb) (ld rVc))) (seqList [
+        emul fT0 (ld hoGamma) (ld rVb),
+        emul fT1 (ld fGamma2) (ld rVc),
+        sw fT2 (xorList [ld rVa, ld fT0, ld fT1]),
+        sw fTag (eShr (ld rI) (pushNat 6)), sw fArg (eAnd (ld rI) (pushNat 63)),
+        .callFn fnShiftBil,
+        emul fT0 (ld fT2) (ld fSB),
+        sw fAcc (eXor (ld fAcc) (ld fT0))]),
+      inc rI]),
+    emul fWData (ld rScale) (ld fAcc)]
+}
+
+/-- `prod_{k in [lo, hi)} (1 + v_k)` over the word array `arr` into `dst` (registers `rTi`). -/
+def prodOneMinus (dst arr : Nat) (lo hi : EvmStmt) : EvmStmt := seqList [
+  sw dst (pushNat 1), sw rTi lo,
+  whileDo (eLt (ld rTi) hi) (seqList [
+    emul dst (ld dst) (eXor (pushNat 1) (ldI arr (ld rTi))), inc rTi])]
+
+/-- `STEP_INNER_FINAL`: the inner sumcheck's last claim against the data, public and blinding
+weights and the ZK mask term. -/
+def fInnerFinal : EvmFn := {
+  name := "_inner_final"
+  body := seqList [
+    -- mv = min(rv, wv - 2)
+    sw fT2 (ld hoRv),
+    whenDo (eGt (ld fT2) (eSub (ld hoWv) (pushNat 2))) (sw fT2 (eSub (ld hoWv) (pushNat 2))),
+    -- j_inner = eq(r_j, rho_j), i_inner = eq(r_i[..mv], rho_w[..mv])
+    sw rEqA (pushNat mROut), sw rEqB (pushNat mRho), sw rEqN (pushNat 6), .callFn fnEqEval,
+    sw rA1 (ld rEqOut),
+    sw rEqA (pushNat (mROut + 6 * 32)), sw rEqB (pushNat (mRho + 6 * 32)), sw rEqN (ld fT2), .callFn fnEqEval,
+    emul rA1 (ld rA1) (ld rEqOut),
+    -- pad_i over r_i[mv..rv], pad_w over rho_w[mv..wv-2]
+    prodOneMinus rA2 (mROut + 6 * 32) (ld fT2) (ld hoRv),
+    emul rA1 (ld rA1) (ld rA2),
+    prodOneMinus rA2 (mRho + 6 * 32) (ld fT2) (eSub (ld hoWv) (pushNat 2)),
+    emul rA1 (ld rA1) (ld rA2),
+    -- quad factor over (a, b) = rho_w[wv-2], rho_w[wv-1]:
+    -- (1+a)(1+b) + gamma a (1+b) + gamma^2 (1+a) b
+    sw fT0 (ldI (mRho + 6 * 32) (eSub (ld hoWv) (pushNat 2))),
+    sw fT1 (ldI (mRho + 6 * 32) (eSub (ld hoWv) (pushNat 1))),
+    emul rA2 (eXor (pushNat 1) (ld fT0)) (eXor (pushNat 1) (ld fT1)),
+    emul rA3 (ld fT0) (eXor (pushNat 1) (ld fT1)),
+    emul rA3 (ld hoGamma) (ld rA3),
+    sw rA2 (eXor (ld rA2) (ld rA3)),
+    emul rA3 (eXor (pushNat 1) (ld fT0)) (ld fT1),
+    emul rA3 (ld fGamma2) (ld rA3),
+    sw rA2 (eXor (ld rA2) (ld rA3)),
+    emul rA1 (ld rA1) (ld rA2),
+    emul rA1 (ld rA1) (ld fRRb),                          -- w_blind
+    -- w_pub = beta_pub eq(tau_j_pub, rho_j) sum_p eta_pub^p eq(rho_w, w_p)
+    sw rA3 (pushNat 0), sw fEtaPow (pushNat 1), sw rI (pushNat 0),
+    whileDo (eLt (ld rI) (ld fNPub)) (seqList [
+      sw fW (pLe 2 (eAdd (pushNat 46) (eMul (pushNat 10) (ld rI)))),
+      emul fT0 (ld fEtaPow) (eMload (eAdd (ld rEqRW) (eShl (ld fW) (pushNat 5)))),
+      sw rA3 (eXor (ld rA3) (ld fT0)),
+      emul fEtaPow (ld fEtaPow) (ld fEtaPub),
+      inc rI]),
+    sw rEqA (pushNat mTauJPub), sw rEqB (pushNat mRho), sw rEqN (pushNat 6), .callFn fnEqEval,
+    emul rA3 (ld rA3) (ld rEqOut),
+    emul rA3 (ld rA3) (ld fBetaPub),
+    -- w_total = (1 + rho_b)(w_data + w_pub) + rho_b w_blind
+    emul rA2 (eXor (pushNat 1) (ld hoRhoB)) (eXor (ld fWData) (ld rA3)),
+    emul rA3 (ld hoRhoB) (ld rA1),
+    sw rA2 (eXor (ld rA2) (ld rA3)),
+    -- claim = w_total seg_val + lambda g_eval
+    emul rA2 (ld rA2) (ld hoSegVal),
+    emul rA3 (ld hoZkLambda) (ld hoZkGEval),
+    needF (eEq (ld hoInnerClaim) (eXor (ld rA2) (ld rA3))) errInner]
+}
+
+/-- The constraint-phase functions in index order. -/
+def frontFns (tier queries pow : Nat) : Array EvmFn :=
+  #[fReject, fPExt, fDeg3, fQuad, fPrefixDot, fDp, fShiftBil, fPrefix tier queries pow, fOuter, fConst, fPubInner,
+    fWeights, fFold, fInnerFinal]
+
+/-- Run every constraint phase (the envelope registers are set). -/
+def frontRun : EvmStmt := seqList [
+  .callFn fnInitPhi,
+  .callFn fnPrefix, .callFn fnOuter, .callFn fnConst, .callFn fnPubInner,
+  .callFn fnWeights, .callFn fnFold, .callFn fnInnerFinal]
+
+end Dreggference.Evm.KeccakSlab

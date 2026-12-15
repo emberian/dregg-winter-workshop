@@ -884,6 +884,7 @@ private theorem allowedCoreOp_spec_matches :
           | .message =>
             match Jaune.UInt8.toMessageOp op with
             | some .call => spec == (7, 1, 7)
+            | some .create2 => spec == (4, 1, 4)
             | some .staticcall => spec == (6, 1, 6)
             | _ => false
           | _ => false) = true := by
@@ -1244,6 +1245,210 @@ theorem messageOp_call_suffix (ctx : Jaune.CallContext) (base : Jaune.Frame.Stat
     · simp only [Jaune.Except.assert, hDyn, ↓reduceIte]
       exact ⟨rfl, StateObsEq.of_setStateStack base _ _⟩
 
+/-! ### `CREATE2`: the creation preflight never reads below the popped words -/
+
+@[simp] theorem setStateStack_withGasLeft (base : Jaune.Frame.State) (stk : List Jaune.U256) (g : Nat) :
+    (setStateStack base stk).withGasLeft g = setStateStack (base.withGasLeft g) stk := by
+  rcases base with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+
+@[simp] theorem setStateStack_withReturnData (base : Jaune.Frame.State) (stk : List Jaune.U256) (rd : Jaune.Bytes) :
+    (setStateStack base stk).withReturnData rd = setStateStack (base.withReturnData rd) stk := by
+  rcases base with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+
+@[simp] theorem setStateStack_incrementNonce (base : Jaune.Frame.State) (stk : List Jaune.U256) (a : Jaune.Address) :
+    (setStateStack base stk).incrementNonce a = setStateStack (base.incrementNonce a) stk := by
+  rcases base with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+
+@[simp] theorem setStateStack_memory (base : Jaune.Frame.State) (stk : List Jaune.U256) :
+    (setStateStack base stk).memory = base.memory := rfl
+
+private theorem create2PushZero_suffix (s : Jaune.Frame.State) (loc b₁ b₂ : List Jaune.U256)
+    (hEq : b₁.length = b₂.length) :
+    MsgOutcomeSuffixRel (loc.length + 1) b₁ b₂
+      (Jaune.MessageOp.Outcome.ofExcept (do let t ← (setStateStack s (loc ++ b₁)).push 0; return .done (.ok t)))
+      (Jaune.MessageOp.Outcome.ofExcept (do let t ← (setStateStack s (loc ++ b₂)).push 0; return .done (.ok t))) := by
+  have hP := push_suffix_rel s.machine 0 loc b₁ b₂ hEq
+  simp only [Jaune.MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure]
+  unfold Jaune.Frame.State.push Jaune.Frame.State.liftMachine
+  dsimp only [setStateStack_machine]
+  cases hp1 : (setMachStack s.machine (loc ++ b₁)).push 0 with
+  | error e₁ =>
+    rcases e₁ with ⟨r₁, m₁⟩
+    cases hp2 : (setMachStack s.machine (loc ++ b₂)).push 0 with
+    | ok _ => rw [hp1, hp2] at hP; exact False.elim hP
+    | error e₂ =>
+      rcases e₂ with ⟨r₂, m₂⟩
+      rw [hp1, hp2] at hP; rcases hP with ⟨rfl, rfl, rfl⟩
+      exact ⟨rfl, StateObsEq.of_setStateStack s _ _⟩
+  | ok m₁ =>
+    cases hp2 : (setMachStack s.machine (loc ++ b₂)).push 0 with
+    | error _ => rw [hp1, hp2] at hP; exact False.elim hP
+    | ok m₂ =>
+      rw [hp1, hp2] at hP; rcases hP with ⟨rfl, rfl⟩
+      exact ⟨0 :: loc, by simp, s, by rw [withMachine_setStateStack_mach], by rw [withMachine_setStateStack_mach]⟩
+
+private theorem create2PushZero_suffix_match (s : Jaune.Frame.State) (loc b₁ b₂ : List Jaune.U256)
+    (hEq : b₁.length = b₂.length) :
+    MsgOutcomeSuffixRel (loc.length + 1) b₁ b₂
+      (match (setStateStack s (loc ++ b₁)).push 0 with
+        | .error err => Jaune.MessageOp.Outcome.done (.error err)
+        | .ok v => Jaune.MessageOp.Outcome.done (.ok v))
+      (match (setStateStack s (loc ++ b₂)).push 0 with
+        | .error err => Jaune.MessageOp.Outcome.done (.error err)
+        | .ok v => Jaune.MessageOp.Outcome.done (.ok v)) := by
+  have h := create2PushZero_suffix s loc b₁ b₂ hEq
+  simp only [Jaune.MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure] at h
+  revert h
+  cases (setStateStack s (loc ++ b₁)).push 0 <;> cases (setStateStack s (loc ++ b₂)).push 0 <;> exact id
+
+theorem prepareCreate_step_suffix (ctx : Jaune.CallContext) (base : Jaune.Frame.State)
+    (endow : Jaune.U256) (newAddr : Jaune.Address) (mi ms : Nat)
+    (loc b₁ b₂ : List Jaune.U256) (hEq : b₁.length = b₂.length) :
+    MsgOutcomeSuffixRel (loc.length + 1) b₁ b₂
+      (Jaune.prepareCreate.step ctx (setStateStack base (loc ++ b₁)) endow newAddr mi ms)
+      (Jaune.prepareCreate.step ctx (setStateStack base (loc ++ b₂)) endow newAddr mi ms) := by
+  unfold Jaune.prepareCreate.step
+  simp only [setStateStack_memory, Jaune.MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure,
+    setStateStack_gasLeft, setStateStack_withGasLeft, setStateStack_withReturnData, setStateStack_account,
+    setStateStack_incrementNonce, addAccessedAddress_setStateStack, Jaune.Frame.State.assertDynamic]
+  by_cases hA : (ctx.block.rules.creation.initCodeLimit = true → ms ≤ ctx.block.rules.code.maxInitCodeSize)
+  · simp only [Jaune.Except.assert, eq_true hA, ↓reduceIte]
+    by_cases hS : ctx.isStatic = true
+    · simp only [hS, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+    · simp only [hS, Bool.not_false, ↓reduceIte]
+      generalize (base.withGasLeft (base.gasLeft - Jaune.except64th base.gasLeft)).withReturnData [] = s1
+      by_cases hB : (s1.account ctx.recipient).balance < endow ∨ (s1.account ctx.recipient).nonce = Jaune.UInt64.max ∨
+          ctx.depthLeft = 0
+      · simp only [eq_true hB, ↓reduceIte]
+        exact create2PushZero_suffix _ loc b₁ b₂ hEq
+      · simp only [eq_false hB, ↓reduceIte]
+        generalize (s1.incrementNonce ctx.recipient).addAccessedAddress newAddr = s2
+        by_cases hC : (s2.account newAddr).nonce ≠ 0 ∨ (s2.account newAddr).code.size ≠ 0
+        · simp only [eq_true hC, ↓reduceIte]
+          exact create2PushZero_suffix _ loc b₁ b₂ hEq
+        · simp only [eq_false hC, ↓reduceIte]
+          exact ⟨rfl, rfl, loc, rfl, s2, rfl, rfl⟩
+  · simp only [Jaune.Except.assert, eq_false hA, ↓reduceIte]
+    exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+
+@[simp] theorem withholdCreateGas_setStateStack (base : Jaune.Frame.State) (stk : List Jaune.U256) :
+    (setStateStack base stk).withholdCreateGas =
+      (base.withholdCreateGas.1, setStateStack base.withholdCreateGas.2 stk) := by
+  rcases base with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+
+@[simp] theorem setMachStack_withholdCreateGas (m : Jaune.Machine) (stk : List Jaune.U256) :
+    (setMachStack m stk).withholdCreateGas = (m.withholdCreateGas.1, setMachStack m.withholdCreateGas.2 stk) := by
+  rcases m with ⟨_, _, _, _, _⟩; rfl
+
+@[simp] theorem setMachStack_drainStateGasReservoir (m : Jaune.Machine) (stk : List Jaune.U256) :
+    (setMachStack m stk).drainStateGasReservoir =
+      (m.drainStateGasReservoir.1, setMachStack m.drainStateGasReservoir.2 stk) := by
+  rcases m with ⟨_, _, _, _, _⟩; rfl
+
+theorem prepareCreateAmsterdam_step_suffix (ctx : Jaune.CallContext) (st : Jaune.StateGasRules)
+    (base : Jaune.Frame.State) (endow : Jaune.U256) (newAddr : Jaune.Address) (mi ms : Nat)
+    (loc b₁ b₂ : List Jaune.U256) (hEq : b₁.length = b₂.length) :
+    MsgOutcomeSuffixRel (loc.length + 1) b₁ b₂
+      (Jaune.prepareCreateAmsterdam.step ctx st (setStateStack base (loc ++ b₁)) endow newAddr mi ms)
+      (Jaune.prepareCreateAmsterdam.step ctx st (setStateStack base (loc ++ b₂)) endow newAddr mi ms) := by
+  unfold Jaune.prepareCreateAmsterdam.step
+  simp only [setStateStack_memory, Jaune.MessageOp.Outcome.ofExcept, bind, Except.bind, pure, Except.pure,
+    setStateStack_withReturnData, setStateStack_account, recordAccountRead_setStateStack,
+    addAccessedAddress_setStateStack]
+  generalize (base.withReturnData []).recordAccountRead ctx.block.rules ctx.recipient = s1
+  by_cases hB : (s1.account ctx.recipient).balance < endow ∨ (s1.account ctx.recipient).nonce = Jaune.UInt64.max ∨
+      ctx.depthLeft = 0
+  · simp only [eq_true hB, ↓reduceIte]
+    exact create2PushZero_suffix _ loc b₁ b₂ hEq
+  · simp only [eq_false hB, ↓reduceIte]
+    generalize (s1.addAccessedAddress newAddr).recordAccountRead ctx.block.rules newAddr = s2
+    have hFold : ∀ (t : Jaune.Frame.State) (stk : List Jaune.U256),
+        (setStateStack t stk).withMachine (setStateStack t stk).machine.withholdCreateGas.2 =
+          setStateStack (t.withMachine t.machine.withholdCreateGas.2) stk := by
+      intro t stk; rcases t with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+    have hFold2 : ∀ (t : Jaune.Frame.State) (stk : List Jaune.U256),
+        (setStateStack t stk).withMachine (setStateStack t stk).machine.drainStateGasReservoir.2 =
+          setStateStack (t.withMachine t.machine.drainStateGasReservoir.2) stk := by
+      intro t stk; rcases t with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+    have hDr : ∀ (t : Jaune.Frame.State) (stk : List Jaune.U256),
+        (setStateStack t stk).machine.drainStateGasReservoir.1 = t.machine.drainStateGasReservoir.1 := by
+      intro t stk; rcases t with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+    have hWh : ∀ (t : Jaune.Frame.State) (stk : List Jaune.U256),
+        (setStateStack t stk).machine.withholdCreateGas.1 = t.machine.withholdCreateGas.1 := by
+      intro t stk; rcases t with ⟨⟨_, _, _, _, _⟩, _, _, _⟩; rfl
+    by_cases hNA : (s2.account newAddr).isEmpty = true
+    · simp only [hNA, ↓reduceIte]
+      rw [chargeStateGas_setStateStack, chargeStateGas_setStateStack]
+      cases hc : s2.chargeStateGas st.newAccount with
+      | error e =>
+        rcases e with ⟨r, t⟩
+        exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+      | ok t =>
+        dsimp only
+        simp only [hFold, hFold2, hDr, hWh, setStateStack_account, setStateStack_incrementNonce]
+        by_cases hC : ((t.withMachine t.machine.withholdCreateGas.2).account newAddr).nonce ≠ 0 ∨
+            ((t.withMachine t.machine.withholdCreateGas.2).account newAddr).code.size ≠ 0
+        · simp only [eq_true hC, ↓reduceIte]
+          exact create2PushZero_suffix ((t.withMachine t.machine.withholdCreateGas.2).incrementNonce ctx.recipient) loc b₁ b₂ hEq
+        · simp only [eq_false hC, ↓reduceIte]
+          exact ⟨rfl, rfl, loc, rfl, _, rfl, rfl⟩
+    · have hNA' : (s2.account newAddr).isEmpty = false := by simpa using hNA
+      simp only [hNA', Bool.false_eq_true, ↓reduceIte]
+      simp only [hFold, hFold2, hDr, hWh, setStateStack_account, setStateStack_incrementNonce]
+      by_cases hC : ((s2.withMachine s2.machine.withholdCreateGas.2).account newAddr).nonce ≠ 0 ∨
+          ((s2.withMachine s2.machine.withholdCreateGas.2).account newAddr).code.size ≠ 0
+      · simp only [eq_true hC, ↓reduceIte]
+        exact create2PushZero_suffix ((s2.withMachine s2.machine.withholdCreateGas.2).incrementNonce ctx.recipient) loc b₁ b₂ hEq
+      · simp only [eq_false hC, ↓reduceIte]
+        exact ⟨rfl, rfl, loc, rfl, _, rfl, rfl⟩
+
+/-- `MessageOp.step` for `.create2` preserves `MsgOutcomeSuffixRel`. -/
+theorem messageOp_create2_suffix (ctx : Jaune.CallContext) (base : Jaune.Frame.State)
+    (loc b₁ b₂ : List Jaune.U256) (hNeed : 4 ≤ loc.length) (hEq : b₁.length = b₂.length) :
+    MsgOutcomeSuffixRel (loc.length - 4 + 1) b₁ b₂
+      (Jaune.MessageOp.step ctx (setStateStack base (loc ++ b₁)) .create2)
+      (Jaune.MessageOp.step ctx (setStateStack base (loc ++ b₂)) .create2) := by
+  rcases loc with _ | ⟨wVal, _ | ⟨wOff, _ | ⟨wSz, _ | ⟨wSalt, loc'⟩⟩⟩⟩
+  all_goals try (simp at hNeed)
+  have hLenEq : (wVal :: wOff :: wSz :: wSalt :: loc').length - 4 + 1 = loc'.length + 1 := by simp
+  rw [hLenEq]
+  unfold Jaune.MessageOp.step
+  by_cases hC2 : ctx.block.rules.opcodes.create2 = true
+  · simp only [hC2, ↓reduceIte]
+    cases hSG : ctx.block.rules.stateGas with
+    | none =>
+      dsimp only [Jaune.MessageOp.Outcome.ofExcept]
+      simp only [bind, Except.bind, pure, Except.pure, List.cons_append, state_pop_setStateStack,
+        state_popToNat_setStateStack, setStateStack_memoryExpansionCost]
+      rw [chargeGas_setStateStack, chargeGas_setStateStack]
+      cases base.chargeGas _ with
+      | error e => rcases e with ⟨r, t⟩; exact ⟨rfl, StateObsEq.of_setStateStack t _ _⟩
+      | ok sChg =>
+        dsimp only
+        simp only [extendMemoryForAccesses_setStateStack, setStateStack_memory]
+        exact prepareCreate_step_suffix ctx _ _ _ _ _ loc' b₁ b₂ hEq
+    | some st =>
+      dsimp only [Jaune.MessageOp.Outcome.ofExcept]
+      simp only [bind, Except.bind, pure, Except.pure, List.cons_append, state_pop_setStateStack,
+        state_popToNat_setStateStack, setStateStack_memoryExpansionCost, Jaune.Frame.State.assertDynamic]
+      by_cases hS : ctx.isStatic = true
+      · simp only [Jaune.Except.assert, hS, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+      · simp only [Jaune.Except.assert, hS, Bool.not_false, ↓reduceIte]
+        rw [chargeGas_setStateStack, chargeGas_setStateStack]
+        cases base.chargeGas _ with
+        | error e => rcases e with ⟨r, t⟩; exact ⟨rfl, StateObsEq.of_setStateStack t _ _⟩
+        | ok sChg =>
+          dsimp only
+          by_cases hM : wSz.toNat ≤ ctx.block.rules.code.maxInitCodeSize
+          · simp only [hM, ↓reduceIte, extendMemoryForAccesses_setStateStack, setStateStack_memory]
+            exact prepareCreateAmsterdam_step_suffix ctx st _ _ _ _ _ loc' b₁ b₂ hEq
+          · simp only [hM, ↓reduceIte]
+            exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+  · simp only [hC2, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨rfl, StateObsEq.of_setStateStack _ _ _⟩
+
 /-- `MessageOp.step` for `.staticcall` preserves `MsgOutcomeSuffixRel`. -/
 theorem messageOp_staticcall_suffix (ctx : Jaune.CallContext) (base : Jaune.Frame.State)
     (loc b₁ b₂ : List Jaune.U256) (hNeed : 6 ≤ loc.length) (hEq : b₁.length = b₂.length) :
@@ -1522,7 +1727,10 @@ theorem jaune_primOp_runNextOp_suffix (pc : Nat) (ctx : Jaune.CallContext) (p : 
                   rcases hSpecAll with ⟨rfl, rfl, rfl⟩
                   exact messageOp_staticcall_suffix ctx base loc b₁ b₂ hGePops hEq
                 | create => cases hSpecAll
-                | create2 => cases hSpecAll
+                | create2 =>
+                  simp only [beq_iff_eq, Prod.mk.injEq] at hSpecAll
+                  rcases hSpecAll with ⟨rfl, rfl, rfl⟩
+                  exact messageOp_create2_suffix ctx base loc b₁ b₂ hGePops hEq
                 | callcode => cases hSpecAll
                 | delegatecall => cases hSpecAll
               unfold runNextOpAt runNextOpJaune Jaune.NextOp.step

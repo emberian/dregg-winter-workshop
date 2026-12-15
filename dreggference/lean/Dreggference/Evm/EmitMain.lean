@@ -1,6 +1,11 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.Evm.VaultRefine
 import Dreggference.Evm.Zku1SemVmVerifier
+import Dreggference.Evm.DreggFiYieldAdapter
+import Dreggference.Evm.WhirKeccakVerifier
+import Dreggference.Evm.KeccakSlabVerifier
+import Dreggference.Evm.KeccakSlabPcs
+import Dreggference.Evm.DreggFiDepositFactory
 
 /-!
 # `emit-dreggfi-evm`: Lean-Emitted Cancun EVM Runtime Bytecode Artifacts
@@ -12,7 +17,8 @@ for every single-source DreggFi EVM contract (`dreggFiArtifacts`, enumerated in 
 
 Each `.bin` is the `code` for which `VaultRefine` proves `emberian/jaune` refinement:
 `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (EvmProg.eval prog f.message.context s >>= Jaune.settle f)`.
-`extraArtifacts` carry their own refinement theorem (`Zku1.zku1Prog_refines`).
+`extraArtifacts` carry their own refinement theorem (`Zku1.zku1Prog_refines`,
+`dreggFiYieldAdapter_refine`, `WhirKeccak.whirKeccakProg_refines` for both WHIR verifiers).
 
 `lake exe emit-dreggfi-evm [outDir] --only <Name>` emits one contract and rewrites only its
 `MANIFEST.txt` line.
@@ -25,13 +31,20 @@ def emitHexOf (bs : ByteArray) : String :=
   let digit (n : Nat) : Char := if n < 10 then Char.ofNat (48 + n) else Char.ofNat (87 + n)
   bs.foldl (fun acc b => (acc.push (digit (b.toNat / 16))).push (digit (b.toNat % 16))) ""
 
+/-- Creation code written to `<name>.init.bin`: the deposit sweeper's own (`CALLER PUSH0 SSTORE`
+then the copy, `sweeperInitCode`, whose hash every deposit address commits to); otherwise
+`wrapCreationBytecode`. -/
+def creationCodeOf (name : String) (code : ByteArray) : Except String ByteArray :=
+  if name == "DreggFiDepositSweeper" then .ok (ByteArray.mk sweeperInitCode.toArray)
+  else wrapCreationBytecode code
+
 def emitOne (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO String := do
   match prog.compile with
   | .error e => throw (IO.userError s!"{name}: EvmProg.compile rejected the program: {e}")
   | .ok code =>
     IO.FS.writeBinFile (outDir / s!"{name}.bin") code
     IO.FS.writeFile (outDir / s!"{name}.hex") (emitHexOf code ++ "\n")
-    match wrapCreationBytecode code with
+    match creationCodeOf name code with
     | .error e => throw (IO.userError s!"{name}: wrapCreationBytecode failed: {e}")
     | .ok initCode =>
       IO.FS.writeBinFile (outDir / s!"{name}.init.bin") initCode
@@ -40,7 +53,16 @@ def emitOne (outDir : System.FilePath) (name : String) (prog : EvmProg) : IO Str
     return s!"{name}.bin {code.size} 0x{digest}"
 
 /-- Contracts emitted with `dreggFiArtifacts` that are not in `VaultRefine`'s list. -/
-def extraArtifacts : List (String × EvmProg) := [("Zku1SemVmVerifier", Zku1.zku1Prog)]
+def extraArtifacts : List (String × EvmProg) :=
+  [("Zku1SemVmVerifier", Zku1.zku1Prog), ("DreggFiYieldAdapter", dreggFiYieldAdapterProg),
+   ("WhirKeccakVerifier", WhirKeccak.whirKeccakProg),
+   ("WhirKeccakVerifierWide", WhirKeccak.whirKeccakWideProg),
+   ("KeccakSlabVerifierJ128", KeccakSlab.keccakSlabVerifierJ128),
+   ("KeccakSlabVerifierU80", KeccakSlab.keccakSlabVerifierU80),
+   ("KeccakSlabVerifierJ106", KeccakSlab.keccakSlabVerifierJ106),
+   ("KeccakSlabPcs", KeccakSlab.Pcs.keccakSlabPcsProg),
+   ("DreggFiDepositFactory", dreggFiDepositFactoryProg),
+   ("DreggFiDepositSweeper", dreggFiDepositSweeperProg)]
 
 def manifestHeader : String :=
   "# Lean-emitted runtime bytecode (Dreggference.Evm.EmitMain); name size keccak256"

@@ -495,17 +495,17 @@ private theorem tstoreRow_state_pure (rules : Jaune.ForkRules) (ctx : Jaune.Call
 /-! ### Decidable Core-Opcode Purity Classifiers & Reflected Soundness -/
 
 /-- `true` iff core opcode `op` is allowed and cannot modify persistent or transient world state
-    (excludes `SSTORE` `0x55`, `TSTORE` `0x5d`, `CALL` `0xf1`, `STATICCALL` `0xfa`). -/
+    (excludes `SSTORE` `0x55`, `TSTORE` `0x5d`, `CALL` `0xf1`, `CREATE2` `0xf5`, `STATICCALL` `0xfa`). -/
 def isWorldPureCoreOp (op : UInt8) : Bool :=
-  isAllowedCoreOp op && op != 0x55 && op != 0x5d && op != 0xf1 && op != 0xfa
+  isAllowedCoreOp op && op != 0x55 && op != 0x5d && op != 0xf1 && op != 0xf5 && op != 0xfa
 
 /-- `true` iff core opcode `op` cannot modify persistent `world.state` (permits EIP-1153 `TSTORE`!). -/
 def isStoragePureCoreOp (op : UInt8) : Bool :=
-  isAllowedCoreOp op && op != 0x55 && op != 0xf1 && op != 0xfa
+  isAllowedCoreOp op && op != 0x55 && op != 0xf1 && op != 0xf5 && op != 0xfa
 
 /-- `true` iff core opcode `op` cannot modify EIP-1153 `world.transientStorage` (permits `SSTORE`!). -/
 def isTStoragePureCoreOp (op : UInt8) : Bool :=
-  isAllowedCoreOp op && op != 0x5d && op != 0xf1 && op != 0xfa
+  isAllowedCoreOp op && op != 0x5d && op != 0xf1 && op != 0xf5 && op != 0xfa
 
 private def isNonStoreFamily : Jaune.Family → Bool
   | .store _ => false
@@ -577,7 +577,7 @@ theorem prim_worldPure {fns ctx rank hidden p}
       have hAllow : isAllowedCoreOp op = true := by
         unfold isWorldPureCoreOp at hPure
         simp only [Bool.and_eq_true] at hPure
-        exact hPure.1.1.1.1
+        exact hPure.1.1.1.1.1
       cases hOpCls : Jaune.UInt8.toOpClass op with
       | plain =>
         rw [hOpCls] at hCls

@@ -328,14 +328,25 @@ def vaultViewRoutes : List (String × EvmStmt) := [
   ("finalityGracePeriod()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotFinalityGrace)]]),
   ("nextLeafIndex()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotNextLeafIndex)]]),
   ("currentRoot()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotCurrentRoot)]]),
+  ("committedLeafCount()", seqList [vRequireNonPayable, returnWords [eSload (pushNat vSlotCommittedLeafCount)]]),
   ("zeroHashes(uint256)", evm_block {
     require_non_payable! "TransferFailed()";
     require_calldata_min! 36;
     let_var idx := cd[pushNat 4];
-    require! eLe idx (pushNat 12) else revert "InvalidTerms()";
-    return_words! [sload[eAdd (pushNat vSlotZeroHashesBase) idx]];
+    require! eLe idx (pushNat vaultTreeDepth) else revert "InvalidTerms()";
+    let_var z := pushNat 0;
+    while! idx => {
+      z := eQuadNodeHash z z z z;
+      idx := eSub idx (pushNat 1);
+    }
+    return_words! [z];
   }),
   ("knownRoots(bytes32)", evm_block {
+    require_non_payable! "TransferFailed()";
+    require_calldata_min! 36;
+    return_words! [eNe (eSloadMap (eCalldataLoad (pushNat 4)) vMapKnownRoots) (pushNat 0)];
+  }),
+  ("rootTimestamp(bytes32)", evm_block {
     require_non_payable! "TransferFailed()";
     require_calldata_min! 36;
     return_words! [sload_map[vMapKnownRoots, cd[pushNat 4]]];

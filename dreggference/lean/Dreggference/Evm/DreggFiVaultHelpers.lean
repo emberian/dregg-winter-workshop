@@ -40,8 +40,11 @@ def maskTop24Word : Word :=
 def maxU128Word : Word :=
   BitVec.ofNat 256 ((1 <<< 128) - 1)
 
-/-- `MAX_LEAVES = 4^12 = 16,777,216`. -/
-def vaultMaxLeaves : Nat := 16777216
+/-- Depth of the 4-ary note tree. -/
+def vaultTreeDepth : Nat := 16
+
+/-- `MAX_LEAVES = 4^16 = 2^32 = 4,294,967,296`. -/
+def vaultMaxLeaves : Nat := 4 ^ vaultTreeDepth
 
 /-! ## 2. Persistent (`SSTORE`) & Cancun EIP-1153 Transient (`TSTORE`) Slot Constants -/
 
@@ -55,9 +58,12 @@ def vSlotFillVk               : Nat := 6
 def vSlotFinalityGrace        : Nat := 7
 def vSlotNextLeafIndex        : Nat := 8
 def vSlotCurrentRoot          : Nat := 9
-def vSlotZeroHashesBase       : Nat := 10  -- slots 10..22 (`13` words)
-def vSlotFrontierBase         : Nat := 30  -- slots 30..65 (`12 * 3 = 36` words)
+-- slots 10..26 are unused: `commitRoot` and `zeroHashes` recompute the empty subtrees
+def vSlotCommittedLeafCount   : Nat := 27  -- leaves folded into `currentRoot`
+def vSlotFrontierBase         : Nat := 30  -- slots 30..77 (`16 * 3`), slot 78 = full-tree root
 
+/-- `knownRoots[root]` holds the root's commit time (`block.timestamp`, `1` if that is `0`), so a
+    root is known iff its word is non-zero and its snapshot time is written once with it. -/
 def vMapKnownRoots            : Nat := 100
 def vMapNullifiers            : Nat := 101
 def vMapVaultLiability        : Nat := 102
@@ -297,50 +303,34 @@ def vFnIdxPullErc20Exact  : Nat := 1
 def vFnIdxTransferOut     : Nat := 2
 def vFnIdxVerifyProofCall : Nat := 3
 
-/-- `fn[0] = _insertLeaf`: `var 32 = cm` -> `var 47 = leafIdx`. -/
+/-- `fn[0] = _insertLeaf`: `var 32 = cm` -> `var 47 = leafIdx`.
+
+The tree is kept as a *lazy frontier*: row `l` (slots `vSlotFrontierBase + 3l .. + 3l + 2`) holds
+the roots of the completed level-`l` subtrees to the left of the rightmost partial node at level
+`l + 1`. A new leaf is written into row `0` at position `leafIdx mod 4`; only when that position is
+`3` does it complete a node, which is hashed with the three siblings in the row and carried one
+level up, and so on until a position `< 3` takes the carried node. On average that is
+`1/4 + 1/16 + ... = 1/3` node hashes per leaf; the root is folded by `commitRoot()`. -/
 def vFnInsertLeaf : EvmFn := {
   name := "_insertLeaf"
   body := seqList [
     setVar 37 (eSload (pushNat vSlotNextLeafIndex)),
     require (eLt (getVar 37) (pushNat vaultMaxLeaves)) "PoolFull()",
-    setVar 38 (getVar 32),  -- cur = cm
-    setVar 39 (getVar 37),  -- idx = leafIdx
-    setVar 40 (pushNat 0),  -- lvl = 0
-    whileDo (eLt (getVar 40) (pushNat 12)) (seqList [
-      setVar 41 (eAnd (getVar 39) (pushNat 3)),
-      setVar 42 (eSload (eAdd (pushNat vSlotZeroHashesBase) (getVar 40))),
-      setVar 43 (eAdd (pushNat vSlotFrontierBase) (eMul (pushNat 3) (getVar 40))),
-      ifThenElse (eEq (getVar 41) (pushNat 0))
-        (seqList [
-          sstore (getVar 43) (getVar 38),
-          setVar 38 (eQuadNodeHash (getVar 38) (getVar 42) (getVar 42) (getVar 42))
-        ])
-        (ifThenElse (eEq (getVar 41) (pushNat 1))
-          (seqList [
-            sstore (eAdd (getVar 43) (pushNat 1)) (getVar 38),
-            setVar 38 (eQuadNodeHash (eSload (getVar 43)) (getVar 38) (getVar 42) (getVar 42))
-          ])
-          (ifThenElse (eEq (getVar 41) (pushNat 2))
-            (seqList [
-              sstore (eAdd (getVar 43) (pushNat 2)) (getVar 38),
-              setVar 38 (eQuadNodeHash
-                (eSload (getVar 43))
-                (eSload (eAdd (getVar 43) (pushNat 1)))
-                (getVar 38)
-                (getVar 42))
-            ])
-            (setVar 38 (eQuadNodeHash
-              (eSload (getVar 43))
-              (eSload (eAdd (getVar 43) (pushNat 1)))
-              (eSload (eAdd (getVar 43) (pushNat 2)))
-              (getVar 38))))),
+    setVar 38 (getVar 32),                  -- carried node
+    setVar 39 (getVar 37),                  -- its index at the current level
+    setVar 43 (pushNat vSlotFrontierBase),  -- frontier row of the current level
+    whileDo (eEq (eAnd (getVar 39) (pushNat 3)) (pushNat 3)) (seqList [
+      setVar 38 (eQuadNodeHash
+        (eSload (getVar 43))
+        (eSload (eAdd (getVar 43) (pushNat 1)))
+        (eSload (eAdd (getVar 43) (pushNat 2)))
+        (getVar 38)),
       setVar 39 (eShr (getVar 39) (pushNat 2)),
-      setVar 40 (eAdd (getVar 40) (pushNat 1))
+      setVar 43 (eAdd (getVar 43) (pushNat 3))
     ]),
+    sstore (eAdd (getVar 43) (eAnd (getVar 39) (pushNat 3))) (getVar 38),
     sstore (pushNat vSlotNextLeafIndex) (eAdd (getVar 37) (pushNat 1)),
-    sstore (pushNat vSlotCurrentRoot) (getVar 38),
-    sstoreMap (getVar 38) vMapKnownRoots (pushNat 1),
-    emitEvent "NoteInserted(uint32,bytes32,bytes32)" [getVar 37, getVar 32] [getVar 38],
+    emitEvent "NoteInserted(uint32,bytes32)" [getVar 37, getVar 32] [],
     setVar 47 (getVar 37)
   ]
 }
@@ -408,13 +398,15 @@ def vFnTransferAssetOut : EvmFn := {
     ])
 }
 
-/-- Maximum proof-call byte length accepted by `_verifyProofCall` (`32,768 B`), unified with
-    `DreggFiSpineBridge` so all `Standard128` `PikkuFoldVerifier` envelopes (`12,072..17,070 B`)
-    pass cleanly through `DreggFiVault` spend & flash paths (`W5_08 #12`). -/
-def vaultMaxProofBytes : Nat := 0x8000
+/-- Maximum proof-call byte length accepted by `_verifyProofCall` (`131,072 B`, the mempool's
+    transaction size limit): `PikkuFoldVerifier` envelopes (`12,072..17,070 B`) and the
+    `WhirKeccakVerifier` openings (`37..81 KB` at `2^16..2^20` variables) pass through the
+    `DreggFiVault` spend and flash paths. Nothing in memory above `0x1000` is live across the call,
+    so the outbound buffer `0x1000 .. 0x1084 + len` may grow that far. -/
+def vaultMaxProofBytes : Nat := 0x20000
 
 /-- Return-buffer address for `_verifyProofCall` (`0x0f00`), strictly disjoint from the
-    `0x0600..0x0bff` scratch arena AND the `0x1000..0x9084` outbound proof-call buffer! -/
+    `0x0600..0x0bff` scratch arena AND the outbound proof-call buffer at `0x1000`. -/
 def vaultProofRetBuf : Nat := 0x0f00
 
 /-- `fn[3] = _verifyProofCall`: `var 32 = vkDigest, var 33 = statementsRoot, var 34 = proofCdLenOff`

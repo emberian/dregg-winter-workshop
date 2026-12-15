@@ -11,7 +11,7 @@ zero `solc`), refined directly against `emberian/jaune` via `evmCompile_sound_ja
 1. **Downcall (`executeAnchorcall`):** Lair -> EVM canonical 4-verb frame (`read_roots`,
    `burn_nullifiers` under one portal-wide global namespace, `emit_commits` + `da_payload_root`,
    `host_io` token outflow + public PTLC signal digest) verified against pinned `vkKernel` via
-   `proofVerifier.verifyReceipt` (`0x8000` proof cap supporting full `PikkuFoldVerifier` envelopes!).
+   `proofVerifier.verifyReceipt` (proofs up to `vaultMaxProofBytes`, `131,072 B`).
    The frame's `read_roots` must be the roots the portal has pinned (`stateRoot`,
    `eternalGapRoot`, `mortalWheelRoot`, at the current era), and an anchorcall never writes them.
 1b. **Spine rotation (`rotateSpineTip`):** the only way the pinned roots move. The portal reads
@@ -79,8 +79,8 @@ def pFnIdxSendEth     : Nat := 1
 
 /-- `fn[0] = _portalVerifyProof`: `var 32 = vkDigest, var 33 = statementsRoot, var 34 = proofCdLenOff`
     -> `var 47 = 1` iff `proofVerifier.verifyReceipt(vk, stmts, proof)` returned `true`.
-    Supports full `0x8000` (`32,768 B`) proof envelopes (`PikkuFoldVerifier` & `KeccakReceiptVerifier`)
-    with return buffer at `0x0f00` strictly disjoint from `0x1000..0x9084`! -/
+    Accepts proofs up to `vaultMaxProofBytes` (`131,072 B`) with the return buffer at `0x0f00`,
+    disjoint from the outbound buffer at `0x1000`. -/
 def pFnVerifyProof : EvmFn := {
   name := "_portalVerifyProof"
   body := seqList [
