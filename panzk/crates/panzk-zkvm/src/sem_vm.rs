@@ -60,7 +60,7 @@
 
 use std::sync::OnceLock;
 
-use dsig_binfield::pcs::OpeningEncoding;
+use dsig_binfield::pcs::{FiberWire, OpeningEncoding};
 use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinExt, BinPcsParams, BinTarget, BinTranscript, BinZkProfile};
 use dsig_compress::{SlabAkitaParams, SlabAkitaProof, SlabAkitaProver, SlabAkitaVerifier};
 use dsig_field::keccak::{DOMAIN_SEM_BOOK, RC, State as DuplexState, keccak_p, round as keccak_round};
@@ -93,6 +93,37 @@ const PROTOCOL_BINPCS: &[u8] = b"panzk-zkvm/sem-vm/binpcs/v8";
 const PROTOCOL_AKITA: &[u8] = b"panzk-zkvm/sem-vm/akita/v8";
 const PROTOCOL_ZK: &[u8] = b"panzk-zkvm/sem-vm/zk/v10";
 const PROTOCOL_ZK_OBLIVIOUS: &[u8] = b"panzk-zkvm/sem-vm/zk-oblivious/v10";
+
+// Local policy, never supplied by the proof. Bind a distinct protocol for the
+// compact schedule while leaving all existing full-fiber transcripts unchanged.
+struct SemZkSchedule {
+    profile: BinZkProfile,
+    params: Option<BinPcsParams>,
+    wire: FiberWire,
+    protocol: &'static [u8],
+}
+
+impl SemZkSchedule {
+    fn standard(profile: BinZkProfile, mode: ZkPcsMode, oblivious: bool) -> Self {
+        let ZkPcsMode::Uniform = mode;
+        let protocol = if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK };
+        Self { profile, params: None, wire: FiberWire::Full, protocol }
+    }
+
+    fn compact20() -> Result<Self, SemVmError> {
+        // Same conditional opening parameters as Dsig.ConcreteSecurity.EvmJoinSplitPlan.
+        let profile = BinZkProfile::Standard128;
+        let target = dsig_slab::zk::uniform_target(profile);
+        let params = BinPcsParams::new_with_schedule(20, 9, vec![6], 8, target, 18)
+            .map_err(|e| SemVmError::Layout(format!("compact20 parameters: {e:?}")))?;
+        Ok(Self {
+            profile,
+            params: Some(params),
+            wire: FiberWire::Reduced,
+            protocol: b"panzk-zkvm/sem-vm/zk-compact20/v1",
+        })
+    }
+}
 
 /// Canonical magic for serialized transparent `BinPcs` [`SemVmBinPcsProof`].
 pub const SEM_BINPCS_PROOF_MAGIC: [u8; 4] = *b"SVM7";
@@ -1021,7 +1052,7 @@ pub struct SemVmStatement {
 
 impl SemVmStatement {
     fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(14 * 8);
+        let mut out = Vec::with_capacity(15 * 8);
         for v in [
             self.entry_region,
             self.arg0,
@@ -4422,7 +4453,40 @@ impl SemVmProgram {
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
         let shape = self.compute_shape(exec, true, false);
-        self.prove_zk_with_shape(exec, &exec.statement, shape, None, profile, mode, seed, None)
+        self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, mode, false), seed, None)
+    }
+
+    /// Prove under the opt-in Standard128 compact schedule. Trades a larger
+    /// code domain (2^23 base symbols) for a smaller opening. The data and
+    /// aligned mask bank must fit 9,216 words. Oversize executions fail rather
+    /// than switching backends. Use [`Self::verify_zk_compact20`] on the other side.
+    pub fn prove_zk_compact20(
+        &self,
+        exec: &SemExecution,
+        caller_entropy: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
+        self.prove_zk_compact20_seeded(exec, fresh_zk_seed(caller_entropy)?)
+    }
+
+    /// Reproducible compact measurements only. A public seed defeats hiding.
+    #[cfg(any(test, feature = "deterministic-testing"))]
+    pub fn prove_zk_compact20_with_fixed_seed_for_testing(
+        &self,
+        exec: &SemExecution,
+        seed: [u8; 32],
+    ) -> Result<SemVmZkProof, SemVmError> {
+        self.prove_zk_compact20_seeded(exec, seed)
+    }
+
+    fn prove_zk_compact20_seeded(&self, exec: &SemExecution, seed: [u8; 32]) -> Result<SemVmZkProof, SemVmError> {
+        let shape = self.compute_shape(exec, true, false);
+        self.prove_zk_with_shape(exec, &exec.statement, shape, None, SemZkSchedule::compact20()?, seed, None)
+    }
+
+    /// Verify only the compact Standard128 schedule. The caller pins the
+    /// protocol out of band, independently of the serialized proof.
+    pub fn verify_zk_compact20(&self, stmt: &SemVmStatement, proof: &SemVmZkProof) -> Result<(), SemVmError> {
+        self.verify_zk_inner(stmt, None, None, SemZkSchedule::compact20()?, proof)
     }
 
     /// Prove a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] padded to a public
@@ -4505,7 +4569,7 @@ impl SemVmProgram {
             )));
         }
         let pub_stmt = envelope.quantize_statement(self, &exec.statement);
-        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), profile, mode, seed, None)
+        self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), seed, None)
     }
 
     /// Prove a transparent `BinPcs` (`SPO2`) proof explicitly on Vulkan GPU `dev` (zero silent CPU
@@ -4669,8 +4733,7 @@ impl SemVmProgram {
         pub_stmt: &SemVmStatement,
         shape: SemTraceShape,
         fuel_envelope: Option<u64>,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
+        schedule: SemZkSchedule,
         seed: [u8; 32],
         tamper: Option<&dyn Fn(&Layout, &mut [u64])>,
     ) -> Result<SemVmZkProof, SemVmError> {
@@ -4679,6 +4742,9 @@ impl SemVmProgram {
         let plan = self.build_zk_systems_and_layout(&shape, oblivious)?;
         let layout = &plan.layout;
         let mut rng = self.zk_prover_rng(exec, pub_stmt, &shape, fuel_envelope, seed);
+        if schedule.params.is_some() {
+            rng.rebind(schedule.protocol, &[], &[]);
+        }
         let mut data_words = vec![0u64; layout.words()];
 
         // 1. Entry segment.
@@ -4812,14 +4878,14 @@ impl SemVmProgram {
 
         const MAX_GP_RETRIES: usize = 16;
         for _ in 0..MAX_GP_RETRIES {
-            let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
-            let mut sp = ZkSlabProver::commit_with_mode(
+            let mut t = BinTranscript::new(schedule.protocol);
+            let mut sp = ZkSlabProver::commit_uniform_with_params(
                 layout.clone(),
                 &data_words,
                 &shapes,
                 &stmt_bytes,
-                profile,
-                mode,
+                schedule.profile,
+                schedule.params.clone(),
                 &mut rng,
                 &mut t,
             )
@@ -4873,8 +4939,8 @@ impl SemVmProgram {
             for cc in &channel_cos {
                 channels_p.push(sp.run_hidden(cc, &mut rng, &mut t).map_err(|e| SemVmError::Prove(format!("channel zk: {e:?}")))?);
             }
-            let opening = match sp.open_slab(&mut t) {
-                Ok(o) => o,
+            let opening = match sp.open_uniform_encoded(schedule.wire, &mut t) {
+                Ok(o) => ZkSlabOpening::Uniform(o),
                 // Restart cleanly from the header (item #7): `rng` has advanced, so the next
                 // attempt draws fresh uniform words and bank pads and produces a new root.
                 Err(ZkSlabError::GeneralPosition) => continue,
@@ -4923,7 +4989,7 @@ impl SemVmProgram {
         mode: ZkPcsMode,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
-        self.verify_zk_inner(stmt, None, None, profile, mode, proof)
+        self.verify_zk_inner(stmt, None, None, SemZkSchedule::standard(profile, mode, false), proof)
     }
 
     /// Verify a control-flow-oblivious hiding zero-knowledge [`SemVmZkProof`] strictly enforcing
@@ -4958,7 +5024,7 @@ impl SemVmProgram {
                 stmt.fuel_out
             )));
         }
-        self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), profile, mode, proof)
+        self.verify_zk_inner(stmt, Some(&expected_shape), Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), proof)
     }
 
     fn verify_zk_inner(
@@ -4966,8 +5032,7 @@ impl SemVmProgram {
         stmt: &SemVmStatement,
         expected_shape: Option<&SemTraceShape>,
         fuel_envelope: Option<u64>,
-        profile: BinZkProfile,
-        mode: ZkPcsMode,
+        schedule: SemZkSchedule,
         proof: &SemVmZkProof,
     ) -> Result<(), SemVmError> {
         let oblivious = fuel_envelope.is_some();
@@ -5060,18 +5125,19 @@ impl SemVmProgram {
             shapes.push(cc.hidden_shape(layout).mask_shape());
         }
 
-        let mut t = BinTranscript::new(if oblivious { PROTOCOL_ZK_OBLIVIOUS } else { PROTOCOL_ZK });
+        let mut t = BinTranscript::new(schedule.protocol);
         let mut stmt_bytes = self.statement_bytes(stmt, shape);
         if let Some(fe) = fuel_envelope {
             stmt_bytes.extend_from_slice(&fe.to_le_bytes());
         }
-        let mut sv = ZkSlabVerifier::new_with_mode(
+        let ZkSlabOpening::Uniform(opening) = &proof.opening;
+        let mut sv = ZkSlabVerifier::new_uniform_with_params(
             layout.clone(),
             &shapes,
-            &proof.opening,
+            opening,
             &stmt_bytes,
-            profile,
-            mode,
+            schedule.profile,
+            schedule.params,
             &mut t,
         )
         .map_err(|e| SemVmError::Opening(format!("{e:?}")))?;
@@ -5159,7 +5225,7 @@ impl SemVmProgram {
                 reason: format!("{e:?}"),
             })?;
         }
-        sv.finish_slab(&proof.opening, &mut t)
+        sv.finish_uniform_encoded(opening, schedule.wire, &mut t)
             .map_err(|e| SemVmError::Opening(format!("{e:?}")))
     }
 
@@ -7062,13 +7128,13 @@ mod tests {
         let shape = prog.compute_shape(&lie, true, false);
         // 1. Planting a forged lane into tail padding is refused immediately by tiled `Uniform`
         //    zero-padding enforcement at commitment time (`Padding`).
-        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, profile, ZkPcsMode::Uniform, [6; 32], Some(&plant));
+        let forged_padded = prog.prove_zk_with_shape(&lie, &lie.statement, shape.clone(), None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [6; 32], Some(&plant));
         let err_pad = format!("{:?}", forged_padded.expect_err("a false statement was proved through planted padding"));
         assert!(err_pad.contains("Padding"), "{err_pad}");
         // 2. Without planted padding, `entry` and `regions` pass, and the hiding `exec_link`
         //    (`PointerLinkCo` under `run_hidden`) refuses the table when replaying its checks
         //    against the mask bank.
-        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, profile, ZkPcsMode::Uniform, [6; 32], None);
+        let forged = prog.prove_zk_with_shape(&lie, &lie.statement, shape, None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [6; 32], None);
         let err = format!("{:?}", forged.expect_err("a false statement was proved through an unconstrained lane"));
         assert!(err.contains("exec_link") && err.contains("Masks"), "{err}");
 
@@ -7122,7 +7188,7 @@ mod tests {
         let profile = BinZkProfile::Everyday80;
         let shape = prog.compute_shape(&exec, true, false);
         let prove = |tamper: Option<&dyn Fn(&Layout, &mut [u64])>| {
-            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, profile, ZkPcsMode::Uniform, [7; 32], tamper)
+            prog.prove_zk_with_shape(&exec, &exec.statement, shape.clone(), None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [7; 32], tamper)
         };
         let honest = prove(None).unwrap();
         assert_eq!(honest.opening.mode(), ZkPcsMode::Uniform);
@@ -8243,7 +8309,7 @@ mod tests {
             words[base + 1] ^= 1 << 5;
         };
         let err = prog
-            .prove_zk_with_shape(&exec, &exec.statement, shape, None, profile, ZkPcsMode::Uniform, [0xA2; 32], Some(&flip_entry))
+            .prove_zk_with_shape(&exec, &exec.statement, shape, None, SemZkSchedule::standard(profile, ZkPcsMode::Uniform, false), [0xA2; 32], Some(&flip_entry))
             .expect_err("false entry row refused");
         assert!(format!("{err:?}").contains("Masks"), "{err:?}");
 
