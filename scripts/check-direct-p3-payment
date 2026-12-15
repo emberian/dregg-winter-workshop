@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Build and run the isolated, direct Plonky3 payment on local Osaka Anvil.
+
+The test wallet and EVM each receive the same fixed profile. No hybrid or
+previous proof driver is involved. Only synthetic test identities are used.
+Use --archive for a fast check of recorded gas without running a browser.
+"""
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "dreggference/scripts"
+WEB = ROOT / "dreggference/web/scripts"
+ARCHIVE = ROOT / "docs/notes/direct-p3-payment.json"
+
+
+def check(row, rate, folded, target):
+    if row.get("tier") != "DirectP3Lab" or row.get("conditional") is not False:
+        raise ValueError("need a direct, unconditional test receipt")
+    if not row.get("settled") or row.get("paidWei") != 150:
+        raise ValueError("missing real local vault exit")
+    total = row["publication"]
+    if not 0 < total <= 2**24:
+        raise ValueError("invalid publication gas")
+    fit = True
+    for leg, size in zip(("transfer", "withdrawal"), row["proofBytes"], strict=True):
+        part = row[leg]
+        if (part.get("directP3"), part["rate"], part["folded"]) != (True, rate, folded):
+            raise ValueError(f"{leg} profile mismatch")
+        wire = part["wire"]
+        if not len(wire) == part["transactions"] == (1 if folded else 2):
+            raise ValueError("unexpected number of paid transactions")
+        for r in wire:
+            if not 0 <= r["zeros"] <= r["bytes"]:
+                raise ValueError("wrong byte counts")
+            floor = 21000 + 40 * r["bytes"] - 30 * r["zeros"]
+            if not floor == r["floor"] <= r["gas"] <= 2**24:
+                raise ValueError("inconsistent transaction floor or cap")
+        gas = sum(r["gas"] for r in wire)
+        if (gas, sum(r["bytes"] for r in wire), max(r["gas"] for r in wire), size) != (
+            part["gas"],
+            part["bytes"],
+            part["peak"],
+            part["proofBytes"],
+        ):
+            raise ValueError("inconsistent receipt totals")
+        total += gas
+        fit &= gas <= target
+        print(
+            f"{leg}  {gas:,} gas  {len(wire)} tx  {size:,} proof bytes  {part['proofMs']:.0f} ms"
+        )
+    if total != row["gas"]:
+        raise ValueError("inconsistent transfer through exit")
+    print(f"including publication  {total:,} gas")
+    return fit
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument(
+        "--archive", action="store_true", help="check the archived accounting only"
+    )
+    cli.add_argument(
+        "--rate", type=int, choices=(5, 8), default=5, help="log inverse rate"
+    )
+    cli.add_argument(
+        "--unfolded", action="store_true", help="exact ring evaluation in two calls"
+    )
+    cli.add_argument(
+        "--target", type=int, default=20_000_000, help="aggregate limit per spend"
+    )
+    cli.add_argument("--wasm", type=Path, help="matching prebuilt direct-only WASM")
+    cli.add_argument("--p3-target", type=Path, help="warm p3-native-deps.py target")
+    cli.add_argument("--p3", type=Path, default=Path.home() / "src/Plonky3")
+    cli.add_argument(
+        "--export-public",
+        type=Path,
+        help="new directory for public synthetic test packets",
+    )
+    args = cli.parse_args()
+    if not __debug__:
+        cli.error("run with assertions enabled")
+    if args.archive:
+        runs = json.loads(ARCHIVE.read_text())["runs"]
+        ok = True
+        for name, entry in runs.items():
+            print(name)
+            ok &= check(entry["receipt"], entry["rate"], entry["folded"], args.target)
+        return ok
+    if args.wasm and args.p3_target:
+        cli.error("--p3-target builds a new wallet, omit it when supplying --wasm")
+
+    env = dict(os.environ, DSIG_THREADS="2", CARGO_BUILD_JOBS="2", LEAN_NUM_THREADS="1")
+    for key in ("EVM_CAPITAL_OUT", "ROW_BROWSER_ENVELOPE", "SOLANA_FILL_OUT"):
+        env.pop(key, None)
+
+    def run(script, *params, capture=False):
+        return subprocess.run(
+            [sys.executable, "-B", script, *params],
+            cwd=ROOT,
+            env=env,
+            check=True,
+            text=True,
+            stdout=subprocess.PIPE if capture else None,
+        ).stdout
+
+    with TemporaryDirectory(prefix="direct-payment-") as tmp:
+        work = Path(tmp)
+        flags = ["--rate", str(args.rate)] + ([] if args.unfolded else ["--folded"])
+        if args.wasm:
+            wallet = args.wasm.resolve(strict=True)
+        else:
+            deps = args.p3_target
+            if not deps:
+                run(
+                    WEB / "p3-native-deps.py",
+                    "--p3",
+                    args.p3.resolve(),
+                    "--work",
+                    work / "deps",
+                )
+                deps = work / "deps/target"
+            run(SCRIPTS / "p3_native_trace.py", "--out", work)
+            wallet = work / "direct.wasm"
+            run(
+                WEB / "p3-native-build.py",
+                "--p3-target",
+                deps.resolve(),
+                "--plan",
+                work / "plan.bin",
+                "--out",
+                wallet,
+                *flags,
+            )
+        if args.export_public:
+            flags += ["--export-public", args.export_public.resolve()]
+        output = run(SCRIPTS / "p3_native.py", "--wasm", wallet, *flags, capture=True)
+        print(output, end="")
+        rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
+        (receipt,) = (r for r in rows if r.get("settled"))
+        return check(receipt, args.rate, not args.unfolded, args.target)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if main() else 1)

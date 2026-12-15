@@ -1,0 +1,335 @@
+{
+  "chain": "local Osaka Anvil (31337)",
+  "scheme": "DWWP3N01",
+  "plan_sha256": "07340c5a7d93b81857cbd52a6c348c692cebba58ca11f5e59eeca07c8a683e48",
+  "plonky3": "0d803737b681774186cd283b1fd2d8e493655c82",
+  "runs": {
+    "browser": {
+      "rate": 5,
+      "folded": true,
+      "verifier_setup": {
+        "directSetup": [
+          3300885,
+          1534207,
+          594468,
+          2322988,
+          3300043,
+          286682,
+          3060948,
+          7045524,
+          2531831,
+          799080
+        ],
+        "gas": 24776656,
+        "program": "0x878179ae7ad82f27e31873966e2e81fbea5d9b0ecd0ed0b00260b34de7c3f6e6"
+      },
+      "receipt": {
+        "tier": "DirectP3Lab",
+        "settled": true,
+        "conditional": false,
+        "paidWei": 150,
+        "transfer": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 5,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 69988,
+              "zeros": 479,
+              "floor": 2806150,
+              "gas": 14311894
+            }
+          ],
+          "gas": 14311894,
+          "bytes": 69988,
+          "peak": 14311894,
+          "transactions": 1,
+          "proofBytes": 69504,
+          "proofMs": 1244.6299999952316,
+          "hash": "0xbacffbe1e5ad8c6484d8a8e1d61b15fdc4615f7c79b239dd40ff4a7f79dde5bd"
+        },
+        "publication": 76021,
+        "withdrawal": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 5,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 70212,
+              "zeros": 474,
+              "floor": 2815260,
+              "gas": 14381362
+            }
+          ],
+          "gas": 14381362,
+          "bytes": 70212,
+          "peak": 14381362,
+          "transactions": 1,
+          "proofBytes": 69728,
+          "proofMs": 1251.0149999856949,
+          "hash": "0xd3d33e678d6e01ff0757ff92a9b1fdc8a8342c9a8179e8172937d9c3caf1f805"
+        },
+        "gas": 28769277,
+        "proofBytes": [
+          69504,
+          69728
+        ],
+        "publicationWire": {
+          "method": "commitRoot()",
+          "input": "0xd34353c9",
+          "bytes": 4,
+          "zeros": 0,
+          "intrinsic": 21064,
+          "floor": 21160,
+          "gas": 76021
+        }
+      }
+    },
+    "higher-redundancy": {
+      "rate": 8,
+      "folded": true,
+      "verifier_setup": {
+        "directSetup": [
+          3300885,
+          1489873,
+          594468,
+          2360172,
+          3300043,
+          286682,
+          3060948,
+          7045524,
+          2531831,
+          799080
+        ],
+        "gas": 24769506,
+        "program": "0x468936a20e23f98ead6bfdf1c1bfbeb0ce98197599d4c491e99dffc9f25bc3a0"
+      },
+      "receipt": {
+        "tier": "DirectP3Lab",
+        "settled": true,
+        "conditional": false,
+        "paidWei": 150,
+        "transfer": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 8,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 59812,
+              "zeros": 433,
+              "floor": 2400490,
+              "gas": 12984841
+            }
+          ],
+          "gas": 12984841,
+          "bytes": 59812,
+          "peak": 12984841,
+          "transactions": 1,
+          "proofBytes": 59328,
+          "proofMs": 6471.009999990463,
+          "hash": "0x8b3c35fb0ffbe7539fd27cff92dfdbf1665e2a9c760e7a2fd9d7f22d386f477e"
+        },
+        "publication": 76021,
+        "withdrawal": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 8,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 59492,
+              "zeros": 435,
+              "floor": 2387630,
+              "gas": 13034922
+            }
+          ],
+          "gas": 13034922,
+          "bytes": 59492,
+          "peak": 13034922,
+          "transactions": 1,
+          "proofBytes": 59008,
+          "proofMs": 6361.310000002384,
+          "hash": "0x0fb78d36fa0ee19b1258a7e4b2ad334ba9c3200ade408b8cd9fcace9e6388ae0"
+        },
+        "gas": 26095784,
+        "proofBytes": [
+          59328,
+          59008
+        ],
+        "publicationWire": {
+          "method": "commitRoot()",
+          "input": "0xd34353c9",
+          "bytes": 4,
+          "zeros": 0,
+          "intrinsic": 21064,
+          "floor": 21160,
+          "gas": 76021
+        }
+      }
+    },
+    "unfolded": {
+      "rate": 5,
+      "folded": false,
+      "verifier_setup": null,
+      "receipt": {
+        "tier": "DirectP3Lab",
+        "settled": true,
+        "conditional": false,
+        "paidWei": 150,
+        "transfer": {
+          "directP3": true,
+          "rate": 5,
+          "folded": false,
+          "wire": [
+            {
+              "bytes": 3332,
+              "zeros": 227,
+              "floor": 147470,
+              "gas": 5543239
+            },
+            {
+              "bytes": 64836,
+              "zeros": 584,
+              "floor": 2596920,
+              "gas": 13094560
+            }
+          ],
+          "gas": 18637799,
+          "bytes": 68168,
+          "peak": 13094560,
+          "transactions": 2,
+          "proofBytes": 66520,
+          "proofMs": 1253.7050000429153,
+          "hash": "0x291a57ec4383905b2930284e5597d40a1327508c2d6528a0ccaeb39feaf0b0f2"
+        },
+        "publication": 76021,
+        "withdrawal": {
+          "directP3": true,
+          "rate": 5,
+          "folded": false,
+          "wire": [
+            {
+              "bytes": 3332,
+              "zeros": 200,
+              "floor": 148280,
+              "gas": 5543563
+            },
+            {
+              "bytes": 64932,
+              "zeros": 523,
+              "floor": 2602590,
+              "gas": 13155830
+            }
+          ],
+          "gas": 18699393,
+          "bytes": 68264,
+          "peak": 13155830,
+          "transactions": 2,
+          "proofBytes": 66616,
+          "proofMs": 1233.7800000309944,
+          "hash": "0x60973cef7a4ae265e0d1b6021ec309135fc5ad16494aa15e918076989653eda8"
+        },
+        "gas": 37413213,
+        "proofBytes": [
+          66520,
+          66616
+        ],
+        "publicationWire": {
+          "method": "commitRoot()",
+          "input": "0xd34353c9",
+          "bytes": 4,
+          "zeros": 0,
+          "intrinsic": 21064,
+          "floor": 21160,
+          "gas": 76021
+        }
+      }
+    },
+    "browser-recompiled": {
+      "rate": 5,
+      "folded": true,
+      "verifier_setup": {
+        "directSetup": [
+          3300885,
+          1534207,
+          594468,
+          2324076,
+          3300043,
+          286682,
+          3060948,
+          7045524,
+          2531831,
+          799080
+        ],
+        "gas": 24777744,
+        "program": "0x878179ae7ad82f27e31873966e2e81fbea5d9b0ecd0ed0b00260b34de7c3f6e6"
+      },
+      "receipt": {
+        "tier": "DirectP3Lab",
+        "settled": true,
+        "conditional": false,
+        "paidWei": 150,
+        "transfer": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 5,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 70564,
+              "zeros": 499,
+              "floor": 2828590,
+              "gas": 14326680
+            }
+          ],
+          "gas": 14326680,
+          "bytes": 70564,
+          "peak": 14326680,
+          "transactions": 1,
+          "proofBytes": 70080,
+          "proofMs": 1252.6349999904633,
+          "hash": "0x6d2e0cc5d176343c469e8c015d454eb4d4885d9dc43d9596fe6616f821f9f164"
+        },
+        "publication": 76021,
+        "withdrawal": {
+          "directP3": true,
+          "rejected": 19,
+          "rate": 5,
+          "folded": true,
+          "wire": [
+            {
+              "bytes": 70148,
+              "zeros": 493,
+              "floor": 2812130,
+              "gas": 14378028
+            }
+          ],
+          "gas": 14378028,
+          "bytes": 70148,
+          "peak": 14378028,
+          "transactions": 1,
+          "proofBytes": 69664,
+          "proofMs": 1233.824999988079,
+          "hash": "0xda50c438f33aa1c8d3787cc83973fadc982176f92c1fbf619575c6af74a342a2"
+        },
+        "gas": 28780729,
+        "proofBytes": [
+          70080,
+          69664
+        ],
+        "publicationWire": {
+          "method": "commitRoot()",
+          "input": "0xd34353c9",
+          "bytes": 4,
+          "zeros": 0,
+          "intrinsic": 21064,
+          "floor": 21160,
+          "gas": 76021
+        }
+      }
+    }
+  }
+}
