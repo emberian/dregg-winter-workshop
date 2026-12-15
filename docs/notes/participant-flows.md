@@ -59,3 +59,21 @@ Two strict inequalities put the earliest possible finalization at expiry + 2 × 
 The inference worker can restart from a compacted voucher spanning more than one live step limit. It reuses the SDK's bounded settlement checkpoints, stages the entire replay and keeps the previously paid frontier. Replaying a long chain still costs work proportional to its unclaimed length. The journal saves storage.
 
 The SDK auction host stages all encrypted deliveries before inserting either asset. It still handles clear amounts and assumes authentic external locks and recipients. The in-memory commit does not supply durable storage. A persistent host must commit memo availability, reserve consumption and new state together.
+
+## Refund after the auction book disappears
+
+The Rust reference in `dark_fba/funded/recovery.rs` separates two openings at admission.
+The host keeps one salted clearing digest covering the scoped book, terms and ordered
+reserve records, plus one live commitment per reservation key. The wallet keeps its
+key, owner, reserved goods and quote, expiry and independent refund salt (120 raw
+bytes, excluding routing and storage framing). The host supplies the shared digest.
+The wallet can recover at expiry without the original limit, order, book salt or
+other wallets. Clearing reconstructs the book without the refund salts. Both paths
+consume the same live keys. After any refund the complete batch cannot settle.
+The remaining owners retain their individual refund rights.
+
+This demonstrates independence from the book. It assumes trusted admission,
+externally locked assets and an authoritative live map. The host sees the holdings,
+which may imply order details. It provides neither physical erasure nor a bound on
+minimum cryptographic storage. Durable ledger integration and shielded issuance
+remain open. Run `cargo test -p dsig-dark-coord --lib -- dark_fba::funded`.
