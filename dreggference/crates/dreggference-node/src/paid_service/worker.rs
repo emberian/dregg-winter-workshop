@@ -2,8 +2,8 @@
 //! Recovery can redeliver already earned work without loading the model.
 use super::{config, LiveLease, PaidModel, REGISTERED};
 use crate::bonsai_engine::{
+    meter::GenerationHandoff,
     meter::{VrfServerCommitment, WorkerGeneration, WorkerJournal, WorkerMeter},
-    stapled_prompt_digest_for_tokens, StapledInferenceBundle, StapledStepChain,
 };
 use dreggference_wire::tab_voucher::TabTickVoucher;
 use std::path::{Path, PathBuf};
@@ -21,6 +21,9 @@ struct Job<'a> {
 pub struct PaidWorker<'a> {
     meter: WorkerMeter,
     expiry: u64,
+    leaf: [u8; 32],
+    index: u64,
+    observed_slot: u64,
     job: Option<Job<'a>>,
 }
 
@@ -59,6 +62,9 @@ impl<'a> PaidWorker<'a> {
         Ok(Self {
             meter,
             expiry: lease.terms.expiry_slot,
+            leaf: lease.leaf,
+            index: lease.index,
+            observed_slot: lease.observed_slot,
             job: None,
         })
     }
@@ -94,9 +100,17 @@ impl<'a> PaidWorker<'a> {
         Ok(service)
     }
 
+    /// Attach the controller-authenticated prefix before starting or
+    /// reconstructing an inherited generation. Redelivery alone needs no grant.
+    pub fn accept_handoff(&mut self, grant: &GenerationHandoff) -> Result<(), String> {
+        self.meter
+            .accept_handoff(grant)
+            .map_err(|_| "invalid worker handoff".into())
+    }
+
     fn prepare(&mut self, slot: u64) -> Result<(), String> {
-        if slot >= self.expiry {
-            return Err("expired worker lease".into());
+        if slot < self.observed_slot || slot >= self.expiry {
+            return Err("worker slot outside live lease".into());
         }
         let job = self.job.as_mut().ok_or("collection-only worker")?;
         if job.generation.is_none() {
@@ -119,10 +133,27 @@ impl<'a> PaidWorker<'a> {
 
     /// Repeated offers return the same commitment, including after restart.
     pub fn offer(&mut self, slot: u64) -> Result<VrfServerCommitment, String> {
-        self.prepare(slot)?;
-        if let Some(commitment) = self.meter.pending_offer() {
-            return Ok(commitment);
+        if slot < self.observed_slot || slot >= self.expiry {
+            return Err("worker slot outside live lease".into());
         }
+        if let Some(commitment) = self.meter.pending_offer() {
+            let job = self.job.as_ref().ok_or("collection-only worker")?;
+            if job.generation.is_some() {
+                return Ok(commitment);
+            }
+            return self
+                .meter
+                .registered_offer(
+                    &job.model.weights,
+                    &config(),
+                    &job.prompt,
+                    job.temp,
+                    REGISTERED,
+                    slot,
+                )
+                .map_err(|_| "offer differs from registered generation".into());
+        }
+        self.prepare(slot)?;
         self.meter
             .offer(slot)
             .map_err(|_| "worker busy or exhausted".into())
@@ -132,29 +163,14 @@ impl<'a> PaidWorker<'a> {
     /// return the exact saved bytes. Do not rerun the sampler on a retry.
     pub fn respond(&mut self, nonce: [u8; 32], slot: u64) -> Result<Vec<u8>, String> {
         if self.meter.pending_offer().is_none() {
-            let bytes = self.pending_response()?;
-            let saved = StapledInferenceBundle::from_bytes_for::<true>(&bytes)
-                .map_err(|_| "invalid saved replay bundle")?;
-            if saved.vrf_sample.client_nonce != nonce
-                || saved.model_commitment != REGISTERED
-                || saved.step_index != u64::from(self.voucher().tick)
-            {
-                return Err("pending response does not match request".into());
-            }
-            if let Some(job) = &self.job {
-                let mut chain =
-                    StapledStepChain::new(stapled_prompt_digest_for_tokens(&job.prompt));
-                for (i, &token) in self.meter.accepted_tokens().iter().enumerate() {
-                    chain.advance(i as u64, token);
-                }
-                if saved.prompt_digest != chain.prompt_digest()
-                    || saved.step_chain_digest != chain.digest()
-                    || saved.temperature_q16 != job.temp
-                {
-                    return Err("pending response belongs to another generation".into());
-                }
-            }
-            return Ok(bytes);
+            let job = self
+                .job
+                .as_ref()
+                .map(|job| (job.prompt.as_slice(), job.temp));
+            return self
+                .meter
+                .pending_for(nonce, REGISTERED, job)
+                .map_err(|_| "pending response does not match request".into());
         }
         self.prepare(slot)?;
         let generation = self
@@ -181,6 +197,49 @@ impl<'a> PaidWorker<'a> {
         self.meter
             .acknowledge(frame)
             .map_err(|_| "worker rejected payment".into())
+    }
+
+    /// Reconcile the buyer's committed decision without advancing an
+    /// unrelated response. A repeated delivery preserves the next offer.
+    pub fn reconcile_payment(
+        &mut self,
+        frame: &[u8],
+        expected_tick: u32,
+        digest: [u8; 32],
+    ) -> Result<bool, String> {
+        self.meter
+            .acknowledge_confirmed(frame, expected_tick, digest)
+            .map_err(|_| "worker receipt does not match confirmed payment".into())
+    }
+
+    pub fn accepted_tokens(&self) -> &[u32] {
+        self.meter.accepted_tokens()
+    }
+
+    pub fn paid_frame(&self) -> Option<dreggference_wire::tab_voucher::TabTickFrame> {
+        self.meter.paid_frame()
+    }
+
+    pub(super) fn matches_lease(&self, leaf: [u8; 32], index: u64) -> bool {
+        self.leaf == leaf && self.index == index
+    }
+
+    pub(super) fn check_claim(
+        &self,
+        lease: &LiveLease,
+        tick: u32,
+        digest: [u8; 32],
+    ) -> Result<(), String> {
+        if !self.matches_lease(lease.leaf, lease.index)
+            || self.observed_slot > lease.observed_slot
+            || self.voucher().allowance_id != lease.scope
+            || self.voucher().tick != tick
+            || self.meter.paid_digest() != Some(digest)
+            || tick == 0
+        {
+            return Err("claim does not match fresh lease and payment".into());
+        }
+        Ok(())
     }
 
     pub fn voucher(&self) -> TabTickVoucher {

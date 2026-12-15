@@ -329,6 +329,30 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
     Ok(())
 }
 
+/// Inspection never authorizes a payment. A single skipped delivery can
+/// be repaired from the latest frame. Larger gaps require the operator's
+/// independent frontier because extending credit again would risk replay.
+fn delivery_phase(issued: u32, acknowledged: u32, pending: bool) -> &'static str {
+    match (issued.checked_sub(acknowledged), pending) {
+        (Some(0), true) => "proving",
+        (Some(0), false) if issued == 0 => "unissued",
+        (Some(0), false) => "acknowledged",
+        (Some(1), false) => "awaiting_ack",
+        _ => "inconsistent",
+    }
+}
+
+#[test]
+fn delivery_phase_distinguishes_lost_ack_from_unverified_work() {
+    assert_eq!(delivery_phase(0, 0, false), "unissued");
+    assert_eq!(delivery_phase(3, 3, true), "proving");
+    assert_eq!(delivery_phase(4, 3, false), "awaiting_ack");
+    assert_eq!(delivery_phase(4, 4, false), "acknowledged");
+    assert_eq!(delivery_phase(4, 3, true), "inconsistent");
+    assert_eq!(delivery_phase(4, 2, false), "inconsistent");
+    assert_eq!(delivery_phase(2, 4, false), "inconsistent");
+}
+
 /// Local reconciliation is deliberately separate from service resumption.
 /// It never issues a new tick and cannot create a missing worker journal.
 pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
@@ -366,15 +390,34 @@ pub(super) fn reconcile(p: &Purchase, tick: Option<u32>) -> Result<()> {
     )
     .map_err(|_| "buyer history could not be authenticated")?;
     let Some(tick) = tick else {
+        let phase = if history.delivery_matches(&worker) {
+            delivery_phase(
+                history.authorized(),
+                worker.voucher().tick,
+                history.pending(),
+            )
+        } else {
+            "inconsistent"
+        };
         println!(
             "{}",
-            json!({"authorized_ticks":history.authorized(),"acknowledged_ticks":worker.voucher().tick,"pending_request":history.pending(),"host_checked":false})
+            json!({
+                "authorized_ticks":history.authorized(),
+                "acknowledged_ticks":worker.voucher().tick,
+                "pending_request":history.pending(),
+                "delivery_phase":phase,
+                "offline_generation_resume":false,
+                "host_checked":false
+            })
         );
         return Ok(());
     };
     let tokens = history
         .reconcile(tick, &mut worker)
         .map_err(|_| "journals do not confirm the requested payment")?;
+    if !history.delivery_matches(&worker) || worker.voucher().tick != tick {
+        return Err("worker did not confirm the authenticated decision".into());
+    }
     let frame = worker.paid_frame().ok_or("missing durable payment")?;
     save(&p.collector_file, &*Zeroizing::new(frame.to_wire_bytes()))?;
     save(
@@ -495,6 +538,7 @@ fn cold_wallet_files_prepare_both_packages() {
         registry: &registry,
         membrane: p.membrane,
         constraint_book: p.constraint_book.0,
+        publication: None,
     };
     let call = policy
         .request(&mut client, worker.offer(20).unwrap())

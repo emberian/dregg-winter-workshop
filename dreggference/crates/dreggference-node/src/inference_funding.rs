@@ -26,12 +26,39 @@ use spl_token_2022_interface::{
 /// A worker may collect an earned tick even after expiry, until the
 /// payer spends the same leaf. This capability cannot start new service.
 pub struct CollectionLease {
+    deployment: FundingPool,
     lease: LiveLease,
     root: [u8; 32],
     index: u64,
     path: Vec<QuadStep>,
 }
 impl CollectionLease {
+    /// Authenticate the route against the independently observed pool.
+    pub(crate) fn claim_inputs(
+        &self,
+        route: crate::chain::payword::Route,
+    ) -> Result<(&LiveLease, [u8; 32], &[QuadStep]), String> {
+        if route.program != self.deployment.program.to_bytes()
+            || route.pool_id != self.deployment.pool_id
+            || route.verifier != self.deployment.verifier.to_bytes()
+            || self.deployment.payword_vk != crate::chain::payword::sbf_key_digest()
+        {
+            return Err("collection route differs from observed deployment".into());
+        }
+        Ok((&self.lease, self.root, &self.path))
+    }
+
+    /// The unspent snapshot can restore the payee journal even when expiry
+    /// forbids starting a new session. Never expose a live generation handle.
+    pub fn recover_worker(
+        &self,
+        worker: [u8; 32],
+        rate: u64,
+        journal: &std::path::Path,
+    ) -> Result<crate::paid_service::PaidWorker<'static>, String> {
+        crate::paid_service::PaidWorker::recover(&self.lease, worker, rate, journal)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &self,
@@ -45,14 +72,14 @@ impl CollectionLease {
         first_index: u64,
         tier: dsig_solana_wire::pcs::SolanaSecurityTier,
     ) -> Result<crate::paid_service::SettlementPackage, String> {
-        let claim = self.lease.collection_witness(
-            frame, self.root, self.index, &self.path, custody, guardian, salt, [0; 32],
+        let (lease, root, path) = self.claim_inputs(route)?;
+        let claim = lease.collection_witness(
+            frame, root, self.index, path, custody, guardian, salt, [0; 32],
         )?;
         if expected_tick == 0 || claim.k != expected_tick {
             return Err("payment differs from retained worker frontier".into());
         }
-        self.lease
-            .prepare_job(route, &claim, recipients, first_index, tier)
+        lease.prepare_job(route, &claim, recipients, first_index, tier)
     }
 }
 pub trait FundingObserver {
@@ -127,6 +154,7 @@ impl FundingObserver for FundingPool {
             },
         )?;
         Ok(CollectionLease {
+            deployment: *self,
             lease,
             root,
             index,
@@ -272,3 +300,230 @@ fn check_tokens(
 
 #[cfg(test)]
 mod tests;
+
+#[test]
+fn worker_claim_survives_restart() {
+    use crate::{
+        bonsai_engine::{
+            meter::{WorkerJournal, WorkerMeter},
+            tests::synth_bonsai_model,
+        },
+        chain::payword::{sbf_key_digest, Route},
+        paid_service::{config, PaidWorker},
+    };
+    use dreggference_sdk::dreggfi_router::DreggFiClientWallet;
+    use dreggference_wire::{
+        pool5::{pool5_scope, SparsePool5Tree},
+        pool5_payword::ShieldedPayWordPayer,
+        receipt::sha256,
+    };
+    use dsig_solana_wire::pcs::SolanaSecurityTier;
+
+    let [payee, buyer] = [10, 11].map(|id| {
+        DreggFiClientWallet::from_webauthn_prf([id; 32], None)
+            .unwrap()
+            .descriptor()
+    });
+    let custody = FaceIdPrfCustody::from_prf_secret([10; 32]).unwrap();
+    let route = Route {
+        program: [1; 32],
+        pool_id: [2; 32],
+        verifier: [3; 32],
+        vk: [4; 32],
+        recipient: [5; 32],
+        recipient_token: None,
+        memo_hash: [0; 32],
+    };
+    let scope = pool5_scope(&route.program, &[6; 32], &route.pool_id);
+    let asset = [7; 32];
+    let mut buyer_chain = ShieldedPayWordPayer::new(
+        [8; 32],
+        scope,
+        5,
+        2,
+        500,
+        payee.owner_root,
+        buyer.owner_root,
+    )
+    .unwrap();
+    let terms = *buyer_chain.terms();
+    let secret = [9; 32];
+    let salt = [10; 24];
+    let leaf = terms.channel_note(asset, 10, &secret, salt).commitment();
+    let mut tree = SparsePool5Tree::new(12).unwrap();
+    let (idx, root) = tree.insert(leaf).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("worker");
+    let output = dir.path().join("claim");
+    let received = |slot| CollectionLease {
+        lease: LiveLease::checked_opening(
+            scope,
+            asset,
+            idx.into(),
+            terms,
+            secret,
+            salt,
+            |cm, _, amount| {
+                assert_eq!((cm, amount), (leaf, 10));
+                Ok(slot)
+            },
+        )
+        .unwrap(),
+        deployment: FundingPool {
+            program: Address::new_from_array(route.program),
+            pool_id: route.pool_id,
+            scope,
+            asset,
+            verifier: Address::new_from_array(route.verifier),
+            payword_vk: sbf_key_digest(),
+        },
+        index: idx.into(),
+        root,
+        path: tree.opening(idx).unwrap().0,
+    };
+    let (digest, frame) = {
+        let mut meter = WorkerMeter::open(
+            scope,
+            leaf,
+            asset,
+            payee.owner_root,
+            2,
+            terms,
+            &secret,
+            salt,
+            WorkerJournal::Create(&journal),
+        )
+        .unwrap();
+        let model = synth_bonsai_model(false, &mut 12345);
+        let mut generation = meter.generation(&model, &config(), &[1, 2], 65536).unwrap();
+        meter.offer(400).unwrap();
+        let (_, bytes) = generation.respond(&mut meter, [51; 32], 400).unwrap();
+        (
+            sha256(&[&bytes]),
+            buyer_chain.issue_tick(1).unwrap().to_wire_bytes(),
+        )
+    };
+    // Crash before ACK. A changed independent receipt must not earn a tick.
+    {
+        let mut restored = received(401)
+            .recover_worker(payee.owner_root, 2, &journal)
+            .unwrap();
+        assert!(restored.reconcile_payment(&frame, 1, [0; 32]).is_err());
+        assert_eq!(restored.voucher().tick, 0);
+        assert!(restored.reconcile_payment(&frame, 1, digest).unwrap());
+    }
+    // Start another response, lose the original ACK and leave the buyer offline.
+    {
+        let mut meter = WorkerMeter::open(
+            scope,
+            leaf,
+            asset,
+            payee.owner_root,
+            2,
+            terms,
+            &secret,
+            salt,
+            WorkerJournal::ResumeAt(&journal, 1),
+        )
+        .unwrap();
+        let model = synth_bonsai_model(false, &mut 12345);
+        let mut generation = meter.generation(&model, &config(), &[1, 2], 65536).unwrap();
+        let offer = meter.offer(403).unwrap();
+        drop(meter);
+        let mut meter = WorkerMeter::open(
+            scope,
+            leaf,
+            asset,
+            payee.owner_root,
+            2,
+            terms,
+            &secret,
+            salt,
+            WorkerJournal::ResumeAt(&journal, 1),
+        )
+        .unwrap();
+        // Saved-offer validation has no cache path and requires no replay.
+        let registered = crate::bonsai_engine::StapledReplayModel::commit(&model)
+            .unwrap()
+            .model_commitment();
+        let retry = |prompt: &[u32], root, slot| {
+            meter.registered_offer(&model, &config(), prompt, 65536, root, slot)
+        };
+        assert!(retry(&[2, 1], registered, 403).is_err());
+        assert!(retry(&[1, 2], [0; 32], 403).is_err());
+        assert!(retry(&[1, 2], registered, 500).is_err());
+        assert_eq!(retry(&[1, 2], registered, 403).unwrap(), offer);
+        generation.respond(&mut meter, [52; 32], 403).unwrap();
+    }
+    let claim =
+        |worker: &PaidWorker<'_>, receipt: &CollectionLease, payment_digest, payout_salt| {
+            worker.prepare_claim(
+                receipt,
+                1,
+                payment_digest,
+                &custody,
+                [0; 32],
+                payout_salt,
+                route,
+                [Some(&payee), Some(&buyer)],
+                1,
+                SolanaSecurityTier::Everyday80,
+                &output,
+            )
+        };
+    let original = {
+        let receipt = received(500);
+        let direct = |route| {
+            receipt.prepare(
+                &frame,
+                1,
+                &custody,
+                [0; 32],
+                [12; 24],
+                route,
+                [Some(&payee), Some(&buyer)],
+                1,
+                SolanaSecurityTier::Everyday80,
+            )
+        };
+        for changed in [
+            Route {
+                program: [21; 32],
+                ..route
+            },
+            Route {
+                pool_id: [22; 32],
+                ..route
+            },
+            Route {
+                verifier: [23; 32],
+                ..route
+            },
+        ] {
+            assert_eq!(
+                direct(changed).err().as_deref(),
+                Some("collection route differs from observed deployment")
+            );
+        }
+        direct(route).unwrap().job.verify().unwrap();
+        let mut worker = receipt
+            .recover_worker(payee.owner_root, 2, &journal)
+            .unwrap();
+        let pending = worker.pending_response().unwrap();
+        assert!(worker.reconcile_payment(&frame, 1, [0; 32]).is_err());
+        assert!(!worker.reconcile_payment(&frame, 1, digest).unwrap());
+        assert_eq!(pending, worker.pending_response().unwrap());
+        assert!(claim(&worker, &received(499), digest, [12; 24]).is_err());
+        assert!(claim(&worker, &receipt, [0; 32], [12; 24]).is_err());
+        assert!(!output.exists());
+        let package = claim(&worker, &receipt, digest, [12; 24]).unwrap();
+        serde_json::to_vec(&package).unwrap()
+    };
+    let receipt = received(501);
+    let worker = receipt
+        .recover_worker(payee.owner_root, 2, &journal)
+        .unwrap();
+    assert!(claim(&worker, &receipt, digest, [13; 24]).is_err());
+    let retry = claim(&worker, &receipt, digest, [12; 24]).unwrap();
+    assert_eq!(original, serde_json::to_vec(&retry).unwrap());
+}

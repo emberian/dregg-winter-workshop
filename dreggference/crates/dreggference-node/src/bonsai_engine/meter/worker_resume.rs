@@ -25,6 +25,10 @@ pub struct WorkerMeter {
     lease: [u8; 32],
     session: [u8; 32],
     accepted: Vec<u32>,
+    paid_digest: Option<[u8; 32]>,
+    // Only pending migrated responses need a global checkpoint. It lets a
+    // collector retry without the model, prompt or inherited token sequence.
+    migrated_step: Option<(u8, [u8; 32])>,
     handoff: Option<GenerationHandoff>,
     can_generate: bool,
 }
@@ -32,7 +36,7 @@ pub struct WorkerMeter {
 enum Phase {
     Ready,
     Offered([u8; 32]),
-    AwaitingPayment(u32),
+    AwaitingPayment(u32, [u8; 32]),
     Failed,
 }
 
@@ -55,6 +59,10 @@ pub enum WorkerJournal<'a> {
 const HEADER: usize = FRAME + 32;
 const OFFER: u8 = 1;
 const RESPONSE: u8 = 2;
+const MIGRATED_RESPONSE: u8 = 4;
+// Older frame-only journals remain usable for collection without inventing
+// a digest for a response already compacted away.
+const PAID_DIGEST: u8 = 3;
 
 impl WorkerMeter {
     #[allow(clippy::too_many_arguments)]
@@ -98,6 +106,8 @@ impl WorkerMeter {
             phase: Phase::Ready,
             session: [0; 32],
             accepted: Vec::new(),
+            paid_digest: None,
+            migrated_step: None,
             handoff: None,
             can_generate: create || expected.is_some(),
         };
@@ -132,7 +142,15 @@ impl WorkerMeter {
             .chunks_exact(4)
             .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
             .collect();
-        self.phase = match &data[end..] {
+        let mut tail = &data[end..];
+        if tail.first() == Some(&PAID_DIGEST) {
+            if tick == 0 || tail.len() < 33 {
+                return Err(engine_err("invalid payment digest"));
+            }
+            self.paid_digest = Some(tail[1..33].try_into().unwrap());
+            tail = &tail[33..];
+        }
+        self.phase = match tail {
             [] => Phase::Ready,
             _ if tick as u64 >= self.terms.max_ticks => {
                 return Err(engine_err("exhausted lease has pending work"))
@@ -140,8 +158,20 @@ impl WorkerMeter {
             [OFFER, secret @ ..] if secret.len() == 32 => {
                 Phase::Offered(secret.try_into().unwrap())
             }
-            [RESPONSE, a, b, c, d, bytes @ ..] if bytes.starts_with(STAPLED_REPLAY_MAGIC) => {
-                Phase::AwaitingPayment(u32::from_le_bytes([*a, *b, *c, *d]))
+            [tag, a, b, c, d, body @ ..] if matches!(*tag, RESPONSE | MIGRATED_RESPONSE) => {
+                let bytes = if *tag == MIGRATED_RESPONSE {
+                    if body.len() < 33 || body[0] as usize <= tick {
+                        return Err(engine_err("invalid inherited step"));
+                    }
+                    self.migrated_step = Some((body[0], body[1..33].try_into().unwrap()));
+                    &body[33..]
+                } else {
+                    body
+                };
+                if !bytes.starts_with(STAPLED_REPLAY_MAGIC) {
+                    return Err(engine_err("invalid pending response"));
+                }
+                Phase::AwaitingPayment(u32::from_le_bytes([*a, *b, *c, *d]), sha256(&[bytes]))
             }
             _ => return Err(engine_err("invalid pending worker record")),
         };
@@ -150,19 +180,79 @@ impl WorkerMeter {
 
     /// Repeat delivery without another model pass or another random draw.
     pub fn pending_response(&self) -> Result<Vec<u8>, InferenceError> {
-        let Phase::AwaitingPayment(token) = self.phase else {
+        let Phase::AwaitingPayment(token, digest) = self.phase else {
             return Err(engine_err("no pending response"));
         };
         let mut data = self.journal.read()?;
-        let mut prefix = self.snapshot_prefix();
-        prefix.push(RESPONSE);
-        prefix.extend_from_slice(&token.to_le_bytes());
-        if !data.starts_with(&prefix) || !data[prefix.len()..].starts_with(STAPLED_REPLAY_MAGIC) {
+        let prefix = self.response_prefix(token);
+        if !data.starts_with(&prefix) || sha256(&[&data[prefix.len()..]]) != digest {
             return Err(engine_err("pending worker response changed"));
         }
         data.copy_within(prefix.len().., 0);
         data.truncate(data.len() - prefix.len());
         Ok(data)
+    }
+
+    fn response_prefix(&self, token: u32) -> Vec<u8> {
+        let mut prefix = self.snapshot_prefix();
+        prefix.push(if self.migrated_step.is_some() {
+            MIGRATED_RESPONSE
+        } else {
+            RESPONSE
+        });
+        prefix.extend_from_slice(&token.to_le_bytes());
+        if let Some((step, digest)) = self.migrated_step {
+            prefix.push(step);
+            prefix.extend_from_slice(&digest);
+        }
+        prefix
+    }
+
+    /// Match an exact retry against the global generation position. The
+    /// voucher tick only counts this worker's paid suffix. When a handoff
+    /// is attached, independently reconstruct the entire chain as well.
+    pub(crate) fn pending_for(
+        &self,
+        nonce: [u8; 32],
+        model: [u8; 32],
+        job: Option<(&[u32], u32)>,
+    ) -> Result<Vec<u8>, InferenceError> {
+        let bytes = self.pending_response()?;
+        let saved = super::super::StapledInferenceBundle::from_bytes_for::<true>(&bytes)
+            .map_err(|_| engine_err("invalid saved replay bundle"))?;
+        if saved.vrf_sample.client_nonce != nonce
+            || saved.model_commitment != model
+            || saved.vrf_sample.step_index != saved.step_index
+            || job.is_some_and(|(prompt, temp)| {
+                saved.prompt_digest != stapled_prompt_digest_for_tokens(prompt)
+                    || saved.temperature_q16 != temp
+            })
+        {
+            return Err(engine_err("pending response does not match request"));
+        }
+        if let Some((step, digest)) = self.migrated_step {
+            if saved.step_index != u64::from(step) || saved.step_chain_digest != digest {
+                return Err(engine_err(
+                    "pending migrated response differs from checkpoint",
+                ));
+            }
+        }
+        if self.migrated_step.is_none() || self.handoff.is_some() {
+            let chain = self.paid_chain(saved.prompt_digest);
+            if saved.step_index != chain.steps_taken() || saved.step_chain_digest != chain.digest()
+            {
+                return Err(engine_err("pending response differs from paid prefix"));
+            }
+        }
+        Ok(bytes)
+    }
+
+    fn paid_chain(&self, prompt: [u8; 32]) -> StapledStepChain {
+        let mut chain = StapledStepChain::new(prompt);
+        for (step, &token) in self.inherited().iter().chain(&self.accepted).enumerate() {
+            chain.advance(step as u64, token);
+        }
+        chain
     }
 
     fn snapshot_prefix(&self) -> Vec<u8> {
@@ -173,6 +263,10 @@ impl WorkerMeter {
         data.extend_from_slice(&self.session);
         for token in &self.accepted {
             data.extend_from_slice(&token.to_le_bytes());
+        }
+        if let Some(digest) = self.paid_digest {
+            data.push(PAID_DIGEST);
+            data.extend_from_slice(&digest);
         }
         data
     }
@@ -206,17 +300,14 @@ impl WorkerMeter {
             return Err(engine_err("paid token prefix differs"));
         }
         if tokens.len() != paid {
-            let Phase::AwaitingPayment(token) = self.phase else {
+            let Phase::AwaitingPayment(token, _) = self.phase else {
                 return Err(engine_err("missing unpaid reply"));
             };
-            if tokens.len() != paid + 1
-                || tokens[paid] != token
-                || sha256(&[&self.pending_response()?]) != digest
-            {
+            if tokens.len() != paid + 1 || tokens[paid] != token {
                 return Err(engine_err("pending reply differs from authorized payment"));
             }
         }
-        self.acknowledge(&frame.to_wire_bytes())?;
+        self.acknowledge_confirmed(&frame.to_wire_bytes(), frame.tick, digest)?;
         Ok(())
     }
 
@@ -230,7 +321,10 @@ impl WorkerMeter {
     pub fn accept_handoff(&mut self, packet: &GenerationHandoff) -> Result<(), InferenceError> {
         if !self.can_generate
             || self.handoff.is_some()
-            || !matches!(self.phase, Phase::Ready | Phase::Offered(_))
+            || !matches!(
+                self.phase,
+                Phase::Ready | Phase::Offered(_) | Phase::AwaitingPayment(..)
+            )
             || !packet.targets(&self.terms, self.voucher().allowance_id)
             || (self.session != [0; 32] && self.session != packet.worker_session(&self.lease))
         {
@@ -242,6 +336,63 @@ impl WorkerMeter {
 
     fn inherited(&self) -> &[u32] {
         self.handoff.as_ref().map_or(&[], GenerationHandoff::tokens)
+    }
+
+    fn session_for(
+        &self,
+        plan: [u8; 32],
+        prompt: &[u32],
+        temperature_q16: u32,
+    ) -> Result<[u8; 32], InferenceError> {
+        let prompt_digest = stapled_prompt_digest_for_tokens(prompt);
+        let session = if let Some(h) = &self.handoff {
+            if !h.matches_job(plan, prompt_digest, temperature_q16) {
+                return Err(engine_err(
+                    "wrong continuation model, prompt or temperature",
+                ));
+            }
+            h.worker_session(&self.lease)
+        } else {
+            sha256(&[
+                b"DRGPAYW/generation/v1",
+                &self.lease,
+                &plan,
+                &prompt_digest,
+                &temperature_q16.to_le_bytes(),
+            ])
+        };
+        if session == [0; 32] || (self.session != [0; 32] && self.session != session) {
+            return Err(engine_err(
+                "worker model, prompt or sampling policy changed",
+            ));
+        }
+        Ok(session)
+    }
+
+    /// Validate an outstanding offer against the same model and policy used
+    /// at admission without opening the row cache or replaying the prefix.
+    pub(crate) fn registered_offer(
+        &self,
+        model: &BonsaiGgufModel,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        root: [u8; 32],
+        slot: u64,
+    ) -> Result<VrfServerCommitment, InferenceError> {
+        if !self.can_generate || self.session == [0; 32] || slot >= self.terms.expiry_slot {
+            return Err(engine_err("worker lease unavailable"));
+        }
+        let commitment = self
+            .pending_offer()
+            .ok_or_else(|| engine_err("missing worker offer"))?;
+        config.validate()?;
+        self.session_for(
+            replay::fingerprint(model, config, &root),
+            prompt,
+            temperature_q16,
+        )?;
+        Ok(commitment)
     }
 
     /// Rebuild only after acknowledging any outstanding response. Payment
@@ -292,28 +443,7 @@ impl WorkerMeter {
             }
             None => replay::prepare_worker(model, config)?,
         };
-        let prompt_digest = stapled_prompt_digest_for_tokens(prompt);
-        let session = if let Some(h) = &self.handoff {
-            if !h.matches_job(plan, prompt_digest, temperature_q16) {
-                return Err(engine_err(
-                    "wrong continuation model, prompt or temperature",
-                ));
-            }
-            h.worker_session(&self.lease)
-        } else {
-            sha256(&[
-                b"DRGPAYW/generation/v1",
-                &self.lease,
-                &plan,
-                &prompt_digest,
-                &temperature_q16.to_le_bytes(),
-            ])
-        };
-        if session == [0; 32] || (self.session != [0; 32] && self.session != session) {
-            return Err(engine_err(
-                "worker model, prompt or sampling policy changed",
-            ));
-        }
+        let session = self.session_for(plan, prompt, temperature_q16)?;
         let history = [self.inherited(), &self.accepted].concat();
         let (state, input, chain) =
             replay::rebuild_cached(model, config, prompt, &history, &cache)?;
@@ -374,6 +504,32 @@ impl WorkerMeter {
         }
     }
 
+    /// Check the independently confirmed decision on both first delivery
+    /// and retry, including when a newer response is already outstanding.
+    pub fn acknowledge_confirmed(
+        &mut self,
+        frame: &[u8],
+        tick: u32,
+        digest: [u8; 32],
+    ) -> Result<bool, InferenceError> {
+        let received = TabTickFrame::from_wire_bytes(frame)
+            .map_err(|_| engine_err("invalid payment frame"))?;
+        let current = self.voucher().tick;
+        let saved = match self.phase {
+            Phase::AwaitingPayment(_, pending) if tick == current + 1 => Some(pending),
+            _ if tick == current => self.paid_digest,
+            _ => None,
+        };
+        if tick == 0 || received.tick != tick || saved != Some(digest) {
+            return Err(engine_err("payment and confirmed response differ"));
+        }
+        self.acknowledge(frame)
+    }
+
+    pub fn paid_digest(&self) -> Option<[u8; 32]> {
+        self.paid_digest
+    }
+
     /// Acknowledge the next token and its payment in the same replacement.
     /// An exact retry returns false without clearing a newer response.
     pub fn acknowledge(&mut self, frame: &[u8]) -> Result<bool, InferenceError> {
@@ -383,7 +539,7 @@ impl WorkerMeter {
         if self.paid_frame() == Some(received) {
             return Ok(false);
         }
-        let Phase::AwaitingPayment(token) = self.phase else {
+        let Phase::AwaitingPayment(token, digest) = self.phase else {
             return Err(engine_err("unexpected payment"));
         };
         if received.tick != v.tick + 1 {
@@ -393,12 +549,17 @@ impl WorkerMeter {
         next.verify_wire_tick(frame)
             .map_err(|e| engine_err(format!("invalid payment: {e:?}")))?;
         let mut snapshot = self.snapshot_prefix();
+        snapshot.truncate(HEADER + self.accepted.len() * 4);
         snapshot[..FRAME].copy_from_slice(frame);
         snapshot.extend_from_slice(&token.to_le_bytes());
+        snapshot.push(PAID_DIGEST);
+        snapshot.extend_from_slice(&digest);
         self.phase = Phase::Failed;
         self.journal.save(&[&snapshot], false)?;
         self.verifier = next;
         self.accepted.push(token);
+        self.migrated_step = None;
+        self.paid_digest = Some(digest);
         self.phase = Phase::Ready;
         Ok(true)
     }
@@ -442,15 +603,7 @@ impl WorkerGeneration<'_> {
         let Phase::Offered(secret) = worker.phase else {
             return Err(engine_err("missing offer"));
         };
-        let mut expected = StapledStepChain::new(self.chain.prompt_digest());
-        for (step, &token) in worker
-            .inherited()
-            .iter()
-            .chain(&worker.accepted)
-            .enumerate()
-        {
-            expected.advance(step as u64, token);
-        }
+        let expected = worker.paid_chain(self.chain.prompt_digest());
         if !worker.can_generate
             || self.poisoned
             || worker.session != self.session
@@ -477,15 +630,18 @@ impl WorkerGeneration<'_> {
         )?;
         let token = pass.bundle.selected_token;
         let bytes = super::census::encode(pass.bundle);
-        let prefix = worker.snapshot_prefix();
-        worker
-            .journal
-            .save(&[&prefix, &[RESPONSE], &token.to_le_bytes(), &bytes], false)?;
+        if !worker.inherited().is_empty() {
+            let step = u8::try_from(expected.steps_taken())
+                .map_err(|_| engine_err("step bound exceeded"))?;
+            worker.migrated_step = Some((step, expected.digest()));
+        }
+        let prefix = worker.response_prefix(token);
+        worker.journal.save(&[&prefix, &bytes], false)?;
         self.chain.advance(self.chain.steps_taken(), token);
         self.input.clear();
         self.input.push(token);
         self.poisoned = false;
-        worker.phase = Phase::AwaitingPayment(token);
+        worker.phase = Phase::AwaitingPayment(token, sha256(&[&bytes]));
         Ok((token, bytes))
     }
 }

@@ -6,9 +6,7 @@ use super::{
 };
 use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
 use panzk_zkvm::{
-    anchor_powercall::{
-        AnchorPortalHost, AsyncPowercallHandle, AsyncPowercallRequest, PowercallStatus,
-    },
+    anchor_powercall::{AnchorPortalHost, AsyncPowercallRequest, PowercallStatus},
     bushel_host::{CallAuthenticator, FloorChecker},
     captp_vat::{MembraneId, MembraneRegistry},
     lair::Lair,
@@ -29,12 +27,27 @@ pub fn handoff_predecessor(scope: [u8; 32], donor: &Pool5PayWordChannelTerms) ->
 /// All controllers must use the same ordering authority. A local map can
 /// simulate the contract but cannot prevent two hosts from forking it.
 pub trait HandoffWinner {
+    /// The winner and the payment callback must share the same order.
+    fn validate_publication(&self, directory: Option<&Path>) -> Result<(), InferenceError>;
+
+    /// Authorities must share the policy's kernel namespace.
+    fn validate_kernel(&self, kernel: [u8; 32]) -> Result<(), InferenceError>;
+
+    /// A shared continuation and transfer order must target the exact
+    /// checkpoint authenticated by the resolved Powercall.
+    fn validate_boundary(
+        &self,
+        predecessor: [u8; 32],
+        paid: u32,
+        response: [u8; 32],
+    ) -> Result<(), InferenceError>;
+
     /// `Ok(None)` means confirmed absence. Unavailable or unverifiable
     /// state must return an error and cannot authorize another publication.
     fn lookup(&self, predecessor: [u8; 32]) -> Result<Option<[u8; 32]>, InferenceError>;
 
     /// Atomically install the candidate only on absence. Return the durable
-    /// winner, including when another candidate won a concurrent attempt.
+    /// winner or refuse if another candidate won a concurrent attempt.
     fn choose(
         &mut self,
         predecessor: [u8; 32],
@@ -69,6 +82,9 @@ pub(super) fn confirm_winner(
 }
 
 pub struct InferencePolicy<'a, A: CallAuthenticator, F: FloorChecker> {
+    /// One trusted publication directory for the entire controller.
+    /// None is for isolated, non-transferable sessions only.
+    pub publication: Option<&'a Path>,
     pub portal: &'a mut AnchorPortalHost,
     pub lair: &'a mut Lair<A, F>,
     pub registry: &'a MembraneRegistry,
@@ -78,7 +94,8 @@ pub struct InferencePolicy<'a, A: CallAuthenticator, F: FloorChecker> {
 
 /// The controller retains this handle. Only the challenge goes to the worker.
 pub struct InferenceCall {
-    handle: AsyncPowercallHandle,
+    publication_pin: Option<[u8; 32]>,
+    request_port_commit48: [u8; 48],
     header: SoonPortHeader,
     nonce: [u8; 32],
     tick: u32,
@@ -86,13 +103,31 @@ pub struct InferenceCall {
 }
 
 impl InferenceCall {
+    // A locator authenticates the retained handle. The wheel snapshot
+    // belongs to admission and is never needed to identify this call.
+    pub(crate) fn local_tick(&self) -> u32 {
+        self.tick
+    }
+
+    pub(crate) fn recovery_pin(&self) -> [u8; 32] {
+        sha256(&[
+            b"DRGRPLY2/call-recovery/v2",
+            &self.publication_pin.unwrap_or_default(),
+            &self.request_port_commit48,
+            &self.id().to_le_bytes(),
+            &self.header.payload_words().map(u64::to_le_bytes).concat(),
+            &self.tick.to_le_bytes(),
+            &self.nonce,
+        ])
+    }
+
     pub fn nonce(&self) -> [u8; 32] {
         self.nonce
     }
     fn result_salt(&self, digest: &[u8; 32]) -> [u64; 4] {
         words(sha256(&[
             b"DRGRPLY2/result/v2",
-            &self.handle.request_port_commit48,
+            &self.request_port_commit48,
             &self.tick.to_le_bytes(),
             digest,
         ]))
@@ -103,7 +138,7 @@ impl InferenceCall {
     }
 
     pub fn id(&self) -> u64 {
-        self.handle.soon_id
+        self.header.soon_id
     }
 }
 
@@ -160,6 +195,18 @@ pub(super) fn step_request(
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
+    // Retained calls cannot move to an isolated controller or a
+    // different publication order between admission and payment.
+    fn publication_pin(&self) -> Option<[u8; 32]> {
+        self.publication.map(|dir| {
+            sha256(&[
+                b"DRGHNDO1/publication/v1",
+                &self.portal.vk_kernel(),
+                dir.as_os_str().as_encoded_bytes(),
+            ])
+        })
+    }
+
     // The Soonvar checks membership and revocation. Also pin which
     // controller and policy the membrane ID denotes in this registry.
     fn check_policy(&self) -> Result<(), InferenceError> {
@@ -169,6 +216,51 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             return Err(engine_err("wrong inference policy or controller"));
         }
         Ok(())
+    }
+
+    /// Reattach a non-handoff client to an existing controller decision.
+    /// Neither receipt nor promise is inserted by this read-only lookup.
+    pub(crate) fn retained_call(
+        &self,
+        id: u64,
+        tick: u32,
+        nonce: [u8; 32],
+        pin: [u8; 32],
+    ) -> Result<(InferenceCall, [u8; 48]), InferenceError> {
+        self.check_policy()?;
+        let fail = || engine_err("unavailable inference control history");
+        let req = self.portal.async_powercall(id).ok_or_else(fail)?;
+        let soon = self.lair.soons.get(id).ok_or_else(fail)?;
+        if !self.registry.is_live(self.membrane)
+            || soon.is_broken()
+            || soon.membrane_stack != [self.membrane]
+            || soon.header.constraint_book_vk != self.constraint_book
+            || soon.header.soon_id != id
+            || req.soon_id != id
+            || req.request.request_port_commit48(id) != req.request_port_commit48
+            || req.request.expiry_era <= self.portal.current_era()
+        {
+            return Err(fail());
+        }
+        let call = InferenceCall {
+            publication_pin: self.publication_pin(),
+            request_port_commit48: req.request_port_commit48,
+            header: soon.header.clone(),
+            nonce,
+            tick,
+            inherited: None,
+        };
+        if call.recovery_pin() != pin {
+            return Err(fail());
+        }
+        match req.status {
+            PowercallStatus::Pending if !soon.is_resolved() => {}
+            PowercallStatus::Fulfilled { .. } => {
+                self.checkpoint(&call)?;
+            }
+            _ => return Err(fail()),
+        }
+        Ok((call, req.request_port_commit48))
     }
 
     pub fn request(
@@ -192,6 +284,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             inherited,
         );
         let salt = req.bus_salt;
+        let publication_pin = self.publication_pin();
         // Stage admission so a missing or revoked membrane cannot strand a
         // portal request. A failed admission consumes no challenge or tick.
         let mut staged = self.portal.clone();
@@ -214,7 +307,8 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                     )
                     .map_err(fault)?;
                 Ok(InferenceCall {
-                    handle,
+                    publication_pin,
+                    request_port_commit48: handle.request_port_commit48,
                     header: record.header,
                     tick: client.released() + 1,
                     inherited,
@@ -240,6 +334,9 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
     /// not prove freshness.
     pub fn checkpoint(&self, call: &InferenceCall) -> Result<(u32, [u8; 32]), InferenceError> {
         let fail = || engine_err("unconfirmed inference checkpoint");
+        if call.publication_pin != self.publication_pin() {
+            return Err(fail());
+        }
         let record = self.lair.soons.get(call.id()).ok_or_else(fail)?;
         let portal = self.portal.async_powercall(call.id()).ok_or_else(fail)?;
         let SoonState::Resolved(value) = &record.state else {
@@ -258,7 +355,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         }
         if record.header != call.header
             || value.scalar_value != i128::from(call.tick)
-            || portal.request_port_commit48 != call.handle.request_port_commit48
+            || portal.request_port_commit48 != call.request_port_commit48
             || response_port_digest != value.resolved_port.commit
             || !record
                 .header
@@ -295,7 +392,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         if rec.membrane_stack != [self.membrane]
             || !self.registry.is_live(self.membrane)
             || last.header.constraint_book_vk != self.constraint_book
-            || request.request_port_commit48(last.id()) != last.handle.request_port_commit48
+            || request.request_port_commit48(last.id()) != last.request_port_commit48
             || request.caller != terms[0].payer_refund_owner_root
             || request.target_cell_or_class != terms[0].payee_owner_root
             || request.expiry_era != terms[0].expiry_slot
@@ -326,7 +423,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             successor,
             pin,
             last_paid.inherited,
-            &last_paid.handle.request_port_commit48,
+            &last_paid.request_port_commit48,
             record_path,
         )?;
         Ok(packet.digest())
@@ -349,13 +446,16 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             successor,
             pin,
             last_paid.inherited,
-            &last_paid.handle.request_port_commit48,
+            &last_paid.request_port_commit48,
             record_path,
         )?;
         let predecessor = handoff_predecessor(
             source.channel.current_voucher().allowance_id,
             source.terms(),
         );
+        winner.validate_publication(self.publication)?;
+        winner.validate_kernel(self.portal.vk_kernel())?;
+        winner.validate_boundary(predecessor, pin.0, pin.1)?;
         confirm_winner(winner, predecessor, packet.digest(), false)?;
         source.transfer_into(successor, packet)
     }
@@ -380,6 +480,9 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         winner: &mut (impl HandoffWinner + ?Sized),
     ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
         let pin = self.handoff_authority(last_paid, terms)?;
+        winner.validate_publication(self.publication)?;
+        winner.validate_kernel(self.portal.vk_kernel())?;
+        winner.validate_boundary(handoff_predecessor(scope, &terms[0]), pin.0, pin.1)?;
         InferenceMeter::recover_transfer(
             scope,
             terms,
@@ -391,7 +494,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             record_path,
             pin,
             last_paid.inherited,
-            &last_paid.handle.request_port_commit48,
+            &last_paid.request_port_commit48,
             winner,
         )
     }
@@ -406,6 +509,10 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         call: &InferenceCall,
         response: Vec<u8>,
     ) -> Result<(u32, TabTickFrame), InferenceError> {
+        let directory = self.publication;
+        if call.publication_pin != self.publication_pin() {
+            return Err(engine_err("changed inference publication authority"));
+        }
         if call.tick != client.released() + 1
             || call.inherited != client.handoff_digest()
             || client.pending.map(|(_, n)| n) != Some(call.nonce)
@@ -415,7 +522,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         }
         self.check_policy()?;
         let now = self.portal.current_era();
-        let ancestor = call.handle.request_port_commit48;
+        let ancestor = call.request_port_commit48;
         let digest = sha256(&[&response]);
         if let Ok(confirmed) = self.checkpoint(call) {
             if confirmed != (call.tick, digest) {
@@ -426,6 +533,17 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                 return Err(engine_err("inactive inference membrane"));
             }
             let verdict = client.verify_response(response, now)?;
+            if let Some(dir) = directory {
+                super::PortalHandoff::new(self.portal, dir).confirm_step(
+                    handoff_predecessor(
+                        client.channel.current_voucher().allowance_id,
+                        client.terms(),
+                    ),
+                    client.released(),
+                    client.last_response_digest(),
+                    digest,
+                )?;
+            }
             return client.pay_confirmed(verdict, digest);
         }
         let output = words(digest);
@@ -438,6 +556,16 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             causal_ancestor_commit48: Some(ancestor),
             ..Default::default()
         };
+        // Publication only uses the kernel namespace. The portal is
+        // exclusively borrowed during its callback, so open a stateless
+        // peer instead of copying the entire call history into it.
+        let peer = directory
+            .map(|dir| {
+                AnchorPortalHost::new(self.portal.vk_kernel(), now, 6, false)
+                    .map(|host| (host, dir))
+                    .map_err(fault)
+            })
+            .transpose()?;
         let mut result = None;
         let mut refusal = None;
         let callback =
@@ -461,6 +589,22 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                                 refusal = Some(e);
                                 SoonError::ConstraintRefused("Bonsai replay failed")
                             })?;
+                            if let Some((host, dir)) = &peer {
+                                super::PortalHandoff::new(host, dir)
+                                    .continue_step(
+                                        client.channel.current_voucher().allowance_id,
+                                        client.terms(),
+                                        client.released(),
+                                        client.last_response_digest(),
+                                        digest,
+                                    )
+                                    .map_err(|e| {
+                                        refusal = Some(e);
+                                        SoonError::ConstraintRefused(
+                                            "inference boundary publication failed",
+                                        )
+                                    })?;
+                            }
                             result = Some(verdict);
                             Ok(port)
                         },

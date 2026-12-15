@@ -142,6 +142,16 @@ mod tests {
         assert_eq!(read()["verified_ticks"], 1);
         beat.update(status, Some(500));
         assert_eq!(read()["phase"], "expired");
+        // An ACK without a slot observation arrives after expiry.
+        beat.update(
+            ServiceStatus {
+                verified_ticks: 2,
+                ..status
+            },
+            None,
+        );
+        assert_eq!(read()["verified_ticks"], 2);
+        assert_eq!(read()["phase"], "expired");
         assert_eq!(read()["ready"], false);
         drop(beat);
         assert_eq!(read()["phase"], "offline");

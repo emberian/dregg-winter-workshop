@@ -27,6 +27,8 @@ use panzk_passkey_wasm::pool5::{
     WasmPool5Vault,
 };
 
+#[path = "exit_comparison.rs"]
+mod exit_comparison;
 #[path = "../../tests/support/auction.rs"]
 mod fixture;
 pub use fixture::auction;
@@ -145,6 +147,7 @@ pub fn fund(
     [seller_delivery, delivery]: [AuctionDelivery; 2],
     terms: [Terms; 2],
     tier: SolanaSecurityTier,
+    award: &super::admission::Award,
 ) -> Result<Escrow, String> {
     let buyer = descriptor(BUYER)?;
     let workers = [descriptor(WORKERS[0])?, descriptor(WORKERS[1])?];
@@ -178,6 +181,11 @@ pub fn fund(
         })
     };
     let openings = [make(0)?, make(1)?];
+    require(
+        award.plan.request.scope == scope && award.plan.request.asset == QUOTE,
+        "wrong award scope or asset",
+    )?;
+    award.verify(terms, openings.map(|o| o.leaf), 400)?;
     for o in &openings {
         remaining = remaining
             .checked_sub(o.amount())
@@ -758,15 +766,16 @@ impl Escrow {
             )?;
             drop(other);
             let destination = &destinations[i];
-            let exit = prove_worker_exit(
-                &next,
-                self.tier,
-                WasmPool5Vault::open(WORKERS[i], None)?,
-                receipt,
-                count,
-                destination,
-                paid[i],
-            )?;
+            let wallet = WasmPool5Vault::open(WORKERS[i], None)?;
+            let note = reopen(&next, &wallet, receipt, count)?;
+            let exit =
+                prove_worker_exit(&next, self.tier, wallet, &note, None, destination, paid[i])?;
+            if i == 0
+                && std::env::var_os("DREGG_COMPARE_EXITS").as_deref()
+                    == Some(std::ffi::OsStr::new("1"))
+            {
+                self.compare_exits(&next, collect, &receipts, &exit, destination, buyer)?;
+            }
             // The equal amounts make a swapped operator a meaningful negative control.
             require(
                 exit.apply(&mut next, self.tier, &destinations[1 - i], paid[i])
@@ -774,6 +783,13 @@ impl Escrow {
                 "worker exit accepted another operator's destination",
             )?;
             exit.apply(&mut next, self.tier, destination, paid[i])?;
+            eprintln!(
+                "Worker {} withdrew {} quote, vault {}, replay refused, proof {} B",
+                i + 1,
+                paid[i],
+                next.vault_balance(&QUOTE),
+                exit.proof.proof_bytes.len()
+            );
         }
         require(
             self.recovered(&next, collect)? == buyer && unspent(&next, &proceeds),
@@ -850,15 +866,44 @@ impl ExitDestination {
 struct WorkerExit {
     proof: Pool5ProofBundle,
     nullifier: [u8; 32],
+    second: Option<[u8; 32]>,
     outputs: [[u8; 32]; 3],
+}
+
+fn worker_input(
+    pool: &ChainShieldedPool,
+    wallet: &WasmPool5Vault,
+    n: &DiscoveredPool5Note,
+) -> Result<Pool5VaultInput, String> {
+    require(
+        n.note.owner_root == wallet.owner_root()
+            && n.note.is_standard()
+            && n.note.amount > 0
+            && n.note.commitment() == n.commitment
+            && unspent(pool, n)
+            && wallet.compute_nullifier(&n.commitment, n.leaf_idx, &pool.pool_scope())
+                == n.nullifier,
+        "exit requires an unspent note from this operator",
+    )?;
+    let index = u32::try_from(n.leaf_idx).map_err(err)?;
+    Ok(Pool5VaultInput {
+        note: n.note,
+        is_dummy: false,
+        leaf_idx: n.leaf_idx,
+        path: pool
+            .tree()
+            .opening(index)
+            .ok_or("missing worker opening")?
+            .0,
+    })
 }
 
 fn prove_worker_exit(
     pool: &ChainShieldedPool,
     tier: SolanaSecurityTier,
     wallet: WasmPool5Vault,
-    delivery: &AuctionDelivery,
-    count: usize,
+    note: &DiscoveredPool5Note,
+    second: Option<&DiscoveredPool5Note>,
     destination: &ExitDestination,
     amount: u64,
 ) -> Result<WorkerExit, String> {
@@ -866,10 +911,13 @@ fn prove_worker_exit(
         destination.owner == wallet.owner_root(),
         "worker destination owner mismatch",
     )?;
-    let note = reopen(pool, &wallet, delivery, count)?;
     require(
-        amount > 0 && note.note.amount == amount,
-        "unexpected worker amount",
+        note.note
+            .amount
+            .checked_add(second.map_or(0, |n| n.note.amount))
+            == Some(amount)
+            && second.is_none_or(|n| n.nullifier != note.nullifier && n.leaf_idx != note.leaf_idx),
+        "wrong amount or repeated input",
     )?;
     let owner = wallet.owner_root();
     let zero = || -> Result<_, String> {
@@ -887,17 +935,11 @@ fn prove_worker_exit(
         pool_scope: pool.pool_scope(),
         tx_asset_id: QUOTE,
         inputs: [
-            Pool5VaultInput {
-                note: note.note,
-                is_dummy: false,
-                leaf_idx: note.leaf_idx,
-                path: pool
-                    .tree()
-                    .opening(delivery.first_leaf)
-                    .ok_or("missing worker opening")?
-                    .0,
+            worker_input(pool, &wallet, note)?,
+            match second {
+                Some(n) => worker_input(pool, &wallet, n)?,
+                None => Pool5VaultInput::dummy(12, owner, draw_os_bytes().map_err(err)?),
             },
-            Pool5VaultInput::dummy(12, owner, draw_os_bytes().map_err(err)?),
         ],
         outputs: [zero()?, zero()?, zero()?],
         pub_out: amount,
@@ -907,6 +949,7 @@ fn prove_worker_exit(
     Ok(WorkerExit {
         proof: wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?,
         nullifier: note.nullifier,
+        second: second.map(|n| n.nullifier),
         outputs: req.outputs.map(|n| n.commitment()),
     })
 }
@@ -927,6 +970,7 @@ impl WorkerExit {
                 && stmt.pool_scope == pool.pool_scope()
                 && stmt.binding == destination.binding()
                 && stmt.nf0 == self.nullifier
+                && self.second.is_none_or(|n| n == stmt.nf1)
                 && (stmt.pub_asset, stmt.pub_out) == (QUOTE, amount)
                 && stmt.cm_out == self.outputs,
             "withdrawal statement mismatch",
@@ -940,17 +984,12 @@ impl WorkerExit {
         let root = pool.current_root();
         require(
             pool.is_nullifier_spent(&self.nullifier)
+                && pool.is_nullifier_spent(&stmt.nf1)
                 && pool.apply_spend_transition(stmt).is_err()
                 && pool.current_root() == root
                 && pool.vault_balance(&QUOTE) == remaining,
             "worker withdrawal was not applied exactly once",
         )?;
-        eprintln!(
-            "Worker withdrew {} quote, vault {}, replay refused, proof {} B",
-            amount,
-            remaining,
-            proof.proof_bytes.len()
-        );
         Ok(())
     }
 }

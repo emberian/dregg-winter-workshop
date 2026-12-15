@@ -291,3 +291,65 @@ mod tests {
         );
     }
 }
+
+impl super::PaidWorker<'_> {
+    /// Prepare an independently collectible claim from the durable worker tip
+    /// and a fresh unspent observation. Hold this worker's journal lock until
+    /// publication. Retain the payee salt and package path across retries.
+    ///
+    /// The initial proof and ciphertexts are randomized. On retry verify the
+    /// saved job against the same private claim, never regenerate it. The
+    /// downstream driver must still reconcile any broadcasts before submitting.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_claim(
+        &self,
+        observed: &crate::inference_funding::CollectionLease,
+        expected_tick: u32,
+        response_digest: [u8; 32],
+        custody: &FaceIdPrfCustody,
+        guardian: [u8; 32],
+        payee_salt: [u8; 24],
+        route: crate::chain::payword::Route,
+        recipients: [Option<&dreggference_sdk::dreggfi_router::WalletPublicDescriptor>; 2],
+        first_index: u64,
+        tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+        output: &std::path::Path,
+    ) -> Result<super::SettlementPackage, String> {
+        let (lease, root, path) = observed.claim_inputs(route)?;
+        self.check_claim(lease, expected_tick, response_digest)?;
+        let frame = self.paid_frame().ok_or("no verified payment")?;
+        let witness = lease.collection_witness(
+            &frame.to_wire_bytes(),
+            root,
+            lease.index,
+            path,
+            custody,
+            guardian,
+            payee_salt,
+            [0; 32],
+        )?;
+        let notes = lease.settlement_notes(&witness)?;
+        for (i, note) in notes.iter().enumerate() {
+            if let Some(note) = note {
+                let descriptor = recipients[i].ok_or("missing delivery key")?;
+                if descriptor.owner_root != note.owner_root || descriptor.verify().is_err() {
+                    return Err("wrong delivery key".into());
+                }
+            }
+        }
+        if output
+            .try_exists()
+            .map_err(|_| "cannot inspect claim destination")?
+        {
+            let package = super::SettlementPackage::load(output)?;
+            package
+                .job
+                .verify_claim(&witness, route, tier)
+                .map_err(|_| "saved claim differs from worker payment")?;
+            return Ok(package);
+        }
+        let package = lease.prepare_job(route, &witness, recipients, first_index, tier)?;
+        package.save_new(output)?;
+        Ok(package)
+    }
+}

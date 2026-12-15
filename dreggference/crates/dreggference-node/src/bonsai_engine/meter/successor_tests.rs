@@ -26,10 +26,36 @@ const PROMPT: &[u32] = &[3, 4, 5, 6, 7, 8, 9];
 struct Decision<'a> {
     file: &'a Path,
     predecessor: [u8; 32],
+    kernel: [u8; 32],
+    pin: (u32, [u8; 32]),
     writable: bool,
 }
 
 impl HandoffWinner for Decision<'_> {
+    fn validate_publication(&self, directory: Option<&Path>) -> Result<(), InferenceError> {
+        assert!(directory.is_none());
+        Ok(())
+    }
+
+    fn validate_kernel(&self, kernel: [u8; 32]) -> Result<(), InferenceError> {
+        if kernel != self.kernel {
+            return Err(engine_err("foreign decision kernel"));
+        }
+        Ok(())
+    }
+
+    fn validate_boundary(
+        &self,
+        predecessor: [u8; 32],
+        paid: u32,
+        response: [u8; 32],
+    ) -> Result<(), InferenceError> {
+        if predecessor != self.predecessor || (paid, response) != self.pin {
+            return Err(engine_err("foreign decision boundary"));
+        }
+        Ok(())
+    }
+
     fn lookup(&self, predecessor: [u8; 32]) -> Result<Option<[u8; 32]>, InferenceError> {
         assert_eq!(predecessor, self.predecessor);
         match fs::read(self.file) {
@@ -87,6 +113,79 @@ fn operator(terms: Terms, journal: WorkerJournal<'_>) -> WorkerMeter {
 }
 
 #[test]
+fn failed_pending_save_requires_reopening_the_unchanged_frontier() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("buyer");
+    let previous = dir.path().join("previous");
+    let custody = [21; 32];
+    let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+    let verifier = StapledReplayModel::commit(&model).unwrap();
+    let cfg = BonsaiRunConfig {
+        chunk_w: 8,
+        ..Default::default()
+    };
+    let mut buyer = InferenceMeter::new(
+        &verifier, &cfg, PROMPT, TEMP, SCOPE, 2, 3, 500, [43; 32], [42; 32], &path, &custody,
+    )
+    .unwrap();
+    let terms = *buyer.terms();
+    let mut lair = observer::observer(400);
+    let book = [47; 50];
+    let mut registry = MembraneRegistry::new();
+    registry.create_membrane(1, lair.lair_id, book).unwrap();
+    let mut portal = AnchorPortalHost::new([61; 32], 400, 6, false).unwrap();
+    let mut policy = InferencePolicy {
+        lair: &mut lair,
+        portal: &mut portal,
+        registry: &registry,
+        membrane: 1,
+        constraint_book: book,
+        publication: None,
+    };
+    let before = fs::read(&path).unwrap();
+    let wheel = policy.portal.powercall_wheel_commit();
+    let offer = super::VrfServerCommitment::commit(&[7; 32]);
+    // Fail the replacement itself, before the portal may publish the request.
+    // A crash after rename but before the controller records the nonce is a
+    // different cut. A journal alone cannot supply the missing trusted pin.
+    fs::rename(&path, &previous).unwrap();
+    fs::create_dir(&path).unwrap();
+    let failed = policy.request(&mut buyer, offer);
+    assert!(matches!(failed,Err(InferenceError::Gguf(msg)) if msg.contains("meter journal")));
+    fs::remove_dir(&path).unwrap();
+    fs::rename(&previous, &path).unwrap();
+
+    // A restored writable path must not let this half-admitted object
+    // publish its unreturned challenge or generate a second one.
+    assert!(buyer.save_pending().is_err());
+    assert!(policy.request(&mut buyer, offer).is_err());
+    assert_eq!(buyer.released(), 0);
+    assert!(buyer.tokens().is_empty());
+    assert_eq!(buyer.chain().steps_taken(), 0);
+    assert_eq!(policy.portal.powercall_wheel_commit(), wheel);
+    assert!(policy.portal.async_powercall(1).is_none());
+    assert!(policy.lair.soons.get(1).is_none());
+    assert_eq!(fs::read(&path).unwrap(), before);
+    drop(buyer);
+
+    let reopen = |nonce| {
+        InferenceMeter::resume(
+            &verifier, &cfg, PROMPT, TEMP, SCOPE, terms, &path, &custody, 0, [0; 32], nonce,
+        )
+    };
+    let mut buyer = reopen(None).unwrap();
+    let call = policy.request(&mut buyer, offer).unwrap();
+    assert_eq!(call.id(), 1);
+    assert!(policy.portal.async_powercall(1).is_some());
+    assert!(policy.lair.soons.get(1).is_some());
+    assert_eq!(buyer.released(), 0);
+    drop(buyer);
+    // The recorded nonce is now necessary even though no tick was issued.
+    assert!(reopen(None).is_err());
+    assert_eq!(reopen(Some(call.nonce())).unwrap().released(), 0);
+}
+
+#[test]
 fn interrupted_successor_requires_paid_prefix() {
     let dir = tempfile::tempdir().unwrap();
     let [a, b, aw, bw, record, older] =
@@ -133,6 +232,7 @@ fn interrupted_successor_requires_paid_prefix() {
         registry: &registry,
         membrane: 1,
         constraint_book: book,
+        publication: None,
     };
     let mut archive = Archive::default();
     let mut expectations = Vec::new();
@@ -145,6 +245,15 @@ fn interrupted_successor_requires_paid_prefix() {
         let offer = worker.offer(400).unwrap();
         let call = policy.request(&mut donor, offer).unwrap();
         let (_, response) = generation.respond(&mut worker, call.nonce(), 400).unwrap();
+        if tick == 1 {
+            let pending = fs::read(&a).unwrap();
+            policy.publication = Some(dir.path());
+            assert!(policy.fulfill(&mut donor, &call, response.clone()).is_err());
+            assert_eq!(donor.released(), 0);
+            assert_eq!(fs::read(&a).unwrap(), pending);
+            assert!(policy.checkpoint(&call).is_err());
+            policy.publication = None;
+        }
         let (_, frame) = policy.fulfill(&mut donor, &call, response.clone()).unwrap();
         assert_eq!(frame.tick, tick);
         assert!(worker.acknowledge(&frame.to_wire_bytes()).unwrap());
@@ -191,6 +300,8 @@ fn interrupted_successor_requires_paid_prefix() {
     let decision = dir.path().join("independent-decision");
     let reader = || Decision {
         file: &decision,
+        kernel: [61; 32],
+        pin,
         predecessor,
         writable: false,
     };
@@ -212,6 +323,24 @@ fn interrupted_successor_requires_paid_prefix() {
             &last, SCOPE, terms, copies, keys, plan, PROMPT, TEMP, &record, winner,
         )
     };
+    // Even a writable authority must not choose in a different order
+    // or for a different paid response on the same lease.
+    for mut wrong in [
+        Decision {
+            kernel: [62; 32],
+            writable: true,
+            ..reader()
+        },
+        Decision {
+            pin: (pin.0, [0; 32]),
+            writable: true,
+            ..reader()
+        },
+    ] {
+        assert!(retry(&policy, &mut wrong).is_err());
+        assert!(!decision.exists());
+        assert_eq!(before, copy_snapshot());
+    }
     assert!(retry(
         &policy,
         &mut Decision {
@@ -337,6 +466,7 @@ fn interrupted_successor_requires_paid_prefix() {
         registry: &registry,
         membrane: 1,
         constraint_book: book,
+        publication: None,
     };
     assert!(recover(&expired, &last, paths, keys, &record).is_err());
     assert_eq!(pristine, fs::read(&record).unwrap());
@@ -451,6 +581,19 @@ fn interrupted_successor_requires_paid_prefix() {
     worker.accept_handoff(&grant).unwrap();
     let mut generation = worker.generation(&model, &cfg, PROMPT, TEMP).unwrap();
     let (selected, response) = generation.respond(&mut worker, call.nonce(), 410).unwrap();
+    assert_eq!(
+        worker
+            .pending_for(
+                call.nonce(),
+                verifier.model_commitment(),
+                Some((PROMPT, TEMP))
+            )
+            .unwrap(),
+        response
+    );
+    assert!(worker
+        .pending_for([0; 32], verifier.model_commitment(), None)
+        .is_err());
     // The predecessor's first frame has the right tick number, but its
     // preimage cannot be reused even with the successor's channel label.
     let (tick, digest) = policy.checkpoint(&first).unwrap();
@@ -477,6 +620,13 @@ fn interrupted_successor_requires_paid_prefix() {
     assert!(resume(1, confirmed.1, None).is_err());
     let mut next = resume(0, [0; 32], Some(call.nonce())).unwrap();
     let mut worker = operator(terms[1], WorkerJournal::Resume(&bw));
+    assert_eq!(
+        worker
+            .pending_for(call.nonce(), verifier.model_commitment(), None)
+            .unwrap(),
+        response
+    );
+    assert!(worker.pending_for(call.nonce(), [0; 32], None).is_err());
     let (_, frame) = policy
         .fulfill(&mut next, &call, worker.pending_response().unwrap())
         .unwrap();

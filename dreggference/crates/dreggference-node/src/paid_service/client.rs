@@ -1,5 +1,7 @@
 //! Buyer-controlled approval and whole-pass replay. The trusted controller
 //! retains the frontier independently of the payer's local token journal.
+mod delivery;
+mod frontier;
 mod heartbeat;
 use super::{config, hex, LiveLease, ServiceStatus, REGISTERED};
 use crate::bonsai_engine::{
@@ -12,7 +14,14 @@ use panzk_zkvm::{
     anchor_powercall::PowercallStatus,
     bushel_host::{CallAuthenticator, FloorChecker},
 };
-use std::{fmt, path::Path, sync::Arc};
+use std::{
+    fmt,
+    path::Path,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+};
 
 type Word = [u8; 32];
 
@@ -41,7 +50,7 @@ enum Funding {
     Draft,
     Reviewing(FundingSummary),
     Approved(FundingSummary),
-    Bound(Word),
+    Bound(Word, u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,20 +75,36 @@ pub struct ClientFrontier {
     scope: Word,
     terms: Pool5PayWordChannelTerms,
     leaf: Word,
+    index: u64,
     policy: Option<PolicyPin>,
+    acknowledged: u32,
     last: Option<Arc<InferenceCall>>,
     pending: Option<Outstanding>,
 }
 
 pub struct PaidClient<'a> {
     heartbeat: Option<Heartbeat>,
+    publication_floor: AtomicU64,
     meter: InferenceMeter<'a>,
     scope: Word,
     funding: Funding,
     failed: bool,
     policy: Option<PolicyPin>,
+    acknowledged: u32,
     last: Option<Arc<InferenceCall>>,
     pending: Option<Outstanding>,
+}
+
+// Both in-process and serialized frontiers need the same clock window.
+// Reject before opening or replaying the buyer journal.
+fn check_resume_era(lease: &LiveLease, era: u64) -> Result<(), String> {
+    if era < lease.observed_slot {
+        return Err("controller predates the confirmed lease".into());
+    }
+    if era >= lease.terms.expiry_slot {
+        return Err("lease expired before resume".into());
+    }
+    Ok(())
 }
 
 fn check_model(model: &StapledReplayModel<'_>) -> Result<(), String> {
@@ -124,11 +149,13 @@ impl<'a> PaidClient<'a> {
         .map_err(|e| e.to_string())?;
         let mut client = Self {
             heartbeat: None,
+            publication_floor: AtomicU64::new(0),
             meter,
             scope,
             failed: false,
             funding: Funding::Draft,
             policy: None,
+            acknowledged: 0,
             last: None,
             pending: None,
         };
@@ -137,8 +164,9 @@ impl<'a> PaidClient<'a> {
     }
 
     fn publish(&self, observed_slot: Option<u64>) {
+        let status = self.status(observed_slot.unwrap_or(0));
         if let Some(beat) = &self.heartbeat {
-            beat.update(self.status(observed_slot.unwrap_or(0)), observed_slot);
+            beat.update(status, observed_slot);
         }
     }
 
@@ -230,7 +258,7 @@ impl<'a> PaidClient<'a> {
         {
             return Err("funded lease differs from approved reservation".into());
         }
-        self.funding = Funding::Bound(lease.leaf);
+        self.funding = Funding::Bound(lease.leaf, lease.index);
         self.publish(Some(lease.observed_slot));
         Ok(())
     }
@@ -242,7 +270,7 @@ impl<'a> PaidClient<'a> {
         if self.failed {
             return Err("reopen the failed inference client".into());
         }
-        if !matches!(self.funding, Funding::Bound(_))
+        if !matches!(self.funding, Funding::Bound(..))
             || policy.portal.current_era() >= self.terms().expiry_slot
         {
             return Err("lease not funded or expired".into());
@@ -291,6 +319,9 @@ impl<'a> PaidClient<'a> {
     ) -> Result<Word, String> {
         self.publish(Some(policy.portal.current_era()));
         let pin = self.check_policy(policy)?;
+        if self.awaiting_ack() {
+            return Err("reconcile the previous payment before requesting another token".into());
+        }
         if let Some(pending) = &self.pending {
             if pending.offer != offer {
                 return Err("different offer while awaiting response".into());
@@ -324,6 +355,7 @@ impl<'a> PaidClient<'a> {
         policy: &mut InferencePolicy<'_, A, F>,
         response: Vec<u8>,
     ) -> Result<(u32, TabTickFrame), String> {
+        self.publish(Some(policy.portal.current_era()));
         self.check_policy(policy)?;
         let pending = self
             .pending
@@ -347,13 +379,15 @@ impl<'a> PaidClient<'a> {
     }
 
     pub fn frontier(&self) -> Result<ClientFrontier, String> {
-        let Funding::Bound(leaf) = self.funding else {
+        let Funding::Bound(leaf, index) = self.funding else {
             return Err("lease not funded".into());
         };
         Ok(ClientFrontier {
             scope: self.scope,
             terms: *self.terms(),
             leaf,
+            index,
+            acknowledged: self.acknowledged,
             policy: self.policy,
             last: self.last.clone(),
             pending: self.pending.clone(),
@@ -377,10 +411,12 @@ impl<'a> PaidClient<'a> {
         policy: &InferencePolicy<'_, A, F>,
         mut frontier: ClientFrontier,
     ) -> Result<Self, String> {
+        check_resume_era(lease, policy.portal.current_era())?;
         let model = &model.0;
         check_model(model)?;
         if frontier.scope != lease.scope
             || frontier.terms != lease.terms
+            || frontier.index != lease.index
             || frontier.leaf != lease.leaf
         {
             return Err("different lease on resume".into());
@@ -423,15 +459,23 @@ impl<'a> PaidClient<'a> {
         };
         let mut client = Self {
             heartbeat: None,
+            publication_floor: AtomicU64::new(0),
             meter,
             scope: lease.scope,
             failed: false,
-            funding: Funding::Bound(lease.leaf),
+            funding: Funding::Bound(lease.leaf, lease.index),
             policy: frontier.policy,
+            acknowledged: frontier.acknowledged,
             last: frontier.last,
             pending: frontier.pending,
         };
         client.check_policy(policy)?;
+        // At most one unresolved delivery can exist. A controller that
+        // missed the return packet may still point to the prior payment.
+        let gap = client.meter.released().checked_sub(client.acknowledged);
+        if !matches!(gap, Some(0)) && !(gap == Some(1) && client.pending.is_none()) {
+            return Err("inconsistent payment and acknowledgement frontiers".into());
+        }
         let slot = lease.observed_slot.max(policy.portal.current_era());
         client.heartbeat =
             Heartbeat::configured(outbox, client.status(slot), lease.terms.expiry_slot);
@@ -441,10 +485,18 @@ impl<'a> PaidClient<'a> {
 
     pub fn status(&self, current_slot: u64) -> ServiceStatus {
         let ticks = self.meter.released();
-        let expired = current_slot >= self.terms().expiry_slot;
+        // A missing observation on redelivery must never roll status back.
+        // This display floor is not authority for a payment.
+        let expired = publication_expired(
+            &self.publication_floor,
+            current_slot,
+            self.terms().expiry_slot,
+        );
         let exhausted = u64::from(ticks) == self.terms().max_ticks;
         let phase = if expired {
             "expired"
+        } else if self.awaiting_ack() {
+            "awaiting_ack"
         } else if exhausted {
             "exhausted"
         } else if self.failed {
@@ -455,7 +507,7 @@ impl<'a> PaidClient<'a> {
             match self.funding {
                 Funding::Draft | Funding::Reviewing(_) => "approval",
                 Funding::Approved(_) => "funding",
-                Funding::Bound(_) => "ready",
+                Funding::Bound(..) => "ready",
             }
         };
         ServiceStatus {
@@ -465,4 +517,17 @@ impl<'a> PaidClient<'a> {
             max_ticks: self.terms().max_ticks,
         }
     }
+}
+
+fn publication_expired(floor: &AtomicU64, observed: u64, expiry: u64) -> bool {
+    floor.fetch_max(observed, Ordering::Relaxed).max(observed) >= expiry
+}
+
+#[test]
+fn late_ack_cannot_republish_ready() {
+    let floor = AtomicU64::new(0);
+    assert!(!publication_expired(&floor, 499, 500));
+    assert!(publication_expired(&floor, 500, 500));
+    assert!(publication_expired(&floor, 0, 500));
+    assert!(publication_expired(&floor, 499, 500));
 }

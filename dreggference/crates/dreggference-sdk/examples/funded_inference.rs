@@ -172,6 +172,7 @@ impl<'a> Lease<'a> {
 
     fn policy(&mut self) -> InferencePolicy<'_, MacKeyring, observer::Fixed> {
         InferencePolicy {
+            publication: None,
             portal: &mut self.portal,
             lair: &mut self.lair,
             registry: &self.registry,
@@ -203,6 +204,7 @@ impl<'a> Lease<'a> {
         let client = self.client.as_mut().ok_or("Client disconnected")?;
         let worker = self.worker.as_mut().ok_or("Worker disconnected")?;
         let mut policy = InferencePolicy {
+            publication: None,
             portal: &mut self.portal,
             lair: &mut self.lair,
             registry: &self.registry,

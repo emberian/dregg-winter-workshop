@@ -175,6 +175,39 @@ impl Job {
         Ok((a, a.to_public(self.scope, binding).statements_root()))
     }
 
+    /// A retry can use a refreshed inclusion path. The existing proof keeps
+    /// its original root and must still spend exactly the same channel into
+    /// the independently reconstructed output commitments.
+    pub(crate) fn verify_claim(
+        &self,
+        claim: &Pool5PayWordSettleWitness,
+        route: Route,
+        tier: SolanaSecurityTier,
+    ) -> Result<(), ChainError> {
+        let (args, _) = self.statement()?;
+        let (expected, _) = claim
+            .build_statement_and_trace()
+            .map_err(|_| bad("invalid claim"))?;
+        let saved = self.route;
+        if self.tier != tier.tag()
+            || self.scope != claim.pool_scope
+            || saved.program != route.program
+            || saved.pool_id != route.pool_id
+            || saved.verifier != route.verifier
+            || saved.vk != route.vk
+            || saved.recipient != route.recipient
+            || saved.recipient_token != route.recipient_token
+            || args.nullifier != expected.nf
+            || args.expiry_slot != expected.expiry_slot
+            || args.settle_mode != expected.settle_mode
+            || args.payee_proceeds_cm != expected.payee_proceeds_cm
+            || args.payer_refund_cm != expected.payer_refund_cm
+        {
+            return Err(bad("saved job differs from expected claim"));
+        }
+        self.verify()
+    }
+
     /// Drive the same journal until terminal, waiting for expiry, or out
     /// of polls. Each poll starts at most one new packet. Transport errors
     /// return to the caller with the pending packet already persisted.

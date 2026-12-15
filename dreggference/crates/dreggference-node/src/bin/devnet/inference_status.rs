@@ -39,6 +39,7 @@ fn project(bytes: &[u8], now: u64) -> Option<Value> {
                 | "funding"
                 | "ready"
                 | "proving"
+                | "awaiting_ack"
                 | "exhausted"
                 | "expired"
                 | "error"
@@ -88,6 +89,12 @@ mod tests {
         assert_eq!(safe["verified_ticks"], 2);
         assert!(safe.get("prompt").is_none());
         assert!(read(&s, 161).is_none() && read(&s, 99).is_none());
+        let mut delivering = s.clone();
+        delivering["phase"] = json!("awaiting_ack");
+        delivering["verified_ticks"] = json!(4);
+        assert_eq!(read(&delivering, 100).unwrap()["ready"], false);
+        delivering["ready"] = json!(true);
+        assert!(read(&delivering, 100).is_none());
         let mut ready = s.clone();
         ready["phase"] = json!("ready");
         ready["ready"] = json!(true);

@@ -62,6 +62,7 @@ pub fn serve<'a>(
     revoked.revoke_membrane(1).unwrap();
     let mut portal = AnchorPortalHost::new([0x61; 32], now, 6, false).unwrap();
     let mut policy = InferencePolicy {
+        publication: None,
         portal: &mut portal,
         lair: &mut lair,
         registry: &registry,
@@ -128,6 +129,7 @@ pub fn serve<'a>(
             let mut expired = policy.portal.clone();
             expired.advance_era(500).unwrap();
             let mut late = InferencePolicy {
+                publication: None,
                 portal: &mut expired,
                 lair: &mut *policy.lair,
                 registry: &registry,
