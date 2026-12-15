@@ -4,7 +4,7 @@ Price a complete useful operation. For Dreggnet count client, prover, validator 
 
 ## Existing testnet wallets
 
-Run `scripts/dregg-wallets eth` for the original Sepolia deployer or `scripts/dregg-wallets sol` for the Solana Devnet deployer. These are the faucet destinations. The hbox operating wallet is separate (`relay`). Use `scripts/dregg-wallets --balances` for current balances. Ember’s local public address book lives at `~/.config/dreggfi/wallets.json`. If the book is absent, consult the original deployment records before creating any new account.
+Run `scripts/dregg-wallets eth` for the original Sepolia deployer or `scripts/dregg-wallets sol` for the Solana Devnet deployer. These are the primary faucet destinations. The funded secondary Sepolia wallet is `eth2`. The hbox operating wallet is separate (`relay`). Use `scripts/dregg-wallets --balances` for current balances. Ember’s local public address book lives at `~/.config/dreggfi/wallets.json`. If the book is absent, consult the original deployment records before creating any new account.
 
 ## December 15 update
 
