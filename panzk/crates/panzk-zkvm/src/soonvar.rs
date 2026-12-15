@@ -354,6 +354,23 @@ impl<T> Soonvar<T> {
         matches!(self.state, SoonState::Resolved(_))
     }
 
+    pub(crate) fn pending_bounds(&self) -> Result<IntervalBound, SoonError> {
+        match &self.state {
+            SoonState::Narrowing { bounds, .. } => Ok(*bounds),
+            SoonState::Resolved(_) => Err(SoonError::AlreadySettled(self.soon_id)),
+            SoonState::Broken(r) => Err(SoonError::AlreadyBroken(r.clone())),
+        }
+    }
+
+    pub(crate) fn check_live(&self, registry: &MembraneRegistry, now_era: u64) -> Result<(), SoonError> {
+        check_membranes_live(registry, &self.membrane_stack)?;
+        let (open_era, expiry_era) = (self.header.open_era, self.header.expiry_era);
+        if !(open_era..=expiry_era).contains(&now_era) {
+            return Err(SoonError::OutsideEraWindow { open_era, expiry_era, now_era });
+        }
+        Ok(())
+    }
+
     pub fn early_guard_fired(&self) -> bool {
         matches!(self.state, SoonState::Narrowing { early_guard_fired: true, .. })
     }
@@ -527,7 +544,12 @@ impl SoonTable {
         constraints: Vec<SoonConstraint>,
         salt: [u64; 4],
     ) -> Result<SoonRecord, SoonError> {
-        let soon_id = self.next_soon_id;
+        // Imported Powercall IDs share this table. Skip the occupied run
+        // without jumping to the largest (possibly sparse) external ID.
+        let mut soon_id = self.next_soon_id;
+        while self.entries.contains_key(&soon_id) || self.settled_ids.contains(&soon_id) {
+            soon_id = soon_id.checked_add(1).ok_or(SoonError::IdExhausted)?;
+        }
         let next_id = soon_id.checked_add(1).ok_or(SoonError::IdExhausted)?;
         let rec = self.allocate_with_id(
             soon_id,
@@ -696,11 +718,8 @@ impl SoonTable {
             .entries
             .get_mut(&soon_id)
             .ok_or(SoonError::UnknownSoonId(soon_id))?;
-        let (cur_bounds, prev_fired) = match rec.state {
-            SoonState::Narrowing { bounds, early_guard_fired } => (bounds, early_guard_fired),
-            SoonState::Resolved(_) => return Err(SoonError::AlreadySettled(soon_id)),
-            SoonState::Broken(ref r) => return Err(SoonError::AlreadyBroken(r.clone())),
-        };
+        let cur_bounds = rec.pending_bounds()?;
+        let prev_fired = rec.early_guard_fired();
         let joined = cur_bounds.join(delta);
         if joined == IntervalBound::Empty {
             rec.state = SoonState::Broken(BrokenReason::Unsatisfiable);
@@ -746,11 +765,7 @@ impl SoonTable {
             .entries
             .get(&soon_id)
             .ok_or(SoonError::UnknownSoonId(soon_id))?;
-        let bounds = match &rec.state {
-            SoonState::Narrowing { bounds, .. } => *bounds,
-            SoonState::Resolved(_) => return Err(SoonError::AlreadySettled(soon_id)),
-            SoonState::Broken(r) => return Err(SoonError::AlreadyBroken(r.clone())),
-        };
+        let bounds = rec.pending_bounds()?;
         if &rec.header != presented_header {
             return Err(SoonError::HeaderMismatch("presented SoonPortHeader does not match allocated Soonvar"));
         }
@@ -763,14 +778,7 @@ impl SoonTable {
         if full_membrane_stack_root(presented_membranes) != rec.header.full_membrane_root {
             return Err(SoonError::HeaderMismatch("full 256-bit membrane stack root mismatch"));
         }
-        check_membranes_live(registry, &rec.membrane_stack)?;
-        if now_era < rec.header.open_era || now_era > rec.header.expiry_era {
-            return Err(SoonError::OutsideEraWindow {
-                open_era: rec.header.open_era,
-                expiry_era: rec.header.expiry_era,
-                now_era,
-            });
-        }
+        rec.check_live(registry, now_era)?;
         if !bounds.contains(scalar_value) {
             return Err(SoonError::IntervalViolation {
                 value: scalar_value,
