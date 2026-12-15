@@ -1,0 +1,232 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.P3Wide
+
+/-!
+Fold each of the three WHIR suffix trees and materialize the selector
+coordinates in query order. Input is 32 little-endian Poly192 draws,
+the big-endian 32-bit indices and the three sets of 16-symbol rows.
+Return all packed folds in tree order, then all packed Cantor coordinates
+in the same order (high variable first within each query). Authentication
+and transcript replay belong to the enclosing decision.
+-/
+namespace Dreggference.Evm.P3NativeFold
+set_option autoImplicit false
+open Dreggference.Evm EvmDsl
+
+private def c := pushNat
+private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
+private def dup (n : Nat) := op (0x7f+n)
+private def swap (n : Nat) := op (0x8f+n)
+private def pop := op 0x50
+private def g (i : Nat) := eMload (c i)
+private def put (i : Nat) := mstore (c i)
+private def add (a : EvmStmt) (i : Nat) := eAdd a (c i)
+private def inc (a n : Nat) := put a (add (g a) n)
+private def check (a : EvmStmt) := unlessDo a (seqList [c 0,c 0,.halt .revertOp])
+
+-- P3Wide owns 0..0x3ff and a 64 KiB conversion table. Temp arrays
+-- hold three cubic accumulators per query, up to 43 queries.
+private def src := 0x400
+private def dst := 0x420
+private def idx := 0x440
+private def tmp := 0x460
+private def coin := 0x480
+private def base := 0x4a0
+private def step := 0x4c0
+private def stop := 0x4e0
+private def wt := 0x500
+private def prep := 0x700
+private def accum := 0xa00
+private def out := 0x1c00
+private def table := 0xa000
+
+#guard accum + 96*43 ≤ out
+#guard out + 32*(14*43 + 10*31 + 6*22) ≤ table
+
+-- The first weight variable controls adjacent symbols. The next three
+-- double the tensor in place, matching adjacent-pair interpolation.
+private def weights : EvmFn :=
+  { name := "_weights"
+    body := seqList [
+      put wt (c 1), put step (c 32),
+      whileDo (eLt (g step) (c 512)) (seqList [
+        put coin (P3Wide.readF table (g src)), inc src 24,
+        put dst (c wt),
+        whileDo (eLt (g dst) (add (g step) wt)) (seqList [
+          put tmp (P3Wide.times (eMload (g dst)) (g coin)),
+          mstore (eAdd (g dst) (g step)) (g tmp),
+          mstore (g dst) (eXor (eMload (g dst)) (g tmp)), inc dst 32]),
+        put step (eAdd (g step) (g step))])] }
+
+-- For each column, cache all scalar multipliers of the three cubic
+-- planes of its weight. The row set shares 9 words for base-field
+-- symbols or 18 when the symbols also have three cubic coefficients.
+private def prepare (small : Bool) : EvmStmt :=
+  seqList ((List.range 3).flatMap fun side =>
+    let p := prep+192*side
+    let x := eMload (g base)
+    let y := eShr x (c 1)
+    let z := if side == 0 then x else if side == 1 then y else eXor x y
+    ((List.range 3).map fun i => put (p+32*i) (P3Wide.limb z (2*i))) ++
+      (if small then [] else
+       [put (p+96) (eXor (g p) (g (p+32))), put (p+128) (eXor (g p) (g (p+64))),
+        put (p+160) (eXor (g (p+32)) (g (p+64)))]))
+
+-- The top word is the current plane, in positions 0, 2 and 4 of
+-- each byte. Work over GF32[X]/(X^3+X+1) with six MULMODs using
+-- diagonals d_i and pair products q_ij. Output coefficients are
+-- d0+d1+d2+q12, d0+q12+q01, d0+d1+q02. Mask only at the end.
+private abbrev Expr := Nat → EvmStmt
+private def reg (i : Nat) : Expr := fun h => dup (h-i)
+private def plus (a b : Expr) : Expr := fun h => eXor (a (h+1)) (b h)
+private def term (p i : Nat) (a : Expr) : Expr := fun h =>
+  eMulMod (a (h+2)) (g (p+32*i)) (reg 2 h)
+private def parity (i : Nat) (a : Expr) : Expr := fun h =>
+  let v := eAnd (a (h+1)) (reg 1 h)
+  if i == 0 then v else eShl v (c i)
+private def cubic (p : Nat) : EvmStmt :=
+  let cross := fun (i j k : Nat) => term p k (plus (reg (3+i)) (reg (3+j)))
+  seqList ([c P3Wide.mask,c P3Wide.modulus,
+    dup 3,dup 3,op 0x16,
+    dup 4,c 2,op 0x1c,dup 4,op 0x16,
+    dup 5,c 4,op 0x1c,dup 5,op 0x16,
+    term p 0 (reg 3) 6,term p 1 (reg 4) 7,term p 2 (reg 5) 8,
+    cross 0 1 3 9,cross 0 2 4 10,cross 1 2 5 11,
+    -- Stack suffix [d0,d1,d2,q01,q02,q12]. Consume products at their
+    -- last use. r = d0 + q12 is shared by the low and middle limbs.
+    dup 6,op 0x18,swap 2,dup 3,op 0x18,dup 11,op 0x16,c 2,op 0x1b,
+    -- [d0,d1,d2,r,q02,mid]
+    swap 1,dup 6,op 0x18,dup 5,op 0x18,dup 11,op 0x16,c 4,op 0x1b,op 0x18,
+    -- [d0,d1,d2,r,mid+hi]
+    swap 3,op 0x18,op 0x18,dup 8,op 0x16,op 0x18,swap 7] ++ List.replicate 7 pop)
+
+private def scalar (p : Nat) : EvmStmt :=
+  let a := reg 3
+  let result := plus (parity 0 (term p 0 a))
+    (plus (parity 2 (term p 1 a)) (parity 4 (term p 2 a)))
+  seqList ([c P3Wide.mask,c P3Wide.modulus,dup 3,dup 3,op 0x16,
+    result 4,swap 4] ++ List.replicate 4 pop)
+
+-- Read one symbol and accumulate products on the low, high and mixed
+-- planes. The quadratic reduction below is linear in the products,
+-- so it can be performed just once per row.
+private def product (small : Bool) : EvmStmt :=
+  let part := fun i =>
+    let a := if i == 0 then dup 2 else add (dup (i+3)) (32*i)
+    seqList [if small then scalar (prep+192*i) else cubic (prep+192*i),
+      a,swap 1,dup 2,op 0x51,op 0x18,swap 1,op 0x52]
+  seqList [if small then P3Wide.readK table (dup 2) else P3Wide.readF table (dup 2),
+    dup 1,c 1,op 0x1c,dup 1,dup 3,op 0x18,part 2,part 1,part 0]
+
+-- For T² = T + coeff, low = ac, high = bd, mix = (a+b)(c+d).
+-- The product (a+bT)(c+dT) is low + coeff*high + (low+mix)T.
+private def combine : EvmStmt :=
+  let low := eMload (g dst)
+  let high := eMload (add (g dst) 32)
+  let mix := eMload (add (g dst) 64)
+  let t := fun j => eShl (P3Wide.f (P3Wide.limb high j) (c P3Wide.coeff)) (c j)
+  eXor (eXor low (eXor (t 0) (eXor (t 2) (t 4)))) (eShl (eXor low mix) (c 1))
+
+private def group (small : Bool) : EvmFn :=
+  let stride := if small then 8 else 24
+  { name := if small then "_baseRows" else "_extensionRows"
+    body := seqList [
+      -- Reading past the frame clears the accumulators for this tree.
+      calldataCopy (c accum) eCalldataSize (eSub (g stop) (c accum)),
+      put base (c wt),
+      whileDo (eLt (g base) (c (wt+512))) (seqList [
+        -- Carry [stop, source, destination] through the hot inner loop.
+        prepare small, g stop, g idx, c accum,
+        whileDo (eLt (dup 2) (dup 3)) (seqList [
+          product small, c 96, op 1, swap 1, c (16*stride), op 1, swap 1]),
+        pop, pop, pop,
+        inc base 32, inc idx stride]),
+      put dst (c accum),
+      whileDo (eLt (g dst) (g stop)) (seqList [
+        mstore (g tmp) combine, inc tmp 32, inc dst 96])] }
+
+private def process (count offset start output : Nat) (small : Bool) : EvmStmt := seqList [
+  put src (c (offset*24)), .callFn P3Wide.fns.size,
+  put idx (c start), put tmp (c output), put stop (c (accum+96*count)),
+  .callFn (P3Wide.fns.size + if small then 1 else 2)]
+
+-- Plonky3 Cantor vectors in the wire polynomial basis, as derived by
+-- p3_fold.cantor_basis from the six tower generators. Only the first
+-- 13 + rate vectors occur. W_j(domain(i)) = domain(i >> j), since
+-- x²+x sends each vector to its predecessor (and sends 1 to zero).
+private def cantor : Array Nat := #[
+  1,0x19c9369f278adc03,0xb848d14948d52b97,0xe5f0921e86ad769e,
+  0x454a70e754ee7a57,0xaf1869279f21569f,0x501d2518e3ce5a54,
+  0x189be8f8f84c1b84,0x12f4ab0a52ba0969,0x07732d7d6990c817,
+  0x06ec364d0a087b2c,0x0671f0101819757d,0x1e3cc5732db6a35f,
+  0xa30ac69959393f9a,0x5f1d9ba5c49d877f,0xa221e6bddc52370b,
+  0x5a8a2150f1199d10,0xa646c4ced5ebfb52,0xed78145bce5f13b5,
+  0x535abdf47e23045b,0x1f495b2fc7c16f0c]
+
+-- Each vector lies in the packed GF32 subfield, using only one bit of
+-- each byte. A six-bit table index selects eight coordinates at once.
+-- Reuse the conversion table after the last column has been folded.
+private def generators (depth : Nat) : EvmStmt :=
+  let basis := cantor.map P3Wide.pack64
+  seqList ((List.range depth).map fun j =>
+    let v := (List.range (min (j+1) 8)).foldl
+      (fun x b => x ||| (basis[j-b]! <<< b)) 0
+    let start := table + 2048*(j/6)
+    let n := 2^(j%6)
+    seqList ([if n == 1 then put start (c 0) else .skip, c v] ++
+      ((List.range n).map fun i =>
+        put (start + 32*(n+i)) (eXor (g (start + 32*i)) (dup 1))) ++ [pop]))
+
+private def selectors (start output count bits depth : Nat) : EvmStmt :=
+  let chunk (shift : Nat) :=
+    let lookup (i : Nat) :=
+      let j := 6*i + shift
+      let x := if j < 5 then eShl (g idx) (c (5-j)) else eShr (g idx) (c (j-5))
+      eMload (add (eAnd x (c 2016)) (table+2048*i))
+    let packed := (List.range ((depth-shift-1)/6)).foldl
+      (fun x i => eXor x (lookup (i+1))) (lookup 0)
+    -- Stack suffix [mask, packed]. Extract consecutive selector planes.
+    seqList ([packed] ++
+      ((List.range (min 8 (bits-shift))).map fun i =>
+        let plane := if i == 0 then dup 2 else eShr (dup 2) (c i)
+        mstore (add (g dst) (32*(bits-shift-i-1))) (eAnd plane (dup 2))) ++ [pop])
+  seqList [
+    put src (c start), put dst (c output), c P3Wide.mask,
+    whileDo (eLt (g src) (c (start + 4*count))) (seqList [
+      put idx (eShr (eCalldataLoad (g src)) (c 224)),
+      check (eLt (g idx) (c (2^depth))),
+      chunk 0, if bits > 8 then chunk 8 else .skip,
+      inc src 4, inc dst (32*bits)]),pop]
+
+def prog (rate : Nat) : EvmProg :=
+  let (n0,n1,n2) := if rate == 5 then (43,31,22) else (27,22,17)
+  let d := if rate == 5 then 18 else 21
+  let total := n0+n1+n2
+  let draws := 768 + 4*total
+  let points := out + 32*total
+  let second := points + 32*13*n0
+  let third := second + 32*9*n1
+  { fns := P3Wide.fns ++ #[weights, group true, group false]
+    main := seqList [
+      check (c (if rate == 5 || rate == 8 then 1 else 0)),
+      check (eIsZero eCallvalue),
+      check (eEq eCalldataSize (c (draws + 128*n0 + 384*(n1+n2)))),
+      P3Wide.init table,
+      process n0 11 draws out true,
+      process n1 17 (draws+128*n0) (out+32*n0) false,
+      process n2 23 (draws+128*n0+384*n1) (out+32*(n0+n1)) false,
+      generators d,
+      selectors 768 points n0 13 d,
+      selectors (768+4*n0) second n1 9 (d-2),
+      selectors (768+4*(n0+n1)) third n2 5 (d-3),
+      c (third+32*5*n2-out),c out,.halt .returnOp] }
+
+theorem prog_refines (rate : Nat) (code : ByteArray)
+    (hc : (prog rate).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((prog rate).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms prog_refines
+end Dreggference.Evm.P3NativeFold
