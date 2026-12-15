@@ -1665,6 +1665,71 @@ mod tests {
         BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64())))
     }
 
+    /// The terminal functional has rank at most two on the coefficient matrix.
+    /// This identity alone doesn't authenticate the two contractions.
+    #[test]
+    fn quarter_terminal_as_two_bilinear_forms() {
+        let p = BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
+        let plan = UniformPlan::from_params(p, MIN_UNIFORM_ROWS_128).unwrap();
+        let mut rng = SplitMix64::new(0xB111_EA2);
+        let full: Vec<u64> = (0..1 << 14).map(|_| rng.next_u64()).collect();
+        let code: Vec<_> = (0..full.len()).map(|i| full[plan.table_index(i)]).collect();
+        let (comm, state) = commit(&plan.params, &code);
+        let z: Vec<_> = (0..20).map(|_| rand_ext(&mut rng)).collect();
+        let claims = [(z.clone(), crate::poly::mle_eval_bits(&full, &z))];
+        let bound = BoundStatement::new(&plan.params, &comm);
+        let transcript = || {
+            let mut t = BinTranscript::new(b"quarter-contraction");
+            t.absorb_words(b"params", &plan.params.descriptor_words());
+            t.absorb_digest(b"root", &comm.root);
+            t
+        };
+        let (proof, coins) = plan.open_bound_with_coins(&bound, &state, &claims, None, &mut transcript()).unwrap();
+        plan.verify_bound(&bound, &comm, &claims, None, &proof, &mut transcript()).unwrap();
+        let subs = plan.params.subspaces(15);
+        let phi = PhiLut::new(&powers_alpha(coins.ring_alpha));
+        let monos = [(StreamingEq::new_monomial(&plan.code_claims(&claims)[0].0[6..13]), BinExt::ONE)];
+        // The fold of a constant unit row is the affine polynomial a + w b.
+        let pencil: Vec<_> = (0..64).map(|u| {
+            let mut unit = [GF2_64::ZERO; 128];
+            unit[u] = GF2_64::ONE;
+            let (_, p) = first_stage(&unit, &monos, &phi, None, &coins.folds, &subs);
+            assert_eq!(p[2], BinExt::ZERO);
+            (p[0], p[1])
+        }).collect();
+        let scales = subs.times_y_scales(6, 8);
+        for _ in 0..4 {
+            let point: Vec<_> = (0..8).map(|_| rand_ext(&mut rng)).collect();
+            let mut t = vec![BinExt::ONE];
+            for &r in &point {
+                for i in 0..t.len() {
+                    t.push(t[i] * r);
+                }
+            }
+            // Transpose low(w * f) onto the monomial evaluation weights.
+            let mut adj = [BinExt::ZERO; 256];
+            for (x, &weight) in t.iter().enumerate().skip(1) {
+                let j = x.trailing_zeros() as usize;
+                let v = weight.mul_gf64(scales[j]);
+                adj[x - 1] ^= v;
+                adj[x + (1 << j) - 1] ^= v;
+            }
+            let mut got = BinExt::ZERO;
+            for (u, &(a, b)) in pencil.iter().enumerate() {
+                let mut left = BinExt::ZERO;
+                let mut right = BinExt::ZERO;
+                for (i, row) in state.coeffs.chunks_exact(64).enumerate() {
+                    left ^= t[i].mul_gf64(row[u]);
+                    right ^= adj[i].mul_gf64(row[u]);
+                }
+                got ^= a * left ^ b * right;
+            }
+            let mut low = proof.final_coeffs[..256].to_vec();
+            hypercube_monomial_transform(&mut low);
+            assert_eq!(got, crate::poly::mle_eval(&low, &point));
+        }
+    }
+
     /// Regression for `UniformPlan::verify` and `UniformPlan::open` input validation:
     /// 1. Out-of-range `WordClaim` indices (`1 << word_vars`, which unmasked bitwise-OR maps to
     ///    `1 << f0 = code_index(1) < 1 << word_vars`, and `(1 << word_vars) | data_idx`, which
