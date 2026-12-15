@@ -721,5 +721,54 @@ theorem paced_prepayment_exposure (released completed tick : Nat)
     (released - completed) * tick ≤ tick := by
   simpa using Nat.mul_le_mul_right tick (show released - completed ≤ 1 by omega)
 
+/-! ### Sibling reservations within a single paid tab
+
+    Admission policy for the proposed Lair integration. All amounts are in the same
+    tab's fee units. One allocator serializes updates. An accepted fee replaces its
+    entire reservation. Cancellation here means no outstanding worker obligation.
+    The payer still owns any rounding credit on this tab. -/
+
+def fitsTab (deposit accepted held : Nat) : Prop := accepted + held ≤ deposit
+
+/-- A can complete and B can cancel in either order. Every intermediate state fits,
+    even with other siblings still holding reservations. -/
+theorem sibling_completion_and_cancel (deposit accepted other a b fee : Nat)
+    (admitted : fitsTab deposit accepted (other + a + b)) (quoted : fee ≤ a) :
+    fitsTab deposit accepted (other + a) ∧
+    fitsTab deposit (accepted + fee) (other + b) ∧
+    fitsTab deposit (accepted + fee) other ∧
+    (deposit - (accepted + fee + other)) =
+      (deposit - (accepted + (other + a + b))) + b + (a - fee) := by
+  unfold fitsTab at *
+  omega
+
+/-- Projection of the sequence guard in PqTabPayer.verify_stream and the ceiling
+    in release_target. Assume all other checks passed, a positive price, no overflow,
+    and an exact restored checkpoint (next sequence, accepted fee, highest tick).
+    Calling pay(fee) directly lacks the sequence check. -/
+private def chargeAtSeq (price seq fee : Nat) (checkpoint : Nat × Nat × Nat) :
+    Nat × Nat × Nat :=
+  let (next, accepted, released) := checkpoint
+  if seq = next then
+    (next + 1, accepted + fee, max released ((accepted + fee + price - 1) / price))
+  else checkpoint
+
+theorem late_repeat_at_checkpoint (price seq fee accepted released : Nat) :
+    let saved := chargeAtSeq price seq fee (seq, accepted, released)
+    chargeAtSeq price seq fee saved = saved := by
+  simp [chargeAtSeq]
+
+/-- Both requests fit alone. Reserve 60 for A, refuse 50 but admit 40 for B.
+    Cancel B. A's accepted 51 costs six ticks and leaves 49 fee units, including
+    nine units of rounding credit. Re-presenting the old sequence has no effect. -/
+theorem sibling_paid_call_example :
+    fitsTab 100 0 50 ∧ ¬ fitsTab 100 0 (60 + 50) ∧ fitsTab 100 0 (60 + 40) ∧
+    fitsTab 100 0 60 ∧
+    let saved := chargeAtSeq 10 1 51 (1, 0, 0)
+    saved = (2, 51, 6) ∧ fitsTab 100 saved.2.1 49 ∧
+      chargeAtSeq 10 1 51 saved = saved := by
+  unfold fitsTab
+  decide
+
 end Dreggference.AvailabilityAndIcGames
 
