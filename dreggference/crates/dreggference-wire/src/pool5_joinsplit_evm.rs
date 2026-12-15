@@ -335,25 +335,44 @@ const T_START: usize = K_START + FULL * 67;
 /// Actual depth-16 table length, before padding to 4096 words.
 pub const POOL5_JS_EVM_PORT_WORDS: usize = T_START + SHORT * 42;
 
+/// JSP2 appends the odd six-round checkpoints without relocating any JSP1 words.
+pub const POOL5_JS_EVM_QUARTER_WORDS: usize = POOL5_JS_EVM_PORT_WORDS + (2 * FULL + SHORT) * 25;
+
 /// Ordered permutation ports and ordinary constraints emitted together by Lean.
 #[cfg(feature = "std")]
 pub fn pool5_js_evm_ports() -> &'static [u8] {
-    use std::io::Read;
     static RAW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    RAW.get_or_init(|| {
-        let gz = include_bytes!("../artifacts/pool5_joinsplit_evm_d16.jsp.gz");
-        let mut raw = Vec::new();
-        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut raw)
-            .expect("embedded Lean JoinSplit ports");
-        raw
-    })
+    RAW.get_or_init(|| decode_ports(include_bytes!("../artifacts/pool5_joinsplit_evm_d16.jsp.gz")))
+}
+
+#[cfg(feature = "std")]
+pub fn pool5_js_evm_quarter_ports() -> &'static [u8] {
+    static RAW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    RAW.get_or_init(|| decode_ports(include_bytes!("../artifacts/pool5_joinsplit_evm_d16_q.jsp.gz")))
+}
+
+#[cfg(feature = "std")]
+fn decode_ports(gz: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    flate2::read::GzDecoder::new(gz).read_to_end(&mut raw).expect("embedded Lean JoinSplit ports");
+    raw
+}
+
+#[cfg(feature = "alloc")]
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum TraceLayout {
+    #[default]
+    Flat,
+    Halves,
+    Quarters,
 }
 
 #[derive(Default)]
 #[cfg(feature = "alloc")]
 struct EvmTrace {
     w: zeroize::Zeroizing<Vec<u64>>,
-    compact: bool,
+    layout: TraceLayout,
     cursor: usize,
     full: usize,
     short: usize,
@@ -379,7 +398,7 @@ impl EvmTrace {
         self.extend(&[x]);
     }
     fn extend(&mut self, words: &[u64]) {
-        if self.compact {
+        if self.layout != TraceLayout::Flat {
             let end = self.cursor + words.len();
             self.w[self.cursor..end].copy_from_slice(words);
             self.cursor = end;
@@ -396,11 +415,10 @@ impl EvmTrace {
         }
     }
 
-    /// Stream intermediate states. In the port layout only the rate,
-    /// full permutation midpoint and final state need fresh words.
+    /// Stream states directly into the flat, JSP1 or JSP2 witness.
     fn permute(&mut self, st: &mut [u64; 25], full: bool) {
         let rounds = if full { &RC[..] } else { &RC12[..] };
-        if !self.compact {
+        if self.layout == TraceLayout::Flat {
             self.extend(st);
             for &rc in rounds {
                 round(st, rc);
@@ -417,12 +435,18 @@ impl EvmTrace {
         };
         self.w[offset..offset + 17].copy_from_slice(&st[..17]);
         offset += 17;
-        for half in rounds.chunks_exact(12) {
-            for &rc in half {
+        for (i, quarter) in rounds.chunks_exact(6).enumerate() {
+            for &rc in quarter {
                 round(st, rc);
             }
-            self.w[offset..offset + 25].copy_from_slice(st);
-            offset += 25;
+            if i % 2 == 1 {
+                self.w[offset..offset + 25].copy_from_slice(st);
+                offset += 25;
+            } else if self.layout == TraceLayout::Quarters {
+                let slot = if full { 2 * (self.full - 1) + i / 2 } else { 2 * FULL + self.short - 1 };
+                let start = POOL5_JS_EVM_PORT_WORDS + 25 * slot;
+                self.w[start..start + 25].copy_from_slice(st);
+            }
         }
     }
 
@@ -501,19 +525,21 @@ impl Pool5JoinSplitEvmWitness {
     /// Check every statement invariant the circuit enforces, then build the statement, the output
     /// notes and the witness trace.
     pub fn build_statement_and_trace(&self) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
-        self.build_with_layout(false)
+        self.build_with_layout(TraceLayout::Flat)
     }
 
     /// Depth-16 checkpointed witness for the mixed Keccak coprocessor.
     pub fn build_port_trace(&self) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
-        if self.depth != 16 {
-            return Err(Pool5Error::InvalidDepth);
-        }
-        self.build_with_layout(true)
+        self.build_with_layout(TraceLayout::Halves)
     }
 
-    fn build_with_layout(&self, compact: bool) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
-        if self.depth == 0 || self.depth > 31 {
+    /// Depth-16 JSP2 witness with checkpoints every six rounds.
+    pub fn build_quarter_trace(&self) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
+        self.build_with_layout(TraceLayout::Quarters)
+    }
+
+    fn build_with_layout(&self, layout: TraceLayout) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
+        if self.depth == 0 || self.depth > 31 || (layout != TraceLayout::Flat && self.depth != 16) {
             return Err(Pool5Error::InvalidDepth);
         }
         let max_idx = 1u64 << (2 * self.depth);
@@ -572,7 +598,7 @@ impl Pool5JoinSplitEvmWitness {
         if in_sum != out_sum {
             return Err(Pool5Error::ConservationViolation);
         }
-        let (stmt, trace) = self.trace_with_layout(compact);
+        let (stmt, trace) = self.trace_with_layout(layout);
         if stmt.nf0 == stmt.nf1 {
             return Err(Pool5Error::DuplicateNullifier);
         }
@@ -582,10 +608,10 @@ impl Pool5JoinSplitEvmWitness {
     /// The statement and trace computed from this witness as given, with no validity check: a
     /// witness that breaks an invariant yields a trace that violates the circuit's rows.
     pub fn trace_unchecked(&self) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
-        self.trace_with_layout(false)
+        self.trace_with_layout(TraceLayout::Flat)
     }
 
-    fn trace_with_layout(&self, compact: bool) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
+    fn trace_with_layout(&self, layout: TraceLayout) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
         let mut nfs = [[0u8; 32]; 2];
         for (i, inp) in self.inputs.iter().enumerate() {
             let owner = pool5_owner_root(&pool5_pk_prf(&inp.sk_spend), &inp.guardian_policy_root);
@@ -610,12 +636,12 @@ impl Pool5JoinSplitEvmWitness {
         };
 
         let mut tr = EvmTrace {
-            w: zeroize::Zeroizing::new(if compact {
-                alloc::vec![0; POOL5_JS_EVM_PORT_WORDS]
-            } else {
-                Vec::with_capacity(pool5_js_evm_words(self.depth))
+            w: zeroize::Zeroizing::new(match layout {
+                TraceLayout::Flat => Vec::with_capacity(pool5_js_evm_words(self.depth)),
+                TraceLayout::Halves => alloc::vec![0; POOL5_JS_EVM_PORT_WORDS],
+                TraceLayout::Quarters => alloc::vec![0; POOL5_JS_EVM_QUARTER_WORDS],
             }),
-            compact,
+            layout,
             ..Default::default()
         };
         // `allocEvmJsPub`, then `txAsset`:
@@ -714,7 +740,7 @@ impl Pool5JoinSplitEvmWitness {
         tr.add128(o012, self.pub_out);
         tr.nonzero128_mask(self.pub_out);
 
-        if compact {
+        if layout != TraceLayout::Flat {
             assert_eq!((tr.cursor, tr.full, tr.short), (ZERO, FULL, SHORT));
         } else {
             debug_assert_eq!(tr.w.len(), pool5_js_evm_words(self.depth));
@@ -957,6 +983,7 @@ mod tests {
     #[test]
     fn port_trace_matches_flat_statement() {
         assert!(witness(6, 0).build_port_trace().is_err());
+        assert!(witness(6, 0).build_quarter_trace().is_err());
         for amount in [0, 1u128 << 65] {
             let w = witness(16, amount);
             let (flat, _, dense) = w.build_statement_and_trace().unwrap();
@@ -964,6 +991,10 @@ mod tests {
             assert_eq!(flat, stmt);
             assert_eq!(dense.len(), 29059);
             assert_eq!(table.len(), 3926);
+            let (quarter, _, appended) = w.build_quarter_trace().unwrap();
+            assert_eq!(quarter, stmt);
+            assert_eq!(appended.len(), 6176);
+            assert_eq!(appended[..3926], table[..]);
             assert_eq!(table[ZERO], 0);
             assert_eq!(&table[..44], &flat.public_words());
         }
