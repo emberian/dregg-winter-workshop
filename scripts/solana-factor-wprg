@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0 OR MIT
+"""Offline, lossless factoring experiment on emitted Pool5 verification keys.
+
+Retain exact order, constants, multiplicities, operation bytes and address space.
+The executable SBF verifier still consumes the expanded WPRG. Sizes here are
+the experimental program alone, excluding its VK envelope and signed packets.
+"""
+import gzip
+import struct
+from collections import Counter
+from io import BytesIO
+from pathlib import Path
+from functools import reduce
+from operator import xor
+
+ARTIFACTS = Path(__file__).resolve().parents[1] / "dreggference/crates/dreggference-wire/artifacts"
+HEADER = struct.Struct("<4s8I")
+TERM = struct.Struct("<IBB")
+RELATIVE = struct.Struct("<iBB")
+ROUND = 25
+WIDTH = 11
+
+
+def inspect(raw):
+    magic, version, words, _, _, _, rows, mul, total = HEADER.unpack_from(raw)
+    assert (magic, version, mul) == (b"WPRG", 1, 0)
+    constants = HEADER.size + rows * 24
+    offsets = struct.unpack_from(f"<{3*rows+1}I", raw, constants)
+    terms = raw[constants + 4 * len(offsets):]
+    assert len(terms) == TERM.size * total and offsets[0] == 0 and offsets[-1] == total
+    assert all(x <= y for x, y in zip(offsets, offsets[1:]))
+    sides = [terms[6*x:6*y] for x, y in zip(offsets, offsets[1:])]
+    return rows, total, raw[HEADER.size:constants], sides
+
+
+def template(sides, i):
+    """One contiguous 25-lane round of five independent chi cycles."""
+    pattern = bytearray()
+    for j in range(ROUND):
+        p = 3 * (i + j)
+        a, _, c = sides[p:p+3]
+        if len(a) != 6 * WIDTH or len(c) != len(a) + 6:
+            return None
+        out, tag, amount = TERM.unpack_from(c)
+        if j == 0:
+            base = out
+        if out != base + j or (tag, amount) != (0, 0):
+            return None
+        group = p - 3 * (j % 5)
+        if a != sides[group + 3*((j-1) % 5) + 1]:
+            return None
+        if a != sides[group + 3*((j+1) % 5) + 2][6:]:
+            return None
+        for word, op, arg in TERM.iter_unpack(a):
+            pattern.extend(RELATIVE.pack(word - base, op, arg))
+    return bytes(pattern), base
+
+
+def encode(raw):
+    rows, total, constants, sides = inspect(raw)
+    # Two frequent constants and a literal escape, in side order.
+    literals = bytearray()
+    flags = bytearray((rows * 3 + 3) // 4)
+    for i, (v,) in enumerate(struct.iter_unpack("<Q", constants)):
+        tag = 0 if v == 0 else 1 if v == 2**64 - 1 else 2
+        flags[i // 4] |= tag << (2 * (i % 4))
+        if tag == 2:
+            literals.extend(struct.pack("<Q", v))
+    stream = bytearray()
+    patterns = {}
+    uses = Counter()
+    i = 0
+    while i < rows:
+        hit = template(sides, i) if i + ROUND <= rows else None
+        if hit is None:
+            stream.append(0)
+            for side in sides[3*i:3*i+3]:
+                stream.extend(struct.pack("<I", len(side) // 6))
+                stream.extend(side)
+            i += 1
+        else:
+            shape, base = hit
+            index = patterns.setdefault(shape, len(patterns)+1)
+            uses[index] += 1
+            stream.extend(struct.pack("<BI", index, base))
+            i += ROUND
+    packed = (b"FCT1" + raw[:HEADER.size] + flags + literals + bytes([len(patterns)])
+              + b"".join(patterns) + stream)
+    return packed, rows, total, uses, tuple(patterns)
+
+
+def decode(packed):
+    f = BytesIO(packed)
+    def take(n):
+        v = f.read(n)
+        assert len(v) == n
+        return v
+    def u32():
+        return struct.unpack("<I", take(4))[0]
+    assert take(4) == b"FCT1"
+    hdr = take(HEADER.size)
+    rows, _, total = HEADER.unpack(hdr)[-3:]
+    flags = take((3 * rows + 3)//4)
+    out = bytearray(hdr)
+    for i in range(3*rows):
+        tag = (flags[i//4] >> (2*(i%4))) & 3
+        assert tag != 3
+        out.extend(take(8) if tag == 2 else bytes([255 * tag])*8)
+    patterns = [take(6*WIDTH*ROUND) for _ in range(take(1)[0])]
+    terms = bytearray()
+    offsets = [0]
+    def emit(side):
+        terms.extend(side)
+        offsets.append(len(terms)//6)
+    while len(offsets) <= 3 * rows:
+        tag = take(1)[0]
+        if tag == 0:
+            for _ in range(3):
+                emit(take(6 * u32()))
+            continue
+        base = u32()
+        lanes = struct.iter_unpack(f"<{6*WIDTH}s", patterns[tag-1])
+        a = [b"".join(TERM.pack(base+d, op, arg)
+                      for d, op, arg in RELATIVE.iter_unpack(blob))
+             for (blob,) in lanes]
+        for j in range(ROUND):
+            start = j - j%5
+            emit(a[j])
+            emit(a[start + (j+1)%5])
+            emit(TERM.pack(base+j, 0, 0) + a[start + (j-1)%5])
+    assert not f.read(1) and len(offsets) == 3*rows+1 and offsets[-1] == total
+    return out + struct.pack(f"<{len(offsets)}I", *offsets) + terms
+
+
+def check_columns(shape):
+    """Check all 25 source coefficients simultaneously as binary basis masks.
+
+    Check the operation as well as the word. No randomness or field-specific
+    assumptions beyond characteristic two are needed for this linear map.
+    """
+    columns = [sum(1 << (x + 5*y) for y in range(5)) for x in range(5)]
+    used = set()
+    for (lane,) in struct.iter_unpack(f"<{6*WIDTH}s", shape):
+        refs = list(RELATIVE.iter_unpack(lane))
+        assert all(-25 <= d < 0 for d, _, _ in refs)
+        direct = Counter()
+        for d, op, arg in refs:
+            direct[op, arg] ^= 1 << (25 + d)
+        d, op, arg = refs[0]
+        factored = Counter({(op, arg): 1 << (25 + d)})
+        for block in [refs[1:6], refs[6:]]:
+            column = (25 + block[0][0]) % 5
+            mask = reduce(xor, (1 << (25 + r[0]) for r in block))
+            assert mask == columns[column]
+            used.add(column)
+            factored[block[0][1:]] ^= columns[column]
+        assert direct == factored and len(direct) == 2
+    assert len(used) == 5
+
+
+if __name__ == "__main__":
+    paths = sorted(ARTIFACTS.glob("*d12*.wprg.gz"))
+    assert paths
+    family = set()
+    print("D12 WPRG               rows   rounds   shapes   covered/terms    raw B    factored B   gzip B")
+    for path in paths:
+        raw = gzip.decompress(path.read_bytes())
+        packed, rows, total, uses, patterns = encode(raw)
+        assert decode(packed) == raw, path
+        family.update(patterns)
+        n = sum(uses.values())
+        print(f"{path.name.split('_d12')[0]:21} {rows:6} {n:8} {len(uses):8} "
+              f"{n*ROUND*(3*WIDTH+1):8}/{total:<8} {len(raw):8} {len(packed):12} {path.stat().st_size:8}")
+    for shape in family:
+        check_columns(shape)
+    print(f"Distinct round templates: {len(family)}. Lossless round trips: {len(paths)}.")
+    print("All round inputs match one lane and two of five shared column parities.")

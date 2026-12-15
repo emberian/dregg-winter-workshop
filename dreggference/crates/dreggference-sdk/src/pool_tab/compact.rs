@@ -179,7 +179,7 @@ impl<'a> CompactPlan<'a> {
             zk_v1_config(None),
         )
         .ok()?;
-        let cap = SOLANA_V1_TX_MAX_BYTES
+        let cap = super::SOLANA_V1_TX_MAX_BYTES
             .checked_sub(1 + 64 + msg.size())?
             .min(ZK_MAX_CHUNK_V1);
         let end = n + room.min(cap);

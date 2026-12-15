@@ -14,9 +14,12 @@ pub(super) fn compare(
     proof: &[u8],
     tail: usize,
     budget: Cranks,
-) {
+    controls: bool,
+) -> Address {
     let start = svm.clone();
-    for layout in [COMPACT_SHARED_ROOMY, COMPACT_SHARED] {
+    let both = [COMPACT_SHARED_ROOMY, COMPACT_SHARED];
+    let layouts = if !controls { &both[..1] } else { &both[..] };
+    for &layout in layouts {
         *svm = start.clone();
         let make = || {
             CompactPlan::new(
@@ -57,6 +60,22 @@ pub(super) fn compare(
             abandoned.get_balance(&writer.pubkey()).unwrap(),
             before + a.lamports - 5000
         );
+        // The tight stage has no free space after its prefix. A byte
+        // at exactly the next offset would overwrite a live equality.
+        if layout == COMPACT_SHARED {
+            let mut ix = packets[0]
+                .iter()
+                .find(|i| i.data[0] == OP_WRITE_STAGE)
+                .unwrap()
+                .clone();
+            ix.data.truncate(1);
+            ix.data
+                .extend_from_slice(&(STAGE_COMPACT_HEAD as u32).to_le_bytes());
+            ix.data.push(42);
+            let mut early = svm.clone();
+            send_err(&mut early, &[ix], writer, &[writer]);
+            assert_eq!(early.get_account(&key).unwrap().data, a.data);
+        }
         let mut cranks = 0;
         let mut paired = 0;
         let mut before_final = None;
@@ -108,8 +127,9 @@ pub(super) fn compare(
         if matches!(budget, Cranks::Fuse(_)) {
             let (snap, n, cu) = before_final.unwrap();
             assert_eq!(cost.packets, n + 1);
-            eprintln!("compact before fused op102 packets={n} cu={cu}");
+            eprintln!("compact before fused terminal packets={n} cu={cu}");
             *svm = snap;
         }
     }
+    zk_stage_pda(verifier, &writer.pubkey(), salt)
 }
