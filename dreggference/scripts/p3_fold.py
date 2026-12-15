@@ -17,6 +17,7 @@ from pathlib import Path
 import struct
 
 from native_basis import transport
+from p3_profile import NORMAL
 from tower_fold import W, M
 from row_wide import WIDE_OPS
 
@@ -66,7 +67,7 @@ def mul(x, y):
 def cantor_basis():
     # Plonky3 0d80373, binary-field/src/{cantor,clmul/basis,poly64}.rs.
     # The bit pattern of each tower coefficient uses the monomial basis
-    # of products of generator subsets. Only vectors 0..17 are needed.
+    # of products of generator subsets. Only vectors 0..21 are needed.
     images = (
         0x19C9369F278ADC03,
         0xFC39A481A127AA9D,
@@ -94,6 +95,7 @@ def cantor_basis():
         0xCD68,
         0x110A454,
         0x220108C,
+        0x0CC04AE6, 0x06608FE0, 0x66764360, 0xBECBA7E2,
     )
     powers = [1]
     for x in images:
@@ -112,10 +114,10 @@ def domain_point(idx):
     return reduce(xor, (v for i, v in enumerate(CANTOR) if idx >> i & 1), 0)
 
 
-def payload(path, transcript):
-    assert len(transcript) == 1152
+def payload(path, transcript, profile=NORMAL):
+    assert len(transcript) == profile.draws
     groups = []
-    for i, (n, w) in enumerate(zip(QUERIES, WIDTHS, strict=True)):
+    for i, (n, w) in enumerate(zip(profile.counts, WIDTHS, strict=True)):
         raw = (Path(path) / f"tree{i}-rows.bin").read_bytes()
         assert len(raw) == n * w * 16
         groups.append(raw)
@@ -129,17 +131,17 @@ def fold(vals, coins):
     return vals[0]
 
 
-def readings(data):
-    assert len(data) == IN_BYTES
+def readings(data,profile=NORMAL):
+    assert len(data) == profile.draws+sum(profile.rows)
 
     def read(p, n):
         return int.from_bytes(data[p : p + n], "little")
 
-    indices = struct.unpack_from(">96I", data, 768)
-    at = 1152
+    indices = struct.unpack_from(f">{sum(profile.counts)}I", data, 768)
+    at = profile.draws
     it = iter(indices)
     for r, (n, w, d, k) in enumerate(
-        zip(QUERIES, WIDTHS, DEPTHS, VARIABLES, strict=True)
+        zip(profile.counts, WIDTHS, profile.depths, VARIABLES, strict=True)
     ):
         # WHIR Suffix reverses the challenge vector before MSB-first
         # polynomial evaluation, hence adjacent entries use draw zero.
@@ -158,14 +160,14 @@ def readings(data):
     assert at == len(data)
 
 
-def reference(data):
-    folds, points = zip(*readings(data))
+def reference(data,profile=NORMAL):
+    folds, points = zip(*readings(data,profile))
     return b"".join(pack(x).to_bytes(32, "big") for x in folds) + b"".join(
         pack64(x).to_bytes(32, "big") for p in points for x in p
     )
 
 
-def check_final(path, data):
+def check_final(path, data, profile=NORMAL):
     final = (path / "final-poly.bin").read_bytes()
     coeffs = [
         int.from_bytes(final[j : j + 24], "little") for j in range(0, len(final), 24)
@@ -173,7 +175,7 @@ def check_final(path, data):
     assert len(coeffs) == 32
     # SelectStatement::verify uses monomials on additive coordinates,
     # distinct from the multilinear interpolation on the queried rows.
-    for expected, points in list(readings(data))[-22:]:
+    for expected, points in list(readings(data,profile))[-profile.counts[2]:]:
         vals = coeffs
         for x in reversed(points):
             vals = [a ^ mul(b, x) for a, b in zip(vals[::2], vals[1::2], strict=True)]
@@ -223,16 +225,17 @@ def conversion(fixed_tab=None):
     """
 
 
-def selector_basis():
+def selector_basis(profile):
     # In Plonky3's Cantor basis W_j(domain_point(i)) = domain_point(i>>j).
     # Every used vector lies in the GF32 subfield in the packed EVM basis.
     init = []
-    for j, x in enumerate(CANTOR):
+    for j, x in enumerate(CANTOR[:max(profile.depths)]):
         v = pack64(x)
         assert not v & ~int(W, 16)
         init.append(
             f"addGenerator(add(tab,{2048 * (j // 6)}),{32 << (j % 6)},{hex(v)})"
         )
+    higher = "mload(add(add(tab,6144),and(shr(13,index),2016)))" if max(profile.depths)>18 else "0"
     return f"""
             function addGenerator(p,delta,v) {{
                 for {{let end:=add(p,delta)}} lt(p,end) {{p:=add(p,32)}} {{
@@ -250,7 +253,7 @@ def selector_basis():
                         let v:=mload(add(tab,and(shl(5,index),2016)))
                         let w:=mload(add(add(tab,2048),and(shr(1,index),2016)))
                         let u:=mload(add(add(tab,4096),and(shr(7,index),2016)))
-                        mstore(p,xor(v,xor(w,u)))
+                        mstore(p,xor(v,xor(w,xor(u,{higher}))))
                         index:=shr(1,index)
                     }}
                 }}
@@ -260,6 +263,7 @@ def selector_basis():
                 mstore(tab,0)
                 mstore(add(tab,2048),0)
                 mstore(add(tab,4096),0)
+                mstore(add(tab,6144),0)
                 {" ".join(init)}
             }}
     """
@@ -373,17 +377,21 @@ def row_loop(base):
     """
 
 
-def source():
+def source(profile=NORMAL):
+    n0,n1,n2=profile.counts
+    h0,h1,h2=profile.depths
+    size=profile.draws
+    total=size+sum(profile.rows)
     return f"""// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 contract P3Fold {{
     fallback() external {{
         assembly ("memory-safe") {{
-            if or(callvalue(),iszero(eq(calldatasize(),{IN_BYTES}))) {{ revert(0,0) }}
-            {conversion(OUT_BYTES + 128)}
+            if or(callvalue(),iszero(eq(calldatasize(),{total}))) {{ revert(0,0) }}
+            {conversion(profile.fold + 128)}
             {arithmetic()}
             {cached_arithmetic()}
-            {selector_basis()}
+            {selector_basis(profile)}
             function weights(tab,dst,x) {{
                 mstore(dst,1)
                 for {{let stride:=32}} lt(stride,512) {{stride:=shl(1,stride)}} {{
@@ -410,20 +418,20 @@ contract P3Fold {{
             // every table lookup use a single constant base offset.
             if gt(mload(64),128) {{ revert(0,0) }}
             let out:=128
-            let tab:=add(out,{OUT_BYTES})
+            let tab:=add(out,{profile.fold})
             let wt:=add(tab,65536)
             initFoldBasis(tab)
             weights(tab,wt,{11 * 24})
-            baseRows(tab,1152,out,43)
+            baseRows(tab,{size},out,{n0})
             weights(tab,wt,{17 * 24})
-            extRows(tab,{1152 + 43 * 128},add(out,{43 * 32}),31)
+            extRows(tab,{size + n0 * 128},add(out,{n0 * 32}),{n1})
             weights(tab,wt,{23 * 24})
-            extRows(tab,{1152 + 43 * 128 + 31 * 384},add(out,{74 * 32}),22)
+            extRows(tab,{size + n0 * 128 + n1 * 384},add(out,{(n0+n1) * 32}),{n2})
             initSelectors(tab)
-            let target:=selectors(tab,768,add(out,3072),43,13,262144)
-            target:=selectors(tab,{768 + 43 * 4},target,31,9,65536)
-            pop(selectors(tab,{768 + 74 * 4},target,22,5,32768))
-            return(out,{OUT_BYTES})
+            let target:=selectors(tab,768,add(out,{sum(profile.counts)*32}),{n0},13,{1<<h0})
+            target:=selectors(tab,{768 + n0 * 4},target,{n1},9,{1<<h1})
+            pop(selectors(tab,{768 + (n0+n1) * 4},target,{n2},5,{1<<h2}))
+            return(out,{profile.fold})
         }}
     }}
 }}
