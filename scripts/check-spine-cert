@@ -1,0 +1,40 @@
+#!/usr/bin/env python3
+"""Check the dependent application rule and benchmark its expansion in isolation."""
+from pathlib import Path
+import argparse
+import os
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1] / "panzk/lean"
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--compiler", action="store_true", help="also check the full proof compiler and closed cuts")
+args = parser.parse_args()
+MODULES = ["SpineCert", "SlabDsl", "Flat", "SlabEmit", "SlabWitness"]
+if args.compiler:
+    MODULES += ["ProofCompiler", "SpineCut"]
+with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
+    # Lean resolves an entire namespace at once. Only shadow the local modules.
+    cache = ROOT / ".lake/build/lib/lean/PanZk"
+    out = Path(tmp) / "PanZk"
+    out.mkdir()
+    for entry in cache.iterdir():
+        if entry.name != "ZkLean":
+            (out / entry.name).symlink_to(entry)
+    cache, out = cache / "ZkLean", out / "ZkLean"
+    out.mkdir()
+    for entry in cache.iterdir():
+        if entry.name.split(".")[0] not in MODULES:
+            (out / entry.name).symlink_to(entry)
+    path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"], cwd=ROOT, text=True)
+    env = dict(os.environ, LEAN_PATH=tmp + os.pathsep + path.strip(), LEAN_NUM_THREADS="2")
+
+    def lean(*args):
+        subprocess.run(["lean", "-j2", *args], cwd=ROOT, env=env, check=True)
+
+    for name in MODULES:
+        print(f"Checking {name}", flush=True)
+        lean("-o", out / f"{name}.olean", f"PanZk/ZkLean/{name}.lean")
+    lean("--run", "tests/SpineBench.lean")
+    if args.compiler:
+        lean("tests/SpineCut.lean")

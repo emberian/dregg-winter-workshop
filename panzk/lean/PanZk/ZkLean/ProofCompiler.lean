@@ -47,6 +47,7 @@ Over `PanZk.ZkLean`'s declarative typing and conversion judgments (`HasType` / `
    (`futamura_modusPonens_zolean_bridge_sound`).
 -/
 import PanZk.ZkLean.TypeCheckCert
+import PanZk.ZkLean.ClosureNbeAndPropErasure
 import PanZk.ZkLean.UpgradeFloor
 import PanZk.ZkLean.SemVmBook
 import PanZk.Zkvm.SemDsl
@@ -1921,6 +1922,68 @@ def walkSpineArgs (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : Lis
       | none => none
   | _ :: _, _ => none
 termination_by structural args
+
+/-- Read the current domain once. Keep the codomain suspended until another
+domain or the final conversion needs it. Missing terms retain the original
+closed-body check. Substitution can expose a new Π at a variable head, so
+resume the ordinary walker whenever the source telescope runs out. -/
+def walkDelayed (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
+    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) (σ : List Expr) :
+    Option (Option Expr × Expr) :=
+  match args with
+  | [] => some (term, ClosureNbeAndPropErasure.psubst 0 σ P)
+  | arg :: rest =>
+    match P with
+    | .forallE A B =>
+      let dom := ClosureNbeAndPropErasure.psubst 0 σ A
+      let next := fun a =>
+        walkDelayed env Γ done bindings (idx + 1) rest (term.map (fun f => .app f a)) B (a :: σ)
+      match arg with
+      | .erased =>
+        match lookupBinding bindings idx with
+        | some a => if checkInferredArgType env Γ a dom then next a else none
+        | none => none
+      | .explicit i join =>
+        match done[i]? with
+        | some s =>
+          if s.ctx = Γ ∧ checkGuidedJoin env Γ join s.ty dom = true then
+            match s.term? with
+            | some a => next a
+            | none =>
+              let body := ClosureNbeAndPropErasure.psubst 1 σ B
+              if body.bvarRange = 0 then
+                walkSpineArgs env Γ done bindings (idx + 1) rest none body
+              else none
+          else none
+        | none => none
+    | _ => walkSpineArgs env Γ done bindings idx (arg :: rest) term
+        (ClosureNbeAndPropErasure.psubst 0 σ P)
+termination_by structural args
+
+open ClosureNbeAndPropErasure in
+theorem walkDelayed_eq (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
+    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) (σ : List Expr) :
+    walkDelayed env Γ done bindings idx args term P σ =
+      walkSpineArgs env Γ done bindings idx args term (psubst 0 σ P) := by
+  induction args generalizing idx term P σ with
+  | nil => simp only [walkDelayed, walkSpineArgs]
+  | cons arg rest ih =>
+    cases P <;> try simp only [walkDelayed]
+    case forallE A B =>
+      cases arg <;> simp only [psubst, walkSpineArgs, ih,
+        Expr.inst1, instAt_psubst_succ]
+
+def walkCompiled (env : TCtx) (Γ : LCtx) (done : List DagSlot) (bindings : List (Nat × Expr))
+    (idx : Nat) (args : List SpineArg) (term : Option Expr) (P : Expr) :=
+  walkDelayed env Γ done bindings idx args term P []
+
+/-- The kernel keeps the sequential specification. Compiled callers of
+the spine checker use the extensionally equal delayed traversal. -/
+@[csimp] theorem walkSpineArgs_eq_compiled : walkSpineArgs = walkCompiled := by
+  funext env Γ done bindings idx args term P
+  simp only [walkCompiled, walkDelayed_eq, ClosureNbeAndPropErasure.psubst_nil]
+
+#assert_std_axioms walkSpineArgs_eq_compiled
 
 theorem walkSpineArgs_sound (env : TCtx) (Γ : LCtx) (done : List DagSlot)
     (hdone : ∀ s ∈ done, s.Valid env) (bindings : List (Nat × Expr)) :
