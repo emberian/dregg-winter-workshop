@@ -1,7 +1,7 @@
 import unittest
 from itertools import product
 
-from opening_budget import Parts, estimate, fixture_parts, occupied, sweep
+from opening_budget import Parts, estimate, fitted, fixture_parts, occupied, room, schedules, staged, sweep
 from settlement_budget import FIXTURES, immediate_call
 
 
@@ -33,6 +33,16 @@ class OpeningBudgetTest(unittest.TestCase):
             rows = list(sweep(loss, digest))
             self.assertEqual(len(rows), 54)
             self.assertEqual(round(min(sum(parts) for _, parts in rows)), best)
+
+    def test_hiding_capacity_and_multistage(self):
+        self.assertEqual(len(set(schedules())), 254)
+        self.assertEqual([room(k, 58) for k in (5, 6, 7)], [7168, 9216, 7168])
+        self.assertEqual(room(6, 62), 9216)
+        self.assertEqual(room(6, 63), 6144)
+        # One draw needs 64 base symbols and three of four extension symbols.
+        self.assertEqual(staged(9, (6, 2), 1), Parts(48 * (17 + 15), 64 * 8 + 3 * 40, 65 * 40))
+        self.assertEqual(round(fitted(2, 48, True)[0]), 89453)
+        self.assertEqual(round(fitted(1, 0, True)[0]), 19765)
 
 
 if __name__ == "__main__":

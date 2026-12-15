@@ -188,3 +188,11 @@ transactions, with a two-input first withdrawal and fifteen single-input
 withdrawals. Its eight-action mixed batch is a different workload. Neither
 is a rule for publishing a deposit root. Never divide a joint prover's cost
 by sixteen to estimate the latency or price of the first independent user.
+
+### Experimental fixed payments
+
+The [CHP1 native experiment](../../docs/foundations/recursive-proof-budget.md#what-now-runs)
+uses one public group with private slot selection. It includes private
+ownership and output binding. The scope, prefix publication, nullifier set
+and asset transfer still require a settlement implementation. Compare this
+service separately from the two-input JoinSplit.

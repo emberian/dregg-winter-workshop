@@ -72,11 +72,53 @@ def occupied(depth, queries):
     return -n * expm1(queries * log1p(-1 / n))
 
 
+def staged(r, folds, queries, digest=48):
+    """Fixed rate, merged paths. Count only coefficients, samples and siblings."""
+    height = 14 + r
+    nodes = [occupied(i, queries) for i in range(height + 1)]
+    paths = samples = 0
+    for stage, k in enumerate(folds):
+        height -= k
+        paths += digest * sum(2 * nodes[i] - nodes[i + 1] for i in range(height))
+        if stage == 0:
+            # pcs_reduced.rs supports one stage of width 8 to 256 words.
+            pivots = 5 if len(folds) == 1 and k >= 3 else 0
+            samples = 8 * (2**k - pivots) * nodes[height]
+        else:
+            # pcs.rs for_each_inner_symbol omits symbols computed in the last stage.
+            samples += 40 * (2**k * nodes[height] - nodes[height + k])
+    return Parts(paths, samples, 40 * (2**(height - r) + 1))
+
+
 def estimate(r, k, queries, digest=48):
-    # 2^20 bits packed into 2^14 words. Five reconstructed words per leaf.
-    nodes = [occupied(i, queries) for i in range(14 + r - k + 1)]
-    siblings = sum(2 * parent - child for parent, child in zip(nodes, nodes[1:]))
-    return Parts(digest * siblings, 8 * (2**k - 5) * nodes[-1], 40 * (2**(14-k) + 1))
+    return staged(r, (k,), queries, digest)
+
+
+def schedules(prefix=()):
+    """All ordered folds leaving 6..12 terminal variables out of 14."""
+    used = sum(prefix)
+    if used >= 2:
+        yield prefix
+    for k in range(1, 9 - used):
+        yield from schedules(prefix + (k,))
+
+
+def room(k, queries):
+    """Necessary UniformPlan capacity at 16 wholly random rows."""
+    pad = 1 << (queries + 1).bit_length()  # round (queries + 2) up to a power of two
+    return max(0, 2**k - 16) * max(0, 2**(14 - k) - pad)
+
+
+def fitted(loss, digest, multi):
+    candidates = []
+    for r in range(1, 10):
+        q = ceil(255 * loss / r)
+        for folds in schedules():
+            if (len(folds) > 1) != multi or room(folds[0], q) < 6176 + 2944:
+                continue
+            parts = staged(r, folds, q, digest)
+            candidates.append((sum(parts), r, folds, q))
+    return min(candidates)
 
 
 def sweep(loss, digest):
@@ -107,6 +149,12 @@ def report():
         for digest in (48, 32, 0):
             best = min(sweep(loss, digest), key=lambda item: sum(item[1]))
             row(f"{name}, {digest} B digest", *best)
+    print("Filtering for 9,120 usable words, same three terms. Rank and security unchecked.")
+    for loss, name in [(2, "Johnson"), (1, "Capacity")]:
+        for digest in (48, 0):
+            for multi in (False, True):
+                total, r, folds, q = fitted(loss, digest, multi)
+                print(f"{name:8} {digest:2} B digest   r={r} q={q} folds={str(folds):12} {total:8,.0f}")
 
 
 if __name__ == "__main__":
