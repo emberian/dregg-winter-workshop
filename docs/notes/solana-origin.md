@@ -32,11 +32,59 @@ branch no adapter, solver, or maker signature is needed after funding.
   until the refund actually executes. Solana serializes both writes to the
   same PDA. No timer or Lair observation establishes absence.
 
-The test **injects the adapter account** with a two-leaf root. Neither the
-injection nor the local browser export establishes remote finality. A live
+The tests **inject the adapter account** with a one- or two-leaf root.
+These local runs do not establish remote finality. A live
 system still needs a trustworthy finality adapter and relay availability
 through the challenge window. Suppression past refund can leave a solver
 unpaid. This is native SOL escrow, separate from a private Pool5 debit.
+
+## Recovering a pending reservation
+
+The [origin watcher](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/recovery.rs)
+uses public data. A replacement relayer can follow the same plan.
+
+1. Persist the expected genesis, program, maker, intent and adapter policy
+   independently of the relay. Keep the chosen lane and order salt.
+2. Obtain an authenticated bank view of the escrow. Call `resume` with
+   the observed genesis, address, owner, bytes and last retained bytes.
+   Reject noncanonical records, rollbacks, moved request deadlines and
+   conflicting outcomes. Keep the new checkpoint before dispatch.
+3. At a pinned target block, `checked_fill` verifies the first native ETH
+   fill and publication and matches the full 596-byte order prefix,
+   including the locally selected Spine. The positive rehearsal uses a
+   3,432-byte witness. Wait for a valid adapter record. Pass that observation
+   to `plan` to prepare a permissionless claim. The committed target note
+   root and the adapter's outbox root serve different purposes.
+4. A stricter relay can use `plan_if_empty` to require a post-expiry gap
+   under the vault's fill key before preparing either timer instruction.
+   The 2,463-byte absence witness comes from an alternate local execution
+   with the same order. The test rejects an already-filled key, a block
+   exactly at expiry, missing evidence and an unrelated pin. This rule
+   constrains only that relay. Any other relayer may still use `plan(now,
+   None)` and the existing on-chain timer. The caller independently chooses
+   each 92-byte checkpoint including block and code hash.
+5. After every uncertain submission, re-read the escrow. Re-arm Lair from
+   `view()` as needed. The [restart test](../../dreggference/crates/dreggference-sdk/tests/support/origin_restart.rs)
+   starts two fresh observer processes per outcome with only public
+   configuration, the prior checkpoint and the current bank read. Both
+   deliver a callback. A surviving consumer deduplicates by `OriginWatch::id`.
+   A production consumer needs durable atomic deduplication with its own
+   effect. A local Lair handle alone cannot provide this across restarts.
+
+At expiry + 22 the test signs both actions before dispatch and forks one
+pending LiteSVM bank. The winner gets the full principal. The other payee
+gets nothing. Each losing relayer pays 5,000 lamports. Withholding the
+claim until after refund can therefore leave the solver unpaid even with
+a valid target fill. No bounded inclusion or fairness is assumed.
+
+| First result | Applied CU | Rejected CU | Total CU including reserve and request |
+| --- | ---: | ---: | ---: |
+| Solver paid | 6,301 | 4,146 | 35,074 |
+| Maker refunded | 4,400 | 4,200 | 33,227 |
+
+Both schedules use four signed packets totaling 1,617 bytes, including
+a 298-byte singleton claim. Peak CU is 20,308. Block witnesses are
+checked off-chain and their publication and consensus costs are excluded.
 
 ## Reproduce locally
 
@@ -53,6 +101,11 @@ during the settlement browser rehearsal and pass that path as
 `SOLANA_FILL_BIN` to the origin test. The fixture concatenates the lane
 (program, genesis, origin pool, big-endian chain ID, vault, target pool,
 Spine scope), order salt, packed terms, four topics and event data.
+
+`competing_at_deadline` uses the separate [pinned fixtures](../../dreggference/crates/dreggference-wire/tests/fixtures/solana-fill-evidence).
+To replace the positive checkpoint and its witness for the same order, set
+both `SOLANA_FILL_PIN` and `SOLANA_FILL_EVIDENCE`. Set `DREGG_PROGRAM_SO`
+to load a matching warm origin binary.
 
 ## Pool5 verifier
 

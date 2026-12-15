@@ -156,3 +156,5 @@ pub fn funded_call(
     lane.calldata(order, &r.terms, delivered, winner.to_bytes())
         .ok()
 }
+
+pub mod recovery;

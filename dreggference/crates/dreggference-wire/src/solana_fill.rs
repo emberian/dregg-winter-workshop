@@ -9,6 +9,8 @@ use crate::interchain::{
 };
 
 pub mod origin;
+#[cfg(feature = "alloc")]
+pub mod evidence;
 
 type Word = [u8; 32];
 const FILL_SELECTOR: [u8; 4] = [0xc7, 0x9b, 0x6b, 0x83];
