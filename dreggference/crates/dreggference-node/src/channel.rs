@@ -108,6 +108,10 @@ pub enum PqTabSessionError {
     InvalidTerms(&'static str),
     #[error("tab deposit exhausted: {owed} atoms owed, {deposit} deposited")]
     Exhausted { owed: u64, deposit: u64 },
+    #[error("tab needs {needed} new ticks in one release, over the window limit {limit}")]
+    WindowTooSmall { needed: u32, limit: u32 },
+    #[error("tab release budget replenishes in {0:?}")]
+    RefillPending(std::time::Duration),
     #[error("tab session file {path}: {reason}")]
     SessionFile { path: PathBuf, reason: String },
     #[error("voucher does not settle against the escrow terms: {0:?}")]
@@ -252,6 +256,58 @@ impl SessionFileLock {
     }
 }
 
+/// Local release policy. Each new tick becomes available again one period
+/// after issuance. When the queue fills, delaying the newest refill to the
+/// later timestamp can only make admission more conservative.
+struct ReleaseWindow {
+    limit: u32,
+    period: std::time::Duration,
+    used: u32,
+    events: std::collections::VecDeque<(std::time::Instant, u32)>,
+}
+
+impl ReleaseWindow {
+    fn check(&mut self, now: std::time::Instant, needed: u32) -> Result<(), PqTabSessionError> {
+        if needed > self.limit {
+            return Err(PqTabSessionError::WindowTooSmall { needed, limit: self.limit });
+        }
+        while let Some(&(at, amount)) = self.events.front() {
+            if now.duration_since(at) < self.period {
+                break;
+            }
+            self.used -= amount;
+            self.events.pop_front();
+        }
+        let mut free = self.limit - self.used;
+        if needed > free {
+            for &(at, amount) in &self.events {
+                free += amount;
+                if free >= needed {
+                    return Err(PqTabSessionError::RefillPending(self.period - now.duration_since(at)));
+                }
+            }
+            unreachable!("queue sums to the used budget");
+        }
+        Ok(())
+    }
+
+    fn record(&mut self, now: std::time::Instant, amount: u32) {
+        if amount == 0 {
+            return;
+        }
+        self.used += amount;
+        let full = self.events.len() == 64;
+        if let Some((at, ticks)) = self.events.back_mut() {
+            if full || *at == now {
+                *at = now;
+                *ticks += amount;
+                return;
+            }
+        }
+        self.events.push_back((now, amount));
+    }
+}
+
 /// Payer side of a `DRGTAB01` escrow.
 pub struct PqTabPayer {
     program: Address,
@@ -284,6 +340,7 @@ pub struct PqTabPayer {
     qauth_next: u64,
     /// Durable bound: the session file records that every `QAUTH` seq below it may be spent.
     qauth_reserved: u64,
+    release_window: Option<ReleaseWindow>,
 }
 
 impl Drop for PqTabPayer {
@@ -358,6 +415,7 @@ impl PqTabPayer {
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
+            release_window: None,
             durable: None,
             durable_lease: 0,
         })
@@ -425,6 +483,7 @@ impl PqTabPayer {
             release_lease: 0,
             qauth_next: 1,
             qauth_reserved: 1,
+            release_window: None,
             durable: None,
             durable_lease: 0,
         })
@@ -818,7 +877,29 @@ impl PqTabPayer {
         self.release_for(fee, false)
     }
 
-    fn release_for(&mut self, fee: u64, accept: bool) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
+    /// Opt into a local rolling cap on newly issued ticks. Reapply on every
+    /// resume. Treat prior releases and the crash lease as recent, so restarting
+    /// cannot refill the budget early. The escrow and its terms are unchanged.
+    pub fn with_release_window(mut self, limit: u32, period: std::time::Duration) -> Result<Self, PqTabSessionError> {
+        if limit == 0 || period.is_zero() || self.release_window.is_some() {
+            return Err(PqTabSessionError::InvalidTerms("set one positive tab release budget and period"));
+        }
+        let mut window = ReleaseWindow {
+            limit, period, used: 0, events: Default::default(),
+        };
+        window.record(std::time::Instant::now(), self.released_ticks().saturating_add(self.durable_lease).min(limit));
+        self.release_window = Some(window);
+        Ok(self)
+    }
+
+    /// Check admission before asking the worker for a response. Neither
+    /// prepayment nor the sequence advances here. A single mutable payer
+    /// serializes queries, so the budget cannot shrink while awaiting delivery.
+    pub fn check_release(&mut self, fee: u64) -> Result<(), PqTabSessionError> {
+        self.release_target(fee).map(|_| ())
+    }
+
+    fn release_target(&mut self, fee: u64) -> Result<(u64, u32), PqTabSessionError> {
         let deposit = u64::from(self.open.max_ticks) * self.open.unit_price;
         let owed = self
             .accepted_fee
@@ -830,6 +911,15 @@ impl PqTabPayer {
             })?;
         let target = owed.div_ceil(self.open.unit_price) as u32;
         let ticks = target.max(self.stream.ticks_emitted());
+        if let Some(window) = &mut self.release_window {
+            window.check(std::time::Instant::now(), ticks - self.stream.ticks_emitted())?;
+        }
+        Ok((owed, ticks))
+    }
+
+    fn release_for(&mut self, fee: u64, accept: bool) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
+        let (owed, ticks) = self.release_target(fee)?;
+        let before = self.released_ticks();
         let seq = if accept {
             self.next_seq
                 .checked_add(1)
@@ -861,13 +951,16 @@ impl PqTabPayer {
             self.next_seq = seq;
         }
         let mut frames = Vec::new();
-        while self.stream.ticks_emitted() < target {
-            let step = (target - self.stream.ticks_emitted()).min(MAX_CLAIM_STEP_TICKS);
+        while self.stream.ticks_emitted() < ticks {
+            let step = (ticks - self.stream.ticks_emitted()).min(MAX_CLAIM_STEP_TICKS);
             frames.push(
                 self.stream
                     .advance_by(step)
                     .map_err(PqTabSessionError::Stream)?,
             );
+        }
+        if let Some(window) = &mut self.release_window {
+            window.record(std::time::Instant::now(), ticks - before);
         }
         Ok(frames)
     }
@@ -1019,17 +1112,18 @@ impl PqTabWorker {
         {
             return Err(PqTabSessionError::EscrowMismatch);
         }
-        // The verifier's chain starts at the on-chain checkpoint: local tick `k` is absolute tick
-        // `settled_tick + k`, and its root is `last_preimage`.
-        // Ticks and queries name the escrow by its `payword_id` (its address unless pool-funded).
-        let verifier = TabTickVerifier::new(
+        // Keep the escrow's tick numbers throughout. Only the credit earned by this worker
+        // starts at zero when it takes over at the on-chain checkpoint.
+        let verifier = TabTickVerifier::resume(
             escrow.payword_id,
             escrow.allowance_id,
             chain_id,
-            escrow.last_preimage,
-            escrow.max_ticks - escrow.settled_tick,
+            escrow.pay_root,
+            escrow.max_ticks,
             escrow.unit_price,
             MAX_CLAIM_STEP_TICKS,
+            escrow.settled_tick,
+            escrow.last_preimage,
         )
         .map_err(PqTabSessionError::Stream)?;
         Ok(Self {
@@ -1050,26 +1144,24 @@ impl PqTabWorker {
         &self.escrow
     }
 
-    /// The verifier, whose tick `k` is absolute tick `settled_tick + k`.
+    /// The verifier uses absolute ticks. Its `base_tick()` is the checkpoint at registration.
     pub fn verifier(&self) -> &TabTickVerifier {
         &self.verifier
     }
 
     /// Verify one tick from the payer; returns the ticks newly paid.
     pub fn verify_tick(&mut self, tick: &TabTickFrame) -> Result<u32, PqTabSessionError> {
-        self.verifier
-            .verify_tick(&local_tick(tick, self.escrow.settled_tick)?)
-            .map_err(PqTabSessionError::Stream)
+        self.verifier.verify_tick(tick).map_err(PqTabSessionError::Stream)
     }
 
     /// Highest tick verified so far (absolute, including the on-chain checkpoint).
     pub fn highest_tick(&self) -> u32 {
-        self.escrow.settled_tick + self.verifier.highest_tick()
+        self.verifier.highest_tick()
     }
 
     /// The highest verified tick as an absolute voucher.
     pub fn voucher(&self) -> TabTickVoucher {
-        absolute_voucher(&self.verifier, self.escrow.settled_tick)
+        self.verifier.current_voucher()
     }
 
     /// `CLAIM_PQ_TAB_TICKS` instructions settling every verified tick above `settled_tick`
@@ -1089,27 +1181,6 @@ impl PqTabWorker {
                 )
             })
             .collect()
-    }
-}
-
-/// `tick` renumbered for a verifier whose chain starts at on-chain tick `settled_tick`.
-pub fn local_tick(tick: &TabTickFrame, settled_tick: u32) -> Result<TabTickFrame, PqTabSessionError> {
-    Ok(TabTickFrame {
-        tick: tick
-            .tick
-            .checked_sub(settled_tick)
-            .ok_or(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))?,
-        ..*tick
-    })
-}
-
-/// The highest tick of a verifier whose chain starts at on-chain tick `settled_tick`, numbered
-/// as the escrow numbers it.
-pub fn absolute_voucher(verifier: &TabTickVerifier, settled_tick: u32) -> TabTickVoucher {
-    let local = verifier.current_voucher();
-    TabTickVoucher {
-        tick: settled_tick + local.tick,
-        ..local
     }
 }
 
@@ -2451,6 +2522,48 @@ mod tests {
     }
 
     #[test]
+    fn release_window_counts_only_new_ticks_and_survives_reopen() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.session");
+        let addr = Address::new_from_array;
+        let period = Duration::from_secs(60);
+        let mut p = PqTabPayer::new(addr([3; 32]), &addr([4; 32]), addr([5; 32]), terms(), None, [8; 32])
+            .unwrap().persist_to(&path).unwrap().with_release_window(2, period).unwrap();
+        assert!(matches!(p.check_release(21), Err(PqTabSessionError::WindowTooSmall { .. })));
+        assert_eq!(p.prepay(11).unwrap()[0].tick, 2);
+        assert!(p.pay(11).unwrap().is_empty());
+        assert!(p.pay(9).unwrap().is_empty());
+        let image = std::fs::read(&path).unwrap();
+        assert!(matches!(p.pay(1), Err(PqTabSessionError::RefillPending(_))));
+        assert_eq!((p.released_ticks(), p.accepted_fee()), (2, 20));
+        assert_eq!(std::fs::read(&path).unwrap(), image);
+        drop(p);
+        let mut resumed = PqTabPayer::resume(&path).unwrap().with_release_window(2, period).unwrap();
+        assert!(matches!(resumed.check_release(1), Err(PqTabSessionError::RefillPending(_))));
+        assert_eq!(resumed.released_frames_after(0).unwrap().last().unwrap().tick, 2);
+    }
+
+    #[test]
+    fn release_window_refills_at_exact_ages_and_coalesces_late() {
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let mut window = ReleaseWindow { limit: 66, period: ms(100), used: 0, events: Default::default() };
+        for i in 0..66 {
+            window.check(start + ms(i), 1).unwrap();
+            window.record(start + ms(i), 1);
+        }
+        assert_eq!(window.events.len(), 64);
+        assert!(matches!(window.check(start + ms(99), 2), Err(PqTabSessionError::RefillPending(d)) if d == ms(2)));
+        window.check(start + ms(100), 1).unwrap();
+        window.record(start + ms(100), 1);
+        assert!(window.check(start + ms(164), 63).is_err());
+        window.check(start + ms(165), 65).unwrap();
+        window.check(start + ms(200), 66).unwrap();
+    }
+
+    #[test]
     fn prepay_crash_image_does_not_bill_an_unanswered_fee_twice() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("tab.session");
@@ -2590,9 +2703,16 @@ mod tests {
         // A worker restarted from the checkpointed account keeps verifying the same stream.
         escrow.pack(&mut data).unwrap();
         let mut resumed = PqTabWorker::from_escrow(program, tab, worker, &data).unwrap();
+        assert_eq!(resumed.verifier().base_tick(), 5_000);
+        assert_eq!(resumed.verifier().pay_root(), escrow.pay_root);
+        assert_eq!(resumed.verifier().max_ticks(), escrow.max_ticks);
+        assert_eq!(resumed.voucher(), worker_s.voucher());
+        assert_eq!(resumed.verifier().accrued_payout(), Ok(0));
         assert!(resumed.claim_ixs(&payees(), None).is_empty());
         let t = payer_s.pay(10).unwrap();
         assert_eq!(resumed.verify_tick(&t[0]).unwrap(), 1);
+        assert!(resumed.verify_tick(&t[0]).is_err());
+        assert_eq!(resumed.verifier().accrued_payout(), Ok(10));
         assert_eq!(resumed.highest_tick(), 5_001);
         let tail = resumed.claim_ixs(&payees(), None);
         assert_eq!(tail.len(), 1);

@@ -789,6 +789,18 @@ impl DpwPackedTabPayer {
         })
     }
 
+    // The blocking DPW client admits work before signing or sending it. A
+    // verified answer can then be paid without waiting on replenishment.
+    fn await_release(&mut self, fee: u64) -> Result<(), InferenceError> {
+        loop {
+            match self.session.check_release(fee) {
+                Ok(()) => return Ok(()),
+                Err(crate::channel::PqTabSessionError::RefillPending(wait)) => std::thread::sleep(wait),
+                Err(e) => return Err(client_err(format!("tab admission failed: {e}"))),
+            }
+        }
+    }
+
     /// Present `att` (issued for this escrow's terms and the worker's key) when attaching, as a
     /// worker that pins Tab attestors requires.
     pub fn with_open_attestation(mut self, att: DpwTabOpenAttestation) -> Self {
@@ -1578,6 +1590,7 @@ impl DpwPackedGpuClient {
             let unit = payer.session.open_args().unit_price;
             let mut ahead = unit;
             let frames = loop {
+                payer.await_release(ahead)?;
                 let frames = payer
                     .session
                     .prepay(ahead)
@@ -2355,6 +2368,9 @@ impl DpwPackedGpuClient {
         self.ensure_connected()?;
         // A barrier's deferred ticks are owed before the worker serves another one.
         self.settle_pending_ticks()?;
+        if let Some(payer) = self.tab_payer.as_mut() {
+            payer.await_release(payer.fee_per_query)?;
+        }
         let prep = self.prepare_packed_query(&req)?;
         self.stats.packed_queries += 1;
         self.stats.query_bytes += prep.payload.len();
@@ -2412,6 +2428,19 @@ impl DpwPackedGpuClient {
                 "a packed query barrier holds 1..={DPW_MULTI_MAX_QUERIES} queries, got {m}"
             )));
         }
+        let fee = if let Some(payer) = self.tab_payer.as_mut() {
+            let fee = payer.fee_per_query.checked_mul(m as u64)
+                .ok_or_else(|| client_err("packed barrier fee overflow"))?;
+            // Settle work already done before a refill wait or an admission
+            // refusal. Keep the normal pipelined path when credit is ready.
+            if payer.session.check_release(fee).is_err() {
+                self.settle_pending_ticks()?;
+                self.tab_payer.as_mut().expect("settlement retains payer").await_release(fee)?;
+            }
+            fee
+        } else {
+            0
+        };
         // More deferred ticks than one frame carries (a huge fee): deliver the excess first.
         while self
             .tab_payer
@@ -2430,10 +2459,6 @@ impl DpwPackedGpuClient {
             .as_ref()
             .map(|p| p.pending.clone())
             .unwrap_or_default();
-        let fee = self
-            .tab_payer
-            .as_ref()
-            .map_or(0, |p| p.fee_per_query.saturating_mul(m as u64));
 
         let mut payload = Vec::with_capacity(
             DPW_MULTI_HEADER_BYTES
@@ -4334,7 +4359,9 @@ mod tests {
             (0..rows * k).map(|i| (((i * 7 + salt) % 17) as f32 - 8.0) * 0.125).collect()
         };
 
-        for (tamper, blind_tunnel) in [(false, false), (true, false), (false, true)] {
+        for (tamper, blind_tunnel, limited) in [
+            (false, false, false), (true, false, false), (false, true, false), (false, false, true),
+        ] {
             let mut registerable = HashMap::new();
             registerable.insert(w.name.clone(), iw.clone());
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4391,15 +4418,25 @@ mod tests {
             };
             let dir = tempfile::tempdir().unwrap();
             let session_path = dir.path().join("tab.session");
-            client
-                .attach_tab_payer(tab_payer_at(&session_path, 100), DEFAULT_MAX_STEP_TICKS)
-                .unwrap();
+            let mut payer = tab_payer_at(&session_path, 100);
+            if limited {
+                payer.session = payer.session.with_release_window(1, std::time::Duration::from_secs(1)).unwrap();
+            }
+            client.attach_tab_payer(payer, DEFAULT_MAX_STEP_TICKS).unwrap();
             client.prepare_weight(&w).unwrap();
 
             // Barrier 1: 6 rows = a 4-row slice of the step session + a 2-row one-shot session.
             client.begin_step(6).unwrap();
             let x1 = x_of(6, 1);
             let got = client.project_rotated(&w, &x1, 6);
+            if limited {
+                assert!(got.unwrap_err().to_string().contains("window limit"));
+                assert_eq!(client.tab_payer().unwrap().session().released_ticks(), 0);
+                drop(client);
+                let summary = handle.join().unwrap();
+                assert_eq!((summary.multi_barriers, summary.verified_ticks), (0, 0));
+                continue;
+            }
             if tamper {
                 assert!(matches!(got, Err(InferenceError::StreamRejected(_))), "{got:?}");
                 let payer = client.tab_payer().unwrap();

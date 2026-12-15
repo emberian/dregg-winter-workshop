@@ -39,10 +39,10 @@
   paying every winner the lowest rejected ask, asking one's true marginal cost is weakly
   dominant. Tooth `tooth_pay_as_bid_induces_shading`: under pay-as-bid an ask above cost does
   strictly better.
-* `perStripe_relay_payword_forwarding_ic`: with one `PayWord` tick released per forwarded stripe
-  and `tick > forward_cost`, forwarding every remaining stripe is the backward-induction value at
-  every stripe, and dropping at stripe `s` forfeits the `T − s` remaining ticks. Tooth
-  `tooth_prepaid_relay_drops`: a relay paid up front drops at once.
+* `perStripe_relay_payword_forwarding_ic` assumes each forward earns a tick and each drop
+  forfeits it. `strictPaywordExchange_iff` identifies the extra incentive the second mover
+  needs when release and forwarding are separate decisions. `hop_unpaid_exposure` bounds
+  unpaid work independently of those incentives.
 
 The deployed constants (`SLASH_FINDER_BPS`, `DISPUTE_ESCALATION_THRESHOLD`,
 `CHANNEL_CLOSE_GRACE_SLOTS`, `WORKER_ROUND_TIMEOUT_SLOTS`) appear as named definitions and are
@@ -545,7 +545,7 @@ termination_by s => T - s
 /-- Payoff of forwarding stripes `s, …, d − 1` and dropping at `d`. -/
 def dropAt (tick fwd s d : Nat) : Int := ((d - s : Nat) : Int) * ((tick : Int) - fwd)
 
-/-- **Per-stripe forwarding is subgame-perfect.** With `tick > fwd`, from every stripe `s ≤ T`
+/-- **Relay best response to guaranteed conditional release.** With `tick > fwd`, from every stripe `s ≤ T`
     the backward-induction value is forwarding all `T − s` remaining stripes, every earlier drop
     does strictly worse, and a drop at `d` forfeits the `T − d` ticks not yet released. -/
 theorem perStripe_relay_payword_forwarding_ic (T tick fwd : Nat) (hPay : fwd < tick) :
@@ -590,6 +590,136 @@ theorem tooth_prepaid_relay_drops (T tick fwd : Nat) (hT : 0 < T) (hFwd : 0 < fw
     (T : Int) * tick - T * fwd < (T : Int) * tick := by
   have : (0 : Int) < (T : Int) * fwd := Int.mul_pos (by omega) (by omega)
   omega
+
+/-! ### B3.1. Two decisions per stripe
+
+One stripe here is exactly one tick's service. The payer values it at `value`, forwarding
+costs `fwd`, and a released tick transfers `tick` assuming a funded channel and timely
+settlement. The unreleased balance eventually returns to the payer. We ignore discounting
+and fees. A verified preimage advances the highest voucher (`dregg-tab`, `docs/CHANNELS.md`).
+The voucher alone says nothing about delivery.
+
+The first mover can decline the next exchange for zero. Once it acts, the second mover
+can stop with the first mover's contribution, subject to an *additional*, enforceable
+loss on that refusal. Both stops end this stream. These are unilateral comparisons
+against a cooperating counterparty. The loss could represent forfeited outside business.
+Neither PayWord nor the worker receipt court is assumed to impose it. -/
+
+inductive TickOrder where
+  | payBefore
+  | payAfter
+  deriving DecidableEq, Repr
+
+/-- Payer payoff at the stripe where the payer stops. After delivery the value is retained. -/
+def payerStop (order : TickOrder) (value loss : Nat) : Int :=
+  match order with
+  | .payBefore => 0
+  | .payAfter => (value : Int) - loss
+
+/-- Relay payoff at the stripe where the relay stops. An admitted voucher stays payable. -/
+def relayStop (order : TickOrder) (tick loss : Nat) : Int :=
+  match order with
+  | .payBefore => (tick : Int) - loss
+  | .payAfter => 0
+
+/-- On the final stripe there is no continuation to forfeit. With no outside loss,
+    prepayment rewards a relay refusal by exactly the cost saved. Payment after delivery
+    rewards a payer refusal by exactly the tick saved. Both gains can be strictly positive
+    even when the cooperative exchange gives both parties positive margins. -/
+theorem final_tick_refusal_gains (value tick fwd : Nat) :
+    relayStop .payBefore tick 0 - ((tick : Int) - fwd) = fwd ∧
+    payerStop .payAfter value 0 - ((value : Int) - tick) = tick := by
+  simp [relayStop, payerStop]
+  omega
+
+/-- Starting at any stripe `s`, each party prefers completing all exchanges to any first
+    unilateral stop at `d`. Earlier exchanges cancel. The two inequalities compare separate
+    deviations, each with the other party continuing to cooperate. -/
+def StrictPaywordExchange (order : TickOrder) (T value tick fwd payerLoss relayLoss : Nat) : Prop :=
+  (∀ s d, s ≤ d → d < T →
+    dropAt value tick s d + payerStop order value payerLoss < dropAt value tick s T) ∧
+  (∀ s d, s ≤ d → d < T →
+    dropAt tick fwd s d + relayStop order tick relayLoss < dropAt tick fwd s T)
+
+/-- The exact continuation gap from `perStripe_relay_payword_forwarding_ic` is smallest
+    at the last decision. This applies to either party's stream of net margins. -/
+private theorem prefers_completion_iff (T gross cost : Nat) (stop : Int)
+    (hT : 0 < T) (hMargin : cost < gross) :
+    (∀ s d, s ≤ d → d < T → dropAt gross cost s d + stop < dropAt gross cost s T) ↔
+    stop < (gross : Int) - cost := by
+  constructor
+  · intro h
+    have hLast := h (T - 1) (T - 1) (by omega) (by omega)
+    have one : T - (T - 1) = 1 := by omega
+    simpa [dropAt, one] using hLast
+  · intro h s d hsd hd
+    have gap := (perStripe_relay_payword_forwarding_ic T gross cost hMargin s
+      (by omega)).2.2 d hsd (by omega)
+    have bound := Int.mul_le_mul_of_nonneg_right
+      (show (1 : Int) ≤ ((T - d : Nat) : Int) by omega)
+      (show (0 : Int) ≤ (gross : Int) - cost by omega)
+    rw [Int.one_mul] at bound
+    omega
+
+/-- For a nonempty stream with positive margins, the second mover's loss must strictly
+    exceed its one-stripe saving. Equality leaves it indifferent on the last stripe. -/
+theorem strictPaywordExchange_iff (order : TickOrder) (T value tick fwd payerLoss relayLoss : Nat)
+    (hT : 0 < T) (hValue : tick < value) (hPay : fwd < tick) :
+    StrictPaywordExchange order T value tick fwd payerLoss relayLoss ↔
+    match order with
+    | .payBefore => fwd < relayLoss
+    | .payAfter => tick < payerLoss := by
+  unfold StrictPaywordExchange
+  rw [prefers_completion_iff T value tick _ hT hValue, prefers_completion_iff T tick fwd _ hT hPay]
+  cases order <;> simp only [payerStop, relayStop] <;> omega
+
+/-- When stopping after receiving service would cost the payer more than the price,
+    the payer strictly prefers paying at every delivery node. This supplies the conditional
+    release assumed by the relay's original backward-induction calculation. -/
+theorem payAfter_supports_relayValue (T value tick fwd payerLoss : Nat)
+    (hT : 0 < T) (hValue : tick < value) (hPay : fwd < tick) (hLoss : tick < payerLoss) :
+    StrictPaywordExchange .payAfter T value tick fwd payerLoss 0 ∧
+    ∀ s, s ≤ T → relayValue T tick fwd s = dropAt tick fwd s T := by
+  exact ⟨(strictPaywordExchange_iff .payAfter T value tick fwd payerLoss 0 hT hValue hPay).mpr hLoss,
+    fun s hs => (perStripe_relay_payword_forwarding_ic T tick fwd hPay s hs).1⟩
+
+/-! ### B3.2. Meter exposure
+
+`onion/crates/dregg-onion/src/relay_pay.rs` counts admitted cells. `HopPayer::on_cell_sent`
+emits a tick on each full batch sent. Sending, delivery, and the relay verifying the tick
+are separate events. The following projection of `RelayBandwidthGate` tracks only accepted
+admissions and advances of the highest verified tick for a single session. Unchanged
+counters need no step. Counters use natural numbers within their implementation ranges. -/
+
+inductive HopMeter (cellsPerTick window : Nat) : Nat → Nat → Prop where
+  | start : HopMeter cellsPerTick window 0 0
+  | admit {cells highest} : HopMeter cellsPerTick window cells highest →
+      cells + 1 - highest * cellsPerTick ≤ window →
+      HopMeter cellsPerTick window (cells + 1) highest
+  | voucher {cells highest next} : HopMeter cellsPerTick window cells highest →
+      highest < next → HopMeter cellsPerTick window cells next
+
+/-- Even permanent refusal to pay leaves at most `max_unpaid_cells` uncovered in this
+    session. This bounds the forwarding cost of those cells at a given per-cell cost. -/
+theorem hop_unpaid_exposure {cellsPerTick window cells highest : Nat}
+    (h : HopMeter cellsPerTick window cells highest) (cellCost : Nat) :
+    cells - highest * cellsPerTick ≤ window ∧
+    (cells - highest * cellsPerTick) * cellCost ≤ window * cellCost := by
+  have bound : cells - highest * cellsPerTick ≤ window := by
+    induction h with
+    | start => simp
+    | admit _ guard _ => exact guard
+    | voucher _ advance ih =>
+      exact Nat.le_trans (Nat.sub_le_sub_left (Nat.mul_le_mul_right _ (Nat.le_of_lt advance)) _) ih
+  exact ⟨bound, Nat.mul_le_mul_right _ bound⟩
+
+/-- The prepaid blind relay bills before forwarding (`blind_relay_pay.rs`). A payer who
+    releases at most one tick ahead of completed service risks at most one tick's price.
+    This pacing condition is extra. A prepaid channel can admit several vouchers. -/
+theorem paced_prepayment_exposure (released completed tick : Nat)
+    (pace : released ≤ completed + 1) :
+    (released - completed) * tick ≤ tick := by
+  simpa using Nat.mul_le_mul_right tick (show released - completed ≤ 1 by omega)
 
 end Dreggference.AvailabilityAndIcGames
 
