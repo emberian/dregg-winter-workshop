@@ -138,7 +138,7 @@ def compile_plan():
     assert nreg < 3000
 
 
-def serialize():
+def serialize(limit=784):
     # Allocate the physical register file offline. A dead argument can be
     # overwritten by the result of that product. The first write to a
     # register always assigns it, later writes XOR into the same slot.
@@ -171,16 +171,152 @@ def serialize():
             regs[dst] = free.pop()
         buf.extend(struct.pack("<H", regs[dst] | (0x8000 if first else 0)))
         buf.extend(payload)
+    assert size <= limit
     print(f"Live registers: {size}")
     return bytes(buf)
 
 
+def rank_pairs(edges):
+    """Sparse F2 matrix as a sum of outer products, one per pivot.
+
+    Subtracting the outer product of a pivot column and row clears both
+    simultaneously. A small rectangle usually creates less fill.
+    """
+    rows, cols = defaultdict(set), defaultdict(set)
+    for i, j in edges:
+        rows[i].add(j)
+        cols[j].add(i)
+    while rows:
+        x, y = min(((x, y) for x in rows for y in rows[x]),
+                   key=lambda p: (len(rows[p[0]]) * len(cols[p[1]]), p))
+        a, b = rows[x], cols[y]
+        yield tuple(sorted(b)), tuple(sorted(a))
+        for i in b:
+            rows[i] = rows[i] ^ a
+            if not rows[i]:
+                del rows[i]
+        for j in a:
+            cols[j] = cols[j] ^ b
+            if not cols[j]:
+                del cols[j]
+
+
+def dot(edges):
+    dst = new()
+    for lhs, rhs in rank_pairs(edges):
+        mul(lhs, rhs, dst)
+    return dst
+
+
+def sbf_shifts(ops):
+    # Shift by one bit either stays inside a byte, or crosses one
+    # byte boundary. Only the 3-bit selectors for each half are needed.
+    # Three equality factors instead of dotting all eight selectors.
+    # XORing the half-table with bit i set recovers coordinate i.
+    def equal(x, y):
+        factors = [[7] + [base + j for base in (x, y) for j in range(8) if j & mask]
+                   for mask in (1, 2, 4)]
+        return mul(mul(*factors[:2]), factors[2])
+
+    low = equal(424, 432)
+    carry = dot([(440 + j, 448 + j - 1) for j in range(1, 8)])
+    same = equal(440, 448)
+    inc = dot([(424 + j, 432 + j - 1) for j in range(1, 8)])
+    shifted = mul(inc, same)
+    mul(mul(424, 439), carry, shifted)
+    last = mul(439, 455)
+    top = mul(8, last)
+    out = {(3, 63): last, (2, 63): top, (1, 1): shifted,
+           (1, 8): mul(low, carry), (0, 0): mul(low, same)}
+    for tag, n in sorted(ops - out.keys()):
+        if tag == 5 and (2, n) in out and (1, 64 - n) in out:
+            out[tag, n] = (out[2, n], out[1, 64 - n])
+            continue
+        assert tag in (1, 2, 5) and n % 8 == 0
+        hi = new()
+        for j in range(8):
+            k = j + (-n if tag == 1 else n) // 8
+            if tag == 5:
+                k %= 8
+            if 0 <= k < 8:
+                mul(440 + j, 448 + k, hi)
+        out[tag, n] = mul(low, hi)
+    return out
+
+
+def reduce_axis(terms):
+    """For fixed x factor the active pairs (y, destination).
+    Group the resulting y sums before the next pass, exchanging the axes.
+    """
+    grouped = defaultdict(list)
+    for (x, y), active in terms.items():
+        grouped[x].extend((y, dst) for dst in active)
+    out = {}
+    for x, edges in sorted(grouped.items()):
+        for ys, active in rank_pairs(edges):
+            mask = set()
+            for y in ys:
+                mask.symmetric_difference_update(y)
+            key = tuple(sorted(mask)), x
+            assert mask and key not in out
+            out[key] = active
+    return out
+
+
+def compile_sbf():
+    constants, matrix = decode()
+    ops = sbf_shifts({(tag, n) for side, tag, n in matrix})
+    cside = [new() for _ in range(3)]
+    for (side, value), rows in sorted(constants.items()):
+        v = dot([(200 + (i >> 6), 136 + (i & 63)) for i in rows])
+        mul(v, [8 + j for j in range(64) if value >> j & 1], cside[side])
+
+    # For each high row/word pair H, factor its incidence matrix over
+    # middle pairs M and destinations (op, low pair). A second pass
+    # combines H's that now use identical sums of M's. Finally, each
+    # operation needs just the rank of the residual low-by-product map.
+    # The paired selectors are themselves six-bit equality tables.
+    low = range(72, 136)
+    mid = range(328, 392)
+    terms = defaultdict(list)
+    for item, entries in sorted(matrix.items()):
+        for i, w in sorted(entries):
+            assert w < 4096  # the 13th word coordinate always selects zero
+            h = (i >> 6, w >> 6)
+            m = mid[(i & 56) + (w >> 3 & 7)]
+            terms[(h,), (m,)].append((item, low[(i & 7) * 8 + (w & 7)]))
+
+    terms = reduce_axis(reduce_axis(terms))
+    high = {}
+    tail = defaultdict(list)
+    for (hs, ms), keys in sorted(terms.items()):
+        for i, w in hs:
+            if (i, w) not in high:
+                high[i, w] = mul(200 + i, 264 + w)
+        v = mul([high[h] for h in hs], ms)
+        for item, l in keys:
+            tail[item].append((l, v))
+
+    wside = [new() for _ in range(3)]
+    for (side, tag, n), edges in sorted(tail.items()):
+        mul(dot(edges), ops[tag, n], wside[side])
+
+    for dst, (a, b, c) in enumerate([cside, wside], 1):
+        bc = mul(c, 6)
+        abc = mul([b, bc], 6)
+        mul([a, abc], 7, dst)
+
+
 if __name__ == "__main__":
-    compile_plan()
-    data = serialize()
-    print(f"{nreg} registers, {len(plan)} products, {len(data)} bytes")
-    path = HERE / "jsp2.bin"
-    if sys.argv[1:] == ["--write"]:
-        path.write_bytes(data)
-    else:
-        assert path.read_bytes() == data, "stale JSP2 contraction"
+    for compiler, filename, limit in [(compile_plan, "jsp2.bin", 784),
+                                       (compile_sbf, "jsp2_sbf.bin", 991)]:
+        plan.clear()
+        nreg = 456
+        compiler()
+        data = serialize(limit)
+        print(f"{filename}: {nreg} registers, {len(plan)} products, {len(data)} bytes")
+        path = HERE / filename
+        if sys.argv[1:] == ["--write"]:
+            path.write_bytes(data)
+        else:
+            assert path.read_bytes() == data, f"stale JSP2 contraction: {filename}"

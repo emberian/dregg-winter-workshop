@@ -7,27 +7,30 @@
 //! binary coefficients in the wire polynomial basis.
 
 use crate::field::{Ext5 as E, SlabExt};
-use crate::row_tree::suffix::{tower_element, wire_word};
+use crate::row_tree::suffix::{tower_word, wire_word};
 
 // Scratch in 40-byte units. The first 256 cells hold a partial column equality
 // table and are reused after transposition. The cursor is program-owned.
 const SUM: usize = 368;
-const LAMBDA: usize = SUM + 320;
-const CURSOR: usize = (LAMBDA + 32) * 40;
+const MAP: usize = SUM + 320;
+pub(crate) const MAP_OFFSET: usize = MAP * 40;
+pub(crate) const MAP_BYTES: usize = 258 * 40;
+const IMAGES: usize = MAP + 258;
+const CURSOR: usize = (IMAGES + 160) * 40;
 pub const SCRATCH: usize = CURSOR + 8;
+const _: () = assert!(IMAGES * 40 == MAP_OFFSET + MAP_BYTES);
 const ROW: usize = 0;
-const POWERS: usize = 256;
-const STRIDES: usize = POWERS + 64;
+const STRIDES: usize = 320;
 const CORRECTIONS: usize = ROW + 32;
 const SEEDS: usize = 192;
 const ACC: usize = SEEDS + 5;
 const CARRIES: usize = ACC + 1;
 const BANK: usize = CARRIES + 64;
 const TEMP: usize = 333;
-// After seeds(), CARRIES and BANK may safely overlap dead POWERS.
+// The 32 permuted rows stay in TEMP for all five carry passes.
 const _: () = {
     assert!(CORRECTIONS + 160 <= SEEDS);
-    assert!(SEEDS + 5 <= POWERS);
+    assert!(SEEDS + 5 <= STRIDES);
     assert!(BANK + 8 <= SUM);
     assert!(STRIDES + 5 <= TEMP);
     assert!(TEMP + 32 <= SUM);
@@ -58,20 +61,7 @@ fn permute_row(i: usize) -> usize {
     i ^ ((i & 3) << 3)
 }
 
-#[inline(never)]
-fn expand(b: &mut [u8], base: usize, coords: &[E]) {
-    set(b, base, E::ONE);
-    for (k, &r) in coords.iter().enumerate() {
-        let m = r.pre_mul();
-        let n = 1 << k;
-        for j in 0..n {
-            let x = get(b, base + j);
-            let hi = E::pre_mul_apply(&m, x);
-            set(b, base + j, x ^ hi);
-            set(b, base + n + j, hi);
-        }
-    }
-}
+use crate::row_stage::expand_eq as expand;
 
 // Every 4-bit index selects an XOR of these four terms. The zero
 // entry is never overwritten and remains zero across calls.
@@ -86,106 +76,137 @@ fn subsets(tab: &mut [E; 16], source: &[u8], offset: usize) {
     }
 }
 
-#[inline(always)]
-fn gather(b: &mut [u8], base: usize, tab: &[E; 16], [a, d, e, f]: [u64; 4]) {
-    // Gather 16 nibbles in parallel. Each nibble selects one
-    // subset. Four passes account for all 64 coefficient bits.
+// Fuse two independent four-bit gathers into one destination write.
+#[inline(never)]
+fn gather(b: &mut [u8], base: usize, tab: &[[E; 16]; 2], sel: [u64; 8]) {
     const M: u64 = 0x1111_1111_1111_1111;
     for k in 0..4 {
-        let mut masks =
-            ((a >> k) & M) | (((d >> k) & M) << 1) | (((e >> k) & M) << 2) | (((f >> k) & M) << 3);
+        let mix = |i: usize| {
+            ((sel[i] >> k) & M)
+                | (((sel[i + 1] >> k) & M) << 1)
+                | (((sel[i + 2] >> k) & M) << 2)
+                | (((sel[i + 3] >> k) & M) << 3)
+        };
+        let mut a = mix(0);
+        let mut d = mix(4);
         for t in 0..16 {
-            add(b, base + 4 * t + k, tab[(masks & 15) as usize]);
-            masks >>= 4;
+            add(
+                b,
+                base + 4 * t + k,
+                tab[0][(a & 15) as usize] ^ tab[1][(d & 15) as usize],
+            );
+            a >>= 4;
+            d >>= 4;
         }
     }
 }
 
-// For every basis bit k, XOR all Y[j] selected by bit k of the permuted
-// column equality. Four adjacent Y entries share a 16-element subset table.
-// The 56 skipped columns are zero, but their coordinates were still used.
+// Adjacent input pairs differ only in their high coordinate. 72 and
+// 128 are both multiples of eight, so no group sees the omitted slots.
 #[inline(never)]
 fn transpose(b: &mut [u8], y: &[u8], start: usize, end: usize, high: E) {
     let m = high.pre_mul();
-    let mut tab = [E::ZERO; 16];
-    for j in (start..end).step_by(4) {
+    let mut tab = [[E::ZERO; 16]; 2];
+    for j in (start..end).step_by(8) {
         let col = if j < 72 { j } else { j + 56 };
-        subsets(&mut tab, y, j);
-        // The high coordinate is the physical low bit. Expand its
-        // sibling pair in registers and skip all 28 omitted pairs.
-        let a = get(b, col >> 1);
-        let d = get(b, (col >> 1) + 1);
-        let ah = E::pre_mul_apply(&m, a);
-        let dh = E::pre_mul_apply(&m, d);
-        let sel = [a ^ ah, ah, d ^ dh, dh];
+        subsets(&mut tab[0], y, j);
+        subsets(&mut tab[1], y, j + 4);
+        let mut sel = [E::ZERO; 8];
+        for i in 0..4 {
+            let a = get(b, (col >> 1) + i);
+            let h = E::pre_mul_apply(&m, a);
+            sel[2 * i] = a ^ h;
+            sel[2 * i + 1] = h;
+        }
         for l in 0..5 {
-            gather(b, SUM + 64 * l, &tab, sel.map(|x| wire_word(x.0[l])));
+            gather(
+                b,
+                SUM + 64 * l,
+                &tab,
+                core::array::from_fn(|i| wire_word(sel[i].0[l])),
+            );
         }
     }
 }
 
+// For each of sixteen nibbles, store every XOR of its four alpha
+// powers. The 64 powers for a single GF64 limb suffice for both the
+// initial lane claim and the final direct contraction. Keep map output
+// in polynomial basis so multiplying by X costs one shift and a mask.
 #[inline(never)]
-fn powers(b: &mut [u8], alpha: E) {
-    // Only 64 successive powers are required. Multiplication by X
-    // contributes a correction D for each overflowing polynomial limb.
-    let m = alpha.pre_mul();
+pub(crate) fn phi_table(out: &mut [u8], alpha: E) {
     let mut p = E::ONE;
-    for i in 0..64 {
-        set(b, POWERS + i, p);
-        p = E::pre_mul_apply(&m, p);
+    let step = alpha.pre_mul();
+    for t in 0..16 {
+        set(out, 16 * t, E::ZERO);
+        for k in 0..4 {
+            let v = E(p.0.map(wire_word));
+            for j in 0..1 << k {
+                let sum = get(out, t * 16 + j) ^ v;
+                set(out, t * 16 + j + (1 << k), sum);
+            }
+            let next = 4 * t + k + 1;
+            p = if next == 1 {
+                alpha
+            } else if next % 2 == 0 {
+                // The singleton for alpha^(next/2) is already in the map.
+                let half = next / 2;
+                let cell = (half / 4) * 16 + (1 << (half % 4));
+                E(get(out, cell).0.map(tower_word)).square()
+            } else {
+                E::pre_mul_apply(&step, p)
+            };
+        }
     }
-    let d = p ^ get(b, POWERS + 4) ^ get(b, POWERS + 3) ^ alpha ^ E::ONE;
-    set(b, STRIDES, p);
-    set(b, STRIDES + 1, d);
+    // Low terms of X^64 + X^4 + X^3 + X + 1 are the two nibbles of 0x1b.
+    let defect = p ^ E((get(out, 11) ^ get(out, 17)).0.map(tower_word));
+    set(out, 256, p);
+    set(out, 257, defect);
 }
 
 #[inline(never)]
-fn corrections(b: &mut [u8]) {
-    let p = get(b, STRIDES);
-    let d = get(b, STRIDES + 1);
-    let mut stride = E::ONE;
-    for l in 0..5 {
+pub(crate) fn phi_limb(out: &[u8], mut word: u64) -> E {
+    let mut x = E::ZERO;
+    for t in 0..16 {
+        x ^= get(out, t * 16 + (word as usize & 15));
+        word >>= 4;
+    }
+    x
+}
+
+#[inline(never)]
+fn corrections(b: &mut [u8], weights: &[u8], start: usize, end: usize) {
+    let p = get(b, MAP + 256);
+    let d = get(b, MAP + 257);
+    let mut stride = if start == 0 {
+        E::ONE
+    } else {
+        get(b, STRIDES + start)
+    };
+    for l in start..end {
         set(b, STRIDES + l, stride);
         let factor = (d * stride).pre_mul();
         for i in 0..32 {
-            let c = E::pre_mul_apply(&factor, get(b, LAMBDA + i));
+            let c = E::pre_mul_apply(&factor, get(weights, i));
             set(b, CORRECTIONS + l * 32 + i, c);
         }
         stride *= p;
     }
+    set(b, STRIDES + end, stride);
 }
 
 #[inline(never)]
-fn seeds(b: &mut [u8]) {
+fn seeds(b: &mut [u8], weights: &[u8]) {
     // Apply phi to individual 64-bit limbs before recombining. Multiplying
     // a row by Y only permutes and XORs whole limbs, so we can rotate the
     // five weighted limb sums instead of evaluating phi five times.
     let mut sums = [E::ZERO; 5];
     for i in 0..32 {
-        let poly = E(get(b, ROW + permute_row(i)).0.map(wire_word));
-        set(b, TEMP + i, poly);
-    }
-    for i in 0..32 {
-        set(b, ROW + i, get(b, TEMP + i));
-    }
-    // The 16 selectors use the same nibble power table across all rows.
-    // Reuse the correction cells until the weighted seed sums are ready.
-    b[CORRECTIONS * 40..SEEDS * 40].fill(0);
-    let mut tab = [E::ZERO; 16];
-    for n in 0..16 {
-        subsets(&mut tab, b, POWERS + 4 * n);
-        for j in 0..160 {
-            let x = u64::from_le_bytes(b[8 * j..8 * j + 8].try_into().unwrap());
-            add(b, CORRECTIONS + j, tab[((x >> (4 * n)) & 15) as usize]);
-        }
-    }
-    for i in 0..32 {
-        let lambda = get(b, LAMBDA + i).pre_mul();
+        let lambda = get(weights, i).pre_mul();
         for (l, v) in sums.iter_mut().enumerate() {
-            *v ^= E::pre_mul_apply(&lambda, get(b, CORRECTIONS + 5 * i + l));
+            *v ^= E::pre_mul_apply(&lambda, get(b, IMAGES + 5 * i + l));
         }
     }
-    corrections(b);
     for l in 0..5 {
         let mut seed = sums[0];
         for (k, &x) in sums.iter().enumerate().skip(1) {
@@ -196,20 +217,20 @@ fn seeds(b: &mut [u8]) {
         sums = [e, a, b ^ e, c, d];
     }
     set(b, ACC, E::ZERO);
-    b[BANK * 40..(BANK + 8) * 40].fill(0);
 }
 
 #[inline(never)]
 fn carries(b: &mut [u8]) {
     b[CARRIES * 40..BANK * 40].fill(0);
-    let mut tab = [E::ZERO; 16];
-    for i in (0..32).step_by(4) {
-        let sel = core::array::from_fn::<_, 4, _>(|j| get(b, ROW + i + j));
+    let mut tab = [[E::ZERO; 16]; 2];
+    for i in (0..32).step_by(8) {
+        let sel = core::array::from_fn::<_, 8, _>(|j| get(b, TEMP + i + j));
         for (j, &row) in sel.iter().enumerate() {
-            set(b, ROW + i + j, mul_y(row));
+            set(b, TEMP + i + j, mul_y(row));
         }
         for k in 0..5 {
-            subsets(&mut tab, b, CORRECTIONS + k * 32 + i);
+            subsets(&mut tab[0], b, CORRECTIONS + k * 32 + i);
+            subsets(&mut tab[1], b, CORRECTIONS + k * 32 + i + 4);
             // Bit 63-t is the overflow during multiplication of X^t*x
             // by X. X^64 = X^4+X^3+X+1, so the first overflows can
             // contribute again after 60, 61 or 63 shifts. A third
@@ -224,20 +245,17 @@ fn carries(b: &mut [u8]) {
 }
 
 #[inline(never)]
-fn limb(b: &mut [u8], alpha: E, l: usize, first: usize, last: usize) {
+fn limb(b: &mut [u8], alpha: E, l: usize) {
     let m = alpha.pre_mul();
     let mut image = get(b, SEEDS + l);
     let mut acc = get(b, ACC);
-    if first == 0 {
-        carries(b);
-        acc ^= image * get(b, SUM + 64 * l);
-    }
-    for k in first.max(1)..last {
+    carries(b);
+    acc ^= image * get(b, SUM + 64 * l);
+    for k in 1..64 {
         image = E::pre_mul_apply(&m, image) ^ get(b, CARRIES + 64 - k);
         acc ^= image * get(b, SUM + 64 * l + k);
     }
     set(b, ACC, acc);
-    set(b, SEEDS + l, image);
 }
 
 #[inline(always)]
@@ -250,8 +268,19 @@ fn projection(y: &[u8], k: usize) -> E {
 #[inline(never)]
 fn bank_rows(b: &mut [u8], bank: &[u8], y: &[u8], start: usize, end: usize) {
     for slot in start..end {
-        let mut weight = tower_element(bank[40 * slot..40 * slot + 40].try_into().unwrap());
+        let mut weight = get(bank, slot);
         let mut j = 5 * slot;
+        // Most slots never reach a padding break. Use five consecutive
+        // reads at stride 2 with a single address calculation.
+        if j % 192 <= 187 {
+            let at = 2 * (64 + j % 192) + ((j / 192) & 1) - 56;
+            let mut v = get(y, at + 8);
+            for i in (0..4).rev() {
+                v = mul_y(v) ^ get(y, at + 2 * i);
+            }
+            add(b, BANK + j / 384, weight * v);
+            continue;
+        }
         let end = j + 5;
         while j < end {
             let pair = j / 384;
@@ -272,69 +301,82 @@ fn bank_rows(b: &mut [u8], bank: &[u8], y: &[u8], start: usize, end: usize) {
     }
 }
 
-/// Advance one deterministic slice. Scratch starts zeroed and must remain
+/// Reuse the bind budget to expand the low eight column bits
+/// before sampling Y. The prefix retains its 64-power map here too.
+pub(crate) fn init(scratch: &mut [u8], z: &[E; 14]) {
+    // Row factors and phi images depend only on z and the bind coin.
+    // Store them ahead of the transposition, which rewrites slots 0..256.
+    expand(scratch, ROW, &z[9..]);
+    for i in 0..32 {
+        let poly = E(get(scratch, ROW + permute_row(i)).0.map(wire_word));
+        set(scratch, TEMP + i, poly);
+        for l in 0..5 {
+            let image = phi_limb(&scratch[MAP_OFFSET..], poly.0[l]);
+            set(scratch, IMAGES + 5 * i + l, E(image.0.map(tower_word)));
+        }
+    }
+    expand(scratch, 0, &z[..8]);
+    scratch[BANK * 40..(BANK + 8) * 40].fill(0);
+    scratch[SUM * 40..MAP_OFFSET].fill(0);
+    scratch[CURSOR..SCRATCH].fill(0);
+}
+
+/// Advance one deterministic slice. Scratch must be initialized by init() and remain
 /// private to the verifier while all inputs remain frozen. Inputs are the
-/// last 14 evaluation coordinates, the five row challenges, the two bind
-/// coins, 578 polynomial-basis slot coefficients and 456 tower-basis Y
+/// last 14 evaluation coordinates, the 32 derived row weights, the two bind
+/// coins, 578 tower-basis slot coefficients and 456 tower-basis Y
 /// entries. Both byte arrays are little endian. None means malformed,
 /// Some(None) means more work, Some(Some(value)) gives the final dot product.
 #[inline(always)]
 pub fn step(
     scratch: &mut [u8],
     z: &[E; 14],
-    point: &[E; 5],
+    weights: &[u8],
     eta: E,
     alpha: E,
     bank: &[u8],
     y: &[u8],
 ) -> Option<Option<E>> {
-    if bank.len() != 578 * 40 || y.len() != 456 * 40 {
+    if weights.len() != 32 * 40 || bank.len() != 578 * 40 || y.len() != 456 * 40 {
         return None;
     }
     let (b, cursor) = scratch.get_mut(..SCRATCH)?.split_at_mut(CURSOR);
-    let step = u64::from_le_bytes(cursor.try_into().ok()?) as usize;
+    let step = (u64::from_le_bytes(cursor.try_into().ok()?) as usize).checked_add(1)?;
     match step {
-        0 => {
-            expand(b, LAMBDA, point);
-            expand(b, 0, &z[..8]);
-            b[SUM * 40..LAMBDA * 40].fill(0);
-            powers(b, alpha);
+        1 => {
+            transpose(b, y, 0, 232, z[8]);
+            corrections(b, weights, 0, 2);
+            bank_rows(b, bank, y, 0, 72);
         }
-        1..=2 => {
-            let j = (step - 1) * 228;
-            transpose(b, y, j, j + 228, z[8]);
+        2 => {
+            transpose(b, y, 232, 456, z[8]);
+            corrections(b, weights, 2, 5);
+            bank_rows(b, bank, y, 72, 128);
         }
         3 => {
-            expand(b, ROW, &z[9..]);
-            seeds(b);
+            seeds(b, weights);
+            limb(b, alpha, 0);
+            limb(b, alpha, 1);
+            bank_rows(b, bank, y, 128, 136);
         }
-        // Split the middle limb across the two cranks. Its image
-        // and carry table continue unchanged at the boundary.
         4 => {
-            limb(b, alpha, 0, 0, 64);
-            limb(b, alpha, 1, 0, 64);
-            limb(b, alpha, 2, 0, 22);
+            limb(b, alpha, 2);
+            limb(b, alpha, 3);
+            limb(b, alpha, 4);
+            bank_rows(b, bank, y, 136, 148);
         }
         5 => {
-            limb(b, alpha, 2, 22, 64);
-            limb(b, alpha, 3, 0, 64);
-            limb(b, alpha, 4, 0, 64);
-        }
-        6..=7 => {
-            let j = (step - 6) * 289;
-            bank_rows(b, bank, y, j, j + 289);
-            if step == 7 {
-                let mut sum = E::ZERO;
-                for i in 0..8 {
-                    sum ^= get(b, BANK + i) * get(b, LAMBDA + permute_row(i));
-                }
-                cursor.copy_from_slice(&8u64.to_le_bytes());
-                return Some(Some(get(b, ACC) ^ eta * sum));
+            bank_rows(b, bank, y, 148, 578);
+            let mut sum = E::ZERO;
+            for i in 0..8 {
+                sum ^= get(b, BANK + i) * get(weights, permute_row(i));
             }
+            cursor.copy_from_slice(&5u64.to_le_bytes());
+            return Some(Some(get(b, ACC) ^ eta * sum));
         }
         _ => return None,
     }
-    cursor.copy_from_slice(&((step + 1) as u64).to_le_bytes());
+    cursor.copy_from_slice(&(step as u64).to_le_bytes());
     Some(None)
 }
 
@@ -363,7 +405,7 @@ mod tests {
         for w in bank.chunks_exact_mut(40).chain(y.chunks_exact_mut(40)) {
             w.copy_from_slice(&draw().to_bytes());
         }
-        let point = core::array::from_fn(|_| draw());
+        let point: [E; 5] = core::array::from_fn(|_| draw());
         let z = core::array::from_fn(|_| draw());
         let eta = draw();
         let alpha = draw();
@@ -390,7 +432,7 @@ mod tests {
             weights[col] ^= lambda[row] * image;
         }
         for (slot, bytes) in bank.as_chunks::<40>().0.iter().enumerate() {
-            let mut c = tower_element(bytes);
+            let mut c = E::from_bytes(bytes);
             for k in 5 * slot..5 * slot + 5 {
                 let i = 256 * (k / 192) + 64 + k % 192;
                 let row = (i >> 9) ^ (((i >> 9) & 3) << 3);
@@ -403,13 +445,19 @@ mod tests {
             sum ^ get(&y, j) * weights[if j < 72 { j } else { j + 56 }]
         });
         let mut scratch = vec![0; SCRATCH];
-        assert!(step(&mut scratch, &z, &point, eta, alpha, &bank[1..], &y).is_none());
+        let mut weights = [0u8; 32 * 40];
+        for (i, x) in lambda.into_iter().enumerate() {
+            set(&mut weights, i, x);
+        }
+        phi_table(&mut scratch[MAP_OFFSET..], alpha);
+        init(&mut scratch, &z);
+        assert!(step(&mut scratch, &z, &weights, eta, alpha, &bank[1..], &y).is_none());
         loop {
-            if let Some(actual) = step(&mut scratch, &z, &point, eta, alpha, &bank, &y).unwrap() {
+            if let Some(actual) = step(&mut scratch, &z, &weights, eta, alpha, &bank, &y).unwrap() {
                 assert_eq!(actual, expected);
                 break;
             }
         }
-        assert!(step(&mut scratch, &z, &point, eta, alpha, &bank, &y).is_none());
+        assert!(step(&mut scratch, &z, &weights, eta, alpha, &bank, &y).is_none());
     }
 }

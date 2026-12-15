@@ -156,7 +156,6 @@ fn residual(proof: &[u8], buf: &mut [u8], from: usize, to: usize) {
         if let Some(at) = send(i) {
             value ^= c * lift(proof, at);
         }
-        wire(c).write_le(buf, 40 * (i + 1));
     }
     if to == SLOTS {
         value = wire(value);
@@ -209,7 +208,7 @@ fn reduce(phase: u8, frames: &[u8], proof: &[u8], scratch: &mut [u8]) -> Option<
 }
 
 /// Supply verifier-owned, initially zeroed scratch. On completion, the
-/// first 579 wire elements are the residual followed by 578 coefficients.
+/// wire residual is followed by 578 native tower coefficients.
 #[inline(never)]
 pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -> Option<bool> {
     if statement.len() != 509 || proof.len() < 23384 || frames.len() != 264 * 64 {
@@ -218,35 +217,28 @@ pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -
     let s = scratch.get_mut(..SCRATCH)?;
     let phase = s[CURSOR];
     let done = match phase {
-        0 => {
-            let last = word::step(statement, frames, &mut s[WORK..WORK + word::SCRATCH])?;
-            if last {
-                // Group the tail of the WordAnd plan with layer zero.
-                if keccak::step(
-                    frames,
-                    &mut s[WORK + word::SCRATCH..WORK + word::SCRATCH + keccak::SCRATCH],
-                )? {
-                    return None;
-                }
-            }
-            last
-        }
+        0 => word::step(statement, frames, &mut s[WORK..WORK + word::SCRATCH])?,
         1 => keccak::step(
             frames,
             &mut s[WORK + word::SCRATCH..WORK + word::SCRATCH + keccak::SCRATCH],
         )?,
         2 => pointer::step(frames, &mut s[WORK + word::SCRATCH + keccak::SCRATCH..])?,
-        3..=7 => {
+        3..=6 => {
             if phase <= 5 {
                 reduce(phase, frames, proof, s)?;
             }
-            // The first 51 cubic slots are final after phase 3. Later
-            // Keccak/pointer layers cannot touch them and the first
-            // batch contribution is slot 95. Contract and convert
-            // these slots early, without replaying their padded sends.
-            const CUTS: [usize; 6] = [0, 28, 51, 110, 370, SLOTS];
-            let i = usize::from(phase - 3);
-            residual(proof, s, CUTS[i], CUTS[i + 1]);
+            // Seal a coefficient before using it in the public dot.
+            // Batch still writes 95, 138, 519 and 538..578 in phase 5.
+            // Contract the intervening 139..249 while those are pending.
+            match phase {
+                3 => residual(proof, s, 0, 95),
+                4 => residual(proof, s, 139, 249),
+                5 => {
+                    residual(proof, s, 95, 139);
+                    residual(proof, s, 249, 345);
+                }
+                _ => residual(proof, s, 345, SLOTS),
+            }
             true
         }
         _ => return None,
@@ -254,7 +246,7 @@ pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -
     if done {
         s[CURSOR] += 1;
     }
-    Some(phase == 7)
+    Some(phase == 6)
 }
 
 /// Differential against the native bank before expanding each coefficient
@@ -293,7 +285,7 @@ fn reconstructed_bank_matches_native() {
         for i in 0..SLOTS {
             let first = 1040 + i * 5 * 48;
             assert_eq!(
-                &bank[40 * (i + 1)..40 * (i + 2)],
+                &wire(get(&bank, i + 1)).to_bytes(),
                 &expected[first..first + 40],
                 "slot {i}"
             );

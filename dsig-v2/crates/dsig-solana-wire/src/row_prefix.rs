@@ -5,11 +5,11 @@
 //!
 //! All calls share a verifier-owned scratch buffer and immutable inputs.
 //! The wire uses the polynomial basis throughout, including on hashing.
-//! Only arithmetic and PrefixResult use the Solana tower.
+//! The arithmetic bank coefficients and cached terminal inputs stay in the Solana tower.
 
 use crate::field::{Ext5, SlabExt};
 use crate::keccak::Keccak256Oracle;
-use crate::row_tree::suffix::{Boundary, Schedule, tower_element, tower_word};
+use crate::row_tree::suffix::{Boundary, Schedule, tower_element, tower_word, wire_word};
 
 pub const FRAMES_BYTES: usize = 264 * 64;
 pub const SCRATCH_BYTES: usize = 160_000;
@@ -315,6 +315,9 @@ pub fn replay(
     if t.cursor != FRAMES_BYTES {
         return None;
     }
+    // The lane equation needs only the replayed draws and public messages.
+    // Reject inconsistent openings before committing to the bank cranks.
+    check_lanes(frames, proof, buf)?;
     scratch[META + 1] = tier(schedule);
     scratch[META] = 1;
     Some(())
@@ -351,7 +354,7 @@ fn expand(
     p.word(2890);
     let mut idx = 64u64;
     for coeff in bank[40..].chunks_exact(40) {
-        let mut v = Ext5::read_le(coeff, 0);
+        let mut v = Ext5(Ext5::read_le(coeff, 0).0.map(wire_word));
         if v.is_zero() {
             return None;
         }
@@ -405,50 +408,33 @@ fn check_lanes(frames: &[u8], proof: &[u8], work: &mut [u8]) -> Option<()> {
     (Ext5::read_le(work, 0) == lift(proof, 23344)).then_some(())
 }
 
-/// Transpose a 64x64 bit matrix in wire basis, swapping one row/column
-/// address bit per pass. Exchanging the bases before this would give a
-/// different functional.
+/// After exchanging the two binary sums, each wire lane i contributes
+/// X^i * phi(lane). Horner in X uses the wire reduction 0x1b. Across
+/// limbs the stride is alpha^64, with ordinary tower arithmetic there.
 #[inline(never)]
-fn transpose(proof: &[u8], limb: usize, out: &mut [u64; 64]) {
-    for (j, word) in out.iter_mut().enumerate() {
-        let start = 23392 + 40 * j + 8 * limb;
-        *word = u64::from_le_bytes(proof[start..start + 8].try_into().unwrap());
-    }
-    for (d, mask) in [
-        (1, 0x5555_5555_5555_5555u64),
-        (2, 0x3333_3333_3333_3333),
-        (4, 0x0f0f_0f0f_0f0f_0f0f),
-        (8, 0x00ff_00ff_00ff_00ff),
-        (16, 0x0000_ffff_0000_ffff),
-        (32, 0x0000_0000_ffff_ffff),
-    ] {
-        for j in 0..64 {
-            if j & d == 0 {
-                let x = ((out[j] >> d) ^ out[j + d]) & mask;
-                out[j] ^= x << d;
-                out[j + d] ^= x;
-            }
-        }
-    }
-}
-
-#[inline(never)]
-fn scalar(proof: &[u8], bank: &[u8], eta: Ext5, alpha: Ext5) -> Ext5 {
-    let mut words = [0; 64];
+fn scalar(proof: &[u8], bank: &[u8], eta: Ext5, alpha: Ext5, table: &mut [u8]) -> Ext5 {
+    use crate::row_scalar::{phi_limb, phi_table};
+    phi_table(table, alpha);
     let mut acc = Ext5::ZERO;
-    let mul = alpha.pre_mul();
+    let stride = Ext5::read_le(table, 256 * 40);
     for limb in (0..5).rev() {
-        transpose(proof, limb, &mut words);
-        for &word in words.iter().rev() {
-            acc = Ext5::pre_mul_apply(&mul, acc);
-            acc.0[0] ^= tower_word(word);
+        let mut sums = Ext5::ZERO;
+        for lane in (0..64).rev() {
+            let start = 23392 + 40 * lane + 8 * limb;
+            let word = u64::from_le_bytes(proof[start..start + 8].try_into().unwrap());
+            sums = Ext5(
+                sums.0
+                    .map(|x| (x << 1) ^ (0x1b & 0u64.wrapping_sub(x >> 63))),
+            ) ^ phi_limb(table, word);
         }
+        acc = acc * stride ^ Ext5(sums.0.map(tower_word));
     }
     acc ^ (eta * lift(bank, 0))
 }
 
 /// Call after the hidden checker has derived the bank value and 578
-/// coefficients, in this order, as little-endian polynomial-basis bytes.
+/// coefficients. The residual is in polynomial basis, coefficients stay
+/// in tower basis for the terminal dot. Only the hash uses wire coordinates.
 /// A completed prefix alone does not verify the opening.
 #[inline(never)]
 pub fn step(
@@ -477,9 +463,29 @@ pub fn step(
             Some(false)
         }
         2 => {
-            let (frames, tmp) = scratch.split_at_mut(FRAMES_BYTES);
-            check_lanes(frames, proof, tmp)?;
-            let sigma = scalar(proof, bank, lift(scratch, COINS), lift(scratch, COINS + 40));
+            // The transcript tape is dead after binding. Cache the sixteen
+            // terminal inputs once, leaving the hash preimage reusable.
+            for i in 0..14 {
+                lift(scratch, POINT + (6 + i) * 64).write_le(scratch, i * 40);
+            }
+            lift(scratch, COINS).write_le(scratch, 14 * 40);
+            lift(scratch, COINS + 40).write_le(scratch, 15 * 40);
+            // The preimage is dead. Write the shared 64-power map at
+            // its final address, beyond the opening's temporary region.
+            const MAP: usize = FRAMES_BYTES
+                + crate::row_tree::suffix::SCRATCH_BYTES
+                + crate::row_scalar::MAP_OFFSET;
+            const END: usize = MAP + crate::row_scalar::MAP_BYTES;
+            const {
+                assert!(END <= META);
+            }
+            let sigma = scalar(
+                proof,
+                bank,
+                Ext5::read_le(scratch, 14 * 40),
+                Ext5::read_le(scratch, 15 * 40),
+                &mut scratch[MAP..END],
+            );
             sigma.write_le(scratch, CLAIM);
             scratch[META] = 3;
             Some(true)
@@ -501,9 +507,9 @@ pub fn result(schedule: Schedule, proof: &[u8], scratch: &[u8]) -> Option<Prefix
             prior_chain: scratch[COINS + 64..COINS + 128].try_into().ok()?,
             scalar: Ext5::read_le(scratch, CLAIM),
         },
-        point: core::array::from_fn(|i| lift(scratch, POINT + (6 + i) * 64)),
-        eta: lift(scratch, COINS),
-        alpha: lift(scratch, COINS + 40),
+        point: core::array::from_fn(|i| Ext5::read_le(scratch, i * 40)),
+        eta: Ext5::read_le(scratch, 14 * 40),
+        alpha: Ext5::read_le(scratch, 15 * 40),
         suffix_offset: SUFFIX_OFFSET,
     })
 }
@@ -597,7 +603,7 @@ mod tests {
         let mut bank = bind[984..1024].to_vec();
         for i in 0..578 {
             let off = 1040 + i * 240;
-            bank.extend_from_slice(&bind[off..off + 40]);
+            bank.extend_from_slice(&lift(&bind, off).to_bytes());
         }
         let mut bad = bank.clone();
         bad[40..80].fill(0);
@@ -609,10 +615,7 @@ mod tests {
         assert_eq!(res.boundary.scalar, lift(&load("scalar"), 0));
         assert_eq!(&res.boundary.root, &load("tree")[..48]);
         proof[23392] ^= 1;
-        replay(&h, schedule, &statement, &proof, &mut scratch).unwrap();
-        while let Some(done) = step(&h, schedule, &statement, &proof, &bank, &mut scratch) {
-            assert!(!done);
-        }
+        assert!(replay(&h, schedule, &statement, &proof, &mut scratch).is_none());
         assert!(result(schedule, &proof, &scratch).is_none());
     }
 }

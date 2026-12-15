@@ -11,8 +11,9 @@ use dsig_field::keccak::{RC, round};
 
 // Scratch offsets in Ext5 elements. First two slots are pad and weight.
 const CURSOR: usize = 2 * 40;
-const STEPS: u8 = 7;
-const HIGH: usize = 3;
+const STEPS: u8 = 4;
+const BITS: usize = 3;
+const HIGH: usize = 4;
 const LOW: usize = HIGH + 256;
 const PORT: usize = LOW + 32;
 const WORD: usize = PORT + 64;
@@ -53,27 +54,32 @@ fn point(f: &[u8], input: bool, i: usize) -> F {
     }
 }
 
+/// Expand only prefixes reaching a live address. High bits are split
+/// first and parents visited in reverse, to avoid a second buffer.
 #[inline(never)]
-fn expand(s: &mut [u8], base: usize, half: usize, r: F) {
-    let pre = r.pre_mul();
-    for i in base..base + half {
-        let v = get(s, i);
-        let hi = F::pre_mul_apply(&pre, v);
-        put(s, i, v ^ hi);
-        put(s, i + half, hi);
+fn expand(s: &mut [u8], base: usize, r: &[F], first: usize, end: usize) {
+    put(s, base, F::ONE ^ r[r.len() - 1]);
+    put(s, base + 1, r[r.len() - 1]);
+    for k in (0..r.len() - 1).rev() {
+        let pre = r[k].pre_mul();
+        let hi = (end - 1) >> k;
+        for i in ((first >> (k + 1))..=(hi >> 1)).rev() {
+            let v = get(s, base + i);
+            let b = F::pre_mul_apply(&pre, v);
+            put(s, base + 2 * i, v ^ b);
+            put(s, base + 2 * i + 1, b);
+        }
     }
 }
 
 #[inline(never)]
 fn addresses(f: &[u8], s: &mut [u8]) {
-    put(s, HIGH, F::ONE);
-    put(s, LOW, F::ONE);
-    for i in 0..8 {
-        expand(s, HIGH, 1 << i, draw(f, 233 + i));
-        if i < 5 {
-            expand(s, LOW, 1 << i, draw(f, 228 + i));
-        }
-    }
+    let high: [_; 8] = core::array::from_fn(|i| draw(f, 233 + i));
+    let low: [_; 5] = core::array::from_fn(|i| draw(f, 228 + i));
+    // The zero word is 859. The final checkpoint ends at 6175.
+    // The carry arm can read one additional high address with zero weight.
+    expand(s, HIGH, &high, 859 >> 5, (6175 >> 5) + 2);
+    expand(s, LOW, &low, 0, 32);
 }
 
 /// Padding is independent for each six-round group. Inputs are zero,
@@ -90,17 +96,16 @@ const PAD: [[u64; 25]; 4] = {
 
 #[inline(never)]
 fn selectors(f: &[u8], s: &mut [u8], input: bool) {
-    let mut bits = F::ONE;
-    put(s, WORD, F::ONE);
-    put(s, PORT, F::ONE);
-    for i in 0..6 {
-        let b = point(f, input, i);
-        bits *= F::ONE ^ b ^ draw(f, 222 + i);
-        expand(s, PORT, 1 << i, point(f, input, i + 11));
-        if i < 5 {
-            expand(s, WORD, 1 << i, point(f, input, i + 6));
-        }
+    // Pull the common selector out of all 48 weighted port products.
+    let mut bits = F::ONE ^ point(f, input, 0) ^ draw(f, 222);
+    for i in 1..6 {
+        bits *= F::ONE ^ point(f, input, i) ^ draw(f, 222 + i);
     }
+    put(s, BITS, bits);
+    let ports: [_; 6] = core::array::from_fn(|i| point(f, input, i + 11));
+    let words: [_; 5] = core::array::from_fn(|i| point(f, input, i + 6));
+    expand(s, PORT, &ports, 0, 48);
+    expand(s, WORD, &words, 0, 25);
     if !input {
         let beta = draw(f, 221);
         let mut pad = F::ZERO;
@@ -129,11 +134,6 @@ fn selectors(f: &[u8], s: &mut [u8], input: bool) {
             pad = pad * beta ^ missing * zv;
         }
         put(s, 0, pad);
-    }
-    // Scale the port selector once rather than each address.
-    let pre = bits.pre_mul();
-    for i in PORT..PORT + 48 {
-        put(s, i, F::pre_mul_apply(&pre, get(s, i)));
     }
 }
 
@@ -223,45 +223,79 @@ fn run(s: &[u8], table: usize, base: usize) -> F {
     get(s, h) * get(s, l + 32) ^ get(s, h + 1) * get(s, l)
 }
 
+/// Two segments apart the base addresses differ by just 17 or 25.
+/// Pair the runs before applying the high address and port weights.
+/// At base 32h+l the shifted run contributes to (h,h+1) or (h+1,h+2).
+/// D and TEMP are dead after shifts_finish and hold beta² times a run.
 #[inline(never)]
-fn gather(f: &[u8], s: &mut [u8], input: bool, first: usize) {
+fn gather(f: &[u8], s: &mut [u8], input: bool, pair: usize) {
     let beta = draw(f, 221);
-    let mut acc = get(s, 1);
-    for segment in first..first + 2 {
-        let mut sum = F::ZERO;
-        let mut zero = F::ZERO;
-        for p in 0..if segment < 2 { 42 } else { 48 } {
-            let state = segment + usize::from(!input) - if p < 42 { 0 } else { 2 };
-            let base = port_word(p, state, 0);
-            let w = get(s, PORT + p);
-            let val = if state != 0 {
-                run(s, RUN25, base)
-            } else {
-                let short = run(s, RUN17, base);
-                let tail = port_word(p, 0, 17);
-                if tail == port_word(p, 0, 24) {
-                    zero ^= w;
-                    short
-                } else {
-                    // Capacity copied contiguously from the previous output.
-                    short ^ run(s, RUN25, tail - 17) ^ run(s, RUN17, tail - 17)
-                }
-            };
-            sum ^= w * val;
-        }
-        if input && (segment == 0 || segment == 2) {
-            let mut capacity = F::ZERO;
-            for j in 17..25 {
-                capacity ^= get(s, WORD + j);
-            }
-            let at = port_word(0, 0, 17);
-            sum ^= zero * capacity * get(s, HIGH + (at >> 5)) * get(s, LOW + (at & 31));
-        }
-        // Segment 0..3 corresponds to descending beta powers. Inputs
-        // have powers 7..4 and therefore enter before outputs 3..0.
-        acc = acc * beta ^ sum;
+    let first = pair + usize::from(!input);
+    let extra = first == 1;
+    let delta = if first == 0 { 17 } else { 25 };
+    let table = if first == 0 { RUN17 } else { RUN25 };
+    let pre = beta.square().pre_mul();
+    // The odd checkpoints have even base (3926+50p). On output,
+    // preserve these weighted entries for the next pair.
+    let parity = if !input && !extra { 1 } else { 0 };
+    for l in (parity..64).step_by(if extra || !input { 2 } else { 1 }) {
+        put(s, D + l, F::pre_mul_apply(&pre, get(s, table + l)));
     }
-    put(s, 1, acc);
+    let mut sum = F::ZERO;
+    for p in 0..42 {
+        let base = port_word(p, first, 0);
+        let h = HIGH + (base >> 5);
+        let l = base & 31;
+        let m = (l + delta) & 31;
+        let (a, b) = (get(s, D + l + 32), get(s, D + l));
+        let (c, d) = (get(s, RUN25 + m + 32), get(s, RUN25 + m));
+        let value = if l + delta < 32 {
+            (a ^ c) * get(s, h) ^ (b ^ d) * get(s, h + 1)
+        } else {
+            a * get(s, h) ^ (b ^ c) * get(s, h + 1) ^ d * get(s, h + 2)
+        };
+        sum ^= value * get(s, PORT + p);
+    }
+    // Six short ports have only the last two segments.
+    for p in 42..48 {
+        sum ^= run(s, table, port_word(p, first, 0)) * get(s, PORT + p);
+    }
+    if first == 0 {
+        // Input capacity is eight zero words, except for five continuing
+        // sponges. Correct the zero-port sum and use their prior outputs.
+        let mut merged = F::ZERO;
+        let mut zero = F::ZERO;
+        for p in 0..42 {
+            zero ^= get(s, PORT + p);
+        }
+        for p in [1, 19, 37, 39, 41] {
+            let w = get(s, PORT + p);
+            zero ^= w;
+            let base = port_word(p, 0, 17) - 17;
+            merged ^= w * (run(s, RUN25, base) ^ run(s, RUN17, base));
+        }
+        let mut tail = F::ZERO;
+        for j in 17..25 {
+            tail ^= get(s, WORD + j);
+        }
+        let at = port_word(0, 0, 17);
+        let cap = tail * get(s, HIGH + (at >> 5)) * get(s, LOW + (at & 31));
+        let mut short = F::ZERO;
+        for p in 42..48 {
+            short ^= get(s, PORT + p);
+        }
+        sum ^= F::pre_mul_apply(&pre, merged ^ zero * cap) ^ short * cap;
+    }
+    // Horner on the two interleaved segment pairs. The preceding
+    // input contribution must still receive four total beta factors.
+    let prev = if input && pair == 0 {
+        F::ZERO
+    } else if pair == 0 {
+        F::pre_mul_apply(&pre, get(s, 1)) * beta
+    } else {
+        get(s, 1) * beta
+    };
+    put(s, 1, prev ^ get(s, BITS) * sum);
 }
 
 /// The caller supplies a zeroed stage and the frozen prefix transcript.
@@ -274,30 +308,24 @@ pub fn step(frames: &[u8], scratch: &mut [u8]) -> Option<bool> {
         0 => {
             addresses(f, s);
             selectors(f, s, true);
-        }
-        1 => {
             shifts_start(f, s, true);
             shifts_finish(f, s, true);
         }
-        2 => gather(f, s, true, 0),
-        3 => {
-            gather(f, s, true, 2);
-            // Prepare the output padding table in the unused tail of
-            // the input gather crank. Inputs themselves have zero padding.
-            put(s, BIT, F::ONE);
-            for i in 0..6 {
-                expand(s, BIT, 1 << i, point(f, false, i));
-            }
+        1 => {
+            gather(f, s, true, 0);
+            gather(f, s, true, 1);
         }
-        4 => {
+        2 => {
+            let bits: [_; 6] = core::array::from_fn(|i| point(f, false, i));
+            expand(s, BIT, &bits, 0, 64);
             selectors(f, s, false);
             shifts_start(f, s, false);
-        }
-        5 => {
             shifts_finish(f, s, false);
-            gather(f, s, false, 0);
         }
-        6 => gather(f, s, false, 2),
+        3 => {
+            gather(f, s, false, 0);
+            gather(f, s, false, 1);
+        }
         _ => return None,
     }
     s[CURSOR] += 1;

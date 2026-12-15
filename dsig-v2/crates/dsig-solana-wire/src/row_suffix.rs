@@ -61,13 +61,20 @@ const fn inverse_basis(mut basis: [u64; 64]) -> [u64; 64] {
     inv
 }
 
-const fn nibble_table(basis: [u64; 64]) -> [[u64; 16]; 16] {
-    let mut table = [[0; 16]; 16];
+const fn byte_table(basis: [u64; 64]) -> [u8; TABLE_BYTES] {
+    let mut table = [0; TABLE_BYTES];
     let mut j = 0;
-    while j < 16 {
+    while j < 8 {
+        let mut row = [0u64; 256];
         let mut v = 1usize;
-        while v < 16 {
-            table[j][v] = table[j][v & (v - 1)] ^ basis[4 * j + v.trailing_zeros() as usize];
+        while v < 256 {
+            row[v] = row[v & (v - 1)] ^ basis[8 * j + v.trailing_zeros() as usize];
+            let bytes = row[v].to_le_bytes();
+            let mut i = 0;
+            while i < 8 {
+                table[(256 * j + v) * 8 + i] = bytes[i];
+                i += 1;
+            }
             v += 1;
         }
         j += 1;
@@ -75,20 +82,20 @@ const fn nibble_table(basis: [u64; 64]) -> [[u64; 16]; 16] {
     table
 }
 
-static TO_TOWER: [[u64; 16]; 16] = nibble_table(X_POWERS);
-static TO_WIRE: [[u64; 16]; 16] = nibble_table(inverse_basis(X_POWERS));
+static TO_TOWER: [u8; TABLE_BYTES] = byte_table(X_POWERS);
+static TO_WIRE: [u8; TABLE_BYTES] = byte_table(inverse_basis(X_POWERS));
 
 /// Map one polynomial-basis u64 into the Solana tower.
 pub fn tower_word(word: u64) -> u64 {
-    convert(word, &TO_TOWER)
+    mult8(word, &TO_TOWER)
 }
 
 /// Recover the wire u64 after decoding a missing symbol.
 pub fn wire_word(word: u64) -> u64 {
-    convert(word, &TO_WIRE)
+    mult8(word, &TO_WIRE)
 }
 
-/// The three lowest subspace coordinates repeat 1,140, 570, and 285
+/// The four lowest subspace coordinates repeat 1,140, 570, 285 and 140
 /// times respectively at each position. Each is a binary-linear map, like the
 /// wire conversion above. Generate its 2 KiB nibble table by tower
 /// doubling. Multiplying by X_i adds 2^i to a basis index whose bit i
@@ -123,16 +130,7 @@ fn prepare_table(t: &mut [[u64; 16]; 16], x: u64) {
     }
 }
 
-#[inline(never)]
-fn convert(word: u64, table: &[[u64; 16]; 16]) -> u64 {
-    let mut result = 0;
-    for (i, row) in table.iter().enumerate() {
-        result ^= row[((word >> (4 * i)) & 15) as usize];
-    }
-    result
-}
-
-// Expand the two most heavily reused 4-bit maps into 8-bit maps.
+// Expand the four most reused 4-bit maps into 8-bit maps.
 // Each table is overwritten completely before use. The layout permits
 // unaligned account slices and never requires a 16 KiB stack object.
 const TABLE_BYTES: usize = 8 * 256 * 8;
@@ -141,10 +139,10 @@ fn table8(out: &mut [u8; TABLE_BYTES], x: u64) {
     let mut table = [[0u64; 16]; 16];
     prepare_table(&mut table, x);
     for (b, row) in out.as_chunks_mut::<2048>().0.iter_mut().enumerate() {
-        let lo = table[2 * b];
-        let hi = table[2 * b + 1];
-        for (r, &h) in row.as_chunks_mut::<128>().0.iter_mut().zip(&hi) {
-            for (word, &l) in r.as_chunks_mut::<8>().0.iter_mut().zip(&lo) {
+        let lo = &table[2 * b];
+        let hi = &table[2 * b + 1];
+        for (r, &h) in row.as_chunks_mut::<128>().0.iter_mut().zip(hi) {
+            for (word, &l) in r.as_chunks_mut::<8>().0.iter_mut().zip(lo) {
                 word.copy_from_slice(&(h ^ l).to_le_bytes());
             }
         }
@@ -160,6 +158,16 @@ fn mult8(w: u64, t: &[u8; TABLE_BYTES]) -> u64 {
     sum
 }
 
+// The first fold always multiplies an original odd coefficient. Load
+// each byte directly from Y instead of extracting it from a packed u64.
+#[inline(never)]
+fn bytes8(w: &[u8; 8], table: &[u8; TABLE_BYTES]) -> u64 {
+    let mut sum = 0;
+    for (r, &v) in table.as_chunks::<2048>().0.iter().zip(w) {
+        sum ^= u64::from_le_bytes(r.as_chunks::<8>().0[v as usize]);
+    }
+    sum
+}
 /// Lift each coefficient separately. Both bases use Y^5 + Y^2 + 1.
 pub fn tower_element(wire: &[u8; 40]) -> Ext5 {
     Ext5(Ext5::from_bytes(wire).0.map(tower_word))
@@ -295,86 +303,129 @@ pub fn sample<'a>(
     })
 }
 
-/// Checked coefficients and normalized novel-basis subspace scales.
+// Multiply modulo X^64+X^4+X^3+X+1 in the original wire basis.
+const fn pmul(mut x: u64, mut y: u64) -> u64 {
+    let mut z = 0;
+    while y != 0 {
+        if y & 1 != 0 {
+            z ^= x;
+        }
+        x = (x << 1) ^ ((x >> 63) * 0x1b);
+        y >>= 1;
+    }
+    z
+}
+// Subspaces::coset(23, 14). Each normalization x ↦ (x²+x)/b is
+// binary-linear. Transform the fixed coset shift (bit 23) and all
+// 18 possible address bits (5..23) once, rather than rebuilding
+// inverses for every opening and walking 13 recurrences per query.
+// Earlier basis elements have already been killed at each step.
+const fn coset() -> [[u64; 9]; 19] {
+    let mut images = [[0; 9]; 19];
+    let mut x = [0u64; 24];
+    let mut j = 0;
+    while j < 24 {
+        x[j] = 1 << j;
+        j += 1;
+    }
+    let mut i = 0;
+    while i < 13 {
+        let b = x[i + 1];
+        let b = pmul(b, b) ^ b;
+        // Inversion via b^(2^64 - 2).
+        assert!(b != 0);
+        let mut inv = b;
+        let mut k = 1;
+        while k < 63 {
+            inv = pmul(pmul(inv, inv), b);
+            k += 1;
+        }
+        inv = pmul(inv, inv);
+        j = i + 1;
+        while j < 24 {
+            x[j] = pmul(pmul(x[j], x[j]) ^ x[j], inv);
+            if i >= 4 {
+                let mut y = x[j];
+                let mut z = 0;
+                while y != 0 {
+                    z ^= X_POWERS[y.trailing_zeros() as usize];
+                    y &= y - 1;
+                }
+                images[j - 5][i - 4] = z;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    images
+}
+static COSET: [[u64; 9]; 19] = coset();
+
+/// Checked coefficients, converted once into tower coordinates.
 pub struct Projection<'a> {
     coeffs: &'a [Ext5; 456],
-    scales: [GF2_64; 13],
 }
 
 impl<'a> Projection<'a> {
     fn new(coeffs: &'a [Ext5; 456]) -> Self {
-        Self {
-            coeffs,
-            scales: Self::scales(),
-        }
-    }
-
-    fn scales() -> [GF2_64; 13] {
-        // Subspaces::coset(23, 14) in the equivalent tower coordinates.
-        // Each step maps x to (x²+x)/b where b is the transformed next
-        // basis element. Compute its inverse just once per projection.
-        let mut scales = [GF2_64::ZERO; 13];
-        for j in 0..13 {
-            let mut x = GF2_64(X_POWERS[j + 1]);
-            for &scale in &scales[..j] {
-                x = (x.square() ^ x) * scale;
-            }
-            scales[j] = (x.square() ^ x).inverse();
-        }
-        scales
+        Self { coeffs }
     }
 
     /// Evaluate the projection directly, with no quotient or supplied claims.
     /// The first five dimensions are already folded into the 32-row selector.
     pub fn at(&self, position: u32) -> Option<Ext5> {
-        let point = Self::coordinates(position, &self.scales)?;
+        let point = Self::coordinates(position)?;
         Some(Self::evaluate(
             &point,
             |i| self.coeffs[i],
-            |a| a.mul_gf64(point[0]),
+            |i| self.coeffs[i + 1].mul_gf64(point[0]),
             |a| a.mul_gf64(point[1]),
             |a| a.mul_gf64(point[2]),
+            |a| a.mul_gf64(point[3]),
         ))
     }
 
-    fn coordinates(position: u32, scales: &[GF2_64; 13]) -> Option<[GF2_64; 9]> {
-        if position >= (1 << HEIGHT) {
+    fn coordinates(position: u32) -> Option<[GF2_64; 9]> {
+        if position >= 1 << HEIGHT {
             return None;
         }
-        let mut x = GF2_64(tower_word((1 << 23) | (u64::from(position) << 5)));
-        for &scale in &scales[..5] {
-            x = (x.square() ^ x) * scale;
+        let mut out = COSET[18];
+        for i in 0..HEIGHT {
+            if position >> i & 1 != 0 {
+                for j in 0..9 {
+                    out[j] ^= COSET[i][j];
+                }
+            }
         }
-        let mut point = [x; 9];
-        for j in 1..9 {
-            x = (x.square() ^ x) * scales[j + 4];
-            point[j] = x;
-        }
-
-        Some(point)
+        Some(out.map(GF2_64))
     }
 
     #[inline(never)]
-    fn at_staged(
-        position: u32,
-        scales: &[GF2_64; 13],
-        coefficients: &[u8],
-        tables: &mut [u8],
-    ) -> Option<Ext5> {
-        let point = Self::coordinates(position, scales)?;
-        let [low, mid] = tables.as_chunks_mut::<TABLE_BYTES>().0 else {
+    fn at_staged(position: u32, coefficients: &[u8], tables: &mut [u8]) -> Option<Ext5> {
+        let point = Self::coordinates(position)?;
+        let [low, mid, top, fourth] = tables.as_chunks_mut::<TABLE_BYTES>().0 else {
             return None;
         };
         table8(low, point[0].0);
         table8(mid, point[1].0);
-        let mut top = [[0u64; 16]; 16];
-        prepare_table(&mut top, point[2].0);
+        table8(top, point[2].0);
+        table8(fourth, point[3].0);
         Some(Self::evaluate(
             &point,
             |i| Ext5::read_le(coefficients, i * 40),
-            |a| Ext5(a.0.map(|limb| mult8(limb, low))),
+            |i| {
+                Ext5(
+                    coefficients.as_chunks::<40>().0[i + 1]
+                        .as_chunks::<8>()
+                        .0
+                        .first_chunk::<5>()
+                        .unwrap()
+                        .map(|w| bytes8(&w, low)),
+                )
+            },
             |a| Ext5(a.0.map(|limb| mult8(limb, mid))),
-            |a| Ext5(a.0.map(|limb| convert(limb, &top))),
+            |a| Ext5(a.0.map(|limb| mult8(limb, top))),
+            |a| Ext5(a.0.map(|limb| mult8(limb, fourth))),
         ))
     }
 
@@ -382,21 +433,25 @@ impl<'a> Projection<'a> {
     fn evaluate(
         point: &[GF2_64; 9],
         coeff: impl Fn(usize) -> Ext5,
-        low: impl Fn(Ext5) -> Ext5,
+        low: impl Fn(usize) -> Ext5,
         mid: impl Fn(Ext5) -> Ext5,
         top: impl Fn(Ext5) -> Ext5,
+        fourth: impl Fn(Ext5) -> Ext5,
     ) -> Ext5 {
         // Every trailing one closes a completed pair of equal-sized
         // subtrees. 456 leaves leave blocks of sizes 256, 128, 64, 8.
-        let pre = point.map(PreMulGf64::new);
-        let multiply = |v: Ext5, j: usize| Ext5(v.0.map(|limb| pre[j].mul_u64(limb)));
+        let pre = core::array::from_fn::<_, 5, _>(|j| PreMulGf64::new(point[j + 4]));
+        let multiply = |v: Ext5, j: usize| Ext5(v.0.map(|limb| pre[j - 4].mul_u64(limb)));
         let mut left = [Ext5::ZERO; 9];
-        let pair = |i| coeff(i) ^ low(coeff(i + 1));
+        let pair = |i| coeff(i) ^ low(i);
         let four = |i| pair(i) ^ mid(pair(i + 2));
         for i in 0..57usize {
             let mut value = four(8 * i) ^ top(four(8 * i + 4));
             let merges = i.trailing_ones() as usize;
-            for j in 3..merges + 3 {
+            if merges > 0 {
+                value = left[3] ^ fourth(value);
+            }
+            for j in 4..merges + 3 {
                 value = left[j] ^ multiply(value, j);
             }
             left[merges + 3] = value;
@@ -596,18 +651,22 @@ const CLAIM: usize = POINT + 5 * 40;
 const Y: usize = CLAIM + 40;
 const WEIGHTS: usize = Y + 456 * 40;
 const POSITIONS: usize = WEIGHTS + 32 * 40;
-const SCALES: usize = POSITIONS + 4 * DRAWS;
-const INVERSE: usize = SCALES + 13 * 8;
+const INVERSE: usize = POSITIONS + 4 * DRAWS;
 const TREE: usize = INVERSE + 25 * 8;
-/// 21,200 persistent bytes plus 32,768 temporary bytes for the two
+/// 21,096 persistent bytes plus 65,536 temporary bytes for the four
 /// multiplication tables, reusing earlier verification scratch.
-pub const SCRATCH_BYTES: usize = TREE + super::FRONTIER_BYTES + 2 * TABLE_BYTES;
-const PER_CRANK: usize = 4;
+pub const SCRATCH_BYTES: usize = TREE + super::FRONTIER_BYTES + 4 * TABLE_BYTES;
+const PER_CRANK: usize = 5;
 
 /// Read after a successful suffix crank. The terminal check consumes both
 /// this point and the projection with the same original 56-slot omission.
 pub fn point(scratch: &[u8]) -> [Ext5; 5] {
     core::array::from_fn(|i| Ext5::read_le(scratch, POINT + 40 * i))
+}
+
+/// Thirty-two little-endian tower elements derived from the row challenges.
+pub fn weights(scratch: &[u8]) -> &[u8] {
+    &scratch[WEIGHTS..POSITIONS]
 }
 
 pub fn terminal_scalar(scratch: &[u8]) -> Ext5 {
@@ -653,12 +712,6 @@ fn initialize(
     {
         slot.copy_from_slice(&x.to_bytes());
     }
-    for (slot, x) in s[SCALES..INVERSE]
-        .chunks_exact_mut(8)
-        .zip(Projection::scales())
-    {
-        slot.copy_from_slice(&x.to_bytes());
-    }
     s[0] = 1;
     s[1] = 0;
     s[2] = draws.count as u8;
@@ -686,18 +739,18 @@ fn advance(
             core::array::from_fn(|j| read(INVERSE + 8 * (5 * i + j)))
         }),
     };
-    let scales = core::array::from_fn(|i| read(SCALES + 8 * i));
+
     let weights = core::array::from_fn(|i| Ext5::read_le(s, WEIGHTS + 40 * i));
     let position = |i: usize| {
         let off = POSITIONS + 4 * i;
         u32::from_le_bytes(s[off..off + 4].try_into().unwrap())
     };
     // The first call also pays for the transcript and basis conversion.
-    let batch = if first == 0 { 2 } else { PER_CRANK };
+    let batch = if first == 0 { 3 } else { PER_CRANK };
     let end = (first + batch).min(count);
     for i in first..end {
         let pos = position(i);
-        let value = Projection::at_staged(pos, &scales, projection(s), tables)?;
+        let value = Projection::at_staged(pos, projection(s), tables)?;
         let column = decoder.recover(&weights, value, &raw.packed[i]);
         let next = (i + 1 < count).then(|| position(i + 1));
         super::push_column(h, frontier, raw.siblings, pos, next, &column)?;
@@ -734,4 +787,32 @@ pub fn crank(
         1 => advance(h, boundary, &raw, s),
         _ => None,
     }
+}
+
+#[test]
+fn projected_coordinates_match_subspace_recurrence() {
+    // Both sides are affine functions of the address. The affine
+    // offset and all basis vectors determine every sampled point.
+    let mut scales = [GF2_64::ZERO; 13];
+    for j in 0..13 {
+        let mut x = GF2_64(X_POWERS[j + 1]);
+        for &scale in &scales[..j] {
+            x = (x.square() ^ x) * scale;
+        }
+        scales[j] = (x.square() ^ x).inverse();
+    }
+    for index in [0, (1 << HEIGHT) - 1]
+        .into_iter()
+        .chain((0..HEIGHT).map(|i| 1 << i))
+    {
+        let mut x = GF2_64(tower_word((1 << 23) | (u64::from(index) << 5)));
+        let point = Projection::coordinates(index).unwrap();
+        for (k, &scale) in scales.iter().enumerate() {
+            x = (x.square() ^ x) * scale;
+            if k >= 4 {
+                assert_eq!(point[k - 4], x);
+            }
+        }
+    }
+    assert!(Projection::coordinates(1 << HEIGHT).is_none());
 }
