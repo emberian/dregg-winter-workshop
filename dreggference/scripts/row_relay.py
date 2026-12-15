@@ -11,7 +11,7 @@ from row_program import compile_stages
 from row_quotient import code, make_hint, EVM, SCHEDULES
 
 
-def deployment(root, tier):
+def stage_sources(root, tier):
     scripts = Path(__file__).parent
     test = root/'test'
     test.mkdir()
@@ -21,7 +21,11 @@ def deployment(root, tier):
     transcript = (scripts/'RowTranscript.sol.in').read_text()
     (test/'RowTranscript.sol').write_text(transcript.replace('@ROW_DRAWS@', str(SCHEDULES[tier])))
     (test/'RowQuotient.sol').write_text(code())
-    blocks = compile_stages(scripts, root)
+    return compile_stages(scripts, root)
+
+
+def deployment(root, tier):
+    blocks = stage_sources(root, tier)
     subprocess.run(['forge','build','--offline','--use','0.8.30','-j2'], cwd=root,
                    check=True, stdout=sys.stderr)
 
