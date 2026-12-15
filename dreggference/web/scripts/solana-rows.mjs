@@ -7,7 +7,7 @@ import {createServer} from "vite";
 const [mode, scope, history, destination, schedule] = process.argv.slice(2);
 assert.ok(["owners", "transfer", "recipient", "change"].includes(mode));
 const {chromium} = createRequire(import.meta.url)("playwright");
-const vite = await createServer({logLevel:"silent",server:{host:"127.0.0.1",port:0}});
+const vite = await createServer({logLevel:"silent",server:{host:"127.0.0.1",port:0,strictPort:false}});
 let browser;
 try {
   await vite.listen();

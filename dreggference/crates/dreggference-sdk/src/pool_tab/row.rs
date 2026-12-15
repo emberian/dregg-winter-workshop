@@ -5,7 +5,97 @@ use super::{
 pub use dsig_solana_wire::row_tree::suffix::Schedule;
 use dsig_solana_wire::{keccak::HostKeccak256, row_stage::*, wire::MAX_RESIZE_STEP};
 #[derive(Clone, Copy)]
+pub struct RentLease {
+    pub sponsor: Address,
+    pub deadline: u64,
+}
+impl RentLease {
+    /// Compute locally from the sponsor's policy. No statement, proof
+    /// or caller-provided account address participates in funding.
+    pub fn reserve(&self, verifier: Address, writer: Address) -> Address {
+        Address::find_program_address(
+            &[
+                RESERVE,
+                self.sponsor.as_ref(),
+                writer.as_ref(),
+                &self.deadline.to_le_bytes(),
+            ],
+            &verifier,
+        )
+        .0
+    }
+
+    /// Plain system transfer. The balance caps concurrent advances.
+    pub fn fund(&self, verifier: Address, writer: Address, lamports: u64) -> Instruction {
+        crate::spine_vault::ix_fund_zk_spine_vault(
+            &self.sponsor,
+            &self.reserve(verifier, writer),
+            lamports,
+        )
+    }
+
+    /// With the sponsor signature, withdraw idle liquidity early. After
+    /// expiry any payer can return the balance to the original sponsor.
+    pub fn reclaim(&self, verifier: Address, writer: Address, early: bool) -> Instruction {
+        let mut data = vec![CLOSE];
+        data.extend_from_slice(writer.as_ref());
+        data.extend_from_slice(&self.deadline.to_le_bytes());
+        zk_ix(
+            &verifier,
+            vec![
+                AccountMeta::new(self.sponsor, early),
+                AccountMeta::new(self.reserve(verifier, writer), false),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data,
+        )
+    }
+}
+
+/// A keeper needs just the first LEASE_HEADER bytes from a program
+/// account scan. Anyone may return stranded funds to the recorded
+/// reserve. The program independently checks the clock and destination.
+pub fn sweep_expired_stage(
+    verifier: Address,
+    stage: Address,
+    owner: Address,
+    data: &[u8],
+    slot: u64,
+) -> Option<Instruction> {
+    if verifier != owner
+        || data.get(..8) != Some(MAGIC)
+        || payload_start(data)? != LEASE_HEADER
+        || slot < u64::from_le_bytes(data[DEADLINE..LEASE_HEADER].try_into().ok()?)
+    {
+        return None;
+    }
+    let reserve = Address::new_from_array(data[FUNDER..DEADLINE].try_into().ok()?);
+    if Address::find_program_address(
+        &[
+            MAGIC,
+            &data[WRITER..EXPECTED],
+            &data[EXPECTED..PROFILE],
+            reserve.as_ref(),
+        ],
+        &verifier,
+    )
+    .0 != stage
+    {
+        return None;
+    }
+    Some(zk_ix(
+        &verifier,
+        vec![
+            AccountMeta::new(reserve, false),
+            AccountMeta::new(stage, false),
+        ],
+        vec![CLOSE],
+    ))
+}
+
+#[derive(Clone, Copy)]
 pub struct RowStage {
+    pub lease: Option<RentLease>,
     pub verifier: Address,
     pub writer: Address,
     pub address: Address,
@@ -23,6 +113,7 @@ impl RowStage {
         let address =
             Address::find_program_address(&[MAGIC, writer.as_ref(), &commitment], &verifier).0;
         Some(Self {
+            lease: None,
             verifier,
             writer,
             address,
@@ -30,11 +121,34 @@ impl RowStage {
             schedule,
         })
     }
+    /// Use an allowance funded once for this writer, verifier and
+    /// deadline. The sponsor never signs a proof packet.
+    pub fn leased(mut self, sponsor: Address, deadline: u64) -> Self {
+        let lease = RentLease { sponsor, deadline };
+        let reserve = lease.reserve(self.verifier, self.writer);
+        self.address = Address::find_program_address(
+            &[
+                MAGIC,
+                self.writer.as_ref(),
+                &self.commitment,
+                reserve.as_ref(),
+            ],
+            &self.verifier,
+        )
+        .0;
+        self.lease = Some(lease);
+        self
+    }
+    /// Ordinary writer close or permissionless sweep to the fixed funder.
     pub fn close(&self) -> Instruction {
         zk_ix(
             &self.verifier,
             vec![
-                AccountMeta::new(self.writer, true),
+                AccountMeta::new(
+                    self.lease
+                        .map_or(self.writer, |l| l.reserve(self.verifier, self.writer)),
+                    self.lease.is_none(),
+                ),
                 AccountMeta::new(self.address, false),
             ],
             vec![CLOSE],
@@ -58,6 +172,14 @@ impl RowStage {
         {
             return None;
         }
+        match (payload_start(data)?, self.lease) {
+            (HEADER, None) => {}
+            (LEASE_HEADER, Some(lease))
+                if data[FUNDER..DEADLINE]
+                    == lease.reserve(self.verifier, self.writer).to_bytes()
+                    && data[DEADLINE..LEASE_HEADER] == lease.deadline.to_le_bytes() => {}
+            _ => return None,
+        }
         Some(data[PHASE])
     }
     /// The sole signer is the writer. Use signed v1 with a 1.4M CU limit.
@@ -73,12 +195,17 @@ impl RowStage {
             return None;
         }
         let len = statement.len().checked_add(proof.len())?;
-        let total = size(len)?;
+        let total = size(len)?
+            + if self.lease.is_some() {
+                LEASE_HEADER - HEADER
+            } else {
+                0
+            };
         let mut data = vec![INIT];
         data.extend_from_slice(&self.commitment);
         data.push(profile(self.schedule));
         data.extend_from_slice(&(len as u32).to_le_bytes());
-        let init = zk_ix(
+        let mut init = zk_ix(
             &self.verifier,
             vec![
                 AccountMeta::new(self.writer, true),
@@ -92,6 +219,14 @@ impl RowStage {
         } else {
             vec![]
         };
+        if let Some(lease) = self.lease {
+            init.accounts.push(AccountMeta::new(
+                lease.reserve(self.verifier, self.writer),
+                false,
+            ));
+            init.data.extend_from_slice(lease.sponsor.as_ref());
+            init.data.extend_from_slice(&lease.deadline.to_le_bytes());
+        }
         upload_packets_v1(
             &self.writer,
             init,
@@ -233,6 +368,21 @@ impl RowVault {
         known: u64,
         next: u64,
     ) -> Option<Vec<Instruction>> {
+        self.next_packet_by(stage.writer, stage, owner, data, known, next)
+    }
+
+    /// Any relayer can pay for the final record and nullifiers. A leased
+    /// stage closes to its funder inside the vault instruction. A different
+    /// payer cannot close a self-funded stage on behalf of its writer.
+    pub fn next_packet_by(
+        &self,
+        payer: Address,
+        stage: &RowStage,
+        owner: Address,
+        data: &[u8],
+        known: u64,
+        next: u64,
+    ) -> Option<Vec<Instruction>> {
         let phase = stage.phase(owner, data)?;
         if phase == WRITING && data[LENGTH..LENGTH + 4] != data[WRITTEN..WRITTEN + 4] {
             return None;
@@ -242,9 +392,12 @@ impl RowVault {
             packet.push(stage.crank(1));
         }
         if phase == COMPLETE || (phase == SCALAR && data[SCALAR_DONE] == SCALAR_STEPS - 1) {
-            let statement = data.get(HEADER..HEADER + STATEMENT)?.try_into().ok()?;
-            packet.push(self.spend(stage.writer, stage, statement, known, next)?);
-            packet.push(stage.close());
+            let start = payload_start(data)?;
+            let statement = data.get(start..start + STATEMENT)?.try_into().ok()?;
+            packet.push(self.spend(payer, stage, statement, known, next)?);
+            if stage.lease.is_none() && stage.writer == payer {
+                packet.push(stage.close());
+            }
         }
         Some(packet)
     }
@@ -271,7 +424,7 @@ impl RowVault {
         } else {
             Address::new_from_array(io[320..352].try_into().ok()?)
         };
-        Some(zk_ix(
+        let mut spend = zk_ix(
             &self.verifier,
             vec![
                 AccountMeta::new(payer, true),
@@ -285,6 +438,14 @@ impl RowVault {
                 AccountMeta::new_readonly(system_program::ID, false),
             ],
             vec![v::SPEND],
-        ))
+        );
+        if let Some(lease) = stage.lease {
+            spend.accounts[2].is_writable = true;
+            spend.accounts.push(AccountMeta::new(
+                lease.reserve(self.verifier, stage.writer),
+                false,
+            ));
+        }
+        Some(spend)
     }
 }

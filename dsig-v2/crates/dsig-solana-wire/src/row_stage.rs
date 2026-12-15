@@ -13,9 +13,23 @@ pub const PHASE: usize = 73;
 /// Scheduling hint only. Spend authorization requires COMPLETE.
 pub const SCALAR_DONE: usize = 74;
 pub const SCALAR_STEPS: u8 = 5;
+/// A leased stage extends the ordinary header with the immutable
+/// funding address and the first slot in which anyone can sweep it.
+pub const LEASED: usize = 75;
 pub const LENGTH: usize = 76;
 pub const WRITTEN: usize = 80;
 pub const HEADER: usize = 88;
+pub const RESERVE: &[u8;8] = b"ROWRENT1";
+pub const FUNDER: usize = HEADER;
+pub const DEADLINE: usize = FUNDER + 32;
+pub const LEASE_HEADER: usize = DEADLINE + 8;
+pub fn payload_start(data: &[u8]) -> Option<usize> {
+    match *data.get(LEASED)? {
+        0 if data.len() >= HEADER => Some(HEADER),
+        1 if data.len() >= LEASE_HEADER => Some(LEASE_HEADER),
+        _ => None,
+    }
+}
 pub const STATEMENT: usize = 509;
 pub const MAX_PROOF: usize = 96_200;
 /// Peak live data is the bind preimage, the final 21 frames and metadata.
