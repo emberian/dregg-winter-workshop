@@ -7,6 +7,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
 try {
+  const { describeSend } = await server.ssrLoadModule("/src/settlement.ts");
   const { VaultWasm, makeStandardNote } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
   const { readSync, readSyncPages, scanSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
@@ -137,6 +138,28 @@ try {
     await assert.rejects(() => scanSyncPages(vault, changed.load, defaults), /changed during sync/);
   }
 
+  // An interrupted send leaves no browser journal. Reopen from the same
+  // simulated passkey and reconcile the reference against either tree.
+  await vault.clear();
+  await vault.open(word(42));
+  const reopened = await scanSyncPages(vault, trace(first, end).load, defaults);
+  const ref = end.drgdisc3_pairs[0].memo_hash;
+  const spineRef = page.spine_tree.drgdisc3_pairs[0].memo_hash;
+  assert.equal(reopened.sendPlacements.size, 3);
+  assert.deepEqual(reopened.sendPlacements.get(ref), { tree: "pool5_l1", firstIndex: 2n });
+  assert.match(describeSend(ref.toUpperCase(), reopened.sendPlacements), /leaves 2 and 3.*Pool5/);
+  assert.match(describeSend(spineRef, reopened.sendPlacements), /leaves 0 and 1.*Layerless Spine/);
+  assert.match(describeSend(bytesToHex(word(45)), reopened.sendPlacements), /may still settle/);
+  assert.match(describeSend("abc", reopened.sendPlacements), /64-character/);
+  assert.equal(unrelated.sendPlacements.size, 0);
+  // An incoming note in slot 0 is not an outgoing change receipt.
+  const incoming = await scanSyncPages({
+    scan: (...args) => vault.scan(...args),
+    async scanJoinSplitMemos(...args) {
+      return (await vault.scanJoinSplitMemos(...args)).filter(n => n.memoIndex === 0);
+    },
+  }, trace(first, end).load, defaults);
+  assert.equal(incoming.sendPlacements.size, 0);
   assert.equal(compact.envelopeCount, 7);
   const ids = notes => notes.map(n => n.tree + ":" + bytesToHex(n.nullifier)).sort();
   assert.deepEqual(ids(compact.found), ids([...found, ...mixed]));

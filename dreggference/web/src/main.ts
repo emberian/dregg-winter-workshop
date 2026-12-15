@@ -1,4 +1,4 @@
-import { swapOutcome, refreshAfterReceipt } from "./settlement";
+import { swapOutcome, refreshAfterReceipt, describeSend } from "./settlement";
 import { registerPayword, inferPayword, TOY_MODEL, type PaywordChannel } from "./payword";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
@@ -239,27 +239,31 @@ function renderBalances(): void {
   for (const key of ["wsol", "usdc", "dregg"] as const) {
     const asset = network?.assets[key];
     const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
-    setText(`balance-${key}`, asset ? formatUnits(total, asset.decimals) : "0");
+    setText(`balance-${key}`, asset && syncState ? formatUnits(total, asset.decimals) : "—");
   }
   const sellKey = select("swap-sell-asset").value as AssetKey;
   const asset = network?.assets[sellKey];
   const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
-  setText("swap-sell-available", asset ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
+  setText("swap-sell-available", asset && syncState ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
 }
 
+let latestScan = 0;
 async function syncNotes(): Promise<void> {
   const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+  const scan = ++latestScan;
   const syncButton = button("refresh-sync");
   setBusy(syncButton, true);
   try {
+    if (!network) await refreshStatus();
+    if (descriptor !== activeDescriptor || scan !== latestScan) return;
     if (!network) throw new Error("Connect to the daemon before scanning notes.");
     const started = performance.now();
-    const { sync: next, found, envelopeCount } = await scanSyncPages(activeVault, async cursor => {
+    const { sync: next, found, envelopeCount, sendPlacements } = await scanSyncPages(activeVault, async cursor => {
       const page = await api.sync(cursor);
-      if (descriptor !== activeDescriptor) throw new Error("Wallet changed during sync.");
+      if (descriptor !== activeDescriptor || scan !== latestScan) throw new Error("Wallet changed during sync.");
       return page;
     }, network);
-    if (descriptor !== activeDescriptor) return;
+    if (descriptor !== activeDescriptor || scan !== latestScan) return;
     // Only publish a completed snapshot. A failed placement check must leave
     // both the old spend witnesses and their original roots intact.
     network = {
@@ -277,14 +281,21 @@ async function syncNotes(): Promise<void> {
     for (const note of found) notes.set(`${note.tree}:${note.leafIndex}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
     syncState = next;
+    setText("send-placement", describeSend(input("send-reference").value, sendPlacements));
     refreshPaywordNotes();
     const elapsed = performance.now() - started;
     setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
     renderNetwork();
     cipherclerk.emit("sync", { envelopes: envelopeCount, found: found.length, ownedTotal: notes.size });
+  } catch (error) {
+    if (descriptor !== activeDescriptor || scan !== latestScan) return;
+    setText("scan-status-text", syncState ? "Scan failed · showing previous snapshot" : "Scan unavailable · try again");
+    byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
+    if (input("send-reference").value.trim()) setText("send-placement", "Scan failed. The send is still unconfirmed.");
+    throw error;
   } finally {
-    setBusy(syncButton, false);
+    if (scan === latestScan) setBusy(syncButton, false);
   }
 }
 
@@ -315,7 +326,9 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     setText("ai-tick-state", "Next tick 1");
     toast(secret.demo ? "Demo vault open. Hardware PRF is not in use." : "Hardware passkey vault unlocked.");
     cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
-    await syncNotes();
+    // A failed daemon scan does not invalidate a locally opened wallet.
+    renderBalances();
+    await syncNotes().catch(error => toast(errorMessage(error), true));
   } catch (error) {
     if (vault) {
       try { await vault.clear(); } catch { /* Preserve the original failure. */ }
@@ -346,6 +359,16 @@ function lockWallet(): void {
   byId("locked-actions").hidden = false;
   byId("unlocked-identity").hidden = true;
   textarea("send-recipient").value = "";
+  input("send-reference").value = "";
+  byId<HTMLDetailsElement>("send-lookup").open = false;
+  setText("send-placement", "");
+  byId("send-result").replaceChildren();
+  byId("send-result").hidden = true;
+  setText("poi-status", "NOT SUBMITTED");
+  byId("poi-status").className = "badge";
+  setText("scan-status-text", "No scan performed this session");
+  byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
+  renderBalances();
   toast("Vault locked. In-memory spend custody cleared.");
 }
 
@@ -554,8 +577,10 @@ async function send(event: SubmitEvent): Promise<void> {
   showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit…" });
   let submitted = false;
   let busSalts: [Uint8Array, Uint8Array] | undefined;
+  const session = descriptor;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
+    if (descriptor !== session) return;
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
     const asset = requireAsset(select("send-asset").value as AssetKey);
     const recipient = await activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
@@ -608,6 +633,10 @@ async function send(event: SubmitEvent): Promise<void> {
     });
     const poiMs = performance.now() - poiStarted;
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
+    if (descriptor !== session) return;
+    input("send-reference").value = bytesToHex(proof.memoHash);
+    byId<HTMLDetailsElement>("send-lookup").open = true;
+    setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
     submitted = true;
     const response = await api.relayJoinSplit({
       joinsplit: spendProofToJson(proof, depth),
@@ -618,6 +647,7 @@ async function send(event: SubmitEvent): Promise<void> {
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
       input_tree: tree,
     });
+    if (descriptor !== session) return;
     const verified = objectBoolean(response, "poi_verified") === true;
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
@@ -640,6 +670,8 @@ async function send(event: SubmitEvent): Promise<void> {
     await refreshAfterReceipt(refreshStatus, syncNotes, error =>
       toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
+    if (descriptor !== session) return;
+    if (submitted) setText("send-placement", "Relay response unavailable. Check the reference before sending again.");
     setText("poi-status", "NOT VERIFIED");
     byId("poi-status").className = "badge failure";
     showResult("send-result", { title: submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted", output: errorMessage(error), error: true });
@@ -804,6 +836,18 @@ button("demo-passkey").addEventListener("click", () => void unlock("demo"));
 button("demo-passkey").hidden = !demoPasskeyAvailable();
 button("lock-wallet").addEventListener("click", lockWallet);
 button("refresh-sync").addEventListener("click", () => void syncNotes().catch((error) => toast(errorMessage(error), true)));
+input("send-reference").addEventListener("input", () => setText("send-placement", ""));
+button("check-send").addEventListener("click", async () => {
+  if (!/^[0-9a-f]{64}$/i.test(input("send-reference").value.trim())) {
+    setText("send-placement", "Enter the full 64-character send reference.");
+    return;
+  }
+  const check = button("check-send");
+  setBusy(check, true);
+  try { await syncNotes(); }
+  catch (error) { toast(errorMessage(error), true); }
+  finally { setBusy(check, false); }
+});
 button("copy-address").addEventListener("click", () => void navigator.clipboard.writeText(byId("receiving-address").textContent ?? "").then(() => toast("Stealth descriptor copied.")).catch((error) => toast(errorMessage(error), true)));
 byId("faucet-form").addEventListener("submit", (event) => void faucet(event));
 byId("swap-form").addEventListener("submit", (event) => void swap(event));
