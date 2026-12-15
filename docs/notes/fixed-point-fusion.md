@@ -1,8 +1,12 @@
 # Fixed-stride reductions in the recursive book
 
+The current 13-region book derives the ClaimBatch starting value in its additional region. See the [sequential counter](portal-recursion.md) for the wire experiment and the later 13-region comparison below.
+
+## Earlier 12-region measurement
+
 The [Lean book](../../panzk/lean/PanZk/Zkvm/FixedPointSemVmVerifier.lean) and
 [arena builder](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
-now use 12 regions. Regeneration changes the verifier book digest.
+used 12 regions at this point. Regeneration changes the verifier book digest.
 The serialized program shrinks from 189,909 to 181,097 bytes. These are program
 bytes. The proof carries a digest of the program, so measure that separately.
 
