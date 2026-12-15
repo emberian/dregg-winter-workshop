@@ -44,4 +44,22 @@ theorem quarterResearchOpening (r : Row) (hr : r ∈ quarterResearchRows) :
 
 #assert_std_axioms quarterResearchOpening
 
+/-- Sensitivity of the *opening error*, at the same 2^64-query budget,
+to requiring a 2^-160 QROM envelope. The target field selects the QROM
+formula and grinding credit. This is not a new whole-protocol profile. -/
+def quarter160Rows : List Row :=
+  [ { evmJoinSplit with queries := 65 },
+    ⟨20, .qrom128, 10, [6], 8, 18, 34469, 4711, 1033326, 59⟩,
+    ⟨20, .qrom128, 11, [6], 8, 18, 24379, 6999, 2181625, 53⟩,
+    ⟨20, .qrom128, 12, [6], 8, 18, 17241, 34947, 15452864, 49⟩ ]
+
+set_option maxRecDepth 8192 in
+set_option maxHeartbeats 4000000 in
+theorem quarter160Checks : quarter160Rows.all (fun r =>
+    r.shape.proximity.isSome && decide (r.soundness ≤ Frac.twoNeg 160) &&
+    !(decide (({ r with queries := r.queries - 1 } : Row).soundness ≤ Frac.twoNeg 160)))
+    = true := by decide +kernel
+
+#assert_std_axioms quarter160Checks
+
 end Dsig.ConcreteSecurity.BinPcsPlan

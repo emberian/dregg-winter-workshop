@@ -228,15 +228,6 @@ pub fn verify(public: &Public, bytes: &[u8]) -> bool {
 }
 
 pub fn verify_with_schedule(public: &Public, bytes: &[u8], schedule: Schedule) -> bool {
-    verify_with_params(public, bytes, schedule, || schedule.params()).is_some()
-}
-
-fn verify_with_params(
-    public: &Public,
-    bytes: &[u8],
-    schedule: Schedule,
-    params: impl FnOnce() -> Option<BinPcsParams>,
-) -> Option<()> {
     // Sizes include the largest merged multiproof for the pinned parameters.
     if bytes.len()
         > match schedule {
@@ -245,8 +236,18 @@ fn verify_with_params(
             Schedule::Quarter => 96_200,
         }
     {
-        return None;
+        return false;
     }
+    verify_with_params(public, bytes, schedule, || schedule.params()).is_some()
+}
+
+// Private decoder. Research fixtures can exceed the pinned schedule's wire limit.
+fn verify_with_params(
+    public: &Public,
+    bytes: &[u8],
+    schedule: Schedule,
+    params: impl FnOnce() -> Option<BinPcsParams>,
+) -> Option<()> {
     let mut r = Reader::new(bytes);
     r.tag(schedule.tag())?;
     let rows = HiddenProof::read_with(&mut r, WordAndProof::from_bytes)?;
@@ -420,9 +421,11 @@ mod tests {
         let witness = fixture(0, 0);
         // One lower-grinding control at the existing expansion. See
         // Dsig.ConcreteSecurity.BinPcsPlan.quarterResearchRows.
-        for (rate, pow) in (7..=12).map(|r| (r, 18)).chain([(9, 16)]) {
+        for (rate, pow, tighter) in (7..=12).map(|r| (r, 18, false)).chain([(9, 16, false), (10, 18, true)]) {
             let parameters = || {
-                if rate <= 9 {
+                if tighter {
+                    BinPcsParams::quarter_tighter_fixture().unwrap()
+                } else if rate <= 9 {
                     BinPcsParams::new_with_schedule(20, rate, vec![6], 8, BinTarget::Qrom128, pow).unwrap()
                 } else {
                     BinPcsParams::quarter_expansion_fixture(rate).unwrap()
@@ -430,7 +433,10 @@ mod tests {
             };
             let p = parameters();
             // Match the witnesses and exact query counts checked in Lean.
-            if rate >= 9 {
+            if tighter {
+                assert_eq!((p.agreement, p.mca_m, p.mca_d, p.queries), (34469, 4711, 1033326, 59));
+                assert!(p.rbr_bits >= 296. && p.qrom_bits >= 160.);
+            } else if rate >= 9 {
                 let expected = [
                     (48729, 4117, 634547, 58), (34469, 4711, 1033326, 52),
                     (24379, 6999, 2181625, 48), (17241, 34947, 15452864, 44),
@@ -466,6 +472,7 @@ mod tests {
                     &public, &table, schedule, || Some(parameters()), &mut XofRng::from_seed([seed; 32]),
                 ).unwrap();
                 let elapsed = start.elapsed();
+                assert!(bytes.len() <= if tighter { 108_040 } else { 96_200 });
                 let check = |b: &[u8]| verify_with_params(&public, b, schedule, || Some(parameters())).is_some();
                 let start = Instant::now();
                 assert!(check(&bytes));
@@ -485,8 +492,8 @@ mod tests {
                 if rate == 9 && pow == 18 && seed == 23 {
                     assert_eq!(size, 71_984);
                 }
-                println!("r={rate} pow={pow} seed={seed} bytes={} opening={size} paths={paths} values={fibers} \
-                    tail={terminal} other={rest} prove={elapsed:?} verify={verification:?}", bytes.len());
+                println!("r={rate} pow={pow} q={} seed={seed} bytes={} opening={size} paths={paths} values={fibers} \
+                    tail={terminal} other={rest} prove={elapsed:?} verify={verification:?}", p.queries, bytes.len());
                 bytes[prefix + size / 2] ^= 1;
                 assert!(!check(&bytes));
             }
