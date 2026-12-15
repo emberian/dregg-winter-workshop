@@ -108,15 +108,14 @@ def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 30 do
   -- idx is the number of rounds and nDuplex is the remaining prefix length.
   -- Squeeze exactly at the prefix boundary and after each 10-word round.
   let matrix ← SP.isZero pDuplex; let generic ← SP.neZero pDuplex
-  let dCell ← SP.add pDuplex (← SP.shl idx 1)
-  let dw ← readCells generic dCell 2
+  let (flags, snap) ← SP.consRead generic (← SP.add pDuplex idx)
   let close ← SP.ltu nDuplex seventeen
   let prefixLen ← SP.mux close nDuplex (← SP.const 16#64)
   let len ← SP.mux (← SP.isZero nDuplex) (← SP.const 10#64) prefixLen
-  let resetFlag ← SP.and generic (dw.getD 0 z)
-  let blkLen ← SP.mux matrix len (dw.getD 1 z)
-  let isSqueeze ← SP.mux matrix (← SP.and close one) (dw.getD 2 z)
-  let snapshotCell ← SP.and generic (dw.getD 3 z)
+  let resetFlag ← SP.and flags one
+  let blkLen ← SP.mux matrix len (← SP.shr flags 2)
+  let isSqueeze ← SP.mux matrix (← SP.and close one) (← SP.and (← SP.shr flags 1) one)
+  let snapshotCell := snap
 
   let okRst ← SP.ltu resetFlag two; let okSq ← SP.ltu isSqueeze two
   let okLen ← SP.ltu blkLen seventeen
@@ -146,15 +145,20 @@ def fpDuplexRowSrc : SemSrc := SP.regionC 1 "fp_duplex_row" 1 30 do
   -- Only the first extension element of a draw is addressed. The entire
   -- permutation state still flows to the next call.
   let sqWords ← readCells sqMask (← SP.add pSqueezed (← SP.add oCur (← SP.shl oCur 1))) 3
-  let badSq ← SP.and sqMask (← neqWords sqWords ((out.take 5) ++ [z]))
+  let nextACur ← SP.add aCur blkLen
+  let drawEnd ← SP.add pAbsorbed nextACur
+  let callTag ← SP.or idx (← SP.shl resetFlag 31)
+  let locator ← SP.and generic (← SP.or drawEnd (← SP.shl callTag 32))
+  let badSq ← SP.and sqMask (← neqWords sqWords ((out.take 5) ++ [locator]))
 
   let hasSnap ← SP.neZero snapshotCell
   let snapWords ← readCells hasSnap snapshotCell 13
   let badSnap ← SP.and hasSnap (← neqWords snapWords (out ++ [z]))
 
   SP.trapIf (← orAll [← SP.isZero okRst, ← SP.isZero okSq, ← SP.isZero okLen,
-    badIdx0, badRstEmpty, badFmt, badSq, badSnap])
-  let nextACur ← SP.add aCur blkLen; let nextOCur ← SP.add oCur isSqueeze
+    badIdx0, badRstEmpty, badFmt, badSq, badSnap,
+    ← SP.and generic (← SP.neZero (← SP.shr drawEnd 32))])
+  let nextOCur ← SP.add oCur isSqueeze
   let idx1 ← SP.addK idx 1#64
   let more ← SP.mux matrix (← SP.isZero (← SP.ltu idx nextOCur)) (← SP.ltu idx1 nDuplex)
   let nextIdx ← SP.mux matrix idx idx1
@@ -209,7 +213,7 @@ def fpQuadraticStep (claimW rhoW msgW : List Nat) : SP (List Nat) := do
 /-- Region 4 checks the opening point and reduces the child ClaimBatch together.
 Every message consumes ten absorbed words and each rho starts a fresh six-word
 squeeze block. No separate sumcheck routing or choice of recurrence. -/
-def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 10 do
+def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 11 do
   let one ← SP.const 1#64; let six ← SP.const 6#64
   let selfId ← SP.const 4#64
   let j ← SP.arg0; let bitVars ← SP.arg1
@@ -217,7 +221,12 @@ def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 10 do
   let rhoPtr ← SP.carryIn 2; let msgPtr ← SP.carryIn 3
   let openMsgBase ← SP.carryIn 4
   let claimW ← (List.range 5).mapM fun k => SP.carryIn (5+k)
-  let rhoJ ← arenaWordsDyn one rhoPtr 5
+  let callIdx ← SP.carryIn 10
+  let draw ← readCells one (← SP.shr rhoPtr 1) 3
+  let rhoJ := draw.take 5
+  let nextMsg ← SP.addK msgPtr 10#64
+  let expectedLocator ← SP.or nextMsg (← SP.shl callIdx 32)
+  let locator := draw.getD 5 callIdx
   let nextW ← fpQuadraticStep claimW rhoJ (← arenaWordsDyn one msgPtr 10)
   let lt6 ← SP.ltu j six
   let sixPlusRow ← SP.add six rowBits
@@ -227,11 +236,11 @@ def fpCodePointRowSrc : SemSrc := SP.regionC 4 "fp_code_point_row" 1 10 do
   let codeIdx ← SP.mux lt6 j (← SP.mux ltMid idxY idxU)
   let codeWordOff ← SP.add (← SP.addK openMsgBase 35#64) (← mul5NoMulSP codeIdx)
   let claimedCoord ← arenaWordsDyn one codeWordOff 5
-  SP.trapIf (← neqWords rhoJ claimedCoord)
+  SP.trapIf (← neqWords (rhoJ ++ [locator]) (claimedCoord ++ [expectedLocator]))
 
   let j1 ← SP.addK j 1#64; let more ← SP.ltu j1 bitVars
   let r ← SP.callNext more selfId j1 bitVars
-    ([f0, rowBits, ← SP.addK rhoPtr 6#64, ← SP.addK msgPtr 10#64, openMsgBase] ++ nextW)
+    ([f0, rowBits, ← SP.addK rhoPtr 6#64, nextMsg, openMsgBase] ++ nextW ++ [← SP.addK callIdx 1#64])
   SP.mux more r (← packExt5 (← SP.isZero more) nextW)
 
 /-- Region 7 (`fp_vp_token_sink`): zero-column `ChannelCo` sink for verified child opening tokens. -/
@@ -261,7 +270,7 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let isRec := cw.getD 0 z; let aParamsOff := cw.getD 1 z; let aUnifOff := cw.getD 2 z
   let aStmtHdrOff := cw.getD 3 z; let stmtTotalWords := cw.getD 4 z
   let aProfOff := cw.getD 5 z; let aRootOff := cw.getD 6 z; let snapCell := cw.getD 7 z
-  let rhoOff := cw.getD 8 z; let aBatchValOff := cw.getD 9 z; let openMsgBase := cw.getD 10 z
+  let rhoIdx := cw.getD 8 z; let aBatchValOff := cw.getD 9 z; let openMsgBase := cw.getD 10 z
   let multiples := cw.getD 11 z; let certQrom := cw.getD 12 z; let certRbr := cw.getD 13 z
   let childCops := cw.getD 14 z; let hasVp := cw.getD 15 z
   let vpDig := (cw.drop 16).take 4
@@ -356,18 +365,29 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let batch ← readCells one batchCell 6
   let msgWords ← SP.shl fiveBv 1
   let msgPtr ← SP.add pAbsorbed (← SP.sub aBatchValOff msgWords)
-  let rhoPtr ← SP.add (← SP.shl pSqueezed 1) rhoOff
+  let (_, childDraws) ← SP.consRead one (← SP.const 6#64)
+  let rhoCell ← SP.add pSqueezed (← SP.add rhoIdx (← SP.shl rhoIdx 1))
+  let rhoPtr ← SP.shl rhoCell 1
+  let endDraw ← SP.add rhoIdx bitVars
   let start := batch.getD 0 z
   let countW ← arenaWordsDyn one (← SP.add pAbsorbed start) 1
   let nClaims := countW.getD 0 z
   let countEnd ← SP.add (← SP.addK start 1#64) (← mul5NoMulSP nClaims)
   let block ← SP.const 6#64
+  let gammaPtr ← SP.sub rhoPtr block
+  let (_, gammaLocator) ← SP.consRead one (← SP.addK (← SP.shr gammaPtr 1) 2#64)
+  let gammaCall ← SP.shr gammaLocator 32
+  let nextCall ← SP.addK gammaCall 1#64
+  let gammaEnd ← SP.and gammaLocator (← SP.const 0xffffffff#64)
   SP.trapIf (← orAll [← SP.isZero nClaims, ← SP.neZero (← SP.shr nClaims 32),
-    ← SP.neZero (← SP.shr start 32), ← SP.ltu rhoOff block,
+    ← SP.neZero (← SP.shr start 32), ← SP.isZero rhoIdx,
+    ← SP.neZero (← SP.shr nextCall 31), ← SP.neZero (← SP.shr msgPtr 32),
+    ← SP.neZero (← SP.shr aBatchValOff 32), ← SP.neZero (← SP.shr rhoIdx 31),
+    ← SP.ltu childDraws endDraw, ← neqWords [gammaEnd] [msgPtr],
     ← neqWords [countEnd] [← SP.sub aBatchValOff msgWords]])
   let initial ← SP.callC one (← SP.const 12#64) z nClaims
-    (List.replicate 5 z ++ [msgPtr, ← SP.sub rhoPtr block])
-  let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ (← unpackExt5 one initial))
+    (List.replicate 5 z ++ [msgPtr, gammaPtr])
+  let redPtr ← SP.callC one cpId z bitVars ([f0, rowBits, rhoPtr, msgPtr, openMsgBase] ++ (← unpackExt5 one initial) ++ [nextCall])
   let red ← SP.extFromWords (← unpackExt5 one redPtr)
   let weight ← SP.extFromWords ((batch.drop 1).take 5)
   let offset ← SP.extFromWords ((batch.drop 6).take 5)
@@ -656,7 +676,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let pAbsorbed := hdr.getD 6 z; let pSqueezed := hdr.getD 7 z
   let nChildren := hdr.getD 8 z; let pChildren := hdr.getD 9 z
   let nCops := hdr.getD 10 z; let pCops := hdr.getD 11 z
-  let pad := hdr.getD 13 z
+  let childDraws := hdr.getD 13 z
   let nGroups := hdr.getD 14 z; let pGroups := hdr.getD 15 z
 
   let reqQrom ← SP.add targetBits headroomBits
@@ -683,7 +703,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let claimedPost ← readCells one (← SP.const 22#64) 2
   let claimedRoot ← readCells one rootCell 2
 
-  let _ ← SP.callC one (← SP.const 1#64) z nDuplex
+  let draws ← SP.callC one (← SP.const 1#64) z nDuplex
     (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
   let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
   let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
@@ -702,7 +722,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let (po0, po1, po2, po3) ← SP.hashRead one pPo
 
   let _ ← SP.callC one (← SP.const 5#64) z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
-  SP.trapIf (← SP.neZero pad)
+  SP.trapIf (← neqWords [draws] [childDraws])
   let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, z]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr
 
@@ -720,7 +740,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
     ← SP.and (← SP.bit0 chainMode) (← neqWords [nChildren] [← SP.mux (← SP.eq steps one) one two])]
 
   SP.trapIf (← orAll [
-    badBudget, ← SP.isZero pDuplex, ← SP.isZero (← SP.ltu z nDuplex), ← SP.isZero (← SP.ltu z nChildren),
+    badBudget, ← SP.neZero (← SP.shr nDuplex 31), ← SP.neZero (← SP.shr pSqueezed 32), ← SP.isZero pDuplex, ← SP.isZero (← SP.ltu z nDuplex), ← SP.isZero (← SP.ltu z nChildren),
     ← SP.isZero (← SP.ltu z nCops), ← SP.isZero (← SP.ltu z nGroups),
     ← SP.isZero (← SP.ltu chainMode two), badSteps,
     ← neqWords [totalChildCops] [nCops],
