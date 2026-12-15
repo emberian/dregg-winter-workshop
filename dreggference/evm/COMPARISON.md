@@ -54,6 +54,19 @@ three commitments. These measurements use the Cancun Foundry config and
 exclude calldata, intrinsic gas, refunds and a subsequent publication. Leave
 the receipt cells empty until a real terminal verifier checks the spend.
 
+### Target for the terminal verifier
+
+The seeded small proof wrapped in the current `spendPrivate` ABI would use
+106,532 calldata bytes. Its ordinary intrinsic cost is 1,715,516 gas and
+its transaction floor is 4,257,290 gas. With the upper-length settlement
+measurement above as a conservative proxy, the verifier could use about
+2,374,025 gas before lifting the transaction above its floor. The budget
+to match the published self-transfer receipt is about 2,573,046 gas
+(4,456,311 − 1,715,516 − 167,749). This is a planning estimate for that
+calldata shape. Recompute it for the actual terminal proof, call overhead
+and settlement state. Once verification fits under the floor, smaller
+calldata is needed for further receipt savings.
+
 ### Client comparison
 
 Both direct relations have two inputs, three output commitments, uint128
