@@ -380,13 +380,13 @@ impl<'a> WprgView<'a> {
     /// Entries of the row `eq` table as laid out in stage scratch (at least `2^9`).
     #[inline]
     pub fn row_table_entries(&self) -> usize {
-        1usize << self.row_vars().max(FIXED_SCRATCH_VARS)
+        self.num_and_rows.max(1 << FIXED_SCRATCH_VARS)
     }
 
     /// Entries of the word `eq` table as laid out in stage scratch (at least `2^9`).
     #[inline]
     pub fn word_table_entries(&self) -> usize {
-        1usize << self.word_vars().max(FIXED_SCRATCH_VARS)
+        self.num_words.max(1 << FIXED_SCRATCH_VARS)
     }
 
     /// Bytes of scratch tail a stage of this circuit carries after its proof for `Everyday80`

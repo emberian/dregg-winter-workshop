@@ -37,8 +37,8 @@ pub const POOL_SPEND_WORDS: usize = 3_795;
 /// `WordAndRow`s of the pool-spend circuit.
 pub const POOL_SPEND_ROWS: usize = 3_793;
 /// Scratch bytes the verifier appends to a proof stage of this circuit after the proof:
-/// two `2^12`-entry tables and `1,536` weight buckets of 24 bytes each.
-pub const POOL_SPEND_STAGE_TAIL_BYTES: usize = (4_096 + 4_096 + 1_536) * 24;
+/// one entry per live row and word and `1,536` weight buckets of 24 bytes each.
+pub const POOL_SPEND_STAGE_TAIL_BYTES: usize = (POOL_SPEND_WORDS + POOL_SPEND_ROWS + 1_536) * 24;
 /// The verifier's digest of the pool-spend verifying key: `keccak256` of
 /// [`pool_spend_vk_payload`] over the Lean-emitted circuit bytes (`artifacts/pool_spend_q10.wprg`).
 /// A pool vault pins this value as its spend gate.
