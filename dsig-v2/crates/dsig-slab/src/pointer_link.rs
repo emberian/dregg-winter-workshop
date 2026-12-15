@@ -81,6 +81,8 @@
 //! is the paper's Theorem 5.5 and Lemma 4.2 restricted to lookups (no state link); the rows are
 //! Lean `Dsig.Piop.PointerLinkRows` (`mle_portRows`, `rows_lookup_rejects`, `rows_onehot_rejects`).
 
+mod shared;
+
 use std::collections::HashMap;
 
 use dsig_binfield::ext::{dot, pair_products_c02, scale_slice, weighted_pair_products_01inf};
@@ -313,6 +315,7 @@ pub struct PointerLinkCo {
     widths: Vec<usize>,
     /// Whether `bind` absorbs the description of the target, hosts and ports.
     described: bool,
+    shared_batches: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1406,9 +1409,18 @@ impl PointerLinkCo {
         }
         let (entry_vars, _) = target.try_placement().ok_or(PointerLinkError::Segment)?;
         let widths = Self::chunk_widths(entry_vars).ok_or(PointerLinkError::Segment)?;
-        let co = Self { target, hosts, widths, described: true };
+        let co = Self { target, hosts, widths, described: true, shared_batches: false };
         co.check(layout)?;
         Ok(co)
+    }
+
+    /// Experimental transcript with one ragged sumcheck for all host and
+    /// pointer segment claims. Both parties must select it in advance.
+    /// This changes the challenge schedule and masking budget. A joint
+    /// soundness and hiding analysis is still outstanding.
+    pub fn experimental_shared_batches(mut self) -> Self {
+        self.shared_batches = true;
+        self
     }
 
     pub fn widths(&self) -> &[usize] {
@@ -1478,6 +1490,11 @@ impl PointerLinkCo {
                     desc.extend(p.coord_words().map(|x| x as u64));
                 }
             }
+        }
+        // BinTranscript labels are diagnostic only. Inject a real word
+        // even when the layout description is already bound by the caller.
+        if self.shared_batches {
+            t.absorb_word(LABEL, u64::from_le_bytes(*b"PLSGB001"));
         }
         t.absorb_words(LABEL, &desc);
         let tau_b = t.draw_challenges(BIT_VARS);
@@ -1780,7 +1797,11 @@ impl Coprocessor for PointerLinkCo {
         let row_deg = self.row_degree();
         for h in &self.hosts {
             // `[share_access, share_rv]`, `row_rounds`, `[en, coords, chunk, mirror]`, host batch, ptr batch.
-            sends += 2 + h.row_vars() * row_deg + (1 + nc + 2 * d) + batch(h.stride_vars) + batch(BIT_VARS);
+            sends += 2 + h.row_vars() * row_deg + (1 + nc + 2 * d);
+            sends += if self.shared_batches { 2 } else { batch(h.stride_vars) + batch(BIT_VARS) };
+        }
+        if self.shared_batches {
+            sends += 2 * self.hosts.iter().map(|h| h.stride_vars.max(BIT_VARS)).max().unwrap_or(0);
         }
         // 1 index final (`access * M~(r)`) + per host: `(d - 1)` chunk product chain + `1` (`en * ...`) + `d` mirrors.
         let products = 1 + 2 * d * self.hosts.len();
@@ -1968,6 +1989,8 @@ impl Coprocessor for PointerLinkCo {
         coins.lambda2 = tx.draw_challenge();
         lap("link/row-tables");
         let mut hosts = Vec::with_capacity(self.hosts.len());
+        let mut pending = Vec::new();
+        let mut folds = Vec::new();
         for (k, (h, (en_col, v_col, chunks, mirrors, share_access, share_rv))) in
             self.hosts.iter().zip(row_tables).enumerate()
         {
@@ -2012,9 +2035,17 @@ impl Coprocessor for PointerLinkCo {
             let sent_vals = tx.send(LABEL_ROW_FINALS, &vals);
             lap("link/row-sumcheck");
             let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
-            let (host_batch, hc) = Self::prove_batch_in(table, &host_g, Some(m_host), tx);
-            let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
-            claims.extend([hc, pc]);
+            let (host_batch, ptr_batch) = if self.shared_batches {
+                pending.push((host_g, ptr_g));
+                folds.push(m_host);
+                let empty = ClaimBatchProof { rounds: Vec::new(), value: BinExt::ZERO };
+                (empty.clone(), empty)
+            } else {
+                let (host_batch, hc) = Self::prove_batch_in(table, &host_g, Some(m_host), tx);
+                let (ptr_batch, pc) = Self::prove_batch_in(table, &ptr_g, None, tx);
+                claims.extend([hc, pc]);
+                (host_batch, ptr_batch)
+            };
             hosts.push(HostLinkProof {
                 access: share_access,
                 rv: share_rv,
@@ -2027,6 +2058,9 @@ impl Coprocessor for PointerLinkCo {
                 ptr_batch,
             });
             lap("link/row-batches");
+        }
+        if self.shared_batches {
+            shared::prove(table, &pending, folds, &mut hosts, tx, &mut claims);
         }
         Ok((PointerLinkProof { rv: sent_rv, index_rounds, t_vals: sent_t_vals, access: sent_access, target_batches, hosts }, claims))
     }
@@ -2078,6 +2112,7 @@ impl Coprocessor for PointerLinkCo {
             return Err(PointerLinkError::Shares);
         }
         Self::draw_row_coins(&mut coins, t);
+        let mut pending = Vec::new();
         for (k, ((h, hp), (sh_access, sh_rv))) in self.hosts.iter().zip(&proof.hosts).zip(shares).enumerate() {
             let target = self.row_target(&coins, k, sh_access, sh_rv, &r);
             let (point, reduced) = hidden::verify_rounds(a, t, LABEL_ROW, target, &hp.row_rounds, h.row_vars(), self.row_degree())
@@ -2089,8 +2124,15 @@ impl Coprocessor for PointerLinkCo {
                 return Err(PointerLinkError::RowFinal);
             }
             let (host_g, ptr_g) = self.row_claims(&coins, k, &r, &point, &vals);
-            claims.push(Self::verify_batch_in(a, layout, &host_g, &hp.host_batch, t)?);
-            claims.push(Self::verify_batch_in(a, layout, &ptr_g, &hp.ptr_batch, t)?);
+            if self.shared_batches {
+                pending.push((host_g, ptr_g));
+            } else {
+                claims.push(Self::verify_batch_in(a, layout, &host_g, &hp.host_batch, t)?);
+                claims.push(Self::verify_batch_in(a, layout, &ptr_g, &hp.ptr_batch, t)?);
+            }
+        }
+        if self.shared_batches {
+            shared::verify(layout, &pending, &proof.hosts, a, t, &mut claims)?;
         }
         Ok(claims)
     }

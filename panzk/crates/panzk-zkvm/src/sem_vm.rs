@@ -3553,7 +3553,16 @@ impl SemVmProgram {
         shape: &SemTraceShape,
     ) -> Result<Option<PointerLinkCo>, SemVmError> {
         let Some((target, hosts)) = self.link_parts(kind, layout, entry, shape, true)? else { return Ok(None) };
-        PointerLinkCo::new(layout, target, hosts).map(|co| Some(co.bound())).map_err(|e| SemVmError::Layout(format!("{kind:?} zk link: {e:?}")))
+        let co = PointerLinkCo::new(layout, target, hosts)
+            .map_err(|e| SemVmError::Layout(format!("{kind:?} zk link: {e:?}")))?
+            .bound();
+        // Test-only protocol comparison. Both the prover and fresh verifier
+        // must select this domain before building the mask plan.
+        #[cfg(test)]
+        if matches!(kind, LinkKind::Arena) && std::env::var_os("DSIG_SHARED_ARENA").is_some_and(|v| v == "1") {
+            return Ok(Some(co.experimental_shared_batches()));
+        }
+        Ok(Some(co))
     }
 
     /// The Keccak sponge coprocessor of `2^lh` hash instances.
@@ -5802,41 +5811,20 @@ impl SemVmProgram {
         // Record `ClaimBatchProof` rounds synchronously with `verify_claim_batch_hidden`!
         let a_cb_start = cur_a(&t);
         let (_, sq_before_cb, _) = dsig_field::duplex::duplex_tap_cursor();
-        let (reduced, batch_q) = dsig_slab::claim_batch::verify_claim_batch_hidden(
-            &reserved,
-            &all_claims,
-            mask_base,
-            &opening.batch,
-            &mut t,
-        )
-        .map_err(|e| SemVmError::Opening(format!("claim batch: {e:?}")))?;
+        let (reduced, batch_q, batch_initial, batch_weight) =
+            dsig_slab::claim_batch::verify_claim_batch_hidden_with_weights(
+                &reserved, &all_claims, mask_base, &opening.batch, &mut t,
+            )
+            .map_err(|e| SemVmError::Opening(format!("claim batch: {e:?}")))?;
         // `verify_claim_batch_hidden` absorbed: `1` (`claims.len()`), `5 * all_claims.len()` (`h.c`),
         // squeezed `gamma` (`sq_before_cb`), then for round `j = 0..bit_vars`: absorbed `10` words
         // (`sent = [c0, c2]`) and squeezed `rho[j]` (`sq_before_cb + 1 + j` at `pos = 0`), then
         // absorbed `5` words (`opening.batch.value`).
-        let mut a_round_cur = a_cb_start + 1 + 5 * all_claims.len();
-        let mut batch_rounds = Vec::with_capacity(opening.batch.rounds.len());
-        for j in 0..opening.batch.rounds.len() {
-            batch_rounds.push((a_round_cur, 18 * (sq_before_cb + 1 + j)));
-            a_round_cur += 10;
-        }
-        let a_batch_final_val_off = a_round_cur;
+        let a_batch_final_val_off = a_cb_start + 1 + 5 * all_claims.len() + 10 * opening.batch.rounds.len();
         debug_assert_eq!(cur_a(&t), a_batch_final_val_off + 5);
-
-        let tiling_oracle = dsig_slab::carried_public::ClaimBatchTilingOracle::new(layout);
-        // Reconstruct `gamma` from the exact `ClaimBatch` initial `.c` and `w_at(rho)`:
-        // `verify_claim_batch_hidden` left `reduced = (rho, opening.batch.value)` and `batch_q.value = final_c ^ (value * w_at)`.
-        let rho = reduced.0.clone();
-        let batch_final_val = reduced.1;
+        let first_rho_word = 18 * (sq_before_cb + 1);
+        let (rho, batch_final_val) = reduced;
         let batch_offset_c = batch_q.as_ref().map_or(BinExt::ZERO, |q| q.value);
-
-        // Compute `batch_init_claim_c` and `batch_weight_at_rho` directly by replaying the 5-line constant recurrence:
-        let (_, _) = (&tiling_oracle, &batch_q);
-        // Squeeze `gamma` came from `sq_before_cb` words `0..5` — we also compute `final_c` in caller from `tap.squeezed[sq_before_cb][0..5]`,
-        // or directly from a 4-line clone before `verify_claim_batch_hidden`? NEVER clone `t` inside `with_duplex_tap`!
-        // Instead, compute `final_c` from `(gamma_sq_idx = sq_before_cb)` OR let caller read `tap.squeezed[sq_before_cb]`!
-        // Even better: `gamma` is `tap.squeezed[sq_before_cb][0..5]`, and `final_c` folded over `opening.batch.rounds` with `rho[j]` gives
-        // `w_at * batch_final_val = final_c ^ batch_offset_c`!
 
         if let Some(q) = batch_q {
             all_sparse.push(q);
@@ -5888,7 +5876,6 @@ impl SemVmProgram {
         // Also verify the actual coset `UniformPlan` `BinPcs` opening on an untrapped aligned transcript
         // (suspend tap or verify outside tap!).
         let _ = (bound, word_claim);
-        let claim_cs: Vec<BinExt> = all_claims.iter().map(|(_, h)| h.c).collect();
 
         Ok(ExtractedChildZkTrace {
             uniform_plan: uplan,
@@ -5900,13 +5887,12 @@ impl SemVmProgram {
             a_root_off,
             snapshot_call_idx,
             aligned_duplex_state,
-            gamma_squeeze_idx: sq_before_cb,
-            claim_cs,
-            batch_rounds,
+            first_rho_word,
+            batch_initial,
+            batch_weight,
             a_batch_final_val_off,
             batch_final_val,
             batch_offset_c,
-            rho,
             code_point_rho,
             opening_stmt_digest,
             coprocessors: cop_steps,
@@ -5983,13 +5969,12 @@ pub(crate) struct ExtractedChildZkTrace {
     pub a_root_off: usize,
     pub snapshot_call_idx: usize,
     pub aligned_duplex_state: DuplexState,
-    pub gamma_squeeze_idx: usize,
-    pub claim_cs: Vec<BinExt>,
-    pub batch_rounds: Vec<(usize, usize)>,
+    pub first_rho_word: usize,
+    pub batch_initial: BinExt,
+    pub batch_weight: BinExt,
     pub a_batch_final_val_off: usize,
     pub batch_final_val: BinExt,
     pub batch_offset_c: BinExt,
-    pub rho: Vec<BinExt>,
     pub code_point_rho: Vec<BinExt>,
     pub opening_stmt_digest: [u64; 4],
     pub coprocessors: Vec<ExtractedCoprocessorStep>,

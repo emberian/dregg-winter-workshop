@@ -584,6 +584,20 @@ pub fn verify_claim_batch_hidden<V: ClaimView + ?Sized>(
     proof: &ClaimBatchProof,
     t: &mut BinTranscript,
 ) -> Result<(BinClaim, Option<SparseQuery>), ClaimBatchError> {
+    let (claim, query, _, _) = verify_claim_batch_hidden_with_weights(view, claims, batch_base, proof, t)?;
+    Ok((claim, query))
+}
+
+/// The same verifier, exposing its initial constant and terminal tiling weight
+/// to the fixed-point book. The weight depends on the query points even when
+/// the opened value is zero and cannot be recovered by division in that case.
+pub fn verify_claim_batch_hidden_with_weights<V: ClaimView + ?Sized>(
+    view: &V,
+    claims: &[(Vec<BinExt>, Hid)],
+    batch_base: usize,
+    proof: &ClaimBatchProof,
+    t: &mut BinTranscript,
+) -> Result<(BinClaim, Option<SparseQuery>, BinExt, BinExt), ClaimBatchError> {
     let n = claims.first().ok_or(ClaimBatchError::Shape)?.0.len();
     let nc = view.committed_vars();
     if n <= LANE_VARS
@@ -605,6 +619,7 @@ pub fn verify_claim_batch_hidden<V: ClaimView + ?Sized>(
         .iter()
         .zip(&gammas)
         .fold(Hid::from(BinExt::ZERO), |acc, ((_, h), &g)| acc + h.clone() * g);
+    let initial = hid_claim.c;
     let mut point = Vec::with_capacity(nc);
     for (j, &sent) in proof.rounds.iter().enumerate() {
         t.absorb_ext(LABEL_ROUND, &sent);
@@ -625,7 +640,7 @@ pub fn verify_claim_batch_hidden<V: ClaimView + ?Sized>(
     } else {
         Some(SparseQuery { terms: diff.terms, value: diff.c })
     };
-    Ok(((point, proof.value), query))
+    Ok(((point, proof.value), query, initial, w_at))
 }
 
 /// Clear round messages `[c0, c2]` and final value `m~(point)` that `claim_batch` computes on

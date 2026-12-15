@@ -1124,7 +1124,8 @@ mod tests {
         let mut fp_root =
             GigacircuitSparseRamSharder::fold_leaves_into_closed_fixed_point_zk(&tree, [0x77; 32])
                 .expect("depth-2 closed fixed-point Qrom148 proof");
-        eprintln!("depth2 fold tree elapsed {:?}", start.elapsed());
+        let demo = std::env::var_os("DSIG_FP_EVERYDAY80").is_some_and(|v| v == "1");
+        eprintln!("depth2 fold tree elapsed {:?} (includes extra terminal demo={demo})", start.elapsed());
         // This parallel tree commits the first pre-state and the ordered
         // binary reduction of all four post-states, not the merged dictionary.
         let combine = |a: [u64; 4], b: [u64; 4]| ts12([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
