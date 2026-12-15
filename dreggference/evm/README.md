@@ -257,8 +257,37 @@ would double count call overhead and omit the rest of the spend.
 
 ```sh
 # From dreggference/evm
-forge test --offline --match-path 'test/{PikkuFoldVerifier,CohortPrefix,Jsp2Swar,BinPcsSwar}.t.sol' -vv
+forge test --offline --match-path 'test/{PikkuFoldVerifier,CohortPrefix,Jsp2Swar,BinPcsSwar,TensorTree}.t.sol' -vv
 ```
+
+## Sharing a path across four tables
+
+[TensorTree](test/TensorTree.t.sol) opens four public 512-byte slices at
+each of the same 58 Quarter positions. Both layouts send the indices once,
+use the same 118,784 B of data and use two native Keccak calls per digest
+with address and layout tags. The sparse fixture fills unopened subtrees
+with addressed digests. These roots differ from the TurboSHAKE roots above.
+
+| Layout | Wire incl. roots | ABI calldata | Execution gas | Osaka Anvil receipt |
+| --- | ---: | ---: | ---: | ---: |
+| Four trees | 234,304 B | 234,404 B | 1,648,535 | 9,315,740 |
+| One tuple per leaf | 149,056 B | 149,156 B | 455,448 | 5,915,990 |
+
+Each of three eliminated trees saves 591 siblings and one root, all 48 B.
+The [transaction floor](https://eips.ethereum.org/EIPS/eip-7623) determines
+both receipts. These savings cannot be added to the SWAR result. If a reader
+only needs one plane, one separate tree costs 59,968 B on this wire. The
+tuple still costs 149,056 B. Three separate planes cost 176,192 B, so three
+is the break-even count for this shape when choosing between the two fixed
+layouts. A custom grouping can do better for a predictable subset.
+
+The probe tests authentication against supplied roots, including byte changes
+and plane swaps. It omits proving, state binding, private masks and deriving the
+positions. Shared positions must follow from the protocol. Independently
+sampled proofs cannot acquire this property by changing serialization.
+The current Quarter fixture already has one tree. See the
+[tensor experiments](../../docs/foundations/tensor-openings.md) for a real
+pair of tables sampled together.
 
 ## Replaying the checks
 
