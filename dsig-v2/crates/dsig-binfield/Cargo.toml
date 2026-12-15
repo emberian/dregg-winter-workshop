@@ -6,6 +6,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+row-lab = []
 # Cross-runtime test vectors only.
 verification-trace = []
 opcount = ["dsig-field/opcount"]

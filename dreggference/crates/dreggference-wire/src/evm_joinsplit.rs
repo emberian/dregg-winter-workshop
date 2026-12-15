@@ -164,16 +164,41 @@ fn prove_with_rng(witness: &Witness, schedule: Schedule, rng: &mut XofRng) -> Re
 }
 
 fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut XofRng) -> Result<Vec<u8>, String> {
-    prove_table_with_params(public, table, schedule, || schedule.params(), rng)
+    prove_table_with_params(public, table, Protocol::Uniform(schedule), || schedule.params(), rng)
+}
+
+// The caller pins the protocol before decoding. Keep the experimental
+// commitment out of the public Schedule, even in builds with row-lab enabled.
+#[derive(Clone, Copy)]
+enum Protocol {
+    Uniform(Schedule),
+    #[cfg(all(test, feature = "row-lab"))]
+    RowLab(&'static [u8]),
+}
+
+impl Protocol {
+    fn envelope(self) -> (Schedule, &'static [u8], &'static [u8]) {
+        match self {
+            Self::Uniform(s) => (s, s.tag(), s.domain()),
+            #[cfg(all(test, feature = "row-lab"))]
+            Self::RowLab(domain) => (Schedule::Quarter, b"JSPQRL1", domain),
+        }
+    }
 }
 
 fn prove_table_with_params(
     public: &Public,
     table: &[u64],
-    schedule: Schedule,
+    protocol: Protocol,
     params: impl Fn() -> Option<BinPcsParams>,
     rng: &mut XofRng,
 ) -> Result<Vec<u8>, String> {
+    let (schedule, tag, domain) = protocol.envelope();
+    let commit = match protocol {
+        Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_params,
+        #[cfg(all(test, feature = "row-lab"))]
+        Protocol::RowLab(_) => ZkSlabProver::commit_row_lab,
+    };
     let relation = Relation::load(schedule);
     relation
         .circuit
@@ -184,8 +209,8 @@ fn prove_table_with_params(
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
     let data = Zeroizing::new(relation.circuit.fill_table_words(&plan, table, &statement, rng));
     for _ in 0..16 {
-        let mut t = BinTranscript::new(schedule.domain());
-        let mut p = ZkSlabProver::commit_uniform_with_params(
+        let mut t = BinTranscript::new(domain);
+        let mut p = commit(
             plan.layout.clone(),
             &data,
             &shapes,
@@ -211,7 +236,7 @@ fn prove_table_with_params(
             Err(e) => return Err(format!("opening: {e:?}")),
         };
         let mut w = Writer::new();
-        w.tag(schedule.tag());
+        w.tag(tag);
         rows.write_with(&mut w, &rows.inner().to_bytes());
         wiring.write_with(&mut w, &wiring.inner().to_bytes());
         hash.write_with(&mut w, &hash.inner().to_bytes());
@@ -238,18 +263,24 @@ pub fn verify_with_schedule(public: &Public, bytes: &[u8], schedule: Schedule) -
     {
         return false;
     }
-    verify_with_params(public, bytes, schedule, || schedule.params()).is_some()
+    verify_with_params(public, bytes, Protocol::Uniform(schedule), || schedule.params()).is_some()
 }
 
 // Private decoder. Research fixtures can exceed the pinned schedule's wire limit.
 fn verify_with_params(
     public: &Public,
     bytes: &[u8],
-    schedule: Schedule,
+    protocol: Protocol,
     params: impl FnOnce() -> Option<BinPcsParams>,
 ) -> Option<()> {
+    let (schedule, tag, domain) = protocol.envelope();
+    let verifier = match protocol {
+        Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_params,
+        #[cfg(all(test, feature = "row-lab"))]
+        Protocol::RowLab(_) => ZkSlabVerifier::new_row_lab,
+    };
     let mut r = Reader::new(bytes);
-    r.tag(schedule.tag())?;
+    r.tag(tag)?;
     let rows = HiddenProof::read_with(&mut r, WordAndProof::from_bytes)?;
     let wiring = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
     let hash = HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes)?;
@@ -258,8 +289,8 @@ fn verify_with_params(
     let (plan, co, statement) = relation.plan(public);
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
-    let mut t = BinTranscript::new(schedule.domain());
-    let mut v = ZkSlabVerifier::new_uniform_with_params(
+    let mut t = BinTranscript::new(domain);
+    let mut v = verifier(
         plan.layout,
         &shapes,
         &opening,
@@ -409,6 +440,115 @@ mod tests {
         opening_bill(Schedule::Quarter, 96_200);
     }
 
+    /// Full private transfer on both commitments. The row experiment reuses
+    /// Quarter's circuit, mask layout and PCS parameters for comparison only.
+    #[cfg(all(test, feature = "row-lab"))]
+    #[test]
+    fn quarter_row_lab() {
+        use dsig_binfield::{BinExt, GF2_64, BIN_DIGEST_BYTES, BIN_EXT_BYTES};
+
+        let quarter = Schedule::Quarter;
+        let lab = Protocol::RowLab(b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/v1");
+        let witness = fixture(0, 0);
+        let check = |public: &Public, bytes: &[u8], protocol| {
+            verify_with_params(public, bytes, protocol, || quarter.params()).is_some()
+        };
+        let mut previous = None;
+        for seed in [23u8, 24, 25] {
+            let measure = |label: &str, protocol| {
+                let start = Instant::now();
+                let mut rng = XofRng::from_seed([seed; 32]);
+                let (public, _, table) = witness.build_quarter_trace().unwrap();
+                let bytes = prove_table_with_params(&public, &table, protocol, || quarter.params(), &mut rng).unwrap();
+                let prove = start.elapsed();
+                let start = Instant::now();
+                match protocol {
+                    Protocol::Uniform(_) => assert!(verify_with_schedule(&public, &bytes, quarter)),
+                    Protocol::RowLab(_) => assert!(check(&public, &bytes, protocol)),
+                }
+                let verify = start.elapsed();
+
+                let mut r = Reader::new(&bytes);
+                r.tag(protocol.envelope().1).unwrap();
+                HiddenProof::read_with(&mut r, WordAndProof::from_bytes).unwrap();
+                let rows = bytes.len() - r.remaining();
+                HiddenProof::read_with(&mut r, WiringProof::from_bytes).unwrap();
+                let wiring = bytes.len() - r.remaining();
+                HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes).unwrap();
+                let prefix = bytes.len() - r.remaining();
+                assert_eq!(prefix, 21_672);
+                let opening = ZkUniformOpening::from_bytes(r.rest()).unwrap();
+                assert_eq!(opening.to_bytes(), &bytes[prefix..]);
+                let [tree] = &opening.pcs.openings[..] else { panic!("single tree") };
+                assert!(tree.ext_fibers.is_empty() && opening.pcs.canopies.is_empty());
+                let paths = tree.siblings.len() * BIN_DIGEST_BYTES;
+                let values = tree.base_fibers.len() * 8;
+                let tail = opening.pcs.final_coeffs.len() * BIN_EXT_BYTES;
+                let size = bytes.len() - prefix;
+                let other = size - paths - values - tail;
+                println!("quarter {label} seed={seed} bytes={} prefix={prefix} opening={size} paths={paths} \
+                    values={values} tail={tail} other={other} prove={prove:?} verify={verify:?}", bytes.len());
+                (public, bytes, [rows, wiring, prefix], opening)
+            };
+            let (public, control, offsets, _) = measure("uniform", Protocol::Uniform(quarter));
+            let (row_public, mut bytes, ends, opening) = measure("row-lab", lab);
+            assert_eq!(row_public, public);
+            assert_eq!(ends, offsets);
+            if seed == 23 {
+                assert_eq!(control.len(), 93_656);
+            }
+            let prefix = ends[2];
+            let (_, _, statement) = Relation::load(quarter).plan(&public);
+            assert_quarter_statement(&statement);
+            assert_eq!(opening.pcs.sumcheck.len(), 5);
+            assert_eq!(opening.pcs.final_coeffs.len(), dsig_binfield::pcs::row_lab::SENT);
+            assert_eq!(opening.pcs.openings[0].base_fibers.len() % 27, 0);
+
+            // Cross-protocol wires fail at the tag. Change just the domain
+            // while keeping the correct tag, decoder and commitment algorithm.
+            assert!(!verify_with_schedule(&public, &bytes, quarter));
+            assert!(!check(&public, &control, lab));
+            assert!(!check(&public, &bytes, Protocol::RowLab(quarter.domain())));
+            assert!(!check(&public, &bytes[..bytes.len() - 1], lab));
+            bytes.push(0);
+            assert!(!check(&public, &bytes, lab));
+            bytes.pop();
+            let mut other = public;
+            other.memo_hash[0] ^= 1;
+            assert!(!check(&other, &bytes, lab));
+            for end in ends {
+                bytes[end - 1] ^= 1;
+                assert!(!check(&public, &bytes, lab), "hidden proof ending at {end}");
+                bytes[end - 1] ^= 1;
+            }
+
+            // Splice openings from other valid proofs, then change individual
+            // fields without breaking the lab opening's encoding.
+            let reject = |field: &str, suffix: &[u8]| {
+                let bad = [&bytes[..prefix], suffix].concat();
+                assert!(!check(&public, &bad, lab), "accepted changed {field} at seed {seed}");
+            };
+            reject("ordinary opening", &control[prefix..]);
+            if let Some(other) = previous.replace(bytes[prefix..].to_vec()) {
+                reject("row opening from previous seed", &other);
+            }
+            let mutate = |field, change: fn(&mut ZkUniformOpening)| {
+                let mut bad = opening.clone();
+                change(&mut bad);
+                reject(field, &bad.to_bytes());
+            };
+            mutate("commitment", |o| o.commitment.root[0] ^= 1);
+            mutate("batch round", |o| o.batch.rounds[0][0] += BinExt::ONE);
+            mutate("batch value", |o| o.batch.value += BinExt::ONE);
+            mutate("lane", |o| o.pcs.lane_evals[0][0] += BinExt::ONE);
+            mutate("sumcheck", |o| o.pcs.sumcheck[0][0] += BinExt::ONE);
+            mutate("terminal", |o| o.pcs.final_coeffs[0] += BinExt::ONE);
+            mutate("fiber", |o| o.pcs.openings[0].base_fibers[0] += GF2_64::ONE);
+            mutate("sibling", |o| o.pcs.openings[0].siblings[0][0] ^= 1);
+            mutate("nonce", |o| o.pcs.pow_nonce ^= 1);
+        }
+    }
+
     /// Re-run the whole private payment with the same witness and masks, varying
     /// only the expansion. The 2^26-symbol case allocates at least 512 MiB.
     /// No files are written and no new schedule is exposed by the payment API.
@@ -418,6 +558,7 @@ mod tests {
     fn quarter_expansion() {
         use dsig_binfield::BinTarget;
         let schedule = Schedule::Quarter;
+        let protocol = Protocol::Uniform(schedule);
         let witness = fixture(0, 0);
         // One lower-grinding control at the existing expansion. See
         // Dsig.ConcreteSecurity.BinPcsPlan.quarterResearchRows.
@@ -460,7 +601,7 @@ mod tests {
                 // The live trace plus mask bank cannot fit after reserving the larger pads.
                 assert!(plan.data_words() < 6176 + 5 * (538 + 40));
                 let (public, _, table) = witness.build_quarter_trace().unwrap();
-                let err = prove_table_with_params(&public, &table, schedule, || Some(parameters()), &mut XofRng::from_seed([23; 32]))
+                let err = prove_table_with_params(&public, &table, protocol, || Some(parameters()), &mut XofRng::from_seed([23; 32]))
                     .unwrap_err();
                 assert!(err.contains("TableSize"), "{err}");
                 continue;
@@ -469,11 +610,11 @@ mod tests {
                 let start = Instant::now();
                 let (public, _, table) = witness.build_quarter_trace().unwrap();
                 let mut bytes = prove_table_with_params(
-                    &public, &table, schedule, || Some(parameters()), &mut XofRng::from_seed([seed; 32]),
+                    &public, &table, protocol, || Some(parameters()), &mut XofRng::from_seed([seed; 32]),
                 ).unwrap();
                 let elapsed = start.elapsed();
                 assert!(bytes.len() <= if tighter { 108_040 } else { 96_200 });
-                let check = |b: &[u8]| verify_with_params(&public, b, schedule, || Some(parameters())).is_some();
+                let check = |b: &[u8]| verify_with_params(&public, b, protocol, || Some(parameters())).is_some();
                 let start = Instant::now();
                 assert!(check(&bytes));
                 let verification = start.elapsed();

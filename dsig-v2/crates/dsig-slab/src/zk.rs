@@ -396,6 +396,77 @@ pub(crate) fn bind_uniform_statement(
     )
 }
 
+// Selected by the enclosing protocol on both sides, never by proof bytes.
+#[derive(Clone, Copy)]
+enum UniformBackend {
+    Coset,
+    #[cfg(feature = "row-lab")]
+    RowLab,
+}
+
+impl UniformBackend {
+    fn prepare(
+        self,
+        layout: &Layout,
+        cop_slots: usize,
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        _t: &mut BinTranscript,
+    ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
+        #[cfg(feature = "row-lab")]
+        if let Self::RowLab = self {
+            if profile != BinZkProfile::Standard128 {
+                return Err(ZkSlabError::ProfileMismatch);
+            }
+            // Require an explicit Quarter schedule. select_uniform_plan also
+            // checks the whole canonical descriptor and coset via UniformPlan.
+            if !params.as_ref().is_some_and(pcs::row_lab::is_quarter) {
+                return Err(ZkSlabError::TableSize);
+            }
+        }
+        let (plan, reserved) = select_uniform_plan(layout, cop_slots, uniform_target(profile), params)?;
+        #[cfg(feature = "row-lab")]
+        if let Self::RowLab = self {
+            if plan.uniform_rows != 16 || plan.pad_bits != 6 {
+                return Err(ZkSlabError::TableSize);
+            }
+            // The transcript ignores labels. Absorb the backend as header
+            // bytes before the shared descriptor, statement and root.
+            _t.absorb_header(LABEL_STATEMENT, b"dsig-spine/zk/pcs/quarter-row-lab/v1");
+        }
+        Ok((plan, reserved))
+    }
+
+    fn commit(self, plan: &UniformPlan, table: &[u64]) -> CommittedPcs {
+        match self {
+            Self::Coset => {
+                let mut code_order = par::map_range(table.len(), 1 << 14, |c| table[plan.table_index(c)]);
+                let (_, state) = pcs::commit(&plan.params, &code_order);
+                wipe_words_ct(&mut code_order);
+                CommittedPcs::Coset(state)
+            }
+            #[cfg(feature = "row-lab")]
+            Self::RowLab => CommittedPcs::RowLab(pcs::row_lab::RowState::commit(table)),
+        }
+    }
+}
+
+enum CommittedPcs {
+    Coset(BinProverState),
+    #[cfg(feature = "row-lab")]
+    RowLab(pcs::row_lab::RowState),
+}
+
+impl CommittedPcs {
+    fn commitment(&self) -> &BinCommitment {
+        match self {
+            Self::Coset(state) => state.commitment(),
+            #[cfg(feature = "row-lab")]
+            Self::RowLab(state) => state.commitment(),
+        }
+    }
+}
+
 struct UniformProverState {
     plan: UniformPlan,
     reserved: ReservedLayout,
@@ -403,7 +474,7 @@ struct UniformProverState {
     /// Committed table in table-index order (data pieces + mask bank + uniform words), read by
     /// the hiding claim batch.
     committed_table: Vec<u64>,
-    pcs_state: BinProverState,
+    pcs_state: CommittedPcs,
 }
 
 impl Drop for UniformProverState {
@@ -515,6 +586,36 @@ impl ZkSlabProver {
         rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_backend(layout, data, shapes, statement, profile, params, rng, t, UniformBackend::Coset)
+    }
+
+    /// Experimental Quarter row commitment. Requires the pinned schedule and
+    /// `open_uniform_encoded(FiberWire::Reduced, ...)`. For research only.
+    #[cfg(feature = "row-lab")]
+    pub fn commit_row_lab(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::commit_with_backend(layout, data, shapes, statement, profile, params, rng, t, UniformBackend::RowLab)
+    }
+
+    fn commit_with_backend(
+        layout: Layout,
+        data: &[u64],
+        shapes: &[Vec<Vec<usize>>],
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        rng: &mut XofRng,
+        t: &mut BinTranscript,
+        backend: UniformBackend,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         if data.len() != layout.words() {
             return Err(ZkSlabError::TableSize);
         }
@@ -523,15 +624,19 @@ impl ZkSlabProver {
         // shape partition gives unrelated one-time pads and uniform words.
         let shape_words = encode_shapes_words(shapes);
         let shape_bytes: Vec<u8> = shape_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rng_label: &[u8] = match backend {
+            UniformBackend::Coset => LABEL_PROVER_RNG,
+            #[cfg(feature = "row-lab")]
+            UniformBackend::RowLab => b"dsig-spine/zk/prover-rng/quarter-row-lab/v1",
+        };
         rng.rebind(
-            LABEL_PROVER_RNG,
+            rng_label,
             &[statement, &layout.descriptor(), &[profile.id(), 2u8], &shape_bytes],
             &[data],
         );
         let bit_vars = layout.bit_vars();
-        let target = uniform_target(profile);
         let cop_slots = cop_mask_slots(shapes);
-        let (plan, reserved) = select_uniform_plan(&layout, cop_slots, target, params)?;
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, params, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
 
         let mut bank = MaskBank::new();
@@ -561,10 +666,11 @@ impl ZkSlabProver {
                 *w = rng.next_u64();
             }
         }
-        let mut code_order: Vec<u64> = par::map_range(committed_table.len(), 1 << 14, |c| committed_table[plan.table_index(c)]);
-        let (commitment, pcs_state) = pcs::commit(&plan.params, &code_order);
-        wipe_words_ct(&mut code_order);
-        drop(code_order);
+        #[cfg(feature = "row-lab")]
+        if let UniformBackend::RowLab = backend {
+            pcs::row_lab::shorten(&mut committed_table);
+        }
+        let pcs_state = backend.commit(&plan, &committed_table);
         if crate::slab::trace_enabled() {
             crate::slab::trace(
                 "zk uniform commit",
@@ -578,7 +684,7 @@ impl ZkSlabProver {
                 ),
             );
         }
-        let bound = bind_uniform_statement(t, &plan, shapes, bank.values.len(), statement, &layout, profile, &commitment);
+        let bound = bind_uniform_statement(t, &plan, shapes, bank.values.len(), statement, &layout, profile, pcs_state.commitment());
         Ok(Self {
             profile,
             layout,
@@ -691,15 +797,24 @@ impl ZkSlabProver {
             FORCE_GP_FAILS.set(FORCE_GP_FAILS.get() - 1);
             return Err(ZkSlabError::GeneralPosition);
         }
-        let pcs = self
-            .uniform
-            .plan
-            .open_bound_encoded(&self.uniform.bound, &self.uniform.pcs_state, &eval_claim, word_claim.as_ref(), wire, t)
-            .map_err(|e| match e {
-                UniformError::GeneralPosition => ZkSlabError::GeneralPosition,
-                UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
-                UniformError::Pcs(p) => ZkSlabError::Pcs(p),
-            })?;
+        let u = &self.uniform;
+        let pcs = match &u.pcs_state {
+            CommittedPcs::Coset(state) => u.plan
+                .open_bound_encoded(&u.bound, state, &eval_claim, word_claim.as_ref(), wire, t)
+                .map_err(|e| match e {
+                    UniformError::GeneralPosition => ZkSlabError::GeneralPosition,
+                    UniformError::InfeasibleShape => ZkSlabError::Pcs(BinPcsError::Size),
+                    UniformError::Pcs(p) => ZkSlabError::Pcs(p),
+                })?,
+            #[cfg(feature = "row-lab")]
+            CommittedPcs::RowLab(state) => {
+                if wire != pcs::FiberWire::Reduced {
+                    return Err(ZkSlabError::Pcs(BinPcsError::Shape));
+                }
+                let bank = word_claim.as_ref().ok_or(ZkSlabError::Masks)?;
+                state.open(&u.bound, &u.committed_table, &eval_claim[0], bank, t).map_err(ZkSlabError::Pcs)?
+            }
+        };
         if crate::slab::trace_enabled() {
             crate::slab::trace("zk uniform open", start, format_args!("2^{} bits", self.uniform.plan.params.bit_vars));
         }
@@ -718,6 +833,7 @@ impl ZkSlabProver {
 }
 
 struct UniformVerifierState {
+    backend: UniformBackend,
     plan: UniformPlan,
     reserved: ReservedLayout,
     bound: BoundStatement,
@@ -785,10 +901,37 @@ impl ZkSlabVerifier {
         params: Option<pcs::BinPcsParams>,
         t: &mut BinTranscript,
     ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::new_with_backend(layout, shapes, opening, statement, profile, params, t, UniformBackend::Coset)
+    }
+
+    /// Research verifier for the experimental Quarter row commitment.
+    /// Requires `finish_uniform_encoded(..., FiberWire::Reduced, ...)`.
+    #[cfg(feature = "row-lab")]
+    pub fn new_row_lab(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkUniformOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        t: &mut BinTranscript,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
+        Self::new_with_backend(layout, shapes, opening, statement, profile, params, t, UniformBackend::RowLab)
+    }
+
+    fn new_with_backend(
+        layout: Layout,
+        shapes: &[Vec<Vec<usize>>],
+        opening: &ZkUniformOpening,
+        statement: &[u8],
+        profile: BinZkProfile,
+        params: Option<pcs::BinPcsParams>,
+        t: &mut BinTranscript,
+        backend: UniformBackend,
+    ) -> Result<Self, ZkSlabError<core::convert::Infallible>> {
         if opening.profile != profile {
             return Err(ZkSlabError::ProfileMismatch);
         }
-        let target = uniform_target(profile);
         let mut slot = 0usize;
         let bank_layouts: Vec<Vec<MaskLayout>> = shapes
             .iter()
@@ -802,7 +945,7 @@ impl ZkSlabVerifier {
                     .collect()
             })
             .collect();
-        let (plan, reserved) = select_uniform_plan(&layout, slot, target, params)?;
+        let (plan, reserved) = backend.prepare(&layout, slot, profile, params, t)?;
         let batch_slots = 2 * plan.params.bit_vars;
         let (batch_layout, num_masks) = MaskLayout::at(slot, &[batch_slots - 1]);
         let bound = bind_uniform_statement(t, &plan, shapes, num_masks, statement, &layout, profile, &opening.commitment);
@@ -810,7 +953,7 @@ impl ZkSlabVerifier {
             profile,
             layout,
             commitment: opening.commitment.clone(),
-            uniform: Box::new(UniformVerifierState { plan, reserved, bound }),
+            uniform: Box::new(UniformVerifierState { backend, plan, reserved, bound }),
             shapes: shapes.to_vec(),
             num_masks,
             bank_layouts,
@@ -896,9 +1039,19 @@ impl ZkSlabVerifier {
             self.sparse.push(q);
         }
         let word_claim = fold_bank_queries(&u.reserved, self.num_masks, &self.sparse, t)?;
-        u.plan
-            .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
-            .map_err(ZkSlabError::Pcs)
+        match u.backend {
+            UniformBackend::Coset => u.plan
+                .verify_bound_encoded(&u.bound, &opening.commitment, &[reduced], word_claim.as_ref(), &opening.pcs, wire, t)
+                .map_err(ZkSlabError::Pcs),
+            #[cfg(feature = "row-lab")]
+            UniformBackend::RowLab => {
+                if wire != pcs::FiberWire::Reduced {
+                    return Err(ZkSlabError::Pcs(BinPcsError::Shape));
+                }
+                let bank = word_claim.as_ref().ok_or(ZkSlabError::Masks)?;
+                pcs::row_lab::verify(&u.bound, &self.commitment, &reduced, bank, &opening.pcs, t).map_err(ZkSlabError::Pcs)
+            }
+        }
     }
 
     /// Finish verification against a [`ZkSlabOpening`] ([`ZkSlabOpening::Uniform`]).
@@ -1203,6 +1356,41 @@ mod tests {
     /// view under shifted bank slots and shifted `UniformPlan` uniform words.
     #[test]
     fn two_witnesses_one_whole_uniform_proof_view() {
+        two_witnesses(UniformBackend::Coset, BinZkProfile::Everyday80, None);
+    }
+
+    #[cfg(feature = "row-lab")]
+    #[test]
+    fn row_lab_pins_quarter_and_separates_the_first_challenge() {
+        let layout = Layout::new(&[("a", 10)]).unwrap();
+        let profile = BinZkProfile::Standard128;
+        let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
+        let first = |backend: UniformBackend, params, profile, byte| {
+            let mut t = BinTranscript::new(b"same outer protocol");
+            let (plan, _) = backend.prepare(&layout, 0, profile, params, &mut t)?;
+            let commitment = BinCommitment { root: [byte; BIN_DIGEST_BYTES] };
+            bind_uniform_statement(&mut t, &plan, &[], 40, b"stmt", &layout, profile, &commitment);
+            Ok::<_, ZkSlabError<core::convert::Infallible>>(t.challenge_ext())
+        };
+        let row = UniformBackend::RowLab;
+        let challenge = first(row, Some(params.clone()), profile, 1).unwrap();
+        assert_ne!(challenge, first(UniformBackend::Coset, Some(params.clone()), profile, 1).unwrap());
+        assert_ne!(challenge, first(row, Some(params.clone()), profile, 2).unwrap());
+        assert!(first(row, None, profile, 1).is_err());
+        assert!(first(row, Some(params.clone()), BinZkProfile::Everyday80, 1).is_err());
+        assert!(first(row, Some(params.with_encoding(pcs::OpeningEncoding::CanopyPaths)), profile, 1).is_err());
+    }
+
+    // Fixed coins only. This checks the joint algebraic view including
+    // the earlier masked batch, excluding commitment and sibling hashes.
+    #[cfg(feature = "row-lab")]
+    #[test]
+    fn two_witnesses_one_whole_row_lab_proof_view() {
+        let params = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Qrom128, 18).unwrap();
+        two_witnesses(UniformBackend::RowLab, BinZkProfile::Standard128, Some(params));
+    }
+
+    fn two_witnesses(backend: UniformBackend, profile: BinZkProfile, params: Option<pcs::BinPcsParams>) {
         use crate::claim_batch::claim_batch_clear_rounds_at;
         use crate::layout::Axis;
         use crate::wiring::Wiring;
@@ -1226,8 +1414,8 @@ mod tests {
         let shape_wr = wiring.hidden_shape(&layout);
         let shapes = vec![shape_co.mask_shape(), shape_wr.mask_shape()];
         let cop_slots = cop_mask_slots(&shapes);
-        let profile = BinZkProfile::Everyday80;
-        let (plan, reserved) = resolve_uniform_plan(&layout, cop_slots, uniform_target(profile)).unwrap();
+        let mut t_a = BinTranscript::new(b"two-witness-whole");
+        let (plan, reserved) = backend.prepare(&layout, cop_slots, profile, params, &mut t_a).unwrap();
         let nc = plan.params.bit_vars;
         let batch_slots = 2 * nc;
         let total_slots = cop_slots + batch_slots;
@@ -1242,11 +1430,12 @@ mod tests {
                 *w = rng.next_u64();
             }
         }
-        let code_a: Vec<u64> = (0..n_words).map(|c| table_a[plan.table_index(c)]).collect();
-        let (comm_a, state_a) = pcs::commit(&plan.params, &code_a);
-
-        let mut t_a = BinTranscript::new(b"two-witness-whole");
-        let bound_a = bind_uniform_statement(&mut t_a, &plan, &shapes, total_slots, b"stmt", &layout, profile, &comm_a);
+        #[cfg(feature = "row-lab")]
+        if let UniformBackend::RowLab = backend {
+            pcs::row_lab::shorten(&mut table_a);
+        }
+        let state_a = backend.commit(&plan, &table_a);
+        let bound_a = bind_uniform_statement(&mut t_a, &plan, &shapes, total_slots, b"stmt", &layout, profile, state_a.commitment());
         let t_post_root = t_a.clone();
 
         let base_co = 0usize;
@@ -1288,9 +1477,30 @@ mod tests {
             queries_a.push(q);
         }
         let word_claim_a = fold_bank_queries(&reserved, total_slots, &queries_a, &mut t_a).unwrap();
-        let (pcs_a, coins_a) = plan
-            .open_bound_with_coins(&bound_a, &state_a, &[(r_batch.clone(), batch_a.value)], word_claim_a.as_ref(), &mut t_a)
-            .expect("general position");
+        enum Solver {
+            Coset(Box<UniformShiftSolver>),
+            #[cfg(feature = "row-lab")]
+            RowLab(Box<pcs::row_lab::RowShiftSolver>),
+        }
+        let eval = (r_batch.clone(), batch_a.value);
+        let (pcs_a, solver) = match &state_a {
+            CommittedPcs::Coset(state) => {
+                let claims = [eval];
+                let (proof, coins) = plan
+                    .open_bound_with_coins(&bound_a, state, &claims, word_claim_a.as_ref(), &mut t_a)
+                    .expect("general position");
+                let solver = UniformShiftSolver::new(&plan, &claims, word_claim_a.as_ref(), &coins).unwrap();
+                (proof, Solver::Coset(Box::new(solver)))
+            }
+            #[cfg(feature = "row-lab")]
+            CommittedPcs::RowLab(state) => {
+                let (proof, solver) = state
+                    .open_with_solver(&bound_a, &table_a, &eval, word_claim_a.as_ref().unwrap(), &mut t_a)
+                    .unwrap();
+                (proof, Solver::RowLab(Box::new(solver)))
+            }
+        };
+        drop(state_a);
 
         let sent0_a: Vec<BinExt> = hp0_a
             .inner()
@@ -1363,7 +1573,11 @@ mod tests {
         };
         let claim_pts: Vec<&[BinExt]> = claims_a.iter().map(|(z, _)| z.as_slice()).collect();
 
-        let solver = UniformShiftSolver::new(&plan, &[(r_batch.clone(), batch_a.value)], word_claim_a.as_ref(), &coins_a).unwrap();
+        let explain_shift = |delta: &[u64]| match &solver {
+            Solver::Coset(s) => s.explain_shift(delta),
+            #[cfg(feature = "row-lab")]
+            Solver::RowLab(s) => s.explain_shift(delta),
+        };
         let make_non_uniform_delta = |bank_delta_batch: &[BinExt]| -> Vec<u64> {
             let mut full_bank = bank_b.clone();
             for j in 0..batch_slots {
@@ -1392,12 +1606,12 @@ mod tests {
             .expect("batch slot term");
         init_batch[first_slot - base_batch] = cop_rhs * first_c.inverse();
         let delta_0 = make_non_uniform_delta(&init_batch);
-        let u_0 = solver.explain_shift(&delta_0).expect("u_0");
+        let u_0 = explain_shift(&delta_0).expect("u_0");
         let d0_full: Vec<u64> = delta_0.iter().zip(&u_0).map(|(&a, &b)| a ^ b).collect();
         let delta_b_batch = eval_q_batch(&d0_full);
 
         let delta_1 = make_non_uniform_delta(&delta_b_batch);
-        let u_1 = solver.explain_shift(&delta_1).expect("u_1");
+        let u_1 = explain_shift(&delta_1).expect("u_1");
         let d1_full: Vec<u64> = delta_1.iter().zip(&u_1).map(|(&a, &b)| a ^ b).collect();
         let q_1: Vec<BinExt> = eval_q_batch(&d1_full)
             .into_iter()
@@ -1409,6 +1623,10 @@ mod tests {
             q_1[..2 * (6 + plan.pad_bits)].iter().all(|&x| x == BinExt::ZERO),
             "sub-pad_bits claim-batch rounds have zero bank/uniform coupling"
         );
+        #[cfg(feature = "row-lab")]
+        if let UniformBackend::RowLab = backend {
+            assert!(q_1.iter().any(|&x| x != BinExt::ZERO), "fixture must exercise joint batch correction");
+        }
         let active_idx: Vec<usize> = (2 * (6 + plan.pad_bits)..batch_slots).collect();
         let n_bits = 320 * active_idx.len();
         let pack_bits = |v: &[BinExt]| -> Vec<u64> {
@@ -1420,54 +1638,56 @@ mod tests {
             }
             out
         };
-        let kernels = solver.pad_kernel_shifts(160).expect("pad kernels");
-        let mut basis: Vec<(Vec<u64>, usize, Vec<(usize, u64)>)> = Vec::with_capacity(n_bits);
+        let kernels = match &solver {
+            Solver::Coset(s) => s.pad_kernel_shifts(160),
+            #[cfg(feature = "row-lab")]
+            Solver::RowLab(s) => s.pad_kernel_shifts(336),
+        }.expect("pad kernels");
+        // Solve over GF(2). Each kernel has 64 scalar bits. Store their
+        // combination densely alongside the reduced row, one word per
+        // kernel, so eliminating a pivot is just one contiguous XOR.
+        let mut basis: Vec<Option<Vec<u64>>> = vec![None; n_bits];
         let mut target = pack_bits(&q_1);
-        let mut solved_comb: Vec<(usize, u64)> = Vec::new();
+        let words = target.len();
+        target.resize(words + kernels.len(), 0);
+        let pivot = |row: &[u64]| {
+            row[..words].iter().enumerate().find_map(|(i, &x)| {
+                (x != 0).then(|| i * 64 + x.trailing_zeros() as usize)
+            })
+        };
+        let reduce = |row: &mut [u64], basis: &[Option<Vec<u64>>]| {
+            while let Some(p) = pivot(row) {
+                let Some(src) = &basis[p] else { return Some(p) };
+                row.iter_mut().zip(src).for_each(|(x, y)| *x ^= y);
+            }
+            None
+        };
+        let mut needed = pivot(&target);
         'outer: for (ki, kv) in kernels.iter().enumerate() {
             for bit in 0..64u32 {
+                if needed.is_none() {
+                    break 'outer;
+                }
                 let scale = GF2_64(1u64 << bit);
                 let scaled: Vec<u64> = kv.iter().map(|&w| if w == 0 { 0 } else { (GF2_64(w) * scale).0 }).collect();
-                let mut vec_b = pack_bits(&eval_q_batch(&scaled));
-                let mut comb: Vec<(usize, u64)> = vec![(ki, 1u64 << bit)];
-                for (brow, p, bcomb) in &basis {
-                    if (vec_b[p / 64] >> (p % 64)) & 1 == 1 {
-                        vec_b.iter_mut().zip(brow).for_each(|(a, &c)| *a ^= c);
-                        for &(bi, bm) in bcomb {
-                            if let Some(s) = comb.iter_mut().find(|(i, _)| *i == bi) {
-                                s.1 ^= bm;
-                            } else {
-                                comb.push((bi, bm));
-                            }
-                        }
+                let mut row = pack_bits(&eval_q_batch(&scaled));
+                row.resize(target.len(), 0);
+                row[words + ki] = scale.0;
+                if let Some(p) = reduce(&mut row, &basis) {
+                    basis[p] = Some(row);
+                    if needed == Some(p) {
+                        needed = reduce(&mut target, &basis);
                     }
-                }
-                if let Some(p) = (0..n_bits).find(|&p| (vec_b[p / 64] >> (p % 64)) & 1 == 1) {
-                    comb.retain(|&(_, m)| m != 0);
-                    if (target[p / 64] >> (p % 64)) & 1 == 1 {
-                        target.iter_mut().zip(&vec_b).for_each(|(a, &c)| *a ^= c);
-                        for &(bi, bm) in &comb {
-                            if let Some(s) = solved_comb.iter_mut().find(|(i, _)| *i == bi) {
-                                s.1 ^= bm;
-                            } else {
-                                solved_comb.push((bi, bm));
-                            }
-                        }
-                        if target.iter().all(|&w| w == 0) {
-                            break 'outer;
-                        }
-                    }
-                    basis.push((vec_b, p, comb));
                 }
             }
         }
-        assert!(target.iter().all(|&w| w == 0), "ker(V_open) explains the entire claim-batch residual");
+        assert!(needed.is_none(), "ker(V_open) explains the entire claim-batch residual");
 
         for j in 0..batch_slots {
             bank_b[base_batch + j] = bank_a[base_batch + j] ^ delta_b_batch[j];
         }
         let mut u_ker = vec![0u64; n_words];
-        for (ki, mask) in solved_comb {
+        for (ki, &mask) in target[words..].iter().enumerate() {
             if mask == 0 {
                 continue;
             }
@@ -1488,11 +1708,12 @@ mod tests {
         assert_ne!(table_a, table_b);
         assert_ne!(bank_a, bank_b);
 
-        let code_b: Vec<u64> = (0..n_words).map(|c| table_b[plan.table_index(c)]).collect();
-        let (comm_b, state_b) = pcs::commit(&plan.params, &code_b);
+        let state_b = backend.commit(&plan, &table_b);
+        let comm_b = state_b.commitment();
+        assert_ne!(bound_a.root(), &comm_b.root);
         let bound_b = BoundStatement::bind_with(
             &plan.params,
-            &comm_b,
+            comm_b,
             &mut BinTranscript::new(b"hvzk-test-b"),
             LABEL_STATEMENT,
             LABEL_ROOTS,
@@ -1517,9 +1738,14 @@ mod tests {
         let word_claim_b = fold_bank_queries(&reserved, total_slots, &queries_b, &mut t_b).unwrap();
         assert_eq!(word_claim_a, word_claim_b, "folded WordClaim identical");
 
-        let pcs_b = plan
-            .open_bound(&bound_b, &state_b, &[(r_batch_b.clone(), batch_b.value)], word_claim_b.as_ref(), &mut t_b)
-            .expect("general position");
+        let eval_b = (r_batch_b, batch_b.value);
+        let pcs_b = match &state_b {
+            CommittedPcs::Coset(state) => plan
+                .open_bound(&bound_b, state, &[eval_b], word_claim_b.as_ref(), &mut t_b)
+                .expect("general position"),
+            #[cfg(feature = "row-lab")]
+            CommittedPcs::RowLab(state) => state.open(&bound_b, &table_b, &eval_b, word_claim_b.as_ref().unwrap(), &mut t_b).unwrap(),
+        };
         assert_eq!(pcs_a.lane_evals, pcs_b.lane_evals, "PCS lane evaluations identical");
         assert_eq!(pcs_a.sumcheck, pcs_b.sumcheck, "PCS sumcheck rounds identical");
         assert_eq!(pcs_a.fold_terms, pcs_b.fold_terms, "PCS fold terms identical");
@@ -1546,6 +1772,10 @@ mod tests {
             vq.push(q);
         }
         let vwc = fold_bank_queries(&reserved, total_slots, &vq, &mut tv_b).unwrap();
-        plan.verify_bound(&bound_b, &comm_b, &[vred], vwc.as_ref(), &pcs_b, &mut tv_b).unwrap();
+        match backend {
+            UniformBackend::Coset => plan.verify_bound(&bound_b, comm_b, &[vred], vwc.as_ref(), &pcs_b, &mut tv_b).unwrap(),
+            #[cfg(feature = "row-lab")]
+            UniformBackend::RowLab => pcs::row_lab::verify(&bound_b, comm_b, &vred, vwc.as_ref().unwrap(), &pcs_b, &mut tv_b).unwrap(),
+        }
     }
 }

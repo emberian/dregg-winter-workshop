@@ -594,7 +594,7 @@ fn additive_fft_row_seq(
 }
 
 /// Encode one row of `2^m` `u64` words into `(novel_coeffs, rs_codeword)` on `stage1` `luts`.
-fn encode_one_row(
+pub(super) fn encode_one_row(
     row_words: &[u64],
     d_row: usize,
     luts: &[[[GF2_64; 256]; 4]],
@@ -608,7 +608,7 @@ fn encode_one_row(
 
 /// Cache-blocked parallel transpose from `L` row codewords (`row_codes[r][q]`) into fiber-major
 /// `code0_fibers[q * L + r]` followed by 8-way SIMD Keccak addressed leaf hashing (`tree_id`).
-fn transpose_and_build_tree_simd(
+pub(super) fn transpose_and_build_tree_simd(
     tree_id: u64,
     row_codes: &[Vec<GF2_64>],
     n_leaves: usize,
