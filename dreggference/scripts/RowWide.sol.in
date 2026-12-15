@@ -18,16 +18,17 @@ contract WideControl {
     function stage(address target, bytes calldata data,uint256 expected,uint256 number)
         private returns(bytes memory) {
         (bool ok,bytes memory state) = target.staticcall(data);
-        require(ok && state.length == expected);
+        if (!ok) { assembly ("memory-safe") { revert(add(state,32),mload(state)) } }
+        require(state.length == expected);
         bytes32 id = keccak256(state);
-        require(status[id] == 0);
+        if (status[id] != 0) { assembly ("memory-safe") { mstore(0,40) revert(0,32) } }
         status[id] = number;
         emit Continuation(state);
         return state;
     }
     function consume(bytes calldata data,uint256 len,uint256 number) private {
         bytes32 key = keccak256(data[data.length-len:]);
-        require(status[key] == number);
+        if (status[key] != number) { assembly ("memory-safe") { mstore(0,41) revert(0,32) } }
         status[key] = 3;
     }
     fallback(bytes calldata data) external returns(bytes memory) {
@@ -38,7 +39,8 @@ contract WideControl {
         }
         consume(data,@LAST@,middle == address(0) ? 1 : 2);
         (bool checked,bytes memory out) = meter.call(data);
-        require(checked && out.length == 384);
+        if (!checked) { assembly ("memory-safe") { revert(add(out,32),mload(out)) } }
+        require(out.length == 384);
         return out;
     }
 }

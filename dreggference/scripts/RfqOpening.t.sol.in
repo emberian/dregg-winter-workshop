@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IDreggFiVault} from "../src/DreggFiTypes.sol";
+import {RowStages, RowOpening, NativeTree} from "./RowStages.sol";
+import {RowTranscript} from "./RowTranscript.sol";
+
+interface OpeningVm {
+    function readFileBinary(string calldata path) external view returns(bytes memory);
+    function getCode(string calldata artifact) external view returns(bytes memory);
+    function etch(address target, bytes calldata runtime) external;
+    function expectRevert() external;
+    function expectRevert(bytes calldata message) external;
+}
+
+// The vector authenticates a real row opening. Only the preceding projection
+// is assumed here, so no synthetic quote is submitted for settlement.
+contract OpeningStages is RowStages {
+    constructor(address pool, RowOpening verifier) RowStages(
+        address(0),address(0),address(0),address(0),address(0),verifier,address(0),pool) {}
+
+    function primeProjection(bytes32 digest,bytes calldata tree,bytes calldata fs,bytes calldata y) external {
+        partialChecks[keccak256(abi.encodePacked(digest,tree[:48],fs[:472],y))] = true;
+    }
+}
+
+contract RfqOpeningTest is RowTranscript {
+    OpeningVm constant vm = OpeningVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    IDreggFiVault constant vault = IDreggFiVault(address(0x12345678));
+    OpeningStages host;
+
+    function setUp() public {
+        address tree = address(0xB177);
+        address fold = address(0xB178);
+        vm.etch(tree,vm.readFileBinary("artifacts/RowTree.bin"));
+        vm.etch(fold,vm.readFileBinary("artifacts/RowFold.bin"));
+        vm.etch(address(vault),vm.readFileBinary("artifacts/DreggFiVault.bin"));
+        // Load creation code separately to keep the test runtime small.
+        bytes memory init = bytes.concat(vm.getCode("RowStages.sol:RowOpening"),abi.encode(NativeTree(tree),fold));
+        address verifier;
+        assembly ("memory-safe") { verifier := create(0,add(init,32),mload(init)) }
+        require(verifier.code.length > 0, "missing row opening");
+        host = new OpeningStages(address(vault),RowOpening(verifier));
+        vault.initialize(bytes32(uint256(123)),address(host),address(789),bytes32(uint256(1)),bytes32(uint256(2)),3600);
+    }
+
+    function load(string memory name) private view returns(bytes memory) {
+        return vm.readFileBinary(string.concat("test/fixtures/row-",name,".bin"));
+    }
+
+    function testStageLegWithGeneratedOpening() public {
+        IDreggFiVault.SpendParams memory p;
+        p.poolRoot = vault.currentRoot();
+        p.nf0 = bytes32(uint256(1));
+        p.nf1 = bytes32(uint256(2));
+        p.cmOut[0] = bytes32(uint256(3));
+        p.memoHash = bytes32("RFQ1");
+        bytes memory leg = abi.encode(vault.poolScope(),p);
+        bytes32 digest = vault.spendStatementsRoot(p);
+        bytes memory tree = load("tree");
+        bytes memory y = load("y");
+        bytes memory fs = load("fs");
+        bytes memory hint = load("hint");
+        require(keccak256(deriveRowWeights(tree,y,fs)) == keccak256(load("weights")), "reference selector");
+        host.primeProjection(digest,tree,fs,y);
+        tree[111] ^= 0x01;
+        require(deriveRowWeights(tree,y,fs).length == 0, "wrong position");
+        vm.expectRevert();
+        host.stageLeg(leg,tree,fs,y,hint);
+        require(!host.legReady(digest));
+        tree[111] ^= 0x01;
+        host.stageLeg(leg,tree,fs,y,hint);
+        require(host.legReady(digest));
+        vm.expectRevert("missing stage");
+        host.stageLeg(leg,tree,fs,y,hint);
+        require(vault.nextLeafIndex() == 0 && !vault.nullifiers(p.nf0) && !vault.nullifiers(p.nf1));
+    }
+}

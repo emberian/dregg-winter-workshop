@@ -15,6 +15,11 @@ import Dreggference.ObliviousNaming
 import Dreggference.FlappyRunSlabEmit
 import Dreggference.Evm.VaultRefine
 import Dreggference.Evm.PikkuFoldMulKat
+import Dreggference.Evm.GuardKat
+import Dreggference.Evm.Jsp2Statement
+import Dreggference.Evm.Jsp2Expand
+import Dreggference.Evm.RowSlots
+import Dreggference.Evm.RowShort
 
 /-!
 # Formal invariants for `dreggference`

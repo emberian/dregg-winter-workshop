@@ -291,6 +291,25 @@ contract RowJoined is RowQuotient, RowTranscript {
         require(deriveRowWeights(tree,coeff,fs).length == 0);
     }
 
+    // Positions end before the authentication paths. The native verifier owns the full frame.
+    function testTreeFrameConsumesAuthenticationPathsExactly() public view {
+        bytes memory tree = load("tree");
+        require(treeVerifier.verifyRowTree(tree), "reference tree");
+        uint count;
+        assembly ("memory-safe") { count := mload(add(tree,80)) }
+        require(tree.length > 80 + 288*count, "expected authentication paths");
+        rejectFrame(cut(tree,0,80 + 288*count));
+        rejectFrame(cut(tree,0,tree.length-1));
+        rejectFrame(bytes.concat(tree,hex"01"));
+        rejectFrame(bytes.concat(tree,new bytes(288)));
+    }
+
+    function rejectFrame(bytes memory tree) private view {
+        (bool ok,bytes memory result) = address(treeVerifier).staticcall(
+            abi.encodeCall(treeVerifier.verifyRowTree,(tree)));
+        require(!ok && bytes4(result) == bytes4(keccak256("InvalidOpening()")), "tree framing");
+    }
+
     function testBinding() public view {
         bytes memory tree = load("tree");
         bytes memory weights = load("weights");

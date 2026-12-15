@@ -4,7 +4,9 @@
 Mirror cache_right_a, matmul_cached_right_a and square_a over the CRT ring.
 One test process holds every share. No networking, MACs, sacrifice or security.
 """
+import argparse
 from math import sqrt
+from time import perf_counter
 from random import Random
 
 Q = 1 << 12
@@ -84,7 +86,8 @@ def dual(x, factor):
             for i, a in enumerate(x) for j, b in enumerate(x) if j >= i]
 
 
-def check():
+def check(long=False):
+    start_time = perf_counter()
     max_abs, max_raw, checked = 0., 0, 0
     for h in range(HEADS):
         gamma = 0.95 + h * 0.003
@@ -92,19 +95,33 @@ def check():
         def vector(scale):
             return [round(Q * rng.uniform(-scale, scale)) for _ in range(D)]
 
-        rows = [(vector(1/sqrt(D)), vector(1)) for _ in range(W+2)]
-        prefix = cache(rows[:W])
-        for t in (W+1, W+2):
+        # A full block is sealed exactly once. Only the unfinished tail
+        # needs repacking. Compare the retained path with every original row.
+        positions = [W-1, W, W+1, W+2, 2*W-1, 2*W, 2*W+1]
+        if h == 0:
+            positions.extend([512, 8192] if long else [512])
+        rows = [(vector(1/sqrt(D)), vector(1)) for _ in range(positions[-1])]
+        retained = []
+        for t in positions:
+            begin = perf_counter()
+            while (len(retained)+1)*W <= t:
+                start = len(retained)*W
+                retained.append(cache(rows[start:start+W]))
             q = vector(1/sqrt(D))
             query = split(q)
             weights = [gamma**j for j in reversed(range(t))]
             decay = [round(Q*g) for g in weights]
-            old = read(query, prefix, decay[:W])
-            new = read(query, cache(rows[W:t]), decay[W:])
+            blocks = retained.copy()
+            if t % W:
+                blocks.append(cache(rows[len(retained)*W:t]))
+            acc = [[0]*D, [0]*D]
+            for i, block in enumerate(blocks):
+                part = read(query, block, decay[i*W:(i+1)*W])
+                acc = [add(a,b) for a,b in zip(acc, part, strict=True)]
             # First reconstruction, only in the test oracle.
-            result = [((x + M//2) % M) - M//2 for x in add(*map(add, old, new))]
+            result = [((x + M//2) % M) - M//2 for x in add(*acc)]
             ds = [dot(q, k)**2 for k, _ in rows[:t]]
-            if h == 0:
+            if h == 0 and t <= 2*W+1:
                 phi = dual(q, 2)
                 assert [dot(phi, dual(k, 1)) for k, _ in rows[:t]] == ds
             for i, raw in enumerate(result):
@@ -117,6 +134,14 @@ def check():
                 assert err <= sum(map(abs, products)) / (2 * Q**6) + 1e-14
                 max_abs = max(max_abs, err)
                 checked += 1
+            if t >= 512:
+                # Each cache has V, both shares of V and F for each K/V cell.
+                raw_cells = 4 * 2 * t * D
+                assert sum(len(a.v) for block in retained for a in block)*4 == raw_cells
+                print(f"head 0, T={t}, retained ring cells {raw_cells}, "
+                      f"cache extension, check and oracle {perf_counter()-begin:.3f}s")
+    assert checked == (HEADS * 7 + (2 if long else 1)) * D
+    print(f"simulation including oracle {perf_counter()-start_time:.3f}s")
     print(f"{checked} exact outputs, peak {max_raw.bit_length()} bits, "
           f"max abs decay error {max_abs:.9g}")
     s = round(sqrt(2)*Q)
@@ -140,5 +165,10 @@ def budget():
 
 
 if __name__ == "__main__":
-    check()
+    if not __debug__:
+        raise RuntimeError("enable assertions for the retention oracle")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--long", action="store_true",
+                        help="also retain and check 8192 tokens on one head (memory intensive)")
+    check(parser.parse_args().long)
     budget()

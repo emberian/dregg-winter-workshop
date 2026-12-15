@@ -1185,6 +1185,10 @@ def whirKeccakProg : EvmProg := whirKeccakProgFor (Kat.profiles.filter (deployed
 /-- `WhirKeccakVerifierWide`: the comparison schedules (`Unique80`, `Qrom128`, `2^20` variables). -/
 def whirKeccakWideProg : EvmProg := whirKeccakProgFor (Kat.profiles.filter (!deployedNames.contains ·.name))
 
+#guard match whirKeccakProg.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+#guard match whirKeccakWideProg.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+
+
 /-! ## 14. Known answers -/
 
 /-- Every schedule fits the memory map: rounds, queries, fold widths, final polynomial,

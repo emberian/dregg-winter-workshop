@@ -104,6 +104,19 @@ private def ext : EvmFn := { name := "_row_ext", body := seqList [partials, comb
 def fns :=
   ((BinPcsTerminal.prog.fns.set! fnClmul2 clmul).set! fnRed red).set! fnExtMul ext
 
+-- Run the ZKU1 wire vectors with all three replacement functions installed.
+-- The original dispatcher shares the same memory slots and helper indices.
+private def checkKernel (data : List UInt8) (want : List Nat) : Bool :=
+  let testProg := { zku1Prog with fns := fns }
+  match testProg.eval (katCtx data) katState with
+  | .ok e => !e.failed && outWords e.output == want
+  | .error _ => false
+
+#guard (Kat.gf64A.zip (Kat.gf64B.zip Kat.gf64C)).all fun (a, b, want) =>
+  checkKernel (sel "gf64Mul(uint256,uint256)" ++ w32 a ++ w32 b) [want]
+#guard ((chunk 5 Kat.extA).zip ((chunk 5 Kat.extB).zip (chunk 5 Kat.extC))).all fun (a, b, want) =>
+  checkKernel (sel "extMul(uint256[5],uint256[5])" ++ a.flatMap w32 ++ b.flatMap w32) want
+
 -- The inlined product is cheaper than a call per packed pair, even
 -- with per-term reduction. Keep the five reduced sums in mMSG. The
 -- caller owns the operands mEA and mEB and may retain mCLAIM throughout.

@@ -10,14 +10,12 @@ bridged via `evmCompile_sound_jaune` to `emberian/jaune`'s EEST-verified `Jaune.
 `Jaune.settle`:
 
 1. **Compositional Hoare / WP Specification Calculus (`EvmHoare`, `EvmHaltsWhen`):**
-   - Structural rules (`hoare_skip`, `hoare_seq`, `hoare_ifNz`, `hoare_whileNz`, `hoare_halt`,
-     `hoare_callFn`, `hoare_weaken`) plus `hoare_to_jaune_run` lifting directly to compiled
-     bytecode running in `Jaune.Frame.run`.
-   - Exact revert-guard lemmas directly over `Jaune`:
-     - `requireNonPayable_reverts`: `ctx.value ≠ 0` unconditionally reverts with the 4-byte
-       custom error selector (never executing subsequent statements).
-     - `requireTloadZero_reverts`: non-zero EIP-1153 transient lock slot (`TLOAD slot ≠ 0`)
-       unconditionally reverts with the 4-byte mutex error selector (closing reentrancy).
+   - Structural rules `hoare_skip`, `hoare_seq`, `hoare_ifNz`, `hoare_halt`, `hoare_weaken`
+     plus `hoare_to_jaune_run` lifting to compiled bytecode. Loops and calls have frame rules
+     only. Conditional VCs include the branch glue and its exceptional exits.
+   - `requireNonPayable_halts_on_value` and `requireTMutexZero_halts_when_locked`
+     prove `IsRevertOrHalt`. Exact selector bytes require the stronger
+     `IsRevertWithSelectorOrOog` predicate and a separate proof.
 2. **Exact `Jaune` World / Storage / Transient-Storage Frame Preservation:**
    - `EvmWorldPure`: proves neither persistent storage, balances, code, nor EIP-1153 transient
      storage is modified (either on `.cont` or on `.halt`).
@@ -27,7 +25,7 @@ bridged via `evmCompile_sound_jaune` to `emberian/jaune`'s EEST-verified `Jaune.
      `stmtTStoragePure_sound`) plus `jaune_run_worldPure` lifting straight to `Jaune.Frame.run`.
 3. **Lean 4 Proof Tactics (`evm_step`, `evm_vcgen`, `evm_frame`):**
    - `evm_step`: applies one structural Hoare / frame / `evalStmt` stepping rule.
-   - `evm_vcgen`: recursively decomposes `EvmHoare` / `EvmHaltsWhen` goals into pure VCs.
+   - `evm_vcgen`: handles guard prefixes, precondition-preserving sequences and branch VCs.
    - `evm_frame`: automatically discharges `EvmWorldPure` / `EvmStoragePure` / `EvmTStoragePure`
      (and lifted `Jaune.Frame.run` purity) goals over arbitrarily nested contract ASTs.
 -/
@@ -2074,6 +2072,7 @@ macro "evm_step" : tactic =>
       | with_reducible apply revertErr_halts
       | with_reducible apply haltsWhen_seq_left
       | with_reducible apply hoare_seq
+      | with_reducible apply hoare_ifNz
       | with_reducible apply hoare_halt
       | with_reducible apply eKeccakPackedAt_worldPure
       | with_reducible apply eKeccakPackedAt_storagePure
@@ -2092,9 +2091,16 @@ macro "evm_step" : tactic =>
       | (with_reducible apply prim_tstoragePure; decide)
   ))
 
-/-- `evm_vcgen`: recursively decompose structured `EvmHoare` / `EvmHaltsWhen` goals over `evm_fn`,
-    `evm_block`, `seqList`, `seq`, `require`, non-payable guards, and EIP-1153 `TSTORE` mutex
-    guards, automatically discharging pure VCs and short-circuiting revert guards in milliseconds. -/
+-- Fix the intermediate predicate when replaying a preserving prefix.
+-- For a changing prefix use hoare_seq with an explicit intermediate assertion.
+private theorem hoare_seq_preserving {fns ctx rank hidden P Q R s1 s2}
+    (h1 : EvmHoare fns ctx rank hidden P P R s1)
+    (h2 : EvmHoare fns ctx rank hidden P Q R s2) :
+    EvmHoare fns ctx rank hidden P Q R (.seq s1 s2) :=
+  hoare_seq h1 h2
+
+/-- Decompose guard prefixes and preserving sequences, leaving any nontrivial
+    conditional VC (including glue failure cases) for the caller. -/
 macro "evm_vcgen" : tactic =>
   `(tactic| (
     try with_reducible apply runEntrypoint_haltsWhen
@@ -2107,8 +2113,22 @@ macro "evm_vcgen" : tactic =>
       | (with_reducible apply requireNonPayable_halts_on_value; assumption)
       | (with_reducible apply requireTMutexZero_halts_when_locked <;> first | assumption | omega | decide)
       | (with_reducible apply haltsWhen_seq_left)
+      | (with_reducible apply hoare_seq_preserving)
+      | (with_reducible apply hoare_ifNz)
       | (with_reducible apply hoare_halt; intro _ _; trivial))
   ))
+
+example (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat)
+    (P : Jaune.Frame.State → Prop) (R : Except Jaune.Fault Jaune.Frame.Exit → Prop) :
+    EvmHoare fns ctx rank hidden P P R (.seq .skip .skip) := by
+  evm_vcgen
+
+example (fns : Array EvmFn) (ctx : Jaune.CallContext) (rank hidden : Nat) :
+    EvmHoare fns ctx rank hidden (fun _ => True) (fun _ => True) (fun _ => True)
+      (.seq .skip (.ifNz .skip .skip)) := by
+  evm_vcgen
+  intro s _
+  repeat' first | trivial | split
 
 /-- `evm_frame`: automatically discharge `EvmWorldPure`, `EvmStoragePure`, `EvmTStoragePure`,
     `EvmProjPure`, or lifted `Jaune.Frame.run` world-preservation goals over arbitrarily nested

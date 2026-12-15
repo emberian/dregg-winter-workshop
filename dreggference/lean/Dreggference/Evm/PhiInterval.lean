@@ -1,4 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dsig.Tactics.StdAxioms
 import Dsig.Spine.BinPcsVerify
 import Dsig.Piop.PointerLinkMirror
 
@@ -448,11 +449,11 @@ theorem honest_run (nodes : Nodes) (p : Expr) (prover : Prover)
     have h := honest history s (span rest.length) ok
     exact ih (t :: history) _ (honest_step nodes p s _ _ ok h.1 t (h.2 t))
 
-#print axioms honest_run
-#print axioms endpoints_iff
-#print axioms honest_step
-#print axioms at_most_21
-#print axioms six_schedule
-#print axioms six_false_tapes
+#assert_std_axioms honest_run
+#assert_std_axioms endpoints_iff
+#assert_std_axioms honest_step
+#assert_std_axioms at_most_21
+#assert_std_axioms six_schedule
+#assert_std_axioms six_false_tapes
 
 end Dreggference.Evm.PhiInterval

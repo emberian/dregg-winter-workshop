@@ -44,7 +44,9 @@ contract DirectMeter {
 
     fallback(bytes calldata data) external returns(bytes memory) {
         (bool ok,bytes memory out) = arithmetic.staticcall(data);
-        require(ok && out.length == 384);
+        // Keep the arithmetic control's exact 32-byte refusal location.
+        if (!ok) { assembly ("memory-safe") { revert(add(out,32),mload(out)) } }
+        require(out.length == 384);
         bytes32 gap;
         assembly ("memory-safe") { gap := mload(add(out,384)) }
         require(gap != 0, "expected synthetic transcript");

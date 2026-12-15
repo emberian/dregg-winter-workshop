@@ -15,6 +15,9 @@ In --words mode replace the 1,536-byte tensor by the public 24-byte value.
 The first nine output slots are reserved zeros. The other slots keep their
 roles and offsets but use the new transcript, so all challenge values change.
 
+Use --self-check for shared-schedule parity only. Export requires
+--oracle or --rlib, or the --words kernel recording.
+
 Example (set RUSTUP_TOOLCHAIN to the version that produced the rlibs):
 python3 -B p3_transcript.py --rlib /path/libp3_binary_field-xxx.rlib \
     --solc /path/solc-0.8.30 --export /path/wallet /path/panzk
@@ -359,7 +362,22 @@ def compile_oracle(lib, exe):
     )
 
 
+def reference_mode(args):
+    if args.self_check:
+        if args.export or args.words or args.oracle or args.rlib:
+            raise ValueError("--self-check is only for unexported bit transcripts")
+        return "self-comparison only (shared Python schedule, no independent oracle)"
+    if args.words:
+        if args.oracle or args.rlib:
+            raise ValueError("--words uses the recording produced by p3_words.py")
+        return "recorded direct-word transcript"
+    if args.oracle or args.rlib:
+        return "independent Rust transcript oracle"
+    raise ValueError("bit mode requires --oracle or --rlib, or explicitly select --self-check")
+
+
 def test(args):
+    print("Coverage:", reference_mode(args), flush=True)
     from row_effects import local_osaka, transaction_sender
 
     creation, runtime = compile_solc(args.solc, args.words)
@@ -428,6 +446,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fixtures", nargs="+", type=Path)
     reference = parser.add_mutually_exclusive_group()
+    reference.add_argument("--self-check", action="store_true",
+                           help="exercise the shared Python/Yul schedule without a Rust reference")
     reference.add_argument(
         "--oracle", type=Path, help="prebuilt p3_transcript.rs verifier"
     )
@@ -444,8 +464,10 @@ if __name__ == "__main__":
     from tempfile import TemporaryDirectory
 
     args = parser.parse_args()
-    if args.words and (args.oracle or args.rlib):
-        parser.error("--words uses the recording produced by p3_words.py")
+    try:
+        reference_mode(args)
+    except ValueError as error:
+        parser.error(str(error))
     if not __debug__:
         parser.error("enable assertions")
     with TemporaryDirectory() as directory:

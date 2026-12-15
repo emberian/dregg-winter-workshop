@@ -20,9 +20,26 @@ def calldata(sig, *parts, fixed=b''):
     return selector + fixed + offsets + tails
 
 
+PROFILES = {
+    'Everyday80': ('RowStatementEveryday', b'JSPER42\0'),
+    'Standard128': ('RowStatement', b'JSPQR56\0'),
+}
+
+
+def verifier_front(profile, proof=None):
+    if profile not in PROFILES:
+        raise ValueError(f'unknown JSP2 profile {profile!r}')
+    front, tag = PROFILES[profile]
+    if proof is not None and not proof.startswith(tag):
+        raise ValueError(f'proof tag does not match {profile}')
+    return front
+
+
 def measure(root, evm, envelope, profile, load, compact, hint, blocks):
     proof = load('proof')
-    assert envelope[352:] == proof
+    verifier_front(profile, proof)
+    if envelope[352:] != proof:
+        raise ValueError('envelope and proof disagree')
     tree = load('tree')
     n = int.from_bytes(tree[48:80], 'big')
     # The relay supplies expanded leaves. Compare the retained words and
@@ -51,6 +68,7 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
 
 @contextmanager
 def local_verifier(root,evm,profile):
+    front = verifier_front(profile)
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
@@ -93,7 +111,6 @@ def local_verifier(root,evm,profile):
                     time.sleep(.02)
                 raise RuntimeError('missing local receipt')
 
-            front = 'RowStatementEveryday' if profile == 'Everyday80' else 'RowStatement'
             deploy = 0
             addresses = bytearray()
             for name in [front, front.replace('Statement', 'Prefix'), 'RowBind', 'RowScalar', 'RowFunctional', 'RowTree', 'RowFold','RowPage']:

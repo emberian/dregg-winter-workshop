@@ -117,6 +117,10 @@ def offsets():
     return out
 
 
+# Offsets are in 32-byte expanded EVM words, each read from four bytes.
+INPUT_BYTES = offsets()['pw'] // 8
+
+
 def code(batch):
     addr = '\n'.join(f'let {k} := add(start,{v})' for k, v in offsets().items())
     lanes = range(0, 128, 32)
@@ -138,6 +142,17 @@ contract Quotient {{
     Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
     event log_named_uint(string k,uint v);
     function test_good() public {{ require(check(vm.readFileBinary("test/fixtures/q.bin"))); }}
+    function test_length() public {{
+        bytes memory data = vm.readFileBinary("test/fixtures/q.bin");
+        require(data.length == {INPUT_BYTES});
+        require(!check(new bytes(0)));
+        require(!check(bytes.concat(data, hex"00")));
+        require(!check(bytes.concat(data, hex"00000000")));
+        assembly ("memory-safe") {{ mstore(data, sub(mload(data),1)) }}
+        require(!check(data));
+        assembly ("memory-safe") {{ mstore(data, sub(mload(data),3)) }}
+        require(!check(data));
+    }}
     function test_badQuotient() public {{ altered({offsets()['quotient']//8 + 3}); }}
     function test_badClaim() public {{ altered({offsets()['claims']//8 + 39}); }}
     function test_badWeight() public {{ altered({offsets()['weights']//8 + 3}); }}
@@ -157,6 +172,7 @@ contract Quotient {{
         require(!check(data));
     }}
     function check(bytes memory data) internal returns(bool ok) {{
+      if (data.length != {INPUT_BYTES}) return false;
       uint[6] memory g;
       assembly ("memory-safe") {{
         {layout()}
@@ -287,7 +303,10 @@ if __name__ == '__main__':
         (root / 'test/fixtures').mkdir(parents=True)
         (root / 'src').mkdir()
         copy(EVM / 'foundry.toml', root)
-        (root / 'test/fixtures/q.bin').write_bytes(b''.join(x.to_bytes(4,'big') for x in inputs()))
+        data = b''.join(x.to_bytes(4,'big') for x in inputs())
+        if len(data) != INPUT_BYTES:
+            raise ValueError('quotient fixture has the wrong length')
+        (root / 'test/fixtures/q.bin').write_bytes(data)
         for batch in (False, True):
             print('Batched weights' if batch else 'Exact weights', flush=True)
             (root / 'test/Quotient.t.sol').write_text(code(batch))

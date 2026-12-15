@@ -39,7 +39,9 @@ recipient and `relayer_fee` to the relayer out of the asset's liability.
 
 The envelope (`u32_be(vkLen) || vkPayload || slabProof`) is copied to memory to be forwarded: for
 the `2.94 MB` depth-12 envelope that is about `92k` words of memory, `3w + w^2/512 ≈ 16.8M` gas of
-expansion on top of the calldata. `jsMaxEnvelopeBytes = 4 MiB` admits the depth-16 envelope too.
+expansion on top of the calldata. `jsMaxEnvelopeBytes = 4 MiB` is a parser limit.
+A cap-sized envelope exceeds a 30M gas budget even before verification. The tree
+here remains depth 12. Pricing a supported size requires a full transaction.
 -/
 
 namespace Dreggference.Evm
@@ -91,6 +93,14 @@ def jsPB    : Nat := 0x1d40
 def jsHB    : Nat := 0x1f40
 def jsRet   : Nat := 0x1f80
 def jsCB    : Nat := 0x2000
+
+-- The padding MSTORE in jsFnVerifyEnvelope touches 32 bytes past the payload.
+-- Total memory expansion from an empty frame, excluding calldata and callee gas.
+def jsEnvelopeMemoryGas (n : Nat) : Nat :=
+  let words := (jsCB + 0x84 + n + 32 + 31) / 32
+  3 * words + words * words / 512
+
+#guard jsEnvelopeMemoryGas jsMaxEnvelopeBytes > 30000000
 
 /-- Statement-record word `k`: `0 pool_root, 1 pool_scope, 2 nf0, 3 nf1, 4 cm_out0, 5 cm_out1,
 6 pub_asset, 7 withdraw, 8 fee, 9 binding, 10 poi0, 11 poi1, 12 recipient, 13 relayer, 14 memo,

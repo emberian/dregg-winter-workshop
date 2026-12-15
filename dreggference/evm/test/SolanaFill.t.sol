@@ -15,10 +15,17 @@ interface LogRecorder {
 }
 
 /// Compare signed scopes and wire digests with solana_fill.rs on the Lean runtime.
-/// This checks the log, not cross-chain consensus or proof of finality.
+/// Covers EVM escrow, proceeds note and log. Solana finality is outside this test.
 contract SolanaFillTest is TestBase {
     uint256 constant REP = type(uint256).max / 255;
     bytes32 constant PAYOUT = 0xfffefdfcfbfaf9f8f7f6f5f4f3f2f1f0efeeedecebeae9e8e7e6e5e4e3e2e1e0;
+
+    function _assertDelivery(IDreggFiVault vault, uint256 amount, uint256 leaves) private view {
+        assertEq(address(this).balance, 100 - amount);
+        assertEq(address(vault).balance, amount);
+        assertEq(vault.vaultLiability(bytes32(0)), amount);
+        assertEq(vault.nextLeafIndex(), leaves);
+    }
 
     function test_FullSolanaPayoutAndActualDelivery() public {
         vm.chainId(11155111);
@@ -49,10 +56,20 @@ contract SolanaFillTest is TestBase {
             keccak256(abi.encodeCall(vault.fillSolanaIntentOnTarget, (t, 19, PAYOUT))),
             0x09488458a73ed5a244e6a166cb56f23beff5c8d1ec831d63fd102c857f60766e
         );
+        _assertDelivery(vault, 0, 0);
         LogRecorder recorder = LogRecorder(address(vm));
         recorder.recordLogs();
         (bytes32 id, bytes32 key, bytes32 cm) = vault.fillSolanaIntentOnTarget{value: 21}(t, 19, PAYOUT);
         LogRecorder.Log[] memory logs = recorder.getRecordedLogs();
+        // The EVM recipient gets a shielded note for actual value, including the 2 wei over minimum.
+        _assertDelivery(vault, 21, 1);
+        bytes24 salt = DreggFiTypes.deriveProceedsSalt(key, t.originNullifier, t.targetChainScope);
+        assertEq(cm, DreggFiTypes.noteCommitment(t.buyAsset, 21, t.receivePrecommit, bytes32(0), salt));
+        assertEq(logs.length, 2);
+        assertEq(logs[0].emitter, address(vault));
+        assertEq(logs[0].topics[0], keccak256("NoteInserted(uint32,bytes32)"));
+        assertEq(logs[0].topics[1], bytes32(0));
+        assertEq(logs[0].topics[2], cm);
         LogRecorder.Log memory item = logs[logs.length - 1];
         assertEq(item.emitter, address(vault));
         assertEq(item.topics.length, 4);
@@ -86,5 +103,6 @@ contract SolanaFillTest is TestBase {
         assertTrue(vault.targetChainFilled(key));
         vm.expectRevert(IDreggFiVault.IntentAlreadyFilled.selector);
         vault.fillCrossChainIntentOnTarget{value: 21}(t, 19, address(10));
+        _assertDelivery(vault, 21, 1);
     }
 }

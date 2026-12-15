@@ -140,6 +140,9 @@ def prog (everyday : Bool) : EvmProg := {
   main := selectorDispatch [("rowPrefix()", runPrefix everyday)] (revertErr "InvalidPrefix()")
 }
 
+#guard match (prog false).compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+#guard match (prog true).compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+
 theorem prog_refines (everyday : Bool) (code : ByteArray) (hComp : (prog everyday).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :

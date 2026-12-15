@@ -14,7 +14,7 @@ from time import perf_counter
 import row_program as ir
 from row_layers import Layers, HERE
 from row_quotient import EVM, SCHEDULES, code, make_hint
-from row_osaka import Relay, calldata, continuation, local_verifier
+from row_osaka import Relay, calldata, continuation, local_verifier, verifier_front
 
 
 def build(root,profile,model):
@@ -74,9 +74,14 @@ def replay(verifier,model,blocks,child,prefix,advice,negative=False):
     return relay.gas
 
 
+def dependency_dir(lib):
+    # Accept target/<profile>/*.rlib and target/<profile>/deps/*-hash.rlib.
+    return lib.parent if lib.parent.name == 'deps' else lib.parent / 'deps'
+
+
 def compile_prover(root,lib):
     exe=root/'layers'
-    deps=lib.parent if lib.parent.name=='deps' else lib.parent/'deps'
+    deps=dependency_dir(lib)
     subprocess.run(['rustc','--edition=2024','-O','-C','codegen-units=1','-L',f'dependency={deps}',
                     '--extern',f'dsig_binfield={lib}',HERE/'row_layer_prover.rs','-o',exe],check=True)
     return exe
@@ -85,7 +90,7 @@ def compile_prover(root,lib):
 def run(root,exe,profile,fixtures,negative):
     for child in fixtures:
         tag=(child/'row-proof.bin').read_bytes()[:8]
-        assert tag=={'Everyday80':b'JSPER42\0','Standard128':b'JSPQR56\0'}[profile]
+        verifier_front(profile, tag)
     baseline=[]
     for mode in ('direct','curve'):
         directory = root/mode

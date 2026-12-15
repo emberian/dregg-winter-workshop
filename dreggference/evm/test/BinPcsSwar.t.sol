@@ -202,6 +202,20 @@ contract BinPcsSwarTest {
         require(used < full - skipped, "no execution saving");
     }
 
+    function test_SwarNonuniformCoefficients() public view {
+        (bytes memory segment,) = _fixture();
+        // Mix every 64-bit limb independently. Only replace the 256 x 40 byte coefficient block.
+        for (uint256 seed; seed < 8; ++seed) {
+            for (uint256 offset = 1872; offset < 1872 + 256 * 40; offset += 32) {
+                bytes32 word = keccak256(abi.encode(seed, offset));
+                assembly ("memory-safe") {
+                    mstore(add(add(segment, 32), offset), word)
+                }
+            }
+            _evaluate(segment, probe.binPcsTerminal(segment));
+        }
+    }
+
     function test_SwarDenseCoefficients() public view {
         (bytes memory segment,) = _fixture();
         for (uint256 i = 1872; i < 1872 + 256 * 40; ++i) {

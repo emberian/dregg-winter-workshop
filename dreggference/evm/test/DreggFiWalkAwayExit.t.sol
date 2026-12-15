@@ -107,7 +107,6 @@ contract WitnessSpendVerifier is IDreggFiProofVerifier {
 /// @notice Everything a wallet can rebuild from its recovery secret and the vault's logs alone.
 contract WalkAwayRecovery {
     uint256 internal constant DEPTH = 16;
-    uint256 internal constant MAX_SALT_INDEX = 8;
 
     bytes32 internal constant NOTE_INSERTED = keccak256("NoteInserted(uint32,bytes32)");
     bytes32 internal constant SHIELDED_DEPOSIT = keccak256("ShieldedDeposit(bytes32,uint128,uint32,bytes32)");
@@ -142,7 +141,8 @@ contract WalkAwayRecovery {
         return bytes24(keccak256(abi.encodePacked("wallet.salt", secret, i)));
     }
 
-    function recover(bytes32 secret, address vault, VmLogs.Log[] memory logs)
+    /// @dev Check at most saltEnd candidate salts per deposit, scanning indices [0, saltEnd).
+    function recover(bytes32 secret, address vault, VmLogs.Log[] memory logs, uint256 saltEnd)
         external
         pure
         returns (Recovered memory r)
@@ -198,7 +198,7 @@ contract WalkAwayRecovery {
             uint64 leafIndex = uint64(uint256(logs[i].topics[2]));
             bytes32 cm = logs[i].topics[3];
             uint128 amount = abi.decode(logs[i].data, (uint128));
-            for (uint256 j = 0; j < MAX_SALT_INDEX; j++) {
+            for (uint256 j = 0; j < saltEnd; j++) {
                 bytes24 salt = saltAt(secret, j);
                 if (DreggFiTypes.noteCommitment(asset, amount, r.ownerRoot, bytes32(0), salt) != cm) continue;
                 if (leafIndex >= r.leafCount) {
@@ -318,9 +318,11 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         inp.siblings = f.siblings;
     }
 
-    function _dummy(bytes32 asset) internal pure returns (SpendWitness.Input memory inp) {
+    // The vault consumes both nullifiers. Give every recovered leaf its own dummy input
+    // so two independent exits of the same asset can both finish.
+    function _dummy(bytes32 asset, uint64 leafIndex) internal pure returns (SpendWitness.Input memory inp) {
         inp.asset = asset;
-        inp.salt = bytes24(keccak256(abi.encodePacked("wallet.dummy", asset)));
+        inp.salt = bytes24(keccak256(abi.encodePacked("wallet.dummy", asset, leafIndex)));
         inp.dummy = true;
     }
 
@@ -333,7 +335,7 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         SpendWitness.Witness memory w;
         w.sk = r.sk;
         w.inputs[0] = _input(f);
-        w.inputs[1] = _dummy(f.asset);
+        w.inputs[1] = _dummy(f.asset, f.leafIndex);
         bytes32 dummyCm = DreggFiTypes.noteCommitment(f.asset, 0, r.ownerRoot, bytes32(0), w.inputs[1].salt);
         p = IDreggFiVault.SpendParams({
             poolRoot: r.root,
@@ -362,10 +364,10 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         vm.warp(block.timestamp + 30 days);
         assertEq(wvault.nextLeafIndex(), 1);
         assertEq(wvault.committedLeafCount(), 0);
-        WalkAwayRecovery.Recovered memory beforeCommit = recovery.recover(SECRET, address(wvault), deposits);
+        WalkAwayRecovery.Recovered memory beforeCommit = recovery.recover(SECRET, address(wvault), deposits, 8);
         assertEq(beforeCommit.pendingDeposits, 1);
         assertEq(beforeCommit.notes.length, 0);
-        assertEq(recovery.recover(keccak256("other wallet"), address(wvault), deposits).pendingDeposits, 0);
+        assertEq(recovery.recover(keccak256("other wallet"), address(wvault), deposits, 8).pendingDeposits, 0);
 
         vml.recordLogs();
         vm.prank(ALICE);
@@ -374,7 +376,7 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         VmLogs.Log[] memory logs = new VmLogs.Log[](deposits.length + commits.length);
         for (uint256 i; i < deposits.length; i++) logs[i] = deposits[i];
         for (uint256 i; i < commits.length; i++) logs[deposits.length + i] = commits[i];
-        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs);
+        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs, 8);
         assertEq(r.root, root);
         assertEq(r.loggedRoot, root);
         assertEq(r.pendingDeposits, 0);
@@ -386,13 +388,47 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         assertEq(ALICE_FRESH.balance - balance, 1 ether);
     }
 
+    function test_ExtendingSaltScanDiscoversAndSpendsNinthSalt() public {
+        bytes32 owner = SpendWitness.ownerRootOf(recovery.spendKey(SECRET));
+        bytes24 salt7 = recovery.saltAt(SECRET, 7);
+        bytes24 salt8 = recovery.saltAt(SECRET, 8);
+        vml.recordLogs();
+        vm.startPrank(ALICE);
+        wvault.depositEth{value: 1 ether}(owner, bytes32(0), salt7);
+        wvault.depositEth{value: 2 ether}(owner, bytes32(0), salt8);
+        bytes32 root = wvault.commitRoot();
+        vm.stopPrank();
+        VmLogs.Log[] memory logs = vml.getRecordedLogs();
+
+        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs, 8);
+        assertEq(r.notes.length, 1);
+        assertEq(r.notes[0].salt, salt7);
+        assertEq(r.root, root);
+        r = recovery.recover(SECRET, address(wvault), logs, 9);
+        assertEq(r.notes.length, 2);
+        assertEq(r.notes[1].salt, salt8);
+        assertEq(r.root, root);
+        assertEq(recovery.recover(keccak256("other wallet"), address(wvault), logs, 9).notes.length, 0);
+        (IDreggFiVault.SpendParams memory p, bytes memory proof) = _spendAll(r, r.notes[1], ALICE_FRESH);
+        uint256 balance = ALICE_FRESH.balance;
+        vm.prank(ALICE);
+        wvault.spendPrivate(p, proof);
+        assertEq(ALICE_FRESH.balance - balance, 2 ether);
+        assertEq(wvault.vaultLiability(bytes32(0)), 1 ether);
+        (p, proof) = _spendAll(r, r.notes[0], ALICE_FRESH);
+        vm.prank(ALICE);
+        wvault.spendPrivate(p, proof);
+        assertEq(ALICE_FRESH.balance - balance, 3 ether);
+        assertEq(wvault.vaultLiability(bytes32(0)), 0);
+    }
+
     function test_WalkAwayExitFromSecretAndLogsAlone() public {
         vml.recordLogs();
         _history();
         VmLogs.Log[] memory logs = vml.getRecordedLogs();
 
         // ---- Total loss of wallet state: only SECRET and `logs` cross this line. ----
-        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs);
+        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs, 8);
 
         assertEq(r.leafCount, 22);
         assertEq(r.pendingDeposits, 0); // the three uncommitted leaves belong to others
@@ -438,11 +474,11 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         _history();
         VmLogs.Log[] memory logs = vml.getRecordedLogs();
         // Each `recover` call returns a fresh copy (memory structs alias on assignment).
-        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs);
+        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs, 8);
         WalkAwayRecovery.Found memory eth = r.notes[0];
 
         // A path with one wrong sibling opens to another root: the relation rejects it.
-        WalkAwayRecovery.Found memory bad = recovery.recover(SECRET, address(wvault), logs).notes[0];
+        WalkAwayRecovery.Found memory bad = recovery.recover(SECRET, address(wvault), logs, 8).notes[0];
         bad.siblings[7][1] = bytes32(uint256(bad.siblings[7][1]) ^ 1);
         (IDreggFiVault.SpendParams memory pb, bytes memory proofB) = _spendAll(r, bad, ALICE_FRESH);
         vm.prank(ALICE);
@@ -450,7 +486,7 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         wvault.spendPrivate(pb, proofB);
 
         // Claiming more than the note holds fails.
-        WalkAwayRecovery.Found memory greedy = recovery.recover(SECRET, address(wvault), logs).notes[0];
+        WalkAwayRecovery.Found memory greedy = recovery.recover(SECRET, address(wvault), logs, 8).notes[0];
         greedy.amount = eth.amount + 1;
         (IDreggFiVault.SpendParams memory pg, bytes memory proofG) = _spendAll(r, greedy, ALICE_FRESH);
         vm.prank(ALICE);
@@ -458,8 +494,7 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         wvault.spendPrivate(pg, proofG);
 
         // The wrong secret finds nothing.
-        WalkAwayRecovery.Recovered memory none =
-            recovery.recover(keccak256("not.alice"), address(wvault), new VmLogs.Log[](0));
+        WalkAwayRecovery.Recovered memory none = recovery.recover(keccak256("not.alice"), address(wvault), logs, 8);
         assertEq(none.notes.length, 0);
 
         // A root over every inserted leaf (including the 3 after the commit) is not known yet:

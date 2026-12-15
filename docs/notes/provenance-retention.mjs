@@ -8,8 +8,6 @@ import { readFileSync } from "node:fs";
 
 const root = fileURLToPath(new URL("../../dreggference/web/", import.meta.url));
 const require = createRequire(root + "package.json");
-const { createServer } = await import(pathToFileURL(require.resolve("vite")));
-const server = await createServer({ root, server: { middlewareMode: true, hmr: false } });
 const daemon = readFileSync(new URL("../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs", import.meta.url), "utf8");
 const depthOf = name => Number(daemon.match(new RegExp("const " + name + ": usize = ([0-9]+);"))[1]);
 
@@ -30,6 +28,12 @@ const quad = depth => Array.from({ length: depth }, (_, i) => ({
   position: i ? 0 : 2, siblings: [word(3), word(4), word(5)],
 }));
 
+const { createServer } = await import(pathToFileURL(require.resolve("vite")));
+const server = await createServer({
+  root, configFile: false,
+  optimizeDeps: { noDiscovery: true, include: [] },
+  server: { middlewareMode: true, hmr: false, watch: null },
+});
 try {
   const { VaultWasm, makeStandardNote, parseNote } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToHex, u64le } = await server.ssrLoadModule("/src/encoding.ts");

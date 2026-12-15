@@ -1,11 +1,13 @@
 """Exact JSP2 path-row elimination and structured public maps, local controls.
 
-No new proof system, verification key or deployment authority. Run with
-DSIG_THREADS=2 python3 -B dreggference/scripts/member_cut.py [--osaka].
+No new proof system, verification key or deployment authority.
+The default is a quick map check. For native witness parity run with
+--require-witness --wire-rlib PATH. Add --coverage PATH for JSON results.
 """
 
 import argparse
 import gzip
+import json
 import runpy
 import struct
 from collections import defaultdict
@@ -20,7 +22,7 @@ from unittest.mock import patch
 import row_program as ir
 from row_accumulate import Map
 from row_binary import allocate, compile_pages, local_osaka, measure
-from row_word import mul, tape
+from row_word import mul
 
 PLAN = runpy.run_path(str(ir.PLAN.with_name("compile.py")))
 ARTIFACT = PLAN["ARTIFACT"]
@@ -466,26 +468,35 @@ def literal_link(ch, top):
     return acc
 
 
-def check_point(rows, model, frames):
-    values = [0, 1] + [0] * (len(model.inputs) - 2)
-    values[6:270] = [
-        int.from_bytes(frames[i : i + 40], "little") for i in range(0, len(frames), 64)
-    ]
-    values[288:307] = [
-        int.from_bytes(frames[i : i + 40], "little")
-        for i in range(78 * 64, 78 * 64 + 19 * 40, 40)
-    ]
-    ch = values[6:270]
-    expected = literal_matrices(rows, ch)
-    ptr = literal_link(ch, values[288:307])
+def evaluate(model, values, outputs, overrides=None):
     regs = dict(enumerate(values))
-    outputs = [*model.maps[1:3], *model.maps[18:20]]
-    for d, k, a, b in model.slice(outputs):
+    if overrides:
+        regs.update(overrides)
+    for d, k, a, b in model.slice(outputs, overrides or ()):
         regs[d] = mul(regs[a], regs[b]) if k else regs[a] ^ regs[b]
-    got = [regs[x] for x in outputs]
-    assert got == [*expected, ptr, 0], [
-        a == b for a, b in zip(got, [*expected, ptr, 0])
-    ]
+    return [regs[x] for x in outputs]
+
+
+def check_point(rows, direct, model, values):
+    # The fused descriptor changes five public maps. Compare all others
+    # directly. Re-evaluate the original bank tail with those five substituted.
+    assert direct.inputs == model.inputs and len(values) == len(model.inputs)
+    assert len(direct.maps) == len(model.maps) == 23
+    assert len(direct.outputs) == len(model.outputs) == 579
+    ch, tau = values[6:270], values[270:288]
+    r = ch[12:30]
+    bits = plus(mul(a, b) for a, b in zip(table(tau[:6]), table(r[:6])))
+    rt, tt = table(r[6:]), table(tau[6:])
+    gate = mul(bits, plus(mul(rt[i], tt[i]) for i in range(len(rows))))
+    link = literal_link(ch, values[288:307])
+    expected = evaluate(direct, values, direct.maps)
+    expected[:3] = [gate, *literal_matrices(rows, ch)]
+    expected[18:20] = [link, 0]
+    wanted = evaluate(direct, values, direct.outputs, dict(zip(direct.maps, expected, strict=True)))
+    got = evaluate(model, values, model.maps + model.outputs)
+    for i, (a, b) in enumerate(zip(got, expected + wanted, strict=True)):
+        if a != b:
+            raise AssertionError(f"fused map {i}" if i < 23 else f"bank output {i-23}")
 
 
 def check_path(rows):
@@ -545,6 +556,7 @@ def check_witness(lib, rows, mapping):
     import subprocess
 
     from row_uniform import dense_round
+    from row_layer_check import dependency_dir
 
     with TemporaryDirectory() as tmp:
         exe = Path(tmp) / "witness"
@@ -555,7 +567,7 @@ def check_witness(lib, rows, mapping):
                 "-C",
                 "codegen-units=1",
                 "-L",
-                f"dependency={lib.parent}",
+                f"dependency={dependency_dir(lib)}",
                 "--extern",
                 f"dreggference_wire={lib}",
                 Path(__file__).with_name("member_witness.rs"),
@@ -676,15 +688,21 @@ def main():
     parser.add_argument("--osaka", action="store_true")
     parser.add_argument("--layer-prover", type=Path)
     parser.add_argument("--wire-rlib", type=Path)
+    parser.add_argument("--require-witness", action="store_true")
+    parser.add_argument("--coverage", type=Path)
     parser.add_argument("fixtures", nargs="*", type=Path)
     args = parser.parse_args()
     if not __debug__:
         raise RuntimeError("enable assertions")
+    if args.require_witness and not args.wire_rlib:
+        parser.error("--require-witness requires --wire-rlib")
     ports, source = read()
     rows, mapping = transformed(ports, source)
     check_path(rows)
     if args.wire_rlib:
         check_witness(args.wire_rlib.resolve(), rows, mapping)
+    else:
+        print("Quick check only. Native witness reconstruction and Keccak boundaries skipped.")
     print(
         "rows, active, live words:",
         len(rows),
@@ -704,17 +722,14 @@ def main():
                 tag, name, "products", sum(k for _, k, _, _ in v), "operations", len(v)
             )
     for child in args.fixtures or [None]:
-        frames = (
-            tape(
-                (child / "row-trace.bin").read_bytes(),
-                (child / "row-bind.bin").read_bytes(),
-            )
-            if child
-            else Random(241215).randbytes(264 * 64)
-        )
-        check_point(rows, model, frames)
+        if child:
+            values = ir.source_values(child, model.inputs)
+        else:
+            rng = Random(241215)
+            values = [0, *ir.CONSTANTS] + [rng.getrandbits(320) for _ in model.inputs[6:]]
+        check_point(rows, direct, model, values)
         print(
-            "GF320 literal matrices and 12800 lane terms matched",
+            "GF320 checked 23 maps, 579 bank outputs and 12800 lane terms",
             child or "synthetic",
             flush=True,
         )
@@ -725,6 +740,14 @@ def main():
             micro, code = compile_pages(Path(tmp), *layout[:2], bits=192)
             with local_osaka() as rpc:
                 measure(rpc, model, layout, micro, code, 192)
+
+    if args.coverage:
+        report = dict(maps=23, bank_outputs=579, native_spends=3 if args.wire_rlib else 0,
+                      keccak_boundaries=768 if args.wire_rlib else 0,
+                      fixtures=[str(p) for p in args.fixtures], synthetic=not args.fixtures,
+                      layer_checks=len(args.fixtures) if args.layer_prover else 0,
+                      osaka=args.osaka)
+        args.coverage.write_text(json.dumps(report, sort_keys=True) + "\n")
 
 
 if __name__ == "__main__":

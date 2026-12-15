@@ -136,11 +136,10 @@ fn main() {
                 );
                 3
             }
-            ("minimum", &[a, b, x, y, z, n]) => {
+            ("minimum", &[a, b, x, y, z, ref tail @ ..]) if tail.len() <= 1 => {
                 assert_eq!(
-                    market::minimum_robust(a.try_into().unwrap(), b.try_into().unwrap(), [x, y, z])
-                        .unwrap_or(0),
-                    n,
+                    market::minimum_robust(a.try_into().unwrap(), b.try_into().unwrap(), [x, y, z]),
+                    tail.first().copied(),
                     "{line}"
                 );
                 4
