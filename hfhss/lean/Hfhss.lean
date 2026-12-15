@@ -48,6 +48,7 @@ import Hfhss.ErasureHonestModel
 import Hfhss.ZeroCustodianRlwe
 import Hfhss.SandwichPack
 import Hfhss.StreamReinsPire
+import Hfhss.StreamBatch
 import Hfhss.DeferredRmsNorm
 import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
