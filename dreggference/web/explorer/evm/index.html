@@ -2,9 +2,11 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
+    <base href="/" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Ethereum settlement · Dregg protocol explorer</title>
     <link href="/src/explorer.css" rel="stylesheet" />
+    <link href="/src/settlement.css" rel="stylesheet" />
   </head>
   <body>
     <header>
@@ -15,49 +17,83 @@
     </header>
     <main>
       <section>
-        <small>Everyday80 &nbsp; / &nbsp; Browser proof · local execution</small>
-        <h1>Private payment <i>→</i> independent exit</h1>
-        <p>The sender pays a 150 wei invoice. After the relayer publishes the new root, a fresh browser
-          reconstructs the recipient’s path and proves a withdrawal. The vault pays out 150 wei.
-          This run used test identities and a simulated Solana origin.</p>
-        <div id="capital">
-          <div><small>Execution + calldata</small><strong id="gas"></strong>Gas across the full run</div>
-          <div><small>Vault growth</small><strong id="retained"></strong>Net new nonzero slots</div>
-          <div><small>Verifier growth</small><strong id="checkpoints"></strong>Net new nonzero slots</div>
+        <small>Browser wallet &nbsp; / &nbsp; Recorded runs</small>
+        <h1>150 wei <i>→</i> independent exit</h1>
+        <p>A sender pays an invoice and closes the browser. After root publication, the
+          recipient reopens the wallet and withdraws 150 wei. These local runs used test
+          identities and a simulated cross-chain fill. No wallet connection is needed here.</p>
+        <div id="recovery">
+          <div>
+            <small>Recipient replay &nbsp; / &nbsp; Separate Everyday80 run</small>
+            <h2>Find the payment again</h2>
+            <p>The recipient kept the invoice and restored the same identity. Try the wallet’s
+              search with the resulting public commitment. Rebuild the tree from the recorded
+              vault events, then change another leaf to see why the root matters.</p>
+            <div class="controls">
+              <button id="rebuild">Rebuild path</button>
+              <button id="tamper">Flip one bit &amp; retry</button>
+            </div>
+          </div>
+          <div>
+            <div class="digest"><small>Invoice commitment</small><code id="invoice"></code></div>
+            <div class="digest"><small>Published root</small><code id="root"></code></div>
+            <div class="digest" id="computed" hidden><small>Rebuilt root</small><code id="rebuilt"></code></div>
+            <p id="outcome" role="status">Ready to check the public snapshot.</p>
+            <a id="snapshot" download="evm-recovery.json">Download public reads ↓</a>
+          </div>
         </div>
+        <p class="key">This checks membership against a recorded root. It assumes that root is
+          authentic. Spending also requires the owner’s secrets and an unspent note.</p>
+      </section>
+      <section>
+        <small>Payment &nbsp; / &nbsp; Root publication &nbsp; / &nbsp; Withdrawal</small>
+        <h2>Compare four settlement runs</h2>
+        <div id="comparison" role="group" aria-label="Select a recorded run"></div>
+        <p class="key">Bars compare total gas. Proving time combines both browsers and excludes confirmation.
+          The staged capture has no timing data. Setup and funding are excluded.</p>
+        <p id="tradeoff"></p>
+        <p class="assurance">The folded and unfolded runs use experimental Plonky3 proofs.
+          Their privacy and soundness remain under study. Only the staged run uses Everyday80.
+          The figures below come from archived measurements.</p>
+      </section>
+      <section>
+        <small id="selected"></small>
+        <h2>Where does the work land?</h2>
+        <div id="cost"></div>
+        <p id="transport"></p>
         <div class="controls">
           <label for="price">Effective gas price · gwei</label>
           <input id="price" type="number" min="0" step="any" value="1" />
           <output id="eth" for="price"></output>
         </div>
-        <p>Change the assumed price to estimate ETH spent on gas. Setup, deposits and initial root
-          publications are excluded. No separate rent balance is reserved for storage.</p>
+        <p id="setup"></p>
+        <p>Each bar shows one transaction against the 16,777,216 gas limit.
+          Select a bar to inspect that call or a phase to jump to its final call.</p>
+        <div id="gasRail" role="group" aria-label="Transaction gas"></div>
+        <div aria-live="polite">
+          <h3 id="step"></h3>
+          <p id="detail"></p>
+          <div id="changes"></div>
+          <p id="running"></p>
+        </div>
+        <a id="download" download>Download measured data ↓</a>
       </section>
-      <section>
-        <small>01 &nbsp; / &nbsp; Transaction trace</small>
-        <h2>Where does the work land?</h2>
-        <p>Each bar represents one transaction. Height shows gas used against the 16,777,216 gas limit.
-          Select a bar to see how many storage slots changed.</p>
-        <p id="transport"></p>
-        <div id="cost"></div>
-        <div id="gasRail"></div>
-        <h3 id="step"></h3>
-        <p id="detail"></p>
-        <div id="changes"></div>
-        <p id="running"></p>
-      </section>
-      <section>
-        <small>02 &nbsp; / &nbsp; Persistent state</small>
+      <section id="persistent" hidden>
+        <small>Staged run &nbsp; / &nbsp; Persistent state</small>
         <h2>What survives the withdrawal?</h2>
+        <div id="capital">
+          <div><small>Execution + calldata</small><strong id="gas"></strong>Gas across the full run</div>
+          <div><small>Vault growth</small><strong id="retained"></strong>Net new nonzero slots</div>
+          <div><small>Verifier growth</small><strong id="checkpoints"></strong>Net new nonzero slots</div>
+        </div>
         <p id="survives"></p>
         <p id="frontier"></p>
-        <p>The verifier passes a checkpoint from one transaction to the next. The final call
+        <p>The staged verifier passes a checkpoint from one transaction to the next. The final call
           consumes it. Interrupted runs can leave a checkpoint behind. The vault keeps spent-input
           markers and published roots, and updates its tree frontier in place.</p>
         <p>Counts compare nonzero 32-byte storage slots before and after each transaction in the
           vault and staged verifier. They exclude transient writes, logs, contract code and trie overhead.
           A cleared slot is not an ETH payout. Gas figures already include applicable refunds.</p>
-        <a id="download" download="evm-capital.json">Download measured gas and slot changes ↓</a>
       </section>
     </main>
     <footer><a href="/explorer/">← Solana settlement</a><span>DreggFi · Ethereum</span></footer>

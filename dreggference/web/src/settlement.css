@@ -1,0 +1,71 @@
+#recovery {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 36px;
+  background: #0e1b1e;
+  padding: clamp(14px, 2vw, 26px);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  margin: 22px 0 12px;
+}
+#recovery > div { min-width: 0; }
+#recovery h2 { font-size: 24px; }
+#recovery .digest { padding: 0 0 6px; }
+#recovery .controls { gap: 8px; }
+#rebuild { color: #081210; background: var(--mint); font-weight: bold; }
+#outcome { margin: 6px 0; }
+#outcome[data-state="verified"] { color: var(--mint); }
+#outcome[data-state="rejected"], #outcome[data-state="error"] { color: #ffca88; }
+#comparison { display: grid; gap: 6px; margin: 18px 0 12px; }
+#comparison button {
+  display: grid;
+  grid-template-columns: 180px 1fr 145px 70px 155px;
+  align-items: center;
+  text-align: right;
+  gap: 14px;
+  background: #0c1619;
+  font-size: 14px;
+  padding: 16px;
+  font-variant-numeric: tabular-nums;
+}
+#comparison b { text-align: left; }
+#comparison button[aria-pressed="true"] {
+  background: #15312e;
+  color: var(--mint);
+  border-color: var(--mint);
+}
+.track { background: #213433; border-radius: 2px; overflow: hidden; }
+.track::before {
+  display: block;
+  content: "";
+  height: 10px;
+  width: var(--share);
+  background: #719f95;
+}
+[aria-pressed="true"] .track::before { background: var(--mint); }
+.key, .assurance, #setup { font-size: 13px; max-width: 100ch; }
+.assurance { border-left: 2px solid #ffca88; padding-left: 12px; margin-bottom: 0; }
+#tradeoff { color: var(--ink); }
+#cost { margin-top: 20px; }
+#cost button { font-size: 14px; padding: 16px; }
+#cost span { display: block; color: var(--muted); font-size: 12px; margin-top: 6px; }
+#changes[hidden] { display: none; }
+#gasRail { margin: 16px 0 22px; }
+#gasRail button { min-width: 0; }
+@media (max-width: 850px) {
+  #comparison button {
+    grid-template-columns: 1fr auto;
+    gap: 8px;
+    font-size: 13px;
+    padding: 14px;
+  }
+  #comparison span:nth-child(4) { text-align: left; }
+  .track { grid-area: 3 / 1 / 4 / 3; }
+  #recovery { grid-template-columns: 1fr; gap: 16px; }
+  #cost button { flex-basis: 100%; }
+}
+@media (max-width: 420px) {
+  #comparison button { font-size: 12px; padding: 10px; gap: 6px; }
+  #recovery button { font-size: 12px; }
+  nav small { margin: 0; }
+}
