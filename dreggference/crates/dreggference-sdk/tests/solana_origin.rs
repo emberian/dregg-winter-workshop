@@ -577,3 +577,6 @@ fn competing_at_deadline() {
         restart::retry(&tracker, escrow, &pending, &decided, claimed);
     }
 }
+
+#[path = "support/origin_adapter.rs"]
+mod origin_adapter;

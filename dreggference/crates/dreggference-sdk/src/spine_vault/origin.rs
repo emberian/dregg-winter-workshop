@@ -158,3 +158,5 @@ pub fn funded_call(
 }
 
 pub mod recovery;
+
+pub mod adapter;

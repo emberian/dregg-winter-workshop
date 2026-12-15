@@ -32,11 +32,48 @@ branch no adapter, solver, or maker signature is needed after funding.
   until the refund actually executes. Solana serializes both writes to the
   same PDA. No timer or Lair observation establishes absence.
 
-The tests **inject the adapter account** with a one- or two-leaf root.
+The two default tests **inject the adapter account** with a one- or two-leaf root.
 These local runs do not establish remote finality. A live
 system still needs a trustworthy finality adapter and relay availability
 through the challenge window. Suppression past refund can leave a solver
 unpaid. This is native SOL escrow, separate from a private Pool5 debit.
+
+## Checking the target witness in SBF
+
+The [optional signed rehearsal](../../dreggference/crates/dreggference-sdk/tests/support/origin_adapter.rs)
+injects only the checkpoint for destination authentication. Its 132 bytes
+contain a tag, a locally pinned Spine and the [92-byte Osaka pin](solana-fill-evidence.md).
+The [SDK relay](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter.rs)
+puts four instructions into a single v1 packet. It creates a temporary
+104-byte result, supplies the entire witness to the SBF adapter, executes
+the origin response and closes the result. The fee payer and temporary
+key sign. The adapter validates the target proof and writes the outbox
+root. The origin reads it directly from the new adapter-owned account.
+The relayer recovers all 1,178,560 lamports of temporary rent before
+the packet commits. The 3,296,920-lamport escrow tombstone remains.
+
+| Signed v1 packet | Bytes | CU | Fee in lamports |
+| --- | ---: | ---: | ---: |
+| Reserve | 854 | 20,308 | 5,000 |
+| Positive evidence and payout | 3,962 | 53,496 | 10,000 |
+| Negative evidence and refund request | 2,943 | 29,082 | 10,000 |
+| Negative evidence and refund | 2,976 | 29,163 | 10,000 |
+
+The complete payout uses **two packets, 4,816 bytes, 73,804 CU and 15,000
+lamports in fees**. It peaks at 53,496 CU, with 134 bytes free in the
+largest packet. The voluntary absence policy verifies the gap twice,
+once on each timeout action. Including funding it takes three packets,
+6,773 bytes, 78,553 CU, 29,163 peak CU and 25,000 lamports in fees.
+Each action also ran with altered witness bytes and with a conflicting
+checkpoint Spine. All six failed attempts rolled back account creation
+and left principal untouched. Each charged 10,000 lamports separately.
+
+These are local LiteSVM figures with no priority bid, excluding checkpoint
+publication, finality and the two [destination transactions](solana-fill-evidence.md).
+The adapter accepts a narrow first-fill witness under a pinned block.
+It does not decide which block is final. The negative proof gates this
+relay's packet only. The origin still permits timer-only exits. Withheld
+evidence can still leave a solver unpaid.
 
 ## Recovering a pending reservation
 
@@ -79,8 +116,8 @@ a valid target fill. No bounded inclusion or fairness is assumed.
 
 | First result | Applied CU | Rejected CU | Total CU including reserve and request |
 | --- | ---: | ---: | ---: |
-| Solver paid | 6,301 | 4,146 | 35,074 |
-| Maker refunded | 4,400 | 4,200 | 33,227 |
+| Solver paid | 6,302 | 4,147 | 35,077 |
+| Maker refunded | 4,401 | 4,201 | 33,230 |
 
 Both schedules use four signed packets totaling 1,617 bytes, including
 a 298-byte singleton claim. Peak CU is 20,308. Block witnesses are
@@ -92,6 +129,8 @@ checked off-chain and their publication and consensus costs are excluded.
 export DSIG_THREADS=2
 (cd dreggference/crates/dreggference-program && cargo-build-sbf --arch v3 -j2)
 cargo test -j2 -p dreggference-sdk --test solana_origin -- --nocapture
+(cd dreggference/crates/dreggference-fill-adapter && cargo-build-sbf --arch v3 -j2)
+cargo test -j2 -p dreggference-sdk --test solana_origin -- --ignored --nocapture
 (cd dsig-v2/crates/dsig-solana-sbf && cargo-build-sbf --arch v3 -j2)
 cargo test -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm -- --test-threads=1 --nocapture
 ```
@@ -105,7 +144,9 @@ Spine scope), order salt, packed terms, four topics and event data.
 `competing_at_deadline` uses the separate [pinned fixtures](../../dreggference/crates/dreggference-wire/tests/fixtures/solana-fill-evidence).
 To replace the positive checkpoint and its witness for the same order, set
 both `SOLANA_FILL_PIN` and `SOLANA_FILL_EVIDENCE`. Set `DREGG_PROGRAM_SO`
-to load a matching warm origin binary.
+to load a matching warm origin binary. The optional signed rehearsal also
+honors `DREGG_FILL_ADAPTER_SO` and `SOLANA_EVIDENCE_DIR` for a warm adapter
+and fresh evidence directory respectively.
 
 ## Pool5 verifier
 
@@ -126,17 +167,17 @@ Use matching SDK and verifier builds and start fresh stages.
 
 Signed v1 transactions in LiteSVM, with inline compute limits. The origin
 claim has one sibling. Reserve and claim cost two packets, 1,184 bytes
-and 26,815 CU in total. The no-fill path costs three packets, 1,319 bytes
-and 29,027 CU. A contested payout costs three packets and 31,149 CU.
+and 26,816 CU in total. The no-fill path costs three packets, 1,319 bytes
+and 29,029 CU. A contested payout costs three packets and 31,151 CU.
 These exclude the destination transaction and root publication.
 
 | Origin instruction | Signed bytes | CU |
 | --- | ---: | ---: |
 | Reserve | 854 | 20,308 |
-| Claim | 330 | 6,507 |
-| Claim during challenge | 330 | 6,522 |
-| Request refund | 216 | 4,319 |
-| Finalize refund | 249 | 4,400 |
+| Claim | 330 | 6,508 |
+| Claim during challenge | 330 | 6,523 |
+| Request refund | 216 | 4,320 |
+| Finalize refund | 249 | 4,401 |
 
 Everyday80 depth-two Pool5 is a separate workload. One run below includes
 every signed stage packet through verification, excluding the later business

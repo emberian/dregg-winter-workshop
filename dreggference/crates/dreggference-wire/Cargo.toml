@@ -32,6 +32,8 @@ sha3 = { workspace = true }
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))', 'cfg(target_feature, values("static-syscalls"))'] }
 
 [features]
+# Only the bounded RLP decoder uses the adapter heap.
+fill-evidence = []
 row-lab = ["evm-fixtures", "dsig-slab/row-lab"]
 evm-whir-fixtures = ["evm-proof", "dep:dsig-whir"]
 evm-fixtures = ["evm-proof", "dsig-binfield/verification-trace"]

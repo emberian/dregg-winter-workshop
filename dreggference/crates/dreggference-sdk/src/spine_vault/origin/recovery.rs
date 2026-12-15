@@ -27,7 +27,7 @@ pub struct OriginWatch {
 
 /// An accepted observation. Discard it after every transport attempt.
 pub struct Snapshot<'a> {
-    watch: &'a OriginWatch,
+    pub(super) watch: &'a OriginWatch,
     account: Reservation,
 }
 

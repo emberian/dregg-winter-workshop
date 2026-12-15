@@ -1,0 +1,25 @@
+[package]
+name = "dreggference-fill-adapter"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+rust-version = "1.89"
+description = "Local Osaka checkpoint to Solana outbox adapter"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
+
+[dependencies]
+dreggference-wire = { path = "../dreggference-wire", default-features = false, features = ["fill-evidence"] }
+pinocchio = { version = "0.12.0", default-features = false, features = ["alloc"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+overflow-checks = true
