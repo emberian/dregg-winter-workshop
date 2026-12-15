@@ -1787,6 +1787,11 @@ impl MegacircuitSharder {
         if stitched.env_root != *expected_env_root {
             return Err(DagPcdError::EnvRootMismatch { shard_index: 0 });
         }
+        // The product checks conservation, not the position of each
+        // continuation. Refuse a permutation before allocating proof state.
+        if stitched.shards.iter().enumerate().any(|(i, s)| s.shard_index != i) {
+            return Err(DagPcdError::StatementMismatch("non-contiguous shard indices"));
+        }
         let prog = megacircuit_shard_program_with_channel()?;
         let (mut fold_t, alpha, gamma) = Self::bind_stitch_transcript(
             &prog,
@@ -1986,7 +1991,39 @@ impl MegacircuitSharder {
             debug_assert!(root_pending.is_empty());
         }
 
+        Self::check_continuation_order(stitched)?;
         Ok(stitched_shards_acc)
+    }
+
+    // A shard may finish one capability and start another. Only its last
+    // segment may be incomplete, in which case the very next shard must
+    // resume that exact capability before accepting more external input.
+    fn check_continuation_order(tree: &StitchedMegacircuitProof) -> Result<(), DagPcdError> {
+        let mismatch = || DagPcdError::StatementMismatch("disordered continuation boundary");
+        let mut inputs = tree.external_ingress.iter();
+        let mut outputs = tree.external_egress.iter().peekable();
+        let mut carry = None;
+        for shard in &tree.shards {
+            if shard.ingress.is_empty() || shard.ingress.len() != shard.egress.len() {
+                return Err(mismatch());
+            }
+            for (i, (input, output)) in shard.ingress.iter().zip(&shard.egress).enumerate() {
+                if carry.take().or_else(|| inputs.next()) != Some(input) || input.cap_id != output.cap_id {
+                    return Err(mismatch());
+                }
+                if outputs.peek().copied() == Some(output) {
+                    outputs.next();
+                } else if i + 1 == shard.ingress.len() {
+                    carry = Some(output);
+                } else {
+                    return Err(mismatch());
+                }
+            }
+        }
+        if carry.is_some() || inputs.next().is_some() || outputs.next().is_some() {
+            return Err(mismatch());
+        }
+        Ok(())
     }
 }
 
@@ -2889,6 +2926,17 @@ mod tests {
         .unwrap();
         let acc_zk = MegacircuitSharder::verify_stitched(&env_root, &zk_stitched).unwrap();
         assert_ne!(acc_zk.delta, BinExt::ZERO);
+        let mut reordered = zk_stitched.clone();
+        reordered.shards.reverse();
+        assert!(MegacircuitSharder::verify_stitched(&env_root, &reordered).is_err());
+        reordered.shards.reverse();
+        reordered.shards[1].shard_index = 0;
+        assert!(MegacircuitSharder::verify_stitched(&env_root, &reordered).is_err());
+        reordered.shards[1].shard_index = 1;
+        reordered.shards[1].ingress[0].state_val ^= 1;
+        assert!(MegacircuitSharder::check_continuation_order(&reordered).is_err());
+        drop(reordered);
+
 
         // 2. Deferred public-matrix claims + binary-tree `CarriedMatrixAccumulator` folding + 1 root `decide`!
         let tree_stitched = MegacircuitSharder::prove_shards_with_tree_folded_matrices(

@@ -1076,6 +1076,8 @@ pub fn verify_resume(
         ));
     }
     let post_boundary = post_boundary.debited(debit)?;
+    // The committed boundary has one cumulative meter. Switching grant
+    // slots must not reset it. Independent budgets require distinct agents.
     if post_boundary.spent > grant.cap {
         return Err(ContinuationError::CapabilityBound(
             "the agent's cumulative debit exceeds the capability's slice",
@@ -1261,6 +1263,13 @@ pub fn verify_tool_call_tree(
         return Err(ContinuationError::Tree(
             "the root does not commit these hops",
         ));
+    }
+    // This verifier holds one immutable capability table. A delegation changes
+    // what later hops can invoke, so the host must stage the whole tree.
+    if tree.hops.iter().any(|hop| {
+        hop.fill.action.as_ref().is_some_and(|action| action.cap_handoff.is_some())
+    }) {
+        return Err(ContinuationError::Tree("capability handoff requires host"));
     }
     let mut deltas = Vec::new();
     let mut links = Vec::with_capacity(tree.hops.len().saturating_sub(1));
@@ -2316,6 +2325,16 @@ mod tests {
         // Each hop consumes the root the hop before it produced: the middle boundary is a cut.
         assert_eq!(tree.cms()[0], Some(tree.nfs()[1]));
         assert_eq!(b2.spent, 30);
+        let mut delegating = hop1.clone();
+        delegating.fill.action.as_mut().unwrap().cap_handoff = Some(CapHandoff {
+            cap_slot: 0, via_slot: 0, child: agent_grant(), dst_slot: 1,
+            cap_turn_seq: 0, cap_turn_tag: Vec::new(),
+        });
+        let delegated = assemble_tool_call_tree(vec![hop0.clone(), delegating]).unwrap();
+        assert!(matches!(
+            verify_tool_call_tree(&delegated, host.tool_kernels(), host.caps(), 1),
+            Err(ContinuationError::Tree("capability handoff requires host"))
+        ));
         let outcome = verify_tool_call_tree(&tree, host.tool_kernels(), host.caps(), 1).unwrap();
         assert_eq!(
             (outcome.nullifier, outcome.commitment),
@@ -2494,8 +2513,19 @@ mod tests {
         let mut f2 = form(full2.framed(core::slice::from_ref(&cell)).unwrap(), kernel_spec(), b"turn/2", Some((&cap, bounds(400))));
         f2.result_cell = cell.clone();
         let e2 = kernel_evidence(&f2, 11);
+        let over = untagged(e2.clone(), Some(action(&cap, 100, 12)));
         assert_eq!(
-            verify_resume(&f2, &untagged(e2.clone(), Some(action(&cap, 100, 12))), &ks, &table, 1),
+            verify_resume(&f2, &over, &ks, &table, 1),
+            Err(ContinuationError::CapabilityBound("the agent's cumulative debit exceeds the capability's slice"))
+        );
+        // Even a different grant slot sees the same boundary meter.
+        let other = AuthGrant { offset: GRANT_CAP, ..agent_grant() };
+        let two = CapTable::genesis(&[(AGENT, 0, agent_grant()), (AGENT, 1, other)]).unwrap();
+        let mut switched = f2.clone();
+        switched.bounds.as_mut().unwrap().cap_slot = 1;
+        let switched_fill = untagged(kernel_evidence(&switched, 11), over.action.clone());
+        assert_eq!(
+            verify_resume(&switched, &switched_fill, &ks, &two, 1),
             Err(ContinuationError::CapabilityBound("the agent's cumulative debit exceeds the capability's slice"))
         );
         // At a fresh total the same request is accepted.

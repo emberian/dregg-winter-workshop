@@ -784,6 +784,40 @@ theorem pool5PayWordBody_sound (w : Nat → BitVec 64) (d maxSteps : Nat)
      hPaidFinal, hConserve, hMem, hNfFull, hPayeeFinal, hPayeeZero, hRefPos, hRefZero⟩,
     rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
+/-- Host gate for a receipt verified over exactly `words`. Supply the live clock and
+the binding recomputed from the program, pool, expiry, mode, recipients and memo.
+This models `check_onchain_invariants` and the exact public words, leaving the
+receipt verifier, account digest and single-use nullifier to the host. -/
+def checkPayWordHost (currentSlot expirySlot settleMode : BitVec 64)
+    (root scope nf proceeds change expectedBinding words : List (BitVec 64)) : Bool :=
+  let zero := List.replicate 4 0#64
+  decide (
+    (root.length = 4 ∧ scope.length = 4 ∧ nf.length = 4 ∧ proceeds.length = 4 ∧
+      change.length = 4 ∧ expectedBinding.length = 4) ∧
+    words = root ++ scope ++ nf ++ proceeds ++ change ++ [expirySlot, settleMode] ++ expectedBinding ∧
+    nf ≠ zero ∧
+    ((settleMode = 0#64 ∧ proceeds ≠ zero) ∨
+      (settleMode = 1#64 ∧ expirySlot.toNat ≤ currentSlot.toNat ∧ proceeds = zero ∧ change ≠ zero)))
+
+/-- Transport a verified statement to the public IO consumed by the circuit theorem.
+Tick claims remain admissible after expiry while the channel is unspent. -/
+theorem checkPayWordHost_sound {currentSlot expirySlot settleMode : BitVec 64}
+    {root scope nf proceeds change expectedBinding words : List (BitVec 64)}
+    (Verified : List (BitVec 64) → Prop) (hv : Verified words)
+    (h : checkPayWordHost currentSlot expirySlot settleMode root scope nf proceeds change
+      expectedBinding words = true) :
+    (root.length = 4 ∧ scope.length = 4 ∧ nf.length = 4 ∧ proceeds.length = 4 ∧
+      change.length = 4 ∧ expectedBinding.length = 4) ∧
+    Verified (root ++ scope ++ nf ++ proceeds ++ change ++ [expirySlot, settleMode] ++ expectedBinding) ∧
+    (settleMode = 1#64 → expirySlot.toNat ≤ currentSlot.toNat) := by
+  simp only [checkPayWordHost, decide_eq_true_eq] at h
+  obtain ⟨lens, eq, _, mode⟩ := h
+  refine ⟨lens, eq ▸ hv, ?_⟩
+  intro refund
+  rcases mode with ⟨tick, _⟩ | ⟨_, late, _⟩
+  · exact absurd (tick.symm.trans refund) (by decide)
+  · exact late
+
 /-- **Circuit Soundness (no hash assumption):**
 Every satisfying trace of `pool5PayWordSettleCircuit d maxSteps` yields a `ValidPayWordSettle`. -/
 theorem pool5PayWordSettleCircuit_sat_implies_valid (d maxSteps : Nat)
@@ -845,6 +879,23 @@ theorem pool5PayWordSettleCircuit_sat_implies_valid (d maxSteps : Nat)
   have eMode' : settleMode = res.1.settleMode.val w := (List.cons.inj (List.cons.inj eExp).2).1
   rw [eRoot, eScope, eNf, ePayee, eRef, eExp', eMode']
   exact hVal
+
+/-- Time-aware settlement over the same public words that passed the host gate. -/
+theorem pool5PayWordSettleCircuit_host_sound {d maxSteps : Nat}
+    (hd : 2 * d < 64) (hSteps : maxSteps < 2 ^ 64)
+    {currentSlot expirySlot settleMode : BitVec 64}
+    {root scope nf proceeds change expectedBinding words : List (BitVec 64)}
+    {w : Nat → BitVec 64}
+    (hsat : (pool5PayWordSettleCircuit d maxSteps).Sat words w)
+    (h : checkPayWordHost currentSlot expirySlot settleMode root scope nf proceeds change
+      expectedBinding words = true) :
+    Nonempty (ValidPayWordSettle d maxSteps root scope nf proceeds change expirySlot settleMode) ∧
+    (settleMode = 1#64 → expirySlot.toNat ≤ currentSlot.toNat) := by
+  obtain ⟨⟨hr, hs, hn, hp, hc, hb⟩, sat, late⟩ :=
+    checkPayWordHost_sound (fun io => (pool5PayWordSettleCircuit d maxSteps).Sat io w) hsat h
+  obtain ⟨v, _⟩ := pool5PayWordSettleCircuit_sat_implies_valid d maxSteps hd hSteps
+    root scope nf proceeds change expectedBinding expirySlot settleMode hr hs hn hp hc hb w sat
+  exact ⟨⟨v⟩, late⟩
 
 /-- **`pool5PayWordSettleCircuit_sound` (`DRGPOOL5` Pool Soundness):**
 Against any `DRGPOOL5` pool `leaves` with root `pool5Root d leaves`, every satisfying trace of
@@ -1133,6 +1184,8 @@ def pool5PayWordWprg (d maxSteps : Nat) : ByteArray :=
 
 /-- Emit `pool5PayWordWprg d maxSteps` to `outPath`. -/
 def emitPool5PayWordWprg (d maxSteps : Nat) (outPath : String) : IO Unit := do
+  unless 2 * d < 64 && maxSteps < 2 ^ 64 do
+    throw (IO.userError "PayWord requires depth ≤ 31 and a 64-bit step bound")
   let c := pool5PayWordSettleCircuit d maxSteps
   let bytes := pool5PayWordWprg d maxSteps
   IO.FS.writeBinFile outPath bytes
@@ -1155,6 +1208,8 @@ end PanZk.Authmesh.Pool5PayWord
   PanZk.Authmesh.Pool5PayWord.payWordChainLoop_sound
   PanZk.Authmesh.Pool5PayWord.pool5PayWordBody_sound
   PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5PayWord.checkPayWordHost_sound
+  PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_host_sound
   PanZk.Authmesh.Pool5PayWord.pool5PayWordSettleCircuit_sound
   PanZk.Authmesh.Pool5PayWord.tooth_payword_forged_tick_unsat
   PanZk.Authmesh.Pool5PayWord.tooth_payword_over_max_ticks_unsat

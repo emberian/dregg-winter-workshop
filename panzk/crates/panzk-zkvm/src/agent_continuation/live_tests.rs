@@ -185,6 +185,59 @@ fn live_agent_restarts() {
 }
 
 #[test]
+fn live_agent_domain_migration_advances_the_checkpointed_epoch() {
+    let (mut h, k, _) = world(&membrane(1000));
+    let mut call = SignedCall {
+        caller: ADMIN,
+        root: ADMIN,
+        authority: CallAuthority::Chain(Vec::new()),
+        evidence: CallEvidence::default(),
+        bushel_id: AGENT_BUSHEL,
+        instance_id: 1,
+        seq: 0,
+        op: HostOp::MigrateCell { to: OrderingDomain::CheckpointSpine { domain_id: [8; 50] } },
+        tag: Vec::new(),
+    };
+    call.tag = tag(&k, &h, ADMIN, &call.message());
+    let before = h.target_commit(AGENT_BUSHEL, 1);
+    let sub = h.submit(&call).unwrap();
+    let receipt = sub.accepted().unwrap();
+    assert_eq!(before, receipt.nullifier);
+    assert_ne!(before, receipt.next_commit);
+    let mut h = Host::from_snapshot_bytes(&bare_host(&k).0, &h.snapshot_bytes().unwrap()).unwrap();
+    assert_eq!(receipt.next_commit, h.target_commit(AGENT_BUSHEL, 1));
+    assert_eq!(h.anchor_epoch(AGENT_BUSHEL, 1), 1);
+    use crate::bushel_host::{AuthFailure, Refusal};
+    assert_eq!(h.submit(&call).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::WrongSequence)));
+}
+
+#[test]
+fn live_agent_bounded_policy_and_expiry_agree_with_status() {
+    let cap = membrane(1000);
+    let (mut h, k, genesis) = world(&cap);
+    let mut f = form(genesis, kernel_spec(), b"bounded", Some((&cap, bounds(500))));
+    let before = h.snapshot_bytes().unwrap();
+    f.profile = BinZkProfile::Standard128;
+    assert_eq!(
+        what(h.suspend_agent_turn(&f, &tag(&k, &h, AGENT, &f.digest()))),
+        "pending form proof profile"
+    );
+    assert_eq!(before, h.snapshot_bytes().unwrap());
+
+    f.profile = PROFILE;
+    let id = h.suspend_agent_turn(&f, &tag(&k, &h, AGENT, &f.digest())).unwrap();
+    let image = h.snapshot_bytes().unwrap();
+    let mut h = Host::from_snapshot_bytes(&bare_host(&k).0, &image).unwrap();
+    let end = f.expiry_era.unwrap();
+    for (era, headroom) in [(end, 500), (end + 1, 0)] {
+        h.set_anchor(AnchorView { root_era: era, now_era: era });
+        let status = h.agent_call_status(AGENT_BUSHEL, 1, &id).unwrap();
+        assert_eq!(status.expired, era > end);
+        assert_eq!(status.grant_headroom, Some(headroom));
+    }
+}
+
+#[test]
 fn live_agent_overlapping_writes_are_refused() {
     let cap = membrane(1000);
     let (mut h, k, b) = world(&cap);

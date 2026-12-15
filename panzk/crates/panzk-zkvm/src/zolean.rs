@@ -1017,6 +1017,74 @@ pub struct ZoleanFactStep {
     pub rule: ZoleanFactRule,
 }
 
+fn bundle_counts(lengths: [usize; 4]) -> Result<u64, ZoleanError> {
+    let mut word = 0;
+    for (i, table) in ["level", "expression", "cut fact", "bus port"].iter().enumerate() {
+        let count = u16::try_from(lengths[i])
+            .map_err(|_| ZoleanError::InvalidWitness(format!("{table} count exceeds 16-bit lane")))?;
+        word |= u64::from(count) << (16 * i);
+    }
+    Ok(word)
+}
+
+#[test]
+fn runtime_bundle_counts_are_disjoint() {
+    assert_eq!(bundle_counts([65535; 4]).unwrap(), u64::MAX);
+    for i in 0..4 {
+        let mut lanes = [0; 4];
+        lanes[i] = 65535;
+        assert_eq!(bundle_counts(lanes).unwrap(), 65535u64 << (i * 16));
+        lanes[i] += 1;
+        assert!(matches!(bundle_counts(lanes), Err(ZoleanError::InvalidWitness(_))));
+    }
+}
+
+#[test]
+fn runtime_bundle_shared_paths_reduce_arena_words() {
+    let env = HolographicEnv::build((0..8).map(|id| ZoleanEnvEntry::DeclTyping {
+        const_id: id, num_us: 0, decl_kind: ZoleanDeclKind::Axiom, raw_hash: [1; 4],
+    }).collect());
+    // Packing only. Vary which leaf is opened while keeping every allocation
+    // except the number of distinct paths identical.
+    let words = |distinct: bool| {
+        let mut w = build_modus_ponens_linker_witness(
+            vec![], vec![ZoleanExprKind::LitNat(1), ZoleanExprKind::LitNat(2)], 0, 1, [1; 4], [2; 4],
+        ).unwrap();
+        for i in 0..8 {
+            let mut f = w.facts[0].clone();
+            f.rule = ZoleanFactRule::CiteEnv {
+                sub: 0, decl_kind: ZoleanDeclKind::Axiom, env_idx: if distinct { i } else { 0 },
+                raw_hash: [1; 4], poly_prem: None,
+            };
+            w.facts.push(f);
+        }
+        let mut arena = ArenaBuilder::new();
+        w.pack_bundle_into_arena(&env, &mut arena, &[]).unwrap();
+        arena.words.len()
+    };
+    assert!(words(false) < words(true));
+}
+
+#[test]
+fn runtime_bundle_bad_rule_handles_return_errors() {
+    let env = HolographicEnv::build(vec![]);
+    let mut w = build_modus_ponens_linker_witness(
+        vec![], vec![ZoleanExprKind::LitNat(1), ZoleanExprKind::LitNat(2)], 0, 1, [1; 4], [2; 4],
+    ).unwrap();
+    for rule in [
+        ZoleanFactRule::CtxDecl { parent_fact: usize::MAX },
+        ZoleanFactRule::EqStruct { sub: 0, p1: Some(usize::MAX), p2: None },
+        ZoleanFactRule::BusImportHyp { port_idx: usize::MAX, schema: 0 },
+        ZoleanFactRule::CiteEnv {
+            sub: 0, decl_kind: ZoleanDeclKind::Axiom, env_idx: usize::MAX, raw_hash: [0; 4], poly_prem: None,
+        },
+    ] {
+        w.facts[0].rule = rule;
+        assert!(matches!(w.pack_bundle_into_arena(&env, &mut ArenaBuilder::new(), &[]),
+            Err(ZoleanError::InvalidWitness(_))));
+    }
+}
+
 /// Internal packed `bundlePtr` metadata shared by `R_0` and `R_23`.
 struct PackedZkLeanBundle {
     bundle_ptr: u64,
@@ -1896,6 +1964,12 @@ impl ZoleanWitness {
     fn certify_exprs_rust(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
         let mut out: Vec<CertExpr> = Vec::with_capacity(self.exprs.len());
         for &k in &self.exprs {
+            // R_6 stores the successor. Check the original word before adding one.
+            if matches!(k, ZoleanExprKind::Bvar(i) if i >= u64::from(u16::MAX))
+                || matches!(k, ZoleanExprKind::Fvar(i) if i >= u64::from(u32::MAX))
+            {
+                return Err(ZoleanError::InvalidWitness("variable index exceeds R_6 summary width".into()));
+            }
             let enc = encode_expr_node(
                 k,
                 |u| {
@@ -1951,6 +2025,9 @@ impl ZoleanWitness {
         // `refPtr` (`11` cells = `22` words at fixed cell `10`) so `entry_arg0` is constant!
         let zl_hdr_ptr = ar.alloc_even_words(&[0u64; 16]);
         let ref_ptr_pre = self.reflect.map(|_| ar.alloc_even_words(&[0u64; 22]));
+        if self.reflect.is_none() && self.goal_fact_idx >= self.facts.len() {
+            return Err(ZoleanError::InvalidWitness("goal fact out of bounds".into()));
+        }
         let packed = self.pack_bundle_into_arena(env, &mut ar, &[])?;
         let goal_hash48 = packed.goal_hash48;
 
@@ -2032,6 +2109,9 @@ impl ZoleanWitness {
         ar: &mut ArenaBuilder,
         extra_fact_refs: &[usize],
     ) -> Result<PackedZkLeanBundle, ZoleanError> {
+        // The root reads four disjoint 16-bit lanes. Never let a large
+        // table silently carry into another field or truncate its high bits.
+        let counts = bundle_counts([self.levels.len(), self.exprs.len(), 0, self.bus_ports.len()])?;
         let lvls = self.certify_levels()?;
         let exprs = self.certify_exprs(&lvls)?;
         if exprs.is_empty() {
@@ -2051,15 +2131,11 @@ impl ZoleanWitness {
             fanout[self.goal_fact_idx] += 1;
         }
         for &fi in extra_fact_refs {
-            if fi < nf {
-                fanout[fi] += 1;
-            }
+            *fanout.get_mut(fi).ok_or_else(|| ZoleanError::InvalidWitness("external premise out of bounds".into()))? += 1;
         }
         for f in &self.facts {
             for p in f.referenced_premises() {
-                if p < nf {
-                    fanout[p] += 1;
-                }
+                *fanout.get_mut(p).ok_or_else(|| ZoleanError::InvalidWitness("premise out of bounds".into()))? += 1;
             }
         }
         let mut cut_slot_of: Vec<Option<usize>> = vec![None; nf];
@@ -2070,6 +2146,7 @@ impl ZoleanWitness {
                 cut_fact_indices.push(i);
             }
         }
+        let counts_word = counts | bundle_counts([0, 0, cut_fact_indices.len(), 0])?;
         // Remap `CTX` (`cls == 2`) and `IS` (`cls == 6`) handles to their unique `cut_idx`!
         let map_ctx = |g: u32| -> u32 {
             if g == EMPTY_CTX_SENTINEL {
@@ -2194,6 +2271,21 @@ impl ZoleanWitness {
         }
         let lvl_arr = ar.alloc_pairs(&lvl_elems);
 
+        // Source tables are immutable during one bundle. Reuse only read-only
+        // advice, never mutable verifier scratch or paths across environments.
+        let mut env_paths = HashMap::new();
+        let mut port_paths = HashMap::new();
+        let mut quads = HashMap::new();
+        let mut env_path = |ar: &mut ArenaBuilder, idx: usize| -> Result<u64, ZoleanError> {
+            if idx >= env.entries.len() || idx >= env.merkle.layers[0].len() {
+                return Err(ZoleanError::InvalidWitness("environment handle out of bounds".into()));
+            }
+            Ok(*env_paths.entry(idx).or_insert_with(|| ar.alloc_merkle_path(&env.path(idx))))
+        };
+        let mut quad = |ar: &mut ArenaBuilder, words: [u64; 4]| {
+            *quads.entry(words).or_insert_with(|| ar.alloc_even_quad(words))
+        };
+
         // 2. Build `exprArr` items (`R_6: check_expr_leaf` & `R_7: check_expr_node`):
         let mut expr_elems = Vec::with_capacity(exprs.len());
         for (i, ce) in exprs.iter().enumerate() {
@@ -2207,20 +2299,20 @@ impl ZoleanWitness {
                             let ei = ctor_env_idx.ok_or_else(|| {
                                 ZoleanError::InvalidWitness("is_ctor_nf const missing ctor_env_idx".into())
                             })?;
+                            let pp = env_path(ar, ei)?;
                             let raw_h = match env.entries[ei] {
                                 ZoleanEnvEntry::DeclTyping { raw_hash, .. } => raw_hash,
                                 _ => [0; 4],
                             };
-                            let pp = ar.alloc_merkle_path(&env.path(ei));
-                            let hp = ar.alloc_even_quad(raw_h);
+                            let hp = quad(ar, raw_h);
                             (open_adv_ptr, ei as u64, pp, hp)
                         } else {
                             (open_adv_ptr, 0, 0, 0)
                         }
                     }
                     ZoleanExprKind::OpaqueSubterm { expr_hash, env_idx, .. } => {
-                        let pp = ar.alloc_merkle_path(&env.path(env_idx));
-                        let hp = ar.alloc_even_quad(expr_hash);
+                        let pp = env_path(ar, env_idx)?;
+                        let hp = quad(ar, expr_hash);
                         (0, env_idx as u64, pp, hp)
                     }
                     _ => (0, 0, 0, 0),
@@ -2292,16 +2384,12 @@ impl ZoleanWitness {
                 direct_prem_spec[i] = ar.alloc_pair(0, 0);
             }
         }
-        let prem_spec_of = |p_opt: Option<usize>| -> u64 {
-            match p_opt {
-                None => 0,
-                Some(pi) => {
-                    if let Some(ci) = cut_slot_of[pi] {
-                        cut_prem_spec_cache[ci]
-                    } else {
-                        direct_prem_spec[pi]
-                    }
-                }
+        let prem_spec_of = |p_opt: Option<usize>| -> Result<u64, ZoleanError> {
+            let Some(pi) = p_opt else { return Ok(0) };
+            match cut_slot_of.get(pi) {
+                Some(Some(ci)) => Ok(cut_prem_spec_cache[*ci]),
+                Some(None) => Ok(direct_prem_spec[pi]),
+                None => Err(ZoleanError::InvalidWitness("premise handle out of bounds".into())),
             }
         };
 
@@ -2310,8 +2398,8 @@ impl ZoleanWitness {
             let (reg_id, adv_ptr) = match &f.rule {
                 ZoleanFactRule::CiteEnv { sub, decl_kind, env_idx, raw_hash, poly_prem } => {
                     let hdr = (*sub as u64) | ((*decl_kind as u64) << 8);
-                    let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
-                    let raw_hp = ar.alloc_even_quad(*raw_hash);
+                    let env_pp = env_path(ar, *env_idx)?;
+                    let raw_hp = quad(ar, *raw_hash);
                     let poly_src_adv = advice(poly_prem.is_some());
                     let ctor_adv = advice(*sub == 2);
                     let ptr = ar.alloc_even_words(&[
@@ -2320,7 +2408,7 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(*poly_prem),
+                        prem_spec_of(*poly_prem)?,
                         open_adv_ptr,
                         open_adv_ptr,
                         *env_idx as u64,
@@ -2336,8 +2424,8 @@ impl ZoleanWitness {
                     let hdr = (*sub as u64)
                         | ((*decl_kind as u64) << 8)
                         | (((*canon_ulst as u64) + 1) << 16);
-                    let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
-                    let raw_hp = ar.alloc_even_quad(*raw_hash);
+                    let env_pp = env_path(ar, *env_idx)?;
+                    let raw_hp = quad(ar, *raw_hash);
                     let ctor_adv = advice(*sub == 2);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
@@ -2359,7 +2447,11 @@ impl ZoleanWitness {
                 }
                 ZoleanFactRule::BusImportHyp { port_idx, schema } => {
                     let hdr = 3u64 | (*schema << 16);
-                    let port_pp = ar.alloc_merkle_path(&port_tree.path(*port_idx));
+                    if *port_idx >= self.bus_ports.len() {
+                        return Err(ZoleanError::InvalidWitness("port handle out of bounds".into()));
+                    }
+                    let port_pp = *port_paths.entry(*port_idx)
+                        .or_insert_with(|| ar.alloc_merkle_path(&port_tree.path(*port_idx)));
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -2389,7 +2481,7 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(Some(*parent_fact)),
+                        prem_spec_of(Some(*parent_fact))?,
                         0,
                         0,
                         0,
@@ -2408,7 +2500,7 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(Some(*ctx_fact)),
+                        prem_spec_of(Some(*ctx_fact))?,
                         0,
                         0,
                         0,
@@ -2427,8 +2519,8 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(Some(*ctx_fact)),
-                        prem_spec_of(Some(*prev_mem)),
+                        prem_spec_of(Some(*ctx_fact))?,
+                        prem_spec_of(Some(*prev_mem))?,
                         0,
                         0,
                         0,
@@ -2445,8 +2537,8 @@ impl ZoleanWitness {
                         fw[0],
                         fw[1],
                         fw[2],
-                        prem_spec_of(*p1),
-                        prem_spec_of(*p2),
+                        prem_spec_of(*p1)?,
+                        prem_spec_of(*p2)?,
                     ]);
                     (9u64, ptr)
                 }
@@ -2474,9 +2566,9 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(*p1),
-                        prem_spec_of(*p2),
-                        prem_spec_of(*p3),
+                        prem_spec_of(*p1)?,
+                        prem_spec_of(*p2)?,
+                        prem_spec_of(*p3)?,
                         e1_adv,
                         e2_adv,
                         e3_adv,
@@ -2503,12 +2595,12 @@ impl ZoleanWitness {
                     let p3_word = if *sub == 11 {
                         step_arg_expr.unwrap_or(0) as u64
                     } else {
-                        prem_spec_of(prems[2])
+                        prem_spec_of(prems[2])?
                     };
                     let p6_word = if *sub == 8 {
                         advice(imax_lvl.is_some())
                     } else {
-                        prem_spec_of(prems[5])
+                        prem_spec_of(prems[5])?
                     };
                     let ptr = ar.alloc_even_words(&[
                         *sub as u64,
@@ -2516,17 +2608,17 @@ impl ZoleanWitness {
                         fw[1],
                         fw[2],
                         fw[3],
-                        prem_spec_of(prems[0]),
-                        prem_spec_of(prems[1]),
+                        prem_spec_of(prems[0])?,
+                        prem_spec_of(prems[1])?,
                         p3_word,
-                        prem_spec_of(prems[3]),
-                        prem_spec_of(prems[4]),
+                        prem_spec_of(prems[3])?,
+                        prem_spec_of(prems[4])?,
                         e1_adv,
                         e2_adv,
                         e3_adv,
                         l_adv,
                         p6_word,
-                        prem_spec_of(prems[6]),
+                        prem_spec_of(prems[6])?,
                     ]);
                     (11u64, ptr)
                 }
@@ -2545,7 +2637,7 @@ impl ZoleanWitness {
                         open_adv_ptr,
                         open_adv_ptr,
                         open_adv_ptr,
-                        prem_spec_of(*ctx_prem),
+                        prem_spec_of(*ctx_prem)?,
                     ]);
                     (14u64, ptr)
                 }
@@ -2568,7 +2660,7 @@ impl ZoleanWitness {
         let nat_ids_ptr = match self.nat_env_idx {
             None => 0,
             Some((ei, [nat_id, zero_id, succ_id, add_id, mul_id])) => {
-                let pp = ar.alloc_merkle_path(&env.path(ei));
+                let pp = env_path(ar, ei)?;
                 let info_ptr = ar.alloc_pair(ei as u64, pp);
                 ar.alloc_pairs(&[(nat_id, zero_id), (succ_id, add_id), (mul_id, info_ptr)])
             }
@@ -2580,10 +2672,6 @@ impl ZoleanWitness {
             | ((tree_depth(exprs.len())) << 16)
             | ((tree_depth(cut_fact_indices.len())) << 24)
             | ((port_tree.depth as u64) << 32);
-        let counts_word = (lvls.len() as u64)
-            | ((exprs.len() as u64) << 16)
-            | ((cut_fact_indices.len() as u64) << 32)
-            | ((self.bus_ports.len() as u64) << 48);
         let bw_off = (bundle_ptr as usize) * 2;
         let em = env.merkle_root();
         ar.words[bw_off..bw_off + 4].copy_from_slice(&em);
@@ -2597,7 +2685,7 @@ impl ZoleanWitness {
         ar.words[bw_off + 22] = arrs_ptr;
         ar.words[bw_off + 23] = nat_ids_ptr;
 
-        let fact_prem_specs: Vec<u64> = (0..nf).map(|fi| prem_spec_of(Some(fi))).collect();
+        let fact_prem_specs: Vec<u64> = (0..nf).map(|fi| prem_spec_of(Some(fi))).collect::<Result<_, _>>()?;
         Ok(PackedZkLeanBundle {
             bundle_ptr,
             open_adv_ptr,

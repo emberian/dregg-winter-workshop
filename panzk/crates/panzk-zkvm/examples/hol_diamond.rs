@@ -145,6 +145,47 @@ impl Diamond {
     }
 }
 
+// The final name is published only after a complete, synced write.
+// An interrupted run can leave a private staging name but never a partial
+// certificate under the final name. A racing winner is verified by Plan.
+fn load_or_publish(
+    path: &Path,
+    make: impl FnOnce() -> Result<Vec<u8>, String>,
+) -> Result<Vec<u8>, String> {
+    use std::io::ErrorKind;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    match fs::read(path) {
+        Ok(bytes) => return Ok(bytes),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    let bytes = make()?;
+    let dir = path.parent().ok_or("missing output directory")?;
+    let (tmp, mut f) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".diamond-{}-{n}.pending", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let published = (|| -> std::io::Result<()> {
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        match fs::hard_link(&tmp, path) {
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            r => r?,
+        }
+        fs::File::open(dir)?.sync_all()
+    })();
+    let _ = fs::remove_file(tmp);
+    published.map_err(|e| e.to_string())?;
+    fs::read(path).map_err(|e| e.to_string())
+}
+
 fn run() -> Result<(), String> {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let [left, right, mode, paths @ ..] = args.as_slice() else {
@@ -193,14 +234,8 @@ fn run() -> Result<(), String> {
         }
         let path = dir.join(FILES[rank - 1]);
         if producing {
-            if rank == 1 {
-                fs::create_dir(dir).map_err(|e| e.to_string())?;
-            }
-            let bytes = diamond.prove(&plan.rows()[rank], rank)?;
-            fs::File::create_new(&path)
-                .and_then(|mut f| f.write_all(&bytes))
-                .map_err(|e| e.to_string())?;
-            Ok(bytes)
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            load_or_publish(&path, || diamond.prove(&plan.rows()[rank], rank))
         } else {
             fs::read(path).map_err(|e| e.to_string())
         }
@@ -255,4 +290,25 @@ fn public_conclusions_match_all_ordered_pairs() {
             }
         }
     }
+}
+
+
+#[test]
+fn runtime_diamond_resumes_completed_ranks_without_clobbering() {
+    let dir = std::env::temp_dir().join(format!("diamond-retry-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let first = dir.join(FILES[0]);
+    let second = dir.join(FILES[1]);
+    load_or_publish(&first, || Ok(vec![1])).unwrap();
+    assert!(load_or_publish(&second, || Err("interrupted".into())).is_err());
+    assert!(!second.exists());
+    let partial = dir.join(".diamond-interrupted.pending");
+    fs::write(&partial, [0]).unwrap();
+    assert_eq!(load_or_publish(&first, || panic!("reproved rank")).unwrap(), vec![1]);
+    assert_eq!(load_or_publish(&second, || Ok(vec![2])).unwrap(), vec![2]);
+    assert_eq!(fs::read(&partial).unwrap(), vec![0]);
+    for path in [first, second, partial] {
+        fs::remove_file(path).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
 }

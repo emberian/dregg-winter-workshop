@@ -1045,6 +1045,30 @@ def mkPoiPubIo (poolScope : List (BitVec 64)) (busSchema : BitVec 64)
     List (BitVec 64) :=
   poolScope ++ [busSchema] ++ poiLinkCommit ++ cleanAssocRoot ++ badGapRoot ++ [modeMask]
 
+/-- Compare both verified PoI statements against the scope and ordered links of a
+verified JoinSplit. Roots and mode come from the verifier's association policy.
+The generic standalone circuit remains schema-parametric. -/
+def checkJoinSplitPoiV1 (scope link0 link1 clean gap : List (BitVec 64))
+    (mode : BitVec 64) (words0 words1 : List (BitVec 64)) : Bool :=
+  decide (
+    (scope.length = 4 ∧ link0.length = 4 ∧ link1.length = 4 ∧ clean.length = 4 ∧ gap.length = 4) ∧
+    mode.toNat ≤ 2 ∧
+    words0 = mkPoiPubIo scope poiBusSchemaV1 link0 clean gap mode ∧
+    words1 = mkPoiPubIo scope poiBusSchemaV1 link1 clean gap mode)
+
+/-- Specialize independently verified association proofs to the ordered v1 inputs. -/
+theorem checkJoinSplitPoiV1_sound {scope link0 link1 clean gap : List (BitVec 64)}
+    {mode : BitVec 64} {words0 words1 : List (BitVec 64)}
+    (Verified0 Verified1 : List (BitVec 64) → Prop)
+    (hv0 : Verified0 words0) (hv1 : Verified1 words1)
+    (h : checkJoinSplitPoiV1 scope link0 link1 clean gap mode words0 words1 = true) :
+    (scope.length = 4 ∧ link0.length = 4 ∧ link1.length = 4 ∧ clean.length = 4 ∧ gap.length = 4) ∧
+    Verified0 (mkPoiPubIo scope poiBusSchemaV1 link0 clean gap mode) ∧
+    Verified1 (mkPoiPubIo scope poiBusSchemaV1 link1 clean gap mode) := by
+  simp only [checkJoinSplitPoiV1, decide_eq_true_eq] at h
+  obtain ⟨lens, _, eq0, eq1⟩ := h
+  exact ⟨lens, eq0 ▸ hv0, eq1 ▸ hv1⟩
+
 def Pool5PoiPubWires.toPubIo (p : Pool5PoiPubWires) (w : Nat → BitVec 64) : List (BitVec 64) :=
   mkPoiPubIo (p.poolScope.vals w) (p.busSchema.val w)
     (p.poiLinkCommit.vals w) (p.cleanAssocRoot.vals w) (p.badGapRoot.vals w) (p.modeMask.val w)
@@ -1364,6 +1388,24 @@ theorem pool5AssociationProofCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 6
   have eMode : modeMask = out.modeMask.val w := (List.cons.inj eModeL).1
   rw [eScope, eSch, ePoi, eClean, eGap, eMode]
   exact hValid
+
+/-- Two satisfying traces checked against the same JoinSplit and policy yield the
+v1 witnesses required by `tooth_poi_cannot_forge_dummy_for_real_input`. -/
+theorem pool5AssociationProofCircuit_joinSplitV1 {d : Nat} (hd : 2 * d < 64)
+    {scope link0 link1 clean gap : List (BitVec 64)}
+    {mode : BitVec 64} {words0 words1 : List (BitVec 64)} {w0 w1 : Nat → BitVec 64}
+    (hs0 : (pool5AssociationProofCircuit d).Sat words0 w0)
+    (hs1 : (pool5AssociationProofCircuit d).Sat words1 w1)
+    (h : checkJoinSplitPoiV1 scope link0 link1 clean gap mode words0 words1 = true) :
+    Nonempty (ValidPool5AssociationProof d scope poiBusSchemaV1 link0 clean gap mode) ∧
+    Nonempty (ValidPool5AssociationProof d scope poiBusSchemaV1 link1 clean gap mode) := by
+  obtain ⟨⟨hs, hl0, hl1, hc, hg⟩, sat0, sat1⟩ := checkJoinSplitPoiV1_sound
+    (fun io => (pool5AssociationProofCircuit d).Sat io w0)
+    (fun io => (pool5AssociationProofCircuit d).Sat io w1) hs0 hs1 h
+  exact ⟨pool5AssociationProofCircuit_sat_implies_valid d hd scope poiBusSchemaV1 link0 clean gap
+      mode hs hl0 hc hg w0 sat0,
+    pool5AssociationProofCircuit_sat_implies_valid d hd scope poiBusSchemaV1 link1 clean gap
+      mode hs hl1 hc hg w1 sat1⟩
 
 /-- **Tree-Level Soundness (`pool5AssociationProofCircuit_sound`):**
 Against any clean association-set tree `cleanLeaves` (`pool5Root d cleanLeaves`) and any sorted-gap
@@ -1697,8 +1739,15 @@ def pool5JoinSplitBankedSlbc (d : Nat) : ByteArray :=
 def pool5AssociationProofSlbc (d : Nat) : ByteArray :=
   encodeSlabCircuitSlbc (pool5AssociationProofCircuit d)
 
+-- The validity and bank-count theorems require this bit budget. Check
+-- before constructing any rows or opening the destination for writing.
+private def requireEmitterDepth (d : Nat) : IO Unit := do
+  unless 2 * d < 64 do
+    throw (IO.userError s!"Pool5 depth {d} exceeds the supported maximum of 31")
+
 /-- Emit `pool5JoinSplitWprg d` to `outPath`. -/
 def emitPool5JoinSplitWprg (d : Nat) (outPath : String) : IO Unit := do
+  requireEmitterDepth d
   let c := pool5JoinSplitCircuit d
   let bytes := pool5JoinSplitWprg d
   IO.FS.writeBinFile outPath bytes
@@ -1706,6 +1755,7 @@ def emitPool5JoinSplitWprg (d : Nat) (outPath : String) : IO Unit := do
 
 /-- Emit `pool5JoinSplitSlbc d` to `outPath`. -/
 def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
+  requireEmitterDepth d
   let c := pool5JoinSplitCircuit d
   let bytes := pool5JoinSplitSlbc d
   IO.FS.writeBinFile outPath bytes
@@ -1713,6 +1763,7 @@ def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
 
 /-- Emit the banked `SLBC` v2 `pool5JoinSplitBankedSlbc d` to `outPath`. -/
 def emitPool5JoinSplitBankedSlbc (d : Nat) (outPath : String) : IO Unit := do
+  requireEmitterDepth d
   let c := pool5JoinSplitBankedStd d
   let bytes := pool5JoinSplitBankedSlbc d
   IO.FS.writeBinFile outPath bytes
@@ -1720,6 +1771,7 @@ def emitPool5JoinSplitBankedSlbc (d : Nat) (outPath : String) : IO Unit := do
 
 /-- Emit compact `SLBC` v2 `pool5AssociationProofSlbc d` to `outPath`. -/
 def emitPool5AssociationProofSlbc (d : Nat) (outPath : String) : IO Unit := do
+  requireEmitterDepth d
   let c := pool5AssociationProofCircuit d
   let bytes := pool5AssociationProofSlbc d
   IO.FS.writeBinFile outPath bytes
@@ -1748,6 +1800,8 @@ end PanZk.Authmesh.Pool5JoinSplitAndPoi
   PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_banked_distinct_nullifiers_unsat
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.checkJoinSplitPoiV1_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_joinSplitV1
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_distinct_nullifiers_unsat
   PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_overflow_unsat

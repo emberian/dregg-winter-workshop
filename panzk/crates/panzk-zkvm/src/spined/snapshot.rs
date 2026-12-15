@@ -30,7 +30,7 @@ fn temporary_path(snapshot: &Path) -> PathBuf {
 pub(super) fn read(
     journal: &Path,
     base: &SpinedHost,
-    journal_heads: &[Digest50],
+    journal_head_at: impl FnOnce(u64) -> Result<Option<Digest50>, SpinedError>,
 ) -> Result<Option<LoadedSnapshot>, SpinedError> {
     let path = path_for(journal);
     let bytes = match std::fs::read(&path) {
@@ -50,9 +50,7 @@ pub(super) fn read(
     let mut d = Dec(&bytes[SNAPSHOT_MAGIC.len()..checksum_at]);
     let frame_idx = d.u64()?;
     let journal_head: Digest50 = d.arr()?;
-    let index =
-        usize::try_from(frame_idx).map_err(|_| SpinedError::Malformed("snapshot frame index"))?;
-    if journal_heads.get(index) != Some(&journal_head) {
+    if journal_head_at(frame_idx)? != Some(journal_head) {
         return Err(SpinedError::Malformed(
             "snapshot frame index or journal chain head",
         ));

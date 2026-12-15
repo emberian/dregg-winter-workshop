@@ -204,6 +204,8 @@ impl StateRegime {
     }
 }
 
+mod sponge_fill;
+
 /// 1-block 64-byte sponge hash primitive used for lazy Merkle DAG operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HashSpongeKind {
@@ -1248,8 +1250,42 @@ impl CondSClkEnvelope {
         Ok(shape)
     }
 
-    /// Verify that a private [`SemExecution`] fits inside this public `CondSClkEnvelope`.
+    /// Check private dimensions and an explicit fuel ceiling, if present.
+    /// Use [`Self::check_execution_fits_for`] to check the program-derived ceiling too.
     pub fn check_execution_fits(&self, exec: &SemExecution) -> Result<(), SemVmError> {
+        self.check_fit(exec, self.fuel_bucket)
+    }
+
+    /// Check the private execution with the same explicit or derived fuel
+    /// ceiling used by the oblivious prover. This does not verify a proof.
+    pub fn check_execution_fits_for(
+        &self,
+        program: &SemVmProgram,
+        exec: &SemExecution,
+    ) -> Result<(), SemVmError> {
+        if self.region_lane_vars.len() != program.regions.len() {
+            return Err(SemVmError::InvalidStatement("CondSClkEnvelope region count mismatch".into()));
+        }
+        self.check_fit(exec, Some(self.resolved_fuel_bucket(program)))
+    }
+
+    fn check_fit(&self, exec: &SemExecution, bucket: Option<EnvelopeBucket>) -> Result<(), SemVmError> {
+        let spent = exec.statement.fuel_limit.checked_sub(exec.statement.fuel_out).ok_or_else(|| {
+            SemVmError::InvalidStatement("execution fuel_out exceeds fuel_limit".into())
+        })?;
+        if bucket.is_some_and(|b| spent > b.fuel_envelope) {
+            return Err(SemVmError::InvalidStatement(
+                "execution fuel spent exceeds EnvelopeBucket fuel_envelope".into(),
+            ));
+        }
+        if self.region_lane_vars.is_empty() || self.region_lane_vars.iter().any(|&lv| lv > 24) {
+            return Err(SemVmError::InvalidStatement("invalid CondSClkEnvelope region lanes".into()));
+        }
+        if self.arena.is_some_and(|a| a.log_k >= usize::BITS as usize)
+            || self.hash_log_instances.is_some_and(|lh| lh >= usize::BITS as usize)
+        {
+            return Err(SemVmError::InvalidStatement("CondSClkEnvelope capacity overflow".into()));
+        }
         if exec.activation_counts.len() != self.region_lane_vars.len() {
             return Err(SemVmError::InvalidStatement("execution region count mismatch for CondSClkEnvelope".into()));
         }
@@ -1976,7 +2012,7 @@ impl SemVmProgram {
         self
     }
 
-    /// Decode a canonical Lean-emitted `SVB3` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
+    /// Decode a canonical Lean-emitted `SVB6` region book (`PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook`),
     /// loading every region's constraint system strictly through [`WordCircuitBundle::from_lean_wprg_bytes`].
     /// A region is its circuit, its record words, its effects and its exec, arena and hash ports;
     /// the witness schedule is staged at the effects, and the `en = 0` padding lane is run once and
@@ -2001,7 +2037,9 @@ impl SemVmProgram {
             _ => return Err(SemVmError::Codec),
         };
         let num_regions = rd.u32()?;
-        let mut regions = Vec::with_capacity(num_regions);
+        // Grow only after decoding each complete record. Both region and
+        // effect counts are supplied by the input, even for truncated books.
+        let mut regions = Vec::new();
 
         let extract_bare_word = |lin: &dsig_slab::word_ops::WordLin| -> Result<usize, SemVmError> {
             if lin.constant == 0 && lin.terms.len() == 1 && lin.terms[0].1 == ShiftOp::Id {
@@ -2045,7 +2083,7 @@ impl SemVmProgram {
                 core::array::from_fn(|i| record[i]);
 
             let n_effects = rd.u32()?;
-            let mut effects = Vec::with_capacity(n_effects);
+            let mut effects = Vec::new();
             for _ in 0..n_effects {
                 let eff = match rd.u8()? {
                     0 => {
@@ -3572,12 +3610,12 @@ impl SemVmProgram {
             else {
                 unreachable!("filtered to aligned hashes")
             };
-            let base = layout.word_range(rseg).start;
             let co = self.companion_co(layout, &c)?;
-            let msgs: Vec<Vec<u8>> = (0..1usize << c.lane_vars)
-                .map(|u| HashSpongeKind::pack_msg_bytes(core::array::from_fn(|i| words[base + u * lane_words + in_words[i]])))
-                .collect();
-            co.fill(layout, &msgs, words);
+            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(co.keccak.seg)])
+                .map_err(|_| SemVmError::Layout("invalid companion or region range".into()))?;
+            sponge_fill::fill(self.hash_kind, co.keccak.instances, dest, |u| {
+                core::array::from_fn(|i| source[u * lane_words + in_words[i]])
+            });
         }
         Ok(())
     }
@@ -4084,10 +4122,9 @@ impl SemVmProgram {
                 return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
             let keccak = self.sponge_co(&layout, lh)?;
-            let msgs: Vec<Vec<u8>> = (0..instances)
-                .map(|i| HashSpongeKind::pack_msg_bytes(exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)))
-                .collect();
-            keccak.fill(&layout, &msgs, &mut words);
+            sponge_fill::fill(self.hash_kind, instances, &mut words[layout.word_range(keccak.keccak.seg)], |i| {
+                exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)
+            });
             if let Some(link) = self.build_link(LinkKind::Hash, &layout, &entry, &shape)? {
                 link.fill_pointers(&layout, &mut words);
             }
@@ -4743,18 +4780,9 @@ impl SemVmProgram {
         mode: ZkPcsMode,
         seed: [u8; 32],
     ) -> Result<SemVmZkProof, SemVmError> {
-        envelope.check_execution_fits(exec)?;
+        envelope.check_execution_fits_for(self, exec)?;
         let shape = envelope.to_trace_shape(self)?;
         let bucket = envelope.resolved_fuel_bucket(self);
-        let actual_spent = exec.statement.fuel_limit.checked_sub(exec.statement.fuel_out).ok_or_else(|| {
-            SemVmError::InvalidStatement("execution fuel_out exceeds fuel_limit".into())
-        })?;
-        if actual_spent > bucket.fuel_envelope {
-            return Err(SemVmError::InvalidStatement(format!(
-                "execution fuel spent ({actual_spent}) exceeds EnvelopeBucket fuel_envelope ({})",
-                bucket.fuel_envelope
-            )));
-        }
         let pub_stmt = envelope.quantize_statement(self, &exec.statement);
         self.prove_zk_with_shape(exec, &pub_stmt, shape, Some(bucket.fuel_envelope), SemZkSchedule::standard(profile, mode, true), seed, None)
     }
@@ -5418,11 +5446,23 @@ impl SemVmProgram {
         target: BinTarget,
         proof: &SemVmBinPcsProof,
     ) -> Result<(SemVmDeferredAdvice, Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
+        self.collect_binpcs_deferred_advice_with_encoding(stmt, target, OpeningEncoding::Merged, proof)
+    }
+
+    /// Collect advice under the same opening encoding as the transparent prover.
+    pub fn collect_binpcs_deferred_advice_with_encoding(
+        &self,
+        stmt: &SemVmStatement,
+        target: BinTarget,
+        encoding: OpeningEncoding,
+        proof: &SemVmBinPcsProof,
+    ) -> Result<(SemVmDeferredAdvice, Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?;
+            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
+            .with_encoding(encoding);
         let entry = load_entry_system(self.root_mode, false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
@@ -5540,11 +5580,27 @@ impl SemVmProgram {
         verify_opening_now: bool,
         acc: &mut dsig_slab::carried_public::CarriedMatrixAccumulator,
     ) -> Result<([u64; 4], Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
+        self.verify_binpcs_deferred_with_encoding(stmt, target, OpeningEncoding::Merged, proof, advice, verify_opening_now, acc)
+    }
+
+    /// Bind the verifier-selected encoding even when the opening is checked by a parent.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_binpcs_deferred_with_encoding(
+        &self,
+        stmt: &SemVmStatement,
+        target: BinTarget,
+        encoding: OpeningEncoding,
+        proof: &SemVmBinPcsProof,
+        advice: &SemVmDeferredAdvice,
+        verify_opening_now: bool,
+        acc: &mut dsig_slab::carried_public::CarriedMatrixAccumulator,
+    ) -> Result<([u64; 4], Vec<Box<dyn dsig_slab::carried_public::PublicMatrixOracle + '_>>), SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, false)?;
         let layout = self.build_plain_layout(shape)?;
         let pcs_params = BinPcsParams::for_target(layout.committed_vars(), target)
-            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?;
+            .map_err(|e| SemVmError::Opening(format!("params: {e:?}")))?
+            .with_encoding(encoding);
         let entry = load_entry_system(self.root_mode, false);
         let entry_co = WordAndCo::bound(&layout, "entry", &entry.sys)
             .map_err(|e| SemVmError::Layout(format!("entry: {e:?}")))?;
@@ -6540,7 +6596,15 @@ pub struct SemVmZkProof {
 }
 
 impl SemVmZkProof {
+    /// Exact canonical wire length, including shape, counts, flags and alignment.
+    /// This serializes the proof. When transmitting, use the encoded buffer's
+    /// length directly so the PCS opening is only encoded once.
     pub fn byte_len(&self) -> usize {
+        self.to_bytes().len()
+    }
+
+    /// Sum of component payloads for profiling. Excludes outer framing.
+    pub fn payload_len(&self) -> usize {
         self.opening.byte_len() + self.body_payload_len()
     }
 
@@ -6896,6 +6960,44 @@ mod virtual_calls;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deferred_opening_encoding_matches_eager_and_discharges_claims() {
+        use dsig_slab::carried_public::CarriedMatrixAccumulator;
+
+        let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
+        let exec = program.execute(0, 101, 6, 50, [1, 2, 3, 4], vec![]).unwrap();
+        let stmt = &exec.statement;
+        let target = BinTarget::Classical128;
+        assert_eq!(stmt.outcome, SemOutcome::Ok);
+        for encoding in [OpeningEncoding::Merged, OpeningEncoding::CanopyPaths] {
+            let proof = program.prove_binpcs_with_encoding(&exec, target, encoding, [29; 32]).unwrap();
+            program.verify_binpcs_with_encoding(stmt, target, encoding, &proof).unwrap();
+            let (params, claims, state) = program.binpcs_opening_input_with_encoding(stmt, target, encoding, &proof).unwrap();
+            let expected = binpcs_opening_stmt_digest(&params, &state, &proof.opening.commitment.root, &claims);
+            let (advice, _) = program.collect_binpcs_deferred_advice_with_encoding(stmt, target, encoding, &proof).unwrap();
+            if encoding == OpeningEncoding::Merged {
+                assert_eq!(program.collect_binpcs_deferred_advice(stmt, target, &proof).unwrap().0, advice);
+            } else {
+                assert!(program.collect_binpcs_deferred_advice(stmt, target, &proof).is_err());
+            }
+            for opening_now in [false, true] {
+                let mut acc = CarriedMatrixAccumulator::new();
+                let (digest, oracles) = program.verify_binpcs_deferred_with_encoding(
+                    stmt, target, encoding, &proof, &advice, opening_now, &mut acc,
+                ).unwrap();
+                assert_eq!(digest, expected);
+                assert!(!acc.is_empty());
+                let mut pending = acc.into_grouped_by_matrix();
+                for oracle in oracles {
+                    if !pending.claims_for(&oracle.matrix_id()).is_empty() {
+                        pending.decide(&*oracle).unwrap();
+                    }
+                }
+                assert!(pending.is_empty());
+            }
+        }
+    }
 
     /// The call effects of a region, in program order.
     fn subcalls(r: &SemRegion) -> Vec<SubcallPort> {
@@ -8091,6 +8193,61 @@ mod tests {
         let err = prove_verify(&prog, &lie, "").unwrap_err();
         assert!(err.contains("adjacent_link") && err.contains("ShiftFinal"), "{err}");
         prove_verify(&prog, &lie, "adjacent").expect("without the shift check the forgery verifies");
+    }
+
+    #[test]
+    fn runtime_envelope_fuel_and_capacity_preflight() {
+        let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
+        let mut exec = program.execute(0, 101, 6, 50, [1, 2, 3, 4], vec![]).unwrap();
+        let spent = exec.statement.fuel_limit - exec.statement.fuel_out;
+        assert!(spent > 0);
+        let env = CondSClkEnvelope::new(vec![0, 0, 0, 3], None, None);
+        let exact = env.clone().with_fuel_envelope(spent);
+        exact.check_execution_fits(&exec).unwrap();
+        exact.check_execution_fits_for(&program, &exec).unwrap();
+        let short = env.clone().with_fuel_envelope(spent - 1);
+        assert!(matches!(short.check_execution_fits(&exec), Err(SemVmError::InvalidStatement(_))));
+        assert!(short.check_execution_fits_for(&program, &exec).is_err());
+        let mut invalid = env.clone();
+        invalid.region_lane_vars[0] = usize::MAX;
+        assert!(invalid.check_execution_fits(&exec).is_err());
+        invalid = env.clone();
+        invalid.hash_log_instances = Some(usize::MAX);
+        assert!(invalid.check_execution_fits(&exec).is_err());
+        invalid = env.clone();
+        invalid.arena = Some(ArenaShape { log_k: usize::MAX });
+        assert!(invalid.check_execution_fits(&exec).is_err());
+
+        exec.statement.fuel_limit = env.resolved_fuel_bucket(&program).fuel_envelope;
+        exec.statement.fuel_out = 0;
+        env.check_execution_fits_for(&program, &exec).unwrap();
+        exec.statement.fuel_limit += 1;
+        assert!(env.check_execution_fits_for(&program, &exec).is_err());
+        exec.statement.fuel_out = exec.statement.fuel_limit + 1;
+        assert!(env.check_execution_fits(&exec).is_err());
+    }
+
+    #[test]
+    fn runtime_book_truncated_count_headers_return_codec() {
+        let mut rd = ByteReader { b: GUARDED_TRAP_SEMBOOK, pos: 0 };
+        rd.take(8).unwrap(); // SVB6 magic and version
+        rd.bytes().unwrap(); // name
+        rd.take(2).unwrap(); // sponge and root mode
+        let regions_at = rd.pos;
+        assert!(rd.u32().unwrap() > 0);
+        rd.u64().unwrap();
+        rd.bytes().unwrap();
+        rd.u64().unwrap();
+        rd.bytes().unwrap(); // WPRG
+        let words = rd.u32().unwrap();
+        rd.take(words * 4).unwrap();
+        let effects_at = rd.pos;
+        for offset in [regions_at, effects_at] {
+            let mut truncated = GUARDED_TRAP_SEMBOOK[..offset].to_vec();
+            truncated.extend_from_slice(&u32::MAX.to_le_bytes());
+            assert!(matches!(SemVmProgram::from_lean_book_bytes(&truncated), Err(SemVmError::Codec)));
+        }
+        SemVmProgram::from_lean_book_bytes(GUARDED_TRAP_SEMBOOK).unwrap();
     }
 
     #[test]

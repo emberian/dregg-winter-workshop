@@ -386,6 +386,8 @@ pub struct AnchorPortalHost {
     escrowed_powercall_assets: BTreeMap<u64, u128>,
     /// Certified ports keyed by `keccak/ts256(class_or_book_id || public_ctx_hash)`.
     certified_ports: BTreeMap<[u8; 32], CertifiedPowercallPort>,
+    // Synchronous keys can be offered again indefinitely, unlike monotone SoonIds.
+    consumed_port_keys: BTreeSet<[u8; 32]>,
     next_soon_id: SoonId,
     async_powercalls: BTreeMap<SoonId, AsyncPowercallRecord>,
     powercall_wheel: HierarchicalClockWheel<PowercallTimeoutEntry>,
@@ -473,6 +475,7 @@ impl AnchorPortalHost {
             caller_balances: BTreeMap::new(),
             escrowed_powercall_assets: BTreeMap::new(),
             certified_ports: BTreeMap::new(),
+            consumed_port_keys: BTreeSet::new(),
             next_soon_id: 1,
             async_powercalls: BTreeMap::new(),
             powercall_wheel: HierarchicalClockWheel::new(start_era),
@@ -546,6 +549,22 @@ impl AnchorPortalHost {
         self.async_powercalls.get(&soon_id)
     }
 
+    /// Archive a terminal receipt once the expiry wheel has passed it.
+    /// Call only after all consumers (including paid recovery) have retained
+    /// their required evidence. After removal lookup returns None and fulfill
+    /// returns UnknownSoonId. IDs never wrap or get allocated a second time.
+    pub fn take_expired_receipt(&mut self, handle: &AsyncPowercallHandle) -> Option<AsyncPowercallRecord> {
+        let record = self.async_powercalls.get(&handle.soon_id)?;
+        if record.status == PowercallStatus::Pending
+            || record.request.expiry_era > self.current_era()
+            || record.request.expiry_era != handle.expiry_era
+            || record.request_port_commit48 != handle.request_port_commit48
+        {
+            return None;
+        }
+        self.async_powercalls.remove(&handle.soon_id)
+    }
+
     pub fn has_ptlc_signal(&self, digest: &[u8; 32]) -> bool {
         self.emitted_ptlc_signals.contains(digest)
     }
@@ -596,6 +615,9 @@ impl AnchorPortalHost {
             Some(wit)
         };
         let mut mortal_wits = BTreeMap::new();
+        if mortal_grouped.is_empty() {
+            return Ok((eternal_wit, mortal_wits));
+        }
         let mut staged_val = self.nullifier_validator.clone();
         for (exp, mut nfs) in mortal_grouped {
             nfs.sort_by(cmp_digest50);
@@ -687,7 +709,7 @@ impl AnchorPortalHost {
             }
         }
 
-        let mut staged_val = self.nullifier_validator.clone();
+        let mut staged_val = std::borrow::Cow::Borrowed(&self.nullifier_validator);
         let mut staged_mirror = None;
         if eternal_nfs.is_empty() {
             if eternal_wit.is_some() {
@@ -705,7 +727,7 @@ impl AnchorPortalHost {
                     "eternal witness nullifiers mismatch frame".into(),
                 ));
             }
-            staged_val.apply_eternal_batch(wit).map_err(|e| match e {
+            staged_val.to_mut().apply_eternal_batch(wit).map_err(|e| match e {
                 crate::stateless_gap::StatelessGapError::GapNft(GapNftError::AlreadySpent) => {
                     AnchorPowercallError::NullifierAlreadySpent
                 }
@@ -758,7 +780,7 @@ impl AnchorPortalHost {
                 wit,
             )
             .map_err(|e| AnchorPowercallError::NullifierWitnessError(format!("{e:?}")))?;
-            let local_wit = staged_val
+            let local_wit = staged_val.to_mut()
                 .insert_mortal(exp, &nfs)
                 .map_err(|e| AnchorPowercallError::NullifierWitnessError(format!("{e:?}")))?;
             if local_wit.post_root != wit.post_root || local_wit.post_next_free_idx != wit.post_next_free_idx {
@@ -774,18 +796,14 @@ impl AnchorPortalHost {
             if is_zero_32(&flash.lock_key) || flash.borrowed_amount == 0 || flash.min_repay_amount == 0 {
                 return Err(AnchorPowercallError::FlashSandwichViolation("zero flash parameter"));
             }
-            let mut repaid_sum: u128 = 0;
-            for td in &frame.host_io.token_deltas {
-                if td.asset_id == flash.min_repay_asset && td.signed_delta > 0 {
-                    repaid_sum = repaid_sum
-                        .checked_add(td.signed_delta as u128)
-                        .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-                }
-            }
-            if repaid_sum < flash.min_repay_amount {
-                return Err(AnchorPowercallError::FlashSandwichViolation(
-                    "flash sandwich repayment below minimum floor",
-                ));
+            // The kernel binds the lock key in the signed statement. Require
+            // the named principal to leave this reserve during the frame.
+            let borrowed = frame.host_io.token_deltas.iter()
+                .filter(|d| d.asset_id == flash.borrowed_asset && d.signed_delta < 0)
+                .try_fold(0u128, |sum, d| sum.checked_add(d.signed_delta.unsigned_abs()))
+                .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
+            if borrowed != flash.borrowed_amount {
+                return Err(AnchorPowercallError::FlashSandwichViolation("flash principal mismatch"));
             }
         }
         for td in &frame.host_io.token_deltas {
@@ -808,6 +826,24 @@ impl AnchorPortalHost {
             }
         }
 
+        if let Some(flash) = frame.host_io.flash_sandwich {
+            let before = self.vault_reserve(flash.min_repay_asset);
+            let after = staged_reserves.get(&flash.min_repay_asset).copied().unwrap_or(0);
+            // Same-asset repayments may replace the principal. For distinct
+            // assets only a net increase of the repayment reserve counts.
+            let base = if flash.borrowed_asset == flash.min_repay_asset {
+                before.checked_sub(flash.borrowed_amount)
+                    .ok_or(AnchorPowercallError::FlashSandwichViolation("loan exceeds initial reserve"))?
+            } else {
+                before
+            };
+            if after.saturating_sub(base) < flash.min_repay_amount {
+                return Err(AnchorPowercallError::FlashSandwichViolation(
+                    "flash sandwich repayment below minimum floor",
+                ));
+            }
+        }
+
         // Verb 3 (`EMIT_COMMITS`): stage MMR append!
         let mut staged_tct = self.tct.clone();
         let post_state_root = staged_tct.append_batch(&frame.emit_commits.commitments);
@@ -827,8 +863,14 @@ impl AnchorPortalHost {
             commits_emitted,
         };
         let signal = frame.host_io.public_ptlc_signal_digest;
+        let staged_val = match staged_val {
+            std::borrow::Cow::Owned(next) => Some(next),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
         Ok((receipt, move || {
-            self.nullifier_validator = staged_val;
+            if let Some(next) = staged_val {
+                self.nullifier_validator = next;
+            }
             if let Some(m) = staged_mirror {
                 self.prover_eternal_mirror = Some(m);
             }
@@ -868,7 +910,7 @@ impl AnchorPortalHost {
             return Err(AnchorPowercallError::ZeroSentinel("certified port field"));
         }
         let key = Self::port_lookup_key(&class_or_book_id, &public_ctx_hash);
-        if self.certified_ports.contains_key(&key) {
+        if self.certified_ports.contains_key(&key) || self.consumed_port_keys.contains(&key) {
             return Err(AnchorPowercallError::PortAlreadyConsumed);
         }
         self.certified_ports.insert(
@@ -897,20 +939,19 @@ impl AnchorPortalHost {
             return Err(AnchorPowercallError::ZeroSentinel("powercall_consume_port"));
         }
         let key = Self::port_lookup_key(&class_or_book_id, &expected_public_ctx_hash);
-        let entry = self
-            .certified_ports
-            .get_mut(&key)
-            .ok_or(AnchorPowercallError::PortNotFound)?;
-        if entry.consumed {
+        if self.consumed_port_keys.contains(&key) {
             return Err(AnchorPowercallError::PortAlreadyConsumed);
         }
+        let entry = self.certified_ports.get(&key).ok_or(AnchorPowercallError::PortNotFound)?;
         if entry.class_or_book_id != class_or_book_id
             || entry.public_ctx_hash != expected_public_ctx_hash
         {
             return Err(AnchorPowercallError::PortContextMismatch);
         }
-        entry.consumed = true;
-        Ok(entry.port_digest48)
+        let digest = entry.port_digest48;
+        self.certified_ports.remove(&key);
+        self.consumed_port_keys.insert(key);
+        Ok(digest)
     }
 
     // ---------------------------------------------------------------------------------------------
@@ -1176,6 +1217,20 @@ mod tests {
         ));
         assert_eq!(portal.vault_reserve(1), 10_000);
 
+        // An offsetting withdrawal reduces the net repayment. These cases
+        // exercise reserve accounting without a nullifier witness.
+        let mut net = frame.clone();
+        net.burn_nullifiers.clear();
+        net.host_io.token_deltas.push(AnchorcallTokenDelta { asset_id: 2, signed_delta: -51 });
+        assert!(matches!(portal.execute_anchorcall(&net, None, &BTreeMap::new(), |_, _| true),
+            Err(AnchorPowercallError::FlashSandwichViolation(_))));
+        net.host_io.token_deltas.pop();
+        net.host_io.flash_sandwich.as_mut().unwrap().borrowed_amount = 499;
+        assert!(matches!(portal.execute_anchorcall(&net, None, &BTreeMap::new(), |_, _| true),
+            Err(AnchorPowercallError::FlashSandwichViolation(_))));
+        assert_eq!(portal.current_state_root(), root_before);
+        assert_eq!(portal.vault_reserve(1), 10_000);
+
         // 3. Valid 4-verb downcall commits atomically!
         let receipt = portal
             .execute_anchorcall(&frame, et_wit.as_ref(), &m_wits, |vk, _| *vk == vk_kernel)
@@ -1281,6 +1336,10 @@ mod tests {
         );
         // Honest consume returns exact 48 B Digest48!
         assert_eq!(portal.powercall_consume_port(class_id, ctx_hash).unwrap(), port48);
+        assert!(portal.certified_ports.is_empty());
+        assert_eq!(portal.consumed_port_keys.len(), 1);
+        assert_eq!(portal.register_certified_port(PowercallPortKind::Zolean, class_id, ctx_hash, port48),
+            Err(AnchorPowercallError::PortAlreadyConsumed));
         // Second consume unconditionally rejected!
         assert_eq!(
             portal.powercall_consume_port(class_id, ctx_hash),
@@ -1366,6 +1425,16 @@ mod tests {
         assert!(portal.advance_era(25).unwrap().is_empty());
         assert_eq!(portal.caller_balance(&caller, 1), 600);
         assert_eq!(portal.powercall_wheel_live_bytes(), 0);
+        let mut wrong = h1;
+        wrong.request_port_commit48[0] ^= 1;
+        assert!(portal.take_expired_receipt(&wrong).is_none());
+        for handle in [h1, h2] {
+            assert!(portal.take_expired_receipt(&handle).is_some());
+            assert!(portal.take_expired_receipt(&handle).is_none());
+            assert_eq!(portal.fulfill_powercall(handle.soon_id, 950, resp_dig, |_, _, _, _| true),
+                Err(AnchorPowercallError::UnknownSoonId(handle.soon_id)));
+        }
+        assert!(portal.async_powercalls.is_empty());
     }
 }
 

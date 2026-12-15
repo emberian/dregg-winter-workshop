@@ -738,6 +738,28 @@ impl StatelessSpineNullifierValidator {
         expiry_era: u64,
         sorted_nfs: &[Digest50],
     ) -> Result<BatchInsertWitness, SpineError> {
+        self.insert_mortal_checked(expiry_era, sorted_nfs, None)
+    }
+
+    fn insert_mortal_checked(
+        &mut self,
+        expiry_era: u64,
+        sorted_nfs: &[Digest50],
+        mirror: Option<&SortedGapTree>,
+    ) -> Result<BatchInsertWitness, SpineError> {
+        // A ring miss proves absence only when every insertion is retained.
+        // This also covers a restored accumulator whose ring starts empty.
+        if !sorted_nfs.is_empty() && self.eternal_gap.recent_delta_ring().oldest_seq() != 0 {
+            let tree = mirror.filter(|t| {
+                t.root() == self.eternal_gap.committed_merkle_root()
+                    && t.next_free_idx() == self.eternal_gap.next_free_idx()
+            }).ok_or_else(|| SpineError::MortalBucketRejected(
+                "mortal insertion requires complete eternal history or a matching mirror".into(),
+            ))?;
+            if sorted_nfs.iter().any(|nf| tree.contains_nullifier(nf)) {
+                return Err(SpineError::NftError(GapNftError::AlreadySpent));
+            }
+        }
         let cur = self.current_era();
         if !mortal_window_ok(cur, self.max_window, self.bucket_stride, Some(expiry_era)) {
             return Err(SpineError::MortalWindowViolation {
@@ -2658,6 +2680,8 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
     /// Construct a constant-RAM **stateless** [`LayerlessSpineHost`] holding ONLY
     /// [`StatelessSpineNullifierValidator`] (`StatelessGapAccumulator` + `MortalClockWheel`) and
     /// **zero** eternal `SortedGapTree` leaves in RAM forever.
+    /// Mortal insertions require full eternal history. After the delta ring
+    /// wraps, use a mirror-backed validator for blocks with mortal spends.
     #[allow(clippy::too_many_arguments)]
     pub fn new_stateless(
         chain_id: Digest32,
@@ -3038,7 +3062,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             NftBatchProof::MerkleWitness(wit)
         };
         let mut mortal_proofs = Vec::with_capacity(cut.mortal_nfs.len());
-        let mut preview_validator = self.nullifier_validator.clone();
+        let mut preview_validator = std::borrow::Cow::Borrowed(&self.nullifier_validator);
         for (exp, mut nfs) in cut.mortal_nfs {
             if nfs.is_empty() {
                 continue;
@@ -3049,7 +3073,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     return Err(SpineError::NftError(GapNftError::AlreadySpent));
                 }
             }
-            let wit = preview_validator.insert_mortal(exp, &nfs)?;
+            let wit = preview_validator.to_mut().insert_mortal_checked(exp, &nfs, self.prover_nft_mirror.as_ref())?;
             mortal_proofs.push(MortalBucketBatchProof {
                 expiry_era: exp,
                 nft_proof: NftBatchProof::MerkleWitness(wit),
@@ -3706,7 +3730,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             .checked_add(block_nfs.len() as u64)
             .ok_or_else(|| SpineError::NftBatchRejected("nft_next_free overflow".into()))?;
 
-        let mut staged_validator = self.nullifier_validator.clone();
+        let mut staged_validator = std::borrow::Cow::Borrowed(&self.nullifier_validator);
         let mut staged_prover_mirror: Option<SortedGapTree> = None;
         let post_nft_root = if block_nfs.is_empty() {
             match &block.nft_proof {
@@ -3744,7 +3768,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                             "eternal batch witness nullifiers mismatch block turns".into(),
                         ));
                     }
-                    staged_validator
+                    staged_validator.to_mut()
                         .apply_eternal_batch(wit)
                         .map_err(|e| match e {
                             StatelessGapError::GapNft(ge) => SpineError::NftError(ge),
@@ -3767,7 +3791,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         return Err(SpineError::InvalidParams("comparison-only PCS parameters cannot be settled"));
                     }
                     verify_batch_nullifier_insert(&stmt, proof, *target)?;
-                    staged_validator
+                    staged_validator.to_mut()
                         .apply_eternal_slab_root(*post_nft_root, post_nft_next_free, &sorted_nfs)
                         .map_err(|e| match e {
                             StatelessGapError::GapNft(ge) => SpineError::NftError(ge),
@@ -3892,7 +3916,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     *post_nft_root
                 }
             };
-            let local_wit = staged_validator.insert_mortal(exp, &nfs)?;
+            let local_wit = staged_validator.to_mut().insert_mortal_checked(exp, &nfs, eternal_mirror_ref)?;
             if local_wit.post_root != verified_post_root
                 || local_wit.post_next_free_idx != expected_post_next
             {
@@ -3923,7 +3947,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         //    in `O(1)` via `MortalClockWheel`, and build post NecessityState.
         let post_era_ring = next_era_ring(&self.params, &self.state, post_tct_root, post_fee_excess);
         let evicted_mortal_buckets = if post_era_ring.era > current_era {
-            staged_validator.advance_era(post_era_ring.era)?
+            staged_validator.to_mut().advance_era(post_era_ring.era)?
         } else {
             0
         };
@@ -3985,7 +4009,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         });
         self.dpwt_chain.apply_dpwt_checkpoint(&verified_dpwt);
         self.tct = staged_tct;
-        self.nullifier_validator = staged_validator;
+        if let std::borrow::Cow::Owned(validator) = staged_validator {
+            self.nullifier_validator = validator;
+        }
         if let Some(mirror) = staged_prover_mirror {
             self.prover_nft_mirror = Some(mirror);
         }
@@ -6785,6 +6811,45 @@ mod tests {
         assert_eq!(try_align_mortal_expiry(u64::MAX, 16), None);
         assert_eq!(try_align_mortal_expiry(17, 16), Some(32));
         assert_eq!(try_align_mortal_expiry(16, 16), Some(16));
+    }
+
+    #[test]
+    fn runtime_mortal_ring_wrap_is_not_a_nonmembership_proof() {
+        let mut validator = StatelessSpineNullifierValidator::new(0, 64, 1, 16).unwrap();
+        let mut batch: Vec<Digest50> = (1u64..=4097).map(|n| {
+            let mut nf = [0; 50];
+            nf[..8].copy_from_slice(&n.to_le_bytes());
+            nf
+        }).collect();
+        batch.sort_by(cmp_digest50);
+        // Exercise the post-verification transition without running a prover.
+        let next = validator.eternal_gap().next_free_idx() + batch.len() as u64;
+        validator.apply_eternal_slab_root([7; 50], next, &batch).unwrap();
+        assert!(!validator.eternal_gap().contains_in_recent_delta_ring(&batch[0]));
+        let before = validator.mortal_ring_commit();
+        assert!(validator.insert_mortal(1, &batch[..1]).is_err());
+        assert!(validator.insert_mortal(1, &batch[4096..]).is_err());
+        assert_eq!(validator.mortal_ring_commit(), before);
+    }
+
+    #[test]
+    fn runtime_mortal_restored_history_requires_an_exact_mirror() {
+        let mut tree = SortedGapTree::new(16).unwrap();
+        let spent = fresh_nf(21);
+        tree.apply_batch(&[spent]).unwrap();
+        let mut validator = StatelessSpineNullifierValidator::from_verified_snapshot(
+            0, 64, 1, 16, tree.root(), tree.next_free_idx(), BTreeMap::new(),
+        ).unwrap();
+        let before = validator.mortal_ring_commit();
+        let fresh = fresh_nf(22);
+        assert!(validator.insert_mortal(1, &[spent]).is_err());
+        assert!(validator.insert_mortal(1, &[fresh]).is_err());
+        let stale = SortedGapTree::new(16).unwrap();
+        assert!(validator.insert_mortal_checked(1, &[fresh], Some(&stale)).is_err());
+        assert!(validator.insert_mortal_checked(1, &[spent], Some(&tree)).is_err());
+        assert_eq!(validator.mortal_ring_commit(), before);
+        validator.insert_mortal_checked(1, &[fresh], Some(&tree)).unwrap();
+        assert!(validator.insert_mortal_checked(2, &[fresh], Some(&tree)).is_err());
     }
 
     #[test]

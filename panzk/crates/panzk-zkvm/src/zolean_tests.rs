@@ -133,25 +133,26 @@ fn n1_bvar_and_fvar_index_wraparound_traps_in_r6() {
         .execute(&env)
         .map(|_| ())
     };
-    let trapped = Err(ZoleanError::ExecutionTrapped(SemOutcome::Trap));
-
     // The largest indices with a valid summary are accepted, so the bounds are tight.
     assert_eq!(run(&[ZoleanExprKind::Bvar(65534)], Vec::new()), Ok(()));
     assert_eq!(run(&[ZoleanExprKind::Fvar(0xFFFF_FFFE)], Vec::new()), Ok(()));
 
-    // The ghost closed `bvar`: the row claims range `(2^64 - 1) + 1 = 0`.
-    assert_eq!(
-        run(&[ZoleanExprKind::Bvar(u64::MAX)], Vec::new()),
-        trapped,
-        "R_6 must refuse bvar(2^64 - 1)"
-    );
-    // Every index whose range does not fit the 16-bit field is refused, not only the wrapping one.
-    for i in [65535u64, 65536, 1 << 32, u64::MAX - 1] {
-        assert_eq!(run(&[ZoleanExprKind::Bvar(i)], Vec::new()), trapped, "R_6 must refuse bvar({i})");
+    let rejected = |kind: ZoleanExprKind| {
+        assert!(matches!(run(&[kind], Vec::new()), Err(ZoleanError::InvalidWitness(_))), "{kind:?}");
+
+        // Bypass producer preflight to keep testing R_6 itself. A variable leaf has
+        // no universe, environment or child references, so the bundle is unused.
+        let row = encode_expr_node(kind, |_| unreachable!(), |_| unreachable!()).unwrap();
+        let mut arena = ArenaBuilder::new();
+        let item = arena.alloc_even_words(&[0, row.mword, row.d1, row.aux, 0, 0, 0, 0]);
+        let exec = zklean_semvm_program().execute(6, item, 0, 1 << 20, [0; 4], arena.finish()).unwrap();
+        assert_eq!(exec.statement.outcome, SemOutcome::Trap, "R_6 must refuse {kind:?}");
+    };
+    for i in [65535u64, 65536, 1 << 32, u64::MAX - 1, u64::MAX] {
+        rejected(ZoleanExprKind::Bvar(i));
     }
-    // `N-2`, the same wrap on `fvar`.
     for x in [0xFFFF_FFFFu64, 1 << 32, u64::MAX] {
-        assert_eq!(run(&[ZoleanExprKind::Fvar(x)], Vec::new()), trapped, "R_6 must refuse fvar({x})");
+        rejected(ZoleanExprKind::Fvar(x));
     }
 
     // The second forgery step: `liftLoose 0 1 (bvar (2^64 - 1)) = bvar 0` by `R_10 sub = 8`.
@@ -180,11 +181,10 @@ fn n1_bvar_and_fvar_index_wraparound_traps_in_r6() {
             l2: None,
         },
     };
-    assert_eq!(
+    assert!(matches!(
         run(&[ZoleanExprKind::Bvar(u64::MAX), ZoleanExprKind::Bvar(0)], vec![lift_ghost.clone()]),
-        trapped,
-        "the liftLoose step of the forgery must trap"
-    );
+        Err(ZoleanError::InvalidWitness(_))
+    ));
     // The same rule on an honest index still runs: `liftLoose 0 1 (bvar 4) = bvar 5`.
     assert_eq!(
         run(&[ZoleanExprKind::Bvar(4), ZoleanExprKind::Bvar(5)], vec![lift_ghost]),
