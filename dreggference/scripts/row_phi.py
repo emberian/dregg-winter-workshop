@@ -9,6 +9,7 @@ import subprocess
 
 import row_program as ir
 from row_layers import init
+from row_layer_check import dependency_dir
 from row_accumulate import encode, inverse
 from row_word import mul
 from phi_reduce import collect
@@ -19,7 +20,7 @@ HERE = Path(__file__).resolve().parent
 
 def compile_prover(root, lib):
     exe=root/'phi'
-    subprocess.run(['rustc','--edition=2024','-O','-C','codegen-units=1','-L',f'dependency={lib.parent}',
+    subprocess.run(['rustc','--edition=2024','-O','-C','codegen-units=1','-L',f'dependency={dependency_dir(lib)}',
         '--extern',f'dsig_binfield={lib}',HERE/'phi_host.rs','-o',exe],check=True)
     return exe
 

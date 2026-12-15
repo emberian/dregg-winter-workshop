@@ -52,6 +52,12 @@ def trace(model, root):
 
 def export_shape(root, *, direct_words=False, profile=NORMAL):
     """Split the verified opening into raw unframed LE inputs for the EVM tests."""
+    # p3_words.rs writes the verified scalar separately from opening.json.
+    if direct_words:
+        if (root / "tensor.bin").exists():
+            raise ValueError("mixed bit and word exports")
+        if (root / "value.bin").stat().st_size != 24:
+            raise ValueError("expected the direct-word kernel's 24-byte scalar")
     decoded = json.loads((root / "opening.json").read_text())
     proof = decoded if direct_words else decoded["opening"]
     cap = (root / "root.bin").read_bytes()

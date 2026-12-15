@@ -3,6 +3,8 @@ from collections import Counter
 from hashlib import sha256, shake_256
 from pathlib import Path
 import argparse
+import os
+import tempfile
 import struct
 import sys
 from statistics import median
@@ -201,6 +203,20 @@ def replay(subject, wire, rows):
     assert (pos,code,cursor) == (len(subject),len(wire),len(rows))
 
 
+def publish(destination, files):
+    # Build on the destination filesystem. Each writer only publishes a
+    # complete nonempty directory. A second invocation never replaces it.
+    if os.path.lexists(destination):
+        raise FileExistsError(f"export destination already exists: {destination}")
+    with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".provenance-") as staging:
+        ready = Path(staging) / "export"
+        ready.mkdir()
+        for name, data in files:
+            with (ready / name).open("xb") as stream:
+                stream.write(data)
+        ready.rename(destination)
+
+
 def main(folder,export):
     receipt = (folder / "pair.fp").read_bytes()
     packet = bytearray(b"PANHOL01"+bytes.fromhex(RECEIPT)+bytes.fromhex(BOOK)+receipt[:288])
@@ -298,13 +314,12 @@ def main(folder,export):
     print("Python median serialized wire replay (ms)",round(median(elapsed)*1000,3))
     print("totals",dict(costs))
     print("XORs greedy", greedy_xors, "selected", costs["references"]-2*costs["best"]-11)
-    for name,data in (("rows.bin",products_out),("packet.bin",subject),("map.bin",wire)):
-        print(name,len(data),sha256(data).hexdigest())
-        if export:
-            export.mkdir(exist_ok=True)
-            with (export/name).open('xb') as stream:
-                stream.write(data)
-    print("reference packet and rows matched, source and product controls passed")
+    files = (("rows.bin", products_out), ("packet.bin", subject), ("map.bin", wire))
+    if export:
+        publish(export, files)
+    for name, data in files:
+        print(name, len(data), sha256(data).hexdigest())
+
 
 
 if __name__ == '__main__':
@@ -312,6 +327,6 @@ if __name__ == '__main__':
     parser.add_argument('folder',type=Path)
     if not __debug__:
         parser.error("enable assertions")
-    parser.add_argument('--out',type=Path)
+    parser.add_argument('--out', type=Path, help='new directory under an existing parent')
     args = parser.parse_args()
     main(args.folder,args.out)

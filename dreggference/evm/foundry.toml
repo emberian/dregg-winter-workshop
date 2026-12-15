@@ -14,3 +14,9 @@ gas_reports = ["*"]
 # One post-quantum slab verification of a depth-12 JoinSplit is above 1e9 gas (the default test
 # limit, 2^30): far above any L1 transaction, so the benches run with 2^33 to measure it at all.
 gas_limit = 8589934592
+
+# Opt-in screen for small tests: FOUNDRY_PROFILE=landing forge test --match-contract SolanaFillTest
+# This caps the entire test invocation, including harness overhead. Use individual
+# transaction receipts for deployment measurements on a specific fork.
+[profile.landing]
+gas_limit = 16777216

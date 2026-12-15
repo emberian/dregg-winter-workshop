@@ -112,14 +112,18 @@ def emit(path, regs, pages):
 
 
 def compile_pages(root, regs, pages,bits=128):
-    path, micro = root/'pages', root/'micro'
-    emit(path, regs, pages)
-    emit(micro, 3, [[(1,0,1,2)]])
-    subprocess.run(['lake','env','lean','-j2','-s65536','--run',
-                    'Dreggference/Evm/RowBinary.lean', *{128:[],192:['--wide'],256:['--256']}[bits], str(micro), str(path)],
-                   cwd=HERE.parent/'lean', check=True,
-                   env=dict(os.environ, DSIG_THREADS='2', LEAN_NUM_THREADS='2'))
-    return Path(f'{micro}.0').read_bytes(), [Path(f'{path}.{i}').read_bytes() for i in range(len(pages))]
+    # Each tape is published by one directory rename. Isolate repeated
+    # compilations under the same caller-owned root.
+    with TemporaryDirectory(dir=root) as tmp:
+        path, micro = Path(tmp)/'pages', Path(tmp)/'micro'
+        emit(path, regs, pages)
+        emit(micro, 3, [[(1,0,1,2)]])
+        subprocess.run(['lake','env','lean','-j2','-s65536','--run',
+                        'Dreggference/Evm/RowBinary.lean', *{128:[],192:['--wide'],256:['--256']}[bits], str(micro), str(path)],
+                       cwd=HERE.parent/'lean', check=True,
+                       env=dict(os.environ, DSIG_THREADS='2', LEAN_NUM_THREADS='2'))
+        return (Path(tmp)/'micro.pages'/'0').read_bytes(), [
+            (Path(tmp)/'pages.pages'/str(i)).read_bytes() for i in range(len(pages))]
 
 
 def oracle(model, values, multiply=times):

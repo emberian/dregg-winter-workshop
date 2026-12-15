@@ -78,7 +78,8 @@ def main : IO Unit := do
     for (x,y,z) in [(0,0,0),(1,2,3),(5000,105000,3071080),(0,0,m),(m,0,0),(0,m,0),
         (0,0,1),(0,0,2),(0,0,3),(0,0,10000),(m/3,m/3,m/3)] do
       let n := Fees.minimum a b ⟨x,y,z⟩
-      emit "minimum" [a,b,x,y,z,if n > m then 0 else n]
+      -- The absent tail means infeasible. A present zero is a distinct result.
+      emit "minimum" ([a,b,x,y,z] ++ (if n > m then [] else [n]))
       for (g,f) in [(0,0),(1,0),(3500000,3500001),(43000000,39500000),(m,0),(m,m)] do
         let y' := Fees.exitRange a b ⟨x,y,z⟩ g f
         emit "exit" ([a,b,x,y,z,g,f] ++ (match y' with

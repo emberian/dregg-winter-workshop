@@ -25,7 +25,9 @@ zero `solc`) verifying `Standard128` (`>= 128.2b` quantum Core-SVP) `TTRP-PikkuF
      share one decoded JL array, and the emitter specializes the fixed DFT, sign and unpack loops.
 3. **Direct `IDreggFiProofVerifier` Interface (`verifyReceipt(bytes32,bytes32,bytes)`)**:
    - Enforces non-zero sentinels (`vkDigest != 0`, `statementsRoot != 0`), `Standard128` `PKFK`
-     envelope integrity, and full cryptographic soundness with zero classical registrar key.
+     envelope and transcript checks. The proofs below establish parameter bounds and
+     conditional extraction. Relating a successful EVM return to all inputs of that
+     extraction remains open.
 -/
 
 namespace Dreggference.Evm
@@ -1847,7 +1849,9 @@ def pikkuFoldVerifierProg : EvmProg := {
     ])
 }
 
-/-! ## 6. Mechanized Bridge to `Dsig.Crypto.PikkuFoldSound` (`W5_08 #1`) -/
+#guard match pikkuFoldVerifierProg.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+
+/-! ## 6. Parameter checks and conditional Module-SIS extraction -/
 
 /-- Exact sound Module-SIS rank `kappa` enforced by `PikkuFoldVerifier` for every admitted
     `vRings ∈ 1..20` under TTRP's `S_JL = 1024`. -/
@@ -1915,7 +1919,8 @@ theorem pkf_all_admitted_ranks_satisfy_standard128_sis :
   simp only [Bool.and_eq_true, decide_eq_true_eq] at hStep
   exact ⟨hStep.1.1.1, hStep.1.1.2, hStep.1.2, hStep.2⟩
 
-/-- Concrete functional wire-verifier acceptance specification mirroring every guard of
+/-- Abstract guard summary. The caller supplies the Boolean checks. This record is not decoded
+    from calldata and has no proved implication from a successful execution of
     `pkfVerifyReceipt` (`vkDigest ≠ 0`, `statementsRoot ≠ 0`, `vRings ∈ 1..20`, sound `kappa`,
     exact envelope length, `epoch = 0`, `rejNonce < 64`, `0 < bFresh ≤ bFreshMax`, header
     `52..64` binding, canonical `< q49` `cm_fresh` limbs, integer JL norm, terminal sumcheck
@@ -1952,13 +1957,13 @@ def PkfkWireAcceptance.accepted (a : PkfkWireAcceptance) : Prop :=
   a.sumcheckMatches = true ∧
   a.chalOpNormSq ≤ pkfOp18MaxSq
 
-/-- **EVM Acceptance -> `Dsig.Crypto.PikkuFoldSound` Module-SIS Extraction Soundness (`W5_08 #1`):**
-    For ANY accepted EVM `PikkuFoldVerifier` wire envelope `acc` (at ANY admitted `vRings ∈ 1..20`),
+/-- **Conditional extraction from two openings under an admitted parameter set.**
+    For a guard summary `acc` satisfying the abstract predicate (at `vRings ∈ 1..20`),
     its deployed parameter spec `p = pkfParamsForVRings acc.vRings` satisfies `Standard128` Core-SVP
     and `extractedBetaSis < q49 / 2`; therefore any two distinct JL-bounded witness openings
     `z1 ≠ z2` of the same commitment under `A` yield a **nonzero-mod-`q49` Module-SIS solution**
     `extractSisCollision z1 z2` of norm `≤ p.extractedBetaSis`! -/
-theorem pkf_evm_accepted_implies_module_sis_soundness
+theorem pkf_guard_summary_two_openings_yield_sis
     (acc : PkfkWireAcceptance) (hAcc : acc.accepted)
     (n : Nat) (A : Nat → Nat → Nat → Int) (z1 z2 cm : Nat → Nat → Int)
     (hOpen1 : Dsig.Crypto.PikkuFoldSound.Opens 256 n acc.kappa pkfQ49 A z1 cm)
@@ -1985,12 +1990,13 @@ theorem pkf_evm_accepted_implies_module_sis_soundness
     256 n acc.kappa A z1 z2 cm hOpen1 hOpen2 hNorm1 hNorm2 hDistinct
 
 /-- **Non-Vacuity & Adversarial Acceptance Teeth (`pkf_acceptance_inhabited_and_refuters`):**
-    1. Honest `N = 2^28` (`vRings = 20, kappa = 6, len = 17,070 B`) witness satisfies `accepted`;
+    1. An abstract assignment at `vRings = 20, kappa = 6, len = 17,070 B` satisfies `accepted`.
+       This supplies no matching wire envelope or execution witness.
     2. Under-sized `kappa = 4` at `vRings = 20` (`W5_09 H1`) FAILS `accepted`;
     3. Non-canonical `cm_fresh` limb (`W5_09 M8`) FAILS `accepted`;
     4. Nomad zero sentinel (`vkDigest = 0`) FAILS `accepted`. -/
 theorem pkf_acceptance_inhabited_and_refuters :
-    let honest : PkfkWireAcceptance :=
+    let assignment : PkfkWireAcceptance :=
       { vkDigest := BitVec.ofNat 256 1
         statementsRoot := BitVec.ofNat 256 2
         projMode := 1
@@ -2005,10 +2011,10 @@ theorem pkf_acceptance_inhabited_and_refuters :
         jlNormSq := 544 * 16384 * 16384
         sumcheckMatches := true
         chalOpNormSq := pkfOp18MaxSq }
-    honest.accepted ∧
-    ¬ ({ honest with kappa := 4 } : PkfkWireAcceptance).accepted ∧
-    ¬ ({ honest with cmFreshCanonical := false } : PkfkWireAcceptance).accepted ∧
-    ¬ ({ honest with vkDigest := 0 } : PkfkWireAcceptance).accepted := by
+    assignment.accepted ∧
+    ¬ ({ assignment with kappa := 4 } : PkfkWireAcceptance).accepted ∧
+    ¬ ({ assignment with cmFreshCanonical := false } : PkfkWireAcceptance).accepted ∧
+    ¬ ({ assignment with vkDigest := 0 } : PkfkWireAcceptance).accepted := by
   refine ⟨?_, ?_, ?_, ?_⟩
   · refine ⟨by decide, by decide, by decide, by decide, by decide, rfl, rfl, rfl,
             by decide, by decide, by decide, rfl, rfl, by decide, rfl, Nat.le_refl _⟩
@@ -2029,5 +2035,5 @@ end Dreggference.Evm
   Dreggference.Evm.tooth_swar_add4_unreduced_noncanonical
   Dreggference.Evm.pkf_constants_match_soundness
   Dreggference.Evm.pkf_all_admitted_ranks_satisfy_standard128_sis
-  Dreggference.Evm.pkf_evm_accepted_implies_module_sis_soundness
+  Dreggference.Evm.pkf_guard_summary_two_openings_yield_sis
   Dreggference.Evm.pkf_acceptance_inhabited_and_refuters

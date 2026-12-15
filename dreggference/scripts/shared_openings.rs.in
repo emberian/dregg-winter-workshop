@@ -75,9 +75,19 @@ fn compare(n: usize, selectors: usize, zk: bool, tier: SecurityTier) {
     );
 }
 fn main() {
+    // Match shared_openings.py. Bound every shift and allocation before the
+    // fixed-size controls or any table creation, even on a direct invocation.
+    let mut args = std::env::args_os().skip(1);
+    let size = args.next().and_then(|s| s.to_str()?.parse::<usize>().ok());
+    let n = match size {
+        Some(n @ 14..=20) if args.next().is_none() => n,
+        _ => {
+            eprintln!("expected exactly one table dimension in 14..=20");
+            std::process::exit(2);
+        }
+    };
     terminal_test();
     one_vs_many();
-    let n: usize = std::env::args().nth(1).unwrap().parse().unwrap();
     for s in [0, 4, 6, 8] {
         compare(n, s, false, SecurityTier::Everyday80);
     }

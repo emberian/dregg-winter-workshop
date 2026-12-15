@@ -1,8 +1,8 @@
 """Gas for confidential inference on Osaka. Run with Python 3 and Foundry.
 
 Pass --warm PATH to replay encrypted_projection_settlement's 3,328-byte
-matrix | mask | query | answer export. Other exports in the same directory
-give the exact transport costs. The default is a synthetic arithmetic check.
+matrix | mask | query | answer export. Context, query, upload and response exports in the same
+directory are required for exact transport costs. The dot export is optional. The default is a synthetic arithmetic check.
 
     cargo run --locked --offline --profile test -j2 -p dark-pouw \
         --example encrypted_projection_settlement -- /tmp/stream-public
@@ -72,24 +72,28 @@ def floor(label, data):
 
 
 def report(warm, proof):
-    print(f"{'Raw payload':34} {'Bytes':>12} {'Intrinsic':>14} {'Floor':>14}")
     if warm:
         source = warm.read_bytes()
         prefix = warm.stem.removesuffix("-warm")
         paths = [warm.with_name(f"{prefix}-{key}.bin")
                  for key in ("context", "query", "upload", "response", "dot")]
-        if all(p.exists() for p in paths[:4]):
-            context, query, upload, response = [p.read_bytes() for p in paths[:4]]
-            floor("Exported context", context)
-            floor("Exported query + key + answer", query + upload + response)
-            floor("All four exports", context + query + upload + response)
+        missing = [str(p) for p in paths[:4] if not p.is_file() or p.stat().st_size == 0]
+        if missing:
+            raise ValueError("missing or empty warm exports: " + ", ".join(missing))
+        context, query, upload, response = [p.read_bytes() for p in paths[:4]]
+    else:
+        source = synthetic()
+    payload = pack(source)
+    print(f"{'Raw payload':34} {'Bytes':>12} {'Intrinsic':>14} {'Floor':>14}")
+    if warm:
+        floor("Exported context", context)
+        floor("Exported query + key + answer", query + upload + response)
+        floor("All four exports", context + query + upload + response)
         if paths[-1].exists():
             floor("One expanded dot product", paths[-1].read_bytes())
     else:
         print("Synthetic arithmetic control")
-        source = synthetic()
     floor("Warm signed bytes", source)
-    payload = pack(source)
     floor("Warm two-bit trits", payload)
     if proof:
         floor("Supplied proof only", proof.read_bytes())
@@ -182,7 +186,10 @@ def main():
     parser.add_argument("--proof", type=Path, help="additional raw proof to price by bytes")
     parser.add_argument("--floors-only", action="store_true", help="skip Foundry and Anvil")
     args = parser.parse_args()
-    packet = report(args.warm, args.proof)
+    try:
+        packet = report(args.warm, args.proof)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
     if args.floors_only:
         return
     subprocess.run(["forge", "build", "--offline", "test/InferenceProbe.sol"],

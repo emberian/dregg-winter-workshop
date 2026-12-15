@@ -154,21 +154,122 @@ theorem page_refines (b : ByteArray) (start n regs : Nat) (bits : Nat) (code : B
 
 #assert_std_axioms page_refines
 
-def emit (bits : Nat) (path : String) : IO Unit := do
-  let b ← IO.FS.readBinFile path
+-- Validate the entire tape before expanding any page. Offsets are measured
+-- in bytes, and indices relative to the returned (non-scratch) register area.
+private def layout (b : ByteArray) : Except String (Array (Nat × Nat)) := do
+  if b.size < 4 then throw "truncated header"
   let regs := u16 b 0
+  let count := u16 b 2
+  if regs == 0 || count == 0 then throw "empty register bank or page set"
+  let mut pages := #[]
   let mut i := 4
-  for j in [:u16 b 2] do
+  for j in [:count] do
+    if i+2 > b.size then throw s!"page {j} missing length"
     let n := u16 b i
     i := i+2
-    let prog := page b i n regs bits
+    if i+7*n > b.size then throw s!"page {j} truncated"
+    for k in [:n] do
+      let pos := i+7*k
+      if b[pos]! > 1 then throw s!"page {j} instruction {k} unknown operation"
+      if u16 b (pos+1) ≥ regs || u16 b (pos+3) ≥ regs || u16 b (pos+5) ≥ regs then
+        throw s!"page {j} instruction {k} register outside bank"
+    pages := pages.push (i, n)
+    i := i+7*n
+  if i != b.size then throw "trailing bytes"
+  return pages
+
+private def sampleTape : ByteArray := ⟨#[0,3,0,2, 0,1,1,0,0,0,1,0,2, 0,1,0,0,1,0,2,0,0]⟩
+#guard (layout sampleTape).isOk
+#guard (List.range sampleTape.size).all fun n => !(layout (sampleTape.extract 0 n)).isOk
+#guard !(layout (sampleTape.push 0)).isOk
+#guard [17, 19, 21].all fun i => !(layout (sampleTape.set! i 3)).isOk
+#guard !(layout (sampleTape.set! 15 2)).isOk
+
+-- Differential vectors generated with row_binary.py's schoolbook field oracles
+-- using Random(20261215). Run emitted bytes through Jaune, with aliased inputs,
+-- repeated squaring and live registers across calls. Check the entire output.
+private def checkPage (bits : Nat) (input expected : List Nat) : Bool :=
+  let tape : ByteArray := ⟨#[
+    1,0,0,0,1,0,4, 1,0,2,0,2,0,5, 1,0,4,0,4,0,0,
+    1,0,0,0,1,0,1, 0,0,0,0,5,0,2, 1,0,2,0,3,0,3, 1,0,1,0,6,0,6]⟩
+  match (page tape 0 7 7 bits).compile with
+  | .error _ => false
+  | .ok code =>
+    let ctx := { Zku1.katCtx (input.flatMap Zku1.w32) with code := code }
+    match Jaune.Frame.run ⟨0, ctx, Zku1.katState⟩ with
+    | .ok e => !e.failed && e.output == expected.flatMap Zku1.w32
+    | .error _ => false
+
+#guard checkPage 128
+  [
+    0xd0407070e03010a0205050b01080e0a0700000b020001080e010c0a070c00,
+    0x7080408000a0701040f000d0a050f0d000e0a0d010b0c04010c080c000e0b09,
+    0x800000000000000000000000000000000000000000000000000000000000000,
+    1]
+  [
+    0xb06000908000a090e0c020c06000e030c010a09000d0f06010f0c0002040309,
+    0x60d03020d0d0a0d020e09000e0a0a0605070b00090509000b0f0906030a0d03,
+    0xb0d05090d00090a080c020f05030e000c010a04000d0f00070f010b020f0802,
+    0xb0d05090d00090a080c020f05030e000c010a04000d0f00070f010b020f0802,
+    0x1080101010b08020a05030e0e0a020d0807040f050d0c0b0d0f0d01000e0e05,
+    0xb05000500030306000003030300030000000d0000000606000d0b000b0b0b,
+    0]
+
+#guard checkPage 192
+  [
+    0x300d0407072e33110a3205152b11381e0a2720101b320001180e010c0a273c10,
+    0x1d12390214122900092704170a010b2f14271e231c0e1b1d0c1f321334170e26,
+    0x2000000000000000000000000000000000000000000000000000000000000000,
+    1]
+  [
+    0x193f3319301b32302c200d280c3710042b39113529343b0a1736101d06391811,
+    0x3b0a3d001a33110400171c090f24060c023c0c2f0227160036261e3a151b3f26,
+    0x19172719241b323038200d280c3710042b39110929343b1e03362c3506113039,
+    0x19172719241b323038200d280c3710042b39110929343b1e03362c3506113039,
+    0x2263b1a25163a33171a0728170d311b06250a322b1906243d16142e32281d1d,
+    0x2814001400000014000000000000000000003c0000001414003c2800282828,
+    0]
+
+#guard checkPage 256
+  [
+    0x708d448707ae73114af205d5ab51f8de0ae7a0d01bb2c04118ce81cc0ae7bc90,
+    0x57542ee025446a70d299c175e2f0b22b25898798779336f7b337fc54ade5c3b9,
+    0x8000000000000000000000000000000000000000000000000000000000000000,
+    1]
+  [
+    0x231e61d61464cf4fc310b80a5ccbe3dda6bce72dea7a55bb16dcb09280aa99f,
+    0x992e21fc51fc633e3a3bd2f4134374f22d80f708533482cfd9e54b9222628705,
+    0x282b81d3f467ac294310bb693fabb0eda6ecba9dea2a536dc6d10bf28bc1a2c,
+    0x282b81d3f467ac294310bb693fabb0eda6ecba9dea2a536dc6d10bf28bc1a2c,
+    0x197592523e027382667be5e42e6c8bf40af8ce985cd011f174d4a011356e721b,
+    0xb35e005e0036366800003636360533000505db0005006d6d00dbb600b6b3b3,
+    0]
+
+def emit (bits : Nat) (path : String) : IO Unit := do
+  let b ← IO.FS.readBinFile path
+  let pages ← IO.ofExcept (layout b)
+  let mut artifacts := #[]
+  for j in [:pages.size] do
+    let (start, n) := pages[j]!
+    let prog := page b start n (u16 b 0) bits
     let code ← match prog.compile with
       | .ok bytes => pure bytes
       | .error e => throw (IO.userError s!"page {j} rejected: {e}")
     let .ok init := wrapCreationBytecode code | throw (IO.userError "init failed")
-    IO.FS.writeBinFile s!"{path}.{j}" init
-    i := i+7*n
-  unless i == b.size do throw (IO.userError "trailing bytes")
+    artifacts := artifacts.push init
+  -- A fresh sibling directory gives one publish point per tape. A stale
+  -- staging directory from an interrupted writer is never reused.
+  let dest : System.FilePath := path ++ ".pages"
+  let staging : System.FilePath := path ++ ".pages.pending"
+  if ← dest.pathExists then throw (IO.userError s!"already published {dest}")
+  IO.FS.createDir staging
+  try
+    for j in [:artifacts.size] do
+      IO.FS.writeBinFile (staging / toString j) artifacts[j]!
+    IO.FS.rename staging dest
+  catch e =>
+    IO.FS.removeDirAll staging
+    throw e
 
 end Dreggference.Evm.RowBinary
 

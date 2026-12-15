@@ -3,7 +3,7 @@ pragma solidity ^0.8.24;
 
 import {DreggFiTypes, IDreggFiVault, IERC20} from "../src/DreggFiTypes.sol";
 import {IDreggFiYieldAdapter} from "../src/IDreggFiYieldAdapter.sol";
-import {DreggFiLeanFixture} from "./DreggFiTestHelpers.sol";
+import {DreggFiLeanFixture, MockERC20} from "./DreggFiTestHelpers.sol";
 
 interface IMintable {
     function mint(address to, uint256 amount) external;
@@ -29,28 +29,28 @@ contract MockAToken {
     }
 
     function balanceOf(address a) external view returns (uint256) {
-        return scaledBalanceOf[a] * pool.liquidityIndex() / RAY;
+        return scaledBalanceOf[a] * pool.liquidityIndex(address(underlying)) / RAY;
     }
 
     function totalSupply() public view returns (uint256) {
-        return scaledTotalSupply * pool.liquidityIndex() / RAY;
+        return scaledTotalSupply * pool.liquidityIndex(address(underlying)) / RAY;
     }
 
     function transfer(address to, uint256 amount) external returns (bool) {
-        uint256 sc = _ceilDiv(amount * RAY, pool.liquidityIndex());
+        uint256 sc = _ceilDiv(amount * RAY, pool.liquidityIndex(address(underlying)));
         scaledBalanceOf[msg.sender] -= sc;
         scaledBalanceOf[to] += sc;
         return true;
     }
 
     function mintScaled(address to, uint256 amount) external onlyPool {
-        uint256 sc = amount * RAY / pool.liquidityIndex();
+        uint256 sc = amount * RAY / pool.liquidityIndex(address(underlying));
         scaledBalanceOf[to] += sc;
         scaledTotalSupply += sc;
     }
 
     function burnTo(address from, address receiver, uint256 amount) external onlyPool {
-        uint256 sc = _ceilDiv(amount * RAY, pool.liquidityIndex());
+        uint256 sc = _ceilDiv(amount * RAY, pool.liquidityIndex(address(underlying)));
         scaledBalanceOf[from] -= sc;
         scaledTotalSupply -= sc;
         require(underlying.transfer(receiver, amount), "underlying");
@@ -65,10 +65,12 @@ contract MockAToken {
 ///         liquidity index and mints the backing borrowers would have repaid.
 contract MockAaveV3Pool {
     uint256 internal constant RAY = 1e27;
-    uint256 public liquidityIndex = RAY;
+    mapping(address => uint256) public liquidityIndex;
     mapping(address => MockAToken) public aTokenOf;
 
     function initReserve(address asset) external returns (MockAToken a) {
+        require(address(aTokenOf[asset]) == address(0), "initialized");
+        liquidityIndex[asset] = RAY;
         a = new MockAToken(IERC20(asset), this);
         aTokenOf[asset] = a;
     }
@@ -88,7 +90,8 @@ contract MockAaveV3Pool {
     }
 
     function accrueYield(address asset, uint256 bps) external {
-        liquidityIndex = liquidityIndex * (10_000 + bps) / 10_000;
+        require(address(aTokenOf[asset]) != address(0), "reserve");
+        liquidityIndex[asset] = liquidityIndex[asset] * (10_000 + bps) / 10_000;
         MockAToken a = aTokenOf[asset];
         uint256 owed = a.totalSupply();
         uint256 held = IERC20(asset).balanceOf(address(a));
@@ -219,6 +222,33 @@ contract DreggFiYieldAdapterTest is DreggFiLeanFixture {
     // -------------------------------------------------------------------------
     // 1. Shielded Aave deposit -> +10% interest -> shielded exit to a public receiver
     // -------------------------------------------------------------------------
+
+    function test_YieldIsIsolatedByReserve() public {
+        MockERC20 other = new MockERC20("Other", "OTH", 6);
+        MockAToken aOther = pool.initReserve(address(other));
+        IDreggFiYieldAdapter second = _deployAdapter(address(other), pool, address(aOther), "other");
+        _deposit(MAKER, 1e6, OWNER, bytes32(0), SALT);
+        other.mint(MAKER, 2e6);
+        vm.startPrank(MAKER);
+        other.approve(address(second), 2e6);
+        second.depositYieldAave(2e6, OWNER, bytes32(0), SALT, 0);
+        vm.stopPrank();
+
+        pool.accrueYield(address(usdc), 1000);
+        assertEq(adapter.totalAssets(), 1_100_000);
+        assertEq(usdc.balanceOf(address(aUsdc)), adapter.totalAssets());
+        assertEq(second.totalAssets(), 2e6);
+        assertEq(other.balanceOf(address(aOther)), 2e6);
+        assertEq(second.totalSupply(), 2e6);
+        assertEq(vault.vaultLiability(DreggFiTypes.assetFromToken(address(second))), 2e6);
+
+        pool.accrueYield(address(other), 250);
+        assertEq(second.totalAssets(), 2_050_000);
+        assertEq(other.balanceOf(address(aOther)), second.totalAssets());
+        assertEq(adapter.totalAssets(), 1_100_000);
+        assertEq(adapter.totalSupply(), 1e6);
+        assertEq(vault.vaultLiability(adapterAsset), 1e6);
+    }
 
     function test_ShieldedAaveDepositAccruesTenPercentThenShieldedExit() public {
         uint128 principal = 10_000e6;

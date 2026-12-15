@@ -11,6 +11,8 @@ use keccak::host_keccak256 as hash;
 use std::{hint::black_box, time::Instant};
 const D: usize = 3;
 const G: usize = 128;
+const INPUT_LIMIT: i64 = 127;
+const _: () = assert!(G * INPUT_LIMIT as usize <= i16::MAX as usize);
 type Block = [u64; D];
 type Digest = [u8; 32];
 
@@ -95,13 +97,19 @@ impl Model {
             scales,
             root,
         };
-        assert!(127_i128 * k as i128 * (*w.scales.iter().max().unwrap() as i128) < (P / 2) as i128);
+        assert!(
+            i128::from(INPUT_LIMIT) * k as i128 * (*w.scales.iter().max().unwrap() as i128)
+                < (P / 2) as i128
+        );
         w
     }
     fn valid(&self, row: &Row) -> bool {
         row.x.len() == self.k
             && row.y.len() == self.n
-            && row.x.iter().all(|&v| (-127..=127).contains(&v))
+            && row
+                .x
+                .iter()
+                .all(|&v| (-INPUT_LIMIT..=INPUT_LIMIT).contains(&v))
             && row.y.iter().all(|&v| v.unsigned_abs() <= P / 2)
     }
     fn w(&self, i: usize, j: usize) -> i64 {
@@ -287,6 +295,147 @@ impl<const L: usize> Fold<L> {
     }
 }
 
+// Private local checkpoint. An independent current digest authenticates
+// this exact state. A digest supplied by the sender alone gives no freshness.
+const MAGIC: &[u8; 8] = b"IIFOLD01";
+const HEADER: usize = 8 + 3 * 8 + 32 + 8 + 32;
+const SPLIT: usize = 17;
+
+impl<const L: usize> Fold<L> {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER + 8 * L * (self.x.len() + self.y.len()));
+        bytes.extend(MAGIC);
+        for n in [L, self.x.len(), self.y.len()] {
+            bytes.extend((n as u64).to_le_bytes());
+        }
+        bytes.extend(self.model);
+        bytes.extend(self.seq.to_le_bytes());
+        bytes.extend(self.tip);
+        for v in self.x.iter().chain(&self.y).flatten() {
+            bytes.extend(v.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn decode(bytes: &[u8], model: &Model, seq: u64, pin: Digest) -> Option<Self> {
+        // Sizes come from the local model. Never allocate from the packet.
+        if bytes.len() != HEADER + 8 * L * (model.k + model.n)
+            || !matches!(L, 3 | 4)
+            || seq >= P
+            || &bytes[..8] != MAGIC
+            || hash(bytes) != pin
+        {
+            return None;
+        }
+        let word = |b: &[u8]| u64::from_le_bytes(b.try_into().unwrap());
+        if word(&bytes[8..16]) != L as u64
+            || word(&bytes[16..24]) != model.k as u64
+            || word(&bytes[24..32]) != model.n as u64
+            || bytes[32..64] != model.root
+            || word(&bytes[64..72]) != seq
+        {
+            return None;
+        }
+        let mut state = Self::empty(model);
+        state.seq = seq;
+        state.tip.copy_from_slice(&bytes[72..HEADER]);
+        let mut values = bytes[HEADER..].chunks_exact(8);
+        for lane in state.x.iter_mut().chain(&mut state.y).flatten() {
+            *lane = word(values.next()?);
+            if *lane >= P {
+                return None;
+            }
+        }
+        Some(state)
+    }
+}
+
+fn sample(m: &Model, rng: &mut Rng) -> Row {
+    let x = (0..m.k).map(|_| rng.activation()).collect::<Vec<_>>();
+    let y = m.fresh(&x);
+    Row { x, y }
+}
+
+fn resume_reader(k: usize) -> Result<(), String> {
+    use std::io::{Read, Write};
+    if !matches!(k, 256 | 2048) {
+        return Err("unknown local shape".into());
+    }
+    let m = Model::new(k, if k == 256 { 1024 } else { 6144 });
+    let mut input = std::io::stdin().lock();
+    let mut pin = [0; 32];
+    input.read_exact(&mut pin).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    input
+        .take((HEADER + 32 * (m.k + m.n) + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let mut state = Fold::<4>::decode(&bytes, &m, SPLIT as u64, pin).ok_or("checkpoint refused")?;
+    // Seek to the deterministic suffix. Never recompute preceding projections.
+    let mut rng = Rng(0x3030);
+    for _ in 0..SPLIT * m.k {
+        rng.next();
+    }
+    for _ in SPLIT..64 {
+        state.absorb(&m, &sample(&m, &mut rng));
+    }
+    if !state.close(&m) {
+        return Err("closure refused".into());
+    }
+    std::io::stdout()
+        .lock()
+        .write_all(&state.encode())
+        .map_err(|e| e.to_string())
+}
+
+fn recovery(m: &Model, rows: &[Row]) {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    assert_eq!(rows.len(), 64);
+    let mut state = Fold::<4>::empty(m);
+    for row in &rows[..SPLIT] {
+        state.absorb(m, row);
+    }
+    let snapshot = state.encode();
+    let pin = hash(&snapshot);
+    let seq = SPLIT as u64;
+    assert!(Fold::<4>::decode(&snapshot[..snapshot.len() - 1], m, seq, pin).is_none());
+    assert!(Fold::<4>::decode(&snapshot, m, seq - 1, pin).is_none());
+    for offset in [0, 8, 16, 24, 32, 64] {
+        let mut wrong = snapshot.clone();
+        wrong[offset] ^= 1;
+        assert!(Fold::<4>::decode(&wrong, m, seq, hash(&wrong)).is_none());
+    }
+    let mut wrong = snapshot.clone();
+    wrong[72] ^= 1;
+    assert!(Fold::<4>::decode(&wrong, m, seq, pin).is_none());
+    wrong[HEADER..HEADER + 8].copy_from_slice(&P.to_le_bytes());
+    assert!(Fold::<4>::decode(&wrong, m, seq, hash(&wrong)).is_none());
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .arg("--resume")
+        .arg(m.k.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // This trusted harness transports its pin alongside the test snapshot.
+    // A real receiver must obtain the head independently.
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(&pin).unwrap();
+    input.write_all(&snapshot).unwrap();
+    drop(input);
+    for row in &rows[SPLIT..] {
+        state.absorb(m, row);
+    }
+    let result = child.wait_with_output().unwrap();
+    assert!(result.status.success() && state.close(m));
+    assert!(result.stdout == state.encode());
+    println!("17+47 separate-process replay identical: checkpoint {} B, pin 32 B, diagnostic i64 rows {} B, coefficient log {} B",
+             snapshot.len(), 8*(m.k+m.n)*rows.len(),32*rows.len());
+}
+
 // Keep the fourth lane solely for fault location. The first three lanes
 // remain independently derived. This diagnoses one row in a local log,
 // never an authorization to accept, skip, or pay for the other rows.
@@ -380,12 +529,7 @@ fn batches<const T: usize>(m: &Model, rows: &[Row]) -> f64 {
 fn bench(k: usize, n: usize, count: usize) {
     let m = Model::new(k, n);
     let mut rng = Rng(0x3030);
-    let mut sample = || {
-        let x = (0..k).map(|_| rng.activation()).collect::<Vec<_>>();
-        let y = m.fresh(&x);
-        Row { x, y }
-    };
-    let rows = (0..count).map(|_| sample()).collect::<Vec<_>>();
+    let rows = (0..count).map(|_| sample(&m, &mut rng)).collect::<Vec<_>>();
     let first = &rows[0];
     for i in 0..n {
         assert_eq!(
@@ -465,19 +609,7 @@ fn bench(k: usize, n: usize, count: usize) {
         let dt = median(5, || assert!(black_box(&m).delta(first, black_box(&row))));
         delta.push((width, dt));
     }
-    let mut rolled = Fold::<4>::empty(&m);
-    for row in &rows {
-        rolled.absorb(&m, row);
-    }
-    let mut cut = Fold::<4>::empty(&m);
-    for row in &rows[..17] {
-        cut.absorb(&m, row);
-    }
-    let mut resumed = cut.clone();
-    for row in &rows[17..] {
-        resumed.absorb(&m, row);
-    }
-    assert!(rolled == resumed && rolled.close(&m));
+    recovery(&m, &rows);
     let tracked = median(5, || {
         let mut state = Fold::<4>::empty(&m);
         for row in &rows {
@@ -493,7 +625,10 @@ fn bench(k: usize, n: usize, count: usize) {
     assert!(!m.full_block::<64>(&fault));
     fault[0].y[1] += 1;
     assert_eq!(diagnose(&m, &fault), None);
-    println!("Tracked 64-row fold {tracked:.4} ms, single-row diagnose {locate:.4} ms, state {} B, snapshot split 17+47 identical",32*(n+k)+72);
+    println!(
+        "Tracked 64-row fold {tracked:.4} ms, single-row diagnose {locate:.4} ms, state {} B",
+        32 * (n + k) + 72
+    );
     let schedule = [
         batches::<4>(&m, &rows),
         batches::<8>(&m, &rows),
@@ -524,6 +659,40 @@ fn bench(k: usize, n: usize, count: usize) {
     );
 }
 fn main() {
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("--resume") => {
+            let k = args.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+            if let Err(reason) = resume_reader(k) {
+                eprintln!("{reason}");
+                std::process::exit(2);
+            }
+            return;
+        }
+        Some("--checkpoint-check") => {
+            for (k, n) in [(256, 1024), (2048, 6144)] {
+                let m = Model::new(k, n);
+                let mut rng = Rng(0x3030);
+                let rows = (0..64).map(|_| sample(&m, &mut rng)).collect::<Vec<_>>();
+                recovery(&m, &rows);
+            }
+            let m = Model::new(256, 1024);
+            for value in [-511, -128, -127, 127, 128, 511] {
+                let x = vec![value; m.k];
+                let y = m.fresh(&x);
+                assert_eq!(
+                    m.full_block::<1>(&[Row { x, y }]),
+                    value.abs() <= INPUT_LIMIT
+                );
+            }
+            return;
+        }
+        None => {}
+        _ => {
+            eprintln!("expected no arguments or --checkpoint-check");
+            std::process::exit(2);
+        }
+    }
     bench(256, 1024, 64);
     bench(2048, 6144, 64);
 }

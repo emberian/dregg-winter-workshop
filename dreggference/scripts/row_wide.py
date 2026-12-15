@@ -208,13 +208,19 @@ def fill(src,field):
             .replace('@SECOND@',str(MIDDLE)).replace('@LAST@',str(LAST if field.size==32 else STATE)))
 
 
-def attempt(rpc,target,data):
+# DirectControl.must writes a single location word. WideControl reserves
+# 40 for an already recorded stage and 41 for an absent or consumed one.
+def attempt(rpc, target, data, expected):
     try:
         rpc('eth_call',dict(to=target,data='0x'+data.hex()),'latest')
     except RuntimeError as err:
-        if 'revert' in str(err):
-            return
-        raise
+        reason = err.args[0] if err.args else None
+        if not isinstance(reason, dict) or 'revert' not in str(reason.get('message', '')):
+            raise
+        codes = (expected,) if isinstance(expected, int) else expected
+        if reason.get('data') not in {'0x' + word(code).hex() for code in codes}:
+            raise AssertionError(f'expected refusal at {codes}, got {reason}') from err
+        return
     raise AssertionError('expected a refused continuation')
 
 
@@ -240,15 +246,31 @@ def deploy_pair(rpc,root,field):
 
 
 def run(rpc,root,exe,seeds,field=WIDE):
+    if not __debug__:
+        raise RuntimeError("enable assertions for relay checks")
     print("Arithmetic bits:",field.size*8,flush=True)
-    model,gate,statement,unchanged = deploy_pair(rpc,root,field)
+    # Count setup including immutable arithmetic pages, both controls,
+    # optional middle, vault deployment and initialization, meter and gate.
+    setup = {}
+    def setup_rpc(method, *params):
+        result = rpc(method, *params)
+        if method == 'eth_getTransactionReceipt' and result:
+            setup[params[0]] = int(result['gasUsed'], 16)
+        return result
+    model,gate,statement,unchanged = deploy_pair(setup_rpc,root,field)
+    if not setup:
+        raise AssertionError("missing setup receipts")
+    setup_gas = sum(setup.values())
+    print("setup transactions, gas:", len(setup), setup_gas, flush=True)
+    failed_gas = 0
+    successes = []
     sender = transaction_sender(rpc)
     other = transaction_sender(rpc,1)
     for i,seed in enumerate(seeds):
         public = statement(seed)
         first,proof,expected,sigma,gap = example(rpc,exe,seed,model,public,field)
         assert len(expected)==first_state(field) and len(first)==first_size(field)
-        attempt(rpc,gate,proof+expected)
+        attempt(rpc,gate,proof+expected,41)
         a = sender(first,gate)
         unchanged(public)
         event = bytes.fromhex(a['logs'][0]['data'][2:])
@@ -263,7 +285,7 @@ def run(rpc,root,exe,seeds,field=WIDE):
             assert len(mid)==MIDDLE
             wrong = bytearray(mid)
             wrong[HEAD] ^= 1
-            attempt(rpc,gate,wrong)
+            attempt(rpc,gate,wrong,33)
             m = other(mid,gate)
             unchanged(public)
             event = bytes.fromhex(m['logs'][0]['data'][2:])
@@ -272,25 +294,32 @@ def run(rpc,root,exe,seeds,field=WIDE):
             assert state[416:480]==interleave(sigma)+interleave(gap)
             stages.append(m)
             sizes.append(len(mid))
-            attempt(rpc,gate,mid)
+            attempt(rpc,gate,mid,41)
         data = proof+state
         if i == 0:
-            attempt(rpc,gate,first)
+            attempt(rpc,gate,first,40)
             width = field.size
             nonce = 32+(76+456)*width
             hint = nonce+8+42*256
             bary = hint+414*width
-            for offset in (0,32,32+width,32+2*width,32+66*width,32+76*width,
-                           nonce,nonce+8,hint,bary,bary+168,
-                           len(proof),len(proof)+416,len(proof)+480,len(data)-1):
+            # A mutated carry fails the gate before arithmetic. The full
+            # width path also pins the entire proof head by hash.
+            head = (34,)*6 if width == 32 else (31,32,3,2,3,3)
+            offsets = (0,32,32+width,32+2*width,32+66*width,32+76*width,
+                       nonce,nonce+8,hint,bary,bary+168,
+                       len(proof),len(proof)+416,len(proof)+480,len(data)-1)
+            # A changed nonce may pass grinding but must then fail an
+            # opening check. No untagged revert or stage refusal counts.
+            reasons = (*head,(11,12,13,14),14,16,15,14,41,41,41,41)
+            for offset, reason in zip(offsets,reasons,strict=True):
                 wrong = bytearray(data)
                 wrong[offset] ^= 1
-                attempt(rpc,gate,wrong)
+                attempt(rpc,gate,wrong,reason)
             # Failed on-chain finalization must leave the verified first
             # stage usable by another account. This one alters a path.
             invalid = bytearray(data)
             invalid[bary+168] ^= 1
-            sender(invalid,gate,False)
+            failed_gas += int(sender(invalid, gate, False)["gasUsed"], 16)
             unchanged(public)
             print('refused duplicate stage, 15 alterations and failed finalization',flush=True)
         verify(rpc,gate,data,sigma,gap)
@@ -298,15 +327,22 @@ def run(rpc,root,exe,seeds,field=WIDE):
         assert a['from'] != b['from']
         assert len(b['logs']) == 1 and bytes.fromhex(b['logs'][0]['data'][2:]) == interleave(gap)+word(3)
         unchanged(public)
-        attempt(rpc,gate,data)
+        attempt(rpc,gate,data,41)
         parts = [int(row['gasUsed'],16) for row in stages+[b]]
         assert max(parts) <= 16777216
-        print('two relays, calldata:',sizes+[len(data)],'gas:',parts,'total:',sum(parts),
-              'remaining at $30:',28268239-sum(parts),'gap:',hex(gap),flush=True)
+        successes.append(sum(parts))
+        print('two relays, calldata:',sizes+[len(data)],'gas:',parts,'relay only:',sum(parts),
+              'relay headroom at $30:',28268239-sum(parts),'gap:',hex(gap),flush=True)
+        print('fresh setup + this success:', setup_gas+sum(parts),
+              'failed finalization gas so far:', failed_gas,
+              'mean incl shared setup and observed failures:',
+              (setup_gas+failed_gas+sum(successes))/len(successes), flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    if not __debug__:
+        parser.error("enable assertions for relay checks")
     parser.add_argument('--seeds',nargs='+',type=int,default=[1215,1216])
     parser.add_argument('--bits',type=int,choices=[192,256],default=192)
     args = parser.parse_args()

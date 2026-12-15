@@ -93,6 +93,73 @@ def session(revoke):
     return steps
 
 
+# The result line and the declared type must agree. Only simulator-assigned
+# handles, IDs, history lengths and encoded buffers are dynamic.
+REF = r"[0-9]+(?:\.[0-9]+)*/[0-9]+"
+TYPED = {
+    "it = ()": "unit",
+    "it = True": "bool",
+    "it = False": "bool",
+    "it = Ok ()": "(unit, str list) result",
+    'it = Err ["event#1 is waiting and has no case for By"]': "(unit, str list) result",
+    'it = ["revoked"]': "str list",
+    'it = ["mismatch"]': "str list",
+    'it = ["mismatch", "deliver", "duplicate"]': "str list",
+}
+
+
+def accepts(cmd, expected, answer):
+    text = answer.rstrip("\n")
+    if cmd == ":sound":
+        lines = text.splitlines()
+        return (bool(lines) and lines[0].strip() == "vat 0: typed"
+                and all(re.fullmatch(r" *vat [0-9]+(?:\.[0-9]+)*: typed", s) for s in lines))
+    if expected == DELIVERY:
+        return text == "it = 1  : int\n" + DELIVERY
+    if expected == SNAPSHOT:
+        return bool(re.fullmatch(r"snapshot: [1-9]\d* vats, [1-9]\d* bytes; " + re.escape(expected), text))
+    if expected == "declarations":
+        return bool(re.fullmatch(r"loaded [1-9]\d* declarations", text))
+    if expected == "it = []":
+        if cmd == "ask box.done()":
+            typ = "int list"
+        elif cmd == "ask pc.meta.pending()":
+            typ = "{detail : str, handler : str, id : int, kind : str, label : int} list"
+        else:
+            typ = "(str * str) list"
+        return text == f"it = []  : {typ}"
+    if expected in TYPED:
+        return text == f"{expected}  : {TYPED[expected]}"
+    patterns = {
+        "k = ": r"k = \{ctl = <Ctl @>, it = <Keeper @>, meta = <Meta @>\}  : \{ctl : ref Ctl, it : ref Keeper, meta : ref Meta\}",
+        "c = ": r"c = \{ctl = <Ctl @>, it = <View\+Sink @>, meta = <Meta @>\}  : \{ctl : ref Ctl, it : ref View\+Sink, meta : ref Meta\}",
+        "box = ": r"box = <Outbox @>  : ref Outbox",
+        "b = ": r"b = <Surface\+Bind @>  : ref Surface\+Bind",
+        "v = ": r"v = \{it = <View @>, revoke = <Revoker @>\}  : \{it : ref View, revoke : ref Revoker\}",
+        'iface = "View", kind = "object", live = True':
+            r'grant = \{epoch = \d+, id = \d+, iface = "View", kind = "object", live = True, obj = \d+, tag = 41\}  : \{epoch : int, id : int, iface : str, kind : str, live : bool, obj : int, tag : int\}',
+        'detail = "By 2", handler = "event"':
+            r'w = \{detail = "By 2", handler = "event", id = \d+, kind = "parked", label = 1\}  : \{detail : str, handler : str, id : int, kind : str, label : int\}',
+        "cut = ": r"cut = \d+  : int",
+        '("a", Add)': r'strand = \{frames = \[.+\], handler = "event", vars = \[\("a", Add\), .+\]\}  : \{frames : str list, handler : str, vars : \(str \* value\) list\}',
+        'class = "counter"': r'pc = \{class = "counter", id = \d+, it = <View\+Sink @>, live = True, meta = <Meta @>\}  : \{class : str, id : int, it : ref Any, live : bool, meta : ref Meta\}',
+        "pv = <View ": r"pv = <View @>  : ref View",
+    }
+    if cmd.startswith("let f"):
+        pattern = re.escape(expected) + r"@>  : ref Ctl"
+    elif cmd == "ask pc.meta.state()":
+        pattern = (r'it = \[\("label", "pad"\), \("keeper", <Keeper @>\), ' + re.escape(expected)
+                   + r', \("note", "  by 2"\), \("surf", Some <Surface @>\)\]  : \(str \* value\) list')
+    elif cmd.startswith("let held"):
+        pattern = re.escape(cmd.split()[1]) + r' = \[\("0", "[^"\n]+"\)\]  : \(str \* str\) list'
+    elif expected in patterns:
+        pattern = patterns[expected]
+    else:
+        # Includes the one precisely specified refusal.
+        return text == expected
+    return bool(re.fullmatch(pattern.replace("@", REF), text))
+
+
 def run(root, revoke, trace):
     steps = session(revoke)
     output = subprocess.run(
@@ -108,7 +175,7 @@ def run(root, revoke, trace):
     answers = {}
     for (cmd, expected), block in zip(steps, blocks[1:]):
         echo, _, answer = block.partition("\n")
-        if echo != cmd or expected not in answer:
+        if echo != cmd or not accepts(cmd, expected, answer):
             raise SystemExit(f"Expected {expected!r} from {cmd}\nGot {block}")
         answers[cmd] = answer
     count = output.splitlines().count(DELIVERY)

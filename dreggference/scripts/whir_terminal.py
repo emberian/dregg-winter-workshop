@@ -1,8 +1,13 @@
 """Emit WHIR in isolation and replay unchanged Rust fixtures on local Osaka.
 
 Requires warm Lean imports, Anvil and cast. Never modifies repository artifacts.
+Use --repeat N --report-json PATH to retain paired receipt measurements.
+The default rejects gas regressions. --min-saved-gas sets a per-pair floor.
 """
+import argparse
+import json
 import os
+from statistics import median
 from pathlib import Path
 from random import Random
 import subprocess
@@ -125,7 +130,15 @@ def fixture(name):
     return [(FIX/f'whir/{name}.{kind}.bin').read_bytes() for kind in ('meta','proof')]
 
 
-def check(c,targets,name):
+def gas_summary(name, samples, floor=0):
+    savings = [old-new for old,new in samples]
+    if not savings or min(savings) < floor:
+        raise AssertionError((name, floor, samples))
+    return dict(profile=name, gas=samples, medianSaved=median(savings),
+                minSaved=min(savings), maxSaved=max(savings), requiredSaved=floor)
+
+
+def check(c,targets,name,repeats=1,floor=0):
     meta,proof = fixture(name)
     params = [int.from_bytes(meta[i:i+32],'big') for i in range(128,len(meta),32)]
     assert params[2]==len(proof)
@@ -138,12 +151,13 @@ def check(c,targets,name):
     opening = sig('verifyWhirOpening(bytes32,bytes32,bytes)')
     hdr = meta[:64]+word(96)
     data = call+hdr+blob(proof)
-    gas = []
     for addr in targets:
         assert c.read(addr,data)==word(1)
         assert c.read(addr,opening+data[4:])==expected
-        gas.append(int(c.send(None,addr,data)['gasUsed'],16))
-    assert gas[1]<=gas[0], (name,gas)
+    samples = [[int(c.send(None,addr,data)['gasUsed'],16) for addr in targets]
+               for _ in range(repeats)]
+    gas = samples[0]
+    result = gas_summary(name, samples, floor)
     rejects = [data[:4]+bytes([data[4]^1])+data[5:],data[:36]+bytes([data[36]^1])+data[37:],
                call+hdr+blob(proof[:-1]),call+hdr+blob(proof+b'\0')]
     indices = [31,len(proof)//2]+[params[i]+7 for i in (4,6,7,8,9,10,11,12)]
@@ -157,6 +171,7 @@ def check(c,targets,name):
         c.reject(targets[1],other)
     print(f'{name:27} {len(proof):7} {len(data):7} {gas[0]:10} {gas[1]:10} '
           f'{gas[0]-gas[1]:9} {100*(1-gas[1]/gas[0]):6.2f}% {len(rejects):4}',flush=True)
+    return result
 
 
 def deploy(c,root,name):
@@ -170,6 +185,14 @@ def deploy(c,root,name):
 def main():
     if not __debug__:
         raise RuntimeError('Enable assertions')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--report-json', type=Path)
+    parser.add_argument('--repeat', type=int, default=1)
+    parser.add_argument('--min-saved-gas', type=int, default=0)
+    args = parser.parse_args()
+    if args.repeat < 1 or args.min_saved_gas < 0:
+        parser.error("positive repeat count and nonnegative gas floor required")
+    results = []
     with TemporaryDirectory() as tmp:
         root=Path(tmp)
         emit(root)
@@ -184,7 +207,9 @@ def main():
                 ('WhirKeccakVerifierWide',['n16_qrom128','n16_unique80','n20_johnson106','n20_johnson128'])]:
                 targets=[deploy(c,p,contract) for p in (ART,root)]
                 for name in profiles:
-                    check(c,targets,name)
+                    results.append(check(c,targets,name,args.repeat,args.min_saved_gas))
+    if args.report_json:
+        args.report_json.write_text(json.dumps(results, indent=2)+'\n')
 
 
 if __name__=='__main__':

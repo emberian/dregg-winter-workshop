@@ -199,6 +199,8 @@ def prog : EvmProg := {
   main := selectorDispatch [("rowFold()", foldRows)] (revertErr "InvalidRowFold()")
 }
 
+#guard match prog.compile with | .ok code => code.size ≤ maxCodeSize | .error _ => false
+
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
     (hEmpty : s.machine.stack = []) :
