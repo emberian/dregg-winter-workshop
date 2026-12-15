@@ -14,6 +14,8 @@ use dsig_field::{Ext5, Fp, Transcript, fp::P, keccak::hash_leaf, rng::XofRng};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::array;
 
+pub mod funded;
+
 pub const K: usize = 64;
 pub const MAX_SLOTS: usize = 65535;
 /// Wire state size in bytes for the on-chain Solana SBF verifier (`dreggference-darkfba`).
@@ -4422,6 +4424,54 @@ mod ext5_clearing_tests {
             ingest_sealed_order(&mut custodians, o, &mut rng).unwrap();
         }
         custodians
+    }
+
+    #[test]
+    fn funded_ext5_direct_payout_and_expiry() {
+        use super::funded::*;
+        let bid = Order { buy: true, tick: 5, quantity: 1 };
+        let orders = [Order { buy: false, tick: 2, quantity: 1 }, bid, bid];
+        let address = [0x42; 32];
+        let salt = [0xa5; 32];
+        let terms = Terms { lot: 10, base: 100, step: 5 };
+        let locks = [0u8, 1, 2].map(|i| FundedOrder {
+            order: orders[i as usize],
+            held: Holdings {
+                key: [i + 1; 32],
+                owner: [i + 10; 32],
+                goods: if i == 0 { 10 } else { 0 },
+                quote: if i == 0 { 0 } else { 125 },
+            },
+            expiry: 8,
+        });
+        let freeze = |items: &[FundedOrder]| FundedBatch::freeze(address, salt, terms, items);
+        let mut batch = freeze(&locks).unwrap();
+        let cert = clear_ext5_fba(&build_committee(&orders, 7), address, salt).unwrap().cert;
+        assert_eq!((cert.price, cert.dual), (2, 5));
+        assert_eq!(cert.fills, [1, 1, 0]);
+        let mut short = locks;
+        short[1].held.quote -= 1;
+        assert!(matches!(freeze(&short), Err(FundingError::WrongReserve)));
+        assert!(matches!(freeze(&[locks[1]; 2]), Err(FundingError::DuplicateKey)));
+        let mut edited = cert.clone();
+        edited.fills.swap(1, 2);
+        assert!(matches!(batch.settle(&edited, 7), Err(FundingError::InvalidCertificate(_))));
+        assert_eq!(batch.recover(2, 7), Err(FundingError::StillLive));
+        let issued = batch.settle(&cert, 7).unwrap();
+        assert_eq!(issued, [
+            Holdings { goods: 0, quote: 110, ..locks[0].held },
+            Holdings { goods: 10, quote: 15, ..locks[1].held },
+            locks[2].held,
+        ]);
+        assert_eq!(batch.settle(&cert, 7), Err(FundingError::SpentOrMissing));
+        assert_eq!(batch.recover(1, 8), Err(FundingError::SpentOrMissing));
+
+        let mut expired = freeze(&locks).unwrap();
+        assert_eq!(expired.settle(&cert, 8), Err(FundingError::Expired));
+        for (i, lock) in locks.iter().enumerate() {
+            assert_eq!(expired.recover(i, 8), Ok(lock.held));
+            assert_eq!(expired.recover(i, 8), Err(FundingError::SpentOrMissing));
+        }
     }
 
     #[test]

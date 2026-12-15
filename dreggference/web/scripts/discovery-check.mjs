@@ -9,7 +9,7 @@ const server = await createServer({ server: { middlewareMode: true, hmr: false }
 try {
   const { VaultWasm, makeStandardNote } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
-  const { readSync, readSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
+  const { readSync, readSyncPages, scanSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
   globalThis.document = { baseURI: "https://test.invalid/" };
   globalThis.fetch = async url => new Response(readFileSync(`public${url.pathname}`), { headers: { "Content-Type": "application/wasm" } });
   const vault = await VaultWasm.load({ threads: 1 });
@@ -71,6 +71,26 @@ try {
   const mixed = await scanTree(vault, scope, "layerless_spine", 2, state.spine);
   assert.equal(mixed.length, 3);
   assert.deepEqual(mixed.find(x => x.leafIndex === 2n).nullifier, found[2].nullifier);
+  // Legacy memo arrives on page two, after its witness. Index 3 belongs
+  // to this wallet on L1 only, despite both trees having four leaves.
+  const first = { ...page, spine_tree: {
+    ...page.spine_tree, paths: { ...page.spine_tree.paths, 2: paths[2], 3: paths[3] },
+    association_witnesses: [{ deposit_leaf_idx: "2" }, { deposit_leaf_idx: "3" }],
+  } };
+  const defaults = { poolScope: scope, poolDepth: 2 };
+  const compact = await scanSyncPages(vault, i => i === 0 ? first : end, defaults);
+  assert.equal(compact.envelopeCount, 7);
+  const ids = notes => notes.map(n => n.tree + ":" + bytesToHex(n.nullifier)).sort();
+  assert.deepEqual(ids(compact.found), ids([...found, ...mixed]));
+  assert.deepEqual([...compact.sync.paths.keys()], ["0", "1", "2", "3"]);
+  assert.deepEqual([...compact.sync.spine.paths.keys()], ["0", "1", "2"]);
+  assert.deepEqual(compact.sync.spine.associationWitnesses, [{ deposit_leaf_idx: "2" }]);
+  for (const data of [compact.sync, compact.sync.spine]) {
+    assert.equal(data.envelopes.length + data.placements.length, 0);
+  }
+  await assert.rejects(() => scanSyncPages(vault, i => i === 0 ? page : {
+    ...end, spine_tree: { ...end.spine_tree, pool_root: bytesToHex(word(9)) },
+  }, defaults), /changed during sync/);
   assert.equal((await scanTree(vault, word(3), "pool5_l1", 2, state)).length, 0);
   await assert.rejects(() => scanTree(vault, scope, "layerless_spine", 2, state));
   await assert.rejects(() => readSyncPages(i => i === 0 ? page : { ...end, pool_root: bytesToHex(word(9)) }));
@@ -85,9 +105,9 @@ try {
     const outNotes = [16n, 4n].map(value => makeStandardNote(word(1), value, owner.ownerRoot));
     const transfer = await sealTransfer(vault, scope, [owner, owner], outNotes, "pool5_l1");
     const proof = await vault.proveJoinSplit({
-      depth: 2, tier: 2, poolRoot: state.poolRoot, poolScope: scope, assetId: word(1),
-      inputs: found.slice(2).map(x => ({
-        note: x.preimage, isDummy: false, leafIndex: x.leafIndex, path: state.paths.get(String(x.leafIndex)),
+      depth: 2, tier: 2, poolRoot: compact.sync.poolRoot, poolScope: scope, assetId: word(1),
+      inputs: compact.found.filter(n => n.tree === "pool5_l1").slice(2).map(x => ({
+        note: x.preimage, isDummy: false, leafIndex: x.leafIndex, path: compact.sync.paths.get(String(x.leafIndex)),
       })),
       busSalts: [word(6), word(7)], outNotes, recipient: word(0), relayer: word(4),
       relayerFee: 1n, publicWithdrawAmount: 0n, targetChainScope: scope, memos: transfer.memos, entropy: word(12),
