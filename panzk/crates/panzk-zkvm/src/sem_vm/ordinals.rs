@@ -218,6 +218,8 @@ mod tests {
     use dsig_slab::hidden::run_coprocessor_verifier;
     use dsig_slab::zk::{fold_bank_queries, resolve_uniform_plan, uniform_target};
 
+    include!("ordinals/registration.rs");
+
     fn counter() -> SemVmProgram {
         SemVmProgram::from_lean_book_bytes(include_bytes!(
             "../../artifacts/sem_vm/fp_counter_step.sembook"
@@ -333,6 +335,10 @@ mod tests {
         assert!(terms.next().is_none());
         let bits = plan.params.bit_vars;
         assert!(check_bank_scales(&runs, bits, lambda, &coefficients));
+
+        if std::env::var_os("DWW_ORDINAL_DIR").is_some() {
+            registered_guest(prog, stmt, proof, &runs, lambda, &coefficients);
+        }
 
         // Rescale the final channel alpha, cross and all batch slots
         // together. The old relative tests still hold.
