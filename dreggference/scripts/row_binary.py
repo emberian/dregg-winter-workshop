@@ -1,4 +1,4 @@
-"""Compile the live bank graph directly to immutable GF128 EVM pages.
+"""Compile the live bank graph directly to immutable GF128 or GF192 EVM pages.
 
 Price and differential test only. Synthetic input tape. No proof authority.
 Run with DSIG_THREADS=2 python3 -B dreggference/scripts/row_binary.py.
@@ -13,15 +13,29 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-from native_basis import transport
-from quotient_hint import times, spaced, limbs
+from native_basis import transport, mul as mul64
+from quotient_hint import times, spaced
 from row_accumulate import Map
 from row_effects import HERE, compile_control, local_osaka, transaction_sender, word
 from row_slots import CONSTANTS
 
 
 def interleave(x):
-    return word(sum(spaced(v) << j for j, v in enumerate(limbs(x))))
+    assert 0 <= x < 1 << 192
+    return word(sum(spaced((x >> (32*j)) & 0xffffffff) << j for j in range(6)))
+
+
+def cubic_product(a,b):
+    # Independent schoolbook oracle for K[z]/(z^3+z+1).
+    mask = (1 << 64)-1
+    c = [0]*5
+    for i in range(3):
+        for j in range(3):
+            c[i+j] ^= mul64((a>>(64*i)) & mask, (b>>(64*j)) & mask)
+    c[0] ^= c[3]
+    c[1] ^= c[3]^c[4]
+    c[2] ^= c[4]
+    return c[0] | (c[1]<<64) | (c[2]<<128)
 
 
 def check_field():
@@ -42,8 +56,9 @@ def check_field():
         assert acc == 1
 
 
-def allocate(model):
+def allocate(model,wide=False):
     # Topological order, grouping the 23 public maps for attribution.
+    limit = 22000 if wide else 22800
     seen, ordered = set(), []
     for name, outputs in [('word',model.maps[:5]), ('keccak',model.maps[5:18]),
                           ('pointer',model.maps[18:20]), ('layout',model.maps[20:]),
@@ -69,7 +84,7 @@ def allocate(model):
             regs += 1
         z = pos[v] = heapq.heappop(free)
         # At most PUSH2 offsets. 13 bytes/XOR, <= 29 bytes/product.
-        if not names or names[-1]!=name or size + (29 if k else 13) > 22800:
+        if not names or names[-1]!=name or size + (29 if k else 13) > limit:
             pages.append([])
             names.append(name)
             size = 0
@@ -88,25 +103,26 @@ def emit(path, regs, pages):
     path.write_bytes(body)
 
 
-def compile_pages(root, regs, pages):
+def compile_pages(root, regs, pages,wide=False):
     path, micro = root/'pages', root/'micro'
     emit(path, regs, pages)
     emit(micro, 3, [[(1,0,1,2)]])
     subprocess.run(['lake','env','lean','-j2','-s65536','--run',
-                    'Dreggference/Evm/RowBinary.lean', str(micro), str(path)],
+                    'Dreggference/Evm/RowBinary.lean', *(['--wide'] if wide else []), str(micro), str(path)],
                    cwd=HERE.parent/'lean', check=True,
                    env=dict(os.environ, DSIG_THREADS='2', LEAN_NUM_THREADS='2'))
     return Path(f'{micro}.0').read_bytes(), [Path(f'{path}.{i}').read_bytes() for i in range(len(pages))]
 
 
-def oracle(model, values):
+def oracle(model, values, multiply=times):
     vals = values.copy()
     for k,a,b in model.ops:
-        vals.append(times(vals[a], vals[b]) if k else vals[a]^vals[b])
+        vals.append(multiply(vals[a], vals[b]) if k else vals[a]^vals[b])
     return b''.join(interleave(vals[i]) for i in model.outputs)
 
 
-def measure(rpc, model, layout, micro, code):
+def measure(rpc, model, layout, micro, code, wide=False):
+    bits,multiply = (192,cubic_product) if wide else (128,times)
     send = transaction_sender(rpc)
     regs, pages, names, positions = layout
     rng = Random(20261215)
@@ -116,11 +132,11 @@ def measure(rpc, model, layout, micro, code):
         return bytes.fromhex(result[2:])
 
     sample = send(micro)['contractAddress']
-    ones = 2**128-1
-    for a,b in [(0,0),(ones,ones),(ones,1),(1<<127,1<<127)] + [
-            (rng.getrandbits(128),rng.getrandbits(128)) for _ in range(16)]:
+    ones = 2**bits-1
+    for a,b in [(0,0),(ones,ones),(ones,1),(1<<(bits-1),1<<(bits-1))] + [
+            (rng.getrandbits(bits),rng.getrandbits(bits)) for _ in range(16)]:
         data = interleave(a)+interleave(b)
-        assert call(sample, data) == data+interleave(times(a,b))
+        assert call(sample, data) == data+interleave(multiply(a,b))
     addresses, setup, sizes = [], 0, []
     for init in code:
         receipt = send(init)
@@ -141,12 +157,12 @@ def measure(rpc, model, layout, micro, code):
     print('router setup gas:',int(deploy['gasUsed'],16))
     for trial in range(2):
         values = [transport(x) for x in [0]+CONSTANTS]
-        values.extend(rng.getrandbits(128) for _ in model.inputs[len(values):])
+        values.extend(rng.getrandbits(bits) for _ in model.inputs[len(values):])
         data = b''.join(map(interleave,values))
         result = call(addr,data)
         assert len(result)==32*(regs+len(code))
         actual = b''.join(result[32*i:32*i+32] for i in positions)
-        assert actual == oracle(model,values)
+        assert actual == oracle(model,values,multiply)
         gas = [int.from_bytes(result[i:i+32],'big') for i in range(regs*32,len(result),32)]
         receipt = send(data,addr)
         if trial == 0:
@@ -165,6 +181,7 @@ def main():
     check_field()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--uniform',action='store_true',help='replace only the pointer polynomial')
+    parser.add_argument('--wide',action='store_true',help='use the GF192 comparison kernel')
     args = parser.parse_args()
     if args.uniform:
         from row_uniform import check_gather, check_hashes, variant
@@ -172,14 +189,14 @@ def main():
         check_gather(model)
     else:
         model = Map.payment()
-    layout = allocate(model)
+    layout = allocate(model,args.wide)
     print('registers, pages:',layout[0],len(layout[1]),flush=True)
     with TemporaryDirectory() as directory:
-        micro, code = compile_pages(Path(directory), *layout[:2])
+        micro, code = compile_pages(Path(directory), *layout[:2],wide=args.wide)
         with local_osaka() as rpc:
             if args.uniform:
                 check_hashes(rpc)
-            measure(rpc, model, layout, micro, code)
+            measure(rpc, model, layout, micro, code,args.wide)
 
 
 if __name__ == '__main__':

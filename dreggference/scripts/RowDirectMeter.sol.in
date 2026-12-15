@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Local zero-balance control only. The callback simulates proof admission
+// solely during the reverting subcall. It can never authorize a lasting spend.
+interface CostVault {
+    function poolScope() external view returns(bytes32);
+    function nextLeafIndex() external view returns(uint256);
+    function nullifiers(bytes32 nf) external view returns(bool);
+    function commitRoot() external;
+}
+
+contract DirectMeter {
+    CostVault immutable vault;
+    address immutable arithmetic;
+    event RolledBack(bytes32 gap, uint256 writes);
+    error EndOfMeasurement(bytes32 gap, uint256 writes);
+
+    constructor(address v, address a) {
+        vault = CostVault(v);
+        arithmetic = a;
+    }
+
+    function verifyReceipt(bytes32 vk, bytes32 digest, bytes calldata proof) external view returns(bool) {
+        bytes32 current;
+        assembly ("memory-safe") { current := tload(0) }
+        return msg.sender == address(vault) && vk == bytes32(uint256(1)) &&
+            digest != 0 && current == digest && proof.length == 0;
+    }
+
+    function rollback(bytes calldata params, bytes32 gap) external {
+        require(msg.sender == address(this) && params.length == 320);
+        (bool ok,bytes memory digest) = address(vault).staticcall(abi.encodePacked(
+            bytes4(keccak256("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))")),
+            params));
+        require(ok && digest.length == 32);
+        assembly ("memory-safe") { tstore(0,mload(add(digest,32))) }
+        (bool paid,) = address(vault).call(abi.encodePacked(bytes4(0x5db45e00),params,uint256(352),uint256(0)));
+        require(paid && vault.nullifiers(bytes32(params[32:64])) && vault.nullifiers(bytes32(params[64:96])));
+        vault.commitRoot();
+        require(vault.nextLeafIndex() == 3);
+        revert EndOfMeasurement(gap,3);
+    }
+
+    fallback(bytes calldata data) external returns(bytes memory) {
+        (bool ok,bytes memory out) = arithmetic.staticcall(data);
+        require(ok && out.length == 384);
+        bytes32 gap;
+        assembly ("memory-safe") { gap := mload(add(out,384)) }
+        require(gap != 0, "expected synthetic transcript");
+        uint256 base = data.length - 10880;
+        require(bytes32(data[base:base+32]) == vault.poolScope());
+        require(bytes32(data[base+256:base+288]) == bytes32(0));
+        (bool success,bytes memory why) = address(this).call(
+            abi.encodeCall(this.rollback,(data[base+32:base+352],gap)));
+        require(!success && keccak256(why) == keccak256(abi.encodeWithSelector(
+            EndOfMeasurement.selector,gap,uint256(3))));
+        require(vault.nextLeafIndex() == 0);
+        emit RolledBack(gap,3);
+        return out;
+    }
+}
