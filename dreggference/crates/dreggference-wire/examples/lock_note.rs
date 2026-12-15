@@ -7,8 +7,8 @@
 //! validate the kind, lock, amount, asset and opening before accepting payment.
 //! An arbitrary lock may be unspendable. Each *spending* circuit must reconstruct
 //! its own domain and lock and enforce its authorization and state transition.
-//! This example tests commitment binding only. A real upgrade needs new circuits,
-//! deposit hashing, wallet codecs, verifier keys and migration rules for old notes.
+//! This example tests commitment binding only. Adoption requires matching circuits,
+//! deposit hashes, wallet codecs and verifier keys.
 //! No current vault accepts this format.
 
 use dreggference_wire::{
@@ -94,9 +94,9 @@ fn main() {
     let asset = [0xaa; 32];
     let salt = [1; 24];
     let amount = (1u128 << 100) + 400;
-    let old = EvmNote::standard(asset, amount, owner, salt);
-    let legacy = evm_note_preimage(&asset, amount, &owner, &old.app_tag, &salt);
-    assert_eq!(old.commitment(), keccak256(&legacy));
+    let baseline = EvmNote::standard(asset, amount, owner, salt);
+    let baseline_preimage = evm_note_preimage(&asset, amount, &owner, &baseline.app_tag, &salt);
+    assert_eq!(baseline.commitment(), keccak256(&baseline_preimage));
 
     let plain = Note {
         kind: Kind::Standard,
@@ -106,10 +106,10 @@ fn main() {
         salt,
     };
     let cm = plain.commitment();
-    assert_ne!(cm, old.commitment());
+    assert_ne!(cm, baseline.commitment());
     assert!(plain.opens(cm, Kind::Standard, owner));
-    assert_eq!(&plain.preimage()[7..87], &legacy[7..87]);
-    assert_eq!(&plain.preimage()[87..], &legacy[119..]);
+    assert_eq!(&plain.preimage()[7..87], &baseline_preimage[7..87]);
+    assert_eq!(&plain.preimage()[87..], &baseline_preimage[119..]);
     for i in 0..plain.preimage().len() {
         let mut bytes = plain.preimage();
         bytes[i] ^= 1;
@@ -176,14 +176,14 @@ fn main() {
         );
     }
 
-    let before = permutations(legacy.len());
+    let before = permutations(baseline_preimage.len());
     let after = permutations(plain.preimage().len());
     let old_slots = pool5_js_evm_k256_slots(16);
     let new_slots = 2 * 16 + 5 * after;
     assert_eq!(old_slots - new_slots, 5 * (before - after));
     println!(
         "Note preimage {} -> {} B, {before} -> {after} Keccak-f permutations",
-        legacy.len(),
+        baseline_preimage.len(),
         plain.preimage().len()
     );
     println!(
