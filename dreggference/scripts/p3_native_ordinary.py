@@ -467,6 +467,18 @@ def test(code, meta=None, public=None):
             gate = 64 * (COPY + j) + 13
             assert bit_call(gate, 64 * here + 13, 2, bytes(352)) == wire((1, 2))
             assert bit_call(gate, 64 * source + 13, 2, bytes(352)) == wire((1, 4))
+        # Select a whole ordinary address at random gate and lane
+        # coordinates. The 48 pad positions must contribute zero, while
+        # each relocated word must remain reachable in the linear map.
+        plan = Plan()
+        words = [rng.getrandbits(192) for _ in range(46)]
+        for i in range(768):
+            if i % 256 < 240:
+                continue
+            for j in [START + i, plan.address[i]]:
+                v = words[22:28] + pick(j, 16) + [words[44]]
+                data = payload(words[:22], v, words[45], sample[-352:])
+                assert (view(data)[32:] == bytes(32)) == (j == START + i)
         tape = program()[0]
         print("Boolean public, zero, copy and boundary controls passed")
         print(
