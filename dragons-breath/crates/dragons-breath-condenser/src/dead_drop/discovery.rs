@@ -36,6 +36,13 @@
 //! `dregg-onion`), so the directory learns only how many rows landed in each bucket, never who
 //! deposited them or which bucket any recipient read.
 //!
+//! ## Private courier pickup
+//! A known contact can use [`DiscoveryNote::courier_ticket`] to send a ticket
+//! in the same epoch as a sealed result. Fetch all spill buckets, then call
+//! [`DiscoveryNote::select_courier`] with the independently agreed operation
+//! context and object digest. Keep the ticket private. Verify the object once
+//! fetched. An empty result can mean delayed delivery or full buckets.
+//!
 //! ## First contact
 //! A channel secret needs one hybrid `ML-KEM-768 + Decaf448` encapsulation to reach the recipient,
 //! and its `1,144 B` capsule does not fit a [`DISCOVERY_ROW_BYTES`] row. A second directory with
@@ -93,14 +100,20 @@ const NOTE_FIXED: usize = 1 + 1 + 8 + DIGEST50 + 1;
 /// Largest opaque body a [`DiscoveryNote`] can carry.
 pub const DISCOVERY_NOTE_BODY_MAX: usize = DISCOVERY_ROW_PLAIN - NOTE_FIXED;
 
+mod courier;
+pub use courier::{CourierTicket, COURIER_TICKET_BYTES};
+
 const KIND_CO_RECEIPT: u8 = 1;
 const KIND_SALTED_LEAF: u8 = 2;
+const KIND_COURIER: u8 = 3;
 const FLAG_MORTAL: u8 = 1;
 
 /// What a sender tells a recipient through the drop. The full `CoReceipt` (with its proofs) is far
 /// larger than a row; the note carries what the recipient needs to recognise and fetch or fill it.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiscoveryNote {
+    /// Private read capability scoped to one application operation and object.
+    CourierTicket(CourierTicket),
     /// A half-turn `CoReceipt` addressed to the recipient: its canonical 50-byte digest, its mortal
     /// expiry era if any, and an opaque body (e.g. where to fetch the receipt, or a fill hint).
     CoReceipt {
@@ -120,6 +133,7 @@ pub enum DiscoveryNote {
 impl DiscoveryNote {
     fn encode(&self) -> Result<[u8; DISCOVERY_ROW_PLAIN], DeadDropError> {
         let (kind, flags, word, digest, body) = match self {
+            Self::CourierTicket(ticket) => return Ok(ticket.encode()),
             DiscoveryNote::CoReceipt { digest, expiry_era, body } => (
                 KIND_CO_RECEIPT,
                 if expiry_era.is_some() { FLAG_MORTAL } else { 0 },
@@ -145,6 +159,9 @@ impl DiscoveryNote {
     }
 
     fn decode(b: &[u8; DISCOVERY_ROW_PLAIN]) -> Option<Self> {
+        if b[0] == KIND_COURIER {
+            return CourierTicket::decode(b).map(Self::CourierTicket);
+        }
         let word = u64::from_le_bytes(b[2..10].try_into().ok()?);
         let digest: [u8; DIGEST50] = b[10..10 + DIGEST50].try_into().ok()?;
         let len = usize::from(b[10 + DIGEST50]);
@@ -221,6 +238,9 @@ impl BushelDiscoveryDrop {
         note: &DiscoveryNote,
         rng: &mut Xof,
     ) -> Result<([u32; SPILL_BUCKETS], [u8; DISCOVERY_ROW_BYTES]), DeadDropError> {
+        if !note.valid_in_epoch(epoch) {
+            return Err(DeadDropError::BadParams("courier ticket belongs to another epoch"));
+        }
         let buckets = self.spill_buckets(epoch, n_buckets);
         let bucket = buckets[0];
         let mut row = [0u8; DISCOVERY_ROW_BYTES];
@@ -252,7 +272,9 @@ impl BushelDiscoveryDrop {
                         Tag::from_slice(&row[ROW_SALT + DISCOVERY_ROW_PLAIN..]),
                     )
                     .ok()?;
-                DiscoveryNote::decode(&plain)
+                let note = DiscoveryNote::decode(&plain);
+                plain.zeroize();
+                note.filter(|n| n.valid_in_epoch(epoch))
             })
             .collect()
     }

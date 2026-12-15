@@ -1,6 +1,10 @@
 //! Two distinct consumers of the same unmodified Dragon's Breath transport.
 //! Test identities and a local ledger mirror. Neither the directory nor its
 //! receipt attests to settlement. Only the encrypted objects travel over TCP.
+#[path = "support/observer.rs"]
+mod observer;
+#[path = "support/watch_authority.rs"]
+mod watch_authority;
 use dragons_breath_condenser::{
     dead_drop::{os_rng, Board, EpochBoardManager, SLOT_HEADER},
     dead_drop_net::{
@@ -8,6 +12,7 @@ use dragons_breath_condenser::{
         ReplicaTokens, Ticket, SEAL_OVERHEAD,
     },
 };
+use dreggference_sdk::delegated_watch::{DelegatedWatch, OBSERVE, REQUEST_COLLECTION};
 use dreggference_sdk::{
     dreggfi_router::{
         seal_dreggfi_joinsplit_memo, ChainDomain, ChainShieldedPool, DreggFiClientWallet,
@@ -26,6 +31,7 @@ use std::{
     sync::Arc,
     thread,
 };
+use watch_authority::{authority, delegate, now, setup, TARGET, WATCHER};
 
 // Use one fixed size for both roles, including on the posting leg. Each
 // recipient already knows the expected type and length from the agreement.
@@ -46,21 +52,31 @@ fn object(body: &[u8], expected: usize) -> Option<&[u8]> {
 fn wallet(id: u8) -> DreggFiClientWallet {
     DreggFiClientWallet::from_webauthn_prf([id; 32], None).unwrap()
 }
-fn replica(t: ReplicaTokens) -> SocketAddr {
+fn replica(t: ReplicaTokens) -> (SocketAddr, Arc<Replica>) {
     let server = Replica::new(Board::new(7, 64, SLOT).unwrap(), None)
+        .with_discovery(16, 4)
+        .unwrap()
         .with_admin_tokens(t.admin, t.sync)
         .unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    thread::spawn(move || Arc::new(server).serve(listener).unwrap());
-    addr
+    let server = Arc::new(server);
+    let bg = server.clone();
+    thread::spawn(move || bg.serve(listener).unwrap());
+    (addr, server)
 }
 
 // The test controls the directory root and both custody fixtures. A
 // production caller must authenticate these independently of the mirror.
-fn address_watch_ticket(ticket: &Ticket) -> Vec<u8> {
+fn address_watch_ticket<
+    T,
+    F: FnOnce(&dreggference_sdk::dreggfi_router::WalletPublicDescriptor) -> (Ticket, T),
+>(
+    post: F,
+) -> (Vec<u8>, T) {
     use dark_pouw::{stream_reinspire::BsgsSubringConfig, xof::SeedSource};
     use dregg_onion::hornet::{AffineSurbMode, ClientCircuit, RelayNode, SURB_E2E_TAG_LEN};
+    use dreggference_sdk::named_recipient::{ContactError, ContactPin};
     use dreggference_sdk::oblivious_naming::{
         derive_owner_auth_root, EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode,
         ObliviousDirectory, OnlinePirResolution, PetnameBook, SealedAddressDelivery,
@@ -110,21 +126,25 @@ fn address_watch_ticket(ticket: &Ticket) -> Vec<u8> {
         EpochPirMirror::compile_snapshot(&dir, cfg, 3, crs, &SeedSource::OsEntropy).unwrap();
     let mut client = EpochPirClient::new(cfg, crs, &SeedSource::OsEntropy).unwrap();
     let (gap, records) = mirror.prestage_client(&client).unwrap();
-    let mut resolve = |book: &mut PetnameBook| {
-        UnifiedAddressResolver::resolve_and_seal(
+    let mut resolve = |book: &mut PetnameBook, petname: &str, id, era| {
+        UnifiedAddressResolver::resolve_pinned_wallet(
             book,
+            ContactPin {
+                petname,
+                dir_id: id,
+                guardian_policy_root: [0; 32],
+                directory_scope: [61; 32],
+            },
             &mode,
-            &ticket.to_bytes(),
-            Some(OnlinePirResolution {
+            era,
+            OnlinePirResolution {
                 client: &mut client,
                 mirror: &mirror,
                 prestaged_gap: &gap,
                 prestaged_record: &records,
                 trusted_root: &trusted_root,
                 scoped_public_reader: None,
-            }),
-            None,
-            None,
+            },
         )
     };
     let mut book = PetnameBook::new();
@@ -136,23 +156,74 @@ fn address_watch_ticket(ticket: &Ticket) -> Vec<u8> {
         0,
     )
     .unwrap();
-    assert!(resolve(&mut book).is_err());
+    let (old, old_head) = book.snapshot().unwrap();
+    let mut book = PetnameBook::restore(&old, old_head).unwrap();
+    let id = receiver.dir_id;
+    assert_eq!(
+        resolve(&mut book, "Keeper", id, 20).unwrap_err(),
+        ContactError::PinRejected
+    );
+    assert_eq!(
+        resolve(&mut book, "Stranger", id, 20).unwrap_err(),
+        ContactError::UnknownContact
+    );
+    assert_eq!(book.snapshot().unwrap().1, old_head);
+
     // Simulate explicit out-of-band confirmation, never automatic trust
     // in a directory reply that names a different owner.
     book.confirm_owner_rotation("Keeper", registry_owner(55), 0)
         .unwrap();
+    let rotated = book.snapshot().unwrap().1;
+    assert_eq!(
+        resolve(&mut book, "Keeper", wallet(56).descriptor().dir_id, 20).unwrap_err(),
+        ContactError::WrongKey
+    );
+    assert_eq!(
+        resolve(&mut book, "Keeper", id, 100).unwrap_err(),
+        ContactError::Expired
+    );
+    assert_eq!(book.snapshot().unwrap().1, rotated);
+    let verified = resolve(&mut book, "Keeper", id, 20).unwrap();
+    assert_eq!(verified, receiver);
+    let (bytes, head) = book.snapshot().unwrap();
+    assert!(PetnameBook::restore(&old, head).is_err());
+    let mut book = PetnameBook::restore(&bytes, head).unwrap();
+    assert_eq!(
+        book.get_by_petname("Keeper")
+            .unwrap()
+            .unwrap()
+            .last_verified_epoch,
+        trusted_root.epoch
+    );
+    let (ticket, state) = post(&verified);
+    let sealed = UnifiedAddressResolver::resolve_and_seal(
+        &mut book,
+        &mode,
+        &ticket.to_bytes(),
+        Some(OnlinePirResolution {
+            client: &mut client,
+            mirror: &mirror,
+            prestaged_gap: &gap,
+            prestaged_record: &records,
+            trusted_root: &trusted_root,
+            scoped_public_reader: None,
+        }),
+        None,
+        None,
+    )
+    .unwrap();
     let SealedAddressDelivery::DirectoryHitDrgDisc2 {
         resolved,
         pinned_petname,
         wire_bytes,
         ..
-    } = resolve(&mut book).unwrap()
+    } = sealed
     else {
         panic!("expected a registered watcher")
     };
     assert_eq!(pinned_petname.as_deref(), Some("Keeper"));
     assert_eq!(resolved.record, record);
-    wire_bytes
+    (wire_bytes, state)
 }
 
 #[test]
@@ -161,7 +232,15 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         admin: [i; 32],
         sync: [i + 10; 32],
     });
-    let replicas = tokens.map(replica);
+    use dragons_breath_condenser::{
+        dead_drop::{
+            discovery::{bucket_rows, BushelDiscoveryDrop, DiscoveryNote},
+            dpf_gen, xor_reconstruct,
+        },
+        dead_drop_net::DropDirectory,
+    };
+    let nodes = tokens.map(replica);
+    let replicas = nodes.each_ref().map(|(addr, _)| *addr);
     let mut pool = ChainShieldedPool::new(
         ChainDomain::Solana {
             cluster_genesis: [1; 32],
@@ -174,9 +253,17 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
     let scope = pool.pool_scope();
     let asset = [6; 32];
     let secret = [7; 32];
-    // Hand the recipients their private tickets and independent expectations.
-    // A real deployment needs an authenticated private channel for these.
-    let (terms, lease, watch_ticket, stale_pin, pin, pair_ticket, cms, memo) = {
+    // Existing authenticated directional channels for the two wallet owners.
+    let channel = |i: u8| BushelDiscoveryDrop::new(&[i; 32], b"market/settlement-to-owner/v1");
+    let (mut host, sender) = setup();
+    delegate(
+        &mut host,
+        &sender,
+        TARGET,
+        (1 << OBSERVE) | (1 << REQUEST_COLLECTION),
+        499,
+    );
+    let (terms, lease, watch_ticket, stale_pin, pin, cms, memo, mut controller, cap) = {
         let owners = [wallet(11).descriptor(), wallet(12).descriptor()];
         let mut payer = ShieldedPayWordPayer::new(
             [4; 32],
@@ -192,13 +279,17 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         let note = terms.channel_note(asset, 10, &secret, [1; 24]);
         pool.deposit_note(note).unwrap();
         let mut watch = ServiceWatch::new(&pool, scope, terms, &note, 0, &secret, 400).unwrap();
-        let receiver = wallet(55).descriptor();
-        let (_, stale_pin) = watch.seal_for(&receiver).unwrap();
+        let (_, stale_pin) = watch.seal_for(&wallet(55).descriptor()).unwrap();
         watch
             .accept(&payer.issue_tick(3).unwrap().to_wire_bytes())
             .unwrap();
-        let (encrypted, pin) = watch.seal_for(&receiver).unwrap();
-        let w = submit(replicas, &padded(&encrypted)).unwrap();
+        let (watch_ticket, (controller, pin, cap)) = address_watch_ticket(|receiver| {
+            let mut control =
+                DelegatedWatch::new(watch, authority(&host), receiver.clone()).unwrap();
+            let observation = control.observe(&host, &pool, now(410)).unwrap();
+            let ticket = submit(replicas, &padded(&observation.encrypted)).unwrap();
+            (ticket, (control, observation.pin, observation.capability))
+        });
         let notes = [
             terms.payee_proceeds_note(asset, 6, [2; 24]),
             terms.payer_refund_note(asset, 4, [1; 24]),
@@ -209,21 +300,27 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         let memo = pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]]);
         let pair = frames.concat();
         let p = submit(replicas, &padded(&pair)).unwrap();
-        eprintln!(
-            "watch {} B, pair {} B, ticket {} B, common slot {SLOT} B",
-            encrypted.len(),
-            pair.len(),
-            Ticket::BYTES
-        );
+        let context =
+            dreggference_wire::receipt::sha256(&[b"market/outputs/v1", &scope, &note.commitment()]);
+        let notice = DiscoveryNote::courier_ticket(context, memo, &p.to_bytes()).unwrap();
+        for i in [11, 12] {
+            let (buckets, row) = channel(i).seal_row(7, 16, &notice, &mut os_rng()).unwrap();
+            for (_, server) in &nodes {
+                server
+                    .directory_deposit_direct(DropDirectory::Notes, 7, &buckets, &row)
+                    .unwrap();
+            }
+        }
         (
             terms,
             note.commitment(),
-            address_watch_ticket(&w),
+            watch_ticket,
             stale_pin,
             pin,
-            p.to_bytes(),
             notes.map(|n| n.commitment()),
             memo,
+            controller,
+            cap,
         )
     };
     let envelope = NoteDiscoveryEnvelope::decode(&watch_ticket).unwrap();
@@ -264,6 +361,22 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         }
     );
 
+    // Opening the envelope grants no authority. Check the watcher's
+    // independent response against the outstanding call and current grant.
+    let message = authority(&host).collection_message(&cap, &pin);
+    let tag = sender.tag(WATCHER, &message).unwrap();
+    assert_eq!(
+        controller
+            .schedule(&mut host, &pool, now(410), &tag)
+            .unwrap(),
+        WatchAction::Collect {
+            ticks: 3,
+            amount: 6
+        }
+    );
+    assert!(controller
+        .schedule(&mut host, &pool, now(410), &tag)
+        .is_err());
     // The worker decides whether to collect. Simulate only the resulting
     // ordered public appends, including a competing append after sealing.
     let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
@@ -271,6 +384,27 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
     for cm in [lease, other.commitment(), cms[0], cms[1]] {
         tree.insert(cm).unwrap();
     }
+    let context = dreggference_wire::receipt::sha256(&[b"market/outputs/v1", &scope, &lease]);
+    let discover = |i| {
+        let ch = channel(i);
+        let mut notes = Vec::new();
+        for b in ch.spill_buckets(7, 16) {
+            let keys = dpf_gen(16, b as usize, &mut os_rng()).unwrap();
+            let [left, right] = [0, 1].map(|j| {
+                nodes[j]
+                    .1
+                    .directory_dpf_answer_direct(DropDirectory::Notes, 7, &keys[j])
+                    .unwrap()
+            });
+            assert_eq!(left.0, right.0);
+            let rows = bucket_rows(7, 4, &xor_reconstruct(&left.1, &right.1)).unwrap();
+            notes.extend(ch.open_bucket(7, ch.bucket(7, 16), &rows));
+        }
+        DiscoveryNote::select_courier(&notes, 7, context, memo).unwrap()
+    };
+    assert!(discover(55).is_none());
+    let pair_ticket = discover(11).unwrap();
+    assert!(discover(12).unwrap() == pair_ticket);
     let ticket = Ticket::from_bytes(&pair_ticket).unwrap();
     let sealed = get(&ticket).unwrap();
     assert_eq!(sealed.len(), SLOT - SLOT_HEADER);
