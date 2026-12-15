@@ -26,3 +26,36 @@ Use [Lair, Anchorcall and Powercall](portal-recursion.md) for policy, execution 
 * Compare [ZODA Y](../../dsig-v2/crates/dsig-binfield/src/zoda.rs) with the [row encoder](../../dsig-v2/crates/dsig-binfield/src/row_tree.rs) on the same public or encrypted matrix. Match the message transform, five skipped row steps, point order, padding and tree domains. Require identical sampled columns and dropout recovery. Count bytes exposed across **all** consumers. Reconstructing a private witness would defeat its hiding budget. A delivery acknowledgement alone also says nothing about computation correctness.
 * Measure recursion after closing child obligations. Allow deferred openings only if the root verifier can discharge them against the original commitments and a prover still holds the needed data. Compare static routing and shared dynamic link reductions on that same workload. Require an independent process with the book registry, public effect and receipt to verify after every child exits.
 * For late lattice carries, test consistency of the two separately timed commitments with the folded witness. Linear addition alone only binds the sum. Account for every cross term and norm message in the joint view before quoting a hiding proof size.
+
+## A test for forgetting
+
+Take a deterministic interface with a read operation and actions returning either a result and updated state, or a rejection leaving state unchanged. Specify the allowed actions, available public history and participant first. A wallet and a worker need different records for the same tab.
+
+* [ActionCut](ActionCut.lean) proves that preserving the view and each attempted action, including the projected successor, suffices for every finite adaptive client. The converse holds when the contract includes the projected successor. The order example shows why a balance alone loses the ability to request a refund at the right time.
+* [MinimalRecovery](MinimalRecovery.lean) compares only what clients can return. Identify two states if all such clients return the same result. The quotient itself supports the interface. Any exact representation has to distinguish at least those classes. This says nothing about the time to compute a representative, the size of a cryptographic proof or physical deletion of old records.
+* [ParticipantRecovery](ParticipantRecovery.lean) composes two independent machines. A client can check a tab total before deciding whether to request a refund, try a rejected action and come back later. The projected machine retains the tab tip and the pending deadline. This theorem does not allow a single action to debit both resources. A shared reservation would require its own joint transition.
+
+### What must survive
+
+| Interface | Sufficient under the modeled assumptions | Where the remaining information lives |
+| --- | --- | --- |
+| [Interchain refund](EscrowWindow.lean) | The wallet can look up the intent ID. A pending deadline suffices for the modeled decisions. | The origin ledger still holds the bound owner, asset, quantity, lifecycle and terms. Audit of when the request was submitted needs the timestamp. |
+| [Meter](MeterRecovery.lean) | Latest authenticated tick and corresponding chain word for live acceptance and gross bills, given the same terms | The authoritative settled tick and chain word determine what can be collected. Restart must preserve uncollected work. |
+| [Branch budget](BranchBudget.lean) | The frontier's remaining quantities and permissions for an accepted continuation | The transition checker still authenticates grants and topology. A separate host enforces exclusive consumption across competing continuations. |
+
+### Executable boundaries
+
+Run `docs/notes/check-recovery.sh` with the existing Lean projects built. The script also checks the [timing vectors](EscrowVectors.lean) against the Rust fixture. Reproduce the native checks with
+
+```sh
+export DSIG_THREADS=2
+cargo test --offline --locked -j2 -p dreggference-wire --lib -- interchain::tests
+cargo test --offline --locked -j2 -p dreggference-node --lib -- tab_resumed_from_partial_settlement compacted_voucher tab_journal::tests restarted_worker_restores_escrow_bill --test-threads=1
+cargo test --offline --locked -j2 -p dreggference-sdk --test funded_pool5 -- --nocapture
+```
+
+Two strict inequalities put the earliest possible finalization at expiry + 2 × grace + 2. Refuse funding if that time is unrepresentable. A request made later starts its own window and must still have a representable finish. After the window ends, a qualifying solver receipt can still win until a refund actually succeeds. A rejected host credit leaves the request live. The host must roll back its own partial writes. Finality remains an input to this model.
+
+The inference worker can restart from a compacted voucher spanning more than one live step limit. It reuses the SDK's bounded settlement checkpoints, stages the entire replay and keeps the previously paid frontier. Replaying a long chain still costs work proportional to its unclaimed length. The journal saves storage.
+
+The SDK auction host stages all encrypted deliveries before inserting either asset. It still handles clear amounts and assumes authentic external locks and recipients. The in-memory commit does not supply durable storage. A persistent host must commit memo availability, reserve consumption and new state together.
