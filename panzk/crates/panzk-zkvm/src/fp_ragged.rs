@@ -1,0 +1,199 @@
+//! Opt-in arithmetic differential against the native SemVM child bank.
+//! DWW_FP_BANK=1 checks every ragged slot and the residual contribution of
+//! the corresponding queries. The caller still supplies the system/shape,
+//! the public W,C evaluations and the total number of preceding queries.
+
+use crate::sem_vm::{SemOutcome, SemVmProgram};
+use dsig_binfield::{BinExt, BinTranscript, GF2_64, pcs::WordClaim, zk_masks::SparseQuery};
+use dsig_field::duplex::{with_duplex_tap, without_duplex_tap};
+use dsig_slab::Layout;
+use dsig_slab::carried_public::{
+    PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
+};
+use dsig_slab::hidden::{Coprocessor, Hid, HiddenProof, run_coprocessor_verifier};
+use dsig_slab::layout::ReservedLayout;
+use dsig_slab::word_ops::{RaggedSimdWordAndCo, RaggedSimdWordAndProof};
+
+fn limbs(x: BinExt) -> [u64; 5] {
+    x.0.map(|x| x.0)
+}
+
+fn extension(row: &[u64]) -> BinExt {
+    BinExt(core::array::from_fn(|i| GF2_64(row[i])))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_child(
+    mut before: BinTranscript,
+    mut pre_batch: BinTranscript,
+    co: &RaggedSimdWordAndCo<'_>,
+    layout: &Layout,
+    proof: &HiddenProof<RaggedSimdWordAndProof>,
+    queries: &[SparseQuery],
+    claims: &[(Vec<BinExt>, Hid)],
+    rhos: &[BinExt],
+    reserved: &ReservedLayout,
+    bank: &WordClaim,
+    state: [u64; 25],
+) {
+    // Recover the full multi-block τ draw on an isolated transcript.
+    // The registered SemVM entry uses 56 sends and one product.
+    const BASE: usize = 59;
+    const FIRST: usize = 4;
+    let start = before.pending_len();
+    let (ragged, tape) = with_duplex_tap(|| {
+        before.absorb_word(b"dsig-spine/zk/coprocessor", 1);
+        let (_, qs) = run_coprocessor_verifier(co, layout, proof, BASE, &mut before).unwrap();
+        before.align();
+        qs
+    });
+    let shape = co.hidden_shape(layout);
+    let k = co.num_regions();
+    let w = co.max_outer_vars();
+    let slots = shape.slots();
+    let end = FIRST + 1 + 3 * k;
+    assert_eq!(&ragged, &queries[FIRST..end]);
+    let ordinal = queries.len() - 1;
+    assert!(end <= ordinal);
+    let gamma_batch = without_duplex_tap(|| {
+        pre_batch.absorb_count(b"dsig-slab/claim-batch/v1", claims.len());
+        for (_, h) in claims {
+            pre_batch.absorb_ext(b"dsig-slab/claim-batch/value", &[h.c]);
+        }
+        pre_batch.challenge_ext()
+    });
+    let lambda = extension(&state);
+    let mut coeffs = vec![BinExt::ZERO; slots];
+    let mut others = BinExt::ZERO;
+    let mut power = BinExt::ONE;
+    for (i, q) in queries.iter().enumerate() {
+        if !(FIRST..end).contains(&i) {
+            others ^= q.value * power;
+        }
+        for &(slot, c) in &q.terms {
+            if (BASE..BASE + slots).contains(&slot) {
+                assert!((FIRST..end).contains(&i) || i == ordinal);
+                coeffs[slot - BASE] ^= power * c;
+            }
+        }
+        power *= lambda;
+    }
+    let terms: std::collections::HashMap<_, _> = bank.terms.iter().copied().collect();
+    assert_eq!(bank.terms.len(), terms.len());
+    for (i, &value) in coeffs.iter().enumerate() {
+        let mut c = value;
+        for j in 0..5 {
+            let at = reserved.bank_word_index(5 * (BASE + i) + j);
+            assert_eq!(terms.get(&at).copied().unwrap_or(BinExt::ZERO), c);
+            c = c.mul_y();
+        }
+    }
+
+    let inner_n: usize = co
+        .regions
+        .iter()
+        .map(|r| r.system.transparent_segment_vars())
+        .sum();
+    let mut arena = vec![
+        k as u64,
+        w as u64,
+        ordinal as u64,
+        rhos.len() as u64,
+        shape.sends as u64,
+        inner_n as u64,
+    ];
+    arena.extend(limbs(lambda));
+    arena.extend(limbs(gamma_batch));
+    arena.extend(limbs(bank.value ^ others));
+    arena.push(0);
+    arena.extend(rhos.iter().copied().flat_map(limbs));
+    let tau_words = (w + 1) * 5;
+    let blocks = tau_words.div_ceil(17);
+    arena.extend(tape.squeezed[..blocks].iter().flatten().take(tau_words));
+    let draws: Vec<_> = tape.squeezed[blocks..]
+        .iter()
+        .map(|d| extension(d))
+        .collect();
+    assert_eq!(draws.len(), w + 1 + inner_n + 1);
+    arena.extend(draws.iter().copied().flat_map(limbs));
+    let outer = &draws[..w];
+    let gamma = draws[w];
+    let mut cursor = w + 1;
+    // Match the native public matrix evaluators on the actual side
+    // coordinates, independently of the sparse terms and gate checks.
+    for region in &co.regions {
+        let n = region.system.transparent_segment_vars();
+        let inner = &draws[cursor..cursor + n];
+        cursor += n;
+        let wiring = WordSystemWiringOracle::new(region.system);
+        let constants = WordSystemConstOracle::new(region.system);
+        let mut wire = BinExt::ZERO;
+        let mut constant = BinExt::ZERO;
+        let mut weight = BinExt::ONE;
+        for side in 0..3 {
+            let mut point = outer[..6 + region.system.transparent_row_vars()].to_vec();
+            point.extend([BinExt::from_bit(side == 1), BinExt::from_bit(side == 2)]);
+            constant ^= weight * constants.eval(&point);
+            wire ^= weight * wiring.eval(&[inner, &point].concat());
+            weight *= gamma;
+        }
+        arena.extend([region.outer_vars() as u64, n as u64]);
+        arena.extend(limbs(wire));
+        arena.extend(limbs(constant));
+    }
+    assert_eq!(&tape.absorbed[start..start + 2], &[1, k as u64]);
+    assert_eq!(tape.absorbed.len() - start - 2, 5 * slots);
+    let messages = arena.len();
+    arena.extend_from_slice(&tape.absorbed[start + 2..]);
+    let coefficient_base = arena.len();
+    arena.extend(coeffs.into_iter().flat_map(limbs));
+    arena.resize((arena.len() + 4).next_multiple_of(2), 0);
+    let book =
+        SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/fp_ragged.sembook"))
+            .unwrap();
+    let execute = |a| {
+        book.execute(0, 0, 0, 1 << 20, [0; 4], a)
+            .unwrap()
+            .statement
+            .outcome
+    };
+    assert_eq!(execute(arena.clone()), SemOutcome::Ok);
+    // Change every class of contributing view independently on the
+    // small leaf, keeping the other equations fixed.
+    if k == 1 {
+        let tau = 22 + 5 * rhos.len();
+        let finals = messages + 15 * w;
+        let product = messages + 5 * shape.sends;
+        for word in [
+            2,
+            6,
+            11,
+            16,
+            22,
+            tau,
+            tau + 5 * (w + 1),
+            messages,
+            finals,
+            finals + 15,
+            product,
+            product + 5 * k,
+            product + 10 * k,
+            coefficient_base,
+            coefficient_base + 15 * w,
+            coefficient_base + 5 * (slots - 1),
+        ] {
+            let mut changed = arena.clone();
+            changed[word] ^= 1;
+            assert_eq!(
+                execute(changed),
+                SemOutcome::Trap,
+                "changed ragged word {word}"
+            );
+        }
+    }
+    eprintln!(
+        "fp ragged bank: regions={k} slots={slots} query_range={FIRST}..{end} total={} words={}",
+        ordinal + 1,
+        arena.len()
+    );
+}
