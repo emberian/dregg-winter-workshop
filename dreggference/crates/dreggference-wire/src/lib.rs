@@ -28,6 +28,8 @@ pub mod mldsa44;
 pub mod pay_channel;
 pub mod pool5;
 pub mod pool5_joinsplit;
+#[cfg(feature = "evm-proof")]
+pub mod evm_joinsplit;
 pub mod pool5_joinsplit_evm;
 pub mod pool5_payword;
 pub mod pool_spend;

@@ -248,7 +248,7 @@ impl Pool5JoinSplitEvmPublic {
 
     /// `DreggFiVault.eSpendStatementsRootAt4`: the digest the vault passes to its verifier.
     pub fn vault_spend_digest(&self) -> [u8; 32] {
-        let mut m = [0u8; 21 + 32 * 9 + 16 + 20 + 32];
+        let mut m = [0u8; EVM_SPEND_TAG.len() + 8 * 32 + 16 + 20 + 32];
         let mut at = 0usize;
         let mut put = |b: &[u8]| {
             m[at..at + b.len()].copy_from_slice(b);
@@ -266,6 +266,7 @@ impl Pool5JoinSplitEvmPublic {
         put(&self.pub_out.to_be_bytes());
         put(&self.recipient);
         put(&self.memo_hash);
+        debug_assert_eq!(at, m.len());
         keccak256(&m)
     }
 }
@@ -324,10 +325,38 @@ pub struct Pool5JoinSplitEvmWitness {
 pub type Pool5JoinSplitEvmStatementAndTrace =
     (Pool5JoinSplitEvmPublic, [EvmNote; 3], zeroize::Zeroizing<Vec<u64>>);
 
-/// Sequential word cursor of `pool5JoinSplitEvmM k256FlatHash jsFlatHash d`.
+// Matches Pool5JoinSplitEvm.Ports.physical. Each initial capacity is
+// shared with the constrained zero or the preceding output.
+const FULL: usize = pool5_js_evm_k256_slots(16);
+const SHORT: usize = 6;
+const ZERO: usize = pool5_js_evm_words(16) - FULL * KECCAK_F_SLOT_WORDS - SHORT * TSHAKE_SLOT_WORDS;
+const K_START: usize = ZERO + 1;
+const T_START: usize = K_START + FULL * 67;
+/// Actual depth-16 table length, before padding to 4096 words.
+pub const POOL5_JS_EVM_PORT_WORDS: usize = T_START + SHORT * 42;
+
+/// Ordered permutation ports and ordinary constraints emitted together by Lean.
+#[cfg(feature = "std")]
+pub fn pool5_js_evm_ports() -> &'static [u8] {
+    use std::io::Read;
+    static RAW: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    RAW.get_or_init(|| {
+        let gz = include_bytes!("../artifacts/pool5_joinsplit_evm_d16.jsp.gz");
+        let mut raw = Vec::new();
+        flate2::read::GzDecoder::new(&gz[..]).read_to_end(&mut raw)
+            .expect("embedded Lean JoinSplit ports");
+        raw
+    })
+}
+
+#[derive(Default)]
 #[cfg(feature = "alloc")]
 struct EvmTrace {
     w: zeroize::Zeroizing<Vec<u64>>,
+    compact: bool,
+    cursor: usize,
+    full: usize,
+    short: usize,
 }
 
 #[cfg(feature = "alloc")]
@@ -347,30 +376,62 @@ fn limbs_to_32(st: &[u64; 25]) -> [u8; 32] {
 #[cfg(feature = "alloc")]
 impl EvmTrace {
     fn push(&mut self, x: u64) {
-        self.w.push(x);
+        self.extend(&[x]);
+    }
+    fn extend(&mut self, words: &[u64]) {
+        if self.compact {
+            let end = self.cursor + words.len();
+            self.w[self.cursor..end].copy_from_slice(words);
+            self.cursor = end;
+        } else {
+            self.w.extend_from_slice(words);
+        }
     }
     fn push32(&mut self, v: &[u8; 32]) {
-        self.w.extend_from_slice(&words_of_32(v));
+        self.extend(&words_of_32(v));
     }
     fn push24(&mut self, v: &[u8; 24]) {
         for i in 0..3 {
-            self.w.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
+            self.push(u64::from_le_bytes(v[8 * i..8 * i + 8].try_into().unwrap()));
         }
     }
 
-    /// `turboShake1BlockW`: the 13 states of `Keccak-p[1600, 12]`.
+    /// Stream intermediate states. In the port layout only the rate,
+    /// full permutation midpoint and final state need fresh words.
+    fn permute(&mut self, st: &mut [u64; 25], full: bool) {
+        let rounds = if full { &RC[..] } else { &RC12[..] };
+        if !self.compact {
+            self.extend(st);
+            for &rc in rounds {
+                round(st, rc);
+                self.extend(st);
+            }
+            return;
+        }
+        let mut offset = if full {
+            self.full += 1;
+            K_START + (self.full - 1) * 67
+        } else {
+            self.short += 1;
+            T_START + (self.short - 1) * 42
+        };
+        self.w[offset..offset + 17].copy_from_slice(&st[..17]);
+        offset += 17;
+        for half in rounds.chunks_exact(12) {
+            for &rc in half {
+                round(st, rc);
+            }
+            self.w[offset..offset + 25].copy_from_slice(st);
+            offset += 25;
+        }
+    }
+
     fn tshake(&mut self, tag: &[u8], body: &[u8]) -> [u8; 32] {
         let mut st = absorb_one_block(tag, body);
-        self.w.extend_from_slice(&st);
-        for &rc in RC12.iter() {
-            round(&mut st, rc);
-            self.w.extend_from_slice(&st);
-        }
+        self.permute(&mut st, false);
         limbs_to_32(&st)
     }
 
-    /// `keccak256FlatW`: one 625-word slot per rate block (the input state, then the state after
-    /// each of the 24 rounds).
     fn keccak256(&mut self, msg: &[u8]) -> [u8; 32] {
         let blocks = msg.len() / 136 + 1;
         let mut padded = alloc::vec![0u8; 136 * blocks];
@@ -382,11 +443,7 @@ impl EvmTrace {
             for (j, limb) in blk.chunks_exact(8).enumerate() {
                 st[j] ^= u64::from_le_bytes(limb.try_into().unwrap());
             }
-            self.w.extend_from_slice(&st);
-            for &rc in RC.iter() {
-                round(&mut st, rc);
-                self.w.extend_from_slice(&st);
-            }
+            self.permute(&mut st, true);
         }
         let out = limbs_to_32(&st);
         debug_assert_eq!(out, keccak256(msg));
@@ -401,7 +458,7 @@ impl EvmTrace {
         let p24 = (x.rotate_right(24) ^ r8) & 0x00FF_0000_00FF_0000;
         let v = r8 ^ p56 ^ p40 ^ p24;
         debug_assert_eq!(v, x.swap_bytes());
-        self.w.extend_from_slice(&[p56, p40, p24, v]);
+        self.extend(&[p56, p40, p24, v]);
         v
     }
 
@@ -419,7 +476,7 @@ impl EvmTrace {
         let k = (c1 >> 63) != 0;
         let c2 = carry_word(a_hi, b_hi, k);
         let s_hi = a_hi.wrapping_add(b_hi).wrapping_add(u64::from(k));
-        self.w.extend_from_slice(&[c1, s_lo, c2, s_hi]);
+        self.extend(&[c1, s_lo, c2, s_hi]);
         (u128::from(s_hi) << 64) | u128::from(s_lo)
     }
 
@@ -427,14 +484,14 @@ impl EvmTrace {
     fn nonzero_mask(&mut self, x: u64) -> u64 {
         let c = carry_word(x, u64::MAX, false);
         let m = ((c as i64) >> 63) as u64;
-        self.w.extend_from_slice(&[c, m]);
+        self.extend(&[c, m]);
         m
     }
 
     /// `nonZero128MaskW`: `u, t`, then `isNonZeroMaskW t`.
     fn nonzero128_mask(&mut self, v: u128) -> u64 {
         let (hi, lo) = ((v >> 64) as u64, v as u64);
-        self.w.extend_from_slice(&[hi & lo, hi | lo]);
+        self.extend(&[hi & lo, hi | lo]);
         self.nonzero_mask(hi | lo)
     }
 }
@@ -444,6 +501,18 @@ impl Pool5JoinSplitEvmWitness {
     /// Check every statement invariant the circuit enforces, then build the statement, the output
     /// notes and the witness trace.
     pub fn build_statement_and_trace(&self) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
+        self.build_with_layout(false)
+    }
+
+    /// Depth-16 checkpointed witness for the mixed Keccak coprocessor.
+    pub fn build_port_trace(&self) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
+        if self.depth != 16 {
+            return Err(Pool5Error::InvalidDepth);
+        }
+        self.build_with_layout(true)
+    }
+
+    fn build_with_layout(&self, compact: bool) -> Result<Pool5JoinSplitEvmStatementAndTrace, Pool5Error> {
         if self.depth == 0 || self.depth > 31 {
             return Err(Pool5Error::InvalidDepth);
         }
@@ -503,7 +572,7 @@ impl Pool5JoinSplitEvmWitness {
         if in_sum != out_sum {
             return Err(Pool5Error::ConservationViolation);
         }
-        let (stmt, trace) = self.trace_unchecked();
+        let (stmt, trace) = self.trace_with_layout(compact);
         if stmt.nf0 == stmt.nf1 {
             return Err(Pool5Error::DuplicateNullifier);
         }
@@ -513,6 +582,10 @@ impl Pool5JoinSplitEvmWitness {
     /// The statement and trace computed from this witness as given, with no validity check: a
     /// witness that breaks an invariant yields a trace that violates the circuit's rows.
     pub fn trace_unchecked(&self) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
+        self.trace_with_layout(false)
+    }
+
+    fn trace_with_layout(&self, compact: bool) -> (Pool5JoinSplitEvmPublic, zeroize::Zeroizing<Vec<u64>>) {
         let mut nfs = [[0u8; 32]; 2];
         for (i, inp) in self.inputs.iter().enumerate() {
             let owner = pool5_owner_root(&pool5_pk_prf(&inp.sk_spend), &inp.guardian_policy_root);
@@ -537,10 +610,16 @@ impl Pool5JoinSplitEvmWitness {
         };
 
         let mut tr = EvmTrace {
-            w: zeroize::Zeroizing::new(Vec::with_capacity(pool5_js_evm_words(self.depth))),
+            w: zeroize::Zeroizing::new(if compact {
+                alloc::vec![0; POOL5_JS_EVM_PORT_WORDS]
+            } else {
+                Vec::with_capacity(pool5_js_evm_words(self.depth))
+            }),
+            compact,
+            ..Default::default()
         };
         // `allocEvmJsPub`, then `txAsset`:
-        tr.w.extend_from_slice(&stmt.public_words());
+        tr.extend(&stmt.public_words());
         tr.push32(&self.tx_asset);
 
         // `evmJsInputW` for inputs 0 and 1:
@@ -600,7 +679,7 @@ impl Pool5JoinSplitEvmWitness {
         // `assertNeqVec4 nf0 nf1`: `diff(4) + 4 * (carry, mask) + z01 + z23`.
         let (a, b) = (words_of_32(&nfs[0]), words_of_32(&nfs[1]));
         let diffs: [u64; 4] = core::array::from_fn(|k| a[k] ^ b[k]);
-        tr.w.extend_from_slice(&diffs);
+        tr.extend(&diffs);
         let mut masks = [0u64; 4];
         for k in 0..4 {
             masks[k] = tr.nonzero_mask(diffs[k]);
@@ -635,7 +714,11 @@ impl Pool5JoinSplitEvmWitness {
         tr.add128(o012, self.pub_out);
         tr.nonzero128_mask(self.pub_out);
 
-        debug_assert_eq!(tr.w.len(), pool5_js_evm_words(self.depth));
+        if compact {
+            assert_eq!((tr.cursor, tr.full, tr.short), (ZERO, FULL, SHORT));
+        } else {
+            debug_assert_eq!(tr.w.len(), pool5_js_evm_words(self.depth));
+        }
         (stmt, tr.w)
     }
 }
@@ -654,14 +737,29 @@ pub fn evm_path_root(cm: &[u8; 32], path: &[QuadStep]) -> [u8; 32] {
 /// Merkle path of every leaf.
 #[cfg(feature = "alloc")]
 pub fn evm_tree_paths(depth: usize, leaves: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<QuadStep>>) {
+    tree_paths(depth, leaves, leaves.len(), |i| i)
+}
+
+/// Rebuild only the requested paths from a committed prefix of NoteInserted logs.
+/// The caller compares the resulting root to the vault before proving.
+#[cfg(feature = "alloc")]
+pub fn evm_paths_at(leaves: &[[u8; 32]], indices: &[u32]) -> Option<([u8; 32], Vec<Vec<QuadStep>>)> {
+    if leaves.len() as u64 > 1 << 32 || indices.iter().any(|&i| i as usize >= leaves.len()) {
+        return None;
+    }
+    Some(tree_paths(16, leaves, indices.len(), |i| indices[i] as usize))
+}
+
+#[cfg(feature = "alloc")]
+fn tree_paths(depth: usize, leaves: &[[u8; 32]], count: usize, index: impl Fn(usize) -> usize) -> ([u8; 32], Vec<Vec<QuadStep>>) {
     let mut level: Vec<[u8; 32]> = leaves.to_vec();
     let mut zero = [0u8; 32];
-    let mut paths: Vec<Vec<QuadStep>> = alloc::vec![Vec::with_capacity(depth); leaves.len()];
+    let mut paths: Vec<Vec<QuadStep>> = alloc::vec![Vec::with_capacity(depth); count];
     for _ in 0..depth {
         let n = level.len().div_ceil(4).max(1);
         level.resize(4 * n, zero);
         for (i, path) in paths.iter_mut().enumerate() {
-            let idx = i >> (2 * path.len());
+            let idx = index(i) >> (2 * path.len());
             let base = idx & !3;
             let pos = (idx & 3) as u8;
             let mut siblings = [[0u8; 32]; 3];
@@ -775,7 +873,7 @@ mod tests {
     fn trace_sponge_is_keccak256_across_block_boundaries() {
         for len in [0usize, 1, 135, 136, 143, 271, 272] {
             let msg: Vec<u8> = (0..len).map(|i| (i * 7 + 3) as u8).collect();
-            let mut tr = EvmTrace { w: zeroize::Zeroizing::new(Vec::new()) };
+            let mut tr = EvmTrace::default();
             assert_eq!(tr.keccak256(&msg), oracle(&msg), "len {len}");
             assert_eq!(tr.w.len(), KECCAK_F_SLOT_WORDS * (len / 136 + 1));
         }
@@ -827,6 +925,47 @@ mod tests {
             pub_out,
             recipient: [0xDD; 20],
             memo_hash: [0xEE; 32],
+        }
+    }
+
+    #[test]
+    fn vault_spend_digest_matches_packed_abi() {
+        for amount in [0, (1u128 << 65) + 1] {
+            let (stmt, _, _) = witness(16, amount).build_port_trace().unwrap();
+            let fields = stmt.fields();
+            let mut packed = b"DRGPOOL5/EVM/SPEND/v1".to_vec();
+            packed.extend_from_slice(&fields[..8].concat());
+            packed.extend_from_slice(&fields[8][16..]);
+            packed.extend_from_slice(&fields[9][12..]);
+            packed.extend_from_slice(&fields[10]);
+            assert_eq!(packed.len(), 345);
+            assert_eq!(stmt.vault_spend_digest(), oracle(&packed));
+        }
+    }
+
+    #[test]
+    fn selected_paths_match_committed_prefix() {
+        let leaves: Vec<_> = (0..70).map(|i| [i; 32]).collect();
+        let (root, paths) = evm_tree_paths(16, &leaves[..65]);
+        let (got, selected) = evm_paths_at(&leaves[..65], &[64, 1]).unwrap();
+        assert_eq!(got, root);
+        assert_eq!(selected, [paths[64].clone(), paths[1].clone()]);
+        assert!(evm_paths_at(&leaves[..65], &[65]).is_none());
+        assert_ne!(evm_paths_at(&leaves, &[]).unwrap().0, root);
+    }
+
+    #[test]
+    fn port_trace_matches_flat_statement() {
+        assert!(witness(6, 0).build_port_trace().is_err());
+        for amount in [0, 1u128 << 65] {
+            let w = witness(16, amount);
+            let (flat, _, dense) = w.build_statement_and_trace().unwrap();
+            let (stmt, _, table) = w.build_port_trace().unwrap();
+            assert_eq!(flat, stmt);
+            assert_eq!(dense.len(), 29059);
+            assert_eq!(table.len(), 3926);
+            assert_eq!(table[ZERO], 0);
+            assert_eq!(&table[..44], &flat.public_words());
         }
     }
 
