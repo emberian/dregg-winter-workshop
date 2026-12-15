@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Register trusted SemVM statement references, compile once, append in isolated processes."""
 import argparse
+import hashlib
+import json
 import os
 import re
 from pathlib import Path
@@ -9,23 +11,78 @@ import subprocess
 import tempfile
 
 
+def payment_checkpoint(args, root, env):
+    """Run the same receiver with fresh proofs under a reproducible registration."""
+    fixture = Path(__file__).resolve().parents[1] / "panzk/crates/panzk-zkvm/tests/sem_payment"
+    pins = json.loads((fixture / "registration.json").read_text())
+
+    def check(path, expected):
+        if hashlib.sha256(path.read_bytes()).hexdigest() != expected:
+            raise SystemExit(f"Registration differs from receiver baseline: {path}")
+
+    check(fixture / "payment.sembook", pins["leaf_sha256"])
+    books = args.registry.resolve() if args.registry else root / "registry"
+    if args.registry is None:
+        grammars = []
+        for i, lines in enumerate(pins["grammars"]):
+            path = root / f"grammar{i}"
+            path.write_text("\n".join(lines) + "\n")
+            grammars.append(str(path))
+        subprocess.run([args.emitter.resolve(), "--positional", "--journal", books,
+                        ",".join(grammars), *pins["parent"]], env=env, check=True)
+    for name, expected in pins["registry_sha256"].items():
+        check(books / name, expected)
+    print("Checked payment book, recursive book and opening plans", flush=True)
+    if args.register_only:
+        return
+    for mode in ("native", "recursive"):
+        command = [args.binary.resolve(), "--exact", "--nocapture", "--test-threads=1"]
+        if mode == "recursive":
+            command.extend(["--ignored", "lair::tests::journal::recursive_payment_fork_and_resume"])
+        else:
+            command.append("lair::tests::journal::payment_fork_and_resume")
+        log = root / f"{mode}.log"
+        with log.open("x") as handle:
+            result = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT,
+                                    env=dict(env, DWW_FP_PCS_INLINE=books) if mode == "recursive" else env)
+        text = log.read_text()
+        if result.returncode or "test result: ok. 1 passed" not in text:
+            raise SystemExit(f"Failed {log}\n{text[-2000:]}")
+        if mode == "recursive" and re.findall(r"host_openings=(\d+) guest_openings=(\d+)", text) != [
+            ("0", "1"), ("0", "2")
+        ]:
+            raise SystemExit(f"Unexpected child opening placement in {log}")
+        for line in text.splitlines():
+            if any(k in line for k in ("endpoint proofs", "recursive receipts", "fp host ", "fp children=")):
+                detail = line.split(" ... ")[-1].removeprefix(mode + " ")
+                print(mode, detail, flush=True)
+
+
 def main():
     arg = argparse.ArgumentParser(description=__doc__)
     arg.add_argument("binary", type=Path, help="panzk-zkvm library test executable")
     arg.add_argument("emitter", type=Path, help="compiled FpPcs emitter")
-    arg.add_argument("items", type=Path, nargs="+", help="reference paths without .stmt/.svz/.sembook/.kind")
+    arg.add_argument("items", type=Path, nargs="*", help="reference paths without .stmt/.svz/.sembook/.kind")
+    arg.add_argument("--payment-checkpoint", action="store_true",
+                     help="use pinned payment registration and test signed Lair checkpoint publication")
     arg.add_argument("--parent", action="append", default=[], help="permitted predecessor bits/queries (repeatable)")
     arg.add_argument("--register-only", action="store_true", help="check references and produce verifier inputs")
     arg.add_argument("--independent", action="store_true",
                      help="one single-entry journal per input, under the same compiled checker")
     arg.add_argument("--registry", type=Path, help="reuse a trusted compiled directory instead of emitting")
     args = arg.parse_args()
+    if args.payment_checkpoint and (args.items or args.parent or args.independent):
+        arg.error("the payment checkpoint uses its own entries and parent schedule")
+    if not args.payment_checkpoint and not args.items:
+        arg.error("supply reference items or --payment-checkpoint")
     if not args.register_only and not args.independent and len(args.items) > 1 and not args.parent:
         arg.error("register predecessor routes with --parent bits/queries")
     root = Path(tempfile.mkdtemp(prefix="semvm-journal-"))
     print(f"Journal artifacts in {root}", flush=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DWW_", "DREGG_APPEND_"))}
     env.update(DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+    if args.payment_checkpoint:
+        return payment_checkpoint(args, root, env)
 
     def run(action, directory, **context):
         directory.mkdir(exist_ok=True)
