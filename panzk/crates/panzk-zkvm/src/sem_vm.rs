@@ -5864,7 +5864,7 @@ impl SemVmProgram {
         );
 
         #[cfg(test)]
-        query_tests::fp_pcs::check(&uplan, opening, aligned_duplex_state, &code_point_rho, batch_final_val, word_claim.as_ref());
+        query_tests::fp_pcs::check(&uplan, opening, aligned_duplex_state, &code_point_rho, batch_final_val, num_masks, word_claim.as_ref());
 
         // The book consumes the aligned prefix. Verify the host-only PCS
         // suffix immediately on this transcript without copying the proof.

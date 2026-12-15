@@ -12,10 +12,35 @@ open Dsig.ConcreteSecurity.BinPcsPlan (Row)
 
 set_option autoImplicit false
 
-/-- After the field advice come six words for value and count, six for
-the bank MLE and padding, then one six-word record per code-order term. -/
-def bankTerm (rid f0 pad : Nat) (fd : FdShape) : SemSrc :=
-    SP.regionC rid "uniform_bank_term" 1 10 do
+/-- Split r′ into a few short chunks. Region bankEq verifies every table
+entry from the transcript once. The final short table repeats its entries
+to keep the layout rectangular. -/
+def chunks (fd : FdShape) : Nat := (fd.wv + 7) / 8
+def chunkBits (fd : FdShape) : Nat := (fd.wv + chunks fd - 1) / chunks fd
+def chunkSize (fd : FdShape) : Nat := 2 ^ chunkBits fd
+
+def bankEq (rid : Nat) (fd : FdShape) : SemSrc :=
+    SP.regionC rid "uniform_bank_eq" 1 1 do
+  let one ← SP.const 1#64
+  let i ← SP.arg0
+  let count ← SP.arg1
+  let p ← SP.carryIn 0
+  for k in List.range (chunks fd) do
+    let offset := k * chunkBits fd
+    let mut eq ← SP.extConst 1
+    for j in List.range (min (chunkBits fd) (fd.wv - offset)) do
+      let r ← streamExt one (fd.rp (offset + j))
+      eq ← SP.extMul eq (← SP.extLin 1 [(r,0), (← bitE i j,0)])
+    let cell ← idx3 (← addC p (6 + 3 * k * chunkSize fd)) i
+    SP.trapIf (← valBad one cell eq)
+  let i1 ← SP.addK i 1#64
+  SP.callNext (← SP.ltu i1 count) (← SP.const (BitVec.ofNat 64 rid)) i1 count [p]
+
+/-- Each data row starts with a reserved pad. ReservedLayout consumes
+the remaining words in row order until the logical bank is exhausted.
+The committed code index places the row in the low f0 bits. -/
+def bankSlot (rid f0 pad : Nat) (fd : FdShape) : SemSrc :=
+    SP.regionC rid "uniform_bank_slot" 1 11 do
   let one ← SP.const 1#64
   let z ← SP.const 0#64
   let i ← SP.arg0
@@ -23,26 +48,34 @@ def bankTerm (rid f0 pad : Nat) (fd : FdShape) : SemSrc :=
   let p ← SP.carryIn 0
   let digest ← (List.range 4).mapM fun j => SP.carryIn (1+j)
   let acc ← SP.extFromWords (← (List.range 5).mapM fun j => SP.carryIn (5+j))
-  let record ← readCells one (← idx3 (← addC p 6) i) 3
-  let index := record.getD 0 z
-  let row ← SP.and index (← SP.const (BitVec.ofNat 64 (2^f0 - 1)))
-  let y ← SP.shr index f0.toUInt8
-  let valid ← SP.ltu row (← SP.const (BitVec.ofNat 64 (2^f0 - 16)))
-  SP.trapIf (← orAll [← SP.isZero valid, ← SP.neZero (← SP.shr index fd.wv.toUInt8),
-    ← SP.ltu y (← SP.const (BitVec.ofNat 64 (2^pad)))])
-  let mut term ← SP.extFromWords (record.drop 1)
-  for j in List.range fd.wv do
-    let r ← streamExt one (fd.rp j)
-    let b ← bitE index j
-    term ← SP.extMul term (← SP.extLin 1 [(r,0), (b,0)])
-  let next ← SP.extAdd acc term
-  let hashed := (← spongeState (digest ++ record) stmtDomain).take 4
+  let mut index ← SP.carryIn 10
+  let base ← addC p (6 + 3 * chunks fd * chunkSize fd)
+  let words ← arenaWordsDyn one (← SP.add (← SP.shl base 1) (← mul5SP i)) 5
+  let coeff ← SP.extFromWords words
+  let chunkMask ← SP.const (BitVec.ofNat 64 (chunkSize fd - 1))
+  let endCode ← SP.const (BitVec.ofNat 64 (2 ^ fd.wv))
+  let dataStart ← SP.const (BitVec.ofNat 64 (2 ^ (pad + f0)))
+  let y : Dsig.BinField.BinExt320 := Dsig.BinField.BinExt320.ofWords 0 1 0 0 0
+  let mut weights := []
+  for limb in List.range 5 do
+    let mut eq ← SP.extConst 1
+    for k in List.range (chunks fd) do
+      let key ← SP.and chunkMask (← SP.shr index (k * chunkBits fd).toUInt8)
+      let cell ← idx3 (← addC p (6 + 3 * k * chunkSize fd)) key
+      let part ← readVal one cell
+      eq ← if k = 0 then pure part else SP.extMul eq part
+    weights := (eq, 0, y ^ limb) :: weights
+    let next ← addC index (2 ^ f0)
+    let rollover ← SP.addK (← SP.add dataStart (← SP.sub next endCode)) 1#64
+    index ← SP.mux (← SP.ltu next endCode) next rollover
+  let next ← SP.extAdd acc (← SP.extMul coeff (← SP.extLinC 0 weights))
+  let hashed := (← spongeState (digest ++ words) stmtDomain).take 4
   let i1 ← SP.addK i 1#64
   let more ← SP.ltu i1 count
   let last ← SP.isZero more
   SP.trapIf (← SP.and last (← valBad last (← addC p 3) next))
   let out ← SP.callNext more (← SP.const (BitVec.ofNat 64 rid)) i1 count
-    ([p] ++ hashed ++ (← SP.extToWords next))
+    ([p] ++ hashed ++ (← SP.extToWords next) ++ [index])
   SP.mux more out (← SP.hashAlloc last (hashed.getD 0 z) (hashed.getD 1 z)
     (hashed.getD 2 z) (hashed.getD 3 z))
 
@@ -103,6 +136,8 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
   let fd := fdShape r p
   let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
   let bankId := 3 + 2*n + 8
+  let f0 := r.folds.headD 0
+  let capacity := (2 ^ f0 - 16) * (2 ^ (fd.wv - f0) - 2 ^ pad) / 5
   let entry := txEntrySrc p.lanes.length p.arena p.nq .merged (some (spCell p.arena n))
     fun sp kk ret => do
       let one ← SP.const 1#64
@@ -113,13 +148,16 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
       let bank ← addC pFC (la.fe + 3)
       let header ← readCells one bank 3
       let count := header.getD 5 z
-      SP.trapIf (← SP.or (← SP.isZero count) (← SP.neZero (← SP.shr count 32)))
-      let tag ← SP.const 0x314b4e4142504644#64
+      SP.trapIf (← SP.or (← SP.isZero count) (← SP.ltu (← SP.const (BitVec.ofNat 64 capacity)) count))
+      let tag ← SP.const 0x324b4e4142504644#64
       let initial := (← spongeState ([tag] ++ stmt ++ header) stmtDomain).take 4
-      SP.callC one (← SP.const (BitVec.ofNat 64 bankId)) z count
-        ([bank] ++ initial ++ List.replicate 5 z)
+      let _ ← SP.callC one (← SP.const (BitVec.ofNat 64 bankId)) z
+        (← SP.const (BitVec.ofNat 64 (chunkSize fd))) [bank]
+      let start ← SP.const (BitVec.ofNat 64 (2 ^ (pad + f0)))
+      SP.callC one (← SP.const (BitVec.ofNat 64 (bankId + 1))) z count
+        ([bank] ++ initial ++ List.replicate 5 z ++ [start])
   { old with srcs := entry :: (old.srcs.tail.dropLast ++
-    [bankFin (bankId - 1) fd la, bankTerm bankId (r.folds.headD 0) pad fd]) }
+    [bankFin (bankId - 1) fd la, bankEq bankId fd, bankSlot (bankId+1) f0 pad fd]) }
 
 /-- Compile one native descriptor. The caller checks the descriptor
 digest against the native parameters, including tag and query count. -/
