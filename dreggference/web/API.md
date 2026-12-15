@@ -9,6 +9,7 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
 ```json
 {
   "network": "solana-devnet",
+  "min_security_tier": "Everyday80",
   "rpc_url": "https://api.devnet.solana.com",
   "dreggfi_program_id": "base58",
   "dsig_verifier_program_id": "base58",
@@ -43,6 +44,11 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
 ```
 
 `pqtlsn_committee` is the daemon's pinned notary committee (from `config.json`, or a `(2, 3)` devnet committee whose seat seeds are `0600` keyfiles in the state directory). `cross_layer_spent_l1_nullifiers` counts `DRGPOOL5` note nullifiers spent by settlements that never reach `DRGPOOL5`.
+
+`min_security_tier` is the relay floor for both Pool5 sends and swap funding.
+The demo prefers `Everyday80` and supports explicit `Standard128`. Missing
+floor metadata defaults to Standard128 in the browser. Both requests include
+the actual tier returned by the prover. PoI has a separate Qrom128 pin.
 
 `asset_id` may be omitted when `mint` encodes the same 32 bytes. `current_slot` may be omitted when `rpc_url` supports `getSlot`. `recent_txs` entries use `tx_signature` and an optional `kind`.
 
@@ -176,7 +182,7 @@ The request contains public owner/receive handles, human-readable asset keys, ca
   "fill_secret": "64 hex digits",
   "coreceipt_proof": {
     "depth": 12,
-    "security_tier": "Standard128",
+    "security_tier": "Everyday80",
     "vk_digest": "64 hex digits",
     "statements_root": "64 hex digits",
     "batch_count": 1,
@@ -208,7 +214,7 @@ are still required.
 {
   "joinsplit": {
     "depth": 12,
-    "security_tier": "Standard128",
+    "security_tier": "Everyday80",
     "vk_digest": "64 hex digits",
     "statements_root": "64 hex digits",
     "batch_count": 1,

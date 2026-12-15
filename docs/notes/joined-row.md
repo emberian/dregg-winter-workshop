@@ -1,5 +1,13 @@
 # One payment fixture through the EVM row opening
 
+## Everyday80 demo
+
+The default row generator now uses Everyday80. Set `DREGG_ROW_TIER=Standard128` for the control below, keeping the same setting across Rust and Python. Use a separate `ROW_FIXTURES` directory for each profile.
+
+Seed 25 took 8,975,130 gas for the opening and 4,211,791 for the scalar consumer. With 1,567,544 intrinsic and a 167,749 settlement proxy the estimated subtotal is 14,922,214. Upstream state, initial scalar and weights still come from Rust. The [whole-system report](../foundations/workshop-report-dec15.md) compares the remaining budgets.
+
+## Standard128 control
+
 The depth-16, two-input, three-output Rust JoinSplit now produces a proof whose actual tree, transcript suffix, folded columns and projection pass one joined Forge instrument. It costs **9,825,412 execution gas** on seed 25. This is a partial verifier. It cannot authorize a payment.
 
 | Same execution, in order | Gas |

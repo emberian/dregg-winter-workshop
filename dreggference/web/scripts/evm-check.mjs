@@ -7,6 +7,9 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
+const standard = process.argv.includes("--standard128");
+const schedule = standard ? "quarter" : "quarter-everyday";
+const tier = standard ? "Standard128" : "Everyday80";
 const fillOnly = process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
 if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
@@ -119,7 +122,10 @@ async function browserChecks(send, descriptor, deploy) {
     });
     await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/#lab`);
     await page.getByRole("tab", {name:/Browser Prover/}).click();
-    await page.locator("#prover-bench-workload").selectOption("evm-transfer-quarter");
+    const workloads = page.locator("#prover-bench-workload");
+    assert.equal(await workloads.inputValue(), "js-1-12");
+    await workloads.selectOption("evm-transfer-" + schedule);
+    assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
     const owner = await page.evaluate(async ({fixtureByte, terms}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
@@ -182,7 +188,7 @@ async function browserChecks(send, descriptor, deploy) {
   const [event] = events;
   const publishGas = await send(sig("commitRoot()"));
   await deposit(3); // unpublished tail must not affect either path
-  const result = await page.evaluate(async ({address, event, payee}) => {
+  const result = await page.evaluate(async ({address, event, payee, schedule}) => {
     const { readEvmSnapshot, recoverEvmTargetNote } = await import("/src/evm-snapshot.ts");
     const { bytesToHex, randomBytes } = await import("/src/encoding.ts");
     const { vault, ownerRoot } = window.fixture;
@@ -223,10 +229,10 @@ async function browserChecks(send, descriptor, deploy) {
         inputs: s.paths.map((path, index) => ({ index, path, note:index === 0 ? note(100n,1) : received.note })),
         outputs:[{...note(150n,4), ownerRoot:new Uint8Array(payee)},note(45n,5),note(5n,6)],
         recipient:new Uint8Array(20), withdrawal:0n, memoHash: randomBytes(32),
-      }, "quarter");
+      }, schedule);
       return {recoveryMs, proofMs:performance.now()-proofStart, statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
     } finally { await vault.clear(); vault.dispose(); }
-  }, {address:to, event, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
+  }, {address:to, event, schedule, payee:Array.from(Buffer.from(recipient.owner, "hex"))});
   const data = sig("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))") + result.statement.slice(64);
   assert.equal(await rpc("eth_call", {to,data}, "latest"), result.digest);
   assert.ok(result.bytes <= 96200);
@@ -234,19 +240,27 @@ async function browserChecks(send, descriptor, deploy) {
   assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
   // Independently reconstruct the JSP2 transcript input inside the EVM.
   // The raw statement result cannot be used as a vault receipt.
-  const front = await deploy("Jsp2Statement");
+  const front = await deploy(standard ? "Jsp2Statement" : "Jsp2StatementEveryday");
   const vk = descriptor;
   const envelope = result.statement + result.proof;
   const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
     + word(96) + tail(envelope);
   const statement = await rpc("eth_call", {to:front, data:input}, "latest");
+  // Each front pins both the outer tag and the binary slab profile.
+  for (const [index, delta] of [[3, 0x51 ^ 0x45], [21_672 + 8, 1]]) {
+    const altered = Buffer.from(input.slice(2), "hex");
+    altered[132 + 352 + index] ^= delta;
+    await assert.rejects(() => rpc("eth_call", {to:front, data:"0x" + altered.toString("hex")}, "latest"), /revert/i);
+  }
   assert.equal(statement.length, 2 + 509 * 2);
   assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
-  console.log(JSON.stringify({chrome:browser.version(), syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
+  console.log(JSON.stringify({chrome:browser.version(), tier, schedule, syntheticSolanaOrigin:true, reopened:true, independentPayee:true, depositGas, depositPublishGas,
     fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,
     verifiedDigest:result.digest, proofBytes:result.bytes, settled:false}));
   if (fillOnly) return;
-  for (const [action, schedule] of [["transfer","quarter"],["transfer","small"],["transfer","fast"],["single","quarter"],["fee","quarter"],["withdraw","quarter"]]) {
+  const runs = ["transfer","single","fee","withdraw"].map(action => [action,schedule]);
+  if (standard) runs.push(["transfer","small"],["transfer","fast"]);
+  for (const [action, schedule] of runs) {
     const report = await page.evaluate(async ({action,schedule,threads}) => {
       const {runProverBench} = await import("/src/prover-bench.ts");
       return runProverBench({workload:{kind:"evm",action,schedule},threads,repetitions:action==="transfer"?3:1});

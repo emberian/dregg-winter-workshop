@@ -15,7 +15,7 @@ positions satisfies both claims. The external inputs to the calculation are
   list bound by pairwise intersection
 * per candidate, at most two roots for the mixed check (one for the separate
   word challenge), 319 for ring switching and two per sumcheck round
-* the final row fixed before 58 (full) or 56 (projected) uniform independent draws, with
+* the final row fixed before 58 (full) or 42/56 (projected) uniform independent draws, with
   replacement, and full authentication even for reconstructed symbols
 * for the QROM statement only, a round-by-round reduction with nine bits of
   credit on sampling alone for 18 grinding bits, and the project's CDHZ25
@@ -143,6 +143,22 @@ on the wire while encoding 512 values does not justify the degree bound.
 -/
 
 def projected : Plan := ⟨512 - (128 - 72) - 1, 10973, 106, 56⟩
+
+/-- Everyday80 row experiment. Only the draw count changes here.
+This is an interactive opening bound before credit for grinding. -/
+def everyday : Plan := { projected with queries := 42 }
+
+theorem everyday_numerical :
+    everyday.valid ∧ everyday.budget 0 ≤ Frac.twoNeg 192 ∧
+    Frac.twoNeg 192 < ({ everyday with queries := 41 } : Plan).sampling := by decide +kernel
+
+theorem everyday_interactive_bound {fold checks sample acceptance : Frac}
+    (hf : fold ≤ everyday.foldError) (hc : checks ≤ everyday.checksError)
+    (hs : sample ≤ everyday.sampling) (hunion : acceptance ≤ fold + checks + sample) :
+    acceptance ≤ Frac.twoNeg 192 :=
+  Frac.le_trans (everyday.interactive_le hf hc hs hunion) everyday_numerical.2.1
+
+#assert_std_axioms everyday_numerical everyday_interactive_bound
 
 theorem projected_parameters :
     projected.degree = 455 ∧ projected.valid ∧ projected.listBound = 2437 ∧

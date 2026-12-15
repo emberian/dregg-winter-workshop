@@ -13,7 +13,7 @@ import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } fr
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
-  makeStandardNote, spendProofToJson, WALLET_PROOF_TIER,
+  makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
   DiscoveredNote, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
@@ -142,8 +142,18 @@ function updateNetworkPresence(online: boolean): void {
   document.querySelectorAll(".live-tag .status-dot").forEach((dot) => { dot.className = `status-dot ${online ? "online" : "offline"}`; });
 }
 
+function spendTier() {
+  return walletProofTier(network?.raw.min_security_tier, input("require-standard").checked);
+}
+
+function renderTier(): void {
+  const label = network ? (spendTier() === 1 ? "Everyday80" : "Standard128") : "Waiting for relay";
+  setText("spend-tier", label);
+}
+
 function renderNetwork(): void {
   if (!network) return;
+  renderTier();
   setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
   byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
   setText("hero-leaf-count", network.leafCount.toLocaleString());
@@ -190,7 +200,9 @@ function renderRecentTransactions(): void {
 
 async function refreshStatus(showError = false): Promise<boolean> {
   try {
-    network = readNetworkStatus(await api.status());
+    const status = readNetworkStatus(await api.status());
+    walletProofTier(status.raw.min_security_tier, false);
+    network = status;
     updateNetworkPresence(true);
     renderNetwork();
     cipherclerk.emit("status", { network: network.network, leafCount: network.leafCount });
@@ -504,9 +516,10 @@ async function swap(event: SubmitEvent): Promise<void> {
     const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
     const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
     const proof = await activeVault.proveCoReceipt({
-      depth, tier: WALLET_PROOF_TIER, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
+      depth, tier: spendTier(), poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
       orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
     });
+    if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the order.");
     submitted = true;
     const response = await api.swap({
       ownerRoot5: bytesToHex(activeDescriptor.ownerRoot),
@@ -604,7 +617,7 @@ async function send(event: SubmitEvent): Promise<void> {
     const activeBusSalts = busSalts;
     const joinSplitStarted = performance.now();
     const proof = await activeVault.proveJoinSplit({
-      depth, tier: WALLET_PROOF_TIER, poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
+      depth, tier: spendTier(), poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
       outNotes: [out0, out1], recipient: new Uint8Array(32), relayer: network.relayer,
       relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
     });
@@ -634,6 +647,7 @@ async function send(event: SubmitEvent): Promise<void> {
     const poiMs = performance.now() - poiStarted;
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
     if (descriptor !== session) return;
+    if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
     input("send-reference").value = bytesToHex(proof.memoHash);
     byId<HTMLDetailsElement>("send-lookup").open = true;
     setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
@@ -830,6 +844,7 @@ async function exportAuditKey(event: SubmitEvent): Promise<void> {
   }
 }
 
+input("require-standard").addEventListener("change", renderTier);
 button("create-passkey").addEventListener("click", () => void unlock("create"));
 button("unlock-passkey").addEventListener("click", () => void unlock("existing"));
 button("demo-passkey").addEventListener("click", () => void unlock("demo"));

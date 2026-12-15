@@ -20,30 +20,35 @@ use dsig_slab::{
 };
 use zeroize::Zeroizing;
 
-/// Same Standard128 target and 18-bit grinding as the default. A larger
-/// evaluation domain trades prover time and memory for a smaller opening.
+/// Everyday80 is the demo default. Fast, Small and Quarter pin Standard128.
 #[derive(Clone, Copy, Debug, Default)]
 pub enum Schedule {
-    #[default]
     Fast,
     Small,
     /// Same opening as Small, with six-round permutation checkpoints.
     Quarter,
+    #[default]
+    QuarterEveryday,
 }
 
 impl Schedule {
+    fn profile(self) -> BinZkProfile {
+        if matches!(self, Self::QuarterEveryday) { BinZkProfile::Everyday80 } else { PROFILE }
+    }
+
     fn tag(self) -> &'static [u8] {
         match self {
             Self::Fast | Self::Small => b"JSPF",
             Self::Quarter => b"JSPQ",
+            Self::QuarterEveryday => b"JSPE",
         }
     }
 
     fn params(self) -> Option<BinPcsParams> {
         match self {
             Self::Fast => None,
-            Self::Small | Self::Quarter => Some(
-                BinPcsParams::new_with_schedule(20, 9, vec![6], 8, dsig_slab::zk::uniform_target(PROFILE), 18)
+            Self::Small | Self::Quarter | Self::QuarterEveryday => Some(
+                BinPcsParams::new_with_schedule(20, 9, vec![6], 8, dsig_slab::zk::uniform_target(self.profile()), 18)
                     .expect("pinned PCS schedule"),
             ),
         }
@@ -52,7 +57,7 @@ impl Schedule {
     fn wire(self) -> dsig_binfield::pcs::FiberWire {
         match self {
             Self::Fast => dsig_binfield::pcs::FiberWire::Full,
-            Self::Small | Self::Quarter => dsig_binfield::pcs::FiberWire::Reduced,
+            Self::Small | Self::Quarter | Self::QuarterEveryday => dsig_binfield::pcs::FiberWire::Reduced,
         }
     }
 
@@ -61,6 +66,7 @@ impl Schedule {
             Self::Fast => DOMAIN,
             Self::Small => b"DRGPOOL5/EVM/PORTS/d16/small/v1",
             Self::Quarter => b"DRGPOOL5/EVM/PORTS/d16/quarter/v1",
+            Self::QuarterEveryday => b"DRGPOOL5/EVM/PORTS/d16/quarter/everyday/v1",
         }
     }
 }
@@ -78,7 +84,7 @@ struct Relation {
 impl Relation {
     // Verifier-owned Lean artifact. No port addresses come from the proof.
     fn load(schedule: Schedule) -> Self {
-        let quarter = matches!(schedule, Schedule::Quarter);
+        let quarter = matches!(schedule, Schedule::Quarter | Schedule::QuarterEveryday);
         let (raw, magic, words) = if quarter {
             (pool5_js_evm_quarter_ports(), b"JSP2", POOL5_JS_EVM_QUARTER_WORDS)
         } else {
@@ -144,10 +150,10 @@ impl Relation {
     }
 }
 
-/// Build a native Standard128 proof with fresh OS randomness (fast schedule).
+/// Build an Everyday80 Quarter proof with fresh OS randomness.
 pub fn prove(witness: &Witness) -> Result<(Public, Vec<u8>), String> {
     let mut rng = XofRng::from_os().map_err(|e| e.to_string())?;
-    prove_with_rng(witness, Schedule::Fast, &mut rng)
+    prove_with_rng(witness, Schedule::default(), &mut rng)
 }
 
 /// Browser callers supply fresh Web Crypto randomness for each invocation.
@@ -157,7 +163,7 @@ pub fn prove_with_entropy(witness: &Witness, schedule: Schedule, seed: [u8; 32])
 
 fn prove_with_rng(witness: &Witness, schedule: Schedule, rng: &mut XofRng) -> Result<(Public, Vec<u8>), String> {
     let (public, _, table) = match schedule {
-        Schedule::Quarter => witness.build_quarter_trace(),
+        Schedule::Quarter | Schedule::QuarterEveryday => witness.build_quarter_trace(),
         _ => witness.build_port_trace(),
     }.map_err(|e| format!("{e:?}"))?;
     Ok((public, prove_table(&public, &table, schedule, rng)?))
@@ -172,36 +178,30 @@ fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut Xof
 #[derive(Clone, Copy)]
 enum Protocol {
     Uniform(Schedule),
-    #[cfg(all(test, feature = "evm-fixtures"))]
-    QuarterEveryday,
     #[cfg(all(test, feature = "row-lab"))]
-    RowLab(&'static [u8]),
+    RowLab(Schedule, &'static [u8]),
 }
 
 impl Protocol {
     fn transcript(self, domain: &[u8]) -> BinTranscript {
         #[cfg(all(test, feature = "row-lab"))]
-        if matches!(self, Self::RowLab(_)) {
+        if matches!(self, Self::RowLab(..)) {
             return BinTranscript::new_evm(domain);
         }
         BinTranscript::new(domain)
     }
 
     fn profile(self) -> BinZkProfile {
-        #[cfg(all(test, feature = "evm-fixtures"))]
-        if matches!(self, Self::QuarterEveryday) {
-            return BinZkProfile::Everyday80;
-        }
-        PROFILE
+        self.envelope().0.profile()
     }
 
     fn envelope(self) -> (Schedule, &'static [u8], &'static [u8]) {
         match self {
-            #[cfg(all(test, feature = "evm-fixtures"))]
-            Self::QuarterEveryday => (Schedule::Quarter, b"JSPE", b"quarter/everyday/measurement"),
             Self::Uniform(s) => (s, s.tag(), s.domain()),
             #[cfg(all(test, feature = "row-lab"))]
-            Self::RowLab(domain) => (Schedule::Quarter, b"JSPQR56", domain),
+            Self::RowLab(Schedule::QuarterEveryday, domain) => (Schedule::QuarterEveryday, b"JSPER42", domain),
+            #[cfg(all(test, feature = "row-lab"))]
+            Self::RowLab(s, domain) => (s, b"JSPQR56", domain),
         }
     }
 }
@@ -215,11 +215,9 @@ fn prove_table_with_params(
 ) -> Result<Vec<u8>, String> {
     let (schedule, tag, domain) = protocol.envelope();
     let commit = match protocol {
-        #[cfg(all(test, feature = "evm-fixtures"))]
-        Protocol::QuarterEveryday => ZkSlabProver::commit_uniform_with_params,
         Protocol::Uniform(_) => ZkSlabProver::commit_uniform_with_params,
         #[cfg(all(test, feature = "row-lab"))]
-        Protocol::RowLab(_) => ZkSlabProver::commit_row_lab,
+        Protocol::RowLab(..) => ZkSlabProver::commit_row_lab,
     };
     let relation = Relation::load(schedule);
     relation
@@ -271,7 +269,7 @@ fn prove_table_with_params(
 /// Check the complete native relation against an independently supplied statement.
 /// The caller is responsible for checking vault state (known root, fresh nullifiers).
 pub fn verify(public: &Public, bytes: &[u8]) -> bool {
-    verify_with_schedule(public, bytes, Schedule::Fast)
+    verify_with_schedule(public, bytes, Schedule::default())
 }
 
 pub fn verify_with_schedule(public: &Public, bytes: &[u8], schedule: Schedule) -> bool {
@@ -280,7 +278,7 @@ pub fn verify_with_schedule(public: &Public, bytes: &[u8], schedule: Schedule) -
         > match schedule {
             Schedule::Fast => 256 * 1024,
             Schedule::Small => 108_040,
-            Schedule::Quarter => 96_200,
+            Schedule::Quarter | Schedule::QuarterEveryday => 96_200,
         }
     {
         return false;
@@ -297,11 +295,9 @@ fn verify_with_params(
 ) -> Option<()> {
     let (schedule, tag, domain) = protocol.envelope();
     let verifier = match protocol {
-        #[cfg(all(test, feature = "evm-fixtures"))]
-        Protocol::QuarterEveryday => ZkSlabVerifier::new_uniform_with_params,
         Protocol::Uniform(_) => ZkSlabVerifier::new_uniform_with_params,
         #[cfg(all(test, feature = "row-lab"))]
-        Protocol::RowLab(_) => ZkSlabVerifier::new_row_lab,
+        Protocol::RowLab(..) => ZkSlabVerifier::new_row_lab,
     };
     let mut r = Reader::new(bytes);
     r.tag(tag)?;
@@ -328,7 +324,7 @@ fn verify_with_params(
     v.run_hidden(&plan.wiring, &wiring, &mut t).ok()?;
     v.run_hidden(&co, &hash, &mut t).ok()?;
     #[cfg(all(test, feature = "row-lab"))]
-    if matches!(protocol, Protocol::RowLab(_)) {
+    if matches!(protocol, Protocol::RowLab(..)) {
         v.finish_with_rows(&opening, schedule.wire(), &mut t, |rows| {
             if let Some(dir) = std::env::var_os("ROW_FIXTURES") {
                 write_row_vectors(std::path::Path::new(&dir), rows, &opening, bytes);
@@ -443,6 +439,7 @@ mod tests {
 
     #[test]
     fn private_transfer() {
+        let verify = |public: &Public, bytes: &[u8]| verify_with_schedule(public, bytes, Schedule::Fast);
         let witness = fixture(0, 0);
         let start = Instant::now();
         let (public, _, mut table) = witness.build_port_trace().unwrap();
@@ -511,6 +508,8 @@ mod tests {
     fn withdrawal_with_shielded_fee() {
         let (public, proof) = prove(&fixture(5, 895)).unwrap();
         assert!(verify(&public, &proof));
+        assert!(proof.starts_with(b"JSPE"));
+        assert!(!verify_with_schedule(&public, &proof, Schedule::Quarter));
         assert!(!verify(&Public { pub_out: 896, ..public }, &proof));
     }
     #[test]
@@ -530,8 +529,14 @@ mod tests {
     fn quarter_row_lab() {
         use dsig_binfield::{BinExt, GF2_64, BIN_DIGEST_BYTES, BIN_EXT_BYTES};
 
-        let quarter = Schedule::Quarter;
-        let lab = Protocol::RowLab(b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q56");
+        let (quarter, domain): (_, &[u8]) = match std::env::var("DREGG_ROW_TIER").as_deref() {
+            Ok("Standard128") => (Schedule::Quarter, b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q56"),
+            Ok("Everyday80") | Err(std::env::VarError::NotPresent) =>
+                (Schedule::QuarterEveryday, b"DRGPOOL5/EVM/PORTS/d16/quarter/row-lab/novel-456/q42"),
+            _ => panic!("expected Everyday80 or Standard128"),
+        };
+        let lab = Protocol::RowLab(quarter, domain);
+        println!("profile={:?}", quarter.profile());
         let witness = fixture(0, 0);
         let check = |public: &Public, bytes: &[u8], protocol| {
             verify_with_params(public, bytes, protocol, || quarter.params()).is_some()
@@ -547,8 +552,7 @@ mod tests {
                 let start = Instant::now();
                 match protocol {
                     Protocol::Uniform(_) => assert!(verify_with_schedule(&public, &bytes, quarter)),
-                    Protocol::QuarterEveryday => unreachable!("row comparison uses Standard128"),
-                    Protocol::RowLab(_) => assert!(check(&public, &bytes, protocol)),
+                    Protocol::RowLab(..) => assert!(check(&public, &bytes, protocol)),
                 }
                 let verify = start.elapsed();
 
@@ -578,7 +582,7 @@ mod tests {
             let (row_public, mut bytes, ends, opening) = measure("row-lab", lab);
             assert_eq!(row_public, public);
             assert_eq!(ends, offsets);
-            if seed == 23 {
+            if seed == 23 && matches!(quarter, Schedule::Quarter) {
                 assert_eq!(control.len(), 93_656);
             }
             let prefix = ends[2];
@@ -588,7 +592,12 @@ mod tests {
             assert_eq!(opening.pcs.final_coeffs.len(), dsig_binfield::pcs::row_lab::SENT);
             let words = opening.pcs.openings[0].base_fibers.len();
             assert_eq!(words % 27, 0);
-            assert!(words / 27 <= dsig_binfield::pcs::row_lab::QUERIES);
+            let draws = if matches!(quarter, Schedule::QuarterEveryday) {
+                dsig_binfield::pcs::row_lab::EVERYDAY_QUERIES
+            } else {
+                dsig_binfield::pcs::row_lab::QUERIES
+            };
+            assert!(words / 27 <= draws);
             // At most 680 siblings on 56 paths through an 18-level tree.
             assert!(bytes.len() <= 44_672 + 56 * 27 * 8 + 680 * 48);
 
@@ -596,7 +605,7 @@ mod tests {
             // while keeping the correct tag, decoder and commitment algorithm.
             assert!(!verify_with_schedule(&public, &bytes, quarter));
             assert!(!check(&public, &control, lab));
-            assert!(!check(&public, &bytes, Protocol::RowLab(quarter.domain())));
+            assert!(!check(&public, &bytes, Protocol::RowLab(quarter, quarter.domain())));
             assert!(!check(&public, &bytes[..bytes.len() - 1], lab));
             bytes.push(0);
             assert!(!check(&public, &bytes, lab));
@@ -642,7 +651,8 @@ mod tests {
     #[ignore = "compare complete Quarter proofs without changing the production profile"]
     fn quarter_profiles() {
         let witness = fixture(0, 0);
-        for protocol in [Protocol::Uniform(Schedule::Quarter), Protocol::QuarterEveryday] {
+        for schedule in [Schedule::QuarterEveryday, Schedule::Quarter] {
+            let protocol = Protocol::Uniform(schedule);
             let target = dsig_slab::zk::uniform_target(protocol.profile());
             let params = || Some(BinPcsParams::new_with_schedule(20, 9, vec![6], 8, target, 18).unwrap());
             for seed in [23u8, 24, 25] {
@@ -656,7 +666,9 @@ mod tests {
                 assert!(verify_with_params(&public, &bytes, protocol, params).is_some());
                 let verify = start.elapsed();
                 assert_eq!(verify_with_schedule(&public, &bytes, Schedule::Quarter),
-                    matches!(protocol, Protocol::Uniform(_)));
+                    matches!(schedule, Schedule::Quarter));
+                assert_eq!(verify_with_schedule(&public, &bytes, Schedule::QuarterEveryday),
+                    matches!(schedule, Schedule::QuarterEveryday));
                 println!("{target:?} seed={seed} queries={} bytes={} prove={prove:?} verify={verify:?}", params().unwrap().queries, bytes.len());
                 bytes[100] ^= 1;
                 assert!(verify_with_params(&public, &bytes, protocol, params).is_none());
@@ -870,7 +882,7 @@ mod tests {
             bytes.len(),
             start.elapsed()
         );
-        if matches!(schedule, Schedule::Quarter) {
+        if matches!(schedule, Schedule::Quarter | Schedule::QuarterEveryday) {
             assert!(!verify_with_schedule(&public, &bytes, Schedule::Small));
             assert!(!verify_with_schedule(&public, &bytes[..bytes.len()-1], schedule));
             let mut other = public;
@@ -916,7 +928,7 @@ mod tests {
         // JSP2 statement front reconstructs the full transcript from 11
         // repeated words. Keep the historical JSP1 raw wire for comparison.
         let envelope = match schedule {
-            Schedule::Quarter => [public.fields().concat(), bytes.clone()].concat(),
+            Schedule::Quarter | Schedule::QuarterEveryday => [public.fields().concat(), bytes.clone()].concat(),
             _ => bytes.clone(),
         };
         for value in [352, envelope.len()] {

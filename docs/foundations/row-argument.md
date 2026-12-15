@@ -1,5 +1,7 @@
 # What the two row openings establish
 
+The Everyday80 row experiment uses 42 draws and 18 grinding bits. The conditional interactive bound in QuarterRowBound.lean covers the 192-bit target under its hypotheses. The 41-draw sampling term misses. This calculation leaves the transcript and joint hiding obligations open. The 56-draw control below uses Standard128.
+
 **Use the separate word challenge η for hiding experiments.** The mixed
 opening discloses a third linear measurement, even when both pad ranks
 pass. The separate opening has a fixed-coin translation for its algebraic

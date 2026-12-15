@@ -18,7 +18,7 @@ try {
   await page.route("**/v1/**", route => {
     const req = route.request();
     requests.push([req.method(), new URL(req.url()).pathname + new URL(req.url()).search]);
-    return route.fulfill(online ? { json: { network: "devnet", pool_scope: "02".repeat(32), pool_depth: 2 } }
+    return route.fulfill(online ? { json: { network: "devnet", min_security_tier: "Everyday80", pool_scope: "02".repeat(32), pool_depth: 2 } }
       : { status: 503, json: { error: "Unavailable" } });
   });
   await page.goto(url.href);
@@ -32,6 +32,11 @@ try {
   await page.click("#check-send");
   await page.waitForFunction(() => document.querySelector("#send-placement").textContent.includes("may still settle"));
   assert.deepEqual(requests.slice(-2), [["GET", "/v1/status"], ["GET", "/v1/sync?after=0"]]);
+  assert.equal(await page.textContent("#spend-tier"), "Everyday80");
+  await page.check("#require-standard");
+  assert.equal(await page.textContent("#spend-tier"), "Standard128");
+  await page.uncheck("#require-standard");
+  assert.equal(await page.textContent("#spend-tier"), "Everyday80");
   online = false;
   await page.click("#check-send");
   await page.waitForFunction(() => document.querySelector("#send-placement").textContent.includes("Scan failed"));

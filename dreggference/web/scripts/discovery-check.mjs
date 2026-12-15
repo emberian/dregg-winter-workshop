@@ -8,7 +8,7 @@ import { createServer } from "vite";
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
 try {
   const { describeSend } = await server.ssrLoadModule("/src/settlement.ts");
-  const { VaultWasm, makeStandardNote } = await server.ssrLoadModule("/src/vault.ts");
+  const { VaultWasm, WALLET_PROOF_TIER, makeStandardNote, spendProofToJson } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
   const { readSync, readSyncPages, scanSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
   globalThis.document = { baseURI: "https://test.invalid/" };
@@ -185,19 +185,20 @@ try {
     // recovered above. 10 + 11 = 16 + 4 + a 1-unit relayer fee.
     const outNotes = [16n, 4n].map(value => makeStandardNote(word(1), value, owner.ownerRoot));
     const transfer = await sealTransfer(vault, scope, [owner, owner], outNotes, "pool5_l1");
+    const tier = process.argv.includes("--standard128") ? 2 : WALLET_PROOF_TIER;
     const proof = await vault.proveJoinSplit({
-      depth: 2, tier: 2, poolRoot: compact.sync.poolRoot, poolScope: scope, assetId: word(1),
+      depth: 2, tier, poolRoot: compact.sync.poolRoot, poolScope: scope, assetId: word(1),
       inputs: compact.found.filter(n => n.tree === "pool5_l1").slice(2).map(x => ({
         note: x.preimage, isDummy: false, leafIndex: x.leafIndex, path: compact.sync.paths.get(String(x.leafIndex)),
       })),
       busSalts: [word(6), word(7)], outNotes, recipient: word(0), relayer: word(4),
       relayerFee: 1n, publicWithdrawAmount: 0n, targetChainScope: scope, memos: transfer.memos, entropy: word(12),
     });
-    assert.equal(proof.tier, 2);
+    assert.equal(proof.tier, tier);
     assert.equal(proof.statement.nf0, bytesToHex(found[2].nullifier));
     assert.equal(proof.statement.nf1, bytesToHex(found[3].nullifier));
     assert.equal(bytesToHex(proof.memoHash), pair(transfer, 0).memo_hash);
-    console.log(`Produced a local Standard128 JoinSplit for the recovered notes, ${proof.proofBytes.length} bytes.`);
+    console.log(`Produced a local ${spendProofToJson(proof, 2).security_tier} JoinSplit for the recovered notes, ${proof.proofBytes.length} bytes.`);
   }
   await vault.clear();
   console.log("Discovery passed. Reverse append order, mixed individual and paired discovery, both trees, page and binding checks.");

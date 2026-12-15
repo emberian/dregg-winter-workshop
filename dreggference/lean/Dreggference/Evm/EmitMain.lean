@@ -26,7 +26,7 @@ for every single-source DreggFi EVM contract (`dreggFiArtifacts`, enumerated in 
 Each `.bin` is the `code` for which `VaultRefine` proves `emberian/jaune` refinement:
 `(Jaune.Frame.run ⟨0, f.message.context, s⟩ >>= Jaune.settle f) = (EvmProg.eval prog f.message.context s >>= Jaune.settle f)`.
 `extraArtifacts` carry their own refinement theorem (`Zku1.zku1Prog_refines`,
-`BinPcsTerminal.prog_refines`, `Jsp2Expand.prog_refines`, `Jsp2Tree.prog_refines`, `Jsp2Statement.prog_refines`,
+`BinPcsTerminal.prog_refines`, `Jsp2Expand.prog_refines`, `Jsp2Tree.prog_refines`, `Jsp2Statement.prog_refines`, `Jsp2Statement.everydayProg_refines`,
 `Jsp2WhirPublic.prog_refines`, `dreggFiYieldAdapter_refine`,
 `WhirKeccak.whirKeccakProg_refines` for both WHIR verifiers).
 
@@ -81,6 +81,7 @@ def extraArtifacts : List (String × EvmProg) :=
    ("Jsp2Keccak400", Jsp2Keccak400.prog),
    ("Jsp2Tree", Jsp2Tree.prog),
    ("Jsp2Statement", Jsp2Statement.prog),
+   ("Jsp2StatementEveryday", Jsp2Statement.everydayProg),
    ("Jsp2WhirPublic", Jsp2WhirPublic.prog)]
 
 def manifestHeader : String :=

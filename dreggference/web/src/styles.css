@@ -108,8 +108,8 @@ h1 em, h2 em { color: var(--mint); font-family: Georgia, "Times New Roman", seri
 .architecture-icon { color: var(--mint); font-size: 1.1rem; }
 .architecture-bar strong { color: var(--mint); font-weight: 600; white-space: nowrap; }
 .architecture-detail { color: #94ac9e; }
-.architecture-tail { margin-left: auto; color: var(--dim); white-space: nowrap; }
-.architecture-tail i { font-style: normal; margin: 0 .35rem; }
+.spend-profile { display: flex; flex-wrap: wrap; align-items: center; margin-left: auto; gap: .35rem; color: var(--muted); }
+.spend-profile input { width: auto; margin-left: .45rem; }
 
 .workspace { padding: 52px 0 70px; }
 .tabs { display: flex; border-bottom: 1px solid var(--line); margin-bottom: 44px; }
@@ -257,7 +257,7 @@ dialog form > label { margin: 1rem 0; }
 @media (max-width: 920px) {
   .hero { grid-template-columns: 1.2fr .8fr; gap: 2rem; }
   h1 { font-size: clamp(3rem, 7vw, 4.4rem); }
-  .architecture-tail { display: none; }
+  .spend-profile { margin-left: 0; }
   .feature-layout, .feature-layout.reverse { grid-template-columns: .8fr 1.2fr; gap: 2rem; }
   .vault-grid { grid-template-columns: 1fr; }
 }

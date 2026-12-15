@@ -107,6 +107,16 @@ Proof duration is measured with `performance.now()` and displayed as observed. T
 
 All spending operations fail closed when assets, pool scope/root, note paths, association witnesses, or relay parameters are missing.
 
+## Demo and benchmark profiles
+
+The default browser benchmark is Everyday80 Pool5 at depth 12. The demo
+wallet uses Everyday80 for sends and swaps when the relay advertises that
+minimum. Check **Require Standard128** to use the stronger tier. A relay
+with a Standard128 minimum or an older relay without a tier announcement
+uses Standard128. Association proofs stay at Qrom128. To compare local
+recovered spends run `node scripts/discovery-check.mjs --prove` with and
+without `--standard128`.
+
 ## Ethereum in the Browser Prover
 
 Open `#lab` and choose **Browser Prover**. The Ethereum workloads construct
@@ -132,8 +142,12 @@ For a local integration check, install Foundry, Chrome and Playwright
 directory run `DSIG_THREADS=3 node scripts/evm-check.mjs`. The script starts
 a fresh Osaka Anvil and Vite server and prints JSON lines. Use
 `--terminal-only` for the two prime-field subchecks or `--fill-only` for
-the target fill and local proof below. The default also benchmarks all
-browser schedules. No live network is involved.
+the target fill and local proof below. The default runs Everyday80 Quarter
+(JSPE). Add `--standard128` for Standard128 Quarter (JSPQ) and its Fast
+and Small benchmark alternatives. Each statement runtime pins its own
+wire tag and opening profile. Rebuild the vaults with `npm run build:wasm`
+and emit Lean bytecode with `lake exe emit-dreggfi-evm` in `../lean` before
+running the check. No live network is involved.
 
 ### Recover an Ethereum target fill
 
