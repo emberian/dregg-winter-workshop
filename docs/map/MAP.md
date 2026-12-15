@@ -1,6 +1,6 @@
 # Dregg Winter Workshop — Protocol, Mycelial Seam & Distributed-Semantics Atlas
 
-**Updated:** `2026-12-13`  
+**Updated:** `2026-12-14`
 **Authoritative Interactive Atlas:** [`docs/map/map.html`](./map.html) *(100% self-contained single-file HTML; open locally in any browser — zero external CDN fonts or scripts)*
 
 > **Note on retired documents:** The stale Dec 8 Typst atlas (`docs/atlas/p01..p18.typ`, `atlas.pdf`) and Dec 8 protocol index (`docs/DRG_PROTOCOL_INDEX.md`) have been retired in favor of the single living atlas in [`docs/map/map.html`](./map.html). The Dec 11 point-in-time construction surveys remain archived in [`docs/map/survey/`](./survey/) for historical diffing.
@@ -22,12 +22,12 @@
 
 3. **Tab 3 — Interactive Protocol Flows & Executable-Style Pseudocode (8 Walkthroughs, Shortcut `3`)**
    - **(A)** Pure P2P `CapTP / OCapN` & Project Xanadu Multiverse Vat Mesh (`0` Chain, transitive revocable membranes, 3-party `ML-DSA-44` `WormholeHandoff`, **Soonvar** promise pipelining + `14.67 ms` `Qrom148` `DagPcd` diamond verify, `245 ns/tick` Xanadu `PayWord` transclusion, `O(1)` timeline forks + `ConservationFloor` wormholes, `Pool5CellBridge` `135 B` `DRGPN5 ↔ Cell DeltaVec`);
-   - **(B)** `DreggFi` Browser Cipherclerk (`+simd128` `2.16×` `Qrom128` PoI `610.1 ms` warm) → `dreggfi-devnetd` (`/v1/onion/submit` `180 B` SURB, `/v1/wibe/*`, `/v1/rabe/*`) → Unbounded-Hop (`H = ∞`) `Ring71` PTLCs & 5-Network Dark CoW Cycle Clearing → **Anchorcalls** to Solana `SBPFv3` (`OP_SETTLE_SPINE_TIP_VERIFIED = 91`) & zero-Mathlib `emberian/jaune` EVM (`PikkuFoldVerifier.bin` `15,874 B`, `12.77M–15.34M` gas 1-tx SWAR, `DreggFiSpineBridge.bin` `19,240 B`, `DreggFiVault.bin` `22,489 B`) + **Powercalls** back into `DreggOS` portals;
+   - **(B)** `DreggFi` Browser Cipherclerk, `Ring71` PTLCs, five-network Dark CoW and the Solana and EVM interfaces. The diagram combines independent benchmarks, SDK simulations and local contract tests. A local EVM target fill from a synthetic Solana order is public. The origin remains simulated.
    - **(C)** `Dreggference` Public Bonded Inference (`--prove=stapled` `DRGSTPL1`, `0-ULP` Ziv `bf16`, `Dispute58`, `Dark-PoUW` `DPWT`) & `1–4 kHz` Causal Silent-VOLE Streamer (`0.938 ns` `SlidingReactionBitmap512`, `3,562.6 Hz` 16-body rigid-contact KKT physics) + Playable `60 Hz` Flappy DREGGon WASM (`427 KiB`, `40 µs/frame` VOLE, `34.9 ms` `Qrom128` run proof, Fog-of-War Dungeon Mapmaker);
    - **(D)** Confidential AI: 1-Server (`BsgsSubringEngine` `8×4` EpochPIR, `C127` `Celeritas`/`Argand` FHE, `0`-round `RLWE-IPFE`) vs. `(t, N)` MPC + `0-of-N` ZK (`Algebraic3` Silent-PCG `2B` + `1 TiB MaliciousTreeRam` DORAM → `coAkita71` `ConfidentialStapledReceipt`);
    - **(E)** `pqtlsn` 1-RTT `ConciseSats0Gram` Web2/Fiat Proof (`IND-1CCA` FO-elimination, KRRW18 DPF, `0 B` `SATS_0` init, `1.100×` growth across `16×` RAM) → Fiat `CoReceipt` E2E Settlement + `dregg-onion` `DRGHOR03` (`ML-KEM-768 + Decaf448`, `180 B` `AffineSurbEnvelope` blind ingress);
    - **(F)** Decentralized `ProofWorkpool` (`VrfWorkLeaseBook` hedged leases + `pq_adaptor_sig` `0`-gas swap + diverse `(t, N)` blind proving), `.zolean` Zero-Rehash SWAR Custom Inductives (`#IND/#CTOR/#REC`, `R_17..R_23`, `615 ms` prove / `23.8 ms` verify), & `protocol_class` Elab + `MetaBushel` `FloorLive`;
-   - **(G)** 4-Tier Escrow-Free PQ Encryption & Key-Distribution Matrix (`EpochPIR -> DRGDISC2` `1.6 KB`, `DRGRABE1 <= 3,940 B` zero-PKG Shared-U policy KEM, `DRGWIBE1 Q = ∞` `(t, N)` blind witness-KEM + `64 B` fault slash + 1st-claim `DRGDISC2` graduation, `DRGBLE1` 3-choice Cuckoo `Ring71` Module-BLE + `96 B` `PikkuFold` DA escrow) + 1-Step Zero-Reveal `ObliviousNaming` (`37.5 ms` prove / `6.0 ms` verify, `7.6–13.2 ms` 2-phase gap-verified EpochPIR, L1 `forced_box`, Sprague–Miller `PetnameBook`);
+   - **(G)** 4-Tier Escrow-Free PQ Encryption & Key-Distribution Matrix (`EpochPIR -> DRGDISC2` `1.6 KB`, `DRGRABE1 <= 3,940 B` zero-PKG Shared-U policy KEM, `DRGWIBE1 Q = ∞` `(t, N)` blind witness-KEM + `64 B` fault slash + 1st-claim `DRGDISC2` graduation, `DRGBLE1` 3-choice Cuckoo `Ring71` Module-BLE + `96 B` escrow anchor plus three LNP-Lite proofs) + 1-Step Zero-Reveal `ObliviousNaming` (`37.5 ms` prove / `6.0 ms` verify, `7.6–13.2 ms` 2-phase gap-verified EpochPIR, L1 `forced_box`, Sprague–Miller `PetnameBook`);
    - **(H)** Stateless `192 KiB` Utreexo-GapRoot + `4,096`-Delta-Ring (`StatelessGapAccumulator` witness fast-forward & `2^b` prefix shards), Varghese `4 × 64` Hierarchical Clock Wheels (`O(1)` schedule & `0 B` whole-bucket eviction), & `32 B` Positive-Heartbeat `UniformBlindVC` Credential Leases.
 
 4. **Tab 4 — Complete Construction & Assurance Matrix (Shortcut `4`)**
@@ -38,18 +38,38 @@
 
 ---
 
-## Major Landings (Dec 11 Survey → Dec 13 Live State)
+## Integration review · December 14
+
+Green edges in Tab 5 identify tested component connections. Amber covers partial integrations too. A path through several green edges can still depend on simulated venues, local ledgers or different proof statements.
+
+- [Lair](../../panzk/crates/panzk-zkvm/src/lair.rs) hosts Bushel, CapTP, a SoonTable and an optional Pool5 ledger. See [one paid inference in a Lair](../foundations/paid-resumption.md) for how to compare authorization, scheduling, resumption and payment. A local timeout can release a waiting agent while its escrow remains unsettled. Optimization bounties need a concrete floor checker that measures improvement and verifies preservation. The [trait defaults](../../panzk/crates/panzk-zkvm/src/bushel_host.rs) return zero and false respectively.
+- The [browser Lab](../../dreggference/web/src/lab.ts) accepts prepared onion, WIBE and RABE requests. Its [daemon](../../dreggference/crates/dreggference-node/src/protocol_lab/mod.rs) runs BLE and naming demos in isolation. The [game](../../dreggference/flappy-dreggon/app.js) submits a bounty proof to [devnetd](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs), which records a local claim and nullifier. A spendable payout needs separate evidence.
+- [BLE escrow](../../dsig-v2/crates/dsig-dark-coord/src/cuckoo_module_ble.rs) verifies a ciphertext and a `DaEscrowReceipt` against the anchor. Count the receipt with `wire_bytes()` and include the ciphertext separately. The 96 B anchor counts only the note commitment and data root.
+- [Solana Op 91](../../dreggference/crates/dreggference-program/src/spine_vault.rs) consumes a direct validity stage or pairs an accumulator with a second verified whole-tip stage. The [EVM bridge](../../dreggference/lean/Dreggference/Evm/DreggFiSpineBridge.lean) calls a verifier for an admitted key. The [JoinSplit experiments](../../dreggference/evm/COMPARISON.md) measure a different claim. Verifying a WHIR opening and public inputs leaves private constraints and settlement to check.
+
+### Isolated EVM receipt costs
+
+Local Osaka Anvil, one transaction per fixture, with the [verifier runtime](../../dreggference/evm/artifacts/MANIFEST.txt) installed directly. For each [fixture](../../dreggference/evm/artifacts/kats/), call `verifyReceipt(bytes32,bytes32,bytes)` with the two words from `.meta.bin` and proof from `.bin`. The gas includes transaction data and excludes deployment and the bridge. The [Foundry bridge test](../../dreggference/evm/test/PikkuFoldVerifier.t.sol) exercises the larger flow separately.
+
+| Fixture | Proof bytes | Calldata bytes | Gas |
+| --- | ---: | ---: | ---: |
+| `s128_lrp_v4` | 12,366 | 12,516 | 13,369,031 |
+| `s128_ttrp_v4` | 12,366 | 12,516 | 13,364,826 |
+| `s128_bridge_tip_dom1` | 12,366 | 12,516 | 13,371,734 |
+| `s128_lrp_n28` | 17,070 | 17,220 | 16,069,743 |
+
+## Selected construction baselines from the December 11–13 survey
 
 - **Unified Hiding Proofs, Ultrafast VOLE & Causal Streaming:** Replaced unverified Ligero default with `ZKU1` `UniformPlan` (`J = 16`, `pad_null ≥ 5`, executable `UniformZkByteVerify.lean` + `[CWYZ26]` BaseFold list-decoding + whole-proof `pRHL` HVZK + `358 ms` RX 6750 XT Vulkan GPU); `MicroVoleithProver` (`1.17 ms` `Fast128`, `1.88 ms` `Qrom128`, plus browser WASM `+simd128` `2.16×` speedup cutting `2×` `Qrom128` PoI to `610.1 ms` warm); `MicroPaymentFolder` (`0.053 ms/pay`); and `StreamingVoleSession` (`0.938 ns` `SlidingReactionBitmap512`, `Rmfe96_320` + `Word64` QuickSilver, `3,562.6 Hz` / `280.7 µs/tick` 16-body rigid-contact KKT physics, `StreamingVoleAndKkt.lean` `19/19`) powering playable `60 Hz` **Flappy DREGGon** (`427 KiB` WASM, `40 µs/frame` VOLE, `34.9 ms` `Qrom128` run proof, Fog-of-War Dungeon Mapmaker, `DRGPOOL5` bounty binding).
 - **Unbounded-Hop `Ring71` PTLCs & 4-Tier Escrow-Free PQ Encryption / Naming:**
   - `pq_ptlc.rs` (`beta = 769`, `0` norm growth for `H = ∞`, `5`-network Dark CoW cycle clearing, `PqPtlcUnboundedHops.lean` `17/17` `#assert_std_axioms`);
   - 1-Step Zero-Reveal Coordinator-Free `ObliviousNaming` (`ObliviousNaming.lean` `29/29`, `oblivious_name_v1.slbc` `1,976` words / `1,993` AND rows, `37.5 ms` prove / `6.0 ms` verify, `7.6–13.2 ms` 2-phase `BsgsSubringEngine` gap-verified EpochPIR lookup, L1 `forced_box`, Sprague–Miller `PetnameBook`);
-  - 4-Tier Escrow-Free PQ Encryption Matrix: `EpochPIR -> DRGDISC2` (`1.6 KB`), `DRGRABE1` zero-PKG Shared-U policy KEM (`2,158–3,940 B <= 4,096 B` for `1..12` roles), `DRGWIBE1` `Q = ∞` `(t, N)` blind witness-KEM (`22,984 B` `mpk`, `18,212 B` `ct`, `64 B` zero-NIZK `seed_i` fault slash, 1st-claim `DRGDISC2` graduation, `WitnessKemAndPolicyRabe.lean` `17/17` + `AuthmeshPolicyGate` `4/4`), and `DRGBLE1` 3-choice Cuckoo `Ring71` Module-BLE (`1.75 MiB` raw `ct`, `3.12 ms` decrypt, `DaIntermediatedBleEscrow` collapsing L1 state to `96 B` + `6,062 B` `PikkuFoldKeccak` proof at `139.97 ms` prove / `9.31 ms` verify, `CuckooModuleBleRbe.lean` `31/31`).
+  - 4-Tier Escrow-Free PQ Encryption Matrix: `EpochPIR -> DRGDISC2` (`1.6 KB`), `DRGRABE1` zero-PKG Shared-U policy KEM (`2,158–3,940 B <= 4,096 B` for `1..12` roles), `DRGWIBE1` `Q = ∞` `(t, N)` blind witness-KEM (`22,984 B` `mpk`, `18,212 B` `ct`, `64 B` zero-NIZK `seed_i` fault slash, 1st-claim `DRGDISC2` graduation, `WitnessKemAndPolicyRabe.lean` `17/17` + `AuthmeshPolicyGate` `4/4`), and `DRGBLE1` 3-choice Cuckoo `Ring71` Module-BLE (`1.75 MiB` raw `ct`, `3.12 ms` decrypt, `DaIntermediatedBleEscrow` using a `96 B` anchor, ciphertext and an LNP-Lite receipt covering all three Cuckoo paths, `CuckooModuleBleRbe.lean` `31/31`).
 - **Zero-Chain P2P CapTP/Xanadu Mesh, 5-Axis Bushel Overhaul & `DRGPOOL5 ↔ Cell` Bridge:**
   - `captp_vat.rs` + `CapTpVatMesh.lean` (`19/19`): bidirectional transitive revocable membranes, 3-party `ML-DSA-44` `WormholeHandoff`, `14.67 ms` `Qrom148` `DagPcd` diamond verify, `245 ns/tick` Xanadu `PayWord` transclusion, and `O(1)` multiverse forks with `ConservationFloor` border wormholes;
   - 5-Axis `PanZk/Bushel` overhaul (`Spec`/`Meta`/`IdealVatWorld`/`ProtocolClassElab` `17/17`, deleting `SurfaceSyntax.lean`): per-cell `CellAnchorRecord` (`OrderingDomain`), `SVB6` `IssuerHook`, non-blocking `PendingHoleMap` + `NotifyCap`, and `Pool5CellBridge` (`16/16`, `pool5_cell_port.rs`) coupling real `135 B` `DRGPN5` notes to `Cell` `DeltaVec` ports over `48 B` `DRGLINK/BUS/v1`;
   - `.zolean` Zero-Rehash SWAR Custom User Inductives (`InductiveKernelCheck.lean` `18/18`, `R_17..R_23`, `0` multipliers, `0` sponges in `R_17..R_20`, 2-word 128-bit SWAR `LevelNorm`, `615 ms` prove / `23.8 ms` verify `Standard128`).
-- **Stateless Accumulators, Clock Wheels & Single-Tx EVM / Solana Anchors:**
+- **Stateless Accumulators, Clock Wheels & EVM / Solana Anchors**
   - `StatelessGapAccumulator` (`48 B` root + `192 KiB` `4,096`-delta-ring + client witness fast-forward + `2^b` prefix shards), Varghese `4 × 64` `HierarchicalClockWheel` / `MortalClockWheel` (`O(1)` bucket eviction), & `32 B` `IssuerEraHeartbeat` `UniformBlindVC` leases (`StatelessGapAndClockWheel.lean` `20/20`);
-  - Zero-Mathlib `emberian/jaune` Law #1 EVM compiler weld (`CompileSound`/`Elab`/`Tactics`, `4,226/4,226` AxiomGate theorems) emitting 4 Cancun EVM contracts (`PikkuFoldVerifier.bin` `15,874 B` 4-lane 49-bit SWAR `swarAdd4 = 674 gas`, `12.77M–15.34M` gas = 1 Ethereum tx for `Standard128` `N = 2^28`; `DreggFiSpineBridge.bin` `19,240 B` with upfront pessimistic `settleSpineTipVerified`; `DreggFiVault.bin` `22,489 B`; `KeccakReceiptVerifier.bin` `2,630 B`);
-  - Live `dreggfi-devnetd` serving browser Cipherclerk routes + `/v1/onion/submit` (`180 B` SURB), `/v1/wibe/{deposit,claim}`, `/v1/rabe/memo`, Solana `OP_SETTLE_SPINE_TIP_VERIFIED = 91`, and `pqtlsn` fiat `CoReceipt` E2E.
+  - The [Jaune EVM artifact manifest](../../dreggference/evm/artifacts/MANIFEST.txt) lists runtime sizes including `PikkuFoldVerifier` (17,294 B), `DreggFiSpineBridge` (19,240 B), `DreggFiVault` (23,975 B) and `DreggPortal` (9,456 B). The vault has 601 B left under EIP-170.
+  - `dreggfi-devnetd` serves browser routes including `/v1/onion/submit`, `/v1/wibe/{deposit,claim}` and `/v1/rabe/memo`. Solana instruction 91 belongs to the separate Spine program.
