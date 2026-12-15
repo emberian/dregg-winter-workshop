@@ -7,6 +7,7 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
+const native = process.argv.includes("--native");
 const service = process.argv.includes("--service");
 const stream = process.argv.includes("--stream");
 const layers = process.argv.includes("--layers");
@@ -20,7 +21,11 @@ const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
-const tier = standard ? "Standard128" : "Everyday80";
+if (native && (!settle || rfq || stream || layers || service || standard || process.argv.includes("--solana-exit")
+    || !process.env.P3_NATIVE_INIT || !process.env.P3_NATIVE_WASM)) {
+  throw new Error("Launch the direct payment via p3_native.py with the matching WASM and verifier.");
+}
+const tier = native ? "DirectP3Lab" : standard ? "Standard128" : "Everyday80";
 const fillOnly = settle || process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
 if ((layers || stream) && !settle) throw new Error("--layers requires --settle or --rfq.");
@@ -86,7 +91,7 @@ try {
     console.log(JSON.stringify({localDeployment:name, address, gas:Number(BigInt(receipt.gasUsed))}));
     return address;
   };
-  const fixed = evmHex("test/fixtures/jsp2-statement.bin");
+  const fixed = native ? "" : evmHex("test/fixtures/jsp2-statement.bin");
   const descriptor = fixed.slice(445 * 2, 477 * 2);
   if (!fillOnly) await terminalChecks(send, descriptor, fixed, deploy);
   if (!terminalOnly) await browserChecks(send, descriptor, deploy, transact);
@@ -124,7 +129,9 @@ async function terminalChecks(send, descriptor, fixed, deploy) {
 async function browserChecks(send, descriptor, deploy, transact) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   to = await deploy("DreggFiVault");
-  const rows = settle && await (await import("./row-settle.mjs")).deployRows({
+  const rows = native
+    ? await (await import("./p3-settle.mjs")).deployDirect({rpc,sig,word,tail,pool:to,transact})
+    : settle && await (await import("./row-settle.mjs")).deployRows({
     tier,deploy,transact,rpc,sig,word,tail,pool:to,layers,stream,service
   });
   await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
@@ -140,6 +147,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
     ? Buffer.from(word(x).slice(-16),"hex") : x);
   const reopen = async (fixtureByte, terms = []) => {
     const page = await browser.newPage();
+    if (native) await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM);
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
@@ -148,8 +156,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
     await page.getByRole("tab", {name:/Browser Prover/}).click();
     const workloads = page.locator("#prover-bench-workload");
     assert.equal(await workloads.inputValue(), "js-1-12");
-    await workloads.selectOption("evm-transfer-" + schedule);
-    assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
+    if (!native) {
+      await workloads.selectOption("evm-transfer-" + schedule);
+      assert.ok((await workloads.locator("option:checked").textContent()).includes(tier));
+    }
     const owner = await page.evaluate(async ({fixtureByte, terms, fields}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { bytesToHex } = await import("/src/encoding.ts");
@@ -285,24 +295,26 @@ async function browserChecks(send, descriptor, deploy, transact) {
   assert.ok(result.bytes <= 96200);
   await deposit(2, true); // publish both the pending tail and the new deposit
   assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
-  // Independently reconstruct the JSP2 transcript input inside the EVM.
-  // The raw statement result cannot be used as a vault receipt.
-  const front = rows.front || await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
-  const vk = descriptor;
-  const envelope = result.statement + result.proof;
-  const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
-    + word(96) + tail(envelope);
-  const statement = await rpc("eth_call", {to:front, data:input}, "latest");
-  // Each front pins both the outer tag and the binary slab profile.
-  for (const [index, delta] of [[3, 0x51 ^ 0x45], [21_672 + 8, 1]]) {
-    const altered = Buffer.from(input.slice(2), "hex");
-    altered[132 + 352 + index] ^= delta;
-    await assert.rejects(() => rpc("eth_call", {to:front, data:"0x" + altered.toString("hex")}, "latest"), /revert/i);
-  }
-  assert.equal(statement.length, 2 + 509 * 2);
-  assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
-  if (process.env.ROW_BROWSER_ENVELOPE && rowLab) {
-    writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
+  if (!native) {
+    // Independently reconstruct the JSP2 transcript input inside the EVM.
+    // The raw statement result cannot be used as a vault receipt.
+    const front = rows.front || await deploy((rowLab ? "RowStatement" : "Jsp2Statement") + (standard ? "" : "Everyday"));
+    const vk = descriptor;
+    const envelope = result.statement + result.proof;
+    const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
+      + word(96) + tail(envelope);
+    const statement = await rpc("eth_call", {to:front, data:input}, "latest");
+    // Each front pins both the outer tag and the binary slab profile.
+    for (const [index, delta] of [[3, 0x51 ^ 0x45], [21_672 + 8, 1]]) {
+      const altered = Buffer.from(input.slice(2), "hex");
+      altered[132 + 352 + index] ^= delta;
+      await assert.rejects(() => rpc("eth_call", {to:front, data:"0x" + altered.toString("hex")}, "latest"), /revert/i);
+    }
+    assert.equal(statement.length, 2 + 509 * 2);
+    assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
+    if (process.env.ROW_BROWSER_ENVELOPE && rowLab) {
+      writeFileSync(process.env.ROW_BROWSER_ENVELOPE, Buffer.from(envelope,"hex"), {flag:"wx"});
+    }
   }
   if (settle) {
     await page.context().close();
@@ -327,13 +339,14 @@ async function browserChecks(send, descriptor, deploy, transact) {
       if (s.state!=="verified") throw new Error("Expected a published payment");
       if (bytesToHex(cm)!==bytesToHex(s.commitments[0])) throw new Error("Wrong invoice");
       const empty=()=>({ownerRoot,amount:0n,salt:randomBytes(24)});
+      const beginExit=performance.now();
       const {statement,digest,proofBytes}=await vault.proveEvm({
         poolScope:s.poolScope,root:s.root,asset,
         inputs:[{index:s.indices[0],path:s.paths[0],note},{index:0,path:s.paths[1],note:empty(),dummy:true}],
         outputs:[empty(),empty(),empty()],withdrawal:150n,
         recipient:new Uint8Array(20).fill(0x56),memoHash:randomBytes(32),
       },schedule,true);
-      return {statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)};
+      return {proofMs:performance.now()-beginExit,statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)};
     },{address:to,invoiceSalt,schedule});
     await buyer.page.context().close();
     const destination="0x"+"56".repeat(20);

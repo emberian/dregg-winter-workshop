@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Local laboratory router for ONE direct Plonky3 proof. The two-call
+// variant caches only an obligation. It has no payment authority until the
+// entire WHIR decision passes and the vault independently accepts the spend.
+contract NativePayment {
+    address immutable vault;
+    address immutable air;
+    address immutable pcs;
+    bytes32 immutable program;
+    mapping(bytes32 => bool) private pending;
+    event Reading(bytes data);
+
+    constructor(address pool,address relation,address opening,bytes32 vk) {
+        require(block.chainid==31337 && pool.code.length>0 && relation.code.length>0 && opening.code.length>0);
+        vault=pool;
+        air=relation;
+        pcs=opening;
+        program=vk;
+    }
+
+    function subject(bytes calldata s) internal view returns(bytes32) {
+        (bool ok,bytes memory scope)=vault.staticcall(abi.encodeWithSignature("poolScope()"));
+        require(ok && scope.length==32 && s.length==352 && bytes32(s[:32])==bytes32(scope),"scope");
+        require(bytes16(s[256:272])==0 && bytes12(s[288:300])==0,"padding");
+        require(bytes4(s[320:324])!=0x52465131,"RFQ needs two legs");
+        return keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",s[:256],s[272:288],s[300:352]));
+    }
+
+    function reduce(bytes calldata s,bytes calldata prefix) private view returns(bytes memory) {
+        require(prefix.length==2848 && bytes8(prefix[:8])==bytes8("DWWP3N01"),"tag");
+        (bool ok,bytes memory reading)=air.staticcall(bytes.concat(s,prefix[8:]));
+        require(ok && reading.length==608,"relation");
+        return reading;
+    }
+
+    function prepare(bytes calldata s,bytes calldata prefix) external {
+        bytes32 digest=subject(s);
+        bytes memory reading=reduce(s,prefix);
+        pending[keccak256(bytes.concat(digest,reading))]=true;
+        emit Reading(reading);
+    }
+
+    function finish(bytes calldata s,bytes calldata reading,bytes calldata tail) external {
+        bytes32 digest=subject(s);
+        bytes32 key=keccak256(bytes.concat(digest,reading));
+        require(reading.length==608 && pending[key],"pending");
+        delete pending[key];
+        applyProof(s,digest,bytes.concat(reading,tail));
+    }
+
+    function spend(bytes calldata s,bytes calldata proof) external {
+        bytes32 digest=subject(s);
+        applyProof(s,digest,bytes.concat(reduce(s,proof[:2848]),proof[2848:]));
+    }
+
+    function applyProof(bytes calldata s,bytes32 digest,bytes memory opening) private {
+        (bool verified,bytes memory out)=pcs.staticcall(opening);
+        require(verified && out.length==32 && abi.decode(out,(uint256))==1,"WHIR");
+        // No untrusted call or externally supplied spend follows verification.
+        assembly ("memory-safe") { tstore(0,digest) tstore(1,1) }
+        (bool paid,)=vault.call(abi.encodePacked(bytes4(0x5db45e00),s[32:],uint256(352),uint256(0)));
+        require(paid,"vault refused spend");
+        assembly ("memory-safe") { tstore(0,0) tstore(1,0) }
+    }
+
+    function verifyReceipt(bytes32 vk,bytes32 digest,bytes calldata proof) external view returns(bool) {
+        bytes32 current;
+        bool active;
+        assembly ("memory-safe") { current:=tload(0) active:=tload(1) }
+        return msg.sender==vault && vk==program && active && current==digest && proof.length==0;
+    }
+}
