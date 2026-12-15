@@ -65,7 +65,10 @@ def exercise(origin):
     assert action("drop")["paid"] == 10
     settled = action("collect")
     assert settled["recovered"] == 130 and not settled["pending"]
-    assert request("collect", settled["version"])["error"]
+    refused = request("collect", settled["version"])
+    assert refused["error"] and refused["tokens"] == settled["tokens"]
+    state = request("state")
+    assert state["phase"] == "settled" and state["recovered"] == 130
     print("Full cap, 10 collected without resuming, 130 recovered", flush=True)
     action("reset")
 
