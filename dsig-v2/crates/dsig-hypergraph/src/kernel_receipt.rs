@@ -24,7 +24,8 @@
 use dsig_field::keccak::turboshake256;
 use dsig_field::rng::XofRng;
 use dsig_field::{Fp, Transcript};
-use dsig_whir::Commitment;
+/// Canonical WHIR components carried by the receipts in this module.
+pub use dsig_whir::{Commitment, WhirProof};
 
 use crate::chained_training::{
     CarriedReveal, CarriedWeights, ChainError, DischargedEpisodeCount, SegmentCarry, ChainProof, ChainStep, Example, Reveal, SegmentProof, chain_step,
