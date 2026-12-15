@@ -1,0 +1,57 @@
+#!/usr/bin/env python3
+"""Price the BaseFold authentication suffix before generating a proof.
+
+The same query indices are shifted down at each stage. The stage totals
+need not be independent for linearity of expectation. Uniform draws with
+replacement model the hash sampler. This is not a security estimate.
+"""
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Profile:
+    name: str
+    queries: int
+    ext: int
+    digest: int
+    salt: int
+
+
+def estimate(profile, height, inner_widths):
+    def occupied(h):
+        n = 1 << h
+        return n * (1 - (1 - 1/n)**profile.queries)
+
+    def siblings(h):
+        # Every active parent has two children. Each known child saves
+        # one sibling, including when both known children share a parent.
+        return sum(2*occupied(j-1) - occupied(j) for j in range(1, h+1))
+
+    leaves = occupied(height) * (16 + 2*profile.ext + profile.salt)
+    paths = siblings(height) * profile.digest
+    inner = 0
+    for width in inner_widths:
+        prev = occupied(height)
+        height -= width
+        inner += ((1 << width)*occupied(height) - prev) * profile.ext
+        paths += siblings(height) * profile.digest
+    return leaves, inner, paths
+
+
+def main():
+    # From dsig-solana-wire/src/pcs.rs, word_vars 13 and 14, rate 1/8.
+    # Both profiles use two-symbol leaves then six four-symbol trees.
+    for profile in (Profile("Everyday80", 195, 24, 32, 16),
+                    Profile("Standard128", 307, 40, 48, 32)):
+        for h in (17, 18):
+            leaf, inner, path = estimate(profile, h, [2]*6)
+            total = leaf + inner + path
+            print(f"{profile.name:11} h={h}, leaves={leaf:.0f}, inner={inner:.0f}, "
+                  f"paths={path:.0f}, opening={total:.0f} B, "
+                  f"paths={path/total:.1%}, 4096-byte equivalents={total/4096:.2f}")
+    # One query needs exactly h siblings in an h-level tree.
+    assert estimate(Profile("test", 1, 24, 32, 16), 5, [2]) == (80, 72, 256)
+
+
+if __name__ == "__main__":
+    main()
