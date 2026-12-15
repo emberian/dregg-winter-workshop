@@ -17,7 +17,10 @@ The input payload format matches `p3_native_ordinary.payload` exactly.
 
 This executable is a relation checker and witness generator for one component,
 not a succinct proof or a complete child verifier. In particular no payment is
-authorized by it. No real-packet payloads have yet been passed to this command.
+authorized by it. Real folded transfer and withdraw payloads from `/tmp/dww-direct-v2/export5`
+and `export8` passed witness verification; changing the final trace node was
+rejected for each of the four payloads. Payload challenges were replayed by
+`p3_native_hiding.data` against `Plan().encode()` and the program binding.
 
 ## Completion required
 
