@@ -161,17 +161,22 @@ impl DeltaRingEntry {
 pub struct DeltaRing<const N: usize> {
     slots: Box<[DeltaRingEntry; N]>,
     len: usize,
-    total_pushed: u64,
+    next_seq: u64,
 }
 
 impl<const N: usize> DeltaRing<N> {
     pub fn new() -> Self {
+        Self::empty_at(0)
+    }
+
+    /// Only deltas appended from this absolute sequence onward are available.
+    fn empty_at(next_seq: u64) -> Self {
         assert!(N > 0, "DeltaRing capacity must be positive");
         let slots = vec![DeltaRingEntry::EMPTY; N]
             .into_boxed_slice()
             .try_into()
             .expect("fixed DeltaRing length");
-        Self { slots, len: 0, total_pushed: 0 }
+        Self { slots, len: 0, next_seq }
     }
 
     #[inline]
@@ -189,19 +194,19 @@ impl<const N: usize> DeltaRing<N> {
         self.len == 0
     }
 
-    /// Oldest sequence number still retained in the ring (`0` when fewer than `N` entries pushed).
+    /// Oldest retained sequence, or the next insertion sequence when empty.
     #[inline]
     pub fn oldest_seq(&self) -> u64 {
-        self.total_pushed.saturating_sub(self.len as u64)
+        self.next_seq.saturating_sub(self.len as u64)
     }
 
-    /// Push the next contiguous entry (`entry.seq == self.total_pushed`), overwriting the oldest
+    /// Push the next contiguous entry (`entry.seq == self.next_seq`), overwriting the oldest
     /// slot once full with zero heap allocation.
     pub fn push(&mut self, entry: DeltaRingEntry) {
-        debug_assert_eq!(entry.seq, self.total_pushed);
+        debug_assert_eq!(entry.seq, self.next_seq);
         let idx = (entry.seq as usize) % N;
         self.slots[idx] = entry;
-        self.total_pushed += 1;
+        self.next_seq += 1;
         if self.len < N {
             self.len += 1;
         }
@@ -210,7 +215,7 @@ impl<const N: usize> DeltaRing<N> {
     /// Retrieve the retained entry for exact sequence `seq`, or `None` if evicted or in the future.
     #[inline]
     pub fn get_by_seq(&self, seq: u64) -> Option<&DeltaRingEntry> {
-        if seq < self.oldest_seq() || seq >= self.total_pushed {
+        if seq < self.oldest_seq() || seq >= self.next_seq {
             return None;
         }
         let e = &self.slots[(seq as usize) % N];
@@ -559,7 +564,8 @@ impl StatelessGapAccumulator {
     }
 
     /// Reconstruct a stateless accumulator directly from an authenticated snapshot header
-    /// `(depth, committed_merkle_root, next_free_idx, seq)`.
+    /// `(depth, committed_merkle_root, next_free_idx, seq)`. The header omits historical
+    /// deltas, so witnesses from before `seq` must be refreshed.
     pub fn from_verified_snapshot(
         depth: usize,
         committed_merkle_root: Digest50,
@@ -579,7 +585,7 @@ impl StatelessGapAccumulator {
             committed_merkle_root,
             next_free_idx,
             seq,
-            recent_delta_ring: DeltaRing::new(),
+            recent_delta_ring: DeltaRing::empty_at(seq),
         })
     }
 
@@ -1253,6 +1259,50 @@ mod tests {
         assert_eq!(
             validator.verify_non_membership(&nf_carol, &wit_carol).unwrap(),
             VerifiedNonMembership { staleness_deltas: 0, delta_checks: 0 }
+        );
+    }
+
+    #[test]
+    fn delta_ring_resumes_at_snapshot_sequence() {
+        let depth = 13;
+        let mut tree = SortedGapTree::new(depth).unwrap();
+        let unspent = digest50_from_u64(100_000);
+        let old = GapWitness::from_tree(&tree, &unspent, 0).unwrap();
+        tree.apply_batch(&[digest50_from_u64(1), digest50_from_u64(2)]).unwrap();
+        let start = tree.next_free_idx() - 1;
+        let mut resumed = StatelessGapAccumulator::from_verified_snapshot(
+            depth, tree.root(), tree.next_free_idx(), start,
+        ).unwrap();
+        assert!(resumed.recent_delta_ring().is_empty());
+        assert_eq!(resumed.recent_delta_ring().oldest_seq(), start);
+        assert_eq!(
+            resumed.verify_non_membership(&unspent, &old),
+            Err(StatelessGapError::SnapshotTooOld { snapshot_seq: 0, oldest_retained_seq: start })
+        );
+
+        let at_snapshot = GapWitness::from_tree(&tree, &unspent, start).unwrap();
+        let spent = digest50_from_u64(3);
+        let replay = GapWitness::from_tree(&tree, &spent, start).unwrap();
+        let first = tree.apply_batch(&[spent]).unwrap();
+        assert_eq!(resumed.apply_batch_witness(&first).unwrap().start_seq, start);
+        assert_eq!(
+            resumed.verify_non_membership(&spent, &replay),
+            Err(StatelessGapError::AlreadySpentInDeltaRing { at_seq: start })
+        );
+
+        // Fill the rest of the window through the other insertion path, using real tree roots.
+        let capacity = DELTA_RING_CAPACITY as u64;
+        let remaining: Vec<_> = (4..4 + capacity).map(digest50_from_u64).collect();
+        let (last, fill) = remaining.split_last().unwrap();
+        for batch in fill.chunks(64) {
+            tree.apply_batch(batch).unwrap();
+            resumed.apply_verified_root_transition(tree.root(), tree.next_free_idx(), batch).unwrap();
+        }
+        assert_eq!(resumed.verify_non_membership(&unspent, &at_snapshot).unwrap().staleness_deltas, capacity);
+        resumed.apply_batch_witness(&tree.apply_batch(&[*last]).unwrap()).unwrap();
+        assert_eq!(
+            resumed.verify_non_membership(&unspent, &at_snapshot),
+            Err(StatelessGapError::SnapshotTooOld { snapshot_seq: start, oldest_retained_seq: start + 1 })
         );
     }
 
