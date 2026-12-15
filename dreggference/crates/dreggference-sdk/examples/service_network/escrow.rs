@@ -17,12 +17,14 @@ use dreggference_wire::{
         Pool5PayWordSettlePublic, Pool5PayWordSettleWitness, PAYWORD_SETTLE_MODE_REFUND,
         PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
     },
+    receipt::sha256,
     tab_voucher::TabTickFrame,
 };
 use dsig_solana_wire::{pcs::SolanaSecurityTier, prover::ProvedSlab};
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 use panzk_passkey_wasm::pool5::{
-    DiscoveredPool5Note, Pool5DepthMode, Pool5SpendRequest, Pool5VaultInput, WasmPool5Vault,
+    DiscoveredPool5Note, Pool5DepthMode, Pool5ProofBundle, Pool5SpendRequest, Pool5VaultInput,
+    WasmPool5Vault,
 };
 
 #[path = "../../tests/support/auction.rs"]
@@ -277,6 +279,19 @@ struct Claim {
     due: u64,
 }
 
+/// A separate history closed while the successor had earned nothing.
+/// Retain the closed snapshot to check that a later claim cannot land there.
+/// The original funded pool can continue serving, never this closed copy.
+pub struct IdleSuccessor {
+    pub paid: [u64; 2],
+    pub buyer: u64,
+    pub seller: u64,
+    source_frame: [u8; 32],
+    source: Claim,
+    timeout: Claim,
+    closed: ChainShieldedPool,
+}
+
 impl Claim {
     fn apply(
         &self,
@@ -428,7 +443,7 @@ impl Escrow {
     ) -> Result<Option<AuctionDelivery>, String> {
         let o = self.openings[i];
         let (slot, expected) = if claim.ticks == 0 {
-            (EXPIRY, WatchAction::Refund { amount: o.amount() })
+            (EXPIRY + 1, WatchAction::Refund { amount: o.amount() })
         } else {
             (
                 COLLECT,
@@ -586,9 +601,81 @@ impl Escrow {
         })
     }
 
-    /// Each frame must be the actual latest accepted cumulative payment on
-    /// that lease. Alternate idle branches model a different service history.
-    pub fn settle(&mut self, frames: [&[u8]; 2]) -> Result<Balances, String> {
+    /// Fork at the paid handoff, before the successor receives a challenge.
+    /// Only A supplies a payment. The buyer exercises B's expiry path.
+    pub fn idle_successor(&self, frame_a: &[u8]) -> Result<IdleSuccessor, String> {
+        let source = self.prepare(0, Some(frame_a))?;
+        let timeout = self.prepare(1, None)?;
+        require(
+            timeout
+                .apply(&mut self.host.clone(), self.tier, EXPIRY - 1)
+                .is_err(),
+            "early successor refund accepted",
+        )?;
+        let Schedule {
+            pool,
+            paid,
+            buyer,
+            receipts,
+        } = self.schedule([0, 1], [&source, &timeout])?;
+        require(
+            receipts[0].is_some()
+                && receipts[1].is_none()
+                && paid == [source.due, 0]
+                && source.due > 0
+                && timeout.statement.payee_proceeds_cm == [0; 32]
+                && buyer == 140 - source.due,
+            "idle successor changed the source payout",
+        )?;
+        let seller = self.seller_proceeds(&pool)?.note.amount;
+        Ok(IdleSuccessor {
+            paid,
+            buyer,
+            seller,
+            source_frame: sha256(&[frame_a]),
+            source,
+            timeout,
+            closed: pool,
+        })
+    }
+
+    fn seller_proceeds(&self, pool: &ChainShieldedPool) -> Result<DiscoveredPool5Note, String> {
+        let wallet = WasmPool5Vault::open([41; 32], None)?;
+        let [goods, proceeds]: [DiscoveredPool5Note; 2] =
+            fixture::scan_pair(pool, self.seller_delivery, &wallet)?
+                .try_into()
+                .map_err(|_| "seller pair unavailable")?;
+        require(
+            (goods.note.asset_id, goods.note.amount) == (fixture::GOODS, 0)
+                && unspent(pool, &proceeds)
+                && proceeds.note.amount == 110,
+            "seller credit changed",
+        )?;
+        Ok(proceeds)
+    }
+
+    /// Compare the alternative branch with continued service from the same
+    /// funded snapshot. Reuse A's exact proof and the buyer's B timeout.
+    pub fn settle(
+        &mut self,
+        frames: [&[u8]; 2],
+        branch: IdleSuccessor,
+    ) -> Result<Balances, String> {
+        let IdleSuccessor {
+            source_frame,
+            source,
+            timeout,
+            closed: mut mixed,
+            paid: mixed_paid,
+            buyer: mixed_buyer,
+            ..
+        } = branch;
+        require(
+            source_frame == sha256(&[frames[0]])
+                && source.statement.pool_root == self.host.current_root()
+                && timeout.statement.pool_root == self.host.current_root(),
+            "paid handoff changed before settlement",
+        )?;
         for i in [0, 1] {
             let mut watch = self.opening(i)?.watcher(&self.host)?;
             require(
@@ -598,23 +685,20 @@ impl Escrow {
             watch.accept(frames[i])?;
             require(watch.confirm_idle().is_err(), "known work relabelled idle")?;
         }
-        let earned = [
-            self.prepare(0, Some(frames[0]))?,
-            self.prepare(1, Some(frames[1]))?,
-        ];
-        let idle = [self.prepare(0, None)?, self.prepare(1, None)?];
+        let earned = [source, self.prepare(1, Some(frames[1]))?];
+        let idle = [self.prepare(0, None)?, timeout];
         for i in [0, 1] {
             require(
                 earned[i].statement.nf == idle[i].statement.nf,
                 "claim and timeout must conflict",
             )?;
-            require(
-                idle[i]
-                    .apply(&mut self.host.clone(), self.tier, EXPIRY - 1)
-                    .is_err(),
-                "early timeout accepted",
-            )?;
         }
+        require(
+            idle[0]
+                .apply(&mut self.host.clone(), self.tier, EXPIRY - 1)
+                .is_err(),
+            "early source timeout accepted",
+        )?;
         require(
             earned[0].statement.nf != earned[1].statement.nf,
             "worker claims conflict",
@@ -636,12 +720,6 @@ impl Escrow {
             "claim order changed payouts",
         )?;
         let Schedule {
-            pool: mut mixed,
-            paid: mixed_paid,
-            buyer: mixed_buyer,
-            ..
-        } = self.schedule([0, 1], [&earned[0], &idle[1]])?;
-        let Schedule {
             paid: idle_paid,
             buyer: idle_buyer,
             ..
@@ -657,18 +735,8 @@ impl Escrow {
             "spent lease accepted again",
         )?;
 
-        let seller_wallet = WasmPool5Vault::open([41; 32], None)?;
-        let seller_notes = fixture::scan_pair(&next, self.seller_delivery, &seller_wallet)?;
-        let [goods, proceeds] = seller_notes.as_slice() else {
-            return Err("seller pair unavailable".into());
-        };
+        let proceeds = self.seller_proceeds(&next)?;
         let seller = proceeds.note.amount;
-        require(
-            (goods.note.asset_id, goods.note.amount) == (fixture::GOODS, 0)
-                && unspent(&next, proceeds)
-                && seller == 110,
-            "seller credit changed",
-        )?;
         if earned[1].due < self.openings[1].amount() {
             eprintln!(
                 "Worker B bound an unreadable memo. Buyer recovered {} quote from B's ledger leaf.",
@@ -676,18 +744,39 @@ impl Escrow {
             );
         }
         // Only exit from the selected history. B must obtain a new path after A exits.
+        let destinations = [0, 1].map(|i| ExitDestination {
+            owner: self.workers[i].owner_root,
+            token: [91 + i as u8; 32],
+        });
         for i in 0..2 {
-            withdraw_worker(
-                &mut next,
+            let receipt = receipts[i].as_ref().ok_or("missing paid delivery")?;
+            let count = earned[i].envelopes.len();
+            let other = WasmPool5Vault::open(WORKERS[1 - i], None)?;
+            require(
+                reopen(&next, &other, receipt, count).is_err(),
+                "other operator decrypted proceeds",
+            )?;
+            drop(other);
+            let destination = &destinations[i];
+            let exit = prove_worker_exit(
+                &next,
                 self.tier,
-                i,
-                receipts[i].as_ref().ok_or("missing paid delivery")?,
-                earned[i].envelopes.len(),
+                WasmPool5Vault::open(WORKERS[i], None)?,
+                receipt,
+                count,
+                destination,
                 paid[i],
             )?;
+            // The equal amounts make a swapped operator a meaningful negative control.
+            require(
+                exit.apply(&mut next, self.tier, &destinations[1 - i], paid[i])
+                    .is_err(),
+                "worker exit accepted another operator's destination",
+            )?;
+            exit.apply(&mut next, self.tier, destination, paid[i])?;
         }
         require(
-            self.recovered(&next, collect)? == buyer && unspent(&next, proceeds),
+            self.recovered(&next, collect)? == buyer && unspent(&next, &proceeds),
             "worker exit changed another recipient's balance",
         )?;
         self.host = next;
@@ -747,15 +836,36 @@ fn reopen(
     Ok(n)
 }
 
-fn withdraw_worker(
-    pool: &mut ChainShieldedPool,
+// Per-operator fixture inputs. Only this wallet sees its own decrypted
+// note and path. The host receives a proof and independent payout pins.
+struct ExitDestination {
+    owner: [u8; 32],
+    token: [u8; 32],
+}
+impl ExitDestination {
+    fn binding(&self) -> [u8; 32] {
+        pool5_spend_binding(&[1; 32], &[3; 32], &self.owner, &self.token, 0, &[0; 32])
+    }
+}
+struct WorkerExit {
+    proof: Pool5ProofBundle,
+    nullifier: [u8; 32],
+    outputs: [[u8; 32]; 3],
+}
+
+fn prove_worker_exit(
+    pool: &ChainShieldedPool,
     tier: SolanaSecurityTier,
-    i: usize,
+    wallet: WasmPool5Vault,
     delivery: &AuctionDelivery,
     count: usize,
+    destination: &ExitDestination,
     amount: u64,
-) -> Result<(), String> {
-    let wallet = WasmPool5Vault::open(WORKERS[i], None)?;
+) -> Result<WorkerExit, String> {
+    require(
+        destination.owner == wallet.owner_root(),
+        "worker destination owner mismatch",
+    )?;
     let note = reopen(pool, &wallet, delivery, count)?;
     require(
         amount > 0 && note.note.amount == amount,
@@ -792,40 +902,55 @@ fn withdraw_worker(
         outputs: [zero()?, zero()?, zero()?],
         pub_out: amount,
         reveal_pub_asset_when_zero: false,
-        // Local fixture program and pool, with distinct public payout destinations.
-        binding: pool5_spend_binding(&[1; 32], &[3; 32], &owner, &[91 + i as u8; 32], 0, &[0; 32]),
+        binding: destination.binding(),
     };
-    let proof = wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?;
-    proof.verify(tier)?;
-    let stmt = &proof.statement;
-    require(
-        stmt.pool_root == pool.current_root()
-            && stmt.pool_scope == pool.pool_scope()
-            && stmt.binding == req.binding
-            && stmt.nf0 == note.nullifier
-            && (stmt.pub_asset, stmt.pub_out) == (QUOTE, amount)
-            && stmt.cm_out == req.outputs.map(|n| n.commitment()),
-        "withdrawal statement mismatch",
-    )?;
-    let remaining = pool
-        .vault_balance(&QUOTE)
-        .checked_sub(amount)
-        .ok_or("worker overdraft")?;
-    pool.apply_spend_transition(stmt).map_err(err)?;
-    let root = pool.current_root();
-    require(
-        pool.is_nullifier_spent(&note.nullifier)
-            && pool.apply_spend_transition(stmt).is_err()
-            && pool.current_root() == root
-            && pool.vault_balance(&QUOTE) == remaining,
-        "worker withdrawal was not applied exactly once",
-    )?;
-    eprintln!(
-        "Worker {} withdrew {} quote, vault {}, replay refused, proof {} B",
-        i + 1,
-        amount,
-        remaining,
-        proof.proof_bytes.len()
-    );
-    Ok(())
+    Ok(WorkerExit {
+        proof: wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?,
+        nullifier: note.nullifier,
+        outputs: req.outputs.map(|n| n.commitment()),
+    })
+}
+
+impl WorkerExit {
+    fn apply(
+        &self,
+        pool: &mut ChainShieldedPool,
+        tier: SolanaSecurityTier,
+        destination: &ExitDestination,
+        amount: u64,
+    ) -> Result<(), String> {
+        let proof = &self.proof;
+        let stmt = &proof.statement;
+        require(
+            proof.mode == Pool5DepthMode::ProductionD12
+                && stmt.pool_root == pool.current_root()
+                && stmt.pool_scope == pool.pool_scope()
+                && stmt.binding == destination.binding()
+                && stmt.nf0 == self.nullifier
+                && (stmt.pub_asset, stmt.pub_out) == (QUOTE, amount)
+                && stmt.cm_out == self.outputs,
+            "withdrawal statement mismatch",
+        )?;
+        proof.verify(tier)?;
+        let remaining = pool
+            .vault_balance(&QUOTE)
+            .checked_sub(amount)
+            .ok_or("worker overdraft")?;
+        pool.apply_spend_transition(stmt).map_err(err)?;
+        let root = pool.current_root();
+        require(
+            pool.is_nullifier_spent(&self.nullifier)
+                && pool.apply_spend_transition(stmt).is_err()
+                && pool.current_root() == root
+                && pool.vault_balance(&QUOTE) == remaining,
+            "worker withdrawal was not applied exactly once",
+        )?;
+        eprintln!(
+            "Worker withdrew {} quote, vault {}, replay refused, proof {} B",
+            amount,
+            remaining,
+            proof.proof_bytes.len()
+        );
+        Ok(())
+    }
 }

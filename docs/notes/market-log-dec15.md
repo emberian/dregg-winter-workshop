@@ -4,6 +4,10 @@
 
 ## Forelog
 
+**The new question is who can move a handoff forward when one controller has stale files.** A shared [portal decision](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs) now selects one successor before donor retirement. The market receiver names a predecessor by its scope and donor lease. The winning grant commits to the paid boundary and recipient. A retry with an older donor copy competes for the same record. A retired donor needs positive readback of the original decision. The service example checks the retained assignment before requesting work and again before payment.
+
+The next boundary is concurrent service admission. A read before a request and a second read before payment do not serialize the entire operation against a concurrent transfer. Test an in-flight donor callback and a new successor competing for the same last authorized boundary. Make the durable decision account for the outstanding work and retain the original voucher in both orders. This needs an ordering rule shared with payment itself.
+
 The buyer can now persist a private transfer before closing a paid worker lease. The [controller](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) rechecks the last settled call, active delegation and successor expiry on retry. The [recovery path](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume/transfer.rs) checks both buyer journals and completes only missing writes. An already linked successor keeps its paid progress. The donor can redeliver its last voucher.
 
 The immediate operational question is what survives when the buyer disappears too. Extend the [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) to run the buyer and controller in separate processes. Kill the controller between receipt resolution and private record publication. Restore with only declared durable inputs. Compare the token sequence, per-lease billing frontier, claim receipts and final spendable balances with an uninterrupted purchase.
@@ -20,7 +24,7 @@ Three investments look worthwhile across the workshop.
 
 ### Where the other workshops meet this one
 
-The [proof journal](proof-log.md) can record two independently valid successors of one payment state. The market needs to choose which one consumed a particular allowance. Use two valid transfers from the same paid prefix to different successors. Allow either to win the first durable link, then require recovery in either order to preserve that choice. The current single-writer [test](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/successor_tests.rs) covers competing preparations. An independent controller replica needs an authoritative ordering mechanism before it can offer the same guarantee.
+The [proof journal](proof-log.md) can record two independently valid successors of one payment state. The market needs to choose which one consumed a particular allowance. Use two valid transfers from the same paid prefix to different successors. Allow either to win the first durable link, then require recovery in either order to preserve that choice. The [competing-proposals test](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/successor_tests.rs) covers competing preparations. Replicas now share a filesystem decision. Replicas with disjoint authority stores can still disagree.
 
 The [settlement experiment](solana/FORELOG.md) adds a second requirement. Even a correctly ordered debit is incomplete for the recipient until they can spend its output. Give a replacement watcher the public settlement evidence and the worker a separate private opening. Stop the buyer, retire the original mirror and require the worker to find and spend exactly its earned output. Price the independent exit together with the original proof.
 
@@ -61,10 +65,37 @@ The two fresh local runs passed with vault balances 250 → 246 → 242, buyer 1
 
 These wallets use fixture keys held by the same conductor. A separate process checks inference against supplied expectations. It does not observe settlement independently. To test independent custody, let each worker retain its own key and authenticated lease record, then reconstruct its payout after the buyer and original mirror disappear.
 
-Two more experiments emerged from reading the callers.
+### A transfer without a successor payment
 
-* **Idle successor.** The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs) reconstructs a transfer on the first paid step under new terms. Stop before that step. An explicit zero-payment transition should pin the selected successor and unchanged prefix, even if that successor never works.
-* **Recovery work.** The [trunk replay loop](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/replay.rs) runs once per accepted token. At prefix lengths two and three, the two restores on the buyer and the two on the successor imply ten extra trunk calls. This is a count from code, not a timing result. Compare a single causal pass with replay step by step. Require identical state, next logits, token draw and billing before changing the recovery algorithm.
+The [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) records the funded pair before buying and uses the same publication directory for the winning grant. Each of the two decisions costs 136 bytes on disk before filesystem overhead. The buyer's private 244-byte recovery record is separate. The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs) opens the retained decisions through a fresh portal, checks the proposed funding terms and verifies the stream. When B is idle it reconstructs the grant directly from A's paid prefix. Omitting B's explicit zero payout or shifting one unit between wallets fails reconciliation.
+
+| History from the same funding state | Ticks A, B | Earned | Refunded from the 20 reserved | Buyer including 120 change |
+| --- | --- | ---: | ---: | ---: |
+| A finishes and B times out before work | 2, 0 | 4 | 16 | 136 |
+| B continues after the interrupted transfer | 2, 2 | 8 | 12 | 132 |
+
+Both histories ran on separate copies of the pool, reusing A's claim. Only the continued branch became the example's final ledger. Its two exit proofs reduced the vault from 250 to 242. The second wallet reopened against the changed root. The published receipt orders competing choices in one trusted directory. It does not give distributed finality, independent operator custody or independent observation of the payout ledger. The test still supplies the expected payout totals and callback pins to the auditor.
+
+On hbox both profiles passed, including both audit subprocesses per profile. Everyday80 took 35.61 s and Standard128 48.14 s for this synthetic run on separate two-CPU sets. The binaries used direct Rust 1.99.1 compilation of the portal, SDK, node and example against warm dependencies, with optimization levels 0 for the first two and 1 for the others. These are functional checks, not production latency estimates. The 21 selected node tests include publication restart, competing proposals, interrupted writes, missing decisions, payout substitution, cold collection, repeated submissions and replay parity.
+
+### Rebuilding the paid prefix
+
+A restart used to call the trunk for every accepted draw. [Windowed replay](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/replay.rs) keeps long prompts intact, combines up to eight causal input rows and leaves the last draw pending. The chain still advances once per accepted token. An independent per-step reference checks bitwise state equality, pending input and chain identity. At a seven-token prompt, recovering after two and three accepted tokens now takes three calls per participant in total, previously five.
+
+| Prompt / accepted tokens | Projection calls | Uncached ms | With prepared weights ms |
+| --- | ---: | ---: | ---: |
+| 7 / 2 | 32 → 16 | 14.49 → 13.01 | 11.29 → 11.52 |
+| 7 / 3 | 48 → 32 | 17.02 → 15.80 | 12.73 → 12.76 |
+| 1 / 16 | 256 → 32 | 46.59 → 26.55 | 24.10 → 23.64 |
+| 17 / 16 | 256 → 48 | 71.79 → 52.93 | 49.11 → 48.83 |
+
+Medians of 11 fresh hbox test processes on cores 6 and 7. Each measured the reference first and the windowed implementation second, with setup outside the timer. Run the node library test `authenticated_prefix_rebuild_cost_and_parity` with `--nocapture`. The model is synthetic. Cache hits left little time to save. A registered-model comparison including scratch memory is still needed.
+
+### Which costs should we share?
+
+* [Exit proofs](market-exit-cost.md) halved bytes for two compatible earnings in one wallet. A worker with repeated payouts can consider pairing them and should retain an immediate exit option.
+* [CoZoda](market-cosnark.md) benefited from reusing committed trees from the first opening. The measurements include setup, sibling extraction and authenticated partials.
+* [Prefix BinPCS](market-sparse.md) favored late weights on sparse, low-claim jobs. At eight hiding claims the general-position check dominated. Paid inference uses Akita, so this does not measure token latency.
 
 ### Review results
 

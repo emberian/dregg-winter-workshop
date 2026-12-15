@@ -154,6 +154,36 @@ pub(super) fn rebuild_cached(
     )
 }
 
+// Bound decode scratch independently of history length. A long prompt
+// already fits the original prefill. Keep it intact to avoid repacking
+// the entire model repeatedly on short continuations.
+// A window can span a ChunkBuf flush. All inputs here already belong to
+// an authenticated causal prefix, so no draw depends on an unverified row.
+const RESTORE_ROWS: usize = 8;
+
+fn restore_windows(
+    prompt: &[u32],
+    consumed: &[u32],
+    mut visit: impl FnMut(&[u32]) -> Result<(), InferenceError>,
+) -> Result<(), InferenceError> {
+    let mut rest = consumed;
+    if prompt.len() >= RESTORE_ROWS || rest.is_empty() {
+        visit(prompt)?;
+    } else {
+        let mut rows = [0; RESTORE_ROWS];
+        let take = rest.len().min(RESTORE_ROWS - prompt.len());
+        let count = prompt.len() + take;
+        rows[..prompt.len()].copy_from_slice(prompt);
+        rows[prompt.len()..count].copy_from_slice(&rest[..take]);
+        visit(&rows[..count])?;
+        rest = &rest[take..];
+    }
+    for rows in rest.chunks(RESTORE_ROWS) {
+        visit(rows)?;
+    }
+    Ok(())
+}
+
 fn restore(
     model: &BonsaiGgufModel,
     config: &BonsaiRunConfig,
@@ -172,31 +202,125 @@ fn restore(
     }
     let mut state = BonsaiModelState::new_for_model(model, config.try_chunk_buf_config()?);
     let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(prompt));
-    // Step zero consumes the whole prompt. Each following pass consumes
-    // only the previous draw. Keep the newest draw pending for the next pass.
-    let mut pending = prompt;
-    for (step, token) in accepted.iter().enumerate() {
-        // These draws have already been verified. The vocabulary projection
-        // and transcript digests are readouts with no effect on the trunk.
+    let Some((&pending, consumed)) = accepted.split_last() else {
+        return Ok((state, prompt.to_vec(), chain));
+    };
+    // Run only the trunk. The latest draw remains the input to the next
+    // live step. Advance the chain for every accepted draw, including it.
+    restore_windows(prompt, consumed, |rows| {
         forward_trunk(
             model,
             backend,
             &mut state,
-            pending,
+            rows,
             TokenMathMode::Portable,
             false,
             None,
         )?;
-        chain.advance(step as u64, *token);
-        pending = std::slice::from_ref(token);
+        Ok(())
+    })?;
+    for (step, &token) in accepted.iter().enumerate() {
+        chain.advance(step as u64, token);
     }
-    Ok((state, pending.to_vec(), chain))
+    Ok((state, vec![pending], chain))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bonsai_engine::{fixtures::synth_bonsai_model, forward_tokens_verifiable};
+
+    // Independent per-payment reference. Preserve the original prompt
+    // boundary, then consume one previous token for each subsequent step.
+    fn sequential(
+        model: &BonsaiGgufModel,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        accepted: &[u32],
+        backend: &mut LocalProjections<'_>,
+    ) -> Restored {
+        let mut state = BonsaiModelState::new_for_model(model, config.chunk_buf_config());
+        let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(prompt));
+        let mut pending = prompt;
+        for (i, token) in accepted.iter().enumerate() {
+            forward_trunk(
+                model,
+                backend,
+                &mut state,
+                pending,
+                TokenMathMode::Portable,
+                false,
+                None,
+            )
+            .unwrap();
+            chain.advance(i as u64, *token);
+            pending = std::slice::from_ref(token);
+        }
+        (state, pending.to_vec(), chain)
+    }
+
+    #[test]
+    fn prefix_windows_preserve_order_and_bound_scratch() {
+        let prompt: Vec<_> = (0..35).collect();
+        let tokens: Vec<_> = (100..100 + MAX_GENERATION_STEPS as u32).collect();
+        for p in 1..=prompt.len() {
+            for k in [0, 1, 2, 7, 8, 9, 15, 16, 17, MAX_GENERATION_STEPS - 1] {
+                let mut seen = Vec::new();
+                let mut calls = 0;
+                restore_windows(&prompt[..p], &tokens[..k], |rows| {
+                    if rows.len() > RESTORE_ROWS {
+                        assert_eq!(rows, &prompt[..p]);
+                        assert_eq!(calls, 0);
+                    }
+                    assert!(!rows.is_empty());
+                    seen.extend_from_slice(rows);
+                    calls += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(calls, (p.min(RESTORE_ROWS) + k).div_ceil(RESTORE_ROWS));
+                assert_eq!(seen, [&prompt[..p], &tokens[..k]].concat());
+            }
+        }
+    }
+
+    #[test]
+    fn authenticated_prefix_rebuild_cost_and_parity() {
+        use std::time::Instant;
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let config = BonsaiRunConfig {
+            chunk_w: 8,
+            ..Default::default()
+        };
+        let (_, cache, _) = prepare_worker(&model, &config).unwrap();
+        let prompt: Vec<_> = (1..=17).collect();
+        let tokens: Vec<_> = (20..=35).collect();
+        for (p, k) in [(7, 0), (7, 2), (7, 3), (1, 16), (17, 1), (17, 16)] {
+            for shared in [None, Some(&cache)] {
+                let mut reference = LocalProjections::new(&config, shared);
+                let mut batched = LocalProjections::new(&config, shared);
+                let start = Instant::now();
+                let (a, x, c) =
+                    sequential(&model, &config, &prompt[..p], &tokens[..k], &mut reference);
+                let serial = start.elapsed();
+                let start = Instant::now();
+                let (b, y, d) =
+                    restore(&model, &config, &prompt[..p], &tokens[..k], &mut batched).unwrap();
+                let windowed = start.elapsed();
+                assert!(a.state_bit_eq(&b, false), "prompt={p} accepted={k}");
+                assert_eq!((x, c), (y, d));
+                let matrices = model.worker_weights(false, true).len() - 1;
+                let windows = if k == 0 {
+                    0
+                } else {
+                    (p.min(RESTORE_ROWS) + k - 1).div_ceil(RESTORE_ROWS)
+                };
+                assert_eq!(reference.projections, matrices * k);
+                assert_eq!(batched.projections, matrices * windows);
+                eprintln!("prefix prompt={p} accepted={k} cached={} projections={}→{} sequential={serial:?} windowed={windowed:?}",shared.is_some(),reference.projections,batched.projections);
+            }
+        }
+    }
 
     #[test]
     fn state_only_restores_paid_prefix() {
@@ -241,7 +365,11 @@ mod tests {
             full.projections,
             model.worker_weights(false, true).len() * accepted.len()
         );
-        assert_eq!(full.projections - replay.projections, accepted.len());
+        assert_eq!(
+            replay.projections,
+            (model.worker_weights(false, true).len() - 1)
+                * (prompt.len() + accepted.len() - 1).div_ceil(RESTORE_ROWS)
+        );
         eprintln!(
             "paid prefix projections: full={} state-only={}",
             full.projections, replay.projections

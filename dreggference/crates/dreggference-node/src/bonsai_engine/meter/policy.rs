@@ -17,6 +17,57 @@ use panzk_zkvm::{
 };
 use std::path::Path;
 
+/// Stable name for the donor right. All checkpoints of the same funded
+/// channel compete for the same slot, even on different controllers. The
+/// tick, prior grant, request, response, generation and receiving lease are
+/// bound by the *candidate* digest, never by the key of the race.
+pub fn handoff_predecessor(scope: [u8; 32], donor: &Pool5PayWordChannelTerms) -> [u8; 32] {
+    sha256(&[b"DRGHNDO1/predecessor", &scope, &donor.app_tag()])
+}
+
+/// Shared, authenticated, write-once decision for one predecessor.
+/// All controllers must use the same ordering authority. A local map can
+/// simulate the contract but cannot prevent two hosts from forking it.
+pub trait HandoffWinner {
+    /// `Ok(None)` means confirmed absence. Unavailable or unverifiable
+    /// state must return an error and cannot authorize another publication.
+    fn lookup(&self, predecessor: [u8; 32]) -> Result<Option<[u8; 32]>, InferenceError>;
+
+    /// Atomically install the candidate only on absence. Return the durable
+    /// winner, including when another candidate won a concurrent attempt.
+    fn choose(
+        &mut self,
+        predecessor: [u8; 32],
+        candidate: [u8; 32],
+    ) -> Result<[u8; 32], InferenceError>;
+}
+
+/// Existing retirement and link effects can only be reconciled against
+/// an already-published decision. Never recreate missing authority from
+/// a local journal. A lost reply or failed readback can safely retry.
+pub(super) fn confirm_winner(
+    authority: &mut (impl HandoffWinner + ?Sized),
+    predecessor: [u8; 32],
+    candidate: [u8; 32],
+    retired: bool,
+) -> Result<(), InferenceError> {
+    let winner = match authority.lookup(predecessor)? {
+        Some(winner) => winner,
+        None if retired => return Err(engine_err("missing decision for retired donor")),
+        None => {
+            let winner = authority.choose(predecessor, candidate)?;
+            if authority.lookup(predecessor)? != Some(winner) {
+                return Err(engine_err("unconfirmed handoff decision"));
+            }
+            winner
+        }
+    };
+    if winner != candidate {
+        return Err(engine_err("another successor won the handoff"));
+    }
+    Ok(())
+}
+
 pub struct InferencePolicy<'a, A: CallAuthenticator, F: FloorChecker> {
     pub portal: &'a mut AnchorPortalHost,
     pub lair: &'a mut Lair<A, F>,
@@ -260,8 +311,9 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
 
     /// Persist a private, authenticated transfer record before either
     /// client journal changes. Repeating the same intent is harmless. The
-    /// returned pin is for the controller. Wait for handoff completion
-    /// before releasing it to a worker.
+    /// returned pin identifies a candidate only. Several alternatives can
+    /// be prepared. Release a grant only after handoff or recovery returns
+    /// the winning packet.
     pub fn prepare_handoff(
         &self,
         source: &InferenceMeter<'_>,
@@ -280,7 +332,8 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         Ok(packet.digest())
     }
 
-    /// Retire a generation at the latest verified and paid boundary.
+    /// Prepare the packet and confirm its shared selection before retiring
+    /// the donor at the latest verified and paid boundary.
     /// The successor must have its own unspent, funded lease. After an
     /// error drop both sessions and reconcile with `recover_handoff`.
     pub fn handoff(
@@ -289,6 +342,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         last_paid: &InferenceCall,
         successor: &mut InferenceMeter<'_>,
         record_path: &Path,
+        winner: &mut (impl HandoffWinner + ?Sized),
     ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
         let pin = self.handoff_authority(last_paid, [*source.terms(), *successor.terms()])?;
         let packet = source.prepare_transfer(
@@ -298,6 +352,11 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             &last_paid.handle.request_port_commit48,
             record_path,
         )?;
+        let predecessor = handoff_predecessor(
+            source.channel.current_voucher().allowance_id,
+            source.terms(),
+        );
+        confirm_winner(winner, predecessor, packet.digest(), false)?;
         source.transfer_into(successor, packet)
     }
 
@@ -318,6 +377,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         prompt: &[u32],
         temperature_q16: u32,
         record_path: &Path,
+        winner: &mut (impl HandoffWinner + ?Sized),
     ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
         let pin = self.handoff_authority(last_paid, terms)?;
         InferenceMeter::recover_transfer(
@@ -332,6 +392,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             pin,
             last_paid.inherited,
             &last_paid.handle.request_port_commit48,
+            winner,
         )
     }
 
