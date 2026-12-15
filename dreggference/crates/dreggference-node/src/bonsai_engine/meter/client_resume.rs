@@ -142,6 +142,35 @@ pub struct InferenceMeter<'a> {
     pub(super) pending: Pending,
 }
 
+/// An offline snapshot of one buyer's durable decisions. A MAC protects
+/// the contents, while freshness still needs an independent checkpoint.
+pub struct IssuedHistory {
+    _lock: Journal,
+    tip: Checkpoint,
+    pending: bool,
+}
+impl IssuedHistory {
+    pub fn authorized(&self) -> u32 {
+        self.tip.tokens.len() as u32
+    }
+    pub fn pending(&self) -> bool {
+        self.pending
+    }
+    pub fn reconcile(
+        &self,
+        expected_tick: u32,
+        worker: &mut super::WorkerMeter,
+    ) -> Result<&[u32], InferenceError> {
+        if expected_tick == 0 || expected_tick != self.authorized() {
+            return Err(engine_err("unexpected authorized tick"));
+        }
+        let frame = TabTickFrame::from_wire_bytes(&self.tip.frame)
+            .map_err(|_| engine_err("invalid payment"))?;
+        worker.reconcile(frame, &self.tip.tokens, self.tip.digest)?;
+        Ok(&self.tip.tokens)
+    }
+}
+
 impl<'a> InferenceMeter<'a> {
     /// Call before funding. Retain the high-entropy custody secret separately
     /// from this journal. Every opening generates a fresh per-lease salt.
@@ -393,6 +422,36 @@ impl<'a> InferenceMeter<'a> {
         let replay = StapledReplayVerifier::new(model, config, prompt, prompt_digest)?;
         let model_plan = replay::model_plan(model, config);
         let domain = payword_chan_domain(max_ticks, unit_price, expiry, &worker, &buyer);
+        let (pay_seed, mac_key) = Self::job_keys(
+            custody,
+            salt,
+            scope,
+            domain,
+            model_plan,
+            prompt_digest,
+            temperature_q16,
+        );
+        let channel = TabTickSession::new_shielded_pool5(
+            *pay_seed,
+            scope,
+            max_ticks as u32,
+            unit_price,
+            expiry,
+            worker,
+            buyer,
+        )?;
+        Ok((replay, channel, model_plan, mac_key))
+    }
+
+    fn job_keys(
+        custody: &Digest,
+        salt: &Digest,
+        scope: Digest,
+        domain: Digest,
+        model_plan: Digest,
+        prompt_digest: Digest,
+        temperature_q16: u32,
+    ) -> (Zeroizing<Digest>, Zeroizing<Digest>) {
         // A fully exhausted PayWord chain discloses its last preimage. This
         // must never authorize another lease or authenticate a checkpoint.
         let mut keys = blake3::Hasher::new_keyed(custody);
@@ -408,16 +467,53 @@ impl<'a> InferenceMeter<'a> {
         let mut mac_key = Zeroizing::new([0; 32]);
         material.fill(&mut *pay_seed);
         material.fill(&mut *mac_key);
-        let channel = TabTickSession::new_shielded_pool5(
-            *pay_seed,
+        (pay_seed, mac_key)
+    }
+
+    /// Read authenticated local history without loading the model or creating
+    /// authority for another request. Retain the journal lock until done.
+    pub fn issued_history(
+        path: &Path,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        model_plan: Digest,
+        prompt: &[u32],
+        temperature_q16: u32,
+        custody: &Digest,
+    ) -> Result<IssuedHistory, InferenceError> {
+        if *custody == [0; 32] {
+            return Err(engine_err("missing client custody"));
+        }
+        let journal = Journal::lock(path, ROLE, &scope, &terms.app_tag())?;
+        let data = journal.read()?;
+        let (tip, pending) = Checkpoint::decode(&data, terms.max_ticks)?;
+        let domain = payword_chan_domain(
+            terms.max_ticks,
+            terms.unit_price,
+            terms.expiry_slot,
+            &terms.payee_owner_root,
+            &terms.payer_refund_owner_root,
+        );
+        let (_, key) = Self::job_keys(
+            custody,
+            &tip.salt,
             scope,
-            max_ticks as u32,
-            unit_price,
-            expiry,
-            worker,
-            buyer,
-        )?;
-        Ok((replay, channel, model_plan, mac_key))
+            domain,
+            model_plan,
+            stapled_prompt_digest_for_tokens(prompt),
+            temperature_q16,
+        );
+        let (body, tag) = data.split_at(data.len() - MAC);
+        if tip.continuation.is_some()
+            || blake3::keyed_hash(&key, body) != blake3::Hash::from_bytes(tag.try_into().unwrap())
+        {
+            return Err(engine_err("unconfirmed buyer checkpoint"));
+        }
+        Ok(IssuedHistory {
+            _lock: journal,
+            tip,
+            pending: pending.is_some(),
+        })
     }
 
     pub fn plan_digest(&self) -> Digest {

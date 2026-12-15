@@ -16,7 +16,7 @@ mod worker_resume;
 
 use super::{engine_err, InferenceError, TabTickFrame};
 pub use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
-pub use client_resume::InferenceMeter;
+pub use client_resume::{InferenceMeter, IssuedHistory};
 use dreggference_wire::receipt::sha256;
 pub use policy::{InferenceCall, InferencePolicy};
 pub use worker_resume::{WorkerGeneration, WorkerJournal, WorkerMeter};
