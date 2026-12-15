@@ -259,7 +259,7 @@ def benchmark(profile, fixtures, osaka=None):
         joined = scripts / 'RowJoined.t.sol.in'
         transcript = (scripts / 'RowTranscript.sol.in').read_text()
         (root / 'test/RowTranscript.sol').write_text(transcript.replace('@ROW_DRAWS@', str(draws)))
-        for name in ['RowFold', 'RowTree', 'RowScalar', 'RowBind', 'RowFunctional', 'RowSlots', 'RowWord']:
+        for name in ['RowFold', 'RowTree', 'RowScalar', 'RowBind', 'RowFunctional', 'RowSlots', 'RowWord', 'RowPage']:
             copy(EVM / f'artifacts/{name}.bin', root / 'artifacts')
         prefix = 'RowPrefixEveryday' if draws == 42 else 'RowPrefix'
         copy(EVM / f'artifacts/{prefix}.bin', root / 'artifacts/RowPrefix.bin')

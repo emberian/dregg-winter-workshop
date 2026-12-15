@@ -201,6 +201,28 @@ contract RowJoined is RowQuotient, RowTranscript {
         require(!ok, "changed instruction program");
     }
 
+    // Same operands, destination count, live vector and ABI on both
+    // paths. The difference isolates the incremental cost of MUL vs XOR.
+    function testPageCost() public {
+        address interpreter = address(0xB185);
+        vm.etch(interpreter, vm.readFileBinary("artifacts/RowPage.bin"));
+        bytes memory input = abi.encodePacked(bytes4(keccak256("rowPage()")),
+            uint16(2),uint16(512),uint16(1),new bytes(512*5),uint16(513),cut(load("y"),0,80));
+        for (uint i; i<512; i++) input[10+5*i+4] = 0x01;
+        uint start = gasleft();
+        (bool ok,bytes memory sum) = interpreter.staticcall(input);
+        uint cheap = start-gasleft();
+        require(ok && sum.length==40);
+        for (uint i; i<512; i++) input[10+5*i] = 0x01;
+        start = gasleft();
+        (bool success,bytes memory product) = interpreter.staticcall(input);
+        uint costly = start-gasleft();
+        require(success && product.length==40 && keccak256(product)!=keccak256(sum));
+        emit log_named_uint("512 page XORs",cheap);
+        emit log_named_uint("512 page products",costly);
+        emit log_named_uint("increment per product",(costly-cheap)/512);
+    }
+
     function testJoined() public {
         bytes memory tree = load("tree");
         bytes memory coeff = load("y");
