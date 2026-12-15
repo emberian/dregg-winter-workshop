@@ -53,9 +53,7 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::Instruction;
 use solana_keypair::Keypair;
-use solana_message::Message;
 use solana_signer::Signer;
-use solana_transaction::Transaction;
 
 const POOL_SPEND_WPRG: &[u8] = include_bytes!("../../dreggference-wire/artifacts/pool_spend_q10.wprg");
 const SOL: u64 = 1_000_000_000;
@@ -80,6 +78,26 @@ fn deploy_so(name: &str) -> PathBuf {
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir).join(name);
     assert!(p.exists(), "missing compiled SBF binary {}; build with cargo-build-sbf first", p.display());
     p
+}
+
+/// Price the whole proof stage separately from the final payout CPI.
+/// Excludes the reusable verifying key and vault setup.
+#[derive(Default)]
+struct StageCost {
+    txs: u64,
+    cu: u64,
+}
+
+impl StageCost {
+    fn send(&mut self, svm: &mut LiteSVM, ixs: &[Instruction], writer: &Keypair) {
+        self.cu += send(svm, ixs, writer, &[writer]);
+        self.txs += 1;
+    }
+
+    fn report(&self, proof_bytes: usize, stage_bytes: usize, cranks: u64, setup_cu: u64) {
+        println!("stage: proof={proof_bytes}B account={stage_bytes}B upload_and_freeze_txs={} upload_and_freeze_cu={setup_cu} cranks={cranks} crank_cu={} total_txs={} total_cu={}",
+            self.txs - cranks, self.cu - setup_cu, self.txs, self.cu);
+    }
 }
 
 fn send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> u64 {
@@ -183,23 +201,26 @@ impl Env {
         let (v, w) = (self.verifier, writer.pubkey());
         let stage = zk_stage_pda(&v, &w, &salt);
         let len = |svm: &LiteSVM| svm.get_account(&stage).map_or(0, |a| a.data.len());
-        send(&mut self.svm, &[ix_zk_init_stage(&v, &w, &self.vk, &salt, &statements_root, proof.len() as u32)], writer, &[writer]);
+        let mut cost = StageCost::default();
+        cost.send(&mut self.svm, &[ix_zk_init_stage(&v, &w, &self.vk, &salt, &statements_root, proof.len() as u32)], writer);
         while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK {
-            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
         }
         for ix in ixs_zk_write_stage(&v, &w, &stage, &proof) {
-            send(&mut self.svm, &[ix], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix], writer);
         }
         while len(&self.svm) < pool_spend_stage_len(proof.len()) {
-            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
         }
-        send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, &self.vk, &stage)], writer, &[writer]);
-        for _ in 0..200 {
+        cost.send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, &self.vk, &stage)], writer);
+        let setup_cu = cost.cu;
+        for cranks in 0..200 {
             if zk_stage_verified(&self.svm.get_account(&stage).unwrap().data) {
+                cost.report(proof.len(), len(&self.svm), cranks, setup_cu);
                 return stage;
             }
             let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_verify_crank(&v, &self.vk, &stage, 1, None)];
-            send(&mut self.svm, &ixs, writer, &[writer]);
+            cost.send(&mut self.svm, &ixs, writer);
         }
         panic!("the proof did not verify within 200 cranks");
     }
@@ -791,23 +812,26 @@ impl Env {
         let (v, w) = (self.verifier, writer.pubkey());
         let stage = zk_stage_pda(&v, &w, &salt);
         let len = |svm: &LiteSVM| svm.get_account(&stage).map_or(0, |a| a.data.len());
-        send(&mut self.svm, &[ix_zk_init_stage(&v, &w, vk, &salt, &proved.statements_root, proof.len() as u32)], writer, &[writer]);
+        let mut cost = StageCost::default();
+        cost.send(&mut self.svm, &[ix_zk_init_stage(&v, &w, vk, &salt, &proved.statements_root, proof.len() as u32)], writer);
         while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK {
-            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
         }
         for ix in ixs_zk_write_stage(&v, &w, &stage, proof) {
-            send(&mut self.svm, &[ix], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix], writer);
         }
         while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + proof.len() + tail {
-            send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer, &[writer]);
+            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
         }
-        send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, vk, &stage)], writer, &[writer]);
-        for _ in 0..400 {
+        cost.send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, vk, &stage)], writer);
+        let setup_cu = cost.cu;
+        for cranks in 0..400 {
             if zk_stage_verified(&self.svm.get_account(&stage).unwrap().data) {
+                cost.report(proof.len(), len(&self.svm), cranks, setup_cu);
                 return stage;
             }
             let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_verify_crank(&v, vk, &stage, 1, None)];
-            send(&mut self.svm, &ixs, writer, &[writer]);
+            cost.send(&mut self.svm, &ixs, writer);
         }
         panic!("the proof did not verify within 400 cranks");
     }
