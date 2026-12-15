@@ -1,0 +1,51 @@
+// Opt-in loopback Playwright transport, isolated to one Chrome page.
+// Call immediately after newPage() for every sender or recipient context.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+
+const directMethod = `async proveEvm(input, schedule = EVM_DEMO_SCHEDULE, rowLab = false) {
+    if (schedule !== "quarter-everyday" || !rowLab || this.prover.mode !== "st")
+      throw new Error("Use the local single-threaded direct payment profile.");
+    const entropy = randomBytes(32);
+    try {
+      const fields = fieldsExactly(await this.call("dw_evm_prove_direct", [
+        ...evmJoinSplitFields(input), entropy
+      ]), 3, "Direct proof");
+      const proofBytes = fields[2];
+      if (proofBytes.length <= 8 || !equalBytes(proofBytes.slice(0,8), textBytes("DWWP3N01")))
+        throw new Error("Wrong direct proof envelope");
+      return {statement: expectLength(fields[0],352,"Statement"),
+        digest: expectLength(fields[1],32,"Spend digest"), proofBytes};
+    } finally { entropy.fill(0); }
+  }
+  `;
+
+export async function installNativeVault(page, path) {
+  assert.equal(page.url(), "about:blank", "Install the opt-in vault before navigation");
+  const wasm = readFileSync(path);
+  const module = new WebAssembly.Module(wasm);
+  assert.deepEqual(WebAssembly.Module.imports(module), [], "Unexpected browser vault host import");
+  const names = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
+  assert.ok(names.has("dw_evm_prove_direct") && !names.has("dw_evm_prove"), "Expected direct-only vault");
+  const local = url => url.protocol === "http:" && url.hostname === "127.0.0.1";
+  await page.route(url => local(url) && url.pathname === "/dreggfi_vault.wasm", async route => {
+    if (route.request().method() !== "GET" ||
+        new URL(page.url()).origin !== new URL(route.request().url()).origin) return route.abort();
+    await route.fulfill({ status: 200, contentType: "application/wasm", body: wasm,
+      headers: { "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin" } });
+  });
+  await page.route(url => local(url) && url.pathname === "/src/vault.ts", async route => {
+    if (route.request().method() !== "GET" ||
+        new URL(page.url()).origin !== new URL(route.request().url()).origin) return route.abort();
+    const original = await route.fetch({maxRedirects:0});
+    assert.equal(original.status(), 200);
+    const text = await original.text();
+    const start = text.indexOf("async proveEvm(");
+    const end = text.indexOf("async proveJoinSplit(", start);
+    assert.ok(start >= 0 && end > start && text.slice(start,end).includes('"dw_evm_prove"'),
+      "Vault client ABI changed. Refuse the older proof path.");
+    await route.fulfill({ status:200, contentType:"text/javascript",
+      body: text.slice(0,start) + directMethod + text.slice(end),
+      headers: { "Cache-Control": "no-store" } });
+  });
+}
