@@ -41,6 +41,7 @@ const sig = s => execFileSync("cast", ["sig", s], {encoding: "utf8"}).trim();
 const word = n => BigInt(n).toString(16).padStart(64, "0");
 const tail = hex => word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
 const evmHex = path => readFileSync(new URL("../../evm/" + path, import.meta.url)).toString("hex");
+let capital, phase;
 let to;
 let vite, browser;
 try {
@@ -58,6 +59,7 @@ try {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
         assert.equal(receipt.status, expectedStatus, hash);
+        if (capital) await capital.record(phase,receipt,data);
         return receipt;
       }
       await wait(20);
@@ -296,7 +298,12 @@ async function browserChecks(send, descriptor, deploy, transact) {
   }
   if (settle) {
     await page.context().close();
+    if (process.env.EVM_CAPITAL_OUT) {
+      capital = await (await import("./evm-capital.mjs")).capture(rpc,to,rows.verifier);
+    }
+    phase = "Transfer";
     const transfer = await rows.spend(to,result);
+    phase = "Publish root";
     const publication = await send(sig("commitRoot()"));
     console.log(JSON.stringify({tier,transfer,publication}));
     const buyer = await reopen(23);
@@ -325,9 +332,16 @@ async function browserChecks(send, descriptor, deploy, transact) {
     const balance = async a=>BigInt(await rpc("eth_getBalance",a,"latest"));
     const before=await balance(destination);
     const held=await balance(to);
+    phase = "Withdrawal";
     const withdrawal=await rows.spend(to,exit);
     assert.equal(await balance(destination)-before,150n);
     assert.equal(held-await balance(to),150n);
+    if (capital) {
+      const {rows} = capital;
+      assert.equal(rows.reduce((n,r)=>n+r.gas,0),transfer.gas+publication+withdrawal.gas);
+      assert.equal(rows.reduce((n,r)=>n+r.verifier.added-r.verifier.cleared,0),0);
+      writeFileSync(process.env.EVM_CAPITAL_OUT, JSON.stringify({tier,proofBytes:[result.bytes,exit.proof.length/2],rows},null,2)+"\n",{flag:"wx"});
+    }
     console.log(JSON.stringify({tier,settled:true,paidWei:150,transfer,publication,withdrawal,
       gas:transfer.gas+publication+withdrawal.gas,proofBytes:[result.bytes,exit.proof.length/2]}));
     return;

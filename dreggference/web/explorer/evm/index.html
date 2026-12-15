@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Ethereum settlement · Dregg protocol explorer</title>
+    <link href="/src/explorer.css" rel="stylesheet" />
+  </head>
+  <body>
+    <header>
+      <nav>
+        <a href="/">◈ &nbsp; DreggFi</a><span>/ &nbsp; Protocol explorer</span>
+        <small>Ethereum · Local Osaka Anvil</small><a class="switch" href="/explorer/">Solana ↗</a>
+      </nav>
+    </header>
+    <main>
+      <section>
+        <small>Everyday80 &nbsp; / &nbsp; Browser proof · local execution</small>
+        <h1>Private payment <i>→</i> independent exit</h1>
+        <p>The sender pays a 150 wei invoice. After the relayer publishes the new root, a fresh browser
+          reconstructs the recipient’s path and proves a withdrawal. The vault pays out 150 wei.
+          This run used test identities and a simulated Solana origin.</p>
+        <div id="capital">
+          <div><small>Execution + calldata</small><strong id="gas"></strong>Gas across the full run</div>
+          <div><small>Vault growth</small><strong id="retained"></strong>Net new nonzero slots</div>
+          <div><small>Verifier growth</small><strong id="checkpoints"></strong>Net new nonzero slots</div>
+        </div>
+        <div class="controls">
+          <label for="price">Effective gas price · gwei</label>
+          <input id="price" type="number" min="0" step="any" value="1" />
+          <output id="eth" for="price"></output>
+        </div>
+        <p>Change the assumed price to estimate ETH spent on gas. Setup, deposits and initial root
+          publications are excluded. No separate rent balance is reserved for storage.</p>
+      </section>
+      <section>
+        <small>01 &nbsp; / &nbsp; Transaction trace</small>
+        <h2>Where does the work land?</h2>
+        <p>Each bar represents one transaction. Height shows gas used against the 16,777,216 gas limit.
+          Select a bar to see how many storage slots changed.</p>
+        <p id="transport"></p>
+        <div id="cost"></div>
+        <div id="gasRail"></div>
+        <h3 id="step"></h3>
+        <p id="detail"></p>
+        <div id="changes"></div>
+        <p id="running"></p>
+      </section>
+      <section>
+        <small>02 &nbsp; / &nbsp; Persistent state</small>
+        <h2>What survives the withdrawal?</h2>
+        <p id="survives"></p>
+        <p id="frontier"></p>
+        <p>The verifier passes a checkpoint from one transaction to the next. The final call
+          consumes it. Interrupted runs can leave a checkpoint behind. The vault keeps spent-input
+          markers and published roots, and updates its tree frontier in place.</p>
+        <p>Counts compare nonzero 32-byte storage slots before and after each transaction in the
+          vault and staged verifier. They exclude transient writes, logs, contract code and trie overhead.
+          A cleared slot is not an ETH payout. Gas figures already include applicable refunds.</p>
+        <a id="download" download="evm-capital.json">Download measured gas and slot changes ↓</a>
+      </section>
+    </main>
+    <footer><a href="/explorer/">← Solana settlement</a><span>DreggFi · Ethereum</span></footer>
+    <script type="module" src="/src/evm-capital.ts"></script>
+  </body>
+</html>

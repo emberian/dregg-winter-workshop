@@ -401,3 +401,35 @@ dd {
 @media (max-width: 760px) {
   #capital, #forecast { grid-template-columns: 1fr; }
 }
+nav .switch { font: 14px var(--mono); letter-spacing: 0; }
+#eth { color: var(--mint); }
+#price { width: 144px; }
+#gasRail {
+  display: flex;
+  height: 158px;
+  gap: 4px;
+  background: repeating-linear-gradient(to bottom, var(--line) 0 1px, transparent 1px 25%);
+}
+#gasRail button {
+  flex: 1;
+  padding: 0;
+  border-radius: 4px 4px 0 0;
+  background: linear-gradient(to top, var(--bar) var(--gas), transparent var(--gas));
+  border-color: transparent;
+}
+#gasRail button:hover, #gasRail button[aria-pressed="true"] {
+  border-color: white;
+  box-shadow: inset 0 -3px white;
+}
+#changes {
+  display: grid;
+  grid-template-columns: auto repeat(3, 1fr);
+  font: 14px/2 var(--mono);
+  max-width: 640px;
+}
+#changes span { border-bottom: 1px solid var(--line); text-align: right; }
+#changes span:nth-child(4n+1) { text-align: left; color: var(--muted); }
+@media (max-width: 550px) {
+  #changes { font-size: 12px; }
+  #gasRail { gap: 2px; }
+}
