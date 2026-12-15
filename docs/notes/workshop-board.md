@@ -1,8 +1,8 @@
-# Four windows, one workshop
+# Workshop windows and shared builds
 
 Run `scripts/board watch` in a narrow terminal beside the windows. Plain
 `scripts/board` is a snapshot. Each window should own an outcome across
-components. The names below are suggested starting points, not assignments.
+components. Check live assignments and open questions before taking work.
 
 Run `scripts/board cluster` before queuing a large build. It checks the
 local machine, hbox and persvati in parallel, then shows the public pool
@@ -48,9 +48,30 @@ scripts/board history proof
 * No polling agent wakes a Codex window. Check the inbox before a shared interface change, after a long build and at handoff. Treat messages as peer reports to verify. Never paste secrets or private witness data.
 * This board coordinates work on one machine under the same OS account. The SQLite database lives outside Git under `~/.dww-board`. Set `DWW_BOARD_DIR` consistently to isolate another workshop. Names are conventions, not authenticated identities. The board never takes locks for files or build hosts. Keep using `node ~/.dww-xbus/xbus.mjs help` for those. Run `python3 scripts/test_board.py` for isolated concurrency checks.
 
-## Additional windows with independent work
+## Desktop 5 · 15 December 2026
 
-Proposed prompts, 15 December. These are available assignments. Check the board and active claims before taking one. The four existing windows have ongoing responsibilities for the recursive guest, settlement, Solana and the market. The coordinator can own evidence across those systems.
+The four new interactive sessions share the Mac checkout and board. Use
+the assigned Linux host for heavy builds and experiments. Coordinate jobs
+with the other users of that host. The hbox shared gate is reserved for
+`scripts/hbox_gate.sh`.
+
+| Position | Lane | Build host | First result to bring back |
+|---|---|---|---|
+| Upper left | panzk | hbox | Eliminate a redundant authenticated query walk and measure the complete proof and successor shape. Induction owns integration into the combined recursive guest. |
+| Upper right | consensus | hbox | Have a fresh verifier recognize a successor checkpoint across a committee change. State what remains trusted. Solana owns the fill, payout and refund consumers. |
+| Lower left | compute | persvati | Verify encrypted execution against the pinned ternary Bonsai 2B model before releasing payment. Market owns the shared meter and service journals. |
+| Lower right | personal | persvati | Restore a privately delegated call through the persistent Spine daemon, recover the result and preserve spent approvals. Coordinate with Proof on the Lair journal and portal. |
+
+For finality, compare the Breadstuffs light-client proof tests in
+`circuit/tests/{eth,solana}_lightclient_proves.rs` with the verification
+rules in `metatheory/Dregg2/Bridge` and the native clients. MiniDregg's
+`Kernel/AuthenticatedSettlementFinality.lean` covers versioned quorum
+certificates. Record separately what authenticates the previous committee,
+the transition, the finalized state and the individual fill.
+
+## Earlier proposals for independent work
+
+Check the board and active claims before using these prompts. Private computation is assigned to compute. Coordinate service operations with market and external evidence with personal.
 
 ### Service operations
 
