@@ -29,20 +29,23 @@ fn reply(
     terms: Pool5PayWordChannelTerms,
     era: u64,
 ) -> Vec<u8> {
-    let obs = control.observe(host, pool, now(era)).unwrap();
-    // The controller supplies the pin independently of the encrypted record.
-    let custody = FaceIdPrfCustody::from_prf_secret([55; 32]).unwrap();
-    let mut remote =
-        ServiceWatch::resume(pool, era, terms, &custody, &obs.encrypted, obs.pin).unwrap();
-    assert!(matches!(
-        remote.plan(pool, era),
-        Ok(WatchAction::Collect { .. })
-    ));
-    sender
-        .tag(
-            WATCHER,
-            &authority(host).collection_message(&obs.capability, &obs.pin),
-        )
+    control
+        .observe(host, pool, now(era), |obs| {
+            // The controller supplies the pin independently of the encrypted record.
+            let custody = FaceIdPrfCustody::from_prf_secret([55; 32]).unwrap();
+            let mut remote =
+                ServiceWatch::resume(pool, era, terms, &custody, &obs.encrypted, obs.pin).unwrap();
+            assert!(matches!(
+                remote.plan(pool, era),
+                Ok(WatchAction::Collect { .. })
+            ));
+            Ok(sender
+                .tag(
+                    WATCHER,
+                    &authority(host).collection_message(&obs.capability, &obs.pin),
+                )
+                .unwrap())
+        })
         .unwrap()
 }
 
@@ -81,7 +84,7 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
     let both = (1 << READ) | (1 << SCHEDULE);
 
     delegate(&mut host, &sender, (TARGET.0, TARGET.1 + 1), both, 499);
-    assert!(control.observe(&host, &pool, now(400)).is_err());
+    assert!(control.observe(&host, &pool, now(400), |_| Ok(())).is_err());
     turn(&mut host, &sender, revoke.clone());
     delegate(&mut host, &sender, TARGET, 1 << READ, 499);
     let read_only = reply(&host, &sender, &mut control, &pool, terms, 401);
@@ -119,6 +122,44 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
     assert!(control
         .schedule(&mut host, &pool, now(408), &stale)
         .is_err());
+    // Failed replacement must not invalidate a signed, published recommendation.
+    let mut failed_tag = Vec::new();
+    let failed = control.observe(&host, &pool, now(408), |obs| {
+        failed_tag = sender
+            .tag(
+                WATCHER,
+                &authority(&host).collection_message(&obs.capability, &obs.pin),
+            )
+            .unwrap();
+        Err::<(), _>("courier unavailable".to_string())
+    });
+    assert!(failed.is_err());
+    assert!(control
+        .schedule(&mut host, &pool, now(408), &failed_tag)
+        .is_err());
+    let controller = DreggFiClientWallet::from_webauthn_prf([57; 32], None)
+        .unwrap()
+        .descriptor();
+    let custody = FaceIdPrfCustody::from_prf_secret([57; 32]).unwrap();
+    let recipient = DreggFiClientWallet::from_webauthn_prf([55; 32], None)
+        .unwrap()
+        .descriptor();
+    let (before, head) = control.checkpoint(&controller).unwrap();
+    drop(control);
+    let auth = authority(&host);
+    let reopen = |bytes: &[u8], pin| {
+        Controller::restore(
+            &pool,
+            408,
+            terms,
+            &custody,
+            auth,
+            recipient.clone(),
+            bytes,
+            pin,
+        )
+    };
+    let mut control = reopen(&before, head).unwrap();
     let mut other = observer::observer(408).bushel.with_host_id([88; 32]);
     assert_eq!(
         control
@@ -138,6 +179,10 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
             amount: 6
         })
     );
+    let (after, latest) = control.checkpoint(&controller).unwrap();
+    drop(control);
+    assert!(reopen(&before, latest).is_err());
+    let mut control = reopen(&after, latest).unwrap();
     assert!(control.schedule(&mut host, &pool, now(408), &live).is_err());
     assert_eq!(control.plan(&pool, 408).unwrap(), WatchAction::Recheck);
     assert!(!pool.is_nullifier_spent(&nf));

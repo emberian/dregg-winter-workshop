@@ -857,13 +857,25 @@ impl PqTabPayer {
         a: &StreamAnswer<'_>,
     ) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
         let fee = self.verify_stream(a)?;
-        self.pay(fee)
+        self.pay_at(a.receipt.receipt.seq, fee)
+    }
+
+    /// Commit a previously verified answer at its original sequence. On a
+    /// lost delivery, reconcile the worker's authenticated position through
+    /// [`Self::released_frames_after`]. Never retry with a new sequence.
+    /// This checks ordering only. It does not verify the receipt or fee.
+    pub fn pay_at(&mut self, seq: u64, fee: u64) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
+        if seq != self.next_seq {
+            return Err(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick));
+        }
+        self.release_for(fee, true)
     }
 
     /// Owe the worker `fee` more atomic units and release the ticks that cover everything owed
     /// (`ceil(accepted_fee / unit_price)`), in frames of at most `MAX_CLAIM_STEP_TICKS` steps.
     /// The session file, if any, covers the release before a frame is returned: it is written
     /// here unless an earlier write under [`Self::with_release_lease`] already covers it.
+    /// Every call is a fresh debit. Use [`Self::pay_at`] for sequenced answers.
     pub fn pay(&mut self, fee: u64) -> Result<Vec<TabTickFrame>, PqTabSessionError> {
         self.release_for(fee, true)
     }
@@ -2765,6 +2777,60 @@ mod tests {
         assert_eq!(tail.len(), 1);
         let args = ClaimPqTabArgs::decode(&tail[0].data[1..]).unwrap();
         assert_eq!(escrow.claim(&args, host), Ok(10));
+    }
+
+    #[test]
+    fn sequenced_payment_restart_redelivers_tick_six_without_rebilling() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("payer");
+        let program = Address::new_from_array([3; 32]);
+        let owner = Address::new_from_array([4; 32]);
+        let worker = Address::new_from_array([5; 32]);
+        let mut payer = PqTabPayer::new(program, &owner, worker, terms(), None, [8; 32])
+            .unwrap()
+            .persist_to(&path)
+            .unwrap();
+        let (tab, bump) = pq_tab_pda(&program, &owner, &terms().nonce);
+        let mut escrow = TabEscrow::opened(
+            sha256, tab.as_array(), *owner.as_array(), *worker.as_array(),
+            payer.open_args(), NATIVE_SOL_MINT, bump, 0,
+        );
+        let mut data = vec![0; TabEscrow::LEN];
+        escrow.pack(&mut data).unwrap();
+        let seq = payer.next_seq();
+        let original = payer.pay_at(seq, 51).unwrap();
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].tick, 6);
+        drop(payer); // Durable debit, no frame delivered yet.
+
+        let mut payer = PqTabPayer::resume(&path).unwrap();
+        for retry in [seq, seq + 2] {
+            assert!(matches!(
+                payer.pay_at(retry, 51),
+                Err(PqTabSessionError::Stream(TabVoucherError::StaleOrReplayTick))
+            ));
+        }
+        let mut receiver = PqTabWorker::from_escrow(program, tab, worker, &data).unwrap();
+        let frames = payer.released_frames_after(receiver.highest_tick()).unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].to_wire_bytes(), original[0].to_wire_bytes());
+        assert_eq!(receiver.verify_tick(&frames[0]).unwrap(), 6);
+        assert!(receiver.verify_tick(&frames[0]).is_err());
+        assert!(payer.released_frames_after(receiver.highest_tick()).unwrap().is_empty());
+        assert_eq!((payer.accepted_fee(), payer.next_seq(), payer.released_ticks()), (51, seq + 1, 6));
+
+        let claims = receiver.claim_ixs(&payees(), None);
+        assert_eq!(claims.len(), 1);
+        let claim = ClaimPqTabArgs::decode(&claims[0].data[1..]).unwrap();
+        let host = |i: &[u8; 104]| keccak256_single_block(i).unwrap();
+        assert_eq!(escrow.claim(&claim, host), Ok(60));
+        assert!(escrow.claim(&claim, host).is_err());
+        escrow.pack(&mut data).unwrap();
+        let restarted = PqTabWorker::from_escrow(program, tab, worker, &data).unwrap();
+        assert!(restarted.claim_ixs(&payees(), None).is_empty());
+        // The next genuine answer consumes the already covered nine atoms.
+        assert!(payer.pay_at(seq + 1, 9).unwrap().is_empty());
+        assert_eq!(payer.released_ticks(), 6);
     }
 
     #[test]

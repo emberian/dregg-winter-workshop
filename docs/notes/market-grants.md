@@ -9,6 +9,14 @@
 
 These are alternative outcomes of local accounting with public fixture keys, using the real signature, wire and state transition implementations. No funds moved. There was no inference, broker session, chain submission or trusted clock in this experiment.
 
+## Restart and reassignment
+
+The probe parks `assistant/infer` against a Bushel capability for the second allowance's interval and last service era. Its private record commits to the operation, slot digest, tab, allowance, worker, payee and fixture model and prefix digests. Before dropping the worker, preserve the highest **scope-verified** voucher in the watcher's private directory. A cancellation must leave a participant responsible for delivery before finalization.
+
+The probe starts two fresh processes. Each reconstructs the test directory of capabilities from fixed genesis and turns. Reissuing an otherwise identical grant in the same slot changes the capability digest even at the same valid era. The previous callback cannot act through the replacement. The independently earned voucher still reaches the original QSAG escrow. The first process persists the accepted book. A second process redelivers without relying on the first acknowledgement and checks the book stays byte-identical. Finalization succeeds once.
+
+This is a local, single-writer test. It supplies the name mapping, model and prefix pins and host history as fixture data. A deployment still needs a durable authenticated grant history and a fresh host checkpoint. The probe does not transfer a live Lair continuation or turn a QSAG voucher into a Pool5 payment.
+
 ## Which action belongs to whom?
 
 1. **Grant owner.** [QSAG](../../qsag/crates/qsag-cred/src/tab.rs#L2493) signs an allowance under ML-DSA-44. [Register it](../../qsag/crates/qsag-cred/src/tab.rs#L3098) before dispatch. The second worker must be able to check the registered grant, resource prefix, permitted tool, payee and last service era. The probe refuses a different tool without advancing the counter. A stale issuer cannot register another allowance over a previously consumed interval, even after close. Return slack to the owner separately.
@@ -41,6 +49,7 @@ out=$(mktemp -d)
 rustc --edition=2021 -C codegen-units=1 -C opt-level=1 \
   -L "dependency=$(dirname "$WIRE")" \
   --extern "dreggference_wire=$WIRE" --extern "qsag_cred=$CRED" \
+  --extern "panzk_zkvm=$ZKVM" \
   --extern "dregg_tab=$TAB" --extern "dsig_field=$FIELD" \
   --extern "blake3=$BLAKE3" --extern "ring=$RING" --extern "thiserror=$THISERROR" \
   docs/notes/market-grants.rs -o "$out/probe"

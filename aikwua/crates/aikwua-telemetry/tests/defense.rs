@@ -5,7 +5,7 @@ mod common;
 use aikwua_telemetry::{
     SecurityTier,
     defense::{Archive, Enrollment, Error, Job, Ticket, prepare},
-    state_chain::{TransitionWitness, prove_epoch},
+    state_chain::{StateChainError, TransitionWitness, prove_epoch},
 };
 use common::{Rng, TestFacility, compliant};
 use std::{fs, process::Command, time::SystemTime};
@@ -129,7 +129,39 @@ fn independent_meter_auditor() {
         Archive::reopen(&directory, enrollment, &[changed]),
         Err(Error::Chain(_))
     ));
+    let job2 = Job {
+        receipt: [7; 32],
+        diode: facility.diode.epoch_nonce_commit(17, 2),
+    };
+    let witness2 = TransitionWitness {
+        prev_state: next.clone(),
+        next_salt: rng.salt(),
+        host_nonce_commit: job2.challenge(),
+        ..witness.clone()
+    };
+    let (second, next2, proof2, _) = prove_epoch(&witness2, enrollment.tier, [90; 32]).unwrap();
+    // A different epoch and a matching predecessor still need a fresh nullifier.
+    let mut repeated = second.clone();
+    repeated.nullifier = public.nullifier;
+    assert!(matches!(
+        recovered.admit(job2, &repeated, &proof2),
+        Err(Error::Chain(StateChainError::ReplayedNullifier))
+    ));
+    assert_eq!(recovered.head(), (1, next.commit()));
+    let pin2 = recovered.admit(job2, &second, &proof2).unwrap().ticket;
+    let both = Archive::reopen(&directory, enrollment, &[pin, pin2]).unwrap();
+    assert_eq!(both.head(), (2, next2.commit()));
+
     let file = directory.join("1.epoch");
+    let paused = directory.join("1.pending-test");
+    fs::rename(&file, &paused).unwrap();
+    assert!(matches!(
+        Archive::reopen(&directory, enrollment, &[]),
+        Err(Error::StaleTickets)
+    ));
+    fs::rename(&paused, &file).unwrap();
+    fs::rename(directory.join("2.epoch"), directory.join("02.epoch")).unwrap();
+    assert!(Archive::reopen(&directory, enrollment, &[pin]).is_ok());
     assert_eq!(fs::read(&file).unwrap(), frame);
     fs::write(&file, &frame[..frame.len() - 1]).unwrap();
     assert!(matches!(

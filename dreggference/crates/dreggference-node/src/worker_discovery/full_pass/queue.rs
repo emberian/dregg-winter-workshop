@@ -133,7 +133,6 @@ impl Proposal<'_> {
 enum Phase {
     Held,
     Active,
-    Finished,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,12 +143,15 @@ struct Entry {
     until: u64,
     deadline: u64,
     phase: Phase,
+    scope: Digest,
 }
 #[derive(Serialize, Deserialize)]
 struct State {
     owner: Digest,
     slot: u64,
     entries: Vec<Entry>,
+    // Keep only the two replay identifiers and their last valid slot bound.
+    finished: Vec<(Digest, Digest, u64)>,
 }
 
 /// The stable lock survives atomic replacement of the queue snapshot.
@@ -161,6 +163,10 @@ pub struct Queue<'a> {
     capacity: usize,
     max_hold: u64,
 }
+/// Operator policy. A full replay table refuses new reservations rather
+/// than dropping an unexpired ID. The bound includes active/held slots.
+pub const MAX_LEASE_SLOTS: u64 = 65536;
+pub const RETAINED_PER_SLOT: usize = 256;
 impl<'a> Queue<'a> {
     pub fn create(
         path: &Path,
@@ -173,6 +179,7 @@ impl<'a> Queue<'a> {
             owner: q.owner(),
             slot: 0,
             entries: vec![],
+            finished: vec![],
         };
         q.save(&initial, true).map_err(|e| e.to_string())?;
         Ok(q)
@@ -225,6 +232,12 @@ impl<'a> Queue<'a> {
     fn read(&self) -> Result<State, String> {
         let f = File::open(&self.path).map_err(|e| e.to_string())?;
         let s: State = serde_json::from_reader(f).map_err(|_| "invalid reservation snapshot")?;
+        if s.entries.len() > self.capacity
+            || s.finished.len().saturating_add(s.entries.len())
+                > self.capacity.saturating_mul(RETAINED_PER_SLOT)
+        {
+            return Err("oversize reservation history".into());
+        }
         if s.owner != self.owner() {
             return Err("wrong queue signer or limits".into());
         }
@@ -256,8 +269,8 @@ impl<'a> Queue<'a> {
         s.entries.retain(|e| match e.phase {
             Phase::Held => e.until > now,
             Phase::Active => true,
-            Phase::Finished => e.deadline > now,
         });
+        s.finished.retain(|(_, _, deadline)| *deadline > now);
         Ok(s)
     }
 
@@ -268,6 +281,9 @@ impl<'a> Queue<'a> {
         p: &Proposal<'_>,
         obs: Observation<'_>,
     ) -> Result<Acceptance, String> {
+        if p.tender.request().deadline.saturating_sub(obs.slot) > MAX_LEASE_SLOTS {
+            return Err("lease exceeds operator retention horizon".into());
+        }
         let digest = p.checked(obs)?;
         if self.signer.pk() != &p.offer.attestation.pk
             || p.activate_before - obs.slot > self.max_hold
@@ -276,6 +292,12 @@ impl<'a> Queue<'a> {
         }
         let mut s = self.load(obs.slot)?;
         let req = p.tender.request();
+        if s.finished
+            .iter()
+            .any(|(id, leaf, _)| *id == req.id || *leaf == p.leaf)
+        {
+            return Err("already finished reservation".into());
+        }
         match s
             .entries
             .iter()
@@ -284,16 +306,17 @@ impl<'a> Queue<'a> {
             Some(e) if e.digest == digest && e.phase == Phase::Held => {}
             Some(_) => return Err("conflicting or consumed reservation".into()),
             None => {
-                if s.entries
-                    .iter()
-                    .filter(|e| e.phase != Phase::Finished)
-                    .count()
-                    >= self.capacity
-                {
+                if s.entries.len() >= self.capacity {
                     return Err("no free operator slot".into());
+                }
+                if s.finished.len() + s.entries.len()
+                    >= self.capacity.saturating_mul(RETAINED_PER_SLOT)
+                {
+                    return Err("operator replay history full".into());
                 }
                 s.entries.push(Entry {
                     id: req.id,
+                    scope: req.scope,
                     leaf: p.leaf,
                     digest,
                     until: p.activate_before,
@@ -310,6 +333,9 @@ impl<'a> Queue<'a> {
         Ok(sig)
     }
 
+    /// Before activation persist the worker journal location and private
+    /// opening under the digest returned by Proposal::verify. The queue saves
+    /// that key, the scope and leaf without copying the secret.
     /// Consume a hold exactly once after independent live funding admission.
     /// The returned handle belongs to the operator, never to the buyer.
     pub fn activate(
@@ -337,6 +363,8 @@ impl<'a> Queue<'a> {
         let handle = Active {
             digest: e.digest,
             request: e.id,
+            scope: e.scope,
+            leaf: e.leaf,
         };
         self.save(&s, false).map_err(|e| e.to_string())?;
         Ok(handle)
@@ -353,25 +381,54 @@ impl<'a> Queue<'a> {
             .map(|e| Active {
                 digest: e.digest,
                 request: e.id,
+                scope: e.scope,
+                leaf: e.leaf,
             })
             .collect())
     }
     pub fn finish(&mut self, handle: Active, now: u64) -> Result<(), String> {
         let mut s = self.load(now)?;
-        let e = s
+        let index = s
             .entries
-            .iter_mut()
-            .find(|e| e.digest == handle.digest && e.phase == Phase::Active)
+            .iter()
+            .position(|e| e.digest == handle.digest && e.phase == Phase::Active)
             .ok_or("unknown active reservation")?;
-        e.phase = Phase::Finished;
+        let entry = s.entries.swap_remove(index);
+        if now < entry.deadline {
+            s.finished.push((entry.id, entry.leaf, entry.deadline));
+        }
         self.save(&s, false).map_err(|e| e.to_string())
     }
 }
 pub struct Active {
     digest: Digest,
     request: Digest,
+    scope: Digest,
+    leaf: Digest,
 }
 impl Active {
+    /// Use the exact digest returned by Proposal::verify as the key of
+    /// the private operator journal and opening record before activation.
+    /// Its value survives queue restart. Never store openings in this queue.
+    pub fn record_id(&self) -> Digest {
+        self.digest
+    }
+    pub fn recover(
+        &self,
+        lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
+    ) -> Result<crate::paid_service::PaidWorker<'static>, String> {
+        let (lease, path) = lookup(self.record_id())?;
+        let (scope, _, leaf, terms, _) = lease.reservation_binding();
+        if (scope, leaf) != (self.scope, self.leaf) {
+            return Err("operator store returned another reservation".into());
+        }
+        crate::paid_service::PaidWorker::recover(
+            &lease,
+            terms.payee_owner_root,
+            terms.unit_price,
+            &path,
+        )
+    }
     pub fn request_id(&self) -> Digest {
         self.request
     }
@@ -535,6 +592,42 @@ mod tests {
         assert!(queue
             .activate(&next, at(515), &ack, &b.observed(514))
             .is_err());
+        // Private store indexed by the accepted digest, separate from the
+        // queue snapshot. Only this store holds the opening and journal.
+        use crate::bonsai_engine::meter::{WorkerJournal, WorkerMeter};
+        let locator = next.verify(at(515), &ack).unwrap();
+        let journal = dir.path().join("worker");
+        let scope = b.tender.request().scope;
+        let terms = b.terms;
+        let secret = b.secret;
+        let mut worker = WorkerMeter::open(
+            scope,
+            b.leaf,
+            [0; 32],
+            [71; 32],
+            2,
+            terms,
+            &secret,
+            [7; 24],
+            WorkerJournal::Create(&journal),
+        )
+        .unwrap();
+        #[cfg(feature = "litesvm-harness")]
+        {
+            let model = crate::bonsai_engine::synth_bonsai_model(false, &mut 77);
+            let mut generation = worker
+                .generation(&model, &crate::paid_service::config(), &[3, 4], 65536)
+                .unwrap();
+            worker.offer(515).unwrap();
+            generation.respond(&mut worker, [93; 32], 515).unwrap();
+            let mut payer =
+                ShieldedPayWordPayer::new([12; 32], scope, 3, 2, 600, [71; 32], [12; 32]).unwrap();
+            worker
+                .acknowledge(&payer.issue_tick(1).unwrap().to_wire_bytes())
+                .unwrap();
+        }
+        let tip = worker.voucher();
+        drop(worker);
         let active = queue.activate(&next, at(515), &ack, &funded).unwrap();
         assert_eq!(active.request_id(), [12; 32]);
         assert!(queue.activate(&next, at(515), &ack, &funded).is_err());
@@ -544,8 +637,32 @@ mod tests {
         assert!(queue.reserve(&a.proposal(530), at(520)).is_err());
         let mut jobs = queue.active().unwrap();
         assert_eq!(jobs.len(), 1);
+        assert!(jobs[0]
+            .recover(|_| Ok((a.observed(520), journal.clone())))
+            .is_err());
+        let reopened = jobs[0]
+            .recover(|id| {
+                assert_eq!(id, locator);
+                let (lease, _) = LiveLease::admit_confirmed(
+                    scope,
+                    [0; 32],
+                    0,
+                    terms,
+                    secret,
+                    [7; 24],
+                    |_, _, _| Ok(520),
+                )?;
+                Ok((lease, journal))
+            })
+            .unwrap();
+        assert_eq!(reopened.voucher(), tip);
+        drop(reopened);
         queue.finish(jobs.pop().unwrap(), 521).unwrap();
         assert!(queue.finish(active, 521).is_err());
+        let compact = queue.read().unwrap();
+        assert!(compact.entries.is_empty());
+        assert_eq!(compact.finished.len(), 1);
+        assert!(queue.load(600).unwrap().finished.is_empty());
         assert!(queue.reserve(&b.proposal(530), at(522)).is_err());
         assert!(queue.reserve(&a.proposal(530), at(520)).is_err());
         queue.reserve(&a.proposal(530), at(522)).unwrap();
@@ -610,5 +727,47 @@ mod tests {
             .activate(&p, now, &receipt, &job.observed(501))
             .is_err());
         assert!(queue.active().unwrap().is_empty());
+    }
+
+    #[test]
+    fn replay_storage_is_bounded_and_deadline_checked() {
+        let mut d = directory();
+        let (ad, state) = advert_with(1, "https://alpha.test", None, 4, 500, 500, 1000);
+        d.ingest_verified(&ad, &state, 500).unwrap();
+        let (_, signer) = keys(1);
+        let dir = tempfile::tempdir().unwrap();
+        let mut q = Queue::create(&dir.path().join("queue"), &signer, 1, 25).unwrap();
+        let obs = Observation {
+            directory: &d,
+            bidders: &[Bidder {
+                operator: [1; 32],
+                payee: [71; 32],
+                endpoint: ad.endpoint_url(),
+                state: &state,
+            }],
+            slot: 500,
+        };
+        let mut job = Job::new(obs, &signer, 11);
+        let mut state = q.read().unwrap();
+        state.finished = (0..RETAINED_PER_SLOT)
+            .map(|i| {
+                let mut id = [0; 32];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                (id, id, 501)
+            })
+            .collect();
+        q.save(&state, false).unwrap();
+        assert_eq!(
+            q.reserve(&job.proposal(510), obs).unwrap_err(),
+            "operator replay history full"
+        );
+        let next = Observation { slot: 501, ..obs };
+        q.reserve(&job.proposal(510), next).unwrap();
+        assert!(q.read().unwrap().finished.is_empty());
+        job.tender.request.deadline = next.slot + MAX_LEASE_SLOTS + 1;
+        assert_eq!(
+            q.reserve(&job.proposal(510), next).unwrap_err(),
+            "lease exceeds operator retention horizon"
+        );
     }
 }

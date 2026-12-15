@@ -210,6 +210,9 @@ impl<'a> Journal<'a> {
     /// price this new packet against the remaining credit. Other tasks
     /// may have pending signatures, all already counted in committed().
     pub fn ticket(&self, kind: Kind) -> Result<u64, ChainError> {
+        if self.state().pending.is_some() {
+            return Err(bad("reconcile pending sponsor ticket first"));
+        }
         // The current attempt may draw its own cleanup reserve only for
         // closing. All other attempts retain theirs even across a crash.
         let others = self.book.close_count() - u64::from(self.state().reserve_close);

@@ -161,15 +161,47 @@ export function serviceMeter({rpc,transact,sig,word,verifier,wireCost,encode,rel
       const sponsor=await balance(other);
       const full=await direct(vault,{statement:source.slice(0,704),proof,digest:result.digest},other);
       assert.ok(await balance(other)<sponsor);
-      assert.ok((await snapshot()).slice(2,4).every(v=>BigInt(v)===1n));
+      const applied=await snapshot();
+      assert.ok(applied.slice(2,4).every(v=>BigInt(v)===1n));
       assert.equal(BigInt(await read(job,sig("pending()"))),32n);
-      await send(steps,job,answer(5),operator);
+      assert.equal(await credit(other),0n);
+
+      // Ordinary acceptance consumes the spend. The independent service
+      // agreement still requires an answer. Price the two remaining paths
+      // from the very same post-acceptance state.
+      await branch(async ()=>{
+        const remaining=[];
+        await mine(77);
+        await send(remaining,job,sig("close()"),other);
+        await reject(verifier,claim);
+        await reject(job,answer(5));
+        assert.equal(await credit(operator),0n);
+        assert.equal(await credit(other),0n);
+        assert.equal(await credit(client),21n*unit);
+        assert.equal(await credit(watcher),20n*unit);
+        for(const who of [client,watcher]) await send(remaining,job,sig("collect()"),who);
+        assert.equal(await balance(job),0n);
+        assert.deepEqual(await snapshot(),applied);
+        console.log(JSON.stringify({afterSponsorTimeout:summary(remaining),
+          indemnityAndRetainerWei:String(21n*unit),requestRefundWei:String(20n*unit)}));
+      });
+
+      const remaining=[];
+      await send(remaining,job,answer(5),operator);
+      assert.equal(await credit(operator),20n*unit);
+      await reject(job,answer(5));
       await mine(13);
-      await send(steps,job,sig("close()"),client);
+      await send(remaining,job,sig("close()"),client);
       await reject(verifier,claim);
-      await send(steps,job,sig("collect()"),operator);
+      assert.equal(await credit(operator),41n*unit);
+      assert.equal(await credit(watcher),0n);
+      assert.equal(await credit(other),0n);
+      await send(remaining,job,sig("collect()"),operator);
       assert.equal(await balance(job),0n);
-      console.log(JSON.stringify({sponsoredFull:summary(full.wire),liveDispute:true,duplicateRefused:true}));
+      assert.deepEqual(await snapshot(),applied);
+      console.log(JSON.stringify({sponsoredFull:summary(full.wire),liveDispute:true,duplicateRefused:true,
+        serviceThroughChallenge:summary(steps),afterSponsorAnswer:summary(remaining),
+        afterSponsorAnswerGas:remaining[0].gas,operatorCreditWei:String(41n*unit)}));
     });
 
     // Force all nine independent replies. The provider pays its own

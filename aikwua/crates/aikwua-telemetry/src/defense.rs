@@ -179,7 +179,8 @@ impl Archive {
         enrollment: Enrollment,
         tickets: &[Ticket],
     ) -> Result<Self, Error> {
-        if enrollment.max_energy >= dsig_field::fp::P
+        if tickets.len() as u64 > crate::state_chain::MAX_EPOCH
+            || enrollment.max_energy >= dsig_field::fp::P
             || enrollment.max_high_links >= dsig_field::fp::P
         {
             return Err(Error::Budget);
@@ -239,8 +240,18 @@ impl Archive {
                 .verify_and_advance(&public, &proof, challenge)
                 .map_err(Error::Chain)?;
         }
-        if archive.next_file().try_exists()? {
-            return Err(Error::StaleTickets);
+        // A restored directory can contain a later publication beyond a
+        // missing intermediate file. Ignore scratch and noncanonical names.
+        for entry in fs::read_dir(directory)? {
+            let name = entry?.file_name();
+            let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".epoch")) else {
+                continue;
+            };
+            if let Ok(epoch) = stem.parse::<u64>() {
+                if epoch > archive.ledger.current_epoch && stem == epoch.to_string() {
+                    return Err(Error::StaleTickets);
+                }
+            }
         }
         Ok(archive)
     }

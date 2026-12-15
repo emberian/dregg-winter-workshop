@@ -263,6 +263,24 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         (1 << OBSERVE) | (1 << REQUEST_COLLECTION),
         499,
     );
+    use std::io::Write;
+    let retained = std::env::temp_dir().join(format!("encrypted-pair-{}", std::process::id()));
+    let publish_pair = |context, memo, pair: &[u8]| {
+        let p = submit(replicas, &padded(pair)).unwrap();
+        let epoch = p.receipt.epoch;
+        let notice = DiscoveryNote::courier_ticket(context, memo, &p.to_bytes()).unwrap();
+        for i in [11, 12] {
+            let (buckets, row) = channel(i)
+                .seal_row(epoch, 16, &notice, &mut os_rng())
+                .unwrap();
+            for (_, server) in &nodes {
+                server
+                    .directory_deposit_direct(DropDirectory::Notes, epoch, &buckets, &row)
+                    .unwrap();
+            }
+        }
+        epoch
+    };
     let (terms, lease, watch_ticket, stale_pin, pin, cms, memo, mut controller, cap) = {
         let owners = [wallet(11).descriptor(), wallet(12).descriptor()];
         let mut payer = ShieldedPayWordPayer::new(
@@ -286,9 +304,14 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         let (watch_ticket, (controller, pin, cap)) = address_watch_ticket(|receiver| {
             let mut control =
                 DelegatedWatch::new(watch, authority(&host), receiver.clone()).unwrap();
-            let observation = control.observe(&host, &pool, now(410)).unwrap();
-            let ticket = submit(replicas, &padded(&observation.encrypted)).unwrap();
-            (ticket, (control, observation.pin, observation.capability))
+            let (ticket, pin, cap) = control
+                .observe(&host, &pool, now(410), |observation| {
+                    let ticket = submit(replicas, &padded(&observation.encrypted))
+                        .map_err(|e| e.to_string())?;
+                    Ok((ticket, observation.pin, observation.capability))
+                })
+                .unwrap();
+            (ticket, (control, pin, cap))
         });
         let notes = [
             terms.payee_proceeds_note(asset, 6, [2; 24]),
@@ -299,18 +322,15 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         });
         let memo = pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]]);
         let pair = frames.concat();
-        let p = submit(replicas, &padded(&pair)).unwrap();
+        // Archive the original application ciphertext independently of
+        // the courier's temporary ticket and both recipients' caches.
+        let mut archive = std::fs::File::create_new(&retained).unwrap();
+        archive.write_all(&pair).unwrap();
+        archive.sync_all().unwrap();
+        drop(archive);
         let context =
             dreggference_wire::receipt::sha256(&[b"market/outputs/v1", &scope, &note.commitment()]);
-        let notice = DiscoveryNote::courier_ticket(context, memo, &p.to_bytes()).unwrap();
-        for i in [11, 12] {
-            let (buckets, row) = channel(i).seal_row(7, 16, &notice, &mut os_rng()).unwrap();
-            for (_, server) in &nodes {
-                server
-                    .directory_deposit_direct(DropDirectory::Notes, 7, &buckets, &row)
-                    .unwrap();
-            }
-        }
+        assert_eq!(publish_pair(context, memo, &pair), 7);
         (
             terms,
             note.commitment(),
@@ -385,26 +405,26 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         tree.insert(cm).unwrap();
     }
     let context = dreggference_wire::receipt::sha256(&[b"market/outputs/v1", &scope, &lease]);
-    let discover = |i| {
+    let discover = |i, epoch| {
         let ch = channel(i);
         let mut notes = Vec::new();
-        for b in ch.spill_buckets(7, 16) {
+        for b in ch.spill_buckets(epoch, 16) {
             let keys = dpf_gen(16, b as usize, &mut os_rng()).unwrap();
             let [left, right] = [0, 1].map(|j| {
                 nodes[j]
                     .1
-                    .directory_dpf_answer_direct(DropDirectory::Notes, 7, &keys[j])
+                    .directory_dpf_answer_direct(DropDirectory::Notes, epoch, &keys[j])
                     .unwrap()
             });
             assert_eq!(left.0, right.0);
-            let rows = bucket_rows(7, 4, &xor_reconstruct(&left.1, &right.1)).unwrap();
-            notes.extend(ch.open_bucket(7, ch.bucket(7, 16), &rows));
+            let rows = bucket_rows(epoch, 4, &xor_reconstruct(&left.1, &right.1)).unwrap();
+            notes.extend(ch.open_bucket(epoch, ch.bucket(epoch, 16), &rows));
         }
-        DiscoveryNote::select_courier(&notes, 7, context, memo).unwrap()
+        DiscoveryNote::select_courier(&notes, epoch, context, memo).unwrap()
     };
-    assert!(discover(55).is_none());
-    let pair_ticket = discover(11).unwrap();
-    assert!(discover(12).unwrap() == pair_ticket);
+    assert!(discover(55, 7).is_none());
+    let pair_ticket = discover(11, 7).unwrap();
+    // Recipient 12 stays offline until the original epoch is evicted.
     let ticket = Ticket::from_bytes(&pair_ticket).unwrap();
     let sealed = get(&ticket).unwrap();
     assert_eq!(sealed.len(), SLOT - SLOT_HEADER);
@@ -414,7 +434,7 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
     damaged[BODY - 1] = 1;
     assert!(object(&damaged, 2 * V3_FRAME_LEN).is_none());
     assert_eq!(pair.len(), 2 * V3_FRAME_LEN);
-    let scan = |id, index: u32, digest: &[u8; 32]| {
+    let scan = |pair: &[u8], id, index: u32, digest: &[u8; 32]| {
         wallet(id).scan_joinsplit_memos(
             &scope,
             TREE_POOL5_L1,
@@ -429,19 +449,29 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
             [&pair[..V3_FRAME_LEN], &pair[V3_FRAME_LEN..]],
         )
     };
-    assert!(scan(11, 1, &memo).is_err());
-    assert!(scan(11, 2, &[0; 32]).is_err());
-    for (id, amount, index) in [(11, 6, 2), (12, 4, 3)] {
-        let found = scan(id, 2, &memo).unwrap();
+    assert!(scan(pair, 11, 1, &memo).is_err());
+    assert!(scan(pair, 11, 2, &[0; 32]).is_err());
+    for (id, amount, index) in [(11, 6, 2)] {
+        let found = scan(pair, id, 2, &memo).unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!((found[0].note.amount, found[0].leaf_idx), (amount, index));
     }
-    assert!(scan(55, 2, &memo).unwrap().is_empty());
+    assert!(scan(pair, 55, 2, &memo).unwrap().is_empty());
     for _ in 1..EpochBoardManager::DEFAULT_RETAINED_EPOCHS {
         roll();
     }
     assert_eq!(get(&ticket).unwrap(), sealed);
     roll();
     assert!(get(&ticket).is_err());
-    assert_eq!(scan(12, 2, &memo).unwrap()[0].note.amount, 4);
+    let epoch = publish_pair(context, memo, &std::fs::read(&retained).unwrap());
+    std::fs::remove_file(retained).unwrap();
+    assert!(epoch > 7);
+    roll();
+    let notice = discover(12, epoch).unwrap();
+    let replacement = Ticket::from_bytes(&notice).unwrap();
+    assert_eq!(replacement.receipt.epoch, epoch);
+    let fresh = unseal(&replacement.key, epoch, &get(&replacement).unwrap()).unwrap();
+    let found = scan(object(&fresh, 2 * V3_FRAME_LEN).unwrap(), 12, 2, &memo).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!((found[0].note.amount, found[0].leaf_idx), (4, 3));
 }

@@ -10,6 +10,19 @@ On the quiet route the vault applies the result after an observation period. **A
 
 The [local router](../../dreggference/scripts/RowService.sol.in) restricts the experiment to chain 31337 and excludes RFQ legs. It deploys a separate instance of a fixed [judge](../../dreggference/scripts/RowJudge.sol.in) per order. The normal verifier stays callable. An order reserves no nullifiers. In the browser test a fourth account paid the full nine transactions from public bytes with a live challenge. Both nullifiers were consumed. The later conditional claim was refused. That sponsor bore the actual gas and had no right to the challenge deposit. This is permissionless direct payment of network fees, with no protocol-sponsored loan or guarantee against paying for a stale spend.
 
+## What remains due after ordinary settlement
+
+Ordinary settlement retires the payment opportunity. The separate judge still owes a verdict and credits under the original agreement. Recheck the vault before buying verification or paying to submit a conditional claim. With a live challenge, continue monitoring the judge even when the vault already consumed the nullifiers. Missing a response can cost the primary its bond.
+
+The [sponsor regression](../../dreggference/web/scripts/row-service.mjs) forks the same post-spend state and records the remaining calls separately from the sponsor's gas. With one open request, the expected credits are as follows.
+
+| Remaining path | Primary | Customer | Challenger | Sponsor |
+| --- | ---: | ---: | ---: | ---: |
+| Answer in the primary window and close | 0.041 ETH | 0 | 0 | 0 |
+| Let the response deadline pass and close | 0 | 0.021 ETH | 0.020 ETH | 0 |
+
+Both branches must leave the vault unchanged after the direct spend and the judge empty after collection. These are assertions for the next local run. There is no automatic cancellation. Introducing one would change compensation for certified work and let a sponsor end an outstanding challenge. That would require an explicit policy for earned response fees, the primary bond and the right to finish an already funded challenge.
+
 ## The pricing rule
 
 These are illustrative prices in ETH outside the private note.
