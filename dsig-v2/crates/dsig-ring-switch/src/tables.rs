@@ -175,7 +175,13 @@ pub fn eval_p2_mle(lambda: &[Ext5], k2: usize, pt_t: &[Ext5], pt_v: &[Ext5]) -> 
 /// Product `prod_{c=0..radix-1} (x - c)` over `Ext5`.
 #[inline(always)]
 pub fn digit_product(x: Ext5, radix: usize) -> Ext5 {
-    (0..radix).fold(Ext5::ONE, |acc, c| acc * (x - Fp::new(c as u64)))
+    // Pair roots c and radix-1-c. All factors then share x(x-(radix-1)).
+    if !matches!(radix, 2 | 4 | 8) {
+        return (0..radix).fold(Ext5::ONE, |acc, c| acc * (x - Fp::new(c as u64)));
+    }
+    let end = radix - 1;
+    let pair = x * (x - Fp::new(end as u64));
+    (1..radix / 2).fold(pair, |acc, c| acc * (pair + Fp::new((c * (end - c)) as u64)))
 }
 
 /// `n` challenges of `Ext5`.

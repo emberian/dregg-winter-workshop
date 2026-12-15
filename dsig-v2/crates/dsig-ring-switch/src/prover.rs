@@ -188,21 +188,12 @@ pub fn prove_with_aux_columns<T: WordChannel>(
     let a_tab = alpha_combined_table(&claim.r_bin[..params.l1], &eta);
     let eq_sv = poly::eq_table(&sigma_v);
     let eq_tb = poly::eq_table(&tau_b);
-    let mut z_a = vec![Ext5::ZERO; 2 * n];
-    z_a[..n].fill(Ext5::ONE);
-    let b_ext: Vec<Ext5> = state.padded_evals[..2 * n].iter().map(|&x| Ext5::from_base(x)).collect();
-    let mut w1_a = vec![Ext5::ZERO; 2 * n];
-    let mut eqt_a = vec![Ext5::ZERO; 2 * n];
+    let z_a = vec![Ext5::ONE; n];
+    let b_ext: Vec<Ext5> = state.padded_evals[..n].iter().map(|&x| Ext5::from_base(x)).collect();
     let mask_u = (1usize << params.l1) - 1;
-    for x in 0..n {
-        let w = a_tab[x & mask_u] * eq_sv[x >> params.l1];
-        w1_a[x] = w;
-        w1_a[n + x] = w;
-        eqt_a[x] = eq_tb[x];
-        eqt_a[n + x] = eq_tb[x];
-    }
+    let w1_a = par::map_range(n, 4096, |x| a_tab[x & mask_u] * eq_sv[x >> params.l1]);
     let sigma_a: Ext5 = (0..n)
-        .map(|x| b_ext[x] * (w1_a[x] + gamma_a * eqt_a[x] * (Ext5::ONE - b_ext[x])))
+        .map(|x| b_ext[x] * (w1_a[x] + gamma_a * eq_tb[x] * (Ext5::ONE - b_ext[x])))
         .sum();
     let bridge_ca = sigma_a + rho * s_ga;
     t.absorb_field(b"dsig-rs/bridge-ca", &[bridge_ca]);
@@ -212,12 +203,13 @@ pub fn prove_with_aux_columns<T: WordChannel>(
         0,
         2,
         rho,
-        vec![z_a, b_ext, w1_a, eqt_a],
-        |v| v[0] * v[1] * (v[2] + gamma_a * v[3] * (Ext5::ONE - v[1])),
+        vec![z_a, w1_a, eq_tb, b_ext],
+        &[&state.padded_evals[n..2 * n]],
+        |v| v[0] * v[3] * (v[1] + gamma_a * v[2] * (Ext5::ONE - v[3])),
         &mut aux_claims,
         t,
     );
-    let b_blinded_eval = fin_a[1];
+    let b_blinded_eval = fin_a[3];
     t.absorb_field(b"dsig-rs/b-eval", &[b_blinded_eval]);
 
     let witness_aux_cols = &aux_cols[..params.aux_cols - 1];
@@ -283,8 +275,7 @@ fn prove_stage2_sumcheck<T: WordChannel>(
 ) -> (crate::params::CoupledSumcheckProof, Vec<Ext5>, Vec<Ext5>) {
     let (n2, stride) = (1usize << params.l2, 1usize << LOG_BIN_SLOTS);
     let rows0 = stride * n2;
-    let mut z_b = vec![Ext5::ZERO; 2 * rows0];
-    z_b[..rows0].fill(Ext5::ONE);
+    let z_b = vec![Ext5::ONE; rows0];
     let w_base = beta_lambda_table(&claim.r_bin[params.l1..], lambda);
     let (eq_tt, eq_tv) = (poly::eq_table(tau_aux_t), poly::eq_table(tau_aux_v));
     let mut p8 = vec![Fp::ZERO; n2];
@@ -293,32 +284,31 @@ fn prove_stage2_sumcheck<T: WordChannel>(
         *slot = cur8;
         cur8 *= Fp::new(8);
     }
-    let (mut s1_wt, mut w_tab, mut p2_tab, mut eq_aux, mut top_v) = (
-        vec![Ext5::ZERO; 2 * rows0],
-        vec![Ext5::ZERO; 2 * rows0],
-        vec![Ext5::ZERO; 2 * rows0],
-        vec![Ext5::ZERO; 2 * rows0],
-        vec![Ext5::ZERO; 2 * rows0],
-    );
+    let mut s1_wt = vec![Ext5::ZERO; rows0];
+    let mut p2_tab = vec![Ext5::ZERO; rows0];
+    let mut eq_aux = vec![Ext5::ZERO; rows0];
+    let mut top_v = vec![Ext5::ZERO; rows0];
     for v in 0..n2 {
         for ti in 0..stride {
             let idx = ti + stride * v;
-            let sw = if ti < BIN_BITS { eta[ti] * eq_sv[v] } else { Ext5::ZERO };
-            let p2 = if ti < BIN_BITS && v < params.k2 { lambda[ti] * p8[v] } else { Ext5::ZERO };
-            let eqa = eq_tt[ti] * eq_tv[v];
-            let tv = if v == params.k2 - 1 { eq_tt[ti] } else { Ext5::ZERO };
-            for off in [0, rows0] {
-                s1_wt[off + idx] = sw;
-                w_tab[off + idx] = w_base[idx];
-                p2_tab[off + idx] = p2;
-                eq_aux[off + idx] = eqa;
-                top_v[off + idx] = tv;
+            if ti < BIN_BITS {
+                s1_wt[idx] = eta[ti] * eq_sv[v];
+                if v < params.k2 {
+                    p2_tab[idx] = lambda[ti] * p8[v];
+                }
+            }
+            eq_aux[idx] = eq_tt[ti] * eq_tv[v];
+            if v == params.k2 - 1 {
+                top_v[idx] = eq_tt[ti];
             }
         }
     }
-    let mut tables = vec![z_b, s1_wt, w_tab, p2_tab, eq_aux, top_v];
+    let mut tables = vec![z_b, s1_wt, w_base, p2_tab, eq_aux, top_v];
+    let mut blind_halves = Vec::with_capacity(witness_aux_cols.len());
     for col in witness_aux_cols {
-        tables.push(col.iter().map(|&x| Ext5::from_base(x)).collect());
+        let (live, blind) = col.split_at(rows0);
+        tables.push(live.iter().map(|&x| Ext5::from_base(x)).collect());
+        blind_halves.push(blind);
     }
     let (k1, tr1, tr2) = (params.k1, params.top_radix1, params.top_radix2);
     let (pt_b, fin_b, sc_b) = bank.prove_sumcheck(
@@ -326,6 +316,7 @@ fn prove_stage2_sumcheck<T: WordChannel>(
         4,
         rho,
         tables,
+        &blind_halves,
         |u| eval_stage2_point(u, k1, tr1, tr2, gammas_b),
         aux_claims,
         t,

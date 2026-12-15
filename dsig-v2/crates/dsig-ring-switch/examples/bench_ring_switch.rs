@@ -1,4 +1,6 @@
-//! Benchmark for private HVZK cross-characteristic bit-vector opening at `N in {2^16, 2^20}`.
+//! Benchmark for private HVZK cross-characteristic bit-vector opening.
+//! Pass one or more log sizes to measure the work-balanced split alone.
+//! With no arguments compare both splits at `N in {2^16, 2^20}`.
 
 use std::time::Instant;
 
@@ -86,6 +88,12 @@ fn run_bench(label: &str, params: RingSwitchParams) {
 }
 
 fn main() {
+    if std::env::args().len() > 1 {
+        for arg in std::env::args().skip(1) {
+            run_bench("[work-balanced]", RingSwitchParams::new(arg.parse().expect("log_n")).unwrap());
+        }
+        return;
+    }
     for log_n in [16, 20] {
         run_bench("[work-balanced]", RingSwitchParams::new(log_n).unwrap());
         run_bench("[symmetric-half]", RingSwitchParams::symmetric_half(log_n).unwrap());
