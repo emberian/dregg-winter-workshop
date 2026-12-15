@@ -323,70 +323,36 @@ pub const fn crt_reconstruct_q8_star(residues: &[u16; 8]) -> u64 {
     (acc % (Q8_STAR as u128)) as u64
 }
 
+// Contract one output diagonal at a time. The previous positive and
+// negative tables alone occupied 8 KiB, twice a Solana SBF stack frame.
+// Canonical inputs give sums below 2^106 even for the larger modulus.
+#[inline(always)]
+fn negacyclic_product(
+    a: &[u64; DEG256],
+    b: &[u64; DEG256],
+    q: u64,
+    reduce: impl Fn(u128) -> u64,
+) -> [u64; DEG256] {
+    let dot = |x: &[u64], y: &[u64]| -> u128 {
+        x.iter().zip(y.iter().rev()).map(|(&u, &v)| u as u128 * v as u128).sum()
+    };
+    core::array::from_fn(|k| {
+        // i+j=k contributes positively, i+j=k+256 negatively.
+        let split = k + 1;
+        let p = reduce(dot(&a[..split], &b[..split]));
+        let n = reduce(dot(&a[split..], &b[split..]));
+        if p >= n { p - n } else { p + q - n }
+    })
+}
+
 /// Exact negacyclic schoolbook product `a * b mod (X^256 + 1, q_49)`.
 pub fn negacyclic_mul_256_q49(a: &[u64; DEG256], b: &[u64; DEG256]) -> [u64; DEG256] {
-    let mut pos = [0u128; DEG256];
-    let mut neg = [0u128; DEG256];
-    let mut i = 0usize;
-    while i < DEG256 {
-        let ai = a[i] as u128;
-        if ai != 0 {
-            let mut j = 0usize;
-            while j < DEG256 {
-                let prod = ai * (b[j] as u128);
-                let s = i + j;
-                if s < DEG256 {
-                    pos[s] += prod;
-                } else {
-                    neg[s - DEG256] += prod;
-                }
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    let mut out = [0u64; DEG256];
-    let mut k = 0usize;
-    while k < DEG256 {
-        let p = reduce_q49_u128(pos[k]);
-        let n = reduce_q49_u128(neg[k]);
-        out[k] = if p >= n { p - n } else { p + Q49 - n };
-        k += 1;
-    }
-    out
+    negacyclic_product(a, b, Q49, reduce_q49_u128)
 }
 
 /// Exact negacyclic schoolbook product `a * b mod (X^256 + 1, q_45)`.
 pub fn negacyclic_mul_256_q45(a: &[u64; DEG256], b: &[u64; DEG256]) -> [u64; DEG256] {
-    let mut pos = [0u128; DEG256];
-    let mut neg = [0u128; DEG256];
-    let mut i = 0usize;
-    while i < DEG256 {
-        let ai = a[i] as u128;
-        if ai != 0 {
-            let mut j = 0usize;
-            while j < DEG256 {
-                let prod = ai * (b[j] as u128);
-                let s = i + j;
-                if s < DEG256 {
-                    pos[s] += prod;
-                } else {
-                    neg[s - DEG256] += prod;
-                }
-                j += 1;
-            }
-        }
-        i += 1;
-    }
-    let mut out = [0u64; DEG256];
-    let mut k = 0usize;
-    while k < DEG256 {
-        let p = reduce_q45_u128(pos[k]);
-        let n = reduce_q45_u128(neg[k]);
-        out[k] = if p >= n { p - n } else { p + Q45 - n };
-        k += 1;
-    }
-    out
+    negacyclic_product(a, b, Q45, reduce_q45_u128)
 }
 
 /// Zero-multiplication negacyclic accumulation `acc += c * rhs (mod X^256 + 1, q_49)` where `c` is
