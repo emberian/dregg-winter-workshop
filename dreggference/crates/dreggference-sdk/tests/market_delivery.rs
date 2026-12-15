@@ -56,6 +56,105 @@ fn replica(t: ReplicaTokens) -> SocketAddr {
     addr
 }
 
+// The test controls the directory root and both custody fixtures. A
+// production caller must authenticate these independently of the mirror.
+fn address_watch_ticket(ticket: &Ticket) -> Vec<u8> {
+    use dark_pouw::{stream_reinspire::BsgsSubringConfig, xof::SeedSource};
+    use dregg_onion::hornet::{AffineSurbMode, ClientCircuit, RelayNode, SURB_E2E_TAG_LEN};
+    use dreggference_sdk::oblivious_naming::{
+        derive_owner_auth_root, EpochPirClient, EpochPirMirror, NamingRecord, NamingScopeMode,
+        ObliviousDirectory, OnlinePirResolution, PetnameBook, SealedAddressDelivery,
+        UnifiedAddressResolver,
+    };
+    let mut dir = ObliviousDirectory::new([61; 32], 8, 50).unwrap();
+    let salt = [62; 32];
+    let label = "watcher";
+    let mode = NamingScopeMode::ScopedSecret {
+        secret_salt: salt,
+        label: label.into(),
+    };
+    let circuit = ClientCircuit::setup(
+        &[
+            RelayNode::new(100),
+            RelayNode::new(101),
+            RelayNode::new(102),
+        ],
+        199,
+        1,
+        0,
+        100,
+    )
+    .unwrap();
+    let (surb, _) =
+        circuit.build_affine_surb_envelope(AffineSurbMode::SingleMac, 7, SURB_E2E_TAG_LEN + 64);
+    let registry_owner = |seed| {
+        let c = FaceIdPrfCustody::from_prf_secret([seed; 32]).unwrap();
+        derive_owner_auth_root(c.sk_spend(), &[0; 32])
+    };
+    let receiver = wallet(55).descriptor();
+    let record = NamingRecord {
+        ek_mlkem1024: receiver.ek_1024,
+        pk_prf: receiver.pk_prf,
+        onion_intro_surb: surb.to_bytes(),
+        onion_surb_mode: AffineSurbMode::SingleMac,
+        owner_cap_commit: [63; 32],
+        lease_era: 100,
+        record_seq: 0,
+    };
+    dir.register_scoped_secret(&salt, label, registry_owner(55), &record, [64; 32])
+        .unwrap();
+    let trusted_root = dir.finalize_epoch(20).unwrap();
+    let cfg = BsgsSubringConfig::everyday80();
+    let crs = [65; 32];
+    let mirror =
+        EpochPirMirror::compile_snapshot(&dir, cfg, 3, crs, &SeedSource::OsEntropy).unwrap();
+    let mut client = EpochPirClient::new(cfg, crs, &SeedSource::OsEntropy).unwrap();
+    let (gap, records) = mirror.prestage_client(&client).unwrap();
+    let mut resolve = |book: &mut PetnameBook| {
+        UnifiedAddressResolver::resolve_and_seal(
+            book,
+            &mode,
+            &ticket.to_bytes(),
+            Some(OnlinePirResolution {
+                client: &mut client,
+                mirror: &mirror,
+                prestaged_gap: &gap,
+                prestaged_record: &records,
+                trusted_root: &trusted_root,
+                scoped_public_reader: None,
+            }),
+            None,
+            None,
+        )
+    };
+    let mut book = PetnameBook::new();
+    book.pin_petname(
+        "Keeper",
+        registry_owner(56),
+        mode.derive_name_key().unwrap(),
+        None,
+        0,
+    )
+    .unwrap();
+    assert!(resolve(&mut book).is_err());
+    // Simulate explicit out-of-band confirmation, never automatic trust
+    // in a directory reply that names a different owner.
+    book.confirm_owner_rotation("Keeper", registry_owner(55), 0)
+        .unwrap();
+    let SealedAddressDelivery::DirectoryHitDrgDisc2 {
+        resolved,
+        pinned_petname,
+        wire_bytes,
+        ..
+    } = resolve(&mut book).unwrap()
+    else {
+        panic!("expected a registered watcher")
+    };
+    assert_eq!(pinned_petname.as_deref(), Some("Keeper"));
+    assert_eq!(resolved.record, record);
+    wire_bytes
+}
+
 #[test]
 fn frozen_pickup_preserves_wallet_and_watcher_checks() {
     let tokens = [1u8, 2].map(|i| ReplicaTokens {
@@ -119,7 +218,7 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
         (
             terms,
             note.commitment(),
-            w.to_bytes(),
+            address_watch_ticket(&w),
             stale_pin,
             pin,
             p.to_bytes(),
@@ -127,7 +226,14 @@ fn frozen_pickup_preserves_wallet_and_watcher_checks() {
             memo,
         )
     };
-    let ticket = Ticket::from_bytes(&watch_ticket).unwrap();
+    let envelope = NoteDiscoveryEnvelope::decode(&watch_ticket).unwrap();
+    let open = |seed| {
+        FaceIdPrfCustody::from_prf_secret([seed; 32])
+            .unwrap()
+            .open_note_discovery(&envelope)
+    };
+    assert!(open(56).is_err());
+    let ticket = Ticket::from_bytes(&open(55).unwrap()).unwrap();
     let get = |t: &Ticket| pickup_dpf_tcp(replicas, &t.receipt, &mut os_rng());
     assert!(get(&ticket).is_err());
     let roll = || rollover_replicated_with_admin_token(replicas, &tokens).unwrap();
