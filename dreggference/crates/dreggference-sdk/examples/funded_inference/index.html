@@ -130,6 +130,7 @@ details[open]>summary .chevron {transform:rotate(180deg)}
 .copy {background:var(--white); border:1px solid var(--line); border-radius:6px; gap:6px; padding:6px 10px}
 #feedback {margin:0 0 18px; color:#743b20; border-radius:8px; padding:13px 17px; background:#faeadb; overflow-wrap:anywhere}
 #busy {margin-top:13px; gap:9px; color:#e5efda; font-size:13px; align-items:center; display:flex; flex-wrap:wrap}
+#stop {margin-top:12px}
 #busy:before {content:""; width:12px; height:12px; border:2px solid #d4f49860;
   border-top-color:var(--lime); border-radius:50%; animation:spin 1s linear infinite}
 @keyframes spin {to {transform:rotate(360deg)}}
@@ -308,6 +309,7 @@ footer details p {font-size:14px; margin:10px 0}
         <p id="hint">Reading the current auction and worker state.</p>
         <div class="buttons" id="actions"></div>
         <div id="busy" role="status" hidden></div>
+        <button type="button" class="btn secondary" id="stop" hidden>Stop worker</button>
       </div>
       <div class="tokens">
         <div><p class="micro">Verified token IDs</p><p id="count">— / 5</p></div>
@@ -450,6 +452,9 @@ function log(s) {
     cells.forEach((value,i)=>{summary.children[i].textContent = value});
     summary.setAttribute('aria-label','Tick '+t.tick+', token '+t.token+', '+fmt(t.bytes)+' bytes, '+ms(t.ms)+', 2 quote. Show hash.');
     item.querySelector('.mobile').textContent = 'Time '+ms(t.ms);
+    const breakdown = el('p','Setup '+ms(t.setupMs)+'  ·  Worker & delivery '+ms(t.responseMs)+'  ·  Verification & payment '+ms(t.verificationMs));
+    breakdown.style.width='100%';
+    item.querySelector('.digest').append(breakdown);
     const code = item.querySelector('code');
     code.textContent = t.sha256;
     const copy = item.querySelector('button');
@@ -488,12 +493,12 @@ function render(s) {
     action('disconnect','Disconnect',n===5 ? '' : 'secondary');
     if(n<5) action('drop','Test lost payment','test');
   } else if(s.phase === 'offline') {
-    describe('Offline',s.pending ? 'Payment in transit' : 'Worker stopped',
-      s.pending ? 'Token '+n+' passed. Its payment packet was dropped. Resume or collect to redeliver it without another charge.' :
+    describe('Offline',s.interrupted ? 'Proof interrupted' : s.pending ? 'Payment in transit' : 'Worker stopped',
+      s.interrupted ? 'No charge for the interrupted token. Finish the same request, or close the lease at the last paid tick.' : s.pending ? 'Token '+n+' passed. Its payment packet was dropped. Resume or collect to redeliver it without another charge.' :
       n===0 ? 'No service was used. Resume the lease or advance to slot 500 to reclaim all 140 quote.' :
       'The worker earned '+s.paid+' quote. Collection closes the lease and returns '+(140-s.paid)+' quote to the buyer.');
     const resume = n<5 || s.pending;
-    if(resume) action('resume',s.pending ? 'Resume & retry' : 'Resume worker');
+    if(resume) action('resume',s.interrupted ? 'Resume & finish token' : s.pending ? 'Resume & retry' : 'Resume worker');
     if(n) action('collect','Collect '+s.paid+' quote',resume ? 'secondary' : '');
     else action('refund','Recover 140 quote','secondary');
   } else {
@@ -523,19 +528,39 @@ async function request(op) {
   const old = [...$('actions').querySelectorAll('button')];
   $('refresh').disabled=true;
   old.forEach(b=>b.disabled=true);
-  const start = performance.now();
-  const showTime = ()=>{busy.textContent = work[op]+' · '+((performance.now()-start)/1000).toFixed(1)+' s'};
+  let start = performance.now(), label = work[op];
+  const stages = {preparing:'Preparing worker weights and history',proving:'Worker generating proof',
+    verifying:'Replaying proof and authorizing payment',stopping:'Stopping worker'};
+  const showTime = ()=>{busy.textContent = label+' · '+((performance.now()-start)/1000).toFixed(1)+' s'};
   showTime();
   busy.hidden=false;
   const timer = setInterval(showTime,200);
+  let displayed = false;
+  const stop = $('stop');
+  stop.disabled=false;
   try {
     const headers = {'X-Workshop':'local'};
     if(op !== 'state') {
       if(!state?.version) throw Error('Missing version');
       headers['X-Workshop-Version'] = String(state.version);
     }
-    const response = await fetch(op,{method:op==='state'?'GET':'POST',headers,cache:'no-store'});
-    const snapshot = await response.json();
+    let response = await fetch(op,{method:op==='state'?'GET':'POST',headers,cache:'no-store'});
+    let snapshot = await response.json();
+    while(response.status===202) {
+      if(!displayed) {
+        state=snapshot.snapshot;
+        render(state);
+        $('actions').replaceChildren();
+        displayed=true;
+      }
+      label=stages[snapshot.stage] || work[snapshot.busy];
+      start=performance.now()-snapshot.elapsedMs;
+      stop.hidden=snapshot.stage!=='proving';
+      showTime();
+      await new Promise(done=>setTimeout(done,snapshot.elapsedMs>30000 ? 1000 : 200));
+      response=await fetch('state',{cache:'no-store'});
+      snapshot=await response.json();
+    }
     if(!snapshot.version) throw Error('No snapshot');
     render(snapshot);
     state = snapshot;
@@ -549,10 +574,17 @@ async function request(op) {
     $('actions').replaceChildren();
     action('state','Refresh state');
   } finally {
-    clearInterval(timer); busy.hidden=true; busy.textContent='';
+    stop.hidden=true; clearInterval(timer); busy.hidden=true; busy.textContent='';
     $('refresh').disabled=false; running=false;
   }
 }
+$('stop').addEventListener('click',async()=>{
+  if(!running || !state?.version) return;
+  $('stop').disabled=true;
+  try {
+    await fetch('stop',{method:'POST',cache:'no-store',headers:{'X-Workshop':'local','X-Workshop-Version':state.version}});
+  } catch { $('stop').disabled=false; }
+});
 $('refresh').addEventListener('click',()=>request('state'));
 request('state');
 </script>

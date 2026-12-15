@@ -208,8 +208,10 @@ NETWORKED BINARY (`DRGBIN01`) & HTTP/1.1 KEEP-ALIVE NODES:
                          A cache must verify under the client secret (--sketch-keyfile FILE, default the
                          auto-created 0600 sketch-mac.key), carry the --cluster-genesis/--crs-epoch CRS, and
                          be bound to the escrow model's on-chain w_mat_root; otherwise the query is refused.
-                         Defaults to Everyday80 (--security 80), persistent DRGBIN01 binary framing,
-                         wavefront ksk pre-staging, and b*-only compact downlink (0 B of Y).
+                         --security 80|128 pins the exact StreamReinsPIRe profile (default 80).
+                         This buys a direct encrypted matrix answer over DRGBIN01 with wavefront
+                         KSK pre-staging and b*-only downlink. For local BSGS or stapled generation,
+                         use bonsai-infer --in-process-dev.
 "#
     );
     eprintln!("{}", cli_total::USAGE);
@@ -3395,6 +3397,34 @@ fn cmd_blind_relay(p: &mut ArgParser) -> Result<(), String> {
     }
 }
 
+fn check_query_proof(value: &str) -> Result<(), String> {
+    match dreggference_node::verifiable_math::ProveMode::parse(value)? {
+        dreggference_node::verifiable_math::ProveMode::None => Ok(()),
+        dreggference_node::verifiable_math::ProveMode::Stapled => Err(
+            "query cannot bind --prove=stapled to a matrix purchase; use bonsai-infer --in-process-dev --prove=stapled for local replay".into(),
+        ),
+    }
+}
+
+fn query_profile(
+    requested: Option<SecurityTier>,
+    actual: StreamParams,
+    allow_insecure: bool,
+) -> Result<&'static str, String> {
+    // The explicit fault-injection fixture cannot stand in for either tier.
+    if requested.is_none() && allow_insecure && actual.profile().is_none() {
+        return Ok("insecure-test");
+    }
+    let tier = requested.unwrap_or_default();
+    if actual != tier.stream_profile().params() {
+        return Err(format!(
+            "query --security {} requires {} parameters; worker offered {:?} (n={})",
+            tier.bits(), tier.name(), actual.profile(), actual.n
+        ));
+    }
+    Ok(tier.name())
+}
+
 fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<(), String> {
     let mut worker_url: Option<String> = None;
     let mut discover_seeds: Vec<String> = Vec::new();
@@ -3405,7 +3435,7 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut claim_after = false;
     let mut worker_admin_token_path: Option<PathBuf> = None;
     let mut client_tier_opt: Option<ClientTier> = None;
-    let mut security = SecurityTier::Everyday80;
+    let mut security = None;
     let mut dsketch_path: Option<PathBuf> = None;
     let mut dsketch_cache_path: Option<PathBuf> = None;
     let mut sketch_keyfile: Option<PathBuf> = None;
@@ -3420,19 +3450,15 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
     let mut allow_insecure = false;
     let mut edge_head_vocab: Option<usize> = None;
     let mut spec_batch_enabled = false;
-    let mut prove_mode = dreggference_node::verifiable_math::ProveMode::None;
-    let mut use_bsgs = false;
 
     while let Some(flag) = p.next() {
         if let Some(val) = flag.strip_prefix("--prove=") {
-            prove_mode = dreggference_node::verifiable_math::ProveMode::parse(val)?;
+            check_query_proof(val)?;
             continue;
         }
         match flag.as_str() {
-            "--prove" => {
-                prove_mode = dreggference_node::verifiable_math::ProveMode::parse(&p.take_val("--prove")?)?;
-            }
-            "--bsgs" => use_bsgs = true,
+            "--prove" => check_query_proof(&p.take_val("--prove")?)?,
+            "--bsgs" => return Err("query cannot buy a BSGS answer; use bonsai-infer --in-process-dev --bsgs for local inference".into()),
             "--worker" => worker_url = Some(p.take_val("--worker")?),
             "--discover-workers" => discover_seeds.extend(
                 p.take_val("--discover-workers")?.split(',').filter(|u| !u.is_empty()).map(str::to_string),
@@ -3457,7 +3483,7 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
             }
             "--security" => {
                 let bits: u32 = p.take_val("--security")?.parse().map_err(|e| format!("{e}"))?;
-                security = SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?;
+                security = Some(SecurityTier::parse_bits(bits).map_err(|e| e.to_string())?);
             }
             "--dsketch" => dsketch_path = Some(PathBuf::from(p.take_val("--dsketch")?)),
             "--dsketch-cache" => {
@@ -3561,6 +3587,32 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
         );
     }
     let worker_pk = parse_addr(&info.worker_pubkey, "worker_pubkey")?;
+    // Check the actual wire profile before touching the tab session, registering
+    // the payer's query key, creating caches or uploading any key material.
+    let stream_wire = worker_client
+        .stream_params_for_matrix(matrix_idx)
+        .map_err(|e| e.to_string())?;
+    // Range-checked and self-consistent, but still the worker's word: nothing below decrypts under
+    // it until it equals a record this client derived from weights or loaded from its own cache.
+    let (worker_lp, worker_mask) = stream_wire
+        .to_layer_and_mask(allow_insecure)
+        .map_err(|e| e.to_string())?;
+    let profile = query_profile(security, worker_lp.params, allow_insecure)?;
+    // The public matrix seed is the client's choice of deployment and epoch, not the worker's: a
+    // worker on another cluster or an older epoch is refused before any cached sketch is reused.
+    if crs_epoch != 0 && cluster_genesis == [0u8; 32] {
+        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
+    }
+    let stream_crs = derive_epoch_stream_crs(&STREAM_CRS, &cluster_genesis, crs_epoch);
+    let worker_genesis = parse_hex_fixed::<32>(&stream_wire.cluster_genesis_hex, "worker cluster_genesis")?;
+    if stream_wire.crs_epoch != crs_epoch || worker_genesis != cluster_genesis || worker_lp.seed != stream_crs {
+        return Err(format!(
+            "worker StreamReinsPIRe record is for cluster {} epoch {}, this client expects cluster {} epoch {crs_epoch} (--cluster-genesis/--crs-epoch)",
+            stream_wire.cluster_genesis_hex,
+            stream_wire.crs_epoch,
+            hex_of(&cluster_genesis),
+        ));
+    }
     let mut payer = PqTabPayer::resume(session_path.ok_or("missing --tab-session FILE (written by open-tab)")?)
         .map_err(|e| e.to_string())?;
     if payer.worker() != worker_pk {
@@ -3628,29 +3680,6 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
         ));
     }
 
-    let stream_wire = worker_client
-        .stream_params_for_matrix(matrix_idx)
-        .map_err(|e| e.to_string())?;
-    // Range-checked and self-consistent, but still the worker's word: nothing below decrypts under
-    // it until it equals a record this client derived from weights or loaded from its own cache.
-    let (worker_lp, worker_mask) = stream_wire
-        .to_layer_and_mask(allow_insecure)
-        .map_err(|e| e.to_string())?;
-    // The public matrix seed is the client's choice of deployment and epoch, not the worker's: a
-    // worker on another cluster or an older epoch is refused before any cached sketch is reused.
-    if crs_epoch != 0 && cluster_genesis == [0u8; 32] {
-        return Err("--crs-epoch requires a nonzero --cluster-genesis".into());
-    }
-    let stream_crs = derive_epoch_stream_crs(&STREAM_CRS, &cluster_genesis, crs_epoch);
-    let worker_genesis = parse_hex_fixed::<32>(&stream_wire.cluster_genesis_hex, "worker cluster_genesis")?;
-    if stream_wire.crs_epoch != crs_epoch || worker_genesis != cluster_genesis || worker_lp.seed != stream_crs {
-        return Err(format!(
-            "worker StreamReinsPIRe record is for cluster {} epoch {}, this client expects cluster {} epoch {crs_epoch} (--cluster-genesis/--crs-epoch)",
-            stream_wire.cluster_genesis_hex,
-            stream_wire.crs_epoch,
-            hex_of(&cluster_genesis),
-        ));
-    }
     let direct_entry = direct_dsketch_entry_name(matrix_idx);
     let dsketch_path = effective_dsketch_path;
     let sketch_key = match &dsketch_path {
@@ -3867,7 +3896,7 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 p_idx + 1,
                 prompts,
                 client_tier.name(),
-                security.name(),
+                profile,
                 seq,
                 payer.accepted_fee(),
                 paid_tick,
@@ -3876,111 +3905,6 @@ fn cmd_query(rpc_url: String, program_id: Address, p: &mut ArgParser) -> Result<
                 client.sk_reads(),
             );
             final_output = clear;
-        }
-
-        // Optional BSGS Module-EpochPIR check when `--bsgs` is selected.
-        if use_bsgs {
-            let bsgs_cfg = if lp.params.n >= 4096 {
-                dark_pouw::stream_reinspire::BsgsSubringConfig::standard128()
-            } else {
-                dark_pouw::stream_reinspire::BsgsSubringConfig::everyday80()
-            };
-            let bsgs_sess = dark_pouw::stream_reinspire::BsgsSubringSession::new(
-                &bsgs_cfg,
-                &stream_crs,
-                &SeedSource::OsEntropy,
-            )
-            .map_err(|e| format!("BSGS session init: {e:?}"))?;
-            let b_sid = format!("bsgs-{}", hex_of(&tab_pk.to_bytes()[..8]));
-            let stage = worker_client
-                .stage_bsgs_session(&dreggference_node::http_node::BsgsSessionStageRequest {
-                    session_id: b_sid,
-                    matrix_idx: matrix_idx as usize,
-                    ksk_b64: base64::Engine::encode(
-                        &base64::engine::general_purpose::STANDARD,
-                        bsgs_sess.ksk().to_bytes(&bsgs_cfg),
-                    ),
-                    tab_hex: None,
-                    min_slot: None,
-                    payer_sig_hex: None,
-                })
-                .map_err(|e| e.to_string())?;
-            println!(
-                "bsgs_session OK | T={} h0_mat_root={} digit_ntt_speedup={:.1}x",
-                stage.t_slots, stage.h0_mat_root_hex, stage.digit_ntt_speedup_vs_s4_r8
-            );
-        }
-
-        // Optional `--prove=stapled`: fetch pre-committed VRF commitment, execute stapled
-        // Four-Russians + 1-uniform VRF inference, and verify `DRGSTPL1` before acceptance.
-        if prove_mode == dreggference_node::verifiable_math::ProveMode::Stapled {
-            let vrf_info = worker_client.chat_vrf_commit().map_err(|e| e.to_string())?;
-            let expected_model_commit =
-                parse_hex_fixed::<32>(&vrf_info.model_commitment_hex, "model_commitment")?;
-            let expected_server_commit =
-                bonsai_model::four_russians_sumcheck::VrfServerCommitment(parse_hex_fixed::<32>(
-                    &vrf_info.vrf_server_commit_hex,
-                    "vrf_server_commit",
-                )?);
-            let client_nonce = SeedSource::OsEntropy.draw(b"dreggference/cli/stapled-client-nonce");
-            let messages = vec![dreggference_node::http_node::ChatMessage {
-                role: "user".to_string(),
-                content: format!("query matrix_idx={matrix_idx} prompts={prompts}"),
-            }];
-            let prompt_digest = dreggference_node::http_node::chat_messages_prompt_digest(&messages);
-            let chat_resp = worker_client
-                .chat_completions(&dreggference_node::http_node::ChatCompletionsRequest {
-                    model: vrf_info.model,
-                    messages,
-                    max_tokens: Some(1),
-                    temperature_q16: Some(65_536),
-                    prove_mode: Some("stapled".to_string()),
-                    vrf_seq: Some(vrf_info.vrf_seq),
-                    client_nonce_hex: Some(hex_of(&client_nonce)),
-                    step_index: Some(0),
-                    include_ziv_bf16_cert: Some(true),
-                    // This client holds no model, so the scale tables must travel.
-                    include_scale_tables: Some(true),
-                })
-                .map_err(|e| e.to_string())?;
-            let b64 = chat_resp
-                .stapled_bundle_b64
-                .as_deref()
-                .ok_or("worker did not return stapled_bundle_b64 for --prove=stapled")?;
-            let wire = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64)
-                .map_err(|e| format!("decode stapled_bundle_b64: {e}"))?;
-            let bundle = dreggference_node::verifiable_math::StapledInferenceBundle::from_bytes(&wire)
-                .map_err(|e| e.to_string())?;
-            if bundle.selected_token != chat_resp.selected_token {
-                return Err(format!(
-                    "chat response selected_token {} != verified DRGSTPL1 bundle selected_token {}",
-                    chat_resp.selected_token, bundle.selected_token
-                ));
-            }
-            // Without the model this client can check only the projections: the activations
-            // between them, the first input and logit_scale stay worker-chosen.
-            let verdict = dreggference_node::verifiable_math::verify_stapled_spot_check(
-                &bundle,
-                &dreggference_node::verifiable_math::StapledExpectations {
-                    model_commitment: expected_model_commit,
-                    client_nonce,
-                    server_commit: expected_server_commit,
-                    step_index: 0,
-                    temperature_q16: 65_536,
-                    chain: dreggference_node::verifiable_math::StapledStepChain::new(prompt_digest),
-                    projection_count: None,
-                },
-                None,
-            )
-            .map_err(|e| format!("stapled DRGSTPL1 verification failed: {e}"))?;
-            println!(
-                "prove=stapled projections-only spot-check OK (NOT whole-pass: no local model to replay) | regime={:?} model={} projections={} selected_token={} bundle_bytes={}B",
-                verdict.regime(),
-                bundle.model_name,
-                bundle.projections.len(),
-                bundle.selected_token,
-                wire.len(),
-            );
         }
 
         // Tier M (Mobile): optional local EdgeSovereignHead + constant-shape SpecBatcher (T = 8)!
@@ -4227,6 +4151,38 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn query_admission_matches_the_complete_stream_profile() {
+        use SecurityTier::{Everyday80, Standard128};
+        let everyday = Everyday80.stream_profile().params();
+        let standard = Standard128.stream_profile().params();
+        assert_eq!(query_profile(None, everyday, false).unwrap(), "Everyday80");
+        assert_eq!(query_profile(Some(Standard128), standard, false).unwrap(), "Standard128");
+        assert!(query_profile(Some(Standard128), everyday, true).is_err());
+        assert!(query_profile(Some(Everyday80), standard, false).is_err());
+        let mut changed = standard;
+        changed.ell += 1;
+        assert!(query_profile(Some(Standard128), changed, false).is_err());
+        let fixture = StreamParams::insecure_test(128);
+        assert!(query_profile(None, fixture, false).is_err());
+        assert!(query_profile(Some(Standard128), fixture, true).is_err());
+        assert_eq!(query_profile(None, fixture, true).unwrap(), "insecure-test");
+    }
+
+    #[test]
+    fn query_admission_refuses_unrelated_work_before_worker_or_session_access() {
+        for args in [
+            vec!["--prove=stapled"],
+            vec!["--prove", "4r"],
+            vec!["--bsgs"],
+        ] {
+            let mut p = ArgParser::new(args.into_iter().map(String::from).collect());
+            let err = cmd_query(String::new(), Address::new_unique(), &mut p).unwrap_err();
+            assert!(err.contains("bonsai-infer --in-process-dev"), "{err}");
+        }
+        assert!(check_query_proof("none").is_ok());
+    }
 
     #[test]
     fn init_config_refuses_short_challenge_window_without_unsafe_flag() {

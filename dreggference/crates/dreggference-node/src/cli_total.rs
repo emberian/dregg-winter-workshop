@@ -65,7 +65,7 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
                           [--fee N] [--dispute-evidence-out FILE]
                           [--drive-dispute-court PUBKEY --challenger-keypair KP]]
-                         [--in-process-dev]
+                         [--in-process-dev [--prove=stapled] [--bsgs]]
                          Run end-to-end confidential StreamReinsPIRe Bonsai 2.5 inference over DPW1 TCP
                          to a pinned remote Ed448 worker (requires --worker + 114-hex --worker-pubkey or
                          DPW_WORKER_PUBKEY by default; pass --in-process-dev explicitly for local
@@ -484,6 +484,19 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
         }
     }
 
+    // Remote DPW1 only executes the ordinary projection path. Never let a
+    // worker connect or a tab attach under a different requested guarantee.
+    if !in_process_dev {
+        if prove_mode == crate::verifiable_math::ProveMode::Stapled {
+            return Err("--prove=stapled requires --in-process-dev for whole-pass replay".into());
+        }
+        if bsgs {
+            return Err("--bsgs requires --in-process-dev for Bonsai inference".into());
+        }
+    }
+    if bsgs && (drive_dispute_court.is_some() || dispute_evidence_out.is_some()) {
+        return Err("--bsgs does not support --drive-dispute-court or --dispute-evidence-out".into());
+    }
     let gguf = need(gguf, "--gguf")?;
     // Remote workers already own the large projection; only explicit in-process development keeps
     // the historical client-CPU default. Tiny synthetic workers can opt out with either negation.
@@ -1851,6 +1864,21 @@ mod tests {
         ] {
             assert!(!handles(removed), "legacy subcommand {removed} must be purged");
         }
+    }
+
+    #[test]
+    fn query_admission_rejects_unsupported_remote_bonsai_modes() {
+        for mode in ["--bsgs", "--prove=stapled", "--prove=four-russians"] {
+            let args = flags(&["--gguf", "missing.gguf", "--worker", "unreachable", mode]);
+            let err = parse_bonsai_infer_args(args).unwrap_err();
+            assert!(err.contains("requires --in-process-dev"), "{err}");
+        }
+        let args = flags(&[
+            "--gguf", "m.gguf", "--in-process-dev", "--bsgs", "--dispute-keypair", "k",
+            "--dispute-evidence-out", "evidence.json",
+        ]);
+        let err = parse_bonsai_infer_args(args).unwrap_err();
+        assert!(err.contains("--dispute-evidence-out"), "{err}");
     }
 
     #[test]

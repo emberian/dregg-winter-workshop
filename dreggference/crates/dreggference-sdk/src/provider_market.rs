@@ -1,0 +1,674 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Local buyer policy for sequential, independently verified generation.
+//!
+//! A tender names one fresh job and up to two funded leases (the third
+//! Pool5 output is buyer change). The buyer pins each operator's receipt
+//! key and payout wallet independently of the offer relay. Signatures
+//! authenticate asks, not throughput, availability or delivered inference.
+//! Only the controller verifying a pass can release the next payment.
+//!
+//! Keep one authoritative Market with the controller. Persist its consumed
+//! IDs alongside awards. Providers must reserve their own capacity across
+//! unrelated buyers. This local policy cannot enforce global exclusivity.
+
+use dreggference_wire::{
+    mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
+    pool5_payword::{Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS},
+    pq_receipt::PqAttestation,
+    receipt::sha256,
+};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+};
+
+type Digest = [u8; 32];
+const DOMAIN: &[u8] = b"dreggference/inference/offer/v1";
+const MAGIC: &[u8; 8] = b"DRGASK01";
+const BODY: usize = 8 + 7 * 32 + 4 * 8 + 4;
+const MAX: u32 = POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarketError {
+    BadRequest,
+    InvalidOffer,
+    InvalidPins,
+    BadSignature,
+    InvalidWire,
+    NoEligibleOffer,
+    AlreadyAwarded,
+    TermsMismatch,
+}
+
+impl fmt::Display for MarketError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "inference market {self:?}")
+    }
+}
+impl std::error::Error for MarketError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Request {
+    /// Buyer-generated, one-use commitment to the job, initial head and a
+    /// fresh tender nonce. Never reuse it across independent generations.
+    pub id: Digest,
+    pub model_plan: Digest,
+    /// Includes sampling, execution regime and disclosure policy.
+    pub policy: Digest,
+    pub scope: Digest,
+    /// The zero mint is a valid Pool5 asset (native SOL).
+    pub asset: Digest,
+    pub buyer: Digest,
+    /// Exclusive completion slot and channel expiry.
+    pub deadline: u64,
+}
+impl Request {
+    fn valid(&self) -> bool {
+        self.deadline > 0
+            && ![
+                self.id,
+                self.model_plan,
+                self.policy,
+                self.scope,
+                self.buyer,
+            ]
+            .contains(&[0; 32])
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerPin {
+    /// SHA-256 of the operator's ML-DSA-44 receipt key.
+    pub key_hash: Digest,
+    pub payee: Digest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Offer {
+    pub request: Request,
+    pub payee: Digest,
+    pub unit_price: u64,
+    pub capacity: u32,
+    pub ready_at: u64,
+    pub slots_per_tick: u64,
+}
+
+impl Offer {
+    fn validate(&self) -> Result<(), MarketError> {
+        if !self.request.valid()
+            || self.payee == [0; 32]
+            || self.payee == self.request.buyer
+            || self.capacity == 0
+            || self.unit_price == 0
+            || self.slots_per_tick == 0
+            || self.ready_at >= self.request.deadline
+        {
+            return Err(MarketError::InvalidOffer);
+        }
+        Ok(())
+    }
+
+    fn body(&self) -> [u8; BODY] {
+        let r = self.request;
+        let mut out = [0; BODY];
+        out[..8].copy_from_slice(MAGIC);
+        for (chunk, word) in out[8..232].chunks_exact_mut(32).zip([
+            r.id,
+            r.model_plan,
+            r.policy,
+            r.scope,
+            r.asset,
+            r.buyer,
+            self.payee,
+        ]) {
+            chunk.copy_from_slice(&word);
+        }
+        out[232..240].copy_from_slice(&r.deadline.to_le_bytes());
+        out[240..248].copy_from_slice(&self.unit_price.to_le_bytes());
+        out[248..252].copy_from_slice(&self.capacity.to_le_bytes());
+        out[252..260].copy_from_slice(&self.ready_at.to_le_bytes());
+        out[260..].copy_from_slice(&self.slots_per_tick.to_le_bytes());
+        out
+    }
+
+    /// The node's ReceiptPqKey supplies the signing closure. The SDK
+    /// never receives the provider's secret key.
+    pub fn sign(
+        self,
+        pk: [u8; MLDSA44_PK_LEN],
+        sign: impl FnOnce(&[u8], &[u8]) -> Option<[u8; MLDSA44_SIG_LEN]>,
+    ) -> Result<SignedOffer, MarketError> {
+        self.validate()?;
+        let signature = sign(&self.body(), DOMAIN).ok_or(MarketError::BadSignature)?;
+        Ok(SignedOffer {
+            offer: self,
+            attestation: PqAttestation { pk, signature },
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignedOffer {
+    pub offer: Offer,
+    pub attestation: PqAttestation,
+}
+
+impl SignedOffer {
+    pub const LEN: usize = BODY + PqAttestation::LEN;
+
+    pub fn to_bytes(&self) -> [u8; Self::LEN] {
+        let mut out = [0; Self::LEN];
+        out[..BODY].copy_from_slice(&self.offer.body());
+        out[BODY..BODY + MLDSA44_PK_LEN].copy_from_slice(&self.attestation.pk);
+        out[BODY + MLDSA44_PK_LEN..].copy_from_slice(&self.attestation.signature);
+        out
+    }
+
+    /// Strict framing only. Verify the decoded ask against the buyer's
+    /// independent pins and request before assigning capacity.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, MarketError> {
+        if bytes.len() != Self::LEN || !bytes.starts_with(MAGIC) {
+            return Err(MarketError::InvalidWire);
+        }
+        let word = |i: usize| bytes[i..i + 32].try_into().unwrap();
+        let number = |i: usize| u64::from_le_bytes(bytes[i..i + 8].try_into().unwrap());
+        let offer = Offer {
+            request: Request {
+                id: word(8),
+                model_plan: word(40),
+                policy: word(72),
+                scope: word(104),
+                asset: word(136),
+                buyer: word(168),
+                deadline: number(232),
+            },
+            payee: word(200),
+            unit_price: number(240),
+            capacity: u32::from_le_bytes(bytes[248..252].try_into().unwrap()),
+            ready_at: number(252),
+            slots_per_tick: number(260),
+        };
+        offer.validate()?;
+        Ok(Self {
+            offer,
+            attestation: PqAttestation {
+                pk: bytes[BODY..BODY + MLDSA44_PK_LEN].try_into().unwrap(),
+                signature: bytes[BODY + MLDSA44_PK_LEN..].try_into().unwrap(),
+            },
+        })
+    }
+
+    pub fn verify(&self, request: &Request, pin: WorkerPin, now: u64) -> Result<(), MarketError> {
+        self.offer.validate()?;
+        if self.offer.request != *request || now >= request.deadline {
+            return Err(MarketError::BadRequest);
+        }
+        if self.offer.payee != pin.payee || self.attestation.pk_hash(sha256) != pin.key_hash {
+            return Err(MarketError::InvalidPins);
+        }
+        if !mldsa44_verify(
+            &self.attestation.pk,
+            &self.offer.body(),
+            DOMAIN,
+            &self.attestation.signature,
+        ) {
+            return Err(MarketError::BadSignature);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BuyerPolicy {
+    /// Fill as much as possible, up to this many new passes.
+    pub ticks: u32,
+    pub cap: u64,
+    pub max_price: u64,
+    /// Key hash of the worker who already has the authorized prefix.
+    pub incumbent: Option<Digest>,
+    /// Private valuation of each switch in quote units. Never paid out.
+    pub switch_cost: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub key_hash: Digest,
+    pub payee: Digest,
+    pub ticks: u32,
+    pub unit_price: u64,
+    pub reserved: u64,
+    pub finish_by: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub request: Request,
+    pub leases: Vec<Lease>,
+    pub reserved: u64,
+    pub switches: u32,
+}
+impl Plan {
+    /// Check the channel terms in award order before committing the spend.
+    /// Funding still has to bind asset, scope, amounts, openings and leaves.
+    pub fn check_terms(&self, terms: &[Pool5PayWordChannelTerms]) -> Result<(), MarketError> {
+        let mut roots = BTreeSet::new();
+        if terms.len() != self.leases.len()
+            || !self.leases.iter().zip(terms).all(|(l, t)| {
+                t.payee_owner_root == l.payee
+                    && t.payer_refund_owner_root == self.request.buyer
+                    && t.unit_price == l.unit_price
+                    && t.max_ticks == u64::from(l.ticks)
+                    && t.expiry_slot == self.request.deadline
+                    && t.pay_root != [0; 32]
+                    && roots.insert(t.pay_root)
+            })
+        {
+            return Err(MarketError::TermsMismatch);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub struct Market {
+    awarded: BTreeSet<Digest>,
+}
+
+impl Market {
+    /// Restore from the controller's authenticated, current award log.
+    pub fn from_awarded_ids(ids: impl IntoIterator<Item = Digest>) -> Self {
+        Self {
+            awarded: ids.into_iter().collect(),
+        }
+    }
+
+    pub fn awarded_ids(&self) -> impl Iterator<Item = Digest> + '_ {
+        self.awarded.iter().copied()
+    }
+
+    /// Buyer pin order, frozen before solicitation, resolves equal bids.
+    /// Identical copies count once. Two different valid asks from one key
+    /// for this same lot exclude that key, regardless of message order.
+    pub fn award(
+        &mut self,
+        request: &Request,
+        policy: &BuyerPolicy,
+        pins: &[WorkerPin],
+        offers: &[SignedOffer],
+        now: u64,
+    ) -> Result<Plan, MarketError> {
+        if !request.valid()
+            || now >= request.deadline
+            || policy.ticks == 0
+            || policy.cap == 0
+            || policy.max_price == 0
+        {
+            return Err(MarketError::BadRequest);
+        }
+        if self.awarded.contains(&request.id) {
+            return Err(MarketError::AlreadyAwarded);
+        }
+        let mut priorities = BTreeMap::new();
+        let mut wallets = BTreeSet::new();
+        for (i, pin) in pins.iter().enumerate() {
+            if pin.key_hash == [0; 32]
+                || pin.payee == [0; 32]
+                || !wallets.insert(pin.payee)
+                || priorities.insert(pin.key_hash, i).is_some()
+            {
+                return Err(MarketError::InvalidPins);
+            }
+        }
+        let mut eligible = vec![None; pins.len()];
+        let mut conflicts = BTreeSet::new();
+        for signed in offers {
+            let Some(&i) = priorities.get(&signed.attestation.pk_hash(sha256)) else {
+                continue;
+            };
+            if conflicts.contains(&i)
+                || eligible[i] == Some(signed.offer)
+                || signed.verify(request, pins[i], now).is_err()
+            {
+                continue;
+            }
+            if eligible[i].is_some() {
+                conflicts.insert(i);
+                eligible[i] = None;
+            } else {
+                eligible[i] = Some(signed.offer);
+            }
+        }
+        let valid: Vec<_> = eligible
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, bid)| {
+                bid.filter(|o| o.unit_price <= policy.max_price)
+                    .map(|o| (i, o))
+            })
+            .collect();
+        // Tick and quote products are bounded by the residual allowance.
+        // A slot at expiry belongs to the refund path.
+        let fit = |i: usize, offer: Offer, start: u64, left: u32, budget: u64| {
+            let start = start.max(offer.ready_at);
+            let available = (request.deadline - 1).saturating_sub(start) / offer.slots_per_tick;
+            let ticks = u64::from(left.min(MAX).min(offer.capacity))
+                .min(available)
+                .min(budget / offer.unit_price);
+            (ticks > 0).then(|| Lease {
+                key_hash: pins[i].key_hash,
+                payee: offer.payee,
+                ticks: ticks as u32,
+                unit_price: offer.unit_price,
+                reserved: ticks * offer.unit_price,
+                finish_by: start + ticks * offer.slots_per_tick,
+            })
+        };
+        let mut best = None;
+        // At most two channel outputs beside change. Enumerate first lengths
+        // and both orderings. Given the first lease, filling the second to
+        // its feasible maximum dominates any shorter second lease.
+        for &(i, a) in &valid {
+            let Some(first) = fit(i, a, now, policy.ticks, policy.cap) else {
+                continue;
+            };
+            for ticks in 1..=first.ticks {
+                let mut head = first;
+                head.ticks = ticks;
+                head.reserved = u64::from(ticks) * a.unit_price;
+                head.finish_by = now.max(a.ready_at) + u64::from(ticks) * a.slots_per_tick;
+                let mut consider = |j: usize, tail: Option<Lease>| {
+                    let count = ticks + tail.map_or(0, |l| l.ticks);
+                    let reserved = head.reserved + tail.map_or(0, |l| l.reserved);
+                    let switches = u32::from(policy.incumbent.is_some_and(|h| h != head.key_hash))
+                        + u32::from(tail.is_some());
+                    let cost = u128::from(reserved)
+                        + u128::from(switches) * u128::from(policy.switch_cost);
+                    let finish = tail.map_or(head.finish_by, |l| l.finish_by);
+                    let rank = (Reverse(count), cost, switches, finish, i, j, Reverse(ticks));
+                    if best
+                        .as_ref()
+                        .is_none_or(|&(prior, _, _, _, _)| rank < prior)
+                    {
+                        best = Some((rank, head, tail, reserved, switches));
+                    }
+                };
+                consider(usize::MAX, None);
+                for &(j, b) in &valid {
+                    if i == j {
+                        continue;
+                    }
+                    if let Some(tail) = fit(
+                        j,
+                        b,
+                        head.finish_by,
+                        policy.ticks - ticks,
+                        policy.cap - head.reserved,
+                    ) {
+                        consider(j, Some(tail));
+                    }
+                }
+            }
+        }
+        let (_, head, tail, reserved, switches) = best.ok_or(MarketError::NoEligibleOffer)?;
+        self.awarded.insert(request.id);
+        Ok(Plan {
+            request: *request,
+            leases: std::iter::once(head).chain(tail).collect(),
+            reserved,
+            switches,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_node::receipt_pq::ReceiptPqKey;
+    use std::sync::OnceLock;
+
+    fn request() -> Request {
+        Request {
+            id: [1; 32],
+            model_plan: [2; 32],
+            policy: [3; 32],
+            scope: [4; 32],
+            asset: [9; 32],
+            buyer: [42; 32],
+            deadline: 500,
+        }
+    }
+
+    fn policy() -> BuyerPolicy {
+        BuyerPolicy {
+            ticks: 10,
+            cap: 20,
+            max_price: 2,
+            incumbent: None,
+            switch_cost: 0,
+        }
+    }
+
+    fn key(i: usize) -> &'static ReceiptPqKey {
+        static KEYS: OnceLock<[ReceiptPqKey; 3]> = OnceLock::new();
+        &KEYS.get_or_init(|| [51, 52, 53].map(|id| ReceiptPqKey::from_xi(&[id; 32])))[i]
+    }
+
+    fn pins() -> [WorkerPin; 3] {
+        [0, 1, 2].map(|i| WorkerPin {
+            key_hash: key(i).pk_hash(),
+            payee: [43 + i as u8; 32],
+        })
+    }
+
+    fn offer(i: usize, price: u64, capacity: u32) -> Offer {
+        Offer {
+            request: request(),
+            payee: pins()[i].payee,
+            unit_price: price,
+            capacity,
+            ready_at: 400,
+            slots_per_tick: 1,
+        }
+    }
+
+    fn sign(i: usize, offer: Offer) -> SignedOffer {
+        offer
+            .sign(*key(i).pk(), |m, c| key(i).sign_message(m, c))
+            .unwrap()
+    }
+
+    fn award(p: BuyerPolicy, bids: &[SignedOffer]) -> Plan {
+        Market::default()
+            .award(&request(), &p, &pins(), bids, 400)
+            .unwrap()
+    }
+
+    #[test]
+    fn exact_wire_scope_and_operator_pins() {
+        let bid = sign(0, offer(0, 2, 5));
+        let wire = bid.to_bytes();
+        assert_eq!(wire.len(), 4000);
+        let decoded = SignedOffer::from_bytes(&wire).unwrap();
+        assert_eq!(decoded, bid);
+        let pin = pins()[0];
+        decoded.verify(&request(), pin, 400).unwrap();
+        assert!(decoded.verify(&request(), pin, 500).is_err());
+        let mut extra = wire.to_vec();
+        extra.push(0);
+        assert!(SignedOffer::from_bytes(&extra).is_err());
+        assert!(SignedOffer::from_bytes(&wire[..wire.len() - 1]).is_err());
+        // One mutation in every signed field, the public key and signature.
+        for byte in [
+            0,
+            8,
+            40,
+            72,
+            104,
+            136,
+            168,
+            200,
+            232,
+            240,
+            248,
+            252,
+            260,
+            BODY,
+            BODY + MLDSA44_PK_LEN,
+        ] {
+            let mut altered = wire;
+            altered[byte] ^= 1;
+            assert!(SignedOffer::from_bytes(&altered)
+                .and_then(|b| b.verify(&request(), pin, 400))
+                .is_err());
+        }
+        let mut other = bid.offer;
+        other.request.policy = [99; 32];
+        assert!(sign(0, other).verify(&request(), pin, 400).is_err());
+        // A valid operator signature cannot redirect its pinned payout.
+        let redirected = sign(0, offer(1, 1, 5));
+        assert!(redirected.verify(&request(), pin, 400).is_err());
+        assert!(redirected.verify(&request(), pins()[1], 400).is_err());
+    }
+
+    #[test]
+    fn split_under_one_cap_and_reject_reuse() {
+        let mut market = Market::default();
+        let q = request();
+        let p = policy();
+        let pins = pins();
+        let a = sign(0, offer(0, 2, 5));
+        let b = sign(
+            1,
+            Offer {
+                ready_at: 405,
+                ..offer(1, 2, 5)
+            },
+        );
+        let bids = [b.clone(), a.clone(), a.clone()];
+        assert_eq!(
+            market.award(&q, &p, &pins[..1], &bids[..1], 400),
+            Err(MarketError::NoEligibleOffer)
+        );
+        // A rejected eligibility check must not burn a tender.
+        let plan = market.award(&q, &p, &pins, &bids, 400).unwrap();
+        assert_eq!(plan, award(p, &[a.clone(), b.clone()]));
+        assert_eq!(
+            (plan.reserved, plan.switches, plan.leases.len()),
+            (20, 1, 2)
+        );
+        assert_eq!(plan.leases[0].key_hash, pins[0].key_hash);
+        assert_eq!(plan.leases[1].finish_by, 410);
+        assert_eq!(
+            market.award(&q, &p, &pins, &bids, 400),
+            Err(MarketError::AlreadyAwarded)
+        );
+        let mut restored = Market::from_awarded_ids(market.awarded_ids());
+        assert_eq!(
+            restored.award(&q, &p, &pins, &bids, 401),
+            Err(MarketError::AlreadyAwarded)
+        );
+        let mut terms = plan
+            .leases
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                Pool5PayWordChannelTerms::open_from_seed(
+                    &[78 + i as u8; 32],
+                    u64::from(l.ticks),
+                    l.unit_price,
+                    q.deadline,
+                    l.payee,
+                    q.buyer,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        plan.check_terms(&terms).unwrap();
+        terms.reverse();
+        assert!(plan.check_terms(&terms).is_err());
+        terms.reverse();
+        terms[1].pay_root = terms[0].pay_root;
+        assert!(plan.check_terms(&terms).is_err());
+
+        let only_a = award(p, &[a.clone(), a.clone()]);
+        assert_eq!((only_a.leases.len(), only_a.reserved), (1, 10));
+        let conflict = sign(0, offer(0, 1, 16));
+        let fallback = award(p, &[a, conflict, b]);
+        assert_eq!(fallback.leases.len(), 1);
+        assert_eq!(fallback.leases[0].key_hash, pins[1].key_hash);
+        let alias = WorkerPin {
+            payee: pins[0].payee,
+            ..pins[1]
+        };
+        assert_eq!(
+            Market::default().award(&q, &p, &[pins[0], alias], &bids, 400),
+            Err(MarketError::InvalidPins)
+        );
+    }
+
+    #[test]
+    fn continuity_ties_and_sequential_deadline() {
+        let a = sign(0, offer(0, 2, 10));
+        let b = sign(1, offer(1, 2, 10));
+        assert_eq!(
+            award(policy(), &[b, a.clone()]).leases[0].payee,
+            pins()[0].payee
+        );
+        let bids = [a, sign(1, offer(1, 1, 10))];
+        let sticky = BuyerPolicy {
+            ticks: 3,
+            incumbent: Some(pins()[0].key_hash),
+            switch_cost: 4,
+            ..policy()
+        };
+        let keep = award(sticky, &bids);
+        assert_eq!((keep.reserved, keep.switches), (6, 0));
+        let change = award(BuyerPolicy { ticks: 6, ..sticky }, &bids);
+        assert_eq!((change.reserved, change.switches), (6, 1)); // penalty is private
+                                                                // Each candidate separately fits five ticks. In sequence, ten ticks
+                                                                // would finish exactly at expiry. The second reservation must shrink.
+        let limited = [0, 1].map(|i| {
+            sign(
+                i,
+                Offer {
+                    slots_per_tick: 10,
+                    ..offer(i, 2, 5)
+                },
+            )
+        });
+        let plan = award(policy(), &limited);
+        assert_eq!((plan.reserved, plan.leases[1].finish_by), (18, 490));
+        let budget = award(
+            BuyerPolicy {
+                cap: 13,
+                ..policy()
+            },
+            &limited,
+        );
+        assert_eq!(budget.reserved, 12);
+    }
+
+    #[test]
+    fn extreme_prices_and_slots_do_not_wrap() {
+        let p = BuyerPolicy {
+            ticks: u32::MAX,
+            cap: u64::MAX,
+            max_price: u64::MAX,
+            incumbent: Some(pins()[2].key_hash),
+            switch_cost: u64::MAX,
+        };
+        let huge = sign(1, offer(1, u64::MAX, u32::MAX));
+        let late = sign(
+            0,
+            Offer {
+                slots_per_tick: u64::MAX,
+                ..offer(0, 1, 16)
+            },
+        );
+        let plan = award(p, &[late, huge]);
+        assert_eq!((plan.reserved, plan.leases[0].ticks), (u64::MAX, 1));
+        let abundant = award(p, &[sign(0, offer(0, 1, u32::MAX))]);
+        assert_eq!(abundant.leases[0].ticks, MAX);
+    }
+}

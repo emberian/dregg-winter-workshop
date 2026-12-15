@@ -4,6 +4,7 @@
 use super::{
     engine_err, sha256, InferenceError, InferenceMeter, TabTickFrame, VrfServerCommitment,
 };
+use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
 use panzk_zkvm::{
     anchor_powercall::{
         AnchorPortalHost, AsyncPowercallHandle, AsyncPowercallRequest, PowercallStatus,
@@ -29,6 +30,7 @@ pub struct InferenceCall {
     header: SoonPortHeader,
     nonce: [u8; 32],
     tick: u32,
+    inherited: Option<[u8; 32]>,
 }
 
 impl InferenceCall {
@@ -37,11 +39,15 @@ impl InferenceCall {
     }
     fn result_salt(&self, digest: &[u8; 32]) -> [u64; 4] {
         words(sha256(&[
-            b"DRGRPLY1/result/v2",
+            b"DRGRPLY2/result/v2",
             &self.handle.request_port_commit48,
             &self.tick.to_le_bytes(),
             digest,
         ]))
+    }
+
+    pub fn handoff_digest(&self) -> Option<[u8; 32]> {
+        self.inherited
     }
 
     pub fn id(&self) -> u64 {
@@ -55,6 +61,50 @@ fn words(digest: [u8; 32]) -> [u64; 4] {
 
 fn fault(err: impl std::fmt::Debug) -> InferenceError {
     engine_err(format!("inference request: {err:?}"))
+}
+
+/// Shared by the caller and the independent audit path. The payment tick is
+/// local to this lease. The selection chain spans the entire generation.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_request(
+    scope: [u8; 32],
+    terms: &Pool5PayWordChannelTerms,
+    model_plan: [u8; 32],
+    chain_digest: [u8; 32],
+    paid: u32,
+    temperature_q16: u32,
+    commit: VrfServerCommitment,
+    nonce: [u8; 32],
+    handoff_digest: Option<[u8; 32]>,
+) -> AsyncPowercallRequest {
+    let payload = sha256(&[
+        b"DRGRPLY2/step",
+        &scope,
+        &terms.app_tag(),
+        &model_plan,
+        &chain_digest,
+        &paid.to_le_bytes(),
+        &temperature_q16.to_le_bytes(),
+        &commit.0,
+        &nonce,
+    ]);
+    let payload = match handoff_digest {
+        Some(pin) => sha256(&[b"DRGRPLY2/handoff-step/v1", &payload, &pin]),
+        None => payload,
+    };
+    AsyncPowercallRequest {
+        caller: terms.payer_refund_owner_root,
+        target_cell_or_class: terms.payee_owner_root,
+        method_tag: sha256(&[b"DRGRPLY2/verified-step/v1"]),
+        payload: payload.to_vec(),
+        attached_asset: 0,
+        attached_amount: 0,
+        return_asset: 0,
+        min_return_floor: 0,
+        expiry_era: terms.expiry_slot,
+        callback_target: terms.payer_refund_owner_root,
+        bus_salt: words(sha256(&[b"DRGRPLY2/request", &nonce])),
+    }
 }
 
 impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
@@ -77,33 +127,19 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         self.check_policy()?;
         let now = self.portal.current_era();
         let nonce = client.challenge(commit, now)?;
-        let terms = client.terms();
-        let scope = client.channel.current_voucher().allowance_id;
-        let salt = words(sha256(&[b"DRGRPLY1/request", &nonce]));
-        let payload = sha256(&[
-            b"DRGRPLY1/step",
-            &scope,
-            &terms.app_tag(),
-            &client.model_plan,
-            &client.replay.chain().digest(),
-            &client.released().to_le_bytes(),
-            &client.temperature_q16.to_le_bytes(),
-            &commit.0,
-            &nonce,
-        ]);
-        let req = AsyncPowercallRequest {
-            caller: terms.payer_refund_owner_root,
-            target_cell_or_class: terms.payee_owner_root,
-            method_tag: sha256(&[b"DRGRPLY1/verified-step/v1"]),
-            payload: payload.to_vec(),
-            attached_asset: 0,
-            attached_amount: 0,
-            return_asset: 0,
-            min_return_floor: 0,
-            expiry_era: terms.expiry_slot,
-            callback_target: terms.payer_refund_owner_root,
-            bus_salt: salt,
-        };
+        let inherited = client.handoff_digest();
+        let req = step_request(
+            client.channel.current_voucher().allowance_id,
+            client.terms(),
+            client.model_plan,
+            client.chain().digest(),
+            client.released(),
+            client.temperature_q16,
+            commit,
+            nonce,
+            inherited,
+        );
+        let salt = req.bus_salt;
         // Stage admission so a missing or revoked membrane cannot strand a
         // portal request. A failed admission consumes no challenge or tick.
         let mut staged = self.portal.clone();
@@ -129,6 +165,7 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                     handle,
                     header: record.header,
                     tick: client.released() + 1,
+                    inherited,
                     nonce,
                 })
             });
@@ -180,16 +217,48 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         Ok((call.tick, digest))
     }
 
-    /// Portal liveness and the authoritative membrane are checked before
-    /// touching replay state. Stage the response under both checks. The
-    /// zero-value callback has no balance arithmetic left after staging.
+    /// Retire a generation at the latest verified and paid boundary.
+    /// Requires the buyer-controlled live session and controller receipt.
+    /// Neither the prior worker nor its prompt cache participates. The
+    /// successor must have its own unspent, funded lease and no issued tick.
+    pub fn handoff(
+        &self,
+        source: InferenceMeter<'_>,
+        last_paid: &InferenceCall,
+        successor: &mut InferenceMeter<'_>,
+    ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
+        self.check_policy()?;
+        let pin = self.checkpoint(last_paid)?;
+        let rec = self
+            .lair
+            .soons
+            .get(last_paid.id())
+            .ok_or_else(|| engine_err("missing handoff receipt"))?;
+        if rec.membrane_stack != [self.membrane]
+            || !self.registry.is_live(self.membrane)
+            || last_paid.header.constraint_book_vk != self.constraint_book
+            || last_paid.inherited != source.handoff_digest()
+            || pin != (source.released(), source.last_response_digest())
+            || self.portal.current_era() >= successor.terms().expiry_slot
+        {
+            return Err(engine_err("unconfirmed or stale generation handoff"));
+        }
+        source.transfer_into(successor, &last_paid.handle.request_port_commit48)
+    }
+
+    /// Verify inside the policy callback. Only a confirmed receipt can
+    /// publish a payment. After an interrupted payment write, reopen the
+    /// pending snapshot and submit the same bytes and retained call here.
+    /// The already resolved callback must agree before replay can proceed.
     pub fn fulfill(
         &mut self,
         client: &mut InferenceMeter,
         call: &InferenceCall,
         response: Vec<u8>,
     ) -> Result<(u32, TabTickFrame), InferenceError> {
-        if client.pending.map(|(_, n)| n) != Some(call.nonce)
+        if call.tick != client.released() + 1
+            || call.inherited != client.handoff_digest()
+            || client.pending.map(|(_, n)| n) != Some(call.nonce)
             || call.header.constraint_book_vk != self.constraint_book
         {
             return Err(engine_err("unexpected inference callback"));
@@ -198,6 +267,17 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         let now = self.portal.current_era();
         let ancestor = call.handle.request_port_commit48;
         let digest = sha256(&[&response]);
+        if let Ok(confirmed) = self.checkpoint(call) {
+            if confirmed != (call.tick, digest) {
+                return Err(engine_err("response differs from confirmed Powercall"));
+            }
+            let record = self.lair.soons.get(call.id()).expect("checked receipt");
+            if record.membrane_stack != [self.membrane] || !self.registry.is_live(self.membrane) {
+                return Err(engine_err("inactive inference membrane"));
+            }
+            let verdict = client.verify_response(response, now)?;
+            return client.pay_confirmed(verdict, digest);
+        }
         let output = words(digest);
         let port = call
             .header
@@ -227,11 +307,11 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                         None,
                         &witness,
                         |_, _| {
-                            let payment = client.accept(response, now).map_err(|e| {
+                            let verdict = client.verify_response(response, now).map_err(|e| {
                                 refusal = Some(e);
-                                SoonError::ConstraintRefused("Bonsai replay or payment failed")
+                                SoonError::ConstraintRefused("Bonsai replay failed")
                             })?;
-                            result = Some(payment);
+                            result = Some(verdict);
                             Ok(port)
                         },
                     );
@@ -247,6 +327,10 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             return Err(err);
         }
         callback.map_err(fault)?;
-        result.ok_or_else(|| engine_err("missing inference payment"))
+        let verdict = result.ok_or_else(|| engine_err("missing inference verdict"))?;
+        if self.checkpoint(call)? != (call.tick, digest) {
+            return Err(engine_err("inference receipt mismatch"));
+        }
+        client.pay_confirmed(verdict, digest)
     }
 }

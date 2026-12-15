@@ -1,0 +1,86 @@
+# Buying a verified Bonsai pass from a native wallet
+
+The [paid-inference binary](../../dreggference/crates/dreggference-node/src/bin/paid-inference.rs) runs a native buyer, local Lair controller and worker in one process. It requires the registered Ternary-Bonsai-2-2B PTQ1_0 GGUF. The worker generates a proof and the buyer independently replays each sampled token before releasing a cumulative PayWord frame. The wallet must separately fund a real Pool5 channel on a non-mainnet network. This binary only reads RPC accounts. It cannot sign, submit, settle or refund a transaction.
+
+## Commands
+
+From the workspace root, build once with warm dependencies.
+
+```sh
+DSIG_THREADS=2 cargo build --offline --locked -j2 -p dreggference-node --bin paid-inference
+target/debug/paid-inference --help
+target/debug/paid-inference check /private/purchase.json
+```
+
+`check -` accepts a pipe. Both forms validate the configuration offline. The actual session uses `DSIG_THREADS=2 target/debug/paid-inference run /private/purchase.json` in a private terminal. It reads the trusted RPC and local model, displays the reservation, then requires the exact one-use approval phrase on the terminal. Cancellation releases no payment. Never redirect the approval dialog into a public log.
+
+## Private configuration
+
+Use a fresh regular JSON file with mode 0600, no symlinks and at most 1 MiB. The root is one object. All fields are required and unknown fields are rejected. Byte strings are fixed-width hexadecimal without a prefix. Numeric inputs are unsigned JSON integers. Keep both the input file and the session directory out of any checkout or web root.
+
+| Field | Value |
+| --- | --- |
+| `version` | 1 |
+| `model_path` | Absolute path to the registered 429,183,456-byte GGUF |
+| `session_dir` | Absolute, unused path under an existing private directory |
+| `collector_file` | Absolute path directly inside that new directory, ending in `.dtik` |
+| `rpc_url` | Trusted non-mainnet HTTPS endpoint or HTTP loopback URL |
+| `program`, `pool_id`, `verifier`, `scope`, `asset` | Five independent 32-byte deployment pins, including the asset mint. Native SOL uses the all-zero asset. The scope binds genesis, program and pool. Use raw key bytes in hex, not base58 strings. |
+| `worker_owner`, `refund_owner` | Distinct 32-byte Pool5 owner roots selected by the worker and buyer |
+| `custody` | High-entropy, secret 32-byte buyer custody material supplied by the wallet. Never send this to a worker. |
+| `prompt` | Nonempty array of token IDs from the model's tokenizer |
+| `temperature_q16` | Sampling temperature scaled by 65,536. Zero selects greedy mode. |
+| `max_ticks`, `steps`, `unit_price` | Reserve up to 16 tokens at a positive price in asset base units. Request 1 through `max_ticks` actual steps. The product of the cap and price must fit u64. |
+| `min_slot`, `expiry_slot`, `wait_seconds` | Earliest acceptable bank, first expired service slot and maximum wallet wait from 1 to 86,400 seconds. Allow time for cold preprocessing, proving, independent replay and collection. |
+| `lair_id`, `principal`, `membrane` | Numeric identities from the local controller |
+| `vat_public_key`, `kernel`, `constraint_book` | Controller's ML-DSA-44 public key (1,312 bytes), kernel identifier (32 bytes) and policy digest (50 bytes) |
+
+The policy uses a fixed local floor and admits no external Bushel calls. Portal requests carry zero additional funds. The caller supplies authenticated local policy pins and a trusted RPC endpoint. A confirmed bank can roll back. The observer exposes the queried pool, vault and nullifier PDA together to that RPC.
+
+## Wallet handoff
+
+After approval the CLI creates `request.json` inside the private session. Have the external wallet check its contents and retain the opening for recovery **before** funding. This is a private request, never a public proof or API payload.
+
+* `version` is 1. `program`, `pool_id`, `scope`, `asset`, `verifier` and `payword_vk` pin the registered depth-12 pool.
+* `max_ticks`, `unit_price`, `expiry_slot` and `amount` are decimal strings for lossless wallet interoperation. `pay_root`, `payee_owner_root`, `payer_refund_owner_root`, `channel_secret`, `channel_salt`, `commitment` and the 135-byte `note_preimage` are lowercase hexadecimal. Only reveal the commitment where the funding protocol requires it.
+* The wallet must insert exactly this channel note via its own authorization. Once confirmed, atomically publish `opening.json` with mode 0600. Its only keys are `version` (1), `commitment` (same hex), `index` (zero-based integer) and `siblings` (12 arrays of three 32-byte hex siblings, from leaf to root, in child order with the current child omitted). A refreshed path can replace the file while retaining the same index and commitment.
+
+Before serving and again before releasing payment, the CLI checks the note at its index, reserve backing and channel non-consumption against one confirmed RPC snapshot. It stops if a check fails. Place `STOP` in the session directory to stop waiting or decline the next pass. A pass already under way may still be paid.
+
+## Recovery and privacy
+
+The CLI writes verified token IDs to `tokens.json` and the highest worker-acknowledged 108-byte DTIK0001 frame only to the configured collector file. It replaces these files atomically after each accepted pass. Keep both journals private and protect them against rollback. The caller still needs the lease opening, worker spend authority and current pool evidence to collect. The buyer needs its retained opening for timeout. See [funded recovery](funded-inference.md).
+
+This CLI starts a new reservation per invocation. It does not recreate a lost controller from an old directory. Preserve the previous directory after interruption. An optional absolute `DREGG_INFERENCE_STATUS` path outside the session exposes only model identity and progress. Never reuse a private input, output or journal path for status.
+
+## Prepare a claim after disconnect
+
+Either wallet can use its own private copy of the reservation request and a current Merkle opening. The [recovery commands](../../dreggference/crates/dreggference-node/src/bin/paid-inference/recovery.rs) do not load the GGUF, prompt, buyer session key or controller. Each reads a trusted non-mainnet RPC snapshot, checks backing and the unspent note, proves the requested transition, verifies it locally and saves a new package without overwriting a previous one.
+
+```sh
+# Worker, with the latest acknowledged DTIK
+target/debug/paid-inference prepare-collection /private/worker-wallet.json
+
+# Buyer, only if the channel remains unspent at or after expiry
+target/debug/paid-inference prepare-refund /private/buyer-wallet.json
+```
+
+These are competing spends. An earned tick remains collectible after expiry until the buyer wins the race. A fresh service lease cannot be issued at expiry. Retain the same package across submission retries. See [settlement and delivery](solana-payword-rpc.md) for the separate sponsor and encrypted memo handoff.
+
+Each command accepts a private JSON object with the same file and hexadecimal conventions as the purchase configuration. Obtain deployment and wallet pins independently of incoming files.
+
+| Fields | Wallet inputs |
+| --- | --- |
+| `version`, `request`, `opening`, `output` | Version 1, absolute paths to the saved request, current opening and a new package file |
+| `rpc_url`, `min_slot`, `scope`, `commitment`, `index` | Trusted endpoint and minimum bank slot, 32-byte pool scope and note commitment, original zero-based leaf index |
+| `prf`, `guardian_policy_root` | This wallet's private 32-byte PRF material and 32-byte guardian policy root. Use a zero root only for an unguarded wallet. Keep the PRF local to its owner. |
+| `vk`, `recipient`, `recipient_token` | Frozen D12 key account address, recipient address and optional token account address, 32 bytes each. The key address differs from the segmented key digest in the reservation. |
+| `first_index`, `tier` | Expected append index for output discovery. The optional tier defaults to `Everyday80` and also accepts `Standard128`. |
+| `collector_file`, `expected_tick` | Worker only. Absolute path to the private payment file and the latest tick from the retained worker history. An earlier cumulative payment cannot satisfy this check. |
+| `buyer` | For a partial worker claim supply the refund wallet's public descriptor with 32-byte `pk_prf`, `guardian_policy_root`, `dir_id` and 1,568-byte `ek_1024`. Omit for a full claim or timeout. |
+
+For an offline check, run the following from the repository root. The test uses a loopback HTTP bank at the exact expiry slot and private files in a temporary directory. It exercises two alternative outcomes from the same unspent state.
+
+```sh
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-node --bin paid-inference -- cold_wallet_files --ignored --test-threads=1
+```

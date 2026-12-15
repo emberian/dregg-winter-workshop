@@ -1,0 +1,293 @@
+//! Private wallet-to-prover boundary. The caller authenticates the latest
+//! scope, root, unspent status and slot. Keep witnesses and notes off the
+//! status channel. The host still checks the proof and consumes the nullifier.
+
+use super::LiveLease;
+use dreggference_wire::{
+    pool5::{DrgPool5Note, POOL5_QUAD_DEPTH},
+    pool5_payword::{
+        Pool5PayWordSettleWitness, ShieldedPayWordVerifier, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+    },
+    pool_spend::{quad_path_root, QuadStep},
+};
+use panzk_passkey::prf_custody::FaceIdPrfCustody;
+
+impl LiveLease {
+    /// Cold timeout recovery never grants a service handle. Slot, membership,
+    /// vault backing and nullifier status come from the same bank callback.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn timeout_confirmed(
+        scope: [u8; 32],
+        asset: [u8; 32],
+        index: u64,
+        terms: super::Pool5PayWordChannelTerms,
+        secret: [u8; 32],
+        salt: [u8; 24],
+        path: &[QuadStep],
+        custody: &FaceIdPrfCustody,
+        guardian: [u8; 32],
+        binding: [u8; 32],
+        check: impl FnOnce([u8; 32], [u8; 32], u64) -> Result<u64, String>,
+    ) -> Result<(Pool5PayWordSettleWitness, u64), String> {
+        let lease = Self::checked_opening(scope, asset, index, terms, secret, salt, check)?;
+        let slot = lease.observed_slot;
+        let root = quad_path_root(&lease.leaf, path);
+        let witness = lease.timeout_witness(slot, root, index, path, custody, guardian, binding)?;
+        Ok((witness, slot))
+    }
+
+    /// Use the latest cumulative DTIK0001 independently pinned by the payee.
+    /// Draw a fresh salt for a new payout and retain it across retries of that
+    /// payout. The route may replace the binding after sealing its envelopes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn collection_witness(
+        &self,
+        frame: &[u8],
+        root: [u8; 32],
+        index: u64,
+        path: &[QuadStep],
+        custody: &FaceIdPrfCustody,
+        guardian: [u8; 32],
+        payee_salt: [u8; 24],
+        binding: [u8; 32],
+    ) -> Result<Pool5PayWordSettleWitness, String> {
+        if payee_salt == [0; 24] || payee_salt == self.salt {
+            return Err("fresh payout salt required".into());
+        }
+        let mut verifier = ShieldedPayWordVerifier::new(
+            self.terms,
+            self.scope,
+            POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32,
+        )
+        .map_err(|_| "invalid channel")?;
+        verifier
+            .verify_wire_tick(frame)
+            .map_err(|_| "invalid cumulative payment")?;
+        let voucher = verifier.current_voucher();
+        self.witness(
+            root,
+            index,
+            path,
+            custody,
+            guardian,
+            payee_salt,
+            binding,
+            voucher.tick.into(),
+            voucher.preimage,
+        )
+    }
+
+    /// The payer needs no worker frame to recover an expired reservation.
+    /// Timeout and collection consume the same leaf. Reconcile before retry.
+    #[allow(clippy::too_many_arguments)]
+    pub fn timeout_witness(
+        &self,
+        slot: u64,
+        root: [u8; 32],
+        index: u64,
+        path: &[QuadStep],
+        custody: &FaceIdPrfCustody,
+        guardian: [u8; 32],
+        binding: [u8; 32],
+    ) -> Result<Pool5PayWordSettleWitness, String> {
+        if slot < self.terms.expiry_slot || slot < self.observed_slot {
+            return Err("timeout unavailable at this slot".into());
+        }
+        // The payee output is disabled at k=0.
+        self.witness(
+            root,
+            index,
+            path,
+            custody,
+            guardian,
+            [0; 24],
+            binding,
+            0,
+            self.terms.pay_root,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn witness(
+        &self,
+        root: [u8; 32],
+        index: u64,
+        path: &[QuadStep],
+        custody: &FaceIdPrfCustody,
+        guardian: [u8; 32],
+        payee_salt: [u8; 24],
+        binding: [u8; 32],
+        k: u64,
+        tick_preimage: [u8; 32],
+    ) -> Result<Pool5PayWordSettleWitness, String> {
+        if index != self.index
+            || index >= 1u64 << (2 * POOL5_QUAD_DEPTH)
+            || path.len() != POOL5_QUAD_DEPTH
+            || path
+                .iter()
+                .enumerate()
+                .any(|(level, step)| step.position != ((index >> (2 * level)) & 3) as u8)
+            || quad_path_root(&self.leaf, path) != root
+        {
+            return Err("wrong funded leaf, index or path".into());
+        }
+        let owner = if k == 0 {
+            self.terms.payer_refund_owner_root
+        } else {
+            self.terms.payee_owner_root
+        };
+        if custody.owner_root(&guardian) != owner {
+            return Err("wrong settlement authority".into());
+        }
+        let deposit_amt = self
+            .terms
+            .max_ticks
+            .checked_mul(self.terms.unit_price)
+            .ok_or("invalid reservation")?;
+        Ok(Pool5PayWordSettleWitness {
+            depth: POOL5_QUAD_DEPTH,
+            max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+            pool_root: root,
+            pool_scope: self.scope,
+            asset_id: self.asset,
+            deposit_amt,
+            salt_in: self.salt,
+            leaf_idx: index,
+            chan_secret: self.secret,
+            terms: self.terms,
+            path: path.to_vec(),
+            k,
+            tick_preimage,
+            payee_salt,
+            auth_sk: *custody.sk_spend(),
+            auth_guardian_policy_root: guardian,
+            binding,
+        })
+    }
+
+    /// Private [worker proceeds, buyer refund] for recipient memo construction.
+    /// Suppressed zero leaves must not receive an envelope. The refund salt is
+    /// always the original private channel salt, including timeout.
+    pub fn settlement_notes(
+        &self,
+        w: &Pool5PayWordSettleWitness,
+    ) -> Result<[Option<DrgPool5Note>; 2], String> {
+        if w.pool_scope != self.scope
+            || w.asset_id != self.asset
+            || w.terms != self.terms
+            || w.leaf_idx != self.index
+            || w.salt_in != self.salt
+            || w.chan_secret != self.secret
+            || w.k > self.terms.max_ticks
+            || self.terms.max_ticks.checked_mul(self.terms.unit_price) != Some(w.deposit_amt)
+        {
+            return Err("settlement does not belong to this lease".into());
+        }
+        let paid = w.k * self.terms.unit_price;
+        let refund = w.deposit_amt - paid;
+        Ok([
+            (paid != 0).then(|| {
+                self.terms
+                    .payee_proceeds_note(self.asset, paid, w.payee_salt)
+            }),
+            (refund != 0).then(|| self.terms.payer_refund_note(self.asset, refund, self.salt)),
+        ])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_wire::{pool5::SparsePool5Tree, pool5_payword::ShieldedPayWordPayer};
+
+    #[test]
+    fn lease_witness_matches_circuit_and_rejects_substitution() {
+        let buyer = FaceIdPrfCustody::from_prf_secret([11; 32]).unwrap();
+        let worker = FaceIdPrfCustody::from_prf_secret([12; 32]).unwrap();
+        let guardian = [9; 32];
+        let mut payer = ShieldedPayWordPayer::new(
+            [13; 32],
+            [14; 32],
+            5,
+            2,
+            500,
+            worker.owner_root(&guardian),
+            buyer.owner_root(&[0; 32]),
+        )
+        .unwrap();
+        let terms = *payer.terms();
+        let leaf = terms
+            .channel_note([15; 32], 10, &[16; 32], [17; 24])
+            .commitment();
+        let lease = LiveLease {
+            index: 1,
+            observed_slot: 400,
+            scope: [14; 32],
+            leaf,
+            asset: [15; 32],
+            secret: [16; 32],
+            salt: [17; 24],
+            terms,
+        };
+        let mut tree = SparsePool5Tree::new(12).unwrap();
+        tree.insert(leaf).unwrap();
+        tree.insert(leaf).unwrap();
+        let (path, root) = tree.opening(1).unwrap();
+        let frame = payer.issue_tick(3).unwrap().to_wire_bytes();
+        let collect = |wire: &[u8], r, idx, p: &[QuadStep], who: &FaceIdPrfCustody, g, s| {
+            lease.collection_witness(wire, r, idx, p, who, g, s, [0; 32])
+        };
+        let salt = [18; 24];
+        let witness = collect(&frame, root, 1, &path, &worker, guardian, salt).unwrap();
+        let (claim, _) = witness.build_statement_and_trace().unwrap();
+        let notes = lease.settlement_notes(&witness).unwrap();
+        assert_eq!(notes.map(|n| n.unwrap().amount), [6, 4]);
+        assert_eq!(
+            notes.map(|n| n.unwrap().commitment()),
+            [claim.payee_proceeds_cm, claim.payer_refund_cm]
+        );
+        assert!(collect(
+            &frame,
+            root,
+            0,
+            &tree.opening(0).unwrap().0,
+            &worker,
+            guardian,
+            salt
+        )
+        .is_err());
+        assert!(collect(&frame, [0; 32], 1, &path, &worker, guardian, salt).is_err());
+        let mut changed = path.clone();
+        changed[0].position |= 4;
+        assert!(collect(&frame, root, 1, &changed, &worker, guardian, salt).is_err());
+        assert!(collect(&frame, root, 1, &path, &buyer, guardian, salt).is_err());
+        assert!(collect(&frame, root, 1, &path, &worker, [0; 32], salt).is_err());
+        assert!(collect(&frame, root, 1, &path, &worker, guardian, lease.salt).is_err());
+        let mut bad = frame;
+        bad[107] ^= 1;
+        assert!(collect(&bad, root, 1, &path, &worker, guardian, salt).is_err());
+        let timeout = |slot, who: &FaceIdPrfCustody| {
+            lease.timeout_witness(slot, root, 1, &path, who, [0; 32], [0; 32])
+        };
+        assert!(timeout(499, &buyer).is_err());
+        assert!(timeout(500, &worker).is_err());
+        let idle = timeout(500, &buyer).unwrap();
+        assert_eq!(idle.build_statement_and_trace().unwrap().0.nf, claim.nf);
+        assert_eq!(
+            lease
+                .settlement_notes(&idle)
+                .unwrap()
+                .map(|n| n.map(|x| x.amount)),
+            [None, Some(10)]
+        );
+        let full = payer.issue_tick(5).unwrap().to_wire_bytes();
+        let done = collect(&full, root, 1, &path, &worker, guardian, salt).unwrap();
+        assert_eq!(
+            lease
+                .settlement_notes(&done)
+                .unwrap()
+                .map(|n| n.map(|x| x.amount)),
+            [Some(10), None]
+        );
+    }
+}
