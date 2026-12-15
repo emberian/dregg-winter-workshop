@@ -1,8 +1,10 @@
 # Batching compatible payment statements
 
+The [funded joint wiring experiment](p3-joint.md) now settles eight or sixteen independent browser payments and withdrawals on local Osaka. It shares the two wiring calculations. Each payment still supplies its own full proof.
+
 The current all-Lean verifier accepts one direct browser payment. The best
 recorded transfer costs 11,676,872 gas at rate 8. This note specifies a
-candidate batch boundary. No batch compressor or amortized receipt exists.
+candidate batch boundary. The complete public-packet compressor remains open. The partial sharing experiment above has measured amortized receipts.
 
 ## Preserve each user's right to settle
 
@@ -110,4 +112,4 @@ recovery after the original sender and relay have disappeared.
 The first [measured boundary experiment](p3-batch-boundary.md) rules out
 the simple public-hash plus GF192-fingerprint route for this target.
 A complete native verifier of public packets is now available to drive
-the full-compression experiment. No batch certificate exists yet.
+the full-compression experiment. The wiring certificate covers only part of the verifier.

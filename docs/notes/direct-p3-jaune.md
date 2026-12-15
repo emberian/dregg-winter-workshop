@@ -1,5 +1,7 @@
 # Direct browser Plonky3 settlement through Lean EvmDsl
 
+The [funded joint wiring experiment](p3-joint.md) now settles eight or sixteen independent browser payments and withdrawals on local Osaka. It shares the two wiring calculations. Each payment still supplies its own full proof.
+
 Chrome produced direct Plonky3 proofs and local Osaka Anvil accepted the payment, independent withdrawal and bilateral ETH/token quote. All eleven direct verifier programs now compile from Lean EvmDsl to EVM bytecode through the Jaune compiler path. The folded rate-5 transfer costs **12,954,826 gas**, and rate 8 costs **11,676,872 gas**. Each includes the proof decision and live vault effect in one transaction.
 
 These are **DirectP3Lab experiments with synthetic identities and local funds**, not Everyday80 or another certified profile. This route uses no JSP2 proof, hybrid replay, wrapper proof, operator approval or challenge window. The existing note formats and witness builder supply the private payment witness; the browser proves its relation directly. The [receipt archive](direct-p3-jaune.json) preserves setup, calldata wire counts, floors, proof sizes, browser timings and transaction hashes. The [historic archive](direct-p3-payment.json) remains intact.

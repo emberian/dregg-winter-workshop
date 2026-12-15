@@ -72,8 +72,10 @@ def check(row, rate, folded, target=None, *, archive=False, emit=print):
 
 
 
-def check_setup(setup):
+def check_setup(setup, *, batch=False):
     names = {"ring", "transcript", "merkle", "fold", "constraints", "pcs", "regular", "book", "ordinary", "air", "router"}
+    if batch:
+        names.update({"project","combined","joint","axis","wiring"})
     costs = setup["directSetup"]
     sizes = setup["runtimes"]
     if (setup["compiler"]!="EvmDsl" or set(sizes)!=names or len(costs)!=len(names)
@@ -128,6 +130,59 @@ def check_trade(rows, rate, target):
     return target is None or max(w["gas"] for w in wires) <= target
 
 
+def check_batch(run, target):
+    check_setup(run["setup"], batch=True)
+    payment, withdrawal = run["phases"]
+    result = run["result"]
+    width = result["width"]
+    roots = payment["roots"] + withdrawal["roots"]
+    if width not in (8,16) or len(set(roots)) != width//4:
+        raise ValueError("wrong number of independent subtrees")
+    if (result.get("batchSettled") is not True or result.get("emptyReserves") is not True
+            or result["allPaidWei"] != 200*width or len(result["funding"]) != 2*width
+            or any(len(phase["roots"]) != width//8 for phase in (payment,withdrawal))):
+        raise ValueError("incomplete batch settlement")
+    fit = True
+    for exit_mode, phase in enumerate((payment, withdrawal)):
+        if (phase["scope"] != "DirectP3Lab" or phase["rate"] != result["rate"]
+                or phase["exit"] is not bool(exit_mode) or phase["batch"]["bytes"] != (16672 if width==8 else 30336)):
+            raise ValueError("wrong batch profile or phase")
+        if any(len(phase[key]) != width for key in ("spends","control","proofBytes","walletMs")):
+            raise ValueError("incomplete row set")
+        calls = [phase["batch"], *phase["spends"]]
+        for tx in calls:
+            if not (0 <= tx["zeros"] <= tx["bytes"] and
+                    21000 + 40*tx["bytes"] - 30*tx["zeros"] == tx["floor"] <= tx["gas"] <= 2**24):
+                raise ValueError("invalid transaction accounting")
+        if any(t["bytes"] != b+484+192 for t,b in zip(phase["spends"],phase["proofBytes"],strict=True)):
+            raise ValueError("wrong batch opening size")
+        if not all(0 < g <= 2**24 for g in [*phase["control"],phase["publication"],
+                                           phase["ordinaryPublication"],phase["staleGas"]]):
+            raise ValueError("invalid control or publication")
+        if phase["staleGas"] != phase["spends"][0]["floor"]:
+            raise ValueError("stale row exceeded the calldata floor")
+        if (sum(c["gas"] for c in calls)+phase["publication"] != phase["total"]
+                or sum(phase["control"])+phase["ordinaryPublication"] != phase["controlTotal"]
+                or phase["perPayment"]*width != phase["total"]):
+            raise ValueError("wrong full phase costs")
+        fit &= phase["total"] <= target*width
+        label = "withdrawals" if exit_mode else "transfers"
+        print(f'rate {phase["rate"]}  {width} {label}  {phase["total"]:,} gas  {phase["perPayment"]:,} per row including certificate and publication')
+    if (payment["total"] + withdrawal["total"] != result["throughExit"]
+            or payment["controlTotal"]+withdrawal["controlTotal"] != result["controlThroughExit"]
+            or result["perPaymentThroughExit"]*width != result["throughExit"]):
+        raise ValueError("wrong combined payment and withdrawal accounting")
+    print(f'per payment through withdrawal  {result["perPaymentThroughExit"]:,} gas')
+    return fit
+
+
+def batch_record(output):
+    records = [json.loads(line) for line in output.splitlines() if line.startswith("{")]
+    (setup,) = (s for s in records if "directSetup" in s)
+    (result,) = (s for s in records if "batchSettled" in s)
+    return {"setup":setup,"phases":[s for s in records if "exit" in s],"result":result}
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
@@ -153,13 +208,32 @@ def main():
     )
     cli.add_argument("--rfq", action="store_true", help="Fund and settle both sides of an atomic ETH/token trade, including four exits")
     cli.add_argument("--rank-check", action="store_true", help="Build the optional local fixed-coin masking test into the wallet")
+    cli.add_argument("--batch",action="store_true",help="Independent payments, shared wiring certificate and independent exits. Target applies to each phase average including publication")
+    cli.add_argument("--width",type=int,choices=(8,16),help="wallets per shared check (default 8 live, both archived widths)")
+    axis = cli.add_mutually_exclusive_group()
+    axis.add_argument("--axis-prover",type=Path,help="warm p3_batch_axis binary")
+    axis.add_argument("--axis-deps",type=Path,help="warm native Plonky3 release/deps for the batch prover")
     args = cli.parse_args()
+    if args.batch and (args.unfolded or args.rfq or args.export_public):
+        cli.error("--batch is a separate folded wallet exercise")
+    if args.batch and not args.archive and not (args.axis_prover or args.axis_deps):
+        cli.error("--batch requires --axis-prover or --axis-deps")
+    if not args.batch and (args.axis_prover or args.axis_deps or args.width is not None):
+        cli.error("axis options require --batch")
     if args.rfq and (args.unfolded or args.export_public):
         cli.error("--rfq requires folding and does not export packets")
     if args.rank_check and (args.archive or args.wasm):
         cli.error("--rank-check applies only when building a new wallet")
     if not __debug__:
         cli.error("run with assertions enabled")
+    if args.archive and args.batch:
+        batch = json.loads((ROOT/"docs/notes/p3-joint.json").read_text())
+        runs=batch["runs"]
+        if {(r["result"]["rate"],r["result"]["width"]) for r in runs}!={(5,8),(8,8),(8,16)}:
+            raise ValueError("incomplete batch archive")
+        results = [check_batch(run, args.target) for run in runs
+                   if args.width is None or args.width == run["result"]["width"]]
+        return bool(results) and all(results)
     if args.archive:
         current = json.loads(LEAN_ARCHIVE.read_text())
         ok = True
@@ -222,12 +296,26 @@ def main():
                 *flags,
                 *(["--rank-check"] if args.rank_check else []),
             )
+        if args.batch:
+            args.width = args.width or 8
+            exe = args.axis_prover
+            if args.axis_deps:
+                sys.path.insert(0, str(SCRIPTS))
+                from p3_batch_axis import compile_prover
+                exe = work/"prover"
+                compile_prover(args.axis_deps.resolve(), exe)
+            flags += ["--batch","--width",str(args.width),"--axis-prover",exe.resolve(strict=True)]
         if args.rfq:
             flags.append("--rfq")
         if args.export_public:
             flags += ["--export-public", args.export_public.resolve()]
         output = run(SCRIPTS / "p3_native.py", "--wasm", wallet, *flags, capture=True)
         print(output, end="")
+        if args.batch:
+            record = batch_record(output)
+            if record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
+                raise ValueError("inconsistent batch profile")
+            return check_batch(record, args.target)
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
         (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))
         check_setup(setup)

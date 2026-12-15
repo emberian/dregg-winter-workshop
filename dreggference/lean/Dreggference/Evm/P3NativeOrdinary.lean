@@ -181,4 +181,22 @@ theorem prog_refines (addr : Nat) (p : Plan) (code : ByteArray)
 
 #assert_std_axioms book_refines
 #assert_std_axioms prog_refines
+
+theorem combined_refines (addr : Nat) (p : Plan) (code : ByteArray)
+    (hc : (combined addr p).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((combined addr p).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+#assert_std_axioms combined_refines
+
+
+theorem project_refines (addr : Nat) (p : Plan) (code : ByteArray)
+    (hc : (project addr p).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((project addr p).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+#assert_std_axioms project_refines
+
 end Dreggference.Evm.P3NativeOrdinary
