@@ -731,8 +731,8 @@ pub fn ix_zk_verify_crank(
 fn profiled_pool5_weights(stage: &[u8]) -> bool {
     use dsig_solana_wire::wire::{STAGE_STATEMENTS_ROOT, STAGE_VK_DIGEST};
     const PAYWORD: [u8; 32] = [
-        18, 230, 207, 8, 204, 117, 255, 174, 118, 130, 164, 56, 205, 251, 122, 122,
-        229, 173, 180, 25, 71, 76, 119, 81, 32, 218, 190, 206, 136, 41, 7, 61,
+        247, 184, 65, 77, 227, 123, 51, 254, 18, 170, 225, 246, 236, 240, 81, 9,
+        210, 88, 135, 137, 178, 76, 88, 101, 83, 179, 128, 5, 200, 63, 33, 116,
     ];
     const SPEND: [u8; 32] = [
         22, 239, 113, 29, 150, 167, 86, 22, 98, 34, 4, 151, 185, 218, 97, 44,
@@ -768,9 +768,9 @@ pub fn ix_zk_verify_crank_auto(
     };
     let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
         match step {
-            // WPRG buckets with checked five-row reuse. 170 rows reached
-            // 1.266M CU in LiteSVM, below the 1.4M transaction budget.
-            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(170)),
+            // Checked cycles with 32-row correlation tables. 225 rows reached
+            // 1.220M CU in LiteSVM, below the 1.4M transaction budget.
+            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(225)),
             STEP_OUTER_CONST if profiled_pool5_weights(stage_data) => (2, None),
             STEP_INNER_FINAL => (2, None), // inner final and ring switch
             _ => (1, None),

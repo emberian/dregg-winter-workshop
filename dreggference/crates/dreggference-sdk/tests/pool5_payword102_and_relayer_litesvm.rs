@@ -516,7 +516,6 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         k: 5,
         tick_preimage: voucher1.preimage,
         payee_salt: [0x74; 24],
-        refund_salt: [0x75; 24],
         auth_sk: payee_sk,
         auth_guardian_policy_root: payee_guard,
         binding: settle_bind1,
@@ -561,7 +560,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof1.proof_bytes,
-        99,
+        85,
     );
     let refund_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: refund_stmt1.pool_root,
@@ -606,7 +605,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        99,
+        85,
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -749,7 +748,6 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         k: 0,
         tick_preimage: terms2.pay_root,
         payee_salt: [0x84; 24],
-        refund_salt: [0x85; 24],
         auth_sk: payer_sk,
         auth_guardian_policy_root: payer_guard,
         binding: refund_bind2,
@@ -766,7 +764,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        99,
+        85,
     );
     send_meta(
         &mut svm,
@@ -897,7 +895,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &spend_proved.statements_root,
         ZK_RECEIPT_TIER,
         &spend_proved.proof_bytes,
-        62,
+        55,
     );
 
     // Negative: Relayer attempting to redirect `3,500` Token-2022 withdrawal to `relayer_hijack_tok` fails!
@@ -1130,7 +1128,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        70,
+        61,
     );
     let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
 
@@ -1270,7 +1268,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        70,
+        61,
     );
     let replay_err = send_err(
         &mut svm,
