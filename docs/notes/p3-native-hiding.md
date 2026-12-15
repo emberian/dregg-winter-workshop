@@ -1,5 +1,7 @@
 # What the direct Plonky3 payment masks cover
 
+The [constructive simulator and Lean distribution theorem](p3-privacy.md) now test the actual mask corrections and formalize their fixed-tape distribution under explicit map assumptions. The accelerated wallet rank check takes about 8.8 seconds in Chrome. General privacy of the hashed packet remains open.
+
 **Fixed challenge tapes only.** I found sufficient linear conditions for shifting one valid direct wallet witness to another while keeping the algebraic messages fixed. All seven checked tapes meet them. This includes the two browser transfers and two independent withdrawals at log inverse rates 5 and 8. There is no zero-knowledge theorem for the hashed protocol here. Do not treat a passing rank screen as permission to put real credentials in the prover.
 
 The test reads the program, 352-byte statement and public proof. It does not read wallet secrets. The [Python replay](../../dreggference/scripts/p3_native_hiding.py) recovers the challenges and ordered sample positions. The [Rust diagnostic](../../dreggference/scripts/p3_native_hiding.rs) checks the ranks in the actual Plonky3 Poly64 and Poly192 fields. The test is neither an admission check nor an independent verifier of the proof.

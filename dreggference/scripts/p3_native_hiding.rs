@@ -273,21 +273,109 @@ fn kernel_row(a: &[Vec<K>], piv: &[usize], free: usize) -> Vec<K> {
     d
 }
 
-// For each low word and one of its 64 input bits, compute the
-// response to d tensor (that bit). Fold share selector first. For
-// each k the c0 coefficient uses the zero branch and c2 uses the
-// sum of both branches. After six rounds use the folded word.
+// The word rounds are linear in the folded weights. For basis bit q,
+// folding the two shares and six bit variables gives the same w[g,q]
+// at all 256 low word positions in block g. Until word round eight
+// the folds stay within a block, so sum over g before those folds.
+// Later rounds share one high response times the low equality factor.
+// Store one 256+128+...+2 triangle and 14 tail elements per basis bit.
+struct WordResponses {
+    triangles: Vec<Vec<Vec<F>>>,
+    tails: Vec<[[F; 2]; 7]>,
+    prefix: Vec<Vec<F>>,
+}
+
+fn selected(mut bits: u64, weights: &[F]) -> F {
+    let mut value = Z;
+    while bits != 0 {
+        value += weights[bits.trailing_zeros() as usize];
+        bits &= bits - 1;
+    }
+    value
+}
+
+impl WordResponses {
+    fn new(d: &[K], ws: &[Vec<F>], v: &[F], e: &[F]) -> Self {
+        let prefix = (0..=8).map(|i| eq(&v[6..6 + i])).collect();
+        let high: Vec<_> = (0..7).map(|i| eq(&v[14..14 + i])).collect();
+        let mut triangles = Vec::with_capacity(64);
+        let mut tails = Vec::with_capacity(64);
+        for q in 0..64 {
+            let mut table = vec![Z; 256];
+            let mut tail = [[Z; 2]; 7];
+            let shift = K::new(1 << q);
+            for g in 0..256 {
+                let a = d[g];
+                let b = d[g + 256];
+                if a == O && b == O {
+                    continue;
+                }
+                let mut w = selected((a * shift).to_bits(), e);
+                if a != b {
+                    w += v[22] * selected(((a + b) * shift).to_bits(), e);
+                }
+                for (x, &y) in table.iter_mut().zip(&ws[0][256 * g..]) {
+                    if y != Z {
+                        *x += w * y
+                    }
+                }
+                for k in 0..7 {
+                    let bin = (g >> k) & !1;
+                    let z = if k == 0 {
+                        w
+                    } else {
+                        w * high[k][g & ((1 << k) - 1)]
+                    };
+                    let pair = &ws[8 + k][bin..bin + 2];
+                    if (g >> k) & 1 == 0 {
+                        tail[k][0] += z * pair[0]
+                    }
+                    tail[k][1] += z * (pair[0] + pair[1]);
+                }
+            }
+            let mut levels = vec![table];
+            for k in 0..7 {
+                levels.push(collapse(&levels[k], v[6 + k]))
+            }
+            triangles.push(levels);
+            tails.push(tail);
+        }
+        Self {
+            triangles,
+            tails,
+            prefix,
+        }
+    }
+
+    fn write(&self, j: usize, q: usize, out: &mut Col) {
+        for k in 0..15 {
+            let terms = if k < 8 {
+                let bin = (j >> k) & !1;
+                let pair = &self.triangles[q][k][bin..bin + 2];
+                [if j >> k & 1 == 0 { pair[0] } else { Z }, pair[0] + pair[1]]
+            } else {
+                self.tails[q][k - 8]
+            };
+            let i = k.min(8);
+            let scale = self.prefix[i][j & ((1 << i) - 1)];
+            for (side, x) in terms.into_iter().enumerate() {
+                let off = (13 + 2 * k + side) * 3;
+                out[off..off + 3].copy_from_slice(&to_bits(if i == 0 { x } else { scale * x }));
+            }
+        }
+    }
+}
+
+// The selector and six low rounds still read each sparse gate form.
 fn make_rows(
     sparse: &Sparse,
     d: &[K],
-    ws: &[Vec<F>],
     v: &[F],
     block: usize,
     prefix: &[Vec<F>],
-    words: &[Vec<F>],
+    words: &WordResponses,
 ) -> Result<Vec<Col>, Error> {
     let mut rows = vec![[0; WIDTH]; 16 * 64];
-    let e = &prefix[6];
     for i in 4..16 {
         let out = &mut rows[64 * i..][..64];
         for g in 0..256 {
@@ -297,87 +385,50 @@ fn make_rows(
                 continue;
             }
             let j = 256 * g + block * 16 + i;
-            let pos = 64 * j;
-            let mut hi = [[Z; 2]; 15];
-            for k in 6..21 {
-                let bin = (pos >> k) & !1;
-                let m = words[k - 6][j & ((1 << (k - 6)) - 1)];
-                hi[k - 6] = [
-                    if pos >> k & 1 == 0 {
-                        m * ws[k - 6][bin]
-                    } else {
-                        Z
-                    },
-                    m * (ws[k - 6][bin] + ws[k - 6][bin + 1]),
-                ];
-            }
             let mut word = sparse.cell(j);
-            let relevant = word.iter().any(|&x| x != Z);
+            if word.iter().all(|&x| x == Z) {
+                continue;
+            }
+            if a != b {
+                return Err(Error::BadMaskColumn);
+            }
             let mut bits = [[Z; 13]; 64];
-            if relevant {
-                if a != b {
-                    return Err(Error::BadMaskColumn);
-                }
+            for p in 0..64 {
+                bits[p][0] = word[p]
+            }
+            for k in 0..6 {
                 for p in 0..64 {
-                    bits[p][0] = word[p]
+                    let bin = (p >> k) & !1;
+                    let m = prefix[k][p & ((1 << k) - 1)];
+                    if p >> k & 1 == 0 {
+                        bits[p][1 + 2 * k] = m * word[bin];
+                    }
+                    bits[p][2 + 2 * k] = m * (word[bin] + word[bin + 1]);
                 }
-                for k in 0..6 {
-                    for p in 0..64 {
-                        let bin = (p >> k) & !1;
-                        let m = prefix[k][p & ((1 << k) - 1)];
-                        if p >> k & 1 == 0 {
-                            bits[p][1 + 2 * k] = m * word[bin];
-                        }
-                        bits[p][2 + 2 * k] = m * (word[bin] + word[bin + 1]);
-                    }
-                    for t in 0..(32 >> k) {
-                        word[t] = word[2 * t] + v[k] * (word[2 * t] + word[2 * t + 1]);
-                    }
+                for t in 0..(32 >> k) {
+                    word[t] = word[2 * t] + v[k] * (word[2 * t] + word[2 * t + 1]);
                 }
             }
             for (q, r) in out.iter_mut().enumerate() {
-                let shift = K::new(1 << q);
-                let mut x = (a * shift).to_bits();
-                let mut y = ((a + b) * shift).to_bits();
-                let mut w = Z;
-                let mut z = Z;
-                if relevant {
-                    let mut u = [Z; 13];
-                    while x != 0 {
-                        let k = x.trailing_zeros() as usize;
-                        for h in 0..13 {
-                            u[h] += bits[k][h];
-                        }
-                        w += e[k];
-                        x &= x - 1;
-                    }
+                let mut x = (a * K::new(1 << q)).to_bits();
+                let mut u = [Z; 13];
+                while x != 0 {
+                    let k = x.trailing_zeros() as usize;
                     for h in 0..13 {
-                        let v = to_bits(u[h]);
-                        for k in 0..3 {
-                            r[h * 3 + k] ^= v[k];
-                        }
+                        u[h] += bits[k][h];
                     }
-                } else {
-                    while x != 0 {
-                        w += e[x.trailing_zeros() as usize];
-                        x &= x - 1;
-                    }
-                    while y != 0 {
-                        z += e[y.trailing_zeros() as usize];
-                        y &= y - 1;
-                    }
-                    w += v[22] * z;
+                    x &= x - 1;
                 }
-                for h in 0..15 {
-                    for k in 0..2 {
-                        let m = to_bits(w * hi[h][k]);
-                        let idx = (13 + 2 * h + k) * 3;
-                        for j in 0..3 {
-                            r[idx + j] ^= m[j];
-                        }
+                for h in 0..13 {
+                    let w = to_bits(u[h]);
+                    for k in 0..3 {
+                        r[h * 3 + k] ^= w[k];
                     }
                 }
             }
+        }
+        for (q, r) in out.iter_mut().enumerate() {
+            words.write(16 * block + i, q, r);
         }
     }
     Ok(rows)
@@ -405,9 +456,9 @@ fn filtered(
     }
     let mut out = Vec::with_capacity(9216);
     let prefix: Vec<_> = (0..7).map(|i| eq(&v[..i])).collect();
-    let words: Vec<_> = (0..15).map(|i| eq(&v[6..6 + i])).collect();
+    let words = WordResponses::new(d, ws, v, &prefix[6]);
     for b in 0..16 {
-        let raw = make_rows(sparse, d, ws, v, b, &prefix, &words)?;
+        let raw = make_rows(sparse, d, v, b, &prefix, &words)?;
         let off = 4;
         for i in 0..12 {
             if piv.contains(&i) {
@@ -863,3 +914,8 @@ pub fn prepublication(
     let (m, d, i, n0, n1) = transcript(plan, program, statement, proof, rate, folded)?;
     rank(&parsed, &m, &d, &i, n0, n1)
 }
+
+// Available only to the isolated native coupling test.
+#[cfg(p3_privacy_test)]
+#[path = "p3_privacy.rs"]
+pub(crate) mod privacy;
