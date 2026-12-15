@@ -17,6 +17,9 @@
 
 use std::collections::HashMap;
 
+#[path = "zkhol/bundle.rs"]
+mod bundle;
+
 pub const T_TYVAR: u8 = 0;
 pub const T_TYOP0: u8 = 1;
 pub const T_TYOP1: u8 = 2;
