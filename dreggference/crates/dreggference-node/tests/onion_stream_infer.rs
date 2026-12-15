@@ -4,8 +4,8 @@
 //! The client sends one `DRGBIN01` request stream (`OP_STAGE_PACKED_KSK` with the Galois key, then
 //! `OP_QUERY_PACKED_COMPACT` with the packed query and a signed Ed448 `QAUTH`) over `n = k + m`
 //! relay-disjoint live 3-relay TCP conveyors, and gets back one reply stream (`b*`, `y_root` and the
-//! worker's Ed448 + `ML-DSA-44` receipt) over the in-band SURBs. The relays see fixed-size cells at a
-//! constant rate; the worker sees an RLWE ciphertext; the client checks the receipt and the
+//! worker's Ed448 + `ML-DSA-44` receipt) over the in-band SURBs. The relays see fixed-size cells
+//! per simulated tick. The worker sees an RLWE ciphertext. The client checks the receipt and the
 //! [`PackedDirectStreamSketch`] before any secret read.
 //!
 //! Faults, `m = 2` per tick in each direction: `R_1` of conveyor 0 overwrites the client's frame every
@@ -27,7 +27,7 @@ use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, SIGNATURE_LEN};
 use dregg_onion::coded::stream::StreamLimits;
 use dregg_onion::coded::{CodeParams, CodedMultiCircuitConveyor};
-use dregg_onion::conveyor::{CellClass, ConveyorFaults, LiveTcpConveyor};
+use dregg_onion::conveyor::{CellClass, ConveyorFaults, LiveTcpConveyor, ManualTickClock};
 use dregg_onion::hornet::{
     decapsulate_worker_session_key, encapsulate_worker_session_key, generate_worker_keypair, ClientCircuit, RelayNode,
 };
@@ -42,6 +42,7 @@ use dreggference_wire::pq_receipt::PqAttestation;
 
 const WORKER_ID: u32 = 5_150;
 const BATCH: usize = 4;
+const FIRST_TICK: u64 = 1;
 const CRS: [u8; 32] = [0x3e; 32];
 const LAYER: u64 = 12;
 const MODEL_ID: u64 = 2;
@@ -256,12 +257,17 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
         circuits.push(ClientCircuit::setup_with_worker_key(&relays, WORKER_ID, cohort_id, t_start, t_end, client_wk).unwrap());
         let faults = if i == 0 { ConveyorFaults { r1_corrupt_slot: Some(0), ..Default::default() } } else { ConveyorFaults::default() };
         let hub = hub.clone();
+        // One synchronous session per conveyor. Its owner advances the simulated epoch
+        // once the exit has delivered a whole batch, even when the reply is dropped.
+        let schedule = ManualTickClock::new(FIRST_TICK);
         conveyors.push(
-            LiveTcpConveyor::start(relays, cohort_id, t_start, t_end, WORKER_ID, BATCH, class, faults, move |tick, mut cells| {
+            LiveTcpConveyor::start_with_clock(relays, cohort_id, t_start, t_end, WORKER_ID, BATCH, class, faults, schedule.clock(), move |tick, mut cells| {
+                assert_eq!(tick, schedule.now());
                 if i == 1 + tick as usize % (n - 1) {
                     cells.iter_mut().for_each(|c| c[64] ^= 0x08);
                 }
                 let mut reply = hub.deposit(i, tick, cells);
+                schedule.advance_to(tick + 1);
                 if i == tick as usize % n {
                     reply = None;
                 } else if i == (tick as usize + 1) % n {
@@ -276,7 +282,7 @@ fn packed_stream_reinspire_over_live_drgstrm1_onion_with_relay_faults() {
     }
     let coded = CodedMultiCircuitConveyor::from_circuits(circuits, params, class).unwrap();
     let entries = conveyors.iter().map(|c| c.connect().unwrap()).collect();
-    let mut onion = OnionStreamClient::new(coded, entries, class, params, 1).unwrap();
+    let mut onion = OnionStreamClient::new(coded, entries, class, params, FIRST_TICK).unwrap();
     // Two providers hold the public weights; each sees one additive share of the client's probes.
     let shares = PackedDirectStreamSketch::sample_probe_shares(&plp, 2, 2, &SeedSource::OsEntropy).unwrap();
     let images: Vec<_> = shares.iter().map(|sh| PackedDirectStreamSketch::probe_images(&plp, &w, sh).unwrap()).collect();
