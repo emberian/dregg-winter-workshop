@@ -473,6 +473,46 @@ pub fn ix_execute_pool5_joinsplit_pair(
     Some(ix)
 }
 
+/// Consume two independent, privately negotiated, zero-outflow proofs
+/// atomically. Both stages belong to the signing writer. Each wallet
+/// must check its expected incoming commitment before releasing its leg.
+pub fn ix_execute_pool5_rfq(
+    program_id: &Address,
+    writer: &Address,
+    verifier: &Address,
+    stages: [Address; 2],
+    pool_id: &[u8; 32],
+    expiry: u64,
+    legs: &[ExecutePool5JoinSplitArgs; 2],
+) -> Option<Instruction> {
+    use dreggference_wire::{coreceipt_flash::ix, pool5_joinsplit::rfq};
+    let [a, b] = legs;
+    rfq::capsule(a)?;
+    rfq::capsule(b)?;
+    if expiry == 0 || stages[0] == stages[1] || a.nf0 == b.nf0 || a.nf0 == b.nf1
+        || a.nf1 == b.nf0 || a.nf1 == b.nf1
+    {
+        return None;
+    }
+    let mut data = Vec::with_capacity(9 + 2 * ExecutePool5JoinSplitArgs::BODY_LEN);
+    data.push(ix::EXECUTE_POOL5_RFQ);
+    data.extend_from_slice(&expiry.to_le_bytes());
+    data.extend_from_slice(&a.encode_bytes()[1..]);
+    data.extend_from_slice(&b.encode_bytes()[1..]);
+    let mut accounts = vec![
+        AccountMeta::new(*writer, true),
+        AccountMeta::new(stages[0], false),
+        AccountMeta::new(stages[1], false),
+        AccountMeta::new(pool5_pda(program_id, pool_id).0, false),
+    ];
+    for nf in [&a.nf0, &a.nf1, &b.nf0, &b.nf1] {
+        accounts.push(AccountMeta::new(pool5_nullifier_pda(program_id, pool_id, nf).0, false));
+    }
+    accounts.push(AccountMeta::new_readonly(*verifier, false));
+    accounts.push(AccountMeta::new_readonly(system_program::ID, false));
+    Some(Instruction { program_id: *program_id, accounts, data })
+}
+
 /// Build standalone `dsig-solana-sbf` `OP_VERIFY_MMR_INCLUSION` instruction bound to
 /// `bus_port_commit` (`C_bus`).
 pub fn ix_verify_mmr_bus_link(

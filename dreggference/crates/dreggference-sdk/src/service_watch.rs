@@ -240,12 +240,16 @@ impl ServiceWatch {
     /// Reserve this submission attempt before handing a request to the
     /// authorized settler. Persist the new watch slot first. This is not a
     /// broadcast. Rechecks at later slots may retry the latest claim, with a
-    /// new proof if its pinned root aged out. The ledger enforces exclusivity.
+    /// new proof if its pinned root aged out. A new observation permits
+    /// planning only. Reconcile the original signature and retained risk
+    /// before signing a replacement. Only the ledger decides consumption.
     pub fn submit(&mut self, pool: &ChainShieldedPool, slot: u64) -> Result<WatchAction, String> {
         let action = self.plan(pool, slot)?;
         if matches!(
             action,
-            WatchAction::Collect { .. } | WatchAction::Refund { .. }
+            WatchAction::Collect { .. }
+                | WatchAction::ExpiredClaim { .. }
+                | WatchAction::Refund { .. }
         ) {
             self.phase = Phase::Submitted;
         }
@@ -418,6 +422,8 @@ mod tests {
             }
         );
 
+        assert_eq!(watch.submit(&pool, 500).unwrap(), WatchAction::Recheck);
+        assert_eq!(watch.plan(&pool, 500).unwrap(), WatchAction::Recheck);
         let (_, _, _, mut unused) = lease();
         unused.confirm_idle().unwrap();
         assert_eq!(unused.submit(&pool, 499).unwrap(), WatchAction::Wait);
@@ -513,6 +519,24 @@ mod tests {
         assert!(ServiceWatch::resume(&pool, 410, changed, &custody, &wire, pin).is_err());
         let mut restored = ServiceWatch::resume(&pool, 410, terms, &custody, &wire, pin).unwrap();
         assert_eq!(restored.plan(&pool, 410).unwrap(), WatchAction::Recheck);
+
+        // Reaching expiry leaves an earned claim alive, with exactly the
+        // same uncertainty semantics through another watcher handoff.
+        let mut late = ServiceWatch::resume(&pool, 410, terms, &custody, &wire, pin).unwrap();
+        assert_eq!(
+            late.submit(&pool, 500).unwrap(),
+            WatchAction::ExpiredClaim {
+                ticks: 2,
+                amount: 4
+            }
+        );
+        let (late_wire, late_pin) = late.seal_for(&receiver).unwrap();
+        let mut replacement =
+            ServiceWatch::resume(&pool, 500, terms, &custody, &late_wire, late_pin).unwrap();
+        assert_eq!(
+            replacement.submit(&pool, 500).unwrap(),
+            WatchAction::Recheck
+        );
 
         // A host-only nullifier observation, deliberately without an output.
         // "Closed" must not be mistaken for proof that the worker was paid.

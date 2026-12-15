@@ -67,6 +67,31 @@ pub fn v3_plaintext(
     Some(pt)
 }
 
+/// Check a decrypted preimage against an ordered proposal before consenting.
+/// This does not establish inclusion or authorize wallet credit. After append
+/// use [`open_v3_pair`] against an authenticated root.
+pub fn decode_v3_note(
+    scope: &[u8; 32],
+    tree: u8,
+    slot: u8,
+    commitments: &[[u8; 32]; 2],
+    pt: &[u8],
+) -> Option<DrgPool5Note> {
+    if tree > TREE_LAYERLESS_SPINE
+        || slot > 1
+        || pt.len() != PAYLOAD_LEN
+        || &pt[..8] != PAYLOAD_MAGIC
+        || &pt[8..40] != scope
+        || pt[40..42] != [tree, slot]
+        || pt[42..74] != commitments[0]
+        || pt[74..106] != commitments[1]
+    {
+        return None;
+    }
+    let note = DrgPool5Note::from_preimage(pt[106..].try_into().ok()?)?;
+    (note.is_standard() && note.commitment() == commitments[slot as usize]).then_some(note)
+}
+
 /// Owner-specific KEM and hint filtering remain inside the caller's custody
 /// boundary. Each returned tuple is (output slot, absolute position, note).
 /// Foreign or undecryptable outputs yield no credit and do not suppress a
@@ -121,19 +146,7 @@ pub fn open_v3_pair(
         let Some(pt) = decrypt(raw[slot]) else {
             continue;
         };
-        if pt.len() != PAYLOAD_LEN
-            || &pt[..8] != PAYLOAD_MAGIC
-            || &pt[8..40] != scope
-            || pt[40..42] != [tree, slot as u8]
-            || pt[42..74] != commitments[0]
-            || pt[74..106] != commitments[1]
-        {
-            continue;
-        }
-        let Some(note) = DrgPool5Note::from_preimage(pt[106..].try_into().unwrap()) else {
-            continue;
-        };
-        if note.is_standard() && note.commitment() == commitments[slot] {
+        if let Some(note) = decode_v3_note(scope, tree, slot as u8, commitments, &pt) {
             opened.push((slot, indices[slot], note));
         }
     }

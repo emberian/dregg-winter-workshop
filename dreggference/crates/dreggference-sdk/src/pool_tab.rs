@@ -756,8 +756,16 @@ pub fn ix_zk_verify_crank_auto(
 /// application consumption, or verification has already finished. This is a
 /// scheduling hint. Only the verifier CPI establishes receipt validity.
 pub fn zk_stage_can_finish(data: &[u8]) -> bool {
+    use dsig_solana_wire::wire::STAGE_PAYLOAD_OFF;
+    zk_stage_can_finish_with_proof(data, data.get(STAGE_PAYLOAD_OFF..).unwrap_or_default())
+}
+
+/// Scheduling with the bounded account header and the immutable proof from
+/// the same upload plan. No need to fetch the 31 KiB scratch area in between.
+/// The prefix only predicts the last crank. SBF verifies the staged bytes.
+pub fn zk_stage_can_finish_with_proof(data: &[u8], proof: &[u8]) -> bool {
     use dsig_solana_wire::slab::{STEP_FINAL_CHECK, STEP_INNER_TREES};
-    use dsig_solana_wire::wire::{STAGE_TREE_CURSOR, STAGE_TIER, STAGE_TAIL_LEN, STAGE_PAYLOAD_OFF};
+    use dsig_solana_wire::wire::{stage_tail_len, STAGE_TREE_CURSOR, STAGE_TIER};
     use dsig_solana_wire::pcs::BaseFoldParams;
     use dsig_solana_wire::wire::{
         PHASE_VERIFYING, STAGE_CRANK_STEP, STAGE_KIND, STAGE_KIND_SLAB, STAGE_MAGIC,
@@ -772,9 +780,9 @@ pub fn zk_stage_can_finish(data: &[u8]) -> bool {
     // Tailed Everyday80 stages fuse the final tree and polynomial check.
     // Frozen proof header bytes 6 and 8 carry word vars and log batch.
     if data[STAGE_CRANK_STEP] != STEP_INNER_TREES || data[STAGE_TIER] != ZK_RECEIPT_TIER
-        || data[STAGE_TAIL_LEN..STAGE_TAIL_LEN + 4] == [0; 4] || data.len() < STAGE_PAYLOAD_OFF + 9
+        || stage_tail_len(data) == 0 || proof.len() < 9
     { return false; }
-    let vars = data[STAGE_PAYLOAD_OFF + 6] as usize + data[STAGE_PAYLOAD_OFF + 8] as usize;
+    let vars = proof[6] as usize + proof[8] as usize;
     BaseFoldParams::everyday80(vars)
         .is_some_and(|params| data[STAGE_TREE_CURSOR] as usize + 1 == params.num_trees)
 }
@@ -790,10 +798,25 @@ pub fn zk_finish_stage(
     data: &[u8],
     consumer: Instruction,
 ) -> Option<Vec<Instruction>> {
+    use dsig_solana_wire::wire::STAGE_PAYLOAD_OFF;
+    zk_finish_stage_with_proof(verifier, stage, data, data.get(STAGE_PAYLOAD_OFF..).unwrap_or_default(), consumer)
+}
+
+/// Equivalent to [`zk_finish_stage`] with a bounded stage header and the
+/// original proof. Only the first nine proof bytes are needed for scheduling.
+pub fn zk_finish_stage_with_proof(
+    verifier: &Address,
+    stage: &Address,
+    data: &[u8],
+    proof: &[u8],
+    consumer: Instruction,
+) -> Option<Vec<Instruction>> {
     use dsig_solana_wire::wire::{STAGE_VK_KEY, STAGE_VK_DIGEST, STAGE_WRITER};
-    if !zk_stage_can_finish(data)
+    if !zk_stage_can_finish_with_proof(data, proof)
         || !consumer.accounts.iter().any(|a| a.pubkey == *stage && a.is_writable)
-        || !consumer.accounts.iter().any(|a| a.pubkey == *verifier)
+        || !(consumer.accounts.iter().any(|a| a.pubkey == *verifier)
+            || consumer.program_id == *verifier
+                && consumer.data == [dsig_solana_wire::wire::OP_SHRINK_VERIFIED])
         || !consumer.accounts.iter().any(|a| a.is_signer && a.pubkey.as_ref() == &data[STAGE_WRITER..STAGE_VK_KEY])
     {
         return None;
@@ -805,6 +828,17 @@ pub fn zk_finish_stage(
     }
     packet.push(consumer);
     Some(packet)
+}
+
+/// Keep the verified receipt and reclaim the proof and scratch rent. Use
+/// with [`zk_finish_stage_with_proof`] to shrink in the final crank packet.
+/// The retained header can be consumed later or closed by the same writer.
+pub fn ix_zk_shrink_verified(verifier: &Address, writer: &Address, stage: &Address) -> Instruction {
+    zk_ix(
+        verifier,
+        vec![AccountMeta::new(*writer, true), AccountMeta::new(*stage, false)],
+        vec![dsig_solana_wire::wire::OP_SHRINK_VERIFIED],
+    )
 }
 
 /// Abandon a stage in any phase, returning all of its rent to `writer`.
@@ -820,3 +854,4 @@ pub fn ix_zk_close_stage(verifier: &Address, writer: &Address, stage: &Address) 
 pub mod row;
 
 pub mod payword;
+pub mod compact;

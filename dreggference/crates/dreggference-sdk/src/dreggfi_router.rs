@@ -27,6 +27,7 @@
 //!    decapsulation avoidance) + pool-scope & leaf-inclusion verification.
 
 pub mod inference_funding;
+pub mod rfq;
 
 use std::collections::{BTreeMap, HashSet};
 use std::time::Instant;

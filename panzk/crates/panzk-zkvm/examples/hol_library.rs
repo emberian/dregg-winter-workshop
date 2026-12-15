@@ -61,6 +61,7 @@ fn main() {
     let mut files = Vec::new();
     let mut ends = Vec::new();
     let mut search = false;
+    let mut guest = None;
     let mut derivation = None;
     let mut save = None;
     let mut verify = None;
@@ -75,6 +76,7 @@ fn main() {
                     .unwrap(),
             ),
             "--prove" => prove = true,
+            "--guest" => guest = Some(args.next().expect("supply fresh guest certificate path")),
             "--compare" => {
                 compare = true;
                 prove = true;
@@ -109,6 +111,10 @@ fn main() {
         derivation.is_none() || (verify.is_none() && !compare),
         "derivation selection is for proof production"
     );
+    if guest.is_some() {
+        assert!(!prove && files.len() == 1 && !queries.is_empty(),
+            "--guest takes a pinned article and prime bounds, separately from search");
+    }
     if files.is_empty() && !queries.is_empty() {
         let path = verify.expect("supply either the article or --verify with an approved receipt");
         assert!(!compare && !search && save.is_none());
@@ -356,6 +362,23 @@ fn main() {
             theory.theory_root, PRIME_ROOT,
             "unexpected checked library root"
         );
+        if let Some(out) = guest {
+            // Match the recursive verifier's registered schedule. This public
+            // fixture deliberately exposes its unpadded trace class.
+            use panzk_zkvm::dag_pcd::DagPcdSecurityBudget;
+            use std::io::Write;
+            let profile = DagPcdSecurityBudget::ZERO_LOSS_128_1M.node_zk_profile().unwrap();
+            let cert = ZoleanCert::prove_zkhol_zk(
+                &warm, &theory, warm.steps.len() - 1, profile, [51; 32],
+            ).unwrap();
+            assert_eq!(cert.goal_expr_hash, goal);
+            let bytes = cert.to_bytes();
+            let panzk_zkvm::zolean::ZoleanProof::Zk(pf) = cert.proof else { unreachable!() };
+            let dsig_slab::zk::ZkSlabOpening::Uniform(op) = pf.opening;
+            println!("guest bits={} bytes={} goal={goal:?}", op.batch.rounds.len(), bytes.len());
+            std::fs::File::create_new(out).unwrap().write_all(&bytes).unwrap();
+            return;
+        }
         if queries.len() > 1 {
             let mut total = [0; 3];
             for (&part, &n) in parts.iter().zip(&queries) {

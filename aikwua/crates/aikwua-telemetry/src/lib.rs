@@ -22,6 +22,7 @@
 
 pub mod artifacts;
 pub mod batch;
+pub mod defense;
 pub mod pq_meter;
 pub mod state_chain;
 

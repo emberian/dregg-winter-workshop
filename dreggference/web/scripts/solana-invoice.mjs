@@ -1,0 +1,64 @@
+// Loopback-only bridge for the signed fixture. Every invocation runs
+// in a fresh browser. Wallet openings stay off the command line.
+import {createInterface} from "node:readline";
+import assert from "node:assert/strict";
+
+export async function invoiceSession(open, scope, schedule) {
+  const lines=createInterface({input:process.stdin});
+  const input=lines[Symbol.asyncIterator]();
+  const read=async()=>{
+    const {value,done}=await input.next();
+    assert.ok(!done,"Incomplete wallet request");
+    return value;
+  };
+  try {
+    process.stdout.write("ready\n");
+    const [owner,amount,source,recipient,pin,destination,root,leaves]= (await read()).split(" ");
+    const {page}=await open(Number(owner));
+    await page.exposeFunction("rowSpent",async nf=>{
+      process.stdout.write("?"+nf+"\n");
+      const answer=await read();
+      assert.ok(answer==="0"||answer==="1","Missing marker status");
+      return answer==="1";
+    });
+    const result=await page.evaluate(async ({scope,schedule,amount,source,recipient,pin,destination,root,leaves})=>{
+      const {issueInvoice,spendInvoice}=await import("/src/solana-invoice.ts");
+      const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");
+      const {vault}=window.fixture;
+      const chain={scope:hexToBytes(scope,32),schedule};
+      if(!source) return bytesToHex(await issueInvoice(vault,chain,BigInt(amount)));
+      const payment=recipient==="-"?
+        {kind:"exit",destination:hexToBytes(destination,32)}:
+        {kind:"send",destination:hexToBytes(destination,32),fee:BigInt(amount),
+          invoice:hexToBytes(recipient,137),expectedCommitment:hexToBytes(pin,32)};
+      const snapshot={...chain,leaves:hexToBytes(leaves),root:hexToBytes(root,32)};
+      const retained=hexToBytes(source,137);
+      if(payment.kind==="send"){
+        // All these checks precede both the private marker lookup and proving.
+        const flip=x=>{const y=x.slice();y[0]^=1;return y};
+        const reject=async (why,s= snapshot,r=retained,p=payment)=>{
+          try {
+            await spendInvoice(vault,s,r,p,()=>{throw new Error("Premature marker lookup")});
+          } catch(e) {
+            if(e.message.includes(why))return;
+            throw e;
+          }
+          throw new Error("Wallet accepted malformed request: "+why);
+        };
+        await reject("scope or profile",{...snapshot,scope:flip(snapshot.scope)});
+        await reject("scope or profile",{...snapshot,schedule:schedule==="quarter"?"quarter-everyday":"quarter"});
+        await reject("Unauthenticated invoice path",{...snapshot,root:flip(snapshot.root)});
+        await reject("does not own",snapshot,payment.invoice);
+        const altered=payment.invoice.slice();
+        altered[81]^=1;
+        await reject("opening differs",snapshot,retained,{...payment,invoice:altered});
+        await reject("exact invoice",snapshot,retained,{...payment,expectedCommitment:flip(payment.expectedCommitment)});
+        await reject("exact invoice",snapshot,retained,{...payment,fee:payment.fee+1n});
+      }
+      const out=await spendInvoice(vault,snapshot,retained,payment,nf=>window.rowSpent(bytesToHex(nf)));
+      if(!out) return "unavailable";
+      return [out.statement,out.digest,out.proofBytes].map(bytesToHex).join("");
+    },{scope,schedule,amount,source,recipient,pin,destination,root,leaves});
+    process.stdout.write("!"+result+"\n");
+  } finally {lines.close();process.stdin.pause()}
+}

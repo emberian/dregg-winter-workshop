@@ -7,6 +7,8 @@ use dsig_binfield::{
 use dsig_slab::{Layout, SegId, zk::resolve_uniform_plan};
 #[path = "../src/fp_shape_trial.rs"]
 mod fp_shape_trial;
+#[path = "profile_recursive_shape/combined.rs"]
+mod combined;
 use panzk_zkvm::sem_vm;
 use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemVmStatement};
 use std::error::Error;
@@ -213,7 +215,7 @@ fn load(path: &str) -> Result<SemVmProgram> {
     if !matches!(
         base.name(),
         "fixed_point_semvm_verifier" | "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
-            | "fixed_point_with_upgrade_opening"
+            | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair"
     ) {
         return Ok(base);
     }
@@ -223,6 +225,11 @@ fn load(path: &str) -> Result<SemVmProgram> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    if let [mode, dir, logs @ ..] = &args[..] {
+        if mode == "--combined" {
+            return combined::run(dir, logs);
+        }
+    }
     let [path, arena, counts, live, cap, arena_cap] = &args[..] else {
         return Err("use scripts/profile-recursive-shape".into());
     };

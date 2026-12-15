@@ -223,6 +223,46 @@ fn upload_and_freeze_vk(
     vk_pda
 }
 
+#[derive(Clone, Copy)]
+enum Cranks {
+    Stream(usize),
+    Verify(usize),
+    Fuse(usize),
+}
+
+impl From<usize> for Cranks {
+    fn from(limit: usize) -> Self {
+        Self::Verify(limit)
+    }
+}
+
+impl Cranks {
+    fn limit(self) -> usize {
+        match self {
+            Self::Verify(limit) | Self::Stream(limit) | Self::Fuse(limit) => limit,
+        }
+    }
+}
+
+fn finish_payword(
+    svm: &LiteSVM,
+    verifier: &Address,
+    stage: &Address,
+    proof: &[u8],
+    consumer: Instruction,
+    fused: bool,
+) -> Vec<Instruction> {
+    use dreggference_sdk::pool_tab::zk_finish_stage_with_proof;
+    use dsig_solana_wire::wire::STAGE_STATE_OFF;
+
+    let account = svm.get_account(stage).unwrap();
+    let packet = zk_finish_stage_with_proof(
+        verifier, stage, &account.data[..STAGE_STATE_OFF], &proof[..9], consumer,
+    ).expect("final crank and consumer can share a transaction");
+    assert_eq!(packet.len(), if fused { 2 } else { 1 });
+    packet
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stage_and_crank_proof(
     svm: &mut LiteSVM,
@@ -234,11 +274,14 @@ fn stage_and_crank_proof(
     statements_root: &[u8; 32],
     tier: u8,
     proof: &[u8],
-    crank_budget: usize,
+    crank_budget: impl Into<Cranks>,
 ) -> Address {
     let stage_pda = zk_stage_pda(verifier, &writer.pubkey(), salt);
     let vk_view = VkView::parse(vk_payload).expect("valid vk_payload");
     let tail_len = vk_view.wprg.scratch_tail_bytes_for_tier(tier);
+    let crank_budget = crank_budget.into();
+    let compact_case = matches!(crank_budget, Cranks::Stream(_) | Cranks::Fuse(_));
+    let original = compact_case.then(|| svm.clone());
     let packets = zk_stage_packets_v1(
         verifier,
         &writer.pubkey(),
@@ -262,8 +305,17 @@ fn stage_and_crank_proof(
         proof.len(),
         tail_len,
         crank_budget,
-    )
+    );
+    if let Some(mut original) = original {
+        compact::compare(&mut original, verifier, writer, vk_pda, salt,
+            statements_root, proof, dsig_solana_wire::wire::compact_tail_len(&vk_view), crank_budget);
+        *svm = original;
+    }
+    stage_pda
 }
+
+#[path = "support/compact.rs"]
+mod compact;
 
 #[allow(clippy::too_many_arguments)]
 fn run_packets(
@@ -276,10 +328,12 @@ fn run_packets(
     tier: u8,
     proof_len: usize,
     tail_len: usize,
-    crank_budget: usize,
+    crank_budget: impl Into<Cranks>,
 ) -> Address {
     use dsig_solana_wire::slab::{STEP_INNER_TREES, STEP_TREE0_LEAVES};
     use dsig_solana_wire::wire::{STAGE_ACTIVE_COUNT, STAGE_PROOF_CURSOR, STAGE_TREE_CURSOR};
+    let crank_budget = crank_budget.into();
+    let mut before_final = None;
     let mut prefix = None;
     let mut active = [0usize; 8];
     let mut trees = 0;
@@ -294,6 +348,14 @@ fn run_packets(
     let upload_cu = cost.cu;
     while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
         let acc = svm.get_account(&stage_pda).unwrap();
+        // Keep an unfused control for the proof census and CU comparison.
+        // The live D12 payment resumes one crank earlier on the same bytes.
+        if matches!(crank_budget, Cranks::Fuse(_))
+            && dreggference_sdk::pool_tab::zk_stage_can_finish(&acc.data)
+        {
+            assert!(before_final.is_none());
+            before_final = Some((svm.clone(), cost.packets, cost.cu));
+        }
         // The verifier already counted each distinct fiber. Record its
         // first live frontier before a subsequent crank can merge it.
         let tree = acc.data[STAGE_TREE_CURSOR] as usize;
@@ -330,7 +392,7 @@ fn run_packets(
             STEP_INNER_EQ | STEP_OUTER_EQ => eq += cu,
             _ => {}
         }
-        assert!(cost.packets - packets.len() <= crank_budget);
+        assert!(cost.packets - packets.len() <= crank_budget.limit());
     }
     if let Some(prefix) = prefix {
         let (ext, digest, salt) = if tier == ZK_RECEIPT_TIER {
@@ -349,6 +411,12 @@ fn run_packets(
     }
     eprintln!("proof={} tail={tail_len} through_first={} remaining={} remaining_cu={} weights={weights} eq={eq} {cost:?}",
         proof_len, packets.len(), cost.packets - packets.len(), cost.cu - upload_cu);
+    if matches!(crank_budget, Cranks::Fuse(_)) {
+        let (snapshot, count, cu) = before_final.expect("expected a fusible final tree");
+        assert_eq!(cost.packets, count + 1);
+        eprintln!("split control last crank cu={} packets before fused op102={count}", cost.cu - cu);
+        *svm = snapshot;
+    }
     stage_pda
 }
 
@@ -692,7 +760,7 @@ fn exercise_payword(deep: bool) {
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        if deep { 92 } else { 71 },
+        if deep { Cranks::Fuse(92) } else { Cranks::Verify(71) },
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -704,10 +772,14 @@ fn exercise_payword(deep: bool) {
         memo_hash: memo1,
     };
 
+    let before_hijack = svm.get_account(&settle_stage1).unwrap();
     // Negative Refuter C: Relayer attempts to hijack `recipient_tok` on Opcode 102!
-    let hijack_err = send_err(
-        &mut svm,
-        &[ix_settle_or_refund_pool5_payword(
+    let payment = finish_payword(
+        &svm,
+        &verifier_id,
+        &settle_stage1,
+        &settle_proof1.proof_bytes,
+        ix_settle_or_refund_pool5_payword(
             &program_id,
             &relayer_kp.pubkey(),
             &verifier_id,
@@ -716,7 +788,12 @@ fn exercise_payword(deep: bool) {
             &payee_wallet,
             &settle_args1,
             Some(&relayer_hijack_tok),
-        )],
+        ),
+        deep,
+    );
+    let hijack_err = send_err(
+        &mut svm,
+        &payment,
         &relayer_kp,
         &[&relayer_kp],
     );
@@ -726,13 +803,19 @@ fn exercise_payword(deep: bool) {
         "opcode102_recipient_tok_hijack",
     );
 
+    assert_eq!(svm.get_account(&settle_stage1).unwrap().data, before_hijack.data,
+        "failed consumer must roll back the last crank");
+
     // At D12 the worker returns after expiry. The signed ticks remain
     // collectible until the competing refund actually consumes this note.
     if deep { warp_slot(&mut svm, 501); }
     // Positive Opcode 102 Tick Settlement via Gasless Relayer (`relayer_kp` pays fees, `payee_wallet` has 0 SOL!):
-    send_meta(
-        &mut svm,
-        &[ix_settle_or_refund_pool5_payword(
+    let payment = finish_payword(
+        &svm,
+        &verifier_id,
+        &settle_stage1,
+        &settle_proof1.proof_bytes,
+        ix_settle_or_refund_pool5_payword(
             &program_id,
             &relayer_kp.pubkey(),
             &verifier_id,
@@ -741,7 +824,12 @@ fn exercise_payword(deep: bool) {
             &payee_wallet,
             &settle_args1,
             Some(&payee_tok),
-        )],
+        ),
+        deep,
+    );
+    send_meta(
+        &mut svm,
+        &payment,
         &relayer_kp,
         &[&relayer_kp],
     );
@@ -871,11 +959,14 @@ fn exercise_payword(deep: bool) {
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        if deep { 92 } else { 71 },
+        if deep { Cranks::Fuse(92) } else { Cranks::Verify(71) },
     );
-    send_meta(
-        &mut svm,
-        &[ix_settle_or_refund_pool5_payword(
+    let payment = finish_payword(
+        &svm,
+        &verifier_id,
+        &refund_zk_stage_ch2,
+        &refund_proof2.proof_bytes,
+        ix_settle_or_refund_pool5_payword(
             &program_id,
             &relayer_kp.pubkey(),
             &verifier_id,
@@ -892,7 +983,12 @@ fn exercise_payword(deep: bool) {
                 memo_hash: memo2,
             },
             None,
-        )],
+        ),
+        deep,
+    );
+    send_meta(
+        &mut svm,
+        &payment,
         &relayer_kp,
         &[&relayer_kp],
     );
@@ -1076,18 +1172,29 @@ mod funded_pair;
 
 #[test]
 fn funded_ordered_joinsplit_pair() {
-    exercise_joinsplit_with_pair(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, true);
+    exercise_joinsplit_case(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, Case::Pair);
 }
+
+#[path = "support/rfq.rs"]
+mod rfq;
+
+#[test]
+#[ignore = "two independent D12 legs, a competing exit and four cold D12 withdrawals"]
+fn independent_rfq_d12() {
+    exercise_joinsplit_case(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76, Case::Rfq);
+}
+
+enum Case { Single, Pair, Rfq }
 
 fn exercise_joinsplit(mode: Pool5DepthMode, form: Pool5JoinSplitForm, budget: usize) {
-    exercise_joinsplit_with_pair(mode, form, budget, false)
+    exercise_joinsplit_case(mode, form, budget, Case::Single)
 }
 
-fn exercise_joinsplit_with_pair(
+fn exercise_joinsplit_case(
     mode: Pool5DepthMode,
     form: Pool5JoinSplitForm,
     budget: usize,
-    pair: bool,
+    case: Case,
 ) {
     use dreggference_wire::coreceipt_flash::coreceipt_fill_d12_vk;
     use dreggference_sdk::pool_tab::payword::sbf_key_digest;
@@ -1210,6 +1317,20 @@ fn exercise_joinsplit_with_pair(
         &[&authority],
     );
 
+    if matches!(case, Case::Rfq) {
+        return rfq::Fixture {
+            program: program_id,
+            verifier: verifier_id,
+            vk: js_vk_pda,
+            payload: js_vk_payload,
+            pool_id,
+            scope: pool_scope,
+            writer: &relayer_kp,
+            budget,
+        }
+        .exercise(&mut svm);
+    }
+
     let sk = [0x41u8; 32];
     let guard = [0x52u8; 32];
     let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
@@ -1273,7 +1394,7 @@ fn exercise_joinsplit_with_pair(
         out_note1: DrgPool5Note::standard(usdc_mint.to_bytes(), 500, owner, [0x44; 24]),
         relayer_terms,
     };
-    if pair {
+    if matches!(case, Case::Pair) {
         return funded_pair::Pair {
             program: program_id,
             verifier: verifier_id,
@@ -1302,7 +1423,9 @@ fn exercise_joinsplit_with_pair(
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        budget,
+        if matches!((mode, form), (Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked)) {
+            Cranks::Stream(budget)
+        } else { Cranks::Verify(budget) },
     );
     let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
 

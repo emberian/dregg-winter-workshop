@@ -2,7 +2,7 @@
 use dreggference_node::{
     chain::{
         load_keypair_file,
-        payword::{Action, Progress},
+        payword::{Action, Progress, SponsorBook},
         RpcChainClient,
     },
     paid_service::SettlementPackage,
@@ -11,6 +11,9 @@ use solana_address::Address;
 use std::{num::NonZeroUsize, path::Path, process::ExitCode};
 
 const USAGE: &str = "payword-settlement verify PACKAGE\n\
+payword-settlement (init|raise-limit) JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS\n\
+payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER\n\
+payword-settlement status JOURNAL\n\
 payword-settlement (settle|close-stage) PACKAGE JOURNAL RPC KEYPAIR PROGRAM VERIFIER POLLS";
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -19,7 +22,25 @@ fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     let package = match args {
+        [cmd, file, public_key, limit] if cmd == "init" || cmd == "raise-limit" => {
+            let payer: Address = public_key.parse().map_err(|_| "invalid payer address")?;
+            let limit = limit
+                .parse::<u64>()
+                .map_err(|_| "invalid signature fee limit")?;
+            let update = if cmd == "init" {
+                SponsorBook::create
+            } else {
+                SponsorBook::raise_limit
+            };
+            return update(Path::new(file), payer, limit).map_err(|e| e.to_string());
+        }
+        [cmd, file] if cmd == "status" => {
+            let book = SponsorBook::read(Path::new(file)).map_err(|e| e.to_string())?;
+            println!("Payer {}. {} obligations, {} unresolved tickets. Signature fees in lamports, {} issued, {} reserved for cleanup, {} limit. Rent excluded.", book.payer(), book.obligations(), book.unresolved(), book.committed(), book.cleanup_reserve(), book.budget());
+            return Ok(());
+        }
         [cmd, file] if cmd == "verify" => file,
+        [cmd, file, ..] if args.len() == 6 && cmd == "observe" => file,
         [cmd, file, ..] if args.len() == 8 && (cmd == "settle" || cmd == "close-stage") => file,
         _ => return Err(USAGE.into()),
     };
@@ -30,11 +51,27 @@ fn run(args: &[String]) -> Result<(), String> {
     let verifier = Address::from(r.verifier);
     if args[0] == "verify" {
         job.verify().map_err(|e| e.to_string())?;
+        println!(
+            "Obligation {}",
+            job.obligation().map_err(|e| e.to_string())?
+        );
         println!("Verified locally. Program {program}, verifier {verifier}, VK {}, recipient {}, {} envelopes.",Address::from(r.vk),Address::from(r.recipient),package.envelopes.len());
         return Ok(());
     }
-    if args[5] != program.to_string() || args[6] != verifier.to_string() {
+    let pin = if args[0] == "observe" { 4 } else { 5 };
+    if args[pin] != program.to_string() || args[pin + 1] != verifier.to_string() {
         return Err("program or verifier does not match local deployment pins".into());
+    }
+    if args[0] == "observe" {
+        let mut client = RpcChainClient::new(&args[3]).map_err(|e| e.to_string())?;
+        let progress = job
+            .observe(&mut client, Path::new(&args[2]))
+            .map_err(|e| e.to_string())?;
+        let Some(Progress::Confirmed { signature, slot }) = progress else {
+            return Err("no confirmed receipt for this exact package".into());
+        };
+        println!("Confirmed {signature} in slot {slot}. Journal unchanged.");
+        return Ok(());
     }
     let polls = args[7]
         .parse::<NonZeroUsize>()
@@ -85,6 +122,25 @@ fn main() -> ExitCode {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn offline_fee_limit_survives_reopen_and_cannot_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book");
+        let file = path.display().to_string();
+        let payer = super::Address::from([5; 32]).to_string();
+        let update = |cmd: &str, amount: &str| {
+            super::run(&[cmd.into(), file.clone(), payer.clone(), amount.into()])
+        };
+        assert!(update("init", "4999").is_err());
+        update("init", "5000").unwrap();
+        assert!(update("init", "10000").is_err());
+        update("raise-limit", "10000").unwrap();
+        update("raise-limit", "10000").unwrap();
+        assert!(update("raise-limit", "9999").is_err());
+        super::run(&["status".into(), file]).unwrap();
+        assert_eq!(super::SponsorBook::read(&path).unwrap().budget(), 10000);
+    }
+
     #[test]
     fn requires_explicit_action_and_parameters() {
         for cmd in ["settle", "close-stage", "send", "verify"] {

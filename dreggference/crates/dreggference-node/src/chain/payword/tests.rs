@@ -126,6 +126,7 @@ fn refund_gate_missing_root_and_spent_are_checked_before_signing() {
     let payer = Keypair::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("job");
+    SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
     let (mut rpc, server) = mock(vec![
         genesis(),
         bank(49, json!([null, pool, null])),
@@ -149,7 +150,7 @@ fn refund_gate_missing_root_and_spent_are_checked_before_signing() {
         .unwrap_err()
         .to_string()
         .contains("stale opening"));
-    assert!(!path.exists());
+    assert_eq!(SponsorBook::read(&path).unwrap().committed(), 0);
     server.join().unwrap();
 }
 
@@ -159,6 +160,7 @@ fn restart_after_ambiguous_upload_replays_exact_bytes_then_advances_once() {
     let payer = Keypair::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("job");
+    SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
     let (mut rpc, server) = mock(vec![
         genesis(),
         bank(50, json!([null, pool, null])),
@@ -175,6 +177,8 @@ fn restart_after_ambiguous_upload_replays_exact_bytes_then_advances_once() {
         .to_string()
         .contains("unexpected submission"));
     let first = server.join().unwrap();
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.committed(), book.unresolved()), (5_000, 1));
     assert_eq!(first[2][1]["dataSlice"]["length"], VK_HEADER_BYTES);
     let job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
     let (mut rpc, server) = mock(vec![
@@ -197,48 +201,79 @@ fn restart_after_ambiguous_upload_replays_exact_bytes_then_advances_once() {
     let second = server.join().unwrap();
     assert_eq!(first[4], second[4]);
     assert_eq!(second[2][0][0], sig);
-    let state: State = serde_json::from_reader(File::open(path).unwrap()).unwrap();
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.committed(), book.unresolved()), (5_000, 0));
+    let state = book.states().next().unwrap();
     assert_eq!(state.uploaded, 1);
     assert!(state.pending.is_none());
     assert!(state.settled.is_none());
 }
 
-fn pending(kind: Kind) -> State {
-    State {
-        pending: Some(Packet {
-            kind,
-            signature: "sig".into(),
-            bytes: String::new(),
-            hash: String::new(),
-            last_valid: 123,
-        }),
-        ..Default::default()
+fn packet(kind: Kind, serial: u64) -> Packet {
+    Packet {
+        kind,
+        serial,
+        signature: format!("sig-{serial}"),
+        bytes: String::new(),
+        hash: String::new(),
+        last_valid: 123,
     }
 }
+
+fn marker(job: &Job, spent_slot: u64) -> Value {
+    use dreggference_sdk::coreceipt_flash::pool5_nullifier_pda;
+    use dreggference_wire::anon_pool::PoolNullifierRecord;
+    let (args, _) = job.statement().unwrap();
+    let pool_id = job.route.pool_id;
+    let (_, bump) = pool5_nullifier_pda(&job.route.program.into(), &pool_id, &args.nullifier);
+    let mut data = [0; PoolNullifierRecord::LEN];
+    PoolNullifierRecord {
+        pool_id,
+        nullifier: args.nullifier,
+        chan_nym: [0; 32],
+        channel_pda: [0; 32],
+        spent_slot,
+        bump,
+    }
+    .pack(&mut data)
+    .unwrap();
+    account(job.route.program, &data)
+}
+
 #[test]
 fn only_confirmed_successful_consumer_records_payment() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("job");
+    let (job, _, _) = fixture();
+    let payer = Keypair::new().pubkey();
     for (kind, err) in [
         (Kind::Consume, false),
         (Kind::Consume, true),
         (Kind::Close, false),
         (Kind::Crank, false),
     ] {
-        let mut s = pending(kind);
-        let (rpc, server) = mock(vec![
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book");
+        SponsorBook::create(&path, payer, 10_000).unwrap();
+        let mut j = Journal::open(&path, payer, &job, "a".into(), false).unwrap();
+        j.prepare(packet(kind, 0)).unwrap();
+        let mut script = vec![
             status(json!({"confirmationStatus":"processed","slot":2,"err":null})),
             status(
                 json!({"confirmationStatus":"confirmed","slot":3,"err":err.then_some("failed")}),
             ),
-        ]);
+        ];
+        if kind == Kind::Consume && !err {
+            script.push(bank(3, json!([marker(&job, 3)])));
+        }
+        let (rpc, server) = mock(script);
         assert!(matches!(
-            reconcile(&rpc, &path, &mut s, false),
+            reconcile(&rpc, &job, &mut j, false, true),
             Ok(Progress::Pending(_))
         ));
-        assert_eq!(reconcile(&rpc, &path, &mut s, false).is_err(), err);
+        assert_eq!(reconcile(&rpc, &job, &mut j, false, true).is_err(), err);
         server.join().unwrap();
-        let saved: State = serde_json::from_reader(File::open(&path).unwrap()).unwrap();
+        let book = SponsorBook::read(&path).unwrap();
+        assert_eq!((book.committed(), book.unresolved()), (5_000, 0));
+        let saved = book.states().next().unwrap();
         assert_eq!(saved.settled.is_some(), kind == Kind::Consume && !err);
         assert_eq!(saved.closed, kind == Kind::Close);
     }
@@ -247,8 +282,12 @@ fn only_confirmed_successful_consumer_records_payment() {
 #[test]
 fn cancellation_never_resends_an_unresolved_spend() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("job");
-    let mut s = pending(Kind::Consume);
+    let path = dir.path().join("book");
+    let (job, _, _) = fixture();
+    let payer = Keypair::new().pubkey();
+    SponsorBook::create(&path, payer, 10_000).unwrap();
+    let mut j = Journal::open(&path, payer, &job, "a".into(), false).unwrap();
+    j.prepare(packet(Kind::Consume, 0)).unwrap();
     let (rpc, server) = mock(vec![
         status(Value::Null),
         ("isBlockhashValid", json!({"value":true})),
@@ -257,11 +296,15 @@ fn cancellation_never_resends_an_unresolved_spend() {
         ("getBlockHeight", json!(124)),
     ]);
     assert!(matches!(
-        reconcile(&rpc, &path, &mut s, true),
+        reconcile(&rpc, &job, &mut j, true, true),
         Ok(Progress::Pending(_))
     ));
-    assert!(reconcile(&rpc, &path, &mut s, true).is_err());
+    assert!(reconcile(&rpc, &job, &mut j, true, true).is_err());
+    drop(j);
+    let book = SponsorBook::read(&path).unwrap();
+    let s = book.states().next().unwrap();
     assert!(s.pending.is_none() && s.settled.is_none() && !s.closed);
+    assert_eq!((book.committed(), book.unresolved()), (5_000, 1));
     server.join().unwrap();
 }
 
@@ -290,6 +333,7 @@ fn d12_jobs_reopen_with_one_shared_nullifier_and_different_effects() {
         )
         .unwrap();
     let mut nf = None;
+    let mut obligation = None;
     for k in [3, 0] {
         let witness = Pool5PayWordSettleWitness {
             depth: 12,
@@ -317,6 +361,8 @@ fn d12_jobs_reopen_with_one_shared_nullifier_and_different_effects() {
         let job = Job::prove(base.route, &witness, SolanaSecurityTier::Everyday80).unwrap();
         let job: Job = serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
         job.verify().unwrap();
+        let id = job.obligation().unwrap();
+        assert_eq!(obligation.get_or_insert(id.clone()), &id);
         let a = Args::decode(&job.args[1..]).unwrap();
         assert_eq!(a.payee_proceeds_cm == [0; 32], k == 0);
         assert_ne!(a.payer_refund_cm, [0; 32]);
@@ -374,7 +420,7 @@ fn resume_uses_the_stage_byte_cursor_after_lost_history() {
         } else {
             Some(d.as_slice())
         };
-        assert_eq!(&next_upload(plan.clone(), data).unwrap(), packet);
+        assert_eq!(&next_upload(&plan, data).unwrap(), packet);
         for ix in packet {
             if ix.data[0] == OP_WRITE_STAGE {
                 offset += (ix.data.len() - 5) as u32;
@@ -383,7 +429,7 @@ fn resume_uses_the_stage_byte_cursor_after_lost_history() {
     }
     assert_eq!(offset as usize, job.proof.len());
     d[STAGE_WRITTEN..STAGE_WRITTEN + 4].copy_from_slice(&1u32.to_le_bytes());
-    assert!(next_upload(plan, Some(&d)).is_err());
+    assert!(next_upload(&plan, Some(&d)).is_err());
 }
 
 #[test]
@@ -392,6 +438,7 @@ fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
     let payer = Keypair::new();
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("job");
+    SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
     let mut stage = vec![0; STAGE_STATE_OFF];
     stage[..8].copy_from_slice(STAGE_MAGIC);
     stage[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(payer.pubkey().as_ref());
@@ -411,14 +458,26 @@ fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
         ("sendTransaction", json!("echo")),
         genesis(),
         confirmed.clone(),
+        bank(55, json!([marker(&job, 54)])),
+        genesis(),
+        confirmed.clone(),
+        bank(55, json!([marker(&job, 55)])),
         genesis(),
         confirmed,
+        bank(56, json!([marker(&job, 55)])),
         genesis(),
         status(Value::Null),
     ]);
     let Progress::Pending(signature) = job.step(&mut rpc, &payer, &path).unwrap() else {
         panic!()
     };
+    assert!(job
+        .step(&mut rpc, &payer, &path)
+        .unwrap_err()
+        .to_string()
+        .contains("spend marker"));
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.committed(), book.unresolved()), (5_000, 1));
     for _ in 0..2 {
         assert_eq!(
             job.step(&mut rpc, &payer, &path).unwrap(),
@@ -444,4 +503,128 @@ fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
         tx.message.static_account_keys()[ix.program_id_index as usize],
         job.route.program.into()
     );
+}
+
+#[path = "session_tests.rs"]
+mod transport;
+
+#[test]
+fn restaging_keeps_one_obligation_and_cannot_spend_another_jobs_cleanup_reserve() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    let (mut a, _, _) = fixture();
+    let (mut b, _, _) = fixture();
+    let (mut args, _) = b.statement().unwrap();
+    args.nullifier[0] ^= 1;
+    b.args = args.encode_bytes().to_vec();
+    let payer = Keypair::new().pubkey();
+    let key = a.obligation().unwrap();
+    assert_ne!(key, b.obligation().unwrap());
+    SponsorBook::create(&path, payer, 20_000).unwrap();
+    let mut j = Journal::open(&path, payer, &a, "proof1".into(), false).unwrap();
+    // The original controller holds the exclusive file lock.
+    assert!(Journal::open(&path, payer, &b, "other".into(), false).is_err());
+    j.prepare(packet(Kind::Upload, 0)).unwrap();
+    drop(j);
+    a.proof[0] ^= 1;
+    assert_eq!(a.obligation().unwrap(), key);
+    assert!(Journal::open(&path, payer, &a, "proof2".into(), false).is_err());
+    let mut j = Journal::open(&path, payer, &b, "other".into(), false).unwrap();
+    let mut duplicate = packet(Kind::Upload, 1);
+    duplicate.signature = "sig-0".into();
+    assert!(j.prepare(duplicate).is_err());
+    j.prepare(packet(Kind::Upload, 1)).unwrap();
+    drop(j);
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.obligations(), book.unresolved()), (2, 2));
+    assert_eq!((book.committed(), book.cleanup_reserve()), (10_000, 10_000));
+    let mut j = Journal::open(&path, payer, &a, "proof1".into(), true).unwrap();
+    let (rpc, server) = mock(vec![
+        status(json!({"confirmationStatus":"confirmed","slot":3,"err":null})),
+        status(json!({"confirmationStatus":"confirmed","slot":4,"err":null})),
+    ]);
+    assert_eq!(
+        reconcile(&rpc, &a, &mut j, true, true).unwrap(),
+        Progress::Advanced(1)
+    );
+    assert!(j.prepare(packet(Kind::Crank, 2)).is_err());
+    j.prepare(packet(Kind::Close, 2)).unwrap();
+    assert_eq!(
+        reconcile(&rpc, &a, &mut j, true, true).unwrap(),
+        Progress::Closed
+    );
+    server.join().unwrap();
+    drop(j);
+    let j = Journal::open(&path, payer, &a, "proof2".into(), false).unwrap();
+    assert!(j.ticket(Kind::Upload).is_err());
+    drop(j);
+    assert!(SponsorBook::raise_limit(&path, Keypair::new().pubkey(), 30_000).is_err());
+    SponsorBook::raise_limit(&path, payer, 30_000).unwrap();
+    let mut j = Journal::open(&path, payer, &a, "proof2".into(), false).unwrap();
+    j.prepare(packet(Kind::Upload, 3)).unwrap();
+    drop(j);
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.obligations(), book.unresolved()), (2, 2));
+    assert_eq!(book.states().count(), 3);
+    assert_eq!((book.committed(), book.cleanup_reserve()), (20_000, 10_000));
+}
+
+#[test]
+fn expired_receipt_recovers_late_without_disclosing_the_payer_key_or_signing_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    let (mut job, pool, _) = fixture();
+    let payer = Keypair::new();
+    let id = bs58::encode(Session::salt(&job, payer.pubkey()).unwrap()).into_string();
+    SponsorBook::create(&path, payer.pubkey(), 10_000).unwrap();
+    let mut j = Journal::open(&path, payer.pubkey(), &job, id, false).unwrap();
+    j.prepare(packet(Kind::Consume, 0)).unwrap();
+    drop(j);
+    let confirmed = status(json!({"slot":55,"confirmationStatus":"finalized","err":null}));
+    let (mut rpc, server) = mock(vec![
+        genesis(),
+        status(Value::Null),
+        ("isBlockhashValid", json!({"value":false})),
+        ("getBlockHeight", json!(124)),
+        genesis(),
+        status(Value::Null),
+        genesis(),
+        confirmed.clone(),
+        bank(56, json!([marker(&job, 55)])),
+        genesis(),
+        bank(57, json!([null, pool, marker(&job, 55)])),
+        confirmed,
+        bank(58, json!([marker(&job, 55)])),
+    ]);
+    assert!(job
+        .step(&mut rpc, &payer, &path)
+        .unwrap_err()
+        .to_string()
+        .contains("expired"));
+    let before = std::fs::read(&path).unwrap();
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!(
+        (book.committed(), book.cleanup_reserve(), book.unresolved()),
+        (5_000, 5_000, 1)
+    );
+    job.proof[0] ^= 1;
+    assert!(job.observe(&mut rpc, &path).is_err());
+    job.proof[0] ^= 1;
+    assert_eq!(job.observe(&mut rpc, &path).unwrap(), None);
+    let expected = Progress::Confirmed {
+        signature: "sig-0".into(),
+        slot: 55,
+    };
+    assert_eq!(
+        job.observe(&mut rpc, &path).unwrap().as_ref(),
+        Some(&expected)
+    );
+    assert_eq!(before, std::fs::read(&path).unwrap());
+    assert_eq!(job.step(&mut rpc, &payer, &path).unwrap(), expected);
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!(
+        (book.committed(), book.cleanup_reserve(), book.unresolved()),
+        (5_000, 0, 0)
+    );
+    server.join().unwrap();
 }

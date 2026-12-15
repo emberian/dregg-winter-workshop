@@ -51,6 +51,16 @@ use crate::wprg::{ShoutSpec, VkView, WprgView};
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 const STATE: ProgramError = ProgramError::InvalidAccountData;
 
+fn stage_size(s: &[u8], payload_off: usize) -> Result<usize, ProgramError> {
+    let proof_len = rd_u32(s, STAGE_PROOF_LEN) as usize;
+    let tail_len = stage_tail_len(s);
+    if s[STAGE_KIND] == STAGE_KIND_SLAB && s[STAGE_LAYOUT] != 0 {
+        compact_size(s[STAGE_TIER], s[STAGE_LAYOUT], proof_len, tail_len).ok_or(STATE)
+    } else {
+        Ok(payload_off + proof_len + tail_len)
+    }
+}
+
 #[inline(always)]
 fn rd_u16(b: &[u8], off: usize) -> u16 {
     u16::from_le_bytes([b[off], b[off + 1]])
@@ -394,10 +404,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             Ok(())
         }
 
-        // OP_INIT_STAGE: data = [stage_salt: 32 B][statements_root: 32 B][batch_count: u16][tier: u8][proof_len: u32]
+        // OP_INIT_STAGE: [salt:32][statements_root:32][batch_count:u16][tier:u8][proof_len:u32][optional compact layout:u8]
         // accounts = [writer (signer), vk_pda (ro), stage_pda (mut), system_program]
         (OP_INIT_STAGE, [writer, vk, stage, system])
-            if data.len() == 71 && system.address() == &pinocchio_system::ID =>
+            if matches!(data.len(), 71 | 72) && system.address() == &pinocchio_system::ID =>
         {
             if !vk.owned_by(id) || vk.data_len() < VK_HEADER_BYTES {
                 return Err(STATE);
@@ -407,6 +417,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             let batch_count = rd_u16(data, 64);
             let tier = data[66];
             let proof_len = rd_u32(data, 67) as usize;
+            let layout = data.get(71).copied().unwrap_or(0);
+            if data.len() == 72 && compact_head(layout).is_none() {
+                return Err(BAD);
+            }
             let Some(payload_off) = stage_payload_off_for_tier(tier) else {
                 return Err(BAD);
             };
@@ -421,20 +435,27 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 let vk_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
                 let vk_view = VkView::from_frozen(&v[VK_HEADER_BYTES..VK_HEADER_BYTES + vk_len])
                     .ok_or(ProgramError::Custom(ERR_INVALID_VK))?;
-                (
-                    v[VK_DIGEST..VK_PHASE].try_into().unwrap(),
-                    vk_view.wprg.scratch_tail_bytes_for_tier(tier),
-                )
+                let bytes = if layout == 0 {
+                    vk_view.wprg.scratch_tail_bytes_for_tier(tier)
+                } else {
+                    compact_tail_len(&vk_view)
+                };
+                (v[VK_DIGEST..VK_PHASE].try_into().unwrap(), bytes)
             };
             if batch_count == 0
                 || !(batch_count as usize).is_power_of_two()
                 || (batch_count as usize) > MAX_BATCH_COUNT
                 || proof_len < 64
                 || proof_len > max_proof
+                || tail_len >= 1 << 24
             {
                 return Err(BAD);
             }
-            let final_size = payload_off + proof_len + tail_len;
+            let final_size = if layout == 0 {
+                payload_off + proof_len + tail_len
+            } else {
+                compact_size(tier, layout, proof_len, tail_len).ok_or(BAD)?
+            };
             let init_size = final_size.min(MAX_RESIZE_STEP);
             create_pda_funded(
                 id,
@@ -461,6 +482,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             wr_u16(&mut s, STAGE_ACTIVE_COUNT, 0);
             wr_u16(&mut s, STAGE_BATCH_COUNT, batch_count);
             wr_u32(&mut s, STAGE_TAIL_LEN, tail_len as u32);
+            s[STAGE_LAYOUT] = layout;
             s[STAGE_KIND] = STAGE_KIND_SLAB;
             Ok(())
         }
@@ -471,32 +493,30 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let (payload_off, body_len, proof_len, cur_written) = {
+            let (payload_off, final_size, limit, cur_written) = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
                 {
                     return Err(STATE);
                 }
-                if s[STAGE_PHASE] != PHASE_WRITING {
-                    return Err(ProgramError::Custom(ERR_FROZEN));
-                }
                 let payload_off =
                     stage_payload_off_for_kind_and_tier(s[STAGE_KIND], s[STAGE_TIER]).ok_or(STATE)?;
-                (
-                    payload_off,
-                    rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize,
-                    rd_u32(&s, STAGE_PROOF_LEN) as usize,
-                    rd_u32(&s, STAGE_WRITTEN) as usize,
-                )
+                let limit = if s[STAGE_KIND] == STAGE_KIND_SLAB && s[STAGE_LAYOUT] != 0 {
+                    compact_write_limit(&s).ok_or(ProgramError::Custom(ERR_FROZEN))?
+                } else if s[STAGE_PHASE] == PHASE_WRITING {
+                    rd_u32(&s, STAGE_PROOF_LEN) as usize
+                } else {
+                    return Err(ProgramError::Custom(ERR_FROZEN));
+                };
+                (payload_off, stage_size(&s, payload_off)?, limit, rd_u32(&s, STAGE_WRITTEN) as usize)
             };
             let offset = rd_u32(data, 0) as usize;
             let chunk = &data[4..];
             let end = offset.checked_add(chunk.len()).ok_or(BAD)?;
-            if offset != cur_written || end > proof_len {
+            if offset != cur_written || end > limit {
                 return Err(BAD);
             }
-            let final_size = payload_off + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
@@ -512,12 +532,12 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         }
 
         // Pure-grow variant of OP_WRITE_STAGE (`data.len() == 4`): one resize step towards the
-        // stage's full size (`payload_off + proof_len + tail_len`).
+        // stage's full size, including the compact overlap if selected.
         (OP_WRITE_STAGE, [writer, stage]) if data.len() == 4 => {
             if !writer.is_signer() || !stage.owned_by(id) || stage.data_len() < STAGE_STATE_OFF {
                 return Err(STATE);
             }
-            let (payload_off, body_len) = {
+            let final_size = {
                 let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
@@ -529,12 +549,8 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 }
                 let payload_off =
                     stage_payload_off_for_kind_and_tier(s[STAGE_KIND], s[STAGE_TIER]).ok_or(STATE)?;
-                (
-                    payload_off,
-                    rd_u32(&s, STAGE_PROOF_LEN) as usize + rd_u32(&s, STAGE_TAIL_LEN) as usize,
-                )
+                stage_size(&s, payload_off)?
             };
-            let final_size = payload_off + body_len;
             let cur_len = stage.data_len();
             if cur_len < final_size {
                 let grow = (cur_len + MAX_RESIZE_STEP).min(final_size);
@@ -576,18 +592,28 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let proof_len = rd_u32(&s, STAGE_PROOF_LEN) as usize;
             let written = rd_u32(&s, STAGE_WRITTEN) as usize;
-            let tail_len = rd_u32(&s, STAGE_TAIL_LEN) as usize;
+            let tail_len = stage_tail_len(&s);
             let tier = s[STAGE_TIER];
             let payload_off = stage_payload_off_for_tier(tier).ok_or(STATE)?;
-            if written != proof_len
-                || tail_len != vk_view.wprg.scratch_tail_bytes_for_tier(tier)
-                || s.len() < payload_off + proof_len + tail_len
+            let ready = if s[STAGE_LAYOUT] == 0 {
+                written == proof_len
+            } else {
+                written >= STAGE_COMPACT_HEAD && written <= compact_write_limit(&s).ok_or(STATE)?
+            };
+            let expected_tail = if s[STAGE_LAYOUT] == 0 {
+                vk_view.wprg.scratch_tail_bytes_for_tier(tier)
+            } else {
+                compact_tail_len(&vk_view)
+            };
+            if !ready
+                || tail_len != expected_tail
+                || s.len() < stage_size(&s, payload_off)?
             {
                 return Err(ProgramError::Custom(ERR_INCOMPLETE_UPLOAD));
             }
             let batch_count = rd_u16(&s, STAGE_BATCH_COUNT);
             let statements_root: Digest = s[STAGE_STATEMENTS_ROOT..STAGE_TIER].try_into().unwrap();
-            let proof = &s[payload_off..payload_off + proof_len];
+            let proof = &s[payload_off..payload_off + written];
             validate_proof_prefix(&SolKeccak256, &vk_view, tier, batch_count, &statements_root, proof)
                 .map_err(ProgramError::Custom)?;
             s[STAGE_PHASE] = PHASE_FROZEN;
@@ -647,6 +673,17 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 read_verified_stage(id, writer, stage)?;
             emit_verified_receipt(&vk_digest, &statements_root, batch_count, tier, proof_len);
             close_and_refund(stage, writer)
+        }
+
+        // Retain the complete authenticated receipt, without consuming it.
+        // A retry sees the same header and can only return excess lamports.
+        (OP_SHRINK_VERIFIED, [writer, stage]) if data.is_empty() => {
+            read_verified_stage(id, writer, stage)?;
+            let keep = Rent::get()?.try_minimum_balance(STAGE_STATE_OFF)?;
+            let refund = stage.lamports().checked_sub(keep).ok_or(STATE)?;
+            stage.resize(STAGE_STATE_OFF)?;
+            stage.set_lamports(keep);
+            credit(writer, refund)
         }
 
         // OP_CLOSE_STAGE: data = []

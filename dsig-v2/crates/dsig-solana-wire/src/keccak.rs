@@ -65,13 +65,20 @@ pub const SBF_VK_SINGLE_HASH_LIMIT: usize = 2_790_000;
 pub fn sbf_vk_leaf(h: &impl Keccak256Oracle, payload: &[u8], right: bool) -> Digest {
     let (lo, hi) = payload.split_at(payload.len() / 2);
     h.keccak256_slices(&[
-        b"DRG/SBF/VK/LEAF/v1", &(payload.len() as u64).to_le_bytes(),
-        &[right as u8], if right { hi } else { lo },
+        b"DRG/SBF/VK/LEAF/v1",
+        &(payload.len() as u64).to_le_bytes(),
+        &[right as u8],
+        if right { hi } else { lo },
     ])
 }
 
 pub fn sbf_vk_root(h: &impl Keccak256Oracle, len: usize, left: &Digest, right: &Digest) -> Digest {
-    h.keccak256_slices(&[b"DRG/SBF/VK/ROOT/v1", &(len as u64).to_le_bytes(), left, right])
+    h.keccak256_slices(&[
+        b"DRG/SBF/VK/ROOT/v1",
+        &(len as u64).to_le_bytes(),
+        left,
+        right,
+    ])
 }
 
 /// Digest to pin in the Solana pool, proof transcript, stage and receipt.
@@ -80,7 +87,12 @@ pub fn sbf_vk_digest(h: &impl Keccak256Oracle, payload: &[u8]) -> Digest {
     if payload.len() <= SBF_VK_SINGLE_HASH_LIMIT {
         return h.keccak256(payload);
     }
-    sbf_vk_root(h, payload.len(), &sbf_vk_leaf(h, payload, false), &sbf_vk_leaf(h, payload, true))
+    sbf_vk_root(
+        h,
+        payload.len(),
+        &sbf_vk_leaf(h, payload, false),
+        &sbf_vk_leaf(h, payload, true),
+    )
 }
 
 /// Solana SBF native `sol_keccak256` syscall backend (`target_os = "solana"`).
@@ -100,7 +112,10 @@ struct SolSlice {
 impl Keccak256Oracle for SolKeccak256 {
     #[inline(always)]
     fn keccak256(&self, data: &[u8]) -> Digest {
-        let slice = SolSlice { ptr: data.as_ptr(), len: data.len() as u64 };
+        let slice = SolSlice {
+            ptr: data.as_ptr(),
+            len: data.len() as u64,
+        };
         let mut out = core::mem::MaybeUninit::<Digest>::uninit();
         // SAFETY: `slice` points to a valid 1-element `VmSlice<u8>` and `out` is 32 writable bytes.
         unsafe {
@@ -117,10 +132,16 @@ impl Keccak256Oracle for SolKeccak256 {
     fn keccak256_slices(&self, slices: &[&[u8]]) -> Digest {
         const MAX_SLICES: usize = 8;
         assert!(slices.len() <= MAX_SLICES);
-        let mut descs = [SolSlice { ptr: core::ptr::null(), len: 0 }; MAX_SLICES];
+        let mut descs = [SolSlice {
+            ptr: core::ptr::null(),
+            len: 0,
+        }; MAX_SLICES];
         let mut i = 0;
         while i < slices.len() {
-            descs[i] = SolSlice { ptr: slices[i].as_ptr(), len: slices[i].len() as u64 };
+            descs[i] = SolSlice {
+                ptr: slices[i].as_ptr(),
+                len: slices[i].len() as u64,
+            };
             i += 1;
         }
         let mut out = core::mem::MaybeUninit::<Digest>::uninit();
@@ -254,7 +275,11 @@ struct Keccak256State {
 
 impl Keccak256State {
     const fn new() -> Self {
-        Self { st: [0u64; 25], buf: [0u8; 136], pos: 0 }
+        Self {
+            st: [0u64; 25],
+            buf: [0u8; 136],
+            pos: 0,
+        }
     }
 
     fn absorb_block(&mut self) {
@@ -353,7 +378,10 @@ mod tests {
                 0xa1, 0x2d, 0x6c, 0x45,
             ]
         );
-        assert_eq!(HostKeccak256.keccak256_slices(&[b"a", b"bc"]), host_keccak256(b"abc"));
+        assert_eq!(
+            HostKeccak256.keccak256_slices(&[b"a", b"bc"]),
+            host_keccak256(b"abc")
+        );
     }
 
     #[test]
@@ -374,7 +402,8 @@ mod tests {
 
         // 48-byte S128 double-Keccak-256 matches slice splitting and is domain-separated from keccak256.
         let d48 = host_keccak384(&input);
-        let d48_split = HostKeccak256.keccak384_slices(&[&input[..1], &input[1..137], &input[137..]]);
+        let d48_split =
+            HostKeccak256.keccak384_slices(&[&input[..1], &input[1..137], &input[137..]]);
         assert_eq!(d48, d48_split);
         assert_ne!(&d48[..32], &host_keccak256(&input)[..]);
     }

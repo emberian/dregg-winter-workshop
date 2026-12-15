@@ -4936,6 +4936,8 @@ impl<'a> BsgsStreamDisputeChallenger<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod meter;
+
     use super::*;
     use crate::inference::{Ptq1MatrixWorker, StreamReinsPireServer};
     use dark_pouw::stream_reinspire::{h_col_root, h_matrix_root, StreamSession};

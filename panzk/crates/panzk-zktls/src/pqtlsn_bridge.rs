@@ -1874,6 +1874,92 @@ pub struct PqTlsnSessionExchangeReceipt {
 
 const PQTLSN_EXCHANGE_REQUEST_ROLE: u8 = 0;
 const PQTLSN_EXCHANGE_RESPONSE_ROLE: u8 = 1;
+const PQTLSN_EXCHANGE_JSON_REQUEST_ROLE: u8 = 2;
+
+/// The verifier supplies this independently of the receipt.
+#[derive(Clone, Copy, Debug)]
+pub enum PqTlsnRequestPolicy<'a> {
+    /// The existing optional, publicly disclosed body interval.
+    Disclosure,
+    /// Exact JSON POST body, with one NUL placeholder per private byte. Slots can
+    /// only occur in string values. Each accepts printable ASCII except quote and
+    /// backslash. Give each maximal NUL run a slot ID in reading order. Repeated
+    /// IDs require the same bytes, including length. Only the equality pattern
+    /// matters. Literal bytes, slot lengths, offsets and equality are public.
+    /// Requires a pinned method and target, and excludes a separate body disclosure.
+    JsonTemplate { body: &'a [u8], slots: &'a [u16] },
+}
+
+struct RequestChecks<'a> {
+    role: u8,
+    reveals: Vec<(usize, &'a [u8])>,
+    printable: Vec<Range<usize>>,
+    json_hidden: Vec<Range<usize>>,
+    equal_bytes: Vec<(usize, usize)>,
+}
+
+/// Compile both sides of the exchange from the same framing-checked header and
+/// policy. In template mode every byte is a literal, a constrained slot byte
+/// (printable ASCII and ordinary JSON content), or a copy of a constrained byte.
+fn request_checks<'a>(
+    policy: PqTlsnRequestPolicy<'a>,
+    header: &'a [u8],
+    hidden_headers: &[Range<usize>],
+    framing: &crate::http::HttpRequestFraming,
+    opening: Option<(usize, &'a [u8])>,
+    record_len: usize,
+) -> Result<RequestChecks<'a>, ZkTlsError> {
+    let mut checks = RequestChecks {
+        role: PQTLSN_EXCHANGE_REQUEST_ROLE,
+        reveals: request_reveals(header, hidden_headers, opening, record_len),
+        printable: hidden_headers.to_vec(),
+        json_hidden: Vec::new(),
+        equal_bytes: Vec::new(),
+    };
+    let PqTlsnRequestPolicy::JsonTemplate { body, slots } = policy else {
+        return Ok(checks);
+    };
+    if !framing.method_and_target.starts_with(b"POST ") || opening.is_some() {
+        return provenance("a JSON template requires POST with no separate body disclosure");
+    }
+    if body.len() != framing.content_length || core::str::from_utf8(body).is_err() {
+        return provenance("the request template must be UTF-8 of the exact Content-Length");
+    }
+    let hidden: Vec<_> = body.iter().map(|&b| b == 0).collect();
+    crate::json::validate_template(body, &hidden)?;
+    checks.role = PQTLSN_EXCHANGE_JSON_REQUEST_ROLE;
+    // Preserve the final TLSInnerPlaintext content type after all body spans.
+    let trailer = checks.reveals.pop().expect("request_reveals always includes the TLS content type");
+    let mut at = framing.body_offset;
+    let mut ids = slots.iter();
+    let mut first = std::collections::BTreeMap::<u16, Range<usize>>::new();
+    for span in body.chunk_by(|a, b| (*a == 0) == (*b == 0)) {
+        if span[0] == 0 {
+            let Some(&id) = ids.next() else {
+                return provenance("missing request template slot ID");
+            };
+            let range = at..at + span.len();
+            if let Some(previous) = first.get(&id) {
+                if previous.len() != range.len() {
+                    return provenance("a repeated request slot changed length");
+                }
+                checks.equal_bytes.extend(previous.clone().zip(range));
+            } else {
+                first.insert(id, range.clone());
+                checks.printable.push(range.clone());
+                checks.json_hidden.push(range);
+            }
+        } else {
+            checks.reveals.push((at, span));
+        }
+        at += span.len();
+    }
+    if ids.next().is_some() {
+        return provenance("unused request template slot ID");
+    }
+    checks.reveals.push(trailer);
+    Ok(checks)
+}
 
 fn pqtlsn_exchange_statement(role: u8, transcript_digest: &Digest50) -> Vec<u8> {
     let mut out = Vec::with_capacity(PQTLSN_BRIDGE_EXCHANGE_DOMAIN.len() + 1 + 50);
@@ -1902,6 +1988,28 @@ pub fn prove_pqtlsn_session_exchange(
     wire: &ExchangeWire,
     attestation: &PqTlsnQuorumAttestation,
     request: &SessionRequestOpening<'_>,
+    response: &SessionResponseOpening<'_>,
+    path: Option<&[JsonPathSegment<'_>]>,
+    profile: BinZkProfile,
+    rng: &mut XofRng,
+) -> Result<PqTlsnSessionExchangeReceipt, ZkTlsError> {
+    prove_pqtlsn_session_exchange_with_policy(
+        handshake_secret, committee, group_policy, wire, attestation, request,
+        PqTlsnRequestPolicy::Disclosure, response, path, profile, rng,
+    )
+}
+
+/// Like [`prove_pqtlsn_session_exchange`], with a request policy compiled into
+/// the existing client record proof. No separate commitment to the body is needed.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_pqtlsn_session_exchange_with_policy(
+    handshake_secret: &[u8; 32],
+    committee: &PqTlsnCommittee,
+    group_policy: &PqGroupPolicy,
+    wire: &ExchangeWire,
+    attestation: &PqTlsnQuorumAttestation,
+    request: &SessionRequestOpening<'_>,
+    request_policy: PqTlsnRequestPolicy<'_>,
     response: &SessionResponseOpening<'_>,
     path: Option<&[JsonPathSegment<'_>]>,
     profile: BinZkProfile,
@@ -1947,10 +2055,11 @@ pub fn prove_pqtlsn_session_exchange(
     let opening = request_body_reveal
         .as_ref()
         .map(|(offset, bytes)| (framing.body_offset + offset, &request_pt[framing.body_offset + offset..][..bytes.len()]));
-    let req_reveals =
-        request_reveals(&request_header_template, request.hidden_header_values, opening, request_pt.len());
+    let checks = request_checks(
+        request_policy, &request_header_template, request.hidden_header_values, &framing, opening, request_pt.len(),
+    )?;
     let req_binding = transcript.binding(Tls13Direction::Client);
-    let req_stmt = pqtlsn_exchange_statement(PQTLSN_EXCHANGE_REQUEST_ROLE, &transcript_digest);
+    let req_stmt = pqtlsn_exchange_statement(checks.role, &transcript_digest);
     let request_receipt = prove_word_spine_with(
         RecordKeying::Tls13 { handshake_secret, binding: &req_binding },
         &tls13_record_aad(request_pt.len())?,
@@ -1958,9 +2067,10 @@ pub fn prove_pqtlsn_session_exchange(
         &wire.request.tag,
         request_pt,
         &SpineOptions {
-            reveals: &req_reveals,
-            printable: request.hidden_header_values,
-            json_hidden: &[],
+            reveals: &checks.reveals,
+            printable: &checks.printable,
+            json_hidden: &checks.json_hidden,
+            equal_bytes: &checks.equal_bytes,
             provenance: Some(&req_stmt),
         },
         profile,
@@ -2002,6 +2112,7 @@ pub fn prove_pqtlsn_session_exchange(
             reveals: &resp_reveals,
             printable: response.hidden_header_values,
             json_hidden: response.hidden_json_strings,
+            equal_bytes: &[],
             provenance: Some(&resp_stmt),
         },
         profile,
@@ -2035,6 +2146,25 @@ pub fn verify_pqtlsn_session_exchange(
     profile: BinZkProfile,
     receipt: &PqTlsnSessionExchangeReceipt,
 ) -> Result<SessionExchangeClaim, ZkTlsError> {
+    verify_pqtlsn_session_exchange_with_policy(
+        policy, wire, PqTlsnRequestPolicy::Disclosure, path, profile, receipt,
+    )
+}
+
+/// Verify both records, including the verifier's expected request body policy.
+/// The policy is external to the receipt. Pin model, roles and any run-specific
+/// literals in the template. The proof says nothing about model execution.
+pub fn verify_pqtlsn_session_exchange_with_policy(
+    policy: &PqTlsnSessionPolicy,
+    wire: &ExchangeWire,
+    request_policy: PqTlsnRequestPolicy<'_>,
+    path: Option<&[JsonPathSegment<'_>]>,
+    profile: BinZkProfile,
+    receipt: &PqTlsnSessionExchangeReceipt,
+) -> Result<SessionExchangeClaim, ZkTlsError> {
+    if matches!(request_policy, PqTlsnRequestPolicy::JsonTemplate { .. }) && policy.expected_request_commitment.is_none() {
+        return provenance("a JSON template needs a pinned request method and target");
+    }
     let transcript = &receipt.attestation.transcript;
     let _group = policy.admits(transcript)?;
     let transcript_digest = receipt
@@ -2061,12 +2191,14 @@ pub fn verify_pqtlsn_session_exchange(
         .request_body_reveal
         .as_ref()
         .map(|(offset, bytes)| (framing.body_offset + offset, bytes.as_slice()));
-    let req_reveals = request_reveals(
+    let checks = request_checks(
+        request_policy,
         &receipt.request_header_template,
         &receipt.request_hidden_values,
+        &framing,
         opening,
         request_len,
-    );
+    )?;
     verify_word_spine_with(
         RecordKeyingStatement::Tls13 { binding: &transcript.binding(Tls13Direction::Client) },
         &tls13_record_aad(request_len)?,
@@ -2074,11 +2206,12 @@ pub fn verify_pqtlsn_session_exchange(
         &wire.request.tag,
         request_len,
         &SpineOptions {
-            reveals: &req_reveals,
-            printable: &receipt.request_hidden_values,
-            json_hidden: &[],
+            reveals: &checks.reveals,
+            printable: &checks.printable,
+            json_hidden: &checks.json_hidden,
+            equal_bytes: &checks.equal_bytes,
             provenance: Some(&pqtlsn_exchange_statement(
-                PQTLSN_EXCHANGE_REQUEST_ROLE,
+                checks.role,
                 &transcript_digest,
             )),
         },
@@ -2113,6 +2246,7 @@ pub fn verify_pqtlsn_session_exchange(
             reveals: &resp_reveals,
             printable: &receipt.response_hidden_header_values,
             json_hidden: &receipt.response_hidden_json_strings,
+            equal_bytes: &[],
             provenance: Some(&pqtlsn_exchange_statement(
                 PQTLSN_EXCHANGE_RESPONSE_ROLE,
                 &transcript_digest,
@@ -2233,6 +2367,22 @@ mod tests {
     }
 
     fn build_session_fixture(named_group: u16, handshake_secret: [u8; 32], auth_value: &[u8]) -> TestSessionFixture {
+        let json_body = format!(
+            "{{\"account\":\"{}\",\"quote\":{{\"mint\":\"SOL\",\"price_e6\":187420000}}}}",
+            String::from_utf8_lossy(ACCOUNT_EMAIL)
+        );
+        build_post_fixture(named_group, handshake_secret, auth_value, "/v1/quote", POST_BODY, &json_body, ACCOUNT_EMAIL)
+    }
+
+    fn build_post_fixture(
+        named_group: u16,
+        handshake_secret: [u8; 32],
+        auth_value: &[u8],
+        target: &str,
+        body: &[u8],
+        json_body: &str,
+        private_answer: &[u8],
+    ) -> TestSessionFixture {
         let client_hello = build_client_hello(SNI, named_group);
         let server_hello = build_server_hello(named_group);
         let hello_hash = sha256(&[client_hello.as_slice(), server_hello.as_slice()].concat());
@@ -2254,20 +2404,16 @@ mod tests {
         let sats_0 = application_traffic_secret(&handshake_secret, Tls13Direction::Server, &handshake_hash);
 
         let mut request_pt = Vec::new();
-        request_pt.extend_from_slice(b"POST /v1/quote HTTP/1.1\r\nHost: ");
+        request_pt.extend_from_slice(format!("POST {target} HTTP/1.1\r\nHost: ").as_bytes());
         request_pt.extend_from_slice(SNI);
         request_pt.extend_from_slice(b"\r\nAuthorization: ");
         let auth_start = request_pt.len();
         request_pt.extend_from_slice(auth_value);
         let auth_end = request_pt.len();
-        request_pt.extend_from_slice(format!("\r\nContent-Length: {}\r\n\r\n", POST_BODY.len()).as_bytes());
-        request_pt.extend_from_slice(POST_BODY);
+        request_pt.extend_from_slice(format!("\r\nContent-Length: {}\r\n\r\n", body.len()).as_bytes());
+        request_pt.extend_from_slice(body);
         request_pt.push(0x17);
 
-        let json_body = format!(
-            "{{\"account\":\"{}\",\"quote\":{{\"mint\":\"SOL\",\"price_e6\":187420000}}}}",
-            String::from_utf8_lossy(ACCOUNT_EMAIL)
-        );
         let mut response_pt = format!(
             "HTTP/1.1 200 OK\r\nSet-Cookie: {}\r\nContent-Length: {}\r\n\r\n{}",
             String::from_utf8_lossy(COOKIE),
@@ -2277,12 +2423,12 @@ mod tests {
         .into_bytes();
         response_pt.push(0x17);
 
-        let email_pos = response_pt
-            .windows(ACCOUNT_EMAIL.len())
-            .position(|w| w == ACCOUNT_EMAIL)
+        let answer_pos = response_pt
+            .windows(private_answer.len())
+            .position(|w| w == private_answer)
             .unwrap();
         let response_hidden_headers = hideable_response_header_values(&response_pt).unwrap();
-        let response_hidden_json = vec![email_pos..email_pos + ACCOUNT_EMAIL.len()];
+        let response_hidden_json = vec![answer_pos..answer_pos + private_answer.len()];
 
         let pad = [0x3C; 32];
         let pad_salt = [0x91; 32];
@@ -2427,9 +2573,7 @@ mod tests {
         assert!(matches!(bad_token.open(&fix.release_binding), Err(ZkTlsError::Provenance(_))));
     }
 
-    #[test]
-    fn mlkem1024_2_of_4_mldsa87_deferred_session_proves_and_verifies_json_on_word_spine() {
-        let fix = build_session_fixture(GROUP_MLKEM1024, [0x42; 32], BEARER);
+    fn attest_fixture(fix: &TestSessionFixture) -> (PqTlsnCommittee, PqTlsnQuorumAttestation) {
         let keys: Vec<_> = (0..4u8)
             .map(|i| ml_dsa_keygen_from_seed(MlDsaLevel::MlDsa87, &[0x50 + i; 32]))
             .collect();
@@ -2487,6 +2631,106 @@ mod tests {
         assert_eq!(fix.release_token.open(&transcript.release_binding), Ok(fix.sats_0));
         let attestation = PqTlsnQuorumAttestation::assemble(transcript, vec![e3, e1]);
 
+        (committee, attestation)
+    }
+
+    #[test]
+    fn request_template_checks_entire_structure_and_slot_map() {
+        let valid = |body: &[u8], slots: &[u16]| {
+            let framing = crate::http::HttpRequestFraming {
+                method_and_target: b"POST /test".to_vec(),
+                body_offset: 1,
+                content_length: body.len(),
+            };
+            request_checks(
+                PqTlsnRequestPolicy::JsonTemplate { body, slots },
+                b"H", &[], &framing, None, body.len() + 2,
+            ).is_ok()
+        };
+        assert!(valid(b"[\"\0\",\"\0\"]", &[0, 0]));
+        assert!(valid(b"[\"\0\",\"\0\0\"]", &[1, 2]));
+        assert!(!valid(b"[\"\0\",\"\0\0\"]", &[1, 1]));
+        assert!(!valid(b"[\"\0\"]", &[]));
+        assert!(!valid(b"[\"\0\"]", &[0, 1]));
+        assert!(!valid(b"{\"\0\":1}", &[0]));
+        assert!(!valid(b"{\"a\":\0}", &[0]));
+        assert!(!valid(b"[\"\\\0\"]", &[0]));
+        assert!(!valid(b"{\"a\":1,\"a\":\"\0\"}", &[0]));
+        assert!(!valid(b"[\"\0\"]{}", &[0]));
+        assert!(!valid(b"[\"\xff\"]", &[]));
+    }
+
+    #[test]
+    fn private_messages_template_and_response_in_one_exchange() {
+        // A fixture server, no third-party credentials or model execution. The
+        // verifier supplies its own literals and equality pattern, never the prompt.
+        let body = br#"{"model":"test-1","system":"Game AB12. Return one legal move.","messages":[{"role":"user","content":"AB12: Go north"}],"max_tokens":16}"#;
+        let template = b"{\"model\":\"test-1\",\"system\":\"Game \0\0\0\0. Return one legal move.\",\"messages\":[{\"role\":\"user\",\"content\":\"\0\0\0\0: \0\0\0\0\0\0\0\0\"}],\"max_tokens\":16}";
+        let answer = r#"{"content":[{"type":"text","text":"press_on"}],"usage":{"output_tokens":3}}"#;
+        let fix = build_post_fixture(
+            GROUP_MLKEM1024, [0x41; 32], BEARER, "/v1/messages", body, answer, b"press_on",
+        );
+        let (committee, attestation) = attest_fixture(&fix);
+        let policy = PqTlsnSessionPolicy {
+            committee,
+            group_policy: PqGroupPolicy::RequirePurePostQuantum,
+            sni_hostname: SNI.to_vec(),
+            min_timestamp: NOW - 60,
+            max_timestamp: NOW + 60,
+            expected_request_commitment: Some(request_commitment(b"POST /v1/messages")),
+            require_peek_resistant: true,
+        };
+        let wire = &fix.observation.wire;
+        let path = [Key(b"usage"), Key(b"output_tokens")];
+        let profile = BinZkProfile::Everyday80;
+        let spec = PqTlsnRequestPolicy::JsonTemplate { body: template, slots: &[0, 0, 1] };
+        let receipt = prove_pqtlsn_session_exchange_with_policy(
+            &fix.handshake_secret, &policy.committee, &policy.group_policy, wire, &attestation,
+            &SessionRequestOpening {
+                inner_plaintext: &fix.request_pt,
+                hidden_header_values: &fix.request_hidden,
+                body_reveal: None,
+            },
+            spec,
+            &SessionResponseOpening {
+                inner_plaintext: &fix.response_pt,
+                hidden_header_values: &fix.response_hidden_headers,
+                hidden_json_strings: &fix.response_hidden_json,
+            },
+            Some(&path), profile, &mut XofRng::from_seed([0x18; 32]),
+        ).unwrap();
+        let verify = |p: &PqTlsnSessionPolicy, spec| {
+            verify_pqtlsn_session_exchange_with_policy(p, wire, spec, Some(&path), profile, &receipt)
+        };
+        let claim = verify(&policy, spec).unwrap();
+        assert_eq!(claim.value, Some((b"3".to_vec(), JsonKind::Number)));
+        assert_eq!(claim.request_body_reveal, None);
+        assert!(!receipt.response_template.windows(8).any(|s| s == b"press_on"));
+        assert!(!receipt.request_header_template.windows(BEARER.len()).any(|s| s == BEARER));
+        eprintln!("Everyday80 serialized record proofs: request={} response={}",
+            receipt.request_receipt.to_bytes().len(), receipt.response_receipt.to_bytes().len());
+
+        let mut other = *template;
+        other[other.iter().position(|&b| b == b'1').unwrap()] = b'2';
+        assert!(verify(&policy, PqTlsnRequestPolicy::JsonTemplate { body: &other, slots: &[0, 0, 1] }).is_err());
+        assert!(verify(&policy, PqTlsnRequestPolicy::JsonTemplate { body: template, slots: &[0, 1, 2] }).is_err());
+        assert!(verify(&policy, PqTlsnRequestPolicy::Disclosure).is_err());
+        let mut other_policy = policy.clone();
+        other_policy.expected_request_commitment = Some(request_commitment(b"POST /v2/messages"));
+        assert!(verify(&other_policy, spec).is_err());
+        other_policy.expected_request_commitment = None;
+        assert!(verify(&other_policy, spec).is_err());
+        let wrong = [Key(b"usage"), Key(b"input_tokens")];
+        assert!(verify_pqtlsn_session_exchange_with_policy(
+            &policy, wire, spec, Some(&wrong), profile, &receipt,
+        ).is_err());
+    }
+
+    #[test]
+    fn mlkem1024_2_of_4_mldsa87_deferred_session_proves_and_verifies_json_on_word_spine() {
+        let fix = build_session_fixture(GROUP_MLKEM1024, [0x42; 32], BEARER);
+        let (committee, attestation) = attest_fixture(&fix);
+        let group_policy = PqGroupPolicy::RequirePostQuantum;
         let path = [Key(b"quote"), Key(b"price_e6")];
         let receipt = prove_pqtlsn_session_exchange(
             &fix.handshake_secret,

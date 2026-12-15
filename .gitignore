@@ -1,3 +1,5 @@
+tmp/
+output/
 # Rust / Cargo build outputs
 /target/
 **/target/

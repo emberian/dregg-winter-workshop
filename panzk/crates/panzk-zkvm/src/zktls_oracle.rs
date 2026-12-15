@@ -29,7 +29,8 @@ use panzk_zktls::{
     BinZkProfile, ExchangeWire, JsonPathSegment, NotarizedHttpExchangeReceipt, NotaryCommittee,
     PqGroupPolicy, PqTlsnCommittee, PqTlsnSessionExchangeReceipt, PqTlsnSessionPolicy,
     ProxyProvenancePolicy, SessionExchangeClaim, SessionHttpExchangeReceipt, ThresholdSessionPolicy,
-    ZkTlsError, tls13_record_aad, verify_notarized_http_exchange, verify_pqtlsn_session_exchange,
+    PqTlsnRequestPolicy, ZkTlsError, tls13_record_aad, verify_notarized_http_exchange,
+    verify_pqtlsn_session_exchange_with_policy,
     verify_session_exchange,
 };
 
@@ -397,6 +398,31 @@ pub fn verify_zktls_session_discharge(
     caveat.verify_transcript(transcript)
 }
 
+/// Public terms for a JSON POST with private fixed-width string slots.
+/// Only placeholders, public literals and slot IDs belong in a suspended form.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PqTlsnJsonTemplate {
+    pub body: Vec<u8>,
+    pub slots: Vec<u16>,
+}
+
+impl PqTlsnJsonTemplate {
+    pub fn policy(&self) -> PqTlsnRequestPolicy<'_> {
+        PqTlsnRequestPolicy::JsonTemplate { body: &self.body, slots: &self.slots }
+    }
+
+    pub(crate) fn bytes(&self) -> Vec<u8> {
+        let mut w = crate::wire::WireWriter::new();
+        w.usize(self.body.len());
+        w.raw(&self.body);
+        w.usize(self.slots.len());
+        for &id in &self.slots {
+            w.u16(id);
+        }
+        w.finish()
+    }
+}
+
 /// A Bushel oracle caveat discharged by a `pqtlsn` post-quantum (`MLKEM1024` / `X25519MLKEM768` /
 /// `MLKEM768`) `(t, N)` deferred-release notarization welded into `panzk-zktls`'s zero-knowledge
 /// word-spine key-schedule + ChaCha20-Poly1305 HTTP/1.1 & JSON prover.
@@ -420,6 +446,8 @@ pub struct PqTlsnOracleCaveat {
     pub expected_request_commitment: Option<[u8; 32]>,
     /// The request body range that must be shown, from the body's start, if pinned.
     pub request_body_reveal: Option<(u64, Vec<u8>)>,
+    /// Pin the whole request body instead of a single public interval.
+    pub request_template: Option<PqTlsnJsonTemplate>,
     /// Structural JSON path into the HTTP `200 OK` response body.
     pub json_path: Vec<CaveatJsonSegment>,
     /// Exact bytes of the JSON value at `json_path`.
@@ -460,7 +488,7 @@ impl PqTlsnOracleCaveat {
         }
         let group_tag = self.group_policy.tag_bytes();
         let flags = [u8::from(self.require_peek_resistant), profile];
-        digest50(
+        let terms = digest50(
             b"bushel.authmesh.pqtlsn_caveat.v1",
             &[
                 &self.notary.to_le_bytes(),
@@ -477,7 +505,11 @@ impl PqTlsnOracleCaveat {
                 &self.expected_value,
                 &flags,
             ],
-        )
+        );
+        match &self.request_template {
+            None => terms,
+            Some(t) => digest50(b"bushel.authmesh.pqtlsn_caveat.json.v1", &[&terms, &t.bytes()]),
+        }
     }
 
     /// Lower this Bushel caveat into its [`PqTlsnSessionPolicy`].
@@ -509,9 +541,15 @@ impl PqTlsnOracleCaveat {
                 ),
             });
         }
-        let claim = verify_pqtlsn_session_exchange(
+        if self.request_template.is_some() && self.request_body_reveal.is_some() {
+            return Err(bad("a JSON request template excludes a separate body disclosure"));
+        }
+        let request = self.request_template.as_ref()
+            .map_or(PqTlsnRequestPolicy::Disclosure, PqTlsnJsonTemplate::policy);
+        let claim = verify_pqtlsn_session_exchange_with_policy(
             &self.session_policy(),
             &transcript.wire,
+            request,
             Some(&path),
             self.profile,
             &transcript.receipt,
@@ -1439,7 +1477,13 @@ pub(crate) mod tests {
             };
 
             assert_eq!(release_token.open(&attestation.transcript.release_binding), Ok(sats));
-            let receipt = prove_pqtlsn_session_exchange(
+            // Exercise both policies. The pure-PQ case is also consumed by the
+            // suspended agent and the Bushel settlement test.
+            let request_template = (!use_mixed_jorts_quorum).then(|| PqTlsnJsonTemplate {
+                body: b"{\"mint\":\"SOL\",\"side\":\"\0\0\0\"}".to_vec(),
+                slots: vec![0],
+            });
+            let receipt = panzk_zktls::prove_pqtlsn_session_exchange_with_policy(
                 &HANDSHAKE_SECRET,
                 &committee,
                 &group_policy,
@@ -1448,8 +1492,9 @@ pub(crate) mod tests {
                 &SessionRequestOpening {
                     inner_plaintext: &req_pt,
                     hidden_header_values: &req_hidden,
-                    body_reveal: Some(0..POST_BODY.len()),
+                    body_reveal: request_template.is_none().then_some(0..POST_BODY.len()),
                 },
+                request_template.as_ref().map_or(PqTlsnRequestPolicy::Disclosure, PqTlsnJsonTemplate::policy),
                 &SessionResponseOpening {
                     inner_plaintext: &resp_pt,
                     hidden_header_values: &resp_hh,
@@ -1473,7 +1518,8 @@ pub(crate) mod tests {
                 min_timestamp: NOW - 300,
                 max_timestamp: NOW + 300,
                 expected_request_commitment: Some(request_commitment(REQUEST_METHOD_TARGET)),
-                request_body_reveal: Some((0, POST_BODY.to_vec())),
+                request_body_reveal: request_template.is_none().then(|| (0, POST_BODY.to_vec())),
+                request_template,
                 json_path: vec![
                     CaveatJsonSegment::Key(b"quote".to_vec()),
                     CaveatJsonSegment::Key(b"price_e6".to_vec()),
@@ -1520,6 +1566,7 @@ pub(crate) mod tests {
                 min_timestamp: NOW - 300,
                 max_timestamp: NOW + 300,
                 request_commitment: request_commitment(REQUEST_METHOD_TARGET),
+                request_template: caveat_1024.request_template.clone(),
                 json_path: caveat_1024.json_path.clone(),
                 require_peek_resistant: true,
                 max_result_len: 32,
@@ -1531,6 +1578,14 @@ pub(crate) mod tests {
             };
             let out = verify_tool_evidence(&tool_spec, &tool_evidence, &[0xCC; 50], &ToolKernels::new()).unwrap();
             assert_eq!(out, tool_evidence.output_digest());
+            let mut other = tool_spec.clone();
+            let ToolCallSpec::PqTlsnHttps(ref mut https) = other else { unreachable!() };
+            let mut changed = caveat_1024.clone();
+            changed.request_template.as_mut().unwrap().body[9] = b'X';
+            https.request_template = changed.request_template.clone();
+            assert_ne!(changed.digest(), caveat_1024.digest());
+            assert_ne!(tool_spec.digest(), other.digest());
+            assert!(verify_tool_evidence(&other, &tool_evidence, &[0xCC; 50], &ToolKernels::new()).is_err());
 
             // 2. X25519MLKEM768 (0x11EC) 2-of-4 Jorts Everyday80 + ML-DSA-44 quorum -> Bushel discharge
             let (caveat_hybrid, transcript_hybrid) =

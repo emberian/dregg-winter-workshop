@@ -87,6 +87,7 @@ litesvm-harness = ["dep:litesvm", "dep:solana-account", "dep:solana-clock", "dep
 fault-injection = []
 
 [dev-dependencies]
+aikwua-telemetry = { path = "../../../aikwua/crates/aikwua-telemetry" }
 # The crate's own tests run the compiled programs in the in-process VM and drive the fault hooks.
 dreggference-node = { path = ".", features = ["litesvm-harness", "fault-injection"] }
 dsig-lattice-pcs = { workspace = true }

@@ -577,6 +577,21 @@ impl EpochLedger {
         proof: &StateChainProof,
         expected_host_nonce_commit: Digest4,
     ) -> Result<(), StateChainError> {
+        self.validate(public, proof, expected_host_nonce_commit)?;
+        self.record_verified(public);
+        Ok(())
+    }
+
+    // The durable verifier must first verify, then sync the evidence, then move the head.
+    pub(crate) fn validate(
+        &self,
+        public: &StateChainPublic,
+        proof: &StateChainProof,
+        expected_host_nonce_commit: Digest4,
+    ) -> Result<(), StateChainError> {
+        if proof.tier != self.expected_tier {
+            return Err(StateChainError::ChainMismatch("tier mismatch"));
+        }
         if public.meter_id != self.meter_id {
             return Err(StateChainError::ChainMismatch("meter_id mismatch"));
         }
@@ -596,10 +611,12 @@ impl EpochLedger {
         if self.seen_nullifiers.contains(&nul_key) {
             return Err(StateChainError::ReplayedNullifier);
         }
-        verify_epoch(public, proof, self.expected_tier)?;
-        self.seen_nullifiers.insert(nul_key);
+        verify_epoch(public, proof, self.expected_tier)
+    }
+
+    pub(crate) fn record_verified(&mut self, public: &StateChainPublic) {
+        self.seen_nullifiers.insert(public.nullifier.map(Fp::value));
         self.current_epoch = public.epoch;
         self.current_state_commit = public.next_state_commit;
-        Ok(())
     }
 }

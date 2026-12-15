@@ -58,6 +58,9 @@ pub const OP_CLOSE_PKA: u8 = 18;
 pub const OP_INIT_OLAB_STAGE: u8 = 19;
 /// Advance zero-alloc `Ring71 OuterLab` verification (`<= 1.4M CU/tx`), marking `PHASE_VERIFIED` on completion.
 pub const OP_VERIFY_OLAB_CRANK: u8 = 20;
+/// Return the verified stage payload and scratch rent to its writer, retaining
+/// the receipt header for later consumption. Opcodes 21–28 are already assigned.
+pub const OP_SHRINK_VERIFIED: u8 = 29;
 
 /// `OP_INIT_MMR` data: `opcode || namespace || pinned_vk_digest`. The signer of the instruction
 /// becomes the accumulator's authority (see [`mmr_seeds`]).
@@ -234,10 +237,11 @@ pub const MMR_BYTES: usize = MMR_RECENT_RING + MMR_RECENT_RING_LEN * 32;
 /// * `[0..STAGE_STATE_OFF]`: fixed metadata header (`168 B`)
 /// * `[STAGE_STATE_OFF..STAGE_SCRATCH_OFF]`: persistent verifier crank state (`2,432 B`)
 /// * `[STAGE_SCRATCH_OFF..STAGE_PAYLOAD_OFF]`: shared zero-alloc scratch workspace (`28,672 B`)
-/// * `[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + proof_len]`: immutable frozen proof bytes.
-/// * `[STAGE_PAYLOAD_OFF + proof_len..][..tail_len]`: scratch tail, present only for a circuit
+/// * `[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + written]`: immutable proof prefix.
+/// * `[STAGE_PAYLOAD_OFF + head..][..tail_len]`: scratch tail, present only for a circuit
 ///   above `2^9` words or rows (`WprgView::scratch_tail_bytes`): its row and word `eq` tables and
-///   weight buckets.
+///   weight buckets. Ordinarily head = proof_len. Compact stages reuse retired scratch for
+///   subsequent proof bytes, with the live boundary enforced by [`compact_write_limit`].
 pub const STAGE_WRITER: usize = 8;
 pub const STAGE_VK_KEY: usize = STAGE_WRITER + 32;
 pub const STAGE_VK_DIGEST: usize = STAGE_VK_KEY + 32;
@@ -253,8 +257,10 @@ pub const STAGE_PROOF_CURSOR: usize = STAGE_ROW_CURSOR + 4;
 pub const STAGE_ACTIVE_COUNT: usize = STAGE_PROOF_CURSOR + 4;
 pub const STAGE_BATCH_COUNT: usize = STAGE_ACTIVE_COUNT + 2;
 pub const STAGE_RESERVED: usize = STAGE_BATCH_COUNT + 2;
-/// Scratch tail length in bytes (`u32`), fixed at `OP_INIT_STAGE` from the frozen VK.
+/// Scratch tail length in bytes (slab u24, otherwise u32), fixed at init from the frozen VK.
 pub const STAGE_TAIL_LEN: usize = STAGE_RESERVED;
+/// Optional final u8 of OP_INIT_STAGE. Slab tails fit in 24 bits under the 10 MiB account cap.
+pub const STAGE_LAYOUT: usize = STAGE_TAIL_LEN + 3;
 /// Merkle levels already climbed in the tree being verified (`u8`).
 pub const STAGE_MERKLE_LVL: usize = STAGE_TAIL_LEN + 4;
 /// Nodes at the current level of the tree being verified (`u16`); `0` before its leaves are hashed.
@@ -279,6 +285,138 @@ pub const STAGE_STATE_BYTES_S128: usize = 4_096;
 pub const STAGE_SCRATCH_OFF_S128: usize = STAGE_STATE_OFF + STAGE_STATE_BYTES_S128;
 pub const STAGE_SCRATCH_BYTES_S128: usize = 56_320;
 pub const STAGE_PAYLOAD_OFF_S128: usize = STAGE_SCRATCH_OFF_S128 + STAGE_SCRATCH_BYTES_S128;
+
+pub const STAGE_COMPACT_HEAD: usize = 8192;
+pub const COMPACT_SHARED: u8 = 1;
+pub const COMPACT_SHARED_ROOMY: u8 = 2;
+/// SLIR rotation kernels and affine DP run at the end of the allocated body.
+pub(crate) const SLIR_COMPACT_BYTES: usize = 512 * crate::field::EXT3_BYTES;
+
+/// Banked VKs with fewer flat terms than words can evaluate the flat part
+/// from the same tile factors as SLIR, caching only recently used addresses.
+pub(crate) fn sparse_words(vk: &crate::wprg::VkView<'_>) -> bool {
+    vk.n_blocks() > 0 && vk.wprg.total_terms < vk.wprg.num_words
+}
+
+pub(crate) const SPARSE_WORD_ENTRIES: usize = 512;
+
+/// Scratch reservation for both Everyday80 compact layouts. Returns zero
+/// for unsupported keys. Use this for the tail argument to [`compact_size`].
+pub fn compact_tail_len(vk: &crate::wprg::VkView<'_>) -> usize {
+    if !vk.wprg.needs_scratch_tail() || vk.shout.enabled() {
+        return 0;
+    }
+    if sparse_words(vk) {
+        (vk.wprg.row_table_entries() + SPARSE_WORD_ENTRIES + crate::wprg::WEIGHT_BUCKETS)
+            * crate::field::EXT3_BYTES
+    } else {
+        vk.wprg.scratch_tail_bytes()
+    }
+}
+
+pub const fn compact_head(layout: u8) -> Option<usize> {
+    match layout {
+        COMPACT_SHARED => Some(STAGE_COMPACT_HEAD),
+        COMPACT_SHARED_ROOMY => Some(131072),
+        _ => None,
+    }
+}
+
+/// Requires the complete 168-byte header. Other backends retain their u32 length.
+pub fn stage_tail_len(s: &[u8]) -> usize {
+    let hi = if s[STAGE_KIND] == STAGE_KIND_SLAB { 0 } else { s[STAGE_LAYOUT] };
+    let at = STAGE_TAIL_LEN;
+    u32::from_le_bytes([s[at], s[at + 1], s[at + 2], hi]) as usize
+}
+
+/// Entire compact account, including the verifier header and persistent scratch.
+pub fn compact_size(tier: u8, layout: u8, proof_len: usize, tail_len: usize) -> Option<usize> {
+    let head = compact_head(layout)?;
+    if tier != TIER_EVERYDAY80 || proof_len <= head || proof_len > MAX_PROOF_BYTES
+        || tail_len == 0 || tail_len >= 1 << 24
+    {
+        return None;
+    }
+    Some(STAGE_PAYLOAD_OFF + proof_len.max(head + tail_len))
+}
+
+/// Exclusive append ceiling from the program-owned header, shared with the packet planner.
+/// Each tailed circuit consumes flat eq(row) in increasing row order. The cursor during
+/// WEIGHT_FOLD has a different unit (bucket slots), so never use that cursor to grant space.
+/// SLIR reserves the final 512 field elements. Shout reuses row storage and is excluded.
+pub fn compact_write_limit(s: &[u8]) -> Option<usize> {
+    use crate::slab::{
+        STEP_DONE, STEP_INNER_FINAL, STEP_RING_SWITCH, STEP_SLIR_WEIGHTS, STEP_WEIGHT_FOLD,
+        STEP_WPRG_WEIGHTS,
+    };
+    if s.len() < STAGE_STATE_OFF || s[STAGE_KIND] != STAGE_KIND_SLAB || s[STAGE_TIER] != TIER_EVERYDAY80 {
+        return None;
+    }
+    let layout = s[STAGE_LAYOUT];
+    let head = compact_head(layout)?;
+    let read = |at: usize| u32::from_le_bytes(s[at..at + 4].try_into().unwrap()) as usize;
+    let proof_len = read(STAGE_PROOF_LEN);
+    let limit = match (s[STAGE_PHASE], s[STAGE_CRANK_STEP]) {
+        (PHASE_WRITING | PHASE_FROZEN, _) => head,
+        (PHASE_VERIFYING, STEP_RING_SWITCH..=STEP_DONE) => proof_len,
+        (PHASE_VERIFYING, STEP_WPRG_WEIGHTS) => {
+            head + (read(STAGE_ROW_CURSOR) * crate::field::EXT3_BYTES).min(stage_tail_len(s))
+        }
+        (PHASE_VERIFYING, STEP_SLIR_WEIGHTS) => {
+            proof_len.max(head + stage_tail_len(s)).checked_sub(SLIR_COMPACT_BYTES)?
+        }
+        (PHASE_VERIFYING, STEP_WEIGHT_FOLD | STEP_INNER_FINAL) => head.max(read(STAGE_WRITTEN)),
+        (PHASE_VERIFYING, _) => head,
+        _ => return None,
+    };
+    Some(limit.min(proof_len))
+}
+
+#[test]
+fn compact_upload_follows_live_storage() {
+    use crate::slab::{
+        STEP_INNER_EQ, STEP_INNER_FINAL, STEP_RING_SWITCH, STEP_SLIR_WEIGHTS, STEP_WEIGHT_FOLD,
+        STEP_WPRG_WEIGHTS,
+    };
+    let mut h = [0; STAGE_STATE_OFF];
+    let head = STAGE_COMPACT_HEAD;
+    let proof = 268890;
+    let tail = 85680;
+    for layout in [COMPACT_SHARED, COMPACT_SHARED_ROOMY] {
+        assert_eq!(compact_size(TIER_EVERYDAY80, layout, proof, tail), Some(STAGE_PAYLOAD_OFF + proof));
+    }
+    assert_eq!(compact_size(TIER_STANDARD128, COMPACT_SHARED, proof, tail), None);
+    assert_eq!(compact_size(TIER_EVERYDAY80, 0, proof, tail), None);
+    assert_eq!(compact_size(TIER_EVERYDAY80, COMPACT_SHARED, proof, 0), None);
+    assert_eq!(compact_size(TIER_EVERYDAY80, COMPACT_SHARED, head, tail), None);
+    assert_eq!(compact_write_limit(&h[..167]), None);
+    h[STAGE_TIER] = TIER_EVERYDAY80;
+    h[STAGE_PROOF_LEN..STAGE_WRITTEN].copy_from_slice(&(proof as u32).to_le_bytes());
+    h[STAGE_TAIL_LEN..STAGE_MERKLE_LVL].copy_from_slice(&(tail as u32).to_le_bytes());
+    h[STAGE_LAYOUT] = COMPACT_SHARED;
+    assert_eq!(stage_tail_len(&h), tail);
+    assert_eq!(compact_write_limit(&h), Some(head));
+    h[STAGE_PHASE] = PHASE_VERIFYING;
+    h[STAGE_ROW_CURSOR..STAGE_PROOF_CURSOR].copy_from_slice(&260u32.to_le_bytes());
+    h[STAGE_CRANK_STEP] = STEP_INNER_EQ;
+    assert_eq!(compact_write_limit(&h), Some(head));
+    h[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
+    assert_eq!(compact_write_limit(&h), Some(head + 260 * 24));
+    let written = (head + 1200) as u32;
+    h[STAGE_WRITTEN..STAGE_ROW_CURSOR].copy_from_slice(&written.to_le_bytes());
+    for step in [STEP_WEIGHT_FOLD, STEP_INNER_FINAL] {
+        h[STAGE_CRANK_STEP] = step;
+        assert_eq!(compact_write_limit(&h), Some(written as usize));
+    }
+    h[STAGE_CRANK_STEP] = STEP_SLIR_WEIGHTS;
+    assert_eq!(compact_write_limit(&h), Some(proof - 512 * 24));
+    h[STAGE_TAIL_LEN..STAGE_LAYOUT].copy_from_slice(&395232u32.to_le_bytes()[..3]);
+    assert_eq!(compact_write_limit(&h), Some(proof));
+    h[STAGE_CRANK_STEP] = STEP_RING_SWITCH;
+    assert_eq!(compact_write_limit(&h), Some(proof));
+    h[STAGE_PHASE] = PHASE_VERIFIED;
+    assert_eq!(compact_write_limit(&h), None);
+}
 
 /// Payload byte offset inside `StageBuffer` for `tier` (`31_272` for `Everyday80`, `60_584` for `Standard128`).
 #[inline]

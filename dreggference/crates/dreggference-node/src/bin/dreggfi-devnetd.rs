@@ -30,6 +30,17 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+// Use the game's actual Q16.16 transition and canonical dungeon hashes at
+// the sponsor boundary. Its public tape opens the run seal's commitment.
+#[cfg(feature = "litesvm-harness")]
+#[path = "../../../../flappy-dreggon/wasm/src/dungeon.rs"]
+pub mod dungeon;
+#[cfg(feature = "litesvm-harness")]
+#[path = "../../../../flappy-dreggon/wasm/src/physics.rs"]
+pub mod physics;
+#[cfg(feature = "litesvm-harness")]
+#[path = "devnet/flappy_payout.rs"]
+mod flappy_payout;
 #[path = "devnet/inference_status.rs"]
 mod inference_status;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -430,7 +441,7 @@ struct PersistedWibeGraduation {
     lease_era: u64,
 }
 
-/// Persisted funded Flappy DREGGon bounty escrow settled via Law #1 Lean-SLBC `FDRP0002` proof
+/// Persisted Flappy challenge and optional local proof acknowledgement
 /// (`POST /v1/flappy/bounty`, `W5_10 #36`, `FD-04`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedFlappyBountyEscrow {
@@ -1340,7 +1351,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 
 fn hex_decode_fixed<const N: usize>(raw: &str) -> Result<[u8; N], String> {
     let s = raw.strip_prefix("0x").unwrap_or(raw);
-    if s.len() != N * 2 {
+    if s.len() != N * 2 || !s.is_ascii() {
         return Err(format!("expected {} hex chars, got {}", N * 2, s.len()));
     }
     let mut out = [0u8; N];
@@ -6515,6 +6526,12 @@ struct DecodedFlappyRunProof {
     proof_bytes_len: usize,
 }
 
+impl DecodedFlappyRunProof {
+    fn claimable(&self) -> bool {
+        self.cleared && self.bounty_enabled && self.bounty_claimable && self.ticks > 0 && self.bounty_amount > 0
+    }
+}
+
 fn decode_flappy_fdrp0002(bytes: &[u8]) -> Result<DecodedFlappyRunProof, String> {
     let mut pos = 0usize;
     let take = |pos: &mut usize, n: usize| -> Result<&[u8], String> {
@@ -6676,11 +6693,9 @@ fn verify_flappy_fdrp0002_proof(
 }
 
 /// `POST /v1/flappy/bounty` (`W5_10 #36`, `FD-01`, `FD-04`):
-/// - `action = "create_escrow"`: register a funded Flappy DREGGon bounty escrow anchored to
-///   `(escrow_id_hex, dungeon_root_hex, prover_pk_commit_hex, bounty_amount)`.
-/// - `action = "claim"` (or default when `proof_hex` is supplied): verify a portable `FDRP0002`
-///   Lean-SLBC `MicroVoleith` proof against the funded escrow, enforce replay-preventing
-///   `bounty_nullifier`, persist settlement, and return confirmation!
+/// - `create_escrow` registers a challenge. This route holds no funds.
+/// - `claim` verifies FDRP0002 and records a local acknowledgement and nullifier.
+///   An independent sponsor must verify the actual wire against its own funded quote.
 fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
     let action = body
         .get("action")
@@ -6787,12 +6802,7 @@ fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, 
     if decoded.bounty_app_tag != expected_escrow_id {
         return (400, json!({"error": "proof bounty_app_tag does not match requested escrow_id_hex"}));
     }
-    if !decoded.cleared
-        || !decoded.bounty_enabled
-        || !decoded.bounty_claimable
-        || decoded.ticks == 0
-        || decoded.bounty_amount == 0
-    {
+    if !decoded.claimable() {
         return (400, json!({"error": "proof does not satisfy cleared & claimable bounty policy"}));
     }
 
@@ -6804,7 +6814,7 @@ fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, 
             .iter()
             .find(|e| e.escrow_id_hex == escrow_id_hex)
         else {
-            return (404, json!({"error": "unknown or unfunded flappy bounty escrow"}));
+            return (404, json!({"error": "unknown flappy bounty registration"}));
         };
         if escrow.claimed {
             return (409, json!({"error": "flappy bounty escrow already claimed"}));
@@ -6825,15 +6835,15 @@ fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, 
     };
 
     if decoded.dungeon_merkle_root != exp_dungeon_root {
-        return (400, json!({"error": "proof dungeon_merkle_root does not match funded escrow"}));
+        return (400, json!({"error": "proof dungeon_merkle_root does not match registered challenge"}));
     }
     if let Some(exp_pk) = exp_pk_opt {
         if decoded.prover_pk_commit != exp_pk {
-            return (400, json!({"error": "proof prover_pk_commit does not match funded escrow"}));
+            return (400, json!({"error": "proof prover_pk_commit does not match registered challenge"}));
         }
     }
     if decoded.bounty_amount != exp_amount {
-        return (400, json!({"error": "proof bounty_amount does not match funded escrow"}));
+        return (400, json!({"error": "proof bounty_amount does not match registered challenge"}));
     }
 
     let (qrom_bits, rbr_bits, bounty_nf) = match verify_flappy_fdrp0002_proof(&decoded) {
@@ -6864,7 +6874,7 @@ fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, 
         return (409, json!({"error": "flappy bounty escrow already claimed"}));
     }
 
-    let claim_tx_id = format!("flappy_bounty_{}", &nf_hex[..16]);
+    let claim_tx_id = format!("flappy_bounty_{nf_hex}");
     st.ledger.flappy_bounties[escrow_idx].claimed = true;
     st.ledger.flappy_bounties[escrow_idx].claim_tx_id = Some(claim_tx_id.clone());
     st.ledger.flappy_bounties[escrow_idx].bounty_nullifier_hex = Some(nf_hex.clone());
@@ -6886,6 +6896,7 @@ fn handle_flappy_bounty(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, 
         200,
         json!({
             "claimed": true,
+            "settlement": "local_acknowledgement_only",
             "claim_tx_id": claim_tx_id,
             "escrow_id_hex": escrow_id_hex,
             "bounty_nullifier_hex": nf_hex,
@@ -7724,6 +7735,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("help");
     let res = match cmd {
+        #[cfg(feature = "litesvm-harness")]
+        "flappy-local-payout" => flappy_payout::replay(&args),
         "init-devnet" => {
             let rpc = flag_val(&args, "--rpc-url").unwrap_or_else(|| DEFAULT_RPC_URL.to_string());
             let state_dir = PathBuf::from(
@@ -9336,6 +9349,9 @@ mod tests {
 
         let (_tmp, state) = test_daemon_state();
         let circ = flappy_run_slbc_circuit();
+        #[cfg(feature = "litesvm-harness")]
+        let dungeon_root = dungeon::builtin_dungeon(0).merkle_root();
+        #[cfg(not(feature = "litesvm-harness"))]
         let dungeon_root = [0x11u8; 32];
         let tape_commit = [0x22u8; 32];
         let causal_root = [0x33u8; 32];
@@ -9498,7 +9514,30 @@ mod tests {
         );
         assert_eq!(st_404, 404);
 
-        // 2. Register funded escrow -> HTTP 200!
+        // Independently approve the recipient before giving the sponsor any proof.
+        // The sponsor pays lamports separately from the quoted micro-DRG.
+        #[cfg(feature = "litesvm-harness")]
+        let (mut game, winner, reward) = {
+            let winner = Keypair::new();
+            let reward = 2_500_000u64;
+            let quote = json!({
+                "escrow_id_hex": hex_encode(&bounty_app_tag),
+                "dungeon_root_hex": hex_encode(&dungeon_root),
+                "prover_pk_commit_hex": hex_encode(&prover_pk_commit),
+                "winner_owner_root_hex": hex_encode(&winner_root),
+                "bounty_note_commitment_hex": hex_encode(&note_cm),
+                "bounty_micro_drg": bounty_amount,
+                "profile_id": MicroVoleithProfile::Fast128.id(),
+                "recipient": winner.pubkey().to_string(),
+                "reward_lamports": reward,
+            });
+            let mut game = flappy_payout::FundedGame::fund(serde_json::from_value(quote).unwrap()).unwrap();
+            assert_eq!(game.bank().remaining(), reward);
+            assert_eq!(game.bank().balance(winner.pubkey()), 0);
+            (game, winner, reward)
+        };
+
+        // 2. Register the challenge with the daemon. This creates no funds.
         let (st_reg, _) = handle_flappy_bounty(
             &state,
             &json!({
@@ -9520,7 +9559,7 @@ mod tests {
         );
         assert_eq!(st_bad, 400);
 
-        // 4. Genuine Lean-SLBC FDRP0002 claim settles -> HTTP 200!
+        // 4. Genuine Lean-SLBC FDRP0002 claim acknowledged locally.
         let (st_ok, resp_ok) = handle_flappy_bounty(
             &state,
             &json!({"action": "claim", "proof_hex": wire_hex}),
@@ -9528,6 +9567,29 @@ mod tests {
         assert_eq!(st_ok, 200, "flappy bounty claim failed: {resp_ok}");
         assert_eq!(resp_ok["claimed"], json!(true));
         assert_eq!(resp_ok["final_score"], json!(final_score));
+        assert_eq!(resp_ok["settlement"], "local_acknowledgement_only");
+
+        #[cfg(feature = "litesvm-harness")]
+        {
+            // The sponsor can reject a bad wire even if handed the daemon's
+            // acknowledgement of a different run. No fee or stake is lost.
+            let initial_fee = game.bank().fees();
+            assert!(game.settle(&serde_json::to_vec(&resp_ok).unwrap(), &[]).is_err());
+            assert!(game.settle(&bad_wire, &[]).is_err());
+            for offset in [9, 204, 212, 244, 276, 308] {
+                let mut changed = wire.clone();
+                changed[offset] ^= 1;
+                assert_eq!(game.settle(&changed, &[]).unwrap_err(), "run does not match funded game");
+            }
+            // This fixture has a genuine seal over synthetic run facts. The
+            // same proof accepted above fails independent physics replay.
+            let tape = vec![0; ticks.div_ceil(8) as usize];
+            let err = game.settle(&wire, &tape).unwrap_err();
+            assert!(err.contains("replay"), "{err}");
+            assert_eq!(game.bank().fees(), initial_fee);
+            assert_eq!(game.bank().remaining(), reward);
+            assert_eq!(game.bank().balance(winner.pubkey()), 0);
+        }
 
         // 5. Replay / double-claim MUST return HTTP 409!
         let (st_dup, _) = handle_flappy_bounty(

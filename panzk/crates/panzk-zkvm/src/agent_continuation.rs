@@ -483,6 +483,8 @@ pub struct PqTlsnHttpsToolSpec {
     pub max_timestamp: u64,
     /// Commitment of the exact HTTP/1.1 request method and target opened from the request record.
     pub request_commitment: [u8; 32],
+    /// Verifier-chosen JSON body with private, possibly repeated string slots.
+    pub request_template: Option<crate::zktls_oracle::PqTlsnJsonTemplate>,
     /// Structural JSON path into the HTTP `200 OK` response body.
     pub json_path: Vec<CaveatJsonSegment>,
     /// Whether `pqtlsn`'s peek-resistant authenticated MPC engine is required.
@@ -504,6 +506,7 @@ impl PqTlsnHttpsToolSpec {
             max_timestamp: self.max_timestamp,
             expected_request_commitment: Some(self.request_commitment),
             request_body_reveal: None,
+            request_template: self.request_template.clone(),
             json_path: self.json_path.clone(),
             expected_value: expected_value.to_vec(),
             require_peek_resistant: self.require_peek_resistant,
@@ -526,7 +529,7 @@ impl PqTlsnHttpsToolSpec {
                 }
             }
         }
-        [
+        let mut out = [
             &self.committee.digest()[..],
             &self.group_policy.tag_bytes(),
             &(self.sni_hostname.len() as u64).to_le_bytes(),
@@ -543,7 +546,11 @@ impl PqTlsnHttpsToolSpec {
                 BinZkProfile::Qrom148 => 2,
             }],
         ]
-        .concat()
+        .concat();
+        if let Some(t) = &self.request_template {
+            out.extend_from_slice(&t.bytes());
+        }
+        out
     }
 }
 
@@ -1478,6 +1485,51 @@ mod tests {
             kernel: pinned::catena_group_delta().unwrap().digest(),
             args: KERNEL_ARGS.to_vec(),
         }
+    }
+
+    #[test]
+    fn pqtlsn_template_survives_suspension_and_evidence_delivery() {
+        use crate::zktls_oracle::tests::pqtlsn::discharge_pqtlsn;
+        let (form_bytes, evidence_bytes, expected) = {
+            let (terms, transcript) = discharge_pqtlsn(ADMIN, 192, panzk_zktls::GROUP_MLKEM1024, false);
+            let spec = ToolCallSpec::PqTlsnHttps(PqTlsnHttpsToolSpec {
+                committee: terms.committee,
+                group_policy: terms.group_policy,
+                sni_hostname: terms.sni_hostname,
+                min_timestamp: terms.min_timestamp,
+                max_timestamp: terms.max_timestamp,
+                request_commitment: terms.expected_request_commitment.unwrap(),
+                request_template: terms.request_template,
+                json_path: terms.json_path,
+                require_peek_resistant: true,
+                max_result_len: 32,
+                profile: terms.profile,
+            });
+            let pending = form(UmemBoundary::genesis([3; 50]), spec, b"private-quote", None);
+            let evidence = ToolEvidence::PqTlsnHttps {
+                transcript: Box::new(transcript),
+                json_value: terms.expected_value,
+            };
+            (pending.to_wire_bytes().unwrap(), evidence.to_wire_bytes().unwrap(), pending.digest())
+        };
+        let mut pending = AgentPendingForm::from_wire_bytes(&form_bytes).unwrap();
+        assert_eq!(pending.digest(), expected);
+        let fill = ToolFill {
+            evidence: ToolEvidence::from_wire_bytes(&evidence_bytes).unwrap(),
+            action: None,
+            resume_tag: Vec::new(), // The host authenticates the owner separately.
+        };
+        let kernels = ToolKernels::new();
+        let outcome = verify_resume(&pending, &fill, &kernels, &caps(), 2).unwrap();
+        assert_eq!(outcome.output, fill.evidence.output_digest());
+        assert_eq!(outcome.debit, 0);
+        assert_ne!(outcome.post_boundary.root(), pending.pre_boundary.root());
+        eprintln!("PQ template form={} evidence={}", form_bytes.len(), evidence_bytes.len());
+
+        let ToolCallSpec::PqTlsnHttps(ref mut https) = pending.spec else { unreachable!() };
+        assert!(https.request_template.take().is_some());
+        assert_ne!(pending.digest(), expected);
+        assert!(verify_resume(&pending, &fill, &kernels, &caps(), 2).is_err());
     }
 
     /// The Catena kernel run on [`KERNEL_ARGS`] and proved for `form`.

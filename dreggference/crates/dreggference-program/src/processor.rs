@@ -100,6 +100,7 @@ pub fn process_instruction(
         cf_ix::CANCEL_OR_RECLAIM_CORECEIPT => Some(cf_accounts::CANCEL_SYSTEM),
         cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => Some(cf_accounts::PAYWORD_SYSTEM),
         cf_ix::EXECUTE_POOL5_JOINSPLIT => Some(cf_accounts::JOINSPLIT_SYSTEM),
+        cf_ix::EXECUTE_POOL5_RFQ => Some(cf_accounts::RFQ_SYSTEM),
         _ => None,
     };
     if let Some(index) = system_index {
@@ -224,6 +225,9 @@ pub fn process_instruction(
         }
         cf_ix::SETTLE_OR_REFUND_POOL5_PAYWORD => {
             coreceipt_flash::settle_or_refund_pool5_payword(program_id, accounts, body)
+        }
+        cf_ix::EXECUTE_POOL5_RFQ => {
+            coreceipt_flash::execute_pool5_rfq(program_id, accounts, body)
         }
         cf_ix::EXECUTE_POOL5_JOINSPLIT => {
             coreceipt_flash::execute_pool5_joinsplit(program_id, accounts, body)

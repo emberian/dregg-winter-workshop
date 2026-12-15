@@ -270,12 +270,24 @@ def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
 /-- Verifier-derived transcript and layout inputs for a registered child opening. -/
 structure OpeningView where
   mode : Nat
-  recursive : Nat
+  secondRoute : Nat
   bits : Nat
   padBits : Nat
   masks : Nat
   rhoCell : Nat
   base : Nat
+  childCops : Nat
+  cumCops : Nat
+  pCops : Nat
+  aUnifOff : Nat
+  start : Nat
+  nClaims : Nat
+
+inductive LeafMode where
+  | transition
+  | upgrade (cmd : Nat)
+  | holPair
+  deriving BEq
 
 abbrev OpeningCheck := OpeningView → (Nat × Nat × Nat × Nat) → List Nat → SP (List Nat)
 
@@ -283,7 +295,7 @@ set_option maxRecDepth 4096 in
 /-- Region 3 (`fp_child_plan_row`, `ncarry = 25`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
-def fpChildPlanRowWith (opening : Option OpeningCheck) (upgradeCmd : Option Nat := none) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
+def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .transition) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
   let selfId ← SP.const 3#64; let spId ← SP.const 2#64
   let cpId ← SP.const 4#64; let sinkId ← SP.const 7#64
@@ -496,17 +508,25 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (upgradeCmd : Option Nat 
     ← SP.isZero (layoutHdr.getD 1 z),
     ← neqWords (layoutHdr.drop 2) [← SP.const 5#64, ← SP.const 0x7972746e65#64, ← SP.const 11#64]]))
   let isStep ← SP.ltu one steps
-  let wantRec ← SP.and isFirst isStep
+  let pair := leafMode == .holPair
+  let wantRec ← if pair then pure z else SP.and isFirst isStep
   let badShape ← SP.xor wantRec recMask
   -- The ordinary transition ABI and the reflected zkLean upgrade
   -- have different entry points. The registered book selects one.
-  let badCount ← match upgradeCmd with
-    | none => do
+  let badCount ← match leafMode with
+    | .transition => do
       SP.mux recMask
         (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
         (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
           ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
-    | some cmd => do
+    | .holPair => do
+      -- Two closed theorem entries with the same binding of the theory.
+      -- Position chooses the transcript program even at identical widths.
+      SP.trapIf (← neqWords [chainMode, steps, nChildren] [one, two, two])
+      orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
+        ← neqWords ((stHdr.drop 13).take 4) cPre,
+        ← neqWords [childEntry, childArg0, childArg1] [z, two, z]]
+    | .upgrade cmd => do
       -- One reflected theorem. Its output is H(bindPre, bindGoal).
       -- Check the entry tuple and bindPre as well as this digest.
       SP.trapIf (← neqWords [chainMode, steps] [one, one])
@@ -515,12 +535,14 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (upgradeCmd : Option Nat 
         ← neqWords [childEntry, childArg0, childArg1]
           [← SP.const 15#64, ← SP.const 10#64, ← SP.const (BitVec.ofNat 64 cmd)]]
   let badMode ← SP.mux sequential (← SP.or badShape badCount) (← SP.neZero childSteps)
-  let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords frontPost cPre)
+  let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords (if pair then frontPre else frontPost) cPre)
   let nextPre ← (List.range 4).mapM fun k => SP.mux isFirst (cPre.getD k z) (frontPre.getD k z)
   let foldPost ← ts12Al (frontPost.getD 0 z) (frontPost.getD 1 z) (frontPost.getD 2 z) (frontPost.getD 3 z)
     (cPost.getD 0 z) (cPost.getD 1 z) (cPost.getD 2 z) (cPost.getD 3 z)
   let nextPost ← (List.range 4).mapM fun k => do
-    SP.mux isFirst (cPost.getD k z) (← SP.mux (← SP.bit0 chainMode) (cPost.getD k z) (foldPost.getD k z))
+    let tail ← if pair then pure (foldPost.getD k z)
+      else SP.mux (← SP.bit0 chainMode) (cPost.getD k z) (foldPost.getD k z)
+    SP.mux isFirst (cPost.getD k z) tail
 
   SP.trapIf (← orAll [← SP.isZero okRec, ← SP.isZero okVpF, ← SP.isZero okStLen,
     badStBytes, badBook, badOutcome, badRecPin, badPlan, badOpen, badChain,
@@ -532,7 +554,8 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (upgradeCmd : Option Nat 
     | none => pure ordinaryAcc
     | some check =>
       check
-        ⟨chainMode, isRec, bitVars, padBits, uw.getD 2 z, rhoCell, batch.getD 11 z⟩
+        ⟨chainMode, (if pair then idx else isRec), bitVars, padBits, uw.getD 2 z,
+          rhoCell, batch.getD 11 z, childCops, cumCops, pCops, aUnifOff, start, nClaims⟩
         (od0,od1,od2,od3) ordinaryAcc
   let nextCops ← SP.add cumCops childCops
   let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nChildren; let fin ← SP.isZero more
