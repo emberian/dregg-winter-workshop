@@ -73,17 +73,12 @@ pub(super) fn process(
                         return Err(BAD);
                     }
                     let rent = Rent::get()?;
-                    let need = rent
-                        .try_minimum_balance(total + LEASE_HEADER - HEADER)?
-                        .saturating_sub(stage.lamports());
-                    let left = reserve.lamports().checked_sub(need).ok_or(STATE)?;
-                    // Avoid leaving sub-rent dust. The entire balance
-                    // returns on close, including any such remainder.
-                    let advance = if left < rent.try_minimum_balance(0)? {
-                        reserve.lamports()
-                    } else {
-                        need
-                    };
+                    let advance = crate::row_service::advance(
+                        reserve.lamports(),
+                        rent.try_minimum_balance(total + LEASE_HEADER - HEADER)?,
+                        stage.lamports(),
+                        rent.try_minimum_balance(0)?,
+                    ).ok_or(STATE)?;
                     move_reserve(
                         id,
                         reserve,

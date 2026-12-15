@@ -23,6 +23,7 @@ pub mod transcript;
 pub mod wire;
 pub mod wprg;
 
+pub mod row_service;
 pub mod row_stage;
 #[cfg(feature = "row-verifier")]
 pub mod row_bank;

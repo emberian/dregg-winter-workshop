@@ -19,9 +19,7 @@ pub const LEASED: usize = 75;
 /// The writer posts this separately from rent. A successful spend
 /// refunds it. After expiry a sweeper earns 15k and the reserve keeps 10k.
 pub const BONDED: u8 = 2;
-pub const WRITER_BOND: u64 = 25_000;
-pub const SWEEP_REWARD: u64 = 15_000;
-const _: () = assert!(SWEEP_REWARD <= WRITER_BOND);
+pub use crate::row_service::{SWEEP_REWARD, WRITER_BOND};
 pub const LENGTH: usize = 76;
 pub const WRITTEN: usize = 80;
 pub const HEADER: usize = 88;
