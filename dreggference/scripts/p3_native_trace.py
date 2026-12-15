@@ -40,6 +40,13 @@ WITNESS = 1 << 17
 CASES = ("transfer", "partial", "withdraw")
 
 
+# Keep the final 16 words of each of the three complete 256-word
+# ordinary blocks available as mask coordinates. Preserve all public
+# words at their original addresses, and the constrained zero at 859.
+HOLES = tuple(i for i in range(768) if i % 256 >= 240)
+RELOCATED = dict(zip(HOLES, range(860, 908), strict=True))
+
+
 def first(p):
     return 0 if p < 42 else 12
 
@@ -64,7 +71,7 @@ def linear(lanes):
 class Plan:
     def __init__(self):
         ports, rows = read()
-        address = {i: START + i for i in range(ZERO + 1)}
+        address = {i: START + RELOCATED.get(i, i) for i in range(ZERO + 1)}
         self.copies = []
         for p, checkpoints in enumerate(ports):
             for k, state in enumerate(checkpoints):
@@ -76,6 +83,9 @@ class Plan:
                         address[i] = here
         self.address = [address[i] for i in range(6176)]
         assert len(set(self.address)) == 6176
+        assert self.address[:44] == list(range(START, START + 44))
+        assert self.address[ZERO] == START + ZERO
+        assert set(self.address).isdisjoint(START + i for i in HOLES)
         assert len(self.copies) == 384
         assert sum(i == START + ZERO for _, i in self.copies) == 344
 

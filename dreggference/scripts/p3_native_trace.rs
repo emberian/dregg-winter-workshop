@@ -65,6 +65,17 @@ pub struct Plan {
     pub words: Vec<[Side; 3]>,
 }
 
+// The final 16 addresses of each complete ordinary block are reserved
+// for hiding. This map leaves the public prefix and zero word unchanged.
+fn ordinary(i: usize) -> usize {
+    let offset = if i < 768 && i % 256 >= 240 {
+        860 + 16 * (i / 256) + (i % 16)
+    } else {
+        i
+    };
+    START + offset
+}
+
 struct Cursor<'a>(&'a [u8]);
 impl Cursor<'_> {
     fn read<const N: usize>(&mut self) -> Result<[u8; N], &'static str> {
@@ -74,7 +85,7 @@ impl Cursor<'_> {
     }
     fn word(&mut self) -> Result<usize, &'static str> {
         let x = u16::from_le_bytes(self.read()?) as usize;
-        if x > START + ZERO {
+        if x >= START + 908 || (x >= START && x % 256 >= 240) {
             return Err("address outside program");
         }
         Ok(x)
@@ -120,7 +131,7 @@ impl Plan {
         let mut address = Vec::with_capacity(TRACE_WORDS);
         for i in 0..TRACE_WORDS {
             let a = c.word()?;
-            if (i <= ZERO && a != START + i) || (i > ZERO && a >= START) {
+            if (i <= ZERO && a != ordinary(i)) || (i > ZERO && a >= START) {
                 return Err("invalid source address");
             }
             address.push(a);
@@ -284,8 +295,16 @@ mod tests {
         let used = plan.used_words();
         assert_eq!(used.len(), GATES);
         assert_eq!(used.iter().filter(|&&x| x).count(), 29060);
-        assert!(used[START..=START + ZERO].iter().all(|&x| x));
-        assert!(used[START + ZERO + 1..].iter().all(|&x| !x));
+        for (i, &live) in used[START..].iter().enumerate() {
+            assert_eq!(live, i < 908 && i % 256 < 240);
+        }
+        assert_eq!(plan.address[ZERO], START + ZERO);
+        for i in 0..44 {
+            assert_eq!(plan.address[i], START + i);
+        }
+        for i in 0..48 {
+            assert_eq!(plan.address[240 + 256 * (i / 16) + i % 16], START + 860 + i);
+        }
         let mut count = 0;
         plan.forms(&[0; 44], |_, _, _, _| count += 1);
         assert_eq!(count, 3 * (25 * 1080 + 2195 + 384 + 45));
