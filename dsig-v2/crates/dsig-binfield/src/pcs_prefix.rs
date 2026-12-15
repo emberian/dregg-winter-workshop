@@ -776,6 +776,10 @@ pub fn commit_prefix_hiding(
 ///
 /// `strip_bits` bounds the number of simultaneously live sponge states (`2^{strip_bits} * ~216 B`;
 /// pass `plan.row_code_bits()` for single-pass encoding or e.g. `14` for `~3.5 MiB` peak sponge RAM).
+/// Each active row is read and encoded once per strip, i.e. `2^(d-s)`
+/// times where `d = plan.row_code_bits()` and `s = strip_bits.clamp(1, d)`.
+/// Repeat reads must return identical words. Use [`commit_prefix_encoded_strips`]
+/// for a pre-encoded, seekable source when rereading or encoding is expensive.
 pub fn commit_prefix_streaming_bounded(
     plan: &PrefixBinPcs,
     row_reader: impl Fn(usize) -> Vec<u64>,
@@ -785,14 +789,59 @@ pub fn commit_prefix_streaming_bounded(
     let m = plan.row_word_vars();
     let rw = plan.row_words();
     let d_row = plan.row_code_bits();
+    let subs = plan.stage1_subspaces();
+    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
+
+    commit_strips(plan, strip_bits, |r_idx, q0, sponges| {
+        let row = row_reader(r_idx);
+        if row.len() != rw {
+            return Err(BinPcsError::Size);
+        }
+        let (_, code) = encode_one_row(&row, d_row, &luts);
+        absorb_strip(sponges, &code[q0..q0 + sponges.len()]);
+        Ok(())
+    })
+}
+
+/// Commit from pre-encoded stage-zero symbols. The source supplies exactly
+/// the requested range for a row in active-row order, e.g. a slice from a
+/// memory map or a read from a private spill file. The caller is responsible
+/// for producing the correct codewords and protecting any hiding state.
+pub fn commit_prefix_encoded_strips<C: AsRef<[GF2_64]>>(
+    plan: &PrefixBinPcs,
+    mut read: impl FnMut(usize, core::ops::Range<usize>) -> Result<C, BinPcsError>,
+    strip_bits: usize,
+) -> Result<BinCommitment, BinPcsError> {
+    plan.validate()?;
+    commit_strips(plan, strip_bits, |r_idx, q0, sponges| {
+        let code = read(r_idx, q0..q0 + sponges.len())?;
+        if code.as_ref().len() != sponges.len() {
+            return Err(BinPcsError::Size);
+        }
+        absorb_strip(sponges, code.as_ref());
+        Ok(())
+    })
+}
+
+fn absorb_strip(sponges: &mut [Sponge], code: &[GF2_64]) {
+    par::for_each_chunk_mut(sponges, 256, |off, chunk| {
+        for (i, sp) in chunk.iter_mut().enumerate() {
+            sp.absorb_u64(code[off + i].0);
+        }
+    });
+}
+
+fn commit_strips(
+    plan: &PrefixBinPcs,
+    strip_bits: usize,
+    mut absorb_row: impl FnMut(usize, usize, &mut [Sponge]) -> Result<(), BinPcsError>,
+) -> Result<BinCommitment, BinPcsError> {
+    let d_row = plan.row_code_bits();
     let n_leaves = 1usize << d_row;
     let strip_bits = strip_bits.min(d_row).max(1);
     let strip_len = 1usize << strip_bits;
     let n_strips = n_leaves / strip_len;
     let l = plan.active_row_count();
-    let subs = plan.stage1_subspaces();
-    let luts: Vec<[[GF2_64; 256]; 4]> = (0..m).map(|s| subs.byte_luts(s)).collect();
-
     let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * n_leaves];
     let mut sponges: Vec<Sponge> = Vec::with_capacity(strip_len);
 
@@ -801,16 +850,7 @@ pub fn commit_prefix_streaming_bounded(
         sponges.clear();
         sponges.resize_with(strip_len, || Sponge::new(12));
         for r_idx in 0..l {
-            let row = row_reader(r_idx);
-            if row.len() != rw {
-                return Err(BinPcsError::Size);
-            }
-            let (_, code) = encode_one_row(&row, d_row, &luts);
-            par::for_each_chunk_mut(&mut sponges, 256, |off, chunk| {
-                for (i, sp) in chunk.iter_mut().enumerate() {
-                    sp.absorb_u64(code[q0 + off + i].0);
-                }
-            });
+            absorb_row(r_idx, q0, &mut sponges)?;
         }
         let leaf_dst = &mut nodes[n_leaves + q0..n_leaves + q0 + strip_len];
         par::for_each_chunk_mut(leaf_dst, 256, |off, chunk| {
@@ -1641,10 +1681,10 @@ pub(crate) fn verify_prefix_core(
     r_full.extend_from_slice(&r_row);
 
     let frob = RingFrobCoeffs::new(&pows);
-    let mut w_eval = BinExt::ZERO;
-    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
-        w_eval ^= frob.eval(&r_full, &z[6..], ep);
-    }
+    let mut w_eval = frob.eval_sum(
+        &r_full,
+        claims.iter().zip(&eta_pows).map(|((z, _), &ep)| (&z[6..], ep)),
+    );
     if let Some(wc) = words {
         w_eval ^= cur_eta * wc.mle(&r_full);
     }
@@ -2259,6 +2299,14 @@ mod tests {
             )
             .unwrap();
             assert_eq!(bounded_comm, comm, "bounded-strip streaming root mismatch");
+            let mut symbols = 0;
+            let cached = commit_prefix_encoded_strips(&plan, |u, strip| {
+                symbols += strip.len();
+                Ok(strip.map(|q| state.stage0_fiber(q)[u]).collect::<Vec<_>>())
+            }, plan.row_code_bits() - 2).unwrap();
+            assert_eq!(symbols, live_rows * plan.row_code_len());
+            assert_eq!(cached, comm);
+            assert_eq!(commit_prefix_encoded_strips(&plan, |_, _| Ok(Vec::<GF2_64>::new()), 1), Err(BinPcsError::Size));
 
             // Verify Stage-1 codeword re-encoding matches direct Stage-0 fiber folding bit-for-bit!
             let r_test: Vec<BinExt> = (0..plan.f0()).map(|_| rand_ext(&mut rng)).collect();

@@ -165,10 +165,16 @@ pub fn keccak_p12(a: &mut State) {
     }
 }
 
+const fn valid_rounds(rounds: usize) -> bool {
+    rounds > 0 && rounds <= 24
+}
+
 /// `Keccak-p[1600, rounds]`: the LAST `rounds` rounds of `Keccak-f[1600]`.
+/// Panics unless `rounds` is in `1..=24`.
 #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32")), inline(never))]
 #[cfg_attr(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "wasm32"), inline)]
 pub fn keccak_p(a: &mut State, rounds: usize) {
+    assert!(valid_rounds(rounds), "invalid Keccak round count");
     count_permutations(rounds, 1);
     for &rc in &RC[24 - rounds..] {
         round(a, rc);
@@ -270,7 +276,9 @@ pub struct Sponge {
 }
 
 impl Sponge {
+    /// Panics for round counts outside the checkpoint format's 1..=24 range.
     pub const fn new(rounds: usize) -> Self {
+        assert!(valid_rounds(rounds), "invalid Keccak round count");
         Self { state: [0; 25], pos: 0, rounds }
     }
 
@@ -283,7 +291,7 @@ impl Sponge {
     /// Restore a [`Sponge`] from `(state, pos, rounds)`; `None` if `pos >= RATE` or `rounds == 0 || rounds > 24`.
     #[inline]
     pub const fn from_raw_parts(state: State, pos: usize, rounds: usize) -> Option<Self> {
-        if pos < RATE && rounds > 0 && rounds <= 24 {
+        if pos < RATE && valid_rounds(rounds) {
             Some(Self { state, pos, rounds })
         } else {
             None
@@ -1028,6 +1036,33 @@ pub fn hash_salted_node(tree_salt: &[u8; 32], node_idx: u64, left: &Digest32, ri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_sponge_round_count_can_be_restored() {
+        for rounds in 1..=24 {
+            let parts = Sponge::new(rounds).raw_parts();
+            let restored = Sponge::from_raw_parts(parts.0, parts.1, parts.2).unwrap();
+            assert_eq!(restored.raw_parts(), parts);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Keccak round count")]
+    fn rejects_zero_rounds() {
+        let _ = Sponge::new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Keccak round count")]
+    fn rejects_excess_rounds() {
+        let _ = Sponge::new(25);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid Keccak round count")]
+    fn rejects_identity_permutation() {
+        keccak_p(&mut [0; 25], 0);
+    }
 
     #[test]
     fn domain_bytes_are_distinct_and_valid() {

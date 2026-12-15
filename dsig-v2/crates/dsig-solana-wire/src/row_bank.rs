@@ -258,6 +258,44 @@ pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -
     Some(phase == 5)
 }
 
+/// Compare the incremental retirement schedule against one dense contraction
+/// after ALL contributors have finished. In particular, no unfinished weight
+/// may be multiplied into the wire residual and then updated later.
+#[test]
+fn staged_bank_matches_dense_contraction() {
+    extern crate std;
+    let data = |n: usize| -> std::vec::Vec<u8> {
+        let mut x = 71u64;
+        (0..n).map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        }).collect()
+    };
+    let (statement, proof, frames) = (data(509), data(23384), data(264 * 64));
+    let mut bank = std::vec![0; SCRATCH];
+    for _ in 0..128 {
+        if bank[CURSOR] == 3 { break; }
+        assert_eq!(step(&statement, &proof, &frames, &mut bank), Some(false));
+    }
+    assert_eq!(bank[CURSOR], 3);
+    let mut dense = bank.clone();
+    for phase in 3..=5 {
+        reduce(phase, &frames, &proof, &mut dense).unwrap();
+        assert_eq!(step(&statement, &proof, &frames, &mut bank), Some(phase == 5));
+        assert_eq!(&bank[40..OUT], &dense[40..OUT]);
+    }
+    let mut expected = get(&dense, 0);
+    for i in 0..SLOTS {
+        if let Some(at) = send(i) {
+            expected ^= get(&dense, i + 1) * lift(&proof, at);
+        }
+    }
+    assert_eq!(get(&bank, 0), wire(expected));
+    assert_eq!(step(&statement, &proof, &frames, &mut bank), None);
+}
+
 /// Differential against the native bank before expanding each coefficient
 /// into five consecutive powers of the tower generator. The export is only
 /// read after deriving the bank from the statement and raw proof.

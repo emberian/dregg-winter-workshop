@@ -84,11 +84,21 @@ fn eq(point: &[F]) -> Vec<F> {
     t
 }
 
-// gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz > /tmp/book.jsp
+// Use the same committed Lean artifact as compile.py, keeping its sparse
+// program entirely out of the dense reference calculation.
 #[test]
-#[ignore = "set RAW_JSP2 to the decompressed Lean port artifact"]
+#[cfg_attr(not(unix), ignore = "set RAW_JSP2 to the decompressed Lean port artifact")]
 fn matches_dense_book() {
-    let book = fs::read(env::var_os("RAW_JSP2").unwrap()).unwrap();
+    let book = if let Some(path) = env::var_os("RAW_JSP2") {
+        fs::read(path).unwrap()
+    } else {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz");
+        let output = std::process::Command::new("gzip").arg("-dc").arg(path).output().unwrap();
+        assert!(output.status.success(), "failed to decompress JSP2");
+        output.stdout
+    };
+    assert_eq!(&book[..4], b"JSP2");
     let statement = data(509);
     let f = data(78 * 64);
     let s = eval(&f, &statement);
@@ -139,14 +149,15 @@ fn matches_dense_book() {
     assert_eq!(c, F::read_le(&s, 40));
     assert_eq!(weight, F::read_le(&s, 80));
     let er = eq(&draws::<12>(&f, 51, 40));
-    let ep = eq(&draws::<19>(&f, 59, 64));
+    // Only the public prefix is consumed. Avoid a 2^19-element table.
+    let ep = draws::<19>(&f, 59, 64);
     let mut target = F::ZERO;
     let mut q = F::ZERO;
     for x in 0..44 * 64 {
         if statement[89 + x / 8] >> (x % 8) & 1 == 1 {
             target ^= er[x]
         }
-        q ^= er[x] * ep[x];
+        q ^= er[x] * eq_at_index_f(&ep, x);
     }
     assert_eq!(target, F::read_le(&s, 120));
     assert_eq!(q, F::read_le(&s, 160));

@@ -50,19 +50,19 @@ pub fn os_entropy() -> std::io::Result<[u8; 32]> {
     Ok(e)
 }
 
-/// Threads for one scoped parallel stage, at most `cap`. Natively the host's available
-/// parallelism (4 when unknown); on shared-memory wasm (`wasm-threads`), `DSIG_THREADS`, which the
-/// browser host sets (1 when unset).
+/// Bound each stage by its work, available CPUs and the workshop's DSIG_THREADS
+/// limit. Shared-memory wasm relies on the browser host to supply the limit.
 #[cfg(any(not(target_arch = "wasm32"), feature = "wasm-threads"))]
 fn scoped_threads(cap: usize) -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     #[cfg(target_arch = "wasm32")]
-    let n = std::env::var("DSIG_THREADS")
+    let n = usize::MAX;
+    let limit = std::env::var("DSIG_THREADS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(1);
-    n.clamp(1, cap.max(1))
+        .unwrap_or(if cfg!(target_arch = "wasm32") { 1 } else { n });
+    n.min(limit).clamp(1, cap.max(1))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -1152,7 +1152,8 @@ pub fn verify_solana_slab_host(vk_payload: &[u8], proved: &ProvedSlab) -> Result
     let payload_off = stage_payload_off_for_tier(tier).ok_or(ERR_PROOF_FORMAT)?;
     let tail_len = vk.wprg.scratch_tail_bytes_for_tier(tier);
     let p = &proved.proof_bytes;
-    let mut stage = vec![0u8; payload_off + p.len() + tail_len];
+    let stage_len = slab_stage_size(tier, 0, p.len(), tail_len).ok_or(ERR_PROOF_FORMAT)?;
+    let mut stage = vec![0u8; stage_len];
     stage[0..8].copy_from_slice(STAGE_MAGIC);
     stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&proved.vk_digest);
     stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&proved.statements_root);
@@ -1285,10 +1286,11 @@ fn prove_batch_with_digest(
     entropy: &[u8; 32],
     vk_digest: Digest,
 ) -> Result<ProvedSlab, SlbcProveError> {
+    const CODE_W_LIMIT: usize = 16 * 1024 * 1024;
     if tier.is_ext3_layout() {
-        prove_solana_slab_batch_tier::<ProverE80>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest)
+        prove_solana_slab_batch_tier::<ProverE80>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest, CODE_W_LIMIT)
     } else {
-        prove_solana_slab_batch_tier::<ProverS128>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest)
+        prove_solana_slab_batch_tier::<ProverS128>(vk, witnesses, pub_words_batch, tier, entropy, vk_digest, CODE_W_LIMIT)
     }
 }
 
@@ -1955,6 +1957,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
     vk_digest: Digest,
+    code_w_limit: usize,
 ) -> Result<ProvedSlab, SlbcProveError> {
     let batch_count = witnesses.len();
     assert_eq!(batch_count, pub_words_batch.len());
@@ -2046,7 +2049,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         // Compute Stage-0 coset codewords and upper Merkle tree ONCE (avoiding 3x LCH butterfly
         // encoding and 2x full Stage-0 Merkle hashing!). When `code_w > 16 MiB` (`S128` at `m=16`),
         // stream `blk_w` (`2.5 MiB`) instead of holding `20 MiB` `code_w` so peak heap stays `< 35 MiB`.
-        let keep_code_w = (1usize << d0) * P::F::BYTES <= 16 * 1024 * 1024;
+        let keep_code_w = (1usize << d0) * P::F::BYTES <= code_w_limit;
         let mut p_m_coeffs = p_m.clone();
         mobius_gf64(&mut p_m_coeffs);
         let mut omega_coeffs = omega.clone();
@@ -3100,17 +3103,40 @@ impl LowerSink for WitnessSolver {
     }
 }
 
+// The standalone API lacks a frozen key. Count auxiliary words by walking the
+// same lowering without materializing rows. Batch proving already has that count.
+struct WitnessSize;
+
+impl LowerSink for WitnessSize {
+    fn flat_row(&mut self, _: &LRow<'_>, _: Option<u32>) -> Result<(), SlbcError> { Ok(()) }
+    fn block_begin(&mut self, _: u32, _: u32) -> Result<(), SlbcError> { Ok(()) }
+    fn block_ref(&mut self, _: BlockRef) -> Result<(), SlbcError> { Ok(()) }
+    fn block_row(&mut self, _: &LRow<'_>, _: Option<u32>) -> Result<(), SlbcError> { Ok(()) }
+    fn block_end(&mut self) -> Result<(), SlbcError> { Ok(()) }
+}
+
 pub fn extend_slbc_witness(slbc: &[u8], lean: &[u64]) -> Result<Vec<u64>, SlbcError> {
     let hdr = SlbcHeader::parse(slbc)?;
     if lean.len() != hdr.num_words {
         return Err(SlbcError::Malformed);
     }
-    let mut w = vec![0u64; 1usize << crate::wprg::MAX_WORD_VARS];
+    let (_, pos) = lower_and_rows(slbc, &hdr, hdr.and_off, hdr.n_and, usize::MAX, &mut WitnessSize)?;
+    let ext_words = lower_tail(slbc, &hdr, pos, &mut WitnessSize)?;
+    solve_slbc_tail(slbc, &hdr, pos, ext_words, lean)
+}
+
+fn solve_slbc_tail(
+    slbc: &[u8], hdr: &SlbcHeader, pos: usize, ext_words: usize, lean: &[u64],
+) -> Result<Vec<u64>, SlbcError> {
+    if lean.len() != hdr.num_words || ext_words < lean.len() {
+        return Err(SlbcError::Malformed);
+    }
+    let mut w = vec![0u64; ext_words];
     w[..lean.len()].copy_from_slice(lean);
     let mut solver = WitnessSolver { w, open: None };
-    let (_, pos) = lower_and_rows(slbc, &hdr, hdr.and_off, hdr.n_and, usize::MAX, &mut solver)?;
-    let ext_words = lower_tail(slbc, &hdr, pos, &mut solver)?;
-    solver.w.truncate(ext_words);
+    if lower_tail(slbc, hdr, pos, &mut solver)? != ext_words {
+        return Err(SlbcError::Malformed);
+    }
     Ok(solver.w)
 }
 
@@ -3160,10 +3186,12 @@ pub fn prove_slbc_for_sbf_with_tier(
     // The encoder has already checked this exact buffer against the canonical lowering.
     let vk = VkView::from_frozen(&vk_payload).ok_or(SlbcError::Malformed)?;
     let s = vk.slbc.ok_or(SlbcError::Malformed)?;
+    // Flat AND rows define no auxiliary words. Find the tail once per batch.
+    let (_, pos) = lower_and_rows(slbc, &s.hdr, s.hdr.and_off, s.hdr.n_and, usize::MAX, &mut WitnessSize)?;
     let mut exts = Vec::with_capacity(b);
     let mut pub_words = Vec::with_capacity(b);
     for (k, lean) in lean_witnesses.iter().enumerate() {
-        let ext = extend_slbc_witness(slbc, lean).map_err(|_| SlbcProveError::Unsatisfied(k))?;
+        let ext = solve_slbc_tail(slbc, &s.hdr, pos, s.ext_words, lean).map_err(|_| SlbcProveError::Unsatisfied(k))?;
         let pubs = (0..s.hdr.n_pub)
             .map(|p| {
                 let w = s.hdr.pub_word(slbc, p);
@@ -3649,6 +3677,18 @@ mod hvzk_tests {
             &[0x91; 32],
         );
         let tape_1 = take_tape();
+        // Exercise the m=16 storage strategy on this small circuit with identical entropy.
+        let streamed = prove_solana_slab_batch_tier::<ProverS128>(
+            VkView::parse(&vk_payload).unwrap(),
+            &[&w_s1],
+            &[&[(2, a & b)]],
+            SolanaSecurityTier::Standard128,
+            &[0x91; 32],
+            vk_digest,
+            0,
+        ).unwrap();
+        assert_eq!(streamed, s128_1);
+        assert_eq!(take_tape(), tape_1);
         assert_eq!(s128_1.security_tier, TIER_STANDARD128);
         assert_eq!(s128_1.proof_bytes[5], TIER_STANDARD128);
         assert_eq!(

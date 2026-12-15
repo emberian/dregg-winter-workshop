@@ -467,7 +467,7 @@ impl LoadedSlabCircuit {
         let instance_reads =
             blocks.iter().flat_map(|b| (0..b.count).flat_map(move |inst| b.reads.iter().map(move |rd| b.inst_read(inst, rd))));
         for (i, rd) in instance_reads.chain(reads).enumerate() {
-            c.lower_read(i, rd);
+            c.lower_read(i, rd)?;
         }
         c.blocks = blocks;
         for batch in &mut c.shout_batches {
@@ -479,14 +479,18 @@ impl LoadedSlabCircuit {
     }
 
     /// Lower read `i` of `allShoutReads` and register it with its table's shared-address batch.
-    fn lower_read(&mut self, i: usize, rd: ReadRow) {
+    fn lower_read(&mut self, i: usize, rd: ReadRow) -> Result<(), SlabCircuitError> {
         let addr = self.slot(rd.addr);
         let vals = rd.vals.into_iter().map(|lin| self.slot(lin)).collect();
         self.reads.push(ShoutRead { table: rd.table, addr, vals });
         match self.shout_batches.iter_mut().find(|batch| batch.table == rd.table) {
             Some(batch) => batch.reads.push(i),
-            None => self.shout_batches.push(ShoutTableBatch { table: rd.table, reads: vec![i], log_n: 1 }),
+            None => {
+                check_wire_count(self.shout_batches.len() + 1, "too many Shout batches for wire format")?;
+                self.shout_batches.push(ShoutTableBatch { table: rd.table, reads: vec![i], log_n: 1 });
+            }
         }
+        Ok(())
     }
 
     /// The number of v2 blocks (`0` for a v1 circuit).
@@ -1135,8 +1139,36 @@ pub fn prove_slab_circuit(
     mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabCircuitProof, SlabCircuitError> {
+    prove_slab_circuit_layout(false, circuit, pub_io, witness, context, profile, mode, rng)
+}
+
+/// Equivalent to [`prove_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
+/// The verifier must select the same layout independently.
+pub fn prove_slab_circuit_tiled(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    rng: &mut XofRng,
+) -> Result<SlabCircuitProof, SlabCircuitError> {
+    prove_slab_circuit_layout(true, circuit, pub_io, witness, context, profile, mode, rng)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_slab_circuit_layout(
+    tiled: bool,
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    witness: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    rng: &mut XofRng,
+) -> Result<SlabCircuitProof, SlabCircuitError> {
     circuit.check_witness(pub_io, witness)?;
-    let plan = circuit.build_plan(pub_io)?;
+    let plan = circuit.build_instance_plan(pub_io, tiled)?;
     let shapes = plan.shapes();
     let statement = circuit.statement_bytes(pub_io, context);
     let data = circuit.fill_table_words(&plan, witness, &statement, rng);
@@ -1177,7 +1209,33 @@ pub fn verify_slab_circuit(
     mode: ZkPcsMode,
     proof: &SlabCircuitProof,
 ) -> Result<(), SlabCircuitError> {
-    let plan = circuit.build_plan(pub_io)?;
+    verify_slab_circuit_layout(false, circuit, pub_io, context, profile, mode, proof)
+}
+
+/// Equivalent to [`verify_slab_circuit`] with [`LoadedSlabCircuit::build_tiled_plan`].
+/// The verifier must select the same layout independently.
+pub fn verify_slab_circuit_tiled(
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    proof: &SlabCircuitProof,
+) -> Result<(), SlabCircuitError> {
+    verify_slab_circuit_layout(true, circuit, pub_io, context, profile, mode, proof)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_slab_circuit_layout(
+    tiled: bool,
+    circuit: &LoadedSlabCircuit,
+    pub_io: &[u64],
+    context: &[u8],
+    profile: BinZkProfile,
+    mode: ZkPcsMode,
+    proof: &SlabCircuitProof,
+) -> Result<(), SlabCircuitError> {
+    let plan = circuit.build_instance_plan(pub_io, tiled)?;
     if proof.mul_proof.is_some() != plan.mul_co.is_some() || proof.shout_proofs.len() != plan.shout_cos.len() {
         return Err(SlabCircuitError::ProofShape);
     }
@@ -1207,6 +1265,15 @@ pub fn verify_slab_circuit(
 
 const BATCH_STATEMENT_TAG: &[u8] = b"dsig-slab/slab-circuit/batch-statement/v1";
 const BATCH_TRANSCRIPT_TAG: &[u8] = b"dsig-slab/slab-circuit/batch-transcript/v1";
+
+// Match both count bounds used by the wire reader. The separate byte cap
+// still depends on the actual opening and cannot be inferred from counts.
+fn check_wire_count(count: usize, reason: &'static str) -> Result<(), SlabCircuitError> {
+    if count > SlabBatchProof::MAX_WIRE_MEMBERS {
+        return Err(SlabCircuitError::Unsupported(reason));
+    }
+    Ok(())
+}
 
 /// One instance of a batch: a circuit, its public words and its transcript context.
 #[derive(Clone, Copy)]
@@ -1277,6 +1344,7 @@ fn batch_prefix(instance: usize) -> String {
 }
 
 fn build_batch_plan<'a>(items: &[SlabBatchItem<'a>]) -> Result<SlabBatchPlan<'a>, SlabCircuitError> {
+    check_wire_count(items.len(), "too many batch members for wire format")?;
     if items.is_empty() {
         return Err(SlabCircuitError::ProofShape);
     }
@@ -1319,6 +1387,7 @@ pub fn prove_slab_circuit_batch(
     mode: ZkPcsMode,
     rng: &mut XofRng,
 ) -> Result<SlabBatchProof, SlabCircuitError> {
+    check_wire_count(items.len(), "too many batch members for wire format")?;
     if witnesses.len() != items.len() {
         return Err(SlabCircuitError::ProofShape);
     }
@@ -1934,6 +2003,16 @@ mod tests {
     }
 
     #[test]
+    fn slab_circuit_wire_count_admission_matches_reader() {
+        for reason in ["too many Shout batches for wire format", "too many batch members for wire format"] {
+            for n in [4095, 4096] {
+                assert_eq!(check_wire_count(n, reason), Ok(()));
+            }
+            assert_eq!(check_wire_count(4097, reason), Err(SlabCircuitError::Unsupported(reason)));
+        }
+    }
+
+    #[test]
     fn slab_circuit_tiled_words_preserve_public_wiring_and_hidden_opening() {
         // Public inputs at the first two words and public output at the final live word.
         let mut b = b"SLBC".to_vec();
@@ -1959,23 +2038,14 @@ mod tests {
         assert_eq!(&data[..6176], &witness);
         assert!(data[6176..].iter().all(|&w| w == 0));
         let profile = BinZkProfile::Standard128;
-        let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-        let mut prover = ZkSlabProver::commit_uniform(
-            plan.layout.clone(), &data, &plan.shapes(), &statement, profile, &mut rng, &mut t,
-        ).unwrap();
-        let rows = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
-        let wiring = prover.run_hidden(&plan.wiring, &mut rng, &mut t).unwrap();
-        let opening = prover.open_uniform(&mut t).unwrap();
-        let check = |p: &SlabCircuitPlan<'_>| {
-            let mut t = BinTranscript::new(TRANSCRIPT_TAG);
-            let mut v = ZkSlabVerifier::new_uniform(p.layout.clone(), &p.shapes(), &opening, &statement, profile, &mut t).unwrap();
-            v.run_hidden(&p.word_co, &rows, &mut t).is_ok()
-                && v.run_hidden(&p.wiring, &wiring, &mut t).is_ok()
-                && v.finish_uniform(&opening, &mut t).is_ok()
-        };
-        assert!(check(&c.build_tiled_plan(&io).unwrap()));
-        assert!(!check(&classic));
-        assert!(!check(&c.build_tiled_plan(&[io[0], io[1], io[2] ^ 1]).unwrap()));
+        let mode = ZkPcsMode::Uniform;
+        let context = b"tiled-words";
+        let proof = prove_slab_circuit_tiled(&c, &io, &witness, context, profile, mode, &mut rng).unwrap();
+        let proof = SlabCircuitProof::from_wire_bytes(&proof.to_wire_bytes()).unwrap();
+        assert_eq!(verify_slab_circuit_tiled(&c, &io, context, profile, mode, &proof), Ok(()));
+        assert!(verify_slab_circuit(&c, &io, context, profile, mode, &proof).is_err());
+        assert!(verify_slab_circuit_tiled(&c, &[io[0], io[1], io[2] ^ 1], context, profile, mode, &proof).is_err());
+        assert!(verify_slab_circuit_tiled(&c, &io, b"wrong context", profile, mode, &proof).is_err());
     }
 
     #[test]

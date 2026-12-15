@@ -37,10 +37,11 @@ pub enum TailError {
     JlTraceMismatch,
 }
 
-/// The honest prover exceeded a bound of the plan: a completeness failure, reported rather than
-/// sent as a proof that would be rejected.
+/// A proving input is incompatible with the plan or exceeds its bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProveError {
+    /// Unsupported plan, input dimensions or quadratic layout.
+    Shape,
     JlProjection { round: usize },
     FinalL2 { norm_sq: u128, bound_sq: u128 },
     FinalWidth,

@@ -359,7 +359,16 @@ impl SvmHarness {
             .unwrap_or_else(|| {
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/deploy/dsig_solana_sbf.so")
             });
-        svm.add_program_from_file(PROGRAM, &path)
+        // Hash and load the same bytes. CI can pin an artifact produced by a
+        // particular source revision, toolchain and feature set.
+        let bytes = std::fs::read(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        let digest = format!("{:x}", Sha256::digest(&bytes));
+        eprintln!("LiteSVM program {} ({} B) sha256={digest}", path.display(), bytes.len());
+        if let Some(pin) = std::env::var_os("DSIG_SOLANA_SBF_SHA256") {
+            assert_eq!(pin.to_str(), Some(digest.as_str()), "unexpected SBF artifact at {}", path.display());
+        }
+        svm.add_program(PROGRAM, &bytes)
             .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
         let writer = payer();
         svm.airdrop(&writer.pubkey(), 20_000_000_000).unwrap();
@@ -966,7 +975,23 @@ fn litesvm_prefunded_vk_stage_and_mmr_initialize_and_finalize() {
         cranks += 1;
         assert!(cranks <= 32, "small proof did not reach PHASE_VERIFIED");
     }
+    // Retain the authenticated header through shrink and retry. Account
+    // separately for the fees charged to the writer on each transaction.
+    let writer = h.writer.pubkey();
+    let before = h.svm.get_account(&stage_pda).unwrap();
+    let keep = h.svm.minimum_balance_for_rent_exemption(STAGE_STATE_OFF);
+    assert!(before.lamports > keep);
+    for refund in [before.lamports - keep, 0] {
+        let balance = h.svm.get_balance(&writer).unwrap();
+        let meta = h.send_with_cu(vec![h.signer(), rw(stage_pda)], vec![OP_SHRINK_VERIFIED], None).0.unwrap();
+        let retained = h.svm.get_account(&stage_pda).unwrap();
+        assert_eq!(retained.data.as_slice(), &before.data[..STAGE_STATE_OFF]);
+        assert_eq!(retained.lamports, keep);
+        assert_eq!(h.svm.get_balance(&writer), Some(balance + refund - meta.fee));
+    }
+    let balance = h.svm.get_balance(&writer).unwrap();
     let finalized = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+    assert_eq!(h.svm.get_balance(&writer), Some(balance + keep - finalized.fee));
     assert_receipt(
         &finalized,
         vk_digest,
@@ -1822,6 +1847,66 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     let fees = bal_before - bal_after;
     assert!(fees < 5_000 * 2 * (write_cus.len() + grows + cranks + 8) as u64, "fees {fees}");
     assert!(fees < stage_rent / 100, "stage rent {stage_rent} must be refunded (spent {fees})");
+
+    // Replay the same proof over a compact account. Only the head may
+    // be written until the verifier retires overlapping scratch.
+    let salt = [54u8; 32];
+    let compact = Address::find_program_address(&[STAGE_SEED, writer_key.as_ref(), &salt], &PROGRAM).0;
+    let proof = &proved.proof_bytes;
+    let mut init = vec![OP_INIT_STAGE];
+    init.extend_from_slice(&salt);
+    init.extend_from_slice(&proved.statements_root);
+    init.extend_from_slice(&proved.batch_count.to_le_bytes());
+    init.push(proved.security_tier);
+    init.extend_from_slice(&(proof.len() as u32).to_le_bytes());
+    init.push(COMPACT_SHARED);
+    h.send_with_cu(vec![h.signer(), ro(vk_pda), rw(compact), ro(SYSTEM)], init, None).0.unwrap();
+    let target = compact_size(proved.security_tier, COMPACT_SHARED, proof.len(), compact_tail_len(&vk_view)).unwrap();
+    assert!(target < full);
+    while h.svm.get_account(&compact).unwrap().data.len() < target {
+        let old = h.svm.get_account(&compact).unwrap().data.len();
+        let mut grow = vec![OP_WRITE_STAGE];
+        grow.extend_from_slice(&u32::MAX.to_le_bytes());
+        h.send_with_cu(vec![h.signer(), rw(compact)], grow, None).0.unwrap();
+        assert!(h.svm.get_account(&compact).unwrap().data.len() > old);
+    }
+    let append = |h: &mut SvmHarness, at: usize, end: usize| {
+        let mut ix = vec![OP_WRITE_STAGE];
+        ix.extend_from_slice(&(at as u32).to_le_bytes());
+        ix.extend_from_slice(&proof[at..end]);
+        h.send_with_cu(vec![h.signer(), rw(compact)], ix, None).0
+    };
+    let mut written = 0;
+    while written < STAGE_COMPACT_HEAD - 1 {
+        let end = (written + MAX_CHUNK_V1).min(STAGE_COMPACT_HEAD - 1);
+        append(&mut h, written, end).unwrap();
+        written = end;
+    }
+    custom(h.freeze_stage(vk_pda, compact).unwrap_err(), ERR_INCOMPLETE_UPLOAD);
+    let err = append(&mut h, written, written + 2).unwrap_err();
+    assert!(matches!(err.err, TransactionError::InstructionError(_, InstructionError::InvalidInstructionData)));
+    append(&mut h, written, written + 1).unwrap();
+    written += 1;
+    h.freeze_stage(vk_pda, compact).unwrap();
+    let mut overlap = false;
+    for _ in 0..=400 {
+        let account = h.svm.get_account(&compact).unwrap();
+        if account.data[STAGE_PHASE] == PHASE_VERIFIED { break; }
+        let limit = compact_write_limit(&account.data).unwrap();
+        assert!(limit >= written);
+        overlap |= limit > STAGE_COMPACT_HEAD && limit < proof.len();
+        while written < limit {
+            let end = (written + MAX_CHUNK_V1).min(limit);
+            append(&mut h, written, end).unwrap();
+            written = end;
+        }
+        h.crank(vk_pda, compact, 1, 0).unwrap();
+    }
+    assert!(overlap);
+    assert_eq!(written, proof.len());
+    let replay = h.finalize_ephemeral_close(compact).unwrap();
+    assert_eq!(replay.return_data.data, meta.return_data.data);
+    assert!(h.svm.get_account(&compact).is_none());
 
     // A tampered proof on the same VK fails closed on-chain.
     let mut bad = proved.proof_bytes.clone();

@@ -68,30 +68,34 @@ pub fn fp_from_small(x: i64) -> Fp {
     Fp::from_canonical(if x >= 0 { m } else { P - m }).expect("|x| < p")
 }
 
+/// Valid digit widths are 2 through 62. A one-bit radix cannot carry
+/// negative inputs to zero, and the positive radix must fit an i64.
 /// One balanced base-`2^bits` digit: `(d, (cur - d) >> bits)` with `d in (-2^(bits-1), 2^(bits-1)]`.
 #[inline(always)]
 pub const fn digit_pow2(cur: i64, bits: u32) -> (i64, i64) {
+    assert!(bits >= 2 && bits <= 62, "balanced digit width must be 2..=62");
     let base = 1i64 << bits;
     let mut rem = cur & (base - 1);
     if rem > (base >> 1) {
         rem -= base;
     }
-    (rem, (cur - rem) >> bits)
+    (rem, (cur >> bits) + (rem < 0) as i64)
 }
 
+/// Requires `2 <= bits <= 62`, as in [`digit_pow2`].
 /// Fewest balanced base-`2^bits` digits covering every centered `Fp61` residue in `[-(p-1)/2, (p-1)/2]`,
 /// together with the exact worst-case squared sum of a single coefficient's digits.
 pub const fn exact_decomp_params(bits: u32) -> (usize, u128) {
+    assert!(bits >= 2 && bits <= 62, "balanced digit width must be 2..=62");
     let half_p = HALF_P as u128;
     let base = 1u128 << bits;
     let digit_max = (base >> 1) - 1;
     let mut d = 1usize;
-    loop {
-        let pow = 1u128 << (bits as usize * d);
-        let cov = digit_max * (pow - 1) / (base - 1);
-        if cov >= half_p {
-            break;
-        }
+    // Evaluate the geometric series incrementally. The closed-form numerator
+    // can exceed u128 even when the coverage itself fits (e.g. bits = 60).
+    let mut coverage = digit_max;
+    while coverage < half_p {
+        coverage = coverage * base + digit_max;
         d += 1;
     }
     let half = 1u128 << (bits - 1);
@@ -104,6 +108,7 @@ pub const fn exact_decomp_params(bits: u32) -> (usize, u128) {
 
 /// Decompose a `Ring71Coeff` into `out.len()` balanced base-`2^bits` digits.
 pub fn decompose_balanced71_into(elem: &Ring71Coeff, bits: u32, out: &mut [Ring71Coeff]) {
+    assert!((2..=62).contains(&bits), "balanced digit width must be 2..=62");
     let limbs = out.len();
     for slot in out.iter_mut() {
         *slot = Ring71Coeff::ZERO;
@@ -1688,6 +1693,34 @@ mod tests {
     use dsig_field::transcript::Transcript;
 
     use super::*;
+
+    #[test]
+    fn balanced_digit_extrema_reconstruct_for_all_supported_widths() {
+        for bits in 2..=62 {
+            let (digits, bound) = exact_decomp_params(bits);
+            let half = 1i64 << (bits - 1);
+            for x in [-(HALF_P as i64), HALF_P as i64, -half, half, half + 1, -1, 0] {
+                if x.unsigned_abs() > HALF_P as u64 { continue; }
+                let mut cur = x;
+                let mut norm = 0;
+                let mut decoded = 0i128;
+                for i in 0..digits {
+                    let (d, next) = digit_pow2(cur, bits);
+                    decoded += (d as i128) << (i * bits as usize);
+                    norm += (d as i128 * d as i128) as u128;
+                    cur = next;
+                }
+                assert_eq!((cur, decoded), (0, x as i128));
+                assert!(norm <= bound);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "balanced digit width")]
+    fn reject_nonterminating_binary_decomposition() {
+        let _ = exact_decomp_params(1);
+    }
 
     fn random(rng: &mut SplitMix64) -> Ring71Coeff {
         Ring71Coeff(core::array::from_fn(|_| rng.fp()))

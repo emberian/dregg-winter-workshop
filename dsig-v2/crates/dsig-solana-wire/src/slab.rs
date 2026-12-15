@@ -2291,7 +2291,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     } else {
         tbl_buckets::<L::F>(vk)
     };
-    let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
+    let row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
 
     let tiles = if tiled::<L>(vk) { &small[..] } else { &[][..] };
     let mut i = row_cursor;
@@ -2475,7 +2475,7 @@ fn crank_wprg_weights<L: TierLayout>(
         rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
     }
 
-    let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
+    let row_end = row_cursor.saturating_add(row_chunk).min(vk.wprg.num_and_rows);
     let mut cache = SmallShiftCache::<L::F>::new();
     let g2 = gamma_word * gamma_word;
     let side_coeffs = [L::F::ONE, gamma_word, g2];

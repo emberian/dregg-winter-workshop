@@ -761,15 +761,27 @@ impl UniformPlan {
     /// Commit `table` (table indices; the caller's words, anything at the plan's): the plan's
     /// words are drawn from `uniform`, one call a word, and the temporary secret `code_order`
     /// buffer is wiped before returning.
-    pub fn commit(&self, table: &[u64], mut uniform: impl FnMut() -> u64) -> (BinCommitment, BinProverState) {
-        assert_eq!(table.len(), 1 << self.params.word_vars, "packed bit word count");
+    pub fn commit(&self, table: &[u64], uniform: impl FnMut() -> u64) -> (BinCommitment, BinProverState) {
+        self.try_commit(table, uniform).expect("invalid uniform plan or packed bit word count")
+    }
+
+    /// Validate an externally supplied plan and the table before drawing
+    /// any uniform words. Only unit tests permit the smaller toy policy.
+    pub fn try_commit(&self, table: &[u64], mut uniform: impl FnMut() -> u64) -> Result<(BinCommitment, BinProverState), BinPcsError> {
+        #[cfg(test)]
+        self.validate_with_min_rows(MIN_UNIFORM_ROWS_TOY)?;
+        #[cfg(not(test))]
+        self.validate()?;
+        if table.len() != 1 << self.params.word_vars {
+            return Err(BinPcsError::Size);
+        }
         let mut code_order = vec![0u64; table.len()];
         for (i, &w) in table.iter().enumerate() {
             code_order[self.code_index(i)] = if self.is_uniform(i) { uniform() } else { w };
         }
         let res = commit(&self.params, &code_order);
         wipe_words_ct(&mut code_order);
-        res
+        Ok(res)
     }
 
     /// Open evaluation claims (points of the table, in table order) and a claim on the table's
@@ -2172,6 +2184,19 @@ mod tests {
                 proof_bytes as f64 / 1024.0,
             );
         }
+    }
+
+    #[test]
+    fn uniform_plan_commit_refuses_invalid_shape_before_randomness() {
+        let plan = UniformPlan::for_slab_128(18, BinTarget::Classical128).unwrap();
+        let data = vec![0; 1 << plan.params.word_vars];
+        let mut bad = plan.clone();
+        bad.uniform_rows = plan.rows() + 1;
+        assert!(bad.try_commit(&data, || panic!("unexpected entropy draw")).is_err());
+        bad = plan.clone();
+        bad.pad_bits = usize::MAX;
+        assert!(bad.try_commit(&data, || panic!("unexpected entropy draw")).is_err());
+        assert!(plan.try_commit(&data[1..], || panic!("unexpected entropy draw")).is_err());
     }
 
     #[test]

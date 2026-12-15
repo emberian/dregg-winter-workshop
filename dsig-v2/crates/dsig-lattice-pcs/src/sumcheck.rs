@@ -772,18 +772,16 @@ fn prove_fastbool_bits_packed<T: WordChannel>(
     }
 
     let (k_mat, mut w_state) = match weights {
-        OpeningWeights::PreparedPointEq { k, lo, hi, slice_sums, .. } => {
-            let k_use = k.min(upper);
-            if k_use == k {
-                (k_use, WState::Factored { k_hi: k, hi, slice_sums, lo })
+        OpeningWeights::PreparedPointEq { point, k, lo, hi, slice_sums } => {
+            if k <= upper {
+                (k, WState::Factored { k_hi: k, hi, slice_sums, lo })
             } else {
-                // Rare small-m case: re-split cleanly at `k_use`.
-                let mut hi_t = hi;
-                let mut ss_t = slice_sums;
-                let k_hi = k;
-                // Keep `k_mat = k_use` by materializing if needed.
-                let _ = (&mut hi_t, &mut ss_t, k_hi);
-                (k, WState::Factored { k_hi: k, hi: hi_t, slice_sums: ss_t, lo })
+                // A prepared opening can be reused with a shallower projection
+                // schedule. Its original slice sums are tied to the old split.
+                let lo = eq_table(&point[..m - upper]);
+                let hi = eq_table(&point[m - upper..]);
+                let slice_sums = dot_lo_bits(words, &lo, upper);
+                (upper, WState::Factored { k_hi: upper, hi, slice_sums, lo })
             }
         }
         OpeningWeights::PointEq(pt) => {
@@ -1169,6 +1167,9 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
             lo: Vec<Ext5>,
             eval_scale: Ext5,
         },
+        // Arbitrary low factors lose the point-EQ recurrence after four
+        // high bits. Materialize the scaled low vector only at that boundary.
+        Split { hi: Vec<Ext5>, slice_sums: Vec<Ext5>, lo: Vec<Ext5> },
         Dense(Vec<Ext5>),
     }
 
@@ -1205,6 +1206,10 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
                 lo,
                 eval_scale: Ext5::ONE,
             }
+        }
+        OpeningWeights::Factored { lo, hi, slice_sums } if hi.len() == 16 => {
+            let slice_sums = slice_sums.unwrap_or_else(|| dot_lo_ternary(pos, neg, &lo, 4));
+            WTernState::Split { hi, slice_sums, lo }
         }
         OpeningWeights::Factored { lo, hi, .. } => {
             // Expand to dense (`Ternary` is opened via `PointEq` in production).
@@ -1315,7 +1320,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
 
         // 2. `c_eval * W * w` at `t in {0, 2, 3, 4}`.
         let eval_pts: [Ext5; 4] = match &w_state {
-            WTernState::PointFactored { hi, slice_sums, .. } => {
+            WTernState::PointFactored { hi, slice_sums, .. } | WTernState::Split { hi, slice_sums, .. } => {
                 let half = hi.len() / 2;
                 let mut acc = [Ext5::ZERO; 4];
                 for i in 0..half {
@@ -1387,7 +1392,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
             pv.truncate(half);
         }
         match &mut w_state {
-            WTernState::PointFactored { hi, slice_sums, .. } => {
+            WTernState::PointFactored { hi, slice_sums, .. } | WTernState::Split { hi, slice_sums, .. } => {
                 fold_msb_in_place(hi, r);
                 fold_msb_in_place(slice_sums, r);
             }
@@ -1420,7 +1425,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
         let is_dense_w = matches!(w_state, WTernState::Dense(_));
         let w_dense_ref: &[Ext5] = match &w_state {
             WTernState::Dense(v) => v,
-            WTernState::PointFactored { .. } => &[],
+            WTernState::PointFactored { .. } | WTernState::Split { .. } => &[],
         };
         let half_len = sw4 * 64;
         let grain4 = (sw4 / (par::threads() * 4)).max(8);
@@ -1485,7 +1490,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
     };
 
     let e3_pts = match &w_state {
-        WTernState::PointFactored { hi, slice_sums, .. } => {
+        WTernState::PointFactored { hi, slice_sums, .. } | WTernState::Split { hi, slice_sums, .. } => {
             debug_assert_eq!(hi.len(), 2);
             let (h0, dh) = (hi[0], hi[1] - hi[0]);
             let (s0, ds) = (slice_sums[0], slice_sums[1] - slice_sums[0]);
@@ -1531,6 +1536,13 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
         WTernState::PointFactored { hi, eval_scale, .. } => {
             *eval_scale = hi[0] + r3 * (hi[1] - hi[0]);
             hi.clear();
+        }
+        WTernState::Split { hi, lo, .. } => {
+            let factor = hi[0] + r3 * (hi[1] - hi[0]);
+            for x in lo.iter_mut() {
+                *x *= factor;
+            }
+            w_state = WTernState::Dense(core::mem::take(lo));
         }
         WTernState::Dense(w_dense) => {
             fold_msb_in_place(w_dense, r3);
@@ -1630,6 +1642,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
                 let es_pts = core::array::from_fn(|pi| *eval_scale * pt_nodes[pts[pi]] * la[pi]);
                 (sqa, es_pts, za)
             }
+            WTernState::Split { .. } => unreachable!("low vector materialized at round four"),
             WTernState::Dense(w_dense) => {
                 if half >= 2048 {
                     let grain_d = (half / (par::threads() * 4)).max(512);
@@ -1739,6 +1752,7 @@ pub(crate) fn prove_ternary_packed<T: WordChannel>(
             WTernState::PointFactored { point, eval_scale, .. } => {
                 *eval_scale *= eq_bit(point[bit_idx], r);
             }
+            WTernState::Split { .. } => unreachable!("low vector materialized at round four"),
             WTernState::Dense(w_dense) => {
                 fold_msb_in_place(w_dense, r);
             }
@@ -2081,6 +2095,18 @@ mod tests {
         assert_eq!(z_fast, z_ref);
         assert_eq!(fin_fast, fin_ref);
 
+        let upper = fb_params.upper_vars();
+        for k in [upper.saturating_sub(1), upper, upper + 1] {
+            if k > m - 6 { continue; }
+            let (_, prepared) = prepare_point_eq_bits(&words, &point, k);
+            let (msgs, z, fin) = prove_opening_sumcheck(
+                &mut Transcript::new(b"sc-pt"), &evals, &packed, prepared, &terms,
+                Some((&fwd, &lambda)), &[],
+            );
+            assert_eq!(msgs, msgs_ref);
+            assert_eq!(z, z_ref);
+            assert_eq!(fin, fin_ref);
+        }
         let (v_final, z_v) = verify_opening_sumcheck(&mut Transcript::new(b"sc-pt"), claim, &msgs_fast);
         assert_eq!(z_v, z_fast);
         let w_lam_z = fwd.cores.eval_weight_at(&lambda, &z_v);
@@ -2203,6 +2229,17 @@ mod tests {
         assert_eq!(z_fast, z_ref);
         assert_eq!(fin_fast, fin_ref);
 
+        let lo: Vec<_> = (0..n/16).map(|_| rng.ext5()).collect();
+        let hi: Vec<_> = (0..16).map(|_| rng.ext5()).collect();
+        let dense: Vec<_> = hi.iter().flat_map(|h| lo.iter().map(move |l| *h * *l)).collect();
+        let (_, factors) = prepare_factored_ternary(&pos, &neg, lo, hi);
+        let factored = prove_opening_sumcheck(
+            &mut Transcript::new(b"sc-fac"), &evals, &packed, factors, &terms, None, &tau,
+        );
+        let expanded = prove_opening_sumcheck_fp_fallback(
+            &mut Transcript::new(b"sc-fac"), &evals, OpeningWeights::Dense(dense), &terms, None, &tau,
+        );
+        assert_eq!(factored, expanded);
         let (v_final, z_v) = verify_opening_sumcheck(&mut Transcript::new(b"sc-trit"), claim, &msgs_fast);
         assert_eq!(z_v, z_fast);
         assert_eq!(terms.summand(fin_fast, eq_eval(&point, &z_v), eq_eval(&tau, &z_v)), v_final);

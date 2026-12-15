@@ -243,8 +243,11 @@ fn eval_schedule_for_tier(
         if b_in_sq >= MAX_BOUND_SQ || b_z_sq >= MAX_BOUND_SQ {
             return None;
         }
-        let num_h = arity * (arity + 1) / 2 - 1;
+        let num_h = arity.checked_mul(arity.checked_add(1)?)? / 2 - 1;
         let (digits, coeff_sq_1) = if commit_t || commit_h {
+            if !(2..=62).contains(&digit_bits) {
+                return None;
+            }
             exact_decomp_params(digit_bits)
         } else {
             (0, 0)
@@ -442,6 +445,30 @@ impl OuterLabPlan {
     /// A round-0 witness/linear form is either `n0` rings or already padded to `arity_0 * bw_0`.
     pub fn round0_len_ok(&self, len: usize) -> bool {
         len == self.n0 || len == self.round0_padded_len()
+    }
+
+    /// Host-only schedules can exceed the fixed SBF cursor. Recompute the
+    /// schedule with its evaluator before allocating a seeded CRS or encoding.
+    pub fn fits_olb1_cursor(&self) -> bool {
+        use crate::outer_lab_nostd::{OLB_MAX_ROUNDS, eval_schedule_nostd};
+        if self.rounds.len() > OLB_MAX_ROUNDS || u32::try_from(self.n0).is_err() {
+            return false;
+        }
+        let mut spec = [(0, false, false, 0); OLB_MAX_ROUNDS];
+        for (dst, r) in spec.iter_mut().zip(&self.rounds) {
+            *dst = (r.arity, r.commit_t, r.commit_h, r.digit_bits);
+        }
+        let Some((pods, _)) = eval_schedule_nostd(
+            self.n0, self.in_bound_sq, &spec[..self.rounds.len()], self.tier,
+        ) else {
+            return false;
+        };
+        self.rounds.iter().zip(&pods).all(|(r, pod)| {
+            r.n_in == pod.n_in as usize && r.bw == pod.bw as usize
+                && r.rank_a == pod.rank_a as usize && r.rank_o == pod.rank_o as usize
+                && r.digit_bits == pod.digit_bits && r.digits == pod.digits as usize
+                && r.in_bound_sq == pod.in_bound_sq() && r.out_bound_sq == pod.out_bound_sq()
+        })
     }
 
     /// Encode the plan descriptor for transcript binding.
@@ -1467,10 +1494,13 @@ pub fn prove_after_round0_jl<T: WordChannel + Clone>(
     mut rhs: Ring71Coeff,
     quad: Option<&OuterQuadClaim>,
 ) -> Result<OuterLabProof, ProveError> {
-    let quad_rt = quad.map(|q| {
+    let quad_rt = if let Some(q) = quad {
+        let rt = QuadRt::new(q, plan).ok_or(ProveError::Shape)?;
         absorb_quad(tr, q);
-        QuadRt::new(q, plan).expect("OuterQuad does not fit the OuterLab plan")
-    });
+        Some(rt)
+    } else {
+        None
+    };
     let mut rounds_out = Vec::with_capacity(plan.rounds.len());
     let mut u_coeff = committed.u_coeff;
     let mut u_ntt = committed.u_ntt;
@@ -1859,7 +1889,12 @@ pub fn prove_outer_lab<T: WordChannel + Clone>(
     mut rhs: Ring71Coeff,
     quad: Option<&OuterQuadClaim>,
 ) -> Result<OuterLabProof, ProveError> {
-    assert!(plan.round0_len_ok(lane.len()), "round-0 lane must have n0 or arity_0 * bw_0 rings");
+    if plan.rounds.is_empty() || crs.rounds.len() != plan.rounds.len()
+        || !plan.round0_len_ok(lane.len()) || !plan.round0_len_ok(witness.len())
+        || quad.is_some_and(|q| !q.quad.fits(plan))
+    {
+        return Err(ProveError::Shape);
+    }
     absorb_outer_statement(crs, plan, &lane, &rhs, tr);
     let committed = commit_round0(crs, plan, tr, witness);
     let (jl0, ws) = prove_round0_jl(plan, tr, &committed, |_| Vec::new())?;
@@ -1945,10 +1980,27 @@ pub fn encode_olb1_payload(
     statement_digest: &[u8; 32],
     rhs: &Ring71Coeff,
     proof: &OuterLabProof,
-) -> Vec<u8> {
-    let proof_bytes = proof.to_bytes();
+) -> Result<Vec<u8>, ProveError> {
+    if proof.rounds.len() != plan.rounds.len() {
+        return Err(ProveError::Shape);
+    }
+    let mut out = olb1_header(plan, crs_seed, lane_seed, statement_digest, rhs)?;
+    out.extend_from_slice(&proof.to_bytes());
+    Ok(out)
+}
+
+fn olb1_header(
+    plan: &OuterLabPlan,
+    crs_seed: &[u8; 32],
+    lane_seed: &[u8; 32],
+    statement_digest: &[u8; 32],
+    rhs: &Ring71Coeff,
+) -> Result<Vec<u8>, ProveError> {
+    if !plan.fits_olb1_cursor() {
+        return Err(ProveError::Shape);
+    }
     let hdr_len = crate::outer_lab_nostd::OLB_HEADER_FIXED_BYTES + 4 * plan.rounds.len();
-    let mut out = Vec::with_capacity(hdr_len + proof_bytes.len());
+    let mut out = Vec::with_capacity(hdr_len);
     out.extend_from_slice(&crate::outer_lab_nostd::OLB_MAGIC);
     out.push(plan.tier as u8);
     out.push(plan.rounds.len() as u8);
@@ -1966,8 +2018,7 @@ pub fn encode_olb1_payload(
         out.push(rp.digit_bits as u8);
     }
     debug_assert_eq!(out.len(), hdr_len);
-    out.extend_from_slice(&proof_bytes);
-    out
+    Ok(out)
 }
 
 /// Seeded `Ring71 OuterLab` prover producing an `OLB1` proof payload verifiable bit-for-bit by
@@ -1980,6 +2031,9 @@ pub fn prove_outer_lab_seeded(
     statement_digest: [u8; 32],
     witness: Vec<Ring71Coeff>,
 ) -> Result<(Ring71Coeff, OuterLabProof, Vec<u8>), ProveError> {
+    if witness.len() != plan.n0 || !plan.fits_olb1_cursor() {
+        return Err(ProveError::Shape);
+    }
     let crs = OuterLabCrs::setup(plan, crs_seed);
     let mut lane = expand_seeded_lane(&lane_seed, &statement_digest, plan.n0);
     let w_ntt: Vec<Ring71Ntt> = witness.iter().map(Ring71Coeff::to_ntt).collect();
@@ -2014,7 +2068,7 @@ pub fn prove_outer_lab_seeded(
         lane[i].add(&comb)
     });
     let proof = prove_after_round0_jl(&crs, plan, &mut tr, committed, jl0, lane, rhs, None)?;
-    let olb1 = encode_olb1_payload(plan, &crs_seed, &lane_seed, &statement_digest, &rhs_orig, &proof);
+    let olb1 = encode_olb1_payload(plan, &crs_seed, &lane_seed, &statement_digest, &rhs_orig, &proof)?;
     Ok((rhs_orig, proof, olb1))
 }
 
@@ -2192,6 +2246,23 @@ mod tests {
     }
 
     #[test]
+    fn host_only_plan_rejected_before_seeded_proving() {
+        let tier = SecurityTier::Everyday80;
+        let plan = OuterLabPlan::from_schedule_for_tier(24, 100, &[(24, false, false, 0)], tier).unwrap();
+        assert!(!plan.fits_olb1_cursor());
+        assert!(matches!(
+            prove_outer_lab_seeded(&plan, [1; 32], [2; 32], [3; 32], vec![Ring71Coeff::ZERO; 24]),
+            Err(ProveError::Shape)
+        ));
+        let mut ok = OuterLabPlan::from_schedule_for_tier(24, 100, &[(4, false, false, 0)], tier).unwrap();
+        assert!(ok.fits_olb1_cursor());
+        ok.rounds[0].rank_a += 1;
+        assert!(!ok.fits_olb1_cursor());
+        assert!(OuterLabPlan::from_schedule_for_tier(24, 100,
+            &[(4, true, false, 1), (2, false, false, 0)], tier).is_none());
+    }
+
+    #[test]
     fn deployed_outer_lab_schedules_nv_16_20_24_match_lean_specs() {
         use crate::params::{AkitaShape, GENERAL_LIMBS};
 
@@ -2329,6 +2400,13 @@ mod tests {
             let s = AkitaShape::with_options(nv, leaf, mask).unwrap();
             let n0 = s.w1_len(s.widest_kind());
             let plan = OuterLabPlan::build(n0, s.w1_bound_sq).unwrap();
+            // Exercise deployed metadata through nv=24. The cursor parser
+            // requires at least one byte beyond the header.
+            let mut header = olb1_header(&plan, &[0; 32], &[1; 32], &[2; 32], &Ring71Coeff::ZERO).unwrap();
+            header.push(0);
+            let (decoded, used) = crate::outer_lab_nostd::parse_olb_header(&header).unwrap();
+            assert_eq!(used + 1, header.len());
+            assert_eq!(decoded.max_lane_rings, plan.rounds.iter().map(|r| r.arity * r.bw).max().unwrap());
             assert_eq!(plan.n0, exp_n0, "{label} nv={nv} n0");
             assert_eq!(plan.in_bound_sq, exp_in_sq, "{label} nv={nv} in_bound_sq");
             assert_eq!(plan.rounds.len(), exp_rounds.len(), "{label} nv={nv} round count");
@@ -2669,6 +2747,15 @@ mod quad_tests {
     fn outer_lab_quad_fits_rejects_bad_patterns() {
         let inst = instance(1600, 1, SecurityTier::Everyday80);
         let q = &inst.quad;
+        for bad in [OuterQuad { groups: 0, ..q.clone() }, OuterQuad { chunk0: q.chunk0 + 1, ..q.clone() }] {
+            let claim = OuterQuadClaim { quad: &bad, weight: inst.weight };
+            let mut tr = Transcript::new(b"bad-layout");
+            let mut untouched = tr.clone();
+            let result = prove_outer_lab(&inst.crs, &inst.plan, &mut tr, inst.u.clone(),
+                inst.lane.clone(), inst.rhs_lin, Some(&claim));
+            assert!(matches!(result, Err(ProveError::Shape)));
+            assert_eq!(tr.challenge_bytes32(), untouched.challenge_bytes32());
+        }
         assert!(!OuterQuad { groups: 0, ..q.clone() }.fits(&inst.plan));
         assert!(!OuterQuad { chunk0: q.chunk0 + 1, ..q.clone() }.fits(&inst.plan));
         assert!(!OuterQuad { chunk0: inst.plan.rounds[0].bw, ..q.clone() }.fits(&inst.plan));

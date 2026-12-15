@@ -1,5 +1,5 @@
 //! Binius64-style 64-bit word bitwise-AND and shift coprocessors ([`WordAndCo`],
-//! [`SimdWordAndCo`], and [`RaggedSimdWordAndCo`]) over a flat CSR [`WordSystem`].
+//! [`SimdWordAndCo`], and [`RaggedSimdWordAndCo`]) over a CSR [`WordSystem`] with optional compact blocks.
 //!
 //! Each row in a [`WordSystem`] enforces `(A(w) & B(w)) ^ C(w) == 0` simultaneously across all 64
 //! bits of committed 64-bit words, where `A`, `B`, `C` are `GF(2)`-linear combinations of shifted
@@ -1248,7 +1248,7 @@ impl WordSystem {
         }
     }
 
-    /// `(A, B, C)` of every lane of a flat system, lane `l` at rows `l << row_vars ..` of each
+    /// `(A, B, C)` of every lane, lane `l` at rows `l << row_vars ..` of each
     /// output (`2^row_vars >= num_rows()`; padding rows zero): lane `l` reads
     /// `seg_words[l * lane_stride ..]`. Batches of 64 lanes ([`Self::eval_lanes_64`]) run in
     /// parallel, each writing its own lanes' rows.
@@ -1259,6 +1259,28 @@ impl WordSystem {
         dsig_field::traffic::stream((num_lanes * lane_stride).min(seg_words.len()) * 8, 3 * total * 8);
         let (mut a, mut b, mut c) = (vec![0u64; total], vec![0u64; total], vec![0u64; total]);
         if m == 0 || num_lanes == 0 {
+            return [a, b, c];
+        }
+        if !self.blocks.is_empty() {
+            let layout = RowLayout::from_system(self);
+            let stride = 1usize << row_vars;
+            assert!(stride >= layout.total_span);
+            let mut jobs: Vec<_> = a.chunks_mut(stride).zip(b.chunks_mut(stride)).zip(c.chunks_mut(stride)).collect();
+            par::for_each_chunk_mut(&mut jobs, 1, |first, part| {
+                for (i, ((oa, ob), oc)) in part.iter_mut().enumerate() {
+                    let start = (first + i) * lane_stride;
+                    let words = &seg_words[start..start + lane_stride];
+                    layout.visit_active(self, |row, src| {
+                        let [x, y, z] = match src {
+                            Some((blk, r, t)) => blk.eval_instance_row(r, t, words),
+                            None => self.eval_flat_row(row - layout.flat_base, words),
+                        };
+                        oa[row] = x;
+                        ob[row] = y;
+                        oc[row] = z;
+                    });
+                }
+            });
             return [a, b, c];
         }
         let span = 64 << row_vars;
@@ -2190,6 +2212,22 @@ struct RowLayout {
 }
 
 impl RowLayout {
+    // A template and its instance axis both have independent padding.
+    // Use the same placement for the lane values and the active-row weight.
+    fn visit_active(&self, sys: &WordSystem, mut emit: impl FnMut(usize, Option<(&UniformWordBlock, usize, usize)>)) {
+        for bp in &self.blocks {
+            let blk = &sys.blocks[bp.block_idx];
+            for r in 0..blk.count {
+                for t in 0..blk.template_rows() {
+                    emit(bp.row_base | (r << bp.tpl_vars) | t, Some((blk, r, t)));
+                }
+            }
+        }
+        for i in 0..sys.consts.len() {
+            emit(self.flat_base + i, None);
+        }
+    }
+
     fn try_from_system(sys: &WordSystem) -> Result<Self, WordOpsError> {
         let f = sys.consts.len();
         if sys.blocks.is_empty() {
@@ -2743,13 +2781,74 @@ pub(crate) fn accumulate_step_weights_sides(
     }
 }
 
+/// A 40-byte coefficient per padded word per operation is prohibitive on sparse systems.
+/// Promote only when at least one eighth of a row was touched. Keep dense arithmetic on
+/// the common high-occupancy rows, including the vectorized final contraction.
+enum WordCoefficients {
+    Sparse(std::collections::BTreeMap<usize, BinExt>),
+    Dense(Vec<BinExt>),
+}
+
+impl WordCoefficients {
+    fn accumulate(&mut self, word: usize, c: BinExt, width: usize) {
+        match self {
+            Self::Dense(row) => row[word] ^= c,
+            Self::Sparse(row) => {
+                *row.entry(word).or_insert(BinExt::ZERO) ^= c;
+                if row.len() >= width.div_ceil(8) {
+                    let mut dense = vec![BinExt::ZERO; width];
+                    for (&w, &v) in row.iter() {
+                        dense[w] = v;
+                    }
+                    *self = Self::Dense(dense);
+                }
+            }
+        }
+    }
+
+    fn for_nonzero(&self, mut visit: impl FnMut(usize, BinExt)) {
+        match self {
+            Self::Dense(row) => {
+                for (i, &v) in row.iter().enumerate() {
+                    if v != BinExt::ZERO { visit(i, v); }
+                }
+            }
+            Self::Sparse(row) => {
+                for (&i, &v) in row {
+                    if v != BinExt::ZERO { visit(i, v); }
+                }
+            }
+        }
+    }
+
+    fn bit_map(&self, lo: usize, take: usize) -> Option<WordBitMap> {
+        let mut wts = [BinExt::ZERO; 64];
+        match self {
+            Self::Dense(row) => wts[..take].copy_from_slice(&row[lo..lo + take]),
+            Self::Sparse(row) => {
+                for (&w, &v) in row.range(lo..lo + take) {
+                    wts[w - lo] = v;
+                }
+            }
+        }
+        wts.iter().any(|&v| v != BinExt::ZERO).then(|| WordBitMap::new(&wts))
+    }
+
+    fn add_scaled(&self, factor: BinExt, dest: &mut [BinExt]) {
+        match self {
+            Self::Dense(row) => mul_add_slice(factor, row, dest),
+            Self::Sparse(_) => self.for_nonzero(|w, c| dest[w] ^= factor * c),
+        }
+    }
+}
+
 /// Coalesced rank-1 shift factorization of `W_step(j, w)` (`j in 0..64`, `w in 0..2^wv`):
 /// `W_step(j, w) = sum_{oi} p_ops[oi][j] * q_ops[oi][w]`.
 struct FactoredWordWeights {
     /// Per distinct `ShiftOp`: 64-entry bit-profile `P_op[src_bit] = sum_{op.src_bit(dst) == src} eq_r_j[dst]`.
     p_ops: Vec<[BinExt; 64]>,
     /// Per distinct `ShiftOp`: length-`2^wv` word coefficient vector `Q_op[w]`.
-    q_ops: Vec<Vec<BinExt>>,
+    q_ops: Vec<WordCoefficients>,
     /// Per word `w`: sparse list of `(op_idx, coeff)` with `coeff != 0`.
     word_terms: Vec<Vec<(usize, BinExt)>>,
 }
@@ -2760,6 +2859,7 @@ fn factor_word_step_weights(
     r_i: &[BinExt],
     scale_data: BinExt,
     gamma: BinExt,
+    transpose: bool,
 ) -> FactoredWordWeights {
     let layout = RowLayout::from_system(sys);
     let g1 = scale_data * gamma;
@@ -2768,9 +2868,9 @@ fn factor_word_step_weights(
 
     let mut op_index: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
     let mut p_ops: Vec<[BinExt; 64]> = Vec::new();
-    let mut q_ops: Vec<Vec<BinExt>> = Vec::new();
+    let mut q_ops: Vec<WordCoefficients> = Vec::new();
 
-    let mut get_op_idx = |packed_op: u32, op: ShiftOp, q_ops: &mut Vec<Vec<BinExt>>| -> usize {
+    let mut get_op_idx = |packed_op: u32, op: ShiftOp, q_ops: &mut Vec<WordCoefficients>| -> usize {
         if let Some(&idx) = op_index.get(&packed_op) {
             return idx;
         }
@@ -2783,7 +2883,7 @@ fn factor_word_step_weights(
             }
         }
         p_ops.push(p);
-        q_ops.push(vec![BinExt::ZERO; num_words]);
+        q_ops.push(WordCoefficients::Sparse(Default::default()));
         idx
     };
 
@@ -2801,7 +2901,7 @@ fn factor_word_step_weights(
                 }
                 for &term in sys.row_terms(i, side) {
                     let oi = get_op_idx(term.op, term.shift_op(), &mut q_ops);
-                    q_ops[oi][term.word_index()] ^= coeff;
+                    q_ops[oi].accumulate(term.word_index(), coeff, num_words);
                 }
             }
         }
@@ -2850,7 +2950,7 @@ fn factor_word_step_weights(
                     let w_idx = off + r * stride;
                     for &(oi, c) in &ref_terms[code] {
                         if c != BinExt::ZERO {
-                            q_ops[oi][w_idx] ^= s * c;
+                            q_ops[oi].accumulate(w_idx, s * c, num_words);
                         }
                     }
                 }
@@ -2858,15 +2958,14 @@ fn factor_word_step_weights(
         }
     }
 
-    let mut word_terms: Vec<Vec<(usize, BinExt)>> = vec![Vec::new(); num_words];
-    for (oi, qv) in q_ops.iter().enumerate() {
-        for (w, &c) in qv.iter().enumerate() {
-            if c != BinExt::ZERO {
-                word_terms[w].push((oi, c));
-            }
+    // Only the word-outer SIMD path needs the transpose.
+    let mut word_terms = Vec::new();
+    if transpose {
+        word_terms.resize_with(num_words, Vec::new);
+        for (oi, qv) in q_ops.iter().enumerate() {
+            qv.for_nonzero(|w, c| word_terms[w].push((oi, c)));
         }
     }
-
     FactoredWordWeights { p_ops, q_ops, word_terms }
 }
 
@@ -3944,7 +4043,8 @@ fn prove_word_inner_factored(
 ) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
     let wv = sys.transparent_word_vars();
     let num_words = 1usize << wv;
-    let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma);
+    let transpose = eq_rho_lane.is_some_and(|lanes| lanes.len() >= num_words);
+    let factored = factor_word_step_weights(sys, eq_r_j, r_i, scale_data, gamma, transpose);
     let k_op = factored.p_ops.len();
 
     // Step 1: Build 64-entry bit profiles `s_ops[0..k_op]` with zero `64 * num_words` allocation.
@@ -3971,13 +4071,7 @@ fn prove_word_inner_factored(
                     }
                     transpose64(&mut planes);
                     for oi in 0..k_op {
-                        let slice = &factored.q_ops[oi][lo..lo + take];
-                        if slice.iter().all(|&v| v == BinExt::ZERO) {
-                            continue;
-                        }
-                        let mut wts = [BinExt::ZERO; 64];
-                        wts[..take].copy_from_slice(slice);
-                        let map = WordBitMap::new(&wts);
+                        let Some(map) = factored.q_ops[oi].bit_map(lo, take) else { continue };
                         let dst = &mut s_all[oi];
                         for c in 0..8usize {
                             let chunk: &[u64; 8] = planes[8 * c..8 * c + 8].try_into().unwrap();
@@ -4004,11 +4098,8 @@ fn prove_word_inner_factored(
                             let take = (num_words - lo).min(64);
                             let mut out = Vec::new();
                             for oi in 0..k_op {
-                                let slice = &factored.q_ops[oi][lo..lo + take];
-                                if slice.iter().any(|&v| v != BinExt::ZERO) {
-                                    let mut wts = [BinExt::ZERO; 64];
-                                    wts[..take].copy_from_slice(slice);
-                                    out.push((oi, WordBitMap::new(&wts)));
+                                if let Some(map) = factored.q_ops[oi].bit_map(lo, take) {
+                                    out.push((oi, map));
                                 }
                             }
                             out
@@ -4169,7 +4260,7 @@ fn prove_word_inner_factored(
     for (oi, pv) in p_vecs.iter().enumerate() {
         let p0 = pv[0];
         if p0 != BinExt::ZERO {
-            mul_add_slice(p0, &factored.q_ops[oi], &mut w_word);
+            factored.q_ops[oi].add_scaled(p0, &mut w_word);
         }
     }
 
@@ -4793,9 +4884,6 @@ impl<'a> SimdWordAndCo<'a> {
     /// [`Self::new`] for a system the caller's transcript has already bound: `bind` absorbs its
     /// label and no digest, and the system is not hashed ([`WordAndCo::bound`]).
     pub fn bound(layout: &Layout, name: &str, system: &'a WordSystem, lane_vars: usize) -> Result<Self, WordOpsError> {
-        if !system.blocks.is_empty() {
-            return Err(WordOpsError::Segment);
-        }
         system.validate()?;
         let seg = layout.id(name).ok_or(WordOpsError::Segment)?;
         if layout.segment(seg).vars != system.simd_segment_vars(lane_vars) {
@@ -4903,10 +4991,11 @@ impl Coprocessor for SimdWordAndCo<'_> {
             let eq_tau_i = eq_table(&tau_i);
             let eq_tau_l = eq_table(&tau_l);
             let mut e_rows = vec![BinExt::ZERO; total_row_words];
+            let layout = RowLayout::from_system(self.system);
             for (l, &etl) in eq_tau_l.iter().enumerate() {
-                for (dst, &eti) in e_rows[l << rv..(l << rv) + m].iter_mut().zip(&eq_tau_i) {
-                    *dst = etl * eti;
-                }
+                layout.visit_active(self.system, |row, _| {
+                    e_rows[(l << rv) + row] = etl * eq_tau_i[row];
+                });
             }
             RowWeight::Table(e_rows)
         };
@@ -4986,7 +5075,7 @@ impl Coprocessor for SimdWordAndCo<'_> {
 // ------------------------------------------------------------------------------------------------
 
 /// Region descriptor for [`RaggedSimdWordAndCo`], pairing a committed spine segment [`SegId`],
-/// `lane_vars` (`B_m = 2^lane_vars` lanes), and its flat CSR [`WordSystem`].
+/// `lane_vars` (`B_m = 2^lane_vars` lanes), and its CSR [`WordSystem`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RaggedRegionSpec<'a> {
     pub seg: SegId,
@@ -5128,9 +5217,6 @@ impl<'a> RaggedSimdWordAndCo<'a> {
         let mut desc_bytes = Vec::with_capacity(8 + regions.len() * 48);
         desc_bytes.extend_from_slice(&(regions.len() as u64).to_le_bytes());
         for r in regions {
-            if !r.system.blocks.is_empty() {
-                return Err(WordOpsError::Segment);
-            }
             r.system.validate()?;
             let sv = r.segment_vars();
             let ov = r.outer_vars();
@@ -5290,6 +5376,8 @@ impl Coprocessor for RaggedSimdWordAndCo<'_> {
             packed_regions.push(OuterRegion {
                 w_m,
                 weight,
+                // Ragged verification uses the full equality polynomial.
+                // eval_lane_rows puts zero in all three sides of every padding row.
                 rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()),
                 a_words,
                 b_words,
@@ -5413,8 +5501,8 @@ pub struct RaggedDeferredAdvice {
 
 impl RaggedSimdWordAndCo<'_> {
     /// Precompute `(wiring_matrix_id, const_matrix_id)` for each region in `self.regions`.
-    /// A recursive verifier computes these once from the book and passes them to
-    /// [`Self::verify_deferred`], avoiding per-proof hashing or matrix evaluation.
+    /// These IDs name matrix obligations. [`Self::verify_deferred`] checks their order
+    /// against the current systems before touching the transcript or accumulator.
     pub fn matrix_ids(&self) -> Vec<(dsig_binfield::BinDigest, dsig_binfield::BinDigest)> {
         self.regions
             .iter()
@@ -5521,12 +5609,14 @@ impl RaggedSimdWordAndCo<'_> {
         acc: &mut dyn crate::carried_public::DeferredPublicEval,
         t: &mut BinTranscript,
     ) -> Result<Vec<Claim>, WordOpsError> {
+        if region_ids.len() != self.regions.len() || self.matrix_ids().as_slice() != region_ids {
+            return Err(WordOpsError::ProofShape);
+        }
         let (tau, alpha_pow) = self.bind(layout, &mut PublicHeader::new(t))?;
         let k_reg = self.regions.len();
         if proof.finals.len() != k_reg
             || proof.inners.len() != k_reg
             || proof.seg_vals.len() != k_reg
-            || region_ids.len() != k_reg
             || advice.regions.len() != k_reg
         {
             return Err(WordOpsError::ProofShape);
@@ -5778,6 +5868,74 @@ mod tests {
         let mut tv2 = BinTranscript::new(b"test-word-and-plain-bad");
         let mut sv2 = SlabVerifier::new(layout, &bad_opening.commitment, BinTarget::Classical128, b"st", &mut tv2).unwrap();
         assert_eq!(sv2.run(&co, &bad_proof, &mut tv2), Err(SlabError::Coprocessor(WordOpsError::OuterFinal)));
+    }
+
+    #[test]
+    fn sparse_shift_rows_stay_sparse_and_match_dense() {
+        let mut sys = WordSystem::new(1 << 16);
+        for i in 0..64 {
+            sys.push_lin(&WordLin::shifted(i * 1024, ShiftOp::Rotr64(i as u8)), &WordLin::from_const(0), &WordLin::from_const(0));
+        }
+        let beta = BinExt([dsig_binfield::GF2_64(2); 5]);
+        let weights = factor_word_step_weights(
+            &sys, &[BinExt::ONE; 64], &vec![beta; sys.transparent_row_vars()],
+            BinExt::ONE, BinExt::ONE, false,
+        );
+        assert_eq!(weights.q_ops.len(), 64);
+        assert!(weights.word_terms.is_empty());
+        assert!(weights.q_ops.iter().all(|q| matches!(q, WordCoefficients::Sparse(_))));
+        let mut row = WordCoefficients::Sparse(Default::default());
+        let mut dense = vec![BinExt::ZERO; 128];
+        for i in 0..64 {
+            let j = i * 7 % 128;
+            row.accumulate(j, BinExt::ONE, 128);
+            dense[j] ^= BinExt::ONE;
+            let mut got = vec![BinExt::ZERO; 128];
+            row.add_scaled(BinExt::ONE, &mut got);
+            assert_eq!(got, dense);
+        }
+        assert!(matches!(row, WordCoefficients::Dense(_)));
+    }
+
+    #[test]
+    fn compact_lane_rows_match_flat_and_verify() {
+        let mut compact = WordSystem::new(6);
+        let mut block = UniformWordBlock::new(3, 7, vec![
+            WordBlockRef::Affine { off: 0, stride: 2 },
+            WordBlockRef::Index,
+            WordBlockRef::Affine { off: 1, stride: 2 },
+        ]);
+        block.push_lin(&WordLin::word(0), &WordLin::word(1), &WordLin::word(2));
+        compact.push_block(block);
+        let mut flat = WordSystem::new(6);
+        for r in 0..3 {
+            flat.push_lin(&WordLin::word(2*r), &WordLin::from_const(7+r as u64), &WordLin::word(2*r+1));
+        }
+        let mut rng = XofRng::from_seed([0x69; 32]);
+        for lv in [0, 4, 8] {
+            let layout = Layout::new(&[("co", compact.simd_segment_vars(lv))]).unwrap();
+            let mut table = vec![0; layout.words()];
+            for lane in table.chunks_mut(8) {
+                for r in 0..3 {
+                    lane[2*r] = rng.next_u64();
+                    lane[2*r+1] = lane[2*r] & (7+r as u64);
+                }
+            }
+            let rows = |sys: &WordSystem| sys.eval_lane_rows(&table, 8, 1 << lv, sys.transparent_row_vars());
+            assert_eq!(rows(&compact), rows(&flat));
+            let bits = Bits { layout: &layout, words: &table };
+            let tr = || BinTranscript::new(b"compact-lanes");
+            let prove = |sys: &WordSystem, rng: &mut XofRng| {
+                let co = SimdWordAndCo::bound(&layout, "co", sys, lv).unwrap();
+                let (proof, claims) = co.prove(&bits, rng, &mut tr()).unwrap();
+                assert_eq!(co.verify(&layout, &proof, &mut tr()).unwrap(), claims);
+                let ragged = RaggedSimdWordAndCo::bound(&layout, &[RaggedRegionSpec::new(SegId(0), lv, sys)]).unwrap();
+                let (rp, rc) = ragged.prove(&bits, rng, &mut tr()).unwrap();
+                assert_eq!(ragged.verify(&layout, &rp, &mut tr()).unwrap(), rc);
+                (proof, claims, rp, rc)
+            };
+            assert_eq!(prove(&compact, &mut rng), prove(&flat, &mut rng));
+        }
     }
 
     #[test]
