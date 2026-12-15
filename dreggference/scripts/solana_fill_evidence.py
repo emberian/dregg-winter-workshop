@@ -175,9 +175,11 @@ def manual_mining(rpc):
 
 def generate(out, position=0, anvil_port=None, *, order=None, payout=None, delivery=None,
              delayed=False, legacy=False, before=2, between=1, publish_each=False,
-             osaka=local_osaka):
+             osaka=local_osaka, history_links=0, history_transfers=False):
     if not __debug__:
         raise RuntimeError("Evidence generation requires assertions enabled")
+    if not 0 <= history_links <= 64:
+        raise ValueError("History requires at most 64 descendants")
     if not 0 <= position <= 4096:
         raise ValueError("Rehearsal limits the number of local deposits to 4096")
     if not 1 <= before <= 256 or not 1 <= between <= 256:
@@ -254,6 +256,32 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
             pin = raw(b["hash"]) + prefix[96:104] + raw(vault) + digest(code)
             return b, h, pin
 
+        def retain(name):
+            if not history_links:
+                return
+            # This private process controls the fork. Keep the retained hash
+            # and number separate from the untrusted header responses.
+            if history_transfers:
+                start = int(rpc("eth_getBlockByNumber", "latest", False)["timestamp"], 16)
+                for i in range(1, history_links + 1):
+                    rpc("evm_setNextBlockTimestamp", start + i * 12)
+                    sent = mine_ordered(rpc, sender, [(peer, word(i), i)], gas="0x10000")
+                    receipts = rpc("eth_getBlockReceipts", "latest")
+                    assert [r["transactionHash"] for r in receipts] == list(sent)
+                    assert receipts[0]["status"] == "0x1"
+            else:
+                rpc("anvil_mine", hex(history_links), "0xc")
+            tip = rpc("eth_getBlockByNumber", "latest", False)
+            height = int(tip["number"], 16)
+            reader = out / "reader"
+            reader.mkdir(exist_ok=True)
+            (reader / name).write_bytes(raw(tip["hash"]) + height.to_bytes(8, "big"))
+            archive = out / "archive" / name
+            archive.mkdir(parents=True, exist_ok=True)
+            for i in range(history_links):
+                b = rpc("eth_getBlockByNumber", hex(height - i), False)
+                (archive / str(i)).write_bytes(header(b))
+
         def witness(block, slot):
             proof = rpc("eth_getProof", vault, ["0x" + slot.hex()], block["number"])
             assert raw(proof["codeHash"]) == digest(code)
@@ -302,6 +330,7 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
             with fork(rpc):
                 empty_case("at-expiry", expiry, 0)
                 empty_case("empty", expiry + 1, 0)
+                retain("empty")
             # Explicitly leave the fork's future clock. Anvil can otherwise
             # mine several consecutive blocks with the same wall-clock second.
             if not fixture:
@@ -352,9 +381,10 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
             print(tag.decode(), "fill", fill_block["hash"], fi, "publication", b["hash"], ci,
                   "gas", [int(r["gasUsed"], 16) for r in (fr, cr)], "bytes", len(bundle))
 
-            # Leave the caller's chain at the actual publication checkpoint.
+            # Capture the control before advancing beyond publication.
             with fork(rpc):
                 empty_case("already-filled", max(expiry, published) + 1, 1)
+            retain("fill")
 
 
 if __name__ == "__main__":
@@ -369,5 +399,7 @@ if __name__ == "__main__":
     parser.add_argument("--before", type=int, default=2, help="Transfers before the fill")
     parser.add_argument("--between", type=int, default=1, help="Transfers before publication")
     parser.add_argument("--delayed", action="store_true", help="Publish in the next block")
+    parser.add_argument("--history-transfers", action="store_true", help="Mine an unrelated transfer in every descendant")
+    parser.add_argument("--history-links", type=int, default=0, help="Retain a later checkpoint on each local branch")
     parser.add_argument("--legacy", action="store_true", help="Replay DRGFEV01/02 fixture layout")
     generate(**vars(parser.parse_args()))

@@ -113,18 +113,37 @@ async function settle({request, first, scope, rpc, port, position, delivery}) {
     const approved = join(directory, "approved.bin");
     writeFileSync(approved, order);
     const generator = fileURLToPath(new URL("../../scripts/solana_fill_evidence.py", import.meta.url));
+    const links = Number(process.env.SOLANA_HISTORY_LINKS ?? 64);
+    assert.ok(Number.isInteger(links) && links >= 0 && links <= 64);
+    const transfers = process.env.SOLANA_HISTORY_EMPTY !== "1";
     execFileSync("python3", ["-B", generator, directory, "--order", approved,
       "--position", String(position), "--anvil-port", String(port), "--payout", payout,
-      "--delivery", String(delivery), "--delayed"], {stdio:"inherit"});
-    const evidence = ["pin", "fill", "empty-pin", "empty"].map(name =>
-      readFileSync(join(directory, name + ".bin")).toString("hex"));
-    // Bind the paid branch to the actual publication block and pinned vault runtime.
+      "--delivery", String(delivery), "--delayed", "--history-links", String(links),
+      ...(transfers ? ["--history-transfers"] : [])], {stdio:"inherit"});
+    // The paying branch reads its own head from the running bank before
+    // opening the archive. The gap branch is a discarded local test fork.
     const head = await rpc("eth_getBlockByNumber", "latest", false);
     const code = readFileSync(new URL("../../evm/artifacts/DreggFiVault.bin", import.meta.url));
     assert.equal(await rpc("eth_getCode", "0x" + vault, head.number), "0x" + code.toString("hex"));
-    const pin = head.hash.slice(2) + field(96,124) + Buffer.from(keccak_256(code)).toString("hex");
-    assert.equal(evidence[0], pin);
-    bank.stdin.end("claim " + evidence.join(" ") + "\n");
+    const policy = field(96,124) + Buffer.from(keccak_256(code)).toString("hex");
+    const pin = head.hash.slice(2) + policy;
+    const evidence = name => readFileSync(join(directory, name + ".bin")).toString("hex");
+    if (links) {
+      const gap = readFileSync(join(directory, "reader", "empty"));
+      assert.equal(gap.length, 40);
+      const emptyPin = gap.subarray(0,32).toString("hex") + policy;
+      bank.stdin.write(`tips ${pin} ${BigInt(head.number)} ${emptyPin} ${gap.readBigUInt64BE(32)}\n`);
+      for (const name of ["fill", "empty"]) {
+        const headers = Array.from({length:links}, (_,i) =>
+          readFileSync(join(directory, "archive", name, String(i))).toString("hex"));
+        console.log(JSON.stringify({name, links, transfers, headerBytes:headers.join("").length/2}));
+        bank.stdin.write(["archive", evidence(name), ...headers].join(" ") + "\n");
+      }
+      bank.stdin.end();
+    } else {
+      assert.equal(evidence("pin"), pin);
+      bank.stdin.end("claim " + ["pin","fill","empty-pin","empty"].map(evidence).join(" ") + "\n");
+    }
     const [opening] = await receive("opening");
     const cold = decode(opening, 1588);
     const [codeExit] = await completion;

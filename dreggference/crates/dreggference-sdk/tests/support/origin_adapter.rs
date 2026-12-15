@@ -2,7 +2,10 @@
 //! verifies the uploaded witness, pays the solver and closes the scratch
 //! account atomically. A fresh process recovers the buyer's opening.
 use super::*;
+#[path = "origin_history.rs"]
+mod history;
 use adapter::{Relay, RESULT_BYTES};
+pub(super) use history::Archive;
 use recovery::{Next, OriginWatch};
 use std::path::PathBuf;
 
@@ -117,6 +120,7 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
 
 pub(super) enum Expected {
     Fill,
+    History(bool, Archive),
     Empty,
     // The offline fixture additionally fixes the entire original event.
     Fixture(Option<u32>),
@@ -205,10 +209,56 @@ pub(super) fn exercise(
     let before = funded.get_balance(&watch.maker).unwrap();
     let mut opening = None;
     for (expected, raw, proof) in after_funding(&signed) {
-        let claimed = !matches!(expected, Expected::Empty);
+        let claimed = !matches!(expected, Expected::Empty | Expected::History(false, _));
         let mut price = funding;
         let mut vm = funded.clone();
-        let pin = Checkpoint::decode(&raw).unwrap();
+        let checkpoint = Address::new_unique();
+        let cp = Account {
+            data: [&b"DRGXCP01"[..], &lane.spine_scope, &raw].concat(),
+            owner: Address::from([0xce; 32]),
+            lamports: vm.minimum_balance_for_rent_exemption(132),
+            executable: false,
+            rent_epoch: 0,
+        };
+        vm.set_account(checkpoint, cp.clone()).unwrap();
+        let source = checkpoint;
+        let retained = cp.clone();
+        let tip = Checkpoint::decode(&raw).unwrap();
+        let cursor = Keypair::new();
+        let walk_relay = Relay {
+            payer,
+            checkpoint: source,
+            result: cursor.pubkey(),
+            rent,
+        };
+        let walk = if let Expected::History(_, archive) = &expected {
+            assert_eq!(rule, RefundRule::ProvenEmpty);
+            assert!(dreggference_wire::solana_fill::evidence::verify(&tip, &proof).is_err());
+            assert!(dreggference_wire::solana_fill::evidence::verify_empty(&tip, &proof).is_err());
+            let plan = |mode| {
+                archive.plan(
+                    &vm,
+                    &walk_relay,
+                    adapter,
+                    lane.spine_scope,
+                    tip,
+                    &proof,
+                    mode,
+                )
+            };
+            Some((
+                plan(adapter::history::Transport::Raw),
+                plan(adapter::history::Transport::Delta),
+            ))
+        } else {
+            None
+        };
+        let pin = walk.as_ref().map_or(tip, |(_, plan)| plan.pin());
+        let checkpoint = if walk.is_some() {
+            cursor.pubkey()
+        } else {
+            source
+        };
         let reference = claimed
             .then(|| dreggference_wire::solana_fill::evidence::verify(&pin, &proof).unwrap());
         let index = reference.as_ref().map_or(0, |v| v.index);
@@ -222,15 +272,6 @@ pub(super) fn exercise(
                 }
             }
         }
-        let checkpoint = Address::new_unique();
-        let cp = Account {
-            data: [&b"DRGXCP01"[..], &lane.spine_scope, &raw].concat(),
-            owner: Address::from([0xce; 32]),
-            lamports: vm.minimum_balance_for_rent_exemption(132),
-            executable: false,
-            rent_epoch: 0,
-        };
-        vm.set_account(checkpoint, cp.clone()).unwrap();
         let mut prior = open.clone();
         let times = if rule == RefundRule::ProvenEmpty {
             // Disappear until long after either challenge timer would have
@@ -284,6 +325,28 @@ pub(super) fn exercise(
                     })
                     .unwrap()
             };
+            if let Some((raw, w)) = &walk {
+                assert_eq!(raw.pin(), w.pin());
+                eprintln!("raw control");
+                history::descend(
+                    &mut vm.clone(),
+                    &walk_relay,
+                    adapter,
+                    [&relayer, &cursor],
+                    raw,
+                    escrow,
+                );
+                eprintln!("delta settlement");
+                price += history::descend(
+                    &mut vm,
+                    &walk_relay,
+                    adapter,
+                    [&relayer, &cursor],
+                    w,
+                    escrow,
+                );
+            }
+            let cp = vm.get_account(&checkpoint).unwrap();
             let staged = packets.len() > 1;
             let inline = if claimed {
                 relay.claim(&state, &lane, &order, &pin, &proof)
@@ -376,11 +439,32 @@ pub(super) fn exercise(
             let mut bad = ixs.clone();
             *bad[verify].data.last_mut().unwrap() ^= 1;
             send_packet(&mut vm, &bad, &signers, false, 0);
-            let mut alternate = cp.clone();
-            alternate.data[8] ^= 1;
-            vm.set_account(checkpoint, alternate).unwrap();
-            send_packet(&mut vm, &ixs, &signers, false, 0);
-            vm.set_account(checkpoint, cp.clone()).unwrap();
+            // Keep administrative mutations on discarded forks. The paying
+            // bank never installs a historical hash or cursor by hand.
+            let reject = |candidate| {
+                let mut fork = vm.clone();
+                fork.set_account(checkpoint, candidate).unwrap();
+                send_packet(&mut fork, &ixs, &signers, false, 0);
+                assert_eq!(fork.get_account(&escrow).unwrap(), current);
+            };
+            let mut wrong_owner = cp.clone();
+            wrong_owner.owner = Address::new_unique();
+            reject(wrong_owner);
+            for offset in [8, 40] {
+                let mut alternate = cp.clone();
+                alternate.data[offset] ^= 1;
+                reject(alternate);
+            }
+            if walk.is_some() {
+                // Even an adapter-owned cursor with the right block hash
+                // must enforce the last height and timestamp constraints.
+                let mut height = cp.clone();
+                height.data[139] ^= 1;
+                reject(height);
+                let mut date = cp.clone();
+                date.data[140..148].fill(0);
+                reject(date);
+            }
             assert_eq!(vm.get_account(&escrow).unwrap(), current);
             assert_eq!(vm.get_balance(&solver).unwrap_or(0), 0);
             assert_eq!(vm.get_balance(&watch.maker), Some(before));
@@ -405,6 +489,25 @@ pub(super) fn exercise(
                 assert_eq!(vm.get_account(&escrow).unwrap(), decided);
             }
             assert_eq!(vm.get_account(&checkpoint).unwrap(), cp);
+            if walk.is_some() {
+                // Repeat every upload with fresh signatures. Verification may
+                // succeed twice, but the consumed reservation cannot pay twice.
+                let mut duplicate = vm.clone();
+                for upload in &packets[..packets.len() - 1] {
+                    send_packet(&mut duplicate, upload, &signers, true, 0);
+                }
+                send_packet(&mut duplicate, &ixs, &signers, false, 0);
+                assert_eq!(duplicate.get_account(&escrow).unwrap(), decided);
+                price += send_packet(
+                    &mut vm,
+                    &[walk_relay.close(adapter)],
+                    &[&relayer, &cursor],
+                    true,
+                    0,
+                );
+                assert_eq!(vm.get_balance(&checkpoint).unwrap_or(0), 0);
+            }
+            assert_eq!(vm.get_account(&source).unwrap(), retained);
             prior = current;
         }
         let final_account = vm.get_account(&escrow).unwrap();

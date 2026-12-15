@@ -5,7 +5,10 @@
 #![cfg_attr(target_os = "solana", no_std)]
 
 use dreggference_wire::solana_fill::{
-    evidence::{verify, verify_empty, Checkpoint},
+    evidence::{
+        history::{self, Cursor},
+        verify, verify_empty, Checkpoint,
+    },
     origin::{ABSENCE_TAG, FIRST_TAG, INDEXED_TAG, STAGING_TAG},
 };
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult, Resize};
@@ -23,6 +26,7 @@ const BAD: ProgramError = ProgramError::InvalidInstructionData;
 /// 1 and 2 accept inline fill and gap. 4 uploads a signed prefix.
 /// 5 and 6 append the suffix and verify the fill or gap respectively.
 /// 3 closes a result or partial upload to the signing key's chosen address.
+/// 7 starts a signed historical cursor. 8 continues it without the tip.
 pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [first, second] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -44,15 +48,41 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
         append(second, body)?;
         return Ok(());
     }
-    if !first.owned_by(&CHECKPOINT_PROGRAM) {
-        return Err(ProgramError::IncorrectProgramId);
+    if *op == 8 {
+        if !first.is_signer() {
+            return Err(ProgramError::MissingRequiredSignature);
+        }
+        let cursor = Cursor::decode(&second.try_borrow()?).ok_or(BAD)?;
+        return advance(second, cursor, body);
     }
     let checkpoint = first.try_borrow()?;
-    if first.is_writable() || checkpoint.len() != 132 || &checkpoint[..8] != b"DRGXCP01" {
+    let historical = first.owned_by(program);
+    if first.is_writable() {
         return Err(ProgramError::InvalidAccountData);
     }
+    let cursor = if historical {
+        Some(Cursor::decode(&checkpoint).ok_or(BAD)?)
+    } else {
+        if !first.owned_by(&CHECKPOINT_PROGRAM)
+            || checkpoint.len() != 132
+            || &checkpoint[..8] != b"DRGXCP01"
+        {
+            return Err(ProgramError::InvalidAccountData);
+        }
+        None
+    };
     let spine = &checkpoint[8..40];
-    let pin = Checkpoint::decode(&checkpoint[40..]).ok_or(ProgramError::InvalidAccountData)?;
+    let pin = Checkpoint::decode(&checkpoint[40..132]).ok_or(BAD)?;
+    if *op == 7 {
+        if historical || &*second.try_borrow()? != &[0; history::SIZE] {
+            return Err(BAD);
+        }
+        return advance(
+            second,
+            Cursor::new(spine.try_into().map_err(|_| BAD)?, pin),
+            body,
+        );
+    }
     if matches!(*op, 5 | 6) {
         let n = append(second, body)?;
         let packed = {
@@ -60,7 +90,7 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
             if n + 12 != data.len() {
                 return Err(BAD);
             }
-            let verified = receipt(&pin, spine, *op == 5, &data[12..])?;
+            let verified = receipt(cursor.as_ref(), &pin, spine, *op == 5, &data[12..])?;
             if verified.len() > data.len() {
                 return Err(BAD);
             }
@@ -77,7 +107,7 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     if !matches!(*op, 1 | 2) {
         return Err(BAD);
     }
-    let packed = receipt(&pin, spine, *op == 1, body)?;
+    let packed = receipt(cursor.as_ref(), &pin, spine, *op == 1, body)?;
     if packed.len() != record.len() {
         return Err(BAD);
     }
@@ -85,14 +115,27 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     Ok(())
 }
 
+fn advance(account: &mut AccountView, cursor: Cursor, page: &[u8]) -> ProgramResult {
+    if !account.is_signer() {
+        return Err(ProgramError::MissingRequiredSignature);
+    }
+    let next = decode_page(cursor, page)?;
+    account.try_borrow_mut()?.copy_from_slice(&next.encode());
+    Ok(())
+}
+
 extern crate alloc;
 #[inline(never)]
 fn receipt(
+    cursor: Option<&Cursor>,
     pin: &Checkpoint,
     spine: &[u8],
     positive: bool,
     bytes: &[u8],
 ) -> Result<alloc::vec::Vec<u8>, ProgramError> {
+    if let Some(c) = cursor {
+        c.check_target(bytes).map_err(|_| BAD)?;
+    }
     if positive {
         let v = verify(pin, bytes).map_err(|_| BAD)?;
         if v.fill.claim.spine_scope != spine {
@@ -152,7 +195,8 @@ fn close(
             || (&bytes[..8] != FIRST_TAG
                 && &bytes[..8] != ABSENCE_TAG
                 && &bytes[..8] != INDEXED_TAG
-                && &bytes[..8] != STAGING_TAG)
+                && &bytes[..8] != STAGING_TAG
+                && &bytes[..8] != history::TAG)
         {
             return Err(ProgramError::InvalidAccountData);
         }
@@ -164,4 +208,46 @@ fn close(
     recipient.set_lamports(total);
     record.set_lamports(0);
     record.close()
+}
+
+/// Page-local byte deltas. Never trust a shared field. Reconstruct each
+/// full canonical header and run the very same hash and ordering checks.
+/// A raw Osaka list cannot start with zero, so raw pages remain unambiguous.
+#[inline(never)]
+fn decode_page(mut cursor: Cursor, data: &[u8]) -> Result<Cursor, ProgramError> {
+    let Some((&0, mut page)) = data.split_first() else {
+        return cursor.advance(data).map_err(|_| BAD);
+    };
+    let mut bytes = [0; 1024];
+    let mut previous = 0;
+    if page.is_empty() {
+        return Err(BAD);
+    }
+    while !page.is_empty() {
+        let (metadata, tail) = page.split_first_chunk::<3>().ok_or(BAD)?;
+        page = tail;
+        let size = u16::from_be_bytes([metadata[0], metadata[1]]) as usize;
+        if size == 0 || size > bytes.len() {
+            return Err(BAD);
+        }
+        if size > previous {
+            bytes[previous..size].fill(0);
+        }
+        previous = size;
+        let mut end = 0;
+        for _ in 0..metadata[2] {
+            let (range, tail) = page.split_first_chunk::<4>().ok_or(BAD)?;
+            let start = u16::from_be_bytes([range[0], range[1]]) as usize;
+            let n = u16::from_be_bytes([range[2], range[3]]) as usize;
+            if n == 0 || start < end || start + n > size {
+                return Err(BAD);
+            }
+            end = start + n;
+            let (patch, rest) = tail.split_at_checked(n).ok_or(BAD)?;
+            bytes[start..end].copy_from_slice(patch);
+            page = rest;
+        }
+        cursor = cursor.advance(&bytes[..size]).map_err(|_| BAD)?;
+    }
+    Ok(cursor)
 }

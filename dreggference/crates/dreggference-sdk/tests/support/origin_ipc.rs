@@ -79,7 +79,36 @@ fn signed_named_forward() {
             );
             std::io::stdout().flush().unwrap();
 
-            let claim = receive();
+            // Retain both alternative tips before accepting archive data.
+            let first = receive();
+            let request = first.split_ascii_whitespace().collect::<Vec<_>>();
+            if let ["tips", paid, paid_height, gap, gap_height] = &request[..] {
+                let retained = [
+                    (decode_hex(paid), paid_height.parse().unwrap()),
+                    (decode_hex(gap), gap_height.parse().unwrap()),
+                ];
+                let restored = named_forward::resume(&approved);
+                assert_eq!(restored.wire(), approved.wire());
+                return retained
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (pin, height))| {
+                        let line = receive();
+                        let words = line.split_ascii_whitespace().collect::<Vec<_>>();
+                        let ["archive", proof, headers @ ..] = &words[..] else {
+                            panic!("missing archive")
+                        };
+                        assert!((1..=64).contains(&headers.len()));
+                        let headers = headers.iter().map(|s| decode_hex(s)).collect();
+                        (
+                            Expected::History(i == 0, origin_adapter::Archive { height, headers }),
+                            pin,
+                            decode_hex(proof),
+                        )
+                    })
+                    .collect();
+            }
+            let claim = first;
             let words = claim.split_ascii_whitespace().collect::<Vec<_>>();
             let ["claim", pin, proof, empty_pin, empty_proof] = &words[..] else {
                 panic!("expected claim and both branches");
