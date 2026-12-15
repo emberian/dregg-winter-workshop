@@ -245,3 +245,30 @@ saving in this run. Standalone Everyday80 used 797,192 bytes including a
 382,008-byte opening and was rejected under Qrom148. The five-process
 counter reached 920,288 bytes at step five. Four tests passed, including
 the cold RAM check at 50.71 ms with registry reconstruction.
+
+## Child ClaimBatch challenge locations
+
+Each child squeeze view now uses its sixth word for the end of the absorbed
+interval, the duplex call ordinal, and that call's reset bit. Region 1
+checks this word alongside the five challenge limbs. The entry compares
+the child squeeze count against the actual replay. Matrix squeezes have a
+separate schedule and retain a zero sixth word.
+
+Region 3 takes the first round's squeeze index. It checks that γ and all
+rounds lie in the child squeeze range and that γ's absorbed interval ends
+at the first quadratic message. Region 4 checks that each ρ comes from
+the next permutation call, with no reset, at exactly ten more absorbed
+words. The checks add no squeeze cells. They close this local scheduling
+obligation. The prefix before γ, child-to-snapshot association, coefficient
+weights, bank residual, and the PCS verification still need separate
+arguments.
+
+Packing each child descriptor into one cell halves its routing table.
+The low two flag bits carry reset and squeeze, with block length above
+them. The other word holds the optional snapshot location.
+
+On four RAM shards the terminal Arena fell from 188,992 to 167,450
+words. The fixed SemVM portion grew by 80 bytes to 415,264. The complete
+Qrom148 receipt measured 988,080 bytes, including 566,584 opening bytes.
+The same execution produced 796,952 SemVM bytes under standalone
+Everyday80, including 381,688 opening bytes. Four scoped tests passed.

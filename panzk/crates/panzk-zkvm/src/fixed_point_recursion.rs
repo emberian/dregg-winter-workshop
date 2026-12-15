@@ -489,29 +489,38 @@ fn build_fixed_point_arena(
         child_snap_cells.push(sc);
     }
 
-    // 2. Duplex block descriptors (`2` cells = `4` words per call).
-    let mut dup_words = Vec::with_capacity(4 * tap.calls.len());
+    // 2. One descriptor cell per child duplex call.
+    // The low two bits are reset and squeeze, with length above them.
+    let mut dup_words = Vec::with_capacity(2 * tap.calls.len());
+    let mut locators = Vec::new();
+    let absorbed_base = arena.len() + 2 * tap.calls.len();
+    let mut draw_end = absorbed_base;
     for (idx, call) in tap.calls.iter().enumerate() {
         let snap = snap_by_call.get(&idx).copied().unwrap_or(0);
         dup_words.extend_from_slice(&[
-            u64::from(call.reset),
-            call.blk_len as u64,
-            u64::from(call.is_squeeze),
+            (call.blk_len as u64) << 2 | u64::from(call.is_squeeze) << 1 | u64::from(call.reset),
             snap as u64,
         ]);
+        draw_end += call.blk_len;
+        if call.is_squeeze {
+            // Optional reset bit, call ordinal, then absolute end of the
+            // absorbed interval. The matrix suffix derives its own schedule.
+            locators.push((u64::from(call.reset) << 63) | ((idx as u64) << 32) | draw_end as u64);
+        }
     }
     let p_duplex = alloc_even(&mut arena, &dup_words);
 
     // 3. Absorbed word stream `A` (`p_absorbed` = word offset) + 32-word guard tail.
     let p_abs_cell = alloc_even(&mut arena, &tap.absorbed);
     let p_absorbed = 2 * p_abs_cell;
+    debug_assert_eq!(p_absorbed, absorbed_base);
     arena.extend([0u64; 32]);
 
     // 4. Only the first extension element of each squeeze has consumers.
     let mut sq_words = Vec::with_capacity(DRAW_WORDS * tap.squeezed.len().max(1));
-    for s in &tap.squeezed {
+    for (idx, s) in tap.squeezed.iter().enumerate() {
         sq_words.extend_from_slice(&s[..5]);
-        sq_words.push(0);
+        sq_words.push(locators.get(idx).copied().unwrap_or(0));
     }
     if sq_words.is_empty() {
         sq_words.resize(DRAW_WORDS, 0);
@@ -565,7 +574,7 @@ fn build_fixed_point_arena(
             c.trace.a_profile_off as u64,
             c.trace.a_root_off as u64,
             snap_cell as u64,
-            (DRAW_WORDS * c.trace.first_rho_squeeze) as u64,
+            c.trace.first_rho_squeeze as u64,
             c.trace.a_batch_final_val_off as u64,
             open_msg_word_base as u64,
             multiples,
@@ -657,7 +666,7 @@ fn build_fixed_point_arena(
         total_cops as u64,
         p_cops as u64,
         recursive.len() as u64,
-        0,
+        locators.len() as u64,
         groups.len() as u64,
         p_groups as u64,
     ]);
@@ -1333,12 +1342,15 @@ impl ClosedFixedPointRecursiveProver {
         {
             static CHECK: std::sync::Once = std::sync::Once::new();
             CHECK.call_once(|| {
-                let mut changed = arena.clone();
-                let child = 2 * changed[9] as usize;
-                let batch = 2 * changed[child + 34] as usize;
-                changed[batch + 6] ^= 1;
-                let rejected = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed).unwrap();
-                assert_eq!(rejected.statement.outcome, SemOutcome::Trap);
+                let child = 2 * arena[9] as usize;
+                let batch = 2 * arena[child + 34] as usize;
+                let rho = 2 * arena[7] as usize + DRAW_WORDS * arena[child + 8] as usize;
+                for word in [13, child + 8, batch + 6, rho - 1, rho + 5, rho + DRAW_WORDS + 5] {
+                    let mut changed = arena.clone();
+                    changed[word] ^= 1;
+                    let rejected = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed).unwrap();
+                    assert_eq!(rejected.statement.outcome, SemOutcome::Trap, "child word {word}");
+                }
             });
         }
         #[cfg(test)]
