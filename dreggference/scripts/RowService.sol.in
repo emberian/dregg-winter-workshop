@@ -1,0 +1,58 @@
+// Isolated Osaka test only. A different instance of the service is used
+// for every job, with one shared immutable implementation. The operator
+// is known at funding, independent challengers may ask for any edge.
+interface TraceService {
+    function orderFor(address client,address provider,address standby,bytes calldata packet) external payable;
+    function done() external view returns(bool);
+    function disputeBy() external view returns(uint64);
+    function pending() external view returns(uint256);
+    function points(uint256 index) external view returns(bytes32);
+}
+
+contract TraceInstance {
+    address private immutable implementation;
+    constructor(address template) { implementation=template; }
+    fallback() external payable {
+        address target=implementation;
+        assembly {
+            calldatacopy(0,0,calldatasize())
+            let ok:=delegatecall(gas(),target,0,calldatasize(),0,0)
+            returndatacopy(0,0,returndatasize())
+            if iszero(ok) { revert(0,returndatasize()) }
+            return(0,returndatasize())
+        }
+    }
+}
+
+// ROUTER
+    address immutable serviceTemplate;
+    mapping(address=>bool) private knownJob;
+    event Opened(address indexed job,bytes32 indexed digest);
+
+    function buyCheck(address provider,address standby,bytes calldata packet) external payable {
+        require(block.chainid==31337 && packet.length>=352+44624);
+        require(bytes4(packet[320:324])!=RFQ && bytes32(packet[:32])==RfqVault(vault).poolScope());
+        bytes32 digest=keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
+            packet[:256],packet[272:288],packet[300:352]));
+        (bool ok,bytes memory decoded)=front.staticcall(abi.encodeWithSignature(
+            "jsp2Statement(bytes32,bytes32,bytes)",
+            bytes32(0xa30f0a2d6298372e6d370c77b54678391a383165cd5671a3b1aad59a41bb0c4f),
+            digest,packet));
+        require(ok && decoded.length==509,"packet");
+        address job=address(new TraceInstance(serviceTemplate));
+        TraceService(job).orderFor{value:msg.value}(msg.sender,provider,standby,packet);
+        knownJob[job]=true;
+        emit Opened(job,digest);
+    }
+
+    function applyCheck(address job,bytes calldata statement) external {
+        require(knownJob[job] && statement.length==352 && bytes4(statement[320:324])!=RFQ);
+        TraceService check=TraceService(job);
+        require(check.done() && check.disputeBy()!=0 && check.pending()==0,"unresolved");
+        require(bytes32(statement[:32])==RfqVault(vault).poolScope());
+        bytes32 digest=keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
+            statement[:256],statement[272:288],statement[300:352]));
+        require(check.points(9)==digest,"different subject");
+        delete knownJob[job];
+        applySpend(digest,abi.encodePacked(bytes4(0x5db45e00),statement[32:],uint256(352),uint256(0)));
+    }

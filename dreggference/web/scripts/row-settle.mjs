@@ -2,6 +2,8 @@
 import assert from "node:assert/strict";
 import {execFileSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
+import {readFileSync} from "node:fs";
+import {join} from "node:path";
 
 // Keep the gas and actual zero/nonzero byte counts together. The same
 // proof shape with fresh randomness can have a different multiproof.
@@ -13,22 +15,66 @@ function wireCost(data,gas) {
   return {bytes:input.length,zeros,floor,gas};
 }
 
-export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) {
-  const relay = (mode,input) => JSON.parse(execFileSync("python3",[
-    "-B",fileURLToPath(new URL("../../scripts/row_relay.py",import.meta.url)),mode,tier
+export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool,layers=false,stream=false,service=false}) {
+  if (layers || stream) {
+    if (stream) assert.ok(process.env.ROW_PAIR_PROVER,"Set ROW_PAIR_PROVER to the public map helper");
+    assert.equal(await rpc("eth_chainId"),"0x7a69");
+    assert.ok(process.env.ROW_LAYER_PROVER,"Set ROW_LAYER_PROVER to the local public layer helper");
+  }
+  const relay = (mode,input,...params) => JSON.parse(execFileSync("python3",[
+    "-B",fileURLToPath(new URL("../../scripts/row_relay.py",import.meta.url)),mode==="solo"?"expand-layers":stream?mode+"-stream":layers?mode+"-layers":mode,tier,
+    ...params
   ],{input,encoding:"utf8",maxBuffer:8*1024*1024,stdio:["pipe","pipe","inherit"]}));
-  const build = relay("build");
+  if (service) {
+    assert.ok(!stream && !layers);
+    assert.equal(await rpc("eth_chainId"),"0x7a69");
+    assert.match(await rpc("web3_clientVersion"),/anvil/i);
+  }
+  const build = relay(service?"build-service":"build");
   const suffix = tier==="Everyday80" ? "Everyday" : "";
   const args = [];
   for (const name of ["RowStatement"+suffix,"RowPrefix"+suffix,"RowBind","RowScalar","RowFunctional"]) {
     args.push(word(await deploy(name)));
   }
   const tree = await deploy("RowTree");
-  const fold = await deploy("RowFold");
-  const opening = await transact(build.opening+word(tree)+word(fold),"0x0");
+  // The optional byte-table build targets the same ABI and statement.
+  // Use only artifacts emitted into a separate local experiment directory.
+  const byteDir=process.env.ROW_BYTE_DIR;
+  const byteCode=name=>"0x"+readFileSync(join(byteDir,name+".init.bin")).toString("hex");
+  const fold = byteDir
+    ? (await transact(byteCode("RowFoldByte"),"0x0")).contractAddress
+    : await deploy("RowFold");
+  const openingCode=byteDir?byteCode("RowOpening-"+tier):build.opening;
+  const opening=await transact(openingCode+word(tree)+word(fold),"0x0");
   args.push(word(opening.contractAddress),word(await deploy("RowPage")));
-  const verifier = (await transact(build.stages+args.join("")+word(pool),"0x0")).contractAddress;
+  const tower=process.env.ROW_TOWER
+    ? (await transact("0x"+readFileSync(process.env.ROW_TOWER).toString("hex"),"0x0")).contractAddress : null;
+  const terminal=build.phi
+    ? (await transact(build.phi+args.at(-1),"0x0")).contractAddress : null;
+  const implementation=service
+    ? (await transact(build.judge+args.join("")+word(0),"0x0")).contractAddress : null;
+  const verifier = (await transact(build.stages+args.join("")+word(pool)
+    +(service?word(implementation):"")+(terminal?word(terminal):"")+(tower?word(tower):""),"0x0")).contractAddress;
   const vk = await rpc("web3_sha3","0x"+build.blocks[0]);
+  if (process.env.ROW_RESIDENT) {
+    const deployments=[];
+    const publish=async data=>{
+      const handles=[];
+      for(let i=0;i<data.length;i+=49150) {
+        const body="00"+data.slice(i,i+49150);
+        // PUSH2 size DUP1 PUSH1 10 PUSH0 CODECOPY PUSH0 RETURN
+        const init="0x61"+(body.length/2).toString(16).padStart(4,"0")+"80600a5f395ff3"+body;
+        const r=await transact(init,"0x0");
+        assert.equal(await rpc("eth_getCode",r.contractAddress,"latest"),"0x"+body);
+        handles.push(r.contractAddress.slice(2));
+        deployments.push(Number(BigInt(r.gasUsed)));
+      }
+      return handles.join("");
+    };
+    for(const pages of [build.blocks,build.soloBlocks].filter(Boolean))
+      for(let i=0;i<pages.length;i++) pages[i]=await publish(pages[i]);
+    console.log(JSON.stringify({residentDeployments:deployments,gas:deployments.reduce((x,y)=>x+y,0)}));
+  }
   const encode = (method,fields,fixed="") => {
     let offset = fixed.length/2+32*fields.length;
     const tails = fields.map(tail);
@@ -39,6 +85,8 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     });
     return sig(method)+fixed+offsets.join("")+tails.join("");
   };
+  const batch=stream && (await import("./row-stream.mjs")).publicStream(
+    {rpc,verifier,transact,wireCost,build,encode,relay,vk});
   const clean = leg => (typeof leg === "string" ? leg : leg.statement).replace(/^0x/,"");
   const statement = leg => {
     const raw = clean(leg);
@@ -76,14 +124,18 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     assert.ok(!await ready(left) && !await ready(right));
     return {wire:[wireCost(data,gas)],transactions:1,gas,peak:gas,bytes:(data.length-2)/2,hash:receipt.transactionHash};
   }
-  async function run(vault,result,paired) {
+  async function run(vault,result,paired,payer) {
     const prefix = result.statement+result.proof.slice(0,23392*2);
     const y = result.proof.slice(26384*2,44624*2);
-    const {tree,hint} = relay("expand",Buffer.from(result.statement+result.proof,"hex"));
-    const gas = [];
-    const wire = [];
+    const grouped=stream && paired;
+    const blocks=stream?build.soloBlocks:build.blocks;
+    const {tree,hint,phi,advice,answerNanos,quotientNanos,release,priorWire=[]} = grouped
+      ? await batch.take(result)
+      : relay(stream?"solo":"expand",Buffer.from(result.statement+result.proof,"hex"),stream?build.soloKey:vk);
+    const wire = [...priorWire];
+    const gas = wire.map(r=>r.gas);
     const send = async (target,data) => {
-      const receipt=await transact(data,"0x0",target);
+      const receipt=await transact(data,"0x0",target,payer);
       gas.push(Number(BigInt(receipt.gasUsed)));
       wire.push(wireCost(data,gas.at(-1)));
       return receipt;
@@ -95,24 +147,45 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     const call = sig("spendPrivate((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32),bytes)")
       +result.statement.slice(64)+word(352)+word(0);
     await reject(vault,call);
-    let state=next(await stage(encode("prepare(bytes,bytes)",[prefix,build.blocks[0]])));
+    const preparation = grouped ? release : (layers || stream)
+      ? encode("prepareLayers(bytes,bytes,bytes)",[prefix,blocks[0],advice])
+      : encode("prepare(bytes,bytes)",[prefix,blocks[0]]);
+    let state=next(await stage(preparation));
     assert.equal("0x"+state.slice(64,128),result.digest);
     const mutate = (hex,at) => {
       const copy = Buffer.from(hex,"hex");
       copy[at] ^= 1;
       return copy.toString("hex");
     };
-    await reject(verifier,encode("step(bytes,bytes)",[state,mutate(build.blocks[1],32)]));
-    for (const block of build.blocks.slice(1)) {
+    if (grouped) await reject(verifier,release);
+    else await reject(verifier,encode("step(bytes,bytes)",[state,mutate(blocks[1],0)]));
+    for (const block of grouped?[]:blocks.slice(1)) {
       state=next(await stage(encode("step(bytes,bytes)",[state,block])));
     }
-    const bound=await stage(encode("start(bytes,bytes)",[state,result.proof.slice(0,44624*2)]));
+    const joint=!!terminal && !!process.env.ROW_JOIN_PHI;
+    if(terminal) assert.equal(phi.length,13600);
+    const openingAdvice=phi?.slice(0,11600);
+    const endpoint=joint?phi.slice(11600):"";
+    const bind=point=>encode("start(bytes,bytes)",[state,result.proof.slice(0,44624*2)+point]);
+    if (joint) await reject(verifier,bind(mutate(endpoint,0)));
+    const bound=await stage(bind(endpoint));
     state=next(bound);
     const fs=logBytes(bound.logs[0])+result.proof.slice(25960*2,26360*2)+result.proof.slice(-32,-16);
-    state=next(await stage(encode("basis(bytes)",[state])));
-    await stage(encode("project(bytes,bytes)",[state,y]));
+    if(terminal) {
+      const project=proof=>encode("projectPhi(bytes,bytes,bytes)",[state,y,proof]);
+      for(const pos of [0,720,760,5799]) await reject(verifier,project(mutate(openingAdvice,pos)));
+      if (!joint) {
+        await stage(project(openingAdvice));
+        await reject(verifier,project(openingAdvice));
+      }
+    } else {
+      state=next(await stage(encode("basis(bytes)",[state])));
+      await stage(encode("project(bytes,bytes)",[state,y]));
+    }
     await reject(vault,call);
-    const finish = (treeData,quotient,spendCall=call.slice(2)) => encode("finish(bytes32,bytes,bytes,bytes,bytes,bytes)",
+    const close=(t,q,e)=>encode("closePhi(bytes32,bytes,bytes,bytes,bytes,bytes,bytes,bytes)",
+      [state,openingAdvice,t,fs,y,q,e],result.digest.slice(2));
+    const finish = (treeData,quotient,spendCall=call.slice(2)) => joint?close(treeData,quotient,spendCall):encode("finish(bytes32,bytes,bytes,bytes,bytes,bytes)",
       [treeData,fs,y,quotient,spendCall],result.digest.slice(2));
     await reject(verifier,finish(mutate(tree,112),hint));
     await reject(verifier,finish(tree,mutate(hint,0)));
@@ -125,7 +198,7 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
       // A valid, tagged leg cannot go through the ordinary finish. Nor
       // can a caller change its memo to remove the route restriction.
       await reject(verifier,finishCall);
-      const leg=(s,t,q)=>encode("stageLeg(bytes,bytes,bytes,bytes,bytes)",[s,t,fs,y,q]);
+      const leg=(s,t,q)=>joint?close(t,q,s):encode("stageLeg(bytes,bytes,bytes,bytes,bytes)",[s,t,fs,y,q]);
       await reject(verifier,leg(mutate(result.statement,128),tree,hint));
       await reject(verifier,leg(result.statement,mutate(tree,112),hint));
       await reject(verifier,leg(result.statement,tree,mutate(hint,0)));
@@ -135,11 +208,13 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     await reject(verifier,last);
     await reject(vault,call);
     if (paired) assert.ok(await ready(result));
-    return {transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
+    return {...(joint?{joined:true,phiBytes:6800}:terminal?{phiGas:gas.at(-2),phiBytes:5800}:{}),...(advice?{layerAdvice:advice.length/2,answerNanos,quotientNanos}:{}),transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
       wire,bytes:wire.reduce((sum,r)=>sum+r.bytes,0),hash:receipt.transactionHash,
-      ...(paired?{openingOnlyGas:gas.at(-1)}:{openingAndVaultGas:gas.at(-1)})};
+      ...(joint?{jointFinalGas:gas.at(-1)}:paired?{openingOnlyGas:gas.at(-1)}:{openingAndVaultGas:gas.at(-1)})};
   }
-  const spend=(vault,result)=>run(vault,result,false);
+  const direct=(vault,result,payer)=>run(vault,result,false,payer);
+  const spend = service ? (await import("./row-service.mjs")).serviceMeter(
+    {rpc,transact,sig,word,verifier,wireCost,encode,relay,build,direct}) : direct;
   const stageLeg=(vault,result)=>run(vault,result,true);
-  return {verifier,vk,spend,quote,stageLeg,pairCall,settlePair,ready,clearCall,front:"0x"+args[0].slice(-40)};
+  return {stageGroup:batch?.stageGroup,verifier,vk,spend,quote,stageLeg,pairCall,settlePair,ready,clearCall,front:"0x"+args[0].slice(-40)};
 }

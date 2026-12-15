@@ -1,0 +1,17 @@
+    // Local Osaka experiment. All six answers precede beta. All
+    // quotient coefficients precede t. The sixth shift is fixed to zero.
+    function prepareLayers(bytes calldata prefix,bytes calldata first,bytes calldata advice) external {
+        require(block.chainid==31337 && advice.length==@ADVICE@);
+        (bytes memory header,bytes memory inputs)=childInputs(prefix);
+        bytes32 seed=keccak256(abi.encodePacked("@DOMAIN@",program,keccak256(prefix),advice[:440]));
+        bytes32 beta=keccak256(abi.encodePacked(bytes1(0),seed));
+        bytes32 t=keccak256(abi.encodePacked(bytes1(0x01),seed,advice[440:]));
+        runPage(header,program,abi.encodePacked(inputs,hex"@FIXED@",advice,
+            beta,bytes8(0),t,bytes8(0)),first);
+    }
+
+    function complete(bytes memory header,bytes memory out) private {
+        require(out.length==23200);
+        require(keccak256(cut(out,0,40))==keccak256(new bytes(40)),"layer polynomial");
+        advance(11,bytes.concat(header,bytes32(0),cut(out,40,23160)));
+    }

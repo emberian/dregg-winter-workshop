@@ -1,0 +1,157 @@
+    // Isolated single-job service market. No payment or vault authority.
+    // The customer funds a retainer. A named service provider posts its
+    // trace bond. An independent challenge can request any of nine links.
+    uint256 public constant retainer=0.001 ether;
+    uint256 public constant risk=0.020 ether;
+    uint256 public constant defense=0.020 ether;
+    address public customer;
+    address public operator;
+    address public backup;
+    bytes32 public startInput;
+    bool public refuted;
+    uint64 public acceptBy;
+    uint64 public disputeBy;
+    uint64 public answerBy;
+    bytes32[10] public points;
+    uint256 public asked;
+    uint256 public pending;
+    mapping(uint256=>address) public challengers;
+    mapping(address=>uint256) public credit;
+    bool public done;
+    event Verdict(uint256 unanswered);
+    event Response(uint256 indexed index,address indexed payee);
+    event Contradiction(uint256 indexed index,bytes32 expected,bytes32 computed);
+
+    function order(address provider,address standby,bytes calldata packet) external payable {
+        fund(msg.sender,provider,standby,packet);
+    }
+    function orderFor(address client,address provider,address standby,bytes calldata packet) external payable {
+        require(client!=address(0));
+        fund(client,provider,standby,packet);
+    }
+    function fund(address client,address provider,address standby,bytes calldata packet) private {
+        require(block.chainid==31337 && vault==address(0) && customer==address(0));
+        require(provider!=address(0) && msg.value==retainer && packet.length>=352+44624 && packet.length<=352+96200);
+        require(standby!=address(0) && standby!=provider);
+        backup=standby;
+        // The start action also reads bytes after the original prefix.
+        // Bind them before allowing a positive contradiction at this edge.
+        startInput=keccak256(packet[352:352+44624]);
+        customer=client;
+        operator=provider;
+        acceptBy=uint64(block.number)+32;
+        points[0]=keccak256(packet[:352+23392]);
+        points[9]=keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
+            packet[:256],packet[272:288],packet[300:352]));
+    }
+    function certify(bytes32[8] calldata trace) external payable {
+        require(msg.sender==operator && msg.value==risk && !done && disputeBy==0 && block.number<=acceptBy);
+        for (uint256 i; i<8; ++i) points[i+1]=trace[i];
+        disputeBy=uint64(block.number)+12;
+        answerBy=disputeBy+64;
+    }
+    function contest(uint256 index) external payable {
+        require(index<9 && msg.value==defense && !done && disputeBy!=0 && block.number<=disputeBy);
+        uint256 flag=1<<index;
+        require(asked&flag==0);
+        asked|=flag;
+        pending|=flag;
+        challengers[index]=msg.sender;
+    }
+    // Off-chain eth_call to reconstruct an intermediate state. Only
+    // the same pure arithmetic transitions accepted by answer are exposed.
+    function preview(uint256 index,bytes32 prev,bytes calldata action) external returns(bytes memory) {
+        require(index<9);
+        typed(index,action);
+        assembly ("memory-safe") { tstore(7,prev) tstore(8,1) }
+        (bool ok,bytes memory data)=address(this).call(action);
+        assembly ("memory-safe") { tstore(7,0) tstore(8,0) }
+        require(ok);
+        return data;
+    }
+
+    function answer(uint256 index,address payee,bytes calldata action) external {
+        require(index<9 && !done && block.number<=answerBy && pending&(1<<index)!=0);
+        require(payee==(block.number<=disputeBy+32 ? operator : backup),"wrong responder window");
+        bytes32 value=runLink(index,action);
+        require(value==points[index+1],"edge refused");
+        pending &= ~(1<<index);
+        credit[payee]+=defense;
+        emit Response(index,payee);
+    }
+    // A successful, fully bound deterministic computation returning a
+    // different successor is positive evidence. A revert, missing bytes
+    // or a late response cannot earn this bounty.
+    function refute(uint256 index,bytes calldata action) external {
+        require(index<9 && !done && block.number<=answerBy && pending&(1<<index)!=0);
+        bytes32 actual=runLink(index,action);
+        require(actual!=points[index+1],"correct edge");
+        done=true;
+        refuted=true;
+        refundChallenges();
+        credit[challengers[index]]+=risk;
+        credit[customer]+=retainer;
+        emit Contradiction(index,points[index+1],actual);
+        emit Verdict(pending);
+    }
+    function refundChallenges() private {
+        for(uint256 i; i<9; ++i) if(pending&(1<<i)!=0)
+            credit[challengers[i]]+=defense;
+    }
+    function typed(uint256 index,bytes calldata action) private pure {
+        bytes4 expected = index==0 ? this.prepare.selector : index<5 ? this.step.selector :
+            index==5 ? this.start.selector : index==6 ? this.basis.selector :
+            index==7 ? this.project.selector : this.finish.selector;
+        require(bytes4(action[:4])==expected);
+    }
+    function runLink(uint256 index,bytes calldata action) private returns(bytes32) {
+        typed(index,action);
+        bytes32 prev=points[index];
+        assembly ("memory-safe") { tstore(7,prev) }
+        (bool ok,bytes memory response)=address(this).call(action);
+        assembly ("memory-safe") { tstore(7,0) }
+        require(ok && response.length==32,"no positive result");
+        return bytes32(response);
+    }
+    function close() external {
+        require(!done && customer!=address(0));
+        done=true;
+        if (disputeBy==0) {
+            require(block.number>acceptBy);
+            credit[customer]+=retainer;
+        } else if (pending==0) {
+            require(block.number>disputeBy);
+            credit[operator]+=retainer+risk;
+        } else {
+            require(block.number>answerBy);
+            refundChallenges();
+            // Missed service is a customer indemnity, not a fraud finding.
+            credit[customer]+=retainer+risk;
+        }
+        emit Verdict(pending);
+    }
+    function collect() external {
+        uint256 amount=credit[msg.sender];
+        require(amount>0);
+        delete credit[msg.sender];
+        (bool ok,)=msg.sender.call{value:amount}("");
+        require(ok);
+    }
+
+    function checkInput(bytes32 key) private view {
+        bytes32 expected;
+        assembly ("memory-safe") { expected:=tload(7) }
+        require(msg.sender==address(this) && key==expected,"wrong state");
+    }
+    function checkedOutput(bytes32 key) private pure {
+        assembly ("memory-safe") { mstore(0,key) return(0,32) }
+    }
+    function advance(uint8 stage,bytes memory data) private view {
+        assembly ("memory-safe") {
+            if tload(8) { return(add(data,32),mload(data)) }
+        }
+        checkedOutput(keccak256(abi.encodePacked(stage,data)));
+    }
+    function consume(uint8 stage,bytes calldata data) private view {
+        checkInput(keccak256(abi.encodePacked(stage,data)));
+    }

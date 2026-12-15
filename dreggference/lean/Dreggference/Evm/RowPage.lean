@@ -38,34 +38,39 @@ private def encode : EvmStmt := seqList [
   eMload (eAdd (g stop) (c 128)), RowScalar.swapLanes, c 192, op 0x1b,
   eAdd (g next) (c 32), op 0x52]
 
-private def runPage := seqList [
+-- Keep the register schedule and calldata ABI common to wire-native
+-- and internally converted arithmetic. Both boundaries use wire limbs.
+def runPageWith (setup load beforeGather store : EvmStmt) (product : Nat) := seqList [
   require (eIsZero eCallvalue) "InvalidPage()",
   put gather (eAdd (c 12) (eMul (u16 (c 6)) (c 5))),
   put inputStart (eAdd (g gather) (eMul (u16 (c 8)) (c 2))),
   require (eLe (u16 (c 8)) (c 2800)) "InvalidPage()",
   require (eLe (u16 (c 10)) (u16 (c 4))) "InvalidPage()",
   require (eEq eCalldataSize (eAdd (g inputStart) (eMul (u16 (c 4)) (c 40)))) "InvalidPage()",
-  .callFn fnInit, put next (c regs), put vLDOFF (g inputStart),
+  setup, put next (c regs), put vLDOFF (g inputStart),
   put stop (eAdd (g inputStart) (eMul (u16 (c 10)) (c 40))),
   whileDo (eLt (g vLDOFF) (g stop)) (seqList [
-    RowScalar.loadExt mEA, mcopy (g next) (c mEA) (c 160), inc next 160]),
+    load, mcopy (g next) (c mEA) (c 160), inc next 160]),
   put cursor (c 12),
   whileDo (eLt (g cursor) (g gather)) (seqList [
     put instruction (eCalldataLoad (g cursor)), inc cursor 5,
     mcopy (c mEA) (operand 26) (c 160),
     mcopy (c mEB) (operand 13) (c 160),
-    ifThenElse (eShr (g instruction) (c 255)) (.callFn fnExtMul)
+    ifThenElse (eShr (g instruction) (c 255)) (.callFn product)
       (seqList ((List.range 5).map fun j =>
         put (mER+32*j) (eXor (g (mEA+32*j)) (g (mEB+32*j))))),
     mcopy (operand 0) (c mER) (c 160)]),
-  put next (c output),
+  beforeGather, put next (c output),
   whileDo (eLt (g cursor) (g inputStart)) (seqList [
     put instruction (u16 (g cursor)), inc cursor 2,
     ifThenElse (eShr (g instruction) (c 15))
       (calldataCopy (g next) (eAdd (g inputStart)
-        (eMul (eAnd (g instruction) (c 32767)) (c 40))) (c 40)) encode,
+        (eMul (eAnd (g instruction) (c 32767)) (c 40))) (c 40)) store,
     inc next 40]),
   eSub (g next) (c output), c output, .halt .returnOp]
+
+private def runPage :=
+  runPageWith (.callFn fnInit) (RowScalar.loadExt mEA) (seqList []) encode fnExtMul
 
 -- The 571 padded sends occur only in the final residual. Read them
 -- directly from the authenticated proof prefix and accumulate the products.

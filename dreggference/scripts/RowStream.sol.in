@@ -1,0 +1,90 @@
+    // Research-only ordered history. Opt-in local Osaka tests only.
+    // The child bank can be used only after a decision for its history.
+    bytes32 constant appendProgram = 0x@APPEND@;
+    mapping(bytes32=>bytes32) private parent;
+    mapping(bytes32=>bytes32) private child;
+    mapping(bytes32=>bool) private decided;
+    bytes32 constant soloProgram = 0x@SOLO@;
+    @SOLO_PREPARE@
+    event Pending(bytes state,bytes tail);
+    event Closed(bytes32 key);
+
+    function append(bytes calldata previous,bytes calldata prefix,bytes calldata y,
+                    bytes calldata q,bytes calldata blockData) external {
+        require(block.chainid==31337 && y.length==920 && keccak256(blockData)==appendProgram);
+        bytes32 prior = keccak256(previous);
+        bool first = previous.length==0;
+        require(first ? q.length==0 : (previous.length==11680 && q.length==@QSIZE@ && child[prior]!=0));
+        (bytes memory header,bytes memory inputs) = childInputs(prefix);
+        bytes32 origin=keccak256(abi.encodePacked("Dregg/stream/leaf/v1",program,
+            appendProgram,keccak256(prefix),y));
+        bytes32 b=keccak256(abi.encodePacked(bytes1(0),origin));
+        bytes32 h=keccak256(abi.encodePacked("Dregg/stream/link/v1",prior,origin,q));
+        bytes32 t=first ? bytes32(bytes1(0x01)) : keccak256(abi.encodePacked(bytes1(0x01),h));
+        bytes memory prevAndQ = first ? new bytes(11640+@QSIZE@) : bytes.concat(previous[40:],q);
+        (bool ok,bytes memory out) = page.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowPage()")),blockData[32:],inputs,y,b,bytes8(0),
+            prevAndQ,t,bytes8(0)));
+        require(ok && out.length==11640+23160);
+        uint64 len = first ? 1 : uint64(bytes8(previous[:8]))+1;
+        bytes memory carry=abi.encodePacked(len,h,cut(out,0,11640));
+        bytes memory tail=bytes.concat(header,bytes32(0),cut(out,11640,23160));
+        bytes32 key=keccak256(carry);
+        require(child[key]==0);
+        parent[key]=prior;
+        child[key]=keccak256(tail);
+        emit Pending(carry,tail);
+    }
+
+    function decide(bytes calldata carry,bytes calldata first,bytes calldata advice) external {
+        bytes32 key=keccak256(carry);
+        require(block.chainid==31337 && carry.length==11680 && child[key]!=0 && advice.length==4840);
+        bytes32 seed=keccak256(abi.encodePacked("@DOMAIN@",program,key,advice[:440]));
+        bytes32 beta=keccak256(abi.encodePacked(bytes1(0),seed));
+        bytes32 t=keccak256(abi.encodePacked(bytes1(0x01),seed,advice[440:]));
+        bytes memory expanded=bytes.concat(hex"@CONSTANTS@",new bytes(365*40));
+        bytes memory scatter=hex"@SCATTER@";
+        assembly ("memory-safe") {
+            let src := add(carry.offset,40)
+            for { let i := 0 } lt(i,mload(scatter)) { i := add(i,2) } {
+                let pos := shr(240,mload(add(add(scatter,32),i)))
+                calldatacopy(add(add(expanded,32),pos),src,40)
+                src := add(src,40)
+            }
+        }
+        runPage(abi.encodePacked(key),program,abi.encodePacked(expanded,hex"@FIXED@",advice,
+            beta,bytes8(0),t,bytes8(0),carry[11600:]),first);
+    }
+
+    function step(bytes calldata state, bytes calldata blockData) external {
+        consume(10,state);
+        // Authenticated page outputs are whole 40-byte elements. The
+        // two fixed frame sizes are disjoint modulo 40 (64 and 1080).
+        if (state.length%40==0)
+            runPage(state[:1048],bytes32(state[1048:1080]),state[1080:],blockData);
+        else {
+            require(state.length%40==24);
+            runPage(state[:32],bytes32(state[32:64]),state[64:],blockData);
+        }
+    }
+
+    function complete(bytes memory header,bytes memory out) private {
+        if (header.length==1048) {
+            completeSolo(header,out);
+            return;
+        }
+        require(header.length==32 && out.length==80 && keccak256(out)==keccak256(new bytes(80)),"stream decision");
+        bytes32 key=bytes32(header);
+        decided[key]=true;
+        emit Closed(key);
+    }
+
+    // A suffix still owes its own scalar, commitment and opening checks.
+    function release(bytes32 key,bytes calldata tail) external {
+        require(decided[key] && child[key]==keccak256(tail),"undecided tail");
+        decided[parent[key]]=true;
+        delete child[key];
+        delete parent[key];
+        delete decided[key];
+        advance(11,tail);
+    }

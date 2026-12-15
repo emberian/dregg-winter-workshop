@@ -179,6 +179,11 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     () => rpc("eth_call", { to:rows.verifier, data }, "latest"), /revert/i);
   const ready = () => Promise.all(legs.map(rows.ready));
   const stages = [];
+  if (rows.stageGroup) {
+    stages.push(await rows.stageGroup(legs));
+    assert.deepEqual(await snapshot(),initial);
+    assert.deepEqual(await ready(),[false,false]);
+  }
   for (const leg of legs) {
     await refuse(action);
     stages.push(await rows.stageLeg(vault, leg));
