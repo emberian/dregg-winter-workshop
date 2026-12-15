@@ -89,6 +89,16 @@ the actual export. The optimizer reduces 715 facts to 708. Both receipts
 were checked in fresh processes. The HOL proof failed for 2027 and under
 the Lean policy.
 
+## When a requester needs several conclusions
+
+[The shared bundle experiment](math-sharing.md) checks eight public
+instances with one proof. Its ordered target is stronger than any one
+of the individual goals. Compare plans for the entire request list.
+Charging the full cost of a shared dependency to each goal can make the
+wrong plan win. The next unit of planning is the marginal cost of adding
+a goal to an already selected derivation DAG under a public class. Keep
+a separate cost for delivery to verifiers that need only one component.
+
 ## Where to look for 10–100×
 
 1. **Amortize the proof of a family.** The [HOL experiment](math-hol.md)
