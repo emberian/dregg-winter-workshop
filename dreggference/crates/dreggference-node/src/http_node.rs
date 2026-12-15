@@ -76,7 +76,7 @@ use crate::chain::{
     derive_ata, missing_ata_ixs, AccountInfoSummary, ChainClient, RpcChainClient, ATA_CREATE_COMPUTE_UNITS,
 };
 use crate::channel::{
-    absolute_voucher, decode_baggy_pk, hex_decode_fixed, hex_encode, local_tick, AnonPoolLedger,
+    decode_baggy_pk, hex_decode_fixed, hex_encode, AnonPoolLedger,
     AnonPoolPolicyConfig, PqTabWorker, MAX_POOL_BUNDLE_BYTES, MAX_POOL_PQ_SIG_BYTES,
 };
 use crate::connections::Permit;
@@ -1760,12 +1760,9 @@ impl<S> SessionTable<S> {
 
 /// One registered `DRGTAB01` escrow: its tick verifier and what the worker has billed to it.
 struct TabAccount {
-    /// Verifies the chain above the on-chain checkpoint the escrow had at registration: its tick
-    /// `k` is the escrow's tick `settled_tick + k`.
+    /// Verifies absolute ticks starting at the escrow's checkpoint at registration.
     verifier: TabTickVerifier,
-    settled_tick: u32,
-    /// Highest tick this worker has landed on chain, numbered as the escrow numbers its ticks
-    /// (`settled_tick` until the first claim).
+    /// Highest tick landed on chain, initially the verifier's base tick.
     claimed_tick: u32,
     /// The escrow account claims land on. The table is keyed by the escrow's `payword_id`, which
     /// is this address unless the escrow is pool-funded.
@@ -1835,7 +1832,10 @@ impl TabAccount {
             .verifier
             .accrued_payout()
             .map_err(|e| ("500 Internal Server Error", e.to_string()))?;
-        let deposit = u64::from(self.verifier.max_ticks()).saturating_mul(self.verifier.unit_price());
+        // The bill and accrued payout both start at registration. Claims during this
+        // session advance claimed_tick but leave that billing baseline unchanged.
+        let ticks = self.verifier.max_ticks() - self.verifier.base_tick();
+        let deposit = u64::from(ticks).saturating_mul(self.verifier.unit_price());
         let billed = self.answered_fee.saturating_add(fee);
         if billed > deposit {
             return Err((
@@ -1868,7 +1868,7 @@ impl TabAccount {
     }
 
     fn highest_tick(&self) -> u32 {
-        self.settled_tick + self.verifier.highest_tick()
+        self.verifier.highest_tick()
     }
 
     /// What the escrow's highest verified tick pays in total, as the escrow numbers it.
@@ -1914,9 +1914,8 @@ trait PayerAccount {
     fn qauth_key(&self) -> Option<&[u8; ED448_PUBLIC_KEY_LEN]>;
     /// Bind (or with `None`, unbind) the query key and the payer's signature over it.
     fn set_qauth(&mut self, qauth: Option<([u8; ED448_PUBLIC_KEY_LEN], [u8; 64])>);
-    /// Pay for a staged session with a tick of the payer's own `DTIK0001` chain; returns the
-    /// ticks it newly paid.
-    fn pay_session_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String>;
+    /// Accept a standalone or session-bound `DTIK0001` frame and reset the staging allowance.
+    fn accept_tab_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String>;
 }
 
 impl PayerAccount for TabAccount {
@@ -1954,12 +1953,12 @@ impl PayerAccount for TabAccount {
         self.qauth_key = qauth.map(|(pk, _)| pk);
     }
 
-    fn pay_session_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String> {
-        let local = local_tick(tick, self.settled_tick)
+    fn accept_tab_tick(&mut self, tick: &TabTickFrame) -> Result<u32, String> {
+        let delta = self.verifier
+            .verify_tick(tick)
             .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-        self.verifier
-            .verify_tick(&local)
-            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))
+        self.staged_unpaid = 0;
+        Ok(delta)
     }
 }
 
@@ -2002,7 +2001,7 @@ impl PayerAccount for ChannelEntry {
         ChannelEntry::set_qauth(self, qauth);
     }
 
-    fn pay_session_tick(&mut self, _tick: &TabTickFrame) -> Result<u32, String> {
+    fn accept_tab_tick(&mut self, _tick: &TabTickFrame) -> Result<u32, String> {
         Err("a PayChannel is paid by DVCH0002 vouchers (OP_PAY_CHANNEL_VOUCHER), not session ticks".into())
     }
 }
@@ -2380,8 +2379,7 @@ impl WorkerState {
                     payer
                         .verify_strict(&bind_msg, &Signature::from_bytes(payer_sig))
                         .map_err(|_| "tick session bind is not signed by the escrow's payer".to_string())?;
-                    paid_ticks = acct.pay_session_tick(tick)?;
-                    *acct.bill().staged_unpaid = 0;
+                    paid_ticks = acct.accept_tab_tick(tick)?;
                 }
             }
             acct.billable(fee).map_err(|(_, msg)| msg)?;
@@ -2396,12 +2394,9 @@ impl WorkerState {
             Ok(())
         })
         .unwrap_or_else(|| Err("no tick verifier is registered for this escrow".into()))?;
-        if let (SessionProof::Tick { tick, .. }, true) = (&bind.proof, paid_ticks > 0) {
-            self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
-                .map_err(|e| format!("tick verified but not persisted: {e}"))?;
+        if let SessionProof::Tick { tick, .. } = &bind.proof {
+            self.record_verified_tick(tick, paid_ticks)?;
         }
-        self.total_tab_ticks_verified
-            .fetch_add(u64::from(paid_ticks), Ordering::Relaxed);
         Ok(())
     }
 
@@ -2632,7 +2627,6 @@ impl WorkerState {
     fn register_tab(
         &self,
         verifier: TabTickVerifier,
-        settled_tick: u32,
         address: Address,
         payer: Option<[u8; 32]>,
         credit_queries: u64,
@@ -2663,8 +2657,7 @@ impl WorkerState {
             (tab, verifier.allowance_id()),
             TabAccount {
                 verifier,
-                settled_tick,
-                claimed_tick: settled_tick,
+                claimed_tick: verifier.base_tick(),
                 address,
                 answered_fee: 0,
                 last_seq: 0,
@@ -2928,11 +2921,10 @@ impl WorkerState {
         let payword_id = escrow.payword_id;
         self.register_tab(
             *session.verifier(),
-            escrow.settled_tick,
             tab,
             Some(escrow.payer),
             credit_queries,
-            Some(last_claim_slot(escrow.expiry_slot, escrow.claim_grace_slots)),
+            Some(last),
         )?;
         self.tab_verifiers
             .lock()
@@ -3910,6 +3902,14 @@ impl WorkerState {
         })
     }
 
+    /// Called after releasing the payer lock for either way a worker receives a tick.
+    fn record_verified_tick(&self, tick: &TabTickFrame, delta: u32) -> Result<(), String> {
+        self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
+            .map_err(|e| format!("tick verified but not persisted: {e}"))?;
+        self.total_tab_ticks_verified.fetch_add(u64::from(delta), Ordering::Relaxed);
+        Ok(())
+    }
+
     /// Verify one `DTIK0001` frame against the verifier of its escrow. The reply reports the
     /// escrow's highest verified tick and total payout as the escrow numbers them.
     fn verify_tab_tick_wire(&self, wire: &[u8]) -> Result<PayTabTickBinResp, String> {
@@ -3918,25 +3918,14 @@ impl WorkerState {
         let acct = map
             .get_mut(&(tick.tab_id, tick.allowance_id))
             .ok_or_else(|| "unknown (tab_id, allowance_id) PayWord verifier".to_string())?;
-        let local = local_tick(&tick, acct.settled_tick)
-            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-        let delta = acct
-            .verifier
-            .verify_tick(&local)
-            .map_err(|e| format!("TabTickVerifier rejected tick: {e}"))?;
-        acct.staged_unpaid = 0;
+        let delta = acct.accept_tab_tick(&tick)?;
         let reply = PayTabTickBinResp {
             delta_ticks: delta,
             highest_tick: acct.highest_tick(),
             accrued_payout: acct.total_payout(),
         };
         drop(map);
-        if delta > 0 {
-            self.journal_tab(&TabRecord::Tick { frame: tick.to_wire_bytes() })
-                .map_err(|e| format!("tick verified but not persisted: {e}"))?;
-        }
-        self.total_tab_ticks_verified
-            .fetch_add(u64::from(delta), Ordering::Relaxed);
+        self.record_verified_tick(&tick, delta)?;
         Ok(reply)
     }
 
@@ -4354,7 +4343,7 @@ impl WorkerHttpServer {
 
     /// Register a post-quantum `PayWord` [`TabTickVerifier`] on this worker server so incoming
     /// `OP_PAY_TAB_TICK` (`108 B` `DTIK0001`) frames are verified in `~114 ns` and queries billed
-    /// to its escrow are served. The verifier's chain starts at the escrow's `pay_root`, and the
+    /// to its escrow are served. The verifier may resume at an on-chain checkpoint. The
     /// escrow account is taken to be at the verifier's `tab_id`. `payer` is the Ed25519 key that
     /// signs the escrow's session binds; without one its sessions are bound by tick only.
     pub fn register_tab_verifier(
@@ -4364,7 +4353,7 @@ impl WorkerHttpServer {
     ) -> Result<(), NodeError> {
         let address = Address::new_from_array(verifier.tab_id());
         self.state
-            .register_tab(verifier, 0, address, payer, TAB_CREDIT_QUERIES, None)
+            .register_tab(verifier, address, payer, TAB_CREDIT_QUERIES, None)
             .map_err(NodeError::Http)
     }
 
@@ -4453,7 +4442,7 @@ impl WorkerHttpServer {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&(*tab_id, *allowance_id))
-            .map(|a| absolute_voucher(&a.verifier, a.settled_tick))
+            .map(|a| a.verifier.current_voucher())
     }
 
     /// Current `(highest_tick, accrued_payout)` for `(tab_id, allowance_id)`.
@@ -5060,7 +5049,7 @@ fn claim_tab_now(
     let voucher = {
         let map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
         find_tab_by_address(&map, address.as_array())
-            .map(|(_, a)| absolute_voucher(&a.verifier, a.settled_tick))
+            .map(|(_, a)| a.verifier.current_voucher())
             .ok_or_else(|| ("404 Not Found", "escrow disappeared before its claim".into()))?
     };
     let rep = submit_tab_claim(
@@ -9716,6 +9705,63 @@ mod tests {
                 .ok()
             })
             .expect("worker starts on its journals")
+    }
+
+    #[test]
+    fn tab_resumed_from_partial_settlement_replays_absolute_ticks_and_only_bills_the_tail() {
+        use dreggference_wire::tab_voucher::StackTabPayer;
+
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Keypair::new();
+        let key = SigningKey::from_bytes(&[0x44; 32]);
+        let start = || journaled_test_server(dir.path(), &worker);
+        let (tab, data) = canonical_escrow(
+            &Address::new_from_array(JOURNALED_PROGRAM),
+            &worker.pubkey(),
+            key.verifying_key().to_bytes(),
+            7,
+            1_000,
+        );
+        let escrow = TabEscrow::unpack(&data).unwrap();
+        let id = escrow.payword_id;
+        let allowance = escrow.allowance_id;
+        let (mut payer, root) = StackTabPayer::new(id, allowance, escrow.chain_id, 4, [7; 32]).unwrap();
+        let checkpoint = payer.issue_tick(2).unwrap();
+        let data = repack_escrow(&data, |e| {
+            e.max_ticks = 4;
+            e.pay_root = root;
+            e.settled_tick = checkpoint.tick;
+            e.last_preimage = checkpoint.preimage;
+        });
+        let third = payer.next_tick().unwrap();
+        {
+            let srv = start();
+            srv.register_tab_escrow(tab, &data).unwrap();
+            assert_eq!(srv.tab_verifier_stats(&id, &allowance), Some((2, 2_000)));
+            assert!(srv.state.verify_tab_tick_wire(&checkpoint.to_wire_bytes()).is_err());
+            let paid = srv.state.verify_tab_tick_wire(&third.to_wire_bytes()).unwrap();
+            assert_eq!((paid.delta_ticks, paid.highest_tick, paid.accrued_payout), (1, 3, 3_000));
+        }
+        let srv = start();
+        let voucher = srv.tab_verifier_voucher(&id, &allowance).unwrap();
+        assert_eq!((voucher.tick, voucher.preimage), (3, third.preimage));
+        let backlog = &srv.tab_backlog()[0];
+        assert_eq!((backlog.claimed_tick, backlog.unclaimed_payout), (2, 1_000));
+        let bind = |tick| SessionBind::with_tick(tick, "tail", &[9; 32], 0, &key);
+        assert!(srv.state.admit_session("tail", &[9; 32], &bind(third)).is_err());
+        assert_eq!(srv.total_tab_ticks_verified(), 1);
+        let fourth = payer.next_tick().unwrap();
+        srv.state.admit_session("tail", &[9; 32], &bind(fourth)).unwrap();
+        assert_eq!(srv.total_tab_ticks_verified(), 2);
+        drop(srv);
+        let srv = start();
+        assert_eq!(srv.tab_verifier_stats(&id, &allowance), Some((4, 4_000)));
+        let mut map = srv.state.tab_verifiers.lock().unwrap();
+        let acct = map.get_mut(&(id, allowance)).unwrap();
+        assert_eq!(acct.verifier.accrued_payout(), Ok(2_000));
+        acct.claimed_tick = 4;
+        assert_eq!(acct.billable(2_000), Ok(2_000));
+        assert_eq!(acct.billable(2_001).unwrap_err().0, "402 Payment Required");
     }
 
     #[test]

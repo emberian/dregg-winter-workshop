@@ -118,6 +118,79 @@ H^2(x) = 829270354d8d822ff30ee240d487307f67197ec9f2d144daf73f39b6ed37ae9d
 H^3(x) = b8a3c53a127a0aaa0a6cceeac4797ee09cb84ebea29c242a2cbab7b365fb5230
 ```
 
+## What a tick authorizes
+
+A payer releases a cumulative entitlement. A worker with the latest frame
+can prove the difference from the settled checkpoint. One frame may cover
+many queries, and a prepaid query may need no new frame. This distinction
+matters for both throughput and incentives.
+
+| Event | What the receiver learns | What still needs checking |
+| --- | --- | --- |
+| Verified frame | A preimage for an absolute tick on the agreed chain | Escrow funding, remaining claim interval and settlement |
+| Signed inference receipt | The worker committed to a particular answer | Computation, delivery and the user's ability to decrypt |
+| Successful local check | The client accepted the requested computation | Whether the client transmitted the tick and the worker collected it |
+| Successful claim | The escrow paid the incremental amount | Any separate claim for harm |
+
+[The packed client](../crates/dreggference-node/src/dpw_packed_gpu.rs) may
+prepay a tick to claim a connection. It verifies each packed answer and
+defers the previous barrier's payment to the next request. A barrier may
+contain eight queries. The number of ticks at risk depends on the fee,
+unit price, previous rounding and outstanding credit. A local tick
+simulation alone establishes neither network delivery nor collection.
+
+Worker sessions resume the shared `TabTickVerifier` at the settled tick.
+`PqTabWorker::verifier()` now exposes the original root, absolute
+`highest_tick()` and original `max_ticks()`. Use `base_tick()` to recover
+the starting checkpoint. `accrued_payout()` counts only the increment.
+The former Rust helpers `local_tick` and `absolute_voucher` are removed.
+Both HTTP payment paths use the same journal and reset staged work only
+after verification. The wire format stays the same.
+
+### Rolling release budget
+
+For a paid packed run, add `--tab-window 8 1000` to allow eight new ticks
+in each rolling second. The optional policy is local to the payer process.
+It leaves the escrow, total allowance and worker wire unchanged. Reapply
+it on each run. A resumed payer counts earlier releases and the outstanding
+crash lease as recent, capped at the window size. This can delay the next
+new tick by one interval.
+
+[The payer](../crates/dreggference-node/src/channel.rs) charges only an
+increase in the absolute tick. Replaying a frame or accepting work already
+covered by a prepayment consumes zero additional ticks. Each increase
+replenishes after its own interval. A full 64-entry queue combines the
+newest events at the later time, which can delay a refill. The blocking
+GPU client checks admission before sending work, settles pending payments
+before a wait and refuses a barrier too large for an entire window. Budget
+for the largest barrier and allow for worker timeouts and escrow expiry.
+This bounds issuance on one configured payer. Multiple independent tabs,
+a copied seed or another client require a shared allocation authority.
+
+### The last exchange
+
+The [Lean game](../lean/Dreggference/AvailabilityAndIcGames.lean) assumes
+positive margins, a finite stream, no discounting and unilateral stopping.
+On the final stripe a prepaid relay can save its forwarding cost by stopping.
+A payer charged after delivery can save the price. For strict cooperation
+in this model the respective *enforceable* loss must exceed that saving.
+Equality permits indifference. A tick carries no proof of delivery, and
+the model does not assume that a timeout identifies a guilty party.
+
+Keep the following questions separate when extending the protocol.
+
+1. Which outcomes can the recipient check before release? Prefer local checks.
+2. Which failures have publicly attributable evidence? Verify a complete
+   signed contradiction directly when feasible. Use a staged computation
+   when a verifier needs several transactions. Reserve interactive
+   adjudication for missing evidence that another party must supply.
+3. Who absorbs the final unpaid or prepaid unit when evidence is unavailable?
+   Bound this exposure explicitly. A slash of an operator bond does not
+   restore the user's principal automatically.
+4. Which allocations are consumable and which replenish? A delegated
+   session still needs aggregate sibling limits, cancellation, and a policy
+   for returning unused reservations when a downstream call times out.
+
 ## Claim Checkpoints and the 4096-Step Cap
 
 `CLAIM_PQ_TAB_TICKS` with `(tick, preimage)` requires `settled_tick < tick <= max_ticks` and `delta = tick - settled_tick <= 4,096` (`MAX_CLAIM_STEP_TICKS`), rejecting a larger step before any hashing. It then checks `H^delta(preimage) == last_preimage`, sets `settled_tick = tick` and `last_preimage = preimage`, and pays `delta * unit_price`.
@@ -182,6 +255,6 @@ The escrow has no dispute state and no instruction that reverses a claim. A work
 - `OPEN_BOND_DISPUTE` (opcode `14`) takes the worker-signed `StreamReceipt` and the client-signed query authorization, pins the disputed matrix through the model's manifest, and opens a case in the `Dispute58` column court. `SETTLE_BOND_SLASH` (`15`) slashes the bond once the court convicts; `RELEASE_BOND_DISPUTE` (`16`) frees it when the court exonerates or the case is abandoned. None of the three reads or writes an escrow account.
 - `Ed448` fraud slashing (opcodes `23..=25`) convicts a worker from its own `Ed448`-signed statements.
 
-`StreamReceipt.tab` holds the address of the `DRGTAB01` escrow or `PayChannel` a query was billed to (all-zero for an unbilled query). It is part of the signed receipt digest, and the receipt is slashable whether or not that account still exists. `SETTLE_BOND_SLASH` and `INSTANT_SCAN_COLUMN_SLASH` carry a `TabPayerProof` to lock the `10%` finder share (`SLASH_FINDER_BPS = 1_000`) to the owner of that PDA: the `PqTab` proof is `65 B` (`payer || nonce || bump`), and the `PayChannel` proof is `98 B` (`owner || vault_nonce || vault_bump || channel_id || channel_bump`). The program derives both PDAs and pays only the proved payer/owner. An empty body gives no finder share and sends the whole slash to the treasury; it is mandatory for `tab == 0`, while a billed receipt accepts it only after its payer-priority window. The remaining `90%` of a finder-paid slash goes to the treasury/burn.
+`StreamReceipt.tab` holds the address of the `DRGTAB01` escrow or `PayChannel` a query was billed to (all-zero for an unbilled query). It is part of the signed receipt digest, and the receipt is slashable whether or not that account still exists. `SETTLE_BOND_SLASH` and `INSTANT_SCAN_COLUMN_SLASH` carry a `TabPayerProof` to lock the `10%` finder share (`SLASH_FINDER_BPS = 1_000`) to the owner of that PDA: the `PqTab` proof is `65 B` (`payer || nonce || bump`), and the `PayChannel` proof is `98 B` (`owner || vault_nonce || vault_bump || channel_id || channel_bump`). The program derives both PDAs and pays only the proved payer/owner. An empty body gives no finder share and sends the whole slash to the treasury; it is mandatory for `tab == 0`, while a billed receipt accepts it only after its payer-priority window. The remaining `90%` of a finder-paid slash goes to the configured builder treasury. The [operator slash handler](../crates/dreggference-program/src/processor.rs) transfers that amount to a token account. It does not burn the tokens.
 
 A client that rejects a response before decrypting reveals no further tick for it, so the worker's highest voucher does not advance for a response the client refused.

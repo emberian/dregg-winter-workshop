@@ -60,7 +60,7 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                           [--sketch-keyfile FILE]
                           [--worker-operator PUBKEY | --mldsa44-pin HEX64]
                           [--tab-session FILE [--tab-fee N] [--tab-sync-lease T]
-                          [--tab-voucher-out FILE]]]
+                          [--tab-window TICKS MS] [--tab-voucher-out FILE]]]
                          [--stream-lm-head | --local-cpu-lm-head] [--verify-fp32 | --verifiable-token]
                          [--dispute-keypair KP [--channel HEX] [--model-id N] [--min-slot N]
                           [--fee N] [--dispute-evidence-out FILE]
@@ -87,7 +87,9 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          covered by FILE before its DTIK0001 tick is sent (one write of FILE covers
                          the next --tab-sync-lease ticks, default 16, maximum 16; FILE stores the
                          exact released position separately so a crash never releases unused lease
-                         ticks; 0 writes FILE on every release), and the run ends by
+                         ticks; 0 writes FILE on every release). --tab-window TICKS MS paces new
+                         tick releases over each rolling MS interval. Reapply at every run. On
+                         resume prior ticks count as recent for one interval. The run ends by
                          printing the DVCH0001 voucher for every tick released (hex, also written
                          to --tab-voucher-out) after checking it against the escrow's claim rule.
                          --mtp T (2..=8, T <= R) decodes through the blk.64 MTP speculative
@@ -221,6 +223,7 @@ struct BonsaiTabCliOpts {
     fee_per_query: Option<u64>,
     /// Releases one write of the session file covers (`0`: a write per release).
     sync_lease_ticks: u32,
+    window: Option<(u32, u64)>,
     voucher_out: Option<PathBuf>,
 }
 
@@ -383,6 +386,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut barrier_multi = true;
     let mut tab_session: Option<PathBuf> = None;
     let mut tab_fee: Option<u64> = None;
+    let mut tab_window = None;
     let mut tab_sync_lease: Option<u32> = None;
     let mut tab_voucher_out: Option<PathBuf> = None;
     let mut mtp_tokens: Option<usize> = None;
@@ -422,6 +426,14 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--sketch-keyfile" => sketch_keyfile = Some(PathBuf::from(args.value(&f)?)),
             "--tab-session" => tab_session = Some(PathBuf::from(args.value(&f)?)),
             "--tab-fee" => tab_fee = Some(args.parsed(&f)?),
+            "--tab-window" => {
+                let ticks: u32 = args.parsed(&f)?;
+                let millis: u64 = args.parsed(&f)?;
+                if ticks == 0 || millis == 0 || tab_window.is_some() {
+                    return Err("--tab-window takes one positive TICKS MS pair".into());
+                }
+                tab_window = Some((ticks, millis));
+            }
             "--tab-sync-lease" => {
                 let lease: u32 = args.parsed(&f)?;
                 if lease > MAX_TAB_SYNC_LEASE_TICKS {
@@ -662,14 +674,15 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             Some(BonsaiTabCliOpts {
                 session,
                 fee_per_query: tab_fee,
+                window: tab_window,
                 sync_lease_ticks: tab_sync_lease.unwrap_or(DEFAULT_TAB_SYNC_LEASE_TICKS),
                 voucher_out: tab_voucher_out,
             })
         }
         None => {
-            if tab_fee.is_some() || tab_sync_lease.is_some() || tab_voucher_out.is_some() {
+            if tab_window.is_some() || tab_fee.is_some() || tab_sync_lease.is_some() || tab_voucher_out.is_some() {
                 return Err(
-                    "--tab-fee, --tab-sync-lease and --tab-voucher-out require --tab-session FILE".into(),
+                    "--tab-window, --tab-fee, --tab-sync-lease and --tab-voucher-out require --tab-session FILE".into(),
                 );
             }
             None
@@ -1339,6 +1352,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 let mut ticks_at_start = 0u32;
                 if let (Some(tab), Some(session), Some(fee)) = (&opts.tab, tab_session, tab_fee) {
                     ticks_at_start = session.released_ticks();
+                    let session = match tab.window {
+                        Some((ticks, ms)) => session.with_release_window(ticks, std::time::Duration::from_millis(ms))
+                            .map_err(|e| e.to_string())?,
+                        None => session,
+                    };
                     let payer = DpwPackedTabPayer::new(session, fee)
                         .map_err(|e| e.to_string())?
                         .with_release_lease(tab.sync_lease_ticks);
@@ -2120,7 +2138,7 @@ mod tests {
         let pin_hex = "ab".repeat(32);
         let paid = packed(&[
             "--packed-gpu", "8", "--mtp", "8", "--tab-session", "tab.session", "--tab-fee", "25",
-            "--tab-voucher-out", "v.hex", "--dispute-keypair", "client.ed448", "--mldsa44-pin", &pin_hex,
+            "--tab-window", "8", "1000", "--tab-voucher-out", "v.hex", "--dispute-keypair", "client.ed448", "--mldsa44-pin", &pin_hex,
         ])
         .expect("paid packed GPU run");
         // Fable #4: paying without recourse is refused (no QAUTH, or no operator ML-DSA-44 pin).
@@ -2146,11 +2164,14 @@ mod tests {
             Some(BonsaiTabCliOpts {
                 session: PathBuf::from("tab.session"),
                 fee_per_query: Some(25),
+                window: Some((8, 1000)),
                 sync_lease_ticks: DEFAULT_TAB_SYNC_LEASE_TICKS,
                 voucher_out: Some(PathBuf::from("v.hex")),
             })
         );
         assert_eq!(paid.mtp_tokens, Some(8));
+        assert!(packed(&["--packed-gpu", "8", "--tab-window", "1", "10"]).is_err());
+        assert!(packed(&["--tab-window", "0", "100"]).unwrap_err().contains("positive"));
         assert!(packed(&["--tab-session", "tab.session"]).is_err());
         assert!(packed(&["--packed-gpu", "8", "--tab-fee", "25"]).is_err());
         assert!(packed(&["--packed-gpu", "8", "--tab-session", "t", "--tab-fee", "0", "--dispute-keypair", "k", "--mldsa44-pin", &pin_hex]).is_err());
