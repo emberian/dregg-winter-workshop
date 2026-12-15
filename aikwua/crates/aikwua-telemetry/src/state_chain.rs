@@ -38,6 +38,9 @@ use crate::pq_meter::{
 
 const PROTOCOL: &[u8] = b"aikwua-state-chain/v2";
 
+/// The circuit decomposes the predecessor epoch into three bytes.
+pub(crate) const MAX_EPOCH: u64 = 1 << 24;
+
 /// Private cumulative meter state at the end of an epoch (`Aikwua.StateChain.MeterState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MeterState {
@@ -185,10 +188,10 @@ pub fn build_epoch_witness<'d>(
         return Err(StateChainError::InvalidBatch("enrolled_pk_leaf mismatch"));
     }
 
-    let epoch = tw.prev_state.epoch + 1;
-    if tw.prev_state.epoch >= (1 << 24) {
-        return Err(StateChainError::BudgetExceeded("prev_epoch exceeds 2^24"));
+    if tw.prev_state.epoch >= MAX_EPOCH {
+        return Err(StateChainError::BudgetExceeded("previous epoch must fit in 24 bits"));
     }
+    let epoch = tw.prev_state.epoch + 1;
     let b_energy = batch_energy(&tw.samples);
     let b_high = batch_high_links(&tw.samples);
     let next_energy = tw.prev_state.total_energy + b_energy;
@@ -550,6 +553,9 @@ pub struct EpochLedger {
     pub expected_tier: SecurityTier,
     pub current_epoch: u64,
     pub current_state_commit: Digest4,
+    // Keep exact set membership. The epoch is one input of a digest with
+    // private key and salt. Monotone epoch numbers do not imply distinct
+    // digests. At most MAX_EPOCH entries can be admitted from genesis.
     seen_nullifiers: HashSet<[u64; 4]>,
 }
 
@@ -597,6 +603,9 @@ impl EpochLedger {
         }
         if public.enrolled_pk_leaf != self.enrolled_pk_leaf {
             return Err(StateChainError::ChainMismatch("enrolled_pk_leaf mismatch"));
+        }
+        if self.current_epoch >= MAX_EPOCH {
+            return Err(StateChainError::BudgetExceeded("epoch chain exhausted"));
         }
         if public.epoch != self.current_epoch + 1 {
             return Err(StateChainError::ChainMismatch("non-monotonic epoch"));

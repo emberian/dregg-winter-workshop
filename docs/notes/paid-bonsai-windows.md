@@ -22,6 +22,20 @@ Use the fixed reference continuation [11751, 13, 198, 760]. The batch takes five
 
 The fixed continuation is a test input. The three paid-path outputs above were measured separately. This parity test neither samples nor generates proofs. Batch and sequential transcript bytes need not agree.
 
+## Measure the paid path through collection
+
+Run the [lease driver](../../scripts/measure-funded-inference.py) twice with the pinned GGUF and current funded example. The second run loses the payment after draw two. It must restart the worker, recover the exact receipt history and acknowledge that draw before it counts toward throughput.
+
+```sh
+DSIG_THREADS=2 python3 -B scripts/measure-funded-inference.py --registered --tokens 3
+DSIG_THREADS=2 python3 -B scripts/measure-funded-inference.py --registered --tokens 3 --retry-at 2
+python3 -B scripts/test-measure-funded-inference.py
+```
+
+The summary appears only after balanced local settlement. It includes startup through first acknowledgement, mean subsequent step time, replay response bytes per accepted token, elapsed time from last acknowledgement through collection, total time per token and settled tokens per second. Polling and retry delay count toward elapsed time. Byte counts cover each unique replay response once and exclude protocol overhead. The driver checks the model pin, cursor, receipt history, restarted process and final balances. It trusts the native verifier and local host for the computations behind those receipts.
+
+This measures sequential sampled service. Independent executions may select different tokens. The fixed-continuation logit comparison above remains a separate arithmetic control. A paid window benchmark still needs proof and payment for a committed accepted prefix before its numbers can be compared here.
+
 ## What should cross a lease boundary
 
 * Pin a model release including the GGUF digest, projection commitment and execution plan. Workers cache public matrices independently of customer sessions. A trusted checkpoint saves buyer setup. A digest alone cannot supply missing matrix or cache data.

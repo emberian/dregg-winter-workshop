@@ -116,7 +116,149 @@ fn public_tab() -> [u8; 108] {
     payment.to_wire_bytes()
 }
 
+use panzk_zkvm::bushel_host::{cap_digest, AuthGrant, CapTable, GrantScope};
+use qsag_cred::tab::Allowance;
+use std::{fs, io::Write, path::Path, process::Command};
+
+const OWNER: u64 = 1;
+const AGENT: u64 = 2;
+const SLOT: u32 = 7;
+const OP: u32 = 0;
+
+// Rebuild this fixture's grant turns from a fixed genesis. In a deployment,
+// the signed host history must come from an independent authority.
+fn directory(allowance: &Allowance, rotate: bool) -> CapTable {
+    let via = AuthGrant {
+        holder: OWNER,
+        ops_mask: 0,
+        cap: 0,
+        ..AuthGrant::own(AGENT)
+    };
+    let mut table =
+        CapTable::genesis(&[(OWNER, 0, AuthGrant::own(OWNER)), (OWNER, 1, via)]).unwrap();
+    let grant = AuthGrant {
+        holder: AGENT,
+        scope: GrantScope::Object(71, 42),
+        ops_mask: 1 << OP,
+        offset: allowance.budget_offset,
+        cap: allowance.cap_amount,
+        expiry_era: allowance.scope.era_ttl,
+        ..AuthGrant::own(OWNER)
+    };
+    table.delegate_slot(OWNER, 0, 1, &grant, SLOT).unwrap();
+    if rotate {
+        assert_eq!(table.revoke_slot(OWNER, 0).unwrap(), 1);
+        table.delegate_slot(OWNER, 0, 1, &grant, SLOT).unwrap();
+    }
+    table
+}
+
+// Park a local callback against the generation of the actual Bushel slot.
+// The name, operation and model/prefix digests are fixed fixture inputs.
+fn resolve(table: &CapTable, name: &str, allowance: &Allowance, era: u64) -> Option<Word> {
+    if name != "assistant/infer" {
+        return None;
+    }
+    let grant = table.invoke_via_slot(AGENT, SLOT, (71, 42), OP).ok()?;
+    if grant.root != OWNER
+        || grant.offset != allowance.budget_offset
+        || grant.cap != allowance.cap_amount
+        || !grant.caveats.is_empty()
+        || era > grant.expiry_era
+        || era > allowance.scope.era_ttl
+    {
+        return None;
+    }
+    let cap = cap_digest(table.slot(AGENT, SLOT)?);
+    Some(sha256(&[
+        b"parked-call/v1",
+        name.as_bytes(),
+        &OP.to_le_bytes(),
+        &cap,
+        &allowance.tab_id,
+        &allowance.allowance_id,
+        &allowance.worker_id,
+        &allowance.scope.payee_id,
+        &[81; 32],
+        &[82; 32],
+    ]))
+}
+
+// The local probe serializes a single writer and uses a fresh private dir.
+fn persist(dir: &Path, name: &str, bytes: &[u8]) {
+    let temp = dir.join("next");
+    let mut file = fs::File::create_new(&temp).unwrap();
+    file.write_all(bytes).unwrap();
+    file.sync_all().unwrap();
+    fs::rename(temp, dir.join(name)).unwrap();
+    fs::File::open(dir).unwrap().sync_all().unwrap();
+}
+
+fn restored_watch(dir: &Path) {
+    let mut book = TabEscrowState::from_wire(&fs::read(dir.join("escrow")).unwrap()).unwrap();
+    let v = TabTickVoucher::from_wire_bytes(&fs::read(dir.join("voucher")).unwrap()).unwrap();
+    let registered = &book.open_allowance(&v.allowance_id).unwrap().allowance;
+    let parked: Word = fs::read(dir.join("parked")).unwrap().try_into().unwrap();
+    let active = directory(registered, false);
+    let rotated = directory(registered, true);
+    // Compare at the same still-valid era to isolate replacement from timeout.
+    assert_eq!(
+        resolve(&active, "assistant/infer", registered, 2),
+        Some(parked)
+    );
+    assert_ne!(
+        resolve(&rotated, "assistant/infer", registered, 2).unwrap(),
+        parked
+    );
+    assert!(resolve(&active, "assistant/infer", registered, 36).is_none());
+    assert!(resolve(&active, "assistant/other", registered, 2).is_none());
+    // The watcher presents earned evidence even though the old callback is stale.
+    assert_eq!(book.settle_payee_voucher(&v).unwrap(), 3);
+    book.check_invariants().unwrap();
+    persist(dir, "escrow", &book.to_wire());
+}
+
+fn replay_delivery(book: TabEscrowState, voucher: &TabTickVoucher, parked: Word) -> TabEscrowState {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = std::env::temp_dir().join(format!("dww-grant-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+    persist(&dir, "escrow", &book.to_wire());
+    persist(&dir, "voucher", &voucher.to_wire_bytes());
+    persist(&dir, "parked", &parked);
+    drop(book);
+    let run = || {
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--restore-watch")
+            .arg(&dir)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::read(dir.join("escrow")).unwrap()
+    };
+    let accepted = run();
+    // Lose the first acknowledgement. A second fresh process must preserve the same book.
+    assert_eq!(run(), accepted);
+    let restored = TabEscrowState::from_wire(&accepted).unwrap();
+    assert_eq!(
+        restored
+            .open_allowance(&voucher.allowance_id)
+            .unwrap()
+            .highest_claimed_tick,
+        3
+    );
+    for f in ["escrow", "voucher", "parked"] {
+        fs::remove_file(dir.join(f)).unwrap();
+    }
+    fs::remove_dir(dir).unwrap();
+    restored
+}
+
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--restore-watch")) {
+        restored_watch(Path::new(&std::env::args_os().nth(2).unwrap()));
+        return;
+    }
+
     let public = public_tab();
     let mut issuer = TabSigner::mldsa44([1; 32]);
     let terms = TabEscrowTerms {
@@ -158,6 +300,7 @@ fn main() {
         TickVerifyLimits::default(),
     )
     .unwrap();
+    let parked = resolve(&directory(s, false), "assistant/infer", s, 2).unwrap();
     let tick = b.issue_tick(3).unwrap();
     let wrong = RequestContext {
         resource: b"/model/gate",
@@ -207,12 +350,17 @@ fn main() {
             .unwrap(),
         1
     );
-    assert_eq!(book.settle_payee_voucher(&voucher).unwrap(), 3);
-    assert_eq!(book.settle_payee_voucher(&voucher).unwrap(), 3);
+    drop(b);
+    drop(receiver);
+    let mut book = replay_delivery(book, &voucher, parked);
+    println!(
+        "Re-grant refused the stale callback. Two watcher processes recorded one cumulative claim."
+    );
     book.advance_era(37).unwrap();
     let settlement = book.finalize_expiry_reclaim(&id).unwrap();
     assert_eq!((settlement.payout, settlement.slack_reclaimed), (30, 10));
     assert_eq!(book.locked_budget().unwrap(), 60);
+    assert!(book.finalize_expiry_reclaim(&id).is_err());
     assert_eq!(
         book.settle_payee_voucher(&sibling.current_voucher())
             .unwrap(),

@@ -76,6 +76,22 @@ First test 8- and 16-row exact kernels inside the existing [grouped GEMM](../../
 
 Potential disclosure is substantial. The streaming state consists of linear combinations of clear x and y. The first nonzero-weight row is recoverable from its aggregate and coefficient. Consecutive states reveal each update. Keep the state local or separately prove a hidden transition. A public chain observing only commitments cannot independently update clear vectors. Distinct W require separate checks unless the protocol proves an additional structural relation.
 
+## Exact checks near the activation limits
+
+The [packed window control](packed-window.rs) compares tiled arithmetic against the production `cleartext_gemm_i128` on synthetic packed weights. A signed 16-bit lane can sum 128 trits times activations up to magnitude 255 because 128 × 255 = 32,640. At magnitude 511 the same sum could reach 65,408. Split the group in two and widen each half before scaling. Each partial sum is at most 64 × 511 = 32,704. Larger inputs, trailing token rows and unscaled matrices use the reference path.
+
+The probe passed 56 comparisons with overflow checks enabled. It covers widths 4, 8, 16 and 32, both signs at the thresholds, a partial output strip, adjacent signed scales and a trailing token. To reproduce, set `BONSAI` to a warm `bonsai_model` rlib with the Four Russians module enabled.
+
+```sh
+out=$(mktemp -d)
+rustc --edition 2021 -C codegen-units=1 -C overflow-checks=yes \
+  -L "dependency=$(dirname "$BONSAI")" --extern "bonsai_model=$BONSAI" \
+  docs/notes/packed-window.rs -o "$out/compare"
+DSIG_THREADS=2 "$out/compare"
+```
+
+This checks exactness only. Production dispatch remains unchanged. Time registered-model prefill, independent requests and sequential decode separately before choosing a default width.
+
 ## A possible certificate boundary
 
 For a batch of independent users, use separate canonical token logs and bind their ordered roots, matrix identity, row counts and proposed effects before combining anything. Each locally checked fold for the same W is another pair A, B. Given trusted derivations of those pairs, a fresh random linear combination of A and B across users yields one more equation of exactly the same shape. The same applies to disjoint time intervals if the predecessor chain and cut state are checked. This preserves a single model scan at the root. A network verifier unable to observe the private logs would need a proof of their derivations and links to the folded values. Retain per-user authority checks and distinct consumption keys. The benchmark implements only the local, one-matrix fold and its checkpoint control.

@@ -288,3 +288,83 @@ fn learns_a_repeated_confirmation_delay_and_recovers_when_the_bank_speeds_up() {
     assert_eq!(probes, [4, 3, 2, 2, 1, 1, 1, 1]);
     assert_eq!(waits, [400, 400, 400, 400, 300, 150, 75, 0]);
 }
+
+#[test]
+fn wall_budget_includes_step_latency_and_clips_requested_sleeps() {
+    use std::cell::Cell;
+    let elapsed = Cell::new(0u64);
+    let mut retries = Vec::new();
+    let mut waits = Vec::new();
+    let result = Session::run_until(
+        NonZeroUsize::new(20).unwrap(),
+        |s| {
+            retries.push(s.can_retry());
+            // Simulated synchronous bank/status cost, independent of the
+            // conservative requested-sleep basis of retry authorization.
+            elapsed.set(elapsed.get() + 420);
+            Ok(Progress::Pending("packet".into()))
+        },
+        |_| (),
+        |d| {
+            let ms = d.as_millis() as u64;
+            waits.push(ms);
+            elapsed.set(elapsed.get() + ms);
+        },
+        || Some(Duration::from_millis(900u64.saturating_sub(elapsed.get()))),
+    )
+    .unwrap();
+    assert_eq!(result, Progress::Deadline);
+    assert_eq!(retries, [true, false]);
+    assert_eq!(waits, [60]);
+    assert_eq!(elapsed.get(), 900);
+}
+
+#[test]
+fn duplicate_crank_waits_for_rotation_without_a_pending_charge() {
+    let (job, pool, _) = fixture();
+    let payer = Keypair::new();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("book");
+    SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
+    let mut stage = vec![0; STAGE_STATE_OFF];
+    stage[..8].copy_from_slice(STAGE_MAGIC);
+    stage[STAGE_WRITER..STAGE_VK_KEY].copy_from_slice(payer.pubkey().as_ref());
+    stage[STAGE_VK_KEY..STAGE_VK_DIGEST].copy_from_slice(&job.route.vk);
+    stage[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&sbf_key_digest());
+    stage[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&job.statement().unwrap().1);
+    stage[STAGE_TIER] = job.tier;
+    stage[STAGE_PHASE] = PHASE_FROZEN;
+    let header = || bank(51, json!([account(job.route.verifier, &stage), pool, null]));
+    let confirmed = || status(json!({"slot":51,"confirmationStatus":"confirmed","err":null}));
+    let (mut rpc, server) = mock(vec![
+        genesis(),
+        header(),
+        blockhash(1),
+        ("sendTransaction", json!("echo")),
+        confirmed(),
+        header(),
+        blockhash(1),
+        header(),
+        blockhash(2),
+        ("sendTransaction", json!("echo")),
+        confirmed(),
+    ]);
+    let mut session = Session::default();
+    let mut step = || {
+        job.drive_in(&mut rpc, &payer, &path, false, &mut session)
+            .unwrap()
+    };
+    let Progress::Pending(first) = step() else {
+        panic!("missing first packet")
+    };
+    assert_eq!(step(), Progress::Advanced(1));
+    assert_eq!(step(), Progress::WaitingForBlockhash);
+    let book = SponsorBook::read(&path).unwrap();
+    assert_eq!((book.committed(), book.unresolved()), (5000, 0));
+    let Progress::Pending(second) = step() else {
+        panic!("missing second packet")
+    };
+    assert_ne!(first, second);
+    assert_eq!(step(), Progress::Advanced(2));
+    assert_eq!(server.join().unwrap().len(), 11);
+}

@@ -58,7 +58,7 @@ pub enum ChainError {
     AccountNotFound(String),
     #[error("account decode error: {0}")]
     Decode(String),
-    #[error("confirmation timeout after {0}s for signature {1}")]
+    #[error("confirmation unresolved after {0}s for signature {1}; reconcile before resubmitting")]
     ConfirmTimeout(u64, String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
@@ -245,6 +245,7 @@ pub struct RpcChainClient {
     rpc_url: String,
     agent: ureq::Agent,
     confirm_timeout: Duration,
+    request_deadline: Option<Instant>,
     verified_non_mainnet: bool,
     /// `SetComputeUnitPrice` (micro-lamports per CU) prepended to every transaction, if set.
     compute_unit_price: Option<u64>,
@@ -254,6 +255,39 @@ enum SigState {
     Confirmed(u64),
     Processed,
     Unknown,
+}
+
+/// A successful send returns a signature to reconcile. Give it one polling
+/// budget and a final status read. Only an expired blockhash with no observed
+/// execution can yield Ok(None), the sole permission to sign another attempt.
+fn confirm_submission(
+    sig: &str,
+    budget: Duration,
+    mut status: impl FnMut() -> Result<SigState, ChainError>,
+    valid: impl FnOnce() -> Result<bool, ChainError>,
+) -> Result<Option<u64>, ChainError> {
+    let start = Instant::now();
+    let unresolved = || ChainError::ConfirmTimeout(start.elapsed().as_secs(), sig.to_owned());
+    let mut processed = false;
+    let mut poll = || match status() {
+        Ok(state) => Ok(state),
+        Err(e @ ChainError::TransactionFailed { .. }) => Err(e),
+        Err(_) => Err(unresolved()),
+    };
+    while start.elapsed() < budget {
+        match poll()? {
+            SigState::Confirmed(slot) => return Ok(Some(slot)),
+            SigState::Processed => processed = true,
+            SigState::Unknown => {}
+        }
+        std::thread::sleep(Duration::from_millis(500).min(budget.saturating_sub(start.elapsed())));
+    }
+    let expired = matches!(valid(), Ok(false));
+    match poll()? {
+        SigState::Confirmed(slot) => Ok(Some(slot)),
+        SigState::Unknown if expired && !processed => Ok(None),
+        _ => Err(unresolved()),
+    }
 }
 
 /// Environment variable read by [`RpcChainClient::new`] for a default priority fee.
@@ -290,6 +324,7 @@ impl RpcChainClient {
             rpc_url: url,
             agent,
             confirm_timeout: Duration::from_secs(75),
+            request_deadline: None,
             verified_non_mainnet: false,
             compute_unit_price: std::env::var(PRIORITY_FEE_ENV).ok().and_then(|v| v.trim().parse().ok()),
         })
@@ -392,25 +427,37 @@ impl RpcChainClient {
             "method": method,
             "params": params,
         });
+        let remaining = || -> Result<Option<Duration>, ChainError> {
+            match self.request_deadline {
+                None => Ok(None),
+                Some(end) => end.checked_duration_since(Instant::now())
+                    .filter(|d| !d.is_zero()).map(Some)
+                    .ok_or_else(|| ChainError::Rpc("RPC deadline reached, retain pending journal".into())),
+            }
+        };
+        let backoff = |ms| -> Result<(), ChainError> {
+            let delay = Duration::from_millis(ms);
+            std::thread::sleep(remaining()?.map_or(delay, |left| left.min(delay)));
+            Ok(())
+        };
         let mut backoff_ms = 500u64;
         for attempt in 0..7 {
-            let resp = match self
-                .agent
-                .post(&self.rpc_url)
-                .set("Content-Type", "application/json")
-                .send_json(body.clone())
-            {
+            let mut request = self.agent.post(&self.rpc_url).set("Content-Type", "application/json");
+            if let Some(left) = remaining()? {
+                request = request.timeout(left);
+            }
+            let resp = match request.send_json(body.clone()) {
                 Ok(r) => r,
                 Err(ureq::Error::Status(code, r))
                     if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < 6 =>
                 {
                     let _ = r.into_string();
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff(backoff_ms)?;
                     backoff_ms = (backoff_ms * 2).min(8_000);
                     continue;
                 }
                 Err(ureq::Error::Transport(_)) if attempt < 6 => {
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff(backoff_ms)?;
                     backoff_ms = (backoff_ms * 2).min(8_000);
                     continue;
                 }
@@ -426,7 +473,7 @@ impl RpcChainClient {
                     || err_str.contains("Node is behind"))
                     && attempt < 6
                 {
-                    std::thread::sleep(Duration::from_millis(backoff_ms));
+                    backoff(backoff_ms)?;
                     backoff_ms = (backoff_ms * 2).min(8_000);
                     continue;
                 }
@@ -467,44 +514,13 @@ impl RpcChainClient {
         Ok(Hash::new_from_array(arr))
     }
 
-    fn wait_confirmation(&self, sig: &str) -> Result<u64, ChainError> {
-        let start = Instant::now();
-        while start.elapsed() < self.confirm_timeout {
-            let res = self.rpc_call(
-                "getSignatureStatuses",
-                json!([[sig], {"searchTransactionHistory": true}]),
-            )?;
-            if let Some(status) = res.pointer("/value/0") {
-                if !status.is_null() {
-                    if let Some(err) = status.get("err") {
-                        if !err.is_null() {
-                            return Err(ChainError::TransactionFailed {
-                                message: format!("{err}"),
-                                logs: String::new(),
-                            });
-                        }
-                    }
-                    let conf = status
-                        .get("confirmationStatus")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if conf == "confirmed" || conf == "finalized" {
-                        return Ok(status.get("slot").and_then(|v| v.as_u64()).unwrap_or(0));
-                    }
-                }
-            }
-            std::thread::sleep(Duration::from_millis(500));
-        }
-        Err(ChainError::ConfirmTimeout(
-            self.confirm_timeout.as_secs(),
-            sig.to_string(),
-        ))
-    }
-
     /// One status read of `sig`; an error if it executed and failed.
     fn signature_state(&self, sig: &str) -> Result<SigState, ChainError> {
         let res = self.rpc_call("getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
-        let Some(status) = res.pointer("/value/0").filter(|s| !s.is_null()) else { return Ok(SigState::Unknown) };
+        let status = res.pointer("/value/0").ok_or_else(|| ChainError::Decode("missing signature status".into()))?;
+        if status.is_null() {
+            return Ok(SigState::Unknown);
+        }
         if let Some(err) = status.get("err").filter(|e| !e.is_null()) {
             return Err(ChainError::TransactionFailed { message: format!("{err}"), logs: String::new() });
         }
@@ -850,26 +866,10 @@ impl ChainClient for RpcChainClient {
                 .as_str()
                 .ok_or_else(|| ChainError::Rpc(format!("sendTransaction non-string: {res}")))?
                 .to_string();
-            // A timed-out signature may still land while its blockhash is valid. Re-signing then
-            // could execute the instructions twice, so keep waiting on the same signature until
-            // the blockhash expires, take one last look at its status, and only then re-sign.
-            let slot = loop {
-                match self.wait_confirmation(&sig) {
-                    Ok(slot) => break Some(slot),
-                    Err(ChainError::ConfirmTimeout(_, _)) => {
-                        if self.blockhash_valid(&bh)? {
-                            continue;
-                        }
-                        match self.signature_state(&sig)? {
-                            SigState::Confirmed(slot) => break Some(slot),
-                            // In a block already: it can still confirm, so it is not re-signed.
-                            SigState::Processed => continue,
-                            SigState::Unknown => break None,
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            };
+            let slot = confirm_submission(
+                &sig, self.confirm_timeout, || self.signature_state(&sig),
+                || self.blockhash_valid(&bh),
+            )?;
             match slot {
                 Some(slot) => {
                     let (cu, fee, logs) =
@@ -903,7 +903,8 @@ impl ChainClient for RpcChainClient {
             .as_str()
             .ok_or_else(|| ChainError::Rpc(format!("requestAirdrop non-string: {res}")))?
             .to_string();
-        let _ = self.wait_confirmation(&sig)?;
+        // An airdrop has no locally known blockhash or automatic retry.
+        confirm_submission(&sig, self.confirm_timeout, || self.signature_state(&sig), || Ok(true))?;
         Ok(sig)
     }
 
@@ -989,6 +990,26 @@ mod priority_fee_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_confirmation_keeps_signature_and_never_resigns_processed() {
+        let mut reads = 0;
+        let result = confirm_submission("original", Duration::ZERO, || {
+            reads += 1;
+            Ok(SigState::Processed)
+        }, || Ok(false));
+        assert!(matches!(result, Err(ChainError::ConfirmTimeout(_, sig)) if sig == "original"));
+        assert_eq!(reads, 1);
+        let unknown = || Ok(SigState::Unknown);
+        let once = |valid| confirm_submission("original", Duration::ZERO, unknown, || valid);
+        assert!(matches!(once(Ok(true)), Err(ChainError::ConfirmTimeout(..))));
+        assert!(matches!(once(Err(ChainError::Rpc("offline".into()))), Err(ChainError::ConfirmTimeout(..))));
+        assert_eq!(once(Ok(false)).unwrap(), None);
+        assert_eq!(
+            confirm_submission("original", Duration::ZERO, || Ok(SigState::Confirmed(42)), || Ok(false)).unwrap(),
+            Some(42)
+        );
+    }
 
     #[test]
     fn compacted_voucher_snapshot_order_and_count() {

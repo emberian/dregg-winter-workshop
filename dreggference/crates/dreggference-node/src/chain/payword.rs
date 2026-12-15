@@ -40,9 +40,18 @@ pub struct Job {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Progress {
     Pending(String),
+    /// The new instruction would reproduce a previously charged signature.
+    /// Nothing is pending in the journal. Retry with a fresh blockhash.
+    WaitingForBlockhash,
+    /// Wall clock budget reached, including verification, RPC and disk I/O.
+    /// The journal is authoritative for any unresolved broadcast.
+    Deadline,
     Advanced(usize),
     WaitingForExpiry(u64),
-    Confirmed { signature: String, slot: u64 },
+    Confirmed {
+        signature: String,
+        slot: u64,
+    },
     Closed,
 }
 
@@ -178,14 +187,44 @@ impl Job {
         polls: std::num::NonZeroUsize,
         observe: impl FnMut(&Progress),
     ) -> Result<Progress, ChainError> {
+        self.run_until(rpc, payer, journal, action, polls, None, observe)
+    }
+
+    /// A monotonic deadline includes proof verification and all local I/O.
+    /// Verification and fsync are not preemptible. No further request is
+    /// started after expiry. Retry the same journal for pending outcomes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_until(
+        &self,
+        rpc: &mut RpcChainClient,
+        payer: &dyn Signer,
+        journal: &Path,
+        action: Action,
+        polls: std::num::NonZeroUsize,
+        deadline: Option<Instant>,
+        observe: impl FnMut(&Progress),
+    ) -> Result<Progress, ChainError> {
+        let remaining = || deadline.map(|end| end.saturating_duration_since(Instant::now()));
+        if remaining() == Some(Duration::ZERO) {
+            return Ok(Progress::Deadline);
+        }
         if action == Action::Settle {
             self.verify()?;
         }
-        Session::run(
+        let mut bounded;
+        let rpc = if deadline.is_some() {
+            bounded = rpc.clone();
+            bounded.request_deadline = deadline;
+            &mut bounded
+        } else {
+            rpc
+        };
+        Session::run_until(
             polls,
             |session| self.drive_in(rpc, payer, journal, action == Action::CloseStage, session),
             observe,
             std::thread::sleep,
+            remaining,
         )
     }
 
@@ -430,7 +469,7 @@ impl Job {
             None
         };
         let (hash, last_valid) = session.blockhash(rpc, slot, offset)?;
-        let tx = build_zk_tx_v1(&ixs, &writer, &[payer], hash, Some(1_400_000))
+        let tx = build_zk_tx_v1(&ixs, &writer, &[payer], hash.clone(), Some(1_400_000))
             .map_err(|e| ChainError::Signing(e.to_string()))?;
         let signature = tx.signatures[0].to_string();
         if journal
@@ -439,7 +478,7 @@ impl Job {
             .iter()
             .any(|c| c.signature == signature)
         {
-            return Ok(Progress::Pending(signature));
+            return Ok(Progress::WaitingForBlockhash);
         }
         let bytes = wincode::serialize(&tx).map_err(|_| bad("wire encode"))?;
         if bytes.len() > 4096 {
@@ -475,7 +514,9 @@ fn upload_offset(data: Option<&[u8]>) -> Result<u32, ChainError> {
 }
 
 fn write_offset(packet: &[Instruction]) -> Option<u32> {
-    let ix = packet.iter().find(|ix| ix.data.len() > 5 && ix.data[0] == OP_WRITE_STAGE)?;
+    let ix = packet
+        .iter()
+        .find(|ix| ix.data.len() > 5 && ix.data[0] == OP_WRITE_STAGE)?;
     Some(u32::from_le_bytes(ix.data[1..5].try_into().ok()?))
 }
 

@@ -22,6 +22,18 @@
 //! line and headers, one for the body proportional to its declared length, so a client that
 //! dribbles bytes holds a connection for at most those budgets, not per read.
 //!
+//! ## Pickup admission
+//!
+//! All four TCP pickup kinds support raw requests on open deployments.
+//! For paid boards use [`pickup_dpf_tcp_with_credentials`],
+//! [`pickup_dpf_batch_tcp_with_credentials`] or
+//! [`pickup_xor_tcp_with_credentials`] with one credential per replica.
+//! [`pickup_rlwe_tcp_with_credential`] takes one credential for the one
+//! server. Its public epoch hint is fetched without a charge.
+//! A batch spends one credential per server per request. Validate ticket
+//! epochs and destination paths before dispatch. A transport error can
+//! occur after a charge.
+//!
 //! ## Operator tokens
 //! Each replica has two distinct tokens: its own `admin` token (seal, rollover, state fence,
 //! quarantine) and a `sync` token for the reconciliation data plane. The peer's operator, or a
@@ -62,6 +74,8 @@
 //! the same two-server DPF PIR ([`onion_handshake_pickup`]) and both ends hold a channel secret
 //! for note discovery, with no rendezvous beforehand.
 
+mod continuity;
+pub use continuity::rollover_replicated_at;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -297,6 +311,7 @@ pub enum DepositAdmission {
 /// while `epoch E` accepts `/post`s without ever rebuilding frozen hints or triggering `409`).
 pub struct Replica {
     manager: Mutex<EpochBoardManager>,
+    last_fence: Mutex<Option<(u64, [u8; 32])>>,
     /// This replica's own operator secret: `/seal`, `/rollover`, `/sync-state`,
     /// `/sync-quarantine`. Every remote operator route is refused while unset.
     admin_token: Option<[u8; 32]>,
@@ -436,6 +451,7 @@ impl Replica {
     ) -> Replica {
         Replica {
             manager: Mutex::new(EpochBoardManager::new(board)),
+            last_fence: Mutex::new(None),
             admin_token: None,
             sync_token: None,
             deposit_admission: None,
@@ -619,12 +635,7 @@ impl Replica {
     /// Stop public writes to the open epoch of the board and both directories until the next
     /// rollover, so the replicas can be reconciled against a state that no longer moves.
     pub fn seal_direct(&self) -> Result<u64, DeadDropError> {
-        let mut mgr = lock_board(&self.manager)?;
-        for d in [&self.discovery, &self.handshake].into_iter().flatten() {
-            lock_board(d)?.seal();
-        }
-        mgr.seal();
-        Ok(mgr.active().epoch())
+        self.seal_epoch(None)
     }
 
     /// Digest of everything the open epoch holds (board and directories): the fence a replicated
@@ -660,7 +671,13 @@ impl Replica {
     /// `fence` (when given): replicas that reconciled to one state freeze exactly that state.
     pub fn rollover_fenced(&self, fence: Option<&[u8; 32]>) -> Result<Arc<FrozenEpochBoard>, DeadDropError> {
         let mut mgr = lock_board(&self.manager)?;
+        let mut last = lock_board(&self.last_fence)?;
         if let Some(fence) = fence {
+            if let Some((epoch, prior)) = *last {
+                if prior == *fence {
+                    return mgr.frozen_epoch(epoch).ok_or(DeadDropError::Integrity);
+                }
+            }
             if &self.state_digest_locked(&mgr)? != fence {
                 return Err(DeadDropError::BadParams("replica state differs from the rollover fence"));
             }
@@ -668,7 +685,9 @@ impl Replica {
         for d in [&self.discovery, &self.handshake].into_iter().flatten() {
             lock_board(d)?.rollover()?;
         }
-        mgr.rollover()
+        let frozen = mgr.rollover()?;
+        *last = fence.map(|digest| (frozen.epoch(), *digest));
+        Ok(frozen)
     }
 
     fn directory(&self, which: DropDirectory) -> Result<&Mutex<DiscoveryDirectoryManager>, DeadDropError> {
@@ -1006,22 +1025,23 @@ impl Replica {
                     Err(e) => fail(500, e),
                 };
             }
-            "/seal" => self.seal_direct().map(|e| e.to_le_bytes().to_vec()),
+            "/seal" if rest.is_empty() || rest.len() == 8 => self.seal_epoch(read_u64_le(rest, 0)).map(|e| e.to_le_bytes().to_vec()),
             "/sync-quarantine" => self.quarantine_direct().map(|q| encode_quarantine(&q)),
-            "/sync-state" => (|| {
-                let epoch = lock_board(&self.manager)?.active().epoch();
-                Ok([&epoch.to_le_bytes()[..], &self.state_digest()?].concat())
-            })(),
+            "/sync-state" if rest.is_empty() || rest.len() == 8 => self.state_at(read_u64_le(rest, 0)),
             "/sync-digests" => match rest {
-                [kind] => self.sync_digests_direct(*kind).map(|(epoch, hashes)| {
-                    let mut out = Vec::with_capacity(12 + 32 * hashes.len());
+                [kind] | [kind, 1] => (|| {
+                    let (epoch, hashes) = self.sync_digests_direct(*kind)?;
+                    let mut out = Vec::with_capacity(20 + 32 * hashes.len());
                     out.extend_from_slice(&epoch.to_le_bytes());
                     out.extend_from_slice(&(hashes.len() as u32).to_le_bytes());
+                    if rest.len() == 2 {
+                        out.extend_from_slice(&(self.sync_entry_bytes(*kind)? as u64).to_le_bytes());
+                    }
                     for h in hashes {
                         out.extend_from_slice(&h);
                     }
-                    out
-                }),
+                    Ok(out)
+                })(),
                 _ => return fail(400, "malformed /sync-digests"),
             },
             "/sync-fetch" => {
@@ -1038,6 +1058,12 @@ impl Replica {
                 let (Some(&kind), Some(epoch)) = (rest.first(), read_u64_le(rest, 1)) else {
                     return fail(400, "malformed /sync-merge");
                 };
+                let Ok(width) = self.sync_entry_bytes(kind) else {
+                    return fail(400, "invalid sync scope");
+                };
+                if rest.len() - 9 > SYNC_CHUNK_BYTES.max(width.saturating_add(12)) {
+                    return fail(413, "sync merge exceeds this scope's byte budget");
+                }
                 let Some(entries) = decode_entries(&rest[9..]) else {
                     return fail(400, "malformed /sync-merge entries");
                 };
@@ -1073,6 +1099,9 @@ impl Replica {
 
     /// The open-epoch entries `idx` of one reconciliation scope (empty bytes for an empty entry).
     pub fn sync_fetch_direct(&self, kind: u8, epoch: u64, idx: &[u32]) -> Result<Vec<(u32, Vec<u8>)>, DeadDropError> {
+        if idx.len() > continuity::chunk_size(self.sync_entry_bytes(kind)?) {
+            return Err(DeadDropError::BadParams("sync fetch exceeds this scope's byte budget"));
+        }
         let check = |open: u64| {
             if open == epoch { Ok(()) } else { Err(DeadDropError::EpochMismatch { have: epoch, want: open }) }
         };
@@ -1237,7 +1266,12 @@ impl Replica {
                 .lock()
                 .map_err(|_| io::Error::other("manager lock poisoned"))?;
             let b = mgr.active();
-            (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(b.slot_bytes() + 64)
+            let mut max_entry = b.slot_bytes();
+            for dir in [&self.discovery, &self.handshake].into_iter().flatten() {
+                let d = dir.lock().map_err(|_| io::Error::other("directory lock poisoned"))?;
+                max_entry = max_entry.max(d.active().slot_bytes());
+            }
+            (2 * 1024 * 1024).max(8 + 4 * b.n_slots()).max(max_entry.saturating_add(64))
         };
         let mut r = BufReader::new(DeadlineReader {
             stream: stream.try_clone()?,
@@ -1595,7 +1629,7 @@ const SYNC_CHUNK_BYTES: usize = 1 << 20;
 pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], tokens: &[ReplicaTokens; 2]) -> Result<usize, DropError> {
     let mut differed = 0usize;
     for kind in [SYNC_BOARD, SYNC_NOTES, SYNC_HANDSHAKE] {
-        let digests = |r: usize| admin_request(replicas[r], "/sync-digests", &tokens[r].sync, &[kind]);
+        let digests = |r: usize| admin_request(replicas[r], "/sync-digests", &tokens[r].sync, &[kind, 1]);
         let (da, db) = both(|| digests(0), || digests(1));
         let (da, db) = match (da, db) {
             (Ok(a), Ok(b)) => (a, b),
@@ -1603,58 +1637,52 @@ pub fn reconcile_replicated_with_admin_token(replicas: [SocketAddr; 2], tokens: 
             (Err(DropError::Http { status: 400, .. }), Err(DropError::Http { status: 400, .. })) if kind != SYNC_BOARD => continue,
             (Err(e), _) | (_, Err(e)) => return Err(e),
         };
-        let parse = |d: &[u8]| -> Result<(u64, Vec<[u8; 32]>), DropError> {
+        let parse = |d: &[u8]| -> Result<(u64, usize, usize), DropError> {
             let epoch = read_u64_le(d, 0).ok_or(DropError::Protocol("bad /sync-digests"))?;
             let count = read_u32_le(d, 8).ok_or(DropError::Protocol("bad /sync-digests"))? as usize;
-            if d.len() != 12 + 32 * count {
-                return Err(DropError::Protocol("bad /sync-digests length"));
+            let width = read_u64_le(d, 12).and_then(|v| usize::try_from(v).ok())
+                .ok_or(DropError::Protocol("bad /sync-digests width"))?;
+            if width == 0 || count.checked_mul(32) != Some(d.len() - 20) {
+                return Err(DropError::Protocol("bad /sync-digests shape"));
             }
-            Ok((epoch, d[12..].chunks_exact(32).map(|c| c.try_into().unwrap()).collect()))
+            Ok((epoch, count, width))
         };
-        let ((ea, ha), (eb, hb)) = (parse(&da)?, parse(&db)?);
-        if ea != eb || ha.len() != hb.len() {
+        let (epoch, count, width) = parse(&da)?;
+        if (epoch, count, width) != parse(&db)? {
             return Err(DropError::ReplicaMismatch);
         }
-        let diff: Vec<u32> = (0..ha.len() as u32).filter(|&i| ha[i as usize] != hb[i as usize]).collect();
+        let diff: Vec<u32> = da[20..].chunks_exact(32).zip(db[20..].chunks_exact(32))
+            .enumerate().filter_map(|(i, (a,b))| (a != b).then_some(i as u32)).collect();
         differed += diff.len();
-        // Fetch both sides' entries before merging either way, so a conflict masks the slot on
-        // both and each side quarantines its own entry.
-        let fetch = |r: usize| -> Result<Vec<(u32, Vec<u8>)>, DropError> {
-            let mut out = Vec::with_capacity(diff.len());
-            for chunk in diff.chunks((SYNC_CHUNK_BYTES / 4096).max(1)) {
-                let mut rest = vec![kind];
-                rest.extend_from_slice(&ea.to_le_bytes());
-                rest.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-                for i in chunk {
-                    rest.extend_from_slice(&i.to_le_bytes());
-                }
-                let raw = admin_request(replicas[r], "/sync-fetch", &tokens[r].sync, &rest)?;
-                out.extend(decode_entries(&raw).ok_or(DropError::Protocol("bad /sync-fetch"))?);
+        drop((da, db));
+        // Fetch both halves before merging each independent set of slots.
+        // Keep only the current chunk of payloads, even if every slot differs.
+        for chunk in diff.chunks(continuity::chunk_size(width)) {
+            let mut request = vec![kind];
+            request.extend_from_slice(&epoch.to_le_bytes());
+            request.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
+            for i in chunk {
+                request.extend_from_slice(&i.to_le_bytes());
             }
-            Ok(out)
-        };
-        let (from_a, from_b) = both(|| fetch(0), || fetch(1));
-        let (from_a, from_b) = (from_a?, from_b?);
-        let merge = |r: usize, entries: &[(u32, Vec<u8>)]| -> Result<(), DropError> {
-            let mut start = 0usize;
-            while start < entries.len() {
-                let mut end = start + 1;
-                let mut bytes = 8 + entries[start].1.len();
-                while end < entries.len() && bytes + 8 + entries[end].1.len() <= SYNC_CHUNK_BYTES {
-                    bytes += 8 + entries[end].1.len();
-                    end += 1;
+            let fetch = |r: usize| -> Result<Vec<u8>, DropError> {
+                let raw = admin_request(replicas[r], "/sync-fetch", &tokens[r].sync, &request)?;
+                if !continuity::valid_entries(&raw, chunk, width) {
+                    return Err(DropError::Protocol("wrong /sync-fetch entries"));
                 }
-                let mut rest = vec![kind];
-                rest.extend_from_slice(&ea.to_le_bytes());
-                rest.extend_from_slice(&encode_entries(&entries[start..end]));
-                admin_request(replicas[r], "/sync-merge", &tokens[r].sync, &rest)?;
-                start = end;
-            }
-            Ok(())
-        };
-        let (ma, mb) = both(|| merge(0, &from_b), || merge(1, &from_a));
-        ma?;
-        mb?;
+                Ok(raw)
+            };
+            let (a, b) = both(|| fetch(0), || fetch(1));
+            let (a, b) = (a?, b?);
+            let merge = |r: usize, raw: &[u8]| {
+                let mut rest = Vec::with_capacity(9 + raw.len());
+                rest.extend_from_slice(&request[..9]);
+                rest.extend_from_slice(raw);
+                admin_request(replicas[r], "/sync-merge", &tokens[r].sync, &rest)
+            };
+            let (ma, mb) = both(|| merge(0, &b), || merge(1, &a));
+            ma?;
+            mb?;
+        }
     }
     Ok(differed)
 }
@@ -1675,31 +1703,11 @@ pub fn rollover_replicated(replicas: [SocketAddr; 2]) -> Result<RolloverMeta, Dr
 /// under that state as a fence. Each replica sees only its own tokens. The frozen boards are
 /// then identical, which is what two-server PIR needs; a write that reached one replica only
 /// cannot make the epoch unreadable, and a conflicting one is quarantined, not erased.
+/// If one replica is one epoch ahead, complete only its peer's matching rollover.
+/// When both are at the same epoch, this starts a new operation. Persist the
+/// intended epoch and use [`rollover_replicated_at`] for retries across restarts.
 pub fn rollover_replicated_with_admin_token(replicas: [SocketAddr; 2], tokens: &[ReplicaTokens; 2]) -> Result<RolloverMeta, DropError> {
-    let (sa, sb) = both(
-        || admin_request(replicas[0], "/seal", &tokens[0].admin, &[]),
-        || admin_request(replicas[1], "/seal", &tokens[1].admin, &[]),
-    );
-    if sa? != sb? {
-        return Err(DropError::ReplicaMismatch);
-    }
-    reconcile_replicated_with_admin_token(replicas, tokens)?;
-    let (fa, fb) = both(
-        || admin_request(replicas[0], "/sync-state", &tokens[0].admin, &[]),
-        || admin_request(replicas[1], "/sync-state", &tokens[1].admin, &[]),
-    );
-    let (fa, fb) = (fa?, fb?);
-    if fa != fb || fa.len() != 40 {
-        return Err(DropError::ReplicaMismatch);
-    }
-    let fence = &fa[8..];
-    let fenced = |addr, token: &[u8; 32]| rollover_request(addr, &[ROLLOVER_AUTH_MAGIC.as_slice(), token, fence].concat());
-    let (a, b) = both(|| fenced(replicas[0], &tokens[0].admin), || fenced(replicas[1], &tokens[1].admin));
-    let (a, b) = (a?, b?);
-    if a != b {
-        return Err(DropError::ReplicaMismatch);
-    }
-    Ok(a)
+    continuity::next(replicas, tokens)
 }
 
 /// Single-replica post into the lowest free slot. Replicated posters use [`post_replicated`].
@@ -1810,12 +1818,27 @@ fn shape_for_both(replicas: [SocketAddr; 2], receipt: &Receipt) -> Result<(u64, 
 
 /// Two-server XOR PIR over TCP from a frozen epoch, both queries at once.
 pub fn pickup_xor_tcp(replicas: [SocketAddr; 2], receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
+    pickup_xor_tcp_admitted(replicas, [None, None], receipt, rng)
+}
+
+/// One independently admitted XOR query per replica.
+pub fn pickup_xor_tcp_with_credentials(
+    replicas: [SocketAddr; 2], credentials: [&[u8]; 2], receipt: &Receipt, rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    pickup_xor_tcp_admitted(replicas, credentials.map(Some), receipt, rng)
+}
+
+fn pickup_xor_tcp_admitted(
+    replicas: [SocketAddr; 2], credentials: [Option<&[u8]>; 2], receipt: &Receipt, rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
     let (ep, n_slots, slot_bytes) = shape_for_both(replicas, receipt)?;
     let [q0, q1] = xor_query(n_slots, receipt.slot, rng)?;
     let path = format!("/pir-xor?epoch={ep}");
+    let q0 = with_credential(credentials[0], &q0.0)?;
+    let q1 = with_credential(credentials[1], &q1.0)?;
     let (a0, a1) = both(
-        || request(replicas[0], "POST", &path, &q0.0),
-        || request(replicas[1], "POST", &path, &q1.0),
+        || request(replicas[0], "POST", &path, &q0),
+        || request(replicas[1], "POST", &path, &q1),
     );
     let (a0, a1) = (a0?, a1?);
     if a0.len() != 32 + slot_bytes || a1.len() != 32 + slot_bytes {
@@ -1874,6 +1897,20 @@ pub fn pickup_dpf_batch_tcp(
     receipts: &[Receipt],
     rng: &mut Xof,
 ) -> Result<Vec<Vec<u8>>, DropError> {
+    pickup_dpf_batch_tcp_admitted(replicas, [None, None], receipts, rng)
+}
+
+/// An empty batch spends nothing. A nonempty batch uses one credential
+/// on each replica, regardless of the number of receipts in the batch.
+pub fn pickup_dpf_batch_tcp_with_credentials(
+    replicas: [SocketAddr; 2], credentials: [&[u8]; 2], receipts: &[Receipt], rng: &mut Xof,
+) -> Result<Vec<Vec<u8>>, DropError> {
+    pickup_dpf_batch_tcp_admitted(replicas, credentials.map(Some), receipts, rng)
+}
+
+fn pickup_dpf_batch_tcp_admitted(
+    replicas: [SocketAddr; 2], credentials: [Option<&[u8]>; 2], receipts: &[Receipt], rng: &mut Xof,
+) -> Result<Vec<Vec<u8>>, DropError> {
     if receipts.is_empty() {
         return Ok(Vec::new());
     }
@@ -1899,6 +1936,11 @@ pub fn pickup_dpf_batch_tcp(
         }
     }
 
+    for (body, credential) in bodies.iter_mut().zip(credentials) {
+        if credential.is_some() {
+            *body = with_credential(credential, body)?;
+        }
+    }
     let (a0, a1) = both(
         || request(replicas[0], "POST", "/pir-dpf-batch", &bodies[0]),
         || request(replicas[1], "POST", "/pir-dpf-batch", &bodies[1]),
@@ -1922,6 +1964,19 @@ pub fn pickup_dpf_batch_tcp(
 /// `dark-pouw::stream_reinspire`'s 58-bit `Q_STREAM` (`~29 KiB` epoch hint on `4 KiB` boards —
 /// `>550×` smaller than SimplePIR's `16 MiB` hint!).
 pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) -> Result<Vec<u8>, DropError> {
+    pickup_rlwe_tcp_admitted(replica, None, receipt, rng)
+}
+
+/// Use one credential for the RLWE query, after checking the public hint.
+pub fn pickup_rlwe_tcp_with_credential(
+    replica: SocketAddr, credential: &[u8], receipt: &Receipt, rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
+    pickup_rlwe_tcp_admitted(replica, Some(credential), receipt, rng)
+}
+
+fn pickup_rlwe_tcp_admitted(
+    replica: SocketAddr, credential: Option<&[u8]>, receipt: &Receipt, rng: &mut Xof,
+) -> Result<Vec<u8>, DropError> {
     let (ep, n_slots, slot_bytes) = shape_for(replica, receipt)?;
     let hint_raw = request(replica, "GET", &format!("/hint-rlwe?epoch={ep}"), &[])?;
     let hint = StreamRlweHint::from_bytes(&hint_raw)?;
@@ -1945,6 +2000,9 @@ pub fn pickup_rlwe_tcp(replica: SocketAddr, receipt: &Receipt, rng: &mut Xof) ->
     body.extend_from_slice(&ksk_bytes);
     body.extend_from_slice(&query_bytes);
 
+    if credential.is_some() {
+        body = with_credential(credential, &body)?;
+    }
     let resp = request(replica, "POST", "/pir-rlwe", &body)?;
     if resp.len() < 32 {
         return Err(DropError::Protocol("truncated /pir-rlwe answer"));

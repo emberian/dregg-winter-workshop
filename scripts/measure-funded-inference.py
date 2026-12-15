@@ -123,7 +123,7 @@ def wait_ready(proc, meter, interval, timeout):
 
 def exercise(port, meter, args):
     def request(op, version=None, tick=None):
-        label = f"step.{tick}" if tick else op
+        label = f"{op}.{tick}" if tick else op
         meter.enter(label)
         meter.sample()
         until = time.monotonic() + args.timeout
@@ -153,26 +153,83 @@ def exercise(port, meter, args):
             path = "state"  # Never repeat a purchase.
             time.sleep(args.interval)
 
+    measure_lease(request, meter, args)
+
+
+def measure_lease(request, meter, args, clock=time.monotonic):
+    """Account only for distinct accepted draws that survive final collection."""
     state = request("state")
-    if state.get("phase") != "ready" or state.get("real2b") != (not args.synthetic):
+    if state["phase"] != "ready" or state["real2b"] != (not args.synthetic):
         raise RuntimeError("unexpected demo model or API, rebuild the example")
-    report(tier=state["tier"], projections=state["projections"], registered=args.registered)
-    state = request("fund", state["version"])
+    if state["projections"] != (17 if args.synthetic else 97) or (not args.synthetic and
+            state["modelCommitment"] != "24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e"):
+        raise RuntimeError("unexpected model registration")
+    pins = ("modelCommitment", "tier", "projections", "real2b")
+    identity = tuple(state[k] for k in pins)
+    report(tier=state["tier"], projections=state["projections"], registered=args.registered,
+           synthetic=args.synthetic, retry_at=args.retry_at)
+    accepted = []
+
+    def transition(op, phase, pending=False, tick=None):
+        nonlocal state
+        previous = state
+        state = request(op, previous["version"], tick)
+        if (state["phase"] != phase or state["pending"] != pending or state["interrupted"]
+                or tuple(state[k] for k in pins) != identity
+                or state["tokens"][:len(accepted)] != accepted
+                or len(state["tokens"]) != len(accepted) + int(tick is not None)
+                or state["paid"] != 2 * len(state["tokens"])
+                or (state["pid"] is not None) != (phase == "live")):
+            raise RuntimeError(f"unexpected {op} result or receipt history")
+
+    transition("fund", "live")
+    funded = clock()
+    acknowledged = []
     for tick in range(1, args.tokens + 1):
-        state = request("step", state["version"], tick)
-        if state["paid"] != 2 * tick or len(state["tokens"]) != tick:
-            raise RuntimeError("unexpected payment cursor")
+        retry = tick == args.retry_at
+        pid = state["pid"]
+        started = clock()
+        transition("drop" if retry else "step", "offline" if retry else "live", retry, tick)
         item = state["tokens"][-1]
+        if (item["tick"] != tick or item["bytes"] <= 0
+                or not re.fullmatch("[a-f0-9]{64}", item["sha256"])):
+            raise RuntimeError("invalid receipt")
+        recovery = 0
+        if retry:
+            interrupted = clock()
+            pending = state["tokens"]
+            transition("resume", "live", tick=tick)
+            if state["tokens"] != pending or state["pid"] == pid:
+                raise RuntimeError("resume changed history or failed to replace the worker")
+            recovery = clock() - interrupted
+        accepted.append(item)
+        now = clock()
+        acknowledged.append(now)
         report(tick=tick, response_bytes=item["bytes"], setup_ms=item["setupMs"],
                response_ms=item["responseMs"], verification_ms=item["verificationMs"],
-               total_ms=item["ms"])
-    state = request("disconnect", state["version"])
-    state = request("collect", state["version"])
+               total_ms=item["ms"], retry_ms=round(1000 * recovery),
+               acknowledged_at_ms=round(1000 * (now - meter.started)),
+               delivery_ms=round(1000 * (now - started)))
+    transition("disconnect", "offline")
+    collecting = clock()
+    transition("collect", "settled")
+    finished = clock()
     meter.enter("done")
-    if (state["phase"], state["paid"], state["recovered"]) != ("settled", 2 * args.tokens, 140 - 2 * args.tokens):
+    if state["recovered"] != 140 - state["paid"]:
         raise RuntimeError("settled balances disagree")
+    n = len(accepted)
+    elapsed = finished - meter.started
     report(paid=state["paid"], recovered=state["recovered"], observed_peak_kib=meter.session_peak,
-           elapsed_ms=round(1000 * (time.monotonic() - meter.started)))
+           elapsed_ms=round(1000 * elapsed), accepted_tokens=n,
+           first_ack_ms=round(1000 * (acknowledged[0] - meter.started)),
+           subsequent_mean_ms=round(1000 * (acknowledged[-1] - acknowledged[0]) / (n - 1), 2)
+           if n > 1 else None,
+           proof_response_bytes_per_token=sum(r["bytes"] for r in accepted) / n,
+           funded_to_ack_ms=round(1000 * (acknowledged[-1] - funded)),
+           collect_ms=round(1000 * (finished - collecting)),
+           last_ack_to_collection_ms=round(1000 * (finished - acknowledged[-1])),
+           lease_ms_per_token=round(1000 * elapsed / n, 2),
+           lease_tokens_per_second=round(n / elapsed, 9))
 
 
 def main():
@@ -184,9 +241,12 @@ def main():
     count.add_argument("--single", dest="tokens", action="store_const", const=1)
     count.add_argument("--tokens", type=int, choices=range(1, 6))
     parser.set_defaults(tokens=1)
+    parser.add_argument("--retry-at", type=int, help="drop payment after this draw and restart before continuing")
     parser.add_argument("--interval", type=float, help="sampling period in seconds")
     parser.add_argument("--timeout", type=int, default=3600, help="per-operation deadline in seconds")
     args = parser.parse_args()
+    if args.retry_at is not None and not 1 <= args.retry_at <= args.tokens:
+        parser.error("--retry-at must name a requested draw")
     if args.synthetic == ("DREGG_BONSAI_2B_GGUF" in os.environ):
         parser.error("select --synthetic or set DREGG_BONSAI_2B_GGUF, exclusively")
     if args.interval is None:

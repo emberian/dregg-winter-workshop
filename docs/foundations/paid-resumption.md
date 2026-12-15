@@ -87,7 +87,9 @@ cannot establish that availability or justify changing slashing policy.
 checks the first scenario's accounting and proves that both orders fit the
 deposit. Its replay check assumes exact recovery of the payer checkpoint and
 the sequence guard in `PqTabPayer::verify_stream`. Calling `pay(fee)` directly
-has no such guard. The model does not exercise disk recovery or Lair dispatch.
+has no such guard. The [direct buyer](../../dreggference/crates/dreggference-node/src/main.rs) and `accept_stream` now carry the verified receipt sequence into [pay_at](../../dreggference/crates/dreggference-node/src/channel.rs). On restart use `released_frames_after` with the authenticated worker position. Never give a retried answer a new sequence. The regression `sequenced_payment_restart_redelivers_tick_six_without_rebilling` separates 51 owed from 60 claimable, retries the original sequence and checks both the worker and escrow after restart. Keep the release lease at zero for exact checkpoints. This test does not prove that a controller can reconstruct a lost request ID.
+
+The [grant probe](../notes/market-grants.md#restart-and-reassignment) now exercises real Bushel slot reassignment and QSAG voucher redelivery from files in fresh processes. The name mapping and host turns are supplied locally. An independently restored Lair waiter and a live settlement host remain integration work.
 
 * **Cancel B before dispatch.** With no grant issued or service owed, another
   caller can use B's 40 units. A may

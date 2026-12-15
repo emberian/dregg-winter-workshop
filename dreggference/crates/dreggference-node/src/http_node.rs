@@ -183,6 +183,40 @@ const STATUS_UNAVAILABLE: &str = "503 Service Unavailable";
 pub const PRESTAGE_BUSY: &str = "prestage pending, retry after 1 s";
 pub const STREAM_CRS: [u8; 32] = *b"dreggference/stream-reinspire/v1";
 
+/// One refresh per worker. A cache miss during a refresh fails closed
+/// immediately, so slow RPC cannot occupy the entire connection pool.
+#[derive(Default)]
+struct ChainSlotCache {
+    value: Mutex<Option<(Instant, Option<u64>)>>,
+    refresh: Mutex<()>,
+}
+
+impl ChainSlotCache {
+    fn fresh(&self) -> Option<Option<u64>> {
+        let (at, slot) = (*self.value.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let ttl = if slot.is_some() { CHAIN_SLOT_CACHE_TTL } else { Duration::from_millis(500) };
+        (at.elapsed() < ttl).then_some(slot)
+    }
+
+    fn get(&self, read: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        if let Some(slot) = self.fresh() {
+            return slot;
+        }
+        let _permit = match self.refresh.try_lock() {
+            Ok(permit) => permit,
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        };
+        // Another caller might have completed between the miss and admission.
+        if let Some(slot) = self.fresh() {
+            return slot;
+        }
+        let slot = read();
+        *self.value.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), slot));
+        slot
+    }
+}
+
 fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
     let oldest = current.saturating_sub(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
     let newest = current.saturating_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
@@ -917,6 +951,26 @@ pub struct PoolOpenTabRequest {
     pub quad_pool_root_hex: Option<String>,
 }
 
+impl PoolOpenTabRequest {
+    /// Retain this address and the payer's QAUTH binding before submission.
+    /// The delegation names the escrow even if no reply arrives. The
+    /// address alone does not establish that the escrow exists.
+    pub fn recovery_tab(&self) -> Result<TabId, String> {
+        if self.bundle_b64.len() > MAX_POOL_BUNDLE_B64_LEN {
+            return Err("oversized pool delegation".into());
+        }
+        let bytes = BASE64.decode(&self.bundle_b64).map_err(|e| e.to_string())?;
+        let bundle = panzk_passkey::delegation::PoolDelegationBundle::from_bytes(&bytes)
+            .map_err(|e| format!("decode pool delegation: {e:?}"))?;
+        if bundle.pool.pool_id != hex_decode_fixed::<32>(&self.pool_id_hex)?
+            || bundle.scope.channel_id != bundle.pool.channel_pda
+        {
+            return Err("pool or channel mismatch in delegation".into());
+        }
+        Ok(bundle.pool.channel_pda)
+    }
+}
+
 /// Response payload for `POST /v1/pool/open-tab`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PoolOpenTabResponse {
@@ -1505,6 +1559,25 @@ struct CachedStapledMatrix0 {
     weight_commit: bonsai_model::four_russians_sumcheck::WeightCommitment,
     model_commitment: [u8; 32],
 }
+
+/// A verified call chooses a private, per-invocation delivery ID. A new
+/// invocation has a new ID even if it reuses every public request field.
+#[derive(Serialize, Deserialize)]
+struct ChatOperation<T> {
+    #[serde(flatten)]
+    request: T,
+    #[serde(default)]
+    delivery_id: Option<[u8; 32]>,
+}
+
+struct ChatReply {
+    at: Instant,
+    digest: blake3::Hash,
+    bytes: Vec<u8>,
+}
+
+const MAX_CHAT_REDELIVERY_BYTES: usize = 32 << 20;
+const CHAT_REDELIVERY_TTL: Duration = Duration::from_secs(30);
 
 const MAX_PENDING_VRF_COMMITS: usize = 4096;
 
@@ -2223,7 +2296,7 @@ struct WorkerState {
     /// One shared client/agent: clones reuse its connection pool instead of doing a TLS handshake
     /// for every chain read.
     rpc_client: Option<RpcChainClient>,
-    chain_slot_cache: Mutex<Option<(Instant, u64)>>,
+    chain_slot_cache: ChainSlotCache,
     /// Serve pool opens that are not submitted on chain ([`WorkerHttpServer::set_offline_pool_open`]).
     #[cfg(any(test, feature = "fault-injection"))]
     offline_pool_open: AtomicBool,
@@ -2237,6 +2310,14 @@ struct WorkerState {
     sessions: Mutex<SessionTable<StagedSession>>,
     packed_sessions: Mutex<SessionTable<StagedPackedSession>>,
     bsgs_sessions: Mutex<SessionTable<StagedBsgsSession>>,
+    // A per-worker, non-blocking permit. One chat generation at a time,
+    // with at most one recent response retained for exact redelivery.
+    chat_slot: Mutex<Option<ChatReply>>,
+    unbilled_chat: AtomicBool,
+    #[cfg(test)]
+    drop_chat_reply: AtomicBool,
+    #[cfg(test)]
+    fail_next_tab_record: AtomicBool,
     stapled_model: Mutex<Option<Arc<CachedStapledModel>>>,
     stapled_matrix0_cache: Mutex<Option<Arc<CachedStapledMatrix0>>>,
     /// OS-seeded master VRF secret used only to derive single-use per-request nonces (`H(seed || seq)`).
@@ -2583,15 +2664,7 @@ impl WorkerState {
     /// The chain's current slot, cached for four seconds and refreshed by one caller at a time.
     fn chain_slot(&self) -> Option<u64> {
         let rpc = self.rpc_client.as_ref()?;
-        let mut cache = self.chain_slot_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((at, slot)) = *cache {
-            if at.elapsed() < CHAIN_SLOT_CACHE_TTL {
-                return Some(slot);
-            }
-        }
-        let slot = rpc.get_slot().ok()?;
-        *cache = Some((Instant::now(), slot));
-        Some(slot)
+        self.chain_slot_cache.get(|| rpc.get_slot().ok())
     }
 
     /// The slot escrow serving is gated on: `None` for a worker without an RPC (tests and
@@ -2641,6 +2714,7 @@ impl WorkerState {
         payer: Option<[u8; 32]>,
         credit_queries: u64,
         last_claim_slot: Option<u64>,
+        registration: Option<&TabRecord>,
     ) -> Result<(), String> {
         let tab = verifier.tab_id();
         let addr_bytes = address.to_bytes();
@@ -2663,6 +2737,10 @@ impl WorkerState {
         if map.len() >= MAX_TABS {
             return Err("tab_verifiers capacity exceeded".into());
         }
+        // Publish only after durability and QAUTH policy are established.
+        if let Some(record) = registration {
+            self.journal_tab(record)?;
+        }
         map.insert(
             (tab, verifier.allowance_id()),
             TabAccount {
@@ -2678,7 +2756,7 @@ impl WorkerState {
                 credit_queries,
                 last_claim_slot,
                 qauth_key: None,
-                qauth_required: false,
+                qauth_required: registration.is_some(),
                 claim_lock: Arc::new(Mutex::new(())),
             },
         );
@@ -2762,6 +2840,10 @@ impl WorkerState {
 
     /// Durably record one billing event; a no-op without a journal.
     fn journal_tab(&self, record: &TabRecord) -> Result<(), String> {
+        #[cfg(test)]
+        if self.fail_next_tab_record.swap(false, Ordering::SeqCst) {
+            return Err("injected tab journal append failure".into());
+        }
         match self.tab_journal.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             Some(journal) => journal.append(record),
             None => Ok(()),
@@ -2960,22 +3042,6 @@ impl WorkerState {
         } else {
             POOL_TAB_CREDIT_QUERIES
         };
-        let payword_id = escrow.payword_id;
-        self.register_tab(
-            *session.verifier(),
-            tab,
-            Some(escrow.payer),
-            credit_queries,
-            Some(last),
-        )?;
-        self.tab_verifiers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .range_mut((payword_id, [0u8; 32])..=(payword_id, [0xFFu8; 32]))
-            .next()
-            .expect("registration inserted its escrow")
-            .1
-            .qauth_required = true;
         let record = TabRecord::Register {
             address: tab.to_bytes(),
             escrow: Box::new(
@@ -2983,14 +3049,14 @@ impl WorkerState {
                     .map_err(|_| "escrow account bytes are not one DRGTAB01 record".to_string())?,
             ),
         };
-        if let Err(e) = self.journal_tab(&record) {
-            self.tab_verifiers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(t, _), _| *t != payword_id);
-            return Err(e);
-        }
-        Ok(())
+        self.register_tab(
+            *session.verifier(),
+            tab,
+            Some(escrow.payer),
+            credit_queries,
+            Some(last),
+            Some(&record),
+        )
     }
 
     /// Charge `fee` for query `seq` to payer `tab` before running it. `tab` names a registered
@@ -3369,16 +3435,17 @@ impl WorkerState {
         issued_slot: u64,
         defenses: Vec<StreamWorkerDefense>,
     ) -> Result<(), String> {
-        // The receipt is not sent until its opening material is durable. A crash between the
-        // commitment append and this call therefore cannot arm a client with an unanswerable receipt.
+        // Read the clock before taking the journal lock. Recovery and
+        // unrelated defense appends must not queue behind a slow RPC.
         if let Some(journal) = &self.defense_journal {
+            let observed_slot = self.chain_slot().unwrap_or(issued_slot);
             journal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .append_at(
                     (tab, seq),
                     issued_slot,
-                    self.chain_slot().unwrap_or(issued_slot),
+                    observed_slot,
                     &defenses,
                 )?;
         }
@@ -3388,6 +3455,27 @@ impl WorkerState {
         } else {
             cache.insert_retaining((tab, seq), defenses)
         }
+    }
+
+    /// Shared commit order for direct and BSGS stream answers. On a
+    /// persistence failure no signing request has been issued. TabCharge
+    /// refunds the bill on drop, and a retry can replace the same defense.
+    fn sign_retained_answer(
+        &self,
+        unsigned: dreggference_wire::receipt::StreamReceipt,
+        defense: StreamWorkerDefense,
+        mut charge: Option<TabCharge<'_>>,
+    ) -> Result<SignedStreamReceipt, String> {
+        self.cache_defenses(unsigned.tab, unsigned.seq, unsigned.issued_slot, vec![defense])?;
+        if let Some(c) = &mut charge {
+            c.persist()?;
+        }
+        let receipt = self.signer.sign_stream_receipt(unsigned)
+            .map_err(|e| format!("worker signer refused the stream receipt: {e}"))?;
+        if let Some(c) = charge {
+            c.keep();
+        }
+        Ok(receipt)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3474,16 +3562,8 @@ impl WorkerState {
             self.signer.public_keys().ed25519,
         )
         .map_err(|e| ("400 Bad Request", e))?;
-        let receipt = self
-            .signer
-            .sign_stream_receipt(unsigned)
-            .map_err(|e| ("500 Internal Server Error", format!("worker signer refused the stream receipt: {e}")))?;
-        self.cache_defenses(tab, seq, issued_slot, vec![defense])
+        let receipt = self.sign_retained_answer(unsigned, defense, charge)
             .map_err(|e| ("500 Internal Server Error", e))?;
-        if let Some(mut charge) = charge {
-            charge.persist().map_err(|e| ("500 Internal Server Error", e))?;
-            charge.keep();
-        }
         Ok((receipt, resp))
     }
 
@@ -4248,7 +4328,7 @@ impl WorkerHttpServer {
             fee_per_prompt: cfg.fee_per_prompt,
             rpc_url: cfg.rpc_url,
             rpc_client,
-            chain_slot_cache: Mutex::new(None),
+            chain_slot_cache: ChainSlotCache::default(),
             #[cfg(any(test, feature = "fault-injection"))]
             offline_pool_open: AtomicBool::new(false),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -4261,6 +4341,12 @@ impl WorkerHttpServer {
             sessions: Mutex::new(SessionTable::new()),
             packed_sessions: Mutex::new(SessionTable::new()),
             bsgs_sessions: Mutex::new(SessionTable::new()),
+            chat_slot: Mutex::new(None),
+            unbilled_chat: AtomicBool::new(cfg.fee_per_prompt == 0),
+            #[cfg(test)]
+            drop_chat_reply: AtomicBool::new(false),
+            #[cfg(test)]
+            fail_next_tab_record: AtomicBool::new(false),
             stapled_model: Mutex::new(None),
             stapled_matrix0_cache: Mutex::new(None),
             vrf_master_seed: Mutex::new(vrf_master_seed),
@@ -4447,7 +4533,7 @@ impl WorkerHttpServer {
     ) -> Result<(), NodeError> {
         let address = Address::new_from_array(verifier.tab_id());
         self.state
-            .register_tab(verifier, address, payer, TAB_CREDIT_QUERIES, None)
+            .register_tab(verifier, address, payer, TAB_CREDIT_QUERIES, None, None)
             .map_err(NodeError::Http)
     }
 
@@ -4611,6 +4697,12 @@ impl WorkerHttpServer {
                 model_commitment,
             }));
         Ok(model_commitment)
+    }
+
+    /// Chat requests carry neither QAUTH nor a payer. Enabling this
+    /// explicitly donates chat work even when matrix queries are billed.
+    pub fn set_unbilled_chat_enabled(&self, enabled: bool) {
+        self.state.unbilled_chat.store(enabled, Ordering::Release);
     }
 
     /// Pin the worker's master VRF seed (never revealed directly; each `GET /v1/chat/vrf_commit`
@@ -4914,6 +5006,12 @@ fn serve_worker_connection(state: &Arc<WorkerState>, stream: TcpStream, permit: 
         permit.touch();
         let (status, ctype, resp_bytes) =
             handle_worker_http_req(state, &req.method, &req.path, &req.content_type, &req.body);
+        #[cfg(test)]
+        if req.path == "/v1/chat/completions" && status == "200 OK"
+            && state.drop_chat_reply.swap(false, Ordering::SeqCst)
+        {
+            break;
+        }
         let keep_alive = req.keep_alive && started.elapsed() < MAX_CONNECTION_LIFETIME;
         if write_http_response(&mut writer, status, ctype, &resp_bytes, keep_alive).is_err() {
             break;
@@ -5888,20 +5986,10 @@ fn handle_bsgs_query(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>
         b_star_root,
         worker: worker_pk,
     };
-    // Retain Dispute58 defense BEFORE signing/returning the receipt (`F1.2b`), matching `execute_query`.
-    if let Err(e) = state.cache_defenses(tab, req.seq, issued_slot, vec![defense]) {
-        return ("500 Internal Server Error", err_json(e));
-    }
-    let signed = match state.signer.sign_stream_receipt(receipt) {
-        Ok(s) => s,
-        Err(e) => return ("500 Internal Server Error", err_json(format!("sign receipt: {e}"))),
+    let signed = match state.sign_retained_answer(receipt, defense, charge) {
+        Ok(signed) => signed,
+        Err(e) => return ("500 Internal Server Error", err_json(e)),
     };
-    if let Some(mut charge) = charge {
-        if let Err(e) = charge.persist() {
-            return ("500 Internal Server Error", err_json(e));
-        }
-        charge.keep();
-    }
     state.packed_queries_served.fetch_add(1, Ordering::Relaxed);
 
     let out = BsgsQueryResponse {
@@ -6037,7 +6125,25 @@ pub fn format_chat_messages_for_tokenizer(messages: &[ChatMessage]) -> String {
     out
 }
 
+// Chat has no QAUTH-protected fee contract. It is available only on
+// free workers (--fee 0) or by explicit opt-in (--allow-unbilled-chat).
+fn chat_permit(state: &WorkerState) -> Result<std::sync::MutexGuard<'_, Option<ChatReply>>, (&'static str, Vec<u8>)> {
+    if !state.unbilled_chat.load(Ordering::Acquire) {
+        return Err(("403 Forbidden", err_json("unbilled chat disabled; operator must opt in with --allow-unbilled-chat")));
+    }
+    match state.chat_slot.try_lock() {
+        Ok(slot) => Ok(slot),
+        Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) =>
+            Err((STATUS_UNAVAILABLE, err_json("chat generation busy"))),
+    }
+}
+
 fn handle_chat_vrf_commit(state: &WorkerState) -> (&'static str, Vec<u8>) {
+    let _permit = match chat_permit(state) {
+        Ok(slot) => slot,
+        Err(err) => return err,
+    };
     let (model, model_commitment) = match current_stapled_model_commitment(state) {
         Ok(v) => v,
         Err(e) => return ("503 Service Unavailable", err_json(e)),
@@ -6054,10 +6160,24 @@ fn handle_chat_vrf_commit(state: &WorkerState) -> (&'static str, Vec<u8>) {
 }
 
 fn handle_chat_completions(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<u8>) {
-    let req: ChatCompletionsRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return ("400 Bad Request", err_json(e)),
+    let mut slot = match chat_permit(state) {
+        Ok(slot) => slot,
+        Err(err) => return err,
     };
+    let ChatOperation { request: req, delivery_id }: ChatOperation<ChatCompletionsRequest> =
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => return ("400 Bad Request", err_json(e)),
+        };
+    // The digest covers the entire operation including vrf_seq, prompt,
+    // options and private delivery ID. No second draw or proof is issued.
+    let digest = delivery_id.map(|_| blake3::hash(body));
+    if slot.as_ref().is_some_and(|reply| reply.at.elapsed() >= CHAT_REDELIVERY_TTL) {
+        *slot = None;
+    }
+    if let Some(reply) = slot.as_ref().filter(|reply| Some(reply.digest) == digest) {
+        return ("200 OK", reply.bytes.clone());
+    }
     let prove_mode = match req.prove_mode.as_deref() {
         Some(s) => match crate::verifiable_math::ProveMode::parse(s) {
             Ok(m) => m,
@@ -6405,7 +6525,13 @@ fn handle_chat_completions(state: &WorkerState, body: &[u8]) -> (&'static str, V
             .collect(),
         ziv_bf16_cert: ziv_cert,
     };
-    ("200 OK", serde_json::to_vec(&resp).unwrap())
+    let bytes = serde_json::to_vec(&resp).unwrap();
+    if let Some(digest) = digest {
+        if prove_mode == crate::verifiable_math::ProveMode::Stapled && bytes.len() <= MAX_CHAT_REDELIVERY_BYTES {
+            *slot = Some(ChatReply { at: Instant::now(), digest, bytes: bytes.clone() });
+        }
+    }
+    ("200 OK", bytes)
 }
 
 fn get_pool_ledger(
@@ -6933,6 +7059,14 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
         },
         None => None,
     };
+    let recovery_error = |error: String, signature: Option<&str>| {
+        serde_json::to_vec(&serde_json::json!({
+            "error": error,
+            "tab_hex": hex_encode(&prepared.binding.tab),
+            "tx_signature": signature,
+            "recovery": "Reconcile this escrow with payer-signed POST /v1/tab/register before retrying any spend."
+        })).expect("pool recovery JSON")
+    };
     let mut tx_signature = None;
     if req.submit_onchain {
         if let Some(rpc) = rpc.as_mut() {
@@ -6990,7 +7124,13 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
             let worker_signer = state.signer.solana_signer();
             match rpc.send_and_confirm(&[open_ix], &*worker_signer, &[&*worker_signer]) {
                 Ok(tx) => tx_signature = Some(tx.signature),
-                Err(e) => return ("500 Internal Server Error", err_json(e)),
+                Err(e) => {
+                    let sig = match &e {
+                        crate::chain::ChainError::ConfirmTimeout(_, sig) => Some(sig.as_str()),
+                        _ => None,
+                    };
+                    return ("500 Internal Server Error", recovery_error(e.to_string(), sig));
+                }
             }
         }
     }
@@ -7019,13 +7159,13 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
             &chain_id,
             open,
         ) {
-            return ("502 Bad Gateway", err_json(e));
+            return ("502 Bad Gateway", recovery_error(e, tx_signature.as_deref()));
         }
     }
 
     let mut guard = ledger.lock().unwrap_or_else(|e| e.into_inner());
     if let Err(e) = guard.commit_open_tab(&prepared) {
-        return (e.http_status(), err_json(e));
+        return (e.http_status(), recovery_error(e.to_string(), tx_signature.as_deref()));
     }
     in_flight.committed = true;
     drop(guard);
@@ -7050,7 +7190,7 @@ fn handle_pool_open_tab(state: &WorkerState, body: &[u8]) -> (&'static str, Vec<
     let mut escrow_bytes = Box::new([0u8; TabEscrow::LEN]);
     escrow.pack(&mut escrow_bytes[..]).expect("DRGTAB01 length");
     if let Err(e) = state.register_tab_escrow_at(tab_address, &escrow_bytes[..], state.chain_slot()) {
-        return ("503 Service Unavailable", err_json(e));
+        return ("503 Service Unavailable", recovery_error(e, tx_signature.as_deref()));
     }
 
     let (pool_pda, _) = anon_pool_pda(&state.program_id, &pool_id);
@@ -7730,6 +7870,19 @@ impl HttpWorkerClient {
             .map_err(|e| NodeError::Serialization(e.to_string()))
     }
 
+    /// Reconcile an interrupted pool open from the original request. This
+    /// only asks for an escrow read and payer-signed QAUTH registration.
+    /// An absent account is inconclusive and never triggers another spend.
+    pub fn recover_pool_open(
+        &self,
+        req: &PoolOpenTabRequest,
+        ed448_pk: &[u8; ED448_PUBLIC_KEY_LEN],
+        payer_sig: &[u8; 64],
+    ) -> Result<TabTickResponse, NodeError> {
+        let address = req.recovery_tab().map_err(NodeError::Serialization)?;
+        self.register_tab_with_qauth(&address, ed448_pk, payer_sig)
+    }
+
     pub fn pool_open_tab(
         &self,
         req: &PoolOpenTabRequest,
@@ -7819,61 +7972,64 @@ impl HttpWorkerClient {
             crate::verifiable_math::StapledInferenceBundle::from_bytes(&wire)
                 .map_err(|e| NodeError::Serialization(format!("{what}: {e}")))
         }
-        let Some(ref b64) = resp.stapled_bundle_b64 else {
-            payer.record_tamper_blocked();
-            return Err(NodeError::Http(
-                "worker omitted stapled_bundle_b64 for prove_mode=stapled".into(),
-            ));
-        };
-        let first = decode(b64, "stapled_bundle_b64")?;
-        let step_index = req.step_index.unwrap_or(0);
-        let expected_temp = req.temperature_q16.unwrap_or(65_536);
-        if first.selected_token != resp.selected_token {
-            payer.record_tamper_blocked();
-            return Err(NodeError::Http(
-                "chat response selected_token disagrees with DRGSTPL1 bundle".into(),
-            ));
-        }
-        let mut steps = vec![first];
-        for (sub_step, extra_b64) in resp.step_bundles_b64.iter().enumerate() {
-            let b = decode(extra_b64, &format!("step_bundles_b64[{sub_step}]"))?;
-            if sub_step == 0 {
-                if b != steps[0] {
-                    payer.record_tamper_blocked();
-                    return Err(NodeError::Http(
-                        "step_bundles_b64[0] differs from stapled_bundle_b64".into(),
-                    ));
-                }
-            } else {
-                steps.push(b);
-            }
-        }
-        let first_server_nonce = steps[0].vrf_sample.server_nonce;
-        let mut verdicts = Vec::with_capacity(steps.len());
-        for (sub_step, b) in steps.iter().enumerate() {
-            let server_commit = if sub_step == 0 {
-                expected_server_commit
-            } else {
-                bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(
-                    &derive_substep_vrf_nonce(&first_server_nonce, sub_step),
-                )
+        let mut validate = || -> Result<_, NodeError> {
+            let Some(ref b64) = resp.stapled_bundle_b64 else {
+                return Err(NodeError::Http(
+                    "worker omitted stapled_bundle_b64 for prove_mode=stapled".into(),
+                ));
             };
-            match replay.verify_next_step(
-                b,
-                expected_client_nonce,
-                server_commit,
-                step_index.saturating_add(sub_step as u64),
-                expected_temp,
-            ) {
-                Ok(v) => verdicts.push(v),
-                Err(err) => {
-                    payer.record_tamper_blocked();
-                    return Err(NodeError::Http(format!(
-                        "stapled proof rejected before PayWord tick release (step {sub_step}): {err}"
-                    )));
+            let first = decode(b64, "stapled_bundle_b64")?;
+            let step_index = req.step_index.unwrap_or(0);
+            let expected_temp = req.temperature_q16.unwrap_or(65_536);
+            if first.selected_token != resp.selected_token {
+                return Err(NodeError::Http(
+                    "chat response selected_token disagrees with DRGSTPL1 bundle".into(),
+                ));
+            }
+            let mut steps = vec![first];
+            for (sub_step, extra_b64) in resp.step_bundles_b64.iter().enumerate() {
+                let b = decode(extra_b64, &format!("step_bundles_b64[{sub_step}]"))?;
+                if sub_step == 0 {
+                    if b != steps[0] {
+                        return Err(NodeError::Http(
+                            "step_bundles_b64[0] differs from stapled_bundle_b64".into(),
+                        ));
+                    }
+                } else {
+                    steps.push(b);
                 }
             }
-        }
+            let first_server_nonce = steps[0].vrf_sample.server_nonce;
+            let mut verdicts = Vec::with_capacity(steps.len());
+            for (sub_step, b) in steps.iter().enumerate() {
+                let server_commit = if sub_step == 0 {
+                    expected_server_commit
+                } else {
+                    bonsai_model::four_russians_sumcheck::VrfServerCommitment::commit(
+                        &derive_substep_vrf_nonce(&first_server_nonce, sub_step),
+                    )
+                };
+                match replay.verify_next_step(
+                    b,
+                    expected_client_nonce,
+                    server_commit,
+                    step_index.saturating_add(sub_step as u64),
+                    expected_temp,
+                ) {
+                    Ok(v) => verdicts.push(v),
+                    Err(err) => {
+                        return Err(NodeError::Http(format!(
+                            "stapled proof rejected before PayWord tick release (step {sub_step}): {err}"
+                        )));
+                    }
+                }
+            }
+            Ok(verdicts)
+        };
+        let verdicts = validate().map_err(|error| {
+            payer.record_tamper_blocked();
+            error
+        })?;
         payer
             .release_stapled_verified_tick(&verdicts[0])
             .map_err(NodeError::Inference)?;
@@ -7890,7 +8046,30 @@ impl HttpWorkerClient {
         expected_server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
         payer: &mut crate::bonsai_engine::TabTickSession,
     ) -> Result<(ChatCompletionsResponse, Vec<crate::verifiable_math::StapledVerdict>), NodeError> {
-        let resp = self.chat_completions(req)?;
+        // One operation, at most one transport retry and one validation.
+        // A status refusal or a malformed proof never requests another draw.
+        let operation = ChatOperation {
+            request: req,
+            delivery_id: Some(dark_pouw::xof::SeedSource::OsEntropy.draw(b"chat/delivery-id/v1")),
+        };
+        let bytes = serde_json::to_vec(&operation).map_err(|e| NodeError::Serialization(e.to_string()))?;
+        let mut retry = true;
+        let resp = loop {
+            let response = self.agent.post(&format!("{}/v1/chat/completions", self.base_url))
+                .set("Content-Type", "application/json")
+                .send_bytes(&bytes);
+            match response {
+                Err(ureq::Error::Transport(_)) if retry => {}
+                Err(e) => return Err(NodeError::Http(ureq_err_msg(e))),
+                Ok(reply) => match reply.into_json::<ChatCompletionsResponse>() {
+                    Ok(resp) => break resp,
+                    Err(e) if retry && matches!(e.kind(), std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::TimedOut) => {}
+                    Err(e) => return Err(NodeError::Serialization(e.to_string())),
+                },
+            }
+            retry = false;
+        };
         Self::verify_chat_response_and_pay(
             req,
             resp,
@@ -8682,6 +8861,8 @@ mod tests {
         );
 
         // 5. Open the unlinkable inference channel over HTTP (`POST /v1/pool/open-tab`).
+        let retained_tab = valid_req.recovery_tab().unwrap();
+        assert_eq!(retained_tab, channel_pda);
         let open_resp = client.pool_open_tab(&valid_req).unwrap();
         assert_eq!(open_resp.tab_hex, hex_encode(&channel_pda));
         assert_eq!(
@@ -9507,6 +9688,38 @@ mod tests {
     }
 
     #[test]
+    fn expired_slot_refresh_is_single_flight_and_failure_is_short_lived() {
+        use std::sync::mpsc;
+        let cache = Arc::new(ChainSlotCache::default());
+        *cache.value.lock().unwrap() = Some((Instant::now() - CHAIN_SLOT_CACHE_TTL, Some(7)));
+        let (started, wait_started) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel();
+        let owner = Arc::clone(&cache);
+        let refresh = thread::spawn(move || owner.get(|| {
+            started.send(()).unwrap();
+            wait_release.recv().unwrap();
+            None
+        }));
+        wait_started.recv().unwrap();
+        let (done, wait_done) = mpsc::channel();
+        let callers: Vec<_> = (0..16).map(|_| {
+            let cache = Arc::clone(&cache);
+            let done = done.clone();
+            thread::spawn(move || done.send(cache.get(|| panic!("duplicate refresh"))).unwrap())
+        }).collect();
+        for _ in 0..16 {
+            assert_eq!(wait_done.recv_timeout(Duration::from_secs(2)).unwrap(), None);
+        }
+        release.send(()).unwrap();
+        assert_eq!(refresh.join().unwrap(), None);
+        for caller in callers { caller.join().unwrap(); }
+        assert_eq!(cache.get(|| panic!("negative cache lost")), None);
+        *cache.value.lock().unwrap() = Some((Instant::now() - Duration::from_secs(1), None));
+        assert_eq!(cache.get(|| Some(42)), Some(42));
+        assert_eq!(cache.get(|| panic!("positive cache lost")), Some(42));
+    }
+
+    #[test]
     fn receipt_slots_follow_the_worker_clock_and_reject_client_future_dating() {
         assert_eq!(receipt_slot_at(50_000, 49_990).unwrap(), 50_000);
         assert_eq!(receipt_slot_at(50_000, 50_010).unwrap(), 50_010);
@@ -9954,6 +10167,60 @@ mod tests {
         assert_eq!(srv.state.tab_verifiers.lock().unwrap()[&(id, allowance)].verifier.base_tick(), 2);
         let tail = payer.next_tick().unwrap();
         assert_eq!(srv.state.verify_tab_tick_wire(&tail.to_wire_bytes()).unwrap().delta_ticks, 1);
+    }
+
+    #[test]
+    fn registration_and_receipt_failures_do_not_publish_unjournaled_state() {
+        use ed25519_dalek::Signer as _;
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Keypair::new();
+        let start = || journaled_test_server(dir.path(), &worker);
+        let payer = SigningKey::from_bytes(&[0x44; 32]);
+        let (tab, data) = canonical_escrow(
+            &Address::new_from_array(JOURNALED_PROGRAM), &worker.pubkey(),
+            payer.verifying_key().to_bytes(), 7, 5_000,
+        );
+        let t = tab.to_bytes();
+        let key = Ed448SigningKey::from_seed([0x77; 57]).verifying_key().0;
+        let signature = payer.sign(&qauth_key_bind_message(&t, &key)).to_bytes();
+        {
+            let srv = start();
+            srv.state.fail_next_tab_record.store(true, Ordering::SeqCst);
+            assert!(srv.register_tab_escrow(tab, &data).is_err());
+            assert!(!srv.state.tab_registered(&t));
+        }
+        {
+            let srv = start();
+            assert!(!srv.state.tab_registered(&t));
+            // Re-admit the same confirmed account after restart. No new open.
+            srv.register_tab_escrow(tab, &data).unwrap();
+            srv.state.bind_qauth_key(&t, &key, &signature).unwrap();
+            let attempt = || {
+                let charge = srv.state.charge_tab(&t, 1, 1_000, Some(&key)).unwrap();
+                let defense = StreamWorkerDefense {
+                    m_rows: 1, dim_k: 128, dim_n: 256, query_b: vec![1; 128],
+                    ksk_rows: vec![vec![2; 16]], y_row_major: vec![3; 256],
+                    y_tree: build_y58_tree(&[3; 256]).unwrap(),
+                };
+                let receipt = dreggference_wire::receipt::StreamReceipt {
+                    tab: t, worker: worker.pubkey().to_bytes(), model_id: 7, matrix_idx: 0,
+                    seq: 1, issued_slot: 1_000, fee: 1_000, m_rows: 1,
+                    query_root: [5; 32], ksk_root: [6; 32], y_root: defense.y_tree.root(),
+                    b_star_root: [8; 32],
+                };
+                srv.state.sign_retained_answer(receipt, defense, charge)
+            };
+            srv.state.packed_defense_cache.lock().unwrap().max_bytes = 0;
+            assert!(attempt().err().unwrap().contains("byte budget"));
+            srv.state.packed_defense_cache.lock().unwrap().max_bytes = MAX_DEFENSE_BYTES;
+            srv.state.fail_next_tab_record.store(true, Ordering::SeqCst);
+            assert!(attempt().err().unwrap().contains("injected"));
+            assert!(attempt().unwrap().verify_worker_sig());
+        }
+        let srv = start();
+        let map = srv.state.tab_verifiers.lock().unwrap();
+        let (_, acct) = find_tab_by_address(&map, &t).unwrap();
+        assert_eq!((acct.last_seq, acct.answered_fee, acct.in_flight), (1, 1_000, 0));
     }
 
     #[test]
@@ -10874,6 +11141,23 @@ mod tests {
     }
 
     #[test]
+    fn chat_admission_precedes_single_use_draw_consumption() {
+        let (srv, _) = economics_test_server(7);
+        let state = &srv.state;
+        let (seq, _) = issue_single_use_vrf_commit(state);
+        let body = serde_json::to_vec(&serde_json::json!({
+            "messages": [], "model": "tiny", "prove_mode": "stapled",
+            "vrf_seq": seq, "client_nonce_hex": hex_encode(&[1; 32]),
+        })).unwrap();
+        assert_eq!(handle_chat_vrf_commit(state).0, "403 Forbidden");
+        assert_eq!(handle_chat_completions(state, &body).0, "403 Forbidden");
+        srv.set_unbilled_chat_enabled(true);
+        let _occupied = chat_permit(state).unwrap();
+        assert_eq!(handle_chat_completions(state, &body).0, STATUS_UNAVAILABLE);
+        assert!(state.vrf_issued_commits.lock().unwrap().contains_key(&seq));
+    }
+
+    #[test]
     fn http_chat_completions_prove_stapled_end_to_end_and_tamper_blocks_payword() {
         let mut seed = 0xC4A7_57A9u64;
         let model = Arc::new(crate::bonsai_engine::tests::synth_bonsai_model(false, &mut seed));
@@ -10966,6 +11250,9 @@ mod tests {
         };
         let mut tab = crate::bonsai_engine::TabTickSession::ephemeral_os_seeded(16, 25).unwrap();
         let mut replay = fresh_replay(&req);
+        // Drop the first answer after proof generation. Only exact
+        // redelivery can now succeed because the draw has been consumed.
+        srv.state.drop_chat_reply.store(true, Ordering::SeqCst);
         let (resp, verdicts) = client
             .chat_completions_verified_and_pay(
                 &req,
@@ -10975,6 +11262,11 @@ mod tests {
                 &mut tab,
             )
             .unwrap();
+        assert!(!srv.state.drop_chat_reply.load(Ordering::SeqCst));
+        {
+            let slot = srv.state.chat_slot.lock().unwrap();
+            assert_eq!(slot.as_ref().unwrap().bytes, serde_json::to_vec(&resp).unwrap());
+        }
         assert_eq!(resp.prove_mode, "stapled");
         assert_eq!(verdicts.len(), 1);
         assert!(verdicts[0].proves_whole_pass());
@@ -11075,6 +11367,22 @@ mod tests {
         assert!(verdicts3.iter().all(|v| v.proves_whole_pass()));
         assert_eq!(resp3.step_bundles_b64.len(), 2);
         assert_eq!(tab.released_ticks(), 2);
+
+        for later_step in [false, true] {
+            let mut malformed = resp3.clone();
+            if later_step {
+                malformed.step_bundles_b64[1] = BASE64.encode(b"invalid bundle");
+            } else {
+                malformed.stapled_bundle_b64 = Some("!".into());
+            }
+            let before = tab.blocked_on_tamper();
+            assert!(HttpWorkerClient::verify_chat_response_and_pay(
+                &req3, malformed, &mut fresh_replay(&req3), client_nonce,
+                expected_server_commit_3, &mut tab,
+            ).is_err());
+            assert_eq!(tab.blocked_on_tamper(), before + 1);
+            assert_eq!(tab.released_ticks(), 2);
+        }
     }
 
     #[test]

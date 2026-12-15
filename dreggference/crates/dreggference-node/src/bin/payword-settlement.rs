@@ -10,7 +10,8 @@ use dreggference_node::{
 use solana_address::Address;
 use std::{num::NonZeroUsize, path::Path, process::ExitCode};
 
-const USAGE: &str = "payword-settlement verify PACKAGE\n\
+const USAGE: &str = "Optional DREGG_PAYWORD_TIMEOUT_MS limits settlement/close wall time. Retain the journal on timeout.\n\
+payword-settlement verify PACKAGE\n\
 payword-settlement (init|raise-limit) JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS\n\
 payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER\n\
 payword-settlement prefix POOL_ROOT COMMITMENTS OUTPUT\n\
@@ -131,16 +132,30 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let mut client = RpcChainClient::new(&args[3]).map_err(|e| e.to_string())?;
     let payer = load_keypair_file(Path::new(&args[4])).map_err(|e| e.to_string())?;
-    let progress = job
-        .run(
-            &mut client,
-            &payer,
-            Path::new(&args[2]),
-            action,
-            polls,
-            |p| eprintln!("{p:?}"),
-        )
-        .map_err(|e| e.to_string())?;
+    let start = std::time::Instant::now();
+    let deadline = std::env::var_os("DREGG_PAYWORD_TIMEOUT_MS")
+        .map(|value| {
+            let ms = value
+                .to_str()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|n| *n > 0)
+                .ok_or("expected positive timeout in milliseconds")?;
+            start
+                .checked_add(std::time::Duration::from_millis(ms))
+                .ok_or("timeout too large")
+        })
+        .transpose()?;
+    let result = job.run_until(
+        &mut client,
+        &payer,
+        Path::new(&args[2]),
+        action,
+        polls,
+        deadline,
+        |p| eprintln!("{p:?}"),
+    );
+    eprintln!("Elapsed {} ms", start.elapsed().as_millis());
+    let progress = result.map_err(|e| e.to_string())?;
     match (action, progress) {
         (Action::Settle, Progress::Confirmed { signature, slot }) => {
             println!("Confirmed {signature} in slot {slot}")
@@ -150,6 +165,12 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         (Action::CloseStage, Progress::Confirmed { .. }) => {
             return Err("settlement already confirmed".into())
+        }
+        (_, Progress::Deadline) => {
+            return Err("deadline reached, resume the same package and journal".into())
+        }
+        (_, Progress::WaitingForBlockhash) => {
+            return Err("waiting for a fresh blockhash, no new packet sent".into())
         }
         (_, Progress::Closed) => return Err("stage previously closed".into()),
         (_, Progress::WaitingForExpiry(slot)) => {

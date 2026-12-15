@@ -178,7 +178,7 @@ impl Session {
                     .is_some_and(|age| age < 8)
             {
                 recent.offset = offset;
-                return Ok((recent.hash, recent.last_valid));
+                return Ok((recent.hash.clone(), recent.last_valid));
             }
         }
         self.recent = None;
@@ -194,7 +194,7 @@ impl Session {
             .as_u64()
             .ok_or_else(|| bad("validity window"))?;
         self.recent = upload_offset.map(|offset| RecentUpload {
-            hash,
+            hash: hash.clone(),
             last_valid,
             first_slot: slot,
             offset,
@@ -215,6 +215,7 @@ impl Session {
     // confirmation so the driver adapts back to a fast bank.
     fn delay(&mut self, progress: &Progress) -> Option<Duration> {
         match progress {
+            Progress::WaitingForBlockhash => Some(Duration::from_millis(200)),
             Progress::Pending(signature) if self.waiting.as_ref() == Some(signature) => {
                 self.lead_ms = self.elapsed_ms.min(700);
                 let delay = match self.misses {
@@ -247,22 +248,45 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn run(
+        polls: std::num::NonZeroUsize,
+        step: impl FnMut(&mut Self) -> Result<Progress, ChainError>,
+        observe: impl FnMut(&Progress),
+        sleep: impl FnMut(Duration),
+    ) -> Result<Progress, ChainError> {
+        Self::run_until(polls, step, observe, sleep, || None)
+    }
+
+    pub(super) fn run_until(
         polls: std::num::NonZeroUsize,
         mut step: impl FnMut(&mut Self) -> Result<Progress, ChainError>,
         mut observe: impl FnMut(&Progress),
         mut sleep: impl FnMut(Duration),
+        mut remaining: impl FnMut() -> Option<Duration>,
     ) -> Result<Progress, ChainError> {
         let mut session = Self::default();
         for i in 1..=polls.get() {
+            if remaining() == Some(Duration::ZERO) {
+                return Ok(Progress::Deadline);
+            }
             let progress = step(&mut session)?;
             observe(&progress);
-            if i == polls.get() || !matches!(progress, Progress::Pending(_) | Progress::Advanced(_))
-            {
+            if !matches!(
+                progress,
+                Progress::Pending(_) | Progress::Advanced(_) | Progress::WaitingForBlockhash
+            ) {
+                return Ok(progress);
+            }
+            let left = remaining();
+            if left == Some(Duration::ZERO) {
+                return Ok(Progress::Deadline);
+            }
+            if i == polls.get() {
                 return Ok(progress);
             }
             if let Some(wait) = session.delay(&progress) {
-                sleep(wait);
+                sleep(left.map_or(wait, |d| d.min(wait)));
             }
         }
         unreachable!("nonzero poll budget")

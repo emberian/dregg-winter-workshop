@@ -660,3 +660,38 @@ fn expired_receipt_recovers_late_without_disclosing_the_payer_key_or_signing_aga
     );
     server.join().unwrap();
 }
+
+#[test]
+fn restart_keeps_ambiguous_signatures_charged_across_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("budget");
+    let (a, _, _) = fixture();
+    let (mut b, _, _) = fixture();
+    let (mut args, _) = b.statement().unwrap();
+    args.nullifier[1] ^= 1;
+    b.args = args.encode_bytes().to_vec();
+    let payer = Keypair::new().pubkey();
+    SponsorBook::create(&file, payer, 10_000).unwrap();
+    let open = |job: &Job| Journal::open(&file, payer, job, "proof".into(), false).unwrap();
+    open(&a).prepare(packet(Kind::Upload, 0)).unwrap();
+    // Before dispatch and after an ambiguous dispatch the same signed
+    // bytes are the only permissible retry. Another job gets no credit.
+    for _ in 0..2 {
+        let j = open(&a);
+        assert_eq!(j.state().pending.as_ref().unwrap().serial, 0);
+        assert!(j.ticket(Kind::Upload).is_err());
+        drop(j);
+        assert!(open(&b).ticket(Kind::Upload).is_err());
+    }
+    let mut j = open(&a);
+    j.record(true).unwrap();
+    j.save().unwrap();
+    drop(j);
+    assert!(open(&a).record(false).is_err());
+    assert!(open(&b).ticket(Kind::Upload).is_err());
+    let book = SponsorBook::read(&file).unwrap();
+    assert_eq!(
+        (book.committed(), book.cleanup_reserve(), book.unresolved()),
+        (5000, 5000, 1)
+    );
+}
