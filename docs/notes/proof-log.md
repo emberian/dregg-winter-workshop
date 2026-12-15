@@ -8,6 +8,14 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Forelog
 
+The [native sealed diamond](sheetpan-dag.md) joins four SSP1s from
+two independent key registrations under one SDG1 opening. A subsequent
+fold of SDG1 itself requires a new verifier relation for the joint
+transcript, claim batch and opening. Preserve this exact test when
+changing the relation. Require a new prover to work from SDG1 alone
+after removing the constituent SSP1s, and require complete descendants
+of invalid joins to fail a final decision.
+
 The [direct recursive path](endpoint-recursion.md) now admits the
 latest proof for a registered endpoint book. A Lair consumed eight
 successive four-call blocks without native proofs of the leaves or a
@@ -62,6 +70,12 @@ history-independent verification criterion in the
 We have no basis for claiming superiority over Mina.
 
 ## Aftlog
+
+* **What merged.** A fork, shared ancestor, ordered join and consuming
+  fourth application went from 2,100,448 to 770,624 bytes. The receiver
+  rejected a detached origin and an altered canopy via proof equations.
+  Local [Osaka delivery](receipt-parts.md) recovered the exact SDG1
+  bytes for an independent native verifier.
 
 * **What closed recursively.** The registered [SemVM endpoint compiler](endpoint-recursion.md)
   embeds both payment entries, the Arena layout, state links and all
