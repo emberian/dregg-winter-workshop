@@ -20,6 +20,7 @@ MODULES = [
     (NOTES, "CounterContinuity"),
     (NOTES, "CounterSheetpan"),
     (NOTES, "TransitionSheetpan"),
+    (NOTES, "TransitionPacking"),
 ]
 
 

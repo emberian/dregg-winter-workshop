@@ -46,6 +46,26 @@ programs can amortize the recursive prover by putting more steps in
 the prefix. The SSA instruction banks can fill before the word table
 does. The `capacity` command reports actual post-compilation usage.
 
+## What changes when we repack a program?
+
+[TransitionPacking](TransitionPacking.lean) proves both directions of
+the relationship between source runs and padded chains at every supported
+scale and positive block count. The reverse direction supplies padding
+even when the relation is partial. It reuses a valid lane from the run.
+
+If one registration implements 128 application rounds per lane and
+uses 16 live lanes while another implements 2,048 rounds in one lane,
+both describe the same reachable endpoints after equal block counts.
+The theorem needs a two-way specification of each registered program.
+The measured permutation runs above are examples. They do not discharge
+that hypothesis for arbitrary inputs. A receipt remains specific to its key.
+
+For soundness alone, a forward simulation suffices. Under the existing
+lowering, fixed-log and count assumptions, `application_sound` derives
+a run of exactly `rounds * steps` or retains the explicit collision and
+bad-opening alternatives. Run `scripts/check-transition-sheetpan` to
+check the entire dependency path with warm prerequisites.
+
 ## Cost of moving evidence
 
 The old prover treated five prior claims as dense weights over every
