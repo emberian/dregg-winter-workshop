@@ -7,6 +7,10 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
+const fillOnly = process.argv.includes("--fill-only");
+const terminalOnly = process.argv.includes("--terminal-only");
+if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
+
 const port = await new Promise((resolve, reject) => {
   const server = listen().once("error", reject);
   server.listen(0, "127.0.0.1", () => {
@@ -26,6 +30,8 @@ const rpc = async (method, ...params) => {
 };
 const sig = s => execFileSync("cast", ["sig", s], {encoding: "utf8"}).trim();
 const word = n => BigInt(n).toString(16).padStart(64, "0");
+const tail = hex => word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
+const evmHex = path => readFileSync(new URL("../../evm/" + path, import.meta.url)).toString("hex");
 const to = "0x" + "32".repeat(20);
 let vite, browser;
 try {
@@ -49,26 +55,33 @@ try {
     }
     throw new Error("Anvil receipt timed out");
   };
-  // Compare two subclaims on the same local fork, with separate receipts.
-  // Neither call enters the vault. Never count these as spend receipts.
-  const evmHex = path => readFileSync(new URL("../../evm/" + path, import.meta.url)).toString("hex");
   const fixed = evmHex("test/fixtures/jsp2-statement.bin");
-  const pub = fixed.slice(89 * 2, 441 * 2);
   const descriptor = fixed.slice(445 * 2, 477 * 2);
+  if (!fillOnly) await terminalChecks(send, descriptor, fixed);
+  if (!terminalOnly) await browserChecks(send, descriptor);
+} finally {
+  local.kill();
+  await browser?.close();
+  await vite?.close();
+}
+
+// Compare two subclaims on the same local fork, with separate receipts.
+// Neither call enters the vault. Never count these as spend receipts.
+async function terminalChecks(send, descriptor, fixed) {
+  const pub = fixed.slice(89 * 2, 441 * 2);
   const digest = fixed.slice(477 * 2);
   const whir = evmHex("test/fixtures/jsp2-whir.bin");
-  const key = "15b30335ec55cfcd58434367167d4b065dbcd5f06f03d7eba571232202abe713";
+  const key = "8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459";
   const label = Buffer.from("jsp2/u32/v1").toString("hex").padEnd(64, "0");
   const context = (await rpc("web3_sha3", "0x" + label + descriptor + digest + key)).slice(2);
-  const tail = hex => word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
   const checks = [
-    ["WhirKeccakVerifier", sig("verifyWhirOpening(bytes32,bytes32,bytes)") + key + context + word(96) + tail(whir)],
+    ["WhirOpeningOnly", sig("verifyWhirOpening(bytes32,bytes32,bytes)") + key + context + word(96) + tail(whir)],
     ["Jsp2WhirPublic", sig("jsp2WhirPublic(bytes32,bytes)") + digest + word(64) + tail(pub + whir)],
   ];
   let openingDigest;
   for (const [name, data] of checks) {
     const target = "0x" + "53".repeat(20);
-    await rpc("anvil_setCode", target, "0x" + evmHex("artifacts/" + name + ".bin"));
+    await rpc("anvil_setCode", target, "0x" + evmHex("artifacts/Jsp2WhirPublic.bin"));
     const got = await rpc("eth_call", {to:target, data}, "latest");
     assert.equal(got.length, 66);
     openingDigest ??= got;
@@ -76,14 +89,9 @@ try {
     const gas = await send(data, "0x0", target);
     console.log(JSON.stringify({osakaSubcheck:name, bytes:(data.length-2)/2, gas}));
   }
-  if (!process.argv.includes("--terminal-only")) await browserChecks(send, descriptor, tail);
-} finally {
-  local.kill();
-  await browser?.close();
-  await vite?.close();
 }
 
-async function browserChecks(send, descriptor, tail) {
+async function browserChecks(send, descriptor) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   const runtime = readFileSync(new URL("../../evm/artifacts/DreggFiVault.bin", import.meta.url));
   await rpc("anvil_setCode", to, "0x" + runtime.toString("hex"));
@@ -110,24 +118,65 @@ async function browserChecks(send, descriptor, tail) {
   const deposit = async (i, publish = false) =>
     send(sig(`depositEth${publish ? "AndCommit" : ""}(bytes32,bytes32,bytes24)`) + owner + word(0)
       + i.toString(16).padStart(2, "0").repeat(24) + "00".repeat(8), "0x64");
-  await deposit(1);
-  const state = () => page.evaluate(async address => {
+  const depositGas = await deposit(1);
+  const state = index => page.evaluate(async ({address,index}) => {
     const { readEvmSnapshot } = await import("/src/evm-snapshot.ts");
-    return (await readEvmSnapshot({request:window.snapshotRpc}, window.fixture.vault, address, 0n, [0,0])).state;
-  }, to);
-  assert.equal(await state(), "pending");
-  await send(sig("commitRoot()"));
-  assert.equal(await state(), "verified");
-  await deposit(2, true);
+    return (await readEvmSnapshot({request:window.snapshotRpc}, window.fixture.vault, address, 0n, [index,index])).state;
+  }, {address:to,index});
+  assert.equal(await state(0), "pending");
+  const depositPublishGas = await send(sig("commitRoot()"));
+  assert.equal(await state(0), "verified");
+  // Real target execution against a synthetic Solana origin. No SOL is locked.
+  const scope = await rpc("eth_call", {to, data:sig("poolScope()")}, "latest");
+  const block = await rpc("eth_getBlockByNumber", "latest", false);
+  const fill = await page.evaluate(async ({scope, expiry}) => {
+    const {vault, ownerRoot} = window.fixture;
+    const {hexToBytes, bytesToHex} = await import("/src/encoding.ts");
+    const bytes = (n, byte) => new Uint8Array(n).fill(byte);
+    const uint = (x, n) => hexToBytes(x.toString(16).padStart(n * 2, "0"), n);
+    const origin = await vault.solanaPoolScope(bytes(32,0x11), bytes(32,0x22), bytes(32,0x33));
+    const target = hexToBytes(scope, 32);
+    const packed = Uint8Array.from([
+      origin, target, bytes(32,0x88), bytes(32,0), uint(5_000_000_000n,16),
+      bytes(32,0), uint(90n,16), ownerRoot, bytes(32,0xbb), bytes(32,0),
+      uint(BigInt(expiry),8), bytes(48,0x44), bytes(32,0xcc),
+    ].flatMap(v => Array.from(v)));
+    const f = await vault.evmTargetFill(packed, target, 100n, bytes(20,0x12));
+    window.fixture.terms = packed; // recipient keeps only the order, no solver output
+    return {data:"0x"+bytesToHex(f.data), value:"0x"+f.value.toString(16),
+      expected:"0x"+bytesToHex(f.intentId)+bytesToHex(f.fillKey)+bytesToHex(f.commitment)};
+  }, {scope, expiry:(BigInt(block.timestamp)+3600n).toString()});
+  assert.equal(fill.value, "0x64");
+  assert.equal(await rpc("eth_call", {to, data:fill.data, value:fill.value}, "latest"), fill.expected);
+  const fillGas = await send(fill.data, fill.value);
+  assert.equal(await state(1), "pending");
+  const events = await rpc("eth_getLogs", {address:to, fromBlock:"latest", toBlock:"latest",
+    topics:[await rpc("web3_sha3", "0x"+Buffer.from(
+      "CrossChainIntentFilledOnTarget(bytes32,bytes32,bytes32,address,uint128,bytes32,uint64)"
+    ).toString("hex"))]});
+  assert.equal(events.length, 1);
+  const [event] = events;
+  const publishGas = await send(sig("commitRoot()"));
   await deposit(3); // unpublished tail must not affect either path
-  const result = await page.evaluate(async address => {
-    const { readEvmSnapshot } = await import("/src/evm-snapshot.ts");
+  const result = await page.evaluate(async ({address, event}) => {
+    const { readEvmSnapshot, recoverEvmTargetNote } = await import("/src/evm-snapshot.ts");
     const { bytesToHex, randomBytes } = await import("/src/encoding.ts");
     const { vault, ownerRoot } = window.fixture;
     try {
       const read = request => readEvmSnapshot({request}, vault, address, 0n, [0,1]);
+      const started = performance.now();
       const s = await read(window.snapshotRpc);
       if (s.state !== "verified" || s.count !== 2n || s.total !== 3n) throw new Error("Wrong prefix");
+      const recover = (position, log) => recoverEvmTargetNote(vault, window.fixture.terms, s, position, log);
+      const received = await recover(1, event);
+      const recoveryMs = performance.now() - started;
+      if (received.note.amount !== 100n) throw new Error("Incorrect fill amount");
+      for (const [position, log] of [[0, event], [1, {...event, data:event.data.slice(0,66)
+          + "0".repeat(62) + "63" + event.data.slice(130)}]]) {
+        let rejected = false;
+        try { await recover(position, log); } catch { rejected = true; }
+        if (!rejected) throw new Error("Accepted inconsistent fill");
+      }
       for (const change of ["duplicate", "missing", "changed"]) {
         let rejected = false;
         try {
@@ -144,18 +193,21 @@ async function browserChecks(send, descriptor, tail) {
         if (!rejected) throw new Error("Accepted " + change + " logs");
       }
       const note = (amount, salt) => ({amount, ownerRoot, salt:new Uint8Array(24).fill(salt)});
+      const proofStart = performance.now();
       const {statement, digest, proofBytes} = await vault.proveEvm({
-        poolScope: s.poolScope, root: s.root, asset: new Uint8Array(32),
-        inputs: s.paths.map((path, index) => ({ index, path, note:note(100n,index+1) })),
+        poolScope: s.poolScope, root: s.root, asset: received.asset,
+        inputs: s.paths.map((path, index) => ({ index, path, note:index === 0 ? note(100n,1) : received.note })),
         outputs:[note(150n,4),note(45n,5),note(5n,6)],
         recipient:new Uint8Array(20), withdrawal:0n, memoHash: randomBytes(32),
       }, "quarter");
-      return {statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
+      return {recoveryMs, proofMs:performance.now()-proofStart, statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
     } finally { await vault.clear(); vault.dispose(); }
-  }, to);
+  }, {address:to, event});
   const data = sig("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))") + result.statement.slice(64);
   assert.equal(await rpc("eth_call", {to,data}, "latest"), result.digest);
   assert.ok(result.bytes <= 96200);
+  await deposit(2, true); // publish both the pending tail and the new deposit
+  assert.equal(await rpc("eth_call", {to,data:sig("committedLeafCount()")}, "latest"), "0x" + word(4));
   // Independently reconstruct the JSP2 transcript input inside the EVM.
   // The raw statement result cannot be used as a vault receipt.
   const front = "0x" + "41".repeat(20);
@@ -167,7 +219,10 @@ async function browserChecks(send, descriptor, tail) {
   const statement = await rpc("eth_call", {to:front, data:input}, "latest");
   assert.equal(statement.length, 2 + 509 * 2);
   assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
-  console.log(JSON.stringify({chrome: browser.version(), verifiedDigest: result.digest, proofBytes: result.bytes}));
+  console.log(JSON.stringify({chrome:browser.version(), syntheticSolanaOrigin:true, depositGas, depositPublishGas,
+    fillGas, publishGas, recoveryMs:result.recoveryMs, proofMs:result.proofMs, threads:1,
+    verifiedDigest:result.digest, proofBytes:result.bytes, settled:false}));
+  if (fillOnly) return;
   for (const [action, schedule] of [["transfer","quarter"],["transfer","small"],["transfer","fast"],["single","quarter"],["fee","quarter"],["withdraw","quarter"]]) {
     const report = await page.evaluate(async ({action,schedule,threads}) => {
       const {runProverBench} = await import("/src/prover-bench.ts");

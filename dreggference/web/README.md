@@ -83,11 +83,38 @@ assumes a trusted RPC endpoint, holds up to one million published leaves
 in memory and requests at most 2,000 blocks at once. Inclusion does not
 establish ownership, finality or unspent status.
 
-For an end-to-end local check, install Foundry, Chrome and Playwright
+For a local integration check, install Foundry, Chrome and Playwright
 (`npm install --no-save --package-lock=false playwright`). From this
 directory run `DSIG_THREADS=3 node scripts/evm-check.mjs`. The script starts
-a fresh Osaka Anvil and Vite server, tests a pending deposit and root
-publication, then proves two funded notes with an unpublished tail and
-compares the public digest to the Lean vault's `spendStatementsRoot`.
-It checks altered, missing and repeated log entries and prints JSON lines
-for the browser benchmarks. No proof is sent to a live network.
+a fresh Osaka Anvil and Vite server and prints JSON lines. Use
+`--terminal-only` for the two prime-field subchecks or `--fill-only` for
+the target fill and local proof below. The default also benchmarks all
+browser schedules. No live network is involved.
+
+### Recover an Ethereum target fill
+
+The fixture uses **synthetic Solana terms** and funds the Ethereum side
+with local ETH. `VaultWasm.evmTargetFill` turns the 376-byte order into
+calldata and a transaction value. The vault accepts 100 wei against a
+90 wei minimum. The note remains pending until someone calls `commitRoot`.
+The example leaves `targetProceedsCm` zero. Copying a computed commitment
+back into the order changes its ID, fill key and note salt.
+In one Osaka run the fill cost 92,385 gas and publication cost 71,717 gas
+with one prior published deposit. Calldata and tree position affect cost.
+
+The recipient keeps the order. `recoverEvmTargetNote` reads the actual
+amount from `CrossChainIntentFilledOnTarget`, derives the note and checks
+its commitment against the selected leaf in a verified snapshot. The test
+rejects a different amount, a wrong leaf, and altered, missing or repeated
+insertion logs. It combines this note and the earlier deposit in a Quarter
+JoinSplit while another deposit awaits publication. `recoveryMs` includes
+snapshot reconstruction and matching the supplied event. `proofMs` includes
+local verification. The EVM checks the spend digest and reconstructs the
+transcript input. Full EVM proof verification and spending remain open,
+so the script reports `settled: false`.
+
+The fill exposes the assets, amounts, owner roots and a linkable intent ID.
+Anyone with the terms and event can reconstruct the note opening. Spending
+still requires the recipient's key. No SOL is escrowed, no origin finality
+is checked, and the example's 20-byte solver payout address has no Solana
+account mapping. This exercises a public target fill only.

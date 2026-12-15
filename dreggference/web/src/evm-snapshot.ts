@@ -71,5 +71,32 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
   const {root, paths} = await vault.evmPaths(leaves, ...indices);
   if ("0x" + bytesToHex(root) !== current) throw new Error("Rebuilt root differs from the vault.");
   await stable();
-  return { ...status, state: "verified", root, paths, poolScope: hexToBytes(scope, 32) } as const;
+  const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
+  return { ...status, state: "verified", root, paths, commitments, poolScope: hexToBytes(scope, 32) } as const;
+}
+
+const filled = "0xa0168129e7efccbfa22eefa7fb348a2c384c4fe593e92e9c7a0d75c97d646cf5";
+
+/** Recover a fill from public logs and the recipient's copy of the terms.
+ * The log supplies the actual amount. Authenticate the resulting commitment
+ * against the selected leaf of the rebuilt root before returning the note.
+ * This establishes neither origin settlement nor the recipient's key ownership. */
+export async function recoverEvmTargetNote(vault: VaultWasm, packedTerms: Uint8Array,
+  snapshot: Awaited<ReturnType<typeof readEvmSnapshot>>, position: 0 | 1,
+  log: { address: string; topics: string[]; data: string; removed?: boolean }) {
+  if (snapshot.state !== "verified") throw new Error("Await root publication.");
+  if (log.removed || hex(log.address, 20) !== snapshot.to || log.topics.length !== 4
+      || hex(log.topics[0], 32) !== filled) throw new Error("Unexpected target fill event.");
+  const data = hex(log.data, 128).slice(2);
+  const solver = hexToBytes(data.slice(24, 64), 20);
+  const amount = BigInt("0x" + data.slice(64, 128));
+  const fill = await vault.evmTargetFill(packedTerms, snapshot.poolScope, amount, solver);
+  if (hex(log.topics[1], 32) !== "0x" + bytesToHex(fill.intentId)
+      || hex(log.topics[2], 32) !== "0x" + bytesToHex(fill.fillKey)
+      || hex(log.topics[3], 32) !== "0x" + bytesToHex(packedTerms.subarray(0, 32))
+      || data.slice(128, 192) !== bytesToHex(fill.commitment)
+      || bytesToHex(snapshot.commitments[position]!) !== bytesToHex(fill.commitment)) {
+    throw new Error("Fill does not match the terms and published leaf.");
+  }
+  return { note: fill.note, asset: fill.asset };
 }

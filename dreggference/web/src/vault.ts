@@ -592,6 +592,30 @@ export class VaultWasm {
     };
   }
 
+  async solanaPoolScope(program: Uint8Array, genesis: Uint8Array, pool: Uint8Array) {
+    return expectLength(await this.call("dw_solana_pool_scope", [program, genesis, pool]), 32, "Solana scope");
+  }
+
+  /** Build a public EVM target fill. Does not check origin funding, expiry or finality.
+   *  Only use the returned note after checking its inclusion under a published root. */
+  async evmTargetFill(packedTerms: Uint8Array, targetScope: Uint8Array, delivered: bigint, solver: Uint8Array) {
+    const [data, intentId, fillKey, commitment, asset, ownerRoot, salt] = fieldsExactly(
+      await this.call("dw_evm_target_fill", [packedTerms, targetScope, amount128(delivered), solver]),
+      7, "EVM target fill",
+    );
+    const token = expectLength(asset!, 32, "Buy asset");
+    return {
+      data: expectLength(data!, 516, "Fill calldata"),
+      value: token.every(byte => byte === 0) ? delivered : 0n,
+      intentId: expectLength(intentId!, 32, "Intent ID"),
+      fillKey: expectLength(fillKey!, 32, "Fill key"),
+      commitment: expectLength(commitment!, 32, "Proceeds commitment"),
+      asset: token,
+      note: { amount: delivered, ownerRoot: expectLength(ownerRoot!, 32, "Owner root"),
+        salt: expectLength(salt!, 24, "Proceeds salt") },
+    };
+  }
+
   evmCommitment(asset: Uint8Array, note: EvmNote): Promise<Uint8Array> {
     return this.call("dw_evm_commitment", [asset, ...evmNoteFields(note)]);
   }

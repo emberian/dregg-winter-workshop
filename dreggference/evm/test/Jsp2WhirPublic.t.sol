@@ -10,7 +10,7 @@ contract Jsp2WhirPublicTest is TestBase {
     address constant OPENING = address(0x1743);
     bytes4 constant LINK = bytes4(keccak256("jsp2WhirPublic(bytes32,bytes)"));
     bytes4 constant VERIFY = bytes4(keccak256("verifyWhirOpening(bytes32,bytes32,bytes)"));
-    bytes32 constant VK = 0x15b30335ec55cfcd58434367167d4b065dbcd5f06f03d7eba571232202abe713;
+    bytes32 constant VK = 0x8b49463576cf6f8f3bdff7748225c24e6e4081c23c7e2b4f731085a165752459;
     bytes32 digest;
     bytes32 context;
     bytes words;
@@ -19,7 +19,7 @@ contract Jsp2WhirPublicTest is TestBase {
 
     function setUp() public {
         vm.etch(FRONT, vm.readFileBinary("artifacts/Jsp2WhirPublic.bin"));
-        vm.etch(OPENING, vm.readFileBinary("artifacts/WhirKeccakVerifier.bin"));
+        vm.etch(OPENING, vm.readFileBinary("artifacts/Jsp2WhirPublic.bin"));
         bytes memory statement = vm.readFileBinary("test/fixtures/jsp2-statement.bin");
         bytes memory pub = new bytes(352);
         bytes32 descriptor;

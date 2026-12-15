@@ -65,16 +65,24 @@ floor, or 2,767,298 gas to match the 4,456,311 gas reference receipt.
 These numbers are budgets for this encoding. The measured binary Merkle
 subcheck alone costs 32,385,074 gas.
 
-The [direct WHIR experiment](test/Jsp2WhirPublic.t.sol) uses different
-calldata and proves a smaller claim. The 57,252-byte call costs an
-estimated 3,260,852 gas including intrinsic gas in the Foundry model.
-On a local Osaka Anvil the opening-only transaction used 3,133,026 gas
-and the transaction including the public words used 3,257,897 gas. Run
+The [direct WHIR experiment](test/Jsp2WhirPublic.t.sol) checks a polynomial
+opening and its public inputs. The [12,392-cell trace](README.md#settlement-experiments)
+fits n14. Resizing from n16 and changing the folds to 5/3/2 reduced the
+seeded opening from 56,780 to 43,136 bytes and the Osaka transaction with
+public inputs from 3,257,897 to **2,594,318 gas**.
+
+| n14 Johnson128 ZK check | Calldata bytes | Osaka receipt gas |
+| --- | ---: | ---: |
+| Opening only | 43,268 | 2,470,631 |
+| Same opening plus public inputs | 43,588 | 2,594,318 |
+
+The Foundry estimate for the second call is 2,597,226 gas. Run
 `(cd dreggference/web && node scripts/evm-check.mjs --terminal-only)`
 to reproduce both receipts without a browser. Reserving 167,749 gas for
-settlement leaves 1,030,665 gas for private constraints, additional
-calldata, call overhead and any settlement cost above the proxy. Recompute this once the
-proof includes the private rows. The [recursive tree experiment](README.md#settlement-experiments)
+settlement leaves **1,694,244 gas** against the self-submitted transfer
+reference for private constraints, extra calldata, call overhead and any
+settlement cost above the proxy. Reprice the full transaction once those
+constraints are included. The [recursive tree experiment](README.md#settlement-experiments)
 also checks a partial claim and currently expands a single proof.
 
 ### Client comparison
@@ -115,6 +123,7 @@ boundaries and process memory sampling. Keep raw repetitions.
 | Relaying | A private fee note is possible. The benchmark withdrawal also uses a fee note. | Bind fee, expiry, submission context and delivery hash. Test sponsored permit deposits, a public withdrawal fee, relay failover and direct resubmission. Compare equivalent fee types. |
 | Aggregation and consolidation | A shared prover can batch work. Independent client aggregation and eight-input EVM consolidation remain open. | For 1, 2, 4, 8 and 16 withdrawals, count all authentication, certification and settlement receipts. Test partial queues and direct exit. Track root publication separately. |
 | Trading and yield | CREATE2 deposits, CoReceipt fills, cross-chain intents and a yield adapter have contract tests. | Exercise the real proof path for a private two-leg quote, atomic conversion, a bound contract call with a minimum return, and a failed redemption. |
+| Solana → Ethereum | [Chrome and Anvil](../web/scripts/evm-check.mjs) execute an ETH target fill for synthetic Solana terms. The wallet recovers the note from the event and published root and verifies a spend locally. Amounts, receiving root and intent ID are public. | Authenticate the full 32-byte Solana payout key despite the 20-byte EVM recipient field. Exercise real origin escrow, finality, settlement and refund ordering. Test unlinkability separately. |
 | Wallet privacy and disclosure | Local membership checks and scoped viewing keys exist. | Test separate receiving addresses, account export and restore, selective proof of control that cannot settle, and explicit disclosure of who learns each field. |
 
 The reference's sixteen-withdrawal figure is 18,810,536 gas over **four**

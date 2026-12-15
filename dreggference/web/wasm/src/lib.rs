@@ -606,6 +606,38 @@ pub unsafe extern "C" fn dw_evm_commitment(ptr: *const u8, len: usize) -> i32 {
 /// # Safety
 /// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_solana_pool_scope(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let scope = dreggference_wire::interchain::solana_pool_scope(
+            &f.array("program")?, &f.array("genesis")?, &f.array("pool")?,
+        );
+        f.finish()?;
+        Ok(scope.to_vec())
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_target_fill(ptr: *const u8, len: usize) -> i32 {
+    use dreggference_wire::interchain::CrossChainCoReceiptTerms;
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let terms = CrossChainCoReceiptTerms::decode(f.next()?).ok_or("Invalid cross-chain terms")?;
+        let scope = f.array("target scope")?;
+        let amount = u128::from_be_bytes(f.array("delivered")?);
+        let solver = f.array("solver")?;
+        f.finish()?;
+        let (data, note) = terms.evm_target_fill(&scope, amount, &solver).map_err(|e| format!("{e:?}"))?;
+        Ok(pack(&[&data, &terms.intent_id(), &terms.fill_key(), &note.commitment(), &note.asset,
+            &note.owner_root, &note.salt]))
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_evm_paths(ptr: *const u8, len: usize) -> i32 {
     respond(unsafe { request(ptr, len) }, |req| {
         let mut f = Fields(req);
