@@ -188,6 +188,85 @@ mod tests {
     use crate::pcs::{PhiLut, powers_alpha};
     use dsig_field::rng::SplitMix64;
 
+    /// Compare subspaces of exactly the same opening. Keep five pivot rows
+    /// and vary how many other uniform rows can move after fixing Y. Explore
+    /// all unsampled coefficients before concluding that rank is missing.
+    #[test]
+    fn rank_budget_after_fixing_samples_and_projection() {
+        for seed in [23, 24, 25] {
+            let mut rng = SplitMix64::new(seed);
+            let mut draw = || E([(); 5].map(|_| K(rng.next_u64())));
+            let r = [(); ROUNDS].map(|_| draw());
+            let t = poly::eq_table(&[(); 14].map(|_| draw()));
+            let phi = PhiLut::new(&powers_alpha(draw()));
+            let right: Vec<_> = (0..ROWS * COLS)
+                .map(|i| t[table_index(i / COLS, i % COLS)])
+                .collect();
+            let mut w: Vec<_> = right.iter().map(|&x| phi.apply(x)).collect();
+            // Synthetic slot weights, with the 578-slot Quarter bank's
+            // actual front allocation and five correlated limbs per slot.
+            let mut positions = (0..48 * 256).filter(|i| i % 256 >= 64);
+            for _ in 0..578 {
+                let mut weight = draw();
+                for _ in 0..5 {
+                    w[super::super::physical(positions.next().unwrap())] ^= weight;
+                    weight = weight.mul_y();
+                }
+            }
+            let samples: Vec<_> = (0..56).map(|i| i * 4507).collect();
+            let mut kernels = Kernels::new(&samples, &r).unwrap();
+            let all_free: Vec<_> = (0..COLS)
+                .filter(|j| !(PAD..PAD_END).contains(j) && !kernels.samples.contains(j))
+                .collect();
+            kernels.free = all_free;
+            let n = kernels.free.len();
+            let rows = kernels.changes(&right, &w, &r).unwrap();
+            let subrank = |first: usize, second: usize, extra: usize| {
+                let mut m = FlatMatrix::zeros(n + extra, OUTPUTS);
+                for (start, count, offset) in [(first * n, n, 0), (second * n, extra, n)] {
+                    m.data[offset * OUTPUTS..(offset + count) * OUTPUTS]
+                        .copy_from_slice(&rows.data[start * OUTPUTS..(start + count) * OUTPUTS]);
+                }
+                m.forward_rank(OUTPUTS)
+            };
+            // Also allow shifts acting only on the existing leading pads of
+            // the data rows and on the five pivot rows. For this calculation
+            // we have not yet imposed the earlier claim-batch messages.
+            kernels.free.retain(|&j| j < PAD);
+            kernels.shifts = (0..ROWS)
+                .filter(|&i| !is_uniform_row(i))
+                .map(|i| {
+                    let mut v = [K::ZERO; ROWS];
+                    v[i] = K::ONE;
+                    for (&p, coeffs) in kernels.pivots.iter().zip(&kernels.fold) {
+                        v[p] = coeffs[i];
+                    }
+                    v
+                })
+                .collect();
+            let mut pads = kernels.changes(&right, &w, &r).unwrap();
+            // Spend only one residual pad coordinate per data row first.
+            // Preserve the others for potential earlier claim adjustments.
+            for count in [5, 15, 24] {
+                let mut joint = FlatMatrix::zeros(n + count, OUTPUTS);
+                joint.data[..n * OUTPUTS].copy_from_slice(&rows.data[..n * OUTPUTS]);
+                for i in 0..count {
+                    let src = i * kernels.free.len() * OUTPUTS;
+                    let dst = (n + i) * OUTPUTS;
+                    joint.data[dst..dst + OUTPUTS].copy_from_slice(&pads.data[src..src + OUTPUTS]);
+                }
+                let rank = joint.forward_rank(OUTPUTS);
+                assert_eq!(rank, (350 + count).min(OUTPUTS - 5), "seed={seed} pads={count}");
+            }
+            assert_eq!(pads.forward_rank(OUTPUTS), OUTPUTS - 5);
+            for a in 0..3 {
+                let b = (a + 1) % 3;
+                let ranks = [0, 5, 15, n].map(|extra| subrank(a, b, extra));
+                assert_eq!(ranks, [350, 355, 365, 365], "seed={seed} shift={a}");
+            }
+        }
+    }
+
     #[test]
     fn rank_on_values_and_failures_of_each_map() {
         let mut rng = SplitMix64::new(23);
