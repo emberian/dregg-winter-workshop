@@ -7,7 +7,7 @@ mod batch;
 mod keccak;
 mod pointer;
 mod word;
-use crate::field::{Ext5 as F, SlabExt, fill_eq_table_f};
+use crate::field::{Ext5 as F, SlabExt};
 use crate::row_tree::suffix::{tower_element, wire_word};
 const SLOTS: usize = 578;
 const OUT: usize = 40 * (1 + SLOTS);
@@ -60,10 +60,11 @@ fn products(frames: &[u8], proof: &[u8], out: &mut [u8], powers: &[u8]) -> F {
     constant
 }
 fn segment(out: &mut [u8], base: usize, selector: [F; 2], scale: F) {
-    let mut eq = [F::ZERO; 4];
-    fill_eq_table_f(&selector, &mut eq);
-    for (i, x) in eq.into_iter().enumerate() {
-        add(out, base + i, scale * x);
+    let x = scale * selector[0];
+    let y = scale * selector[1];
+    let xy = x * selector[1];
+    for (i, v) in [scale ^ x ^ y ^ xy, x ^ xy, y ^ xy, xy].into_iter().enumerate() {
+        add(out, base + i, v);
     }
 }
 #[inline(never)]
@@ -218,26 +219,34 @@ pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -
     let phase = s[CURSOR];
     let done = match phase {
         0 => word::step(statement, frames, &mut s[WORK..WORK + word::SCRATCH])?,
-        1 => keccak::step(
-            frames,
-            &mut s[WORK + word::SCRATCH..WORK + word::SCRATCH + keccak::SCRATCH],
-        )?,
+        1 => {
+            let (k, p) = s[WORK + word::SCRATCH..].split_at_mut(keccak::SCRATCH);
+            let done = keccak::step(frames, k)?;
+            // The last linear map leaves room for the shared address table.
+            if done { pointer::step(frames, p)?; }
+            done
+        }
         2 => pointer::step(frames, &mut s[WORK + word::SCRATCH + keccak::SCRATCH..])?,
-        3..=6 => {
-            if phase <= 5 {
-                reduce(phase, frames, proof, s)?;
-            }
-            // Seal a coefficient before using it in the public dot.
-            // Batch still writes 95, 138, 519 and 538..578 in phase 5.
-            // Contract the intervening 139..249 while those are pending.
+        3..=5 => {
+            reduce(phase, frames, proof, s)?;
+            // Layer 2 still updates 244..246 and the pointer updates
+            // 139..142. The batch adds
+            // to 95, 138, 519 and 538..578. Contract only sealed ranges.
             match phase {
-                3 => residual(proof, s, 0, 95),
-                4 => residual(proof, s, 139, 249),
-                5 => {
-                    residual(proof, s, 95, 139);
-                    residual(proof, s, 249, 345);
+                3 => {
+                    residual(proof, s, 0, 95);
+                    residual(proof, s, 96, 138);
+                    residual(proof, s, 143, 244);
                 }
-                _ => residual(proof, s, 345, SLOTS),
+                4 => {
+                    residual(proof, s, 139, 143);
+                    residual(proof, s, 244, 461);
+                }
+                _ => {
+                    residual(proof, s, 95, 96);
+                    residual(proof, s, 138, 139);
+                    residual(proof, s, 461, SLOTS);
+                }
             }
             true
         }
@@ -246,7 +255,7 @@ pub fn step(statement: &[u8], proof: &[u8], frames: &[u8], scratch: &mut [u8]) -
     if done {
         s[CURSOR] += 1;
     }
-    Some(phase == 6)
+    Some(phase == 5)
 }
 
 /// Differential against the native bank before expanding each coefficient

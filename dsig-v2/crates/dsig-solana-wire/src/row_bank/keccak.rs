@@ -237,27 +237,25 @@ pub fn step(f: &[u8], s: &mut [u8]) -> Option<bool> {
         0 => {
             top(f, s);
             layer(f, s, 1, 0, 4);
+            layer(f, s, 2, 0, 1);
         }
         1 => {
-            layer(f, s, 2, 0, 4);
-            layer(f, s, 3, 0, 1);
+            layer(f, s, 2, 1, 4);
+            layer(f, s, 3, 0, 3);
         }
         2 => {
-            layer(f, s, 3, 1, 4);
-            layer(f, s, 4, 0, 2);
+            layer(f, s, 3, 3, 4);
+            layer(f, s, 4, 0, 4);
+            layer(f, s, 5, 0, 2);
         }
         3 => {
-            layer(f, s, 4, 2, 4);
-            layer(f, s, 5, 0, 3);
-        }
-        4 => {
-            layer(f, s, 5, 3, 4);
+            layer(f, s, 5, 2, 4);
             layer(f, s, 6, 0, 3);
         }
         _ => return None,
     }
     s[CURSOR] += 1;
-    Some(s[CURSOR] == 5)
+    Some(s[CURSOR] == 4)
 }
 
 #[cfg(test)]
@@ -282,8 +280,8 @@ mod tests {
         let top: [F; 19] = core::array::from_fn(|k| point(78 * 64 + k * 40));
         fill_eq_table_f(&top[..11], &mut weights);
         let mut segment = [top[17], top[18]];
-        for chunk in 0..5 {
-            assert_eq!(step(&frames, &mut scratch), Some(chunk == 4));
+        for chunk in 0..4 {
+            assert_eq!(step(&frames, &mut scratch), Some(chunk == 3));
         }
         for l in 0..7 {
             let first = if l == 6 { 210 } else { 98 + 20 * l };

@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 fn count_cost() {
     let dir = std::path::PathBuf::from(std::env::var_os("ROW_TRANSFER").unwrap());
     let s = std::fs::read(dir.join("row-statement.bin")).unwrap();
-    let p = std::fs::read(dir.join("row-proof.bin")).unwrap();
+    let mut p = std::fs::read(dir.join("row-proof.bin")).unwrap();
     let mut work = vec![0; WORK];
     let mut phase = REPLAY;
     while phase != COMPLETE {
@@ -21,7 +21,7 @@ fn count_cost() {
             phase,
             Schedule::Everyday80,
             &s,
-            &p,
+            &mut p,
             &mut work,
         )
         .unwrap();

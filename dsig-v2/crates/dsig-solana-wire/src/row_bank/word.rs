@@ -110,7 +110,8 @@ static CODE: [u16; WORDS] = {
     assert!(PLAN.len() % 2 == 0);
     let mut code = [0; WORDS];
     let mut at = 0;
-    let mut budget = 0;
+    // The first page also expands the challenge tables.
+    let mut budget = 840_000;
     let mut last = 0;
     while at < WORDS {
         let dst = at;
@@ -127,7 +128,7 @@ static CODE: [u16; WORDS] = {
         }
         // Estimate intrinsic product cost and operand loads separately.
         let price = 2600 + (at - dst) * 35;
-        if budget + price > 1_230_000 {
+        if budget + price > 1_480_000 {
             code[last] |= 2;
             budget = 0;
         }
@@ -167,12 +168,11 @@ pub fn step(statement: &[u8], frames: &[u8], s: &mut [u8]) -> Option<bool> {
             wiring(statement, frames, s);
             next = 1;
         }
-        1 => {
-            setup(frames, s);
-            next = 2;
-        }
         _ => {
-            let mut at = phase as usize - 2;
+            if phase == 1 {
+                setup(frames, s);
+            }
+            let mut at = phase as usize - 1;
             if at >= WORDS {
                 return None;
             }
@@ -191,11 +191,11 @@ pub fn step(statement: &[u8], frames: &[u8], s: &mut [u8]) -> Option<bool> {
                     break;
                 }
             }
-            next = 2 + at as u32;
+            next = 1 + at as u32;
         }
     }
     s[CURSOR..CURSOR + 4].copy_from_slice(&next.to_le_bytes());
-    Some(next as usize == 2 + WORDS)
+    Some(next as usize == 1 + WORDS)
 }
 
 #[inline]

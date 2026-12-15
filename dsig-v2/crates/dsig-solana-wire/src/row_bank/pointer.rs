@@ -307,22 +307,22 @@ pub fn step(frames: &[u8], scratch: &mut [u8]) -> Option<bool> {
     match phase {
         0 => {
             addresses(f, s);
+        }
+        1 => {
             selectors(f, s, true);
             shifts_start(f, s, true);
             shifts_finish(f, s, true);
-        }
-        1 => {
             gather(f, s, true, 0);
-            gather(f, s, true, 1);
         }
         2 => {
+            gather(f, s, true, 1);
             let bits: [_; 6] = core::array::from_fn(|i| point(f, false, i));
             expand(s, BIT, &bits, 0, 64);
             selectors(f, s, false);
             shifts_start(f, s, false);
-            shifts_finish(f, s, false);
         }
         3 => {
+            shifts_finish(f, s, false);
             gather(f, s, false, 0);
             gather(f, s, false, 1);
         }
