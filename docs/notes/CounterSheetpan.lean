@@ -1,5 +1,5 @@
 import CounterContinuity
-import PanZk.Zkvm.SheetpanStepSound
+import PanZk.Zkvm.ScopedSheetpan
 
 /-!
 # Projecting a Sheetpan receipt chain to the guarded four-word counter
@@ -7,17 +7,11 @@ import PanZk.Zkvm.SheetpanStepSound
 This file links the actual receipt step relation to the arithmetic
 saturation theorem. The conditional cryptographic statement keeps both
 exceptional outcomes from the underlying IVC extraction theorem. It uses
-its `SheetpanStepSystem`, including the step contract, and assumes the caller
+a fixed-log `ScopedSheetpan.ReceiptLowering` and assumes the caller
 authenticates the genesis and terminal chain states.
 
-With PanZk.Zkvm.SheetpanStepSound built, run from `panzk/lean`:
-
-    d=$(mktemp -d)
-    root=../../docs/notes
-    export LEAN_PATH="$d:$(lake env printenv LEAN_PATH)"
-    lean -j2 -R "$root" -o "$d/RecursiveContinuity.olean" "$root/RecursiveContinuity.lean"
-    lean -j2 -R "$root" -o "$d/CounterContinuity.olean" "$root/CounterContinuity.lean"
-    lean -j2 -R "$root" "$root/CounterSheetpan.lean"
+Run `scripts/check-transition-sheetpan` from the workshop root. It uses
+the PanZk toolchain, a temporary import path and warm Lean dependencies.
 
 The pins match the counter projection in `dsig-sheetpan/src/counter.rs`.
 The proof starts at the decoded nullifiers. Linking Rust's step VK,
@@ -29,6 +23,7 @@ participate in the arithmetic proof below.
 
 namespace CounterContinuity.Sheetpan
 open RecursiveContinuity
+open PanZk.Zkvm
 open PanZk.Zkvm.StraightlineIvcReduction
 open PanZk.Zkvm.SheetpanStepSound
 open Dsig.Spine.SheetpanReceiptSlabEmit
@@ -150,10 +145,10 @@ theorem projected_boundaries {g cur : ReceiptChainState} {ss : List ReceiptChain
 
 /-- Every decoded 64th slot yields the corresponding guarded counter
 state. The two cryptographic exceptions are exactly those of
-`receipt_ivc_knowledge_sound`. An accepted transaction count, tag or
+`ScopedSheetpan.knowledge_sound`. An accepted transaction count, tag or
 object proof is a distinct obligation from the counter history. -/
 theorem counter_ivc_knowledge_sound {D : Type} [DecidableEq D]
-    (sys : SheetpanStepSystem ReceiptChainState D) (hsys : sys.stepOk = receiptStepOk 64)
+    (pcs : ScopedSheetpan.Pcs ReceiptChainState D)
     (Xof : List Nat → D) (log : List (FramedXofQuery ReceiptChainState D × D))
     (hcons : LogConsistentWithXof Xof log)
     (coin : SheetpanCoin) (vk : D) (g cur : ReceiptChainState) (n : Nat) (root : D)
@@ -161,15 +156,18 @@ theorem counter_ivc_knowledge_sound {D : Type} [DecidableEq D]
     (genesis : g.lastNullifier = packed s 0)
     (terminal : cur.lastNullifier = packed s (64*n))
     (safe : s.x.toNat + n < 2^64) (endpin : boundary s n = t)
-    (hacc : sheetpanAccepts sys coin vk g cur (n-1) root) :
+    {P : Dsig.Compiler.SlabPiopSound.SlabPlan}
+    {claims : D → ReceiptChainState → ReceiptChainState → Nat → D → SlabStepClaims}
+    (lower : ScopedSheetpan.ReceiptLowering 64 P pcs log coin vk g claims)
+    (hacc : ScopedSheetpan.Accepts pcs coin vk g cur (n-1) root) :
     ((∃ ss, ValidChain (receiptStepOk 64) g cur (n-1) ss ∧
        ∀ i (hi : i < ss.length), ss[i].lastNullifier = packed s (64*i) ∧
          Advances i s (project ss[i].lastNullifier)) ∧
       (∃ slots, Trajectory s n slots) ∧ Run Step n s t) ∨
     Nonempty (FramedXofCollision Xof) ∨
-    ∃ k c r, k ≤ n-1 ∧ sheetpanRbrBad sys log coin vk g k c r := by
-  rcases receipt_ivc_knowledge_sound 64 sys hsys Xof log hcons coin vk g cur (n-1) root hacc with
-    ⟨ss, chain⟩ | exception
+    ∃ k c r, k ≤ n-1 ∧ ScopedSheetpan.Bad pcs log coin vk g k c r := by
+  rcases ScopedSheetpan.knowledge_sound Xof hcons (ScopedSheetpan.receipt_contract lower) hacc with
+    ⟨ss, _, chain⟩ | exception
   · obtain ⟨slots, tr⟩ := trajectory_of_valid pos cap genesis terminal chain
     obtain ⟨ini, ord⟩ := unpack s (by omega : 64*n < 2^64)
     have endproj : project (packed s (64*n)) = t := by

@@ -7,6 +7,15 @@ import Dsig.Tactics.StdAxioms
 /-!
 # `PanZk.Zkvm.SheetpanStepSound` — `StraightlineIvcReduction.StepSound` for `dsig-sheetpan`
 
+**Scope of the step contract.** New consumers should import
+`PanZk.Zkvm.ScopedSheetpan`. The historical `SheetpanStepSystem.stepContract`
+below quantifies over all logs, allowing an unrelated decoded witness under
+the same root. With two possible keys this precludes an all-true opening
+bundle, as proved by `ScopedSheetpan.global_contract_excludes_honest_bundle`.
+The parts depending on that contract are conditional implications only.
+The fixed-log extraction in `ScopedSheetpan.knowledge_sound` restricts the
+linkage obligation to matching queries in one authenticated log.
+
 Instantiates the parameters `Accepts`, `decode`, `RbrBad` and `badAt` of
 `PanZk.Zkvm.StraightlineIvcReduction` with `Dsig.Spine.Batch`'s `BinPcs` verifier
 (`binPcsVerifyAt`, `binPcs_opening_sound`) and `[HKKTW26]` PoW query counting at the deployed
@@ -237,7 +246,11 @@ whoever builds the system; `receiptStepSystem` builds one for the receipt step. 
 structure SheetpanStepSystem (S D : Type) where
   stepOk : S → S → Bool
   pcsOf : D → S → S → Nat → D → SheetpanPcsBundle
-  /-- The step contract: if a logged framed query `(q, root)` has all its `BinPcs` claims true on
+  /-- Legacy all-log assumption. It forces an arbitrary singleton log to
+  have the correct VK whenever all claims hold. New applications should
+  use the fixed-log `ScopedSheetpan.Contract` instead.
+
+  The step contract: if a logged framed query `(q, root)` has all its `BinPcs` claims true on
   its committed word table `wTable`, then its decoded step table `decodeSheetpan q` satisfies
   `StepSat`. -/
   stepContract :
