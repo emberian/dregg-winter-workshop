@@ -232,3 +232,20 @@ Open `/explorer/` without unlocking the wallet. The featured Devnet CoReceipt sw
 The browser separately checks the 50-word statement, the verifier's returned key digest, the vault token deltas, and the proceeds path where available. The optional local verifier runs the shared Rust slab checker on the featured proof and a visitor can try a modified copy. These checks do not verify Solana consensus. An RPC response or captured JSON record remains the source of account state, transaction execution and inclusion. An output path establishes membership at the recorded root, without demonstrating spendability or the recipient’s identity.
 
 To reproduce the proof and cost table, run `python3 scripts/rebuild-coreceipt.py /path/to/cache` from this directory. Use an empty directory or your own saved finalized getTransaction results named by signature with a .json suffix. Rerun after provider throttling. The key is the payload after the 84-byte header of Devnet account `8JSYp6iRPXMTeh1oPDFxZeSNCXXhevjDLgCF1LrHm47X`. The verifier checks its Keccak digest against the receipt. Run `bash scripts/build-explorer.sh`, then `node scripts/explorer-check.mjs`. The verifier is also built by the wallet build.
+
+### Ethereum settlement explorer
+
+The Ethereum tab at `/explorer/evm/` replays measurements from the local Everyday80
+browser payment and exit. To regenerate, use the prerequisites for the
+[Osaka rehearsal](../../docs/notes/joined-row.md) and run from this directory
+
+```sh
+EVM_CAPITAL_OUT=/tmp/evm-capture.json DSIG_THREADS=2 node scripts/evm-check.mjs --settle
+```
+
+Choose an unused output filename. The harness compares nonzero storage in
+the vault and verifier across consecutive Anvil snapshots, starting after
+setup, and exports only aggregate changes, proof lengths, gas and calldata
+sizes. The transfer and exit each add two nullifiers. Root publication adds
+one known root. Frontier growth depends on the previous leaf count.
+The explorer builds the reviewed capture from `src/evm-capital.json`.
