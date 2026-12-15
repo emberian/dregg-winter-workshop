@@ -6548,8 +6548,11 @@ pub struct SemVmZkProof {
 
 impl SemVmZkProof {
     pub fn byte_len(&self) -> usize {
-        self.opening.byte_len()
-            + self.entry.inner().byte_len()
+        self.opening.byte_len() + self.body_payload_len()
+    }
+
+    fn body_payload_len(&self) -> usize {
+        self.entry.inner().byte_len()
             + self.entry.added_bytes()
             + self.regions.inner().byte_len()
             + self.regions.added_bytes()
@@ -6572,6 +6575,11 @@ impl SemVmZkProof {
 
     /// Encode this hiding [`SemVmZkProof`] onto [`dsig_binfield::wire::Writer`] words.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.encode_with_sizes(|_, _| {})
+    }
+
+    /// Report exact section lengths including flags, counts and alignment.
+    pub fn encode_with_sizes(&self, mut record: impl FnMut(&'static str, usize)) -> Vec<u8> {
         let write_aligned = |w: &mut dsig_binfield::wire::Writer, b: &[u8]| {
             w.count(b.len());
             w.part(b);
@@ -6580,19 +6588,30 @@ impl SemVmZkProof {
                 w.part(&[0u8; 8][..pad]);
             }
         };
-        let mut w = dsig_binfield::wire::Writer::with_capacity(self.byte_len() + 256);
+        // Opening::byte_len itself serializes the PCS. Size from the actual bytes.
+        let ob = self.opening.to_bytes();
+        let mut w = dsig_binfield::wire::Writer::with_capacity(ob.len() + self.body_payload_len() + 256);
+        let mut offset = 0;
+        let mut end = |name, pos| {
+            record(name, pos - offset);
+            offset = pos;
+        };
         w.tag(&SEM_ZK_PROOF_MAGIC);
         w.flag(u8::from(self.trace_shape.tiles.is_some()));
         let sb = self.trace_shape.to_bytes();
         write_aligned(&mut w, &sb);
-        let ob = self.opening.to_bytes();
+        end("header_shape", w.len());
         write_aligned(&mut w, &ob);
+        end("opening", w.len());
         self.entry.write_with(&mut w, &self.entry.inner().to_bytes());
+        end("entry", w.len());
         self.regions.write_with(&mut w, &self.regions.inner().to_bytes());
+        end("regions", w.len());
         w.count(self.fields.len());
         for f in &self.fields {
             f.write_with(&mut w, &f.inner().to_bytes());
         }
+        end("fields", w.len());
         match &self.keccak {
             None => w.flag(0),
             Some(k) => {
@@ -6600,6 +6619,7 @@ impl SemVmZkProof {
                 k.write_with(&mut w, &k.inner().to_bytes());
             }
         }
+        end("keccak", w.len());
         match &self.intmul {
             None => w.flag(0),
             Some(m) => {
@@ -6607,6 +6627,7 @@ impl SemVmZkProof {
                 m.write_with(&mut w, &m.inner().to_bytes());
             }
         }
+        end("intmul", w.len());
         match &self.arena_link {
             None => w.flag(0),
             Some(l) => {
@@ -6614,6 +6635,7 @@ impl SemVmZkProof {
                 l.write_with(&mut w, &l.inner().to_bytes());
             }
         }
+        end("arena_link", w.len());
         match &self.hash_link {
             None => w.flag(0),
             Some(l) => {
@@ -6621,11 +6643,14 @@ impl SemVmZkProof {
                 l.write_with(&mut w, &l.inner().to_bytes());
             }
         }
+        end("hash_link", w.len());
         self.exec_link.write_with(&mut w, &self.exec_link.inner().to_bytes());
+        end("exec_link", w.len());
         w.count(self.wide_exec_links.len());
         for l in &self.wide_exec_links {
             l.write_with(&mut w, &l.inner().to_bytes());
         }
+        end("wide_exec_links", w.len());
         match &self.adjacent {
             None => w.flag(0),
             Some(a) => {
@@ -6633,6 +6658,7 @@ impl SemVmZkProof {
                 a.write_with(&mut w, &a.inner().to_bytes());
             }
         }
+        end("adjacent", w.len());
         match &self.perm {
             None => w.flag(0),
             Some(p) => {
@@ -6640,10 +6666,12 @@ impl SemVmZkProof {
                 p.write_with(&mut w, &p.inner().to_bytes());
             }
         }
+        end("perm", w.len());
         w.count(self.companions.len());
         for c in &self.companions {
             c.write_with(&mut w, &c.inner().to_bytes());
         }
+        end("companions", w.len());
         match &self.aligned {
             None => w.flag(0),
             Some(a) => {
@@ -6651,13 +6679,16 @@ impl SemVmZkProof {
                 a.write_with(&mut w, &a.inner().to_bytes());
             }
         }
+        end("aligned", w.len());
         self.wiring.write_with(&mut w, &self.wiring.inner().to_bytes());
+        end("wiring", w.len());
         if !self.channels.is_empty() {
             w.count(self.channels.len());
             for c in &self.channels {
                 c.write_with(&mut w, &c.inner().to_bytes());
             }
         }
+        end("channels", w.len());
         w.finish()
     }
 

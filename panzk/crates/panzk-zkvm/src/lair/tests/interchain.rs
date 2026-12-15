@@ -101,6 +101,12 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
     ));
 
     for (watch, terms) in [(watch_a, a), (watch_b, b)] {
+        for now in [101, 110] {
+            assert_eq!(
+                source.request_origin_refund(&terms, now),
+                Err(InterchainError::NotYetExpired)
+            );
+        }
         assert_eq!(source.request_origin_refund(&terms, 111), Ok(121));
         assert_eq!(
             source.finalize_origin_refund(&terms, 121),

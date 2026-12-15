@@ -1086,8 +1086,7 @@ mod tests {
         GigacircuitSparseRamSharder::verify_ram_tree_zk(&tree, budget)
             .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
 
-        // 2. Depth-2 Closed Fixed-Point Self-Recursion (`fixed_point_semvm_verifier` verifying two
-        //    `Qrom148` proofs of ITSELF, which in turn verified all 4 leaf `SemVmZkProof`s + `Twist` turns!):
+        // 2. Fold four host-checked shards through two levels of the fixed-point book.
         let mut fp_root =
             GigacircuitSparseRamSharder::fold_leaves_into_closed_fixed_point_zk(&tree, [0x77; 32])
                 .expect("depth-2 closed fixed-point Qrom148 proof");
@@ -1098,7 +1097,21 @@ mod tests {
         let post = |i: usize| tree.leaves[i].post_dict_digest;
         let expected = combine(combine(post(0), post(1)), combine(post(2), post(3)));
         drop(tree);
-        let wire = fp_root.zk_proof.to_bytes();
+        let mut sizes = Vec::new();
+        let wire = fp_root.zk_proof.encode_with_sizes(|name, bytes| sizes.push((name, bytes)));
+        assert_eq!(sizes.iter().map(|(_, bytes)| bytes).sum::<usize>(), wire.len());
+        eprintln!("depth2 wire sections {sizes:?}");
+        let proof = &fp_root.zk_proof;
+        let regions = proof.regions.inner();
+        eprintln!("depth2 regions={} shared_outer={} inner_rounds={} batch_bytes={}",
+            regions.num_regions(), regions.outer.len(),
+            regions.inners.iter().map(Vec::len).sum::<usize>(), proof.opening.batch_byte_len());
+        for (name, link) in proof.arena_link.iter().map(|l| ("arena", l))
+            .chain(proof.wide_exec_links.iter().map(|l| ("wide", l))) {
+            let inner = link.inner();
+            eprintln!("depth2 {name} hosts={} target_batches={} payload={} hiding={}",
+                inner.hosts.len(), inner.target_batches.len(), inner.byte_len(), link.added_bytes());
+        }
         fp_root.zk_proof = SemVmZkProof::from_bytes(&wire).expect("decode the terminal SemVM proof");
         eprintln!("depth2 semvm_wire={} opening={} matrix_groups={}",
             wire.len(), fp_root.zk_proof.opening.byte_len(), fp_root.root_matrix_claims.len());
