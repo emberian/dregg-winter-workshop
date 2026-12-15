@@ -106,3 +106,8 @@ the existing direct exit available. It does not hide the entire pool behind
 a new operator-controlled checkpoint. Permanent recovery data and recipient
 access must be demonstrated through the complete path, including newcomer
 recovery after the original sender and relay have disappeared.
+
+The first [measured boundary experiment](p3-batch-boundary.md) rules out
+the simple public-hash plus GF192-fingerprint route for this target.
+A complete native verifier of public packets is now available to drive
+the full-compression experiment. No batch certificate exists yet.
