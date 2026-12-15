@@ -16,6 +16,7 @@ pub mod mmr;
 pub mod pcs;
 #[cfg(feature = "std")]
 pub mod prover;
+pub mod row_tree;
 pub mod slab;
 pub mod slbc;
 pub mod transcript;

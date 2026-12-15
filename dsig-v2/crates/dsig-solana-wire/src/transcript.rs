@@ -11,7 +11,7 @@ const DOMAIN_INIT_S128: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.S128.v2";
 /// lives in its own SBF frame, separate from the caller's query array.
 /// Both transcript widths draw the same indices as before sorting.
 #[inline(never)]
-fn sort_distinct_queries(out: &mut [u32], num_fibers: usize) -> usize {
+pub(crate) fn sort_distinct_queries(out: &mut [u32], num_fibers: usize) -> usize {
     const CAP: usize = crate::pcs::MAX_QUERIES_S128;
     if out.len() < 64 || out.len() > CAP || num_fibers > (1 << 24) {
         // Also handles host callers outside the on-chain schedule sizes.
