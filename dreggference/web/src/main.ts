@@ -1,4 +1,5 @@
 import { swapOutcome, refreshAfterReceipt, describeSend } from "./settlement";
+import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import { watchInference } from "./payword";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
@@ -260,6 +261,30 @@ function renderBalances(): void {
   setText("swap-sell-available", asset && syncState ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
 }
 
+let deliveries: RecoveredSend[] = [];
+let deliveryOffset = 0;
+const deliveryPage = 12;
+
+function renderDeliveries(): void {
+  const count = deliveries.length;
+  const choices = select("recovered-send");
+  byId("recovered-sends").hidden = !count;
+  choices.replaceChildren();
+  if (!count) return;
+  const stop = Math.min(deliveryOffset + deliveryPage, count);
+  choices.add(new Option(`Choose a reference · ${deliveryOffset + 1}–${stop} of ${count}`, ""));
+  for (let i = deliveryOffset; i < stop; ++i) choices.add(new Option(deliveries[i]!.label, String(i)));
+  byId("recovered-pages").hidden = count <= deliveryPage;
+  button("recovered-prev").disabled = deliveryOffset === 0;
+  button("recovered-next").disabled = stop >= count;
+}
+
+function replaceDeliveries(items: RecoveredSend[]): void {
+  deliveries = items;
+  deliveryOffset = 0;
+  renderDeliveries();
+}
+
 let latestScan = 0;
 async function syncNotes(): Promise<void> {
   const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
@@ -294,7 +319,10 @@ async function syncNotes(): Promise<void> {
     for (const note of found) notes.set(`${note.tree}:${note.leafIndex}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
     syncState = next;
-    setText("send-placement", describeSend(input("send-reference").value, sendPlacements));
+    replaceDeliveries(recoveredSends(sendPlacements, found, network.assets));
+    const reference = input("send-reference").value;
+    setText("send-placement", reference.trim() ? describeSend(reference, sendPlacements) :
+      deliveries.length ? "" : "No paired change found in this scan. A delayed send may still settle.");
     const elapsed = performance.now() - started;
     setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
@@ -304,7 +332,8 @@ async function syncNotes(): Promise<void> {
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
     setText("scan-status-text", syncState ? "Scan failed · showing previous snapshot" : "Scan unavailable · try again");
     byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
-    if (input("send-reference").value.trim()) setText("send-placement", "Scan failed. The send is still unconfirmed.");
+    replaceDeliveries([]);
+    setText("send-placement", "Scan failed. The send is still unconfirmed.");
     throw error;
   } finally {
     if (scan === latestScan) setBusy(syncButton, false);
@@ -322,6 +351,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     vault = module;
     descriptor = opened;
     credentialId = secret.credentialId;
+    replaceDeliveries([]);
     notes.clear();
     spentNullifiers = new Set();
     byId("workspace").hidden = false;
@@ -368,6 +398,7 @@ function lockWallet(): void {
   byId("unlocked-identity").hidden = true;
   textarea("send-recipient").value = "";
   input("send-reference").value = "";
+  replaceDeliveries([]);
   byId<HTMLDetailsElement>("send-lookup").open = false;
   setText("send-placement", "");
   byId("send-result").replaceChildren();
@@ -644,6 +675,7 @@ async function send(event: SubmitEvent): Promise<void> {
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
     if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
+    select("recovered-send").value = "";
     input("send-reference").value = bytesToHex(proof.memoHash);
     byId<HTMLDetailsElement>("send-lookup").open = true;
     setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
@@ -757,9 +789,33 @@ button("demo-passkey").addEventListener("click", () => void unlock("demo"));
 button("demo-passkey").hidden = !demoPasskeyAvailable();
 button("lock-wallet").addEventListener("click", lockWallet);
 button("refresh-sync").addEventListener("click", () => void syncNotes().catch((error) => toast(errorMessage(error), true)));
-input("send-reference").addEventListener("input", () => setText("send-placement", ""));
+button("recovered-prev").addEventListener("click", () => {
+  deliveryOffset = Math.max(0, deliveryOffset - deliveryPage);
+  renderDeliveries();
+});
+button("recovered-next").addEventListener("click", () => {
+  if (deliveryOffset + deliveryPage < deliveries.length) deliveryOffset += deliveryPage;
+  renderDeliveries();
+});
+select("recovered-send").addEventListener("change", () => {
+  const value = select("recovered-send").value;
+  const entry = value && deliveries[Number(value)];
+  if (!entry) return;
+  input("send-reference").value = entry.reference;
+  setText("send-placement", describeSend(entry.reference, new Map([[entry.reference, entry]])));
+});
+input("send-reference").addEventListener("input", () => {
+  select("recovered-send").value = "";
+  setText("send-placement", "");
+});
+input("send-reference").addEventListener("keydown", event => {
+  if (event.key === "Enter") {
+    event.preventDefault();
+    button("check-send").click();
+  }
+});
 button("check-send").addEventListener("click", async () => {
-  if (!/^[0-9a-f]{64}$/i.test(input("send-reference").value.trim())) {
+  if (input("send-reference").value.trim() && !/^[0-9a-f]{64}$/i.test(input("send-reference").value.trim())) {
     setText("send-placement", "Enter the full 64-character send reference.");
     return;
   }

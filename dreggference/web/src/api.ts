@@ -112,8 +112,20 @@ export class DreggFiApi {
     return this.request("/v1/onion/submit", { method: "POST", body, timeoutMs: 180_000 });
   }
 
-  wibeCohort(): Promise<JsonObject> {
-    return this.request("/v1/wibe/cohort");
+  /** Explicit direct retrieval. Never follow a path supplied by a relay. */
+  async pickupReceipt(token: string): Promise<JsonObject> {
+    if (typeof token !== "string" || !/^[0-9a-f]{64}$/.test(token)) {
+      throw new ApiError("Expected the daemon's 64-character receipt token.", undefined, null);
+    }
+    return this.request(`/v1/receipt/${token}`);
+  }
+
+  async wibeCohort(): Promise<JsonObject> {
+    const { wibe_cohort } = await this.status();
+    if (objectValue(wibe_cohort, "format") !== "DRGWIBE1") {
+      throw new ApiError("Missing or unsupported WIBE cohort metadata.", undefined, null);
+    }
+    return wibe_cohort as JsonObject;
   }
 
   wibeDeposit(body: JsonObject): Promise<JsonObject> {
@@ -124,8 +136,11 @@ export class DreggFiApi {
     return this.request("/v1/wibe/claim", { method: "POST", body, timeoutMs: 180_000 });
   }
 
-  wibeSweepAndGraduate(body: JsonObject): Promise<JsonObject> {
-    return this.request("/v1/wibe/sweep_and_graduate", { method: "POST", body, timeoutMs: 180_000 });
+  async wibeSweepAndGraduate(body: JsonObject): Promise<JsonObject> {
+    if (body.action !== undefined && body.action !== "sweep_and_graduate") {
+      throw new ApiError("Conflicting WIBE claim action.", undefined, null);
+    }
+    return this.wibeClaim({ ...body, action: "sweep_and_graduate" });
   }
 
   rabeMemo(body: JsonObject): Promise<JsonObject> {

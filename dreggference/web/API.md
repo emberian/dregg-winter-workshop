@@ -273,6 +273,23 @@ Response:
 
 `output_tree` is `pool5_l1` for `direct_l1`.
 
+## Cipherclerk and WIBE recovery
+
+The browser installs [`window.cipherclerk`](src/cipherclerk.ts). Its route names describe the client surface. They do not guarantee that the configured daemon is reachable or that a request can settle. The bridge forwards wallet-built artifacts and exposes no signing keys.
+
+| Method | HTTP contract |
+| --- | --- |
+| `wibe.cohort()` | Read the `wibe_cohort` metadata on `GET /v1/status`. Expect `format: "DRGWIBE1"`. The response contains the public key digest and length, not the full key. |
+| `wibe.deposit(request)` | `POST /v1/wibe/deposit` with the condition, asset and amount. Preserve the returned escrow ID when the deposit uses WIBE. |
+| `wibe.claim(request)` | `POST /v1/wibe/claim`. Use `action: "extract_blinded_shares"`, the escrow ID, condition, witness and seat requests. The response includes blinded shares and a path to the escrow. Extraction leaves settlement outstanding. |
+| `wibe.sweepAndGraduate(request)` | The same claim endpoint with `action: "sweep_and_graduate"`. The bridge sets this action and refuses a conflicting one. Include the escrow ID, recipient directory entry, `out0_note_preimage_b64` and JoinSplit artifacts. The daemon checks the escrow nullifier, recipient, amount, asset and tier. Verify the response and rescan the Spine outputs. |
+| `inferenceStatus()` | Read `GET /v1/inference/status`. No channel payment is issued. |
+| `pickupReceipt(token)` | Explicit direct retrieval of a deferred onion reply from the configured daemon. Pass only the 64 lowercase hex characters in `pickup_token`. |
+
+A direct pickup reveals the token to the daemon and can link the connection to the original operation. Use it only if this disclosure is acceptable. Keep the token private. The [daemon](../crates/dreggference-node/src/bin/dreggfi-devnetd.rs) holds at most 256 deferred receipts in memory. A missing token gives no evidence about settlement. On success inspect the inner `http_status` and `body` even when pickup itself returned HTTP 200.
+
+Run `node scripts/bridge-check.mjs` from this directory to check browser dispatch against an in-process transport without sending requests.
+
 ## `GET /v1/inference/status`
 
 This read-only view exposes the native client's latest Ternary Bonsai 2B report. Set `DREGG_INFERENCE_STATUS` to the absolute path of the local client’s atomic status file only if the daemon’s readers may see session progress. Leave it unset on shared gateways. The daemon never needs wallet keys, tick preimages, prompts or proof bytes for this view.

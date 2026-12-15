@@ -145,9 +145,17 @@
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
             <details id="send-lookup" class="operation-result">
               <summary>Check an interrupted send</summary>
+              <p>If you lost the reference, scan with the same wallet. Choose a paired delivery by the change returned to you. An absent match can still settle.</p>
+              <div id="recovered-sends" hidden>
+                <label>Paired deliveries with your change<select id="recovered-send" autocomplete="off"></select></label>
+                <div id="recovered-pages" hidden>
+                  <button type="button" class="button secondary" id="recovered-prev">Previous</button>
+                  <button type="button" class="button secondary" id="recovered-next">Next</button>
+                </div>
+              </div>
               <label>Send reference<input id="send-reference" autocomplete="off" spellcheck="false" placeholder="64 hexadecimal characters"></label>
-              <p>Save this reference privately to check after reopening. It can link you to the send. This browser keeps it only while unlocked.</p>
-              <button type="button" id="check-send" class="button secondary">Scan and check reference</button>
+              <p>Keep the reference private. It can identify the send. Locking clears these results.</p>
+              <button type="button" id="check-send" class="button secondary">Scan and check sends</button>
               <p id="send-placement" role="status"></p>
             </details>
           </form>

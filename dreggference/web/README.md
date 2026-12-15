@@ -59,8 +59,13 @@ Before relay submission the **Private send** panel displays a send reference
 after a restart. Anyone who learns it could identify the transfer in the
 public memo feed. Locking clears the field. The wallet stores no send log.
 
-Reopen the original wallet, select **Check an interrupted send**, paste the
-reference and scan. The wallet compares the reference locally against
+Reopen the original wallet, select **Check an interrupted send** and
+choose **Scan and check sends**. If the reference is lost, leave it blank
+and select a paired delivery by tree, leaf position and returned change.
+The amount in the picker is your change. It does not disclose the amount
+sent to another wallet. Results are ordered by leaf index within each tree.
+Changing pages and selecting a reference are local operations. A manual
+reference is also checked locally against
 paired deliveries whose change slot it opened and whose paths it checked.
 The result names the tree and both leaf indices in the daemon snapshot.
 This check establishes neither remote finality nor recipient access. An

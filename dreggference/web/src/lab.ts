@@ -468,8 +468,8 @@ class ProtocolLab {
     const nameBody = (): JsonObject => {
       const b: JsonObject = { mode: mode.value, name: name.value.trim() };
       if (mode.value === "web_attested") b.domain = domain.value.trim();
-      if (scope.value.trim()) b.scope_secret_hex = scope.value.trim();
-      if (owner.value.trim()) b.owner_root_hex = owner.value.trim();
+      if (mode.value === "scoped_secret" && scope.value.trim()) b.scope_secret_hex = scope.value.trim();
+      if (mode.value === "scoped_public" && owner.value.trim()) b.owner_root_hex = owner.value.trim();
       return b;
     };
     const regView = new ResultView();
@@ -482,22 +482,31 @@ class ProtocolLab {
       isObject(d.tamper) ? kvGrid(d.tamper, Object.keys(d.tamper)) : null,
       isObject(d.record) ? kvGrid(d.record, Object.keys(d.record)) : null);
 
-    const naming = card("OBLIVIOUSNAMING · ZERO-REVEAL", "Register a name",
-      "Registers into the lab's own ObliviousDirectory (32 slots; the daemon's ledger-backed directory is never touched). GlobalHandle runs the zero-reveal prove → verify → apply path; the scoped modes are authenticated insertions without a proof, and only they resist an offline dictionary.",
-      h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), field("Domain", domain, "WebAttested only"), field("Scope secret", scope, "ScopedSecret (generated if empty; lookups need it)"), field("Owner root", owner, "ScopedPublic (optional)")),
+    const selectMode = () => {
+      scope.disabled = mode.value !== "scoped_secret";
+      owner.disabled = mode.value !== "scoped_public";
+      domain.disabled = notary.input.disabled = mode.value !== "web_attested";
+      tamper.input.disabled = mode.value !== "global_handle";
+    };
+    mode.addEventListener("change", selectMode);
+    selectMode();
+
+    const naming = card("OBLIVIOUSNAMING · LAB DIRECTORY", "Register a test name",
+      "Use test data only. The daemon sees the name and any scope secret you send. Registration uses a separate 32-slot lab directory. GlobalHandle proves registration without revealing the name in the proof. Scoped modes use authenticated insertion.",
+      h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), field("Domain", domain, "WebAttested only"), field("Scope secret", scope, "ScopedSecret · generated on registration if empty"), field("Owner root", owner, "ScopedPublic · optional")),
       h("div", { class: "lab-actions" },
         notary.el,
-        this.runner("Register", "primary", regView, "/v1/lab/naming/register", () => ({ ...nameBody(), lab_notary: notary.input.checked }), namingVisual, (res) => {
+        this.runner("Register", "primary", regView, "/v1/lab/naming/register", () => ({ ...nameBody(), lab_notary: mode.value === "web_attested" && notary.input.checked }), namingVisual, (res) => {
           const secret = isObject(res.data) ? str(res.data.scope_secret_hex) : undefined;
-          if (secret && !scope.value.trim()) scope.value = secret;
+          if (mode.value === "scoped_secret" && secret && !scope.value.trim()) scope.value = secret;
         }),
         this.runner("Reset lab directory", "ghost", regView, "/v1/lab/naming/register", () => ({ reset: true }), namingVisual)),
       regView.el);
 
-    const pir = card("BSGSSUBRINGENGINE · EPOCHPIR", "Look a name up obliviously",
-      "Compiles the epoch snapshot of the lab directory and runs a real PIR lookup. A miss returns the sorted gap that excludes the name, checked by the non-existence verifier.",
+    const pir = card("BSGSSUBRINGENGINE · EPOCHPIR", "Check a name with EpochPIR",
+      "The daemon runs both sides of this private information retrieval experiment. It receives your query in plain text. A missing name returns a checked gap in the directory.",
       h("div", { class: "lab-actions" }, tamper.el,
-        this.runner("Run EpochPIR query", "primary", pirView, "/v1/lab/naming/pir-query", () => ({ ...nameBody(), tamper: tamper.input.checked }), pirVisual)),
+        this.runner("Run EpochPIR query", "primary", pirView, "/v1/lab/naming/pir-query", () => ({ ...nameBody(), tamper: mode.value === "global_handle" && tamper.input.checked }), pirVisual)),
       pirView.el);
 
     const bleMsg = h("input", { value: "meet at the lighthouse", maxlength: "256" });

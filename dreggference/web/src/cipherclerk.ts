@@ -44,10 +44,12 @@ export interface CipherclerkBridge {
   readonly protocol: "dreggos-cipherclerk-v1";
   capabilities(): CipherclerkCapabilities;
   status(): Promise<JsonObject>;
+  inferenceStatus(): Promise<JsonObject>;
   sync(afterLeaf?: number, limit?: number): Promise<JsonObject>;
   getDescriptor(): CipherclerkDescriptor;
   requestDisclosure(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport>;
   submitOnion(envelope: JsonObject): Promise<JsonObject>;
+  pickupReceipt(token: string): Promise<JsonObject>;
   submitSwap(intent: JsonObject): Promise<JsonObject>;
   submitJoinSplit(request: JsonObject): Promise<JsonObject>;
   readonly wibe: {
@@ -96,13 +98,14 @@ const ROUTES = Object.freeze([
   "status",
   "sync",
   "onion_submit",
+  "receipt_pickup",
   "intent_swap",
   "dark_cow",
   "fiat_coreceipt",
   "relay_joinsplit",
   "wibe",
   "rabe",
-  "payword",
+  "inference_status",
 ] as const);
 
 const ONTOLOGY = Object.freeze({
@@ -177,6 +180,10 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
       return bindings.api.status();
     },
 
+    inferenceStatus(): Promise<JsonObject> {
+      return bindings.api.inferenceStatus();
+    },
+
     sync(afterLeaf = 0, limit?: number): Promise<JsonObject> {
       return bindings.api.sync(afterLeaf, limit);
     },
@@ -208,6 +215,10 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
 
     submitOnion(envelope: JsonObject): Promise<JsonObject> {
       return bindings.api.submitOnion(envelope);
+    },
+
+    pickupReceipt(token: string): Promise<JsonObject> {
+      return bindings.api.pickupReceipt(token);
     },
 
     submitSwap(intent: JsonObject): Promise<JsonObject> {
