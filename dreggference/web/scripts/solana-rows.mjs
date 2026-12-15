@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {createRequire} from "node:module";
 import {createServer} from "vite";
 
-const [mode, scope, history, destination, schedule] = process.argv.slice(2);
+const [mode, scope, history, destination, schedule, serviceFee] = process.argv.slice(2);
 assert.ok(["owners", "transfer", "recipient", "change", "paid", "paid-change"].includes(mode));
 const {chromium} = createRequire(import.meta.url)("playwright");
 const vite = await createServer({logLevel:"silent",server:{host:"127.0.0.1",port:0,strictPort:false}});
@@ -36,13 +36,15 @@ try {
       assert.notEqual(payee,owner);
       await other.page.context().close();
     }
-    const output=await page.evaluate(async ({mode,scope,history,destination,payee,schedule})=>{
+    const fee = mode==="paid" || mode==="paid-change" ? Number(serviceFee) : 0;
+    assert.ok(Number.isSafeInteger(fee) && fee>=0 && fee<=30000000);
+    if(mode==="paid" || mode==="paid-change") assert.ok(fee>0);
+    const output=await page.evaluate(async ({mode,scope,history,destination,payee,schedule,fee})=>{
       const {vault,ownerRoot}=window.fixture;
       const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");
       const note=(amount,salt,owner=ownerRoot)=>({amount:BigInt(amount),salt:new Uint8Array(24).fill(salt),ownerRoot:owner});
       const asset=new Uint8Array(32);
       const paid=mode==="paid", transfer=mode==="transfer"||paid, receiver=mode==="recipient";
-      const fee=paid||mode==="paid-change"?3500000:0;
       const index=transfer?0:receiver?2:3;
       const prefix=hexToBytes(history,history.length/2);
       const {root,paths}=await vault.evmPaths(prefix,index,transfer?1:0);
@@ -58,7 +60,7 @@ try {
         withdrawal:transfer?BigInt(fee):input.amount,recipient:memoHash.slice(12),memoHash,
       },schedule,true);
       return [statement,digest,proofBytes].map(x=>bytesToHex(x)).join("");
-    },{mode,scope,history,destination,payee,schedule});
+    },{mode,scope,history,destination,payee,schedule,fee});
     process.stdout.write(output);
   }
 } finally {

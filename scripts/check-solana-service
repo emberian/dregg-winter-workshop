@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Isolated direct Lean check. No shared Lake or Cargo build.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/dww-service.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+export LEAN_PATH="$work" LEAN_NUM_THREADS=1
+mkdir -p "$work"/{Dsig/Tactics,Dreggference/RowService}
+rustc --edition 2021 scripts/solana-service-vectors.rs -o "$work/compare"
+(cd dsig-v2/lean && lean -j1 -o "$work/Dsig/Tactics/StdAxioms.olean" Dsig/Tactics/StdAxioms.lean)
+cd dreggference/lean
+for name in RowService/{Fees,Reserve,Settlement,Quotes,Liveness,Handoff,Underwriting,Fairness,Rotation,Simulation,Environment,Adversary,Portfolio} RowService; do
+    lean -j1 -DwarningAsError=true -o "$work/Dreggference/$name.olean" "Dreggference/$name.lean"
+done
+lean -j1 -DwarningAsError=true --run RowServiceVectors.lean >"$work/vectors" || { head -40 "$work/vectors"; exit 1; }
+"$work/compare" <"$work/vectors"

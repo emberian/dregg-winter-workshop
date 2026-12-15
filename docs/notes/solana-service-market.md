@@ -78,6 +78,11 @@ fixed amounts. Neither the clock nor the bounty can guarantee inclusion.
 
 ## What to make competitive next
 
+The [Lean models and SDK policy](solana-service-proofs.md) now check
+selection from a supplied offer book, admission under a hard loss cap
+and bounded local scheduling. The signed test reproduces the paid
+last-signer race. The following integrations remain open.
+
 * Providers offer time-limited SOL capacity to named operators. A Lair
   can pin the verifier, amount, writer and deadline. Keep independent
   lines and limits before considering pooled deposits. A compromised

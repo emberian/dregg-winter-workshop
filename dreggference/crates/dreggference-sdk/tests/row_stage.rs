@@ -151,7 +151,13 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-fn browser(mode: &str, vault: RowVault, history: &[u8], dest: Address) -> Vec<u8> {
+fn browser(
+    mode: &str,
+    vault: RowVault,
+    history: &[u8],
+    dest: Address,
+    service_fee: u64,
+) -> Vec<u8> {
     let output = std::process::Command::new("node")
         .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web"))
         .args([
@@ -164,6 +170,7 @@ fn browser(mode: &str, vault: RowVault, history: &[u8], dest: Address) -> Vec<u8
                 Schedule::Everyday80 => "quarter-everyday",
                 Schedule::Standard128 => "quarter",
             },
+            &service_fee.to_string(),
         ])
         .output()
         .unwrap();
@@ -231,7 +238,9 @@ fn funded(schedule: Schedule, paid: bool) {
     for who in [maker.pubkey(), relayer.pubkey()] {
         vm.airdrop(&who, 15_000_000_000).unwrap();
     }
-    let owner = browser("owners", vault, &[], recipient).try_into().unwrap();
+    let owner = browser("owners", vault, &[], recipient, 0)
+        .try_into()
+        .unwrap();
     let mut deposits = Price::default();
     for (i, amount) in [75_000_000, 25_000_000].into_iter().enumerate() {
         send(
@@ -246,12 +255,63 @@ fn funded(schedule: Schedule, paid: bool) {
     let mut prefix = history(&vm, vault);
     let mut sponsored = vm.clone();
     let actors = [Keypair::new(), Keypair::new(), Keypair::new()];
-    let quote = paid.then(|| RowFeeQuote {
-        total: 3_500_000,
-        capital_bps: 200,
-        upload_bps: 600,
-        sponsor: actors[0].pubkey(),
-        writer: actors[1].pubkey(),
+    let quote = paid.then(|| {
+        use dreggference_sdk::pool_tab::row::market::{Offer, Request};
+        // Three hypothetical price alternatives for this operator pair.
+        // Balances are fixture parameters. Production wallets must read
+        // them from a confirmed bank and authenticate the offer separately.
+        let now = vm.get_sysvar::<solana_clock::Clock>().slot;
+        let offer = |total| Offer {
+            total,
+            capital_bps: 200,
+            upload_bps: 600,
+            deadline: now + 500,
+            reserve: 1_500_000_000,
+            writer_float: 10_000_000,
+            closer_float: 10_000_000,
+        };
+        let book = [offer(3_400_000), offer(3_600_000), offer(3_500_000)];
+        let queue = dreggference_sdk::pool_tab::row::market::ReadyQueue::<Address>::new(2);
+        let request = Request {
+            budget: 4_000_000,
+            now,
+            min_slots: queue.horizon(50, 1, 0).unwrap(),
+            rent: 1_250_000_000,
+            setup: 5_000,
+            per_slot: 0,
+            upload: 105_000,
+            finish: 3_071_080,
+            lost: 145_000,
+            sweep: 5_000,
+            wins: 10,
+            races: 9,
+            expiries: 1,
+        };
+        let winner = request.choose(&book).unwrap();
+        assert_eq!(winner, 2);
+        assert_eq!(
+            Request {
+                wins: 9,
+                races: 10,
+                ..request
+            }
+            .choose(&book),
+            Some(1)
+        );
+        assert!(Request {
+            min_slots: 500,
+            ..request
+        }
+        .choose(&book)
+        .is_none());
+        let q = book[winner];
+        RowFeeQuote {
+            total: q.total,
+            capital_bps: q.capital_bps,
+            upload_bps: q.upload_bps,
+            sponsor: actors[0].pubkey(),
+            writer: actors[1].pubkey(),
+        }
     });
     // Named service operators have existing fee accounts on both forks.
     // The small individual shares cannot create new rent-exempt accounts.
@@ -275,7 +335,7 @@ fn funded(schedule: Schedule, paid: bool) {
     ] {
         // Both independent spenders can use the same published five-leaf
         // prefix, even after the first withdrawal advances the root.
-        let bytes = browser(mode, vault, &prefix, to);
+        let bytes = browser(mode, vault, &prefix, to, fee);
         let statement = v::statement(
             bytes[..352].try_into().unwrap(),
             bytes[352..384].try_into().unwrap(),
@@ -610,6 +670,18 @@ fn leased_branch(
             );
         }
     }
+    // The race branch is willing to lose at most 29 single-signature
+    // fees. Nonterminal packets cannot debit durable state. Success of
+    // the *joined* closing packet reimburses that state in the same tx.
+    use dreggference_sdk::pool_tab::row::market::{Attempt, RiskAccount};
+    let mut fee_risk = RiskAccount::new(145_000);
+    let fee_only = Attempt {
+        fee: 5000,
+        on_success: 0,
+        on_failure: 0,
+        margin: 0,
+    };
+    let before_cranks = vm.get_balance(&keeper.pubkey()).unwrap();
     let mut last = loop {
         let acc = vm.get_account(&stage.address).unwrap();
         let packet = vault
@@ -618,7 +690,14 @@ fn leased_branch(
         if packet.len() > 1 {
             break packet;
         }
+        let serial = (price.packets - packets.len()) as u64;
+        if quote.is_some() {
+            assert!(fee_risk.issue(serial, fee_only, 0));
+        }
         send(vm, keeper, &packet, &mut price);
+        if quote.is_some() {
+            assert!(fee_risk.finish(serial, true));
+        }
         assert!(price.packets < 100);
     };
     assert_eq!(last.len(), 2);
@@ -688,6 +767,56 @@ fn leased_branch(
             )
             .unwrap();
         assert_eq!(last.len(), 3);
+        // A second actor observes the public cursor immediately before
+        // completion. Measure both balance changes and a paid late failure.
+        let mut race = vm.clone();
+        let rival = Keypair::new();
+        race.airdrop(&rival.pubkey(), 10_000_000).unwrap();
+        let winning = q
+            .next_packet(
+                &vault,
+                &stage,
+                before.owner,
+                &before.data,
+                rival.pubkey(),
+                known,
+                next,
+            )
+            .unwrap();
+        send(&mut race, &rival, &winning, &mut Price::default());
+        let early_loss = before_cranks - race.get_balance(&keeper.pubkey()).unwrap();
+        let durable: u64 = winning[1].accounts[4..7]
+            .iter()
+            .map(|m| race.get_balance(&m.pubkey).unwrap())
+            .sum();
+        let rival_gain = race.get_balance(&rival.pubkey()).unwrap() - 10_000_000;
+        assert_eq!(rival_gain, q.shares().unwrap()[2] - durable - 5000);
+        assert_eq!(early_loss, (price.packets - packets.len()) as u64 * 5000);
+        race.expire_blockhash();
+        let tx = build_zk_tx_v1(
+            &last,
+            &keeper.pubkey(),
+            &[keeper],
+            race.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .unwrap();
+        let serial = (price.packets - packets.len()) as u64;
+        assert_eq!(fee_risk.committed(), u128::from(early_loss));
+        assert!(fee_risk.issue(serial, fee_only, 0));
+        let rejected = race.send_transaction(tx).unwrap_err();
+        assert!(fee_risk.finish(serial, false));
+        let final_loss = before_cranks - race.get_balance(&keeper.pubkey()).unwrap();
+        assert_eq!(final_loss, early_loss + rejected.meta.fee);
+        assert_eq!(fee_risk.committed(), u128::from(final_loss));
+        assert_eq!(final_loss, 145_000);
+        assert!(!fee_risk.issue(serial + 1, fee_only, 0));
+        assert_eq!(race.get_balance(&reserve), Some(line));
+        assert_eq!(
+            race.get_balance(&sponsor.pubkey()),
+            Some(post_setup + q.shares().unwrap()[0])
+        );
+        eprintln!("late takeover: early loss={early_loss} with failed packet={final_loss} rival gain={rival_gain}");
     }
     let uploader_before = vm.get_balance(&writer.pubkey()).unwrap();
     let keeper_before = vm.get_balance(&keeper.pubkey()).unwrap();
@@ -752,4 +881,42 @@ fn fee_rounding_conserves_lamports() {
             assert!(c > 0);
         }
     }
+}
+
+#[test]
+fn admission_holds_survive_stopping_and_exhaustion() {
+    use dreggference_sdk::pool_tab::row::market::{minimum_robust, Attempt, RiskAccount};
+    assert_eq!(
+        minimum_robust(200, 600, [5000, 105000, 3071080]),
+        Some(3338129)
+    );
+    let packet = Attempt {
+        fee: 5000,
+        on_success: 0,
+        on_failure: 0,
+        margin: 0,
+    };
+    let mut risk = RiskAccount::new(145000);
+    for i in 0..29 {
+        assert!(risk.issue(i, packet, 0));
+        assert_eq!(risk.committed(), u128::from(i + 1) * 5000);
+        assert!(!risk.issue(i + 1, packet, 0));
+        assert!(risk.finish(i, false));
+        assert!(!risk.finish(i, false));
+    }
+    assert!(!risk.issue(29, packet, 0));
+    assert_eq!(risk.required(packet), Some(5000));
+    let mut safe = RiskAccount::new(0);
+    let terminal = Attempt {
+        on_success: 2926080,
+        margin: 500,
+        ..packet
+    };
+    assert_eq!(safe.required(terminal), Some(2931580));
+    assert!(!safe.issue(0, terminal, 2931579));
+    assert!(safe.issue(0, terminal, 2931580));
+    assert!(!safe.finish(1, true));
+    assert_eq!(safe.committed(), 2931580);
+    assert!(safe.finish(0, true));
+    assert!(!safe.issue(0, terminal, 2931580));
 }
