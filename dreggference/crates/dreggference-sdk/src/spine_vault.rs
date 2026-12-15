@@ -193,21 +193,23 @@ impl SpineDispute {
 /// `RESPOND_SPINE_HEADER_FOLD` / `RESPOND_SPINE_NFT_GAP` / `RESPOND_SPINE_OUTBOX_APPEND` (by
 /// `d.fault`), judged from the evidence staged in `evidence`
 /// ([`SpineBlock::header_fold_evidence`] / [`SpineBlock::nft_gap_evidence`] /
-/// [`SpineBlock::outbox_append_evidence`]).
+/// [`SpineBlock::outbox_append_evidence`]). Invalid indices return `None`.
+/// For object-lane faults use [`ix_respond_spine_object_zk`] instead.
 pub fn ix_respond_spine_evidence(
     program: &Address,
     responder: &Address,
     d: &SpineDispute,
     evidence: &Address,
-) -> Instruction {
-    let op = match d.fault {
+) -> Option<Instruction> {
+    let op = match FaultKind::from_code(d.fault.code())? {
         FaultKind::ReceiptHeaderFold => ix::RESPOND_SPINE_HEADER_FOLD,
         FaultKind::OutboxAppend { .. } => ix::RESPOND_SPINE_OUTBOX_APPEND,
-        _ => ix::RESPOND_SPINE_NFT_GAP,
+        FaultKind::NullifierGapInsertion { .. } => ix::RESPOND_SPINE_NFT_GAP,
+        FaultKind::ObjectLaneProof { .. } => return None,
     };
     let mut accounts = d.answer_head(program, responder, false);
     accounts.push(AccountMeta::new_readonly(*evidence, false));
-    instruction(program, vec![op], accounts)
+    Some(instruction(program, vec![op], accounts))
 }
 
 /// `RESPOND_SPINE_OBJECT_ZK`: answer an object-lane fault with the lane's opening and key
@@ -913,3 +915,28 @@ mod tests {
 
 /// Open-solver native SOL reservations.
 pub mod origin;
+
+#[test]
+fn staged_evidence_routes_only_supported_faults() {
+    let program = Address::new_unique();
+    let responder = Address::new_unique();
+    let evidence = Address::new_unique();
+    for (fault, op) in [
+        (FaultKind::ReceiptHeaderFold, Some(ix::RESPOND_SPINE_HEADER_FOLD)),
+        (FaultKind::NullifierGapInsertion { step_idx: 63 }, Some(ix::RESPOND_SPINE_NFT_GAP)),
+        (FaultKind::OutboxAppend { step_idx: 63 }, Some(ix::RESPOND_SPINE_OUTBOX_APPEND)),
+        (FaultKind::ObjectLaneProof { lane_idx: 0 }, None),
+        (FaultKind::NullifierGapInsertion { step_idx: 64 }, None),
+        (FaultKind::OutboxAppend { step_idx: 64 }, None),
+    ] {
+        let d = SpineDispute {
+            vault: Address::new_unique(),
+            tip: Address::new_unique(),
+            fault,
+            asserter: Address::new_unique(),
+            challenger: Address::new_unique(),
+        };
+        let built = ix_respond_spine_evidence(&program, &responder, &d, &evidence);
+        assert_eq!(built.map(|i| i.data), op.map(|code| vec![code]));
+    }
+}

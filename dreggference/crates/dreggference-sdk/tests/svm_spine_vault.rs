@@ -478,6 +478,52 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     env.replay_and_reclaim(&keeper, &stage2, replay);
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(env.vault(&vault).outbox_liability, 500_000_000);
+
+    let second = outbox.payout_witness(&program, 1, outbox.len()).unwrap();
+    claim_sibling_and_replay(&mut env, &keeper, vault, vault_before, alice, bob, |env, replay| {
+        let salt = if replay { 0x14 } else { 0x13 };
+        let stage = env.prove_and_stage(
+            &keeper, [salt; 32], &second.witness, &second.public_words,
+            second.claim.statements_root(&program.to_bytes()),
+        );
+        (stage, ix_claim_zk_spine_outbox(&program, &keeper_key, &stage, &verifier, &second.claim))
+    });
+}
+
+/// Both rails must settle the sibling independently and preserve the first payout's marker.
+fn claim_sibling_and_replay(
+    env: &mut Env,
+    keeper: &Keypair,
+    vault: Address,
+    vault_before: u64,
+    alice: Address,
+    bob: Address,
+    mut prepare: impl FnMut(&mut Env, bool) -> (Address, Instruction),
+) {
+    let nf = spine_payout_nf_pda(&env.program, &vault, &[0xA1; 32]).0;
+    let alice_record = env.svm.get_account(&nf).unwrap().data;
+    let bob_nf = spine_payout_nf_pda(&env.program, &vault, &[0xB0; 32]).0;
+    assert_ne!(nf, bob_nf);
+    assert!(env.svm.get_account(&bob_nf).is_none());
+    for replay in [false, true] {
+        let (stage, ix) = prepare(env, replay);
+        if replay {
+            env.replay_and_reclaim(keeper, &stage, ix);
+        } else {
+            let data = env.svm.get_account(&stage).unwrap().data;
+            let packet = zk_finish_stage(&env.verifier, &stage, &data, ix).unwrap();
+            StageCost::default().send(&mut env.svm, &packet, keeper, &[keeper]);
+        }
+        assert!(closed(&env.svm, &stage));
+        assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
+        assert_eq!(lamports(&env.svm, &bob), 500_000_000);
+        assert_eq!(lamports(&env.svm, &vault), vault_before - 1_750_000_000);
+        assert_eq!(env.svm.get_account(&nf).unwrap().data, alice_record);
+        let rec = SpinePayoutRecord::unpack(&env.svm.get_account(&bob_nf).unwrap().data).unwrap();
+        assert_eq!((rec.recipient, rec.amount_lamports), (bob.to_bytes(), 500_000_000));
+        let v = env.vault(&vault);
+        assert_eq!((v.outbox_liability, v.total_paid_out), (0, 1_750_000_000));
+    }
 }
 
 #[test]
@@ -551,18 +597,23 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     let mut tampered = block.header_fold_evidence();
     tampered[224] ^= 1;
     let bad_ev = env.stage_evidence(&asserter, &tampered);
-    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(0), &bad_ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(0), &bad_ev).unwrap()], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
     let fold_ev = env.stage_evidence(&asserter, &block.header_fold_evidence());
-    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(2), &fold_ev)], &asserter, &[&asserter]);
+    assert!(ix_respond_spine_evidence(&program, &a_key, &dispute(2), &fold_ev).is_none());
+    // Bypass the SDK to retain the program's wrong-fault rejection control.
+    let mut wrong = ix_respond_spine_evidence(&program, &a_key, &dispute(1), &fold_ev).unwrap();
+    wrong.accounts[3].pubkey = spine_challenge_pda(&program, &tip, faults[2]).0;
+    wrong.accounts[5].pubkey = challengers[2].pubkey();
+    let e = send_err(&mut env.svm, &[wrong], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineFaultInvalid);
-    let (fold_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(0), &fold_ev)]);
+    let (fold_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(0), &fold_ev).unwrap()]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_header_fold, 64 lanes]: {fold_cu}");
 
     // Fault 2: step 1's lane openings and gap witness.
     let gap_ev = env.stage_evidence(&asserter, &block.nft_gap_evidence(1));
-    let (gap_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(1), &gap_ev)]);
+    let (gap_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(1), &gap_ev).unwrap()]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_nft_gap, depth 32]: {gap_cu}");
 
@@ -596,13 +647,13 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     // Fault 4: lane 0 appends exactly its payout to the empty outbox; the seal ends on the tip's.
     // The seal's no-op evidence does not answer the paying step.
     let seal_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(63));
-    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &seal_ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &seal_ev).unwrap()], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
     let append_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(0));
-    let (append_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &append_ev)]);
+    let (append_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &append_ev).unwrap()]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_outbox_append, pool rail depth 10]: {append_cu}");
-    let (_, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(5), &seal_ev)]);
+    let (_, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(5), &seal_ev).unwrap()]);
     assert_eq!(gain, bond_gain);
 
     for (i, c) in challengers.iter().enumerate() {
@@ -650,7 +701,7 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
 
     // The honest lanes do not add up to the inflated total: no answer exists.
     let ev = env.stage_evidence(&asserter, &honest.header_fold_evidence());
-    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &fold_d, &ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &fold_d, &ev).unwrap()], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
 
     // Neither finalize nor slash while the answer is still due.
@@ -742,7 +793,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     // moves a full window past the answer; the gap challenge is still open.
     send(
         &mut env.svm,
-        &[ix_respond_spine_evidence(&program, &a_key, &dispute(fold, &c_fold), &fold_ev)],
+        &[ix_respond_spine_evidence(&program, &a_key, &dispute(fold, &c_fold), &fold_ev).unwrap()],
         &asserter,
         &[&asserter],
     );
@@ -776,7 +827,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     expect(&send_err(&mut env.svm, &[finalize.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
     send(
         &mut env.svm,
-        &[ix_respond_spine_evidence(&program, &a_key, &dispute(gap, &c_gap), &gap_ev)],
+        &[ix_respond_spine_evidence(&program, &a_key, &dispute(gap, &c_gap), &gap_ev).unwrap()],
         &asserter,
         &[&asserter],
     );
@@ -945,6 +996,15 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     env.replay_and_reclaim(&keeper, &stage2, replay);
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(env.vault(&vault).outbox_liability, 500_000_000);
+
+    let second = outbox.payout_witness(&program, 1).unwrap();
+    claim_sibling_and_replay(&mut env, &keeper, vault, vault_before, alice, bob, |env, replay| {
+        let (seed, salt) = if replay { (0x0E, 0x34) } else { (0x0D, 0x33) };
+        let proof = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&second.witness], &[seed; 32]).unwrap();
+        assert_eq!(proof.proved.statements_root, second.claim.statements_root(&program.to_bytes()));
+        let stage = env.stage_proved(&keeper, [salt; 32], &spine_vk, &vk_payload, &proof.proved);
+        (stage, ix_claim_zk_spine_outbox_slbc(&program, &keeper_key, &stage, &verifier, &second.claim))
+    });
 }
 
 // -------------------------------------------------------------------------------------------------

@@ -751,7 +751,8 @@ pub struct ModelRecord {
     pub h_mat_root: [u8; 32],
     /// Case A flattened ring-packing inner dimension (`ell * n`, e.g. `16,384` or `32,768`).
     pub case_a_len: u32,
-    /// `Dispute58` `ScaleMode` (`0 = F16Scaled`, `1 = PerBlockSignedI16`, `2 = PerBlockUnsignedU16`).
+    /// `Dispute58` [`ScaleMode`](crate::col_dispute::dispute58::ScaleMode)
+    /// (`0 = ColMaxNorm7Int`, `1 = ColSharedExp14`, `2 = F16Scaled`).
     pub scale_mode: u8,
     /// `Dispute58` integer `f16` bit-shift exponent (`0` for `f16_of_small_int`).
     pub scale_shift_s: i8,

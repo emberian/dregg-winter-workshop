@@ -250,3 +250,147 @@ pub fn ix_release_bond_dispute(
         ],
     }
 }
+
+/// Opening of a weight block. A single-matrix model uses `None` for
+/// `manifest`. A layered model supplies its entry and leaf-to-root siblings.
+pub struct ScaleOpening<'a> {
+    pub manifest: Option<(&'a dreggference_wire::receipt::ManifestEntry, &'a [u8])>,
+    pub col_j: u32,
+    pub g: u32,
+    pub block: &'a [u8; dreggference_wire::col_dispute::PTQ1_BLOCK_BYTES],
+    pub wcol_path: &'a [u8],
+    pub wmat_path: &'a [u8],
+}
+
+/// Permissionless admissibility challenge. Check both paths and scale against
+/// the fetched model before encoding. The program rechecks its current record.
+pub fn ix_dispute_undecodable_scale(
+    program: &Address,
+    model: &dreggference_wire::protocol::ModelRecord,
+    opening: &ScaleOpening<'_>,
+) -> Option<Instruction> {
+    use dreggference_wire::col_dispute::{
+        dispute58::{verify_undecodable_block_scale, ScaleMode},
+        COL_DISPUTE_MAX_N, TILE,
+    };
+    use dreggference_wire::receipt::{dispute58_width, manifest_root_from_path_bytes};
+
+    if model.block_admissible_flag != 1 || model.w_mat_root == [0; 32] {
+        return None;
+    }
+    let (idx, root, k, n) = match (model.num_layers, opening.manifest) {
+        (1, None) => (0, model.w_mat_root, model.dim_k, model.dim_n),
+        (layers, Some((entry, path))) => {
+            if manifest_root_from_path_bytes(sha256, layers, entry, path)? != model.w_mat_root {
+                return None;
+            }
+            (entry.matrix_idx, entry.matrix_ptq1_root, entry.dim_k, entry.dim_n)
+        }
+        _ => return None,
+    };
+    if !dispute58_width(k) || n == 0 || n % TILE as u32 != 0 || n as usize > COL_DISPUTE_MAX_N {
+        return None;
+    }
+    verify_undecodable_block_scale(
+        sha256,
+        &root,
+        k as usize,
+        n as usize,
+        ScaleMode::from_u8(model.scale_mode)?,
+        model.scale_shift_s,
+        opening.col_j,
+        opening.g,
+        opening.block,
+        opening.wcol_path,
+        opening.wmat_path,
+    )
+    .ok()?;
+
+    let mut data = vec![dreggference_wire::protocol::ix::DISPUTE_UNDECODABLE_SCALE];
+    for v in [idx, opening.col_j, opening.g] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(opening.block);
+    if let Some((entry, path)) = opening.manifest {
+        data.extend_from_slice(&entry.encode());
+        data.extend_from_slice(path);
+    }
+    data.extend_from_slice(opening.wcol_path);
+    data.extend_from_slice(opening.wmat_path);
+    Some(Instruction {
+        program_id: *program,
+        accounts: vec![AccountMeta::new(model_pda(program, model.model_id).0, false)],
+        data,
+    })
+}
+
+#[test]
+fn scale_opening_authenticates_single_and_manifest_layouts() {
+    use dreggference_wire::col_dispute::{
+        dispute58::{hash_wcol_leaf, hash_wmat_leaf, tree_depth, ScaleMode, DOM_WCOL_NODE, DOM_WMAT_NODE},
+        PTQ1_BLOCK_BYTES, TILE,
+    };
+    use dreggference_wire::protocol::{ix::DISPUTE_UNDECODABLE_SCALE, ModelRecord};
+    use dreggference_wire::receipt::{manifest_root_from_path_bytes, ManifestEntry};
+
+    let program = Address::new_unique();
+    let mut block = [0; PTQ1_BLOCK_BYTES];
+    block[26..28].copy_from_slice(&0x7c00u16.to_le_bytes()); // f16 infinity
+    let col = vec![0; tree_depth(5120 / TILE) * 32];
+    let mat = vec![0; tree_depth(128) * 32];
+    let mut root = hash_wcol_leaf(sha256, 0, &block);
+    for sibling in col.chunks_exact(32) {
+        root = sha256(&[DOM_WCOL_NODE, &root, sibling]);
+    }
+    root = hash_wmat_leaf(sha256, 0, &root);
+    for sibling in mat.chunks_exact(32) {
+        root = sha256(&[DOM_WMAT_NODE, &root, sibling]);
+    }
+    let mut model = ModelRecord {
+        model_id: 77,
+        registrar: [1; 32],
+        ptq1_merkle_root: root,
+        dim_m: 1,
+        dim_k: 5120,
+        dim_n: 128,
+        dim_r: 128,
+        num_layers: 1,
+        block_admissible_flag: 1,
+        creator_royalty_pubkey: [0; 32],
+        royalty_bps: 0,
+        bump: model_pda(&program, 77).1,
+        w_mat_root: root,
+        h_mat_root: [0; 32],
+        case_a_len: 0,
+        scale_mode: ScaleMode::F16Scaled as u8,
+        scale_shift_s: 0,
+    };
+    let entry = ManifestEntry { matrix_idx: 1, dim_k: 5120, dim_n: 128, matrix_ptq1_root: root };
+    let path = [3; 32];
+    let mut opening = ScaleOpening {
+        manifest: None, col_j: 0, g: 0, block: &block, wcol_path: &col, wmat_path: &mat,
+    };
+    let build = |m: &ModelRecord, o: &ScaleOpening<'_>| ix_dispute_undecodable_scale(&program, m, o);
+    let single = build(&model, &opening).unwrap();
+    assert_eq!(single.accounts, vec![AccountMeta::new(model_pda(&program, 77).0, false)]);
+    assert_eq!(single.data[0], DISPUTE_UNDECODABLE_SCALE);
+    assert_eq!(&single.data[1..13], &[0; 12]);
+    assert_eq!(&single.data[13..], [&block[..], &col, &mat].concat());
+    model.scale_mode = ScaleMode::ColMaxNorm7Int as u8; // Every signed i16 is decodable.
+    assert!(build(&model, &opening).is_none());
+    model.scale_mode = ScaleMode::F16Scaled as u8;
+    model.num_layers = 2;
+    model.w_mat_root = manifest_root_from_path_bytes(sha256, 2, &entry, &path).unwrap();
+    assert!(build(&model, &opening).is_none());
+    opening.manifest = Some((&entry, &path));
+    let layered = build(&model, &opening).unwrap();
+    assert_eq!(layered.accounts, single.accounts);
+    assert_eq!(&layered.data[1..5], &1u32.to_le_bytes());
+    assert_eq!(&layered.data[5..13], &[0; 8]);
+    assert_eq!(&layered.data[13..], [&block[..], &entry.encode(), &path, &col, &mat].concat());
+    opening.manifest = Some((&entry, &[0; 32]));
+    assert!(build(&model, &opening).is_none());
+    opening.manifest = Some((&entry, &path));
+    opening.wmat_path = &mat[1..];
+    assert!(build(&model, &opening).is_none());
+}

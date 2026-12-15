@@ -783,6 +783,8 @@ fn e2e_pqtlsn_fiat_https_to_shielded_usdc_coreceipt_via_180b_onion_surb() {
                     &tls_fix.wire,
                     &tls_fix.receipt,
                     &fiat_spec,
+                    &escrow_order.order_id,
+                    &usdc_asset,
                     profile,
                 )?;
                 assert_eq!(verified_fiat.status, "COMPLETED");
@@ -990,6 +992,8 @@ fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgra
         &wrong_recip_fix.wire,
         &wrong_recip_fix.receipt,
         &spec,
+        &[0x77; 32],
+        &[0xAA; 32],
         profile,
     )
     .unwrap_err();
@@ -1019,6 +1023,8 @@ fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgra
         &underpaid_fix.wire,
         &underpaid_fix.receipt,
         &spec,
+        &[0x77; 32],
+        &[0xAA; 32],
         profile,
     )
     .unwrap_err();
@@ -1043,6 +1049,33 @@ fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgra
         profile,
     )
     .unwrap();
+    // Hold the signed session and disclosed fields fixed. The local escrow
+    // independently pins the order, asset, and amount.
+    let mut different_amount = spec.clone();
+    different_amount.escrow_usdc_amount += 1;
+    for (expected, order, asset) in [
+        (&spec, [0x78; 32], [0xAA; 32]),
+        (&spec, [0x77; 32], [0xAB; 32]),
+        (&different_amount, [0x77; 32], [0xAA; 32]),
+    ] {
+        assert!(matches!(
+            verify_redacted_fiat_payment_response(
+                &policy, &honest_fix.wire, &honest_fix.receipt, expected, &order, &asset, profile
+            ),
+            Err(DreggFiRouterError::ZkTls(msg)) if msg.contains("escrow context")
+        ));
+    }
+    let mut reversed = honest_fix.receipt.clone();
+    let range = &mut reversed.response_hidden_json_strings[0];
+    assert!(range.start < range.end);
+    std::mem::swap(&mut range.start, &mut range.end);
+    assert!(matches!(
+        verify_redacted_fiat_payment_response(
+            &policy, &honest_fix.wire, &reversed, &spec, &[0x77; 32], &[0xAA; 32], profile
+        ),
+        Err(DreggFiRouterError::ZkTls(msg)) if msg.contains("hidden JSON string range")
+    ));
+
     let rogue_key = JortsEv80SigningKey::generate(
         draw_os_bytes::<32>().unwrap(),
         draw_os_bytes::<20>().unwrap(),
@@ -1067,6 +1100,8 @@ fn pqtlsn_fiat_negative_refuters_wrong_recipient_underpaid_forged_notary_downgra
             &honest_fix.wire,
             &forged_receipt,
             &spec,
+            &[0x77; 32],
+            &[0xAA; 32],
             profile
         )
         .is_err(),

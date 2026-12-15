@@ -197,6 +197,7 @@ pub enum NamingError {
         got: u64,
     },
     RecordSeqOverflow,
+    LeaseEraRegression { previous: u64, got: u64 },
     CiphertextDigestMismatch,
     AeadAuthFailed,
     MalformedRecord(&'static str),
@@ -2477,6 +2478,22 @@ impl ObliviousDirectory {
         )
     }
 
+    /// Sequence for the next verified graduation of this gate. Replaying a
+    /// durable ordered graduation log must assign the same sequence as ingress.
+    pub fn next_wibe_record_seq(&self, gate_id: &[u8; 32]) -> Result<u64, NamingError> {
+        let Some(slot) = self.slot_by_name_key.get(&derive_wibe_gate_name_key(gate_id)) else {
+            return Ok(0);
+        };
+        self.entries_by_slot
+            .get(slot)
+            .ok_or(NamingError::NameNotRegistered)?
+            .record_seq
+            .checked_add(1)
+            .ok_or(NamingError::RecordSeqOverflow)
+    }
+
+    /// A fresh nullifier is a new event, even for the same owner. Require
+    /// exactly one sequence step. Keep or extend the previous lease.
     /// Register a cryptographically verified `DRGWIBE1` escrow graduation directly inside this
     /// [`ObliviousDirectory`] (`SortedGapTree` + `SlotRecordMerkleTree` + single-use escrow
     /// nullifier guard), replacing standalone unverified graduation maps (`AUDIT_W5_10 #4`).
@@ -2487,6 +2504,21 @@ impl ObliviousDirectory {
         record: &NamingRecord,
         escrow_nullifier: [u8; 32],
     ) -> Result<(u64, DirectoryRoot), NamingError> {
+        let nonce = *fresh_random_bytes::<NAMING_AEAD_NONCE_BYTES>()?;
+        self.replay_wibe_graduated(gate_id, owner_auth_root, record, escrow_nullifier, nonce)
+    }
+
+    /// Replay a previously verified graduation from the trusted ordered log.
+    /// Preserve the original nonce and exact record, including SURB bytes.
+    /// New events must use [`Self::register_wibe_graduated`] for fresh entropy.
+    pub fn replay_wibe_graduated(
+        &mut self,
+        gate_id: &[u8; 32],
+        owner_auth_root: [u8; 32],
+        record: &NamingRecord,
+        escrow_nullifier: [u8; 32],
+        nonce: [u8; NAMING_AEAD_NONCE_BYTES],
+    ) -> Result<(u64, DirectoryRoot), NamingError> {
         record.validate()?;
         let computed_owner = compute_owner_root(&record.pk_prf, &record.owner_cap_commit);
         if !ct_eq_32(&computed_owner, &owner_auth_root) {
@@ -2496,11 +2528,17 @@ impl ObliviousDirectory {
             return Err(NamingError::FeeNullifierAlreadySpent);
         }
         let name_key = derive_wibe_gate_name_key(gate_id);
-        let sealed_record = SealedNamingRecord::seal_for_wibe_gate(
-            gate_id,
+        let expected = self.next_wibe_record_seq(gate_id)?;
+        if record.record_seq != expected {
+            return Err(NamingError::ExpectedRecordSeqMismatch { expected, got: record.record_seq });
+        }
+        let sealed_record = SealedNamingRecord::seal_with_key_and_nonce(
+            &name_key,
+            &derive_wibe_gate_aead_key(gate_id),
             &self.directory_scope,
             &owner_auth_root,
             record,
+            nonce,
         )?;
         let slot_idx = if let Some(&existing_slot) = self.slot_by_name_key.get(&name_key) {
             let old = self
@@ -2509,6 +2547,12 @@ impl ObliviousDirectory {
                 .ok_or(NamingError::NameNotRegistered)?;
             if !ct_eq_32(&old.owner_auth_root, &owner_auth_root) {
                 return Err(NamingError::OwnerAuthMismatch);
+            }
+            if record.lease_era < old.lease_era {
+                return Err(NamingError::LeaseEraRegression {
+                    previous: old.lease_era,
+                    got: record.lease_era,
+                });
             }
             let updated = SealedDirectoryEntry {
                 slot_idx: existing_slot,
@@ -2680,6 +2724,41 @@ pub fn leaf_overlaps_bucket(leaf: &GapLeaf, bucket_bits: u8, bucket_idx: usize) 
     let hi = bucket_hi_digest(bucket_bits, bucket_idx);
     cmp_digest50(&leaf.lo, &hi) != Ordering::Greater
         && cmp_digest50(&lo, &leaf.hi) == Ordering::Less
+}
+
+/// The directory stores nonempty half-open gaps. The bucket containing
+/// hi is included only if hi lies strictly inside that bucket.
+fn overlapping_buckets(leaf: &GapLeaf, bits: u8) -> Result<std::ops::Range<usize>, NamingError> {
+    let first = bucket_of_name_key(&leaf.lo, bits)?;
+    let last = bucket_of_name_key(&leaf.hi, bits)?;
+    let end = last + usize::from(leaf.hi != bucket_lo_digest(bits, last));
+    Ok(first..end)
+}
+
+fn gap_bucket_rows(tree: &SortedGapTree, bits: u8) -> Result<Vec<Vec<u8>>, NamingError> {
+    // Use an offset for the item count. Write paths directly into their
+    // destination rows, preserving the order of the directory's live slots.
+    let mut rows = vec![vec![0u8; 4]; 1usize << bits];
+    for (index, &leaf) in tree.live_leaves().iter().enumerate() {
+        let slot_idx = index as u64;
+        let item = BucketGapItem {
+            slot_idx,
+            leaf,
+            gap_merkle_path: tree.merkle_path(slot_idx),
+        };
+        for bucket in overlapping_buckets(&leaf, bits)? {
+            item.encode_into(&mut rows[bucket]);
+        }
+    }
+    let width = BucketGapItem::wire_len(tree.depth());
+    let padded = rows.iter().map(Vec::len).max().unwrap_or(4).max(4 + width);
+    for row in &mut rows {
+        let count = u32::try_from((row.len() - 4) / width)
+            .map_err(|_| NamingError::PirConfig("too many entries in gap bucket"))?;
+        row[..4].copy_from_slice(&count.to_le_bytes());
+        row.resize(padded, 0);
+    }
+    Ok(rows)
 }
 
 /// One gap-leaf entry plus its Merkle authentication path stored inside a PIR Phase-1 bucket.
@@ -2924,42 +3003,15 @@ impl EpochPirMirror {
         }
         let directory_root = dir.directory_root();
         let depth = dir.depth();
-        let num_buckets = 1usize << (bucket_bits as usize);
+        let gap_rows = gap_bucket_rows(dir.gap_tree(), bucket_bits)?;
+        let gap_row_bytes = gap_rows[0].len();
 
-        // 1. Assign every live `SortedGapTree` leaf to all buckets it overlaps.
-        let mut bucket_items: Vec<Vec<BucketGapItem>> = vec![Vec::new(); num_buckets];
-        for (slot_idx_usize, &leaf) in dir.gap_tree().live_leaves().iter().enumerate() {
-            let slot_idx = slot_idx_usize as u64;
-            let path = dir.gap_tree().merkle_path(slot_idx);
-            let item = BucketGapItem {
-                slot_idx,
-                leaf,
-                gap_merkle_path: path,
-            };
-            for p in 0..num_buckets {
-                if leaf_overlaps_bucket(&leaf, bucket_bits, p) {
-                    bucket_items[p].push(item.clone());
-                }
-            }
-        }
-        let max_items = bucket_items.iter().map(Vec::len).max().unwrap_or(1).max(1);
-        let item_wire = BucketGapItem::wire_len(depth);
-        let gap_row_bytes = 4 + max_items * item_wire;
-        let mut gap_rows = Vec::with_capacity(num_buckets);
-        for items in &bucket_items {
-            let mut row = Vec::with_capacity(gap_row_bytes);
-            row.extend_from_slice(&(items.len() as u32).to_le_bytes());
-            for it in items {
-                it.encode_into(&mut row);
-            }
-            row.resize(gap_row_bytes, 0);
-            gap_rows.push(row);
-        }
-
-        // 2. Build slot-indexed Table 2 rows (slot 0 is sentinel gap -> zero row for dummy misses;
-        //    slots 1..next_free_idx hold `flag(1) || SealedDirectoryEntry || record_merkle_path`).
+        // Extend the entire record table, including the dummy slot, whenever
+        // any entry needs a reader ciphertext. Lookup shape stays independent
+        // of the target. Directories without reader entries keep their width.
         let num_slots = (dir.gap_tree().next_free_idx() as usize).max(2);
-        let record_row_bytes = 1 + SEALED_ENTRY_WIRE_BYTES + depth * DIGEST_BYTES;
+        let record_row_bytes = 1 + SEALED_ENTRY_WIRE_BYTES + depth * DIGEST_BYTES
+            + if dir.scoped_public_kem_ct.is_empty() { 0 } else { MLKEM1024_CT_BYTES };
         let mut rec_rows = Vec::with_capacity(num_slots);
         for slot in 0..num_slots {
             let mut row = vec![0u8; record_row_bytes];
@@ -2971,6 +3023,9 @@ impl EpochPirMirror {
                 for sib in dir.record_merkle_path(slot as u64) {
                     row[off..off + DIGEST_BYTES].copy_from_slice(&sib);
                     off += DIGEST_BYTES;
+                }
+                if let Some(ct) = dir.scoped_public_kem_ct(slot as u64) {
+                    row[off..].copy_from_slice(ct);
                 }
             }
             rec_rows.push(row);
@@ -3214,8 +3269,8 @@ impl EpochPirClient {
     /// 4 explicit [`NamingScopeMode`]s (`ScopedSecret`, `ScopedPublic`, `WebAttested`,
     /// `GlobalHandle` — `AUDIT_W5_09 C1`).
     ///
-    /// For [`NamingScopeMode::ScopedPublic`], pass `scoped_public_reader = Some((reader_dk, kem_ct))`
-    /// so the record is decrypted via the authorized reader's FIPS 203 `ML-KEM-1024` decapsulation key!
+    /// For [`NamingScopeMode::ScopedPublic`] the reader supplies only the
+    /// decapsulation key. Phase two returns the companion ciphertext.
     #[allow(clippy::too_many_arguments)]
     pub fn lookup_mode(
         &mut self,
@@ -3224,7 +3279,7 @@ impl EpochPirClient {
         prestaged_record: &BsgsPrestagedMasks,
         trusted_root: &DirectoryRoot,
         mode: &NamingScopeMode,
-        scoped_public_reader: Option<(&[u8; MLKEM1024_DK_BYTES], &[u8; MLKEM1024_CT_BYTES])>,
+        scoped_public_reader: Option<&[u8; MLKEM1024_DK_BYTES]>,
     ) -> Result<ObliviousLookupResult, NamingError> {
         let name_key = mode.derive_name_key()?;
         let bucket_idx = bucket_of_name_key(&name_key, mirror.bucket_bits)?;
@@ -3404,49 +3459,14 @@ fn verify_and_open_record_row(
     name_key: &Digest50,
     gap_item: BucketGapItem,
 ) -> Result<ResolvedNameRecord, NamingError> {
-    let want_len = 1 + SEALED_ENTRY_WIRE_BYTES + trusted_root.depth * DIGEST_BYTES;
-    if rec_bytes.len() != want_len || rec_bytes[0] != 1 {
-        return Err(NamingError::LyingMirror(
-            "missing or malformed record row for registered slot".into(),
-        ));
-    }
-    let entry = SealedDirectoryEntry::from_bytes(&rec_bytes[1..1 + SEALED_ENTRY_WIRE_BYTES])?;
-    if entry.slot_idx != gap_item.slot_idx || entry.name_key != *name_key {
-        return Err(NamingError::LyingMirror(
-            "record row slot_idx or name_key mismatch".into(),
-        ));
-    }
-    let mut record_merkle_path = Vec::with_capacity(trusted_root.depth);
-    let mut off = 1 + SEALED_ENTRY_WIRE_BYTES;
-    for _ in 0..trusted_root.depth {
-        let mut sib = [0u8; DIGEST_BYTES];
-        sib.copy_from_slice(&rec_bytes[off..off + DIGEST_BYTES]);
-        off += DIGEST_BYTES;
-        record_merkle_path.push(sib);
-    }
-    let rec_root = merkle_root_from_path(entry.leaf_hash(), entry.slot_idx, &record_merkle_path);
-    if rec_root != trusted_root.record_root {
-        return Err(NamingError::LyingMirror(
-            "record Merkle opening does not match trusted DirectoryRoot.record_root".into(),
-        ));
-    }
-    let record = entry.sealed_record.open(
-        canonical_name,
-        &trusted_root.directory_scope,
-        &entry.owner_auth_root,
-        entry.lease_era,
-        entry.record_seq,
-    )?;
-    Ok(ResolvedNameRecord {
-        canonical_name: canonical_name.to_string(),
-        name_key: *name_key,
-        slot_idx: entry.slot_idx,
-        owner_auth_root: entry.owner_auth_root,
-        record,
-        gap_leaf: gap_item.leaf,
-        gap_merkle_path: gap_item.gap_merkle_path,
-        record_merkle_path,
-    })
+    verify_and_open_record_row_for_mode(
+        rec_bytes,
+        trusted_root,
+        &NamingScopeMode::GlobalHandle { handle: canonical_name.to_owned() },
+        name_key,
+        gap_item,
+        None,
+    )
 }
 
 fn verify_and_open_record_row_for_mode(
@@ -3455,10 +3475,12 @@ fn verify_and_open_record_row_for_mode(
     mode: &NamingScopeMode,
     name_key: &Digest50,
     gap_item: BucketGapItem,
-    scoped_public_reader: Option<(&[u8; MLKEM1024_DK_BYTES], &[u8; MLKEM1024_CT_BYTES])>,
+    scoped_public_reader: Option<&[u8; MLKEM1024_DK_BYTES]>,
 ) -> Result<ResolvedNameRecord, NamingError> {
     let want_len = 1 + SEALED_ENTRY_WIRE_BYTES + trusted_root.depth * DIGEST_BYTES;
-    if rec_bytes.len() != want_len || rec_bytes[0] != 1 {
+    if ![want_len, want_len + MLKEM1024_CT_BYTES].contains(&rec_bytes.len())
+        || rec_bytes[0] != 1
+    {
         return Err(NamingError::LyingMirror(
             "missing or malformed record row for registered slot".into(),
         ));
@@ -3495,7 +3517,12 @@ fn verify_and_open_record_row_for_mode(
                 entry.record_seq,
             )?,
         NamingScopeMode::ScopedPublic { owner_root, label } => {
-            let (dk, kem_ct) = scoped_public_reader.ok_or(NamingError::AeadAuthFailed)?;
+            let dk = scoped_public_reader.ok_or(NamingError::AeadAuthFailed)?;
+            // open_with_reader_dk includes the exact ciphertext in its KDF.
+            // Substitution cannot authenticate the Merkle-pinned sealed entry.
+            let kem_ct = rec_bytes[off..].try_into().map_err(|_| {
+                NamingError::LyingMirror("missing reader encapsulation".into())
+            })?;
             entry.sealed_record.open_with_reader_dk(
                 owner_root,
                 label,
@@ -3912,8 +3939,8 @@ pub struct OnlinePirResolution<'a> {
     pub prestaged_gap: &'a BsgsPrestagedMasks,
     pub prestaged_record: &'a BsgsPrestagedMasks,
     pub trusted_root: &'a DirectoryRoot,
-    /// Optional authorized reader `ML-KEM-1024` `(dk, kem_ct)` when resolving [`NamingScopeMode::ScopedPublic`].
-    pub scoped_public_reader: Option<(&'a [u8; MLKEM1024_DK_BYTES], &'a [u8; MLKEM1024_CT_BYTES])>,
+    /// Optional authorized reader `ML-KEM-1024` decapsulation key when resolving [`NamingScopeMode::ScopedPublic`].
+    pub scoped_public_reader: Option<&'a [u8; MLKEM1024_DK_BYTES]>,
 }
 
 /// Unified DreggOS address resolver connecting:
@@ -4088,6 +4115,185 @@ mod tests {
             lease_era,
             record_seq,
         }
+    }
+
+    #[test]
+    fn naming_wibe_sequence_lease_and_replay() {
+        let scope = [12; 32];
+        let gate = [17; 32];
+        let (custody, guardian, owner) = test_custody(19);
+        let mut record = make_record(&custody, 66, 100, 1);
+        record.owner_cap_commit = guardian;
+        let mut dir = ObliviousDirectory::new(scope, 8, 16).unwrap();
+        let mut replay = dir.clone();
+        let initial = dir.directory_root();
+        assert_eq!(dir.next_wibe_record_seq(&gate), Ok(0));
+        assert_eq!(
+            dir.register_wibe_graduated(&gate, owner, &record, [1; 32]),
+            Err(NamingError::ExpectedRecordSeqMismatch {
+                expected: 0,
+                got: 1
+            })
+        );
+        assert_eq!(dir.directory_root(), initial);
+        record.record_seq = 0;
+        let (slot, root) = dir
+            .register_wibe_graduated(&gate, owner, &record, [1; 32])
+            .unwrap();
+        let nonce = dir.entry_at_slot(slot).unwrap().sealed_record.nonce;
+        assert_eq!(
+            replay
+                .replay_wibe_graduated(&gate, owner, &record, [1; 32], nonce)
+                .unwrap(),
+            (slot, root)
+        );
+        assert_eq!(dir.next_wibe_record_seq(&gate), Ok(1));
+        assert_eq!(
+            dir.register_wibe_graduated(&gate, owner, &record, [1; 32]),
+            Err(NamingError::FeeNullifierAlreadySpent)
+        );
+        for got in [0, 2, u64::MAX] {
+            record.record_seq = got;
+            assert_eq!(
+                dir.register_wibe_graduated(&gate, owner, &record, [2; 32]),
+                Err(NamingError::ExpectedRecordSeqMismatch { expected: 1, got })
+            );
+        }
+        record.record_seq = 1;
+        record.lease_era = 99;
+        assert_eq!(
+            dir.register_wibe_graduated(&gate, owner, &record, [2; 32]),
+            Err(NamingError::LeaseEraRegression {
+                previous: 100,
+                got: 99
+            })
+        );
+        assert_eq!(dir.directory_root(), root);
+        for seq in 1..=2u64 {
+            record.record_seq = seq;
+            record.lease_era = 99 + seq;
+            let nf = [seq as u8 + 1; 32];
+            let (same, updated) = dir
+                .register_wibe_graduated(&gate, owner, &record, nf)
+                .unwrap();
+            assert_eq!(slot, same);
+            let nonce = dir.entry_at_slot(same).unwrap().sealed_record.nonce;
+            assert_eq!(
+                replay
+                    .replay_wibe_graduated(&gate, owner, &record, nf, nonce)
+                    .unwrap(),
+                (slot, updated)
+            );
+            assert_eq!(
+                replay.lookup_wibe_graduated(&gate),
+                Some((slot, owner, record.clone()))
+            );
+        }
+        assert_eq!(dir.registered_count(), 1);
+        dir.entries_by_slot.get_mut(&slot).unwrap().record_seq = u64::MAX;
+        assert_eq!(
+            dir.next_wibe_record_seq(&gate),
+            Err(NamingError::RecordSeqOverflow)
+        );
+    }
+
+    #[test]
+    fn naming_bucket_parity() {
+        let mut tree = SortedGapTree::new(8).unwrap();
+        let mut names = (0..32u8)
+            .map(|i| tshake50(&[b"gap/test", &[i]]))
+            .collect::<Vec<_>>();
+        names.extend([bucket_lo_digest(4, 3), bucket_hi_digest(4, 7)]);
+        names.sort_by(cmp_digest50);
+        tree.apply_batch(&names).unwrap();
+        for bits in [1, 2, 4, 8, 16] {
+            let count = 1usize << bits;
+            let mut assigned = 0;
+            for &leaf in tree.live_leaves() {
+                let got = overlapping_buckets(&leaf, bits).unwrap();
+                assigned += got.len();
+                assert!(got.eq((0..count).filter(|&i| leaf_overlaps_bucket(&leaf, bits, i))));
+            }
+            assert!(assigned <= count + names.len());
+            if bits == 16 {
+                eprintln!(
+                    "{} assignments versus {} overlap checks",
+                    assigned,
+                    count * tree.live_leaves().len()
+                );
+                continue;
+            }
+            let rows = gap_bucket_rows(&tree, bits).unwrap();
+            for (p, actual) in rows.iter().enumerate() {
+                let mut expected = vec![0u8; 4];
+                let mut n = 0u32;
+                for (i, &leaf) in tree.live_leaves().iter().enumerate() {
+                    if leaf_overlaps_bucket(&leaf, bits, p) {
+                        n += 1;
+                        BucketGapItem {
+                            slot_idx: i as u64,
+                            leaf,
+                            gap_merkle_path: tree.merkle_path(i as u64),
+                        }
+                        .encode_into(&mut expected);
+                    }
+                }
+                expected[..4].copy_from_slice(&n.to_le_bytes());
+                assert!(actual.len() >= expected.len());
+                expected.resize(actual.len(), 0);
+                assert_eq!(*actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn naming_scoped_reader_sidecar_authentication() {
+        let (wallet, guardian, owner) = test_custody(31);
+        let mut record = make_record(&wallet, 48, 100, 0);
+        record.owner_cap_commit = guardian;
+        let mut dir = ObliviousDirectory::new([9; 32], 8, 32).unwrap();
+        let reader = mlkem1024::MlKem1024DecapsKey::keygen_from_seed(&[35; 32], &[36; 32]);
+        let mode = NamingScopeMode::ScopedPublic {
+            owner_root: [7; 32],
+            label: "inbox".into(),
+        };
+        let (slot, ct) = dir
+            .register_scoped_public(
+                &[7; 32],
+                "inbox",
+                owner,
+                reader.encapsulation_key(),
+                &record,
+                [8; 32],
+            )
+            .unwrap();
+        let root = dir.finalize_epoch(11).unwrap();
+        let entry = dir.entry_at_slot(slot).unwrap();
+        let item = BucketGapItem {
+            slot_idx: slot,
+            leaf: dir.gap_tree().leaf(slot),
+            gap_merkle_path: dir.gap_tree().merkle_path(slot),
+        };
+        let mut row = vec![1];
+        row.extend(entry.to_bytes());
+        for h in dir.record_merkle_path(slot) {
+            row.extend(h);
+        }
+        let open = |bytes: &[u8]| {
+            verify_and_open_record_row_for_mode(
+                bytes,
+                &root,
+                &mode,
+                &entry.name_key,
+                item.clone(),
+                Some(&reader.to_bytes()),
+            )
+        };
+        assert!(open(&row).is_err());
+        row.extend(ct);
+        assert_eq!(open(&row).unwrap().record, record);
+        *row.last_mut().unwrap() ^= 1;
+        assert_eq!(open(&row), Err(NamingError::AeadAuthFailed));
     }
 
     fn make_signed_tx(
@@ -5027,7 +5233,7 @@ mod tests {
                 &pre_rec,
                 &trusted_root,
                 &mode_sdsi,
-                Some((&wrong_dk, &sdsi_kem_ct)),
+                Some(&wrong_dk),
             ),
             Err(NamingError::AeadAuthFailed)
         ));
@@ -5038,7 +5244,7 @@ mod tests {
                 &pre_rec,
                 &trusted_root,
                 &mode_sdsi,
-                Some((&reader_dk, &sdsi_kem_ct)),
+                Some(&reader_dk),
             )
             .expect("ScopedPublic lookup with authorized reader dk");
         assert!(matches!(sdsi_res, ObliviousLookupResult::Found(r) if r.record == bob_rec));

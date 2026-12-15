@@ -401,6 +401,7 @@ fn handle_init_config(
     validate_transfer_mint(&dregg_mint_acc.try_borrow()?, args.dregg_decimals)?;
     if args.dregg_mint == NATIVE_SOL_MINT
         || !config_params_valid(
+            &args.builder_treasury,
             args.treasury_bps,
             args.slash_bps,
             args.unbond_slots,
@@ -448,10 +449,11 @@ fn handle_init_config(
 }
 
 /// The bounds `INIT_CONFIG` and `UPDATE_CONFIG` both hold the operational parameters to: shares
-/// within `100%`, a nonzero slash, `0 < min_operator_bond <= max_bond_cap`, a challenge window of
+/// within `100%`, a nonzero treasury and slash, `0 < min_operator_bond <= max_bond_cap`, a challenge window of
 /// at least [`MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS`], and an unbonding delay that outlasts the
 /// window plus the longest court case.
 fn config_params_valid(
+    builder_treasury: &[u8; 32],
     treasury_bps: u16,
     slash_bps: u16,
     unbond_slots: u64,
@@ -462,7 +464,8 @@ fn config_params_valid(
     let Some(min_unbond) = ProtocolConfig::min_required_unbond_slots(challenge_window_slots) else {
         return false;
     };
-    u64::from(treasury_bps) <= BPS_DENOM
+    *builder_treasury != [0; 32]
+        && u64::from(treasury_bps) <= BPS_DENOM
         && slash_bps != 0
         && u64::from(slash_bps) <= BPS_DENOM
         && max_bond_cap != 0
@@ -494,8 +497,8 @@ fn handle_update_config(
         return Err(err(DreggError::Unauthorized));
     }
     if args.new_authority == [0u8; 32]
-        || args.builder_treasury == [0u8; 32]
         || !config_params_valid(
+            &args.builder_treasury,
             args.treasury_bps,
             args.slash_bps,
             args.unbond_slots,
@@ -518,6 +521,10 @@ fn handle_update_config(
         .ok_or(err(DreggError::InvalidAccountData))
 }
 
+fn royalty_valid(recipient: &[u8; 32], bps: u16) -> bool {
+    bps <= MAX_ROYALTY_BPS && (bps == 0 || *recipient != [0; 32])
+}
+
 /// `UPDATE_MODEL_RECORD`, body [`UpdateModelRecordArgs`]: `[signer, config, model (w)]`. Only the
 /// royalty terms change. The config authority sets any rate up to `MAX_ROYALTY_BPS`; the current
 /// `creator_royalty_pubkey` may move its royalty to another key at a rate no higher than today's.
@@ -538,13 +545,13 @@ fn handle_update_model_record(
     let mut model = load_model(&accounts[2], program_id)?;
     let signer = accounts[0].address().as_array();
     let allowed = if signer == &cfg.authority {
-        args.royalty_bps <= MAX_ROYALTY_BPS
+        true
     } else if signer == &model.creator_royalty_pubkey && model.creator_royalty_pubkey != [0u8; 32] {
         args.royalty_bps <= model.royalty_bps
     } else {
         return Err(err(DreggError::Unauthorized));
     };
-    if !allowed || (args.royalty_bps != 0 && args.creator_royalty_pubkey == [0u8; 32]) {
+    if !allowed || !royalty_valid(&args.creator_royalty_pubkey, args.royalty_bps) {
         return Err(err(DreggError::InvalidBpsConfig));
     }
     model.creator_royalty_pubkey = args.creator_royalty_pubkey;
@@ -588,7 +595,7 @@ fn handle_register_model(
             let b = RegisterModelArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
             (b, [0u8; 32], [0u8; 32], 0u32, 0u8, 0i8)
         };
-    if args.royalty_bps > MAX_ROYALTY_BPS || args.dim_r != TILE as u32 {
+    if !royalty_valid(&args.creator_royalty_pubkey, args.royalty_bps) || args.dim_r != TILE as u32 {
         return Err(err(DreggError::InvalidBpsConfig));
     }
     if !accounts[0].is_signer() {
@@ -1713,12 +1720,27 @@ fn handle_deposit_anon_pool_leaf(
 mod config_tests {
     use super::*;
 
+    #[test]
+    fn treasury_and_royalty_bounds_apply_on_create_and_update() {
+        let w = MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS;
+        let delay = ProtocolConfig::min_required_unbond_slots(w).unwrap();
+        let valid = |recipient| config_params_valid(&recipient, 300, 5_000, delay, w, 1_000_000, 1_000);
+        assert!(!valid([0; 32]));
+        assert!(valid([1; 32]));
+        assert!(royalty_valid(&[0; 32], 0));
+        for bps in [1, MAX_ROYALTY_BPS] {
+            assert!(!royalty_valid(&[0; 32], bps));
+            assert!(royalty_valid(&[1; 32], bps));
+        }
+        assert!(!royalty_valid(&[1; 32], MAX_ROYALTY_BPS + 1));
+    }
+
     /// GLM-PE-A-2b: `INIT_CONFIG` / `UPDATE_CONFIG` refuse a challenge window under the on-chain
     /// floor (a `0`/`1`-slot window leaves no time to open a dispute) and accept the floor.
     #[test]
     fn challenge_window_floor_is_enforced_on_chain() {
         let ok = |w: u64| {
-            config_params_valid(300, 5_000, ProtocolConfig::min_required_unbond_slots(w).unwrap(), w, 1_000_000, 1_000)
+            config_params_valid(&[1; 32], 300, 5_000, ProtocolConfig::min_required_unbond_slots(w).unwrap(), w, 1_000_000, 1_000)
         };
         for w in [0, 1, 2, MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS - 1] {
             assert!(!ok(w), "window {w} must be refused");
