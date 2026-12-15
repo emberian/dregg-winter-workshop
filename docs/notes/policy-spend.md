@@ -4,8 +4,47 @@ Keep the ordinary spend on the fixed Quarter circuit. For a policy lock,
 **one prover with both witnesses** can in principle put both computations
 in one masked table. The present fill policy pushes the opening up one
 size. The useful comparison is about **38 kB extra** for that policy in
-one proof versus **97 kB extra** as a separate compact proof. Neither
-number includes the still missing constraints that tie the policy to money.
+one proof versus **97 kB extra** as a separate compact proof. The
+two-proof test below ties a public fill amount to a recipient's invoice.
+The joint estimate excludes new constraints for a private policy lock.
+
+## Check what the recipient actually receives
+
+```sh
+DSIG_THREADS=2 cargo run --profile test -p panzk-zkvm --example policy_spend --features policy-spend
+```
+
+The [funded example](../../panzk/crates/panzk-zkvm/examples/policy_spend.rs)
+builds a local depth-16 tree with two test deposits, 70 and 50. It proves a
+[Quarter spend](../../dreggference/crates/dreggference-wire/src/evm_joinsplit.rs)
+paying 100 to the recipient, 19 change and 1 fee. No public withdrawal
+occurs. A recipient with the expected asset, owner root and salt checks
+the standard note commitment in output zero against their invoice. The
+verifier compares its full 128-bit amount to the widened 16-bit fill.
+
+The pinned Compact20 book must return success on the expected facts
+and window. The verifier recomputes the supported and possible masks,
+requires fill authorization and checks the bus result. This experiment
+uses the bus salt position for a **public context**, the domain-separated
+hash of the vault spend digest. This binds the policy result to all
+public spend fields. It provides no extra secrecy for the bus payload.
+
+All four competing spends must verify separately against the same root.
+Only the first can satisfy both checks with the original policy proof.
+
+| Candidate | Invoice matches | Bus matches |
+| --- | --- | --- |
+| Expected payment | Yes | Yes |
+| Pay 99 and return 20 change | No | No |
+| Redirect 100 to the payer | No | No |
+| Replace only the memo hash | Yes | No |
+
+The invoice check is essential. Anyone with the supplied public facts
+can generate another policy proof for another digest. This is a recipient
+acceptance test for ordinary notes. It neither imposes a policy on their
+owner nor authenticates those facts. A live vault must check accepted
+roots and nullifier freshness and settle only once. No chain state changes
+in this test.
 
 ## Reproduce the capacity test
 
@@ -70,7 +109,7 @@ charge binding constraints, framing, public data and settlement. The
 
 The [fill fixture](../../panzk/crates/panzk-zkvm/src/defeasible_intent.rs)
 has public packed arguments. Its 16-bit fill field would reveal an amount
-and cannot represent a general 64-bit debit. Its salt hides a bus opening.
+and cannot represent a general 128-bit EVM note amount.
 It does not authenticate price, time or credentials. For private amounts
 move the operand to private wires, use full width or prove a range, and
 authenticate the facts and any prior state independently. Sharing a
@@ -85,3 +124,9 @@ for linking private values is needed. A receipt verifier cannot merge two
 already sampled transcripts into one masked opening. The existing
 [cell port](../../panzk/crates/panzk-zkvm/src/pool5_cell_port.rs) checks
 raw note witnesses at its host boundary and uses a different note format.
+
+On December 15 the funded run produced a 94,040-byte Quarter payment
+and a 97,784-byte policy proof, 191,824 bytes together. Underpayment,
+recipient substitution and a changed memo all failed the composed check.
+This verifies the invoice locally. The policy amount is public. A host
+still has to consume the transfer and install its effects.

@@ -836,9 +836,8 @@ impl InterchainSettlementVerifier {
         self.escrow_on_origin(terms, now_ts)
     }
 
-    /// The host must use this entry point for preselected routes and apply
-    /// the returned payout atomically with settlement. The origin amount and
-    /// asset come from the funded intent, even for zero-value outbox claims.
+    /// For callers already inside a transaction covering the verifier and
+    /// balances. Otherwise use [`Self::settle_solana_origin_and_apply`].
     pub fn settle_solana_origin_via_spine(
         &mut self,
         scope: SolanaToEvmScope,
@@ -848,16 +847,36 @@ impl InterchainSettlementVerifier {
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
     ) -> Result<SolanaOriginPayout, InterchainError> {
+        self.settle_solana_origin_and_apply(
+            scope, route, terms, claim, leaf_index, merkle_proof, |_| Ok(()),
+        )
+    }
+
+    /// Validate the entire claim before calling the host. A failed payout
+    /// leaves the escrow, challenge window and replay markers untouched.
+    /// The host must stage its own balance changes or roll them back on error.
+    /// The payout comes from the funded intent even for zero-value claims.
+    pub fn settle_solana_origin_and_apply(
+        &mut self,
+        scope: SolanaToEvmScope,
+        route: &SolanaEvmPayoutRoute,
+        terms: &CrossChainCoReceiptTerms,
+        claim: &EvmOutboxPayoutClaim,
+        leaf_index: u64,
+        merkle_proof: &[[u8; 32]],
+        apply: impl FnOnce(SolanaOriginPayout) -> Result<(), InterchainError>,
+    ) -> Result<SolanaOriginPayout, InterchainError> {
         let amount = route.check(scope, terms)?;
         if claim.recipient != route.solver_alias {
             return Err(InterchainError::ScopeMismatch);
         }
-        self.settle_origin_escrow_via_spine(terms, claim, leaf_index, merkle_proof)?;
-        Ok(SolanaOriginPayout {
+        let payout = SolanaOriginPayout {
             account: route.payout_account,
             asset: terms.sell_asset,
             amount,
-        })
+        };
+        self.settle_origin_with(terms, claim, leaf_index, merkle_proof, || apply(payout))?;
+        Ok(payout)
     }
 
     /// Settle an origin-chain escrow (Solana `DRGPOOL5` or EVM `DreggFiVault`) using a finalized
@@ -872,6 +891,17 @@ impl InterchainSettlementVerifier {
         claim: &EvmOutboxPayoutClaim,
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
+    ) -> Result<(), InterchainError> {
+        self.settle_origin_with(terms, claim, leaf_index, merkle_proof, || Ok(()))
+    }
+
+    fn settle_origin_with(
+        &mut self,
+        terms: &CrossChainCoReceiptTerms,
+        claim: &EvmOutboxPayoutClaim,
+        leaf_index: u64,
+        merkle_proof: &[[u8; 32]],
+        apply: impl FnOnce() -> Result<(), InterchainError>,
     ) -> Result<(), InterchainError> {
         let id = terms.intent_id();
         let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
@@ -908,6 +938,7 @@ impl InterchainSettlementVerifier {
             return Err(InterchainError::InvalidMerkleProof);
         }
 
+        apply()?;
         self.spent_outbox_nonces.insert(claim.payout_nonce);
         self.filled_on_target.insert(id);
         self.escrows.insert(id, (esc_terms, EscrowLifecycle::SettledToSolver));
@@ -1163,9 +1194,59 @@ mod tests {
             v.settle_solana_origin_via_spine(scope, &route, &terms, &wrong_alias, 0, &[]),
             Err(InterchainError::ScopeMismatch)
         );
+        // Model a local host transaction with a funded DRGDOM01 domain cap.
+        // Stage only the touched balances. The cap can debit successfully
+        // even if the later recipient credit fails.
+        use crate::spine_vault::DomainBalanceSheet;
+        let mut cap = DomainBalanceSheet::new([18; 32], 8453, terms.sell_asset, 1);
+        cap.credit_inflow(73).unwrap();
+        let before = cap;
+        let mut credit = u64::MAX;
+        let post = |p: SolanaOriginPayout, cap: &mut DomainBalanceSheet, credit: &mut u64| {
+            assert_eq!(p.account, [6; 32]);
+            assert_eq!(p.asset, cap.asset);
+            let mut next_cap = *cap;
+            next_cap.debit_outflow(p.amount).unwrap();
+            let next_credit = credit.checked_add(p.amount).ok_or(InterchainError::Overflow)?;
+            (*cap, *credit) = (next_cap, next_credit);
+            Ok(())
+        };
         assert_eq!(
-            v.settle_solana_origin_via_spine(scope, &route, &terms, &claim, 0, &[]),
+            v.settle_solana_origin_and_apply(scope, &route, &terms, &claim, 0, &[[1; 32]], |_| {
+                panic!("invalid proof reached host")
+            }),
+            Err(InterchainError::InvalidMerkleProof)
+        );
+        assert_eq!(
+            v.settle_solana_origin_and_apply(scope, &route, &terms, &claim, 0, &[], |p| {
+                post(p, &mut cap, &mut credit)
+            }),
+            Err(InterchainError::Overflow)
+        );
+        assert_eq!((cap, credit), (before, u64::MAX));
+        assert_eq!(
+            v.escrows[&id].1,
+            EscrowLifecycle::RefundRequested { requested_at: 111, challenge_deadline: 121 }
+        );
+        assert!(!v.spent_outbox_nonces.contains(&claim.payout_nonce));
+        assert!(!v.filled_on_target.contains(&id));
+
+        // After an independent withdrawal frees capacity the same proof works once.
+        credit = 9;
+        assert_eq!(
+            v.settle_solana_origin_and_apply(scope, &route, &terms, &claim, 0, &[], |p| {
+                post(p, &mut cap, &mut credit)
+            }),
             Ok(SolanaOriginPayout { account: [6; 32], asset: [10; 32], amount: 73 })
+        );
+        assert_eq!((cap.net_deposited, cap.cumulative_outflows, credit), (0, 73, 82));
+        assert!(v.spent_outbox_nonces.contains(&claim.payout_nonce));
+        assert!(v.filled_on_target.contains(&id));
+        assert_eq!(
+            v.settle_solana_origin_and_apply(scope, &route, &terms, &claim, 0, &[], |_| {
+                panic!("replay reached host")
+            }),
+            Err(InterchainError::IntentNotOpen)
         );
         assert_eq!(v.finalize_origin_refund(&terms, 122), Err(InterchainError::IntentNotOpen));
     }

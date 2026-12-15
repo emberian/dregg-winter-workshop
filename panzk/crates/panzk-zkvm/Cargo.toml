@@ -42,6 +42,7 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing"] }
 
 [features]
+policy-spend = ["full", "dreggference-wire/evm-proof"]
 default = ["full", "cap-fold"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via
 # `default-features = false` for freestanding `wasm32-unknown-unknown` `sem_vm`/`.zolean` builds.
