@@ -1,3 +1,4 @@
+import PanZk.Zkvm.GuestRoutes
 import PanZk.Zkvm.FpBankPower
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.FpPcsLink
@@ -266,7 +267,8 @@ def checkTail (route : Route) (mode : FixedPointSemVmVerifier.LeafMode) (tailId 
 transcript must start at the first physical lane. With predecessor rows
 registered, every sequential child must select exactly one checked route.
 The leaf-only control keeps the native predecessor check. -/
-def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVerifier.LeafMode := .transition) : SemBook := Id.run do
+def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVerifier.LeafMode := .transition)
+    (positional : Bool := false) : SemBook := Id.run do
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
   let mut regions := parent.srcs
   let mut plans : List Route := []
@@ -274,7 +276,9 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     let p := txPlan r (.bound .merged) 1
     let start := regions.length
     let pad := Nat.log2 (r.queries + 1) + 1
-    let child := openingBook r p pad
+    -- Each role and width occupies a disjoint region range, entered once.
+    let raw := openingBook r p pad
+    let child := if positional then GuestRoutes.specialize raw else raw
     let fs := fcShape r p
     let fd := fdShape r p
     let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
@@ -331,6 +335,10 @@ For the sequential counter leaf run from panzk/lean with
 The Rust harness checks the plan against the concrete opening.
 The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
+  let positional := args.head? == some "--positional"
+  let args := if positional then args.tail else args
+  unless !positional || ["--inline", "--hol-pair", "--upgrade"].contains (args.headD "") do
+    throw (IO.userError "--positional requires a registered opening book")
   let pair := args.head? == some "--hol-pair"
   if pair || args.head? == some "--upgrade" then
     let [_, dest] := args | throw (IO.userError "expected --hol-pair or --upgrade and directory")
@@ -339,8 +347,8 @@ def main (args : List String) : IO Unit := do
     PanZk.Zkvm.FpPcs.emit dest row 8 false true
     -- Both HOL proofs use the same parameters and different Shift(0)
     -- origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
-    let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair
-      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913)
+    let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair positional
+      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913) positional
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
     return
@@ -361,6 +369,6 @@ def main (args : List String) : IO Unit := do
   for r in row :: parents do
     PanZk.Zkvm.FpPcs.emit dest r (Nat.log2 (r.queries + 1) + 1) linked (integrated && !extra.isEmpty)
   if integrated then
-    let book := PanZk.Zkvm.FpPcs.inlineBook row parents
+    let book := PanZk.Zkvm.FpPcs.inlineBook row parents .transition positional
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"

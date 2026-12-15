@@ -5,6 +5,13 @@ a pinned prime library. A separate five-step counter tests whether the verifier 
 under one registration. The standard 13-region verifier remains unchanged.
 Both experimental routes use the fixed-point counter's Qrom148 budget.
 
+The tables below are earlier baselines. For the current emitter see
+[guest routing and relocation](guest-routes.md), [structural query
+ordinals](guest-ordinals.md) and [the evidence planner](evidence-plans.md).
+The positional comparison uses `--positional` before the workload flag.
+The new registrations have different digests and must be kept with
+their own receipts.
+
 ## Reflected zkLean upgrade
 
 The [demo](../../panzk/crates/panzk-zkvm/src/fp_upgrade.rs) wraps the
