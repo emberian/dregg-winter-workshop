@@ -1,0 +1,117 @@
+{
+  "scope": "fixed-tape algebraic coupling and optional wallet check, general ZK open",
+  "nativeCoupling": [
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=727.8",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=702.7",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=696.3",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=711.0",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=706.5",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=694.2"
+  ],
+  "publicAndNative": [
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=685.0",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=679.1",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=45 gate=71 elapsed_ms=680.5",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=43 gate=0 elapsed_ms=653.7",
+    "rate=5, high=272 binary=8256 observed terminal matched",
+    "matched high=272x256 low=512x3 wires=43 gate=0 elapsed_ms=655.1",
+    "rate=8, high=247 binary=8256 observed terminal matched",
+    "matched high=247x256 low=512x3 wires=43 gate=0 elapsed_ms=649.3",
+    "rate=8, high=247 binary=8256 observed terminal matched",
+    "matched high=247x256 low=512x3 wires=43 gate=0 elapsed_ms=647.4"
+  ],
+  "negative": [
+    "419.773625ms high=272 binary=8256 column=319 positions=65536",
+    "Python and Rust public challenge tapes match",
+    "Boolean gate, degenerate high selector and collapsed low folds refused"
+  ],
+  "browser": [
+    {
+      "phase": "payment",
+      "repeat": true,
+      "bytes": 70016,
+      "ms": 8773,
+      "memoryBytes": 90570752
+    },
+    {
+      "phase": "withdrawal",
+      "repeat": true,
+      "bytes": 70144,
+      "ms": 8897,
+      "memoryBytes": 90570752
+    }
+  ],
+  "payment": {
+    "tier": "DirectP3Lab",
+    "settled": true,
+    "conditional": false,
+    "paidWei": 150,
+    "transfer": {
+      "directP3": true,
+      "rejected": 19,
+      "rate": 5,
+      "folded": true,
+      "wire": [
+        {
+          "bytes": 70820,
+          "zeros": 483,
+          "floor": 2839310,
+          "gas": 12959505
+        }
+      ],
+      "gas": 12959505,
+      "bytes": 70820,
+      "peak": 12959505,
+      "transactions": 1,
+      "proofBytes": 70336,
+      "proofMs": 9031.42000001669,
+      "hash": "0x550a628776cc00c0d48d1c927a5ea52c1de63954b18b2dffe43e032bca7c7538"
+    },
+    "publication": 76021,
+    "publicationWire": {
+      "method": "commitRoot()",
+      "input": "0xd34353c9",
+      "bytes": 4,
+      "zeros": 0,
+      "intrinsic": 21064,
+      "floor": 21160,
+      "gas": 76021
+    },
+    "withdrawal": {
+      "directP3": true,
+      "rejected": 19,
+      "rate": 5,
+      "folded": true,
+      "wire": [
+        {
+          "bytes": 70820,
+          "zeros": 473,
+          "floor": 2839610,
+          "gas": 13026186
+        }
+      ],
+      "gas": 13026186,
+      "bytes": 70820,
+      "peak": 13026186,
+      "transactions": 1,
+      "proofBytes": 70336,
+      "proofMs": 8933.560000002384,
+      "hash": "0x88d5fada5a04b4f470ccb9c16f31e35197844745934b6b41fababfca588220d9"
+    },
+    "gas": 26061712,
+    "proofBytes": [
+      70336,
+      70336
+    ]
+  }
+}
