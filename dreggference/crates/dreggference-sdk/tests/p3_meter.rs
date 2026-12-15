@@ -109,8 +109,17 @@ fn price_binary_whir_sections() {
     let mut merkle = Price::default();
     let mut fold = Price::default();
     let reference = load("fold");
-    let mut cursor = 1152;
-    for (i, (count, width)) in [(43usize, 128usize), (31, 384), (22, 384)]
+    let profile = load("profile");
+    let wide = profile[0] == 8;
+    let [n0, n1, n2] = match profile[0] {
+        5 => [43usize, 31, 22],
+        8 => [27, 22, 17],
+        _ => panic!(),
+    };
+    let draws = 768 + 4 * (n0 + n1 + n2);
+    let polynomial = draws + 128 * n0 + 384 * (n1 + n2);
+    let mut cursor = draws;
+    for (i, (count, width)) in [(n0, 128usize), (n1, 384), (n2, 384)]
         .into_iter()
         .enumerate()
     {
@@ -134,7 +143,7 @@ fn price_binary_whir_sections() {
         eprintln!("tree={i} merkle={} fold={}", merkle.cu - m, fold.cu - f);
         let mut corrupt = vec![cursor, 24 * (11 + 6 * i)];
         if i == 2 {
-            corrupt.push(27008);
+            corrupt.push(polynomial);
         }
         for off in corrupt {
             let mut bad = reference.clone();
@@ -153,7 +162,7 @@ fn price_binary_whir_sections() {
     // Poison its copies of the rows and final polynomial. Both kernels
     // must use the actual staged wire for those.
     let mut supplied = reference.clone();
-    supplied[1152..27008 + 768].fill(0xa5);
+    supplied[draws..polynomial + 768].fill(0xa5);
     install(&mut vm, supplied);
     let start = vm.get_balance(&payer.pubkey()).unwrap();
     let scratch = Keypair::new();
@@ -166,10 +175,10 @@ fn price_binary_whir_sections() {
         vm.minimum_balance_for_rent_exemption(size),
         size,
     );
-    let words = u8::from(proof[3084..3084 + 5504] == reference[1152..1152 + 5504]);
+    let words = profile[1];
     let check = |a, b| {
         let mut data = vec![3, words, a, b];
-        for (i, rows) in [(0, 43 * 132), (1, 31 * 388)] {
+        for (i, rows) in [(0, n0 * 132), (1, n1 * 388)] {
             let paths = (load(&format!("merkle{i}")).len() - 32 - rows) / 32;
             data.extend_from_slice(&(paths as u16).to_le_bytes());
         }
@@ -186,6 +195,11 @@ fn price_binary_whir_sections() {
         AccountMeta::new(payer.pubkey(), true),
         AccountMeta::new(address, false),
     ];
+    let close = Instruction {
+        program_id: program,
+        accounts: pair.clone(),
+        data: vec![4],
+    };
     let mut combined = Price::default();
     let mut offset = 0;
     while offset < proof.len() {
@@ -205,7 +219,7 @@ fn price_binary_whir_sections() {
             data,
         });
         if end == proof.len() {
-            packet.push(check(0, 1));
+            packet.push(check(0, if wide { 3 } else { 1 }));
             let mut corrupted = packet.clone();
             *corrupted[0].data.last_mut().unwrap() ^= 1;
             // The last sibling belongs to tree 2, so explicitly test it.
@@ -213,17 +227,17 @@ fn price_binary_whir_sections() {
             let mut fork = vm.clone();
             combined.batch(&mut fork, &keys, &corrupted, false);
             assert_eq!(vm.get_account(&address), fork.get_account(&address));
+            if wide {
+                packet.push(close.clone());
+            }
         }
         combined.batch(&mut vm, &keys, &packet, true);
         offset = end;
     }
-    assert_eq!(&vm.get_account(&address).unwrap().data[36..], proof);
-    let close = Instruction {
-        program_id: program,
-        accounts: pair,
-        data: vec![4],
-    };
-    combined.batch(&mut vm, &[&payer], &[check(1, 3), close], true);
+    if !wide {
+        assert_eq!(&vm.get_account(&address).unwrap().data[36..], proof);
+        combined.batch(&mut vm, &[&payer], &[check(1, 3), close], true);
+    }
     assert_eq!(vm.get_balance(&address).unwrap_or_default(), 0);
     let spent = start - vm.get_balance(&payer.pubkey()).unwrap();
     assert_eq!(spent, 5000 * (combined.packets as u64 + 1));

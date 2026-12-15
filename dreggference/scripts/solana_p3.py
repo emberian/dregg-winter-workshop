@@ -1,10 +1,42 @@
-"""Prepare read-only LiteSVM meter fixtures from p3_wrapper exports."""
+"""Prepare isolated and staged LiteSVM fixtures from public P3 exports."""
 import argparse
-import subprocess
-import p3_transcript
+import json
 from pathlib import Path
+import subprocess
+
 import p3_fold
-import p3_merkle
+import p3_transcript
+
+
+def readings(draws, rows, counts, rate):
+    """Independent polynomial-basis oracle. Derive each subsequent point
+    by squaring, instead of the SBF kernel's shifted-index lookup."""
+    basis = p3_fold.CANTOR[:18] + [0xED78145BCE5F13B5, 0x535ABDF47E23045B, 0x1F495B2FC7C16F0C]
+    for x, prev in zip(basis, [0] + basis[:-1]):
+        assert p3_fold.mul64(x, x) ^ x == prev
+    pos = 768
+    for tree, count in enumerate(counts):
+        width = (8, 24, 24)[tree]
+        assert len(rows[tree]) == count * width * 16
+        start = 24 * (11 + 6 * tree)
+        coins = [int.from_bytes(draws[i:i+24], "little") for i in range(start, start+96, 24)]
+        for q in range(count):
+            idx = int.from_bytes(draws[pos:pos+4], "big")
+            pos += 4
+            assert idx < 1 << (rate + (13, 11, 10)[tree])
+            start = q * 16 * width
+            values = [int.from_bytes(rows[tree][i:i+width], "little")
+                      for i in range(start, start+16*width, width)]
+            x = 0
+            for i, v in enumerate(basis):
+                if idx >> i & 1:
+                    x ^= v
+            coords = []
+            for _ in range((13, 9, 5)[tree]):
+                coords.append(x)
+                x = p3_fold.mul64(x, x) ^ x
+            yield p3_fold.fold(values, coins), coords[::-1]
+    assert pos == len(draws)
 
 
 def export(path, out):
@@ -13,7 +45,7 @@ def export(path, out):
     def read(name):
         return (path / (name + '.bin')).read_bytes()
 
-    # Freeze the two 23/5/4/2 packet shapes while EVM experiments evolve.
+    # Match the 23-variable bit and direct word decisions.
     # cast runs offline. The subject digest covers the complete public packet.
     subject = subprocess.check_output(
         ["cast", "keccak"], input="0x" + read("packet").hex(), text=True)
@@ -22,7 +54,9 @@ def export(path, out):
     wire = bytearray(bytes.fromhex(selector.strip()[2:] + subject.strip()[2:]))
     wire += read("tree0-root") + read("sumcheck")
     assert len(wire) == 1364
-    words = path.name.endswith("-words")
+    rate = json.loads((path / "shape.json").read_text())["log_inverse_rate"]
+    counts = {5: (43, 31, 22), 8: (27, 22, 17)}[rate]
+    words = not (path / "tensor.bin").exists()
     for name, size in p3_transcript.WIRE[2:]:
         if words and name == "tensor":
             continue
@@ -35,20 +69,22 @@ def export(path, out):
             wire += read(f"tree{i}-{part}")
     (out/'decision.bin').write_bytes(wire)
     transcript = (path/'draws.bin').read_bytes()
-    data = p3_fold.payload(path, transcript)
-    p3_fold.check_final(path, data)
-    folded, selectors = zip(*p3_fold.readings(data))
-    trailer = (path/'final-poly.bin').read_bytes()
-    trailer += b''.join(x.to_bytes(24, 'little') for x in folded)
-    trailer += b''.join(x.to_bytes(8, 'little') for row in selectors for x in row)
-    assert len(trailer) == 768+96*24+948*8
-    (out/'fold.bin').write_bytes(data+trailer)
-    frames, parts = p3_merkle.frames(path)
-    for i, (_, n, width) in enumerate(p3_merkle.SHAPE):
-        start = parts[i, 'root']
-        end = parts.get((i+1, 'siblings'), len(frames))
-        frame = frames[start:start+32+n*(width+4)] + frames[parts[i, 'siblings']:end]
-        (out/f'merkle{i}.bin').write_bytes(frame)
+    assert len(transcript) == 768 + 4 * sum(counts)
+    rows = [read(f"tree{i}-rows") for i in range(3)]
+    data = transcript + b"".join(rows)
+    folded, selectors = zip(*readings(transcript, rows, counts, rate))
+    trailer = read("final-poly")
+    trailer += b"".join(x.to_bytes(24, "little") for x in folded)
+    trailer += b"".join(x.to_bytes(8, "little") for row in selectors for x in row)
+    assert len(trailer) == 768 + 24 * sum(counts) + 8 * sum(map(len, selectors))
+    (out/"fold.bin").write_bytes(data+trailer)
+    (out/"profile.bin").write_bytes(bytes([rate, words]))
+    pos = 768
+    for i, n in enumerate(counts):
+        draws = transcript[pos:pos+4*n]
+        pos += 4*n
+        frame = read(f"tree{i}-root") + rows[i] + draws + read(f"tree{i}-siblings")
+        (out/f"merkle{i}.bin").write_bytes(frame)
 
 
 if __name__ == '__main__':

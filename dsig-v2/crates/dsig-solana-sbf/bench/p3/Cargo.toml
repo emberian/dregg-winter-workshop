@@ -18,3 +18,6 @@ pinocchio = { version = "0.12", default-features = false }
 codegen-units = 1
 lto = "fat"
 overflow-checks = false
+
+[features]
+rate8 = []
