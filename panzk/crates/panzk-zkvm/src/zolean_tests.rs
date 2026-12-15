@@ -59,6 +59,28 @@ fn zolean_book_digests_match_lean_emitter() {
     }
 }
 
+#[test]
+fn zolean_r4_prunes_empty_expression_subtrees_but_hashes_port_padding() {
+    use crate::rv64im_gpt::{build_certified_mmap_zolean_env, build_certified_mmap_zolean_witness};
+
+    let object = build_certified_mmap_zolean_env(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let mut witness = build_certified_mmap_zolean_witness(&object, [1; 4]).unwrap();
+    assert_eq!(witness.exprs.len(), 10);
+    let (exec, goal) = witness.execute(&object.env).unwrap();
+    assert_eq!(goal, object.goal_hash);
+    // A depth-four tree skips [10,12) and [12,16). One level and one port remain.
+    assert_eq!(exec.activation_counts[4], 21 + 1 + 1);
+    assert_eq!(exec.activation_counts[6] + exec.activation_counts[7], 10);
+
+    for salt in [[2; 4], [3; 4]] {
+        witness.bus_ports.push(ZoleanBusWitness { salt, ..witness.bus_ports[0].clone() });
+    }
+    let (exec, goal) = witness.execute(&object.env).unwrap();
+    assert_eq!(goal, object.goal_hash);
+    // The fourth port leaf is empty but its hash still enters the public tree.
+    assert_eq!(exec.activation_counts[4], 21 + 1 + 7);
+}
+
 /// `N-1`: a `bvar` or `fvar` index is a full 64-bit word the prover picks. `R_6` used to bound
 /// `index + 1`, so `bvar (2^64 - 1)` wrapped to range `0` and was certified as a closed term, and
 /// `R_10`'s `liftLoose` leaf rule then rewrote it to `bvar 0` (`2^64 - 1 + 1 = 0`): the first two

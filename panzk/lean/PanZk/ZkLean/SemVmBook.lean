@@ -1143,7 +1143,11 @@ def zlBuildTableTreeSrc : SemSrc := SP.region 4 "build_table_tree" 1 do
   let lArg ← SP.or kd lBaseSh
   let rArg ← SP.or kd rBaseSh
   let lPtr ← SP.call isBranch selfId lArg bundlePtr
-  let rPtr ← SP.call isBranch selfId rArg bundlePtr
+  -- Non-port tables certify a dense prefix. Each reached left child starts at
+  -- its parent's index, but the right child may be entirely out of range.
+  -- Port padding contributes to the Merkle root and must still be hashed.
+  let needRight ← SP.or k3 (← SP.ltu rightBase cnt)
+  let rPtr ← SP.call (← SP.and isBranch needRight) selfId rArg bundlePtr
   let brPort ← SP.and isBranch k3
   let (l0, l1, l2, l3) ← SP.hashRead brPort lPtr
   let (r0, r1, r2, r3) ← SP.hashRead brPort rPtr
