@@ -37,8 +37,14 @@ fn quarter_table() -> (super::Public, Vec<Fp>, usize, WhirParams) {
     (public, table, cells, p)
 }
 
-#[test]
-fn public_prefix() {
+// Keep the opening independent of export order and share the expensive proof
+// with the calldata test even when only one of the two tests is selected.
+fn prefix_vectors() -> &'static [Vec<u8>; 2] {
+    static VECTORS: std::sync::OnceLock<[Vec<u8>; 2]> = std::sync::OnceLock::new();
+    VECTORS.get_or_init(build_prefix_vectors)
+}
+
+fn build_prefix_vectors() -> [Vec<u8>; 2] {
     let (public, mut table, cells, p) = quarter_table();
     let n = p.num_vars();
     let relation = Relation::load(Schedule::Quarter);
@@ -57,15 +63,10 @@ fn public_prefix() {
         t.absorb(b"dreggfi/statements", &ctx);
         t
     };
-    let dir = std::env::var_os("JSP2_FIXTURES").map(std::path::PathBuf::from);
-    // Compare to the committed reference independently of test order.
-    assert_eq!(statement.as_slice(), include_bytes!("../../../evm/test/fixtures/jsp2-statement.bin"));
-    if let Some(d) = &dir {
-        std::fs::create_dir_all(d).unwrap();
-    }
+    super::tests::assert_quarter_statement(&statement);
     let mut rng = XofRng::from_seed([37; 32]); // Test vector only.
     let expected = table[..128].to_vec();
-    for (file, honest) in [("jsp2-whir.bin", true), ("jsp2-whir-wrong-io.bin", false)] {
+    [true, false].map(|honest| {
         if !honest {
             table[0] += Fp::ONE;
         }
@@ -88,9 +89,24 @@ fn public_prefix() {
             let paths: usize = proof.rounds.iter().map(|r| r.opening.siblings.len() * 32).sum();
             println!("WHIR cells={cells} n={n} wire={} siblings={paths}", bytes.len());
         }
-        if let Some(d) = &dir {
-            std::fs::write(d.join(file), bytes).unwrap();
-        }
+        bytes
+    })
+}
+
+#[test]
+fn public_prefix() {
+    let [honest, wrong] = prefix_vectors();
+    // Pin the seeded calldata even in a checkout with no generated fixtures.
+    let digest = [
+        0xe2, 0x8b, 0xc6, 0xbb, 0xfb, 0x75, 0x27, 0xca, 0x7a, 0xfa, 0xd6, 0xa8, 0xab, 0x3c, 0x81, 0x16,
+        0x39, 0xf3, 0xb6, 0x9c, 0x02, 0x1a, 0x78, 0xb4, 0x44, 0x48, 0x71, 0x4c, 0x63, 0x3e, 0x3e, 0x5b,
+    ];
+    assert_eq!(keccak256(honest), digest);
+    if let Some(dir) = std::env::var_os("JSP2_FIXTURES") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("jsp2-whir.bin"), honest).unwrap();
+        std::fs::write(dir.join("jsp2-whir-wrong-io.bin"), wrong).unwrap();
     }
 }
 
@@ -182,7 +198,7 @@ fn quarter_calldata_screen() {
     // Split: share D across five rows, then A*D. Split chi into AND and XOR.
     let direct = [(c, 5), (a, 3), (a, 3)];
     let split = [(c, 5), (c, 2), (a, 2), (a, 2), (a, 2)];
-    let opening = include_bytes!("../../../evm/test/fixtures/jsp2-whir.bin");
+    let opening = &prefix_vectors()[0];
     let gas = |byte: &u8| if *byte == 0 { 10usize } else { 40 };
     let fixed = 21_000 + opening.iter().map(gas).sum::<usize>();
     const TARGET: usize = 4_456_311; // COMPARISON.md, SEAL self-submitted transfer

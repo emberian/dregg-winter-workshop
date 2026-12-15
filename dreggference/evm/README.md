@@ -3,7 +3,7 @@
 ## Publishing a note
 
 For a wallet depositing one note, call `depositEthAndCommit` or
-`depositErc20AndCommit` on a vault that supports these selectors. The parameters
+`depositErc20AndCommit`. The parameters
 match `depositEth` and `depositErc20`. The result is `(leafIndex, cm, root)`.
 The root covers the new note and every earlier pending leaf. Both paths use
 the same deposit logic and the same depth-16 frontier as the lazy calls.
@@ -13,7 +13,7 @@ last one. Flush a partial group immediately. A count threshold alone leaves
 the last user waiting indefinitely. The contract has no timer that sends a
 transaction. This also matters for leaves appended by spends and sweeps.
 
-For lazy deposits or older vaults, recover the note commitment from the logs
+For lazy deposits, recover the note commitment from the logs
 even if the note has no path yet. Use a published snapshot whose leaf count
 is **greater** than the note's zero-based index. If none exists, any funded
 account can call `commitRoot()`. Use the actual snapshot and its logged prefix
@@ -244,8 +244,7 @@ In PikkuFold a scalar unrolled convolution with delayed modular reductions
 already took the n28 fixture to 13,165,563 gas. Packing two 49-bit coefficients
 128 bits apart saved the remaining 215,825. The emitted runtime shrank from
 17,294 to 16,740 B. [Arithmetic checks](../lean/Dreggference/Evm/PikkuFoldMulKat.lean)
-cover 64 basis pairs and two dense cases. This is a verifier update in the
-repository. Existing deployments retain their old code.
+cover 64 basis pairs and two dense cases.
 
 The tree probe checks the original 48-byte root and took 9,983,226 gas as a
 standalone Osaka Anvil transaction. It still consumes expanded records and
@@ -291,10 +290,21 @@ pair of tables sampled together.
 
 ## Replaying the checks
 
-From the repository root with the WHIR fixtures available locally, run
+Contract bytecode and binary proofs are local build outputs. From the
+repository root, generate the contracts, the four PikkuFold cases and
+the seven JSP2 inputs before running the corresponding Foundry suites.
 
 ```sh
 (cd dreggference/lean && lake exe emit-dreggfi-evm)
+DSIG_THREADS=2 cargo run --locked --profile test -j2 -p dsig-lattice-pcs --example emit_pikkufold_keccak_kats
+JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --locked -j2 -p dreggference-wire --features evm-fixtures,evm-whir-fixtures --lib -- jsp2_whir::public_prefix evm_joinsplit::tests::quarter_opening --test-threads=1
+```
+
+For the separate WHIR suite, see
+[the generator](../../dsig-v2/crates/dsig-whir/examples/evm_whir_fixtures.rs).
+With those fixtures available locally, run
+
+```sh
 (cd dreggference/evm && forge test --match-path 'test/DreggFi*.t.sol')
 (cd dreggference/evm && forge test --match-path test/WhirKeccakEvmBench.t.sol -vv)
 cargo run --release -p dsig-slab --example keccak_mix --features dsig-binfield/opcount,dsig-field/opcount

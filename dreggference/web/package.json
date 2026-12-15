@@ -4,7 +4,9 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "predev": "npm run build:wasm",
     "dev": "vite",
+    "prebuild": "npm run build:wasm",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "build:wasm": "bash scripts/build-wasm.sh",

@@ -54,8 +54,9 @@ fn write_kat(dir: &PathBuf, name: &str, vk: &[u8; 32], stmt: &[u8; 32], env: &[u
 }
 
 fn main() {
-    let out_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../dreggference/evm/artifacts/kats");
+    let out_dir = std::env::args_os().nth(1).map(PathBuf::from).unwrap_or_else(|| {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../dreggference/evm/artifacts/kats")
+    });
     fs::create_dir_all(&out_dir).unwrap();
 
     // 1. Standard128 LRP (kappa = 4, v_rings = 4, 4,096 dense ternary weights, real Ajtai commitment)
