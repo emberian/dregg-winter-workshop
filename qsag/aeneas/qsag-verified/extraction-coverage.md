@@ -5,27 +5,27 @@ The analysis is lexical. Statuses are defined in the script docstring.
 
 | Status | Functions |
 |---|---|
-| direct | 82 |
-| direct-lexical | 56 |
-| reached | 36 |
+| direct | 75 |
+| direct-lexical | 58 |
+| reached | 40 |
 | spec-welded | 0 |
-| proof-only | 13 |
+| proof-only | 14 |
 | test-only | 8 |
 | unreferenced | 2 |
 | **total** | **197** |
 
 `pub fn`s with no definition in `Funs.lean`: 0.
 
-## direct (82)
+## direct (75)
 
 | Function | Production call sites | First |
 |---|---|---|
 | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::new_validated` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:1633` |
 | `qsag_verified::authenticated_belt::custodian_ack_tag` | 4 | `crates/qsag-quorum/src/access.rs:480` |
 | `qsag_verified::authenticated_belt::wal_receipt_tag` | 2 | `crates/qsag-quorum/src/quorum_jorts.rs:1653` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::is_wal_poisoned` | 4 | `crates/qsag-core/src/belt_latch.rs:1004` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::new_empty` | 1 | `crates/qsag-core/src/belt_latch.rs:1101` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::recover` | 2 | `crates/qsag-core/src/belt_latch.rs:1113` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::is_wal_poisoned` | 4 | `crates/qsag-core/src/belt_latch.rs:1245` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::new_empty` | 2 | `crates/qsag-core/src/belt_latch.rs:396` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::recover` | 3 | `crates/qsag-core/src/belt_latch.rs:398` |
 | `qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::new_sealed` | 1 | `crates/qsag-cred/src/threshold_mldsa.rs:2050` |
 | `qsag_verified::cred_and_hd_guards::check_mldsa44_norm_bounds` | 3 | `crates/qsag-cred/src/fips204_ntt.rs:934` |
 | `qsag_verified::cred_and_hd_guards::check_mldsa65_norm_bounds` | 3 | `crates/qsag-cred/src/fips204_ntt.rs:935` |
@@ -38,44 +38,37 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::fips205::fips205_wots_checksum` | 1 | `crates/qsag-core/src/fips205.rs:1151` |
 | `qsag_verified::fips205::tsw_canonical_target_sum` | 1 | `crates/qsag-core/src/tsw_baggy.rs:498` |
 | `qsag_verified::fips205::tsw_check_target_sum` | 2 | `crates/qsag-core/src/tsw_baggy.rs:580` |
-| `qsag_verified::goldilocks::goldilocks_add` | 1 | `crates/qsag-core/src/field/goldilocks.rs:202` |
-| `qsag_verified::goldilocks::goldilocks_canon` | 1 | `crates/qsag-core/src/field/goldilocks.rs:111` |
-| `qsag_verified::goldilocks::goldilocks_ext2_add` | 1 | `crates/qsag-core/src/field/goldilocks.rs:459` |
-| `qsag_verified::goldilocks::goldilocks_ext2_mul` | 1 | `crates/qsag-core/src/field/goldilocks.rs:484` |
-| `qsag_verified::goldilocks::goldilocks_ext2_neg` | 1 | `crates/qsag-core/src/field/goldilocks.rs:475` |
-| `qsag_verified::goldilocks::goldilocks_ext2_sub` | 1 | `crates/qsag-core/src/field/goldilocks.rs:467` |
+| `qsag_verified::goldilocks::goldilocks_ext2_add` | 1 | `crates/qsag-core/src/field/goldilocks.rs:455` |
+| `qsag_verified::goldilocks::goldilocks_ext2_mul` | 1 | `crates/qsag-core/src/field/goldilocks.rs:480` |
+| `qsag_verified::goldilocks::goldilocks_ext2_neg` | 1 | `crates/qsag-core/src/field/goldilocks.rs:471` |
+| `qsag_verified::goldilocks::goldilocks_ext2_sub` | 1 | `crates/qsag-core/src/field/goldilocks.rs:463` |
 | `qsag_verified::goldilocks::goldilocks_from_canonical` | 1 | `crates/qsag-core/src/field/goldilocks.rs:62` |
-| `qsag_verified::goldilocks::goldilocks_inv` | 1 | `crates/qsag-core/src/field/goldilocks.rs:286` |
-| `qsag_verified::goldilocks::goldilocks_inv_or_zero` | 1 | `crates/qsag-core/src/field/goldilocks.rs:271` |
-| `qsag_verified::goldilocks::goldilocks_mul` | 1 | `crates/qsag-core/src/field/goldilocks.rs:228` |
-| `qsag_verified::goldilocks::goldilocks_neg` | 1 | `crates/qsag-core/src/field/goldilocks.rs:220` |
-| `qsag_verified::goldilocks::goldilocks_pow7` | 2 | `crates/qsag-accel/src/poseidon2.rs:84` |
-| `qsag_verified::goldilocks::goldilocks_reduce128` | 1 | `crates/qsag-core/src/field/goldilocks.rs:131` |
-| `qsag_verified::goldilocks::goldilocks_square` | 1 | `crates/qsag-core/src/field/goldilocks.rs:236` |
-| `qsag_verified::goldilocks::goldilocks_sub` | 1 | `crates/qsag-core/src/field/goldilocks.rs:211` |
+| `qsag_verified::goldilocks::goldilocks_inv` | 1 | `crates/qsag-core/src/field/goldilocks.rs:282` |
+| `qsag_verified::goldilocks::goldilocks_inv_or_zero` | 1 | `crates/qsag-core/src/field/goldilocks.rs:267` |
+| `qsag_verified::keccak::Shake256Sponge::new_shake256` | 1 | `crates/qsag-addr/src/lib.rs:775` |
 | `qsag_verified::keccak::cshake256_32` | 1 | `crates/qsag-core/src/baggy.rs:1446` |
-| `qsag_verified::keccak::keccak_f1600` | 5 | `crates/qsag-accel/src/keccak.rs:10` |
-| `qsag_verified::keccak::keccak_f1600_round` | 1 | `crates/qsag-accel/src/keccak.rs:17` |
-| `qsag_verified::keccak::shake256_32` | 1 | `crates/qsag-addr/src/lib.rs:1132` |
-| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::new` | 2 | `crates/qsag-policy/src/guard.rs:720` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_poisoned` | 9 | `crates/qsag-core/src/rss256.rs:1677` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::new_clean` | 4 | `crates/qsag-core/src/rss256.rs:1614` |
+| `qsag_verified::keccak::keccak_f1600` | 6 | `crates/qsag-accel/src/keccak.rs:11` |
+| `qsag_verified::keccak::keccak_f1600_round` | 1 | `crates/qsag-accel/src/keccak.rs:135` |
+| `qsag_verified::keccak::shake256_32` | 1 | `crates/qsag-addr/src/lib.rs:1242` |
+| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::new` | 2 | `crates/qsag-policy/src/guard.rs:730` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_poisoned` | 9 | `crates/qsag-core/src/rss256.rs:1688` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::new_clean` | 4 | `crates/qsag-core/src/rss256.rs:1625` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::new_enrolled` | 1 | `crates/qsag-core/src/baggy.rs:1474` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::from_digest_verified` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:311` |
 | `qsag_verified::pants_and_quorum_guards::validate_belt_quorum_config` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:1400` |
-| `qsag_verified::pants_and_quorum_guards::verified_wotsc256_extract_digits` | 1 | `crates/qsag-core/src/wots_c.rs:80` |
-| `qsag_verified::pants_and_quorum_guards::verified_wotsc256_verify_sum` | 1 | `crates/qsag-core/src/wots_c.rs:79` |
+| `qsag_verified::pants_and_quorum_guards::verified_wotsc256_extract_digits` | 3 | `crates/qsag-core/src/wots_c.rs:80` |
+| `qsag_verified::pants_and_quorum_guards::verified_wotsc256_verify_sum` | 3 | `crates/qsag-core/src/wots_c.rs:79` |
 | `qsag_verified::policy_and_addr::IntentAddressVersion::from_u8` | 1 | `crates/qsag-addr/src/lib.rs:53` |
-| `qsag_verified::policy_and_addr::IntentIdentityKind::from_u8` | 1 | `crates/qsag-addr/src/lib.rs:161` |
-| `qsag_verified::policy_and_addr::IntentSuiteTag::from_u16` | 2 | `crates/qsag-addr/src/lib.rs:88` |
+| `qsag_verified::policy_and_addr::IntentIdentityKind::from_u8` | 1 | `crates/qsag-addr/src/lib.rs:165` |
+| `qsag_verified::policy_and_addr::IntentSuiteTag::from_u16` | 4 | `crates/qsag-addr/src/lib.rs:91` |
 | `qsag_verified::policy_and_addr::StatefulVelocityGuard::new_window` | 4 | `crates/qsag-policy/src/durable.rs:684` |
-| `qsag_verified::policy_and_addr::check_hybrid_domain_framing` | 1 | `crates/qsag-addr/src/lib.rs:689` |
-| `qsag_verified::policy_and_addr::checked_velocity_spend` | 2 | `crates/qsag-policy/src/guard.rs:453` |
-| `qsag_verified::policy_and_addr::decode_intent_128` | 1 | `crates/qsag-addr/src/lib.rs:418` |
-| `qsag_verified::policy_and_addr::derive_hybrid_transcript_digest` | 1 | `crates/qsag-addr/src/lib.rs:710` |
-| `qsag_verified::policy_and_addr::encode_intent_128` | 1 | `crates/qsag-addr/src/lib.rs:240` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::new_round1_committed` | 1 | `crates/qsag-core/src/rss256.rs:2703` |
-| `qsag_verified::rss_cut_session::compute_rss_mask_commitment` | 2 | `crates/qsag-core/src/rss256.rs:2697` |
+| `qsag_verified::policy_and_addr::check_hybrid_domain_framing` | 1 | `crates/qsag-addr/src/lib.rs:710` |
+| `qsag_verified::policy_and_addr::checked_velocity_spend` | 2 | `crates/qsag-policy/src/guard.rs:463` |
+| `qsag_verified::policy_and_addr::decode_intent_128` | 1 | `crates/qsag-addr/src/lib.rs:422` |
+| `qsag_verified::policy_and_addr::derive_hybrid_transcript_digest` | 1 | `crates/qsag-addr/src/lib.rs:741` |
+| `qsag_verified::policy_and_addr::encode_intent_128` | 1 | `crates/qsag-addr/src/lib.rs:244` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::new_round1_committed` | 1 | `crates/qsag-core/src/rss256.rs:2714` |
+| `qsag_verified::rss_cut_session::compute_rss_mask_commitment` | 2 | `crates/qsag-core/src/rss256.rs:2708` |
 | `qsag_verified::threshold::EpochLatch::acquire_or_retry` | 1 | `crates/qsag-core/src/tsw_baggy.rs:984` |
 | `qsag_verified::threshold::EpochLatch::from_cursor` | 2 | `crates/qsag-core/src/tsw_baggy.rs:982` |
 | `qsag_verified::threshold::EpochLatch::key_epoch_id` | 1 | `crates/qsag-cred/src/threshold_mldsa.rs:2292` |
@@ -86,11 +79,11 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::threshold::rss_party_and_local` | 1 | `crates/qsag-core/src/keccak_mpc/rss_cluster.rs:142` |
 | `qsag_verified::threshold::rss_reconstruct` | 1 | `crates/qsag-core/src/keccak_mpc/rss_custody.rs:528` |
 | `qsag_verified::threshold::shamir_eval_poly_gf256` | 1 | `crates/qsag-core/src/field/tower.rs:298` |
-| `qsag_verified::threshold::shamir_eval_poly_goldilocks` | 1 | `crates/qsag-core/src/field/goldilocks.rs:591` |
+| `qsag_verified::threshold::shamir_eval_poly_goldilocks` | 1 | `crates/qsag-core/src/field/goldilocks.rs:587` |
 | `qsag_verified::threshold::shamir_lagrange_at_zero_gf256` | 1 | `crates/qsag-core/src/preprocessing/coins_and_openings.rs:431` |
 | `qsag_verified::threshold::shamir_lagrange_at_zero_goldilocks` | 1 | `crates/qsag-core/src/preprocessing/coins_and_openings.rs:576` |
 | `qsag_verified::threshold::shamir_lagrange_weight_zero_gf256` | 1 | `crates/qsag-core/src/field/tower.rs:323` |
-| `qsag_verified::threshold::shamir_lagrange_weight_zero_goldilocks` | 1 | `crates/qsag-core/src/field/goldilocks.rs:629` |
+| `qsag_verified::threshold::shamir_lagrange_weight_zero_goldilocks` | 1 | `crates/qsag-core/src/field/goldilocks.rs:625` |
 | `qsag_verified::threshold::shamir_validate_points_gf256` | 1 | `crates/qsag-core/src/preprocessing/coins_and_openings.rs:208` |
 | `qsag_verified::tower::ct_eq_bytes32` | 10 | `crates/qsag-quorum/src/quorum_jorts.rs:405` |
 | `qsag_verified::tower::embed_gf256_to_tower128` | 1 | `crates/qsag-core/src/field/tower.rs:213` |
@@ -103,7 +96,7 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::tower::tower128_add` | 1 | `crates/qsag-core/src/field/tower.rs:234` |
 | `qsag_verified::tower::tower128_mul` | 2 | `crates/qsag-core/src/field/tower.rs:53` |
 
-## direct-lexical (56)
+## direct-lexical (58)
 
 | Function | Production call sites | First |
 |---|---|---|
@@ -119,24 +112,26 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::q` | 2 | `crates/qsag-quorum/src/quorum_jorts.rs:1949` |
 | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::record_custodian_ack` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:2005` |
 | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::step` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:1661` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::bind` | 2 | `crates/qsag-core/src/belt_latch.rs:1085` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::capacity_limit` | 3 | `crates/qsag-core/src/belt_latch.rs:1078` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::has_in_flight` | 2 | `crates/qsag-core/src/belt_latch.rs:1171` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::in_flight` | 1 | `crates/qsag-core/src/belt_latch.rs:1222` |
-| `qsag_verified::belt_latch_kernel::BeltLatchKernel::next_epoch` | 3 | `crates/qsag-core/src/belt_latch.rs:1181` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::bind` | 3 | `crates/qsag-core/src/belt_latch.rs:406` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::capacity_limit` | 3 | `crates/qsag-core/src/belt_latch.rs:1322` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::has_in_flight` | 3 | `crates/qsag-core/src/belt_latch.rs:415` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::in_flight` | 2 | `crates/qsag-core/src/belt_latch.rs:416` |
+| `qsag_verified::belt_latch_kernel::BeltLatchKernel::next_epoch` | 4 | `crates/qsag-core/src/belt_latch.rs:414` |
 | `qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::abort_in_place` | 1 | `crates/qsag-cred/src/threshold_mldsa.rs:2029` |
 | `qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::attempt` | 1 | `crates/qsag-cred/src/threshold_mldsa.rs:2085` |
 | `qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::session_id` | 2 | `crates/qsag-cred/src/threshold_mldsa.rs:2084` |
 | `qsag_verified::cred_and_hd_guards::MlDsaReleaseGate::try_release_z_share_into` | 1 | `crates/qsag-cred/src/threshold_mldsa.rs:2082` |
-| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::absorb_opening` | 1 | `crates/qsag-policy/src/guard.rs:722` |
-| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::verify_once` | 1 | `crates/qsag-policy/src/guard.rs:724` |
-| `qsag_verified::opening_guard::OpeningReleasePermit::session_id` | 1 | `crates/qsag-policy/src/guard.rs:742` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::authorize_open` | 1 | `crates/qsag-quorum/src/party_node.rs:1627` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_unverified` | 1 | `crates/qsag-quorum/src/party_node.rs:1047` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::pending_relations` | 1 | `crates/qsag-quorum/src/party_node.rs:1047` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::record_check_result` | 3 | `crates/qsag-core/src/rss256.rs:1692` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::stage_relations` | 1 | `crates/qsag-quorum/src/party_node.rs:1188` |
-| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::step` | 2 | `crates/qsag-core/src/rss256.rs:2749` |
+| `qsag_verified::keccak::Shake256Sponge::absorb` | 7 | `crates/qsag-addr/src/lib.rs:776` |
+| `qsag_verified::keccak::Shake256Sponge::squeeze` | 1 | `crates/qsag-addr/src/lib.rs:784` |
+| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::absorb_opening` | 1 | `crates/qsag-policy/src/guard.rs:732` |
+| `qsag_verified::opening_guard::ConsumingOpeningGuard2Lane::verify_once` | 1 | `crates/qsag-policy/src/guard.rs:734` |
+| `qsag_verified::opening_guard::OpeningReleasePermit::session_id` | 1 | `crates/qsag-policy/src/guard.rs:752` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::authorize_open` | 1 | `crates/qsag-quorum/src/party_node.rs:1637` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::is_unverified` | 1 | `crates/qsag-quorum/src/party_node.rs:1057` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::pending_relations` | 1 | `crates/qsag-quorum/src/party_node.rs:1057` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::record_check_result` | 3 | `crates/qsag-core/src/rss256.rs:1703` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::stage_relations` | 1 | `crates/qsag-quorum/src/party_node.rs:1198` |
+| `qsag_verified::pants_and_quorum_guards::VerifiedRssPoisonLatch::step` | 2 | `crates/qsag-core/src/rss256.rs:2760` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::authorize_ancestor_derivation` | 2 | `crates/qsag-core/src/baggy.rs:1492` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::expected_static_child_root` | 1 | `crates/qsag-core/src/baggy.rs:1489` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWaistbandRootGuard::has_locked_codeword` | 1 | `crates/qsag-core/src/baggy.rs:1495` |
@@ -146,25 +141,25 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::digits` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:306` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::validated_digest` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:312` |
 | `qsag_verified::pants_and_quorum_guards::VerifiedWotsC256Guard::verified_sum` | 1 | `crates/qsag-quorum/src/quorum_jorts.rs:312` |
-| `qsag_verified::policy_and_addr::IntentSuiteTag::expected_identity_kind` | 1 | `crates/qsag-addr/src/lib.rs:139` |
+| `qsag_verified::policy_and_addr::IntentSuiteTag::expected_identity_kind` | 1 | `crates/qsag-addr/src/lib.rs:143` |
 | `qsag_verified::policy_and_addr::IntentSuiteTag::to_u16` | 5 | `crates/qsag-addr/src/lib.rs:66` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::authority_pin` | 2 | `crates/qsag-policy/src/guard.rs:124` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::authority_pin` | 2 | `crates/qsag-policy/src/guard.rs:173` |
 | `qsag_verified::policy_and_addr::StatefulVelocityGuard::authorize_spend` | 5 | `crates/qsag-policy/src/durable.rs:686` |
 | `qsag_verified::policy_and_addr::StatefulVelocityGuard::cap_units` | 6 | `crates/qsag-policy/src/durable.rs:155` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::last_nonce` | 2 | `crates/qsag-policy/src/guard.rs:126` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::policy_pin` | 2 | `crates/qsag-policy/src/guard.rs:123` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::rotate_window` | 2 | `crates/qsag-policy/src/guard.rs:301` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::spent_units` | 5 | `crates/qsag-policy/src/guard.rs:127` |
-| `qsag_verified::policy_and_addr::StatefulVelocityGuard::window_id` | 5 | `crates/qsag-policy/src/guard.rs:121` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::advance_round2_chi` | 1 | `crates/qsag-core/src/rss256.rs:2730` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::advance_round3_verify_consistency` | 1 | `crates/qsag-core/src/rss256.rs:2738` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::is_consistency_verified` | 1 | `crates/qsag-core/src/rss256.rs:2741` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::is_poisoned` | 3 | `crates/qsag-core/src/rss256.rs:1677` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::phase` | 1 | `crates/qsag-core/src/rss256.rs:2742` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::session_id` | 1 | `crates/qsag-core/src/rss256.rs:2743` |
-| `qsag_verified::rss_cut_session::RssCutGateSession::step` | 1 | `crates/qsag-core/src/rss256.rs:2749` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::last_nonce` | 2 | `crates/qsag-policy/src/guard.rs:175` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::policy_pin` | 2 | `crates/qsag-policy/src/guard.rs:172` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::rotate_window` | 2 | `crates/qsag-policy/src/guard.rs:313` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::spent_units` | 5 | `crates/qsag-policy/src/guard.rs:176` |
+| `qsag_verified::policy_and_addr::StatefulVelocityGuard::window_id` | 5 | `crates/qsag-policy/src/guard.rs:170` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::advance_round2_chi` | 1 | `crates/qsag-core/src/rss256.rs:2741` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::advance_round3_verify_consistency` | 1 | `crates/qsag-core/src/rss256.rs:2749` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::is_consistency_verified` | 1 | `crates/qsag-core/src/rss256.rs:2752` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::is_poisoned` | 3 | `crates/qsag-core/src/rss256.rs:1688` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::phase` | 1 | `crates/qsag-core/src/rss256.rs:2753` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::session_id` | 1 | `crates/qsag-core/src/rss256.rs:2754` |
+| `qsag_verified::rss_cut_session::RssCutGateSession::step` | 1 | `crates/qsag-core/src/rss256.rs:2760` |
 
-## reached (36)
+## reached (40)
 
 | Function | Reached from | Edge |
 |---|---|---|
@@ -177,11 +172,15 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::fips205::fips205_f` | `qsag_verified::fips205::fips205_wots_chain` | definite |
 | `qsag_verified::fips205::wots_checksum_base16` | `qsag_verified::fips205::fips205_wots_checksum` | definite |
 | `qsag_verified::fips205::wots_extract_base16_digits` | `qsag_verified::fips205::fips205_wots_checksum` | definite |
-| `qsag_verified::keccak::Shake256Sponge::absorb` | `qsag_verified::authenticated_belt::custodian_ack_tag` | lexical |
+| `qsag_verified::goldilocks::goldilocks_add` | `qsag_verified::goldilocks::goldilocks_ext2_add` | definite |
+| `qsag_verified::goldilocks::goldilocks_canon` | `qsag_verified::goldilocks::goldilocks_inv_or_zero` | definite |
+| `qsag_verified::goldilocks::goldilocks_mul` | `qsag_verified::goldilocks::goldilocks_ext2_mul` | definite |
+| `qsag_verified::goldilocks::goldilocks_neg` | `qsag_verified::goldilocks::goldilocks_ext2_neg` | definite |
+| `qsag_verified::goldilocks::goldilocks_reduce128` | `qsag_verified::goldilocks::goldilocks_mul` | definite |
+| `qsag_verified::goldilocks::goldilocks_square` | `qsag_verified::goldilocks::goldilocks_inv_or_zero` | definite |
+| `qsag_verified::goldilocks::goldilocks_sub` | `qsag_verified::goldilocks::goldilocks_ext2_mul` | definite |
 | `qsag_verified::keccak::Shake256Sponge::finalize` | `qsag_verified::keccak::Shake256Sponge::squeeze` | lexical |
 | `qsag_verified::keccak::Shake256Sponge::new_cshake256` | `qsag_verified::keccak::cshake256_32` | definite |
-| `qsag_verified::keccak::Shake256Sponge::new_shake256` | `qsag_verified::authenticated_belt::custodian_ack_tag` | definite |
-| `qsag_verified::keccak::Shake256Sponge::squeeze` | `qsag_verified::authenticated_belt::custodian_ack_tag` | lexical |
 | `qsag_verified::pants_and_quorum_guards::BeltQuorumCore::ack_count` | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::ack_count` | lexical |
 | `qsag_verified::pants_and_quorum_guards::BeltQuorumCore::authorize_shares` | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::authorize_shares` | lexical |
 | `qsag_verified::pants_and_quorum_guards::BeltQuorumCore::bound_epoch` | `qsag_verified::authenticated_belt::VerifiedBeltQuorumGuard::propose_or_retry_epoch` | lexical |
@@ -205,7 +204,7 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::tower::gf16_add` | `qsag_verified::tower::gf256_mul` | definite |
 | `qsag_verified::tower::gf256_frobenius_residual` | `qsag_verified::tower::gf256_is_boolean_frobenius` | definite |
 
-## proof-only (13)
+## proof-only (14)
 
 | Function | Lean welds | Lean proofs | Crate tests | Same-named production fns |
 |---|---|---|---|---|
@@ -214,6 +213,7 @@ The analysis is lexical. Statuses are defined in the script docstring.
 | `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::open_local_residual` | 0 | 1 | 1 | 0 |
 | `qsag_verified::cred_and_hd_guards::HdCommittedZeroTest::verify_peer_opening` | 0 | 1 | 1 | 0 |
 | `qsag_verified::cred_and_hd_guards::toprf_majority_of_3_goldilocks` | 0 | 1 | 1 | 0 |
+| `qsag_verified::goldilocks::goldilocks_pow7` | 0 | 1 | 2 | 0 |
 | `qsag_verified::pants_and_quorum_guards::BeltQuorumCore::step` | 0 | 2 | 1 | 0 |
 | `qsag_verified::threshold::dkg_beaver_frobenius_eval_gf256` | 0 | 1 | 1 | 0 |
 | `qsag_verified::threshold::dkg_verify_shamir_2of3_key_bit_gf256` | 0 | 1 | 1 | 0 |

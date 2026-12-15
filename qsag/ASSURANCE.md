@@ -4,17 +4,32 @@ QSAG combines SLH-DSA and ML-DSA signing, threshold custody, pure-quintic Hem pr
 
 ## Formal evidence
 
-The runtime audits count project declarations by owning module and separately check generated kernel constants and dependencies. Each comparator replays the statements and definitions in its own manifest. The challenges import library definitions. A successful replay establishes agreement on those statements under the permitted axioms. It does not independently specify the protocol.
+Use three checks for three different questions. The source gate checks module reachability and proof-source policy. Each built audit walks declaration dependencies and checks its axiom allowlist (`propext` and `Quot.sound`). Each comparator replays the selected statements and definitions in its manifest. The challenges import the library definitions, so the replay relies on the reviewed specification.
 
-| Package | Project modules | Project declarations (theorems) | Kernel constants checked | Challenge theorems / definitions | Paranoid kernels accepting |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| [Protocol library](lean/comparator.json) | 367 | 38,967 (18,187) | 134,362 | 132 / 6 | 6 / 6 |
-| [Custody MIR](aeneas/lean/comparator.json) | 46 | 2,327 (1,026) | 14,456 | 68 / 21 | 6 / 6 |
-| [WHIR MIR](aeneas/lean-whir/comparator.json) | 14 | 707 (461) | 6,771 | 141 / 19 | 6 / 6 |
+| Package | Challenge theorems / definitions | Compiled dependency audit |
+| --- | ---: | --- |
+| [Protocol library](lean/comparator.json) | 132 / 6 | [audit-axioms](lean/AuditAxiomsMain.lean) |
+| [Custody MIR](aeneas/lean/comparator.json) | 68 / 21 | [audit-mir-axioms](aeneas/lean/AuditMirAxiomsMain.lean) |
+| [WHIR MIR](aeneas/lean-whir/comparator.json) | 141 / 19 | [audit-whir-mir-axioms](aeneas/lean-whir/AuditWhirMirAxiomsMain.lean) |
 
-The policy scan covers 465 source files and finds all 367 protocol modules reachable from the top-level imports. The permitted axioms are `propext` and `Quot.sound`. The MIR totals include extracted declarations. Their kernel counts include transitive dependencies shared between the packages. The protocol inventory checks the proof modules and separately reports tactic infrastructure. [Protocol audit](lean/AuditAxioms.lean) · [MIR audit](aeneas/lean/AuditMirAxioms.lean) · [WHIR audit](aeneas/lean-whir/AuditWhirMirAxioms.lean)
+Run the lightweight checks in this directory to count the current sources, check imports, compare hashes with the extraction record and verify the call-site inventory.
 
-The custody extraction contains 197 public Rust functions across 12 modules. The lexical call-site inventory records 82 direct calls, 56 method-name matches and 36 functions transitively reached from those entry points (**174 / 197 = 88.3%** production-called), alongside 13 proof-only, 8 test-only and 2 unreferenced functions, with zero functions lacking an extracted definition. In the separate WHIR package, an anchored theorem statement mentions each of the 86 extracted functions. Individual theorem statements specify the strength of each link. [Call-site inventory](aeneas/qsag-verified/extraction-coverage.md) · [WHIR specification proofs](aeneas/lean-whir/QsagWhirSpecWeld.lean)
+```sh
+python3 scripts/check_lean_policy.py
+python3 aeneas/lean/check_audit_coverage.py
+python3 scripts/check_extraction_provenance.py
+python3 scripts/gen_extraction_coverage.py --check
+```
+
+For current compiled declaration counts and kernel results, follow the [standalone build, runtime audit and comparator jobs](.github/workflows/ci.yml#L239). Source checks alone establish none of these results.
+
+The [custody call-site inventory](aeneas/qsag-verified/extraction-coverage.md) classifies public Rust functions by textual references. A method-name match can overestimate reachability. A proof about one function requires a separate correspondence argument to cover another implementation. The [WHIR gate](aeneas/lean-whir/QsagWhirSpecWeld.lean#L19) requires all 86 extracted symbols to appear in theorem statements that also mention canonical QSAG definitions. Read each statement to see what it proves.
+
+### What a public committee verification establishes
+
+The [CLI](crates/qsag-cli/src/agg.rs#L928) takes an expected committee, message, sponge profile and signer-count policy from the caller. The [public verifier](crates/qsag-agg/src/hem_quintic.rs#L440) rebuilds the statement and dispatches to the corresponding WHIR implementation. Its [committee check](crates/qsag-agg/src/sig.rs#L2407) requires distinct active keys with the same signature profile. For regional aggregation the caller supplies the [policy registry](crates/qsag-agg/src/recursive.rs#L722). The application must authenticate which roster and thresholds apply.
+
+The [MIR header theorem](aeneas/lean-whir/QsagWhirVerified/ProtocolWeld.lean#L297) proves accepted profile, count and length conditions. The [stage theorem](aeneas/lean-whir/QsagWhirVerified/ProtocolWeld.lean#L361) combines the bridge and two evaluation checks with premises about witnesses, queried cosets and the remaining stages. The [public proof budget](lean/Qsag/Protocol/Aggregation/PublicHemQuintic128.lean#L274) bounds an error formula. Applying the [false-acceptance reduction](lean/Qsag/Protocol/Aggregation/PublicHemQuintic128.lean#L448) additionally requires the stated relation, root-consistency and collision premises. A complete argument from accepted CLI bytes to authorized signers would also have to connect the parser, transcript, schedule and caller policy to those premises.
 
 ## Implementation assurance matrix
 
