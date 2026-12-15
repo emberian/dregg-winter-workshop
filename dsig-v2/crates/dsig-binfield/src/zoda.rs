@@ -853,15 +853,14 @@ fn prove_zoda_at_point_inner(
     ))
 }
 
-fn verify_zoda_at_point_inner(
+fn verified_query_indices(
     plan: &TensorZodaPlan,
-    com: &ZodaCommitment,
     r_row: &[BinExt],
     r_col: &[BinExt],
     proof: &ZodaSampleProof,
     absorb_point: bool,
     t: &mut BinTranscript,
-) -> Result<BinExt, ZodaError> {
+) -> Result<(Vec<usize>, Vec<usize>), ZodaError> {
     let nr = plan.rows();
     let nc = plan.cols();
     if proof.y_r.len() != nr || proof.w_r_prime.len() != nc {
@@ -889,6 +888,23 @@ fn verify_zoda_at_point_inner(
     let row_indices = draw_unique_samples(plan.sample_rows, hr, t);
     let col_indices = draw_unique_samples(plan.sample_cols, hc, t);
 
+    Ok((row_indices, col_indices))
+}
+
+fn verify_zoda_at_point_inner(
+    plan: &TensorZodaPlan,
+    com: &ZodaCommitment,
+    r_row: &[BinExt],
+    r_col: &[BinExt],
+    proof: &ZodaSampleProof,
+    absorb_point: bool,
+    t: &mut BinTranscript,
+) -> Result<BinExt, ZodaError> {
+    let (row_indices, col_indices) = verified_query_indices(plan, r_row, r_col, proof, absorb_point, t)?;
+    let nr = plan.rows();
+    let nc = plan.cols();
+    let hr = plan.row_vars + plan.log_inv_rate_r;
+    let hc = plan.col_vars + plan.log_inv_rate_c;
     if proof.x_rows.len() != row_indices.len()
         || proof.y_cols.len() != col_indices.len()
         || proof.x_rows.iter().any(|r| r.len() != nc)
@@ -1014,6 +1030,9 @@ pub fn reconstruct_from_cols(
     }
     Ok(data)
 }
+
+#[cfg(test)]
+mod intersection;
 
 #[cfg(test)]
 mod tests {

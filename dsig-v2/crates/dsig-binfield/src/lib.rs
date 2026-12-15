@@ -18,6 +18,7 @@ pub mod accounting;
 pub mod clmul;
 pub mod cosnark_zoda;
 pub mod ext;
+pub mod geometric;
 pub mod gf64;
 pub mod merkle;
 pub mod pcs;
