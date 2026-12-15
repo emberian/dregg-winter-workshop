@@ -136,6 +136,14 @@ impl WhirParams {
         self.schedule.rounds[0].dim
     }
 
+    /// The descriptor a transcript of hash mode `H` absorbs: [`Self::descriptor`] followed by the
+    /// mode's tag, which is empty for the default [`crate::merkle::TurboShake400`].
+    pub fn descriptor_for<H: crate::merkle::WhirHash>(&self) -> Vec<u8> {
+        let mut out = self.descriptor();
+        out.extend_from_slice(H::DESCRIPTOR_TAG);
+        out
+    }
+
     /// Every number the protocol depends on, absorbed before anything else.
     pub fn descriptor(&self) -> Vec<u8> {
         let s = &self.schedule;

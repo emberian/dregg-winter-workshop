@@ -4,16 +4,16 @@ use dsig_field::poly::horner;
 use dsig_field::{Ext5, WordChannel};
 
 use crate::domain::{fiber_base, fiber_point, fold_fiber, pow_point, recover_folded_leaf};
-use crate::merkle::{Digest, hash_leaf0, hash_leaf_ext, root_from_opening};
+use crate::merkle::{Digest, TurboShake400, WhirHash};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, WhirError, WhirProof};
 use crate::schedule::{MAX_CLAIMS, RoundSpec};
 use crate::sumcheck::{Term, final_weighted_sum, powers_from_one, sumcheck_step};
 
 /// Absorb the parameters, the commitment and the claims; reject malformed claims.
-pub(crate) fn bind_statement<T: WordChannel>(
+pub(crate) fn bind_statement<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
-    commitment: &Commitment,
+    commitment: &Commitment<H>,
     claims: &[(Vec<Ext5>, Ext5)],
     t: &mut T,
 ) -> Result<(), WhirError> {
@@ -23,7 +23,7 @@ pub(crate) fn bind_statement<T: WordChannel>(
     if commitment.tree_nonce.is_some() != params.zk() {
         return Err(WhirError::Shape);
     }
-    t.absorb_bytes(b"whir/params", &params.descriptor());
+    t.absorb_bytes(b"whir/params", &params.descriptor_for::<H>());
     t.absorb_bytes(b"whir/commitment", &commitment.to_bytes());
     t.absorb_words(b"whir/claims", &[claims.len() as u64]);
     for (z, v) in claims {
@@ -121,12 +121,12 @@ pub(crate) fn sample_queries<T: WordChannel>(t: &mut T, spec: &RoundSpec) -> Vec
 /// Check an opening of round `round` against `root` and return the folded value
 /// of every queried fiber (plus `beta` times its mask value in the zero-knowledge initial round).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn folded_values(
+pub(crate) fn folded_values<H: WhirHash>(
     params: &WhirParams,
     round: usize,
-    root: &Digest,
+    root: &H::Digest,
     nonce: Option<&[u8; 32]>,
-    opening: &Opening,
+    opening: &Opening<H>,
     queries: &[usize],
     r: &[Ext5],
     beta: Option<Ext5>,
@@ -147,13 +147,13 @@ pub(crate) fn folded_values(
 /// [`folded_values`] for an explicit round `spec` (`zk0`: the zero-knowledge initial round, whose
 /// leaves carry base values, a salt and a mask value); `round` labels a Merkle failure.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn folded_values_at(
+pub(crate) fn folded_values_at<H: WhirHash>(
     spec: RoundSpec,
     round: usize,
     zk0: bool,
-    root: &Digest,
+    root: &H::Digest,
     nonce: Option<&[u8; 32]>,
-    opening: &Opening,
+    opening: &Opening<H>,
     queries: &[usize],
     r: &[Ext5],
     beta: Option<Ext5>,
@@ -175,13 +175,13 @@ pub(crate) fn folded_values_at(
             let base = &opening.base[k * width..(k + 1) * width];
             fiber = base.iter().map(|v| Ext5::from_base(*v)).collect();
             if zk0 {
-                hash_leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k]))
+                H::leaf0(nonce, Some(&opening.salts[k]), base, Some(opening.ext[k]))
             } else {
-                hash_leaf0(None, None, base, None)
+                H::leaf0(None, None, base, None)
             }
         } else {
             fiber = opening.ext[k * width..(k + 1) * width].to_vec();
-            hash_leaf_ext(&fiber)
+            H::leaf_ext(&fiber)
         };
         leaves.push((q, digest));
         let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
@@ -192,7 +192,7 @@ pub(crate) fn folded_values_at(
         values.push(v);
     }
     let height = spec.log_domain - spec.fold_vars;
-    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
+    if H::root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
     Ok(values)
@@ -200,13 +200,13 @@ pub(crate) fn folded_values_at(
 
 /// Verify a compressed final-round (`round > 0`, `Ext5` leaves) opening where each queried leaf
 /// omits the canonical pivot entry and the verifier recovers it from `expected_ys[k] = final_poly(y_k)`
-/// before checking the 400-bit Merkle root.
+/// before checking the Merkle root.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn verify_compressed_final(
+pub(crate) fn verify_compressed_final<H: WhirHash>(
     spec: RoundSpec,
     round: usize,
-    root: &Digest,
-    opening: &Opening,
+    root: &H::Digest,
+    opening: &Opening<H>,
     queries: &[usize],
     r: &[Ext5],
     final_poly: &[Ext5],
@@ -223,34 +223,36 @@ pub(crate) fn verify_compressed_final(
         let expected = horner(final_poly, y);
         let (x0, zeta) = fiber_base(spec.log_domain, spec.fold_vars, q);
         let full = recover_folded_leaf(reduced, expected, x0, zeta, r);
-        let digest = hash_leaf_ext(&full);
+        let digest = H::leaf_ext(&full);
         leaves.push((q, digest));
     }
     let height = spec.log_domain - spec.fold_vars;
-    if root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
+    if H::root_from_opening(height, &leaves, &opening.siblings).as_ref() != Some(root) {
         return Err(WhirError::Merkle { round });
     }
     Ok(())
 }
 
-/// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript).
-pub fn verify<T: WordChannel>(
+/// Verify `proof` for `claims` against `commitment` (see [`crate::open`] for the transcript), in
+/// the hash mode `H` of both.
+pub fn verify<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
-    commitment: &Commitment,
+    commitment: &Commitment<H>,
     claims: &[(Vec<Ext5>, Ext5)],
-    proof: &WhirProof,
+    proof: &WhirProof<H>,
     transcript: &mut T,
 ) -> Result<(), WhirError> {
     bind_statement(params, commitment, claims, transcript)?;
     let nonce = commitment.tree_nonce.as_ref();
-    verify_rounds_with_round0(
+    verify_rounds_with_round0_inner(
         &params.schedule,
         params.zk(),
         commitment.root,
         claims,
         proof,
         transcript,
-        |_spec, opening, queries, r, beta, root| {
+        false,
+        &mut |_spec: &RoundSpec, opening: &Opening<H>, queries: &[usize], r: &[Ext5], beta: Option<Ext5>, root: &H::Digest| {
             folded_values(params, 0, root, nonce, opening, queries, r, beta)
         },
     )
@@ -270,7 +272,7 @@ pub fn verify_rounds_with_round0<T: WordChannel>(
     transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
-    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
+    verify_rounds_with_round0_inner::<T, TurboShake400>(s, zk, root0, claims, proof, transcript, false, &mut round0_fold)
 }
 
 /// Like [`verify_rounds_with_round0`], when `claims` are NOT yet absorbed by the caller (used by
@@ -284,18 +286,19 @@ pub fn verify_claims_and_rounds_with_round0<T: WordChannel>(
     transcript: &mut T,
     mut round0_fold: impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
-    verify_rounds_with_round0_inner(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
+    verify_rounds_with_round0_inner::<T, TurboShake400>(s, zk, root0, claims, proof, transcript, true, &mut round0_fold)
 }
 
-fn verify_rounds_with_round0_inner<T: WordChannel>(
+#[allow(clippy::too_many_arguments)]
+fn verify_rounds_with_round0_inner<T: WordChannel, H: WhirHash>(
     s: &crate::schedule::Schedule,
     zk: bool,
-    root0: Digest,
+    root0: H::Digest,
     claims: &[(Vec<Ext5>, Ext5)],
-    proof: &WhirProof,
+    proof: &WhirProof<H>,
     t: &mut T,
     absorb_claims: bool,
-    round0_fold: &mut impl FnMut(&RoundSpec, &Opening, &[usize], &[Ext5], Option<Ext5>, &Digest) -> Result<Vec<Ext5>, WhirError>,
+    round0_fold: &mut impl FnMut(&RoundSpec, &Opening<H>, &[usize], &[Ext5], Option<Ext5>, &H::Digest) -> Result<Vec<Ext5>, WhirError>,
 ) -> Result<(), WhirError> {
     let first = s.rounds.first().ok_or(WhirError::Shape)?;
     if zk != s.config.zk || s.rounds.len() > dsig_field::fp::TWO_ADICITY
@@ -372,7 +375,7 @@ fn verify_rounds_with_round0_inner<T: WordChannel>(
         });
         if i < last {
             let next_root = rp.next_root.expect("shape checked");
-            t.absorb_bytes(b"whir/root", &next_root);
+            t.absorb_bytes(b"whir/root", next_root.as_ref());
             let omegas = draw_exts(t, spec.ood_next);
             t.absorb_field(b"whir/ood", &rp.next_ood);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
@@ -398,8 +401,12 @@ fn verify_rounds_with_round0_inner<T: WordChannel>(
             t.absorb_field(b"whir/final", &proof.final_poly);
             check_grinding(t, spec, proof.pow_nonces.get(i).copied(), i)?;
             let queries = sample_queries(t, spec);
-            if i == 0 {
-                let folded = round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?;
+            if i == 0 || !H::COMPRESSED_FINAL_LEAVES {
+                let folded = if i == 0 {
+                    round0_fold(spec, &rp.opening, &queries, &r, beta, &root)?
+                } else {
+                    folded_values(&fake_params, i, &root, None, &rp.opening, &queries, &r, beta)?
+                };
                 if folded.len() != queries.len() {
                     return Err(WhirError::Shape);
                 }
@@ -410,7 +417,7 @@ fn verify_rounds_with_round0_inner<T: WordChannel>(
                     }
                 }
             } else {
-                verify_compressed_final(*spec, i, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
+                verify_compressed_final::<H>(*spec, i, &root, &rp.opening, &queries, &r, &proof.final_poly)?;
             }
         }
     }

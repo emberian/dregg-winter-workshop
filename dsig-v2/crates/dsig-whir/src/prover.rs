@@ -10,7 +10,7 @@ use crate::domain::{
     bit_reverse, compress_folded_leaf, encode, encode_block, encode_blocks, fiber_base, fiber_point,
     into_fibers, mobius, mono_entries, mono_table, pow_point, zeta,
 };
-use crate::merkle::{DIGEST_BYTES, Digest, MerkleTree, hash_leaf0, hash_leaves};
+use crate::merkle::{TurboShake400, WhirHash, hash_leaves_with};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::sumcheck::{
@@ -21,9 +21,9 @@ use crate::zk::Blinding;
 
 /// Everything the prover keeps between [`commit`] and [`open`]. With zero knowledge, open a
 /// given state at most once: the blinding covers one opening.
-pub struct ProverState {
+pub struct ProverState<H: WhirHash = TurboShake400> {
     pub(crate) params: WhirParams,
-    pub(crate) commitment: Commitment,
+    pub(crate) commitment: Commitment<H>,
     /// Monomial coefficients `c_f || B` of the committed polynomial.
     coeffs: Vec<Fp>,
     /// The initial codeword in fiber order.
@@ -31,18 +31,18 @@ pub struct ProverState {
     blinding: Option<Blinding>,
     /// `R^(y_j)` per initial leaf (zero knowledge only).
     mask_values: Vec<Ext5>,
-    pub(crate) tree: MerkleTree,
+    pub(crate) tree: H::Tree,
 }
 
-impl ProverState {
-    pub fn commitment(&self) -> &Commitment {
+impl<H: WhirHash> ProverState<H> {
+    pub fn commitment(&self) -> &Commitment<H> {
         &self.commitment
     }
 
     /// A second handle on a transparent (non-zero-knowledge) commitment, so a commitment made
     /// once (a published weight checkpoint) can be opened again at new points without
     /// re-encoding. `None` with zero knowledge: a blinded state covers exactly one opening.
-    pub fn try_clone_transparent(&self) -> Option<ProverState> {
+    pub fn try_clone_transparent(&self) -> Option<ProverState<H>> {
         if self.blinding.is_some() {
             return None;
         }
@@ -67,6 +67,11 @@ pub fn commit_os(params: &WhirParams, evals: &[Fp]) -> Result<(Commitment, Prove
 /// Commit to the multilinear polynomial with hypercube evaluations `evals` (length
 /// `2^num_vars`, little-endian variables). `rng` supplies the blinding in zero-knowledge mode.
 pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment, ProverState) {
+    commit_with::<TurboShake400>(params, evals, rng)
+}
+
+/// [`commit`] in hash mode `H`.
+pub fn commit_with<H: WhirHash>(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitment<H>, ProverState<H>) {
     let s = &params.schedule;
     assert_eq!(evals.len(), 1 << params.num_vars(), "evaluation table length");
     let r0 = s.rounds[0];
@@ -88,15 +93,15 @@ pub fn commit(params: &WhirParams, evals: &[Fp], rng: &mut XofRng) -> (Commitmen
         None => Vec::new(),
     };
     let width = 1 << r0.fold_vars;
-    let digests = hash_leaves(fibers, |j| {
+    let digests = hash_leaves_with::<H>(fibers, |j| {
         let values = &leaves[j * width..(j + 1) * width];
         match &blinding {
-            Some(b) => hash_leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
-            None => hash_leaf0(None, None, values, None),
+            Some(b) => H::leaf0(Some(&b.tree_nonce), Some(&b.salts[j]), values, Some(mask_values[j])),
+            None => H::leaf0(None, None, values, None),
         }
     });
-    let tree = MerkleTree::new(digests);
-    let commitment = Commitment { root: tree.root(), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
+    let tree = H::tree(digests);
+    let commitment = Commitment { root: H::root(&tree), tree_nonce: blinding.as_ref().map(|b| b.tree_nonce) };
     let state = ProverState { params: params.clone(), commitment, coeffs, leaves, blinding, mask_values, tree };
     (commitment, state)
 }
@@ -164,23 +169,23 @@ fn padded_zeta(coeffs: &[Ext5], vars: usize) -> Vec<Ext5> {
 }
 
 /// The oracle being queried in the current round.
-pub(crate) enum Oracle<'a> {
-    Initial(&'a ProverState),
-    Later(Streamed),
+pub(crate) enum Oracle<'a, H: WhirHash = TurboShake400> {
+    Initial(&'a ProverState<H>),
+    Later(Streamed<H>),
 }
 
 /// A later round's oracle, kept as its coefficients and its Merkle tree. The codeword is
 /// recomputed block by block ([`encode_block`]) to hash it and to read the cells a query needs,
 /// so at most a wave of blocks is held at once ([`Streamed::wave`]); a round whose codeword is a
 /// single block holds that block, the whole (small) codeword.
-pub(crate) struct Streamed {
+pub(crate) struct Streamed<H: WhirHash = TurboShake400> {
     coef: Vec<Ext5>,
     log_domain: usize,
     fold_vars: usize,
-    pub(crate) tree: MerkleTree,
+    pub(crate) tree: H::Tree,
 }
 
-impl Streamed {
+impl<H: WhirHash> Streamed<H> {
     /// Blocks of the codeword computed together. With many small blocks (at least 8 per thread)
     /// a wave of one block per thread runs in parallel, each NTT on one thread, holding at most an
     /// eighth of the codeword; otherwise blocks go one at a time with their NTT split across
@@ -206,8 +211,8 @@ impl Streamed {
     }
 
     /// Hash every fiber, `fiber j = code[bitrev(j) 2^k + bitrev(x)]` for `x < 2^k` (the
-    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing 50-byte
-    /// (`400`-bit) leaf digests directly into the heap tree buffer with zero per-leaf allocations.
+    /// [`crate::domain::to_fibers`] order), a few blocks of the codeword at a time, writing leaf
+    /// digests directly into the heap tree buffer with zero per-leaf allocations.
     pub(crate) fn new(coef: Vec<Ext5>, log_domain: usize, fold_vars: usize) -> Self {
         let (block, s) = encode_blocks(coef.len(), log_domain);
         let width = 1usize << fold_vars;
@@ -217,7 +222,7 @@ impl Streamed {
         let fibers_per_block = block / width;
         let bitrev_x: Vec<usize> = (0..width).map(|x| bit_reverse(x, fold_vars)).collect();
         let wave = Self::wave(1 << s);
-        let mut nodes: Vec<Digest> = vec![[0u8; DIGEST_BYTES]; 2 * num_leaves];
+        let mut nodes: Vec<H::Digest> = vec![H::zero(); 2 * num_leaves];
         let leaf_base_ptr = nodes[num_leaves..].as_mut_ptr() as usize;
         let blocks_total = 1usize << s;
         for b_start in (0..blocks_total).step_by(wave) {
@@ -226,7 +231,7 @@ impl Streamed {
                 let blk = encode_block(&coef, log_domain, b_start, true);
                 let out_leaf_digests = par::map_range(fibers_per_block, 256, |t| {
                     let idx = bit_reverse((b_start * block + t * width) >> fold_vars, bits);
-                    (idx, crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]))
+                    (idx, H::leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]))
                 });
                 for (idx, d) in out_leaf_digests {
                     nodes[num_leaves + idx] = d;
@@ -237,15 +242,15 @@ impl Streamed {
                     let blk = encode_block(&coef, log_domain, b, false);
                     for t in 0..fibers_per_block {
                         let idx = bit_reverse((b * block + t * width) >> fold_vars, bits);
-                        let d = crate::merkle::hash_leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]);
+                        let d = H::leaf_ext_iter(width, |x| blk[t * width + bitrev_x[x]]);
                         // SAFETY: `(b, t)` maps bijectively to `idx in 0..num_leaves` across
                         // all blocks in the wave, so each worker writes strictly disjoint slots.
-                        unsafe { *(leaf_base_ptr as *mut Digest).add(idx) = d };
+                        unsafe { *(leaf_base_ptr as *mut H::Digest).add(idx) = d };
                     }
                 });
             }
         }
-        let tree = MerkleTree::from_heap_nodes(nodes);
+        let tree = H::tree_from_heap_nodes(nodes);
         Self { coef, log_domain, fold_vars, tree }
     }
 
@@ -270,20 +275,20 @@ impl Streamed {
         out
     }
 
-    pub(crate) fn open_slice(&self, queries: &[usize]) -> Opening {
+    pub(crate) fn open_slice(&self, queries: &[usize]) -> Opening<H> {
         let (k, bits) = (self.fold_vars, self.log_domain - self.fold_vars);
         let positions: Vec<usize> =
             queries.iter().flat_map(|&q| (0..1usize << k).map(move |x| (bit_reverse(q, bits) << k) | bit_reverse(x, k))).collect();
-        Opening { siblings: self.tree.open(queries), ext: self.cells(&positions), ..Opening::default() }
+        Opening { siblings: H::open(&self.tree, queries), ext: self.cells(&positions), ..Opening::default() }
     }
 
-    fn open(&self, queries: &[usize]) -> Opening {
+    fn open(&self, queries: &[usize]) -> Opening<H> {
         self.open_slice(queries)
     }
 
     /// Open `queries` with leaf syndrome compression (`Fold(leaf, r) = y` known from `final_poly`):
     /// omits the canonical nonzero pivot `Ext5` from each queried leaf (`2^k - 1` elements per leaf).
-    pub(crate) fn open_compressed(&self, queries: &[usize], r: &[Ext5]) -> Opening {
+    pub(crate) fn open_compressed(&self, queries: &[usize], r: &[Ext5]) -> Opening<H> {
         let (k, bits) = (self.fold_vars, self.log_domain - self.fold_vars);
         let width = 1usize << k;
         let positions: Vec<usize> =
@@ -294,16 +299,16 @@ impl Streamed {
             let (x0, zeta) = fiber_base(self.log_domain, k, q);
             compress_folded_leaf(&full[idx * width..(idx + 1) * width], x0, zeta, r, &mut ext);
         }
-        Opening { siblings: self.tree.open(queries), ext, ..Opening::default() }
+        Opening { siblings: H::open(&self.tree, queries), ext, ..Opening::default() }
     }
 }
 
-impl Oracle<'_> {
-    pub(crate) fn open(&self, queries: &[usize]) -> Opening {
+impl<H: WhirHash> Oracle<'_, H> {
+    pub(crate) fn open(&self, queries: &[usize]) -> Opening<H> {
         match self {
             Oracle::Initial(st) => {
                 let width = 1 << st.params.schedule.rounds[0].fold_vars;
-                let mut o = Opening { siblings: st.tree.open(queries), ..Opening::default() };
+                let mut o = Opening { siblings: H::open(&st.tree, queries), ..Opening::default() };
                 for &q in queries {
                     o.base.extend_from_slice(&st.leaves[q * width..(q + 1) * width]);
                     if let Some(b) = &st.blinding {
@@ -322,9 +327,9 @@ impl Oracle<'_> {
 /// sumcheck rounds, and in zero-knowledge mode the mask claim and line. Leaves the folded
 /// polynomial `g` (monomial coefficients and hypercube values), its weights and the running
 /// claim. Shared by [`open`] and [`crate::pair::open_pair`].
-pub(crate) struct Round0 {
+pub(crate) struct Round0<H: WhirHash = TurboShake400> {
     pub ood: Vec<Ext5>,
-    pub first: RoundProof,
+    pub first: RoundProof<H>,
     pub coef: Vec<Ext5>,
     pub hyp: Vec<Ext5>,
     pub w: Vec<Ext5>,
@@ -336,18 +341,18 @@ pub(crate) struct Round0 {
     pub terms: Vec<crate::sumcheck::Term>,
 }
 
-pub(crate) fn round0<T: WordChannel>(params: &WhirParams, state: &mut ProverState, claims: &[(Vec<Ext5>, Ext5)], t: &mut T) -> Round0 {
+pub(crate) fn round0<T: WordChannel, H: WhirHash>(params: &WhirParams, state: &mut ProverState<H>, claims: &[(Vec<Ext5>, Ext5)], t: &mut T) -> Round0<H> {
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
     round0_with_coeffs(params, &mut state.coeffs, mask, claims, t)
 }
 
-pub(crate) fn round0_with_coeffs<T: WordChannel>(
+pub(crate) fn round0_with_coeffs<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
     coeffs: &mut Vec<Fp>,
     mask: Option<&[Ext5]>,
     claims: &[(Vec<Ext5>, Ext5)],
     t: &mut T,
-) -> Round0 {
+) -> Round0<H> {
     let s = &params.schedule;
     let m = s.vars;
     let r0 = s.rounds[0];
@@ -431,12 +436,12 @@ pub(crate) fn round0_with_coeffs<T: WordChannel>(
 /// Prove `f(point_i) = value_i` for every claim on the committed polynomial. Consumes `state`
 /// by value (`ProverState` is deliberately `!Clone`) so a zero-knowledge mask `R` can NEVER be
 /// opened twice under distinct challenges `(beta - beta') R`.
-pub fn open<T: WordChannel>(
+pub fn open<T: WordChannel, H: WhirHash>(
     params: &WhirParams,
-    mut state: ProverState,
+    mut state: ProverState<H>,
     claims: &[(Vec<Ext5>, Ext5)],
     transcript: &mut T,
-) -> Result<WhirProof, WhirError> {
+) -> Result<WhirProof<H>, WhirError> {
     if *params != state.params {
         return Err(WhirError::Shape);
     }
@@ -474,9 +479,9 @@ pub fn open<T: WordChannel>(
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
-            let root: Digest = streamed.tree.root();
-            t.absorb_bytes(b"whir/root", &root);
+            let streamed = Streamed::<H>::new(coef.clone(), next.log_domain, next.fold_vars);
+            let root: H::Digest = H::root(&streamed.tree);
+            t.absorb_bytes(b"whir/root", root.as_ref());
             rp.next_root = Some(root);
             let omegas = draw_exts(t, spec.ood_next);
             rp.next_ood = omegas.iter().map(|x| horner(&coef, *x)).collect();
@@ -506,8 +511,8 @@ pub fn open<T: WordChannel>(
             pow_nonces.extend(nonce);
             let queries = sample_queries(t, spec);
             rp.opening = match &oracle {
-                Oracle::Initial(_) => oracle.open(&queries),
-                Oracle::Later(streamed) => streamed.open_compressed(&queries, &r_round),
+                Oracle::Later(streamed) if H::COMPRESSED_FINAL_LEAVES => streamed.open_compressed(&queries, &r_round),
+                _ => oracle.open(&queries),
             };
         }
         proofs.push(rp);
@@ -519,6 +524,7 @@ pub fn open<T: WordChannel>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::merkle::{MerkleTree, hash_leaf0, hash_leaves};
     use crate::verify;
     use dsig_field::Transcript;
 

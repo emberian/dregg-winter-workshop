@@ -17,7 +17,7 @@ use dsig_field::{Ext5, Fp, Transcript};
 use dsig_vulkan::whir::GpuWhirOracle;
 
 use crate::domain::{bit_reverse, fiber_point, mobius, pow_point};
-use crate::merkle::Digest;
+use crate::merkle::{Digest, TurboShake400};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
 use crate::prover::{Round0, Streamed, round0_with_coeffs};
@@ -170,7 +170,7 @@ pub fn open_gpu(
 
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
     let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } =
-        round0_with_coeffs(params, &mut state.coeffs, mask, claims, t);
+        round0_with_coeffs::<_, TurboShake400>(params, &mut state.coeffs, mask, claims, t);
 
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
@@ -199,7 +199,7 @@ pub fn open_gpu(
         }
         if i + 1 < rounds.len() {
             let next = rounds[i + 1];
-            let streamed = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
+            let streamed = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
             let root: Digest = streamed.tree.root();
             t.absorb_digest(b"whir/root", &root);
             rp.next_root = Some(root);
