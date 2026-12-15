@@ -312,3 +312,42 @@ checks the final proof and public matrix claims. Independent verification
 of every child opening and Twist transition still requires closing
 those checks in the book or carrying verifiable evidence for them.
 Shared Arena rounds remain an opt-in joint hiding experiment.
+
+## Sequential prefix and bank handoff
+
+The sequential replay now enforces alternating child starts and opening
+snapshots. Snapshot word 25 carries the start and first-squeeze boundary.
+The child row checks the protocol context and uniform-mode context, the
+parameters and statement offsets, profile, root, run zero and entry segment.
+It walks the coprocessor shape vectors [1,1,slots−1], checks their total
+and connects the first entry claim constant to ClaimBatch.
+
+Product seal challenges must occur at the end of their cross terms.
+The folded bank challenge λ follows the final ClaimBatch value in the
+next call, and its descriptor must name the same child opening snapshot.
+These checks preserve the actual five-word absorbed final value.
+The bank-aware opening checker is documented in [fp-pcs](fp-pcs.md).
+
+A standalone SemDsl fixture now derives all 81 coefficients and the scalar
+for the complete single-entry bank under both plain entry modes. This
+covers its two zero equations, two product equations and ClaimBatch.
+The full recursive child still has additional coprocessor families,
+whose factors and zero equations must generate the same bank digest
+consumed by the PCS verifier. The compressed tiling-weight walker checks
+the field arithmetic on real child queries, while the logical query
+points and placement remain host-derived.
+
+The separately implemented [SCTR0001 counter](recursive-counter.md)
+uses Sheetpan's existing recursive verifier and a formally justified
+rank projection. Its five-process result measures an actual parent-proof
+relation. General hiding SemVM induction remains the objective of these
+components.
+
+The integrated prefix/bank-boundary book passed the four existing scoped
+checks, plus the standalone entry-bank and maximum-width weight tests.
+The five-process SemVM counter receipts measured 627,816 / 847,392 /
+923,120 / 911,944 / 918,800 bytes. Its committed variable count was 20
+for the leaf and 25, 28, 29, 29 for successive predecessor shapes.
+The four-shard Qrom148 receipt measured 990,520 bytes including 571,256
+opening bytes and 6,232 envelope bytes. SemVM outside the opening used
+413,032 bytes. Cold registry plus verification took 53.18 ms.

@@ -483,7 +483,15 @@ fn build_fixed_point_arena(
     for c in children {
         let mut sw = Vec::with_capacity(26);
         sw.extend_from_slice(&c.trace.aligned_duplex_state);
-        sw.push(0);
+        // Sequential transcripts start with format/context and uniform
+        // mode (ten words), then first squeeze after entry run + segment.
+        let bounds = if steps != 0 {
+            let start = c.trace.a_params_off.checked_sub(10).expect("SemVM prefix");
+            start as u64 | (((c.trace.a_root_off + 8) as u64) << 32)
+        } else {
+            0
+        };
+        sw.push(bounds);
         let sc = alloc_even(&mut arena, &sw);
         snap_by_call.insert(c.trace.snapshot_call_idx, sc);
         child_snap_cells.push(sc);
@@ -544,6 +552,9 @@ fn build_fixed_point_arena(
         let params_dig = crate::sem_vm::binpcs_params_digest(&c.trace.uniform_plan.params);
         let root_w = digest48_to_words(&c.commitment_root);
         let bv = c.trace.uniform_plan.params.bit_vars;
+        #[cfg(test)]
+        eprintln!("fp child recursive={} bit_vars={bv} fold_schedule={:?} queries={}",
+            c.is_recursive, c.trace.uniform_plan.params.fold_schedule, c.trace.uniform_plan.params.queries);
         let mut open_msg = Vec::with_capacity(40 + 5 * bv);
         open_msg.extend_from_slice(&params_dig);
         open_msg.extend_from_slice(&c.trace.aligned_duplex_state);
@@ -601,7 +612,7 @@ fn build_fixed_point_arena(
                 step.products as u64,
                 step.a_run_off as u64,
                 step.a_cross_off as u64,
-                (DRAW_WORDS * step.seal_squeeze) as u64,
+                step.seal_squeeze as u64,
                 a_nm,
                 a_bv,
             ]);
@@ -615,7 +626,7 @@ fn build_fixed_point_arena(
                 tw.step.products as u64,
                 tw.step.a_run_off as u64,
                 tw.step.a_cross_off as u64,
-                (DRAW_WORDS * tw.step.seal_squeeze) as u64,
+                tw.step.seal_squeeze as u64,
                 tw.a_num_masks_off as u64,
                 tw.a_bit_vars_off as u64,
             ]);
@@ -1349,7 +1360,12 @@ impl ClosedFixedPointRecursiveProver {
             // Probe the emitted relation itself, bypassing the Rust preflight.
             let first = 2 * arena[9] as usize;
             let last = first + 36 * (children.len() - 1);
-            for i in [38, 39, first + 35, last + 20] {
+            let snapshot = 2 * arena[last + 7] as usize;
+            let first_cop = 2 * arena[11] as usize;
+            // Change only a descriptor. The authenticated slot count and
+            // the first run's uniform base must still agree with the child.
+            for i in [38, 39, first + 35, last + 20, snapshot + 25, last + 1, last + 5,
+                first_cop + 8, first_cop + 13] {
                 let mut changed = arena.clone();
                 changed[i] ^= 1;
                 let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
