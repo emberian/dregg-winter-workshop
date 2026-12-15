@@ -58,6 +58,100 @@ opening. Bind a unique run or turn to the exchange when freshness matters.
 Two forms that allow the same exchange can otherwise accept the same result.
 Check a current grant and consume the economic effect once.
 
+## What the compiler should keep at a cut
+
+[PrivateRender.lean](PrivateRender.lean) checks the rendering equation
+after parsing, then asks whether two independently proved statements
+can be used together. For admissible histories `h`, let `k(h)` denote the
+information carried across the cut, `x(h)` the request and `y(h)` the
+entitlement. Separate existential proofs give a joint witness exactly
+when this condition holds.
+
+> Whenever `k(a) = k(b)`, there is an admissible `c` with the same key,
+> the request of `a`, and the entitlement of `b`.
+
+This is a lossless join. It need not recover the historical witness.
+If the claim requires the *actual* event, include its authenticated
+identity in the relation. A key that determines the entitlement suffices.
+When the request determines the entitlement too, this condition is
+necessary. Independent projections can instead use a constant key.
+
+### A third proof can change the answer
+
+Suppose a policy forbids a delegated budget paying to send sensitive
+input to an external provider. Every pair of those three flags can
+legally be true. Separate pairwise existence checks could all pass for
+the forbidden triple. Check the sensitivity label and destination
+together, then carry `needsOwnBudget = sensitive && externalService`
+into the funding check. Lean proves one bit suffices and a constant
+doesn't, for this decision. A joint proof can keep the bit hidden.
+Independently sealed proofs need a binding to the same bit. The result
+assumes a trustworthy sensitivity label and a common job. It counts
+neither the cost of authenticating the label nor the mechanics of
+preventing a second collection.
+
+### When to ask the question
+
+For a set of authorized providers A and available providers B, consider
+the decision `A ∩ B ≠ ∅`. The `CapabilityChoice` results separate two
+compiler cases for a universe of N providers.
+
+* **Choose before disconnect.** Once both sets are available, the two
+  verifiers can check one common provider. In the model of independent
+  local predicates and one shared existential label, N possible labels
+  suffice and N are necessary. Two different singleton matches sharing
+  one label would admit a mismatched pair.
+* **Promise arbitrary future choice.** If a wallet must answer every B
+  using only a retained summary of A, singleton queries distinguish all
+  2^N subsets. A fixed-length exact summary needs at least N bits.
+  A digest with available opening data changes the storage assumption.
+
+At N = 128 that's a 7-bit choice versus a 128-bit exact offline set.
+These are semantic costs. They exclude commitments, privacy, discovery,
+interaction and proofs. The first case permits a choice after seeing
+both sets. It cannot promise future failover by itself. A client that
+wants both a small settled receipt and replacement workers can keep the
+live selection capability locally until its replacement window closes.
+
+The same tradeoff occurs in the [two HOL proofs](fp-pcs.md).
+Sharing derivations before either contributor leaves produced a
+607,784-byte Qrom148 bundle. Accepting two separately sealed proofs
+consumed 1,106,400 bytes. The experimental recursive parent cost
+1,887,320 bytes. These are measurements of three implementations,
+not a bound on the best representation. Record who can supply a
+joint witness, which future questions are fixed, and which rights
+survive before optimizing an individual proof.
+
+## Local checks
+
+Run from the workshop root with the normal shared build controls.
+
+```sh
+(cd panzk/lean && lean -j1 ../../docs/notes/PrivateRender.lean)
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zktls -p panzk-zkvm --lib -- pqtlsn json::tests --test-threads=1 --nocapture
+```
+
+The combined run passed 13 TLS tests and four zkVM tests. The full TLS
+library suite passed all 85 tests. The first 13 are included in the 85.
+
+| Fixture | What was serialized | Bytes |
+|---|---|---:|
+| Everyday80 Messages-style POST | Client record proof | 219,160 |
+| Same exchange | Server record proof | 223,008 |
+| Standard128 quote tool | Public pending form | 588 |
+| Same quote tool | Complete tool evidence | 481,381 |
+
+The first two rows exclude the notary attestation, wire records and
+envelope. A mock provider at `api.oracle.example` returns an answer and
+token count. The verifier checks a repeated private game identifier,
+private user text and the public `usage.output_tokens` field. Changed
+model, slot relation, policy mode, target and response path fail.
+The quote fixture serializes the form and evidence separately, drops
+the originals and checks the resumed state update with no debit. Removing
+the required template changes the form digest and fails verification.
+These local tests use fixture keys. The resume check assumes a host
+authenticates the owner separately. No live API call or settlement.
+
 ## What happened in the earlier systems
 
 * In the sibling **breadstuffs** repository, `42cb30bab` introduced
