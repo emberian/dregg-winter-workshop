@@ -1,0 +1,371 @@
+//! Loopback only. Test identities and an unfunded tab. No prompt RPC.
+//! See docs/notes/compute-log.md for setup, modes and disclosure.
+//! Compare portable pass digests to an independent local execution. Only
+//! the packed checks gate per-query payment. No token proof goes on wire.
+use dregg_id::ed448::Ed448SigningKey;
+use dreggference_node::{
+    bonsai_engine::*,
+    channel::{PqTabPayer, PqTabTerms},
+    dpw_packed_gpu::*,
+    gguf_import::ScaleQuantMode,
+    inference::InferenceError,
+    paid_service::{config, PaidModel},
+    receipt_pq::ReceiptPqKey,
+};
+use dreggference_wire::tab_voucher::DEFAULT_MAX_STEP_TICKS;
+use solana_address::Address;
+use std::{
+    env, fs,
+    path::PathBuf,
+    process::{Child, Command},
+    time::{Duration, Instant},
+};
+
+const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
+const GATE: &str = "blk.0.ffn_gate.weight+blk.0.ffn_up.weight";
+struct Worker(Child);
+impl Drop for Worker {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Scope {
+    Gate,
+    Decode,
+    All,
+}
+impl Scope {
+    fn includes(self, w: &BonsaiPtq1Weight) -> bool {
+        self != Self::Gate || w.name == GATE
+    }
+    // Fixed five-token prefill followed by a single autoregressive step.
+    fn remote(self, rows: usize) -> bool {
+        self != Self::Decode || rows == 1
+    }
+}
+struct Run {
+    client: Option<DpwPackedGpuClient>,
+    scope: Scope,
+    remote_calls: usize,
+}
+impl BonsaiProjectionBackend for Run {
+    fn prepare_weight(&mut self, w: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
+        if let Some(c) = &mut self.client {
+            if self.scope.includes(w) {
+                c.prepare_weight(w)?;
+            }
+        }
+        Ok(())
+    }
+    fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
+        if !self.scope.remote(rows) {
+            return Ok(());
+        }
+        if let Some(c) = &mut self.client {
+            let t = Instant::now();
+            c.begin_step(rows)?;
+            eprintln!("stage rows={rows} {:?}", t.elapsed());
+        }
+        Ok(())
+    }
+    fn project_rotated(
+        &mut self,
+        w: &BonsaiPtq1Weight,
+        x: &[f32],
+        rows: usize,
+    ) -> Result<Vec<f32>, InferenceError> {
+        let t = Instant::now();
+        if let Some(c) = &mut self.client {
+            if self.scope.includes(w) && self.scope.remote(rows) {
+                let y = c.project_rotated(w, x, rows)?;
+                self.remote_calls += 1;
+                eprintln!(
+                    "remote {} rows={rows} {:?} cumulative={:?}",
+                    w.name,
+                    t.elapsed(),
+                    c.stats()
+                );
+                return Ok(y);
+            }
+        }
+        let y = w.apply_col_quant_rows(x, rows, MODE, 10)?;
+        if w.name == GATE {
+            eprintln!("local gate rows={rows} {:?}", t.elapsed());
+        }
+        Ok(y)
+    }
+    fn stats(&self) -> BonsaiProjStats {
+        self.client
+            .as_ref()
+            .map(BonsaiProjectionBackend::stats)
+            .unwrap_or_default()
+    }
+}
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let path = PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("missing model")?);
+    let t = Instant::now();
+    let m = PaidModel::load(&path)?;
+    eprintln!("GGUF pin and load {:?}", t.elapsed());
+    let model = m.into_weights();
+    let prompt = [760, 6511, 314, 9338, 369];
+    assert_eq!(
+        model.decode_tokens_lossy(&prompt).as_deref(),
+        Some("The capital of France is")
+    );
+    let scope = match env::args().nth(1).as_deref() {
+        Some("all") => Scope::All,
+        Some("decode") => Scope::Decode,
+        Some("gate") => Scope::Gate,
+        _ => return Err("expected gate, decode or all".into()),
+    };
+    let packed_rows = env::var("PACKED_ROWS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    assert!(matches!(packed_rows, 1 | 2 | 4 | 8));
+    let worker_bin = env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing worker")?;
+    let cfg_run = config();
+    assert_eq!(cfg_run.act_bits, 10);
+    eprintln!(
+        "scope={scope:?} security={:?} packed_rows={packed_rows}",
+        cfg_run.security
+    );
+    let generate = |run: &mut Run| {
+        generate_sampled_verifiable(
+            &model,
+            run,
+            &prompt,
+            2,
+            &cfg_run,
+            Some((MODE, 10)),
+            VerifiableTokenMode::ChunkBuf,
+            [0; 32],
+            0,
+        )
+    };
+    let reference = generate(&mut Run {
+        client: None,
+        scope,
+        remote_calls: 0,
+    })?;
+    eprintln!(
+        "local {:?} ms={:?}",
+        reference.generation.generated_tokens,
+        reference
+            .generation
+            .steps
+            .iter()
+            .map(|s| s.wall_ms)
+            .collect::<Vec<_>>()
+    );
+    let dir = tempfile::tempdir()?;
+    let key = dir.path().join("key");
+    let port = dir.path().join("port");
+    fs::write(&key, [46u8; 57])?;
+    let sk = Ed448SigningKey::from_seed([46; 57]);
+    let addr32 = |x| Address::new_from_array([x; 32]);
+    let session = PqTabPayer::new(
+        addr32(3),
+        &addr32(4),
+        addr32(5),
+        PqTabTerms {
+            nonce: [9; 32],
+            allowance_id: [2; 32],
+            max_ticks: 4096,
+            unit_price: 100,
+            expiry_slot: 10000,
+            claim_grace_slots: 300,
+            payer_pq_root: [6; 32],
+            worker_ed448_id: [7; 32],
+            model_id: 1,
+            payment_decimals: 9,
+        },
+        None,
+        [8; 32],
+    )
+    .unwrap()
+    .persist_to(&dir.path().join("tab"))
+    .unwrap();
+    let cfg = DpwPackedGpuConfig {
+        packed_rows,
+        params: cfg_run.stream_params(),
+        crs_seed: cfg_run.crs_seed,
+        expected_mldsa44_pk_hash: Some(ReceiptPqKey::from_ed448(&sk).pk_hash()),
+        qauth: Some(DpwPackedQAuthConfig {
+            channel: session.tab().to_bytes(),
+            model_id: 1,
+            fee_per_query: 100,
+            client_ed448_sk: Ed448SigningKey::from_seed([113; 57]),
+            current_slot: 5000,
+            max_slot_skew: 64,
+        }),
+        ..Default::default()
+    };
+    let spec = dreggference_node::dsketch::DsketchBuildSpec {
+        params: cfg.params,
+        crs: cfg.crs_seed,
+        packed_rows,
+        tensors: model
+            .trunk_only_weights()
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| scope.includes(w))
+            .map(|(i, w)| (w.name.clone(), i as u64))
+            .collect(),
+    };
+    assert_eq!(
+        spec.tensors.len(),
+        if scope == Scope::Gate { 1 } else { 96 }
+    );
+    let prepared = if env::var_os("SPLIT_SETUP").is_none() {
+        use dreggference_node::dsketch::{build_dsketch_from_gguf, SketchMacKey};
+        let mac = SketchMacKey::create(&dir.path().join("mac"))?;
+        let cache = dir.path().join("packed");
+        let t = Instant::now();
+        let report = build_dsketch_from_gguf(
+            &path,
+            &cache,
+            &mac,
+            &spec,
+            &dark_pouw::xof::SeedSource::OsEntropy,
+        )?;
+        eprintln!("build {:?} bytes={}", t.elapsed(), report.file_bytes);
+        Some((cache, mac))
+    } else {
+        None
+    };
+    let t = Instant::now();
+    let fault = env::var_os("FAULT_FIRST").is_some();
+    let mut command = Command::new(worker_bin);
+    if env::var_os("CPU_WORKER").is_some() {
+        command.arg("--no-gpu");
+    }
+    if fault {
+        command.args(["--inject-fault-call", "1"]);
+    }
+    let mut worker = Worker(
+        command
+            .arg("--model")
+            .arg(&path)
+            .args(["--host", "127.0.0.1", "--port", "0", "--port-file"])
+            .arg(&port)
+            .arg("--key-file")
+            .arg(key)
+            .args([
+                "--mode",
+                "stream",
+                "--model-id",
+                "1",
+                "--threads",
+                "2",
+                "--io-timeout-ms",
+                "600000",
+                "--verbose",
+            ])
+            .spawn()?,
+    );
+    let addr = loop {
+        if let Ok(p) = fs::read_to_string(&port) {
+            if let Ok(n) = p.trim().parse::<u16>() {
+                break format!("127.0.0.1:{n}");
+            }
+        }
+        if worker.0.try_wait()?.is_some() || t.elapsed() > Duration::from_secs(60) {
+            return Err("worker startup failed".into());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let mut c = DpwPackedGpuClient::connect_pinned(&addr, sk.verifying_key().0, cfg)?;
+    let ack = c.attach_tab_payer(
+        DpwPackedTabPayer::new(session, 100)?,
+        DEFAULT_MAX_STEP_TICKS,
+    )?;
+    eprintln!("startup {:?} attach={ack:?}", t.elapsed());
+    assert_eq!(ack.claim_ticks, 0);
+    let cached = prepared.is_some();
+    if let Some((cache, mac)) = prepared {
+        c.load_dsketch(&cache, &mac)?;
+    }
+    let t = Instant::now();
+    let mut run = Run {
+        client: Some(c),
+        scope,
+        remote_calls: 0,
+    };
+    let weights = model.trunk_only_weights();
+    for (i, w) in weights.iter().enumerate() {
+        run.client
+            .as_mut()
+            .unwrap()
+            .register_manifest_index(&w.name, i as u32);
+        run.prepare_weight(w)?;
+    }
+    eprintln!("prepare {:?}", t.elapsed());
+    if cached {
+        assert_eq!(
+            run.client.as_ref().unwrap().stats().dsketch_hits,
+            spec.tensors.len() as u64
+        );
+    }
+    // A new pass starts from the same prompt, with fresh session masks.
+    let repeats = if env::var_os("REPEAT").is_some() {
+        2
+    } else {
+        1
+    };
+    for iteration in 1..=repeats {
+        let result = generate(&mut run);
+        let c = run.client.as_mut().unwrap();
+        if fault {
+            let err = result.err().ok_or("accepted corrupted answer")?;
+            eprintln!("rejected {err} stats={:?}", c.stats());
+            assert_eq!(c.stats().rejected_queries, 1);
+            assert_eq!(c.stats().tab_ticks_blocked, 1);
+            assert_eq!(c.stats().sk_reads, 0);
+            assert_eq!(c.stats().rejected_sk_reads, 0);
+            assert_eq!(c.pending_slash_evidence().len(), 1);
+            assert_eq!(c.tab_payer().unwrap().session().released_ticks(), 0);
+            assert_eq!(c.tab_payer().unwrap().confirmed_ticks(), 0);
+            return Ok(());
+        }
+        let got = result?;
+        c.settle_pending_ticks()?;
+        assert_eq!(
+            run.remote_calls,
+            iteration * spec.tensors.len() * if scope == Scope::Decode { 1 } else { 2 }
+        );
+        let count = iteration
+            * spec.tensors.len()
+            * (if scope == Scope::Decode {
+                1
+            } else {
+                8 / packed_rows + 1
+            });
+        assert!(c.stats().packed_queries >= count as u64);
+        assert_eq!(
+            c.tab_payer().unwrap().confirmed_ticks() as u64,
+            c.stats().packed_queries
+        );
+        assert_eq!(c.stats().verified_receipts, c.stats().packed_queries);
+        assert_eq!(got.transcript.verify()?, reference.transcript.verify()?);
+        assert_eq!(got.transcript, reference.transcript);
+        assert_eq!(
+            got.generation.generated_tokens,
+            reference.generation.generated_tokens
+        );
+        eprintln!(
+            "iteration {iteration} matched {:?} ms={:?} confirmed={} {:?}",
+            got.generation.generated_tokens,
+            got.generation
+                .steps
+                .iter()
+                .map(|s| s.wall_ms)
+                .collect::<Vec<_>>(),
+            c.tab_payer().unwrap().confirmed_ticks(),
+            c.stats()
+        );
+    }
+    Ok(())
+}

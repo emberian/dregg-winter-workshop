@@ -2646,11 +2646,15 @@ void stream_buf_free(stream_buf * s) {
 }
 
 bool stream_buf_write(stream_buf * s, const void * data, size_t len, std::string & err) {
-    return len <= s->b.size && upload_now(s->d->c, s->b, data, len, err);
+    const double start = s->d->profile ? now_ms() : 0;
+    if (len > s->b.size || !upload_now(s->d->c, s->b, data, len, err)) return false;
+    if (s->d->profile) fprintf(stderr, "[stream-io] upload_bytes=%zu upload_wall_ms=%.4f\n", len, now_ms() - start);
+    return true;
 }
 
 bool stream_buf_read(stream_buf * s, void * data, size_t len, std::string & err) {
     stream_dev * d = s->d;
+    const double start = d->profile ? now_ms() : 0;
     gpu_ctx * c = d->c;
     if (len > s->b.size || !buf_ensure(c, d->down, len, true, err)) return false;
     begin_cb(c->cb);
@@ -2661,6 +2665,7 @@ bool stream_buf_read(stream_buf * s, void * data, size_t len, std::string & err)
     vkEndCommandBuffer(c->cb);
     if (!submit_wait(c, err)) return false;
     memcpy(data, d->down.map, len);
+    if (d->profile) fprintf(stderr, "[stream-io] read_bytes=%zu read_wall_ms=%.4f\n", len, now_ms() - start);
     return true;
 }
 
@@ -2811,10 +2816,12 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
         }
         vkUpdateDescriptorSets(c->dev, nb, wr, 0, nullptr);
     }
-    const bool do_prof = d->profile && d->prof_qpool != VK_NULL_HANDLE && (steps.size() + 1) <= d->prof_cap;
+    // Include the transfer and host visibility barrier after the last shader.
+    const size_t timestamps = steps.size() + 1 + (down_len != 0);
+    const bool do_prof = d->profile && d->prof_qpool != VK_NULL_HANDLE && timestamps <= d->prof_cap;
     begin_cb(c->cb);
     vkCmdResetQueryPool(c->cb, d->qpool, 0, 2);
-    if (do_prof) vkCmdResetQueryPool(c->cb, d->prof_qpool, 0, (uint32_t) (steps.size() + 1));
+    if (do_prof) vkCmdResetQueryPool(c->cb, d->prof_qpool, 0, (uint32_t) timestamps);
     vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->qpool, 0);
     if (do_prof) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, d->prof_qpool, 0);
     for (size_t i = 0; i < steps.size(); ++i) {
@@ -2839,13 +2846,16 @@ bool stream_run(stream_dev * d, int ring_n, const std::vector<stream_step> & ste
             at += rd.len;
         }
         barrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
+        if (do_prof) vkCmdWriteTimestamp(c->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, d->prof_qpool, (uint32_t) (steps.size() + 1));
     }
     vkEndCommandBuffer(c->cb);
     if (!submit_wait(c, err)) return false;
     if (do_prof && !steps.empty()) {
-        std::vector<uint64_t> pts(steps.size() + 1, 0);
+        std::vector<uint64_t> pts(timestamps, 0);
         if (vkGetQueryPoolResults(c->dev, d->prof_qpool, 0, (uint32_t) pts.size(), pts.size() * sizeof(uint64_t), pts.data(), sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            if (down_len) fprintf(stderr, "[stream-io] download_bytes=%zu download_gpu_ms=%.4f\n", down_len,
+                                  (double) (pts.back() - pts[steps.size()]) * c->ts_period_ns * 1e-6);
             double by_k[SK_COUNT + 2] = {};
             int cnt_k[SK_COUNT + 2] = {};
             for (size_t i = 0; i < steps.size(); ++i) {
