@@ -76,10 +76,64 @@ pub(crate) fn retile(
         .collect::<Vec<_>>();
     Layout::tiled_parts(&refs).map_err(|e| format!("{e:?}").into())
 }
+pub(crate) const BANK: usize = 12_800;
+pub(crate) const ARENA: usize = 327_680;
+const QUERIES: usize = 186;
+const HEIGHTS: [usize; 4] = [21, 18, 15, 13];
+
+/// One climb lane per distinct parent. Each level contains at most
+/// the number of samples or all the nodes at that level, whichever is smaller.
+fn parents(height: usize) -> usize {
+    (0..height).map(|d| QUERIES.min(1 << d)).sum()
+}
+
+/// Componentwise upper bounds for the bound, merged q30 book
+/// (Qrom148, one claim, 389 transcript rows, folds 6/3/3/2).
+pub(crate) fn envelope() -> Vec<usize> {
+    let mut rows = vec![1, 389, QUERIES];
+    for height in HEIGHTS {
+        rows.extend([QUERIES, parents(height)]);
+    }
+    rows.extend([256, 128, 1, 40, 1, 5, 64, 1, 256, BANK]);
+    rows
+}
+
+/// Upper bound for the honest merged advice constructor. See
+/// sem_vm_query_tests::{lay_out, field_advice} and fp_pcs::prepare.
+pub(crate) fn arena_bound() -> usize {
+    let header = 2 * (3758 + 2 + 13 + 3) + (5_usize * 31).next_multiple_of(2);
+    let mut words = header;
+    for (s, (k, height)) in [6, 3, 3, 2].into_iter().zip(HEIGHTS).enumerate() {
+        let p = parents(height);
+        // Each non-base fiber reuses at least one preceding fold.
+        let symbols = if s == 0 { 1 << k } else { 5 * ((1 << k) - 1) };
+        let list = if s == 0 { 0 } else { 2 };
+        // For m leaves and p parents there are p+1-m siblings. After
+        // charging the m queue entries too, the total increases with m.
+        words += ((symbols + list + 6) * QUERIES).next_multiple_of(2)
+            + 8 * (p + QUERIES)
+            + 6 * (p + 1 - QUERIES);
+    }
+    let field = 6 * (2 * 8192 + 64 + 64 + 12 + 1 + 2);
+    let bank = 12 + 4608 + 5 * BANK;
+    words + field + bank + 64 + 6 // guard and one aligned digest allocation
+}
+
 #[cfg(test)]
-pub(crate) const BANK: usize = 12800;
-#[cfg(test)]
-pub(crate) const ARENA: usize = 524288;
+pub(crate) fn fixed_shape() -> crate::sem_vm::SemTraceShape {
+    use crate::sem_vm::{ArenaShape, SemTraceShape};
+    SemTraceShape {
+        region_lane_vars: envelope()
+            .iter()
+            .map(|n| Some(n.next_power_of_two().ilog2() as usize))
+            .collect(),
+        arena: Some(ArenaShape { log_k: 20 }),
+        hash_log_instances: None,
+        intmul_log_n: None,
+        akita_pad: false,
+        tiles: None,
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn selected(prog: &crate::sem_vm::SemVmProgram) -> bool {

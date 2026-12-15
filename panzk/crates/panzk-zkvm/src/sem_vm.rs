@@ -2844,6 +2844,14 @@ impl SemVmProgram {
 
     /// Compute the canonical dynamic [`SemTraceShape`] for an execution under `zk` / `akita` flags.
     fn compute_shape(&self, exec: &SemExecution, zk: bool, akita: bool) -> SemTraceShape {
+        #[cfg(test)]
+        if zk && !akita && fp_shape_trial::selected(self) {
+            let limits = fp_shape_trial::envelope();
+            assert_eq!(exec.activation_counts.len(), limits.len());
+            assert!(exec.activation_counts.iter().zip(limits).all(|(&n, max)| n <= max));
+            assert!(exec.arena_words.len() <= fp_shape_trial::arena_bound());
+            return fp_shape_trial::fixed_shape();
+        }
         let region_lane_vars: Vec<Option<usize>> = exec
             .activation_counts
             .iter()
@@ -3719,6 +3727,9 @@ impl SemVmProgram {
         let exact = self.zk_layout_cut(shape, oblivious, usize::MAX)?;
         #[cfg(test)]
         if fp_shape_trial::selected(self) {
+            if *shape != fp_shape_trial::fixed_shape() {
+                return Err(SemVmError::InvalidStatement("unexpected q30 opening trial shape".into()));
+            }
             let layout = fp_shape_trial::retile(&self.regions, &exact.layout, true,
                 Some(fp_shape_trial::BANK), Some(fp_shape_trial::ARENA))
                 .map_err(|e| SemVmError::Layout(e.to_string()))?;

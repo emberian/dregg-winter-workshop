@@ -234,6 +234,11 @@ pub(crate) fn prepare(
     use crate::sem_vm::fp_shape_trial;
     if fp_shape_trial::selected(&prog) {
         assert_eq!(p.bit_vars, 30);
+        assert_eq!(p.fold_schedule, [6, 3, 3, 2]);
+        assert_eq!((p.queries, tx.lanes, qp.hdr), (186, 389, 3740));
+        assert_eq!(fp_shape_trial::arena_bound(), 315786);
+        assert!(fp_shape_trial::arena_bound() <= fp_shape_trial::ARENA);
+        assert_eq!(cop + 2 * n, 12660);
         assert_eq!(n, 30);
         assert_eq!(execution.activation_counts[20], num_masks);
         assert!(num_masks <= fp_shape_trial::BANK && cop + 2 * n <= fp_shape_trial::BANK);

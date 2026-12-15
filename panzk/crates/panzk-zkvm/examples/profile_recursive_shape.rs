@@ -225,20 +225,64 @@ fn main() -> Result<()> {
     let [path, arena, counts, live, cap, arena_cap] = &args[..] else {
         return Err("use scripts/profile-recursive-shape".into());
     };
-    let trace = Trace {
-        prog: load(path)?,
-        counts: counts
-            .split(',')
-            .map(str::parse)
-            .collect::<std::result::Result<_, _>>()?,
-        arena: arena.parse()?,
+    let envelope = counts == "envelope";
+    let prog = load(path)?;
+    let trace = if envelope {
+        if prog.name() != "uniform_child_opening"
+            || prog.regions().len() != 21
+            || prog.regions()[20].name != "uniform_bank_slot"
+        {
+            return Err("expected standalone q30 opening book".into());
+        }
+        println!(
+            "  fixed q30 envelope, maximum honest Arena={} cap={} slots={}",
+            fp_shape_trial::arena_bound(),
+            fp_shape_trial::ARENA,
+            fp_shape_trial::BANK
+        );
+        Trace {
+            prog,
+            counts: fp_shape_trial::envelope(),
+            arena: fp_shape_trial::arena_bound(),
+        }
+    } else {
+        Trace {
+            prog,
+            counts: counts
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<_, _>>()?,
+            arena: arena.parse()?,
+        }
     };
     if trace.arena > (1 << 28) || trace.counts.iter().any(|&n| n > 1 << 27) {
         return Err("shape exceeds profiling limit".into());
     }
     let (layout, cop) = trace.layout()?;
-    if live != "-" && layout.committed_data_bits() / 64 != live.parse::<usize>()? {
-        return Err("wrong book or Arena size class: data total differs from measured log".into());
+    let cap = if envelope {
+        Some(fp_shape_trial::BANK)
+    } else {
+        (cap != "-").then(|| cap.parse()).transpose()?
+    };
+    let arena_cap = if envelope {
+        Some(fp_shape_trial::ARENA)
+    } else {
+        (arena_cap != "-").then(|| arena_cap.parse()).transpose()?
+    };
+    if live != "-" {
+        let observed: usize = live.parse()?;
+        if layout.committed_data_bits() / 64 == observed {
+            println!("  measured total matches native layout");
+        } else if trace
+            .retile(&layout, true, cap, arena_cap)?
+            .committed_data_bits()
+            / 64
+            == observed
+        {
+            println!("  measured total matches exact cuts and supplied caps");
+        } else {
+            return Err("measured total differs: check book, Arena size class and caps".into());
+        }
     }
     trace.breakdown(&layout);
     let n = report("native", &layout, cop)?;
@@ -252,11 +296,12 @@ fn main() -> Result<()> {
         &trace.retile(&layout, true, None, None)?,
         cop,
     )?;
-    if cap != "-" || arena_cap != "-" {
-        let cap = (cap != "-").then(|| cap.parse()).transpose()?;
-        let arena_cap = (arena_cap != "-").then(|| arena_cap.parse()).transpose()?;
+    if cap.is_some() || arena_cap.is_some() {
         for (tight, name) in [(false, "caps"), (true, "caps + exact static cuts")] {
             let n = report(name, &trace.retile(&layout, tight, cap, arena_cap)?, cop)?;
+            if envelope && tight && (n != 30 || cop + 2 * n > fp_shape_trial::BANK) {
+                return Err("q30 envelope fails to retain its own capacity".into());
+            }
             if let Some(bound) = cap {
                 println!(
                     "    next mask ceiling slack={}",
