@@ -1,0 +1,20 @@
+[package]
+name = "uniform-meter"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace]
+resolver = "2"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+dsig-solana-wire = { path = "../../../dsig-solana-wire", default-features = false }
+pinocchio = { version = "0.12", default-features = false }
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+overflow-checks = false
