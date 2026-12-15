@@ -32,7 +32,7 @@
 use crate::zkhol::{Builder, Dag, View};
 use crate::zolean::{
     HolTheory, ZoleanCert, ZoleanDomain, ZoleanEntryMode, ZoleanError, ZoleanProof,
-    hol_sequent_hash48, zkhol_semvm_program,
+    zkhol_semvm_program,
 };
 use dsig_binfield::{BinDigest, BinTarget, BinZkProfile};
 use std::collections::HashMap;
@@ -52,8 +52,7 @@ impl HolGateStatement {
             .steps
             .get(target as usize)
             .ok_or_else(|| ZoleanError::InvalidWitness("HOL target step out of bounds".into()))?;
-        let theory = HolTheory::from_dag(d);
-        let goal_hash = hol_sequent_hash48(&d.w.ar, step.hyps, step.concl);
+        let (theory, goal_hash) = HolTheory::with_goal(d, step.hyps, step.concl);
         Ok(Self { theory, goal_hash })
     }
 
