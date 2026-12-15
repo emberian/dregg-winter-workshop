@@ -6,8 +6,9 @@ import PanZk.Zkvm.WordCompile
 # Registered word transitions in recursive Sheetpan
 
 A registration fixes a bounded, flat WPRG, two four-word port maps and
-a number k of live transitions. Every physical lane satisfies the same
-padded WordAnd relation. Only the first k lanes are linked. We use the
+a number k of live transitions. At scale d in 0..6 each lane has
+64·2^d words and 32·2^d rows, with 64/2^d physical lanes. Every lane
+satisfies the same padded WordAnd relation. Only the first k lanes are linked. We use the
 actual Lean WPRG denotation, and prove that padding preserves the relation.
 
 The arithmetic theorem `chain_run` turns a height n−1 extracted chain into
@@ -35,25 +36,58 @@ set_option linter.unusedSectionVars false
 
 abbrev Word := BitVec 64
 abbrev State := Fin 4 → Word
-abbrev Lane := Fin 64 → Word
-abbrev Batch := Fin 64 → Lane
+abbrev Scale := Fin 7
 
-/-- Port maps may alias. The registered layout, rather than the advisory
-input and output runs of a WPRG header, selects the public state. -/
+def width (d : Scale) : Nat := 64 * 2 ^ d.val
+def rowsPerLane (d : Scale) : Nat := 32 * 2 ^ d.val
+def laneCount (d : Scale) : Nat := 64 / 2 ^ d.val
+
+/-- Every supported scale occupies the same physical word and row tables.
+The original 64×64 layout is scale zero. -/
+theorem capacity : ∀ d : Scale,
+    0 < laneCount d ∧ laneCount d ≤ 64 ∧
+    width d * laneCount d = 4096 ∧ rowsPerLane d * laneCount d = 2048 := by
+  decide
+
+theorem default_shape : width 0 = 64 ∧ rowsPerLane 0 = 32 ∧ laneCount 0 = 64 := by
+  decide
+
+theorem widest_shape : width 6 = 4096 ∧ rowsPerLane 6 = 2048 ∧ laneCount 6 = 1 := by
+  decide
+
+instance (d : Scale) : NeZero (laneCount d) := ⟨Nat.ne_of_gt (capacity d).1⟩
+
+abbrev Lane (d : Scale) := Fin (width d) → Word
+abbrev Batch (d : Scale) := Fin (laneCount d) → Lane d
+
+/-- Port maps may alias. Registration fixes the port maps and the physical
+scale. The proofs cover any permitted scale, including the smallest fit. -/
 structure Program where
   circuit : WordCircuit
-  size : circuit.numWords ≤ 64
+  scale : Scale := 0
+  size : circuit.numWords ≤ width scale
   nonempty : 0 < circuit.andRows.length
-  rows : circuit.andRows.length ≤ 32
+  rows : circuit.andRows.length ≤ rowsPerLane scale
   flat : circuit.mulRows = []
   bounded : ∀ r ∈ circuit.andRows, r.Bounded circuit.numWords
   inputs : Fin 4 → Fin circuit.numWords
   outputs : Fin 4 → Fin circuit.numWords
   k : Nat
   pos : 0 < k
-  bound : k ≤ 64
+  bound : k ≤ laneCount scale
 
 variable (p : Program)
+
+/-- Rust picks the smallest scale satisfying both bounds. That choice
+maximizes the legal live prefix among the fitting geometries. -/
+def Fits (c : WordCircuit) (d : Scale) : Prop :=
+  c.numWords ≤ width d ∧ c.andRows.length ≤ rowsPerLane d
+
+theorem maximal_batch (smallest : ∀ d, Fits p.circuit d → p.scale ≤ d) :
+    Fits p.circuit p.scale ∧
+      ∀ d, Fits p.circuit d → laneCount d ≤ laneCount p.scale := by
+  have monotone : ∀ d e : Scale, d ≤ e → laneCount e ≤ laneCount d := by decide
+  exact ⟨⟨p.size, p.rows⟩, fun d fit => monotone p.scale d (smallest d fit)⟩
 
 def read (ports : Fin 4 → Fin p.circuit.numWords) (w : Nat → Word) : State :=
   fun i => w (ports i).val
@@ -62,21 +96,22 @@ def read (ports : Fin 4 → Fin p.circuit.numWords) (w : Nat → Word) : State :
 def Step (a b : State) : Prop :=
   ∃ w, p.circuit.Sat w ∧ read p p.inputs w = a ∧ read p p.outputs w = b
 
-def laneWords (l : Lane) (i : Nat) : Word := if h : i < 64 then l ⟨i, h⟩ else 0#64
+def laneWords {d : Scale} (l : Lane d) (i : Nat) : Word :=
+  if h : i < width d then l ⟨i, h⟩ else 0#64
 
 def zeroRow : WordAndRow := ⟨.zero, .zero, .zero⟩
 
 def paddedRows : List WordAndRow :=
-  p.circuit.andRows ++ List.replicate (32 - p.circuit.andRows.length) zeroRow
+  p.circuit.andRows ++ List.replicate (rowsPerLane p.scale - p.circuit.andRows.length) zeroRow
 
-theorem padded_rows_length : (paddedRows p).length = 32 := by
+theorem padded_rows_length : (paddedRows p).length = rowsPerLane p.scale := by
   have := p.rows
   rw [paddedRows, List.length_append, List.length_replicate]
   omega
 
 /-- The actual padded rows are sufficient even with arbitrary extra
 witness words in columns past the original circuit's extent. -/
-theorem padded_exact (l : Lane) (w : Nat → Word)
+theorem padded_exact (l : Lane p.scale) (w : Nat → Word)
     (agrees : ∀ i < p.circuit.numWords, laneWords l i = w i) :
     (∀ r ∈ paddedRows p, r.Sat (laneWords l)) ↔ p.circuit.Sat w := by
   constructor
@@ -91,20 +126,37 @@ theorem padded_exact (l : Lane) (w : Nat → Word)
       subst r
       simp [zeroRow, WordAndRow.Sat]
 
-def before (l : Lane) := read p p.inputs (laneWords l)
-def after (l : Lane) := read p p.outputs (laneWords l)
+def before (l : Lane p.scale) := read p p.inputs (laneWords l)
+def after (l : Lane p.scale) := read p p.outputs (laneWords l)
 
 /-- Wires connect four words at each boundary. Inactive lanes have valid
 rows but no edges into the live path. -/
-structure Linked (a b : State) (batch : Batch) : Prop where
+structure Linked (a b : State) (batch : Batch p.scale) : Prop where
   first : before p (batch 0) = a
   next : ∀ i (h : i + 1 < p.k),
-    after p (batch ⟨i, by have := p.bound; omega⟩) =
-    before p (batch ⟨i+1, by have := p.bound; omega⟩)
-  last : after p (batch ⟨p.k-1, by have := p.bound; omega⟩) = b
+    after p (batch ⟨i, by have hk := p.bound; omega⟩) =
+    before p (batch ⟨i+1, by have hk := p.bound; omega⟩)
+  last : after p (batch ⟨p.k-1, by have hk := p.bound; have hp := p.pos; omega⟩) = b
 
-def RowsHold (batch : Batch) : Prop :=
+def RowsHold (batch : Batch p.scale) : Prop :=
   ∀ i, ∀ r ∈ paddedRows p, r.Sat (laneWords (batch i))
+
+/-- The prover fills spare physical lanes by repeating lane zero.
+This construction works for every legal nonempty live prefix. -/
+def fill (live : Fin p.k → Lane p.scale) : Batch p.scale :=
+  fun i => if hi : i.val < p.k then live ⟨i.val, hi⟩ else live ⟨0, p.pos⟩
+
+theorem fill_valid (live : Fin p.k → Lane p.scale)
+    (valid : ∀ i, p.circuit.Sat (laneWords (live i))) :
+    RowsHold p (fill p live) ∧
+      ∀ i : Fin p.k, fill p live ⟨i.val, Nat.lt_of_lt_of_le i.isLt p.bound⟩ = live i := by
+  constructor
+  · intro i
+    apply (padded_exact p _ _ (fun _ _ => rfl)).mpr
+    unfold fill
+    split <;> exact valid _
+  · intro i
+    simp [fill, i.isLt]
 
 def Block (a b : State) : Prop := ∃ batch, RowsHold p batch ∧ Linked p a b batch
 
@@ -116,7 +168,7 @@ theorem block_iff (a b : State) : blockOk p a b = true ↔ Block p a b := by
   unfold blockOk
   exact ⟨of_decide_eq_true, decide_eq_true⟩
 
-theorem lane_step {batch : Batch} (sat : RowsHold p batch) (i : Fin 64) :
+theorem lane_step {batch : Batch p.scale} (sat : RowsHold p batch) (i : Fin (laneCount p.scale)) :
     Step p (before p (batch i)) (after p (batch i)) :=
   ⟨laneWords (batch i), (padded_exact p _ _ (fun _ _ => rfl)).mp (sat i), rfl, rfl⟩
 
@@ -182,35 +234,51 @@ theorem chain_run {g cur : State} {ss : List State} {n : Nat}
     exact run
 
 
-/-- The registered step has a flat 64×64 word table. The state wires
-carry four words, with no disjointness requirement on input/output maps. -/
-def lanes (table : Nat → Word) : Batch := fun i j => table (64 * i.val + j.val)
+/-- The flattened word table has 4096 entries at every scale. -/
+def lanes (table : Nat → Word) : Batch p.scale :=
+  fun i j => table (width p.scale * i.val + j.val)
+
+theorem lane_index_bound (d : Scale) (i : Fin (laneCount d)) (j : Fin (width d)) :
+    width d * i.val + j.val < 4096 := by
+  have h := Nat.mul_le_mul_left (width d) i.isLt
+  rw [Nat.mul_succ, (capacity d).2.2.1] at h
+  have := j.isLt
+  omega
+
+/-- Distinct lanes occupy disjoint ranges in the committed table. -/
+theorem lane_order (d : Scale) (i k : Fin (laneCount d)) (j l : Fin (width d))
+    (lt : i.val < k.val) : width d * i.val + j.val < width d * k.val + l.val := by
+  have h := Nat.mul_le_mul_left (width d) lt
+  rw [Nat.mul_succ] at h
+  have := j.isLt
+  omega
 
 /-- The three physical ranges in `TransitionPorts::link`. Only the first
 k-1 adjacent pairs are linked. -/
 structure Ranges (a b : State) (table : Nat → Word) : Prop where
   start : ∀ w, table (p.inputs w).val = a w
   adjacent : ∀ i, i+1 < p.k → ∀ w,
-    table (64*i + (p.outputs w).val) = table (64 + 64*i + (p.inputs w).val)
-  finish : ∀ w, table (64*(p.k-1) + (p.outputs w).val) = b w
+    table (width p.scale * i + (p.outputs w).val) =
+    table (width p.scale + width p.scale * i + (p.inputs w).val)
+  finish : ∀ w, table (width p.scale * (p.k-1) + (p.outputs w).val) = b w
 
 theorem ranges_link {a b : State} {table : Nat → Word} (h : Ranges p a b table) :
-    Linked p a b (lanes table) := by
-  have port (m : Fin p.circuit.numWords) : m.val < 64 := Nat.lt_of_lt_of_le m.isLt p.size
+    Linked p a b (lanes p table) := by
+  have port (m : Fin p.circuit.numWords) : m.val < width p.scale := Nat.lt_of_lt_of_le m.isLt p.size
   constructor
   · funext w
     simpa [before, read, laneWords, lanes, port] using h.start w
   · intro i hi
     funext w
     simp only [before, after, read, laneWords, port, dite_true, lanes]
-    rw [show 64 * (i+1) = 64 + 64*i by omega]
+    rw [Nat.mul_succ, Nat.add_comm (width p.scale * i) (width p.scale)]
     exact h.adjacent i hi w
   · funext w
     simpa [after, read, laneWords, lanes, port] using h.finish w
 
 /-- The public API takes a count of logical applications. The wire header
-has a zero-based height and a physical count. Rust checks the multiplication
-of the block count by 64 before constructing that header. -/
+has a zero-based height and charges a fixed 64 slots per block even at
+scales with fewer physical lanes. Rust checks that product for overflow. -/
 structure Counts (steps height total : Nat) : Prop where
   positive : 0 < steps
   whole : steps % p.k = 0
@@ -231,7 +299,7 @@ theorem counts_exact {steps height total : Nat} (pins : Counts p steps height to
   have h : height+1 = steps / p.k := by rw [pins.heightEq]; omega
   rw [h]
   exact ⟨eq.symm, pins.slotsEq, by
-    have le := Nat.mul_le_mul_right (steps / p.k) p.bound
+    have le := Nat.mul_le_mul_right (steps / p.k) (Nat.le_trans p.bound (capacity p.scale).2.1)
     rw [eq, ← pins.slotsEq] at le
     exact Nat.lt_of_le_of_lt le pins.checked⟩
 
@@ -250,10 +318,10 @@ query. Both obligations refer to the same committed word table. -/
 structure Lowering (pcs : ScopedSheetpan.Pcs State D) (log : ScopedSheetpan.Log State D)
     (coin : SheetpanCoin) (vk : D) (g : State) (base : Nat) : Prop where
   /-- Padded WordAnd opening soundness on all physical lanes for the
-  chosen circuit, including the 64-word layout and all source shifts. -/
+  chosen circuit, including the scaled layout and all source shifts. -/
   rows : ∀ cur h root, ScopedSheetpan.Accepts pcs coin vk g cur h root →
     ScopedSheetpan.Holds (pcs vk g cur h root) →
-    RowsHold p (lanes (tableAt base (pcs vk g cur h root)))
+    RowsHold p (lanes p (tableAt base (pcs vk g cur h root)))
   /-- The same query carries the previous/current states wired into
   that table. It also enforces the VK and genesis or predecessor check. -/
   links : ∀ cur h root, ScopedSheetpan.Accepts pcs coin vk g cur h root →
@@ -322,7 +390,12 @@ theorem knowledge_sound (Xof : List Nat → D)
     exact Or.inl ⟨⟨ss, extracted, valid⟩, run⟩
   · exact Or.inr exception
 
+#assert_std_axioms capacity
+#assert_std_axioms maximal_batch
+#assert_std_axioms lane_order
+#assert_std_axioms lane_index_bound
 #assert_std_axioms padded_exact
+#assert_std_axioms fill_valid
 #assert_std_axioms ranges_link
 #assert_std_axioms counts_exact
 #assert_std_axioms chain_run
