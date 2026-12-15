@@ -11,8 +11,9 @@
 //! Zero handwritten Rust circuit constraints: [`pinned_rv64im_gpt_program`] loads the canonical
 //! Lean-emitted 10-region `SVB6` book [`RV64IM_GPT_MMAP_SEMBOOK`] directly via
 //! [`SemVmProgram::from_lean_book_bytes`] and proves executions in hiding `UniformPlan`
-//! `BinZkProfile::Standard128` (`BinTarget::Qrom128`) post-quantum zero-knowledge welded to
-//! [`dsig_slab::twist::UmemTwistCo`] and `.zolean` [`ZoleanCert`].
+//! `BinZkProfile::Standard128` (`BinTarget::Qrom128`) post-quantum zero-knowledge alongside
+//! [`dsig_slab::twist::UmemTwistCo`] and `.zolean` [`ZoleanCert`]. SemVM and Twist agree on
+//! boundary roots. Twist does not yet check SemVM's ordered RAM event digest.
 
 use std::sync::OnceLock;
 
@@ -20,11 +21,11 @@ use dsig_binfield::{BIN_DIGEST_BYTES, BinDigest, BinTarget, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::twist::{
-    UmemChainError, UmemChainProof, params as twist_params, prove_umem_chain,
+    UmemChainError, UmemChainProof, params as twist_params, prove_umem_chain_from_states,
     segments as twist_segments, verify_umem_chain,
 };
 use dsig_slab::zk::ZkPcsMode;
-use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, UmemRoot};
+use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, UmemRoot, UmemUniformState};
 
 use crate::ts12;
 use crate::sem_vm::{
@@ -75,6 +76,7 @@ const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431;
 
 const SEED_DOM_MMAP_SALT: &[u8] = b"panzk-zkvm/rv64im_gpt/mmap_bus_salt/v1";
 const SEED_DOM_PORTAL_SALT: &[u8] = b"panzk-zkvm/rv64im_gpt/portal_bus_salt/v1";
+const SEED_DOM_INIT_RAM: &[u8] = b"panzk-zkvm/rv64im_gpt/init_ram/v1";
 const SEED_DOM_TWIST: &[u8] = b"panzk-zkvm/rv64im_gpt/umem_twist/v1";
 const SEED_DOM_SEMVM: &[u8] = b"panzk-zkvm/rv64im_gpt/sem_vm/v1";
 const SEED_DOM_ZOLEAN: &[u8] = b"panzk-zkvm/rv64im_gpt/zolean/v1";
@@ -102,6 +104,9 @@ pub enum Rv64GptError {
     StepBudgetExhausted(usize),
     CircuitTrapped(SemOutcome),
     BookDigestMismatch,
+    InitialRamMismatch,
+    InitialA0Mismatch,
+    ProfileMismatch,
     SettledRootMismatch,
     BusPortLinkMismatch(&'static str),
     ZoleanCertMismatch(&'static str),
@@ -1523,8 +1528,19 @@ pub fn rv64_twist_layout() -> Result<(TwistParams, Layout), Rv64GptError> {
     Ok((tp, layout))
 }
 
-/// Complete end-to-end hiding `UniformPlan` (`Standard128` / `Qrom128`) post-quantum certificate
-/// welding 64-bit `RV64IM + seL4 GptCNode + Mmap` (`sem_vm`), `UmemTwistCo`, and `.zolean`.
+/// Public inputs supplied independently of the proof. The program digest includes the boot
+/// registers other than `a0`, which enters SemVM separately as `arg1`.
+#[derive(Clone, Copy, Debug)]
+pub struct Rv64GptMmapInputs {
+    pub program_gpt_digest: [u64; 4],
+    pub init_a0: u64,
+    pub pre_umem_root: UmemRoot,
+    pub zolean_env_root: BinDigest,
+    pub zolean_goal_hash: BinDigest,
+    pub profile: BinZkProfile,
+}
+
+/// Hiding SemVM, Twist and mapped-object proofs with shared boundary roots.
 #[derive(Clone, Debug)]
 pub struct Rv64GptMmapCert {
     pub profile: BinZkProfile,
@@ -1554,20 +1570,39 @@ pub fn execute_raw_rv64im_sembook(
     Ok(prog.execute(entry_region, arg0, arg1, fuel_limit, [0; 4], initial_arena)?)
 }
 
-/// Build a 4-region `GptAddressSpace`, execute the `RV64IM` `ELF64` binary, and prove the entire
-/// transition in **hiding `Standard128` (`Qrom128` `UniformPlan`) post-quantum zero-knowledge**,
-/// drawing fresh OS `/dev/urandom` entropy for all salts and blinding tapes.
-#[allow(clippy::too_many_arguments)]
-pub fn prove_rv64_elf_gpt_mmap_zk(
+/// Commit the initial RAM once. Authenticate the returned public root before execution.
+/// Keep the opening state private and pass it by value to [`prove_rv64_elf_gpt_mmap_zk`].
+pub fn commit_rv64_ram(
+    ram: [u64; RV64_TWIST_WORDS],
+    profile: BinZkProfile,
+    caller_entropy: [u8; 32],
+) -> Result<(UmemRoot, UmemUniformState), Rv64GptError> {
+    let mut rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_INIT_RAM, caller_entropy)?);
+    dsig_twist::commit_umem_uniform(RV64_TWIST_LOG_K, ram.to_vec(), profile, &mut rng)
+        .map_err(|e| Rv64GptError::UmemChain(e.into()))
+}
+
+/// Derive the standard layout's expected digest directly from the requested ELF.
+/// The digest covers the mapped object's length, not its contents or random bus salt.
+/// The verifier authenticates the object separately via the theorem environment and goal.
+pub fn rv64_elf_program_gpt_digest(
+    elf_bytes: &[u8],
+    portal_id: u64,
+    init_a1: u64,
+) -> Result<[u64; 4], Rv64GptError> {
+    let (gpt, boot, _) = rv64_elf_boot(elf_bytes, [0; 8], portal_id, 0, init_a1, [0; 4], [0; 4])?;
+    compute_rv64_program_gpt_digest(&gpt, &boot)
+}
+
+fn rv64_elf_boot(
     elf_bytes: &[u8],
     mmap_proof_words8: [u64; 8],
     portal_id: u64,
-    init_ram: [u64; RV64_TWIST_WORDS],
     init_a0: u64,
     init_a1: u64,
-    profile: BinZkProfile,
-    caller_entropy: [u8; 32],
-) -> Result<(Rv64GptMmapCert, Rv64ExecutionTrace, CertifiedMmapZoleanEnv, GptAddressSpace), Rv64GptError> {
+    mmap_salt: [u64; 4],
+    portal_salt: [u64; 4],
+) -> Result<(GptAddressSpace, Rv64BootRegs, BinDigest), Rv64GptError> {
     let parsed_elf = load_rv64_mini_elf64(elf_bytes)?;
     let mut gpt = GptAddressSpace::standard_64bit();
     let text_vaddr = gpt.slot_vaddr(1, 0, 12);
@@ -1577,12 +1612,6 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     let stack_vaddr = gpt.slot_vaddr(2, 0, 12);
     let mmap_vaddr = gpt.slot_vaddr(3, 0x42, 12);
     let portal_vaddr = gpt.slot_vaddr(4, 0, 12);
-
-    // 1. Draw fresh 256-bit `DRGLINK/BUS/v1` salts from OS `/dev/urandom` CSPRNG:
-    let mut m_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_MMAP_SALT, caller_entropy)?);
-    let mmap_salt = [m_rng.next_u64(), m_rng.next_u64(), m_rng.next_u64(), m_rng.next_u64()];
-    let mut p_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_PORTAL_SALT, caller_entropy)?);
-    let portal_salt = [p_rng.next_u64(), p_rng.next_u64(), p_rng.next_u64(), p_rng.next_u64()];
 
     let (d_lo, obj_digest48) = mmap_obj_digest48(&mmap_proof_words8);
     let mmap_eh = rv64_pred_expr_hash(CERTIFIED_MMAP_OBJ_CONST_ID, d_lo);
@@ -1649,6 +1678,33 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
         a3: portal_vaddr,
         a7: 93,
     };
+    Ok((gpt, boot, mmap_bus_commit48))
+}
+
+/// Execute the ELF from a committed RAM image and prove at that commitment's profile.
+/// Consumes the private state for its single boundary opening. If opening fails, return
+/// the error to the caller instead of generating a different initial root.
+pub fn prove_rv64_elf_gpt_mmap_zk(
+    elf_bytes: &[u8],
+    mmap_proof_words8: [u64; 8],
+    portal_id: u64,
+    init_state: UmemUniformState,
+    init_a0: u64,
+    init_a1: u64,
+    caller_entropy: [u8; 32],
+) -> Result<(Rv64GptMmapCert, Rv64ExecutionTrace, CertifiedMmapZoleanEnv, GptAddressSpace), Rv64GptError> {
+    let profile = init_state.profile();
+    let init_ram = init_state.memory().data.as_slice().try_into()
+        .map_err(|_| Rv64GptError::InitialRamMismatch)?;
+    // 1. Draw fresh 256-bit `DRGLINK/BUS/v1` salts from OS `/dev/urandom` CSPRNG:
+    let mut m_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_MMAP_SALT, caller_entropy)?);
+    let mmap_salt = [m_rng.next_u64(), m_rng.next_u64(), m_rng.next_u64(), m_rng.next_u64()];
+    let mut p_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_PORTAL_SALT, caller_entropy)?);
+    let portal_salt = [p_rng.next_u64(), p_rng.next_u64(), p_rng.next_u64(), p_rng.next_u64()];
+
+    let (mut gpt, boot, mmap_bus_commit48) = rv64_elf_boot(
+        elf_bytes, mmap_proof_words8, portal_id, init_a0, init_a1, mmap_salt, portal_salt,
+    )?;
     let trace = trace_rv64_guest(&gpt, &boot, init_ram, 64)?;
 
     let portal_bus_commit48 = if let Some((pid, pa0, pa1, ra0, ra1)) = trace.last_portal_args_rets {
@@ -1674,16 +1730,19 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     let (tp, twist_layout) = rv64_twist_layout()?;
     let (twist_wit, twist_final) =
         TwistWitness::execute_ops(&tp, &Init::Image(trace.init_ram.to_vec()), &trace.twist_ops)?;
-    debug_assert_eq!(twist_final.as_slice(), &trace.final_ram[..]);
+    if twist_final.as_slice() != trace.final_ram {
+        return Err(Rv64GptError::GuestTrap("Twist and guest final RAM disagree"));
+    }
     let mut twist_rng = XofRng::from_seed(os_fresh_seed(SEED_DOM_TWIST, caller_entropy)?);
-    let umem_chain = prove_umem_chain(
+    let (_, post_state) = dsig_twist::commit_umem_uniform(
+        tp.log_k, twist_final, profile, &mut twist_rng,
+    ).map_err(UmemChainError::from)?;
+    let umem_chain = prove_umem_chain_from_states(
         &twist_layout,
         "rv64_ram",
         &tp,
-        trace.init_ram.to_vec(),
+        vec![init_state, post_state],
         &[twist_wit],
-        vec![trace.final_ram.to_vec()],
-        profile,
         ZkPcsMode::Uniform,
         &mut twist_rng,
     )?;
@@ -1747,21 +1806,28 @@ pub fn prove_rv64_elf_gpt_mmap_zk(
     Ok((cert, trace, zenv, gpt))
 }
 
-/// Verify an end-to-end [`Rv64GptMmapCert`] strictly enforcing `profile` (`Standard128` -> `Qrom128`),
-/// `UmemTwistCo` boundary RAM consistency, `rv64SettledRoot` binding, `sem_vm` hiding `UniformPlan`
-/// proof, and the exact 48-byte `DRGLINK/BUS/v1` `.zolean` proof-object link!
+/// Verify the bundle against the caller's request. Success authenticates both boundary roots
+/// and SemVM's event digest. Equality of that ordered event stream with Twist's cycles remains
+/// unproved. In particular the boundary checks alone cannot authenticate individual loads.
 pub fn verify_rv64_elf_gpt_mmap_zk(
     cert: &Rv64GptMmapCert,
-    expected_program_gpt_digest: &[u64; 4],
-    expected_zolean_env_root: &BinDigest,
-    expected_zolean_goal_hash: &BinDigest,
-    profile: BinZkProfile,
+    expected: &Rv64GptMmapInputs,
 ) -> Result<(), Rv64GptError> {
+    let profile = expected.profile;
+    if cert.profile != profile {
+        return Err(Rv64GptError::ProfileMismatch);
+    }
+    if cert.sem_statement.arg1 != expected.init_a0 {
+        return Err(Rv64GptError::InitialA0Mismatch);
+    }
+    if cert.pre_umem_root != expected.pre_umem_root {
+        return Err(Rv64GptError::InitialRamMismatch);
+    }
     let prog = pinned_rv64im_gpt_program()?;
     if cert.book_digest != *prog.book_digest() {
         return Err(Rv64GptError::BookDigestMismatch);
     }
-    if cert.program_gpt_digest != *expected_program_gpt_digest {
+    if cert.program_gpt_digest != expected.program_gpt_digest {
         return Err(Rv64GptError::SettledRootMismatch);
     }
     if cert.sem_statement.entry_region != 0 || cert.sem_statement.outcome != SemOutcome::Ok {
@@ -1770,7 +1836,6 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
 
     // 1. Verify hiding `UmemTwistCo` RAM continuation (`pre_umem_root -> post_umem_root`):
     let (tp, twist_layout) = rv64_twist_layout()?;
-    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile, ZkPcsMode::Uniform)?;
     if cert.umem_chain.roots.len() != 2
         || cert.umem_chain.roots[0] != cert.pre_umem_root
         || cert.umem_chain.roots[1] != cert.post_umem_root
@@ -1778,13 +1843,15 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
         return Err(Rv64GptError::BusPortLinkMismatch("UmemTwistCo boundary roots mismatch"));
     }
 
+    verify_umem_chain(&twist_layout, "rv64_ram", &tp, &cert.umem_chain, profile, ZkPcsMode::Uniform)?;
+
     // 2. Verify `settled_root` cryptographically pins `(pre_mem, post_mem, program_gpt_digest, ev_acc, final_a0, mmap_c48, portal_c48)`:
     let pre_mem = compress_rv64_umem_root(cert.pre_umem_root);
     let post_mem = compress_rv64_umem_root(cert.post_umem_root);
     let expected_settled = rv64_settled_root(
         pre_mem,
         post_mem,
-        *expected_program_gpt_digest,
+        expected.program_gpt_digest,
         cert.final_ev_acc,
         cert.final_a0,
         &cert.mmap_bus_commit48,
@@ -1803,10 +1870,10 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
     {
         return Err(Rv64GptError::ZoleanCertMismatch("must be ZkLean Theorem certificate"));
     }
-    if cert.zolean_mmap_cert.env_root != *expected_zolean_env_root {
+    if cert.zolean_mmap_cert.env_root != expected.zolean_env_root {
         return Err(Rv64GptError::ZoleanCertMismatch(".zolean env_root mismatch"));
     }
-    if cert.zolean_mmap_cert.goal_expr_hash != *expected_zolean_goal_hash {
+    if cert.zolean_mmap_cert.goal_expr_hash != expected.zolean_goal_hash {
         return Err(Rv64GptError::ZoleanCertMismatch(".zolean goal_expr_hash mismatch"));
     }
     let expected_port = ZoleanBusPort {
@@ -1825,8 +1892,8 @@ pub fn verify_rv64_elf_gpt_mmap_zk(
         BinZkProfile::Qrom148 => BinTarget::Qrom148,
     };
     cert.zolean_mmap_cert.verify_closed(
-        expected_zolean_env_root,
-        expected_zolean_goal_hash,
+        &expected.zolean_env_root,
+        &expected.zolean_goal_hash,
         profile,
         target,
     )?;
@@ -1912,15 +1979,27 @@ mod tests {
         let mut init_ram = [0u64; RV64_TWIST_WORDS];
         init_ram[0] = 0xABCD_0001;
 
+        let expected_env = build_certified_mmap_zolean_env(&mmap_proof_words8).unwrap();
+        let expected_prog_gpt = rv64_elf_program_gpt_digest(&elf, 1, 0).unwrap();
         let t0 = std::time::Instant::now();
+        let (pre_umem_root, init_state) = commit_rv64_ram(
+            init_ram, BinZkProfile::Standard128, [0x75; 32],
+        ).unwrap();
+        let expected = Rv64GptMmapInputs {
+            program_gpt_digest: expected_prog_gpt,
+            init_a0: 42_000,
+            pre_umem_root,
+            zolean_env_root: expected_env.env.env_root,
+            zolean_goal_hash: expected_env.goal_hash,
+            profile: BinZkProfile::Standard128,
+        };
         let (cert, trace, zenv, gpt) = prove_rv64_elf_gpt_mmap_zk(
             &elf,
             mmap_proof_words8,
             1, // `PORTAL_TURBOSHAKE_POLY_MAC_V1`
-            init_ram,
+            init_state,
             42_000, // guest `init_a0` is public in SemVmStatement.arg1
             0,
-            BinZkProfile::Standard128,
             [0x77; 32],
         )
         .expect("Standard128 RV64IM + GptCNode + Mmap + Portal + Twist + Zolean must prove");
@@ -1934,7 +2013,7 @@ mod tests {
             a3: gpt.slot_vaddr(4, 0, 12),
             a7: 93,
         };
-        let expected_prog_gpt = compute_rv64_program_gpt_digest(&gpt, &expected_boot).unwrap();
+        assert_eq!(cert.umem_chain.roots[0], pre_umem_root);
         assert_eq!(cert.program_gpt_digest, expected_prog_gpt);
         let prove_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -1970,14 +2049,8 @@ mod tests {
         assert_eq!(trace.final_ram[2], q);
 
         let tv = std::time::Instant::now();
-        verify_rv64_elf_gpt_mmap_zk(
-            &cert,
-            &expected_prog_gpt,
-            &zenv.env.env_root,
-            &zenv.goal_hash,
-            BinZkProfile::Standard128,
-        )
-        .expect("Standard128 Qrom128 UniformPlan RV64IM+GPT+Mmap+Zolean proof must verify");
+        verify_rv64_elf_gpt_mmap_zk(&cert, &expected)
+            .expect("Standard128 Qrom128 UniformPlan RV64IM+GPT+Mmap+Zolean proof must verify");
         let verify_ms = tv.elapsed().as_secs_f64() * 1000.0;
         // Compare the same serialized proof components as sem_vm_dreggos_profile.
         // This subtotal excludes roots, public inputs, boundary claims and framing.
@@ -2025,49 +2098,26 @@ mod tests {
             Err(err) => panic!("unexpected Compact20 failure: {err:?}"),
         }
 
-        // REVIEW_05 #6 negative tooth: wrong expected ELF/GPT digest must be rejected!
-        let mut wrong_prog_gpt = expected_prog_gpt;
-        wrong_prog_gpt[0] ^= 1;
-        assert!(
-            verify_rv64_elf_gpt_mmap_zk(
-                &cert,
-                &wrong_prog_gpt,
-                &zenv.env.env_root,
-                &zenv.goal_hash,
-                BinZkProfile::Standard128,
-            )
-            .is_err(),
-            "mismatched expected_program_gpt_digest must be rejected"
-        );
+        // Change the request, leaving the valid certificate and all its internal links intact.
+        let mut other = expected;
+        other.init_a0 += 1;
+        assert_eq!(verify_rv64_elf_gpt_mmap_zk(&cert, &other), Err(Rv64GptError::InitialA0Mismatch));
+        let mut other = expected;
+        other.pre_umem_root = cert.post_umem_root;
+        assert_eq!(verify_rv64_elf_gpt_mmap_zk(&cert, &other), Err(Rv64GptError::InitialRamMismatch));
+        let mut other = expected;
+        other.program_gpt_digest = rv64_elf_program_gpt_digest(&elf, 1, 1).unwrap();
+        assert_eq!(verify_rv64_elf_gpt_mmap_zk(&cert, &other), Err(Rv64GptError::SettledRootMismatch));
 
-        // Tampered 48-byte `DRGLINK/BUS/v1` `mmap_bus_commit48` or `portal_bus_commit48` must fail verification!
+        let mut bad = cert.clone();
+        bad.profile = BinZkProfile::Everyday80;
+        assert_eq!(verify_rv64_elf_gpt_mmap_zk(&bad, &expected), Err(Rv64GptError::ProfileMismatch));
         let mut bad_mmap = cert.clone();
         bad_mmap.mmap_bus_commit48[0] ^= 1;
-        assert!(
-            verify_rv64_elf_gpt_mmap_zk(
-                &bad_mmap,
-                &expected_prog_gpt,
-                &zenv.env.env_root,
-                &zenv.goal_hash,
-                BinZkProfile::Standard128,
-            )
-            .is_err(),
-            "forged mmap DRGLINK/BUS/v1 commit48 must be rejected"
-        );
-
+        assert!(verify_rv64_elf_gpt_mmap_zk(&bad_mmap, &expected).is_err());
         let mut bad_portal = cert.clone();
         bad_portal.portal_bus_commit48[0] ^= 1;
-        assert!(
-            verify_rv64_elf_gpt_mmap_zk(
-                &bad_portal,
-                &expected_prog_gpt,
-                &zenv.env.env_root,
-                &zenv.goal_hash,
-                BinZkProfile::Standard128,
-            )
-            .is_err(),
-            "forged portal DRGLINK/BUS/v1 commit48 must be rejected"
-        );
+        assert!(verify_rv64_elf_gpt_mmap_zk(&bad_portal, &expected).is_err());
     }
 
     #[test]

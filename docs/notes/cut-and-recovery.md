@@ -48,16 +48,17 @@ receive, spend or exit between steps.
 
 ## RV64 needs an ordered memory link
 
-The [ELF verifier](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1753-L1806)
-matches the mapped proof object's 48-byte port and checks Twist's two
-roots. SemVM binds an event digest. Twist never checks that digest.
+The [ELF verifier](../../panzk/crates/panzk-zkvm/src/rv64im_gpt.rs#L1809-L1901)
+matches the mapped proof object's 48-byte port, checks Twist's two
+roots and requires the [caller's starting RAM root and a0](rv64-boundary.md).
+SemVM binds an event digest. Twist never checks that digest.
 The [measured Standard128 bundle](../foundations/rv64-execution.md#measurements)
 is 981,512 B before outer framing. Removing its 70,464 B Twist slab
 opening for free would still leave 911,048 B. The two RAM boundary
 openings alone cost 204,752 B.
 
 Follow the [shared-slab experiment](../foundations/semvm-cuts.md#where-rv64-can-actually-lose-an-opening).
-Pin the caller's initial RAM root, constrain consecutive event indices and
+Constrain consecutive event indices and
 match each operation, address and value to Twist. Require inert padding.
 Test reordered events that preserve both endpoints. Measure the whole ELF
 bundle at the same hiding profile after those checks pass.
