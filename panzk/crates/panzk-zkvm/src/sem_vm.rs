@@ -5773,6 +5773,8 @@ impl SemVmProgram {
             }};
         }
 
+        #[cfg(test)]
+        let bank_start = std::env::var_os("DWW_FP_BANK").filter(|x| x == "1").map(|_| t.clone());
         step_co!(0, &entry_co, &proof.entry, "entry");
         step_co!(1, &regions_co, &proof.regions, "regions");
         for (fc, fp) in field_cos.iter().zip(&proof.fields) {
@@ -5846,6 +5848,12 @@ impl SemVmProgram {
         let (_, _, calls_after_align) = dsig_field::duplex::duplex_tap_cursor();
         let snapshot_call_idx = calls_after_align - 1;
         let aligned_duplex_state = *t.state();
+        #[cfg(test)]
+        if let Some(start) = bank_start {
+            crate::fp_bank::check_child(start, &plan.entry.sys, layout, &proof.entry, &all_sparse,
+                &opening.batch, &rho, _batch_initial, batch_weight, &reserved, mask_base,
+                word_claim.as_ref().expect("batch has an unshared final pad"), aligned_duplex_state);
+        }
 
         let code_point_rho = uplan.code_point(&rho);
         let opening_stmt_digest = binpcs_opening_stmt_digest(

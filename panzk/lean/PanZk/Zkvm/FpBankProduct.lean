@@ -134,11 +134,29 @@ def entryBank (tailPtr batchCoef batchResidual : Nat) (product : List Nat) : SP 
     total ← SP.extAdd total (← SP.extMul msg k)
   SP.trapIf (← neqWords (← (slots ++ [total]).flatMapM SP.extToWords) (extra.drop 20))
 
+/-- The final ClaimBatch check follows all earlier sparse zero checks.
+Count is a fixture input, in [4,65536). -/
+def batchPower (l count : Nat) : SP Nat := do
+  let z ← SP.const 0#64
+  let one ← SP.const 1#64
+  SP.trapIf (← SP.or (← SP.ltu count (← SP.const 4#64)) (← SP.neZero (← SP.shr count 16)))
+  let mut scale ← SP.extConst 1
+  let mut power := l
+  for i in List.range 16 do
+    let bit ← SP.shr count i.toUInt8
+    let limbs ← SP.extToWords power
+    let factor ← (List.range 5).mapM fun j =>
+      SP.mux bit (limbs.getD j z) (if j = 0 then one else z)
+    scale ← SP.extMul scale (← SP.extFromWords factor)
+    power ← SP.extMul power power
+  return scale
+
 /-- Differential test book. Arena words 0..296 are the native absorbed
 run, 298..307 are the seal and folding challenges, then six expected values
 from the native recorder, then batch rows, terminal values and the two
 entry reductions. All five equations are combined into the final residual.
-The fixture uses one claim, whose padded constant is the entry segment send. -/
+The standalone fixture has one claim. A full child supplies its combined
+initial scalar and the ordinal of its final batch query. -/
 def entryProductFixture : SemBook :=
   { name := "fp_bank_entry_product"
     hashKind := .turboShake12
@@ -157,12 +175,15 @@ def entryProductFixture : SemBook :=
       let tail ← readCells one tailPtr 10
       let value ← SP.extFromWords (tail.take 5)
       let weight ← SP.extFromWords ((tail.drop 5).take 5)
-      let l2 := result.getD 4 z
-      let l4 ← SP.extMul l2 l2
-      let init ← SP.extMul l4 (← SP.extMul value weight)
-      let (coef,sum) ← reducePads 1 (← SP.subK tailPtr 13#64) n l4 init
+      let ordinal ← SP.arg1
+      let scale ← batchPower (← SP.extFromWords (← arenaWordsAt one 303 5)) ordinal
+      let init ← SP.extMul scale (← SP.extMul value weight)
+      let (coef,sum) ← reducePads 1 (← SP.subK tailPtr 13#64) n scale init
       let coefW ← SP.extToWords coef
-      let initial ← SP.extFromWords (← arenaWordsAt one 277 5)
+      let initW := (← readCells one (← addC tailPtr (40 + 10*18 + 11*13)) 3).take 5
+      let single ← SP.eq ordinal (← SP.const 4#64)
+      SP.trapIf (← SP.and single (← neqWords initW (← arenaWordsAt one 277 5)))
+      let initial ← SP.extFromWords initW
       let residual ← SP.extAdd sum (← SP.extMul coef initial)
       SP.trapIf (← neqWords (coefW ++ (← SP.extToWords residual)) (tail.drop 10))
       entryBank tailPtr coef residual result
