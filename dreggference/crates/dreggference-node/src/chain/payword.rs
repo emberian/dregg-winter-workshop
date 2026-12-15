@@ -1,0 +1,516 @@
+//! Durable Pool5 PayWord submission. Persist the public Job and delivery
+//! envelopes before calling step. Use one private journal per Job and signer.
+//! Confirmed means RPC confirmation, subject to rollback.
+use super::*;
+use dreggference_sdk::{coreceipt_flash::ix_settle_or_refund_pool5_payword, pool_tab::*};
+use dreggference_wire::{
+    coreceipt_flash::SettleOrRefundPool5PayWordArgs as Args,
+    pool5::{pool5_scope, Pool5State, POOL5_QUAD_DEPTH},
+    pool5_payword::*,
+};
+use dsig_solana_wire::{pcs::SolanaSecurityTier, wire::*, wprg::VkView};
+use serde::{Deserialize, Serialize};
+use std::{fs::File, io::Write};
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Route {
+    pub program: [u8; 32],
+    pub pool_id: [u8; 32],
+    pub verifier: [u8; 32],
+    /// Address of the frozen D12 verification key.
+    pub vk: [u8; 32],
+    pub recipient: [u8; 32],
+    pub recipient_token: Option<[u8; 32]>,
+    pub memo_hash: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Job {
+    route: Route,
+    scope: [u8; 32],
+    tier: u8,
+    args: Vec<u8>,
+    proof: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Progress {
+    Pending(String),
+    Advanced(usize),
+    WaitingForExpiry(u64),
+    Confirmed { signature: String, slot: u64 },
+    Closed,
+}
+
+fn bad(s: &str) -> ChainError {
+    ChainError::Decode(s.into())
+}
+impl Route {
+    fn binding(&self, scope: &[u8; 32], expiry: u64, mode: u64) -> [u8; 32] {
+        pool5_payword_binding(
+            &self.program,
+            &self.pool_id,
+            scope,
+            expiry,
+            mode,
+            &self.recipient,
+            &self.recipient_token.unwrap_or_default(),
+            &self.memo_hash,
+        )
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq)]
+enum Kind {
+    Upload,
+    Crank,
+    Consume,
+    Close,
+}
+#[derive(Serialize, Deserialize)]
+struct Packet {
+    kind: Kind,
+    signature: String,
+    bytes: String,
+    hash: String,
+    last_valid: u64,
+}
+#[derive(Serialize, Deserialize, Default)]
+struct State {
+    id: String,
+    slot: u64,
+    uploaded: usize,
+    seen: Vec<String>,
+    pending: Option<Packet>,
+    settled: Option<String>,
+    closed: bool,
+}
+fn save(path: &Path, s: &State) -> Result<(), ChainError> {
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(&serde_json::to_vec(s).map_err(|_| bad("journal encode"))?)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
+impl Job {
+    pub fn prove(
+        route: Route,
+        witness: &Pool5PayWordSettleWitness,
+        tier: SolanaSecurityTier,
+    ) -> Result<Self, ChainError> {
+        if witness.depth != POOL5_QUAD_DEPTH
+            || !matches!(
+                tier,
+                SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128
+            )
+        {
+            return Err(bad("expected D12 Solana tier"));
+        }
+        let mut w = witness.clone();
+        let mode = if w.k == 0 {
+            PAYWORD_SETTLE_MODE_REFUND
+        } else {
+            PAYWORD_SETTLE_MODE_TICKS
+        };
+        w.binding = route.binding(&w.pool_scope, w.terms.expiry_slot, mode);
+        let (p, proof) = prove_pool5_payword_settle_os(&w, tier)
+            .map_err(|e| bad(&format!("PayWord proof: {e:?}")))?;
+        let args = Args {
+            pool_root: p.pool_root,
+            nullifier: p.nf,
+            payee_proceeds_cm: p.payee_proceeds_cm,
+            payer_refund_cm: p.payer_refund_cm,
+            expiry_slot: p.expiry_slot,
+            settle_mode: p.settle_mode,
+            memo_hash: route.memo_hash,
+        };
+        Ok(Self {
+            route,
+            scope: p.pool_scope,
+            tier: tier.tag(),
+            args: args.encode_bytes().to_vec(),
+            proof: proof.proof_bytes,
+        })
+    }
+
+    /// Advance at most one signed packet. After a transport error call again
+    /// with the same journal. Never regenerate the randomized proof on retry.
+    pub fn step(
+        &self,
+        rpc: &mut RpcChainClient,
+        payer: &dyn Signer,
+        journal: &Path,
+    ) -> Result<Progress, ChainError> {
+        self.drive(rpc, payer, journal, false)
+    }
+    /// Cancel an unfinished upload and reclaim rent. This never refunds
+    /// channel funds. To do that, prove a separate k=0 job after expiry.
+    pub fn close(
+        &self,
+        rpc: &mut RpcChainClient,
+        payer: &dyn Signer,
+        journal: &Path,
+    ) -> Result<Progress, ChainError> {
+        self.drive(rpc, payer, journal, true)
+    }
+    fn drive(
+        &self,
+        rpc: &mut RpcChainClient,
+        payer: &dyn Signer,
+        path: &Path,
+        close: bool,
+    ) -> Result<Progress, ChainError> {
+        let mut lock = path.as_os_str().to_owned();
+        lock.push(".lock");
+        let guard = File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(lock)?;
+        guard
+            .try_lock()
+            .map_err(|_| bad("journal already active"))?;
+        let r = self.route;
+        let genesis = rpc.verify_not_mainnet()?;
+        let genesis: [u8; 32] = bs58::decode(genesis)
+            .into_vec()
+            .map_err(|_| bad("genesis"))?
+            .try_into()
+            .map_err(|_| bad("genesis length"))?;
+        if pool5_scope(&r.program, &genesis, &r.pool_id) != self.scope {
+            return Err(bad("wrong cluster or pool"));
+        }
+        let writer = payer
+            .try_pubkey()
+            .map_err(|e| ChainError::Signing(e.to_string()))?;
+        let mut digest = blake3::Hasher::new_derive_key("dreggference PayWord job v1");
+        digest.update(writer.as_ref());
+        digest.update(&serde_json::to_vec(&self.route).map_err(|_| bad("route encode"))?);
+        digest.update(&self.scope);
+        digest.update(&[self.tier]);
+        digest.update(&(self.args.len() as u64).to_le_bytes());
+        digest.update(&self.args);
+        digest.update(&self.proof);
+        let salt = *digest.finalize().as_bytes();
+        let id = bs58::encode(salt).into_string();
+        let mut s: State = match File::open(path) {
+            Ok(f) => serde_json::from_reader(f).map_err(|_| bad("invalid journal"))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => State {
+                id: id.clone(),
+                ..Default::default()
+            },
+            Err(e) => return Err(e.into()),
+        };
+        if s.id != id {
+            return Err(bad("different job or signer"));
+        }
+        if let Some(signature) = s.settled {
+            return Ok(Progress::Confirmed {
+                signature,
+                slot: s.slot,
+            });
+        }
+        if s.closed {
+            return Ok(Progress::Closed);
+        }
+        if s.pending.is_some() {
+            return reconcile(rpc, path, &mut s, close);
+        }
+        let verifier = Address::from(r.verifier);
+        let vk = Address::from(r.vk);
+        let stage = zk_stage_pda(&verifier, &writer, &salt);
+        let args = Args::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
+            .ok_or_else(|| bad("payword arguments"))?;
+        let stmt = args.to_public(
+            self.scope,
+            r.binding(&self.scope, args.expiry_slot, args.settle_mode),
+        );
+        if args.memo_hash != r.memo_hash || self.args != args.encode_bytes() {
+            return Err(bad("incorrect route"));
+        }
+        let root = stmt.statements_root();
+        let app = Address::from(r.program);
+        let consumer = ix_settle_or_refund_pool5_payword(
+            &app,
+            &writer,
+            &verifier,
+            &stage,
+            &r.pool_id,
+            &Address::from(r.recipient),
+            &args,
+            r.recipient_token.map(Address::from).as_ref(),
+        );
+        let (slot, a) = headers(
+            rpc,
+            &[
+                stage,
+                consumer.accounts[2].pubkey,
+                consumer.accounts[3].pubkey,
+            ],
+            s.slot,
+            dreggference_wire::pool5::POOL5_STATE_LEN,
+        )?;
+        s.slot = slot;
+        let data = if let Some(acc) = &a[0] {
+            let d = &acc.data;
+            if acc.owner != verifier
+                || d.len() < STAGE_STATE_OFF
+                || &d[..8] != STAGE_MAGIC
+                || &d[STAGE_WRITER..STAGE_VK_KEY] != writer.as_ref()
+                || &d[STAGE_VK_KEY..STAGE_VK_DIGEST] != vk.as_ref()
+                || d[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT] != pool5_payword_d12_vk().1
+                || d[STAGE_STATEMENTS_ROOT..STAGE_TIER] != root
+                || d[STAGE_TIER] != self.tier
+            {
+                return Err(bad("unexpected proof stage"));
+            }
+            Some(d.as_slice())
+        } else {
+            None
+        };
+        let (kind, ixs) = if close {
+            if data.is_none() {
+                s.closed = true;
+                save(path, &s)?;
+                return Ok(Progress::Closed);
+            }
+            (
+                Kind::Close,
+                vec![ix_zk_close_stage(&verifier, &writer, &stage)],
+            )
+        } else {
+            if a[2].is_some() {
+                return Err(bad("nullifier occupied, settlement outcome unknown"));
+            }
+            let pool = a[1]
+                .as_ref()
+                .filter(|x| x.owner == app)
+                .and_then(|x| Pool5State::load(&x.data))
+                .ok_or_else(|| bad("missing Pool5"))?;
+            let (payload, key) = pool5_payword_d12_vk();
+            if usize::from(pool.depth()) != POOL5_QUAD_DEPTH
+                || pool.pool_id() != &r.pool_id
+                || pool.pool_scope(&r.program) != self.scope
+                || pool.verifier_program() != &r.verifier
+                || pool.payword_vk_digest() != key
+                || pool.min_security_tier() > self.tier
+                || !pool.is_known_root(&args.pool_root)
+            {
+                return Err(bad("stale opening or wrong deployment"));
+            }
+            if args.settle_mode == PAYWORD_SETTLE_MODE_REFUND && slot < args.expiry_slot {
+                return Ok(Progress::WaitingForExpiry(args.expiry_slot));
+            }
+            stmt.check_onchain_invariants(slot)
+                .map_err(|_| bad("invalid settlement"))?;
+            if (s.uploaded == 0) != data.is_none() {
+                return Err(bad("stage and journal disagree"));
+            }
+            if data.is_none() {
+                let (_, keys) = headers(rpc, &[vk], slot, VK_HEADER_BYTES)?;
+                if !keys[0].as_ref().is_some_and(|x| {
+                    x.owner == verifier
+                        && zk_vk_frozen(&x.data)
+                        && x.data.starts_with(VK_MAGIC)
+                        && x.data.get(VK_DIGEST..VK_PHASE) == Some(key.as_slice())
+                }) {
+                    return Err(bad("missing frozen PayWord VK"));
+                }
+            }
+            match data {
+                Some(d) if d[STAGE_PHASE] == PHASE_VERIFIED => (Kind::Consume, vec![consumer]),
+                Some(d) if matches!(d[STAGE_PHASE], PHASE_FROZEN | PHASE_VERIFYING) => (
+                    Kind::Crank,
+                    vec![ix_zk_verify_crank_auto(&verifier, &vk, &stage, d)],
+                ),
+                _ => {
+                    let tail = VkView::parse(payload)
+                        .ok_or_else(|| bad("VK parse"))?
+                        .wprg
+                        .scratch_tail_bytes_for_tier(self.tier);
+                    let plan = zk_stage_packets_v1(
+                        &verifier,
+                        &writer,
+                        &vk,
+                        &salt,
+                        &root,
+                        self.tier,
+                        &self.proof,
+                        tail,
+                        1,
+                    )
+                    .ok_or_else(|| bad("stage plan"))?;
+                    (
+                        Kind::Upload,
+                        plan.into_iter()
+                            .nth(s.uploaded)
+                            .ok_or_else(|| bad("upload exhausted"))?,
+                    )
+                }
+            }
+        };
+        let latest = rpc.rpc_call(
+            "getLatestBlockhash",
+            json!([{"commitment":"confirmed","minContextSlot":slot}]),
+        )?;
+        let hash: Hash = latest["value"]["blockhash"]
+            .as_str()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| bad("blockhash"))?;
+        let last_valid = latest["value"]["lastValidBlockHeight"]
+            .as_u64()
+            .ok_or_else(|| bad("validity window"))?;
+        let tx = build_zk_tx_v1(&ixs, &writer, &[payer], hash, Some(1_400_000))
+            .map_err(|e| ChainError::Signing(e.to_string()))?;
+        let signature = tx.signatures[0].to_string();
+        if s.seen.contains(&signature) {
+            return Ok(Progress::Pending(signature));
+        }
+        let bytes = wincode::serialize(&tx).map_err(|_| bad("wire encode"))?;
+        if bytes.len() > 4096 {
+            return Err(bad("signed packet too large"));
+        }
+        s.pending = Some(Packet {
+            kind,
+            signature,
+            bytes: BASE64.encode(bytes),
+            hash: hash.to_string(),
+            last_valid,
+        });
+        save(path, &s)?;
+        broadcast(rpc, s.pending.as_ref().unwrap())
+    }
+}
+
+// Use a common bank and one slice length for the whole batch. The pool
+// must fit in full, but the crank only reads 168 bytes from a large stage.
+fn headers(
+    rpc: &RpcChainClient,
+    keys: &[Address],
+    min: u64,
+    len: usize,
+) -> Result<(u64, Vec<Option<AccountInfoSummary>>), ChainError> {
+    let addresses: Vec<_> = keys.iter().map(ToString::to_string).collect();
+    let v=rpc.rpc_call("getMultipleAccounts", json!([addresses,{"encoding":"base64","commitment":"confirmed","minContextSlot":min,"dataSlice":{"offset":0,"length":len}}]))?;
+    let slot = v["context"]["slot"]
+        .as_u64()
+        .filter(|slot| *slot >= min)
+        .ok_or_else(|| bad("stale bank"))?;
+    let accounts = RpcChainClient::decode_escrow_snapshots(&v, keys.len())?;
+    for entry in v["value"]
+        .as_array()
+        .ok_or_else(|| bad("missing accounts"))?
+    {
+        if !entry.is_null()
+            && (entry["executable"] != false
+                || entry["data"][1] != "base64"
+                || !entry["lamports"].as_u64().is_some_and(|l| l > 0))
+        {
+            return Err(bad("invalid account header"));
+        }
+    }
+    Ok((slot, accounts))
+}
+
+fn broadcast(rpc: &RpcChainClient, p: &Packet) -> Result<Progress, ChainError> {
+    let received = rpc.rpc_call(
+        "sendTransaction",
+        json!([p.bytes,{"encoding":"base64","preflightCommitment":"confirmed","maxRetries":0}]),
+    )?;
+    if received.as_str() != Some(p.signature.as_str()) {
+        return Err(bad("unexpected submission signature"));
+    }
+    Ok(Progress::Pending(p.signature.clone()))
+}
+
+fn reconcile(
+    rpc: &RpcChainClient,
+    path: &Path,
+    s: &mut State,
+    close: bool,
+) -> Result<Progress, ChainError> {
+    let p = s.pending.as_ref().unwrap();
+    let result = rpc.rpc_call(
+        "getSignatureStatuses",
+        json!([[p.signature],{"searchTransactionHistory":true}]),
+    )?;
+    let status = result
+        .pointer("/value/0")
+        .ok_or_else(|| bad("missing signature status"))?;
+    if status.is_null() {
+        let valid = rpc.rpc_call(
+            "isBlockhashValid",
+            json!([p.hash,{"commitment":"confirmed","minContextSlot":s.slot}]),
+        )?;
+        if valid["value"] == true {
+            if close && p.kind != Kind::Close {
+                return Ok(Progress::Pending(p.signature.clone()));
+            }
+            return broadcast(rpc, p);
+        }
+        // Never turn an RPC miss into a payment receipt. Wait for a rooted
+        // bank beyond the original validity window before permitting recovery.
+        let height = rpc
+            .rpc_call("getBlockHeight", json!([{"commitment":"finalized"}]))?
+            .as_u64()
+            .ok_or_else(|| bad("block height"))?;
+        if valid["value"] != false || height <= p.last_valid {
+            return Ok(Progress::Pending(p.signature.clone()));
+        }
+        s.pending = None;
+        save(path, s)?;
+        return Err(bad(
+            "expired with no status; check stage and nullifier before retry",
+        ));
+    }
+    if !matches!(
+        status["confirmationStatus"].as_str(),
+        Some("confirmed" | "finalized")
+    ) {
+        return Ok(Progress::Pending(p.signature.clone()));
+    }
+    let slot = status["slot"]
+        .as_u64()
+        .filter(|v| *v >= s.slot)
+        .ok_or_else(|| bad("invalid confirmation slot"))?;
+    let err = status
+        .get("err")
+        .ok_or_else(|| bad("missing transaction result"))?;
+    let p = s.pending.take().unwrap();
+    s.slot = slot;
+    s.seen.push(p.signature.clone());
+    if !err.is_null() {
+        save(path, s)?;
+        return Err(ChainError::TransactionFailed {
+            message: err.to_string(),
+            logs: String::new(),
+        });
+    }
+    let progress = match p.kind {
+        Kind::Consume => {
+            s.settled = Some(p.signature.clone());
+            Progress::Confirmed {
+                signature: p.signature,
+                slot,
+            }
+        }
+        Kind::Close => {
+            s.closed = true;
+            Progress::Closed
+        }
+        kind => {
+            if kind == Kind::Upload {
+                s.uploaded += 1
+            }
+            Progress::Advanced(s.seen.len())
+        }
+    };
+    save(path, s)?;
+    Ok(progress)
+}
