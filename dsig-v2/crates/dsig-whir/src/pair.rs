@@ -32,7 +32,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::{Ext5, Fp, Transcript};
 
 use crate::domain::{bit_reverse, fiber_point, pow_point};
-use crate::merkle::{DIGEST_BYTES, Digest};
+use crate::merkle::{DIGEST_BYTES, Digest, TurboShake400};
 use crate::params::WhirParams;
 use crate::proof::{
     Commitment, Opening, Reader, RoundProof, WhirError, Writer, read_opening, read_round,
@@ -591,7 +591,7 @@ pub fn open_pair_with_rem(
     for p in 0..ps.prefix_rounds - 1 {
         let cur = ps.single.rounds[p];
         let next = ps.single.rounds[p + 1];
-        let nstream = Streamed::new(a_coef.clone(), next.log_domain, next.fold_vars);
+        let nstream = Streamed::<TurboShake400>::new(a_coef.clone(), next.log_domain, next.fold_vars);
         let root = nstream.tree.root();
         t.absorb_digest(b"whir/root", &root);
         let omegas = t.challenge_exts(cur.ood_next);
@@ -671,7 +671,7 @@ pub fn open_pair_with_rem(
     // 3. Commit stacked oracle `G`, open `A`'s last prefix tree and `B`'s round-0 tree.
     let gs = &ps.g_rounds;
     let g0 = gs[0];
-    let mut streamed = Streamed::new(coef.clone(), g0.log_domain, g0.fold_vars);
+    let mut streamed = Streamed::<TurboShake400>::new(coef.clone(), g0.log_domain, g0.fold_vars);
     let g_root = streamed.tree.root();
     t.absorb_digest(b"whir/root", &g_root);
     let omegas = t.challenge_exts(ps.g_ood);
@@ -783,7 +783,7 @@ pub fn open_pair_with_rem(
                 w = new_w;
                 sigma = new_sigma;
 
-                let nstream = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
                 t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);
@@ -845,7 +845,7 @@ pub fn open_pair_with_rem(
                 });
                 streamed = nstream;
             } else {
-                let nstream = Streamed::new(coef.clone(), next.log_domain, next.fold_vars);
+                let nstream = Streamed::<TurboShake400>::new(coef.clone(), next.log_domain, next.fold_vars);
                 let root = nstream.tree.root();
                 t.absorb_digest(b"whir/root", &root);
                 rp.next_root = Some(root);

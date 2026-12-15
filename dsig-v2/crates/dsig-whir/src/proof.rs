@@ -1,11 +1,11 @@
 //! Commitments, proofs and their strict canonical encoding.
 //!
 //! Vectors are `u32` little-endian counts followed by their items, options a `0`/`1` flag,
-//! base elements 8 bytes, extension elements 40 bytes, digests 50 bytes, salts and nonces 32
-//! bytes. Decoding rejects non-canonical field encodings, flags other than `0`/`1`, truncation
+//! base elements 8 bytes, extension elements 40 bytes, digests [`WhirHash::DIGEST_BYTES`] (50 in
+//! the default mode), salts and nonces 32 bytes. Decoding rejects non-canonical field encodings, flags other than `0`/`1`, truncation
 //! and trailing bytes; the verifier then checks every count against the parameters.
 
-use crate::merkle::{DIGEST_BYTES, Digest};
+use crate::merkle::{TurboShake400, WhirHash};
 use dsig_field::{Ext5, Fp};
 
 pub const NONCE_BYTES: usize = 32;
@@ -32,14 +32,14 @@ pub enum WhirError {
 
 /// The commitment: the root of the initial tree and, in zero-knowledge mode, its nonce.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Commitment {
-    pub root: Digest,
+pub struct Commitment<H: WhirHash = TurboShake400> {
+    pub root: H::Digest,
     pub tree_nonce: Option<[u8; NONCE_BYTES]>,
 }
 
 /// One multi-opening: leaf contents for the sorted distinct queried fibers and the siblings.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub struct Opening {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Opening<H: WhirHash = TurboShake400> {
     /// Initial round: `2^k` base values per leaf.
     pub base: Vec<Fp>,
     /// Initial round with zero knowledge: one mask value per leaf; later rounds: `2^k` values
@@ -47,27 +47,33 @@ pub struct Opening {
     pub ext: Vec<Ext5>,
     /// Initial round with zero knowledge: one salt per leaf.
     pub salts: Vec<[u8; SALT_BYTES]>,
-    pub siblings: Vec<Digest>,
+    pub siblings: Vec<H::Digest>,
+}
+
+impl<H: WhirHash> Default for Opening<H> {
+    fn default() -> Self {
+        Self { base: Vec::new(), ext: Vec::new(), salts: Vec::new(), siblings: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RoundProof {
+pub struct RoundProof<H: WhirHash = TurboShake400> {
     /// Every sumcheck polynomial `h(X) = c0 + c1 X + c2 X^2` as `(c0, c2)`; `c1` follows from
     /// the running claim `h(0) + h(1)`.
     pub sumcheck: Vec<[Ext5; 2]>,
     /// Initial round with zero knowledge: `mu = <R, W(r, .)>`.
     pub mask_claim: Option<Ext5>,
     /// Root of the next oracle (absent in the last round).
-    pub next_root: Option<Digest>,
+    pub next_root: Option<H::Digest>,
     pub next_ood: Vec<Ext5>,
-    pub opening: Opening,
+    pub opening: Opening<H>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WhirProof {
+pub struct WhirProof<H: WhirHash = TurboShake400> {
     /// Out-of-domain answers of the committed oracle.
     pub ood: Vec<Ext5>,
-    pub rounds: Vec<RoundProof>,
+    pub rounds: Vec<RoundProof<H>>,
     /// Coefficients of the final polynomial.
     pub final_poly: Vec<Ext5>,
     /// One proof-of-work nonce per round when the schedule grinds, else empty.
@@ -152,28 +158,32 @@ impl<'a> Reader<'a> {
             _ => Err(WhirError::Encoding),
         }
     }
+    pub(crate) fn digest<H: WhirHash>(&mut self) -> Result<H::Digest, WhirError> {
+        Ok(H::digest_from(self.take(H::DIGEST_BYTES)?))
+    }
     pub(crate) fn finish(self) -> Result<(), WhirError> {
         if self.0.is_empty() { Ok(()) } else { Err(WhirError::Encoding) }
     }
 }
 
-impl Commitment {
+impl<H: WhirHash> Commitment<H> {
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut w = Writer(self.root.to_vec());
+        let mut w = Writer(self.root.as_ref().to_vec());
         w.opt(&self.tree_nonce, |w, n| w.0.extend_from_slice(n));
         w.0
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+    /// [`Commitment::from_bytes`] in hash mode `H`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WhirError> {
         let mut r = Reader(bytes);
-        let root = r.array::<DIGEST_BYTES>()?;
+        let root = r.digest::<H>()?;
         let tree_nonce = if r.flag()? { Some(r.array::<NONCE_BYTES>()?) } else { None };
         r.finish()?;
         Ok(Self { root, tree_nonce })
     }
 }
 
-impl WhirProof {
+impl<H: WhirHash> WhirProof<H> {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer(Vec::new());
         w.exts(&self.ood);
@@ -186,7 +196,8 @@ impl WhirProof {
         w.0
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+    /// [`WhirProof::from_bytes`] in hash mode `H`.
+    pub fn decode(bytes: &[u8]) -> Result<Self, WhirError> {
         let mut r = Reader(bytes);
         let ood = r.exts()?;
         let rounds_len = r.len(1)?;
@@ -198,6 +209,18 @@ impl WhirProof {
         let pow_nonces = read_nonces(&mut r)?;
         r.finish()?;
         Ok(Self { ood, rounds, final_poly, pow_nonces })
+    }
+}
+
+impl Commitment {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+        Self::decode(bytes)
+    }
+}
+
+impl WhirProof {
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, WhirError> {
+        Self::decode(bytes)
     }
 }
 
@@ -215,39 +238,39 @@ pub(crate) fn read_sumcheck(r: &mut Reader) -> Result<Vec<[Ext5; 2]>, WhirError>
     (0..n).map(|_| Ok([r.ext()?, r.ext()?])).collect()
 }
 
-pub(crate) fn write_opening(w: &mut Writer, o: &Opening) {
+pub(crate) fn write_opening<H: WhirHash>(w: &mut Writer, o: &Opening<H>) {
     w.len(o.base.len());
     o.base.iter().for_each(|x| w.0.extend_from_slice(&x.to_bytes()));
     w.exts(&o.ext);
     w.len(o.salts.len());
     o.salts.iter().for_each(|s| w.0.extend_from_slice(s));
     w.len(o.siblings.len());
-    o.siblings.iter().for_each(|s| w.0.extend_from_slice(s));
+    o.siblings.iter().for_each(|s| w.0.extend_from_slice(s.as_ref()));
 }
 
-pub(crate) fn read_opening(r: &mut Reader) -> Result<Opening, WhirError> {
+pub(crate) fn read_opening<H: WhirHash>(r: &mut Reader) -> Result<Opening<H>, WhirError> {
     let n = r.len(8)?;
     let base = (0..n).map(|_| Fp::from_bytes(&r.array::<8>()?).ok_or(WhirError::Encoding)).collect::<Result<_, _>>()?;
     let ext = r.exts()?;
     let n = r.len(SALT_BYTES)?;
     let salts = (0..n).map(|_| r.array::<SALT_BYTES>()).collect::<Result<_, _>>()?;
-    let n = r.len(DIGEST_BYTES)?;
-    let siblings = (0..n).map(|_| r.array::<DIGEST_BYTES>()).collect::<Result<_, _>>()?;
+    let n = r.len(H::DIGEST_BYTES)?;
+    let siblings = (0..n).map(|_| r.digest::<H>()).collect::<Result<_, _>>()?;
     Ok(Opening { base, ext, salts, siblings })
 }
 
-pub(crate) fn write_round(w: &mut Writer, round: &RoundProof) {
+pub(crate) fn write_round<H: WhirHash>(w: &mut Writer, round: &RoundProof<H>) {
     write_sumcheck(w, &round.sumcheck);
     w.opt(&round.mask_claim, |w, m| w.0.extend_from_slice(&m.to_bytes()));
-    w.opt(&round.next_root, |w, d| w.0.extend_from_slice(d));
+    w.opt(&round.next_root, |w, d| w.0.extend_from_slice(d.as_ref()));
     w.exts(&round.next_ood);
     write_opening(w, &round.opening);
 }
 
-pub(crate) fn read_round(r: &mut Reader) -> Result<RoundProof, WhirError> {
+pub(crate) fn read_round<H: WhirHash>(r: &mut Reader) -> Result<RoundProof<H>, WhirError> {
     let sumcheck = read_sumcheck(r)?;
     let mask_claim = if r.flag()? { Some(r.ext()?) } else { None };
-    let next_root = if r.flag()? { Some(r.array::<DIGEST_BYTES>()?) } else { None };
+    let next_root = if r.flag()? { Some(r.digest::<H>()?) } else { None };
     let next_ood = r.exts()?;
     let opening = read_opening(r)?;
     Ok(RoundProof { sumcheck, mask_claim, next_root, next_ood, opening })
