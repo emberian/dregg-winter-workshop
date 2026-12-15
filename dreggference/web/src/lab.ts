@@ -692,27 +692,25 @@ class ProtocolLab {
 
   private zkmlPanel(): HTMLElement {
     const statusView = new ResultView();
-    const statusBtn = h("button", { class: "button secondary", type: "button" }, "Read /v1/status");
+    const statusBtn = h("button", { class: "button secondary", type: "button" }, "Read /v1/inference/status");
     statusBtn.addEventListener("click", async () => {
       statusBtn.disabled = true;
       statusView.pending("status");
-      const res = await this.call("GET", "/v1/status");
+      const res = await this.call("GET", "/v1/inference/status");
       statusView.show(res, (d) => {
-        const keys = Object.keys(d).filter((k) => /model|payword|stapled|vrf|flappy|bonsai/i.test(k));
+        const keys = ["model", "model_commitment", "phase", "ready", "verified_ticks", "max_ticks", "updated_unix_s"];
         return keys.length ? kvGrid(d, keys) : null;
       });
       statusBtn.disabled = false;
     });
     const flappyHref = new URL("/flappy/", window.location.origin).toString();
-    const statusCard = card("STAPLED MODEL", "Daemon inference posture",
-      "The daemon's stapled-model fields as it reports them. Spend a real PayWord tick from the wallet's AI stream tab to see a --prove=stapled VRF inference end to end.",
+    const statusCard = card("TERNARY BONSAI", "Native client status",
+      "Read the latest inference report. Payment approval stays in the native client.",
       h("div", { class: "lab-actions" }, statusBtn, h("a", { class: "button ghost", href: flappyHref, target: "_blank", rel: "noopener noreferrer" }, "Open /flappy/ ↗")),
       statusView.el);
-    const consoleCard = this.daemonConsole("PAYWORD · FLAPPY BOUNTY", "Inference and bounty verifier routes",
-      "PayWord channels bind to a deposited pool leaf; inference takes a signed tick frame; the flappy bounty verifies an FDRP0002 run proof against its dungeon root. Paste wallet- or game-built bodies; the daemon's verifier answers.",
+    const consoleCard = this.daemonConsole("FLAPPY BOUNTY", "Bounty verifier",
+      "Submit a game-built FDRP0002 run proof against its dungeon root.",
       [
-        ["/v1/payword/open", { tab_id: "", allowance_id: "", pay_root: "", chain_id: "", ownerRoot5: "", funding_note_cm: "", funding_leaf_index: 0, max_ticks: 1024, unit_price: 1 }],
-        ["/v1/payword/inference", { tab_id: "", allowance_id: "", chain_id: "", pay_root: "", ownerRoot5: "", max_ticks: 1024, unit_price: 1, model: "Ternary-Bonsai-2-2B", prompt: "", tick: 1, tick_frame: "" }],
         ["/v1/flappy/bounty", { escrow_id_hex: "", dungeon_root_hex: "", proof_hex: "", bounty_amount: 0 }],
       ]);
     return h("div", { class: "lab-grid two" }, statusCard, consoleCard);

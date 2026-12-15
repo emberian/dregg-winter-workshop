@@ -4,8 +4,8 @@
 //! - Serves loopback-default (`127.0.0.1:47920`) CORS-scoped JSON routes (`API.md` + blind onion ingress +
 //!   `DRGWIBE1` -> `ObliviousDirectory` + `DRGRABE1` + Dark CoW + `PqTlsnFiatCoReceipt`):
 //!   `GET /health`, `GET /v1/status`, `GET /v1/sync?after=&limit=`, `POST /v1/devnet/faucet`,
-//!   `POST /v1/intent/swap`, `POST /v1/relay/joinsplit`, `POST /v1/payword/open`,
-//!   `POST /v1/payword/inference`, `POST /v1/wibe/deposit`, `POST /v1/wibe/claim`,
+//!   `POST /v1/intent/swap`, `POST /v1/relay/joinsplit`, `GET /v1/inference/status`,
+//!   `POST /v1/wibe/deposit`, `POST /v1/wibe/claim`,
 //!   `GET /v1/receipt/<token>`, `POST /v1/rabe/memo`, `POST /v1/fiat/escrow`,
 //!   `POST /v1/admin/sanction`, and `POST /v1/onion/submit` (`dregg-onion` 3-hop Sphinx + `180 B` SURB).
 //! - Executes real atomic `FLASH_BEGIN_CORECEIPT_FILL (99) -> SPL Token-Swap (wSOL <-> USDC) ->
@@ -15,9 +15,7 @@
 //!   `DREGGFI_MIN_SECURITY_TIER=Standard128` to require that stronger profile.
 //! - Supports both 1-tx `ZkSpineVault` Layerless Spine settlement (`ASSERT_SPINE_TIP`, opcode 80)
 //!   and direct L1 `dsig_solana_sbf` + `EXECUTE_POOL5_JOINSPLIT` (opcode 103) settlement.
-//! - Verifies `Pool5JoinSplit` (Everyday80 or stronger), `Pool5AssociationProof` (`Qrom128`), and
-//!   `DTIK0001` PayWord ticks host-side before spending gas or serving `--prove=stapled`
-//!   Four-Russians ternary sumcheck + 1-uniform VRF inference receipts.
+//! - Verifies Pool5 payments and association proofs. Inference custody stays in the native client.
 
 #![deny(warnings)]
 
@@ -32,13 +30,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "devnet/inference_status.rs"]
+mod inference_status;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use bonsai_model::four_russians_sumcheck::{
-    fp_from_i64, fp_to_centered_i64, prove_matmul_sumcheck, prove_vrf_inverse_cdf,
-    verify_matmul_sumcheck, verify_vrf_inverse_cdf, FourRussiansTranscript, Fp,
-    PackedFourRussiansTernary, ProbMerkleSumTree, VrfServerCommitment, WeightCommitment,
-};
 use dregg_onion::hornet::{
     AffineSurbMode, CompactForwardPacket, SURB_E2E_TAG_LEN,
 };
@@ -96,9 +91,7 @@ use dreggference_wire::spine_vault::{
     SpineVaultRules, ZkSpineVault, MIN_ASSERTER_BOND_LAMPORTS, MIN_CHALLENGER_RESPONSE_BOND,
     MIN_SPINE_WINDOW_SLOTS,
 };
-use dreggference_wire::tab_voucher::{
-    keccak256_parts, payword_iterate, TabTickFrame, TabTickVerifier,
-};
+use dreggference_wire::tab_voucher::keccak256_parts;
 use dsig_dark_coord::pq_adaptor_sig::{PqPublicKey, PqSignature};
 use dsig_dark_coord::sec_gated_release::{
     encrypt_witness_kem_os, extract_blinded_partial_os, wibe_dkg_deal_seat_with_rng,
@@ -173,7 +166,6 @@ const MAX_RABE_B64_CHARS: usize = 5_600;
 const MAX_RECEIPT_PICKUP_CACHE: usize = 256;
 const FAUCET_WINDOW_SECS: u64 = 60;
 const FAUCET_MAX_DRIPS_PER_WINDOW: usize = 5;
-const TOY_AI_MODEL_NAME: &str = "Devnet-Toy-Ternary-64x64";
 const TOKEN_SWAP_ACCOUNT_LEN: usize = 324;
 
 static ACTIVE_HTTP_CONNS: AtomicUsize = AtomicUsize::new(0);
@@ -438,23 +430,6 @@ struct PersistedWibeGraduation {
     lease_era: u64,
 }
 
-/// Persisted funded PayWord channel anchor + last consumed tick across restarts (`#13`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
-struct PersistedPaywordChannel {
-    tab_id_hex: String,
-    allowance_id_hex: String,
-    pay_root_hex: String,
-    chain_id_hex: String,
-    owner_root_hex: String,
-    funding_leaf_index: u32,
-    funding_note_cm_hex: String,
-    max_ticks: u32,
-    unit_price: u64,
-    last_consumed_tick: u32,
-    #[serde(default)]
-    last_consumed_preimage_hex: Option<String>,
-}
-
 /// Persisted funded Flappy DREGGon bounty escrow settled via Law #1 Lean-SLBC `FDRP0002` proof
 /// (`POST /v1/flappy/bounty`, `W5_10 #36`, `FD-04`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -530,8 +505,9 @@ struct PersistedLedger {
     wibe_graduations: Vec<PersistedWibeGraduation>,
     #[serde(default)]
     sanctioned_leaves: Vec<u64>,
-    #[serde(default)]
-    payword_channels: Vec<PersistedPaywordChannel>,
+    // Preserve historic local channel records on ledger rewrites. They never authorize service.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    payword_channels: Vec<Value>,
     #[serde(default)]
     consumed_fiat_sessions: Vec<(String, String)>,
     #[serde(default)]
@@ -733,17 +709,6 @@ impl WibeCohortState {
     }
 }
 
-struct PaywordTabState {
-    pay_root: [u8; 32],
-    chain_id: [u8; 32],
-    owner_root: [u8; 32],
-    funding_leaf_index: u32,
-    funding_note_cm: [u8; 32],
-    max_ticks: u32,
-    unit_price: u64,
-    verifier: TabTickVerifier,
-}
-
 /// Verified maker order resting in the daemon's live Dark CoW netting book (`#33`).
 #[derive(Clone)]
 struct RestingDarkCoWOrder {
@@ -794,180 +759,6 @@ impl FiatEscrowView {
             committee_digest: hex_decode_vec_bounded(&p.committee_digest_hex, 64)?,
             claimed: p.claimed,
         })
-    }
-}
-
-struct StapledAiModel {
-    weight: PackedFourRussiansTernary,
-    weight_commit: WeightCommitment,
-    vocab: Vec<&'static str>,
-}
-
-impl StapledAiModel {
-    fn new() -> Self {
-        let rows = 64usize;
-        let cols = 64usize;
-        let mut trits = vec![0i8; rows * cols];
-        let mut state: u64 = 0xD2E6_6F1B_0A5A_122B;
-        for t in &mut trits {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *t = match state % 3 {
-                0 => -1,
-                1 => 0,
-                _ => 1,
-            };
-        }
-        let weight = PackedFourRussiansTernary::from_trits(rows, cols, &trits)
-            .expect("64x64 ternary projection");
-        let weight_commit = weight.commitment();
-        let vocab = vec![
-            "Post-quantum", "DreggFi", "settled", "on", "Solana", "Devnet:", "zero", "elliptic",
-            "curves,", "TurboSHAKE256", "Merkle", "roots,", "ML-KEM-1024", "stealth", "memos,",
-            "and", "Standard128", "Akita", "Four-Russians", "ternary", "sumcheck", "verified",
-            "with", "1-uniform", "VRF", "inverse-CDF", "sampling", "over", "Fp61", "extension",
-            "fields.", "Atomic", "CoReceipt", "flash", "swaps", "route", "wSOL", "<->", "USDC",
-            "liquidity", "without", "solver", "capital", "while", "Layerless", "Spine", "tips",
-            "commit", "gasless", "JoinSplit", "transitions", "under", "Qrom128", "Proof-of-",
-            "Innocence", "clean-set", "and", "sorted-gap", "invariants", "at", "sub-second",
-            "finality", "across", "Bonsai-2-2B.",
-        ];
-        Self {
-            weight,
-            weight_commit,
-            vocab,
-        }
-    }
-
-    fn infer_stapled(
-        &self,
-        model_name: &str,
-        prompt: &str,
-        tick: u32,
-        tab_id: &[u8; 32],
-        tick_frame_bytes: &[u8],
-    ) -> Result<(String, Value, bool), String> {
-        let cols = self.weight.cols();
-        let seed = keccak256_parts(&[
-            b"DRGSTPL1/PROMPT-ACT/v1",
-            model_name.as_bytes(),
-            prompt.as_bytes(),
-            &tick.to_le_bytes(),
-            tab_id,
-        ]);
-        let mut x_i64 = Vec::with_capacity(cols);
-        let mut x = Vec::with_capacity(cols);
-        for i in 0..cols {
-            let h = keccak256_parts(&[b"ACT", &seed, &(i as u32).to_le_bytes()]);
-            let v = (u64::from_le_bytes(h[..8].try_into().unwrap()) % 17) as i64 - 8;
-            x_i64.push(v);
-            x.push(fp_from_i64(v));
-        }
-        // Compute exact y = W * x over Fp61.
-        let y_i64 = self.weight.cleartext_gemv_i64(&x_i64);
-        let y: Vec<Fp> = y_i64.iter().map(|&v| fp_from_i64(v)).collect();
-        let domain = format!("DRGSTPL1/{model_name}/tick/{tick}");
-        let mut prover_tr = FourRussiansTranscript::new(domain.as_bytes());
-        let proof = prove_matmul_sumcheck(&mut prover_tr, &self.weight, self.weight_commit, &x, &y, 1)
-            .map_err(|e| format!("prove_matmul_sumcheck: {e}"))?;
-        let mut verifier_tr = FourRussiansTranscript::new(domain.as_bytes());
-        verify_matmul_sumcheck(
-            &mut verifier_tr,
-            &proof,
-            &self.weight,
-            self.weight_commit,
-            &x,
-            &y,
-        )
-        .map_err(|e| format!("verify_matmul_sumcheck: {e}"))?;
-
-        let probs: Vec<u64> = y
-            .iter()
-            .map(|&v| (fp_to_centered_i64(v).unsigned_abs() % 1024) + 1)
-            .collect();
-        let prob_tree = ProbMerkleSumTree::build(&probs)
-            .map_err(|e| format!("ProbMerkleSumTree::build: {e}"))?;
-        let client_nonce = keccak256_parts(&[b"DRGSTPL1/CLIENT-NONCE/v1", tick_frame_bytes]);
-        let mut server_nonce = [0u8; 32];
-        OsRng.fill_bytes(&mut server_nonce);
-        let server_commit = VrfServerCommitment::commit(&server_nonce);
-        let transcript_root = keccak256_parts(&[
-            b"DRGSTPL1/TRANSCRIPT/v1",
-            &proof.weight_commit.root,
-            &proof.x_commit,
-            &proof.y_commit,
-        ]);
-        let vrf_proof = prove_vrf_inverse_cdf(
-            &prob_tree,
-            client_nonce,
-            server_commit,
-            server_nonce,
-            transcript_root,
-            u64::from(tick),
-        )
-        .map_err(|e| format!("prove_vrf_inverse_cdf: {e}"))?;
-        verify_vrf_inverse_cdf(
-            &vrf_proof,
-            client_nonce,
-            server_commit,
-            transcript_root,
-            prob_tree.root(),
-            prob_tree.total_mass(),
-            u64::from(tick),
-        )
-        .map_err(|e| format!("verify_vrf_inverse_cdf: {e}"))?;
-
-        let start = vrf_proof.token_id % self.vocab.len();
-        let mut words = Vec::with_capacity(14);
-        for i in 0..14 {
-            words.push(self.vocab[(start + i) % self.vocab.len()]);
-        }
-        let token_output = format!(
-            "[{} · tick #{}] {}",
-            model_name,
-            tick,
-            words.join(" ")
-        );
-        let round_polys_export: Vec<[[String; 5]; 3]> = proof
-            .round_polys
-            .iter()
-            .map(|p| {
-                let fmt5 = |e: bonsai_model::four_russians_sumcheck::B61Ext5| {
-                    let limbs = e.to_raw_u64s();
-                    [
-                        limbs[0].to_string(),
-                        limbs[1].to_string(),
-                        limbs[2].to_string(),
-                        limbs[3].to_string(),
-                        limbs[4].to_string(),
-                    ]
-                };
-                [fmt5(p.0), fmt5(p.1), fmt5(p.2)]
-            })
-            .collect();
-        let receipt = json!({
-            "verified": true,
-            "format": "DRGSTPL1",
-            "prove_mode": "stapled",
-            "security_tier": "Standard128",
-            "model": TOY_AI_MODEL_NAME,
-            "requested_model": model_name,
-            "tick": tick,
-            "weight_commitment": hex_encode(&self.weight_commit.root),
-            "x_commit": hex_encode(&proof.x_commit),
-            "y_commit": hex_encode(&proof.y_commit),
-            "sumcheck_rounds": proof.round_polys.len(),
-            "sumcheck_round_polys": round_polys_export,
-            "vrf_client_nonce": hex_encode(&client_nonce),
-            "vrf_server_commit": hex_encode(&server_commit.0),
-            "vrf_prob_root": hex_encode(&vrf_proof.prob_root),
-            "vrf_total_mass": vrf_proof.total_mass.to_string(),
-            "vrf_u_t": vrf_proof.u_t.to_string(),
-            "selected_token_id": vrf_proof.token_id,
-            "transcript_root": hex_encode(&transcript_root),
-        });
-        Ok((token_output, receipt, true))
     }
 }
 
@@ -1184,8 +975,6 @@ struct DaemonState {
     oblivious_dir: ObliviousDirectory,
     spine_nft: SpineNftTree,
     spine_outbox: dreggference_sdk::spine_vault::SpineOutbox,
-    payword_tabs: BTreeMap<([u8; 32], [u8; 32]), PaywordTabState>,
-    stapled_model: StapledAiModel,
     onion_ingress: OnionBlindRelayerIngress,
     wibe_cohort: WibeCohortState,
     dark_cow_book: Vec<RestingDarkCoWOrder>,
@@ -4844,284 +4633,6 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
     )
 }
 
-/// `POST /v1/payword/open`: register a funded PayWord channel anchored to an existing deposited
-/// pool leaf (`funding_leaf_index`, `funding_note_cm`) and persist across daemon restarts (`#13`).
-fn handle_payword_open(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    let parse32 = |key: &str| -> Result<[u8; 32], String> {
-        body.get(key)
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("missing {key}"))
-            .and_then(hex_decode_fixed::<32>)
-    };
-    let (tab_id, allowance_id, pay_root, chain_id, owner_root, funding_note_cm) = match (
-        parse32("tab_id"),
-        parse32("allowance_id"),
-        parse32("pay_root"),
-        parse32("chain_id"),
-        parse32("ownerRoot5"),
-        parse32("funding_note_cm"),
-    ) {
-        (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e), Ok(f)) => (a, b, c, d, e, f),
-        _ => return (400, json!({"error": "missing or invalid required PayWord channel anchor fields"})),
-    };
-    let funding_leaf_index = match body
-        .get("funding_leaf_index")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .and_then(|v| u32::try_from(v).ok())
-    {
-        Some(v) => v,
-        None => return (400, json!({"error": "missing/invalid funding_leaf_index"})),
-    };
-    let max_ticks = match body.get("max_ticks").and_then(Value::as_u64) {
-        Some(v) if v >= 1 && v <= u64::from(u32::MAX) => v as u32,
-        _ => return (400, json!({"error": "invalid max_ticks"})),
-    };
-    let unit_price = match body
-        .get("unit_price")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-    {
-        Some(v) if v > 0 => v,
-        _ => return (400, json!({"error": "invalid unit_price"})),
-    };
-    if u64::from(max_ticks).checked_mul(unit_price).is_none() {
-        return (400, json!({"error": "max_ticks * unit_price overflows u64"}));
-    }
-
-    let mut st = state.lock().unwrap();
-    if st.leaf_commitment_at(funding_leaf_index) != Some(funding_note_cm) {
-        return (
-            400,
-            json!({"error": "PayWord channel funding_note_cm does not match deposited pool leaf"}),
-        );
-    }
-    let key = (tab_id, allowance_id);
-    // Keep legacy consumed IDs reserved even when their checkpoint is unavailable.
-    let tab_hex = hex_encode(&tab_id);
-    let allow_hex = hex_encode(&allowance_id);
-    if st.payword_tabs.contains_key(&key) || st.ledger.payword_channels.iter()
-        .any(|c| c.tab_id_hex == tab_hex && c.allowance_id_hex == allow_hex)
-    {
-        return (409, json!({"error": "PayWord channel already registered"}));
-    }
-    let verifier = match TabTickVerifier::new(
-        tab_id,
-        allowance_id,
-        chain_id,
-        pay_root,
-        max_ticks,
-        unit_price,
-        64,
-    ) {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": format!("invalid PayWord tab config: {e:?}")})),
-    };
-    st.payword_tabs.insert(
-        key,
-        PaywordTabState {
-            pay_root,
-            chain_id,
-            owner_root,
-            funding_leaf_index,
-            funding_note_cm,
-            max_ticks,
-            unit_price,
-            verifier,
-        },
-    );
-    st.ledger.payword_channels.push(PersistedPaywordChannel {
-        tab_id_hex: hex_encode(&tab_id),
-        allowance_id_hex: hex_encode(&allowance_id),
-        pay_root_hex: hex_encode(&pay_root),
-        chain_id_hex: hex_encode(&chain_id),
-        owner_root_hex: hex_encode(&owner_root),
-        funding_leaf_index,
-        funding_note_cm_hex: hex_encode(&funding_note_cm),
-        max_ticks,
-        unit_price,
-        last_consumed_tick: 0,
-        last_consumed_preimage_hex: None,
-    });
-    if let Err(e) = st.save_ledger() {
-        st.ledger.payword_channels.pop();
-        st.payword_tabs.remove(&key);
-        return (500, json!({"error": format!("persist PayWord channel failed: {e}")}));
-    }
-    (
-        200,
-        json!({
-            "opened": true,
-            "tab_id": hex_encode(&tab_id),
-            "allowance_id": hex_encode(&allowance_id),
-            "funding_leaf_index": funding_leaf_index.to_string(),
-            "model": TOY_AI_MODEL_NAME,
-        }),
-    )
-}
-
-fn handle_payword_inference(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
-    let frame_b64 = match body.get("tick_frame").and_then(Value::as_str) {
-        Some(v) => v,
-        None => return (400, json!({"error": "missing tick_frame"})),
-    };
-    let frame_bytes = match BASE64.decode(frame_b64) {
-        Ok(b) => b,
-        Err(e) => return (400, json!({"error": format!("invalid tick_frame base64: {e}")})),
-    };
-    let frame = match TabTickFrame::from_wire_bytes(&frame_bytes) {
-        Ok(f) => f,
-        Err(e) => return (400, json!({"error": format!("malformed 108-byte DTIK0001 frame: {e:?}")})),
-    };
-    let tab_id = match body
-        .get("tab_id")
-        .and_then(Value::as_str)
-        .ok_or("missing tab_id".to_string())
-        .and_then(hex_decode_fixed::<32>)
-    {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let allowance_id = match body
-        .get("allowance_id")
-        .and_then(Value::as_str)
-        .ok_or("missing allowance_id".to_string())
-        .and_then(hex_decode_fixed::<32>)
-    {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let pay_root = match body
-        .get("pay_root")
-        .and_then(Value::as_str)
-        .ok_or("missing pay_root".to_string())
-        .and_then(hex_decode_fixed::<32>)
-    {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let chain_id = match body
-        .get("chain_id")
-        .and_then(Value::as_str)
-        .ok_or("missing chain_id".to_string())
-        .and_then(hex_decode_fixed::<32>)
-    {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let owner_root = match body
-        .get("ownerRoot5")
-        .and_then(Value::as_str)
-        .ok_or("missing ownerRoot5".to_string())
-        .and_then(hex_decode_fixed::<32>)
-    {
-        Ok(v) => v,
-        Err(e) => return (400, json!({"error": e})),
-    };
-    let max_ticks = match body.get("max_ticks").and_then(Value::as_u64) {
-        Some(v) if v >= 1 && v <= u64::from(u32::MAX) => v as u32,
-        _ => return (400, json!({"error": "invalid max_ticks"})),
-    };
-    let unit_price = match body
-        .get("unit_price")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-    {
-        Some(v) if v > 0 => v,
-        _ => return (400, json!({"error": "invalid unit_price"})),
-    };
-    if frame.tab_id != tab_id || frame.allowance_id != allowance_id {
-        return (400, json!({"error": "tick_frame tab_id/allowance_id does not match request"}));
-    }
-    if let Some(req_tick) = body.get("tick").and_then(Value::as_u64) {
-        if u64::from(frame.tick) != req_tick {
-            return (400, json!({"error": "tick_frame tick number does not match request tick"}));
-        }
-    }
-    let model_name = body
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or(TOY_AI_MODEL_NAME);
-    if model_name != TOY_AI_MODEL_NAME {
-        return (
-            400,
-            json!({"error": format!("unsupported model '{model_name}'; only '{TOY_AI_MODEL_NAME}' is served on Devnet")}),
-        );
-    }
-    let prompt = body.get("prompt").and_then(Value::as_str).unwrap_or("");
-
-    let mut st = state.lock().unwrap();
-    let key = (tab_id, allowance_id);
-    let Some(tab) = st.payword_tabs.get(&key) else {
-        return (
-            404,
-            json!({"error": "unknown PayWord channel; open an anchored channel via POST /v1/payword/open first"}),
-        );
-    };
-    if tab.pay_root != pay_root
-        || tab.chain_id != chain_id
-        || tab.owner_root != owner_root
-        || tab.max_ticks != max_ticks
-        || tab.unit_price != unit_price
-    {
-        return (400, json!({"error": "PayWord channel parameters or ownerRoot5 do not match funded anchor"}));
-    }
-    let mut next = tab.verifier;
-    let verified_tick = match next.verify_tick(&frame) {
-        Ok(_) => next.highest_tick(),
-        Err(e) => {
-            return (
-                400,
-                json!({"error": format!("PayWord tick verification rejected (replay or invalid hash chain): {e:?}")}),
-            );
-        }
-    };
-    let accrued_payout = match u64::from(verified_tick).checked_mul(unit_price) {
-        Some(v) => v,
-        None => return (400, json!({"error": "PayWord accrued payout overflow"})),
-    };
-    let funding_leaf_index = tab.funding_leaf_index;
-    let funding_note_cm = tab.funding_note_cm;
-    let tab_hex = hex_encode(&tab_id);
-    let allow_hex = hex_encode(&allowance_id);
-    let (token_output, mut receipt, receipt_verified) =
-        match st
-            .stapled_model
-            .infer_stapled(model_name, prompt, verified_tick, &tab_id, &frame_bytes)
-        {
-            Ok(v) => v,
-            Err(e) => return (500, json!({"error": format!("stapled inference failed: {e}")})),
-        };
-    let Some(index) = st.ledger.payword_channels.iter()
-        .position(|c| c.tab_id_hex == tab_hex && c.allowance_id_hex == allow_hex)
-    else {
-        return (500, json!({"error": "missing PayWord checkpoint"}));
-    };
-    let persisted = &mut st.ledger.payword_channels[index];
-    let previous = persisted.clone();
-    persisted.last_consumed_tick = verified_tick;
-    persisted.last_consumed_preimage_hex = Some(hex_encode(&next.highest_preimage()));
-    if let Err(e) = st.save_ledger() {
-        st.ledger.payword_channels[index] = previous;
-        return (500, json!({"error": format!("persist consumed PayWord tick failed: {e}")}));
-    }
-    st.payword_tabs.get_mut(&(tab_id, allowance_id)).unwrap().verifier = next;
-    if let Some(obj) = receipt.as_object_mut() {
-        obj.insert("accrued_payout".into(), json!(accrued_payout.to_string()));
-        obj.insert("tab_id".into(), json!(tab_hex));
-        obj.insert("funding_leaf_index".into(), json!(funding_leaf_index.to_string()));
-        obj.insert("funding_note_cm".into(), json!(hex_encode(&funding_note_cm)));
-    }
-    (
-        200,
-        json!({
-            "token_output": token_output,
-            "receipt_verified": receipt_verified,
-            "verified": receipt_verified,
-            "tick": verified_tick,
-            "accrued_payout": accrued_payout.to_string(),
-            "receipt": receipt,
-        }),
-    )
-}
-
 /// Authenticated admin sanctions route (`POST /v1/admin/sanction`): inserts `deposit_leaf_idx`
 /// into `BadDepositGapTree` and persists to `ledger.json` across restarts.
 fn handle_admin_sanction(
@@ -7473,6 +6984,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
     let (status, resp) = match (method, path) {
         ("GET", "/health") => (200, json!({"ok": true, "network": "solana-devnet"})),
         ("GET", "/v1/status") => handle_status(&state),
+        ("GET", "/v1/inference/status") => (200, inference_status::read()),
         ("GET", "/v1/sync") => {
             let after = query
                 .split('&')
@@ -7497,8 +7009,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         ("POST", "/v1/devnet/faucet")
         | ("POST", "/v1/intent/swap")
         | ("POST", "/v1/relay/joinsplit")
-        | ("POST", "/v1/payword/open")
-        | ("POST", "/v1/payword/inference")
         | ("POST", "/v1/wibe/deposit")
         | ("POST", "/v1/wibe/claim")
         | ("POST", "/v1/rabe/memo")
@@ -7510,8 +7020,6 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
                 "/v1/devnet/faucet" => handle_faucet(&state, &body),
                 "/v1/intent/swap" => handle_intent_swap(&state, &body),
                 "/v1/relay/joinsplit" => handle_relay_joinsplit(&state, &body),
-                "/v1/payword/open" => handle_payword_open(&state, &body),
-                "/v1/payword/inference" => handle_payword_inference(&state, &body),
                 "/v1/wibe/deposit" => handle_wibe_deposit(&state, &body),
                 "/v1/wibe/claim" => handle_wibe_claim(&state, &body),
                 "/v1/rabe/memo" => handle_rabe_memo(&state, &body),
@@ -7555,7 +7063,6 @@ struct RebuiltState {
     spine: SpineLeafMirror,
     spine_nft: SpineNftTree,
     oblivious_dir: ObliviousDirectory,
-    payword_tabs: BTreeMap<([u8; 32], [u8; 32]), PaywordTabState>,
     fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
 }
 
@@ -7652,48 +7159,6 @@ fn rebuild_state_from_ledger(
             .map_err(|e| format!("replay ObliviousDirectory graduation: {e:?}"))?;
     }
 
-    let mut payword_tabs = BTreeMap::new();
-    for ch in &ledger.payword_channels {
-        let tab_id = hex_decode_fixed::<32>(&ch.tab_id_hex)?;
-        let allowance_id = hex_decode_fixed::<32>(&ch.allowance_id_hex)?;
-        let pay_root = hex_decode_fixed::<32>(&ch.pay_root_hex)?;
-        let chain_id = hex_decode_fixed::<32>(&ch.chain_id_hex)?;
-        let owner_root = hex_decode_fixed::<32>(&ch.owner_root_hex)?;
-        let funding_note_cm = hex_decode_fixed::<32>(&ch.funding_note_cm_hex)?;
-        let checkpoint = match &ch.last_consumed_preimage_hex {
-            Some(hex) => hex_decode_fixed::<32>(hex)?,
-            None if ch.last_consumed_tick == 0 => pay_root,
-            // Old ledgers kept only a delta. Retire this channel without
-            // blocking unrelated channels or starting it again at zero.
-            None => continue,
-        };
-        let verifier = TabTickVerifier::resume(
-            tab_id,
-            allowance_id,
-            chain_id,
-            pay_root,
-            ch.max_ticks,
-            ch.unit_price,
-            64,
-            ch.last_consumed_tick,
-            checkpoint,
-        )
-        .map_err(|e| format!("replay PayWord verifier: {e:?}"))?;
-        payword_tabs.insert(
-            (tab_id, allowance_id),
-            PaywordTabState {
-                pay_root,
-                chain_id,
-                owner_root,
-                funding_leaf_index: ch.funding_leaf_index,
-                funding_note_cm,
-                max_ticks: ch.max_ticks,
-                unit_price: ch.unit_price,
-                verifier,
-            },
-        );
-    }
-
     let mut fiat_replay_guard = PqTlsnFiatSessionReplayGuard::new();
     for (sid_hex, tid_hex) in &ledger.consumed_fiat_sessions {
         let sid = hex_decode_fixed::<32>(sid_hex)?;
@@ -7719,7 +7184,6 @@ fn rebuild_state_from_ledger(
         spine,
         spine_nft,
         oblivious_dir,
-        payword_tabs,
         fiat_replay_guard,
     })
 }
@@ -7784,7 +7248,6 @@ fn cmd_serve(
         spine,
         spine_nft,
         oblivious_dir,
-        payword_tabs,
         fiat_replay_guard,
     } = rebuilt;
     eprintln!(
@@ -7826,8 +7289,6 @@ fn cmd_serve(
         oblivious_dir,
         spine_nft,
         spine_outbox: dreggference_sdk::spine_vault::SpineOutbox::new(&spine_vault_addr),
-        payword_tabs,
-        stapled_model: StapledAiModel::new(),
         onion_ingress,
         wibe_cohort,
         dark_cow_book: Vec::new(),
@@ -7967,7 +7428,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         wsol_faucet["explorer_url"], wsol_faucet["leaf_index"]
     );
 
-    // 3. Open anchored PayWord channel + gasless 2x2 Pool5JoinSplit + Zero-Wait Qrom128 PoI!
+    // 3. Gasless 2x2 Pool5JoinSplit + Zero-Wait Qrom128 PoI!
     let sync = http_json(&agent, "GET", &format!("{base}/v1/sync?after=0&limit=512"), None)?;
     let pool_root = hex_decode_fixed::<32>(sync["pool_root"].as_str().unwrap())?;
     let clean_root = hex_decode_fixed::<32>(sync["clean_assoc_root"].as_str().unwrap())?;
@@ -8246,64 +7707,6 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         relay_resp["explorer_url"], relay_resp["poi_verified"]
     );
 
-    // 5. Anchored PayWord channel + verifiable --prove=stapled toy-ternary AI inference tick!
-    let mut tab_id = [0u8; 32];
-    let mut allowance_id = [0u8; 32];
-    let mut seed_pw = [0u8; 32];
-    OsRng.fill_bytes(&mut tab_id);
-    OsRng.fill_bytes(&mut allowance_id);
-    OsRng.fill_bytes(&mut seed_pw);
-    let max_ticks_pw: u32 = 64;
-    let pay_root_pw = payword_iterate(&tab_id, &pool_scope, seed_pw, max_ticks_pw);
-    let _open_resp = http_json(
-        &agent,
-        "POST",
-        &format!("{base}/v1/payword/open"),
-        Some(json!({
-            "tab_id": hex_encode(&tab_id),
-            "allowance_id": hex_encode(&allowance_id),
-            "pay_root": hex_encode(&pay_root_pw),
-            "chain_id": hex_encode(&pool_scope),
-            "ownerRoot5": owner_hex,
-            "funding_leaf_index": usdc_leaf_idx.to_string(),
-            "funding_note_cm": hex_encode(&usdc_note.commitment()),
-            "max_ticks": max_ticks_pw,
-            "unit_price": "1000",
-        })),
-    )?;
-    let preimage_tick1 = payword_iterate(&tab_id, &pool_scope, seed_pw, max_ticks_pw - 1);
-    let frame1 = TabTickFrame {
-        tab_id,
-        allowance_id,
-        tick: 1,
-        preimage: preimage_tick1,
-    };
-    let ai_req = json!({
-        "tick_frame": BASE64.encode(frame1.to_wire_bytes()),
-        "tick": 1,
-        "tab_id": hex_encode(&tab_id),
-        "allowance_id": hex_encode(&allowance_id),
-        "pay_root": hex_encode(&pay_root_pw),
-        "chain_id": hex_encode(&pool_scope),
-        "max_ticks": max_ticks_pw,
-        "unit_price": "1000",
-        "ownerRoot5": owner_hex,
-        "receive_precommit": hex_encode(&desc.receive_precommit),
-        "model": TOY_AI_MODEL_NAME,
-        "prompt": "Verify post-quantum DreggFi settlement on Solana Devnet.",
-        "prove": "stapled",
-    });
-    let ai_resp = http_json(&agent, "POST", &format!("{base}/v1/payword/inference"), Some(ai_req.clone()))?;
-    assert_eq!(ai_resp["receipt_verified"], Value::Bool(true));
-    // Verify strict replay rejection!
-    assert!(
-        http_json(&agent, "POST", &format!("{base}/v1/payword/inference"), Some(ai_req)).is_err(),
-        "replayed PayWord tick must be rejected"
-    );
-    println!(
-        "[SMOKE 5] PayWord --prove=stapled AI verified={} | output={}",
-        ai_resp["receipt_verified"], ai_resp["token_output"]
-    );
     Ok(())
 }
 
@@ -8507,8 +7910,6 @@ mod tests {
             oblivious_dir,
             spine_nft: SpineNftTree::new(),
             spine_outbox: dreggference_sdk::spine_vault::SpineOutbox::new(&spine_addr),
-            payword_tabs: BTreeMap::new(),
-            stapled_model: StapledAiModel::new(),
             onion_ingress: OnionBlindRelayerIngress::new(777),
             wibe_cohort,
             dark_cow_book: Vec::new(),
@@ -9899,137 +9300,11 @@ mod tests {
             "joinsplit without mandatory association_proofs must be rejected"
         );
 
-        // 6. `#13`: Anchored PayWord channel (`/v1/payword/open` + `/v1/payword/inference`)!
-        let tab_id = [0x81u8; 32];
-        let allow_id = [0x82u8; 32];
-        let pw_seed = [0x83u8; 32];
-        let pay_root = payword_iterate(&tab_id, &pool_scope, pw_seed, 16);
-        let tick1_pre = payword_iterate(&tab_id, &pool_scope, pw_seed, 15);
-        let tick1_frame = TabTickFrame {
-            tab_id,
-            allowance_id: allow_id,
-            tick: 1,
-            preimage: tick1_pre,
-        };
-        // Unanchored channel inference rejected (404).
-        assert!(
-            http_json(
-                &agent,
-                "POST",
-                &format!("{base}/v1/payword/inference"),
-                Some(json!({
-                    "tick_frame": BASE64.encode(tick1_frame.to_wire_bytes()),
-                    "tick": 1,
-                    "tab_id": hex_encode(&tab_id),
-                    "allowance_id": hex_encode(&allow_id),
-                    "pay_root": hex_encode(&pay_root),
-                    "chain_id": hex_encode(&pool_scope),
-                    "max_ticks": 16,
-                    "unit_price": "1000",
-                    "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                    "model": TOY_AI_MODEL_NAME,
-                    "prompt": "hello",
-                })),
-            )
-            .is_err(),
-            "unanchored PayWord tab must be rejected"
-        );
-        // Open anchored to Alice's deposited leaf `a_idx`.
-        let open_pw = http_json(
-            &agent,
-            "POST",
-            &format!("{base}/v1/payword/open"),
-            Some(json!({
-                "tab_id": hex_encode(&tab_id),
-                "allowance_id": hex_encode(&allow_id),
-                "pay_root": hex_encode(&pay_root),
-                "chain_id": hex_encode(&pool_scope),
-                "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                "funding_leaf_index": a_idx.to_string(),
-                "funding_note_cm": hex_encode(&alice_in.commitment()),
-                "max_ticks": 16,
-                "unit_price": "1000",
-            })),
-        )
-        .unwrap();
-        assert_eq!(open_pw["opened"], json!(true));
-        // Spoofed model name rejected (`#13`).
-        assert!(
-            http_json(
-                &agent,
-                "POST",
-                &format!("{base}/v1/payword/inference"),
-                Some(json!({
-                    "tick_frame": BASE64.encode(tick1_frame.to_wire_bytes()),
-                    "tick": 1,
-                    "tab_id": hex_encode(&tab_id),
-                    "allowance_id": hex_encode(&allow_id),
-                    "pay_root": hex_encode(&pay_root),
-                    "chain_id": hex_encode(&pool_scope),
-                    "max_ticks": 16,
-                    "unit_price": "1000",
-                    "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                    "model": "Ternary-Bonsai-2-2B",
-                    "prompt": "hello",
-                })),
-            )
-            .is_err(),
-            "spoofed model name must be rejected"
-        );
-        // Honest toy model succeeds & exports real sumcheck round polynomials.
-        for tick in 1..=2 {
-            let frame = TabTickFrame {
-                tick,
-                preimage: payword_iterate(&tab_id, &pool_scope, pw_seed, 16 - tick),
-                ..tick1_frame
-            };
-            let ai_ok = http_json(
-                &agent,
-                "POST",
-                &format!("{base}/v1/payword/inference"),
-                Some(json!({
-                    "tick_frame": BASE64.encode(frame.to_wire_bytes()),
-                    "tick": tick,
-                    "tab_id": hex_encode(&tab_id),
-                    "allowance_id": hex_encode(&allow_id),
-                    "pay_root": hex_encode(&pay_root),
-                    "chain_id": hex_encode(&pool_scope),
-                    "max_ticks": 16,
-                    "unit_price": "1000",
-                    "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                    "model": TOY_AI_MODEL_NAME,
-                    "prompt": "hello",
-                })),
-            )
-            .unwrap();
-            assert_eq!(ai_ok["receipt_verified"], json!(true));
-            assert!(ai_ok["receipt"]["sumcheck_round_polys"].is_array());
-            assert_eq!(ai_ok["tick"], json!(tick));
-            assert_eq!(ai_ok["receipt"]["tick"], json!(tick));
-            assert_eq!(ai_ok["accrued_payout"], json!((tick * 1000).to_string()));
+        // Retired endpoints cannot register a note or consume a payment.
+        for route in ["open", "inference"] {
+            let response = agent.post(&format!("{base}/v1/payword/{route}")).send_json(json!({}));
+            assert!(matches!(response, Err(ureq::Error::Status(404, _))));
         }
-        // Replay of tick 1 rejected!
-        assert!(
-            http_json(
-                &agent,
-                "POST",
-                &format!("{base}/v1/payword/inference"),
-                Some(json!({
-                    "tick_frame": BASE64.encode(tick1_frame.to_wire_bytes()),
-                    "tick": 1,
-                    "tab_id": hex_encode(&tab_id),
-                    "allowance_id": hex_encode(&allow_id),
-                    "pay_root": hex_encode(&pay_root),
-                    "chain_id": hex_encode(&pool_scope),
-                    "max_ticks": 16,
-                    "unit_price": "1000",
-                    "ownerRoot5": hex_encode(&alice_desc.owner_root),
-                    "model": TOY_AI_MODEL_NAME,
-                    "prompt": "hello",
-                })),
-            )
-            .is_err()
-        );
 
         // 7. `#29`: Paged `/v1/sync?after=0&limit=1`!
         let page0 = http_json(&agent, "GET", &format!("{base}/v1/sync?after=0&limit=1"), None).unwrap();
@@ -10047,14 +9322,7 @@ mod tests {
             rebuild_state_from_ledger(&cfg_clone, &reloaded_ledger, &mut reloaded_onion).unwrap();
         assert_eq!(hex_encode(&reloaded.bad_gap.root()), expected_bad_gap_root);
         assert!(reloaded.fiat_replay_guard.check_fresh(&sid, &tid).is_err());
-        assert_eq!(reloaded.payword_tabs[&(tab_id, allow_id)].verifier.highest_tick(), 2);
         assert!(!reloaded_onion.export_worker_replay_entries().is_empty());
-        let mut legacy = reloaded_ledger.clone();
-        legacy.payword_channels[0].last_consumed_preimage_hex = None;
-        let retired = rebuild_state_from_ledger(
-            &cfg_clone, &legacy, &mut OnionBlindRelayerIngress::new(778),
-        ).unwrap();
-        assert!(!retired.payword_tabs.contains_key(&(tab_id, allow_id)));
         check_pool5_mirror_parity(&onchain, &reloaded.tree).unwrap();
         assert_eq!(reloaded.spine.tree.len(), 5);
         assert_eq!(reloaded.spine.tree.root(), state.lock().unwrap().spine.tree.root());

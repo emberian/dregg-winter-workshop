@@ -1,5 +1,5 @@
 import { swapOutcome, refreshAfterReceipt, describeSend } from "./settlement";
-import { registerPayword, inferPayword, TOY_MODEL, type PaywordChannel } from "./payword";
+import { watchInference } from "./payword";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
   objectString, objectValue,
@@ -134,7 +134,6 @@ type OwnedNote = DiscoveredNote & { tree: LeafTree };
 const notes = new Map<string, OwnedNote>();
 let spentNullifiers = new Set<string>();
 
-let paywordChannel: PaywordChannel | undefined;
 
 function updateNetworkPresence(online: boolean): void {
   byId("network-dot").className = `status-dot ${online ? "online" : "offline"}`;
@@ -294,7 +293,6 @@ async function syncNotes(): Promise<void> {
     spentNullifiers = next.spentNullifiers;
     syncState = next;
     setText("send-placement", describeSend(input("send-reference").value, sendPlacements));
-    refreshPaywordNotes();
     const elapsed = performance.now() - started;
     setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
@@ -324,7 +322,6 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     credentialId = secret.credentialId;
     notes.clear();
     spentNullifiers = new Set();
-    resetPayword();
     byId("workspace").hidden = false;
     byId("locked-actions").hidden = true;
     byId("unlocked-identity").hidden = false;
@@ -334,8 +331,6 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     setText("owner-root", bytesToHex(opened.ownerRoot));
     byId("owner-root").setAttribute("title", bytesToHex(opened.ownerRoot));
     setText("credential-id", credentialId);
-    setText("ai-channel-state", "Not opened");
-    setText("ai-tick-state", "Next tick 1");
     toast(secret.demo ? "Demo vault open. Hardware PRF is not in use." : "Hardware passkey vault unlocked.");
     cipherclerk.emit("unlock", { ownerRoot5: bytesToHex(opened.ownerRoot), demo: secret.demo });
     // A failed daemon scan does not invalidate a locally opened wallet.
@@ -366,7 +361,6 @@ function lockWallet(): void {
   notes.clear();
   spentNullifiers = new Set();
   syncState = undefined;
-  resetPayword();
   byId("workspace").hidden = true;
   byId("locked-actions").hidden = false;
   byId("unlocked-identity").hidden = true;
@@ -695,99 +689,9 @@ async function send(event: SubmitEvent): Promise<void> {
   }
 }
 
-function refreshPaywordNotes(): void {
-  const list = select("ai-anchor");
-  const prior = list.value;
-  const asset = network?.assets.usdc;
-  const eligible = asset ? availableNotes(asset, ["pool5_l1"]) : [];
-  list.replaceChildren(new Option(eligible.length ? "Choose an owned note" : "Sync or deposit Pool5 USDC first", ""));
-  for (const note of eligible) {
-    list.add(new Option(`Leaf ${note.leafIndex} · ${formatUnits(note.amount, asset!.decimals)} USDC`,
-      `${note.leafIndex}:${bytesToHex(note.commitment)}`));
-  }
-  list.value = prior;
-  if (!list.value) input("ai-consent").checked = false;
-}
-
-function resetPayword(): void {
-  paywordChannel = undefined;
-  input("ai-consent").checked = false;
-  select("ai-anchor").value = "";
-  refreshPaywordNotes();
-  setText("ai-channel-state", "Not opened");
-  setText("ai-tick-state", "Next tick 1");
-  button("ai-reset").hidden = true;
-  textarea("ai-prompt").value = textarea("ai-prompt").defaultValue;
-  byId("ai-result").replaceChildren();
-  byId("ai-result").hidden = true;
-}
-
-setText("ai-daemon", api.baseUrl);
-button("ai-reset").addEventListener("click", resetPayword);
-select("ai-anchor").addEventListener("change", () => { input("ai-consent").checked = false; });
-
-async function inference(event: SubmitEvent): Promise<void> {
-  event.preventDefault();
-  const submit = button("ai-submit");
-  if (submit.disabled) return;
-  const session = descriptor;
-  setBusy(submit, true);
-  button("ai-reset").disabled = true;
-  try {
-    const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
-    const { scope } = requirePool();
-    const asset = requireAsset("usdc");
-    const anchor = select("ai-anchor").value;
-    const currentNote = () => availableNotes(asset, ["pool5_l1"]).find(
-      n => `${n.leafIndex}:${bytesToHex(n.commitment)}` === anchor);
-    const note = currentNote();
-    if (!note) throw new Error("Choose an unspent Pool5 USDC note after sync.");
-    const checkActive = () => {
-      if (descriptor !== activeDescriptor || !input("ai-consent").checked ||
-          select("ai-anchor").value !== anchor || !currentNote() ||
-          bytesToHex(requirePool().scope) !== bytesToHex(scope)) {
-        throw new Error("Confirm the selected note and daemon disclosure before continuing.");
-      }
-    };
-    checkActive();
-    const unitPrice = parseDecimal(input("ai-unit-price").value, asset.decimals, "Tick unit price");
-    const maxTicks = Number(input("ai-max-ticks").value);
-    const prompt = textarea("ai-prompt").value.trim();
-    if (!prompt) throw new Error("Enter a prompt.");
-    const config = { ownerRoot: activeDescriptor.ownerRoot, scope, note, maxTicks, unitPrice };
-    if (!paywordChannel) {
-      showResult("ai-result", { title: "Registering the selected note…" });
-      const opened = await registerPayword(activeVault, api, config, checkActive);
-      checkActive();
-      paywordChannel = opened;
-      button("ai-reset").hidden = false;
-      setText("ai-channel-state", `Open · Leaf ${note.leafIndex}`);
-    }
-    const channel = paywordChannel;
-    showResult("ai-result", { title: "Sending a PayWord tick…" });
-    const { output, receipt, tick } = await inferPayword(activeVault, api, channel, config, prompt, checkActive);
-    if (descriptor !== session) return;
-    setText("ai-tick-state", tick === maxTicks ? "Exhausted" : `Next tick ${channel.next} / ${maxTicks}`);
-    showResult("ai-result", {
-      title: "Inference received · daemon reports verification",
-      fields: [["Tick", String(tick)], ["Demo price", `${formatUnits(unitPrice, asset.decimals)} USDC`],
-        ["Accrued / cap", `${formatUnits(unitPrice * BigInt(tick), asset.decimals)} / ${formatUnits(unitPrice * BigInt(maxTicks), asset.decimals)} USDC`],
-        ["Model", TOY_MODEL]],
-      output: `${output}\n\nReceipt\n${JSON.stringify(receipt, null, 2)}`,
-    });
-  } catch (error) {
-    if (descriptor !== session) return;
-    if (!paywordChannel) input("ai-consent").checked = false;
-    if (paywordChannel?.stopped) setText("ai-tick-state", `Stopped · tick ${paywordChannel.next} may be consumed`);
-    showResult("ai-result", {
-      title: paywordChannel?.stopped ? "Stream stopped · no automatic retry" : "Inference request failed",
-      output: errorMessage(error), error: true,
-    });
-  } finally {
-    setBusy(submit, false);
-    button("ai-reset").disabled = false;
-  }
-}
+const inference = watchInference(api, byId("ai-channel-state"), byId("ai-tick-state"), button("ai-refresh"), byId("ai-model"), byId("ai-phase"));
+inference(!document.hidden);
+document.addEventListener("visibilitychange", () => inference(!document.hidden));
 
 function activateTab(name: string): void {
   document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach((tab) => {
@@ -867,7 +771,6 @@ button("copy-address").addEventListener("click", () => void navigator.clipboard.
 byId("faucet-form").addEventListener("submit", (event) => void faucet(event));
 byId("swap-form").addEventListener("submit", (event) => void swap(event));
 byId("send-form").addEventListener("submit", (event) => void send(event));
-byId("ai-form").addEventListener("submit", (event) => void inference(event));
 byId("audit-form").addEventListener("submit", (event) => void exportAuditKey(event));
 button("open-audit-export").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").showModal());
 button("close-audit").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").close());

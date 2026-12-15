@@ -1,92 +1,43 @@
-// Local WASM + actual API serializer. Only the daemon responses are simulated.
+// Browser reads only. Run with node scripts/payword-check.mjs.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { createServer } from "vite";
-
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
 try {
-  const { VaultWasm } = await server.ssrLoadModule("/src/vault.ts");
-  const { bytesToHex } = await server.ssrLoadModule("/src/encoding.ts");
   const { DreggFiApi } = await server.ssrLoadModule("/src/api.ts");
-  const { inferPayword, registerPayword } = await server.ssrLoadModule("/src/payword.ts");
-  globalThis.document = { baseURI: "https://test.invalid/" };
-  globalThis.fetch = async url => new Response(readFileSync(`public${url.pathname}`),
-    { headers: { "Content-Type": "application/wasm" } });
-  const vault = await VaultWasm.load({ threads: 1 });
-  const word = n => new Uint8Array(32).fill(n);
-  const { ownerRoot } = await vault.open(word(42));
-  const config = {
-    ownerRoot, scope: word(2), maxTicks: 4, unitPrice: 3n,
-    note: { leafIndex: 5n, commitment: word(9), amount: 12n },
+  const { describe, watchInference, modelStatus } = await server.ssrLoadModule("/src/payword.ts");
+  const report = {checked_unix_s:100, gguf_sha256:"36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"};
+  assert.equal(modelStatus(report, 100), "File matched");
+  assert.equal(modelStatus(report, 161), "Unavailable");
+  assert.equal(modelStatus({...report, gguf_sha256:"other"}, 100), "Unconfirmed");
+  assert.equal(describe(report)[0], "No current client report");
+  const sample = {
+    model: "Ternary-Bonsai-2-2B", model_commitment: "24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e",
+    phase: "proving", ready: false, verified_ticks: 2, max_ticks: 4, updated_unix_s: Math.floor(Date.now()/1000),
   };
-  const model = "Devnet-Toy-Ternary-64x64";
-  const api = new DreggFiApi("https://test.invalid");
-  const calls = [];
-  let mode = "mismatch";
-  let opened;
+  assert.equal(describe({...sample, phase:"ready", ready:true})[0], "Ready");
+  for (const delta of [{ready:true}, {max_ticks:17}, {model: "another"}, {model_commitment: "changed"}, {verified_ticks: 5},
+      {verified_ticks: -1}, {updated_unix_s: sample.updated_unix_s - 61}, {phase: "unknown"}]) {
+    assert.deepEqual(describe({...sample, ...delta}), describe({}));
+  }
   globalThis.window = globalThis;
-  globalThis.fetch = async (url, init) => {
-    const path = new URL(url).pathname;
-    const body = JSON.parse(init.body);
-    calls.push(path);
-    assert.equal(init.method, "POST");
-    assert.equal(body.ownerRoot5, bytesToHex(ownerRoot));
-    assert.equal(body.allowance_id, bytesToHex(config.scope));
-    assert.equal(body.chain_id, bytesToHex(config.scope));
-    assert.equal(body.unit_price, "3");
-    assert.equal(body.max_ticks, 4);
-    assert.equal(body.funding_note_cm, bytesToHex(config.note.commitment));
-    assert.equal(body.funding_leaf_index, "5");
-    const { tab_id, allowance_id, funding_note_cm, funding_leaf_index, tick } = body;
-    if (path === "/v1/payword/open") {
-      assert.equal(body.tick_frame, undefined);
-      assert.equal(body.prompt, undefined);
-      opened = body;
-      return Response.json({ opened: true, tab_id, allowance_id, model,
-        funding_leaf_index: mode === "mismatch" ? "8" : funding_leaf_index });
-    }
-    assert.equal(path, "/v1/payword/inference");
-    assert.equal(tab_id, opened.tab_id);
-    assert.equal(body.pay_root, opened.pay_root);
-    assert.equal(body.model, model);
-    const frame = Buffer.from(body.tick_frame, "base64");
-    assert.equal(frame.length, 108);
-    assert.equal(frame.subarray(8, 40).toString("hex"), tab_id);
-    assert.equal(frame.subarray(40, 72).toString("hex"), allowance_id);
-    assert.equal(frame.readUInt32LE(72), tick);
-    if (mode === "lost") throw new Error("Lost response");
-    return Response.json({
-      accrued_payout: String(3 * tick), tick, token_output: "toy", receipt_verified: true,
-      receipt: { accrued_payout: mode === "wrongPrice" ? "999" : String(3 * tick), verified: true, model, tab_id, funding_note_cm, funding_leaf_index, tick: mode === "stale" ? 1 : tick },
-    });
+  const requests = [];
+  let result = sample;
+  globalThis.fetch = async (url, options) => {
+    requests.push([url, options.method, options.body]);
+    return Response.json(result);
   };
-  const active = () => {};
-  const open = () => registerPayword(vault, api, config, active);
-  const infer = (channel, terms = config) => inferPayword(vault, api, channel, terms, "Toy", active);
-  await assert.rejects(registerPayword(vault, api, { ...config, unitPrice: 4n }, active), /budget/);
-  await assert.rejects(registerPayword(vault, api, config, () => { throw new Error("locked"); }), /locked/);
-  assert.equal(calls.length, 0);
-  await assert.rejects(open(), /confirm/);
-  assert.deepEqual(calls, ["/v1/payword/open"]);
-  mode = "ok";
-  const channel = await open();
-  await assert.rejects(infer(channel, { ...config, scope: word(4) }), /changing/);
-  assert.equal((await infer(channel)).tick, 1);
-  assert.equal((await infer(channel)).tick, 2);
-  mode = "lost";
-  await assert.rejects(infer(channel), /Lost response/);
-  await assert.rejects(infer(channel), /stopped/);
-  assert.equal(calls.length, 5);
-  const other = await open();
-  mode = "ok";
-  await infer(other);
-  mode = "stale";
-  await assert.rejects(infer(other), /inconsistent/);
-  await assert.rejects(infer(other), /stopped/);
-  mode = "wrongPrice";
-  await assert.rejects(infer(await open()), /inconsistent/);
-  await vault.clear();
-  console.log("PayWord passed. Registration, two sequential WASM ticks, changed terms, lost response, stale receipt.");
-} finally {
-  await server.close();
-}
+  const state = {}, ticks = {}, refresh = {};
+  const show = watchInference(new DreggFiApi("http://localhost"), state, ticks, refresh);
+  try {
+    show(true);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(state.textContent, "Proving");
+    assert.match(ticks.textContent, /2 of 4/);
+    result = {phase:"unavailable",ready:false};
+    refresh.onclick();
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(state.textContent, "No current client report");
+    assert.deepEqual(requests, Array(2).fill(["http://localhost/v1/inference/status", "GET", undefined]));
+  } finally { show(false); }
+  console.log("Pinned model, freshness, tick bounds and read-only refresh passed");
+} finally { await server.close(); }
