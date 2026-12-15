@@ -1,5 +1,11 @@
 # From a private computation to a single authorized effect
 
+## Sequential counter experiment · DRGFP002
+
+At revision `18caaad4`, five separate producers appended one increment apiece to the first of four words, carrying only the previous public receipt and independently known statement between processes. Public bytes by step were 667,800 / 920,960 / 916,904 / 914,768 / 913,472. The last includes 1,968 bytes of framing and public obligations plus a 911,504-byte SemVM proof. These are observed sizes on the Qrom148 node schedule. The 2^20-node budget charges two nodes per step. See [checker](../../panzk/crates/panzk-zkvm/examples/check_counter_receipt.rs) and `sequential_receipt_survives_prover_exit`.
+
+A fresh host reconstructs both books and checks the endpoint, count, current proof and folded claims. The book now derives the ClaimBatch starting value. **Induction remains open.** Move child opening verification (including the hidden bank), transcript framing, leaf matrix derivation, terminal tiling weights and hidden residual checks into the proved relation or explicitly discharged obligations. Account for Twist separately for RAM. The [continuity lemma](RecursiveContinuity.lean) is conditional on local closure. The [sibling tape](merged-sibling-tape.md) and [December reading index](induction-eprint-index.md) address parts of that problem.
+
 [Updated fixed-point book, transcript views and shared Arena measurements](fixed-point-fusion.md). The independent child receipt path provides a reference for authorized effects. Host-side child obligations remain open.
 
 The first general recursion milestone is an independently checkable transition that a host can consume once after the original participants leave. Use a funded order that either clears or expires. Reuse the same machinery for a job completion, a treasury action and an interchain settlement. Measure how much work and information survives each handoff.
