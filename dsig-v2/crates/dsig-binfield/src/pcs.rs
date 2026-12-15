@@ -272,6 +272,19 @@ impl BinPcsParams {
         Self::build_params(20, log_inv_rate, vec![6], 8, BinTarget::Qrom128, 18, None, None)
     }
 
+    /// Cost of a tighter opening error budget at fixed 2^64 queries. The enclosing
+    /// protocol still uses its normal profile. See Lean's quarter160Checks.
+    #[cfg(feature = "verification-trace")]
+    pub fn quarter_tighter_fixture() -> Result<Self, BinPcsError> {
+        let p = accounting::least_proximity(accounting::FoldShape {
+            word_vars: 14, log_inv_rate: 10, final_vars: 8,
+        }).ok_or(BinPcsError::Size)?;
+        let rounds = Self::challenge_rounds_of(14, 1, 18);
+        let q = accounting::least_affine_queries_for_qrom_bits(&p, 9, MAX_CLAIMS, rounds, 160)
+            .ok_or(BinPcsError::Size)?;
+        Self::build_params(20, 10, vec![6], 8, BinTarget::Qrom128, 18, None, Some(q))
+    }
+
     /// Parameters with an explicit schedule, query count and proximity witness
     /// (`agreement, mca_m, mca_d`), taken as given (a table row's, [`crate::pcs_plan`]): the
     /// witness is checked, nothing is searched, and the levels are computed for reporting.
@@ -476,10 +489,14 @@ impl BinPcsParams {
     /// any other shape is sized by the accounting's search.
     pub fn canonical(&self) -> Result<Self, BinPcsError> {
         // UniformPlan checks exact equality with the recomputed descriptor.
-        // Only recognize the three named test rows, never arbitrary rates.
+        // Only recognize the named test rows, never arbitrary rates.
         #[cfg(feature = "verification-trace")]
         if (10..=12).contains(&self.log_inv_rate) {
-            let row = Self::quarter_expansion_fixture(self.log_inv_rate)?;
+            let row = if self.log_inv_rate == 10 && self.queries == 59 {
+                Self::quarter_tighter_fixture()?
+            } else {
+                Self::quarter_expansion_fixture(self.log_inv_rate)?
+            };
             return if self == &row { Ok(row) } else { Err(BinPcsError::Shape) };
         }
         if let Some(row) = crate::pcs_plan::plan(self.bit_vars, self.target)
