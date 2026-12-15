@@ -59,10 +59,7 @@ pub fn opening(watch: &OriginWatch, escrow: Address, decided: &Account) -> Vec<u
         .find_map(|l| l.strip_prefix("opening "))
         .unwrap();
     assert_eq!(hex.len(), 2 * (32 + 16 + 4 + 48 * 32));
-    (0..hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
-        .collect()
+    origin_ipc::decode_hex(hex)
 }
 
 pub fn retry(
@@ -130,12 +127,7 @@ pub fn child() {
                 bytes.extend(sibling);
             }
         }
-        let mut hex = String::new();
-        for b in bytes {
-            use std::fmt::Write;
-            write!(hex, "{b:02x}").unwrap();
-        }
-        println!("opening {hex}");
+        println!("\nopening {}", origin_ipc::hex(&bytes));
         return;
     }
     const N: usize = dreggference_wire::solana_fill::origin::Reservation::LEN;

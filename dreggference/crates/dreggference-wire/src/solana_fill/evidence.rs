@@ -143,7 +143,24 @@ impl<'a> Item<'a> {
         let mut b = self.body;
         // The SBF bump allocator never recycles grown vectors. Arity is
         // capped at 65, and most lists have an exact required length.
-        let mut v = Vec::with_capacity(max.min(self.body.len()));
+        // A short Patricia branch often contains long inline values.
+        // Count the actual entries before reserving a dynamic path, so
+        // the non-reclaiming SBF heap need not pay for 65 nodes per trie.
+        let capacity = if max > 17 || max == 17 && self.body.first().is_some_and(|x| *x > 0x80) {
+            let mut scan = b;
+            let mut n = 0;
+            while !scan.is_empty() {
+                if n == max {
+                    return Err("too many items");
+                }
+                Self::take(&mut scan)?;
+                n += 1;
+            }
+            n
+        } else {
+            max.min(self.body.len())
+        };
+        let mut v = Vec::with_capacity(capacity);
         while !b.is_empty() {
             if v.len() >= max {
                 return Err("too many items");
@@ -167,7 +184,7 @@ fn nibble(path: &[u8], i: usize) -> u8 {
 
 /// A failed path is distinct from an authenticated missing key. Inline
 /// children are read from the parent. Hash references consume exactly one
-/// additional proof node. All queried trie keys have fixed length.
+/// additional proof node. The caller supplies the full encoded key, including any RLP prefix.
 fn lookup<'a>(root: Word, key: &[u8], proof: &[Item<'a>]) -> Check<Option<&'a [u8]>> {
     let mut it = proof.iter();
     let mut load = |digest: &[u8]| -> Check<Item<'a>> {
@@ -245,6 +262,8 @@ struct Context {
     terms: CrossChainCoReceiptTerms,
     timestamp: u64,
     receipts: Word,
+    parent: Word,
+    height: u64,
     storage: Word,
 }
 
@@ -320,18 +339,28 @@ fn context(
         terms,
         timestamp,
         receipts: array(h[5].bytes()?)?,
+        parent: array(h[0].bytes()?)?,
+        height: integer(h[8].bytes()?)?,
         storage,
     })
 }
 
-fn logs<'a>(
-    root: Word,
-    index: u8,
-    branch: Item<'a>,
-    leaf: Item<'a>,
-    count: usize,
-) -> Check<Vec<Item<'a>>> {
-    let receipt = lookup(root, &[index], &[branch, leaf])?.ok_or("missing receipt")?;
+/// The trie key is RLP(transaction index), not the index's ABI word.
+fn receipt_key(index: u64, buf: &mut [u8; 9]) -> &[u8] {
+    if index < 128 {
+        buf[0] = if index == 0 { 0x80 } else { index as u8 };
+        return &buf[..1];
+    }
+    let start = index.leading_zeros() as usize / 8;
+    buf[start] = 0x80 + (8 - start) as u8;
+    buf[start + 1..].copy_from_slice(&index.to_be_bytes()[start..]);
+    &buf[start..]
+}
+
+#[inline(never)]
+fn logs<'a>(root: Word, index: u64, path: &[Item<'a>], count: usize) -> Check<Vec<Item<'a>>> {
+    let mut encoded = [0; 9];
+    let receipt = lookup(root, receipt_key(index, &mut encoded), path)?.ok_or("missing receipt")?;
     let payload = receipt.strip_prefix(&[2]).ok_or("expected type 2")?;
     let [status, _, bloom, logs] = Item::parse(payload)?.fields()?;
     if status.bytes()? != [1] || bloom.bytes()?.len() != 256 {
@@ -370,29 +399,91 @@ fn bundle(bytes: &[u8]) -> Check<Item<'_>> {
     Item::parse(bytes)
 }
 
-/// The receipt keys are RLP(0) and RLP(1). The fill may follow
-/// unrelated appends. Publication must still commit exactly its prefix.
+struct Events<'a> {
+    inserted: Item<'a>,
+    filled: Item<'a>,
+    published: Item<'a>,
+    timestamp: u64,
+    frontier: &'a [u8],
+}
+
+/// A previous-block fill must be in the direct parent of the pinned
+/// publication block. Do not trust a second, independently supplied root.
+#[inline(never)]
+fn parent(ctx: &Context, header: Item) -> Check<(Word, u64)> {
+    let bytes = header.bytes()?;
+    if keccak256_hash(bytes) != ctx.parent {
+        return Err("wrong parent header");
+    }
+    let fields = Item::parse(bytes)?.fields::<21>()?;
+    let time = integer(fields[11].bytes()?)?;
+    if time >= ctx.timestamp || integer(fields[8].bytes()?)?.checked_add(1) != Some(ctx.height) {
+        return Err("unordered headers");
+    }
+    Ok((array(fields[5].bytes()?)?, time))
+}
+
+#[inline(never)]
+fn ordered<'a>(ctx: &Context, tag: &[u8], fields: &[Item<'a>]) -> Check<Events<'a>> {
+    let (first, last, timestamp, frontier) = match (tag, fields) {
+        (b"DRGFEV01", [branch, a, b]) => (
+            logs(ctx.receipts, 0, &[*branch, *a], 2)?,
+            logs(ctx.receipts, 1, &[*branch, *b], 1)?,
+            ctx.timestamp,
+            &[][..],
+        ),
+        (b"DRGFEV02", [branch, a, b, path]) if !path.bytes()?.is_empty() => (
+            logs(ctx.receipts, 0, &[*branch, *a], 2)?,
+            logs(ctx.receipts, 1, &[*branch, *b], 1)?,
+            ctx.timestamp,
+            path.bytes()?,
+        ),
+        (b"DRGFEV03", [i, pi, j, pj, path]) | (b"DRGFEV04", [_, i, pi, j, pj, path]) => {
+            let a = integer(i.bytes()?)?;
+            let b = integer(j.bytes()?)?;
+            let (root, stamp) = if fields.len() == 6 {
+                parent(ctx, fields[0])?
+            } else {
+                if a >= b {
+                    return Err("unordered receipts");
+                }
+                (ctx.receipts, ctx.timestamp)
+            };
+            // Nine RLP key bytes give at most 18 consumed nibbles + a leaf.
+            (
+                logs(root, a, &pi.items(19)?, 2)?,
+                logs(ctx.receipts, b, &pj.items(19)?, 1)?,
+                stamp,
+                path.bytes()?,
+            )
+        }
+        _ => return Err("wrong evidence domain"),
+    };
+    Ok(Events {
+        inserted: first[0],
+        filled: first[1],
+        published: last[0],
+        timestamp,
+        frontier,
+    })
+}
+
+/// Verify arbitrary ordered receipt positions within a pinned block or
+/// across its direct parent. No other insertion may precede publication
+/// after this note. Unrelated transactions are allowed in both blocks.
 #[inline(never)]
 pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
-    let mut fields = bundle(bytes)?.items(9)?;
-    let tail = if fields.len() == 9 {
-        Some(fields.pop().unwrap().bytes()?)
-    } else {
-        None
-    };
-    let [tag, order, header, account, scope, branch, a, b]: [_; 8] =
-        fields.try_into().map_err(|_| "wrong arity")?;
-    let frontier = match (tag.bytes()?, tail) {
-        (b"DRGFEV01", None) => &[][..],
-        (b"DRGFEV02", Some(path)) if !path.is_empty() => path,
-        _ => return Err("wrong evidence domain"),
+    let fields = bundle(bytes)?.items(11)?;
+    let [tag, order, header, account, scope, rest @ ..] = fields.as_slice() else {
+        return Err("wrong arity");
     };
     let prefix: &[u8; 596] = order
         .bytes()?
         .try_into()
         .map_err(|_| "wrong order length")?;
-    let ctx = context(pin, prefix, header, account, scope)?;
-    verify_receipts(pin, &ctx, prefix, frontier, [branch, a, b])
+    let ctx = context(pin, prefix, *header, *account, *scope)?;
+    let events = ordered(&ctx, tag.bytes()?, rest)?;
+    verify_receipts(pin, &ctx, prefix, &events)
 }
 
 #[inline(never)]
@@ -400,28 +491,28 @@ fn verify_receipts(
     pin: &Checkpoint,
     ctx: &Context,
     prefix: &[u8; 596],
-    frontier: &[u8],
-    receipts: [Item<'_>; 3],
+    events: &Events<'_>,
 ) -> Check<VerifiedFill> {
-    let [branch, a, b] = receipts;
-    let first = logs(ctx.receipts, 0x80, branch, a, 2)?;
-    let last = logs(ctx.receipts, 1, branch, b, 1)?;
-    let ([_, idx, cm], empty) = event(first[0], pin.vault, b"NoteInserted(uint32,bytes32)")?;
+    let frontier = events.frontier;
+    let ([_, idx, cm], empty) = event(events.inserted, pin.vault, b"NoteInserted(uint32,bytes32)")?;
     let index = u32::from_be_bytes(array(&idx[28..])?);
     if idx[..28] != [0; 28] || !empty.is_empty() || frontier.len() != origin::frontier_bytes(index)
     {
         return Err("bad insertion position or path length");
     }
-    let (topics, data) = event::<4>(first[1], pin.vault, EVENT)?;
+    let (topics, data) = event::<4>(events.filled, pin.vault, EVENT)?;
     let (fill, note) = ctx
         .lane
         .candidate(&ctx.order, &ctx.terms, pin.vault, &topics, data)
         .map_err(|_| "fill mismatch")?;
-    if fill.claim.fill_timestamp != ctx.timestamp || cm != note.commitment() {
+    if fill.claim.fill_timestamp != events.timestamp || cm != note.commitment() {
         return Err("wrong note or time");
     }
-    let ([_, count, root], stamp) =
-        event(last[0], pin.vault, b"RootCommitted(uint64,bytes32,uint64)")?;
+    let ([_, count, root], stamp) = event(
+        events.published,
+        pin.vault,
+        b"RootCommitted(uint64,bytes32,uint64)",
+    )?;
     let published = u64::from(index) + 1;
     if count[..24] != [0; 24]
         || count[24..] != published.to_be_bytes()
@@ -500,4 +591,91 @@ fn check_publication(cm: Word, index: u32, frontier: &[u8], root: Word) -> Check
         return Err("note not committed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod receipt_tests {
+    use super::*;
+    #[test]
+    fn canonical_receipt_key_boundaries() {
+        for (index, expected) in [
+            (0, &[128][..]),
+            (1, &[1]),
+            (127, &[127]),
+            (128, &[129, 128]),
+            (255, &[129, 255]),
+            (256, &[130, 1, 0]),
+            (u64::MAX, &[136, 255, 255, 255, 255, 255, 255, 255, 255]),
+        ] {
+            let mut b = [0; 9];
+            let key = receipt_key(index, &mut b);
+            assert_eq!(key, expected);
+            assert_eq!(
+                integer(Item::parse(key).unwrap().bytes().unwrap()).unwrap(),
+                index
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod indexed_receipt_controls {
+    use super::*;
+    const V3: &[u8] = include_bytes!("../../tests/fixtures/solana-fill-evidence/v3-fill.bin");
+    const V4: &[u8] = include_bytes!("../../tests/fixtures/solana-fill-evidence/v4-fill.bin");
+    const HIGH: &[u8] = include_bytes!("../../tests/fixtures/solana-fill-evidence/high-fill.bin");
+
+    fn mutate_field(original: &[u8], field: usize, byte: usize) -> Vec<u8> {
+        let fields = bundle(original).unwrap().items(11).unwrap();
+        let body = fields[field].body;
+        let offset = body.as_ptr() as usize - original.as_ptr() as usize;
+        let mut changed = original.to_vec();
+        assert!(byte < body.len());
+        changed[offset + byte] ^= 1;
+        changed
+    }
+
+    #[test]
+    fn actual_receipt_positions_are_ordered_and_pinned() {
+        let p3 = Checkpoint::decode(include_bytes!(
+            "../../tests/fixtures/solana-fill-evidence/v3-pin.bin"
+        ))
+        .unwrap();
+        let p4 = Checkpoint::decode(include_bytes!(
+            "../../tests/fixtures/solana-fill-evidence/v4-pin.bin"
+        ))
+        .unwrap();
+        let hi = Checkpoint::decode(include_bytes!(
+            "../../tests/fixtures/solana-fill-evidence/high-pin.bin"
+        ))
+        .unwrap();
+        for (pin, b, i, j, position) in [
+            (p3, V3, 2, 4, 0),
+            (p4, V4, 2, 1, 5),
+            (hi, HIGH, 128, 130, 5),
+        ] {
+            let path = bundle(b).unwrap().items(11).unwrap();
+            let a = path.len() - 5;
+            assert_eq!(integer(path[a].bytes().unwrap()).unwrap(), i);
+            assert_eq!(integer(path[a + 2].bytes().unwrap()).unwrap(), j);
+            let v = verify(&pin, b).unwrap();
+            assert_eq!(v.index, position);
+            for n in [a, a + 1, a + 2, a + 3] {
+                let altered = mutate_field(b, n, path[n].body.len() - 1);
+                assert!(verify(&pin, &altered).is_err());
+            }
+            let mut suffix = b.to_vec();
+            suffix.push(0);
+            assert!(verify(&pin, &suffix).is_err());
+        }
+        assert_eq!(
+            verify(&p4, &mutate_field(V4, 5, 15)),
+            Err("wrong parent header")
+        );
+        let mut unordered = V3.to_vec();
+        let fields = bundle(V3).unwrap().items(11).unwrap();
+        let off = fields[7].body.as_ptr() as usize - V3.as_ptr() as usize;
+        unordered[off] = 2;
+        assert_eq!(verify(&p3, &unordered), Err("unordered receipts"));
+    }
 }

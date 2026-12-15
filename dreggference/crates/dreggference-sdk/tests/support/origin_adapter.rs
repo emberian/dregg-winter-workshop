@@ -68,11 +68,6 @@ fn signed_checkpoint_settlement() {
 
 fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let so = std::env::var_os("DREGG_FILL_ADAPTER_SO")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            base.join("../dreggference-fill-adapter/target/deploy/dreggference_fill_adapter.so")
-        });
     let directory = std::env::var_os("SOLANA_EVIDENCE_DIR");
     let builtin = directory.is_none();
     let fixtures = directory
@@ -80,11 +75,73 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         .unwrap_or_else(|| base.join("../dreggference-wire/tests/fixtures/solana-fill-evidence"));
     // Pin the funded order independently of the supplied evidence.
     let (lane, order, terms, fill) = fixture(ORDER_LOG);
+    exercise(
+        (lane, order, terms),
+        Keypair::new(),
+        Address::from(fill.payout_account),
+        Address::new_unique(),
+        rule,
+        fill.claim.fill_timestamp - 1,
+        |_| {
+            let read = |file: &str| std::fs::read(fixtures.join(file)).unwrap();
+            let fill = |prefix: &str, index| {
+                (
+                    Expected::Fixture(index),
+                    read(&format!("{prefix}pin.bin")),
+                    read(&format!("{prefix}fill.bin")),
+                )
+            };
+            let mut cases = vec![
+                fill("", builtin.then_some(0)),
+                (Expected::Empty, read("empty-pin.bin"), read("empty.bin")),
+            ];
+            if builtin {
+                let gap = read("large-empty.bin");
+                assert!(gap.len() > 3500);
+                cases.push((Expected::Empty, read("large-empty-pin.bin"), gap));
+                // Leave the last exported opening at the original position 5.
+                for (prefix, index) in [
+                    ("five-", 5),
+                    ("v3-", 0),
+                    ("high-", 5),
+                    ("large-", 255),
+                    ("v4-", 5),
+                ] {
+                    cases.push(fill(prefix, Some(index)));
+                }
+            }
+            cases
+        },
+    )
+}
+
+pub(super) enum Expected {
+    Fill,
+    Empty,
+    // The offline fixture additionally fixes the entire original event.
+    Fixture(Option<u32>),
+}
+
+/// The destination learns the signed order only after a successful reserve
+/// and a matching, fully funded PDA read. Each returned case (outcome,
+/// checkpoint, evidence) runs on a separate fork of that same bank.
+pub(super) fn exercise(
+    (lane, order, terms): (SolanaFillLane, SolanaOpenOrder, CrossChainCoReceiptTerms),
+    maker: Keypair,
+    solver: Address,
+    adapter: Address,
+    rule: RefundRule,
+    now: u64,
+    after_funding: impl FnOnce(&[u8]) -> Vec<(Expected, Vec<u8>, Vec<u8>)>,
+) -> Option<Vec<u8>> {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let so = std::env::var_os("DREGG_FILL_ADAPTER_SO")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            base.join("../dreggference-fill-adapter/target/deploy/dreggference_fill_adapter.so")
+        });
     let program = Address::from(lane.program);
-    let adapter = Address::new_unique();
-    let maker = Keypair::new();
     let relayer = Keypair::new();
-    let solver = Address::from(fill.payout_account);
     let amount = u64::try_from(terms.sell_amount).unwrap();
     let watch = OriginWatch {
         genesis: lane.genesis,
@@ -107,14 +164,15 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         .airdrop(&maker.pubkey(), amount + 100_000_000)
         .unwrap();
     funded.airdrop(&relayer.pubkey(), 100_000_000).unwrap();
-    time(&mut funded, fill.claim.fill_timestamp - 1);
+    time(&mut funded, now);
     let initial = funded.get_balance(&watch.maker).unwrap();
-    let funding = send(
+    let (funding, signed) = signed_packet(
         &mut funded,
-        &maker,
-        reserve(&lane, order, &terms, watch.maker, adapter, rule),
+        &[reserve(&lane, order, &terms, watch.maker, adapter, rule)],
+        &[&maker],
         true,
     );
+    drop(maker);
     let open = funded.get_account(&escrow).unwrap();
     let reserved_rent = funded.minimum_balance_for_rent_exemption(open.data.len());
     assert_eq!(open.lamports, amount + reserved_rent);
@@ -122,6 +180,13 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         initial,
         funded.get_balance(&watch.maker).unwrap() + open.lamports + funding.fee
     );
+    let live = watch
+        .policy
+        .read(program, watch.intent, escrow, open.owner, &open.data)
+        .unwrap();
+    assert_eq!(live.maker, watch.maker.to_bytes());
+    assert_eq!(live.terms, terms);
+    funded_call(&live, &lane, &order, now, terms.min_buy_amount, solver).unwrap();
     let mut mismatch = watch.policy;
     mismatch.rule = if rule == RefundRule::ProvenEmpty {
         RefundRule::decode(10)
@@ -139,24 +204,23 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
     );
     let before = funded.get_balance(&watch.maker).unwrap();
     let mut opening = None;
-    let mut cases = vec![
-        (true, "pin.bin", "fill.bin"),
-        (false, "empty-pin.bin", "empty.bin"),
-    ];
-    if builtin {
-        cases.push((true, "five-pin.bin", "five-fill.bin"));
-    }
-    for (claimed, pin_file, witness) in cases {
+    for (expected, raw, proof) in after_funding(&signed) {
+        let claimed = !matches!(expected, Expected::Empty);
         let mut price = funding;
         let mut vm = funded.clone();
-        let raw = std::fs::read(fixtures.join(pin_file)).unwrap();
         let pin = Checkpoint::decode(&raw).unwrap();
-        let proof = std::fs::read(fixtures.join(witness)).unwrap();
         let reference = claimed
             .then(|| dreggference_wire::solana_fill::evidence::verify(&pin, &proof).unwrap());
         let index = reference.as_ref().map_or(0, |v| v.index);
-        if builtin && claimed {
-            assert_eq!(index, if witness == "five-fill.bin" { 5 } else { 0 });
+        if let Some(v) = &reference {
+            assert_eq!(v.fill.payout_account, solver.to_bytes());
+            assert!(v.fill.claim.fill_timestamp >= now);
+            if let Expected::Fixture(position) = expected {
+                assert_eq!(v.legacy, *ORDER_LOG);
+                if let Some(position) = position {
+                    assert_eq!(index, position);
+                }
+            }
         }
         let checkpoint = Address::new_unique();
         let cp = Account {
@@ -183,7 +247,7 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
             assert_eq!(vm.get_account(&escrow).unwrap(), open);
             vec![late]
         } else if claimed {
-            vec![fill.claim.fill_timestamp]
+            vec![reference.as_ref().unwrap().fill.claim.fill_timestamp]
         } else {
             vec![terms.expiry_timestamp + 11, terms.expiry_timestamp + 22]
         };
@@ -207,33 +271,37 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
                 result: scratch.pubkey(),
                 rent,
             };
-            let mut packets = if claimed {
+            let packets = if claimed {
                 relay
                     .claim_packets(&state, &lane, &order, &pin, &proof, |n| {
                         vm.minimum_balance_for_rent_exemption(n)
                     })
                     .unwrap()
             } else {
-                vec![relay
-                    .recover(&state, now, &lane, &order, &pin, &proof)
+                relay
+                    .recover_packets(&state, now, &lane, &order, &pin, &proof, |n| {
+                        vm.minimum_balance_for_rent_exemption(n)
+                    })
                     .unwrap()
-                    .to_vec()]
             };
             let staged = packets.len() > 1;
+            let inline = if claimed {
+                relay.claim(&state, &lane, &order, &pin, &proof)
+            } else {
+                relay.recover(&state, now, &lane, &order, &pin, &proof)
+            };
             if staged {
-                assert!(claimed);
-                assert!(relay.claim(&state, &lane, &order, &pin, &proof).is_err());
+                assert!(inline.is_err());
                 abandon_bad_upload(&vm, &packets, &signers, escrow);
-            } else if claimed {
+            } else {
                 assert_eq!(index, 0);
-                assert_eq!(
-                    packets[0],
-                    relay.claim(&state, &lane, &order, &pin, &proof).unwrap()
-                );
+                assert_eq!(packets[0], inline.unwrap());
             }
-            let ixs = packets.pop().unwrap();
-            for upload in packets {
-                price += send_packet(&mut vm, &upload, &signers, true, 0);
+            let mut remaining = packets.clone();
+            while remaining.len() > 1 {
+                // Lose the upload acknowledgement. Only the authenticated
+                // scratch read identifies the next packet, even on retry.
+                price += send_packet(&mut vm, &remaining[0], &signers, true, 0);
                 assert_eq!(vm.get_account(&escrow).unwrap(), current);
                 let a = vm.get_account(&relay.result).unwrap();
                 assert_eq!(a.owner, adapter);
@@ -248,12 +316,23 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
                     a.lamports,
                     vm.minimum_balance_for_rent_exemption(a.data.len())
                 );
+                let resume = |owner, data: &[u8]| {
+                    relay.resume_packets(adapter, relay.result, owner, data, &proof, &packets)
+                };
+                assert!(resume(program, &a.data).is_err());
+                let mut damaged = a.data.clone();
+                damaged[12] ^= 1;
+                assert!(resume(a.owner, &damaged).is_err());
+                let next = resume(a.owner, &a.data).unwrap();
+                assert_eq!(next, remaining[1..]);
+                remaining = next;
                 eprintln!(
                     "staged_bytes={} transient_rent={}",
                     a.data.len(),
                     a.lamports
                 );
             }
+            let ixs = remaining.pop().unwrap();
             let response = ixs.len() - 2;
             let verify = if staged { 0 } else { 1 };
             let strict = rule == RefundRule::ProvenEmpty;
@@ -272,21 +351,28 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
                     swapped[response].accounts[1].pubkey = solver;
                 }
                 send_packet(&mut vm, &swapped, &signers, false, 0);
+                // Fail only after verification and movement of the principal.
+                // Even the response must roll back if scratch close fails.
+                let mut broken_close = ixs.clone();
+                broken_close.last_mut().unwrap().data[0] = 0xff;
+                send_packet(&mut vm, &broken_close, &signers, false, 0);
             }
             if staged {
-                // An unfinished adapter-owned account cannot serve as a claim record.
-                send(&mut vm, &relayer, ixs[response].clone(), false);
+                // A challenge timer can authorize recovery on its own.
+                // Every evidence-dependent response must reject staging.
+                if strict || claimed {
+                    send(&mut vm, &relayer, ixs[response].clone(), false);
+                }
                 let mut wrong_offset = ixs.clone();
                 wrong_offset[verify].data[1] ^= 1;
                 send_packet(&mut vm, &wrong_offset, &signers, false, 0);
-                if strict && index != 0 {
+                if strict && claimed && index != 0 {
                     let mut unpaid = ixs.clone();
                     unpaid.remove(response - 1);
                     send_packet(&mut vm, &unpaid, &signers, false, 0);
                 }
             }
-            // In a staged fill the last byte belongs to the compressed
-            // path. Retrying with a corrected suffix reuses the same prefix.
+            // Retrying with a corrected suffix reuses the same prefix.
             let mut bad = ixs.clone();
             *bad[verify].data.last_mut().unwrap() ^= 1;
             send_packet(&mut vm, &bad, &signers, false, 0);
@@ -298,7 +384,7 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
             assert_eq!(vm.get_account(&escrow).unwrap(), current);
             assert_eq!(vm.get_balance(&solver).unwrap_or(0), 0);
             assert_eq!(vm.get_balance(&watch.maker), Some(before));
-            let extra = if strict && index != 0 {
+            let extra = if strict && claimed && index != 0 {
                 let siblings = (0..16)
                     .map(|level| ((index >> (2 * level)) & 3) as usize)
                     .sum::<usize>();
@@ -310,7 +396,14 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
             let top_up = vm.minimum_balance_for_rent_exemption(expected) - reserved_rent;
             price += send_packet(&mut vm, &ixs, &signers, true, top_up);
             assert_eq!(vm.get_balance(&relay.result).unwrap_or(0), 0);
-            assert_eq!(vm.get_account(&escrow).unwrap().data.len(), expected);
+            let decided = vm.get_account(&escrow).unwrap();
+            assert_eq!(decided.data.len(), expected);
+            if strict {
+                // Resign the final instruction group under a fresh blockhash.
+                // A lost success reply cannot pay twice or leak transient rent.
+                send_packet(&mut vm, &ixs, &signers, false, 0);
+                assert_eq!(vm.get_account(&escrow).unwrap(), decided);
+            }
             assert_eq!(vm.get_account(&checkpoint).unwrap(), cp);
             prior = current;
         }
@@ -351,7 +444,6 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         if claimed && rule == RefundRule::ProvenEmpty {
             let recovered = recovered.unwrap();
             let reference = reference.unwrap();
-            assert_eq!(reference.legacy, *ORDER_LOG);
             assert_eq!(recovered.index, reference.index);
             assert_eq!(recovered.note, reference.note);
             assert_eq!(recovered.root, reference.committed_root);

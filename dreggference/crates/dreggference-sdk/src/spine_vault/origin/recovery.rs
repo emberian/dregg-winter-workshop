@@ -168,19 +168,7 @@ impl Snapshot<'_> {
         lane.program == self.watch.program.to_bytes()
             && lane.genesis == self.watch.genesis
             && lane.spine_scope == self.watch.policy.spine
-            && prefix
-                == [
-                    &lane.program[..],
-                    &lane.genesis,
-                    &lane.origin_pool,
-                    &lane.chain_id.to_be_bytes(),
-                    &lane.vault,
-                    &lane.target_pool,
-                    &lane.spine_scope,
-                    &order.salt,
-                    &self.account.terms.encode(),
-                ]
-                .concat()
+            && prefix == super::order_bytes(lane, order, &self.account.terms)
     }
 
     /// Check inclusion at the independently pinned target block. Publishing

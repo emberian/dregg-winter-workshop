@@ -1,4 +1,4 @@
-//! Private, recipient-issued DRGINV02 invoices. The browser keeps its usual
+//! Private, recipient-issued invoices for Solana rows and EVM notes. The browser keeps its usual
 //! Keccak pin and capsule. An independent ML-DSA-44 invoice key signs that
 //! pin in the context of one scoped directory entry. A single entry can
 //! serve many payments without publishing an invoice identifier per sale.
@@ -7,6 +7,7 @@
 //! enrollment. Scoped registration by itself accepts a supplied owner root.
 //! Keep the signature, alias and approval snapshot private. A reverse
 //! order's public deposit publishes DRGINV02, including owner and salt.
+//! Forward funding publishes the order, including the EVM note owner.
 //! An ordinary shielded send publishes its commitment and capsule.
 use super::*;
 use crate::{
@@ -28,7 +29,7 @@ type Hash = [u8; 32];
 const MAGIC: &[u8; 8] = b"DRGNAM01";
 const WIRE: usize = 169;
 const MAX_ALIAS: usize = 256;
-const FIXED: usize = 8 + WIRE + 1568 + 32 * 6 + 50 + 8 * 3;
+const HEADER: usize = 8 + 1568 + 32 * 6 + 50 + 8 * 3;
 /// ML-DSA-44 context, separate from receipts, orders and spending authority.
 pub const INVOICE_CONTEXT: &[u8] = b"dreggference/named-row-invoice/v1";
 
@@ -70,8 +71,12 @@ impl InvoiceBinding {
     /// Sign this digest under INVOICE_CONTEXT after local issuance.
     /// The wire includes profile, scope, amount, owner, salt, leaf and capsule.
     pub fn message(&self, invoice: &[u8; WIRE]) -> Hash {
+        self.digest(INVOICE_CONTEXT, invoice)
+    }
+
+    fn digest(&self, context: &[u8], invoice: &[u8]) -> Hash {
         sha256(&[
-            INVOICE_CONTEXT,
+            context,
             &self.directory_scope,
             &self.name_key,
             &self.dir_id,
@@ -121,29 +126,35 @@ impl InvoiceIssuer {
             return Err(InvoiceError::Contact(ContactError::WrongKey));
         }
         validate(raw, &vault, &recipient.owner_root, amount)?;
-        let signature = ml_dsa_sign_deterministic(&self.sk, &binding.message(raw), INVOICE_CONTEXT)
-            .expect("fixed, short ML-DSA context");
         Ok(IncomingInvoice {
             invoice: *raw,
-            attestation: PqAttestation {
-                pk: self.pk,
-                signature: signature.try_into().expect("ML-DSA-44 signature"),
-            },
+            attestation: self.sign(binding, INVOICE_CONTEXT, raw),
         })
     }
+
+    fn sign(&self, binding: InvoiceBinding, context: &[u8], raw: &[u8]) -> PqAttestation {
+        let signature = ml_dsa_sign_deterministic(&self.sk, &binding.digest(context, raw), context)
+            .expect("fixed, short ML-DSA context");
+        PqAttestation {
+            pk: self.pk,
+            signature: signature.try_into().expect("ML-DSA-44 signature"),
+        }
+    }
 }
+
+pub type IncomingInvoice = SignedInvoice<WIRE>;
 
 /// Untrusted until reviewed against the enrolled identity. Anyone can
 /// encrypt to a public descriptor. The envelope carries no contact label,
 /// name key, directory slot or local approval identifier.
-pub struct IncomingInvoice {
-    pub invoice: [u8; WIRE],
+pub struct SignedInvoice<const N: usize> {
+    pub invoice: [u8; N],
     pub attestation: PqAttestation,
 }
 
-impl IncomingInvoice {
+impl<const N: usize> SignedInvoice<N> {
     const TAG: &[u8; 8] = b"DRGBIL01";
-    const END: usize = 8 + WIRE;
+    const END: usize = 8 + N;
     const LEN: usize = Self::END + PqAttestation::LEN;
 
     /// Use a fresh payer return address to avoid a stable transport ID.
@@ -184,25 +195,29 @@ pub struct InvoiceRequest<'a> {
 }
 
 /// Local review only. No spend, route or delegation is authorized here.
-pub struct InvoiceReview {
+pub type InvoiceReview = Reviewed<RowVault, WIRE>;
+pub type ApprovedInvoice = Approved<RowVault, WIRE>;
+
+pub struct Reviewed<V, const N: usize> {
+    magic: &'static [u8; 8],
     binding: InvoiceBinding,
     alias: String,
     descriptor: WalletPublicDescriptor,
     issuer: Hash,
     epoch: u64,
     checkpoint: Hash,
-    vault: RowVault,
-    raw: [u8; WIRE],
+    vault: V,
+    raw: [u8; N],
 }
 
 /// Immutable destination for the intent book. Approval authenticates the
 /// destination only. The wallet must separately authorize price and route,
 /// and reserve the output commitment to prevent duplicate funding.
-pub struct ApprovedInvoice(InvoiceReview);
+pub struct Approved<V, const N: usize>(Reviewed<V, N>);
 
-impl std::ops::Deref for ApprovedInvoice {
-    type Target = InvoiceReview;
-    fn deref(&self) -> &InvoiceReview {
+impl<V, const N: usize> std::ops::Deref for Approved<V, N> {
+    type Target = Reviewed<V, N>;
+    fn deref(&self) -> &Self::Target {
         &self.0
     }
 }
@@ -219,28 +234,59 @@ impl UnifiedAddressResolver {
         invoice: &[u8],
         signature: &PqAttestation,
     ) -> Result<InvoiceReview, InvoiceError> {
+        Self::review_signed(
+            book,
+            request.contact,
+            request.issuer,
+            mode,
+            current_era,
+            pir,
+            invoice,
+            signature,
+            request.vault,
+            MAGIC,
+            INVOICE_CONTEXT,
+            |raw, owner| validate(raw, &request.vault, owner, request.amount),
+        )
+    }
+
+    fn review_signed<V, const N: usize>(
+        book: &mut PetnameBook,
+        contact: ContactPin<'_>,
+        issuer: Hash,
+        mode: &NamingScopeMode,
+        current_era: u64,
+        pir: OnlinePirResolution<'_>,
+        invoice: &[u8],
+        signature: &PqAttestation,
+        vault: V,
+        magic: &'static [u8; 8],
+        context: &[u8],
+        check: impl FnOnce(&[u8; N], &Hash) -> Result<(), InvoiceError>,
+    ) -> Result<Reviewed<V, N>, InvoiceError> {
         use InvoiceError::*;
         if !matches!(mode, NamingScopeMode::ScopedSecret { secret_salt, .. } if *secret_salt != [0;32])
-            || request.contact.petname.len() > MAX_ALIAS
+            || contact.petname.len() > MAX_ALIAS
         {
             return Err(Contact(ContactError::WrongName));
         }
-        if request.issuer != invoice_authority(&signature.pk) {
+        if issuer != invoice_authority(&signature.pk) {
             return Err(WrongIssuer);
         }
-        let raw: [u8; WIRE] = invoice.try_into().map_err(|_| InvalidInvoice)?;
+        let raw: [u8; N] = invoice.try_into().map_err(|_| InvalidInvoice)?;
         let root = *pir.trusted_root;
         if root != pir.mirror.directory_root {
             return Err(Contact(ContactError::LookupFailed));
         }
         let mut staged = book.clone();
         let (descriptor, resolved) =
-            Self::resolve_pinned_record(&mut staged, request.contact, mode, current_era, pir)
+            Self::resolve_pinned_record(&mut staged, contact, mode, current_era, pir)
                 .map_err(Contact)?;
-        if resolved.record.owner_cap_commit != request.issuer {
+        if resolved.record.owner_cap_commit != issuer {
             return Err(WrongIssuer);
         }
-        let review = InvoiceReview {
+        let review = Reviewed {
+            magic,
             binding: InvoiceBinding {
                 directory_scope: root.directory_scope,
                 name_key: resolved.name_key,
@@ -249,23 +295,18 @@ impl UnifiedAddressResolver {
                 lease_era: resolved.record.lease_era,
             },
             descriptor,
-            issuer: request.issuer,
-            alias: request.contact.petname.to_owned(),
+            issuer,
+            alias: contact.petname.to_owned(),
             epoch: root.epoch,
             checkpoint: root.root_digest,
-            vault: request.vault,
+            vault,
             raw,
         };
-        validate(
-            &raw,
-            &review.vault,
-            &review.descriptor.owner_root,
-            request.amount,
-        )?;
+        check(&raw, &review.descriptor.owner_root)?;
         if !mldsa44_verify(
             &signature.pk,
-            &review.binding.message(&raw),
-            INVOICE_CONTEXT,
+            &review.binding.digest(context, &raw),
+            context,
             &signature.signature,
         ) {
             return Err(BadSignature);
@@ -300,7 +341,7 @@ fn validate(
     Ok(())
 }
 
-impl InvoiceReview {
+impl<V, const N: usize> Reviewed<V, N> {
     pub fn petname(&self) -> &str {
         &self.alias
     }
@@ -313,6 +354,9 @@ impl InvoiceReview {
     pub fn issuer(&self) -> Hash {
         self.issuer
     }
+}
+
+impl InvoiceReview {
     pub(crate) fn vault(&self) -> RowVault {
         self.vault
     }
@@ -343,10 +387,12 @@ impl InvoiceReview {
     pub fn invoice_pin(&self) -> Hash {
         HostKeccak256.keccak256(&self.raw)
     }
+}
 
+impl<V, const N: usize> Reviewed<V, N> {
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(FIXED + self.alias.len());
-        bytes.extend_from_slice(MAGIC);
+        let mut bytes = Vec::with_capacity(HEADER + N + self.alias.len());
+        bytes.extend_from_slice(self.magic);
         bytes.extend_from_slice(&self.raw);
         bytes.extend_from_slice(&self.descriptor.ek_1024);
         for word in [
@@ -378,28 +424,21 @@ impl InvoiceReview {
         self,
         approved_pin: Hash,
         current_era: u64,
-    ) -> Result<ApprovedInvoice, InvoiceError> {
+    ) -> Result<Approved<V, N>, InvoiceError> {
         if self.binding.lease_era <= current_era {
             return Err(InvoiceError::Contact(ContactError::Expired));
         }
         if self.pin() != approved_pin {
             return Err(InvoiceError::ApprovalMismatch);
         }
-        Ok(ApprovedInvoice(self))
+        Ok(Approved(self))
     }
 }
 
 impl ApprovedInvoice {
-    pub const MAX_SNAPSHOT_LEN: usize = FIXED + MAX_ALIAS;
     pub fn row_invoice(&self) -> &[u8; WIRE] {
         &self.raw
     }
-    /// Private storage. Keep the independently authenticated approval pin
-    /// with the intent, and persist the advanced PetnameBook separately.
-    pub fn snapshot(&self) -> Vec<u8> {
-        self.encode()
-    }
-
     /// Resume an existing intent from its approved destination, even after
     /// alias rotation or directory downtime. Never accept a pin supplied
     /// alongside untrusted bytes. This does not renew a lease or approve a
@@ -409,9 +448,38 @@ impl ApprovedInvoice {
         bytes: &[u8],
         approved_pin: Hash,
     ) -> Result<Self, InvoiceError> {
+        let result = Self::decode(vault, MAGIC, bytes, approved_pin, |raw| {
+            raw[49..81].try_into().unwrap()
+        })?;
+        validate(
+            &result.raw,
+            &vault,
+            &result.descriptor.owner_root,
+            result.amount(),
+        )?;
+        Ok(result)
+    }
+}
+
+impl<V, const N: usize> Approved<V, N> {
+    pub const MAX_SNAPSHOT_LEN: usize = HEADER + N + MAX_ALIAS;
+
+    /// Private storage. Keep the independently authenticated approval pin
+    /// with the intent, and persist the advanced PetnameBook separately.
+    pub fn snapshot(&self) -> Vec<u8> {
+        self.encode()
+    }
+
+    fn decode(
+        vault: V,
+        magic: &'static [u8; 8],
+        bytes: &[u8],
+        approved_pin: Hash,
+        owner: impl FnOnce(&[u8; N]) -> Hash,
+    ) -> Result<Self, InvoiceError> {
         use InvoiceError::InvalidSnapshot;
-        if !(FIXED + 1..=FIXED + MAX_ALIAS).contains(&bytes.len())
-            || !bytes.starts_with(MAGIC)
+        if !(HEADER + N + 1..=Self::MAX_SNAPSHOT_LEN).contains(&bytes.len())
+            || !bytes.starts_with(magic)
             || sha256(&[bytes]) != approved_pin
         {
             return Err(InvalidSnapshot);
@@ -421,10 +489,10 @@ impl ApprovedInvoice {
             *buf = rest;
             Ok(*value)
         }
-        let mut buf = &bytes[MAGIC.len()..];
-        let raw: [u8; WIRE] = take(&mut buf)?;
+        let mut buf = &bytes[magic.len()..];
+        let raw: [u8; N] = take(&mut buf)?;
         let descriptor = WalletPublicDescriptor {
-            owner_root: raw[49..81].try_into().unwrap(),
+            owner_root: owner(&raw),
             ek_1024: take(&mut buf)?,
             pk_prf: take(&mut buf)?,
             guardian_policy_root: take(&mut buf)?,
@@ -444,7 +512,8 @@ impl ApprovedInvoice {
         let epoch = u64::from_le_bytes(take(&mut buf)?);
         let alias = std::str::from_utf8(buf).map_err(|_| InvalidSnapshot)?;
         petname_confusable_skeleton(alias).map_err(|_| InvalidSnapshot)?;
-        let review = InvoiceReview {
+        let review = Reviewed {
+            magic,
             binding,
             alias: alias.to_owned(),
             descriptor,
@@ -454,7 +523,10 @@ impl ApprovedInvoice {
             vault,
             raw,
         };
-        validate(&raw, &vault, &review.descriptor.owner_root, review.amount())?;
         Ok(Self(review))
     }
 }
+
+#[path = "eth.rs"]
+mod eth;
+pub use eth::*;

@@ -20,8 +20,9 @@ pinocchio::nostd_panic_handler!();
 const CHECKPOINT_PROGRAM: Address = Address::new_from_array([0xce; 32]);
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
-/// [1 | fill] or [2 | gap] with read-only checkpoint and fresh writable
-/// 104-byte record. [3] with writable signing record and rent recipient.
+/// 1 and 2 accept inline fill and gap. 4 uploads a signed prefix.
+/// 5 and 6 append the suffix and verify the fill or gap respectively.
+/// 3 closes a result or partial upload to the signing key's chosen address.
 pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [first, second] = accounts else {
         return Err(ProgramError::NotEnoughAccountKeys);
@@ -52,18 +53,18 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     }
     let spine = &checkpoint[8..40];
     let pin = Checkpoint::decode(&checkpoint[40..]).ok_or(ProgramError::InvalidAccountData)?;
-    if *op == 5 {
+    if matches!(*op, 5 | 6) {
         let n = append(second, body)?;
         let packed = {
             let data = second.try_borrow()?;
             if n + 12 != data.len() {
                 return Err(BAD);
             }
-            let v = verify(&pin, &data[12..]).map_err(|_| BAD)?;
-            if v.fill.claim.spine_scope != spine {
+            let verified = receipt(&pin, spine, *op == 5, &data[12..])?;
+            if verified.len() > data.len() {
                 return Err(BAD);
             }
-            v.record().ok_or(BAD)?
+            verified
         };
         second.resize(packed.len())?;
         second.try_borrow_mut()?.copy_from_slice(&packed);
@@ -73,27 +74,42 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
     if record.len() != 104 || record.iter().any(|&x| x != 0) {
         return Err(ProgramError::AccountAlreadyInitialized);
     }
-    match *op {
-        1 => {
-            let v = verify(&pin, body).map_err(|_| BAD)?;
-            if v.fill.claim.spine_scope != spine || v.index != 0 {
-                return Err(BAD);
-            }
-            record.copy_from_slice(&v.record().ok_or(BAD)?);
-        }
-        2 => {
-            let v = verify_empty(&pin, body).map_err(|_| BAD)?;
-            if &v.order[156..188] != spine {
-                return Err(BAD);
-            }
-            record[..8].copy_from_slice(ABSENCE_TAG);
-            record[8..40].copy_from_slice(spine);
-            record[40..72].copy_from_slice(&v.intent_id);
-            record[72..].copy_from_slice(&v.checkpoint);
-        }
-        _ => return Err(BAD),
+    if !matches!(*op, 1 | 2) {
+        return Err(BAD);
     }
+    let packed = receipt(&pin, spine, *op == 1, body)?;
+    if packed.len() != record.len() {
+        return Err(BAD);
+    }
+    record.copy_from_slice(&packed);
     Ok(())
+}
+
+extern crate alloc;
+#[inline(never)]
+fn receipt(
+    pin: &Checkpoint,
+    spine: &[u8],
+    positive: bool,
+    bytes: &[u8],
+) -> Result<alloc::vec::Vec<u8>, ProgramError> {
+    if positive {
+        let v = verify(pin, bytes).map_err(|_| BAD)?;
+        if v.fill.claim.spine_scope != spine {
+            return Err(BAD);
+        }
+        return v.record().ok_or(BAD);
+    }
+    let v = verify_empty(pin, bytes).map_err(|_| BAD)?;
+    if &v.order[156..188] != spine {
+        return Err(BAD);
+    }
+    let mut record = alloc::vec![0;104];
+    record[..8].copy_from_slice(ABSENCE_TAG);
+    record[8..40].copy_from_slice(spine);
+    record[40..72].copy_from_slice(&v.intent_id);
+    record[72..].copy_from_slice(&v.checkpoint);
+    Ok(record)
 }
 
 /// An upload is never an outbox record. The ephemeral signer alone
