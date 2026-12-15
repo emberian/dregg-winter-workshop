@@ -254,6 +254,9 @@ impl HiddenShape {
 enum Pads<'a> {
     Plain,
     Committed(&'a [BinExt]),
+    /// Capture the padded values in send order for a second witness to explain.
+    #[cfg(test)]
+    Recording { pads: &'a [BinExt], view: &'a mut Vec<BinExt> },
     /// The padded values are given (`view`); the pads that explain them are collected.
     #[cfg(test)]
     Explained { view: &'a [BinExt], pads: Vec<BinExt> },
@@ -337,6 +340,11 @@ impl<'a> Tx<'a> {
         Self { t, pads: Pads::Committed(pads), next: 0, short: false, header_bound: false }
     }
 
+    #[cfg(test)]
+    pub(crate) fn recording(t: &'a mut BinTranscript, pads: &'a [BinExt], view: &'a mut Vec<BinExt>) -> Self {
+        Self { pads: Pads::Recording { pads, view }, ..Self::padded(t, pads) }
+    }
+
     /// A channel that sends `view[i]` as its `i`-th value whatever the prover computed, and
     /// collects the pad that explains it ([`Tx::explained_pads`]).
     #[cfg(test)]
@@ -385,6 +393,8 @@ impl<'a> Tx<'a> {
             Pads::Plain => return vals.to_vec(),
             Pads::Committed(pads) => at.checked_add(vals.len()).and_then(|end| pads.get(at..end)),
             #[cfg(test)]
+            Pads::Recording { pads, .. } => at.checked_add(vals.len()).and_then(|end| pads.get(at..end)),
+            #[cfg(test)]
             Pads::Explained { view, pads } => {
                 self.next += vals.len();
                 let sent = &view[at..at + vals.len()];
@@ -406,6 +416,10 @@ impl<'a> Tx<'a> {
     pub fn send(&mut self, label: &[u8], vals: &[BinExt]) -> Vec<BinExt> {
         let sent = self.pad(vals);
         self.t.absorb_ext(label, &sent);
+        #[cfg(test)]
+        if let Pads::Recording { view, .. } = &mut self.pads {
+            view.extend_from_slice(&sent);
+        }
         sent
     }
 

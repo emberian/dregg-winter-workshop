@@ -113,5 +113,9 @@ system for a toy Everyday80 word-and-wiring instance at fixed post-root
 coins. Repeat that test on two Quarter witnesses with identical public
 effects, including Keccak, and derive the span for the actual batch map.
 The new [separate row opening](../foundations/row-argument.md) passed the joint fixed-coin test on a small word-and-wiring instance
-using Quarter parameters. The spend test above remains open. Neither fixed-coin comparison covers the initial Merkle
+using Quarter allocation. A second instance on the 56-query code uses
+two private 24-round Keccak inputs with the same public 16-bit input
+prefix and distinct private outputs. It matches all six hidden product
+checks and the joint algebraic view. The spend test above remains open.
+These fixed-coin comparisons exclude the initial Merkle
 root, unseen sibling hashes or adaptive Fiat–Shamir coins.

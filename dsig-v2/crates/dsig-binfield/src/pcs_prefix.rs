@@ -553,7 +553,7 @@ fn bit_reversed_seq(src: &[GF2_64]) -> Vec<GF2_64> {
 /// Running this sequentially inside an outer `par::map_range` across the `L` rows keeps each
 /// `2^d`-word row (`2 MiB` at `n = 27`) hot inside a single core's L2/L3 cache with zero nested
 /// thread-pool barriers.
-fn additive_fft_row_seq(
+pub(super) fn additive_fft_row_seq(
     coeffs_rev: &[GF2_64],
     d: usize,
     luts: &[[[GF2_64; 256]; 4]],
@@ -594,7 +594,7 @@ fn additive_fft_row_seq(
 }
 
 /// Encode one row of `2^m` `u64` words into `(novel_coeffs, rs_codeword)` on `stage1` `luts`.
-pub(super) fn encode_one_row(
+fn encode_one_row(
     row_words: &[u64],
     d_row: usize,
     luts: &[[[GF2_64; 256]; 4]],

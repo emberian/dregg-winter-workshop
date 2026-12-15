@@ -29,6 +29,13 @@ class QuarterDistributionTest(unittest.TestCase):
         self.assertEqual(percentile(counts, 50), 88_592)
         self.assertEqual(max(counts), 90_896)
 
+    def test_novel_basis_rows(self):
+        counts = quarter_counts(18, row_bytes, 56)
+        self.assertEqual(sum(counts.values()), 1 << (18 * 56))
+        self.assertEqual(row_bytes(56, 635), 87_248)  # Quarter seed 23
+        self.assertEqual(percentile(counts, 50), 87_200)
+        self.assertEqual(max(counts), 89_408)
+
     def test_wire_layout(self):
         _, proof = immediate_call()
         tree = (FIXTURES / "jsp2-tree.bin").read_bytes()
