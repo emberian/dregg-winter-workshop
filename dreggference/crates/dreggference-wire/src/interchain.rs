@@ -318,6 +318,20 @@ impl SolanaToEvmScope {
             target: evm_pool_scope(chain_id, vault, target_pool),
         }
     }
+
+    fn check_terms(
+        self,
+        terms: &CrossChainCoReceiptTerms,
+        expected_nonce: [u8; 32],
+    ) -> Result<u64, InterchainError> {
+        if terms.origin_chain_scope != self.origin
+            || terms.target_chain_scope != self.target
+            || terms.nonce != expected_nonce
+        {
+            return Err(InterchainError::ScopeMismatch);
+        }
+        u64::try_from(terms.sell_amount).map_err(|_| InterchainError::Overflow)
+    }
 }
 
 /// A solver selected before funding. The EVM alias is independent of the
@@ -362,13 +376,7 @@ impl SolanaEvmPayoutRoute {
         scope: SolanaToEvmScope,
         terms: &CrossChainCoReceiptTerms,
     ) -> Result<u64, InterchainError> {
-        if terms.origin_chain_scope != scope.origin
-            || terms.target_chain_scope != scope.target
-            || terms.nonce != self.intent_nonce(scope)?
-        {
-            return Err(InterchainError::ScopeMismatch);
-        }
-        u64::try_from(terms.sell_amount).map_err(|_| InterchainError::Overflow)
+        scope.check_terms(terms, self.intent_nonce(scope)?)
     }
 
     pub fn evm_target_fill(
@@ -379,6 +387,27 @@ impl SolanaEvmPayoutRoute {
     ) -> Result<([u8; 516], EvmDreggFiNote), InterchainError> {
         self.check(scope, terms)?;
         terms.evm_target_fill(&scope.target, delivered, &self.solver_alias)
+    }
+}
+
+/// Open solver selection. The maker commits the mode and both configured
+/// pools before funding, leaving the payout key to the destination fill.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolanaOpenOrder {
+    pub salt: [u8; 32],
+}
+
+impl SolanaOpenOrder {
+    pub fn intent_nonce(&self, scope: SolanaToEvmScope) -> Result<[u8; 32], InterchainError> {
+        if is_zero_bytes(&self.salt) {
+            return Err(InterchainError::InvalidTerms);
+        }
+        Ok(keccak_cat_512(&[
+            b"DRGXC/SOLANA-EVM/OPEN/v1",
+            &scope.origin,
+            &scope.target,
+            &self.salt,
+        ]))
     }
 }
 
@@ -730,18 +759,39 @@ impl EvmOutboxPayoutClaim {
 
     /// Verify Keccak binary Merkle proof against `self.outbox_root` (bit-identical to `DreggFiTypes.verifyBinaryMerkle`).
     pub fn verify_merkle_proof(&self, leaf_index: u64, siblings: &[[u8; 32]]) -> bool {
-        let mut cur = self.leaf_hash();
-        let mut idx = leaf_index;
-        for sib in siblings {
-            cur = if (idx & 1) == 0 {
-                evm_merkle_node_hash(&cur, sib)
-            } else {
-                evm_merkle_node_hash(sib, &cur)
-            };
-            idx >>= 1;
-        }
-        ct_eq_slice(&cur, &self.outbox_root)
+        ct_eq_slice(&outbox_path_root(self.leaf_hash(), leaf_index, siblings), &self.outbox_root)
     }
+}
+
+/// New destination outbox format. The destination must append this leaf
+/// atomically with the successful fill. The existing 20-byte claim recipient
+/// stays an EVM alias. A legacy outbox proof cannot attest this new leaf.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SolanaOpenFill {
+    pub claim: EvmOutboxPayoutClaim,
+    pub payout_account: [u8; 32],
+}
+
+impl SolanaOpenFill {
+    pub fn leaf_hash(&self) -> [u8; 32] {
+        keccak_cat_512(&[
+            b"DRGXC/SOLANA-EVM/FILL/v1",
+            &self.claim.leaf_hash(),
+            &self.payout_account,
+        ])
+    }
+}
+
+fn outbox_path_root(mut cur: [u8; 32], mut idx: u64, siblings: &[[u8; 32]]) -> [u8; 32] {
+    for sib in siblings {
+        cur = if (idx & 1) == 0 {
+            evm_merkle_node_hash(&cur, sib)
+        } else {
+            evm_merkle_node_hash(sib, &cur)
+        };
+        idx >>= 1;
+    }
+    cur
 }
 
 /// Bit-identical to `DreggFiTypes.merkleNodeHash`.
@@ -836,6 +886,44 @@ impl InterchainSettlementVerifier {
         self.escrow_on_origin(terms, now_ts)
     }
 
+    pub fn escrow_open_solana_origin(
+        &mut self,
+        scope: SolanaToEvmScope,
+        order: &SolanaOpenOrder,
+        terms: CrossChainCoReceiptTerms,
+        now_ts: u64,
+    ) -> Result<[u8; 32], InterchainError> {
+        scope.check_terms(&terms, order.intent_nonce(scope)?)?;
+        self.escrow_on_origin(terms, now_ts)
+    }
+
+    /// Apply a solver-selected payout under a finalized open-fill leaf.
+    /// The same host staging requirement as [`Self::settle_solana_origin_and_apply`] applies.
+    pub fn settle_open_solana_origin_and_apply(
+        &mut self,
+        scope: SolanaToEvmScope,
+        order: &SolanaOpenOrder,
+        terms: &CrossChainCoReceiptTerms,
+        fill: &SolanaOpenFill,
+        leaf_index: u64,
+        merkle_proof: &[[u8; 32]],
+        apply: impl FnOnce(SolanaOriginPayout) -> Result<(), InterchainError>,
+    ) -> Result<SolanaOriginPayout, InterchainError> {
+        let amount = scope.check_terms(terms, order.intent_nonce(scope)?)?;
+        if is_zero_bytes(&fill.payout_account) {
+            return Err(InterchainError::InvalidTerms);
+        }
+        let payout = SolanaOriginPayout {
+            account: fill.payout_account,
+            asset: terms.sell_asset,
+            amount,
+        };
+        self.settle_origin_with(
+            terms, &fill.claim, || fill.leaf_hash(), leaf_index, merkle_proof, || apply(payout),
+        )?;
+        Ok(payout)
+    }
+
     /// For callers already inside a transaction covering the verifier and
     /// balances. Otherwise use [`Self::settle_solana_origin_and_apply`].
     pub fn settle_solana_origin_via_spine(
@@ -875,7 +963,9 @@ impl InterchainSettlementVerifier {
             asset: terms.sell_asset,
             amount,
         };
-        self.settle_origin_with(terms, claim, leaf_index, merkle_proof, || apply(payout))?;
+        self.settle_origin_with(
+            terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || apply(payout),
+        )?;
         Ok(payout)
     }
 
@@ -892,13 +982,14 @@ impl InterchainSettlementVerifier {
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
     ) -> Result<(), InterchainError> {
-        self.settle_origin_with(terms, claim, leaf_index, merkle_proof, || Ok(()))
+        self.settle_origin_with(terms, claim, || claim.leaf_hash(), leaf_index, merkle_proof, || Ok(()))
     }
 
     fn settle_origin_with(
         &mut self,
         terms: &CrossChainCoReceiptTerms,
         claim: &EvmOutboxPayoutClaim,
+        leaf_hash: impl FnOnce() -> [u8; 32],
         leaf_index: u64,
         merkle_proof: &[[u8; 32]],
         apply: impl FnOnce() -> Result<(), InterchainError>,
@@ -934,7 +1025,7 @@ impl InterchainSettlementVerifier {
         if !ct_eq_slice(&claim.drglink_bus_commit48, &esc_terms.drglink_bus_commit48) {
             return Err(InterchainError::BusCommitMismatch);
         }
-        if !claim.verify_merkle_proof(leaf_index, merkle_proof) {
+        if !ct_eq_slice(&outbox_path_root(leaf_hash(), leaf_index, merkle_proof), &claim.outbox_root) {
             return Err(InterchainError::InvalidMerkleProof);
         }
 
@@ -1106,8 +1197,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn solana_origin_binds_full_payout_and_keeps_refund_clocks_separate() {
+    fn solana_fixture() -> (SolanaToEvmScope, SolanaEvmPayoutRoute, CrossChainCoReceiptTerms) {
         let scope = SolanaToEvmScope::new(
             &[1; 32], &[2; 32], &[3; 32], 8453, &[4; 20], &[5; 32],
         );
@@ -1131,6 +1221,88 @@ mod tests {
             drglink_bus_commit48: [13; 48],
             nonce: route.intent_nonce(scope).unwrap(),
         };
+        (scope, route, terms)
+    }
+
+    #[test]
+    fn open_solver_payout_is_chosen_at_fill_and_authenticated_in_outbox() {
+        let (scope, reserved, fixed_terms) = solana_fixture();
+        let order = SolanaOpenOrder { salt: reserved.salt };
+        let terms = CrossChainCoReceiptTerms {
+            nonce: order.intent_nonce(scope).unwrap(),
+            ..fixed_terms
+        };
+        let spine_scope = layerless_spine_scope(&[14; 32], &[15; 32]);
+        let mut v = InterchainSettlementVerifier::new(spine_scope, 10);
+        assert_eq!(
+            v.escrow_open_solana_origin(scope, &order, fixed_terms, 1),
+            Err(InterchainError::ScopeMismatch)
+        );
+        assert_eq!(
+            v.escrow_solana_origin(scope, &reserved, terms, 1),
+            Err(InterchainError::ScopeMismatch)
+        );
+        let id = v.escrow_open_solana_origin(scope, &order, terms, 1).unwrap();
+        let mut fill = SolanaOpenFill {
+            payout_account: [19; 32],
+            claim: EvmOutboxPayoutClaim {
+                outbox_root: [0; 32],
+                spine_scope,
+                target_chain_scope: scope.target,
+                intent_id: id,
+                fill_key: terms.fill_key(),
+                asset: INTERCHAIN_NATIVE_ASSET,
+                recipient: [20; 20],
+                amount: 0,
+                payout_nonce: [21; 32],
+                fill_timestamp: 100,
+                drglink_bus_commit48: terms.drglink_bus_commit48,
+            },
+        };
+        let path = [[23; 32]];
+        let legacy = evm_merkle_node_hash(&path[0], &fill.claim.leaf_hash());
+        let open = evm_merkle_node_hash(&path[0], &fill.leaf_hash());
+        assert_ne!(legacy, open);
+        // Model the host's authenticated roots, including a legacy tree.
+        v.finalized_outbox_roots.extend([legacy, open]);
+        assert_eq!(v.request_origin_refund(&terms, 111), Ok(121));
+        fill.claim.outbox_root = legacy;
+        let legacy_fill = fill;
+        fill.claim.outbox_root = open;
+        let mut altered = fill;
+        altered.payout_account[31] ^= 1;
+        for bad in [legacy_fill, altered] {
+            assert_eq!(
+                v.settle_open_solana_origin_and_apply(scope, &order, &terms, &bad, 1, &path, |_| {
+                    panic!("unauthenticated payout")
+                }),
+                Err(InterchainError::InvalidMerkleProof)
+            );
+        }
+        assert_eq!(
+            v.settle_open_solana_origin_and_apply(scope, &order, &terms, &fill, 1, &path, |_| {
+                Err(InterchainError::Overflow)
+            }),
+            Err(InterchainError::Overflow)
+        );
+        let mut paid = None;
+        v.settle_open_solana_origin_and_apply(scope, &order, &terms, &fill, 1, &path, |p| {
+            paid = Some(p);
+            Ok(())
+        }).unwrap();
+        assert_eq!(paid, Some(SolanaOriginPayout { account: [19; 32], asset: [10; 32], amount: 73 }));
+        assert_eq!(v.finalize_origin_refund(&terms, 122), Err(InterchainError::IntentNotOpen));
+        assert_eq!(
+            v.settle_open_solana_origin_and_apply(scope, &order, &terms, &fill, 1, &path, |_| {
+                panic!("duplicate payout")
+            }),
+            Err(InterchainError::IntentNotOpen)
+        );
+    }
+
+    #[test]
+    fn solana_origin_binds_full_payout_and_keeps_refund_clocks_separate() {
+        let (scope, route, terms) = solana_fixture();
         let (call, _) = route.evm_target_fill(scope, &terms, 19).unwrap();
         assert_eq!(&call[420..452], &terms.nonce);
         assert_eq!(&call[496..], &route.solver_alias);
