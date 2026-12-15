@@ -148,12 +148,12 @@
         "crates/qsag-quorum/src/quorum_jorts.rs:1745 (method-lexical)",
         "crates/qsag-quorum/src/quorum_jorts.rs:1810 (method-lexical)",
         "crates/qsag-quorum/src/quorum_jorts.rs:1840 (method-lexical)",
-        "crates/qsag-quorum/src/quorum_jorts.rs:2311 (method-lexical)"
+        "crates/qsag-quorum/src/quorum_jorts.rs:2348 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-quorum/src/quorum_jorts.rs:2636 (method-lexical)"
+        "crates/qsag-quorum/src/quorum_jorts.rs:2673 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -312,59 +312,60 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1085 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1246 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:406 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1329 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1504 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1428 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1471 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1478 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1483 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1506 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1509 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1525 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1536 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1540 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1557 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1569 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1575 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1584 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1595 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1603 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1612 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1618 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1624 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1628 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1637 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1651 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1658 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1666 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1670 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1678 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1684 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1689 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1693 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1706 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1710 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1719 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1753 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1795 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1796 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1799 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1854 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1890 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1891 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1896 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1897 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1913 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1914 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1915 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1923 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1930 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1945 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1990 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1686 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1729 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1736 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1741 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1764 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1767 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1783 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1794 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1798 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1815 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1827 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1833 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1842 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1853 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1861 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1870 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1876 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1882 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1886 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1895 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1909 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1916 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1924 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1928 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1936 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1942 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1947 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1951 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1964 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1968 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1977 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2011 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2053 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2054 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2057 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2112 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2148 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2149 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2154 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2155 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2171 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2172 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2173 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2181 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2188 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2203 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2248 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -378,9 +379,9 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1078 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1184 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1219 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1322 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1428 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1463 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -395,8 +396,9 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1171 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1221 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:415 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1415 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1465 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -413,20 +415,21 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1222 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:416 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1466 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1476 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1515 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1530 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1554 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1607 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1724 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1801 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:2053 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:2144 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1734 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1773 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1788 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1812 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1865 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1982 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2059 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2311 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2402 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -440,19 +443,19 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1004 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1129 (assoc)",
-        "crates/qsag-core/src/belt_latch.rs:1133 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1224 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1245 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1373 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1377 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1483 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1474 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1512 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1528 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1529 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1553 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1732 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1770 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1786 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1787 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1811 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -466,7 +469,8 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1101 (assoc)"
+        "crates/qsag-core/src/belt_latch.rs:396 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1345 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -483,25 +487,26 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1181 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1189 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1220 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:414 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1425 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1433 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1464 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1476 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1513 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1516 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1531 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1555 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1606 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1615 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1621 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1640 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:1645 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:2052 (method-lexical)",
-        "crates/qsag-core/src/belt_latch.rs:2143 (method-lexical)"
+        "crates/qsag-core/src/belt_latch.rs:1734 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1771 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1774 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1789 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1813 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1864 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1873 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1879 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1898 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:1903 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2310 (method-lexical)",
+        "crates/qsag-core/src/belt_latch.rs:2401 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -516,8 +521,9 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/belt_latch.rs:1113 (assoc)",
-        "crates/qsag-core/src/belt_latch.rs:1228 (assoc)"
+        "crates/qsag-core/src/belt_latch.rs:398 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1357 (assoc)",
+        "crates/qsag-core/src/belt_latch.rs:1489 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1180,11 +1186,13 @@
       "lean_weld_modules": [
         "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
       ],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:202 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_ext2_add",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1200,11 +1208,13 @@
         "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:111 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_inv_or_zero",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1221,7 +1231,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:459 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:455 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1241,7 +1251,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:484 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:480 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1259,7 +1269,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:475 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:471 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1276,7 +1286,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:467 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:463 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1319,7 +1329,7 @@
         "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:286 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:282 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1341,7 +1351,7 @@
         "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:271 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:267 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1363,11 +1373,13 @@
       "lean_weld_modules": [
         "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
       ],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:228 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_ext2_mul",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1383,11 +1395,13 @@
         "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:220 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_ext2_neg",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -1402,12 +1416,9 @@
         "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [
-        "crates/qsag-accel/src/poseidon2.rs:84 (path)",
-        "crates/qsag-core/src/field/goldilocks.rs:244 (path)"
-      ],
+      "production_call_sites": [],
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "proof-only",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1423,11 +1434,13 @@
         "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:131 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_mul",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -1442,11 +1455,13 @@
         "aeneas/lean/QsagVerified/Proofs/Goldilocks.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:236 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_inv_or_zero",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs"
@@ -1464,11 +1479,13 @@
       "lean_weld_modules": [
         "aeneas/lean/QsagVerified/Proofs/RealSpecFieldWeld.lean"
       ],
-      "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:211 (path)"
-      ],
+      "production_call_sites": [],
+      "reached_via": {
+        "caller": "qsag_verified::goldilocks::goldilocks_ext2_mul",
+        "edge": "definite"
+      },
       "same_named_production_fns": [],
-      "status": "direct",
+      "status": "reached",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1489,13 +1506,17 @@
       "lean_weld_modules": [
         "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
       ],
-      "production_call_sites": [],
-      "reached_via": {
-        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
-        "edge": "lexical"
-      },
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:776 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:777 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:778 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:779 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:780 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:781 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:782 (method-lexical)"
+      ],
       "same_named_production_fns": [],
-      "status": "reached",
+      "status": "direct-lexical",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1561,13 +1582,11 @@
         "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [],
-      "reached_via": {
-        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
-        "edge": "definite"
-      },
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:775 (assoc)"
+      ],
       "same_named_production_fns": [],
-      "status": "reached",
+      "status": "direct",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/unit_kat.rs"
@@ -1585,13 +1604,11 @@
         "aeneas/lean/QsagVerified/Proofs/SpongeFraming.lean"
       ],
       "lean_weld_modules": [],
-      "production_call_sites": [],
-      "reached_via": {
-        "caller": "qsag_verified::authenticated_belt::custodian_ack_tag",
-        "edge": "lexical"
-      },
+      "production_call_sites": [
+        "crates/qsag-addr/src/lib.rs:784 (method-lexical)"
+      ],
       "same_named_production_fns": [],
-      "status": "reached",
+      "status": "direct-lexical",
       "test_call_sites": [],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1611,8 +1628,8 @@
         "crates/qsag-core/src/baggy.rs:1446 (path)"
       ],
       "same_named_production_fns": [
-        "crates/qsag-agg/src/sponge.rs:739",
-        "crates/qsag-core/src/sponge/keccak.rs:599"
+        "crates/qsag-agg/src/sponge.rs:1236",
+        "crates/qsag-core/src/sponge/keccak.rs:638"
       ],
       "status": "direct",
       "test_call_sites": [],
@@ -1635,18 +1652,21 @@
         "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-accel/src/keccak.rs:10 (re-export)",
-        "crates/qsag-accel/src/keccak.rs:222 (call)",
-        "crates/qsag-accel/src/keccak.rs:232 (call)",
-        "crates/qsag-accel/src/keccak.rs:243 (call)",
-        "crates/qsag-accel/src/keccak.rs:252 (call)"
+        "crates/qsag-accel/src/keccak.rs:11 (re-export)",
+        "crates/qsag-accel/src/keccak.rs:347 (call)",
+        "crates/qsag-accel/src/keccak.rs:361 (call)",
+        "crates/qsag-accel/src/keccak.rs:377 (call)",
+        "crates/qsag-accel/src/keccak.rs:388 (call)",
+        "crates/qsag-accel/src/keccak.rs:397 (call)"
       ],
       "same_named_production_fns": [
+        "crates/qsag-accel/src/keccak.rs:126",
         "crates/qsag-migrate/src/hem/hash.rs:1173"
       ],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-accel/src/keccak.rs:512 (call)"
+        "crates/qsag-accel/src/keccak.rs:664 (call)",
+        "crates/qsag-accel/src/keccak.rs:690 (call)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/parity_qsag_core.rs",
@@ -1673,7 +1693,7 @@
         "aeneas/lean/QsagVerified/Proofs/RealSpecKeccakWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-accel/src/keccak.rs:17 (call)"
+        "crates/qsag-accel/src/keccak.rs:135 (call)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1690,15 +1710,15 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:1132 (path)"
+        "crates/qsag-addr/src/lib.rs:1242 (path)"
       ],
       "same_named_production_fns": [
-        "crates/qsag-core/src/sponge/keccak.rs:609"
+        "crates/qsag-core/src/sponge/keccak.rs:648"
       ],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-addr/src/audit_tests.rs:543 (path)",
-        "crates/qsag-addr/src/lib.rs:2032 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:548 (path)",
+        "crates/qsag-addr/src/lib.rs:2335 (path)",
         "crates/qsag-hd/tests/hybrid_framing.rs:29 (path)"
       ],
       "verified_crate_tests": [
@@ -1716,7 +1736,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:722 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:732 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -1765,8 +1785,8 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:720 (assoc)",
-        "crates/qsag-quorum/src/party_node.rs:1694 (path)"
+        "crates/qsag-policy/src/guard.rs:730 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1704 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -1785,7 +1805,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:724 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:734 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -1832,7 +1852,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:742 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:752 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2144,7 +2164,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-quorum/src/party_node.rs:1627 (method-lexical)"
+        "crates/qsag-quorum/src/party_node.rs:1637 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2161,34 +2181,34 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:1677 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:1682 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:2740 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:577 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:619 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:993 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:1038 (assoc)",
-        "crates/qsag-quorum/src/party_node.rs:1165 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:1623 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:1688 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:1693 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:2751 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:587 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:629 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1003 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1048 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1175 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1633 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-core/src/rss256.rs:3262 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3352 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3354 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3370 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3405 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:1999 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2030 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2259 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2297 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2301 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2302 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2350 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2366 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2442 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:2453 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:3273 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3363 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3365 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3381 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3416 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2009 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2040 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2269 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2307 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2311 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2312 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2360 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2376 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2452 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:2463 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/authenticated_belt.rs",
@@ -2203,7 +2223,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-quorum/src/party_node.rs:1047 (method-lexical)"
+        "crates/qsag-quorum/src/party_node.rs:1057 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2222,10 +2242,10 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:1614 (assoc)",
-        "crates/qsag-core/src/rss256.rs:1691 (assoc)",
-        "crates/qsag-quorum/src/party_node.rs:998 (assoc)",
-        "crates/qsag-quorum/src/party_node.rs:1002 (assoc)"
+        "crates/qsag-core/src/rss256.rs:1625 (assoc)",
+        "crates/qsag-core/src/rss256.rs:1702 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1008 (assoc)",
+        "crates/qsag-quorum/src/party_node.rs:1012 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2242,7 +2262,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-quorum/src/party_node.rs:1047 (method-lexical)"
+        "crates/qsag-quorum/src/party_node.rs:1057 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2261,9 +2281,9 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:1692 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:999 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:1610 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:1703 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1009 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1620 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2282,7 +2302,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-quorum/src/party_node.rs:1188 (method-lexical)"
+        "crates/qsag-quorum/src/party_node.rs:1198 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2301,8 +2321,8 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2749 (method-lexical)",
-        "crates/qsag-quorum/src/party_node.rs:1147 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2760 (method-lexical)",
+        "crates/qsag-quorum/src/party_node.rs:1157 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2521,8 +2541,8 @@
       "same_named_production_fns": [],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-quorum/src/quorum_jorts.rs:3330 (path)",
-        "crates/qsag-quorum/src/quorum_jorts.rs:3339 (path)"
+        "crates/qsag-quorum/src/quorum_jorts.rs:3402 (path)",
+        "crates/qsag-quorum/src/quorum_jorts.rs:3411 (path)"
       ],
       "verified_crate_tests": []
     },
@@ -2536,7 +2556,9 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/wots_c.rs:80 (path)"
+        "crates/qsag-core/src/wots_c.rs:80 (path)",
+        "crates/qsag-cred/src/tab.rs:545 (path)",
+        "crates/qsag-cred/src/tab.rs:856 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2557,7 +2579,9 @@
         "aeneas/lean/QsagVerified/Proofs/RealSpecHashWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/wots_c.rs:79 (path)"
+        "crates/qsag-core/src/wots_c.rs:79 (path)",
+        "crates/qsag-cred/src/tab.rs:544 (path)",
+        "crates/qsag-cred/src/tab.rs:853 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2656,7 +2680,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:161 (assoc)"
+        "crates/qsag-addr/src/lib.rs:165 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2717,12 +2741,13 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:139 (method-lexical)"
+        "crates/qsag-addr/src/lib.rs:143 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-addr/src/lib.rs:2174 (method-lexical)"
+        "crates/qsag-addr/src/lib.rs:1827 (method-lexical)",
+        "crates/qsag-addr/src/lib.rs:2477 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/unit_kat.rs"
@@ -2738,8 +2763,10 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:88 (assoc)",
-        "crates/qsag-addr/src/lib.rs:230 (assoc)"
+        "crates/qsag-addr/src/lib.rs:91 (assoc)",
+        "crates/qsag-addr/src/lib.rs:234 (assoc)",
+        "crates/qsag-addr/src/lib.rs:705 (assoc)",
+        "crates/qsag-addr/src/lib.rs:731 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2779,8 +2806,8 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:124 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:134 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:173 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:183 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2802,10 +2829,10 @@
       "lean_weld_modules": [],
       "production_call_sites": [
         "crates/qsag-policy/src/durable.rs:686 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:103 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:129 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:508 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:226 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:152 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:178 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:518 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:187 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2824,10 +2851,10 @@
       "production_call_sites": [
         "crates/qsag-policy/src/durable.rs:155 (method-lexical)",
         "crates/qsag-policy/src/durable.rs:682 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:122 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:486 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:191 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:197 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:171 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:496 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:152 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:158 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2846,8 +2873,8 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:126 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:131 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:175 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:180 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2874,9 +2901,9 @@
       "lean_weld_modules": [],
       "production_call_sites": [
         "crates/qsag-policy/src/durable.rs:684 (assoc)",
-        "crates/qsag-policy/src/guard.rs:98 (assoc)",
-        "crates/qsag-policy/src/guard.rs:120 (assoc)",
-        "crates/qsag-policy/src/ledger.rs:48 (assoc)"
+        "crates/qsag-policy/src/guard.rs:147 (assoc)",
+        "crates/qsag-policy/src/guard.rs:169 (assoc)",
+        "crates/qsag-policy/src/ledger.rs:38 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -2893,8 +2920,8 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:123 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:133 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:172 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:182 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2914,8 +2941,8 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:301 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:144 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:313 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:107 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2932,11 +2959,11 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:127 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:132 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:449 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:488 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:190 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:176 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:181 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:459 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:498 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:151 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2961,11 +2988,11 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:121 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:130 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:448 (method-lexical)",
-        "crates/qsag-policy/src/guard.rs:487 (method-lexical)",
-        "crates/qsag-policy/src/ledger.rs:189 (method-lexical)"
+        "crates/qsag-policy/src/guard.rs:170 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:179 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:458 (method-lexical)",
+        "crates/qsag-policy/src/guard.rs:497 (method-lexical)",
+        "crates/qsag-policy/src/ledger.rs:150 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -2986,13 +3013,13 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:689 (call)"
+        "crates/qsag-addr/src/lib.rs:710 (call)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-addr/src/lib.rs:2033 (call)",
-        "crates/qsag-addr/src/lib.rs:2045 (call)"
+        "crates/qsag-addr/src/lib.rs:2336 (call)",
+        "crates/qsag-addr/src/lib.rs:2348 (call)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/unit_kat.rs"
@@ -3008,7 +3035,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-policy/src/guard.rs:453 (path)",
+        "crates/qsag-policy/src/guard.rs:463 (path)",
         "crates/qsag-policy/src/lib.rs:272 (path)"
       ],
       "same_named_production_fns": [],
@@ -3026,15 +3053,15 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:418 (path)"
+        "crates/qsag-addr/src/lib.rs:422 (path)"
       ],
       "same_named_production_fns": [
-        "crates/qsag-addr/src/lib.rs:293"
+        "crates/qsag-addr/src/lib.rs:297"
       ],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-addr/src/audit_tests.rs:404 (path)",
-        "crates/qsag-addr/src/audit_tests.rs:445 (path)"
+        "crates/qsag-addr/src/audit_tests.rs:409 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:450 (path)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/unit_kat.rs"
@@ -3050,11 +3077,12 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:710 (call)"
+        "crates/qsag-addr/src/lib.rs:741 (call)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
       "test_call_sites": [
+        "crates/qsag-addr/src/lib.rs:1975 (call)",
         "crates/qsag-hd/tests/hybrid_framing.rs:21 (call)"
       ],
       "verified_crate_tests": [
@@ -3071,18 +3099,18 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-addr/src/lib.rs:240 (path)"
+        "crates/qsag-addr/src/lib.rs:244 (path)"
       ],
       "same_named_production_fns": [
-        "crates/qsag-addr/src/lib.rs:229"
+        "crates/qsag-addr/src/lib.rs:233"
       ],
       "status": "direct",
       "test_call_sites": [
-        "crates/qsag-addr/src/audit_tests.rs:395 (path)",
-        "crates/qsag-addr/src/audit_tests.rs:445 (path)",
-        "crates/qsag-addr/src/audit_tests.rs:457 (path)",
-        "crates/qsag-addr/src/audit_tests.rs:464 (path)",
-        "crates/qsag-addr/src/audit_tests.rs:485 (path)"
+        "crates/qsag-addr/src/audit_tests.rs:400 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:450 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:462 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:469 (path)",
+        "crates/qsag-addr/src/audit_tests.rs:490 (path)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/unit_kat.rs"
@@ -3101,7 +3129,7 @@
         "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2730 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2741 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3123,7 +3151,7 @@
         "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2738 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2749 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3140,7 +3168,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2741 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2752 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3157,18 +3185,18 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:1677 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:1682 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:2740 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:1688 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:1693 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:2751 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
       "test_call_sites": [
-        "crates/qsag-core/src/rss256.rs:3262 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3352 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3354 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3370 (method-lexical)",
-        "crates/qsag-core/src/rss256.rs:3405 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:3273 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3363 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3365 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3381 (method-lexical)",
+        "crates/qsag-core/src/rss256.rs:3416 (method-lexical)"
       ],
       "verified_crate_tests": [
         "aeneas/qsag-verified/tests/authenticated_belt.rs",
@@ -3189,7 +3217,7 @@
         "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2703 (assoc)"
+        "crates/qsag-core/src/rss256.rs:2714 (assoc)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -3230,7 +3258,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2742 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2753 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3247,7 +3275,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2743 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2754 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3270,7 +3298,7 @@
         "aeneas/lean/QsagVerified/Proofs/AuthenticatedBeltAndRealSpecWeld.lean"
       ],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2749 (method-lexical)"
+        "crates/qsag-core/src/rss256.rs:2760 (method-lexical)"
       ],
       "same_named_production_fns": [],
       "status": "direct-lexical",
@@ -3289,8 +3317,8 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/rss256.rs:2697 (path)",
-        "crates/qsag-core/src/rss256.rs:2724 (path)"
+        "crates/qsag-core/src/rss256.rs:2708 (path)",
+        "crates/qsag-core/src/rss256.rs:2735 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -3658,7 +3686,7 @@
       ],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:591 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:587 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -3733,7 +3761,7 @@
       "lean_proof_modules": [],
       "lean_weld_modules": [],
       "production_call_sites": [
-        "crates/qsag-core/src/field/goldilocks.rs:629 (path)"
+        "crates/qsag-core/src/field/goldilocks.rs:625 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -3785,7 +3813,7 @@
         "crates/qsag-quorum/src/quorum_jorts.rs:1978 (path)",
         "crates/qsag-quorum/src/quorum_jorts.rs:2028 (path)",
         "crates/qsag-quorum/src/quorum_jorts.rs:2052 (path)",
-        "crates/qsag-quorum/src/quorum_jorts.rs:2340 (path)"
+        "crates/qsag-quorum/src/quorum_jorts.rs:2377 (path)"
       ],
       "same_named_production_fns": [],
       "status": "direct",
@@ -4027,11 +4055,11 @@
   ],
   "method": "lexical; see scripts/gen_extraction_coverage.py",
   "summary": {
-    "direct": 82,
-    "direct-lexical": 56,
+    "direct": 75,
+    "direct-lexical": 58,
     "not_extracted": 0,
-    "proof-only": 13,
-    "reached": 36,
+    "proof-only": 14,
+    "reached": 40,
     "spec-welded": 0,
     "test-only": 8,
     "total": 197,

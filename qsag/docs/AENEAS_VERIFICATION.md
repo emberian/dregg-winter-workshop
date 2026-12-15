@@ -76,37 +76,22 @@ rendered `extraction-coverage.md`). The analysis is lexical: comments and litera
 type-checked, so `direct-lexical` and `reached` through a `.method(` edge are
 over-approximations.
 
-The manifest on disk classifies **197** functions, each with exactly one status:
+The [generated inventory](../aeneas/qsag-verified/extraction-coverage.md) is the source for counts and example call sites. The JSON records every location. Use these categories to trace a path before attributing a theorem to a caller.
 
-| Status | Functions | Meaning |
-| --- | ---: | --- |
-| `direct` | 82 | A non-test call site in `crates/**` names the function. |
-| `direct-lexical` | 56 | Only `.method(` call sites, in files whose `use` imports the receiver type. |
-| `reached` | 36 | Not called from `crates/**`, but called transitively inside `qsag-verified` by a function that is. |
-| **Production-called** | **174 (88.3%)** | |
-| `spec-welded` | 0 | No production path; a Lean weld refers to the definition. |
-| `proof-only` | 13 | No production path and no weld; only Lean proofs refer to it. |
-| `test-only` | 8 | Referred to by tests alone. |
-| `unreferenced` | 2 | Nothing refers to it. |
-| **Standalone library** | **23 (11.7%)** | |
-| **Total** | **197** | `pub fn`s with no definition in `Funs.lean`: 0. |
+| Status | Evidence |
+| --- | --- |
+| `direct` | A non-test call site names the function. |
+| `direct-lexical` | A method name matches and the file imports the receiver type. |
+| `reached` | The lexical call graph reaches this helper from a direct or method-name match. |
+| `spec-welded` | A Lean correspondence module refers to the extracted function. |
+| `proof-only` | The scan found references in Lean proofs alone. |
+| `test-only` | The scan found references in tests alone. |
+| `unreferenced` | The scan found no references. |
 
-The production-called subtotal includes direct, direct-lexical and reached functions. The standalone subtotal includes the remaining four classes.
-
-| Source module | `direct` | `direct-lexical` | `reached` | `spec-welded` | `proof-only` | `test-only` | `unreferenced` | Total |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `authenticated_belt.rs` | 3 | 12 | 0 | 0 | 0 | 0 | 0 | 15 |
-| `belt_latch_kernel.rs` | 3 | 5 | 1 | 0 | 0 | 0 | 0 | 9 |
-| `cred_and_hd_guards.rs` | 4 | 4 | 4 | 0 | 5 | 2 | 2 | 21 |
-| `fips205.rs` | 8 | 0 | 4 | 0 | 0 | 0 | 0 | 12 |
-| `goldilocks.rs` | 15 | 0 | 0 | 0 | 0 | 0 | 0 | 15 |
-| `keccak.rs` | 4 | 0 | 5 | 0 | 0 | 0 | 0 | 9 |
-| `opening_guard.rs` | 1 | 3 | 0 | 0 | 0 | 4 | 0 | 8 |
-| `pants_and_quorum_guards.rs` | 7 | 15 | 14 | 0 | 1 | 0 | 0 | 37 |
-| `policy_and_addr.rs` | 9 | 10 | 4 | 0 | 0 | 0 | 0 | 23 |
-| `rss_cut_session.rs` | 2 | 7 | 1 | 0 | 0 | 0 | 0 | 10 |
-| `threshold.rs` | 16 | 0 | 1 | 0 | 7 | 2 | 0 | 26 |
-| `tower.rs` | 10 | 0 | 2 | 0 | 0 | 0 | 0 | 12 |
+For example, [Poseidon2 in the accelerator](../crates/qsag-accel/src/poseidon2.rs#L84) calls
+[`qsag_asm::portable::goldilocks_pow7_ct_portable`](../crates/qsag-asm/src/portable.rs#L1273).
+The extracted `qsag_verified::goldilocks::goldilocks_pow7` has a different implementation.
+Using its proof for the accelerator would require a link to the portable function.
 
 Production calls include Goldilocks, GF(16), GF(256) and Tower128 arithmetic in `qsag-core`,
 Keccak and FIPS 205/TSW entry points, Shamir/RSS helpers, and protocol guards (`BeltLatchKernel`,
@@ -151,8 +136,7 @@ workspaces are machine-generated artifacts; Rust changes require regeneration.
   `ElfMirTriangles` and the `RealSpec*Weld` modules), plus the nine `KeccakWitness/` group files.
   They are re-exported through `QsagMirProofs.lean` and welded to `lean/Qsag` in
   `QsagSpecWeld.lean` and `QsagCustodyWeld.lean`. `aeneas/lean/comparator.json` replays 68
-  theorems and 21 definitions against `QsagVerifiedChallenge`. All 6/6
-  paranoid kernels accepted 5,371 exported declarations across 46 project modules (2,327 declarations, 1,026 theorems, 0 rejected).
+  theorems and 21 definitions against `QsagVerifiedChallenge`.
   - **`Proofs/MirWpKit.lean`** is the weakest-precondition layer over the Aeneas
     `Result` monad. `Result.wp r P` is total correctness (`r = .ok v` with `P v`);
     `Result.wlp r P Qerr` is fail-closed correctness (`.ok v` with `P v`, or `.fail e` with
@@ -198,8 +182,14 @@ workspaces are machine-generated artifacts; Rust changes require regeneration.
     - `elf_mir_keccak_f1600_avx2_4x`: all four lanes equal the full 24-round `Qsag.keccakF1600` and extracted permutation after 6,661 modeled steps, with zero YMM state and clean upper-state flag. `keccak4xFullEntry` requires canonical round constants and disjoint state, constant-table, stack-scratch and saved-frame-pointer regions.
     - `elf_mir_gf256_gfni`: one 32-byte block (`rcx = 1`), 35 decoded steps, byte-for-byte agreement with `tower.gf256_mul`, termination and a clean upper-YMM flag, alongside the slice noninterference certificate.
     - `elf_mir_tower128_pclmul`: one product (`rcx = 1`), 50 steps, with the output equal to the initial accumulator plus the extracted `tower128_mul` result through the proved basis isomorphism. This is the `gf2_128_mul_acc_pclmul` symbol, not a complete BDOZ protocol theorem.
-- In `aeneas/lean-whir`, the 14 audited modules cover `QsagWhirVerified` (`707` project declarations and `461` theorems, `0` rejected, `0` external model files), connecting all 86 `Funs.lean` symbols to canonical `Qsag` definitions including `Qsag.QuinticGoldilocks`, GL24 digests, Steiner multiproof counting, the public row/CWYZ fold payload verifiers, and the 13 deployed schedules. [Extraction and weld inventory](../aeneas/lean-whir/README.md)
-- The WHIR comparator selects 141 challenge theorems and 19 definitions. All 6/6 paranoid kernels accepted its 4,829 exported declarations. [WHIR comparator roster](../aeneas/lean-whir/comparator.json)
+- In `aeneas/lean-whir`, the [WHIR gate](../aeneas/lean-whir/QsagWhirSpecWeld.lean#L19)
+  checks that each of the 86 extracted symbols occurs in a theorem statement referring to a
+  canonical QSAG declaration. The statements vary in strength. For example, the
+  [stage result](../aeneas/lean-whir/QsagWhirVerified/ProtocolWeld.lean#L361) assumes
+  candidate validity, coset checks and acceptance of subsequent stages.
+- The [WHIR comparator](../aeneas/lean-whir/comparator.json) selects 141 challenge theorems
+  and 19 definitions. Use the [compiled audits and comparator](#reproducible-checks)
+  for counts and replay results on the current build.
 
 Every hand-written Lean file over 80 lines avoids file-wide `@[expose] public section`
 and stays within at most 12 `@[expose]` attributes (`scripts/check_lean_policy.py`).
