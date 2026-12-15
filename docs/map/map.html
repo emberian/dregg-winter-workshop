@@ -145,6 +145,27 @@
   @media (max-width: 1060px) { .grid-5 { grid-template-columns: repeat(2, minmax(0, 1fr)); } .grid-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   @media (max-width: 760px) { .grid-2, .grid-3, .grid-5 { grid-template-columns: 1fr; } }
 
+  /* Execution and settlement guide */
+  #proof-to-settlement { margin-bottom: 15px; scroll-margin-top: 155px; color: var(--fg-soft); font-size: 13px; overflow-wrap: anywhere; }
+  #proof-to-settlement summary { cursor: pointer; color: var(--fg); font-size: 15px; font-weight: 650; }
+  #proof-to-settlement summary::marker, #proof-to-settlement a { color: var(--accent); }
+  #proof-to-settlement p { margin: 10px 0 0; }
+  #proof-to-settlement h3 { margin: 15px 0 7px; font-size: 13px; color: var(--fg); }
+  .proof-path { --ink: var(--teal); list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 24px; }
+  .proof-path.gaps { --ink: var(--amber); }
+  .proof-path li { position: relative; padding: 10px 12px; background: var(--bg-elev); border: 1px solid var(--line); border-top: 2px solid var(--ink); border-radius: 6px; }
+  .proof-path.gaps li { border-top-style: dashed; }
+  .proof-path strong { color: var(--ink); display: block; margin-bottom: 3px; }
+  .proof-path li + li::before { content: "→"; color: var(--ink); position: absolute; top: 50%; left: -25px; width: 24px; text-align: center; transform: translateY(-50%); font-size: 17px; }
+  .proof-decision { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; border-top: 1px solid var(--line-strong); margin-top: 14px; }
+  .proof-decision strong { color: var(--fg); }
+  @media (max-width: 850px) {
+    .proof-path, .proof-decision { grid-template-columns: minmax(0, 1fr); }
+    .proof-path li + li::before { content: "↓"; top: -15px; left: calc(50% - 12px); }
+    .proof-decision { gap: 0; }
+    body:has(#tab-arch.active #proof-to-settlement:is([open], :target)) header.topbar { position: static; }
+  }
+
   /* Canonical Membrane Strip */
   .noun-strip {
     display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: 14px;
@@ -312,6 +333,33 @@
       <p>Every live proof algebra, 4-tier PQ encryption engine, AI &amp; physics runtime, CapTP/Xanadu vat mesh, and zero-<code>solc</code> settlement anchor in one living diagram. Click any box to inspect timings, Lean 4 theorem chains, and repo paths.</p>
     </div>
   </div>
+
+  <details class="card" id="proof-to-settlement">
+    <summary>Why can we prove <code>sem_vm</code> but still need more to settle DreggOS?</summary>
+    <p>A local verifier asks “Did this program run correctly?” A vault asks “May I replace my current state and authorize these payouts?” We need evidence connecting the run to the money.</p>
+
+    <h3>What works locally · One hidden execution</h3>
+    <ol class="proof-path">
+      <li><strong>1 · Specify the run</strong><a href="../../panzk/crates/panzk-zkvm/src/sem_vm.rs">SemVmProgram</a> defines the rules. Its public statement names the entry point, inputs, fuel, outcome and resulting state root.</li>
+      <li><strong>2 · Check the work</strong>The <a href="../../dsig-v2/crates/dsig-slab/src/zk.rs">slab</a> holds the hidden execution tables. Checks for arithmetic, hashes and links between calls all ask questions about those tables.</li>
+      <li><strong>3 · Bind the answers</strong><code>BinPcs</code> ties the answers to the committed data. The local verifier checks both the program rules and this opening to accept the run.</li>
+    </ol>
+
+    <p><strong>A working example.</strong> A Lair can check a VM proof authorizing <a href="../../panzk/crates/panzk-zkvm/src/pool5_cell_port.rs">one cell’s transfer</a> and record it in its local ledger. Neither chain has seen that transfer yet.</p>
+    <h3>Three missing connections · From a run to a finalized checkpoint</h3>
+    <ol class="proof-path gaps">
+      <li><strong>Gap 1 · Start at the right state</strong>Prove that the program had permission to act and read the vault’s last accepted state. In <code>ExistentialHeap</code>, the VM can return the prior root on failure without authenticating the starting data.</li>
+      <li><strong>Gap 2 · Account for every effect</strong>Prove that authorized runs produced the new state, spent tags and exact payout list in one checkpoint. <a href="../../panzk/crates/panzk-zkvm/src/dag_pcd.rs">DagPcd</a> checks linked certificates under a specific policy. Its frontier verifier visits each supplied node.</li>
+      <li><strong>Gap 3 · Fit each chain’s verifier</strong>Prove that checkpoint within each chain’s budget. <code>PikkuFold</code> combines mathematical claims. The <a href="../../dsig-v2/crates/dsig-lattice-pcs/examples/emit_pikkufold_keccak_kats.rs">bridge test</a> binds a checkpoint hash to synthetic inputs. It leaves the connection to the actual run unproved.</li>
+    </ol>
+
+    <div class="proof-decision">
+      <p><strong>Solana · <a href="../../dreggference/crates/dreggference-program/src/spine_vault.rs">Instruction 91</a></strong> consumes a verified checkpoint receipt. Even if we submit a PikkuFold accumulator, we still need a separate proof covering the checkpoint.</p>
+      <p><strong>Ethereum · <a href="../../dreggference/lean/Dreggference/Evm/DreggFiSpineBridge.lean">Spine bridge</a></strong> calls <code>verifyReceipt</code> for an admitted key. The <a href="../../dreggference/lean/Dreggference/Evm/Zku1SemVmVerifier.lean">VM contract</a> checks individual proof operations and lacks this entry point.</p>
+    </div>
+    <p><strong>First experiment.</strong> Bind one authorized cell transfer to an <a href="../../dreggference/lean/Dreggference/Evm/DreggPortal.lean">Ethereum portal call</a>. Require the proof to authorize exactly one payout and reject a changed state root, recipient or amount. Count every transaction. Success would still leave whole checkpoints and cross-chain transfers open.</p>
+    <p><strong>Separate comparison.</strong> A <a href="../../dreggference/evm/COMPARISON.md">direct private Ethereum payment</a> has a narrower job. The browser verifies a note spend locally. The 2.59M gas WHIR experiment checks an opening and public inputs. Private spend rules and settlement remain unmeasured together.</p>
+  </details>
 
   <!-- Canonical Membrane Nouns Strip -->
   <div class="noun-strip" aria-label="Canonical DreggOS membrane nouns">
@@ -3388,6 +3436,18 @@ renderMatrixKpis();
 renderMatrix();
 renderMycelKpis();
 renderMycelView();
+
+function revealProofGuide() {
+  if (location.hash !== "#proof-to-settlement") return;
+  activateTab("tab-arch");
+  const guide = document.getElementById("proof-to-settlement");
+  guide.open = true;
+  const header = document.querySelector("header.topbar");
+  guide.style.scrollMarginTop = (getComputedStyle(header).position === "sticky" ? header.offsetHeight + 12 : 12) + "px";
+  guide.scrollIntoView();
+}
+window.addEventListener("hashchange", revealProofGuide);
+revealProofGuide();
 </script>
 </body>
 </html>

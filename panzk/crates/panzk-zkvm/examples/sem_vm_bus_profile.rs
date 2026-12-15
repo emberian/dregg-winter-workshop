@@ -19,7 +19,10 @@
 //! its `Debug` rendering), so a prover-only change can be checked to leave every byte unchanged.
 //!
 //! With the argument `zk` anywhere, each run proves and verifies in the hiding mode
-//! (`prove_zk` / `verify_zk`, `Everyday80`) instead, reporting that proof's components.
+//! (`Everyday80` by default, `Standard128` with `zk qrom`) with a fixed test seed.
+//! After timing, report the components and the serialized SVZ7 proof, including its trace shape
+//! and framing. The EIP-7623 floor assumes a transaction containing only these proof bytes.
+//! It excludes the statement, ABI and verifier execution. No transaction is submitted.
 //!
 //! The transparent proofs are at `BinTarget::Classical128`, or `Qrom128` with the argument `qrom`.
 //! Built with `--features comparison-params`, the argument `conventional` selects
@@ -27,7 +30,7 @@
 //! conventional accounting; it is not a security target (see its docs in `dsig-binfield`), and
 //! each run prints what it is worth by this crate's accounting.
 //!
-//! `cargo run --release -p panzk-zkvm --example sem_vm_bus_profile [tree|merkle] [zk|qrom|conventional] [sizes...]`
+//! `cargo run --release -p panzk-zkvm --example sem_vm_bus_profile -- [tree|merkle] [zk] [qrom|conventional] [sizes...]`
 
 use std::time::Instant;
 
@@ -252,11 +255,19 @@ fn zk_bytes_report(p: &SemVmZkProof) {
         ("wiring", p.wiring.inner().byte_len() + p.wiring.added_bytes()),
         ("channels", p.channels.iter().map(|x| x.inner().byte_len() + x.added_bytes()).sum()),
     ];
-    let total = p.byte_len();
-    println!("zk proof {total} B:");
+    let components = rows.iter().map(|(_, bytes)| *bytes).sum::<usize>();
+    assert_eq!(components, p.byte_len());
+    let wire = p.to_bytes();
+    let total = wire.len();
+    let framing = total.checked_sub(components).expect("components exceed serialized proof");
+    println!("zk proof SVZ7 {total} B ({components} B components + {framing} B shape and framing)");
     for (name, b) in rows.into_iter().filter(|r| r.1 > 0) {
         println!("  {:<14} {:>8} B  {:>5.1}%", name, b, 100.0 * b as f64 / total as f64);
     }
+    let zeros = wire.iter().filter(|&&b| b == 0).count();
+    let tokens = zeros as u64 + 4 * (total - zeros) as u64;
+    let floor = 21_000 + 10 * tokens;
+    println!("EIP-7623 floor {floor} gas (raw proof only, {zeros} zero bytes, before statement, ABI and execution)");
 }
 
 fn main() {
