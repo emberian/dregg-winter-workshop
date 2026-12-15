@@ -354,6 +354,16 @@ fn run_packets(
 
 #[test]
 fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2e() {
+    exercise_payword(false);
+}
+
+#[test]
+#[ignore = "full D12 key registration and three proofs"]
+fn payword_d12_sbf_collection_and_timeout() {
+    exercise_payword(true);
+}
+
+fn exercise_payword(deep: bool) {
     let mut svm = LiteSVM::new();
     let program_id = Address::new_unique();
     let verifier_id = Address::new_from_array([0xE8; 32]);
@@ -421,15 +431,39 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
     let relayer_hijack_tok = create_token22_account(&mut svm, token_mint, relayer_kp.pubkey(), 0);
     let payer_refund_wallet = Address::new_unique();
 
-    let (spend_vk_payload, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastD2);
-    let (_, fill_vk_digest) = coreceipt_fill_d2_vk();
-    let (payword_vk_payload, payword_vk_digest) = pool5_payword_d2_vk();
-    let (_, joinsplit_vk_digest) =
-        dreggference_wire::pool5_joinsplit::pool5_joinsplit_vk(2).unwrap();
-    let spend_vk_pda =
-        upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xB1; 32], spend_vk_payload);
+    use dreggference_sdk::pool_tab::payword::{prove_sbf, sbf_key_digest};
+    use dsig_solana_wire::keccak::{sbf_vk_digest, HostKeccak256};
+    let mode = if deep { Pool5DepthMode::ProductionD12 } else { Pool5DepthMode::FastD2 };
+    let depth = mode.depth();
+    let (spend_vk_payload, _) = pool5_spend_vk(mode);
+    let spend_vk_digest = sbf_vk_digest(&HostKeccak256, spend_vk_payload);
+    let (fill_vk_payload, _) = if deep {
+        dreggference_wire::coreceipt_flash::coreceipt_fill_d12_vk()
+    } else {
+        coreceipt_fill_d2_vk()
+    };
+    let fill_vk_digest = sbf_vk_digest(&HostKeccak256, fill_vk_payload);
+    let (payword_vk_payload, payword_vk_digest) = if deep {
+        let (payload, old) = dreggference_wire::pool5_payword::pool5_payword_d12_vk();
+        assert_ne!(*old, sbf_key_digest());
+        (payload, sbf_key_digest())
+    } else {
+        let (payload, digest) = pool5_payword_d2_vk();
+        (payload, *digest)
+    };
+    let prove = if deep { prove_sbf } else { prove_pool5_payword_settle_os };
+    let (_, joinsplit_vk_digest) = dreggference_wire::pool5_joinsplit::pool5_joinsplit_sbf_vk(
+        depth, Pool5JoinSplitForm::Flat,
+    ).unwrap();
+    let spend_vk_pda = if deep { Address::default() } else {
+        upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xB1; 32], spend_vk_payload)
+    };
     let payword_vk_pda =
         upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xB2; 32], payword_vk_payload);
+
+    use dsig_solana_wire::wire::{VK_DIGEST, VK_PHASE};
+    let frozen = svm.get_account(&payword_vk_pda).unwrap();
+    assert_eq!(&frozen.data[VK_DIGEST..VK_PHASE], &payword_vk_digest);
 
     let pool_id = [0x61; 32];
     let cluster_genesis = [0x62; 32];
@@ -446,11 +480,11 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
                 pool_id,
                 cluster_genesis,
                 verifier_program: verifier_id.to_bytes(),
-                spend_vk_digest: *spend_vk_digest,
-                coreceipt_fill_vk_digest: *fill_vk_digest,
-                payword_vk_digest: *spend_vk_digest,
-                joinsplit_vk_digest: *joinsplit_vk_digest,
-                depth: 2,
+                spend_vk_digest,
+                coreceipt_fill_vk_digest: fill_vk_digest,
+                payword_vk_digest: spend_vk_digest,
+                joinsplit_vk_digest,
+                depth: depth as u8,
                 min_security_tier: ZK_RECEIPT_TIER,
             },
         )],
@@ -468,11 +502,11 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
                 pool_id,
                 cluster_genesis,
                 verifier_program: verifier_id.to_bytes(),
-                spend_vk_digest: *spend_vk_digest,
-                coreceipt_fill_vk_digest: *fill_vk_digest,
-                payword_vk_digest: *payword_vk_digest,
-                joinsplit_vk_digest: *joinsplit_vk_digest,
-                depth: 2,
+                spend_vk_digest,
+                coreceipt_fill_vk_digest: fill_vk_digest,
+                payword_vk_digest,
+                joinsplit_vk_digest,
+                depth: depth as u8,
                 min_security_tier: ZK_RECEIPT_TIER,
             },
         )],
@@ -480,7 +514,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &[&authority],
     );
 
-    let mut tree = SparsePool5Tree::new(2).unwrap();
+    let mut tree = SparsePool5Tree::new(depth).unwrap();
     let payer_guard = [0x31; 32];
     let payee_guard = [0x32; 32];
     let relayer_guard = [0x33; 32];
@@ -555,7 +589,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &memo1,
     );
     let honest_wit1 = Pool5PayWordSettleWitness {
-        depth: 2,
+        depth,
         max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
         pool_root: root1,
         pool_scope,
@@ -602,7 +636,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         ..honest_wit1.clone()
     };
     let (refund_stmt1, refund_proof1) =
-        prove_pool5_payword_settle_os(&refund_wit1, SolanaSecurityTier::Everyday80).unwrap();
+        prove(&refund_wit1, SolanaSecurityTier::Everyday80).unwrap();
     let refund_zk_stage_ch1 = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
@@ -613,7 +647,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof1.proof_bytes,
-        71,
+        if deep { 92 } else { 71 },
     );
     let refund_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: refund_stmt1.pool_root,
@@ -647,7 +681,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
 
     // Prove honest `k = 5` tick settlement & stage on `dsig_solana_sbf.so`:
     let (settle_stmt1, settle_proof1) =
-        prove_pool5_payword_settle_os(&honest_wit1, SolanaSecurityTier::Everyday80).unwrap();
+        prove(&honest_wit1, SolanaSecurityTier::Everyday80).unwrap();
     let settle_stage1 = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
@@ -658,7 +692,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        71,
+        if deep { 92 } else { 71 },
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -692,6 +726,9 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         "opcode102_recipient_tok_hijack",
     );
 
+    // At D12 the worker returns after expiry. The signed ticks remain
+    // collectible until the competing refund actually consumes this note.
+    if deep { warp_slot(&mut svm, 501); }
     // Positive Opcode 102 Tick Settlement via Gasless Relayer (`relayer_kp` pays fees, `payee_wallet` has 0 SOL!):
     send_meta(
         &mut svm,
@@ -708,6 +745,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &relayer_kp,
         &[&relayer_kp],
     );
+    assert!(svm.get_account(&settle_stage1).is_none());
     let (payee_note_idx, _) = tree.insert(settle_stmt1.payee_proceeds_cm).unwrap();
     let (_, root_after_settle1) = tree.insert(settle_stmt1.payer_refund_cm).unwrap();
     let pool_acc1 = svm.get_account(&pool5_addr).unwrap();
@@ -741,6 +779,22 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
     );
 
     // ---------------------------------------------------------------------------------------------
+    // The losing payer can reclaim stage rent even after the nullifier
+    // was consumed. This closes only the proof account.
+    if deep {
+        let rent = svm.get_account(&refund_zk_stage_ch1).unwrap().lamports;
+        let before = svm.get_balance(&relayer_kp.pubkey()).unwrap();
+        let meta = send_meta(
+            &mut svm,
+            &[dreggference_sdk::pool_tab::ix_zk_close_stage(
+                &verifier_id, &relayer_kp.pubkey(), &refund_zk_stage_ch1,
+            )],
+            &relayer_kp,
+            &[&relayer_kp],
+        );
+        assert!(svm.get_account(&refund_zk_stage_ch1).is_none());
+        assert_eq!(svm.get_balance(&relayer_kp.pubkey()), Some(before + rent - meta.fee));
+    }
     // Channel 2: Abandoned channel (`expiry_slot = 550`, `k = 0`) -> Positive Post-Expiry Refund!
     // ---------------------------------------------------------------------------------------------
     let pw_payer2 = ShieldedPayWordPayer::new(
@@ -787,7 +841,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &memo2,
     );
     let refund_wit2 = Pool5PayWordSettleWitness {
-        depth: 2,
+        depth,
         max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
         pool_root: root2,
         pool_scope,
@@ -806,7 +860,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         binding: refund_bind2,
     };
     let (refund_stmt2, refund_proof2) =
-        prove_pool5_payword_settle_os(&refund_wit2, SolanaSecurityTier::Everyday80).unwrap();
+        prove(&refund_wit2, SolanaSecurityTier::Everyday80).unwrap();
     let refund_zk_stage_ch2 = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
@@ -817,7 +871,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        71,
+        if deep { 92 } else { 71 },
     );
     send_meta(
         &mut svm,
@@ -842,12 +896,16 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &relayer_kp,
         &[&relayer_kp],
     );
+    assert!(svm.get_account(&refund_zk_stage_ch2).is_none());
     let (_, root_after_refund2) = tree.insert(refund_stmt2.payer_refund_cm).unwrap();
     let pool_acc2 = svm.get_account(&pool5_addr).unwrap();
     let pool_st2 = Pool5State::load(pool_acc2.data.as_slice()).unwrap();
     assert_eq!(pool_st2.current_root(), root_after_refund2);
 
     // ---------------------------------------------------------------------------------------------
+    // The D12 exercise covers PayWord only. The relayer below uses a D2 spend key.
+    if deep { return; }
+
     // 3. Gasless `FaceID-PRF` Withdrawal on Payee's Settled `5,000` PayWord Proceeds Note!
     // ---------------------------------------------------------------------------------------------
     let payee_proceeds_note = terms1.payee_proceeds_note(token_mint.to_bytes(), 5_000, [0x74; 24]);
@@ -1032,7 +1090,7 @@ fn exercise_joinsplit_with_pair(
     pair: bool,
 ) {
     use dreggference_wire::coreceipt_flash::coreceipt_fill_d12_vk;
-    use dreggference_wire::pool5_payword::pool5_payword_d12_vk;
+    use dreggference_sdk::pool_tab::payword::sbf_key_digest;
     use dreggference_sdk::coreceipt_flash::{ix_execute_pool5_joinsplit, JoinSplitSplAccounts};
     use dreggference_wire::pool5::{pool5_owner_root, pool5_pk_prf};
     use dreggference_wire::pool5_joinsplit::{
@@ -1112,9 +1170,9 @@ fn exercise_joinsplit_with_pair(
 
     let depth = mode.depth();
     let (_, spend_vk_digest) = pool5_spend_vk(mode);
-    let ((_, fill_vk_digest), (_, payword_vk_digest)) = match mode {
-        Pool5DepthMode::FastD2 => (coreceipt_fill_d2_vk(), pool5_payword_d2_vk()),
-        Pool5DepthMode::ProductionD12 => (coreceipt_fill_d12_vk(), pool5_payword_d12_vk()),
+    let ((_, fill_vk_digest), payword_vk_digest) = match mode {
+        Pool5DepthMode::FastD2 => (coreceipt_fill_d2_vk(), pool5_payword_d2_vk().1),
+        Pool5DepthMode::ProductionD12 => (coreceipt_fill_d12_vk(), sbf_key_digest()),
     };
     let (js_vk_payload, js_vk_digest) = pool5_joinsplit_sbf_vk(depth, form).unwrap();
     eprintln!("d{depth} {form:?}");
@@ -1142,7 +1200,7 @@ fn exercise_joinsplit_with_pair(
                 verifier_program: verifier_id.to_bytes(),
                 spend_vk_digest: *spend_vk_digest,
                 coreceipt_fill_vk_digest: *fill_vk_digest,
-                payword_vk_digest: *payword_vk_digest,
+                payword_vk_digest,
                 joinsplit_vk_digest: js_vk_digest,
                 depth: depth as u8,
                 min_security_tier: ZK_RECEIPT_TIER,

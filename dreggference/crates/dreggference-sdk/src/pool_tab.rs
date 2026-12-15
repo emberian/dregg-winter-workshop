@@ -669,7 +669,7 @@ pub fn ix_zk_verify_crank(
     )
 }
 
-// These exact depth-two Pool5 keys have measured WPRG row costs. Refreshed
+// These exact Pool5 keys have measured WPRG row costs. Refreshed
 // keys automatically fall back to the verifier defaults pending profiling.
 // See tests/pool5_{payword102_and_relayer,coreceipt_flash}_litesvm.rs.
 fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
@@ -678,6 +678,11 @@ fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
     const PAYWORD: [u8; 32] = [
         247, 184, 65, 77, 227, 123, 51, 254, 18, 170, 225, 246, 236, 240, 81, 9,
         210, 88, 135, 137, 178, 76, 88, 101, 83, 179, 128, 5, 200, 63, 33, 116,
+    ];
+    // Segmented D12 PayWord pin. 260 rows peaked at 1,247,961 CU.
+    const PAYWORD_D12: [u8; 32] = [
+        174, 193, 59, 118, 242, 43, 210, 222, 246, 155, 37, 82, 150, 84, 4, 134,
+        183, 203, 168, 72, 109, 110, 34, 66, 221, 2, 237, 78, 122, 4, 163, 198,
     ];
     const SPEND: [u8; 32] = [
         22, 239, 113, 29, 150, 167, 86, 22, 98, 34, 4, 151, 185, 218, 97, 44,
@@ -703,7 +708,7 @@ fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
     // The depth-ten Spine outbox pool key also fits 260-row cranks.
     // See the fused payout and challenged object in svm_spine_vault.
     const EVERYDAY: &[[u8; 32]] = &[
-        PAYWORD, SPEND, JOINSPLIT, JOINSPLIT_D12, FILL, CONSOLIDATE,
+        PAYWORD, PAYWORD_D12, SPEND, JOINSPLIT, JOINSPLIT_D12, FILL, CONSOLIDATE,
         dreggference_wire::pool_spend::POOL_SPEND_VK_DIGEST,
     ];
     const STANDARD: &[[u8; 32]] = &[SPEND, FILL, CONSOLIDATE];
@@ -813,3 +818,5 @@ pub fn ix_zk_close_stage(verifier: &Address, writer: &Address, stage: &Address) 
 
 /// Experimental JSP2 row stage and permissionless continuation.
 pub mod row;
+
+pub mod payword;
