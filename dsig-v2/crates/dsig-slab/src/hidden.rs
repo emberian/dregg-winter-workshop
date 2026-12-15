@@ -807,20 +807,16 @@ impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
 impl payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof {}
 impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     fn payload_field_count(&self) -> Option<usize> {
-        if self.gkr.variant() == dsig_keccak_gkr::Variant::Keccak24Checkpointed || !self.gkr.has_valid_shape() {
-            return None;
-        }
-        if self.vals.len() != 2 || self.vals[0].is_empty() || self.vals[0].len() != self.vals[1].len() {
+        let boundaries = if self.gkr.variant().mixed() { 4 } else { 2 };
+        if !self.gkr.has_valid_shape() || self.vals.len() != boundaries {
             return None;
         }
         let n_hosts = self.vals[0].len();
-        if self.batches.len() != n_hosts.checked_mul(2)? {
+        let n_vals = n_hosts.checked_mul(boundaries)?;
+        if n_hosts == 0 || self.vals.iter().any(|v| v.len() != n_hosts) || self.batches.len() != n_vals {
             return None;
         }
-        let mut total = self
-            .gkr
-            .element_count()
-            .checked_add(n_hosts.checked_mul(2)?)?;
+        let mut total = self.gkr.element_count().checked_add(n_vals)?;
         for b in &self.batches {
             total = total.checked_add(claim_batch_field_count(b)?)?;
         }
@@ -828,8 +824,7 @@ impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        self.gkr.variant() != dsig_keccak_gkr::Variant::Keccak24Checkpointed
-            && self.gkr.variant().gkr_rounds() == shape.products
+        self.gkr.variant().gkr_rounds() == shape.products
             && self.payload_field_count() == Some(shape.sends)
     }
 }
