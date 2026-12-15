@@ -86,3 +86,11 @@ The masks still need two arguments. First, five nonzero extension weights need n
 DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dsig-whir --example bridge_pair -- Standard128 packed
 python3 -B dreggference/scripts/row_fold_cost.py
 ```
+
+## Follow-up on the three proposed shortcuts
+
+The [December 15 controls](../notes/optimization-pass.md) put Four Russians at **2.57M gas with four-row subsets and 2.51M with eight**, versus 3.53M for the spaced tower. We included table construction and the transpose. The next useful proposal would price the whole consumer, including the transition from five wire limbs into the quotient check. Can the interpolation recurrence itself consume packed wire values efficiently?
+
+* The packed 289,689-byte native pair already charged 3,194 × 50 = 159,700 sibling bytes. Shared positions give two independent roots the same path topology. Each root still needs its own sibling values unless the commitment construction changes.
+* [Pool5 already hashes four children](../notes/evm-asset-note.md). Depth 16 gives 2³² leaves. We can preserve both owner and application fields in a 135-byte EVM note by removing redundant address padding. That takes 42 full permutations to 37 with six short permutations still present. The 64-slot batch remains. See [wallet and verifier compatibility](../notes/note-compat.md).
+* The subcube idea works with fewer masks. Three non-base coordinates can already span all five dimensions. [The exact count](../notes/subcube-rank.md) gives nine aligned slots 300.48 bits of rank-failure margin including the external selector at 18 variables. This concerns one evaluation. What rank survives after conditioning on the joint round messages and opened samples?

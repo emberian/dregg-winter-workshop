@@ -748,17 +748,13 @@ impl ClosedFixedPointRecursiveProver {
         let k_iota = KeccakIotaOracle::new();
         oracles_by_id.insert(k_lin.matrix_id(), Box::new(KeccakThetaRhoPiOracle::new()));
         oracles_by_id.insert(k_iota.matrix_id(), Box::new(KeccakIotaOracle::new()));
-        for r in leaf_program.regions() {
+        // Constructing an oracle computes the matrix ID over the word system.
+        // Reuse the object whose ID we just checked instead of hashing it again.
+        for r in leaf_program.regions().iter().chain(self_prog.regions()) {
             let ww = WordSystemWiringOracle::new(&r.system);
             let wc = WordSystemConstOracle::new(&r.system);
-            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(WordSystemWiringOracle::new(&r.system)));
-            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(WordSystemConstOracle::new(&r.system)));
-        }
-        for r in self_prog.regions() {
-            let ww = WordSystemWiringOracle::new(&r.system);
-            let wc = WordSystemConstOracle::new(&r.system);
-            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(WordSystemWiringOracle::new(&r.system)));
-            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(WordSystemConstOracle::new(&r.system)));
+            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(ww));
+            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(wc));
         }
 
         let mut acc = CarriedMatrixAccumulator::new();

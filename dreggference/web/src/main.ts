@@ -11,7 +11,7 @@ import { associationWitness, readNetworkStatus, readSyncPages, scanTree, sealTra
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
   VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
-  makeStandardNote, spendProofToJson,
+  makeStandardNote, spendProofToJson, WALLET_PROOF_TIER,
 } from "./vault";
 import type {
   DiscoveredNote, PoiWitnessInput, ProverInfo, QuadPathStep, VaultInput, WalletDescriptor,
@@ -488,7 +488,7 @@ async function swap(event: SubmitEvent): Promise<void> {
     const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
     const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
     const proof = await activeVault.proveCoReceipt({
-      depth, tier: 2, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
+      depth, tier: WALLET_PROOF_TIER, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
       orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
     });
     const response = await api.swap({
@@ -579,7 +579,7 @@ async function send(event: SubmitEvent): Promise<void> {
     const activeBusSalts = busSalts;
     const joinSplitStarted = performance.now();
     const proof = await activeVault.proveJoinSplit({
-      depth, tier: 2, poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
+      depth, tier: WALLET_PROOF_TIER, poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
       outNotes: [out0, out1], recipient: new Uint8Array(32), relayer: network.relayer,
       relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
     });

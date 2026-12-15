@@ -14,17 +14,18 @@ export type BenchWorkload =
   | { kind: "joinsplit"; depth: 2 | 12; tier: number };
 
 export const JOINSPLIT_TIERS: [number, string][] = [
-  [1, "Everyday80"], [4, "EvmJohnson128"], [2, "Standard128"], [3, "EvmUnique80"], [5, "EvmJohnson106"],
+  [2, "Standard128"], [1, "Everyday80"], [3, "EvmUnique80"], [4, "EvmJohnson128"], [5, "EvmJohnson106"],
 ];
 
 export function workloadLabel(workload: BenchWorkload): string {
   if (workload.kind === "evm") {
     const label = { transfer: "2 notes · self", fee: "2 notes · fee note", withdraw: "2 notes · ETH exit + fee", single: "1 note · self" };
-    return `Ethereum · ${label[workload.action]} · Standard128 · d16 · ${workload.schedule}`;
+    return `Ethereum · ${label[workload.action]} · BinPcs Standard128 · d16 · ${workload.schedule}`;
   }
-  if (workload.kind === "poi") return `PoI · Qrom128 · depth ${workload.depth} · 2 statements`;
-  const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1] ?? `tier ${workload.tier}`;
-  return `Pool5JoinSplit · ${tier} · depth ${workload.depth}`;
+  if (workload.kind === "poi") return `PoI · MicroVoleith Qrom128 · depth ${workload.depth} · 2 statements`;
+  const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1];
+  if (!tier) throw new Error(`Unknown Pool5 proof tier ${workload.tier}`);
+  return `Pool5JoinSplit · ${tier} · depth ${workload.depth} · dummy inputs`;
 }
 
 export interface BenchRun {
@@ -52,6 +53,9 @@ export interface BenchRun {
 }
 
 export interface BenchReport {
+  /** Exact benchmark input, including tier tag or EVM schedule. */
+  parameters: BenchWorkload;
+  settled: false;
   workload: string;
   crossOriginIsolated: boolean;
   hardwareConcurrency: number;
@@ -212,12 +216,17 @@ async function benchMode(threads: number, options: BenchOptions): Promise<BenchR
 
 /** Single-threaded first, then threaded when the page is cross-origin isolated. */
 export async function runProverBench(options: BenchOptions): Promise<BenchReport> {
+  // Resolve and snapshot the selection before the first asynchronous step.
+  // Both vaults and the exported report must refer to the same workload.
+  const parameters = { ...options.workload };
+  const workload = workloadLabel(parameters);
+  options = { ...options, workload: parameters };
   const runs = [await benchMode(1, options)];
   const threads = options.threads ?? defaultProverThreads();
   if (multiThreadAvailable() && threads > 1) runs.push(await benchMode(threads, options));
   const [st, mt] = runs;
   return {
-    workload: workloadLabel(options.workload),
+    workload, parameters, settled: false,
     crossOriginIsolated: globalThis.crossOriginIsolated === true,
     hardwareConcurrency: navigator.hardwareConcurrency || 0,
     runs,

@@ -286,10 +286,21 @@ pub fn hash_leaves_gf64_batch(tree: u64, values: &[GF2_64], width: usize) -> Vec
 /// [`hash_leaves_gf64_batch`] into `out` (one digest per fiber), such as the leaf half of a
 /// [`BinMerkleTree::from_heap_nodes`] buffer.
 pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &mut [BinDigest]) {
+    assert!(width > 0 && values.len() == out.len() * width);
+    hash_gf64_columns(tree, width, out, |col, row| values[col * width + row]);
+}
+
+/// Read one word from each leaf in a batch before moving to the next row.
+/// The same sponge handles interleaved fibers and untransposed row codewords.
+fn hash_gf64_columns(
+    tree: u64,
+    width: usize,
+    out: &mut [BinDigest],
+    word: impl Fn(usize, usize) -> GF2_64 + Sync,
+) {
     const RATE_LANES: usize = 17;
     const BATCH: usize = 8;
     assert!(tree < 256, "binary Merkle tree id out of range");
-    assert!(width > 0 && values.len() == out.len() * width);
     par::for_each_chunk_mut(out, 256, |off, chunk| {
         let mut states = [[0u64; 25]; BATCH];
         let mut i = 0usize;
@@ -302,7 +313,7 @@ pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &m
             let mut pos = 0usize;
             for u in 0..width {
                 for k in 0..take {
-                    states[k][pos] ^= values[(base + k) * width + u].0;
+                    states[k][pos] ^= word(base + k, u).0;
                 }
                 pos += 1;
                 if pos == RATE_LANES {
@@ -329,6 +340,16 @@ pub fn hash_leaves_gf64_into(tree: u64, values: &[GF2_64], width: usize, out: &m
             i += take;
         }
     });
+}
+
+/// Commit one addressed leaf per column without allocating a transposed codeword.
+#[cfg(feature = "row-lab")]
+pub(crate) fn tree_of_gf64_columns(tree: u64, rows: &[Vec<GF2_64>]) -> BinMerkleTree {
+    let count = rows[0].len();
+    assert!(count.is_power_of_two() && rows.iter().all(|row| row.len() == count));
+    let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
+    hash_gf64_columns(tree, rows.len(), &mut nodes[count..], |col, row| rows[row][col]);
+    BinMerkleTree::from_heap_nodes(tree, nodes)
 }
 
 /// Hash `values.len() / width` contiguous `BinExt` fibers of stage `tree` into 48-byte addressed
@@ -428,6 +449,24 @@ mod tests {
     use super::*;
     use dsig_field::keccak::{DOMAIN_NODE, turboshake256};
     use dsig_field::rng::SplitMix64;
+
+    #[cfg(feature = "row-lab")]
+    #[test]
+    fn row_major_tree_matches_interleaved_fibers() {
+        let mut rng = SplitMix64::new(0x726f77);
+        let count = 1024;
+        for width in [1, 16, 17, 32, 33] {
+            let rows: Vec<Vec<_>> = (0..width)
+                .map(|_| (0..count).map(|_| GF2_64(rng.next_u64())).collect())
+                .collect();
+            let fibers: Vec<_> = (0..count).flat_map(|i| rows.iter().map(move |r| r[i])).collect();
+            let direct = tree_of_gf64_columns(82, &rows);
+            let interleaved = tree_of_gf64_fibers(82, &fibers, width);
+            assert_eq!(direct.root(), interleaved.root());
+            let indices = [0, 7, 8, 255, 511, 512, count - 1];
+            assert_eq!(direct.open(&indices), interleaved.open(&indices));
+        }
+    }
 
     #[test]
     fn batched_leaf_hashers_match_scalar() {

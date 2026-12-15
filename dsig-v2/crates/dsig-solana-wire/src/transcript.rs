@@ -7,6 +7,64 @@ const DOMAIN_INIT: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.v2";
 /// Domain-separated `Standard128` transcript initialization tag (`384`-bit state over `Ext5`).
 const DOMAIN_INIT_S128: &[u8] = b"DSIG.SOLANA.KECCAK.SLAB.S128.v2";
 
+/// Stable byte passes over the masked query indices. The temporary buffer
+/// lives in its own SBF frame, separate from the caller's query array.
+/// Both transcript widths draw the same indices as before sorting.
+#[inline(never)]
+fn sort_distinct_queries(out: &mut [u32], num_fibers: usize) -> usize {
+    const CAP: usize = crate::pcs::MAX_QUERIES_S128;
+    if out.len() < 64 || out.len() > CAP || num_fibers > (1 << 24) {
+        // Also handles host callers outside the on-chain schedule sizes.
+        for i in 1..out.len() {
+            let key = out[i];
+            let mut j = i;
+            while j > 0 && out[j - 1] > key {
+                out[j] = out[j - 1];
+                j -= 1;
+            }
+            out[j] = key;
+        }
+    } else {
+        let mut tmp = [0u32; CAP];
+        let tmp = &mut tmp[..out.len()];
+        radix_pass(out, tmp, 0);
+        radix_pass(tmp, out, 8);
+        if num_fibers > 65536 {
+            radix_pass(out, tmp, 16);
+            out.copy_from_slice(tmp);
+        }
+    }
+    let mut write = 0usize;
+    for read in 0..out.len() {
+        if write == 0 || out[read] != out[write - 1] {
+            out[write] = out[read];
+            write += 1;
+        }
+    }
+    write
+}
+
+fn radix_pass(src: &[u32], dst: &mut [u32], shift: u32) {
+    // All counts and offsets are bounded by MAX_QUERIES_S128.
+    const { assert!(crate::pcs::MAX_QUERIES_S128 <= u16::MAX as usize) }
+    let digit = |v: u32| ((v >> shift) & 255) as usize;
+    let mut offsets = [0u16; 256];
+    for &v in src {
+        offsets[digit(v)] += 1;
+    }
+    let mut sum = 0;
+    for p in &mut offsets {
+        let count = *p;
+        *p = sum;
+        sum += count;
+    }
+    for &v in src {
+        let p = &mut offsets[digit(v)];
+        dst[*p as usize] = v;
+        *p += 1;
+    }
+}
+
 /// Compact 36-byte serializable Fiat–Shamir transcript state (persisted in Stage PDA between cranks).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeccakTranscript {
@@ -194,24 +252,7 @@ impl KeccakTranscript {
                 off += width;
             }
         }
-        // In-place insertion sort (`count <= 256` -> ~10k comparisons max, zero stack/heap).
-        for i in 1..count {
-            let key = out[i];
-            let mut j = i;
-            while j > 0 && out[j - 1] > key {
-                out[j] = out[j - 1];
-                j -= 1;
-            }
-            out[j] = key;
-        }
-        let mut write = 0usize;
-        for read in 0..count {
-            if write == 0 || out[read] != out[write - 1] {
-                out[write] = out[read];
-                write += 1;
-            }
-        }
-        write
+        sort_distinct_queries(&mut out[..count], num_fibers)
     }
 }
 
@@ -378,23 +419,7 @@ impl KeccakTranscript48 {
                 off += width;
             }
         }
-        for i in 1..count {
-            let key = out[i];
-            let mut j = i;
-            while j > 0 && out[j - 1] > key {
-                out[j] = out[j - 1];
-                j -= 1;
-            }
-            out[j] = key;
-        }
-        let mut write = 0usize;
-        for read in 0..count {
-            if write == 0 || out[read] != out[write - 1] {
-                out[write] = out[read];
-                write += 1;
-            }
-        }
-        write
+        sort_distinct_queries(&mut out[..count], num_fibers)
     }
 }
 
@@ -531,4 +556,54 @@ impl SlabTranscript<Ext5> for KeccakTranscript48 {
     fn state_slice(&self) -> &[u8] { &self.state }
     #[inline]
     fn pow_domain() -> &'static [u8; 4] { b"POW2" }
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+    use crate::keccak::HostKeccak256;
+
+    #[test]
+    fn sorted_queries_match_independent_draws_and_transcript_state() {
+        // Cover all shipped counts, both byte widths, the crossover, empty
+        // lists, many collisions and a host list beyond the on-chain cap.
+        let h = HostKeccak256;
+        for fibers in [1usize, 128, 65536, 131072, 1 << 24] {
+            for n in [0usize, 1, 43, 59, 63, 64, 174, 195, 307, 312, 313] {
+                macro_rules! check {
+                    ($transcript:ty, $squeeze:ident) => {{
+                        let mut t = <$transcript>::new(&h, b"sample");
+                        let mut reference = t;
+                        let mut out = [u32::MAX; 314];
+                        let m = t.sample_sorted_unique_queries(&h, fibers, n, &mut out);
+                        let mut raw = [0u32; 313];
+                        let mut drawn = 0;
+                        let width = if fibers <= 65536 { 2 } else { 4 };
+                        while drawn < n {
+                            let block = reference.$squeeze(&h);
+                            for chunk in block.chunks_exact(width).take(n - drawn) {
+                                let mut word = [0u8; 4];
+                                word[..width].copy_from_slice(chunk);
+                                raw[drawn] = u32::from_le_bytes(word) & (fibers as u32 - 1);
+                                drawn += 1;
+                            }
+                        }
+                        raw[..n].sort_unstable();
+                        let mut unique = 0;
+                        for i in 0..n {
+                            if i == 0 || raw[i - 1] != raw[i] {
+                                assert_eq!(out[unique], raw[i]);
+                                unique += 1;
+                            }
+                        }
+                        assert_eq!(m, unique);
+                        assert_eq!(out[n], u32::MAX);
+                        assert_eq!(t, reference);
+                    }};
+                }
+                check!(KeccakTranscript, squeeze32);
+                check!(KeccakTranscript48, squeeze48);
+            }
+        }
+    }
 }

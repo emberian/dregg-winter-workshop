@@ -95,6 +95,10 @@ contract Rows {{
     }}
 }}
 """
+    run_fixture(code, fixture)
+
+
+def run_fixture(code, fixture):
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         (root / 'test/fixtures').mkdir(parents=True)
