@@ -172,10 +172,97 @@ def program():
     return code, int(const), int(matrix), list(map(int, bits))
 
 
+# The fallback memory before the registers contains Solidity's four
+# scratch words, the bytes length word and a 256-word basis table.
+REG_BASE = 5 + 256
+
+
+def scheduled(code, n, bits, const, matrix):
+    """Topologically group all remaining products and XORs into runs.
+
+    An XOR has even level and a product odd. The level of each instruction
+    is the first level of that parity no earlier than either operand.
+    Within a level preserve the original program order. An operand may
+    therefore read a previous result of its own level. Each run starts with
+    a two-byte byte count. Empty levels still get headers.
+
+    The bit equality weights must be available before publicData runs.
+    Leave that prefix in place and keep its original tagged instruction ABI.
+    """
+    cut = max(bits) + 1
+    levels = defaultdict(list)
+    depth = [0] * cut
+    split = (cut - n) * 4
+    for i, (x, y) in enumerate(struct.iter_unpack(">HH", code[split:]), cut):
+        op, x = x >> 15, x & 32767
+        d = max(depth[x], depth[y])
+        if d % 2 != op:
+            d += 1
+        depth.append(d)
+        levels[d].append((i, x, y))
+
+    tape = bytearray(code[:split])
+    loc = {i: i for i in range(cut)}
+    for d in range(max(levels) + 1):
+        tape.extend(struct.pack(">H", 4 * len(levels[d])))
+        for i, x, y in levels[d]:
+            # Pre-add the register base, so the evaluator extracts an
+            # absolute memory address directly from each instruction.
+            tape.extend(struct.pack(">HH", REG_BASE + loc[x], REG_BASE + loc[y]))
+            loc[i] = len(loc)
+    assert len(loc) == n + len(code) // 4 and len(loc) + REG_BASE < 32768
+    assert len(tape) + 1 <= 24576
+    return bytes(tape), loc[const], loc[matrix]
+
+
+def grouped_loop():
+    """Unroll sixteen steps of a single opcode before updating cursors."""
+    width = 16
+
+    def run(op):
+        def step(i):
+            return f"""
+                {{
+                    let ins:=mload(add(start,{i * 4}))
+                    let x:=mload(and(shr(235,ins),0xfffe0))
+                    let y:=mload(and(shr(219,ins),0xfffe0))
+                    mstore(add(dst,{i * 32}),{op}(x,y))
+                }}"""
+
+        return f"""
+            {{
+                let limit:=shr(240,mload(start))
+                start:=add(start,2)
+                limit:=add(start,limit)
+                for {{}} lt(add(start,{width * 4 - 1}),limit) {{start:=add(start,{width * 4})}} {{
+                    {"".join(step(i) for i in range(width))}
+                    dst:=add(dst,{width * 32})
+                }}
+                for {{}} lt(start,limit) {{start:=add(start,4)}} {{
+                    {step(0)}
+                    dst:=add(dst,32)
+                }}
+            }}
+        """
+
+    return f"""
+        function grouped(start,end,dst) {{
+            for {{}} lt(start,end) {{}} {{
+                {run("xor")}
+                if eq(start,end) {{ break }}
+                {run("times")}
+            }}
+        }}
+    """
+
+
 def source():
     code, const, matrix, bits = program()
     n = compile_map()[0]
     lut, conversion = basis()
+    assert len(lut) == 256 * 64
+    slots = n + len(code) // 4
+    code, const, matrix = scheduled(code, n, bits, const, matrix)
     first = 4 * (max(bits) + 1 - n)
     # Each row of the nibble table handles four consecutive bit weights.
     # Input words are the LE64 slices of the canonical public fields.
@@ -220,6 +307,7 @@ contract P3NativeOrdinary {{
                     dst:=add(dst,32)
                 }}
             }}
+            {grouped_loop()}
             function publicData(tab,regs) {{
                 for {{let j:=0}} lt(j,16) {{j:=add(j,1)}} {{
                     let p:=add(tab,mul(j,512))
@@ -244,8 +332,9 @@ contract P3NativeOrdinary {{
                 }}
             }}
             let tab:=add(basisTable,32)
-            let regs:=mload(64)
-            let tape:=add(regs,{32 * (n + len(code) // 4)})
+            if gt(mload(64),{REG_BASE * 32}) {{ revert(0,0) }}
+            let regs:={REG_BASE * 32}
+            let tape:=add(regs,{32 * slots})
             extcodecopy(book,tape,1,{len(code)})
             mstore(regs,0)
             mstore(add(regs,32),1)
@@ -254,7 +343,7 @@ contract P3NativeOrdinary {{
             }}
             run(regs,tape,add(tape,{first}),add(regs,{n * 32}))
             publicData(tab,regs)
-            run(regs,add(tape,{first}),add(tape,{len(code)}),add(regs,{32 * (n + first // 4)}))
+            grouped(add(tape,{first}),add(tape,{len(code)}),add(regs,{32 * (n + first // 4)}))
             mstore(0,mload(add(regs,{const * 32})))
             mstore(32,mload(add(regs,{matrix * 32})))
             return(0,64)
@@ -389,6 +478,37 @@ def payload(u, v, gamma, public):
     return b"".join(x.to_bytes(24, "little") for x in [*u, *v, gamma]) + public
 
 
+def check_schedule():
+    """Reconstruct every symbolic slot ID from the deployed tape alone."""
+    tape, const, matrix, bits = program()
+    n = compile_map()[0]
+    new, left, right = scheduled(tape, n, bits, const, matrix)
+    cut = max(bits) + 1
+    off = 4 * (cut - n)
+    assert new[:off] == tape[:off]
+    addresses = list(range(cut))
+    expressions = {
+        (x >> 15, x & 32767, y): j
+        for j, (x, y) in enumerate(struct.iter_unpack(">HH", tape), n)
+    }
+    assert len(expressions) == len(tape) // 4
+    op = 0
+    while off < len(new):
+        (length,) = struct.unpack_from(">H", new, off)
+        off += 2
+        assert off + length <= len(new)
+        for x, y in struct.iter_unpack(">HH", new[off : off + length]):
+            assert min(x, y) >= REG_BASE
+            addresses.append(
+                expressions[op, addresses[x - REG_BASE], addresses[y - REG_BASE]]
+            )
+        op ^= 1
+        off += length
+    assert sorted(addresses) == list(range(n + len(tape) // 4))
+    assert (addresses[left], addresses[right]) == (const, matrix)
+    return len(new), len(tape) // 4, sum(i >> 7 for i in tape[::4])
+
+
 def test(code, meta=None, public=None):
     from random import Random
 
@@ -479,17 +599,17 @@ def test(code, meta=None, public=None):
                 v = words[22:28] + pick(j, 16) + [words[44]]
                 data = payload(words[:22], v, words[45], sample[-352:])
                 assert (view(data)[32:] == bytes(32)) == (j == START + i)
-        tape = program()[0]
+        size, operations, products = check_schedule()
         print("Boolean public, zero, copy and boundary controls passed")
         print(
             "deployment",
             int(setup["gasUsed"], 16),
             "tape",
-            len(tape),
+            size,
             "ops",
-            len(tape) // 4,
+            operations,
             "products",
-            sum(i >> 7 for i in tape[::4]),
+            products,
         )
 
 
