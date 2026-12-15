@@ -14,9 +14,9 @@
 use dsig_binfield::ext::{mul_add_slice, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
-use dsig_field::{Field, par};
+use dsig_field::par;
 use dsig_field::rng::XofRng;
-use dsig_field::sumcheck::{encode_round_evals, verify_rounds};
+use dsig_field::sumcheck::verify_rounds;
 use dsig_slab::binext_mul::SLOT_BIT_VARS;
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_slab::{Bits, Claim, CoProver, CoVerifier, Layout, SegId};
@@ -647,9 +647,6 @@ impl CoProver for UnifiedStepCo<'_> {
         let layout = table.layout;
         self.bind_header(layout, t)?;
 
-        let x2 = BinExt::domain_node(2);
-        let x3 = BinExt::domain_node(3);
-
         // 1. Merged ragged degree-3 outer sumcheck covering ALL word_regions and binext_regions!
         let k_w = self.spec.word_regions.len();
         let k_be = self.spec.binext_regions.len();
@@ -659,23 +656,11 @@ impl CoProver for UnifiedStepCo<'_> {
         let (outer, r_outer, word_finals, be_finals) = if k_total > 0 {
             let tau = t.challenge_exts(w_max);
             let alpha = t.challenge_ext();
-            let mut alpha_pow = Vec::with_capacity(k_total);
-            let mut cur = BinExt::ONE;
-            for _ in 0..k_total {
-                alpha_pow.push(cur);
-                cur *= alpha;
-            }
-            let mut suf_tau0 = vec![BinExt::ONE; w_max + 1];
-            for q in (0..w_max).rev() {
-                suf_tau0[q] = suf_tau0[q + 1] * (BinExt::ONE ^ tau[q]);
-            }
-
             // Prepare bit-packed word regions (`wm >= 6`) and BinExt regions (`wm >= 0`).
-            let mut packed_w: Vec<(usize, Vec<u64>, Vec<u64>, Vec<u64>)> = Vec::with_capacity(k_w);
+            let mut packed_w = Vec::with_capacity(k_w);
             for reg in &self.spec.word_regions {
                 let rv = reg.row_vars();
                 let lv = reg.lane_vars;
-                let wm = BIT_VARS + rv + lv;
                 let n_words = 1usize << (rv + lv);
                 let seg_words = table.segment(reg.seg);
                 let mut aw = vec![0u64; n_words];
@@ -695,10 +680,10 @@ impl CoProver for UnifiedStepCo<'_> {
                         cw[idx] = StructWordRegion::eval_lin(&row.c, seg_words, reg.word_vars, l);
                     }
                 }
-                packed_w.push((wm, aw, bw, cw));
+                packed_w.push([aw, bw, cw]);
             }
 
-            let mut active_be: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)> = Vec::with_capacity(k_be);
+            let mut active_be = Vec::with_capacity(k_be);
             for reg in &self.spec.binext_regions {
                 let rv = reg.row_vars();
                 let lv = reg.lane_vars;
@@ -716,326 +701,19 @@ impl CoProver for UnifiedStepCo<'_> {
                         c[idx] = RowBinExtRegion::eval_lin_words(&row.c, seg_words, reg.slot_vars, l);
                     }
                 }
-                active_be.push((wm, a, b, c));
+                active_be.push([a, b, c]);
             }
 
-            let mut word_finals = vec![[BinExt::ZERO; 3]; k_w];
-            let mut be_finals = vec![[BinExt::ZERO; 3]; k_be];
-
-            if w_max == 0 {
-                for mb in 0..k_be {
-                    be_finals[mb] = [active_be[mb].1[0], active_be[mb].2[0], active_be[mb].3[0]];
-                }
-                for fin in &be_finals {
-                    t.absorb_ext(LABEL_UNI_BE_FINALS, fin);
-                }
-                (Vec::new(), Vec::new(), word_finals, be_finals)
-            } else {
-                let fold_in_place = |v: &mut Vec<BinExt>, r: BinExt| {
-                    let h = v.len() / 2;
-                    for k in 0..h {
-                        let a = v[2 * k];
-                        let b = v[2 * k + 1];
-                        v[k] = a ^ (r * (a ^ b));
-                    }
-                    v.truncate(h);
-                    v.shrink_to_fit();
-                };
-
-                let mut finished_pref = BinExt::ZERO;
-                for mb in 0..k_be {
-                    if active_be[mb].0 == 0 {
-                        let (va, vb, vc) = (active_be[mb].1[0], active_be[mb].2[0], active_be[mb].3[0]);
-                        be_finals[mb] = [va, vb, vc];
-                        finished_pref ^= alpha_pow[k_w + mb] * ((va * vb) ^ vc);
-                        active_be[mb].1 = Vec::new();
-                        active_be[mb].2 = Vec::new();
-                        active_be[mb].3 = Vec::new();
-                    }
-                }
-
-                // Factored round-0 `eq_lo0 x eq_hi0` (`40 MiB` at `w_max = 26` instead of `2.68 GiB`!).
-                let lo_bits = w_max.min(BIT_VARS);
-                let lo_mask = (1usize << lo_bits) - 1;
-                let eq_lo0 = eq_table(&tau[..lo_bits]);
-                let eq_hi0 = eq_table(&tau[lo_bits..]);
-
-                let (mut s0, mut s1, mut s2, mut s3) = if finished_pref == BinExt::ZERO {
-                    (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO)
-                } else {
-                    let scale = finished_pref * suf_tau0[1];
-                    let one_plus_tau = BinExt::ONE ^ tau[0];
-                    (
-                        scale * one_plus_tau,
-                        BinExt::ZERO,
-                        scale * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2),
-                        scale * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3),
-                    )
-                };
-
-                if k_w > 0 {
-                    debug_assert_eq!(lo_bits, BIT_VARS);
-                    let lin_bit = |b0: usize, b1: usize, x: BinExt| -> BinExt {
-                        match (b0, b1) {
-                            (0, 0) => BinExt::ZERO,
-                            (1, 1) => BinExt::ONE,
-                            (0, 1) => x,
-                            _ => BinExt::ONE ^ x,
-                        }
-                    };
-                    let mut lut2 = [BinExt::ZERO; 64];
-                    let mut lut3 = [BinExt::ZERO; 64];
-                    for mask in 0..64usize {
-                        let (a0, a1) = (mask & 1, (mask >> 1) & 1);
-                        let (b0, b1) = ((mask >> 2) & 1, (mask >> 3) & 1);
-                        let (c0, c1) = ((mask >> 4) & 1, (mask >> 5) & 1);
-                        lut2[mask] = (lin_bit(a0, a1, x2) * lin_bit(b0, b1, x2)) ^ lin_bit(c0, c1, x2);
-                        lut3[mask] = (lin_bit(a0, a1, x3) * lin_bit(b0, b1, x3)) ^ lin_bit(c0, c1, x3);
-                    }
-                    for (m, (_, aw, bw, cw)) in packed_w.iter().enumerate() {
-                        let [m0, m1, m2, m3] = par::fold_range(
-                            aw.len(),
-                            512,
-                            || [BinExt::ZERO; 4],
-                            |mut acc, w_idx| {
-                                let (a, b, c) = (aw[w_idx], bw[w_idx], cw[w_idx]);
-                                if (a | b | c) != 0 {
-                                    let eh = eq_hi0[w_idx];
-                                    if eh != BinExt::ZERO {
-                                        let (mut w0, mut w1, mut w2, mut w3) =
-                                            (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO);
-                                        for p in 0..32usize {
-                                            let sh = p << 1;
-                                            let ap = ((a >> sh) & 3) as usize;
-                                            let bp = ((b >> sh) & 3) as usize;
-                                            let cp = ((c >> sh) & 3) as usize;
-                                            let idx = ap | (bp << 2) | (cp << 4);
-                                            if idx == 0 {
-                                                continue;
-                                            }
-                                            let (e0, e1) = (eq_lo0[2 * p], eq_lo0[2 * p + 1]);
-                                            if ((ap & bp ^ cp) & 1) != 0 {
-                                                w0 ^= e0;
-                                            }
-                                            if ((ap & bp ^ cp) & 2) != 0 {
-                                                w1 ^= e1;
-                                            }
-                                            let de = e0 ^ e1;
-                                            w2 ^= (e0 ^ (x2 * de)) * lut2[idx];
-                                            w3 ^= (e0 ^ (x3 * de)) * lut3[idx];
-                                        }
-                                        acc[0] ^= eh * w0;
-                                        acc[1] ^= eh * w1;
-                                        acc[2] ^= eh * w2;
-                                        acc[3] ^= eh * w3;
-                                    }
-                                }
-                                acc
-                            },
-                            |[a0, a1, a2, a3], [b0, b1, b2, b3]| [a0 ^ b0, a1 ^ b1, a2 ^ b2, a3 ^ b3],
-                        );
-                        let am = alpha_pow[m];
-                        s0 ^= am * m0;
-                        s1 ^= am * m1;
-                        s2 ^= am * m2;
-                        s3 ^= am * m3;
-                    }
-                }
-
-                for (mb, (_, a, b, c)) in active_be.iter().enumerate() {
-                    if a.is_empty() {
-                        continue;
-                    }
-                    let half = a.len() / 2;
-                    let [m0, m1, m2, m3] = par::fold_range(
-                        half,
-                        1024,
-                        || [BinExt::ZERO; 4],
-                        |mut acc, k| {
-                            let idx0 = 2 * k;
-                            let eh = eq_hi0[idx0 >> lo_bits];
-                            let lo = idx0 & lo_mask;
-                            let e0 = eh * eq_lo0[lo];
-                            let e1 = eh * eq_lo0[lo | 1];
-                            let (a0, a1) = (a[idx0], a[idx0 + 1]);
-                            let (b0, b1) = (b[idx0], b[idx0 + 1]);
-                            let (c0, c1) = (c[idx0], c[idx0 + 1]);
-                            acc[0] ^= e0 * ((a0 * b0) ^ c0);
-                            acc[1] ^= e1 * ((a1 * b1) ^ c1);
-                            let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
-                            acc[2] ^= (e0 ^ (x2 * de)) * (((a0 ^ (x2 * da)) * (b0 ^ (x2 * db))) ^ (c0 ^ (x2 * dc)));
-                            acc[3] ^= (e0 ^ (x3 * de)) * (((a0 ^ (x3 * da)) * (b0 ^ (x3 * db))) ^ (c0 ^ (x3 * dc)));
-                            acc
-                        },
-                        |[x0, x1, y2, y3], [z0, z1, w2, w3]| [x0 ^ z0, x1 ^ z1, y2 ^ w2, y3 ^ w3],
-                    );
-                    let am = alpha_pow[k_w + mb];
-                    s0 ^= am * m0;
-                    s1 ^= am * m1;
-                    s2 ^= am * m2;
-                    s3 ^= am * m3;
-                }
-
-                let mut outer = Vec::with_capacity(w_max);
-                let mut r_outer = Vec::with_capacity(w_max);
-                let msg0 = encode_round_evals(&[s0, s1, s2, s3]);
-                t.absorb_ext(LABEL_UNI_OUTER, &msg0);
-                let r0 = t.challenge_ext();
-                outer.push(msg0);
-                r_outer.push(r0);
-
-                let mut eq_pref = BinExt::ONE ^ tau[0] ^ r0;
-                finished_pref *= eq_pref * (BinExt::ONE ^ r0);
-
-                let eq_lo1 = fold(&eq_lo0, r0);
-                let half_lo = eq_lo1.len();
-                let mut e_tbl = vec![BinExt::ZERO; eq_hi0.len() * half_lo];
-                for (wi, &eh) in eq_hi0.iter().enumerate() {
-                    if eh != BinExt::ZERO {
-                        let base = wi * half_lo;
-                        for p in 0..half_lo {
-                            e_tbl[base + p] = eh * eq_lo1[p];
-                        }
-                    }
-                }
-                drop(eq_hi0);
-
-                let fold_pair = [BinExt::ZERO, BinExt::ONE ^ r0, r0, BinExt::ONE];
-                let mut active_w: Vec<(usize, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>)> = Vec::with_capacity(k_w);
-                for (wm, aw, bw, cw) in packed_w {
-                    let half = 1usize << (wm - 1);
-                    let mut a = vec![BinExt::ZERO; half];
-                    let mut b = vec![BinExt::ZERO; half];
-                    let mut c = vec![BinExt::ZERO; half];
-                    for w_idx in 0..aw.len() {
-                        let (av, bv, cv) = (aw[w_idx], bw[w_idx], cw[w_idx]);
-                        if (av | bv | cv) == 0 {
-                            continue;
-                        }
-                        let base = w_idx << 5;
-                        for p in 0..32usize {
-                            let sh = p << 1;
-                            a[base | p] = fold_pair[((av >> sh) & 3) as usize];
-                            b[base | p] = fold_pair[((bv >> sh) & 3) as usize];
-                            c[base | p] = fold_pair[((cv >> sh) & 3) as usize];
-                        }
-                    }
-                    active_w.push((wm, a, b, c));
-                }
-
-                for (mb, (wm, a, b, c)) in active_be.iter_mut().enumerate() {
-                    if a.is_empty() {
-                        continue;
-                    }
-                    fold_in_place(a, r0);
-                    fold_in_place(b, r0);
-                    fold_in_place(c, r0);
-                    if *wm == 1 {
-                        let (va, vb, vc) = (a[0], b[0], c[0]);
-                        be_finals[mb] = [va, vb, vc];
-                        finished_pref ^= alpha_pow[k_w + mb] * eq_pref * ((va * vb) ^ vc);
-                        *a = Vec::new();
-                        *b = Vec::new();
-                        *c = Vec::new();
-                    }
-                }
-
-                for round_idx in 1..w_max {
-                    let (mut rs0, mut rs1, mut rs2, mut rs3) = if finished_pref == BinExt::ZERO {
-                        (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO)
-                    } else {
-                        let scale = finished_pref * suf_tau0[round_idx + 1];
-                        let one_plus_tau = BinExt::ONE ^ tau[round_idx];
-                        (
-                            scale * one_plus_tau,
-                            BinExt::ZERO,
-                            scale * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2),
-                            scale * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3),
-                        )
-                    };
-
-                    for (idx, (_, a, b, c)) in active_w.iter().chain(&active_be).enumerate() {
-                        if a.is_empty() {
-                            continue;
-                        }
-                        let half = a.len() / 2;
-                        let [m0, m1, m2, m3] = par::fold_range(
-                            half,
-                            1024,
-                            || [BinExt::ZERO; 4],
-                            |mut acc, k| {
-                                let (e0, e1) = (e_tbl[2 * k], e_tbl[2 * k + 1]);
-                                let (a0, a1) = (a[2 * k], a[2 * k + 1]);
-                                let (b0, b1) = (b[2 * k], b[2 * k + 1]);
-                                let (c0, c1) = (c[2 * k], c[2 * k + 1]);
-                                acc[0] ^= e0 * ((a0 * b0) ^ c0);
-                                acc[1] ^= e1 * ((a1 * b1) ^ c1);
-                                let (de, da, db, dc) = (e0 ^ e1, a0 ^ a1, b0 ^ b1, c0 ^ c1);
-                                acc[2] ^= (e0 ^ (x2 * de)) * (((a0 ^ (x2 * da)) * (b0 ^ (x2 * db))) ^ (c0 ^ (x2 * dc)));
-                                acc[3] ^= (e0 ^ (x3 * de)) * (((a0 ^ (x3 * da)) * (b0 ^ (x3 * db))) ^ (c0 ^ (x3 * dc)));
-                                acc
-                            },
-                            |[x0, x1, y2, y3], [z0, z1, w2, w3]| [x0 ^ z0, x1 ^ z1, y2 ^ w2, y3 ^ w3],
-                        );
-                        let am = alpha_pow[idx];
-                        rs0 ^= am * m0;
-                        rs1 ^= am * m1;
-                        rs2 ^= am * m2;
-                        rs3 ^= am * m3;
-                    }
-
-                    let msg = encode_round_evals(&[rs0, rs1, rs2, rs3]);
-                    t.absorb_ext(LABEL_UNI_OUTER, &msg);
-                    let r = t.challenge_ext();
-                    outer.push(msg);
-                    r_outer.push(r);
-
-                    let eq_step = BinExt::ONE ^ tau[round_idx] ^ r;
-                    finished_pref *= eq_step * (BinExt::ONE ^ r);
-                    eq_pref *= eq_step;
-                    fold_in_place(&mut e_tbl, r);
-
-                    for (m, (wm, a, b, c)) in active_w.iter_mut().enumerate() {
-                        if a.is_empty() {
-                            continue;
-                        }
-                        fold_in_place(a, r);
-                        fold_in_place(b, r);
-                        fold_in_place(c, r);
-                        if *wm == round_idx + 1 {
-                            let (va, vb, vc) = (a[0], b[0], c[0]);
-                            word_finals[m] = [va, vb, vc];
-                            finished_pref ^= alpha_pow[m] * eq_pref * ((va * vb) ^ vc);
-                            *a = Vec::new();
-                            *b = Vec::new();
-                            *c = Vec::new();
-                        }
-                    }
-                    for (mb, (wm, a, b, c)) in active_be.iter_mut().enumerate() {
-                        if a.is_empty() {
-                            continue;
-                        }
-                        fold_in_place(a, r);
-                        fold_in_place(b, r);
-                        fold_in_place(c, r);
-                        if *wm == round_idx + 1 {
-                            let (va, vb, vc) = (a[0], b[0], c[0]);
-                            be_finals[mb] = [va, vb, vc];
-                            finished_pref ^= alpha_pow[k_w + mb] * eq_pref * ((va * vb) ^ vc);
-                            *a = Vec::new();
-                            *b = Vec::new();
-                            *c = Vec::new();
-                        }
-                    }
-                }
-                for fin in &word_finals {
-                    t.absorb_ext(LABEL_UNI_W_FINALS, fin);
-                }
-                for fin in &be_finals {
-                    t.absorb_ext(LABEL_UNI_BE_FINALS, fin);
-                }
-                (outer, r_outer, word_finals, be_finals)
+            let (rounds, point, mut word_finals) =
+                dsig_slab::word_ops::prove_mixed_zerocheck(&tau, alpha, packed_w, active_be, LABEL_UNI_OUTER, t);
+            let be_finals = word_finals.split_off(k_w);
+            for fin in &word_finals {
+                t.absorb_ext(LABEL_UNI_W_FINALS, fin);
             }
+            for fin in &be_finals {
+                t.absorb_ext(LABEL_UNI_BE_FINALS, fin);
+            }
+            (rounds, point, word_finals, be_finals)
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };

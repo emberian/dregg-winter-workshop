@@ -3580,6 +3580,42 @@ struct DenseRegion {
 }
 
 impl DenseRegion {
+    /// A field region starts dense at round zero. Compute its first
+    /// T1 directly, since no individual region claim is supplied and
+    /// the exact prover must also handle unsatisfied rows.
+    fn from_fields(tau: &[BinExt], tables: [Vec<BinExt>; 3]) -> Self {
+        let rows = 1usize << tau.len();
+        assert!(tables.iter().all(|v| v.len() == rows));
+        let mut dense = Self {
+            tables: DenseTables::Field(tables),
+            weight: DenseWeight::Eq { tau_rows: tau.to_vec(), k: BinExt::ONE },
+            round: 0,
+            u_claim: BinExt::ZERO,
+            cur_t: [BinExt::ZERO; 3],
+            msg: [BinExt::ZERO; 4],
+        };
+        if rows > 1 {
+            let DenseTables::Field([a, b, c]) = &dense.tables else { unreachable!() };
+            let (lo, hi) = Self::eq_factors(tau, 0);
+            let [t0, t1, tinf] = par::fold_range(
+                rows / 2, 1024, || [BinExt::ZERO; 3],
+                |mut acc, i| {
+                    let [j, k] = [2 * i, 2 * i + 1];
+                    if a[j] != BinExt::ZERO || a[k] != BinExt::ZERO || c[j] != BinExt::ZERO || c[k] != BinExt::ZERO {
+                        let weight = lo[i % lo.len()] * hi[i / lo.len()];
+                        acc[0] ^= weight * ((a[j] * b[j]) ^ c[j]);
+                        acc[1] ^= weight * ((a[k] * b[k]) ^ c[k]);
+                        acc[2] ^= weight * ((a[j] ^ a[k]) * (b[j] ^ b[k]));
+                    }
+                    acc
+                },
+                |x, y| core::array::from_fn(|i| x[i] ^ y[i]),
+            );
+            dense.set_eq_message(tau[0], BinExt::ONE, t0, t1, tinf);
+        }
+        dense
+    }
+
     /// The region after its bit rounds bound `rho`: `e = eq(tau_j, rho) e_row`.
     fn new(
         tau_j: &[BinExt],
@@ -3679,24 +3715,28 @@ impl DenseRegion {
                 } else {
                     self.direct_t1(tau_rows)
                 };
-                self.cur_t = [t0, t1, tinf];
-                let x2 = BinExt::domain_node(2);
-                let x3 = BinExt::domain_node(3);
-                let one_tau = BinExt::ONE ^ tau;
-                let dq = t0 ^ t1;
-                let q2 = t0 ^ dq.mul_node(2) ^ tinf.mul_node(6);
-                let q3 = q2 ^ dq;
-                self.msg = [
-                    *k * one_tau * t0,
-                    *k * tau * t1,
-                    *k * (one_tau ^ x2) * q2,
-                    *k * (one_tau ^ x3) * q3,
-                ];
+                self.set_eq_message(tau, *k, t0, t1, tinf);
             }
             DenseWeight::Table(_) => {
                 self.msg = sums;
             }
         }
+    }
+
+    fn set_eq_message(&mut self, tau: BinExt, k: BinExt, t0: BinExt, t1: BinExt, tinf: BinExt) {
+        self.cur_t = [t0, t1, tinf];
+        let x2 = BinExt::domain_node(2);
+        let x3 = BinExt::domain_node(3);
+        let one_tau = BinExt::ONE ^ tau;
+        let dq = t0 ^ t1;
+        let q2 = t0 ^ dq.mul_node(2) ^ tinf.mul_node(6);
+        let q3 = q2 ^ dq;
+        self.msg = [
+            k * one_tau * t0,
+            k * tau * t1,
+            k * (one_tau ^ x2) * q2,
+            k * (one_tau ^ x3) * q3,
+        ];
     }
 
     /// The pass over the packed words for the first dense round's sums (8-wide `WordBitMap::eval8`).
@@ -4216,104 +4256,137 @@ fn prove_outer_zerocheck(
     label: &[u8],
     tx: &mut Tx<'_>,
 ) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
-    let k_reg = regions.len();
-    assert!(k_reg >= 1 && w_max >= BIT_VARS && tau.len() == w_max);
-    let tau_j = &tau[..BIT_VARS];
+    assert_eq!(tau.len(), w_max);
+    prove_joint_outer(tau, regions, Vec::new(), label, tx)
+}
+
+/// Mixed ragged degree-three zerocheck. The packed regions contain
+/// little-endian Boolean bits in words; the field regions start dense.
+/// Each triple of equal-length power-of-two tables (A,B,C) contributes
+/// eq(tau,x) (A(x) B(x) + C(x)), scaled by successive powers of alpha in
+/// packed-then-field order. Missing high variables select the zero suffix.
+/// Returns the common messages, point and final triples in the same order.
+pub fn prove_mixed_zerocheck(
+    tau: &[BinExt],
+    alpha: BinExt,
+    words: Vec<[Vec<u64>; 3]>,
+    fields: Vec<[Vec<BinExt>; 3]>,
+    label: &[u8],
+    t: &mut BinTranscript,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
+    let mut power = BinExt::ONE;
+    let mut next = || {
+        let scale = power;
+        power *= alpha;
+        scale
+    };
+    let packed = words.into_iter().map(|[a_words, b_words, c_words]| {
+        let w_m = BIT_VARS + a_words.len().trailing_zeros() as usize;
+        OuterRegion { w_m, weight: next(), rows: RowWeight::Eq(tau[BIT_VARS..w_m].to_vec()), a_words, b_words, c_words }
+    }).collect();
+    let dense = fields.into_iter().map(|tables| (next(), tables)).collect();
+    prove_joint_outer(tau, packed, dense, label, &mut Tx::plain(t))
+}
+
+fn prove_joint_outer(
+    tau: &[BinExt],
+    regions: Vec<OuterRegion>,
+    fields: Vec<(BinExt, [Vec<BinExt>; 3])>,
+    label: &[u8],
+    tx: &mut Tx<'_>,
+) -> (Vec<Vec<BinExt>>, Vec<BinExt>, Vec<[BinExt; 3]>) {
+    let w_max = tau.len();
+    let k_words = regions.len();
+    let k_total = k_words + fields.len();
     let x2 = BinExt::domain_node(2);
     let x3 = BinExt::domain_node(3);
-    // `suf[u] = prod_{q = u .. W - 1} (1 + tau[q])`: the zero-suffix selector summed past `u`.
+    // Active regions omit the missing high variables; their pins contribute
+    // the suffix factor until they finish. A finished region contributes
+    // eq(tau_j, r_j) (1+r_j) for each remaining variable.
     let mut suf = vec![BinExt::ONE; w_max + 1];
     for q in (0..w_max).rev() {
         suf[q] = suf[q + 1] * (BinExt::ONE ^ tau[q]);
     }
-    let weights: Vec<BinExt> = regions.iter().map(|reg| reg.weight).collect();
-    let scale: Vec<BinExt> = regions.iter().map(|reg| reg.weight * suf[reg.w_m]).collect();
+    let mut finals = vec![[BinExt::ZERO; 3]; k_total];
+    let mut finished = BinExt::ZERO;
+    let mut active = Vec::with_capacity(k_total);
+    let mut finish = |m: usize, weight: BinExt, dense: &DenseRegion| {
+        let fin = dense.finals();
+        finals[m] = fin;
+        weight * dense.final_weight() * ((fin[0] * fin[1]) ^ fin[2])
+    };
+    for (i, (weight, tables)) in fields.into_iter().enumerate() {
+        let m = k_words + i;
+        let vars = tables[0].len().trailing_zeros() as usize;
+        let dense = DenseRegion::from_fields(&tau[..vars], tables);
+        if vars == 0 {
+            finished ^= finish(m, weight, &dense);
+        } else {
+            active.push((m, weight, weight * suf[vars], dense));
+        }
+    }
 
+    // While field regions bind the first six variables one by one, the
+    // packed regions answer the same challenges from 729 ternary sums.
     let mut acc = vec![BinExt::ZERO; TERN];
-    let mut region_accs = Vec::with_capacity(k_reg);
-    for (reg, &sc) in regions.iter().zip(&scale) {
-        assert!(reg.w_m >= BIT_VARS && reg.w_m <= w_max);
+    let mut packed = Vec::with_capacity(k_words);
+    for reg in regions {
         let words_m = 1usize << (reg.w_m - BIT_VARS);
         assert!(reg.a_words.len() == words_m && reg.b_words.len() == words_m && reg.c_words.len() == words_m);
         match &reg.rows {
             RowWeight::Eq(tau_rows) => assert_eq!(tau_rows.len(), reg.w_m - BIT_VARS),
             RowWeight::Table(e) => assert_eq!(e.len(), words_m),
         }
+        let scale = reg.weight * suf[reg.w_m];
         let reg_acc = bit_round_sums(&reg.rows, &reg.a_words, &reg.b_words, &reg.c_words);
-        for (x, &y) in acc.iter_mut().zip(&reg_acc) {
-            *x ^= sc * y;
-        }
-        region_accs.push(reg_acc);
+        mul_add_slice(scale, &reg_acc, &mut acc);
+        packed.push((reg, reg_acc));
     }
     let mut rounds = Vec::with_capacity(w_max);
     let mut challenges = Vec::with_capacity(w_max);
-    for _ in 0..BIT_VARS {
-        let msg = encode_round_evals(&bit_round_evals(&acc, tau_j, &challenges));
-        rounds.push(tx.send(label, &msg));
-        challenges.push(tx.draw_challenge());
-    }
-
-    // A finished region leaves `active`, and its `weight e (A B + C)` at its point joins
-    // `finished`, which later rounds extend by `eq(tau_q, r_q) (1 + r_q)`.
-    let mut finals = vec![[BinExt::ZERO; 3]; k_reg];
-    let mut finished = BinExt::ZERO;
-    let mut active: Vec<Option<(usize, DenseRegion)>> = Vec::with_capacity(k_reg);
-    for (m, (reg, reg_acc)) in regions.into_iter().zip(region_accs).enumerate() {
-        let u_claim = match &reg.rows {
-            RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
-            RowWeight::Table(_) => BinExt::ZERO,
-        };
-        let dense = DenseRegion::new(tau_j, &challenges, u_claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
-        if reg.w_m == BIT_VARS {
-            let fin = dense.finals();
-            finals[m] = fin;
-            finished ^= reg.weight * dense.final_weight() * ((fin[0] * fin[1]) ^ fin[2]);
-            active.push(None);
+    for round_idx in 0..w_max {
+        let mut sums = if packed.is_empty() {
+            [BinExt::ZERO; 4]
         } else {
-            active.push(Some((reg.w_m, dense)));
-        }
-    }
-
-    for round_idx in BIT_VARS..w_max {
-        let (mut s0, mut s1, mut s2, mut s3) = if finished == BinExt::ZERO {
-            (BinExt::ZERO, BinExt::ZERO, BinExt::ZERO, BinExt::ZERO)
-        } else {
-            let sc = finished * suf[round_idx + 1];
-            let one_plus_tau = BinExt::ONE ^ tau[round_idx];
-            (
-                sc * one_plus_tau,
-                BinExt::ZERO,
-                sc * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2),
-                sc * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3),
-            )
+            bit_round_evals(&acc, &tau[..BIT_VARS], &challenges)
         };
-        for (m, slot) in active.iter().enumerate() {
-            if let Some((_, dense)) = slot {
-                let [m0, m1, m2, m3] = dense.msg;
-                let am = scale[m];
-                s0 ^= am * m0;
-                s1 ^= am * m1;
-                s2 ^= am * m2;
-                s3 ^= am * m3;
+        let one_plus_tau = BinExt::ONE ^ tau[round_idx];
+        let scale = finished * suf[round_idx + 1];
+        sums[0] ^= scale * one_plus_tau;
+        sums[2] ^= scale * (one_plus_tau ^ x2) * (BinExt::ONE ^ x2);
+        sums[3] ^= scale * (one_plus_tau ^ x3) * (BinExt::ONE ^ x3);
+        for (_, _, scale, dense) in &active {
+            for (sum, value) in sums.iter_mut().zip(dense.msg) {
+                *sum ^= *scale * value;
             }
         }
-        let msg = encode_round_evals(&[s0, s1, s2, s3]);
+        let msg = encode_round_evals(&sums);
         rounds.push(tx.send(label, &msg));
         let r = tx.draw_challenge();
         challenges.push(r);
-
-        // Extend `finished` before adding the regions whose tables reach one entry now.
-        if finished != BinExt::ZERO {
-            finished *= (BinExt::ONE ^ tau[round_idx] ^ r) * (BinExt::ONE ^ r);
-        }
-        for (m, slot) in active.iter_mut().enumerate() {
-            let Some((w_m, dense)) = slot else { continue };
+        finished *= (one_plus_tau ^ r) * (BinExt::ONE ^ r);
+        active.retain_mut(|(m, weight, _, dense)| {
             dense.bind(r);
-            if round_idx + 1 == *w_m {
-                let fin = dense.finals();
-                finals[m] = fin;
-                finished ^= weights[m] * dense.final_weight() * ((fin[0] * fin[1]) ^ fin[2]);
-                *slot = None;
+            if dense.len() == 1 {
+                finished ^= finish(*m, *weight, dense);
+                false
+            } else {
+                true
+            }
+        });
+
+        if challenges.len() == BIT_VARS {
+            for (m, (reg, reg_acc)) in packed.drain(..).enumerate() {
+                let claim = match &reg.rows {
+                    RowWeight::Eq(_) => eval_bit_claim(&reg_acc, &challenges),
+                    RowWeight::Table(_) => BinExt::ZERO,
+                };
+                let dense = DenseRegion::new(&tau[..BIT_VARS], &challenges, claim, reg.rows, reg.a_words, reg.b_words, reg.c_words);
+                if reg.w_m == BIT_VARS {
+                    finished ^= finish(m, reg.weight, &dense);
+                } else {
+                    active.push((m, reg.weight, reg.weight * suf[reg.w_m], dense));
+                }
             }
         }
     }
@@ -6044,6 +6117,63 @@ mod tests {
             assert_eq!(ext[v], want, "v = {digits:?}");
             assert_eq!(lin[v], if digits.contains(&2) { 0 } else { want }, "v = {digits:?}");
         }
+    }
+
+    #[test]
+    fn mixed_zerocheck_matches_direct_cubic_rounds_and_draws() {
+        // Arbitrary A,B,C, including nonzero residuals. One field region
+        // finishes immediately, one in the middle of the packed prefix,
+        // and a third after the word rows. Exercise tau_j=0 as well.
+        use dsig_binfield::poly::mle_eval;
+        let mut rng = XofRng::from_seed([19; 32]);
+        let words: Vec<[Vec<u64>; 3]> = [1, 2].into_iter()
+            .map(|n| core::array::from_fn(|_| (0..n).map(|_| rng.next_u64()).collect())).collect();
+        let mut a = BinTranscript::new(b"mixed-outer");
+        let fields: Vec<[Vec<BinExt>; 3]> = [1, 4, 256].into_iter()
+            .map(|n| core::array::from_fn(|_| a.challenge_exts(n))).collect();
+        let mut tau = a.challenge_exts(8);
+        tau[1] = BinExt::ZERO;
+        let alpha = a.challenge_ext();
+        let mut b = a.clone();
+        let label = b"outer";
+        let (rounds, point, finals) = prove_mixed_zerocheck(&tau, alpha, words.clone(), fields.clone(), label, &mut a);
+        let mut tables: Vec<[Vec<BinExt>; 3]> = words.into_iter().map(|abc| abc.map(|v| {
+            (0..v.len() * 64).map(|i| BinExt::from_bit((v[i / 64] >> (i % 64)) & 1 != 0)).collect()
+        })).collect();
+        tables.extend(fields);
+        let at = |x: &[BinExt]| {
+            let mut scale = BinExt::ONE;
+            let mut sum = BinExt::ZERO;
+            for abc in &tables {
+                let vars = abc[0].len().trailing_zeros() as usize;
+                let [av, bv, cv] = abc.each_ref().map(|v| mle_eval(v, &x[..vars]));
+                sum ^= scale * eq_at_index(&x[vars..], 0) * (av * bv ^ cv);
+                scale *= alpha;
+            }
+            eq_eval(&tau, x) * sum
+        };
+        assert_eq!(rounds.len(), tau.len());
+        for (j, round) in rounds.iter().enumerate() {
+            let msg = [0, 2, 3].map(|node| {
+                let mut sum = BinExt::ZERO;
+                for high in 0usize..1 << (tau.len() - j - 1) {
+                    let mut x = point[..j].to_vec();
+                    x.push(BinExt::domain_node(node));
+                    x.extend((0..tau.len() - j - 1).map(|i| BinExt::from_bit((high >> i) & 1 != 0)));
+                    sum ^= at(&x);
+                }
+                sum
+            });
+            assert_eq!(round, &msg);
+            b.absorb_ext(label, &msg);
+            assert_eq!(point[j], b.challenge_ext());
+        }
+        assert_eq!(finals.len(), tables.len());
+        for (fin, abc) in finals.iter().zip(&tables) {
+            let vars = abc[0].len().trailing_zeros() as usize;
+            assert_eq!(*fin, abc.each_ref().map(|v| mle_eval(v, &point[..vars])));
+        }
+        assert_eq!(a.challenge_ext(), b.challenge_ext());
     }
 
     #[test]
