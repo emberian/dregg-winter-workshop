@@ -165,6 +165,20 @@ fn buy(
     let offer = worker.offer()?;
     let call = policy.request(client, offer)?;
     let response = worker.respond(call.nonce())?;
+    // Lose the successor's first reply before the buyer sees it. Only the
+    // pending journal entry may answer the original challenge on retry.
+    let response = if client.released() == 0 && client.chain().steps_taken() > 0 {
+        let digest = sha256(&[&response]);
+        drop(response);
+        let retry = worker.pending_response()?;
+        if sha256(&[&retry]) != digest {
+            return Err("replacement worker changed its pending response".into());
+        }
+        println!("recovered first successor reply before payment");
+        retry
+    } else {
+        response
+    };
     let (token, frame) = policy.fulfill(client, &call, response.clone())?;
     let pin = ExpectedCall::confirmed(policy, &call, *client.terms(), scope)?;
     evidence.archive.push(call.nonce(), offer, response)?;
