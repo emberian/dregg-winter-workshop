@@ -212,7 +212,8 @@ fn load(path: &str) -> Result<SemVmProgram> {
         SemVmProgram::from_lean_book_bytes(&std::fs::read(path)?).map_err(|e| format!("{e:?}"))?;
     if !matches!(
         base.name(),
-        "fixed_point_semvm_verifier" | "fixed_point_with_leaf_opening"
+        "fixed_point_semvm_verifier" | "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
+            | "fixed_point_with_upgrade_opening"
     ) {
         return Ok(base);
     }

@@ -206,9 +206,22 @@ mod chain_tests {
         let verifier = FixedPointVerifier::new(&leaf).unwrap();
         let prev = (n > 1).then(|| {
             let bytes = fs::read(&path).unwrap();
-            verifier
-                .verify_chain_receipt(&bytes, BUDGET, n - 1, state(0), state(n - 1))
+            // In the both-openings experiment the guest must check the
+            // predecessor PCS itself. Do not pre-verify it in this process.
+            // prove_step_zk still checks the public pins and records the prefix.
+            if crate::fixed_point_recursion::fixed_point_semvm_verifier_program()
                 .unwrap()
+                .name()
+                == "fixed_point_with_both_openings"
+            {
+                let p = verifier.decode_receipt(&bytes).unwrap();
+                assert_eq!((p.steps, p.pre_state, p.post_state), (n - 1, state(0), state(n - 1)));
+                p
+            } else {
+                verifier
+                    .verify_chain_receipt(&bytes, BUDGET, n - 1, state(0), state(n - 1))
+                    .unwrap()
+            }
         });
         let profile = BUDGET.node_zk_profile().unwrap();
         let exec = leaf

@@ -1,3 +1,4 @@
+import PanZk.Zkvm.FpRaggedCore
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.FixedPointSemVmVerifier
@@ -163,40 +164,128 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
 
 /-- Compile one native descriptor. The caller checks the descriptor
 digest against the native parameters, including tag and query count. -/
-def emit (dest : String) (r : Row) (pad : Nat) (linked : Bool := false) : IO Unit := do
+def emit (dest : String) (r : Row) (pad : Nat) (linked : Bool := false) (plansOnly : Bool := false) : IO Unit := do
   let p := txPlan r (.bound .merged) 1
   let sts := qpStages r p
   let name := s!"{dest}/q{r.bitVars}"
   IO.FS.createDirAll dest
   IO.FS.writeBinFile (name ++ ".txplan") (encodeTxPlan p)
   IO.FS.writeBinFile (name ++ ".qpplan") (encodeQpPlan p.arena r.powBits .merged true sts)
+  if plansOnly then return
   let book := openingBook r p pad
   let program := if linked then FpPcsLink.linked book (stmtCell p.arena sts.length) else book
   IO.FS.writeBinFile (name ++ ".sembook") (encodeSemBook program)
   IO.println s!"Emitted {name} for {r.queries} queries"
 
-/-- Register a single opening verifier for the sequential leaf. The
-predecessor remains a separate obligation. One opening invocation per
-shape lets the Shift(0) template start at its own first physical lane. -/
-def inlineLeaf (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
+/-- The last 2n mask slots belong exclusively to ClaimBatch. Walk
+backwards in the same packed coefficients that the opening hashes.
+The last c0 is the common batch scale. The preceding coprocessors still
+owe its exact power of λ. No division by ρ or λ is needed. -/
+def batchTail (rid : Nat) : SemSrc := SP.regionC rid "fp_batch_tail" 1 6 do
+  let one ← SP.const 1#64
+  let ptr ← SP.arg0
+  let left ← SP.arg1
+  let rhoCell ← SP.carryIn 0
+  let scale ← SP.extFromWords (← (List.range 5).mapM fun j => SP.carryIn (1+j))
+  let rho ← readVal one rhoCell
+  let (c0,c2,prev) ← FpBank.batchPadCoefficients scale rho
+  let actual ← arenaWordsDyn one ptr 10
+  SP.trapIf (← neqWords actual ((← SP.extToWords c0) ++ (← SP.extToWords c2)))
+  let more ← SP.ltu one left
+  SP.callNext more (← SP.const (BitVec.ofNat 64 rid)) (← SP.subK ptr 10#64)
+    (← SP.sub left one) ([← SP.subK rhoCell 3#64] ++ (← SP.extToWords prev))
+
+structure Route where
+  parent : Bool
+  width : Nat
+  start : Nat
+  stmt : Nat
+  pad : Nat
+  fcCell : Nat
+  bankOffset : Nat
+  coeffOffset : Nat
+
+/-- Read the selected program's own pFC and bank header, using exactly
+the relocation applied by FpPcsLink. No extra address advice. -/
+def checkTail (route : Route) (tailId en : Nat)
+    (v : FixedPointSemVmVerifier.OpeningView) : SP Unit := do
+  let (_, fc) ← SP.consRead en (← addC v.base route.fcCell)
+  let bank ← addC (← SP.add v.base fc) route.bankOffset
+  let (_, count) ← SP.consRead en (← addC bank 2)
+  SP.trapIf (← SP.and en (← orAll [
+    ← neqWords [count, v.padBits] [v.masks, ← SP.const (BitVec.ofNat 64 route.pad)],
+    ← SP.neZero (← SP.shr count 32), ← SP.ltu count (← SP.shl v.bits 1)]))
+  let coeff ← addC bank route.coeffOffset
+  let endWord ← SP.add (← SP.shl coeff 1) (← mul5SP count)
+  let last ← SP.subK endWord 10#64
+  let scale ← arenaWordsDyn en last 5
+  let lambdaCell ← idx3 v.rhoCell v.bits
+  let lambda ← readVal en lambdaCell
+  -- The entry has earlier queries, so the batch exponent is positive.
+  SP.trapIf (← SP.and en (← SP.xor (← extNonZero lambda)
+    (← extNonZero (← SP.extFromWords scale))))
+  let _ ← SP.callC en (← SP.const (BitVec.ofNat 64 tailId)) last v.bits
+    ([← SP.subK lambdaCell 3#64] ++ scale)
+  pure ()
+
+/-- Each child role has its own relocated regions, since the Shift(0)
+transcript must start at the first physical lane. With predecessor rows
+registered, every sequential child must select exactly one checked route.
+The leaf-only control keeps the native predecessor check. -/
+def inlineBook (leaf : Row) (parents : List Row) (upgradeCmd : Option Nat := none) : SemBook := Id.run do
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
-  let offset := parent.srcs.length
-  let dc := stmtCell p.arena r.folds.length
-  let check : FixedPointSemVmVerifier.OpeningCheck := fun mode recFlag base ordinary acc => do
+  let mut regions := parent.srcs
+  let mut plans : List Route := []
+  for (isParent, r) in (false, leaf) :: parents.map (true, ·) do
+    let p := txPlan r (.bound .merged) 1
+    let start := regions.length
+    let pad := Nat.log2 (r.queries + 1) + 1
+    let child := openingBook r p pad
+    let fs := fcShape r p
+    let fd := fdShape r p
+    let la : AdvLay := ⟨2 ^ (fs.fv + fs.lir), fd.K⟩
+    plans := ⟨isParent, r.bitVars, start, stmtCell p.arena r.folds.length, pad,
+      qpHdr p.arena + 4 * r.folds.length, la.fe + 3, 6 + 3 * chunks fd * chunkSize fd⟩ :: plans
+    regions := regions ++ FpPcsLink.relocate start child
+  let routes := plans
+  let tailId := regions.length
+  let check : FixedPointSemVmVerifier.OpeningCheck := fun v ordinary acc => do
+    let base := v.base
     let z ← SP.const 0#64
     let two ← SP.const 2#64
-    let leaf ← SP.and (← SP.bit0 mode) (← SP.isZero recFlag)
-    SP.trapIf (← SP.or (← SP.and (← SP.isZero leaf) (← SP.neZero base))
-      (← SP.and leaf (← SP.ltu base two)))
-    let (d0,d1,d2,d3) ← SP.hashRead leaf (← SP.sub base two)
-    let _ ← FpPcsLink.checkBound offset dc leaf base ordinary (d0,d1,d2,d3)
+    let leafRole ← SP.isZero v.recursive
+    let parentRole ← SP.bit0 v.recursive
+    let chain ← SP.bit0 v.mode
+    let enabled ← if parents.isEmpty then SP.and chain leafRole else pure chain
+    -- Validate the relocation before following pFC from its header.
+    SP.trapIf (← orAll [← SP.bit0 base, ← SP.neZero (← SP.shr base 32),
+      ← SP.and (← SP.isZero enabled) (← SP.neZero base),
+      ← SP.and enabled (← SP.ltu base two)])
+    let (d0,d1,d2,d3) ← SP.hashRead enabled (← SP.sub base two)
+    let mut matched := z
+    for route in routes do
+      let role := if route.parent then parentRole else leafRole
+      let sameWidth ← SP.eq v.bits (← SP.const (BitVec.ofNat 64 route.width))
+      let active ← SP.and enabled (← SP.and role sameWidth)
+      checkTail route tailId active v
+      let _ ← FpPcsLink.checkBound route.start route.stmt active base ordinary (d0,d1,d2,d3)
+      matched ← SP.add matched active
+    SP.trapIf (← SP.neZero (← SP.xor enabled matched))
     let extended ← FixedPointSemVmVerifier.ts12Al (acc.getD 0 z) (acc.getD 1 z)
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
-    (List.range 4).mapM fun j => SP.mux leaf (extended.getD j z) (acc.getD j z)
-  let srcs := parent.srcs.set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check))
-  { parent with
-    name := "fixed_point_with_leaf_opening"
-    srcs := srcs ++ FpPcsLink.relocate offset (openingBook r p pad) }
+    (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
+  return { parent with
+    name := if upgradeCmd.isSome then "fixed_point_with_upgrade_opening" else
+      if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
+    srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) upgradeCmd) }
+
+def parseRow (bits queries : String) : IO Row := do
+  let some n := bits.toNat? | throw (IO.userError "invalid bit_vars")
+  let some q := queries.toNat? | throw (IO.userError "invalid queries")
+  unless 20 ≤ n && n ≤ 40 && 0 < q && q ≤ 1024 do
+    throw (IO.userError "expected 20..40 bits and 1..1024 queries")
+  let some r := shippedRow n .qrom128 | throw (IO.userError "missing base row")
+  return {r with queries := q}
 
 end PanZk.Zkvm.FpPcs
 
@@ -206,21 +295,32 @@ For the sequential counter leaf run from panzk/lean with
 The Rust harness checks the plan against the concrete opening.
 The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
+  if args.head? == some "--upgrade" then
+    let [_, dest] := args | throw (IO.userError "expected --upgrade directory")
+    -- UpgradeCode::FLOOR_CODE.pack_cmd(true), checked independently in Rust.
+    let row ← PanZk.Zkvm.FpPcs.parseRow "31" "186"
+    PanZk.Zkvm.FpPcs.emit dest row 8 false true
+    let book := PanZk.Zkvm.FpPcs.inlineBook row [] (some 67174913)
+    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
+    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
+    return
   let linked := args.head? == some "--linked"
   let integrated := args.head? == some "--inline"
-  let [dest, bits, queries] := if linked || integrated then args.tail else args
-    | throw (IO.userError "expected [--linked|--inline] output directory, bit_vars and queries")
-  let some n := bits.toNat? | throw (IO.userError "invalid bit_vars")
-  let some q := queries.toNat? | throw (IO.userError "invalid queries")
-  unless 20 ≤ n && n ≤ 40 && 0 < q && q ≤ 1024 do
-    throw (IO.userError "expected 20..40 bits and 1..1024 queries")
-  let some r := PanZk.Zkvm.SemVmTranscript.shippedRow n .qrom128
-    | throw (IO.userError "missing base row")
-  let row := {r with queries := q}
-  let pad := Nat.log2 (q + 1) + 1
-  PanZk.Zkvm.FpPcs.emit dest row pad linked
+  let dest :: bits :: queries :: extra := if linked || integrated then args.tail else args
+    | throw (IO.userError "expected [--linked|--inline] directory bits queries [parentBits/queries ...]")
+  unless integrated || extra.isEmpty do
+    throw (IO.userError "predecessor rows require --inline")
+  let row ← PanZk.Zkvm.FpPcs.parseRow bits queries
+  let mut parents : List Dsig.ConcreteSecurity.BinPcsPlan.Row := []
+  for pair in extra do
+    let [b,q] := pair.splitOn "/" | throw (IO.userError "expected parentBits/queries")
+    let r ← PanZk.Zkvm.FpPcs.parseRow b q
+    if r.bitVars == row.bitVars || parents.any (fun prev => prev.bitVars == r.bitVars) then
+      throw (IO.userError "duplicate opening width")
+    parents := parents ++ [r]
+  for r in row :: parents do
+    PanZk.Zkvm.FpPcs.emit dest r (Nat.log2 (r.queries + 1) + 1) linked (integrated && !extra.isEmpty)
   if integrated then
-    let p := PanZk.Zkvm.SemVmTranscript.txPlan row (.bound .merged) 1
-    let book := PanZk.Zkvm.FpPcs.inlineLeaf row p pad
+    let book := PanZk.Zkvm.FpPcs.inlineBook row parents
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
-    IO.println s!"Emitted fp_with_leaf.sembook with {book.srcs.length} regions"
+    IO.println s!"Emitted {book.name} with {book.srcs.length} regions"

@@ -341,7 +341,7 @@ fn uniform_counter_child_opening() {
     result.unwrap();
 }
 
-/// Reopen just the public two-step receipt in a fresh process. Neither
+/// Reopen just the public sequential receipt in a fresh process. Neither
 /// the opening arena nor the producer's transcript plans are required.
 #[test]
 #[ignore = "requires a two-step DWW_FP_PCS_RECEIPT fixture"]
@@ -356,8 +356,9 @@ fn reopen_inline_counter_receipt() {
     let v = FixedPointVerifier::new(&leaf).unwrap();
     let budget = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M;
     let first = [0, 17, 23, 41];
-    let last = [2, 17, 23, 41];
-    let result = v.verify_chain_receipt(&bytes, budget, 2, first, last);
+    let steps = std::env::var("DWW_FP_PCS_STEPS").map_or(2, |n| n.parse::<u64>().unwrap());
+    let last = [steps, 17, 23, 41];
+    let result = v.verify_chain_receipt(&bytes, budget, steps, first, last);
     if std::env::var_os("DWW_FP_PCS_INLINE").is_none() {
         assert!(
             result.is_err(),
@@ -376,11 +377,11 @@ fn reopen_inline_counter_receipt() {
     );
     assert_eq!(v.encode_receipt(&root).unwrap(), bytes);
     assert!(
-        v.verify_chain_receipt(&bytes, budget, 1, first, last)
+        v.verify_chain_receipt(&bytes, budget, steps + 1, first, last)
             .is_err()
     );
     assert!(
-        v.verify_chain_receipt(&bytes, budget, 2, first, [3, 17, 23, 41])
+        v.verify_chain_receipt(&bytes, budget, steps, first, [steps + 1, 17, 23, 41])
             .is_err()
     );
 }
