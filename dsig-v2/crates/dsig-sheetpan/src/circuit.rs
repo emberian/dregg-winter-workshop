@@ -63,7 +63,7 @@ use crate::structured::{
     StructWordLin, StructWordRegion, StructWordTerm,
 };
 use crate::transcript_tape::{ConstWordsTable, SqueezeCheckSpec, TranscriptCheckSpec};
-use crate::transition::TransitionPorts;
+use crate::transition::{HashPort, TransitionPorts};
 use crate::unified::UnifiedStepSpec;
 use crate::vm::{EvalVmGeometry, EvalVmProgram, SlotId, VmAssertRange, VmLaneBank};
 
@@ -74,6 +74,8 @@ pub struct StepVk {
     pub segs: StepSegs,
     pub pcs_params: BinPcsParams,
     pub batch_sys: WordSystem,
+    pub(crate) application_hashes: Vec<HashPort>,
+    pub(crate) application_lanes: usize,
     pub keccak_co: KeccakCo,
     pub canopy_co: SelfShoutCo,
     pub slots: ParentSlots,
@@ -362,13 +364,13 @@ impl StepVk {
     /// Freeze application gates and state links before compiling the parent
     /// verifier. The application digest enters the transcript constants
     /// hashed in P_PROG. The links enter the independently hashed spec.
-    pub(crate) fn build_application(application: Option<(WordSystem, &TransitionPorts)>) -> Result<Self, StepError> {
+    pub(crate) fn build_application(application: Option<(WordSystem, &TransitionPorts, &[HashPort])>) -> Result<Self, StepError> {
         let (layout, segs) = build_step_layout();
         let pcs_params = build_step_pcs_params();
         let (keccak_co, canopy_co) = verifier_coprocessors(&layout, &segs);
-        let (batch_sys, ports) = match application {
-            Some((sys, ports)) => (sys, Some(ports)),
-            None => (crate::receipt_step::receipt_slot_word_system(), None),
+        let (batch_sys, ports, hashes) = match application {
+            Some((sys, ports, hashes)) => (sys, Some(ports), hashes),
+            None => (crate::receipt_step::receipt_slot_word_system(), None, &[][..]),
         };
         let lane_vars = 12 - batch_sys.transparent_word_vars();
         let slots = ParentSlots::for_batch(lane_vars);
@@ -452,7 +454,8 @@ impl StepVk {
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
 
-        let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes);
+        let application_lanes = ports.map_or(0, |p| p.lanes);
+        let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, hashes.len() * application_lanes);
 
         // 4. Build ALL 10 `RowBinExtRegion`s (`fold0`, `alg_main`, `alg_aux`, `keccak_gkr` KA/KB, `keccak_gkr_vm`, `canopy_vm`, `alg_vm1..3`).
         let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
@@ -460,6 +463,35 @@ impl StepVk {
         // 5. Build ALL `LinkRangeRule`s and `LinkTripleRule`s (squeezed words handled by `SqueezeCheckSpec`!).
         let (link_ranges, link_triples) =
             build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, ports);
+
+        let mut link_ranges = link_ranges;
+        // Each port owns a consecutive array of permutation slots. The
+        // unified verifier and its recursively compiled copy both consume
+        // these links. Bind the entire unused message suffix to zero.
+        for (index, port) in hashes.iter().enumerate() {
+            let base = (kp.k_rcpt_b0 + index * application_lanes) * 32;
+            for (offset, pairs) in [
+                (0, port.input.iter().copied().zip(0..8).collect()),
+                (STEP_KECCAK_INSTANCES * 32, port.output.iter().copied().zip(0..4).collect()),
+            ] {
+                link_ranges.push(LinkRangeRule {
+                    src_seg: segs.batch, src_word_base: 0, src_stride_log: 12 - lane_vars,
+                    dst_seg: segs.keccak, dst_word_base: base + offset, dst_stride_log: 5,
+                    count: application_lanes, word_pairs: pairs,
+                });
+            }
+        }
+        for i in (0..hashes.len() * application_lanes).step_by(4) {
+            let n = (hashes.len() * application_lanes - i).min(4);
+            link_ranges.push(LinkRangeRule {
+                src_seg: segs.words, src_word_base: SW_CTRL_LANE * 32 + CTRL_ZERO_WORD, src_stride_log: 0,
+                dst_seg: segs.keccak, dst_word_base: (kp.k_rcpt_b0 + i) * 32, dst_stride_log: 0,
+                count: 1, word_pairs: (0..n).flat_map(|j| (9..16).map(move |w| (0,j*32+w))).collect(),
+            });
+        }
+        if link_ranges.len() > 1 << STEP_MIN_LINK_DIMS[0] {
+            return Err(StepError::BadStatement("application hash links exceed recursive capacity"));
+        }
 
         // 6. Build `dynamic_positions` (the 17 `u64` words of `self_stmt.to_words()` in `SW_SELF_WORDS_LANE`).
         let sw_start = layout.word_range(segs.words).start;
@@ -550,6 +582,8 @@ impl StepVk {
             segs,
             pcs_params,
             batch_sys,
+            application_hashes: hashes.to_vec(),
+            application_lanes,
             keccak_co,
             canopy_co,
             slots,
@@ -604,6 +638,7 @@ fn build_word_regions(
     subs: &Subspaces,
     const_words_len: usize,
     pw_lanes: usize,
+    application_hashes: usize,
 ) -> Vec<StructWordRegion> {
     let q = STEP_Q;
     let out_off = STEP_KECCAK_INSTANCES as i32; // Shift from Input lane `p` to Output lane `16384 + p`.
@@ -651,7 +686,12 @@ fn build_word_regions(
         StructWordLin::same(15).with_const(DOMAIN_NODE as u64),
     );
     // Receipt chain 3-block RFC 9861 `TurboSHAKE256` absorb (`2` rows on `k_rcpt_b2`).
-    {
+    if application_hashes != 0 {
+        // The unconditional zero-capacity checks above include all b0
+        // positions. These two rows replace the unused receipt trailer.
+        k_reg.push_xor(kp.k_rcpt_b0, application_hashes, StructWordLin::same(8).with_const(0x1f));
+        k_reg.push_xor(kp.k_rcpt_b0, application_hashes, StructWordLin::same(16).with_const(1 << 63));
+    } else {
         let d_rcpt = out_off + (kp.k_rcpt_b1 as i32) - (kp.k_rcpt_b2 as i32);
         k_reg.push_xor(
             kp.k_rcpt_b2,
@@ -2330,8 +2370,8 @@ pub(crate) fn synthesize_absorbed(
     synthesize_application(vk, stmt, prev_state, slots.as_flattened(), Some(&openings), parent_opt)
 }
 
-/// Both applications use the identical recursive verifier and PCS. The
-/// general word circuit leaves the receipt hash lanes on canonical padding.
+/// The receipt API also requests local witness diagnostics. Registered
+/// transitions only fill the table. Their proof verifier checks satisfaction.
 pub(crate) fn synthesize_application(
     vk: &StepVk,
     stmt: &StepStmt,
@@ -2352,11 +2392,11 @@ pub(crate) fn synthesize_application(
         &owned_dummy
     } else {
         let p = parent_opt.ok_or(StepError::BadParent("height >= 1 requires parent proof"))?;
-        if p.stmt.step_vk_digest != stmt.step_vk_digest
+        if openings.is_some() && (p.stmt.step_vk_digest != stmt.step_vk_digest
             || p.stmt.genesis_state != stmt.genesis_state
             || p.stmt.current_state != *prev_state
             || p.stmt.height.checked_add(1) != Some(stmt.height)
-            || p.stmt.total_txs.checked_add(BATCH_LANES as u64) != Some(stmt.total_txs)
+            || p.stmt.total_txs.checked_add(BATCH_LANES as u64) != Some(stmt.total_txs))
         {
             return Err(StepError::BadParent("parent statement chaining mismatch"));
         }
@@ -2679,6 +2719,12 @@ pub(crate) fn synthesize_application(
         (k_in[kp.k_rcpt_b1 + l], k_out[kp.k_rcpt_b1 + l]) = p1;
         (k_in[kp.k_rcpt_b2 + l], k_out[kp.k_rcpt_b2 + l]) = p2;
     }
+    for (index, hash) in vk.application_hashes.iter().enumerate() {
+        for (lane, row) in batch.chunks_exact(vk.batch_sys.word_count).take(vk.application_lanes).enumerate() {
+            let slot = kp.k_rcpt_b0 + index * vk.application_lanes + lane;
+            (k_in[slot], k_out[slot]) = hash.permutation(row);
+        }
+    }
     words[layout.word_range(segs.keccak)].copy_from_slice(&dsig_keccak_gkr::stacked_boundary_words(&k_in, &k_out));
 
     // 7. Fill `canopy` arena (`CW` planar + `Canopy0` + `Canopy1` + `P_w || const_pool`) AND `canopy_q`!
@@ -2772,14 +2818,16 @@ pub(crate) fn synthesize_application(
             }
             cq_queries[CANOPY_Q_TAIL_BASES[0] + q] = (CANOPY1_ARENA_BASE + (top1s[q] << 3) + 5, m1_top_digests[q][5]);
         }
-        // Verify every `canopy_q` lookup matches the committed `canopy` arena (`SelfShoutCo` witness consistency!).
-        let arena_w = &words[layout.word_range(segs.canopy)];
-        for (q_idx, &(addr, val)) in cq_queries.iter().enumerate() {
-            if arena_w[addr] != val {
-                return Err(StepError::WitnessCheck(format!(
-                    "canopy SelfShout lookup[{q_idx}] mismatch at addr={addr}: {val:#x} != {:#x}",
-                    arena_w[addr]
-                )));
+        if openings.is_some() {
+            // Verify every `canopy_q` lookup matches the committed `canopy` arena (`SelfShoutCo` witness consistency!).
+            let arena_w = &words[layout.word_range(segs.canopy)];
+            for (q_idx, &(addr, val)) in cq_queries.iter().enumerate() {
+                if arena_w[addr] != val {
+                    return Err(StepError::WitnessCheck(format!(
+                        "canopy SelfShout lookup[{q_idx}] mismatch at addr={addr}: {val:#x} != {:#x}",
+                        arena_w[addr]
+                    )));
+                }
             }
         }
         vk.canopy_co.fill_queries(layout, &cq_queries, &mut words);
@@ -3178,11 +3226,11 @@ pub(crate) fn synthesize_application(
         }
     }
 
-    // 15. Verify full local witness satisfaction before returning!
-    let self_w = stmt.to_words();
-    vk.spec
-        .check_witness(&Bits { layout, words: &words }, &self_w)
-        .map_err(StepError::WitnessCheck)?;
+    if openings.is_some() {
+        vk.spec
+            .check_witness(&Bits { layout, words: &words }, &stmt.to_words())
+            .map_err(StepError::WitnessCheck)?;
+    }
 
     Ok(words)
 }
@@ -3492,7 +3540,7 @@ mod tests {
         let kp = KeccakPlan::build(t_calls, n_prog);
         let subs = Subspaces::coset(STEP_D0, STEP_WORD_VARS + 1);
         let g0_invs = subspace_g0_invs(STEP_D0, STEP_WORD_VARS + 1);
-        let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes);
+        let word_regions = build_word_regions(&segs, &kp, &subs, const_words_len, pw_lanes, 0);
         let binext_regions = build_binext_regions(&segs, &slots, &gadgets, &geom, &subs, &g0_invs);
         let (link_ranges, link_triples) = build_links(&segs, &slots, &gadgets, &geom, &kp, const_words_len, pw_words, None);
         let spec = UnifiedStepSpec {

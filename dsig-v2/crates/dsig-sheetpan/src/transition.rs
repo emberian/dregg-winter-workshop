@@ -47,6 +47,27 @@ pub struct TransitionCapacity {
     pub assertions: Capacity,
 }
 
+/// One always-active TurboSHAKE12 hash in each linked application lane.
+/// The registered indices select eight message words and four result words.
+/// Domain, final rate bit and zero capacity are constraints of the parent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct HashPort {
+    pub input: [usize; 8],
+    pub output: [usize; 4],
+}
+
+impl HashPort {
+    pub(crate) fn permutation(&self, lane: &[u64]) -> ([u64; 25], [u64; 25]) {
+        let mut state = [0; 25];
+        state[..8].copy_from_slice(&self.input.map(|i| lane[i]));
+        state[8] = 0x1f;
+        state[16] = 1 << 63;
+        let mut out = state;
+        dsig_field::keccak::keccak_p(&mut out, 12);
+        (state, out)
+    }
+}
+
 /// State wires can overlap, for example to carry a read-only parameter.
 #[derive(Clone, Copy, Debug)]
 pub struct TransitionPorts {
@@ -158,7 +179,30 @@ impl Transition {
 
     /// Compile a locally registered, flat WPRG. Smaller programs receive
     /// zero rows and unused words to preserve the parent's sumcheck shape.
-    pub fn new(mut system: WordSystem, ports: TransitionPorts) -> Result<Self, StepError> {
+    pub fn new(system: WordSystem, ports: TransitionPorts) -> Result<Self, StepError> {
+        Self::with_hashes(system, ports, &[])
+    }
+
+    /// Register constrained one-block hashes. Applications reuse the
+    /// receipt slots of the existing recursive Keccak proof. No new
+    /// coprocessor, public input or variable-length verifier schedule.
+    pub fn with_hashes(
+        mut system: WordSystem,
+        ports: TransitionPorts,
+        hashes: &[HashPort],
+    ) -> Result<Self, StepError> {
+        if hashes.len().saturating_mul(ports.lanes) > crate::circuit_layout::RECEIPT_PERMS
+            || hashes.iter().any(|h| {
+                h.input
+                    .iter()
+                    .chain(&h.output)
+                    .any(|&i| i >= system.word_count)
+            })
+        {
+            return Err(StepError::BadStatement(
+                "invalid application hash placement",
+            ));
+        }
         if !(1..=BATCH_WORDS).contains(&system.word_count)
             || !system.blocks.is_empty()
             || !(1..=BATCH_WORDS / 2).contains(&system.flat_num_rows())
@@ -186,7 +230,7 @@ impl Transition {
         while system.num_rows() < width / 2 {
             system.push_lin(&WordLin::zero(), &WordLin::zero(), &WordLin::zero());
         }
-        let vk = StepVk::build_application(Some((system, &ports)))?;
+        let vk = StepVk::build_application(Some((system, &ports, hashes)))?;
         Ok(Self { vk, ports })
     }
 
@@ -272,18 +316,65 @@ impl Transition {
         steps: u64,
         expected: State,
     ) -> Result<VerifiedTransition, StepError> {
-        let stmt = self.statement(initial, steps, expected)?;
-        let proof = SheetpanStepProof::from_bytes(bytes).ok_or(StepError::Codec)?;
-        if proof.stmt != stmt {
+        let proof = Self::decode(bytes)?;
+        if proof.stmt != self.statement(initial, steps, expected)? {
             return Err(StepError::BadStatement(
                 "transition scope, count or state mismatch",
             ));
         }
+        verify_sheetpan_step(&self.vk, &proof)?;
+        Ok(VerifiedTransition { proof, steps })
+    }
+
+    // Framing only. A decoded witness does not constitute acceptance.
+    fn decode(bytes: &[u8]) -> Result<SheetpanStepProof, StepError> {
+        let proof = SheetpanStepProof::from_bytes(bytes).ok_or(StepError::Codec)?;
         if proof.to_bytes() != bytes {
             return Err(StepError::Codec);
         }
-        verify_sheetpan_step(&self.vk, &proof)?;
-        Ok(VerifiedTransition { proof, steps })
+        Ok(proof)
+    }
+
+    /// Upper bound including both extension canopies. The fixed transcript
+    /// skeleton comes from the same schedule compiled into the parent. Each
+    /// stage has at most Q complete fibers and one sibling per level per
+    /// query. Merging paths and eliding folded symbols can only save bytes.
+    pub fn receipt_bound(&self) -> usize {
+        let parent = crate::circuit_layout::genesis_dummy_for_batch(
+            self.key_digest(),
+            self.vk.slots.batch_tau_l.len(),
+        );
+        let mut skeleton = SheetpanStepProof {
+            stmt: parent.stmt,
+            opening: parent.opening,
+            batch: parent.batch,
+            keccak: parent.keccak,
+            canopy: parent.canopy,
+            unified: parent.unified,
+            canopies: parent.canopies,
+        };
+        for o in &mut skeleton.opening.pcs.openings {
+            o.base_fibers.clear();
+            o.ext_fibers.clear();
+            o.siblings.clear();
+        }
+        let p = &self.vk.pcs_params;
+        skeleton.to_bytes().len()
+            + p.queries
+                * p.fold_schedule
+                    .iter()
+                    .zip(p.stage_leaf_bits())
+                    .enumerate()
+                    .map(|(i, (&fold, height))| {
+                        (1usize << fold)
+                            * if i == 0 {
+                                8
+                            } else {
+                                dsig_binfield::BIN_EXT_BYTES
+                            }
+                            + height * dsig_binfield::BIN_DIGEST_BYTES
+                    })
+                    .sum::<usize>()
     }
 
     /// Check a concrete application block locally, including every link.
@@ -307,6 +398,11 @@ impl Transition {
                 return Err(StepError::BadStatement(
                     "unsatisfied transition or discontinuous state",
                 ));
+            }
+            for h in &self.vk.application_hashes {
+                if h.permutation(lane).1[..4] != h.output.map(|i| lane[i]) {
+                    return Err(StepError::BadStatement("incorrect application hash"));
+                }
             }
             current = self.ports.output.map(|i| lane[i]);
         }
@@ -334,16 +430,54 @@ impl Transition {
         lanes: &[W],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        let (prev, count) = match prior {
-            None => (initial, 0),
-            Some(p) => {
-                if p.proof.stmt != self.statement(initial, p.steps, p.state())? {
-                    return Err(StepError::BadParent("wrong predecessor key or genesis"));
-                }
-                (p.state(), p.steps)
+        let (prev, count) = prior.map_or((initial, 0), |p| (p.state(), p.steps()));
+        if let Some(p) = prior {
+            if p.proof.stmt != self.statement(initial, count, prev)? {
+                return Err(StepError::BadParent("wrong predecessor key or genesis"));
             }
+        }
+        self.check_block(prev, lanes)?;
+        self.prove_block(initial, prev, count, prior.map(|p| &p.proof), lanes, seed)
+    }
+
+    /// Extend a canonical receipt as a witness. Decoding never admits the
+    /// predecessor. The recursive circuit replays it, and the recipient
+    /// must verify the resulting proof before using the new state.
+    pub fn append_receipt<W: AsRef<[u64]>>(
+        &self,
+        initial: State,
+        prior: Option<(&[u8], u64, State)>,
+        lanes: &[W],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        let (parent, prev, count) = match prior {
+            Some((bytes, n, prev)) if n > 0 && n.is_multiple_of(self.ports.lanes as u64) => {
+                (Some(Self::decode(bytes)?), prev, n)
+            }
+            Some(_) => return Err(StepError::BadStatement("invalid prior count")),
+            None => (None, initial, 0),
         };
-        let current = self.check_block(prev, lanes)?;
+        self.prove_block(initial, prev, count, parent.as_ref(), lanes, seed)
+    }
+
+    fn prove_block<W: AsRef<[u64]>>(
+        &self,
+        initial: State,
+        prev: State,
+        count: u64,
+        prior: Option<&SheetpanStepProof>,
+        lanes: &[W],
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
+        // Shape is needed for safe indexing. Semantic validity, all state
+        // links and the previous proof are constraints, not host verdicts.
+        if lanes.len() != self.ports.lanes
+            || lanes.iter().any(|l| l.as_ref().len() != self.lane_words())
+        {
+            return Err(StepError::BadStatement("incorrect block shape"));
+        }
+        let last = lanes[self.ports.lanes - 1].as_ref();
+        let current = self.ports.output.map(|i| last[i]);
         let mut batch = vec![0u64; BATCH_WORDS];
         for (dst, lane) in batch.chunks_exact_mut(self.lane_words()).zip(lanes) {
             dst.copy_from_slice(lane.as_ref());
@@ -357,7 +491,7 @@ impl Transition {
         for pad in batch.chunks_exact_mut(self.lane_words()).skip(lanes.len()) {
             pad.copy_from_slice(lanes[0].as_ref());
         }
-        let parent = prior.map(|p| p.proof.to_parent_input());
+        let parent = prior.map(|p| p.to_parent_input());
         let table = synthesize_application(
             &self.vk,
             &stmt,

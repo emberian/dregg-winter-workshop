@@ -1,5 +1,7 @@
 # Registered transitions, recursive proofs and useful work
 
+[The endpoint compiler](endpoint-recursion.md) now registers hash ports alongside the flat word system and consumes the final proof through Lair policy.
+
 The [Sheetpan registration API](../../dsig-v2/crates/dsig-sheetpan/src/transition.rs)
 accepts a flat WordAnd program, four state inputs, four state outputs and
 a number of live transitions per block. The application chooses a relation.

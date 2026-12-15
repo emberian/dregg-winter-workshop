@@ -2,6 +2,7 @@
 //! The caller owns the invocation and the meaning of its endpoints. In particular,
 //! SemVM's public revert fallback alone says nothing about the starting heap.
 use super::*;
+use crate::word_ivc::sem::{EndpointIvc, Frontier, Invocation};
 use DagPcdError::StatementMismatch;
 
 type Root = [u64; 4];
@@ -74,7 +75,9 @@ fn digest(data: &[u8]) -> [u8; 32] {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum JournalPolicy {
     Native(BinZkProfile),
-    Recursive(DagPcdSecurityBudget),
+    /// Native admission with the same parameters as the hiding control.
+    /// Only EndpointJournal::inductive accepts a recursive proof as evidence.
+    BudgetedLeaf(DagPcdSecurityBudget),
 }
 
 impl Default for JournalPolicy {
@@ -87,16 +90,22 @@ impl JournalPolicy {
     pub fn profile(self) -> Result<BinZkProfile, DagPcdError> {
         match self {
             Self::Native(profile) => Ok(profile),
-            Self::Recursive(budget) => budget.node_zk_profile(),
+            Self::BudgetedLeaf(budget) => budget.node_zk_profile(),
         }
     }
 
     fn check_count(self, count: u32) -> Result<(), DagPcdError> {
-        if let Self::Recursive(budget) = self {
+        if let Self::BudgetedLeaf(budget) = self {
             check_steps(count.into(), budget)?;
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum Admission<'a> {
+    Leaf(JournalPolicy),
+    Inductive(&'a EndpointIvc<'a>, Root),
 }
 
 /// Receiver-owned registration and current state. One registration per
@@ -104,7 +113,7 @@ impl JournalPolicy {
 /// A domain should identify the authority, instance and interpretation.
 pub struct EndpointJournal<'a> {
     program: &'a SemVmProgram,
-    policy: JournalPolicy,
+    admission: Admission<'a>,
     registration: [u8; 32],
     position: Position,
 }
@@ -141,6 +150,30 @@ impl<'a> EndpointJournal<'a> {
         genesis: Root,
     ) -> Result<Self, DagPcdError> {
         policy.check_count(1)?;
+        Self::register(program, Admission::Leaf(policy), domain, genesis)
+    }
+
+    /// Opt into transparent recursive verification for the registered
+    /// program. Only a full recursive receipt can advance this journal.
+    pub fn inductive(
+        key: &'a EndpointIvc<'a>,
+        domain: [u8; 32],
+        genesis: Root,
+    ) -> Result<Self, DagPcdError> {
+        Self::register(
+            key.program(),
+            Admission::Inductive(key, genesis),
+            domain,
+            genesis,
+        )
+    }
+
+    fn register(
+        program: &'a SemVmProgram,
+        admission: Admission<'a>,
+        domain: [u8; 32],
+        genesis: Root,
+    ) -> Result<Self, DagPcdError> {
         let position = Position {
             state: genesis,
             head: None,
@@ -148,12 +181,16 @@ impl<'a> EndpointJournal<'a> {
         let mut key = b"PanZK/endpoint/registration/v1".to_vec();
         key.extend(domain);
         key.extend(position.encode());
-        match policy {
-            JournalPolicy::Native(profile) => {
+        match admission {
+            Admission::Inductive(relation, _) => {
+                key.push(2);
+                key.extend(relation.relation().key_digest());
+            }
+            Admission::Leaf(JournalPolicy::Native(profile)) => {
                 key.push(0);
                 key.push(profile.id());
             }
-            JournalPolicy::Recursive(budget) => {
+            Admission::Leaf(JournalPolicy::BudgetedLeaf(budget)) => {
                 key.push(1);
                 key.extend(encode_budget_word(budget)?.0.to_le_bytes());
             }
@@ -164,7 +201,7 @@ impl<'a> EndpointJournal<'a> {
         program.write_channel_words(&mut key);
         Ok(Self {
             program,
-            policy,
+            admission,
             registration: digest(&key),
             position,
         })
@@ -204,7 +241,14 @@ impl<'a> EndpointJournal<'a> {
         if image[..36] != [0; 36] {
             let h = StatementHead::from_bytes(&image[..36])
                 .ok_or(StatementMismatch("invalid journal head"))?;
-            self.policy.check_count(h.count())?;
+            match self.admission {
+                Admission::Leaf(policy) => policy.check_count(h.count())?,
+                Admission::Inductive(key, _) => {
+                    if h.count() as usize % key.relation().ports().lanes != 0 {
+                        return Err(StatementMismatch("checkpoint splits an inductive block"));
+                    }
+                }
+            }
             let state = core::array::from_fn(|i| {
                 u64::from_le_bytes(image[36 + i * 8..44 + i * 8].try_into().unwrap())
             });
@@ -222,8 +266,8 @@ impl<'a> EndpointJournal<'a> {
     }
 
     /// Verify every new leaf against the reconstructed statement, with no
-    /// read of previous leaves. A parent-only decision requires a separate
-    /// extraction argument and cannot create this capability.
+    /// read of previous leaves. This path is unavailable for inductive
+    /// journals, which require verify_extension on the final frame.
     pub fn verify_suffix(&self, steps: &[EndpointStep<'_>]) -> Result<CheckedSuffix, DagPcdError> {
         if steps.is_empty() {
             return Err(DagPcdError::EmptyBatch);
@@ -234,8 +278,11 @@ impl<'a> EndpointJournal<'a> {
             .map_or(0, StatementHead::count)
             .checked_add(len)
             .ok_or(StatementMismatch("journal count exhausted"))?;
-        self.policy.check_count(end)?;
-        let profile = self.policy.profile()?;
+        let Admission::Leaf(policy) = self.admission else {
+            return Err(StatementMismatch("recursive proof required"));
+        };
+        policy.check_count(end)?;
+        let profile = policy.profile()?;
         let mut to = self.position;
         for step in steps {
             let stmt = step.call.statement(self.program, to.state, step.after);
@@ -247,6 +294,63 @@ impl<'a> EndpointJournal<'a> {
                 head: Some(head),
             };
         }
+        Ok(CheckedSuffix {
+            from: self.pin(),
+            to,
+            pin: self.pin_at(to),
+        })
+    }
+
+    /// Genesis history binds the domain, program, registration and starting
+    /// root. A resumed prover needs only this cursor and the current frame.
+    pub fn frontiers(&self) -> Result<(Frontier, Frontier), DagPcdError> {
+        let Admission::Inductive(_, root) = self.admission else {
+            return Err(StatementMismatch("expected inductive journal"));
+        };
+        let history = core::array::from_fn(|i| {
+            u64::from_le_bytes(self.registration[8 * i..8 * i + 8].try_into().unwrap())
+        });
+        let genesis = Frontier { root, history };
+        let current = Frontier {
+            root: self.state(),
+            history: self.head().map_or(history, StatementHead::digest),
+        };
+        Ok((genesis, current))
+    }
+
+    /// The only cryptographic decision is on the latest recursive proof.
+    /// Fold just the new calls and proposed roots into the trusted old
+    /// frontier. The key also enforces the exact number of applications.
+    pub fn verify_extension(
+        &self,
+        steps: &[(Invocation, Root)],
+        proof: &[u8],
+    ) -> Result<CheckedSuffix, DagPcdError> {
+        let Admission::Inductive(key, _) = self.admission else {
+            return Err(StatementMismatch("expected inductive journal"));
+        };
+        if steps.is_empty() {
+            return Err(DagPcdError::EmptyBatch);
+        }
+        let n = u32::try_from(steps.len()).map_err(|_| StatementMismatch("suffix too long"))?;
+        let count = self
+            .head()
+            .map_or(0, StatementHead::count)
+            .checked_add(n)
+            .ok_or(StatementMismatch("journal count exhausted"))?;
+        let (genesis, current) = self.frontiers()?;
+        let end = key
+            .extend(current, steps)
+            .map_err(|_| StatementMismatch("invalid operation"))?;
+        key.verify(genesis, count.into(), end, proof)
+            .map_err(|_| StatementMismatch("invalid recursive extension"))?;
+        let to = Position {
+            state: end.root,
+            head: Some(StatementHead {
+                count,
+                digest: end.history,
+            }),
+        };
         Ok(CheckedSuffix {
             from: self.pin(),
             to,
@@ -287,7 +391,7 @@ impl<'a> EndpointJournal<'a> {
                 "wrong predecessor or journal registration",
             ));
         }
-        let JournalPolicy::Recursive(budget) = self.policy else {
+        let Admission::Leaf(JournalPolicy::BudgetedLeaf(budget)) = self.admission else {
             return Err(StatementMismatch("native journal"));
         };
         let h = suffix.head();
