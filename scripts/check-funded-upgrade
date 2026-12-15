@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Run the three-Lair local rehearsal with independently produced Standard128 certificates."""
+import argparse
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("test_binary", type=Path, help="panzk-zkvm library test binary with full features")
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--producer", type=Path, help="upgrade_producer example")
+    inputs.add_argument("--certs", type=Path, help="reuse a directory from an earlier rehearsal")
+    args = parser.parse_args()
+    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+    if args.producer:
+        directory = Path(tempfile.mkdtemp(prefix="funded-upgrade-"))
+        print(f"Certificates in {directory}", flush=True)
+        for role in ("genesis", "upgrade", "hol"):
+            subprocess.run([args.producer.resolve(), role, directory / f"{role}.cert"],
+                           env=env, check=True)
+    else:
+        directory = args.certs.resolve()
+    def exercise(name, path):
+        case = f"lair::tests::funded_upgrade::{name}"
+        result = subprocess.run([args.test_binary.resolve(), "--ignored", "--exact", case,
+                                 "--nocapture", "--test-threads=1"], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                env=dict(env, DWW_FUNDED_UPGRADE=str(path)))
+        print(result.stdout, end="")
+        if result.returncode or "test result: ok. 1 passed" not in result.stdout:
+            raise SystemExit(f"{name} did not pass")
+
+    exercise("two_lairs_and_one_bounty", directory)
+    # Only the original registration and the HOL certificate go to C.
+    with tempfile.TemporaryDirectory(prefix="funded-local-bridge-") as tmp:
+        for name in ("genesis.cert", "hol.cert"):
+            shutil.copyfile(directory / name, Path(tmp) / name)
+        exercise("local_batch_body", tmp)
+
+
+if __name__ == "__main__":
+    main()
