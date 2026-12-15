@@ -8,6 +8,8 @@
 //! an advert only when that signed evidence matches the operator's on-chain `OperatorNodeIdentity`,
 //! `OperatorBond`, and `ModelRecord`.
 
+pub mod full_pass;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use dregg_id::ed448::{Ed448Signature, Ed448SigningKey, Ed448VerifyingKey, PUBLIC_KEY_LEN, SIGNATURE_LEN};
@@ -736,6 +738,171 @@ mod tests {
         let a = SignedWorkerAdvert::sign(p, &ed, &pq).unwrap();
         let st = chain_state([seed; 32], &ed, &pq, 1, 0, 1_000);
         (a, st)
+    }
+
+    mod full_pass {
+        use super::super::full_pass::{AdmissionError, Bidder};
+        use super::{advert_with, directory, keys, DiscoveryError, OperatorChainState};
+        use dreggference_sdk::provider_market::{
+            BuyerPolicy, Market, MarketError, Offer, Request, SignedOffer,
+        };
+        use dreggference_wire::pool5::pool5_scope;
+
+        fn request() -> Request {
+            Request {
+                id: [1; 32],
+                scope: pool5_scope(&[9; 32], &[7; 32], &[8; 32]),
+                buyer: [90; 32],
+                asset: [0; 32],
+                model_plan: [4; 32],
+                policy: [5; 32],
+                deadline: 900,
+            }
+        }
+        fn policy() -> BuyerPolicy {
+            BuyerPolicy {
+                ticks: 4,
+                cap: 8,
+                max_price: 2,
+                incumbent: None,
+                switch_cost: 0,
+            }
+        }
+        fn ask(key: u8, payee: u8, request: Request) -> SignedOffer {
+            let (_, signer) = keys(key);
+            let offer = Offer {
+                request,
+                payee: [payee; 32],
+                capacity: 2,
+                unit_price: 2,
+                ready_at: 501,
+                slots_per_tick: 10,
+            };
+            let signed = offer
+                .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+                .unwrap();
+            SignedOffer::from_bytes(&signed.to_bytes()).unwrap()
+        }
+        fn bidder<'a>(state: &'a OperatorChainState, endpoint: &'a str, payee: u8) -> Bidder<'a> {
+            Bidder {
+                operator: state.identity.operator,
+                endpoint,
+                payee: [payee; 32],
+                state,
+            }
+        }
+        #[test]
+        fn award_uses_signed_pass_terms_and_preserves_buyer_order() {
+            let mut d = directory();
+            let (a, sa) = advert_with(1, "https://alpha.test", None, 80, 500, 500, 1000);
+            let (b, sb) = advert_with(2, "https://beta.test", None, 20, 0, 500, 1000);
+            d.ingest_verified(&a, &sa, 500).unwrap();
+            d.ingest_verified(&b, &sb, 500).unwrap();
+            let roster = [
+                bidder(&sa, "https://ALPHA.test:443/", 11),
+                bidder(&sb, "https://beta.test", 12),
+            ];
+            let tender = d
+                .full_pass_tender(request(), [8; 32], &roster, 500)
+                .unwrap();
+            let r = tender.request();
+            let mut market = Market::default();
+            // No bid, an unbound ask, another key, another payee and another
+            // execution plan each leave the tender available for a real award.
+            for offers in [
+                vec![],
+                vec![ask(1, 11, request())],
+                vec![ask(3, 11, r)],
+                vec![ask(1, 12, r)],
+                vec![ask(
+                    1,
+                    11,
+                    Request {
+                        model_plan: [99; 32],
+                        ..r
+                    },
+                )],
+            ] {
+                assert_eq!(
+                    tender
+                        .award(&d, &roster, 501, &mut market, &policy(), &offers)
+                        .unwrap_err(),
+                    AdmissionError::Market(MarketError::NoEligibleOffer)
+                );
+            }
+            let fresh = advert_with(1, "https://alpha.test", None, 10, 0, 503, 1000).0;
+            d.ingest_verified(&fresh, &sa, 503).unwrap();
+            let offers = [ask(2, 12, r), ask(1, 11, r)];
+            let award = tender
+                .award(&d, &roster, 504, &mut market, &policy(), &offers)
+                .unwrap();
+            assert_eq!(award.plan.reserved, 8);
+            assert_eq!(award.routes.len(), 2);
+            assert_eq!(award.routes[0].endpoint, "https://alpha.test");
+            assert_eq!(award.routes[1].operator, [2; 32]);
+            for (i, lease) in award.plan.leases.iter().enumerate() {
+                assert_eq!(lease.payee, roster[i].payee);
+                assert_eq!(lease.key_hash, roster[i].state.identity.mldsa44_pk_hash);
+                assert_eq!(lease.ticks, 2);
+            }
+            assert_eq!(
+                tender
+                    .award(&d, &roster, 504, &mut market, &policy(), &offers)
+                    .unwrap_err(),
+                AdmissionError::Market(MarketError::AlreadyAwarded)
+            );
+        }
+
+        #[test]
+        fn rechecks_route_bond_identity_and_freshness_before_award() {
+            let mut d = directory();
+            let (a, mut state) = advert_with(1, "https://alpha.test", None, 5, 400, 500, 1000);
+            let other = advert_with(1, "https://other.test", None, 5, 400, 500, 1000).0;
+            d.ingest_verified(&a, &state, 500).unwrap();
+            d.ingest_verified(&other, &state, 500).unwrap();
+            let pin = bidder(&state, a.endpoint_url(), 11);
+            let alternate = bidder(&state, other.endpoint_url(), 12);
+            assert!(matches!(
+                d.full_pass_tender(request(), [9; 32], &[pin], 500),
+                Err(AdmissionError::WrongPool)
+            ));
+            assert!(matches!(
+                d.full_pass_tender(request(), [8; 32], &[pin, alternate], 500),
+                Err(AdmissionError::Market(MarketError::InvalidPins))
+            ));
+            let tender = d.full_pass_tender(request(), [8; 32], &[pin], 500).unwrap();
+            let offers = [ask(1, 11, tender.request())];
+            let mut market = Market::default();
+            let mut reject = |candidate: Bidder<'_>, slot| {
+                tender
+                    .award(&d, &[candidate], slot, &mut market, &policy(), &offers)
+                    .unwrap_err()
+            };
+            assert_eq!(reject(pin, 499), AdmissionError::SlotRegressed);
+            assert_eq!(
+                reject(bidder(&state, other.endpoint_url(), 11), 501),
+                AdmissionError::RosterChanged
+            );
+            assert_eq!(
+                reject(bidder(&state, a.endpoint_url(), 12), 501),
+                AdmissionError::RosterChanged
+            );
+            assert_eq!(
+                reject(pin, 700),
+                AdmissionError::Discovery(DiscoveryError::StaleSlot)
+            );
+            state.identity.generation += 1;
+            assert_eq!(
+                reject(bidder(&state, a.endpoint_url(), 11), 501),
+                AdmissionError::RosterChanged
+            );
+            state.bond.unbonding_amount = 1;
+            assert_eq!(
+                reject(bidder(&state, a.endpoint_url(), 11), 501),
+                AdmissionError::Discovery(DiscoveryError::OperatorInactiveOrUnbonding)
+            );
+            assert_eq!(market.awarded_ids().count(), 0);
+        }
     }
 
     #[test]
