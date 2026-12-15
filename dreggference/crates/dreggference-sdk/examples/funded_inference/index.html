@@ -1,0 +1,556 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Funded inference · Dregg</title>
+<style>
+:root {
+  --paper:#f6f5ef; --white:#fffefa; --ink:#183934; --muted:#5b706a;
+  --line:#d9ded5; --pine:#153f38; --lime:#daf694; --gold:#f6b764;
+  --mono:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace;
+  --serif:Georgia,"Times New Roman",serif;
+}
+* {box-sizing:border-box}
+body {margin:0; color:var(--ink); background:var(--paper);
+  font:15px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Arial,sans-serif;
+  font-variant-numeric:tabular-nums; -webkit-font-smoothing:antialiased}
+svg {display:block; flex:none}
+h1,h2,p,ol,dl,dd {margin:0}
+button,summary {cursor:pointer; -webkit-tap-highlight-color:transparent}
+button {font:inherit; color:inherit; border:0; background:none; padding:0}
+button:disabled {cursor:wait; opacity:.56}
+button:focus-visible,summary:focus-visible {outline:3px solid #c4772b; outline-offset:4px}
+button:not(:disabled):active {transform:translateY(1px)}
+[hidden] {display:none!important}
+.shell {max-width:1216px; margin:auto; padding:0 clamp(18px,4vw,52px)}
+.micro {font:600 11px/1.4 var(--mono); letter-spacing:.1em; text-transform:uppercase}
+header,.brand,.network,.mast,.track,.track li,.buttons,.tag,.tokens,.token-list,.key,.key dt,
+.log-head,.hero-meta,.btn,.status,.log-stats,.stamp,.section-title,.empty,.digest,.copy,footer {
+  display:flex; align-items:center
+}
+header,.mast,.hero-meta,.tokens,.key,.log-head,footer {justify-content:space-between}
+header {min-height:74px; border-bottom:1px solid var(--line); gap:10px}
+.brand,.network,.section-title {gap:12px}
+.brand strong {font:bold 30px/1 var(--serif); letter-spacing:-.065em; padding-bottom:5px}
+.brand .micro {border-left:1px solid #bfcac1; padding-left:16px; margin-left:5px; color:var(--muted)}
+.network {gap:18px}
+.tag,.stamp {font:12px var(--mono); gap:8px}
+.dot {display:inline-block; width:7px; height:7px; border-radius:50%; background:currentColor; flex:none}
+.tag .dot {color:#438865}
+.stamp {background:#e9eee4; border:1px solid #d4dfd1; padding:6px 10px; border-radius:6px}
+.refresh {height:34px; width:34px; display:grid; place-items:center; border:1px solid #cdd6cc; border-radius:50%}
+.refresh:hover,.copy:hover,footer summary:hover {background:#e6ebe1}
+.mast {padding:32px 0 24px; gap:15px; flex-wrap:wrap}
+h1 {font:400 clamp(38px,4vw,56px)/1.08 var(--serif); letter-spacing:-.047em}
+.track {list-style:none; padding:0; font-size:13px; font-weight:500; color:var(--muted)}
+.track li {gap:7px}
+.track li+li:before {content:""; width:clamp(10px,2vw,28px); height:1px; background:#bfccc3; margin:0 6px 0 12px}
+.track b {display:grid; place-items:center; width:23px; height:23px; font:12px var(--mono);
+  border:1px solid #bfccc3; border-radius:50%}
+.track .past b {background:#dce9d6; border-color:#dce9d6; color:#225438}
+.track [aria-current] {color:var(--ink); font-weight:650}
+.track [aria-current] b {background:var(--pine); border-color:var(--pine); color:var(--lime)}
+.workbench {display:grid; grid-template-columns:minmax(0,1.75fr) minmax(312px,1fr); gap:18px}
+.panel {background:var(--white); border:1px solid var(--line); border-radius:18px;
+  box-shadow:0 3px 5px #19393404}
+.console {position:relative; isolation:isolate; background:var(--pine); color:white; overflow:hidden;
+  display:flex; flex-direction:column; border-color:#10362e}
+.hero {position:relative; flex:1; padding:28px 32px; display:flex; flex-direction:column; align-items:flex-start}
+.hero-meta {gap:12px; flex-wrap:wrap}
+.status {padding:5px 10px; gap:8px; border:1px solid #ffffff30; border-radius:20px; color:var(--lime)}
+.status .dot {box-shadow:0 0 0 3px #d8f69b14}
+#pid {color:#c1d6cb; font-size:11px}
+.illustration {position:absolute; right:0; top:50%; transform:translateY(-50%); width:43%;
+  max-height:100%; z-index:-1; color:#d9f197; pointer-events:none}
+.console h2 {font:400 clamp(31px,3.15vw,44px)/1.09 var(--serif); color:#fffff7; letter-spacing:-.035em;
+  margin:24px 0 12px; max-width:65%; text-wrap:balance}
+#hint {font-size:15px; color:#dae9df; max-width:57%; line-height:1.54; margin-bottom:24px; text-wrap:pretty}
+.buttons {gap:9px; flex-wrap:wrap; margin-top:auto}
+.btn {justify-content:center; gap:12px; font-size:14px; line-height:1.2; font-weight:650; min-height:45px;
+  padding:12px 17px; background:var(--lime); color:#183a2c; border-radius:9px; border:1px solid transparent}
+.btn:not(:disabled):hover {background:#ebffbd}
+.btn.secondary {background:var(--pine); border-color:#ffffff60; color:#f7fff9}
+.btn.secondary:not(:disabled):hover {background:#26564d}
+.btn:focus-visible {outline-color:#fff}
+.btn.test {background:transparent; color:#d7e5dd; text-decoration:underline; text-underline-offset:4px;
+  font-size:13px; padding-left:6px; padding-right:6px}
+.btn.test:not(:disabled):hover {background:transparent; color:var(--lime)}
+.tokens {padding:18px 32px; gap:14px; flex-wrap:wrap; background:#10372f; border-top:1px solid #ffffff20}
+.tokens .micro {color:#c9ded4}
+#count {font:12px/1.5 var(--mono); color:#b5cac0; margin-top:3px}
+.token-list {list-style:none; padding:0; gap:8px}
+.token-list li {font:500 18px/1 var(--mono); min-width:48px; height:42px; padding:0 6px;
+  border:1px dashed #ffffff44; display:grid; place-items:center; color:#a8c1b5; border-radius:7px}
+.token-list .filled {background:#28574b; color:#e3ff9f; border:1px solid #689176}
+.ledger {padding:25px 27px; display:flex; flex-direction:column}
+.section-title {font-size:18px; font-weight:650; letter-spacing:-.03em; gap:9px}
+.section-title svg {color:#40745e}
+.ledger .micro {color:var(--muted); margin:24px 0 4px}
+.amount {font:400 50px/1.06 var(--serif); letter-spacing:-.05em}
+.amount small {font:15px/1 var(--mono); letter-spacing:0; color:var(--muted); margin-left:8px}
+.bar {width:100%; display:flex; height:12px; margin:17px 0 13px; overflow:hidden; border-radius:5px;
+  background:#edece4}
+.bar span {flex:0 0 auto; background:var(--swatch); transition:width .4s}
+.bar span+span:not([hidden]) {border-left:2px solid var(--white)}
+.key {font-size:14px; padding:6px 0; gap:12px}
+.key dt {gap:9px; color:#47605a}
+.key dt:before {content:""; width:10px; height:10px; background:var(--swatch); border-radius:3px}
+.key dd {font:600 14px/1.4 var(--mono)}
+.total {margin-top:auto; padding:14px 0 0; border-top:1px solid var(--line); font-weight:600}
+.total dt {color:var(--ink)}
+.total dt:before {display:none}
+.ledger dl {margin-bottom:10px}
+.gross {display:flex; justify-content:space-between; align-items:center}
+.goods {background:#f2efe4; color:#726744; font:12px var(--mono); border-radius:5px; padding:5px 8px}
+.log {margin-top:18px; overflow:hidden}
+.log-head {padding:21px 26px; gap:12px; flex-wrap:wrap}
+.log-stats {font-size:13px; gap:18px; color:var(--muted)}
+.log-stats span+span {border-left:1px solid var(--line); padding-left:18px}
+.empty {padding:21px 26px; gap:16px; border-top:1px solid var(--line)}
+.empty svg {color:#3f745e; background:#eaf0e4; border-radius:10px; padding:10px}
+.empty p {font-size:14px; color:var(--muted)}
+.empty b {display:block; font-weight:600; margin-bottom:3px; color:var(--ink)}
+.row {display:grid; grid-template-columns:.65fr 1fr 1.2fr 1fr 1.8fr 1fr 18px;
+  gap:10px; padding:15px 26px; align-items:center; font:13px/1.35 var(--mono)}
+.row>:nth-child(6) {text-align:right}
+.columns {background:#f2f4ed; color:#577068; font-size:11px; text-transform:uppercase; letter-spacing:.07em;
+  padding-top:10px; padding-bottom:10px}
+details {border-top:1px solid var(--line)}
+summary {list-style:none}
+summary::-webkit-details-marker {display:none}
+.log summary:hover,.log details[open] {background:#f7f9f2}
+.log summary:focus-visible {outline-offset:-3px}
+.earned {color:#285f48; font-weight:bold}
+.chevron {transition:transform .2s}
+details[open]>summary .chevron {transform:rotate(180deg)}
+.digest {padding:0 26px 16px; gap:12px; flex-wrap:wrap; font-size:13px}
+.digest code {font:13px/1.4 var(--mono); overflow-wrap:anywhere; color:#33534b}
+.copy {background:var(--white); border:1px solid var(--line); border-radius:6px; gap:6px; padding:6px 10px}
+#feedback {margin:0 0 18px; color:#743b20; border-radius:8px; padding:13px 17px; background:#faeadb; overflow-wrap:anywhere}
+#busy {margin-top:13px; gap:9px; color:#e5efda; font-size:13px; align-items:center; display:flex; flex-wrap:wrap}
+#busy:before {content:""; width:12px; height:12px; border:2px solid #d4f49860;
+  border-top-color:var(--lime); border-radius:50%; animation:spin 1s linear infinite}
+@keyframes spin {to {transform:rotate(360deg)}}
+footer {font-size:13px; padding:19px 2px 28px; color:var(--muted); align-items:flex-start; gap:8px}
+footer details {border:0; flex:1; max-width:750px}
+footer summary {display:flex; gap:8px; align-items:center; width:fit-content; font-weight:600; color:#365a50}
+footer details p {font-size:14px; margin:10px 0}
+.mobile {display:none}
+@media(max-width:1000px){
+  .hero,.tokens {padding:23px}
+  #hint {max-width:65%}
+  .illustration {right:-4%; width:41%}
+  .ledger {padding:22px}
+  .token-list {gap:6px}
+  .token-list li {min-width:41px; height:38px; font-size:16px}
+  .buttons {gap:7px}
+  .btn {padding:12px 13px}
+}
+@media(max-width:840px){
+  .workbench {grid-template-columns:1fr}
+  .illustration {right:1%; width:40%}
+  #hint {max-width:55%}
+  .ledger {display:grid; grid-template-columns:1fr 1fr; column-gap:28px; align-items:start}
+  .gross {grid-column:1/-1; margin-bottom:18px}
+  .total {grid-column:1/-1}
+  .ledger .micro {margin-top:5px}
+  .row {grid-template-columns:1fr 1fr 1fr 1fr 18px; gap:5px; padding:14px 20px}
+  .row>:nth-child(4),.row>:nth-child(5) {display:none}
+  .mobile {display:block; width:100%; color:var(--muted)}
+  .mast {padding:24px 0}
+}
+@media(max-width:580px){
+  header {min-height:64px}
+  .brand,.network {gap:8px}
+  .brand strong {font-size:26px}
+  .brand .micro,.tag {display:none}
+  .stamp {font-size:11px; padding:6px}
+  .mast {gap:16px; padding:22px 0 18px}
+  .track {font-size:11px; justify-content:space-between; width:100%}
+  .track li {gap:5px}
+  .track li+li:before {width:10px; margin:0 2px}
+  .track b {width:18px; height:18px; font-size:10px}
+  .hero {padding:21px 18px}
+  .hero-meta {gap:8px; flex-wrap:wrap}
+  .console h2 {font-size:30px; max-width:74%; margin:17px 0 9px}
+  #hint {font-size:14px; max-width:70%; margin-bottom:20px}
+  .illustration {width:40%; right:-7%; top:43%}
+  .buttons {width:100%}
+  .btn {flex:1 1 auto; padding:11px; font-size:13px; min-height:44px; gap:6px}
+  .tokens {padding:16px 18px; gap:10px}
+  .token-list {width:100%}
+  .token-list li {flex:1; font-size:15px; min-width:0}
+  .tokens>div {display:flex; width:100%; justify-content:space-between; align-items:center}
+  #count {margin:0}
+  .ledger {display:flex; padding:18px}
+  .ledger .micro {margin-top:0}
+  .gross,.ledger dl,.total,.allocation {width:100%}
+  .amount {font-size:44px}
+  .bar {margin:12px 0 4px}
+  .section-title {font-size:17px}
+  .log-head,.empty {padding:17px}
+  .log-stats {gap:10px; font-size:12px}
+  .log-stats span+span {padding-left:10px}
+  .empty svg {display:none}
+  .row {padding:13px 15px; font-size:12px}
+  .columns {font-size:10px}
+  .digest {padding:0 15px 15px}
+  footer {flex-direction:column-reverse; gap:14px}
+}
+@media(max-width:370px){
+  .track li+li:before {display:none}
+  .track li {gap:3px}
+  #hint {max-width:100%}
+  .illustration {display:none}
+  .console h2 {max-width:100%}
+}
+@media(prefers-reduced-motion:reduce){* {animation:none!important; transition:none!important}}
+</style>
+</head>
+<body>
+<div class="shell">
+<header>
+  <div class="brand">
+    <svg width="33" height="33" viewBox="0 0 34 34" aria-hidden="true">
+      <rect width="34" height="34" rx="9" fill="#18453c"/>
+      <path d="M17 4 6 18h6l-8 8h26l-8-8h6Z" fill="#d8f69b"/>
+      <path d="M17 12v17m0-6-5-4m5 0 4-4" fill="none" stroke="#18453c" stroke-width="2"/>
+    </svg>
+    <strong>dregg</strong><span class="micro">Winter workshop</span>
+  </div>
+  <div class="network">
+    <span class="tag"><i class="dot"></i>Local host</span>
+    <span class="stamp">Pool5 · <span id="tier">—</span></span>
+    <button class="refresh" id="refresh" aria-label="Refresh local state" title="Refresh local state">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 5v6h-6M4 19v-6h6M4 9a8 8 0 0 1 15-2l1 4m-16 2 1 4a8 8 0 0 0 15-2"/></svg>
+    </button>
+  </div>
+</header>
+<main>
+  <div class="mast">
+    <h1>Funded inference</h1>
+    <ol class="track" aria-label="Current phase">
+      <li><b>1</b>Auction</li><li><b>2</b>Service</li><li><b>3</b>Offline</li><li><b>4</b>Settled</li>
+    </ol>
+  </div>
+  <p id="feedback" role="alert" hidden></p>
+  <div class="workbench">
+    <section class="console panel" aria-labelledby="headline">
+      <div class="hero">
+        <svg class="illustration" viewBox="0 0 320 292" aria-hidden="true">
+          <defs>
+            <linearGradient id="sun" x2="0" y2="1">
+              <stop stop-color="#ffc280"/><stop offset="1" stop-color="#f38b59"/>
+            </linearGradient>
+            <pattern id="bark" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(23)">
+              <path d="M1 0v5" stroke="#295741" stroke-width="1.4"/>
+            </pattern>
+            <g id="spray">
+              <path d="M-41 5-32 0-35-2-25-4-20-9-18-7-12-12-8-12-1-17 5-14 9-15 19-10 17-9 29-7 27-5 38-3 35-1 43 3 34 4 37 6 17 5 19 7 0 5-5 8-10 5-20 6-19 4-32 7-30 5Z" fill="currentColor"/>
+              <path d="M-37 4-23-1-19-5-20-2-1-14 6-11 10-12 17-8 9-8 3-9-2-7-15-2-24 0Z" fill="#f2ffbf" opacity=".52"/>
+              <path d="m-23 5 8-3-3 4 13-4 1 3L4 2l8 2 8-2 15 3-10 3-9-1-4 3L1 7l-6 3-6-3-14 1Z" fill="#1e5141" opacity=".65"/>
+            </g>
+          </defs>
+          <g fill="none" stroke="#7eaa88">
+            <circle cx="168" cy="135" r="122" opacity=".19"/>
+            <circle cx="168" cy="135" r="111" stroke-dasharray="1 6" opacity=".5"/>
+            <path d="M43 136h-14m7-7v14m240-78h12m-6-6v12M108 25h8m-4-4v8m153 159h10m-5-5v10" opacity=".9"/>
+          </g>
+          <circle cx="181" cy="124" r="87" fill="url(#sun)"/>
+          <g stroke="#ffe4aa" stroke-width="1.2" opacity=".52">
+            <path d="M119 96h80m22 1h56m-111 47h98m-199 6h107m-95 9h83m42 17h64m-178 0h97m-62 8h105m-86 8h44"/>
+            <path d="M128 201h95m-76 5h52" stroke-width="2"/>
+          </g>
+          <path fill="#0e342f" d="m31 217 34-23 34 10 27-22 26 12 23-27 22 23 26-11 32 18 11-6 35 25-82 22-95-7Z"/>
+          <g fill="none" stroke="#46806b" opacity=".7" stroke-width="1">
+            <path d="m16 219 50-18 31 11 40-13 9 12 52-15 19 7 16-7 60 19M61 223l28-8 22 4 34-11 33 12 41-12 48 14M49 232h208"/>
+          </g>
+          <g fill="none" stroke="#183e32" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M163 231q-5-18 17-31c47-28 18-43-17-43-56 1-54-26-13-40 43-14 35-29 10-45" stroke-width="20"/>
+            <path d="M170 163q-12 12-36 6l-35-9-27 9m67-5-20-14-11-1m84 41 36-31 12-1 19-15m-53 31 4-16 25-26 24-5m-130 11-30-21-23 3-8-11m34 12-10-17m42 18-26-19 11-14m49 9 45-1 23-15m-51 15 20-17m-52-4-21-9-5-13m40 3 10-16" stroke-width="6"/>
+            <path d="m113 169-28 11m-4-17-25-2m58-55-31-17m95 14 42 14 22-11m-93-20-24-5-29-15m66 14 1-21-21-9" stroke-width="3"/>
+          </g>
+          <path fill="#c79660" d="M119 231q28-4 31-17c5-22 41-14 43-35q2-12-30-16c-54 0-57-30-24-42 40-13 46-20 23-48 28 17 27 32 11 41-18 11-45 11-39 23 6 11 31 6 52 13 27 9 36 30 13 47-19 14-40 18-23 26 8 3 23 3 27 8l-46 3Z" stroke="#183e32" stroke-width="2"/>
+          <path fill="url(#bark)" d="M141 229q10-14 29-21c35-14 55-45 1-49-40-2-61-13-35-33 49-15 43-18 40-34 25 35-61 34-32 49 15 8 60 4 68 29s-35 36-42 45 19 12 19 12Z"/>
+          <path d="M132 228q26-5 33-18m-11 1c13-17 47-12 44-34s-70-13-75-36q-1-10 24-20m1 30q21 1 32 6" fill="none" stroke="#ffe1a2" stroke-width="1.8"/>
+          <g>
+            <use href="#spray" transform="translate(92 172) scale(1.45 1.1)" color="#618f51"/>
+            <use href="#spray" transform="translate(72 161)" color="#aecf70"/>
+            <use href="#spray" transform="translate(115 151) scale(.93 .86)" color="#d7ef8e"/>
+            <use href="#spray" transform="translate(247 143) scale(1.24 1.2)" color="#97b966"/>
+            <use href="#spray" transform="translate(225 156) scale(.77 .7)" color="#5c975c"/>
+            <use href="#spray" transform="translate(254 128) scale(1.05 .9)" color="#d3e38a"/>
+            <use href="#spray" transform="translate(80 118) scale(1.25 1.22)" color="#739e5a"/>
+            <use href="#spray" transform="translate(83 105) scale(1.35 1.05)" color="#badd7e"/>
+            <use href="#spray" transform="translate(118 93) scale(1 .92)" color="#cee987"/>
+            <use href="#spray" transform="translate(229 105) scale(1.18 1.04)" color="#6a9d61"/>
+            <use href="#spray" transform="translate(232 92) scale(1.24 .92)" color="#a4c96e"/>
+            <use href="#spray" transform="translate(202 81) scale(1.22 .94)" color="#d7ea88"/>
+            <use href="#spray" transform="translate(140 74) scale(1.7 1.12)" color="#709d56"/>
+            <use href="#spray" transform="translate(139 61) scale(1.42 1.13)" color="#a8cf71"/>
+            <use href="#spray" transform="translate(177 54) scale(1.09 1.03)" color="#d9ed8a"/>
+          </g>
+          <ellipse cx="161" cy="263" rx="99" ry="6" fill="#0d302a"/>
+          <path fill="#739362" d="M96 230q10-14 31-10l15 3 10-1 3 4 43-4q14-3 28 8Z"/>
+          <path d="M99 237h126l-16 21H114Z" fill="#df8051"/>
+          <path fill="#9d523d" d="M101 237h122l-9 9-64-4 5 16h-42Z"/>
+          <path fill="#ffb179" d="M94 229h136v10H94z"/>
+          <path d="M106 235h111m-99 18h88" stroke="#753f34" opacity=".65"/>
+          <path d="M117 258h14v5h-14zm75 0h14v5h-14z" fill="#cf774a"/>
+        </svg>
+        <div class="hero-meta">
+          <span class="status micro"><span class="dot"></span><span id="status">Connecting</span></span>
+          <span class="micro" id="pid">Tiny Bonsai</span>
+        </div>
+        <h2 id="headline" aria-live="polite">Opening the pool…</h2>
+        <p id="hint">Reading the current auction and worker state.</p>
+        <div class="buttons" id="actions"></div>
+        <div id="busy" role="status" hidden></div>
+      </div>
+      <div class="tokens">
+        <div><p class="micro">Verified token IDs</p><p id="count">— / 5</p></div>
+        <ol id="tokens" class="token-list" aria-label="Verified token IDs by tick"></ol>
+      </div>
+    </section>
+    <section class="ledger panel" aria-labelledby="ledger-title">
+      <div class="gross">
+        <h2 class="section-title" id="ledger-title">Quote ledger</h2>
+        <span class="goods" id="goods" hidden>+10 goods</span>
+      </div>
+      <div class="allocation">
+        <p class="micro" id="balance-label">Buyer balance</p>
+        <p class="amount"><span id="balance">—</span><small>quote</small></p>
+        <div class="bar" id="bar" aria-hidden="true"></div>
+      </div>
+      <dl id="accounts"></dl>
+      <dl class="key total"><dt>Auction total</dt><dd id="total">—</dd></dl>
+    </section>
+  </div>
+  <section class="panel log" aria-labelledby="log-label">
+    <div class="log-head">
+      <h2 class="section-title" id="log-label">
+        <svg aria-hidden="true" width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="m12 2 9 4v6q0 6-9 10-9-4-9-10V6Z"/><path d="m7 12 3 3 7-7"/></svg>
+        Verification log
+      </h2>
+      <div class="log-stats" id="stats"></div>
+    </div>
+    <div id="entries"></div>
+  </section>
+</main>
+<footer>
+  <details>
+    <summary>How verification works <svg class="chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg></summary>
+    <p>The local auction returns 140 quote and 10 goods to the buyer. Funding puts 10 quote in a Pool5 channel and leaves 130 as change. Each verified token earns the worker 2 quote, up to 5 tokens.</p>
+    <p>A separate worker process runs a small Bonsai model with synthetic weights. Its output is an integer token ID. The native client replays each full response against its own model before releasing a cumulative payment. The browser controls the run and displays the evidence.</p>
+    <p>Disconnect stops the worker and closes the client. Resume uses the saved history. The worker can collect earned quote after disconnect. With no work delivered, the buyer can reclaim the full reserve at slot 500.</p>
+  </details>
+  <span>Trusted local pool simulation · Native proofs · No live funds</span>
+</footer>
+</div>
+<template id="row">
+  <details>
+    <summary class="row">
+      <span></span><strong></strong><span></span><span></span><span></span><span class="earned"></span>
+      <svg class="chevron" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg>
+    </summary>
+    <div class="digest">
+      <p class="mobile"></p>
+      <span class="micro">SHA-256</span><code></code>
+      <button class="copy" type="button">Copy hash</button>
+    </div>
+  </details>
+</template>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const fmt = n => n.toLocaleString('en-US');
+const ms = n => n < 1000 ? fmt(n)+' ms' : (n/1000).toFixed(2)+' s';
+const phases = ['ready','live','offline','settled'];
+const work = {state:'Reading local state',fund:'Proving the funding spend',step:'Computing and checking a token',
+  disconnect:'Closing client and worker',resume:'Restoring the saved history',drop:'Verifying a token and interrupting delivery',
+  collect:'Settling the worker claim and buyer change',refund:'Recovering the reserve and buyer change',reset:'Clearing a new auction'};
+let running = false;
+let state = null;
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if(text != null) e.textContent = text;
+  if(cls) e.className = cls;
+  return e;
+}
+function action(op,label,kind='') {
+  const button = el('button',label,'btn '+kind);
+  if(!kind) {
+    const arrow = el('span','→');
+    arrow.setAttribute('aria-hidden','true');
+    button.append(arrow);
+  }
+  button.addEventListener('click',()=>request(op));
+  $('actions').append(button);
+}
+function ledger(s) {
+  const done = s.phase === 'settled';
+  const reserved = !done && s.phase !== 'ready';
+  const balance = done ? s.recovered : reserved ? 130 : 140;
+  const unspent = reserved ? 10 - s.paid : 0;
+  const accounts = [
+    [reserved ? 'Buyer change' : 'Buyer balance',balance,'#397964'],
+    ['Unused escrow',unspent,'#dea545'],
+    [done ? 'Worker collected' : s.pending ? 'Worker authorized' : 'Worker earned',s.paid,'#d56e48'],
+    ['Seller proceeds',110,'#aebeb4']
+  ];
+  $('balance').textContent = fmt(balance);
+  $('balance-label').textContent = done ? 'Buyer recovered' : reserved ? 'Outside escrow' : 'Buyer recovered';
+  $('goods').hidden = false;
+  $('total').textContent = fmt(balance + unspent + s.paid + 110);
+  $('accounts').replaceChildren();
+  $('bar').replaceChildren();
+  for(const [name,value,color] of accounts) {
+    const row = el('div',null,'key');
+    row.style.setProperty('--swatch',color);
+    row.append(el('dt',name),el('dd',fmt(value)));
+    $('accounts').append(row);
+    if(value) {
+      const segment = el('span');
+      segment.style.setProperty('--swatch',color);
+      segment.style.width = (value / 250 * 100)+'%';
+      $('bar').append(segment);
+    }
+  }
+}
+function log(s) {
+  const n = s.tokens.length;
+  const sum = key => s.tokens.reduce((a,t)=>a+t[key],0);
+  $('stats').replaceChildren(el('span',fmt(sum('bytes'))+' response bytes'),el('span',ms(sum('ms'))+' total'));
+  const root = $('entries');
+  root.replaceChildren();
+  if(!n) {
+    const empty = el('div',null,'empty');
+    const icon = $('log-label').querySelector('svg').cloneNode(true);
+    icon.setAttribute('width',46); icon.setAttribute('height',46);
+    const p = el('p');
+    p.append(el('b',s.phase === 'settled' ? 'No tokens purchased' : 'No verified responses yet'),
+      s.phase === 'settled' ? 'The full reserve was returned to the buyer.' :
+      'The native client checks each complete response before releasing payment.');
+    empty.append(icon,p);
+    root.append(empty);
+    return;
+  }
+  const columns = el('div',null,'row columns');
+  columns.setAttribute('aria-hidden','true');
+  for(const label of ['Tick','Token ID','Bytes','Time','SHA-256','Fee','']) columns.append(el('span',label));
+  root.append(columns);
+  for(const t of s.tokens) {
+    const item = $('row').content.cloneNode(true);
+    const summary = item.querySelector('summary');
+    const cells = [String(t.tick).padStart(2,'0'),t.token,fmt(t.bytes),ms(t.ms),
+      t.sha256.slice(0,8)+'…'+t.sha256.slice(-6),'2 quote'];
+    cells.forEach((value,i)=>{summary.children[i].textContent = value});
+    summary.setAttribute('aria-label','Tick '+t.tick+', token '+t.token+', '+fmt(t.bytes)+' bytes, '+ms(t.ms)+', 2 quote. Show hash.');
+    item.querySelector('.mobile').textContent = 'Time '+ms(t.ms);
+    const code = item.querySelector('code');
+    code.textContent = t.sha256;
+    const copy = item.querySelector('button');
+    copy.addEventListener('click',async()=>{
+      try {await navigator.clipboard.writeText(t.sha256); copy.textContent='Copied'}
+      catch {window.getSelection().selectAllChildren(code); copy.textContent='Hash selected'}
+      setTimeout(()=>{copy.textContent='Copy hash'},1800);
+    });
+    root.append(item);
+  }
+}
+function render(s) {
+  const n = s.tokens.length;
+  const phase = phases.indexOf(s.phase);
+  if(phase < 0 || n > 5 || s.paid !== 2*n || !Number.isFinite(s.recovered)) throw Error('Invalid snapshot');
+  $('tier').textContent = s.tier;
+  $('pid').textContent = 'Tiny Bonsai'+(s.pid ? ' · PID '+s.pid : '');
+  document.querySelectorAll('.track li').forEach((li,i)=>{
+    li.classList.toggle('past',i<phase);
+    if(i === phase) li.setAttribute('aria-current','step'); else li.removeAttribute('aria-current');
+    li.querySelector('b').textContent = i<phase ? '✓' : i+1;
+  });
+  $('actions').replaceChildren();
+  const describe = (status,title,hint)=>{
+    $('status').textContent=status; $('headline').textContent=title; $('hint').textContent=hint;
+  };
+  if(s.phase === 'ready') {
+    describe('Ready','Auction cleared','You recovered 140 quote and 10 goods. Reserve 10 quote to buy up to five verified tokens.');
+    action('fund','Fund 10 quote');
+  } else if(s.phase === 'live') {
+    describe('Worker live',n===5 ? 'Limit reached' : 'Bonsai is online',
+      n===5 ? 'All five tokens passed verification. Disconnect to let the worker collect 10 quote.' :
+      'Each token costs 2 quote after verification. Disconnect at any time to settle or resume later.');
+    if(n<5) action('step','Verify next token');
+    action('disconnect','Disconnect',n===5 ? '' : 'secondary');
+    if(n<5) action('drop','Test lost payment','test');
+  } else if(s.phase === 'offline') {
+    describe('Offline',s.pending ? 'Payment in transit' : 'Worker stopped',
+      s.pending ? 'Token '+n+' passed. Its payment packet was dropped. Resume or collect to redeliver it without another charge.' :
+      n===0 ? 'No service was used. Resume the lease or advance to slot 500 to reclaim all 140 quote.' :
+      'The worker earned '+s.paid+' quote. Collection closes the lease and returns '+(140-s.paid)+' quote to the buyer.');
+    const resume = n<5 || s.pending;
+    if(resume) action('resume',s.pending ? 'Resume & retry' : 'Resume worker');
+    if(n) action('collect','Collect '+s.paid+' quote',resume ? 'secondary' : '');
+    else action('refund','Recover 140 quote','secondary');
+  } else {
+    describe('Settled',n ? 'Worker paid' : 'Reserve refunded',
+      n ? 'The worker collected '+s.paid+' quote. The buyer recovered '+s.recovered+' quote including change.' :
+      'The buyer recovered '+s.recovered+' quote at slot 500. The worker earned nothing.');
+    action('reset','New auction');
+  }
+  $('count').textContent = n+' of 5  ·  2 quote each';
+  $('tokens').replaceChildren();
+  for(let i=0;i<5;i++) {
+    const token = s.tokens[i];
+    const slot = el('li',token ? token.token : '–',token ? 'filled' : '');
+    slot.setAttribute('aria-label','Tick '+(i+1)+(token ? ', token '+token.token : ', empty'));
+    $('tokens').append(slot);
+  }
+  ledger(s); log(s);
+}
+async function request(op) {
+  if(running) return;
+  running = true;
+  const notice = $('feedback');
+  notice.hidden=true;
+  const busy = $('busy');
+  const old = [...$('actions').querySelectorAll('button')];
+  $('refresh').disabled=true;
+  old.forEach(b=>b.disabled=true);
+  const start = performance.now();
+  const showTime = ()=>{busy.textContent = work[op]+' · '+((performance.now()-start)/1000).toFixed(1)+' s'};
+  showTime();
+  busy.hidden=false;
+  const timer = setInterval(showTime,200);
+  try {
+    const headers = {'X-Workshop':'local'};
+    if(op !== 'state') {
+      if(!state?.version) throw Error('Missing version');
+      headers['X-Workshop-Version'] = String(state.version);
+    }
+    const response = await fetch(op,{method:op==='state'?'GET':'POST',headers,cache:'no-store'});
+    const snapshot = await response.json();
+    if(!snapshot.version) throw Error('No snapshot');
+    render(snapshot);
+    state = snapshot;
+    if(snapshot.error) {
+      notice.textContent=snapshot.error; notice.hidden=false;
+    }
+  } catch {
+    state=null;
+    notice.textContent='Could not confirm the local state. Refresh before continuing. No request was retried.';
+    notice.hidden=false;
+    $('actions').replaceChildren();
+    action('state','Refresh state');
+  } finally {
+    clearInterval(timer); busy.hidden=true; busy.textContent='';
+    $('refresh').disabled=false; running=false;
+  }
+}
+$('refresh').addEventListener('click',()=>request('state'));
+request('state');
+</script>
+</body>
+</html>

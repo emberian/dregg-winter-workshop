@@ -1,0 +1,505 @@
+//! Restart at a paid step boundary. The upper bound of 16 steps keeps the
+//! accepted token prefix small. Rebuild the portable model state locally,
+//! never trusting a worker-supplied cache or saving an unused payment word.
+use std::path::Path;
+use zeroize::Zeroizing;
+
+use super::super::{
+    engine_err, stapled_prompt_digest_for_tokens, BonsaiModelState, BonsaiRunConfig,
+    InferenceError, SeedSource, ShieldedPayWordVerifier, StapledReplayModel, StapledReplayVerifier,
+    StapledStepChain, TabTickFrame, TabTickSession,
+};
+use super::{journal::Journal, replay, VrfServerCommitment};
+use dreggference_wire::{
+    pool5_payword::{
+        payword_chan_domain, Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+    },
+    receipt::sha256,
+    tab_voucher::TAB_TICK_WIRE_BYTES as FRAME,
+};
+
+type Digest = [u8; 32];
+type Pending = Option<(VrfServerCommitment, Digest)>;
+
+// salt | last response digest | last frame (zero initially) | tokens LE | optional (commit, nonce) | MAC.
+// Journal adds its own checksum, also usable for redelivery without custody.
+const HEADER: usize = 64 + FRAME;
+const MAC: usize = 32;
+const ROLE: &[u8] = b"client-v2";
+
+#[derive(Clone)]
+struct Checkpoint {
+    salt: Digest,
+    digest: Digest,
+    frame: [u8; FRAME],
+    tokens: Vec<u32>,
+}
+
+impl Checkpoint {
+    fn save(
+        &self,
+        journal: &Journal,
+        key: &Digest,
+        pending: Pending,
+        create: bool,
+    ) -> Result<(), InferenceError> {
+        let mut body = Vec::with_capacity(HEADER + 4 * self.tokens.len());
+        body.extend_from_slice(&self.salt);
+        body.extend_from_slice(&self.digest);
+        body.extend_from_slice(&self.frame);
+        for token in &self.tokens {
+            body.extend_from_slice(&token.to_le_bytes());
+        }
+        if let Some((commit, nonce)) = pending {
+            body.extend_from_slice(&commit.0);
+            body.extend_from_slice(&nonce);
+        }
+        let mac = blake3::keyed_hash(key, &body);
+        journal.save(&[&body, mac.as_bytes()], create)
+    }
+
+    fn decode(data: &[u8], limit: u64) -> Result<(Self, Pending), InferenceError> {
+        if !(1..=POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64).contains(&limit)
+            || data.len() < HEADER + MAC
+        {
+            return Err(engine_err("invalid client checkpoint"));
+        }
+        let frame: [u8; FRAME] = data[64..HEADER].try_into().unwrap();
+        let count = if frame == [0; FRAME] {
+            0
+        } else {
+            let frame = TabTickFrame::from_wire_bytes(&frame)
+                .map_err(|_| engine_err("bad client checkpoint frame"))?;
+            if frame.tick == 0 || u64::from(frame.tick) > limit {
+                return Err(engine_err("client checkpoint tick out of range"));
+            }
+            frame.tick as usize
+        };
+        let end = HEADER + 4 * count;
+        let pending = match data.get(end..data.len() - MAC) {
+            Some([]) => None,
+            Some(pair) if pair.len() == 64 && count < limit as usize => Some((
+                VrfServerCommitment(pair[..32].try_into().unwrap()),
+                pair[32..].try_into().unwrap(),
+            )),
+            _ => return Err(engine_err("invalid client checkpoint length")),
+        };
+        let tokens = data[HEADER..end]
+            .chunks_exact(4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+        Ok((
+            Self {
+                salt: data[..32].try_into().unwrap(),
+                digest: data[32..64].try_into().unwrap(),
+                frame,
+                tokens,
+            },
+            pending,
+        ))
+    }
+
+    fn redeliver(&self, response: &[u8]) -> Result<(u32, TabTickFrame), InferenceError> {
+        if self.digest != sha256(&[response]) {
+            return Err(engine_err("no saved payment for this response"));
+        }
+        let frame = TabTickFrame::from_wire_bytes(&self.frame)
+            .map_err(|_| engine_err("bad saved payment frame"))?;
+        let token = self
+            .tokens
+            .last()
+            .ok_or_else(|| engine_err("no payment yet"))?;
+        if frame.tick as usize != self.tokens.len() {
+            return Err(engine_err("payment and generation lengths differ"));
+        }
+        Ok((*token, frame))
+    }
+}
+
+pub struct InferenceMeter<'a> {
+    pub(super) replay: StapledReplayVerifier<'a>,
+    pub(super) channel: TabTickSession,
+    outbox: Journal,
+    checkpoint: Checkpoint,
+    mac_key: Zeroizing<Digest>,
+    failed: bool,
+    pub(super) model_plan: Digest,
+    pub(super) temperature_q16: u32,
+    pub(super) pending: Pending,
+}
+
+impl<'a> InferenceMeter<'a> {
+    /// Call before funding. Retain the high-entropy custody secret separately
+    /// from this journal. Every opening generates a fresh per-lease salt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        model: &'a StapledReplayModel<'a>,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        scope: Digest,
+        max_ticks: u32,
+        unit_price: u64,
+        expiry: u64,
+        worker: Digest,
+        buyer: Digest,
+        outbox: &Path,
+        custody: &Digest,
+    ) -> Result<Self, InferenceError> {
+        let checkpoint = Checkpoint {
+            salt: SeedSource::OsEntropy.draw(b"dreggference/inference/lease"),
+            digest: [0; 32],
+            frame: [0; FRAME],
+            tokens: Vec::new(),
+        };
+        let (replay, channel, model_plan, mac_key) = Self::initialize(
+            model,
+            config,
+            prompt,
+            temperature_q16,
+            scope,
+            max_ticks.into(),
+            unit_price,
+            expiry,
+            worker,
+            buyer,
+            custody,
+            &checkpoint.salt,
+        )?;
+        let outbox = Journal::lock(
+            outbox,
+            ROLE,
+            &scope,
+            &channel.shielded_terms().unwrap().app_tag(),
+        )?;
+        checkpoint.save(&outbox, &mac_key, None, true)?;
+        Ok(Self {
+            model_plan,
+            outbox,
+            mac_key,
+            checkpoint,
+            replay,
+            channel,
+            temperature_q16,
+            failed: false,
+            pending: None,
+        })
+    }
+
+    /// The expected tick and response digest must come from an independent
+    /// trusted frontier. A valid MAC alone cannot detect an older snapshot.
+    /// Resume only an unspent lease. If an outstanding request exists,
+    /// pin its exact nonce from the live controller to prevent re-rolling.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume(
+        model: &'a StapledReplayModel<'a>,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        outbox: &Path,
+        custody: &Digest,
+        expected_tick: u32,
+        expected_digest: Digest,
+        expected_pending: Option<Digest>,
+    ) -> Result<Self, InferenceError> {
+        let outbox = Journal::lock(outbox, ROLE, &scope, &terms.app_tag())?;
+        let data = outbox.read()?;
+        let (checkpoint, pending) = Checkpoint::decode(&data, terms.max_ticks)?;
+        let (mut replay, mut channel, model_plan, mac_key) = Self::initialize(
+            model,
+            config,
+            prompt,
+            temperature_q16,
+            scope,
+            terms.max_ticks,
+            terms.unit_price,
+            terms.expiry_slot,
+            terms.payee_owner_root,
+            terms.payer_refund_owner_root,
+            custody,
+            &checkpoint.salt,
+        )?;
+        let (body, tag) = data.split_at(data.len() - MAC);
+        if blake3::keyed_hash(&mac_key, body) != blake3::Hash::from_bytes(tag.try_into().unwrap())
+            || channel.shielded_terms() != Some(&terms)
+            || expected_tick as usize != checkpoint.tokens.len()
+            || expected_digest != checkpoint.digest
+            || expected_pending != pending.map(|(_, nonce)| nonce)
+        {
+            return Err(engine_err(
+                "client history, lease or expected frontier mismatch",
+            ));
+        }
+
+        // Reconstruct the private cursor in isolation. Never send, publish or
+        // save any frame during recovery. Only return a fully consistent pair.
+        let mut tip = [0; FRAME];
+        for _ in &checkpoint.tokens {
+            tip = channel.issue_and_verify_next_tick()?.to_wire_bytes();
+        }
+        if checkpoint.frame != tip {
+            return Err(engine_err(
+                "restored payment does not match accepted prefix",
+            ));
+        }
+        if !checkpoint.tokens.is_empty() {
+            (replay.state, replay.pending_input, replay.chain) =
+                replay::rebuild(model.model, config, prompt, &checkpoint.tokens)?;
+        }
+        Ok(Self {
+            model_plan,
+            outbox,
+            mac_key,
+            checkpoint,
+            replay,
+            channel,
+            temperature_q16,
+            failed: false,
+            pending,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initialize(
+        model: &'a StapledReplayModel<'a>,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        scope: Digest,
+        max_ticks: u64,
+        unit_price: u64,
+        expiry: u64,
+        worker: Digest,
+        buyer: Digest,
+        custody: &Digest,
+        salt: &Digest,
+    ) -> Result<
+        (
+            StapledReplayVerifier<'a>,
+            TabTickSession,
+            Digest,
+            Zeroizing<Digest>,
+        ),
+        InferenceError,
+    > {
+        if !(1..=POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64).contains(&max_ticks) {
+            return Err(engine_err("channel exceeds Pool5 settlement circuit"));
+        }
+        if custody == &[0; 32] {
+            return Err(engine_err("missing client custody"));
+        }
+        if prompt
+            .iter()
+            .any(|&t| t as usize >= model.model.config.vocab_size)
+        {
+            return Err(engine_err("prompt token exceeds model vocabulary"));
+        }
+        let prompt_digest = stapled_prompt_digest_for_tokens(prompt);
+        let replay = StapledReplayVerifier::new(model, config, prompt, prompt_digest)?;
+        let model_plan = replay::model_plan(model, config);
+        let domain = payword_chan_domain(max_ticks, unit_price, expiry, &worker, &buyer);
+        // A fully exhausted PayWord chain discloses its last preimage. This
+        // must never authorize another lease or authenticate a checkpoint.
+        let mut keys = blake3::Hasher::new_keyed(custody);
+        keys.update(b"DRGPAYW/client-keys/v1")
+            .update(salt)
+            .update(&scope)
+            .update(&domain)
+            .update(&model_plan)
+            .update(&prompt_digest)
+            .update(&temperature_q16.to_le_bytes());
+        let mut material = keys.finalize_xof();
+        let mut pay_seed = Zeroizing::new([0; 32]);
+        let mut mac_key = Zeroizing::new([0; 32]);
+        material.fill(&mut *pay_seed);
+        material.fill(&mut *mac_key);
+        let channel = TabTickSession::new_shielded_pool5(
+            *pay_seed,
+            scope,
+            max_ticks as u32,
+            unit_price,
+            expiry,
+            worker,
+            buyer,
+        )?;
+        Ok((replay, channel, model_plan, mac_key))
+    }
+
+    pub fn terms(&self) -> &Pool5PayWordChannelTerms {
+        self.channel.shielded_terms().expect("always Pool5")
+    }
+
+    pub fn released(&self) -> u32 {
+        self.checkpoint.tokens.len() as u32
+    }
+
+    pub fn tokens(&self) -> &[u32] {
+        &self.checkpoint.tokens
+    }
+    pub fn last_response_digest(&self) -> Digest {
+        self.checkpoint.digest
+    }
+    pub fn state(&self) -> &BonsaiModelState {
+        &self.replay.state
+    }
+    pub fn chain(&self) -> &StapledStepChain {
+        self.replay.chain()
+    }
+
+    pub(super) fn challenge(
+        &mut self,
+        commit: VrfServerCommitment,
+        slot: u64,
+    ) -> Result<[u8; 32], InferenceError> {
+        if self.failed
+            || self.pending.is_some()
+            || self.channel.remaining_ticks() == 0
+            || slot >= self.terms().expiry_slot
+        {
+            return Err(engine_err("pending response, exhausted or expired channel"));
+        }
+        let nonce = sha256(&[
+            b"dreggference/inference/challenge/v1",
+            &self.terms().app_tag(),
+            &self.replay.chain().digest(),
+            &SeedSource::OsEntropy.draw(b"dreggference/inference/nonce"),
+        ]);
+        self.pending = Some((commit, nonce));
+        Ok(nonce)
+    }
+
+    /// Save the challenge before the controller exposes it. In case of a
+    /// failed sync the caller must reopen against the authoritative frontier.
+    pub(super) fn save_pending(&mut self) -> Result<(), InferenceError> {
+        if self.failed || self.pending.is_none() {
+            return Err(engine_err("no challenge to persist"));
+        }
+        self.failed = true;
+        self.checkpoint
+            .save(&self.outbox, &self.mac_key, self.pending, false)?;
+        self.failed = false;
+        Ok(())
+    }
+
+    /// Return only the replayed token and its cumulative payment. A failed
+    /// replay may poison the forward state. Stop this generation on error.
+    pub(super) fn accept(
+        &mut self,
+        response: Vec<u8>,
+        slot: u64,
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
+        if self.failed || slot >= self.terms().expiry_slot {
+            return Err(engine_err("failed or expired channel"));
+        }
+        let (commit, nonce) = self
+            .pending
+            .take()
+            .ok_or_else(|| engine_err("unsolicited response"))?;
+        self.failed = true;
+        let digest = sha256(&[&response]);
+        let verdict = self
+            .replay
+            .verify_next_replay_bytes(
+                response,
+                nonce,
+                commit,
+                self.released().into(),
+                self.temperature_q16,
+            )
+            .map_err(|e| engine_err(e.to_string()))?;
+        let frame = self.channel.release_stapled_verified_tick(&verdict)?;
+        let token = verdict.selected_token();
+        let mut next = self.checkpoint.clone();
+        next.digest = digest;
+        next.frame = frame.to_wire_bytes();
+        next.tokens.push(token);
+        next.save(&self.outbox, &self.mac_key, None, false)?;
+        self.checkpoint = next;
+        self.failed = false;
+        Ok((token, frame))
+    }
+
+    /// Redelivery only. This checks the chain word and matching response
+    /// against trusted local storage. Only resume authenticates the history
+    /// under external custody and checks an independently pinned frontier.
+    pub fn recover_payment(
+        path: &Path,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        response: &[u8],
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
+        let journal = Journal::lock(path, ROLE, &scope, &terms.app_tag())?;
+        let (checkpoint, _) = Checkpoint::decode(&journal.read()?, terms.max_ticks)?;
+        let mut verifier = ShieldedPayWordVerifier::new(terms, scope, terms.max_ticks as u32)
+            .map_err(|_| engine_err("bad payment terms"))?;
+        verifier
+            .verify_wire_tick(&checkpoint.frame)
+            .map_err(|_| engine_err("bad saved payment"))?;
+        checkpoint.redeliver(response)
+    }
+
+    /// Live retries use only the last durably accepted payment.
+    pub fn last_payment(&self, response: &[u8]) -> Result<(u32, TabTickFrame), InferenceError> {
+        self.checkpoint.redeliver(response)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_resume_rejects_rechecksummed_history_at_exhaustion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client");
+        let model = crate::bonsai_engine::fixtures::synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let model = StapledReplayModel::commit(&model).unwrap();
+        let cfg = BonsaiRunConfig::default();
+        let prompt = [1, 2];
+        let scope = [0x31; 32];
+        let custody = [0x32; 32];
+        let digest = [0x33; 32];
+        let terms = {
+            let mut client = InferenceMeter::new(
+                &model, &cfg, &prompt, 65536, scope, 2, 1, 500, [0x34; 32], [0x35; 32], &path,
+                &custody,
+            )
+            .unwrap();
+            // Fabricate only the prior acceptance history. Use the real
+            // cursor to make the final frame verifiable even after tampering.
+            client.channel.issue_and_verify_next_tick().unwrap();
+            let frame = client.channel.issue_and_verify_next_tick().unwrap();
+            assert_eq!(frame.tick, 2);
+            assert_ne!(frame.preimage, custody);
+            assert_ne!(frame.preimage, *client.mac_key);
+            client.checkpoint.digest = digest;
+            client.checkpoint.tokens = vec![3, 4];
+            client.checkpoint.frame = frame.to_wire_bytes();
+            client
+                .checkpoint
+                .save(&client.outbox, &client.mac_key, None, false)
+                .unwrap();
+            *client.terms()
+        };
+        let resume = || {
+            InferenceMeter::resume(
+                &model, &cfg, &prompt, 65536, scope, terms, &path, &custody, 2, digest, None,
+            )
+        };
+        {
+            let client = resume().unwrap();
+            assert_eq!(client.tokens(), &[3, 4]);
+            let mut data = client.outbox.read().unwrap();
+            // Keep the final token, tick, payword and response digest intact.
+            // Rewrite an earlier token and regenerate the public checksum.
+            data[HEADER] ^= 1;
+            client.outbox.save(&[&data], false).unwrap();
+            let rechecked = client.outbox.read().unwrap();
+            let (altered, _) = Checkpoint::decode(&rechecked, terms.max_ticks).unwrap();
+            assert_eq!(altered.tokens, [2, 4]);
+        }
+        assert!(resume().is_err());
+    }
+}

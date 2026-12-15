@@ -5796,6 +5796,38 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
     }
 }
 
+/// The prover and a restarted generation must feed the same dequantized
+/// values into the next layer. The inner backend's FP32 result is not used.
+struct StapledProjection {
+    x_i64: Vec<i64>,
+    y_i128: Vec<i128>,
+    proved_out: Vec<f32>,
+    last_row_scale_bits: u32,
+}
+
+fn stapled_projection(
+    packed: &bonsai_model::four_russians_sumcheck::PackedFourRussiansTernary,
+    weight: &BonsaiPtq1Weight,
+    x_rot: &[f32],
+    rows: usize,
+    act_bits: u8,
+) -> Result<StapledProjection, InferenceError> {
+    if (packed.cols(), packed.rows()) != (weight.k, weight.n) {
+        return Err(engine_err(format!("packed shape mismatch for '{}'", weight.name)));
+    }
+    let qa = quantize_activations_absmax(x_rot, rows, weight.k, act_bits)?;
+    let x_i64: Vec<i64> = qa.data.iter().map(|&v| i64::from(v)).collect();
+    let y_i128 = packed.cleartext_gemm_i128(&x_i64, rows);
+    let (proved_out, last_row_scale_bits) = stapled_dequantize_proved_output(
+        &y_i128,
+        &qa.act_scales,
+        rows,
+        weight.n,
+        packed.has_group_scales(),
+    );
+    Ok(StapledProjection { x_i64, y_i128, proved_out, last_row_scale_bits })
+}
+
 impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBackend<B> {
     fn prepare_weight(&mut self, weight: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         self.inner.prepare_weight(weight)?;
@@ -5836,9 +5868,8 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 .map_or(true, |lim| self.pending_records.len() < lim);
         if should_prove {
             let (packed_w, wc) = self.get_or_pack_weight(weight)?;
-            let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.act_bits)?;
-            let x_i64: Vec<i64> = qa.data.iter().map(|&v| i64::from(v)).collect();
-            let y_i128 = packed_w.cleartext_gemm_i128(&x_i64, rows);
+            let StapledProjection { x_i64, y_i128, proved_out, last_row_scale_bits } =
+                stapled_projection(&packed_w, weight, x_rot, rows, self.act_bits)?;
             let x_fp: Vec<bonsai_model::four_russians_sumcheck::Fp> = x_i64
                 .iter()
                 .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i64(v))
@@ -5848,14 +5879,6 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 .map(|&v| bonsai_model::four_russians_sumcheck::fp_from_i128(v))
                 .collect();
 
-            // The forward pass continues from the proved output, never from `inner_out`.
-            let (proved_out, last_row_scale_bits) = stapled_dequantize_proved_output(
-                &y_i128,
-                &qa.act_scales,
-                rows,
-                weight.n,
-                packed_w.has_group_scales(),
-            );
             if inner_out.len() != proved_out.len() || inner_out.iter().any(|v| !v.is_finite()) {
                 return Err(engine_err(format!(
                     "inner backend projection '{}' shape/finiteness diverged from proved PTQ1_0 output",

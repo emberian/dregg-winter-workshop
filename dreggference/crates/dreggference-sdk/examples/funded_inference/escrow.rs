@@ -1,0 +1,348 @@
+//! Local ledger adapter. The test PRFs and trusted reserves are fixtures.
+//! Funding and collection use the same depth-12 proofs as the SDK lifecycle.
+use super::{tier, QUOTE};
+use dreggference_sdk::dreggfi_router::{
+    draw_os_bytes, seal_dreggfi_discovery_memo, seal_dreggfi_joinsplit_memo, AuctionDelivery,
+    ChainShieldedPool, DreggFiClientWallet, PayWordStatus, WalletPublicDescriptor,
+};
+use dreggference_wire::{
+    pool5::{pool5_spend_binding, DrgPool5Note},
+    pool5_discovery::TREE_POOL5_L1,
+    pool5_joinsplit::pool5_joinsplit_memo_hash,
+    pool5_payword::{
+        pool5_payword_binding, prove_pool5_payword_settle_os, Pool5PayWordChannelTerms,
+        Pool5PayWordSettleWitness, ShieldedPayWordVerifier, PAYWORD_SETTLE_MODE_REFUND,
+        PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+    },
+};
+use panzk_passkey::prf_custody::FaceIdPrfCustody;
+use panzk_passkey_wasm::pool5::{
+    DiscoveredPool5Note, Pool5DepthMode, Pool5SpendRequest, Pool5VaultInput, WasmPool5Vault,
+};
+
+#[path = "../../tests/support/auction.rs"]
+mod fixture;
+
+const BUYER: [u8; 32] = [42; 32];
+const WORKER: [u8; 32] = [43; 32];
+const RESERVE: u64 = 10;
+
+pub struct Escrow {
+    pub scope: [u8; 32],
+    pub leaf: [u8; 32],
+    pub secret: [u8; 32],
+    pub salt: [u8; 24],
+    host: ChainShieldedPool,
+    index: u32,
+    change_memo: usize,
+    buyer: WalletPublicDescriptor,
+    worker: WalletPublicDescriptor,
+}
+
+fn err(e: impl std::fmt::Debug) -> String {
+    format!("local Pool5: {e:?}")
+}
+
+fn descriptor(id: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
+    Ok(DreggFiClientWallet::from_webauthn_prf(id, None)
+        .map_err(err)?
+        .descriptor())
+}
+
+fn seal_single(
+    who: &WalletPublicDescriptor,
+    scope: &[u8; 32],
+    note: &DrgPool5Note,
+    index: u64,
+) -> Result<Vec<u8>, String> {
+    seal_dreggfi_discovery_memo(&who.ek_1024, &who.dir_id, scope, note, index, &[]).map_err(err)
+}
+
+fn recovered(host: &ChainShieldedPool, notes: &[DiscoveredPool5Note]) -> Result<u64, String> {
+    let [n] = notes else {
+        return Err("expected one discovered output".into());
+    };
+    if n.note.asset_id != QUOTE
+        || host.leaf_commitment(n.leaf_idx) != Some(n.note.commitment())
+        || host.is_nullifier_spent(&n.nullifier)
+    {
+        return Err("missing, spent or unexpected output".into());
+    }
+    Ok(n.note.amount)
+}
+
+pub fn auction() -> Result<(ChainShieldedPool, AuctionDelivery), String> {
+    let (host, delivery) = fixture::auction()?;
+    // The ready screen reports decrypted, spendable auction outputs.
+    buyer_quote(&host, delivery, &WasmPool5Vault::open(BUYER, None)?)?;
+    Ok((host, delivery))
+}
+
+fn buyer_quote(
+    host: &ChainShieldedPool,
+    delivery: AuctionDelivery,
+    wallet: &WasmPool5Vault,
+) -> Result<DiscoveredPool5Note, String> {
+    let pair = fixture::scan_pair(host, delivery, wallet)?;
+    let [goods, quote] = pair.as_slice() else {
+        return Err("missing auction proceeds".into());
+    };
+    if (goods.note.asset_id, goods.note.amount) != (fixture::GOODS, 10)
+        || recovered(host, std::slice::from_ref(quote))? != 140
+    {
+        return Err("unexpected partial fill".into());
+    }
+    if host.is_nullifier_spent(&goods.nullifier) || host.vault_balance(&QUOTE) != 250 {
+        return Err("unexpected auction ledger".into());
+    }
+    Ok(pair.into_iter().nth(1).expect("pair checked above"))
+}
+
+pub fn fund(
+    mut host: ChainShieldedPool,
+    delivery: AuctionDelivery,
+    terms: Pool5PayWordChannelTerms,
+) -> Result<Escrow, String> {
+    let buyer = descriptor(BUYER)?;
+    let worker = descriptor(WORKER)?;
+    if (terms.max_ticks, terms.unit_price, terms.expiry_slot) != (5, 2, 500)
+        || terms.payer_refund_owner_root != buyer.owner_root
+        || terms.payee_owner_root != worker.owner_root
+    {
+        return Err("unexpected channel terms".into());
+    }
+    let secret = draw_os_bytes().map_err(err)?;
+    let salt = draw_os_bytes().map_err(err)?;
+    let scope = host.pool_scope();
+    let wallet = WasmPool5Vault::open(BUYER, None)?;
+    let quote = buyer_quote(&host, delivery, &wallet)?;
+    let change = DrgPool5Note::standard(
+        QUOTE,
+        quote.note.amount - RESERVE,
+        buyer.owner_root,
+        draw_os_bytes().map_err(err)?,
+    );
+    let memo = seal_single(&buyer, &scope, &change, u64::from(host.tree().len()) + 1)?;
+    let hash = pool5_joinsplit_memo_hash(&[&memo]);
+    let security = tier();
+    let req = Pool5SpendRequest::fund_payword_channel(
+        Pool5DepthMode::ProductionD12,
+        security,
+        host.current_root(),
+        scope,
+        QUOTE,
+        [
+            Pool5VaultInput {
+                note: quote.note,
+                is_dummy: false,
+                leaf_idx: quote.leaf_idx,
+                path: host
+                    .tree()
+                    .opening(quote.leaf_idx as u32)
+                    .ok_or("missing quote opening")?
+                    .0,
+            },
+            Pool5VaultInput::dummy(12, buyer.owner_root, draw_os_bytes().map_err(err)?),
+        ],
+        RESERVE,
+        &terms,
+        &secret,
+        salt,
+        change,
+        DrgPool5Note::standard(QUOTE, 0, buyer.owner_root, draw_os_bytes().map_err(err)?),
+        pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &hash),
+    );
+    let bundle = wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?;
+    bundle.verify(security)?;
+    let stmt = bundle.statement;
+    if stmt.pool_scope != scope
+        || stmt.pool_root != host.current_root()
+        || stmt.pub_out != 0
+        || stmt.nf0 != quote.nullifier
+        || stmt.binding != req.binding
+        || stmt.cm_out != req.outputs.map(|note| note.commitment())
+    {
+        return Err("funding statement mismatch".into());
+    }
+    let ([index, _, _], _) = host.apply_spend_transition(&stmt).map_err(err)?;
+    let change_memo = host.published_memos().len();
+    host.publish_memo(memo);
+    let leaf = host
+        .live_payword_leaf(&terms, &req.outputs[0], index.into(), &secret)
+        .ok_or("channel was not funded")?;
+    Ok(Escrow {
+        scope,
+        leaf,
+        secret,
+        salt,
+        host,
+        index,
+        change_memo,
+        buyer,
+        worker,
+    })
+}
+
+impl Escrow {
+    pub fn live_leaf(&self, terms: Pool5PayWordChannelTerms) -> Result<[u8; 32], String> {
+        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
+        if self.scope != self.host.pool_scope()
+            || self
+                .host
+                .live_payword_leaf(&terms, &channel, self.index.into(), &self.secret)
+                != Some(self.leaf)
+        {
+            return Err("channel already consumed or opening mismatch".into());
+        }
+        Ok(self.leaf)
+    }
+
+    pub fn collect(
+        &mut self,
+        terms: Pool5PayWordChannelTerms,
+        frame: &[u8],
+    ) -> Result<(u64, u64), String> {
+        // A restarted worker retains only the cumulative DTIK0001.
+        let mut verifier = ShieldedPayWordVerifier::new(terms, self.scope, 5).map_err(err)?;
+        verifier.verify_wire_tick(frame).map_err(err)?;
+        let v = verifier.current_voucher();
+        self.settle(terms, v.tick.into(), v.preimage)
+    }
+
+    pub fn refund(&mut self, terms: Pool5PayWordChannelTerms) -> Result<u64, String> {
+        self.settle(terms, 0, terms.pay_root)
+            .map(|(_, total)| total)
+    }
+
+    fn settle(
+        &mut self,
+        terms: Pool5PayWordChannelTerms,
+        k: u64,
+        preimage: [u8; 32],
+    ) -> Result<(u64, u64), String> {
+        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
+        self.live_leaf(terms)?;
+        let due = k * terms.unit_price;
+        let payee_salt = draw_os_bytes().map_err(err)?;
+        let outputs = [
+            terms.payee_proceeds_note(QUOTE, due, payee_salt),
+            terms.payer_refund_note(QUOTE, RESERVE - due, self.salt),
+        ];
+        // Retain public descriptors at funding. Even an offline buyer can
+        // receive a refund, and timeout requires no worker credentials.
+        let first = self.host.tree().len();
+        // The circuit suppresses zero-value leaves. Only two positive
+        // outputs use the V3 pair transport.
+        let envelopes = match due {
+            0 => vec![seal_single(
+                &self.buyer,
+                &self.scope,
+                &outputs[1],
+                first.into(),
+            )?],
+            RESERVE => vec![seal_single(
+                &self.worker,
+                &self.scope,
+                &outputs[0],
+                first.into(),
+            )?],
+            _ => vec![
+                seal_dreggfi_joinsplit_memo(&self.worker, &self.scope, &outputs, TREE_POOL5_L1, 0)
+                    .map_err(err)?,
+                seal_dreggfi_joinsplit_memo(&self.buyer, &self.scope, &outputs, TREE_POOL5_L1, 1)
+                    .map_err(err)?,
+            ],
+        };
+        let hash =
+            pool5_joinsplit_memo_hash(&envelopes.iter().map(Vec::as_slice).collect::<Vec<_>>());
+        let (signer, mode, slot) = if k == 0 {
+            (BUYER, PAYWORD_SETTLE_MODE_REFUND, terms.expiry_slot)
+        } else {
+            (WORKER, PAYWORD_SETTLE_MODE_TICKS, 450)
+        };
+        let custody = FaceIdPrfCustody::from_prf_secret(signer).map_err(err)?;
+        let recipient = [79; 32];
+        let account = [80; 32];
+        let wit = Pool5PayWordSettleWitness {
+            depth: 12,
+            max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+            pool_root: self.host.current_root(),
+            pool_scope: self.scope,
+            asset_id: QUOTE,
+            deposit_amt: RESERVE,
+            salt_in: self.salt,
+            leaf_idx: self.index.into(),
+            chan_secret: self.secret,
+            terms,
+            path: self
+                .host
+                .tree()
+                .opening(self.index)
+                .ok_or("missing channel opening")?
+                .0,
+            k,
+            tick_preimage: preimage,
+            payee_salt,
+            auth_sk: *custody.sk_spend(),
+            auth_guardian_policy_root: [0; 32],
+            binding: pool5_payword_binding(
+                &[1; 32],
+                &[3; 32],
+                &self.scope,
+                terms.expiry_slot,
+                mode,
+                &recipient,
+                &account,
+                &hash,
+            ),
+        };
+        let security = tier();
+        let (stmt, proof) = prove_pool5_payword_settle_os(&wit, security).map_err(err)?;
+        let mut pool = self.host.clone();
+        let first_memo = pool.published_memos().len();
+        let (first_leaf, count) = pool
+            .settle_payword(&stmt, &proof, security, slot, recipient, account, envelopes)
+            .map_err(err)?;
+        let paid = if k == 0 {
+            0
+        } else {
+            let reopened = WasmPool5Vault::open(WORKER, None)?;
+            let notes = if count == 2 {
+                fixture::scan_pair(
+                    &pool,
+                    AuctionDelivery {
+                        first_leaf,
+                        first_memo,
+                        memo_hash: hash,
+                    },
+                    &reopened,
+                )?
+            } else {
+                reopened
+                    .scan_pool5_discovery_memos(&self.scope, &[&pool.published_memos()[first_memo]])
+            };
+            recovered(&pool, &notes)?
+        };
+        let reopened = DreggFiClientWallet::from_webauthn_prf(BUYER, None).map_err(err)?;
+        let refund = match reopened
+            .payword_status(&pool, &terms, &channel, self.index.into(), &self.secret)
+            .map_err(err)?
+        {
+            PayWordStatus::Refund {
+                ticks,
+                output,
+                spent: false,
+            } if ticks == k => output.note.amount,
+            PayWordStatus::Exhausted if due == RESERVE => 0,
+            _ => return Err("unexpected buyer refund status".into()),
+        };
+        let change = WasmPool5Vault::open(BUYER, None)?
+            .scan_pool5_discovery_memos(&self.scope, &[&pool.published_memos()[self.change_memo]]);
+        let total = recovered(&pool, &change)? + refund;
+        if paid != due || paid + total != 140 || pool.vault_balance(&QUOTE) != 250 {
+            return Err("reopened balances do not conserve auction proceeds".into());
+        }
+        self.host = pool;
+        Ok((paid, total))
+    }
+}
