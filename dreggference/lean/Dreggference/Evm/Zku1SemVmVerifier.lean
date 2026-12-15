@@ -423,7 +423,7 @@ private def fLdLe : EvmFn := {
 
 /-- Six little-endian words of a 48-byte wire digest at calldata `off` into `base` (`off` must not
 read `vLDOFF`, which the loads overwrite). -/
-private def ldDigest (off : EvmStmt) (base : Nat) : EvmStmt :=
+def ldDigest (off : EvmStmt) (base : Nat) : EvmStmt :=
   seqList ((List.range 6).flatMap fun i =>
     [sw vLDOFF (eAdd off (pushNat (8 * i))), .callFn fnLdLe, sw (base + 32 * i) (ld vBY)])
 
@@ -459,7 +459,7 @@ private def fLdExt : EvmFn := {
 }
 
 private def copy5 (dst src : Nat) : EvmStmt := mcopy (pushNat dst) (pushNat src) (pushNat 160)
-private def absorb5 (base : Nat) : EvmStmt :=
+def absorb5 (base : Nat) : EvmStmt :=
   seqList ((List.range 5).flatMap fun i => [sw vW (ld (base + 32 * i)), .callFn fnDxAbsorb])
 private def draw5 (base : Nat) : EvmStmt :=
   seqList ((List.range 5).flatMap fun i => [.callFn fnDxDraw, sw (base + 32 * i) (ld vW)])
@@ -472,12 +472,7 @@ private def mulInto (dst a b : Nat) : EvmStmt :=
 `(c0, c2)` (and `(e0, e1)`), draw `alpha` (and `beta`), and set
 `claim <- c0 + alpha (claim + c2 + alpha c2) (+ beta (e0 + alpha e1))` (`fold_challenge`,
 `sumcheck_challenge`). -/
-private def roundStep : EvmStmt := seqList [
-  sw vEI (pushNat mMSG), .callFn fnLdExt,
-  sw vEI (pushNat (mMSG + 160)), .callFn fnLdExt,
-  whenDo (ld vT1) (seqList [
-    sw vEI (pushNat (mMSG + 320)), .callFn fnLdExt,
-    sw vEI (pushNat (mMSG + 480)), .callFn fnLdExt]),
+def claimStep : List EvmStmt := [
   absorb5 mMSG, absorb5 (mMSG + 160),
   whenDo (ld vT1) (seqList [absorb5 (mMSG + 320), absorb5 (mMSG + 480)]),
   draw5 mALPHA,
@@ -492,6 +487,13 @@ private def roundStep : EvmStmt := seqList [
     xor5Into (mMSG + 640) (mMSG + 320),
     mulInto (mMSG + 640) mBETA (mMSG + 640),
     xor5Into mCLAIM (mMSG + 640)])]
+
+private def roundStep : EvmStmt := seqList ([
+  sw vEI (pushNat mMSG), .callFn fnLdExt,
+  sw vEI (pushNat (mMSG + 160)), .callFn fnLdExt,
+  whenDo (ld vT1) (seqList [
+    sw vEI (pushNat (mMSG + 320)), .callFn fnLdExt,
+    sw vEI (pushNat (mMSG + 480)), .callFn fnLdExt])] ++ claimStep)
 
 /-- `fn 14`: run the `vNR` plan words at calldata `vP1` on the duplex state at `mST` and the claim
 at `mCLAIM`, reading wire bytes from calldata `vLDOFF`: `1` a fold round, `2` a tail round, `3`
@@ -549,7 +551,7 @@ private def retDigest (base : Nat) : EvmStmt :=
 
 /-- Hash the leaf whose wire bytes are `vL0` bytes at calldata `vP0`, at `(vCT, vCIDX)`, into
 `mDIG` (`bin_hash_field_leaf`). -/
-private def leafHash : EvmStmt := seqList [
+def leafHash : EvmStmt := seqList [
   need (eIsZero (eAnd (ld vL0) (pushNat 7))),
   sw vHN (eShr (ld vL0) (pushNat 3)),
   sw vT1 (pushNat 0),

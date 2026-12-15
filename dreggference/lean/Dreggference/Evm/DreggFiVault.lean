@@ -192,24 +192,27 @@ evm_fn vaultCommitRoot := {
   return_words! [root];
 }
 
-/-- Compute `spendStatementsRoot` for `SpendParams` at calldata byte `4` (`320` B). -/
-def eSpendStatementsRootAt4 : EvmStmt :=
+/-- Compute `spendStatementsRoot` for `SpendParams` at an arbitrary calldata offset (`320` B). -/
+def eSpendStatementsRoot (scope : EvmStmt) (base : Nat) : EvmStmt :=
   evm_expr {
     keccak_pack[
       ascii: "DRGPOOL5/EVM/SPEND/v1",
-      b32:  sload[pushNat vSlotPoolScope],
-      b32:  cd[pushNat 4],   -- poolRoot
-      b32:  cd[pushNat 36],  -- nf0
-      b32:  cd[pushNat 68],  -- nf1
-      b32:  cd[pushNat 100], -- cmOut[0]
-      b32:  cd[pushNat 132], -- cmOut[1]
-      b32:  cd[pushNat 164], -- cmOut[2]
-      b32:  cd[pushNat 196], -- pubAsset
-      u128: cd[pushNat 228], -- pubOut
-      addr: cd[pushNat 260], -- recipient
-      b32:  cd[pushNat 292]  -- memoHash
+      b32:  scope,
+      b32:  cd[pushNat (base + 0)],   -- poolRoot
+      b32:  cd[pushNat (base + 32)],  -- nf0
+      b32:  cd[pushNat (base + 64)],  -- nf1
+      b32:  cd[pushNat (base + 96)], -- cmOut[0]
+      b32:  cd[pushNat (base + 128)], -- cmOut[1]
+      b32:  cd[pushNat (base + 160)], -- cmOut[2]
+      b32:  cd[pushNat (base + 192)], -- pubAsset
+      u128: cd[pushNat (base + 224)], -- pubOut
+      addr: cd[pushNat (base + 256)], -- recipient
+      b32:  cd[pushNat (base + 288)]  -- memoHash
     ]
   }
+
+def eSpendStatementsRootAt4 : EvmStmt :=
+  eSpendStatementsRoot (eSload (pushNat vSlotPoolScope)) 4
 
 /-- `spendPrivate(SpendParams,bytes)` (`5db45e00`). -/
 evm_fn vaultSpendPrivate := {

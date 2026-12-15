@@ -174,7 +174,7 @@ theorem krvVerifyReceipt_worldPure (ctx : Jaune.CallContext) :
 theorem spendStatementsRoot_worldPure (fns : Array EvmFn) (ctx : Jaune.CallContext)
     (rank hidden : Nat) :
     EvmWorldPure fns ctx rank hidden eSpendStatementsRootAt4 := by
-  unfold eSpendStatementsRootAt4
+  unfold eSpendStatementsRootAt4 eSpendStatementsRoot
   evm_frame
 
 /-- Nested disjoint-scratch `eFlashFillStatementsRootNestedM` is strictly world-pure. -/

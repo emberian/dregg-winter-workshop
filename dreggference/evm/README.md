@@ -74,7 +74,7 @@ JoinSplit relation and outer framing. The 16 lanes share a prover.
 
 The [browser and native prover](../crates/dreggference-wire/src/evm_joinsplit.rs)
 uses the same two inputs, three commitments and eleven public fields as the
-vault. The proof includes the ordinary rows, public wiring, both halves of
+vault. The proof includes the ordinary rows, public wiring, all segments of
 each Keccak permutation, and one hiding opening. Direct verification is
 implemented in Rust and Wasm. The deployed EVM proof interface cannot verify
 this wire yet. Do not submit it as a spend.
@@ -88,24 +88,34 @@ cover every emitted port address and relate their equations to the spend
 theorem. The theorem assumes satisfied rows and correct checkpoint equations.
 Serialization, Rust decoding and the cryptographic verifier are separate obligations.
 
-Both schedules use one bit per GKR pack, one shared gather, Standard128 and
+All three schedules use one bit per GKR pack, one shared gather, Standard128 and
 18 grinding bits. Removing the packed multiplication messages and three
-redundant gathers saves 591 mask slots. That leaves 834. At 20 committed
+redundant gathers saves 591 mask slots. That leaves 834 for JSP1. At 20 committed
 variables the bank needs 5 × (834 + 40) = 4,370 words. After alignment it
 occupies 4,416 words. The padded table uses another 4,096. The small
 schedule provides 9,216 usable words.
 
-| Two funded inputs, self-submitted statement | Fast | Small |
-| --- | ---: | ---: |
-| Committed bits | 2^21 | 2^20 |
-| Encoded base symbols | 2^18 | 2^23 |
-| Queries | 174 | 58 |
-| Ordinary rows including tag + wiring | 5,480 B | 5,480 B |
-| Hidden Keccak | 28,032 B | 28,032 B |
-| Opening in the seeded test | 131,392 B | 72,608 B |
-| Complete native proof | 164,904 B | 106,120 B |
+[JSP2](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPortsQuarter.lean)
+appends 90 states of 25 words each to that same table. Keccak-f uses
+rounds 0–5, 6–11, 12–17 and 18–23. TurboSHAKE occupies the last two
+segments. All eight boundary evaluations share one gather. Lean derives
+the original port equations from these six-round equations. The logical
+8,192-word table has a zero tail. Tiling commits only 6,176 live words.
+The 538 mask slots (99 rows, 40 wiring, 399 permutation) need a 2,944-word
+aligned bank, leaving 96 usable words. JSP2 uses its own transcript domain
+and the JSPQ wire tag. Fast and Small retain JSP1 and JSPF.
 
-The larger code domain of the small schedule takes more proving time and
+| Two funded inputs, self-submitted statement | Fast | Small | Quarter |
+| --- | ---: | ---: | ---: |
+| Committed bits | 2^21 | 2^20 | 2^20 |
+| Encoded base symbols | 2^18 | 2^23 | 2^23 |
+| Queries | 174 | 58 | 58 |
+| Ordinary rows including tag + wiring | 5,480 B | 5,480 B | 5,640 B |
+| Hidden Keccak | 28,032 B | 28,032 B | 16,032 B |
+| Opening in the seeded test | 131,392 B | 72,608 B | 71,984 B |
+| Complete native proof | 164,904 B | 106,120 B | **93,656 B** |
+
+The larger code domain of Small and Quarter takes more proving time and
 memory. Its [Lean certificate](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean)
 checks the conditional opening bound at the exact query count and proximity
 witness. This certificate does not establish whole-protocol security.
@@ -117,13 +127,15 @@ The verifier selects pivots from the public matrix, reconstructs the missing
 symbols, and still checks every leaf hash and fold. Rank failure is an error.
 No pivot indices travel on the wire.
 
-For the small schedule, fixed bytes total 33,512 + 16,240. At most 58
+Fixed bytes total 33,512 + 16,240 for Small and 21,672 + 16,240 for Quarter. At most 58
 different groups of 59 transmitted words cost 27,376 bytes. At depth i,
 at most min(2^i, 58) nodes of the height-17 tree are occupied. Summing twice
 the occupied parents minus the occupied children gives at most 644 siblings
-of 48 bytes each. Hence the proof is at most **108,040 bytes**. Rounding
-the proof up to whole ABI words and adding the 388-byte spend header gives
-108,452 bytes before the Ethereum transaction envelope.
+of 48 bytes each. Thus Small is bounded by 108,040 B and Quarter by
+**96,200 B**. An experimental Quarter envelope repeats all 11 public fields
+because the vault forwards a digest. Add these 352 bytes, round up to whole
+ABI words and add the 388-byte spend header for at most 96,964 calldata
+bytes before the Ethereum transaction envelope.
 
 The vault's 131,072-byte proof cap is a local policy. The
 [Geth legacy pool](https://github.com/ethereum/go-ethereum/blob/master/core/txpool/legacypool/legacypool.go)
@@ -134,26 +146,51 @@ sets a minimum transaction charge. Take the maximum of the ordinary transaction 
 The seeded small proof alone implies a floor of 4,246,270 gas including
 the transaction base, before any ABI bytes.
 
-## Integration work
+## Settlement experiments
 
-1. Implement an EVM-verifiable terminal proof. The binary slab, the Ext3
-   front end and the prime-field WHIR verifier use different fields and
-   transcripts. Bind the full JoinSplit relation, its port plan, the ordered
-   public words and the packed vault digest. A digest-only check cannot
-   replace verification. Keep a direct path usable by one user.
-2. Test a six-round checkpoint schedule. It needs 90 additional 25-word
-   states. The model budgets 6,176 words and a 2,944-word aligned bank.
-   A dense power-of-two host no longer fits. A tiled host has just 96
-   spare words. The projected 12,000-byte saving depends on a four-part
-   GKR, its round constants, and a matching Lean relation and witness.
-3. Connect the actual child obligations to the recursive statement.
-   [Fixed-point recursion](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
-   checks the leaf on the host and samples fresh public-matrix evaluations.
-   [DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) extracts deferred
-   claims but passes an empty sumcheck list in that path. Bind child spend
-   statements, ordered state transitions, verifier checks and the terminal
-   opening. Measure the total for independent clients, including all
-   authentication, certification and settlement calls.
+None of these components exposes a receipt selector. The first three
+use a common seeded JSPQ fixture. The partial checks take intermediate
+values as inputs. They cannot be composed by trusting the caller to choose
+those values.
+
+| Check | Measured execution gas | Scope |
+| --- | ---: | --- |
+| [Statement](test/Jsp2Statement.t.sol) | — | Shares the vault's packed digest function. Returns the exact 509-byte slab transcript input and checks the opening header. |
+| [Merkle opening](test/Jsp2Tree.t.sol) | 32,385,074 | 58 expanded leaves, 591 sibling digests, 648 internal hashes. The caller supplies indices and root. |
+| [Polynomial terminal](test/BinPcsTerminal.t.sol) | 6,573,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
+| [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
+| [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 2,334,296 | Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 2,213,366. |
+
+**Direct route.** The native hash experiment changes the hash and
+implementation together. It does not establish a security bound, create a
+new full commitment or fix binary-field arithmetic costs. Even a free
+Merkle check leaves an expensive binary polynomial verifier. The prime-field
+route uses two 32-bit limbs per word and a public prefix padded to 128 cells.
+A challenge derived after commitment binds that prefix. A second valid
+opening for a different first limb fails the public check. The verifier
+still needs range and bitwise constraints, private rows, the actual Keccak
+relations, and their wiring to the same commitment. The first useful cost
+test is a complete six-round segment including limb decomposition, selector
+evaluation and its share of the final opening. Keep a direct one-user path.
+The Johnson128 accounting and Standard128 accounting differ.
+
+**Recursive route.** The [tree subproof](../crates/dreggference-wire/tests/jspq_recursive_tree.rs)
+constrains the real 880 Keccak-p12 permutations and their wiring. On the
+seeded path it uses 47,546 words and 22,006 rows. Its transparent outer proof
+costs 4,464 + 49,776 + 170,320 = **224,560 B**, excluding the public
+reconstructed fibers (29,696 B) and indices. The client verifier still
+derives the queries and reconstructs the omitted words on the host.
+A single tree wrapped this way expands the proof. Test shared openings
+across independent children, including the one-child case, and account for
+the constraints needed to reconstruct the transcript and fibers.
+
+[Fixed-point recursion](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
+checks the leaf on the host and samples fresh public-matrix evaluations.
+[DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) extracts deferred
+claims but passes an empty sumcheck list in that path. Bind child spend
+statements, ordered state transitions, verifier checks and the terminal
+opening. Measure the total for independent clients, including all
+authentication, certification and settlement calls.
 
 See [the comparison and wallet coverage tracker](COMPARISON.md) for the
 reference workload, remaining protocol features and measurement boundaries.
@@ -178,4 +215,17 @@ gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16
 (cd dsig-v2/lean && lake build Dsig.ConcreteSecurity.EvmJoinSplitPlan)
 cargo test -p dreggference-wire --features evm-proof --lib -- evm_joinsplit pool5_joinsplit_evm --test-threads=1 --nocapture
 cargo run -p dsig-slab --example evm_rates
+```
+
+Regenerate the quarter descriptor and EVM test vectors in this order.
+Use the seeded randomness only for these fixtures.
+
+```sh
+(cd panzk/lean && lake build PanZk.Authmesh.Pool5JoinSplitEvmPortsQuarter && lake env lean --run Pool5EvmPortsEmit.lean --jsp2 /tmp/d16-q.jsp)
+gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16_q.jsp.gz | cmp - /tmp/d16-q.jsp
+export JSP2_FIXTURES="$PWD/dreggference/evm/test/fixtures"
+cargo test -p dreggference-wire --features evm-fixtures --lib -- evm_joinsplit::tests::quarter_opening --nocapture
+cargo test -p dreggference-wire --features evm-whir-fixtures --lib -- jsp2_whir --nocapture
+cargo test --release -p dreggference-wire --features evm-fixtures --test jspq_recursive_tree -- --ignored --nocapture
+(cd dreggference/evm && forge test --match-contract '(Jsp2.*|BinPcsTerminal)Test' -vv)
 ```
