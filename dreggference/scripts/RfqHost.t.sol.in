@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+import {IDreggFiVault} from "../src/DreggFiTypes.sol";
+import {RowStages, RowOpening} from "./RowStages.sol";
+
+interface FixtureVm {
+    function etch(address target, bytes calldata runtime) external;
+    function readFileBinary(string calldata path) external returns(bytes memory);
+    function warp(uint256 time) external;
+    function prank(address sender) external;
+    function expectRevert() external;
+    function expectRevert(bytes calldata message) external;
+}
+
+// Stand-ins ONLY for completed algebra and PCS. Test the actual quote router
+// and Lean spend path with cheap deterministic inputs, separate from pricing.
+contract FixtureOpening {
+    function check(bytes calldata,bytes calldata,bytes calldata,bytes calldata hint) external pure returns(bool) {
+        return keccak256(hint)==keccak256("fixture");
+    }
+}
+
+contract FixtureStages is RowStages {
+    constructor(address pool) RowStages(address(0),address(0),address(0),address(0),
+        address(0),RowOpening(address(new FixtureOpening())),address(0),pool) {}
+
+    function prime(bytes32 digest) external {
+        partialChecks[keccak256(abi.encodePacked(digest,new bytes(48+472+18240)))] = true;
+    }
+}
+
+contract RfqHostTest {
+    FixtureVm constant vm = FixtureVm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    IDreggFiVault constant vault = IDreggFiVault(address(0x12345678));
+    FixtureStages host;
+    uint256 constant expiry = 1000;
+    bytes32 root;
+    bytes32 scope;
+    bytes32 a;
+    bytes32 b;
+    IDreggFiVault.SpendParams left;
+    IDreggFiVault.SpendParams right;
+
+    function leg(uint256 i) private view returns(IDreggFiVault.SpendParams memory p) {
+        p.poolRoot = root;
+        p.nf0 = bytes32(i);
+        p.nf1 = bytes32(i+1);
+        for (uint256 j; j<3; ++j) p.cmOut[j] = bytes32(100+i+j);
+    }
+
+    function preview(IDreggFiVault.SpendParams memory p) private view returns(bytes memory) {
+        return abi.encode(scope,p.poolRoot,p.nf0,p.nf1,p.cmOut,p.pubAsset,p.pubOut,p.recipient);
+    }
+
+    function statement(IDreggFiVault.SpendParams memory p) private view returns(bytes memory) {
+        return abi.encode(scope,p);
+    }
+
+    function setUp() public {
+        vm.warp(expiry-100);
+        vm.etch(address(vault),vm.readFileBinary("artifacts/DreggFiVault.bin"));
+        host = new FixtureStages(address(vault));
+        vault.initialize(bytes32(uint256(123)),address(host),address(789),0x@PROGRAM@,bytes32(uint256(2)),3600);
+        root = vault.currentRoot();
+        scope = vault.poolScope();
+        left = leg(1);
+        right = leg(10);
+        bytes28 h = bytes28(keccak256(abi.encodePacked(
+            "DRGPOOL5/EVM/RFQ/v1",expiry,keccak256(preview(left)),left.cmOut[0],
+            keccak256(preview(right)),right.cmOut[0])));
+        left.memoHash = bytes32(bytes.concat("RFQ1",h));
+        right.memoHash = left.memoHash;
+        a = vault.spendStatementsRoot(left);
+        b = vault.spendStatementsRoot(right);
+    }
+
+    function stage(IDreggFiVault.SpendParams memory p) private {
+        host.prime(vault.spendStatementsRoot(p));
+        host.stageLeg(statement(p),new bytes(48),new bytes(480),new bytes(18240),"fixture");
+    }
+
+    function direct(bytes32 digest,IDreggFiVault.SpendParams memory p) private {
+        host.finish(digest,new bytes(48),new bytes(480),new bytes(18240),"fixture",
+                    abi.encodeCall(vault.spendPrivate,(p,"")));
+    }
+
+    function unchanged() private view {
+        require(vault.currentRoot()==root && vault.nextLeafIndex()==0 && vault.committedLeafCount()==0);
+        require(!vault.nullifiers(left.nf0) && !vault.nullifiers(left.nf1));
+        require(!vault.nullifiers(right.nf0) && !vault.nullifiers(right.nf1));
+    }
+
+    function testIndependentStagingAndAtomicConsumptionAtDeadline() public {
+        stage(right);
+        vm.expectRevert("incomplete pair");
+        host.settlePair(expiry,statement(left),statement(right));
+        unchanged();
+        require(!host.legReady(a) && host.legReady(b));
+        stage(left);
+        unchanged();
+        vm.warp(expiry);
+        vm.prank(address(0xb0b));
+        host.settlePair(expiry,statement(left),statement(right));
+        require(!host.legReady(a) && !host.legReady(b));
+        require(vault.currentRoot()!=root && vault.nextLeafIndex()==6 && vault.committedLeafCount()==6);
+        require(vault.nullifiers(left.nf0) && vault.nullifiers(left.nf1));
+        require(vault.nullifiers(right.nf0) && vault.nullifiers(right.nf1));
+        vm.expectRevert("incomplete pair");
+        host.settlePair(expiry,statement(left),statement(right));
+        require(vault.nextLeafIndex()==6);
+    }
+
+    function testQuoteIsNotADirectSpend() public {
+        host.prime(a);
+        vm.expectRevert("pair only");
+        direct(a,left);
+        IDreggFiVault.SpendParams memory rewritten = left;
+        rewritten.memoHash = bytes32(0);
+        vm.expectRevert("vault refused spend");
+        direct(a,rewritten);
+        vm.expectRevert();
+        vault.spendPrivate(left,"");
+        host.stageLeg(statement(left),new bytes(48),new bytes(480),new bytes(18240),"fixture");
+        require(host.legReady(a));
+        unchanged();
+    }
+
+    function testOpeningAndStatementAreBound() public {
+        host.prime(a);
+        vm.expectRevert();
+        host.stageLeg(statement(left),new bytes(48),new bytes(480),new bytes(18240),"wrong");
+        IDreggFiVault.SpendParams memory changed = left;
+        changed.cmOut[0] = bytes32(uint256(444));
+        vm.expectRevert("missing stage");
+        host.stageLeg(statement(changed),new bytes(48),new bytes(480),new bytes(18240),"fixture");
+        require(!host.legReady(a));
+        unchanged();
+        host.stageLeg(statement(left),new bytes(48),new bytes(480),new bytes(18240),"fixture");
+        require(host.legReady(a));
+    }
+
+    function testQuoteBindsBothWholeLegsAndExpiry() public {
+        stage(left);
+        stage(right);
+        vm.expectRevert("different quote");
+        host.settlePair(expiry+1,statement(left),statement(right));
+        vm.expectRevert("different quote");
+        host.settlePair(expiry,statement(right),statement(left));
+        vm.expectRevert("duplicate leg");
+        host.settlePair(expiry,statement(left),statement(left));
+        IDreggFiVault.SpendParams memory changed = right;
+        changed.cmOut[2] = bytes32(uint256(888));
+        vm.expectRevert("different quote");
+        host.settlePair(expiry,statement(left),statement(changed));
+        vm.expectRevert("wrong scope");
+        host.settlePair(expiry,statement(left),abi.encode(bytes32(0),right));
+        changed = right;
+        changed.recipient = address(42);
+        vm.expectRevert("private legs only");
+        host.settlePair(expiry,statement(left),statement(changed));
+        changed = right;
+        changed.memoHash ^= bytes32(uint256(1));
+        vm.expectRevert("different quote");
+        host.settlePair(expiry,statement(left),statement(changed));
+        require(host.legReady(a) && host.legReady(b));
+        unchanged();
+    }
+
+    function testHostReconstructsBothCapsuleFields() public {
+        bytes32 expected = left.memoHash;
+        for (uint i; i<2; ++i) {
+            bytes32 payout = right.cmOut[0];
+            bytes32 body = keccak256(preview(right));
+            if (i==0) payout ^= bytes32(uint256(1));
+            else body ^= bytes32(uint256(1));
+            bytes28 h = bytes28(keccak256(abi.encodePacked(
+                "DRGPOOL5/EVM/RFQ/v1",expiry,keccak256(preview(left)),left.cmOut[0],
+                body,payout)));
+            left.memoHash = bytes32(bytes.concat("RFQ1",h));
+            right.memoHash = left.memoHash;
+            require(left.memoHash!=expected);
+            stage(left);
+            stage(right);
+            vm.expectRevert("different quote");
+            host.settlePair(expiry,statement(left),statement(right));
+            unchanged();
+        }
+    }
+
+    function testStaleSecondSpendRollsBackFirstAndBothApprovals() public {
+        stage(left);
+        stage(right);
+        IDreggFiVault.SpendParams memory earlier = leg(40);
+        earlier.nf1 = right.nf1;
+        bytes32 old = vault.spendStatementsRoot(earlier);
+        host.prime(old);
+        direct(old,earlier);
+        bytes32 prior = vault.commitRoot();
+        require(vault.nullifiers(right.nf1) && vault.nextLeafIndex()==3);
+        vm.expectRevert("vault refused spend");
+        host.settlePair(expiry,statement(left),statement(right));
+        require(host.legReady(a) && host.legReady(b));
+        require(vault.currentRoot()==prior && vault.nextLeafIndex()==3 && vault.committedLeafCount()==3);
+        require(!vault.nullifiers(left.nf0) && !vault.nullifiers(left.nf1));
+        require(!vault.nullifiers(right.nf0) && vault.nullifiers(right.nf1));
+    }
+
+    function testExpiryCleanupDoesNotBurn() public {
+        stage(left);
+        stage(right);
+        vm.expectRevert("live quote");
+        host.clearExpired(expiry,statement(left),statement(right));
+        vm.warp(expiry+1);
+        vm.expectRevert("expired");
+        host.settlePair(expiry,statement(left),statement(right));
+        require(host.legReady(a) && host.legReady(b));
+        host.clearExpired(expiry,statement(left),statement(right));
+        require(!host.legReady(a) && !host.legReady(b));
+        unchanged();
+    }
+}

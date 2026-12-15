@@ -29,7 +29,44 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     });
     return sig(method)+fixed+offsets.join("")+tails.join("");
   };
-  async function spend(vault,result) {
+  const clean = leg => (typeof leg === "string" ? leg : leg.statement).replace(/^0x/,"");
+  const statement = leg => {
+    const raw = clean(leg);
+    assert.match(raw,/^[0-9a-f]{704}$/i);
+    return raw;
+  };
+  const deadline = expiry => {
+    assert.ok(BigInt(expiry) >= 0n && BigInt(expiry) < (1n<<256n));
+    return word(expiry);
+  };
+  // Each side independently checks its receiving commitment, then proves
+  // agreement on both ordered statements, excluding their memo words.
+  async function capsule(leg) {
+    if (/^[0-9a-f]{128}$/i.test(clean(leg))) return clean(leg);
+    const s=statement(leg);
+    const h=await rpc("web3_sha3","0x"+s.slice(0,640));
+    return h.slice(2)+s.slice(256,320);
+  }
+  async function quote(expiry,left,right) {
+    const domain=Buffer.from("DRGPOOL5/EVM/RFQ/v1").toString("hex");
+    const data=domain+deadline(expiry)+(await capsule(left))+(await capsule(right));
+    const h=await rpc("web3_sha3","0x"+data);
+    return "0x52465131"+h.slice(2,58);
+  }
+  const pairCall=(expiry,left,right)=>encode("settlePair(uint256,bytes,bytes)",
+    [statement(left),statement(right)],deadline(expiry));
+  const clearCall=(expiry,left,right)=>encode("clearExpired(uint256,bytes,bytes)",
+    [statement(left),statement(right)],deadline(expiry));
+  const ready=async result=>BigInt(await rpc("eth_call",
+    {to:verifier,data:sig("legReady(bytes32)")+result.digest.slice(2)},"latest"))===1n;
+  async function settlePair(expiry,left,right) {
+    const data=pairCall(expiry,left,right);
+    const receipt=await transact(data,"0x0",verifier);
+    const gas=Number(BigInt(receipt.gasUsed));
+    assert.ok(!await ready(left) && !await ready(right));
+    return {transactions:1,gas,peak:gas,bytes:(data.length-2)/2,hash:receipt.transactionHash};
+  }
+  async function run(vault,result,paired) {
     const prefix = result.statement+result.proof.slice(0,23392*2);
     const y = result.proof.slice(26384*2,44624*2);
     const {tree,hint} = relay("expand",Buffer.from(result.statement+result.proof,"hex"));
@@ -72,11 +109,27 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool}) 
     const changed = Buffer.from(call.slice(2),"hex");
     changed[292]^=1;
     await reject(verifier,finish(tree,hint,changed.toString("hex")));
-    const receipt=await stage(finish(tree,hint));
-    await reject(verifier,finish(tree,hint));
+    const finishCall=finish(tree,hint);
+    let last=finishCall;
+    if (paired) {
+      // A valid, tagged leg cannot go through the ordinary finish. Nor
+      // can a caller change its memo to remove the route restriction.
+      await reject(verifier,finishCall);
+      const leg=(s,t,q)=>encode("stageLeg(bytes,bytes,bytes,bytes,bytes)",[s,t,fs,y,q]);
+      await reject(verifier,leg(mutate(result.statement,128),tree,hint));
+      await reject(verifier,leg(result.statement,mutate(tree,112),hint));
+      await reject(verifier,leg(result.statement,tree,mutate(hint,0)));
+      last=leg(result.statement,tree,hint);
+    }
+    const receipt=await stage(last);
+    await reject(verifier,last);
     await reject(vault,call);
+    if (paired) assert.ok(await ready(result));
     return {transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
-      bytes:sizes.reduce((a,b)=>a+b),openingAndVaultGas:gas.at(-1),hash:receipt.transactionHash};
+      bytes:sizes.reduce((a,b)=>a+b),hash:receipt.transactionHash,
+      ...(paired?{openingOnlyGas:gas.at(-1)}:{openingAndVaultGas:gas.at(-1)})};
   }
-  return {verifier,vk,spend,front:"0x"+args[0].slice(-40)};
+  const spend=(vault,result)=>run(vault,result,false);
+  const stageLeg=(vault,result)=>run(vault,result,true);
+  return {verifier,vk,spend,quote,stageLeg,pairCall,settlePair,ready,clearCall,front:"0x"+args[0].slice(-40)};
 }

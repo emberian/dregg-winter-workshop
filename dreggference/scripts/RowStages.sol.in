@@ -8,6 +8,11 @@ interface NativeTree {
     function verifyRowTree(bytes calldata) external view returns (bool);
 }
 
+interface RfqVault {
+    function poolScope() external view returns (bytes32);
+    function commitRoot() external returns (bytes32);
+}
+
 // Local experimental staged verifier. Anyone may carry public continuations.
 // Only a complete projection and opening can publish a statement digest.
 contract RowStages {
@@ -22,7 +27,13 @@ contract RowStages {
     address immutable scalar;
     address immutable functional;
 
-    mapping(bytes32 => bool) private partialChecks;
+    mapping(bytes32 => bool) internal partialChecks;
+    // RFQ1 is reserved in the statement's memo slot. Proof completion
+    // authorizes exactly one leg and never allows its individual execution.
+    bytes4 private constant RFQ = 0x52465131;
+    mapping(bytes32 => bool) public legReady;
+    event LegReady(bytes32 indexed digest, bytes32 indexed memo);
+    event Matched(bytes32 indexed memo, bytes32 indexed left, bytes32 indexed right, bytes32 root);
     event Frame(bytes state);
     event Next(bytes state);
 
@@ -163,20 +174,86 @@ contract RowStages {
         partialChecks[bytes32(state[:32])] = true;
     }
 
-    function finish(bytes32 digest,bytes calldata tree, bytes calldata fs, bytes calldata y, bytes calldata hint,bytes calldata spend) external {
+    function checkOpening(bytes32 digest,bytes calldata tree,bytes calldata fs,bytes calldata y,bytes calldata hint) private {
         require(fs.length == 480 && y.length == 18240);
         bytes32 key = keccak256(abi.encodePacked(digest,tree[:48],fs[:472],y));
         require(partialChecks[key], "missing stage");
         delete partialChecks[key];
         require(opening.check(tree,fs,y,hint));
+    }
+
+    function finish(bytes32 digest,bytes calldata tree,bytes calldata fs,bytes calldata y,bytes calldata hint,bytes calldata spend) external {
         // A replay-only deployment has no vault or receipt authority.
-        if (vault == address(0)) { require(spend.length==0); return; }
+        if (vault == address(0)) {
+            require(spend.length==0);
+            checkOpening(digest,tree,fs,y,hint);
+            return;
+        }
         require(spend.length==388 && bytes4(spend[:4])==0x5db45e00);
+        require(bytes4(spend[292:296])!=RFQ,"pair only");
+        checkOpening(digest,tree,fs,y,hint);
+        applySpend(digest,spend);
+    }
+
+    function applySpend(bytes32 digest,bytes memory spend) private {
         // Only the configured vault may consume this digest during the call.
         assembly ("memory-safe") { tstore(0,digest) tstore(1,1) }
         (bool paid,) = vault.call(spend);
         require(paid,"vault refused spend");
         assembly ("memory-safe") { tstore(0,0) tstore(1,0) }
+    }
+
+    // Canonical 11-word JSP2 statement. Restrict this route to private
+    // output notes, with no public transfer or user-controlled vault call.
+    function legDigest(bytes calldata leg) private view returns (bytes32) {
+        require(leg.length==352 && bytes4(leg[320:324])==RFQ,"not a quote");
+        require(bytes32(leg[:32])==RfqVault(vault).poolScope(),"wrong scope");
+        require(bytes32(leg[128:160])!=0 && bytes32(leg[224:256])==0 &&
+                bytes32(leg[256:288])==0 && bytes32(leg[288:320])==0,"private legs only");
+        return keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
+            leg[:256],leg[272:288],leg[300:352]));
+    }
+
+    function stageLeg(bytes calldata leg,bytes calldata tree,bytes calldata fs,bytes calldata y,bytes calldata hint) external {
+        bytes32 digest = legDigest(leg);
+        checkOpening(digest,tree,fs,y,hint);
+        legReady[digest] = true;
+        emit LegReady(digest,bytes32(leg[320:352]));
+    }
+
+    function quote(uint256 expiry,bytes calldata left,bytes calldata right)
+        private view returns(bytes32 a,bytes32 b,bytes32 memo) {
+        a = legDigest(left);
+        b = legDigest(right);
+        require(a!=b,"duplicate leg");
+        // Before consent each party needs only a hash and the expected
+        // recipient commitment. Reconstruct both from each proven leg.
+        memo = bytes32(RFQ) | (keccak256(abi.encodePacked(
+            "DRGPOOL5/EVM/RFQ/v1",expiry,
+            keccak256(left[:320]),left[128:160],
+            keccak256(right[:320]),right[128:160])) >> 32);
+        require(bytes32(left[320:352])==memo && bytes32(right[320:352])==memo,"different quote");
+    }
+
+    // Gas can be contributed by unrelated relayers. No burns in stageLeg.
+    // The Lean vault rechecks both live nullifier sets on this final call.
+    // Any refusal rolls back the first spend and both receipt consumptions.
+    function settlePair(uint256 expiry,bytes calldata left,bytes calldata right) external {
+        require(block.timestamp<=expiry,"expired");
+        (bytes32 a,bytes32 b,bytes32 memo) = quote(expiry,left,right);
+        require(legReady[a] && legReady[b],"incomplete pair");
+        delete legReady[a];
+        delete legReady[b];
+        applySpend(a,abi.encodePacked(bytes4(0x5db45e00),left[32:],uint256(352),uint256(0)));
+        applySpend(b,abi.encodePacked(bytes4(0x5db45e00),right[32:],uint256(352),uint256(0)));
+        emit Matched(memo,a,b,RfqVault(vault).commitRoot());
+    }
+
+    function clearExpired(uint256 expiry,bytes calldata left,bytes calldata right) external {
+        require(block.timestamp>expiry,"live quote");
+        (bytes32 a,bytes32 b,) = quote(expiry,left,right);
+        delete legReady[a];
+        delete legReady[b];
     }
 
     function verifyReceipt(bytes32 vk,bytes32 digest,bytes calldata proof) external view returns(bool) {
