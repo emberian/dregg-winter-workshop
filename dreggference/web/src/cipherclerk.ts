@@ -17,6 +17,11 @@ export interface CipherclerkDescriptor {
   ek1024Base64: string;
 }
 
+/** Public payment coordinates for one consented lookup. Local aliases stay in the wallet. */
+export type SelectedContact = Readonly<Pick<CipherclerkDescriptor, "format" | "rawBase64" | "ownerRoot5"> & {
+  poolScope: string;
+}>;
+
 export interface CipherclerkCapabilities {
   version: "1.0.0";
   protocol: "dreggos-cipherclerk-v1";
@@ -47,6 +52,7 @@ export interface CipherclerkBridge {
   inferenceStatus(): Promise<JsonObject>;
   sync(afterLeaf?: number, limit?: number): Promise<JsonObject>;
   getDescriptor(): CipherclerkDescriptor;
+  requestSelectedContact(): Promise<SelectedContact>;
   requestDisclosure(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport>;
   submitOnion(envelope: JsonObject): Promise<JsonObject>;
   pickupReceipt(token: string): Promise<JsonObject>;
@@ -73,6 +79,8 @@ export interface CipherclerkHostBindings {
   getDescriptor: () => WalletDescriptor | undefined;
   getNetwork: () => NetworkInfo | undefined;
   lockVault: () => void;
+  getSelectedContact?: () => { name: string; descriptor: WalletDescriptor; revision?: number } | undefined;
+  confirmContact?: (name: string, ownerRoot5: string, poolScope: string) => Promise<boolean> | boolean;
   confirmDisclosure?: (scope: ScopedViewingKeyExport["scope"]) => Promise<boolean> | boolean;
 }
 
@@ -153,6 +161,8 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
     postMemo: (request: JsonObject) => bindings.api.rabeMemo(request),
   });
 
+  const routes = bindings.getSelectedContact ? Object.freeze([...ROUTES, "selected_contact"]) : ROUTES;
+  let confirmingContact = false;
   const bridge: CipherclerkBridge = Object.freeze({
     version: "1.0.0" as const,
     protocol: "dreggos-cipherclerk-v1" as const,
@@ -171,7 +181,7 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
         apiBaseUrl: bindings.api.baseUrl,
         network: net?.network ?? null,
         poolDepth: net?.poolDepth ?? null,
-        routes: ROUTES,
+        routes,
         ontology: ONTOLOGY,
       };
     },
@@ -194,6 +204,57 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
         throw new Error("Cipherclerk vault is locked. Unlock with passkey first.");
       }
       return serializeDescriptor(active);
+    },
+
+    async requestSelectedContact(): Promise<SelectedContact> {
+      // The page chooses the recipient. A caller cannot probe names or supply the
+      // address to be approved. Never publish the selection on the event bus.
+      if (arguments.length) throw new Error("Select a contact in the wallet. This method takes no arguments.");
+      if (confirmingContact) throw new Error("Contact approval already pending.");
+      const vault = bindings.getVault();
+      const session = bindings.getDescriptor();
+      if (!vault || !session) throw new Error("Unlock the wallet before sharing a contact.");
+      const selection = bindings.getSelectedContact?.();
+      const scope = bindings.getNetwork()?.poolScope;
+      if (!selection || !scope || scope.length !== 32) {
+        throw new Error("Select a saved contact in an active pool first.");
+      }
+      const { name, descriptor } = selection;
+      const rawBase64 = bytesToBase64(descriptor.raw);
+      const ownerRoot5 = bytesToHex(descriptor.ownerRoot);
+      const poolScope = bytesToHex(scope);
+      const checkSelection = () => {
+        const current = bindings.getSelectedContact?.();
+        const currentScope = bindings.getNetwork()?.poolScope;
+        if (bindings.getVault() !== vault || bindings.getDescriptor() !== session ||
+            !currentScope || bytesToHex(currentScope) !== poolScope ||
+            current?.name !== name || current.revision !== selection.revision ||
+            bytesToBase64(current.descriptor.raw) !== rawBase64 ||
+            bytesToHex(current.descriptor.ownerRoot) !== ownerRoot5) {
+          throw new Error("Wallet, pool or selected contact changed. Select again.");
+        }
+      };
+
+      confirmingContact = true;
+      try {
+        const checked = await vault.validateDescriptor(descriptor.raw.slice());
+        if (bytesToBase64(checked.raw) !== rawBase64 || bytesToHex(checked.ownerRoot) !== ownerRoot5) {
+          throw new Error("Contact descriptor mismatch.");
+        }
+        checkSelection();
+        const approved = bindings.confirmContact
+          ? await bindings.confirmContact(name, ownerRoot5, poolScope)
+          : window.confirm(
+              `Share the public receiving address for “${name}” with this page?\n\n` +
+              `Owner ${ownerRoot5}\nPool ${poolScope}\n\n` +
+              "The page can keep this address. This does not authorize a payment.",
+            );
+        if (approved !== true) throw new Error("Contact sharing declined.");
+        checkSelection();
+        return Object.freeze({ format: "drg-pool5-descriptor-v1", rawBase64, ownerRoot5, poolScope });
+      } finally {
+        confirmingContact = false;
+      }
     },
 
     async requestDisclosure(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport> {

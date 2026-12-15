@@ -273,6 +273,36 @@ Response:
 
 `output_tree` is `pool5_l1` for `direct_l1`.
 
+## Share one selected receiving address with a delegated agent
+
+In **Send**, pin the recipient after checking its fingerprint with the intended person. Select that saved recipient. The local alias belongs to this wallet session and does not establish a global identity. Locking or reloading clears the pins.
+
+The page can pass just one method to an agent that needs to prepare a draft. Keep the agent in a separate execution context and forward only this action and its approved result. Code running directly in the wallet page already has access to the DOM and the broader page API. A JavaScript object alone cannot isolate it.
+
+```ts
+// Wallet host. Expose only this method across the agent boundary.
+const bridge = window.cipherclerk;
+if (!bridge?.capabilities().routes.includes("selected_contact")) throw new Error("Selection unavailable");
+const recipientRead = Object.freeze({
+  requestSelectedContact: bridge.requestSelectedContact,
+});
+```
+
+`requestSelectedContact()` takes no arguments. Each call asks the human before it releases a public receiving descriptor. The user sees the name, owner root and current pool scope. Approval allows the caller to retain that address. The method does not submit anything, authorize a payment or emit a contact event.
+
+On approval the caller receives an immutable object with four string fields.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `drg-pool5-descriptor-v1` |
+| `rawBase64` | The validated 1,728-byte public receiving descriptor |
+| `ownerRoot5` | The receiving owner's 32-byte root, in hex |
+| `poolScope` | The selected pool's 32-byte scope, in hex. Match it to the intended deployment before preparing a draft. |
+
+The method exposes neither an alias lookup nor a contact list. Manual entry, a changed descriptor, a missing scope, a locked wallet, a stale selection and simultaneous approval requests are refused. A denied request leaves the selection local. On refusal let the user review the destination before asking again. A prior approval never applies to a new lookup.
+
+`capabilities().routes` includes `selected_contact` when the wallet provides selection support, independent of whether any contact is pinned. Test the bridge with `node scripts/bridge-check.mjs`. Add `--vault` to exercise the local Wasm vault and session contact book using public test identities.
+
 ## Cipherclerk and WIBE recovery
 
 The browser installs [`window.cipherclerk`](src/cipherclerk.ts). Its route names describe the client surface. They do not guarantee that the configured daemon is reachable or that a request can settle. The bridge forwards wallet-built artifacts and exposes no signing keys.
