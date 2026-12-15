@@ -364,7 +364,7 @@ fn market() -> Result<()> {
         Ok("Everyday80") | Err(env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
         _ => return Err("unknown tier".into()),
     };
-    let (host, delivery) = escrow::auction()?;
+    let (host, [_seller, delivery]) = escrow::auction()?;
     let scope = host.pool_scope();
     let mut evidence = Evidence {
         archive: Archive::default(),
