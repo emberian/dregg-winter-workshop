@@ -109,6 +109,12 @@ pub(super) fn process(
                     MAX_RESIZE_STEP,
                     total + LEASE_HEADER - HEADER,
                 )?;
+                pinocchio_system::instructions::Transfer {
+                    from: writer,
+                    to: stage,
+                    lamports: WRITER_BOND,
+                }
+                .invoke()?;
             } else {
                 create_pda_funded(
                     id,
@@ -124,7 +130,7 @@ pub(super) fn process(
             s[WRITER..EXPECTED].copy_from_slice(key);
             s[EXPECTED..PROFILE].copy_from_slice(commitment);
             s[PROFILE] = data[32];
-            s[LEASED] = funder.is_some() as u8;
+            s[LEASED] = if funder.is_some() { BONDED } else { 0 };
             s[LENGTH..LENGTH + 4].copy_from_slice(&data[33..37]);
             if let Some(from) = funder {
                 s[FUNDER..DEADLINE].copy_from_slice(from);
@@ -149,7 +155,7 @@ pub(super) fn process(
                 reserve.lamports(),
             );
         }
-        (CLOSE, [refund, stage]) if data.is_empty() && stage.owned_by(id) => {
+        (CLOSE, [refund, stage, rest @ ..]) if data.is_empty() && stage.owned_by(id) => {
             let s = stage.try_borrow()?;
             if s.get(..8) != Some(MAGIC) {
                 return Err(STATE);
@@ -160,10 +166,21 @@ pub(super) fn process(
                 {
                     return Err(STATE);
                 }
-            } else if !refund.is_signer() || &s[WRITER..EXPECTED] != refund.address().as_ref() {
-                return Err(STATE);
+                let [keeper] = rest else { return Err(BAD) };
+                if !keeper.is_signer() {
+                    return Err(STATE);
+                }
+                drop(s);
+                pay_bond(stage, keeper, SWEEP_REWARD)?;
+            } else {
+                if !rest.is_empty()
+                    || !refund.is_signer()
+                    || &s[WRITER..EXPECTED] != refund.address().as_ref()
+                {
+                    return Err(STATE);
+                }
+                drop(s);
             }
-            drop(s);
             return wipe_close_and_refund(stage, refund);
         }
         (WRITE, [writer, stage]) if writer.is_signer() && stage.owned_by(id) => {
@@ -234,4 +251,16 @@ pub(super) fn process(
         _ => return Err(BAD),
     }
     Ok(())
+}
+
+pub(super) fn pay_bond(
+    stage: &mut AccountView,
+    recipient: &mut AccountView,
+    amount: u64,
+) -> ProgramResult {
+    if stage.address() == recipient.address() || amount > WRITER_BOND {
+        return Err(BAD);
+    }
+    stage.set_lamports(stage.lamports().checked_sub(amount).ok_or(STATE)?);
+    super::credit(recipient, amount)
 }

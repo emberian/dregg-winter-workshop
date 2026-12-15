@@ -5,7 +5,7 @@ import {createRequire} from "node:module";
 import {createServer} from "vite";
 
 const [mode, scope, history, destination, schedule] = process.argv.slice(2);
-assert.ok(["owners", "transfer", "recipient", "change"].includes(mode));
+assert.ok(["owners", "transfer", "recipient", "change", "paid", "paid-change"].includes(mode));
 const {chromium} = createRequire(import.meta.url)("playwright");
 const vite = await createServer({logLevel:"silent",server:{host:"127.0.0.1",port:0,strictPort:false}});
 let browser;
@@ -30,7 +30,7 @@ try {
     process.stdout.write(owner);
   }else{
     let payee;
-    if(mode==="transfer"){
+    if(mode==="transfer" || mode==="paid"){
       const other=await open(23);
       payee=other.owner;
       assert.notEqual(payee,owner);
@@ -41,20 +41,21 @@ try {
       const {bytesToHex,hexToBytes}=await import("/src/encoding.ts");
       const note=(amount,salt,owner=ownerRoot)=>({amount:BigInt(amount),salt:new Uint8Array(24).fill(salt),ownerRoot:owner});
       const asset=new Uint8Array(32);
-      const transfer=mode==="transfer", receiver=mode==="recipient";
+      const paid=mode==="paid", transfer=mode==="transfer"||paid, receiver=mode==="recipient";
+      const fee=paid||mode==="paid-change"?3500000:0;
       const index=transfer?0:receiver?2:3;
       const prefix=hexToBytes(history,history.length/2);
       const {root,paths}=await vault.evmPaths(prefix,index,transfer?1:0);
-      const input=transfer?note(75000000,1):receiver?note(70000000,3):note(30000000,4);
+      const input=transfer?note(75000000,1):receiver?note(70000000,3):note(30000000-fee,4);
       if(bytesToHex(await vault.evmCommitment(asset,input))!==history.slice(index*64,(index+1)*64)) throw new Error("No matching funded note");
-      const memoHash=transfer?new Uint8Array(32):hexToBytes(destination,32);
+      const memoHash=transfer&&!paid?new Uint8Array(32):hexToBytes(destination,32);
       const {statement,digest,proofBytes}=await vault.proveEvm({
         poolScope:hexToBytes(scope,32),root,asset,
         inputs:[{index,path:paths[0],note:input},
           {index:transfer?1:0,path:paths[1],note:transfer?note(25000000,2):note(0,9),dummy:!transfer}],
-        outputs:transfer?[note(70000000,3,hexToBytes(payee,32)),note(30000000,4),note(0,5)]:
+        outputs:transfer?[note(70000000,3,hexToBytes(payee,32)),note(30000000-fee,4),note(0,5)]:
           [note(0,6),note(0,7),note(0,8)],
-        withdrawal:transfer?0n:input.amount,recipient:memoHash.slice(12),memoHash,
+        withdrawal:transfer?BigInt(fee):input.amount,recipient:memoHash.slice(12),memoHash,
       },schedule,true);
       return [statement,digest,proofBytes].map(x=>bytesToHex(x)).join("");
     },{mode,scope,history,destination,payee,schedule});

@@ -240,7 +240,9 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
         return row::process(id, accounts, op, data);
     }
     #[cfg(feature = "row-verifier")]
-    if matches!(op, crate::row_vault::DEPOSIT | crate::row_vault::SPEND) {
+    if matches!(
+        op, crate::row_vault::DEPOSIT | crate::row_vault::SPEND | crate::row_vault::SPLIT_FEE
+    ) {
         return vault::process(id, accounts, op, data);
     }
     match (op, accounts) {

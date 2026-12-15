@@ -30,12 +30,14 @@ the workflow has to preserve the capital restriction on its own.
    rent directly into the exact proof PDA in the transaction that
    allocates it. If the remainder would be below the zero-data minimum,
    the stage also holds that dust. An invalid allocation rolls back the
-   transfer. The writer cannot receive or trade this balance.
+   transfer. The writer cannot receive or trade this balance. The
+   writer posts a separate 25,000-lamport bond at initialization.
 3. After upload, anyone can crank. Before the deadline the
    [vault](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs) requires
    the recorded reserve as a writable account. The spend, nullifiers,
    output publication, payout and entire rent return commit together.
-   A valid proof alone does not release the rent early. The writer
+   The writer receives the bond back. A valid proof alone does not
+   release the rent early. The writer
    cannot close a leased stage, and a flag or missing account cannot
    turn it into a self-funded stage.
 4. Starting at the deadline the spend path is closed. Anyone can return
@@ -43,10 +45,12 @@ the workflow has to preserve the capital restriction on its own.
    The sponsor can recall idle capital with its own signature at any
    time. From the deadline onward anyone can sweep the idle balance to
    the sponsor. A single transaction can do both cleanup operations.
-   There is no transfer to the party triggering cleanup.
+   The cleanup signer gets 15,000 lamports from the writer bond.
+   The reserve keeps the other 10,000 on top of the returned principal.
 
-With no outside deposits, the reserve plus all leased balances remains
-constant between sponsor funding and recalls. Contention, bad proofs or
+Between funding and recall, the sum of idle balance and leased principal
+cannot decrease through these transitions. Exclude the separate bonds
+when counting principal. Contention, bad proofs or
 a disappearing writer can tie up that allowance until expiry. Keep
 allowances small and separately funded per writer. A later lease must
 use a new deadline and a new reserve. An operator who controls an upgrade
@@ -56,14 +60,14 @@ of the verifier is inside the trust boundary.
 
 Keep the sponsor, writer, deadline, program and funding receipt. A
 keeper can scan the verifier's program accounts for DRGROW01 at byte
-zero, a lease flag of 1 at byte 75 and the reserve key at byte 88.
+zero, a lease flag of 2 at byte 75 and the reserve key at byte 88.
 The first 128 bytes suffice for `sweep_expired_stage`. The sponsor's
 original grant data lets the keeper append `RentLease::reclaim` with
 `early=false`. No proof archive, private opening or writer signature is
 needed. Multiple stages may have to be swept. The deadline creates an
 enforceable right to recover. Actual recovery requires an available fee
 payer, a progressing chain, discovery of outstanding stages and inclusion.
-No scheduler or keeper bounty was added. The lease clock has no authority
+The bounty cannot guarantee inclusion. The lease clock has no authority
 over channel timeouts, remote evidence or finality.
 
 ## Signed local evidence
@@ -80,21 +84,21 @@ on the successful branch.
 | Everyday80 operation | Signed v1 packets | Signed bytes | CU | Peak CU |
 |---|---:|---:|---:|---:|
 | One-time reserve funding | 1 | 228 | 150 | 150 |
-| Transfer using reserve | 50 | 89,199 | 34,474,189 | 1,315,517 |
-| Recipient withdrawal | 50 | 88,751 | 34,471,827 | 1,315,517 |
-| Change withdrawal | 50 | 88,943 | 34,476,799 | 1,315,517 |
-| Alternative abandoned upload cleanup | 1 | 361 | 3,447 | 3,447 |
+| Transfer using reserve | 50 | 89,808 | 34,479,675 | 1,315,517 |
+| Recipient withdrawal | 50 | 90,032 | 34,484,275 | 1,315,517 |
+| Change withdrawal | 50 | 89,408 | 34,484,068 | 1,315,517 |
+| Alternative abandoned upload cleanup | 1 | 362 | 3,498 | 3,498 |
 
-The 77,360-byte transfer needed 1,127,866,680 lamports of temporary
+The 77,936-byte transfer needed 1,130,792,760 lamports of temporary
 balance in LiteSVM. A self-funded stage for that proof used the same
-50 packets and 34,472,665 CU. The lease added 40 account bytes, 99
-signed bytes and 1,524 CU in this run. Packet counts can change at a
+50 packets and 34,475,389 CU. The lease added 40 account bytes, 132
+signed bytes and 4,286 CU in this run. Packet counts can change at a
 packing boundary. The simulator uses its own rent schedule. For modeled
 network dollars see the [cost companion](solana-terminal.md).
 
 Every successful leg restored the full reserve. Both ledgers ended with
 70 and 30 million lamports paid and only rent in the pool. The stronger
-Standard128 branch also passed, with 55, 55 and 55 packets. Controls
+Standard128 branch also passed. Controls
 rejected an unauthorized writer, altered deadline, wrong allocation,
 over-cap request, premature sweep, omitted refund account, redirection
 and an expired spend. A fully verified stage also returned its rent
@@ -105,6 +109,6 @@ Run `scripts/check-solana-rows` and `scripts/check-solana-rows --standard128`
 with the [local prerequisites](solana-rows.md). This is a local SBF
 prototype. PayWord, historical CoReceipt deployments and other slab
 accounts do not automatically inherit this lease. Transaction fees,
-unsuccessful attempts and durable state still need a payer. A separate
-sponsorship policy could reimburse that payer from a proof-bound fee in
-the traded asset. The demo assumes no such reimbursement.
+unsuccessful attempts and durable state still need a payer. See the
+[service quote experiment](solana-service-market.md) for a proof-bound
+payment covering the three operators on a successful transfer.

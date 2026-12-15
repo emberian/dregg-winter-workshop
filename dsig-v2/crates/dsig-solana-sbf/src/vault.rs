@@ -108,14 +108,15 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     // Once expired, only the independent sweep path remains.
     let refund = match (header, refunds) {
         (stage::HEADER, []) => None,
-        (stage::LEASE_HEADER, [funder]) => {
+        (stage::LEASE_HEADER, [funder, writer]) => {
             use pinocchio::sysvars::{Sysvar, clock::Clock};
-            if &s[stage::FUNDER..stage::DEADLINE] != funder.address().as_ref()
+            if &s[stage::WRITER..stage::EXPECTED] != writer.address().as_ref()
+                || &s[stage::FUNDER..stage::DEADLINE] != funder.address().as_ref()
                 || Clock::get()?.slot >= rd_u64(&s, stage::DEADLINE)
             {
                 return Err(STATE);
             }
-            Some(funder)
+            Some((funder, writer))
         }
         _ => return Err(STATE),
     };
@@ -171,7 +172,8 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
         credit(dest, amount)?;
     }
     drop(s);
-    if let Some(funder) = refund {
+    if let Some((funder, writer)) = refund {
+        super::row::pay_bond(proof, writer, stage::WRITER_BOND)?;
         super::wipe_close_and_refund(proof, funder)?;
     }
     Ok(())
@@ -180,7 +182,59 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
 pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
     match op {
         DEPOSIT => deposit(id, a, data),
+        SPLIT_FEE => split_fee(id, a, data),
         SPEND if data.is_empty() => spend(id, a),
         _ => Err(BAD),
     }
+}
+
+/// The public withdrawal funds the fee PDA independently from rent.
+/// Consume all available revenue. In normal use this instruction follows
+/// spend in the same transaction, so no claimable balance survives it.
+#[inline(never)]
+fn split_fee(id: &Address, accounts: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    use pinocchio::cpi::{Seed, Signer};
+    let [pot, capital, writer, closer, system] = accounts else {
+        return Err(BAD);
+    };
+    if data.len() != 4
+        || !closer.is_signer()
+        || system.address() != &pinocchio_system::ID
+        || !pot.owned_by(&pinocchio_system::ID)
+        || pot.data_len() != 0
+        || pot.address() == closer.address()
+    {
+        return Err(BAD);
+    }
+    let a = capital.address().as_ref();
+    let b = writer.address().as_ref();
+    let (key, bump) = Address::find_program_address(&[FEE, a, b, data], id);
+    if pot.address() != &key {
+        return Err(STATE);
+    }
+    let shares = fee_shares(
+        pot.lamports(),
+        super::rd_u16(data, 0),
+        super::rd_u16(data, 2),
+    )
+    .ok_or(BAD)?;
+    let bump = [bump];
+    let seeds = [
+        Seed::from(FEE.as_slice()),
+        Seed::from(a),
+        Seed::from(b),
+        Seed::from(data),
+        Seed::from(&bump),
+    ];
+    for (to, lamports) in [&*capital, &*writer, &*closer].into_iter().zip(shares) {
+        if lamports != 0 {
+            Transfer {
+                from: pot,
+                to,
+                lamports,
+            }
+            .invoke_signed(&[Signer::from(&seeds[..])])?;
+        }
+    }
+    Ok(())
 }

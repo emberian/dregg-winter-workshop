@@ -56,6 +56,7 @@ impl RentLease {
 /// account scan. Anyone may return stranded funds to the recorded
 /// reserve. The program independently checks the clock and destination.
 pub fn sweep_expired_stage(
+    keeper: Address,
     verifier: Address,
     stage: Address,
     owner: Address,
@@ -88,6 +89,7 @@ pub fn sweep_expired_stage(
         vec![
             AccountMeta::new(reserve, false),
             AccountMeta::new(stage, false),
+            AccountMeta::new(keeper, true),
         ],
         vec![CLOSE],
     ))
@@ -139,20 +141,25 @@ impl RowStage {
         self.lease = Some(lease);
         self
     }
-    /// Ordinary writer close or permissionless sweep to the fixed funder.
+    /// Writer-initiated close. A bonded stage must wait for expiry.
     pub fn close(&self) -> Instruction {
-        zk_ix(
-            &self.verifier,
-            vec![
-                AccountMeta::new(
-                    self.lease
-                        .map_or(self.writer, |l| l.reserve(self.verifier, self.writer)),
-                    self.lease.is_none(),
-                ),
-                AccountMeta::new(self.address, false),
-            ],
-            vec![CLOSE],
-        )
+        self.close_by(self.writer)
+    }
+
+    /// For an expired lease the signer receives the sweep reward.
+    pub fn close_by(&self, keeper: Address) -> Instruction {
+        let mut accounts = vec![
+            AccountMeta::new(
+                self.lease
+                    .map_or(self.writer, |l| l.reserve(self.verifier, self.writer)),
+                self.lease.is_none(),
+            ),
+            AccountMeta::new(self.address, false),
+        ];
+        if self.lease.is_some() {
+            accounts.push(AccountMeta::new(keeper, true));
+        }
+        zk_ix(&self.verifier, accounts, vec![CLOSE])
     }
     pub fn crank(&self, steps: u8) -> Instruction {
         zk_ix(
@@ -445,7 +452,109 @@ impl RowVault {
                 lease.reserve(self.verifier, stage.writer),
                 false,
             ));
+            spend.accounts.push(AccountMeta::new(stage.writer, false));
         }
         Some(spend)
+    }
+}
+
+/// Fixed service quote for a native transfer. The wallet authorizes
+/// exactly total lamports of public withdrawal to destination(). The
+/// two fixed shares and the remaining completion bounty are public.
+#[derive(Clone, Copy)]
+pub struct RowFeeQuote {
+    pub total: u64,
+    pub capital_bps: u16,
+    pub upload_bps: u16,
+    pub sponsor: Address,
+    pub writer: Address,
+}
+
+impl RowFeeQuote {
+    pub fn shares(&self) -> Option<[u64; 3]> {
+        v::fee_shares(self.total, self.capital_bps, self.upload_bps)
+    }
+
+    fn rates(&self) -> [u8; 4] {
+        let [a, b] = self.capital_bps.to_le_bytes();
+        let [c, d] = self.upload_bps.to_le_bytes();
+        [a, b, c, d]
+    }
+
+    /// Set this full address as memo and its last twenty bytes as
+    /// recipient. The total is bound separately by the withdrawal field.
+    pub fn destination(&self, verifier: Address) -> Option<Address> {
+        self.shares()?;
+        Some(
+            Address::find_program_address(
+                &[
+                    v::FEE,
+                    self.sponsor.as_ref(),
+                    self.writer.as_ref(),
+                    &self.rates(),
+                ],
+                &verifier,
+            )
+            .0,
+        )
+    }
+
+    /// Reject a different public amount, fee route or underwriting pair
+    /// before the relay pays for the first upload.
+    pub fn check(&self, stage: &RowStage, statement: &[u8; STATEMENT]) -> Option<()> {
+        let io = &statement[89..441];
+        let dest = self.destination(stage.verifier)?;
+        if stage.lease?.sponsor != self.sponsor
+            || stage.writer != self.writer
+            || expected(&HostKeccak256, stage.schedule, statement)? != stage.commitment
+            || io[224..280] != [0; 56]
+            || io[280..288] != self.total.to_be_bytes()
+            || io[288..300] != [0; 12]
+            || io[300..320] != dest.as_ref()[12..]
+            || io[320..352] != dest.to_bytes()
+        {
+            return None;
+        }
+        Some(())
+    }
+
+    /// Prepare the next crank or the atomic spend and distribution packet.
+    /// Re-check the public fee route from the authenticated account so
+    /// a substitute payer can finish without the original upload bytes.
+    pub fn next_packet(
+        &self,
+        vault: &RowVault,
+        stage: &RowStage,
+        owner: Address,
+        data: &[u8],
+        closer: Address,
+        known: u64,
+        next: u64,
+    ) -> Option<Vec<Instruction>> {
+        let start = payload_start(data)?;
+        self.check(stage, data.get(start..start + STATEMENT)?.try_into().ok()?)?;
+        let mut packet = vault.next_packet_by(closer, stage, owner, data, known, next)?;
+        if packet.last()?.data.first() == Some(&v::SPEND) {
+            packet.push(self.distribute(vault.verifier, closer)?);
+        }
+        Some(packet)
+    }
+
+    /// Append to the same transaction as spend. A standalone invocation
+    /// can also distribute a balance left behind by a bare spend.
+    pub fn distribute(&self, verifier: Address, closer: Address) -> Option<Instruction> {
+        let mut data = vec![v::SPLIT_FEE];
+        data.extend_from_slice(&self.rates());
+        Some(zk_ix(
+            &verifier,
+            vec![
+                AccountMeta::new(self.destination(verifier)?, false),
+                AccountMeta::new(self.sponsor, false),
+                AccountMeta::new(self.writer, false),
+                AccountMeta::new(closer, true),
+                AccountMeta::new_readonly(system_program::ID, false),
+            ],
+            data,
+        ))
     }
 }
