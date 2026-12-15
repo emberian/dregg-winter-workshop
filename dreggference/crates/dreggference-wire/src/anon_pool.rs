@@ -537,6 +537,10 @@ impl PoolSpendGate {
     }
 }
 
+/// Everyday80 minimum. The legacy gate persists the verifier and key only.
+/// A stronger caller must keep its own minimum across restarts and pass it
+/// explicitly to [`check_spend_receipt_min_tier`].
+///
 /// Accept the return data an open read back after invoking the verifier's finalize:
 /// `returning_program` set it, and `receipt` is its bytes.
 ///
@@ -2454,6 +2458,24 @@ mod tests {
             assert_ne!(v.spend_statements_root(&program), base);
         }
         assert_ne!(claim.spend_statements_root(&[0xAA; 32]), base);
+    }
+
+    #[test]
+    fn market_pool_restored_vault_uses_explicit_caller_floor() {
+        let vault = PoolVaultState::new_boxed(&[0x9B; 32], 250, &GATE).unwrap();
+        let saved = vault.as_bytes().to_vec();
+        drop(vault);
+        let restored = PoolVaultState::load(saved.as_slice()).unwrap();
+        let gate = restored.spend_gate();
+        let claim = test_claim();
+        let program = [0xA9; 32];
+        let mut proof = receipt(&gate.spend_vk_digest, &claim.spend_statements_root(&program));
+        let check = |r: &[u8]| check_spend_receipt_min_tier(
+            &gate, &claim, &program, ZK_RECEIPT_TIER_STANDARD128, &gate.verifier_program, r,
+        );
+        assert_eq!(check(&proof), Err(AnonPoolError::SpendReceiptTierDowngrade));
+        proof[74] = ZK_RECEIPT_TIER_STANDARD128;
+        assert_eq!(check(&proof), Ok(ZK_RECEIPT_TIER_STANDARD128));
     }
 
     #[test]

@@ -242,6 +242,121 @@ fn audit() -> Result<()> {
     Ok(())
 }
 
+// Exercise three recovery positions without asking either provider to
+// regenerate anything. The controller and its confirmed receipt survive.
+#[allow(clippy::too_many_arguments)]
+fn resume_transfer<'a>(
+    source: InferenceMeter<'a>,
+    mut target: InferenceMeter<'a>,
+    last: &InferenceCall,
+    policy: &InferencePolicy<'_, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
+    model: &'a StapledReplayModel<'a>,
+    dir: &Path,
+    scope: [u8; 32],
+    custody: &[u8; 32],
+) -> Result<(InferenceMeter<'a>, GenerationHandoff, [u8; 32])> {
+    let funded = [*source.terms(), *target.terms()];
+    let plan = source.plan_digest();
+    let chain = source.chain().digest();
+    let paid = policy.checkpoint(last)?;
+    let donor = dir.join("buyer-0");
+    let recipient = dir.join("buyer-1");
+    let record = dir.join("transfer");
+    let pin = policy.prepare_handoff(&source, last, &target, &record)?;
+    let record_len = fs::metadata(&record)?.len();
+
+    // Isolated copies model a crash immediately after preparation. Keep
+    // the live files for the actual failure between the two journal writes.
+    let initial = [dir.join("prepared-0"), dir.join("prepared-1")];
+    fs::copy(&donor, &initial[0])?;
+    fs::copy(&recipient, &initial[1])?;
+
+    // A directory cannot be replaced by the target's atomic file rename.
+    // Both meters hold their normal file locks when handoff begins.
+    let blocked = dir.join("recipient-backup");
+    fs::rename(&recipient, &blocked)?;
+    fs::create_dir(&recipient)?;
+    let interrupted = policy.handoff(source, last, &mut target, &record);
+    drop(target);
+    fs::remove_dir(&recipient)?;
+    fs::rename(blocked, &recipient)?;
+    assert!(interrupted.is_err());
+    let retired = fs::read(&donor)?;
+    assert!(retired != fs::read(&initial[0])?, "donor was never retired");
+    assert!(
+        fs::read(&recipient)? == fs::read(&initial[1])?,
+        "unexpected successor update"
+    );
+    // Retirement blocks new work on A. Its existing voucher is still valid.
+    assert!(InferenceMeter::resume(
+        model,
+        &config(),
+        model::prompt(),
+        TEMP,
+        scope,
+        funded[0],
+        &donor,
+        custody,
+        paid.0,
+        paid.1,
+        None,
+    )
+    .is_err());
+    let original =
+        InferenceMeter::recover_confirmed_frame(&donor, scope, funded[0], paid.0, paid.1)?;
+
+    let recover = |a: &Path, b: &Path| {
+        policy.recover_handoff(
+            last,
+            scope,
+            funded,
+            [a, b],
+            [custody, custody],
+            plan,
+            model::prompt(),
+            TEMP,
+            &record,
+        )
+    };
+    let packet = recover(&donor, &recipient)?;
+    assert_eq!(packet.digest(), pin);
+    assert_eq!(packet.chain_digest(), chain);
+    let linked = fs::read(&recipient)?;
+    assert!(linked != fs::read(&initial[1])?, "successor link missing");
+    // Recovering a prepared pair and replaying a completed transfer must
+    // converge to exactly the same linked snapshots and payment frontier.
+    for (a, b) in [(&initial[0], &initial[1]), (&donor, &recipient)] {
+        assert_eq!(recover(a, b)?.digest(), pin);
+        assert!(fs::read(a)? == retired, "donor history changed on retry");
+        assert!(fs::read(b)? == linked, "successor history changed on retry");
+        let retained =
+            InferenceMeter::recover_confirmed_frame(a, scope, funded[0], paid.0, paid.1)?;
+        assert!(retained == original, "retired voucher changed");
+    }
+    let target = InferenceMeter::resume_handoff(
+        model,
+        &config(),
+        model::prompt(),
+        TEMP,
+        scope,
+        funded[1],
+        &recipient,
+        custody,
+        0,
+        [0; 32],
+        None,
+        &packet,
+    )?;
+    assert!(target.tokens().is_empty());
+    assert_eq!(target.inherited_tokens(), packet.tokens());
+    assert_eq!(target.chain().digest(), chain);
+    println!(
+        "Recovered after preparation, donor retirement and successor link. Private record {record_len} B, donor tick {}, successor tick {}",
+        paid.0, target.released()
+    );
+    Ok((target, packet, pin))
+}
+
 fn market() -> Result<()> {
     let dir = Scratch::new()?;
     let tier = match env::var("DREGG_AUCTION_TIER").as_deref() {
@@ -278,7 +393,7 @@ fn market() -> Result<()> {
             )
         };
         let mut a = client(0)?;
-        let mut b = client(1)?;
+        let b = client(1)?;
         assert_eq!(a.plan_digest(), plan.request.model_plan);
         let terms = [*a.terms(), *b.terms()];
         plan.check_terms(&terms)?;
@@ -301,6 +416,7 @@ fn market() -> Result<()> {
         let mut first = open(&dir.0, &pool, 0, None)?;
         buy(&mut first, &mut a, &mut policy, &mut evidence, scope)?;
         let last = buy(&mut first, &mut a, &mut policy, &mut evidence, scope)?;
+        let earned_a = sha256(&[&first.voucher()?]);
         drop(first);
         // The old worker cannot assist the handoff. Only the client
         // authorizes disclosure of its already verified two-token prefix.
@@ -308,8 +424,16 @@ fn market() -> Result<()> {
             .portal
             .advance_era(405)
             .map_err(|e| format!("{e:?}"))?;
-        let packet = policy.handoff(a, &last, &mut b)?;
-        let pin = packet.digest();
+        let (mut b, packet, pin) =
+            resume_transfer(a, b, &last, &policy, &model, &dir.0, scope, &custody)?;
+        let recovered_a = InferenceMeter::recover_confirmed_frame(
+            &dir.0.join("buyer-0"),
+            scope,
+            terms[0],
+            2,
+            policy.checkpoint(&last)?.1,
+        )?;
+        assert_eq!(sha256(&[&recovered_a.to_wire_bytes()]), earned_a);
         let bytes = packet.to_bytes();
         assert!(GenerationHandoff::from_bytes(&bytes, [0; 32]).is_err());
         let mut changed = bytes.clone();
@@ -327,6 +451,28 @@ fn market() -> Result<()> {
         let boundary = policy.checkpoint(&first_b)?;
         drop(second);
         drop(b);
+        // A delayed recovery request can arrive after B has earned a tick.
+        // Re-open the grant from the durable record, without the old packet.
+        drop(packet);
+        drop(bytes);
+        let successor = dir.0.join("buyer-1");
+        let after_payment = fs::read(&successor)?;
+        let packet = policy.recover_handoff(
+            &last,
+            scope,
+            terms,
+            [&dir.0.join("buyer-0"), &successor],
+            [&custody, &custody],
+            plan.request.model_plan,
+            model::prompt(),
+            TEMP,
+            &dir.0.join("transfer"),
+        )?;
+        assert_eq!(packet.digest(), pin);
+        assert!(
+            fs::read(&successor)? == after_payment,
+            "successor payment was reset"
+        );
         let mut b = InferenceMeter::resume_handoff(
             &model,
             &config(),
@@ -334,15 +480,16 @@ fn market() -> Result<()> {
             TEMP,
             scope,
             terms[1],
-            &dir.0.join("buyer-1"),
+            &successor,
             &custody,
             boundary.0,
             boundary.1,
             None,
             &packet,
         )?;
+        assert_eq!((b.released(), b.chain().steps_taken()), (1, 3));
         let mut second = open(&dir.0, &pool, 1, Some(1))?;
-        second.handoff(&bytes, pin)?;
+        second.handoff(&packet.to_bytes(), pin)?;
         buy(&mut second, &mut b, &mut policy, &mut evidence, scope)?;
         assert_eq!(b.chain().steps_taken(), 4);
         (pool, terms, b.chain().digest())

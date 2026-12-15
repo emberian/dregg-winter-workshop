@@ -1108,8 +1108,9 @@ pub fn coreceipt_cancel_statements_root(
     .statements_root()
 }
 
-/// `INIT_POOL5` (opcode `96`, `194 B` body including `payword_vk_digest` and `min_security_tier`,
-/// backward-compatible with `193 B`).
+/// `INIT_POOL5` (opcode `96`, exactly `226 B` body). All four verifier
+/// digests and an explicit minimum tier are required. The earlier 193-
+/// and 194-byte forms cannot pin the JoinSplit key and are rejected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InitPool5Args {
     pub pool_id: [u8; 32],
@@ -1988,6 +1989,38 @@ pub struct CoReceiptFillWitness {
 
 #[cfg(feature = "alloc")]
 impl CoReceiptFillWitness {
+    /// Preflight the solver's fill against the authenticated order and current
+    /// slot before building a trace. Repeat with the latest bank before sending.
+    /// The host still enforces time and any required linked evidence.
+    pub fn preflight_fill(
+        &self,
+        terms: &ShieldedCoReceiptTerms,
+        now_slot: u64,
+    ) -> Result<PartialFillCoReceipt, CoReceiptFlashError> {
+        if self.action_mode != CORECEIPT_ACTION_FILL
+            || self.note_in.app_tag != terms.app_tag()
+            || self.note_in.asset_id != terms.sell_mint
+            || self.note_in.owner_root != terms.note_owner_root(&self.fill_secret)
+            || self.maker_owner_root != terms.owner_root
+            || self.receive_precommit != terms.receive_precommit
+            || self.buy_mint != terms.buy_mint
+        {
+            return Err(CoReceiptFlashError::InvalidTerms);
+        }
+        let key = coreceipt_fill_key(&self.note_in.app_tag, &self.fill_secret);
+        let nf = crate::pool5::pool5_nullifier(
+            &key, &self.note_in.commitment(), self.leaf_idx, &self.pool_scope,
+        );
+        let step = PartialFillCoReceipt::evaluate_step(
+            terms, &self.fill_secret, self.note_in.amount, self.out_amount,
+            self.buy_delivered, now_slot, &nf,
+        )?;
+        if self.min_buy_required != step.min_buy_required {
+            return Err(CoReceiptFlashError::InvalidTerms);
+        }
+        Ok(step)
+    }
+
     /// Validate conservation, non-zero `app_tag`, ownership, membership, canonical `fill_key`
     /// nullifier, remainder/refund commitment, blinded `buy_proceeds_cm`, and optional bus-port
     /// link, materializing the exact `SlabM` sequential witness trace with zero magic offsets.
@@ -2233,7 +2266,7 @@ impl CoReceiptFillWitness {
         let mut cur = cm_in;
         for (t, step) in self.path.iter().enumerate() {
             let expected_pos = ((self.leaf_idx >> (2 * t)) & 3) as u8;
-            if (step.position & 3) != expected_pos {
+            if step.position != expected_pos {
                 return Err(Pool5Error::MerklePathMismatch.into());
             }
             for p in 0..4u8 {
@@ -2422,6 +2455,32 @@ mod tests {
             predicate_vk_digest: [0x0C; 32],
             linked_context_digest: [0x0D; 32],
             nonce: [0x0E; 32],
+        }
+    }
+
+    #[test]
+    fn market_pool_init_requires_four_keys_and_explicit_tier() {
+        for min_security_tier in [ZK_RECEIPT_TIER, ZK_RECEIPT_TIER_STANDARD128] {
+            let args = InitPool5Args {
+                pool_id: [1; 32],
+                cluster_genesis: [2; 32],
+                verifier_program: [3; 32],
+                spend_vk_digest: [4; 32],
+                coreceipt_fill_vk_digest: [5; 32],
+                payword_vk_digest: [6; 32],
+                joinsplit_vk_digest: [7; 32],
+                depth: 12,
+                min_security_tier,
+            };
+            let mut wire = args.encode_bytes();
+            assert_eq!(wire.len(), 227);
+            assert_eq!(InitPool5Args::decode(&wire[1..]), Some(args));
+            assert!(InitPool5Args::decode(&wire).is_none());
+            for len in [193, 194, 225] {
+                assert!(InitPool5Args::decode(&wire[1..=len]).is_none());
+            }
+            wire[226] = 0;
+            assert!(InitPool5Args::decode(&wire[1..]).is_none());
         }
     }
 
@@ -2678,7 +2737,19 @@ mod tests {
                 }),
                 binding: [0xEE; 32],
             };
+            let step = wit_partial.preflight_fill(&terms, 150).unwrap();
+            let mut small = wit_partial.clone();
+            small.out_amount = 50;
+            assert_eq!(small.preflight_fill(&terms, 150), Err(CoReceiptFlashError::BelowMinLot));
+            assert_eq!(wit_partial.preflight_fill(&terms, 301), Err(CoReceiptFlashError::OrderExpired));
+            assert_eq!(wit_partial.preflight_fill(&terms, 100), Err(CoReceiptFlashError::ShortfallBuyDelivered));
+            assert_eq!(wit_partial.preflight_fill(&terms, 200), Err(CoReceiptFlashError::InvalidTerms));
+            let mut changed = terms;
+            changed.nonce[0] ^= 1;
+            assert_eq!(wit_partial.preflight_fill(&changed, 150), Err(CoReceiptFlashError::InvalidTerms));
             let (stmt_p, trace_p) = wit_partial.build_statement_and_trace().unwrap();
+            assert_eq!(stmt_p.buy_proceeds_cm, step.buy_proceeds_note.commitment());
+            assert_eq!(stmt_p.remainder_or_refund_cm, step.remainder_note.unwrap().commitment());
             assert_eq!(trace_p.len(), coreceipt_fill_words(depth));
             assert_ne!(stmt_p.remainder_or_refund_cm, [0u8; 32]);
             assert_ne!(stmt_p.buy_proceeds_cm, [0u8; 32]);

@@ -478,9 +478,33 @@ impl Pool5SpendRequest {
         })
     }
 
-    /// Construct a shielded `PayWord` (`DTIK0001`) channel-funding spend. Output 0 is exactly
-    /// `pw_terms.channel_note(..)`: its `app_tag` and `owner_root` are the ones the settlement
-    /// circuit recomputes from the channel terms and `chan_secret`, so the note is settleable.
+    /// Reserve exactly the full tick budget under the registered D2/D12
+    /// PayWord settlement profile. Independently verify deployment and owners.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fund_registered_payword_channel(
+        mode: Pool5DepthMode,
+        tier: SolanaSecurityTier,
+        pool_root: [u8; 32],
+        pool_scope: [u8; 32],
+        asset_id: [u8; 32],
+        inputs: [Pool5VaultInput; 2],
+        pw_terms: &Pool5PayWordChannelTerms,
+        chan_secret: &[u8; 32],
+        channel_salt: [u8; 24],
+        change_note: DrgPool5Note,
+        fee_note: DrgPool5Note,
+        binding: [u8; 32],
+    ) -> Result<Self, String> {
+        let amount = pw_terms.registered_amount().map_err(|e| format!("PayWord funding: {e:?}"))?;
+        Ok(Self::fund_payword_channel(
+            mode, tier, pool_root, pool_scope, asset_id, inputs, amount, pw_terms,
+            chan_secret, channel_salt, change_note, fee_note, binding,
+        ))
+    }
+
+    /// Generic channel-note builder. It does not validate a settlement
+    /// circuit's tick cap or the supplied amount. Use
+    /// [`Self::fund_registered_payword_channel`] for the registered profile.
     #[allow(clippy::too_many_arguments)]
     pub fn fund_payword_channel(
         mode: Pool5DepthMode,

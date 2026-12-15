@@ -969,7 +969,7 @@ impl Pool5JoinSplitWitness {
             let mut cur = cm_out;
             for (t, step) in inp.path.iter().enumerate() {
                 let expected_pos = ((inp.leaf_idx >> (2 * t)) & 3) as u8;
-                if (step.position & 3) != expected_pos {
+                if step.position != expected_pos {
                     return Err(Pool5Error::MerklePathMismatch);
                 }
                 for p in 0..4u8 {
@@ -1432,6 +1432,22 @@ mod tests {
             relayer_terms: terms,
         };
         (wit, terms)
+    }
+
+    #[test]
+    fn market_pool_joinsplit_requires_canonical_position_bytes() {
+        for depth in [2, 12] {
+            let (mut wit, _) = two_real_witness(depth);
+            assert!(wit.build_statement_and_trace().is_ok());
+            for i in 0..2 {
+                wit.inputs[i].path[depth - 1].position |= 4;
+                assert!(matches!(
+                    wit.build_statement_and_trace(),
+                    Err(Pool5Error::MerklePathMismatch)
+                ));
+                wit.inputs[i].path[depth - 1].position &= 3;
+            }
+        }
     }
 
     #[test]

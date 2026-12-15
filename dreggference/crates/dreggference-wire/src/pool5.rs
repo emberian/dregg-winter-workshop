@@ -1340,7 +1340,7 @@ impl Pool5SpendWitness {
             let mut cur = cm_in;
             for (t, step) in inp.path.iter().enumerate() {
                 let expected_pos = ((inp.leaf_idx >> (2 * t)) & 3) as u8;
-                if (step.position & 3) != expected_pos {
+                if step.position != expected_pos {
                     return Err(Pool5Error::MerklePathMismatch);
                 }
                 let lv = b + 1_322 + 345 * t;
@@ -1665,7 +1665,7 @@ impl Pool5ConsolidateWitness {
             let mut cur = cm_in;
             for (t, step) in inp.path.iter().enumerate() {
                 let expected_pos = ((inp.leaf_idx >> (2 * t)) & 3) as u8;
-                if (step.position & 3) != expected_pos {
+                if step.position != expected_pos {
                     return Err(Pool5Error::MerklePathMismatch);
                 }
                 for p in 0..4u8 {
@@ -1753,6 +1753,8 @@ pub fn pool5_consolidate_d2_vk() -> &'static (Vec<u8>, [u8; 32]) {
     })
 }
 
+/// Only depth 2 has a registered consolidation key. A valid depth-12 witness
+/// does not make that depth provable by this helper.
 /// Synthesize the `8-to-1` `DRGPOOL5` consolidation witness, generate a `dsig-solana-wire` HVZK
 /// proof (`Everyday80` or `Standard128`), and locally self-verify it against the pinned Lean VK.
 #[cfg(feature = "std")]
