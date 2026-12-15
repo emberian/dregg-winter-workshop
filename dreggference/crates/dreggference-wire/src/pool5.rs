@@ -17,6 +17,8 @@
 //! nf = TurboSHAKE256_0x1F("DRGNF5\x01" || sk_spend (32 B) || cm (32 B) || leaf_idx (8 B LE) || pool_scope (32 B))[0..32]
 //! ```
 
+pub mod refresh;
+
 #[cfg(feature = "alloc")]
 use alloc::boxed::Box;
 #[cfg(feature = "alloc")]
