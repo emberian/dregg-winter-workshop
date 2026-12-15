@@ -32,6 +32,9 @@ use dsig_slab::slab_circuit::{
 use dsig_slab::zk::ZkPcsMode;
 use qsag_cred::tab::{PartyId, PqSignature, PqVerifierKey, TabError, TabSigner};
 
+mod wire;
+pub use wire::{decode_folded_call, encode_folded_call};
+
 /// Lean-emitted `SLBC` v2 bytes for `PanZk.Authmesh.UniformBlindVc.uniformBlindVcCircuit 5 5 2`
 /// (`words = 7,943`, `pubIo = 47`, `andRows = 8,012`).
 pub const UNIFORM_BLIND_VC_SLBC: &[u8] = include_bytes!("../descriptors/uniform_blind_vc_c5_r5_h2.slbc");
@@ -738,7 +741,7 @@ impl UniformBlindVcStatement {
 }
 
 /// Complete post-quantum zero-knowledge `UniformBlindVC` + `CapFold` presentation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UniformBlindVcPresentation {
     pub profile: BinZkProfile,
     pub statement: UniformBlindVcStatement,
@@ -1870,6 +1873,86 @@ mod tests {
             fx.circuit.witness(&wit, &fx.registry).unwrap_err(),
             UniformBlindVcError::Revoked(1)
         );
+    }
+
+    #[test]
+    fn folded_call_wire_roundtrip_checks_host_and_pins() {
+        use crate::bushel_cap_fold::{ZkCapFoldAuthenticator, ZkUniformBlindVcAuthenticator};
+        use crate::bushel_host::{
+            CallAuthenticator, CallAuthority, CallEvidence, DischargeToken, GrantScope, HostOp, SignedCall,
+            SignedDischarge, TabOp, discharge_message, host_bound_message,
+        };
+
+        let mut fx = setup_fixture();
+        let profile = BinZkProfile::Everyday80;
+        let scope = GrantScope::Object(7, 1);
+        let host = [0xA1; 32];
+        let mut draft = SignedCall {
+            caller: 2,
+            root: 1,
+            authority: CallAuthority::Folded(()),
+            evidence: CallEvidence::default(),
+            bushel_id: 7,
+            instance_id: 1,
+            seq: 1,
+            op: HostOp::Tab(TabOp::Settle { tick: 350 }),
+            tag: Vec::new(),
+        };
+        let token = DischargeToken {
+            verifier: draft.root,
+            caveat_id: 19,
+            subject: draft.caller,
+            target_scope: scope,
+            discharge_nonce: 73,
+            call_bind: Some(draft.action_digest()),
+            expiry_era: 900,
+        };
+        let tag = ZkCapFoldAuthenticator::tag(&mut fx.root_signer, &host_bound_message(&host, &discharge_message(&token)))
+            .unwrap();
+        draft.evidence.discharges.push(SignedDischarge { token, tag, zktls: None });
+        let msg = host_bound_message(&host, &draft.message());
+        let wit = make_witness(&fx, vec![fx.mid_cap, fx.leaf_cap], true, true);
+        let pres = fx.circuit.present(
+            &wit, &fx.registry, fx.attestation.clone(), &mut fx.leaf_signer, &msg, profile, [0x78; 32],
+        ).unwrap();
+        let mut encoded = pres.to_wire_bytes().unwrap();
+        assert_eq!(UniformBlindVcPresentation::from_wire_bytes(&encoded).unwrap(), pres);
+        encoded[4] = 0xff;
+        assert!(UniformBlindVcPresentation::from_wire_bytes(&encoded).is_err());
+        encoded[4] = profile.id();
+        encoded.push(0);
+        assert!(UniformBlindVcPresentation::from_wire_bytes(&encoded).is_err());
+        let mut call = draft.with_authority(CallAuthority::Folded(pres));
+        call.tag = ZkCapFoldAuthenticator::tag(&mut fx.leaf_signer, &msg).unwrap();
+        let mut bytes = encode_folded_call(&call).unwrap();
+        let received = decode_folded_call(&bytes).unwrap();
+        assert_eq!(received, call);
+        assert_eq!(encode_folded_call(&received).unwrap(), bytes);
+        assert!(crate::spined::decode_signed_call(&bytes).is_err());
+        assert!(decode_folded_call(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(decode_folded_call(&bytes).is_err());
+
+        // Enroll and pin exclusively from local state. A valid holder signature
+        // for the target host cannot authorize the same bytes on a second host.
+        let mut auth = ZkUniformBlindVcAuthenticator::new(fx.issuer.verifier_key(), fx.registry.root(), profile).unwrap();
+        auth.enroll(1, fx.root_signer.verifier_key()).unwrap();
+        auth.enroll(2, fx.leaf_signer.verifier_key()).unwrap();
+        auth.pin_root(1, &fx.root_cap, scope).unwrap();
+        auth.set_current_slot(500);
+        let CallAuthority::Folded(proof) = &received.authority else { panic!("lost folded authority") };
+        let check = |auth: &ZkUniformBlindVcAuthenticator, id| {
+            let context = host_bound_message(&id, &received.message());
+            auth.verify_folded(received.root, received.caller, &context, proof)
+        };
+        assert!(check(&auth, host).is_none());
+        auth.pin_issuer_snapshot(fx.cred_tree.root(), fx.issuer_epoch);
+        assert!(auth.verify(received.caller, &host_bound_message(&host, &received.message()), &received.tag));
+        let grant = check(&auth, host).unwrap();
+        assert_eq!((grant.scope, grant.offset, grant.cap, grant.ops_mask), (scope, 200, 2500, OPS_READ));
+        assert!(check(&auth, [0xB2; 32]).is_none());
+        auth.pin_issuer_snapshot([0; 32], fx.issuer_epoch);
+        assert!(check(&auth, host).is_none());
     }
 
     #[test]

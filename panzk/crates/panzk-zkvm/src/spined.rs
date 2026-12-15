@@ -360,7 +360,7 @@ fn get_links(d: &mut Dec<'_>) -> Result<Vec<DelegationLink>, SpinedError> {
     Ok(links)
 }
 
-fn put_evidence(out: &mut Vec<u8>, ev: &CallEvidence) -> Result<(), SpinedError> {
+pub(crate) fn put_evidence(out: &mut Vec<u8>, ev: &CallEvidence) -> Result<(), SpinedError> {
     match &ev.amplifier {
         None => out.push(0),
         Some(a) => {
@@ -398,7 +398,7 @@ fn put_evidence(out: &mut Vec<u8>, ev: &CallEvidence) -> Result<(), SpinedError>
     Ok(())
 }
 
-fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError> {
+pub(crate) fn get_evidence(d: &mut Dec<'_>) -> Result<CallEvidence, SpinedError> {
     let amplifier = if d.flag()? {
         let rule = AmplifyRule { root: d.u64()?, sealer: d.u32()?, unsealer: d.u32()?, yields: d.u32()? };
         Some(Amplification { rule, rule_tag: d.bytes()?, companion: get_links(d)? })
@@ -546,7 +546,7 @@ pub(crate) fn get_meta_state(d: &mut Dec<'_>) -> Result<MetaState, SpinedError> 
     })
 }
 
-fn put_op(out: &mut Vec<u8>, op: &HostOp) {
+pub(crate) fn put_op(out: &mut Vec<u8>, op: &HostOp) {
     match op {
         HostOp::Register { genesis, cert } => {
             out.push(0);
@@ -631,7 +631,7 @@ fn put_op(out: &mut Vec<u8>, op: &HostOp) {
     }
 }
 
-fn get_op(d: &mut Dec<'_>) -> Result<HostOp, SpinedError> {
+pub(crate) fn get_op(d: &mut Dec<'_>) -> Result<HostOp, SpinedError> {
     Ok(match d.u8()? {
         0 => HostOp::Register { genesis: get_meta_state(d)?, cert: d.bytes()? },
         1 => HostOp::Meta(MetaOp::UpgradeVk { new_table: get_table(d)?, new_layout: d.arr()?, cert: d.bytes()? }),

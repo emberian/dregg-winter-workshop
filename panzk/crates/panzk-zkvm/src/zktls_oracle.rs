@@ -1489,10 +1489,7 @@ pub(crate) mod tests {
             assert_eq!(release_token.open(&attestation.transcript.release_binding), Ok(sats));
             // Exercise both policies. The pure-PQ case is also consumed by the
             // suspended agent and the Bushel settlement test.
-            let request_template = (!use_mixed_jorts_quorum).then(|| PqTlsnJsonTemplate {
-                body: b"{\"mint\":\"SOL\",\"side\":\"\0\0\0\"}".to_vec(),
-                slots: vec![0],
-            });
+            let request_template = (!use_mixed_jorts_quorum).then(quote_template);
             let receipt = panzk_zktls::prove_pqtlsn_session_exchange_with_policy(
                 &HANDSHAKE_SECRET,
                 &committee,
@@ -1519,11 +1516,29 @@ pub(crate) mod tests {
             assert!(!receipt.response_template.windows(COOKIE.len()).any(|w| w == COOKIE));
             assert!(!receipt.response_template.windows(ACCOUNT_EMAIL.len()).any(|w| w == ACCOUNT_EMAIL));
 
-            let caveat = PqTlsnOracleCaveat {
+            let caveat = quote_terms(notary, caveat_id, committee, request_template, profile);
+            (caveat, PqTlsnOracleTranscript { wire: obs.wire, receipt })
+        }
+
+        pub(crate) fn quote_template() -> PqTlsnJsonTemplate {
+            PqTlsnJsonTemplate {
+                body: b"{\"mint\":\"SOL\",\"side\":\"\0\0\0\"}".to_vec(),
+                slots: vec![0],
+            }
+        }
+
+        pub(crate) fn quote_terms(
+            notary: PrincipalId,
+            caveat_id: u64,
+            committee: PqTlsnCommittee,
+            request_template: Option<PqTlsnJsonTemplate>,
+            profile: BinZkProfile,
+        ) -> PqTlsnOracleCaveat {
+            PqTlsnOracleCaveat {
                 notary,
                 caveat_id,
                 committee,
-                group_policy,
+                group_policy: PqGroupPolicy::RequirePostQuantum,
                 sni_hostname: SNI.to_vec(),
                 min_timestamp: NOW - 300,
                 max_timestamp: NOW + 300,
@@ -1537,8 +1552,7 @@ pub(crate) mod tests {
                 expected_value: b"187420000".to_vec(),
                 require_peek_resistant: true,
                 profile,
-            };
-            (caveat, PqTlsnOracleTranscript { wire: obs.wire, receipt })
+            }
         }
 
         #[test]
