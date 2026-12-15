@@ -38,7 +38,17 @@ The browser funds one fixed-price lease. The [multi-provider exercise](../../dre
 env -u DREGG_BONSAI_2B_GGUF DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-sdk --example service_network -- --synthetic
 ```
 
-In both Everyday80 and Standard128 runs, A exited after two tokens. B accepted a 180-byte continuation, started at zero billable ticks, produced the third token and restarted before the fourth. A replacement watcher reconciled a lost settlement reply against the spent channel. Workers recovered 4 each and the buyer recovered 132 including change. With one worker idle the buyer recovered 136 and with both idle 140.
+The buyer uses [a private write-ahead record](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume/transfer.rs) to move the paid prefix. For the two-token fixture its 244 bytes comprise a 180-byte packet, 32-byte digest and 32-byte journal authenticator. The packet contains token IDs. Keep it private. The receiver gets the packet and an independently expected digest, never the buyer's custody material.
+
+| Interruption | What the buyer can do |
+| --- | --- |
+| Record saved, donor still active | Recheck the current paid receipt and grant. Complete the transfer only if the donor has not advanced. |
+| Donor retired, successor journal write failed | Retain the donor's last voucher for redelivery. Recover the missing successor link with zero inherited charges. |
+| Successor already paid for another token | Return the existing packet. Preserve the successor's payment cursor and any outstanding work. |
+
+Use the same controller receipt, funded terms, job description, journal paths, custody inputs and private record for recovery. This assumes one authoritative history. The [market log](market-log-dec15.md) explains what remains when the controller or the latest record is lost. Set `DREGG_AUCTION_TIER=Standard128` to select the stronger auction control explicitly.
+
+In the original Everyday80 and Standard128 runs, A exited after two tokens. B accepted a 180-byte continuation, started at zero billable ticks, produced the third token and restarted before the fourth. A replacement watcher reconciled a lost settlement reply against the spent channel. Workers recovered 4 each and the buyer recovered 132 including change. With one worker idle the buyer recovered 136 and with both idle 140.
 
 A fresh audit process replayed four responses against separately supplied job and payout expectations. It rejected redistributing the same overall payment to different leases. The auditor needs the prompt and responses. The continuation depends on the retained controller and independently expected prefix. Neither authenticates a remote operator by itself. The [pricing simulation](token-auction.rs) remains separate.
 

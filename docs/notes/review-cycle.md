@@ -46,7 +46,9 @@ scripts/review-cycle path/to/review.json
 
 Reconciliation checks IDs, assignment contents and decision completeness, then records the current source digests alongside the reviewed digests. A changed digest calls for rereading the caller. An unchanged digest says nothing about a newly added consumer.
 
-## First experiment to run
+## First interruption experiment
+
+The [market log](market-log-dec15.md) records the implemented recovery path, checks and remaining controller work.
 
 The [service network example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs#L311) retains the packet in memory across worker replacement. The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs#L338) can reconstruct its digest from verified history once the next lease appears. The [client](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume.rs#L550) must bridge an earlier gap, before any successor tick exists. The five-process single-writer restart on board #621 exercises a different boundary.
 
