@@ -691,7 +691,11 @@ pub struct TabSweepPolicy {
 pub struct TabBacklog {
     pub tab_hex: String,
     pub address: String,
-    /// Highest tick landed on chain by this worker (or settled when it registered the escrow).
+    /// The local payout estimate awaits a chain read after recovery or an
+    /// interrupted submission. Automatic collection waits for reconciliation.
+    #[serde(default)]
+    pub reconciliation_pending: bool,
+    /// Highest tick observed settled by this worker, including other submitters.
     pub claimed_tick: u32,
     pub highest_tick: u32,
     pub unit_price: u64,
@@ -710,6 +714,9 @@ enum SweepDecision {
 /// Claim when the backlog reaches the policy threshold, or when any backlog is about to become
 /// refundable to the payer (`slot` within `expiry_margin_slots` of the last claim slot).
 fn sweep_due(b: &TabBacklog, slot: Option<u64>, policy: &TabSweepPolicy) -> SweepDecision {
+    if b.reconciliation_pending {
+        return SweepDecision::Defer;
+    }
     if b.unclaimed_payout == 0 {
         return SweepDecision::Nothing;
     }
@@ -728,7 +735,7 @@ fn sweep_due(b: &TabBacklog, slot: Option<u64>, policy: &TabSweepPolicy) -> Swee
 #[derive(Clone, Debug, Default)]
 pub struct TabSweepReport {
     pub claimed: Vec<([u8; 32], TabClaimResponse)>,
-    /// Escrows with an unclaimed payout below the policy threshold and not near expiry.
+    /// Escrows awaiting reconciliation or below threshold and far from expiry.
     pub deferred: usize,
     pub errors: Vec<([u8; 32], String)>,
 }
@@ -1764,6 +1771,9 @@ struct TabAccount {
     verifier: TabTickVerifier,
     /// Highest tick landed on chain, initially the verifier's base tick.
     claimed_tick: u32,
+    /// Reconcile a replayed voucher or interrupted submission before deciding
+    /// how much remains worth collecting. Never change the billing baseline.
+    refresh_claim: bool,
     /// The escrow account claims land on. The table is keyed by the escrow's `payword_id`, which
     /// is this address unless the escrow is pool-funded.
     address: Address,
@@ -2658,6 +2668,7 @@ impl WorkerState {
             TabAccount {
                 verifier,
                 claimed_tick: verifier.base_tick(),
+                refresh_claim: false,
                 address,
                 answered_fee: 0,
                 last_seq: 0,
@@ -2819,6 +2830,7 @@ impl WorkerState {
                 .map_err(|e| format!("compacted voucher verification failed: {e}"))?;
         }
         acct.verifier = next;
+        acct.refresh_claim = true;
         self.total_tab_ticks_verified.fetch_add(u64::from(tick.tick - base), Ordering::Relaxed);
         Ok(())
     }
@@ -3108,6 +3120,7 @@ impl WorkerState {
                         tab_hex: hex_encode(&tab_pda),
                         address: a.address.to_string(),
                         claimed_tick: a.claimed_tick,
+                        reconciliation_pending: a.refresh_claim,
                         highest_tick: highest,
                         unit_price,
                         unclaimed_payout: u64::from(highest.saturating_sub(a.claimed_tick))
@@ -3119,9 +3132,60 @@ impl WorkerState {
             .collect()
     }
 
+    /// The journal remembers earned ticks, not claims that may have landed
+    /// while the worker was offline. Batch these reads without holding the
+    /// account lock across RPC. On failure keep the voucher and retry later.
+    fn reconcile_tab_claims(
+        &self,
+        mut fetch: impl FnMut(&[Address]) -> Result<Vec<Option<AccountInfoSummary>>, String>,
+        report: &mut TabSweepReport,
+    ) {
+        let pending: Vec<_> = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner())
+            .iter().filter(|(_, a)| a.refresh_claim).map(|(k, a)| (*k, a.address)).collect();
+        for group in pending.chunks(100) {
+            let tabs: Vec<_> = group.iter().map(|(_, addr)| *addr).collect();
+            let replies = match fetch(&tabs) {
+                Ok(replies) => replies,
+                Err(e) => {
+                    report.errors.push((tabs[0].to_bytes(), format!("escrow batch refresh: {e}")));
+                    // A node outage must not block all remaining claims behind repeated timeouts.
+                    break;
+                }
+            };
+            let mut map = self.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+            for ((key, addr), info) in group.iter().zip(replies) {
+                let Some(a) = map.get_mut(key) else { continue };
+                if !a.refresh_claim || a.address != *addr {
+                    continue;
+                }
+                let result = info.ok_or_else(|| format!("escrow {addr} missing"))
+                    .and_then(|info| check_escrow_account(&self.program_id, addr, &info));
+                match result {
+                    Ok(e) if (e.payword_id, e.allowance_id) == *key
+                        && e.chain_id == a.verifier.chain_id()
+                        && e.pay_root == a.verifier.pay_root()
+                        && Some(last_claim_slot(e.expiry_slot, e.claim_grace_slots)) == a.last_claim_slot
+                        && e.worker == self.worker_address.to_bytes()
+                        && e.model_id == self.model_id
+                        && e.unit_price == a.verifier.unit_price()
+                        && e.max_ticks == a.verifier.max_ticks()
+                        && e.settled_tick <= e.max_ticks => {
+                            a.claimed_tick = a.claimed_tick.max(e.settled_tick);
+                            a.refresh_claim = false;
+                        }
+                    Ok(_) => report.errors.push((addr.to_bytes(), "restored escrow terms changed".into())),
+                    Err(e) => report.errors.push((addr.to_bytes(), e)),
+                }
+            }
+        }
+    }
+
     fn sweep_tab_claims(&self, policy: &TabSweepPolicy) -> TabSweepReport {
-        let slot = self.chain_slot();
         let mut report = TabSweepReport::default();
+        if let Some(rpc) = &self.rpc_client {
+            self.reconcile_tab_claims(|tabs| rpc.escrow_snapshots(tabs).map_err(|e| e.to_string()), &mut report);
+        }
+        let slot = self.chain_slot();
         for (tab, b) in self.tab_backlog() {
             match sweep_due(&b, slot, policy) {
                 SweepDecision::Nothing => continue,
@@ -5090,12 +5154,18 @@ fn claim_tab_now(
         &voucher,
     )
     .map_err(|e| {
+        // A prefix of the multi-transaction claim may already have landed.
+        let mut map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, acct)) = find_tab_by_address_mut(&mut map, address.as_array()) {
+            acct.refresh_claim = true;
+        }
         eprintln!("[worker] tab claim error: {e}");
         ("500 Internal Server Error", e.to_string())
     })?;
     let mut map = state.tab_verifiers.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, acct)) = find_tab_by_address_mut(&mut map, address.as_array()) {
         acct.claimed_tick = acct.claimed_tick.max(rep.settled_tick);
+        acct.refresh_claim = false;
     }
     Ok(rep)
 }
@@ -9846,6 +9916,42 @@ mod tests {
         assert_eq!((voucher.tick, voucher.preimage), (last.tick, last.preimage));
         assert_eq!(srv.total_tab_ticks_verified(), u64::from(STEP + 1));
         assert_eq!(srv.tab_backlog()[0].unclaimed_payout, u64::from(STEP + 1) * 1_000);
+        // Checkpoint one landed before the worker disappeared. No active
+        // client or retained transaction response is needed to learn that.
+        let mut report = TabSweepReport::default();
+        srv.state.reconcile_tab_claims(|_| Err("offline".into()), &mut report);
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(srv.tab_backlog()[0].claimed_tick, 2);
+        assert!(srv.tab_backlog()[0].reconciliation_pending);
+        let snapshot = |bytes| Some(AccountInfoSummary {
+            owner: srv.state.program_id,
+            executable: false,
+            lamports: 1,
+            data: bytes,
+        });
+        let paid = repack_escrow(&data, |e| {
+            e.settled_tick = first.tick;
+            e.last_preimage = first.preimage;
+        });
+        let unrelated = repack_escrow(&paid, |e| e.allowance_id = [0xcc; 32]);
+        srv.state.reconcile_tab_claims(|_| Ok(vec![snapshot(unrelated.clone())]), &mut report);
+        assert_eq!(report.errors.len(), 2);
+        assert_eq!(srv.tab_backlog()[0].claimed_tick, 2);
+        srv.state.reconcile_tab_claims(|tabs| {
+            assert_eq!(tabs, &[tab]);
+            Ok(vec![snapshot(paid.clone())])
+        }, &mut report);
+        assert_eq!(report.errors.len(), 2);
+        let backlog = srv.tab_backlog().pop().unwrap();
+        assert_eq!((backlog.claimed_tick, backlog.unclaimed_payout), (first.tick, 1_000));
+        assert!(!backlog.reconciliation_pending);
+        let policy = TabSweepPolicy { min_claim_payout: 2_000, expiry_margin_slots: 10 };
+        assert_eq!(sweep_due(&backlog, Some(1), &policy), SweepDecision::Defer);
+        assert_eq!(sweep_due(&backlog, backlog.last_claim_slot, &policy), SweepDecision::Claim);
+        srv.state.reconcile_tab_claims(|_| panic!("already reconciled"), &mut report);
+        // Collection and billing use distinct baselines.
+        assert_eq!(srv.tab_verifier_voucher(&id, &allowance).unwrap().tick, last.tick);
+        assert_eq!(srv.state.tab_verifiers.lock().unwrap()[&(id, allowance)].verifier.base_tick(), 2);
         let tail = payer.next_tick().unwrap();
         assert_eq!(srv.state.verify_tab_tick_wire(&tail.to_wire_bytes()).unwrap().delta_ticks, 1);
     }
@@ -9930,6 +10036,7 @@ mod tests {
             tab_hex: String::new(),
             address: String::new(),
             claimed_tick: 0,
+            reconciliation_pending: false,
             highest_tick: 0,
             unit_price: 1,
             unclaimed_payout,

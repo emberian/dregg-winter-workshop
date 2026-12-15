@@ -310,6 +310,52 @@ impl RpcChainClient {
         &self.rpc_url
     }
 
+    /// Read one ordered batch of escrow snapshots for worker recovery.
+    /// Reject a shortened result rather than shifting the remaining accounts.
+    pub(crate) fn escrow_snapshots(&self, tabs: &[Address]) -> Result<Vec<Option<AccountInfoSummary>>, ChainError> {
+        let keys: Vec<_> = tabs.iter().map(ToString::to_string).collect();
+        let res = self.rpc_call(
+            "getMultipleAccounts",
+            json!([keys, {"encoding": "base64", "commitment": "confirmed"}]),
+        )?;
+        Self::decode_escrow_snapshots(&res, tabs.len())
+    }
+
+    fn decode_escrow_snapshots(res: &Value, expected: usize) -> Result<Vec<Option<AccountInfoSummary>>, ChainError> {
+        let values = res.get("value").and_then(Value::as_array)
+            .filter(|v| v.len() == expected)
+            .ok_or_else(|| ChainError::Decode("wrong number of escrow snapshots".into()))?;
+        values.iter().map(Self::decode_account_info).collect()
+    }
+
+    fn decode_account_info(val: &Value) -> Result<Option<AccountInfoSummary>, ChainError> {
+        if val.is_null() {
+            return Ok(None);
+        }
+        let owner_str = val
+            .get("owner")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ChainError::Decode(format!("missing owner: {val}")))?;
+        let owner = owner_str
+            .parse()
+            .map_err(|e| ChainError::Decode(format!("parse owner {owner_str}: {e}")))?;
+        let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
+        let executable = val.get("executable").and_then(|v| v.as_bool()).unwrap_or(false);
+        let b64 = val
+            .pointer("/data/0")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| ChainError::Decode(format!("missing base64 data: {val}")))?;
+        let data = BASE64
+            .decode(b64)
+            .map_err(|e| ChainError::Decode(format!("base64 decode: {e}")))?;
+        Ok(Some(AccountInfoSummary {
+            owner,
+            lamports,
+            executable,
+            data,
+        }))
+    }
+
     fn rpc_call(&self, method: &str, params: Value) -> Result<Value, ChainError> {
         let body = json!({
             "jsonrpc": "2.0",
@@ -613,32 +659,7 @@ impl ChainClient for RpcChainClient {
             "getAccountInfo",
             json!([address.to_string(), {"encoding": "base64", "commitment": "confirmed"}]),
         )?;
-        let val = res.get("value").unwrap_or(&Value::Null);
-        if val.is_null() {
-            return Ok(None);
-        }
-        let owner_str = val
-            .get("owner")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChainError::Decode(format!("missing owner: {val}")))?;
-        let owner = owner_str
-            .parse()
-            .map_err(|e| ChainError::Decode(format!("parse owner {owner_str}: {e}")))?;
-        let lamports = val.get("lamports").and_then(|v| v.as_u64()).unwrap_or(0);
-        let executable = val.get("executable").and_then(|v| v.as_bool()).unwrap_or(false);
-        let b64 = val
-            .pointer("/data/0")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ChainError::Decode(format!("missing base64 data: {val}")))?;
-        let data = BASE64
-            .decode(b64)
-            .map_err(|e| ChainError::Decode(format!("base64 decode: {e}")))?;
-        Ok(Some(AccountInfoSummary {
-            owner,
-            lamports,
-            executable,
-            data,
-        }))
+        Self::decode_account_info(res.get("value").unwrap_or(&Value::Null))
     }
 
     fn get_account_data(&self, address: &Address) -> Result<Option<Vec<u8>>, ChainError> {
@@ -939,6 +960,22 @@ mod priority_fee_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compacted_voucher_snapshot_order_and_count() {
+        let owner = Address::new_unique();
+        let batch = json!({"value": [null, {
+            "owner": owner.to_string(), "lamports": 1, "executable": false,
+            "data": [BASE64.encode([2, 3, 4]), "base64"]
+        }]});
+        let decoded = RpcChainClient::decode_escrow_snapshots(&batch, 2).unwrap();
+        assert!(decoded[0].is_none());
+        let info = decoded[1].as_ref().unwrap();
+        assert_eq!(info.owner, owner);
+        assert_eq!(info.data, [2, 3, 4]);
+        assert!(RpcChainClient::decode_escrow_snapshots(&batch, 3).is_err());
+        assert!(RpcChainClient::decode_escrow_snapshots(&batch, 1).is_err());
+    }
 
     #[test]
     fn ata_program_and_address_match_the_associated_token_interface() {
