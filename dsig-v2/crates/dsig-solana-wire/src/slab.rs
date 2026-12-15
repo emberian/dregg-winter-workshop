@@ -842,34 +842,50 @@ fn fill_eq_prefix<F: SlabExt>(scratch: &mut [u8], base_off: usize, r: &[F], low:
     }
 }
 
+/// Expand only indices 0..count. Starting at the most significant
+/// coordinate leaves ceil(count / 2^k) live prefixes with k bits to go.
+/// Visit parents backwards so neither child overwrites an unread parent.
+/// The cursor counts completed parents, including unary boundary nodes.
 #[inline(never)]
 fn fill_eq_resumable<F: SlabExt>(
     buf: &mut [u8],
     base_off: usize,
     r: &[F],
+    count: usize,
     mut cursor: usize,
     mut budget: usize,
-) -> usize {
-    let total = (1usize << r.len()) - 1;
+) -> Option<usize> {
     if cursor == 0 {
         F::ONE.write_le(buf, base_off);
     }
-    while cursor < total && budget > 0 {
-        let var = (usize::BITS - 1 - (cursor + 1).leading_zeros()) as usize;
-        let half = 1usize << var;
-        let start = cursor + 1 - half;
-        let end = half.min(start + budget);
-        let pre = r[var].pre_mul();
-        for idx in start..end {
-            let c = F::read_le(buf, base_off + idx * F::BYTES);
-            let hi = F::pre_mul_apply(&pre, c);
-            hi.write_le(buf, base_off + (idx + half) * F::BYTES);
-            (c ^ hi).write_le(buf, base_off + idx * F::BYTES);
+    let mut done = 0;
+    for var in (0..r.len()).rev() {
+        let children = count.div_ceil(1 << var);
+        let parents = children.div_ceil(2);
+        if cursor < done + parents {
+            if budget == 0 {
+                return Some(cursor);
+            }
+            let end = done + parents - cursor;
+            let start = end.saturating_sub(budget);
+            let pre = r[var].pre_mul();
+            for idx in (start..end).rev() {
+                let c = F::read_le(buf, base_off + idx * F::BYTES);
+                let hi = F::pre_mul_apply(&pre, c);
+                if 2 * idx + 1 < children {
+                    hi.write_le(buf, base_off + (2 * idx + 1) * F::BYTES);
+                }
+                (c ^ hi).write_le(buf, base_off + 2 * idx * F::BYTES);
+            }
+            budget -= end - start;
+            cursor += end - start;
+            if start != 0 {
+                return Some(cursor);
+            }
         }
-        budget -= end - start;
-        cursor += end - start;
+        done += parents;
     }
-    cursor
+    None
 }
 
 #[inline]
@@ -1034,6 +1050,18 @@ fn crank_shortcuts_match_full_tables_and_interpolation() {
             let coords: [F; 9] = core::array::from_fn(|_| draw());
             let mut full = [F::ZERO; 512];
             fill_eq_table_f(&coords, &mut full);
+            for count in [1, 2, 3, 17, 255, 256, 301, 511, 512] {
+                let mut table = [0xA5; 512 * EXT5_BYTES];
+                let mut cursor = 0;
+                while let Some(next) = fill_eq_resumable(&mut table, 0, &coords, count, cursor, 7) {
+                    assert!(next > cursor);
+                    cursor = next;
+                }
+                for (i, &val) in full.iter().take(count).enumerate() {
+                    assert_eq!(F::read_le(&table, i * F::BYTES), val);
+                }
+                assert!(table[count * F::BYTES..].iter().all(|&v| v == 0xA5));
+            }
             for low in 0..=9 {
                 let mut table = [0xA5; 512 * EXT5_BYTES];
                 fill_eq_prefix(&mut table, 0, &coords, low);
@@ -1515,12 +1543,13 @@ fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (_small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let r_i = load_r_i::<L>(state_buf, fv);
-    let cursor = fill_eq_resumable(tbl, TBL_EQ_R_I, &r_i[..fv], cursor, L::EQ_CHUNK);
-    if cursor + 1 >= (1usize << fv) {
+    if let Some(next) = fill_eq_resumable(
+        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, cursor, L::EQ_CHUNK,
+    ) {
+        wr_u32(header, STAGE_ROW_CURSOR, next as u32);
+    } else {
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_CRANK_STEP] = STEP_OUTER_CONST;
-    } else {
-        wr_u32(header, STAGE_ROW_CURSOR, cursor as u32);
     }
     Ok(())
 }
@@ -1810,25 +1839,77 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     for k in 0..wv_s {
         rho_w[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
     }
-    let low = vk.wprg.num_words.next_power_of_two().trailing_zeros() as usize;
-    // Finish any partially expanded table with the same cursor convention.
-    let cursor = if cursor == 0 && low < wv_s && (1 << low) <= L::EQ_CHUNK {
-        fill_eq_prefix(tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], low);
-        (1 << wv_s) - 1
+    if let Some(next) = fill_eq_resumable(
+        tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, cursor, L::EQ_CHUNK,
+    ) {
+        wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
-        fill_eq_resumable(tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], cursor, L::EQ_CHUNK)
-    };
-    if cursor + 1 >= (1usize << wv_s) {
         if vk.wprg.needs_scratch_tail() {
             let bk = tbl_buckets::<L::F>(vk);
             tbl[bk..bk + WEIGHT_BUCKETS * L::F::BYTES].fill(0);
         }
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
-    } else {
-        wr_u32(header, STAGE_ROW_CURSOR, cursor as u32);
     }
     Ok(())
+}
+
+/// Recognize a Keccak chi row directly on the frozen CSR. For each A_i
+/// the same linear form appears as B_(i-1) and as the tail of C_(i+1).
+/// Check every byte, including shift arguments, before sharing anything.
+/// A crank may split a cycle. In that case use the ordinary path.
+#[inline(never)]
+fn chi_cycle(vk: &VkView<'_>, base: usize) -> bool {
+    for j in 0..5 {
+        let a = vk.wprg.side_terms(base + j, 0);
+        if a.len() != 66 || a != vk.wprg.side_terms(base + (j + 4) % 5, 1) {
+            return false;
+        }
+        let c = vk.wprg.side_terms(base + (j + 1) % 5, 2);
+        if c.len() != 72 || c[4] != 0 || &c[6..] != a {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fold side weights before the word products. Deposit the combined
+/// coefficient in A; only the independent output stays in C. This leaves
+/// the existing gamma fold and all shift evaluations unchanged.
+#[inline(never)]
+fn add_chi_cycle<F: SlabExt>(vk: &VkView<'_>, tbl: &mut [u8], base: usize, gamma: F) {
+    let words = tbl_eq_rho_w::<F>(vk);
+    let buckets = tbl_buckets::<F>(vk);
+    let g = gamma.pre_mul();
+    let mut out = F::read_le(tbl, buckets + 1024 * F::BYTES);
+    for j in 0..5 {
+        let row = |k| F::read_le(tbl, TBL_EQ_R_I + (base + k) * F::BYTES);
+        let ei = row(j);
+        let prev = row((j + 4) % 5);
+        let next = row((j + 1) % 5);
+        let coeff = (ei ^ F::pre_mul_apply(&g, prev ^ F::pre_mul_apply(&g, next))).pre_mul();
+        let c = vk.wprg.side_terms(base + j, 2);
+        out ^= ei * F::read_le(tbl, words + rd_u32(c, 0) as usize * F::BYTES);
+        // Group consecutive identical operations. No assumption about
+        // rotation amounts, ordering, or number of groups.
+        let mut terms = vk.wprg.side_terms(base + j, 0);
+        while !terms.is_empty() {
+            let (tag, arg) = (terms[4], terms[5]);
+            let mut sum = F::ZERO;
+            loop {
+                sum ^= F::read_le(tbl, words + rd_u32(terms, 0) as usize * F::BYTES);
+                terms = &terms[6..];
+                if terms.is_empty() || terms[4] != tag || terms[5] != arg {
+                    break;
+                }
+            }
+            if let Some(amount) = bucket_amount(tag, arg) {
+                let off = buckets + (tag as usize * 64 + amount as usize) * F::BYTES;
+                (F::read_le(tbl, off) ^ F::pre_mul_apply(&coeff, sum)).write_le(tbl, off);
+            }
+        }
+    }
+    out.write_le(tbl, buckets + 1024 * F::BYTES);
 }
 
 #[inline(never)]
@@ -1839,13 +1920,19 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     row_chunk: usize,
 ) -> Result<(), u32> {
     let row_cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
-    let (header, _state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
+    let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (_small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let rho_w_off = tbl_eq_rho_w::<L::F>(vk);
     let bk_off = tbl_buckets::<L::F>(vk);
     let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
 
-    for i in row_cursor..row_end {
+    let mut i = row_cursor;
+    while i < row_end {
+        if i + 5 <= row_end && chi_cycle(vk, i) {
+            add_chi_cycle(vk, tbl, i, L::F::read_le(state_buf, L::ST_GAMMA_WORD));
+            i += 5;
+            continue;
+        }
         let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
         let mut keys = [0u16; 8];
         let mut xors = [L::F::ZERO; 8];
@@ -1889,6 +1976,7 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
                 (cur ^ (ei * xors[k])).write_le(tbl, off);
             }
         }
+        i += 1;
     }
 
     if row_end >= vk.wprg.num_and_rows {

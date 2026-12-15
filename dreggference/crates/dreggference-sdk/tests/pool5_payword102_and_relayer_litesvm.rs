@@ -23,7 +23,7 @@ use dreggference_sdk::pool_tab::{
     zk_vk_packets_v1, zk_stage_packets_v1, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
 };
 use dreggference_sdk::{
-    dregg_mint_address, ix_compute_unit_limit, ix_init_config, loader_program_address,
+    dregg_mint_address, ix_init_config, loader_program_address,
     program_data_address, token_2022_program_address,
 };
 use dreggference_wire::anon_pool::ZK_RECEIPT_TIER;
@@ -185,6 +185,41 @@ fn token22_balance(svm: &LiteSVM, addr: &Address) -> u64 {
         .amount
 }
 
+#[derive(Debug, Default)]
+struct Cost {
+    packets: usize,
+    bytes: usize,
+    max_bytes: usize,
+    cu: u64,
+    peak: u64,
+}
+
+impl Cost {
+    fn send(&mut self, svm: &mut LiteSVM, writer: &Keypair, ixs: &[Instruction]) -> u64 {
+        svm.expire_blockhash();
+        let tx = build_zk_tx_v1(
+            ixs,
+            &writer.pubkey(),
+            &[writer],
+            svm.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .unwrap();
+        let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+        assert!(bytes <= 4096);
+        let cu = svm
+            .send_transaction(tx)
+            .unwrap_or_else(|e| panic!("packet {} failed: {e:?}", self.packets))
+            .compute_units_consumed;
+        self.packets += 1;
+        self.bytes += bytes;
+        self.max_bytes = self.max_bytes.max(bytes);
+        self.cu += cu;
+        self.peak = self.peak.max(cu);
+        cu
+    }
+}
+
 fn upload_and_freeze_vk(
     svm: &mut LiteSVM,
     verifier: &Address,
@@ -194,33 +229,19 @@ fn upload_and_freeze_vk(
 ) -> Address {
     let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
     let packets = zk_vk_packets_v1(verifier, &writer.pubkey(), salt, vk_payload).unwrap();
+    let mut cost = Cost::default();
     for ixs in &packets {
-        svm.expire_blockhash();
-        let tx = build_zk_tx_v1(
-            ixs,
-            &writer.pubkey(),
-            &[writer],
-            svm.latest_blockhash(),
-            Some(1_400_000),
-        )
-        .expect("v1 VK transaction");
-        svm.send_transaction(tx)
-            .unwrap_or_else(|e| panic!("VK upload failed: {:?} logs: {:?}", e.err, e.meta.logs));
+        cost.send(svm, writer, ixs);
     }
+    let mut freezes = 0;
     for _ in 0..32 {
         if zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data) {
             break;
         }
-        send_meta(
-            svm,
-            &[
-                ix_compute_unit_limit(1_400_000),
-                ix_zk_freeze_vk(verifier, &writer.pubkey(), salt),
-            ],
-            writer,
-            &[writer],
-        );
+        cost.send(svm, writer, &[ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)]);
+        freezes += 1;
     }
+    eprintln!("VK bytes={} freezes={freezes} {cost:?}", vk_payload.len());
     assert!(zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data));
     vk_pda
 }
@@ -253,47 +274,28 @@ fn stage_and_crank_proof(
         1,
     )
     .expect("v1 stage plan");
-    let mut peak = 0;
+    let mut cost = Cost::default();
     for ixs in &packets {
-        svm.expire_blockhash();
-        let tx = build_zk_tx_v1(
-            ixs,
-            &writer.pubkey(),
-            &[writer],
-            svm.latest_blockhash(),
-            Some(1_400_000),
-        )
-        .expect("v1 stage transaction");
-        let meta = svm
-            .send_transaction(tx)
-            .unwrap_or_else(|e| panic!("stage failed: {:?} logs: {:?}", e.err, e.meta.logs));
-        peak = peak.max(meta.compute_units_consumed);
+        cost.send(svm, writer, ixs);
     }
-    let mut cranks = 0usize;
-    let mut total_cu = 0;
-    let mut peak_crank = 0;
+    use dsig_solana_wire::slab::{STEP_INNER_EQ, STEP_OUTER_EQ, STEP_WPRG_WEIGHTS};
+    use dsig_solana_wire::wire::STAGE_CRANK_STEP;
+    let mut weights = 0;
+    let mut eq = 0;
+    let upload_cu = cost.cu;
     while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
         let acc = svm.get_account(&stage_pda).unwrap();
-        let meta = send_meta(
-            svm,
-            &[
-                ix_compute_unit_limit(1_400_000),
-                ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data),
-            ],
-            writer,
-            &[writer],
-        );
-        cranks += 1;
-        total_cu += meta.compute_units_consumed;
-        peak_crank = peak_crank.max(meta.compute_units_consumed);
-        assert!(cranks <= crank_budget, "crank budget {crank_budget} exceeded");
+        let ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data);
+        let cu = cost.send(svm, writer, &[ix]);
+        match acc.data[STAGE_CRANK_STEP] {
+            STEP_WPRG_WEIGHTS => weights += cu,
+            STEP_INNER_EQ | STEP_OUTER_EQ => eq += cu,
+            _ => {}
+        }
+        assert!(cost.packets - packets.len() <= crank_budget);
     }
-    eprintln!(
-        "v1 proof bytes={} tail={tail_len} packets={} peak_cu={peak} including first step, \
-         remaining cranks={cranks} cu={total_cu} peak_crank={peak_crank}",
-        proof.len(),
-        packets.len(),
-    );
+    eprintln!("proof={} tail={tail_len} through_first={} remaining={} remaining_cu={} weights={weights} eq={eq} {cost:?}",
+        proof.len(), packets.len(), cost.packets - packets.len(), cost.cu - upload_cu);
     stage_pda
 }
 
@@ -559,7 +561,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof1.proof_bytes,
-        134,
+        99,
     );
     let refund_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: refund_stmt1.pool_root,
@@ -604,7 +606,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        134,
+        99,
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -764,7 +766,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        134,
+        99,
     );
     send_meta(
         &mut svm,
@@ -895,7 +897,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &spend_proved.statements_root,
         ZK_RECEIPT_TIER,
         &spend_proved.proof_bytes,
-        81,
+        62,
     );
 
     // Negative: Relayer attempting to redirect `3,500` Token-2022 withdrawal to `relayer_hijack_tok` fails!
@@ -1128,7 +1130,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        89,
+        70,
     );
     let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
 
@@ -1268,7 +1270,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        89,
+        70,
     );
     let replay_err = send_err(
         &mut svm,

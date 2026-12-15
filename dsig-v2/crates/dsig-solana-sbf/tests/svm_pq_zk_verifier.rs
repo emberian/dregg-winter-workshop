@@ -1691,7 +1691,7 @@ fn host_scratch_tail_circuit_roundtrip_and_tamper() {
     let vk_view = VkView::parse(&vk_payload).unwrap();
     assert_eq!((vk_view.wprg.word_vars(), vk_view.wprg.row_vars()), (10, 10));
     assert!(vk_view.wprg.needs_scratch_tail());
-    assert_eq!(vk_view.wprg.scratch_tail_bytes(), (1024 + 1024 + 1536) * 24);
+    assert_eq!(vk_view.wprg.scratch_tail_bytes(), (1000 + 1020 + 1536) * 24);
 
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x7A; 32]);
     let steps = host_verify(
@@ -1746,7 +1746,7 @@ fn litesvm_sbfv3_benchmark5_dense_3793_rows_scratch_tail() {
     let vk_view = VkView::parse(&vk_payload).unwrap();
     assert_eq!((vk_view.wprg.word_vars(), vk_view.wprg.row_vars()), (12, 12));
     let tail = vk_view.wprg.scratch_tail_bytes();
-    assert_eq!(tail, (4096 + 4096 + 1536) * 24);
+    assert_eq!(tail, (3793 + 3813 + 1536) * 24);
     let t0 = std::time::Instant::now();
     let proved = prove_solana_slab(&vk_payload, &witness, &pub_words, &[0x7B; 32]);
     println!(
