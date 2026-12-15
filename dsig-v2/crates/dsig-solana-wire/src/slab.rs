@@ -852,6 +852,7 @@ fn fill_eq_resumable<F: SlabExt>(
     base_off: usize,
     r: &[F],
     count: usize,
+    high: &mut [u8],
     mut cursor: usize,
     mut budget: usize,
 ) -> Option<usize> {
@@ -867,6 +868,12 @@ fn fill_eq_resumable<F: SlabExt>(
                 return Some(cursor);
             }
             let end = done + parents - cursor;
+            // Copy once before the first split within a tile. A resume
+            // halfway through this level has already overwritten parents.
+            if var + 1 == TILE_BITS && end == parents && !high.is_empty() {
+                let bytes = parents * F::BYTES;
+                high[..bytes].copy_from_slice(&buf[base_off..base_off + bytes]);
+            }
             let start = end.saturating_sub(budget);
             let pre = r[var].pre_mul();
             for idx in (start..end).rev() {
@@ -1053,7 +1060,7 @@ fn crank_shortcuts_match_full_tables_and_interpolation() {
             for count in [1, 2, 3, 17, 255, 256, 301, 511, 512] {
                 let mut table = [0xA5; 512 * EXT5_BYTES];
                 let mut cursor = 0;
-                while let Some(next) = fill_eq_resumable(&mut table, 0, &coords, count, cursor, 7) {
+                while let Some(next) = fill_eq_resumable(&mut table, 0, &coords, count, &mut [], cursor, 7) {
                     assert!(next > cursor);
                     cursor = next;
                 }
@@ -1541,10 +1548,19 @@ fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     let (_, fv) = vk.flat_region();
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
-    let (_small, tbl) = split_tables::<L>(vk, scratch, tail)?;
+    let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let r_i = load_r_i::<L>(state_buf, fv);
+    let budget = eq_budget::<L>(vk, cursor);
+    let high = if tiled::<L>(vk) {
+        if cursor == 0 {
+            tile_coeffs(small, &r_i, L::F::read_le(state_buf, L::ST_GAMMA_WORD));
+        }
+        &mut small[ROW_HIGH * L::F::BYTES..]
+    } else {
+        &mut []
+    };
     if let Some(next) = fill_eq_resumable(
-        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, cursor, L::EQ_CHUNK,
+        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, high, cursor, budget,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
@@ -1834,13 +1850,22 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
     let cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
-    let (_small, tbl) = split_tables::<L>(vk, scratch, tail)?;
+    let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let mut rho_w = [L::F::ZERO; MAX_WORD_VARS_TOTAL];
     for k in 0..wv_s {
         rho_w[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
     }
+    let budget = eq_budget::<L>(vk, cursor);
+    let high = if tiled::<L>(vk) {
+        if cursor == 0 {
+            tile_correlations(small, &load_r_i::<L>(state_buf, TILE_BITS), &rho_w);
+        }
+        &mut small[WORD_HIGH * L::F::BYTES..]
+    } else {
+        &mut []
+    };
     if let Some(next) = fill_eq_resumable(
-        tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, cursor, L::EQ_CHUNK,
+        tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, high, cursor, budget,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
@@ -1852,6 +1877,178 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
         header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
     }
     Ok(())
+}
+
+// Preserve the high prefixes of the two equality tables in the free
+// region of the old Layout A scratch. Their first 128 entries (eq_j and
+// eq_rho_j) remain live. The subsequent BaseFold phase reuses this space.
+const TILE_BITS: usize = 5;
+const TILE: usize = 1 << TILE_BITS;
+const MAX_TILES: usize = 448;
+const ROW_HIGH: usize = 128;
+const WORD_HIGH: usize = ROW_HIGH + MAX_TILES;
+const COEFFS: usize = WORD_HIGH + MAX_TILES;
+const CORR: usize = COEFFS + 3 * TILE;
+const _: () = assert!((CORR + 2 * TILE) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+
+#[inline(always)]
+fn tiled<L: TierLayout>(vk: &VkView<'_>) -> bool {
+    L::TIER == TIER_EVERYDAY80
+        && vk.slbc.is_none()
+        && (1024..=MAX_TILES * TILE).contains(&vk.wprg.num_and_rows)
+        && (TILE..=MAX_TILES * TILE).contains(&vk.wprg.num_words)
+}
+
+/// Charge the low-factor setup to the first equality crank and spread
+/// those 96 products over the remaining cranks. Keeps the large dense
+/// benchmark under 1.25M CU without an extra step for a 6,092-word key.
+#[inline(always)]
+fn eq_budget<L: TierLayout>(vk: &VkView<'_>, cursor: usize) -> usize {
+    if tiled::<L>(vk) {
+        if cursor == 0 { L::EQ_CHUNK - 96 } else { L::EQ_CHUNK + 24 }
+    } else {
+        L::EQ_CHUNK
+    }
+}
+
+/// Inside one 32-row tile, eq(i) = high(i / 32) * low(i % 32).
+/// Cache the three cyclic predecessor/successor shapes for every low
+/// index. Cycles crossing a boundary take the original path there.
+#[inline(never)]
+fn tile_coeffs<F: SlabExt>(scratch: &mut [u8], r: &[F], gamma: F) {
+    let mut low = [F::ZERO; TILE];
+    fill_eq_table_f(&r[..TILE_BITS], &mut low);
+    let g = gamma.pre_mul();
+    for (j, &e) in low.iter().enumerate() {
+        let a = F::pre_mul_apply(&g, e);
+        let b = F::pre_mul_apply(&g, a);
+        a.write_le(scratch, (CORR + j) * F::BYTES);
+        b.write_le(scratch, (CORR + TILE + j) * F::BYTES);
+    }
+    for (j, &e) in low.iter().enumerate() {
+        let first = F::read_le(scratch, (CORR + (j + 4) % TILE) * F::BYTES);
+        let prev = F::read_le(scratch, (CORR + (j + TILE - 1) % TILE) * F::BYTES);
+        let next = F::read_le(scratch, (CORR + TILE + (j + 1) % TILE) * F::BYTES);
+        let last = F::read_le(scratch, (CORR + TILE + (j + TILE - 4) % TILE) * F::BYTES);
+        (e ^ first ^ next).write_le(scratch, (COEFFS + j) * F::BYTES);
+        (e ^ prev ^ next).write_le(scratch, (COEFFS + TILE + j) * F::BYTES);
+        (e ^ prev ^ last).write_le(scratch, (COEFFS + 2 * TILE + j) * F::BYTES);
+    }
+}
+
+/// Low-bit correlation at signed displacement d = word - row. Multiplying
+/// by a new bit contributes shifts -2^k, 0, +2^k with coefficients
+/// r(1+w), 1+r+w, (1+r)w. Compute all 63 displacements in 119 products.
+/// The middle product follows by XOR since all three coefficients sum to 1.
+#[inline(never)]
+fn tile_correlations<F: SlabExt>(scratch: &mut [u8], rows: &[F], words: &[F]) {
+    let off = |j| (CORR + j) * F::BYTES;
+    F::ONE.write_le(scratch, off(TILE));
+    for k in 0..TILE_BITS {
+        let n = 1 << k;
+        let r = rows[k];
+        let w = words[k];
+        let joint = r * w;
+        let left = (r ^ joint).pre_mul();
+        let right = (w ^ joint).pre_mul();
+        // Two live inputs per residue modulo n, except at displacement zero.
+        // Both must be loaded before writing either output in that residue.
+        for i in 0..n {
+            let j = TILE + i;
+            let (a, al, ar) = if i == 0 {
+                (F::ZERO, F::ZERO, F::ZERO)
+            } else {
+                let a = F::read_le(scratch, off(j - n));
+                (a, F::pre_mul_apply(&left, a), F::pre_mul_apply(&right, a))
+            };
+            let b = F::read_le(scratch, off(j));
+            let bl = F::pre_mul_apply(&left, b);
+            let br = F::pre_mul_apply(&right, b);
+            al.write_le(scratch, off(j - 2 * n));
+            (a ^ al ^ ar ^ bl).write_le(scratch, off(j - n));
+            (b ^ bl ^ br ^ ar).write_le(scratch, off(j));
+            br.write_le(scratch, off(j + n));
+        }
+    }
+}
+
+/// Fold a checked contiguous run of independent C outputs across rounds.
+/// Only the unaligned ends need individual row/word products. For aligned
+/// row blocks, a word at residue d lands either in the same word block
+/// (difference d) or in its successor (difference d - TILE).
+#[inline(never)]
+fn output_dot<F: SlabExt>(
+    scratch: &[u8], tbl: &[u8], words: usize, mut row: usize, mut word: usize, end: usize,
+) -> F {
+    let mut acc = F::ZERO;
+    let d = (word + TILE - row % TILE) % TILE;
+    let lo = F::read_le(scratch, (CORR + TILE + d) * F::BYTES);
+    let hi = F::read_le(scratch, (CORR + d) * F::BYTES);
+    while row < end {
+        if row % TILE == 0 && end - row >= TILE {
+            let r = F::read_le(scratch, (ROW_HIGH + row / TILE) * F::BYTES);
+            let at = (WORD_HIGH + word / TILE) * F::BYTES;
+            let mut inner = lo * F::read_le(scratch, at);
+            if d != 0 {
+                inner ^= hi * F::read_le(scratch, at + F::BYTES);
+            }
+            acc ^= r * inner;
+            row += TILE;
+            word += TILE;
+        } else {
+            acc ^= F::read_le(tbl, TBL_EQ_R_I + row * F::BYTES)
+                * F::read_le(tbl, words + word * F::BYTES);
+            row += 1;
+            word += 1;
+        }
+    }
+    acc
+}
+
+#[test]
+fn tiled_chi_coefficients_and_output_dots_match_dense() {
+    // Non-power-of-two tables. Resume mid-level while capturing the high
+    // prefixes, exercise all 32 displacements, both signs, and short tails.
+    const N: usize = 319;
+    const WORDS: usize = N * EXT3_BYTES;
+    let mut seed = 71u64;
+    let mut draw = || Ext3(core::array::from_fn(|_| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        seed
+    }));
+    let rows: [Ext3; 9] = core::array::from_fn(|_| draw());
+    let words: [Ext3; 9] = core::array::from_fn(|_| draw());
+    let gamma = draw();
+    let mut table = [0xA5; WORDS * 2];
+    let mut scratch = [0xA5; STAGE_SCRATCH_BYTES];
+    tile_coeffs(&mut scratch, &rows, gamma);
+    tile_correlations(&mut scratch, &rows, &words);
+    for (point, base, high) in [(&rows, 0, ROW_HIGH), (&words, WORDS, WORD_HIGH)] {
+        let mut cursor = 0;
+        while let Some(next) = fill_eq_resumable(
+            &mut table, base, point, N, &mut scratch[high * EXT3_BYTES..], cursor, 3,
+        ) {
+            assert!(next > cursor);
+            cursor = next;
+        }
+    }
+    let eq = |i| Ext3::read_le(&table, i * EXT3_BYTES);
+    for base in TILE..=2 * TILE - 5 {
+        let high = Ext3::read_le(&scratch, (ROW_HIGH + base / TILE) * EXT3_BYTES);
+        for (j, shape) in [0, 1, 1, 1, 2].into_iter().enumerate() {
+            let off = COEFFS + shape * TILE + (base + j) % TILE;
+            let expected = eq(base + j)
+                ^ gamma * (eq(base + (j + 4) % 5) ^ gamma * eq(base + (j + 1) % 5));
+            assert_eq!(high * Ext3::read_le(&scratch, off * EXT3_BYTES), expected);
+        }
+    }
+    for d in 0..TILE {
+        for (row, word, len) in [(0, d, TILE), (77, d, 225), (d, 111, 195), (31, d, 5), (64, 64 + d, 224)] {
+            let dot = output_dot::<Ext3>(&scratch, &table, WORDS, row, word, row + len);
+            let expected = (0..len).fold(Ext3::ZERO, |s, i| s ^ eq(row + i) * eq(N + word + i));
+            assert_eq!(dot, expected);
+        }
+    }
 }
 
 /// Recognize a Keccak chi row directly on the frozen CSR. For each A_i
@@ -1877,19 +2074,31 @@ fn chi_cycle(vk: &VkView<'_>, base: usize) -> bool {
 /// coefficient in A; only the independent output stays in C. This leaves
 /// the existing gamma fold and all shift evaluations unchanged.
 #[inline(never)]
-fn add_chi_cycle<F: SlabExt>(vk: &VkView<'_>, tbl: &mut [u8], base: usize, gamma: F) {
+fn add_chi_cycle<F: SlabExt>(vk: &VkView<'_>, tbl: &mut [u8], base: usize, gamma: F, tiles: &[u8]) {
     let words = tbl_eq_rho_w::<F>(vk);
     let buckets = tbl_buckets::<F>(vk);
-    let g = gamma.pre_mul();
+    let in_tile = !tiles.is_empty() && base / TILE == (base + 4) / TILE;
+    let scale = if in_tile {
+        F::read_le(tiles, (ROW_HIGH + base / TILE) * F::BYTES)
+    } else {
+        gamma
+    }.pre_mul();
     let mut out = F::read_le(tbl, buckets + 1024 * F::BYTES);
     for j in 0..5 {
         let row = |k| F::read_le(tbl, TBL_EQ_R_I + (base + k) * F::BYTES);
-        let ei = row(j);
-        let prev = row((j + 4) % 5);
-        let next = row((j + 1) % 5);
-        let coeff = (ei ^ F::pre_mul_apply(&g, prev ^ F::pre_mul_apply(&g, next))).pre_mul();
-        let c = vk.wprg.side_terms(base + j, 2);
-        out ^= ei * F::read_le(tbl, words + rd_u32(c, 0) as usize * F::BYTES);
+        let coeff = if in_tile {
+            let shape = match j { 0 => 0, 4 => 2, _ => 1 };
+            let lo = COEFFS + shape * TILE + (base + j) % TILE;
+            F::pre_mul_apply(&scale, F::read_le(tiles, lo * F::BYTES))
+        } else {
+            let prev = row((j + 4) % 5);
+            let next = row((j + 1) % 5);
+            row(j) ^ F::pre_mul_apply(&scale, prev ^ F::pre_mul_apply(&scale, next))
+        }.pre_mul();
+        if tiles.is_empty() {
+            let c = vk.wprg.side_terms(base + j, 2);
+            out ^= row(j) * F::read_le(tbl, words + rd_u32(c, 0) as usize * F::BYTES);
+        }
         // Group consecutive identical operations. No assumption about
         // rotation amounts, ordering, or number of groups.
         let mut terms = vk.wprg.side_terms(base + j, 0);
@@ -1909,7 +2118,9 @@ fn add_chi_cycle<F: SlabExt>(vk: &VkView<'_>, tbl: &mut [u8], base: usize, gamma
             }
         }
     }
-    out.write_le(tbl, buckets + 1024 * F::BYTES);
+    if tiles.is_empty() {
+        out.write_le(tbl, buckets + 1024 * F::BYTES);
+    }
 }
 
 #[inline(never)]
@@ -1921,16 +2132,36 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
 ) -> Result<(), u32> {
     let row_cursor = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
-    let (_small, tbl) = split_tables::<L>(vk, scratch, tail)?;
+    let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let rho_w_off = tbl_eq_rho_w::<L::F>(vk);
     let bk_off = tbl_buckets::<L::F>(vk);
     let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
 
+    let tiles = if tiled::<L>(vk) { &small[..] } else { &[][..] };
     let mut i = row_cursor;
     while i < row_end {
         if i + 5 <= row_end && chi_cycle(vk, i) {
-            add_chi_cycle(vk, tbl, i, L::F::read_le(state_buf, L::ST_GAMMA_WORD));
-            i += 5;
+            let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
+            let first = i;
+            let start = rd_u32(vk.wprg.side_terms(i, 2), 0) as usize;
+            let contiguous = |row: usize| (0..5).all(|j| {
+                rd_u32(vk.wprg.side_terms(row + j, 2), 0) as usize == start + row - first + j
+            });
+            if tiles.is_empty() || !contiguous(i) {
+                add_chi_cycle(vk, tbl, i, gamma, &[]);
+                i += 5;
+                continue;
+            }
+            loop {
+                add_chi_cycle(vk, tbl, i, gamma, tiles);
+                i += 5;
+                if i + 5 > row_end || !chi_cycle(vk, i) || !contiguous(i) {
+                    break;
+                }
+            }
+            let off = bk_off + 1024 * L::F::BYTES;
+            let dot = output_dot::<L::F>(tiles, tbl, rho_w_off, first, start, i);
+            (L::F::read_le(tbl, off) ^ dot).write_le(tbl, off);
             continue;
         }
         let ei = L::F::read_le(tbl, TBL_EQ_R_I + i * L::F::BYTES);
