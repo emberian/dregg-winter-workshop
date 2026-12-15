@@ -36,6 +36,7 @@
 //!    no opening at all), and activations either shipped or committed with zero-knowledge WHIR.
 //!    The `Akita` path above stays for the homomorphic MPC callers.
 
+mod registered;
 pub mod whir;
 
 pub use whir::{
@@ -50,13 +51,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use dark_3pc_core::par::par_map;
 pub use dark_nonlin::turboshake::turboshake256;
-use dsig_field::poly::{eq_eval as dsig_eq_eval, eq_table as dsig_eq_table, mle_eval_base};
+use dsig_field::poly::{eq_eval as dsig_eq_eval, eq_table as dsig_eq_table};
 use dsig_field::transcript::Transcript as DsigTranscript;
-use dsig_lattice_pcs::commit::{AkitaCommitment, AkitaProverState};
+use dsig_lattice_pcs::commit::AkitaCommitment;
 use dsig_lattice_pcs::params::{AkitaParams, ColumnKind};
-use dsig_lattice_pcs::prover::{prove_open, AkitaProof};
+use dsig_lattice_pcs::prover::AkitaProof;
 use dsig_lattice_pcs::ring71::SecurityTier as AkitaSecurityTier;
-use dsig_lattice_pcs::ternary_bonsai::{commit_ternary_packed, PackedTernaryTile};
+use dsig_lattice_pcs::ternary_bonsai::{CompactTernaryState, PackedTernaryTile};
 use dsig_lattice_pcs::verifier::verify_open;
 use hfhss_benches::{add_p61, reduce_p61_u128, sub_p61};
 pub use hfhss_benches::{B61Ext5, Fp, P61};
@@ -399,7 +400,7 @@ pub struct WeightCommitment {
 
 struct CachedAkitaWeightState {
     params: Arc<AkitaParams>,
-    tile_states: Vec<AkitaProverState>,
+    tile_states: Vec<CompactTernaryState>,
     tile_roots_wire: Vec<Vec<u8>>,
     scale_commit: Option<[u8; 32]>,
     weight_commit_root: [u8; 32],
@@ -771,6 +772,28 @@ impl PackedFourRussiansTernary {
         if let Some(existing) = self.akita_cache.get() {
             return Ok(existing);
         }
+        self.initialize_akita(None)
+    }
+
+    /// Populate an unshared candidate. Authenticate the ordered model
+    /// commitment against the local registration before use.
+    pub fn restore_akita_rows(&mut self, input: &mut &[u8]) -> Result<(), SumcheckVerifyError> {
+        if self.akita_cache.get().is_some() {
+            return Err(SumcheckVerifyError::WeightOpeningMismatch);
+        }
+        self.initialize_akita(Some(input))?;
+        Ok(())
+    }
+
+    pub fn append_akita_rows(&self, out: &mut Vec<u8>) -> Result<(), SumcheckVerifyError> {
+        let st = self.akita_state()?;
+        for tile in &st.tile_states {
+            out.extend_from_slice(&tile.rows_bytes(&st.params));
+        }
+        Ok(())
+    }
+
+    fn initialize_akita(&self, mut input: Option<&mut &[u8]>) -> Result<&Arc<CachedAkitaWeightState>, SumcheckVerifyError> {
         let (_log_n, log_k, total_vars, tile_vars, active_tiles) =
             akita_tile_geometry(self.rows, self.cols);
         let params = get_akita_norm1_params(tile_vars)?;
@@ -820,8 +843,16 @@ impl PackedFourRussiansTernary {
                 neg_words,
             };
             let blinder = deterministic_akita_blinder(self.rows, self.cols, t_idx);
-            let (st, _stats) = commit_ternary_packed(&params, &tile, blinder);
-            tile_roots_wire.push(st.root.to_wire_bytes());
+            let st = if let Some(rows) = input.as_deref_mut() {
+                let len = CompactTernaryState::checkpoint_len(&params);
+                let (head, rest) = rows.split_at_checked(len)
+                    .ok_or(SumcheckVerifyError::WeightOpeningMismatch)?;
+                *rows = rest;
+                CompactTernaryState::restore_from_rows(&params, tile, blinder, head)
+            } else {
+                CompactTernaryState::commit(&params, tile, blinder)
+            }.ok_or(SumcheckVerifyError::WeightOpeningMismatch)?;
+            tile_roots_wire.push(st.root().to_wire_bytes());
             tile_states.push(st);
         }
 
@@ -1502,6 +1533,7 @@ fn prove_weight_pcs_opening(
     r2: &[B61Ext5],
     r3: &[B61Ext5],
     eval_w: B61Ext5,
+    ship_scales: bool,
 ) -> Result<WeightPcsOpening, SumcheckVerifyError> {
     let akita = w.akita_state()?;
     let (log_n, log_k, total_vars, tile_vars, active_tiles) = akita_tile_geometry(w.rows, w.cols);
@@ -1618,7 +1650,9 @@ fn prove_weight_pcs_opening(
                 eval_m,
                 eval_t,
                 scale_commit,
-                scales_fp: scales_fp.clone(),
+                // The transcript binds scale_commit. Replay resolves scales
+                // locally, so never allocate the table in that transport.
+                scales_fp: if ship_scales { scales_fp.clone() } else { Vec::new() },
             }),
         )
     } else {
@@ -1639,11 +1673,24 @@ fn prove_weight_pcs_opening(
         dsig_eq_table(hi_pt)
     };
 
-    let tile_evals: Vec<B61Ext5> = akita
-        .tile_states
-        .iter()
-        .map(|st| mle_eval_base(&st.evals, lo_pt))
-        .collect();
+    // Bind Akita PCS opening transcript to the exact current FourRussiansTranscript digest.
+    let tr_seed = transcript.digest();
+    let mut akita_tr = DsigTranscript::new(b"dww/4r-akita-open/v2");
+    akita_tr.absorb(b"4r-state", &tr_seed);
+    akita_tr.absorb_ext(b"4r-point", &point_t);
+    akita_tr.absorb_ext(b"4r-claim", &[expected_t_eval]);
+
+    // prove_open already evaluates the packed trits at lo_pt. Reuse that
+    // claim instead of folding the same values in a separate dense pass.
+    let mut tile_evals = Vec::with_capacity(active_tiles);
+    let mut akita_proofs_wire = Vec::with_capacity(active_tiles);
+    for (t_idx, tile) in akita.tile_states.iter().enumerate() {
+        akita_tr.absorb(b"4r-tile", &(t_idx as u64).to_le_bytes());
+        let (v, pf) = tile.open(&akita.params, lo_pt, &mut akita_tr)
+            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
+        tile_evals.push(v);
+        akita_proofs_wire.push(pf.to_bytes());
+    }
     let combined: B61Ext5 = tile_evals
         .iter()
         .zip(hi_eq.iter())
@@ -1652,23 +1699,6 @@ fn prove_weight_pcs_opening(
         return Err(SumcheckVerifyError::WeightOpeningMismatch);
     }
 
-    // Bind Akita PCS opening transcript to the exact current FourRussiansTranscript digest.
-    let tr_seed = transcript.digest();
-    let mut akita_tr = DsigTranscript::new(b"dww/4r-akita-open/v2");
-    akita_tr.absorb(b"4r-state", &tr_seed);
-    akita_tr.absorb_ext(b"4r-point", &point_t);
-    akita_tr.absorb_ext(b"4r-claim", &[expected_t_eval]);
-
-    let mut akita_proofs_wire = Vec::with_capacity(active_tiles);
-    for (t_idx, (st, &ev)) in akita.tile_states.iter().zip(tile_evals.iter()).enumerate() {
-        akita_tr.absorb(b"4r-tile", &(t_idx as u64).to_le_bytes());
-        let (v, pf) = prove_open(&akita.params, st, lo_pt, &mut akita_tr)
-            .map_err(|_| SumcheckVerifyError::WeightOpeningMismatch)?;
-        if v != ev {
-            return Err(SumcheckVerifyError::WeightOpeningMismatch);
-        }
-        akita_proofs_wire.push(pf.to_bytes());
-    }
     point_t.clear();
     // Chain the Akita PCS opening into the outer FourRussiansTranscript so VRF binds it too!
     transcript.absorb_bytes(b"akita_done", &akita_tr.challenge_bytes32());
@@ -1918,6 +1948,40 @@ pub fn prove_matmul_sumcheck(
     y: &[Fp],
     t_tok: usize,
 ) -> Result<FourRussiansMatMulProof, SumcheckVerifyError> {
+    prove_matmul_to(transcript, w, weight_commit, x, ProjectionOutput::Audit(y), t_tok)
+}
+
+/// Identical proof transcript for whole-pass replay. The caller must supply
+/// the original input at verification and resolve scales through a trusted
+/// [`ScaleTableSource`]. This transport moves Y and never copies X or scales.
+pub fn prove_matmul_sumcheck_for_replay(
+    transcript: &mut FourRussiansTranscript,
+    w: &PackedFourRussiansTernary,
+    weight_commit: WeightCommitment,
+    x: &[Fp],
+    y: Vec<Fp>,
+    t_tok: usize,
+) -> Result<FourRussiansMatMulProof, SumcheckVerifyError> {
+    prove_matmul_to(transcript, w, weight_commit, x, ProjectionOutput::Replay(y), t_tok)
+}
+
+enum ProjectionOutput<'a> {
+    Audit(&'a [Fp]),
+    Replay(Vec<Fp>),
+}
+
+fn prove_matmul_to(
+    transcript: &mut FourRussiansTranscript,
+    w: &PackedFourRussiansTernary,
+    weight_commit: WeightCommitment,
+    x: &[Fp],
+    output: ProjectionOutput<'_>,
+    t_tok: usize,
+) -> Result<FourRussiansMatMulProof, SumcheckVerifyError> {
+    let y: &[Fp] = match &output {
+        ProjectionOutput::Audit(y) => y,
+        ProjectionOutput::Replay(y) => y,
+    };
     if t_tok == 0 || x.len() != t_tok * w.cols || y.len() != t_tok * w.rows {
         return Err(SumcheckVerifyError::InvalidShape(format!(
             "prove_matmul_sumcheck shape mismatch: T={t_tok}, W={}x{}, X={}, Y={}",
@@ -2003,7 +2067,13 @@ pub fn prove_matmul_sumcheck(
     transcript.absorb_ext5(b"eval_w", eval_w);
 
     // Step 4: Real `Standard128` `Akita` PCS opening authenticating `eval_w` against `weight_commit`!
-    let weight_opening = prove_weight_pcs_opening(transcript, w, &r2, &r3, eval_w)?;
+    let weight_opening = prove_weight_pcs_opening(
+        transcript, w, &r2, &r3, eval_w, matches!(output, ProjectionOutput::Audit(_)),
+    )?;
+    let (x_vec, y_vec) = match output {
+        ProjectionOutput::Audit(y) => (x.to_vec(), y.to_vec()),
+        ProjectionOutput::Replay(y) => (Vec::new(), y),
+    };
 
     Ok(FourRussiansMatMulProof {
         t_tok,
@@ -2012,8 +2082,8 @@ pub fn prove_matmul_sumcheck(
         weight_commit,
         x_commit,
         y_commit,
-        x_vec: x.to_vec(),
-        y_vec: y.to_vec(),
+        x_vec,
+        y_vec,
         initial_claim,
         round_polys,
         eval_x,
@@ -2731,6 +2801,46 @@ mod tests {
             out.push((((s >> 32) & 0xFFFF) as i64) - 32768);
         }
         out
+    }
+
+    #[test]
+    fn compact_akita_tile_matches_dense_opening() {
+        use std::mem::size_of_val;
+        use dsig_field::poly::mle_eval_base;
+
+        // Partial final word, multiple rows of Ring71 limbs, trailing zero padding.
+        let params = get_akita_norm1_params(12).unwrap();
+        let trits = synth_trits(37, 103, 13);
+        let tile = PackedTernaryTile::from_trits_padded(37, 103, &trits, 12).unwrap();
+        use dsig_lattice_pcs::ternary_bonsai::commit_ternary_packed;
+        use dsig_lattice_pcs::prover::prove_open;
+        let (state, stats) = commit_ternary_packed(&params, &tile, [0x71; 32]);
+        let before = stats.prover_state_bytes + size_of_val(tile.pos_words.as_slice())
+            + size_of_val(tile.neg_words.as_slice()) + size_of_val(state.root.0.as_slice());
+        let cache = CompactTernaryState::commit(&params, tile.clone(), [0x71; 32]).unwrap();
+        assert_eq!(cache.root(), &state.root);
+        let after = cache.payload_bytes();
+        assert!(before - after >= 4096 * 8 + 64 * 70 * 8);
+        eprintln!("Akita retained tile vector payload {before} -> {after} B");
+        let point = FourRussiansTranscript::new(b"cache-test").challenge_vec(b"pt", 12);
+        let mut direct = DsigTranscript::new(b"cache-opening");
+        let (expected, proof) = prove_open(&params, &state, &point, &mut direct).unwrap();
+        assert_eq!(mle_eval_base(&state.evals, &point), expected);
+        let expected_digest = direct.challenge_bytes32();
+        for _ in 0..2 {
+            let mut tr = DsigTranscript::new(b"cache-opening");
+            let (claim, opened) = cache.open(&params, &point, &mut tr).unwrap();
+            assert_eq!(claim, expected);
+            assert!(opened.to_bytes() == proof.to_bytes());
+            assert_eq!(tr.challenge_bytes32(), expected_digest);
+            verify_open(&params, cache.root(), &point, claim, ColumnKind::Ternary, None, &opened,
+                &mut DsigTranscript::new(b"cache-opening")).unwrap();
+            assert_eq!(cache.payload_bytes(), after);
+        }
+        let mut bad = tile;
+        bad.pos_words[0] |= 1;
+        bad.neg_words[0] |= 1;
+        assert!(CompactTernaryState::commit(&params, bad, [0x71; 32]).is_none());
     }
 
     #[test]

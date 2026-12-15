@@ -1143,7 +1143,7 @@ fn extract_8trit_codes_word(pos: &[u64], neg: &[u64], sw: usize, wi: usize) -> [
     codes
 }
 
-fn prove_ternary_packed<T: WordChannel>(
+pub(crate) fn prove_ternary_packed<T: WordChannel>(
     tr: &mut T,
     pos: &[u64],
     neg: &[u64],

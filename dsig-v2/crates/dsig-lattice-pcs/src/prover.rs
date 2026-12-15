@@ -1,5 +1,7 @@
 //! 2-tier `Ring71` + Outer-Committed `LaBRADOR` + Exact-`l_2` Tail PCS prover (`prover.rs`).
 
+mod packed_z;
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -331,8 +333,23 @@ fn prove_open_after_header<T: WordChannel + Clone>(
 
     let (terms, tau) = sample_opening_terms(tr, kind, s.num_vars);
     let fb_ref = fastbool_fwd.as_ref().zip(fastbool_lambda.as_ref());
-    let (sumcheck_msgs, z_star, sumcheck_final) =
-        prove_opening_sumcheck(tr, &state.evals, &state.packed, weights, &terms, fb_ref, &tau);
+    // CompactTernaryState owns validated disjoint bitplanes. The ternary
+    // sumcheck needs no dense evaluations, even to determine the shape.
+    let compact = match &state.packed {
+        PackedWitness::Ternary { pos, neg } if state.evals.is_empty() => {
+            assert_eq!(kind, ColumnKind::Ternary);
+            assert_eq!(tau.len(), s.num_vars);
+            assert_eq!(pos.len(), s.num_rings());
+            assert_eq!(neg.len(), s.num_rings());
+            Some((pos, neg))
+        }
+        _ => None,
+    };
+    let (sumcheck_msgs, z_star, sumcheck_final) = if let Some((pos, neg)) = compact {
+        crate::sumcheck::prove_ternary_packed(tr, pos, neg, weights, &terms, &tau)
+    } else {
+        prove_opening_sumcheck(tr, &state.evals, &state.packed, weights, &terms, fb_ref, &tau)
+    };
     let fastbool_proj = fastbool_fwd.map(|f| f.proof);
     tr.absorb_field(b"akita71/sc_final", &[sumcheck_final]);
 
@@ -341,7 +358,33 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let e_col = eq_table(&z_star[6..6 + s.l_col]);
     let limb_w = limb_weights(kind);
 
+    // For a ternary row, transpose the column contraction. A[k] =
+    // sum_j e_col[j] * trit[j,k] is enough for both the scalar evaluation
+    // and all three dual products below. At most 2^28 canonical terms per
+    // coordinate fit in 89 bits. Zero padding never contributes.
+    let collapsed = compact.map(|(pos, neg)| {
+        par::map_range(m_rows, 1, |row| {
+            let mut sums = [[0u128; 5]; LEAF_SCALARS_PER_RING];
+            for (col, &weight) in e_col.iter().enumerate() {
+                let idx = row * n_col + col;
+                for (mut bits, value) in [(pos[idx], weight), (neg[idx], -weight)] {
+                    let coordinates = value.to_raw_u64s();
+                    while bits != 0 {
+                        let dst = &mut sums[bits.trailing_zeros() as usize];
+                        bits &= bits - 1;
+                        for c in 0..5 {
+                            dst[c] = dst[c].wrapping_add(coordinates[c] as u128);
+                        }
+                    }
+                }
+            }
+            sums.map(|v| Ext5(v.map(Fp::from_u128)))
+        })
+    });
     let row_evals: Vec<Ext5> = par::map_range(m_rows, 1, |row| {
+        if let Some(rows) = &collapsed {
+            return rows[row].iter().zip(&e_lo).map(|(&a, &e)| a * e).sum();
+        }
         let mut acc = Ext5::ZERO;
         for l in 0..gw {
             let lw = limb_w[l];
@@ -364,22 +407,43 @@ fn prove_open_after_header<T: WordChannel + Clone>(
     let thetas: [[Fp; 5]; 3] = core::array::from_fn(|_| core::array::from_fn(|_| tr.challenge::<Fp>()));
     let h_duals = build_eval_duals(&e_lo, &e_col, &limb_w, &thetas);
 
-    // Transform leaf rows to CRT evaluation domain once (reused for `v_{i, s}` and row folding `z`).
-    let leaf_ntt: Vec<Vec<Ring71Ntt>> = par::map_range(m_rows, 1, |row| {
-        state.leaf_limbs[row][..row_rings].iter().map(Ring71Coeff::to_ntt).collect()
+    // The compact path never allocates a CRT image of the leaf matrix.
+    // H_s is base-field linear in the column weight. Expand it on the
+    // five coordinate vectors, padding to eight for build_eval_duals.
+    // Then sum_j H_s(e_j) * W_j = sum_c H_s(b_c) * A_c as Ring71
+    // elements (not just equal traces). Keep the original h_duals above
+    // for the verifier-facing aggregated lane.
+    let leaf_ntt: Vec<Vec<Ring71Ntt>> = if compact.is_some() {
+        Vec::new()
+    } else {
+        par::map_range(m_rows, 1, |row| {
+            state.leaf_limbs[row][..row_rings].iter().map(Ring71Coeff::to_ntt).collect()
+        })
+    };
+    let basis_duals = collapsed.as_ref().map(|_| {
+        let mut basis = [Ext5::ZERO; 8];
+        for (c, unit) in basis[..5].iter_mut().enumerate() {
+            unit.0[c] = Fp::ONE;
+        }
+        build_eval_duals(&e_lo, &basis, &[Ext5::ONE], &thetas)
     });
-
-    // Compute `v[i][s] = <H_s, leaf_row[i]>` (`3 * m_rows` rings), decompose to `g_v`, commit `u_v = B_v g_v`.
     let v_rings: Vec<Ring71Coeff> = par::map_range(m_rows, 1, |row| {
-        [
-            dot71(&h_duals[0], &leaf_ntt[row]),
-            dot71(&h_duals[1], &leaf_ntt[row]),
-            dot71(&h_duals[2], &leaf_ntt[row]),
-        ]
+        if let (Some(rows), Some(duals)) = (&collapsed, &basis_duals) {
+            let images: [Ring71Ntt; 5] = core::array::from_fn(|c| {
+                let mut ring = Ring71Coeff::ZERO;
+                for (coefficient, value) in ring.0.iter_mut().zip(&rows[row]) {
+                    *coefficient = value.0[c];
+                }
+                ring.to_ntt()
+            });
+            return core::array::from_fn::<_, 3, _>(|i| dot71(&duals[i][..5], &images));
+        }
+        core::array::from_fn(|i| dot71(&h_duals[i], &leaf_ntt[row]))
     })
     .into_iter()
     .flatten()
     .collect();
+    drop(collapsed);
 
     let mut g_v = vec![Ring71Coeff::ZERO; s.len_gv()];
     for (idx, v) in v_rings.iter().enumerate() {
@@ -406,27 +470,31 @@ fn prove_open_after_header<T: WordChannel + Clone>(
         let mut cand_tr = tr.clone();
         cand_tr.absorb_bytes(b"akita71/row-fold-nonce", &[cand_nonce]);
         let cand_c_rows = sample_row_fold_chals(&mut cand_tr, m_rows, s.tier);
-        let cand_z: Vec<Ring71Coeff> = par::map_range(row_rings, 32, |j| {
-            let mut acc = [0u128; NTT71_LEN];
-            let mut out = Ring71Acc::ZERO;
-            for row in 0..m_rows {
-                let cr = &cand_c_rows[row];
-                let lr = &leaf_ntt[row][j];
-                for slot in 0..NTT71_LEN {
-                    acc[slot] += cr.0[slot].value() as u128 * lr.0[slot].value() as u128;
-                }
-                if row % 32 == 31 {
+        let cand_z: Vec<Ring71Coeff> = if let Some((pos, neg)) = compact {
+            packed_z::fold(&cand_c_rows, pos, neg, n_col)
+        } else {
+            par::map_range(row_rings, 32, |j| {
+                let mut acc = [0u128; NTT71_LEN];
+                let mut out = Ring71Acc::ZERO;
+                for row in 0..m_rows {
+                    let cr = &cand_c_rows[row];
+                    let lr = &leaf_ntt[row][j];
                     for slot in 0..NTT71_LEN {
-                        out.0[slot] += Fp::from_u128(acc[slot]);
-                        acc[slot] = 0;
+                        acc[slot] += cr.0[slot].value() as u128 * lr.0[slot].value() as u128;
+                    }
+                    if row % 32 == 31 {
+                        for slot in 0..NTT71_LEN {
+                            out.0[slot] += Fp::from_u128(acc[slot]);
+                            acc[slot] = 0;
+                        }
                     }
                 }
-            }
-            for slot in 0..NTT71_LEN {
-                out.0[slot] += Fp::from_u128(acc[slot]);
-            }
-            out.reduce()
-        });
+                for slot in 0..NTT71_LEN {
+                    out.0[slot] += Fp::from_u128(acc[slot]);
+                }
+                out.reduce()
+            })
+        };
         let w1_sq = rest_sq.saturating_add(rings_l2_sq(&cand_z));
         if w1_sq <= w1_target_sq {
             best_row_fold = Some((cand_nonce, cand_tr, cand_c_rows, cand_z, w1_sq));
