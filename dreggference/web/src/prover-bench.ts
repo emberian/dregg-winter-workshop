@@ -9,7 +9,7 @@ import {
 } from "./vault";
 
 export type BenchWorkload =
-  | { kind: "evm"; schedule: "fast" | "small"; action: "transfer" | "fee" | "withdraw" | "single" }
+  | { kind: "evm"; schedule: "fast" | "small" | "quarter"; action: "transfer" | "fee" | "withdraw" | "single" }
   | { kind: "poi"; depth: 2 | 6 | 12 }
   | { kind: "joinsplit"; depth: 2 | 12; tier: number };
 

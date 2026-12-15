@@ -600,7 +600,7 @@ class ProtocolLab {
   private proverPanel(): HTMLElement {
     const workloads: [string, BenchWorkload][] = [
       ...(["transfer", "fee", "withdraw", "single"] as const).flatMap(action =>
-        (["fast", "small"] as const).map((schedule): [string, BenchWorkload] =>
+        (["quarter", "small", "fast"] as const).map((schedule): [string, BenchWorkload] =>
           [`evm-${action}-${schedule}`, { kind: "evm", action, schedule }])),
       ["poi-2", { kind: "poi", depth: 2 }],
       ["poi-6", { kind: "poi", depth: 6 }],

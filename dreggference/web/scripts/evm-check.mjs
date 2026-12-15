@@ -63,7 +63,7 @@ try {
   });
   await page.goto(`http://127.0.0.1:${vite.httpServer.address().port}/#lab`);
   await page.getByRole("tab", {name:/Browser Prover/}).click();
-  await page.locator("#prover-bench-workload").selectOption("evm-transfer-small");
+  await page.locator("#prover-bench-workload").selectOption("evm-transfer-quarter");
   const owner = await page.evaluate(async () => {
     const { VaultWasm } = await import("/src/vault.ts");
     const { bytesToHex, randomBytes } = await import("/src/encoding.ts");
@@ -114,15 +114,26 @@ try {
         inputs: s.paths.map((path, index) => ({ index, path, note:note(100n,index+1) })),
         outputs:[note(150n,4),note(45n,5),note(5n,6)],
         recipient:new Uint8Array(20), withdrawal:0n, memoHash: randomBytes(32),
-      }, "small");
-      return {statement:bytesToHex(statement.slice(32)), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
+      }, "quarter");
+      return {statement:bytesToHex(statement), proof:bytesToHex(proofBytes), digest:"0x"+bytesToHex(digest), bytes:proofBytes.length};
     } finally { await vault.clear(); vault.dispose(); }
   }, to);
-  const data = sig("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))") + result.statement;
+  const data = sig("spendStatementsRoot((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32))") + result.statement.slice(64);
   assert.equal(await rpc("eth_call", {to,data}, "latest"), result.digest);
-  assert.ok(result.bytes <= 108040);
+  assert.ok(result.bytes <= 96200);
+  // Independently reconstruct the JSP2 transcript input inside the EVM.
+  // The raw statement result cannot be used as a vault receipt.
+  const front = "0x" + "41".repeat(20);
+  await rpc("anvil_setCode", front, "0x" + readFileSync("../evm/artifacts/Jsp2Statement.bin").toString("hex"));
+  const vk = "a30f0a2d6298372e6d370c77b54678391a383165cd5671a3b1aad59a41bb0c4f";
+  const envelope = result.statement + result.proof;
+  const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
+    + word(96) + word(envelope.length / 2) + envelope.padEnd(Math.ceil(envelope.length / 64) * 64, "0");
+  const statement = await rpc("eth_call", {to:front, data:input}, "latest");
+  assert.equal(statement.length, 2 + 509 * 2);
+  assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
   console.log(JSON.stringify({chrome: browser.version(), verifiedDigest: result.digest, proofBytes: result.bytes}));
-  for (const [action, schedule] of [["transfer","small"],["transfer","fast"],["single","small"],["fee","small"],["withdraw","small"]]) {
+  for (const [action, schedule] of [["transfer","quarter"],["transfer","small"],["transfer","fast"],["single","quarter"],["fee","quarter"],["withdraw","quarter"]]) {
     const report = await page.evaluate(async ({action,schedule,threads}) => {
       const {runProverBench} = await import("/src/prover-bench.ts");
       return runProverBench({workload:{kind:"evm",action,schedule},threads,repetitions:action==="transfer"?3:1});
