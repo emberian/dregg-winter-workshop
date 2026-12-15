@@ -1,0 +1,44 @@
+[
+  {
+    "kind": "chain",
+    "bytes": 525240,
+    "zeros": 2814,
+    "root": "88444f5889c5c7d3dff480ec7a4bbcf81253ce1c1b1ca440aa4f311953ef5e4a",
+    "gas": 21105630,
+    "calls": [
+      1369670,
+      3935270,
+      3950870,
+      3949550,
+      3950930,
+      3949340
+    ],
+    "runtime": 625,
+    "deploymentGas": 185196,
+    "onchainProofCheck": false
+  },
+  {
+    "kind": "diamond",
+    "bytes": 770624,
+    "zeros": 5683,
+    "root": "d236c38578a6c8ec734fe89629188f874de121fa34e23f6e6640778a1ab7c82d",
+    "gas": 30910200,
+    "calls": [
+      3321280,
+      3950810,
+      3951080,
+      3951440,
+      3933890,
+      3934310,
+      3933980,
+      3933410
+    ],
+    "runtime": 625,
+    "deploymentGas": 185196,
+    "onchainProofCheck": false,
+    "native": [
+      "cold decision bytes=770624 time=64.935541ms",
+      "order, key, expected tip, intermediate, length and cycle controls passed"
+    ]
+  }
+]
