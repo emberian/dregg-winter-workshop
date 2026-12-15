@@ -5,6 +5,8 @@
 
 [Start here · Why can we prove `sem_vm` but still need more to settle DreggOS?](./map.html#proof-to-settlement) Follow one execution from its local proof to the three missing connections on Ethereum and Solana.
 
+[Where do the bytes go?](../foundations/proof-design-map.md) compares encrypted inference, shielded notes, SemVM, lattice proofs and shared openings.
+
 [Can Bob collect the stipend?](../manual/one-turn.md) follows the manual's treasury through delegation, cancellation, a checkpoint and an upgrade.
 
 > **Note on retired documents:** The stale Dec 8 Typst atlas (`docs/atlas/p01..p18.typ`, `atlas.pdf`) and Dec 8 protocol index (`docs/DRG_PROTOCOL_INDEX.md`) have been retired in favor of the single living atlas in [`docs/map/map.html`](./map.html). The Dec 11 point-in-time construction surveys remain archived in [`docs/map/survey/`](./survey/) for historical diffing.
