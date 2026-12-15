@@ -6,6 +6,10 @@ publish = false
 
 [workspace]
 
+[[example]]
+name = "history_web"
+crate-type = ["cdylib"]
+
 [dependencies]
 dreggference-wire = { path = "../dreggference/crates/dreggference-wire" }
 ed25519-dalek = "2.2"
