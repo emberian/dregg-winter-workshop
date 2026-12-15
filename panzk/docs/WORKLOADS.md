@@ -113,3 +113,19 @@ that saving against the full bundle.
    anchors are unsupported. Before generalizing, specify which logical call
    owns each first row. The guard enforces an invariant, so relaxing the
    check alone would be the wrong abstraction.
+
+## Does the faster payment encoder transfer to SemVM?
+
+On December 15 we alternated the pre-change test executable with a new
+build of `two_payments_independent_or_shared` three times on Apple Silicon
+with two threads. The shared book used the same fixed test seed. The
+[FFT changes](../../docs/foundations/recursive-proof-budget.md#what-a-larger-evaluation-domain-really-buys)
+apply directly to Compact20. The default schedule has less expansion.
+
+| Paired payment | Proof only | Median prove before | Median prove after |
+| --- | ---: | ---: | ---: |
+| Default | 156,536 B | 54.0 ms | 52.4 ms |
+| Compact20 | 96,728 B | 190.4 ms | 123.0 ms |
+
+Compact20 decoding and verification took 5.62 ms before and 5.64 ms
+after. The 32-byte successor is extra. All six payment tests passed.
