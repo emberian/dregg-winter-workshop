@@ -6,6 +6,12 @@ local proof becomes an authorized state transition. [Chapter 13](../manual/ch13-
 explains verification of inference. The question here is how much evidence
 has to cross each boundary.
 
+## Which part can disappear?
+
+* [Statement experiments](statement-experiments.md) test private disbursements, a quadratic score from one encrypted projection, and hyperbolic product codes. [Offchain roles](../../dreggference/docs/OFFCHAIN.md) traces the paid tunnel through settlement and recovery.
+* [SemVM cuts](semvm-cuts.md) counts separate commitments. [One mixed query](bit-matrix-query.md) and [partial sumcheck](matrix-opening.md) ask what a replacement for the single remaining opening must do.
+* [Batched norm evidence](norm-batch.md) trades CPU for bytes on a lattice workload. [Digest widths](digest-widths.md) compares the actual fields, roots and conditional error budgets, including a 59-sample payment experiment.
+
 ## What does it cost to accept one result?
 
 * **Native Dregg.** In [public conservation](../../panzk/crates/panzk-zkvm/examples/conservation_batch.rs)
