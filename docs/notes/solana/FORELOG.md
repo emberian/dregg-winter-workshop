@@ -4,6 +4,15 @@
 
 [Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
 
+## Next parallel cycle
+
+[Powercall compilation and recovery experiments](COMPILATION.md) follow
+the [64-link execution checkpoint run](../solana-history.md). Begin with
+the actual request port, same-slot lease outcomes and the cost of two
+independent exits. Run the bank proof and sBPF semantics investigations
+alongside them. The [earlier targets below](#the-next-run-i-want-to-see)
+remain useful controls, including the already exercised 4,095/4,096 carry.
+
 ## Carried through the local rehearsal
 
 Fresh signed intake, maker exit before confirmation, standby solver
