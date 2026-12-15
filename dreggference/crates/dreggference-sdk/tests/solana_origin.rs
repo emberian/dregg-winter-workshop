@@ -1,9 +1,11 @@
 //! Public local Chrome → Osaka Anvil event. No consensus attestation.
-//! Set SOLANA_FILL_BIN to replay a fresh browser export.
+//! SOLANA_FILL_BIN replaces the log-only test fixture. SOLANA_FILL_PIN
+//! and SOLANA_FILL_EVIDENCE replace the positive pin and witness together
+//! for the same independently selected order in the deadline race.
 use dreggference_sdk::{pool_tab::build_zk_tx_v1, spine_vault::origin::*};
 use dreggference_wire::{
     interchain::*,
-    solana_fill::{origin::ROOT_TAG, SolanaFillLane},
+    solana_fill::{evidence::Checkpoint, origin::ROOT_TAG, SolanaFillLane},
 };
 use litesvm::LiteSVM;
 use solana_account::Account;
@@ -15,6 +17,8 @@ use solana_signer::Signer;
 
 #[path = "support/observer.rs"]
 mod observer;
+#[path = "support/origin_restart.rs"]
+mod restart;
 use panzk_zkvm::{
     captp_vat::MembraneRegistry,
     lair::interchain::{SCHEMA_ESCROW_OUTCOME_V1, SCHEMA_OPEN_SOLANA_PAYOUT_V1},
@@ -47,11 +51,33 @@ fn time(vm: &mut LiteSVM, t: u64) {
     vm.set_sysvar(&c);
 }
 
-#[test]
-fn open_solver_or_timeout() {
-    let b = std::env::var_os("SOLANA_FILL_BIN")
+const ORDER_LOG: &[u8; 852] = include_bytes!("fixtures/solana-fill.bin");
+
+fn evidence_bytes() -> Vec<u8> {
+    std::env::var_os("SOLANA_FILL_BIN")
         .map(|p| std::fs::read(p).unwrap())
-        .unwrap_or_else(|| include_bytes!("fixtures/solana-fill.bin").to_vec());
+        .unwrap_or_else(|| ORDER_LOG.to_vec())
+}
+
+fn program_path() -> std::path::PathBuf {
+    std::env::var_os("DREGG_PROGRAM_SO")
+        .map(Into::into)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../dreggference-program/target/deploy/dreggference_program.so"
+            ))
+        })
+}
+
+fn fixture(
+    b: &[u8],
+) -> (
+    SolanaFillLane,
+    SolanaOpenOrder,
+    CrossChainCoReceiptTerms,
+    SolanaOpenFill,
+) {
     assert_eq!(b.len(), 852);
     let word = |i: usize| -> [u8; 32] { b[i..i + 32].try_into().unwrap() };
     let lane = SolanaFillLane {
@@ -74,6 +100,13 @@ fn open_solver_or_timeout() {
     assert!(lane
         .candidate(&order, &terms, lane.vault, &topics, &altered)
         .is_err());
+    (lane, order, terms, fill)
+}
+
+#[test]
+fn open_solver_or_timeout() {
+    let b = evidence_bytes();
+    let (lane, order, terms, fill) = fixture(&b);
     let ts = fill.claim.fill_timestamp;
     let expiry = terms.expiry_timestamp;
     let id = terms.intent_id();
@@ -112,14 +145,7 @@ fn open_solver_or_timeout() {
     let pay = |to, index| claim(program, id, to, obs, ts, index, &[sibling]);
     for mode in 0..3 {
         let mut vm = LiteSVM::new();
-        vm.add_program_from_file(
-            program,
-            concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../dreggference-program/target/deploy/dreggference_program.so"
-            ),
-        )
-        .unwrap();
+        vm.add_program_from_file(program, program_path()).unwrap();
         for key in [winner, wrong, maker.pubkey(), relayer.pubkey()] {
             vm.airdrop(&key, amount + 100_000_000).unwrap();
         }
@@ -135,7 +161,7 @@ fn open_solver_or_timeout() {
             ..policy
         })
         .is_none());
-        let delivered = u128::from_be_bytes(b[772..788].try_into().unwrap());
+        let delivered = b[772..788].try_into().map(u128::from_be_bytes).unwrap();
         let (call, note) = funded_call(
             &read(&policy).unwrap(),
             &lane,
@@ -145,8 +171,8 @@ fn open_solver_or_timeout() {
             winner,
         )
         .unwrap();
-        assert_eq!(&call[484..], &b[724..756]);
-        assert_eq!(note.commitment(), word(788));
+        assert_eq!(&call[484..], &fill.payout_account);
+        assert_eq!(note.commitment(), b[788..820]);
         let locked = vm.get_balance(&escrow).unwrap();
         let before = vm.get_balance(&maker.pubkey()).unwrap();
         let w = vm.get_balance(&winner).unwrap();
@@ -251,5 +277,303 @@ fn open_solver_or_timeout() {
         }
         send(&mut vm, &maker, fund, false);
         assert_eq!(vm.get_balance(&escrow), Some(locked - amount));
+    }
+}
+
+/// Competing transactions are both prepared before either sees a result.
+/// The origin can distinguish an applied credit from a refund, but it has
+/// no oracle for a valid private claim which the relay has withheld.
+#[test]
+fn competing_at_deadline() {
+    use recovery::{Next, Observation, OriginWatch};
+    if std::env::var_os("SOLANA_ORIGIN_RESTART").is_some() {
+        return restart::child();
+    }
+    let (lane, order, terms, original) = fixture(ORDER_LOG);
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../dreggference-wire/tests/fixtures/solana-fill-evidence");
+    let path = |name| std::fs::read(fixtures.join(name)).unwrap();
+    let (positive, witness) = match (
+        std::env::var_os("SOLANA_FILL_PIN"),
+        std::env::var_os("SOLANA_FILL_EVIDENCE"),
+    ) {
+        (Some(pin), Some(data)) => (std::fs::read(pin).unwrap(), std::fs::read(data).unwrap()),
+        (None, None) => (path("pin.bin"), path("fill.bin")),
+        _ => panic!("supply both SOLANA_FILL_PIN and SOLANA_FILL_EVIDENCE"),
+    };
+    let pin = Checkpoint::decode(&positive).unwrap();
+    let program = Address::new_from_array(lane.program);
+    let intent = terms.intent_id();
+    let maker = Keypair::new();
+    let claimant = Keypair::new();
+    let canceller = Keypair::new();
+    let tracker = OriginWatch {
+        genesis: lane.genesis,
+        program,
+        intent,
+        maker: maker.pubkey(),
+        policy: OriginPolicy {
+            adapter: Address::new_unique(),
+            spine: lane.spine_scope,
+            grace: 10,
+        },
+    };
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(program, program_path()).unwrap();
+    let amount = u64::try_from(terms.sell_amount).unwrap();
+    for key in [maker.pubkey(), claimant.pubkey(), canceller.pubkey()] {
+        vm.airdrop(&key, amount + 100_000_000).unwrap();
+    }
+    let escrow = reservation(program, intent);
+    let expiry = terms.expiry_timestamp;
+    time(&mut vm, original.claim.fill_timestamp - 1);
+    send(
+        &mut vm,
+        &maker,
+        reserve(
+            &lane,
+            order,
+            &terms,
+            maker.pubkey(),
+            tracker.policy.adapter,
+            10,
+        ),
+        true,
+    );
+    let open = vm.get_account(&escrow).unwrap();
+    let read = |a: &Account, old: Option<&[u8]>| {
+        tracker.resume(lane.genesis, escrow, a.owner, &a.data, old)
+    };
+    let next = read(&open, None).unwrap();
+    let checked = next.checked_fill(&lane, &order, &pin, &witness).unwrap();
+    assert_eq!(&checked.legacy[..596], &ORDER_LOG[..596]);
+    let mut wrong_order = order;
+    wrong_order.salt[0] ^= 1;
+    assert!(next
+        .checked_fill(&lane, &wrong_order, &pin, &witness)
+        .is_err());
+    // The destination receipt does not authenticate our Spine. Even
+    // valid target data cannot override this locally pinned scope.
+    let mut wrong_lane = lane;
+    wrong_lane.spine_scope[0] ^= 1;
+    assert!(next
+        .checked_fill(&wrong_lane, &order, &pin, &witness)
+        .is_err());
+    let fill = checked.fill;
+    let solver = Address::new_from_array(fill.payout_account);
+    vm.airdrop(&solver, amount + 100_000_000).unwrap();
+    assert_eq!(
+        next.plan(expiry + 10, None),
+        Some(Next::WaitUntil(expiry + 11))
+    );
+    let Some(Next::Submit(req)) = next.plan(expiry + 11, None) else {
+        panic!("missing request")
+    };
+    time(&mut vm, expiry + 11);
+    send(&mut vm, &canceller, req, true);
+    let pending = vm.get_account(&escrow).unwrap();
+    assert!(read(&open, Some(&pending.data)).is_none());
+    let mut changed = pending.clone();
+    *changed.data.last_mut().unwrap() ^= 1;
+    assert!(read(&changed, None).is_none());
+    let mut rescheduled = pending.clone();
+    rescheduled.data[489..497].copy_from_slice(&(expiry + 12).to_be_bytes());
+    assert!(read(&rescheduled, Some(&pending.data)).is_none());
+    let reloaded = read(&pending, Some(&open.data)).unwrap();
+    assert_eq!(
+        reloaded.plan(expiry + 21, None),
+        Some(Next::WaitUntil(expiry + 22))
+    );
+    // A different local target fork has no fill at a block past expiry.
+    // This relay requires evidence before submitting either timer action.
+    let empty_pin = Checkpoint::decode(&path("empty-pin.bin")).unwrap();
+    let empty = path("empty.bin");
+    assert_ne!(pin.block_hash, empty_pin.block_hash);
+    for (checkpoint, proof) in [
+        ("already-filled-pin.bin", "already-filled.bin"),
+        ("at-expiry-pin.bin", "at-expiry.bin"),
+    ] {
+        let bad_pin = Checkpoint::decode(&path(checkpoint)).unwrap();
+        assert!(reloaded
+            .plan_if_empty(expiry + 22, &lane, &order, &bad_pin, &path(proof))
+            .is_err());
+    }
+    assert!(reloaded
+        .plan_if_empty(expiry + 22, &lane, &order, &pin, &empty)
+        .is_err());
+    assert!(reloaded
+        .plan_if_empty(expiry + 22, &lane, &wrong_order, &empty_pin, &empty)
+        .is_err());
+    assert!(reloaded
+        .plan_if_empty(expiry + 22, &lane, &order, &empty_pin, &[])
+        .is_err());
+    assert_eq!(
+        next.plan_if_empty(expiry + 11, &lane, &order, &empty_pin, &empty)
+            .unwrap(),
+        next.plan(expiry + 11, None).unwrap()
+    );
+    assert_eq!(
+        reloaded
+            .plan_if_empty(expiry + 21, &lane, &order, &empty_pin, &empty)
+            .unwrap(),
+        Next::WaitUntil(expiry + 22)
+    );
+    let Next::Submit(ix) = reloaded
+        .plan_if_empty(expiry + 22, &lane, &order, &empty_pin, &empty)
+        .unwrap()
+    else {
+        panic!("missing strict refund")
+    };
+    let mut absent = vm.clone();
+    time(&mut absent, expiry + 22);
+    send(&mut absent, &canceller, ix, true);
+    assert_eq!(
+        absent.get_balance(&maker.pubkey()),
+        Some(vm.get_balance(&maker.pubkey()).unwrap() + amount)
+    );
+    assert_eq!(absent.get_balance(&solver), vm.get_balance(&solver));
+
+    // Model the adapter separately from the target evidence check.
+    // The adapter publishes precisely this one leaf in both forks.
+    let obs = Address::new_unique();
+    let record = Account {
+        lamports: 10_000_000,
+        owner: tracker.policy.adapter,
+        data: [
+            ROOT_TAG,
+            &lane.spine_scope,
+            &terms.target_chain_scope,
+            &fill.leaf_hash(),
+        ]
+        .concat(),
+        executable: false,
+        rent_epoch: 0,
+    };
+    vm.set_account(obs, record.clone()).unwrap();
+    let valid = || Observation {
+        address: obs,
+        owner: record.owner,
+        data: &record.data,
+        winner: solver,
+        timestamp: fill.claim.fill_timestamp,
+        index: 0,
+        siblings: &[],
+    };
+    let now = expiry + 22;
+    time(&mut vm, now);
+    let Some(Next::Submit(pay)) = reloaded.plan(now, Some(valid())) else {
+        panic!("missing claim")
+    };
+    let Some(Next::Submit(return_funds)) = reloaded.plan(now, None) else {
+        panic!("missing refund")
+    };
+    assert!(reloaded
+        .plan(
+            now,
+            Some(Observation {
+                owner: Address::new_unique(),
+                ..valid()
+            })
+        )
+        .is_none());
+    assert!(reloaded
+        .plan(
+            now,
+            Some(Observation {
+                index: 1,
+                ..valid()
+            })
+        )
+        .is_none());
+    let mut altered = solver.to_bytes();
+    altered[0] ^= 1;
+    assert!(reloaded
+        .plan(
+            now,
+            Some(Observation {
+                winner: Address::from(altered),
+                ..valid()
+            })
+        )
+        .is_none());
+    let mut other_genesis = lane.genesis;
+    other_genesis[0] ^= 1;
+    assert!(tracker
+        .resume(other_genesis, escrow, program, &pending.data, None)
+        .is_none());
+
+    vm.expire_blockhash();
+    let sign = |ix: Instruction, who: &Keypair| {
+        build_zk_tx_v1(
+            &[ix],
+            &who.pubkey(),
+            &[who],
+            vm.latest_blockhash(),
+            Some(1_400_000),
+        )
+        .unwrap()
+    };
+    let claim_tx = sign(pay, &claimant);
+    let refund_tx = sign(return_funds, &canceller);
+    let mut first_terminal = None;
+    for claimed in [true, false] {
+        let mut bank = vm.clone();
+        let (first, last, credited, untouched, loser) = if claimed {
+            (
+                &claim_tx,
+                &refund_tx,
+                solver,
+                maker.pubkey(),
+                canceller.pubkey(),
+            )
+        } else {
+            (
+                &refund_tx,
+                &claim_tx,
+                maker.pubkey(),
+                solver,
+                claimant.pubkey(),
+            )
+        };
+        let signed = first.message.serialize().len() + 64;
+        assert!(signed <= 4096);
+        let ok = bank.send_transaction(first.clone()).unwrap();
+        let decided = bank.get_account(&escrow).unwrap();
+        let failed = bank.send_transaction(last.clone()).unwrap_err().meta;
+        assert!(failed.compute_units_consumed < 1_400_000);
+        eprintln!(
+            "claim_first={claimed} signed={signed} cu={} lost_cu={} lost_fee={}",
+            ok.compute_units_consumed, failed.compute_units_consumed, failed.fee
+        );
+        assert_eq!(
+            bank.get_balance(&loser),
+            Some(vm.get_balance(&loser).unwrap() - failed.fee)
+        );
+        assert_eq!(bank.get_account(&escrow).unwrap(), decided);
+        assert_eq!(decided.lamports + amount, pending.lamports);
+        assert_eq!(
+            bank.get_balance(&credited),
+            Some(vm.get_balance(&credited).unwrap() + amount)
+        );
+        assert_eq!(bank.get_balance(&untouched), vm.get_balance(&untouched));
+        let expected = if claimed {
+            EscrowLifecycle::SettledOpenSolana {
+                payout_account: solver.to_bytes(),
+            }
+        } else {
+            EscrowLifecycle::RefundedToMaker
+        };
+        let fresh = read(&decided, Some(&pending.data)).unwrap();
+        assert_eq!(
+            fresh.plan(now, Some(valid())),
+            Some(Next::Terminal(expected))
+        );
+        assert_eq!(fresh.plan(now, None), Some(Next::Terminal(expected)));
+        assert!(read(&pending, Some(&decided.data)).is_none());
+        if let Some(prior) = first_terminal.as_deref() {
+            assert!(read(&decided, Some(prior)).is_none());
+        }
+        first_terminal = Some(decided.data.clone());
+        restart::retry(&tracker, escrow, &pending, &decided, claimed);
     }
 }
