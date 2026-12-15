@@ -179,6 +179,14 @@ enum Protocol {
 }
 
 impl Protocol {
+    fn transcript(self, domain: &[u8]) -> BinTranscript {
+        #[cfg(all(test, feature = "row-lab"))]
+        if matches!(self, Self::RowLab(_)) {
+            return BinTranscript::new_evm(domain);
+        }
+        BinTranscript::new(domain)
+    }
+
     fn profile(self) -> BinZkProfile {
         #[cfg(all(test, feature = "evm-fixtures"))]
         if matches!(self, Self::QuarterEveryday) {
@@ -223,7 +231,7 @@ fn prove_table_with_params(
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
     let data = Zeroizing::new(relation.circuit.fill_table_words(&plan, table, &statement, rng));
     for _ in 0..16 {
-        let mut t = BinTranscript::new(domain);
+        let mut t = protocol.transcript(domain);
         let mut p = commit(
             plan.layout.clone(),
             &data,
@@ -305,7 +313,7 @@ fn verify_with_params(
     let (plan, co, statement) = relation.plan(public);
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
-    let mut t = BinTranscript::new(domain);
+    let mut t = protocol.transcript(domain);
     let mut v = verifier(
         plan.layout,
         &shapes,
@@ -319,8 +327,59 @@ fn verify_with_params(
     v.run_hidden(&plan.word_co, &rows, &mut t).ok()?;
     v.run_hidden(&plan.wiring, &wiring, &mut t).ok()?;
     v.run_hidden(&co, &hash, &mut t).ok()?;
+    #[cfg(all(test, feature = "row-lab"))]
+    if matches!(protocol, Protocol::RowLab(_)) {
+        v.finish_with_rows(&opening, schedule.wire(), &mut t, |rows| {
+            if let Some(dir) = std::env::var_os("ROW_FIXTURES") {
+                write_row_vectors(std::path::Path::new(&dir), rows, &opening, bytes);
+            }
+        }).ok()?;
+        return Some(());
+    }
     v.finish_uniform_encoded(&opening, schedule.wire(), &mut t).ok()?;
     Some(())
+}
+
+#[cfg(all(test, feature = "row-lab"))]
+fn write_row_vectors(dir: &std::path::Path, row: dsig_binfield::pcs::row_lab::RowOpening, opening: &ZkUniformOpening, proof: &[u8]) {
+    use dsig_binfield::BinExt;
+    let be = |x: usize| {
+        let mut b = [0u8; 32];
+        b[24..].copy_from_slice(&(x as u64).to_be_bytes());
+        b
+    };
+    let mut fs = row.fs;
+    assert_eq!(fs.len(), 72);
+    for pair in &opening.pcs.sumcheck {
+        for value in pair {
+            fs.extend(value.to_bytes());
+        }
+    }
+    fs.extend(opening.pcs.pow_nonce.to_le_bytes());
+    let mut tree = row.root.to_vec();
+    tree.extend(be(row.indices.len()));
+    assert_eq!(row.columns.len(), row.indices.len());
+    assert_eq!(row.weights.len(), 32);
+    assert_eq!(row.projection.len(), 456);
+    let mut claims = Vec::new();
+    for (i, column) in row.indices.iter().zip(&row.columns) {
+        tree.extend(be(*i));
+        let mut claim = BinExt::ZERO;
+        for (word, weight) in column.iter().zip(&row.weights) {
+            tree.extend(word.0.to_le_bytes());
+            claim += weight.mul_gf64(*word);
+        }
+        claims.extend(claim.to_bytes());
+    }
+    for sibling in row.siblings {
+        tree.extend(sibling);
+    }
+    let encode = |v: Vec<BinExt>| v.into_iter().flat_map(BinExt::to_bytes).collect::<Vec<_>>();
+    std::fs::create_dir_all(dir).unwrap();
+    for (name, data) in [("fs", fs), ("tree", tree), ("weights", encode(row.weights)), ("y", encode(row.projection)),
+                         ("claims", claims), ("proof", proof.to_vec())] {
+        std::fs::write(dir.join(format!("row-{name}.bin")), data).unwrap();
+    }
 }
 
 #[cfg(test)]

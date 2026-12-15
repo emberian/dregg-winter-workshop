@@ -1,9 +1,9 @@
-//! Runtime-dispatched multi-way SIMD `Keccak-p[1600, 12]`:
+//! Runtime-dispatched multi-way SIMD Keccak-p[1600, 12] and Keccak-f[1600]:
 //! - `x86_64` AVX-512F: 8-way (`__m512i` with `vpternlogq` and native `_mm512_rol_epi64`)
 //! - `x86_64` AVX2: 4-way (`__m256i`)
 //! - `aarch64` SHA3 (ARMv8.2-SHA3): 2-way (`uint64x2_t` with `veor3q_u64`/`vrax1q_u64`/`vxarq_u64`/`vbcaxq_u64`)
 //! - `aarch64` NEON: 2-way (`uint64x2_t`)
-//! - Portable fallback: scalar `keccak_p(&mut s, 12)`.
+//! - Portable fallback: scalar Keccak-p.
 //!
 //! Under `std` the best backend is detected at runtime and cached; without it the backend is
 //! chosen at compile time from `target_feature`s (NEON is baseline on `aarch64`, everything
@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 
 use super::{DIGEST_BYTES, DIGEST48_BYTES, DOMAIN_NODE, DOMAIN_SALTED_NODE, Digest, Digest32, Digest48, RATE, RC, State, keccak_p, round};
 
-/// Active multi-way `Keccak-p[1600, 12]` SIMD backend.
+/// Active multi-way Keccak SIMD backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeccakBackend {
     Avx512x8,
@@ -101,10 +101,19 @@ pub fn width() -> usize {
 
 /// Permute an arbitrary slice of `Keccak-p[1600, 12]` states using the widest SIMD backend.
 pub fn keccak_p12_batch(states: &mut [State]) {
+    permute_batch::<12>(states);
+}
+
+/// Apply all 24 rounds of Keccak-f[1600] independently to each state.
+pub fn keccak_f_batch(states: &mut [State]) {
+    permute_batch::<24>(states);
+}
+
+fn permute_batch<const ROUNDS: usize>(states: &mut [State]) {
     if states.is_empty() {
         return;
     }
-    crate::opcount::count(crate::opcount::Op::Permutation12, states.len() as u64);
+    super::count_permutations(ROUNDS, states.len() as u64);
     // `n` feeds only the SIMD dispatch blocks; `i` is mutated only there (the scalar tail just
     // reads it), so bare-metal targets see neither.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -116,13 +125,13 @@ pub fn keccak_p12_batch(states: &mut [State]) {
         KeccakBackend::Avx512x8 => {
             while i + 8 <= n {
                 // SAFETY: AVX-512F was detected above.
-                unsafe { keccak_p12_x8_avx512(&mut states[i..i + 8]) };
+                unsafe { keccak_p_x8_avx512::<ROUNDS>(&mut states[i..i + 8]) };
                 i += 8;
             }
             if i + 4 <= n {
                 // SAFETY: AVX-512F implies AVX2 on x86_64 CPUs; check avx2 to be certain.
                 if has_avx2() {
-                    unsafe { keccak_p12_x4_avx2(&mut states[i..i + 4]) };
+                    unsafe { keccak_p_x4_avx2::<ROUNDS>(&mut states[i..i + 4]) };
                     i += 4;
                 }
             }
@@ -130,7 +139,7 @@ pub fn keccak_p12_batch(states: &mut [State]) {
         KeccakBackend::Avx2x4 => {
             while i + 4 <= n {
                 // SAFETY: AVX2 was detected above.
-                unsafe { keccak_p12_x4_avx2(&mut states[i..i + 4]) };
+                unsafe { keccak_p_x4_avx2::<ROUNDS>(&mut states[i..i + 4]) };
                 i += 4;
             }
         }
@@ -141,14 +150,14 @@ pub fn keccak_p12_batch(states: &mut [State]) {
         KeccakBackend::ArmSha3x2 => {
             while i + 2 <= n {
                 // SAFETY: ARMv8.2-SHA3 was detected above.
-                unsafe { keccak_p12_x2_sha3(&mut states[i..i + 2]) };
+                unsafe { keccak_p_x2_sha3::<ROUNDS>(&mut states[i..i + 2]) };
                 i += 2;
             }
         }
         KeccakBackend::ArmNeonx2 => {
             while i + 2 <= n {
                 // SAFETY: NEON is baseline on aarch64.
-                unsafe { keccak_p12_x2_neon(&mut states[i..i + 2]) };
+                unsafe { keccak_p_x2_neon::<ROUNDS>(&mut states[i..i + 2]) };
                 i += 2;
             }
         }
@@ -156,11 +165,11 @@ pub fn keccak_p12_batch(states: &mut [State]) {
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     while i + 2 <= n {
-        keccak_p12_x2_wasm(&mut states[i..i + 2]);
+        keccak_p_x2_wasm::<ROUNDS>(&mut states[i..i + 2]);
         i += 2;
     }
     for s in &mut states[i..] {
-        for &rc in &RC[12..] {
+        for &rc in &RC[24 - ROUNDS..] {
             round(s, rc);
         }
     }
@@ -462,7 +471,7 @@ pub fn hash_addressed_nodes48_batch(
 }
 
 // ================================================================================================
-// x86_64 AVX-512F 8-way Keccak-p[1600, 12]
+// x86_64 AVX-512F 8-way Keccak-p[1600]
 // ================================================================================================
 
 /// In-register 8x8 `u64` matrix transpose across eight `__m512i` registers.
@@ -501,13 +510,13 @@ fn transpose8x8_u64_avx512(r: [core::arch::x86_64::__m512i; 8]) -> [core::arch::
     ]
 }
 
-/// Zero-spill row-interleaved 8-way AVX-512F `Keccak-p[1600, 12]` core:
+/// Zero-spill row-interleaved 8-way AVX-512F `Keccak-p[1600]` core:
 /// keeps all 25 state vectors resident in `zmm0..zmm24` and consumes each row's inputs before
 /// materializing the next row's `rho`/`pi`/`chi` temporaries (peak live <= 30 ZMM registers).
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f")]
-fn keccak_p12_x8_avx512_core(a: &mut [core::arch::x86_64::__m512i; 25]) {
+fn keccak_p_x8_avx512_core<const ROUNDS: usize>(a: &mut [core::arch::x86_64::__m512i; 25]) {
     use core::arch::x86_64::*;
 
     #[inline]
@@ -535,7 +544,7 @@ fn keccak_p12_x8_avx512_core(a: &mut [core::arch::x86_64::__m512i; 25]) {
         a[20], a[21], a[22], a[23], a[24],
     );
 
-    for &rc in &RC[12..] {
+    for &rc in &RC[24 - ROUNDS..] {
         let c0 = xor3(xor3(a00, a05, a10), a15, a20);
         let c1 = xor3(xor3(a01, a06, a11), a16, a21);
         let c2 = xor3(xor3(a02, a07, a12), a17, a22);
@@ -733,7 +742,7 @@ unsafe fn hash_salted_nodes_x8_avx512(
     a[5..13].copy_from_slice(&cols);
     a[13] = _mm512_set1_epi64(DOMAIN_SALTED_NODE as i64);
     a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
-    keccak_p12_x8_avx512_core(&mut a);
+    keccak_p_x8_avx512_core::<12>(&mut a);
     unsafe { store_digest32_x8_avx512(a[0], a[1], a[2], a[3], parents) };
 }
 
@@ -777,7 +786,7 @@ unsafe fn hash_nodes_x8_avx512<const N: usize>(children: &[[u8; N]], parents: &m
     }
     a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
-    keccak_p12_x8_avx512_core(&mut a);
+    keccak_p_x8_avx512_core::<12>(&mut a);
 
     if N == 32 {
         // SAFETY: `N == 32`, so `parents` is 8 `Digest32`s.
@@ -831,7 +840,7 @@ unsafe fn hash_addressed_nodes48_x8_avx512(
     a[15] = _mm512_set1_epi64(DOMAIN_NODE as i64);
     a[16] = _mm512_set1_epi64(0x8000_0000_0000_0000u64 as i64);
 
-    keccak_p12_x8_avx512_core(&mut a);
+    keccak_p_x8_avx512_core::<12>(&mut a);
 
     let out_rows = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
     let mut tmp = [0u64; 8];
@@ -844,7 +853,7 @@ unsafe fn hash_addressed_nodes48_x8_avx512(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
+unsafe fn keccak_p_x8_avx512<const ROUNDS: usize>(states: &mut [State]) {
     use core::arch::x86_64::*;
     debug_assert_eq!(states.len(), 8);
 
@@ -873,7 +882,7 @@ unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
         c2[0], c2[1], c2[2], c2[3], c2[4], c2[5], c2[6], c2[7],
         c24,
     ];
-    keccak_p12_x8_avx512_core(&mut a);
+    keccak_p_x8_avx512_core::<ROUNDS>(&mut a);
 
     let o0 = transpose8x8_u64_avx512([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
     let o1 = transpose8x8_u64_avx512([a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]]);
@@ -892,12 +901,12 @@ unsafe fn keccak_p12_x8_avx512(states: &mut [State]) {
 }
 
 // ================================================================================================
-// x86_64 AVX2 4-way Keccak-p[1600, 12]
+// x86_64 AVX2 4-way Keccak-p[1600]
 // ================================================================================================
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn keccak_p12_x4_avx2_core(a: &mut [core::arch::x86_64::__m256i; 25]) {
+fn keccak_p_x4_avx2_core<const ROUNDS: usize>(a: &mut [core::arch::x86_64::__m256i; 25]) {
     use core::arch::x86_64::*;
 
     #[inline]
@@ -911,7 +920,7 @@ fn keccak_p12_x4_avx2_core(a: &mut [core::arch::x86_64::__m256i; 25]) {
         _mm256_xor_si256(a, _mm256_andnot_si256(b, c))
     }
 
-    for &rc in &RC[12..] {
+    for &rc in &RC[24 - ROUNDS..] {
         let c0 = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(a[0], a[5]), _mm256_xor_si256(a[10], a[15])), a[20]);
         let c1 = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(a[1], a[6]), _mm256_xor_si256(a[11], a[16])), a[21]);
         let c2 = _mm256_xor_si256(_mm256_xor_si256(_mm256_xor_si256(a[2], a[7]), _mm256_xor_si256(a[12], a[17])), a[22]);
@@ -998,7 +1007,7 @@ pub unsafe fn keccak_p12_x4_avx2_transposed(st: &mut [[u64; 4]; 25]) {
     for lane in 0..25 {
         a[lane] = unsafe { _mm256_loadu_si256(st[lane].as_ptr().cast()) };
     }
-    keccak_p12_x4_avx2_core(&mut a);
+    keccak_p_x4_avx2_core::<12>(&mut a);
     for (dst, v) in st.iter_mut().zip(a) {
         unsafe { _mm256_storeu_si256(dst.as_mut_ptr().cast(), v) };
     }
@@ -1006,7 +1015,7 @@ pub unsafe fn keccak_p12_x4_avx2_transposed(st: &mut [[u64; 4]; 25]) {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
+unsafe fn keccak_p_x4_avx2<const ROUNDS: usize>(states: &mut [State]) {
     use core::arch::x86_64::*;
     debug_assert_eq!(states.len(), 4);
 
@@ -1020,7 +1029,7 @@ unsafe fn keccak_p12_x4_avx2(states: &mut [State]) {
         );
     }
 
-    keccak_p12_x4_avx2_core(&mut a);
+    keccak_p_x4_avx2_core::<ROUNDS>(&mut a);
 
     let mut tmp = [0u64; 4];
     for lane in 0..25 {
@@ -1063,12 +1072,12 @@ pub fn keccak_p12_x4_transposed(st: &mut [[u64; 4]; 25]) {
 }
 
 // ================================================================================================
-// aarch64 ARMv8.2-SHA3 2-way Keccak-p[1600, 12]
+// aarch64 ARMv8.2-SHA3 2-way Keccak-p[1600]
 // ================================================================================================
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "sha3")]
-unsafe fn keccak_p12_x2_sha3(states: &mut [State]) {
+unsafe fn keccak_p_x2_sha3<const ROUNDS: usize>(states: &mut [State]) {
     use core::arch::aarch64::*;
     debug_assert_eq!(states.len(), 2);
 
@@ -1078,7 +1087,7 @@ unsafe fn keccak_p12_x2_sha3(states: &mut [State]) {
         a[lane] = unsafe { vld1q_u64(pair.as_ptr()) };
     }
 
-    for &rc in &RC[12..] {
+    for &rc in &RC[24 - ROUNDS..] {
         let c0 = veor3q_u64(veor3q_u64(a[0], a[5], a[10]), a[15], a[20]);
         let c1 = veor3q_u64(veor3q_u64(a[1], a[6], a[11]), a[16], a[21]);
         let c2 = veor3q_u64(veor3q_u64(a[2], a[7], a[12]), a[17], a[22]);
@@ -1163,11 +1172,11 @@ unsafe fn keccak_p12_x2_sha3(states: &mut [State]) {
 }
 
 // ================================================================================================
-// aarch64 baseline NEON 2-way Keccak-p[1600, 12]
+// aarch64 baseline NEON 2-way Keccak-p[1600]
 // ================================================================================================
 
 #[cfg(target_arch = "aarch64")]
-unsafe fn keccak_p12_x2_neon(states: &mut [State]) {
+unsafe fn keccak_p_x2_neon<const ROUNDS: usize>(states: &mut [State]) {
     use core::arch::aarch64::*;
     debug_assert_eq!(states.len(), 2);
 
@@ -1186,7 +1195,7 @@ unsafe fn keccak_p12_x2_neon(states: &mut [State]) {
         a[lane] = unsafe { vld1q_u64(pair.as_ptr()) };
     }
 
-    for &rc in &RC[12..] {
+    for &rc in &RC[24 - ROUNDS..] {
         unsafe {
             let c0 = veorq_u64(veorq_u64(veorq_u64(a[0], a[5]), veorq_u64(a[10], a[15])), a[20]);
             let c1 = veorq_u64(veorq_u64(veorq_u64(a[1], a[6]), veorq_u64(a[11], a[16])), a[21]);
@@ -1278,6 +1287,12 @@ unsafe fn keccak_p12_x2_neon(states: &mut [State]) {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline]
 pub fn keccak_p12_x2_wasm_core(a: &mut [core::arch::wasm32::v128; 25]) {
+    keccak_p_x2_wasm_core::<12>(a);
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
+fn keccak_p_x2_wasm_core<const ROUNDS: usize>(a: &mut [core::arch::wasm32::v128; 25]) {
     use core::arch::wasm32::*;
 
     #[inline(always)]
@@ -1303,7 +1318,7 @@ pub fn keccak_p12_x2_wasm_core(a: &mut [core::arch::wasm32::v128; 25]) {
         a[20], a[21], a[22], a[23], a[24],
     );
 
-    for &rc in &RC[12..] {
+    for &rc in &RC[24 - ROUNDS..] {
         let c0 = v128_xor(v128_xor(v128_xor(a00, a05), v128_xor(a10, a15)), a20);
         let c1 = v128_xor(v128_xor(v128_xor(a01, a06), v128_xor(a11, a16)), a21);
         let c2 = v128_xor(v128_xor(v128_xor(a02, a07), v128_xor(a12, a17)), a22);
@@ -1421,9 +1436,9 @@ pub fn keccak_p12_x2_wasm_core(a: &mut [core::arch::wasm32::v128; 25]) {
     ];
 }
 
-/// Two `Keccak-p[1600, 12]` states per `v128` (`i64x2`), the `wasm32` `simd128` counterpart of the NEON kernel.
+/// Two Keccak states per `v128` (`i64x2`), the `wasm32` `simd128` counterpart of the NEON kernel.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn keccak_p12_x2_wasm(states: &mut [State]) {
+fn keccak_p_x2_wasm<const ROUNDS: usize>(states: &mut [State]) {
     use core::arch::wasm32::*;
     debug_assert_eq!(states.len(), 2);
 
@@ -1431,7 +1446,7 @@ fn keccak_p12_x2_wasm(states: &mut [State]) {
     for lane in 0..25 {
         a[lane] = u64x2(states[0][lane], states[1][lane]);
     }
-    keccak_p12_x2_wasm_core(&mut a);
+    keccak_p_x2_wasm_core::<ROUNDS>(&mut a);
     for lane in 0..25 {
         states[0][lane] = u64x2_extract_lane::<0>(a[lane]);
         states[1][lane] = u64x2_extract_lane::<1>(a[lane]);
@@ -1453,6 +1468,20 @@ mod tests {
             keccak_p12_batch(&mut got);
             for s in &mut expect {
                 keccak_p(s, 12);
+            }
+            assert_eq!(got, expect, "mismatch at batch len {len} ({:?})", backend());
+        }
+    }
+
+    #[test]
+    fn simd_keccak_f_matches_scalar_on_all_widths() {
+        let mut rng = SplitMix64::new(0xFEED_2468);
+        for len in 0..=33 {
+            let mut got: Vec<State> = (0..len).map(|_| [(); 25].map(|_| rng.next_u64())).collect();
+            let mut expect = got.clone();
+            keccak_f_batch(&mut got);
+            for s in &mut expect {
+                crate::keccak::keccak_f(s);
             }
             assert_eq!(got, expect, "mismatch at batch len {len} ({:?})", backend());
         }
@@ -1523,9 +1552,9 @@ mod tests {
             let mut avx2_s = orig.clone();
             let mut scalar_s = orig;
             unsafe {
-                keccak_p12_x8_avx512(&mut avx512_s);
-                keccak_p12_x4_avx2(&mut avx2_s[..4]);
-                keccak_p12_x4_avx2(&mut avx2_s[4..]);
+                keccak_p_x8_avx512::<12>(&mut avx512_s);
+                keccak_p_x4_avx2::<12>(&mut avx2_s[..4]);
+                keccak_p_x4_avx2::<12>(&mut avx2_s[4..]);
             }
             for s in &mut scalar_s {
                 keccak_p(s, 12);

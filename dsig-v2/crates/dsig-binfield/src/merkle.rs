@@ -70,7 +70,18 @@ pub struct BinMerkleTree {
 }
 
 impl BinMerkleTree {
-    fn build_internal(tree: u64, mut nodes: Vec<BinDigest>, leaves: usize) -> Self {
+    fn build_internal(tree: u64, nodes: Vec<BinDigest>, leaves: usize) -> Self {
+        Self::build_with(tree, nodes, leaves, |level, off, children, parents| {
+            hash_addressed_nodes48_batch(tree, level, off, children, parents)
+        })
+    }
+
+    pub(crate) fn build_with(
+        tree: u64,
+        mut nodes: Vec<BinDigest>,
+        leaves: usize,
+        hash: impl Fn(u32, u64, &[BinDigest], &mut [BinDigest]) + Sync,
+    ) -> Self {
         debug_assert_eq!(nodes.len(), 2 * leaves);
         let mut width = leaves;
         let mut level = 1u32;
@@ -80,8 +91,7 @@ impl BinMerkleTree {
             let children = &lower[..width];
             let parents = &mut upper[half..width];
             par::for_each_chunk_mut(parents, 512, |off, chunk| {
-                hash_addressed_nodes48_batch(
-                    tree,
+                hash(
                     level,
                     off as u64,
                     &children[2 * off..2 * (off + chunk.len())],
@@ -195,6 +205,17 @@ pub fn bin_root_from_opening(
     leaves: &[(usize, BinDigest)],
     siblings: &[BinDigest],
 ) -> Option<BinDigest> {
+    root_from_opening_with(height, leaves, siblings, |level, index, left, right| {
+        bin_hash_node(tree, level, index, left, right)
+    })
+}
+
+pub(crate) fn root_from_opening_with(
+    height: usize,
+    leaves: &[(usize, BinDigest)],
+    siblings: &[BinDigest],
+    hash: impl Fn(u32, u64, &BinDigest, &BinDigest) -> BinDigest,
+) -> Option<BinDigest> {
     if leaves.is_empty() || leaves.windows(2).any(|w| w[0].0 >= w[1].0) {
         return None;
     }
@@ -223,7 +244,7 @@ pub fn bin_root_from_opening(
             };
             let parent = node / 2;
             let parent_idx = (parent - half) as u64;
-            next.push((parent, bin_hash_node(tree, cur_level, parent_idx, &left, &right)));
+            next.push((parent, hash(cur_level, parent_idx, &left, &right)));
         }
         level = next;
         cur_level += 1;
@@ -343,8 +364,8 @@ fn hash_gf64_columns(
 }
 
 /// Commit one addressed leaf per column without allocating a transposed codeword.
-#[cfg(feature = "row-lab")]
-pub(crate) fn tree_of_gf64_columns(tree: u64, rows: &[Vec<GF2_64>]) -> BinMerkleTree {
+#[cfg(all(feature = "row-lab", test))]
+fn tree_of_gf64_columns(tree: u64, rows: &[Vec<GF2_64>]) -> BinMerkleTree {
     let count = rows[0].len();
     assert!(count.is_power_of_two() && rows.iter().all(|row| row.len() == count));
     let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];

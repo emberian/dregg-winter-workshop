@@ -1,0 +1,135 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+pragma solidity ^0.8.24;
+
+interface RowField {
+    function extMul(uint256[5] calldata a, uint256[5] calldata b) external view returns (uint256[5] memory);
+}
+
+// Test-only suffix of BinTranscript::new_evm. The 72-byte pre-sumcheck
+// frame must come from replay of the earlier statement, claims and root.
+abstract contract RowTranscript {
+    RowField private constant field = RowField(address(0xB179));
+
+    function swap64(uint w) private pure returns (uint) {
+        assembly ("memory-safe") {
+            w := or(shl(8,and(w,0x00ff00ff00ff00ff)),and(shr(8,w),0x00ff00ff00ff00ff))
+            w := or(shl(16,and(w,0x0000ffff0000ffff)),and(shr(16,w),0x0000ffff0000ffff))
+            w := or(shl(32,and(w,0xffffffff)),shr(32,w))
+        }
+        return w;
+    }
+
+    function wordLE(bytes memory data, uint at) private pure returns (uint w) {
+        assembly ("memory-safe") { w := and(mload(add(add(data,8),at)),0xffffffffffffffff) }
+        return swap64(w);
+    }
+
+    // Frame = tag || draw || consumed || DRGF1 || previous pair || pending.
+    function draw(bytes memory frame, uint consumed, bytes memory payload, uint at, uint size)
+        private pure returns (bytes memory out)
+    {
+        out = new bytes(64);
+        assembly ("memory-safe") {
+            let p := add(frame,32)
+            mstore8(p,4)
+            mstore8(add(p,2),consumed)
+            if iszero(eq(payload,frame)) { mcopy(add(p,72),add(add(payload,32),at),size) }
+            mstore(add(out,32),keccak256(p,add(72,size)))
+            mstore8(p,5)
+            mstore(add(out,64),keccak256(p,add(72,size)))
+            mcopy(add(p,8),add(out,32),64)
+        }
+    }
+
+    function checkPositions(bytes memory tree, bytes memory frame, bytes memory block0)
+        private pure returns (bool)
+    {
+        bytes memory pair = block0;
+        if ((wordLE(pair,0) & 0x3ffff) != 0) return false;
+        uint[56] memory sorted;
+        uint n;
+        // The nonce consumed word zero. Draw exactly 56 words with
+        // replacement, retaining a sorted set for the authentication path.
+        for (uint i = 1; i <= 56; ++i) {
+            if ((i & 7) == 0) pair = draw(frame,8,frame,0,0);
+            uint x = wordLE(pair,(i & 7)*8) & 0x3ffff;
+            assembly ("memory-safe") {
+                let p := add(sorted,shl(5,n))
+                for {} gt(p,sorted) {} {
+                    let prev := mload(sub(p,32))
+                    if iszero(gt(prev,x)) { break }
+                    p := sub(p,32)
+                }
+                let unique := 1
+                if gt(p,sorted) { unique := iszero(eq(mload(sub(p,32)),x)) }
+                if unique {
+                    mcopy(add(p,32),p,sub(add(sorted,shl(5,n)),p))
+                    mstore(p,x)
+                    n := add(n,1)
+                }
+            }
+        }
+        uint count;
+        assembly ("memory-safe") { count := mload(add(tree,80)) }
+        if (count != n || tree.length < 80 + 288*n) return false;
+        for (uint i; i < n; ++i) {
+            uint idx;
+            assembly ("memory-safe") { idx := mload(add(add(tree,112),mul(i,288))) }
+            if (sorted[i] != idx) return false;
+        }
+        return true;
+    }
+
+    // Produce the entire wire-basis row selector locally. Empty output rejects.
+    function deriveRowWeights(bytes memory tree, bytes memory coeff, bytes memory fs)
+        internal view returns (bytes memory weights)
+    {
+        if (fs.length != 480 || coeff.length != 456*40 || tree.length < 80) return "";
+        if (bytes8(fs) != 0x0400024452474631) return "";
+        bytes memory frame = new bytes(72 + 456*40 + 8);
+        assembly ("memory-safe") { mcopy(add(frame,32),add(fs,32),72) }
+
+        uint[5][32] memory eqs;
+        eqs[0][0] = 1;
+        for (uint k; k < 5; ++k) {
+            bytes memory pair = draw(frame,k == 0 ? 2 : 5,fs,72 + k*80,80);
+            uint[5] memory r;
+            uint[5] memory remaining;
+            for (uint j; j < 5; ++j) {
+                r[j] = wordLE(pair,j*8);
+                remaining[j] = r[j];
+            }
+            // Before each split the weights sum to one. Infer the
+            // last upper-half entry by subtraction in characteristic two.
+            uint width = 1 << k;
+            for (uint i; i < width; ++i) {
+                uint[5] memory high = i+1 == width ? remaining : field.extMul(eqs[i],r);
+                for (uint j; j < 5; ++j) {
+                    eqs[i+width][j] = high[j];
+                    eqs[i][j] ^= high[j];
+                    remaining[j] ^= high[j];
+                }
+            }
+        }
+        // Y and the nonce are absorbed without an intervening draw.
+        assembly ("memory-safe") {
+            mcopy(add(frame,104),add(coeff,32),18240)
+            mcopy(add(frame,18344),add(fs,504),8)
+        }
+        // Pass the frame itself to reuse the payload already in place.
+        bytes memory powPair = draw(frame,5,frame,72,18248);
+        if (!checkPositions(tree,frame,powPair)) return "";
+        weights = new bytes(1280);
+        for (uint i; i < 32; ++i) {
+            for (uint j; j < 5; ++j) {
+                uint w = swap64(eqs[i][j]);
+                assembly ("memory-safe") {
+                    // Store the final eight bytes of a 32-byte window. The
+                    // first write preserves the length field of the array.
+                    let p := add(add(weights,8),add(mul(i,40),mul(j,8)))
+                    mstore(p,or(and(mload(p),not(0xffffffffffffffff)),w))
+                }
+            }
+        }
+    }
+}

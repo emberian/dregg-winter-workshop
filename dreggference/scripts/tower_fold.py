@@ -48,7 +48,10 @@ def xor(items):
     return reduce(lambda a, b: f"xor({a},{b})", items)
 
 
-def convert(bits):
+def convert(bits, *, wire=False):
+    # Wire bytes arrive least-significant first in the top eight bytes of MLOAD.
+    if wire:
+        assert bits == 8
     # A table entry combines both words at bit offsets 0 and 1 in each byte.
     forward, inverse = matrices()
     loads, stores = [], []
@@ -57,7 +60,7 @@ def convert(bits):
         stores.append(f"mstore(add(tab,{start}),0)")
         k = min(bits, 64-i)
         for j in range(k):
-            a = forward[i+j]
+            a = forward[(56-i if wire else i)+j]
             packed = sum(((a >> n & 1) + 2*(a >> (n+32) & 1)) << (8*n) for n in range(32))
             stores.append(f"extend(add(tab,{start}),{32 << j},{hex(packed)})")
         shift = f"shr({i-5},x)" if i >= 5 else f"shl({5-i},x)"
@@ -74,7 +77,7 @@ def convert(bits):
     function loadBasis(tab) {{ {' '.join(stores)} }}
     function loadInverse(tab) {{ {' '.join(back)} }}
     function encode(tab,src,dst) {{
-        let x := mload(src)
+        let x := {"shr(192,mload(src))" if wire else "mload(src)"}
         let z := {xor(loads)}
         let a := and(z,{W})
         let b := and(shr(1,z),{W})

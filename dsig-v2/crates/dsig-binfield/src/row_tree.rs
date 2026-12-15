@@ -4,9 +4,12 @@
 use std::sync::LazyLock;
 
 use crate::gf64::GF2_64 as K;
-use crate::merkle::{BinDigest, BinMerkleTree, bin_root_from_opening, hash_leaf_gf64};
+use crate::merkle::{BinDigest, BinMerkleTree, root_from_opening_with};
 use crate::pcs::{Subspaces, bit_reverse, prefix};
-use dsig_field::par;
+use dsig_field::{
+    keccak::{keccak_f_batch, keccak256},
+    par,
+};
 
 use super::{COLS, DOMAIN, PAD, PAD_END, ROUNDS, ROWS};
 
@@ -42,6 +45,94 @@ pub(super) fn weights(index: usize) -> Vec<K> {
     w
 }
 
+pub(super) fn point(index: usize) -> K {
+    COSET.point(ROUNDS, index)
+}
+
+pub(super) fn scales() -> [K; 8] {
+    std::array::from_fn(|j| COSET.times_y_scales(ROUNDS + j, 1)[1].inverse())
+}
+
+// EVM header: level, big-endian u64 index, branch. Keeping the header
+// at 10 bytes fits all 32 words plus padding in two Keccak-256 blocks.
+// Leaves contain little-endian u64s. Nodes contain two 48-byte children.
+// The verifier uses byte-oriented Keccak independently of the SIMD prover.
+fn hash_pair(level: u32, index: u64, payload: &[u8]) -> BinDigest {
+    let mut buf = [0u8; 10 + 8 * ROWS];
+    let b = &mut buf[..10 + payload.len()];
+    b[0] = level as u8;
+    b[1..9].copy_from_slice(&index.to_be_bytes());
+    b[10..].copy_from_slice(payload);
+    let mut digest = [0; 48];
+    digest[..32].copy_from_slice(&keccak256(b));
+    b[9] = 1;
+    digest[32..].copy_from_slice(&keccak256(b)[..16]);
+    digest
+}
+
+// Four columns (or parent nodes), two independent branches per address.
+// Absorb one row across the batch at a time to avoid a codeword transpose.
+fn hash_batch<const WORDS: usize>(
+    level: u32,
+    start: u64,
+    out: &mut [BinDigest],
+    word: impl Fn(usize, usize) -> u64,
+) {
+    for (batch, dst) in out.chunks_mut(4).enumerate() {
+        let mut states = [[0u64; 25]; 8];
+        let states = &mut states[..2 * dst.len()];
+        for (i, st) in states.iter_mut().enumerate() {
+            let address = (start + (4 * batch + i / 2) as u64).swap_bytes();
+            st[0] = u64::from(level) | (address << 8);
+            st[1] = (address >> 56) | ((i as u64 & 1) << 8);
+        }
+        // Pack adjacent payload words into Keccak lanes starting at byte 10.
+        // Keep the high two bytes of each word across rate boundaries.
+        let mut pos = 1;
+        let mut carry = [0u64; 4];
+        for j in 0..WORDS {
+            for (i, pair) in states.chunks_exact_mut(2).enumerate() {
+                let x = word(4 * batch + i, j);
+                let lane = carry[i] | (x << 16);
+                carry[i] = x >> 48;
+                pair[0][pos] ^= lane;
+                pair[1][pos] ^= lane;
+            }
+            pos += 1;
+            if pos == 17 {
+                keccak_f_batch(states);
+                pos = 0;
+            }
+        }
+        for (i, st) in states.iter_mut().enumerate() {
+            st[pos] ^= carry[i / 2] | (1 << 16);
+            st[16] ^= 1 << 63;
+        }
+        keccak_f_batch(states);
+        for (d, pair) in dst.iter_mut().zip(states.chunks_exact(2)) {
+            for (bytes, x) in d
+                .chunks_exact_mut(8)
+                .zip(pair[0][..4].iter().chain(&pair[1][..2]))
+            {
+                bytes.copy_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+}
+
+fn commit(rows: &[Vec<K>]) -> BinMerkleTree {
+    let mut nodes = vec![[0u8; 48]; 2 * DOMAIN];
+    par::for_each_chunk_mut(&mut nodes[DOMAIN..], 256, |off, chunk| {
+        hash_batch::<ROWS>(0, off as u64, chunk, |i, j| rows[j][off + i].0);
+    });
+    BinMerkleTree::build_with(TREE_ID, nodes, DOMAIN, |level, start, children, dst| {
+        hash_batch::<12>(level, start, dst, |i, j| {
+            let child = &children[2 * i + j / 6];
+            u64::from_le_bytes(child.as_chunks::<8>().0[j % 6])
+        });
+    })
+}
+
 pub(super) struct Tree {
     rows: Vec<Vec<K>>,
     merkle: BinMerkleTree,
@@ -63,7 +154,7 @@ impl Tree {
         });
         // Only the sampled columns are needed after hashing. Preserve the
         // row layout instead of materializing another 64 MiB of fibers.
-        let merkle = crate::merkle::tree_of_gf64_columns(TREE_ID, &rows);
+        let merkle = commit(&rows);
         Self { rows, merkle }
     }
 
@@ -95,10 +186,15 @@ pub(super) fn verify(
     let leaves: Vec<_> = indices
         .iter()
         .zip(columns)
-        .map(|(&i, col)| (i, hash_leaf_gf64(TREE_ID, i as u64, col)))
+        .map(|(&i, col)| {
+            let words = col.map(|v| v.0.to_le_bytes());
+            (i, hash_pair(0, i as u64, words.as_flattened()))
+        })
         .collect();
     // Also enforces a nonempty, strictly increasing index set and exact sibling count.
-    bin_root_from_opening(TREE_ID, HEIGHT, &leaves, siblings) == Some(*root)
+    root_from_opening_with(HEIGHT, &leaves, siblings, |level, index, left, right| {
+        hash_pair(level, index, [*left, *right].as_flattened())
+    }) == Some(*root)
 }
 
 #[cfg(test)]
@@ -132,6 +228,11 @@ mod tests {
                 }
             }
             assert_eq!(weights(index), scalar);
+            let mut x = point(index);
+            for (j, scale) in scales().into_iter().enumerate() {
+                x = (x.square() ^ x) * scale;
+                assert_eq!(x, COSET.point(ROUNDS + j + 1, index >> (j + 1)));
+            }
             let mut expected = [K::ZERO; 32];
             for (u, row) in table.chunks_exact(256).enumerate() {
                 let i = u >> 1;

@@ -1,0 +1,112 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+import {RowQuotient} from "./RowQuotient.sol";
+
+import {RowTranscript} from "./RowTranscript.sol";
+
+interface VmRows {
+    function readFileBinary(string calldata) external view returns (bytes memory);
+    function etch(address, bytes calldata) external;
+}
+
+interface RowTree {
+    function verifyRowTree(bytes calldata) external view returns (bool);
+}
+
+// Test-only integration instrument. The native proof supplies the earlier transcript outputs.
+contract RowJoined is RowQuotient, RowTranscript {
+    VmRows constant vm = VmRows(address(uint160(uint256(keccak256("hevm cheat code")))));
+    RowTree constant treeVerifier = RowTree(address(0xB177));
+    address constant fold = address(0xB178);
+    event log_named_uint(string k, uint v);
+
+    function setUp() public {
+        vm.etch(address(treeVerifier), vm.readFileBinary("artifacts/RowTree.bin"));
+        vm.etch(address(0xB179),vm.readFileBinary("artifacts/Zku1SemVmVerifier.bin"));
+        vm.etch(fold, vm.readFileBinary("artifacts/RowFold.bin"));
+    }
+
+    function load(string memory name) private view returns (bytes memory) {
+        return vm.readFileBinary(string.concat("test/fixtures/row-",name,".bin"));
+    }
+
+    function contractions(bytes memory tree, bytes memory weights) private view returns (bytes memory) {
+        uint n;
+        assembly { n := mload(add(tree,80)) }
+        require(n > 0 && n <= 56 && weights.length == 1280);
+        bytes memory input = abi.encodePacked(bytes4(keccak256("rowFold()")),weights,new bytes(n*256));
+        // Use the authenticated leaf bytes directly. Tree header = root48 + count32.
+        assembly ("memory-safe") {
+            let src := add(tree,144)
+            let dst := add(input,1316)
+            for { let j := 0 } lt(j,n) { j := add(j,1) } {
+                mcopy(dst,src,256)
+                src := add(src,288)
+                dst := add(dst,256)
+            }
+        }
+        (bool ok,bytes memory claims) = fold.staticcall(input);
+        require(ok && claims.length == n*40);
+        return claims;
+    }
+
+    function testJoined() public {
+        bytes memory tree = load("tree");
+        bytes memory coeff = load("y");
+        bytes memory hint = load("hint");
+        bytes memory fs = load("fs");
+        uint start = gasleft();
+        bytes memory weights = deriveRowWeights(tree,coeff,fs);
+        require(weights.length == 1280, "row transcript");
+        uint opened = gasleft();
+        require(treeVerifier.verifyRowTree(tree),"tree");
+        uint middle = gasleft();
+        bytes memory claims = contractions(tree,weights);
+        uint last = gasleft();
+        require(verifyQuotient(tree,coeff,claims,hint),"quotient");
+        uint end = gasleft();
+        require(keccak256(weights) == keccak256(load("weights")));
+        require(keccak256(claims) == keccak256(load("claims")));
+        emit log_named_uint("row transcript",start-opened);
+        emit log_named_uint("native tree", opened-middle);
+        emit log_named_uint("pack + Lean fold", middle-last);
+        emit log_named_uint("quotient incl conversion", last-end);
+        emit log_named_uint("joined opening execution", start-end);
+        emit log_named_uint("tree bytes",tree.length);
+    }
+
+    function testFrame() public {
+        bytes memory tree = load("tree");
+        bytes memory coeff = load("y");
+        bytes memory fs = load("fs");
+        fs[72] ^= 0x01;
+        require(deriveRowWeights(tree,coeff,fs).length == 0);
+        fs[72] ^= 0x01;
+        fs[479] ^= 0x01;
+        require(deriveRowWeights(tree,coeff,fs).length == 0);
+        fs[479] ^= 0x01;
+        tree[111] ^= 0x01;
+        require(deriveRowWeights(tree,coeff,fs).length == 0);
+    }
+
+    function testBinding() public {
+        bytes memory tree = load("tree");
+        bytes memory weights = load("weights");
+        bytes memory coeff = load("y");
+        bytes memory hint = load("hint");
+        tree[112] ^= 0x80;
+        require(!treeVerifier.verifyRowTree(tree));
+        tree[112] ^= 0x80;
+        bytes memory claims = contractions(tree,weights);
+        weights[0] ^= 0x01;
+        require(!verifyQuotient(tree,coeff,contractions(tree,weights),hint));
+        coeff[0] ^= 0x01;
+        require(!verifyQuotient(tree,coeff,claims,hint));
+        coeff[0] ^= 0x01;
+        hint[0] ^= 0x01;
+        require(!verifyQuotient(tree,coeff,claims,hint));
+        hint[0] ^= 0x01;
+        hint[hint.length-1] ^= 0x01;
+        require(!verifyQuotient(tree,coeff,claims,hint));
+    }
+}

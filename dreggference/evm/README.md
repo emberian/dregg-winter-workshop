@@ -162,6 +162,8 @@ those values.
 | [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
 | [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 1,887,110 | n14 Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 1,767,394 in the same runtime. |
 
+The [joined native row experiment](../../docs/notes/joined-row.md) uses a single Rust fixture and Lean RowTree and RowFold runtimes. Its 11.16M gas measurement covers the opening suffix and quotient.
+
 [QuarterInstrument](test/QuarterInstrument.t.sol) joins the original tree and terminal with statement and wire reconstruction. Regenerate the runtimes including Jsp2Expand and the seeded fixtures as above, then run
 `forge test --offline --use 0.8.30 --match-path 'test/Quarter*.t.sol' -vv`.
 The [measurement note](../../docs/foundations/gemini-calibration.md) lists the fixture pins and remaining obligations. This test has no payment authority.
