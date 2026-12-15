@@ -21,19 +21,22 @@ HARNESS = """
 import Dreggference.Evm.RowProduct
 open Dreggference.Evm EvmDsl Zku1
 
-def harness (fns : Array EvmFn) (dot : Bool) : EvmProg :=
+def harness (fns : Array EvmFn) (dot direct : Bool) : EvmProg :=
   let cursor := eMload (pushNat 0x3000)
   let half (x : EvmStmt) := eShr x (pushNat 1)
   let size := pushNat 160
   let out := pushNat 0x4000
-  let step := if dot then seqList (BinPcsTerminal.packedConvolution true)
+  let step := if direct then RowProduct.dotTerm
+    else if dot then seqList (BinPcsTerminal.packedConvolution true)
     else seqList [.callFn fnExtMul, mcopy (eAdd out (half cursor)) (pushNat mER) size]
-  let finish := if dot then seqList [seqList BinPcsTerminal.packedReduction,
+  let reduce := if direct then RowProduct.dotFinish else seqList BinPcsTerminal.packedReduction
+  let finish := if dot then seqList [reduce,
     size, pushNat mER, .halt .returnOp]
     else seqList [half eCalldataSize, out, .halt .returnOp]
   { fns := fns
     main := seqList [
       .callFn fnInit, mstore (pushNat 0x3000) (pushNat 0),
+      if direct then RowProduct.dotInit else seqList [],
       whileDo (eLt cursor eCalldataSize) (seqList [
         calldataCopy (pushNat mEA) cursor (pushNat 320), step,
         mstore (pushNat 0x3000) (eAdd cursor (pushNat 320))]),
@@ -42,12 +45,12 @@ def harness (fns : Array EvmFn) (dot : Bool) : EvmProg :=
 def main (args : List String) : IO Unit := do
   let dest : System.FilePath := args.head!
   for (name,fns) in [("baseline", BinPcsTerminal.prog.fns), ("row", RowProduct.fns)] do
-    for dot in [false, true] do
-      let prog := harness fns dot
+    let modes := if name == "row" then ["products","dot","direct"] else ["products","dot"]
+    for kind in modes do
+      let prog := harness fns (kind != "products") (kind == "direct")
       match prog.compile with
       | .error err => throw (IO.userError err)
       | .ok code =>
-        let kind := if dot then "dot" else "products"
         IO.FS.writeBinFile (dest / s!"{name}-{kind}.bin") code
         IO.println s!"{name}-{kind}: {code.size} bytes, peak stack {progMaxStackDepth prog}"
 """
@@ -77,6 +80,7 @@ contract RowProductTest {
     function testProductsRow() public { check("row","products"); }
     function testDotBaseline() public { check("baseline","dot"); }
     function testDotRow() public { check("row","dot"); }
+    function testDirectRow() public { check("row","direct"); }
 }
 """
 
@@ -98,7 +102,8 @@ def write_vectors(dest):
     answers = [mul(a,b) for a,b in pairs]
     (dest/'pairs').write_bytes(b''.join(encode(a)+encode(b) for a,b in pairs))
     (dest/'products').write_bytes(b''.join(map(encode, answers)))
-    (dest/'dot').write_bytes(encode(reduce(xor, answers)))
+    for name in ['dot', 'direct']:
+        (dest/name).write_bytes(encode(reduce(xor, answers)))
 
 
 if __name__ == '__main__':
