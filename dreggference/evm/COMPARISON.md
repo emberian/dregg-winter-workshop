@@ -7,6 +7,36 @@ The paper URL is mutable. The copy used here has SHA-256
 `ff65316d397af37d2489a4b77a1f9db0ee48c208fd0f31a549320800789c0ff0`.
 The comparison script checks the published JSON digest.
 
+## Shortest path to a working Sepolia demo
+
+The current browser check stops at local spend verification and EVM statement reconstruction. A successful deposit, root publication or target fill does not demonstrate private spending. The demo acceptance test is two independent browser wallets, a real deposit, a private send, recipient recovery after reopening, and a withdrawal by that recipient. The resulting public receipts must be independently checkable. Keep SEAL's private RFQ and relayer services as separate parity tests below.
+
+| Gate | Evidence still needed |
+| --- | --- |
+| Direct verifier | Derive the 72-byte frame and root from the vault statement and hidden proof. Verify WordAnd, wiring, Keccak-GKR, claim batch, lane and bank reduction, row sumcheck and final scalar. Emit the transcript and quotient in Lean. Connect the complete verifier to the vault's verifyReceipt call. |
+| Acceptance and cost | On unmodified Osaka Anvil, deploy through ordinary transactions. Verify a fresh wallet-generated proof, reject mismatched public fields, replay and malformed proofs, and compare roots, nullifiers, balances and events after acceptance and rejection. Measure whole transactions including intrinsic gas. |
+| Wallet delivery | Expose the row prover and hint generation to the browser or relay. Resolve memo delivery and backup. Recover the recipient's note from published data with the sender offline, then use it for another spend. |
+| Public demo | Configure Sepolia chain scope, verifier digest, addresses, explorer and wallet network handling. Publish the app and reproduce the two-wallet test from a fresh browser with no privileged test RPC methods. Record addresses and transaction hashes here. |
+
+The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) still decides carried matrix claims with external oracles. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
+
+### December 15 joined cost check
+
+Run [row_spend_budget.py](../scripts/row_spend_budget.py) after generating the standard JSP2 statement and [joined row fixtures](../../docs/notes/joined-row.md). This models a full-leaf encoding with derived positions, the actual hint and the same eleven public fields. No contract accepts this proposed encoding yet.
+
+| Seed 25 | Amount |
+| --- | ---: |
+| Proof with full leaves and quotient hint | 105,696 B |
+| Envelope / ABI calldata | 106,048 / 106,436 B |
+| Intrinsic gas / calldata floor | 1,713,248 / 4,251,620 |
+| Joined opening execution | 11,159,032 |
+| Separate settlement proxy | 167,749 |
+| Modeled subtotal before remaining checks | 13,040,029 |
+| Remaining to 16,777,216 | 3,737,187 |
+| Entire verifier allowance at 4,456,311 | 2,575,314 |
+
+The subtotal combines a Cancun execution instrument with a separate settlement test and Osaka calldata accounting. The remaining margin must also cover call overhead, memory expansion and any gas needed to enter nested calls. The quotient already consumes packed tower hints. Counting their conversion as a future saving would double-count an existing optimization. The first target is a complete direct spend with no supplied intermediate claims. The reference price requires a further major reduction in execution.
+
 ## Reproduce the measurements
 
 From the repository root, with Foundry available, run
