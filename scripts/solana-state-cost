@@ -1,0 +1,46 @@
+#!/usr/bin/env python3
+"""Price a candidate exact spent set and history against the native JSP2 control.
+
+A planning model for the measured local rent schedule only. No SBF layout
+or account allocation is changed. Each transaction still settles alone.
+"""
+from math import ceil
+
+RENT = 5_080
+OVERHEAD = 128
+CURRENT = (2 * (OVERHEAD + 8) + OVERHEAD + 176) * RENT
+SHARDS = 256
+HEADER = 56  # tag, pool, page number, count
+CAPACITY = 64
+
+
+def expected_spent_pages(spends):
+    # An individual prefix gets X ~ Binomial(2*spends, 1/SHARDS) entries.
+    # Sum the exact page count per occupancy, then use linearity across shards.
+    trials = 2 * spends
+    p = (1 - 1 / SHARDS) ** trials
+    pages = 0
+    mass = 0
+    for x in range(trials + 1):
+        mass += p
+        pages += p * ceil(x / CAPACITY)
+        p *= (trials - x) / ((x + 1) * (SHARDS - 1))
+    assert abs(mass - 1) < 1e-9
+    return SHARDS * pages
+
+
+def reserve(spends, provision):
+    pages = expected_spent_pages(spends)
+    records = ceil(spends / CAPACITY)
+    # Two full nullifiers, a 32-byte root and three output commitments.
+    body = (pages * 32 + records * 128) * CAPACITY if provision else spends * 192
+    return ((pages + records) * (OVERHEAD + HEADER) + body) * RENT / spends
+
+
+if __name__ == '__main__':
+    print(f"Signed control per spend: {CURRENT:,} retained + 250,000 signature fees")
+    print("Spends   Expected spent pages     Grow on use    Full pages upfront")
+    for n in [1, 5, 16, 64, 256, 1024, 4096, 16384]:
+        print(f"{n:6} {expected_spent_pages(n):22.2f} {reserve(n,False):15,.0f} {reserve(n,True):21,.0f}")
+    assert reserve(1, False) > CURRENT > reserve(4096, False)
+    assert reserve(4096, True) > reserve(4096, False)
