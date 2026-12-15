@@ -1,0 +1,23 @@
+[package]
+name = "votor-certificate-replay"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Research binary only. Keep the unstable native client out of the relay.
+[workspace]
+
+[dependencies]
+agave-bls-cert-verify = { version = "=4.5.0", features = ["agave-unstable-api"] }
+agave-votor-messages = { version = "=4.5.0", features = ["agave-unstable-api"] }
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+solana-bls-signatures = "=4.0.2"
+solana-hash = "=4.7.0"
+solana-signer-store = "=0.1.0"
+wincode = "=0.6.3"
+
+[profile.dev]
+debug = 0
+incremental = false

@@ -7,6 +7,14 @@ block hash for one more update. The client trusts a predecessor, its relay
 keys, policy and local clock. It still depends on the relay for execution
 validity and finality. There is no Ethereum or Solana consensus proof here.
 
+The [historical query frontend](history-queries.md) starts at an accepted
+execution tip. The [Ethereum replay](ethereum-finality.md) and
+[Solana certificate replay](votor-finality.md) check separate archived
+chain data. The [bank binding experiment](solana-bank-binding.md) separates
+the real footer from a modeled account transition.
+[Native costs and circuit estimates](finality-cost.md) distinguish
+what can be reused between updates from what still has to be proved.
+
 ## Executable record
 
 On hbox in a private checkout of workshop 2e274549 plus this crate, run
