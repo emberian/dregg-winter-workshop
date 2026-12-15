@@ -49,6 +49,10 @@ Before serving and again before releasing payment, the CLI checks the note at it
 
 ## Recovery and privacy
 
+A buyer stops requesting new work while an issued payment awaits acknowledgement. Exact redelivery reconciles the existing voucher. A mismatched worker history cannot advance the client. The `awaiting_ack` phase is distinct from an unfinished proof. A late acknowledgement cannot make expired service available again.
+
+Keep `client.frontier` private. It records references to admitted calls and is authenticated with custody material. The [client library](../../dreggference/crates/dreggference-node/src/paid_service/client/frontier.rs) can reopen it with its independently retained current pin and the original controller records. The CLI retains that authority in the running process. Losing the whole process leaves offline inspection and reconciliation of already issued payments available. It does not recreate a missing Lair or buy another token.
+
 The CLI writes verified token IDs to `tokens.json` and the highest worker-acknowledged 108-byte DTIK0001 frame only to the configured collector file. It replaces these files atomically after each accepted pass. Keep both journals private and protect them against rollback. The caller still needs the lease opening, worker spend authority and current pool evidence to collect. The buyer needs its retained opening for timeout. See [funded recovery](funded-inference.md).
 
 This CLI starts a new reservation per invocation. It does not recreate a lost controller from an old directory. Preserve the previous directory after interruption. An optional absolute `DREGG_INFERENCE_STATUS` path outside the session exposes only model identity and progress. Never reuse a private input, output or journal path for status.

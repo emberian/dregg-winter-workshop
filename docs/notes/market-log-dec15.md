@@ -1,12 +1,14 @@
 # Market log · 15 December 2026
 
-[Forelog](#forelog) · [Horizonlog](#horizonlog) · [Aftlog](#aftlog) · [Backlog](#backlog) · [99 open checks](market-backlog-dec15.md)
+[Forelog](#forelog) · [Horizonlog](#horizonlog) · [Aftlog](#aftlog) · [Backlog](#backlog) · [Open checks](market-backlog-dec15.md)
+
+[Second cycle and outside review](market-cycle-dec15.md) · [What the buyer can recover](paid-inference-cli.md#recovery-and-privacy)
 
 ## Forelog
 
 **The new question is who can move a handoff forward when one controller has stale files.** A shared [portal decision](../../panzk/crates/panzk-zkvm/src/anchor_powercall/publication.rs) now selects one successor before donor retirement. The market receiver names a predecessor by its scope and donor lease. The winning grant commits to the paid boundary and recipient. A retry with an older donor copy competes for the same record. A retired donor needs positive readback of the original decision. The service example checks the retained assignment before requesting work and again before payment.
 
-The next boundary is concurrent service admission. A read before a request and a second read before payment do not serialize the entire operation against a concurrent transfer. Test an in-flight donor callback and a new successor competing for the same last authorized boundary. Make the durable decision account for the outstanding work and retain the original voucher in both orders. This needs an ordering rule shared with payment itself.
+The [second cycle](market-cycle-dec15.md) now gives an in-flight callback and a transfer one common decision slot. Callback admission pins the controller configuration. A verified continuation and a transfer cannot both consume the same boundary in the shared directory. The delayed donor was refused in the local example after the transfer won. An outstanding decision still needs recovery if publication succeeds before the local resolution can be saved.
 
 The buyer can now persist a private transfer before closing a paid worker lease. The [controller](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) rechecks the last settled call, active delegation and successor expiry on retry. The [recovery path](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume/transfer.rs) checks both buyer journals and completes only missing writes. An already linked successor keeps its paid progress. The donor can redeliver its last voucher.
 
@@ -67,7 +69,7 @@ These wallets use fixture keys held by the same conductor. A separate process ch
 
 ### A transfer without a successor payment
 
-The [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) records the funded pair before buying and uses the same publication directory for the winning grant. Each of the two decisions costs 136 bytes on disk before filesystem overhead. The buyer's private 244-byte recovery record is separate. The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs) opens the retained decisions through a fresh portal, checks the proposed funding terms and verifies the stream. When B is idle it reconstructs the grant directly from A's paid prefix. Omitting B's explicit zero payout or shifting one unit between wallets fails reconciliation.
+The [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) records the funded pair before buying and uses the same publication directory for the winning grant. Each publication, including the per-step decisions added in the second cycle, costs 136 bytes on disk before filesystem overhead. The buyer's private 244-byte recovery record is separate. The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs) opens the retained decisions through a fresh portal, checks the proposed funding terms and verifies the stream. When B is idle it reconstructs the grant directly from A's paid prefix. Omitting B's explicit zero payout or shifting one unit between wallets fails reconciliation.
 
 | History from the same funding state | Ticks A, B | Earned | Refunded from the 20 reserved | Buyer including 120 change |
 | --- | --- | ---: | ---: | ---: |
@@ -101,9 +103,9 @@ Medians of 11 fresh hbox test processes on cores 6 and 7. Each measured the refe
 
 The [first review](review-cycle.md) led to 282 open items. A later full-file reading contributed 66 more. Thirty-four assignments covered all 348, with coordination for shared sources and separate integration checks. Multiple IDs can refer to the same repair.
 
-The [remaining checks](market-backlog-dec15.md) include one implementation repair, 25 tests, 11 proofs, 32 measurements, 29 design choices and one uncertain interpretation. Of the other leads, reviewers marked 241 resolved and dismissed eight. Resolved includes new implementations, checks and corrected claims. The totals do not imply 241 independent defects or a complete integration run.
+The [backlog](market-backlog-dec15.md) originally included one implementation repair, 25 tests, 11 proofs, 32 measurements, 29 design choices and one uncertain interpretation. Of the other leads, reviewers marked 241 resolved and dismissed eight. Resolved includes new implementations, checks and corrected claims. The totals do not imply 241 independent defects or a complete integration run.
 
-Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. Require an explicit checked conversion or keep the consumers separate.
+Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. The proof lane subsequently [separated the consumers](theorem-parents.md) in commit 63ffc422.
 
 The local notebook at `output/kimi-review-1215/blitz/index.html` includes the original questions and decisions. With the local assignments present, `scripts/review-cycle --followup output/kimi-review-1215/fresh/review.json` verifies the two source sets and regenerates the queue data. It checks assignment identity, coverage and nonempty explanations. It cannot judge the evidence.
 
@@ -122,7 +124,7 @@ The [norm experiment](../foundations/norm-batch.md) also changed the decision. F
 
 | Priority | Next experiment | Passing result |
 | --- | --- | --- |
-| 1 | Restart after an uncertain WIBE deposit. Reconcile the private pending ledger against independently observed chain state. | A confirmed deposit restores exactly one note. A definite refusal restores the old state. Unknown remains pending without resubmission. |
+| 1 | Extend the offline WIBE restart regressions to process interruption at each publication and directory sync boundary. | A confirmed deposit restores exactly one note. A definite refusal restores the old state. Unknown remains pending without resubmission. |
 | 2 | Recover a controller and a delegated waiter after the owner goes offline and the grant changes. | The old worker can collect earned value, no stale grant buys a new token, the buyer recovers the remainder and a sibling can still progress. |
 | 3 | Bind group and global model commitments in a joint native and C++ receipt fixture. | Both implementations agree on each declared commitment and reject substitution. Preserve existing model arithmetic. |
 | 4 | Run the pinned SBF cases and generated verifier dispatch tests. | The original artifacts accept the intended transition, reject a changed one, and preserve payer recovery on restart. |
