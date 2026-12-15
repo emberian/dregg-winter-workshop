@@ -17,7 +17,7 @@ use dsig_field::keccak::{DOMAIN_SEM_STATEMENT, turboshake256};
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::carried_public::{
-    CarriedMatrixAccumulator, CarriedMatrixError, ClaimBatchTilingOracle, KeccakIotaOracle,
+    CarriedMatrixAccumulator, CarriedMatrixError, KeccakIotaOracle,
     KeccakThetaRhoPiOracle, PublicMatrixClaim, PublicMatrixFoldProof, PublicMatrixKind,
     PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
     fold_public_matrix_claims, prove_fold_public_matrix_claims,
@@ -713,6 +713,46 @@ fn build_fixed_point_arena(
     arena
 }
 
+/// Validator-owned public matrices. Prepare once from the registered leaf book
+/// and the embedded verifier book. No child executions or prover objects are
+/// required to decide the terminal matrix claims for the built-in families.
+pub struct FixedPointVerifier<'a> {
+    leaf_book: BinDigest,
+    matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>>,
+}
+
+impl<'a> FixedPointVerifier<'a> {
+    pub fn new(leaf: &'a SemVmProgram) -> Result<Self, DagPcdError> {
+        let mut matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>> = BTreeMap::new();
+        let linear = KeccakThetaRhoPiOracle::new();
+        let iota = KeccakIotaOracle::new();
+        matrices.insert(linear.matrix_id(), Box::new(linear));
+        matrices.insert(iota.matrix_id(), Box::new(iota));
+        let verifier = fixed_point_semvm_verifier_program()?;
+        for r in leaf.regions().iter().chain(verifier.regions()) {
+            let wiring = WordSystemWiringOracle::new(&r.system);
+            let constants = WordSystemConstOracle::new(&r.system);
+            matrices.entry(wiring.matrix_id()).or_insert_with(|| Box::new(wiring));
+            matrices.entry(constants.matrix_id()).or_insert_with(|| Box::new(constants));
+        }
+        Ok(Self { leaf_book: *leaf.book_digest(), matrices })
+    }
+
+    /// The caller supplies the expected frontier independently of the receipt.
+    pub fn verify(
+        &self,
+        proof: &ClosedFixedPointProof,
+        budget: DagPcdSecurityBudget,
+        pre: [u64; 4],
+        post: [u64; 4],
+    ) -> Result<(), DagPcdError> {
+        let refs: Vec<_> = self.matrices.values().map(|m| m.as_ref()).collect();
+        ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
+            proof, &self.leaf_book, budget, pre, post, &refs,
+        )
+    }
+}
+
 /// Closed fixed-point recursive prover & constant-arity verifier driving
 /// `fixed_point_semvm_verifier.sembook` in hiding `ZkPcsMode::Uniform` (`Qrom148` / `Standard128`) ZK.
 pub struct ClosedFixedPointRecursiveProver;
@@ -720,8 +760,8 @@ pub struct ClosedFixedPointRecursiveProver;
 impl ClosedFixedPointRecursiveProver {
     /// Fold `K >= 1` child hiding [`SemVmZkProof`]s (either base leaf proofs with optional
     /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`)
-    /// **in-circuit** inside `fixed_point_semvm_verifier.sembook` under `budget`, returning **one**
-    /// constant-arity [`ClosedFixedPointProof`]!
+    /// using host child verification and the fixed-point book. The public frontier
+    /// has fixed arity. Proof bytes and the number of matrix groups can vary.
     pub fn prove_step_zk<'a>(
         leaf_program: &'a SemVmProgram,
         budget: DagPcdSecurityBudget,
@@ -729,7 +769,7 @@ impl ClosedFixedPointRecursiveProver {
         children: &[FixedPointChildInput<'_>],
         extra_oracles: &[&'a dyn PublicMatrixOracle],
         caller_entropy: [u8; 32],
-    ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening, Vec<Box<dyn PublicMatrixOracle + 'a>>), DagPcdError> {
+    ) -> Result<(ClosedFixedPointProof, ClosedFixedPointVpOpening), DagPcdError> {
         if children.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -740,23 +780,10 @@ impl ClosedFixedPointRecursiveProver {
 
         // 1. Register public-matrix oracles & pre-verify every child proof outside `with_duplex_tap`
         //    (so `UniformPlan::verify_bound` opening queries do not pollute the pre-opening duplex tap!).
-        let mut oracles_by_id: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>> = BTreeMap::new();
-        for &eo in extra_oracles {
-            let _ = eo;
-        }
+        let registry = FixedPointVerifier::new(leaf_program)?;
+        let oracles_by_id = &registry.matrices;
         let k_lin = KeccakThetaRhoPiOracle::new();
         let k_iota = KeccakIotaOracle::new();
-        oracles_by_id.insert(k_lin.matrix_id(), Box::new(KeccakThetaRhoPiOracle::new()));
-        oracles_by_id.insert(k_iota.matrix_id(), Box::new(KeccakIotaOracle::new()));
-        // Constructing an oracle computes the matrix ID over the word system.
-        // Reuse the object whose ID we just checked instead of hashing it again.
-        for r in leaf_program.regions().iter().chain(self_prog.regions()) {
-            let ww = WordSystemWiringOracle::new(&r.system);
-            let wc = WordSystemConstOracle::new(&r.system);
-            oracles_by_id.entry(ww.matrix_id()).or_insert_with(|| Box::new(ww));
-            oracles_by_id.entry(wc.matrix_id()).or_insert_with(|| Box::new(wc));
-        }
-
         let mut acc = CarriedMatrixAccumulator::new();
         for (idx, child) in children.iter().enumerate() {
             match child {
@@ -1093,8 +1120,6 @@ impl ClosedFixedPointRecursiveProver {
             .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
         let zk_proof = self_prog.prove_zk(&exec, profile, step_entropy)?;
 
-        let owned_oracles: Vec<Box<dyn PublicMatrixOracle + 'a>> = oracles_by_id.into_values().collect();
-        let _ = ClaimBatchTilingOracle::new;
         Ok((
             ClosedFixedPointProof {
                 budget,
@@ -1107,12 +1132,12 @@ impl ClosedFixedPointRecursiveProver {
                 zk_proof,
             },
             vp_open,
-            owned_oracles,
         ))
     }
 
     /// Verify a constant-arity [`ClosedFixedPointProof`] against `(expected_leaf_book, expected_budget,
-    /// expected_pre_state, expected_post_state)` in `O(1)` independent of recursion depth `d`!
+    /// expected_pre_state, expected_post_state)` without walking the child tree.
+    /// Work still depends on the proof, matrix groups and oracle evaluations.
     pub fn verify_fixed_point_zk(
         proof: &ClosedFixedPointProof,
         expected_leaf_book: &BinDigest,

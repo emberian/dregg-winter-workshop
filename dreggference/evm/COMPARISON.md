@@ -7,7 +7,9 @@ The paper URL is mutable. The copy used here has SHA-256
 `ff65316d397af37d2489a4b77a1f9db0ee48c208fd0f31a549320800789c0ff0`.
 The comparison script checks the published JSON digest.
 
-## Shortest path to a working Sepolia demo
+## Sepolia payment leg of the interchain demonstration
+
+[General recursion and the portal architecture](../../docs/notes/portal-recursion.md) guide the implementation. Keep application policies in Dregg programs. The gates below test the Ethereum leg. A public interchain result also needs real source settlement, authenticated remote evidence and independent recovery.
 
 The current browser check stops at local spend verification and EVM statement reconstruction. A successful deposit, root publication or target fill does not demonstrate private spending. The demo acceptance test is two independent browser wallets, a real deposit, a private send, recipient recovery after reopening, and a withdrawal by that recipient. The resulting public receipts must be independently checkable. Keep SEAL's private RFQ and relayer services as separate parity tests below.
 
@@ -18,7 +20,7 @@ The current browser check stops at local spend verification and EVM statement re
 | Wallet delivery | Expose the row prover and hint generation to the browser or relay. Resolve memo delivery and backup. Recover the recipient's note from published data with the sender offline, then use it for another spend. |
 | Public demo | Configure Sepolia chain scope, verifier digest, addresses, explorer and wallet network handling. Publish the app and reproduce the two-wallet test from a fresh browser with no privileged test RPC methods. Record addresses and transaction hashes here. |
 
-The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) still decides carried matrix claims with external oracles. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
+The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) rebuilds public matrix evaluators from the books and decides carried claims on the host. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
 
 ### December 15 joined cost check
 

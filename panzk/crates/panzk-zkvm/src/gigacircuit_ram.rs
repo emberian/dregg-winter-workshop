@@ -20,7 +20,6 @@ use dsig_binfield::{BinDigest, BinExt, GF2_64};
 use dsig_field::keccak::keccak_p;
 use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
-use dsig_slab::carried_public::PublicMatrixOracle;
 use dsig_slab::twist::{
     UmemChainProof, params as twist_params, prove_umem_chain, segments as twist_segments,
     verify_umem_chain,
@@ -915,15 +914,13 @@ impl GigacircuitSparseRamSharder {
         Ok(())
     }
 
-    /// Weld a verified [`GigacircuitTreeProof`] (both its leaf `SemVmZkProof`s AND their companion
-    /// `UmemTwistCo` `Twist` turn proofs!) across a depth-2 recursive tree of
-    /// [`ClosedFixedPointRecursiveProver::prove_step_zk`] (`fixed_point_semvm_verifier.sembook`
-    /// self-verifying two depth-1 `ClosedFixedPointProof`s!), collapsing the entire multi-shard
-    /// mutable-RAM execution down to **ONE constant-arity `Qrom148` [`ClosedFixedPointProof`]**!
-    pub fn fold_leaves_into_closed_fixed_point_zk<'a>(
-        tree: &'a GigacircuitTreeProof,
+    /// Fold RAM shards into a fixed-arity parallel frontier. The host checks
+    /// the shard and companion Twist proofs. The recursive post-state commits
+    /// to ordered child digests, independently of the merged sparse dictionary.
+    pub fn fold_leaves_into_closed_fixed_point_zk(
+        tree: &GigacircuitTreeProof,
         caller_entropy: [u8; 32],
-    ) -> Result<(ClosedFixedPointProof, Vec<Box<dyn PublicMatrixOracle + 'a>>), DagPcdError> {
+    ) -> Result<ClosedFixedPointProof, DagPcdError> {
         Self::verify_ram_tree_zk(tree, tree.budget)?;
         let leaf_prog = embedded_gigacircuit_shard_program()?;
         let mid = tree.leaves.len() / 2;
@@ -943,7 +940,7 @@ impl GigacircuitSparseRamSharder {
                     turn_proof: &l0.umem_chain.turns[0],
                 }),
             };
-            let (fp, _, oracles) = ClosedFixedPointRecursiveProver::prove_step_zk(
+            let (fp, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
                 leaf_prog,
                 tree.budget,
                 false,
@@ -951,10 +948,10 @@ impl GigacircuitSparseRamSharder {
                 &[],
                 caller_entropy,
             )?;
-            return Ok((fp, oracles));
+            return Ok(fp);
         }
 
-        let mk_leaf_inputs = |slice: &'a [GigacircuitLeafShardProof]| -> Vec<FixedPointChildInput<'a>> {
+        fn mk_leaf_inputs<'a>(slice: &'a [GigacircuitLeafShardProof], leaf_prog: &'a SemVmProgram) -> Vec<FixedPointChildInput<'a>> {
             slice
                 .iter()
                 .map(|l| FixedPointChildInput::Leaf {
@@ -972,14 +969,14 @@ impl GigacircuitSparseRamSharder {
                     }),
                 })
                 .collect()
-        };
+        }
 
         // Depth-1 left & right fixed-point proofs (verifying leaf `SemVmZkProof`s + `Twist` turns in-circuit!):
-        let left_inputs = mk_leaf_inputs(&tree.leaves[..mid]);
-        let right_inputs = mk_leaf_inputs(&tree.leaves[mid..]);
+        let left_inputs = mk_leaf_inputs(&tree.leaves[..mid], leaf_prog);
+        let right_inputs = mk_leaf_inputs(&tree.leaves[mid..], leaf_prog);
         let ent_l = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-left/v1", 1, caller_entropy)?;
         let ent_r = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-right/v1", 2, caller_entropy)?;
-        let (fp_left, _, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
+        let (fp_left, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
             leaf_prog,
             tree.budget,
             false,
@@ -987,7 +984,7 @@ impl GigacircuitSparseRamSharder {
             &[],
             ent_l,
         )?;
-        let (fp_right, _, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
+        let (fp_right, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
             leaf_prog,
             tree.budget,
             false,
@@ -1009,7 +1006,7 @@ impl GigacircuitSparseRamSharder {
             },
         ];
         let ent_root = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-root/v1", 3, caller_entropy)?;
-        let (fp_root, _, oracles) = ClosedFixedPointRecursiveProver::prove_step_zk(
+        let (fp_root, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
             leaf_prog,
             tree.budget,
             false,
@@ -1017,7 +1014,7 @@ impl GigacircuitSparseRamSharder {
             &[],
             ent_root,
         )?;
-        Ok((fp_root, oracles))
+        Ok(fp_root)
     }
 }
 
@@ -1091,10 +1088,20 @@ mod tests {
 
         // 2. Depth-2 Closed Fixed-Point Self-Recursion (`fixed_point_semvm_verifier` verifying two
         //    `Qrom148` proofs of ITSELF, which in turn verified all 4 leaf `SemVmZkProof`s + `Twist` turns!):
-        let (fp_root, oracles) =
+        let mut fp_root =
             GigacircuitSparseRamSharder::fold_leaves_into_closed_fixed_point_zk(&tree, [0x77; 32])
                 .expect("depth-2 closed fixed-point Qrom148 proof");
-        let oracle_refs: Vec<&dyn PublicMatrixOracle> = oracles.iter().map(|b| b.as_ref()).collect();
+        // This parallel tree commits the first pre-state and the ordered
+        // binary reduction of all four post-states, not the merged dictionary.
+        let combine = |a: [u64; 4], b: [u64; 4]| ts12([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
+        let pre = tree.leaves[0].pre_dict_digest;
+        let post = |i: usize| tree.leaves[i].post_dict_digest;
+        let expected = combine(combine(post(0), post(1)), combine(post(2), post(3)));
+        drop(tree);
+        let wire = fp_root.zk_proof.to_bytes();
+        fp_root.zk_proof = SemVmZkProof::from_bytes(&wire).expect("decode the terminal SemVM proof");
+        eprintln!("depth2 semvm_wire={} opening={} matrix_groups={}",
+            wire.len(), fp_root.zk_proof.opening.byte_len(), fp_root.root_matrix_claims.len());
         let leaf_prog = embedded_gigacircuit_shard_program().unwrap();
 
         // Confirm `fixed_point_semvm_verifier` itself exercised all multi-coprocessor families
@@ -1109,44 +1116,14 @@ mod tests {
         assert!(fp_root.zk_proof.aligned.is_some());
         assert_eq!(fp_root.zk_proof.channels.len(), 1);
 
-        ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
-            &fp_root,
-            leaf_prog.book_digest(),
-            budget,
-            fp_root.pre_state,
-            fp_root.post_state,
-            &oracle_refs,
-        )
-        .expect("constant-arity depth-2 Qrom148 fixed-point proof verifies");
-
-        // Negative checks on `ClosedFixedPointProof`:
+        let verifier = crate::fixed_point_recursion::FixedPointVerifier::new(leaf_prog).unwrap();
+        verifier.verify(&fp_root, budget, pre, expected).expect("independent book verification");
         let mut tampered_fp = fp_root.clone();
         tampered_fp.post_state[0] ^= 1;
-        assert!(
-            ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
-                &tampered_fp,
-                leaf_prog.book_digest(),
-                budget,
-                fp_root.pre_state,
-                tampered_fp.post_state,
-                &oracle_refs,
-            )
-            .is_err(),
-            "tampered post_state must fail settled_root check"
-        );
+        assert!(verifier.verify(&tampered_fp, budget, pre, tampered_fp.post_state).is_err());
+        assert!(verifier.verify(&fp_root, budget, pre, tampered_fp.post_state).is_err());
         let low_budget = DagPcdSecurityBudget::new(128, 0);
-        assert!(
-            ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
-                &fp_root,
-                leaf_prog.book_digest(),
-                low_budget,
-                fp_root.pre_state,
-                fp_root.post_state,
-                &oracle_refs,
-            )
-            .is_err(),
-            "budget mismatch must fail closed"
-        );
+        assert!(verifier.verify(&fp_root, low_budget, pre, expected).is_err());
 
         // 3. Negative Tooth A: Stale cross-shard read (`Shard 1` reads stale `a0 = 100` after `Shard 0` wrote `a0 = 150`)!
         let stale_right = vec![SparseBoundarySlot { addr: a0, pre_val: 100, post_val: 999 }];

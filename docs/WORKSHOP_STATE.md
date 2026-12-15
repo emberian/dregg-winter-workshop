@@ -4,6 +4,8 @@ Price a complete useful operation. For Dreggnet count client, prover, validator 
 
 ## December 15 update
 
+[General recursion and authorized host effects](notes/portal-recursion.md) are the critical path. Bind actual child obligations and the surviving effect to one transition. Use the interchain private flow as the public demonstration. The Sepolia spend is its destination leg.
+
 [Gemini calibration and open questions](foundations/gemini-calibration.md) · [Bridge draft](papers/keccak-bridge/main.typ) · [Auction draft](papers/auction-locks/main.typ)
 
 The [joined EVM row opening](notes/joined-row.md) costs 11.16M execution gas on a real spend fixture. It still needs the earlier PIOP and terminal scalar check. The reference Quarter replay costs 131.74M gas with full leaves. It pins the earlier transcript. Replace those pins with verified PIOP and PCS inputs and check the final scalar before vault integration. The alternative bivariate replay fits 31,684 auxiliary bits. After [tuning](notes/whir-capacity.md), two synthetic EVM WHIR openings cost 345,760 bytes and 15.71M execution gas. Native 400-bit staggered opening saved 107,651 bytes against two separate openings. Resolve digest strength and shared authentication before pricing a full spend.
