@@ -1,4 +1,6 @@
 //! Fixed-coin comparison at the scalar-only PCS boundary. No commitment.
+#[path = "no_y_masks/bivariate.rs"]
+mod bivariate;
 use dsig_binfield::{BinExt as E, BinTranscript, poly::eq_table};
 use dsig_field::rng::SplitMix64;
 use dsig_slab::{
@@ -148,7 +150,9 @@ fn scalar_only_replays_hidden_batch() {
             assert_eq!(n, 2 * (n / 2) + target.bit(i) as u32);
         }
     };
-    parity(&table, eval.eval(&table) ^ (mix * q.value));
+    let target = eval.eval(&table) ^ (mix * q.value);
+    parity(&table, target);
+    bivariate::check(&view, &table, &point, &q.terms, mix, target);
     // Independent nonzero control for bit order and the relocated bank.
     bank[40] ^= E::basis(157);
     view.fill_committed_table(&trace, &bank, &mut table)
@@ -158,4 +162,5 @@ fn scalar_only_replays_hidden_batch() {
     let changed = eval.eval(&table) ^ (mix * v);
     assert_ne!(changed, E::ZERO);
     parity(&table, changed);
+    bivariate::check(&view, &table, &point, &q.terms, mix, changed);
 }
