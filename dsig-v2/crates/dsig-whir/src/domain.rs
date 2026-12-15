@@ -263,6 +263,20 @@ pub fn to_fibers<T: Copy + Default + Send + Sync>(code_br: &[T], k: usize) -> Ve
     out
 }
 
+/// Put each bit-reversed chunk in fiber order without permuting chunks.
+pub(crate) fn order_fiber_values<T>(chunk: &mut [T], k: usize) {
+    let width = 1 << k;
+    debug_assert_eq!(chunk.len() % width, 0);
+    for leaf in chunk.chunks_exact_mut(width) {
+        for s in 0..width {
+            let r = bit_reverse(s, k);
+            if s < r {
+                leaf.swap(s, r);
+            }
+        }
+    }
+}
+
 /// [`to_fibers`] in place: `out[j 2^k + s] = code_br[bitrev(j) 2^k + bitrev(s)]` is a bit
 /// reversal inside every block of `2^k` and a bit reversal of the block index, two involutions,
 /// so the codeword is permuted by swaps and no second codeword is allocated.
@@ -271,14 +285,7 @@ pub fn into_fibers<T: Copy + Send + Sync>(mut code_br: Vec<T>, k: usize) -> Vec<
     assert!(code_br.len().is_power_of_two() && k <= log_domain, "a codeword of 2^log_domain cells in fibers of 2^k, k <= log_domain");
     let width = 1 << k;
     for_each_block_mut(&mut code_br, width, width * 256, |_, chunk| {
-        for leaf in chunk.chunks_exact_mut(width) {
-            for s in 0..width {
-                let r = bit_reverse(s, k);
-                if s < r {
-                    leaf.swap(s, r);
-                }
-            }
-        }
+        order_fiber_values(chunk, k);
     });
     for j in 0..code_br.len() / width {
         let r = bit_reverse(j, log_domain - k);

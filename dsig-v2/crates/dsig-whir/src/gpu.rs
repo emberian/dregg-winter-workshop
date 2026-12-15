@@ -16,7 +16,7 @@ use dsig_field::sumcheck::quadratic_message;
 use dsig_field::{Ext5, Fp, Transcript};
 use dsig_vulkan::whir::GpuWhirOracle;
 
-use crate::domain::{bit_reverse, fiber_point, mobius, pow_point};
+use crate::domain::{fiber_point, mobius, pow_point};
 use crate::merkle::{Digest, TurboShake400};
 use crate::params::WhirParams;
 use crate::proof::{Commitment, Opening, RoundProof, WhirError, WhirProof};
@@ -169,8 +169,9 @@ pub fn open_gpu(
     let rounds = &s.rounds;
 
     let mask = state.blinding.as_ref().map(|b| b.mask.as_slice());
-    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, .. } =
-        round0_with_coeffs::<_, TurboShake400>(params, &mut state.coeffs, mask, claims, t);
+    let Round0 { ood, first, mut coef, mut hyp, mut w, mut sigma, r: r0_chal, beta, .. } =
+        round0_with_coeffs::<_, TurboShake400>(params, &state.coeffs, mask, claims, t);
+    state.coeffs = Vec::new();
 
     let mut proofs = Vec::with_capacity(rounds.len());
     let mut pow_nonces = Vec::new();
@@ -215,9 +216,9 @@ pub fn open_gpu(
                 Some(prev) => prev.open_slice(&queries),
             };
             let ys: Vec<Fp> = queries.iter().map(|&q| fiber_point(spec.log_domain, spec.fold_vars, q)).collect();
-            let domain_shift = next.log_domain - (spec.log_domain - spec.fold_vars);
-            let shift_at: Vec<usize> = queries.iter().map(|&q| bit_reverse(q << domain_shift, next.log_domain)).collect();
-            let shift = streamed.cells(&shift_at);
+            let shift = crate::verifier::fold_opened(
+                *spec, &rp.opening, &queries, &r_round, if i == 0 { beta } else { None },
+            );
             let gamma = t.challenge_ext();
             let cs = powers_from_one(gamma, omegas.len() + ys.len());
             sigma += cs.iter().zip(rp.next_ood.iter().chain(&shift)).map(|(c, v)| *c * *v).sum::<Ext5>();
