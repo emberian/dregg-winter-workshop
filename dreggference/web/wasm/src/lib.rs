@@ -705,6 +705,29 @@ pub unsafe extern "C" fn dw_evm_paths(ptr: *const u8, len: usize) -> i32 {
     })
 }
 
+fn evm_witness(f: &mut Fields<'_>) -> Result<Pool5JoinSplitEvmWitness, String> {
+    let asset = f.array("asset")?;
+    Ok(Pool5JoinSplitEvmWitness {
+        depth: 16, tx_asset: asset, pool_scope: f.array("pool scope")?, pool_root: f.array("root")?,
+        inputs: [evm_input(f, asset)?, evm_input(f, asset)?],
+        outputs: [evm_note(f, asset)?, evm_note(f, asset)?, evm_note(f, asset)?],
+        pub_out: u128::from_be_bytes(f.array("public amount")?),
+        recipient: f.array("recipient")?, memo_hash: f.array("memo hash")?,
+    })
+}
+
+/// # Safety
+/// The caller supplies a readable packed field buffer of length len.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_evm_preview(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let w = evm_witness(&mut f)?;
+        f.finish()?;
+        with_vault(|vault| Ok(vault.preview_evm_joinsplit(w)?.fields().concat()))
+    })
+}
+
 /// # Safety
 /// The caller supplies a readable packed field buffer of length len.
 #[unsafe(no_mangle)]
@@ -720,14 +743,7 @@ pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
             [3] | [5] => Schedule::QuarterEveryday,
             _ => return Err("Unknown EVM proof schedule".into()),
         };
-        let asset = f.array("asset")?;
-        let w = Pool5JoinSplitEvmWitness {
-            depth: 16, tx_asset: asset, pool_scope: f.array("pool scope")?, pool_root: f.array("root")?,
-            inputs: [evm_input(&mut f, asset)?, evm_input(&mut f, asset)?],
-            outputs: [evm_note(&mut f, asset)?, evm_note(&mut f, asset)?, evm_note(&mut f, asset)?],
-            pub_out: u128::from_be_bytes(f.array("public amount")?),
-            recipient: f.array("recipient")?, memo_hash: f.array("memo hash")?,
-        };
+        let w = evm_witness(&mut f)?;
         let entropy = Zeroizing::new(f.array("entropy")?);
         f.finish()?;
         with_vault(|vault| {

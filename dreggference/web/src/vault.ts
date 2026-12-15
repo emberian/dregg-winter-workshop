@@ -97,6 +97,18 @@ function evmNoteFields(n: EvmNote): Uint8Array[] {
   return [amount128(n.amount), n.ownerRoot, n.appTag ?? new Uint8Array(32), n.salt];
 }
 
+function evmJoinSplitFields(input: EvmJoinSplit): Uint8Array[] {
+  return [
+    input.asset, input.poolScope, input.root,
+    ...input.inputs.flatMap(i => [
+      ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
+      u64le(BigInt(i.index)), i.path,
+    ]),
+    ...input.outputs.flatMap(evmNoteFields), amount128(input.withdrawal),
+    input.recipient, input.memoHash,
+  ];
+}
+
 export interface VaultInput {
   note: Uint8Array;
   isDummy: boolean;
@@ -703,7 +715,14 @@ export class VaultWasm {
     return { root: fields[0]!, paths: [fields[1]!, fields[2]!] as const };
   }
 
-  /** Binary-field proof for local use. The EVM verifier has a different proof format. */
+  /** Preview all eleven public words, including both nullifiers, without a proof.
+   * Retain the input notes, paths and salts locally. For a quote, confirm that
+   * the eventual proof matches the preview except for its agreed memo hash. */
+  async previewEvm(input: EvmJoinSplit): Promise<Uint8Array> {
+    return expectLength(await this.call("dw_evm_preview", evmJoinSplitFields(input)), 352, "EVM preview");
+  }
+
+  /** Set rowLab for the staged local Osaka verifier. */
   async proveEvm(input: EvmJoinSplit, schedule: EvmSchedule = EVM_DEMO_SCHEDULE, rowLab = false) {
     const profile = evmProfile(schedule);
     if (rowLab && profile.tag < 2) throw new Error("Row experiment requires Quarter.");
@@ -711,13 +730,7 @@ export class VaultWasm {
     const entropy = randomBytes(32);
     try {
       const fields = fieldsExactly(await this.call("dw_evm_prove", [
-        Uint8Array.of(profile.tag + (rowLab ? 2 : 0)), input.asset, input.poolScope, input.root,
-        ...input.inputs.flatMap(i => [
-          ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
-          u64le(BigInt(i.index)), i.path,
-        ]),
-        ...input.outputs.flatMap(evmNoteFields), amount128(input.withdrawal),
-        input.recipient, input.memoHash, entropy,
+        Uint8Array.of(profile.tag + (rowLab ? 2 : 0)), ...evmJoinSplitFields(input), entropy,
       ]), 3, "EVM proof");
       if (!equalBytes(fields[2]!.slice(0, 8), textBytes(magic.padEnd(8, "\0")))) throw new Error("EVM proof header differs from the requested schedule.");
       return { statement: expectLength(fields[0]!, 352, "Statement"),

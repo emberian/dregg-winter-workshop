@@ -611,6 +611,30 @@ impl WasmPool5Vault {
         self.custody.owner_root(&self.guardian_policy_root)
     }
 
+    #[cfg(feature = "evm-proof")]
+    fn fill_evm_credentials(
+        &self,
+        witness: &mut dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmWitness,
+    ) {
+        for input in &mut witness.inputs {
+            input.sk_spend = *self.custody.sk_spend();
+            input.guardian_policy_root = self.guardian_policy_root;
+        }
+    }
+
+    /// Preview the public statement of a depth-16 EVM payment before consenting
+    /// to a quote. The statement includes both nullifiers, including the dummy
+    /// if present. No proof, credentials or witness trace leave the vault.
+    #[cfg(feature = "evm-proof")]
+    pub fn preview_evm_joinsplit(
+        &self,
+        mut witness: dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmWitness,
+    ) -> Result<dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmPublic, String> {
+        self.fill_evm_credentials(&mut witness);
+        let (statement, _, _) = witness.build_quarter_trace().map_err(|e| format!("{e:?}"))?;
+        Ok(statement)
+    }
+
     /// Fill both input credentials inside the vault and self-check the native EVM
     /// statement before releasing it. Input credentials are wiped by Drop.
     #[cfg(feature = "evm-proof")]
@@ -621,10 +645,7 @@ impl WasmPool5Vault {
         entropy: [u8; 32],
     ) -> Result<(dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmPublic, Vec<u8>), String> {
         use dreggference_wire::evm_joinsplit::{prove_with_entropy, verify_with_schedule};
-        for input in &mut witness.inputs {
-            input.sk_spend = *self.custody.sk_spend();
-            input.guardian_policy_root = self.guardian_policy_root;
-        }
+        self.fill_evm_credentials(&mut witness);
         let (statement, proof) = prove_with_entropy(&witness, schedule, entropy)?;
         if !verify_with_schedule(&statement, &proof, schedule) {
             return Err("EVM JoinSplit self-check failed".into());
@@ -641,10 +662,7 @@ impl WasmPool5Vault {
         schedule: dreggference_wire::evm_joinsplit::Schedule,
         entropy: [u8; 32],
     ) -> Result<(dreggference_wire::pool5_joinsplit_evm::Pool5JoinSplitEvmPublic, Vec<u8>), String> {
-        for input in &mut witness.inputs {
-            input.sk_spend = *self.custody.sk_spend();
-            input.guardian_policy_root = self.guardian_policy_root;
-        }
+        self.fill_evm_credentials(&mut witness);
         dreggference_wire::evm_joinsplit::prove_row_lab(&witness, schedule, entropy)
     }
 
