@@ -727,6 +727,9 @@ pub fn verify_umem_chain(
 }
 
 #[cfg(test)]
+mod cutclaim;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::hidden::harness::{self, Cheat};
