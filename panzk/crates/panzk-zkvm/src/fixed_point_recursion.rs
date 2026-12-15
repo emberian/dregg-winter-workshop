@@ -200,7 +200,7 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     let book = experimental.as_deref().unwrap_or(book);
     let base = SemVmProgram::from_lean_book_bytes(book)?;
     #[cfg(test)]
-    if experimental.is_some() && base.name() != "fixed_point_with_leaf_opening" {
+    if experimental.is_some() && !matches!(base.name(), "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings" | "fixed_point_with_upgrade_opening") {
         return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
     }
     let wired = attach_fixed_point_channel(base)?;
@@ -1076,7 +1076,19 @@ impl ClosedFixedPointRecursiveProver {
         check_steps(steps, budget)?;
         if chain_transitions {
             if let Some(Leaf { statement: st, pre_state: a, post_state: b, .. }) = children.last() {
-                if (st.entry_region, st.arg0, st.arg1) != (0,0,0)
+                let expected_entry = (0, 0, 0);
+                #[cfg(test)]
+                let expected_entry = if self_prog.name() == "fixed_point_with_upgrade_opening" {
+                    if steps != 1 || leaf_book != *crate::zolean::zklean_semvm_program().book_digest()
+                        || st.pre_root != *a
+                    {
+                        return Err(DagPcdError::StatementMismatch("reflected upgrade leaf"));
+                    }
+                    (15, 10, crate::zolean::UpgradeCode::FLOOR_CODE.pack_cmd(true))
+                } else {
+                    expected_entry
+                };
+                if (st.entry_region, st.arg0, st.arg1) != expected_entry
                     || st.settled_root != ts12([a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]]) {
                     return Err(DagPcdError::StatementMismatch("leaf must settle the transition endpoints"));
                 }
@@ -1195,11 +1207,17 @@ impl ClosedFixedPointRecursiveProver {
                         });
                     }
                     FixedPointChildInput::Recursive { child_fixed_point, vp_settled_root } => {
-                        let trace = self_prog.verify_zk_and_record(
-                            &child_fixed_point.statement,
-                            profile,
-                            &child_fixed_point.zk_proof,
-                        )?;
+                        let statement = &child_fixed_point.statement;
+                        let proof = &child_fixed_point.zk_proof;
+                        #[cfg(test)]
+                        let inline = chain_transitions && self_prog.name() == "fixed_point_with_both_openings";
+                        #[cfg(not(test))]
+                        let inline = false;
+                        let trace = if inline {
+                            self_prog.record_zk_child(statement, profile, proof, #[cfg(test)] inline_pcs_dir())?
+                        } else {
+                            self_prog.verify_zk_and_record(statement, profile, proof)?
+                        };
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
                                 return Err(DagPcdError::StatementMismatch(
@@ -1460,29 +1478,58 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
         #[cfg(test)]
-        eprintln!("fp children={} host_openings={} twist={} absorbed={} draws={} arena_words={} recursive_sources={} leaf_sources={}",
-            children.len(), child_entries.len(), child_entries.iter().filter(|c| c.twist_trace.is_some()).count(),
+        eprintln!("fp children={} host_openings={} guest_openings={} twist={} absorbed={} draws={} arena_words={} recursive_sources={} leaf_sources={}",
+            children.len(), child_entries.iter().filter(|c| c.trace.pcs_view.is_none()).count(),
+            child_entries.iter().filter(|c| c.trace.pcs_view.is_some()).count(),
+            child_entries.iter().filter(|c| c.twist_trace.is_some()).count(),
             tap.absorbed.len(), tap.squeezed.len(), arena.len(),
             child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>(),
             recorded_groups.iter().map(|g| g.summary.num_source_claims).sum::<usize>()
                 - child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>());
         #[cfg(test)]
         if steps > 0 && inline_pcs_dir().is_some() {
-            let last = 2 * arena[9] as usize + 36 * (children.len() - 1);
-            let batch = 2 * arena[last + 34] as usize;
-            let vp = 2 * arena[batch + 11] as usize;
-            // Change bank digest, opening proof lane, or base alignment.
-            for word in [vp - 1, vp + 13, batch + 11] {
+            for (i, child) in child_entries.iter().enumerate() {
+                let desc = 2 * arena[9] as usize + 36 * i;
+                let batch = 2 * arena[desc + 34] as usize;
+                let vp = 2 * arena[batch + 11] as usize;
+                if child.is_recursive && self_prog.name() == "fixed_point_with_leaf_opening" {
+                    assert_eq!(vp, 0);
+                    continue;
+                }
+                assert!(vp >= 4);
+                // Change the final c2 in the actual bank view. The tail
+                // relation must fail before this child's PCS entry runs.
+                let masks = tap.absorbed[child.trace.a_uniform_off + 2] as usize;
+                let view = &child.trace.pcs_view.as_ref().unwrap().1;
+                let last = vp + view.len() - 65 - (masks & 1);
                 let mut changed = arena.clone();
-                changed[word] ^= 1;
+                changed[last] ^= 1;
                 let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
-                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "inline PCS word {word}");
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "child {i} batch tail");
+                let previous: usize = child_entries[..i].iter().filter(|c| c.trace.pcs_view.is_some())
+                    .map(|c| c.trace.uniform_plan.params.bit_vars).sum();
+                assert_eq!(bad.activation_counts.last(), Some(&(previous + 1)));
+                // Perturb each role independently.
+                for word in [vp - 1, vp + 13, batch + 11] {
+                    let mut changed = arena.clone();
+                    changed[word] ^= 1;
+                    let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                    assert_eq!(bad.statement.outcome, SemOutcome::Trap, "child {i} PCS word {word}");
+                }
             }
         }
+        #[cfg(test)]
+        let guest_start = std::time::Instant::now();
         let exec = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena)?;
         #[cfg(test)]
         if inline_pcs_dir().is_some() {
-            eprintln!("inline PCS arena={} activations={:?}", exec.arena_words.len(), exec.activation_counts);
+            eprintln!("inline PCS arena={} activations={:?} elapsed={:?}",
+                exec.arena_words.len(), exec.activation_counts, guest_start.elapsed());
+            if exec.statement.outcome == SemOutcome::Ok {
+                let slots = self_prog.zk_mask_slots(&exec)?.iter().map(|c| c.slots).sum::<usize>();
+                let layout = self_prog.zk_layout(&exec)?;
+                eprintln!("inline PCS data_words={} cop_slots={slots}", layout.committed_data_bits() / 64);
+            }
         }
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(DagPcdError::ComplianceTrap(
@@ -1513,7 +1560,15 @@ impl ClosedFixedPointRecursiveProver {
         }
         let step_entropy = fresh_zk_seed(b"panzk-zkvm/fixed-point/prove-zk/v1", caller_entropy)
             .map_err(|e| DagPcdError::Entropy(e.to_string()))?;
+        #[cfg(test)]
+        let prove_start = std::time::Instant::now();
         let zk_proof = self_prog.prove_zk(&exec, profile, step_entropy)?;
+        #[cfg(test)]
+        if inline_pcs_dir().is_some() {
+            let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
+            eprintln!("inline PCS parent bits={} opening={} prove={:?}",
+                op.batch.rounds.len(), zk_proof.opening.byte_len(), prove_start.elapsed());
+        }
 
         Ok((
             ClosedFixedPointProof {
@@ -1636,3 +1691,8 @@ impl ClosedFixedPointRecursiveProver {
         Ok(())
     }
 }
+
+
+#[cfg(test)]
+#[path = "fp_upgrade.rs"]
+mod upgrade;

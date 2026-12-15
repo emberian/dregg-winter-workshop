@@ -346,7 +346,9 @@ pub fn fold_bus_port_commits(ports: &[ZoleanBusPort]) -> [u64; 6] {
     acc
 }
 
-fn compute_zolean_roots(
+/// Public arguments of the final Zolean settlement hash. A recursive
+/// verifier can pin these two halves without the private proof DAG.
+pub(crate) fn zolean_frontier(
     env_root: &BinDigest,
     bus_acc: [u64; 6],
     goal_hash: &BinDigest,
@@ -361,6 +363,16 @@ fn compute_zolean_roots(
     let bp = ts12([p[0], p[1], p[2], p[3], bus_acc[0], bus_acc[1], bus_acc[2], bus_acc[3]]);
     let bind_pre = ts12([bp[0], bp[1], bp[2], bp[3], bus_acc[4], bus_acc[5], env_depth, 0]);
     let bind_goal = ts12([DOM_ZOLEAN_GOAL, gh[0], gh[1], gh[2], gh[3], gh[4], gh[5], mode_flag]);
+    (bind_pre, bind_goal)
+}
+
+fn compute_zolean_roots(
+    env_root: &BinDigest,
+    bus_acc: [u64; 6],
+    goal_hash: &BinDigest,
+    mode_flag: u64,
+) -> ([u64; 4], [u64; 4]) {
+    let (bind_pre, bind_goal) = zolean_frontier(env_root, bus_acc, goal_hash, mode_flag);
     let settled = ts12([
         bind_pre[0],
         bind_pre[1],

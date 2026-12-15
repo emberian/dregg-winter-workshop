@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Exercise a registered SemVM book with a fresh process per append and decision."""
+import argparse
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("books", type=Path, help="directory emitted by FpPcs --inline or --upgrade")
+    parser.add_argument("binary", type=Path, help="panzk-zkvm library test executable")
+    parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--upgrade", action="store_true", help="wrap the reflected zkLean upgrade instead of the width regression")
+    args = parser.parse_args()
+    if args.steps < 2:
+        parser.error("need at least one predecessor and a leaf")
+    books = args.books.resolve()
+    work = Path(tempfile.mkdtemp(prefix="recursive-guest-", dir=books))
+    print(f"Reports and receipts in {work}", flush=True)
+    cold = work / "cold"
+    cold.mkdir()
+    shutil.copyfile(books / "fp_with_leaf.sembook", cold / "fp_with_leaf.sembook")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DWW_FP_", "DREGG_APPEND_", "DREGG_WEIGHT_BOOK"))}
+    env["DSIG_THREADS"] = "2"
+
+    def run(case, label, **settings):
+        path = work / (label + ".log")
+        with path.open("x") as output:
+            result = subprocess.run(
+                [args.binary.resolve(), "--ignored", "--exact", case, "--nocapture", "--test-threads=1"],
+                env={**env, **settings}, stdout=output, stderr=subprocess.STDOUT)
+        text = path.read_text()
+        if result.returncode or "test result: ok. 1 passed" not in text:
+            raise SystemExit(f"{path} failed\n{text[-2400:]}")
+        return text
+
+    if args.upgrade:
+        case = "fixed_point_recursion::upgrade::"
+        for name, inputs, registry in [
+            ("produce", work, {}),
+            ("wrap", work, {"DWW_FP_PCS_INLINE": books}),
+            ("reopen", cold, {"DWW_FP_PCS_INLINE": cold}),
+        ]:
+            text = run(case + name, name, DWW_UPGRADE_DIR=inputs, **registry)
+            if name == "wrap":
+                if "fp children=1 host_openings=0 guest_openings=1" not in text:
+                    raise SystemExit("expected the guest to check the zkLean opening")
+                shutil.copyfile(work / "upgrade.fp", cold / "upgrade.fp")
+            print("\n".join(re.findall(r"(?:reflected )?UpgradeFloor .*|inline PCS (?:parent|data_words).*", text)), flush=True)
+        return
+
+    root = work / "root"
+    for n in range(1, args.steps + 1):
+        text = run("fixed_point_wire::chain_tests::append_in_new_process", f"step{n}",
+                   DREGG_APPEND_PATH=root, DREGG_APPEND_STEP=str(n), DWW_FP_PCS_INLINE=books)
+        count = min(n, 2)
+        if f"fp children={count} host_openings=0 guest_openings={count} " not in text:
+            raise SystemExit(f"unexpected child placement at step {n}")
+        root.with_suffix(".next").replace(root)
+        size = root.stat().st_size
+        shutil.copyfile(root, work / f"receipt{n}")
+        if f"append {n} public receipt {size} B" not in text:
+            raise SystemExit("receipt size mismatch")
+        result = run("sem_vm::query_tests::fp_pcs::reopen_inline_counter_receipt", f"cold{n}",
+                     DWW_FP_PCS_RECEIPT=root, DWW_FP_PCS_INLINE=cold, DWW_FP_PCS_STEPS=str(n))
+        summary = re.findall(r"inline PCS (?:parent|data_words).*|inline counter .*", text + result)
+        print(f"step {n}   " + "   ".join(summary), flush=True)
+    run("sem_vm::query_tests::fp_pcs::reopen_inline_counter_receipt", "other-book",
+        DWW_FP_PCS_RECEIPT=root, DWW_FP_PCS_STEPS=str(args.steps))
+    print("Default book rejected the experimental receipt.")
+
+
+if __name__ == "__main__":
+    main()

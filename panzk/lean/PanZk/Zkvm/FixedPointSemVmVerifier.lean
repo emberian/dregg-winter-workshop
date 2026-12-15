@@ -267,16 +267,23 @@ def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
   let _ ← SP.arg0
   SP.arg1
 
-/-- Optional registered opening subprogram. Given chain mode, recursive
-flag, subarena pointer, ordinary opening digest and current VP accumulator,
-check the extra obligation and return the extended accumulator. -/
-abbrev OpeningCheck := Nat → Nat → Nat → (Nat × Nat × Nat × Nat) → List Nat → SP (List Nat)
+/-- Verifier-derived transcript and layout inputs for a registered child opening. -/
+structure OpeningView where
+  mode : Nat
+  recursive : Nat
+  bits : Nat
+  padBits : Nat
+  masks : Nat
+  rhoCell : Nat
+  base : Nat
+
+abbrev OpeningCheck := OpeningView → (Nat × Nat × Nat × Nat) → List Nat → SP (List Nat)
 
 set_option maxRecDepth 4096 in
 /-- Region 3 (`fp_child_plan_row`, `ncarry = 25`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
-def fpChildPlanRowWith (opening : Option OpeningCheck) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
+def fpChildPlanRowWith (opening : Option OpeningCheck) (upgradeCmd : Option Nat := none) : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 25 do
   let one ← SP.const 1#64; let z ← SP.const 0#64; let two ← SP.const 2#64
   let selfId ← SP.const 3#64; let spId ← SP.const 2#64
   let cpId ← SP.const 4#64; let sinkId ← SP.const 7#64
@@ -491,10 +498,22 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) : SemSrc := SP.regionC 3 
   let isStep ← SP.ltu one steps
   let wantRec ← SP.and isFirst isStep
   let badShape ← SP.xor wantRec recMask
-  let badCount ← SP.mux recMask
-    (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
-    (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
-      ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
+  -- The ordinary transition ABI and the reflected zkLean upgrade
+  -- have different entry points. The registered book selects one.
+  let badCount ← match upgradeCmd with
+    | none => do
+      SP.mux recMask
+        (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
+        (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
+          ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
+    | some cmd => do
+      -- One reflected theorem. Its output is H(bindPre, bindGoal).
+      -- Check the entry tuple and bindPre as well as this digest.
+      SP.trapIf (← neqWords [chainMode, steps] [one, one])
+      orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
+        ← neqWords ((stHdr.drop 13).take 4) cPre,
+        ← neqWords [childEntry, childArg0, childArg1]
+          [← SP.const 15#64, ← SP.const 10#64, ← SP.const (BitVec.ofNat 64 cmd)]]
   let badMode ← SP.mux sequential (← SP.or badShape badCount) (← SP.neZero childSteps)
   let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords frontPost cPre)
   let nextPre ← (List.range 4).mapM fun k => SP.mux isFirst (cPre.getD k z) (frontPre.getD k z)
@@ -511,7 +530,10 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) : SemSrc := SP.regionC 3 
   let ordinaryAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
   let nextVpAcc ← match opening with
     | none => pure ordinaryAcc
-    | some check => check chainMode isRec (batch.getD 11 z) (od0,od1,od2,od3) ordinaryAcc
+    | some check =>
+      check
+        ⟨chainMode, isRec, bitVars, padBits, uw.getD 2 z, rhoCell, batch.getD 11 z⟩
+        (od0,od1,od2,od3) ordinaryAcc
   let nextCops ← SP.add cumCops childCops
   let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nChildren; let fin ← SP.isZero more
   SP.trapIf (← SP.and fin (← neqWords [nextRec] [nRec]))

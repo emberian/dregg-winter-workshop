@@ -1,6 +1,193 @@
-# A child opening inside the recursive SemVM proof
+# Checking recursive openings in the SemVM guest
 
-The experimental 28-region book extends the 13-region fixed-point
+The main workload is a zkLean proof of an upgrade. A separate
+four-step counter tests whether the verifier can consume its own opening
+under one registration. The standard 13-region verifier remains unchanged.
+Both experimental routes use the fixed-point counter's Qrom148 budget.
+
+## Reflected zkLean upgrade
+
+The [demo](../../panzk/crates/panzk-zkvm/src/fp_upgrade.rs) wraps the
+[UpgradeFloor theorem](../../panzk/lean/PanZk/ZkLean/UpgradeFloor.lean).
+The reflected command changes iterative spending to batched spending.
+The approved goal requires refinement and liveness. In particular a live
+tab can expire with its budget intact, and spending from a positive
+balance decrements it. This is a proof experiment. It installs no code.
+
+The first process parses 6,149 facts, reflects the upgrade in zkLean
+and writes a real hiding certificate. The next process receives just
+the certificate, registered programs and plans. It reconstructs the
+public statement from the pinned environment, empty port list, approved
+goal and reflected mode. The two halves of the Zolean settlement hash
+are already suitable frontier values. A 35-region parent fixes entry
+15, header cell 10 and command 67,174,913. It checks the pre-root and
+the settlement hash and runs the q31 opening guest. The third process
+reopens the public parent with the verifier registration and the embedded
+zkLean book, without the child, its DAG or its opening plans. Changing
+the final goal byte or switching to ordinary theorem mode failed.
+
+| Stage | Observation |
+|---|---:|
+| Child proof including Zolean serialization | 906,136 B in 27.16 s |
+| Child opening payload | 623,864 B |
+| Host preflight / prefix and advice / matrix work | 7.8 / 55.7 / 6.9 ms |
+| Valid guest execution | 361 ms |
+| Parent committed data | 15,415,568 words |
+| Parent proof generation | 31.51 s |
+| Parent opening payload | 624,392 B |
+| Parent DRGFP002 with 28 matrix groups | 1,484,312 B |
+| Cold decision including registry | 406 ms |
+
+The independently registered book is 4,389,167 bytes. The q31 parent
+uses 20,571 mask slots versus 7,027 in the child. Both openings use
+the same width but this registration only accepts one reflected leaf.
+Wrapping increases the complete receipt by 578,176 bytes. The experiment
+exercises the opening, transcript and frontier obligations below. It
+does not replace the original upgrade gate's full certificate check.
+
+Use the emitter and test executable from the reproduction instructions
+below. The runner creates independent producer, wrapper and receiver
+processes and prints the location of the receipts and their logs.
+
+```sh
+"$D/emit-fp-pcs" --upgrade "$D/upgrade"
+scripts/check-recursive-guest --upgrade "$D/upgrade" "$TEST_BINARY"
+```
+
+## Which child work moved in the sequential book
+
+* The first step has one q20 leaf opening. Later steps require a predecessor
+  followed by a leaf. The child row selects exactly one relocated verifier
+  using the checked role and transcript bit width. Each route binds the
+  full parameter digest, ordinary opening statement and bank digest.
+  An unregistered predecessor width cannot fall back to a native opening.
+* The [append harness](../../panzk/crates/panzk-zkvm/src/fixed_point_wire.rs)
+  decodes the prior receipt in the combined experiment and compares the
+  expected step count and endpoints. It does not first verify its proof.
+  The prover checks public pins and matrix claims, verifies the hidden
+  coprocessor prefix natively, and constructs both sets of opening advice.
+  During recording it skips the native PCS suffix for each guest route.
+  Preparing transcript views and fold advice still costs host work.
+* The [shared tail region](../../panzk/lean/PanZk/Zkvm/FpPcs.lean)
+  reads the actual packed coefficients used in the PCS. It locates the
+  header via the selected opening's own field-advice pointer. The count
+  must equal the child transcript's mask count and the pad width must
+  equal the route's. The last 2n slots belong to the n ClaimBatch rounds.
+  Going backwards, with output scale s and authenticated challenge r,
+  the row requires c₀ = s and c₂ = sr + sr², then passes sr to the
+  preceding round. This works at r = 0 and r = 1. The first scale read
+  is the last c₀. Its zero status must match λ since earlier queries
+  precede ClaimBatch. Its precise exponent remains to be derived.
+* Each enabled role is tested separately. A changed last c₂ must trap
+  in the first reverse row for that child, before hashing its bank.
+  Additional tests change the bank digest, opening lane and relocation
+  alignment. The verifier checks a fresh receipt without the producer's
+  Arena, opening plans or earlier receipts.
+
+The parent still needs constraints for the complete hidden coprocessor
+algebra, logical matrix queries and bank derivation. Sharing work across
+openings requires a joint hiding analysis including the published shape.
+These results measure guest execution for a particular registered chain.
+They do not establish arbitrary-depth induction.
+
+## How far the parent recurred
+
+A single 14,714,405-byte verifier registration handled four successive
+producers. Each successor used only the preceding public receipt, the
+new transition and the registered programs and plans. Each cold process
+checked the canonical round trip, count and endpoints. The default
+registration refused the final receipt. qN means N bit variables, not N
+sampled positions. Timings are single local observations with two workers.
+The tests used a scoped rustc test build with optimization level one and
+warm Cargo test dependencies. Guest milliseconds time one valid SemVM
+execution. Parent proving excludes child production and host preparation.
+Cold verification includes registry setup. Proof size varies with openings.
+
+| Step | Guest openings | Parent | Tiled words | Guest ms | Prove s | Opening B | Complete B | Cold ms |
+|---:|---|---|---:|---:|---:|---:|---:|---:|
+| 1 | q20 | q28 | 2,342,157 | 44 | 2.69 | 455,568 | 1,110,640 | 744 |
+| 2 | q28, q20 | q31 | 23,303,146 | 314 | 20.84 | 624,408 | 1,764,880 | 849 |
+| 3 | q31, q20 | q32 | 41,921,086 | 487 | 40.82 | 699,128 | 1,885,960 | 785 |
+| 4 | q32, q20 | q32 | 42,242,210 | 605 | 40.79 | 689,784 | 1,878,256 | 783 |
+
+A fresh leaf-only control including the reverse check cost 1,228,752 B
+at step two with 5,884,472 tiled words. Adding the predecessor route
+and its controls cost 536,128 B more here. At step four the host spent
+11 ms on public preflight, 142 ms on prefix verification, recording and
+opening advice, and 1.3 ms on matrices. Its two input opening objects
+totalled 804,424 B. The guest checked 104 final bank slots in 52 rows.
+
+Step four consumed 29,310 predecessor slots and produced 29,351 slots.
+The q32 placement has 7,930,206 data words of slack on this trace.
+The width repeated once. This is neither a fixed byte length nor a bound
+for all challenge paths. Crossing 32,768 bank rows would double that
+region's ordinary lane class.
+
+## Plan for the next guest
+
+1. **Reduce the bank first.** The step-four profile charges 26,028,032
+   words to the two slot regions and their Arena pointers, followed by
+   7,323,648 for the duplex and its pointers. Together they use 79% of
+   the layout. The reverse check itself takes 8,320 words with pointers.
+   Derive the sparse query order and exact λ powers per family. Generate
+   coefficients at their consumers, retaining a checked accumulator for
+   overlapping slots. Compare to the native sparse query including zeros
+   and pad crossings. A first performance experiment can factor common
+   equality products across five adjacent limbs, splitting at carries.
+   Keep the complete bank commitment until the replacement binds every
+   coefficient and its order.
+2. **Price a closed envelope.** Price the worst-case merged paths,
+   transcript calls, physical Arena, all mask slots and the layout of
+   the verifier that consumes that same envelope. Require the next shape
+   to fit before optimizing any one trace. Repeating a disabled suffix
+   needs the same checked placement in producer and verifier. Compare
+   complete receipts and powers of two crossed, including the new
+   obligations from step one.
+3. **Move from a line to a proof DAG.** Use the [HOL linker](math-linker.md)
+   as the reference. Bind each imported sequent to a previously checked
+   exported conclusion under the same theory. Prove a projection and a
+   join, then test a diamond with one common lemma. A visited set on the
+   host cannot justify skipping verification in the guest. Authenticate
+   the set, the import edges and a decreasing rank, and charge once per
+   distinct checked interface. Distinguish reusable mathematical facts
+   from single-use Lair effects. Anchorcall and Powercall policy still
+   owns authorization, effect identity and settlement.
+4. **Establish the induction statement.** Relate the guest checker to
+   actual accepted child verification including the transcript grammar,
+   every hidden equation, matrix points, bank and opening. Prove the
+   base and recursive cases with an explicit remaining assumption set
+   and a composition budget. Require the same statement and an independent
+   joint hiding argument before replacing native checks in an application.
+
+## Reproduce the combined experiment
+
+Use the compiled test executable printed by Cargo. The emitter writes a
+single registered book and per-width transcript and query plans. Keep the
+book fixed across steps. The harness creates a new directory for its logs,
+receipts and a cold copy of the book. It checks one fresh verifier per step
+and requires the default registry to reject the last experimental receipt.
+
+```sh
+export DSIG_THREADS=2 LEAN_NUM_THREADS=2
+D=$(mktemp -d /tmp/fp-guest.XXXXXXXX)
+panzk/lean/PanZk/Zkvm/FpPcsEmit.sh "$D"
+"$D/emit-fp-pcs" --inline "$D" 20 190 28/187 31/186 32/186
+cargo test --offline --locked -j2 -p panzk-zkvm --no-default-features --lib --no-run \
+  --message-format=json > "$D/build.jsonl"
+TEST_BINARY=$(python3 -c 'import json,sys
+print(next(x["executable"] for x in map(json.loads,sys.stdin)
+    if x.get("executable") and x["target"]["name"]=="panzk_zkvm" and x["profile"]["test"]))' < "$D/build.jsonl")
+scripts/check-recursive-guest "$D" "$TEST_BINARY" --steps 4
+```
+
+Use [the shape profiler](../../scripts/profile-recursive-shape) on each
+step log with `--books "$D"` to price the active regions and next bank.
+The registry, query schedule and protocol profile must be chosen by the
+verifier independently of the receipt.
+
+## Earlier leaf-only control
+
+The original experimental 28-region book extends the 13-region fixed-point
 verifier with a complete one-claim, Qrom148 uniform opening verifier for
 the counter leaf. One producer created the base receipt, another process
 verified it and appended a transition, and a third reopened the public
@@ -109,7 +296,7 @@ The q30 opening execution succeeded. These observations cover two
 successive shapes and give no general capacity bound. Arena sizes and
 proof lengths vary with sampled paths.
 
-## Reproduction
+## Reproduce the standalone and leaf controls
 
 On the workshop Mac with a warm `panzk-zkvm-emit` response file,
 run under the workshop Lean and Cargo locks. The [emitter
