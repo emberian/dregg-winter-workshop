@@ -1,0 +1,74 @@
+# Market log · 15 December 2026
+
+[Forelog](#forelog) · [Horizonlog](#horizonlog) · [Aftlog](#aftlog) · [Backlog](#backlog) · [99 open checks](market-backlog-dec15.md)
+
+## Forelog
+
+The buyer can now persist a private transfer before closing a paid worker lease. The [controller](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/policy.rs) rechecks the last settled call, active delegation and successor expiry on retry. The [recovery path](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/client_resume/transfer.rs) checks both buyer journals and completes only missing writes. An already linked successor keeps its paid progress. The donor can redeliver its last voucher.
+
+The immediate operational question is what survives when the buyer disappears too. Extend the [service example](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) to run the buyer and controller in separate processes. Kill the controller between receipt resolution and private record publication. Restore with only declared durable inputs. Compare the token sequence, per-lease billing frontier, claim receipts and final spendable balances with an uninterrupted purchase.
+
+Keep the private transfer until recovery finishes. Its accepted tokens reveal part of the prompt history. Journal authentication detects a changed record. It cannot recover a lost file or distinguish a complete rollback to older internally consistent files. Retain an independent current head and the original controller receipt.
+
+## Horizonlog
+
+Three investments look worthwhile across the workshop.
+
+1. **Recover the operation from the participant who applied it.** A payment outbox, a court receipt upload and an anonymous deposit each need an operation reference before dispatch and a way to observe the outcome independently. The [worker guide](http-worker-recovery.md) describes the current recovery inputs. Use the same interruption schedule in all three. Keep disputed, confirmed and unknown results distinct.
+2. **Make the next verifier the test oracle.** Compare canonical bytes, claims, the next challenge and unspent obligations. The [SemVM probe](../../panzk/crates/panzk-zkvm/examples/profile_sem_deferred.rs) exposed a real difference between eager and deferred opening encodings. Both now pass for Merged and CanopyPaths. Before adopting a cheaper representation, require that the next participant can still finish the original job independently.
+3. **Price reuse at the point of use.** The optional BF16 prover holds prepared trees and Freivalds rows. In five local runs, median extraction for 32 three-column queries fell from 358 ms to 0.298 ms. The outputs matched byte for byte. The only current Rust callers found for this opener were tests. Measure demand, retained memory, preparation and whole-token costs on a paying workload before enabling retention broadly. Keep single-use work cheap.
+
+### Where the other workshops meet this one
+
+The [proof journal](proof-log.md) can record two independently valid successors of one payment state. The market needs to choose which one consumed a particular allowance. Use two valid transfers from the same paid prefix to different successors. Allow either to win the first durable link, then require recovery in either order to preserve that choice. The current single-writer [test](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/successor_tests.rs) covers competing preparations. An independent controller replica needs an authoritative ordering mechanism before it can offer the same guarantee.
+
+The [settlement experiment](solana/FORELOG.md) adds a second requirement. Even a correctly ordered debit is incomplete for the recipient until they can spend its output. Give a replacement watcher the public settlement evidence and the worker a separate private opening. Stop the buyer, retire the original mirror and require the worker to find and spend exactly its earned output. Price the independent exit together with the original proof.
+
+## Aftlog
+
+### Reproduction
+
+The [funded exercise](funded-inference.md#what-is-auctioned) uses local worker processes, a synthetic model and actual cryptographic checks. With a matching test-profile build, run both controls from the workshop root.
+
+```sh
+DSIG_THREADS=2 cargo build --profile test --locked --offline -j2 -p dreggference-sdk --example service_network
+for tier in Everyday80 Standard128
+do
+  env -u DREGG_BONSAI_2B_GGUF DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_AUCTION_TIER="$tier" target/debug/examples/service_network --synthetic || exit 1
+done
+```
+
+The tier selects the auction control. The program checks the handoff itself, then a separate process replays the work against independently supplied job and payout expectations.
+
+### Review results
+
+The [first review](review-cycle.md) led to 282 open items. A later full-file reading contributed 66 more. Thirty-four assignments covered all 348, with coordination for shared sources and separate integration checks. Multiple IDs can refer to the same repair.
+
+The [remaining checks](market-backlog-dec15.md) include one implementation repair, 25 tests, 11 proofs, 32 measurements, 29 design choices and one uncertain interpretation. Of the other leads, reviewers marked 241 resolved and dismissed eight. Resolved includes new implementations, checks and corrected claims. The totals do not imply 241 independent defects or a complete integration run.
+
+Of the first round's 66 proposed fixes, 65 were marked resolved. R041-2 became a design problem. A theorem export carries a proposition hash. The DAG payment consumer expects an epoch, cumulative value, state tag and history accumulator. Passing a missing environment alone cannot supply the economic transition. Require an explicit checked conversion or keep the consumers separate.
+
+The local notebook at `output/kimi-review-1215/blitz/index.html` includes the original questions and decisions. With the local assignments present, `scripts/review-cycle --followup output/kimi-review-1215/fresh/review.json` verifies the two source sets and regenerates the queue data. It checks assignment identity, coverage and nonempty explanations. It cannot judge the evidence.
+
+| Participant | Observed result | Evidence boundary |
+| --- | --- | --- |
+| Buyer and workers | The [successor test](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/successor_tests.rs) recovered interrupted writes, refused competing transfers and audited the paid sequence. A restart at payment six preserved the prior debit. | 61 selected node tests passed in a direct Rust build on persvati. Warm dependencies and synthetic model fixtures. |
+| Client and court | The first integrated test rejected an honest response. The raw column tree and signed Dispute58 tree differed. The corrected path passed both the clock regression and TCP receipt test. The onion payment evidence reached a standalone court. | Five CLI tests and one standalone onion test passed. The deployed bonded court remains a separate target. |
+| Operator and wallet | Seven daemon tests passed, including interrupted WIBE deposit, overlapping discovery, and final confirmation handling. Twelve SDK library tests, seven named invoice, discovery, watcher and delivery cases and three fiat/onion cases passed. | Local state and scripted confirmations. Direct Rust builds used current participant sources with warm dependencies. Other participants' code continues to change. |
+| Browser | TypeScript passed. Offline tests exercised lock during pending writes, stale slots, lost replies, new browser processes and memo eviction. | The uncertain swap marker lasts within a tab across reload. No public submissions. |
+| Host | 47 selected tests passed, including restart, staged payouts, occupancy and deferred encodings. Fuel spent 9 now fails a declared ceiling of 8. One sample measured 103,232 payload bytes plus 584 framing bytes. | Direct Rust checks with warm dependencies. Nine unrelated tests needed unavailable tamper helpers and were omitted from that isolated build. |
+| Proof producers | Twenty-two slab cases, 30 lattice and binary-field cases and 40 field and wire cases passed on hbox. Six out-of-range expression rows previously emitted by Lean are now refused. | Scoped host comparisons and Lean controls. No claim of global refinement or deployed SBF parity. |
+
+The [norm experiment](../foundations/norm-batch.md) also changed the decision. For an admissible all-4 witness and ideal independent ternary entries, the [integer checker](../../scripts/check-norm-batch.py) bounds honest rejection above 2⁻¹⁰⁷ at the original threshold and above 2⁻⁸⁴ at the tighter one. A uniform 128-bit completeness claim would be false under those assumptions. This is a statement about the rejection of honest witnesses, separate from soundness.
+
+## Backlog
+
+| Priority | Next experiment | Passing result |
+| --- | --- | --- |
+| 1 | Restart after an uncertain WIBE deposit. Reconcile the private pending ledger against independently observed chain state. | A confirmed deposit restores exactly one note. A definite refusal restores the old state. Unknown remains pending without resubmission. |
+| 2 | Recover a controller and a delegated waiter after the owner goes offline and the grant changes. | The old worker can collect earned value, no stale grant buys a new token, the buyer recovers the remainder and a sibling can still progress. |
+| 3 | Bind group and global model commitments in a joint native and C++ receipt fixture. | Both implementations agree on each declared commitment and reject substitution. Preserve existing model arithmetic. |
+| 4 | Run the pinned SBF cases and generated verifier dispatch tests. | The original artifacts accept the intended transition, reject a changed one, and preserve payer recovery on restart. |
+| 5 | Measure registered 2B paid throughput and aggregate memory for shared proofs. | Compare identical inputs and outputs, include setup and communication, and report buyer, worker and verifier costs separately. |
+
+The [cost atlas](../map/workshop-costs.html) now has 135 scenarios. The direct Plonky3 rows include root publication once. Older rows with missing publication evidence remain separate. These experimental local measurements do not establish a production privacy profile.
