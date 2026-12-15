@@ -2,14 +2,36 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## Which openings can disappear?
+
+Before fusing two stages, identify what must be fixed before the next challenge, who retains the witness, and who can proceed if that prover disappears. An early commitment can support a later opening. A root alone cannot answer a fresh query. [Questions H and I](foundations/questions-for-gemini.md#6-when-can-we-defer-a-decision-across-independent-provers) apply this to independent payers and ordered VM execution.
+
+| Workload | What we have | Next discriminating measurement |
+|---|---|---|
+| [RV64](notes/rv64-ordered-events.md) | Three existing hash ports expose each memory transition. The test pins the expected store and reload. | Join the ports to Twist and count the table growth against the cost of five openings. |
+| [Auditor holding a model](notes/replay-costs.md) | The opt-in DRGRPLY1 codec saved 124 KiB across two steps. Weight openings still cost about 90% of the next-token receipt. | Price one local weight evaluation against replaying that token directly and against batching the same layer across jobs. HTTP and CLI defaults are unchanged. |
+| [Private spend](notes/veil-hiding.md) | Two small fixed-coin tests match the joint algebraic view. | Show the mask translation across the full spend and earlier claim batch before relying on the new opening. |
+| [Interchain fill](notes/fill-finality.md) | The test registrar supplies a root. The fill and the root publication are separate events. | Authenticate both receipts against a pinned block and derive the settlement statement. Separately authenticate the block. |
+
 ## Inference as an ongoing computation
 
+* [Open inference](notes/nonlinear-replay.md). Omitting SiLU changed 1,019 of 1,024 quantized down-projection inputs in a one-layer fixture. Both bundles passed the five matrix checks. Portable replay with the agreed local model caught the first differing tensor. Next, bind the nonlinear program, quantization and carried state alongside the weights in the job request.
+* [Confidential retention](notes/nonlinear-confidential.md). For Algebraic3 use dual features with off-diagonal weights 2 and 1. [Lean](../hfhss/lean/Hfhss/QuadraticAttention.lean) proves the polynomial identity before truncation. Recompute any dense history made with the rounded symmetric features. Keeping 32 rows of factors instead of dense coefficients costs 129× less logical storage in the model. Time the two private products, truncation and gate before choosing a flush policy.
+* [One-server nonlinear FHE](notes/nonlinear-fhe.md). Two encrypted polynomial layers and one decryption worked at smoke-test parameters. This mixer changes the model. For stock [softmax](notes/softmax-buckets.md) the private bucket method has a numerical feasibility test. Price the full-width selection, division and verification together.
 * [Questions for Gemini](foundations/questions-for-gemini.md) gives the self-contained mathematical brief. [Confidential inference](notes/stream-equations.md) follows the encryption, packing recurrence, sketch and client state. [Public inference](notes/public-inference-equations.md) distinguishes replay from isolated matrix proofs.
 * [Sparse receipts and online state](notes/sparse-stream-batch.md). With at most h missing layers per token, assign each token a polynomial vanishing exactly at its holes. This yields at most h+1 terminal dots. Lean proves the contraction and the one-hole weights. The arithmetic has run on two real encrypted rows in opposite arrival orders across two layers. Old response bytes are unnecessary for those fixed moments. The accumulator still needs keys and public maps. Public proof, private routing and encrypted nonlinear steps remain open.
 * [Which scores need a worker?](notes/projection-dimension.md) A small quadratic demo can cache 168 B before authentication. That moves computation to the client. The output contract and privacy of model weights determine whether this is useful.
 * [Paid relay](notes/payword-collection.md) recovered 100 metered reconnects after restarting its registry and collected once for 845,000 lamports net on LiteSVM. A separate test carried a paid encrypted projection. The role demos in the web lab exercise worker selection, encrypted projection and tab collection separately.
 
+## Who must be able to continue independently?
+
+* [Native settlement](notes/native-turn.md). A loopback client checked four encrypted projections, released three ticks and recovered payment on a second Spined daemon. The client checks answers and the daemon checks vouchers. Test a restarting worker too. Reconcile the verifier's zero start in `dregg-tab/src/vault.rs` with an already-paid prefix and the node's billing offset before changing how journals replay.
+* [Interchain](notes/interchain-status.md). Both escrow lanes honored a timely solver fill during a pending refund and the recipient recovered the note. This uses two domains on one test EVM, a trusted registrar and a clear witness. Replace the registrar with authenticated destination finality and test the Solana leg.
+* [SemVM and UMEM](notes/rv64-boundary.md). The caller now pins initial RAM, boot inputs and program. Adjacent turns can open a precommitted intermediate snapshot together. [Ordered memory events](foundations/semvm-cuts.md#where-rv64-can-actually-lose-an-opening) still need a proof linking each live interpreter access to its Twist cycle. Preserve the ability to hand off private state when a prover leaves.
+
 ## One private transfer
+
+[Security budgets](notes/seal-budgets.md) change which layout wins. At 19 draws and 32-byte digests Quarter wins by 2,504 expected bytes. At 56 draws and 48-byte digests the row experiment wins by 4,884. These comparisons hold sampling fixed, without certifying either schedule. [Scope of the lower bounds](notes/succinctness-scope.md) explains which costs depend on the construction.
 
 Depth 16, two inputs and three outputs. The same native spend statement and 21,672 bytes of circuit messages in both runs. The experimental opening is gated by `row-lab`. The wallet and vault have no new acceptance path.
 

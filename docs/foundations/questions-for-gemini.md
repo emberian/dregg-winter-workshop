@@ -83,6 +83,30 @@ The 87,248-byte proof contains 21,672 B of circuit messages, 30,480 B of Merkle 
 
 **Question F.** Can we replace exact local recovery with a test of a global relation on *valid masked executions*? For instance can a first commitment encode several correlated oracles, then use fresh challenges to certify a projected statement with fewer authenticated symbols, while preserving the joint mask distribution? Price the new oracle and every root, include response values and sibling bytes, and say what happens to proof time. A previously tried mixing of bit-lane and word-bank queries exposed an extra bank measurement. A hiding argument must cover everything visible together, including pads used by earlier rounds.
 
+## 5. Which inputs can a continuing verifier derive?
+
+The [security comparison](../notes/seal-budgets.md) changes the optimum. In the Quarter family, 19 draws and 32-byte hashes would give 54,099 B versus 56,603 B for our new rows. With 56 draws and 48-byte hashes the preference reverses. The smaller budget matches only SEAL's classical query-error term. Its P100T paper gives 104.72 bits after summing classical errors. Our conditional 128-bit residual is evaluated at 2⁶⁴ quantum oracle queries. A universal factor of three misses both the error models and the fixed cost of the projection. The [complexity results](../notes/succinctness-scope.md) leave room for other proof families.
+
+Here is a specific alternative to counting independent roots. For a model holder let
+
+$$
+ (x_i,s_{i+1}) = R_i(s_i,y_{<i}),\qquad y_i=W_i x_i.
+$$
+
+Each deterministic replay function includes the graph edges, quantization and nonlinear arithmetic. An auditor with the initial state can reconstruct every input from earlier outputs, then check the original matrix proofs against those inputs. [Removing SiLU](../notes/nonlinear-replay.md) changed 1,019 of 1,024 quantized inputs even though every matrix multiplication was valid. Simply aggregating the matrix proofs would have preserved the omission.
+
+**Question G.** For an auditor with only commitments to the model and state, can we fuse the relation for a gate, rotation and row quantizer directly with the next matrix sumcheck? In the first instance fix the gate to a publicly specified integer table. Include the row maximum, zero rows, signs, ties, clipping and the scale used after the product. Can one avoid committing the quantized vector independently, including at a randomly chosen audit point? Show which data must be fixed before that point is sampled. Price the first token, steady state and handoff to a new auditor separately. Replacing floating-point SiLU with a table defines a different job unless equivalence is established.
+
+## 6. When can we defer a decision across independent provers?
+
+The broader suspension proposal is the one we most want to understand. In a single closed computation we can move the commitment boundary before sampling challenges. Once Alice goes offline with the only witness to a root, deferring its opening could make eventual settlement impossible. Conversely, a commitment can be fixed early and opened later if the opening information survives. Independent roots also leave room to batch algebra even when each needs authentication.
+
+**Question H.** Consider two private transitions $R(s_0,w_A,s_1)$ and $R(s_1,w_B,s_2)$, with independent owners. Alice sends one message before Bob chooses his transaction and leaves permanently. Bob must verify the incoming right, continue, and be able to settle without revealing either private witness. A third party should verify a single final receipt from $s_0$ to $s_2$. What is the smallest object Alice can hand over that supports a terminal challenge chosen after Bob's transaction? Identify who holds the opening witness at each step, what binds it to the unique intermediate state, and which party can choose to abort. Price the handoff as well as the final proof. Compare the best construction to two complete local proofs with a recursive wrapper, including what must survive for recovery.
+
+We can instantiate the same question with [two UMEM turns](../notes/rv64-boundary.md), with a [payment the recipient can spend independently](../notes/cut-and-recovery.md), or with an [encrypted job followed by collection](../notes/native-turn.md). A solver paid across chains also needs [evidence of the remote event](../notes/fill-finality.md). Folding a prover-supplied digest leaves that obligation open.
+
+**Question I.** In [RV64](../notes/rv64-ordered-events.md), the interpreter already hashes each actual load and store. Twist checks memory evolution. Can a single hiding commitment serve both, with the checked hash transitions routed into an ordered prefix of the memory rows? Account for inactive rows, uncalled lanes, repeated calls, the seed and both ends of the chain. Compare a multiset check plus digest continuity against explicit instruction and substep indices. Include the cost if the larger table crosses a power of two. A mechanism which also binds a VM call to an external coprocessor's exact input and output would be particularly valuable.
+
 ## Requested reply
 
 Pick the two strongest leads. For each give a mathematical statement, a diagram or sequence of who knows what before each challenge, one small worked instance, a falsifiable cost model and the smallest experiment that could change your recommendation. Name the assumption your construction removes, and the new one it introduces. An impossibility argument is valuable if it tells us which assumption to relax. Separately identify any win that works only for a native Dregg validator, only for Ethereum or Solana, or only for a client with a cache.
