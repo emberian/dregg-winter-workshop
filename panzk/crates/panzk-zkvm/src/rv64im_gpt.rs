@@ -2047,6 +2047,15 @@ mod tests {
         assert_eq!(trace.final_a0, expected_a0);
         assert_eq!(trace.final_regs[11], expected_a1);
         assert_eq!(trace.final_ram[2], q);
+        // Independent fixture specification. The final RAM image alone would
+        // be identical if the guest skipped the load after the store.
+        let [d, pc, a, z] = [DOM_RV64_RAM_EV, text_vaddr, 42_000, 0];
+        let store = ts12([d, pc, a, z, 1, 1, 16, q]);
+        let [s0, s1, s2, s3] = store;
+        let after_load = ts12([s0, s1, s2, s3, 1, 0, 16, q]);
+        assert_ne!(after_load, store);
+        assert_eq!(trace.final_ev_acc, after_load);
+        assert_eq!(cert.final_ev_acc, after_load);
 
         let tv = std::time::Instant::now();
         verify_rv64_elf_gpt_mmap_zk(&cert, &expected)
