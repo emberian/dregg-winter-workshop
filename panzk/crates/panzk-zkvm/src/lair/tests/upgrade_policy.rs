@@ -1,15 +1,20 @@
 //! Receiver-local rules for one escrow optimization. The class floor stays the pinned
 //! Lean interface. Each Lair chooses its extra obligations independently.
 
-use crate::bushel_host::{Digest50, FloorChecker, table_digest};
+use crate::bushel_host::{Digest50, FloorChecker, digest50, table_digest};
 use crate::floor_checker::{
     MethodShape, ZkHolFloor, ZkHolFloorChecker, ZkLeanFloor, ZkLeanFloorChecker, table_naming,
+    zklean_floor_digest,
 };
 use crate::zolean::{UpgradeAct, UpgradeCode};
 
 // UpgradeFloor.Op in constructor order: spend, expire, spendN. Table digests also
 // commit to order and both flags, which the underlying floor theorems don't specify.
 pub(super) const METHODS: &[MethodShape] = &[(0, false, false), (1, true, false), (2, false, true)];
+pub(super) const MIN_DROP: u64 = 8;
+pub(super) const MAX_NEW_MEASURE: u64 = 1;
+const METER_BUDGET: u64 = 13;
+const METER_K: u64 = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Requirement {
@@ -31,6 +36,7 @@ pub(super) fn bundle(lean: &[u8], hol: Option<&[u8]>) -> Vec<u8> {
 struct Program {
     vk: Digest50,
     code: UpgradeCode,
+    statement: Digest50,
 }
 
 impl Program {
@@ -44,6 +50,7 @@ impl Program {
         Self {
             vk: table_digest(&table),
             code,
+            statement: zklean_floor_digest(&floor.env.env_root, &s.goal_hash),
         }
     }
 
@@ -116,6 +123,12 @@ pub(super) struct UpgradePolicy {
     hol_vk: Digest50,
 }
 
+impl Clone for UpgradePolicy {
+    fn clone(&self) -> Self {
+        Self::new(self.requirement)
+    }
+}
+
 impl UpgradePolicy {
     pub(super) fn new(requirement: Requirement) -> Self {
         let floor = ZkLeanFloor::upgrade_gate().unwrap();
@@ -139,6 +152,42 @@ impl UpgradePolicy {
             hol_floor,
             hol_vk,
         }
+    }
+
+    /// Recompute from local configuration when reopening a checkpoint. The v1
+    /// interpretation includes the reflection and HOL bridge rules above, the
+    /// ordered preservation theorem and the live spendN constructor meter.
+    /// The checkpoint must still authenticate the actual class and payment terms.
+    pub(super) fn commitment(&self) -> Digest50 {
+        let requirement = match self.requirement {
+            Requirement::Lean => 1,
+            Requirement::Both => 2,
+            Requirement::HolWithBatch => 3,
+            Requirement::Refuse => 4,
+        };
+        // Lean statement and HOL floor digests include the verifier book,
+        // environment or theory root and goal. The Lean interface omits these.
+        digest50(
+            b"lair.funded-upgrade.policy.v1",
+            &[
+                &[requirement],
+                &[self.lean.profile().id(), self.hol.profile().id()],
+                b"padded-uniform-qrom128",
+                &self.approved_floor,
+                &self.iter.statement,
+                &self.iter.code.pack_cmd(false).to_le_bytes(),
+                &self.iter.vk,
+                &self.batch.statement,
+                &self.batch.code.pack_cmd(false).to_le_bytes(),
+                &self.batch.vk,
+                &self.hol_floor,
+                &self.hol_vk,
+                &METER_BUDGET.to_le_bytes(),
+                &METER_K.to_le_bytes(),
+                &MIN_DROP.to_le_bytes(),
+                &MAX_NEW_MEASURE.to_le_bytes(),
+            ],
+        )
     }
 
     fn program(&self, vk: &Digest50) -> Option<Program> {
@@ -208,7 +257,7 @@ impl FloorChecker for UpgradePolicy {
         let Some(p) = self.program(vk) else {
             return u64::MAX;
         };
-        u64::try_from(p.eval(false, 13, 2, 8).unwrap().1).unwrap()
+        u64::try_from(p.eval(false, METER_BUDGET, 2, METER_K).unwrap().1).unwrap()
     }
 
     fn check_preserves(&self, old: &Digest50, new: &Digest50, _cert: &[u8]) -> bool {
@@ -217,6 +266,22 @@ impl FloorChecker for UpgradePolicy {
         // saturating subtraction on all budgets and batch sizes. Neither floor
         // certificate by itself establishes this stronger equality.
         old == &self.iter.vk && new == &self.batch.vk
+    }
+}
+
+#[test]
+fn checkpoint_pins_receiver_policy() {
+    let mut commitments = std::collections::BTreeSet::new();
+    for requirement in [
+        Requirement::Lean,
+        Requirement::Both,
+        Requirement::HolWithBatch,
+        Requirement::Refuse,
+    ] {
+        let policy = UpgradePolicy::new(requirement);
+        let expected = policy.commitment();
+        assert_eq!(policy.clone().commitment(), expected);
+        assert!(commitments.insert(expected));
     }
 }
 

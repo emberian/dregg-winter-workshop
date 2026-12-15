@@ -1051,10 +1051,14 @@ impl EventStream {
         &self.events
     }
 
+    pub(crate) fn sequence_after_append(&self) -> Result<u64, SoonError> {
+        self.next_seq.checked_add(1).ok_or(SoonError::IdExhausted)
+    }
+
     /// Append a new event to the stream, advancing its hash chain monotonically.
     pub fn append(&mut self, era: u64, payload_words: [u64; 4]) -> Result<StreamEvent, SoonError> {
         let seq = self.next_seq;
-        let next = seq.checked_add(1).ok_or(SoonError::IdExhausted)?;
+        let next = self.sequence_after_append()?;
         let prev_head = self.head;
         let event_head = ts256_32(
             b"DRGLINK/STREAM/EVENT/v1",

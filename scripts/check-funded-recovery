@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Check recovery from the latest paid image in a fresh directory at every transition."""
+from pathlib import Path
+import argparse
+import shutil
+import subprocess
+import tempfile
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("test_binary", type=Path)
+    parser.add_argument("certificates", type=Path)
+    args = parser.parse_args()
+    runner = Path(__file__).resolve().with_name("check-funded-upgrade")
+
+    def run(store, *options, failure=None):
+        result = subprocess.run([runner, args.test_binary, "--restart", store, *options],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if failure is None:
+            if result.returncode:
+                raise SystemExit(result.stdout)
+            print(result.stdout, end="")
+        elif not result.returncode or failure not in result.stdout:
+            raise SystemExit(f"Expected {failure!r}, got {result.stdout!r}")
+        else:
+            print(f"Refused as expected — {failure}")
+
+    def latest(src, dest):
+        # No history, certificates, or proof objects cross this boundary.
+        (dest / "images").mkdir(parents=True)
+        pin = (src / "head").read_bytes()
+        if len(pin) != 33:
+            raise SystemExit("Expected a one-byte stage and 32-byte digest")
+        current = pin[1:].hex()
+        shutil.copyfile(src / "head", dest / "head")
+        image = dest / "images" / current
+        shutil.copyfile(src / "images" / current, image)
+        return image
+
+    with tempfile.TemporaryDirectory(prefix="paid-recovery-") as tmp:
+        initial, paid, delivered, spent = (Path(tmp) / name for name in
+                                           ("initial", "paid", "delivered", "spent"))
+        run(initial, "--certs", args.certificates, "--through", "2")
+        proof, = (initial / "images").glob("*.proof")
+        latest(initial, paid)
+        before = (paid / "head").read_bytes()
+        run(paid, failure="needs the retained parked proof")
+        if before != (paid / "head").read_bytes():
+            raise SystemExit("Missing proof advanced the trusted head")
+        shutil.copyfile(proof, paid / "images" / proof.name)
+        run(paid, "--through", "3")
+        latest(paid, delivered)
+        run(delivered, "--through", "4")
+        image = latest(delivered, spent)
+        run(spent)
+        data = image.read_bytes()
+        image.write_bytes(data[:-1] + bytes([1 ^ data[-1]]))
+        run(spent, failure="differs from the trusted pin")
+
+
+if __name__ == "__main__":
+    main()

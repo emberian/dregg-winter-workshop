@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run the three-Lair local rehearsal with independently produced Standard128 certificates."""
 import argparse
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -8,13 +9,130 @@ import subprocess
 import tempfile
 
 
+def commit_file(path, data):
+    # Single writer. A partial temporary file is never a published head.
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(f.name, path)
+    directory = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def pack_image(blobs, data, parked):
+    # Store large immutable evidence once. This representation never enters
+    # the proof or host wire format. The pin covers the expanded bytes.
+    if not parked.exists():
+        return b"F" + data
+    proof = parked.read_bytes()
+    if not proof or data.count(proof) != 1:
+        raise SystemExit("Expected exactly one embedded parked reply")
+    before, after = data.split(proof, 1)
+    key = hashlib.sha256(proof).digest()
+    obj = blobs / (key.hex() + ".proof")
+    if obj.exists():
+        if obj.read_bytes() != proof:
+            raise SystemExit("Parked proof does not match its digest")
+        print(f"Reused {len(proof):,} bytes of parked evidence")
+    else:
+        commit_file(obj, proof)
+    return b"P" + key + len(before).to_bytes(4, "little") + before + after
+
+
+def read_image(blobs, pin):
+    packed = (blobs / pin.hex()).read_bytes()
+    if packed[:1] == b"F":
+        data = packed[1:]
+    elif packed[:1] == b"P" and len(packed) >= 37:
+        key = packed[1:33]
+        at = int.from_bytes(packed[33:37], "little")
+        body = packed[37:]
+        try:
+            proof = (blobs / (key.hex() + ".proof")).read_bytes()
+        except FileNotFoundError:
+            raise SystemExit("Current checkpoint needs the retained parked proof") from None
+        if at > len(body) or hashlib.sha256(proof).digest() != key:
+            raise SystemExit("Invalid parked reply or offset")
+        data = body[:at] + proof + body[at:]
+    else:
+        raise SystemExit("Invalid recovery image")
+    if hashlib.sha256(data).digest() != pin:
+        raise SystemExit("Recovery image differs from the trusted pin")
+    return data
+
+
+def restart(exercise, certs, store, stop):
+    # Local trusted state is the small head, kept separately from the blobs.
+    # Copying or rolling back this entire directory defeats freshness.
+    import fcntl
+    store.mkdir(parents=True, exist_ok=True, mode=0o700)
+    blobs = store / "images"
+    blobs.mkdir(exist_ok=True, mode=0o700)
+    head = store / "head"
+    with (store / "writer.lock").open("ab") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if not head.exists() and any(blobs.iterdir()):
+            raise SystemExit("Missing trusted head. Refusing to infer the current image from storage.")
+        first, pin = 1, None
+        if head.exists():
+            tip = head.read_bytes()
+            if len(tip) != 33 or tip[0] not in range(1, 5):
+                raise SystemExit("Invalid trusted head")
+            first, pin = tip[0] + 1, tip[1:]
+            if stop < first:
+                raise SystemExit("Requested phase already committed")
+        print(f"Single-writer recovery directory {store}", flush=True)
+        # Each invocation receives only the current phase's inputs. Retain
+        # the preceding blob as a stale-image control, never as fallback.
+        phases = ["park", "install and pay", "deliver", "spend", "audit"]
+        previous = None
+        for stage in range(first, stop + 1):
+            print(f"Process {stage} — {phases[stage-1]}", flush=True)
+            with tempfile.TemporaryDirectory(prefix="upgrade-worker-") as tmp:
+                work = Path(tmp)
+                if pin is not None:
+                    (work / "pin").write_bytes(pin)
+                    current = read_image(blobs, pin)
+                    (work / "input").write_bytes(current)
+                    if previous is not None:
+                        (work / "stale").write_bytes(previous)
+                    previous = current
+                if stage <= 2 and certs is None:
+                    raise SystemExit("The first two stages require --certs or --producer")
+                if stage == 1:
+                    shutil.copyfile(certs / "genesis.cert", work / "genesis.cert")
+                if stage <= 2:
+                    shutil.copyfile(certs / "upgrade.cert", work / "upgrade.cert")
+                exercise("restart::resume", work, DWW_STAGE=str(stage))
+                if stage == 5:
+                    continue
+                data = (work / "output").read_bytes()
+                digest = hashlib.sha256(data).digest()
+                packed = pack_image(blobs, data, work / "parked")
+                commit_file(blobs / digest.hex(), packed)
+                if read_image(blobs, digest) != data:
+                    raise SystemExit("Incomplete recovery image")
+                commit_file(head, bytes([stage]) + digest)
+                pin = digest
+                print(f"Published {len(packed):,} byte image", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test_binary", type=Path, help="panzk-zkvm library test binary with full features")
-    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs = parser.add_mutually_exclusive_group()
     inputs.add_argument("--producer", type=Path, help="upgrade_producer example")
     inputs.add_argument("--certs", type=Path, help="reuse a directory from an earlier rehearsal")
+    parser.add_argument("--restart", type=Path, help="run the paid restart phases with this private state directory")
+    parser.add_argument("--through", type=int, choices=range(1, 6), default=5,
+                        help="stop after this restart phase, inclusive")
     args = parser.parse_args()
+    if not args.restart and args.through != 5:
+        parser.error("--through requires --restart")
     env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
     if args.producer:
         directory = Path(tempfile.mkdtemp(prefix="funded-upgrade-"))
@@ -22,18 +140,26 @@ def main():
         for role in ("genesis", "upgrade", "hol"):
             subprocess.run([args.producer.resolve(), role, directory / f"{role}.cert"],
                            env=env, check=True)
-    else:
+    elif args.certs:
         directory = args.certs.resolve()
-    def exercise(name, path):
+    elif args.restart:
+        directory = None
+    else:
+        parser.error("use --certs or --producer to start the rehearsal")
+
+    def exercise(name, path, **settings):
         case = f"lair::tests::funded_upgrade::{name}"
         result = subprocess.run([args.test_binary.resolve(), "--ignored", "--exact", case,
                                  "--nocapture", "--test-threads=1"], stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, text=True,
-                                env=dict(env, DWW_FUNDED_UPGRADE=str(path)))
+                                env=dict(env, DWW_FUNDED_UPGRADE=str(path), **settings))
         print(result.stdout, end="")
         if result.returncode or "test result: ok. 1 passed" not in result.stdout:
             raise SystemExit(f"{name} did not pass")
 
+    if args.restart:
+        restart(exercise, directory, args.restart, args.through)
+        return
     exercise("two_lairs_and_one_bounty", directory)
     # Only the original registration and the HOL certificate go to C.
     with tempfile.TemporaryDirectory(prefix="funded-local-bridge-") as tmp:

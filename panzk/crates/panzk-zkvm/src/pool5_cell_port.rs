@@ -44,6 +44,8 @@ use crate::residual_membrane::{
     verify_semdsl_membrane_fill_with_mode,
 };
 
+mod snapshot;
+
 /// Canonical `DRGLINK/BUS/v1` schema ID (`"P5CELL\x00\x01"`), matching Lean
 /// `PanZk.Bushel.Pool5CellBridge.schemaPool5CellPortV1`.
 pub const SCHEMA_POOL5_CELL_VALUE_PORT_V1: u64 = 0x5035_4345_4C4C_0001;
@@ -1147,6 +1149,20 @@ impl UnifiedPool5CellLedger {
         in_witnesses: &[Pool5NoteSpendInput],
         bus_salt: &[u8; 32],
     ) -> Result<Pool5CellPortReceipt, Pool5CellPortError> {
+        let (receipt, commit) = self.prepare_cell_port_turn(port, authorized_turn, in_witnesses, bus_salt)?;
+        commit();
+        Ok(receipt)
+    }
+
+    /// The exclusive borrow holds the verified pre-state until the caller
+    /// commits. Dropping the closure abandons every staged change.
+    pub(crate) fn prepare_cell_port_turn<'a>(
+        &'a mut self,
+        port: &Pool5CellValuePort,
+        authorized_turn: &AuthorizedCellTurn,
+        in_witnesses: &[Pool5NoteSpendInput],
+        bus_salt: &[u8; 32],
+    ) -> Result<(Pool5CellPortReceipt, impl FnOnce() + use<'a>), Pool5CellPortError> {
         if !ct_eq_32(&port.pool_scope, &self.pool_scope) {
             return Err(Pool5CellPortError::BusCommit48Mismatch);
         }
@@ -1292,41 +1308,9 @@ impl UnifiedPool5CellLedger {
             new_pool_root = root_after;
         }
 
-        // 7. Commit atomically (all checks & staging succeeded!).
+        // 7. Compute the exact receipt before the caller signs it.
         let seq = self.journal.len() as u64;
-        for &nf in &port.in_nullifiers {
-            self.spent_nullifiers.insert(nf);
-        }
-        for &cm in &port.out_commitments {
-            self.existing_commitments.insert(cm);
-        }
-        self.pool_tree = staged_tree;
-        if !minted_leaves.is_empty() && self.known_roots_set.insert(new_pool_root) {
-            self.known_roots.push(new_pool_root);
-        }
-        self.pool_supply = staged_supply;
-        if let Some(c) = self.cells.get_mut(&port.cell_id) {
-            c.umem_root = port.post_state_commit;
-            c.balances = staged_cell_balances;
-        }
-
-        let mut jbuf = Vec::with_capacity(
-            POOL5_CELL_JOURNAL_DOMAIN.len() + 32 + 8 + 16 + 100 + 48 + 32,
-        );
-        jbuf.extend_from_slice(POOL5_CELL_JOURNAL_DOMAIN);
-        jbuf.extend_from_slice(&self.journal_head);
-        jbuf.extend_from_slice(&seq.to_le_bytes());
-        jbuf.extend_from_slice(&port.cell_id.0.to_le_bytes());
-        jbuf.extend_from_slice(&port.cell_id.1.to_le_bytes());
-        jbuf.extend_from_slice(&port.pre_state_commit);
-        jbuf.extend_from_slice(&port.post_state_commit);
-        jbuf.extend_from_slice(&port.bus_commit48);
-        jbuf.extend_from_slice(&new_pool_root);
-        let mut next_head = [0u8; 32];
-        turboshake256(&jbuf, 0x1F, &mut next_head);
-        self.journal_head = next_head;
-
-        let receipt = Pool5CellPortReceipt {
+        let mut receipt = Pool5CellPortReceipt {
             seq,
             cell_id: port.cell_id,
             pre_state_commit: port.pre_state_commit,
@@ -1336,10 +1320,50 @@ impl UnifiedPool5CellLedger {
             minted_leaves,
             new_pool_root,
             pool_leg_deltas,
-            journal_head: next_head,
+            journal_head: [0; 32],
         };
-        self.journal.push(receipt.clone());
-        Ok(receipt)
+        self.seal_receipt(&mut receipt);
+        let record = receipt.clone();
+        Ok((receipt, move || {
+            for &nf in &record.spent_nullifiers {
+                self.spent_nullifiers.insert(nf);
+            }
+            for &(_, cm) in &record.minted_leaves {
+                self.existing_commitments.insert(cm);
+            }
+            self.pool_tree = staged_tree;
+            if !record.minted_leaves.is_empty() && self.known_roots_set.insert(new_pool_root) {
+                self.known_roots.push(new_pool_root);
+            }
+            self.pool_supply = staged_supply;
+            let c = self.cells.get_mut(&record.cell_id).expect("registered cell under exclusive borrow");
+            c.umem_root = record.post_state_commit;
+            c.balances = staged_cell_balances;
+            self.journal_head = record.journal_head;
+            self.journal.push(record);
+        }))
+    }
+
+    fn seal_receipt(&self, receipt: &mut Pool5CellPortReceipt) {
+        let mut jbuf = Vec::with_capacity(
+            POOL5_CELL_JOURNAL_DOMAIN.len() + 32 + 8 + 16 + 100 + 48 + 32,
+        );
+        jbuf.extend_from_slice(POOL5_CELL_JOURNAL_DOMAIN);
+        jbuf.extend_from_slice(&self.journal_head);
+        jbuf.extend_from_slice(&receipt.seq.to_le_bytes());
+        jbuf.extend_from_slice(&receipt.cell_id.0.to_le_bytes());
+        jbuf.extend_from_slice(&receipt.cell_id.1.to_le_bytes());
+        jbuf.extend_from_slice(&receipt.pre_state_commit);
+        jbuf.extend_from_slice(&receipt.post_state_commit);
+        jbuf.extend_from_slice(&receipt.bus_commit48);
+        jbuf.extend_from_slice(&receipt.new_pool_root);
+        turboshake256(&jbuf, 0x1F, &mut receipt.journal_head);
+    }
+
+    fn append_receipt(&mut self, mut receipt: Pool5CellPortReceipt) {
+        self.seal_receipt(&mut receipt);
+        self.journal_head = receipt.journal_head;
+        self.journal.push(receipt);
     }
 }
 
@@ -1548,6 +1572,7 @@ mod tests {
             .deposit_shielded_note(alice_note_0, &dep_rcpt_0)
             .expect("deposit Alice 1,000 note");
         assert_eq!(ledger.pool_supply(asset_usdc) + u128::from(cell.balance), 1_000);
+        let funded = ledger.clone();
 
         // -----------------------------------------------------------------------------------------
         // TURN 1: Escrow Cell receives 600 from Alice's 1,000 DRGPOOL5 note, mutates its Umem
@@ -1608,6 +1633,38 @@ mod tests {
             "Turn 1 global value must remain exactly 1,000"
         );
         assert!(ledger.is_nullifier_spent(&port_1.in_nullifiers[0]));
+
+        // Resume from a public checkpoint with the original deposit consumed
+        // and the escrow available for the next payout.
+        let bytes = ledger.checkpoint_bytes(&funded).unwrap();
+        let pin = UnifiedPool5CellLedger::checkpoint_digest(&bytes);
+        let restore = UnifiedPool5CellLedger::restore_checkpoint;
+        ledger = restore(&funded, &bytes, pin).unwrap();
+        assert_eq!(ledger.checkpoint_bytes(&funded).unwrap(), bytes);
+        assert_eq!(ledger.cell_balance(cell_id, asset_usdc), 600);
+        assert_eq!(ledger.pool_supply(asset_usdc), 400);
+        assert!(ledger.is_nullifier_spent(&port_1.in_nullifiers[0]));
+        assert_eq!(
+            ledger.deposit_shielded_note(alice_note_0, &dep_rcpt_0),
+            Err(Pool5CellPortError::DepositReceiptReplayed)
+        );
+        let mut changed = bytes.clone();
+        changed[bytes.len() / 2] ^= 1;
+        assert!(restore(&funded, &changed, pin).is_err());
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(restore(&funded, &extra, UnifiedPool5CellLedger::checkpoint_digest(&extra)).is_err());
+        let mut wrong = funded.clone();
+        wrong.register_cell(
+            cell_id,
+            pre_r1,
+            CellAuthorityPolicy::MlDsa44Key(anchor_signer.public_key()),
+        );
+        assert!(restore(&wrong, &bytes, pin).is_err());
+        assert!(ledger.checkpoint_bytes(&wrong).is_err());
+        let mut remapped = funded.clone();
+        remapped.registry_mut().register(1, [2; 32]).unwrap();
+        assert!(restore(&remapped, &bytes, pin).is_err());
 
         // -----------------------------------------------------------------------------------------
         // TURN 2: Escrow Cell mutates its Umem state (bal: 600 -> 150, seq: 1 -> 2, delta = +450)
@@ -1758,6 +1815,15 @@ mod tests {
         );
         assert_eq!(ledger.journal().len(), 3);
         assert_eq!(ledger.cell_root(cell_id), Some(cell.root()));
+        let final_bytes = ledger.checkpoint_bytes(&funded).unwrap();
+        let final_pin = UnifiedPool5CellLedger::checkpoint_digest(&final_bytes);
+        assert!(restore(&funded, &bytes, final_pin).is_err());
+        let recovered = restore(&funded, &final_bytes, final_pin).unwrap();
+        assert_eq!(recovered.journal(), ledger.journal());
+        assert_eq!(recovered.known_roots(), ledger.known_roots());
+        assert_eq!(recovered.cell_balance(cell_id, asset_usdc), 200);
+        assert_eq!(recovered.pool_supply(asset_usdc), 800);
+        assert_eq!(recovered.pool_tree().opening(1), ledger.pool_tree().opening(1));
     }
 
     #[test]
