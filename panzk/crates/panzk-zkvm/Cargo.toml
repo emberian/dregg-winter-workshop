@@ -42,6 +42,8 @@ qsag-cred = { path = "../../../qsag/crates/qsag-cred" }
 panzk-zkvm = { path = ".", default-features = false, features = ["deterministic-testing"] }
 
 [features]
+# Compiled Lean zkLean and zkHOL witness folds. Native hosts with the pinned Lean toolchain.
+lean-native = []
 policy-spend = ["full", "dreggference-wire/evm-proof"]
 default = ["full", "cap-fold"]
 # Full native feature set (PoUW/spine/BushelHost/zkTLS/dark-batch); disable via

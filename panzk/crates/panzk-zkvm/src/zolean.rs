@@ -6,6 +6,11 @@
 //! * `zklean_semvm.sembook` (24 narrow regions `R_0..R_23`, compiled by `SemReg.compile`);
 //! * `zkhol_semvm.sembook` (12 universal rule-hiding HOL regions `R_0..R_11`, compiled by `SemReg.compile`).
 
+#[cfg(feature = "lean-native")]
+mod lean_ffi;
+#[cfg(feature = "lean-native")]
+mod native;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
@@ -1855,6 +1860,14 @@ impl ZoleanWitness {
     }
 
     fn certify_levels(&self) -> Result<Vec<CertLevel>, ZoleanError> {
+        #[cfg(feature = "lean-native")]
+        { native::levels(self) }
+        #[cfg(not(feature = "lean-native"))]
+        { self.certify_levels_rust() }
+    }
+
+    #[cfg(any(test, not(feature = "lean-native")))]
+    fn certify_levels_rust(&self) -> Result<Vec<CertLevel>, ZoleanError> {
         let mut out: Vec<CertLevel> = Vec::with_capacity(self.levels.len());
         for (idx, &k) in self.levels.iter().enumerate() {
             let enc = encode_level_node(k, |u| {
@@ -1888,6 +1901,14 @@ impl ZoleanWitness {
     }
 
     fn certify_exprs(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
+        #[cfg(feature = "lean-native")]
+        { native::exprs(self, lvls) }
+        #[cfg(not(feature = "lean-native"))]
+        { self.certify_exprs_rust(lvls) }
+    }
+
+    #[cfg(any(test, not(feature = "lean-native")))]
+    fn certify_exprs_rust(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
         let mut out: Vec<CertExpr> = Vec::with_capacity(self.exprs.len());
         for (idx, &k) in self.exprs.iter().enumerate() {
             let enc = encode_expr_node(
@@ -3895,6 +3916,14 @@ pub struct HolTheory {
 }
 
 pub fn hol_node_sem_hash(ar: &[HolNode]) -> Vec<[u64; 4]> {
+    #[cfg(feature = "lean-native")]
+    { native::hol(ar) }
+    #[cfg(not(feature = "lean-native"))]
+    { hol_node_sem_hash_rust(ar) }
+}
+
+#[cfg(any(test, not(feature = "lean-native")))]
+fn hol_node_sem_hash_rust(ar: &[HolNode]) -> Vec<[u64; 4]> {
     let mut hashes: Vec<[u64; 4]> = Vec::with_capacity(ar.len());
     for n in ar {
         let tag = n.tag as u64;
@@ -3932,7 +3961,10 @@ pub fn hol_node_sem_hash(ar: &[HolNode]) -> Vec<[u64; 4]> {
 }
 
 pub fn hol_sequent_hash48(ar: &[HolNode], hyps: u32, concl: u32) -> BinDigest {
-    let sem = hol_node_sem_hash(ar);
+    sequent_from_hashes(&hol_node_sem_hash(ar), hyps, concl)
+}
+
+fn sequent_from_hashes(sem: &[[u64; 4]], hyps: u32, concl: u32) -> BinDigest {
     let hs = sem[hyps as usize];
     let cs = sem[concl as usize];
     let lo = ts12([hs[0], hs[1], hs[2], hs[3], cs[0], cs[1], cs[2], cs[3]]);
@@ -3964,7 +3996,15 @@ pub fn hash_hol_tables(tb: &HolTables) -> BinDigest {
 
 impl HolTheory {
     pub fn from_dag(dag: &HolDag) -> Self {
+        Self::from_hashes(dag, &hol_node_sem_hash(&dag.w.ar))
+    }
+
+    pub(crate) fn with_goal(dag: &HolDag, hyps: u32, concl: u32) -> (Self, BinDigest) {
         let sem = hol_node_sem_hash(&dag.w.ar);
+        (Self::from_hashes(dag, &sem), sequent_from_hashes(&sem, hyps, concl))
+    }
+
+    fn from_hashes(dag: &HolDag, sem: &[[u64; 4]]) -> Self {
         let axiom_seq_hashes: Vec<[u64; 4]> = dag
             .axs
             .iter()
@@ -4331,7 +4371,7 @@ pub fn execute_hol_semvm_with_bus(
     ar.words[bw_off + 29] = sort_ptrs;
 
     let t_step = &dag.steps[target_step_idx];
-    let goal_hash48 = hol_sequent_hash48(&dag.w.ar, t_step.hyps, t_step.concl);
+    let goal_hash48 = sequent_from_hashes(&sem, t_step.hyps, t_step.concl);
 
     let tr_w = digest48_to_words(&theory.theory_root);
     let gh_w = digest48_to_words(&goal_hash48);
