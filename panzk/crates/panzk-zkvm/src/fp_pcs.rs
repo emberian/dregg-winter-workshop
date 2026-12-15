@@ -1,6 +1,7 @@
 //! Differential harness for the bank-aware, bound SemVM opening book.
 //! DWW_FP_PCS_DIR points at locally emitted q{bit_vars}.{sembook,txplan,qpplan}.
 //! Executed before the native PCS suffix. No proof words are logged.
+//! See docs/notes/fp-pcs.md for the opt-in proof run and artifact generation.
 use super::*;
 use dsig_binfield::pcs::{WordClaim, uniform::UniformPlan};
 use dsig_slab::zk::ZkUniformOpening;
@@ -37,6 +38,12 @@ pub(crate) fn check(
     if std::env::var_os("DWW_FP_PCS_BITS").is_some_and(|b| b != p.bit_vars.to_string().as_str()) {
         return;
     }
+    assert_eq!(p.target, BinTarget::Qrom148);
+    assert_eq!(plan.uniform_rows, 16);
+    assert_eq!(
+        plan.pad_bits,
+        (p.queries + 2).next_power_of_two().ilog2() as usize
+    );
     let bank = bank.expect("expected nonempty bank for this child");
     let prog =
         SemVmProgram::from_lean_book_bytes(&std::fs::read(stem.with_extension("sembook")).unwrap())
@@ -106,6 +113,38 @@ pub(crate) fn check(
     );
     assert_eq!(execution.statement.outcome, SemOutcome::Ok);
     assert_eq!(execution.statement.settled_root, expected);
+    let shape = prog.compute_shape(&execution, true, false);
+    let layout = prog
+        .build_zk_systems_and_layout(&shape, false)
+        .unwrap()
+        .layout;
+    eprintln!(
+        "opening verifier layout words={} committed_vars={}",
+        layout.words(),
+        layout.committed_vars()
+    );
+    if std::env::var_os("DWW_FP_PCS_PROVE").is_some_and(|s| s == "1") {
+        dsig_field::duplex::without_duplex_tap(|| {
+            let profile = opening.profile;
+            let start = std::time::Instant::now();
+            let proof = prog.prove_zk(&execution, profile, [67; 32]).unwrap();
+            let prove = start.elapsed();
+            let bytes = proof.to_bytes();
+            let decoded = SemVmZkProof::from_bytes(&bytes).unwrap();
+            assert_eq!(decoded.to_bytes(), bytes);
+            let start = std::time::Instant::now();
+            prog.verify_zk(&execution.statement, profile, &decoded)
+                .unwrap();
+            eprintln!(
+                "opening verifier proof={} B prove={prove:?} verify={:?}",
+                bytes.len(),
+                start.elapsed()
+            );
+            let mut changed = execution.statement.clone();
+            changed.settled_root[0] ^= 1;
+            assert!(prog.verify_zk(&changed, profile, &decoded).is_err());
+        });
+    }
     drop(execution);
     for index in [end, end + 6, end + 12, end + 13] {
         words[index] ^= 1;
