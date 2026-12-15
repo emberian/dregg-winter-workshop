@@ -393,24 +393,24 @@ fn keccak_zk_system(kind: HashSpongeKind) -> &'static WordSystem {
     base
 }
 
-fn fill_keccak_zk_witness(kind: HashSpongeKind, msgs: &[[u64; 8]]) -> Vec<u64> {
+/// Stream each message straight into the padded slot that the slab will prove.
+/// Neither the message batch nor a second 512/1024-word-per-lane trace is needed.
+fn fill_keccak_zk_witness(kind: HashSpongeKind, words: &mut [u64], msgs: impl ExactSizeIterator<Item = [u64; 8]>) {
     let rounds = kind.rounds();
-    let (_, stride_vars) = keccak_zk_instance(kind);
-    let mut words = vec![0u64; msgs.len() << stride_vars];
-    for (inst, &msg) in msgs.iter().enumerate() {
-        let base = inst << stride_vars;
+    let (used, stride_vars) = keccak_zk_instance(kind);
+    assert_eq!(words.len(), msgs.len() << stride_vars);
+    for (slot, msg) in words.chunks_exact_mut(1 << stride_vars).zip(msgs) {
         let mut st: KeccakState = [0u64; 25];
         st[..8].copy_from_slice(&msg);
         st[8] = kind.domain_byte() as u64;
         st[16] = 1u64 << 63;
-        words[base..base + 25].copy_from_slice(&st);
-        for r_idx in 0..rounds {
-            keccak_round(&mut st, RC[24 - rounds + r_idx]);
-            let off = base + (r_idx + 1) * 25;
-            words[off..off + 25].copy_from_slice(&st);
+        slot[..25].copy_from_slice(&st);
+        for (dst, &rc) in slot[25..used].chunks_exact_mut(25).zip(&RC[24 - rounds..]) {
+            keccak_round(&mut st, rc);
+            dst.copy_from_slice(&st);
         }
+        slot[used..].fill(0);
     }
-    words
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -3387,12 +3387,12 @@ impl SemVmProgram {
             let rseg = layout.id(&format!("r{}", c.region)).ok_or_else(|| SemVmError::Layout("missing region seg".into()))?;
             let lane_words = 1usize << r.system.transparent_word_vars();
             let in_words = &r.aligned_ports[c.port].val_words[..8];
-            let base = layout.word_range(rseg).start;
-            let msgs: Vec<[u64; 8]> = (0..1usize << c.lane_vars)
-                .map(|u| core::array::from_fn(|i| words[base + u * lane_words + in_words[i]]))
-                .collect();
             let co = self.companion_zk_co(layout, c)?;
-            words[layout.word_range(co.seg)].copy_from_slice(&fill_keccak_zk_witness(self.hash_kind, &msgs));
+            let [source, dest] = words.get_disjoint_mut([layout.word_range(rseg), layout.word_range(co.seg)])
+                .map_err(|_| SemVmError::Layout("invalid companion or region range".into()))?;
+            let msgs = (0..1usize << c.lane_vars)
+                .map(|u| core::array::from_fn(|i| source[u * lane_words + in_words[i]]));
+            fill_keccak_zk_witness(self.hash_kind, dest, msgs);
             cos.push(co);
         }
         Ok(cos)
@@ -3447,11 +3447,10 @@ impl SemVmProgram {
                 unreachable!("filtered to aligned hashes")
             };
             let base = layout.word_range(rseg).start;
-            let ins: Vec<Vec<u64>> = (0..1usize << c.lane_vars)
-                .map(|u| in_words.iter().map(|&w| words[base + u * lane_words + w]).collect())
-                .collect();
             let co = self.companion_co(layout, &c)?;
-            let msgs: Vec<Vec<u8>> = ins.iter().map(|m| HashSpongeKind::pack_msg_bytes(core::array::from_fn(|i| m[i]))).collect();
+            let msgs: Vec<Vec<u8>> = (0..1usize << c.lane_vars)
+                .map(|u| HashSpongeKind::pack_msg_bytes(core::array::from_fn(|i| words[base + u * lane_words + in_words[i]])))
+                .collect();
             co.fill(layout, &msgs, words);
         }
         Ok(())
@@ -4870,9 +4869,9 @@ impl SemVmProgram {
             if exec.hash_ops.len() > instances {
                 return Err(SemVmError::Prove("more hash ops than the sponge's instances".into()));
             }
-            let msgs: Vec<[u64; 8]> = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0)).collect();
+            let msgs = (0..instances).map(|i| exec.hash_ops.get(i).map_or([0u64; 8], |op| op.0));
             let k_co = self.sponge_zk_co(layout, lh)?;
-            data_words[layout.word_range(k_co.seg)].copy_from_slice(&fill_keccak_zk_witness(self.hash_kind, &msgs));
+            fill_keccak_zk_witness(self.hash_kind, &mut data_words[layout.word_range(k_co.seg)], msgs);
             Some(k_co)
         } else {
             None
@@ -6965,8 +6964,12 @@ mod tests {
                 [u64::MAX; 8],
             ];
             let kz = keccak_zk_system(kind);
-            let wit = fill_keccak_zk_witness(kind, &msgs);
-            let (_, stride_vars) = keccak_zk_instance(kind);
+            let (used, stride_vars) = keccak_zk_instance(kind);
+            let mut wit = vec![u64::MAX; msgs.len() << stride_vars];
+            fill_keccak_zk_witness(kind, &mut wit, msgs.iter().copied());
+            for slot in wit.chunks_exact(1 << stride_vars) {
+                assert!(slot[used..].iter().all(|&w| w == 0));
+            }
             for i in 0..msgs.len() {
                 assert!(kz.eval_check(&wit[i << stride_vars..(i << stride_vars) + kz.word_count]), "{kind:?}: instance {i} satisfies every row");
             }
