@@ -104,7 +104,10 @@ contract RowStages {
         require(keccak256(prefix)==bytes32(state[:32]) && state.length==1080+23160);
         bytes calldata proof=prefix[352:];
         bytes calldata pre=state[64:1048];
-        bytes memory claims=bytes.concat(state[1080:1120],hex"4a0b000000000000",state[1120:]);
+        (bool reduced,bytes memory residual) = page.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowResidual()")),state[1080:],proof[:23344]));
+        require(reduced && residual.length==40,"bank dot");
+        bytes memory claims=bytes.concat(residual,hex"4a0b000000000000",state[1120:]);
         (bool bound,bytes memory output) = binder.staticcall(abi.encodePacked(
             bytes4(keccak256("rowBind()")), pre, claims, proof[23392:25952]));
         require(bound && output.length == 192);

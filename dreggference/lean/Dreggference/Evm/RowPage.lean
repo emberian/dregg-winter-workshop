@@ -57,9 +57,41 @@ private def runPage := seqList [
       mstore (g next) (eShl (g vBY) (c 192)), inc next 8])]),
   eSub (g next) (c output), c output, .halt .returnOp]
 
+-- The 571 padded sends occur only in the final residual. Read them
+-- directly from the authenticated proof prefix. Retain unreduced diagonals
+-- across every term, since reduction is linear over the binary field.
+private def sends : List (Nat × Nat × Nat) :=
+  [(0,32,57), (57,2320,39), (96,3888,1), (98,3928,1),
+   (99,4032,40), (139,5672,342), (481,19384,39)] ++
+  (List.range 6).flatMap (fun i =>
+    [(520+3*i,20952+40*i,1), (522+3*i,21192+40*i,1)]) ++
+  [(538,21744,40)]
+
+private def dotSpan : EvmFn := {
+  name := "_dotSpan"
+  body := whileDo (eLt (g cursor) (g stop)) (seqList [
+    put vLDOFF (g cursor), RowScalar.loadExt mEA, inc cursor 40,
+    put vLDOFF (g next), RowScalar.loadExt mEB, inc next 40,
+    seqList (BinPcsTerminal.packedConvolution true)])
+}
+
+private def residual := seqList [
+  require (eIsZero eCallvalue) "InvalidResidual()",
+  require (eEq eCalldataSize (c (4+23160+23344))) "InvalidResidual()",
+  .callFn fnInit,
+  seqList (sends.map fun (slot,off,count) => seqList [
+    put cursor (c (44+40*slot)), put stop (c (44+40*(slot+count))),
+    put next (c (4+23160+off)), .callFn BinPcsTerminal.prog.fns.size]),
+  seqList BinPcsTerminal.packedReduction,
+  put vLDOFF (c 4), RowScalar.loadExt mEA,
+  seqList ((List.range 5).map fun j => seqList [
+    put vBX (eXor (g (mEA+32*j)) (g (mER+32*j))), .callFn fnBswap,
+    put (output+8*j) (eShl (g vBY) (c 192))]),
+  c 40, c output, .halt .returnOp]
+
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns
-  main := selectorDispatch [("rowPage()",runPage)] (revertErr "InvalidPage()")
+  fns := BinPcsTerminal.prog.fns.push dotSpan
+  main := selectorDispatch [("rowPage()",runPage), ("rowResidual()",residual)] (revertErr "InvalidPage()")
 }
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)

@@ -17,18 +17,42 @@ recipient's +150 and the vault's −150 wei balance deltas.
 
 | Profile | Transfer | Root publication | Withdrawal | Total gas | Peak tx |
 |---|---:|---:|---:|---:|---:|
-| Everyday80 | 267,145,437 | 76,021 | 267,215,185 | 534,436,643 | 14,169,612 |
-| Standard128 | 268,214,106 | 76,021 | 268,320,054 | 536,610,181 | 14,169,636 |
+| Everyday80 | 216,609,714 | 76,021 | 216,657,684 | 433,343,419 | 14,198,521 |
+| Standard128 | 217,678,499 | 76,021 | 217,769,781 | 435,524,301 | 14,198,785 |
 
-Each spend uses 28 verification transactions and one vault transaction.
-The two spends and publication total 59 transactions. Everyday80 proofs
-were 77,456 and 77,408 bytes. Including continuation transport, programs
-and opening hints, the two spends used 1,529,492 and 1,529,428 calldata
-bytes. The final vault calls cost 117,280 and 176,631 gas. Standard128
-proofs were 86,672 and 87,824 bytes. Totals include calldata, logs, the
+Each spend uses 21 verification transactions and one vault transaction.
+The two spends and publication total 45 transactions. Everyday80 proofs
+were 77,552 and 76,928 bytes. Including continuation transport, programs
+and opening hints, the two spends used 846,456 and 845,816 calldata
+bytes. The final vault calls cost 117,292 and 176,631 gas. Standard128
+proofs were 86,768 and 87,440 bytes. Totals include calldata, logs, the
 stage registry and vault effects. Deployment, funding, earlier publications
 and unrelated deposits used to exercise root changes are separate.
 Fresh entropy changes the proof, tree size and gas.
+
+## Cost of carrying the arithmetic
+
+Replaying the same 77,072-byte Everyday80 browser proof on Osaka isolates
+the cost of a change in register lifetime. This comparison ends at proof
+verification, before the vault call.
+
+| Schedule | Verification tx | Calldata bytes | Gas |
+|---|---:|---:|---:|
+| Carry all padded sends from the first page | 28 | 1,528,720 | 267,018,099 |
+| Read the sends once at the final dot | 27 | 1,017,932 | 227,247,220 |
+| Also pack more operations per page | 21 | 845,588 | 216,479,411 |
+
+The first change also reduces the accumulated convolution once for the
+whole dot. The second raises the page arithmetic budget from 6M to 8.3M,
+leaving room for input conversion, memory, calldata and event logs.
+The maximum receipt in that replay was 14,197,225 gas.
+
+The Forge test `testPageCost` holds the input and output counts, dispatch
+loop and register addresses fixed. It measures 337,298 gas for 512 XORs and
+5,201,811 for 512 products. The difference is about 9,501 gas per product,
+or 100.7M when extrapolated to the 10,598 products on the 14 pages.
+This is an incremental estimate for the current kernel. The standalone
+2.59M WHIR benchmark in COMPARISON.md covers an opening and public inputs.
 
 ## Reproduce
 
@@ -63,14 +87,16 @@ RowPrefix replays 264 Keccak pairs. The 5,748 fixed address words compress
 to 972 bytes of runs in the runtime.
 
 The [arithmetic compiler](../../dreggference/scripts/row_program.py) emits
-32,586 operations including 11,169 extension products. It uses the same
+31,444 operations including 10,598 extension products. It uses the same
 WordAnd plan as Solana. It evaluates public wiring, Keccak linear maps
 and round constants, pointer links, final claim batch, product openings
-and padded messages. Each of 21 pages commits to its successor. The
+and padded messages. Each of 14 pages commits to its successor. The
 [Lean page runtime](../../dreggference/lean/Dreggference/Evm/RowPage.lean)
 takes the authenticated registers still needed from earlier pages.
 The first page takes only the statement, proof, derived transcript and
-fixed constants. The last returns the bank residual and 578 coefficients.
+fixed constants. The last returns the constant term and 578 coefficients. RowPage folds
+the 571 padded sends directly from the hash-bound proof prefix into the
+residual. Seven product alpha slots have no corresponding public send.
 All three browser fixtures matched the Rust verifier element for element.
 
 RowBind derives the 2,890 addressed weights, checks the lane equation

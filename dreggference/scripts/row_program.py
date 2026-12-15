@@ -256,7 +256,6 @@ def compile_bank():
     public=[take(S+89+8*i) for i in range(44)]
     opened=[take(P+3968)]+[take(P+21432+40*i) for i in range(6)]
     value=take(P+23344)
-    messages=[take(P+i) for i in sends()]
     gate,const,inner,wiring,target=word()
     weights,shifts=keccak()
     link,pad=pointer()
@@ -287,9 +286,7 @@ def compile_bank():
         residual ^= shifts[i]*power[6+i]*prod(ch[98+20*i:109+20*i])
     a,b,c=[transfer(ch[j:j+19],ch[243:263]) for j in (31,59,222)]
     residual ^= power[26]*value*(a^gamma*(b^gamma*c))
-    sent=[v for i,v in enumerate(slots) if i not in (97,521,524,527,530,533,536)]
-    assert len(sent)==len(messages)
-    residual ^= total(a*b for a,b in zip(sent,messages))
+    # RowPage.rowResidual handles the final dot from the proof prefix.
     return [residual]+slots
 
 
@@ -305,7 +302,9 @@ def pages(outputs):
     while start<len(ops):
         stop=start
         cost=0
-        while stop<len(ops) and cost<6000000:
+        # Leave room under Osaka for live registers, logs and memory growth.
+        # Measured peak on the 77,072-byte control is 14.20M including those.
+        while stop<len(ops) and cost<8_300_000:
             cost+=10000 if ops[stop][0]==1 else 400
             stop+=1
         after=outputs if stop==len(ops) else [
@@ -331,8 +330,13 @@ def check(root,outputs):
     for k,a,b in ops:
         x,y=values[a],values[b]
         values.append(mul(x,y) if k==1 else x^y if k==0 else ((x>>(k-2))&1)*y)
+    sent=[v for i,v in enumerate(outputs[1:]) if i not in (97,521,524,527,530,533,536)]
+    proof=read('proof')
+    result=[values[i] for i in outputs]
+    for coeff,off in zip(sent,sends(),strict=True):
+        result[0] ^= mul(values[coeff],int.from_bytes(proof[off:off+40],'little'))
     expected=[pending[984:1024]]+[pending[i:i+40] for i in range(1040,139752,240)]
-    bad=[j-1 for j,(v,w) in enumerate(zip(outputs,expected,strict=True)) if values[v]!=int.from_bytes(w,'little')]
+    bad=[j-1 for j,(v,w) in enumerate(zip(result,expected,strict=True)) if v!=int.from_bytes(w,'little')]
     print(root,'mismatches',bad[:30],len(bad))
     assert not bad
 

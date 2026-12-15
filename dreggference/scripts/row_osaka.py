@@ -87,6 +87,7 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
                 assert rpc('eth_getCode', address, 'latest') == '0x'+(evm / f'artifacts/{name}.bin').read_bytes().hex()
                 addresses.extend(word(int(address, 16)))
                 deploy += int(receipt['gasUsed'], 16)
+            arithmetic = address
             opening = json.loads((root / 'out/RowStages.sol/RowOpening.json').read_text())['bytecode']['object']
             receipt=send(bytes.fromhex(opening[2:])+addresses[-96:-32])
             deploy+=int(receipt['gasUsed'],16)
@@ -124,7 +125,10 @@ def measure(root, evm, envelope, profile, load, compact, hint, blocks):
                     reject(calldata('step(bytes,bytes)',state,block[:-1]+bytes([block[-1]^1])))
                 state=continuation(advance(data))
                 print('page',i+1,gas[-1],flush=True)
-            assert state[1080:1120]==compact[984:1024] and state[1120:]==compact[1032:-2560]
+            assert state[1120:]==compact[1032:-2560]
+            selector = subprocess.check_output(['cast','sig','rowResidual()'],text=True).strip()
+            check = selector + (state[1080:]+proof[:23344]).hex()
+            assert rpc('eth_call',{'to':arithmetic,'data':check},'latest') == '0x'+compact[984:1024].hex()
             slots=state[1120:]
             begin=advance(calldata('start(bytes,bytes)',state,prefix))
             frame=bytes.fromhex(begin['logs'][0]['data'][2:])[64:136]
