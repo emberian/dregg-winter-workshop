@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
 import Dreggference.RowService.Reserve
+import Dreggference.RowService.Exit
+import Dreggference.RowService.Footprint
 import Dreggference.RowService.Settlement
 import Dreggference.RowService.Handoff
 import Dreggference.RowService.Underwriting

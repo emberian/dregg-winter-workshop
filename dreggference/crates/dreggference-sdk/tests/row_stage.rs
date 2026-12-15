@@ -920,3 +920,99 @@ fn admission_holds_survive_stopping_and_exhaustion() {
     assert!(safe.finish(0, true));
     assert!(!safe.issue(0, terminal, 2931580));
 }
+
+#[test]
+#[ignore = "two partial allocations and sponsor wind-down on local SBF"]
+fn sponsor_exit_turns() {
+    let verifier = Address::new_unique();
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
+        .unwrap();
+    let sponsor = Keypair::new();
+    let writer = Keypair::new();
+    let rival = Keypair::new();
+    vm.airdrop(&sponsor.pubkey(), 4_000_000_000).unwrap();
+    for key in [&writer, &rival] {
+        vm.airdrop(&key.pubkey(), 10_000_000).unwrap();
+    }
+    let deadline = vm.get_sysvar::<solana_clock::Clock>().slot + 50;
+    let lease = dreggference_sdk::pool_tab::row::RentLease {
+        sponsor: sponsor.pubkey(),
+        deadline,
+    };
+    let reserve = lease.reserve(verifier, writer.pubkey());
+    let principal = 3_000_000_000;
+    let mut setup = Price::default();
+    send(
+        &mut vm,
+        &sponsor,
+        &[lease.fund(verifier, writer.pubkey(), principal)],
+        &mut setup,
+    );
+    let before = vm.get_balance(&sponsor.pubkey()).unwrap();
+    // No proof is needed to abandon a first packet. Neither fixture can spend.
+    let mut proof = vec![0; 77_072];
+    proof[..8].copy_from_slice(tag(Schedule::Everyday80));
+    let mut stages = Vec::new();
+    for id in [3, 4] {
+        let statement = [id; STATEMENT];
+        let stage = RowStage::new(verifier, writer.pubkey(), Schedule::Everyday80, &statement)
+            .unwrap()
+            .leased(sponsor.pubkey(), deadline);
+        let first = stage.packets(&statement, &proof, false).unwrap().remove(0);
+        send(&mut vm, &writer, &first, &mut setup);
+        stages.push((stage, first));
+    }
+    assert!(lease.exit_budget(deadline - 1, 2, 5000).is_none());
+    assert!(lease.exit_budget(deadline, 2, u64::MAX).is_none());
+    let cap = lease.exit_budget(deadline, 2, 5000).unwrap();
+    assert_eq!(cap, 15_000);
+    vm.warp_to_slot(deadline);
+    for races in 0..4 {
+        let mut fork = vm.clone();
+        let mut price = Price::default();
+        let mut own = 0;
+        for (i, (stage, first)) in stages.iter().enumerate() {
+            let acc = fork.get_account(&stage.address).unwrap();
+            let header = Some((stage.address, acc.owner, &acc.data[..LEASE_HEADER]));
+            let ix = lease
+                .exit_turn(verifier, writer.pubkey(), deadline, header)
+                .unwrap();
+            assert!(lease
+                .exit_turn(verifier, rival.pubkey(), deadline, header)
+                .is_none());
+            if races & (1 << i) != 0 {
+                send(
+                    &mut fork,
+                    &rival,
+                    &[stage.close_by(rival.pubkey())],
+                    &mut setup,
+                );
+                let cash = fork.get_balance(&sponsor.pubkey()).unwrap();
+                reject(&mut fork, &sponsor, ix);
+                assert_eq!(fork.get_balance(&sponsor.pubkey()), Some(cash - 5_000));
+            } else {
+                send(&mut fork, &sponsor, &[ix], &mut price);
+                own += 1;
+            }
+            // The mutation in Veil reopens this exact stage. SBF refuses.
+            reject(&mut fork, &writer, first[0].clone());
+            assert!(fork.get_account(&stage.address).is_none());
+        }
+        send(
+            &mut fork,
+            &sponsor,
+            &[lease
+                .exit_turn(verifier, writer.pubkey(), deadline, None)
+                .unwrap()],
+            &mut price,
+        );
+        assert!(fork.get_account(&reserve).is_none());
+        let returned = fork.get_balance(&sponsor.pubkey()).unwrap() - before;
+        assert_eq!(
+            returned + cap,
+            principal + 2 * (WRITER_BOND - SWEEP_REWARD) + own * SWEEP_REWARD
+        );
+        eprintln!("two-stage exit rival_mask={races} own={own} fee_cap={cap} returned={returned}");
+    }
+}

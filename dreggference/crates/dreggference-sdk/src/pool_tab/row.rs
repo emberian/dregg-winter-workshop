@@ -35,6 +35,45 @@ impl RentLease {
         )
     }
 
+    /// Gross fee budget for one processed turn per outstanding stage
+    /// and the final recall. Use a complete, confirmed post-expiry scan.
+    /// This excludes unrelated failures, retries and charges above the cap.
+    pub fn exit_budget(&self, slot: u64, stages: usize, max_fee: u64) -> Option<u64> {
+        if slot < self.deadline {
+            return None;
+        }
+        u64::try_from(stages)
+            .ok()?
+            .checked_add(1)?
+            .checked_mul(max_fee)
+    }
+
+    /// Sponsor-only strategy. After each processed packet, read the
+    /// confirmed bank again. Pass a live stage header for this line, or
+    /// None only after checking there are no stages left. A competing
+    /// sweep counts as progress even if this packet has already been sent.
+    pub fn exit_turn(
+        &self,
+        verifier: Address,
+        writer: Address,
+        slot: u64,
+        observed: Option<(Address, Address, &[u8])>,
+    ) -> Option<Instruction> {
+        if slot < self.deadline {
+            return None;
+        }
+        let Some((stage, owner, data)) = observed else {
+            return Some(self.reclaim(verifier, writer, true));
+        };
+        if data.get(FUNDER..DEADLINE)? != self.reserve(verifier, writer).as_ref()
+            || data.get(DEADLINE..LEASE_HEADER)? != self.deadline.to_le_bytes()
+            || data.get(WRITER..EXPECTED)? != writer.as_ref()
+        {
+            return None;
+        }
+        sweep_expired_stage(self.sponsor, verifier, stage, owner, data, slot)
+    }
+
     /// With the sponsor signature, withdraw idle liquidity early. After
     /// expiry any payer can return the balance to the original sponsor.
     pub fn reclaim(&self, verifier: Address, writer: Address, early: bool) -> Instruction {
