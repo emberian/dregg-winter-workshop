@@ -1144,20 +1144,44 @@ impl SlidingReactionBitmap512 {
             self.words = [0u64; 8];
         } else {
             let mut next = [0u64; 8];
-            for bit in shift..512 {
-                let old_w = (bit / 64) as usize;
-                let old_b = (bit % 64) as u32;
-                if (self.words[old_w] & (1u64 << old_b)) != 0 {
-                    let dst = bit - shift;
-                    let new_w = (dst / 64) as usize;
-                    let new_b = (dst % 64) as u32;
-                    next[new_w] |= 1u64 << new_b;
+            // Keep relative indexing for persisted words. Each destination
+            // spans at most two source words, even on a one-event advance.
+            let whole = (shift / 64) as usize;
+            let bits = shift % 64;
+            for (dst, src) in next.iter_mut().zip(whole..8) {
+                *dst = self.words[src] >> bits;
+                if bits != 0 && src + 1 < 8 {
+                    *dst |= self.words[src + 1] << (64 - bits);
                 }
             }
             self.words = next;
         }
         self.base_seq += shift;
         self.words[7] |= 1u64 << 63;
+    }
+}
+
+#[test]
+fn sliding_reaction_matches_relative_history() {
+    let mut original = SlidingReactionBitmap512::new(37);
+    for i in 0..512 {
+        if (i * 13 + 7) % 19 < 9 {
+            original.mark_seen(37 + i);
+        }
+    }
+    for shift in (1..=513).chain([u64::MAX - 548]) {
+        let mut advanced = original;
+        let seq = 548 + shift;
+        advanced.mark_seen(seq);
+        assert_eq!(advanced.base_seq, seq - 511);
+        for i in 0..512 {
+            let at = advanced.base_seq + i;
+            assert_eq!(advanced.is_seen(at), at == seq || original.is_seen(at));
+        }
+        let once = advanced;
+        advanced.mark_seen(seq);
+        advanced.mark_seen(36);
+        assert_eq!(advanced, once);
     }
 }
 
