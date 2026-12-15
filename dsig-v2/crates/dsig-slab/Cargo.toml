@@ -10,6 +10,8 @@ publish.workspace = true
 vulkan = ["dep:dsig-vulkan"]
 # Test-only mutable tamper hook on `HiddenProof` for cross-crate verifier refusal tests.
 test-tamper = []
+# Check bilinear identities on the actual pre-PCS claims without changing the wire.
+bilinear-probe = []
 
 [dependencies]
 dsig-field = { path = "../dsig-field" }

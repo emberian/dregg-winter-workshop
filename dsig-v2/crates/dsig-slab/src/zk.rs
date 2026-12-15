@@ -18,6 +18,9 @@
 //!   `BinPcs` opening under [`UniformPlan::open_bound`] / [`UniformPlan::verify_bound`].
 
 use dsig_binfield::pcs::uniform::{UniformError, UniformPlan};
+#[cfg(feature = "bilinear-probe")]
+#[path = "bilinear_probe.rs"]
+mod bilinear_probe;
 use dsig_binfield::pcs::{
     self, BinCommitment, BinPcsError, BinPcsProof, BinProverState, BoundStatement, WORD_CLAIM_INDEX_BITS, WordClaim,
 };
@@ -679,6 +682,10 @@ impl ZkSlabProver {
         }
         let start = crate::slab::Span::now();
         let eval_claim = [(point, batch.value)];
+        #[cfg(feature = "bilinear-probe")]
+        if let Some(bank) = &word_claim {
+            bilinear_probe::check(&self.uniform, &eval_claim[0], bank);
+        }
         #[cfg(any(test, feature = "test-tamper"))]
         if FORCE_GP_FAILS.get() > 0 {
             FORCE_GP_FAILS.set(FORCE_GP_FAILS.get() - 1);
