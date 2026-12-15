@@ -1,0 +1,192 @@
+// Browser prover benchmark: the same proofs on a fresh single-threaded vault and a fresh threaded
+// vault. Witnesses are dummy inputs (zero-value notes, zero paths), which run the same circuits as
+// real spends, so no daemon or pool state is needed.
+
+import { randomBytes } from "./encoding";
+import { associationWitness } from "./sync";
+import {
+  type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
+  type WalletDescriptor, defaultProverThreads, makeStandardNote, multiThreadAvailable,
+} from "./vault";
+
+export type BenchWorkload =
+  | { kind: "poi"; depth: 2 | 6 | 12 }
+  | { kind: "joinsplit"; depth: 2 | 12; tier: number };
+
+export const JOINSPLIT_TIERS: [number, string][] = [
+  [1, "Everyday80"], [4, "EvmJohnson128"], [2, "Standard128"], [3, "EvmUnique80"], [5, "EvmJohnson106"],
+];
+
+export function workloadLabel(workload: BenchWorkload): string {
+  if (workload.kind === "poi") return `PoI · Qrom128 · depth ${workload.depth} · 2 statements`;
+  const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1] ?? `tier ${workload.tier}`;
+  return `Pool5JoinSplit · ${tier} · depth ${workload.depth}`;
+}
+
+export interface BenchRun {
+  mode: ProverInfo["mode"];
+  threads: number;
+  workers: number;
+  simd128: boolean;
+  /** Module load (and, threaded, worker pool start) before the vault opens. */
+  loadMs: number;
+  /** Every proof in order; the first includes one-time circuit decoding. */
+  proofMs: number[];
+  coldMs: number;
+  /** Median of the proofs after the first (the first when there is only one). */
+  warmMs: number;
+  proofBytes: number;
+  /** Linear memory after the runs; it never shrinks, so it is the module's peak. */
+  wasmPeakMiB: number;
+  threadHighWater: number;
+  /** `performance.measureUserAgentSpecificMemory` after the runs, when requested and available. */
+  pageMemoryMiB?: number;
+  /** Wall-clock (`Date.now()`) bounds of this mode, load to dispose, for outside memory sampling. */
+  startedAt: number;
+  endedAt: number;
+}
+
+export interface BenchReport {
+  workload: string;
+  crossOriginIsolated: boolean;
+  hardwareConcurrency: number;
+  runs: BenchRun[];
+  /** Single-threaded warm time over threaded warm time. */
+  speedup?: number;
+}
+
+export interface BenchOptions {
+  workload: BenchWorkload;
+  /** Proofs per mode (at least 1). */
+  repetitions: number;
+  /** Threads for the threaded run; omitted: the page default. */
+  threads?: number;
+  measurePageMemory?: boolean;
+  onProgress?: (message: string) => void;
+}
+
+const MIB = 1024 * 1024;
+
+function zeroPath(depth: number): QuadPathStep[] {
+  return Array.from({ length: depth }, () => ({
+    position: 0,
+    siblings: [new Uint8Array(32), new Uint8Array(32), new Uint8Array(32)] as [Uint8Array, Uint8Array, Uint8Array],
+  }));
+}
+
+function joinSplitInput(owner: WalletDescriptor, depth: number, tier: number): JoinSplitProveInput {
+  const asset = randomBytes(32);
+  const scope = randomBytes(32);
+  const dummy = () => ({ note: makeStandardNote(asset, 0n, owner.ownerRoot), isDummy: true, leafIndex: 0n, path: zeroPath(depth) });
+  return {
+    depth, tier, poolRoot: randomBytes(32), poolScope: scope, assetId: asset,
+    inputs: [dummy(), dummy()], busSalts: [randomBytes(32), randomBytes(32)],
+    outNotes: [makeStandardNote(asset, 0n, owner.ownerRoot), makeStandardNote(asset, 0n, owner.ownerRoot)],
+    recipient: new Uint8Array(32), relayer: randomBytes(32), relayerFee: 0n, publicWithdrawAmount: 0n,
+    targetChainScope: scope, memos: [], entropy: randomBytes(32),
+  };
+}
+
+async function poiInput(vault: VaultWasm, owner: WalletDescriptor, depth: number): Promise<PoiProveInput> {
+  const asset = randomBytes(32);
+  const witness = async () => ({
+    ...associationWitness([], undefined, true, randomBytes(32), depth),
+    noteCommitment: await vault.noteCommitment(makeStandardNote(asset, 0n, owner.ownerRoot)),
+  });
+  return {
+    depth, poolScope: randomBytes(32), cleanAssociationRoot: randomBytes(32), badGapRoot: randomBytes(32),
+    mode: "Both", witnesses: [await witness(), await witness()], entropy: [randomBytes(32), randomBytes(32)],
+  };
+}
+
+async function proveOnce(vault: VaultWasm, owner: WalletDescriptor, workload: BenchWorkload): Promise<{ ms: number; bytes: number }> {
+  if (workload.kind === "poi") {
+    const input = await poiInput(vault, owner, workload.depth);
+    const started = performance.now();
+    const proofs = await vault.provePoi(input);
+    return { ms: performance.now() - started, bytes: proofs[0].proofBytes.length + proofs[1].proofBytes.length };
+  }
+  const input = joinSplitInput(owner, workload.depth, workload.tier);
+  const started = performance.now();
+  const proof = await vault.proveJoinSplit(input);
+  return { ms: performance.now() - started, bytes: proof.proofBytes.length };
+}
+
+function median(values: number[]): number {
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = sorted.length >> 1;
+  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
+}
+
+/** Let the page paint between blocking single-threaded proofs. */
+function yieldToPage(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+interface UaMemoryPerformance {
+  measureUserAgentSpecificMemory?: () => Promise<{ bytes: number }>;
+}
+
+async function pageMemoryMiB(): Promise<number | undefined> {
+  const measure = (performance as unknown as UaMemoryPerformance).measureUserAgentSpecificMemory;
+  if (!globalThis.crossOriginIsolated || typeof measure !== "function") return undefined;
+  const timeout = new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 30_000));
+  try {
+    const result = await Promise.race([measure.call(performance), timeout]);
+    return result ? result.bytes / MIB : undefined;
+  } catch {
+    // Chromium exposes the method but refuses outside secure contexts (plain http off localhost).
+    return undefined;
+  }
+}
+
+async function benchMode(threads: number, options: BenchOptions): Promise<BenchRun> {
+  const progress = options.onProgress ?? (() => undefined);
+  const startedAt = Date.now();
+  const loadStarted = performance.now();
+  const vault = await VaultWasm.load({ threads });
+  const loadMs = performance.now() - loadStarted;
+  const info = vault.prover;
+  const label = info.mode === "mt" ? `MT · ${info.threads} threads` : "ST";
+  const prf = randomBytes(32);
+  try {
+    const owner = await vault.open(prf);
+    const proofMs: number[] = [];
+    let proofBytes = 0;
+    for (let rep = 0; rep < Math.max(1, options.repetitions); rep += 1) {
+      progress(`${label}: proof ${rep + 1} of ${options.repetitions}…`);
+      await yieldToPage();
+      const { ms, bytes } = await proveOnce(vault, owner, options.workload);
+      proofMs.push(ms);
+      proofBytes = bytes;
+    }
+    const stats = await vault.stats();
+    const pageMemory = options.measurePageMemory ? await pageMemoryMiB() : undefined;
+    await vault.clear();
+    return {
+      mode: info.mode, threads: info.threads, workers: info.workers, simd128: info.simd128, loadMs, proofMs,
+      coldMs: proofMs[0]!, warmMs: median(proofMs.length > 1 ? proofMs.slice(1) : proofMs), proofBytes,
+      wasmPeakMiB: stats.memoryBytes / MIB, threadHighWater: stats.threadHighWater,
+      ...(pageMemory !== undefined ? { pageMemoryMiB: pageMemory } : {}),
+      startedAt, endedAt: Date.now(),
+    };
+  } finally {
+    prf.fill(0);
+    vault.dispose();
+  }
+}
+
+/** Single-threaded first, then threaded when the page is cross-origin isolated. */
+export async function runProverBench(options: BenchOptions): Promise<BenchReport> {
+  const runs = [await benchMode(1, options)];
+  const threads = options.threads ?? defaultProverThreads();
+  if (multiThreadAvailable() && threads > 1) runs.push(await benchMode(threads, options));
+  const [st, mt] = runs;
+  return {
+    workload: workloadLabel(options.workload),
+    crossOriginIsolated: globalThis.crossOriginIsolated === true,
+    hardwareConcurrency: navigator.hardwareConcurrency || 0,
+    runs,
+    ...(st && mt && mt.mode === "mt" ? { speedup: st.warmMs / mt.warmMs } : {}),
+  };
+}

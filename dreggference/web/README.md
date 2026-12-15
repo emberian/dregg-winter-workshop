@@ -26,15 +26,21 @@ npm run preview
 
 `npm run build` runs `tsc --noEmit` before Vite. Deploy `dist/` with a MIME type of `application/wasm` for `.wasm` files and preserve the Content Security Policy in `index.html`.
 
+Serve every response with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: require-corp` (the Vite dev and preview servers already do). Those two headers make the page cross-origin isolated, which is what lets the wallet prove on several threads; without them it proves on one.
+
 ## Browser vault
 
-The committed `public/dreggfi_vault.wasm` is the actual protocol implementation, not a JavaScript substitute. To rebuild it from the adjacent protocol sources:
+The committed `public/dreggfi_vault.wasm` and `public/dreggfi_vault_mt.wasm` are the actual protocol implementation, not a JavaScript substitute. To rebuild both from the adjacent protocol sources (stable Rust, no nightly):
 
 ```sh
-rustup target add wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown wasm32-wasip1-threads
 npm run build:wasm
 npm run build
 ```
+
+- `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
+- `dreggfi_vault_mt.wasm` (`wasm32-wasip1-threads`, `+simd128` on top of the target's atomics, bulk memory and mutable globals) is loaded when the page is cross-origin isolated. A module worker owns it and its shared memory, and starts `2 × threads + 2` thread workers before the first call, with `threads = min(navigator.hardwareConcurrency, 8)`. The provers' parallel stages run there: the `Pool5JoinSplit` encoding, Merkle and fold stages, the persistent worker pool, and the two PoI statements side by side. `src/wasi-threads.ts` supplies the few WASI calls the Rust standard library makes, plus `thread-spawn`. If the threaded vault fails to start, the page falls back to the single-threaded one. The status pill shows which vault is running (`MT · 8 threads` or `ST · SIMD128`).
+- `#lab` → **Browser Prover** times both vaults on the same proofs in this browser (dummy-input witnesses, so no daemon is needed).
 
 The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5Vault` for custody, memo scanning, spend and JoinSplit proving, and scoped viewing-key export. The PoI adapter compiles the exact association-proof source module and uses its Lean-emitted circuits with independent WebCrypto entropy and Qrom128. It locally verifies each proof before returning bytes.
 

@@ -1,12 +1,14 @@
 // DreggOS Protocol Lab: a developer workbench over the daemon's `/v1/lab/*` routes.
 //
 // Loaded on demand (`#lab`, `?lab=1`, Ctrl+Shift+L, or the footer trigger) so the public wallet
-// bundle never carries it. Every value shown comes from a daemon response; the page computes
-// nothing cryptographic itself. Server strings are written with textContent only.
+// bundle never carries it. Every value shown comes from a daemon response, except the Browser
+// Prover tab, which times this browser's own vault. Server strings are written with textContent only.
 
 import labCssUrl from "./lab.css?url";
 import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
+import { type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
+import { defaultProverThreads, multiThreadAvailable } from "./vault";
 
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, string | boolean | undefined>;
@@ -237,6 +239,7 @@ class ProtocolLab {
       ["poa", "Public Operatorless Agent", () => this.poaPanel()],
       ["zolean", ".zolean & Reflective Kernel", () => this.zoleanPanel()],
       ["zkml", "zkML & Causal Physics", () => this.zkmlPanel()],
+      ["prover", "Browser Prover", () => this.proverPanel()],
     ];
     sections.forEach(([key, label, build], i) => {
       const tab = h("button", { class: "lab-tab", type: "button", role: "tab", "aria-selected": "false" }, h("span", {}, String(i + 1).padStart(2, "0")), label);
@@ -591,6 +594,67 @@ class ProtocolLab {
     return h("div", { class: "lab-grid two" }, statusCard, consoleCard);
   }
 
+  // -- 6. Browser Prover ----------------------------------------------------------------------------
+
+  private proverPanel(): HTMLElement {
+    const workloads: [string, BenchWorkload][] = [
+      ["poi-2", { kind: "poi", depth: 2 }],
+      ["poi-6", { kind: "poi", depth: 6 }],
+      ["poi-12", { kind: "poi", depth: 12 }],
+      ...JOINSPLIT_TIERS.flatMap(([tier]): [string, BenchWorkload][] => [
+        [`js-${tier}-12`, { kind: "joinsplit", depth: 12, tier }],
+        [`js-${tier}-2`, { kind: "joinsplit", depth: 2, tier }],
+      ]),
+    ];
+    const workload = selectOf(workloads.map(([key, w]) => [key, workloadLabel(w)]), "js-1-12");
+    workload.id = "prover-bench-workload";
+    const repetitions = h("input", { type: "number", min: "1", max: "9", value: "3", id: "prover-bench-reps" });
+    const threads = h("input", { type: "number", min: "2", max: "16", value: String(defaultProverThreads()), id: "prover-bench-threads" });
+    const pageMemory = toggle("Measure page memory", "performance.measureUserAgentSpecificMemory after each mode; can take up to 30 s per mode.");
+    pageMemory.input.id = "prover-bench-page-memory";
+    const status = h("p", { class: "lab-blurb", id: "prover-bench-status" },
+      multiThreadAvailable()
+        ? `Cross-origin isolated: runs single-threaded, then ${defaultProverThreads()} threads.`
+        : "Not cross-origin isolated: only the single-threaded vault can run here.");
+    const results = h("div", { class: "lab-stack", id: "prover-bench-results" });
+    const json = h("pre", { class: "lab-json", id: "prover-bench-json" });
+    const run = h("button", { class: "button primary", type: "button", id: "prover-bench-run" }, "Run ST vs MT");
+    run.addEventListener("click", async () => {
+      const selected = workloads.find(([key]) => key === workload.value)?.[1];
+      if (!selected) return;
+      run.disabled = true;
+      run.classList.add("is-busy");
+      results.replaceChildren();
+      json.textContent = "";
+      try {
+        const report = await runProverBench({
+          workload: selected,
+          repetitions: Math.min(9, Math.max(1, Number(repetitions.value) || 1)),
+          threads: Math.min(16, Math.max(2, Number(threads.value) || defaultProverThreads())),
+          measurePageMemory: pageMemory.input.checked,
+          onProgress: (message) => { status.textContent = message; },
+        });
+        status.textContent = report.speedup !== undefined
+          ? `${report.workload}: ${report.speedup.toFixed(2)}× faster with ${report.runs[1]?.threads} threads (warm).`
+          : `${report.workload}: single-threaded only.`;
+        results.replaceChildren(benchTable(report));
+        json.textContent = JSON.stringify(report, null, 2);
+      } catch (error) {
+        status.textContent = `Benchmark failed: ${error instanceof Error ? error.message : String(error)}`;
+      } finally {
+        run.disabled = false;
+        run.classList.remove("is-busy");
+      }
+    });
+    const benchCard = card("CIPHERCLERK VAULT · WASM", "Single- vs multi-threaded proving in this browser",
+      "Proves dummy-input witnesses (the same circuits as real spends) on a fresh single-threaded +simd128 vault, then on a fresh threaded vault over SharedArrayBuffer workers. Nothing leaves the browser.",
+      h("div", { class: "lab-form" }, field("Workload", workload), field("Proofs per mode", repetitions, "first is cold; warm is the median of the rest"),
+        field("Threads", threads, "threaded run only"), pageMemory.el),
+      h("div", { class: "lab-actions" }, run), status, results,
+      h("details", { class: "lab-drawer" }, h("summary", {}, "Report JSON"), json));
+    return h("div", { class: "lab-grid one" }, benchCard);
+  }
+
   /** Raw request console for live daemon routes that need wallet-built inputs. */
   private daemonConsole(eyebrow: string, title: string, blurb: string, routes: [string, JsonObject][]): HTMLElement {
     const route = selectOf(routes.map(([p]) => [p, `POST ${p}`]));
@@ -614,6 +678,21 @@ class ProtocolLab {
     });
     return card(eyebrow, title, blurb, h("div", { class: "lab-form" }, field("Route", route), field("Body", body)), h("div", { class: "lab-actions" }, send), view.el);
   }
+}
+
+function benchTable(report: BenchReport): HTMLElement {
+  const rows = report.runs.map((r) => ({
+    mode: r.mode === "mt" ? `MT · ${r.threads} threads` : `ST${r.simd128 ? " · SIMD128" : ""}`,
+    load: fmtMs(r.loadMs),
+    cold: fmtMs(r.coldMs),
+    warm: fmtMs(r.warmMs),
+    proof: fmtBytes(r.proofBytes),
+    wasm: `${r.wasmPeakMiB.toFixed(1)} MiB`,
+    page: r.pageMemoryMiB === undefined ? "—" : `${r.pageMemoryMiB.toFixed(1)} MiB`,
+    threads: r.mode === "mt" ? `${r.threadHighWater} / ${r.workers}` : "1",
+  }));
+  return table(rows, [["mode", "Prover"], ["load", "Load"], ["cold", "Cold proof"], ["warm", "Warm proof"], ["proof", "Proof size"],
+    ["wasm", "Wasm peak"], ["page", "Page memory"], ["threads", "Threads peak / pool"]]) ?? h("span");
 }
 
 function firesStrip(fires: unknown): HTMLElement | null {

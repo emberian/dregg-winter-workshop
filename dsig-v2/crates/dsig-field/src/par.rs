@@ -61,8 +61,9 @@ mod imp {
     fn config() -> &'static Config {
         static C: OnceLock<Config> = OnceLock::new();
         C.get_or_init(|| {
-            // `wasm32` has no OS threads: every call site takes its sequential path.
-            if cfg!(target_arch = "wasm32") {
+            // `wasm32` has no threads unless built for shared memory (`wasm-threads`, where the host
+            // sets `DSIG_THREADS`): every call site takes its sequential path.
+            if cfg!(all(target_arch = "wasm32", not(feature = "wasm-threads"))) {
                 return Config { threads: 1, cpus: Vec::new(), caller_cpus: Vec::new(), spin: Duration::ZERO, trace: false };
             }
             // One hardware thread of every physical core, then the second of every core, and so on.
