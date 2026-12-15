@@ -303,8 +303,8 @@ The sequential Qrom148 counter passed five processes and reached
 Measured host work at the root was 0.79 ms for public preflight,
 83.49 ms for child SemVM verification and recording including PCS,
 and 16.93 ms for matrix work including construction of the folds.
-The two child PCS payloads consumed by those host checks totalled
-904,192 bytes. At each two-leaf node Twist preflight took 24–26 ms,
+The two child opening payloads consumed by those host checks totalled
+904,192 bytes, including ClaimBatch as well as PCS. At each two-leaf node Twist preflight took 24–26 ms,
 child verification and recording took 61–66 ms including Twist
 extraction, and matrix work took 17–19 ms. These timings are from one
 local run with two workers, before proving the parent. The cold verifier
