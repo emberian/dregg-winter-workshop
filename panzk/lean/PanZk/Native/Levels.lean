@@ -3,9 +3,8 @@ import PanZk.Native.Words
 namespace PanZk.Native
 
 private def domLvlNode : UInt64 := 0x5A4C4C564C4E4431
-private def domLvlCert : UInt64 := 0x5A4C4C564C435431
 
-@[inline] private def levelBase (i : Nat) : Nat := 12 * i
+@[inline] private def levelBase (i : Nat) : Nat := 8 * i
 
 /-- Every accepted child summary, including all four digest words, is in
 the completed prefix of the output buffer. -/
@@ -17,14 +16,7 @@ private theorem childSummaryBefore (child i : Nat) (h : child < i) :
 @[inline] private def writeLevel (out : ByteArray) (i : Nat)
     (tag kids value hasParam : UInt64) (hash : D4) : ByteArray :=
   let mword := tag ||| (hasParam <<< 8) ||| (value <<< 16)
-  let leaf := ts12 domLvlCert i.toUInt64 mword kids hash.a hash.b hash.c hash.d
-  let base := levelBase i
-  let out := writeWord out base mword
-  let out := writeWord out (base + 1) kids
-  let out := writeWord out (base + 2) value
-  let out := writeWord out (base + 3) hasParam
-  let out := writeD out (base + 4) hash
-  writeD out (base + 8) leaf
+  writeRow out i ⟨mword, kids, value, hasParam⟩ hash
 
 /-- Certify a topologically ordered level DAG. Each input row contains a tag
 and two packed u32 handles (a parameter uses the low half as its ID).
@@ -33,7 +25,7 @@ return an empty buffer. -/
 @[export panzk_cert_levels]
 def certLevels (input : ByteArray) (out : ByteArray) : ByteArray := Id.run do
   let count := input.size / 16
-  if input.size % 16 != 0 || out.size != count * 96 then return ByteArray.empty
+  if input.size % 16 != 0 || out.size != count * 64 then return ByteArray.empty
   let mut buf := out
   for i in [:count] do
     let tag := readWord input (2 * i)

@@ -43,6 +43,11 @@ def writeWord (buf : ByteArray) (i : @& Nat) (v : UInt64) : ByteArray :=
   let buf := writeWord buf (i+2) v.c
   writeWord buf (i+3) v.d
 
+/-- Both certificate tables have four metadata words and a four-word
+semantic digest. Only their interpretation of the metadata differs. -/
+@[inline] def writeRow (out : ByteArray) (i : Nat) (header digest : D4) : ByteArray :=
+  writeD (writeD out (8*i) header) (8*i+4) digest
+
 /-- An executable control using Lean's own round implementation. -/
 @[export panzk_hash_control]
 def hashControl (input : ByteArray) (out : ByteArray) : ByteArray :=

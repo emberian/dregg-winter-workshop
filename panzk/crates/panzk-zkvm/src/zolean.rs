@@ -49,10 +49,7 @@ pub const DOM_ZOLEAN_GOAL: u64 = 0x5A4F_4C4E_474F_414C; // "ZOLNGOAL"
 pub const DOM_ENV_ROOT: u64 = 0x5A4C_454E_5652_5431; // "ZLENVRT1"
 pub const DOM_ENV_LEAF: u64 = 0x5A4C_454E_564C_4631; // "ZLENVLF1"
 pub const DOM_LVL_NODE: u64 = 0x5A4C_4C56_4C4E_4431; // "ZLLVLND1"
-pub const DOM_LVL_CERT: u64 = 0x5A4C_4C56_4C43_5431; // "ZLLVLCT1"
 pub const DOM_EXPR_NODE: u64 = 0x5A4C_4558_504E_4431; // "ZLEXPND1"
-pub const DOM_EXPR_CERT: u64 = 0x5A4C_4558_5043_5431; // "ZLEXPCT1"
-pub const DOM_FACT_CUT: u64 = 0x5A4C_4643_5443_5431; // "ZLFCTCT1"
 pub const DOM_HOL_ROOT: u64 = 0x5A48_4F4C_524F_4F54; // "ZHOLROOT"
 pub const DOM_HOL_LEAF: u64 = 0x5A48_4F4C_4C45_4146; // "ZHOLLEAF"
 pub const DOM_HOL_NODE: u64 = 0x5A48_4F4C_4E4F_4445; // "ZHOLNODE"
@@ -165,29 +162,35 @@ struct MerkleTable {
     root: [u64; 4],
 }
 
+// Pointer-linked tables need only their padded depth. There is no root
+// or opening to compute for those tables.
+fn tree_depth(n: usize) -> u64 {
+    u64::from(usize::BITS - n.saturating_sub(1).leading_zeros())
+}
+
 impl MerkleTable {
     fn build(leaves: &[[u64; 4]]) -> Self {
         if leaves.is_empty() {
             return Self { depth: 0, layers: Vec::new(), root: [0; 4] };
         }
         let cap = leaves.len().next_power_of_two();
-        let depth = cap.trailing_zeros() as usize;
+        let depth = tree_depth(leaves.len()) as usize;
         let mut cur = Vec::with_capacity(cap);
         cur.extend_from_slice(leaves);
         cur.resize(cap, [0u64; 4]);
         let mut layers = Vec::with_capacity(depth + 1);
-        layers.push(cur.clone());
+        layers.push(cur);
         for _ in 0..depth {
+            let cur = layers.last().unwrap();
             let mut next = Vec::with_capacity(cur.len() / 2);
             for pair in cur.chunks_exact(2) {
                 let l = pair[0];
                 let r = pair[1];
                 next.push(ts12([l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]]));
             }
-            layers.push(next.clone());
-            cur = next;
+            layers.push(next);
         }
-        let root = cur[0];
+        let root = layers[depth][0];
         Self { depth, layers, root }
     }
 
@@ -879,16 +882,13 @@ pub enum ZoleanLevelKind {
     ListCons(u32, u32),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CertLevel {
     mword: u64,
     kids: u64,
-    ch1: Option<u32>,
-    ch2: Option<u32>,
     lval: u64,
     has_param: u64,
     hash: [u64; 4],
-    cert_leaf: [u64; 4],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -914,16 +914,13 @@ pub enum ZoleanExprKind {
     },
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CertExpr {
-    is_node: bool,
     mword: u64,
     d1: u64,
     kids: u64,
     aux: u64,
     expr_hash: [u64; 4],
-    cert_leaf: [u64; 4],
-    kind: ZoleanExprKind,
 }
 
 #[derive(Clone, Debug)]
@@ -1483,8 +1480,6 @@ pub struct ZoleanWitness {
 /// `ZoleanWitness::certify_levels` and `DagArena::intern_lvl` (matching `SemVmBook.lvlHash`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedLevel {
-    pub ch1: Option<u32>,
-    pub ch2: Option<u32>,
     pub has_param: bool,
     pub lval: u64,
     pub mword: u64,
@@ -1547,7 +1542,7 @@ pub(crate) fn encode_level_node(
     };
     let mword = ltag | (u64::from(has_param) << 8) | (lval << 16);
     let kids = pack32(ch1.unwrap_or(0) as u64, ch2.unwrap_or(0) as u64);
-    Ok(EncodedLevel { ch1, ch2, has_param, lval, mword, kids, hash256 })
+    Ok(EncodedLevel { has_param, lval, mword, kids, hash256 })
 }
 
 /// Child expression summary input to [`encode_expr_node`].
@@ -1565,7 +1560,6 @@ pub(crate) struct ChildExprSummary {
 /// and `DagArena::intern_expr` (matching `SemVmBook.exprHash` bit-for-bit).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EncodedExpr {
-    pub is_node: bool,
     pub bvar_range: u16,
     pub fvb: u32,
     pub has_fvar: bool,
@@ -1589,7 +1583,6 @@ pub(crate) fn encode_expr_node(
             let mword = (rng as u64) << 16;
             let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, i, 0, 0, 0, 0, 0]);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range: rng,
                 fvb: 0,
                 has_fvar: false,
@@ -1607,7 +1600,6 @@ pub(crate) fn encode_expr_node(
             let mword = 1 | (1 << 8) | ((fvb as u64) << 32);
             let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, x, 0, 0, 0, 0, 0]);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range: 0,
                 fvb,
                 has_fvar: true,
@@ -1626,7 +1618,6 @@ pub(crate) fn encode_expr_node(
             let aux = (u as u64) << 32;
             let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, lh[0], lh[1], lh[2], lh[3], 0, 0]);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range: 0,
                 fvb: 0,
                 has_fvar: false,
@@ -1654,7 +1645,6 @@ pub(crate) fn encode_expr_node(
                 lh[3],
             ]);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range: 0,
                 fvb: 0,
                 has_fvar: false,
@@ -1671,7 +1661,6 @@ pub(crate) fn encode_expr_node(
             let mword = 8u64;
             let hash256 = ts12([DOM_EXPR_NODE, mword, n, 0, 0, 0, 0, 0]);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range: 0,
                 fvb: 0,
                 has_fvar: false,
@@ -1700,7 +1689,6 @@ pub(crate) fn encode_expr_node(
                 | ((bvar_range as u64) << 16)
                 | ((fvb as u64) << 32);
             Ok(EncodedExpr {
-                is_node: false,
                 bvar_range,
                 fvb,
                 has_fvar,
@@ -1749,7 +1737,6 @@ pub(crate) fn encode_expr_node(
             ]);
             let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p12[0], p12[1], p12[2], p12[3], 0, 0]);
             Ok(EncodedExpr {
-                is_node: true,
                 bvar_range: rng,
                 fvb,
                 has_fvar: fv,
@@ -1799,7 +1786,6 @@ pub(crate) fn encode_expr_node(
             ]);
             let hash256 = ts12([DOM_EXPR_NODE, mword & 0xFFFF_FFFF, p123[0], p123[1], p123[2], p123[3], 0, 0]);
             Ok(EncodedExpr {
-                is_node: true,
                 bvar_range: rng,
                 fvb,
                 has_fvar: fv,
@@ -1832,7 +1818,6 @@ pub(crate) fn encode_expr_node(
                 c1.hash256[3],
             ]);
             Ok(EncodedExpr {
-                is_node: true,
                 bvar_range: c1.bvar_range,
                 fvb: c1.fvb,
                 has_fvar: c1.has_fvar,
@@ -1869,32 +1854,19 @@ impl ZoleanWitness {
     #[cfg(any(test, not(feature = "lean-native")))]
     fn certify_levels_rust(&self) -> Result<Vec<CertLevel>, ZoleanError> {
         let mut out: Vec<CertLevel> = Vec::with_capacity(self.levels.len());
-        for (idx, &k) in self.levels.iter().enumerate() {
+        for &k in &self.levels {
             let enc = encode_level_node(k, |u| {
                 let prev = out
                     .get(u as usize)
                     .ok_or_else(|| ZoleanError::InvalidWitness("level child out of bounds/order".into()))?;
                 Ok((prev.has_param != 0, prev.lval, prev.hash))
             })?;
-            let cert_leaf = ts12([
-                DOM_LVL_CERT,
-                idx as u64,
-                enc.mword,
-                enc.kids,
-                enc.hash256[0],
-                enc.hash256[1],
-                enc.hash256[2],
-                enc.hash256[3],
-            ]);
             out.push(CertLevel {
                 mword: enc.mword,
                 kids: enc.kids,
-                ch1: enc.ch1,
-                ch2: enc.ch2,
                 lval: enc.lval,
                 has_param: u64::from(enc.has_param),
                 hash: enc.hash256,
-                cert_leaf,
             });
         }
         Ok(out)
@@ -1910,7 +1882,7 @@ impl ZoleanWitness {
     #[cfg(any(test, not(feature = "lean-native")))]
     fn certify_exprs_rust(&self, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
         let mut out: Vec<CertExpr> = Vec::with_capacity(self.exprs.len());
-        for (idx, &k) in self.exprs.iter().enumerate() {
+        for &k in &self.exprs {
             let enc = encode_expr_node(
                 k,
                 |u| {
@@ -1933,26 +1905,12 @@ impl ZoleanWitness {
                     })
                 },
             )?;
-            let bd = ts12([
-                enc.d1,
-                enc.kids,
-                enc.aux,
-                enc.hash256[0],
-                enc.hash256[1],
-                enc.hash256[2],
-                enc.hash256[3],
-                0,
-            ]);
-            let cert_leaf = ts12([DOM_EXPR_CERT, idx as u64, enc.mword, bd[0], bd[1], bd[2], bd[3], 0]);
             out.push(CertExpr {
-                is_node: enc.is_node,
                 mword: enc.mword,
                 d1: enc.d1,
                 kids: enc.kids,
                 aux: enc.aux,
                 expr_hash: enc.hash256,
-                cert_leaf,
-                kind: k,
             });
         }
         Ok(out)
@@ -2071,11 +2029,6 @@ impl ZoleanWitness {
             .ok_or_else(|| ZoleanError::InvalidWitness("goal_expr_idx out of bounds".into()))?;
         let goal_hash48 = expr_hash_to_digest48(ge.expr_hash);
 
-        let lvl_leaves: Vec<[u64; 4]> = lvls.iter().map(|l| l.cert_leaf).collect();
-        let expr_leaves: Vec<[u64; 4]> = exprs.iter().map(|e| e.cert_leaf).collect();
-        let lvl_tree = MerkleTable::build(&lvl_leaves);
-        let expr_tree = MerkleTable::build(&expr_leaves);
-
         // Determine fanout of every fact step; any step with fanout >= 2, `cls == 2` (`CTX`), or
         // `force_cut` goes into `cutRoot` (`mode = 1`), while `fanout == 1` steps run as direct
         // `mode = 0` `SP.call`s (0 Merkle hashes!).
@@ -2139,16 +2092,6 @@ impl ZoleanWitness {
                 [fw0, fw1, fw2, fw3]
             })
             .collect();
-
-        let cut_leaves: Vec<[u64; 4]> = cut_fact_indices
-            .iter()
-            .enumerate()
-            .map(|(cut_idx, &fi)| {
-                let fw = fact_words[fi];
-                ts12([DOM_FACT_CUT, cut_idx as u64, fw[0], fw[1], fw[2], fw[3], 0, 0])
-            })
-            .collect();
-        let cut_tree = MerkleTable::build(&cut_leaves);
 
         let port_leaves: Vec<[u64; 4]> = self
             .bus_ports
@@ -2215,24 +2158,19 @@ impl ZoleanWitness {
         }
         let cut_cert_arr = ar.alloc_pairs(&cut_cert_elems);
 
-        let mut lvl_open_cache: BTreeMap<u32, u64> = BTreeMap::new();
-        let alloc_lvl_open =
-            |_ar: &mut ArenaBuilder, _cache: &mut BTreeMap<u32, u64>, _idx: u32| -> u64 { open_adv_ptr };
-        let mut expr_open_cache: BTreeMap<u32, u64> = BTreeMap::new();
-        let alloc_expr_open =
-            |_ar: &mut ArenaBuilder, _cache: &mut BTreeMap<u32, u64>, _idx: u32| -> u64 { open_adv_ptr };
+        // The row index lives in the rule. Every present lookup uses the
+        // same bundle pointer, regardless of which row it selects.
+        let advice = |present: bool| if present { open_adv_ptr } else { 0 };
 
         // 1. Build `lvlArr` items (`R_5: check_lvl`):
         let mut lvl_elems = Vec::with_capacity(lvls.len());
         for (i, cl) in lvls.iter().enumerate() {
-            let c1_adv = cl.ch1.map_or(0, |c| {
-                if matches!(self.levels[i], ZoleanLevelKind::Param(_)) {
-                    0
-                } else {
-                    alloc_lvl_open(ar, &mut lvl_open_cache, c)
-                }
-            });
-            let c2_adv = cl.ch2.map_or(0, |c| alloc_lvl_open(ar, &mut lvl_open_cache, c));
+            use ZoleanLevelKind::*;
+            let (c1_adv, c2_adv) = match self.levels[i] {
+                Zero | Param(_) | ListNil => (0, 0),
+                Succ(_) => (open_adv_ptr, 0),
+                Max(..) | Imax(..) | ListCons(..) => (open_adv_ptr, open_adv_ptr),
+            };
             let item_ptr = ar.alloc_even_words(&[
                 pack32(i as u64, cl.mword),
                 cl.kids,
@@ -2246,13 +2184,12 @@ impl ZoleanWitness {
         // 2. Build `exprArr` items (`R_6: check_expr_leaf` & `R_7: check_expr_node`):
         let mut expr_elems = Vec::with_capacity(exprs.len());
         for (i, ce) in exprs.iter().enumerate() {
-            if !ce.is_node {
-                let (lvl_adv, env_idx, env_path_ptr, env_hdr_ptr) = match ce.kind {
-                    ZoleanExprKind::Sort(u) => {
-                        (alloc_lvl_open(ar, &mut lvl_open_cache, u), 0u64, 0u64, 0u64)
-                    }
-                    ZoleanExprKind::Const { ulst, is_ctor_nf, ctor_env_idx, .. } => {
-                        let la = alloc_lvl_open(ar, &mut lvl_open_cache, ulst);
+            use ZoleanExprKind::*;
+            let kind = self.exprs[i];
+            if !matches!(kind, App(..) | Lam(..) | ForallE(..) | LetE(..) | Proj { .. }) {
+                let (lvl_adv, env_idx, env_path_ptr, env_hdr_ptr) = match kind {
+                    Sort(_) => (open_adv_ptr, 0, 0, 0),
+                    Const { is_ctor_nf, ctor_env_idx, .. } => {
                         if is_ctor_nf {
                             let ei = ctor_env_idx.ok_or_else(|| {
                                 ZoleanError::InvalidWitness("is_ctor_nf const missing ctor_env_idx".into())
@@ -2263,9 +2200,9 @@ impl ZoleanWitness {
                             };
                             let pp = ar.alloc_merkle_path(&env.path(ei));
                             let hp = ar.alloc_even_quad(raw_h);
-                            (la, ei as u64, pp, hp)
+                            (open_adv_ptr, ei as u64, pp, hp)
                         } else {
-                            (la, 0, 0, 0)
+                            (open_adv_ptr, 0, 0, 0)
                         }
                     }
                     ZoleanExprKind::OpaqueSubterm { expr_hash, env_idx, .. } => {
@@ -2287,20 +2224,9 @@ impl ZoleanWitness {
                 ]);
                 expr_elems.push((6u64, item_ptr));
             } else {
-                let ch1 = (ce.kids & 0xFFFF_FFFF) as u32;
-                let ch2 = (ce.kids >> 32) as u32;
-                let ch3 = (ce.aux & 0xFFFF_FFFF) as u32;
-                let c1_adv = alloc_expr_open(ar, &mut expr_open_cache, ch1);
-                let c2_adv = if matches!(ce.kind, ZoleanExprKind::Proj { .. }) {
-                    0
-                } else {
-                    alloc_expr_open(ar, &mut expr_open_cache, ch2)
-                };
-                let c3_adv = if matches!(ce.kind, ZoleanExprKind::LetE(..)) {
-                    alloc_expr_open(ar, &mut expr_open_cache, ch3)
-                } else {
-                    0
-                };
+                let c1_adv = open_adv_ptr;
+                let c2_adv = advice(!matches!(kind, Proj { .. }));
+                let c3_adv = advice(matches!(kind, LetE(..)));
                 let item_ptr = ar.alloc_even_words(&[
                     i as u64,
                     ce.mword,
@@ -2371,24 +2297,10 @@ impl ZoleanWitness {
             let (reg_id, adv_ptr) = match &f.rule {
                 ZoleanFactRule::CiteEnv { sub, decl_kind, env_idx, raw_hash, poly_prem } => {
                     let hdr = (*sub as u64) | ((*decl_kind as u64) << 8);
-                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
-                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
-                    let ulst_a = (exprs[f.a_expr as usize].aux >> 32) as u32;
-                    let e3_adv = alloc_lvl_open(ar, &mut lvl_open_cache, ulst_a);
                     let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
                     let raw_hp = ar.alloc_even_quad(*raw_hash);
-                    let poly_src_adv = match *poly_prem {
-                        Some(pp_idx) => {
-                            let poly_src = self.facts[pp_idx].a_expr;
-                            alloc_expr_open(ar, &mut expr_open_cache, poly_src)
-                        }
-                        None => 0,
-                    };
-                    let ctor_adv = if *sub == 2 {
-                        alloc_expr_open(ar, &mut expr_open_cache, f.c_field)
-                    } else {
-                        0
-                    };
+                    let poly_src_adv = advice(poly_prem.is_some());
+                    let ctor_adv = advice(*sub == 2);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -2396,12 +2308,12 @@ impl ZoleanWitness {
                         fw[2],
                         fw[3],
                         prem_spec_of(*poly_prem),
-                        e1_adv,
-                        e2_adv,
+                        open_adv_ptr,
+                        open_adv_ptr,
                         *env_idx as u64,
                         env_pp,
                         raw_hp,
-                        e3_adv,
+                        open_adv_ptr,
                         poly_src_adv,
                         ctor_adv,
                     ]);
@@ -2411,16 +2323,9 @@ impl ZoleanWitness {
                     let hdr = (*sub as u64)
                         | ((*decl_kind as u64) << 8)
                         | (((*canon_ulst as u64) + 1) << 16);
-                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
-                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
-                    let e3_adv = alloc_lvl_open(ar, &mut lvl_open_cache, *canon_ulst);
                     let env_pp = ar.alloc_merkle_path(&env.path(*env_idx));
                     let raw_hp = ar.alloc_even_quad(*raw_hash);
-                    let ctor_adv = if *sub == 2 {
-                        alloc_expr_open(ar, &mut expr_open_cache, f.c_field)
-                    } else {
-                        0
-                    };
+                    let ctor_adv = advice(*sub == 2);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -2428,12 +2333,12 @@ impl ZoleanWitness {
                         fw[2],
                         fw[3],
                         0,
-                        e1_adv,
-                        e2_adv,
+                        open_adv_ptr,
+                        open_adv_ptr,
                         *env_idx as u64,
                         env_pp,
                         raw_hp,
-                        e3_adv,
+                        open_adv_ptr,
                         0,
                         ctor_adv,
                     ]);
@@ -2441,7 +2346,6 @@ impl ZoleanWitness {
                 }
                 ZoleanFactRule::BusImportHyp { port_idx, schema } => {
                     let hdr = 3u64 | (*schema << 16);
-                    let e2_adv = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
                     let port_pp = ar.alloc_merkle_path(&port_tree.path(*port_idx));
                     let ptr = ar.alloc_even_words(&[
                         hdr,
@@ -2451,7 +2355,7 @@ impl ZoleanWitness {
                         fw[3],
                         0,
                         0,
-                        e2_adv,
+                        open_adv_ptr,
                         *port_idx as u64,
                         port_pp,
                         0,
@@ -2539,18 +2443,18 @@ impl ZoleanWitness {
                     p1,
                     p2,
                     p3,
-                    e1,
+                    e1: _,
                     e2,
                     e3,
                     l1,
                     l2,
                 } => {
                     let hdr = (*sub as u64) | (u64::from(*lift_on_inst_eq) << 8);
-                    let e1_adv = alloc_expr_open(ar, &mut expr_open_cache, *e1);
-                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
-                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
-                    let l1_adv = l1.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x));
-                    let l2_adv = l2.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x));
+                    let e1_adv = open_adv_ptr;
+                    let e2_adv = advice(e2.is_some());
+                    let e3_adv = advice(e3.is_some());
+                    let l1_adv = advice(l1.is_some());
+                    let l2_adv = advice(l2.is_some());
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
@@ -2579,21 +2483,17 @@ impl ZoleanWitness {
                     l_or_e4,
                     imax_lvl,
                 } => {
-                    let e1_adv = e1.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
-                    let e2_adv = e2.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
-                    let e3_adv = e3.map_or(0, |x| alloc_expr_open(ar, &mut expr_open_cache, x));
-                    let l_adv = match *l_or_e4 {
-                        None => 0,
-                        Some((idx, true)) => alloc_lvl_open(ar, &mut lvl_open_cache, idx),
-                        Some((idx, false)) => alloc_expr_open(ar, &mut expr_open_cache, idx),
-                    };
+                    let e1_adv = advice(e1.is_some());
+                    let e2_adv = advice(e2.is_some());
+                    let e3_adv = advice(e3.is_some());
+                    let l_adv = advice(l_or_e4.is_some());
                     let p3_word = if *sub == 11 {
                         step_arg_expr.unwrap_or(0) as u64
                     } else {
                         prem_spec_of(prems[2])
                     };
                     let p6_word = if *sub == 8 {
-                        imax_lvl.map_or(0, |x| alloc_lvl_open(ar, &mut lvl_open_cache, x))
+                        advice(imax_lvl.is_some())
                     } else {
                         prem_spec_of(prems[5])
                     };
@@ -2619,32 +2519,19 @@ impl ZoleanWitness {
                 }
                 ZoleanFactRule::NatArith { is_mul, ctx_prem } => {
                     let hdr = u64::from(*is_mul);
-                    let e_l = alloc_expr_open(ar, &mut expr_open_cache, f.a_expr);
-                    let e_r = alloc_expr_open(ar, &mut expr_open_cache, f.b_expr);
-                    let kids_l = exprs[f.a_expr as usize].kids;
-                    let app1_idx = (kids_l & 0xFFFF_FFFF) as u32;
-                    let lit_b_idx = (kids_l >> 32) as u32;
-                    let kids_a1 = exprs[app1_idx as usize].kids;
-                    let f_idx = (kids_a1 & 0xFFFF_FFFF) as u32;
-                    let lit_a_idx = (kids_a1 >> 32) as u32;
-                    let ulst_f = (exprs[f_idx as usize].aux >> 32) as u32;
-                    let e_app1 = alloc_expr_open(ar, &mut expr_open_cache, app1_idx);
-                    let e_f = alloc_expr_open(ar, &mut expr_open_cache, f_idx);
-                    let l_f = alloc_lvl_open(ar, &mut lvl_open_cache, ulst_f);
-                    let e_a = alloc_expr_open(ar, &mut expr_open_cache, lit_a_idx);
-                    let e_b = alloc_expr_open(ar, &mut expr_open_cache, lit_b_idx);
                     let ptr = ar.alloc_even_words(&[
                         hdr,
                         fw[0],
                         fw[1],
                         fw[2],
-                        e_l,
-                        e_r,
-                        e_a,
-                        e_b,
-                        e_app1,
-                        e_f,
-                        l_f,
+                        // lhs, rhs, a, b, nested application, function, universe list
+                        open_adv_ptr,
+                        open_adv_ptr,
+                        open_adv_ptr,
+                        open_adv_ptr,
+                        open_adv_ptr,
+                        open_adv_ptr,
+                        open_adv_ptr,
                         prem_spec_of(*ctx_prem),
                     ]);
                     (14u64, ptr)
@@ -2676,9 +2563,9 @@ impl ZoleanWitness {
 
         // Populate `bundlePtr` words:
         let depths_word = (env.depth() as u64)
-            | ((lvl_tree.depth as u64) << 8)
-            | ((expr_tree.depth as u64) << 16)
-            | ((cut_tree.depth as u64) << 24)
+            | ((tree_depth(lvls.len())) << 8)
+            | ((tree_depth(exprs.len())) << 16)
+            | ((tree_depth(cut_fact_indices.len())) << 24)
             | ((port_tree.depth as u64) << 32);
         let counts_word = (lvls.len() as u64)
             | ((exprs.len() as u64) << 16)
@@ -4085,9 +3972,6 @@ pub fn execute_hol_semvm_with_bus(
     if dag.w.ar.is_empty() || dag.steps.is_empty() || target_step_idx >= dag.steps.len() {
         return Err(ZoleanError::InvalidWitness("invalid HOL DAG sizes".into()));
     }
-    let tree_depth = |n: usize| -> u64 {
-        if n <= 1 { 0 } else { n.next_power_of_two().trailing_zeros() as u64 }
-    };
     let sem = hol_node_sem_hash(&dag.w.ar);
     let node_packed: Vec<[u64; 2]> = dag.w.ar.iter().map(HolNode::pack).collect();
     let memo_packed: Vec<(u64, u64, u64)> = dag
