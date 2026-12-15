@@ -88,3 +88,42 @@ or resize the OuterLab lift and rank budgets for 256/27.37. Measurements
 retain the original 256 B² threshold and planner. The example measures
 a non-hiding proof and checks algebra on fixed lifts. Knowledge extraction,
 Fiat–Shamir security and a complete parameter analysis remain open.
+
+## An honest row at the boundary
+
+**Neither 256 B² nor 233 B² gives a uniform 128-bit completeness
+bound for this projection check in the ideal iid ternary model.** Take
+one row with all 16 × 70 coefficients equal to 4. Its squared norm is
+exactly B² = 17,920 and each coefficient lies in the example's allowed
+range. A single projected block rejects this fixed row with probability
+greater than 2⁻¹⁰⁷ at 256 B² and greater than 2⁻⁸⁴ at 233 B². Checking
+more blocks and requiring all of them to pass cannot decrease rejection.
+These are lower bounds for a particular input. They do not estimate
+average rejection under the example's random witness generator or the
+behavior of a concrete hash.
+
+Run [the integer check](../../scripts/check-norm-batch.py) from the root
+with `python3 -B scripts/check-norm-batch.py`. It also reproduces the
+factor-30 counterexample above. The rejection calculation uses no samples.
+
+One projected coordinate equals 4X where X has law Binomial(2240, ½)
+minus 1120. Restrict to |X| ≤ 168 in every coordinate and let
+J = ⌊X² / 64⌋. For S the sum of the 256 J values, the projected norm
+squared is at least 1024 S. Thus S > L = ⌊cutoff × 17,920 / 1024⌋
+suffices to reject.
+
+On this restricted support use the auxiliary law Q(x) = P(x)tᴶ / Z,
+where P is the original probability and Z sums the retained terms.
+Under independent Q draws compute the exact mean μ and variance v of S.
+For L < μ < U, two one-sided Chebyshev bounds give
+
+    Q(L < S < U) ≥ 1 − v / (v + (μ−L)²) − v / (v + (U−μ)²).
+
+On that event P/Q for the entire block is Z²⁵⁶ / tˢ ≥ Z²⁵⁶ / tᵁ.
+Using (t,L,U) = (32/31,4480,5393) and (35/34,4077,4937) respectively
+gives the strict bounds above by integer cross multiplication.
+
+A candidate replacement must budget honest rejection separately from
+extraction. If the protocol permits retrying, specify how commitments
+and challenges are refreshed and how multiple attempts enter the
+security analysis. This calculation changes no verifier parameters.

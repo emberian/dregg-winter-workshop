@@ -1,5 +1,7 @@
 # Where the open replay bytes go
 
+**Historical DRGRPLY1 breakdown.** The [current funded path](funded-inference.md) uses DRGRPLY2, including packed outputs. Its byte shares must be measured separately. Run `python3 -B scripts/check-evidence-costs.py` for the arithmetic of this table.
+
 The [two-step fixture](../../dreggference/crates/dreggference-node/src/bonsai_engine.rs#L16854)
 uses synthetic [Tiny-Test](../../hfhss/crates/bonsai-model/src/config.rs#L233)
 weights despite its model label. Three GDN blocks and one GQA block each
@@ -67,5 +69,8 @@ currently discards each packed matrix. Retaining it lets the
 scan 708,608 packed trit bytes and 177,152 field-scale bytes per step.
 The packed structure also stores 177,152 integer-scale bytes. These
 are array sizes, excluding caches, scratch and extension-field arithmetic.
-Benchmark that scan against exact local projection recomputation, especially
-at decode where both visit every weight for a single token.
+The [projection comparison](compute-reuse.md) times this scan and exact
+recomputation on the same synthetic weights. At 6,144 × 2,048 with one
+row it measured 5.759 ms for local weight evaluation and 3.198 ms for
+the local product on warm operands. Whole-model timings on registered
+weights, including cold setup, transport and audit replay, remain open.

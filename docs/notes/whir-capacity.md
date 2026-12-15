@@ -64,8 +64,13 @@ about one additional bit before accounting for the surrounding argument.
 From the repository root with the Lean verifier built and Foundry installed,
 run `scripts/whir-capacity.sh`. The [script](../../scripts/whir-capacity.sh)
 checks the Rust proofs, Lean schedule bounds and descriptor digests, then
-runs the EVM tests in a fresh temporary directory. It prints the directory
-for inspection. A second run reproduced the byte counts and gas.
+runs the EVM tests in a fresh temporary directory. The script removes its
+own directory on exit. Pass `--keep-output` to retain it for inspection,
+including after a failed run. A second run reproduced the byte counts and gas.
+
+The honest fixture must return true. The changed statements root must
+produce a false Boolean result or a recognized WHIR transcript error.
+Empty or malformed output and unrelated reverts fail the control.
 
 ## What survives implementation tuning?
 

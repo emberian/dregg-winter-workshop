@@ -131,9 +131,12 @@ local storage with no rollback, one book per payer and a trusted RPC.
 
 Under the local one-signature schedule a fresh ticket consumes 5,000
 lamports. The driver also sets aside one 5,000-lamport cleanup packet per
-active stage. A normal 159-packet collection therefore needs a limit of
-at least 800,000 lamports. It charges 795,000 and releases the cleanup
-reserve on confirmation. A failed close spends its reservation. A retry
+active stage. In the compact run below the 108-packet collection
+needed a limit of at least 545,000 lamports. It charged 540,000 and
+released the remaining 5,000 on confirmation. The 109-packet timeout
+required 550,000 including cleanup. The older 159-packet run needed
+800,000. These are sample budgets. Recheck the arithmetic with
+`python3 -B scripts/check-evidence-costs.py`. A failed close spends its reservation. A retry
 may need an explicit limit increase. **This bounds modeled signature
 fees only.** Budget separately for temporary stage rent, permanent spend
 markers, other account costs and any changes to the local fee schedule.

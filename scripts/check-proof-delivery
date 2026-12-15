@@ -5,10 +5,13 @@ import contextlib
 import hashlib
 import os
 from pathlib import Path
+import re
 import secrets
+import selectors
 import shutil
 import subprocess
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
@@ -43,27 +46,55 @@ def verify(path, goal=2026, refusal=None):
     return run(hol, "--prime-at-least", str(goal), "--verify", path, article, refusal=refusal)
 
 
+def signal_line(proc, stage, timeout):
+    """Read a short control line with one deadline, including partial writes."""
+    deadline = time.monotonic() + timeout
+    line = bytearray()
+    # Do not read ahead into the sponsor report consumed by communicate().
+    with selectors.DefaultSelector() as ready:
+        ready.register(proc.stdout, selectors.EVENT_READ)
+        while len(line) < 128:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not ready.select(remaining):
+                raise TimeoutError(f"timed out waiting for {stage} after {timeout}s")
+            byte = os.read(proc.stdout.fileno(), 1)
+            if not byte:
+                raise RuntimeError(f"unexpected EOF waiting for {stage}")
+            if byte == b"\n":
+                return line.decode("ascii").rstrip("\r")
+            line.extend(byte)
+    raise RuntimeError(f"oversized signal waiting for {stage}")
+
+
+def stop_server(proc):
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
+    finally:
+        proc.stdout.close()
+
+
 @contextlib.contextmanager
 def replicas(slot):
-    servers, peers, controls = [], [], []
-    try:
+    peers, controls = [], []
+    with contextlib.ExitStack() as cleanup:
         for _ in range(2):
             tokens = ["--admin-token", secrets.token_hex(32), "--sync-token", secrets.token_hex(32)]
             proc = subprocess.Popen([drop, "serve", "--epoch", "7", "--slots", "8",
                                      "--slot-bytes", str(slot), "--listen", "127.0.0.1:0", *tokens],
-                                    stdout=subprocess.PIPE, text=True, env=env)
-            servers.append(proc)
-            line = proc.stdout.readline().strip()
-            if not line.startswith("LISTENING 127.0.0.1:"):
+                                    stdout=subprocess.PIPE, env=env)
+            cleanup.callback(stop_server, proc)
+            line = signal_line(proc, "replica startup", 15)
+            address = re.fullmatch(r"LISTENING (127\.0\.0\.1:([0-9]{1,5}))", line)
+            if not address or not 1 <= int(address[2]) <= 65535:
                 raise RuntimeError("loopback replica did not start")
-            peers.extend(["--replica", line.split()[1]])
+            peers.extend(["--replica", address[1]])
             controls.extend(tokens)
         yield peers, controls
-    finally:
-        for proc in servers:
-            proc.terminate()
-            proc.wait(timeout=10)
-            proc.stdout.close()
 
 
 def transport(work, objects, wanted):
@@ -93,14 +124,15 @@ def sponsor(work):
         return
     paths = [work / name for name in ("policy", "direct.zolean", "alternate.zolean", "restored.zolean")]
     with subprocess.Popen([tools / "examples/proof_bounty", *paths], cwd=ROOT, env=env,
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as client:
         def expect(stage):
-            if client.stdout.readline().strip() != stage:
+            if signal_line(client, f"sponsor {stage}", 120) != stage:
                 raise RuntimeError(f"sponsor did not reach {stage}")
             print("sponsor", stage)
 
         def advance(stage):
-            print(stage, file=client.stdin, flush=True)
+            client.stdin.write((stage + "\n").encode("ascii"))
+            client.stdin.flush()
             if stage == "funded":
                 expect("awarded")
 
@@ -111,7 +143,7 @@ def sponsor(work):
             report, _ = client.communicate(timeout=30)
             if client.returncode:
                 raise RuntimeError("funded recovery failed")
-            print(report.strip())
+            print(report.decode().strip())
         finally:
             if client.poll() is None:
                 client.kill()
@@ -180,6 +212,7 @@ def check(work, advance):
         recovered.rename(work / "restored.zolean")
 
 
-with tempfile.TemporaryDirectory(prefix="dregg-delivery-") as tmp:
-    with sponsor(Path(tmp)) as advance:
-        check(Path(tmp), advance)
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="dregg-delivery-") as tmp:
+        with sponsor(Path(tmp)) as advance:
+            check(Path(tmp), advance)
