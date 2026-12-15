@@ -1657,7 +1657,11 @@ pub fn record_parent_transcript(
 
 /// Construct the fixed standalone coprocessors shared between `prove_sheetpan_step` and `verify_sheetpan_step`.
 pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem, KeccakCo, SelfShoutCo) {
-    let batch_sys = receipt_slot_word_system();
+    let (keccak, canopy) = verifier_coprocessors(layout, segs);
+    (receipt_slot_word_system(), keccak, canopy)
+}
+
+pub(crate) fn verifier_coprocessors(layout: &Layout, segs: &StepSegs) -> (KeccakCo, SelfShoutCo) {
     let keccak_co = KeccakCo {
         variant: Variant::TurboShake12,
         seg: segs.keccak,
@@ -1673,7 +1677,7 @@ pub fn build_fixed_coprocessors(layout: &Layout, segs: &StepSegs) -> (WordSystem
         ShoutDigitBase::Base4,
     )
     .expect("valid canopy SelfShoutCo");
-    (batch_sys, keccak_co, canopy_co)
+    (keccak_co, canopy_co)
 }
 
 /// Permutations of the receipt chain in `S_KECCAK`: `BATCH_LANES` absorbs and two openings.

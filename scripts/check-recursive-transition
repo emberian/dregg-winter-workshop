@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Two producers and an independent verifier for registered word transitions."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+from tempfile import TemporaryDirectory
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAMS = ROOT / "dsig-v2/crates/dsig-sheetpan/descriptors"
+INITIAL = (1, 17, 23, 41)
+
+
+def state_arg(s):
+    return ",".join(map(str, s))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--binary", type=Path, help="prebuilt recursive_transition example")
+    parser.add_argument("--lanes", type=int, default=64, choices=range(1, 65), metavar="1..64")
+    parser.add_argument("--program", choices=["mixer", "store"], default="mixer")
+    args = parser.parse_args()
+    env = dict(os.environ, DSIG_THREADS="2", CARGO_BUILD_JOBS="2")
+    binary = args.binary
+    if binary is None:
+        subprocess.run(["cargo", "build", "--offline", "--locked", "-j2", "--profile", "test",
+                        "-p", "dsig-sheetpan", "--example", "recursive_transition"],
+                       cwd=ROOT, env=env, check=True)
+        binary = ROOT / "target/debug/examples/recursive_transition"
+    binary = binary.resolve()
+
+    def invoke(program, count, end, *action, reject=False):
+        command = [binary, PROGRAMS / f"transition_{program}.wprg", str(args.lanes),
+                   state_arg(INITIAL), str(count), state_arg(end), *action]
+        result = subprocess.run(command, env=env, cwd=run, capture_output=reject, text=True)
+        if reject:
+            if result.returncode != 1 or "transition scope, count or state mismatch" not in result.stderr:
+                raise RuntimeError(f"unexpected cross-program result {result}")
+        else:
+            result.check_returncode()
+
+    with TemporaryDirectory(prefix="sheetpan-") as run:
+        state = INITIAL
+        prior = []
+        for block in range(2):
+            rows = []
+            for lane in range(args.lanes):
+                a, b, c, d = state
+                msg = block * args.lanes + lane + 1
+                if args.program == "mixer":
+                    after = (b, c, d, a ^ msg ^ (b & c))
+                else:
+                    delta = (a ^ b) & msg
+                    after = (a ^ delta, b ^ delta, c, d)
+                rows.append(" ".join(map(str, (*state, *after, msg))))
+                state = after
+            count = (block + 1) * args.lanes
+            witness = Path(run) / "witness"
+            witness.write_text("\n".join(rows) + "\n")
+            receipt = Path(run) / f"block-{block}"
+            invoke(args.program, count, state, "prove", witness, receipt, *prior)
+            witness.unlink()
+            for old in prior:
+                old.unlink()
+            prior = [receipt]
+        invoke(args.program, count, state, "verify", receipt)
+        other = "store" if args.program == "mixer" else "mixer"
+        invoke(other, count, state, "verify", receipt, reject=True)
+        print("Fresh verifier accepted the last receipt and rejected it under the other program.")
+
+
+if __name__ == "__main__":
+    main()
