@@ -2506,6 +2506,15 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.co_receipt_era_idx = era_idx;
     }
 
+    /// The spine supplies the complete anchor to the same verifier used by direct calls.
+    /// Preserve the host's own pin too. Without an explicit pin only its era is local.
+    pub(crate) fn permits_co_receipt_anchor(&self, pin: CoReceiptAnchorPin) -> bool {
+        match self.co_receipt_anchor {
+            Some(required) => required == pin,
+            None => self.co_receipt_era_idx == pin.era_idx,
+        }
+    }
+
     /// Whether a real co-receipt input commitment (`pre_commit_a` / `pre_commit_b`) has been consumed.
     pub fn co_receipt_nullifier_consumed(&self, nf: &Digest50) -> bool {
         self.consumed_co_receipt_nullifiers.contains(nf)

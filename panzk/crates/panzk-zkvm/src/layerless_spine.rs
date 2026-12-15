@@ -59,7 +59,7 @@ use dsig_slab::zk::{ZkPcsMode, ZkSlabError, ZkSlabOpening, ZkSlabProver, ZkSlabV
 
 use crate::bundle::{WordBundleStatement, WordBundleZkProof};
 use crate::bushel_host::{
-    AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, FloorChecker, HostError,
+    AnchorView, AssetDelta, BushelHost, BushelId, CallAuthenticator, CoReceiptAnchorPin, FloorChecker, HostError,
     HostOp, InstanceId, PaywordPayout, SignedCall, TAB_VOUCHER_WIRE_BYTES, TabCircuit, TabState,
     tab_image_cells,
 };
@@ -67,10 +67,7 @@ use crate::clock_wheel::{
     CLOCK_WHEEL_SPAN, ClockWheelCommit, ClockWheelError, ClockWheelItem, MortalClockWheel,
     MortalGapBucket,
 };
-use crate::co_receipt::{
-    AssembledCoReceipt, BatchCoReceipt, CoReceiptError, verify_assembled_co_receipt_with_circuits,
-    verify_batch_co_receipt_with,
-};
+use crate::co_receipt::{AssembledCoReceipt, BatchCoReceipt};
 use crate::spine_sheetpan::{SheetpanCursor, SpineSheetpanCheckpoint, prove_spine_sheetpan_checkpoint};
 use crate::sorted_gap_nft::{
     BatchInsertProof, BatchInsertStatement, BatchInsertWitness, Digest50, GapBatchDelta, GapLeaf,
@@ -3156,6 +3153,37 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         self.apply_block(block, Some(batch), validator_now_ms)
     }
 
+    // Bushel reconstructs its own slots and verifies both legs and conservation at
+    // the supplied anchor. Check the two views agree before spending verification
+    // work. The host's current era was set from this checkpoint before the loop.
+    #[allow(clippy::too_many_arguments)]
+    fn check_co_receipt_envelope(
+        &self,
+        host: &BushelHost<A, F>,
+        turn_idx: usize,
+        turn: &TurnEnvelope<A::Folded>,
+        nfs: &[Digest50],
+        cms: &[Digest50],
+        tct_root: Digest50,
+        expected_fee: u64,
+    ) -> Result<(), SpineError> {
+        if turn.nfs != nfs || turn.cms != cms {
+            return Err(SpineError::TurnProofRejected {
+                turn_idx,
+                reason: "co-receipt slots disagree with envelope".into(),
+            });
+        }
+        if !host.permits_co_receipt_anchor(CoReceiptAnchorPin {
+            tct_root, era_idx: turn.era_idx, native_asset: self.params.native_asset, expected_fee,
+        }) {
+            return Err(SpineError::BushelRejected {
+                turn_idx,
+                reason: "co-receipt anchor disagrees with host".into(),
+            });
+        }
+        Ok(())
+    }
+
     fn apply_block(
         &mut self,
         block: &CheckpointBlock<A::Folded>,
@@ -3554,32 +3582,13 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         });
                     }
                     self.check_carried_profile(turn_idx, assembled.co_receipt.profile, assembled.co_receipt.mode)?;
-                    let leg_a_circuit = staged_bushel.resolve_bushel_leg_circuit(
-                        assembled.co_receipt.bushel_id,
-                        &assembled.co_receipt.leg_a_vk,
+                    self.check_co_receipt_envelope(
+                        &staged_bushel, turn_idx, turn, &assembled.nfs(), &assembled.cms(), pinned_tct_root, expected_fee,
                     )?;
-                    let leg_b_circuit = staged_bushel.resolve_bushel_leg_circuit(
-                        assembled.co_receipt.bushel_id,
-                        &assembled.fill.leg_b_vk,
-                    )?;
-                    verify_assembled_co_receipt_with_circuits(
-                        assembled,
-                        leg_a_circuit,
-                        leg_b_circuit,
-                        &pinned_tct_root,
-                        turn.era_idx,
-                        current_era,
-                        self.params.native_asset,
-                        expected_fee,
-                        &turn.nfs,
-                        &turn.cms,
-                    )
-                    .map_err(|e| SpineError::TurnProofRejected {
-                        turn_idx,
-                        reason: format!("CoReceipt verify failed: {e:?}"),
-                    })?;
                     // Journal the balanced 2-party MixedJoint on the embedded BushelHost.
-                    let sub = staged_bushel.accept_co_receipt(assembled)?;
+                    let sub = staged_bushel.accept_co_receipt_with_anchor(
+                        assembled, &pinned_tct_root, turn.era_idx, self.params.native_asset, expected_fee,
+                    )?;
                     if sub.accepted().is_none() {
                         return Err(SpineError::BushelRejected {
                             turn_idx,
@@ -3600,31 +3609,17 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     for edge in &batch.edges {
                         self.check_carried_profile(turn_idx, edge.co_receipt.profile, edge.co_receipt.mode)?;
                     }
-                    verify_batch_co_receipt_with(
-                        batch,
-                        |b, vk| {
-                            staged_bushel
-                                .resolve_bushel_leg_circuit(b, vk)
-                                .map_err(|_| CoReceiptError::InvalidWitness("batch leg vk not resolvable"))
-                        },
-                        &pinned_tct_root,
-                        turn.era_idx,
-                        current_era,
-                        self.params.native_asset,
-                        expected_fee,
-                        &turn.nfs,
-                        &turn.cms,
-                    )
-                    .map_err(|e| SpineError::TurnProofRejected {
-                        turn_idx,
-                        reason: format!("BatchCoReceipt verify failed: {e:?}"),
-                    })?;
+                    self.check_co_receipt_envelope(
+                        &staged_bushel, turn_idx, turn, &batch.nfs(), &batch.cms(), pinned_tct_root, expected_fee,
+                    )?;
                     // The fee the batch's conservation legs burn on top of its balanced deltas.
                     staged_batch_burned = staged_batch_burned
                         .checked_add(u128::from(expected_fee))
                         .ok_or(SpineError::BurnedFeeOverflow)?;
                     // Journal every edge of the batch on the embedded BushelHost, all or nothing.
-                    let sub = staged_bushel.accept_batch_co_receipt(batch)?;
+                    let sub = staged_bushel.accept_batch_co_receipt_with_anchor(
+                        batch, &pinned_tct_root, turn.era_idx, self.params.native_asset, expected_fee,
+                    )?;
                     if sub.accepted().is_none() {
                         return Err(SpineError::BushelRejected {
                             turn_idx,
@@ -6052,15 +6047,24 @@ mod tests {
         assert_eq!(m_proofs.len(), 1);
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
         let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
-        let app = host
-            .apply_checkpoint_block(&CheckpointBlock {
-                turns: vec![turn],
-                nft_proof: et_proof,
-                mortal_proofs: m_proofs,
-                ephemeral_links: Vec::new(),
-                dpwt,
-                now_ms: 2_000,
-            })
+        let mut block = CheckpointBlock {
+            turns: vec![turn],
+            nft_proof: et_proof,
+            mortal_proofs: m_proofs,
+            ephemeral_links: Vec::new(),
+            dpwt,
+            now_ms: 2_000,
+        };
+        // Rebinding a valid receipt to any other envelope must fail before journaling.
+        block.turns[0].nfs[0][0] ^= 1;
+        assert!(matches!(host.apply_checkpoint_block(&block), Err(SpineError::TurnProofRejected { .. })));
+        block.turns[0].nfs[0][0] ^= 1;
+        host.bushel_host.set_co_receipt_anchor(Some(CoReceiptAnchorPin {
+            tct_root: anchor0, era_idx: era0, native_asset: params.native_asset, expected_fee: fee0 + 1,
+        }));
+        assert!(matches!(host.apply_checkpoint_block(&block), Err(SpineError::BushelRejected { .. })));
+        host.bushel_host.set_co_receipt_anchor(None);
+        let app = host.apply_checkpoint_block(&block)
             .expect("LayerlessSpineHost must accept verified 2-party mortal CoReceipt");
 
         // Block advanced era 1 -> 2, so mortal bucket 1 was immediately evicted to 0 bytes!
@@ -6392,15 +6396,24 @@ mod tests {
         let (et_proof, m_proofs) = host.prepare_block_nullifier_proofs(&[turn.clone()], &[]).unwrap();
         let content = content_commitment_for_candidate(&host, std::slice::from_ref(&turn), &[]);
         let dpwt = mine_content_bound_useful_dpwt(&fx, host.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 500, 1_500, &content);
-        let app = host
-            .apply_checkpoint_block(&CheckpointBlock {
-                turns: vec![turn],
-                nft_proof: et_proof,
-                mortal_proofs: m_proofs,
-                ephemeral_links: Vec::new(),
-                dpwt,
-                now_ms: 2_000,
-            })
+        let mut block = CheckpointBlock {
+            turns: vec![turn],
+            nft_proof: et_proof,
+            mortal_proofs: m_proofs,
+            ephemeral_links: Vec::new(),
+            dpwt,
+            now_ms: 2_000,
+        };
+        // Rebinding a valid receipt to any other envelope must fail before journaling.
+        block.turns[0].cms[0][0] ^= 1;
+        assert!(matches!(host.apply_checkpoint_block(&block), Err(SpineError::TurnProofRejected { .. })));
+        block.turns[0].cms[0][0] ^= 1;
+        host.bushel_host.set_co_receipt_anchor(Some(CoReceiptAnchorPin {
+            tct_root: anchor0, era_idx: era0, native_asset: params.native_asset, expected_fee: fee + 1,
+        }));
+        assert!(matches!(host.apply_checkpoint_block(&block), Err(SpineError::BushelRejected { .. })));
+        host.bushel_host.set_co_receipt_anchor(None);
+        let app = host.apply_checkpoint_block(&block)
             .expect("LayerlessSpineHost accepts the batch");
         assert_eq!(app.turns_verified, 1);
         assert_eq!(app.mortal_nullifiers_inserted, 8);
