@@ -312,6 +312,9 @@ pub struct ChainShieldedPool {
     /// Leaf commitments indexed by `leaf_idx` for exact `O(1)` membership verification during scan/spend.
     leaf_commitments: Vec<[u8; 32]>,
     spent_nullifiers: HashSet<[u8; 32]>,
+    // Public append history, keyed by the consumed channel nullifier.
+    // None records a full payout with no refund leaf. Never store an opening.
+    payword_refunds: BTreeMap<[u8; 32], Option<(u32, usize)>>,
     consumed_auction_locks: HashSet<[u8; 32]>,
     vault_balances: BTreeMap<[u8; 32], u64>,
     published_memos: Vec<Vec<u8>>,
@@ -332,6 +335,7 @@ impl ChainShieldedPool {
             checkpoint_head: 0,
             leaf_commitments: Vec::new(),
             spent_nullifiers: HashSet::new(),
+            payword_refunds: BTreeMap::new(),
             consumed_auction_locks: HashSet::new(),
             vault_balances: BTreeMap::new(),
             published_memos: Vec::new(),
@@ -397,6 +401,37 @@ impl ChainShieldedPool {
 
     pub fn is_nullifier_spent(&self, nf: &[u8; 32]) -> bool {
         self.spent_nullifiers.contains(nf)
+    }
+
+    fn payword_opening(
+        &self,
+        terms: &dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+        channel: &DrgPool5Note,
+        index: u64,
+        secret: &[u8; 32],
+    ) -> Option<([u8; 32], [u8; 32])> {
+        let cm = self.leaf_commitment(index)?;
+        if terms.note_owner_root(secret) != channel.owner_root
+            || terms.app_tag() != channel.app_tag
+            || cm != channel.commitment()
+        {
+            return None;
+        }
+        let nf = pool5_nullifier(&terms.channel_key(secret), &cm, index, &self.pool_scope);
+        Some((cm, nf))
+    }
+
+    /// A leaf remains in the append-only tree after it is consumed. Check
+    /// its channel-specific nullifier before offering work or resuming a lease.
+    pub fn live_payword_leaf(
+        &self,
+        terms: &dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+        channel: &DrgPool5Note,
+        index: u64,
+        secret: &[u8; 32],
+    ) -> Option<[u8; 32]> {
+        let (cm, nf) = self.payword_opening(terms, channel, index, secret)?;
+        (!self.is_nullifier_spent(&nf)).then_some(cm)
     }
 
     pub fn spent_nullifier_count(&self) -> usize {
@@ -543,6 +578,12 @@ impl ChainShieldedPool {
                 stmt.pool_scope, stmt.pool_root, [stmt.nf], [0; 32], 0, [pay, refund],
             )?;
         }
+        // The refund is last for both tick settlement and timeout. Index
+        // only after the nullifier and all output leaves have been applied.
+        let position = (refund != [0; 32]).then(|| {
+            (first + (n - 1) as u32, self.published_memos.len() + n - 1)
+        });
+        self.payword_refunds.insert(stmt.nf, position);
         self.published_memos.extend(envelopes);
         Ok((first, n))
     }
@@ -2835,7 +2876,57 @@ pub struct DreggFiClientWallet {
     guardian_policy_root: [u8; 32],
 }
 
+/// Payer view of a lease at an authenticated snapshot. Settled ticks may
+/// be lower than the last voucher issued. A spent refund is never new credit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PayWordStatus {
+    Open,
+    Exhausted,
+    Refund { ticks: u64, output: DiscoveredInterchainNote, spent: bool },
+}
+
 impl DreggFiClientWallet {
+    /// Recover directly from the channel opening and ledger, even when a
+    /// worker publishes an unreadable envelope. No service journal required.
+    pub fn payword_status(
+        &self,
+        pool: &ChainShieldedPool,
+        terms: &dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+        channel: &DrgPool5Note,
+        channel_idx: u64,
+        secret: &[u8; 32],
+    ) -> Result<PayWordStatus, DreggFiRouterError> {
+        if terms.payer_refund_owner_root != self.owner_root() {
+            return Err(DreggFiRouterError::InvalidConfig("wrong PayWord payer"));
+        }
+        let scope = pool.pool_scope();
+        let (_, nf) = pool.payword_opening(terms, channel, channel_idx, secret)
+            .ok_or(DreggFiRouterError::InvalidConfig("wrong PayWord opening"))?;
+        if !pool.is_nullifier_spent(&nf) {
+            return Ok(PayWordStatus::Open);
+        }
+        let Some(&(leaf, memo_index)) = pool.payword_refunds.get(&nf)
+            .ok_or_else(|| DreggFiRouterError::TamperDetected("missing PayWord history".into()))?
+            .as_ref()
+        else {
+            return Ok(PayWordStatus::Exhausted);
+        };
+        let leaf_idx = u64::from(leaf);
+        let commitment = pool.leaf_commitment(leaf_idx)
+            .ok_or_else(|| DreggFiRouterError::TamperDetected("missing refund leaf".into()))?;
+        let (ticks, note) = terms.recover_refund(channel, &commitment)
+            .ok_or_else(|| DreggFiRouterError::TamperDetected("refund opening mismatch".into()))?;
+        let nullifier = self.compute_nullifier(&commitment, leaf_idx, &scope);
+        Ok(PayWordStatus::Refund {
+            ticks,
+            output: DiscoveredInterchainNote {
+                memo_index, note, leaf_idx, commitment, nullifier, app_metadata: Vec::new(),
+            },
+            spent: pool.is_nullifier_spent(&nullifier),
+        })
+    }
+
+
     /// Derive the full post-quantum key hierarchy from a 32-byte WebAuthn `prf` hardware output.
     pub fn from_webauthn_prf(
         prf_secret: [u8; 32],

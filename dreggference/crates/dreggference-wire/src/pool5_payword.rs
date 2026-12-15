@@ -72,7 +72,7 @@ pub const POOL5_PAYWORD_DEFAULT_MAX_STEPS: usize = 16;
 
 /// Exact witness trace length of `pool5PayWordSettleCircuit(depth, max_steps)`.
 pub const fn pool5_payword_words(depth: usize, max_steps: usize) -> usize {
-    3_349 + 345 * depth + 333 * max_steps
+    3_346 + 345 * depth + 333 * max_steps
 }
 
 #[inline]
@@ -320,14 +320,43 @@ impl Pool5PayWordChannelTerms {
         DrgPool5Note::standard(asset_id, paid, self.payee_owner_root, payee_salt)
     }
 
-    /// Construct the shielded standard `PayerRefundNote(asset, refund, payer_refund_owner_root)`.
+    /// Recover a positive refund from an authenticated output commitment and
+    /// the original channel note. Includes timeout and partial settlements.
+    /// No envelope or voucher is needed. Use a fresh private salt per lease.
+    /// Check the settlement nullifier and leaf inclusion against the ledger
+    /// before treating the result as a credit.
+    pub fn recover_refund(
+        &self,
+        channel: &DrgPool5Note,
+        commitment: &[u8; 32],
+    ) -> Option<(u64, DrgPool5Note)> {
+        if self.max_ticks == 0 || self.max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
+            || self.unit_price == 0 || channel.app_tag != self.app_tag()
+            || *commitment == [0; 32]
+        {
+            return None;
+        }
+        for k in 0..=self.max_ticks {
+            let amount = channel.amount.checked_sub(k.checked_mul(self.unit_price)?)?;
+            if amount == 0 {
+                break;
+            }
+            let note = self.payer_refund_note(channel.asset_id, amount, channel.salt);
+            if ct_eq_32(&note.commitment(), commitment) {
+                return Some((k, note));
+            }
+        }
+        None
+    }
+
+    /// The circuit takes the salt directly from the funded input.
     pub fn payer_refund_note(
         &self,
         asset_id: [u8; 32],
         refund: u64,
-        refund_salt: [u8; 24],
+        channel_salt: [u8; 24],
     ) -> DrgPool5Note {
-        DrgPool5Note::standard(asset_id, refund, self.payer_refund_owner_root, refund_salt)
+        DrgPool5Note::standard(asset_id, refund, self.payer_refund_owner_root, channel_salt)
     }
 }
 
@@ -593,7 +622,6 @@ pub struct Pool5PayWordSettleWitness {
     pub k: u64,
     pub tick_preimage: [u8; 32],
     pub payee_salt: [u8; 24],
-    pub refund_salt: [u8; 24],
     /// Spend key of the settler: the payee's when `k > 0`, the payer's when `k == 0`.
     pub auth_sk: [u8; 32],
     /// Guardian policy root completing the settler's `owner_root`.
@@ -690,7 +718,7 @@ impl Pool5PayWordSettleWitness {
         } else {
             payee_note.commitment()
         };
-        let refund_note = self.terms.payer_refund_note(self.asset_id, refund, self.refund_salt);
+        let refund_note = self.terms.payer_refund_note(self.asset_id, refund, self.salt_in);
         let payer_refund_cm = if refund > 0 {
             refund_note.commitment()
         } else {
@@ -741,7 +769,7 @@ impl Pool5PayWordSettleWitness {
         // 1. Public wires (26 words):
         w.extend_from_slice(&stmt.public_words());
 
-        // 2. Private primary wires (52 words):
+        // 2. Private primary wires (49 words):
         push32(&mut w, &self.asset_id);
         w.push(self.deposit_amt);
         push24(&mut w, &self.salt_in);
@@ -756,7 +784,6 @@ impl Pool5PayWordSettleWitness {
         push32(&mut w, &self.tick_preimage);
         w.push(refund);
         push24(&mut w, &self.payee_salt);
-        push24(&mut w, &self.refund_salt);
         push32(&mut w, &self.auth_sk);
         push32(&mut w, &self.auth_guardian_policy_root);
         push32(&mut w, &[0u8; 32]); // zeroAppTag
@@ -1044,7 +1071,6 @@ mod tests {
         let payer_refund_owner = pool5_owner_root(&pool5_pk_prf(&PAYER_SK), &PAYER_GUARD);
         let salt_in = [0x77u8; 24];
         let payee_salt = [0x88u8; 24];
-        let refund_salt = [0x99u8; 24];
         let binding = [0xAAu8; 32];
         let expiry_slot = 500_000u64;
         let leaf_idx = if depth == 2 { 11u64 } else { 4_201u64 };
@@ -1096,7 +1122,6 @@ mod tests {
             k: u64::from(decoded_v.tick),
             tick_preimage: decoded_v.preimage,
             payee_salt,
-            refund_salt,
             auth_sk: PAYEE_SK,
             auth_guardian_policy_root: PAYEE_GUARD,
             binding,
@@ -1134,7 +1159,7 @@ mod tests {
 
         // Verify output notes match expected shielded standard notes (zero payer<->payee graph on-chain!)
         let expected_payee = wit.terms.payee_proceeds_note(wit.asset_id, 5_000, wit.payee_salt);
-        let expected_refund = wit.terms.payer_refund_note(wit.asset_id, 7_000, wit.refund_salt);
+        let expected_refund = wit.terms.payer_refund_note(wit.asset_id, 7_000, wit.salt_in);
         assert_eq!(stmt_ev80.payee_proceeds_cm, expected_payee.commitment());
         assert_eq!(stmt_ev80.payer_refund_cm, expected_refund.commitment());
         assert!(expected_payee.is_standard());
@@ -1186,6 +1211,20 @@ mod tests {
     }
 
     #[test]
+    fn recover_every_refund_without_tick_or_memo() {
+        let w = build_fixture(2, 16, 3, 500, 8_100);
+        let channel = w.terms.channel_note(w.asset_id, w.deposit_amt, &w.chan_secret, w.salt_in);
+        let recover = |cm| w.terms.recover_refund(&channel, &cm);
+        for k in 0..=16 {
+            let n = w.terms.payer_refund_note(w.asset_id, 8_100 - k * 500, w.salt_in);
+            assert_eq!(recover(n.commitment()), Some((k, n)));
+        }
+        assert_eq!(recover([0; 32]), None);
+        assert_eq!(recover(w.terms.payer_refund_note(w.asset_id, 600, [9; 24]).commitment()), None);
+        assert_eq!(recover(w.terms.payer_refund_note(w.asset_id, 601, w.salt_in).commitment()), None);
+    }
+
+    #[test]
     fn pool5_payword_d2_full_exhaustion_zero_refund() {
         // Exact full channel exhaustion: k = 16 of 16 ticks, deposit = 16 * 500 = 8_000 => refund = 0
         let wit = build_fixture(2, 16, 16, 500, 8_000);
@@ -1221,7 +1260,7 @@ mod tests {
         assert_eq!(stmt_p128, stmt);
         assert!(vk_payload.len() > 1000);
         println!(
-            "pool5_payword d=12 s=16 (12,817 words, vk={} B): Ev80 prove+verify={d12_ev80_ms:.1}ms proof_bytes={} | S128 prove+verify={d12_s128_ms:.1}ms proof_bytes={}",
+            "pool5_payword d=12 s=16 (12,814 words, vk={} B): Ev80 prove+verify={d12_ev80_ms:.1}ms proof_bytes={} | S128 prove+verify={d12_s128_ms:.1}ms proof_bytes={}",
             vk_payload.len(),
             proof_d12.proof_bytes.len(),
             proof_d12_s128.proof_bytes.len(),
@@ -1314,7 +1353,7 @@ mod tests {
         assert_eq!(
             stmt.payer_refund_cm,
             wit.terms
-                .payer_refund_note(wit.asset_id, 12_000, wit.refund_salt)
+                .payer_refund_note(wit.asset_id, 12_000, wit.salt_in)
                 .commitment(),
             "a refund returns the whole deposit to the payer"
         );
@@ -1366,16 +1405,33 @@ mod tests {
             "k = 0 with settle_mode = 0 must violate the Lean-emitted rows"
         );
 
+        // Recompute the entire final sponge and public commitment for a
+        // different salt. Only the link to the funded salt should fail.
+        let (mut changed, mut trace) = synthesize_pool5_payword_witness(&wit).unwrap();
+        let wrong = wit.terms.payer_refund_note(wit.asset_id, 4_000, [9; 24]);
+        changed.payer_refund_cm = wrong.commitment();
+        trace[..POOL5_PAYWORD_PUB_WORDS].copy_from_slice(&changed.public_words());
+        let mut state = absorb_one_block(POOL5_NOTE_TAG, &wrong.body_bytes());
+        let mut pos = trace.len() - (1 + RC12.len()) * state.len();
+        for rc in core::iter::once(None).chain(RC12.iter().copied().map(Some)) {
+            if let Some(rc) = rc {
+                round(&mut state, rc);
+            }
+            trace[pos..pos + state.len()].copy_from_slice(&state);
+            pos += state.len();
+        }
+        assert!(prove_raw(&changed, &trace).is_err(), "refund opening must be payer-recoverable");
+
         // 2. A tick-settlement trace whose settler key words are replaced by the payer's key
-        //    (private words 26 + 39 .. 26 + 47) violates the circuit.
+        //    (private words 26 + 36 .. 26 + 44) violates the circuit.
         let (stmt, mut trace) = synthesize_pool5_payword_witness(&wit).expect("honest trace");
         for i in 0..4 {
             assert_eq!(
-                trace[26 + 39 + i],
+                trace[26 + 36 + i],
                 u64::from_le_bytes(PAYEE_SK[8 * i..8 * i + 8].try_into().unwrap())
             );
-            trace[26 + 39 + i] = u64::from_le_bytes(PAYER_SK[8 * i..8 * i + 8].try_into().unwrap());
-            trace[26 + 43 + i] =
+            trace[26 + 36 + i] = u64::from_le_bytes(PAYER_SK[8 * i..8 * i + 8].try_into().unwrap());
+            trace[26 + 40 + i] =
                 u64::from_le_bytes(PAYER_GUARD[8 * i..8 * i + 8].try_into().unwrap());
         }
         assert!(
