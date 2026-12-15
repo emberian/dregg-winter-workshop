@@ -7,7 +7,8 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
-const settle = process.argv.includes("--settle");
+const rfq = process.argv.includes("--rfq");
+const settle = rfq || process.argv.includes("--settle");
 const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
@@ -51,12 +52,12 @@ try {
   assert.equal(local.exitCode, null);
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
-  const transact = async (data, value, target) => {
-    const hash = await rpc("eth_sendTransaction", { from, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000" });
+  const transact = async (data, value, target, sender = from, expectedStatus = "0x1") => {
+    const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000" });
     for (let attempt = 0; attempt < 100; attempt++) {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
-        assert.equal(receipt.status, "0x1");
+        assert.equal(receipt.status, expectedStatus, hash);
         return receipt;
       }
       await wait(20);
@@ -151,6 +152,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {fixtureByte, terms, fields:orderBytes.map(b => [...b])});
     return {page, owner};
   };
+  if (rfq) {
+    const { runQuote } = await import("./rfq-wallet.mjs");
+    return runQuote({ rpc, transact, sig, word, tail, rows, reopen, tier, schedule, vault:to });
+  }
   let {page, owner} = await reopen(17);
   const recipient = await reopen(23);
   assert.notEqual(recipient.owner, owner);
