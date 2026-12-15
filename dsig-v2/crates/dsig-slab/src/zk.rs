@@ -280,7 +280,9 @@ fn select_uniform_plan(
 /// Fold every bank linear query (`SparseQuery`) by powers of one transcript challenge `lambda` into
 /// a single [`WordClaim`] over table-word indices: bank slot `j`, limb `l` enters at weight
 /// `coeff_j * Y^l`.
-pub(crate) fn fold_bank_queries(
+/// Combine the hidden verifier's sparse bank equations, rejecting a
+/// nonzero residual even when all folded coefficients cancel.
+pub fn fold_bank_queries(
     reserved: &ReservedLayout,
     num_slots: usize,
     queries: &[SparseQuery],

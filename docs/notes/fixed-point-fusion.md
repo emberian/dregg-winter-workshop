@@ -75,3 +75,45 @@ The shared run measured 759,096 bytes for the extra Everyday80 proof and
 951,104 bytes for the Qrom148 public receipt. See the
 [paired accounting](../foundations/workshop-report-dec15.md). Keep this
 experiment opt-in pending joint hiding analysis.
+
+## Recursive source binding
+
+The child matrix digest is now reconstructed in region 9 from the parent
+fold's absorbed source points and values. Child descriptors no longer carry
+an independently supplied four-word matrix digest. Each group has a cursor
+and original source count per recursive child. Adjacent cursors share a cell.
+A nonzero count consumes one source. A zero count skips that child in the
+group. The last cursor covers the whole group when all children are recursive.
+Mixed levels place recursive sources first and retain host-derived leaf sources.
+
+This closes the recursive matrix handoff conditional on the transcript
+addresses and child opening obligations. It does not close the parser,
+derive leaf ragged claims in the book, or prove the child PCS opening.
+The source count is hashed into the reconstructed child commitment.
+Changing that count while retaining every child statement and parent fold
+must trap in the emitted book.
+
+SemVM now records the hidden verifier once and retains an owned continuation
+for its PCS suffix. The continuation runs after transcript recording closes,
+using the same challenges, commitment and folded bank query. A nested recorder
+cannot be used with the current duplex tap cleanup. Twist still has its own
+host verification and extraction. Final public matrix evaluations remain
+host work.
+
+The four static entry calls originally had only two widths unique among
+pointer sites. Reusing region 9 for child reconstruction gives it another
+incoming call. Static route counts therefore cannot be read as the number
+of removable wide-link arguments.
+
+No masking schedule changes in this pass. Shared Arena rounds remain opt-in
+and require joint hiding analysis over all shared challenges and disclosures.
+
+The scoped three-test run passed, including changed child multiplicity and
+cursor traps and fresh-process receipt verification. On the four-shard
+Qrom148 fixture the baseline receipt was 980,616 bytes with 567,296 opening
+bytes. The new receipt was 987,696 bytes with 567,864 opening bytes and
+6,224 bytes of public receipt overhead. Non-opening SemVM communication
+increased from 407,096 to 413,608 bytes, including the eight-byte opening
+length. The added obligation costs 6,512 fixed bytes. The earlier report's
+407,088 convention excludes that length. Cold registry construction plus
+verification took 51.58 ms. These runs use separate Arena rounds.
