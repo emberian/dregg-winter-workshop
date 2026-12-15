@@ -603,11 +603,11 @@ export class VaultWasm {
   }
 
   /** Binary-field proof for local use. The EVM verifier has a different proof format. */
-  async proveEvm(input: EvmJoinSplit, schedule: "fast" | "small") {
+  async proveEvm(input: EvmJoinSplit, schedule: "fast" | "small" | "quarter") {
     const entropy = randomBytes(32);
     try {
       const fields = fieldsExactly(await this.call("dw_evm_prove", [
-        Uint8Array.of(Number(schedule === "small")), input.asset, input.poolScope, input.root,
+        Uint8Array.of(({ fast: 0, small: 1, quarter: 2 } as const)[schedule]), input.asset, input.poolScope, input.root,
         ...input.inputs.flatMap(i => [
           ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
           u64le(BigInt(i.index)), i.path,

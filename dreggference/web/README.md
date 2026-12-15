@@ -67,7 +67,9 @@ All spending operations fail closed when assets, pool scope/root, note paths, as
 
 Open `#lab` and choose **Browser Prover**. The Ethereum workloads construct
 funded synthetic Keccak notes for a transfer, fee payment or withdrawal.
-Both schedules include local verification. The report records the byte
+All schedules include local verification. Fast favors latency. Small
+uses twelve-round checkpoints with a smaller opening. Quarter uses six-round
+checkpoints, trading additional memory for the smallest proof. The report records the byte
 length for every proof. Warm timing excludes the first run when there is
 more than one. The memory figure is the linear-memory high-water mark.
 The native proof format still needs an EVM verifier.
