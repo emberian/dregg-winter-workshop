@@ -333,14 +333,29 @@ async function browserChecks(send, descriptor, deploy, transact) {
     console.log(JSON.stringify({tier,transfer,publication}));
     const buyer = await reopen(23);
     assert.equal(buyer.owner,recipient.owner);
-    const exit = await buyer.page.evaluate(async ({address,invoiceSalt,schedule})=>{
+    const {exit, recovery} = await buyer.page.evaluate(async ({address,invoiceSalt,schedule,archive})=>{
       const {readEvmSnapshot} = await import("/src/evm-snapshot.ts");
       const {bytesToHex,randomBytes} = await import("/src/encoding.ts");
       const {vault,ownerRoot} = window.fixture;
       const asset=new Uint8Array(32);
       const note={ownerRoot,amount:150n,salt:new Uint8Array(invoiceSalt)};
       const cm=await vault.evmCommitment(asset,note);
-      const s = await readEvmSnapshot({request:window.snapshotRpc},vault,address,0n,{invoice:cm});
+      // Only the synthetic recipient's public lookup. Never export the
+      // invoice salt, wallet material, or an unrestricted browser trace.
+      const reads = [];
+      const request = async query => {
+        const result = await window.snapshotRpc(query);
+        if (archive) {
+          let value = result;
+          if (query.method === "eth_getBlockByNumber") value = {hash:result.hash};
+          if (query.method === "eth_getLogs") {
+            value = result.map(({address,topics,removed}) => ({address,topics,removed}));
+          }
+          reads.push({...query,result:value});
+        }
+        return result;
+      };
+      const s = await readEvmSnapshot({request},vault,address,0n,{invoice:cm});
       if (s.state!=="verified") throw new Error("Expected a published payment");
       if (bytesToHex(cm)!==bytesToHex(s.commitments[0])) throw new Error("Wrong invoice");
       const empty=()=>({ownerRoot,amount:0n,salt:randomBytes(24)});
@@ -351,8 +366,11 @@ async function browserChecks(send, descriptor, deploy, transact) {
         outputs:[empty(),empty(),empty()],withdrawal:150n,
         recipient:new Uint8Array(20).fill(0x56),memoHash:randomBytes(32),
       },schedule,true);
-      return {proofMs:performance.now()-beginExit,statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)};
-    },{address:to,invoiceSalt,schedule});
+      return {
+        exit:{proofMs:performance.now()-beginExit,statement:bytesToHex(statement),proof:bytesToHex(proofBytes),digest:"0x"+bytesToHex(digest)},
+        recovery:archive ? {address,invoice:bytesToHex(cm),reads} : null,
+      };
+    },{address:to,invoiceSalt,schedule,archive:!!process.env.EVM_RECOVERY_OUT});
     await buyer.page.context().close();
     const destination="0x"+"56".repeat(20);
     const balance = async a=>BigInt(await rpc("eth_getBalance",a,"latest"));
@@ -362,6 +380,9 @@ async function browserChecks(send, descriptor, deploy, transact) {
     const withdrawal=await rows.spend(to,exit);
     assert.equal(await balance(destination)-before,150n);
     assert.equal(held-await balance(to),150n);
+    if (recovery) {
+      writeFileSync(process.env.EVM_RECOVERY_OUT, JSON.stringify({tier,...recovery},null,2)+"\n",{flag:"wx"});
+    }
     if (capital) {
       const {rows} = capital;
       assert.equal(rows.reduce((n,r)=>n+r.gas,0),transfer.gas+publication+withdrawal.gas);
