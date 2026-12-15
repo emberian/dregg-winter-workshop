@@ -158,6 +158,40 @@ impl IssuedHistory {
     pub fn pending(&self) -> bool {
         self.pending
     }
+    /// Read-only check for local inspection. Equal tick counts alone
+    /// cannot establish an acknowledgement. The worker must retain the
+    /// matching decision or the exact response still awaiting payment.
+    /// This does not establish ledger freshness or admit new work.
+    pub fn delivery_matches(&self, worker: &super::WorkerMeter) -> bool {
+        let tip = worker.voucher();
+        if !self.tip.tokens.starts_with(worker.accepted_tokens())
+            || tip.tick as usize != worker.accepted_tokens().len()
+        {
+            return false;
+        }
+        if self.authorized() == 0 {
+            return tip.tick == 0;
+        }
+        let Ok(frame) = TabTickFrame::from_wire_bytes(&self.tip.frame) else {
+            return false;
+        };
+        if frame.tick != self.authorized()
+            || frame.tab_id != tip.tab_id
+            || frame.allowance_id != tip.allowance_id
+        {
+            return false;
+        }
+        match frame.tick.checked_sub(tip.tick) {
+            Some(0) => {
+                worker.paid_frame() == Some(frame) && worker.paid_digest() == Some(self.tip.digest)
+            }
+            Some(1) if !self.pending => worker
+                .pending_response()
+                .is_ok_and(|bytes| sha256(&[&bytes]) == self.tip.digest),
+            _ => false,
+        }
+    }
+
     pub fn reconcile(
         &self,
         expected_tick: u32,
@@ -606,6 +640,13 @@ impl<'a> InferenceMeter<'a> {
     pub fn tokens(&self) -> &[u32] {
         &self.checkpoint.tokens
     }
+    /// Redeliver the last durable payment without requiring the proof body.
+    /// This never advances the cursor and never issues a new preimage.
+    pub(crate) fn issued_frame(&self) -> Option<TabTickFrame> {
+        let frame = TabTickFrame::from_wire_bytes(&self.checkpoint.frame).ok()?;
+        (frame.tick > 0 && frame.tick == self.released()).then_some(frame)
+    }
+
     pub fn last_response_digest(&self) -> Digest {
         self.checkpoint.digest
     }

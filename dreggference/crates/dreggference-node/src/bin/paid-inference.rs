@@ -6,7 +6,7 @@ use dreggference_node::{
     bonsai_engine::meter::{InferencePolicy, WorkerJournal},
     chain::{ChainClient, RpcChainClient},
     inference_funding::{FundingObserver, FundingPool},
-    paid_service::{LiveLease, PaidClient, PaidModel, PaidWorker},
+    paid_service::{ClientFrontier, LiveLease, PaidClient, PaidModel, PaidWorker},
 };
 use dreggference_sdk::dreggfi_router::draw_os_bytes;
 use dreggference_wire::{
@@ -43,6 +43,8 @@ paid-inference reconcile CONFIG.json TICK   Repair already paid outputs offline
 paid-inference prepare-collection WALLET.json   Prove a worker claim after disconnect
 paid-inference prepare-refund WALLET.json       Prove a buyer timeout at expiry
 Use - instead of CONFIG.json only for offline validation from a pipe.
+In-flight redelivery requires the original live controller. After process exit
+inspect and reconcile recover issued payments only. No new work is authorized.
 This program reads a trusted non-mainnet RPC. It never submits a transaction.
 See docs/notes/paid-inference-cli.md for the private wallet protocol.";
 
@@ -436,14 +438,16 @@ fn run(p: &Purchase) -> Result<()> {
         registry: &registry,
         membrane: p.membrane,
         constraint_book: p.constraint_book.0,
+        publication: None,
     };
-    let mut refresh = |portal: &mut AnchorPortalHost| -> Result<u64> {
-        let (_, slot) = observe(portal.current_era())?;
+    let mut refresh = |portal: &mut AnchorPortalHost| -> Result<(LiveLease, u64)> {
+        let (lease, slot) = observe(portal.current_era())?;
         portal
             .advance_era(slot)
             .map_err(|_| "cannot advance local slot")?;
-        Ok(slot)
+        Ok((lease, slot))
     };
+    let frontier_path = p.session_dir.join("client.frontier");
     for _ in 0..p.steps {
         if p.session_dir
             .join("STOP")
@@ -452,24 +456,55 @@ fn run(p: &Purchase) -> Result<()> {
         {
             break;
         }
-        let offer = worker.offer(refresh(policy.portal)?)?;
+        let offer = worker.offer(refresh(policy.portal)?.1)?;
         // Cold preprocessing and proving may each take many slots.
-        let before = refresh(policy.portal)?;
+        let before = refresh(policy.portal)?.1;
         let nonce = client
             .request(&mut policy, offer)
             .map_err(|_| "request refused by local policy")?;
+        // Keep the independent pin in the running controller. Bytes on disk
+        // can only point to its records, never recreate a missing receipt.
+        let (snapshot, pin) = client.frontier()?.seal(&p.custody.0)?;
+        save(&frontier_path, &snapshot)?;
         let response = worker.respond(nonce, before)?;
-        refresh(policy.portal)?;
-        let (_, payment) = client
-            .fulfill(&mut policy, response)
-            .map_err(|_| "response refused by local policy or Bonsai verifier")?;
+        let (current, _) = refresh(policy.portal)?;
+        let (_, payment) = match client.fulfill(&mut policy, response) {
+            Ok(answer) => answer,
+            Err(_) => {
+                // Only retry an interrupted payment write after the original
+                // callback is confirmed. Never re-run a refused generation.
+                drop(client);
+                let frontier = ClientFrontier::restore(
+                    &private_bytes(&frontier_path)?,
+                    pin,
+                    &p.custody.0,
+                    &current,
+                    &policy,
+                )?;
+                frontier.confirmed_pending(&policy)?;
+                client = PaidClient::resume(
+                    &verifier,
+                    &p.prompt,
+                    p.temperature_q16,
+                    &current,
+                    &p.session_dir.join("client.journal"),
+                    &p.custody.0,
+                    &policy,
+                    frontier,
+                )?;
+                let saved = worker.pending_response()?;
+                if client.awaiting_ack() {
+                    client.recover_payment(&saved)?
+                } else {
+                    client.fulfill(&mut policy, saved)?
+                }
+            }
+        };
         let wire = Zeroizing::new(payment.to_wire_bytes());
         // An exact repeat already has a durable acknowledgement. The meter
         // rejects changed bytes even when the tick number happens to match.
-        worker.acknowledge(&*wire)?;
-        if worker.voucher().tick != payment.tick {
-            return Err("worker did not confirm the next payment".into());
-        }
+        client.reconcile_worker(&mut worker)?;
+        save(&frontier_path, &client.frontier()?.seal(&p.custody.0)?.0)?;
         save(&p.collector_file, &*wire)?;
         save(
             &p.session_dir.join("tokens.json"),

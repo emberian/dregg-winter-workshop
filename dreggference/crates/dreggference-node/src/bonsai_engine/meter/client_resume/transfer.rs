@@ -171,3 +171,85 @@ impl InferenceMeter<'_> {
         Ok(packet)
     }
 }
+
+impl InferenceMeter<'_> {
+    /// Inspect a retired donor without reviving an expired grant. The caller
+    /// pins the kernel, directory and winner. No old call handle is needed.
+    /// None means not yet linked, Some(0) means linked without payment.
+    /// This returns no token history or grant and never writes a decision.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inspect_published_handoff(
+        portal: &panzk_zkvm::anchor_powercall::AnchorPortalHost,
+        directory: &Path,
+        scope: Digest,
+        terms: [Pool5PayWordChannelTerms; 2],
+        paths: [&Path; 2],
+        custody: [&Digest; 2],
+        plan: Digest,
+        prompt: &[u32],
+        temperature_q16: u32,
+        record_path: &Path,
+        pin: Digest,
+    ) -> Result<Option<u32>, InferenceError> {
+        use super::super::PortalHandoff;
+        let open = |i: usize| {
+            Self::locked_snapshot(
+                paths[i],
+                scope,
+                terms[i],
+                plan,
+                prompt,
+                temperature_q16,
+                custody[i],
+            )
+        };
+        let donor = open(0)?;
+        let target = open(1)?;
+        let journal = record(record_path, scope, &donor.key, &target.key)?;
+        let packet = read_packet(&journal)?;
+        let decision = PortalHandoff::at_boundary(
+            portal,
+            directory,
+            scope,
+            &terms[0],
+            donor.tip.tokens.len() as u32,
+            donor.tip.digest,
+        )?;
+        if donor.pending.is_some()
+            || donor.tip.continuation != Some(pin)
+            || packet.digest() != pin
+            || !packet.tokens().ends_with(&donor.tip.tokens)
+            || !packet.targets(&terms[1], scope)
+            || !packet.matches_job(
+                plan,
+                stapled_prompt_digest_for_tokens(prompt),
+                temperature_q16,
+            )
+            || decision.lookup(handoff_predecessor(scope, &terms[0]))? != Some(pin)
+        {
+            return Err(engine_err(
+                "retired donor differs from the published handoff",
+            ));
+        }
+        let paid = target.tip.tokens.len() as u32;
+        if paid > 0 {
+            PortalHandoff::at_boundary(
+                portal,
+                directory,
+                scope,
+                &terms[1],
+                paid,
+                target.tip.digest,
+            )?;
+        }
+        PortalHandoff::new(portal, directory)
+            .confirm_tip(handoff_predecessor(scope, &terms[1]), paid)?;
+        match target.tip.continuation {
+            Some(link) if link == pin => Ok(Some(paid)),
+            None if paid == 0 && target.pending.is_none() => Ok(None),
+            _ => Err(engine_err(
+                "successor journal differs from the published handoff",
+            )),
+        }
+    }
+}

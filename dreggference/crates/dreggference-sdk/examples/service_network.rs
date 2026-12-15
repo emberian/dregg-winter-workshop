@@ -77,65 +77,8 @@ impl Drop for Scratch {
     }
 }
 
-fn award(model: &StapledReplayModel, scope: [u8; 32]) -> Result<Plan> {
-    let prompt = stapled_prompt_digest_for_tokens(model::prompt());
-    let nonce = SeedSource::OsEntropy.draw(b"network/tender");
-    let request = Request {
-        id: sha256(&[b"job/v1", &prompt, &nonce]),
-        model_plan: model_plan(model, &config()),
-        policy: sha256(&[b"allow-one-prefix-transfer/v1", &BOOK, &TEMP.to_le_bytes()]),
-        scope,
-        asset: QUOTE,
-        buyer: escrow::buyer()?,
-        deadline: 500,
-    };
-    let mut pins = vec![];
-    let mut offers = vec![];
-    // Independent fixture identities, including an expensive third offer.
-    for i in 0..3 {
-        let payee = if i < 2 { escrow::worker(i)? } else { [77; 32] };
-        let key = ReceiptPqKey::from_xi(&[80 + i as u8; 32]);
-        pins.push(WorkerPin {
-            key_hash: key.pk_hash(),
-            payee,
-        });
-        let ask = Offer {
-            request,
-            payee,
-            unit_price: if i == 2 { 3 } else { 2 },
-            capacity: 5,
-            ready_at: 400 + 5 * i as u64,
-            slots_per_tick: 1,
-        };
-        let offer = ask.sign(*key.pk(), |m, c| key.sign_message(m, c))?;
-        offers.push(SignedOffer::from_bytes(&offer.to_bytes())?);
-    }
-    offers.reverse();
-    let policy = BuyerPolicy {
-        ticks: 10,
-        cap: CAP,
-        max_price: 2,
-        incumbent: None,
-        switch_cost: 0,
-    };
-    let mut market = Market::default();
-    let plan = market.award(&request, &policy, &pins, &offers, 400)?;
-    assert!(market
-        .award(&request, &policy, &pins, &offers, 400)
-        .is_err());
-    assert_eq!(plan.leases.len(), 2);
-    assert_eq!(plan.reserved, CAP);
-    for i in [0, 1] {
-        assert_eq!(plan.leases[i].payee, escrow::worker(i)?);
-    }
-    println!(
-        "{} signed offers ({} B) → two funded leases, cap {}",
-        offers.len(),
-        offers.len() * SignedOffer::LEN,
-        plan.reserved
-    );
-    Ok(plan)
-}
+#[path = "service_network/admission.rs"]
+mod admission;
 
 fn open(dir: &Path, market: &escrow::Escrow, i: usize, tip: Option<u32>) -> Result<Worker> {
     let o = market.opening(i)?;
@@ -165,7 +108,42 @@ fn funding_digest(scope: &[u8; 32], leases: &[Terms; 2]) -> [u8; 32] {
     ])
 }
 
+// Restore another buyer controller against the live paid and pending frontiers.
+struct Donor<'a> {
+    dir: &'a Path,
+    custody: &'a [u8; 32],
+    model: &'a StapledReplayModel<'a>,
+    scope: [u8; 32],
+    terms: Terms,
+}
+
+impl<'a> Donor<'a> {
+    fn replica(
+        &self,
+        name: &str,
+        paid: (u32, [u8; 32]),
+        pending: Option<[u8; 32]>,
+    ) -> Result<InferenceMeter<'a>> {
+        let snapshot = self.dir.join(name);
+        fs::copy(self.dir.join("buyer-0"), &snapshot)?;
+        Ok(InferenceMeter::resume(
+            self.model,
+            &config(),
+            model::prompt(),
+            TEMP,
+            self.scope,
+            self.terms,
+            &snapshot,
+            self.custody,
+            paid.0,
+            paid.1,
+            pending,
+        )?)
+    }
+}
+
 struct Evidence {
+    scope: [u8; 32],
     archive: Archive,
     pins: Vec<ExpectedCall>,
     publication: PathBuf,
@@ -175,25 +153,26 @@ struct Evidence {
 impl Evidence {
     // A restored controller can hold an old, locally valid donor snapshot.
     // Consult the retained decision before requesting work and again before
-    // paying. The local fixture serializes decisions and payment callbacks.
+    // paying. This is advisory. Publication inside fulfill
+    // orders even a response already in flight against a transfer.
     fn check_active(
         &self,
         portal: &AnchorPortalHost,
-        scope: [u8; 32],
         terms: &Terms,
+        paid: u32,
         inherited: Option<[u8; 32]>,
     ) -> Result<()> {
+        let scope = self.scope;
         let authority = PortalHandoff::new(portal, &self.publication);
-        let donor = authority.lookup(handoff_predecessor(scope, &self.leases[0]))?;
-        if terms == &self.leases[0] && donor.is_none() && inherited.is_none() {
+        // Check the next slot as well as the lease index. A crash can
+        // leave a transfer selected before its index is published.
+        authority.confirm_tip(handoff_predecessor(scope, terms), paid)?;
+        if terms == &self.leases[0] && inherited.is_none() {
             return Ok(());
         }
         if terms == &self.leases[1]
-            && donor.is_some()
-            && donor == inherited
-            && authority
-                .lookup(handoff_predecessor(scope, terms))?
-                .is_none()
+            && inherited.is_some()
+            && inherited == authority.lookup(handoff_predecessor(scope, &self.leases[0]))?
         {
             return Ok(());
         }
@@ -206,12 +185,13 @@ fn buy(
     client: &mut InferenceMeter,
     policy: &mut InferencePolicy<'_, panzk_zkvm::bushel_host::MacKeyring, observer::Fixed>,
     evidence: &mut Evidence,
-    scope: [u8; 32],
+    retry: Option<&Donor>,
 ) -> Result<InferenceCall> {
+    let scope = evidence.scope;
     evidence.check_active(
         policy.portal,
-        scope,
         client.terms(),
+        client.released(),
         client.handoff_digest(),
     )?;
     let offer = worker.offer()?;
@@ -233,11 +213,22 @@ fn buy(
     };
     evidence.check_active(
         policy.portal,
-        scope,
         client.terms(),
+        client.released(),
         client.handoff_digest(),
     )?;
+    let mut pending = retry
+        .map(|donor| donor.replica("retry", (0, [0; 32]), Some(call.nonce())))
+        .transpose()?;
     let (token, frame) = policy.fulfill(client, &call, response.clone())?;
+    // Replay the saved challenge after the first callback has committed.
+    if let Some(replica) = pending.as_mut() {
+        let (again, duplicate) = policy.fulfill(replica, &call, response.clone())?;
+        assert!(again == token && duplicate == frame);
+        assert_eq!(replica.chain().digest(), client.chain().digest());
+        assert_eq!(replica.released(), 1);
+        println!("identical published callback recovered the same first payment");
+    }
     let pin = ExpectedCall::confirmed(policy, &call, *client.terms(), scope)?;
     evidence.archive.push(call.nonce(), offer, response)?;
     evidence.pins.push(pin);
@@ -254,26 +245,23 @@ fn buy(
 
 impl Evidence {
     // Keep controller pins and observed Pool5 outcomes off the archive channel.
-    fn check(
-        &self,
-        dir: &Path,
-        scope: [u8; 32],
-        terms: [Terms; 2],
-        chain: [u8; 32],
-        paid: [u64; 2],
-        idle: bool,
-    ) -> Result<()> {
-        let archive = dir.join("responses");
+    fn check(&self, chain: [u8; 32], paid: [u64; 2], idle: bool) -> Result<()> {
+        // Separate transport paths do not isolate same-user processes.
+        let audit_dir = Scratch::new()?;
+        let archive = audit_dir.0.join("responses");
         self.archive.write_to(File::create(&archive)?)?;
         let mut child = Command::new(env::current_exe()?)
             .arg(if idle { "--audit-idle" } else { "--audit" })
             .arg(&archive)
             .arg(&self.publication)
+            .env_clear()
+            .envs(env::var_os(model::PATH).map(|path| (model::PATH, path)))
+            .env("DSIG_THREADS", "2")
             .stdin(Stdio::piped())
             .spawn()?;
         let mut tx = child.stdin.take().ok_or("missing auditor input")?;
-        tx.write_all(&scope)?;
-        tx.write_all(&ExpectedCall::encode_terms(&terms))?;
+        tx.write_all(&self.scope)?;
+        tx.write_all(&ExpectedCall::encode_terms(&self.leases))?;
         for fee in paid {
             tx.write_all(&fee.to_le_bytes())?;
         }
@@ -322,47 +310,28 @@ fn audit(idle: bool) -> Result<()> {
     let mut replaced = terms;
     replaced[1].payee_owner_root[0] ^= 1;
     assert_ne!(funding_digest(&scope, &replaced), committed);
-    let grant = PortalHandoff::new(&portal, &dir)
-        .lookup(handoff_predecessor(scope, &terms[0]))?
-        .ok_or("missing retained transfer")?;
-    let mut pins = vec![];
-    input.take(64 * 1024).read_to_end(&mut pins)?;
-    let expected = ExpectedCall::decode_all(&pins)?;
-    ExpectedCall::check_transfer(&expected, scope, terms, grant, idle)?;
-    assert!(ExpectedCall::check_transfer(&expected, scope, terms, grant, !idle).is_err());
-    if !idle {
-        let mut wrong = grant;
-        wrong[0] ^= 1;
-        assert!(ExpectedCall::check_transfer(&expected, scope, terms, wrong, false).is_err());
-    }
+    let expected = ExpectedCall::read_all(&mut input)?;
+    // Verify every paid boundary and recover each grant against the final
+    // donor tick independently of the archive and the controller's copy.
+    let grants = ExpectedCall::check_publications(&expected, &portal, &dir, &terms)?;
     let weights = model::load()?;
     let verifier = StapledReplayModel::commit(&weights)?;
     let file = File::open(env::args_os().nth(2).ok_or("missing archive")?)?;
-    let report = if idle {
-        Archive::verify_reader_idle(
-            file,
-            64 << 20,
-            &verifier,
-            &config(),
-            model::prompt(),
-            TEMP,
-            &expected,
-            scope,
-            terms,
-            grant,
-        )?
-    } else {
-        Archive::verify_reader(
-            file,
-            64 << 20,
-            &verifier,
-            &config(),
-            model::prompt(),
-            TEMP,
-            &expected,
-        )?
-    };
-    report.check_effects(&payouts, CAP)?;
+    let report = Archive::verify_funded(
+        file,
+        64 << 20,
+        &verifier,
+        &config(),
+        model::prompt(),
+        TEMP,
+        &expected,
+        scope,
+        &terms,
+        &grants,
+        &payouts,
+        CAP,
+        chain,
+    )?;
     let ticks = if idle { [2u32, 0] } else { [2, 2] };
     if report.final_chain != chain
         || report.reserved != CAP
@@ -374,7 +343,13 @@ fn audit(idle: bool) -> Result<()> {
     {
         return Err("generation or funding mismatch".into());
     }
-    // Even one unit shifted to an idle successor must fail reconciliation.
+    // Absent evidence differs from an explicit zero. Even a one-unit
+    // shift between known payees must fail reconciliation.
+    if idle {
+        let mut missing = payouts.clone();
+        missing.remove(&terms[1].app_tag());
+        assert!(report.check_effects(&missing, CAP).is_err());
+    }
     let mut shifted = payouts;
     *shifted.get_mut(&terms[0].app_tag()).unwrap() -= 1;
     *shifted.get_mut(&terms[1].app_tag()).unwrap() += 1;
@@ -382,7 +357,7 @@ fn audit(idle: bool) -> Result<()> {
     println!(
         "fresh audit: {} response bytes, {} pins bytes, {} tokens, {} paid, ticks {ticks:?}, {} refunded",
         report.response_bytes,
-        pins.len(),
+        ExpectedCall::encode_all(&expected).len(),
         report.tokens.len(),
         report.paid,
         report.reserved - report.paid
@@ -410,8 +385,20 @@ fn resume_transfer<'a>(
     let donor = dir.join("buyer-0");
     let recipient = dir.join("buyer-1");
     let record = dir.join("transfer");
-    let publication_dir = dir.join("publication");
-    let mut winner = PortalHandoff::new(&*policy.portal, &publication_dir);
+    let publication_dir = policy
+        .publication
+        .ok_or("handoff requires a shared publication directory")?;
+    let authority = || {
+        PortalHandoff::at_boundary(
+            &*policy.portal,
+            publication_dir,
+            scope,
+            &funded[0],
+            paid.0,
+            paid.1,
+        )
+    };
+    let mut winner = authority()?;
     let candidate = policy.prepare_handoff(&source, last, &target, &record)?;
     let record_len = fs::metadata(&record)?.len();
 
@@ -435,6 +422,28 @@ fn resume_transfer<'a>(
         .lookup(handoff_predecessor(scope, &funded[0]))?
         .ok_or("missing published grant")?;
     assert_eq!(pin, candidate);
+    // A fresh observer after expiry can inspect without resurrecting a grant.
+    let closed = AnchorPortalHost::new(KERNEL, funded[1].expiry_slot + 1, 6, false)
+        .map_err(|e| format!("{e:?}"))?;
+    let inspect = |expected| {
+        InferenceMeter::inspect_published_handoff(
+            &closed,
+            publication_dir,
+            scope,
+            funded,
+            [&donor, &recipient],
+            [custody, custody],
+            plan,
+            model::prompt(),
+            TEMP,
+            &record,
+            expected,
+        )
+    };
+    assert_eq!(inspect(pin)?, None);
+    let mut wrong = pin;
+    wrong[0] ^= 1;
+    assert!(inspect(wrong).is_err());
     let retired = fs::read(&donor)?;
     assert!(retired != fs::read(&initial[0])?, "donor was never retired");
     assert!(
@@ -460,7 +469,7 @@ fn resume_transfer<'a>(
         InferenceMeter::recover_confirmed_frame(&donor, scope, funded[0], paid.0, paid.1)?;
 
     let recover = |a: &Path, b: &Path| {
-        let mut reopened = PortalHandoff::new(&*policy.portal, &publication_dir);
+        let mut reopened = authority()?;
         policy.recover_handoff(
             last,
             scope,
@@ -478,6 +487,7 @@ fn resume_transfer<'a>(
     assert_eq!(packet.digest(), pin);
     assert_eq!(packet.chain_digest(), chain);
     let linked = fs::read(&recipient)?;
+    assert_eq!(inspect(pin)?, Some(0));
     assert!(linked != fs::read(&initial[1])?, "successor link missing");
     // Recovering a prepared pair and replaying a completed transfer must
     // converge to exactly the same linked snapshots and payment frontier.
@@ -515,6 +525,8 @@ fn resume_transfer<'a>(
 
 fn market() -> Result<()> {
     let dir = Scratch::new()?;
+    let operators = [Scratch::new()?, Scratch::new()?];
+    let retained = Scratch::new()?;
     let tier = match env::var("DREGG_AUCTION_TIER").as_deref() {
         Ok("Standard128") => SolanaSecurityTier::Standard128,
         Ok("Everyday80") | Err(env::VarError::NotPresent) => SolanaSecurityTier::Everyday80,
@@ -523,10 +535,11 @@ fn market() -> Result<()> {
     let (host, deliveries) = escrow::auction()?;
     let scope = host.pool_scope();
     let mut evidence;
-    let (mut pool, terms, chain, idle) = {
+    let (mut pool, chain, idle) = {
         let weights = model::load()?;
         let model = StapledReplayModel::commit(&weights)?;
-        let plan = award(&model, scope)?;
+        let award = admission::award(&model, scope)?;
+        let plan = &award.plan;
         let custody = SeedSource::OsEntropy.draw(b"network/payer");
         let client = |i: usize| {
             let l = &plan.leases[i];
@@ -550,15 +563,14 @@ fn market() -> Result<()> {
         assert_eq!(a.plan_digest(), plan.request.model_plan);
         let terms = [*a.terms(), *b.terms()];
         plan.check_terms(&terms)?;
-        let publication = dir.0.join("publication");
-        fs::create_dir(&publication)?;
         evidence = Evidence {
+            scope,
             archive: Archive::default(),
             pins: vec![],
-            publication,
+            publication: retained.0.clone(),
             leases: terms,
         };
-        let pool = escrow::fund(host, deliveries, terms, tier)?;
+        let pool = escrow::fund(host, deliveries, terms, tier, &award)?;
         assert_eq!(pool.pool().pool_scope(), scope);
         let mut lair = observer::observer(400);
         let mut registry = MembraneRegistry::new();
@@ -573,16 +585,41 @@ fn market() -> Result<()> {
             funding_digest(&scope, &terms),
         )?;
         let mut policy = InferencePolicy {
+            publication: Some(&retained.0),
             portal: &mut portal,
             lair: &mut lair,
             registry: &registry,
             membrane: 1,
             constraint_book: BOOK,
         };
-        let mut first = open(&dir.0, &pool, 0, None)?;
-        buy(&mut first, &mut a, &mut policy, &mut evidence, scope)?;
-        let last = buy(&mut first, &mut a, &mut policy, &mut evidence, scope)?;
+        let mut first = open(&operators[0].0, &pool, 0, None)?;
+        let donor = Donor {
+            dir: &dir.0,
+            custody: &custody,
+            model: &model,
+            scope,
+            terms: terms[0],
+        };
+        buy(&mut first, &mut a, &mut policy, &mut evidence, Some(&donor))?;
+        let last = buy(&mut first, &mut a, &mut policy, &mut evidence, None)?;
         let earned_a = sha256(&[&first.voucher()?]);
+        // A second buyer replica requests a genuine third result while A
+        // is still active. Delay delivery until the transfer has committed.
+        let paid = policy.checkpoint(&last)?;
+        // Tick one is already stale, even before the donor retires.
+        assert!(evidence
+            .check_active(policy.portal, &terms[0], 1, None)
+            .is_err());
+        let mut rival = donor.replica("competing", paid, None)?;
+        evidence.check_active(
+            policy.portal,
+            rival.terms(),
+            rival.released(),
+            rival.handoff_digest(),
+        )?;
+        let late = policy.request(&mut rival, first.offer()?)?;
+        let response = first.respond(late.nonce())?;
+        let pending = fs::read(dir.0.join("competing"))?;
         drop(first);
         // The old worker cannot assist the handoff. Only the client
         // authorizes disclosure of its already verified two-token prefix.
@@ -592,16 +629,40 @@ fn market() -> Result<()> {
             .map_err(|e| format!("{e:?}"))?;
         let (mut b, packet, pin) =
             resume_transfer(a, b, &last, &policy, &model, &dir.0, scope, &custody)?;
+        // Bypass the advisory check deliberately. The ordinary callback
+        // must still reject this delayed response under the policy itself.
+        let refusal = policy
+            .fulfill(&mut rival, &late, response)
+            .err()
+            .ok_or("late donor continuation released payment")?;
+        assert!(
+            refusal
+                .to_string()
+                .contains("paid boundary already consumed"),
+            "unexpected donor refusal {refusal}"
+        );
+        assert!(
+            policy.checkpoint(&late).is_err(),
+            "losing callback was resolved"
+        );
+        assert_eq!(policy.checkpoint(&last)?, paid);
+        assert_eq!(rival.released(), paid.0);
+        assert!(fs::read(dir.0.join("competing"))? == pending);
+        drop(rival);
+        println!(
+            "ordinary fulfill refused competing donor result after transfer, payment stayed at tick {}",
+            paid.0
+        );
         assert!(evidence
-            .check_active(policy.portal, scope, &terms[0], None)
+            .check_active(policy.portal, &terms[0], paid.0, None)
             .is_err());
         assert!(evidence
-            .check_active(policy.portal, scope, &terms[1], None)
+            .check_active(policy.portal, &terms[1], 0, None)
             .is_err());
         let mut other = pin;
         other[0] ^= 1;
         assert!(evidence
-            .check_active(policy.portal, scope, &terms[1], Some(other))
+            .check_active(policy.portal, &terms[1], 0, Some(other))
             .is_err());
         let recovered_a = InferenceMeter::recover_confirmed_frame(
             &dir.0.join("buyer-0"),
@@ -627,10 +688,30 @@ fn market() -> Result<()> {
         let idle = pool.idle_successor(&recovered_a.to_wire_bytes())?;
         assert_eq!(idle.paid, [4, 0]);
         assert_eq!((idle.buyer, idle.seller), (136, 110));
-        evidence.check(&dir.0, scope, terms, b.chain().digest(), idle.paid, true)?;
-        let mut second = open(&dir.0, &pool, 1, None)?;
+        evidence.check(b.chain().digest(), idle.paid, true)?;
+        let idle_len = evidence.pins.len();
+        let mut second = open(&operators[1].0, &pool, 1, None)?;
         second.handoff(&bytes, pin)?;
-        let first_b = buy(&mut second, &mut b, &mut policy, &mut evidence, scope)?;
+        let first_b = buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
+        // The idle snapshot passed before this callback. Once B has a
+        // published payment, the same snapshot cannot attest the live tip.
+        assert!(
+            ExpectedCall::check_publications(
+                &evidence.pins[..idle_len],
+                policy.portal,
+                &evidence.publication,
+                &terms
+            )
+            .is_err(),
+            "obsolete idle evidence passed after the successor was paid"
+        );
+        ExpectedCall::check_publications(
+            &evidence.pins,
+            policy.portal,
+            &evidence.publication,
+            &terms,
+        )?;
+        println!("superseded idle evidence rejected after first successor payment");
         let boundary = policy.checkpoint(&first_b)?;
         drop(second);
         drop(b);
@@ -640,6 +721,26 @@ fn market() -> Result<()> {
         drop(bytes);
         let successor = dir.0.join("buyer-1");
         let after_payment = fs::read(&successor)?;
+        let observer = AnchorPortalHost::new(KERNEL, terms[1].expiry_slot + 1, 6, false)
+            .map_err(|e| format!("{e:?}"))?;
+        assert_eq!(
+            InferenceMeter::inspect_published_handoff(
+                &observer,
+                &retained.0,
+                scope,
+                terms,
+                [&dir.0.join("buyer-0"), &successor],
+                [&custody, &custody],
+                plan.request.model_plan,
+                model::prompt(),
+                TEMP,
+                &dir.0.join("transfer"),
+                pin,
+            )?,
+            Some(1)
+        );
+        assert!(fs::read(&successor)? == after_payment);
+        println!("Fresh portal after expiry confirmed the linked successor at tick 1 without resuming service");
         let packet = policy.recover_handoff(
             &last,
             scope,
@@ -650,7 +751,16 @@ fn market() -> Result<()> {
             model::prompt(),
             TEMP,
             &dir.0.join("transfer"),
-            &mut PortalHandoff::new(&*policy.portal, &dir.0.join("publication")),
+            &mut PortalHandoff::at_boundary(
+                &*policy.portal,
+                policy
+                    .publication
+                    .ok_or("missing shared publication directory")?,
+                scope,
+                &terms[0],
+                paid.0,
+                paid.1,
+            )?,
         )?;
         assert_eq!(packet.digest(), pin);
         assert!(
@@ -672,17 +782,17 @@ fn market() -> Result<()> {
             &packet,
         )?;
         assert_eq!((b.released(), b.chain().steps_taken()), (1, 3));
-        let mut second = open(&dir.0, &pool, 1, Some(1))?;
+        let mut second = open(&operators[1].0, &pool, 1, Some(1))?;
         second.handoff(&packet.to_bytes(), pin)?;
-        buy(&mut second, &mut b, &mut policy, &mut evidence, scope)?;
+        buy(&mut second, &mut b, &mut policy, &mut evidence, None)?;
         assert_eq!(b.chain().steps_taken(), 4);
-        (pool, terms, b.chain().digest(), idle)
+        (pool, b.chain().digest(), idle)
     };
     // Fresh worker processes need no model for collection. The client and
     // both workers' forward states have left the system.
     let frames = [
-        open(&dir.0, &pool, 0, Some(2))?.voucher()?,
-        open(&dir.0, &pool, 1, Some(2))?.voucher()?,
+        open(&operators[0].0, &pool, 0, Some(2))?.voucher()?,
+        open(&operators[1].0, &pool, 1, Some(2))?.voucher()?,
     ];
     let balances = pool.settle([&frames[0], &frames[1]], idle)?;
     assert_eq!(balances.paid, [4, 4]);
@@ -695,7 +805,7 @@ fn market() -> Result<()> {
         ),
         (132, 110, 136, 140)
     );
-    evidence.check(&dir.0, scope, terms, chain, balances.paid, false)
+    evidence.check(chain, balances.paid, false)
 }
 
 fn main() -> Result<()> {

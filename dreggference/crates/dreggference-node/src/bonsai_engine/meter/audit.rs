@@ -14,13 +14,17 @@ use super::super::{
     STAPLED_REPLAY_MAGIC,
 };
 use super::{
-    handoff::GenerationHandoff, policy::step_request, replay, sha256, InferenceCall,
-    InferencePolicy, VrfServerCommitment,
+    handoff::{GenerationHandoff, MAX_GENERATION_STEPS},
+    handoff_predecessor,
+    policy::step_request,
+    replay, sha256, HandoffWinner, InferenceCall, InferencePolicy, PortalHandoff,
+    VrfServerCommitment,
 };
 use dreggference_wire::pool5_payword::{
     Pool5PayWordChannelTerms as Terms, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
 };
 use panzk_zkvm::{
+    anchor_powercall::AnchorPortalHost,
     bushel_host::{CallAuthenticator, FloorChecker},
     soonvar::SoonState,
 };
@@ -29,6 +33,7 @@ use std::io::{Read, Write};
 
 const PROOFS: &[u8; 8] = b"DRGAUD01";
 const PINS: &[u8; 8] = b"DRGPIN01";
+const MAX_PIN_BYTES: usize = PINS.len() + 285 * MAX_GENERATION_STEPS;
 type Digest = [u8; 32];
 
 fn take<const N: usize>(src: &mut &[u8]) -> Result<[u8; N], String> {
@@ -111,29 +116,141 @@ impl ExpectedCall {
         })
     }
 
-    /// Match a two-lease run to decisions retained separately from its archive.
-    /// Check the order and winning grant before spending time on model replay.
-    /// This is an admission check. Replay must still reconstruct the grant.
-    pub fn check_transfer(
+    /// Read the winning grants from the trusted portal and check each
+    /// response against the published continuation at its lease-local tick.
+    /// Pass the returned grants to [Archive::verify_funded] for proof replay.
+    pub fn check_publications(
+        pins: &[Self],
+        portal: &AnchorPortalHost,
+        directory: &std::path::Path,
+        funded: &[Terms],
+    ) -> Result<Vec<Digest>, String> {
+        let scope = pins.first().ok_or("missing published work")?.scope;
+        if pins.len() > MAX_GENERATION_STEPS || funded.is_empty() || funded.len() > pins.len() + 1 {
+            return Err("invalid publication count".into());
+        }
+        let mut winners = Vec::with_capacity(funded.len() - 1);
+        let authority = PortalHandoff::new(portal, directory);
+        let mut rest = pins;
+        for (i, lease) in funded.iter().enumerate() {
+            let key = handoff_predecessor(scope, lease);
+            let mut paid = 0;
+            let mut response = [0; 32];
+            while let Some((pin, tail)) = rest.split_first() {
+                if pin.terms != *lease {
+                    break;
+                }
+                if pin.scope != scope
+                    || pin.tick != paid + 1
+                    || u64::from(pin.tick) > lease.max_ticks
+                    || pin.handoff != winners.last().copied()
+                {
+                    return Err(format!("unexpected published callback on lease {i}"));
+                }
+                authority
+                    .confirm_step(key, paid, response, pin.response)
+                    .map_err(|e| format!("lease {i} tick {}: {e}", pin.tick))?;
+                paid = pin.tick;
+                response = pin.response;
+                rest = tail;
+            }
+            if i + 1 == funded.len() {
+                // In particular, an omitted first successor response must
+                // never masquerade as a zero-paid, idle terminal transfer.
+                authority
+                    .confirm_tip(key, paid)
+                    .map_err(|e| format!("lease {i} terminal boundary: {e}"))?;
+                break;
+            }
+            let boundary =
+                PortalHandoff::at_boundary(portal, directory, scope, lease, paid, response)
+                    .map_err(|e| format!("lease {i} boundary: {e}"))?;
+            let winner = boundary
+                .lookup(key)
+                .map_err(|e| format!("lease {i} publication: {e}"))?
+                .ok_or("missing published transfer")?;
+            winners.push(winner);
+        }
+        if !rest.is_empty() {
+            return Err("unmatched published callbacks".into());
+        }
+        Ok(winners)
+    }
+
+    /// Check the independently retained funding order and settlement before
+    /// reading any proofs. Every intermediate lease must have a paid callback
+    /// to hand off. Only the terminal lease may have zero callbacks.
+    fn admit_funding(
         pins: &[Self],
         scope: Digest,
-        [donor, successor]: [Terms; 2],
-        winner: Digest,
-        idle: bool,
-    ) -> Result<(), String> {
-        let split = pins.iter().take_while(|p| p.terms == donor).count();
-        if split == 0
-            || donor.app_tag() == successor.app_tag()
-            || idle != (split == pins.len())
-            || pins.iter().any(|p| p.scope != scope)
-            || pins[..split].iter().any(|p| p.handoff.is_some())
-            || pins[split..]
-                .iter()
-                .any(|p| p.terms != successor || p.handoff != Some(winner))
+        funded: &[Terms],
+        winners: &[Digest],
+        payouts: &BTreeMap<Digest, u64>,
+        cap: u64,
+    ) -> Result<Option<(Terms, Digest)>, String> {
+        let last = pins.last().ok_or("missing funded work")?;
+        if pins.len() > MAX_GENERATION_STEPS
+            || funded.is_empty()
+            || funded.len() > pins.len() + 1
+            || winners.len() != funded.len() - 1
+            || payouts.len() != funded.len()
         {
-            return Err("callbacks disagree with funded handoff".into());
+            return Err("incomplete or excessive funded run".into());
         }
-        Ok(())
+        let mut roots = BTreeSet::new();
+        let mut remaining = cap;
+        let mut offset = 0;
+        for (i, lease) in funded.iter().enumerate() {
+            if lease.unit_price == 0
+                || lease.max_ticks == 0
+                || lease.max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
+                || lease.payer_refund_owner_root != funded[0].payer_refund_owner_root
+                || !roots.insert(lease.pay_root)
+                || (i > 0 && funded[i - 1].payee_owner_root == lease.payee_owner_root)
+            {
+                return Err(format!("invalid or repeated funded lease {i}"));
+            }
+            remaining = remaining
+                .checked_sub(lease_limit(lease)?)
+                .ok_or("funded leases exceed cap")?;
+            let winner = i.checked_sub(1).map(|j| winners[j]);
+            let count = pins[offset..]
+                .iter()
+                .take_while(|p| p.terms == *lease)
+                .count();
+            let due = lease
+                .unit_price
+                .checked_mul(count as u64)
+                .ok_or("fee overflow")?;
+            if count as u64 > lease.max_ticks
+                || payouts.get(&lease.app_tag()) != Some(&due)
+                || pins[offset..offset + count]
+                    .iter()
+                    .enumerate()
+                    .any(|(j, p)| {
+                        p.scope != scope || p.handoff != winner || p.tick as usize != j + 1
+                    })
+            {
+                return Err(format!(
+                    "callbacks or payouts disagree with funded lease {i}"
+                ));
+            }
+            if count == 0 {
+                if i + 1 != funded.len()
+                    || offset != pins.len()
+                    || pins.len() >= MAX_GENERATION_STEPS
+                    || last.slot >= lease.expiry_slot
+                {
+                    return Err("invalid idle lease".into());
+                }
+                return Ok(Some((*lease, winner.ok_or("missing terminal grant")?)));
+            }
+            offset += count;
+        }
+        if offset != pins.len() {
+            return Err("callbacks outside funded run".into());
+        }
+        Ok(None)
     }
 
     /// Two authenticated funding records, donor first, 120 bytes each.
@@ -198,7 +315,21 @@ impl ExpectedCall {
         out
     }
 
+    /// Read one complete pin stream. Probe beyond the maximum record count
+    /// to distinguish EOF from an attacker-supplied suffix.
+    pub fn read_all(reader: impl Read) -> Result<Vec<Self>, String> {
+        let mut bytes = Vec::new();
+        reader
+            .take(MAX_PIN_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| e.to_string())?;
+        Self::decode_all(&bytes)
+    }
+
     pub fn decode_all(bytes: &[u8]) -> Result<Vec<Self>, String> {
+        if bytes.len() > MAX_PIN_BYTES {
+            return Err("too many audit pins".into());
+        }
         let mut src = bytes.strip_prefix(PINS).ok_or("invalid audit pins")?;
         let mut pins = Vec::new();
         while !src.is_empty() {
@@ -221,6 +352,13 @@ impl ExpectedCall {
     }
 }
 
+fn lease_limit(lease: &Terms) -> Result<u64, String> {
+    lease
+        .max_ticks
+        .checked_mul(lease.unit_price)
+        .ok_or_else(|| "lease limit overflow".into())
+}
+
 struct Entry {
     nonce: Digest,
     offer: VrfServerCommitment,
@@ -239,7 +377,7 @@ impl Archive {
         offer: VrfServerCommitment,
         response: Vec<u8>,
     ) -> Result<(), String> {
-        if self.0.len() >= super::handoff::MAX_GENERATION_STEPS
+        if self.0.len() >= MAX_GENERATION_STEPS
             || !response.starts_with(STAPLED_REPLAY_MAGIC)
             || response.len() > u32::MAX as usize
         {
@@ -302,7 +440,7 @@ impl Archive {
         let mut src = bytes.strip_prefix(PROOFS).ok_or("invalid audit archive")?;
         let mut archive = Self::default();
         while !src.is_empty() {
-            if archive.0.len() == super::handoff::MAX_GENERATION_STEPS {
+            if archive.0.len() == MAX_GENERATION_STEPS {
                 return Err("too many response records".into());
             }
             let remaining = src.len();
@@ -311,6 +449,7 @@ impl Archive {
         Ok(archive)
     }
 
+    /// Work only. Use [Self::verify_funded] to verify a funded run.
     /// Stream an archive from an untrusted file with one proof resident at
     /// a time. Cap the wire length before allocating, demand EOF after the
     /// last independently pinned step, and withhold all output on failure.
@@ -335,12 +474,14 @@ impl Archive {
         )
     }
 
-    /// Verify the complete donor transcript and a terminal transfer with no
-    /// successor response. Supply the independently authenticated winning
-    /// grant digest and both funded leases. The caller must still check the
-    /// settlement map, including an explicit zero for the successor.
+    /// Verify a complete funded generation against independently retained
+    /// evidence. Supply leases in transfer order, one winning grant per edge,
+    /// and exact gross payouts (including an idle final lease at zero).
+    /// The caller authenticates these inputs and the expected chain tip.
+    /// Each pinned step permits one proof of at most max_response_bytes.
+    /// Reject missing proofs, extra bytes, or a reservation above cap.
     #[allow(clippy::too_many_arguments)]
-    pub fn verify_reader_idle(
+    pub fn verify_funded(
         reader: impl Read,
         max_response_bytes: usize,
         model: &StapledReplayModel,
@@ -349,20 +490,14 @@ impl Archive {
         temperature_q16: u32,
         pins: &[ExpectedCall],
         scope: Digest,
-        funded: [Terms; 2],
-        grant_digest: Digest,
+        funded: &[Terms],
+        winners: &[Digest],
+        payouts: &BTreeMap<Digest, u64>,
+        cap: u64,
+        expected_chain: Digest,
     ) -> Result<AuditReport, String> {
-        let [_, successor] = funded;
-        let last = pins.last().ok_or("missing donor work")?;
-        ExpectedCall::check_transfer(pins, scope, funded, grant_digest, true)?;
-        if successor.unit_price == 0
-            || successor.max_ticks == 0
-            || successor.max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
-            || successor.expiry_slot <= last.slot
-        {
-            return Err("invalid donor transcript or idle successor terms".into());
-        }
-        Self::verify_stream(
+        let idle = ExpectedCall::admit_funding(pins, scope, funded, winners, payouts, cap)?;
+        let report = Self::verify_stream(
             reader,
             max_response_bytes,
             model,
@@ -370,8 +505,13 @@ impl Archive {
             prompt,
             temperature_q16,
             pins,
-            Some((successor, grant_digest)),
-        )
+            idle,
+        )?;
+        report.check_effects(payouts, cap)?;
+        if report.final_chain != expected_chain {
+            return Err("verified chain differs from the retained tip".into());
+        }
+        Ok(report)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -443,7 +583,7 @@ impl Archive {
         idle: Option<(Terms, Digest)>,
     ) -> Result<AuditReport, String> {
         let first = pins.first().ok_or("expected a nonempty job")?;
-        if pins.len() > super::handoff::MAX_GENERATION_STEPS {
+        if pins.len() > MAX_GENERATION_STEPS {
             return Err("job exceeds the generation limit".into());
         }
         let mut verifier = StapledReplayVerifier::new(
@@ -496,11 +636,7 @@ impl Archive {
             }
             previous = Some(pin);
             if *local == 0 {
-                let limit = pin
-                    .terms
-                    .max_ticks
-                    .checked_mul(pin.terms.unit_price)
-                    .ok_or("lease limit overflow")?;
+                let limit = lease_limit(&pin.terms)?;
                 report.reserved = report
                     .reserved
                     .checked_add(limit)
@@ -569,12 +705,7 @@ impl Archive {
             report.channel_fees.insert(tag, 0);
             report.reserved = report
                 .reserved
-                .checked_add(
-                    successor
-                        .max_ticks
-                        .checked_mul(successor.unit_price)
-                        .ok_or("lease limit overflow")?,
-                )
+                .checked_add(lease_limit(&successor)?)
                 .ok_or("job limit overflow")?;
         }
         Ok(report)
@@ -623,6 +754,228 @@ mod tests {
         fixtures::synth_bonsai_model, run_stapled_bonsai_pass, BonsaiModelState, ClearFp32Backend,
         StapledBonsaiBackend, StapledStepChain,
     };
+
+    #[test]
+    fn publication_audit_checks_paid_boundaries_and_continuations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let host = || AnchorPortalHost::new([7; 32], 400, 6, false).unwrap();
+        let publisher = host();
+        let auditor = host();
+        let scope = [22; 32];
+        let leases = [1u8, 2]
+            .map(|n| Terms::open_from_seed(&[n; 32], 4, 2, 500, [n; 32], [42; 32]).unwrap());
+        let [a, b] = leases;
+        let first = ExpectedCall {
+            scope,
+            terms: a,
+            id: 1,
+            tick: 1,
+            slot: 400,
+            handoff: None,
+            request: [4; 48],
+            response: [5; 32],
+        };
+        let second = ExpectedCall {
+            id: 2,
+            tick: 2,
+            response: [6; 32],
+            ..first
+        };
+        let grant = [9; 32];
+        let third = ExpectedCall {
+            id: 3,
+            terms: b,
+            handoff: Some(grant),
+            response: [7; 32],
+            ..first
+        };
+        let check =
+            |pins: &[ExpectedCall]| ExpectedCall::check_publications(pins, &auditor, path, &leases);
+        let authority = PortalHandoff::new(&publisher, path);
+        assert!(check(&[first]).is_err());
+        authority
+            .continue_step(scope, &a, 0, [0; 32], first.response)
+            .unwrap();
+        authority
+            .continue_step(scope, &a, 1, first.response, second.response)
+            .unwrap();
+        assert!(check(&[first, second]).is_err());
+        PortalHandoff::at_boundary(&publisher, path, scope, &a, 2, second.response)
+            .unwrap()
+            .choose(handoff_predecessor(scope, &a), grant)
+            .unwrap();
+        assert!(check(&[first]).is_err());
+        assert_eq!(check(&[first, second]).unwrap(), [grant]);
+        assert!(check(&[first, second, third]).is_err());
+        authority
+            .continue_step(scope, &b, 0, [0; 32], third.response)
+            .unwrap();
+        assert!(check(&[first, second]).is_err());
+        assert_eq!(check(&[first, second, third]).unwrap(), [grant]);
+        assert!(check(&[
+            first,
+            second,
+            ExpectedCall {
+                response: [8; 32],
+                ..third
+            }
+        ])
+        .is_err());
+        assert!(check(&[
+            first,
+            second,
+            ExpectedCall {
+                handoff: Some([8; 32]),
+                ..third
+            }
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn funded_run_tracks_paid_then_idle_transfers() {
+        let cfg = BonsaiRunConfig::default();
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let verifier = StapledReplayModel::commit(&model).unwrap();
+        let plan = replay::model_plan(&verifier, &cfg);
+        let prompt = [3, 4];
+        let mut input = prompt.to_vec();
+        let temp = 65_536;
+        let scope = [55; 32];
+        let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&prompt));
+        let mut state = BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
+        let mut backend =
+            StapledBonsaiBackend::new(ClearFp32Backend::default(), "Bonsai", cfg.act_bits, None);
+        let leases = [2u8, 3, 4].map(|price| Terms {
+            pay_root: [price; 32],
+            max_ticks: 2,
+            unit_price: u64::from(price),
+            expiry_slot: 500,
+            payee_owner_root: [price + 10; 32],
+            payer_refund_owner_root: [1; 32],
+        });
+        let mut archive = Archive::default();
+        let mut pins = Vec::new();
+        let mut winners = Vec::new();
+        let mut tokens = Vec::new();
+        let mut max_bytes = 0;
+        for step in 0..2 {
+            let terms = leases[step];
+            let nonce = [51 + step as u8; 32];
+            let secret = [83 + step as u8; 32];
+            let offer = VrfServerCommitment::commit(&secret);
+            let bundle = run_stapled_bonsai_pass(
+                &model,
+                &mut backend,
+                &mut state,
+                &input,
+                &chain,
+                temp,
+                nonce,
+                offer,
+                secret,
+                step as u64,
+                None,
+            )
+            .unwrap()
+            .bundle;
+            let token = bundle.selected_token;
+            let response = bundle.into_replay_bytes();
+            max_bytes = max_bytes.max(response.len());
+            let id = 7 + step as u64;
+            let handoff = winners.last().copied();
+            let pin = ExpectedCall {
+                scope,
+                terms,
+                id,
+                tick: 1,
+                slot: 400 + step as u64,
+                handoff,
+                request: step_request(
+                    scope,
+                    &terms,
+                    plan,
+                    chain.digest(),
+                    0,
+                    temp,
+                    offer,
+                    nonce,
+                    handoff,
+                )
+                .request_port_commit48(id),
+                response: sha256(&[&response]),
+            };
+            archive.push(nonce, offer, response).unwrap();
+            chain.advance(step as u64, token);
+            input = vec![token];
+            tokens.push(token);
+            winners.push(
+                pin.transfer_digest(
+                    &leases[step + 1],
+                    plan,
+                    chain.prompt_digest(),
+                    chain.digest(),
+                    temp,
+                    &tokens,
+                )
+                .unwrap(),
+            );
+            pins.push(pin);
+        }
+        let wire = archive.to_bytes();
+        let [a, b, c] = leases.map(|l| l.app_tag());
+        let paid = BTreeMap::from([(a, 2), (b, 3)]);
+        let idle = BTreeMap::from([(a, 2), (b, 3), (c, 0)]);
+        let verify = |records: &[ExpectedCall],
+                      funded: &[Terms],
+                      grants: &[Digest],
+                      effects: &BTreeMap<Digest, u64>,
+                      cap,
+                      tip| {
+            Archive::verify_funded(
+                wire.as_slice(),
+                max_bytes,
+                &verifier,
+                &cfg,
+                &prompt,
+                temp,
+                records,
+                scope,
+                funded,
+                grants,
+                effects,
+                cap,
+                tip,
+            )
+        };
+        let tip = chain.digest();
+        let report = verify(&pins, &leases[..2], &winners[..1], &paid, 10, tip).unwrap();
+        assert_eq!(report.tokens, tokens);
+        assert_eq!((report.paid, report.reserved), (5, 10));
+        let moved = verify(&pins, &leases, &winners, &idle, 18, tip).unwrap();
+        assert_eq!(moved.tokens, tokens);
+        assert_eq!((moved.paid, moved.reserved), (5, 18));
+        assert_eq!(
+            moved.channel_ticks,
+            BTreeMap::from([(a, 1), (b, 1), (c, 0)])
+        );
+        assert!(verify(&pins, &leases, &winners, &idle, 17, tip).is_err());
+        assert!(verify(&pins, &leases, &winners, &idle, 18, [0; 32]).is_err());
+        assert!(verify(&pins, &leases, &winners[..1], &idle, 18, tip).is_err());
+        assert!(verify(&pins, &leases, &winners, &paid, 18, tip).is_err());
+        assert!(verify(&pins, &leases[..2], &winners[..1], &idle, 18, tip).is_err());
+        let shifted = BTreeMap::from([(a, 3), (b, 2), (c, 0)]);
+        assert!(verify(&pins, &leases, &winners, &shifted, 18, tip).is_err());
+        let mut bad = winners.clone();
+        bad[0][0] ^= 1;
+        assert!(verify(&pins, &leases, &bad, &idle, 18, tip).is_err());
+        // A forged winner agreeing with the callback still fails prefix replay.
+        pins[1].handoff = Some(bad[0]);
+        assert!(verify(&pins, &leases, &bad, &idle, 18, tip)
+            .unwrap_err()
+            .contains("unbound handoff"));
+    }
 
     #[test]
     fn archive_verifies_work_and_rejects_substitution() {
@@ -692,7 +1045,14 @@ mod tests {
         let pins = ExpectedCall::encode_all(&[pin]);
         assert_eq!(wire.len(), 8 + 68 + size);
         assert_eq!(pins.len(), 8 + 285);
-        assert_eq!(ExpectedCall::decode_all(&pins).unwrap(), [pin]);
+        assert_eq!(ExpectedCall::read_all(pins.as_slice()).unwrap(), [pin]);
+        let mut maximum = ExpectedCall::encode_all(&[pin; MAX_GENERATION_STEPS]);
+        assert_eq!(
+            ExpectedCall::read_all(maximum.as_slice()).unwrap().len(),
+            MAX_GENERATION_STEPS
+        );
+        maximum.push(0);
+        assert!(ExpectedCall::read_all(maximum.as_slice()).is_err());
         assert!(ExpectedCall::decode_all(&pins[..pins.len() - 1]).is_err());
         assert!(Archive::from_bytes(&wire[..wire.len() - 1]).is_err());
         assert!(Archive::from_bytes(&[&wire[..], &[0]].concat()).is_err());
@@ -744,8 +1104,10 @@ mod tests {
         )
         .unwrap()
         .digest();
-        let idle = |src: &[u8], pool, leases, digest| {
-            Archive::verify_reader_idle(
+        let (a, b) = (terms.app_tag(), successor.app_tag());
+        let settled = BTreeMap::from([(a, 2), (b, 0)]);
+        let idle = |src: &[u8], pool, leases: [Terms; 2], digest| {
+            Archive::verify_funded(
                 src,
                 size,
                 &expected,
@@ -754,17 +1116,18 @@ mod tests {
                 temp,
                 &[pin],
                 pool,
-                leases,
-                digest,
+                &leases,
+                &[digest],
+                &settled,
+                20,
+                report.final_chain,
             )
         };
         let transferred = idle(&wire, scope, funded, grant).unwrap();
         assert_eq!(transferred.tokens, [token]);
         assert_eq!(transferred.final_chain, report.final_chain);
         assert_eq!((transferred.paid, transferred.reserved), (2, 20));
-        let (a, b) = (terms.app_tag(), successor.app_tag());
         assert_eq!(transferred.channel_ticks, BTreeMap::from([(a, 1), (b, 0)]));
-        let settled = BTreeMap::from([(a, 2), (b, 0)]);
         transferred.check_effects(&settled, 20).unwrap();
         assert!(transferred.check_effects(&settled, 19).is_err());
         assert!(transferred.check_effects(&payouts, 20).is_err());
