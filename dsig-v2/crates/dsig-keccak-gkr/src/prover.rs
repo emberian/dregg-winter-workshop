@@ -119,7 +119,7 @@ pub fn prove_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (BoundaryStates, GkrProof) {
     let (trace, outputs, midpoints) = Trace::build(variant, inputs);
-    let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, r0, ch);
+    let (top_point, bottom_point, claims, proof) = prove_boundaries(variant, &trace, r0, ch, false);
     (BoundaryStates { outputs, midpoints, top_point, bottom_point, claims }, proof)
 }
 
@@ -137,7 +137,20 @@ pub fn prove_paired_with_r0<C: GkrChannel>(
     ch: &mut C,
 ) -> (Vec<BoundaryClaim>, GkrProof) {
     let trace = Trace::paired(stacked);
-    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, false);
+    (claims, proof)
+}
+
+/// As [`prove_paired_with_r0`], using one bit per pack. Bind the compact tag
+/// with [`crate::bind_and_draw_compact_r0`] and verify via [`crate::verify_compact_with_r0`].
+#[must_use = "all four boundary claims must be discharged"]
+pub fn prove_paired_compact_with_r0<C: GkrChannel>(
+    stacked: &[State],
+    r0: &[BinExt],
+    ch: &mut C,
+) -> (Vec<BoundaryClaim>, GkrProof) {
+    let trace = Trace::paired(stacked);
+    let (_, _, claims, proof) = prove_boundaries(Variant::Keccak24Checkpointed, &trace, r0, ch, true);
     (claims, proof)
 }
 
@@ -146,9 +159,10 @@ fn prove_boundaries<C: GkrChannel>(
     trace: &Trace,
     r0: &[BinExt],
     ch: &mut C,
+    compact: bool,
 ) -> (Vec<BinExt>, Vec<BinExt>, Vec<BoundaryClaim>, GkrProof) {
     let (proof, top_point, bottom_point, true_top, true_below) =
-        prove_trace_with_r0(variant, trace, r0, ch);
+        prove_trace_with_r0(variant, trace, r0, ch, compact);
     let claims = if variant.mixed() {
         vec![
             BoundaryClaim { table: Boundary::Output, point: top_point.clone(), value: true_top[1] },
@@ -252,7 +266,7 @@ pub(crate) fn prove_trace_inner(
     let n = ROW_VARS + log_halves;
     bind_params(transcript, variant, log_instances, boundary_statement);
     let r0 = transcript.challenge_exts(n);
-    let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, &r0, transcript);
+    let (proof, top_pt, bot_pt, _, _) = prove_trace_with_r0(variant, trace, &r0, transcript, false);
     (proof, top_pt, bot_pt)
 }
 
@@ -262,6 +276,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
     trace: &Trace,
     r0: &[BinExt],
     ch: &mut C,
+    compact: bool,
 ) -> (GkrProof, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>, Vec<BinExt>) {
     let total_halves = trace.total_halves;
     let log_halves = total_halves.trailing_zeros() as usize;
@@ -270,7 +285,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
     let count = 1usize << log_instances;
     let n = ROW_VARS + log_halves;
     assert_eq!(r0.len(), n);
-    let shape = Shape::new(log_instances, mixed);
+    let shape = Shape::for_mode(log_instances, mixed, compact);
     let rounds = trace.rounds;
 
     let eval_at = |layer: usize, start: usize, len: usize, pt: &[BinExt]| -> BinExt {
@@ -296,7 +311,7 @@ fn prove_trace_with_r0<C: GkrChannel>(
     }
     let (bottom, sent_below, true_below, bottom_point) = prove_inputs_with(trace, shape, mixed, &claim, ch);
     (
-        GkrProof { variant, log_instances: log_instances as u8, top: sent_top, layers, bottom, below: sent_below },
+        GkrProof { variant, compact, log_instances: log_instances as u8, top: sent_top, layers, bottom, below: sent_below },
         top_point,
         bottom_point,
         true_top,

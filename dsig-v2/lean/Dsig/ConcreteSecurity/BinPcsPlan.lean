@@ -112,7 +112,7 @@ def soundness (r : Row) : Frac :=
 
 /-- The shape limits of `BinPcsParams::new_with_schedule`, and at least one query. -/
 def shapeOk (r : Row) : Bool :=
-  decide (1 ≤ r.logInvRate) && decide (r.logInvRate ≤ 4)
+  decide (1 ≤ r.logInvRate) && decide (r.logInvRate ≤ 9)
     && decide (6 ≤ r.finalVars) && decide (r.finalVars ≤ 12)
     && decide (7 + r.finalVars ≤ r.bitVars) && decide (r.bitVars + r.logInvRate ≤ 66)
     && !r.folds.isEmpty && decide (r.folds.length ≤ 64)

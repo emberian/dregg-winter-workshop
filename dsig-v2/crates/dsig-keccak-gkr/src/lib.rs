@@ -50,16 +50,16 @@ pub use dsig_field::keccak::State;
 pub use layer::{Claim, GkrAlgebra, GkrChannel, LayerProof, Shape, iota_shift, verify_layer};
 pub use layers::{forward_linear_chi, wiring_vector_sides};
 pub use layout::{ROW_VARS, ROWS, STATE_BITS, Variant, WORDS_PER_STATE, boundary_words, stacked_boundary_words};
-pub use proof::{GkrProof, gkr_element_count};
+pub use proof::{COMPACT_TAG, GkrProof, compact_gkr_element_count, gkr_element_count};
 pub use power::generates;
 pub use prover::{
     BatchCommitProof, BoundaryStates, first_claim, layer_rcs, prove, prove_committed, prove_committed_with,
-    prove_paired_with_r0, prove_with_r0,
+    prove_paired_compact_with_r0, prove_paired_with_r0, prove_with_r0,
 };
 pub use verifier::{
     Boundary, BoundaryClaim, GkrError, KeccakDeferredAdvice, KeccakDeferredObligations, bind_and_draw_r0,
     collect_deferred_advice, verify, verify_committed, verify_committed_with, verify_committed_with_target,
-    verify_deferred, verify_with_r0,
+    bind_and_draw_compact_r0, verify_compact_with_r0, verify_deferred, verify_with_r0,
 };
 pub use zk::{
     ZkBatchCommitProof, ZkExtraClaim, ZkKeccakLayerLayout, ZkKeccakLayerMasks, ZkKeccakLayerProof, ZkKeccakLayout,

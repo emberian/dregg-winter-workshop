@@ -46,6 +46,10 @@ use crate::merkle::{
 use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
 use crate::transcript::BinTranscript;
 
+#[path = "pcs_reduced.rs"]
+mod reduced;
+pub use reduced::FiberWire;
+
 pub const FINAL_VARS: usize = 6;
 /// The opening descriptor's format word (`"binpcs/4"` little-endian, `notes/wire.md` 2.3 item 3).
 pub const DESCRIPTOR_VERSION: u64 = u64::from_le_bytes(*b"binpcs/4");
@@ -279,7 +283,7 @@ impl BinPcsParams {
 
     /// The shape limits of [`Self::new_with_schedule`].
     fn check_schedule(bit_vars: usize, log_inv_rate: usize, fold_schedule: &[usize], final_vars: usize) -> Result<(), BinPcsError> {
-        if !(1..=6).contains(&log_inv_rate)
+        if !(1..=9).contains(&log_inv_rate)
             || !(FINAL_VARS..=12).contains(&final_vars)
             || !(6 + final_vars + 1..=66 - log_inv_rate).contains(&bit_vars)
             || fold_schedule.is_empty()
@@ -2869,7 +2873,7 @@ pub fn verify(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::Bare, params, commitment, claims, None, proof, None, t)
+    verify_inner(Binding::Bare, params, commitment, claims, None, proof, None, FiberWire::Full, t)
 }
 
 /// [`verify`] with a claim on the committed words beside the evaluation claims ([`WordClaim`]).
@@ -2881,7 +2885,7 @@ pub fn verify_with_words(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::Bare, params, commitment, claims, Some(words), proof, None, t)
+    verify_inner(Binding::Bare, params, commitment, claims, Some(words), proof, None, FiberWire::Full, t)
 }
 
 /// Verify `proof` for `claims` against `commitment` with an external consensus PoW header/nonce
@@ -2894,7 +2898,7 @@ pub fn verify_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::Bare, params, commitment, claims, None, proof, Some(external_pow), t)
+    verify_inner(Binding::Bare, params, commitment, claims, None, proof, Some(external_pow), FiberWire::Full, t)
 }
 
 /// [`verify`] for an opening inside a proof that bound `bound` before it.
@@ -2905,7 +2909,7 @@ pub fn verify_bound(
     proof: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, t)
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, None, FiberWire::Full, t)
 }
 
 /// [`verify_with_words`] for an opening inside a proof that bound `bound` before it (`pub(crate)`:
@@ -2917,9 +2921,10 @@ pub(crate) fn verify_bound_with_words(
     claims: &[(Vec<BinExt>, BinExt)],
     words: Option<&WordClaim>,
     proof: &BinPcsProof,
+    wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, t)
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, words, proof, None, wire, t)
 }
 
 /// [`verify_with_external_pow`] for an opening inside a proof that bound `bound` before it.
@@ -2931,7 +2936,7 @@ pub fn verify_bound_with_external_pow(
     external_pow: &[u8],
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
-    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, Some(external_pow), t)
+    verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, Some(external_pow), FiberWire::Full, t)
 }
 
 fn verify_inner(
@@ -2942,6 +2947,7 @@ fn verify_inner(
     words: Option<&WordClaim>,
     proof: &BinPcsProof,
     external_pow: Option<&[u8]>,
+    wire: FiberWire,
     t: &mut BinTranscript,
 ) -> Result<(), BinPcsError> {
     let canonical = params.canonical()?;
@@ -3067,13 +3073,16 @@ fn verify_inner(
 
     let d0 = params.word_vars + params.log_inv_rate;
     let subs = params.subspaces(params.word_vars + 1);
-    let final_codeword = final_codeword(params, &proof.final_coeffs, &subs);
 
     // Sample and verify query chains across all Merkle trees.
     let top_fiber_bits = d0 - params.fold_schedule[0];
     let drawn = draw_queries(params.queries, top_fiber_bits, t);
+    if wire == FiberWire::Reduced && params.encoding != OpeningEncoding::Merged {
+        return Err(BinPcsError::Shape);
+    }
     match params.encoding {
         OpeningEncoding::CanopyPaths => {
+            let final_codeword = final_codeword(params, &proof.final_coeffs, &subs);
             return verify_canopy_paths(params, commitment, proof, &drawn, &fold_challenges, &subs, &final_codeword);
         }
         OpeningEncoding::Merged if !proof.canopies.is_empty() => return Err(BinPcsError::Shape),
@@ -3083,6 +3092,13 @@ fn verify_inner(
     queries.sort_unstable();
     queries.dedup();
 
+    let expanded;
+    let proof = if wire == FiberWire::Reduced {
+        expanded = reduced::expand(params, proof, &queries, &fold_challenges, &subs, &mut final_hyp)?;
+        &expanded
+    } else {
+        proof
+    };
     let fibers = OpenedFibers::rebuild(params, proof, queries, &fold_challenges, &subs)?;
     let mut d_cur = d0;
     for (stage_idx, stage) in fibers.stages.iter().enumerate() {
@@ -3112,8 +3128,16 @@ fn verify_inner(
         }
         d_cur -= k_fold;
     }
+    // One point costs 2^f scalar multiplies. The full FFT costs (f+1) * 2^(f+R-1).
+    // Keep the FFT for dense queries and reuse the sum-check buffer for sparse ones.
+    let crossover = (params.final_vars + 1) << (params.log_inv_rate - 1);
+    let full = (fibers.last_folds.len() > crossover).then(|| final_codeword(params, &proof.final_coeffs, &subs));
     for &(pos, folded) in &fibers.last_folds {
-        if final_codeword[pos] != folded {
+        let expected = match &full {
+            Some(code) => code[pos],
+            None => final_codeword_at(params, &proof.final_coeffs, &subs, pos, &mut final_hyp),
+        };
+        if expected != folded {
             return Err(BinPcsError::FinalPoly);
         }
     }
@@ -3223,6 +3247,25 @@ fn verify_canopy_paths(
         }
     }
     Ok(())
+}
+
+/// One entry of [`final_codeword`]. The low novel-basis coefficients are multilinear
+/// monomial coefficients in the successive subspace coordinates. Each pair consumes
+/// one coordinate and the domain index loses its low bit. The lone high coefficient
+/// multiplies just the next coordinate.
+fn final_codeword_at(params: &BinPcsParams, coeffs: &[BinExt], subs: &Subspaces, mut pos: usize, scratch: &mut [BinExt]) -> BinExt {
+    let low = 1usize << params.final_vars;
+    scratch.copy_from_slice(&coeffs[..low]);
+    let mut len = low;
+    for step in params.total_folds()..params.word_vars {
+        let x = subs.point(step, pos);
+        len /= 2;
+        for i in 0..len {
+            scratch[i] = scratch[2 * i] ^ scratch[2 * i + 1].mul_gf64(x);
+        }
+        pos >>= 1;
+    }
+    scratch[0] ^ coeffs[low].mul_gf64(subs.point(params.word_vars, pos))
 }
 
 /// The final polynomial (`2^final_vars` low novel-basis coefficients and the high one at index
@@ -3563,6 +3606,33 @@ mod tests {
         assert_eq!(final_codeword(&params, &fc, &subs), folded);
     }
 
+    #[test]
+    fn final_codeword_queries_match_fft() {
+        let mut rng = SplitMix64::new(0xFA11);
+        for (bits, rate, folds, f) in [(16, 1, vec![4], 6), (19, 2, vec![4, 2], 7), (21, 6, vec![6], 9), (20, 9, vec![6], 8)] {
+            let p = BinPcsParams::new_with_schedule(bits, rate, folds, f, BinTarget::Qrom128, 18).unwrap();
+            assert_eq!(p.encoding, OpeningEncoding::Merged);
+            let subs = p.subspaces(p.word_vars + 1);
+            let low = 1usize << f;
+            let coeffs: Vec<_> = (0..=low).map(|_| rand_ext(&mut rng)).collect();
+            let code = final_codeword(&p, &coeffs, &subs);
+            let mut scratch = vec![BinExt::ZERO; low];
+            // Exhaust the small domains. On larger ones include both edges and
+            // the actual query distribution after all subsequent stage folds.
+            let mut positions = if code.len() <= 1024 {
+                (0..code.len()).collect::<Vec<_>>()
+            } else {
+                vec![0, 1, code.len() - 2, code.len() - 1]
+            };
+            let mut t = BinTranscript::new(b"final-codeword-queries");
+            let shift = p.total_folds() - p.fold_schedule[0];
+            positions.extend(draw_queries(p.queries, p.stage_leaf_bits()[0], &mut t).into_iter().map(|q| q >> shift));
+            for pos in positions {
+                assert_eq!(final_codeword_at(&p, &coeffs, &subs, pos, &mut scratch), code[pos], "rate {rate}, pos {pos}");
+            }
+        }
+    }
+
     /// The cache-blocked transform equals the transform one layer per pass, at every rate and
     /// across the cache block boundary (`d` past `FFT_CACHE_BITS`).
     #[test]
@@ -3610,6 +3680,35 @@ mod tests {
             assert_eq!(frob.eval(&r, &z, weight), dense, "frob k = {k}");
             let tensor_eval = dot(&ring_tensor(&r, &z, weight), &pows);
             assert_eq!(tensor_eval, dense, "tensor k = {k}");
+        }
+    }
+
+    #[test]
+    fn reduced_fibers_reconstruct_full_proof() {
+        let mut rng = SplitMix64::new(0x5eed);
+        for f in [3, 5, 6] {
+            let p = BinPcsParams::new_with_schedule(12 + f, 3, vec![f], 6, BinTarget::Qrom128, 0).unwrap();
+            let words: Vec<_> = (0..1 << p.word_vars).map(|_| rng.next_u64()).collect();
+            let (comm, state) = commit(&p, &words);
+            let z: Vec<_> = (0..p.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+            let claims = [(z.clone(), mle_eval_bits(&words, &z))];
+            let mut t = BinTranscript::new(b"fiber-test");
+            let (full, coins) = open_with_coins(&p, &state, &claims, None, &mut t).unwrap();
+            let mut short = full.clone();
+            reduced::reduce(&p, &mut short, &coins).unwrap();
+            assert_eq!(full.to_bytes().len() - short.to_bytes().len(), 40 * coins.queries.len());
+            let reconstructed = reduced::expand(&p, &short, &coins.queries, &coins.folds,
+                &p.subspaces(p.word_vars + 1), &mut vec![BinExt::ZERO; 1 << p.final_vars]).unwrap();
+            assert_eq!(full, reconstructed);
+            let check = |proof: &BinPcsProof| verify_inner(Binding::Bare, &p, &comm, &claims, None, proof,
+                None, FiberWire::Reduced, &mut BinTranscript::new(b"fiber-test"));
+            check(&short).unwrap();
+            assert!(check(&full).is_err());
+            assert!(verify(&p, &comm, &claims, &short, &mut BinTranscript::new(b"fiber-test")).is_err());
+            short.openings[0].base_fibers[0] ^= GF2_64::ONE;
+            assert!(check(&short).is_err());
+            short.openings[0].base_fibers.pop();
+            assert!(check(&short).is_err());
         }
     }
 
