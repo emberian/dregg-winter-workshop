@@ -790,3 +790,6 @@ pub fn ix_zk_close_stage(verifier: &Address, writer: &Address, stage: &Address) 
         vec![ZK_OP_CLOSE_STAGE],
     )
 }
+
+/// Experimental JSP2 row stage and permissionless continuation.
+pub mod row;

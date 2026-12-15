@@ -1,0 +1,403 @@
+//! Signed v1 JSP2 replay. Only the statement and compressed proof are transmitted.
+use dreggference_sdk::pool_tab::{
+    build_zk_tx_v1,
+    row::{RowStage, Schedule},
+};
+use dsig_solana_wire::row_stage::*;
+use litesvm::LiteSVM;
+use solana_address::Address;
+use solana_instruction::Instruction;
+use solana_keypair::Keypair;
+use solana_signer::Signer;
+use std::path::PathBuf;
+
+#[derive(Default, Debug)]
+struct Price {
+    packets: usize,
+    bytes: usize,
+    max_bytes: usize,
+    cu: u64,
+    peak: u64,
+}
+fn send(vm: &mut LiteSVM, payer: &Keypair, ixs: &[Instruction], cost: &mut Price) -> u64 {
+    vm.expire_blockhash();
+    let tx = build_zk_tx_v1(
+        ixs,
+        &payer.pubkey(),
+        &[payer],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let bytes = tx.message.serialize().len() + tx.signatures.len() * 64;
+    assert!(bytes <= 4096);
+    let meta = vm
+        .send_transaction(tx)
+        .unwrap_or_else(|e| panic!("packet {} {:?} {:?}", cost.packets, e.err, e.meta.logs));
+    let cu = meta.compute_units_consumed;
+    cost.packets += 1;
+    cost.bytes += bytes;
+    cost.max_bytes = cost.max_bytes.max(bytes);
+    cost.cu += cu;
+    cost.peak = cost.peak.max(cu);
+    cu
+}
+fn reject(vm: &mut LiteSVM, payer: &Keypair, ix: Instruction) {
+    vm.expire_blockhash();
+    let tx = build_zk_tx_v1(
+        &[ix],
+        &payer.pubkey(),
+        &[payer],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let e = vm.send_transaction(tx).expect_err("unexpected success");
+    assert!(
+        e.meta.compute_units_consumed < 1_400_000,
+        "budget exhaustion"
+    );
+}
+fn replay(var: &str, schedule: Schedule) {
+    let dir = PathBuf::from(std::env::var_os(var).expect(var));
+    let statement = std::fs::read(dir.join("row-statement.bin")).unwrap();
+    let proof = std::fs::read(dir.join("row-proof.bin")).unwrap();
+    let verifier = Address::new_unique();
+    let writer = Keypair::new();
+    let stranger = Keypair::new();
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
+        .unwrap();
+    for who in [&writer, &stranger] {
+        vm.airdrop(&who.pubkey(), 10_000_000_000).unwrap();
+    }
+    let stage = RowStage::new(verifier, writer.pubkey(), schedule, &statement).unwrap();
+    let packets = stage.packets(&statement, &proof, true).unwrap();
+    let uploads = packets.len();
+    let mut cost = Price::default();
+    let mut phases = [(0, 0u64, 0u64); 6];
+    for (i, packet) in packets.iter().enumerate() {
+        let cu = send(&mut vm, &writer, packet, &mut cost);
+        if i + 1 == uploads {
+            phases[REPLAY as usize] = (1, cu, cu)
+        }
+    }
+    let account = vm.get_account(&stage.address).unwrap();
+    assert_eq!(account.data.len(), size(STATEMENT + proof.len()).unwrap());
+    eprintln!(
+        "{var} proof={} stage={} rent={} uploads={cost:?}",
+        proof.len(),
+        account.data.len(),
+        account.lamports
+    );
+    let mut other = statement.clone();
+    other[100] ^= 1;
+    let wrong = RowStage::new(verifier, writer.pubkey(), schedule, &other).unwrap();
+    assert!(wrong.phase(verifier, &account.data).is_none());
+    reject(&mut vm, &writer, packets[1].last().unwrap().clone());
+    reject(
+        &mut vm,
+        &stranger,
+        RowStage {
+            writer: stranger.pubkey(),
+            ..stage
+        }
+        .close(),
+    );
+    loop {
+        let a = vm.get_account(&stage.address).unwrap();
+        let phase = stage.phase(a.owner, &a.data).unwrap();
+        if phase == COMPLETE {
+            break;
+        }
+        let p = &mut phases[phase as usize];
+        let cu = send(&mut vm, &stranger, &[stage.crank(1)], &mut cost);
+        eprintln!("phase={phase} step={} cu={cu}", p.0);
+        p.0 += 1;
+        p.1 += cu;
+        p.2 = p.2.max(cu);
+        assert!(cost.packets < 512);
+    }
+    eprintln!("{var} through verification {cost:?}, phases={phases:?}");
+    reject(&mut vm, &stranger, stage.crank(1));
+    let before = vm.get_balance(&writer.pubkey()).unwrap();
+    send(&mut vm, &writer, &[stage.close()], &mut cost);
+    assert!(vm.get_account(&stage.address).is_none());
+    assert_eq!(
+        vm.get_balance(&writer.pubkey()).unwrap(),
+        before + account.lamports - 5000
+    );
+    eprintln!("{var} after reclaim {cost:?}");
+}
+#[test]
+#[ignore = "set ROW_TRANSFER, ROW_WITHDRAW, ROW_STANDARD and DSIG_SOLANA_SBF_SO"]
+fn browser_rows() {
+    replay("ROW_TRANSFER", Schedule::Everyday80);
+    replay("ROW_WITHDRAW", Schedule::Everyday80);
+    replay("ROW_STANDARD", Schedule::Standard128);
+}
+
+use dreggference_sdk::pool_tab::row::RowVault;
+use dsig_solana_wire::row_vault as v;
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn browser(mode: &str, vault: RowVault, history: &[u8], dest: Address) -> Vec<u8> {
+    let output = std::process::Command::new("node")
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web"))
+        .args([
+            "scripts/solana-rows.mjs",
+            mode,
+            &hex(&vault.scope()),
+            &hex(history),
+            &hex(dest.as_ref()),
+            match vault.schedule {
+                Schedule::Everyday80 => "quarter-everyday",
+                Schedule::Standard128 => "quarter",
+            },
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let s = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(s.len() % 2, 0);
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Reconstruct the public prefix from chain records only, after stage close.
+fn history(vm: &LiteSVM, vault: RowVault) -> Vec<u8> {
+    let read = |key: &Address| vm.get_account(key).map(|a| (a.owner, a.data));
+    assert!(vault
+        .history(32, |key| {
+            let (owner, mut data) = read(&key)?;
+            if key == vault.record(0) {
+                data[v::ROOT] ^= 1;
+            }
+            Some((owner, data))
+        })
+        .is_none());
+    vault.history(32, |key| read(&key)).unwrap()
+}
+
+#[test]
+#[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
+fn funded_browser_round_trip() {
+    funded(Schedule::Everyday80)
+}
+
+#[test]
+#[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
+fn funded_browser_standard128() {
+    funded(Schedule::Standard128)
+}
+
+fn funded(schedule: Schedule) {
+    let verifier = Address::new_unique();
+    let vault = RowVault {
+        verifier,
+        genesis: [81; 32],
+        schedule,
+    };
+
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
+        .unwrap();
+    let maker = Keypair::new();
+    let relayer = Keypair::new();
+    let recipient = Keypair::new().pubkey();
+    let change = Keypair::new().pubkey();
+    for who in [maker.pubkey(), relayer.pubkey()] {
+        vm.airdrop(&who, 15_000_000_000).unwrap();
+    }
+    let owner = browser("owners", vault, &[], recipient).try_into().unwrap();
+    let mut deposits = Price::default();
+    for (i, amount) in [75_000_000, 25_000_000].into_iter().enumerate() {
+        send(
+            &mut vm,
+            &maker,
+            &[vault.deposit(maker.pubkey(), i as u64, amount, owner, [(i + 1) as u8; 24])],
+            &mut deposits,
+        );
+    }
+    let rent = vm.get_balance(&vault.address()).unwrap() - 100_000_000;
+    eprintln!("pool rent={rent}, deposits={deposits:?}");
+    let mut prefix = history(&vm, vault);
+    for (mode, to, known, next, remaining) in [
+        ("transfer", recipient, 1, 2, 100_000_000),
+        ("recipient", recipient, 2, 5, 30_000_000),
+        ("change", change, 2, 8, 0),
+    ] {
+        // Both independent spenders can use the same published five-leaf
+        // prefix, even after the first withdrawal advances the root.
+        let bytes = browser(mode, vault, &prefix, to);
+        let statement = v::statement(
+            bytes[..352].try_into().unwrap(),
+            bytes[352..384].try_into().unwrap(),
+        );
+        let proof = &bytes[384..];
+        let payer = relayer.pubkey();
+        let stage = RowStage::new(verifier, payer, vault.schedule, &statement).unwrap();
+        let mut cost = Price::default();
+        for packet in stage.packets(&statement, proof, true).unwrap() {
+            send(&mut vm, &relayer, &packet, &mut cost);
+        }
+        let spend = vault.spend(payer, &stage, &statement, known, next).unwrap();
+        reject(&mut vm, &relayer, spend.clone());
+        let final_packet = loop {
+            let a = vm.get_account(&stage.address).unwrap();
+            let packet = vault
+                .next_packet(&stage, a.owner, &a.data, known, next)
+                .unwrap();
+            if packet.len() > 1 {
+                break packet;
+            }
+            send(&mut vm, &relayer, &packet, &mut cost);
+            assert!(cost.packets < 160);
+        };
+        assert_eq!(final_packet.len(), 3);
+        // Branch before the last packet to test permissionless settlement
+        // after the writer leaves and replay against a free publication slot.
+        let mut fork = vm.clone();
+        let mut control = Price::default();
+        send(&mut fork, &maker, &[stage.crank(1)], &mut control);
+        let spend = vault
+            .spend(maker.pubkey(), &stage, &statement, known, next)
+            .unwrap();
+        let mut bad_root = spend.clone();
+        bad_root.accounts[3].pubkey = vault.record(0);
+        reject(&mut fork, &maker, bad_root);
+        if mode != "transfer" {
+            let mut bad = spend.clone();
+            let mut high = to.to_bytes();
+            high[0] ^= 1;
+            bad.accounts[7].pubkey = Address::new_from_array(high);
+            reject(&mut fork, &maker, bad);
+        }
+        send(&mut fork, &maker, &[spend], &mut control);
+        reject(
+            &mut fork,
+            &maker,
+            vault
+                .spend(maker.pubkey(), &stage, &statement, known, next + 3)
+                .unwrap(),
+        );
+        let cu = send(&mut vm, &relayer, &final_packet, &mut cost);
+        assert_eq!(
+            vm.get_balance(&vault.address()),
+            fork.get_balance(&vault.address())
+        );
+        assert_eq!(vm.get_balance(&to), fork.get_balance(&to));
+        assert!(vm.get_account(&stage.address).is_none());
+        assert_eq!(vm.get_balance(&vault.address()).unwrap(), rent + remaining);
+        let current = history(&vm, vault);
+        assert_eq!(
+            &current[next as usize * 32..],
+            &statement[89 + 128..89 + 224]
+        );
+        if mode == "transfer" {
+            prefix = current;
+        }
+        eprintln!(
+            "{mode} proof={} final_packet_cu={cu} remaining={remaining} {cost:?}",
+            proof.len()
+        );
+    }
+    assert_eq!(vm.get_balance(&recipient), Some(70_000_000));
+    assert_eq!(vm.get_balance(&change), Some(30_000_000));
+}
+
+/// Use real writes and a separate freeze so a mutation cannot "pass" by
+/// making a packet unbuildable. Only a verifier rejection counts.
+#[test]
+#[ignore = "set ROW_TRANSFER and DSIG_SOLANA_SBF_SO"]
+fn altered_browser_rows() {
+    use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
+    let dir = PathBuf::from(std::env::var_os("ROW_TRANSFER").unwrap());
+    let original = std::fs::read(dir.join("row-proof.bin")).unwrap();
+    let statement = std::fs::read(dir.join("row-statement.bin")).unwrap();
+    let verifier = Address::new_unique();
+    let writer = Keypair::new();
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
+        .unwrap();
+    vm.airdrop(&writer.pubkey(), 10_000_000_000).unwrap();
+    for (name, at) in [
+        ("schedule", 0),
+        ("word", 32),
+        ("wiring", 4032),
+        ("keccak", 6472),
+        ("pointer", 19384),
+        ("product", 20952),
+        ("commitment", 21688),
+        ("batch", 21744),
+        ("lane", 23392),
+        ("pair", 25960),
+        ("projection", 26384),
+        ("column", 44640),
+        ("sibling", original.len() - 32),
+        ("pow", original.len() - 16),
+        ("canopy", original.len() - 8),
+        ("public memo", 1),
+    ] {
+        let mut proof = original.clone();
+        let mut public = statement.clone();
+        let mut schedule = Schedule::Everyday80;
+        if at == 0 {
+            schedule = Schedule::Standard128;
+            proof[..8].copy_from_slice(tag(schedule));
+            proof[21680] = 1;
+        } else if at == 1 {
+            // Recompute the public digest, so failure requires transcript binding.
+            public[440] ^= 1;
+            let io = &public[89..441];
+            let hash = HostKeccak256.keccak256_slices(&[
+                b"DRGPOOL5/EVM/SPEND/v1",
+                &io[..256],
+                &io[272..288],
+                &io[300..],
+            ]);
+            public[477..].copy_from_slice(&hash);
+        } else {
+            proof[at] ^= 1
+        }
+        let stage = RowStage::new(verifier, writer.pubkey(), schedule, &public).unwrap();
+        let mut cost = Price::default();
+        for packet in stage.packets(&public, &proof, false).unwrap() {
+            send(&mut vm, &writer, &packet, &mut cost);
+        }
+        for i in 0..128 {
+            let a = vm.get_account(&stage.address).unwrap();
+            let phase = stage.phase(a.owner, &a.data).unwrap();
+            assert_ne!(phase, COMPLETE, "accepted {name}");
+            vm.expire_blockhash();
+            let tx = build_zk_tx_v1(
+                &[stage.crank(1)],
+                &writer.pubkey(),
+                &[&writer],
+                vm.latest_blockhash(),
+                Some(1_400_000),
+            )
+            .unwrap();
+            if let Err(e) = vm.send_transaction(tx) {
+                assert!(
+                    format!("{:?}", e.err).contains("InvalidInstructionData"),
+                    "{name}: {e:?}"
+                );
+                assert_eq!(vm.get_account(&stage.address).unwrap().data, a.data);
+                eprintln!("rejected {name} at phase={phase} crank={i}");
+                break;
+            }
+            assert!(i < 127);
+        }
+        send(&mut vm, &writer, &[stage.close()], &mut cost);
+    }
+}

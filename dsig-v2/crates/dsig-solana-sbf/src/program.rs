@@ -198,8 +198,23 @@ fn read_verified_stage(
     Ok((vk_d, st_root, batch_count, tier, proof_len))
 }
 
+#[cfg(feature = "row-verifier")]
+#[path = "row.rs"]
+mod row;
+#[cfg(feature = "row-verifier")]
+#[path = "vault.rs"]
+mod vault;
+
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
+    #[cfg(feature = "row-verifier")]
+    if (crate::row_stage::INIT..=crate::row_stage::CLOSE).contains(&op) {
+        return row::process(id, accounts, op, data);
+    }
+    #[cfg(feature = "row-verifier")]
+    if matches!(op, crate::row_vault::DEPOSIT | crate::row_vault::SPEND) {
+        return vault::process(id, accounts, op, data);
+    }
     match (op, accounts) {
         // OP_INIT_VK: data = [vk_salt: 32 B][total_vk_len: u32]
         // accounts = [writer (signer), vk_pda (mut), system_program]
