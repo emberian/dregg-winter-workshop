@@ -317,14 +317,25 @@ impl Witness {
             })
     }
 
+    /// One entry per arena row. Abstractions need an exact binder witness;
+    /// other rows use the book's zero placeholder. Keep the first matching
+    /// index so witness packing agrees with the original linear search.
+    pub(crate) fn binder_witnesses(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+        let mut first = HashMap::new();
+        for (i, q) in self.memo.iter().enumerate() {
+            if q.kind == K_BVOK && q.cut == 0 {
+                first.entry((q.src, q.env)).or_insert(i);
+            }
+        }
+        self.ar.iter().map(move |n| match n.view() {
+            View::Abs(bty, body, _) => first.get(&(body, bty)).copied(),
+            _ => Some(0),
+        })
+    }
+
     /// `PanZk.ZkHol.absCovered`.
     pub fn abs_covered(&self) -> bool {
-        (0..self.ar.len() as u32).all(|h| match self.view_at(h) {
-            View::Abs(bty, body, _) => {
-                self.memo.iter().any(|q| q.kind == K_BVOK && q.src == body && q.env == bty && q.cut == 0)
-            }
-            _ => true,
-        })
+        self.binder_witnesses().all(|i| i.is_some())
     }
 
     /// `PanZk.ZkHol.memoOk`.
@@ -1462,6 +1473,41 @@ mod tests {
         assert_eq!(preview, d.w);
         assert_eq!(d.w.fv_envs.len(), 2);
         check_dag(&d).unwrap();
+    }
+
+    #[test]
+    fn binder_witnesses_match_first_position_and_require_exact_keys() {
+        let (dag, _) = sample_dag();
+        let mut w = dag.w;
+        let reference = |w: &Witness| {
+            w.ar.iter()
+                .map(|n| match n.view() {
+                    View::Abs(ty, body, _) => w.memo.iter().position(|m| {
+                        m.kind == K_BVOK && m.cut == 0 && m.src == body && m.env == ty
+                    }),
+                    _ => Some(0),
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = reference(&w);
+        assert_eq!(w.binder_witnesses().collect::<Vec<_>>(), before);
+        let i = w.ar.iter().position(|n| matches!(n.view(), View::Abs(..))).unwrap();
+        let m = w.memo[before[i].unwrap()];
+        w.memo.push(m);
+        assert_eq!(w.binder_witnesses().collect::<Vec<_>>(), before);
+        w.memo.retain(|q| !(q.kind == K_BVOK && q.cut == 0 && q.src == m.src && q.env == m.env));
+        w.memo.extend([
+            MRow { env: m.env ^ 1, ..m },
+            MRow { src: m.src ^ 1, ..m },
+            MRow { cut: 1, ..m },
+            MRow { kind: K_CLOSE, ..m },
+        ]);
+        assert_eq!(w.binder_witnesses().collect::<Vec<_>>(), reference(&w));
+        assert_eq!(w.binder_witnesses().nth(i), Some(None));
+        assert!(!w.abs_covered());
+        w.memo.insert(0, m);
+        assert_eq!(w.binder_witnesses().nth(i), Some(Some(0)));
+        assert!(w.abs_covered());
     }
 
     #[test]
