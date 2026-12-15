@@ -46,6 +46,9 @@ use crate::merkle::{
 use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
 use crate::transcript::BinTranscript;
 
+#[cfg(feature = "row-lab")]
+#[path = "row_lab.rs"]
+pub mod row_lab;
 #[path = "pcs_reduced.rs"]
 mod reduced;
 #[path = "pcs_tiled.rs"]

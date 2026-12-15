@@ -1,5 +1,7 @@
 # Where do the bytes go?
 
+See the [workshop notebook](../WORKSHOP_STATE.md) for the shortened row experiment and its remaining proof obligations.
+
 A design map for the December 15 workshop. Each experiment below changes a
 different part of the service. The [atlas](../map/MAP.md) follows how a
 local proof becomes an authorized state transition. [Chapter 13](../manual/ch13-verifiable-inference-and-zoda.typ)
