@@ -4,11 +4,11 @@
 //! staged in the pool's pinned verifier program, and for staging and verifying that proof there
 //! (`ix_zk_*`).
 //!
-//! A spend, end to end: build the claim, take its public words
+//! For a complete spend, build the claim and take its public words
 //! (`PoolOpenClaim::spend_public_words`) and the note's witness
-//! (`dreggference_wire::pool_spend::pool_spend_witness`), prove; then, signed by the account that
-//! will pay for the open: [`ix_zk_init_stage`], [`ixs_zk_write_stage`], [`ix_zk_grow_stage`] until
-//! the stage is [`pool_spend_stage_len`] bytes, [`ix_zk_freeze_stage`], [`ix_zk_verify_crank`]
+//! (`dreggference_wire::pool_spend::pool_spend_witness`). Generate the proof and send
+//! [`zk_stage_packets_v1`] signed by the account that will pay for the open. Use the
+//! Everyday80 pool-spend scratch tail [`POOL_SPEND_STAGE_TAIL_BYTES`]. Send [`ix_zk_verify_crank`]
 //! until [`zk_stage_verified`], and [`ix_open_anon_pool_tab`], which closes the stage back to
 //! that account.
 
@@ -257,6 +257,25 @@ pub const SOLANA_LEGACY_TX_MAX_BYTES: usize = 1_232;
 /// Solana SIMD-0385 v1 transaction serialized packet limit (`4,096 B`).
 pub const SOLANA_V1_TX_MAX_BYTES: usize = msg_v1::MAX_TRANSACTION_SIZE;
 
+fn zk_write(
+    verifier: &Address,
+    writer: &Address,
+    target: &Address,
+    opcode: u8,
+    offset: u32,
+    chunk: &[u8],
+) -> Instruction {
+    let mut data = Vec::with_capacity(5 + chunk.len());
+    data.push(opcode);
+    data.extend_from_slice(&offset.to_le_bytes());
+    data.extend_from_slice(chunk);
+    zk_ix(
+        verifier,
+        vec![AccountMeta::new(*writer, true), AccountMeta::new(*target, false)],
+        data,
+    )
+}
+
 fn zk_chunk_writes_with_chunk(
     verifier: &Address,
     writer: &Address,
@@ -269,17 +288,7 @@ fn zk_chunk_writes_with_chunk(
     bytes
         .chunks(step)
         .enumerate()
-        .map(|(i, chunk)| {
-            let mut data = Vec::with_capacity(5 + chunk.len());
-            data.push(opcode);
-            data.extend_from_slice(&((i * step) as u32).to_le_bytes());
-            data.extend_from_slice(chunk);
-            zk_ix(
-                verifier,
-                vec![AccountMeta::new(*writer, true), AccountMeta::new(*target, false)],
-                data,
-            )
-        })
+        .map(|(i, chunk)| zk_write(verifier, writer, target, opcode, (i * step) as u32, chunk))
         .collect()
 }
 
@@ -390,14 +399,7 @@ pub fn ix_zk_grow_stage_tagged(
     stage: &Address,
     tag: u32,
 ) -> Instruction {
-    let mut data = Vec::with_capacity(5);
-    data.push(ZK_OP_WRITE_STAGE);
-    data.extend_from_slice(&tag.to_le_bytes());
-    zk_ix(
-        verifier,
-        vec![AccountMeta::new(*writer, true), AccountMeta::new(*stage, false)],
-        data,
-    )
+    zk_write(verifier, writer, stage, ZK_OP_WRITE_STAGE, tag, &[])
 }
 
 /// Pack `grow_steps` pure-grow `OP_WRITE_STAGE` instructions into transactions of up to
@@ -445,6 +447,206 @@ pub fn ixs_zk_write_stage_with_chunk(
     zk_chunk_writes_with_chunk(verifier, writer, stage, ZK_OP_WRITE_STAGE, proof, max_chunk)
 }
 
+/// Upload a new VK in v1 packets signed and paid by the writer. Includes
+/// the first freeze pass. Use the full compute budget. Repeat
+/// [`ix_zk_freeze_vk`] until [`zk_vk_frozen`] for multi-pass keys.
+pub fn zk_vk_packets_v1(
+    verifier: &Address,
+    writer: &Address,
+    salt: &[u8; 32],
+    payload: &[u8],
+) -> Option<Vec<Vec<Instruction>>> {
+    if !(44..=dsig_solana_wire::wire::MAX_VK_BYTES).contains(&payload.len()) {
+        return None;
+    }
+    let init = ix_zk_init_vk(verifier, writer, salt, payload.len() as u32);
+    let vk = zk_vk_pda(verifier, writer, salt);
+    let write = |offset, data: &[u8]| zk_write(verifier, writer, &vk, ZK_OP_WRITE_VK, offset, data);
+    let finish = vec![ix_zk_freeze_vk(verifier, writer, salt)];
+    upload_packets_v1(writer, init, write, finish, payload, 0, 0)
+}
+
+/// Plan a fresh single-statement slab stage in ordered v1 packets, including
+/// init, all account growth, proof writes and freeze. The writer is the sole
+/// signer and fee payer. Sign each packet with [`build_zk_tx_v1`] and inline
+/// compute limits. Use the frozen VK's `wprg.scratch_tail_bytes_for_tier(tier)`
+/// for `tail_bytes`. Set `first_crank_steps` to zero for freeze alone or
+/// the number of profiled steps that fit alongside the final write and freeze.
+///
+/// Returns `None` for unsupported tiers, invalid sizes, or an impossible layout.
+/// A packet plan says nothing about acceptance of the enclosed proof.
+#[allow(clippy::too_many_arguments)]
+pub fn zk_stage_packets_v1(
+    verifier: &Address,
+    writer: &Address,
+    vk: &Address,
+    salt: &[u8; 32],
+    statements_root: &[u8; 32],
+    tier: u8,
+    proof: &[u8],
+    tail_bytes: usize,
+    first_crank_steps: u8,
+) -> Option<Vec<Vec<Instruction>>> {
+    use dsig_solana_wire::wire::{max_proof_bytes_for_tier, stage_payload_off_for_tier, MAX_RESIZE_STEP};
+
+    let off = stage_payload_off_for_tier(tier)?;
+    if !(64..=max_proof_bytes_for_tier(tier)?).contains(&proof.len()) {
+        return None;
+    }
+    let total = (off + proof.len()).checked_add(tail_bytes)?;
+    if total > 10 * 1024 * 1024 {
+        return None;
+    }
+    let stage = zk_stage_pda(verifier, writer, salt);
+    let init = ix_zk_init_stage_with_tier(
+        verifier,
+        writer,
+        vk,
+        salt,
+        statements_root,
+        tier,
+        proof.len() as u32,
+    );
+    let mut finish = vec![ix_zk_freeze_stage(verifier, writer, vk, &stage)];
+    if first_crank_steps > 0 {
+        finish.push(ix_zk_verify_crank(verifier, vk, &stage, first_crank_steps, None));
+    }
+
+    // Count init and every write as one resize. Front-load enough grows
+    // for the first write. Thereafter each write grows faster than its
+    // payload, so only the final scratch-tail requirement remains.
+    let first = (off + proof.len().min(ZK_MAX_CHUNK_V1))
+        .div_ceil(MAX_RESIZE_STEP)
+        .saturating_sub(2);
+    let steps = total.div_ceil(MAX_RESIZE_STEP) - 1;
+    let write = |offset, data: &[u8]| zk_write(verifier, writer, &stage, ZK_OP_WRITE_STAGE, offset, data);
+    upload_packets_v1(writer, init, write, finish, proof, first, steps)
+}
+
+fn upload_packets_v1(
+    writer: &Address,
+    init: Instruction,
+    make_write: impl Fn(u32, &[u8]) -> Instruction,
+    mut finish: Vec<Instruction>,
+    payload: &[u8],
+    first: usize,
+    steps: usize,
+) -> Option<Vec<Vec<Instruction>>> {
+    // A pure grow has exactly the write header size. V1 has fixed-width
+    // instruction lengths, so measure the four packet shapes once without
+    // serializing the payload. Repeated grows add no new account keys.
+    let room = |setup: bool, seal: bool, extra: bool| {
+        let mut ixs = Vec::new();
+        if setup {
+            ixs.push(init.clone());
+        }
+        ixs.push(make_write(0, &[]));
+        if extra {
+            ixs.push(make_write(0, &[]));
+        }
+        if seal {
+            ixs.extend_from_slice(&finish);
+        }
+        let msg = msg_v1::Message::try_compile_with_config(writer, &ixs, Hash::default(), zk_v1_config(None))
+            .ok()?;
+        SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64) // prefix + body + signature
+    };
+    let plain = room(false, false, false)?;
+    let grow_size = plain.checked_sub(room(false, false, true)?)?;
+    let capacity = [
+        plain,
+        room(true, false, false)?,
+        room(false, true, false)?,
+        room(true, true, false)?,
+    ];
+
+    // A second write can use the last few dozen bytes in an otherwise
+    // full packet. Try this only if it reduces the number of packets.
+    let mut count = payload
+        .len()
+        .div_ceil(plain - grow_size)
+        .max(steps.div_ceil(MAX_PURE_GROW_IXS_PER_TX + 1));
+    let mut layout = loop {
+        if count > payload.len() {
+            return None;
+        }
+        let mut left = steps.saturating_sub(count).max(first);
+        let mut packets = Vec::with_capacity(count);
+        for i in 0..count {
+            let room = capacity[usize::from(i == 0) + 2 * usize::from(i + 1 == count)];
+            let free = room.saturating_sub(ZK_MAX_CHUNK_V1) / grow_size;
+            let grows = left.min(
+                free.min(MAX_PURE_GROW_IXS_PER_TX)
+                    .max(if i == 0 { first } else { 0 }),
+            );
+            left -= grows;
+            packets.push((grows, room - grows * grow_size));
+        }
+        // Spend space in the already short first packet before shrinking
+        // any full writes. The last packet reserves its freeze/crank space.
+        let mut single_capacity = 0;
+        for (grows, room) in &mut packets {
+            let extra = left.min(MAX_PURE_GROW_IXS_PER_TX - *grows);
+            *grows += extra;
+            *room -= extra * grow_size;
+            single_capacity += (*room).min(ZK_MAX_CHUNK_V1);
+            left -= extra;
+        }
+        let mut deficit = payload.len().saturating_sub(single_capacity);
+        for (grows, room) in &mut packets {
+            // A second write also grows the stage, so replace one pure
+            // grow if present. Init never has spare room for two writes.
+            let overhead = if *grows == 0 { grow_size } else { 0 };
+            let extra = deficit.min(room.saturating_sub(ZK_MAX_CHUNK_V1 + overhead));
+            if extra != 0 {
+                *grows = grows.saturating_sub(1);
+                deficit -= extra;
+            }
+            *room = (*room).min(ZK_MAX_CHUNK_V1) + extra;
+        }
+        if left == 0 && deficit == 0 {
+            break packets;
+        }
+        count += 1;
+    };
+
+    // Give the slack to the first write, preserving contiguous offsets.
+    let mut remaining = payload.len();
+    for (i, (_, bytes)) in layout.iter_mut().enumerate().rev() {
+        *bytes = (*bytes).min(remaining - i);
+        remaining -= *bytes;
+    }
+    let mut packets = Vec::with_capacity(count);
+    let mut offset = 0;
+    let mut tag = u32::MAX;
+    for (grows, bytes) in layout {
+        let mut packet = Vec::new();
+        if offset == 0 {
+            packet.push(init.clone());
+        }
+        for _ in 0..grows {
+            packet.push(make_write(tag, &[]));
+            tag -= 1;
+        }
+        for chunk in payload[offset..offset + bytes].chunks(ZK_MAX_CHUNK_V1) {
+            packet.push(make_write(offset as u32, chunk));
+            offset += chunk.len();
+        }
+        if offset == payload.len() {
+            packet.append(&mut finish);
+        }
+        packets.push(packet);
+    }
+    Some(packets)
+}
+
+fn zk_v1_config(compute_unit_limit: Option<u32>) -> V1TransactionConfig {
+    // Omitted v1 config fields default to zero. Set both limits explicitly.
+    V1TransactionConfig::empty()
+        .with_compute_unit_limit(compute_unit_limit.unwrap_or(200_000))
+        .with_loaded_accounts_data_size_limit(64 * 1024 * 1024)
+}
+
 /// Compile and sign a Solana SIMD-0385 v1 (`4,096 B`) [`VersionedTransaction`] with optional
 /// inline compute-unit limit (`V1TransactionConfig`), eliminating separate ComputeBudget overhead.
 pub fn build_zk_tx_v1<T: Signers + ?Sized>(
@@ -454,11 +656,7 @@ pub fn build_zk_tx_v1<T: Signers + ?Sized>(
     recent_blockhash: Hash,
     compute_unit_limit: Option<u32>,
 ) -> Result<VersionedTransaction, SignerError> {
-    // In SIMD-0385 `v1::TransactionConfig`, omitted fields default to 0, so always set both
-    // compute unit limit (default 200k) and loaded accounts data size limit (64 MiB default).
-    let cfg = V1TransactionConfig::empty()
-        .with_compute_unit_limit(compute_unit_limit.unwrap_or(200_000))
-        .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
+    let cfg = zk_v1_config(compute_unit_limit);
     let msg = msg_v1::Message::try_compile_with_config(payer, ixs, recent_blockhash, cfg)
         .map_err(|_| SignerError::InvalidInput("v1 message compilation failed".to_string()))?;
     VersionedTransaction::try_new(VersionedMessage::V1(msg), signers)

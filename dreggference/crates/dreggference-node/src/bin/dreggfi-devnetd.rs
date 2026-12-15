@@ -10,9 +10,12 @@
 //!   `POST /v1/admin/sanction`, and `POST /v1/onion/submit` (`dregg-onion` 3-hop Sphinx + `180 B` SURB).
 //! - Executes real atomic `FLASH_BEGIN_CORECEIPT_FILL (99) -> SPL Token-Swap (wSOL <-> USDC) ->
 //!   FLASH_SETTLE_CORECEIPT_FILL (100)` via Solana `v0` Address Lookup Tables on live Devnet.
+//! - Uploads proof stages and verifying keys with Solana v1 packets. Legacy VK prefixes can resume.
+//!   The daemon uses the pool minimum (Everyday80 on new demo pools). Set
+//!   `DREGGFI_MIN_SECURITY_TIER=Standard128` to require that stronger profile.
 //! - Supports both 1-tx `ZkSpineVault` Layerless Spine settlement (`ASSERT_SPINE_TIP`, opcode 80)
 //!   and direct L1 `dsig_solana_sbf` + `EXECUTE_POOL5_JOINSPLIT` (opcode 103) settlement.
-//! - Verifies `Pool5JoinSplit` (`Standard128`), `Pool5AssociationProof` (`Qrom128`), and
+//! - Verifies `Pool5JoinSplit` (Everyday80 or stronger), `Pool5AssociationProof` (`Qrom128`), and
 //!   `DTIK0001` PayWord ticks host-side before spending gas or serving `--prove=stapled`
 //!   Four-Russians ternary sumcheck + 1-uniform VRF inference receipts.
 
@@ -54,9 +57,8 @@ use dreggference_sdk::dreggfi_router::{
 };
 use dreggference_sdk::oblivious_naming::{NamingRecord, ObliviousDirectory};
 use dreggference_sdk::pool_tab::{
-    ix_zk_close_stage, ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_init_stage_with_tier,
-    ix_zk_init_vk, ix_zk_verify_crank_auto, ixs_zk_grow_stage_packed, zk_stage_pda,
-    zk_stage_verified, zk_vk_frozen, zk_vk_pda,
+    build_zk_tx_v1, ix_zk_close_stage, ix_zk_freeze_vk, ix_zk_verify_crank_auto, zk_stage_packets_v1,
+    zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_packets_v1, zk_vk_pda, SOLANA_V1_TX_MAX_BYTES,
 };
 use dreggference_sdk::spine_vault::{
     ix_assert_spine_tip, ix_finalize_spine_tip, ix_init_zk_spine_vault, spine_tip_pda,
@@ -67,8 +69,7 @@ use dreggference_sdk::{
     token_program_address,
 };
 use dreggference_wire::anon_pool::{
-    zk_stage_payload_off_for_tier, ZK_MAX_CHUNK_LEGACY, ZK_OP_WRITE_STAGE, ZK_OP_WRITE_VK,
-    ZK_RECEIPT_TIER,
+    ZK_OP_INIT_VK, ZK_OP_WRITE_STAGE, ZK_OP_WRITE_VK, ZK_RECEIPT_TIER,
 };
 use dreggference_wire::coreceipt_flash::{
     coreceipt_fill_binding, coreceipt_fill_d12_vk, prove_coreceipt_fill, CoReceiptFillWitness,
@@ -140,11 +141,11 @@ use solana_hash::Hash;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
 use solana_message::v0::Message as V0Message;
-use solana_message::{AddressLookupTableAccount, Message as LegacyMessage, VersionedMessage};
+use solana_message::{AddressLookupTableAccount, VersionedMessage};
 use solana_program_pack::Pack;
 use solana_signer::Signer;
 use solana_system_interface::{instruction as system_ix, program as system_program};
-use solana_transaction::{versioned::VersionedTransaction, Transaction};
+use solana_transaction::versioned::VersionedTransaction;
 use spl_token_interface::instruction as spl_tok_ix;
 use spl_token_interface::state::{Account as SplTokenAccount, Mint as SplTokenMint};
 use zeroize::Zeroizing;
@@ -1716,94 +1717,6 @@ fn send_v0_and_confirm(
     send_raw_wire_and_confirm(rpc_url, &wire)
 }
 
-fn send_pipelined_ixs(
-    rpc_url: &str,
-    ix_batches: &[Vec<Instruction>],
-    payer: &Keypair,
-    label: &str,
-) -> Result<(), String> {
-    const WINDOW: usize = 6;
-    let total = ix_batches.len();
-    let mut done = 0usize;
-    for chunk in ix_batches.chunks(WINDOW) {
-        let mut pending: Vec<Vec<Instruction>> = chunk.to_vec();
-        for round in 0..6 {
-            if pending.is_empty() {
-                break;
-            }
-            let bh = get_latest_blockhash(rpc_url)?;
-            let mut in_flight: Vec<(String, Vec<Instruction>)> = Vec::with_capacity(pending.len());
-            for ixs in &pending {
-                let msg = LegacyMessage::new_with_blockhash(ixs, Some(&payer.pubkey()), &bh);
-                let tx = Transaction::new(&[payer], msg, bh.clone());
-                let wire = bincode::serialize(&tx).map_err(|e| e.to_string())?;
-                let b64 = BASE64.encode(wire);
-                match rpc_raw_call(
-                    rpc_url,
-                    "sendTransaction",
-                    json!([b64, {"encoding": "base64", "skipPreflight": true, "maxRetries": 2}]),
-                ) {
-                    Ok(v) => {
-                        if let Some(sig) = v.as_str() {
-                            in_flight.push((sig.to_string(), ixs.clone()));
-                        }
-                    }
-                    Err(e) => {
-                        eprintln!("[{label}] send retry round={round}: {e}");
-                        thread::sleep(Duration::from_millis(500));
-                    }
-                }
-                thread::sleep(Duration::from_millis(120));
-            }
-            let start = Instant::now();
-            let mut waiting = in_flight;
-            while !waiting.is_empty() && start.elapsed() < Duration::from_secs(30) {
-                thread::sleep(Duration::from_millis(600));
-                let sigs: Vec<&str> = waiting.iter().map(|(s, _)| s.as_str()).collect();
-                let Ok(res) = rpc_raw_call(
-                    rpc_url,
-                    "getSignatureStatuses",
-                    json!([sigs, {"searchTransactionHistory": false}]),
-                ) else {
-                    continue;
-                };
-                let Some(vals) = res.get("value").and_then(Value::as_array) else {
-                    continue;
-                };
-                let mut next = Vec::new();
-                for (entry, st) in waiting.into_iter().zip(vals.iter()) {
-                    if !st.is_null() {
-                        if let Some(err) = st.get("err").filter(|e| !e.is_null()) {
-                            return Err(format!("[{label}] tx {} failed: {err}", entry.0));
-                        }
-                        let conf = st
-                            .get("confirmationStatus")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if conf == "confirmed" || conf == "finalized" {
-                            done += 1;
-                            continue;
-                        }
-                    }
-                    next.push(entry);
-                }
-                waiting = next;
-            }
-            pending = waiting.into_iter().map(|(_, ixs)| ixs).collect();
-            if !pending.is_empty() && round == 5 {
-                return Err(format!(
-                    "[{label}] {} txs still unconfirmed after 6 rounds",
-                    pending.len()
-                ));
-            }
-        }
-        if done % 80 == 0 || done == total {
-            eprintln!("[{label}] confirmed {done}/{total} txs");
-        }
-    }
-    Ok(())
-}
-
 // -------------------------------------------------------------------------------------------------
 // SPL Token-Swap (Constant-Product CPMM) & Address Lookup Table Instruction Builders
 // -------------------------------------------------------------------------------------------------
@@ -1990,10 +1903,10 @@ fn load_alt_account(rpc: &RpcChainClient, alt_key: &Address) -> Result<AddressLo
 }
 
 // -------------------------------------------------------------------------------------------------
-// On-Chain ZK VK Upload & Proof Staging / Cranking (Legacy 1,232 B Devnet MTU)
+// On-Chain ZK VK Upload & Proof Staging / Cranking (v1, 4,096 B)
 // -------------------------------------------------------------------------------------------------
 
-fn read_pda_u32_at(rpc_url: &str, pda: &Address, offset: usize) -> Result<u32, String> {
+fn read_pda_slice<const N: usize>(rpc_url: &str, pda: &Address, offset: usize) -> Result<[u8; N], String> {
     let res = rpc_raw_call(
         rpc_url,
         "getAccountInfo",
@@ -2002,7 +1915,7 @@ fn read_pda_u32_at(rpc_url: &str, pda: &Address, offset: usize) -> Result<u32, S
             {
                 "encoding": "base64",
                 "commitment": "confirmed",
-                "dataSlice": { "offset": offset, "length": 4 }
+                "dataSlice": { "offset": offset, "length": N }
             }
         ]),
     )?;
@@ -2011,99 +1924,138 @@ fn read_pda_u32_at(rpc_url: &str, pda: &Address, offset: usize) -> Result<u32, S
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing PDA {pda} dataSlice"))?;
     let bytes = BASE64.decode(b64).map_err(|e| e.to_string())?;
-    if bytes.len() != 4 {
-        return Err(format!("expected 4 bytes at offset {offset}, got {}", bytes.len()));
-    }
-    Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+    bytes.try_into().map_err(|bytes: Vec<u8>| {
+        format!("expected {N} bytes at offset {offset}, got {}", bytes.len())
+    })
 }
 
-/// Resumable, self-healing sequential chunk streamer for `OP_WRITE_VK` / `OP_WRITE_STAGE` PDAs
-/// (which enforce strict `offset == cur_written`). Polls the 4-byte `cur_written` counter directly
-/// via `dataSlice` so out-of-order races and dropped UDP packets self-heal automatically.
-#[allow(clippy::too_many_arguments)]
-fn stream_sequential_pda_writes(
+fn read_pda_u32_at(rpc_url: &str, pda: &Address, offset: usize) -> Result<u32, String> {
+    read_pda_slice(rpc_url, pda, offset).map(u32::from_le_bytes)
+}
+
+/// Use wincode for the message-first v1 layout with fixed-width signatures.
+fn signed_upload_v1(writer: &Keypair, ixs: &[Instruction], bh: Hash) -> Result<Vec<u8>, String> {
+    let tx = build_zk_tx_v1(ixs, &writer.pubkey(), &[writer], bh, Some(1_400_000))
+        .map_err(|e| format!("v1 upload compile/sign: {e}"))?;
+    let wire = wincode::serialize(&tx).map_err(|e| format!("v1 upload encode: {e}"))?;
+    if wire.len() > SOLANA_V1_TX_MAX_BYTES {
+        return Err(format!("oversize v1 packet ({} bytes)", wire.len()));
+    }
+    Ok(wire)
+}
+
+/// Only payload writes advance the cursor. A pure grow has a five-byte header.
+fn upload_range(packet: &[Instruction], opcode: u8) -> Result<std::ops::Range<usize>, String> {
+    let mut writes = packet.iter()
+        .filter(|ix| ix.data.first() == Some(&opcode) && ix.data.len() > 5)
+        .map(|ix| {
+            let start = u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as usize;
+            start..start + ix.data.len() - 5
+        });
+    let mut range = writes.next().ok_or("missing v1 write")?;
+    for next in writes {
+        if next.start != range.end {
+            return Err("non-contiguous v1 writes".into());
+        }
+        range.end = next.end;
+    }
+    Ok(range)
+}
+
+/// An upload left by a previous streamer may end inside either write of
+/// a v1 packet. Keep the planned freeze and trim only the committed prefix.
+fn resume_vk_upload(packets: &mut Vec<Vec<Instruction>>, written: usize) {
+    packets.retain_mut(|packet| {
+        packet.retain_mut(|ix| {
+            if ix.data[0] != ZK_OP_WRITE_VK {
+                return ix.data[0] != ZK_OP_INIT_VK;
+            }
+            let start = u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as usize;
+            let trim = written.saturating_sub(start);
+            if trim >= ix.data.len() - 5 {
+                return false;
+            }
+            if trim > 0 {
+                ix.data.drain(5..5 + trim);
+                ix.data[1..5].copy_from_slice(&(written as u32).to_le_bytes());
+            }
+            true
+        });
+        // If all bytes were already uploaded the VK freeze loop takes over.
+        packet.iter().any(|ix| ix.data[0] == ZK_OP_WRITE_VK)
+    });
+}
+
+/// Confirm creation and final freeze. Pipeline middle packets and resume
+/// from the authoritative on-chain byte count after lost or reordered writes.
+fn stream_upload_v1(
     rpc_url: &str,
-    verifier: &Address,
     writer: &Keypair,
     target_pda: &Address,
     opcode: u8,
     written_off: usize,
-    payload: &[u8],
+    packets: &[Vec<Instruction>],
     label: &str,
 ) -> Result<(), String> {
-    let total = payload.len();
-    let mut cur_written = read_pda_u32_at(rpc_url, target_pda, written_off)? as usize;
-    eprintln!("[{label}] Streaming PDA {target_pda}: resuming at {cur_written}/{total} B");
-    let mut last_logged = cur_written;
-    let mut stalls = 0u32;
+    let Some((first, rest)) = packets.split_first() else { return Ok(()) };
+    let send = |ixs: &[Instruction]| {
+        let wire = signed_upload_v1(writer, ixs, get_latest_blockhash(rpc_url)?)?;
+        send_raw_wire_and_confirm(rpc_url, &wire)
+            .map_err(|e| format!("[{label}] v1 upload {target_pda}: {e}"))
+    };
+    eprintln!("[{label}] {target_pda}: {} ordered v1 packets", packets.len());
+    send(first)?;
+    let Some((finish, middle)) = rest.split_last() else { return Ok(()) };
+    let mut cur_written = upload_range(first, opcode)?.end;
+    let total = upload_range(finish, opcode)?.start;
     let mut window = 4usize;
+    let ranges = middle.iter().map(|packet| upload_range(packet, opcode)).collect::<Result<Vec<_>, _>>()?;
 
     while cur_written < total {
         let bh = get_latest_blockhash(rpc_url)?;
+        let start = ranges.binary_search_by_key(&cur_written, |r| r.start)
+            .map_err(|_| format!("[{label}] unexpected v1 cursor {cur_written}"))?;
         let mut cursor = cur_written;
-        let mut sent = 0usize;
-        while cursor < total && sent < window {
-            let end = (cursor + ZK_MAX_CHUNK_LEGACY).min(total);
-            let mut data = Vec::with_capacity(5 + (end - cursor));
-            data.push(opcode);
-            data.extend_from_slice(&(cursor as u32).to_le_bytes());
-            data.extend_from_slice(&payload[cursor..end]);
-            let ix = Instruction {
-                program_id: *verifier,
-                accounts: vec![
-                    AccountMeta::new(writer.pubkey(), true),
-                    AccountMeta::new(*target_pda, false),
-                ],
-                data,
-            };
-            let msg = LegacyMessage::new_with_blockhash(&[ix], Some(&writer.pubkey()), &bh);
-            let tx = Transaction::new(&[writer], msg, bh.clone());
-            let wire = bincode::serialize(&tx).map_err(|e| e.to_string())?;
-            let b64 = BASE64.encode(wire);
+        for (packet, range) in middle[start..].iter().zip(&ranges[start..]).take(window) {
+            let wire = signed_upload_v1(writer, packet, bh)?;
             let _ = rpc_raw_call(
                 rpc_url,
                 "sendTransaction",
-                json!([b64, {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
+                json!([BASE64.encode(wire), {"encoding": "base64", "skipPreflight": true, "maxRetries": 0}]),
             );
-            cursor = end;
-            sent += 1;
+            cursor = range.end;
             thread::sleep(Duration::from_millis(220));
         }
 
-        // Poll on-chain `cur_written` until either `cursor` is reached or progress settles.
         let before = cur_written;
         for _ in 0..8 {
             thread::sleep(Duration::from_millis(550));
             if let Ok(w) = read_pda_u32_at(rpc_url, target_pda, written_off) {
-                cur_written = w as usize;
+                cur_written = cur_written.max(w as usize);
                 if cur_written >= cursor {
                     break;
                 }
             }
         }
-        if cur_written > before {
-            stalls = 0;
-            if cur_written >= cursor && window < 5 {
-                window += 1;
-            } else if cur_written < cursor && window > 2 {
-                window -= 1;
+        if cur_written == before {
+            // Retry with confirmation to expose any deterministic program error.
+            if let Err(e) = send(&middle[start]) {
+                let actual = read_pda_u32_at(rpc_url, target_pda, written_off)? as usize;
+                if actual <= before {
+                    return Err(e);
+                }
+                cur_written = actual;
+            } else {
+                cur_written = ranges[start].end;
             }
-            if cur_written >= last_logged + 92_000 || cur_written == total {
-                eprintln!(
-                    "[{label}] confirmed {cur_written}/{total} B ({:.1}%, win={window})",
-                    (cur_written as f64) * 100.0 / (total as f64)
-                );
-                last_logged = cur_written;
-            }
+            window = 2;
+        } else if cur_written >= cursor {
+            window = (window + 1).min(5);
         } else {
-            stalls += 1;
-            window = 1;
-            if stalls > 30 {
-                return Err(format!("[{label}] upload stalled at {cur_written}/{total} B"));
-            }
-            thread::sleep(Duration::from_millis(800));
+            window = (window - 1).max(2);
         }
     }
+    send(finish)?;
     Ok(())
 }
 
@@ -2117,36 +2069,30 @@ fn upload_and_freeze_vk_devnet(
     label: &str,
 ) -> Result<Address, String> {
     let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
+    let mut packets = zk_vk_packets_v1(verifier, &writer.pubkey(), salt, vk_payload)
+        .ok_or("invalid VK packet layout")?;
     if let Some(existing) = rpc.get_account_data(&vk_pda).map_err(|e| e.to_string())? {
+        use dsig_solana_wire::wire::{VK_HEADER_BYTES, VK_TOTAL_LEN, VK_WRITTEN};
+        let field = |off: usize| existing.get(off..off + 4)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
+        let written = field(VK_WRITTEN).ok_or("missing VK cursor")?;
+        if field(VK_TOTAL_LEN) != Some(vk_payload.len()) || written > vk_payload.len()
+            || existing.get(VK_HEADER_BYTES..VK_HEADER_BYTES + written) != Some(&vk_payload[..written])
+        {
+            return Err(format!("[{label}] existing VK payload mismatch"));
+        }
         if zk_vk_frozen(&existing) {
             eprintln!("[{label}] VK PDA {vk_pda} already frozen on Devnet!");
             return Ok(vk_pda);
         }
-    } else {
-        eprintln!(
-            "[{label}] Initializing VK PDA {vk_pda} ({} B, {} legacy txs)...",
-            vk_payload.len(),
-            vk_payload.len().div_ceil(ZK_MAX_CHUNK_LEGACY)
-        );
-        let init_ix = ix_zk_init_vk(verifier, &writer.pubkey(), salt, vk_payload.len() as u32);
-        rpc.send_and_confirm(&[init_ix], writer, &[writer])
-            .map_err(|e| format!("init_vk {label}: {e}"))?;
+        resume_vk_upload(&mut packets, written);
     }
-    stream_sequential_pda_writes(
-        rpc_url,
-        verifier,
-        writer,
-        &vk_pda,
-        ZK_OP_WRITE_VK,
-        dsig_solana_wire::wire::VK_WRITTEN,
-        vk_payload,
-        label,
+    stream_upload_v1(
+        rpc_url, writer, &vk_pda, ZK_OP_WRITE_VK, dsig_solana_wire::wire::VK_WRITTEN, &packets, label,
     )?;
     for step in 0..64 {
-        let data = rpc
-            .get_account_data(&vk_pda)
-            .map_err(|e| e.to_string())?
-            .ok_or("VK PDA vanished")?;
+        // Multi-pass freeze only needs the header, including its phase.
+        let data = read_pda_slice::<{ dsig_solana_wire::wire::VK_HEADER_BYTES }>(rpc_url, &vk_pda, 0)?;
         if zk_vk_frozen(&data) {
             eprintln!("[{label}] VK PDA {vk_pda} frozen in {step} steps!");
             return Ok(vk_pda);
@@ -2166,7 +2112,6 @@ fn upload_and_freeze_vk_devnet(
 
 #[allow(clippy::too_many_arguments)]
 fn stage_and_crank_proof_devnet(
-    rpc: &mut RpcChainClient,
     rpc_url: &str,
     verifier: &Address,
     writer: &Keypair,
@@ -2181,100 +2126,24 @@ fn stage_and_crank_proof_devnet(
     OsRng.fill_bytes(&mut salt);
     let stage_pda = zk_stage_pda(verifier, &writer.pubkey(), &salt);
     let vk_view = VkView::parse(vk_payload).ok_or("invalid vk_payload")?;
-    let payload_off = zk_stage_payload_off_for_tier(tier).ok_or("invalid tier")?;
-    let tail_len = vk_view.wprg.scratch_tail_bytes_for_tier(tier);
-    let full_len = payload_off + proof.len() + tail_len;
-
-    rpc.send_and_confirm(
-        &[ix_zk_init_stage_with_tier(
-            verifier,
-            &writer.pubkey(),
-            vk_pda,
-            &salt,
-            statements_root,
-            tier,
-            proof.len() as u32,
-        )],
-        writer,
-        &[writer],
-    )
-    .map_err(|e| format!("init_stage {label}: {e}"))?;
-
-    let cur_len = rpc
-        .get_account_data(&stage_pda)
-        .map_err(|e| e.to_string())?
-        .ok_or("stage missing")?
-        .len();
-    let pre_target = payload_off + ZK_MAX_CHUNK_LEGACY;
-    if cur_len < pre_target {
-        let steps = (pre_target - cur_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        let batches = ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps);
-        send_pipelined_ixs(rpc_url, &batches, writer, &format!("{label}:pregrow"))?;
-    }
-
-    stream_sequential_pda_writes(
-        rpc_url,
-        verifier,
-        writer,
-        &stage_pda,
-        ZK_OP_WRITE_STAGE,
-        dsig_solana_wire::wire::STAGE_WRITTEN,
-        proof,
-        &format!("{label}:upload"),
+    // These Pool5 profiles fit one verification step alongside write and freeze.
+    let packets = zk_stage_packets_v1(
+        verifier, &writer.pubkey(), vk_pda, &salt, statements_root, tier, proof,
+        vk_view.wprg.scratch_tail_bytes_for_tier(tier), 1,
+    ).ok_or("invalid v1 proof packet layout")?;
+    stream_upload_v1(
+        rpc_url, writer, &stage_pda, ZK_OP_WRITE_STAGE, dsig_solana_wire::wire::STAGE_WRITTEN, &packets, label,
     )?;
-
-    let after_write_len = rpc
-        .get_account_data(&stage_pda)
-        .map_err(|e| e.to_string())?
-        .ok_or("stage missing after write")?
-        .len();
-    if after_write_len < full_len {
-        let steps = (full_len - after_write_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        let batches = ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps);
-        send_pipelined_ixs(rpc_url, &batches, writer, &format!("{label}:tailgrow"))?;
-    }
-
-    rpc.send_and_confirm(
-        &[
-            ix_compute_unit_limit(1_400_000),
-            ix_zk_freeze_stage(verifier, &writer.pubkey(), vk_pda, &stage_pda),
-        ],
-        writer,
-        &[writer],
-    )
-    .map_err(|e| format!("freeze_stage {label}: {e}"))?;
 
     for crank in 0..800 {
         // Read only the 168-byte stage header (avoids transferring 688 KB account data on every crank!).
-        let hdr_res = rpc_raw_call(
-            rpc_url,
-            "getAccountInfo",
-            json!([
-                stage_pda.to_string(),
-                {
-                    "encoding": "base64",
-                    "commitment": "confirmed",
-                    "dataSlice": { "offset": 0, "length": 168 }
-                }
-            ]),
-        )?;
-        let hdr_b64 = hdr_res
-            .pointer("/value/data/0")
-            .and_then(Value::as_str)
-            .ok_or("stage header missing during crank")?;
-        let data = BASE64.decode(hdr_b64).map_err(|e| e.to_string())?;
+        let data = read_pda_slice::<{ dsig_solana_wire::wire::STAGE_STATE_OFF }>(rpc_url, &stage_pda, 0)?;
         if zk_stage_verified(&data) {
-            eprintln!("[{label}] Stage {stage_pda} VERIFIED on Devnet in {crank} cranks!");
+            eprintln!("[{label}] Stage {stage_pda} VERIFIED after one fused and {crank} standalone cranks");
             return Ok(stage_pda);
         }
-        let bh = get_latest_blockhash(rpc_url)?;
-        let crank_ixs = [
-            ix_compute_unit_limit(1_400_000),
-            ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &data),
-        ];
-        let msg = LegacyMessage::new_with_blockhash(&crank_ixs, Some(&writer.pubkey()), &bh);
-        let tx = Transaction::new(&[writer], msg, bh);
-        let wire = bincode::serialize(&tx).map_err(|e| e.to_string())?;
+        let crank_ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &data);
+        let wire = signed_upload_v1(writer, &[crank_ix], get_latest_blockhash(rpc_url)?)?;
         send_raw_wire_and_confirm(rpc_url, &wire)
             .map_err(|e| format!("verify_crank {label} #{crank}: {e}"))?;
         if (crank + 1) % 25 == 0 {
@@ -3032,11 +2901,7 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
             st.cfg.relayer_pubkey.clone(),
             st.cfg.relayer_owner_root_hex.clone(),
             st.ledger.recent_txs.clone(),
-            if st.min_tier == SolanaSecurityTier::Standard128 {
-                "Standard128"
-            } else {
-                "Everyday80"
-            },
+            st.min_tier.name(),
             st.pqtlsn_committee.status_json(),
             st.cross_layer_spent_l1.len(),
             json!({
@@ -3592,6 +3457,13 @@ fn parse_security_tier(s: &str) -> Result<SolanaSecurityTier, String> {
         "Standard128" | "2" => Ok(SolanaSecurityTier::Standard128),
         other => Err(format!("unsupported security_tier '{other}'")),
     }
+}
+
+/// The operator can raise the pool floor but cannot lower a stronger on-chain pin.
+fn relay_tier(pool_tag: u8, operator: Option<&str>) -> Result<SolanaSecurityTier, String> {
+    let pool = parse_security_tier(&pool_tag.to_string())?;
+    let requested = parse_security_tier(operator.unwrap_or("Everyday80"))?;
+    Ok(if pool.tag() > requested.tag() { pool } else { requested })
 }
 
 fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
@@ -4204,7 +4076,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     };
     let mut entropy = [0u8; 32];
     OsRng.fill_bytes(&mut entropy);
-    let (_fill_stmt, fill_proved) = match prove_coreceipt_fill(&fill_wit, min_tier, &entropy) {
+    let (_fill_stmt, fill_proved) = match prove_coreceipt_fill(&fill_wit, claimed_tier, &entropy) {
         Ok(v) => v,
         Err(e) => return (500, json!({"error": format!("prove_coreceipt_fill: {e:?}")})),
     };
@@ -4217,14 +4089,13 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     let (fill_vk_payload, _) = coreceipt_fill_d12_vk();
     let rpc_url = cfg_clone.rpc_url.clone();
     let stage_pda = match stage_and_crank_proof_devnet(
-        &mut rpc,
         &rpc_url,
         &verifier_id,
         &relayer_copy,
         &fill_vk_pda,
         fill_vk_payload,
         &fill_proved.statements_root,
-        min_tier.tag(),
+        claimed_tier.tag(),
         &fill_proved.proof_bytes,
         "coreceipt_fill_d12",
     ) {
@@ -4865,7 +4736,6 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         let (js_vk_payload, _) = pool5_joinsplit_vk(POOL_DEPTH).unwrap();
         let rpc_url = st.cfg.rpc_url.clone();
         let stage_pda = match stage_and_crank_proof_devnet(
-            &mut st.rpc,
             &rpc_url,
             &verifier_id,
             &relayer_copy,
@@ -7931,10 +7801,16 @@ fn cmd_serve(
     let admin_token = load_or_init_admin_token(state_dir)?;
     let allowed_origin = std::env::var("DREGGFI_ALLOWED_ORIGIN")
         .unwrap_or_else(|_| DEFAULT_ALLOWED_ORIGIN.to_string());
+    let operator = match std::env::var("DREGGFI_MIN_SECURITY_TIER") {
+        Ok(value) => Some(value),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => return Err(format!("invalid DREGGFI_MIN_SECURITY_TIER: {e}")),
+    };
+    let min_tier = relay_tier(ps.min_security_tier(), operator.as_deref())?;
     let state = Arc::new(Mutex::new(DaemonState {
         state_dir: state_dir.to_path_buf(),
         cfg: cfg.clone(),
-        min_tier: SolanaSecurityTier::Standard128,
+        min_tier,
         admin_token,
         allowed_origin,
         relayer,
@@ -7965,7 +7841,7 @@ fn cmd_serve(
 
     let listener = TcpListener::bind(bind).map_err(|e| format!("bind {bind}: {e}"))?;
     eprintln!(
-        "[dreggfi-devnetd] LIVE on http://{bind} | network=solana-devnet | min_tier=Standard128 | program={} | verifier={} | pool5={} | spine={} | amm={}",
+        "[dreggfi-devnetd] LIVE on http://{bind} | network=solana-devnet | min_tier={min_tier:?} | program={} | verifier={} | pool5={} | spine={} | amm={}",
         cfg.dreggfi_program_id,
         cfg.dsig_verifier_program_id,
         cfg.pool5_pda,
@@ -8043,6 +7919,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     // 1. GET /v1/status
     let status = http_json(&agent, "GET", &format!("{base}/v1/status"), None)?;
     assert_eq!(status["network"], "solana-devnet");
+    let tier = parse_security_tier(status["min_security_tier"].as_str().ok_or("missing minimum tier")?)?;
     let pool_depth = status["pool_depth"].as_u64().unwrap() as usize;
     let pool_scope = hex_decode_fixed::<32>(status["pool_scope"].as_str().unwrap())?;
     let usdc_id = hex_decode_fixed::<32>(status["assets"]["usdc"]["asset_id"].as_str().unwrap())?;
@@ -8103,7 +7980,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     let usdc_note = DrgPool5Note::from_preimage(usdc_note_raw.as_slice().try_into().unwrap()).unwrap();
     let path0 = parse_sync_path(&sync["paths"][usdc_leaf_idx.to_string()])?;
 
-    // Build a Standard128 Pool5Spend funding proof for a Dark CoW CoReceipt swap intent.
+    // Build a Pool5Spend funding proof for a Dark CoW CoReceipt swap intent.
     let slot: u64 = http_json(&agent, "GET", &format!("{base}/v1/status"), None)?["current_slot"]
         .as_str()
         .unwrap()
@@ -8151,7 +8028,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
     swap_terms_wsol.buy_mint = usdc_id;
     let spend_req = Pool5SpendRequest::create_coreceipt_order(
         Pool5DepthMode::from_depth(pool_depth).ok_or("unsupported pool depth")?,
-        SolanaSecurityTier::Standard128,
+        tier,
         pool_root,
         pool_scope,
         [
@@ -8189,7 +8066,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
             "settlement_mode": "dark_cow_netting",
             "coreceipt_proof": {
                 "depth": pool_depth,
-                "security_tier": "Standard128",
+                "security_tier": tier.name(),
                 "vk_digest": hex_encode(&sp_proved.vk_digest),
                 "statements_root": hex_encode(&sp_proved.statements_root),
                 "batch_count": sp_proved.batch_count,
@@ -8210,7 +8087,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         })),
     )?;
     println!(
-        "[SMOKE 2] Standard128 CoReceipt Dark-CoW intent accepted: {}",
+        "[SMOKE 2] {tier:?} CoReceipt Dark-CoW intent accepted: {}",
         swap_resp
     );
 
@@ -8265,7 +8142,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         out_note1: out1,
         relayer_terms,
     };
-    let (js_stmt, _, js_proved) = prove_pool5_joinsplit(&js_wit, SolanaSecurityTier::Standard128)
+    let (js_stmt, _, js_proved) = prove_pool5_joinsplit(&js_wit, tier)
         .map_err(|e| format!("prove_pool5_joinsplit: {e:?}"))?;
 
     // Find association witness for usdc_leaf_idx from /v1/sync and generate 2 Qrom128 PoI proofs!
@@ -8333,7 +8210,7 @@ fn cmd_smoke(api_base: &str) -> Result<(), String> {
         Some(json!({
             "joinsplit": {
                 "depth": pool_depth,
-                "security_tier": "Standard128",
+                "security_tier": tier.name(),
                 "vk_digest": hex_encode(&js_proved.vk_digest),
                 "statements_root": hex_encode(&js_proved.statements_root),
                 "batch_count": js_proved.batch_count,
@@ -8643,6 +8520,60 @@ mod tests {
             probe_l1_nullifiers_onchain: false,
         }));
         (dir, state)
+    }
+
+    #[test]
+    fn v1_upload_reassembles_and_resumes() {
+        let writer = Keypair::new();
+        let program = Address::new_from_array([21; 32]);
+        let vk = Address::new_from_array([22; 32]);
+        let payload: Vec<_> = (0..103_860).map(|i| i as u8).collect();
+        let check = |packets: &[Vec<Instruction>], op: u8, mut cursor: usize| {
+            for packet in packets {
+                let wire = signed_upload_v1(&writer, packet, Hash::default()).unwrap();
+                let tx: VersionedTransaction = wincode::deserialize(&wire).unwrap();
+                assert!(matches!(tx.message, VersionedMessage::V1(_)));
+                assert_eq!(tx.verify_with_results(), vec![true]);
+                let range = upload_range(packet, op).unwrap();
+                assert_eq!(range.start, cursor);
+                for ix in packet.iter().filter(|ix| ix.data[0] == op && ix.data.len() > 5) {
+                    let end = cursor + ix.data.len() - 5;
+                    assert_eq!(&ix.data[5..], &payload[cursor..end]);
+                    cursor = end;
+                }
+                assert_eq!(range.end, cursor);
+            }
+            assert_eq!(cursor, payload.len());
+        };
+        for tier in [1, 2] {
+            let parts = zk_stage_packets_v1(
+                &program, &writer.pubkey(), &vk, &[7; 32], &[9; 32], tier,
+                &payload, 0, 1,
+            ).unwrap();
+            assert!(parts.iter().any(|packet| {
+                upload_range(packet, ZK_OP_WRITE_STAGE).unwrap().len() > 3_800
+            }));
+            check(&parts, ZK_OP_WRITE_STAGE, 0);
+        }
+        let parts = zk_vk_packets_v1(&program, &writer.pubkey(), &[8; 32], &payload).unwrap();
+        check(&parts, ZK_OP_WRITE_VK, 0);
+        let first_end = upload_range(&parts[0], ZK_OP_WRITE_VK).unwrap().end;
+        for written in [0, 920, first_end - 1, first_end, 4_600, payload.len() - 1, payload.len()] {
+            let mut resumed = parts.clone();
+            resume_vk_upload(&mut resumed, written);
+            assert!(resumed.iter().flatten().all(|ix| ix.data[0] != ZK_OP_INIT_VK));
+            check(&resumed, ZK_OP_WRITE_VK, written);
+        }
+    }
+
+    #[test]
+    fn v1_upload_preserves_stronger_tier() {
+        use SolanaSecurityTier::{Everyday80, Standard128};
+        assert_eq!(relay_tier(1, None).unwrap(), Everyday80);
+        assert_eq!(relay_tier(1, Some("Standard128")).unwrap(), Standard128);
+        assert_eq!(relay_tier(2, Some("Everyday80")).unwrap(), Standard128);
+        assert!(relay_tier(0, None).is_err());
+        assert!(relay_tier(1, Some("Standard12")).is_err());
     }
 
     #[test]

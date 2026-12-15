@@ -1,89 +1,174 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Transport only. A signed stage write does not imply the verifier accepts the proof format.
-use dreggference_sdk::pool_tab::{
-    build_zk_tx_v1, ix_zk_freeze_stage, ix_zk_init_stage_with_tier, ixs_zk_grow_stage_packed,
-    ixs_zk_write_stage, zk_stage_pda, SOLANA_V1_TX_MAX_BYTES,
-};
+use dreggference_sdk::pool_tab::{build_zk_tx_v1, zk_stage_packets_v1, SOLANA_V1_TX_MAX_BYTES};
 use dreggference_wire::anon_pool::{
-    ZK_MAX_CHUNK_V1, ZK_RECEIPT_TIER_STANDARD128, ZK_STAGE_PAYLOAD_OFF_S128,
+    ZK_MAX_CHUNK_V1, ZK_OP_FREEZE_STAGE, ZK_OP_INIT_STAGE, ZK_OP_VERIFY_CRANK, ZK_OP_WRITE_STAGE,
+    ZK_RECEIPT_TIER, ZK_RECEIPT_TIER_STANDARD128,
 };
+use dsig_solana_wire::wire::{stage_payload_off_for_tier, MAX_RESIZE_STEP};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_message::{Hash, VersionedMessage};
 use solana_signer::Signer;
 
-#[test]
-fn row_stage_packets() {
+fn check(tier: u8, size: usize, tail: usize, crank: bool) -> Option<usize> {
     let writer = Keypair::new();
     let payer = writer.pubkey();
     let [program, vk] = [1, 2].map(|x| Address::new_from_array([x; 32]));
-    let packet_size = |ixs: &[_]| {
+    let proof: Vec<_> = (0..size).map(|i| i as u8).collect();
+    let packets = zk_stage_packets_v1(
+        &program,
+        &payer,
+        &vk,
+        &[3; 32],
+        &[7; 32],
+        tier,
+        &proof,
+        tail,
+        u8::from(crank),
+    )?;
+    let off = stage_payload_off_for_tier(tier).unwrap();
+    let full = off + size + tail;
+    let mut allocated = 0;
+    let mut offset = 0;
+    let mut frozen = false;
+    let mut cranked = false;
+    let mut peak = 0;
+    let mut first = 0;
+    let mut last = 0;
+    for (i, ixs) in packets.iter().enumerate() {
         let tx = build_zk_tx_v1(ixs, &payer, &[&writer], Hash::default(), Some(1_400_000)).unwrap();
         assert!(matches!(tx.message, VersionedMessage::V1(_)));
         assert_eq!(tx.signatures.len(), 1);
-        let bytes = tx.message.serialize().len() + tx.signatures[0].as_ref().len();
-        assert!(bytes <= SOLANA_V1_TX_MAX_BYTES);
-        bytes
-    };
+        last = tx.message.serialize().len() + tx.signatures[0].as_ref().len();
+        assert!(last <= SOLANA_V1_TX_MAX_BYTES);
+        if i == 0 {
+            first = last;
+        }
+        peak = peak.max(last);
+        for ix in ixs {
+            match ix.data[0] {
+                ZK_OP_INIT_STAGE => {
+                    assert_eq!(allocated, 0);
+                    allocated = MAX_RESIZE_STEP;
+                }
+                ZK_OP_WRITE_STAGE => {
+                    assert!(!frozen && allocated != 0);
+                    allocated = (allocated + MAX_RESIZE_STEP).min(full);
+                    if ix.data.len() > 5 {
+                        assert!(ix.data.len() - 5 <= ZK_MAX_CHUNK_V1);
+                        assert_eq!(
+                            u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as usize,
+                            offset
+                        );
+                        let end = offset + ix.data.len() - 5;
+                        assert!(allocated >= off + end);
+                        assert_eq!(&ix.data[5..], &proof[offset..end]);
+                        offset = end;
+                    }
+                }
+                ZK_OP_FREEZE_STAGE => {
+                    assert_eq!(allocated, full);
+                    assert_eq!(offset, size);
+                    assert!(!frozen);
+                    frozen = true;
+                }
+                ZK_OP_VERIFY_CRANK => {
+                    assert!(frozen && !cranked);
+                    cranked = true;
+                }
+                _ => panic!("unexpected instruction"),
+            }
+        }
+    }
+    assert!(frozen);
+    assert_eq!(cranked, crank);
+    println!(
+        "payload={size} tail={tail} crank={crank} first={first} packets={} peak={peak} last={last}",
+        packets.len()
+    );
+    Some(packets.len())
+}
+
+#[test]
+fn row_stage_packets() {
     // Rust depth-16 fixture seed 25, then its EVM-only expansion.
     for (size, count) in [(94_376, 25), (87_008, 23), (87_008 + 2_240 + 16_448, 28)] {
-        let salt = [count as u8; 32];
-        let stage = zk_stage_pda(&program, &payer, &salt);
-        let mut setup = vec![ix_zk_init_stage_with_tier(
-            &program,
-            &payer,
-            &vk,
-            &salt,
-            &[7; 32],
-            ZK_RECEIPT_TIER_STANDARD128,
-            size as u32,
-        )];
-        // Model a stage with no extra scratch tail. Both init and the first
-        // write contribute one resize step before the first payload copy.
-        let steps = (ZK_STAGE_PAYLOAD_OFF_S128 + ZK_MAX_CHUNK_V1).div_ceil(10_240) - 2;
-        let mut batches = ixs_zk_grow_stage_packed(&program, &payer, &stage, steps);
-        assert_eq!(batches.len(), 1);
-        setup.extend(batches.pop().unwrap());
-
-        assert!((1 + steps + count) * 10_240 >= ZK_STAGE_PAYLOAD_OFF_S128 + size);
-        let mut writes = ixs_zk_write_stage(&program, &payer, &stage, &vec![0; size]);
-        assert_eq!(writes.len(), count);
-        // Move the slack to the front to carry init + grow in the first
-        // packet. Keep payload order and regenerate contiguous offsets.
-        let sizes: Vec<_> = writes.iter().map(|ix| ix.data.len() - 5).rev().collect();
-        let proof: Vec<_> = (0..size).map(|i| i as u8).collect();
-        let mut start = 0;
-        for (write, len) in writes.iter_mut().zip(sizes) {
-            write.data.truncate(1);
-            write.data.extend_from_slice(&(start as u32).to_le_bytes());
-            write.data.extend_from_slice(&proof[start..start + len]);
-            start += len;
-        }
-        let mut first = 0;
-        let mut offset = 0;
-        let mut peak = 0;
-        let mut last = 0;
-        for (i, write) in writes.drain(..).enumerate() {
+        for crank in [false, true] {
             assert_eq!(
-                u32::from_le_bytes(write.data[1..5].try_into().unwrap()) as usize,
+                check(ZK_RECEIPT_TIER_STANDARD128, size, 0, crank),
+                Some(count)
+            );
+        }
+    }
+}
+
+#[test]
+fn stage_boundaries_and_growth() {
+    for tier in [ZK_RECEIPT_TIER, ZK_RECEIPT_TIER_STANDARD128] {
+        for size in [64, 856, 857, 3_200, 3_799, 3_800, 3_801, 7_600, 87_400] {
+            for tail in [0, 233_472, 1_372_160] {
+                check(tier, size, tail, true).unwrap();
+            }
+        }
+        assert_eq!(check(tier, 3_800, 0, false), Some(2));
+        assert_eq!(check(tier, 3_801, 0, true), Some(2));
+        assert_eq!(check(tier, 87_008, 1_372_160, true), Some(23));
+        assert_eq!(check(tier, 63, 0, false), None);
+        assert_eq!(check(tier, 64, usize::MAX, false), None);
+    }
+    assert_eq!(check(255, 64, 0, false), None);
+}
+
+#[test]
+fn extra_write_uses_packet_slack() {
+    assert_eq!(check(ZK_RECEIPT_TIER, 103_860, 0, true), Some(27));
+    assert_eq!(
+        check(ZK_RECEIPT_TIER_STANDARD128, 269_088, 0, true),
+        Some(70)
+    );
+    let off = stage_payload_off_for_tier(ZK_RECEIPT_TIER_STANDARD128).unwrap();
+    assert_eq!(
+        check(
+            ZK_RECEIPT_TIER_STANDARD128,
+            64,
+            10 * 1024 * 1024 - off - 64,
+            true
+        ),
+        Some(61)
+    );
+}
+
+#[test]
+fn verifying_key_packets() {
+    use dreggference_sdk::pool_tab::zk_vk_packets_v1;
+    use dreggference_wire::anon_pool::{ZK_OP_FREEZE_VK, ZK_OP_INIT_VK, ZK_OP_WRITE_VK};
+    let writer = Keypair::new();
+    let payer = writer.pubkey();
+    let program = Address::new_from_array([1; 32]);
+    for (len, count) in [(102, 1), (3_800, 2), (6_672, 2), (103_860, 27)] {
+        let vk: Vec<_> = (0..len).map(|i| i as u8).collect();
+        let packets = zk_vk_packets_v1(&program, &payer, &[3; 32], &vk).unwrap();
+        assert_eq!(packets.len(), count);
+        let mut offset = 0;
+        for ixs in &packets {
+            let tx =
+                build_zk_tx_v1(ixs, &payer, &[&writer], Hash::default(), Some(1_400_000)).unwrap();
+            assert!(tx.message.serialize().len() + 64 <= SOLANA_V1_TX_MAX_BYTES);
+        }
+        let mut ixs = packets.iter().flatten();
+        assert_eq!(ixs.next().unwrap().data[0], ZK_OP_INIT_VK);
+        assert_eq!(ixs.next_back().unwrap().data[0], ZK_OP_FREEZE_VK);
+        for ix in ixs {
+            assert_eq!(ix.data[0], ZK_OP_WRITE_VK);
+            assert_eq!(
+                u32::from_le_bytes(ix.data[1..5].try_into().unwrap()) as usize,
                 offset
             );
-            let end = offset + write.data.len() - 5;
-            assert_eq!(&write.data[5..], &proof[offset..end]);
+            let end = offset + ix.data.len() - 5;
+            assert_eq!(&vk[offset..end], &ix.data[5..]);
             offset = end;
-            let mut ixs = std::mem::take(&mut setup);
-            ixs.push(write);
-            // Only legal if the account has reached full size, including scratch tail.
-            if i + 1 == count {
-                ixs.push(ix_zk_freeze_stage(&program, &payer, &vk, &stage));
-            }
-            last = packet_size(&ixs);
-            if i == 0 {
-                first = last;
-            }
-            peak = peak.max(last);
         }
-        assert_eq!(offset, size);
-        println!("payload={size} first_with_setup={first} writes={count} peak={peak} last_with_freeze={last}");
+        assert_eq!(offset, vk.len());
     }
 }
