@@ -7,9 +7,9 @@ use dsig_binfield::pcs::{WordClaim, uniform::UniformPlan};
 use dsig_slab::zk::ZkUniformOpening;
 
 // Optional capacity probe: verify the PCS suffix of the verifier's own
-// proof before the native verifier. Bound this to one extra execution.
+// proof before the native verifier. The last pass only executes.
 thread_local! {
-    static NEXT_OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static OPENING_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn digest(words: &[u64]) -> [u64; 4] {
@@ -42,7 +42,13 @@ pub(crate) fn prepare(
         p.descriptor_words(),
         bank.map_or(0, |w| w.terms.len())
     );
-    let nested = NEXT_OPENING.get();
+    let depth = OPENING_DEPTH.get();
+    let nested = depth != 0;
+    let limit = std::env::var("DWW_FP_PCS_NEST").map_or(0, |s| s.parse::<usize>().unwrap());
+    assert!(
+        limit <= 3,
+        "expected at most three nested opening executions"
+    );
     if inline.is_none()
         && !nested
         && std::env::var_os("DWW_FP_PCS_BITS").is_some_and(|b| b != p.bit_vars.to_string().as_str())
@@ -215,7 +221,25 @@ pub(crate) fn prepare(
         layout.committed_data_bits() / 64,
         &segments[..segments.len().min(8)]
     );
-    if nested {
+    let costs = prog.zk_mask_slots(&execution).unwrap();
+    let cop = costs.iter().map(|c| c.slots).sum();
+    let (chosen, placed) = dsig_slab::zk::resolve_uniform_plan(&layout, cop, p.target).unwrap();
+    let n = chosen.params.bit_vars;
+    eprintln!(
+        "projection bit_vars={n} out_masks={} bank_words={} pieces={}",
+        cop + 2 * n,
+        placed.bank_words(),
+        placed.pieces()
+    );
+    use crate::sem_vm::fp_shape_trial;
+    if fp_shape_trial::selected(&prog) {
+        assert_eq!(p.bit_vars, 30);
+        assert_eq!(n, 30);
+        assert_eq!(execution.activation_counts[20], num_masks);
+        assert!(num_masks <= fp_shape_trial::BANK && cop + 2 * n <= fp_shape_trial::BANK);
+        assert!(execution.arena_words.len() <= fp_shape_trial::ARENA);
+    }
+    if nested && depth >= limit {
         // This pass measures the honest next shape only. The outer pass
         // already exercises the mutations and optional proof roundtrip.
         return None;
@@ -227,6 +251,7 @@ pub(crate) fn prepare(
             let proof = prog.prove_zk(&execution, profile, [67; 32]).unwrap();
             let prove = start.elapsed();
             let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &proof.opening;
+            assert_eq!(op.batch.rounds.len(), n);
             eprintln!("opening verifier output bit_vars={}", op.batch.rounds.len());
             let bytes = proof.to_bytes();
             let decoded = SemVmZkProof::from_bytes(&bytes).unwrap();
@@ -239,18 +264,21 @@ pub(crate) fn prepare(
                 bytes.len(),
                 start.elapsed()
             );
-            if std::env::var_os("DWW_FP_PCS_NEST").is_some_and(|s| s == "1") {
-                NEXT_OPENING.set(true);
+            if depth < limit {
+                OPENING_DEPTH.set(depth + 1);
                 let (recorded, _) = dsig_field::duplex::with_duplex_tap(|| {
                     prog.verify_zk_and_record(&execution.statement, profile, &decoded)
                 });
-                NEXT_OPENING.set(false);
+                OPENING_DEPTH.set(depth);
                 recorded.unwrap();
             }
             let mut changed = execution.statement.clone();
             changed.settled_root[0] ^= 1;
             assert!(prog.verify_zk(&changed, profile, &decoded).is_err());
         });
+    }
+    if nested {
+        return None;
     }
     drop(execution);
     for local in [

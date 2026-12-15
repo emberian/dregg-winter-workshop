@@ -4,7 +4,10 @@ use dsig_binfield::{
     BinTarget,
     pcs::{WORD_CLAIM_INDEX_BITS, uniform::UniformPlan},
 };
-use dsig_slab::{Axis, Layout, SegId, zk::resolve_uniform_plan};
+use dsig_slab::{Layout, SegId, zk::resolve_uniform_plan};
+#[path = "../src/fp_shape_trial.rs"]
+mod fp_shape_trial;
+use panzk_zkvm::sem_vm;
 use panzk_zkvm::sem_vm::{SemExecution, SemOutcome, SemVmProgram, SemVmStatement};
 use std::error::Error;
 
@@ -130,9 +133,6 @@ impl Trace {
         );
     }
 
-    // Re-run the native placement algorithm on alternate tilings. A public
-    // ceiling requires its own registered shape and a proof that all excess
-    // lanes repeat a disabled lane. Nothing here changes the production book.
     fn retile(
         &self,
         layout: &Layout,
@@ -140,70 +140,19 @@ impl Trace {
         cap: Option<usize>,
         arena_cap: Option<usize>,
     ) -> Result<Layout> {
-        let mut specs = layout
-            .segments()
-            .iter()
-            .enumerate()
-            .map(|(i, seg)| (seg.name.as_str(), layout.parts(SegId(i)).to_vec()))
-            .collect::<Vec<_>>();
-        if let Some(n) = arena_cap {
-            let id = layout.id("arena").ok_or("missing arena")?;
-            let axis = &mut specs[id.0].1[0][0];
-            if n < self.arena || n > 1 << axis.vars || n % 2 != 0 {
-                return Err(
-                    "Arena cap must be even and cover the measured Arena within its size class"
-                        .into(),
-                );
-            }
-            *axis = Axis::zero(axis.vars, n);
+        if arena_cap.is_some_and(|n| n < self.arena) {
+            return Err("Arena ceiling below measured words".into());
         }
-        let mut capped = false;
-        for (k, r) in self.prog.regions().iter().enumerate() {
-            if self.counts[k] == 0 {
-                continue;
-            }
-            let id = layout.id(&format!("r{k}")).ok_or("missing region")?;
-            if let Some(fb) = r.field.as_ref().filter(|_| tight) {
-                let parts = &mut specs[id.0].1;
-                // See SemVmProgram::zk_layout_cut, which drops zero-bit axes.
-                parts[0][0].live = fb.body_words;
-                if fb.system.slot_vars > 0 {
-                    parts[1][1].live = fb.live_slots;
-                }
-            }
-            if let Some(cap) = cap.filter(|_| r.name.ends_with("uniform_bank_slot")) {
-                let lv = self.counts[k].next_power_of_two().ilog2() as usize;
-                if cap < self.counts[k] || cap >= 1 << lv || capped {
-                    return Err("need one bank with calls <= cap < padded lanes".into());
-                }
-                for seg in [
-                    id,
-                    layout.id(&format!("p{k}")).ok_or("missing bank pointer")?,
-                ] {
-                    for part in &mut specs[seg.0].1 {
-                        let axis = part.last_mut().ok_or("missing lane axis")?;
-                        if *axis != Axis::whole(lv) {
-                            return Err("unexpected lane axis".into());
-                        }
-                        *axis = Axis::repeat(lv, cap);
-                    }
-                }
-                capped = true;
-            }
+        if cap.is_some_and(|n| {
+            self.prog
+                .regions()
+                .iter()
+                .zip(&self.counts)
+                .any(|(r, &calls)| r.name.ends_with("uniform_bank_slot") && n < calls)
+        }) {
+            return Err("bank ceiling below measured slots".into());
         }
-        if cap.is_some() && !capped {
-            return Err("no active bank region".into());
-        }
-        let parts = specs
-            .iter()
-            .map(|(_, p)| p.iter().map(Vec::as_slice).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        let refs = specs
-            .iter()
-            .zip(&parts)
-            .map(|((name, _), p)| (*name, p.as_slice()))
-            .collect::<Vec<_>>();
-        Layout::tiled_parts(&refs).map_err(|e| format!("{e:?}").into())
+        fp_shape_trial::retile(self.prog.regions(), layout, tight, cap, arena_cap)
     }
 }
 
