@@ -703,7 +703,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let claimedPost ← readCells one (← SP.const 22#64) 2
   let claimedRoot ← readCells one rootCell 2
 
-  let draws ← SP.callC one (← SP.const 1#64) z nDuplex
+  let draws ← SP.callRow0 one 1 z nDuplex
     (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
   let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)
   let sVkD ← ts12Al domVk budgetWord (selfBook.getD 0 z) (selfBook.getD 1 z) (selfBook.getD 2 z)
@@ -712,7 +712,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
     (leafBook.getD 3 z) (leafBook.getD 4 z) (leafBook.getD 5 z)
   let vkPair ← ts12Al (sVkD.getD 0 z) (sVkD.getD 1 z) (sVkD.getD 2 z) (sVkD.getD 3 z)
     (lVkD.getD 0 z) (lVkD.getD 1 z) (lVkD.getD 2 z) (lVkD.getD 3 z)
-  let topPtr ← SP.callC one (← SP.const 3#64) z nChildren
+  let topPtr ← SP.callRow0 one 3 z nChildren
     (List.replicate 12 z ++ [z, reqQrom, reqProf, reqTag, budgetWord, z, pChildren, pAbsorbed, pSqueezed] ++ vkPair)
   let (pM, pF) ← SP.consRead one topPtr
   let (pVp, totalChildCops) ← SP.consRead one pM
@@ -721,7 +721,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let (pr0, pr1, pr2, pr3) ← SP.hashRead one pPr
   let (po0, po1, po2, po3) ← SP.hashRead one pPo
 
-  let _ ← SP.callC one (← SP.const 5#64) z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
+  let _ ← SP.callRow0 one 5 z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
   SP.trapIf (← neqWords [draws] [childDraws])
   let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, z]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr

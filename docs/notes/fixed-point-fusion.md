@@ -272,3 +272,43 @@ words. The fixed SemVM portion grew by 80 bytes to 415,264. The complete
 Qrom148 receipt measured 988,080 bytes, including 566,584 opening bytes.
 The same execution produced 796,952 SemVM bytes under standalone
 Everyday80, including 381,688 opening bytes. Four scoped tests passed.
+
+## Entry calls with a known first row
+
+Entry calls regions 1, 3 and 5 before any earlier call can reach those
+regions. We lower these calls using SemVM's existing row-zero binding.
+The group loop stays dynamic because the child walk can enter it before
+entry asks for the parent matrix digest. The route census now considers
+reachability from earlier entry calls. A later incoming pointer site
+does not preclude the earlier positional binding.
+
+| Terminal RAM receipt | Dynamic entry calls | Three row-zero bindings |
+|---|---:|---:|
+| Wide execution links | 78,304 B | 66,808 B |
+| Positional links | 33,184 B | 41,608 B |
+| SemVM excluding opening payload | 415,264 B | 412,192 B |
+| Qrom148 opening payload | 566,584 B | 572,856 B |
+| Complete Qrom148 receipt | 988,080 B | 991,280 B |
+
+All six wide pointer widths survive because other callers use them.
+Moving the three sites saves 3,072 bytes outside the randomized opening.
+Relative to the first 13-region run before direct matrix and child
+squeeze views, the fixed portion is 6,200 bytes smaller. A separate
+Everyday80 proof of the same terminal execution used 794,264 bytes
+including a 382,072-byte opening. It failed the Qrom148 verification
+as expected. The cold Qrom148 check took 51.34 ms with registry setup.
+The sequential Qrom148 counter passed five processes and reached
+912,416 bytes at step five.
+
+Measured host work at the root was 0.79 ms for public preflight,
+83.49 ms for child SemVM verification and recording including PCS,
+and 16.93 ms for matrix work including construction of the folds.
+The two child PCS payloads consumed by those host checks totalled
+904,192 bytes. At each two-leaf node Twist preflight took 24–26 ms,
+child verification and recording took 61–66 ms including Twist
+extraction, and matrix work took 17–19 ms. These timings are from one
+local run with two workers, before proving the parent. The cold verifier
+checks the final proof and public matrix claims. Independent verification
+of every child opening and Twist transition still requires closing
+those checks in the book or carrying verifiable evidence for them.
+Shared Arena rounds remain an opt-in joint hiding experiment.
