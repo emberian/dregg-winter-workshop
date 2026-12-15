@@ -164,9 +164,22 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
         lair.poll_escrow(watch_a, &source, &reg, 14, [4; 4]),
         Ok(None)
     );
+    // A failed host application must leave the local watch unresolved.
+    assert_eq!(
+        source.settle_solana_origin_and_apply(scope, &route, &a, &claim, 0, &[], |_| {
+            Err(InterchainError::ScopeMismatch)
+        }),
+        Err(InterchainError::ScopeMismatch)
+    );
+    assert_eq!(lair.poll_escrow(watch_a, &source, &reg, 14, [4; 4]), Ok(None));
+    let mut credited = None;
     let payout = source
-        .settle_solana_origin_via_spine(scope, &route, &a, &claim, 0, &[])
+        .settle_solana_origin_and_apply(scope, &route, &a, &claim, 0, &[], |p| {
+            credited = Some(p);
+            Ok(())
+        })
         .unwrap();
+    assert_eq!(credited, Some(payout));
     assert_eq!(payout.account, route.payout_account);
     assert_eq!((payout.asset, payout.amount), (a.sell_asset, 500));
     let wrong = crate::lair::interchain::EscrowWatch {
