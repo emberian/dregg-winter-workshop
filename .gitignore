@@ -117,3 +117,5 @@ test-results/
 
 panzk/crates/panzk-zkvm/artifacts
 dreggference/evm/artifacts
+dreggference/posters/*.png
+dreggference/posters/*.pdf
