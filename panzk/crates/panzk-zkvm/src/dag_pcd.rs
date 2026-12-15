@@ -21,9 +21,12 @@
 //! 3. **General Acyclic Causal-Cone DAG Proof-Carrying Data ([`DagPcdEngine`] / [`DagPcdNode`]):**
 //!    Generalizes linear `h -> h + 1` IVC to arbitrary acyclic causal-cone DAGs (including `m = 0`
 //!    source leaves, `m = 1` chains, and `m >= 2` reconvergent diamond merges) over salted 48-byte
-//!    `DRGLINK/BUS/v1` commitments (`dag_pcd_node.sembook` in hiding `Standard128` ZK and
-//!    multi-parent `.zolean` theorem certificates), certifying inductive causal-cone compliance
-//!    without global DAG replay.
+//!    `DRGLINK/BUS/v1` commitments. SemVM resource nodes prove a local transition.
+//!    [`TheoremDag`] separately discharges reusable zkLean proposition imports
+//!    under a receiver-pinned environment and goal.
+
+mod theorems;
+pub use theorems::TheoremDag;
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -44,10 +47,7 @@ use crate::sem_vm::{
     SemChannelPort, SemChannelSpec, SemOutcome, SemVmBinPcsProof, SemVmDeferredAdvice, SemVmError,
     SemVmProgram, SemVmStatement, SemVmZkProof,
 };
-use crate::zolean::{
-    BusPortDir, ZoleanBusPort, ZoleanBusWitness, ZoleanCert, ZoleanDomain, ZoleanEntryMode,
-    ZoleanError,
-};
+use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness, ZoleanError};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
 /// Single-source Lean-emitted `recursive_claim_fold.sembook` (`PanZk.Zkvm.SemVmQueryPhase.recursiveClaimFoldBook`).
@@ -2096,30 +2096,17 @@ impl DagPcdPrivateOpening {
     }
 }
 
-/// Carrier proof backing a [`DagPcdCertificate`] node over `DRGLINK/BUS/v1`.
-#[derive(Clone, Debug)]
-pub enum DagPcdCarrier {
-    /// Hiding `ZkPcsMode::Uniform` `SemVmZkProof` of `dag_pcd_node.sembook`.
-    SemVmZk {
-        profile: BinZkProfile,
-        statement: SemVmStatement,
-        proof: SemVmZkProof,
-    },
-    /// Multi-parent `.zolean` theorem certificate (`m` `ImportHyp` bus ports -> `1` `Export` bus port).
-    ZoleanTheorem {
-        cert: ZoleanCert,
-    },
-}
-
-/// Public Proof-Carrying Data certificate for a vertex in an arbitrary acyclic causal-cone DAG:
-/// reveals ONLY the salted 48-byte `DRGLINK/BUS/v1` parent & output bus commitments and the hiding
-/// ZK proof (never intermediate payloads, salts, or private local witnesses!).
+/// A local SemVM transition, with salted parent and output commitments.
+/// For proposition imports use [`TheoremDag`]. Only the transition book
+/// gives the four hidden payload words their [`DagPcdPayload`] meaning.
 #[derive(Clone, Debug)]
 pub struct DagPcdCertificate {
     pub vk_domain: u64,
     pub parent_bus_ports: Vec<ZoleanBusPort>,
     pub export_bus_port: ZoleanBusPort,
-    pub carrier: DagPcdCarrier,
+    pub profile: BinZkProfile,
+    pub statement: SemVmStatement,
+    pub proof: SemVmZkProof,
 }
 
 /// Node builder input for [`DagPcdEngine::prove_node_zk`].
@@ -2245,13 +2232,7 @@ impl DagPcdEngine {
             if p_cert.vk_domain != node.vk_domain {
                 return Err(DagPcdError::StatementMismatch("parent certificate vk_domain mismatch"));
             }
-            Self::verify_node(
-                node.vk_domain,
-                profile,
-                dsig_slab::zk::uniform_target(profile),
-                None,
-                p_cert,
-            )?;
+            Self::verify_node(node.vk_domain, profile, p_cert)?;
             let expected_com = drglink_commit48(
                 DAG_PCD_BUS_SCHEMA,
                 p_open.payload.to_words(),
@@ -2371,53 +2352,18 @@ impl DagPcdEngine {
             vk_domain: node.vk_domain,
             parent_bus_ports: parent_ports,
             export_bus_port: export_port,
-            carrier: DagPcdCarrier::SemVmZk {
-                profile,
-                statement: exec.statement,
-                proof,
-            },
+            profile,
+            statement: exec.statement,
+            proof,
         };
         Ok((cert, export_open))
     }
 
-    /// Wrap a `.zolean` theorem certificate carrying `m >= 0` `ImportHyp` bus ports and `1`
-    /// `Export` bus port (`DRGLINK/BUS/v1`) as a [`DagPcdCertificate`] node in a theorem DAG.
-    pub fn wrap_zolean_theorem_node(
-        vk_domain: u64,
-        cert: ZoleanCert,
-    ) -> Result<DagPcdCertificate, DagPcdError> {
-        if cert.domain != ZoleanDomain::ZkLean || !matches!(cert.entry_mode, ZoleanEntryMode::Theorem) {
-            return Err(DagPcdError::BusLinkMismatch("zolean PCD node must be a ZkLean Theorem certificate"));
-        }
-        let mut export_opt: Option<ZoleanBusPort> = None;
-        let mut parent_ports = Vec::new();
-        for p in &cert.bus_port_commits {
-            match p.direction {
-                BusPortDir::Export => {
-                    if export_opt.is_some() {
-                        return Err(DagPcdError::BusLinkMismatch("zolean PCD node carries multiple Export ports"));
-                    }
-                    export_opt = Some(p.clone());
-                }
-                BusPortDir::ImportHyp => parent_ports.push(p.clone()),
-            }
-        }
-        let export_bus_port =
-            export_opt.ok_or(DagPcdError::BusLinkMismatch("zolean PCD node missing Export bus port"))?;
-        Ok(DagPcdCertificate {
-            vk_domain,
-            parent_bus_ports: parent_ports,
-            export_bus_port,
-            carrier: DagPcdCarrier::ZoleanTheorem { cert },
-        })
-    }
-
-    /// Succinctly verify a single [`DagPcdCertificate`] node (without replaying its causal cone!).
+    /// Check this node's SemVM transition. Establishing ancestry still
+    /// requires checked parents or a complete linked frontier.
     pub fn verify_node(
         expected_vk_domain: u64,
         expected_profile: BinZkProfile,
-        target: BinTarget,
-        expected_zolean_env: Option<&BinDigest>,
         cert: &DagPcdCertificate,
     ) -> Result<(), DagPcdError> {
         if cert.vk_domain != expected_vk_domain {
@@ -2426,74 +2372,41 @@ impl DagPcdEngine {
         if cert.export_bus_port.direction != BusPortDir::Export {
             return Err(DagPcdError::BusLinkMismatch("certificate export_bus_port is not Export"));
         }
-        match &cert.carrier {
-            DagPcdCarrier::SemVmZk { profile, statement, proof } => {
-                if *profile != expected_profile {
-                    return Err(DagPcdError::StatementMismatch("certificate ZK profile mismatch"));
-                }
-                if cert.export_bus_port.schema != DAG_PCD_BUS_SCHEMA
-                    || cert.parent_bus_ports.iter().any(|p| {
-                        p.schema != DAG_PCD_BUS_SCHEMA || p.direction != BusPortDir::Export
-                    })
-                {
-                    return Err(DagPcdError::BusLinkMismatch("invalid DRGLINK/BUS/v1 schema or direction"));
-                }
-                if statement.outcome != SemOutcome::Ok
-                    || statement.entry_region != 0
-                    || statement.arg0 != 0
-                    || statement.arg1 != 0
-                {
-                    return Err(DagPcdError::StatementMismatch("invalid dag_pcd_node statement pins"));
-                }
-                let want_root =
-                    dag_pcd_node_settled_root(expected_vk_domain, &cert.parent_bus_ports, &cert.export_bus_port);
-                if statement.settled_root != want_root {
-                    return Err(DagPcdError::StatementMismatch(
-                        "dag_pcd_node settled_root does not match parent & export DRGLINK/BUS/v1 commitments",
-                    ));
-                }
-                let prog = embedded_dag_pcd_node_program()?;
-                prog.verify_zk(statement, expected_profile, proof)?;
-                Ok(())
-            }
-            DagPcdCarrier::ZoleanTheorem { cert: zcert } => {
-                let env_root = expected_zolean_env.ok_or(DagPcdError::StatementMismatch(
-                    "missing expected_zolean_env for ZoleanTheorem PCD carrier",
-                ))?;
-                if &zcert.env_root != env_root {
-                    return Err(DagPcdError::StatementMismatch("zolean PCD node env_root mismatch"));
-                }
-                let mut inner_imports = Vec::new();
-                let mut inner_exports = Vec::new();
-                for p in &zcert.bus_port_commits {
-                    match p.direction {
-                        BusPortDir::ImportHyp => inner_imports.push(p.clone()),
-                        BusPortDir::Export => inner_exports.push(p.clone()),
-                    }
-                }
-                if inner_exports.len() != 1
-                    || inner_exports[0] != cert.export_bus_port
-                    || inner_imports != cert.parent_bus_ports
-                {
-                    return Err(DagPcdError::BusLinkMismatch(
-                        "outer DagPcdCertificate parent/export ports do not match inner ZoleanCert bus_port_commits",
-                    ));
-                }
-                zcert.verify_with_open_imports(expected_profile, target)?;
-                Ok(())
-            }
+        let DagPcdCertificate { profile, statement, proof, .. } = cert;
+        if *profile != expected_profile {
+            return Err(DagPcdError::StatementMismatch("certificate ZK profile mismatch"));
         }
+        if cert.export_bus_port.schema != DAG_PCD_BUS_SCHEMA
+            || cert.parent_bus_ports.iter().any(|p| {
+                p.schema != DAG_PCD_BUS_SCHEMA || p.direction != BusPortDir::Export
+            })
+        {
+            return Err(DagPcdError::BusLinkMismatch("invalid DRGLINK/BUS/v1 schema or direction"));
+        }
+        if statement.outcome != SemOutcome::Ok
+            || statement.entry_region != 0
+            || statement.arg0 != 0
+            || statement.arg1 != 0
+        {
+            return Err(DagPcdError::StatementMismatch("invalid dag_pcd_node statement pins"));
+        }
+        let want_root =
+            dag_pcd_node_settled_root(expected_vk_domain, &cert.parent_bus_ports, &cert.export_bus_port);
+        if statement.settled_root != want_root {
+            return Err(DagPcdError::StatementMismatch(
+                "dag_pcd_node settled_root does not match parent & export DRGLINK/BUS/v1 commitments",
+            ));
+        }
+        let prog = embedded_dag_pcd_node_program()?;
+        prog.verify_zk(statement, expected_profile, proof)?;
+        Ok(())
     }
 
-    /// Verify an explicit causal-frontier slice (`nodes` ordered topologically, e.g. a multi-parent
-    /// `.zolean` or `sem_vm` sub-DAG where every `parent_bus_ports[j]` of node `v` must match the
-    /// `export_bus_port` of parent `edges[v][j]`, discharging all open imports back to `m = 0`
-    /// leaves or pre-trusted frontier anchors).
+    /// Verify a topologically ordered SemVM DAG with all incoming edges
+    /// discharged by earlier exports. Check conserved allocations separately.
     pub fn verify_linked_dag_frontier(
         expected_vk_domain: u64,
         expected_profile: BinZkProfile,
-        target: BinTarget,
-        expected_zolean_env: Option<&BinDigest>,
         nodes: &[DagPcdCertificate],
         parent_indices: &[Vec<usize>],
     ) -> Result<(), DagPcdError> {
@@ -2518,7 +2431,7 @@ impl DagPcdEngine {
                     ));
                 }
             }
-            Self::verify_node(expected_vk_domain, expected_profile, target, expected_zolean_env, cert)?;
+            Self::verify_node(expected_vk_domain, expected_profile, cert)?;
         }
         Ok(())
     }
@@ -2541,12 +2454,10 @@ impl DagPcdEngine {
     pub fn verify_node_with_budget(
         expected_vk_domain: u64,
         budget: DagPcdSecurityBudget,
-        expected_zolean_env: Option<&BinDigest>,
         cert: &DagPcdCertificate,
     ) -> Result<(), DagPcdError> {
         let profile = budget.node_zk_profile()?;
-        let target = budget.node_target()?;
-        Self::verify_node(expected_vk_domain, profile, target, expected_zolean_env, cert)
+        Self::verify_node(expected_vk_domain, profile, cert)
     }
 
     /// Verify a linked acyclic causal-cone frontier under [`DagPcdSecurityBudget`], enforcing both
@@ -2554,7 +2465,6 @@ impl DagPcdEngine {
     pub fn verify_linked_dag_frontier_with_budget(
         expected_vk_domain: u64,
         budget: DagPcdSecurityBudget,
-        expected_zolean_env: Option<&BinDigest>,
         nodes: &[DagPcdCertificate],
         parent_indices: &[Vec<usize>],
     ) -> Result<(), DagPcdError> {
@@ -2568,15 +2478,7 @@ impl DagPcdEngine {
             });
         }
         let profile = budget.node_zk_profile()?;
-        let target = budget.node_target()?;
-        Self::verify_linked_dag_frontier(
-            expected_vk_domain,
-            profile,
-            target,
-            expected_zolean_env,
-            nodes,
-            parent_indices,
-        )
+        Self::verify_linked_dag_frontier(expected_vk_domain, profile, nodes, parent_indices)
     }
 
     /// Verify a complete single-sink SemVM frontier and return its conserved total.
@@ -2594,7 +2496,7 @@ impl DagPcdEngine {
         authorized: &BTreeMap<BinDigest, DagPcdAllocation<'_>>,
     ) -> Result<u64, DagPcdError> {
         Self::verify_linked_dag_frontier_with_budget(
-            expected_vk_domain, budget, None, nodes, parent_indices,
+            expected_vk_domain, budget, nodes, parent_indices,
         )?;
         Self::account_verified_frontier(nodes, parent_indices, openings, authorized)
     }
@@ -3077,7 +2979,7 @@ mod tests {
         assert_eq!(open3.payload.cumulative_value, 150 + 175 + 25);
 
         // 1. Succinct O(1) root verification of `cert3` WITHOUT global DAG replay!
-        DagPcdEngine::verify_node(vk_domain, profile, BinTarget::Classical128, None, &cert3).unwrap();
+        DagPcdEngine::verify_node(vk_domain, profile, &cert3).unwrap();
 
         // 2. Full linked frontier verification across the reconvergent diamond `0 -> {1, 2} -> 3`.
         let nodes = vec![cert0.clone(), cert1.clone(), cert2.clone(), cert3.clone()];
@@ -3085,8 +2987,6 @@ mod tests {
         DagPcdEngine::verify_linked_dag_frontier(
             vk_domain,
             profile,
-            BinTarget::Classical128,
-            None,
             &nodes,
             &edges,
         )
@@ -3142,8 +3042,6 @@ mod tests {
             DagPcdEngine::verify_linked_dag_frontier(
                 vk_domain,
                 profile,
-                BinTarget::Classical128,
-                None,
                 &nodes,
                 &bad_edges,
             ),
@@ -3157,8 +3055,6 @@ mod tests {
             DagPcdEngine::verify_linked_dag_frontier(
                 vk_domain,
                 profile,
-                BinTarget::Classical128,
-                None,
                 &[self_loop_cert],
                 &[vec![0]],
             ),
@@ -3286,13 +3182,10 @@ mod tests {
 
         assert_eq!(open3.payload.epoch, 2);
         assert_eq!(open3.payload.cumulative_value, 60 + 70 + 10);
-        assert!(matches!(
-            cert3.carrier,
-            DagPcdCarrier::SemVmZk { profile: BinZkProfile::Qrom148, .. }
-        ));
+        assert_eq!(cert3.profile, BinZkProfile::Qrom148);
 
         // 1. Succinct root verification under `budget` (`Qrom148`).
-        DagPcdEngine::verify_node_with_budget(vk_domain, budget, None, &cert3).unwrap();
+        DagPcdEngine::verify_node_with_budget(vk_domain, budget, &cert3).unwrap();
 
         // 2. Full linked diamond frontier verification under `budget` (`Qrom148`).
         let nodes = vec![cert0, cert1, cert2, cert3.clone()];
@@ -3340,13 +3233,13 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(
-            DagPcdEngine::verify_node_with_budget(vk_domain, budget, None, &std_cert0),
+            DagPcdEngine::verify_node_with_budget(vk_domain, budget, &std_cert0),
             Err(DagPcdError::StatementMismatch(_))
         ));
 
         // Tooth 2: Verifying a `Qrom148` proof under `Standard128` (zero-headroom profile) is REFUSED!
         assert!(matches!(
-            DagPcdEngine::verify_node(vk_domain, BinZkProfile::Standard128, BinTarget::Qrom128, None, &cert3),
+            DagPcdEngine::verify_node(vk_domain, BinZkProfile::Standard128, &cert3),
             Err(DagPcdError::StatementMismatch(_))
         ));
 

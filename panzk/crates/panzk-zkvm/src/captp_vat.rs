@@ -733,7 +733,6 @@ pub fn verify_pipelined_diamond_receipt(
     DagPcdEngine::verify_node_with_budget(
         receipt.vk_domain,
         receipt.budget,
-        None,
         &receipt.folded_cert,
     )?;
     // 3. If full diamond frontier is attached, verify all 4 nodes & reconvergent edges `0 -> {1,2} -> 3`.
@@ -750,7 +749,6 @@ pub fn verify_pipelined_diamond_receipt(
         DagPcdEngine::verify_linked_dag_frontier_with_budget(
             receipt.vk_domain,
             receipt.budget,
-            None,
             frontier,
             &edges,
         )?;
@@ -1573,7 +1571,6 @@ impl CapTpVat {
             DagPcdEngine::verify_node_with_budget(
                 VK_WORMHOLE_HANDOFF_DOMAIN,
                 DagPcdSecurityBudget::ZERO_LOSS_128_1M,
-                None,
                 pcd,
             )?;
         }
@@ -1803,7 +1800,6 @@ impl CapTpVat {
         DagPcdEngine::verify_node_with_budget(
             CAPTP_PROMISE_VK_DOMAIN,
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
-            None,
             &packet.origin_cert,
         )?;
         registry.check_stack_live(&packet.promise.membrane_stack)?;
@@ -1949,7 +1945,6 @@ impl CapTpVat {
         DagPcdEngine::verify_node_with_budget(
             CAPTP_PROMISE_VK_DOMAIN,
             DagPcdSecurityBudget::ZERO_LOSS_128_1M,
-            None,
             &resolution.resolver_cert,
         )?;
         // Recompute the authoritative membrane union from authenticated constituents (`H-6`)!
@@ -2903,7 +2898,6 @@ impl WormholeBorderMembrane {
         DagPcdEngine::verify_linked_dag_frontier_with_budget(
             self.required_physics_domain,
             self.budget,
-            None,
             &req.frontier_certs,
             &req.frontier_edges,
         )
