@@ -8,24 +8,20 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Forelog
 
-**The next integration test is a fork in a payment history.** The
-[working journal](semvm-journal.md) records two authenticated computations
-from the same 100-unit account. One ends at 82 and one at 58. Order is
-checked. Money has yet to move. This is an unusually useful fixture
-because the journal should accept exactly the evidence that a sequential
-payment consumer should refuse.
+The [payment fork](endpoint-journal.md) now exercises the difference
+between an authenticated statement and an authorized effect. The market
+lane uses the [shared predecessor decision](successor-publication.md)
+to select a worker handoff. The next milestone is to retire a native
+check in a consumer while preserving this distinction.
 
-1. Register how an application statement identifies an operation, its
-   old and new state, and any observable effects. For the payment book
-   check the actual sponge over the account endpoints, entry, amounts
-   and pre-root. Add a real successor starting at 82. Keep the sibling
-   starting at 100 as a control. Check both against the same receiver.
-   The general journal must still work for stateless applications.
-2. Have the receiver consume one checkpoint under Lair policy. Race the
-   siblings, restart after the winner, then retry both. Require one
-   advance, one settled effect and a usable next checkpoint. Check the
-   same rule through Anchorcall or Powercall, including any authority
-   that changed while the work was parked.
+1. Connect the payment proof's remaining extraction premises to the
+   emitted entry, heap reads, status and ordered account hashes. Check
+   the resulting rule against both the connected payments and the
+   valid sibling refused after the first publication.
+2. Recover a signed publication across a restart of the Lair and portal
+   themselves. The current payment test restarts the application receiver.
+   Require independently current roots and reconcile the interval between
+   committing the external effect and replacing the local image.
 3. Independently derive the local child claims inside the book while
    keeping the native verifier as a differential reference. Start with
    the [entry WordAnd producer](guest-claim-transfer.md). Bind its
@@ -33,8 +29,8 @@ payment consumer should refuse.
    the very transcript and bank the opening consumes. Remove each host
    input only once the guest can derive it and a changed input fails.
 4. Price those changes together with the induction lane's
-   [tiled bank](guest-bank-tiles.md). Start with the actual 27,539-mask
-   q31 payment parent, then the q32 predecessor. Charge setup, Arena,
+   [tiled bank](guest-bank-tiles.md). Compare the connected 28,727-mask
+   q31 payment parent with the 27,539-mask sibling case, then q32. Charge setup, Arena,
    peak memory, proof time, cold decision, registration and complete
    receipt. Keep the existing route as a matched control.
 
@@ -63,6 +59,21 @@ history-independent verification criterion in the
 We have no basis for claiming superiority over Mina.
 
 ## Aftlog
+
+* **What consumed the proof.** The [Lair payment run](endpoint-journal.md)
+  signed two Anchorcalls for 100 → 82 → 58. The one-call alternative
+  reached the same account root with a different head. Both the resumed
+  receiver and a stale replica on the same portal refused its publication.
+  The connected recursive parent measured 1,795,952 bytes. Native leaf
+  checks still guard the effect.
+* **What the math covers.** The [checkpoint proof](journal-checkpoint.md)
+  composes suffixes. Lean evaluates the actual payment arithmetic slices
+  and derives totals over mixed single and double operations with explicit
+  extraction premises and collision alternatives.
+* **What can be reused.** The [zkLean theorem DAG](theorem-parents.md)
+  kept 96 digest bytes per checked export and admitted two dependents
+  after dropping the parents. The separate SemVM resource DAG still
+  serves the CapTP pipeline. A theorem digest carries no balance.
 
 * **What moved into recursion.** The [reflected zkLean upgrade](fp-pcs.md)
   produced a 1,484,312-byte parent. The two independently produced HOL

@@ -11,6 +11,7 @@
 //! - [`AnchorPortalHost`] downcalls (`Anchorcall`) & upcalls (`Powercall`).
 
 pub mod interchain;
+pub mod journal;
 
 use std::collections::BTreeMap;
 
@@ -298,6 +299,10 @@ pub struct RatchetBounty {
     pub bus_salt: [u8; 32],
 }
 
+fn anchor_receipt_digest(statement: &[u8; 32], state: &Digest50, eternal: &[u8; 48]) -> Digest50 {
+    digest50(b"lair.anchorcall.receipt.v1", &[statement, state, eternal])
+}
+
 fn ratchet_bounty_digest(receipt: &Pool5CellPortReceipt) -> Digest50 {
     digest50(
         b"lair.ratchet.bounty.v1",
@@ -484,10 +489,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
         P: FnOnce(&[u8; 32], &[u8; 32]) -> bool,
     {
         let (rcpt, commit) = portal.prepare_anchorcall(frame, eternal_wit, mortal_wits, verify_kernel_proof)?;
-        let dig = digest50(
-            b"lair.anchorcall.receipt.v1",
-            &[&rcpt.statement_digest, &rcpt.post_state_root, &rcpt.post_eternal_gap_root],
-        );
+        let dig = anchor_receipt_digest(&rcpt.statement_digest, &rcpt.post_state_root, &rcpt.post_eternal_gap_root);
         let latch_entry = self.latch.emit(signer, dig)?;
         commit();
         Ok((rcpt, latch_entry))
@@ -617,6 +619,7 @@ mod tests {
     mod interchain;
     mod funded_upgrade;
     mod settlement;
+    mod journal;
     mod upgrade_live;
     mod upgrade_policy;
 

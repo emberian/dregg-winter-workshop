@@ -34,6 +34,9 @@ use crate::sem_vm::{
 use crate::zolean::{BusPortDir, ZoleanBusPort, ZoleanBusWitness};
 use crate::{drglink_bus_commit48, fresh_zk_seed, ts12};
 
+#[path = "fp_checkpoint.rs"]
+pub mod checkpoint;
+
 /// Receiver's ordered commitment to successful SemVM claims. Retain this
 /// independently of the receipt. It does not authorize a state transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1809,4 +1812,4 @@ mod hol_pair;
 
 #[cfg(test)]
 #[path = "fp_journal.rs"]
-mod journal;
+pub(crate) mod journal;

@@ -1,6 +1,6 @@
 # A recursive journal of SemVM statements
 
-15 December 2026 · [Proof work log](proof-log.md) · [Application inputs](guest-portfolio.md)
+15 December 2026 · [Proof work log](proof-log.md) · [Application inputs](guest-portfolio.md) · [Signed checkpoint consumer](endpoint-journal.md)
 
 The receiver chooses a program, its effective sponge, a proof budget and
 the ordered statements it wants checked. An experimental Lean-emitted

@@ -132,15 +132,24 @@ fn append() {
         "fixed_point_statement_journal"
     );
     let leaf = program();
-    let verifier = FixedPointVerifier::new(&leaf).unwrap();
     let (stmt, proof) = input();
     let expected = head();
-    let claim = leaf
-        .statement_commitment(&stmt, &proof.trace_shape)
-        .unwrap();
-    let previous = (expected.count() > 1).then(|| {
-        let bytes = fs::read(path("DWW_PREVIOUS")).unwrap();
-        let prev = verifier.decode_receipt(&bytes).unwrap();
+    let previous = (expected.count() > 1).then(|| fs::read(path("DWW_PREVIOUS")).unwrap());
+    let bytes = wrap(&leaf, &stmt, &proof, expected, previous.as_deref());
+    output("receipt", &bytes);
+}
+
+pub(crate) fn wrap(
+    leaf: &SemVmProgram,
+    stmt: &SemVmStatement,
+    proof: &SemVmZkProof,
+    expected: StatementHead,
+    previous: Option<&[u8]>,
+) -> Vec<u8> {
+    let verifier = FixedPointVerifier::new(leaf).unwrap();
+    let claim = leaf.statement_commitment(stmt, &proof.trace_shape).unwrap();
+    let previous = previous.map(|bytes| {
+        let prev = verifier.decode_receipt(bytes).unwrap();
         assert_eq!(prev.steps + 1, u64::from(expected.count()));
         assert_eq!(prev.pre_state, [0; 4]);
         prev
@@ -150,7 +159,7 @@ fn append() {
         digest: prev.post_state,
     });
     assert_eq!(
-        StatementHead::extend(prior, &leaf, &stmt, &proof.trace_shape).unwrap(),
+        StatementHead::extend(prior, leaf, stmt, &proof.trace_shape).unwrap(),
         expected
     );
     let mut children = Vec::new();
@@ -161,16 +170,16 @@ fn append() {
         });
     }
     children.push(FixedPointChildInput::Leaf {
-        program: &leaf,
-        statement: &stmt,
-        zk_proof: &proof,
+        program: leaf,
+        statement: stmt,
+        zk_proof: proof,
         pre_state: [0; 4],
         post_state: claim,
         vp_settled_root: None,
         twist_turn: None,
     });
     let (parent, _) = ClosedFixedPointRecursiveProver::prove_step_zk(
-        &leaf,
+        leaf,
         BUDGET,
         true,
         &children,
@@ -186,7 +195,7 @@ fn append() {
         parent.root_matrix_claims.len(),
         bytes.len()
     );
-    output("receipt", &bytes);
+    bytes
 }
 
 #[test]
