@@ -2,6 +2,12 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## December 15 update
+
+[Gemini calibration and open questions](foundations/gemini-calibration.md) · [Bridge draft](papers/keccak-bridge/main.typ) · [Auction draft](papers/auction-locks/main.typ)
+
+The joined Quarter replay costs 139.48M gas with full leaves. It pins the earlier transcript. Replace those pins with verified PIOP and PCS inputs and check the final scalar before vault integration. The alternative bivariate replay fits 31,684 auxiliary bits. The primary WHIR opening alone costs 228,288 bytes on the measured schedule. Resolve digest strength and shared authentication before pricing a full spend.
+
 ## Full-strength synthesis
 
 [Swarm findings and checked budgets](notes/long-horizon.md). Two smaller domains meet the conditional 148-bit row budget. The scalar replay and 320 parity equations share a physical table. The full hiding proof is still open. Keep the ordinary spend small and compare prepaid local order settlement with optional general VM policies.
