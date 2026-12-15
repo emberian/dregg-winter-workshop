@@ -10,6 +10,8 @@
 //! - [`BeltLatch`] monotonic outbound anti-equivocation with self-proving [`EquivocationProof`],
 //! - [`AnchorPortalHost`] downcalls (`Anchorcall`) & upcalls (`Powercall`).
 
+pub mod interchain;
+
 use std::collections::BTreeMap;
 
 use dreggference_wire::mldsa44::{MLDSA44_PK_LEN, MLDSA44_SIG_LEN, mldsa44_verify};
@@ -568,6 +570,8 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
 
 #[cfg(test)]
 mod tests {
+    mod interchain;
+
     use super::*;
     use crate::anchor_powercall::AsyncPowercallRequest;
     use crate::bushel_host::{AnchorView, CertGrade, MacKeyring, MetaState, OrderingDomain};
