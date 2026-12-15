@@ -7,9 +7,9 @@
 //! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `307` queries, `20` PoW bits;
 //!   `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`, `>= 210.83` classical ROM bits at `t = 2^64`).
 //!
-//! All working tables (`eq_r_j`, `eq_r_i`, `eq_rho_j`, `eq_rho_w`, `s_work`, `CosetDomain`,
+//! All working tables (`eq_r_j`, `eq_r_i`, `eq_rho_j`, `eq_rho_w`, `s_work`,
 //! `active_values`, `merkle_hashes`, `final_code`) live inside the caller-owned `StageBuffer`
-//! account slice (`&mut [u8]`), keeping every Solana `SBPFv3` stack frame well under 4 KiB.
+//! account slice (`&mut [u8]`). The shared disjoint coset windows live in read-only program data.
 
 use crate::field::{
     EXT3_BYTES, EXT5_BYTES, Ext3, Ext5, GF2_64, SlabExt, bit_reverse, deg3_next_claim_f,
@@ -170,19 +170,35 @@ pub fn zk_mask_monomials(rho: &[Ext3], mono: &mut [Ext3; ZK_MASK_MAX_COEFFS]) {
 pub fn zk_mask_weight_mle_f<F: SlabExt>(rho: &[F], r_low: &[F]) -> F {
     let mut v = [F::ZERO; ZK_MASK_MAX_COEFFS];
     zk_mask_monomials_f(rho, &mut v);
-    let mut len = ZK_MASK_MAX_COEFFS;
+    // Fold only the live prefix. The untouched sibling of an odd
+    // last slot is zero on every level, even when v still holds old data.
+    let mut len = zk_mask_coeff_count(rho.len());
     for &r in &r_low[..6] {
-        len /= 2;
-        for i in 0..len {
+        let pairs = len / 2;
+        for i in 0..pairs {
             let (a, b) = (v[2 * i], v[2 * i + 1]);
             v[i] = a ^ (r * (a ^ b));
         }
+        if len & 1 != 0 {
+            v[pairs] = v[2 * pairs] * (F::ONE ^ r);
+        }
+        len = len.div_ceil(2);
     }
-    let limb_r = &r_low[6..6 + F::MASK_LIMB_VARS];
-    let mut limbs = F::ZERO;
+    // v[1..] is dead. Reuse it for the padded 3- or 5-limb basis
+    // instead of separately multiplying out each equality polynomial.
     for limb in 0..F::LIMBS {
-        limbs ^= eq_at_index_f(limb_r, limb) * F::limb_basis(limb);
+        v[1 + limb] = F::limb_basis(limb);
     }
+    let mut live = F::LIMBS;
+    for &r in &r_low[6..6 + F::MASK_LIMB_VARS] {
+        for i in 0..live.div_ceil(2) {
+            let a = v[1 + 2 * i];
+            let b = if 2 * i + 1 < live { v[2 + 2 * i] } else { F::ZERO };
+            v[1 + i] = a ^ (r * (a ^ b));
+        }
+        live = live.div_ceil(2);
+    }
+    let limbs = v[1];
     limbs * v[0]
 }
 
@@ -422,7 +438,9 @@ impl TierLayout for TierS128 {
     const CONST_BUDGET: usize = 8_000;
     const FOLD_OPS: usize = 16;
     const MERKLE_BUDGET: usize = MERKLE_HASH_BUDGET_S128;
-    const LEAF0_CHUNK: usize = 144;
+    // A standard draw has at most 307 unique leaves. Two balanced
+    // slices now fit thanks to the precomputed affine domain.
+    const LEAF0_CHUNK: usize = 154;
     const INNER_FIBER_CHUNK: usize = 112;
     const ALWAYS_CHUNK_MERKLE: bool = true;
 
@@ -792,7 +810,17 @@ fn slir_advance<L: TierLayout>(
 
 #[inline(never)]
 fn fill_eq_in_scratch<F: SlabExt>(scratch: &mut [u8], base_off: usize, r: &[F]) {
-    F::ONE.write_le(scratch, base_off);
+    fill_eq_prefix(scratch, base_off, r, r.len());
+}
+
+// Security padding enlarges the word cube, but WPRG, public and Shout
+// indices are validated against num_words. For every addressable word
+// all of the padding bits are zero. Factor their shared equality term
+// into the root weight before expanding only the live low-bit table.
+#[inline(never)]
+fn fill_eq_prefix<F: SlabExt>(scratch: &mut [u8], base_off: usize, r: &[F], low: usize) {
+    let (r, high) = r.split_at(low);
+    eq_at_index_f(high, 0).write_le(scratch, base_off);
     for (var, &rv) in r.iter().enumerate() {
         let half = 1usize << var;
         if half >= 4 {
@@ -965,47 +993,68 @@ impl<F: SlabExt> SmallShiftCache<F> {
     }
 }
 
-#[inline(never)]
-fn store_disjoint_dom_in_scratch<L: TierLayout>(scratch: &mut [u8], d: usize, steps: usize) {
-    let mut basis = [GF2_64::ZERO; DOM_W];
-    for i in 0..d {
-        basis[i] = GF2_64::new(1u64 << i);
-    }
-    let mut cur_shift = GF2_64::new(1u64 << d);
-    let mut cur_len = d;
-    for step in 0..steps {
-        let g0_inv = basis[0].inverse();
-        let s = cur_shift * g0_inv;
-        scratch[L::SCR_DOM_SH + step * 8..L::SCR_DOM_SH + (step + 1) * 8]
-            .copy_from_slice(&s.0.to_le_bytes());
-        let mut next_basis = [GF2_64::ZERO; DOM_W];
-        for i in 0..DOM_W {
-            let w_bits = if i + 1 < cur_len {
-                let w = basis[i + 1] * g0_inv;
-                next_basis[i] = w.square() ^ w;
-                w.0
-            } else {
-                0
-            };
-            let off = L::SCR_DOM_TW + (step * DOM_W + i) * 8;
-            scratch[off..off + 8].copy_from_slice(&w_bits.to_le_bytes());
+include!(concat!(env!("OUT_DIR"), "/coset_windows.rs"));
+
+// At step s the free bits select e_(s+1)..e_(d-1). The next bit
+// selects the affine shift e_d. All three consumers pass only free bits.
+#[inline(always)]
+fn dom_twiddle(d: usize, step: usize, j: usize) -> GF2_64 {
+    let row = &COSET_WINDOWS[step];
+    let x = j | (1 << (d - step - 1));
+    GF2_64((row[x & 15] ^ row[16 + ((x >> 4) & 15)] ^ row[32 + ((x >> 8) & 15)]
+        ^ row[48 + ((x >> 12) & 15)] ^ row[64 + ((x >> 16) & 15)]) as u64)
+}
+
+#[test]
+fn window_twiddles_match_disjoint_domains() {
+    for d in 1..=DOM_W {
+        let steps = d.min(COSET_WINDOWS.len());
+        let dom = crate::field::CosetDomain::disjoint(d, steps);
+        for step in 0..steps {
+            for j in 0..(1 << (d - step - 1)) {
+                assert_eq!(dom_twiddle(d, step, j), dom.twiddle(step, j));
+            }
         }
-        cur_shift = s.square() ^ s;
-        basis = next_basis;
-        cur_len -= 1;
     }
 }
 
-#[inline(always)]
-fn dom_twiddle_scratch<L: TierLayout>(scratch: &[u8], step: usize, mut j: usize) -> GF2_64 {
-    let mut acc = rd_u64(scratch, L::SCR_DOM_SH + step * 8);
-    let row_base = L::SCR_DOM_TW + step * DOM_W * 8;
-    while j != 0 {
-        let bit = j.trailing_zeros() as usize;
-        acc ^= rd_u64(scratch, row_base + bit * 8);
-        j &= j - 1;
+#[test]
+fn crank_shortcuts_match_full_tables_and_interpolation() {
+    fn check<F: SlabExt>() {
+        let mut seed = 71u64;
+        let mut draw = || {
+            let mut raw = [0; DIGEST48_BYTES];
+            for chunk in raw.chunks_exact_mut(8) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                chunk.copy_from_slice(&seed.to_le_bytes());
+            }
+            F::from_challenge_bytes(&raw)
+        };
+        for _ in 0..8 {
+            let coords: [F; 9] = core::array::from_fn(|_| draw());
+            let mut full = [F::ZERO; 512];
+            fill_eq_table_f(&coords, &mut full);
+            for low in 0..=9 {
+                let mut table = [0xA5; 512 * EXT5_BYTES];
+                fill_eq_prefix(&mut table, 0, &coords, low);
+                for (i, &val) in full.iter().take(1 << low).enumerate() {
+                    assert_eq!(F::read_le(&table, i * F::BYTES), val);
+                }
+                assert!(table[(1 << low) * F::BYTES..].iter().all(|&v| v == 0xA5));
+            }
+            let [g0, g1, g2, g3] = core::array::from_fn(|_| draw());
+            for r in [F::ZERO, F::ONE, F::X0, F::X0_PLUS_ONE, draw()] {
+                let r1 = r ^ F::ONE;
+                let r2 = r ^ F::X0;
+                let r3 = r ^ F::X0_PLUS_ONE;
+                let want = ((g0 * r1) ^ (g1 * r)) * (r2 * r3)
+                    ^ ((g2 * r3) ^ (g3 * r2)) * (r * r1);
+                assert_eq!(deg3_next_claim_f(g0 ^ g1, g0, g2, g3, r), want);
+            }
+        }
     }
-    GF2_64(acc)
+    check::<Ext3>();
+    check::<Ext5>();
 }
 
 #[inline(always)]
@@ -1721,7 +1770,8 @@ fn crank_pub_and_inner<L: TierLayout, H: Keccak256Oracle>(
     let defer_eq = vk.wprg.needs_scratch_tail() || L::TIER == TIER_STANDARD128;
     fill_eq_in_scratch(small, L::SCR_EQ_RHO_J, &rho[0..6]);
     if !defer_eq {
-        fill_eq_in_scratch(tbl, tbl_eq_rho_w::<L::F>(vk), &rho[6..6 + wv_s]);
+        let low = vk.wprg.num_words.next_power_of_two().trailing_zeros() as usize;
+        fill_eq_prefix(tbl, tbl_eq_rho_w::<L::F>(vk), &rho[6..6 + wv_s], low);
     }
 
     t.write_state(state_buf, L::ST_TRANSCRIPT);
@@ -1760,7 +1810,14 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
     for k in 0..wv_s {
         rho_w[k] = L::F::read_le(state_buf, L::ST_RHO_W + k * L::F::BYTES);
     }
-    let cursor = fill_eq_resumable(tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], cursor, L::EQ_CHUNK);
+    let low = vk.wprg.num_words.next_power_of_two().trailing_zeros() as usize;
+    // Finish any partially expanded table with the same cursor convention.
+    let cursor = if cursor == 0 && low < wv_s && (1 << low) <= L::EQ_CHUNK {
+        fill_eq_prefix(tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], low);
+        (1 << wv_s) - 1
+    } else {
+        fill_eq_resumable(tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], cursor, L::EQ_CHUNK)
+    };
     if cursor + 1 >= (1usize << wv_s) {
         if vk.wprg.needs_scratch_tail() {
             let bk = tbl_buckets::<L::F>(vk);
@@ -2767,10 +2824,12 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
         ap = L::F::read_le(scratch, L::SCR_S_WORK + S_WORK_AP_SLOT * L::F::BYTES);
     }
 
-    // `crank_bf_wfinal_and_pow` runs `eval_zk_mask_final` + PoW + CosetDomain on the final chunk
-    // (`r_end == 16`), so pack `0..8`, `8..12`, `12..16 + finalize` to stay cleanly < 1.3M CU.
+    // Short Standard128 domains fit ten pairs then six plus mask and
+    // sampling. Preserve the smaller chunks on larger domains.
     let r_end = if L::TIER == TIER_STANDARD128 {
-        if r_cur == 0 { 8 } else { (r_cur + 4).min(16) }
+        if params.code_word_vars == 12 {
+            if r_cur == 0 { 10 } else { (r_cur + 6).min(16) }
+        } else if r_cur == 0 { 8 } else { (r_cur + 4).min(16) }
     } else {
         16
     };
@@ -2852,9 +2911,6 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
     let start = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     let (header, state_buf, scratch, proof, _tail) = split_stage::<L>(stage, proof_len);
-    if start == 0 {
-        store_disjoint_dom_in_scratch::<L>(scratch, params.d0(), params.code_word_vars);
-    }
 
     let pre_gamma = L::F::read_le(state_buf, L::ST_GAMMA_BF).pre_mul();
     let pre_r0 = L::F::read_le(scratch, L::SCR_R_FOLD).pre_fold();
@@ -2880,7 +2936,7 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
         let h_off = L::SCR_MERKLE_HASH + i * L::DIGEST_BYTES;
         L::hash_leaf0(h, m0, m1, w0, w1, salt, &mut scratch[h_off..h_off + L::DIGEST_BYTES]);
 
-        let tw = dom_twiddle_scratch::<L>(scratch, 0, q);
+        let tw = dom_twiddle(params.d0(), 0, q);
         let fold_m = L::F::pre_fold_pair_gf64(&pre_r0, m0, m1, tw);
         let fold_w = L::F::pre_fold_pair(&pre_r0, w0, w1, tw);
         let folded = fold_m ^ L::F::pre_mul_apply(&pre_gamma, fold_w);
@@ -2988,8 +3044,6 @@ fn climb_octopus_merkle_in_scratch<L: TierLayout, H: Keccak256Oracle>(
     }
     let dig = L::DIGEST_BYTES;
     let mut hashed = 0usize;
-    let mut left_h = [0u8; DIGEST48_BYTES];
-    let mut right_h = [0u8; DIGEST48_BYTES];
     let mut node_h = [0u8; DIGEST48_BYTES];
     while *lvl < height {
         if hashed >= budget {
@@ -3000,26 +3054,24 @@ fn climb_octopus_merkle_in_scratch<L: TierLayout, H: Keccak256Oracle>(
         while i < *count {
             let idx = rd_u32(scratch, L::SCR_MERKLE_IDX + 4 * i) as usize;
             let parent = idx >> 1;
-            left_h[..dig].copy_from_slice(&scratch[L::SCR_MERKLE_HASH + i * dig..L::SCR_MERKLE_HASH + (i + 1) * dig]);
-            if (idx & 1) == 0
-                && i + 1 < *count
-                && (rd_u32(scratch, L::SCR_MERKLE_IDX + 4 * (i + 1)) as usize) == idx + 1
+            // Input hashes can alias the eventual parent slot. Borrow them
+            // only until compression finishes, then write the parent once.
+            let base = L::SCR_MERKLE_HASH + i * dig;
+            let known = &scratch[base..base + dig];
+            i += 1;
+            let sibling = if idx & 1 == 0
+                && i < *count
+                && rd_u32(scratch, L::SCR_MERKLE_IDX + 4 * i) as usize == idx + 1
             {
-                right_h[..dig].copy_from_slice(
-                    &scratch[L::SCR_MERKLE_HASH + (i + 1) * dig..L::SCR_MERKLE_HASH + (i + 2) * dig],
-                );
-                i += 2;
-                L::hash_node(h, *lvl as u8, parent as u32, &left_h[..dig], &right_h[..dig], &mut node_h[..dig]);
-            } else {
-                let sib_slice = proof.get(*sib_cursor..*sib_cursor + dig)?;
-                *sib_cursor += dig;
                 i += 1;
-                if (idx & 1) == 0 {
-                    L::hash_node(h, *lvl as u8, parent as u32, &left_h[..dig], sib_slice, &mut node_h[..dig]);
-                } else {
-                    L::hash_node(h, *lvl as u8, parent as u32, sib_slice, &left_h[..dig], &mut node_h[..dig]);
-                }
-            }
+                &scratch[base + dig..base + 2 * dig]
+            } else {
+                let sib = proof.get(*sib_cursor..*sib_cursor + dig)?;
+                *sib_cursor += dig;
+                sib
+            };
+            let (left, right) = if idx & 1 == 0 { (known, sibling) } else { (sibling, known) };
+            L::hash_node(h, *lvl as u8, parent as u32, left, right, &mut node_h[..dig]);
             wr_u32(scratch, L::SCR_MERKLE_IDX + 4 * out_len, parent as u32);
             scratch[L::SCR_MERKLE_HASH + out_len * dig..L::SCR_MERKLE_HASH + (out_len + 1) * dig]
                 .copy_from_slice(&node_h[..dig]);
@@ -3100,11 +3152,11 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
             L::hash_inner4(h, &full_fiber, &mut scratch[h_off..h_off + L::DIGEST_BYTES]);
 
             let base_j = fib << 1;
-            let tw0 = dom_twiddle_scratch::<L>(scratch, step0, base_j);
-            let tw1 = dom_twiddle_scratch::<L>(scratch, step0, base_j + 1);
+            let tw0 = dom_twiddle(params.d0(), step0, base_j);
+            let tw1 = tw0 ^ GF2_64(COSET_WINDOWS[step0][1] as u64);
             let u0 = L::F::pre_fold_pair(&pre_r0, full_fiber[0], full_fiber[1], tw0);
             let u1 = L::F::pre_fold_pair(&pre_r0, full_fiber[2], full_fiber[3], tw1);
-            let tw_hi = dom_twiddle_scratch::<L>(scratch, step0 + 1, fib);
+            let tw_hi = dom_twiddle(params.d0(), step0 + 1, fib);
             let folded = L::F::pre_fold_pair(&pre_r1, u0, u1, tw_hi);
 
             wr_u32(scratch, L::SCR_NEXT_IDX + 4 * next_count, fib as u32);
@@ -3122,12 +3174,12 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         if next_count == 0 {
             return Err(ERR_MERKLE_FAILED);
         }
-        for i in 0..next_count {
-            let idx = rd_u32(scratch, L::SCR_NEXT_IDX + 4 * i);
-            let val = L::F::read_le(scratch, L::SCR_NEXT_VAL + i * L::F::BYTES);
-            wr_u32(scratch, L::SCR_ACTIVE_IDX + 4 * i, idx);
-            val.write_le(scratch, L::SCR_ACTIVE_VAL + i * L::F::BYTES);
-        }
+        // Bulk copies keep the resumable NEXT layout intact across cranks.
+        scratch.copy_within(L::SCR_NEXT_IDX..L::SCR_NEXT_IDX + 4 * next_count, L::SCR_ACTIVE_IDX);
+        scratch.copy_within(
+            L::SCR_NEXT_VAL..L::SCR_NEXT_VAL + L::F::BYTES * next_count,
+            L::SCR_ACTIVE_VAL,
+        );
         wr_u16(header, STAGE_ACTIVE_COUNT, next_count as u16);
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_MERKLE_LVL] = 0;
@@ -3207,7 +3259,7 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
             let group = p >> half_bits;
             let j = p & half_mask;
             let base = group * block;
-            let tw = dom_twiddle_scratch::<L>(scratch, start_step + s, p);
+            let tw = dom_twiddle(params.d0(), start_step + s, j);
             let o = L::F::read_le(scratch, src_off + (base + half + j) * L::F::BYTES);
             let lo = L::F::read_le(scratch, src_off + (base + j) * L::F::BYTES) ^ o.mul_gf64(tw);
             lo.write_le(scratch, dst_off + (2 * p) * L::F::BYTES);

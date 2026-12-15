@@ -568,6 +568,20 @@ pub fn hash_merkle_node<H: Keccak256Oracle>(
     h.keccak256(&buf)
 }
 
+// Keep the branch byte adjacent to the common preimage. This gives
+// sol_keccak256 a single slice for each limb, preserving keccak384 framing.
+#[inline(always)]
+fn hash_prefixed_384<H: Keccak256Oracle>(h: &H, framed: &mut [u8]) -> Digest48 {
+    framed[0] = 0;
+    let lo = h.keccak256(framed);
+    framed[0] = 1;
+    let hi = h.keccak256(framed);
+    let mut digest = [0; DIGEST48_BYTES];
+    digest[..32].copy_from_slice(&lo);
+    digest[32..].copy_from_slice(&hi[..16]);
+    digest
+}
+
 /// Hash one `Standard128` Stage-0 leaf `(fiber_m: [GF2_64; 2], fiber_omega: [Ext5; 2], salt: [u8; 32])`
 /// into a `48 B` (`384`-bit) domain-separated double-Keccak-256 digest (`129 B` input).
 #[inline]
@@ -579,25 +593,27 @@ pub fn hash_stage0_leaf_s128<H: Keccak256Oracle>(
     w1: Ext5,
     salt: &[u8; STAGE0_SALT_BYTES_S128],
 ) -> Digest48 {
-    let mut buf = [0u8; 1 + 16 + 2 * EXT5_BYTES + STAGE0_SALT_BYTES_S128];
+    let mut framed = [0u8; 2 + 16 + 2 * EXT5_BYTES + STAGE0_SALT_BYTES_S128];
+    let buf = &mut framed[1..];
     buf[0] = DOMAIN_LEAF0;
     buf[1..9].copy_from_slice(&m0.to_bytes());
     buf[9..17].copy_from_slice(&m1.to_bytes());
     buf[17..57].copy_from_slice(&w0.to_bytes());
     buf[57..97].copy_from_slice(&w1.to_bytes());
     buf[97..129].copy_from_slice(salt);
-    h.keccak384(&buf)
+    hash_prefixed_384(h, &mut framed)
 }
 
 /// Hash one `Standard128` inner stage leaf (`fold = 2`, 4 `Ext5` elements = `160 B`) into `48 B`.
 #[inline]
 pub fn hash_inner_leaf_4_s128<H: Keccak256Oracle>(h: &H, vals: &[Ext5; 4]) -> Digest48 {
-    let mut buf = [0u8; 1 + 4 * EXT5_BYTES];
+    let mut framed = [0u8; 2 + 4 * EXT5_BYTES];
+    let buf = &mut framed[1..];
     buf[0] = DOMAIN_LEAF_INNER;
     for i in 0..4 {
         buf[1 + i * EXT5_BYTES..1 + (i + 1) * EXT5_BYTES].copy_from_slice(&vals[i].to_bytes());
     }
-    h.keccak384(&buf)
+    hash_prefixed_384(h, &mut framed)
 }
 
 /// Hash one `Standard128` Merkle internal node (`48 B` left, `48 B` right -> `48 B`).
@@ -609,13 +625,14 @@ pub fn hash_merkle_node_s128<H: Keccak256Oracle>(
     left: &Digest48,
     right: &Digest48,
 ) -> Digest48 {
-    let mut buf = [0u8; 1 + 1 + 4 + DIGEST48_BYTES + DIGEST48_BYTES];
+    let mut framed = [0u8; 2 + 1 + 4 + DIGEST48_BYTES + DIGEST48_BYTES];
+    let buf = &mut framed[1..];
     buf[0] = DOMAIN_NODE;
     buf[1] = level;
     buf[2..6].copy_from_slice(&parent_idx.to_le_bytes());
     buf[6..54].copy_from_slice(left);
     buf[54..102].copy_from_slice(right);
-    h.keccak384(&buf)
+    hash_prefixed_384(h, &mut framed)
 }
 
 /// Generic `eval_phi(alpha, x) = sum_{i=0}^{63} alpha^i * x^{2^i}` over [`SlabExt`].

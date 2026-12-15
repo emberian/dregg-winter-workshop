@@ -1553,22 +1553,22 @@ pub fn quad_next_claim_f<F: SlabExt>(claim: F, c0: F, c2: F, r: F) -> F {
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn deg3_next_claim_f<F: SlabExt>(claim: F, g0: F, g2: F, g3: F, r: F) -> F {
-    let g1 = claim ^ g0;
-    let r1 = r ^ F::ONE;
-    let r2 = r ^ F::X0;
-    let r3 = r ^ F::X0_PLUS_ONE;
-    let p01 = r * r1;
-    let p23 = r2 * r3;
-    let a = (g0 * r1) ^ (g1 * r);
-    let b = (g2 * r3) ^ (g3 * r2);
-    (a * p23) ^ (b * p01)
+    // X_0^2 + X_0 = 1, hence p23 = p01 + 1. Interpolate each
+    // pair using one slope product, then blend using their difference.
+    let p01 = r.square() ^ r;
+    let a = g0 ^ (claim * r);
+    let b = g2 ^ ((g2 ^ g3) * (r ^ F::X0));
+    a ^ ((a ^ b) * p01)
 }
 
 #[inline]
 pub fn eq_eval_f<F: SlabExt>(a: &[F], b: &[F]) -> F {
     debug_assert_eq!(a.len(), b.len());
-    let mut acc = F::ONE;
-    for i in 0..a.len() {
+    if a.is_empty() {
+        return F::ONE;
+    }
+    let mut acc = F::ONE ^ a[0] ^ b[0];
+    for i in 1..a.len() {
         acc *= F::ONE ^ a[i] ^ b[i];
     }
     acc
@@ -1576,8 +1576,9 @@ pub fn eq_eval_f<F: SlabExt>(a: &[F], b: &[F]) -> F {
 
 #[inline]
 pub fn eq_at_index_f<F: SlabExt>(r: &[F], idx: usize) -> F {
-    let mut acc = F::ONE;
-    for (bit, &ri) in r.iter().enumerate() {
+    let Some(&first) = r.first() else { return F::ONE };
+    let mut acc = if idx & 1 == 1 { first } else { F::ONE ^ first };
+    for (bit, &ri) in r.iter().enumerate().skip(1) {
         acc *= if ((idx >> bit) & 1) == 1 { ri } else { F::ONE ^ ri };
     }
     acc
