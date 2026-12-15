@@ -103,10 +103,10 @@ Per-layer server latency shrinks monotonically as `ModDown` drops top RNS primes
 
 ## 6. Pre-Decrypt Verification Against an Actively Malicious Server
 
-`single_server_fhe::verify_before_indcpad_decrypt(ring, client_input, client_budget, envelope, probe)` returns a `VerifiedCiphertext`, the only input `EphemeralSessionClient::decrypt_verified_indcpad` / `decrypt_once_verified_indcpad` accept, and those check that the budget has the same channel count and level. The caller must preserve the original scale and error bounds.
+`single_server_fhe::verify_before_indcpad_decrypt(ring, client_input, client_budget, envelope, probe)` returns a `VerifiedCiphertext`, the only input `EphemeralSessionClient::decrypt_verified_indcpad` / `decrypt_once_verified_indcpad` accept, and those require the original channel count, level, scale, message bound and both error bounds. Floating-point fields must match bit for bit.
 
 1. **Shape (always):** channel count and level equal the client's `ClientChannelBudget`, and every residue of every limb is canonical (`< p_j`).
-2. **Transcript (with a `FreivaldsProbeConfig` whose seed the server never sees):** `VerifiedEvalEnvelope.stages` is a DAG over node `0` (the client's own input ciphertext) that must end at the returned ciphertext.
+2. **Transcript (with a `FreivaldsProbeConfig` whose seed the server never sees):** Choose an independent `ExpectedEvalStage` list for `FreivaldsProbeConfig.plan` before dispatch. The verifier compares exact order, operand indices, output widths and quantized weights before probing. `VerifiedEvalEnvelope::linear` records one unrescaled GEMM. Full stack recording and checks of opaque operations remain open. `VerifiedEvalEnvelope.stages` is a DAG over node `0` (the client's own input ciphertext) that must end at the returned ciphertext.
    - `EvalStage::Linear { input, w_i8, k_out, output }`: per limb and per component, `probes` checks of `sum_o r_o <rho, y_o> == sum_c (W r)_c <rho, x_c>` with fresh client-secret `r`, `rho`. A wrong output passes one probe with probability `<= 2/p` (`p > 2^29`); `4` probes give `< 2^-112` per limb. Cost `O((k_in + k_out) * 18 n)` per probe instead of `O(k_in * k_out * 18 n)`.
    - `EvalStage::Tensor { lhs, rhs, d0, d1, d2 }`: the ring tensor in the evaluation representation is pointwise, so it is recomputed exactly.
    - `EvalStage::Opaque { output }`: relinearization, key switching, `ModDown` and bias steps. Only canonical form is checked; `require_full_coverage` refuses them.

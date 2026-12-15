@@ -91,7 +91,16 @@ The [generated inventory](../aeneas/qsag-verified/extraction-coverage.md) is the
 For example, [Poseidon2 in the accelerator](../crates/qsag-accel/src/poseidon2.rs#L84) calls
 [`qsag_asm::portable::goldilocks_pow7_ct_portable`](../crates/qsag-asm/src/portable.rs#L1273).
 The extracted `qsag_verified::goldilocks::goldilocks_pow7` has a different implementation.
-Using its proof for the accelerator would require a link to the portable function.
+The [accelerator differential test](../crates/qsag-accel/tests/verified_pow7.rs) checks both
+against a modular arithmetic oracle on canonical boundaries and 16,384 deterministic samples.
+Transferring the theorem to the accelerator still requires a universal equivalence proof.
+
+`HdCommittedZeroTest` is an experimental standalone reference. Its transitions, including
+quarantine, are excluded from production assurance until the HD protocol uses them and
+persists the family decision across attempts. The [public API tests](../aeneas/qsag-verified/tests/cred_and_hd_guards.rs)
+exercise the reference separately from the production-linked ML-DSA release gate.
+The inventory's `verified_crate_tests` field tracks integration test references under
+`tests/`. Source-local unit tests can also exist when that list is empty.
 
 Production calls include Goldilocks, GF(16), GF(256) and Tower128 arithmetic in `qsag-core`,
 Keccak and FIPS 205/TSW entry points, Shamir/RSS helpers, and protocol guards (`BeltLatchKernel`,

@@ -547,10 +547,17 @@ impl AlgebraicPtq1Proj {
     /// Materialize the unrotated effective matrix `W_eff[rows, cols]` with an optional pre-projection
     /// [`NormMode::IdentityScale`] vector `input_scale` folded directly into columns (`W_eff[:, c] *= input_scale[c]`).
     pub fn folded_effective_f32(&self, input_scale: Option<&[f32]>) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.rows * self.cols);
+        self.for_each_folded_row(input_scale, |row| out.extend_from_slice(row));
+        out
+    }
+
+    /// Same f32 operation order for dense export and streamed MPC compilation.
+    pub(crate) fn for_each_folded_row(&self, input_scale: Option<&[f32]>, mut emit: impl FnMut(&[f32])) {
         let ones = vec![1i8; self.cols];
-        let mut out = vec![0f32; self.rows * self.cols];
+        let mut scratch = vec![0f32; self.cols];
         for o in 0..self.rows {
-            let row = &mut out[o * self.cols..(o + 1) * self.cols];
+            let row = scratch.as_mut_slice();
             self.unpack_row_f32(o, row);
             if self.rotated {
                 signed_fwht_f32(row, &ones, self.hadamard_block);
@@ -566,8 +573,8 @@ impl AlgebraicPtq1Proj {
                     *v = (f64::from(*v) * f64::from(g)) as f32;
                 }
             }
+            emit(row);
         }
-        out
     }
 }
 

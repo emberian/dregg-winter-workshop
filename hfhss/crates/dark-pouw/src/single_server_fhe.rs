@@ -981,9 +981,56 @@ pub struct VerifiedEvalEnvelope {
     pub stages: Vec<EvalStage>,
 }
 
+impl VerifiedEvalEnvelope {
+    /// Evaluate and record one plaintext-weight GEMM without rescaling.
+    /// The client independently supplies its own weights to verification.
+    pub fn linear(
+        engine: &CkksEngine<'_>,
+        input: &CkksChannelCt,
+        weights: &[i8],
+        out_channels: usize,
+        quant: f64,
+    ) -> Result<Self, String> {
+        if input.ct.k == 0 || out_channels == 0
+            || input.ct.k.checked_mul(out_channels) != Some(weights.len())
+            || !quant.is_finite() || quant <= 0.0
+        {
+            return Err("invalid recorded linear projection".into());
+        }
+        let output = engine.matmul_plain(input, weights, out_channels, quant, false);
+        let stage = EvalStage::Linear {
+            input: 0, w_i8: weights.to_vec(), k_out: out_channels, output: output.ct.clone(),
+        };
+        Ok(Self { output, stages: vec![stage] })
+    }
+}
+
+/// Client-owned stage order, operand indices and exact quantized coefficients.
+/// Quantization scales and error limits are carried by the client budget.
+#[derive(Clone, Copy, Debug)]
+pub enum ExpectedEvalStage<'a> {
+    Linear { input: usize, weights: &'a [i8], k_out: usize },
+    Tensor { lhs: usize, rhs: usize },
+    Opaque,
+}
+
+impl ExpectedEvalStage<'_> {
+    fn matches(self, stage: &EvalStage) -> bool {
+        match (self, stage) {
+            (Self::Linear { input, weights, k_out }, EvalStage::Linear { input: i, w_i8, k_out: k, .. }) =>
+                input == *i && k_out == *k && weights == w_i8.as_slice(),
+            (Self::Tensor { lhs, rhs }, EvalStage::Tensor { lhs: l, rhs: r, .. }) => lhs == *l && rhs == *r,
+            (Self::Opaque, EvalStage::Opaque { .. }) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Client-secret randomness for the ring Freivalds probes. The seed must stay unknown to the server.
 #[derive(Clone)]
-pub struct FreivaldsProbeConfig {
+pub struct FreivaldsProbeConfig<'a> {
+    /// Must be selected independently of the server response.
+    pub plan: &'a [ExpectedEvalStage<'a>],
     pub seed: Digest,
     /// Independent probes per linear stage, limb and component. A wrong linear stage passes one limb with
     /// probability `<= (2 / p_min)^probes` (`p_min > 2^29`, so `4` probes give `< 2^-112`).
@@ -996,8 +1043,7 @@ pub struct FreivaldsProbeConfig {
 #[derive(Clone)]
 pub struct VerifiedCiphertext {
     ct: CkksChannelCt,
-    channels: usize,
-    level: usize,
+    budget: ClientChannelBudget,
     /// Linear and tensor stages checked.
     pub checked_stages: usize,
     /// Opaque stages accepted without a check.
@@ -1007,8 +1053,8 @@ pub struct VerifiedCiphertext {
 impl std::fmt::Debug for VerifiedCiphertext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VerifiedCiphertext")
-            .field("channels", &self.channels)
-            .field("level", &self.level)
+            .field("channels", &self.budget.expected_channels)
+            .field("level", &self.budget.expected_level)
             .field("checked_stages", &self.checked_stages)
             .field("unverified_stages", &self.unverified_stages)
             .finish_non_exhaustive()
@@ -1021,11 +1067,15 @@ impl VerifiedCiphertext {
     }
 
     fn check_budget(&self, b: &ClientChannelBudget) -> Result<(), String> {
-        if (self.channels, self.level) != (b.expected_channels, b.expected_level) {
-            return Err(format!(
-                "verified ciphertext (channels {}, level {}) was checked against another budget (channels {}, level {})",
-                self.channels, self.level, b.expected_channels, b.expected_level
-            ));
+        let a = &self.budget;
+        if a.expected_channels != b.expected_channels
+            || a.expected_level != b.expected_level
+            || a.expected_scale.to_bits() != b.expected_scale.to_bits()
+            || a.slot_msg_bound.to_bits() != b.slot_msg_bound.to_bits()
+            || a.slot_err_bound.to_bits() != b.slot_err_bound.to_bits()
+            || a.coeff_err_bound.to_bits() != b.coeff_err_bound.to_bits()
+        {
+            return Err("verified ciphertext was checked against another budget".into());
         }
         Ok(())
     }
@@ -1091,14 +1141,15 @@ pub fn verify_before_indcpad_decrypt(
     client_input: &RVecCt,
     client_budget: &ClientChannelBudget,
     envelope: &VerifiedEvalEnvelope,
-    probe: Option<&FreivaldsProbeConfig>,
+    probe: Option<&FreivaldsProbeConfig<'_>>,
 ) -> Result<VerifiedCiphertext, String> {
     let rl = ring.rlen();
     let out = &envelope.output;
     if out.ct.k != client_budget.expected_channels {
         return Err(format!("output has {} channels, client expects {}", out.ct.k, client_budget.expected_channels));
     }
-    validate_rns_ciphertext_well_formed(ring, &out.ct.b, &out.ct.a, client_budget.expected_level, out.ct.k * rl)?;
+    let length = |k: usize| k.checked_mul(rl).filter(|&n| n != 0).ok_or("invalid ciphertext dimensions");
+    validate_rns_ciphertext_well_formed(ring, &out.ct.b, &out.ct.a, client_budget.expected_level, length(out.ct.k)?)?;
     let (mut checked, mut opaque) = (0usize, 0usize);
     if let Some(cfg) = probe {
         if cfg.probes == 0 {
@@ -1112,7 +1163,12 @@ pub fn verify_before_indcpad_decrypt(
         if last.k != out.ct.k || last.b != out.ct.b || last.a != out.ct.a {
             return Err("transcript does not end at the returned ciphertext".into());
         }
-        check_canonical(ring, &[&client_input.b, &client_input.a], client_input.k * rl, "client input")?;
+        if cfg.plan.len() != envelope.stages.len()
+            || cfg.plan.iter().zip(&envelope.stages).any(|(&expected, stage)| !expected.matches(stage))
+        {
+            return Err("transcript differs from client evaluation plan".into());
+        }
+        check_canonical(ring, &[&client_input.b, &client_input.a], length(client_input.k)?, "client input")?;
         let mut nodes: Vec<EvalNode<'_>> = vec![EvalNode::Ct(client_input)];
         let mut h = Ts::new(ds::FREIVALDS);
         h.absorb(b"c127/verify_before_indcpad_decrypt/v1").absorb(&cfg.seed).absorb_u64(cfg.probes as u64);
@@ -1122,10 +1178,10 @@ pub fn verify_before_indcpad_decrypt(
                 EvalStage::Linear { input, w_i8, k_out, output } => {
                     let x = eval_ct_node(&nodes, *input, idx)?;
                     let (k_in, k_out) = (x.k, *k_out);
-                    if w_i8.len() != k_in * k_out || output.k != k_out || k_out == 0 {
+                    if k_in.checked_mul(k_out) != Some(w_i8.len()) || output.k != k_out || k_out == 0 {
                         return Err(format!("stage {idx}: weight shape does not match {k_in} -> {k_out} channels"));
                     }
-                    let lvl = check_canonical(ring, &[&output.b, &output.a], k_out * rl, &format!("stage {idx} output"))?;
+                    let lvl = check_canonical(ring, &[&output.b, &output.a], length(k_out)?, &format!("stage {idx} output"))?;
                     if lvl != x.b.len() {
                         return Err(format!("stage {idx}: a linear stage cannot change the level"));
                     }
@@ -1169,7 +1225,7 @@ pub fn verify_before_indcpad_decrypt(
                     if cfg.require_full_coverage {
                         return Err(format!("stage {idx} is opaque and full coverage is required"));
                     }
-                    check_canonical(ring, &[&output.b, &output.a], output.k * rl, &format!("stage {idx} output"))?;
+                    check_canonical(ring, &[&output.b, &output.a], length(output.k)?, &format!("stage {idx} output"))?;
                     opaque += 1;
                     nodes.push(EvalNode::Ct(output));
                 }
@@ -1178,8 +1234,7 @@ pub fn verify_before_indcpad_decrypt(
     }
     Ok(VerifiedCiphertext {
         ct: out.clone(),
-        channels: client_budget.expected_channels,
-        level: client_budget.expected_level,
+        budget: *client_budget,
         checked_stages: checked,
         unverified_stages: opaque,
     })
@@ -1978,9 +2033,28 @@ mod tests {
                 EvalStage::Linear { input: 1, w_i8: (0..k_out * k_out).map(|i| if i % (k_out + 1) == 0 { 1 } else { 0 }).collect(), k_out, output: y.ct.clone() },
             ],
         };
-        let cfg = FreivaldsProbeConfig { seed: [7u8; 32], probes: 4, require_full_coverage: true };
+        let identity: Vec<i8> = (0..k_out * k_out).map(|i| if i % (k_out + 1) == 0 { 1 } else { 0 }).collect();
+        let plan = [
+            ExpectedEvalStage::Linear { input: 0, weights: &w, k_out },
+            ExpectedEvalStage::Tensor { lhs: 1, rhs: 1 },
+            ExpectedEvalStage::Linear { input: 1, weights: &identity, k_out },
+        ];
+        let cfg = FreivaldsProbeConfig { plan: &plan, seed: [7u8; 32], probes: 4, require_full_coverage: true };
         let ok = verify_before_indcpad_decrypt(&ring, &input, &budget, &honest, Some(&cfg)).unwrap();
         assert_eq!((ok.checked_stages, ok.unverified_stages), (3, 0));
+
+        let single = FreivaldsProbeConfig { plan: &plan[..1], ..cfg.clone() };
+        let recorded = VerifiedEvalEnvelope::linear(&eng, &ct_x, &w, k_out, 16.0).unwrap();
+        let checked = verify_before_indcpad_decrypt(&ring, &input, &budget, &recorded, Some(&single)).unwrap();
+        assert_eq!((checked.checked_stages, checked.unverified_stages), (1, 0));
+        let mut other = w.clone();
+        other[0] += 1;
+        let substitution = VerifiedEvalEnvelope::linear(&eng, &ct_x, &other, k_out, 16.0).unwrap();
+        assert!(verify_before_indcpad_decrypt(&ring, &input, &budget, &substitution, Some(&single))
+            .unwrap_err().contains("client evaluation plan"));
+        let wrong_edges = [plan[0], ExpectedEvalStage::Tensor { lhs: 0, rhs: 1 }, plan[2]];
+        let other_cfg = FreivaldsProbeConfig { plan: &wrong_edges, ..cfg.clone() };
+        assert!(verify_before_indcpad_decrypt(&ring, &input, &budget, &honest, Some(&other_cfg)).is_err());
 
         // A server that changes one GEMM residue on one limb is caught by the Freivalds probes.
         let mut forged = honest.clone();
@@ -1988,7 +2062,7 @@ mod tests {
         y_bad.ct.b[lvl - 1][5] = (y_bad.ct.b[lvl - 1][5] + 1) % ring.pr[lvl - 1].p;
         forged.output = y_bad.clone();
         forged.stages = vec![EvalStage::Linear { input: 0, w_i8: w.clone(), k_out, output: y_bad.ct.clone() }];
-        let err = verify_before_indcpad_decrypt(&ring, &input, &budget, &forged, Some(&cfg)).unwrap_err();
+        let err = verify_before_indcpad_decrypt(&ring, &input, &budget, &forged, Some(&single)).unwrap_err();
         assert!(err.contains("Freivalds"), "{err}");
         // Without a transcript the forged output is only shape-checked (passive mode).
         assert!(verify_before_indcpad_decrypt(&ring, &input, &budget, &forged, None).is_ok());
@@ -2017,11 +2091,22 @@ mod tests {
         // Opaque steps are refused under full coverage and counted otherwise.
         let mut with_opaque = honest.clone();
         with_opaque.stages.push(EvalStage::Opaque { output: y.ct.clone() });
-        assert!(verify_before_indcpad_decrypt(&ring, &input, &budget, &with_opaque, Some(&cfg)).is_err());
-        let lax = FreivaldsProbeConfig { require_full_coverage: false, ..cfg.clone() };
+        let partial = [plan[0], plan[1], plan[2], ExpectedEvalStage::Opaque];
+        let strict = FreivaldsProbeConfig { plan: &partial, ..cfg.clone() };
+        assert!(verify_before_indcpad_decrypt(&ring, &input, &budget, &with_opaque, Some(&strict)).is_err());
+        let lax = FreivaldsProbeConfig { require_full_coverage: false, ..strict };
         let v = verify_before_indcpad_decrypt(&ring, &input, &budget, &with_opaque, Some(&lax)).unwrap();
         assert_eq!((v.checked_stages, v.unverified_stages), (3, 1));
 
+        assert!(ok.check_budget(&budget).is_ok());
+        for changed in [
+            ClientChannelBudget { expected_scale: budget.expected_scale * 2.0, ..budget },
+            ClientChannelBudget { slot_msg_bound: 0.5, ..budget },
+            ClientChannelBudget { slot_err_bound: 0.5, ..budget },
+            ClientChannelBudget { coeff_err_bound: 0.5, ..budget },
+        ] {
+            assert!(ok.check_budget(&changed).is_err());
+        }
         // A verified ciphertext cannot be decrypted under a budget other than the one it was checked against.
         let err = client
             .decrypt_verified_indcpad(&ok, &wrong_level, IndCpaDBoundary::QuantizedGrid { step: 1.0 }, &seeds)

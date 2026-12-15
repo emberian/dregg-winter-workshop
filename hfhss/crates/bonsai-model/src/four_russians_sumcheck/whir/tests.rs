@@ -183,7 +183,7 @@ fn mutated_weight_root_forged_scale_and_forged_claims_are_rejected() {
     // commitment (whose root differs from the published one) ...
     let mut forged_m0 = cp.matrix(0).clone();
     let g0 = forged_m0.group_scales_i64().unwrap()[0];
-    forged_m0.set_group_scale_i64(0, 0, g0 + 1);
+    forged_m0.set_group_scale_i64(0, 0, g0 + 1).unwrap();
     let mut forged_cp =
         WhirModelCheckpoint::new(vec![forged_m0.clone(), cp.matrix(1).clone(), cp.matrix(2).clone()]).unwrap();
     assert_ne!(forged_cp.commit().unwrap().root, cp.public().unwrap().root);
