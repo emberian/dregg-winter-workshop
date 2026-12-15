@@ -10,8 +10,9 @@
 //! `ML-DSA-44` signature verified on chain under that pinned key. Forging the classical signature
 //! alone (for example with a quantum computer) therefore cannot slash an operator's bond.
 //!
-//! The public key and signature (`3,732 B`) exceed one transaction, so a challenger stages them in
-//! a job PDA (`[SEED_MLDSA_JOB, receipt_digest, owner]`):
+//! A signed 4 KiB v1 packet can append `pk || signature` to OPEN, verify immediately and
+//! retain only a terminal header and the verified key hash. Smaller transports may stage
+//! the same attestation in the job PDA (`[SEED_MLDSA_JOB, receipt_digest, owner]`):
 //! 1. `OPEN_MLDSA_RECEIPT_JOB` creates the job for `(operator, receipt_digest)`.
 //! 2. `WRITE_MLDSA_RECEIPT_JOB` copies chunks of `pk || signature` into it.
 //! 3. `STEP_MLDSA_RECEIPT_JOB` checks the key against the operator's pin on its first call, which
@@ -62,6 +63,20 @@ pub mod ix {
     pub const CLOSE_MLDSA_RECEIPT_JOB: u8 = 33;
     /// Opens a [`super::MldsaJobKind::FraudStatement`] job; `WRITE`, `STEP` and `CLOSE` are shared.
     pub const OPEN_MLDSA_FRAUD_STMT_JOB: u8 = 34;
+    pub const PREPARE_MLDSA_KEY: u8 = 113;
+    pub const CLOSE_MLDSA_KEY: u8 = 114;
+}
+
+/// Cache of a public key expansion. Two PDAs each hold two rows so
+/// each can be created in one resize. Contents are derived on SBF.
+pub mod prepared {
+    pub const MAGIC: &[u8; 8] = b"DRGMLKC1";
+    pub const OWNER: usize = 8;
+    pub const PIN: usize = OWNER + 32;
+    pub const HALF: usize = PIN + 32;
+    pub const DATA: usize = HALF + 8;
+    pub const LEN: usize = DATA + crate::mldsa44::PREPARED_BYTES;
+    const _: () = assert!(LEN <= 10_240);
 }
 
 /// What the `ML-DSA-44` signature staged in a job attests. The kind is the job account's
@@ -184,9 +199,12 @@ pub mod job {
     /// `pk || signature` ([`super::PqAttestation::LEN`] bytes).
     pub const PAYLOAD: usize = CURSOR + super::MLDSA44_CURSOR_LEN;
     pub const LEN: usize = PAYLOAD + super::PqAttestation::LEN;
+    /// Atomic jobs never persist a cursor, key or signature. Keep the pin
+    /// for downstream checks against the correct key rotation window.
+    pub const TERMINAL_LEN: usize = CURSOR + 32;
 }
 
-/// Largest `WRITE_MLDSA_RECEIPT_JOB` chunk that fits one transaction with one signer.
+/// Chunk limit for the staged fallback.
 pub const MAX_WRITE_CHUNK: usize = 1000;
 /// Most cursor rows one `STEP_MLDSA_RECEIPT_JOB` may run.
 pub const MAX_STEP_ROWS: u8 = crate::mldsa44::MLDSA44_ROWS as u8;
@@ -377,8 +395,16 @@ impl MldsaJobHeader {
             .then_some(DeploymentDomain::new(program_id, self.cluster_genesis))
     }
 
+    fn valid_len(state: u8, len: usize) -> bool {
+        match state {
+            job_state::WRITING | job_state::RUNNING => len == job::LEN,
+            job_state::ACCEPTED | job_state::REJECTED => matches!(len, job::LEN | job::TERMINAL_LEN),
+            _ => false,
+        }
+    }
+
     pub fn pack(&self, dst: &mut [u8]) -> Option<()> {
-        if dst.len() != job::LEN {
+        if !Self::valid_len(self.state, dst.len()) {
             return None;
         }
         dst[..8].copy_from_slice(&self.kind.disc());
@@ -392,7 +418,7 @@ impl MldsaJobHeader {
     }
 
     pub fn unpack(src: &[u8]) -> Option<Self> {
-        if src.len() != job::LEN || src[job::STATE] > job_state::REJECTED {
+        if !Self::valid_len(*src.get(job::STATE)?, src.len()) {
             return None;
         }
         Some(Self {
@@ -490,7 +516,13 @@ mod tests {
                 return false;
             };
             cur.step_rows(&att.pk, &att.signature, MLDSA44_ROWS);
-            cur.finish_in_place(&att.signature)
+            let valid = cur.finish_in_place(&att.signature);
+            let mut lo = [0; crate::mldsa44::PREPARED_BYTES];
+            let mut hi = [0; crate::mldsa44::PREPARED_BYTES];
+            crate::mldsa44::prepare_key_half(&att.pk, 0, &mut lo).unwrap();
+            crate::mldsa44::prepare_key_half(&att.pk, 1, &mut hi).unwrap();
+            assert_eq!(Mldsa44Cursor::verify_prepared([&lo, &hi], msg, ctx, &att.signature), valid);
+            valid
         };
 
         // 1. FraudStatement v1 & v2 cursor round-trip + wrong-deployment / version-mismatch rejection.
@@ -593,5 +625,14 @@ mod tests {
         let mut acct = [0u8; job::LEN];
         hdr.pack(&mut acct).unwrap();
         assert_eq!(MldsaJobHeader::unpack(&acct), Some(hdr));
+        let mut compact = [0; job::TERMINAL_LEN];
+        assert!(hdr.pack(&mut compact).is_none());
+        for state in [job_state::ACCEPTED, job_state::REJECTED] {
+            let verdict = MldsaJobHeader { state, ..hdr };
+            verdict.pack(&mut compact).unwrap();
+            assert_eq!(MldsaJobHeader::unpack(&compact), Some(verdict));
+        }
+        compact[job::STATE] = job_state::RUNNING;
+        assert!(MldsaJobHeader::unpack(&compact).is_none());
     }
 }

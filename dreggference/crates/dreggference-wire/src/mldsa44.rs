@@ -17,8 +17,10 @@
 //! 2. [`Mldsa44Cursor::step_rows`] computes `w1'_i = UseHint(h_i, NTT^-1(sum_j A_ij z^_j - c^ t1^_i 2^d))`
 //!    for up to `max_rows` rows, hoisting `NTT(z_0..3)` and `NTT(c)` once per batch across split
 //!    stack frames, and absorbs their encoding. `A_ij` is sampled straight into the accumulator, so
-//!    the matrix is never stored.
-//! 3. [`Mldsa44Cursor::finish`] squeezes `c~'` and compares it with the signature's `c~`.
+//!    the ordinary verifier never stores the matrix.
+//! 3. The optional [`prepare_key_half`] path stores only public-key-dependent work
+//!    for reuse by [`Mldsa44Cursor::verify_prepared`].
+//! 4. [`Mldsa44Cursor::finish`] squeezes `c~'` and compares it with the signature's `c~`.
 //!
 //! [`mldsa44_verify`] runs all three. The cursor serializes to [`MLDSA44_CURSOR_LEN`] bytes.
 
@@ -38,6 +40,11 @@ const QINV: i32 = 58_728_449;
 const N: usize = 256;
 const K: usize = 4;
 const L: usize = 4;
+/// Two public rows of four matrix polynomials and a transformed key,
+/// all canonical 23-bit residues. Four padding bytes permit masked
+/// 32-bit loads at the end of each row.
+const PREPARED_ROW: usize = 3 * (L + 1) * N + 4;
+pub const PREPARED_BYTES: usize = 64 + 2 * PREPARED_ROW;
 const D: u32 = 13;
 const TAU: usize = 39;
 const BETA: u32 = 78;
@@ -861,10 +868,85 @@ fn encode_w1_row(w: &[i64; N], sig: &[u8], i: usize, out: &mut [u8; W1_POLY_BYTE
     }
 }
 
+/// Expand two rows deterministically on the verifier. No private
+/// material, signature or caller-supplied witness enters the cache.
+#[inline(never)]
+pub fn prepare_key_half(pk: &[u8], half: u8, out: &mut [u8]) -> Option<()> {
+    if pk.len() != MLDSA44_PK_LEN || half > 1 || out.len() != PREPARED_BYTES {
+        return None;
+    }
+    let rho = pk[..32].try_into().ok()?;
+    out[..64].fill(0);
+    // Only the first half is consulted for tr.
+    if half == 0 {
+        let h = Mldsa44Cursor::hash_pk(pk);
+        for (word, bytes) in h.st[..8].iter().zip(out[..64].chunks_exact_mut(8)) {
+            bytes.copy_from_slice(&word.to_le_bytes());
+        }
+    }
+    for (r, row) in out[64..].chunks_exact_mut(PREPARED_ROW).enumerate() {
+        let i = half as usize * 2 + r;
+        let (key, matrix) = row.split_at_mut(N * 3);
+        prepare_row(pk, rho, i, matrix, key);
+    }
+    Some(())
+}
+
+#[inline(never)]
+fn prepare_row(pk: &[u8], rho: &[u8; 32], i: usize, matrix: &mut [u8], key: &mut [u8]) {
+    let mut tmp = [0i64; N];
+    // Sample exactly the ordinary verifier's A_ij by using a unit factor.
+    for (j, column) in matrix.chunks_exact_mut(3 * N).enumerate() {
+        accumulate_az::<true>(&mut tmp, rho, i, j, &[1; N]);
+        for (&x, bytes) in tmp.iter().zip(column.chunks_exact_mut(3)) {
+            bytes.copy_from_slice(&(x as u32).to_le_bytes()[..3]);
+        }
+    }
+    t1_coeffs_shifted(pk, i, &mut tmp);
+    ntt(&mut tmp);
+    matrix[3 * N * L..].fill(0);
+    // The centered NTT has |x| < 10q. Canonical residues fit 23 bits.
+    for (&x, bytes) in tmp.iter().zip(key.chunks_exact_mut(3)) {
+        let v = (x.wrapping_add(10 * Q) as u64 % Q as u64) as u32;
+        bytes.copy_from_slice(&v.to_le_bytes()[..3]);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Matrix<'a> {
+    Fresh(&'a [u8]),
+    Prepared([&'a [u8]; 2]),
+}
+
+/// Dot the four columns and the transformed key in one pass. The only
+/// modular reduction is at the end, as in the streaming verifier.
+#[inline(never)]
+fn prepared_dot(w: &mut [i64; N], row: &[u8; PREPARED_ROW], z: [&[i64; N]; L], c: &[i64; N]) {
+    // Force specialization of the four offsets. Without this, LLVM
+    // may emit an out-of-line closure call per coefficient and column.
+    #[inline(always)]
+    fn product<const J: usize>(row: &[u8; PREPARED_ROW], z: &[i64; N], k: usize) -> i64 {
+        let a = 3 * ((J + 1) * N + k);
+        let x = (u32::from_le_bytes(row[a..a + 4].try_into().unwrap()) & 0xff_ffff) as i64;
+        x.wrapping_mul(z[k])
+    }
+    // Every unaligned four-byte read has a byte to spare, including
+    // the final coefficient. Mask the extra byte in each load.
+    for k in 0..N {
+        let at = k * 3;
+        let t1 = (u32::from_le_bytes(row[at..at + 4].try_into().unwrap()) & 0xff_ffff) as i64;
+        let sum = product::<0>(row, z[0], k)
+            .wrapping_add(product::<1>(row, z[1], k))
+            .wrapping_add(product::<2>(row, z[2], k))
+            .wrapping_add(product::<3>(row, z[3], k));
+        w[k] = montgomery_reduce(sum.wrapping_sub(t1.wrapping_mul(c[k])));
+    }
+}
+
 /// `w1Encode(w1'_i)` using precomputed `z_hat[0..4]` and `c_hat` (`~2.1 KiB` frame).
 #[inline(never)]
 fn w1_row_cached(
-    pk: &[u8],
+    pk: Matrix<'_>,
     sig: &[u8],
     i: usize,
     z_hats: [&[i64; N]; L],
@@ -872,12 +954,21 @@ fn w1_row_cached(
     out: &mut [u8; W1_POLY_BYTES],
 ) {
     let mut w_poly = [0i64; N];
-    let rho: &[u8; 32] = pk[..32].try_into().unwrap();
-    accumulate_az::<true>(&mut w_poly, rho, i, 0, z_hats[0]);
-    accumulate_az::<false>(&mut w_poly, rho, i, 1, z_hats[1]);
-    accumulate_az::<false>(&mut w_poly, rho, i, 2, z_hats[2]);
-    accumulate_az::<false>(&mut w_poly, rho, i, 3, z_hats[3]);
-    subtract_ct1_and_reduce(&mut w_poly, pk, i, c_hat);
+    match pk {
+        Matrix::Fresh(pk) => {
+            let rho: &[u8; 32] = pk[..32].try_into().unwrap();
+            accumulate_az::<true>(&mut w_poly, rho, i, 0, z_hats[0]);
+            accumulate_az::<false>(&mut w_poly, rho, i, 1, z_hats[1]);
+            accumulate_az::<false>(&mut w_poly, rho, i, 2, z_hats[2]);
+            accumulate_az::<false>(&mut w_poly, rho, i, 3, z_hats[3]);
+            subtract_ct1_and_reduce(&mut w_poly, pk, i, c_hat);
+        }
+        Matrix::Prepared(halves) => {
+            let off = 64 + (i % 2) * PREPARED_ROW;
+            let row = halves[i / 2][off..off + PREPARED_ROW].try_into().unwrap();
+            prepared_dot(&mut w_poly, row, z_hats, c_hat);
+        }
+    }
     inv_ntt_from_mont(&mut w_poly);
     encode_w1_row(&w_poly, sig, i, out);
 }
@@ -901,6 +992,10 @@ impl Mldsa44Cursor {
         {
             return None;
         }
+        Some(Self::begin_hashed(Self::hash_pk(pk), msg, ctx))
+    }
+
+    fn hash_pk(pk: &[u8]) -> Shake {
         // `tr = SHAKE256(pk, 64)`: `MLDSA44_PK_LEN = 1312 = 9 * 136 + 88` (`11` full `u64` words).
         let mut h = Shake::new();
         for blk in pk[..9 * SHAKE256_RATE].chunks_exact(SHAKE256_RATE) {
@@ -916,6 +1011,10 @@ impl Mldsa44Cursor {
         h.st[SHAKE256_WORDS - 1] ^= 0x8000_0000_0000_0000;
         keccak_f1600(&mut h.st);
 
+        h
+    }
+
+    fn begin_hashed(mut h: Shake, msg: &[u8], ctx: &[u8]) -> Self {
         // `h.st[0..8]` holds `tr` (64 B): keep it in place and absorb `0 || |ctx| || ctx || msg`.
         for w in &mut h.st[8..25] {
             *w = 0;
@@ -931,7 +1030,7 @@ impl Mldsa44Cursor {
             *w = 0;
         }
         h.pos = 64;
-        Some(Self { sponge: h, next_row: 0 })
+        Self { sponge: h, next_row: 0 }
     }
 
     /// Rows of `w1'` already absorbed (`0..=4`).
@@ -949,6 +1048,30 @@ impl Mldsa44Cursor {
         if pk.len() != MLDSA44_PK_LEN || sig.len() != MLDSA44_SIG_LEN {
             return;
         }
+        self.step_matrix(Matrix::Fresh(pk), sig, max_rows);
+    }
+
+    /// The caller must authenticate both halves as outputs of
+    /// prepare_key_half for the same pinned public key, in order.
+    #[inline(never)]
+    pub fn verify_prepared(halves: [&[u8]; 2], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+        if halves.iter().any(|h| h.len() != PREPARED_BYTES)
+            || sig.len() != MLDSA44_SIG_LEN || ctx.len() > 255
+            || !hints_well_formed(sig) || !z_in_range(sig)
+        {
+            return false;
+        }
+        let mut h = Shake::new();
+        for (word, bytes) in h.st[..8].iter_mut().zip(halves[0][..64].chunks_exact(8)) {
+            *word = u64::from_le_bytes(bytes.try_into().unwrap());
+        }
+        let mut cursor = Self::begin_hashed(h, msg, ctx);
+        cursor.step_matrix(Matrix::Prepared(halves), sig, K);
+        cursor.finish_in_place(sig)
+    }
+
+    #[inline(never)]
+    fn step_matrix(&mut self, pk: Matrix<'_>, sig: &[u8], max_rows: usize) {
         let remaining = K.saturating_sub(self.next_row as usize);
         let count = remaining.min(max_rows);
         if count == 0 {
@@ -961,7 +1084,7 @@ impl Mldsa44Cursor {
     }
 
     #[inline(never)]
-    fn step_rows_z1(&mut self, pk: &[u8], sig: &[u8], count: usize, z0: &[i64; N]) {
+    fn step_rows_z1(&mut self, pk: Matrix<'_>, sig: &[u8], count: usize, z0: &[i64; N]) {
         let mut z1 = [0i64; N];
         z_coeffs(sig, 1, &mut z1);
         ntt(&mut z1);
@@ -971,7 +1094,7 @@ impl Mldsa44Cursor {
     #[inline(never)]
     fn step_rows_z2(
         &mut self,
-        pk: &[u8],
+        pk: Matrix<'_>,
         sig: &[u8],
         count: usize,
         z0: &[i64; N],
@@ -986,7 +1109,7 @@ impl Mldsa44Cursor {
     #[inline(never)]
     fn step_rows_z3(
         &mut self,
-        pk: &[u8],
+        pk: Matrix<'_>,
         sig: &[u8],
         count: usize,
         z0: &[i64; N],
@@ -1002,7 +1125,7 @@ impl Mldsa44Cursor {
     #[inline(never)]
     fn step_rows_with_all_z(
         &mut self,
-        pk: &[u8],
+        pk: Matrix<'_>,
         sig: &[u8],
         count: usize,
         z_hats: [&[i64; N]; L],
