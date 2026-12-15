@@ -147,15 +147,18 @@
 
       <section id="panel-ai" class="tab-panel" role="tabpanel" aria-labelledby="tab-ai" hidden>
         <div class="feature-layout">
-          <div class="feature-intro"><p class="eyebrow">SHIELDED PAYWORD MICRO-STREAM</p><h2>Intelligence,<br><em>tick by tick.</em></h2><p>Spend one monotonic PayWord tick for a verifiable inference response. No account, API key, or payment-card identity accompanies your prompt.</p><div class="receipt-flow"><span>PayWord tick</span><i>→</i><span>Stapled proof</span><i>→</i><span>Verified receipt</span></div><div class="inline-note"><span>✓</span>Strict replay and rollback protection inside the active WASM session.</div></div>
+          <div class="feature-intro"><p class="eyebrow">DEVNET PAYWORD</p><h2>One toy token,<br><em>one tick.</em></h2><p>Try a small ternary model with a PayWord stream. The daemon runs inference and checks its own receipt. This browser checks the receipt fields.</p></div>
           <form class="transaction-card" id="ai-form">
-            <div class="transaction-card-head"><div><span class="micro-label">VERIFIABLE AI INFERENCE</span><h3>Open a private stream</h3></div><span class="badge">--prove=stapled</span></div>
-            <label>Model<select id="ai-model"><option value="Ternary-Bonsai-2-2B">Ternary-Bonsai-2-2B</option><option value="Ternary-Bonsai-2.5-27B">Ternary-Bonsai-2.5-27B</option></select></label>
-            <label>Prompt<textarea id="ai-prompt" rows="5" required>Explain the advantage of a shielded PayWord tick in one concise paragraph.</textarea></label>
-            <div class="form-row compact"><label>Unit price (USDC)<input id="ai-unit-price" inputmode="decimal" value="0.000001" required></label><label>Maximum ticks<input id="ai-max-ticks" type="number" min="1" max="65535" value="1024" required></label></div>
+            <div class="transaction-card-head"><div><span class="micro-label">Devnet-Toy-Ternary-64x64</span><h3>Open a demo stream</h3></div></div>
+            <label>Pool5 USDC note<select id="ai-anchor" required><option value="">Sync to find notes</option></select></label>
+            <label>Prompt<textarea id="ai-prompt" rows="3" required>Try one ternary token.</textarea></label>
+            <div class="form-row compact"><label>Tick price (USDC)<input id="ai-unit-price" inputmode="decimal" value="0.000001" required></label><label>Maximum ticks<input id="ai-max-ticks" type="number" min="1" max="65535" value="64" required></label></div>
+            <p class="form-note">The daemon records the selected leaf and commitment alongside your wallet owner root. It can link your prompts to that note. Registration does not lock or transfer funds.</p>
+            <label><input type="checkbox" id="ai-consent" required> I agree to share this note and send my prompt to <strong id="ai-daemon"></strong>.</label>
             <div class="tick-status"><span class="micro-label">CHANNEL STATE</span><span id="ai-channel-state">Not opened</span><span id="ai-tick-state">Next tick 1</span></div>
-            <button class="button primary full" id="ai-submit" type="submit">Spend 1 tick &amp; verify response <span>↗</span></button>
-            <p class="form-note">The tick is emitted before the request. A rejected inference tick cannot be replayed in this session.</p>
+            <button class="button primary full" id="ai-submit" type="submit">Send one demo tick <span>↗</span></button>
+            <button class="button" id="ai-reset" type="button" hidden>Forget local stream</button>
+            <p class="form-note">A failed request may consume a tick. Forgetting the stream does not undo it or erase the daemon’s record.</p>
             <div class="operation-result" id="ai-result" aria-live="polite" hidden></div>
           </form>
         </div>

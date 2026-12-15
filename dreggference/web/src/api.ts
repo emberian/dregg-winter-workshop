@@ -140,6 +140,10 @@ export class DreggFiApi {
     return this.request("/v1/relay/joinsplit", { method: "POST", body, timeoutMs: 180_000 });
   }
 
+  openPayword(body: JsonObject): Promise<JsonObject> {
+    return this.request("/v1/payword/open", { method: "POST", body });
+  }
+
   paywordInference(body: JsonObject): Promise<JsonObject> {
     return this.request("/v1/payword/inference", { method: "POST", body, timeoutMs: 180_000 });
   }

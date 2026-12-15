@@ -1,3 +1,5 @@
+import { swapOutcome, refreshAfterReceipt } from "./settlement";
+import { registerPayword, inferPayword, TOY_MODEL, type PaywordChannel } from "./payword";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
   objectString, objectValue,
@@ -91,7 +93,7 @@ function showResult(id: string, content: ResultContent): void {
     link.href = explorerTransactionUrl(content.signature);
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = "View confirmed Devnet transaction ↗";
+    link.textContent = "View Devnet transaction ↗";
     fragment.append(link);
   }
   if (content.output) {
@@ -132,13 +134,6 @@ type OwnedNote = DiscoveredNote & { tree: LeafTree };
 const notes = new Map<string, OwnedNote>();
 let spentNullifiers = new Set<string>();
 
-interface PaywordChannel {
-  tabId: Uint8Array;
-  payRoot: Uint8Array;
-  nextTick: number;
-  maxTicks: number;
-  unitPrice: bigint;
-}
 let paywordChannel: PaywordChannel | undefined;
 
 function updateNetworkPresence(online: boolean): void {
@@ -282,6 +277,7 @@ async function syncNotes(): Promise<void> {
     for (const note of found) notes.set(`${note.tree}:${note.leafIndex}:${bytesToHex(note.commitment)}`, note);
     spentNullifiers = next.spentNullifiers;
     syncState = next;
+    refreshPaywordNotes();
     const elapsed = performance.now() - started;
     setText("scan-status-text", `${envelopeCount} envelopes → ${found.length} owned notes · ${elapsed.toFixed(1)} ms`);
     byId("scan-status").querySelector(".status-dot")?.classList.add("online");
@@ -305,7 +301,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     credentialId = secret.credentialId;
     notes.clear();
     spentNullifiers = new Set();
-    paywordChannel = undefined;
+    resetPayword();
     byId("workspace").hidden = false;
     byId("locked-actions").hidden = true;
     byId("unlocked-identity").hidden = false;
@@ -345,7 +341,7 @@ function lockWallet(): void {
   notes.clear();
   spentNullifiers = new Set();
   syncState = undefined;
-  paywordChannel = undefined;
+  resetPayword();
   byId("workspace").hidden = true;
   byId("locked-actions").hidden = false;
   byId("unlocked-identity").hidden = true;
@@ -453,6 +449,7 @@ async function swap(event: SubmitEvent): Promise<void> {
   const submit = button("swap-submit");
   setBusy(submit, true);
   showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof…" });
+  let submitted = false;
   let fillSecret: Uint8Array | undefined;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
@@ -487,6 +484,7 @@ async function swap(event: SubmitEvent): Promise<void> {
       depth, tier: WALLET_PROOF_TIER, poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
       orderSalt: randomBytes(24), changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
     });
+    submitted = true;
     const response = await api.swap({
       ownerRoot5: bytesToHex(activeDescriptor.ownerRoot),
       receive_descriptor: bytesToBase64(activeDescriptor.raw),
@@ -503,25 +501,30 @@ async function swap(event: SubmitEvent): Promise<void> {
       allow_dark_cow_netting: input("swap-netting").checked,
       settlement_mode: "atomic_flash_swap",
     });
-    const soldAmount = objectString(response, "sold_amount") ?? totalSell.toString();
-    const delivered = objectString(response, "buy_delivered") ?? "0";
+    const outcome = swapOutcome(response);
+    if (outcome.kind === "queued") {
+      showResult("swap-result", { title: "Order queued · awaiting a match", fields: [["Order ID", outcome.id]] });
+      return;
+    }
+    if (outcome.kind === "unknown") throw new Error("Incomplete swap receipt.");
+    const { sold: soldAmount, delivered, route } = outcome;
     const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
     showResult("swap-result", {
-      title: "Atomic FlashBegin → Swap → FlashSettle executed",
+      title: route === "dark_cow_netted" ? "Relay reports a netted fill" : "Relay reports an atomic swap",
       fields: [
         ["Sold", `${formatUnits(BigInt(soldAmount), sell.decimals)} ${sell.symbol}`],
         ["Buy delivered", `${formatUnits(BigInt(delivered), buy.decimals)} ${buy.symbol}`],
         ["Execution price", `${Number.isFinite(price) ? price.toFixed(8) : "—"} ${buy.symbol} / ${sell.symbol}`],
         ["BuyProceedsNote", objectString(response, "buy_proceeds_cm") ?? "Pending scan"],
-        ["Route", input("swap-netting").checked ? "Dark CoW checked first" : "External atomic route"],
+        ["Route", route],
       ],
       ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
     });
     fillSecret.fill(0);
-    await refreshStatus();
-    try { await syncNotes(); } catch (error) { toast(`Swap settled; note scan failed: ${errorMessage(error)}`, true); }
+    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
+      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
-    showResult("swap-result", { title: "Swap intent was not settled", output: errorMessage(error), error: true });
+    showResult("swap-result", { title: submitted ? "Swap outcome unknown · sync before retrying" : "Swap was not submitted", output: errorMessage(error), error: true });
   } finally {
     fillSecret?.fill(0);
     setBusy(submit, false);
@@ -549,6 +552,7 @@ async function send(event: SubmitEvent): Promise<void> {
   setBusy(submit, true);
   setText("poi-status", "PROVING");
   showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit…" });
+  let submitted = false;
   let busSalts: [Uint8Array, Uint8Array] | undefined;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
@@ -604,6 +608,7 @@ async function send(event: SubmitEvent): Promise<void> {
     });
     const poiMs = performance.now() - poiStarted;
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
+    submitted = true;
     const response = await api.relayJoinSplit({
       joinsplit: spendProofToJson(proof, depth),
       memo_hash: bytesToHex(proof.memoHash),
@@ -617,78 +622,124 @@ async function send(event: SubmitEvent): Promise<void> {
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
     showResult("send-result", {
-      title: verified ? "Private send settled · Proof-of-Innocence verified" : "Relay response received · PoI not verified",
+      title: responseSignature(response) && objectString(response, "output_tree_root")
+        ? "Relay reports a private send" : "Send outcome unknown · sync before retrying",
       fields: [
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
         ["JoinSplit wall time", `${joinSplitMs.toFixed(1)} ms`],
         ["PoI wall time", `${poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
-        ["Settlement", objectString(response, "settlement_mode") ?? settlementMode],
+        ["Proof of Innocence", verified ? "Relay verified" : "Unverified"],
+        ["Settlement", objectString(response, "settlement_mode") ?? "Unknown"],
+        ["Output tree", objectString(response, "output_tree") ?? "Unknown"],
+        ["Output leaves", ["out0_leaf_index", "out1_leaf_index"].map(key => objectString(response, key) ?? "?").join(", ")],
         ["Gas paid by browser", "0 SOL"],
       ],
       ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
-      error: !verified,
+      error: !verified || !responseSignature(response) || !objectString(response, "output_tree_root"),
     });
-    await refreshStatus();
-    try { await syncNotes(); } catch (error) { toast(`Send settled; note scan failed: ${errorMessage(error)}`, true); }
+    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
+      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
     setText("poi-status", "NOT VERIFIED");
     byId("poi-status").className = "badge failure";
-    showResult("send-result", { title: "Private send was not settled", output: errorMessage(error), error: true });
+    showResult("send-result", { title: submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted", output: errorMessage(error), error: true });
   } finally {
     busSalts?.forEach((salt) => salt.fill(0));
     setBusy(submit, false);
   }
 }
 
+function refreshPaywordNotes(): void {
+  const list = select("ai-anchor");
+  const prior = list.value;
+  const asset = network?.assets.usdc;
+  const eligible = asset ? availableNotes(asset, ["pool5_l1"]) : [];
+  list.replaceChildren(new Option(eligible.length ? "Choose an owned note" : "Sync or deposit Pool5 USDC first", ""));
+  for (const note of eligible) {
+    list.add(new Option(`Leaf ${note.leafIndex} · ${formatUnits(note.amount, asset!.decimals)} USDC`,
+      `${note.leafIndex}:${bytesToHex(note.commitment)}`));
+  }
+  list.value = prior;
+  if (!list.value) input("ai-consent").checked = false;
+}
+
+function resetPayword(): void {
+  paywordChannel = undefined;
+  input("ai-consent").checked = false;
+  select("ai-anchor").value = "";
+  refreshPaywordNotes();
+  setText("ai-channel-state", "Not opened");
+  setText("ai-tick-state", "Next tick 1");
+  button("ai-reset").hidden = true;
+  textarea("ai-prompt").value = textarea("ai-prompt").defaultValue;
+  byId("ai-result").replaceChildren();
+  byId("ai-result").hidden = true;
+}
+
+setText("ai-daemon", api.baseUrl);
+button("ai-reset").addEventListener("click", resetPayword);
+select("ai-anchor").addEventListener("change", () => { input("ai-consent").checked = false; });
+
 async function inference(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("ai-submit");
+  if (submit.disabled) return;
+  const session = descriptor;
   setBusy(submit, true);
-  showResult("ai-result", { title: "Emitting one monotonic PayWord tick…" });
+  button("ai-reset").disabled = true;
   try {
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
     const { scope } = requirePool();
-    const unitPrice = parseDecimal(input("ai-unit-price").value, 6, "Tick unit price");
+    const asset = requireAsset("usdc");
+    const anchor = select("ai-anchor").value;
+    const currentNote = () => availableNotes(asset, ["pool5_l1"]).find(
+      n => `${n.leafIndex}:${bytesToHex(n.commitment)}` === anchor);
+    const note = currentNote();
+    if (!note) throw new Error("Choose an unspent Pool5 USDC note after sync.");
+    const checkActive = () => {
+      if (descriptor !== activeDescriptor || !input("ai-consent").checked ||
+          select("ai-anchor").value !== anchor || !currentNote() ||
+          bytesToHex(requirePool().scope) !== bytesToHex(scope)) {
+        throw new Error("Confirm the selected note and daemon disclosure before continuing.");
+      }
+    };
+    checkActive();
+    const unitPrice = parseDecimal(input("ai-unit-price").value, asset.decimals, "Tick unit price");
     const maxTicks = Number(input("ai-max-ticks").value);
-    if (!Number.isInteger(maxTicks) || maxTicks < 1 || maxTicks > 65535) throw new Error("Maximum ticks must be between 1 and 65,535.");
-    if (!paywordChannel || paywordChannel.maxTicks !== maxTicks || paywordChannel.unitPrice !== unitPrice) {
-      const tabId = randomBytes(32);
-      const payRoot = await activeVault.openPaywordTab(tabId, scope, maxTicks, unitPrice);
-      paywordChannel = { tabId, payRoot, nextTick: 1, maxTicks, unitPrice };
-      setText("ai-channel-state", `Open · ${shortHash(payRoot)}`);
+    const prompt = textarea("ai-prompt").value.trim();
+    if (!prompt) throw new Error("Enter a prompt.");
+    const config = { ownerRoot: activeDescriptor.ownerRoot, scope, note, maxTicks, unitPrice };
+    if (!paywordChannel) {
+      showResult("ai-result", { title: "Registering the selected note…" });
+      const opened = await registerPayword(activeVault, api, config, checkActive);
+      checkActive();
+      paywordChannel = opened;
+      button("ai-reset").hidden = false;
+      setText("ai-channel-state", `Open · Leaf ${note.leafIndex}`);
     }
     const channel = paywordChannel;
-    if (channel.nextTick > channel.maxTicks) throw new Error("This PayWord channel is exhausted. Increase maximum ticks to open a new one.");
-    const tick = await activeVault.emitPaywordTick(channel.tabId, channel.nextTick);
-    channel.nextTick += 1;
-    setText("ai-tick-state", `Next tick ${channel.nextTick} / ${channel.maxTicks}`);
-    const response = await api.paywordInference({
-      tick_frame: bytesToBase64(tick.wire), tick: tick.tick,
-      tab_id: bytesToHex(tick.tabId), allowance_id: bytesToHex(tick.allowanceId),
-      pay_root: bytesToHex(channel.payRoot), chain_id: bytesToHex(scope),
-      max_ticks: channel.maxTicks, unit_price: channel.unitPrice.toString(),
-      ownerRoot5: bytesToHex(activeDescriptor.ownerRoot), receive_precommit: bytesToHex(activeDescriptor.receivePrecommit),
-      model: select("ai-model").value, prompt: textarea("ai-prompt").value, prove: "stapled",
-    });
-    const verified = objectBoolean(response, "receipt_verified", "verified")
-      ?? objectBoolean(objectValue(response, "receipt"), "verified", "receipt_verified")
-      ?? false;
-    const output = objectString(response, "token_output", "output", "response", "text") ?? "The daemon returned no token output.";
-    const receipt = objectValue(response, "receipt");
+    showResult("ai-result", { title: "Sending a PayWord tick…" });
+    const { output, receipt, tick } = await inferPayword(activeVault, api, channel, config, prompt, checkActive);
+    if (descriptor !== session) return;
+    setText("ai-tick-state", tick === maxTicks ? "Exhausted" : `Next tick ${channel.next} / ${maxTicks}`);
     showResult("ai-result", {
-      title: verified ? "Inference received · stapled receipt verified" : "Inference received · receipt not verified",
-      fields: [
-        ["Tick", String(tick.tick)], ["Payment", `${formatUnits(channel.unitPrice, 6)} USDC`],
-        ["Model", select("ai-model").value], ["Receipt", verified ? "Verified" : "Not verified"],
-      ],
-      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
-      output: receipt === undefined ? output : `${output}\n\nReceipt\n${JSON.stringify(receipt, null, 2)}`,
-      error: !verified,
+      title: "Inference received · daemon reports verification",
+      fields: [["Tick", String(tick)], ["Demo price", `${formatUnits(unitPrice, asset.decimals)} USDC`],
+        ["Accrued / cap", `${formatUnits(unitPrice * BigInt(tick), asset.decimals)} / ${formatUnits(unitPrice * BigInt(maxTicks), asset.decimals)} USDC`],
+        ["Model", TOY_MODEL]],
+      output: `${output}\n\nReceipt\n${JSON.stringify(receipt, null, 2)}`,
     });
   } catch (error) {
-    showResult("ai-result", { title: "Inference request failed", output: errorMessage(error), error: true });
+    if (descriptor !== session) return;
+    if (!paywordChannel) input("ai-consent").checked = false;
+    if (paywordChannel?.stopped) setText("ai-tick-state", `Stopped · tick ${paywordChannel.next} may be consumed`);
+    showResult("ai-result", {
+      title: paywordChannel?.stopped ? "Stream stopped · no automatic retry" : "Inference request failed",
+      output: errorMessage(error), error: true,
+    });
   } finally {
     setBusy(submit, false);
+    button("ai-reset").disabled = false;
   }
 }
 
