@@ -49,9 +49,22 @@ Both local auction profiles recovered 140 quote units, reserved 10 for each work
 | Everyday80 | 268,792 B | 264,706 B | 263,442 B | 4,098,032 B |
 | Standard128 | 574,792 B | 577,250 B | 579,578 B | 4,097,750 B |
 
-Each fresh auditor checked four tokens and eight paid units against 1,148 bytes of independent pins. Separate sampled generations produced different tokens. The 244-byte private record recovered the same paid prefix across preparation, a real failure to replace the successor journal, and retry after linking. Both runs preserved the donor voucher and started successor billing at zero.
+Each fresh auditor checked four tokens and eight paid units against 1,148 bytes of controller-supplied pins. Separate sampled generations produced different tokens. The 244-byte private record recovered the same paid prefix across preparation, a real failure to replace the successor journal, and retry after linking. Both runs preserved the donor voucher and started successor billing at zero.
 
 The integrated build exposed a stale assumption that the auction returned just one delivery. The example now selects the buyer from the seller and buyer pair before scanning. The recorded executions used direct Rust linkage of that corrected example against the Cargo-built test-profile libraries while another lane held the build lock. The exact Cargo command above still needs a repeat on an idle target.
+
+### Spot-checking the next action
+
+The original worker check found a note on the correct ledger and an unused nullifier. The [follow-up](../../dreggference/crates/dreggference-sdk/examples/service_network/escrow.rs) now keeps the actual auction delivery for the seller and records the public append positions of the worker claims. After both claims it reopens each worker wallet, rescans the receipt against the current root, proves a depth-12 withdrawal, checks the verified statement against the expected payout and applies it locally. Worker B must obtain a path after A's exit changed the root. Replaying either withdrawal must fail without changing the root or vault. The buyer and seller balances must survive.
+
+The two fresh local runs passed with vault balances 250 → 246 → 242, buyer 132 and seller 110. The two exit proofs measured 269,512 and 258,816 bytes under Everyday80, and 565,104 and 575,184 bytes under Standard128. Each exit proof alone is roughly the size of its corresponding payment proof. Report collection and public withdrawal separately when pricing the service.
+
+These wallets use fixture keys held by the same conductor. A separate process checks inference against supplied expectations. It does not observe settlement independently. To test independent custody, let each worker retain its own key and authenticated lease record, then reconstruct its payout after the buyer and original mirror disappear.
+
+Two more experiments emerged from reading the callers.
+
+* **Idle successor.** The [auditor](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/audit.rs) reconstructs a transfer on the first paid step under new terms. Stop before that step. An explicit zero-payment transition should pin the selected successor and unchanged prefix, even if that successor never works.
+* **Recovery work.** The [trunk replay loop](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/replay.rs) runs once per accepted token. At prefix lengths two and three, the two restores on the buyer and the two on the successor imply ten extra trunk calls. This is a count from code, not a timing result. Compare a single causal pass with replay step by step. Require identical state, next logits, token draw and billing before changing the recovery algorithm.
 
 ### Review results
 

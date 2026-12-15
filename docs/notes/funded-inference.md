@@ -50,6 +50,8 @@ Use the same controller receipt, funded terms, job description, journal paths, c
 
 In the original Everyday80 and Standard128 runs, A exited after two tokens. B accepted a 180-byte continuation, started at zero billable ticks, produced the third token and restarted before the fourth. A replacement watcher reconciled a lost settlement reply against the spent channel. Workers recovered 4 each and the buyer recovered 132 including change. With one worker idle the buyer recovered 136 and with both idle 140.
 
+The local service example also exercises [worker exits](market-log-dec15.md#spot-checking-the-next-action). Both workers collect before either withdrawal. The second wallet must rescan after the first withdrawal changes the tree. These are local proof-checked Pool5 transitions using fixture keys. The conductor holds the keys and supplies the auditor's expectations.
+
 A fresh audit process replayed four responses against separately supplied job and payout expectations. It rejected redistributing the same overall payment to different leases. The auditor needs the prompt and responses. The continuation depends on the retained controller and independently expected prefix. Neither authenticates a remote operator by itself. The [pricing simulation](token-auction.rs) remains separate.
 
 To reproduce a mid-proof interruption run `python3 scripts/check-funded-inference.py --synthetic --interrupt`. The challenge can survive despite a zero paid frontier. Resume must finish that request once. To measure controller and worker separately run `python3 scripts/measure-funded-inference.py --synthetic --single`. Omit `--synthetic` and set the registered model path to measure the 2B instead.
