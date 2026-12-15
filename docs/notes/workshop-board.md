@@ -4,6 +4,15 @@ Run `scripts/board watch` in a narrow terminal beside the windows. Plain
 `scripts/board` is a snapshot. Each window should own an outcome across
 components. The names below are suggested starting points, not assignments.
 
+Run `scripts/board cluster` before queuing a large build. It checks the
+local machine, hbox and persvati in parallel, then shows the public pool
+and paid session status. Only this command contacts the two build hosts
+over SSH and reads fi-demo. Unreachable services display as unknown.
+The one-minute load includes other users' work. Read it alongside the
+logical CPU count. Debug libraries in the shared targets are candidates
+for reuse. Check the specific build and coordinate the existing lock.
+An installed model and a currently usable paid session are separate facts.
+
 | Window | What it should make possible | First evidence worth sharing |
 |---|---|---|
 | proof | A stranger verifies the recursive decision after the provers leave | Which child obligations the book itself now closes, with the change in total bytes |
