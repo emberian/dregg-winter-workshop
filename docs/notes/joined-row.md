@@ -37,7 +37,7 @@ From the repository root with the local Rust, Lean and Forge toolchains, run
 
 ```sh
 (cd dreggference/lean && lake build Dreggference.Evm.EmitMain &&
-  for name in RowTree RowFold; do
+  for name in RowTree RowFold RowScalar; do
     lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
   done)
 ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
@@ -108,3 +108,27 @@ in 5,120 bytes of heap scratch. All three fixtures agreed. The fixed table helps
 reconstruct the missing words before authentication. It does not eliminate
 evaluation of the projection at the sampled points. Measure that work against
 the five additional packets before choosing a quotient transport.
+
+## Joined scalar consumer
+
+The [Lean scalar runtime](../../dreggference/lean/Dreggference/Evm/RowScalar.lean)
+replays five challenges and checks the final equation on the same Y. It takes
+the upstream state, initial scalar and h from Rust. Its compiler refinement
+theorem concerns compilation. The same reproduction loop now emits RowScalar.
+All four joined Forge tests passed on seed 25.
+
+| Step in the same run | Execution gas |
+|---|---:|
+| Row transcript | 403,078 |
+| Native tree | 430,849 |
+| Pack and call Lean fold | 2,037,195 |
+| Quotient including conversion | 6,980,952 |
+| Pack and call Lean scalar | 4,211,791 |
+| **Total** | **14,063,865** |
+
+The opening subtotal changed to 9,852,074 because of memory layout. Wire loads
+and delayed XOR combination brought scalar packing and checking down from
+5,806,521. This path has separate consumers. It does not reuse spaced inputs
+as in the isolated benchmark. With the earlier intrinsic and vault assumptions
+only 832,426 gas remains for the missing checks. The verifier must reconstruct
+the upstream claims. The fixture inputs are not extra witness bytes to accept.

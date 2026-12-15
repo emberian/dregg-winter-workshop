@@ -63,9 +63,23 @@ private def packedClmul : EvmFn := {
 256-bit accumulator. Cover columns 0..3 with ten packed products, then column
 4 with three more, transposing the operands. The high lane of accumulator i
 belongs to diagonal i+1. No integer addition of partial products occurs. -/
-private def packedExt : EvmFn :=
+def packedConvolution (accumulate : Bool) : List EvmStmt :=
   let acc (i : Nat) := mED + 32 * i
   let pair (addr : Nat) := eOr (ld addr) (eShl (ld (addr + 32)) (c 128))
+  ([0, 2].flatMap fun j =>
+        st vCB (pair (mEB + 32 * j)) ::
+        ((List.range 5).flatMap fun i => [
+          st vCA (ld (mEA + 32 * i)), .callFn fnClmul2,
+          st (acc (i + j)) (if accumulate || (j = 2 && i < 3) then eXor (ld (acc (i + j))) (ld vCR) else ld vCR)])) ++
+      [st vCA (ld (mEB + 128))] ++
+      ([0, 2, 4].flatMap fun i => [
+        st vCB (if i = 4 then ld (mEA + 128) else pair (mEA + 32 * i)), .callFn fnClmul2,
+        st (acc (i + 4)) (if i = 4 && !accumulate then ld vCR else eXor (ld (acc (i + 4))) (ld vCR))])
+
+/-- Both reductions are linear over XOR. A dot product may run this once
+after accumulating all convolution diagonals in mED. -/
+def packedReduction : List EvmStmt :=
+  let acc (i : Nat) := mED + 32 * i
   -- Accumulator 7 is unused. Its low diagonal is entirely in the high
   -- half of accumulator 6, and diagonal 8 is just A[4] B[4].
   let diag (i : Nat) :=
@@ -73,20 +87,13 @@ private def packedExt : EvmFn :=
     if i = 0 || i = 8 then lo else eXor lo (eShr (ld (acc (i - 1))) (c 128))
   -- Y^5 = Y^2 + 1, Y^8 = Y^3 + Y^2 + 1.
   let reduce := [[0, 5, 8], [1, 6], [2, 7, 5, 8], [3, 8, 6], [4, 7]]
-  { name := "_packed_ext_mul"
-    body := seqList (
-      ([0, 2].flatMap fun j =>
-        st vCB (pair (mEB + 32 * j)) ::
-        ((List.range 5).flatMap fun i => [
-          st vCA (ld (mEA + 32 * i)), .callFn fnClmul2,
-          st (acc (i + j)) (if j = 2 && i < 3 then eXor (ld (acc (i + j))) (ld vCR) else ld vCR)])) ++
-      [st vCA (ld (mEB + 128))] ++
-      ([0, 2, 4].flatMap fun i => [
-        st vCB (if i = 4 then ld (mEA + 128) else pair (mEA + 32 * i)), .callFn fnClmul2,
-        st (acc (i + 4)) (if i = 4 then ld vCR else eXor (ld (acc (i + 4))) (ld vCR))]) ++
-      (reduce.zipIdx.flatMap fun (ds, i) => [
+  (reduce.zipIdx.flatMap fun (ds, i) => [
         st vRX (ds.foldl (fun x k => eXor x (diag k)) (c 0)),
-        .callFn fnRed, st (mER + 32 * i) (ld vRY)])) }
+        .callFn fnRed, st (mER + 32 * i) (ld vRY)])
+
+private def packedExt : EvmFn :=
+  { name := "_packed_ext_mul"
+    body := seqList (packedConvolution false ++ packedReduction) }
 
 private def dataStart := 68
 private def rounds := dataStart + 30 * 8 + 8

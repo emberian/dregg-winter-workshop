@@ -247,9 +247,9 @@ def benchmark():
         scripts = Path(__file__).resolve().parent
         joined = scripts / 'RowJoined.t.sol.in'
         copy(scripts / 'RowTranscript.sol.in', root / 'test/RowTranscript.sol')
-        for name in ['RowFold', 'RowTree']:
+        for name in ['RowFold', 'RowTree', 'RowScalar']:
             copy(EVM / f'artifacts/{name}.bin', root / 'artifacts')
-        for name in ['tree', 'y', 'weights', 'claims', 'fs']:
+        for name in ['tree', 'y', 'weights', 'claims', 'fs', 'scalar']:
             copy(fixtures / f'row-{name}.bin', root / 'test/fixtures')
         (root / 'test/fixtures/row-hint.bin').write_bytes(hint)
         (root / 'test/RowQuotient.sol').write_text(code())
