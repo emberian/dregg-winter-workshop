@@ -81,6 +81,7 @@ pub mod spined;
 #[cfg(feature = "cap-fold")]
 pub mod uniform_blind_vc;
 pub mod wire;
+pub mod word_ivc;
 pub mod zkhol;
 pub mod zklean;
 #[cfg(feature = "full")]
