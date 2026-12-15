@@ -41,8 +41,8 @@ ordered pair of roots for which the operation is legal. This is a
 program-specific proof obligation. It makes no assumption about the
 post-state proposed by the supplier. For the
 [payment book](../../panzk/crates/panzk-zkvm/tests/sem_payment/PaymentBook.lean)
-it requires relating the actual reads, checked debits, credits and fees
-to the hashed endpoints. The public pre-root alone cannot establish
+the arithmetic now follows from the emitted operations. The remaining
+premise links the execution to the account inputs and hashed endpoints. The public pre-root alone cannot establish
 the starting contents of the guest heap.
 
 * **Native verification.** Given validity of each new leaf, `native_path`
@@ -82,6 +82,40 @@ the operation at commit time, apply the corresponding effect, and
 persist the effect and new pin consistently. The proof models no storage
 crashes, independent concurrent replicas or joint hiding guarantee.
 
+## From the payment book to an arbitrary suffix
+
+[PaymentCheckpoint.lean](../../panzk/crates/panzk-zkvm/tests/sem_payment/PaymentCheckpoint.lean)
+imports the actual book definition. The single-call slice is 16 operations
+after 12 prefix operations. The two-call slice is 32 operations after 10.
+The operation lists agree by definitional equality. The proof evaluates
+those slices with `SemVmRefine.estepX`, recovering every successful trap
+condition and the exact three result slots. Changing a guard or the
+operands invalidates that equality.
+
+`Safe.exact` converts the guarded 64-bit arithmetic into three exact
+natural-number equations. If the amount is A and the number of debits
+is N, the payer loses A + N, the recipient gains A, and the fee counter
+advances by N. `arithmetic` also proves positive individual amounts,
+conservation and an intermediate state for the two-debit case. A single
+journal entry can therefore cover two fees. This distinction matters
+even when two histories reach the same final account.
+
+`realizes` supplies the application premise for both `native_payments`
+and `recursive_payments`. Given the resulting path and an opening of
+the initial account, `aggregate` proves the same equations over any
+mixture of the two entry points with one unchanged key, or exhibits
+a boundary with two distinct account openings. This starting opening
+is a proof witness. It need not be sent to a receiver.
+
+The remaining `Extracts` premise requires the pinned operation and
+validity to identify the account and key, successful entry into and
+completion of the arithmetic slice, and settlement with the two account
+hashes in order. In particular the caller must pin a zero second
+argument for a single payment. The proof does not yet derive the read
+prefix, hash suffix or the accepted trace from receipt bytes. The
+account, pair and journal functions are parameters. No global hash
+injectivity or joint hiding is assumed.
+
 ## Recheck
 
 With warm Lean dependencies, use a private output directory from
@@ -91,6 +125,19 @@ With warm Lean dependencies, use a private output directory from
 export DSIG_THREADS=2 LEAN_NUM_THREADS=2
 D=$(mktemp -d)
 mkdir -p "$D/PanZk/Zkvm"
-lake env lean -j2 -o "$D/PanZk/Zkvm/JournalInduction.olean" PanZk/Zkvm/JournalInduction.lean
-lake env sh -c 'LEAN_PATH="$1:$LEAN_PATH" lean -j2 PanZk/Zkvm/JournalCheckpoint.lean' sh "$D"
+lake env sh -ec '
+T=../crates/panzk-zkvm/tests/sem_payment
+lean -j2 --root="$T" -o "$1/PaymentBook.olean" "$T/PaymentBook.lean"
+lean -j2 -o "$1/PanZk/Zkvm/JournalInduction.olean" PanZk/Zkvm/JournalInduction.lean
+for rel in PanZk PanZk/Zkvm; do
+  for file in "$PWD/.lake/build/lib/lean/$rel/"*; do
+    name=${file##*/}
+    case "$name" in JournalCheckpoint.*|JournalInduction.*) continue;; esac
+    test -e "$1/$rel/$name" || ln -s "$file" "$1/$rel/"
+  done
+done
+export LEAN_PATH="$1:$LEAN_PATH"
+lean -j2 -o "$1/PanZk/Zkvm/JournalCheckpoint.olean" PanZk/Zkvm/JournalCheckpoint.lean
+lean -j2 "$T/PaymentCheckpoint.lean"
+' sh "$D"
 ```
