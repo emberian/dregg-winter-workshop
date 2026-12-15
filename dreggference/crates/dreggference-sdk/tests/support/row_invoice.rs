@@ -7,6 +7,9 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
 const FEE: u64 = 3_500_000;
+// Two markers and 30 signature fees leave a 168,240-lamport
+// completion allowance. No publication account for a full exit.
+const EXIT_CAPS: [u64; 3] = [40_000, 120_000, 1_700_000];
 type Invoice = [u8; 169];
 
 fn decode(s: &str) -> Vec<u8> {
@@ -84,10 +87,10 @@ fn order(
     let s = vault
         .snapshot(64, |key| vm.get_account(&key).map(|a| (a.owner, a.data)))
         .unwrap();
-    let fee = if payee.is_some() || exit.is_some() {
+    let fee = if payee.is_some() {
         FEE
     } else {
-        0
+        exit.map_or(0, |q| q.fee.total)
     };
     let terms = exit
         .map(|q| {
@@ -152,6 +155,22 @@ pub(super) fn exercise(paid_exits: bool) {
         sponsor: sponsor.pubkey(),
         writer: writer.pubkey(),
     };
+    // Both exits ask to keep at least gross minus 2,000,000. Reuse the
+    // SDK's checked price interval before any user generates a proof.
+    let exit_fee = if paid_exits {
+        *exit_range(
+            quote.capital_bps,
+            quote.upload_bps,
+            EXIT_CAPS,
+            43_000_000,
+            41_000_000,
+        )
+        .expect("no affordable exit")
+        .start()
+    } else {
+        0
+    };
+    assert_eq!(exit_fee, if paid_exits { 2_000_000 } else { 0 });
     let pot = quote.destination(verifier).unwrap();
     let bob_exit = Keypair::new().pubkey();
     let carol_exit = Keypair::new().pubkey();
@@ -195,7 +214,10 @@ pub(super) fn exercise(paid_exits: bool) {
         };
         let start = snapshot(&vm);
         let exit = (paid_exits && output.is_none()).then(|| RowExitQuote {
-            fee: quote,
+            fee: RowFeeQuote {
+                total: exit_fee,
+                ..quote
+            },
             recipient: dest,
             gross,
         });
@@ -235,12 +257,10 @@ pub(super) fn exercise(paid_exits: bool) {
                 .check_send(&stage, &statement, capsule.as_ref())
                 .unwrap();
         } else if let Some(q) = exit {
-            // Conservative quote includes the legacy publication budget.
-            let costs = [5_000, 21 * 5_000, 2_926_080 + 30 * 5_000];
-            let floor = q.gross - FEE;
-            assert!(q.covers(costs, floor));
-            assert!(!q.covers(costs, floor + 1));
-            assert!(!q.covers([5_000, 21 * 5_000, 3_220_001], floor));
+            let floor = q.gross - 2_000_000;
+            assert!(q.covers(EXIT_CAPS, floor));
+            assert!(!q.covers(EXIT_CAPS, floor + 1));
+            assert!(!q.covers([40_000, 120_000, 1_840_001], floor));
             q.check(&stage, &statement).unwrap();
             let mut changed = q;
             changed.fee.upload_bps += 1;
@@ -442,7 +462,7 @@ pub(super) fn exercise(paid_exits: bool) {
             .map(|a| vm.get_balance(&a.pubkey).unwrap())
             .sum();
         let [s, w, k] = if output.is_some() || exit.is_some() {
-            quote.shares().unwrap()
+            exit.map_or(quote, |q| q.fee).shares().unwrap()
         } else {
             [0; 3]
         };
@@ -468,7 +488,6 @@ pub(super) fn exercise(paid_exits: bool) {
             raw.len() - 384
         );
     }
-    let exit_fee = if paid_exits { FEE } else { 0 };
     assert_eq!(vm.get_balance(&bob_exit), Some(46_500_000 - exit_fee));
     assert_eq!(vm.get_balance(&carol_exit), Some(43_000_000 - exit_fee));
     assert_eq!(all_nfs.len(), 10);

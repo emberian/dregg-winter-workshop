@@ -168,3 +168,9 @@ The sponsor supplied the prefix evidence with no re-upload by Alice.
 |---|---:|---:|
 | Old Alice, fresh Bob | 2,292 | 503,158 |
 | Fresh Alice, old Bob | 2,292 | 502,842 |
+
+A further signed run aged both legs. A shared historical root required
+one witness and 2,292 signed bytes at 504,189 CU. Two distinct historical
+roots required two witnesses and 3,484 signed bytes at 649,755 CU.
+Both cases completed in a single opcode 115 packet. No wallet supplied
+a replacement proof merely because the root left the ring.

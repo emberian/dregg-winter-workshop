@@ -144,7 +144,7 @@ fn browser_rows() {
     replay("ROW_STANDARD", Schedule::Standard128);
 }
 
-use dreggference_sdk::pool_tab::row::{RowExitQuote, RowFeeQuote, RowVault};
+use dreggference_sdk::pool_tab::row::{market::exit_range, RowExitQuote, RowFeeQuote, RowVault};
 use dsig_solana_wire::row_vault as v;
 
 fn hex(b: &[u8]) -> String {

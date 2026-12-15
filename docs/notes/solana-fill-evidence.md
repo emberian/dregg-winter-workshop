@@ -71,7 +71,7 @@ record. The validator checks the entire sequence atomically.
 
 | Opcode | Accounts in order | Result |
 |---|---|---|
-| 1 followed by the fill witness | Read-only checkpoint, writable zeroed record | `DRGXCR01` + Spine scope + target scope + singleton leaf hash |
+| 1 followed by the fill witness | Read-only checkpoint, writable zeroed record | `DRGXC101` + Spine scope + actual amount (u128 BE) + 16 zero bytes + singleton leaf hash |
 | 2 followed by the gap witness | Read-only checkpoint, writable zeroed record | `DRGXCA01` + Spine scope + intent ID + execution block hash |
 | 3 alone | Writable signing record, writable refund recipient | Close record and return its lamports |
 
@@ -79,9 +79,10 @@ The EVM note root, execution block hash and Spine outbox root serve
 different purposes. Only the singleton outbox root in a positive record
 can satisfy the current origin claim. The origin derives the same leaf
 from its funded terms, the checked timestamp and the full payee address.
-A relay can require a negative before proposing recovery,
-but the current origin program permits timer-only recovery by another
-operator. Neither witness establishes consensus, canonicality, data
+The leaf binds the target scope. The adapter reuses that space for the
+actual delivery. A strict reservation requires the absence record for
+refund, while a challenge reservation permits timer-only recovery. See
+[the two rules and liveness assumptions](solana-origin.md#who-bears-the-risk-of-missing-evidence). Neither witness establishes consensus, canonicality, data
 availability, adapter publication or timely inclusion of the Solana
 transaction. The two successful test branches are alternative local forks.
 

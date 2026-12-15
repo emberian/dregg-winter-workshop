@@ -157,6 +157,12 @@ confirmation can roll back. It does not establish remote finality.
 
 ## Local measurements
 
+After 208 unrelated deposits evicted the original root, the same
+collection proof settled with the refreshed suffix in a 1,823-byte
+packet at 591,882 CU. The final crank and opcode 102 stayed together.
+The ordinary packet in that run took 631 bytes and 449,719 CU. The
+208 deposits were a separate stress control.
+
 ### Current D12 packet schedule
 
 A fresh Everyday80 D12 job uses the 8,192-byte shared prefix in
