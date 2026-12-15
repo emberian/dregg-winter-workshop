@@ -642,13 +642,6 @@ impl SemEffect {
         }
     }
 
-    /// The oracle values of a disabled effect.
-    fn disabled(&self, words: &[u64]) -> Vec<u64> {
-        match self {
-            SemEffect::Call(p) => vec![0, words[p.fuel_in_word], 0],
-            _ => vec![0; self.oracles().len()],
-        }
-    }
 }
 
 /// The outputs of an aligned hash on its inputs: the one-block sponge (8 words in, 4 out) or the
@@ -759,6 +752,10 @@ pub struct SemRegion {
     /// Word indices fed as inputs to `jit.eval_batch`: `[en, arg0, arg1, fuel_in]`, the carried
     /// inputs, then every effect's oracle words in program order.
     jit_inputs: Vec<usize>,
+    /// Each effect's oracle outputs are a contiguous slice of jit_inputs.
+    oracle_offsets: Vec<usize>,
+    /// Absolute end of the execution-only prefix of each JIT stage.
+    execution_ends: Vec<usize>,
     /// The `en = 0` padding lane's inputs.
     pad_jit_inputs: Vec<u64>,
 }
@@ -780,7 +777,7 @@ impl SemRegion {
     ) -> Result<Vec<u64>, SemVmError> {
         let mut words = self.lane_start(inputs);
         let mut stage = 0;
-        while let Some(call) = self.lane_advance(&mut words, &mut stage, &mut perform)? {
+        while let Some(call) = self.lane_advance::<false>(&mut words, &mut stage, &mut perform)? {
             let vals = perform(&self.effects[call], &words)?;
             self.lane_resume(&mut words, &mut stage, &vals);
         }
@@ -802,14 +799,18 @@ impl SemRegion {
     /// field rows natively and every other enabled effect but a call with `perform`, until an
     /// enabled call is due (returns its effect index; the stage's rows are solved) or the lane
     /// ends (returns `None`).
-    fn lane_advance(
+    fn lane_advance<const EXECUTION_ONLY: bool>(
         &self,
         words: &mut [u64],
         stage: &mut usize,
         perform: &mut impl FnMut(&SemEffect, &[u64]) -> Result<Vec<u64>, SemVmError>,
     ) -> Result<Option<usize>, SemVmError> {
         loop {
-            self.jit.eval_stage(*stage, words);
+            if EXECUTION_ONLY {
+                self.jit.eval_prefix(*stage, self.execution_ends[*stage], words);
+            } else {
+                self.jit.eval_stage(*stage, words);
+            }
             let Some(eff) = self.effects.get(*stage) else { return Ok(None) };
             let vals = if let SemEffect::Field { row, .. } = eff {
                 self.field_value(*row, words)?
@@ -821,7 +822,13 @@ impl SemRegion {
                 }
                 perform(eff, words)?
             } else {
-                eff.disabled(words)
+                // The lane starts zeroed. compile_staged guarantees that each
+                // oracle is a fresh input. Only a disabled call forwards fuel.
+                if let SemEffect::Call(p) = eff {
+                    words[p.fuel_out_word] = words[p.fuel_in_word];
+                }
+                *stage += 1;
+                continue;
             };
             self.lane_resume(words, stage, &vals);
         }
@@ -829,7 +836,9 @@ impl SemRegion {
 
     /// Write the oracle values of the effect at `stage` and move to the next stage.
     fn lane_resume(&self, words: &mut [u64], stage: &mut usize, vals: &[u64]) {
-        for (w, &v) in self.effects[*stage].oracles().into_iter().zip(vals) {
+        let outputs = &self.jit_inputs[self.oracle_offsets[*stage]..self.oracle_offsets[*stage + 1]];
+        debug_assert_eq!(outputs.len(), vals.len());
+        for (&w, &v) in outputs.iter().zip(vals) {
             words[w] = v;
         }
         *stage += 1;
@@ -2242,8 +2251,13 @@ impl SemVmProgram {
                 }
                 (0..wc).filter(|&w| !used[w]).collect()
             };
-            let jit = CompiledWordWitness::compile_staged(&system, &stages, &need_refs, &zeros)
+            let mut jit = CompiledWordWitness::compile_staged(&system, &stages, &need_refs, &zeros)
                 .map_err(|e| SemVmError::InvalidProgram(format!("region '{name}' witness schedule: {e:?}")))?;
+            let execution_ends = jit.execution_prefixes(record.iter().chain(needs.iter().flatten()).copied());
+            let oracle_offsets = stages.iter().scan(0, |end, s| {
+                *end += s.len();
+                Some(*end)
+            }).collect();
             let jit_inputs: Vec<usize> = stages.concat();
 
             let mut region = SemRegion {
@@ -2272,6 +2286,8 @@ impl SemVmProgram {
                 muls,
                 field,
                 jit_inputs,
+                oracle_offsets,
+                execution_ends,
                 pad_jit_inputs: Vec::new(),
             };
             // The padding lane: `en = 0` disables every effect but a multiplication.
@@ -2694,7 +2710,7 @@ impl SemVmProgram {
             let top = stack.last_mut().expect("an activation is running");
             let (region, mut stage, row, reader) = (top.region, top.stage, top.row, top.region_id);
             let mut read = false;
-            let due = region.lane_advance(&mut top.words, &mut stage, &mut |eff, words| {
+            let due = region.lane_advance::<true>(&mut top.words, &mut stage, &mut |eff, words| {
                 read |= matches!(eff, SemEffect::Look(_) | SemEffect::TableRead(_));
                 self.perform(eff, words, row, reader, st)
             })?;
@@ -6881,6 +6897,39 @@ mod tests {
     /// The call effects of a region, in program order.
     fn subcalls(r: &SemRegion) -> Vec<SubcallPort> {
         r.effects.iter().filter_map(|e| if let SemEffect::Call(p) = e { Some(p.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn execution_prefixes_preserve_observables() {
+        for prog in [crate::zolean::zklean_semvm_program(), crate::zolean::zkhol_semvm_program()] {
+            let mut kept = 0;
+            let mut total = 0;
+            for r in prog.regions() {
+                let mut full = vec![0; r.system.word_count];
+                let mut live = full.clone();
+                for (j, &word) in r.jit_inputs.iter().enumerate() {
+                    full[word] = (j as u64 + 1).wrapping_mul(0x9e3779b97f4a7c15);
+                    live[word] = full[word];
+                }
+                for (stage, &end) in r.execution_ends.iter().enumerate() {
+                    r.jit.eval_stage(stage, &mut full);
+                    r.jit.eval_prefix(stage, end, &mut live);
+                    if let Some(e) = r.effects.get(stage) {
+                        for w in e.inputs() {
+                            assert_eq!(live[w], full[w], "{} stage {stage} word {w}", r.name);
+                        }
+                    }
+                }
+                for &w in &r.record {
+                    assert_eq!(live[w], full[w], "{} record word {w}", r.name);
+                }
+                assert!(r.system.eval_check(&r.jit.eval_1_vec(&r.pad_jit_inputs)));
+                kept += r.jit.prefix_step_count(&r.execution_ends);
+                total += r.jit.num_steps();
+            }
+            eprintln!("{}: {kept}/{total} scalar steps across regions", prog.name);
+            assert!(kept <= total);
+        }
     }
 
     #[test]
