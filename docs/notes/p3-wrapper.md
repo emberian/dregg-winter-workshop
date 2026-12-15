@@ -43,3 +43,39 @@ python3 -B dreggference/scripts/p3_wrapper.py --reduce --sweep \
 ```
 
 Omit `--sweep` to test only the three-fixture control schedule. Supply each additional capture directory as another positional argument. The driver compiles its own kernel with one codegen unit and reuses the Plonky3 libraries.
+
+## Inputs for Lean and the EVM
+
+The product kernel supports two fixture sources at a fixed shape. The browser route replays the packet and the exact optimized bank graph. The generic route takes an independently prepared public subject and a list of 1 to 8,192 product rows. Both use the same 8,192-row table, log inverse rate 5, folding 4 and first reduction 2. Use `P3_KERNEL` to build the small driver once and reuse that same executable. Change the path for a new driver or Plonky3 revision.
+
+```sh
+work=$(mktemp -d)
+export RUSTUP_TOOLCHAIN=nightly RAYON_NUM_THREADS=2 DSIG_THREADS=2
+export P3_KERNEL="$work/product-kernel"
+driver=dreggference/scripts/p3_wrapper.py
+P3_EXPORT="$work/wallet" python3 -B "$driver" --reduce \
+    --rlib "$P3"/target/release/deps/libp3_binary_field-*.rlib /tmp/dww-row-transfer
+
+P3_PRODUCT_ROWS="$work/wallet/products.bin" P3_PACKET="$work/wallet/packet.bin" \
+    P3_EXPORT="$work/replay" python3 -B "$driver"
+diff -rq "$work/wallet" "$work/replay"
+```
+
+Each input row has 15 little-endian u64 limbs in A, B, C order, five limbs per GF320 element. The driver checks C = A × B before committing the supplied rows and adds its own zero column and rows. The transfer reproduced byte-for-byte through the generic path. Changing the last byte of the first product was refused.
+
+The shared transcript uses the original `JSP2/public-products/control/v1` tag. The public subject for another application must bind its own application identity, expected program, statement and layout, including the intended unpadded row count. The product check alone does not enforce this binding or prove that the application emitted those rows. The generic input is a laboratory test, with no authorization to apply a payment or admit a theorem.
+
+| Export | Encoding and checked transfer shape |
+|---|---|
+| `packet.bin` | 77,072 original public proof bytes for the wallet. Generic subjects use the supplied bytes verbatim. |
+| `root.bin` | Postcard vector of one digest, 0x01 followed by 32 bytes |
+| `sumcheck.bin` | 13 triples in constant, quadratic, cubic order followed by 15 endpoints, 1,296 bytes |
+| `point.bin` | 13 row challenges in reverse order followed by four column challenges in reverse order, 408 bytes |
+| `value.bin` | One mixed evaluation, 24 bytes |
+| `opening.bin` | 68,892 original postcard bytes, verified after decoding |
+| `opening.json`, `shape.json` | Exact serialization for inspection and shape summary. Parse u64 values with an integer-preserving decoder. |
+| `tensor.bin`, `final-poly.bin` | 192 GF64 limbs and 32 GF192 elements, respectively |
+| `pcs-sumcheck0.bin` through `pcs-sumcheck3.bin` | Pairs of GF192 elements in 4, 4, 4 and 5 rounds |
+| `treeN-root.bin`, `treeN-rows.bin`, `treeN-siblings.bin`, `treeN-ood.bin` | Raw cap bytes, opened rows, compact sibling hashes and out-of-domain answers for N = 0, 1, 2 |
+
+Outside postcard and JSON, field values are consecutive little-endian limbs, three per GF192 element. The trees have depths 18, 16 and 15 with one 32-byte cap digest each. This transfer opens 43 rows of 128 bytes, then 31 and 22 rows of 384 bytes. The corresponding multiproofs have 530, 326 and 226 sibling hashes. The verifier must reconstruct query positions from its own transcript. Neither the split files nor a prover-supplied list of positions substitutes for that step.

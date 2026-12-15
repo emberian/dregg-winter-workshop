@@ -80,8 +80,39 @@ fn verify(beta: F, point: &[F], mut state: [u8; 32], proof: &[[F; 3]], open: &Ro
     eq * residual(open, beta, true) == s
 }
 
+fn field_bytes<'a>(values: impl IntoIterator<Item = &'a F>) -> Vec<u8> {
+    values
+        .into_iter()
+        .flat_map(|x| {
+            x.coefficients()
+                .into_iter()
+                .flat_map(|y| y.to_bits().to_le_bytes())
+        })
+        .collect()
+}
+
+fn run(rows: &[[K; 15]], packet: &[u8]) {
+    assert!(!rows.is_empty());
+    if std::env::var_os("P3_EXPORT").is_some() {
+        assert!(rows.len() <= 8192, "fixture has more than 8192 products");
+        check(rows, packet, 5, 4);
+        return;
+    }
+    check(rows, packet, 2, 4);
+    if std::env::args().any(|x| x == "--sweep") {
+        for (rate, fold) in [(2, 3), (3, 3), (3, 4), (4, 4), (4, 3), (5, 4)] {
+            check(rows, packet, rate, fold)
+        }
+    }
+}
+
 fn check(rows: &[[K; 15]], packet: &[u8], rate: usize, fold: usize) {
-    let n = rows.len().next_power_of_two();
+    let exporting = std::env::var_os("P3_EXPORT");
+    let n = if exporting.is_some() {
+        8192
+    } else {
+        rows.len().next_power_of_two()
+    };
     let mut words = vec![0u64; n * 16];
     for (i, x) in rows.iter().enumerate() {
         for j in 0..15 {
@@ -98,7 +129,7 @@ fn check(rows: &[[K; 15]], packet: &[u8], rate: usize, fold: usize) {
         commitment_ood: true,
     };
     let Ok(pcs) = keccak64::witness_commitment(n.ilog2() as usize + 10, &params, 1) else {
-        assert!(rate != 2 || fold != 4);
+        assert!(exporting.is_none() && (rate != 2 || fold != 4));
         println!("rate={rate} fold={fold} refused by PCS");
         return;
     };
@@ -213,6 +244,29 @@ fn check(rows: &[[K; 15]], packet: &[u8], rate: usize, fold: usize) {
     assert!(verify_pcs(&claim));
     claim.value += I;
     assert!(!verify_pcs(&claim));
+    claim.value += I;
+    if let Some(path) = exporting {
+        assert_eq!((rate, fold, n, root_bytes.len()), (5, 4, 8192, 33));
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(&path).unwrap();
+        let put = |name: &str, b: &[u8]| std::fs::write(path.join(name), b).unwrap();
+        let sumcheck = field_bytes(proof.iter().flatten().chain(opening.iter()));
+        let high = field_bytes(claim.opening.high.as_slice());
+        assert_eq!((sumcheck.len(), high.len()), (1296, 408));
+        put("packet.bin", packet);
+        put("root.bin", &root_bytes);
+        put("sumcheck.bin", &sumcheck);
+        put("point.bin", &high);
+        put("value.bin", &field_bytes([&claim.value]));
+        put("opening.bin", &bytes);
+        put("opening.json", &serde_json::to_vec(&decoded).unwrap());
+        let table: Vec<_> = rows
+            .iter()
+            .flatten()
+            .flat_map(|x| x.to_bits().to_le_bytes())
+            .collect();
+        put("products.bin", &table);
+    }
     let zeros = bytes.iter().filter(|&&v| v == 0).count();
     println!(
         "rate={rate} fold={fold} WHIR proof={} B zeros={zeros} commitment={} B PCS-only calldata floor={}",
@@ -240,6 +294,25 @@ fn pair(raw: &[u8]) -> [u8; 64] {
 }
 
 fn main() {
+    if let Some(filename) = std::env::var_os("P3_PRODUCT_ROWS") {
+        let packet =
+            std::fs::read(std::env::var_os("P3_PACKET").expect("P3_PACKET required")).unwrap();
+        let raw = std::fs::read(filename).unwrap();
+        assert!(raw.len() % 120 == 0 && (120..=8192 * 120).contains(&raw.len()));
+        let rows: Vec<[K; 15]> = raw
+            .chunks_exact(120)
+            .map(|chunk| {
+                let row = std::array::from_fn(|i| {
+                    K::from_le_bytes(chunk[i * 8..][..8].try_into().unwrap())
+                });
+                assert_eq!(&product(&row[..5], &row[5..10], O), &row[10..]);
+                row
+            })
+            .collect();
+        run(&rows, &packet);
+        return;
+    }
+
     let mut data = Vec::new();
     io::stdin().read_to_end(&mut data).unwrap();
     let mut input = data.as_slice();
@@ -316,10 +389,5 @@ fn main() {
         "prefix={keccaks} bank={} permutations, 2890 terms matched",
         2 * (1 + bind.len() / 136) + 2
     );
-    check(&table, proof, 2, 4);
-    if std::env::args().any(|x| x == "--sweep") {
-        for (rate, fold) in [(2, 3), (3, 3), (3, 4), (4, 4), (4, 3), (5, 4)] {
-            check(&table, proof, rate, fold)
-        }
-    }
+    run(&table, proof);
 }
