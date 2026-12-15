@@ -3,12 +3,13 @@
 //! checks the funded leaf and the directory again before starting service.
 //! One trusted private queue per operator. Protect against rollback. This
 //! cannot force a dishonest operator to use only one queue or to serve.
+//! Retain Queue::snapshot_pin in independent operator custody after each
+//! durable mutation, before releasing its result. Use Queue::resume_pinned
+//! when the local snapshot could have been rolled back.
 use super::{Award, Bidder, Digest, FullPassTender, SignedOffer, WorkerClusterDirectory};
 use crate::{paid_service::LiveLease, receipt_pq::ReceiptPqKey};
 use dreggference_wire::{
-    mldsa44::{mldsa44_verify, MLDSA44_SIG_LEN},
-    pool5_payword::{Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS},
-    receipt::sha256,
+    mldsa44::mldsa44_verify, pool5_payword::Pool5PayWordChannelTerms, receipt::sha256,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -18,9 +19,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-const DOMAIN: &[u8] = b"dreggference/full-pass/capacity/v1";
-/// Detached signature over the reservation reconstructed by each side.
-pub type Acceptance = [u8; MLDSA44_SIG_LEN];
+pub use dreggference_sdk::provider_market::Acceptance;
+use dreggference_sdk::provider_market::{Reservation, RESERVATION_DOMAIN as DOMAIN};
 
 /// The proposed channel commitment is known before funding. Never send
 /// payer custody material to either the directory or the operator.
@@ -45,15 +45,16 @@ pub struct Observation<'a> {
 }
 
 impl Proposal<'_> {
-    fn checked(&self, obs: Observation<'_>) -> Result<Digest, String> {
+    fn checked(&self, obs: Observation<'_>, hold_slot: u64) -> Result<Digest, String> {
         let t = self.tender;
         let now = obs.slot;
         let req = t.request();
-        if now < t.invited_at
-            || now >= self.activate_before
-            || self.activate_before > req.deadline
+        // Recovery replays the actual activation slot recorded in the
+        // queue. The roster, bank and service deadline still use today's slot.
+        if hold_slot < t.invited_at
+            || hold_slot > now
+            || now >= req.deadline
             || self.award.plan.request != req
-            || self.leaf == [0; 32]
         {
             return Err("invalid or expired reservation".into());
         }
@@ -76,52 +77,26 @@ impl Proposal<'_> {
             .find(|p| p.key_hash == lease.key_hash)
             .ok_or("unknown worker key")?;
         let route = &roster.routes[&lease.key_hash];
-        self.offer
-            .verify(&req, *pin, now)
-            .map_err(|e| e.to_string())?;
-        let ask = self.offer.offer;
-        let terms = self.terms;
-        let duration = u64::from(lease.ticks)
-            .checked_mul(ask.slots_per_tick)
-            .ok_or("duration overflow")?;
-        let finish = ask
-            .ready_at
-            .max(self.activate_before - 1)
-            .checked_add(duration)
-            .ok_or("finish overflow")?;
-        if self.award.routes.get(self.lease_index) != Some(route)
-            || lease.payee != pin.payee
-            || lease.unit_price != ask.unit_price
-            || lease.ticks == 0
-            || lease.ticks > ask.capacity
-            || lease.ticks as usize > POOL5_PAYWORD_DEFAULT_MAX_STEPS
-            || lease.unit_price.checked_mul(u64::from(lease.ticks)) != Some(lease.reserved)
-            || finish > lease.finish_by
-            || lease.finish_by >= req.deadline
-            || terms.pay_root == [0; 32]
-            || terms.max_ticks != u64::from(lease.ticks)
-            || terms.unit_price != ask.unit_price
-            || terms.expiry_slot != req.deadline
-            || terms.payee_owner_root != pin.payee
-            || terms.payer_refund_owner_root != req.buyer
-        {
-            return Err("reservation differs from award or cannot finish in time".into());
+        if self.award.routes.get(self.lease_index) != Some(route) || lease.payee != pin.payee {
+            return Err("reservation differs from approved route".into());
         }
-        Ok(sha256(&[
-            DOMAIN,
-            &self.offer.to_bytes(),
-            &route.operator,
-            &terms.app_tag(),
-            &self.leaf,
-            &lease.finish_by.to_le_bytes(),
-            &self.activate_before.to_le_bytes(),
-        ]))
+        let reservation = Reservation {
+            operator: route.operator,
+            offer: self.offer,
+            terms: self.terms,
+            leaf: self.leaf,
+            activate_before: self.activate_before,
+        };
+        self.award
+            .plan
+            .reservation_digest(self.lease_index, &reservation, hold_slot)
+            .map_err(|e| e.to_string())
     }
 
     /// Buyer-side check immediately before funding. Rebuild the proposal
     /// with the exact output commitment from the locally prepared spend.
     pub fn verify(&self, obs: Observation<'_>, receipt: &Acceptance) -> Result<Digest, String> {
-        let digest = self.checked(obs)?;
+        let digest = self.checked(obs, obs.slot)?;
         if !mldsa44_verify(&self.offer.attestation.pk, &digest, DOMAIN, receipt) {
             return Err("wrong reservation signature".into());
         }
@@ -132,7 +107,7 @@ impl Proposal<'_> {
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Held,
-    Active,
+    Active(u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -143,6 +118,9 @@ struct Entry {
     until: u64,
     deadline: u64,
     phase: Phase,
+    /// Highest locally confirmed voucher. The journal retains the preimage.
+    #[serde(default)]
+    paid: u32,
     scope: Digest,
 }
 #[derive(Serialize, Deserialize)]
@@ -158,6 +136,7 @@ struct State {
 /// Separate create and resume avoid silently resetting missing reservations.
 pub struct Queue<'a> {
     _guard: File,
+    head: std::cell::Cell<Option<Digest>>,
     path: PathBuf,
     signer: &'a ReceiptPqKey,
     capacity: usize,
@@ -194,6 +173,33 @@ impl<'a> Queue<'a> {
         q.read()?;
         Ok(q)
     }
+    /// The caller supplies the latest pin from outside this snapshot.
+    /// A mismatch may also indicate interrupted publication. Reconcile
+    /// independently instead of trusting either version and freeing capacity.
+    pub fn resume_pinned(
+        path: &Path,
+        signer: &'a ReceiptPqKey,
+        capacity: usize,
+        max_hold: u64,
+        expected: Digest,
+    ) -> Result<Self, String> {
+        let q = Self::lock(path, signer, capacity, max_hold)?;
+        q.head.set(Some(expected));
+        q.read()?;
+        Ok(q)
+    }
+
+    /// Preserve this after every successful state change. A matching digest
+    /// authenticates a snapshot only if the caller can establish freshness.
+    pub fn snapshot_pin(&self) -> Result<Digest, String> {
+        self.read()?;
+        self.head.get().ok_or("missing operator checkpoint".into())
+    }
+
+    fn pin(&self, bytes: &[u8]) -> Digest {
+        sha256(&[b"dreggference/full-pass/queue/v1", &self.owner(), bytes])
+    }
+
     fn owner(&self) -> Digest {
         sha256(&[
             DOMAIN,
@@ -223,6 +229,7 @@ impl<'a> Queue<'a> {
         guard.try_lock().map_err(|_| "queue already in use")?;
         Ok(Self {
             _guard: guard,
+            head: std::cell::Cell::new(None),
             path: path.into(),
             signer,
             capacity,
@@ -230,8 +237,13 @@ impl<'a> Queue<'a> {
         })
     }
     fn read(&self) -> Result<State, String> {
-        let f = File::open(&self.path).map_err(|e| e.to_string())?;
-        let s: State = serde_json::from_reader(f).map_err(|_| "invalid reservation snapshot")?;
+        let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
+        let pin = self.pin(&bytes);
+        if self.head.get().is_some_and(|previous| previous != pin) {
+            return Err("reservation snapshot differs from current operator pin".into());
+        }
+        let s: State =
+            serde_json::from_slice(&bytes).map_err(|_| "invalid reservation snapshot")?;
         if s.entries.len() > self.capacity
             || s.finished.len().saturating_add(s.entries.len())
                 > self.capacity.saturating_mul(RETAINED_PER_SLOT)
@@ -241,6 +253,7 @@ impl<'a> Queue<'a> {
         if s.owner != self.owner() {
             return Err("wrong queue signer or limits".into());
         }
+        self.head.set(Some(pin));
         Ok(s)
     }
     fn save(&self, s: &State, new: bool) -> std::io::Result<()> {
@@ -250,7 +263,8 @@ impl<'a> Queue<'a> {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         let mut tmp = NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(&mut tmp, s)?;
+        let bytes = serde_json::to_vec(s)?;
+        tmp.write_all(&bytes)?;
         tmp.flush()?;
         tmp.as_file().sync_all()?;
         if new {
@@ -258,7 +272,9 @@ impl<'a> Queue<'a> {
         } else {
             tmp.persist(&self.path)?;
         }
-        File::open(parent)?.sync_all()
+        File::open(parent)?.sync_all()?;
+        self.head.set(Some(self.pin(&bytes)));
+        Ok(())
     }
     fn load(&self, now: u64) -> Result<State, String> {
         let mut s = self.read()?;
@@ -268,7 +284,7 @@ impl<'a> Queue<'a> {
         s.slot = now;
         s.entries.retain(|e| match e.phase {
             Phase::Held => e.until > now,
-            Phase::Active => true,
+            Phase::Active(_) => true,
         });
         s.finished.retain(|(_, _, deadline)| *deadline > now);
         Ok(s)
@@ -284,7 +300,7 @@ impl<'a> Queue<'a> {
         if p.tender.request().deadline.saturating_sub(obs.slot) > MAX_LEASE_SLOTS {
             return Err("lease exceeds operator retention horizon".into());
         }
-        let digest = p.checked(obs)?;
+        let digest = p.checked(obs, obs.slot)?;
         if self.signer.pk() != &p.offer.attestation.pk
             || p.activate_before - obs.slot > self.max_hold
         {
@@ -322,6 +338,7 @@ impl<'a> Queue<'a> {
                     until: p.activate_before,
                     deadline: req.deadline,
                     phase: Phase::Held,
+                    paid: 0,
                 });
             }
         }
@@ -345,6 +362,44 @@ impl<'a> Queue<'a> {
         receipt: &Acceptance,
         lease: &LiveLease,
     ) -> Result<Active, String> {
+        self.activate_inner(p, obs, receipt, lease, 0)
+    }
+
+    /// Open the operator's independent journal before committing the hold.
+    /// The lock spans both the verified read and the durable queue write.
+    /// The external paid tick comes from the operator's retained record,
+    /// never from the offered lease or the candidate worker journal.
+    pub fn activate_prepared(
+        &mut self,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+        receipt: &Acceptance,
+        lease: &LiveLease,
+        journal: &Path,
+        expected_tick: u32,
+    ) -> Result<Active, String> {
+        let worker = crate::paid_service::PaidWorker::recover(
+            lease,
+            p.terms.payee_owner_root,
+            p.terms.unit_price,
+            journal,
+        )?;
+        if worker.voucher().tick != expected_tick {
+            return Err("worker journal differs from retained payment".into());
+        }
+        let result = self.activate_inner(p, obs, receipt, lease, expected_tick);
+        drop(worker);
+        result
+    }
+
+    fn activate_inner(
+        &mut self,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+        receipt: &Acceptance,
+        lease: &LiveLease,
+        paid: u32,
+    ) -> Result<Active, String> {
         let digest = p.verify(obs, receipt)?;
         let req = p.tender.request();
         if lease.reservation_binding() != (req.scope, req.asset, p.leaf, p.terms, obs.slot) {
@@ -359,10 +414,13 @@ impl<'a> Queue<'a> {
         if e.digest != digest {
             return Err("hold differs from proposal".into());
         }
-        e.phase = Phase::Active;
+        e.phase = Phase::Active(obs.slot);
+        e.paid = paid;
         let handle = Active {
             digest: e.digest,
             request: e.id,
+            paid: e.paid,
+            slot: s.slot,
             scope: e.scope,
             leaf: e.leaf,
         };
@@ -370,17 +428,65 @@ impl<'a> Queue<'a> {
         Ok(handle)
     }
 
+    /// Reconcile a resumed assignment against current directory evidence,
+    /// exact bank slot, accepted proposal and independently retained tick.
+    /// The original hold window gates activation only. An already active
+    /// worker may recover later, but the returned worker cannot generate
+    /// new work. Use the standalone collection path after service expiry.
+    pub fn recover_active(
+        &mut self,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+        expected_tick: u32,
+        lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
+    ) -> Result<crate::paid_service::PaidWorker<'static>, String> {
+        let req = p.tender.request();
+        let mut s = self.load(obs.slot)?;
+        let entry = s
+            .entries
+            .iter_mut()
+            .find(|e| e.id == req.id && e.scope == req.scope && e.leaf == p.leaf)
+            .ok_or("unknown active reservation")?;
+        let Phase::Active(activated) = entry.phase else {
+            return Err("inactive hold".into());
+        };
+        let digest = p.checked(obs, activated)?;
+        if digest != entry.digest {
+            return Err("different accepted reservation".into());
+        }
+        if expected_tick < entry.paid || u64::from(expected_tick) > p.terms.max_ticks {
+            return Err("invalid operator payment frontier".into());
+        }
+        let (lease, path) = lookup(digest)?;
+        if lease.reservation_binding() != (req.scope, req.asset, p.leaf, p.terms, obs.slot) {
+            return Err("wrong funded lease or bank slot".into());
+        }
+        let worker = crate::paid_service::PaidWorker::recover(
+            &lease,
+            p.terms.payee_owner_root,
+            p.terms.unit_price,
+            &path,
+        )?;
+        if worker.voucher().tick != expected_tick {
+            return Err("worker journal differs from retained payment".into());
+        }
+        entry.paid = expected_tick;
+        self.save(&s, false).map_err(|e| e.to_string())?;
+        Ok(worker)
+    }
+
     /// Recover outstanding handles after a process restart. Ending a worker
     /// job only frees computing capacity, never the monetary obligation.
     pub fn active(&self) -> Result<Vec<Active>, String> {
-        Ok(self
-            .read()?
-            .entries
+        let s = self.read()?;
+        Ok(s.entries
             .iter()
-            .filter(|e| e.phase == Phase::Active)
+            .filter(|e| matches!(e.phase, Phase::Active(_)))
             .map(|e| Active {
                 digest: e.digest,
                 request: e.id,
+                paid: e.paid,
+                slot: s.slot,
                 scope: e.scope,
                 leaf: e.leaf,
             })
@@ -391,7 +497,7 @@ impl<'a> Queue<'a> {
         let index = s
             .entries
             .iter()
-            .position(|e| e.digest == handle.digest && e.phase == Phase::Active)
+            .position(|e| e.digest == handle.digest && matches!(e.phase, Phase::Active(_)))
             .ok_or("unknown active reservation")?;
         let entry = s.entries.swap_remove(index);
         if now < entry.deadline {
@@ -401,6 +507,8 @@ impl<'a> Queue<'a> {
     }
 }
 pub struct Active {
+    paid: u32,
+    slot: u64,
     digest: Digest,
     request: Digest,
     scope: Digest,
@@ -418,16 +526,23 @@ impl Active {
         lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
     ) -> Result<crate::paid_service::PaidWorker<'static>, String> {
         let (lease, path) = lookup(self.record_id())?;
-        let (scope, _, leaf, terms, _) = lease.reservation_binding();
+        let (scope, _, leaf, terms, slot) = lease.reservation_binding();
+        if slot < self.slot {
+            return Err("worker opening predates active snapshot".into());
+        }
         if (scope, leaf) != (self.scope, self.leaf) {
             return Err("operator store returned another reservation".into());
         }
-        crate::paid_service::PaidWorker::recover(
+        let worker = crate::paid_service::PaidWorker::recover(
             &lease,
             terms.payee_owner_root,
             terms.unit_price,
             &path,
-        )
+        )?;
+        if worker.voucher().tick < self.paid {
+            return Err("worker journal predates recorded payment".into());
+        }
+        Ok(worker)
     }
     pub fn request_id(&self) -> Digest {
         self.request
@@ -585,6 +700,7 @@ mod tests {
         assert!(queue.reserve(&next, at(509)).is_err());
         assert!(first.verify(at(510), &ack).is_err());
         let ack = queue.reserve(&next, at(510)).unwrap();
+        let held_snapshot = std::fs::read(&file).unwrap();
         let funded = b.observed(515);
         assert!(queue
             .activate(&next, at(515), &ack, &a.observed(515))
@@ -596,6 +712,22 @@ mod tests {
         // queue snapshot. Only this store holds the opening and journal.
         use crate::bonsai_engine::meter::{WorkerJournal, WorkerMeter};
         let locator = next.verify(at(515), &ack).unwrap();
+        let hold = Reservation {
+            operator: [1; 32],
+            offer: next.offer,
+            terms: next.terms,
+            leaf: next.leaf,
+            activate_before: next.activate_before,
+        };
+        next.award
+            .plan
+            .verify_reservations(&[hold], &[ack], 515)
+            .unwrap();
+        assert!(next
+            .award
+            .plan
+            .verify_reservations(&[hold], &[ack], 520)
+            .is_err());
         let journal = dir.path().join("worker");
         let scope = b.tender.request().scope;
         let terms = b.terms;
@@ -613,6 +745,8 @@ mod tests {
         )
         .unwrap();
         #[cfg(feature = "litesvm-harness")]
+        let before_payment = std::fs::read(&journal).unwrap();
+        #[cfg(feature = "litesvm-harness")]
         {
             let model = crate::bonsai_engine::synth_bonsai_model(false, &mut 77);
             let mut generation = worker
@@ -628,15 +762,63 @@ mod tests {
         }
         let tip = worker.voucher();
         drop(worker);
-        let active = queue.activate(&next, at(515), &ack, &funded).unwrap();
+        assert!(queue
+            .activate_prepared(&next, at(515), &ack, &funded, &journal, tip.tick + 1)
+            .is_err());
+        let active = queue
+            .activate_prepared(&next, at(515), &ack, &funded, &journal, tip.tick)
+            .unwrap();
         assert_eq!(active.request_id(), [12; 32]);
         assert!(queue.activate(&next, at(515), &ack, &funded).is_err());
+        let active_pin = queue.snapshot_pin().unwrap();
         drop(queue);
-        let mut queue = Queue::resume(&file, &signer, 1, 25).unwrap();
+        let mut queue = Queue::resume_pinned(&file, &signer, 1, 25, active_pin).unwrap();
         // Expiry frees an unused hold. It never evicts an active worker.
         assert!(queue.reserve(&a.proposal(530), at(520)).is_err());
         let mut jobs = queue.active().unwrap();
         assert_eq!(jobs.len(), 1);
+        assert!(jobs[0]
+            .recover(|_| Ok((b.observed(514), journal.clone())))
+            .is_err());
+        // The activation deadline has passed. Only the existing lease
+        // can reopen and only at the current operator-observed bank.
+        assert!(queue
+            .recover_active(&first, at(520), 0, |_| panic!("wrong reservation"))
+            .is_err());
+        assert!(queue
+            .recover_active(&next, at(520), tip.tick, |_| Ok((
+                b.observed(519),
+                journal.clone()
+            )))
+            .is_err());
+        assert!(queue
+            .recover_active(&next, at(520), tip.tick + 1, |_| Ok((
+                b.observed(520),
+                journal.clone()
+            )))
+            .is_err());
+        #[cfg(feature = "litesvm-harness")]
+        {
+            assert_eq!(tip.tick, 1);
+            let stale = dir.path().join("stale-journal");
+            std::fs::write(&stale, before_payment).unwrap();
+            assert!(queue
+                .recover_active(&next, at(520), 0, |_| panic!("regressed tick"))
+                .is_err());
+            assert!(queue
+                .recover_active(&next, at(520), tip.tick, |_| Ok((b.observed(520), stale)))
+                .is_err());
+        }
+        let mut recovered = queue
+            .recover_active(&next, at(520), tip.tick, |id| {
+                assert_eq!(id, locator);
+                Ok((b.observed(520), journal.clone()))
+            })
+            .unwrap();
+        assert_eq!(recovered.voucher(), tip);
+        assert!(recovered.offer(520).is_err());
+        drop(recovered);
+        assert!(queue.reserve(&a.proposal(530), at(520)).is_err());
         assert!(jobs[0]
             .recover(|_| Ok((a.observed(520), journal.clone())))
             .is_err());
@@ -659,6 +841,21 @@ mod tests {
         drop(reopened);
         queue.finish(jobs.pop().unwrap(), 521).unwrap();
         assert!(queue.finish(active, 521).is_err());
+        assert!(queue
+            .recover_active(&next, at(522), tip.tick, |_| panic!("completed lease"))
+            .is_err());
+        let finished = std::fs::read(&file).unwrap();
+        let finished_pin = queue.snapshot_pin().unwrap();
+        assert_ne!(active_pin, finished_pin);
+        // Replacing a valid queue with its earlier image, while open
+        // or across restart, must not admit a competitor or undo a finish.
+        std::fs::write(&file, &held_snapshot).unwrap();
+        assert!(queue.reserve(&a.proposal(530), at(522)).is_err());
+        drop(queue);
+        assert!(Queue::resume_pinned(&file, &signer, 1, 25, finished_pin).is_err());
+        std::fs::write(&file, finished).unwrap();
+        assert!(Queue::resume_pinned(&file, &signer, 1, 25, active_pin).is_err());
+        let mut queue = Queue::resume_pinned(&file, &signer, 1, 25, finished_pin).unwrap();
         let compact = queue.read().unwrap();
         assert!(compact.entries.is_empty());
         assert_eq!(compact.finished.len(), 1);
