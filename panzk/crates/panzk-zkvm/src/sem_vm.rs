@@ -1811,6 +1811,7 @@ macro_rules! visit_hidden {
 }
 
 pub mod ordinals;
+pub mod successor;
 
 impl HiddenCoprocessors<'_> {
     fn mask_shapes(&self, layout: &Layout, proof: &SemVmZkProof) -> Result<Vec<Vec<Vec<usize>>>, SemVmError> {
