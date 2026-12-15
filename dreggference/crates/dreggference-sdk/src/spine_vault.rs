@@ -35,7 +35,7 @@ use solana_system_interface::program as system_program;
 
 pub use dreggference_wire::spine_vault::{AdmittedLaneVks, OutboxPayout, SpineBlock, SpineNftTree, SpineObject};
 
-use crate::scan_slash::{ix_create_scan_evidence_account, ix_init_scan_evidence, ix_write_scan_evidence};
+use crate::scan_slash::{ix_create_scan_evidence_account, ix_init_scan_evidence, writes_at};
 
 // -------------------------------------------------------------------------------------------------
 // Addresses
@@ -520,9 +520,9 @@ pub fn ix_execute_anchorcall(
     )
 }
 
-/// The transactions that stage `payload` in the fresh evidence account `evidence` (a keypair
-/// that signs the first one) owned by `owner`: create and initialize it, then one write per
-/// chunk. `rent` is the rent-exempt minimum for [`spine_evidence_account_len`].
+/// Signed v1 packet plan for a fresh evidence account. The owner pays every
+/// packet and the evidence keypair co-signs the first. Creation and initialization
+/// share the first writes. Use the rent minimum for [`spine_evidence_account_len`].
 pub fn ixs_stage_spine_evidence(
     program: &Address,
     owner: &Address,
@@ -530,11 +530,38 @@ pub fn ixs_stage_spine_evidence(
     payload: &[u8],
     rent: u64,
 ) -> Vec<Vec<Instruction>> {
-    let mut txs = vec![vec![
+    use crate::pool_tab::{zk_v1_config, SOLANA_V1_TX_MAX_BYTES};
+    use dreggference_wire::scan_slash::MAX_WRITE_CHUNK;
+    use solana_message::{v1::Message, Hash};
+
+    let mut packet = vec![
         ix_create_scan_evidence_account(program, owner, evidence, rent, spine_evidence_account_len(payload)),
         ix_init_scan_evidence(program, owner, evidence),
-    ]];
-    txs.extend(ix_write_scan_evidence(program, owner, evidence, payload).into_iter().map(|w| vec![w]));
+    ];
+    // Measure just two v1 shapes. A partial fourth write fits beside
+    // three complete writes, so cut the payload at the packet boundary
+    // before dividing each packet into contract-sized chunks.
+    let capacity = |mut ixs: Vec<Instruction>, signatures: usize| {
+        ixs.extend(writes_at(program, owner, evidence, 0, &[0; 3 * MAX_WRITE_CHUNK + 1]));
+        let msg = Message::try_compile_with_config(owner, &ixs, Hash::default(), zk_v1_config(None))
+            .expect("fixed evidence packet");
+        (SOLANA_V1_TX_MAX_BYTES + 3 * MAX_WRITE_CHUNK + 1 - (1 + msg.size() + 64 * signatures))
+            .min(4 * MAX_WRITE_CHUNK)
+    };
+    let first = capacity(packet.clone(), 2);
+    let rest = capacity(Vec::new(), 1);
+    let mut txs = Vec::new();
+    let mut offset = 0;
+    loop {
+        let end = payload.len().min(offset + if offset == 0 { first } else { rest });
+        packet.extend(writes_at(program, owner, evidence, offset, &payload[offset..end]));
+        txs.push(packet);
+        if end == payload.len() {
+            break;
+        }
+        offset = end;
+        packet = Vec::new();
+    }
     txs
 }
 

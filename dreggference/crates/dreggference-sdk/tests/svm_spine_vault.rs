@@ -20,11 +20,10 @@
 
 use std::path::PathBuf;
 
-use dreggference_sdk::ix_compute_unit_limit;
 use dreggference_sdk::pool_tab::{
-    ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_grow_stage, ix_zk_init_stage, ix_zk_init_vk,
-    ix_zk_verify_crank, ixs_zk_write_stage, ixs_zk_write_vk, pool_spend_stage_len, zk_stage_pda,
-    zk_stage_verified, zk_vk_frozen, zk_vk_pda,
+    build_zk_tx_v1, ix_zk_freeze_vk, ix_zk_verify_crank_auto, zk_stage_packets_v1,
+    zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_packets_v1, zk_vk_pda,
+    SOLANA_V1_TX_MAX_BYTES, zk_finish_stage, zk_stage_can_finish, ix_zk_close_stage,
 };
 use dreggference_sdk::spine_vault::{
     ix_assert_spine_tip, ix_challenge_spine_tip, ix_claim_zk_spine_outbox,
@@ -35,7 +34,6 @@ use dreggference_sdk::spine_vault::{
     spine_payout_nf_pda, spine_tip_pda, zk_spine_vault_pda, AdmittedLaneVks, OutboxPayout,
     SpineBlock, SpineDispute, SpineNftTree, SpineObject, SpineOutbox,
 };
-use dreggference_wire::anon_pool::{ZK_MAX_CHUNK, ZK_STAGE_PAYLOAD_OFF};
 use dreggference_wire::anon_pool::zk_public_words;
 use dreggference_wire::pool_spend::{
     pool_note, pool_spend_vk_payload, pool_spend_witness, QuadStep, SparseQuadPoolTree, POOL_QUAD_DEPTH,
@@ -73,50 +71,68 @@ fn deploy_so(name: &str) -> PathBuf {
     let dir = if name == "dsig_solana_sbf.so" {
         "../../../dsig-v2/crates/dsig-solana-sbf/target/deploy"
     } else {
-        "../../target/deploy"
+        "../dreggference-program/target/deploy"
     };
     let p = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(dir).join(name);
     assert!(p.exists(), "missing compiled SBF binary {}; build with cargo-build-sbf first", p.display());
     p
 }
 
-/// Price the whole proof stage separately from the final payout CPI.
-/// Excludes the reusable verifying key and vault setup.
-#[derive(Default)]
+#[derive(Default, Debug)]
 struct StageCost {
-    txs: u64,
+    packets: usize,
+    signed_bytes: usize,
+    max_packet: usize,
     cu: u64,
+    peak_cu: u64,
+}
+
+fn signed(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> (solana_transaction::versioned::VersionedTransaction, usize) {
+    svm.expire_blockhash();
+    let tx = build_zk_tx_v1(ixs, &payer.pubkey(), signers, svm.latest_blockhash(), Some(1_400_000)).unwrap();
+    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    assert!(bytes <= SOLANA_V1_TX_MAX_BYTES);
+    (tx, bytes)
 }
 
 impl StageCost {
-    fn send(&mut self, svm: &mut LiteSVM, ixs: &[Instruction], writer: &Keypair) {
-        self.cu += send(svm, ixs, writer, &[writer]);
-        self.txs += 1;
-    }
-
-    fn report(&self, proof_bytes: usize, stage_bytes: usize, cranks: u64, setup_cu: u64) {
-        println!("stage: proof={proof_bytes}B account={stage_bytes}B upload_and_freeze_txs={} upload_and_freeze_cu={setup_cu} cranks={cranks} crank_cu={} total_txs={} total_cu={}",
-            self.txs - cranks, self.cu - setup_cu, self.txs, self.cu);
+    fn send(&mut self, svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) {
+        let (tx, bytes) = signed(svm, ixs, payer, signers);
+        let meta = svm.send_transaction(tx)
+            .unwrap_or_else(|e| panic!("packet {} failed: {:?}\n{}", self.packets, e.err, e.meta.logs.join("\n")));
+        self.signed_bytes += bytes;
+        self.max_packet = self.max_packet.max(bytes);
+        self.packets += 1;
+        self.cu += meta.compute_units_consumed;
+        self.peak_cu = self.peak_cu.max(meta.compute_units_consumed);
     }
 }
 
 fn send(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> u64 {
-    svm.expire_blockhash();
-    let bh = svm.latest_blockhash();
-    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
-        .expect("build_zk_tx_auto");
-    svm.send_transaction(tx)
-        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")))
-        .compute_units_consumed
+    let mut cost = StageCost::default();
+    cost.send(svm, ixs, payer, signers);
+    cost.cu
 }
 
 fn send_err(svm: &mut LiteSVM, ixs: &[Instruction], payer: &Keypair, signers: &[&Keypair]) -> String {
-    svm.expire_blockhash();
-    let bh = svm.latest_blockhash();
-    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
-        .expect("build_zk_tx_auto");
+    let (tx, _) = signed(svm, ixs, payer, signers);
     let failed = svm.send_transaction(tx).expect_err("expected the transaction to fail");
     format!("{:?}\n{}", failed.err, failed.meta.logs.join("\n"))
+}
+
+fn freeze_vk(svm: &mut LiteSVM, verifier: &Address, writer: &Keypair, salt: [u8;32], payload: &[u8]) -> Address {
+    let mut cost = StageCost::default();
+    let vk = zk_vk_pda(verifier, &writer.pubkey(), &salt);
+    for packet in zk_vk_packets_v1(verifier, &writer.pubkey(), &salt, payload).unwrap() {
+        cost.send(svm, &packet, writer, &[writer]);
+    }
+    let uploads = cost.packets;
+    while !zk_vk_frozen(&svm.get_account(&vk).unwrap().data) {
+        assert!(cost.packets - uploads < 64);
+        cost.send(svm, &[ix_zk_freeze_vk(verifier, &writer.pubkey(), &salt)], writer, &[writer]);
+    }
+    println!("VK={} B through_first_freeze={uploads} {cost:?}", payload.len());
+    vk
 }
 
 fn expect(shown: &str, e: DreggError) {
@@ -151,11 +167,10 @@ struct Env {
     svm: LiteSVM,
     program: Address,
     verifier: Address,
-    vk: Address,
-    vk_payload: Vec<u8>,
+    vk: Option<Address>,
 }
 
-/// Both programs, and the frozen pool-spend verifying key in the verifier.
+/// Register the pool-spend key only for tests that use it.
 fn setup() -> Env {
     let mut svm = LiteSVM::new();
     let program = Address::new_unique();
@@ -163,29 +178,12 @@ fn setup() -> Env {
     let verifier = Address::new_from_array([0xE7; 32]);
     svm.add_program_from_file(verifier, deploy_so("dsig_solana_sbf.so")).unwrap();
     warp(&mut svm, 100);
-
-    let writer = funded(&mut svm, 20);
-    let vk_payload = pool_spend_vk_payload(POOL_SPEND_WPRG);
-    let salt = [0x5A; 32];
-    let vk = zk_vk_pda(&verifier, &writer.pubkey(), &salt);
-    send(&mut svm, &[ix_zk_init_vk(&verifier, &writer.pubkey(), &salt, vk_payload.len() as u32)], &writer, &[&writer]);
-    for ix in ixs_zk_write_vk(&verifier, &writer.pubkey(), &salt, &vk_payload) {
-        send(&mut svm, &[ix], &writer, &[&writer]);
-    }
-    for _ in 0..8 {
-        if zk_vk_frozen(&svm.get_account(&vk).unwrap().data) {
-            break;
-        }
-        let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(&verifier, &writer.pubkey(), &salt)];
-        send(&mut svm, &ixs, &writer, &[&writer]);
-    }
-    assert!(zk_vk_frozen(&svm.get_account(&vk).unwrap().data));
-    Env { svm, program, verifier, vk, vk_payload }
+    Env { svm, program, verifier, vk: None }
 }
 
 impl Env {
     /// Prove `(witness, public_words)` under the pool-spend circuit, stage the proof as `writer`
-    /// and crank it to verified. The stage's statements root must be `statements_root`.
+    /// and crank to the final check. The stage's statements root must be `statements_root`.
     fn prove_and_stage(
         &mut self,
         writer: &Keypair,
@@ -194,35 +192,44 @@ impl Env {
         public_words: &[(u16, u64)],
         statements_root: [u8; 32],
     ) -> Address {
-        let proved = dsig_solana_sbf::prover::prove_solana_slab(&self.vk_payload, witness, public_words, &[0x59; 32]);
+        let payload = pool_spend_vk_payload(POOL_SPEND_WPRG);
+        let vk = *self.vk.get_or_insert_with(|| {
+            let registrar = funded(&mut self.svm, 20);
+            freeze_vk(&mut self.svm, &self.verifier, &registrar, [0x5A; 32], &payload)
+        });
+        let proved = dsig_solana_sbf::prover::prove_solana_slab(&payload, witness, public_words, &salt);
         assert_eq!(proved.vk_digest, POOL_SPEND_VK_DIGEST);
         assert_eq!(proved.statements_root, statements_root);
-        let proof = proved.proof_bytes;
-        let (v, w) = (self.verifier, writer.pubkey());
-        let stage = zk_stage_pda(&v, &w, &salt);
-        let len = |svm: &LiteSVM| svm.get_account(&stage).map_or(0, |a| a.data.len());
-        let mut cost = StageCost::default();
-        cost.send(&mut self.svm, &[ix_zk_init_stage(&v, &w, &self.vk, &salt, &statements_root, proof.len() as u32)], writer);
-        while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK {
-            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
+        self.stage_proved(writer, salt, &vk, &payload, &proved)
+    }
+
+    fn verify_separately(&mut self, stage: &Address) {
+        let data = self.svm.get_account(stage).unwrap().data;
+        if !zk_stage_verified(&data) {
+            use dsig_solana_wire::wire::{STAGE_VK_DIGEST, STAGE_VK_KEY};
+            let vk = Address::new_from_array(data[STAGE_VK_KEY..STAGE_VK_DIGEST].try_into().unwrap());
+            let crank = ix_zk_verify_crank_auto(&self.verifier, &vk, stage, &data);
+            let keeper = funded(&mut self.svm, 1);
+            send(&mut self.svm, &[crank], &keeper, &[&keeper]);
         }
-        for ix in ixs_zk_write_stage(&v, &w, &stage, &proof) {
-            cost.send(&mut self.svm, &[ix], writer);
-        }
-        while len(&self.svm) < pool_spend_stage_len(proof.len()) {
-            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
-        }
-        cost.send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, &self.vk, &stage)], writer);
-        let setup_cu = cost.cu;
-        for cranks in 0..200 {
-            if zk_stage_verified(&self.svm.get_account(&stage).unwrap().data) {
-                cost.report(proof.len(), len(&self.svm), cranks, setup_cu);
-                return stage;
-            }
-            let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_verify_crank(&v, &self.vk, &stage, 1, None)];
-            cost.send(&mut self.svm, &ixs, writer);
-        }
-        panic!("the proof did not verify within 200 cranks");
+        assert!(zk_stage_verified(&self.svm.get_account(stage).unwrap().data));
+    }
+
+    fn replay_and_reclaim(&mut self, writer: &Keypair, stage: &Address, claim: Instruction) {
+        self.verify_separately(stage);
+        let data = self.svm.get_account(stage).unwrap().data;
+        let packet = zk_finish_stage(&self.verifier, stage, &data, claim).unwrap();
+        assert_eq!(packet.len(), 1, "already verified");
+        send_err(&mut self.svm, &packet, writer, &[writer]);
+        // Rejection after the verifier CPI rolls the close back. The
+        // original writer can still reclaim the full temporary rent.
+        assert_eq!(self.svm.get_account(stage).unwrap().data, data);
+        let rent = lamports(&self.svm, stage);
+        let before = lamports(&self.svm, &writer.pubkey());
+        let close = ix_zk_close_stage(&self.verifier, &writer.pubkey(), stage);
+        send(&mut self.svm, &[close], writer, &[writer]);
+        assert!(closed(&self.svm, stage));
+        assert_eq!(lamports(&self.svm, &writer.pubkey()), before + rent - FEE);
     }
 
     fn vault(&self, vault: &Address) -> ZkSpineVault {
@@ -267,7 +274,7 @@ impl Env {
             &creator.pubkey(),
             &InitSpineVaultArgs { rules, initial_deposit: deposit_sol * SOL },
         );
-        send(&mut self.svm, &[ix_compute_unit_limit(400_000), init], &creator, &[&creator]);
+        send(&mut self.svm, &[init], &creator, &[&creator]);
         (zk_spine_vault_pda(&self.program, &rules).0, rules)
     }
 
@@ -276,13 +283,15 @@ impl Env {
         let evidence = Keypair::new();
         let rent = self.svm.minimum_balance_for_rent_exemption(spine_evidence_account_len(payload));
         let txs = ixs_stage_spine_evidence(&self.program, &owner.pubkey(), &evidence.pubkey(), payload, rent);
+        let mut cost = StageCost::default();
         for (i, ixs) in txs.iter().enumerate() {
             if i == 0 {
-                send(&mut self.svm, ixs, owner, &[owner, &evidence]);
+                cost.send(&mut self.svm, ixs, owner, &[owner, &evidence]);
             } else {
-                send(&mut self.svm, ixs, owner, &[owner]);
+                cost.send(&mut self.svm, ixs, owner, &[owner]);
             }
         }
+        println!("evidence={} B {cost:?}", payload.len());
         evidence.pubkey()
     }
 }
@@ -430,23 +439,29 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
     let stage = env.prove_and_stage(&keeper, [0x11; 32], &input.witness, &input.public_words, claim.statements_root(&program.to_bytes()));
     let verifier = env.verifier;
     let keeper_key = keeper.pubkey();
-    let claim_ix = |c: &OutboxPayoutClaim, stage: &Address| {
-        [ix_compute_unit_limit(400_000), ix_claim_zk_spine_outbox(&program, &keeper_key, stage, &verifier, c)]
+    let before_final = env.svm.get_account(&stage).unwrap().data;
+    let claim_ix = |c: &OutboxPayoutClaim| {
+        let consumer = ix_claim_zk_spine_outbox(&program, &keeper_key, &stage, &verifier, c);
+        zk_finish_stage(&verifier, &stage, &before_final, consumer).unwrap()
     };
     // The proof is for this payout only: another amount or recipient is refused, stage intact.
     for other in [
         OutboxPayoutClaim { amount_lamports: claim.amount_lamports + 1, ..claim },
         OutboxPayoutClaim { recipient: bob.to_bytes(), ..claim },
     ] {
-        expect(&send_err(&mut env.svm, &claim_ix(&other, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+        expect(&send_err(&mut env.svm, &claim_ix(&other), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
     }
     // An outbox root the vault never finalized is refused before the verifier is touched.
     let unknown = OutboxPayoutClaim { outbox_root: [0x99; 32], ..claim };
-    expect(&send_err(&mut env.svm, &claim_ix(&unknown, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
-    assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data));
-
+    expect(&send_err(&mut env.svm, &claim_ix(&unknown), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+    assert_eq!(env.svm.get_account(&stage).unwrap().data, before_final);
     let vault_before = lamports(&env.svm, &vault);
-    let claim_cu = send(&mut env.svm, &claim_ix(&claim, &stage), &keeper, &[&keeper]);
+    let packet = claim_ix(&claim);
+    assert_eq!(packet.len(), 2, "final verification and CPI share a packet");
+    let mut claim_cost = StageCost::default();
+    claim_cost.send(&mut env.svm, &packet, &keeper, &[&keeper]);
+    let claim_cu = claim_cost.cu;
+    println!("final crank + claim: {claim_cost:?}");
     println!("CU[claim_zk_spine_outbox, receipt by CPI]: {claim_cu}");
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(lamports(&env.svm, &vault), vault_before - 1_250_000_000);
@@ -459,7 +474,8 @@ fn keyless_vault_funds_finalizes_a_tip_and_pays_a_proven_outbox_payout_once() {
 
     // A second, freshly verified proof of the same payout pays nothing.
     let stage2 = env.prove_and_stage(&keeper, [0x12; 32], &input.witness, &input.public_words, claim.statements_root(&program.to_bytes()));
-    send_err(&mut env.svm, &claim_ix(&claim, &stage2), &keeper, &[&keeper]);
+    let replay = ix_claim_zk_spine_outbox(&program, &keeper_key, &stage2, &verifier, &claim);
+    env.replay_and_reclaim(&keeper, &stage2, replay);
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(env.vault(&vault).outbox_liability, 500_000_000);
 }
@@ -535,31 +551,32 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     let mut tampered = block.header_fold_evidence();
     tampered[224] ^= 1;
     let bad_ev = env.stage_evidence(&asserter, &tampered);
-    let e = send_err(&mut env.svm, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(0), &bad_ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(0), &bad_ev)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
     let fold_ev = env.stage_evidence(&asserter, &block.header_fold_evidence());
     let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &dispute(2), &fold_ev)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineFaultInvalid);
-    let (fold_cu, gain) = answer(&mut env, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(0), &fold_ev)]);
+    let (fold_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(0), &fold_ev)]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_header_fold, 64 lanes]: {fold_cu}");
 
     // Fault 2: step 1's lane openings and gap witness.
     let gap_ev = env.stage_evidence(&asserter, &block.nft_gap_evidence(1));
-    let (gap_cu, gain) = answer(&mut env, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(1), &gap_ev)]);
+    let (gap_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(1), &gap_ev)]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_nft_gap, depth 32]: {gap_cu}");
 
     // Fault 3: lane 0's proof, staged by the asserter and consumed by the answer. Without the
     // key's admission path the same answer is refused and the stage stays.
     let stage = env.prove_and_stage(&asserter, [0x21; 32], &object_witness, &object_words, object_stmt);
+    env.verify_separately(&stage);
     let stage_rent = lamports(&env.svm, &stage) as i128;
     let verifier = env.verifier;
     let mut unadmitted = block.object_answer(0, &admitted());
     unadmitted.admit_path[0][0] ^= 1;
     let e = send_err(
         &mut env.svm,
-        &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &unadmitted)],
+        &[ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &unadmitted)],
         &asserter,
         &[&asserter],
     );
@@ -567,7 +584,7 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data));
     let (obj_cu, gain) = answer(
         &mut env,
-        &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &block.object_answer(0, &admitted()))],
+        &[ix_respond_spine_object_zk(&program, &a_key, &dispute(2), &stage, &verifier, &block.object_answer(0, &admitted()))],
     );
     assert_eq!(gain, bond_gain + stage_rent, "the bond, and the consumed stage's rent back");
     println!("CU[respond_spine_object_zk, receipt by CPI]: {obj_cu}");
@@ -579,13 +596,13 @@ fn an_honest_tip_answers_header_fold_gap_and_object_faults_and_takes_the_bonds()
     // Fault 4: lane 0 appends exactly its payout to the empty outbox; the seal ends on the tip's.
     // The seal's no-op evidence does not answer the paying step.
     let seal_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(63));
-    let e = send_err(&mut env.svm, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(4), &seal_ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &seal_ev)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
     let append_ev = env.stage_evidence(&asserter, &block.outbox_append_evidence(0));
-    let (append_cu, gain) = answer(&mut env, &[ix_compute_unit_limit(1_400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(4), &append_ev)]);
+    let (append_cu, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(4), &append_ev)]);
     assert_eq!(gain, bond_gain);
     println!("CU[respond_spine_outbox_append, pool rail depth 10]: {append_cu}");
-    let (_, gain) = answer(&mut env, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(5), &seal_ev)]);
+    let (_, gain) = answer(&mut env, &[ix_respond_spine_evidence(&program, &a_key, &dispute(5), &seal_ev)]);
     assert_eq!(gain, bond_gain);
 
     for (i, c) in challengers.iter().enumerate() {
@@ -633,7 +650,7 @@ fn a_tip_inflating_its_payouts_cannot_answer_and_is_slashed_ten_ninety() {
 
     // The honest lanes do not add up to the inflated total: no answer exists.
     let ev = env.stage_evidence(&asserter, &honest.header_fold_evidence());
-    let e = send_err(&mut env.svm, &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &asserter.pubkey(), &fold_d, &ev)], &asserter, &[&asserter]);
+    let e = send_err(&mut env.svm, &[ix_respond_spine_evidence(&program, &asserter.pubkey(), &fold_d, &ev)], &asserter, &[&asserter]);
     expect(&e, DreggError::SpineResponseInvalid);
 
     // Neither finalize nor slash while the answer is still due.
@@ -725,7 +742,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     // moves a full window past the answer; the gap challenge is still open.
     send(
         &mut env.svm,
-        &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(fold, &c_fold), &fold_ev)],
+        &[ix_respond_spine_evidence(&program, &a_key, &dispute(fold, &c_fold), &fold_ev)],
         &asserter,
         &[&asserter],
     );
@@ -759,7 +776,7 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
     expect(&send_err(&mut env.svm, &[finalize.clone()], &keeper, &[&keeper]), DreggError::SpineWindow);
     send(
         &mut env.svm,
-        &[ix_compute_unit_limit(400_000), ix_respond_spine_evidence(&program, &a_key, &dispute(gap, &c_gap), &gap_ev)],
+        &[ix_respond_spine_evidence(&program, &a_key, &dispute(gap, &c_gap), &gap_ev)],
         &asserter,
         &[&asserter],
     );
@@ -777,28 +794,8 @@ fn an_answer_at_the_deadline_reopens_the_window_and_other_challenges_stay_open()
 // -------------------------------------------------------------------------------------------------
 
 impl Env {
-    /// Upload `payload` as a verifying key of the verifier and freeze it (an `SLBC` key is
-    /// re-lowered on chain over several calls).
-    fn freeze_vk(&mut self, payload: &[u8], salt: [u8; 32]) -> Address {
-        let writer = funded(&mut self.svm, 40);
-        let v = self.verifier;
-        let vk = zk_vk_pda(&v, &writer.pubkey(), &salt);
-        send(&mut self.svm, &[ix_zk_init_vk(&v, &writer.pubkey(), &salt, payload.len() as u32)], &writer, &[&writer]);
-        for ix in ixs_zk_write_vk(&v, &writer.pubkey(), &salt, payload) {
-            send(&mut self.svm, &[ix], &writer, &[&writer]);
-        }
-        for _ in 0..64 {
-            if zk_vk_frozen(&self.svm.get_account(&vk).unwrap().data) {
-                return vk;
-            }
-            let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(&v, &writer.pubkey(), &salt)];
-            send(&mut self.svm, &ixs, &writer, &[&writer]);
-        }
-        panic!("the verifying key did not freeze within 64 calls");
-    }
-
     /// Stage `proved` (a proof under the frozen key `vk` with payload `vk_payload`) as `writer`
-    /// and crank it to verified.
+    /// and crank to the final check.
     fn stage_proved(
         &mut self,
         writer: &Keypair,
@@ -807,33 +804,29 @@ impl Env {
         vk_payload: &[u8],
         proved: &dsig_solana_sbf::prover::ProvedSlab,
     ) -> Address {
-        let tail = dsig_solana_sbf::wprg::VkView::parse(vk_payload).unwrap().wprg.scratch_tail_bytes();
-        let proof = &proved.proof_bytes;
+        let tier = proved.security_tier;
+        let tail = dsig_solana_sbf::wprg::VkView::parse(vk_payload).unwrap().wprg.scratch_tail_bytes_for_tier(tier);
         let (v, w) = (self.verifier, writer.pubkey());
         let stage = zk_stage_pda(&v, &w, &salt);
-        let len = |svm: &LiteSVM| svm.get_account(&stage).map_or(0, |a| a.data.len());
         let mut cost = StageCost::default();
-        cost.send(&mut self.svm, &[ix_zk_init_stage(&v, &w, vk, &salt, &proved.statements_root, proof.len() as u32)], writer);
-        while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK {
-            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
+        let packets = zk_stage_packets_v1(&v, &w, vk, &salt, &proved.statements_root, tier, &proved.proof_bytes, tail, 1).unwrap();
+        for packet in &packets {
+            cost.send(&mut self.svm, packet, writer, &[writer]);
         }
-        for ix in ixs_zk_write_stage(&v, &w, &stage, proof) {
-            cost.send(&mut self.svm, &[ix], writer);
-        }
-        while len(&self.svm) < ZK_STAGE_PAYLOAD_OFF + proof.len() + tail {
-            cost.send(&mut self.svm, &[ix_zk_grow_stage(&v, &w, &stage)], writer);
-        }
-        cost.send(&mut self.svm, &[ix_zk_freeze_stage(&v, &w, vk, &stage)], writer);
-        let setup_cu = cost.cu;
-        for cranks in 0..400 {
-            if zk_stage_verified(&self.svm.get_account(&stage).unwrap().data) {
-                cost.report(proof.len(), len(&self.svm), cranks, setup_cu);
+        let first = cost.packets;
+        // A different fee payer can continue the writer's frozen proof.
+        let keeper = funded(&mut self.svm, 1);
+        loop {
+            let account = self.svm.get_account(&stage).unwrap();
+            if zk_stage_can_finish(&account.data) {
+                println!("tier={tier} proof={} B stage={} B rent={} through_first={first} remaining={} {cost:?}",
+                    proved.proof_bytes.len(), account.data.len(), account.lamports, cost.packets - first);
                 return stage;
             }
-            let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_verify_crank(&v, vk, &stage, 1, None)];
-            cost.send(&mut self.svm, &ixs, writer);
+            assert!(cost.packets - first < 400);
+            let crank = ix_zk_verify_crank_auto(&v, vk, &stage, &account.data);
+            cost.send(&mut self.svm, &[crank], &keeper, &[&keeper]);
         }
-        panic!("the proof did not verify within 400 cranks");
     }
 }
 
@@ -849,7 +842,8 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     let program = env.program;
     let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
     assert_eq!(vk_digest, dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST);
-    let spine_vk = env.freeze_vk(&vk_payload, [0x5B; 32]);
+    let registrar = funded(&mut env.svm, 40);
+    let spine_vk = freeze_vk(&mut env.svm, &env.verifier, &registrar, [0x5B; 32], &vk_payload);
 
     let rules = SpineVaultRules {
         spine_id: [0x61; 32],
@@ -867,7 +861,7 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     };
     let creator = funded(&mut env.svm, 6);
     let init = ix_init_zk_spine_vault(&program, &creator.pubkey(), &InitSpineVaultArgs { rules, initial_deposit: 5 * SOL });
-    send(&mut env.svm, &[ix_compute_unit_limit(400_000), init], &creator, &[&creator]);
+    send(&mut env.svm, &[init], &creator, &[&creator]);
     let vault = zk_spine_vault_pda(&program, &rules).0;
     let v0 = env.vault(&vault);
 
@@ -903,8 +897,10 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     let stage = env.stage_proved(&keeper, [0x31; 32], &spine_vk, &vk_payload, &out.proved);
     let verifier = env.verifier;
     let keeper_key = keeper.pubkey();
-    let claim_ix = |c: &SpineOutboxClaim, stage: &Address| {
-        [ix_compute_unit_limit(600_000), ix_claim_zk_spine_outbox_slbc(&program, &keeper_key, stage, &verifier, c)]
+    let before_final = env.svm.get_account(&stage).unwrap().data;
+    let claim_ix = |c: &SpineOutboxClaim| {
+        let consumer = ix_claim_zk_spine_outbox_slbc(&program, &keeper_key, &stage, &verifier, c);
+        zk_finish_stage(&verifier, &stage, &before_final, consumer).unwrap()
     };
     // The proof is for this payout: another amount, recipient or nonce is another statement.
     for other in [
@@ -912,11 +908,11 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
         SpineOutboxClaim { recipient: bob.to_bytes(), ..claim },
         SpineOutboxClaim { payout_nonce: [0xB0; 32], ..claim },
     ] {
-        expect(&send_err(&mut env.svm, &claim_ix(&other, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+        expect(&send_err(&mut env.svm, &claim_ix(&other), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
     }
     // A tree root the vault never finalized.
     let unknown = SpineOutboxClaim { outbox_root: [0x99; 50], ..claim };
-    expect(&send_err(&mut env.svm, &claim_ix(&unknown, &stage), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
+    expect(&send_err(&mut env.svm, &claim_ix(&unknown), &keeper, &[&keeper]), DreggError::SpineUnprovenPayout);
     // The same payout claimed with the pool rail's body: the vault's rail fixes the body.
     let pool_rail = OutboxPayoutClaim {
         vault: claim.vault,
@@ -925,12 +921,16 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
         amount_lamports: claim.amount_lamports,
         payout_nonce: claim.payout_nonce,
     };
-    let pool_ix = [ix_compute_unit_limit(600_000), ix_claim_zk_spine_outbox(&program, &keeper_key, &stage, &verifier, &pool_rail)];
+    let pool_ix = [ix_claim_zk_spine_outbox(&program, &keeper_key, &stage, &verifier, &pool_rail)];
     expect(&send_err(&mut env.svm, &pool_ix, &keeper, &[&keeper]), DreggError::InvalidInstruction);
-    assert!(zk_stage_verified(&env.svm.get_account(&stage).unwrap().data));
-
+    assert_eq!(env.svm.get_account(&stage).unwrap().data, before_final);
     let vault_before = lamports(&env.svm, &vault);
-    let claim_cu = send(&mut env.svm, &claim_ix(&claim, &stage), &keeper, &[&keeper]);
+    let packet = claim_ix(&claim);
+    assert_eq!(packet.len(), 2, "final verification and CPI share a packet");
+    let mut claim_cost = StageCost::default();
+    claim_cost.send(&mut env.svm, &packet, &keeper, &[&keeper]);
+    let claim_cu = claim_cost.cu;
+    println!("final crank + claim: {claim_cost:?}");
     println!("CU[claim_zk_spine_outbox, prefix-spine SLBC rail]: {claim_cu}");
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(lamports(&env.svm, &vault), vault_before - 1_250_000_000);
@@ -941,7 +941,8 @@ fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_cir
     // A second, freshly verified proof of the same payout pays nothing.
     let again = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], &[0x0C; 32]).unwrap();
     let stage2 = env.stage_proved(&keeper, [0x32; 32], &spine_vk, &vk_payload, &again.proved);
-    send_err(&mut env.svm, &claim_ix(&claim, &stage2), &keeper, &[&keeper]);
+    let replay = ix_claim_zk_spine_outbox_slbc(&program, &keeper_key, &stage2, &verifier, &claim);
+    env.replay_and_reclaim(&keeper, &stage2, replay);
     assert_eq!(lamports(&env.svm, &alice), 1_250_000_000);
     assert_eq!(env.vault(&vault).outbox_liability, 500_000_000);
 }
@@ -971,19 +972,7 @@ fn a_self_keyed_self_paying_tip_cannot_answer_and_is_slashed_for_its_full_value(
     let attacker = funded(&mut env.svm, 20);
     let a_key = attacker.pubkey();
     let own_salt = [0xAA; 32];
-    let own_vk = zk_vk_pda(&env.verifier, &a_key, &own_salt);
-    send(&mut env.svm, &[ix_zk_init_vk(&env.verifier, &a_key, &own_salt, env.vk_payload.len() as u32)], &attacker, &[&attacker]);
-    for ix in ixs_zk_write_vk(&env.verifier, &a_key, &own_salt, &env.vk_payload.clone()) {
-        send(&mut env.svm, &[ix], &attacker, &[&attacker]);
-    }
-    for _ in 0..8 {
-        if zk_vk_frozen(&env.svm.get_account(&own_vk).unwrap().data) {
-            break;
-        }
-        let ixs = [ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(&env.verifier, &a_key, &own_salt)];
-        send(&mut env.svm, &ixs, &attacker, &[&attacker]);
-    }
-    assert!(zk_vk_frozen(&env.svm.get_account(&own_vk).unwrap().data), "registration is permissionless");
+    env.vk = Some(freeze_vk(&mut env.svm, &env.verifier, &attacker, own_salt, &pool_spend_vk_payload(POOL_SPEND_WPRG)));
 
     // The drain: everything spendable, to the attacker.
     let vault_rent = env.svm.minimum_balance_for_rent_exemption(ZkSpineVault::LEN);
@@ -1011,10 +1000,8 @@ fn a_self_keyed_self_paying_tip_cannot_answer_and_is_slashed_for_its_full_value(
     // The attacker's verified proof of exactly the lane's statement, under its own key.
     let (witness, words) = lp.lane_witness(&block, &rules, 0);
     let stmt = block.lane_statement(&rules, 0);
-    let saved_vk = env.vk;
-    env.vk = own_vk;
     let stage = env.prove_and_stage(&attacker, [0x7A; 32], &witness, &words, stmt);
-    env.vk = saved_vk;
+    env.verify_separately(&stage);
     let verifier = env.verifier;
     // No admission path opens the key under the vault's root: not an empty one, not any admitted
     // key's slot.
@@ -1026,7 +1013,7 @@ fn a_self_keyed_self_paying_tip_cannot_answer_and_is_slashed_for_its_full_value(
         answer.admit_path = path;
         let e = send_err(
             &mut env.svm,
-            &[ix_compute_unit_limit(400_000), ix_respond_spine_object_zk(&program, &a_key, &d, &stage, &verifier, &answer)],
+            &[ix_respond_spine_object_zk(&program, &a_key, &d, &stage, &verifier, &answer)],
             &attacker,
             &[&attacker],
         );
@@ -1051,7 +1038,7 @@ fn a_self_keyed_self_paying_tip_cannot_answer_and_is_slashed_for_its_full_value(
     let input = outbox.payout_witness(&program, 0, 1).unwrap();
     let e = send_err(
         &mut env.svm,
-        &[ix_compute_unit_limit(400_000), ix_claim_zk_spine_outbox(&program, &a_key, &Address::new_unique(), &verifier, &input.claim)],
+        &[ix_claim_zk_spine_outbox(&program, &a_key, &Address::new_unique(), &verifier, &input.claim)],
         &attacker,
         &[&attacker],
     );

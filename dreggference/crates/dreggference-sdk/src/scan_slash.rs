@@ -76,24 +76,31 @@ pub fn ix_write_scan_evidence(
     evidence: &Address,
     payload: &[u8],
 ) -> Vec<Instruction> {
-    payload
-        .chunks(MAX_WRITE_CHUNK)
-        .enumerate()
-        .map(|(i, chunk)| {
-            let mut data = Vec::with_capacity(5 + chunk.len());
-            data.push(ix::WRITE_SCAN_EVIDENCE);
-            data.extend_from_slice(&((i * MAX_WRITE_CHUNK) as u32).to_le_bytes());
-            data.extend_from_slice(chunk);
-            Instruction {
-                program_id: *program,
-                accounts: vec![
-                    AccountMeta::new_readonly(*challenger, true),
-                    AccountMeta::new(*evidence, false),
-                ],
-                data,
-            }
-        })
-        .collect()
+    writes_at(program, challenger, evidence, 0, payload).collect()
+}
+
+/// Split one packet's payload subject to the on-chain per-write bound.
+pub(crate) fn writes_at<'a>(
+    program: &'a Address,
+    challenger: &'a Address,
+    evidence: &'a Address,
+    offset: usize,
+    payload: &'a [u8],
+) -> impl Iterator<Item = Instruction> + 'a {
+    payload.chunks(MAX_WRITE_CHUNK).enumerate().map(move |(i, chunk)| {
+        let mut data = Vec::with_capacity(5 + chunk.len());
+        data.push(ix::WRITE_SCAN_EVIDENCE);
+        data.extend_from_slice(&((offset + i * MAX_WRITE_CHUNK) as u32).to_le_bytes());
+        data.extend_from_slice(chunk);
+        Instruction {
+            program_id: *program,
+            accounts: vec![
+                AccountMeta::new_readonly(*challenger, true),
+                AccountMeta::new(*evidence, false),
+            ],
+            data,
+        }
+    })
 }
 
 /// `CLOSE_SCAN_EVIDENCE`: withdraw an evidence account and its rent.

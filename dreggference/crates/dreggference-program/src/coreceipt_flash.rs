@@ -5,7 +5,7 @@
 //! linking, and gasless `Pool5JoinSplit` relayer payout (opcodes `96..=103`, `0 B` heap).
 
 use dreggference_wire::anon_pool::{
-    check_zk_receipt_min_tier, PoolNullifierRecord, SEED_POOL_NULLIFIER,
+    check_zk_receipt_batch, PoolNullifierRecord, SEED_POOL_NULLIFIER,
     ZK_OP_FINALIZE_EPHEMERAL_CLOSE,
 };
 use dreggference_wire::coreceipt_flash::{
@@ -23,7 +23,7 @@ use dreggference_wire::pool5::{
 };
 use dreggference_wire::pool5_payword::{pool5_payword_binding, Pool5PayWordError};
 use dreggference_wire::pool5_joinsplit::{
-    pool5_joinsplit_binding, ExecutePool5JoinSplitArgs, POOL5_JS_DISCOVERY_EVENT_TAG,
+    pool5_joinsplit_binding, ExecutePool5JoinSplitArgs, Pool5JoinSplitPublic, POOL5_JS_DISCOVERY_EVENT_TAG,
 };
 use dreggference_wire::protocol::{DreggError, NATIVE_SOL_MINT};
 use pinocchio::{
@@ -114,6 +114,20 @@ fn consume_pool5_receipt(
     statements_root: &[u8; 32],
     min_security_tier: u8,
 ) -> ProgramResult {
+    consume_batch(writer, zk_stage, verifier, verifier_program, vk_digest, statements_root, min_security_tier, 1)
+}
+
+#[inline(never)]
+fn consume_batch(
+    writer: &AccountView,
+    zk_stage: &AccountView,
+    verifier: &AccountView,
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    min_security_tier: u8,
+    count: u16,
+) -> ProgramResult {
     if verifier.address().as_array() != verifier_program {
         return Err(err(DreggError::AnonPoolUnprovenOpen));
     }
@@ -134,10 +148,11 @@ fn consume_pool5_receipt(
     )?;
     let returned =
         pinocchio::cpi::get_return_data().ok_or(err(DreggError::AnonPoolUnprovenOpen))?;
-    check_zk_receipt_min_tier(
+    check_zk_receipt_batch(
         verifier_program,
         vk_digest,
         statements_root,
+        count,
         min_security_tier,
         returned.program_id().as_array(),
         returned.as_slice(),
@@ -1363,15 +1378,15 @@ pub(crate) fn settle_or_refund_pool5_payword(
     Ok(())
 }
 
-/// `PQVERF02` statements root of an `EXECUTE_POOL5_JOINSPLIT` receipt, with the relayer binding
+/// `PQVERF02` statement of an `EXECUTE_POOL5_JOINSPLIT` receipt, with the relayer binding
 /// recomputed from the transaction's actual `(recipient, relayer)` accounts and the pool scope.
 #[inline(never)]
-fn compute_joinsplit_stmts_root(
+fn joinsplit_statement(
     meta: &Pool5Meta,
     args: &ExecutePool5JoinSplitArgs,
     recipient: &[u8; 32],
     relayer: &[u8; 32],
-) -> [u8; 32] {
+) -> Pool5JoinSplitPublic {
     let binding = pool5_joinsplit_binding(
         recipient,
         relayer,
@@ -1380,7 +1395,7 @@ fn compute_joinsplit_stmts_root(
         &meta.pool_scope,
         &args.memo_hash,
     );
-    args.to_public(meta.pool_scope, binding).statements_root()
+    args.to_public(meta.pool_scope, binding)
 }
 
 /// Emit the `DRGDISC2` discovery event of an executed `Pool5JoinSplit` (`sol_log_data`).
@@ -1423,39 +1438,75 @@ pub(crate) fn execute_pool5_joinsplit(
     accounts: &mut [AccountView],
     body: &[u8],
 ) -> ProgramResult {
-    let spl = if accounts.len() == acc::JOINSPLIT_SOL_LEN {
-        false
-    } else if accounts.len() == acc::JOINSPLIT_SPL_LEN {
-        true
-    } else {
-        return Err(ProgramError::NotEnoughAccountKeys);
+    // A pair adds NF0, NF1, recipient and optionally recipient-token.
+    // Neither note is reserved during proving. Single execution stays
+    // available, and conflicting spends compete for the same markers.
+    let width = ExecutePool5JoinSplitArgs::BODY_LEN;
+    let pair = body.len() == 2 * width;
+    let spl = match (pair, accounts.len()) {
+        (false, acc::JOINSPLIT_SOL_LEN) => false,
+        (false, acc::JOINSPLIT_SPL_LEN) => true,
+        (true, n) if n == acc::JOINSPLIT_SOL_LEN + 3 => false,
+        (true, n) if n == acc::JOINSPLIT_SPL_LEN + 4 => true,
+        _ => return Err(ProgramError::NotEnoughAccountKeys),
     };
-    let args =
-        ExecutePool5JoinSplitArgs::decode(body).ok_or(err(DreggError::InvalidInstruction))?;
+    let base = if spl { acc::JOINSPLIT_SPL_LEN } else { acc::JOINSPLIT_SOL_LEN };
+    let invalid = || err(DreggError::InvalidInstruction);
+    let args = ExecutePool5JoinSplitArgs::decode(body.get(..width).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    if !pair && body.len() != width {
+        return Err(invalid());
+    }
     if args.nf0 == args.nf1 {
         return Err(perr(Pool5Error::DuplicateNullifier));
     }
-    let outflow = args
-        .public_outflow()
-        .ok_or(err(DreggError::ArithmeticOverflow))?;
-    let meta = load_pool5_meta(
-        &accounts[acc::JOINSPLIT_POOL5],
-        program_id,
-        Some(&args.pool_root),
+    let outflow = args.public_outflow().ok_or(err(DreggError::ArithmeticOverflow))?;
+    let meta = load_pool5_meta(&accounts[acc::JOINSPLIT_POOL5], program_id, Some(&args.pool_root))?;
+    let relayer = accounts[acc::JOINSPLIT_RELAYER].address().as_array();
+    let first = joinsplit_statement(&meta, &args, accounts[acc::JOINSPLIT_RECIPIENT].address().as_array(), relayer);
+    let second = if pair {
+        let other = ExecutePool5JoinSplitArgs::decode(&body[width..]).ok_or_else(invalid)?;
+        if args.pool_root != other.pool_root || args.pub_asset != other.pub_asset || args.decimals != other.decimals {
+            return Err(invalid());
+        }
+        outflow.checked_add(other.public_outflow().ok_or(err(DreggError::ArithmeticOverflow))?)
+            .ok_or(err(DreggError::ArithmeticOverflow))?;
+        if other.nf0 == other.nf1 || [args.nf0, args.nf1].iter().any(|x| x == &other.nf0 || x == &other.nf1) {
+            return Err(perr(Pool5Error::DuplicateNullifier));
+        }
+        Some(other)
+    } else { None };
+    let root = match &second {
+        None => first.statements_root(),
+        Some(other) => first.pair_root(&joinsplit_statement(
+            &meta, other, accounts[base + 2].address().as_array(), relayer,
+        )),
+    };
+    consume_batch(
+        &accounts[acc::JOINSPLIT_RELAYER], &accounts[acc::JOINSPLIT_ZK_STAGE],
+        &accounts[acc::JOINSPLIT_ZK_VERIFIER], &meta.verifier_program,
+        &meta.joinsplit_vk_digest, &root, meta.min_security_tier, if pair { 2 } else { 1 },
     )?;
+    apply_joinsplit(program_id, accounts, &meta, &args, spl)?;
+    if let Some(other) = second {
+        // Reuse the exact ordinary debit path. A failure rolls back
+        // the first debit, markers, appends and receipt consumption.
+        accounts.swap(acc::JOINSPLIT_NF0, base);
+        accounts.swap(acc::JOINSPLIT_NF1, base + 1);
+        accounts.swap(acc::JOINSPLIT_RECIPIENT, base + 2);
+        if spl { accounts.swap(acc::JOINSPLIT_RECIPIENT_TOK, base + 3); }
+        apply_joinsplit(program_id, accounts, &meta, &other, spl)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn apply_joinsplit(
+    program_id: &Address, accounts: &mut [AccountView], meta: &Pool5Meta,
+    args: &ExecutePool5JoinSplitArgs, spl: bool,
+) -> ProgramResult {
     let recipient_key = *accounts[acc::JOINSPLIT_RECIPIENT].address().as_array();
     let relayer_key = *accounts[acc::JOINSPLIT_RELAYER].address().as_array();
-    let stmts_root = compute_joinsplit_stmts_root(&meta, &args, &recipient_key, &relayer_key);
-    consume_pool5_receipt(
-        &accounts[acc::JOINSPLIT_RELAYER],
-        &accounts[acc::JOINSPLIT_ZK_STAGE],
-        &accounts[acc::JOINSPLIT_ZK_VERIFIER],
-        &meta.verifier_program,
-        &meta.joinsplit_vk_digest,
-        &stmts_root,
-        meta.min_security_tier,
-    )?;
-
     let slot = Clock::get()?.slot;
     {
         let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_NF0);
@@ -1481,7 +1532,7 @@ pub(crate) fn execute_pool5_joinsplit(
     let leaf_idx0 = insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out0)?;
     insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out1)?;
 
-    if outflow > 0 {
+    if args.relayer_fee != 0 || args.public_withdraw_amount != 0 {
         if spl {
             let token_prog = accounts[acc::JOINSPLIT_TOKEN_PROG].address();
             verify_token_account(
@@ -1553,6 +1604,6 @@ pub(crate) fn execute_pool5_joinsplit(
         }
     }
 
-    emit_joinsplit_discovery(&args, leaf_idx0);
+    emit_joinsplit_discovery(args, leaf_idx0);
     Ok(())
 }

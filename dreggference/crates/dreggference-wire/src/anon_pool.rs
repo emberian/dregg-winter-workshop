@@ -593,6 +593,25 @@ pub fn check_zk_receipt_min_tier(
     returning_program: &[u8; 32],
     receipt: &[u8],
 ) -> Result<u8, AnonPoolError> {
+    check_zk_receipt_batch(
+        verifier_program, vk_digest, statements_root, 1, min_tier, returning_program, receipt,
+    )
+}
+
+/// Both expected count and root come from the application. An aggregate
+/// cannot stand in for a single authorization.
+pub fn check_zk_receipt_batch(
+    verifier_program: &[u8; 32],
+    vk_digest: &[u8; 32],
+    statements_root: &[u8; 32],
+    count: u16,
+    min_tier: u8,
+    returning_program: &[u8; 32],
+    receipt: &[u8],
+) -> Result<u8, AnonPoolError> {
+    if !matches!(count, 1 | 2 | 4 | 8) {
+        return Err(AnonPoolError::SpendReceiptStatementMismatch);
+    }
     if !ct_eq_32(returning_program, verifier_program)
         || receipt.len() != ZK_RECEIPT_BYTES
         || receipt[..8] != ZK_RECEIPT_MAGIC
@@ -603,7 +622,7 @@ pub fn check_zk_receipt_min_tier(
     if !ct_eq_32(arr32(receipt, 8), vk_digest) {
         return Err(AnonPoolError::SpendReceiptVkMismatch);
     }
-    if receipt[72..74] != 1u16.to_le_bytes() || !ct_eq_32(arr32(receipt, 40), statements_root) {
+    if receipt[72..74] != count.to_le_bytes() || !ct_eq_32(arr32(receipt, 40), statements_root) {
         return Err(AnonPoolError::SpendReceiptStatementMismatch);
     }
     let actual_tier = receipt[74];
