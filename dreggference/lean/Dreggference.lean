@@ -4,6 +4,7 @@ import Dreggference.VaultInvariants
 import Dreggference.Manifest
 import Dreggference.BondSlash
 import Dreggference.TabEscrow
+import Dreggference.RowService
 import Dreggference.ColDispute
 import Dreggference.ZkPoolSpend
 import Dreggference.AvailabilityAndIcGames
