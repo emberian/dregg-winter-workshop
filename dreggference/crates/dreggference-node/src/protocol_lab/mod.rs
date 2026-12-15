@@ -11,6 +11,7 @@
 //! further requests get HTTP 429.
 //!
 //! Routes (all `POST`, JSON body; an empty body is `{}`), plus `GET /v1/lab/catalog`:
+//! - `/v1/lab/{market,projection,tab}/run` (independent local protocol roles)
 //! - `/v1/lab/naming/register`, `/v1/lab/naming/pir-query` ([`naming`])
 //! - `/v1/lab/ble/demo` ([`ble`])
 //! - `/v1/lab/lair/step` ([`lair`])
@@ -24,8 +25,11 @@ use serde_json::{json, Value};
 
 pub mod ble;
 pub mod lair;
+mod market;
 pub mod naming;
 pub mod poa;
+mod projection;
+mod tab;
 pub mod zolean;
 
 /// Upper bound on concurrently running lab requests (each may run a prover for seconds).
@@ -59,6 +63,9 @@ impl Drop for InflightGuard {
 /// One lab route: method, path and a one-line description (served by `GET /v1/lab/catalog`).
 pub const LAB_ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/lab/catalog", "this list"),
+    ("POST", "/v1/lab/market/run", "Check signed worker adverts and select a worker for a model"),
+    ("POST", "/v1/lab/projection/run", "Verify a worker's signed encrypted projection before decryption"),
+    ("POST", "/v1/lab/tab/run", "Release PayWord ticks and collect against a local tab"),
     ("POST", "/v1/lab/naming/register", "zero-reveal ObliviousNaming registration (4 scope modes) into the lab directory"),
     ("POST", "/v1/lab/naming/pir-query", "BsgsSubringEngine EpochPIR lookup: hit or gap-miss with gap bounds"),
     ("POST", "/v1/lab/ble/demo", "DRGBLE1 depth-12 ternary Cuckoo BLE: register, encrypt, prove, decrypt, roommate isolation"),
@@ -84,6 +91,9 @@ pub fn handle_lab_request(method: &str, path: &str, raw_body: &[u8]) -> Option<(
         return Some((405, json!({"error": format!("{method} not allowed on {path}")})));
     }
     let handler: fn(&Value) -> (u16, Value) = match path {
+        "/v1/lab/market/run" => market::handle_run,
+        "/v1/lab/projection/run" => projection::handle_run,
+        "/v1/lab/tab/run" => tab::handle_run,
         "/v1/lab/naming/register" => naming::handle_register,
         "/v1/lab/naming/pir-query" => naming::handle_pir_query,
         "/v1/lab/ble/demo" => ble::handle_demo,
@@ -125,6 +135,14 @@ pub fn hex(bytes: &[u8]) -> String {
         s.push(HEX[(b & 0xf) as usize] as char);
     }
     s
+}
+
+/// Public fixture selector shared by the three local role demonstrations.
+fn demo_seed(body: &Value) -> Result<u16, (u16, Value)> {
+    body.get("seed")
+        .and_then(Value::as_u64)
+        .and_then(|seed| u16::try_from(seed).ok())
+        .ok_or_else(|| bad_request("seed must be an integer from 0 through 65535"))
 }
 
 /// Milliseconds elapsed since `t`, with microsecond resolution.
@@ -181,6 +199,22 @@ mod tests {
         let (status, v) = handle_lab_request("GET", "/v1/lab/catalog", b"").unwrap();
         assert_eq!(status, 200);
         assert_eq!(v["routes"].as_array().unwrap().len(), LAB_ROUTES.len());
+    }
+
+    #[test]
+    fn role_demos_validate_fixture_selectors() {
+        for seed in [0, 65_535] {
+            assert_eq!(demo_seed(&json!({"seed": seed})), Ok(seed));
+        }
+        for path in ["/v1/lab/market/run", "/v1/lab/projection/run", "/v1/lab/tab/run"] {
+            for seed in [json!(null), json!(-1), json!(65_536), json!(0.5), json!("7")] {
+                let body = json!({"seed": seed, "ticks": 1}).to_string();
+                let (status, resp) = route_waiting("POST", path, body.as_bytes());
+                assert_eq!(status, 400, "{path} accepted {body}");
+                assert_eq!(resp["route"], path);
+                assert!(resp["error"].is_string());
+            }
+        }
     }
 
     #[test]

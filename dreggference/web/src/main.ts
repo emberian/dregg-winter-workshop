@@ -799,11 +799,12 @@ const cipherclerk = installCipherclerkBridge({
   getNetwork: () => network,
   lockVault: lockWallet,
 });
-void refreshStatus(true);
+// The standalone lab only serves /v1/lab/*, so wallet status errors do not belong over it.
+void refreshStatus(!wantsLab());
 
-// Developer protocol lab: loaded only on request (#lab, ?lab=1, Ctrl+Shift+L, footer trigger).
+// Developer protocol lab: loaded only on request (#lab, #lab/roles, ?lab=1, Ctrl+Shift+L, footer trigger).
 function wantsLab(): boolean {
-  return window.location.hash === "#lab" || new URLSearchParams(window.location.search).get("lab") === "1";
+  return /^#lab(?:\/roles(?:\/|$)|$)/.test(window.location.hash) || new URLSearchParams(window.location.search).get("lab") === "1";
 }
 async function protocolLab(mode: "open" | "toggle"): Promise<void> {
   try {
