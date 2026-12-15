@@ -1144,6 +1144,7 @@ mod tests {
         for (name, link) in proof.arena_link.iter().map(|l| ("arena", l))
             .chain(proof.wide_exec_links.iter().map(|l| ("wide", l))) {
             let inner = link.inner();
+            eprintln!("depth2 {name} sharing {:?}", inner.shared_host_cost());
             eprintln!("depth2 {name} hosts={} target_batches={} payload={} hiding={}",
                 inner.hosts.len(), inner.target_batches.len(), inner.byte_len(), link.added_bytes());
         }

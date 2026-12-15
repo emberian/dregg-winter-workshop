@@ -991,3 +991,80 @@ mod hiding {
         harness::one_view_two_witnesses(&a.layout, &a.co, &a.words, &b.words, &sent_in_order);
     }
 }
+
+#[test]
+fn shared_host_cost_retains_all_segment_final_values() {
+    let f = fixture(29);
+    let table = Bits { layout: &f.layout, words: &f.words };
+    let mut tx = BinTranscript::new(b"shared-host-cost");
+    let (mut proof, _) = f.co.prove(&table, &mut XofRng::from_seed([4; 32]), &mut tx).unwrap();
+    let cost = proof.shared_host_cost();
+    eprintln!("{cost:?}");
+    assert_eq!(cost.hosts, 2);
+    // The second host has no row variables. The two host strides are 10
+    // and 8, the two pointer strides 6 each. Keep the first host's 10 rounds.
+    assert_eq!(cost.pad_slots_saved, 2 * (8 + 6 + 6));
+    assert_eq!(cost.row_bytes_before - cost.row_bytes_shared, 16);
+    assert_eq!(cost.batch_bytes_shared, 16 + 10 * 2 * dsig_binfield::BIN_EXT_BYTES);
+    assert_eq!(cost.wire_before, proof.to_bytes().len());
+    proof.hosts[1].host_batch.rounds.clear();
+    for h in &mut proof.hosts {
+        h.ptr_batch.rounds.clear();
+    }
+    // Current codec still writes four empty round headers.
+    assert_eq!(cost.wire_shared, proof.to_bytes().len() - 4 * 16);
+}
+
+/// Algebra control for the second shared_host_cost stage. Use actual gather and
+/// pointer weights. This checks the suffix schedule, not a new transcript.
+#[test]
+fn shared_host_ragged_dot_products() {
+    use dsig_binfield::poly::mle_eval;
+    let f = fixture(42);
+    let table = Bits { layout: &f.layout, words: &f.words };
+    let mut t = BinTranscript::new(b"shared-host-dot");
+    let coins = f.co.bind(&f.layout, &mut PublicHeader::new(&mut t)).unwrap();
+    let r = t.challenge_exts(W);
+    let mut terms = Vec::new();
+    let vals = vec![BinExt::ZERO; 3 + 2 * f.co.widths().len()];
+    for (k, h) in f.co.hosts.iter().enumerate() {
+        let point = t.challenge_exts(h.row_vars());
+        // Only the public forms are used. Compute their true targets below.
+        let (host, ptr) = f.co.row_claims(&coins, k, &r, &point, &vals);
+        let beta = t.challenge_ext();
+        for (seg, vars, lo, shared, weights) in [
+            (host.seg, host.vars, host.lo, &host.shared, host.weights(beta)),
+            (ptr.seg, ptr.vars, ptr.lo, &ptr.shared, ptr.weights(beta)),
+        ] {
+            let m = fold_shared(table.segment(seg), vars, lo, shared);
+            terms.push((t.challenge_ext(), weights, m));
+        }
+    }
+    let n = terms.iter().map(|(_, w, _)| w.len().ilog2() as usize).max().unwrap();
+    let challenges = t.challenge_exts(n);
+    let mut starts = vec![BinExt::ZERO; n];
+    let mut expected = BinExt::ZERO;
+    for (mix, w, m) in &terms {
+        let first = n - w.len().ilog2() as usize;
+        starts[first] ^= *mix * dot(w, m);
+        expected ^= *mix * mle_eval(w, &challenges[first..]) * mle_eval(m, &challenges[first..]);
+    }
+    let mut claim = BinExt::ZERO;
+    for (round, &x) in challenges.iter().enumerate() {
+        let mut c0 = BinExt::ZERO;
+        let mut c2 = BinExt::ZERO;
+        for (mix, w, m) in &mut terms {
+            if w.len() < 1 << (n - round) {
+                continue;
+            }
+            let [a, b] = pair_products_c02(w, m);
+            c0 ^= *mix * a;
+            c2 ^= *mix * b;
+            *w = fold(w, x);
+            *m = fold(m, x);
+        }
+        claim ^= starts[round];
+        claim = c0 ^ x * (claim ^ c2 ^ x * c2);
+    }
+    assert_eq!(claim, expected);
+}

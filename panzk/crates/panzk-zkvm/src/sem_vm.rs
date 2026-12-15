@@ -6913,6 +6913,10 @@ fn fresh_zk_seed(caller_entropy: [u8; 32]) -> Result<[u8; 32], SemVmError> {
 }
 
 #[cfg(test)]
+#[path = "sem_vm_virtual_calls.rs"]
+mod virtual_calls;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

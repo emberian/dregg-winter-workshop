@@ -5243,6 +5243,113 @@ mod tests {
         assert!(host.lattice_exposure().is_empty());
     }
 
+    /// Two direct settlement RPCs add five Bushel entries outside the next block.
+    /// A peer replaying just the block agrees on its tip but can accept a spent input.
+    #[test]
+    fn standard128_checkpoint_omits_prior_bushel_receipts() {
+        use crate::co_receipt::{assemble_batch_co_receipts, assemble_co_receipt_turn, four_party_ring_edges};
+        use crate::spined::{SpinedGenesis, SpinedGenesisWorker};
+
+        let fx = make_dpwt_fixture(0xBA7C_0501);
+        let mut genesis = SpinedGenesis::new(fx.chain_id, ADMIN);
+        genesis.weight_registry_root = fx.registry.root();
+        genesis.genesis_workers.push(SpinedGenesisWorker {
+            miner_pk: fx.pk_gen,
+            mldsa44_pk: fx.pq_gen.0.clone(),
+            bond: 200,
+        });
+        genesis.min_bond = 100;
+        genesis.genesis_time_ms = 1_000;
+        genesis.nft_depth = 6;
+        genesis.tct_log2_capacity = 8;
+        genesis.native_asset = NATIVE_ASSET;
+        let mut warm = genesis.build_host().unwrap();
+        let mut block_only = genesis.build_host().unwrap();
+        let params = genesis.spine_params();
+        assert_eq!(params.zk_profile, BinZkProfile::Standard128);
+        assert_eq!(params.zk_pcs_mode, ZkPcsMode::Uniform);
+        let anchor = pinned(warm.state()).0;
+        let era = era_tag(warm.state());
+
+        let (mut singles, _) = four_party_ring_edges(
+            1, Some(2), params.zk_profile, params.zk_pcs_mode, |i| fresh_nf(20 + i),
+        );
+        let edge = singles.remove(0);
+        let single_turn: TurnEnvelope = assemble_co_receipt_turn(
+            edge.co_receipt, edge.fill, anchor, era, NATIVE_ASSET, 0, 50, [0x51; 32],
+        ).unwrap();
+        let TurnProof::CoReceipt(single) = single_turn.proof else { panic!("expected single receipt") };
+        let (edges, clearing) = four_party_ring_edges(
+            TAB_BUSHEL, None, params.zk_profile, params.zk_pcs_mode, |i| fresh_nf(60 + i),
+        );
+        let ring_turn: TurnEnvelope = assemble_batch_co_receipts(
+            edges, clearing, anchor, era, NATIVE_ASSET, 0, [0x52; 32],
+        ).unwrap();
+        let TurnProof::BatchCoReceipt(ring) = ring_turn.proof else { panic!("expected ring receipt") };
+        let bushel = warm.bushel_host_mut();
+        assert!(bushel.accept_co_receipt(&single).unwrap().accepted().is_some());
+        assert!(bushel.accept_batch_co_receipt(&ring).unwrap().accepted().is_some());
+        assert_eq!(bushel.log().len(), 5);
+        let head = bushel.log_head();
+        assert_eq!(warm.state(), block_only.state());
+
+        // An unrelated, nonempty block with a real shared opening and content-bound work.
+        let fee = warm.current_fee(EnvelopeBucket::Small);
+        let members = [PermutedBatchMember {
+            anchor_tct_root: anchor,
+            era_idx: era,
+            bucket: EnvelopeBucket::Small,
+            nfs: &[fresh_nf(100), fresh_nf(101)],
+            cms: &[fresh_nf(102), fresh_nf(103)],
+            expiry_era: None,
+            target: [NATIVE_ASSET, 0, fee],
+            unsorted_legs: burning_legs(fee),
+        }];
+        let proof = prove_permuted_conservation_k4_batch(
+            &members, params.zk_profile, params.zk_pcs_mode, [0x53; 32],
+        ).unwrap();
+        let turns = vec![TurnEnvelope {
+            nfs: members[0].nfs.to_vec(),
+            cms: members[0].cms.to_vec(),
+            era_idx: era,
+            bucket: EnvelopeBucket::Small,
+            expiry_era: None,
+            proof: TurnProof::PureHashSlabBatch(Box::new(members[0].claim())),
+        }];
+        let content = content_commitment_for_candidate(&warm, &turns, &[]);
+        let block = CheckpointBlock {
+            nft_proof: warm.prepare_nft_witness(&turns).unwrap(),
+            turns,
+            mortal_proofs: vec![],
+            ephemeral_links: vec![],
+            dpwt: mine_content_bound_useful_dpwt(
+                &fx, warm.dpwt_chain(), &fx.sk_gen, fx.pk_gen, fx.id_gen, 101, 1_500, &content,
+            ),
+            now_ms: 2_000,
+        };
+        let applied = warm.apply_checkpoint_block_batched(&block, &proof).unwrap();
+        assert_eq!(applied.nullifiers_inserted, 2);
+        assert_eq!(block_only.apply_checkpoint_block_batched(&block, &proof).unwrap(), applied);
+        assert_eq!(warm.state(), block_only.state());
+        assert_eq!(warm.sheetpan_cursor(), block_only.sheetpan_cursor());
+        assert_eq!(warm.bushel_host().log_head(), head);
+        assert!(block_only.bushel_host().log().is_empty());
+        assert_ne!(block_only.bushel_host().log_head(), head);
+        for nf in single.nfs().into_iter().chain(ring.nfs()) {
+            assert!(warm.bushel_host().co_receipt_nullifier_consumed(&nf));
+            assert!(!block_only.bushel_host().co_receipt_nullifier_consumed(&nf));
+        }
+        eprintln!(
+            "Standard128 RPC request bytes: single={} ring={} batched_block={}",
+            1 + single.to_wire_bytes().len(),
+            1 + ring.to_wire_bytes().len(),
+            10 + block.to_wire_bytes().len() + proof.to_wire_bytes().len(),
+        );
+        assert!(warm.bushel_host_mut().accept_co_receipt(&single).is_err());
+        assert_eq!(warm.bushel_host().log_head(), head);
+        assert!(block_only.bushel_host_mut().accept_co_receipt(&single).unwrap().accepted().is_some());
+    }
+
     /// The compressed `SLBZ` v2 form of a turn is refused by a host that takes hash-based proofs
     /// only. A host that takes it as transport lists the turn as lattice-anchored until a
     /// hash-based proof of the same statement replaces it.

@@ -139,3 +139,13 @@ Instead, derive an authenticated refund book at admission keyed by the original 
 ```sh
 (cd dsig-v2/lean && LEAN_PATH=.lake/build/lib/lean lean ../../docs/notes/OrderRecovery.lean)
 ```
+
+### Link experiments on the registered verifier
+
+The [compiled site census](static-routes.md) counts 27 calls with constant callee IDs. Eleven already use adjacent routing. Five entry calls have candidate lane-zero destinations. The remaining routes need further analysis. A constant callee alone says nothing about the index of a particular execution.
+
+On the four-shard RAM proof, thirteen Arena hosts sent 73,832 inner bytes before the outer hiding wrapper and framing. [SharedHostCost](../../dsig-v2/crates/dsig-slab/src/pointer_link.rs) prices shared row rounds at 6,416 B instead of 39,568 and joint segment dot product rounds at 1,296 B instead of 21,216. Keeping all other fields gives **20,760 B** inside this model. Check the shared host arithmetic in the slab tests. A new transcript, hiding analysis and full proof measurement are required to realize the projected 53,072 B saving.
+
+[Virtual calls](../../panzk/crates/panzk-zkvm/src/sem_vm_virtual_calls.rs) uses the real book with synthetic all-active counts. With eight lanes per region the model combines eleven links into one routing space, reduces host instances from 15 to 6 and mask slots from 1,995 to 1,259. The logical pointer layout grows from 137 to 177 words. Compare the tiled slab and actual active shape before choosing this layout. The two models overlap in the techniques they use. Neither changes the production proof.
+
+The Qrom148 diamond checks an independently authorized host cut with a signed Bushel class registration between fork and merge. It preserves 100 units and distinguishes the previous journal head. The [checkpoint regression](epoch-frontier.md) demonstrates that replaying a later block alone omits the earlier effects. Cross-frontier single use, consensus finality and the recursive binding of these roots remain separate.
