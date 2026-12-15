@@ -1,0 +1,153 @@
+//! Native SOL, exclusively funded by system transfers. Each append stores
+//! enough public history for a stranger to rebuild paths after the writer
+//! closes the proof. One durable marker per nullifier, across all roots.
+use super::{BAD, STATE, create_pda_funded, credit, rd_u64};
+use crate::{keccak::SolKeccak256 as H, row_stage as stage, row_vault::*};
+use pinocchio::{AccountView, Address, ProgramResult};
+use pinocchio_system::instructions::Transfer;
+
+#[inline(never)]
+fn publish(
+    id: &Address,
+    payer: &AccountView,
+    pool: &mut AccountView,
+    record: &mut AccountView,
+    leaves: &[u8],
+) -> ProgramResult {
+    let first = rd_u64(&pool.try_borrow()?, COUNT).to_le_bytes();
+    let key = pool.address().as_ref();
+    let len = LEAVES + leaves.len();
+    create_pda_funded(id, payer, record, &[RECORD, key, &first], len, len)?;
+    let mut out = record.try_borrow_mut()?;
+    out[..8].copy_from_slice(RECORD);
+    out[8..40].copy_from_slice(key);
+    out[FIRST..LEAVES].copy_from_slice(&first);
+    out[LEAVES..].copy_from_slice(leaves);
+    let mut data = pool.try_borrow_mut()?;
+    for leaf in leaves.as_chunks::<32>().0 {
+        let root = append(&H, &mut data, *leaf).ok_or(BAD)?;
+        out[ROOT..ROOT + 32].copy_from_slice(&root);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
+    let [payer, pool, record, system] = a else {
+        return Err(BAD);
+    };
+    if data.len() != 97 || system.address() != &pinocchio_system::ID {
+        return Err(BAD);
+    }
+    let genesis: &[u8; 32] = data[..32].try_into().unwrap();
+    let tier = &data[32..33];
+    stage::schedule(tier[0]).ok_or(BAD)?;
+    let amount = rd_u64(data, 33);
+    let owner = data[41..73].try_into().unwrap();
+    if amount == 0 || owner == &[0; 32] {
+        return Err(BAD);
+    }
+    let domain = scope(&H, id.as_array(), genesis, pool.address().as_array());
+    if !pool.owned_by(id) {
+        create_pda_funded(id, payer, pool, &[POOL, genesis, tier], POOL_LEN, POOL_LEN)?;
+        let mut b = pool.try_borrow_mut()?;
+        b[..8].copy_from_slice(POOL);
+        b[SCOPE..TIER].copy_from_slice(&domain);
+        b[TIER] = tier[0];
+    }
+    {
+        let mut b = pool.try_borrow_mut()?;
+        if b.len() != POOL_LEN || &b[..8] != POOL || b[SCOPE..TIER] != domain || b[TIER] != tier[0]
+        {
+            return Err(STATE);
+        }
+        let new = rd_u64(&b, BALANCE).checked_add(amount).ok_or(BAD)?;
+        b[BALANCE..BALANCE + 8].copy_from_slice(&new.to_le_bytes());
+    }
+    Transfer {
+        from: payer,
+        to: pool,
+        lamports: amount,
+    }
+    .invoke()?;
+    let leaf = deposit_leaf(&H, amount, owner, data[73..].try_into().unwrap());
+    publish(id, payer, pool, record, &leaf)
+}
+
+#[inline(never)]
+fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
+    let [payer, pool, proof, known, record, nf0, nf1, dest, system] = a else {
+        return Err(BAD);
+    };
+    if system.address() != &pinocchio_system::ID
+        || !pool.owned_by(id)
+        || !proof.owned_by(id)
+        || !known.owned_by(id)
+    {
+        return Err(STATE);
+    }
+    let pool_key = pool.address().clone();
+    let s = proof.try_borrow()?;
+    if s.get(..8) != Some(stage::MAGIC) || s[stage::PHASE] != stage::COMPLETE {
+        return Err(STATE);
+    }
+    let io = &s[stage::HEADER + 89..stage::HEADER + 441];
+    let amount = u64::from_be_bytes(io[280..288].try_into().unwrap());
+    let to = dest.address().as_array();
+    // The public memo word carries all 32 payout bytes. The legacy
+    // address field must agree on its low 20. No truncation authority.
+    if io[224..280] != [0; 56]
+        || io[288..300] != [0; 12]
+        || io[64..96] == io[96..128]
+        || (amount == 0 && io[300..320] != [0; 20])
+        || (amount != 0
+            && (io[320..352] != *to
+                || io[300..320] != to[12..]
+                || pool.address() == dest.address()
+                || *to == [0; 32]))
+    {
+        return Err(BAD);
+    }
+    {
+        let mut b = pool.try_borrow_mut()?;
+        let root = known.try_borrow()?;
+        if b.len() != POOL_LEN
+            || &b[..8] != POOL
+            || b[TIER] != s[stage::PROFILE]
+            || b[SCOPE..TIER] != io[..32]
+            || !matches!(root.len(), DEPOSIT_LEN | SPEND_LEN)
+            || &root[..8] != RECORD
+            || &root[8..40] != pool_key.as_ref()
+            || root[ROOT..ROOT + 32] != io[32..64]
+        {
+            return Err(STATE);
+        }
+        let balance = rd_u64(&b, BALANCE).checked_sub(amount).ok_or(STATE)?;
+        b[BALANCE..BALANCE + 8].copy_from_slice(&balance.to_le_bytes());
+    }
+    for (marker, nf) in [(nf0, &io[64..96]), (nf1, &io[96..128])] {
+        create_pda_funded(
+            id,
+            payer,
+            marker,
+            &[SPENT, pool.address().as_ref(), nf],
+            8,
+            8,
+        )?;
+        marker.try_borrow_mut()?.copy_from_slice(SPENT);
+    }
+    publish(id, payer, pool, record, &io[128..224])?;
+    if amount != 0 {
+        pool.set_lamports(pool.lamports().checked_sub(amount).ok_or(STATE)?);
+        credit(dest, amount)?;
+    }
+    Ok(())
+}
+
+pub(super) fn process(id: &Address, a: &mut [AccountView], op: u8, data: &[u8]) -> ProgramResult {
+    match op {
+        DEPOSIT => deposit(id, a, data),
+        SPEND if data.is_empty() => spend(id, a),
+        _ => Err(BAD),
+    }
+}
