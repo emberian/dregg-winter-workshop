@@ -48,9 +48,13 @@
 //! by one hop and consumed by the next, so a batch cut removes them and leaves the first root
 //! consumed and the last produced ([`TreeOutcome`]).
 //!
-//! The host side (who may suspend, one pending form per agent, journaling) is
+//! The host side (who may suspend, multiple pending forms per agent, journaling) is
 //! `BushelHost::{open_agent_instance, suspend_agent_turn, resume_agent_turn,
 //! accept_tool_call_tree}`.
+
+mod codec;
+mod evidence;
+mod registry;
 
 use std::collections::BTreeMap;
 
@@ -1276,6 +1280,7 @@ pub fn verify_tool_call_tree(
 
 #[cfg(test)]
 mod tests {
+    include!("agent_continuation/live_tests.rs");
     use super::*;
     use crate::bushel_host::{
         AnchorView, AuthGrant, BushelHost, CallAuthority, CallEvidence, FloorChecker, GrantScope,
@@ -1358,10 +1363,7 @@ mod tests {
         k.tag(who, &host.signing_message(message)).unwrap()
     }
 
-    /// A host with the agent's bushel registered, the agent's capability in slot 0, both pinned
-    /// kernels registered, and the agent's instance open at the genesis boundary over `cap`.
-    fn world(cap: &CapturedMembrane) -> (Host, MacKeyring, UmemBoundary) {
-        let k = keyring();
+    fn bare_host(k: &MacKeyring) -> (Host, MetaState) {
         let meta = MetaState {
             vk: table_digest(&[]),
             floor_spec: [3u8; 50],
@@ -1385,6 +1387,15 @@ mod tests {
             },
         )
         .with_zk_profile(PROFILE);
+        assert!(host.bind_pay_vaults(*host.host_id()));
+        (host, meta)
+    }
+
+    /// A host with the agent's bushel registered, the agent's capability in slot 0, both pinned
+    /// kernels registered, and the agent's instance open at the genesis boundary over `cap`.
+    fn world(cap: &CapturedMembrane) -> (Host, MacKeyring, UmemBoundary) {
+        let k = keyring();
+        let (mut host, meta) = bare_host(&k);
         let mut reg = SignedCall {
             caller: ADMIN,
             root: ADMIN,
@@ -2346,10 +2357,10 @@ mod tests {
         assert_eq!(host.log().len(), log_len + 1);
         assert_eq!(host.agent_boundary(AGENT_BUSHEL, 1), Some(&b2));
         assert!(host.verify_log());
-        // Accepted once: the same tree no longer starts at the agent's boundary.
+        // The consumed id is checked even before comparing the boundary.
         assert_eq!(
             what(host.accept_tool_call_tree(&tree, &tree_tag)),
-            "pending form does not stop at the agent's boundary"
+            "pending hole already resumed"
         );
     }
 

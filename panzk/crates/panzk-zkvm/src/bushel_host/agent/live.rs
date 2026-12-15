@@ -1,0 +1,192 @@
+//! A live class owes each admitted handler until delivery or expiry.
+use super::*;
+use crate::bushel_host::table_digest;
+
+/// Both signers commit to the captured form and exact method descriptor.
+pub fn agent_handler_message(form: &AgentPendingForm, method: &MethodEntry) -> Digest50 {
+    digest50(
+        b"bushel.agent.handler.v1",
+        &[&form.digest(), &table_digest(std::slice::from_ref(method))],
+    )
+}
+
+pub(super) fn covers(table: &[MethodEntry], required: &MethodEntry) -> bool {
+    let mut matching = table.iter().filter(|m| m.selector == required.selector);
+    matching.next() == Some(required) && matching.next().is_none()
+}
+
+/// Local inspection only. No proof, keys or captured state are copied.
+/// Spending still requires a freshly checked membrane proof and owner tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentCallStatus {
+    pub handler: Option<MethodEntry>,
+    pub handler_available: bool,
+    pub parked_output: Option<Digest50>,
+    pub expired: bool,
+    pub frozen: bool,
+    pub spent: u64,
+    /// Maximum debit allowed by the pinned grant and form alone.
+    /// None for a read-only call or unavailable grant.
+    pub grant_headroom: Option<u64>,
+}
+
+impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
+    /// Inspect a suspended call after registration or recovery. The grant
+    /// limit ignores application predicates and is never a spend permit.
+    pub fn agent_call_status(
+        &self,
+        bushel: BushelId,
+        instance: InstanceId,
+        id: &Digest50,
+    ) -> Option<AgentCallStatus> {
+        let slot = self.agents.slots.get(&(bushel, instance))?;
+        let form = slot.pending_holes.get(id)?;
+        let handler = slot.handlers.get(id).copied();
+        let spent = slot.boundary.spent;
+        let now = self.anchor.root_era;
+        let grant_headroom = form.bounds.and_then(|b| {
+            let cap = self.caps.slot(form.owner, b.cap_slot)?;
+            if slot.grants.get(id) != Some(&super::super::cap_digest(cap))
+                || now > cap.grant.expiry_era
+            {
+                return None;
+            }
+            let grant = self
+                .caps
+                .invoke_via_slot(form.owner, b.cap_slot, b.target, b.op_bit)
+                .ok()?;
+            Some(grant.cap.checked_sub(spent)?.min(b.max_spend))
+        });
+        Some(AgentCallStatus {
+            handler,
+            handler_available: handler.is_none_or(|m| {
+                self.class(bushel)
+                    .is_some_and(|c| covers(&c.method_table, &m))
+            }),
+            parked_output: slot.parked.get(id).map(ToolEvidence::output_digest),
+            expired: form.expiry_era.is_some_and(|end| now > end),
+            frozen: self.frozen_cell(bushel, instance),
+            spent,
+            grant_headroom,
+        })
+    }
+
+    /// Reserve a reply handler that may be installed by a later upgrade.
+    /// The controller must consent because the reservation limits future upgrades.
+    pub fn suspend_agent_for_method(
+        &mut self,
+        form: &AgentPendingForm,
+        method: &MethodEntry,
+        owner_tag: &[u8],
+        controller_tag: &[u8],
+    ) -> Result<Digest50, HostError> {
+        self.check_suspend(form)?;
+        let Some(class) = self.class(form.bushel_id) else {
+            return no("unknown agent class");
+        };
+        let message = agent_handler_message(form, method);
+        if !self.verify_tag(form.owner, &message, owner_tag)
+            || !self.verify_tag(class.controller, &message, controller_tag)
+        {
+            return no("agent handler authorization");
+        }
+        let id = form.digest();
+        let slot = self
+            .agents
+            .slots
+            .get_mut(&form.target())
+            .expect("checked above");
+        slot.insert_hole(id, form.clone(), &self.caps);
+        slot.handlers.insert(id, *method);
+        Ok(id)
+    }
+
+    /// Inspect the first live call whose handler would become unavailable.
+    pub fn missing_agent_handler(
+        &self,
+        bushel: BushelId,
+        proposed: &[MethodEntry],
+    ) -> Option<(InstanceId, Digest50, MethodEntry)> {
+        for (&(_, instance), slot) in self.agents.slots.range((bushel, 0)..=(bushel, u64::MAX)) {
+            for (&id, method) in &slot.handlers {
+                let form = &slot.pending_holes[&id];
+                if form
+                    .expiry_era
+                    .is_none_or(|end| self.anchor.root_era <= end)
+                    && !covers(proposed, method)
+                {
+                    return Some((instance, id, *method));
+                }
+            }
+        }
+        None
+    }
+
+    /// Check the answer against the captured request. Delivery and effects
+    /// require a separate authorized turn.
+    pub fn park_agent_reply(
+        &mut self,
+        bushel: BushelId,
+        instance: InstanceId,
+        id: &Digest50,
+        evidence: &ToolEvidence,
+    ) -> Result<Digest50, HostError> {
+        let target = (bushel, instance);
+        let Some(form) = self.agent_pending_hole(bushel, instance, id) else {
+            return no("agent is not suspended");
+        };
+        if self.frozen_cell(bushel, instance) {
+            return no("cell frozen");
+        }
+        if form
+            .expiry_era
+            .is_some_and(|end| self.anchor.root_era > end)
+        {
+            return no("pending form expired");
+        }
+        let output = verify_tool_evidence(&form.spec, evidence, id, &self.agents.kernels)
+            .map_err(|e| refused(&e))?;
+        let slot = self.agents.slots.get_mut(&target).expect("checked above");
+        if let Some(existing) = slot.parked.get(id) {
+            if existing != evidence {
+                return no("different reply already parked");
+            }
+        } else {
+            slot.parked.insert(*id, evidence.clone());
+        }
+        Ok(output)
+    }
+
+    pub fn agent_parked_reply(
+        &self,
+        bushel: BushelId,
+        instance: InstanceId,
+        id: &Digest50,
+    ) -> Option<&ToolEvidence> {
+        self.agents.slots.get(&(bushel, instance))?.parked.get(id)
+    }
+
+    /// Deliver the retained reply through the ordinary authorization path.
+    pub fn resume_parked_agent(
+        &mut self,
+        bushel: BushelId,
+        instance: InstanceId,
+        id: &Digest50,
+        action: Option<ResumeAction>,
+        resume_tag: &[u8],
+    ) -> Result<Submitted, HostError> {
+        let Some(evidence) = self.agent_parked_reply(bushel, instance, id).cloned() else {
+            return no("no parked reply");
+        };
+        self.resume_agent_hole(
+            bushel,
+            instance,
+            id,
+            &ToolFill {
+                evidence,
+                action,
+                resume_tag: resume_tag.to_vec(),
+            },
+        )
+    }
+}
