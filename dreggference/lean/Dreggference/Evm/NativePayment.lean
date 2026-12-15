@@ -59,11 +59,12 @@ private def solo (l : Links) (off : Nat) := seqList [
   need (eNe (eShr (cd (off+320)) (c 224)) (c tag))]
 
 -- The reduction writes root || point || value over its own input buffer.
-private def reduce (l : Links) (s p : EvmStmt) := seqList [
+private def reduce (l : Links) (s p : EvmStmt) (batch : Bool := false) := seqList [
   need (eEq (eShr (eCalldataLoad p) (c 192)) (c 0x44575750334e3031)),
   calldataCopy (c data) s (c 352),
   calldataCopy (c (data+352)) (eAdd p (c 8)) (c 2840),
-  need (eStaticCall eGas (c l.air) (c data) (c 3192) (c data) (c 608)),
+  if batch then calldataCopy (c (data+3192)) (eAdd p (c 2848)) (c 192) else .skip,
+  need (eStaticCall eGas (c l.air) (c data) (c (if batch then 3384 else 3192)) (c data) (c 608)),
   need (eEq eReturndataSize (c 608))]
 private def opening (l : Links) (p n : EvmStmt) := seqList [
   calldataCopy (c (data+608)) p n,
@@ -120,8 +121,8 @@ private def pair (l : Links) (s : Nat) (expired : Bool := false) :=
     need (eEq (cd (s+320)) (m memo)), need (eEq (cd (r+320)) (m memo))]
 private def ready (id : Nat) := eSloadMap (m id) 1
 private def clear := seqList [sstoreMap (m leftId) 1 (c 0), sstoreMap (m rightId) 1 (c 0)]
-private def fresh (l : Links) (s : Nat) :=
-  seqList ([64,96,448,480].map fun off => seqList [
+private def fresh (l : Links) (s : Nat) (offsets : List Nat := [64,96,448,480]) :=
+  seqList (offsets.map fun off => seqList [
     command "nullifiers(bytes32)", put (data+4) (cd (s+off)),
     need (eStaticCall eGas (c l.pool) (c data) (c 36) (c result) (c 32)),
     need (eEq eReturndataSize (c 32)),
@@ -149,11 +150,22 @@ private def settle (l : Links) (expired : Bool) := seqList [
   if expired then seqList [clear, stopOk]
   else seqList [need (eAnd (ready leftId) (ready rightId)), applyBoth l 132]]
 
-def prog (l : Links) : EvmProg := {
+-- The original spend method remains independent. The optional method
+-- inserts 192 bytes after the prefix, keeping the original PCS tail.
+private def viaBook (l : Links) := seqList [
+  check 4 64,check 36 448,tailAt 484 (2848+192+3256),solo l 100,
+  -- A direct or competing spend never reserves other rows. Check
+  -- freshness early, then let the vault enforce it again at payment.
+  fresh l 100 [64,96],
+  reduce l (c 100) (c 484) true,
+  opening l (c (484+2848+192)) (eSub (m len) (c (2848+192))),
+  pay l 100 leftId,stopOk]
+
+def linked (l : Links) (batch : Bool) : EvmProg := {
   fns := #[]
   main := seqList [
     need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
-    selectorDispatch [
+    selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
       ("spend(bytes,bytes)", spend l),
       ("prepare(bytes,bytes)", prepare l),
@@ -162,8 +174,11 @@ def prog (l : Links) : EvmProg := {
       ("stageQuoteLeg(uint256,bool,bytes,bytes,bytes)", stage l),
       ("settleLast(uint256,bytes,bytes,bytes)", last l),
       ("settlePair(uint256,bytes,bytes)", settle l false),
-      ("clearExpired(uint256,bytes,bytes)", settle l true)]
+      ("clearExpired(uint256,bytes,bytes)", settle l true)] ++
+      if batch then [("spendViaBook(bytes,bytes)", viaBook l)] else [])
       (revertErr "InvalidPayment()")] }
+
+def prog (l : Links) := linked l false
 
 theorem prog_refines (l : Links) (code : ByteArray)
     (hc : (prog l).compile = .ok code)
@@ -173,4 +188,13 @@ theorem prog_refines (l : Links) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem linked_refines (l : Links) (b : Bool) (code : ByteArray)
+    (hc : (linked l b).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((linked l b).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+#assert_std_axioms linked_refines
+
 end Dreggference.Evm.NativePayment

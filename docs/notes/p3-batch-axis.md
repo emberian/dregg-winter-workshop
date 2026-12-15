@@ -1,5 +1,7 @@
 # What repeats across eight independently proved payments?
 
+The [funded joint wiring experiment](p3-joint.md) now settles eight or sixteen independent browser payments and withdrawals on local Osaka. It shares the two wiring calculations. Each payment still supplies its own full proof.
+
 **One expensive part of the verifier can be evaluated once.** Eight Chrome
 wallets generated eight distinct folded DirectP3Lab proofs at log inverse
 rate 5. The [native verifier](../../dreggference/scripts/p3_batch_child.rs)

@@ -32,6 +32,9 @@ NAMES = (
 )
 
 
+JOINT = ("project", "combined", "joint", "axis", "wiring")
+
+
 def schedule(book):
     raw, constant, matrix, bits = ordinary.program()
     n = ordinary.compile_map()[0]
@@ -130,11 +133,13 @@ def main (args : List String) : IO Unit := do
         }
 
 
-def bundle(profile, folded, pool, addresses):
+def bundle(profile, folded, pool, addresses, *, joint=False, width=8):
     links = [int(a, 16) for a in [pool, *addresses]]
     if any(not 0 < a < 2**160 for a in links) or len(set(links)) != len(links):
         raise ValueError("invalid local deployment addresses")
-    pool, ring, _, _, _, _, pcs, regular, book, ordinary_addr, air, _ = links
+    pool, ring, _, _, _, _, pcs, regular, book, ordinary_addr, air, _ = links[
+        : 1 + len(NAMES)
+    ]
     schedule_args = (profile.depths[0], *profile.counts)
     schedule_text = " ".join(map(str, schedule_args))
     vk = int.from_bytes(key(profile, folded), "big")
@@ -169,6 +174,26 @@ def bundle(profile, folded, pool, addresses):
         "P3NativeAir",
         "NativePayment",
     ]
+    if joint:
+        from p3_joint import graph
+
+        if not folded or width not in (8, 16):
+            raise ValueError("folded profile and supported width required")
+        prep, combined, both, axis, registry = links[1 + len(NAMES) :]
+        digest = int.from_bytes(graph()[3], "big")
+        names.extend(["P3BatchAxis", "P3WiringBook"])
+        programs.update(
+            {
+                "project": wire_prog.replace("Ordinary.prog", "Ordinary.project"),
+                "combined": wire_prog.replace("Ordinary.prog", "Ordinary.combined"),
+                "joint": f"P3NativeRegular.joint {combined}",
+                "axis": f"P3BatchAxis.prog {width.bit_length() - 1} {digest} {prep} {both}",
+                "wiring": f"P3WiringBook.prog {axis} {str(width == 16).lower()}",
+                "air": f"P3NativeAir.linked {vk} {regular} {ordinary_addr} {registry}",
+                "router": f"NativePayment.linked ⟨{pool}, {air}, {pcs}, {vk}⟩ true",
+            }
+        )
+        assert tuple(programs) == NAMES + JOINT
     programs = compile_programs(names, programs)
     return [
         {"name": name, "init": "0x" + code.hex(), "runtime": "0x" + runtime.hex()}

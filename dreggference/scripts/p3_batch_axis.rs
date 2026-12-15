@@ -55,6 +55,70 @@ fn interpolate(mut y: [F; D + 1]) -> [F; D + 1] {
     }
     y
 }
+// Public relay entry. Bind all 46 coordinates by replaying the child
+// transcript, and derive the 44 public projections before folding rows.
+type Gate = (usize, usize, usize);
+fn execute(x: &[F], program: &[Gate], c: usize, m: usize) -> [F; 2] {
+    let mut regs = Vec::with_capacity(92 + program.len());
+    regs.extend([Z, I]);
+    regs.extend_from_slice(&x[..90]);
+    for &(product, a, b) in program {
+        regs.push(if product == 1 {
+            regs[a] * regs[b]
+        } else {
+            regs[a] + regs[b]
+        });
+    }
+    [regs[c], regs[m]]
+}
+
+fn public_row(packet: &[u8], vk: &[u8], payload: &mut Vec<u8>) -> Vec<F> {
+    assert_eq!(packet.len(), 3192);
+    let mut state = hash(&[vk, &packet[..384]].concat());
+    let mut pos = 384;
+    let mut draw = |len: usize| {
+        state = hash(&[&state[..], &packet[pos..pos + len]].concat());
+        pos += len;
+        <[u8; 24]>::try_from(&state[..24]).unwrap()
+    };
+    for _ in 0..22 {
+        draw(0);
+    }
+    let mut words = Vec::with_capacity(46);
+    for j in 0..22 {
+        words.push(draw(if j == 0 { 120 } else { 72 }));
+    }
+    let gamma = draw(72);
+    draw(0);
+    let selector = draw(24);
+    for _ in 0..22 {
+        words.push(draw(48));
+    }
+    words.extend([selector, gamma]);
+    assert_eq!(pos, 3168);
+    payload.extend_from_slice(words.as_flattened());
+    payload.extend_from_slice(&packet[..352]);
+    let mut row: Vec<F> = words.iter().map(|x| field(x)).collect();
+    let mut weights = vec![I];
+    for &coin in &row[..6] {
+        for i in 0..weights.len() {
+            let hi = weights[i] * coin;
+            weights[i] += hi;
+            weights.push(hi);
+        }
+    }
+    for bytes in packet[..352].chunks_exact(8) {
+        let mut bits = u64::from_le_bytes(bytes.try_into().unwrap());
+        let mut val = Z;
+        while bits != 0 {
+            val += weights[bits.trailing_zeros() as usize];
+            bits &= bits - 1;
+        }
+        row.push(val);
+    }
+    row
+}
+
 fn main() {
     // Internal test driver format. No caller-selected gates reach the EVM.
     let mut input = vec![];
@@ -76,37 +140,47 @@ fn main() {
         })
         .collect();
     let basis = take(192 * 32);
-    let mut state: [u8; 32] = take(32).try_into().unwrap();
-    let beta = field(&state);
     let start = Instant::now();
-    let mut table: Vec<Vec<F>> = (0..n)
-        .map(|_| {
-            let mut row: Vec<F> = take(92 * 24).chunks_exact(24).map(field).collect();
-            let matrix = row.pop().unwrap();
-            row[90] = matrix + beta * row[90];
-            row
-        })
-        .collect();
-    assert!(data.is_empty());
-    let eval = |x: &[F]| {
-        let mut regs = Vec::with_capacity(92 + count);
-        regs.extend([Z, I]);
-        regs.extend_from_slice(&x[..90]);
-        for &(product, a, b) in &program {
-            regs.push(if product == 1 {
-                regs[a] * regs[b]
-            } else {
-                regs[a] + regs[b]
-            });
+    let joint = std::env::args().nth(1).as_deref() == Some("--joint");
+    let mut outputs = Vec::new();
+    let mut state: [u8; 32] = take(32).try_into().unwrap();
+    let mut table: Vec<Vec<F>> = Vec::with_capacity(n);
+    if joint {
+        let vk = take(32);
+        for _ in 0..n {
+            let mut row = public_row(take(3192), vk, &mut outputs);
+            for answer in execute(&row, &program, c, m) {
+                outputs.extend(packed(answer, basis));
+                row.push(answer);
+            }
+            table.push(row);
         }
-        regs[m] + beta * regs[c] + x[90]
+        let domain = b"DWW/P3/axis/v1";
+        let mut header = [0u8; 96];
+        header[32 - domain.len()..32].copy_from_slice(domain);
+        header[32..64].copy_from_slice(&state);
+        header[95] = n as u8;
+        state = hash(&[&header[..], &outputs].concat());
+    } else {
+        for _ in 0..n {
+            table.push(take(92 * 24).chunks_exact(24).map(field).collect());
+        }
+    }
+    assert!(data.is_empty());
+    let beta = field(&state);
+    for row in &mut table {
+        let matrix = row.pop().unwrap();
+        row[90] = matrix + beta * row[90];
+    }
+    let eval = |x: &[F]| {
+        let [constant, matrix] = execute(x, &program, c, m);
+        matrix + beta * constant + x[90]
     };
     let mut rho = vec![];
     for _ in 0..n.ilog2() {
         state = hash(&state);
         rho.push(field(&state))
     }
-    let mut outputs = Vec::new();
     let mut claim = Z;
     for i in 0..rho.len() {
         let pairs = table.chunks_exact(2);

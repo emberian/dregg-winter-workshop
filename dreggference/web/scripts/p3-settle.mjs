@@ -34,7 +34,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   }
   const script=fileURLToPath(new URL("../../scripts/p3_native.py",import.meta.url));
   const programs=JSON.parse(execFileSync("python3",["-B",script,"--rate",String(plan.rate),
-    ...(plan.folded?["--folded"]:[]),"--link",pool,...addresses],
+    ...(plan.folded?["--folded"]:[]),...(plan.batch?["--batch","--width",String(plan.width)]:[]),"--link",pool,...addresses],
     {encoding:"utf8",maxBuffer:4*1024*1024,stdio:["ignore","pipe","inherit"]}));
   assert.deepEqual(programs.map(p=>p.name),plan.names);
   for(const [i,p] of programs.entries()) {
@@ -175,5 +175,6 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     await reject(data);
     return {...result,directP3:true,proofBytes:legs[index].proof.length/2,proofMs:legs[index].proofMs};
   }
-  return {verifier,vk:plan.key,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
+  const batch = plan.batch ? {width:plan.width,rate:plan.rate,book:addresses[plan.names.indexOf("wiring")],encode,wireCost} : null;
+  return {verifier,vk:plan.key,batch,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
 }

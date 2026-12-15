@@ -168,10 +168,20 @@ private def invoke (addr out err : Nat) := seqList [
   c tmp, .prim (.coreOp 0x52),
   must (g tmp) err, must (eEq eReturndataSize (c 64)) (err+1)]
 
-private def checkWiring (regular ordinary : Nat) := seqList [
+private def direct (regular ordinary : Nat) := seqList [
   invoke regular aux 2, invoke ordinary (aux+64) 4,
   put a (eXor (g aux) (g (aux+64))),
-  put b (eXor (g mask) (eXor (g (aux+32)) (g (aux+96)))),
+  put b (eXor (g mask) (eXor (g (aux+32)) (g (aux+96))))]
+
+-- Lookup binds both answers to the exact raw coordinates and statement
+-- reconstructed here. The mask, final equation and PCS remain per child.
+private def fromBook (book : Nat) := seqList [
+  calldataCopy (c (raw+1456)) (c 3192) (c 192),
+  c 64,c aux,c 1648,c raw,c book,eGas,.prim (.coreOp 0xfa),
+  must .skip 8, must (eEq eReturndataSize (c 64)) 9,
+  put a (g aux), put b (eXor (g mask) (g (aux+32)))]
+
+private def finish := seqList [
   put tmp (readF (c 3168)),
   must (eEq (eXor (g sigma) (times (g wt) (g a))) (times (g b) (g tmp))) 6]
 
@@ -184,13 +194,20 @@ private def reading := seqList [
   calldataCopy (c (aux+584)) (c 3168) (c 24),
   c 608, c aux, .halt .returnOp]
 
-def prog (program regular ordinary : Nat) : EvmProg :=
+def linked (program regular ordinary book : Nat) : EvmProg :=
   { fns := P3Wide.fns
     main := seqList [
-      must (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 3192))) 7,
+      must (eAnd (eIsZero eCallvalue)
+        (if book == 0 then eEq eCalldataSize (c 3192) else
+          eOr (eEq eCalldataSize (c 3192)) (eEq eCalldataSize (c 3384)))) 7,
       P3Wide.init table,
       put state (c program), absorb (c 0) (c 384),
-      outer, inner, maskWeight, checkWiring regular ordinary, reading] }
+      outer, inner, maskWeight,
+      if book == 0 then direct regular ordinary else
+        ifThenElse (eEq eCalldataSize (c 3384)) (fromBook book) (direct regular ordinary),
+      finish, reading] }
+
+def prog (program regular ordinary : Nat) := linked program regular ordinary 0
 
 theorem prog_refines (program regular ordinary : Nat) (code : ByteArray)
     (hc : (prog program regular ordinary).compile = .ok code)
@@ -200,4 +217,13 @@ theorem prog_refines (program regular ordinary : Nat) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem linked_refines (p r o b : Nat) (code : ByteArray)
+    (hc : (linked p r o b).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((linked p r o b).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+#assert_std_axioms linked_refines
+
 end Dreggference.Evm.P3NativeAir

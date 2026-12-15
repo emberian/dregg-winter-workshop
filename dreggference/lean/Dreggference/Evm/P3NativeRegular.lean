@@ -190,16 +190,32 @@ private def lanes :=
        put linear (plus (ld linear) (mul (t 0) (plus (t 1) (t 2)))),
        put sameLane (plus (ld sameLane) (mul (lane i) (witness i)))])]
 
+private def evaluatePoint := seqList [
+    eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
+    eqs (cell u 11) ut 5, constantPart, ports, rounds, shifts, lanes,
+    set 0 (mul (ld linear) (ld sameRound)),
+    set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
+    set 2 (plus (t 0) (mul (ld nextRound) (t 1)))]
+
+-- At the folded point the first 46 field elements feed both maps.
+-- Only the ordinary evaluator consumes the remaining 44 projections.
+def joint (ordinary : Nat) : EvmProg := {
+  fns := P3Wide.fns
+  main := seqList [
+    require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 2880))) "InvalidPoint()",
+    calldataCopy (c u) (c 0) (c (46*32)),
+    put g2 (mul (ld gamma) (ld gamma)),evaluatePoint,
+    calldataCopy (c table) (c 0) (c 2880),
+    c 64,c table,c 2880,c table,c ordinary,eGas,.prim (.coreOp 0xfa),
+    require .skip "OrdinaryFailed()",
+    require (eEq eReturndataSize (c 64)) "OrdinaryFailed()",
+    returnWords [plus (ld off) (ld table),plus (t 2) (ld (table+32))]] }
+
 def prog : EvmProg := {
   fns := P3Wide.fns
   main := seqList [
     require (eAnd (eIsZero eCallvalue) (eEq eCalldataSize (c 1456))) "InvalidRegularWiring()",
-    readPoints, eqs (cell u 6) ul 5, eqs (cell v 6) vl 5,
-    eqs (cell u 11) ut 5, constantPart, ports, rounds, shifts, lanes,
-    set 0 (mul (ld linear) (ld sameRound)),
-    set 1 (mul (ld g2) (mul (ld sameLane) (ld corr))),
-    set 2 (plus (t 0) (mul (ld nextRound) (t 1))),
-    returnWords [ld off,t 2]]
+    readPoints,evaluatePoint,returnWords [ld off,t 2]]
 }
 
 theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
@@ -209,4 +225,13 @@ theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
   evmCompile_sound_jaune_exit prog code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem joint_refines (addr : Nat) (code : ByteArray)
+    (hc : (joint addr).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,s⟩) ((joint addr).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+#assert_std_axioms joint_refines
+
 end Dreggference.Evm.P3NativeRegular

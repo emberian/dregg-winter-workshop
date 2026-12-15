@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from p3_native_air import HERE, key
-from p3_native_jaune import NAMES, bundle
+from p3_native_jaune import JOINT, NAMES, bundle
 from p3_profile import PROFILES
 
 if __name__ == "__main__":
@@ -17,7 +17,7 @@ if __name__ == "__main__":
     ap.add_argument("--folded", action="store_true")
     ap.add_argument(
         "--link",
-        nargs=1 + len(NAMES),
+        nargs="+",
         help="Emit Lean bytecode for the vault followed by the proposed CREATE addresses",
     )
     ap.add_argument(
@@ -38,7 +38,31 @@ if __name__ == "__main__":
         action="store_true",
         help="Two-wallet atomic exchange with direct proofs",
     )
+    ap.add_argument(
+        "--batch",
+        action="store_true",
+        help="Independent funded payments sharing the wiring check",
+    )
+    ap.add_argument("--axis-prover", type=Path, help="Local p3_batch_axis executable")
+    ap.add_argument("--width", type=int, choices=(8, 16), default=8)
     args = ap.parse_args()
+    if args.width != 8 and not args.batch:
+        ap.error("--width is for --batch")
+    names = NAMES + JOINT if args.batch else NAMES
+    if args.link and len(args.link) != 1 + len(names):
+        ap.error("wrong CREATE sequence length")
+    if args.batch and (
+        not args.folded
+        or args.rfq
+        or args.solana_exit
+        or args.export_public
+        or (not args.link and not (args.axis_prover and args.wasm))
+    ):
+        ap.error(
+            "batch requires --folded --axis-prover EXE --wasm FILE and no other route"
+        )
+    if args.axis_prover and not args.batch:
+        ap.error("--axis-prover requires --batch")
     if args.rfq and (
         not args.wasm
         or args.solana_exit
@@ -53,14 +77,27 @@ if __name__ == "__main__":
         ap.error("--solana-exit requires --wasm and a fresh deployment")
     profile = PROFILES[args.rate]
     if args.link:
-        print(json.dumps(bundle(profile, args.folded, args.link[0], args.link[1:])))
+        print(
+            json.dumps(
+                bundle(
+                    profile,
+                    args.folded,
+                    args.link[0],
+                    args.link[1:],
+                    joint=args.batch,
+                    width=args.width,
+                )
+            )
+        )
     else:
         with TemporaryDirectory() as temp:
             data = {
                 "rate": args.rate,
                 "folded": args.folded,
                 "key": "0x" + key(profile, args.folded).hex(),
-                "names": NAMES,
+                "names": names,
+                "batch": args.batch,
+                "width": args.width,
             }
             if args.wasm is None:
                 print(json.dumps(data))
@@ -76,6 +113,8 @@ if __name__ == "__main__":
                     P3_NATIVE_INIT=str(target),
                 )
                 env.pop("P3_NATIVE_PUBLIC", None)
+                if args.batch:
+                    env["P3_AXIS_PROVER"] = str(args.axis_prover.resolve(strict=True))
                 if args.export_public:
                     args.export_public.mkdir(mode=0o700)
                     env["P3_NATIVE_PUBLIC"] = str(args.export_public.resolve())
