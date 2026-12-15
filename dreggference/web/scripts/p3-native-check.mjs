@@ -1,10 +1,19 @@
 // Isolated browser custody and direct-prover check. No RPC or private fixture export.
 import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createRequire } from "node:module";
 import { createServer } from "vite";
 import { installNativeVault } from "./p3-native-browser.mjs";
 
 const wasm = process.argv[2];
+// Optional public-only output for measuring independent verifier instances.
+const batch = process.argv.indexOf("--export-eight");
+const out = batch < 0 ? null : process.argv[batch+1];
+if (batch >= 0) {
+  assert.ok(out);
+  mkdirSync(out,{mode:0o700});
+}
 const repeat = process.argv.includes("--repeat");
 assert.ok(wasm, "Pass a direct-only WASM file");
 const { chromium } = createRequire(import.meta.url)("playwright");
@@ -32,15 +41,15 @@ try {
   });
   await invoice.context().close();
   let published = [];
-  for (const exit of [false,true]) {
+  for (const [index,exit] of (out ? Array(8).fill(false) : [false,true]).entries()) {
     const page = await fresh();
-    const result = await page.evaluate(async ({exit,address,published,repeat}) => {
+    const result = await page.evaluate(async ({exit,address,published,repeat,index,save}) => {
       const { VaultWasm } = await import("/src/vault.ts");
       const { randomBytes } = await import("/src/encoding.ts");
       const equalBytes = (a,b) => a.length===b.length && a.every((v,i)=>v===b[i]);
       const vault = await VaultWasm.load({threads:1});
       const bytes = (n,v=0) => new Uint8Array(n).fill(v);
-      const seed = exit ? 23 : 17;
+      const seed = exit ? 23 : 17+index;
       try {
         const { ownerRoot } = await vault.open(bytes(32,seed));
         const asset = bytes(32);
@@ -87,11 +96,21 @@ try {
         await refuse(()=>prove(spend),/locked/);
         await vault.open(bytes(32,seed+1));
         await refuse(()=>prove(spend),/OwnerRootMismatch/);
-        return { published:Array.from(statement.slice(128,224)),bytes:proofBytes.length,
+        return { ...(save ? {publicBytes:Array.from(statement),proof:Array.from(proofBytes)} : {}),
+          published:Array.from(statement.slice(128,224)),bytes:proofBytes.length,
           ms:Math.round(elapsed), memoryBytes };
       } finally { await vault.clear(); vault.dispose(); }
-    },{exit,address,published,repeat});
+    },{exit,address,published,repeat,index,save:Boolean(out)});
     await page.context().close();
+    if (out) {
+      const dest=join(out,String(index));
+      mkdirSync(dest,{mode:0o700});
+      assert.equal(Buffer.from(result.proof.slice(0,8)).toString(),"DWWP3N01");
+      for(const [name,bytes] of [["public",result.publicBytes],["proof",result.proof.slice(8)]])
+        writeFileSync(join(dest,name+".bin"),Buffer.from(bytes),{flag:"wx",mode:0o600});
+      delete result.proof;
+      delete result.publicBytes;
+    }
     published=result.published;
     delete result.published;
     console.log(JSON.stringify({phase:exit ? "withdrawal" : "payment",repeat,...result}));
