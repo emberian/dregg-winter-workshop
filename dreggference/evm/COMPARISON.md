@@ -19,24 +19,32 @@ The [vault](../lean/Dreggference/Evm/DreggFiVault.lean) already timestamps known
 
 [General recursion and the portal architecture](../../docs/notes/portal-recursion.md) guide the implementation. Keep application policies in Dregg programs. The gates below test the Ethereum leg. A public interchain result also needs real source settlement, authenticated remote evidence and independent recovery.
 
-The current browser check stops at local spend verification and EVM statement reconstruction. A successful deposit, root publication or target fill does not demonstrate private spending. The demo acceptance test is two independent browser wallets, a real deposit, a private send, recipient recovery after reopening, and a withdrawal by that recipient. The resulting public receipts must be independently checkable. Keep SEAL's private RFQ and relayer services as separate parity tests below.
+The [local staged route](../../docs/notes/joined-row.md) now settles a fresh two-input browser payment and a separate withdrawal on Osaka. The sender funded 200 wei from a deposit and a target fill. The recipient retained an invoice, closed the browser, then reopened without the sender and withdrew 150 wei. The vault and recipient balances changed by opposite amounts. Change of 45 and the 5 wei fee remain separate outputs. The browser uses test credentials and the originating Solana terms are synthetic.
 
-| Gate | Evidence still needed |
-| --- | --- |
-| Direct verifier | Derive the 72-byte frame and root from the vault statement and hidden proof. Verify WordAnd, wiring, Keccak-GKR, claim batch, lane and bank reduction, row sumcheck and final scalar. Emit the transcript and quotient in Lean. Connect the complete verifier to the vault's verifyReceipt call. |
-| Acceptance and cost | On unmodified Osaka Anvil, deploy through ordinary transactions. Verify a fresh wallet-generated proof, reject mismatched public fields, replay and malformed proofs, and compare roots, nullifiers, balances and events after acceptance and rejection. Measure whole transactions including intrinsic gas. |
-| Wallet delivery | Expose the row prover and hint generation to the browser or relay. Resolve memo delivery and backup. Recover the recipient's note from published data with the sender offline, then use it for another spend. |
-| Public demo | Configure Sepolia chain scope, verifier digest, addresses, explorer and wallet network handling. Publish the app and reproduce the two-wallet test from a fresh browser with no privileged test RPC methods. Record addresses and transaction hashes here. |
+| Everyday80 on local Osaka | Calls | Total gas | What the receipt establishes |
+| --- | ---: | ---: | --- |
+| Accepted private transfer | 9 | 101,589,007 | Fresh proof, two burns and three outputs |
+| Root publication | 1 | 76,021 | Outputs become usable against this root |
+| Independent withdrawal | 9 | 101,649,933 | Recipient reopened and exited with one real input and one dummy |
+| **Through recipient exit** | **19** | **203,314,961** | Excludes setup, funding and prior root publication |
+| [GF128 price control](../../docs/notes/settlement-direct.md) | 1 | 12,760,231 | Honest opening of random data, synthetic messages, failed payment equality and rolled-back effects |
 
-The December 15 [Chrome 159 rehearsal](../web/scripts/evm-check.mjs) now creates the Lean-emitted contracts with ordinary transactions on Osaka Anvil and compares deployed runtime bytes. Vault creation used 5,147,558 gas before adding the open Solana fill selector. The vault still uses test initialization parameters. Their addresses do not designate a working payment verifier. The ETH target fill used 92,373 gas and its root publication used 71,717 gas, with a synthetic Solana origin. After closing the whole originator browser context, a fresh one reconstructed the fill from a test PRF, retained order and chain logs in 10.0 ms for the measured read and recovery. It produced a 94,136-byte one-thread Quarter proof in 2.47 s with an independently generated payee. Statement reconstruction matched. The proof was never settled. The payee has no delivery packet and the local proof uses a placeholder memo hash.
+The direct price control leaves a real implementation decision. At the fixed report quote of 0.758122594 gwei and $1,399.855 per ETH, $15 allows 14,134,119 gas. A hypothetical $30 transfer allows 28,268,239 gas overall, while each Osaka transaction remains capped at 16,777,216. Test a two-stage wider-field design with an immutable proof and statement binding. A replacement relay must be able to finish from public data. The first stage must leave the notes spendable and the final call must recheck live nullifiers, authorization and expiry. Price the whole transfer and its recipient exit separately. Keep the existing profiles until the new proof has its own security analysis.
 
-The priority is a complete spend through the vault. First get the **same** statement and proof format across the browser, hidden verifier and terminal opening. Run the whole call locally even if it exceeds the transaction budget. Separately finish recipient delivery bound to the actual output commitment and memo hash. Acceptance requires a fresh recipient process to recover without sender assistance, then withdraw against the live tree. Only after that succeeds under the ordinary transaction limits does the direct Sepolia run have a passing local counterpart.
+### Shielded payment and trading demonstrations
+
+1. **Receive and spend twice.** Alice pays an offline Bob who supplied no invoice salt. Bob restores his wallet from his retained secret and the promised public or encrypted feed. He pays Carol after unrelated deposits, then Carol independently withdraws. Separately spend Alice's change and the relayer's fee. Test dropped replies, expired delivery and a replacement relay. Identify what the [pickup service](../../docs/notes/market-delivery.md) promises to retain.
+2. **Trade atomically.** Start two independent wallets with different assets. Each privately proves its leg against shared terms, including the obligations to both recipients, price, fees, expiry, chain and pool. Bind a common trade identifier so neither leg can execute alone or with a different quote. Let either party or a relay finish. Test cancellation, expiry, wrong terms and one input already spent. A failure must leave the other wallet untouched. Both recipients must reopen, recover their payouts and spend them. Record what each solicited maker, matcher, relay and public observer learns.
+3. **Clear a funded book.** Reserve competing bids and asks. Prove the allocation and issue private proceeds, change and refunds from those exact reserves. The [SDK partial-fill fixture](../crates/dreggference-sdk/tests/funded_pool5.rs) starts with trusted funds and clear amounts. Its buyer reserves 250 quote, recovers ten goods and 140 quote, and the seller is owed 110 quote. Demonstrate both wallets spending, and an unfilled owner reclaiming after expiry with the book gone. A successful fill and its refund must consume the same right. State whether the book is complete and who can learn losing limits. Correct clearing of a supplied list alone cannot answer either question.
+4. **Close the interchain purchase.** Use the [Lair and call boundaries](../../docs/notes/portal-recursion.md) to separate authority from observation. Reserve on Solana through a Powercall, accept the target fill, authenticate the finalized remote effect, and credit the winning 32-byte solver key once through the response Anchorcall. Demonstrate independent recipient exit and a separate no-fill refund. Exercise a timely fill racing a refund. The [local origin test](../../docs/notes/solana-origin.md) injects the adapter root.
+
+A public rehearsal would also need independently checkable network scope, verifier digest, deployed code, wallet configuration and receipts. All measurements above are local.
 
 A registrar-admitted root can exercise wallet plumbing locally, but it delegates validity to the registrar. Keep any such rehearsal out of the direct-verification and gas comparisons. If a complete proof exceeds the cap, price staged verification separately with the same immutable public claim and proof binding throughout, live checks at final consumption and accounting for every transaction.
 
 The direct payment route bypasses general SemVM recursion. The [fixed-point verifier](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs) rebuilds public matrix evaluators from the books and decides carried claims on the host. The [EVM component library](../lean/Dreggference/Evm/Zku1SemVmVerifier.lean) has no verifyReceipt entry point. A constant-size universal receipt remains a research goal. Raising the separate Spine bridge limit cannot complete the payment verifier.
 
-### December 15 joined cost check
+### Earlier December 15 model for a single call
 
 Run [row_spend_budget.py](../scripts/row_spend_budget.py) after generating the standard JSP2 statement and [joined row fixtures](../../docs/notes/joined-row.md). This models a full-leaf encoding with derived positions, the actual hint and the same eleven public fields. No contract accepts this proposed encoding yet.
 
@@ -66,8 +74,8 @@ From the repository root, with Foundry available, run
 ```sh
 python3 dreggference/scripts/deposit_gas.py --hardfork osaka --json /tmp/receipts.json
 python3 dreggference/scripts/compare_evm.py /tmp/receipts.json
-(cd dreggference/evm && forge test --offline --match-path test/DreggFiSettlementCost.t.sol -vv)
-(cd dreggference/web && DSIG_THREADS=3 node scripts/evm-check.mjs)
+(cd dreggference/evm && forge test --offline -j2 --match-path test/DreggFiSettlementCost.t.sol -vv)
+(cd dreggference/web && DSIG_THREADS=2 node scripts/evm-check.mjs --settle)
 ```
 
 For offline use pass `--reference PATH` with the released JSON. See
@@ -90,7 +98,7 @@ explicitly includes publication.
 | First ETH deposit with immediate publication | 154,582 / 100 | — |
 | Direct transfer verification | — | 4,189,650 / 81,764 |
 | Self-submitted transfer | — | 4,456,311 / 81,220 |
-| Two-note relayed transfer with fee | — | 4,478,156 / 82,372 |
+| Two-note relayed transfer with fee | 101,589,007 / 385,284 over nine calls | 4,478,156 / 82,372 |
 | Two-note ETH withdrawal | — | 4,482,407 / 82,372 |
 | Intent fill with 10 bps fee | — | 4,627,739 / 81,540 |
 | Intent fill, two orders and two proofs | — | 9,244,282 / 164,484 |
@@ -235,13 +243,13 @@ boundaries and process memory sampling. Keep raw repetitions.
 
 | Workstream | Current boundary | Next test of parity |
 | --- | --- | --- |
-| Settlement | Browser proofs verify locally and match the vault digest. The direct WHIR test checks an opening and public inputs. The binary front reconstructs the complete statement. | Settle a one-note transfer, two-note transfer and withdrawal on Osaka with a verifier checking the entire relation. Check spent flags, balances, new commitments and publication. |
+| Settlement | The staged verifier settled a two-input transfer and an independent withdrawal on local Osaka. | Test a fresh one-input private send and establish a real lower-cost payment with matching prover, terminal and live vault acceptance. |
 | Delivery and recovery | Passkey custody, snapshot reconstruction, proof-bound memo hashes and a log event. | Download the whole encrypted feed, authenticate each envelope against settlement, restore incoming notes from an encrypted export or sender file after relay expiry. Recover change and deposit openings without a daemon. |
 | Pending payments and links | Current standard inputs require one owner. Cross-chain refunds concern escrow. | Prove claim and refund branches with a shared nullifier and a delay measured from the recorded root. Test both orderings, old roots and a lone recipient. |
 | Relaying | A private fee note is possible. The benchmark withdrawal also uses a fee note. | Bind fee, expiry, submission context and delivery hash. Test sponsored permit deposits, a public withdrawal fee, relay failover and direct resubmission. Compare equivalent fee types. |
 | Aggregation and consolidation | A shared prover can batch work. Independent client aggregation and eight-input EVM consolidation remain open. | For 1, 2, 4, 8 and 16 withdrawals, count all authentication, certification and settlement receipts. Test partial queues and direct exit. Track root publication separately. |
 | Trading and yield | CREATE2 deposits, CoReceipt fills, cross-chain intents and a yield adapter have contract tests. | Exercise the real proof path for a private two-leg quote, atomic conversion, a bound contract call with a minimum return, and a failed redemption. |
-| Solana → Ethereum | [Chrome and Anvil](../web/scripts/evm-check.mjs) execute an ETH target fill for synthetic Solana terms. The wallet recovers the note from the event and published root and verifies a spend locally. Amounts, receiving root and intent ID are public. | Enforce the [preselected solver route](../crates/dreggference-wire/src/interchain.rs) on the host and atomically pay its full 32-byte Solana key. For open selection the [Lean destination](../lean/Dreggference/Evm/DreggFiVaultCrossChain.lean) now emits the full key. [Forge](test/SolanaFill.t.sol) and the [wire exporter](../crates/dreggference-wire/src/solana_fill.rs) match on calldata, log and candidate leaf. The browser still uses the address entrypoint. Authenticated ingestion into the Spine outbox and host credit remain open. Exercise real origin escrow, finality, settlement and refund ordering. Test unlinkability separately. |
+| Solana → Ethereum | [Local native SOL escrow](../../docs/notes/solana-origin.md) checks the full payee key against an injected adapter root. The [local EVM run](../../docs/notes/joined-row.md) uses synthetic origin terms. | Authenticate finality between hosts. Show solver credit or refund and independent recipient spending. Measure visibility of amounts, addresses and intent IDs. |
 | Wallet privacy and disclosure | Local membership checks and scoped viewing keys exist. | Test separate receiving addresses, account export and restore, selective proof of control that cannot settle, and explicit disclosure of who learns each field. |
 
 The reference's sixteen-withdrawal figure is 18,810,536 gas over **four**
