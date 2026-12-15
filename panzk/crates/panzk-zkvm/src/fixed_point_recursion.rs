@@ -1039,6 +1039,8 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
         // Check public pins, matrix decisions and Twist before tapping SemVM.
+        #[cfg(test)]
+        let host_start = std::time::Instant::now();
         let registry = FixedPointVerifier::new(leaf_program)?;
         // Registered matrices take precedence. Preserve first-match semantics
         // for caller-supplied extensions without rebuilding a Vec per child.
@@ -1096,6 +1098,10 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
 
+        #[cfg(test)]
+        let preflight_elapsed = host_start.elapsed();
+        #[cfg(test)]
+        let record_start = std::time::Instant::now();
         // Verify and record children once, then append the independent fold transcripts
         // with rebased offsets. This avoids a second child replay for points.
         let (tap_res, mut tap) = with_duplex_tap(|| -> Result<Vec<ChildArenaEntry>, DagPcdError> {
@@ -1177,6 +1183,10 @@ impl ClosedFixedPointRecursiveProver {
             Ok(entries)
         });
         let child_entries = tap_res?;
+        #[cfg(test)]
+        let record_elapsed = record_start.elapsed();
+        #[cfg(test)]
+        let matrix_start = std::time::Instant::now();
         let ends = squeeze_ends(&tap);
         let mut acc = CarriedMatrixAccumulator::new();
         // Stable recursive prefix within each matrix, even at mixed levels.
@@ -1256,6 +1266,17 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
         pending.discard_on_error();
+
+        #[cfg(test)]
+        let matrix_elapsed = matrix_start.elapsed();
+        #[cfg(test)]
+        {
+            let child_opening_bytes: usize = children.iter().map(|child| match child {
+                Leaf { zk_proof, .. } => zk_proof.opening.byte_len(),
+                Recursive { child_fixed_point, .. } => child_fixed_point.zk_proof.opening.byte_len(),
+            }).sum();
+            eprintln!("fp host preflight={preflight_elapsed:?} child_verify_and_record={record_elapsed:?} matrix_sources_and_folds={matrix_elapsed:?} child_opening_bytes={child_opening_bytes}");
+        }
 
         // 3. Compute the frontier and `vpBook` `DRGLINK/BUS/v1`
         //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,

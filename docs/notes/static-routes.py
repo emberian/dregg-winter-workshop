@@ -172,11 +172,25 @@ def main():
               f" {counts['hash']:4} {counts['perm']:4}   {' '.join(labels)}")
         if lit:
             print("  literal cell indices:", sorted(a for a in reads if a is not None))
-    # Static entry route candidates have no other incoming pointer site.
-    # A loop back to the same region must already use the adjacent port.
-    heads = {dst: width for kind, dst, width in regs[0][2]
-             if kind == 0 and dst is not None and incoming[dst] == 1
-             and any(k == 1 and d == dst for k, d, _ in regs[dst][2])}
+    # A call can bind row 0 if no earlier entry call can reach that
+    # callee. Later calls may still use pointer links to other rows.
+    # Include every declared edge because an enable can depend on the witness.
+    def reachable(start):
+        seen, pending = set(), [start]
+        while pending:
+            r = pending.pop()
+            if r is None:
+                return set(range(len(regs)))
+            if r not in seen:
+                seen.add(r)
+                pending.extend(dst for _, dst, _ in regs[r][2])
+        return seen
+
+    heads, earlier = {}, set()
+    for kind, dst, width in regs[0][2]:
+        if kind == 0 and dst is not None and dst not in earlier:
+            heads[dst] = width
+        earlier.update(reachable(dst))
     assert None not in incoming, "recheck reachability for unresolved callees"
     assert all(k != 1 or dst == i for i, reg in enumerate(regs) for k, dst, _ in reg[2])
     print("Entry row-0 candidates (destination:width)", heads)
