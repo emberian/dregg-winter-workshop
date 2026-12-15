@@ -131,6 +131,12 @@ impl Transition {
     pub fn from_lean_wprg(bytes: &[u8], lanes: usize) -> Result<Self, StepError> {
         let bundle =
             WordCircuitBundle::from_lean_wprg_bytes(bytes).map_err(|_| StepError::Codec)?;
+        Self::from_bundle(bundle, lanes)
+    }
+
+    /// Register the same decoded circuit used by a native witness evaluator.
+    pub fn from_bundle(bundle: WordCircuitBundle, lanes: usize) -> Result<Self, StepError> {
+        bundle.validate().map_err(|_| StepError::Codec)?;
         if bundle.input_words != 4 || bundle.output_words != 4 || !bundle.mul_rows.is_empty() {
             return Err(StepError::BadStatement(
                 "expected four-word WordAnd transition",
@@ -280,6 +286,33 @@ impl Transition {
         Ok(VerifiedTransition { proof, steps })
     }
 
+    /// Check a concrete application block locally, including every link.
+    /// Useful for a node choosing a branch when several successors satisfy
+    /// the registered relation.
+    pub fn check_block<W: AsRef<[u64]>>(
+        &self,
+        start: State,
+        lanes: &[W],
+    ) -> Result<State, StepError> {
+        if lanes.len() != self.ports.lanes {
+            return Err(StepError::BadStatement("wrong transition batch size"));
+        }
+        let mut current = start;
+        for row in lanes {
+            let lane = row.as_ref();
+            if lane.len() != self.lane_words() {
+                return Err(StepError::BadStatement("incorrect padded lane width"));
+            }
+            if self.ports.input.map(|i| lane[i]) != current || !self.vk.batch_sys.eval_check(lane) {
+                return Err(StepError::BadStatement(
+                    "unsatisfied transition or discontinuous state",
+                ));
+            }
+            current = self.ports.output.map(|i| lane[i]);
+        }
+        Ok(current)
+    }
+
     /// Extend from genesis or a checked prefix, with one 64-word witness
     /// per application of the registered program.
     pub fn append(
@@ -301,9 +334,6 @@ impl Transition {
         lanes: &[W],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        if lanes.len() != self.ports.lanes {
-            return Err(StepError::BadStatement("wrong transition batch size"));
-        }
         let (prev, count) = match prior {
             None => (initial, 0),
             Some(p) => {
@@ -313,20 +343,10 @@ impl Transition {
                 (p.state(), p.steps)
             }
         };
-        let mut current = prev;
+        let current = self.check_block(prev, lanes)?;
         let mut batch = vec![0u64; BATCH_WORDS];
         for (dst, lane) in batch.chunks_exact_mut(self.lane_words()).zip(lanes) {
-            let lane = lane.as_ref();
-            if lane.len() != self.lane_words() {
-                return Err(StepError::BadStatement("incorrect padded lane width"));
-            }
-            dst.copy_from_slice(lane);
-            if self.ports.input.map(|i| lane[i]) != current || !self.vk.batch_sys.eval_check(lane) {
-                return Err(StepError::BadStatement(
-                    "unsatisfied transition or discontinuous state",
-                ));
-            }
-            current = self.ports.output.map(|i| lane[i]);
+            dst.copy_from_slice(lane.as_ref());
         }
         let steps = count
             .checked_add(lanes.len() as u64)

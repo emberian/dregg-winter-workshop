@@ -2,10 +2,11 @@
 //! are four comma-separated u64s. Text witnesses have one lane per line,
 //! with decimal words separated by whitespace. Omitted trailing words are zero.
 use dsig_field::rng::XofRng;
-use dsig_sheetpan::transition::{Lane, State, Transition};
+use dsig_sheetpan::transition::{State, Transition};
 use std::{env, fs, io::Write, process::ExitCode, time::Instant};
 
-const USAGE: &str = "recursive_transition PROGRAM LANES GENESIS COUNT END verify RECEIPT
+const USAGE: &str = "recursive_transition PROGRAM LANES capacity
+recursive_transition PROGRAM LANES GENESIS COUNT END verify RECEIPT
 recursive_transition PROGRAM LANES GENESIS COUNT END prove WITNESS OUT [PRIOR]";
 
 fn state(text: &str) -> Result<State, String> {
@@ -17,13 +18,13 @@ fn state(text: &str) -> Result<State, String> {
         .map_err(|_| USAGE.to_owned())
 }
 
-fn witness(text: &str, lanes: usize) -> Result<Vec<Lane>, String> {
+fn witness(text: &str, lanes: usize, width: usize) -> Result<Vec<Vec<u64>>, String> {
     let mut rows = Vec::with_capacity(lanes);
     for line in text.lines() {
         if rows.len() >= lanes || line.trim().is_empty() {
             return Err("unexpected witness row".into());
         }
-        let mut lane = [0; 64];
+        let mut lane = vec![0; width];
         for (i, word) in line.split_whitespace().enumerate() {
             *lane.get_mut(i).ok_or("too many witness words")? = word
                 .parse()
@@ -39,6 +40,15 @@ fn witness(text: &str, lanes: usize) -> Result<Vec<Lane>, String> {
 
 fn run() -> Result<(), String> {
     let args = env::args().skip(1).collect::<Vec<_>>();
+    if let [path, lanes, command] = args.as_slice() {
+        if command == "capacity" {
+            let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let app = Transition::from_lean_wprg(&bytes, lanes.parse().map_err(|_| USAGE)?)
+                .map_err(|e| format!("key: {e:?}"))?;
+            println!("{:#?}", app.capacity());
+            return Ok(());
+        }
+    }
     let [path, lanes, initial, count, end, command, rest @ ..] = args.as_slice() else {
         return Err(USAGE.into());
     };
@@ -55,7 +65,7 @@ fn run() -> Result<(), String> {
         ("verify", [receipt]) => read(receipt)?,
         ("prove", [rows, out, prior @ ..]) if prior.len() <= 1 => {
             let text = fs::read_to_string(rows).map_err(|e| format!("{rows}: {e}"))?;
-            let rows = witness(&text, lanes)?;
+            let rows = witness(&text, lanes, program.lane_words())?;
             let ports = program.ports();
             let first = ports.input.map(|i| rows[0][i]);
             if ports.output.map(|i| rows[lanes - 1][i]) != end {
@@ -79,7 +89,7 @@ fn run() -> Result<(), String> {
                 .fill(&mut seed);
             let start = Instant::now();
             let bytes = program
-                .append(initial, prev.as_ref(), &rows, seed)
+                .append_wide(initial, prev.as_ref(), &rows, seed)
                 .map_err(|e| format!("append: {e:?}"))?;
             println!("prove={:?}", start.elapsed());
             bytes
