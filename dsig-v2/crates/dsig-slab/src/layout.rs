@@ -44,6 +44,8 @@ use dsig_field::par;
 
 use crate::claim_batch::{ClaimView, Term};
 
+pub mod transfer;
+
 /// Index of a segment in its [`Layout`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SegId(pub usize);
