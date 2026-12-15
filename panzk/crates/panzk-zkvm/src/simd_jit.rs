@@ -622,12 +622,62 @@ impl CompiledWordWitness {
         self.stage_ends.len()
     }
 
+    /// Stable-partition each stage by the transitive dependencies of its
+    /// observable words. Each word is defined once. A needed step therefore
+    /// depends only on inputs and other needed steps, and can move ahead of
+    /// skipped steps within its stage. Both subsequences retain their order.
+    /// The complete schedule still materializes every proof witness word.
+    pub(crate) fn execution_prefixes(&mut self, roots: impl Iterator<Item = usize>) -> Vec<usize> {
+        let mut needed = vec![false; self.word_count];
+        for i in roots {
+            needed[i] = true;
+        }
+        for step in self.steps.iter().rev() {
+            if needed[step.dst as usize] {
+                // Recurrence self-terms refer only to dst.
+                for (at, n) in [(step.a_off, step.a_len), (step.b_off, step.b_len), (step.c_off, step.c_len)] {
+                    for term in &self.terms[at as usize..at as usize + n as usize] {
+                        needed[term.word_idx as usize] = true;
+                    }
+                }
+            }
+        }
+        let mut deferred = Vec::new();
+        let mut start = 0;
+        self.stage_ends.iter().map(|&end| {
+            let mut dst = start;
+            for i in start..end {
+                let step = self.steps[i];
+                if needed[step.dst as usize] {
+                    self.steps[dst] = step;
+                    dst += 1;
+                } else {
+                    deferred.push(step);
+                }
+            }
+            self.steps[dst..end].copy_from_slice(&deferred);
+            deferred.clear();
+            start = end;
+            dst
+        }).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prefix_step_count(&self, ends: &[usize]) -> usize {
+        ends.iter().zip(core::iter::once(&0).chain(&self.stage_ends)).map(|(end, start)| end - start).sum()
+    }
+
+    pub(crate) fn eval_prefix(&self, stage: usize, end: usize, words: &mut [u64]) {
+        let start = if stage == 0 { 0 } else { self.stage_ends[stage - 1] };
+        debug_assert!(end <= self.stage_ends[stage]);
+        self.eval_steps(&self.steps[start..end], words);
+    }
+
     /// Run stage `stage` of the schedule on one lane: the steps solvable once the inputs of stages
     /// `0..=stage` are in `out_words` (the caller writes each stage's inputs before running it).
     pub fn eval_stage(&self, stage: usize, out_words: &mut [u64]) {
         assert!(out_words.len() >= self.word_count, "output buffer shorter than word_count");
-        let start = if stage == 0 { 0 } else { self.stage_ends[stage - 1] };
-        self.eval_steps(&self.steps[start..self.stage_ends[stage]], out_words);
+        self.eval_prefix(stage, self.stage_ends[stage], out_words);
     }
 
     fn eval_steps(&self, steps: &[CompiledStep], out_words: &mut [u64]) {
