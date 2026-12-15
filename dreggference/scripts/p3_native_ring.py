@@ -36,6 +36,33 @@ def payload(path,draws,folded=False):
     return result
 
 
+def _tables():
+    # All three 4-bit table families share the same XOR doubling.
+    setup=[]
+    for i in range(1,16):
+        low=i&-i
+        seed="abcd"[low.bit_length()-1]
+        val=seed if i==low else f"xor({seed},mload(add(p,{32*(i-low)})))"
+        setup.append(f"mstore(add(p,{32*i}),{val})")
+    loads=xor(f"mload(add({128+8192*(i//2)+512*(i%2)},and(shr({187+i*4},x),480)))" for i in range(16))
+    return """
+        function expand4(p,a,b,c,d) {
+            mstore(p,0)
+            @SETUP@
+        }
+        function nibbleTable(p,src) {
+            expand4(p,mload(src),mload(add(src,32)),mload(add(src,64)),mload(add(src,96)))
+        }
+        function lowK(tab,src) -> k {
+            let x:=calldataload(src)
+            k:=@LOADS@
+        }
+        function lowF(tab,src) -> v {
+            v:=or(lowK(tab,src),or(shl(2,lowK(tab,add(src,8))),shl(4,lowK(tab,add(src,16)))))
+        }
+    """.replace("@SETUP@","\n".join(setup)).replace("@LOADS@",loads)
+
+
 def _weights():
     # A column pair occupies the low two bits of each byte. Multiplying
     # by 65 places two pairs together at positions 6..9 every 16 bits.
@@ -44,20 +71,12 @@ def _weights():
         raw=inv[2*(i//4)+32*(i&1)+(i//2)%2]
         return int.from_bytes(raw.to_bytes(8,'little'),'big')
     setup=' '.join(f'mstore(add(tab,{512*(i//4)+32*(8+i%4)}),{reverse(i)})' for i in range(64))
-    loads=xor(f'mload(add(add(tab,{i*512}),and(shr({1+16*i},v),480)))' for i in range(16))
+    loads=xor(f'mload(add({128+i*512},and(shr({1+16*i},v),480)))' for i in range(16))
     return """
         function inverseTable(tab) {
             @SETUP@
             for {let start:=tab} lt(start,add(tab,8192)) {start:=add(start,512)} {
-                mstore(start,0)
-                let ptr:=add(start,256)
-                for {let size:=32} lt(size,512) {size:=shl(1,size)} {
-                    let x:=mload(ptr)
-                    ptr:=add(ptr,32)
-                    for {let p:=start} lt(p,add(start,size)) {p:=add(p,32)} {
-                        mstore(add(p,size),xor(x,mload(p)))
-                    }
-                }
+                nibbleTable(start,add(start,256))
             }
         }
         function outK(tab,x) -> k {
@@ -82,7 +101,7 @@ def _weights():
             // Highest point index varies fastest in the table.
             for {let pos:=144} pos {} {
                 pos:=sub(pos,24)
-                let x:=readF(tab,pos)
+                let x:=lowF(tab,pos)
                 for {let i:=0} lt(i,width) {i:=add(i,32)} {
                     let p:=add(weights,i)
                     let v:=times(x,mload(p))
@@ -103,7 +122,9 @@ def _weights():
 def _validate():
     # The tensor is 192 rows of 64 bits. Each of the three blocks gives
     # one GF64 limb of each of the 64 Poly192 values after transposition.
-    layers=' '.join(f'butterfly(p,{1<<i},{((1<<64)-1)//(1+(1<<(1<<i)))})' for i in range(6))
+    swaps=" ".join(f"x:=or(shl({d},and(x,{k})),and(shr({d},x),{k}))"
+                   for d in (8,16,32) for k in [((1<<192)-1)//((1<<d)+1)])
+    layers=' '.join(f'butterfly(p,{1<<i},{((1<<192)-1)//(1+(1<<(1<<i)))})' for i in range(6))
     return """
         function butterfly(base,d,mask) {
             let end:=add(base,2048)
@@ -119,24 +140,30 @@ def _validate():
                 }
             }
         }
+        // Transpose the three limb matrices together. Each mask repeats
+        // its low d bits every 2d, so no exchange crosses a limb boundary.
+        function swapLimbs(x) -> v {
+            @SWAP@
+            v:=x
+        }
         function transpose(p,src) {
             for {let i:=0} lt(i,512) {i:=add(i,8)} {
-                mstore(add(p,shl(2,i)),swap(shr(192,calldataload(add(src,i)))))
+                let ptr:=add(src,i)
+                let a:=shr(192,calldataload(ptr))
+                let b:=shr(192,calldataload(add(ptr,512)))
+                let c:=shr(192,calldataload(add(ptr,1024)))
+                mstore(add(p,shl(2,i)),swapLimbs(or(a,or(shl(64,b),shl(128,c)))))
             }
             @LAYERS@
         }
-        function column(tab,p) -> limbValue {
-            limbValue:=decodeWord(tab,shl(192,swap(mload(p))))
-        }
         function validate(tab) {
             let base:=0x15000
-            for {let i:=0} lt(i,1536) {i:=add(i,512)} {
-                transpose(add(base,shl(2,i)),add(576,i))
-            }
+            transpose(base,576)
             for {let p:=base} lt(p,add(base,2048)) {p:=add(p,32)} {
-                let x:=column(tab,p)
-                let y:=column(tab,add(p,2048))
-                let z:=column(tab,add(p,4096))
+                let v:=swapLimbs(mload(p))
+                let x:=decodeWord(tab,shl(192,v))
+                let y:=decodeWord(tab,shl(128,v))
+                let z:=decodeWord(tab,shl(64,v))
                 mstore(p,or(x,or(shl(2,y),shl(4,z))))
             }
             let width:=2048
@@ -152,23 +179,105 @@ def _validate():
             }
             if iszero(eq(readF(tab,0),mload(base))) { revert(0,0) }
         }
-    """.replace("@LAYERS@",layers)
+    """.replace("@LAYERS@",layers).replace("@SWAP@",swaps)
+
+
+
+def _frob_tables():
+    """K is two GF32 coordinates in the low bits of each byte.
+    Four consecutive coefficient bits index a 16-entry lookup table.
+    The stage m=96 is just quadratic conjugation over GF32.
+    """
+    _, inverse = matrices()
+    # Slot 0 holds the inverse-cube Frobenius 189 = 61 mod 64.
+    # Slot i>0 holds Frobenius 96 >> i. All fix the cubic generator.
+    columns = []
+    for m in (61, 48, 24, 12, 6, 3):
+        for j in range(64):
+            v = inverse[j//2 + 32*(j%2)]
+            for _ in range(m):
+                v = ring.mul64(v,v)
+            columns.append(v)
+    constants = []
+    for i in range(0,len(columns),4):
+        packed = b"".join(v.to_bytes(8,"little") for v in columns[i:i+4])
+        constants.append(f"mstore({0x18000+i*8},0x{packed.hex()})")
+    loads = xor(f"mload(add({0x19000+512*i},and(shr({16*i+1},v),480)))" for i in range(16))
+    return """
+        function initShiftMaps() {
+            @CONSTANTS@
+        }
+        function prepareShift(tab,slot) {
+            let src:=add(0x18000,shl(9,slot))
+            for {let p:=0x19000} lt(p,0x1b000) {p:=add(p,512)} {
+                let x:=mload(src)
+                let a:=decodeWord(tab,x)
+                let b:=decodeWord(tab,shl(64,x))
+                let c:=decodeWord(tab,shl(128,x))
+                let d:=decodeWord(tab,shl(192,x))
+                expand4(p,a,b,c,d)
+                src:=add(src,32)
+            }
+        }
+        function shiftK(x) -> y {
+            let v:=mul(65,and(x,@P@))
+            y:=@LOADS@
+        }
+        function shift(x,n) -> v {
+            if eq(n,96) {
+                v:=xor(x,and(shr(1,x),mul(@W@,21)))
+                leave
+            }
+            v:=or(shiftK(x),or(shl(2,shiftK(shr(2,x))),shl(4,shiftK(shr(4,x)))))
+        }
+    """.replace("@CONSTANTS@","\n".join(constants)).replace("@LOADS@",loads)
+
+
+def _folded():
+    body=ring.folded_body()
+    i=body.index("        function shift(x,n)")
+    j=body.index("        function foldLine(",i)
+    body=body[:i]+_frob_tables()+body[j:]
+    assert body.count("            initPowers()") == body.count("                s:=foldLine") == 1
+    body=body.replace("            initPowers()", """            initPowers()
+            initShiftMaps()
+            prepareShift(tab,0)""")
+    return body.replace("                s:=foldLine", """                if i { prepareShift(tab,i) }
+                s:=foldLine""")
 
 
 def source(folded=False):
     # The high 17 coordinates are unchanged. The low six precede the
     # tensor, shifting every subsequent byte of the old fixed schedule.
     check=ring.fixed().split('        function eqLow',1)[1]
-    body=ring.folded_body() if folded else ring.direct()
+    body=_folded() if folded else ring.direct()
     common='        function eqLow'+check+body
     offsets=(432,1968,1992,2136,2736,2760,2776)
     common=re.sub(r"\b(?:"+"|".join(map(str,offsets))+r")\b",lambda m:str(int(m[0])+144),common)
     common=common.replace(ring.DOMAIN.decode(),DOMAIN.decode())
     # Keep the byte LUT conversion shared with P3Fold.
     init=conversion().split('function readFold64')[0].replace('initFoldBasis','initialize')
-    read=ring.basis()
-    read=read[read.index("function readK("):read.index("function serialize(")]
-    fns=ring.field()+init+read+_weights()+_validate()+common
+    # Only 18 conversions on the low-coordinate entry. Build two small
+    # subsets per byte and leave before expanding the entire byte table.
+    assert init.count("mstore(base,0)") == 1
+    init=init.replace("mstore(base,0)","""
+        if eq(calldatasize(),144) {
+            nibbleTable(base,add(base,4096))
+            nibbleTable(add(base,512),add(base,4224))
+            continue
+        }
+        mstore(base,0)""")
+    # The forward table is always at 0x80. Specializing the 8 byte
+    # offsets also avoids carrying a dynamic address on the stack.
+    loads = xor(f"mload(add({128+8192*i},and(shr({187+i*8},x),8160)))" for i in range(8))
+    read = """
+        function readK(tab,src) -> value { value:=decodeWord(tab,calldataload(src)) }
+        function decodeWord(tab,x) -> value { value:=@LOADS@ }
+        function readF(tab,p) -> value {
+            value:=or(readK(tab,p),or(shl(2,readK(tab,add(p,8))),shl(4,readK(tab,add(p,16)))))
+        }
+    """.replace("@LOADS@",loads)
+    fns=ring.field()+init+read+_tables()+_weights()+_validate()+common
     src="""// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 contract P3NativeRing {
@@ -176,8 +285,8 @@ contract P3NativeRing {
         assembly ("memory-safe") {
             @FUNCTIONS@
             if iszero(or(eq(calldatasize(),144),eq(calldatasize(),@LENGTH@))) {revert(0,0)}
-            let tab:=mload(64)
-            mstore(64,0x17000)
+            let tab:=128
+            mstore(64,0x1b000)
             initialize(tab)
             let eqs:=0x10800
             if eq(calldatasize(),144) {lowWeights(tab,eqs)}
@@ -333,14 +442,79 @@ def test(init,paths,folded):
                   "calldata",len(raw),"refused",len(refused))
 
 
+
+def compare_browser(root, previous):
+    """Recover the ring inputs directly from prior funded browser packets.
+
+    The unmodified AIR yields the opening point and the transcript replay
+    supplies every draw. Both verifiers receive exactly the same advice.
+    No private trace or new browser build is used by this comparison.
+    """
+    import p3_native_air as air
+    import p3_native_pcs as pcs
+    from p3_decision import solc
+    from row_effects import word
+
+    with local_osaka() as rpc:
+        send = transaction_sender(rpc)
+        def deploy(init):
+            return send(init)["contractAddress"]
+
+        def view(target, data):
+            out = rpc("eth_call", dict(to=target,data="0x"+data.hex()), "latest")
+            return bytes.fromhex(out[2:])
+
+        regular = deploy((root/"P3NativeRegular.init.bin").read_bytes())
+        ordinary = deploy((root/"P3NativeOrdinary.init.bin").read_bytes())
+        engines = [deploy(previous.read_bytes()), deploy(solc(source(True),air.COMPILER))]
+        for rate in (5,8):
+            profile = pcs.PROFILES[rate]
+            key = air.key(profile,True)
+            verifier = deploy(air.compile_air(profile,True) + word(int(regular,16)) + word(int(ordinary,16)))
+            for leg in ("transfer","withdraw"):
+                path = root/f"export{rate}"/leg
+                assert (path/"program.bin").read_bytes()==key
+                proof = (path/"proof.bin").read_bytes()
+                public = (path/"public.bin").read_bytes()
+                claim = view(verifier,public+proof[:air.HEAD])
+                assert len(claim)==608 and claim[:32]==proof[:32]
+                assert claim[-24:]==proof[air.HEAD-24:air.HEAD]
+                tensor = proof[air.HEAD:air.HEAD+1536]
+                def digest(data):
+                    return bytes.fromhex(rpc("web3_sha3","0x"+data.hex())[2:])
+                wire = claim[:584]+proof[air.HEAD:air.HEAD+3256]
+                transcript = pcs.replay(wire,digest=digest,profile=profile)
+                extra = proof[air.HEAD+3256:air.HEAD+3256+ring.ADVICE]
+                raw = claim[584:]+claim[32:584]+tensor+transcript[:768]+extra
+                assert len(raw)==FOLDED and read_tensor(tensor,claim[440:584])==claim[584:]
+                for name,data in (("weights",claim[440:584]),("closure",raw)):
+                    old,new = [view(engine,data) for engine in engines]
+                    assert old==new
+                    if name=="weights":
+                        assert new==low_weights(data)
+                    else:
+                        assert len(new)==48 and new[24:]==extra[:24]
+                    charges = [int(send(data,a)["gasUsed"],16) for a in engines]
+                    print(rate,leg,name,*charges,"saved",charges[0]-charges[1])
+
+
 if __name__=="__main__":
     cli=argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("paths",type=Path,nargs="+")
+    cli.add_argument("paths",type=Path,nargs="*")
+    cli.add_argument("--browser-export",type=Path,help="replay the funded export5 and export8 packet pairs")
+    cli.add_argument("--baseline",type=Path,help="prior folded creation code for --browser-export")
     cli.add_argument("--folded",action="store_true")
     cli.add_argument("--rlib",type=Path)
     cli.add_argument("--prover",type=Path)
     cli.add_argument("--emit",type=Path)
     args=cli.parse_args()
+    if args.browser_export or args.baseline:
+        if not (args.browser_export and args.baseline) or args.paths or args.emit:
+            cli.error("use --browser-export ROOT --baseline PREVIOUS by themselves")
+        compare_browser(args.browser_export,args.baseline)
+        raise SystemExit(0)
+    if not args.paths:
+        cli.error("supply at least one fixture directory")
     if args.rlib:
         if not args.prover:
             cli.error("--rlib requires --prover DEST")
