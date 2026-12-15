@@ -1041,7 +1041,11 @@ fn sync_directory(dir: &Path) -> Result<(), String> {
 fn write_recovery_file(dir: &Path, name: &str, record: &impl Serialize) -> Result<(), String> {
     let mut file = fs::OpenOptions::new().create_new(true).write(true).open(dir.join(name))
         .map_err(|e| format!("create {name}: {e}"))?;
-    serde_json::to_writer(&mut file, record).map_err(|e| format!("write {name}: {e}"))?;
+    {
+        let mut writer = std::io::BufWriter::new(&mut file);
+        serde_json::to_writer(&mut writer, record).map_err(|e| format!("write {name}: {e}"))?;
+        writer.flush().map_err(|e| format!("flush {name}: {e}"))?;
+    }
     file.sync_all().map_err(|e| format!("sync {name}: {e}"))?;
     sync_directory(dir)
 }
@@ -1057,11 +1061,15 @@ fn require_reconciled(dir: &Path) -> Result<(), String> {
 
 /// Write `ledger.json` through an fsynced temporary file and an atomic rename.
 fn write_ledger_atomic(state_dir: &Path, ledger: &PersistedLedger) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(ledger).map_err(|e| e.to_string())?;
+    write_ledger_bytes_atomic(state_dir, &bytes)
+}
+
+fn write_ledger_bytes_atomic(state_dir: &Path, bytes: &[u8]) -> Result<(), String> {
     let path = state_dir.join("ledger.json");
     let tmp = state_dir.join("ledger.json.tmp");
-    let bytes = serde_json::to_vec_pretty(ledger).map_err(|e| e.to_string())?;
     let mut f = fs::File::create(&tmp).map_err(|e| format!("create ledger tmp: {e}"))?;
-    f.write_all(&bytes).map_err(|e| format!("write ledger tmp: {e}"))?;
+    f.write_all(bytes).map_err(|e| format!("write ledger tmp: {e}"))?;
     f.sync_all().map_err(|e| format!("fsync ledger tmp: {e}"))?;
     drop(f);
     fs::rename(&tmp, &path).map_err(|e| format!("rename ledger.json: {e}"))?;
@@ -1552,13 +1560,26 @@ fn rpc_raw_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, Str
     Err(format!("RPC {method} exhausted retries"))
 }
 
+#[derive(Serialize, Deserialize)]
+struct DepositLifetime {
+    blockhash: String,
+    last_valid_height: u64,
+}
+
 fn get_latest_blockhash(rpc_url: &str) -> Result<Hash, String> {
+    recent_blockhash(rpc_url).map(|(hash, _)| hash)
+}
+
+fn recent_blockhash(rpc_url: &str) -> Result<(Hash, DepositLifetime), String> {
     let res = rpc_raw_call(rpc_url, "getLatestBlockhash", json!([{"commitment": "confirmed"}]))?;
     let bh = res
         .pointer("/value/blockhash")
         .and_then(Value::as_str)
         .ok_or("missing blockhash")?;
-    Hash::from_str(bh).map_err(|e| format!("bad blockhash: {e}"))
+    let hash = Hash::from_str(bh).map_err(|e| format!("bad blockhash: {e}"))?;
+    let last_valid_height = res.pointer("/value/lastValidBlockHeight")
+        .and_then(Value::as_u64).ok_or("missing lastValidBlockHeight")?;
+    Ok((hash, DepositLifetime { blockhash: bh.to_owned(), last_valid_height }))
 }
 
 fn send_raw_wire_and_confirm(rpc_url: &str, wire: &[u8]) -> Result<String, ChainError> {
@@ -1632,6 +1653,28 @@ fn stage_failure(
     (code, body)
 }
 
+fn prepare_v0(
+    rpc_url: &str,
+    ixs: &[Instruction],
+    payer: &Keypair,
+    signers: &[&Keypair],
+    alts: &[AddressLookupTableAccount],
+) -> Result<(Vec<u8>, String, DepositLifetime), String> {
+    let (bh, lifetime) = recent_blockhash(rpc_url)?;
+    let msg = V0Message::try_compile(&payer.pubkey(), ixs, alts, bh)
+        .map_err(|e| format!("v0 message compile: {e}"))?;
+    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), signers)
+        .map_err(|e| format!("v0 tx sign: {e}"))?;
+    let wire = bincode::serialize(&tx).map_err(|e| format!("v0 serialize: {e}"))?;
+    if wire.len() > 1_232 {
+        return Err(format!(
+            "v0 tx size {} B exceeds 1,232 B Solana MTU",
+            wire.len()
+        ));
+    }
+    Ok((wire, tx.signatures[0].to_string(), lifetime))
+}
+
 fn send_v0_and_confirm(
     rpc_url: &str,
     ixs: &[Instruction],
@@ -1639,22 +1682,7 @@ fn send_v0_and_confirm(
     signers: &[&Keypair],
     alts: &[AddressLookupTableAccount],
 ) -> Result<String, ChainError> {
-    let prepare = || -> Result<_, String> {
-        let bh = get_latest_blockhash(rpc_url)?;
-        let msg = V0Message::try_compile(&payer.pubkey(), ixs, alts, bh)
-            .map_err(|e| format!("v0 message compile: {e}"))?;
-        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), signers)
-            .map_err(|e| format!("v0 tx sign: {e}"))?;
-        let wire = bincode::serialize(&tx).map_err(|e| format!("v0 serialize: {e}"))?;
-        if wire.len() > 1_232 {
-            return Err(format!(
-                "v0 tx size {} B exceeds 1,232 B Solana MTU",
-                wire.len()
-            ));
-        }
-        Ok((wire, tx.signatures[0].to_string()))
-    };
-    let (wire, sig) = prepare().map_err(ChainError::Signing)?;
+    let (wire, sig, _) = prepare_v0(rpc_url, ixs, payer, signers, alts).map_err(ChainError::Signing)?;
     send_signed_wire(rpc_url, &wire, Some(sig))
 }
 
@@ -5869,6 +5897,217 @@ fn derive_wibe_escrow_spend_key(claim_seed: &[u8; 32], gate_id: &[u8; 32]) -> [u
     out
 }
 
+/// The relayer authenticates both ledger versions and the target pool. Only the
+/// signed transaction's identifier is persisted, never its wire or note opening.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingDeposit {
+    lifetime: DepositLifetime,
+    previous_digest: [u8; 32],
+    candidate: String,
+    seal: String,
+}
+
+fn ledger_digest(ledger: &PersistedLedger) -> Result<[u8; 32], String> {
+    let bytes = serde_json::to_vec(ledger).map_err(|e| e.to_string())?;
+    Ok(ledger_bytes_digest(&bytes))
+}
+
+fn ledger_bytes_digest(bytes: &[u8]) -> [u8; 32] {
+    keccak256_parts(&[b"DRGPOOL5/LEDGER/v1", bytes])
+}
+
+fn deposit_seal(
+    cfg: &DevnetConfig,
+    relayer: &Keypair,
+    previous: &[u8; 32],
+    candidate: &[u8; 32],
+    lifetime: &DepositLifetime,
+) -> Result<String, String> {
+    let target = serde_json::to_vec(&[
+        &cfg.genesis_hash, &cfg.dreggfi_program_id, &cfg.pool5_pda,
+        &cfg.pool_id_hex, &cfg.pool_scope_hex, &cfg.relayer_pubkey,
+    ]).map_err(|e| e.to_string())?;
+    let digest = keccak256_parts(&[
+        b"DRGPOOL5/PENDING-WIBE/v2", &target, previous, candidate,
+        &lifetime.last_valid_height.to_le_bytes(), lifetime.blockhash.as_bytes(),
+    ]);
+    Ok(relayer.sign_message(&digest).to_string())
+}
+
+fn journal_deposit(st: &DaemonState, before: &PersistedLedger, lifetime: DepositLifetime) -> Result<String, String> {
+    // One serialization supplies the seal, the journal, and the eventual atomic ledger write.
+    let previous_digest = ledger_digest(before)?;
+    let candidate = serde_json::to_string(&st.ledger).map_err(|e| e.to_string())?;
+    let seal = deposit_seal(&st.cfg, &st.relayer, &previous_digest, &ledger_bytes_digest(candidate.as_bytes()), &lifetime)?;
+    let journal = PendingDeposit { previous_digest, candidate, seal, lifetime };
+    write_recovery_file(&st.state_dir, PENDING_DEPOSIT, &journal)?;
+    Ok(journal.candidate)
+}
+
+fn clear_pending_deposit(dir: &Path) -> Result<(), String> {
+    fs::remove_file(dir.join(PENDING_DEPOSIT)).map_err(|e| e.to_string())?;
+    sync_directory(dir)
+}
+
+enum DepositObservation {
+    Status(Value),
+    Expired,
+}
+
+/// Missing history by itself never releases a journal. A non-durable
+/// blockhash must be invalid on a finalized bank *past* expiry. The caller
+/// must then observe the append-only pool at or after that bank, and
+/// reconciliation still requires exact parity with the previous ledger.
+fn expired_deposit_slot(
+    lifetime: &DepositLifetime,
+    epoch: &Value,
+    validity: &Value,
+) -> Result<u64, String> {
+    let height = epoch.get("blockHeight").and_then(Value::as_u64).ok_or("missing finalized height")?;
+    let first = epoch.get("absoluteSlot").and_then(Value::as_u64).ok_or("missing finalized slot")?;
+    let slot = validity.pointer("/context/slot").and_then(Value::as_u64).ok_or("missing validity context")?;
+    if height <= lifetime.last_valid_height || slot < first
+        || validity.get("value").and_then(Value::as_bool) != Some(false)
+    {
+        return Err("deposit blockhash expiry not established".into());
+    }
+    Ok(slot)
+}
+
+/// Resolve only a finalized result for the exact pre-signed operation. A
+/// missing status (including a crash before send) never proves non-inclusion.
+fn reconcile_pending_deposit<D: AsRef<[u8]>>(
+    dir: &Path,
+    cfg: &DevnetConfig,
+    relayer: &Keypair,
+    ledger: &mut PersistedLedger,
+    pool: &Pool5State<D>,
+    observe: impl FnOnce(&str, &DepositLifetime) -> Result<DepositObservation, String>,
+) -> Result<(), String> {
+    if dir.join(RECOVERY_MARKER).try_exists().map_err(|e| e.to_string())? {
+        return Err("unrelated reconciliation marker outstanding".into());
+    }
+    let path = dir.join(PENDING_DEPOSIT);
+    if !path.try_exists().map_err(|e| e.to_string())? {
+        return Ok(());
+    }
+    let pending: PendingDeposit = serde_json::from_reader(fs::File::open(path).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("invalid pending deposit: {e}"))?;
+    let candidate_digest = ledger_bytes_digest(pending.candidate.as_bytes());
+    if pending.seal != deposit_seal(cfg, relayer, &pending.previous_digest, &candidate_digest, &pending.lifetime)? {
+        return Err("pending deposit seal or target mismatch".into());
+    }
+    let current = ledger_digest(ledger)?;
+    if current != pending.previous_digest && current != candidate_digest {
+        return Err("pending deposit conflicts with local ledger".into());
+    }
+    let candidate: PersistedLedger = serde_json::from_str(&pending.candidate)
+        .map_err(|e| format!("invalid candidate ledger: {e}"))?;
+    let receipt = candidate.recent_txs.last().ok_or("missing pending transaction")?;
+    if !matches!(receipt.kind.as_str(), "wibe_escrow_deposit" | "wibe_graduated_drgdisc2") {
+        return Err("unexpected pending transaction kind".into());
+    }
+    let landed = match observe(&receipt.tx_signature, &pending.lifetime)? {
+        DepositObservation::Expired => false,
+        DepositObservation::Status(status) => {
+            let item = status.pointer("/value/0").ok_or("missing deposit observation")?;
+            if item.get("confirmationStatus").and_then(Value::as_str) != Some("finalized")
+                || item.get("slot").and_then(Value::as_u64).is_none()
+            {
+                return Err(format!("deposit {} unresolved, retained for reconciliation", receipt.tx_signature));
+            }
+            match item.get("err") {
+                Some(Value::Null) => true,
+                Some(Value::Object(fields)) if fields.len() == 1 => false,
+                Some(Value::String(reason)) if !reason.is_empty() => false,
+                _ => return Err("inconsistent deposit execution status".into()),
+            }
+        }
+    };
+    if !landed && current != pending.previous_digest {
+        return Err("local deposit already committed but execution not established".into());
+    }
+    let expected = if landed { &candidate } else { &*ledger };
+    let mut onion = OnionBlindRelayerIngress::new(777);
+    let rebuilt = rebuild_state_from_ledger(cfg, expected, &mut onion)?;
+    check_pool5_mirror_parity(pool, &rebuilt.tree)?;
+    // The ledger rename, directory sync, and journal unlink may each be
+    // interrupted. Re-observing the candidate must never append a second leaf.
+    if landed && current != candidate_digest {
+        write_ledger_bytes_atomic(dir, pending.candidate.as_bytes())?;
+        *ledger = candidate;
+    }
+    clear_pending_deposit(dir)
+}
+
+/// Bind a finalized transaction to a finalized snapshot at least as new as
+/// its execution slot. The startup snapshot must agree too, so a newer
+/// confirmed append cannot be accidentally dropped during recovery.
+fn verify_finalized_pool<D: AsRef<[u8]>>(
+    observation: &Value,
+    min_slot: u64,
+    cfg: &DevnetConfig,
+    confirmed: &Pool5State<D>,
+) -> Result<(), String> {
+    let context = observation.pointer("/context/slot").and_then(Value::as_u64)
+        .ok_or("missing finalized pool context")?;
+    let info = observation.get("value").ok_or("missing finalized pool")?;
+    if context < min_slot || info.get("owner").and_then(Value::as_str) != Some(cfg.dreggfi_program_id.as_str())
+        || info.get("executable").and_then(Value::as_bool) != Some(false)
+        || info.pointer("/data/1").and_then(Value::as_str) != Some("base64")
+    {
+        return Err("invalid finalized pool observation".into());
+    }
+    let encoded = info.pointer("/data/0").and_then(Value::as_str).ok_or("missing finalized pool data")?;
+    let bytes = BASE64.decode(encoded).map_err(|e| e.to_string())?;
+    let finalized = Pool5State::load(bytes.as_slice()).ok_or("invalid finalized pool state")?;
+    if finalized.current_root() != confirmed.current_root()
+        || finalized.next_leaf_index() != confirmed.next_leaf_index()
+    {
+        return Err("finalized and confirmed Pool5 snapshots disagree".into());
+    }
+    Ok(())
+}
+
+fn load_checked_pool(rpc: &RpcChainClient, cfg: &DevnetConfig) -> Result<Vec<u8>, String> {
+    let program = Address::from_str(&cfg.dreggfi_program_id).map_err(|e| e.to_string())?;
+    let pool_id = hex_decode_fixed::<32>(&cfg.pool_id_hex)?;
+    let (address, _) = pool5_pda(&program, &pool_id);
+    if cfg.pool5_pda != address.to_string() {
+        return Err("configured pool address differs from derived PDA".into());
+    }
+    let info = rpc.get_account_info(&address).map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("missing on-chain DRGPOOL5 {address}"))?;
+    if info.owner != program || info.executable {
+        return Err("invalid DRGPOOL5 account owner or executable flag".into());
+    }
+    Ok(info.data)
+}
+
+/// Signature confirmation can precede account visibility on another RPC
+/// backend. Retry only an exact pre-deposit snapshot, never a divergent append.
+fn check_deposit_placement(
+    before: &SparsePool5Tree,
+    after: &SparsePool5Tree,
+    interval: Duration,
+    mut read: impl FnMut() -> Result<(u32, [u8; 32]), String>,
+) -> Result<(), String> {
+    for attempt in 0..3 {
+        let observed = read()?;
+        if observed == (after.len(), after.root()) {
+            return Ok(());
+        }
+        if observed != (before.len(), before.root()) {
+            return Err("confirmed deposit diverges from Pool5 placement".into());
+        }
+        if attempt < 2 {
+            thread::sleep(interval);
+        }
+    }
+    Err("confirmed deposit not visible in Pool5".into())
+}
+
 /// Stage both deposit variants under one lock. Persist the encrypted candidate
 /// before broadcasting so even a lost RPC response leaves a recoverable opening.
 /// A pending file requires reconciliation, never blind replay.
@@ -5892,15 +6131,7 @@ fn commit_wibe_deposit(
         }
     };
     let dir = st.state_dir.clone();
-    let finish = || {
-        fs::remove_file(dir.join(PENDING_DEPOSIT)).map_err(|e| e.to_string())?;
-        sync_directory(&dir)
-    };
-    let tx_sig = if st.submit_wibe_onchain {
-        if let Err(e) = write_recovery_file(&dir, PENDING_DEPOSIT, &st.ledger) {
-            st.restore_mirror(snapshot);
-            return Err(mirror_error(500, None, e));
-        }
+    let (tx_sig, saved) = if st.submit_wibe_onchain {
         let mint = Address::from_str(&asset.mint).unwrap();
         let amount = note.amount;
         let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
@@ -5925,37 +6156,62 @@ fn commit_wibe_deposit(
             },
             Some((&relayer_ata, &tok_prog)),
         ));
-        let relayer_copy = st.relayer.insecure_clone();
-        match st.rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
-            Ok(receipt) => {
-                st.record_tx(&receipt.signature, kind);
-                Some(receipt.signature)
-            }
+        use dreggference_node::chain::{with_priority_fee, PRIORITY_FEE_ENV};
+        let price = std::env::var(PRIORITY_FEE_ENV).ok().and_then(|v| v.trim().parse().ok());
+        let priced = with_priority_fee(&ixs, price);
+        let (wire, sig, lifetime) = match prepare_v0(&st.cfg.rpc_url, &priced, &st.relayer, &[&st.relayer], &[]) {
+            Ok(v) => v,
             Err(e) => {
-                let terminal = matches!(&e, ChainError::TransactionFailed { .. } | ChainError::Signing(_));
-                let response = dispatch_error(kind, e);
                 st.restore_mirror(snapshot);
-                if !terminal || finish().is_err() {
-                    st.quarantine(response.1.clone());
-                }
+                return Err(mirror_error(502, None, e));
+            }
+        };
+        // The candidate remains private under the state lock until confirmed.
+        st.record_tx(&sig, kind);
+        let candidate = match journal_deposit(st, &snapshot.ledger, lifetime) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                st.restore_mirror(snapshot);
+                let response = mirror_error(500, None, e);
+                st.reconciliation = Some(response.1.clone());
                 return Err(response);
             }
+        };
+        if let Err(e) = send_signed_wire(&st.cfg.rpc_url, &wire, Some(sig.clone())) {
+            let mut response = dispatch_error(kind, e);
+            st.restore_mirror(snapshot);
+            response.1["tx_signature"] = json!(sig);
+            response.1["mirror_status"] = json!("reconciliation_required");
+            st.reconciliation = Some(response.1.clone());
+            return Err(response);
         }
+        let checked = check_deposit_placement(&snapshot.tree, &st.tree, Duration::from_millis(250), || {
+            let bytes = load_checked_pool(&st.rpc, &st.cfg)?;
+            let pool = Pool5State::load(bytes.as_slice()).ok_or("invalid DRGPOOL5 account")?;
+            Ok((pool.next_leaf_index(), pool.current_root()))
+        });
+        if let Err(e) = checked {
+            st.restore_mirror(snapshot);
+            let response = mirror_error(502, Some(&sig), e);
+            st.reconciliation = Some(response.1.clone());
+            return Err(response);
+        }
+        (Some(sig), write_ledger_bytes_atomic(&dir, candidate.as_bytes()))
     } else {
-        None
+        (None, st.save_ledger())
     };
-    if let Err(e) = st.save_ledger() {
+    if let Err(e) = saved {
         st.restore_mirror(snapshot);
         let response = mirror_error(500, tx_sig.as_deref(), format!("persist {kind}: {e}"));
         if tx_sig.is_some() {
-            st.quarantine(response.1.clone());
+            st.reconciliation = Some(response.1.clone());
         }
         return Err(response);
     }
     if tx_sig.is_some() {
-        if let Err(e) = finish() {
+        if let Err(e) = clear_pending_deposit(&dir) {
             let response = mirror_error(500, tx_sig.as_deref(), format!("clear deposit journal: {e}"));
-            st.quarantine(response.1.clone());
+            st.reconciliation = Some(response.1.clone());
             return Err(response);
         }
     }
@@ -7554,7 +7810,6 @@ fn cmd_serve(
     state_dir: &Path,
     relayer_path: &Path,
 ) -> Result<(), String> {
-    require_reconciled(state_dir)?;
     let cfg_raw = fs::read_to_string(state_dir.join("config.json"))
         .map_err(|e| format!("failed to read config.json: {e}"))?;
     let mut cfg: DevnetConfig = serde_json::from_str(&cfg_raw).map_err(|e| e.to_string())?;
@@ -7573,18 +7828,33 @@ fn cmd_serve(
         return Err("relayer keypair pubkey does not match config.json".into());
     }
     // Fail closed if `ledger.json` exists and is corrupt/unreadable (`#11`)!
-    let ledger = load_persisted_ledger_strict(state_dir)?;
-    let mut onion_ingress = OnionBlindRelayerIngress::new(777);
-    let rebuilt = rebuild_state_from_ledger(&cfg, &ledger, &mut onion_ingress)?;
-
-    // Fail closed on startup if on-chain Pool5State root or leaf_count mismatches local mirror (`#11`)!
-    let pool5_addr = Address::from_str(&cfg.pool5_pda).unwrap();
-    let onchain_pool = rpc
-        .get_account_data(&pool5_addr)
-        .map_err(|e| format!("fail-closed: cannot fetch on-chain DRGPOOL5 {pool5_addr}: {e}"))?
-        .ok_or_else(|| format!("fail-closed: on-chain DRGPOOL5 {pool5_addr} account missing"))?;
+    let mut ledger = load_persisted_ledger_strict(state_dir)?;
+    let pool5_addr = &cfg.pool5_pda;
+    let onchain_pool = load_checked_pool(&rpc, &cfg)?;
     let ps = Pool5State::load(onchain_pool.as_slice())
         .ok_or_else(|| "fail-closed: on-chain DRGPOOL5 account failed Pool5State::load invariants".to_string())?;
+    reconcile_pending_deposit(state_dir, &cfg, &relayer, &mut ledger, &ps, |sig, lifetime| {
+        let status = rpc_raw_call(&cfg.rpc_url, "getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
+        let (slot, result) = if status.pointer("/value/0") == Some(&Value::Null) {
+            let epoch = rpc_raw_call(&cfg.rpc_url, "getEpochInfo", json!([{"commitment":"finalized"}]))?;
+            let validity = rpc_raw_call(&cfg.rpc_url, "isBlockhashValid",
+                json!([lifetime.blockhash, {"commitment":"finalized"}]))?;
+            (expired_deposit_slot(lifetime, &epoch, &validity)?, DepositObservation::Expired)
+        } else if status.pointer("/value/0/confirmationStatus").and_then(Value::as_str) == Some("finalized") {
+            let slot = status.pointer("/value/0/slot").and_then(Value::as_u64).ok_or("missing finalized slot")?;
+            (slot, DepositObservation::Status(status))
+        } else {
+            return Err(format!("deposit {sig} has no finalized observation"));
+        };
+        let account = rpc_raw_call(&cfg.rpc_url, "getAccountInfo", json!([
+            pool5_addr, {"encoding":"base64", "commitment":"finalized", "minContextSlot":slot}
+        ]))?;
+        verify_finalized_pool(&account, slot, &cfg, &ps)?;
+        Ok(result)
+    })?;
+    require_reconciled(state_dir)?;
+    let mut onion_ingress = OnionBlindRelayerIngress::new(777);
+    let rebuilt = rebuild_state_from_ledger(&cfg, &ledger, &mut onion_ingress)?;
     check_pool5_mirror_parity(&ps, &rebuilt.tree)?;
     let RebuiltState {
         tree,
@@ -10131,15 +10401,148 @@ mod tests {
     }
 
     #[test]
-    fn pending_deposit_blocks_restart_and_preserves_first_candidate() {
+    fn pending_deposit_retries_stale_placement_only() {
+        let (_dir, state) = test_daemon_state();
+        let mut st = state.lock().unwrap();
+        let before = st.tree.clone();
+        st.record_leaf([1; 32]).unwrap();
+        let mut polls = 0;
+        check_deposit_placement(&before, &st.tree, Duration::ZERO, || {
+            polls += 1;
+            let tree = if polls < 3 { &before } else { &st.tree };
+            Ok((tree.len(), tree.root()))
+        }).unwrap();
+        assert_eq!(polls, 3);
+        let mut divergent = 0;
+        assert!(check_deposit_placement(&before, &st.tree, Duration::ZERO, || {
+            divergent += 1;
+            Ok((st.tree.len(), [2; 32]))
+        }).is_err());
+        assert_eq!(divergent, 1);
+    }
+
+    fn fixture_lifetime() -> DepositLifetime {
+        DepositLifetime { blockhash: "fixture".into(), last_valid_height: 150 }
+    }
+
+    #[test]
+    fn pending_deposit_before_send_requires_expiry_and_no_pool_append() {
         let (dir, state) = test_daemon_state();
         let mut st = state.lock().unwrap();
+        let mut before = st.ledger.clone();
         st.record_leaf([1; 32]).unwrap();
-        write_recovery_file(dir.path(), PENDING_DEPOSIT, &st.ledger).unwrap();
+        st.record_tx("unbroadcast", "wibe_graduated_drgdisc2");
+        journal_deposit(&st, &before, fixture_lifetime()).unwrap();
+        let mut changed = onchain_pool5_stand_in();
+        changed.insert_leaf([1; 32]).unwrap();
+        let chain = onchain_pool5_stand_in();
+        let observe = |height, slot, valid| move |_: &str, lifetime: &DepositLifetime| {
+            expired_deposit_slot(lifetime, &json!({"blockHeight":height,"absoluteSlot":180}),
+                &json!({"context":{"slot":slot},"value":valid}))?;
+            Ok(DepositObservation::Expired)
+        };
+        for (height, slot, valid) in [(150, 180, false), (151, 179, false), (151, 180, true)] {
+            assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut before, &chain,
+                observe(height, slot, valid)).is_err());
+        }
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut before, &changed,
+            observe(151, 180, false)).is_err());
         assert!(require_reconciled(dir.path()).is_err());
-        assert!(write_recovery_file(dir.path(), PENDING_DEPOSIT, &json!({})).is_err());
-        let candidate: PersistedLedger = serde_json::from_slice(&fs::read(dir.path().join(PENDING_DEPOSIT)).unwrap()).unwrap();
-        assert_eq!(candidate.leaves[0].note_cm_hex, hex_encode(&[1; 32]));
+        reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut before, &chain,
+            observe(151, 180, false)).unwrap();
+        require_reconciled(dir.path()).unwrap();
+        assert!(before.leaves.is_empty());
+    }
+
+    #[test]
+    fn pending_deposit_lost_reply_replays_real_ciphertext_exactly_once() {
+        let (dir, state) = test_daemon_state();
+        let before = state.lock().unwrap().ledger.clone();
+        let (status, response) = handle_wibe_deposit(&state, &json!({
+            "condition": {
+                "kind": "pqtlsn_github",
+                "handle_lc": "emberian",
+                "notary_quorum_root": hex_encode(&[0x51; 32]),
+            },
+            "asset": "usdc", "amount": "50000000",
+        }));
+        assert_eq!(status, 200, "{response}");
+        let mut st = state.lock().unwrap();
+        let escrow = st.ledger.wibe_escrows[0].clone();
+        let cm = hex_decode_fixed::<32>(&escrow.escrow_note_cm_hex).unwrap();
+        let mut chain = onchain_pool5_stand_in();
+        chain.insert_leaf(cm).unwrap();
+        st.record_tx("pre-signed", "wibe_escrow_deposit");
+        journal_deposit(&st, &before, fixture_lifetime()).unwrap();
+        assert!(journal_deposit(&st, &before, fixture_lifetime()).is_err());
+        let pending = dir.path().join(PENDING_DEPOSIT);
+        let original = fs::read(&pending).unwrap();
+        // Restore the last durable ledger to simulate the crash before local publication.
+        write_ledger_atomic(dir.path(), &before).unwrap();
+        let mut ledger = load_persisted_ledger_strict(dir.path()).unwrap();
+        let success = |sig: &str, _: &DepositLifetime| {
+            assert_eq!(sig, "pre-signed");
+            Ok(DepositObservation::Status(json!({"value":[{"confirmationStatus":"finalized","slot":9,"err":null}]})))
+        };
+        for value in [
+            Value::Null,
+            json!({"confirmationStatus":"confirmed","slot":9,"err":null}),
+            json!({"confirmationStatus":"finalized","slot":9}),
+        ] {
+            assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &chain,
+                |_, _| Ok(DepositObservation::Status(json!({"value":[value]})))).is_err());
+        }
+        let mut other = onchain_pool5_stand_in();
+        other.insert_leaf([0x44; 32]).unwrap();
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &other, success).is_err());
+        let mut changed: Value = serde_json::from_slice(&original).unwrap();
+        changed["candidate"] = json!("changed");
+        fs::write(&pending, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &chain,
+            |_, _| panic!("must authenticate before lookup")).is_err());
+        assert!(load_persisted_ledger_strict(dir.path()).unwrap().leaves.is_empty());
+        for _ in 0..2 {
+            // Second pass simulates a crash between ledger rename and pending file unlink.
+            fs::write(&pending, &original).unwrap();
+            reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &chain, success).unwrap();
+            require_reconciled(dir.path()).unwrap();
+            ledger = load_persisted_ledger_strict(dir.path()).unwrap();
+            assert_eq!(ledger.leaves.len(), 1);
+            assert_eq!(ledger.recent_txs.len(), 1);
+            assert_eq!(ledger.recent_txs[0].tx_signature, "pre-signed");
+            assert_eq!(ledger.wibe_escrows[0].wibe_ct_b64, escrow.wibe_ct_b64);
+        }
+    }
+
+    #[test]
+    fn pending_deposit_failure_requires_unchanged_ledger_and_matching_pool() {
+        let (dir, state) = test_daemon_state();
+        let mut st = state.lock().unwrap();
+        let mut ledger = st.ledger.clone();
+        st.record_leaf([1; 32]).unwrap();
+        st.record_tx("rejected", "wibe_graduated_drgdisc2");
+        journal_deposit(&st, &ledger, fixture_lifetime()).unwrap();
+        let chain = onchain_pool5_stand_in();
+        let failure = |_: &str, _: &DepositLifetime| Ok(DepositObservation::Status(json!({"value":[{
+            "confirmationStatus":"finalized","slot":9,"err":{"InstructionError":[1,"InvalidArgument"]}
+        }]})));
+        let mut changed = ledger.clone();
+        changed.spine_tip_height += 1;
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut changed, &chain, failure).is_err());
+        let stale = json!({"context":{"slot":8},"value":{
+            "owner":st.cfg.dreggfi_program_id, "executable":false, "data":["","base64"]
+        }});
+        assert_eq!(verify_finalized_pool(&stale, 9, &st.cfg, &chain).unwrap_err(), "invalid finalized pool observation");
+        let mut wrong_chain = onchain_pool5_stand_in();
+        wrong_chain.insert_leaf([1; 32]).unwrap();
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &wrong_chain, failure).is_err());
+        write_recovery_file(dir.path(), RECOVERY_MARKER, &json!({"reason":"other"})).unwrap();
+        assert!(reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &chain, failure).is_err());
+        assert!(dir.path().join(RECOVERY_MARKER).exists());
+        fs::remove_file(dir.path().join(RECOVERY_MARKER)).unwrap();
+        reconcile_pending_deposit(dir.path(), &st.cfg, &st.relayer, &mut ledger, &chain, failure).unwrap();
+        require_reconciled(dir.path()).unwrap();
+        assert!(ledger.leaves.is_empty());
         assert!(load_persisted_ledger_strict(dir.path()).unwrap().leaves.is_empty());
     }
 
