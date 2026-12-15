@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Issue and link a native Sheetpan diamond. Each invocation gets a fresh process."""
+from pathlib import Path
+import argparse
+import os
+import shutil
+import subprocess
+import tempfile
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
+    cli.add_argument("--inputs", type=Path, help="reuse four prior SSP1 inputs named leaf0..leaf3")
+    cli.add_argument("--negative", action="store_true",
+                     help="also produce complete candidates with a detached branch and a damaged child")
+    args = cli.parse_args()
+    binary = args.binary.resolve(strict=True)
+    root = Path(tempfile.mkdtemp(prefix="sheetpan-join-"))
+    print(f"Artifacts in {root}", flush=True)
+    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+    checks = root / "receiver"
+    checks.mkdir()
+    issuer = root / "producers"
+    issuer.mkdir()
+    folder = root / "folder"
+    folder.mkdir()
+    def run(directory, *command):
+        subprocess.run([binary, *map(str, command)], cwd=directory, env=env, check=True)
+
+    run(checks, "pin", "expected")
+    shutil.copyfile(checks / "expected", folder / "request")
+    leaves = [f"leaf{i}" for i in range(4)]
+    for i, name in enumerate(leaves):
+        if args.inputs is None:
+            run(issuer, "issue", i, name)
+        shutil.copyfile((args.inputs or issuer) / name, folder / name)
+
+    def decide(name, inputs, action):
+        run(folder, "join", "request", name, *inputs)
+        shutil.copyfile(folder / name, checks / name)
+        run(checks, action, "expected", name)
+
+    decide("fold", leaves, "verify")
+    if args.negative:
+        run(issuer, "detach", 2, "sibling")
+        shutil.copyfile(issuer / "sibling", folder / "sibling")
+        decide("wrong-origin", [*leaves[:2], "sibling", leaves[3]], "reject")
+        # Change only a canopy byte. All child statements and graph pins
+        # are identical to the successful run. The linker must still emit.
+        bad = bytearray((folder / leaves[1]).read_bytes())
+        bad[-1] ^= 1
+        (folder / "changed").write_bytes(bad)
+        decide("wrong-child", [leaves[0], "changed", *leaves[2:]], "reject")
+
+if __name__ == "__main__":
+    main()

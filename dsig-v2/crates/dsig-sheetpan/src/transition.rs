@@ -57,11 +57,16 @@ pub struct HashPort {
 }
 
 impl HashPort {
-    pub(crate) fn permutation(&self, lane: &[u64]) -> ([u64; 25], [u64; 25]) {
+    pub(crate) fn padded(message: [u64; 8]) -> [u64; 25] {
         let mut state = [0; 25];
-        state[..8].copy_from_slice(&self.input.map(|i| lane[i]));
+        state[..8].copy_from_slice(&message);
         state[8] = 0x1f;
         state[16] = 1 << 63;
+        state
+    }
+
+    pub(crate) fn permutation(&self, lane: &[u64]) -> ([u64; 25], [u64; 25]) {
+        let state = Self::padded(self.input.map(|i| lane[i]));
         let mut out = state;
         dsig_field::keccak::keccak_p(&mut out, 12);
         (state, out)
@@ -503,3 +508,5 @@ impl Transition {
         Ok(prove_sheetpan_step_from_witness(&self.vk, &stmt, table, seed)?.to_bytes())
     }
 }
+
+pub mod join;
