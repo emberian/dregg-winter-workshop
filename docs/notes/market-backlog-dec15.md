@@ -2,16 +2,13 @@
 
 Each item retains its original review ID. Several items may share one underlying issue. Read the current caller before acting on a proposed check.
 
-## Fix (1)
+After the [second market cycle](market-cycle-dec15.md), 98 checks remain. The proof lane closed R041-2 by separating theorem parents from resource transitions in [63ffc422](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
+
+## Test (26)
 
 | Lead | File | Remaining work |
 |---|---|---|
-| F002-1 · daemon | dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs | Implement automatic chain parity reconciliation and fault-inject every send and fsync boundary. Current recovery is manual. |
-
-## Test (25)
-
-| Lead | File | Remaining work |
-|---|---|---|
+| F002-1 · daemon | dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs | Confirm the new automatic recovery at each send, rename and sync cut across process death. The offline finalized-success, failure, expiry and stale-read controls pass. |
 | R035-1 · arith | dsig-v2/crates/dsig-sheetpan/src/step.rs | Run with matched slab and truncate each indexed vector. |
 | R035-2 · arith | dsig-v2/crates/dsig-sheetpan/src/step.rs | Compare witness and proof bytes on matched Sheetpan build. |
 | R035-3 · arith | dsig-v2/crates/dsig-sheetpan/tests/permutation.rs | Run with saved two-block fixture and matching library. |
@@ -91,7 +88,7 @@ Each item retains its original review ID. Several items may share one underlying
 | R080-3 · wire | dsig-v2/crates/dsig-solana-wire/src/slbc.rs | Measure worst supported flat rows under SBF before deciding whether partial-row state is needed. No acceptance restriction introduced. |
 | R086-1 · wire | dsig-v2/crates/dsig-field/src/keccak/simd.rs | Benchmark 4..7 and 12..15 on AVX-512 hardware. No wall-clock improvement claimed. |
 
-## Design (29)
+## Design (28)
 
 | Lead | File | Remaining work |
 |---|---|---|
@@ -120,7 +117,6 @@ Each item retains its original review ID. Several items may share one underlying
 | R032-3 · portal | panzk/crates/panzk-zkvm/src/anchor_powercall.rs | Agree audit retention policy with recovery consumers. A fixed memory bound for indefinitely reusable synchronous keys needs external membership or expiring registration. |
 | R048-2 · portal | panzk/crates/panzk-zktls/src/pqtlsn_bridge.rs | Bridge shares are 50 bytes, native shares 32. Establish a jointly endorsed mapping for the actual ordered keys and share roots before promising exact equality. |
 | F010-3 · router | dreggference/crates/dreggference-sdk/src/dreggfi_router.rs | At daemon commit boundary persist an operation id and result together. On fresh packet and return ticket recover the same authorized result after failure. Test crash before and after commit and reply loss. |
-| R041-2 · runtime | panzk/crates/panzk-zkvm/src/dag_pcd.rs | Define an explicit verified proposition-to-transition adapter or a disjoint theorem parent lane, with no implicit conversion of hash words to value. Pin the expected environment and goal. |
 | R047-1 · runtime | panzk/crates/panzk-zkvm/src/layerless_spine.rs | Expose a separate authenticated local receipt head or admit direct effects through checkpoints before a consumer uses the chain tip as a complete receipt snapshot. |
 | R047-2 · runtime | panzk/crates/panzk-zkvm/src/layerless_spine.rs | Track unsettled exposure bytes and enforce funded admission or backpressure. Prune only after an authenticated replacement is available. |
 | R043-2 · wire | dsig-v2/crates/dsig-solana-sbf/tests/svm_pq_zk_verifier.rs | Have the build job publish the digest together with revision, compiler and feature set and require that pin for CI runs. |
