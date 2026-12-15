@@ -876,8 +876,25 @@ impl EvalVmProgram {
     }
 }
 
+/// The first resource that ran out during compilation, with utilization at that point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalVmCapacityError {
+    pub resource: &'static str,
+    pub usage: String,
+}
+
+impl core::fmt::Display for EvalVmCapacityError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "EvalVm {} capacity exceeded ({})", self.resource, self.usage)
+    }
+}
+
+impl std::error::Error for EvalVmCapacityError {}
+
 /// SSA builder emitting compact CSE-deduplicated multi-bank instructions into an [`EvalVmProgram`].
+/// Capacity failures are sticky. [`Self::try_finish`] rejects the entire program if any allocation failed.
 pub struct EvalVmBuilder {
+    capacity_error: Option<EvalVmCapacityError>,
     geom: EvalVmGeometry,
     const_pool: Vec<BinExt>,
     const_map: HashMap<[u64; 5], SlotId>,
@@ -920,6 +937,7 @@ impl EvalVmBuilder {
         let xor7_ops = vec![Vec::new(); geom.xor7_banks.len()];
         let fma2_ops = vec![Vec::new(); geom.fma2_banks.len()];
         let mut b = Self {
+            capacity_error: None,
             geom,
             const_pool: Vec::new(),
             const_map: HashMap::new(),
@@ -1001,6 +1019,16 @@ impl EvalVmBuilder {
         self.exec_order.len()
     }
 
+    // Keep the algebraic builder API uniform. Once an allocation fails, subsequent
+    // equations may use the zero slot as a placeholder, but no program can escape.
+    #[cold]
+    fn exhausted(&mut self, resource: &'static str) -> SlotId {
+        if self.capacity_error.is_none() {
+            self.capacity_error = Some(EvalVmCapacityError { resource, usage: self.bank_usage_report() });
+        }
+        self.zero
+    }
+
     /// Intern a static `BinExt` constant in `const_pool`.
     pub fn const_ext(&mut self, v: BinExt) -> SlotId {
         let key = v.0.map(|x| x.0);
@@ -1008,8 +1036,9 @@ impl EvalVmBuilder {
             return slot;
         }
         let idx = self.const_pool.len();
-        assert!(idx < self.geom.max_consts(), "EvalVm const_pool overflow ({idx} >= {})", self.geom.max_consts());
-        let slot = self.geom.const_slots[idx];
+        let Some(&slot) = self.geom.const_slots.get(idx) else {
+            return self.exhausted("constants");
+        };
         self.const_pool.push(v);
         self.const_map.insert(key, slot);
         slot
@@ -1075,13 +1104,15 @@ impl EvalVmBuilder {
         let f_u: usize = self.fma2_ops.iter().map(Vec::len).sum();
         let f_c: usize = self.geom.fma2_banks.iter().map(|b| b.num_lanes * 2).sum();
         format!(
-            "mul2={m_u}/{m_c} ({}/{}L), dot2={d_u}/{d_c}L, dp={dp_u}/{dp_c}L, eq2={eq_u}/{eq_c}L, xor7={x_u}/{x_c}L, fma2={f_u}/{f_c} ({}/{}L), consts={}/{}",
+            "mul2={m_u}/{m_c} ({}/{}L), dot2={d_u}/{d_c}L, dp={dp_u}/{dp_c}L, eq2={eq_u}/{eq_c}L, xor7={x_u}/{x_c}L, fma2={f_u}/{f_c} ({}/{}L), consts={}/{}, assertions={}/{}",
             m_u.div_ceil(2),
             m_c / 2,
             f_u.div_ceil(2),
             f_c / 2,
             self.const_pool.len(),
             self.geom.const_slots.len(),
+            self.assert_addrs.len(),
+            self.geom.max_asserts(),
         )
     }
 
@@ -1093,14 +1124,16 @@ impl EvalVmBuilder {
         if let Some(&out) = self.fma_cache.get(&key) {
             return out;
         }
-        let bi = self
+        let Some(bi) = self
             .geom
             .fma2_banks
             .iter()
             .enumerate()
             .find(|&(bi, bk)| self.fma2_ops[bi].len() < bk.num_lanes * 2)
             .map(|(bi, _)| bi)
-            .unwrap_or_else(|| panic!("EvalVm Fma2 bank overflow ({})", self.bank_usage_report()));
+        else {
+            return self.exhausted("Fma2");
+        };
         let op_idx = self.fma2_ops[bi].len();
         self.fma2_ops[bi].push(Fma2Op { a: key.0, b: key.1, c: key.2 });
         self.exec_order.push(VmStepRef::Fma2 { bank: bi, op: op_idx });
@@ -1130,7 +1163,9 @@ impl EvalVmBuilder {
                 break;
             }
         }
-        let bi = chosen.unwrap_or_else(|| panic!("EvalVm Mul2 bank overflow ({})", self.bank_usage_report()));
+        let Some(bi) = chosen else {
+            return (self.exhausted("Mul2"), self.zero);
+        };
         let op_idx = self.mul2_ops[bi].len();
         self.mul2_ops[bi].push(Mul2Op { a, b });
         self.exec_order.push(VmStepRef::Mul2 { bank: bi, op: op_idx });
@@ -1218,7 +1253,7 @@ impl EvalVmBuilder {
             self.fma_cache.insert(key, out);
             out
         } else {
-            panic!("EvalVm Fma2 bank overflow ({})", self.bank_usage_report());
+            self.exhausted("Fma2")
         }
     }
 
@@ -1269,7 +1304,9 @@ impl EvalVmBuilder {
                 break;
             }
         }
-        let bi = chosen.expect("EvalVm Xor7 bank overflow");
+        let Some(bi) = chosen else {
+            return self.exhausted("Xor7");
+        };
         let lane_off = self.xor7_ops[bi].len();
         self.xor7_ops[bi].push(Xor7LaneOp { x });
         self.exec_order.push(VmStepRef::Xor7 { bank: bi, lane: lane_off });
@@ -1350,14 +1387,16 @@ impl EvalVmBuilder {
         if let Some(&cached) = self.dot2_pair_cache.get(&key) {
             return cached;
         }
-        let bi = self
+        let Some(bi) = self
             .geom
             .dot2_pair_banks
             .iter()
             .enumerate()
             .find(|&(bi, bk)| self.dot2_pair_ops[bi].len() < bk.num_lanes)
             .map(|(bi, _)| bi)
-            .unwrap_or_else(|| panic!("EvalVm Dot2Pair bank overflow ({})", self.bank_usage_report()));
+        else {
+            return self.exhausted("Dot2Pair");
+        };
         let lane_off = self.dot2_pair_ops[bi].len();
         self.dot2_pair_ops[bi].push(Dot2LaneOp { a0: key[0].0, b0: key[0].1, a1: key[1].0, b1: key[1].1 });
         self.exec_order.push(VmStepRef::Dot2Pair { bank: bi, lane: lane_off });
@@ -1374,14 +1413,16 @@ impl EvalVmBuilder {
         if let Some(&cached) = self.eq2_cache.get(&key) {
             return cached;
         }
-        let bi = self
+        let Some(bi) = self
             .geom
             .eq2_banks
             .iter()
             .enumerate()
             .find(|&(bi, bk)| self.eq2_ops[bi].len() < bk.num_lanes)
             .map(|(bi, _)| bi)
-            .unwrap_or_else(|| panic!("EvalVm EqStep bank overflow ({})", self.bank_usage_report()));
+        else {
+            return self.exhausted("EqStep");
+        };
         let lane_off = self.eq2_ops[bi].len();
         self.eq2_ops[bi].push(Eq2LaneOp {
             a0: pair_key[0].0,
@@ -1513,12 +1554,10 @@ impl EvalVmBuilder {
         if val == self.zero {
             return;
         }
-        assert!(
-            self.assert_addrs.len() < self.geom.max_asserts(),
-            "EvalVm assert_addrs overflow ({} >= {})",
-            self.assert_addrs.len(),
-            self.geom.max_asserts()
-        );
+        if self.assert_addrs.len() >= self.geom.max_asserts() {
+            self.exhausted("assertions");
+            return;
+        }
         self.assert_addrs.push(val);
     }
 
@@ -2190,9 +2229,17 @@ impl EvalVmBuilder {
         self.fma(beta, s1, e1)
     }
 
-    /// Finalize into a compiled [`EvalVmProgram`].
+    /// Finalize a program whose geometry is known to fit.
     pub fn finish(self) -> EvalVmProgram {
-        EvalVmProgram {
+        self.try_finish().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Return a complete program or the first failed allocation.
+    pub fn try_finish(self) -> Result<EvalVmProgram, EvalVmCapacityError> {
+        if let Some(err) = self.capacity_error {
+            return Err(err);
+        }
+        Ok(EvalVmProgram {
             geom: self.geom,
             const_pool: self.const_pool,
             mul2_ops: self.mul2_ops,
@@ -2203,7 +2250,7 @@ impl EvalVmBuilder {
             fma2_ops: self.fma2_ops,
             exec_order: self.exec_order,
             assert_addrs: self.assert_addrs,
-        }
+        })
     }
 }
 
@@ -2218,6 +2265,47 @@ mod tests {
     use dsig_field::rng::{SplitMix64, XofRng};
     use dsig_slab::binext_mul::tilde_beta_frob;
     use dsig_slab::{Bits, Layout, SlabProver, SlabVerifier};
+
+    #[test]
+    fn exhausted_vm_cannot_produce_a_partial_program() {
+        let mut geom = EvalVmGeometry::single_segment(SegId(0), 4, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        geom.const_slots.truncate(2);
+        let check = |resource, emit: fn(&mut EvalVmBuilder)| {
+            let mut vm = EvalVmBuilder::new(geom.clone());
+            emit(&mut vm);
+            // A later failure must not obscure where the first one occurred.
+            vm.assert_zero_if_nz(8);
+            assert_eq!(vm.try_finish().unwrap_err().resource, resource);
+        };
+        check("assertions", |vm| vm.assert_zero_if_nz(8));
+        check("constants", |vm| { vm.const_gf64(GF2_64(9)); });
+        check("Mul2", |vm| { vm.eq_table(&[8, 9]); });
+        check("Fma2", |vm| { vm.mul(8, 9); });
+        check("Fma2", |vm| { vm.fma(8, 9, 10); });
+        check("Xor7", |vm| { vm.xor(8, 9); });
+        check("Dot2Pair", |vm| { vm.emit_dot2_pair(8, 9, 10, 11); });
+        check("EqStep", |vm| { vm.emit_eq2(8, 9, 10, 11, 12); });
+
+        // Even reserving ZERO and ONE can fail.
+        geom.const_slots.clear();
+        let err = EvalVmBuilder::new(geom).try_finish().unwrap_err();
+        assert_eq!(err.resource, "constants");
+    }
+
+    #[test]
+    fn exhausted_dot_bank_can_spill_before_rejecting() {
+        // Three products fit as one Mul2 and two Fma2 operations. A reused
+        // dot consumes no extra capacity.
+        let geom = EvalVmGeometry::single_segment(SegId(0), 5, 0, 1, 2, 2, 0, 0, 0, 0, 4, 4, 0, 0, 0, 0);
+        let mut vm = EvalVmBuilder::new(geom);
+        let lhs = [8, 9, 10];
+        let rhs = [11, 12, 13];
+        let dot = vm.dot(&lhs, &rhs);
+        assert_eq!(dot, vm.dot(&lhs, &rhs));
+        let program = vm.try_finish().unwrap();
+        assert_eq!(program.exec_order.len(), 3);
+        assert_eq!(program.fma2_ops[0].len(), 2);
+    }
 
     #[test]
     fn eval_vm_multibank_and_external_mirror_prove_inside_unified_step_co() {

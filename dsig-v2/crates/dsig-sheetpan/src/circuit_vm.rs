@@ -25,7 +25,7 @@ use crate::transcript_tape::{
     BLOCK_WORDS, PAD_TOP_WORD, RATE_WORDS, WitnessElemKind,
 };
 use crate::unified::UnifiedStepSpec;
-use crate::vm::{EvalVmBuilder, EvalVmGeometry, EvalVmProgram, SlotId};
+use crate::vm::{EvalVmBuilder, EvalVmCapacityError, EvalVmGeometry, EvalVmProgram, SlotId};
 
 const BIT_VARS: usize = 6;
 const SLOT_BIT_VARS: usize = 9;
@@ -96,6 +96,21 @@ pub fn compile_parent_verifier_vm(
     spec: &UnifiedStepSpec,
     geom: EvalVmGeometry,
 ) -> EvalVmProgram {
+    try_compile_parent_verifier_vm(layout, segs, batch_sys, slots, spec, geom)
+        .unwrap_or_else(|err| panic!("{err}"))
+}
+
+/// Compile a registered application against the fixed recursive geometry.
+/// Inputs must already satisfy the layout, slot and range invariants of
+/// [`compile_parent_verifier_vm`]. Reports exhaustion after spill and reuse.
+pub fn try_compile_parent_verifier_vm(
+    layout: &Layout,
+    segs: &StepSegs,
+    batch_sys: &WordSystem,
+    slots: &ParentSlots,
+    spec: &UnifiedStepSpec,
+    geom: EvalVmGeometry,
+) -> Result<EvalVmProgram, EvalVmCapacityError> {
     let mut vm = EvalVmBuilder::new(geom);
 
     let sc = &slots.sc;
@@ -1719,7 +1734,7 @@ pub fn compile_parent_verifier_vm(
         eprintln!("[VM-PROF] after 5 (pcs FINAL): {}", vm.usage_summary());
     }
 
-    vm.finish()
+    vm.try_finish()
 }
 
 /// Evaluate `StructuredWordCo::eval_region_weight` inside `EvalVm`, factored hierarchically by
@@ -2056,4 +2071,23 @@ fn eval_binext_region_weight_vm(
     let sl_tail = vm.mul(slot_tail_dot, lane_tail_dot);
     let tail_acc = vm.mul(tail_bit_factor, sl_tail);
     vm.xor(alg_acc, tail_acc)
+}
+
+#[test]
+fn parent_compiler_reports_first_exhausted_resource() {
+    let vk = crate::StepVk::build();
+    let check = |resource, shrink: fn(&mut EvalVmGeometry)| {
+        let mut geom = vk.vm_program.geom.clone();
+        shrink(&mut geom);
+        let err = try_compile_parent_verifier_vm(&vk.layout, &vk.segs, &vk.batch_sys, &vk.slots, &vk.spec, geom)
+            .unwrap_err();
+        assert_eq!(err.resource, resource);
+    };
+    check("constants", |geom| geom.const_slots.clear());
+    check("assertions", |geom| geom.assert_ranges.clear());
+    check("Mul2", |geom| geom.mul2_banks.clear());
+    check("Fma2", |geom| {
+        geom.fma2_banks.clear();
+        geom.xor7_banks.clear();
+    });
 }
