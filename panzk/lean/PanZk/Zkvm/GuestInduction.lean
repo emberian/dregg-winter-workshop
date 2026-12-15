@@ -123,11 +123,13 @@ inductive Claim where
   | step (x y : Boundary)
   | seq (count : Nat) (x y : Boundary)
   | hol (s : Sequent)
+  | holPair (left right : Sequent)
 
 def Valid (base : List Sequent) : Claim → Prop
   | .step x y => Advances 1 x y
   | .seq n x y => 0 < n ∧ Advances n x y
   | .hol s => Deriv base s.1 s.2
+  | .holPair l r => Deriv base l.1 l.2 ∧ Deriv base r.1 r.2
 
 /-- One checked layer. The HOL witness uses arena-local row ids only
     inside the checker. Interfaces are decoded terms including hypotheses. -/
@@ -136,6 +138,8 @@ inductive Layer (base : List Sequent) : List Claim → Claim → Prop where
   | seed {x y} : Layer base [.step x y] (.seq 1 x y)
   | append {n x y z} :
       Layer base [.seq n x y, .step y z] (.seq (n+1) x z)
+  | pair {l r : Sequent} :
+      Layer base [.hol l, .hol r] (.holPair l r)
   | hol {d : Dag} {h c : Nat} {imports : List Sequent} :
       exports d h c = true → axsOf d = base ++ imports →
       Layer base (imports.map Claim.hol) (.hol (decL d.w.ar d.w.tb h, decTm d.w.ar d.w.tb c))
@@ -150,6 +154,8 @@ theorem Layer.sound {base : List Sequent} {xs : List Claim} {out : Claim}
     obtain ⟨_,ab,tail⟩ := parents _ List.mem_cons_self
     obtain ⟨bc,tail'⟩ := parents _ (List.mem_cons_of_mem _ List.mem_cons_self)
     exact ⟨Nat.succ_pos _, by rw [bc,ab,Nat.add_assoc], tail'.trans tail⟩
+  | pair => exact ⟨parents _ List.mem_cons_self,
+      parents _ (List.mem_cons_of_mem _ List.mem_cons_self)⟩
   | @hol d h c imps ok ax =>
     have deriv := zkHolDag_exports_sound ok
     rw [ax] at deriv
@@ -163,6 +169,17 @@ theorem tooth_wrong_join {base : List Sequent} {x y y' z : Boundary} {n k : Nat}
   · cases eq
   · simp only [List.cons.injEq, Claim.seq.injEq, Claim.step.injEq] at eq
     exact wrong (eq.1.2.2.trans eq.2.1.1.symm)
+
+/-- The two exports have one ambient theory and the guest must
+    authenticate their order. A pair is not itself a HOL sequent. -/
+theorem pair_exact {base : List Sequent} {xs : List Claim} {a b : Sequent} :
+    Layer base xs (.holPair a b) ↔ xs = [.hol a, .hol b] := by
+  constructor
+  · intro layer
+    cases layer
+    rfl
+  · rintro rfl
+    exact .pair
 
 theorem tooth_beta : Layer [] [] (.hol (decL (exArena 1) exTables 10,
     decTm (exArena 1) exTables 9)) :=
@@ -320,6 +337,6 @@ theorem linked : Deriv [] (fact 9).1 (fact 9).2 := by
 
 end Diamond
 
-#assert_std_axioms Diamond.linked Diamond.wrong_import counter_trace leaf_exact discharge Layer.sound Log.sound Log.budgeted
+#assert_std_axioms Diamond.linked Diamond.wrong_import counter_trace leaf_exact discharge pair_exact Layer.sound Log.sound Log.budgeted
 
 end PanZk.Zkvm.GuestInduction

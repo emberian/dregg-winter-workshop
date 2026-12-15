@@ -34,6 +34,12 @@ A valid wrapper of count n has n positive, first word increased by exactly
 n in natural numbers and three unchanged words. The wrong-join control
 excludes mismatched endpoints even if each component is valid.
 
+For the [two-proof guest](fp-pcs.md), `pair_exact` proves that an ordered
+pair requires exactly its two constituent sequent claims in order.
+Validity requires derivability of both under one ambient theory. This
+logical interface still needs a correspondence proof to the guest's
+digest representation.
+
 For HOL, the public interface is a complete decoded sequent including
 hypotheses. A local [zkHOL checker](../../panzk/lean/PanZk/ZkHol/Soundness.lean)
 must export that sequent with the registered theory followed by exactly

@@ -1,6 +1,17 @@
 # Can the combined q32 counter consume its own shape?
 
 **Yes for a fixed candidate shape, conditional on the child prefix.**
+The current 14,785,885-byte book with factored bank arithmetic passed
+the same profiler. It charges 33,169,142 words under the candidate
+ceilings. The q32 slack is 17,003,530 words after 29,335 masks and
+alignment. At q31 the deficit is 8,162,294 words. Step four consumed
+29,294 masks and produced 29,335. Step five consumed and produced
+29,335. The respective duplex counts were 13,851 and 13,872.
+Both logs checked against the ceiling. The run still depends on the
+prefix assumptions below.
+
+## Earlier comparison
+
 For the 14,714,405-byte registration in [the combined counter experiment](fp-pcs.md),
 the q32 verifier can accept 32,768 predecessor slots alongside the 563-slot
 q20 leaf. Its own Qrom148 proof would need 29,351 slots. Substituting that
