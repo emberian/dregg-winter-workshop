@@ -19,7 +19,7 @@ zero `solc`) verifying `Standard128` (`>= 128.2b` quantum Core-SVP) `TTRP-PikkuF
      into 64 4-lane SWAR words via a 16-entry nibble LUT with **zero reductions inside the inner
      loop** (`32 * q_49 < 2^54 < 2^64`), followed by one branchless 4-lane SWAR reduction.
 2. **Native `8-gas MULMOD` (`0x09`) & `30-gas KECCAK256` (`0x20`)**:
-   - Karatsuba `K_8` multiplication (`34` `MULMOD`s), 16-pt radix-2 negacyclic CRT, 384-bit dual-Keccak
+   - Two-lane `K_8` convolution (32 `MUL`s, seven twiddle products and eight `MOD`s), 16-pt radix-2 negacyclic CRT, 384-bit dual-Keccak
      Fiat-Shamir duplex transcript, Kronecker-TT MLE, and exact float-free Q16 `||c||_op <= 18.0` check.
 3. **Direct `IDreggFiProofVerifier` Interface (`verifyReceipt(bytes32,bytes32,bytes)`)**:
    - Enforces non-zero sentinels (`vkDigest != 0`, `statementsRoot != 0`), `Standard128` `PKFK`
@@ -479,10 +479,7 @@ private def memFsBuf       : Nat := 0x1060
 private def memFsUsed      : Nat := 0x1080
 private def memChalkTmp    : Nat := 0x10a0 -- 64 B
 private def memDotTmp      : Nat := 0x10e0 -- 96 B (i, accLo, accHi)
-private def memMul4P0      : Nat := 0x1140 -- 7 * 32 = 224 B
-private def memMul4P2      : Nat := 0x1240 -- 7 * 32 = 224 B
-private def memMul4PS      : Nat := 0x1340 -- 7 * 32 = 224 B
-private def memMul4C       : Nat := 0x1440 -- 16 * 32 = 512 B
+private def memMulK8       : Nat := 0x1140 -- 8 scalar + 4 paired + 11 product words
 private def memLamGrp      : Nat := 0x1640 -- 6 * 17 * 32 = 3264 B
 private def memMuRow       : Nat := 0x2340 -- 6 * 32 * 32 = 6144 B
 private def memTrace       : Nat := 0x3b40 -- 6 * 64 = 384 B
@@ -516,19 +513,18 @@ private def fnIdxAdd4      : Nat := 1
 private def fnIdxSub4      : Nat := 2
 private def fnIdxReduce4   : Nat := 3
 private def fnIdxMulBaseK8 : Nat := 4
-private def fnIdxMul4Poly  : Nat := 5
-private def fnIdxMulK8     : Nat := 6
-private def fnIdxFsAbsorb  : Nat := 7
-private def fnIdxFsNextU64 : Nat := 8
-private def fnIdxFsChalFq  : Nat := 9
-private def fnIdxFsChalK8  : Nat := 10
-private def fnIdxUnpackK8  : Nat := 11
-private def fnIdxDft16     : Nat := 12
-private def fnIdxInitTbls  : Nat := 13
-private def fnIdxRingToK8  : Nat := 14
-private def fnIdxDualK8    : Nat := 15
-private def fnIdxDotK8_32  : Nat := 16
-private def fnIdxChalOp18  : Nat := 17
+private def fnIdxMulK8     : Nat := 5
+private def fnIdxFsAbsorb  : Nat := 6
+private def fnIdxFsNextU64 : Nat := 7
+private def fnIdxFsChalFq  : Nat := 8
+private def fnIdxFsChalK8  : Nat := 9
+private def fnIdxUnpackK8  : Nat := 10
+private def fnIdxDft16     : Nat := 11
+private def fnIdxInitTbls  : Nat := 12
+private def fnIdxRingToK8  : Nat := 13
+private def fnIdxDualK8    : Nat := 14
+private def fnIdxDotK8_32  : Nat := 15
+private def fnIdxChalOp18  : Nat := 16
 
 /-- Call `fn[0] = bswap64(x)` -> `var 43`. -/
 private def callBswap64 (x : EvmStmt) : EvmStmt :=
@@ -546,7 +542,7 @@ private def callSub4 (a b : EvmStmt) : EvmStmt :=
 private def callReduce4 (s : EvmStmt) : EvmStmt :=
   seqList [setVar 40 s, .callFn fnIdxReduce4]
 
-/-- Call `fn[6] = mulK8(aLo, aHi, bLo, bHi)` -> `(var 46, var 47)`. -/
+/-- Call `fn[5] = mulK8(aLo, aHi, bLo, bHi)` -> `(var 46, var 47)`. -/
 private def callMulK8 (aLo aHi bLo bHi : EvmStmt) : EvmStmt :=
   seqList [setVar 32 aLo, setVar 33 aHi, setVar 34 bLo, setVar 35 bHi, .callFn fnIdxMulK8]
 
@@ -627,85 +623,46 @@ private def pkfFnMulBaseK8 : EvmFn := {
   ]
 }
 
-/-- `fn[5] = _mul4Poly`: Karatsuba degree-3 polynomial multiply over `F_{q_49}` (`9` `MULMOD`s).
-    Inputs: `var 28 = pack4(a0..a3)`, `var 29 = pack4(b0..b3)`, `var 30 = dst` (writes 7 words). -/
-private def pkfFnMul4Poly : EvmFn :=
-  let a0 := eSwarLane (getVar 28) 0
-  let a1 := eSwarLane (getVar 28) 1
-  let a2 := eSwarLane (getVar 28) 2
-  let a3 := eSwarLane (getVar 28) 3
-  let b0 := eSwarLane (getVar 29) 0
-  let b1 := eSwarLane (getVar 29) 1
-  let b2 := eSwarLane (getVar 29) 2
-  let b3 := eSwarLane (getVar 29) 3
-  let dstW (k : Nat) (v : EvmStmt) : EvmStmt := mstore (eAdd (getVar 30) (pushNat (32 * k))) v
-  { name := "_mul4Poly"
-    body := seqList [
-      -- p00 = a0*b0 (var 36), p02 = a1*b1 (var 37), p01 (var 38)
-      setVar 36 (pMulMod a0 b0),
-      setVar 37 (pMulMod a1 b1),
-      setVar 38 (pSubQ49 (pSubQ49 (pMulMod (eAdd a0 a1) (eAdd b0 b1)) (getVar 36)) (getVar 37)),
-      -- p20 = a2*b2 (var 39), p22 = a3*b3 (var 40), p21 (var 41)
-      setVar 39 (pMulMod a2 b2),
-      setVar 40 (pMulMod a3 b3),
-      setVar 41 (pSubQ49 (pSubQ49 (pMulMod (eAdd a2 a3) (eAdd b2 b3)) (getVar 39)) (getVar 40)),
-      -- q0 = (a0+a2)*(b0+b2) (var 42), q2 = (a1+a3)*(b1+b3) (var 43), q1 (var 44)
-      setVar 42 (pMulMod (eAdd a0 a2) (eAdd b0 b2)),
-      setVar 43 (pMulMod (eAdd a1 a3) (eAdd b1 b3)),
-      setVar 44 (pSubQ49 (pSubQ49 (pMulMod (eAdd (eAdd a0 a2) (eAdd a1 a3)) (eAdd (eAdd b0 b2) (eAdd b1 b3))) (getVar 42)) (getVar 43)),
-      dstW 0 (getVar 36),
-      dstW 1 (getVar 38),
-      dstW 2 (pAddMod (getVar 37) (pSubQ49 (pSubQ49 (getVar 42) (getVar 36)) (getVar 39))),
-      dstW 3 (pSubQ49 (pSubQ49 (getVar 44) (getVar 38)) (getVar 41)),
-      dstW 4 (pAddMod (pSubQ49 (pSubQ49 (getVar 43) (getVar 37)) (getVar 40)) (getVar 39)),
-      dstW 5 (getVar 41),
-      dstW 6 (getVar 40)
-    ] }
-
-/-- `fn[6] = _mulK8`: Karatsuba multiplication in `K_8 = F_{q_49}[Y]/(Y^8 - w32)` (`34` `MULMOD`s
-    + 2 SWAR `add4`s!). Inputs: `var 32..35 = (aLo, aHi, bLo, bHi)` -> `(var 46, var 47)`. -/
+/-- `fn[5] = _mulK8` computes `a b mod (Y^8 - w32, q49)`.
+The four packed multipliers are `B[j] = b[j] + 2^128 b[j+4]`. Ordinary integer
+convolution of the eight a coefficients with B computes two polynomial
+products in parallel with 32 EVM MULs. Each half of any diagonal adds
+at most four products of canonical coefficients, hence fits in 100 bits.
+The guard bits keep the low sum out of the high lane and the high sum
+below bit 256. Realign the high product by four degrees. Each resulting
+coefficient is below 2^101. Even after scaling the upper coefficients by
+w32 and adding the lower ones the result fits in 151 bits. Only the eight
+final outputs require MOD. All index arithmetic and loops unroll in Lean. -/
 private def pkfFnMulK8 : EvmFn :=
-  let cAt (k : Nat) : EvmStmt := eMload (pushNat (memMul4C + 32 * k))
-  let redK (k : Nat) : EvmStmt := pAddMod (cAt k) (pMulMod (cAt (k + 8)) (pushNat pkfW32))
+  let load (i : Nat) := eMload (pushNat (memMulK8 + 32*i))
+  let save (i : Nat) (v : EvmStmt) := mstore (pushNat (memMulK8 + 32*i)) v
+  let as := (List.range 8).map fun i =>
+    save i (eSwarLane (getVar (32 + i / 4)) (i % 4))
+  let bs := (List.range 4).map fun j =>
+    save (8+j) (eOr (eSwarLane (getVar 34) j) (eShl (eSwarLane (getVar 35) j) (pushNat 128)))
+  let diagonals := (List.range 11).map fun k =>
+    let terms := ((List.range 4).filter fun j => j ≤ k && k < 8+j).map fun j =>
+      eMul (load (k-j)) (load (8+j))
+    save (12+k) (terms.drop 1 |>.foldl eAdd (terms.headD (pushNat 0)))
+  let lo (i : Nat) := eAnd (load (12+i)) (pushNat (2^128-1))
+  let hi (i : Nat) := eShr (load (12+i)) (pushNat 128)
+  let coeff (i : Nat) :=
+    if i < 4 then lo i else if i < 11 then eAdd (lo i) (hi (i-4)) else hi (i-4)
+  let reduced (i : Nat) :=
+    let v := if i == 7 then coeff i else eAdd (coeff i) (eMul (coeff (i+8)) (pushNat pkfW32))
+    eMod v (pushNat pkfQ49)
   { name := "_mulK8"
-    body := seqList [
-      -- P0 = mul4(aLo, bLo)
-      setVar 28 (getVar 32), setVar 29 (getVar 34), setVar 30 (pushNat memMul4P0), .callFn fnIdxMul4Poly,
-      -- P2 = mul4(aHi, bHi)
-      setVar 28 (getVar 33), setVar 29 (getVar 35), setVar 30 (pushNat memMul4P2), .callFn fnIdxMul4Poly,
-      -- PS = mul4(add4(aLo, aHi), add4(bLo, bHi))
-      callAdd4 (getVar 32) (getVar 33), setVar 28 (getVar 43),
-      callAdd4 (getVar 34) (getVar 35), setVar 29 (getVar 43),
-      setVar 30 (pushNat memMul4PS), .callFn fnIdxMul4Poly,
-      -- Zero c[0..14] then accumulate P0[i], PS[i]-P0[i]-P2[i] at i+4, P2[i] at i+8
-      setVar 36 (pushNat 0),
-      whileDo (eLt (getVar 36) (pushNat 15)) (seqList [
-        mstore (eAdd (pushNat memMul4C) (eShl (getVar 36) (pushNat 5))) (pushNat 0),
-        setVar 36 (eAdd (getVar 36) (pushNat 1))
-      ]),
-      setVar 36 (pushNat 0),
-      whileDo (eLt (getVar 36) (pushNat 7)) (seqList [
-        setVar 37 (eShl (getVar 36) (pushNat 5)),
-        setVar 38 (eMload (eAdd (pushNat memMul4P0) (getVar 37))),
-        setVar 39 (eMload (eAdd (pushNat memMul4P2) (getVar 37))),
-        setVar 40 (eMload (eAdd (pushNat memMul4PS) (getVar 37))),
-        -- c[i] += p0[i]
-        mstore (eAdd (pushNat memMul4C) (getVar 37))
-          (pAddMod (eMload (eAdd (pushNat memMul4C) (getVar 37))) (getVar 38)),
-        -- mid = ps[i] - p0[i] - p2[i]; c[i+4] += mid
-        setVar 41 (pSubQ49 (pSubQ49 (getVar 40) (getVar 38)) (getVar 39)),
-        mstore (eAdd (pushNat (memMul4C + 128)) (getVar 37))
-          (pAddMod (eMload (eAdd (pushNat (memMul4C + 128)) (getVar 37))) (getVar 41)),
-        -- c[i+8] += p2[i]
-        mstore (eAdd (pushNat (memMul4C + 256)) (getVar 37))
-          (pAddMod (eMload (eAdd (pushNat (memMul4C + 256)) (getVar 37))) (getVar 39)),
-        setVar 36 (eAdd (getVar 36) (pushNat 1))
-      ]),
-      setVar 46 (ePack4 (redK 0) (redK 1) (redK 2) (redK 3)),
-      setVar 47 (ePack4 (redK 4) (redK 5) (redK 6) (cAt 7))
-    ] }
+    body := seqList (as ++ bs ++ diagonals ++ [
+      setVar 46 (ePack4 (reduced 0) (reduced 1) (reduced 2) (reduced 3)),
+      setVar 47 (ePack4 (reduced 4) (reduced 5) (reduced 6) (reduced 7))]) }
 
-/-- `fn[7] = _fsAbsorb`: 384-bit dual-Keccak256 `FsTranscript::absorb_tagged(tag=var 32, len=var 33)`
+theorem pkf_mul_bounds :
+    4 * (pkfQ49-1)^2 < 2^100 ∧
+    4 * (pkfQ49-1)^2 * (1 + 2^128) < 2^256 ∧
+    8 * (pkfQ49-1)^2 * (1 + pkfW32) < 2^151 ∧
+    memMulK8 + 23 * 32 ≤ memLamGrp := by decide +kernel
+
+/-- `fn[6] = _fsAbsorb`: 384-bit dual-Keccak256 `FsTranscript::absorb_tagged(tag=var 32, len=var 33)`
     with payload bytes ALREADY placed at `memFsScratch + 55 .. memFsScratch + 55 + byteLen`. -/
 private def pkfFnFsAbsorb : EvmFn := {
   name := "_fsAbsorb"
@@ -742,7 +699,7 @@ private def pkfFnFsAbsorb : EvmFn := {
   ]
 }
 
-/-- `fn[8] = _fsNextU64`: `FsTranscript::next_u64() -> var 47`. -/
+/-- `fn[7] = _fsNextU64`: `FsTranscript::next_u64() -> var 47`. -/
 private def pkfFnFsNextU64 : EvmFn := {
   name := "_fsNextU64"
   body := seqList [
@@ -765,7 +722,7 @@ private def pkfFnFsNextU64 : EvmFn := {
   ]
 }
 
-/-- `fn[9] = _fsChalFq49`: rejection-sampled uniform `F_{q_49}` -> `var 47`. -/
+/-- `fn[8] = _fsChalFq49`: rejection-sampled uniform `F_{q_49}` -> `var 47`. -/
 private def pkfFnFsChalFq : EvmFn := {
   name := "_fsChalFq49"
   body := seqList [
@@ -778,7 +735,7 @@ private def pkfFnFsChalFq : EvmFn := {
   ]
 }
 
-/-- `fn[10] = _fsChalK8`: draw 8 `F_{q_49}` challenges -> `(var 46, var 47)` in 4-lane SWAR! -/
+/-- `fn[9] = _fsChalK8`: draw 8 `F_{q_49}` challenges -> `(var 46, var 47)` in 4-lane SWAR! -/
 private def pkfFnFsChalK8 : EvmFn := {
   name := "_fsChalK8"
   body := seqList [
@@ -799,7 +756,7 @@ private def pkfFnFsChalK8 : EvmFn := {
   ]
 }
 
-/-- `fn[11] = _unpackK8`: unpack canonical `49 B` `K_8` at calldata `var 32` -> `(var 46, var 47)`,
+/-- `fn[10] = _unpackK8`: unpack canonical `49 B` `K_8` at calldata `var 32` -> `(var 46, var 47)`,
     `var 45 = 1` iff all 8 limbs are `< Q49`. -/
 private def pkfFnUnpackK8 : EvmFn := {
   name := "_unpackK8"
@@ -823,7 +780,7 @@ private def pkfFnUnpackK8 : EvmFn := {
   ]
 }
 
-/-- `fn[12] = _dft16`: in-place 4-stage radix-2 16-pt DFT on `memDftLane`, twiddles at `var 32`. -/
+/-- `fn[11] = _dft16`: in-place 4-stage radix-2 16-pt DFT on `memDftLane`, twiddles at `var 32`. -/
 private def pkfFnDft16 : EvmFn := {
   name := "_dft16"
   body := seqList [
@@ -866,7 +823,7 @@ private def cosQuarterWords : List Word := [
   pack16u16 [11996, 11204, 10411, 9616,  8820,  8022,  7224,  6424,  5623,  4821,  4019,  3216,  2412,  1608,  804,   0]
 ]
 
-/-- `fn[13] = _initTables`: populate `CRT16` (`w32_pows`, `w32_inv_pows_div16`, `fwd_stage_w`,
+/-- `fn[12] = _initTables`: populate `CRT16` (`w32_pows`, `w32_inv_pows_div16`, `fwd_stage_w`,
     `inv_stage_w`, `scale_even`, `scale_even_inv`) and `512`-entry `memCosSin` in linear memory. -/
 private def pkfFnInitTables : EvmFn :=
   let unpackCosWords : List EvmStmt :=
@@ -985,7 +942,7 @@ private def pkfFnInitTables : EvmFn :=
     ])
   }
 
-/-- `fn[14] = _ringToK8`: `ring_to_k8_coords(memRingU -> memCoords)`. -/
+/-- `fn[13] = _ringToK8`: `ring_to_k8_coords(memRingU -> memCoords)`. -/
 private def pkfFnRingToK8 : EvmFn := {
   name := "_ringToK8"
   body := seqList [
@@ -1025,7 +982,7 @@ private def pkfFnRingToK8 : EvmFn := {
   ]
 }
 
-/-- `fn[15] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
+/-- `fn[14] = _dualK8`: `dual_k8_functional(memHSwar -> memYs)` reading `h[c]` directly from the
     64 4-lane SWAR words at `memHSwar`! -/
 private def pkfFnDualK8 : EvmFn := {
   name := "_dualK8"
@@ -1072,7 +1029,7 @@ private def pkfFnDualK8 : EvmFn := {
   ]
 }
 
-/-- `fn[16] = _dotK8_32`: `<memCoords[0..31], memYs[0..31]>` in `K_8` -> `(var 46, var 47)`. -/
+/-- `fn[15] = _dotK8_32`: `<memCoords[0..31], memYs[0..31]>` in `K_8` -> `(var 46, var 47)`. -/
 private def pkfFnDotK8_32 : EvmFn := {
   name := "_dotK8_32"
   body := seqList [
@@ -1097,7 +1054,7 @@ private def pkfFnDotK8_32 : EvmFn := {
   ]
 }
 
-/-- `fn[17] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
+/-- `fn[16] = _chalOp18`: deterministically sample `C_{80,0}` challenge from `(var 32 = chalSeed,
     var 33 = rejNonce)` and run the exact float-free Q16 spectral check across all 128 primitive
     512th roots -> `var 45 = 1` iff `max_{j<128} (re^2 + im^2) <= 1391434927281`. -/
 private def pkfFnChalOp18 : EvmFn :=
@@ -1816,7 +1773,6 @@ def pikkuFoldVerifierProg : EvmProg := {
     pkfFnSub4,
     pkfFnReduce4,
     pkfFnMulBaseK8,
-    pkfFnMul4Poly,
     pkfFnMulK8,
     pkfFnFsAbsorb,
     pkfFnFsNextU64,

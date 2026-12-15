@@ -228,6 +228,38 @@ authentication, certification and settlement calls.
 See [the comparison and wallet coverage tracker](COMPARISON.md) for the
 reference workload, remaining protocol features and measurement boundaries.
 
+## Packing verifier arithmetic into 256-bit words
+
+Three experiments use different units. The PikkuFold numbers are receipts.
+The other two compare isolated execution costs and keep the original hashes
+and field arithmetic. Their Solidity probes are test code.
+
+| Work measured | Before | After | Where to reproduce |
+| --- | ---: | ---: | --- |
+| PikkuFold s128_lrp_n28, Osaka Anvil transaction | 16,069,743 | 12,949,738 | [Verifier](../lean/Dreggference/Evm/PikkuFoldVerifier.lean) and [four fixtures](../../docs/map/MAP.md) |
+| JSPQ tree, same expanded 60,000 B opening | 32,385,074 | 9,025,306 | [Four parallel TurboSHAKE permutations](test/Jsp2Swar.t.sol) |
+| BinPcs terminal evaluateLow only, 255 products | 2,537,825 | 1,472,631 | [Four-bit tables](test/BinPcsSwar.t.sol) |
+
+In PikkuFold a scalar unrolled convolution with delayed modular reductions
+already took the n28 fixture to 13,165,563 gas. Packing two 49-bit coefficients
+128 bits apart saved the remaining 215,825. The emitted runtime shrank from
+17,294 to 16,740 B. [Arithmetic checks](../lean/Dreggference/Evm/PikkuFoldMulKat.lean)
+cover 64 basis pairs and two dense cases. This is a verifier update in the
+repository. Existing deployments retain their old code.
+
+The tree probe checks the original 48-byte root and took 9,983,226 gas as a
+standalone Osaka Anvil transaction. It still consumes expanded records and
+caller-supplied indices. The polynomial probe packs five 64-bit output limbs
+into two words, with 84-bit spacing. Every pair in a round shares one challenge
+table. The measurement includes table creation and compares with the isolated
+span in the existing runtime. Adding these probes' standalone gas figures
+would double count call overhead and omit the rest of the spend.
+
+```sh
+# From dreggference/evm
+forge test --offline --match-path 'test/{PikkuFoldVerifier,CohortPrefix,Jsp2Swar,BinPcsSwar}.t.sol' -vv
+```
+
 ## Replaying the checks
 
 From the repository root with the WHIR fixtures available locally, run

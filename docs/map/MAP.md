@@ -57,10 +57,10 @@ Local Osaka Anvil, one transaction per fixture, with the [verifier runtime](../.
 
 | Fixture | Proof bytes | Calldata bytes | Gas |
 | --- | ---: | ---: | ---: |
-| `s128_lrp_v4` | 12,366 | 12,516 | 13,369,031 |
-| `s128_ttrp_v4` | 12,366 | 12,516 | 13,364,826 |
-| `s128_bridge_tip_dom1` | 12,366 | 12,516 | 13,371,734 |
-| `s128_lrp_n28` | 17,070 | 17,220 | 16,069,743 |
+| `s128_lrp_v4` | 12,366 | 12,516 | 11,664,286 |
+| `s128_ttrp_v4` | 12,366 | 12,516 | 11,660,081 |
+| `s128_bridge_tip_dom1` | 12,366 | 12,516 | 11,666,989 |
+| `s128_lrp_n28` | 17,070 | 17,220 | 12,949,738 |
 
 ## Selected construction baselines from the December 11–13 survey
 
@@ -75,5 +75,5 @@ Local Osaka Anvil, one transaction per fixture, with the [verifier runtime](../.
   - `.zolean` Zero-Rehash SWAR Custom User Inductives (`InductiveKernelCheck.lean` `18/18`, `R_17..R_23`, `0` multipliers, `0` sponges in `R_17..R_20`, 2-word 128-bit SWAR `LevelNorm`, `615 ms` prove / `23.8 ms` verify `Standard128`).
 - **Stateless Accumulators, Clock Wheels & EVM / Solana Anchors**
   - `StatelessGapAccumulator` (`48 B` root + `192 KiB` `4,096`-delta-ring + client witness fast-forward + `2^b` prefix shards), Varghese `4 × 64` `HierarchicalClockWheel` / `MortalClockWheel` (`O(1)` bucket eviction), & `32 B` `IssuerEraHeartbeat` `UniformBlindVC` leases (`StatelessGapAndClockWheel.lean` `20/20`);
-  - The [Jaune EVM artifact manifest](../../dreggference/evm/artifacts/MANIFEST.txt) lists runtime sizes including `PikkuFoldVerifier` (17,294 B), `DreggFiSpineBridge` (19,240 B), `DreggFiVault` (23,975 B) and `DreggPortal` (9,456 B). The vault has 601 B left under EIP-170.
+  - The [Jaune EVM artifact manifest](../../dreggference/evm/artifacts/MANIFEST.txt) lists runtime sizes including `PikkuFoldVerifier` (16,740 B), `DreggFiSpineBridge` (19,240 B), `DreggFiVault` (23,975 B) and `DreggPortal` (9,456 B). The vault has 601 B left under EIP-170.
   - `dreggfi-devnetd` serves browser routes including `/v1/onion/submit`, `/v1/wibe/{deposit,claim}` and `/v1/rabe/memo`. Solana instruction 91 belongs to the separate Spine program.
