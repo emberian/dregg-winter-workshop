@@ -221,6 +221,38 @@ pub struct Pool5PayWordChannelTerms {
 }
 
 impl Pool5PayWordChannelTerms {
+    /// Open under the registered D2/D12 settlement profile. Check the work
+    /// bound before hashing any chain links. Broader off-chain schedules
+    /// retain [`Self::open_from_seed`] and must arrange their own exit.
+    pub fn open_registered(
+        pay_seed: &[u8; 32],
+        max_ticks: u64,
+        unit_price: u64,
+        expiry_slot: u64,
+        payee_owner_root: [u8; 32],
+        payer_refund_owner_root: [u8; 32],
+    ) -> Result<Self, Pool5PayWordError> {
+        if max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64 {
+            return Err(Pool5PayWordError::TickExceedsMax);
+        }
+        Self::open_from_seed(
+            pay_seed, max_ticks, unit_price, expiry_slot, payee_owner_root, payer_refund_owner_root,
+        )
+    }
+
+    /// Check terms supplied by another party before reserving funds. The
+    /// amount is the exact price of the entire lease. The contract may
+    /// also hold surplus collateral, but cannot settle a longer schedule.
+    pub fn registered_amount(&self) -> Result<u64, Pool5PayWordError> {
+        if self.max_ticks > POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64 {
+            return Err(Pool5PayWordError::TickExceedsMax);
+        }
+        if self.max_ticks == 0 || self.unit_price == 0 {
+            return Err(Pool5PayWordError::InvalidTerms);
+        }
+        self.max_ticks.checked_mul(self.unit_price).ok_or(Pool5PayWordError::Overflow)
+    }
+
     /// Open a new channel acyclically from `pay_seed`, computing `chan_domain` and
     /// `pay_root = H_ts12^{max_ticks}(pay_seed)`.
     pub fn open_from_seed(
@@ -844,7 +876,7 @@ impl Pool5PayWordSettleWitness {
         let mut cur = cm_in;
         for (t, step) in self.path.iter().enumerate() {
             let expected_pos = ((self.leaf_idx >> (2 * t)) & 3) as u8;
-            if (step.position & 3) != expected_pos {
+            if step.position != expected_pos {
                 return Err(Pool5Error::MerklePathMismatch.into());
             }
             for p in 0..4u8 {
@@ -1137,6 +1169,33 @@ mod tests {
             auth_guardian_policy_root: PAYER_GUARD,
             ..wit.clone()
         }
+    }
+
+    #[test]
+    fn market_pool_registered_caps_have_collection_and_timeout_witnesses() {
+        let payee = pool5_owner_root(&pool5_pk_prf(&PAYEE_SK), &PAYEE_GUARD);
+        let payer = pool5_owner_root(&pool5_pk_prf(&PAYER_SK), &PAYER_GUARD);
+        let open = |cap| Pool5PayWordChannelTerms::open_registered(
+            &[0x33; 32], cap, 5, 500_000, payee, payer,
+        );
+        for cap in [17, u64::from(u32::MAX), u64::MAX] {
+            assert_eq!(open(cap), Err(Pool5PayWordError::TickExceedsMax));
+        }
+        assert_eq!(open(0), Err(Pool5PayWordError::InvalidTerms));
+        for cap in 1..=POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64 {
+            let terms = open(cap).unwrap();
+            let amount = terms.registered_amount().unwrap();
+            let w = build_fixture(POOL5_QUAD_DEPTH, cap, cap as u32, 5, amount);
+            assert_eq!(terms, w.terms);
+            let (claim, _) = w.build_statement_and_trace().unwrap();
+            let (refund, _) = refund_of(&w).build_statement_and_trace().unwrap();
+            assert_eq!(claim.nf, refund.nf);
+            assert_eq!(claim.payer_refund_cm, [0; 32]);
+            assert_eq!(refund.payee_proceeds_cm, [0; 32]);
+        }
+        let mut w = build_fixture(2, 2, 1, 5, 10);
+        w.path[0].position |= 4;
+        assert!(w.build_statement_and_trace().is_err());
     }
 
     #[test]

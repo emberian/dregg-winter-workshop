@@ -15,6 +15,7 @@ use panzk_zkvm::{
     soonvar::{SoonError, SoonPortHeader, SoonResolutionWitness, SoonState},
     zolean::BusPortDir,
 };
+use std::path::Path;
 
 pub struct InferencePolicy<'a, A: CallAuthenticator, F: FloorChecker> {
     pub portal: &'a mut AnchorPortalHost,
@@ -217,33 +218,121 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         Ok((call.tick, digest))
     }
 
+    /// Recheck the resolved source request and the live delegation on
+    /// every attempt, including retries with both journal effects present.
+    fn handoff_authority(
+        &self,
+        last: &InferenceCall,
+        terms: [Pool5PayWordChannelTerms; 2],
+    ) -> Result<(u32, [u8; 32]), InferenceError> {
+        self.check_policy()?;
+        let pin = self.checkpoint(last)?;
+        let rec = self
+            .lair
+            .soons
+            .get(last.id())
+            .ok_or_else(|| engine_err("missing handoff receipt"))?;
+        let portal = self
+            .portal
+            .async_powercall(last.id())
+            .ok_or_else(|| engine_err("missing handoff call"))?;
+        let SoonState::Resolved(value) = &rec.state else {
+            return Err(engine_err("unresolved handoff call"));
+        };
+        let request = &portal.request;
+        let now = self.portal.current_era();
+        if rec.membrane_stack != [self.membrane]
+            || !self.registry.is_live(self.membrane)
+            || last.header.constraint_book_vk != self.constraint_book
+            || request.request_port_commit48(last.id()) != last.handle.request_port_commit48
+            || request.caller != terms[0].payer_refund_owner_root
+            || request.target_cell_or_class != terms[0].payee_owner_root
+            || request.expiry_era != terms[0].expiry_slot
+            || value.resolved_at_era < rec.header.open_era
+            || value.resolved_at_era >= terms[0].expiry_slot
+            || value.resolved_at_era > now
+            || now >= terms[1].expiry_slot
+        {
+            return Err(engine_err("unconfirmed or stale generation handoff"));
+        }
+        Ok(pin)
+    }
+
+    /// Persist a private, authenticated transfer record before either
+    /// client journal changes. Repeating the same intent is harmless. The
+    /// returned pin is for the controller. Wait for handoff completion
+    /// before releasing it to a worker.
+    pub fn prepare_handoff(
+        &self,
+        source: &InferenceMeter<'_>,
+        last_paid: &InferenceCall,
+        successor: &InferenceMeter<'_>,
+        record_path: &Path,
+    ) -> Result<[u8; 32], InferenceError> {
+        let pin = self.handoff_authority(last_paid, [*source.terms(), *successor.terms()])?;
+        let packet = source.prepare_transfer(
+            successor,
+            pin,
+            last_paid.inherited,
+            &last_paid.handle.request_port_commit48,
+            record_path,
+        )?;
+        Ok(packet.digest())
+    }
+
     /// Retire a generation at the latest verified and paid boundary.
-    /// Requires the buyer-controlled live session and controller receipt.
-    /// Neither the prior worker nor its prompt cache participates. The
-    /// successor must have its own unspent, funded lease and no issued tick.
+    /// The successor must have its own unspent, funded lease. After an
+    /// error drop both sessions and reconcile with `recover_handoff`.
     pub fn handoff(
         &self,
         source: InferenceMeter<'_>,
         last_paid: &InferenceCall,
         successor: &mut InferenceMeter<'_>,
+        record_path: &Path,
     ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
-        self.check_policy()?;
-        let pin = self.checkpoint(last_paid)?;
-        let rec = self
-            .lair
-            .soons
-            .get(last_paid.id())
-            .ok_or_else(|| engine_err("missing handoff receipt"))?;
-        if rec.membrane_stack != [self.membrane]
-            || !self.registry.is_live(self.membrane)
-            || last_paid.header.constraint_book_vk != self.constraint_book
-            || last_paid.inherited != source.handoff_digest()
-            || pin != (source.released(), source.last_response_digest())
-            || self.portal.current_era() >= successor.terms().expiry_slot
-        {
-            return Err(engine_err("unconfirmed or stale generation handoff"));
-        }
-        source.transfer_into(successor, &last_paid.handle.request_port_commit48)
+        let pin = self.handoff_authority(last_paid, [*source.terms(), *successor.terms()])?;
+        let packet = source.prepare_transfer(
+            successor,
+            pin,
+            last_paid.inherited,
+            &last_paid.handle.request_port_commit48,
+            record_path,
+        )?;
+        source.transfer_into(successor, packet)
+    }
+
+    /// Reconcile the private transfer record with both buyer snapshots.
+    /// Supply the latest authenticated source call, original job and
+    /// independently checked funding terms in donor/successor order. The
+    /// caller must guard against rollback of the controller and journals.
+    /// No model pass, new tick, or worker assistance is needed.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_handoff(
+        &self,
+        last_paid: &InferenceCall,
+        scope: [u8; 32],
+        terms: [Pool5PayWordChannelTerms; 2],
+        outboxes: [&Path; 2],
+        custody: [&[u8; 32]; 2],
+        plan: [u8; 32],
+        prompt: &[u32],
+        temperature_q16: u32,
+        record_path: &Path,
+    ) -> Result<super::handoff::GenerationHandoff, InferenceError> {
+        let pin = self.handoff_authority(last_paid, terms)?;
+        InferenceMeter::recover_transfer(
+            scope,
+            terms,
+            outboxes,
+            custody,
+            plan,
+            prompt,
+            temperature_q16,
+            record_path,
+            pin,
+            last_paid.inherited,
+            &last_paid.handle.request_port_commit48,
+        )
     }
 
     /// Verify inside the policy callback. Only a confirmed receipt can

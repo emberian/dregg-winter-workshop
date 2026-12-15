@@ -551,7 +551,7 @@ impl Pool5JoinSplitEvmWitness {
                 return Err(Pool5Error::LeafIndexOutOfRange);
             }
             for (t, step) in inp.path.iter().enumerate() {
-                if u64::from(step.position & 3) != (inp.leaf_idx >> (2 * t)) & 3 {
+                if u64::from(step.position) != (inp.leaf_idx >> (2 * t)) & 3 {
                     return Err(Pool5Error::MerklePathMismatch);
                 }
             }
@@ -759,11 +759,31 @@ pub fn evm_path_root(cm: &[u8; 32], path: &[QuadStep]) -> [u8; 32] {
     cur
 }
 
-/// A depth-`depth` vault tree holding `leaves` at indices `0, 1, ...`, with the root and the
-/// Merkle path of every leaf.
+/// Build a full path set after checking depth and capacity, before allocation.
+/// A depth-zero block is a single leaf in the note frontier. Larger depths
+/// follow the flat witness's 31-level bound. Use `evm_paths_at` for a subset.
+#[cfg(feature = "alloc")]
+pub fn try_evm_tree_paths(
+    depth: usize,
+    leaves: &[[u8; 32]],
+) -> Option<([u8; 32], Vec<Vec<QuadStep>>)> {
+    if depth > 31 || (leaves.len() as u64) > (1u64 << (2 * depth)) {
+        return None;
+    }
+    if depth == 0 && leaves.is_empty() {
+        return Some(([0; 32], Vec::new()));
+    }
+    Some(tree_paths(depth, leaves, leaves.len(), |i| i))
+}
+
+/// Build a tree for a statically sized fixture or a checked frontier block.
+///
+/// # Panics
+/// Panics for depths above 31 or more than `4^depth` leaves. For variable
+/// input call [`try_evm_tree_paths`] to handle invalid dimensions explicitly.
 #[cfg(feature = "alloc")]
 pub fn evm_tree_paths(depth: usize, leaves: &[[u8; 32]]) -> ([u8; 32], Vec<Vec<QuadStep>>) {
-    tree_paths(depth, leaves, leaves.len(), |i| i)
+    try_evm_tree_paths(depth, leaves).expect("invalid EVM tree depth or capacity")
 }
 
 /// Rebuild only the requested paths from a committed prefix of NoteInserted logs.
@@ -785,7 +805,7 @@ fn tree_paths(depth: usize, leaves: &[[u8; 32]], count: usize, index: impl Fn(us
         let n = level.len().div_ceil(4).max(1);
         level.resize(4 * n, zero);
         for (i, path) in paths.iter_mut().enumerate() {
-            let idx = index(i) >> (2 * path.len());
+            let idx = ((index(i) as u64) >> (2 * path.len())) as usize;
             let base = idx & !3;
             let pos = (idx & 3) as u8;
             let mut siblings = [[0u8; 32]; 3];
@@ -967,6 +987,24 @@ mod tests {
             assert_eq!(packed.len(), 345);
             assert_eq!(stmt.vault_spend_digest(), oracle(&packed));
         }
+    }
+
+    #[test]
+    fn market_pool_evm_path_capacity_and_canonical_positions() {
+        let leaves = [[1; 32], [2; 32], [3; 32], [4; 32], [5; 32]];
+        let (root, paths) = try_evm_tree_paths(1, &leaves[..4]).unwrap();
+        assert_eq!(paths.len(), 4);
+        for (leaf, path) in leaves.iter().zip(paths) {
+            assert_eq!(evm_path_root(leaf, &path), root);
+        }
+        assert!(try_evm_tree_paths(1, &leaves).is_none());
+        assert!(try_evm_tree_paths(usize::MAX, &leaves).is_none());
+        assert_eq!(try_evm_tree_paths(0, &[]).unwrap().0, [0; 32]);
+        assert_eq!(try_evm_tree_paths(0, &leaves[..1]).unwrap().0, leaves[0]);
+        assert!(try_evm_tree_paths(0, &leaves[..2]).is_none());
+        let mut w = witness(16, 0);
+        w.inputs[1].path[2].position |= 4;
+        assert!(w.build_statement_and_trace().is_err());
     }
 
     #[test]

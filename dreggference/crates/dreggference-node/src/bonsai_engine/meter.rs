@@ -20,3 +20,6 @@ pub use client_resume::{InferenceMeter, IssuedHistory};
 use dreggference_wire::receipt::sha256;
 pub use policy::{InferenceCall, InferencePolicy};
 pub use worker_resume::{WorkerGeneration, WorkerJournal, WorkerMeter};
+
+#[cfg(test)]
+mod successor_tests;

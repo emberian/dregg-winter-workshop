@@ -125,7 +125,7 @@ pub fn fund(
     let memo = seal_single(&buyer, &scope, &change, u64::from(host.tree().len()) + 1)?;
     let hash = pool5_joinsplit_memo_hash(&[&memo]);
     let security = tier();
-    let req = Pool5SpendRequest::fund_payword_channel(
+    let req = Pool5SpendRequest::fund_registered_payword_channel(
         Pool5DepthMode::ProductionD12,
         security,
         host.current_root(),
@@ -144,14 +144,13 @@ pub fn fund(
             },
             Pool5VaultInput::dummy(12, buyer.owner_root, draw_os_bytes().map_err(err)?),
         ],
-        RESERVE,
         &terms,
         &secret,
         salt,
         change,
         DrgPool5Note::standard(QUOTE, 0, buyer.owner_root, draw_os_bytes().map_err(err)?),
         pool5_spend_binding(&[1; 32], &[3; 32], &[0; 32], &[0; 32], 0, &hash),
-    );
+    )?;
     let bundle = wallet.prove_spend(&req, &draw_os_bytes().map_err(err)?)?;
     bundle.verify(security)?;
     let stmt = bundle.statement;

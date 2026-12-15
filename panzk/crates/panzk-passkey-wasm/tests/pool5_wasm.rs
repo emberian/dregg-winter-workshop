@@ -142,6 +142,23 @@ fn sample_guardian_policy() -> GuardianPolicy {
     }
 }
 
+/// Compare the exact flat wallet artifact with the program's frozen-key
+/// rule. This distinguishes native SBF from the local verifier transcript.
+#[test]
+fn market_pool_joinsplit_wallet_digest_profiles() {
+    use dsig_solana_wire::keccak::{HostKeccak256, SBF_VK_SINGLE_HASH_LIMIT, sbf_vk_digest};
+    use panzk_passkey_wasm::pool5::pool5_joinsplit_vk;
+    let _guard = PEAK_LOCK.lock().unwrap();
+    for mode in [Pool5DepthMode::FastD2, Pool5DepthMode::ProductionD12] {
+        let (bytes, local) = pool5_joinsplit_vk(mode);
+        let frozen = sbf_vk_digest(&HostKeccak256, bytes);
+        let segmented = mode.depth() == 12;
+        assert_eq!(bytes.len() > SBF_VK_SINGLE_HASH_LIMIT, segmented);
+        assert_eq!(frozen != *local, segmented);
+        eprintln!("D{} flat JoinSplit {} bytes, segmented={segmented}", mode.depth(), bytes.len());
+    }
+}
+
 #[test]
 fn drgpool5_wallet_descriptor_and_mlkem1024_batch_discovery() {
     let policy = sample_guardian_policy();
@@ -438,7 +455,7 @@ fn drgpool5_d2_fast_lifecycle_all_spend_modes_and_s128_downgrade_rejection() {
 
     // Maker immediately spends discovered BuyProceedsNote into a PayWord channel + public withdrawal!
     let chan_secret = [0x83u8; 32];
-    let pw_terms = Pool5PayWordChannelTerms::open_from_seed(
+    let pw_terms = Pool5PayWordChannelTerms::open_registered(
         &[0x81; 32],
         5,
         100,
@@ -447,7 +464,7 @@ fn drgpool5_d2_fast_lifecycle_all_spend_modes_and_s128_downgrade_rejection() {
         desc.receive_precommit,
     )
     .unwrap();
-    let mut pw_req = Pool5SpendRequest::fund_payword_channel(
+    let mut pw_req = Pool5SpendRequest::fund_registered_payword_channel(
         Pool5DepthMode::FastD2,
         SolanaSecurityTier::Everyday80,
         root_after_fill,
@@ -462,14 +479,13 @@ fn drgpool5_d2_fast_lifecycle_all_spend_modes_and_s128_downgrade_rejection() {
             },
             Pool5VaultInput::dummy(Pool5DepthMode::FastD2.depth(), desc.owner_root, [0x9A; 24]),
         ],
-        500,
         &pw_terms,
         &chan_secret,
         [0x41; 24],
         DrgPool5Note::standard(buy_asset, 200, desc.owner_root, [0x42; 24]),
         DrgPool5Note::standard(buy_asset, 20, [0x44; 32], [0x43; 24]),
         [0xE3; 32],
-    );
+    ).unwrap();
     pw_req.pub_out = 100; // 500 channel + 200 change + 20 fee + 100 public withdrawal == 820!
     assert!(Pool5AppTag::ShieldedPayWord(pw_terms).matches_note(&pw_req.outputs[0]));
     assert_eq!(pw_req.outputs[0].owner_root, pw_terms.note_owner_root(&chan_secret));

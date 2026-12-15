@@ -1,6 +1,8 @@
 //! Restart at a paid step boundary. The upper bound of 16 steps per lease keeps the
 //! accepted token prefix small. Rebuild the portable model state locally,
 //! never trusting a worker-supplied cache or saving an unused payment word.
+mod transfer;
+
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -481,38 +483,78 @@ impl<'a> InferenceMeter<'a> {
         temperature_q16: u32,
         custody: &Digest,
     ) -> Result<IssuedHistory, InferenceError> {
+        let verified = Self::locked_snapshot(
+            path,
+            scope,
+            terms,
+            model_plan,
+            prompt,
+            temperature_q16,
+            custody,
+        )?;
+        if verified.tip.continuation.is_some() {
+            return Err(engine_err("unconfirmed buyer checkpoint"));
+        }
+        Ok(IssuedHistory {
+            _lock: verified.journal,
+            tip: verified.tip,
+            pending: verified.pending.is_some(),
+        })
+    }
+
+    /// Open the exact client context while retaining its exclusive lock.
+    /// Reconciliation checks existing authority without issuing any preimages.
+    fn locked_snapshot(
+        path: &Path,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        model_plan: Digest,
+        prompt: &[u32],
+        temperature_q16: u32,
+        custody: &Digest,
+    ) -> Result<transfer::LockedSnapshot, InferenceError> {
         if *custody == [0; 32] {
             return Err(engine_err("missing client custody"));
         }
         let journal = Journal::lock(path, ROLE, &scope, &terms.app_tag())?;
         let data = journal.read()?;
         let (tip, pending) = Checkpoint::decode(&data, terms.max_ticks)?;
-        let domain = payword_chan_domain(
-            terms.max_ticks,
-            terms.unit_price,
-            terms.expiry_slot,
-            &terms.payee_owner_root,
-            &terms.payer_refund_owner_root,
-        );
-        let (_, key) = Self::job_keys(
+        let (seed, key) = Self::job_keys(
             custody,
             &tip.salt,
             scope,
-            domain,
+            terms.chan_domain(),
             model_plan,
             stapled_prompt_digest_for_tokens(prompt),
             temperature_q16,
         );
         let (body, tag) = data.split_at(data.len() - MAC);
-        if tip.continuation.is_some()
-            || blake3::keyed_hash(&key, body) != blake3::Hash::from_bytes(tag.try_into().unwrap())
+        if blake3::keyed_hash(&key, body) != blake3::Hash::from_bytes(tag.try_into().unwrap())
+            || Pool5PayWordChannelTerms::open_from_seed(
+                &seed,
+                terms.max_ticks,
+                terms.unit_price,
+                terms.expiry_slot,
+                terms.payee_owner_root,
+                terms.payer_refund_owner_root,
+            )
+            .map_err(|_| engine_err("invalid recovery terms"))?
+                != terms
         {
             return Err(engine_err("unconfirmed buyer checkpoint"));
         }
-        Ok(IssuedHistory {
-            _lock: journal,
+        if !tip.tokens.is_empty() {
+            let mut verifier = ShieldedPayWordVerifier::new(terms, scope, terms.max_ticks as u32)
+                .map_err(|_| engine_err("bad recovery terms"))?;
+            verifier
+                .verify_wire_tick(&tip.frame)
+                .map_err(|_| engine_err("invalid saved payment"))?;
+        }
+        Ok(transfer::LockedSnapshot {
+            journal,
             tip,
-            pending: pending.is_some(),
+            pending,
+            key,
         })
     }
 
@@ -531,22 +573,8 @@ impl<'a> InferenceMeter<'a> {
     pub(super) fn transfer_into(
         mut self,
         target: &mut InferenceMeter<'_>,
-        request: &[u8; 48],
+        packet: GenerationHandoff,
     ) -> Result<GenerationHandoff, InferenceError> {
-        if self.failed
-            || self.pending.is_some()
-            || self.released() == 0
-            || target.failed
-            || target.pending.is_some()
-            || target.released() != 0
-            || target.handoff_digest().is_some()
-        {
-            return Err(engine_err(
-                "handoff requires a paid boundary and unused successor",
-            ));
-        }
-        let prefix = [self.inherited_tokens(), self.tokens()].concat();
-        let packet = GenerationHandoff::issue(&self, target, request, prefix)?;
         // Tombstone the donor. The new link targets only the successor,
         // so neither a plain resume nor a resume with this grant can spend
         // another donor tick. Its last payment is still redeliverable.
