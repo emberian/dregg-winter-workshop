@@ -4,6 +4,8 @@ Price a complete useful operation. For Dreggnet count client, prover, validator 
 
 ## December 15 update
 
+The [fresh-process RAM verifier](notes/portal-recursion.md#four-shards-two-folds-and-a-fresh-verifier) checked a 997,128-byte Qrom148 receipt. The host derives matrix queries from child transcripts. Closing those checks inside the recursive book and binding a consumed effect remain open. [Funded clearing and recovery](notes/portal-recursion.md#funded-orders-and-what-the-next-owner-must-keep) now exercise the price/dual example and overflow recovery. [Provenance](notes/Provenance.lean) characterizes which future questions survive forgetting.
+
 [General recursion and authorized host effects](notes/portal-recursion.md) are the critical path. Bind actual child obligations and the surviving effect to one transition. Use the interchain private flow as the public demonstration. The Sepolia spend is its destination leg.
 
 [Gemini calibration and open questions](foundations/gemini-calibration.md) · [Bridge draft](papers/keccak-bridge/main.typ) · [Auction draft](papers/auction-locks/main.typ)

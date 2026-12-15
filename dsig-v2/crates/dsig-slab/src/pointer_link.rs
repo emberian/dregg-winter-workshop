@@ -456,6 +456,60 @@ pub(crate) fn chunk_mask(w: usize) -> u64 {
     if w >= 6 { u64::MAX } else { (1u64 << (1 << w)) - 1 }
 }
 
+#[derive(Clone, Copy)]
+struct PointerChunk {
+    offset: usize,
+    mask: u64,
+    shift: usize,
+}
+
+impl PointerChunk {
+    fn bits(self, word: u64) -> u64 {
+        (word >> self.offset) & self.mask
+    }
+}
+
+// Walk set bits, not all possible indices. Honest pointers take one straight pass with
+// no temporary allocations. Keep the full Cartesian sum for non-one-hot witnesses
+// since the mirror check is a separate part of the relation.
+fn pointer_hits(word: u64, mut chunks: &[PointerChunk], mut index: usize, emit: &mut impl FnMut(usize)) {
+    while let Some((head, rest)) = chunks.split_first() {
+        let mut bits = head.bits(word);
+        if bits == 0 {
+            return;
+        }
+        chunks = rest;
+        while !bits.is_power_of_two() {
+            pointer_hits(word, rest, index | ((bits.trailing_zeros() as usize) << head.shift), emit);
+            bits &= bits - 1;
+        }
+        index |= (bits.trailing_zeros() as usize) << head.shift;
+    }
+    emit(index);
+}
+
+#[cfg(test)]
+#[test]
+fn packed_pointer_hits_match_cartesian_product() {
+    let chunks = [
+        PointerChunk { offset: 0, mask: chunk_mask(2), shift: 0 },
+        PointerChunk { offset: 4, mask: chunk_mask(1), shift: 2 },
+    ];
+    for word in 0u64..128 {
+        let mut actual = Vec::new();
+        pointer_hits(word, &chunks, 0, &mut |s| actual.push(s));
+        let mut expected = Vec::new();
+        for lo in 0..4 {
+            for hi in 0..2 {
+                if word & (1 << lo) != 0 && word & (1 << (4 + hi)) != 0 {
+                    expected.push(lo | (hi << 2));
+                }
+            }
+        }
+        assert_eq!(actual, expected);
+    }
+}
+
 /// `pi_w(x) = prod_h x_h (1 + x_h)`.
 pub(crate) fn mirror_pi(x: &[BinExt]) -> BinExt {
     x.iter().fold(BinExt::ONE, |acc, &v| acc * v * (BinExt::ONE ^ v))
@@ -630,9 +684,10 @@ fn prove_index(
     access: Vec<BinExt>,
     pairs: &[usize],
     entries: &EntryWords<'_>,
+    coord_luts: &[WordBitMap],
     mut send: impl FnMut(&[BinExt]) -> BinExt,
 ) -> (Vec<BinExt>, [BinExt; 2]) {
-    let sums = entries.round0(&access, pairs);
+    let sums = entries.round0(&access, pairs, coord_luts);
     let mut claim = sums[0] ^ sums[1];
     let r0 = send(&[sums[0], at_node2(sums)]);
     claim = sums[0] ^ (r0 * ((claim ^ sums[2]) ^ (r0 * sums[2])));
@@ -1161,8 +1216,7 @@ impl<'a> EntryWords<'a> {
 
     /// `[sum a0 m0, sum a1 m1, sum (a0 + a1)(m0 + m1)]` over the pairs `(2y, 2y + 1)` of `pairs`:
     /// the first round's pair products when `access` vanishes on every other pair.
-    pub(crate) fn round0(&self, access: &[BinExt], pairs: &[usize]) -> [BinExt; 3] {
-        let luts = self.luts(BinExt::ONE);
+    fn round0(&self, access: &[BinExt], pairs: &[usize], luts: &[WordBitMap]) -> [BinExt; 3] {
         par::fold_range(
             pairs.len(),
             1 << 8,
@@ -1170,7 +1224,7 @@ impl<'a> EntryWords<'a> {
             |[h0, h1, c2], i| {
                 let y = pairs[i];
                 let (a0, a1) = (access[2 * y], access[2 * y + 1]);
-                let (m0, m1) = (self.value(&luts, 2 * y), self.value(&luts, 2 * y + 1));
+                let (m0, m1) = (self.value(luts, 2 * y), self.value(luts, 2 * y + 1));
                 [h0 ^ (a0 * m0), h1 ^ (a1 * m1), c2 ^ ((a0 ^ a1) * (m0 ^ m1))]
             },
             |x, y| [x[0] ^ y[0], x[1] ^ y[1], x[2] ^ y[2]],
@@ -1694,7 +1748,11 @@ impl Coprocessor for PointerLinkCo {
         let coord_luts: Vec<WordBitMap> = coins.gamma.iter().map(|&g| scaled_lut(&eq_b, g)).collect();
         let port_value =
             |lw: &[u64], port: &LinkPort| port.coord_words().zip(&coord_luts).fold(BinExt::ZERO, |acc, (x, l)| acc ^ l.eval(lw[x]));
+        let specs: Vec<_> = (0..d)
+            .map(|i| PointerChunk { offset: self.chunk_offset(i), mask: chunk_mask(self.widths[i]), shift: self.chunk_shift(i) })
+            .collect();
         let mut rv = BinExt::ZERO;
+        let mut host_rvs = Vec::with_capacity(self.hosts.len());
         let mut access = vec![BinExt::ZERO; 1 << w];
         let mut touched = Vec::new();
         for (k, h) in self.hosts.iter().enumerate() {
@@ -1717,15 +1775,7 @@ impl Coprocessor for PointerLinkCo {
                         let row = (lane << pv) | p;
                         let weight = eq_tau[row] * coins.mu[k];
                         acc ^= weight * port_value(lw, port);
-                        let pw = ptrs[row];
-                        let mut sigmas = vec![0usize];
-                        for i in 0..d {
-                            let (wi, off, shift) = (self.widths[i], self.chunk_offset(i), self.chunk_shift(i));
-                            let chunk = (pw >> off) & chunk_mask(wi);
-                            let set: Vec<usize> = (0..1usize << wi).filter(|&v| (chunk >> v) & 1 == 1).collect();
-                            sigmas = sigmas.iter().flat_map(|&s| set.iter().map(move |&v| s | (v << shift))).collect();
-                        }
-                        hits.extend(sigmas.into_iter().map(|s| (s, weight)));
+                        pointer_hits(ptrs[row], &specs, 0, &mut |s| hits.push((s, weight)));
                     }
                     (acc, hits)
                 },
@@ -1735,6 +1785,8 @@ impl Coprocessor for PointerLinkCo {
                 },
             );
             rv ^= part_rv;
+            // This is exactly the host's later RV share. Only access depends on the new index coins.
+            host_rvs.push(part_rv);
             for (s, weight) in hits {
                 access[s] ^= weight;
                 touched.push(s);
@@ -1748,7 +1800,7 @@ impl Coprocessor for PointerLinkCo {
         let pairs = touched_pairs(touched);
         lap("link/entry-table");
         let mut index_rounds = Vec::with_capacity(w);
-        let (r, fin) = prove_index(access, &pairs, &entries, tx.rounds(LABEL_INDEX, &mut index_rounds));
+        let (r, fin) = prove_index(access, &pairs, &entries, &coord_luts, tx.rounds(LABEL_INDEX, &mut index_rounds));
         let access_r = fin[0];
         lap("link/index-sumcheck");
         // Each part's lane values at `r`: its columns' values, and the `m` of its claim batch.
@@ -1770,7 +1822,10 @@ impl Coprocessor for PointerLinkCo {
         let chunk_eqs: Vec<(Vec<BinExt>, Vec<BinExt>)> = (0..d)
             .map(|i| {
                 let ri = &r[self.chunk_shift(i)..self.chunk_shift(i) + self.widths[i]];
-                (eq_table(ri), eq_table(&ri.iter().map(|&x| BinExt::ONE ^ x).collect::<Vec<_>>()))
+                let eq = eq_table(ri);
+                // Complementing every coordinate reverses the Boolean index.
+                let mirror = eq.iter().rev().copied().collect();
+                (eq, mirror)
             })
             .collect();
         // Every host's compact row tables (`en`, pre-combined `v_comb`, `chunk[0..d]`, `mirror[0..d]`)
@@ -1811,12 +1866,12 @@ impl Coprocessor for PointerLinkCo {
             debug_assert_eq!(jobs.len(), n_jobs);
             let eq_tau_k = StreamingEq::new(&coins.tau[k]);
             let mu_k = coins.mu[k];
-            let mut job_shares = vec![(BinExt::ZERO, BinExt::ZERO); n_jobs];
+            let mut job_shares = vec![BinExt::ZERO; n_jobs];
             let mut job_pairs: Vec<_> = jobs.into_iter().zip(job_shares.iter_mut()).collect();
             par::for_each_chunk_mut(&mut job_pairs, 1, |first, part| {
                 for (j, ((en_s, v_s, ch_s, mi_s), share_out)) in part.iter_mut().enumerate() {
                     let base = (first + j) * run;
-                    let (mut sa, mut sr) = (BinExt::ZERO, BinExt::ZERO);
+                    let mut sa = BinExt::ZERO;
                     for i in 0..en_s.len() {
                         let row = base + i;
                         let mut en_on = false;
@@ -1829,7 +1884,7 @@ impl Coprocessor for PointerLinkCo {
                         let pw = ptrs[row];
                         let mut prod = BinExt::ONE;
                         for (q, (e_r, e_1r)) in chunk_eqs.iter().enumerate() {
-                            let chunk = (pw >> self.chunk_offset(q)) & chunk_mask(self.widths[q]);
+                            let chunk = specs[q].bits(pw);
                             let cv = compress(e_r, chunk);
                             ch_s[q][i] = cv;
                             mi_s[q][i] = compress(e_1r, chunk);
@@ -1840,15 +1895,14 @@ impl Coprocessor for PointerLinkCo {
                         if en_on {
                             let wgt = eq_tau_k.eval_at(row) * mu_k;
                             sa ^= wgt * prod;
-                            sr ^= wgt * v_s[i];
                         }
                     }
-                    **share_out = (sa, sr);
+                    **share_out = sa;
                 }
             });
             drop(job_pairs);
-            let (share_access, share_rv) =
-                job_shares.into_iter().fold((BinExt::ZERO, BinExt::ZERO), |(a, b), (c, e)| (a ^ c, b ^ e));
+            let share_access = job_shares.into_iter().fold(BinExt::ZERO, |a, b| a ^ b);
+            let share_rv = host_rvs[k];
             let sent_shares = tx.send(LABEL_SHARES, &[share_access, share_rv]);
             row_tables.push((en_col, v_col, chunks, mirrors, sent_shares[0], sent_shares[1]));
         }

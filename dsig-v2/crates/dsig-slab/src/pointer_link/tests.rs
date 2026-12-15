@@ -829,12 +829,12 @@ mod lane_passes {
                 access[j] = t.challenge_ext();
             }
             let pairs = touched_pairs(touched);
-            assert_eq!(entries.round0(&access, &pairs), dsig_field::sumcheck::pair_products(&access, &m));
+            assert_eq!(entries.round0(&access, &pairs, &luts), dsig_field::sumcheck::pair_products(&access, &m));
             assert_eq!(fold_pairs_sparse(&access, &pairs, r[1]), fold(&access, r[1]));
             let mut tx = dsig_field::Transcript::new(b"index");
             let mut ty = dsig_field::Transcript::new(b"index");
             let (mut mx, mut my) = (Vec::new(), Vec::new());
-            let (px, fx) = prove_index(access.clone(), &pairs, &entries, transcript_channel(&mut tx, b"r", &mut mx));
+            let (px, fx) = prove_index(access.clone(), &pairs, &entries, &luts, transcript_channel(&mut tx, b"r", &mut mx));
             let (py, fy) =
                 prove_multivariate_with(vec![access, m], 2, |v: &[BinExt]| v[0] * v[1], transcript_channel(&mut ty, b"r", &mut my));
             assert_eq!((mx, px, fx.to_vec()), (my, py, fy), "indexed {indexed}");
