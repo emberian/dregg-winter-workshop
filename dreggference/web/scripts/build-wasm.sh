@@ -9,6 +9,7 @@ WEB_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WORKSHOP_ROOT="$(cd "$WEB_ROOT/../.." && pwd)"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$WORKSHOP_ROOT/target}"
 MANIFEST="$WEB_ROOT/wasm/Cargo.toml"
+mkdir -p "$WEB_ROOT/public"
 # Shared memory needs a declared maximum; 4 GiB is wasm32's whole address space, the same ceiling
 # the single-threaded module grows toward.
 MT_MAX_MEMORY=4294967296

@@ -8,35 +8,27 @@ Publication-grade landscape (`1600pt × 1000pt`) technical posters authored in p
 
 ## 1. `$DREGG` (`XkeTX`) Tokenomics & Incentive Flywheel
 
-- **Vector PDF:** [`01-tokenomics.pdf`](01-tokenomics.pdf) · **200 DPI PNG:** [`01-tokenomics.png`](01-tokenomics.png) · **Typst Source:** [`01-tokenomics.typ`](01-tokenomics.typ)
-
-![$DREGG (XkeTX) Tokenomics & Incentive Flywheel](01-tokenomics.png)
+**Typst source** [`01-tokenomics.typ`](01-tokenomics.typ)
 
 ---
 
 ## 2. On-Chain Solana Flows (Zero Central Infrastructure)
 
-- **Vector PDF:** [`02-onchain-flows.pdf`](02-onchain-flows.pdf) · **200 DPI PNG:** [`02-onchain-flows.png`](02-onchain-flows.png) · **Typst Source:** [`02-onchain-flows.typ`](02-onchain-flows.typ)
-
-![On-Chain Solana Flows — Zero Central Infrastructure](02-onchain-flows.png)
+**Typst source** [`02-onchain-flows.typ`](02-onchain-flows.typ)
 
 ---
 
 ## 3. Off-Chain Cryptography That Makes It Real (No Hardware TEEs!)
 
-- **Vector PDF:** [`03-offchain-crypto.pdf`](03-offchain-crypto.pdf) · **200 DPI PNG:** [`03-offchain-crypto.png`](03-offchain-crypto.png) · **Typst Source:** [`03-offchain-crypto.typ`](03-offchain-crypto.typ)
-
-![Off-Chain Cryptography That Makes It Real (No Hardware TEEs!)](03-offchain-crypto.png)
+**Typst source** [`03-offchain-crypto.typ`](03-offchain-crypto.typ)
 
 ---
 
 ## 4. Whole-System Incentive-Compatible Layering (Co-Design Blueprint — Retiring Multi-Step Courts)
 
-- **Vector PDF:** [`04-ic-layering.pdf`](04-ic-layering.pdf) · **200 DPI PNG:** [`04-ic-layering.png`](04-ic-layering.png) · **Typst Source:** [`04-ic-layering.typ`](04-ic-layering.typ)
+**Typst source** [`04-ic-layering.typ`](04-ic-layering.typ)
 
 *(Note: `01-tokenomics` above reflects the earlier Dreggference-only court/split poster; `04-ic-layering` maps the unified DreggOS observability-typed layering across upfront `sem_vm`/`WHIR` validity, cryptographic FHE/local-`Lair` secrecy, atomic in-band duty micro-pay, fork-resistant fee capture, and 1-tx non-interactive fault attribution with `10 / 90` payer-locked/burn slashing.)*
-
-![Whole-System Incentive-Compatible Layering](04-ic-layering.png)
 
 ---
 

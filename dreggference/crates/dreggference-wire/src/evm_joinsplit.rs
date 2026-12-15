@@ -270,6 +270,15 @@ mod tests {
     use dsig_slab::zk::{resolve_uniform_plan, uniform_target};
     use std::time::Instant;
 
+    // Pin the statement for both seeded provers without reading an export directory.
+    pub(super) fn assert_quarter_statement(statement: &[u8]) {
+        let digest = [
+            0x08, 0x80, 0x95, 0x7e, 0x2e, 0xad, 0x48, 0x56, 0x02, 0x8e, 0xfa, 0xcf, 0x3e, 0x0e, 0xbe, 0x99,
+            0x85, 0x58, 0x4b, 0xb8, 0x2e, 0xda, 0x6e, 0xbb, 0x53, 0xf7, 0x1f, 0x8c, 0xea, 0x4d, 0xfc, 0x24,
+        ];
+        assert_eq!(keccak256(statement), digest);
+    }
+
     pub(super) fn fixture(fee: u128, withdrawal: u128) -> Witness {
         let key = [1; 32];
         let policy = [2; 32];
@@ -494,6 +503,7 @@ mod tests {
             assert!(!verify_with_schedule(&other, &bytes, schedule));
             let rel = Relation::load(schedule);
             let (plan, co, statement) = rel.plan(&public);
+            assert_quarter_statement(&statement);
             let mut slots: Vec<_> = plan.hidden_shapes().iter().map(|s| s.slots()).collect();
             slots.push(co.hidden_shape(&plan.layout).slots());
             println!("slots={slots:?}");
