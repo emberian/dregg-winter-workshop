@@ -196,24 +196,48 @@ def portIndex (s off j : Nat) : Nat :=
 
 def portOffsets (s : Nat) : List Nat := if s < kCount then [0, 300, 600] else [0, 300]
 
-/-- JSP1 contains the ordered ports (LE32 word indices), then the glue SLBC.
-The type and number of ports are fixed by this version. -/
-def encode : IO ByteArray := do
-  let c := compact logical
+/-- JSP2 leaves the JSP1 addresses and glue rows intact. The extra states
+are stored after them, in port order. Offsets are in logical words as for
+`portIndex`, so offsets 150 and 450 denote rounds 6 and 18. -/
+def quarterWordCount := wordCount + 50 * kCount + 25 * evmJsTsSlots
+
+def quarterCompact (c : SlabCircuit) : SlabCircuit :=
+  { compact c with numWords := quarterWordCount }
+
+def quarterOffsets (s : Nat) : List Nat :=
+  if s < kCount then [0, 150, 300, 450, 600] else [0, 150, 300]
+
+def quarterIndex (s off j : Nat) : Nat :=
+  if off = 150 then
+    if s < kCount then wordCount + 50 * s + j
+    else wordCount + 50 * kCount + 25 * (s - kCount) + j
+  else if off = 450 then wordCount + 50 * s + 25 + j
+  else portIndex s off j
+
+/-- Four-byte tag, ordered ports (LE32 word indices), then the glue SLBC.
+The type and number of ports are fixed by the version. The glue must still
+fit in the original prefix, even with extra checkpoints. -/
+private def encodeWith (tag : String) (c : SlabCircuit) (offsets : Nat → List Nat)
+    (index : Nat → Nat → Nat → Nat) : IO ByteArray := do
   unless logical.numWords == zeroWord && logical.pubIoWords == List.range 44 &&
       kCount == 42 && evmJsTsSlots == 6 && wordCount == 3926 &&
       c.andRows.all (fun r => [r.a, r.b, r.c].all fun l =>
         l.terms.all fun t => t.1 < wordCount) do
     throw (IO.userError s!"unexpected JoinSplit layout ({logical.numWords}, {wordCount})")
-  let mut buf := "JSP1".toUTF8
+  let mut buf := tag.toUTF8
   for s in [:kCount + evmJsTsSlots] do
-    for off in portOffsets s do
+    for off in offsets s do
       for j in [:25] do
-        let i := portIndex s off j
-        unless i < wordCount do throw (IO.userError "out-of-bounds port")
+        let i := index s off j
+        unless i < c.numWords do throw (IO.userError "out-of-bounds port")
         buf := pushU32LE buf i
-  IO.println s!"JoinSplit d16: words={wordCount} pubIo={c.pubIoWords.length} rows={c.andRows.length}"
+  IO.println s!"JoinSplit d16: words={c.numWords} pubIo={c.pubIoWords.length} rows={c.andRows.length}"
   return buf ++ encodeSlabCircuitSlbc c
+
+def encode : IO ByteArray := encodeWith "JSP1" (compact logical) portOffsets portIndex
+
+def encodeQuarter : IO ByteArray :=
+  encodeWith "JSP2" (quarterCompact logical) quarterOffsets quarterIndex
 
 end PanZk.Authmesh.Pool5JoinSplitEvm.Ports
 
