@@ -1,7 +1,9 @@
 //! Zero-alloc stateful cursor verifier for `SolanaKeccakSlab` v2 proofs (Lean `WPRG` + `ShoutRead`
 //! + `PublicIO` + Multi-Statement Batching `B = 2^{log_b}` + Wiedemann-Tower Galois–Vandermonde
 //! Ring-Switching + Disjoint-Coset Interleaved ZK BaseFold) over both:
-//! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, `190` queries, `24` PoW bits), and
+//! * [`TIER_EVERYDAY80`] (`Ext3 = GF(2^192)`, `32 B` Keccak-256 Merkle digests, `195` queries, `16` PoW bits),
+//! * [`TIER_EVM_UNIQUE80`] / [`TIER_EVM_JOHNSON128`] / [`TIER_EVM_JOHNSON106`] (the `Everyday80` layout at
+//!   `rho = 1/16`, `174` / `59` / `43` queries, `20` / `20` / `22` PoW bits; see `pcs.rs`), and
 //! * [`TIER_STANDARD128`] (`Ext5 = GF(2^320)`, `48 B` double-Keccak-256 Merkle digests, `307` queries, `20` PoW bits;
 //!   `>= 128.48` `[CDHZ25]` QROM bits at `t = 2^64`, `>= 210.83` classical ROM bits at `t = 2^64`).
 //!
@@ -16,7 +18,8 @@ use crate::field::{
 use crate::keccak::{DIGEST32_BYTES, DIGEST48_BYTES, Digest, Digest48, Keccak256Oracle};
 use crate::pcs::{
     BaseFoldParams, MAX_FINAL_COEFFS, MAX_QUERIES, MAX_QUERIES_S128, MAX_TREES, STAGE0_SALT_BYTES,
-    STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_STANDARD128,
+    STAGE0_SALT_BYTES_S128, SolanaSecurityTier, TIER_EVERYDAY80, TIER_EVM_JOHNSON106,
+    TIER_EVM_JOHNSON128, TIER_EVM_UNIQUE80, TIER_STANDARD128,
     hash_inner_leaf_4, hash_inner_leaf_4_s128, hash_merkle_node, hash_merkle_node_s128,
     hash_stage0_leaf, hash_stage0_leaf_s128,
 };
@@ -301,8 +304,14 @@ trait TierLayout: Sized {
     const SCR_DOM_TW: usize = Self::SCR_FINAL_TMP + 64 * Self::F::BYTES;
     const SCR_DOM_SH: usize = Self::SCR_DOM_TW + 16 * DOM_W * 8;
     const SCR_R_FOLD: usize = Self::SCR_DOM_SH + 16 * 8;
+    /// The final check's two transform buffers (`2^d_final` elements each, `d_final <= 7` at
+    /// `rho = 1/16`), placed over regions dead by `STEP_FINAL_CHECK`: the Merkle hash workspace
+    /// (all trees climbed) and `s_work | final_code | final_tmp` (ring switch and `W_final` done).
+    const SCR_FINAL_A: usize = Self::SCR_S_WORK;
+    const SCR_FINAL_B: usize = Self::SCR_MERKLE_HASH;
 
-    fn params(wv_total: usize) -> Option<BaseFoldParams>;
+    /// Parameters of the wire tier `tier` at `wv_total`, `None` unless `tier` uses this layout.
+    fn params(tier: u8, wv_total: usize) -> Option<BaseFoldParams>;
     fn hash_leaf0<H: Keccak256Oracle>(
         h: &H,
         m0: GF2_64,
@@ -348,9 +357,14 @@ impl TierLayout for TierE80 {
     const INNER_FIBER_CHUNK: usize = usize::MAX;
     const ALWAYS_CHUNK_MERKLE: bool = false;
 
+    /// Serves every tier on the `Ext3` / `32 B` / `16 B` layout (`Everyday80`, `EvmUnique80`,
+    /// `EvmJohnson128`); they differ only in rate, queries and grinding, read from `tier`.
     #[inline]
-    fn params(wv_total: usize) -> Option<BaseFoldParams> {
-        BaseFoldParams::everyday80(wv_total)
+    fn params(tier: u8, wv_total: usize) -> Option<BaseFoldParams> {
+        match SolanaSecurityTier::from_tag(tier) {
+            Some(t) if t.is_ext3_layout() => BaseFoldParams::for_tier(t, wv_total),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -413,8 +427,8 @@ impl TierLayout for TierS128 {
     const ALWAYS_CHUNK_MERKLE: bool = true;
 
     #[inline]
-    fn params(wv_total: usize) -> Option<BaseFoldParams> {
-        BaseFoldParams::standard128(wv_total)
+    fn params(tier: u8, wv_total: usize) -> Option<BaseFoldParams> {
+        if tier == TIER_STANDARD128 { BaseFoldParams::standard128(wv_total) } else { None }
     }
 
     #[inline]
@@ -451,6 +465,54 @@ impl TierLayout for TierS128 {
     }
 }
 
+/// Named `(name, absolute byte offset in the StageBuffer, byte length)` fields of the crank state
+/// and of the openings' scratch (layout B) for every `Ext3` tier (`Everyday80`, `EvmUnique80`,
+/// `EvmJohnson128`), for step-by-step checkpoints of a host verification. Field elements are
+/// `24 B` little-endian `Ext3`; vectors hold their maximum length (unused tail zero or stale);
+/// `transcript` is the `36 B` `KeccakTranscript` (`state[32] | counter u32`). Scratch fields are
+/// meaningful only after the step that writes them.
+pub const EXT3_CRANK_FIELDS: &[(&str, usize, usize)] = &[
+    ("transcript", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TRANSCRIPT, 36),
+    ("gamma_word", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_GAMMA_WORD, EXT3_BYTES),
+    ("beta_sv", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_BETA_SV, EXT3_BYTES),
+    ("beta_sa", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_BETA_SA, EXT3_BYTES),
+    ("beta_shi", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_BETA_SHI, EXT3_BYTES),
+    ("beta_pub", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_BETA_PUB, EXT3_BYTES),
+    ("eta_pub", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ETA_PUB, EXT3_BYTES),
+    ("eta_batch", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ETA_BATCH, EXT3_BYTES),
+    ("alpha_rs", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ALPHA_RS, EXT3_BYTES),
+    ("gamma_bf", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_GAMMA_BF, EXT3_BYTES),
+    ("scale_data", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SCALE_DATA, EXT3_BYTES),
+    ("r_rb", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_RB, EXT3_BYTES),
+    ("seg_val", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SEG_VAL, EXT3_BYTES),
+    ("inner_claim", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_INNER_CLAIM, EXT3_BYTES),
+    ("bf_claim", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_BF_CLAIM, EXT3_BYTES),
+    ("w_data_acc", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_W_DATA_ACC, EXT3_BYTES),
+    ("rho_b", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_B, EXT3_BYTES),
+    ("r_j", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_J, 6 * EXT3_BYTES),
+    ("r_i", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_I, MAX_ROW_VARS * EXT3_BYTES),
+    ("r_b", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_B, MAX_LOG_BATCH * EXT3_BYTES),
+    ("rho_j", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_J, 6 * EXT3_BYTES),
+    ("rho_w", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_RHO_W, MAX_WORD_VARS_TOTAL * EXT3_BYTES),
+    ("tau_j_pub", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_J_PUB, 6 * EXT3_BYTES),
+    ("tau_j_shout", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_J_SHOUT, 6 * EXT3_BYTES),
+    ("tau_k_shout", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_TAU_K_SHOUT, MAX_SHOUT_RVARS_TOTAL * EXT3_BYTES),
+    ("r_gkr_k", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_GKR_K, MAX_SHOUT_RVARS_TOTAL * EXT3_BYTES),
+    ("r_gkr_b", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_R_GKR_B, 3 * EXT3_BYTES),
+    ("shout_vread", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SHOUT_VREAD, EXT3_BYTES),
+    ("shout_addr", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SHOUT_ADDR, EXT3_BYTES),
+    ("shout_ek", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SHOUT_EK, EXT3_BYTES),
+    ("const_acc", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_CONST_ACC, EXT3_BYTES),
+    ("slir_acc", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_SLIR_ACC, EXT3_BYTES),
+    ("zk_lambda", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_LAMBDA, EXT3_BYTES),
+    ("zk_mu", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_MU, EXT3_BYTES),
+    ("zk_g_eval", STAGE_STATE_OFF + <TierE80 as TierLayout>::ST_ZK_G_EVAL, EXT3_BYTES),
+    ("active_idx_u32", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ACTIVE_IDX, <TierE80 as TierLayout>::Q_CAP * 4),
+    ("roots", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_ROOTS, MAX_TREES * DIGEST32_BYTES),
+    ("final_coeffs", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_FINAL_COEFFS, MAX_FINAL_COEFFS * EXT3_BYTES),
+    ("r_fold", STAGE_SCRATCH_OFF + <TierE80 as TierLayout>::SCR_R_FOLD, MAX_TOTAL_FOLDS * EXT3_BYTES),
+];
+
 /// Offsets inside the table region (`tbl`).
 const TBL_EQ_R_I: usize = 0;
 const TBL_SHOUT_R_T_ENTRY: usize = 256;
@@ -485,6 +547,15 @@ const _: () = {
     assert!(MAX_QUERIES_S128 <= TierS128::Q_CAP);
     assert!(TierS128::SCR_R_FOLD + MAX_TOTAL_FOLDS * EXT5_BYTES <= STAGE_SCRATCH_BYTES_S128);
 
+    // Final-check transform buffers: `2^7` `Ext3` (`EvmUnique80`/`EvmJohnson128`, `final_vars = 3`
+    // at `rho = 1/16`) and `2^6` `Ext5` fit both dead regions, which overlap nothing the check reads.
+    assert!(TierE80::SCR_FINAL_A + 128 * EXT3_BYTES <= TierE80::SCR_DOM_TW);
+    assert!(128 * EXT3_BYTES <= TierE80::Q_CAP * DIGEST32_BYTES);
+    assert!(TierE80::SCR_FINAL_B >= TierE80::SCR_ACTIVE_VAL + TierE80::Q_CAP * EXT3_BYTES);
+    assert!(TierE80::SCR_FINAL_B + 128 * EXT3_BYTES <= TierE80::SCR_ROOTS);
+    assert!(TierS128::SCR_FINAL_A + 64 * EXT5_BYTES <= TierS128::SCR_DOM_TW);
+    assert!(TierS128::SCR_FINAL_B + 64 * EXT5_BYTES <= TierS128::SCR_ROOTS);
+
     // Shared SLIR workspace & coset assertions.
     assert!(MAX_BLOCK_REFS + 4 * DP_CAP <= 512);
     assert!(CLUSTER_SPAN < DP_CAP);
@@ -500,7 +571,9 @@ pub const PROOF_HEADER_BYTES_S128: usize = 60;
 #[inline]
 pub const fn proof_header_bytes_for_tier(tier: u8) -> Option<usize> {
     match tier {
-        TIER_EVERYDAY80 => Some(PROOF_HEADER_BYTES),
+        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
+            Some(PROOF_HEADER_BYTES)
+        }
         TIER_STANDARD128 => Some(PROOF_HEADER_BYTES_S128),
         _ => None,
     }
@@ -1041,8 +1114,9 @@ fn stage_log_b(stage: &[u8]) -> Result<usize, u32> {
     Ok(bc.trailing_zeros() as usize)
 }
 
-/// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step for either
-/// [`TIER_EVERYDAY80`] or [`TIER_STANDARD128`].
+/// Advance the deterministic verifier cursor inside `stage` by ONE atomic sub-step for
+/// [`TIER_EVERYDAY80`], [`TIER_STANDARD128`], [`TIER_EVM_UNIQUE80`], [`TIER_EVM_JOHNSON128`] or
+/// [`TIER_EVM_JOHNSON106`].
 pub fn verify_crank_step<H: Keccak256Oracle>(
     h: &H,
     vk: &VkView<'_>,
@@ -1053,7 +1127,9 @@ pub fn verify_crank_step<H: Keccak256Oracle>(
         return Err(ERR_PROOF_FORMAT);
     }
     match stage[STAGE_TIER] {
-        TIER_EVERYDAY80 => verify_crank_step_tier::<TierE80, H>(h, vk, stage, row_chunk),
+        TIER_EVERYDAY80 | TIER_EVM_UNIQUE80 | TIER_EVM_JOHNSON128 | TIER_EVM_JOHNSON106 => {
+            verify_crank_step_tier::<TierE80, H>(h, vk, stage, row_chunk)
+        }
         TIER_STANDARD128 => verify_crank_step_tier::<TierS128, H>(h, vk, stage, row_chunk),
         _ => Err(ERR_PROOF_FORMAT),
     }
@@ -1285,7 +1361,7 @@ fn crank_outer<L: TierLayout, H: Keccak256Oracle>(
     let wv_s = vk.wprg.word_vars_for_tier(L::TIER);
     let rv_s = vk.row_vars();
     let wv_total = wv_s + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(tier, wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let root0 = &proof[12..12 + L::DIGEST_BYTES];
     let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
     let mut cur = L::HEADER_BYTES + pub_blocks.len();
@@ -2414,7 +2490,7 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
 ) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let total_folds = params.total_folds();
     let n_final = 1usize << params.final_vars;
     let z_len = params.code_word_vars - 1;
@@ -2663,7 +2739,7 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
 ) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let total_folds = params.total_folds();
     let n_final = 1usize << params.final_vars;
     let z_len = params.code_word_vars - 1;
@@ -2771,7 +2847,7 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
 ) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let start = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let mut cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
@@ -2870,7 +2946,7 @@ fn crank_tree0_merkle<L: TierLayout, H: Keccak256Oracle>(
 ) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let (header, _state_buf, scratch, proof, _tail) = split_stage::<L>(stage, proof_len);
 
@@ -2972,7 +3048,7 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
 ) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let tree_idx = stage[STAGE_TREE_CURSOR] as usize;
     if tree_idx == 0 || tree_idx >= params.num_trees {
         return Err(ERR_PROOF_FORMAT);
@@ -3090,7 +3166,7 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
 fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
     let log_b = stage_log_b(stage)?;
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
-    let params = L::params(wv_total).ok_or(ERR_PROOF_FORMAT)?;
+    let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let count = rd_u16(stage, STAGE_ACTIVE_COUNT) as usize;
     let cur = rd_u32(stage, STAGE_PROOF_CURSOR) as usize;
     if cur != proof_len {
@@ -3101,6 +3177,10 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     let n_final = 1usize << params.final_vars;
     let d_final = params.d_final();
     let code_len = 1usize << d_final;
+    let code_bytes = code_len * L::F::BYTES;
+    if code_bytes > L::SCR_DOM_TW - L::SCR_FINAL_A || code_bytes > L::SCR_ROOTS - L::SCR_FINAL_B {
+        return Err(ERR_PROOF_FORMAT);
+    }
     let mut final_coeffs = [L::F::ZERO; MAX_FINAL_COEFFS];
     for i in 0..n_final {
         final_coeffs[i] = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + i * L::F::BYTES);
@@ -3110,7 +3190,7 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     let start_step = params.total_folds();
     for k in 0..code_len {
         let coeff = final_coeffs[bit_reverse(k >> (d_final - m), m)];
-        coeff.write_le(scratch, L::SCR_FINAL_CODE + k * L::F::BYTES);
+        coeff.write_le(scratch, L::SCR_FINAL_A + k * L::F::BYTES);
     }
     let mut in_code = true;
     for s in (0..m).rev() {
@@ -3119,9 +3199,9 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
         let half_mask = half - 1;
         let block = half << 1;
         let (src_off, dst_off) = if in_code {
-            (L::SCR_FINAL_CODE, L::SCR_FINAL_TMP)
+            (L::SCR_FINAL_A, L::SCR_FINAL_B)
         } else {
-            (L::SCR_FINAL_TMP, L::SCR_FINAL_CODE)
+            (L::SCR_FINAL_B, L::SCR_FINAL_A)
         };
         for p in 0..(code_len / 2) {
             let group = p >> half_bits;
@@ -3135,7 +3215,7 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
         }
         in_code = !in_code;
     }
-    let final_off = if in_code { L::SCR_FINAL_CODE } else { L::SCR_FINAL_TMP };
+    let final_off = if in_code { L::SCR_FINAL_A } else { L::SCR_FINAL_B };
 
     if count == 0 {
         return Err(ERR_FINAL_POLY_FAILED);

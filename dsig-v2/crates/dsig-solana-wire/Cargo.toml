@@ -9,6 +9,11 @@ description = "Zero-alloc #![no_std] SolanaKeccakSlab post-quantum ZK verifier c
 default = []
 # Host prover & lattice staging helpers (`alloc` keeps wasm32 builds thread/libc-free).
 std = ["dsig-field/alloc", "dsig-lattice-pcs/alloc"]
+# Count `GF(2^64)` products / squarings and `Ext3` products in global atomics (measurement builds).
+opcount = []
+# Shared-memory wasm (`wasm32-wasip1-threads`): run the prover's threaded stages there too, with
+# `DSIG_THREADS` threads (the host sets it). Off, every wasm32 build is single-threaded.
+wasm-threads = ["std"]
 
 [dependencies]
 dsig-field = { path = "../dsig-field", default-features = false }

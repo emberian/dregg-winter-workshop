@@ -3,6 +3,7 @@ import PanZk.Authmesh.Pool5SpendSlabEmit
 import PanZk.Authmesh.CoReceiptFillSlabEmit
 import PanZk.Authmesh.Pool5ConsolidateSlabEmit
 import PanZk.Authmesh.UniformBlindVcSlabEmit
+import PanZk.Authmesh.KeccakChunkBank
 
 /-!
 # Law #1 `DRGPOOL5` `2-in / 2-out` Gasless JoinSplit + Zero-Wait Association-Set PoI + Scoped `vk_audit`
@@ -12,7 +13,9 @@ Single-source Lean 4 specification, zero-magic-offset `SlabM` circuit constructi
 falsifiability teeth, and machine-checked soundness proofs covering three core shielded-pool
 primitives:
 
-1. **Gasless `2-in / 2-out` `Pool5JoinSplit` (`pool5JoinSplitCircuit d`):**
+1. **Gasless `2-in / 2-out` `Pool5JoinSplit` (`pool5JoinSplitCircuit d`, flat `WPRG` v1, and
+   `pool5JoinSplitBankedCircuit d stride counts`, `SLBC` v2 with a `KeccakChunkBank`; one body,
+   one statement `ValidPool5JoinSplit`):**
    * Consumes **2** shielded `135 B` `DRGPOOL5` inputs (`in0`, `in1`). Either slot may be a
      zero-value dummy note (`isDummy = allOnes → amt = 0`) that STILL derives a fresh
      `111 B` `note5Nullifier` from a random salt while skipping Merkle-root membership, keeping
@@ -79,6 +82,10 @@ open PanZk.Authmesh.UniformBlindVc
   (keccakBankBlock keccakBankBlock_sat_slot allocKeccakBank allocKeccakBank_pubIoRev
    allocKeccakBank_sound absorbIntoSlotW absorbIntoSlotW_pubIoRev absorbIntoSlotW_sound
    quadMerkleStepSlotW quadMerkleStepSlotW_pubIoRev quadMerkleClimbSlotW_sound)
+open PanZk.Authmesh.KeccakChunkBank
+  (BankSlotOk bankBlocks bankBlocks_sat stdChunks stdChunks_cover stdChunks_capWords bankCapWords
+   allocKeccakBankS absorbIntoBankSlotW absorbIntoBankSlotW_sound quadMerkleStepWithW
+   quadMerkleStepWithW_pubIoRev quadMerkleClimbWithW_sound pow2Split pow2Split_sum)
 
 set_option autoImplicit false
 
@@ -272,7 +279,56 @@ theorem assertGatedLtW_sound (w : Nat → BitVec 64) (mask a b : WWord) :
     (by simp [Atom.compile]) hm
   simpa [Atom.Holds, Op.val, Op.lin, eval_word, WWord.val] using hAtom
 
-/-! ## 3. Law #1 `2-in / 2-out` Gasless `Pool5JoinSplit` (`pool5JoinSplitCircuit`) -/
+/-! ## 3. Law #1 `2-in / 2-out` Gasless `Pool5JoinSplit` (`pool5JoinSplitCircuit`)
+
+One body (`pool5JoinSplitBody H d`) builds both JoinSplit circuits. It is generic over its hash
+back end `H : JsHash`, which computes the body's `jsKeccakSlots d = 14 + 2 d` one-block
+`TurboSHAKE256` calls:
+
+* `jsFlatHash` emits every call inline (325 words, 325 rows): `pool5JoinSplitCircuit d`, the
+  `WPRG` v1 circuit. Its bytes are those of the committed `pool5_joinsplit_d*.wprg.gz` artifacts.
+* `jsBankHash base stride` absorbs call `slot` into bank slot `base + slot * stride`, whose chi
+  rows live in `KeccakChunkBank` blocks: `pool5JoinSplitBankedCircuit d stride counts`, the
+  `SLBC` v2 circuit the Solana `SLIR` verifier lowers.
+
+Slot layout: input `i ∈ {0, 1}` uses slots `i * (5 + d) + (0: pkPrf, 1: ownerRoot, 2: cmIn,
+3: nf, 4: poiLink, 5 + t: Merkle step t)`; then `cmOut0`, `cmOut1`, `routeHash`, `binding`. -/
+
+/-- Where a JoinSplit body computes its one-block `TurboSHAKE256` calls: call number `slot` is
+`hash slot pfx msg`. -/
+structure JsHash where
+  hash : Nat → {n : Nat} → List UInt8 → WVec n → SlabM (WVec 4)
+  hash_pubIoRev : ∀ (slot : Nat) {n : Nat} (pfx : List UInt8) (msg : WVec n) (s : SlabSt),
+    ((hash slot pfx msg).run s).2.pubIoRev = s.pubIoRev
+
+/-- `H` computes every call `slot < slots` of a message of at most 135 bytes. -/
+def JsHash.Sound (H : JsHash) (w : Nat → BitVec 64) (slots : Nat) : Prop :=
+  ∀ slot, slot < slots → ∀ {n : Nat} (pfx : List UInt8) (msg : WVec n),
+    pfx.length + 8 * n ≤ 135 →
+    SlabSound w (H.hash slot pfx msg)
+      (fun out => out.vals w = turboShake1Block32 pfx (msg.vals w) poolDomain)
+
+/-- Inline back end: each call allocates and constrains its own 325-word permutation. -/
+def jsFlatHash : JsHash where
+  hash := fun _ {_} pfx msg => turboShake1BlockW pfx msg poolDomain
+  hash_pubIoRev := fun _ {_} _ _ _ => rfl
+
+theorem jsFlatHash_sound (w : Nat → BitVec 64) (slots : Nat) : jsFlatHash.Sound w slots :=
+  fun _ _ {_} pfx msg _ => turboShake1BlockW_sound w pfx msg poolDomain
+
+/-- Bank back end: call `slot` absorbs into the bank slot at `base + slot * stride`. -/
+def jsBankHash (base stride : Nat) : JsHash where
+  hash := fun slot {_} pfx msg => absorbIntoBankSlotW (base + slot * stride) pfx msg poolDomain
+  hash_pubIoRev := fun _ {_} _ _ _ => rfl
+
+theorem jsBankHash_sound (w : Nat → BitVec 64) (base stride slots : Nat)
+    (hbank : ∀ idx, idx < slots → BankSlotOk w bankCapWords (base + idx * stride)) :
+    (jsBankHash base stride).Sound w slots :=
+  fun slot hslot {_} pfx msg hlen =>
+    absorbIntoBankSlotW_sound w _ pfx msg poolDomain hlen (hbank slot hslot)
+
+/-- One-block `TurboSHAKE256` calls of `pool5JoinSplitBody d`. -/
+def jsKeccakSlots (d : Nat) : Nat := 2 * (5 + d) + 4
 
 /-- Public statement handles of `pool5JoinSplitCircuit` (`42` `u64` words):
 `poolRoot(4) || poolScope(4) || nf0(4) || nf1(4) || cmOut0(4) || cmOut1(4) || pubAsset(4) ||
@@ -411,7 +467,7 @@ theorem allocPool5JoinSplitPub_pubSound (w : Nat → BitVec 64) :
 /-- One `DRGPOOL5` JoinSplit input slot in zero-offset `SlabM`. Dummy inputs (`isDummy = allOnes`)
 enforce `amt = 0`, still emit a pseudorandom `note5Nullifier` (indistinguishable from real spends),
 bind `dummyFlag = 1` in `poiLinkCommit`, and skip the pool Merkle root check. -/
-def joinSplitInputW (d : Nat)
+def joinSplitInputW (H : JsHash) (s0 d : Nat)
     (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
     (pubNf pubPoiLink : WVec 4) : SlabM WWord := do
   let isDummy   ← allocPrivWord
@@ -431,34 +487,40 @@ def joinSplitInputW (d : Nat)
   assertZeroWhenMaskAllOnesW isDummy amt
   assertGatedEqVec isReal asset txAsset
   assertZeroWhenMaskAllOnesVec isReal appTag
-  let pkPrf     ← turboShake1BlockW pk5Tag skSpend poolDomain
-  let ownerRoot ← turboShake1BlockW own5Tag (pkPrf ++w guardRoot) poolDomain
-  let cmIn      ← turboShake1BlockW note5Tag
-    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain
-  let nfCalc    ← turboShake1BlockW nf5Tag
-    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) poolDomain
+  let pkPrf     ← H.hash (s0 + 0) pk5Tag skSpend
+  let ownerRoot ← H.hash (s0 + 1) own5Tag (pkPrf ++w guardRoot)
+  let cmIn      ← H.hash (s0 + 2) note5Tag
+    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt)
+  let nfCalc    ← H.hash (s0 + 3) nf5Tag
+    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope)
   assertEqVec pubNf nfCalc
-  let poiCalc   ← turboShake1BlockW busPortLinkTag
+  let poiCalc   ← H.hash (s0 + 4) busPortLinkTag
     (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
-      WVec.ofSingle dummyFlag ++w busSalt) poolDomain
+      WVec.ofSingle dummyFlag ++w busSalt)
   assertEqVec pubPoiLink poiCalc
   assertShiftRightZeroW leafIdx (2 * d)
-  let calcRoot  ← foldRangeM d cmIn (fun t cur => quadMerkleStepW leafIdx t cur)
+  let calcRoot  ← foldRangeM d cmIn
+    (fun t cur => quadMerkleStepWithW (fun m => H.hash (s0 + 5 + t) nodeTag m) leafIdx t cur)
   assertGatedEqVec isReal calcRoot poolRoot
   return amt
 
-@[simp] theorem joinSplitInputW_pubIoRev (d : Nat)
+@[simp] theorem joinSplitInputW_pubIoRev (H : JsHash) (s0 d : Nat)
     (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
     (pubNf pubPoiLink : WVec 4) (s : SlabSt) :
-    ((joinSplitInputW d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink).run s).2.pubIoRev =
+    ((joinSplitInputW H s0 d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink).run s).2.pubIoRev =
       s.pubIoRev := by
-  simp [joinSplitInputW, foldRangeM_pubIoRev]
+  have hstep : ∀ (li : WWord) t (acc : WVec 4) (s : SlabSt),
+      ((quadMerkleStepWithW (fun m => H.hash (s0 + 5 + t) nodeTag m) li t acc).run s).2.pubIoRev =
+        s.pubIoRev := fun li t acc s =>
+    quadMerkleStepWithW_pubIoRev _ (fun m s => H.hash_pubIoRev _ nodeTag m s) li t acc s
+  simp [joinSplitInputW, H.hash_pubIoRev, hstep, foldRangeM_pubIoRev]
 
-theorem joinSplitInputW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
+theorem joinSplitInputW_sound (w : Nat → BitVec 64) (H : JsHash) (s0 slots d : Nat)
+    (hH : H.Sound w slots) (hslots : s0 + 5 + d ≤ slots) (hd : 2 * d < 64)
     (poolRoot poolScope txAsset : WVec 4) (poiSchemaW : WWord)
     (hSchema : poiSchemaW.val w = poiBusSchemaV1)
     (pubNf pubPoiLink : WVec 4) :
-    SlabSound w (joinSplitInputW d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink)
+    SlabSound w (joinSplitInputW H s0 d poolRoot poolScope txAsset poiSchemaW pubNf pubPoiLink)
       (fun amt => Nonempty (ValidJoinSplitInput d
         (poolRoot.vals w) (poolScope.vals w) (txAsset.vals w)
         (pubNf.vals w) (pubPoiLink.vals w) (amt.val w))) := by
@@ -480,19 +542,21 @@ theorem joinSplitInputW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64
   apply (assertZeroWhenMaskAllOnesW_sound w isDummy amt).step; intro _ hDumZero
   apply (assertGatedEqVec_sound w isReal asset txAsset).step; intro _ hAssetEq
   apply (assertZeroWhenMaskAllOnesVec_sound w isReal appTag).step; intro _ hAppZero
-  apply (turboShake1BlockW_sound w pk5Tag skSpend poolDomain).step; intro pkPrf hPk
-  apply (turboShake1BlockW_sound w own5Tag (pkPrf ++w guardRoot) poolDomain).step; intro ownerRoot hOwn
-  apply (turboShake1BlockW_sound w note5Tag
-    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) poolDomain).step; intro cmIn hCmIn
-  apply (turboShake1BlockW_sound w nf5Tag
-    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) poolDomain).step; intro nfCalc hNfCalc
+  apply (hH (s0 + 0) (by omega) pk5Tag skSpend (by decide)).step; intro pkPrf hPk
+  apply (hH (s0 + 1) (by omega) own5Tag (pkPrf ++w guardRoot) (by decide)).step; intro ownerRoot hOwn
+  apply (hH (s0 + 2) (by omega) note5Tag
+    (asset ++w WVec.ofSingle amt ++w ownerRoot ++w appTag ++w salt) (by decide)).step; intro cmIn hCmIn
+  apply (hH (s0 + 3) (by omega) nf5Tag
+    (skSpend ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope) (by decide)).step; intro nfCalc hNfCalc
   apply (assertEqVec_sound w pubNf nfCalc).step; intro _ hNfEq
-  apply (turboShake1BlockW_sound w busPortLinkTag
+  apply (hH (s0 + 4) (by omega) busPortLinkTag
     (WVec.ofSingle poiSchemaW ++w cmIn ++w WVec.ofSingle leafIdx ++w poolScope ++w
-      WVec.ofSingle dummyFlag ++w busSalt) poolDomain).step; intro poiCalc hPoiCalc
+      WVec.ofSingle dummyFlag ++w busSalt) (by decide)).step; intro poiCalc hPoiCalc
   apply (assertEqVec_sound w pubPoiLink poiCalc).step; intro _ hPoiEq
   apply (assertShiftRightZeroW_sound w leafIdx (2 * d) hd).step; intro _ hLeafLt2d
-  apply (quadMerkleClimbW_sound w d hd leafIdx cmIn).step; intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
+  apply (quadMerkleClimbWithW_sound w d hd (fun t m => H.hash (s0 + 5 + t) nodeTag m)
+    (fun t ht m => hH (s0 + 5 + t) (by omega) nodeTag m (by decide)) leafIdx cmIn).step
+  intro calcRoot ⟨ps, hplen, hpwf, hpcur, hpmod⟩
   apply (assertGatedEqVec_sound w isReal calcRoot poolRoot).step; intro _ hRootEq
   apply SlabSound.pure
   have hPkEq : pkPrf.vals w = pkPrf5 (skSpend.vals w) := by
@@ -550,22 +614,26 @@ theorem joinSplitInputW_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64
       hLeafLt4d, (fun _ => hDumZero hIsDum), (fun h => nomatch h), (fun h => nomatch h),
       hNfFinal, by simpa using hPoiFinal, (fun h => nomatch h)⟩⟩
 
-/-- Private body of the `2-in / 2-out` gasless `Pool5JoinSplit` circuit at 4-ary depth `d`. -/
-def pool5JoinSplitBody (d : Nat) (pub : Pool5JoinSplitPubWires) : SlabM Pool5JoinSplitPubWires := do
+/-- Private body of the `2-in / 2-out` gasless `Pool5JoinSplit` circuit at 4-ary depth `d`, with
+hash back end `H`. -/
+def pool5JoinSplitBody (H : JsHash) (d : Nat) (pub : Pool5JoinSplitPubWires) :
+    SlabM Pool5JoinSplitPubWires := do
   let txAsset    ← allocPrivVec 4
   let poiSchemaW ← allocPrivWord
   assertEqConstW poiSchemaW poiBusSchemaV1
   -- 1. Two shielded input slots (either may be zero-value dummy with fresh random nullifier):
-  let inVal0 ← joinSplitInputW d pub.poolRoot pub.poolScope txAsset poiSchemaW pub.nf0 pub.poiLinkCommit0
-  let inVal1 ← joinSplitInputW d pub.poolRoot pub.poolScope txAsset poiSchemaW pub.nf1 pub.poiLinkCommit1
+  let inVal0 ← joinSplitInputW H 0 d pub.poolRoot pub.poolScope txAsset poiSchemaW
+    pub.nf0 pub.poiLinkCommit0
+  let inVal1 ← joinSplitInputW H (5 + d) d pub.poolRoot pub.poolScope txAsset poiSchemaW
+    pub.nf1 pub.poiLinkCommit1
   assertNeqVec4 pub.nf0 pub.nf1
   -- 2. Output 0 (optional typed `appTag`, e.g. standard `[0; 4]` or atomic `CoReceipt` / `PayWord`):
   let outVal0    ← allocPrivWord
   let outOwner0  ← allocPrivVec 4
   let outAppTag0 ← allocPrivVec 4
   let outSalt0   ← allocPrivVec 3
-  let cmOut0Calc ← turboShake1BlockW note5Tag
-    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0) poolDomain
+  let cmOut0Calc ← H.hash (2 * (5 + d)) note5Tag
+    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0)
   assertEqVec pub.cmOut0 cmOut0Calc
   -- 3. Output 1 (standard shielded change / recipient note with `appTag = [0; 4]`):
   let outVal1    ← allocPrivWord
@@ -573,8 +641,8 @@ def pool5JoinSplitBody (d : Nat) (pub : Pool5JoinSplitPubWires) : SlabM Pool5Joi
   let outAppTag1 ← allocPrivVec 4
   assertZeroVec outAppTag1
   let outSalt1   ← allocPrivVec 3
-  let cmOut1Calc ← turboShake1BlockW note5Tag
-    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1) poolDomain
+  let cmOut1Calc ← H.hash (2 * (5 + d) + 1) note5Tag
+    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1)
   assertEqVec pub.cmOut1 cmOut1Calc
   -- 4. Overflow-free 64-bit conservation & public asset gating:
   let inSum        ← addNoOverflowW inVal0 inVal1
@@ -589,33 +657,34 @@ def pool5JoinSplitBody (d : Nat) (pub : Pool5JoinSplitPubWires) : SlabM Pool5Joi
   let relayer          ← allocPrivVec 4
   let targetChainScope ← allocPrivVec 4
   let memoHash         ← allocPrivVec 4
-  let routeHash ← turboShake1BlockW jsRouteTag (recipient ++w relayer ++w targetChainScope) poolDomain
-  let bindCalc  ← turboShake1BlockW jsBindTag
+  let routeHash ← H.hash (2 * (5 + d) + 2) jsRouteTag (recipient ++w relayer ++w targetChainScope)
+  let bindCalc  ← H.hash (2 * (5 + d) + 3) jsBindTag
     (routeHash ++w WVec.ofSingle pub.relayerFee ++w WVec.ofSingle pub.publicWithdrawAmount ++w memoHash)
-    poolDomain
   assertEqVec pub.relayerRecipientBinding bindCalc
   return pub
 
-theorem pool5JoinSplitBody_pubIoRev (d : Nat) (pub : Pool5JoinSplitPubWires) (s : SlabSt) :
-    ((pool5JoinSplitBody d pub).run s).2.pubIoRev = s.pubIoRev := by
+theorem pool5JoinSplitBody_pubIoRev (H : JsHash) (d : Nat) (pub : Pool5JoinSplitPubWires)
+    (s : SlabSt) :
+    ((pool5JoinSplitBody H d pub).run s).2.pubIoRev = s.pubIoRev := by
+  simp [pool5JoinSplitBody, H.hash_pubIoRev]
+
+theorem pool5JoinSplitBody_fst (H : JsHash) (d : Nat) (pub : Pool5JoinSplitPubWires) (s : SlabSt) :
+    ((pool5JoinSplitBody H d pub).run s).1 = pub := by
   simp [pool5JoinSplitBody]
 
-theorem pool5JoinSplitBody_fst (d : Nat) (pub : Pool5JoinSplitPubWires) (s : SlabSt) :
-    ((pool5JoinSplitBody d pub).run s).1 = pub := by
-  simp [pool5JoinSplitBody]
-
-/-- Complete `SlabM` program for `2-in / 2-out` gasless `Pool5JoinSplit`. -/
-def pool5JoinSplitM (d : Nat) : SlabM Pool5JoinSplitPubWires := do
+/-- Complete `SlabM` program for `2-in / 2-out` gasless `Pool5JoinSplit` with hash back end `H`. -/
+def pool5JoinSplitM (H : JsHash) (d : Nat) : SlabM Pool5JoinSplitPubWires := do
   let pub ← allocPool5JoinSplitPub
-  pool5JoinSplitBody d pub
+  pool5JoinSplitBody H d pub
 
-/-- Compiled `SlabCircuit` for `2-in / 2-out` gasless `Pool5JoinSplit` at 4-ary depth `d`. -/
+/-- Compiled flat (`WPRG` v1) `SlabCircuit` for `2-in / 2-out` gasless `Pool5JoinSplit` at 4-ary
+depth `d`. -/
 def pool5JoinSplitCircuit (d : Nat) : SlabCircuit :=
-  SlabM.build (pool5JoinSplitM d)
+  SlabM.build (pool5JoinSplitM jsFlatHash d)
 
-theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d < 64)
-    (pub : Pool5JoinSplitPubWires) :
-    SlabSound w (pool5JoinSplitBody d pub)
+theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (H : JsHash) (d : Nat) (hd : 2 * d < 64)
+    (hH : H.Sound w (jsKeccakSlots d)) (pub : Pool5JoinSplitPubWires) :
+    SlabSound w (pool5JoinSplitBody H d pub)
       (fun out => out = pub ∧
         Nonempty (ValidPool5JoinSplit d
           (pub.poolRoot.vals w) (pub.poolScope.vals w) (pub.nf0.vals w) (pub.nf1.vals w)
@@ -626,17 +695,19 @@ theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d <
   apply (allocPrivVec_sound w 4).step; intro txAsset _
   apply (allocPrivWord_sound w).step; intro poiSchemaW _
   apply (assertEqConstW_sound w poiSchemaW poiBusSchemaV1).step; intro _ hSchema
-  apply (joinSplitInputW_sound w d hd pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema
-    pub.nf0 pub.poiLinkCommit0).step; intro inVal0 ⟨v0⟩
-  apply (joinSplitInputW_sound w d hd pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema
-    pub.nf1 pub.poiLinkCommit1).step; intro inVal1 ⟨v1⟩
+  apply (joinSplitInputW_sound w H 0 (jsKeccakSlots d) d hH (by unfold jsKeccakSlots; omega) hd
+    pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema pub.nf0 pub.poiLinkCommit0).step
+  intro inVal0 ⟨v0⟩
+  apply (joinSplitInputW_sound w H (5 + d) (jsKeccakSlots d) d hH (by unfold jsKeccakSlots; omega) hd
+    pub.poolRoot pub.poolScope txAsset poiSchemaW hSchema pub.nf1 pub.poiLinkCommit1).step
+  intro inVal1 ⟨v1⟩
   apply (assertNeqVec4_sound w pub.nf0 pub.nf1).step; intro _ hNfNeq
   apply (allocPrivWord_sound w).step; intro outVal0 _
   apply (allocPrivVec_sound w 4).step; intro outOwner0 _
   apply (allocPrivVec_sound w 4).step; intro outAppTag0 _
   apply (allocPrivVec_sound w 3).step; intro outSalt0 _
-  apply (turboShake1BlockW_sound w note5Tag
-    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0) poolDomain).step
+  apply (hH (2 * (5 + d)) (by unfold jsKeccakSlots; omega) note5Tag
+    (txAsset ++w WVec.ofSingle outVal0 ++w outOwner0 ++w outAppTag0 ++w outSalt0) (by decide)).step
   intro cmOut0Calc hCm0
   apply (assertEqVec_sound w pub.cmOut0 cmOut0Calc).step; intro _ hCm0Eq
   apply (allocPrivWord_sound w).step; intro outVal1 _
@@ -644,8 +715,8 @@ theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d <
   apply (allocPrivVec_sound w 4).step; intro outAppTag1 _
   apply (assertZeroVec_sound w outAppTag1).step; intro _ hApp1Zero
   apply (allocPrivVec_sound w 3).step; intro outSalt1 _
-  apply (turboShake1BlockW_sound w note5Tag
-    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1) poolDomain).step
+  apply (hH (2 * (5 + d) + 1) (by unfold jsKeccakSlots; omega) note5Tag
+    (txAsset ++w WVec.ofSingle outVal1 ++w outOwner1 ++w outAppTag1 ++w outSalt1) (by decide)).step
   intro cmOut1Calc hCm1
   apply (assertEqVec_sound w pub.cmOut1 cmOut1Calc).step; intro _ hCm1Eq
   apply (addNoOverflowW_sound w inVal0 inVal1).step; intro inSum hInSum
@@ -659,11 +730,12 @@ theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d <
   apply (allocPrivVec_sound w 4).step; intro relayer _
   apply (allocPrivVec_sound w 4).step; intro targetChainScope _
   apply (allocPrivVec_sound w 4).step; intro memoHash _
-  apply (turboShake1BlockW_sound w jsRouteTag (recipient ++w relayer ++w targetChainScope) poolDomain).step
+  apply (hH (2 * (5 + d) + 2) (by unfold jsKeccakSlots; omega) jsRouteTag
+    (recipient ++w relayer ++w targetChainScope) (by decide)).step
   intro routeHash hRoute
-  apply (turboShake1BlockW_sound w jsBindTag
+  apply (hH (2 * (5 + d) + 3) (by unfold jsKeccakSlots; omega) jsBindTag
     (routeHash ++w WVec.ofSingle pub.relayerFee ++w WVec.ofSingle pub.publicWithdrawAmount ++w memoHash)
-    poolDomain).step; intro bindCalc hBind
+    (by decide)).step; intro bindCalc hBind
   apply (assertEqVec_sound w pub.relayerRecipientBinding bindCalc).step; intro _ hBindEq
   apply SlabSound.pure
   have hConserve : (inVal0.val w).toNat + (inVal1.val w).toNat =
@@ -716,8 +788,9 @@ theorem pool5JoinSplitBody_sound (w : Nat → BitVec 64) (d : Nat) (hd : 2 * d <
     targetChainScope.vals_length w, memoHash.vals_length w,
     hNfNeq, hConserve, hNoOv, hOut0, hOut1, hAssetOn, hAssetOff, hBindFinal⟩⟩⟩
 
-/-- **Circuit Soundness (`pool5JoinSplitCircuit_sat_implies_valid`, no hash assumption).** -/
-theorem pool5JoinSplitCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+/-- Decoding the `42` public words: a valid witness for the public handles `out` is a valid witness
+for any statement the handles evaluate to. -/
+theorem joinSplitValid_of_pubIo (d : Nat) (w : Nat → BitVec 64)
     (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
     (publicWithdrawAmount relayerFee : BitVec 64)
     (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
@@ -725,29 +798,17 @@ theorem pool5JoinSplitCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
     (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
     (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4)
     (hPubA : pubAsset.length = 4) (hBind : relayerRecipientBinding.length = 4)
-    (hPoi0 : poiLinkCommit0.length = 4) (_hPoi1 : poiLinkCommit1.length = 4)
-    (w : Nat → BitVec 64)
-    (hsat : (pool5JoinSplitCircuit d).Sat
-      (mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
-        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
-    Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
-      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) := by
-  have hSpec : SlabSoundPub w (pool5JoinSplitM d) (fun out => out.toPubIo w)
-      (fun out => Nonempty (ValidPool5JoinSplit d
+    (hPoi0 : poiLinkCommit0.length = 4) (out : Pool5JoinSplitPubWires)
+    (hio : mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 =
+      out.toPubIo w)
+    (hValid : Nonempty (ValidPool5JoinSplit d
         (out.poolRoot.vals w) (out.poolScope.vals w) (out.nf0.vals w) (out.nf1.vals w)
         (out.cmOut0.vals w) (out.cmOut1.vals w) (out.pubAsset.vals w)
         (out.publicWithdrawAmount.val w) (out.relayerFee.val w)
-        (out.relayerRecipientBinding.vals w) (out.poiLinkCommit0.vals w) (out.poiLinkCommit1.vals w))) := by
-    unfold pool5JoinSplitM
-    refine (allocPool5JoinSplitPub_pubSound w).then_priv
-      (fun pub s => pool5JoinSplitBody_pubIoRev d pub s)
-      (fun pub s => by rw [pool5JoinSplitBody_fst])
-      (fun pub _ => ?_)
-    refine (pool5JoinSplitBody_sound w d hd pub).weaken fun out ⟨hEq, hValid⟩ => ?_
-    rwa [hEq]
-  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hsat
-  let out := ((pool5JoinSplitM d).run SlabSt.empty).1
-  change mkJoinSplitPubIo _ _ _ _ _ _ _ _ _ _ _ _ = out.toPubIo w at hio
+        (out.relayerRecipientBinding.vals w) (out.poiLinkCommit0.vals w) (out.poiLinkCommit1.vals w))) :
+    Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) := by
   unfold Pool5JoinSplitPubWires.toPubIo mkJoinSplitPubIo at hio
   obtain ⟨h10, ePoi1⟩ := List.append_inj hio
     (by simp [hRoot, hScope, hNf0, hNf1, hCm0, hCm1, hPubA, hBind, hPoi0])
@@ -772,6 +833,115 @@ theorem pool5JoinSplitCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
   have eFee : relayerFee = out.relayerFee.val w := (List.cons.inj (List.cons.inj eVals).2).1
   rw [eRoot, eScope, eNf0, eNf1, eCm0, eCm1, ePubA, eWithdraw, eFee, eBind, ePoi0, ePoi1]
   exact hValid
+
+/-- **Circuit Soundness (`pool5JoinSplitCircuit_sat_implies_valid`, no hash assumption).** -/
+theorem pool5JoinSplitCircuit_sat_implies_valid (d : Nat) (hd : 2 * d < 64)
+    (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
+    (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4)
+    (hPubA : pubAsset.length = 4) (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (_hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5JoinSplitCircuit d).Sat
+      (mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
+    Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) := by
+  have hSpec : SlabSoundPub w (pool5JoinSplitM jsFlatHash d) (fun out => out.toPubIo w)
+      (fun out => Nonempty (ValidPool5JoinSplit d
+        (out.poolRoot.vals w) (out.poolScope.vals w) (out.nf0.vals w) (out.nf1.vals w)
+        (out.cmOut0.vals w) (out.cmOut1.vals w) (out.pubAsset.vals w)
+        (out.publicWithdrawAmount.val w) (out.relayerFee.val w)
+        (out.relayerRecipientBinding.vals w) (out.poiLinkCommit0.vals w) (out.poiLinkCommit1.vals w))) := by
+    unfold pool5JoinSplitM
+    refine (allocPool5JoinSplitPub_pubSound w).then_priv
+      (fun pub s => pool5JoinSplitBody_pubIoRev jsFlatHash d pub s)
+      (fun pub s => by rw [pool5JoinSplitBody_fst])
+      (fun pub _ => ?_)
+    refine (pool5JoinSplitBody_sound w jsFlatHash d hd (jsFlatHash_sound w _) pub).weaken
+      fun out ⟨hEq, hValid⟩ => ?_
+    rwa [hEq]
+  obtain ⟨hio, hValid⟩ := SlabM.run_sound hSpec hsat
+  exact joinSplitValid_of_pubIo d w poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRoot hScope hNf0 hNf1 hCm0 hCm1 hPubA hBind hPoi0 _ hio hValid
+
+/-! ### Banked `SLBC` v2 `Pool5JoinSplit` (`pool5JoinSplitBankedCircuit`) -/
+
+/-- `SlabM` program of the banked JoinSplit: the `42` public words, a bank of `counts.sum` Keccak
+slots `stride` words apart, then the body with `jsBankHash`. Returns the public handles and the
+bank base word. -/
+def pool5JoinSplitBankedM (d stride : Nat) (counts : List Nat) :
+    SlabM (Pool5JoinSplitPubWires × Nat) := do
+  let pub ← allocPool5JoinSplitPub
+  let base ← allocKeccakBankS stride counts.sum
+  let out ← pool5JoinSplitBody (jsBankHash base stride) d pub
+  return (out, base)
+
+/-- Banked `SLBC` v2 `Pool5JoinSplit` at 4-ary depth `d`: the body's flat rows plus the
+`KeccakChunkBank` blocks of sub-banks `counts` (`stdChunks` per sub-bank) at slot stride
+`stride`. -/
+def pool5JoinSplitBankedCircuit (d stride : Nat) (counts : List Nat) : SlabCircuit :=
+  let r := (pool5JoinSplitBankedM d stride counts).run SlabSt.empty
+  { r.2.toCircuit with blocks := bankBlocks r.1.2 stride stdChunks counts }
+
+/-- **Banked Circuit Soundness (`pool5JoinSplitBankedCircuit_sat_implies_valid`, no hash
+assumption).** Any stride and any sub-bank split with at least `jsKeccakSlots d` slots. -/
+theorem pool5JoinSplitBankedCircuit_sat_implies_valid (d stride : Nat) (counts : List Nat)
+    (hd : 2 * d < 64) (hcounts : jsKeccakSlots d ≤ counts.sum)
+    (poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4)
+    (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4)
+    (hPubA : pubAsset.length = 4) (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (_hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5JoinSplitBankedCircuit d stride counts).Sat
+      (mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
+    Nonempty (ValidPool5JoinSplit d poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) := by
+  rw [sat_iff_blocks] at hsat
+  obtain ⟨hio_raw, hblks, hand_raw, _, _⟩ := hsat
+  let rM := (pool5JoinSplitBankedM d stride counts).run SlabSt.empty
+  have hbank : ∀ idx, idx < counts.sum → BankSlotOk w bankCapWords (rM.1.2 + idx * stride) := by
+    intro idx hidx
+    have h := bankBlocks_sat stride stdChunks stdChunks_cover w counts rM.1.2 hblks idx hidx
+    rwa [stdChunks_capWords] at h
+  have hH : (jsBankHash rM.1.2 stride).Sound w (jsKeccakSlots d) :=
+    jsBankHash_sound w rM.1.2 stride _ fun idx hidx => hbank idx (by omega)
+  have hrows : rM.2.RowsSat w := (toCircuit_rows_iff w rM.2).1 hand_raw
+  have hpubStep : (allocPool5JoinSplitPub.run SlabSt.empty).2.pubIoRev.reverse.map w =
+      (allocPool5JoinSplitPub.run SlabSt.empty).1.toPubIo w := by
+    have hp := (allocPool5JoinSplitPub_pubSound w).pub_map SlabSt.empty
+    simpa [SlabSt.empty] using hp
+  have hrM_base : rM.1.2 =
+      ((allocKeccakBankS stride counts.sum).run (allocPool5JoinSplitPub.run SlabSt.empty).2).1 := rfl
+  have hrM_pub : rM.1.1 = (allocPool5JoinSplitPub.run SlabSt.empty).1 := by
+    simp [rM, pool5JoinSplitBankedM, pool5JoinSplitBody_fst]
+  have hrM_ioRev : rM.2.pubIoRev = (allocPool5JoinSplitPub.run SlabSt.empty).2.pubIoRev := by
+    simp [rM, pool5JoinSplitBankedM, pool5JoinSplitBody_pubIoRev]
+  have hio : mkJoinSplitPubIo poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+      publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 =
+      rM.1.1.toPubIo w := by
+    have h1 : (pool5JoinSplitBankedCircuit d stride counts).pubIoWords = rM.2.pubIoRev.reverse := rfl
+    rw [h1, hrM_ioRev, hpubStep, ← hrM_pub] at hio_raw
+    exact hio_raw
+  have hbodySat :
+      ((pool5JoinSplitBody (jsBankHash rM.1.2 stride) d rM.1.1).run
+        ((allocKeccakBankS stride counts.sum).run (allocPool5JoinSplitPub.run SlabSt.empty).2).2).2.RowsSat w := by
+    rw [hrM_pub, hrM_base]
+    simpa [rM, pool5JoinSplitBankedM] using hrows
+  have ⟨_, hValid⟩ := (pool5JoinSplitBody_sound w (jsBankHash rM.1.2 stride) d hd hH rM.1.1).hold
+    _ hbodySat
+  exact joinSplitValid_of_pubIo d w poolRoot poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRoot hScope hNf0 hNf1 hCm0 hCm1 hPubA hBind hPoi0 _ hio hValid
 
 /-- Real JoinSplit input resolves its slot in `leaves` (`SlotResolved`). -/
 def JoinSplitInputResolved (leaves : Pool) {d : Nat}
@@ -808,6 +978,49 @@ theorem pool5JoinSplitCircuit_sound (d : Nat) (hd : 2 * d < 64) (leaves : Pool)
   exact ⟨v,
     fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in0.hrealMember hreal),
     fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in1.hrealMember hreal)⟩
+
+/-- **Pool-Level Soundness of the banked circuit (`pool5JoinSplitBankedCircuit_sound`).** -/
+theorem pool5JoinSplitBankedCircuit_sound (d stride : Nat) (counts : List Nat) (hd : 2 * d < 64)
+    (hcounts : jsKeccakSlots d ≤ counts.sum) (leaves : Pool)
+    (hleaves : ∀ j leaf, leaves j = some leaf → leaf.length = 4)
+    (poolScope nf0 nf1 cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hScope : poolScope.length = 4) (hNf0 : nf0.length = 4) (hNf1 : nf1.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hPubA : pubAsset.length = 4)
+    (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64)
+    (hsat : (pool5JoinSplitBankedCircuit d stride counts).Sat
+      (mkJoinSplitPubIo (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w) :
+    ∃ (v : ValidPool5JoinSplit d (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1),
+      JoinSplitInputResolved leaves v.in0 ∧ JoinSplitInputResolved leaves v.in1 := by
+  have hRootLen : (pool5Root d leaves).length = 4 :=
+    treeNode_length (poolLeaf leaves) (poolLeaf_length leaves hleaves) d 0
+  obtain ⟨v⟩ := pool5JoinSplitBankedCircuit_sat_implies_valid d stride counts hd hcounts
+    (pool5Root d leaves) poolScope nf0 nf1 cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRootLen hScope hNf0 hNf1 hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
+  exact ⟨v,
+    fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in0.hrealMember hreal),
+    fun hreal => slotResolved_of_member d leaves hleaves rfl (v.in1.hrealMember hreal)⟩
+
+/-- Slot stride of the emitted banked JoinSplit circuits: `336 = 16 * 21` (odd part `21 ≤ 94`).
+At `d = 16`, `46` slots take `15,456` words and the circuit `16,258 ≤ 2 ^ 14`. -/
+def jsBankStride : Nat := 336
+
+/-- Sub-banks of the emitted banked JoinSplit circuits: the binary digits of `jsKeccakSlots d`
+(`d = 12`: `38 = 32 + 4 + 2`; `d = 16`: `46 = 32 + 8 + 4 + 2`), so no slot is padding. -/
+def jsBankCounts (d : Nat) : List Nat := pow2Split (jsKeccakSlots d)
+
+theorem jsBankCounts_sum (d : Nat) (hd : 2 * d < 64) : (jsBankCounts d).sum = jsKeccakSlots d :=
+  pow2Split_sum _ (by unfold jsKeccakSlots; omega)
+
+/-- The emitted banked JoinSplit circuit at depth `d`. -/
+def pool5JoinSplitBankedStd (d : Nat) : SlabCircuit :=
+  pool5JoinSplitBankedCircuit d jsBankStride (jsBankCounts d)
 
 /-! ## 4. Zero-Wait Association-Set Proof-of-Innocence (`pool5AssociationProofCircuit`, `SLBC` v2) -/
 
@@ -1205,6 +1418,27 @@ theorem tooth_joinsplit_distinct_nullifiers_unsat (d : Nat) (hd : 2 * d < 64)
     hRoot hScope hNf hNf hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
   exact v.hnfDistinct rfl
 
+/-- **Negative Duplicate-Nullifier Tooth, banked (`tooth_joinsplit_banked_distinct_nullifiers_unsat`).** -/
+theorem tooth_joinsplit_banked_distinct_nullifiers_unsat (d stride : Nat) (counts : List Nat)
+    (hd : 2 * d < 64) (hcounts : jsKeccakSlots d ≤ counts.sum)
+    (poolRoot poolScope nf cmOut0 cmOut1 pubAsset : List (BitVec 64))
+    (publicWithdrawAmount relayerFee : BitVec 64)
+    (relayerRecipientBinding poiLinkCommit0 poiLinkCommit1 : List (BitVec 64))
+    (hRoot : poolRoot.length = 4) (hScope : poolScope.length = 4) (hNf : nf.length = 4)
+    (hCm0 : cmOut0.length = 4) (hCm1 : cmOut1.length = 4) (hPubA : pubAsset.length = 4)
+    (hBind : relayerRecipientBinding.length = 4)
+    (hPoi0 : poiLinkCommit0.length = 4) (hPoi1 : poiLinkCommit1.length = 4)
+    (w : Nat → BitVec 64) :
+    ¬ (pool5JoinSplitBankedCircuit d stride counts).Sat
+      (mkJoinSplitPubIo poolRoot poolScope nf nf cmOut0 cmOut1 pubAsset
+        publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1) w := by
+  intro hsat
+  obtain ⟨v⟩ := pool5JoinSplitBankedCircuit_sat_implies_valid d stride counts hd hcounts
+    poolRoot poolScope nf nf cmOut0 cmOut1 pubAsset
+    publicWithdrawAmount relayerFee relayerRecipientBinding poiLinkCommit0 poiLinkCommit1
+    hRoot hScope hNf hNf hCm0 hCm1 hPubA hBind hPoi0 hPoi1 w hsat
+  exact v.hnfDistinct rfl
+
 /-- **Negative Overflow Tooth (`tooth_joinsplit_overflow_unsat`):**
 No valid `Pool5JoinSplit` can wrap 64-bit unsigned conservation: both input sum and output +
 withdrawal + relayerFee sum lie strictly below `2 ^ 64`. -/
@@ -1455,6 +1689,10 @@ def pool5JoinSplitWprg (d : Nat) : ByteArray :=
 def pool5JoinSplitSlbc (d : Nat) : ByteArray :=
   encodeSlabCircuitSlbc (pool5JoinSplitCircuit d)
 
+/-- Canonical `SLBC` v2 bytes of the banked `pool5JoinSplitBankedStd d`. -/
+def pool5JoinSplitBankedSlbc (d : Nat) : ByteArray :=
+  encodeSlabCircuitSlbc (pool5JoinSplitBankedStd d)
+
 /-- Canonical compact `SLBC` v2 bytes (`1` `UniformRowBlock`) of `pool5AssociationProofCircuit d`. -/
 def pool5AssociationProofSlbc (d : Nat) : ByteArray :=
   encodeSlabCircuitSlbc (pool5AssociationProofCircuit d)
@@ -1472,6 +1710,13 @@ def emitPool5JoinSplitSlbc (d : Nat) (outPath : String) : IO Unit := do
   let bytes := pool5JoinSplitSlbc d
   IO.FS.writeBinFile outPath bytes
   IO.println s!"pool5-joinsplit d={d} slbc: words={c.numWords} pubIo={c.pubIoWords.length} andRows={c.andRows.length} bytes={bytes.size}"
+
+/-- Emit the banked `SLBC` v2 `pool5JoinSplitBankedSlbc d` to `outPath`. -/
+def emitPool5JoinSplitBankedSlbc (d : Nat) (outPath : String) : IO Unit := do
+  let c := pool5JoinSplitBankedStd d
+  let bytes := pool5JoinSplitBankedSlbc d
+  IO.FS.writeBinFile outPath bytes
+  IO.println s!"pool5-joinsplit-banked d={d} slbc v2: words={c.numWords} pubIo={c.pubIoWords.length} flatAndRows={c.andRows.length} blocks={c.blocks.length} templateRows={(c.blocks.map (·.templateAndRows.length)).sum} bytes={bytes.size}"
 
 /-- Emit compact `SLBC` v2 `pool5AssociationProofSlbc d` to `outPath`. -/
 def emitPool5AssociationProofSlbc (d : Nat) (outPath : String) : IO Unit := do
@@ -1494,6 +1739,13 @@ end PanZk.Authmesh.Pool5JoinSplitAndPoi
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBody_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sat_implies_valid
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitCircuit_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.joinSplitValid_of_pubIo
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsFlatHash_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsBankHash_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sat_implies_valid
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5JoinSplitBankedCircuit_sound
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.jsBankCounts_sum
+  PanZk.Authmesh.Pool5JoinSplitAndPoi.tooth_joinsplit_banked_distinct_nullifiers_unsat
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofBody_sound
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sat_implies_valid
   PanZk.Authmesh.Pool5JoinSplitAndPoi.pool5AssociationProofCircuit_sound

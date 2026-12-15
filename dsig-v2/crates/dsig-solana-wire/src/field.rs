@@ -178,10 +178,48 @@ fn gf32_inv(a: u32) -> u32 {
     (r0 as u32) | ((r1 as u32) << 16)
 }
 
+/// Verifier operation counters (`feature = "opcount"`, measurement builds only): every `GF(2^64)`
+/// product (`gf64_mul`, `PreMulGf64::mul_u64`), every `GF(2^64)` squaring, and every
+/// `Ext3 x Ext3` product (`Ext3::mul_t`, `PreMulExt3::mul`; each is `6` `GF(2^64)` products).
+/// Process-global and off until [`enable`]: switch them on around a single-threaded
+/// verification only, so a multithreaded prover never contends on them.
+#[cfg(feature = "opcount")]
+pub mod opcount {
+    use core::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+    pub static GF64_MUL: AtomicU64 = AtomicU64::new(0);
+    pub static GF64_SQUARE: AtomicU64 = AtomicU64::new(0);
+    pub static EXT3_MUL: AtomicU64 = AtomicU64::new(0);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    #[inline(always)]
+    pub(crate) fn bump(c: &AtomicU64) {
+        if ENABLED.load(Relaxed) {
+            c.fetch_add(1, Relaxed);
+        }
+    }
+
+    pub fn enable(on: bool) {
+        ENABLED.store(on, Relaxed);
+    }
+
+    /// `(gf64_mul, gf64_square, ext3_mul)` since the last [`reset`].
+    pub fn snapshot() -> (u64, u64, u64) {
+        (GF64_MUL.load(Relaxed), GF64_SQUARE.load(Relaxed), EXT3_MUL.load(Relaxed))
+    }
+
+    pub fn reset() {
+        GF64_MUL.store(0, Relaxed);
+        GF64_SQUARE.store(0, Relaxed);
+        EXT3_MUL.store(0, Relaxed);
+    }
+}
+
 /// `T_6 = GF(2^64)` Karatsuba multiplication over `T_5` (`3` calls to `gf32_mul`).
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_mul(a: u64, b: u64) -> u64 {
+    #[cfg(feature = "opcount")]
+    opcount::bump(&opcount::GF64_MUL);
     let (a0, a1) = (a as u32, (a >> 32) as u32);
     let (b0, b1) = (b as u32, (b >> 32) as u32);
     let p0 = gf32_mul(a0, b0);
@@ -196,6 +234,8 @@ pub fn gf64_mul(a: u64, b: u64) -> u64 {
 #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
 pub fn gf64_square(a: u64) -> u64 {
+    #[cfg(feature = "opcount")]
+    opcount::bump(&opcount::GF64_SQUARE);
     let w0 = a as u16;
     let w1 = (a >> 16) as u16;
     let w2 = (a >> 32) as u16;
@@ -360,6 +400,8 @@ impl PreMulGf64 {
     #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_u64(&self, b: u64) -> u64 {
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::GF64_MUL);
         let (b0, b1) = (b as u32, (b >> 32) as u32);
         let p0 = pre_gf32_mul(self.logs[0] as usize, self.logs[1] as usize, self.logs[2] as usize, b0);
         let p1 = pre_gf32_mul(self.logs[3] as usize, self.logs[4] as usize, self.logs[5] as usize, b1);
@@ -407,6 +449,8 @@ impl PreMulExt3 {
     #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul(&self, rhs: Ext3) -> Ext3 {
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::EXT3_MUL);
         let [b0, b1, b2] = rhs.0;
         let d0 = self.f[0].mul_u64(b0);
         let d1 = self.f[1].mul_u64(b1);
@@ -605,6 +649,8 @@ impl Ext3 {
     #[cfg_attr(target_os = "solana", inline(never))]
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_t(self, rhs: Self) -> Self {
+        #[cfg(feature = "opcount")]
+        opcount::bump(&opcount::EXT3_MUL);
         let [a0, a1, a2] = self.0;
         let [b0, b1, b2] = rhs.0;
         let d0 = gf64_mul(a0, b0);
@@ -1751,8 +1797,8 @@ pub fn mle_u64_with_eq(mut word: u64, eq_j: &[Ext3]) -> Ext3 {
     acc
 }
 
-/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 19`).
-pub const MAX_COSET_D: usize = 19;
+/// Maximum supported codeword domain dimension `d0 = code_word_vars + log_inv_rate` (`<= 20`: `m = 16` at `rho = 1/16`).
+pub const MAX_COSET_D: usize = 20;
 
 /// Zero-alloc Disjoint Affine Coset domain `beta + span(e_0, ..., e_{d - 1})` over `T_6 = GF(2^64)`.
 #[derive(Clone, Copy, Debug)]

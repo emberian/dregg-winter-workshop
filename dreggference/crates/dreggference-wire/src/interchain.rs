@@ -16,8 +16,8 @@ use crate::pool5::pool5_scope;
 /// Native ETH / native asset sentinel (`[0u8; 32]`), matching `DreggFiTypes.NATIVE_ASSET` and `NATIVE_SOL_MINT`.
 pub const INTERCHAIN_NATIVE_ASSET: [u8; 32] = [0u8; 32];
 
-/// Pure-Keccak 4-ary EVM shielded note tree depth (`4^12 = 16,777,216` notes, matching `DRGPOOL5`).
-pub const EVM_QUAD_DEPTH: usize = 12;
+/// Pure-Keccak 4-ary EVM shielded note tree depth of `DreggFiVault` (`4^16 = 2^32` notes).
+pub const EVM_QUAD_DEPTH: usize = 16;
 
 /// Canonical `DRGLINK/BUS/v1` first domain word (`"DRGLINK/"` LE), matching `panzk_zkvm::DOM_DRGLINK_A`.
 pub const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244;
@@ -994,10 +994,14 @@ mod tests {
         assert_eq!(hex24(&p_salt), "0x3cf6a5d7da07060eafc3c0717cfe2647967223a312fac8b2");
         assert_eq!(hex24(&r_salt), "0x4dae46d35d79e42ca1f7a6981ba8096b2db540b8c1d95044");
 
-        // Deterministic round-trip of zero hashes depth 12.
+        // Zero hashes up to depth 16; the top one is `DreggFiVault`'s empty root (`zeroHashes(16)`).
         let zeros = evm_quad_zero_hashes();
         assert_eq!(zeros[0], [0u8; 32]);
         assert_eq!(zeros[1], evm_quad_node_hash(&[[0u8; 32]; 4]));
+        assert_eq!(
+            hex32(&zeros[EVM_QUAD_DEPTH]),
+            "0xcaea503fe45810854b322bb1f1f1e94e102ea0e25864f290370f600cad5681a7"
+        );
     }
 
     #[test]

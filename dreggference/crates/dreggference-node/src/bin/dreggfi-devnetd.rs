@@ -9786,10 +9786,7 @@ mod tests {
             let pr = bundle.to_proved_slab();
             json!({
                 "depth": POOL_DEPTH,
-                "security_tier": match tier {
-                    SolanaSecurityTier::Everyday80 => "Everyday80",
-                    SolanaSecurityTier::Standard128 => "Standard128",
-                },
+                "security_tier": tier.name(),
                 "vk_digest": hex_encode(&pr.vk_digest),
                 "statements_root": hex_encode(&pr.statements_root),
                 "batch_count": pr.batch_count,
