@@ -129,3 +129,31 @@ apply directly to Compact20. The default schedule has less expansion.
 
 Compact20 decoding and verification took 5.62 ms before and 5.64 ms
 after. The 32-byte successor is extra. All six payment tests passed.
+
+## Optimizing exported Lean derivations
+
+The [private proof compiler](../crates/panzk-zkvm/src/proof_compiler.rs) rewrites
+the derivation before SemVM execution. A scaffolding pass used to snapshot the
+whole redirect table twice per fact. On a 64-bit host this requested
+`16 × facts²` bytes of copying per pass, about 10 GB for the larger example.
+Both walks now borrow the table. Between hash-consing and final pruning, level
+and expression IDs are append-only. Each optimization round extends the metadata
+of the previous prefix, hashing each node once. The fact traversals use bounded
+premise buffers and reuse sub-DAG costs when no exact redirects occurred.
+
+| Lean export | Input facts | Expressions | Before | After |
+| --- | ---: | ---: | ---: | ---: |
+| ZkLeanBench.one_add_one | 715 | 510 | 2.234 ms | 0.895 ms |
+| ZkLeanBench.u64_roundtrip | 25,085 | 10,856 | 849.762 ms | 43.131 ms |
+
+These are medians for `ProofCompiler::compile` alone on December 15, 2026.
+A local comparison compiled the old (workshop `98bcd3fc`) and new compiler
+sections together at opt-level 3 against the same library, alternating order
+over nine pairs. The resulting witness debug representations agreed. Both
+executions reproduced each export's goal hash. The timings exclude parsing,
+derivation generation, execution and ZK proving. Run the existing benchmark
+at each revision to inspect this stage separately.
+
+```sh
+DSIG_THREADS=2 cargo run --profile test -p panzk-zkvm --example zklean_reproducible_bench -- --regime 1 --skip-prove
+```

@@ -163,7 +163,11 @@ impl ProofCompiler {
         // ----------------------------------------------------------------------------------------
         // Step 2 (Pass 4): `CertCut` computational reflection (`R_14: NatArith` + `CertCutRule`s)
         // ----------------------------------------------------------------------------------------
-        cert_cuts_applied += self.apply_cert_cuts(env, &mut work)?;
+        // Hash-consing has fixed all existing IDs. Cuts and Prop rewriting
+        // only append nodes until pruning, so hash each node at most once.
+        let mut meta = CompilerMeta::default();
+        extend_meta(&mut meta, &work.levels, &work.exprs)?;
+        cert_cuts_applied += self.apply_cert_cuts(env, &mut work, &meta.exprs)?;
 
         // ----------------------------------------------------------------------------------------
         // Step 3 (Pass 1): Eliminate reflexive `TyConv`, `Trans`, `Symm(Symm)`, `CongApp(Refl, Refl)`
@@ -175,7 +179,8 @@ impl ProofCompiler {
         // + exact fact-tuple deduplication across multiple rounds (collapsing multi-level trees!)
         // ----------------------------------------------------------------------------------------
         for _ in 0..4 {
-            let merged = quotient_prop_and_duplicate_facts(&mut work)?;
+            extend_meta(&mut meta, &work.levels, &work.exprs)?;
+            let merged = quotient_prop_and_duplicate_facts(&mut work, &meta.exprs)?;
             if merged == 0 {
                 break;
             }
@@ -186,6 +191,7 @@ impl ProofCompiler {
         // ----------------------------------------------------------------------------------------
         // Step 5: Backward reachability pruning across `facts`, `exprs`, and `levels`
         // ----------------------------------------------------------------------------------------
+        drop(meta);
         prune_unreachable_dag(&mut work)?;
 
         let stats = ProofCompileStats {
@@ -206,9 +212,9 @@ impl ProofCompiler {
         &self,
         _env: &HolographicEnv,
         wit: &mut ZoleanWitness,
+        expr_meta: &[MiniExprMeta],
     ) -> Result<usize, ZoleanError> {
         let mut cuts = 0usize;
-        let expr_meta = compute_expr_meta(&wit.levels, &wit.exprs)?;
 
         // 4A. Built-in `R_14: NatArith` reflection for `DefEq` (`cls == 0`) facts proving
         // `Nat.add (LitNat a) (LitNat b) ≡ LitNat (a + b)` or `Nat.mul` when `nat_env_idx` is active!
@@ -632,8 +638,27 @@ fn compute_expr_meta(
     levels: &[ZoleanLevelKind],
     exprs: &[ZoleanExprKind],
 ) -> Result<Vec<MiniExprMeta>, ZoleanError> {
-    let mut lvl_info: Vec<(u64, u64, [u64; 4])> = Vec::with_capacity(levels.len());
-    for &k in levels {
+    let mut meta = CompilerMeta::default();
+    extend_meta(&mut meta, levels, exprs)?;
+    Ok(meta.exprs)
+}
+
+#[derive(Default)]
+struct CompilerMeta {
+    levels: Vec<(u64, u64, [u64; 4])>,
+    exprs: Vec<MiniExprMeta>,
+}
+
+// Private to a single compilation. The prefix already visited must be unchanged.
+fn extend_meta(
+    cache: &mut CompilerMeta,
+    levels: &[ZoleanLevelKind],
+    exprs: &[ZoleanExprKind],
+) -> Result<(), ZoleanError> {
+    let lvl_info = &mut cache.levels;
+    let new_levels = &levels[lvl_info.len()..];
+    lvl_info.reserve(new_levels.len());
+    for &k in new_levels {
         let item = match k {
             ZoleanLevelKind::Zero => (0, 0, ts12([DOM_LVL_NODE, 0, 0, 0, 0, 0, 0, 0])),
             ZoleanLevelKind::Succ(u) => {
@@ -681,8 +706,10 @@ fn compute_expr_meta(
         lvl_info.push(item);
     }
 
-    let mut out: Vec<MiniExprMeta> = Vec::with_capacity(exprs.len());
-    for &k in exprs {
+    let out = &mut cache.exprs;
+    let new_exprs = &exprs[out.len()..];
+    out.reserve(new_exprs.len());
+    for &k in new_exprs {
         let meta = match k {
             ZoleanExprKind::Bvar(i) => {
                 let mword = (i + 1) << 16;
@@ -864,62 +891,69 @@ fn compute_expr_meta(
         };
         out.push(meta);
     }
-    Ok(out)
+    Ok(())
 }
 
-fn fact_premises(f: &ZoleanFactStep) -> Vec<usize> {
-    let mut out = Vec::new();
+fn fact_premises(f: &ZoleanFactStep) -> impl Iterator<Item = usize> {
+    // A context plus at most seven BindIota premises. Avoid allocating
+    // a short-lived Vec at every node of both recursive traversals.
+    let mut out = [0; 8];
+    let mut len = 0;
+    let mut push = |p| {
+        out[len] = p;
+        len += 1;
+    };
     if f.g_ctx != EMPTY_CTX_SENTINEL {
-        out.push(f.g_ctx as usize);
+        push(f.g_ctx as usize);
     }
     match &f.rule {
         ZoleanFactRule::CiteEnv { poly_prem, .. } => {
             if let Some(p) = *poly_prem {
-                out.push(p);
+                push(p);
             }
         }
         ZoleanFactRule::CiteEnvCanon { .. }
         | ZoleanFactRule::BusImportHyp { .. }
         | ZoleanFactRule::CtxNil => {}
-        ZoleanFactRule::CtxDecl { parent_fact } => out.push(*parent_fact),
-        ZoleanFactRule::MemHere { ctx_fact } => out.push(*ctx_fact),
+        ZoleanFactRule::CtxDecl { parent_fact } => push(*parent_fact),
+        ZoleanFactRule::MemHere { ctx_fact } => push(*ctx_fact),
         ZoleanFactRule::MemThere { ctx_fact, prev_mem } => {
-            out.push(*ctx_fact);
-            out.push(*prev_mem);
+            push(*ctx_fact);
+            push(*prev_mem);
         }
         ZoleanFactRule::EqStruct { sub, p1, p2 } => {
             if *sub != 0 || f.g_ctx != EMPTY_CTX_SENTINEL {
                 if let Some(p) = *p1 {
-                    out.push(p);
+                    push(p);
                 }
             }
             let use_p2 =
                 matches!(*sub, 2..=4) || (matches!(*sub, 5 | 6) && f.g_ctx != EMPTY_CTX_SENTINEL);
             if use_p2 {
                 if let Some(p) = *p2 {
-                    out.push(p);
+                    push(p);
                 }
             }
         }
         ZoleanFactRule::CongSubstApp { p1, p2, p3, .. } => {
             for p in [*p1, *p2, *p3].into_iter().flatten() {
-                out.push(p);
+                push(p);
             }
         }
         ZoleanFactRule::BindIota { prems, .. } => {
             for p in prems.iter().copied().flatten() {
-                out.push(p);
+                push(p);
             }
         }
         ZoleanFactRule::NatArith { ctx_prem, .. } => {
             if f.g_ctx != EMPTY_CTX_SENTINEL {
                 if let Some(p) = *ctx_prem {
-                    out.push(p);
+                    push(p);
                 }
             }
         }
     }
-    out
+    out.into_iter().take(len)
 }
 
 fn remap_fact_premise_refs(f: &mut ZoleanFactStep, resolve: impl Fn(usize) -> usize) {
@@ -993,8 +1027,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
 
     for i in 0..nf {
         // Rewrite premises through `redirect` first:
-        let snap = redirect.clone();
-        remap_fact_premise_refs(&mut wit.facts[i], |p| resolve(&snap, p));
+        remap_fact_premise_refs(&mut wit.facts[i], |p| resolve(&redirect, p));
 
         // 1. Any `DefEq` (`cls == 0`) with `a_expr == b_expr` that isn't already `Refl` collapses to `Refl`!
         if wit.facts[i].cls == 0
@@ -1069,8 +1102,7 @@ fn eliminate_fact_scaffolding(wit: &mut ZoleanWitness) -> usize {
     }
 
     for i in 0..nf {
-        let snap = redirect.clone();
-        remap_fact_premise_refs(&mut wit.facts[i], |p| resolve(&snap, p));
+        remap_fact_premise_refs(&mut wit.facts[i], |p| resolve(&redirect, p));
     }
     wit.goal_fact_idx = resolve(&redirect, wit.goal_fact_idx);
     elims
@@ -1111,7 +1143,10 @@ fn compute_fact_subdag_costs(facts: &[ZoleanFactStep]) -> Vec<usize> {
 ///    whenever `Q` is certified `: Prop` (`Sort(Zero)`), selecting the minimum-cost representative
 ///    `p_min : Q` and propagating `pf_min` upward through non-dependent `TyApp` (`ModusPonens`),
 ///    `TyConv`, and `CloseEmptyCtx` proof spines!
-fn quotient_prop_and_duplicate_facts(wit: &mut ZoleanWitness) -> Result<usize, ZoleanError> {
+fn quotient_prop_and_duplicate_facts(
+    wit: &mut ZoleanWitness,
+    expr_meta: &[MiniExprMeta],
+) -> Result<usize, ZoleanError> {
     let nf = wit.facts.len();
     if nf == 0 {
         return Ok(0);
@@ -1206,7 +1241,6 @@ fn quotient_prop_and_duplicate_facts(wit: &mut ZoleanWitness) -> Result<usize, Z
         }
     }
     // Closure under non-dependent implication into `Prop` (`imax u 0 = 0`):
-    let expr_meta = compute_expr_meta(&wit.levels, &wit.exprs)?;
     for (ei, ek) in wit.exprs.iter().enumerate() {
         if let ZoleanExprKind::ForallE(_, body) = *ek {
             let body_closed = ((expr_meta[body as usize].mword >> 16) & 0xFFFF) == 0;
@@ -1221,7 +1255,11 @@ fn quotient_prop_and_duplicate_facts(wit: &mut ZoleanWitness) -> Result<usize, Z
     };
 
     // Select minimum-cost `cls == 1` representative `p_min : Q` for every certified `(g_ctx, Q : Prop)`:
-    let mut costs = compute_fact_subdag_costs(&wit.facts);
+    let mut costs = if merges == 0 {
+        costs
+    } else {
+        compute_fact_subdag_costs(&wit.facts)
+    };
     let mut prop_best: BTreeMap<(u32, u32), (usize, usize)> = BTreeMap::new();
     for (i, f) in wit.facts.iter().enumerate() {
         if f.cls == 1 && is_cert_prop(f.g_ctx, f.b_expr) {
@@ -3256,6 +3294,29 @@ mod tests {
             reflect: None,
         };
         (env, wit, 10)
+    }
+
+    #[test]
+    fn proof_compiler_incremental_meta_matches_fresh_hashes() {
+        let (_, mut wit, _) = build_multibranch_unoptimized_witness();
+        hash_cons_levels_and_exprs(&mut wit);
+        let mut cache = CompilerMeta::default();
+        extend_meta(&mut cache, &wit.levels, &wit.exprs).unwrap();
+        // Cuts can append levels and constants. The next Prop round can
+        // reference both an existing expression and a fresh child.
+        let u = wit.levels.len() as u32;
+        wit.levels.push(ZoleanLevelKind::Succ(0));
+        let child = wit.exprs.len() as u32;
+        wit.exprs.push(ZoleanExprKind::Sort(u));
+        extend_meta(&mut cache, &wit.levels, &wit.exprs).unwrap();
+        wit.exprs.push(ZoleanExprKind::App(child, 0));
+        extend_meta(&mut cache, &wit.levels, &wit.exprs).unwrap();
+        let fresh = compute_expr_meta(&wit.levels, &wit.exprs).unwrap();
+        assert_eq!(cache.exprs.len(), fresh.len());
+        for (a, b) in cache.exprs.iter().zip(fresh) {
+            assert_eq!(a.mword, b.mword);
+            assert_eq!(a.expr_hash, b.expr_hash);
+        }
     }
 
     #[test]
