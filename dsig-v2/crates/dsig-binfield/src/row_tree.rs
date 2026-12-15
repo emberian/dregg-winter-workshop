@@ -43,7 +43,7 @@ pub(super) fn weights(index: usize) -> Vec<K> {
 }
 
 pub(super) struct Tree {
-    columns: Vec<K>,
+    rows: Vec<Vec<K>>,
     merkle: BinMerkleTree,
 }
 
@@ -61,8 +61,10 @@ impl Tree {
             }
             prefix::additive_fft_row_seq(&reversed, HEIGHT, &luts)
         });
-        let (columns, merkle) = prefix::transpose_and_build_tree_simd(TREE_ID, &rows, DOMAIN);
-        Self { columns, merkle }
+        // Only the sampled columns are needed after hashing. Preserve the
+        // row layout instead of materializing another 64 MiB of fibers.
+        let merkle = crate::merkle::tree_of_gf64_columns(TREE_ID, &rows);
+        Self { rows, merkle }
     }
 
     pub(super) fn root(&self) -> BinDigest {
@@ -70,7 +72,7 @@ impl Tree {
     }
 
     pub(super) fn column(&self, index: usize) -> [K; ROWS] {
-        self.columns.as_chunks::<ROWS>().0[index]
+        std::array::from_fn(|i| self.rows[i][index])
     }
 
     pub(super) fn siblings(&self, indices: &[usize]) -> Vec<BinDigest> {

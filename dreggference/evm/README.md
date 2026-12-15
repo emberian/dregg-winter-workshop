@@ -156,8 +156,9 @@ those values.
 | Check | Measured execution gas | Scope |
 | --- | ---: | --- |
 | [Statement](test/Jsp2Statement.t.sol) | — | Shares the vault's packed digest function. Returns the exact 509-byte slab transcript input and checks the opening header. |
-| [Merkle opening](test/Jsp2Tree.t.sol) | 32,385,074 | 58 expanded leaves, 591 sibling digests, 648 internal hashes. The caller supplies indices and root. |
-| [Polynomial terminal](test/BinPcsTerminal.t.sol) | 6,573,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
+| [Merkle opening](test/Jsp2Tree.t.sol) | 25,468,274 | 58 expanded leaves, 591 sibling digests, 648 internal hashes. The caller supplies indices and root. |
+| [Polynomial terminal](test/BinPcsTerminal.t.sol) | 5,787,453 | Replays six folds and eight tail rounds, absorbs 257 coefficients and evaluates the low polynomial. The initial transcript, sigma, weight evaluation and remaining PCS checks are separate. |
+| [50-byte native control](test/Jsp2Keccak400.t.sol) | 374,728 | Lean runtime, two native hashes, 58 expanded leaves and 591 synthetic 50-byte siblings. [Scope and reproduction](../../docs/notes/optimization-pass.md). |
 | [Native hash experiment](test/Jsp2PairBench.t.sol) | 320,320 | Same expanded records and sibling strings. Two domain-separated Keccak-256 calls per hash produce a different 48-byte root checked against Rust. |
 | [Prime-field public inputs](test/Jsp2WhirPublic.t.sol) | 1,887,110 | n14 Johnson128 ZK WHIR opening plus public subcube check. Opening alone costs 1,767,394 in the same runtime. |
 
@@ -241,7 +242,7 @@ and field arithmetic. Their Solidity probes are test code.
 | Work measured | Before | After | Where to reproduce |
 | --- | ---: | ---: | --- |
 | PikkuFold s128_lrp_n28, Osaka Anvil transaction | 16,069,743 | 12,949,738 | [Verifier](../lean/Dreggference/Evm/PikkuFoldVerifier.lean) and [four fixtures](../../docs/map/MAP.md) |
-| JSPQ tree, same expanded 60,000 B opening | 32,385,074 | 9,025,306 | [Four parallel TurboSHAKE permutations](test/Jsp2Swar.t.sol) |
+| JSPQ tree, same expanded 60,000 B opening | 25,468,274 | 9,025,306 | [Four parallel TurboSHAKE permutations](test/Jsp2Swar.t.sol) |
 | BinPcs terminal evaluateLow only, 255 products | 2,537,825 | 1,472,631 | [Four-bit tables](test/BinPcsSwar.t.sol) |
 
 In PikkuFold a scalar unrolled convolution with delayed modular reductions

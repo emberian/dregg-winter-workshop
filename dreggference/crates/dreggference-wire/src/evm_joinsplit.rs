@@ -709,33 +709,33 @@ mod tests {
     /// Counterfactual hash cost only. Keep the real path shape, leaf data
     /// and sibling byte strings fixed, and recompute a *different* root.
     #[cfg(feature = "evm-fixtures")]
-    fn pair_hash_root(tree: &[u8]) -> [u8; 48] {
+    fn pair_hash_root<const D: usize>(tree: &[u8]) -> [u8; D] {
         use std::collections::BTreeMap;
-        fn hash(level: u8, index: usize, data: &[u8]) -> [u8; 48] {
+        fn hash<const D: usize>(level: u8, index: usize, data: &[u8]) -> [u8; D] {
             let mut preimage = vec![0; 32]; // tree 0
             preimage[22] = level;
             preimage[23..31].copy_from_slice(&(index as u64).to_be_bytes());
             preimage.extend_from_slice(data);
-            let mut out = [0; 48];
+            let mut out = [0; D];
             out[..32].copy_from_slice(&keccak256(&preimage));
             preimage[31] = 1;
-            out[32..].copy_from_slice(&keccak256(&preimage)[..16]);
+            out[32..].copy_from_slice(&keccak256(&preimage)[..D - 32]);
             out
         }
-        let count = tree[79] as usize;
-        let (records, siblings) = tree[80..].split_at(count * 544);
-        let mut siblings = siblings.chunks_exact(48);
+        let count = tree[D + 31] as usize;
+        let (records, siblings) = tree[D + 32..].split_at(count * 544);
+        let mut siblings = siblings.chunks_exact(D);
         let mut nodes = BTreeMap::new();
         for leaf in records.chunks_exact(544) {
             let index = u64::from_be_bytes(leaf[24..32].try_into().unwrap()) as usize;
-            nodes.insert(index, hash(0, index, &leaf[32..]));
+            nodes.insert(index, hash::<D>(0, index, &leaf[32..]));
         }
         for level in 1..=17 {
             let mut next = BTreeMap::new();
             while let Some((index, child)) = nodes.pop_first() {
                 let sibling = nodes.remove(&(index ^ 1)).unwrap_or_else(|| siblings.next().unwrap().try_into().unwrap());
                 let ordered = if index % 2 == 0 { [child, sibling] } else { [sibling, child] };
-                next.insert(index / 2, hash(level, index / 2, &ordered.concat()));
+                next.insert(index / 2, hash::<D>(level, index / 2, &ordered.concat()));
             }
             nodes = next;
         }
@@ -772,7 +772,19 @@ mod tests {
         std::fs::create_dir_all(dir.join("binpcs")).unwrap();
         std::fs::write(dir.join("binpcs/jsp2.bin"), terminal.finish()).unwrap();
         let tree = tree.finish();
-        std::fs::write(dir.join("jsp2-pair-root.bin"), pair_hash_root(&tree)).unwrap();
+        std::fs::write(dir.join("jsp2-pair-root.bin"), pair_hash_root::<48>(&tree)).unwrap();
+        // Geometry control only. Extend each original sibling by two bytes
+        // and recompute the root with the 50-byte compression throughout.
+        let split = 80 + 544 * v.queries.len();
+        let mut wide = vec![0; 50];
+        wide.extend_from_slice(&tree[48..split]);
+        for digest in tree[split..].chunks_exact(48) {
+            wide.extend_from_slice(digest);
+            wide.extend_from_slice(&keccak256(digest)[..2]);
+        }
+        let root = pair_hash_root::<50>(&wide);
+        wide[..50].copy_from_slice(&root);
+        std::fs::write(dir.join("jsp2-keccak400.bin"), wide).unwrap();
         std::fs::write(dir.join("jsp2-tree.bin"), tree).unwrap();
         std::fs::write(dir.join("jsp2-proof.bin"), bytes).unwrap();
         std::fs::write(dir.join("jsp2-statement.bin"), statement).unwrap();

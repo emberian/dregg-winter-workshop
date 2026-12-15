@@ -120,7 +120,7 @@ fn mode(field: &[u8]) -> Result<Pool5DepthMode, String> {
 
 fn tier(field: &[u8]) -> Result<SolanaSecurityTier, String> {
     match field {
-        [tag] => SolanaSecurityTier::from_tag(*tag).ok_or("Security tier must be 1 or 2".into()),
+        [tag] => SolanaSecurityTier::from_tag(*tag).ok_or("Unknown proof tier tag".into()),
         _ => Err("Security tier must be one byte".into()),
     }
 }

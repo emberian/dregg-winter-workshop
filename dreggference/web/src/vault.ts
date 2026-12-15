@@ -173,6 +173,9 @@ export interface AssociationProof {
   profile: "Qrom128";
 }
 
+/** The wallet and its default benchmark use the relay's Standard128 minimum. */
+export const WALLET_PROOF_TIER = 2;
+
 export interface SpendProof {
   vkDigest: Uint8Array;
   statementsRoot: Uint8Array;
@@ -297,12 +300,20 @@ function encodeInput(input: VaultInput, depth: number, busSalt?: Uint8Array): Ui
   return fields;
 }
 
+function confirmedTier(tag: Uint8Array, requested: number): number {
+  if (tag.length !== 1 || tag[0] !== requested) throw new Error("The proof tier differs from the requested tier.");
+  return requested;
+}
+
 function batchCount(bytes: Uint8Array): number {
   expectLength(bytes, 2, "Batch count");
   return new DataView(bytes.buffer, bytes.byteOffset, 2).getUint16(0, true);
 }
 
 export function spendProofToJson(proof: SpendProof, depth: number): Record<string, unknown> {
+  // The relay accepts the two Pool5 names. EVM comparison tags 3–5 are
+  // distinct profiles, even when they share the Everyday80 field layout.
+  if (proof.tier !== 1 && proof.tier !== 2) throw new Error("This proof tier cannot be submitted to the Pool5 relay.");
   return {
     depth,
     security_tier: proof.tier === 2 ? "Standard128" : "Everyday80",
@@ -604,7 +615,7 @@ export class VaultWasm {
         pub_out: readU64le(out[8]!).toString(), binding: bytesToHex(out[9]!),
         pool_root: bytesToHex(input.poolRoot), pool_scope: bytesToHex(input.poolScope),
       },
-      batchCount: batchCount(out[10]!), tier: out[11]![0]!, proofBytes: out[12]!,
+      batchCount: batchCount(out[10]!), tier: confirmedTier(out[11]!, input.tier), proofBytes: out[12]!,
     };
   }
 
@@ -681,7 +692,7 @@ export class VaultWasm {
         relayer_fee: readU64le(out[10]!).toString(), relayer_recipient_binding: bytesToHex(out[11]!),
         poi_link_commit0: bytesToHex(out[12]!), poi_link_commit1: bytesToHex(out[13]!),
       },
-      memoHash: out[14]!, batchCount: batchCount(out[15]!), tier: out[16]![0]!, proofBytes: out[17]!,
+      memoHash: out[14]!, batchCount: batchCount(out[15]!), tier: confirmedTier(out[16]!, input.tier), proofBytes: out[17]!,
     };
   }
 

@@ -9,7 +9,7 @@ import { ApiError } from "./api";
 import type { DreggFiApi, JsonObject } from "./api";
 import { type BenchReport, type BenchWorkload, JOINSPLIT_TIERS, runProverBench, workloadLabel } from "./prover-bench";
 import { readEvmSnapshot, type Provider } from "./evm-snapshot";
-import { defaultProverThreads, multiThreadAvailable, VaultWasm } from "./vault";
+import { defaultProverThreads, multiThreadAvailable, VaultWasm, WALLET_PROOF_TIER } from "./vault";
 
 type Child = Node | string | number | null | undefined | false;
 type Attrs = Record<string, string | boolean | undefined>;
@@ -733,7 +733,7 @@ class ProtocolLab {
         [`js-${tier}-2`, { kind: "joinsplit", depth: 2, tier }],
       ]),
     ];
-    const workload = selectOf(workloads.map(([key, w]) => [key, workloadLabel(w)]), "js-1-12");
+    const workload = selectOf(workloads.map(([key, w]) => [key, workloadLabel(w)]), `js-${WALLET_PROOF_TIER}-12`);
     workload.id = "prover-bench-workload";
     const repetitions = h("input", { type: "number", min: "1", max: "9", value: "3", id: "prover-bench-reps" });
     const threads = h("input", { type: "number", min: "2", max: "16", value: String(defaultProverThreads()), id: "prover-bench-threads" });

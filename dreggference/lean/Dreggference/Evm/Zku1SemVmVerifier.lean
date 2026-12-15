@@ -177,12 +177,13 @@ private def lt64 (v : EvmStmt) : EvmStmt := eIsZero (eShr v (pushNat 64))
 private def bad : EvmStmt := revertErr "InvalidTerms()"
 private def need (c : EvmStmt) : EvmStmt := require c "InvalidTerms()"
 
-/-- `rotl64(x, r)` for `x < 2^64` on the stack: `DUP1 PUSH r SHL SWAP1 PUSH (64 - r) SHR OR` and
-the 64-bit mask. -/
+/-- For a u64, multiplication by 1 + 2^64 forms two disjoint copies.
+Shift the desired 64-bit window into the low lane. -/
 private def rotlS (r : Nat) (x : EvmStmt) : EvmStmt :=
-  if r % 64 == 0 then x
-  else seqList [x, rawOp 0x80, pushNat r, rawOp 0x1b, rawOp 0x90, pushNat (64 - r), rawOp 0x1c,
-    rawOp 0x17, pushNat m64, rawOp 0x16]
+  if r == 0 then x
+  -- Emit x first since its DUP indices refer to the caller's stack.
+  else seqList [x, pushNat (1 + 2^64), rawOp 0x02, pushNat (64 - r), rawOp 0x1c,
+    pushNat m64, rawOp 0x16]
 
 private def xorList : List EvmStmt → EvmStmt
   | [] => pushNat 0
@@ -278,28 +279,39 @@ private def fBswap : EvmFn := {
 
 private def lane (i : Nat) : Nat := mST + 32 * i
 
-/-- One round of `Keccak-p[1600]` on `mST`, round constant `RC[vROUND]`. -/
-private def keccakRoundBody : EvmStmt :=
+/-- As in the JoinSplit vault's two-buffer permutation, keep the five
+theta corrections on stack. For each chi row push its five rotated lanes
+above the corrections and consume the row before moving to the next one.
+The buffers alternate between rounds so a write never clobbers a source.
+All lanes here stay canonical u64s throughout the duplex. -/
+private def keccakRoundBody (src dst : Nat) : EvmStmt :=
+  let a (i : Nat) := ld (src + 32 * i)
+  let dup (n : Nat) := rawOp (0x7f + n)
+  let pop := rawOp 0x50
   seqList (
     ((List.range 5).map fun x =>
-      sw (mC + 32 * x) (xorList ((List.range 5).map fun y => ld (lane (5 * y + x))))) ++
+      sw (mC + 32 * x) (xorList ((List.range 5).map fun y => a (5 * y + x)))) ++
     ((List.range 5).map fun x =>
-      sw (mD + 32 * x) (eXor (ld (mC + 32 * ((x + 4) % 5))) (rotlS 1 (ld (mC + 32 * ((x + 1) % 5)))))) ++
-    (piTable.map fun (dst, src, r) =>
-      sw (mB + 32 * dst) (rotlS r (eXor (ld (lane src)) (ld (mD + 32 * (src % 5)))))) ++
-    ((List.range 25).map fun i =>
-      let y := i / 5
-      let x := i % 5
-      sw (lane i) (eXor (ld (mB + 32 * i))
-        (eAnd (eNot (ld (mB + 32 * (5 * y + (x + 1) % 5)))) (ld (mB + 32 * (5 * y + (x + 2) % 5)))))) ++
-    [xorInto (lane 0) (ldI mRC (ld vROUND))])
+      eXor (ld (mC + 32 * ((x + 4) % 5))) (rotlS 1 (ld (mC + 32 * ((x + 1) % 5))))) ++
+    ((List.range 5).flatMap fun y =>
+      ((List.range 5).map fun x =>
+        let (_, i, r) := piTable.getD (5 * y + x) (0, 0, 0)
+        rotlS r (seqList [a i, dup (6 + x - i % 5), rawOp 0x18])) ++
+      ((List.range 5).flatMap fun x =>
+        [dup (5 - (x + 2) % 5), dup (6 - (x + 1) % 5), rawOp 0x19, rawOp 0x16,
+         dup (6 - x), rawOp 0x18] ++
+        (if y == 0 && x == 0 then [ldI mRC (ld vROUND), rawOp 0x18] else []) ++
+        [pushNat (dst + 32 * (5 * y + x)), rawOp 0x52]) ++
+      List.replicate 5 pop) ++
+    List.replicate 5 pop)
 
-/-- `fn 2`: `Keccak-p[1600, 12]` on the 25 words at `mST`. -/
+/-- `fn 2`: six pairs of rounds return the state to `mST`. -/
 private def fPermute : EvmFn := {
   name := "_keccak_p12"
   body := seqList [
     sw vROUND (pushNat 0),
-    whileDo (eLt (ld vROUND) (pushNat 12)) (seqList [keccakRoundBody, inc vROUND])
+    whileDo (eLt (ld vROUND) (pushNat 12)) (seqList [
+      keccakRoundBody mST mB, inc vROUND, keccakRoundBody mB mST, inc vROUND])
   ]
 }
 

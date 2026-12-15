@@ -4,6 +4,7 @@ import Dreggference.Evm.Zku1SemVmVerifier
 import Dreggference.Evm.BinPcsTerminal
 import Dreggference.Evm.Jsp2Expand
 import Dreggference.Evm.Jsp2Tree
+import Dreggference.Evm.Jsp2Keccak400
 import Dreggference.Evm.Jsp2Statement
 import Dreggference.Evm.Jsp2WhirPublic
 import Dreggference.Evm.DreggFiYieldAdapter
@@ -72,6 +73,7 @@ def extraArtifacts : List (String × EvmProg) :=
    ("DreggFiDepositSweeper", dreggFiDepositSweeperProg),
    ("BinPcsTerminal", BinPcsTerminal.prog),
    ("Jsp2Expand", Jsp2Expand.prog),
+   ("Jsp2Keccak400", Jsp2Keccak400.prog),
    ("Jsp2Tree", Jsp2Tree.prog),
    ("Jsp2Statement", Jsp2Statement.prog),
    ("Jsp2WhirPublic", Jsp2WhirPublic.prog)]

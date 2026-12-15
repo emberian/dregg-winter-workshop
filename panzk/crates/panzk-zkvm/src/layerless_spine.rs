@@ -2421,6 +2421,14 @@ fn push_u64canon(out: &mut Vec<u8>, v: u64) {
 /// cut-elimination edge in block order. It intentionally commits to the opaque ledger content
 /// itself, not only to the count of turns.
 pub fn canonical_spine_turns_root<P>(turns: &[TurnEnvelope<P>], links: &[EphemeralLink]) -> Digest50 {
+    spine_turns_root_with_digests(turns, links, |_| {})
+}
+
+fn spine_turns_root_with_digests<P>(
+    turns: &[TurnEnvelope<P>],
+    links: &[EphemeralLink],
+    mut on_digest: impl FnMut(Digest50),
+) -> Digest50 {
     let mut out = Vec::new();
     out.extend_from_slice(b"panzk/layerless/turns-root/v1");
     push_u64canon(&mut out, turns.len() as u64);
@@ -2438,7 +2446,9 @@ pub fn canonical_spine_turns_root<P>(turns: &[TurnEnvelope<P>], links: &[Ephemer
         for nf in &turn.nfs { out.extend_from_slice(nf); }
         push_u64canon(&mut out, turn.cms.len() as u64);
         for cm in &turn.cms { out.extend_from_slice(cm); }
-        out.extend_from_slice(&turn.proof_digest());
+        let proof_digest = turn.proof_digest();
+        out.extend_from_slice(&proof_digest);
+        on_digest(proof_digest);
     }
     push_u64canon(&mut out, links.len() as u64);
     for link in links {
@@ -3212,7 +3222,12 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
             .iter()
             .try_fold(0u64, |acc, turn| acc.checked_add(self.current_fee(turn.bucket)))
             .ok_or(SpineError::BurnedFeeOverflow)?;
-        let turns_root = canonical_spine_turns_root(&block.turns, &block.ephemeral_links);
+        // The root, proof fold and lattice anchor commit to the same proof
+        // bytes. Hash those bytes once and retain just 50 bytes per turn.
+        let mut proof_digests = Vec::with_capacity(block.turns.len());
+        let turns_root = spine_turns_root_with_digests(&block.turns, &block.ephemeral_links, |digest| {
+            proof_digests.push(digest);
+        });
         let post_height = self.state.height.checked_add(1).ok_or(SpineError::HeightOverflow)?;
 
         // 2. Exact signed `fee_excess` telescoping bounds (`-2^63 <= newExcess < 2^63`).
@@ -3232,12 +3247,16 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         let (pinned_tct_root, _) = pinned(&self.state);
         let expected_era_tag = era_tag(&self.state);
         let current_era = self.state.era_ring.era;
-        let mut staged_bushel = self.bushel_host.clone();
+        // A conservation-only block never reads Bushel. Avoid copying the
+        // entire receipt log, tabs and capability tables in that case.
+        // All Bushel operations in a block share a single isolated snapshot.
+        let mut staged_bushel = None;
+        let stage_bushel = || {
+            let mut host = self.bushel_host.clone();
+            host.set_anchor(AnchorView { root_era: current_era, now_era: current_era });
+            host
+        };
         let mut staged_batch_burned = self.batch_co_receipt_burned_fees;
-        staged_bushel.set_anchor(AnchorView {
-            root_era: current_era,
-            now_era: current_era,
-        });
         let tab_circuit = TabCircuit::default_pinned()?;
         // The statements of the turns the shared hash-based proof covers, the turns taken in
         // lattice form, and the fold of every turn's proof digest.
@@ -3254,9 +3273,10 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                 TurnProof::PermutedConservationK4Slbz(_) => PROOF_SYSTEM_LATTICE,
                 _ => PROOF_SYSTEM_HASH,
             };
+            let proof_digest = proof_digests[turn_idx];
             proof_fold = digest50_tagged(
                 b"layerless.block.proof_fold.v1",
-                &[&proof_fold, &(turn_idx as u64).to_le_bytes(), &[proof_system], &turn.proof_digest()],
+                &[&proof_fold, &(turn_idx as u64).to_le_bytes(), &[proof_system], &proof_digest],
             );
             if turn.era_idx != expected_era_tag {
                 return Err(SpineError::EraMismatch {
@@ -3364,7 +3384,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                                 &turn.cms,
                                 turn.expiry_era,
                             ),
-                            proof_digest: turn.proof_digest(),
+                            proof_digest,
                         },
                     ));
                 }
@@ -3395,6 +3415,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                             reason: "BushelTab turn must carry HostOp::Tab".into(),
                         });
                     };
+                    let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     let Some(&live_state) = staged_bushel.tab(p.call.bushel_id, p.call.instance_id) else {
                         return Err(SpineError::BushelRejected {
                             turn_idx,
@@ -3508,6 +3529,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         binding: payword_turn_payout_binding(&turn.nfs, &turn.cms),
                         worker_tag: p.worker_tag.clone(),
                     };
+                    let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     let submitted = staged_bushel.settle_payword_voucher(
                         p.bushel_id,
                         p.instance_id,
@@ -3582,8 +3604,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                         });
                     }
                     self.check_carried_profile(turn_idx, assembled.co_receipt.profile, assembled.co_receipt.mode)?;
+                    let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     self.check_co_receipt_envelope(
-                        &staged_bushel, turn_idx, turn, &assembled.nfs(), &assembled.cms(), pinned_tct_root, expected_fee,
+                        staged_bushel, turn_idx, turn, &assembled.nfs(), &assembled.cms(), pinned_tct_root, expected_fee,
                     )?;
                     // Journal the balanced 2-party MixedJoint on the embedded BushelHost.
                     let sub = staged_bushel.accept_co_receipt_with_anchor(
@@ -3609,8 +3632,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
                     for edge in &batch.edges {
                         self.check_carried_profile(turn_idx, edge.co_receipt.profile, edge.co_receipt.mode)?;
                     }
+                    let staged_bushel = staged_bushel.get_or_insert_with(stage_bushel);
                     self.check_co_receipt_envelope(
-                        &staged_bushel, turn_idx, turn, &batch.nfs(), &batch.cms(), pinned_tct_root, expected_fee,
+                        staged_bushel, turn_idx, turn, &batch.nfs(), &batch.cms(), pinned_tct_root, expected_fee,
                     )?;
                     // The fee the batch's conservation legs burn on top of its balanced deltas.
                     staged_batch_burned = staged_batch_burned
@@ -3951,7 +3975,11 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         }
 
         // 7. Commit all staged state atomically!
-        staged_bushel.set_anchor(AnchorView {
+        if let Some(host) = staged_bushel {
+            self.bushel_host = host;
+        }
+        // Even a block with no Bushel turns can advance the era.
+        self.bushel_host.set_anchor(AnchorView {
             root_era: post_state.era_ring.era,
             now_era: post_state.era_ring.era,
         });
@@ -3961,7 +3989,6 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> LayerlessSpineHost<A
         if let Some(mirror) = staged_prover_mirror {
             self.prover_nft_mirror = Some(mirror);
         }
-        self.bushel_host = staged_bushel;
         self.state = post_state;
         self.tip_hash = post_tip_hash;
         self.sheetpan_prev = std::mem::replace(&mut self.sheetpan, post_sheetpan);

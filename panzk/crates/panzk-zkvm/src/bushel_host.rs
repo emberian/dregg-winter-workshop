@@ -97,7 +97,7 @@ use dsig_slab::blinded_port::{digest50_pub_words, salt_words, turboshake12_commi
 use dsig_slab::slab_circuit::{LoadedSlabCircuit, SlabCircuitProof, prove_slab_circuit, verify_slab_circuit};
 use dsig_slab::zk::ZkPcsMode;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub use dregg_tab::{
     AllowanceId as PaywordAllowanceId, DEFAULT_MAX_STEP_TICKS as PAYWORD_DEFAULT_MAX_STEP_TICKS,
@@ -1938,7 +1938,7 @@ pub const TAB_ESCROW_WPROG_BYTES: &[u8] = include_bytes!("../artifacts/tab_escro
 pub const TAB_ESCROW_WPROG_SHA256: &str =
     "f462638668cfd194fec939b386f4d3ea22e88144414ddc59c4b1e12cd5f07262";
 
-static DEFAULT_TAB_CIRCUIT: OnceLock<TabCircuit> = OnceLock::new();
+static DEFAULT_TAB_CIRCUIT: OnceLock<Result<TabCircuit, HostError>> = OnceLock::new();
 
 /// The cells of the total tab step (`tabStepSg`): the escrow, the delta port, `why` and
 /// `nDeltas`.
@@ -2047,7 +2047,8 @@ fn hex_lower(bytes: &[u8]) -> String {
 /// `PanZk.Compile.encodeP`: variable slots, memory cells, clock, ok, ret, rv, brk, cnt.
 #[derive(Clone, Debug)]
 pub struct TabCircuit {
-    bundle: WordBundle,
+    // Host snapshots share the immutable circuit, never the mutable escrow state.
+    bundle: Arc<WordBundle>,
     nvars: usize,
     out_off: usize,
 }
@@ -2068,17 +2069,17 @@ pub enum HostError {
 impl TabCircuit {
     /// Load and SHA-256-verify the canonical Lean-emitted `tab_escrow.wprog` circuit.
     pub fn default_pinned() -> Result<Self, HostError> {
-        let got_sha = hex_lower(&sha256(TAB_ESCROW_WPROG_BYTES));
-        if got_sha != TAB_ESCROW_WPROG_SHA256 {
-            return Err(HostError::Circuit(format!(
-                "tab_escrow.wprog SHA-256 mismatch: expected {TAB_ESCROW_WPROG_SHA256}, got {got_sha}"
-            )));
-        }
-        if let Some(cached) = DEFAULT_TAB_CIRCUIT.get() {
-            return Ok(cached.clone());
-        }
-        let parsed = Self::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES)?;
-        Ok(DEFAULT_TAB_CIRCUIT.get_or_init(|| parsed).clone())
+        // Both the bytes and the expected hash are compiled in. Verify and
+        // decode once, including when several validators initialize at once.
+        DEFAULT_TAB_CIRCUIT.get_or_init(|| {
+            let got_sha = hex_lower(&sha256(TAB_ESCROW_WPROG_BYTES));
+            if got_sha != TAB_ESCROW_WPROG_SHA256 {
+                return Err(HostError::Circuit(format!(
+                    "tab_escrow.wprog SHA-256 mismatch: expected {TAB_ESCROW_WPROG_SHA256}, got {got_sha}"
+                )));
+            }
+            Self::from_wprg_bytes(TAB_ESCROW_WPROG_BYTES)
+        }).clone()
     }
 
     /// Load the Lean-emitted `WPRG` v1 bytes (36-byte header).
@@ -2100,7 +2101,7 @@ impl TabCircuit {
             muls: Vec::new(),
         };
         let bundle = WordBundle::from_wprg_bytes(spec, bytes).map_err(|e| HostError::Circuit(format!("{e:?}")))?;
-        Ok(Self { bundle, nvars: inputs - TAB_NCELLS - 6, out_off })
+        Ok(Self { bundle: Arc::new(bundle), nvars: inputs - TAB_NCELLS - 6, out_off })
     }
 
     /// Number of variable slots (`nargs + ntmp`) in the compiled circuit layout.
@@ -7315,6 +7316,8 @@ mod tests {
         assert_eq!(circuit.nvars(), 20);
         assert_eq!(circuit.bundle().system.word_count, 9_935);
         assert_eq!(circuit.bundle().system.num_rows(), 9_899);
+        let cached = TabCircuit::default_pinned().unwrap();
+        assert!(std::ptr::eq(circuit.bundle(), cached.bundle()));
 
         let (mut h, k) = host_with_tab(0);
         assert!(h.tab_circuit().is_some());
