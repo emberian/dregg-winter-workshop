@@ -59,6 +59,9 @@
 //!   ([`ZkSlabProver::run_hidden`], `dsig_slab::hidden`).
 
 #[cfg(test)]
+#[path = "fp_shape_trial.rs"]
+mod fp_shape_trial;
+#[cfg(test)]
 #[path = "fp_weight.rs"]
 mod fp_weight;
 
@@ -3714,6 +3717,13 @@ impl SemVmProgram {
     /// (`hiding.md` §3a, §8 item 5).
     fn build_zk_systems_and_layout(&self, shape: &SemTraceShape, oblivious: bool) -> Result<ZkPlan, SemVmError> {
         let exact = self.zk_layout_cut(shape, oblivious, usize::MAX)?;
+        #[cfg(test)]
+        if fp_shape_trial::selected(self) {
+            let layout = fp_shape_trial::retile(&self.regions, &exact.layout, true,
+                Some(fp_shape_trial::BANK), Some(fp_shape_trial::ARENA))
+                .map_err(|e| SemVmError::Layout(e.to_string()))?;
+            return Ok(ZkPlan { entry: exact.entry, layout });
+        }
         let has_field = self.regions.iter().zip(&shape.region_lane_vars).any(|(r, lv)| lv.is_some() && r.field.is_some());
         if has_field {
             for digits in CUT_DIGITS {
