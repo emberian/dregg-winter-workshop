@@ -120,6 +120,62 @@ def product():
     return "function prod(a,b,out) { " + " ".join(code) + " }"
 
 
+def row_products():
+    """GF32[Y]/(Y^5 + Y^2 + 1), directly reduced five-limb multiply.
+
+    Each diagonal d[i] and mixed product m[i,j] contributes by XOR.
+    Reduce the Y powers and cancel repeated diagonal terms before emitting
+    code. For a repeated multiplier, cache its five limbs and ten XORs.
+    """
+    pairs = [(1, 4), (2, 3), (2, 4), (3, 4), (0, 1),
+             (0, 2), (0, 3), (1, 2), (0, 4), (1, 3)]
+
+    def loads(name, ptr):
+        return [f'let {name}{i} := mload(add({ptr},{32*i}))' for i in range(5)]
+
+    setup = loads('b', 'rhs') + ['mcopy(out,rhs,160)']
+    for k, (i, j) in enumerate(pairs, 5):
+        setup.append(f'mstore(add(out,{32*k}),xor(b{i},b{j}))')
+
+    def emit(cached):
+        def rhs(index):
+            if cached:
+                return f'mload(add(b,{32*index}))'
+            if index < 5:
+                return f'b{index}'
+            i, j = pairs[index-5]
+            return f'xor(b{i},b{j})'
+
+        def mixed(i, j):
+            return f'mulmod(xor(a{i},a{j}),{rhs(5+pairs.index((i,j)))},{M})'
+
+        a, b = loads('a', 'a'), loads('b', 'b')
+        body = a if cached else [line for pair in zip(a, b) for line in pair]
+        for i in range(5):
+            body.append(f'let d{i} := mulmod(a{i},{rhs(i)},{M})')
+            if 1 <= i <= 3:
+                prev = 'd0' if i == 1 else 's'+'012'[:i]
+                body.append(f"let s{'0123'[:i+1]} := xor({prev},d{i})")
+        body.extend([f'let t5 := xor({mixed(1,4)},{mixed(2,3)})',
+                     f'let t6 := {mixed(2,4)}', f'let t7 := {mixed(3,4)}'])
+        outputs = [
+            ['s0123', 't5'],
+            ['s0123', 'd4', 't6', mixed(0,1)],
+            ['d0', 'd4', 't5', 't7', mixed(0,2)],
+            ['s01', 't6', mixed(0,3), mixed(1,2)],
+            ['s012', 't7', mixed(0,4), mixed(1,3)],
+        ]
+        for i, terms in enumerate(outputs):
+            body.append(f'mstore(add(out,{32*i}),{xor(terms)})')
+        return '\n'.join(body)
+
+    return f"""
+        function preparePlane(rhs,out) {{ {' '.join(setup)} }}
+        function prod(a,b,out) {{ {emit(False)} }}
+        function prodPrepared(a,b,out) {{ {emit(True)} }}
+    """
+
+
 def kernel(bits):
     return f"""
     function evaluate(uint256[1280] memory poly,uint256[40] memory tail)

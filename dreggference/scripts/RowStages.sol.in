@@ -75,7 +75,8 @@ contract RowStages {
         (bool derived,bytes memory pre) = replay.staticcall(abi.encodePacked(
             bytes4(keccak256("rowPrefix()")),statement,proof[:23392]));
         require(derived && pre.length == 17880);
-        bytes memory src = bytes.concat(cut(pre,984,16896),proof[:23392],statement);
+        bytes memory wiring = compute("rowWiring()",bytes.concat(cut(pre,984+51*64,240),prefix[:352]),1760);
+        bytes memory src = bytes.concat(cut(pre,984,16896),proof[:23392],statement,wiring);
         bytes memory offsets = hex"@INPUTS@";
         bytes memory registers = bytes.concat(hex"@CONSTANTS@",new bytes(20*offsets.length));
         assembly ("memory-safe") {
@@ -141,13 +142,13 @@ contract RowStages {
 
     function seed(bytes calldata state) external {
         consume(2,state);
-        bytes memory seeds = compute("rowSeed()",bytes.concat(state[64:104],state[624:]),31520);
+        bytes memory seeds = compute("rowSeed()",bytes.concat(state[64:104],state[624:]),7880);
         advance(3,bytes.concat(state[:624],seeds));
     }
 
     function basis(bytes calldata state) external {
         consume(3,state);
-        bytes memory map = compute("rowBasis()",bytes.concat(state[64:104],state[624:]),51200);
+        bytes memory map = compute("rowBasis()",bytes.concat(state[64:104],state[624:]),12800);
         advance(4,bytes.concat(state[:624],map));
     }
 

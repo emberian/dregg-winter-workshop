@@ -4,7 +4,7 @@ import Dreggference.Evm.RowScalar
 /-!
 One page of the Quarter verifier arithmetic. The enclosing contract fixes
 the page hash and authenticates its live input vector. Header counts are
-big-endian u16. Each instruction is opcode, left and right u16 registers.
+big-endian u16. Each five-byte instruction packs one operation bit and three 13-bit word offsets.
 The gather list chooses the live outputs in the next page's input order.
 -/
 namespace Dreggference.Evm.RowPage
@@ -23,43 +23,52 @@ private def output := 0x4000
 private def regs := 0x20000
 private def gather := 0x3080
 private def inputStart := 0x30a0
-private def opcode := 0x30c0
 private def u16 (atByte : EvmStmt) := eShr (eCalldataLoad atByte) (c 240)
+private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
 private def addr (x : EvmStmt) := eAdd (c regs) (eMul (c 160) x)
+private def operand (off : Nat) :=
+  eAdd (c regs) (eAnd (eShr (g instruction) (c (211+off))) (c 0x3ffe0))
+
+-- Pack four little-endian u64 limbs in one swap, then the fifth.
+private def encode : EvmStmt := seqList [
+  put stop (addr (g instruction)),
+  (List.range 4).foldl (fun acc j =>
+    eOr acc (eShl (eMload (eAdd (g stop) (c (32*j)))) (c (192-64*j)))) (c 0),
+  RowScalar.swapLanes, g next, op 0x52,
+  eMload (eAdd (g stop) (c 128)), RowScalar.swapLanes, c 192, op 0x1b,
+  eAdd (g next) (c 32), op 0x52]
+
 private def runPage := seqList [
   require (eIsZero eCallvalue) "InvalidPage()",
-  put gather (eAdd (c 10) (eMul (u16 (c 6)) (c 5))),
+  put gather (eAdd (c 12) (eMul (u16 (c 6)) (c 5))),
   put inputStart (eAdd (g gather) (eMul (u16 (c 8)) (c 2))),
   require (eLe (u16 (c 8)) (c 2800)) "InvalidPage()",
+  require (eLe (u16 (c 10)) (u16 (c 4))) "InvalidPage()",
   require (eEq eCalldataSize (eAdd (g inputStart) (eMul (u16 (c 4)) (c 40)))) "InvalidPage()",
   .callFn fnInit, put next (c regs), put vLDOFF (g inputStart),
-  whileDo (eLt (g vLDOFF) eCalldataSize) (seqList [
+  put stop (eAdd (g inputStart) (eMul (u16 (c 10)) (c 40))),
+  whileDo (eLt (g vLDOFF) (g stop)) (seqList [
     RowScalar.loadExt mEA, mcopy (g next) (c mEA) (c 160), inc next 160]),
-  put cursor (c 10),
+  put cursor (c 12),
   whileDo (eLt (g cursor) (g gather)) (seqList [
-    put opcode (eShr (eCalldataLoad (g cursor)) (c 248)), inc cursor 1,
-    mcopy (c mEA) (addr (u16 (g cursor))) (c 160), inc cursor 2,
-    mcopy (c mEB) (addr (u16 (g cursor))) (c 160), inc cursor 2,
-    ifThenElse (eEq (g opcode) (c 1)) (.callFn fnExtMul)
-      (ifThenElse (eIsZero (g opcode))
-        (seqList ((List.range 5).map fun j =>
-          put (mER+32*j) (eXor (g (mEA+32*j)) (g (mEB+32*j)))))
-        (seqList [
-          put stop (eAnd (eShr (g mEA) (eSub (g opcode) (c 2))) (c 1)),
-          seqList ((List.range 5).map fun j =>
-            put (mER+32*j) (eMul (g stop) (g (mEB+32*j))))])),
-    mcopy (g next) (c mER) (c 160), inc next 160]),
+    put instruction (eCalldataLoad (g cursor)), inc cursor 5,
+    mcopy (c mEA) (operand 26) (c 160),
+    mcopy (c mEB) (operand 13) (c 160),
+    ifThenElse (eShr (g instruction) (c 255)) (.callFn fnExtMul)
+      (seqList ((List.range 5).map fun j =>
+        put (mER+32*j) (eXor (g (mEA+32*j)) (g (mEB+32*j))))),
+    mcopy (operand 0) (c mER) (c 160)]),
   put next (c output),
   whileDo (eLt (g cursor) (g inputStart)) (seqList [
-    put instruction (addr (u16 (g cursor))), inc cursor 2,
-    seqList ((List.range 5).map fun j => seqList [
-      put vBX (eMload (eAdd (g instruction) (c (32*j)))), .callFn fnBswap,
-      mstore (g next) (eShl (g vBY) (c 192)), inc next 8])]),
+    put instruction (u16 (g cursor)), inc cursor 2,
+    ifThenElse (eShr (g instruction) (c 15))
+      (calldataCopy (g next) (eAdd (g inputStart)
+        (eMul (eAnd (g instruction) (c 32767)) (c 40))) (c 40)) encode,
+    inc next 40]),
   eSub (g next) (c output), c output, .halt .returnOp]
 
 -- The 571 padded sends occur only in the final residual. Read them
--- directly from the authenticated proof prefix. Retain unreduced diagonals
--- across every term, since reduction is linear over the binary field.
+-- directly from the authenticated proof prefix and accumulate the products.
 private def sends : List (Nat × Nat × Nat) :=
   [(0,32,57), (57,2320,39), (96,3888,1), (98,3928,1),
    (99,4032,40), (139,5672,342), (481,19384,39)] ++
@@ -72,17 +81,17 @@ private def dotSpan : EvmFn := {
   body := whileDo (eLt (g cursor) (g stop)) (seqList [
     put vLDOFF (g cursor), RowScalar.loadExt mEA, inc cursor 40,
     put vLDOFF (g next), RowScalar.loadExt mEB, inc next 40,
-    seqList (BinPcsTerminal.packedConvolution true)])
+    RowProduct.dotTerm])
 }
 
 private def residual := seqList [
   require (eIsZero eCallvalue) "InvalidResidual()",
   require (eEq eCalldataSize (c (4+23160+23344))) "InvalidResidual()",
-  .callFn fnInit,
+  .callFn fnInit, RowProduct.dotInit,
   seqList (sends.map fun (slot,off,count) => seqList [
     put cursor (c (44+40*slot)), put stop (c (44+40*(slot+count))),
-    put next (c (4+23160+off)), .callFn BinPcsTerminal.prog.fns.size]),
-  seqList BinPcsTerminal.packedReduction,
+    put next (c (4+23160+off)), .callFn RowProduct.fns.size]),
+  RowProduct.dotFinish,
   put vLDOFF (c 4), RowScalar.loadExt mEA,
   seqList ((List.range 5).map fun j => seqList [
     put vBX (eXor (g (mEA+32*j)) (g (mER+32*j))), .callFn fnBswap,
@@ -90,7 +99,7 @@ private def residual := seqList [
   c 40, c output, .halt .returnOp]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns.push dotSpan
+  fns := RowProduct.fns.push dotSpan
   main := selectorDispatch [("rowPage()",runPage), ("rowResidual()",residual)] (revertErr "InvalidPage()")
 }
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)

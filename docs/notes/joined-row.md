@@ -17,15 +17,15 @@ recipient's +150 and the vault's −150 wei balance deltas.
 
 | Profile | Transfer | Root publication | Withdrawal | Total gas | Peak tx |
 |---|---:|---:|---:|---:|---:|
-| Everyday80 | 216,609,714 | 76,021 | 216,657,684 | 433,343,419 | 14,198,521 |
-| Standard128 | 217,678,499 | 76,021 | 217,769,781 | 435,524,301 | 14,198,785 |
+| Everyday80 | 103,370,676 | 76,021 | 103,435,100 | 206,881,797 | 13,542,672 |
+| Standard128 | 104,410,119 | 76,021 | 104,478,286 | 208,964,426 | 13,542,804 |
 
-Each spend uses 21 verification transactions and one vault transaction.
-The two spends and publication total 45 transactions. Everyday80 proofs
-were 77,552 and 76,928 bytes. Including continuation transport, programs
-and opening hints, the two spends used 846,456 and 845,816 calldata
-bytes. The final vault calls cost 117,292 and 176,631 gas. Standard128
-proofs were 86,768 and 87,440 bytes. Totals include calldata, logs, the
+Each spend uses 12 verification transactions and one vault transaction.
+The two spends and publication total 27 transactions. Everyday80 proofs
+were 77,936 and 77,984 bytes. Including continuation transport, programs
+and opening hints, the two spends used 474,228 and 474,260 calldata
+bytes. The final vault calls cost 117,304 and 176,643 gas. Standard128
+proofs were 87,056 and 87,200 bytes. Totals include calldata, logs, the
 stage registry and vault effects. Deployment, funding, earlier publications
 and unrelated deposits used to exercise root changes are separate.
 Fresh entropy changes the proof, tree size and gas.
@@ -41,9 +41,10 @@ verification, before the vault call.
 | Carry all padded sends from the first page | 28 | 1,528,720 | 267,018,099 |
 | Read the sends once at the final dot | 27 | 1,017,932 | 227,247,220 |
 | Also pack more operations per page | 21 | 845,588 | 216,479,411 |
+| Reuse scratch, specialize public maps and improve field arithmetic | 12 | 472,976 | 103,225,333 |
 
-The first change also reduces the accumulated convolution once for the
-whole dot. The second raises the page arithmetic budget from 6M to 8.3M,
+The first change moved the dot out of the pages. The latest kernel
+accumulates reduced Karatsuba products directly. The second raises the page arithmetic budget from 6M to 8.3M,
 leaving room for input conversion, memory, calldata and event logs.
 The maximum receipt in that replay was 14,197,225 gas.
 
@@ -51,8 +52,23 @@ The Forge test `testPageCost` holds the input and output counts, dispatch
 loop and register addresses fixed. It measures 337,298 gas for 512 XORs and
 5,201,811 for 512 products. The difference is about 9,501 gas per product,
 or 100.7M when extrapolated to the 10,598 products on the 14 pages.
-This is an incremental estimate for the current kernel. The standalone
-2.59M WHIR benchmark in COMPARISON.md covers an opening and public inputs.
+This is an incremental estimate for the earlier kernel. The current
+interpreter gives 5,449 gas for the same MUL-versus-XOR comparison.
+The 7,960 remaining page products alone add an estimated 43.37M gas at
+that rate. The opening still takes 8.93M on the same transfer, including
+transaction framing, calldata and publishing acceptance. Compiling dispatch
+away cannot recover the product bill.
+
+The 2.59M WHIR benchmark in COMPARISON.md covers a different opening and
+public inputs. On Osaka, sending just the 77,424-byte Everyday80 statement
+and proof as opaque calldata gives an EIP-7623 floor of 3,100,470 gas in
+one transaction before adding ABI framing. The Standard128 envelope is
+88,032 bytes with a 3,522,180 gas floor. These floors constrain the format
+as well as the arithmetic. To compare with a few-million-gas payment,
+budget a compact proof that binds the complete spend digest and discharge
+of the public maps, opening, and hidden constraints. Include its calldata,
+verifier, and vault effects in the receipt. Use the current staged
+verifier as a differential oracle for that experiment.
 
 ## Reproduce
 
@@ -87,10 +103,10 @@ RowPrefix replays 264 Keccak pairs. The 5,748 fixed address words compress
 to 972 bytes of runs in the runtime.
 
 The [arithmetic compiler](../../dreggference/scripts/row_program.py) emits
-31,444 operations including 10,598 extension products. It uses the same
+20,918 operations including 7,960 extension products. It uses the same
 WordAnd plan as Solana. It evaluates public wiring, Keccak linear maps
 and round constants, pointer links, final claim batch, product openings
-and padded messages. Each of 14 pages commits to its successor. The
+and padded messages. Each of five pages commits to its successor. The
 [Lean page runtime](../../dreggference/lean/Dreggference/Evm/RowPage.lean)
 takes the authenticated registers still needed from earlier pages.
 The first page takes only the statement, proof, derived transcript and

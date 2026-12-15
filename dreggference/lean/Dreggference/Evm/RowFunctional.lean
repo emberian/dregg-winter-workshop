@@ -70,8 +70,14 @@ private def bank : EvmStmt :=
   let y := 4+40+200+578*40
   let lambda := base
   let rows := base+5120
+  let cache := rows+8*160
   seqList [
-    beginAt (y-4+456*40), eqTable 44 lambda 5, put i0 (c 2890),
+    beginAt (y-4+456*40), eqTable 44 lambda 5,
+    -- All eight physical rows reuse the same 384 active columns.
+    put vLDOFF (c (y+72*40)), put i0 (c cache),
+    whileDo (eLt (g vLDOFF) eCalldataSize) (seqList [
+      RowScalar.loadExt mMSG, cp (g i0) (c mMSG), inc i0 160]),
+    put i0 (c 2890),
     whileDo (g i0) (seqList [
       dec i0 1, put i1 (eMod (g i0) (c 5)),
       put i2 (eDiv (g i0) (c 384)),
@@ -79,8 +85,7 @@ private def bank : EvmStmt :=
       -- interval of 56 columns precedes every occupied bank column.
       put i3 (eAdd (eMul (eMod (g i0) (c 192)) (c 2))
         (eAnd (eDiv (g i0) (c 192)) (c 1))),
-      put vLDOFF (add (eMul (g i3) (c 40)) (y+72*40)),
-      RowScalar.loadExt mMSG, timesY acc,
+      cp (c mMSG) (idx cache (g i3)), timesY acc,
       limbs (fun j => put (acc+j) (eXor (g (acc+j)) (g (mMSG+j)))),
       whenDo (eOr (eIsZero (g i1)) (eIsZero (eMod (g i0) (c 384)))) (seqList [
         put vLDOFF (add (eMul (eDiv (g i0) (c 5)) (c 40)) 244),
@@ -122,18 +127,43 @@ private def lut (src : Nat) := seqList [
   put i5 (c src), put i6 (c table),
   whileDo (eLt (g i6) (c (table+80*1024))) (subsets 4)]
 
+private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
+
+-- Keep both XOR accumulators on the stack across the limb. Each pair
+-- of table loads flips their order. Restore it before the next pair.
+private def nibble (j : Nat) := seqList [
+  eAdd (atP i6 (1024*j)) (eShl (eAnd (eShr (g i7) (c (4*j))) (c 15)) (c 6)),
+  op 0x80, op 0x51, op 0x91, op 0x90, c 32, op 0x01, op 0x51, op 0x18, op 0x91, op 0x18, op 0x90]
+
 -- Evaluate a binary map using 80 nibble tables. Each 64-bit limb is
 -- consumed low nibble first. No extension multiplication is involved.
 private def applyMap (src : EvmStmt) (dst : Nat) := seqList [
   put i5 src, put i6 (c table), put vT0 (c 0), put vT1 (c 0),
   whileDo (eLt (g i6) (c (table+80*1024))) (seqList [
     put i7 (eMload (g i5)), inc i5 32,
-    seqList ((List.range 16).map fun j => seqList [
-      put i8 (eAdd (atP i6 (1024*j)) (eShl (eAnd (eShr (g i7) (c (4*j))) (c 15)) (c 6))),
-      put vT0 (eXor (g vT0) (eMload (g i8))),
-      put vT1 (eXor (g vT1) (eMload (atP i8 32)))]),
+    g vT0, g vT1, seqList ((List.range 16).map nibble),
+    c vT1, op 0x52, c vT0, op 0x52,
     inc i6 (1024*16)]),
   unpack vT0 vT1 dst]
+
+-- Continuations transmit just the 40 meaningful bytes of a five-word
+-- register. Keep the four low limbs in subset-table order, then limb 4.
+private def sendVector (start count : Nat) := seqList [
+  put i0 (c start), put i1 (c start),
+  whileDo (eLt (g i0) (c (start+count*160))) (seqList [
+    mstore (g i1) (pack4 (g i0)),
+    mstore (atP i1 32) (eShl (eMload (atP i0 128)) (c 192)),
+    inc i0 160, inc i1 40]),
+  ret start (count*40)]
+
+private def readVector (start count : Nat) := seqList [
+  put i0 (c start), put i1 (c base),
+  whileDo (eLt (g i0) (c (start+count*40))) (seqList [
+    put i2 (eCalldataLoad (g i0)),
+    seqList ((List.range 4).map fun j =>
+      mstore (atP i1 (32*j)) (eAnd (eShr (g i2) (c (64*j))) (c m64))),
+    mstore (atP i1 128) (eShr (eCalldataLoad (atP i0 32)) (c 192)),
+    inc i0 40, inc i1 160])]
 
 private def correction := base+32*160
 private def seeds := correction+32*5*160
@@ -166,7 +196,7 @@ private def seed : EvmStmt :=
         limbs (fun j => mstore (atP i3 j) (eXor (eMload (atP i3 j)) (g (mER+j)))),
         timesY scratch, inc i3 160]),
       inc i0 1]),
-    ret base seedLen]
+    sendVector base (seedLen/160)]
 
 -- Apply one X-shift to all five limbs. The overflow mask for Y^l times
 -- this row is obtained by the same Y rotation on its five carry bits.
@@ -182,7 +212,7 @@ private def basis : EvmStmt :=
   let out := base+seedLen
   let sums := out+320*160
   seqList [
-    beginAt (40+seedLen), load 4 mEA, calldataCopy (c base) (c 44) (c seedLen),
+    beginAt (40+seedLen/4), load 4 mEA, readVector 44 (seedLen/160),
     put i0 (c 0), put i5 (c correction), put i6 (c table),
     whileDo (eLt (g i0) (c 32)) (seqList [
       cp (c scratch) (idx base (physicalRow (g i0))), put i4 (g i6), subsets 5,
@@ -205,27 +235,44 @@ private def basis : EvmStmt :=
         unpack vT0 vT1 mEB,
         limbs (fun j => put (mEB+j) (eXor (g (mEB+j)) (g (mER+j)))),
         cp (g i0) (c mEB), inc i1 64, inc i0 160, dec i3 1])]),
-    ret out (320*160)]
+    sendVector out 320]
 
 -- Apply T to each active column once and immediately accumulate its
 -- projection product. No h buffer. Split the domain for Osaka if needed.
 private def project : EvmStmt :=
   let cols := base+320*160
   seqList [
-    beginAt (360+320*160+456*40),
-    calldataCopy (c base) (c 364) (c (320*160)), lut base, eqTable 4 cols 9,
-    seqList ((List.range 9).map fun i => put (mED+32*i) (c 0)),
-    put vLDOFF (c (364+320*160)), put i0 (c 0),
+    beginAt (360+320*40+456*40),
+    readVector 364 320, lut base, eqTable 4 cols 9,
+    RowProduct.dotInit,
+    put vLDOFF (c (364+320*40)), put i0 (c 0),
     whileDo (eLt (g i0) (c 512)) (seqList [
       put i1 (eOr (eShr (g i0) (c 1)) (eShl (eAnd (g i0) (c 1)) (c 8))),
       applyMap (idx cols (g i1)) mEA, RowScalar.loadExt mEB,
-      seqList (BinPcsTerminal.packedConvolution true),
+      RowProduct.dotTerm,
       inc i0 1, whenDo (eEq (g i0) (c 72)) (inc i0 56)]),
-    seqList BinPcsTerminal.packedReduction, ret mER 160]
+    RowProduct.dotFinish, ret mER 160]
+
+-- All 44 public words use the same six bit coordinates. Tabulate
+-- the sixteen four-bit subsets once and consume one u64 per word.
+private def wiring : EvmStmt := seqList [
+  beginAt (240+352), eqTable 4 base 6,
+  put i5 (c base), put i6 (c table),
+  whileDo (eLt (g i6) (c (table+16*1024))) (subsets 4),
+  put i6 (c table), put i0 (c 244), put i1 (c base),
+  whileDo (eLt (g i0) eCalldataSize) (seqList [
+    put vBX (eShr (eCalldataLoad (g i0)) (c 192)), .callFn fnBswap,
+    put i7 (g vBY), c 0, c 0, seqList ((List.range 16).map nibble),
+    c vT1, op 0x52, c vT0, op 0x52, unpack vT0 vT1 mMSG,
+    limbs (fun j => seqList [
+      put vBX (g (mMSG+j)), .callFn fnBswap,
+      mstore (atP i1 (j/4)) (eShl (g vBY) (c 192))]),
+    inc i0 8, inc i1 40]),
+  ret base (44*40)]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns
-  main := selectorDispatch [("rowBank()", bank), ("rowSeed()", seed),
+  fns := RowProduct.fns
+  main := selectorDispatch [("rowWiring()", wiring), ("rowBank()", bank), ("rowSeed()", seed),
     ("rowBasis()", basis), ("rowProject()", project)] (revertErr "InvalidRowFunctional()")
 }
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)

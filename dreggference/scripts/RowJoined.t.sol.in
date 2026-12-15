@@ -165,8 +165,8 @@ contract RowJoined is RowQuotient, RowTranscript {
         bytes memory alpha = cut(bound,152,40);
         bytes memory bank = evaluate("rowBank()",bytes.concat(cut(bound,112,40),r,
             cut(pending,1032,23120),coeff),160);
-        bytes memory seed = evaluate("rowSeed()",bytes.concat(alpha,r,cut(pending,744,200)),31520);
-        bytes memory basis = evaluate("rowBasis()",bytes.concat(alpha,seed),51200);
+        bytes memory seed = evaluate("rowSeed()",bytes.concat(alpha,r,cut(pending,744,200)),7880);
+        bytes memory basis = evaluate("rowBasis()",bytes.concat(alpha,seed),12800);
         bytes memory image = evaluate("rowProject()",bytes.concat(cut(pending,384,360),basis,coeff),160);
         for (uint j; j<160; j++) require((bank[j]^image[j]) == terminal[200+j], "direct contraction");
     }
@@ -207,13 +207,13 @@ contract RowJoined is RowQuotient, RowTranscript {
         address interpreter = address(0xB185);
         vm.etch(interpreter, vm.readFileBinary("artifacts/RowPage.bin"));
         bytes memory input = abi.encodePacked(bytes4(keccak256("rowPage()")),
-            uint16(2),uint16(512),uint16(1),new bytes(512*5),uint16(513),cut(load("y"),0,80));
-        for (uint i; i<512; i++) input[10+5*i+4] = 0x01;
+            uint16(2),uint16(512),uint16(1),uint16(2),new bytes(512*5),uint16(2),cut(load("y"),0,80));
+        for (uint i; i<512; i++) { input[12+5*i+3] = 0xa0; input[12+5*i+4] = 0x0a; }
         uint start = gasleft();
         (bool ok,bytes memory sum) = interpreter.staticcall(input);
         uint cheap = start-gasleft();
         require(ok && sum.length==40);
-        for (uint i; i<512; i++) input[10+5*i] = 0x01;
+        for (uint i; i<512; i++) input[12+5*i] = 0x80;
         start = gasleft();
         (bool success,bytes memory product) = interpreter.staticcall(input);
         uint costly = start-gasleft();

@@ -1,5 +1,5 @@
 -- SPDX-License-Identifier: Apache-2.0 OR MIT
-import Dreggference.Evm.BinPcsTerminal
+import Dreggference.Evm.RowProduct
 
 /-!
 The row sumcheck consumes a prefix state and initial claim from the previous
@@ -30,7 +30,7 @@ private def limbs (f : Nat → EvmStmt) := seqList ((List.range 5).map fun i => 
 private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
 -- Reverse the bytes of four u64 lanes at once. The fifth lane uses a
 -- second overlapping word ending at that lane, so both loads are in bounds.
-private def swapLanes : EvmStmt := seqList ([8, 16, 32].map fun d =>
+def swapLanes : EvmStmt := seqList ([8, 16, 32].map fun d =>
   let mask := (2^256 - 1) / (2^d + 1)
   seqList [op 0x80, c mask, op 0x16, c d, op 0x1b, op 0x90,
     c d, op 0x1c, c mask, op 0x16, op 0x17])
@@ -74,14 +74,14 @@ private def runScalar : EvmStmt := seqList [
   putW vLDOFF (c sigmaStart), loadExt mCLAIM,
   putW vLDOFF (c (4 + 72)),
   whileDo (eLt (getW vLDOFF) (c yStart)) step,
-  -- The preceding scalar updates left their own diagonals in mED.
-  seqList ((List.range 9).map fun i => putW (mED + i*32) (c 0)),
+  -- Start a new accumulator after the five scalar updates.
+  RowProduct.dotInit,
   whileDo (eLt (getW vLDOFF) (c sigmaStart)) (seqList [
     loadExt mEA,
     putW vT0 (getW vLDOFF),
     putW vLDOFF (eAdd (getW vT0) (c (hStart - yStart - 40))),
-    loadExt mEB, seqList (BinPcsTerminal.packedConvolution true), putW vLDOFF (getW vT0)]),
-  seqList BinPcsTerminal.packedReduction,
+    loadExt mEB, RowProduct.dotTerm, putW vLDOFF (getW vT0)]),
+  RowProduct.dotFinish,
   limbs (fun j => need (eEq (getW (mCLAIM+j)) (getW (mER+j)))),
   putW 0 (c 1), c 32, c 0, .halt .returnOp]
 
@@ -100,7 +100,7 @@ private def finish : EvmStmt := seqList [
   c 360, c 0x7000, .halt .returnOp]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns
+  fns := RowProduct.fns
   main := selectorDispatch [("rowScalar()", runScalar), ("rowFinish()", finish)] (revertErr "InvalidRowScalar()")
 }
 
