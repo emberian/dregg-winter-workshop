@@ -1,0 +1,17 @@
+[package]
+name = "checkpoint-cost-probe"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+# Offline analysis only. This intentionally references the sibling Breadstuffs checkout.
+[workspace]
+
+[[bin]]
+name = "checkpoint-cost-probe"
+path = "probe.rs"
+
+[dependencies]
+blst = "=0.3.17"
+hex = "=0.4.3"
+sha2 = "=0.10.9"
