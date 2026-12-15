@@ -999,7 +999,7 @@ impl GigacircuitSparseRamSharder {
             for (node, shards) in [(&fp_left, &tree.leaves[..mid]), (&fp_right, &tree.leaves[mid..])] {
                 let regions: usize = shards.iter().map(|l| l.sem_zk_proof.regions.inner().num_regions()).sum();
                 let claims: usize = node.root_matrix_claims.iter().map(|g| g.num_source_claims).sum();
-                assert_eq!(claims, 6 * regions);
+                assert_eq!(claims, 2 * regions);
                 eprintln!("depth1 sources={claims} groups={} receipt={}",
                     node.root_matrix_claims.len(), v.encode_receipt(node).unwrap().len());
             }

@@ -5598,7 +5598,6 @@ impl SemVmProgram {
         stmt: &SemVmStatement,
         profile: BinZkProfile,
         proof: &SemVmZkProof,
-        openings: &mut Vec<Box<dyn FnOnce() -> Result<(), SemVmError> + '_>>,
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, true)?;
@@ -5846,16 +5845,12 @@ impl SemVmProgram {
             &[(code_point_rho.clone(), batch_final_val)],
         );
 
-        // Defer only the opening until the outer recording closes. The
-        // continuation owns the exact verified transcript and query.
-        let pcs = opening.pcs.clone();
-        let commitment = opening.commitment.clone();
-        let plan = uplan.clone();
-        openings.push(Box::new(move || {
-            plan.verify_bound(&bound, &commitment, &[(rho, batch_final_val)],
-                word_claim.as_ref(), &pcs, &mut t)
-                .map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))
-        }));
+        // The book consumes the aligned prefix. Verify the host-only PCS
+        // suffix immediately on this transcript without copying the proof.
+        dsig_field::duplex::without_duplex_tap(|| {
+            uplan.verify_bound(&bound, &opening.commitment, &[(rho, batch_final_val)],
+                word_claim.as_ref(), &opening.pcs, &mut t)
+        }).map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))?;
 
         Ok(ExtractedChildZkTrace {
             uniform_plan: uplan,
