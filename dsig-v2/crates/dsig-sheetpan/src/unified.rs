@@ -11,7 +11,7 @@
 //! 5. Optional prior coprocessor claims (`prior_claims`) folded directly into the same single
 //!    `bit_vars`-round degree-2 inner sumcheck on the whole committed table.
 
-use dsig_binfield::ext::pair_products_c02;
+use dsig_binfield::ext::{mul_add_slice, pair_products_c02};
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::{Field, par};
@@ -511,6 +511,40 @@ impl<'a> UnifiedStepCo<'a> {
         }
         Ok(())
     }
+}
+
+/// Add `scale * eq(z, x)` on the Boolean cube. A lifted claim's trailing
+/// Boolean coordinates select a single aligned segment in little-endian
+/// order. Factor the remaining equality into two small tables so even an
+/// unrestricted point needs only O(sqrt(N)) scratch, with no divisions.
+fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinExt) {
+    debug_assert_eq!(weights.len(), 1usize << z.len());
+    if scale == BinExt::ZERO {
+        return;
+    }
+    let mut vars = z.len();
+    let mut start = 0;
+    while vars > 0 {
+        let coord = z[vars - 1];
+        if coord == BinExt::ONE {
+            start |= 1 << (vars - 1);
+        } else if coord != BinExt::ZERO {
+            break;
+        }
+        vars -= 1;
+    }
+    let segment = &mut weights[start..start + (1 << vars)];
+    let (lo, hi) = z[..vars].split_at(vars.div_ceil(2));
+    let low = eq_table(lo);
+    let high = eq_table(hi);
+    let block = low.len();
+    par::for_each_aligned_chunk_mut(segment, block, (1usize << 13).div_ceil(block), |off, chunk| {
+        for (dst, &factor) in chunk.chunks_exact_mut(block).zip(&high[off / block..]) {
+            if factor != BinExt::ZERO {
+                mul_add_slice(scale * factor, &low, dst);
+            }
+        }
+    });
 }
 
 /// Parallel bit-packed round 0 + in-place folding for the whole-table degree-2 inner sumcheck.
@@ -1027,13 +1061,7 @@ impl CoProver for UnifiedStepCo<'_> {
 
         // 3a. Prior claims folded directly into `w_table`.
         for (z, _) in self.prior_claims {
-            let sc = next_a();
-            let eq_z = eq_table(z);
-            par::for_each_chunk_mut(&mut w_table, 1 << 13, |off, chunk| {
-                for (i, slot) in chunk.iter_mut().enumerate() {
-                    *slot ^= sc * eq_z[off + i];
-                }
-            });
+            add_prior_claim(&mut w_table, z, next_a());
         }
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
@@ -1722,6 +1750,29 @@ mod tests {
     use dsig_field::rng::SplitMix64;
     use dsig_slab::word_ops::ShiftOp;
     use dsig_slab::{KeccakCo, SlabProver, SlabVerifier, keccak::Variant};
+
+    #[test]
+    fn factored_prior_claims_match_dense_equality() {
+        let mut rng = SplitMix64::new(0xcbe8_0972);
+        let mut random = || BinExt([(); 5].map(|_| GF2_64(rng.next_u64())));
+        let mut got = vec![random(); 1 << 16];
+        let mut expected = got.clone();
+        for vars in [16, 15, 9, 1, 0] {
+            let mut z: Vec<_> = (0..vars).map(|_| random()).collect();
+            if vars > 2 {
+                z[0] = BinExt::ZERO;
+                z[vars - 2] = BinExt::ONE;
+            }
+            z.extend((vars..16).map(|i| BinExt::from_bit(i % 2 == 1)));
+            let scale = random();
+            add_prior_claim(&mut got, &z, scale);
+            add_prior_claim(&mut got, &z, BinExt::ZERO);
+            for (v, e) in expected.iter_mut().zip(eq_table(&z)) {
+                *v ^= scale * e;
+            }
+            assert_eq!(got, expected);
+        }
+    }
 
     #[test]
     fn unified_step_co_combines_word_binext_links_transcript_and_prior_claims() {
