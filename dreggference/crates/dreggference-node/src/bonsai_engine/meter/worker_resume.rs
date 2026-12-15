@@ -5,7 +5,7 @@ use super::super::{
     BonsaiModelState, BonsaiRunConfig, ClearFp32Backend, InferenceError, SeedSource,
     StapledBonsaiBackend, StapledStepChain, STAPLED_REPLAY_MAGIC,
 };
-use super::{journal::Journal, replay, VrfServerCommitment};
+use super::{handoff::GenerationHandoff, journal::Journal, replay, VrfServerCommitment};
 use dreggference_wire::{
     pool5_payword::{
         Pool5PayWordChannelTerms, ShieldedPayWordVerifier, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
@@ -25,6 +25,7 @@ pub struct WorkerMeter {
     lease: [u8; 32],
     session: [u8; 32],
     accepted: Vec<u32>,
+    handoff: Option<GenerationHandoff>,
     can_generate: bool,
 }
 
@@ -97,6 +98,7 @@ impl WorkerMeter {
             phase: Phase::Ready,
             session: [0; 32],
             accepted: Vec::new(),
+            handoff: None,
             can_generate: create || expected.is_some(),
         };
         if create {
@@ -192,6 +194,26 @@ impl WorkerMeter {
         &self.accepted
     }
 
+    /// Install the payer-authorized prefix before opening the generation.
+    /// After a restart, reattach the same externally pinned packet. The
+    /// worker journal binds its digest but never bills inherited tokens.
+    pub fn accept_handoff(&mut self, packet: &GenerationHandoff) -> Result<(), InferenceError> {
+        if !self.can_generate
+            || self.handoff.is_some()
+            || !matches!(self.phase, Phase::Ready | Phase::Offered(_))
+            || !packet.targets(&self.terms, self.voucher().allowance_id)
+            || (self.session != [0; 32] && self.session != packet.worker_session(&self.lease))
+        {
+            return Err(engine_err("unexpected worker handoff"));
+        }
+        self.handoff = Some(packet.clone());
+        Ok(())
+    }
+
+    fn inherited(&self) -> &[u32] {
+        self.handoff.as_ref().map_or(&[], GenerationHandoff::tokens)
+    }
+
     /// Rebuild only after acknowledging any outstanding response. Payment
     /// recovery and collection remain possible without a model or prompt.
     pub fn generation<'a>(
@@ -201,26 +223,70 @@ impl WorkerMeter {
         prompt: &[u32],
         temperature_q16: u32,
     ) -> Result<WorkerGeneration<'a>, InferenceError> {
+        self.start_generation(model, config, prompt, temperature_q16, None)
+    }
+
+    /// Use only with independently authenticated model bytes and a fixed
+    /// commitment. The path holds disposable public row preprocessing.
+    pub fn registered_generation<'a>(
+        &mut self,
+        model: &'a BonsaiGgufModel,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        root: [u8; 32],
+        path: &Path,
+    ) -> Result<WorkerGeneration<'a>, InferenceError> {
+        self.start_generation(model, config, prompt, temperature_q16, Some((root, path)))
+    }
+
+    fn start_generation<'a>(
+        &mut self,
+        model: &'a BonsaiGgufModel,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        registered: Option<([u8; 32], &Path)>,
+    ) -> Result<WorkerGeneration<'a>, InferenceError> {
         if !self.can_generate || !matches!(self.phase, Phase::Ready | Phase::Offered(_)) {
             return Err(engine_err(
                 "replay requires a pinned lease and no unpaid response",
             ));
         }
-        let (plan, cache, commitment) = replay::prepare_worker(model, config)?;
-        let session = sha256(&[
-            b"DRGPAYW/generation/v1",
-            &self.lease,
-            &plan,
-            &stapled_prompt_digest_for_tokens(prompt),
-            &temperature_q16.to_le_bytes(),
-        ]);
+        let (plan, cache, commitment) = match registered {
+            Some((root, path)) => {
+                config.validate()?;
+                let cache =
+                    super::weight_cache::prepare(&model.worker_weights(false, true), root, path)?;
+                (replay::fingerprint(model, config, &root), cache, root)
+            }
+            None => replay::prepare_worker(model, config)?,
+        };
+        let prompt_digest = stapled_prompt_digest_for_tokens(prompt);
+        let session = if let Some(h) = &self.handoff {
+            if !h.matches_job(plan, prompt_digest, temperature_q16) {
+                return Err(engine_err(
+                    "wrong continuation model, prompt or temperature",
+                ));
+            }
+            h.worker_session(&self.lease)
+        } else {
+            sha256(&[
+                b"DRGPAYW/generation/v1",
+                &self.lease,
+                &plan,
+                &prompt_digest,
+                &temperature_q16.to_le_bytes(),
+            ])
+        };
         if session == [0; 32] || (self.session != [0; 32] && self.session != session) {
             return Err(engine_err(
                 "worker model, prompt or sampling policy changed",
             ));
         }
+        let history = [self.inherited(), &self.accepted].concat();
         let (state, input, chain) =
-            replay::rebuild_cached(model, config, prompt, &self.accepted, &cache)?;
+            replay::rebuild_cached(model, config, prompt, &history, &cache)?;
         if self.session == [0; 32] {
             self.phase = Phase::Failed;
             self.session = session;
@@ -234,7 +300,8 @@ impl WorkerMeter {
             None,
             cache,
             commitment,
-        );
+        )
+        .for_meter();
         Ok(WorkerGeneration {
             model,
             state,
@@ -254,6 +321,7 @@ impl WorkerMeter {
             || self.session == [0; 32]
             || slot >= self.terms.expiry_slot
             || u64::from(self.voucher().tick) >= self.terms.max_ticks
+            || self.inherited().len() + self.accepted.len() >= super::handoff::MAX_GENERATION_STEPS
         {
             return Err(engine_err(
                 "worker is uninitialized, busy, expired or exhausted",
@@ -350,7 +418,12 @@ impl WorkerGeneration<'_> {
             return Err(engine_err("missing offer"));
         };
         let mut expected = StapledStepChain::new(self.chain.prompt_digest());
-        for (step, &token) in worker.accepted.iter().enumerate() {
+        for (step, &token) in worker
+            .inherited()
+            .iter()
+            .chain(&worker.accepted)
+            .enumerate()
+        {
             expected.advance(step as u64, token);
         }
         if !worker.can_generate
@@ -378,7 +451,7 @@ impl WorkerGeneration<'_> {
             None,
         )?;
         let token = pass.bundle.selected_token;
-        let bytes = pass.bundle.into_replay_bytes();
+        let bytes = super::census::encode(pass.bundle);
         let prefix = worker.snapshot_prefix();
         worker
             .journal
@@ -389,5 +462,123 @@ impl WorkerGeneration<'_> {
         self.poisoned = false;
         worker.phase = Phase::AwaitingPayment(token);
         Ok((token, bytes))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bonsai_engine::fixtures::synth_bonsai_model;
+
+    #[test]
+    fn compact_prover_matches_audit() {
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let cfg = BonsaiRunConfig::default();
+        let (_, cache, commitment) = replay::prepare_worker(&model, &cfg).unwrap();
+        let backend = || {
+            StapledBonsaiBackend::with_shared_cache(
+                ClearFp32Backend::default(),
+                "Bonsai",
+                cfg.act_bits,
+                None,
+                cache.clone(),
+                commitment,
+            )
+        };
+        use crate::bonsai_engine::{StapledReplayModel, StapledReplayVerifier};
+        let count = model.worker_weights(false, true).len();
+        let registered =
+            StapledReplayModel::from_registered_commitment(&model, commitment, count).unwrap();
+        assert!(
+            StapledReplayModel::from_registered_commitment(&model, commitment, count - 1).is_err()
+        );
+        let mut other = commitment;
+        other[0] ^= 1;
+        let wrong = StapledReplayModel::from_registered_commitment(&model, other, count).unwrap();
+        let mut audit = backend();
+        let mut compact = backend().for_meter();
+        let mut a = BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
+        let mut b = BonsaiModelState::new_for_model(&model, cfg.chunk_buf_config());
+        let mut input = vec![3, 4];
+        let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&input));
+        let mut verifier =
+            StapledReplayVerifier::new(&registered, &cfg, &input, chain.prompt_digest()).unwrap();
+        let mut mismatch =
+            StapledReplayVerifier::new(&wrong, &cfg, &input, chain.prompt_digest()).unwrap();
+        for step in 0..2u64 {
+            let secret = [51 + step as u8; 32];
+            let prove = |backend: &mut StapledBonsaiBackend<ClearFp32Backend>,
+                         state: &mut BonsaiModelState| {
+                run_stapled_bonsai_pass(
+                    &model,
+                    backend,
+                    state,
+                    &input,
+                    &chain,
+                    65536,
+                    [72; 32],
+                    VrfServerCommitment::commit(&secret),
+                    secret,
+                    step,
+                    None,
+                )
+                .unwrap()
+            };
+            let full = prove(&mut audit, &mut a);
+            let live = prove(&mut compact, &mut b);
+            assert!(a.state_bit_eq(&b, false));
+            assert_eq!(full.logits, live.logits);
+            assert!(!full.records.is_empty());
+            assert!(live.records.is_empty());
+            let mut omitted = 0;
+            for record in &full.records {
+                assert_eq!(record.x_fp, record.proof.x_vec);
+                assert_eq!(record.y_fp, record.proof.y_vec);
+                let scales = &record
+                    .proof
+                    .weight_opening
+                    .scale_opening
+                    .as_ref()
+                    .unwrap()
+                    .scales_fp;
+                assert!(!scales.is_empty());
+                // Lower bound on retained heap savings, excluding capacity,
+                // duplicate openings, and proof metadata.
+                omitted += std::mem::size_of_val(scales.as_slice())
+                    + 3 * std::mem::size_of_val(record.x_fp.as_slice())
+                    + 2 * std::mem::size_of_val(record.y_fp.as_slice());
+            }
+            for projection in &live.bundle.projections {
+                assert_eq!(projection.proof.x_vec.capacity(), 0);
+                let scales = &projection
+                    .proof
+                    .weight_opening
+                    .scale_opening
+                    .as_ref()
+                    .unwrap()
+                    .scales_fp;
+                assert_eq!(scales.capacity(), 0);
+            }
+            let token = live.bundle.selected_token;
+            let expected = full.bundle.into_replay_bytes();
+            let actual = live.bundle.into_replay_bytes();
+            assert!(actual == expected, "changed DRGRPLY2 bytes at step {step}");
+            eprintln!(
+                "step {step}: {} B replay, at least {omitted} B omitted from retained buffers",
+                actual.len()
+            );
+            let commit = VrfServerCommitment::commit(&secret);
+            if step == 0 {
+                assert!(mismatch
+                    .verify_next_replay_bytes(actual.clone(), [72; 32], commit, step, 65536)
+                    .is_err());
+            }
+            let verdict = verifier
+                .verify_next_replay_bytes(actual, [72; 32], commit, step, 65536)
+                .unwrap();
+            assert_eq!(verdict.selected_token(), token);
+            chain.advance(step, token);
+            input = vec![token];
+        }
     }
 }

@@ -15,8 +15,8 @@ mod worker;
 
 use dark_pouw::xof::SeedSource;
 use dreggference_node::bonsai_engine::{
-    BonsaiRunConfig, StapledReplayModel,
     meter::{InferenceCall, InferenceMeter, InferencePolicy},
+    BonsaiRunConfig, StapledReplayModel,
 };
 use dreggference_sdk::dreggfi_router::{AuctionDelivery, ChainShieldedPool};
 use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms as Terms;
@@ -85,6 +85,8 @@ struct Receipt {
     bytes: usize,
     digest: [u8; 32],
     ms: u128,
+    setup_ms: u128,
+    response_ms: u128,
 }
 
 struct Lease<'a> {
@@ -96,6 +98,12 @@ struct Lease<'a> {
     portal: AnchorPortalHost,
     lair: Lair<MacKeyring, observer::Fixed>,
     registry: MembraneRegistry,
+    // Keep the last paid receipt while a different call is outstanding.
+    // The worker may exit after its offer or after journaling its proof.
+    in_flight: Option<(
+        InferenceCall,
+        dreggference_node::bonsai_engine::meter::VrfServerCommitment,
+    )>,
     last_call: Option<InferenceCall>,
     receipts: Vec<Receipt>,
     pending: bool,
@@ -134,7 +142,16 @@ impl<'a> Lease<'a> {
             .create_membrane(1, lair.lair_id, BOOK)
             .map_err(err)?;
         let portal = AnchorPortalHost::new([0x61; 32], 400, 6, false).map_err(err)?;
-        let worker = Worker::start(&dir.0.join("worker"), &escrow, terms, None)?;
+        let worker = Worker::start(
+            &dir.0.join("worker"),
+            escrow.scope,
+            escrow.live_leaf(terms)?,
+            terms,
+            &escrow.secret,
+            escrow.salt,
+            43,
+            None,
+        )?;
         Ok(Self {
             client: Some(client),
             worker: Some(worker),
@@ -144,6 +161,7 @@ impl<'a> Lease<'a> {
             portal,
             lair,
             registry,
+            in_flight: None,
             last_call: None,
             receipts: vec![],
             pending: false,
@@ -191,11 +209,35 @@ impl<'a> Lease<'a> {
             membrane: 1,
             constraint_book: BOOK,
         };
-        let call = policy.request(client, worker.offer()?).map_err(err)?;
-        let response = worker.respond(call.nonce())?;
+        let mut setup_ms = 0;
+        let response = match &self.in_flight {
+            None => {
+                let offer = worker.offer()?;
+                let call = policy.request(client, offer).map_err(err)?;
+                let nonce = call.nonce();
+                self.in_flight = Some((call, offer));
+                setup_ms = start.elapsed().as_millis();
+                worker.respond(nonce)?
+            }
+            Some((call, original)) => match worker.pending_response() {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    // The child died before persisting the result. It must
+                    // reopen its original commitment, never reroll the draw.
+                    if worker.offer()? != *original {
+                        return Err("Worker lost the outstanding offer".into());
+                    }
+                    setup_ms = start.elapsed().as_millis();
+                    worker.respond(call.nonce())?
+                }
+            },
+        };
+        let (call, _) = self.in_flight.as_ref().ok_or("Missing active request")?;
+        let response_ms = start.elapsed().as_millis() - setup_ms;
+        http::verifying()?;
         let bytes = response.len();
-        let (token, frame) = policy.fulfill(client, &call, response).map_err(err)?;
-        let (tick, digest) = policy.checkpoint(&call).map_err(err)?;
+        let (token, frame) = policy.fulfill(client, call, response).map_err(err)?;
+        let (tick, digest) = policy.checkpoint(call).map_err(err)?;
         if tick != frame.tick || digest != client.last_response_digest() {
             return Err("Receipt mismatch".into());
         }
@@ -204,8 +246,10 @@ impl<'a> Lease<'a> {
             digest,
             bytes,
             ms: start.elapsed().as_millis(),
+            setup_ms,
+            response_ms,
         });
-        self.last_call = Some(call);
+        self.last_call = self.in_flight.take().map(|(call, _)| call);
         self.pending = true;
         if lose_payment {
             self.disconnect();
@@ -221,7 +265,19 @@ impl<'a> Lease<'a> {
     fn reopen(&mut self) -> Result<Worker, String> {
         let (tick, digest) = self.pin()?;
         let path = self.dir.0.join("worker");
-        let open = |n| Worker::start(&path, &self.escrow, self.terms, Some(n));
+        let leaf = self.escrow.live_leaf(self.terms)?;
+        let open = |n| {
+            Worker::start(
+                &path,
+                self.escrow.scope,
+                leaf,
+                self.terms,
+                &self.escrow.secret,
+                self.escrow.salt,
+                43,
+                Some(n),
+            )
+        };
         let worker = match open(tick) {
             Ok(w) => w,
             Err(_) if self.pending && tick > 0 => {
@@ -263,7 +319,7 @@ impl<'a> Lease<'a> {
             &self.custody,
             tick,
             digest,
-            None,
+            self.in_flight.as_ref().map(|(call, _)| call.nonce()),
         )
         .map_err(err)?;
         if !client
@@ -276,17 +332,38 @@ impl<'a> Lease<'a> {
         }
         self.worker = Some(worker);
         self.client = Some(client);
+        if self.in_flight.is_some() {
+            if let Err(error) = self.step(false) {
+                self.disconnect();
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
     fn collect(&mut self) -> Result<(), String> {
-        let mut worker = self.reopen()?;
-        let voucher = worker.voucher()?;
-        drop(worker);
+        let (tick, digest) = self.pin()?;
+        let voucher = match self.reopen().and_then(|mut worker| worker.voucher()) {
+            Ok(v) => v,
+            Err(worker_error) => {
+                // The buyer can redeliver the already authorized preimage.
+                // Settlement still requires the payee's spend authority.
+                let frame = InferenceMeter::recover_confirmed_frame(
+                    &self.dir.0.join("client"),
+                    self.escrow.scope,
+                    self.terms,
+                    tick,
+                    digest,
+                )
+                .map_err(|e| format!("{worker_error}. Payment redelivery failed: {e:?}"))?;
+                frame.to_wire_bytes()
+            }
+        };
         let (paid, recovered) = self.escrow.collect(self.terms, &voucher)?;
         if paid != self.receipts.len() as u64 * self.terms.unit_price || paid + recovered != 140 {
             return Err("Ledger and paid history disagree".into());
         }
+        self.pending = false;
         self.recovered = Some(recovered);
         Ok(())
     }
@@ -370,12 +447,12 @@ impl<'a> Demo<'a> {
             .enumerate()
             .map(|(i, t)| {
                 format!(
-                    r#"{{"token":{},"tick":{},"bytes":{},"sha256":"{}","ms":{}}}"#,
+                    r#"{{"token":{},"tick":{},"bytes":{},"sha256":"{}","ms":{},"setupMs":{},"responseMs":{},"verificationMs":{}}}"#,
                     t.token,
                     i + 1,
                     t.bytes,
                     hex(&t.digest),
-                    t.ms
+                    t.ms, t.setup_ms, t.response_ms, t.ms-t.setup_ms-t.response_ms
                 )
             })
             .collect::<Vec<_>>()
@@ -386,6 +463,7 @@ impl<'a> Demo<'a> {
         let paid = lease.map_or(0, |l| l.terms.unit_price * tokens.len() as u64);
         let recovered = lease.and_then(|l| l.recovered).unwrap_or(0);
         let pending = lease.is_some_and(|l| l.pending);
+        let interrupted = lease.is_some_and(|l| l.in_flight.is_some() && l.recovered.is_none());
         let error = error.map_or_else(
             || "null".to_string(),
             |e| {
@@ -398,7 +476,7 @@ impl<'a> Demo<'a> {
             },
         );
         format!(
-            r#"{{"version":"{version}","modelCommitment":"{}","outputHex":"{}","real2b":{},"projections":{},"phase":"{phase}","tier":"{:?}","pid":{pid},"paid":{paid},"recovered":{recovered},"pending":{pending},"tokens":[{rows}],"error":{error}}}"#,
+            r#"{{"version":"{version}","modelCommitment":"{}","outputHex":"{}","real2b":{},"projections":{},"phase":"{phase}","tier":"{:?}","pid":{pid},"paid":{paid},"recovered":{recovered},"pending":{pending},"interrupted":{interrupted},"tokens":[{rows}],"error":{error}}}"#,
             hex(&self.model.model_commitment()),
             hex(decoded.as_bytes()),
             model::real(),
@@ -412,7 +490,9 @@ fn main() -> Result<(), String> {
     if std::env::args().nth(1).as_deref() == Some("--worker") {
         return worker::serve();
     }
-    match (model::real(), std::env::args().nth(1).as_deref()) {
+    let mode = std::env::args().nth(1);
+    match (model::real(), mode.as_deref()) {
+        (true, Some("--registered")) => eprintln!("Checking registered Ternary Bonsai 2B file and rebuilding local scales."),
         (true, None) => eprintln!(
             "Checking Ternary Bonsai 2B and committing 97 projections. Cold setup can take several minutes."
         ),
@@ -424,8 +504,21 @@ fn main() -> Result<(), String> {
             ));
         }
     }
+    let _ = tier(); // reject a mistyped profile before costly model setup
     let model = model::load()?;
-    let committed = StapledReplayModel::commit(&model).map_err(err)?;
+    let started = Instant::now();
+    let committed = if mode.as_deref() == Some("--registered") {
+        StapledReplayModel::from_registered_commitment(&model, model::REGISTERED, 97)
+    } else {
+        StapledReplayModel::commit(&model)
+    }
+    .map_err(err)?;
+    if model::real()
+        && (committed.model_commitment() != model::REGISTERED || committed.projection_count() != 97)
+    {
+        return Err("Model registration mismatch".into());
+    }
+    eprintln!("Buyer preparation: {:.2}s", started.elapsed().as_secs_f64());
     eprintln!(
         "Bonsai layers={} projections={} commitment={}",
         model.layers.len(),

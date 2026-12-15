@@ -2221,8 +2221,18 @@ fn read_ext5(
 impl StapledInferenceBundle {
     /// Canonical binary serialization prefixed with exact 8-byte magic `b"DRGSTPL1"`.
     pub fn to_bytes(&self) -> Vec<u8> {
+        self.to_bytes_for::<false>()
+    }
+
+    /// Only the replay transport omits X and packs Y. Both forms carry
+    /// commitments to the same uncompressed field vectors.
+    pub(crate) fn to_bytes_for<const REPLAY: bool>(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(1024 + self.projections.len() * 4096);
-        out.extend_from_slice(STAPLED_BUNDLE_MAGIC);
+        out.extend_from_slice(if REPLAY {
+            crate::bonsai_engine::STAPLED_REPLAY_MAGIC
+        } else {
+            STAPLED_BUNDLE_MAGIC
+        });
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&(self.model_name.len() as u32).to_le_bytes());
         out.extend_from_slice(self.model_name.as_bytes());
@@ -2250,8 +2260,14 @@ impl StapledInferenceBundle {
             out.extend_from_slice(&p.weight_commit.root);
             out.extend_from_slice(&p.x_commit);
             out.extend_from_slice(&p.y_commit);
-            write_fp_vec(&mut out, &p.x_vec);
-            write_fp_vec(&mut out, &p.y_vec);
+            if REPLAY {
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&(p.y_vec.len() as u32).to_le_bytes());
+                crate::bonsai_engine::meter::packed_y::write(&mut out, &p.y_vec);
+            } else {
+                write_fp_vec(&mut out, &p.x_vec);
+                write_fp_vec(&mut out, &p.y_vec);
+            }
             write_ext5(&mut out, p.initial_claim);
             out.extend_from_slice(&(p.round_polys.len() as u32).to_le_bytes());
             for &(q0, q1, q2) in &p.round_polys {
@@ -2368,8 +2384,17 @@ impl StapledInferenceBundle {
 
     /// Strict canonical binary decoder rejecting bad magic, version, non-canonical limbs, or trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, StapledBundleError> {
+        Self::from_bytes_for::<false>(bytes)
+    }
+
+    pub(crate) fn from_bytes_for<const REPLAY: bool>(bytes: &[u8]) -> Result<Self, StapledBundleError> {
         let mut cur = bytes;
-        if read_bytes(&mut cur, 8)? != STAPLED_BUNDLE_MAGIC {
+        let magic = if REPLAY {
+            crate::bonsai_engine::STAPLED_REPLAY_MAGIC
+        } else {
+            STAPLED_BUNDLE_MAGIC
+        };
+        if read_bytes(&mut cur, 8)? != magic {
             return Err(StapledBundleError::BadMagicOrVersion);
         }
         let version = read_u16(&mut cur)?;
@@ -2406,8 +2431,18 @@ impl StapledInferenceBundle {
             let wc_root = read_32(&mut cur)?;
             let x_commit = read_32(&mut cur)?;
             let y_commit = read_32(&mut cur)?;
-            let x_vec = read_fp_vec(&mut cur)?;
-            let y_vec = read_fp_vec(&mut cur)?;
+            let (x_vec, y_vec) = if REPLAY {
+                if read_u32(&mut cur)? != 0 {
+                    return Err(StapledBundleError::MalformedWire("replay must omit X".into()));
+                }
+                let count = read_u32(&mut cur)? as usize;
+                if t_tok.checked_mul(rows) != Some(count) {
+                    return Err(StapledBundleError::ReplayMismatch("wrong output length".into()));
+                }
+                (Vec::new(), crate::bonsai_engine::meter::packed_y::read(&mut cur, count)?)
+            } else {
+                (read_fp_vec(&mut cur)?, read_fp_vec(&mut cur)?)
+            };
             let initial_claim = read_ext5(&mut cur)?;
             let r_len = read_u32(&mut cur)? as usize;
             if r_len > 64 {

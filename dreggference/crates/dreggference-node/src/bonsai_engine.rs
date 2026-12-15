@@ -962,7 +962,14 @@ impl BonsaiGgufModel {
 
     /// Load a complete Bonsai `PTQ1_0` GGUF (`2B`, `27B` + `blk.64` MTP, or synthetic test GGUF).
     pub fn load(path: &Path, load_tokenizer_vocab: bool) -> Result<Self, InferenceError> {
-        let mut f = BufReader::new(File::open(path)?);
+        Self::load_reader(BufReader::new(File::open(path)?), load_tokenizer_vocab)
+    }
+
+    /// Parse the exact snapshot the caller authenticated, without reopening
+    /// a path that may have changed since it was checked.
+    pub fn load_reader<R: Read + std::io::Seek>(
+        mut f: R, load_tokenizer_vocab: bool,
+    ) -> Result<Self, InferenceError> {
         let header = GgufHeader::read(&mut f)?;
         let config = header.to_bonsai_config()?;
         let algebraic = header.to_algebraic_profile(&config)?;
@@ -5512,22 +5519,33 @@ fn pack_stapled_weight(
 pub fn precommit_stapled_model_weights(
     weights: &[&BonsaiPtq1Weight],
 ) -> Result<(SharedStapledWeightCache, [u8; 32], usize), InferenceError> {
+    build_weight_cache(weights, None)
+}
+
+fn build_weight_cache(
+    weights: &[&BonsaiPtq1Weight],
+    mut rows: Option<&[u8]>,
+) -> Result<(SharedStapledWeightCache, [u8; 32], usize), InferenceError> {
     let mut map = HashMap::with_capacity(weights.len());
-    let mut entries: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> =
-        Vec::with_capacity(weights.len());
+    let mut entries = Vec::with_capacity(weights.len());
     for &w in weights {
         require_stapled_ptq1(w)?;
-        let packed = if let Some((arc, _)) = map.get(&w.name) {
-            Arc::clone(arc)
+        let wc = if let Some((_, wc)) = map.get(&w.name) {
+            *wc
         } else {
-            let p = pack_stapled_weight(w)?;
-            let wc = p.commitment();
-            let arc = Arc::new(p);
-            map.insert(w.name.clone(), (Arc::clone(&arc), wc));
-            arc
+            let mut packed = pack_stapled_weight(w)?;
+            if let Some(input) = rows.as_mut() {
+                packed.restore_akita_rows(input)
+                    .map_err(|e| engine_err(format!("invalid cached Akita rows for {}: {e}", w.name)))?;
+            }
+            let wc = packed.commitment();
+            map.insert(w.name.clone(), (Arc::new(packed), wc));
+            wc
         };
-        let wc = packed.commitment();
         entries.push((w.name.as_str(), wc));
+    }
+    if rows.is_some_and(|tail| !tail.is_empty()) {
+        return Err(engine_err("trailing Akita checkpoint bytes"));
     }
     let commit = compute_stapled_model_commitment(&entries);
     Ok((Arc::new(map), commit, entries.len()))
@@ -5563,6 +5581,9 @@ pub struct StapledBonsaiBackend<B: BonsaiProjectionBackend> {
             bonsai_model::four_russians_sumcheck::WeightCommitment,
         ),
     >,
+    // Only the funded meter requests replay-only bundles. All public
+    // constructors retain full projection witnesses for independent audit.
+    replay_only: bool,
     pending_records: Vec<StapledRecordedProjection>,
     pending_links: Vec<StapledLayerLink>,
     step_index: u64,
@@ -5594,6 +5615,7 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             max_projections,
             shared_cache: None,
             packed_cache: HashMap::new(),
+            replay_only: false,
             pending_records: Vec::new(),
             pending_links: Vec::new(),
             step_index: 0,
@@ -5606,6 +5628,13 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
             pinned_model_commitment: [0u8; 32],
             elide_scale_tables: true,
         }
+    }
+
+    /// Retain only DRGRPLY2 projections, without standalone audit records.
+    /// These bundles must go straight to `into_replay_bytes`.
+    fn for_meter(mut self) -> Self {
+        self.replay_only = true;
+        self
     }
 
     /// Construct a [`StapledBonsaiBackend`] borrowing a startup-cached [`SharedStapledWeightCache`]
@@ -5750,21 +5779,25 @@ impl<B: BonsaiProjectionBackend> StapledBonsaiBackend<B> {
         )
         .map_err(|e| engine_err(format!("prove_vrf_inverse_cdf: {e}")))?;
 
-        let records = std::mem::take(&mut self.pending_records);
+        let mut records = std::mem::take(&mut self.pending_records);
         let layer_links = std::mem::take(&mut self.pending_links);
-        let projections: Vec<StapledProjectionRecord> = records
-            .iter()
-            .map(|r| {
-                let mut proof = r.proof.clone();
-                if self.elide_scale_tables {
-                    proof.elide_scale_table();
-                }
-                StapledProjectionRecord {
-                    layer_name: r.layer_name.clone(),
-                    proof,
-                }
-            })
-            .collect();
+        let projections: Vec<StapledProjectionRecord> = if self.replay_only {
+            std::mem::take(&mut records)
+                .into_iter()
+                .map(|r| StapledProjectionRecord { layer_name: r.layer_name, proof: r.proof })
+                .collect()
+        } else {
+            records
+                .iter()
+                .map(|r| {
+                    let mut proof = r.proof.clone();
+                    if self.elide_scale_tables {
+                        proof.elide_scale_table();
+                    }
+                    StapledProjectionRecord { layer_name: r.layer_name.clone(), proof }
+                })
+                .collect()
+        };
         let pairs: Vec<(&str, bonsai_model::four_russians_sumcheck::WeightCommitment)> = projections
             .iter()
             .map(|r| (r.layer_name.as_str(), r.proof.weight_commit))
@@ -5886,6 +5919,7 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 )));
             }
             self.last_logit_scale_f32_bits = last_row_scale_bits;
+            drop((inner_out, x_i64, y_i128));
 
             let x_commit = bonsai_model::four_russians_sumcheck::commit_fp_matrix(
                 bonsai_model::four_russians_sumcheck::ACTIVATION_COMMIT_DOMAIN,
@@ -5907,10 +5941,19 @@ impl<B: BonsaiProjectionBackend> BonsaiProjectionBackend for StapledBonsaiBacken
                 self.pending_links.push(link);
             }
             tr.absorb_bytes(b"layer_name", weight.name.as_bytes());
-            let proof = bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck(
-                tr, &packed_w, wc, &x_fp, &y_fp, rows,
-            )
-            .map_err(|e| engine_err(format!("Four-Russians sumcheck prove {}: {e}", weight.name)))?;
+            let (proof, x_fp, y_fp) = if self.replay_only {
+                let proof = bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck_for_replay(
+                    tr, &packed_w, wc, &x_fp, y_fp, rows,
+                );
+                (proof, Vec::new(), Vec::new())
+            } else {
+                let proof = bonsai_model::four_russians_sumcheck::prove_matmul_sumcheck(
+                    tr, &packed_w, wc, &x_fp, &y_fp, rows,
+                );
+                (proof, x_fp, y_fp)
+            };
+            let proof = proof
+                .map_err(|e| engine_err(format!("Four-Russians sumcheck prove {}: {e}", weight.name)))?;
             self.pending_records.push(StapledRecordedProjection {
                 layer_name: weight.name.clone(),
                 weight: packed_w,
@@ -6069,6 +6112,28 @@ impl<'m> StapledReplayModel<'m> {
         })
     }
 
+    /// Reconstruct verifier tables for a locally registered model without
+    /// recomputing its Akita commitments. The caller must authenticate the
+    /// exact model file AND its prior commitment independently of the worker.
+    /// Use `commit` when registering a new model or checking the association.
+    pub fn from_registered_commitment(
+        model: &'m BonsaiGgufModel,
+        expected: [u8; 32],
+        count: usize,
+    ) -> Result<Self, InferenceError> {
+        let weights = model.worker_weights(false, true);
+        if expected == [0; 32] || count == 0 || weights.len() != count {
+            return Err(engine_err("invalid registered Bonsai commitment or projection count"));
+        }
+        let mut scale_tables = bonsai_model::four_russians_sumcheck::ScaleTables::new();
+        for weight in weights {
+            require_stapled_ptq1(weight)?;
+            scale_tables.insert_from_ptq1_0_blocks(weight.n, weight.k, &weight.raw_blocks)
+                .map_err(|e| engine_err(format!("registered scales {}: {e}", weight.name)))?;
+        }
+        Ok(Self { model, model_commitment: expected, projection_count: count, scale_tables })
+    }
+
     /// Reuse a cache this party built itself with [`precommit_stapled_model_weights`].
     pub fn from_precommitted(
         model: &'m BonsaiGgufModel,
@@ -6101,34 +6166,19 @@ impl<'m> StapledReplayModel<'m> {
     }
 }
 
-/// Open replay transport. Same payload codec as DRGSTPL1, with all x vectors empty.
+/// Open replay transport. Omit all X vectors and encode Y as exact signed blocks.
 /// The magic distinguishes it from a self-contained projection proof.
-pub const STAPLED_REPLAY_MAGIC: &[u8; 8] = b"DRGRPLY1";
+pub const STAPLED_REPLAY_MAGIC: &[u8; 8] = b"DRGRPLY2";
 
 impl StapledInferenceBundle {
     /// Consume a full bundle, retaining the input commitments, proofs and public outputs.
     /// Only [`StapledReplayVerifier::verify_next_replay_bytes`] can verify this transport.
-    pub fn into_replay_bytes(mut self) -> Vec<u8> {
-        for rec in &mut self.projections {
-            rec.proof.x_vec = Vec::new();
-        }
-        let mut bytes = self.to_bytes();
-        bytes[..8].copy_from_slice(STAPLED_REPLAY_MAGIC);
-        bytes
+    pub fn into_replay_bytes(self) -> Vec<u8> {
+        self.to_bytes_for::<true>()
     }
 
-    fn decode_replay_bytes(mut bytes: Vec<u8>) -> Result<Self, StapledBundleError> {
-        if !bytes.starts_with(STAPLED_REPLAY_MAGIC) {
-            return Err(StapledBundleError::BadMagicOrVersion);
-        }
-        bytes[..8].copy_from_slice(STAPLED_BUNDLE_MAGIC);
-        let bundle = Self::from_bytes(&bytes)?;
-        if bundle.projections.iter().any(|rec| !rec.proof.x_vec.is_empty()) {
-            return Err(StapledBundleError::MalformedWire(
-                "DRGRPLY1 must omit every projection input".into(),
-            ));
-        }
-        Ok(bundle)
+    fn decode_replay_bytes(bytes: Vec<u8>) -> Result<Self, StapledBundleError> {
+        Self::from_bytes_for::<true>(&bytes)
     }
 }
 
@@ -6287,7 +6337,7 @@ impl<'a> StapledReplayVerifier<'a> {
         )
     }
 
-    /// Verify a DRGRPLY1 bundle in one portable pass, deriving every x from local state
+    /// Verify a DRGRPLY2 bundle in one portable pass, deriving every x from local state
     /// and the supplied y values. Those outputs remain provisional until *all* the
     /// original projection, draw and scale checks succeed. Discard the verifier on failure.
     pub fn verify_next_replay_bytes(
@@ -11066,19 +11116,18 @@ struct ForwardTokenOutput {
     checkpoint: Option<BonsaiSpecStepCheckpoint>,
 }
 
-/// Single-source trunk forward engine shared by sequential, verifiable whole-token, and
-/// speculative MTP multi-token execution.
-#[allow(clippy::too_many_arguments)]
-fn forward_tokens_impl<B: BonsaiProjectionBackend>(
+/// Shared state transition for live generation and recovery of a paid
+/// prefix. Only live callers consume the hidden outputs and request an
+/// activation transcript or a speculative checkpoint.
+fn forward_trunk<B: BonsaiProjectionBackend>(
     model: &BonsaiGgufModel,
     backend: &mut B,
     state: &mut BonsaiModelState,
     token_ids: &[u32],
-    stream_lm_head: bool,
-    local_lm_quant: Option<(ScaleQuantMode, u8)>,
     math: TokenMathMode,
     speculative: bool,
-) -> Result<ForwardTokenOutput, InferenceError> {
+    mut transcript: Option<&mut blake3::Hasher>,
+) -> Result<(Vec<f32>, Vec<LayerSpecTrace>), InferenceError> {
     if token_ids.is_empty() {
         let fn_name = if speculative {
             "forward_tokens_speculative"
@@ -11091,23 +11140,10 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
         return Err(engine_err("model / state layer count mismatch"));
     }
     let rows = token_ids.len();
-    let d = model.config.hidden_size;
     let pos0 = state.pos;
-    let mut transcript = match math {
-        TokenMathMode::Portable => {
-            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/activations/v1");
-            h.update(&(token_ids.len() as u64).to_le_bytes());
-            for &id in token_ids {
-                h.update(&id.to_le_bytes());
-            }
-            Some(h)
-        }
-        TokenMathMode::Platform => None,
-    };
-
     backend.begin_step(rows)?;
     let mut x = model.embed(token_ids)?;
-    if let Some(h) = transcript.as_mut() {
+    if let Some(h) = transcript.as_deref_mut() {
         hash_f32_row(h, &x);
     }
 
@@ -11135,7 +11171,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
                 if speculative {
                     layer_traces.push(trace_slot.expect("layer trace recorded in speculative mode"));
                 }
-                if let Some(h) = transcript.as_mut() {
+                if let Some(h) = transcript.as_deref_mut() {
                     hash_f32_row(h, &x);
                 }
             }
@@ -11159,7 +11195,40 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
         }
     }
     state.pos += rows;
+    Ok((x, layer_traces))
+}
 
+/// Single-source trunk forward engine shared by sequential, verifiable whole-token, and
+/// speculative MTP multi-token execution.
+#[allow(clippy::too_many_arguments)]
+fn forward_tokens_impl<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    math: TokenMathMode,
+    speculative: bool,
+) -> Result<ForwardTokenOutput, InferenceError> {
+    let rows = token_ids.len();
+    let d = model.config.hidden_size;
+    let pos0 = state.pos;
+    let mut transcript = match math {
+        TokenMathMode::Portable => {
+            let mut h = blake3::Hasher::new_derive_key("dreggference/verifiable-token/activations/v1");
+            h.update(&(token_ids.len() as u64).to_le_bytes());
+            for &id in token_ids {
+                h.update(&id.to_le_bytes());
+            }
+            Some(h)
+        }
+        TokenMathMode::Platform => None,
+    };
+
+    let (x, layer_traces) = forward_trunk(
+        model, backend, state, token_ids, math, speculative, transcript.as_mut(),
+    )?;
     if speculative {
         let checkpoint = BonsaiSpecStepCheckpoint {
             prev_pos: pos0,
@@ -16962,7 +17031,7 @@ pub(crate) mod tests {
         let mut compact = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
         for (step, (bundle, verdict)) in [(&b0, v0), (&b1, v1)].into_iter().enumerate() {
             let bytes = bundle.clone().into_replay_bytes();
-            eprintln!("step {step} DRGSTPL1={} DRGRPLY1={}", bundle.to_bytes().len(), bytes.len());
+            eprintln!("step {step} DRGSTPL1={} DRGRPLY2={}", bundle.to_bytes().len(), bytes.len());
             let got = compact
                 .verify_next_replay_bytes(bytes, client_nonce, server_commits[step], step as u64, temp)
                 .unwrap();
@@ -17208,8 +17277,15 @@ pub(crate) mod tests {
         let full = honest.to_bytes();
         let wire = honest.clone().into_replay_bytes();
         let omitted = honest.projections.iter().map(|p| p.proof.x_vec.len() * 8).sum::<usize>();
-        eprintln!("one layer DRGSTPL1={} DRGRPLY1={} saved={omitted}", full.len(), wire.len());
-        assert_eq!(full.len() - wire.len(), omitted);
+        let census = meter::census::ReplayCensus::measure(&honest);
+        assert_eq!(full.len() - omitted, census.raw_wire_bytes());
+        assert_eq!(wire.len(), census.wire_bytes());
+        assert_eq!(meter::census::ReplayCensus::from_wire(wire.clone()).unwrap(), census);
+        assert!(census.saved_bytes() > 0);
+        eprintln!("one layer DRGSTPL1={} omitted_x={omitted} {}", full.len(), census.report());
+        let mut old = wire.clone();
+        old[..8].copy_from_slice(b"DRGRPLY1");
+        assert!(StapledInferenceBundle::decode_replay_bytes(old).is_err());
         assert!(StapledInferenceBundle::from_bytes(&wire).is_err());
         let mut mislabeled = full.clone();
         mislabeled[..8].copy_from_slice(STAPLED_REPLAY_MAGIC);

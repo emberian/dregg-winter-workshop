@@ -1,4 +1,4 @@
-//! Restart at a paid step boundary. The upper bound of 16 steps keeps the
+//! Restart at a paid step boundary. The upper bound of 16 steps per lease keeps the
 //! accepted token prefix small. Rebuild the portable model state locally,
 //! never trusting a worker-supplied cache or saving an unused payment word.
 use std::path::Path;
@@ -9,7 +9,7 @@ use super::super::{
     InferenceError, SeedSource, ShieldedPayWordVerifier, StapledReplayModel, StapledReplayVerifier,
     StapledStepChain, TabTickFrame, TabTickSession,
 };
-use super::{journal::Journal, replay, VrfServerCommitment};
+use super::{handoff::GenerationHandoff, journal::Journal, replay, VrfServerCommitment};
 use dreggference_wire::{
     pool5_payword::{
         payword_chan_domain, Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
@@ -21,7 +21,7 @@ use dreggference_wire::{
 type Digest = [u8; 32];
 type Pending = Option<(VrfServerCommitment, Digest)>;
 
-// salt | last response digest | last frame (zero initially) | tokens LE | optional (commit, nonce) | MAC.
+// salt | last response digest | last frame (zero initially) | local tokens LE | optional continuation digest | optional (commit, nonce) | MAC.
 // Journal adds its own checksum, also usable for redelivery without custody.
 const HEADER: usize = 64 + FRAME;
 const MAC: usize = 32;
@@ -33,6 +33,7 @@ struct Checkpoint {
     digest: Digest,
     frame: [u8; FRAME],
     tokens: Vec<u32>,
+    continuation: Option<Digest>,
 }
 
 impl Checkpoint {
@@ -49,6 +50,9 @@ impl Checkpoint {
         body.extend_from_slice(&self.frame);
         for token in &self.tokens {
             body.extend_from_slice(&token.to_le_bytes());
+        }
+        if let Some(pin) = self.continuation {
+            body.extend_from_slice(&pin);
         }
         if let Some((commit, nonce)) = pending {
             body.extend_from_slice(&commit.0);
@@ -76,9 +80,17 @@ impl Checkpoint {
             frame.tick as usize
         };
         let end = HEADER + 4 * count;
-        let pending = match data.get(end..data.len() - MAC) {
-            Some([]) => None,
-            Some(pair) if pair.len() == 64 && count < limit as usize => Some((
+        let extra = data
+            .get(end..data.len() - MAC)
+            .ok_or_else(|| engine_err("short client token history"))?;
+        // Exactly one 32-byte grant and/or one 64-byte pending request.
+        let (continuation, request) = match extra.len() {
+            32 | 96 => (Some(extra[..32].try_into().unwrap()), &extra[32..]),
+            _ => (None, extra),
+        };
+        let pending = match request {
+            [] => None,
+            pair if pair.len() == 64 && count < limit as usize => Some((
                 VrfServerCommitment(pair[..32].try_into().unwrap()),
                 pair[32..].try_into().unwrap(),
             )),
@@ -94,6 +106,7 @@ impl Checkpoint {
                 digest: data[32..64].try_into().unwrap(),
                 frame,
                 tokens,
+                continuation,
             },
             pending,
         ))
@@ -121,6 +134,7 @@ pub struct InferenceMeter<'a> {
     pub(super) channel: TabTickSession,
     outbox: Journal,
     checkpoint: Checkpoint,
+    inherited: Vec<u32>,
     mac_key: Zeroizing<Digest>,
     failed: bool,
     pub(super) model_plan: Digest,
@@ -151,6 +165,7 @@ impl<'a> InferenceMeter<'a> {
             digest: [0; 32],
             frame: [0; FRAME],
             tokens: Vec::new(),
+            continuation: None,
         };
         let (replay, channel, model_plan, mac_key) = Self::initialize(
             model,
@@ -178,6 +193,7 @@ impl<'a> InferenceMeter<'a> {
             outbox,
             mac_key,
             checkpoint,
+            inherited: Vec::new(),
             replay,
             channel,
             temperature_q16,
@@ -204,6 +220,70 @@ impl<'a> InferenceMeter<'a> {
         expected_digest: Digest,
         expected_pending: Option<Digest>,
     ) -> Result<Self, InferenceError> {
+        Self::resume_with_prefix(
+            model,
+            config,
+            prompt,
+            temperature_q16,
+            scope,
+            terms,
+            outbox,
+            custody,
+            expected_tick,
+            expected_digest,
+            expected_pending,
+            None,
+        )
+    }
+
+    /// Reopen a successor lease. Supply the same independently authenticated
+    /// packet as at the handoff. The expected tick remains lease-local.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_handoff(
+        model: &'a StapledReplayModel<'a>,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        outbox: &Path,
+        custody: &Digest,
+        expected_tick: u32,
+        expected_digest: Digest,
+        expected_pending: Option<Digest>,
+        handoff: &GenerationHandoff,
+    ) -> Result<Self, InferenceError> {
+        Self::resume_with_prefix(
+            model,
+            config,
+            prompt,
+            temperature_q16,
+            scope,
+            terms,
+            outbox,
+            custody,
+            expected_tick,
+            expected_digest,
+            expected_pending,
+            Some(handoff),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resume_with_prefix(
+        model: &'a StapledReplayModel<'a>,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        outbox: &Path,
+        custody: &Digest,
+        expected_tick: u32,
+        expected_digest: Digest,
+        expected_pending: Option<Digest>,
+        handoff: Option<&GenerationHandoff>,
+    ) -> Result<Self, InferenceError> {
         let outbox = Journal::lock(outbox, ROLE, &scope, &terms.app_tag())?;
         let data = outbox.read()?;
         let (checkpoint, pending) = Checkpoint::decode(&data, terms.max_ticks)?;
@@ -224,6 +304,7 @@ impl<'a> InferenceMeter<'a> {
         let (body, tag) = data.split_at(data.len() - MAC);
         if blake3::keyed_hash(&mac_key, body) != blake3::Hash::from_bytes(tag.try_into().unwrap())
             || channel.shielded_terms() != Some(&terms)
+            || checkpoint.continuation != handoff.map(GenerationHandoff::digest)
             || expected_tick as usize != checkpoint.tokens.len()
             || expected_digest != checkpoint.digest
             || expected_pending != pending.map(|(_, nonce)| nonce)
@@ -244,15 +325,27 @@ impl<'a> InferenceMeter<'a> {
                 "restored payment does not match accepted prefix",
             ));
         }
-        if !checkpoint.tokens.is_empty() {
+        let inherited = if let Some(h) = handoff {
+            if !h.targets(&terms, scope)
+                || !h.matches_job(model_plan, replay.chain().prompt_digest(), temperature_q16)
+            {
+                return Err(engine_err("wrong successor or inherited job"));
+            }
+            h.tokens().to_vec()
+        } else {
+            Vec::new()
+        };
+        if !checkpoint.tokens.is_empty() || !inherited.is_empty() {
+            let history = [inherited.as_slice(), &checkpoint.tokens].concat();
             (replay.state, replay.pending_input, replay.chain) =
-                replay::rebuild(model.model, config, prompt, &checkpoint.tokens)?;
+                replay::rebuild(model.model, config, prompt, &history)?;
         }
         Ok(Self {
             model_plan,
             outbox,
             mac_key,
             checkpoint,
+            inherited,
             replay,
             channel,
             temperature_q16,
@@ -327,6 +420,57 @@ impl<'a> InferenceMeter<'a> {
         Ok((replay, channel, model_plan, mac_key))
     }
 
+    pub fn plan_digest(&self) -> Digest {
+        self.model_plan
+    }
+
+    pub fn handoff_digest(&self) -> Option<Digest> {
+        self.checkpoint.continuation
+    }
+
+    pub fn inherited_tokens(&self) -> &[u32] {
+        &self.inherited
+    }
+
+    pub(super) fn transfer_into(
+        mut self,
+        target: &mut InferenceMeter<'_>,
+        request: &[u8; 48],
+    ) -> Result<GenerationHandoff, InferenceError> {
+        if self.failed
+            || self.pending.is_some()
+            || self.released() == 0
+            || target.failed
+            || target.pending.is_some()
+            || target.released() != 0
+            || target.handoff_digest().is_some()
+        {
+            return Err(engine_err(
+                "handoff requires a paid boundary and unused successor",
+            ));
+        }
+        let prefix = [self.inherited_tokens(), self.tokens()].concat();
+        let packet = GenerationHandoff::issue(&self, target, request, prefix)?;
+        // Tombstone the donor. The new link targets only the successor,
+        // so neither a plain resume nor a resume with this grant can spend
+        // another donor tick. Its last payment is still redeliverable.
+        let pin = Some(packet.digest());
+        self.checkpoint.continuation = pin;
+        self.checkpoint
+            .save(&self.outbox, &self.mac_key, None, false)?;
+        target.failed = true;
+        target.checkpoint.continuation = pin;
+        target
+            .checkpoint
+            .save(&target.outbox, &target.mac_key, None, false)?;
+        target.inherited = packet.tokens().to_vec();
+        target.replay.state = self.replay.state;
+        target.replay.pending_input = self.replay.pending_input;
+        target.replay.chain = self.replay.chain;
+        target.failed = false;
+        Ok(packet)
+    }
+
     pub fn terms(&self) -> &Pool5PayWordChannelTerms {
         self.channel.shielded_terms().expect("always Pool5")
     }
@@ -356,6 +500,7 @@ impl<'a> InferenceMeter<'a> {
         if self.failed
             || self.pending.is_some()
             || self.channel.remaining_ticks() == 0
+            || self.chain().steps_taken() >= super::handoff::MAX_GENERATION_STEPS as u64
             || slot >= self.terms().expiry_slot
         {
             return Err(engine_err("pending response, exhausted or expired channel"));
@@ -383,13 +528,13 @@ impl<'a> InferenceMeter<'a> {
         Ok(())
     }
 
-    /// Return only the replayed token and its cumulative payment. A failed
-    /// replay may poison the forward state. Stop this generation on error.
-    pub(super) fn accept(
+    /// Replay may mutate the forward state. Leave the durable snapshot at
+    /// the pending challenge until the controller has accepted the result.
+    pub(super) fn verify_response(
         &mut self,
         response: Vec<u8>,
         slot: u64,
-    ) -> Result<(u32, TabTickFrame), InferenceError> {
+    ) -> Result<super::super::StapledVerdict, InferenceError> {
         if self.failed || slot >= self.terms().expiry_slot {
             return Err(engine_err("failed or expired channel"));
         }
@@ -398,17 +543,22 @@ impl<'a> InferenceMeter<'a> {
             .take()
             .ok_or_else(|| engine_err("unsolicited response"))?;
         self.failed = true;
-        let digest = sha256(&[&response]);
-        let verdict = self
-            .replay
-            .verify_next_replay_bytes(
-                response,
-                nonce,
-                commit,
-                self.released().into(),
-                self.temperature_q16,
-            )
-            .map_err(|e| engine_err(e.to_string()))?;
+        let global_step = self.chain().steps_taken();
+        self.replay
+            .verify_next_replay_bytes(response, nonce, commit, global_step, self.temperature_q16)
+            .map_err(|e| engine_err(e.to_string()))
+    }
+
+    /// The only payment write. If it fails, recover from the last complete
+    /// snapshot and the authoritative callback, never this advanced cursor.
+    pub(super) fn pay_confirmed(
+        &mut self,
+        verdict: super::super::StapledVerdict,
+        digest: Digest,
+    ) -> Result<(u32, TabTickFrame), InferenceError> {
+        if verdict.step_index() != self.inherited.len() as u64 + u64::from(self.released()) {
+            return Err(engine_err("payment cursor differs from verified step"));
+        }
         let frame = self.channel.release_stapled_verified_tick(&verdict)?;
         let token = verdict.selected_token();
         let mut next = self.checkpoint.clone();
@@ -430,6 +580,32 @@ impl<'a> InferenceMeter<'a> {
         terms: Pool5PayWordChannelTerms,
         response: &[u8],
     ) -> Result<(u32, TabTickFrame), InferenceError> {
+        Self::saved_payment(path, scope, terms)?.redeliver(response)
+    }
+
+    /// Re-send the last already issued frame if the worker lost its copy.
+    /// Supply the latest tick and digest from the authoritative controller.
+    /// This never advances the chain and grants no settlement authority.
+    pub fn recover_confirmed_frame(
+        path: &Path,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+        tick: u32,
+        digest: Digest,
+    ) -> Result<TabTickFrame, InferenceError> {
+        let checkpoint = Self::saved_payment(path, scope, terms)?;
+        if checkpoint.digest != digest || checkpoint.tokens.len() != tick as usize {
+            return Err(engine_err("payment does not match controller receipt"));
+        }
+        TabTickFrame::from_wire_bytes(&checkpoint.frame)
+            .map_err(|_| engine_err("bad payment frame"))
+    }
+
+    fn saved_payment(
+        path: &Path,
+        scope: Digest,
+        terms: Pool5PayWordChannelTerms,
+    ) -> Result<Checkpoint, InferenceError> {
         let journal = Journal::lock(path, ROLE, &scope, &terms.app_tag())?;
         let (checkpoint, _) = Checkpoint::decode(&journal.read()?, terms.max_ticks)?;
         let mut verifier = ShieldedPayWordVerifier::new(terms, scope, terms.max_ticks as u32)
@@ -437,7 +613,7 @@ impl<'a> InferenceMeter<'a> {
         verifier
             .verify_wire_tick(&checkpoint.frame)
             .map_err(|_| engine_err("bad saved payment"))?;
-        checkpoint.redeliver(response)
+        Ok(checkpoint)
     }
 
     /// Live retries use only the last durably accepted payment.

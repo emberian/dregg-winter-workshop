@@ -1,10 +1,17 @@
 //! Funded inference with restartable, independently verified token generation.
 //! The client authenticates its own acceptance history. The worker can settle
 //! the last frame without keeping weights or model state online.
+pub mod census;
 mod client_resume;
+mod handoff;
+pub use handoff::GenerationHandoff;
+pub mod audit;
 mod journal;
+pub(crate) mod packed_y;
 mod policy;
 mod replay;
+pub use replay::model_plan;
+mod weight_cache;
 mod worker_resume;
 
 use super::{engine_err, InferenceError, TabTickFrame};

@@ -17,6 +17,8 @@ pub mod pool_tab;
 pub mod pq_receipt;
 pub mod pq_tab;
 pub mod preflight;
+pub mod provider_market;
+pub mod service_watch;
 pub mod scan_slash;
 pub mod spine_vault;
 pub mod uniform_memo;

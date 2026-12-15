@@ -151,6 +151,45 @@ pub fn serve<'a>(
             PowercallStatus::Pending
         );
         policy.registry = &registry;
+        if i == 0 && step == 1 {
+            // Keep the first payment and the pending challenge, but make
+            // atomic replacement of the outbox fail after host confirmation.
+            let path = dir.join("client0");
+            let saved = dir.join("before-confirmation");
+            std::fs::rename(&path, &saved).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert!(policy.fulfill(&mut client, &call, bytes.clone()).is_err());
+            assert_eq!(policy.checkpoint(&call).unwrap(), (step + 1, digest));
+            assert_eq!(client.released(), step);
+            assert!(client.last_payment(&bytes).is_err());
+            drop(client);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(saved, &path).unwrap();
+            // Neither the on-disk outbox nor the worker has advanced.
+            assert!(InferenceMeter::recover_payment(&path, scope, terms, &bytes).is_err());
+            assert_eq!(worker.voucher().tick, step);
+            client = InferenceMeter::resume(
+                committed,
+                &cfg,
+                prompt,
+                TEMP,
+                scope,
+                terms,
+                &path,
+                &CUSTODY,
+                pin.0,
+                pin.1,
+                Some(nonce),
+            )
+            .unwrap();
+            let mut changed = bytes.clone();
+            changed[100] ^= 1;
+            assert!(policy.fulfill(&mut client, &call, changed).is_err());
+            policy.registry = &revoked;
+            assert!(policy.fulfill(&mut client, &call, bytes.clone()).is_err());
+            policy.registry = &registry;
+            assert_eq!(client.released(), step);
+        }
         let (token, frame) = policy.fulfill(&mut client, &call, bytes.clone()).unwrap();
         assert!(policy.lair.soons.get(call.id()).unwrap().is_resolved());
         assert!(matches!(
@@ -182,7 +221,7 @@ pub fn serve<'a>(
             assert!(worker.pending_response().is_err());
         }
         eprintln!(
-            "worker {i} DRGRPLY1 {} B sha256={} token={token} tick={}",
+            "worker {i} DRGRPLY2 {} B sha256={} token={token} tick={}",
             bytes.len(),
             digest
                 .iter()

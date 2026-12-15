@@ -1,5 +1,7 @@
 # Buying Bonsai inference with auction change
 
+For confirmed native wallet admission see [paid inference](paid-inference-cli.md). For the difference between encrypted matrix answers and whole-token replay see the [protocol map](inference-protocol-paths.md). The examples below use an in-memory Pool5 host and test wallets even when the registered 2B file is present.
+
 ## Try the local market
 
 ```sh
@@ -7,7 +9,7 @@ export DREGG_BONSAI_2B_GGUF="$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-sdk --example funded_inference
 ```
 
-The [loader](../../dreggference/crates/dreggference-sdk/examples/funded_inference/model.rs) checks the 429,183,456-byte GGUF on both sides against SHA-256 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`, the 24-layer, 2048-wide configuration and the vocabulary for “The capital of France is”. The buyer prepares 97 projection commitments including the language model head before serving the page. Cold setup takes minutes. The worker prepares its own cache on the first offer and again after a restart.
+The [loader](../../dreggference/crates/dreggference-sdk/examples/funded_inference/model.rs) checks the 429,183,456-byte GGUF on both sides against SHA-256 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`, the 24-layer, 2048-wide configuration and the vocabulary for “The capital of France is”. The buyer prepares 97 projection commitments including the language model head before serving the page. Cold setup takes minutes. The worker prepares its own row cache and checks its aggregate root on reload. Pass `-- --registered` to reuse the pinned buyer commitment and reconstruct local scales. Both modes check model identity.
 
 **The worker sees the prompt.** This example uses cleartext verified replay with sampled output. The [confidential 2B benchmark](../../dreggference/README.md) uses a separate encrypted backend and a local head. Everyday80 selects the pool proof tier here. The replay weight commitments use Standard128 Akita.
 
@@ -30,12 +32,17 @@ After building, `python3 scripts/check-funded-inference.py` exercises the browse
 
 ## What is auctioned
 
-The buyer funds a fixed-price lease with change from a goods auction. A [separate simulation](token-auction.rs) reopens bidding for each short lot of future passes. It compares a posted price, lowest ask and a policy that prices moving a generation to another worker. An offer must predict completion of the whole lot strictly before expiry. These tests use modeled asks, readiness, throughput and handoff costs. The live example has no competing inference offers. A worker taking over an ongoing generation would need authorized state or enough input to replay the prefix.
+The browser funds one fixed-price lease. The [multi-provider exercise](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) takes three signed offers, funds two leases from the same auction and moves a single generation across providers. Fixture signing keys provide reproducible identities. The test assumes the buyer knows which keys to trust.
 
 ```sh
-rustc --edition=2021 --test docs/notes/token-auction.rs -o /tmp/token-auction
-/tmp/token-auction --nocapture
+env -u DREGG_BONSAI_2B_GGUF DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-sdk --example service_network -- --synthetic
 ```
+
+In both Everyday80 and Standard128 runs, A exited after two tokens. B accepted a 180-byte continuation, started at zero billable ticks, produced the third token and restarted before the fourth. A replacement watcher reconciled a lost settlement reply against the spent channel. Workers recovered 4 each and the buyer recovered 132 including change. With one worker idle the buyer recovered 136 and with both idle 140.
+
+A fresh audit process replayed four responses against separately supplied job and payout expectations. It rejected redistributing the same overall payment to different leases. The auditor needs the prompt and responses. The continuation depends on the retained controller and independently expected prefix. Neither authenticates a remote operator by itself. The [pricing simulation](token-auction.rs) remains separate.
+
+To reproduce a mid-proof interruption run `python3 scripts/check-funded-inference.py --synthetic --interrupt`. The challenge can survive despite a zero paid frontier. Resume must finish that request once. To measure controller and worker separately run `python3 scripts/measure-funded-inference.py --synthetic --single`. Omit `--synthetic` and set the registered model path to measure the 2B instead.
 
 ## Two workers and a shared cap
 
@@ -51,7 +58,7 @@ Pool5 defaults to Everyday80. Set `DREGG_AUCTION_TIER=Standard128` for the stron
 
 The buyer and each worker separately construct the engine's four-layer PTQ1_0 test model. Each worker handles a distinct prompt. One tick buys one sampled token, including every projection through the language model head. The first pass consumes the prompt and each later pass consumes the preceding selected token. These are independent local generations with synthetic weights. The second crosses a process boundary after tick two.
 
-The [client and worker meters](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter.rs) exchange a server commitment, a fresh channel-specific challenge, compact DRGRPLY1 bytes and a cumulative DTIK0001 payment. The client derives the input to each projection from its own forward state. It checks the model commitment, projection proofs, scales, step chain and sampling against its own expectations. Only whole-pass replay releases a preimage. A worker that proves a different continuation or repeats an old response earns nothing. The worker waits for a valid payment before offering another step.
+The [client and worker meters](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter.rs) exchange a server commitment, a fresh channel-specific challenge, compact DRGRPLY2 bytes and a cumulative DTIK0001 payment. The client derives the input to each projection from its own forward state. It checks the model commitment, projection proofs, scales, step chain and sampling against its own expectations. Only whole-pass replay releases a preimage. A worker that proves a different continuation or repeats an old response earns nothing. The worker waits for a valid payment before offering another step.
 
 The challenge links this exchange to the channel for the client. The settlement circuit sees the PayWord authorization. It does not adjudicate inference, guarantee fair exchange of the last response or authenticate a remote machine. A service transport must pin the worker and funding snapshot. The printed hashes identify responses for local inspection and cannot replace the proof bytes.
 
@@ -84,16 +91,18 @@ The controller must retain in-flight calls. Its callback and the journal are sep
 
 ## A measured run
 
-The December 15 restart run used a 264,792-byte Everyday80 funding proof. Its six paid responses totaled 6,691,095 bytes. Each tick released two quote. The Standard128 control used a 580,240-byte funding proof.
+The December 15 four-layer restart run used 6,082,207 response bytes across six accepted ticks. Encoding those same responses with the previous format would take 6,692,247 bytes. Each tick released two quote. The new encoding packs bounded projection outputs and rejects noncanonical encodings.
 
 | Worker | Tick | Token | Response bytes | SHA-256 prefix |
 | --- | ---: | ---: | ---: | --- |
-| A | 1 | 61 | 1,101,785 | `e56deea724236a37` |
-| A | 2 | 32 | 1,021,910 | `10802b022769dfba` |
-| B | 1 | 47 | 1,501,119 | `3e5eadf6a66c1745` |
-| B | 2 | 47 | 1,022,025 | `2771b4546d08eb94` |
-| B | 3 | 34 | 1,022,257 | `161cda6184f2eb92` |
-| B | 4 | 34 | 1,021,999 | `7082a379d38aac26` |
+| A | 1 | 10 | 1,007,899 | `c05b9e3b8f5b6cfa` |
+| A | 2 | 34 | 975,387 | `7c7ff1aaaa5119ce` |
+| B | 1 | 22 | 1,173,293 | `f2ccce118197468e` |
+| B | 2 | 17 | 975,272 | `bc1b1e884a370727` |
+| B | 3 | 40 | 975,118 | `1bf3e6897a1b3bf2` |
+| B | 4 | 40 | 975,238 | `68a2354c09d65dc0` |
+
+On a separate Standard128 synthetic tile with 2²⁴ coefficients, [packed Bonsai](../../dsig-v2/crates/dsig-lattice-pcs/examples/packed_bonsai.rs) reduced retained vector payload from 286,831,072 to 5,633,504 bytes. Dense and packed proofs matched at 98,379 bytes. A single commit measurement fell from 2.61 to 1.57 seconds. These figures describe one kernel. Whole-model performance includes cold setup, forward computation, proof generation and independent replay.
 
 ## Who can leave
 

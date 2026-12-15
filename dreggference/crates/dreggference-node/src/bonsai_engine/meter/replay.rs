@@ -2,16 +2,16 @@
 //! prefix. This is local computation only. It neither samples nor pays.
 
 use super::super::{
-    engine_err, forward_tokens_verifiable, pack_stapled_weight, precommit_stapled_model_weights,
+    engine_err, forward_trunk, pack_stapled_weight, precommit_stapled_model_weights,
     require_stapled_ptq1, stapled_projection, stapled_prompt_digest_for_tokens, BonsaiGgufModel,
     BonsaiMixerWeights, BonsaiModelState, BonsaiProjStats, BonsaiProjectionBackend,
     BonsaiPtq1Weight, BonsaiRunConfig, InferenceError, ScaleQuantMode, SharedStapledWeightCache,
-    StapledReplayModel, StapledStepChain, VerifiableTokenMode,
+    StapledReplayModel, StapledStepChain, TokenMathMode, VerifiableTokenMode,
 };
+use super::handoff::MAX_GENERATION_STEPS;
 use bonsai_model::four_russians_sumcheck::{fp_from_i128, fp_to_centered_i64};
-use dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS;
 
-fn fingerprint(
+pub(super) fn fingerprint(
     model: &BonsaiGgufModel,
     config: &BonsaiRunConfig,
     commitment: &[u8; 32],
@@ -41,7 +41,7 @@ fn fingerprint(
     h.finalize().into()
 }
 
-pub(super) fn model_plan(model: &StapledReplayModel<'_>, config: &BonsaiRunConfig) -> [u8; 32] {
+pub fn model_plan(model: &StapledReplayModel<'_>, config: &BonsaiRunConfig) -> [u8; 32] {
     fingerprint(model.model, config, &model.model_commitment())
 }
 
@@ -60,8 +60,19 @@ pub(super) fn prepare_worker(
 }
 
 struct LocalProjections<'a> {
+    projections: usize,
     act_bits: u8,
     cache: Option<&'a SharedStapledWeightCache>,
+}
+
+impl<'a> LocalProjections<'a> {
+    fn new(config: &BonsaiRunConfig, cache: Option<&'a SharedStapledWeightCache>) -> Self {
+        Self {
+            projections: 0,
+            act_bits: config.act_bits,
+            cache,
+        }
+    }
 }
 
 impl BonsaiProjectionBackend for LocalProjections<'_> {
@@ -98,11 +109,15 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
         {
             return Err(engine_err("projection exceeds centered field range"));
         }
+        self.projections += 1;
         Ok(projection.proved_out)
     }
 
     fn stats(&self) -> BonsaiProjStats {
-        BonsaiProjStats::default()
+        BonsaiProjStats {
+            projections: self.projections,
+            ..Default::default()
+        }
     }
 }
 
@@ -114,7 +129,13 @@ pub(super) fn rebuild(
     prompt: &[u32],
     accepted: &[u32],
 ) -> Result<Restored, InferenceError> {
-    restore(model, config, prompt, accepted, None)
+    restore(
+        model,
+        config,
+        prompt,
+        accepted,
+        &mut LocalProjections::new(config, None),
+    )
 }
 
 pub(super) fn rebuild_cached(
@@ -124,7 +145,13 @@ pub(super) fn rebuild_cached(
     accepted: &[u32],
     cache: &SharedStapledWeightCache,
 ) -> Result<Restored, InferenceError> {
-    restore(model, config, prompt, accepted, Some(cache))
+    restore(
+        model,
+        config,
+        prompt,
+        accepted,
+        &mut LocalProjections::new(config, Some(cache)),
+    )
 }
 
 fn restore(
@@ -132,10 +159,10 @@ fn restore(
     config: &BonsaiRunConfig,
     prompt: &[u32],
     accepted: &[u32],
-    cache: Option<&SharedStapledWeightCache>,
+    backend: &mut LocalProjections<'_>,
 ) -> Result<Restored, InferenceError> {
     if prompt.is_empty()
-        || accepted.len() > POOL5_PAYWORD_DEFAULT_MAX_STEPS
+        || accepted.len() > MAX_GENERATION_STEPS
         || prompt
             .iter()
             .chain(accepted)
@@ -145,21 +172,19 @@ fn restore(
     }
     let mut state = BonsaiModelState::new_for_model(model, config.try_chunk_buf_config()?);
     let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(prompt));
-    let mut backend = LocalProjections {
-        act_bits: config.act_bits,
-        cache,
-    };
     // Step zero consumes the whole prompt. Each following pass consumes
     // only the previous draw. Keep the newest draw pending for the next pass.
     let mut pending = prompt;
     for (step, token) in accepted.iter().enumerate() {
-        forward_tokens_verifiable(
+        // These draws have already been verified. The vocabulary projection
+        // and transcript digests are readouts with no effect on the trunk.
+        forward_trunk(
             model,
-            &mut backend,
+            backend,
             &mut state,
             pending,
-            VerifiableTokenMode::ChunkBuf,
-            true,
+            TokenMathMode::Portable,
+            false,
             None,
         )?;
         chain.advance(step as u64, *token);
@@ -167,3 +192,68 @@ fn restore(
     }
     Ok((state, pending.to_vec(), chain))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bonsai_engine::{fixtures::synth_bonsai_model, forward_tokens_verifiable};
+
+    #[test]
+    fn state_only_restores_paid_prefix() {
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let config = BonsaiRunConfig {
+            chunk_w: 8,
+            ..Default::default()
+        };
+        // Prefill seven rows, cross a ChunkBuf boundary on decode, then
+        // continue past it. The last draw must still be pending.
+        let prompt = [1, 2, 3, 4, 5, 6, 7];
+        let accepted = [8, 9, 10];
+        let mut live = BonsaiModelState::new_for_model(&model, config.chunk_buf_config());
+        let mut full = LocalProjections::new(&config, None);
+        let mut chain = StapledStepChain::new(stapled_prompt_digest_for_tokens(&prompt));
+        let mut input = &prompt[..];
+        let step =
+            |backend: &mut LocalProjections<'_>, state: &mut BonsaiModelState, tokens: &[u32]| {
+                forward_tokens_verifiable(
+                    &model,
+                    backend,
+                    state,
+                    tokens,
+                    VerifiableTokenMode::ChunkBuf,
+                    true,
+                    None,
+                )
+                .unwrap()
+            };
+        for (i, token) in accepted.iter().enumerate() {
+            step(&mut full, &mut live, input);
+            chain.advance(i as u64, *token);
+            input = std::slice::from_ref(token);
+        }
+        let mut replay = LocalProjections::new(&config, None);
+        let (mut restored, pending, restored_chain) =
+            restore(&model, &config, &prompt, &accepted, &mut replay).unwrap();
+        assert!(live.state_bit_eq(&restored, false));
+        assert_eq!(pending.as_slice(), input);
+        assert_eq!(restored_chain, chain);
+        assert_eq!(
+            full.projections,
+            model.worker_weights(false, true).len() * accepted.len()
+        );
+        assert_eq!(full.projections - replay.projections, accepted.len());
+        eprintln!(
+            "paid prefix projections: full={} state-only={}",
+            full.projections, replay.projections
+        );
+
+        // Both continuations still compute and commit every live projection.
+        let (_, _, acts, logits) = step(&mut full, &mut live, input);
+        let (_, _, acts2, logits2) = step(&mut replay, &mut restored, &pending);
+        assert_eq!((acts, logits), (acts2, logits2));
+        assert!(live.state_bit_eq(&restored, false));
+    }
+}
+
+#[cfg(test)]
+mod window;
