@@ -41,6 +41,12 @@ const ED448_TX_CU_LIMIT: u32 = 1_400_000;
 pub const OPERATOR_ED448_SEED: [u8; 57] = [0x61; 57];
 
 pub fn deploy_so(name: &str) -> PathBuf {
+    // Match the SDK's override so a fresh SBF build can be tested in place.
+    if name == "dreggference_program.so" {
+        if let Some(path) = std::env::var_os("DREGG_PROGRAM_SO") {
+            return PathBuf::from(path);
+        }
+    }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../target/deploy")
         .join(name)

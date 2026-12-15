@@ -114,7 +114,7 @@ use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::prover::{verify_solana_slab_host_min_tier, ProvedSlab};
 use dsig_solana_wire::wprg::VkView;
 use panzk_passkey::prf_custody::{
-    compute_owner_root, AuthmeshRabe1Envelope, NoteDiscoveryEnvelope, PrfDirectoryEntry,
+    compute_owner_root, AuthmeshRabe1Envelope, PrfDirectoryEntry,
     RABE1_FLAG_HAS_WIBE_FALLBACK,
 };
 use panzk_passkey_wasm::pool5::{
@@ -8510,6 +8510,7 @@ mod tests {
     use panzk_passkey::prf_custody::{
         compute_authmesh_policy_id, derive_wibe_ephemeral_kem_tree, open_authmesh_rabe1,
         open_authmesh_rabe1_with_fallback_secret, seal_authmesh_rabe1, FaceIdPrfCustody,
+        NoteDiscoveryEnvelope,
     };
 
     fn test_daemon_state() -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
