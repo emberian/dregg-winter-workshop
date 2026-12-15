@@ -1190,24 +1190,42 @@ fn f64_next_down_compat(x: f64) -> f64 {
     -f64_next_up_compat(-x)
 }
 
-fn pairwise_sum_f32(vals: &[f32]) -> f32 {
-    if vals.is_empty() {
+// The product scratch is discarded after each output. Reuse it while
+// preserving the original pair order and carrying an odd tail unchanged.
+fn pairwise_sum_f32(buf: &mut [f32]) -> f32 {
+    let mut n = buf.len();
+    if n == 0 {
         return 0.0;
     }
-    let mut buf = vals.to_vec();
-    while buf.len() > 1 {
-        let pairs = buf.len() / 2;
+    while n > 1 {
+        let pairs = n / 2;
         for i in 0..pairs {
             buf[i] = buf[2 * i] + buf[2 * i + 1];
         }
-        if buf.len() % 2 == 1 {
-            buf[pairs] = buf[buf.len() - 1];
-            buf.truncate(pairs + 1);
-        } else {
-            buf.truncate(pairs);
+        if n % 2 == 1 {
+            buf[pairs] = buf[n - 1];
         }
+        n = n.div_ceil(2);
     }
     buf[0]
+}
+
+#[test]
+fn pairwise_scratch_matches_separate_rounds_bit_for_bit() {
+    let inputs = [1e20f32, 1.0, -1e20, -0.0, 0.0, f32::MIN_POSITIVE, -2.0, 0.75, -0.5];
+    for n in (0..=129).chain([2047, 2048, 2049, 6145]) {
+        let mut scratch: Vec<_> = inputs.iter().copied().cycle().take(n).collect();
+        let mut level = scratch.clone();
+        while level.len() > 1 {
+            level = level.chunks(2).map(|pair| match pair {
+                [a, b] => *a + *b,
+                [a] => *a,
+                _ => unreachable!(),
+            }).collect();
+        }
+        let expected = level.first().copied().unwrap_or(0.0);
+        assert_eq!(pairwise_sum_f32(&mut scratch).to_bits(), expected.to_bits(), "width {n}");
+    }
 }
 
 /// Ziv Canonical Exact-Accumulate Single-RN `bf16` MatMul (`C = CR_bf16(A, B, bias)`, `arXiv:2611.29188`).
@@ -1380,7 +1398,7 @@ pub fn ziv_canonical_bf16_matmul(
                         f32_scratch.push(bf);
                         abs_sum_f64 += f64::from(bf).abs();
                     }
-                    let s = pairwise_sum_f32(&f32_scratch);
+                    let s = pairwise_sum_f32(&mut f32_scratch);
                     if !s.is_finite() {
                         fast_valid = false;
                     }
