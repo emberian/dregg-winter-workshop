@@ -34,9 +34,6 @@ impl<'a> CompactPlan<'a> {
         layout: u8,
     ) -> Option<Self> {
         let bytes = compact_size(ZK_RECEIPT_TIER, layout, proof.len(), tail)?;
-        if bytes > 10 * 1024 * 1024 {
-            return None;
-        }
         Some(Self {
             verifier,
             writer,
@@ -72,32 +69,18 @@ impl<'a> CompactPlan<'a> {
     /// Grow, upload the frozen prefix and start verification. Each vector is
     /// one signed packet. On partial delivery use resume_prelude.
     pub fn prelude(&self) -> Option<Vec<Vec<Instruction>>> {
-        let mut init = init_batch(
+        slab_packets(
             &self.verifier,
             &self.writer,
             &self.vk,
             &self.salt,
             &self.root,
             ZK_RECEIPT_TIER,
-            self.proof.len() as u32,
+            self.proof,
+            self.tail,
             1,
-        );
-        init.data.push(self.layout);
-        let finish = vec![
-            ix_zk_freeze_stage(&self.verifier, &self.writer, &self.vk, &self.stage),
-            ix_zk_verify_crank(&self.verifier, &self.vk, &self.stage, 1, None),
-        ];
-        let first = (STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK_V1)
-            .div_ceil(MAX_RESIZE_STEP)
-            .saturating_sub(2);
-        upload_packets_v1(
-            &self.writer,
-            init,
-            |offset, b| self.write(offset, b),
-            finish,
-            &self.proof[..STAGE_COMPACT_HEAD],
-            first,
-            self.bytes.div_ceil(MAX_RESIZE_STEP) - 1,
+            1,
+            self.layout,
         )
     }
 
@@ -172,16 +155,7 @@ impl<'a> CompactPlan<'a> {
             return Some(vec![crank]);
         }
         let blank = self.write(n as u32, &[]);
-        let msg = msg_v1::Message::try_compile_with_config(
-            &self.writer,
-            &[blank, crank.clone()],
-            Hash::default(),
-            zk_v1_config(None),
-        )
-        .ok()?;
-        let cap = super::SOLANA_V1_TX_MAX_BYTES
-            .checked_sub(1 + 64 + msg.size())?
-            .min(ZK_MAX_CHUNK_V1);
+        let cap = writer_packet_room(&self.writer, &[blank, crank.clone()])?.min(ZK_MAX_CHUNK_V1);
         let end = n + room.min(cap);
         let mut packet = vec![self.write(n as u32, &self.proof[n..end])];
         if h[STAGE_CRANK_STEP] != STEP_TREE0_LEAVES || end == self.proof.len() {

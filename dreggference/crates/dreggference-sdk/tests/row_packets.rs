@@ -5,30 +5,38 @@ use dreggference_wire::anon_pool::{
     ZK_MAX_CHUNK_V1, ZK_OP_FREEZE_STAGE, ZK_OP_INIT_STAGE, ZK_OP_VERIFY_CRANK, ZK_OP_WRITE_STAGE,
     ZK_RECEIPT_TIER, ZK_RECEIPT_TIER_STANDARD128,
 };
-use dsig_solana_wire::wire::{stage_payload_off_for_tier, MAX_RESIZE_STEP};
+use dsig_solana_wire::wire::{
+    compact_head, stage_payload_off_for_tier, COMPACT_SHARED, COMPACT_SHARED_ROOMY, MAX_RESIZE_STEP,
+    STAGE_COMPACT_HEAD,
+};
 use solana_address::Address;
 use solana_keypair::Keypair;
 use solana_message::{Hash, VersionedMessage};
 use solana_signer::Signer;
 
 fn check(tier: u8, size: usize, tail: usize, crank: bool) -> Option<usize> {
+    check_layout(tier, size, tail, crank, 0)
+}
+
+fn check_layout(tier: u8, size: usize, tail: usize, crank: bool, layout: u8) -> Option<usize> {
+    use dreggference_sdk::pool_tab::compact::CompactPlan;
     let writer = Keypair::new();
     let payer = writer.pubkey();
     let [program, vk] = [1, 2].map(|x| Address::new_from_array([x; 32]));
     let proof: Vec<_> = (0..size).map(|i| i as u8).collect();
-    let packets = zk_stage_packets_v1(
-        &program,
-        &payer,
-        &vk,
-        &[3; 32],
-        &[7; 32],
-        tier,
-        &proof,
-        tail,
-        u8::from(crank),
-    )?;
-    let off = stage_payload_off_for_tier(tier).unwrap();
-    let full = off + size + tail;
+    let off = stage_payload_off_for_tier(tier)?;
+    let (packets, full, prefix) = if layout == 0 {
+        let packets = zk_stage_packets_v1(
+            &program, &payer, &vk, &[3; 32], &[7; 32], tier, &proof, tail, u8::from(crank),
+        )?;
+        (packets, off + size + tail, size)
+    } else {
+        assert!(crank && tier == ZK_RECEIPT_TIER);
+        let plan = CompactPlan::new(program, payer, vk, [3; 32], [7; 32], &proof, tail, layout)?;
+        let full = off + size.max(compact_head(layout)? + tail);
+        assert_eq!(plan.account_bytes(), full);
+        (plan.prelude()?, full, STAGE_COMPACT_HEAD)
+    };
     let mut allocated = 0;
     let mut offset = 0;
     let mut frozen = false;
@@ -50,6 +58,8 @@ fn check(tier: u8, size: usize, tail: usize, crank: bool) -> Option<usize> {
             match ix.data[0] {
                 ZK_OP_INIT_STAGE => {
                     assert_eq!(allocated, 0);
+                    assert_eq!(&ix.data[68..72], &(size as u32).to_le_bytes());
+                    assert_eq!(ix.data.get(72).copied(), (layout != 0).then_some(layout));
                     allocated = MAX_RESIZE_STEP;
                 }
                 ZK_OP_WRITE_STAGE => {
@@ -69,7 +79,7 @@ fn check(tier: u8, size: usize, tail: usize, crank: bool) -> Option<usize> {
                 }
                 ZK_OP_FREEZE_STAGE => {
                     assert_eq!(allocated, full);
-                    assert_eq!(offset, size);
+                    assert_eq!(offset, prefix);
                     assert!(!frozen);
                     frozen = true;
                 }
@@ -88,6 +98,15 @@ fn check(tier: u8, size: usize, tail: usize, crank: bool) -> Option<usize> {
         packets.len()
     );
     Some(packets.len())
+}
+
+#[test]
+fn compact_prelude_grows_the_full_stage_before_freezing_only_the_prefix() {
+    for layout in [COMPACT_SHARED, COMPACT_SHARED_ROOMY] {
+        for tail in [85_680, 1_372_160] {
+            check_layout(ZK_RECEIPT_TIER, 268_890, tail, true, layout).unwrap();
+        }
+    }
 }
 
 #[test]

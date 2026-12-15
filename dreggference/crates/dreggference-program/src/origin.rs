@@ -26,7 +26,7 @@ pub fn process(program: &Address, a: &mut [AccountView], op: u8, body: &[u8]) ->
         create_pda_account(
             &a[1],
             &a[0],
-            Reservation::LEN,
+            r.space(),
             program,
             &[Seed::from(SEED), Seed::from(&id[..]), Seed::from(&bump)],
         )?;
@@ -45,7 +45,12 @@ pub fn process(program: &Address, a: &mut [AccountView], op: u8, body: &[u8]) ->
     match op {
         REQUEST if a.len() == 1 && body.is_empty() => r.request(now).ok_or(BAD)?,
         REFUND if a.len() == 2 && body.is_empty() => {
-            r.refund(now, *a[1].address().as_array()).ok_or(BAD)?
+            r.refund(now, *a[1].address().as_array(), None).ok_or(BAD)?
+        }
+        REFUND if a.len() == 3 && body.is_empty() => {
+            require_program_owned(&a[2], &Address::new_from_array(r.adapter))?;
+            r.refund(now, *a[1].address().as_array(), Some(&a[2].try_borrow()?))
+                .ok_or(BAD)?;
         }
         CLAIM if a.len() == 3 => {
             require_program_owned(&a[2], &Address::new_from_array(r.adapter))?;

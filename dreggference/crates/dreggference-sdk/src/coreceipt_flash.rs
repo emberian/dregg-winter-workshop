@@ -489,7 +489,7 @@ pub fn ix_execute_pool5_rfq(
     let [a, b] = legs;
     rfq::capsule(a)?;
     rfq::capsule(b)?;
-    if expiry == 0 || stages[0] == stages[1] || a.nf0 == b.nf0 || a.nf0 == b.nf1
+    if expiry == 0 || a.cm_out0 == b.cm_out0 || stages[0] == stages[1] || a.nf0 == b.nf0 || a.nf0 == b.nf1
         || a.nf1 == b.nf0 || a.nf1 == b.nf1
     {
         return None;

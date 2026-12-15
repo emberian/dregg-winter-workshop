@@ -6,7 +6,7 @@
 
 use dreggference_wire::solana_fill::{
     evidence::{verify, verify_empty, Checkpoint},
-    origin::ROOT_TAG,
+    origin::{ABSENCE_TAG, FIRST_TAG},
 };
 use pinocchio::{error::ProgramError, AccountView, Address, ProgramResult};
 
@@ -18,7 +18,6 @@ pinocchio::default_allocator!();
 pinocchio::nostd_panic_handler!();
 
 const CHECKPOINT_PROGRAM: Address = Address::new_from_array([0xce; 32]);
-const ABSENT: &[u8] = b"DRGXCA01";
 const BAD: ProgramError = ProgramError::InvalidInstructionData;
 
 /// [1 | fill] or [2 | gap] with read-only checkpoint and fresh writable
@@ -53,18 +52,15 @@ pub fn process(program: &Address, accounts: &mut [AccountView], data: &[u8]) -> 
             if v.fill.claim.spine_scope != spine {
                 return Err(BAD);
             }
-            (
-                ROOT_TAG,
-                v.fill.claim.target_chain_scope,
-                v.fill.leaf_hash(),
-            )
+            record.copy_from_slice(&v.first_record().ok_or(BAD)?);
+            return Ok(());
         }
         2 => {
             let v = verify_empty(&pin, proof).map_err(|_| BAD)?;
             if &v.order[156..188] != spine {
                 return Err(BAD);
             }
-            (ABSENT, v.intent_id, v.checkpoint)
+            (&ABSENCE_TAG[..], v.intent_id, v.checkpoint)
         }
         _ => return Err(BAD),
     };
@@ -85,7 +81,7 @@ fn close(
     }
     {
         let bytes = record.try_borrow()?;
-        if bytes.len() != 104 || (&bytes[..8] != ROOT_TAG && &bytes[..8] != ABSENT) {
+        if bytes.len() != 104 || (&bytes[..8] != FIRST_TAG && &bytes[..8] != ABSENCE_TAG) {
             return Err(ProgramError::InvalidAccountData);
         }
     }

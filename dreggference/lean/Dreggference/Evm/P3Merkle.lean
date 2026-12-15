@@ -88,19 +88,26 @@ private def tree (height count width : Nat) : EvmStmt := seqList [
   check (eEq (g stop) (c (rows+64))),
   check (eEq (g (rows+32)) (g root))]
 
--- 17 packed variables, initial log inverse rate 5. Four variables
--- per fold. The codeword domain loses two bits, then one.
-private def siblingOffset :=
-  3*32 + 43*(128+4) + (31+22)*(384+4)
+-- The proof profile is fixed at emission, never taken from the packet.
+def scheduled (height n0 n1 n2 : Nat) : EvmProg :=
+  let siblingOffset := 3*32 + n0*(128+4) + (n1+n2)*(384+4)
+  { fns := #[]
+    main := seqList [
+      check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
+      tree height n0 128, tree (height-2) n1 384, tree (height-3) n2 384,
+      check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
+      put 0 (c 1), c 32, c 0, .halt .returnOp] }
 
-def prog : EvmProg := {
-  fns := #[]
-  main := seqList [
-    check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
-    tree 18 43 128, tree 16 31 384, tree 15 22 384,
-    check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
-    put 0 (c 1), c 32, c 0, .halt .returnOp]
-}
+def prog := scheduled 18 43 31 22
+
+theorem scheduled_refines (h a b d : Nat) (code : ByteArray)
+    (hc : (scheduled h a b d).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code)
+    (s : Jaune.Frame.State) (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((scheduled h a b d).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms scheduled_refines
 
 theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code)

@@ -1,4 +1,4 @@
-# Spend a native JSP2 invoice after the sender leaves
+# Recover and spend a native JSP2 invoice from a fresh wallet
 
 Run `scripts/check-solana-rows --invoice-paid` from the repository root
 with the [Chrome and SBF prerequisites](solana-rows.md). Compare with
@@ -19,10 +19,37 @@ append position and uses the same historical root, proof and statement.
 No wallet reopens to authorize that retry.
 
 Bob asks for two separate invoices. He forwards the first to Carol and
-withdraws the second. Carol withdraws independently. Both restore their
-own invoice bytes and test PRF in fresh Chrome processes. Neither gets a
-leaf index, transaction reference or path from the sender. A final Alice
-restart finds both matching deposits spent and returns without proving.
+withdraws the second. Carol withdraws independently. Each fresh
+Chrome process receives the test PRF, authenticated public history
+and new payment instructions. No source invoice, sender reference or
+private local store participates. Bob's second spend skips his spent
+first invoice. A final Alice restart finds both matching deposits spent
+and returns without proving.
+
+## One publication per send, none per full exit
+
+The [v2 wallet](solana-capsule.md) supplies a 32-byte recovery capsule.
+Each opt-in deposit and exact send creates one 144-byte account with
+the usual 80-byte publication header, one commitment and the capsule.
+Only the commitment enters the frontier. A send pays the service PDA
+and binds the capsule with Keccak-256 of `ROWSEND2 || PDA32 || capsule32`.
+The last 20 bytes must differ from the PDA suffix. Signed fork tests
+change or strip the capsule and require failure at settlement.
+
+The [program](../../dsig-v2/crates/dsig-solana-sbf/src/vault.rs)
+checks each omitted commitment against a native note of amount zero,
+all-zero salt and owner equal to Keccak-256 of
+`ROWPAD02 || scope32 || nf0 || nf1 || slot_u8`. Slots start at zero.
+A capsule send must match slots 1 and 2. A positive withdrawal with
+all three pads needs no publication. General transfers and withdrawals
+with change continue to append all three outputs. The pads reveal the
+output shape. Both nullifier markers remain mandatory in every case.
+
+Two deposits and five spends leave five leaves instead of seventeen.
+For each exit, a separate bank fork sets only the pool append count to
+2³². The same signed path pays out against the genuine historical root
+and leaves the count and frontier unchanged. This tests the capacity
+branch. It does not reconstruct a four-billion-leaf prefix in Chrome.
 
 ## Paid withdrawals
 
@@ -56,34 +83,35 @@ route's cost.
 
 Each route generated fresh proofs. The paid route used 21 writer
 packets and 29 closer packets per leg. The closer's last packet
-included settlement and lease return. The final control exit needed
+included settlement and lease return. The third control leg needed
 only 20 writer packets because its proof was shorter.
 
 | Paid leg | Delivered lamports | Proof bytes | Signed bytes | CU |
 |---|---:|---:|---:|---:|
-| Alice → Bob A | 46,500,000 | 77,264 | 89,214 | 34,487,658 |
-| Alice → Bob B | 46,500,000 | 77,504 | 89,454 | 34,481,758 |
-| Bob A → Carol | 43,000,000 | 77,984 | 89,934 | 34,489,099 |
-| Bob B → exit | 43,000,000 | 77,936 | 89,885 | 34,493,397 |
-| Carol → exit | 39,500,000 | 76,928 | 88,877 | 34,478,420 |
-| Five paid spends | | 387,616 | 447,364 | 172,430,332 |
-| Control with two subsidized exits | | 386,752 | 446,365 | 172,437,856 |
+| Alice → Bob A | 46,500,000 | 78,128 | 90,110 | 34,479,491 |
+| Alice → Bob B | 46,500,000 | 77,744 | 89,726 | 34,476,775 |
+| Bob A → Carol | 43,000,000 | 78,032 | 90,014 | 34,472,172 |
+| Bob B → exit | 43,000,000 | 77,936 | 89,853 | 34,458,008 |
+| Carol → exit | 39,500,000 | 77,216 | 89,133 | 34,449,622 |
+| Five paid spends | | 389,056 | 448,836 | 172,336,068 |
+| Control with two subsidized exits | | 385,216 | 444,861 | 172,303,177 |
 
 The paid route took 250 signed packets with a maximum of 4,028 bytes.
 The control took 249 with a maximum of exactly 4,096. Peak CU was
 1,315,517 for both. Each run also required two deposits and lease
-funding (three packets, 988 signed bytes and 32,006 CU) and the
-deliberate stale attempt (one transaction, 1,053,531 CU and 5,000
-lamports). The final vault held only its rent. All ten nullifiers
-were distinct. The 1.5 SOL line was fully available in its reserve
+funding (three packets, 1,052 signed bytes and 42,579 paid or 32,079
+control CU) and the deliberate stale attempt (one transaction, 1,047,044
+paid or 1,053,044 control CU and 5,000 lamports). The final vault held
+only its rent. All ten nullifiers were distinct. The 1.5 SOL line was fully available in its reserve
 after each spend. That line is fixture capacity, separate from the
 actual advance and the sponsor's cost of capital.
 
 For each 3,500,000-lamport service fee with no priority bid, the
 sponsor gets 70,000. The writer gets 210,000 and spends 105,000 on
 signatures for a 21-packet upload. The closer gets 3,220,000, spends
-145,000 on signatures and leaves 2,926,080 in the two marker accounts
-and publication. The three roles together retain 323,920 before setup,
+145,000 on signatures and leaves 1,381,760 in the two marker accounts.
+An exact send locks another 1,381,760 in its publication. The three
+roles retain 486,480 per send or 1,868,240 per exit before setup,
 retries and overhead. The failed attempt reduces the first closer's
 take by 5,000.
 
@@ -92,11 +120,11 @@ take by 5,000.
 | Bob and Carol receive at exit | 82,500,000 | 89,500,000 |
 | Service fees | 17,500,000 | 10,500,000 |
 | Signature fees including stale retry | 1,255,000 | 1,250,000 |
-| Durable account balances | 14,630,400 | 14,630,400 |
-| Operator margin | +1,614,600 | −5,380,400 |
+| Durable account balances | 11,054,080 | 11,054,080 |
+| Operator margin | +5,190,920 | −1,804,080 |
 
 The paid route covers these measured costs for each operator. The
-sponsor retains 350,000, the writer 525,000 and the closer 739,600.
+sponsor retains 350,000, the writer 525,000 and the closer 4,315,920.
 The table excludes setup, priority bidding, the cost of capital,
 off-chain work and further failures. This one successful sequence
 cannot establish profitable service under arbitrary inclusion delays
@@ -107,11 +135,10 @@ or repeated competing settlements.
 The [wallet adapter](../../dreggference/web/src/solana-invoice.ts) handles
 one exact-value funded note and one fee-bearing invoice or a full exit
 with or without a service fee.
-The recipient retains a 137-byte opening before sharing it privately
-with the payer. Its fields are `DRGINV01`, profile byte, pool scope
-(32 bytes), amount (little-endian u64), owner root (32), random salt
-(24) and commitment (32). The browser checks scope, profile, ownership,
-commitment, amount, quoted fee and a separately supplied commitment pin.
+The payer checks a trusted Keccak-256 pin over the entire 169-byte
+invoice, including the capsule. The receiver recovers candidate openings
+with the same unlocked wallet and checks each against its published leaf.
+Legacy 137-byte invoices still need their original private openings.
 The caller supplies a trusted payment instruction and full destination.
 The fixture uses a local channel. This wire alone authenticates neither
 a payee's identity nor the quote's commercial terms.
@@ -121,15 +148,18 @@ checks the bounded publication prefix, frontier and publication roots
 against its authenticated bank reader. The wallet enumerates matching
 positions, reconstructs the path, previews the statement and checks
 the current real and dummy markers. A historical root alone cannot
-establish spendability. Different operations draw new dummy and empty
-output salts. A retry keeps the actual staged proof. The public relayer
-needs only the statement, digest, proof and service terms.
+establish spendability. Each operation uses a fresh dummy input. The
+public relayer needs the statement, digest, proof and service terms.
+For a v2 send it also needs the public capsule before settlement.
+The stage memo alone cannot reconstruct it.
 
 The [test driver](../../dreggference/crates/dreggference-sdk/tests/support/row_invoice.rs)
-plays the separate wallet store, marker reader and operator roles.
-Private test openings are temporary plaintext files with mode 0600 on
-Unix. The driver deletes them on normal drop. The local marker reader
-sees nullifiers. Sending those lookups to a public RPC would expose them.
+passes each new invoice through a local private test channel. The deposit
+instruction still reveals its amount, owner and salt. A dishonest sender
+could use a different route without publishing a usable recovery hint.
+The recipient must check recovery before accepting payment. The local
+marker reader sees nullifiers. Sending those lookups to a public RPC
+would expose them.
 The test does not implement production key storage, private RPC, a
 replacement market, guaranteed inclusion or a general coin selector.
 
@@ -139,7 +169,7 @@ Use `RowExitQuote::covers([capital, upload, finish], min_net)` before
 issuing the quote. Supply costs in lamports, including the desired
 allowance for capital, storage, priority fees, retries and work. The
 fixture tests 5,000 for capital, 105,000 for 21 signatures and 3,076,080
-for persistent accounts and 30 closer signatures. The 3,500,000 quote
+for the legacy three-output account budget and 30 closer signatures. The 3,500,000 quote
 passes with a net floor of gross minus 3,500,000. Raising that floor by
 one lamport or raising the closer cost to 3,220,001 refuses the quote.
 
@@ -162,15 +192,16 @@ signed SBF test separately checks account routing and rollback.
 
 ## What would change the quote most
 
-A 50-packet spend costs operators 250,000 lamports of base fees and
-2,926,080 retained in accounts. At zero priority bid, eliminating all
-base fees would save 7.9% of those two items. In this LiteSVM run the
-two 8-byte spent accounts each retain 690,880 and the 176-byte
-publication retains 1,544,320. These are locked balances. They are
+A general 50-packet spend costs operators 250,000 lamports of base fees
+and 2,926,080 retained in accounts. In this LiteSVM run the two 8-byte
+spent accounts each retain 690,880. Compared with a 176-byte publication
+retaining 1,544,320, each exact send saves 162,560 and each full exit
+saves 1,544,320. The route saves 3,576,320 over five spends, or 3,251,200
+after the two larger deposit records. These are locked balances. They are
 distinct from signature charges and the recoverable stage advance.
 
 Run [scripts/solana-state-cost](../../scripts/solana-state-cost) for a
-candidate layout. Keep both exact 32-byte nullifiers, the published
+candidate layout for general three-output spends. Keep both exact 32-byte nullifiers, the published
 root and all three output commitments. Store 64 entries per page,
 with a 56-byte header. Spread the spent set over 256 prefixes. Each
 spend is still independent. On the observed local rent schedule, the

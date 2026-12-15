@@ -25,6 +25,8 @@ import struct
 import subprocess
 from pathlib import Path
 
+from p3_profile import NORMAL
+
 # Public protocol labels, field codecs, shape and hierarchy fingerprints
 # from P3. Extracted from p3_transcript.rs, checked against every recorded
 # byte by --oracle. No root, evaluation, opening, challenge or index is fixed.
@@ -108,7 +110,7 @@ def payload(path, words=False):
     return bytes(data)
 
 
-def schedule(words=False):
+def schedule(words=False, profile=NORMAL):
     # Each step starts with an absorb, cancelling unused output. Across
     # adjacent draws with no absorb, P3 consumes the remaining digest.
     wire = WORD_WIRE if words else WIRE
@@ -142,7 +144,7 @@ def schedule(words=False):
             None,
         )
         yield [OOD], 1, None
-    yield [fields["tree0-ood"], WHIR], 1, None
+    yield [fields["tree0-ood"], profile.whir(WHIR)], 1, None
     for r, num in enumerate((4, 4, 4, 5)):
         start, _ = fields[f"pcs-sumcheck{r}"]
         for i in range(num):
@@ -150,9 +152,9 @@ def schedule(words=False):
             yield [tag, (start + 48 * i, 48)], 1, None
         if r < 2:
             yield [fields[f"tree{r + 1}-root"]], 1, None
-            yield [fields[f"tree{r + 1}-ood"]], 1, QUERIES[r]
+            yield [fields[f"tree{r + 1}-ood"]], 1, profile.queries[r]
         elif r == 2:
-            yield [fields["final-poly"]], 0, QUERIES[2]
+            yield [fields["final-poly"]], 0, profile.queries[2]
 
 
 def strata(count, width):
@@ -170,13 +172,13 @@ def cast_hash(data):
     )
 
 
-def replay(data, digest=cast_hash, trace=None, words=False):
+def replay(data, digest=cast_hash, trace=None, words=False, profile=NORMAL):
     expected = 2184 if words else 3696
     if len(data) != expected:
         raise ValueError(f"expected {expected} transcript bytes")
     h = b""
     values, positions = bytearray(216 if words else 0), bytearray()
-    for fields, n, q in schedule(words):
+    for fields, n, q in schedule(words, profile):
         msg = h + b"".join(
             x if isinstance(x, bytes) else data[x[0] : sum(x)] for x in fields
         )
@@ -198,18 +200,19 @@ def replay(data, digest=cast_hash, trace=None, words=False):
                     )
                     cursor += 8
         values += stream[cursor : cursor + 24 * n]
-    assert len(values) == 768 and len(positions) == 384
+    assert len(values) == 768 and len(positions) == profile.draws - 768
     return bytes(values + positions)
 
 
-def index_text(response):
-    indices = iter(struct.unpack(">96I", response[768:]))
+def index_text(response, profile=NORMAL):
+    indices = iter(struct.unpack(f">{sum(profile.counts)}I", response[768:]))
     return "".join(
-        " ".join(str(next(indices)) for _ in range(n)) + "\n" for n, _ in QUERIES
+        " ".join(str(next(indices)) for _ in range(n)) + "\n"
+        for n, _ in profile.queries
     )
 
 
-def source(words=False):
+def source(words=False, profile=NORMAL):
     constants = bytearray()
     starts = {}
     script = []
@@ -228,7 +231,7 @@ def source(words=False):
     if words:
         # Preserve the bit-mode output coordinates for the shared WHIR tail.
         script.append("calldatacopy(result,calldatasize(),216)")
-    for j, (fields, n, q) in enumerate(schedule(words)):
+    for j, (fields, n, q) in enumerate(schedule(words, profile)):
         size = 32 if j else 0
         for x in fields:
             script.append(copy(size, x))
@@ -246,7 +249,7 @@ def source(words=False):
         if n:
             script.append(f"mcopy(add(result,{dest}),add(tmp,{nbytes}),{24 * n})")
             dest += 24 * n
-    assert (dest, query_dest) == (768, 1152)
+    assert (dest, query_dest) == (768, profile.draws)
     reverse = []
     for shift in [8, 16, 32, 64, 128]:
         mask = hex((2**256 - 1) // (2**shift + 1))
@@ -288,11 +291,12 @@ contract P3Transcript {
             let raw:=add(tmp,384)
             let result:=add(raw,384)
             @SCRIPT@
-            return(result,1152)
+            return(result,@DRAWS@)
         }
     }
 }
-""".replace("@SIZE@", "2184" if words else "3696")
+""".replace("@DRAWS@", str(profile.draws))
+        .replace("@SIZE@", "2184" if words else "3696")
         .replace("@TAGS@", constants.hex())
         .replace("@REVERSE@", "\n".join(reverse))
         .replace("@SCRIPT@", "\n".join(script))

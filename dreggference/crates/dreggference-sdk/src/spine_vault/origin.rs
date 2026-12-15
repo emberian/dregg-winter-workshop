@@ -8,6 +8,8 @@ use dreggference_wire::{
     solana_fill::{origin::*, SolanaFillLane},
 };
 
+pub use dreggference_wire::solana_fill::origin::RefundRule;
+
 pub fn reservation(program: Address, id: [u8; 32]) -> Address {
     Address::find_program_address(&[SEED, &id], &program).0
 }
@@ -18,7 +20,7 @@ pub fn reserve(
     terms: &CrossChainCoReceiptTerms,
     maker: Address,
     adapter: Address,
-    grace: u64,
+    rule: RefundRule,
 ) -> Instruction {
     let program_id = Address::new_from_array(lane.program);
     let mut data = vec![RESERVE];
@@ -32,7 +34,7 @@ pub fn reserve(
         &lane.target_pool,
         &lane.spine_scope,
         adapter.as_ref(),
-        &grace.to_be_bytes(),
+        &rule.word().to_be_bytes(),
     ] {
         data.extend_from_slice(part);
     }
@@ -91,10 +93,11 @@ pub fn refund(program_id: Address, id: [u8; 32], maker: Address) -> Instruction 
 }
 
 /// Solver-selected policy, supplied independently of the maker and log.
+#[derive(Clone, Copy)]
 pub struct OriginPolicy {
     pub adapter: Address,
     pub spine: [u8; 32],
-    pub grace: u64,
+    pub rule: RefundRule,
 }
 
 impl OriginPolicy {
@@ -113,7 +116,7 @@ impl OriginPolicy {
             || r.terms.intent_id() != id
             || r.adapter != self.adapter.to_bytes()
             || r.spine != self.spine
-            || r.grace != self.grace
+            || r.rule != self.rule
         {
             return None;
         }
@@ -131,10 +134,17 @@ impl OriginPolicy {
         data: &[u8],
     ) -> Option<InterchainSettlementVerifier> {
         let r = self.read(program, id, address, owner, data)?;
-        let mut view = InterchainSettlementVerifier::new(r.spine, r.grace);
-        view.escrows.insert(id, (r.terms, r.status));
-        Some(view)
+        Some(escrow_view(&r))
     }
+}
+
+// The generic Lair view is a status projection only. A proof-only
+// reservation must use Snapshot::plan for actual response eligibility.
+fn escrow_view(r: &Reservation) -> InterchainSettlementVerifier {
+    let mut view = InterchainSettlementVerifier::new(r.spine, r.rule.word());
+    view.escrows
+        .insert(r.terms.intent_id(), (r.terms, r.status));
+    view
 }
 
 /// Build the target call from a funded account returned by OriginPolicy::read.

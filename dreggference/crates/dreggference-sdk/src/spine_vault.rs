@@ -819,14 +819,14 @@ mod tests {
     #[test]
     fn the_prefix_spine_rail_proves_a_payout_for_the_sbf_verifier() {
         use dreggference_wire::spine_outbox::decode_spine_claim_body;
-        use dsig_solana_sbf::prover::{encode_slbc_vk_payload, prove_slbc_for_sbf};
+        use dsig_solana_sbf::prover::{encode_slbc_vk_payload_for_sbf, prove_slbc_for_sbf};
         let program = Address::new_from_array([7; 32]);
         let vault = Address::new_from_array([9; 32]);
         let mut outbox = SpineOutboxSlbc::new(&vault);
         for i in 0..5u8 {
             outbox.push(OutboxPayout { recipient: [i; 32], amount_lamports: 10 + i as u64, payout_nonce: [0x40 + i; 32] }).unwrap();
         }
-        let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
+        let (vk_payload, vk_digest) = encode_slbc_vk_payload_for_sbf(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
         let input = outbox.payout_witness(&program, 3).unwrap();
         let out = prove_slbc_for_sbf(OUTBOX_SPINE_SLBC, &[&input.witness], &[0x0B; 32]).expect("an honest payout proves");
         assert_eq!(out.vk_payload, vk_payload);

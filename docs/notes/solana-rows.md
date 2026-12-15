@@ -25,18 +25,19 @@ predates row proving. Set `DSIG_SOLANA_SBF_SO` to an absolute path to
 reuse an existing `row-verifier` build. The feature is opt-in. The
 ordinary slab program has no native row custody instructions.
 
-The [invoice routes](solana-invoice.md) use fresh salts and scan for
-spendable leaves after a concurrent append. The paid variant deducts a
+The [invoice routes](solana-invoice.md) recover openings from the wallet
+PRF and published capsules after a concurrent append. The paid variant deducts a
 quoted fee at withdrawal. The original
 [browser fixture](../../dreggference/web/scripts/solana-rows.mjs)
 uses test PRFs, fixed amounts, funded note salts and leaf positions.
-Both use fresh dummy input and empty output salts. No live RPC,
+Both use fresh dummy inputs. The invoice routes use recognizable
+zero notes to avoid appending empty outputs. No live RPC,
 wallet, deployment or remote finality service participates. Each proof
 starts in a fresh Chrome process. The [SDK test](../../dreggference/crates/dreggference-sdk/tests/row_stage.rs)
 reads commitments from published program accounts and reconstructs paths
 with the browser WASM. Private note delivery is assumed by the fixture.
-The public records support path reconstruction and do not recover missing
-keys, amounts or salts.
+Public records support path reconstruction. Only opt-in capsule records
+also support recovery of the amount and salt with the wallet key.
 
 ## Where the money goes
 

@@ -11,6 +11,34 @@ pub const REFUND: u8 = 112;
 pub const SEED: &[u8] = b"DRGXCS01";
 pub const ROOT_TAG: &[u8] = b"DRGXCR01";
 
+/// First leaf of a previously empty native ETH vault. Only this shape
+/// lets a returning recipient reconstruct the entire path from the amount.
+pub const FIRST_TAG: &[u8; 8] = b"DRGXC101";
+pub const ABSENCE_TAG: &[u8; 8] = b"DRGXCA01";
+
+/// Chosen at funding. A zero timer word denotes proof-based recovery.
+/// Its liveness depends on an authenticated post-expiry checkpoint.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RefundRule {
+    ProvenEmpty,
+    Challenge(core::num::NonZeroU64),
+}
+
+impl RefundRule {
+    pub fn decode(word: u64) -> Self {
+        match core::num::NonZeroU64::new(word) {
+            Some(grace) => Self::Challenge(grace),
+            None => Self::ProvenEmpty,
+        }
+    }
+    pub fn word(self) -> u64 {
+        match self {
+            Self::Challenge(grace) => grace.get(),
+            Self::ProvenEmpty => 0,
+        }
+    }
+}
+
 /// The target event authenticates actual proceeds upstream. The origin
 /// rebuilds the zero-transfer Spine leaf from its own reservation.
 pub fn open_fill(
@@ -44,14 +72,26 @@ pub struct Reservation {
     pub maker: Word,
     pub adapter: Word,
     pub spine: Word,
-    pub grace: u64,
+    pub rule: RefundRule,
     pub status: EscrowLifecycle,
+    /// Verified proceeds of a strict first-fill reservation, otherwise zero.
+    pub delivered: u128,
 }
 
 impl Reservation {
     pub const LEN: usize = 8 + CrossChainCoReceiptTerms::LEN + 96 + 8 + 1 + 32;
+    pub const FIRST_LEN: usize = Self::LEN + 16;
+
+    pub fn space(&self) -> usize {
+        if self.rule == RefundRule::ProvenEmpty {
+            Self::FIRST_LEN
+        } else {
+            Self::LEN
+        }
+    }
+
     /// Reserve body = terms, salt, genesis, origin pool, EVM chain BE,
-    /// vault, target pool, Spine scope, adapter owner, grace BE.
+    /// vault, target pool, Spine scope, adapter owner, refund rule BE.
     pub fn reserve(program: Word, maker: Word, b: &[u8], now: u64) -> Option<Self> {
         if b.len() != 604 {
             return None;
@@ -72,17 +112,22 @@ impl Reservation {
             .check_terms(&terms, order.intent_nonce(scope).ok()?)
             .ok()?;
         let grace = u64::from_be_bytes(b[596..604].try_into().ok()?);
+        let earliest = after_grace(terms.expiry_timestamp, grace).ok()?;
+        let last = if grace == 0 {
+            earliest
+        } else {
+            after_grace(earliest, grace).ok()?
+        };
         let spine = word(532);
         let adapter = word(564);
         if terms.sell_asset != NATIVE_SOL_MINT
             || terms.buy_asset[..12] != [0; 12]
             || terms.drglink_bus_commit48 == [0; 48]
             || terms.expiry_timestamp <= now
-            || grace == 0
+            || (grace == 0 && terms.buy_asset != [0; 32])
             || spine == [0; 32]
             || adapter == [0; 32]
-            || after_grace(after_grace(terms.expiry_timestamp, grace).ok()?, grace).ok()?
-                > i64::MAX as u64
+            || last > i64::MAX as u64
         {
             return None;
         }
@@ -91,13 +136,14 @@ impl Reservation {
             maker,
             adapter,
             spine,
-            grace,
+            rule: RefundRule::decode(grace),
             status: EscrowLifecycle::Open,
+            delivered: 0,
         })
     }
 
     pub fn pack(&self, b: &mut [u8]) -> Option<()> {
-        if b.len() != Self::LEN {
+        if b.len() != self.space() {
             return None;
         }
         b[..8].copy_from_slice(SEED);
@@ -105,7 +151,7 @@ impl Reservation {
         b[384..416].copy_from_slice(&self.maker);
         b[416..448].copy_from_slice(&self.adapter);
         b[448..480].copy_from_slice(&self.spine);
-        b[480..488].copy_from_slice(&self.grace.to_be_bytes());
+        b[480..488].copy_from_slice(&self.rule.word().to_be_bytes());
         b[489..].fill(0);
         b[488] = match self.status {
             EscrowLifecycle::Open => 0,
@@ -114,7 +160,10 @@ impl Reservation {
                 1
             }
             EscrowLifecycle::SettledOpenSolana { payout_account } => {
-                b[489..].copy_from_slice(&payout_account);
+                b[489..Self::LEN].copy_from_slice(&payout_account);
+                if self.rule == RefundRule::ProvenEmpty {
+                    b[Self::LEN..].copy_from_slice(&self.delivered.to_be_bytes());
+                }
                 2
             }
             EscrowLifecycle::RefundedToMaker => 3,
@@ -124,13 +173,30 @@ impl Reservation {
     }
 
     pub fn unpack(b: &[u8]) -> Option<Self> {
-        if b.len() != Self::LEN || &b[..8] != SEED {
+        if b.len() < Self::LEN || &b[..8] != SEED {
             return None;
         }
         let grace = u64::from_be_bytes(b[480..488].try_into().ok()?);
+        let delivered = match (grace, b.len()) {
+            (0, Self::FIRST_LEN) => u128::from_be_bytes(b[Self::LEN..].try_into().ok()?),
+            (0, _) => return None,
+            (_, Self::LEN) => 0,
+            _ => return None,
+        };
+        let terms = CrossChainCoReceiptTerms::decode(&b[8..384])?;
+        if grace == 0
+            && (terms.buy_asset != [0; 32]
+                || if b[488] == 2 {
+                    delivered == 0 || delivered < terms.min_buy_amount
+                } else {
+                    delivered != 0
+                })
+        {
+            return None;
+        }
         let status = match b[488] {
             0 => EscrowLifecycle::Open,
-            1 => {
+            1 if grace != 0 => {
                 let requested_at = u64::from_be_bytes(b[489..497].try_into().ok()?);
                 EscrowLifecycle::RefundRequested {
                     requested_at,
@@ -138,28 +204,32 @@ impl Reservation {
                 }
             }
             2 => EscrowLifecycle::SettledOpenSolana {
-                payout_account: b[489..].try_into().ok()?,
+                payout_account: b[489..Self::LEN].try_into().ok()?,
             },
             3 => EscrowLifecycle::RefundedToMaker,
             _ => return None,
         };
         Some(Self {
-            terms: CrossChainCoReceiptTerms::decode(&b[8..384])?,
+            terms,
+            delivered,
             maker: b[384..416].try_into().ok()?,
             adapter: b[416..448].try_into().ok()?,
             spine: b[448..480].try_into().ok()?,
-            grace,
+            rule: RefundRule::decode(grace),
             status,
         })
     }
 
     pub fn request(&mut self, now: u64) -> Option<()> {
+        let RefundRule::Challenge(grace) = self.rule else {
+            return None;
+        };
         if self.status != EscrowLifecycle::Open
-            || now < after_grace(self.terms.expiry_timestamp, self.grace).ok()?
+            || now < after_grace(self.terms.expiry_timestamp, grace.get()).ok()?
         {
             return None;
         }
-        let first = after_grace(now, self.grace).ok()?;
+        let first = after_grace(now, grace.get()).ok()?;
         if first > i64::MAX as u64 {
             return None;
         }
@@ -170,15 +240,28 @@ impl Reservation {
         Some(())
     }
 
-    pub fn refund(&mut self, now: u64, to: Word) -> Option<()> {
-        let EscrowLifecycle::RefundRequested {
-            challenge_deadline, ..
-        } = self.status
-        else {
+    /// The host must authenticate the observation's owner before passing
+    /// its data here. Only the configured adapter attests absence.
+    pub fn refund(&mut self, now: u64, to: Word, observed: Option<&[u8]>) -> Option<()> {
+        if to != self.maker {
             return None;
-        };
-        if now <= challenge_deadline || to != self.maker {
-            return None;
+        }
+        match (self.rule, self.status, observed) {
+            (RefundRule::ProvenEmpty, EscrowLifecycle::Open, Some(b))
+                if now > self.terms.expiry_timestamp
+                    && b.len() == 104
+                    && &b[..8] == ABSENCE_TAG
+                    && b[8..40] == self.spine
+                    && b[40..72] == self.terms.intent_id()
+                    && b[72..] != [0; 32] => {}
+            (
+                RefundRule::Challenge(_),
+                EscrowLifecycle::RefundRequested {
+                    challenge_deadline, ..
+                },
+                None,
+            ) if now > challenge_deadline => {}
+            _ => return None,
         }
         self.status = EscrowLifecycle::RefundedToMaker;
         Some(())
@@ -192,15 +275,35 @@ impl Reservation {
             EscrowLifecycle::Open | EscrowLifecycle::RefundRequested { .. }
         ) || to == [0; 32]
             || record.len() != 104
-            || &record[..8] != ROOT_TAG
             || record[8..40] != self.spine
-            || record[40..72] != self.terms.target_chain_scope
             || proof.len() < 16
             || proof.len() > 16 + 64 * 32
             || proof.len() % 32 != 16
         {
             return None;
         }
+        // Target scope is already committed by the leaf hash below.
+        // Never interpret a generic outbox root as a first-insertion receipt.
+        let amount = if &record[..8] == FIRST_TAG {
+            let amount = u128::from_be_bytes(record[40..56].try_into().ok()?);
+            if self.terms.buy_asset != [0; 32]
+                || amount < self.terms.min_buy_amount
+                || amount == 0
+                || record[56..72] != [0; 16]
+                || proof.len() != 16
+            {
+                return None;
+            }
+            amount
+        } else {
+            if self.rule == RefundRule::ProvenEmpty
+                || &record[..8] != ROOT_TAG
+                || record[40..72] != self.terms.target_chain_scope
+            {
+                return None;
+            }
+            0
+        };
         let ts = u64::from_be_bytes(proof[..8].try_into().ok()?);
         if ts > self.terms.expiry_timestamp {
             return None;
@@ -218,6 +321,9 @@ impl Reservation {
         }
         if idx != 0 || record[72..] != h {
             return None;
+        }
+        if self.rule == RefundRule::ProvenEmpty {
+            self.delivered = amount;
         }
         self.status = EscrowLifecycle::SettledOpenSolana { payout_account: to };
         Some(())

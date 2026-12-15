@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Wallet custody for an ordered Solana RFQ. Exchange invoices privately,
-//! exchange proposals, review both locally, then release one proof per wallet.
-//! Keep both encrypted proposals for recovery. Neither is evidence of append.
-
+//! Exchange only invoices before proving. Retain a sealed backup per revision.
 use super::{
-    draw_os_bytes, seal_dreggfi_joinsplit_memo, DreggFiClientWallet, DreggFiRouterError as Error,
+    draw_os_bytes, seal_note_discovery, DreggFiClientWallet, DreggFiRouterError as Error,
     DrgPool5Note, NoteDiscoveryEnvelope, Pool5Error, Pool5JoinSplitInput,
     Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness, ProvedSlab, SolanaSecurityTier,
     SparsePool5Tree, WalletPublicDescriptor, Zeroizing,
 };
 use dreggference_wire::{
-    pool5_discovery::{decode_v3_note, v3_envelope, TREE_POOL5_L1 as TREE},
+    pool5::{pool5_nullifier, POOL5_NOTE_PREIMAGE_LEN},
     pool5_joinsplit::{
         pool5_joinsplit_memo_hash, prove_pool5_joinsplit_sbf, rfq, ExecutePool5JoinSplitArgs,
         Pool5JoinSplitForm::Banked,
     },
+    pool_spend::quad_path_root,
 };
 
 /// One locally held, already-funded note and its authenticated placement.
@@ -24,36 +22,24 @@ pub struct Funding {
     pub index: u32,
 }
 
-/// Public information sent to the peer and retained by the recipient.
-/// Sending a proposal discloses the input nullifiers to the other party.
-#[derive(Clone)]
-pub struct Proposal {
-    pub args: ExecutePool5JoinSplitArgs,
-    pub envelopes: [Vec<u8>; 2],
+/// Send privately. The nullifier is for the issuer's outgoing leg.
+#[derive(Clone, Copy)]
+pub struct Invoice {
+    pub note: DrgPool5Note,
+    pub order_nf: [u8; 32],
 }
 
-impl Proposal {
-    pub fn frames(&self) -> [&[u8]; 2] {
-        [&self.envelopes[0], &self.envelopes[1]]
-    }
-}
-
-/// Private wallet state. Dropping before proof release abandons the proposal.
-/// After release only expiry or a confirmed competing spend revokes it.
-pub struct Draft<'a> {
-    wallet: &'a DreggFiClientWallet,
+pub struct Draft {
     witness: Pool5JoinSplitWitness,
-    proposal: Proposal,
-    invoice: DrgPool5Note,
-    side: usize,
-    expiry: u64,
+    review: Review,
+    backup: Vec<u8>,
 }
 
-/// Show locally to the user. Pin the digest for approval and retain the
-/// encrypted proposals before releasing the proof.
-#[derive(PartialEq, Eq)]
+/// Approve the complete local review. Only the quote is shared.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Review {
-    pub digest: [u8; 32],
+    pub quote: [u8; 32],
+    pub args: ExecutePool5JoinSplitArgs,
     pub scope: [u8; 32],
     pub expiry: u64,
     pub side: usize,
@@ -62,11 +48,42 @@ pub struct Review {
     pub change: u64,
 }
 
+const BACKUP: &[u8; 8] = b"DRGRFQ02";
+
 impl DreggFiClientWallet {
+    /// The random invoice salt doubles as a unique salt for a zero-valued
+    /// order input. Its nullifier is stable, its PoI blind is fresh.
+    fn order_input(&self, note: DrgPool5Note) -> Result<Pool5JoinSplitInput, Error> {
+        Ok(Pool5JoinSplitInput::dummy_with_salts(
+            12,
+            *self.custody.sk_spend(),
+            self.guardian_policy_root,
+            note.asset_id,
+            note.salt,
+            draw_os_bytes()?,
+        ))
+    }
+
+    pub fn rfq_invoice(
+        &self,
+        scope: [u8; 32],
+        asset: [u8; 32],
+        amount: u64,
+    ) -> Result<Invoice, Error> {
+        if amount == 0 {
+            return Err(Error::InvalidConfig("zero RFQ invoice"));
+        }
+        let note = DrgPool5Note::standard(asset, amount, self.owner_root(), draw_os_bytes()?);
+        let order = self.order_input(note)?;
+        let order_nf = pool5_nullifier(&order.sk_spend, &order.note.commitment(), 0, &scope);
+        Ok(Invoice { note, order_nf })
+    }
+
     fn d12_inputs(
         &self,
         tree: &SparsePool5Tree,
         funding: Funding,
+        order: Option<DrgPool5Note>,
     ) -> Result<[Pool5JoinSplitInput; 2], Error> {
         if tree.depth() != 12 {
             return Err(Pool5Error::InvalidDepth.into());
@@ -85,12 +102,16 @@ impl DreggFiClientWallet {
                 path,
                 bus_salt: draw_os_bytes()?,
             },
-            Pool5JoinSplitInput::dummy_from_os(
-                tree.depth(),
-                *sk,
-                self.guardian_policy_root,
-                funding.note.asset_id,
-            )?,
+            if let Some(invoice) = order {
+                self.order_input(invoice)?
+            } else {
+                Pool5JoinSplitInput::dummy_from_os(
+                    tree.depth(),
+                    *sk,
+                    self.guardian_policy_root,
+                    funding.note.asset_id,
+                )?
+            },
         ])
     }
 
@@ -103,11 +124,14 @@ impl DreggFiClientWallet {
         tree: &SparsePool5Tree,
         funding: Funding,
         counterparty: &WalletPublicDescriptor,
-        pay: DrgPool5Note,
-        receive: DrgPool5Note,
+        peer: Invoice,
+        own: Invoice,
         side: usize,
         expiry: u64,
-    ) -> Result<Draft<'_>, Error> {
+    ) -> Result<Draft, Error> {
+        counterparty.verify()?;
+        let pay = peer.note;
+        let receive = own.note;
         if side > 1
             || expiry == 0
             || !pay.is_standard()
@@ -130,30 +154,52 @@ impl DreggFiClientWallet {
             pay,
             DrgPool5Note::standard(pay.asset_id, change, self.owner_root(), draw_os_bytes()?),
         ];
-        let envelopes = [
-            seal_dreggfi_joinsplit_memo(counterparty, &scope, &notes, TREE, 0)?,
-            seal_dreggfi_joinsplit_memo(&self.descriptor(), &scope, &notes, TREE, 1)?,
+        let mut orders = [
+            rfq::order(&pay.commitment(), &own.order_nf),
+            rfq::order(&receive.commitment(), &peer.order_nf),
         ];
-        let hash = pool5_joinsplit_memo_hash(&[&envelopes[0], &envelopes[1]]);
+        orders.swap(0, side);
+        let quote = rfq::quote(&scope, expiry, &orders)
+            .ok_or(Error::InvalidConfig("invalid RFQ orders"))?;
+        let mut pt = Zeroizing::new(Vec::with_capacity(41 + 2 * POOL5_NOTE_PREIMAGE_LEN));
+        pt.extend_from_slice(BACKUP);
+        pt.extend_from_slice(&quote);
+        pt.push(side as u8);
+        pt.extend_from_slice(&receive.preimage());
+        pt.extend_from_slice(&notes[1].preimage());
+        let me = self.descriptor();
+        let backup = seal_note_discovery(&me.ek_1024, &me.dir_id, &pt)
+            .and_then(|env| env.encode())
+            .map_err(|e| Error::Passkey(format!("{e:?}")))?;
+        let hash = pool5_joinsplit_memo_hash(&[&backup]);
         let witness = Pool5JoinSplitWitness {
             depth: tree.depth(),
             pool_root: tree.root(),
             pool_scope: scope,
             tx_asset_id: pay.asset_id,
-            inputs: self.d12_inputs(tree, funding)?,
+            inputs: self.d12_inputs(tree, funding, Some(receive))?,
             out_note0: notes[0],
             out_note1: notes[1],
-            relayer_terms: rfq::terms(&scope, hash),
+            relayer_terms: rfq::terms(&quote, hash),
         };
         let (stmt, _, _) = witness.build_statement_and_trace_in(Banked)?;
         let args = ExecutePool5JoinSplitArgs::from_public(&stmt, hash, 0);
+        if rfq::capsule(&args) != Some(orders[side]) || args.nf0 == peer.order_nf {
+            return Err(Error::InvalidConfig("RFQ order nullifier mismatch"));
+        }
         Ok(Draft {
-            wallet: self,
             witness,
-            proposal: Proposal { args, envelopes },
-            invoice: receive,
-            side,
-            expiry,
+            backup,
+            review: Review {
+                quote,
+                scope,
+                expiry,
+                side,
+                pay,
+                receive,
+                change,
+                args,
+            },
         })
     }
 
@@ -179,7 +225,7 @@ impl DreggFiClientWallet {
             pool_root: tree.root(),
             pool_scope: scope,
             tx_asset_id: note.asset_id,
-            inputs: self.d12_inputs(tree, funding)?,
+            inputs: self.d12_inputs(tree, funding, None)?,
             out_note0: DrgPool5Note::standard(
                 note.asset_id,
                 0,
@@ -210,73 +256,93 @@ impl DreggFiClientWallet {
     }
 }
 
-impl Draft<'_> {
-    pub fn proposal(&self) -> &Proposal {
-        &self.proposal
-    }
-
-    /// Check the exact encrypted payment before authorizing the other party.
-    /// The peer's proof and unspentness are checked at atomic execution.
-    pub fn review(&self, peer: &Proposal, slot: u64) -> Result<Review, Error> {
-        let scope = self.witness.pool_scope;
-        let bad = Error::InvalidConfig("invalid or expired RFQ proposal");
-        let own = &self.proposal.args;
-        let raw = v3_envelope(&peer.envelopes[0], TREE, 0).ok_or_else(|| bad.clone())?;
-        if slot > self.expiry
-            || [own.nf0, own.nf1]
-                .iter()
-                .any(|nf| *nf == peer.args.nf0 || *nf == peer.args.nf1)
-            || self.invoice.commitment() != peer.args.cm_out0
-            || v3_envelope(&peer.envelopes[1], TREE, 1).is_none()
-            || pool5_joinsplit_memo_hash(&peer.frames()) != peer.args.memo_hash
-        {
-            return Err(bad);
-        }
-        let envelope = NoteDiscoveryEnvelope::decode(raw).map_err(|_| bad.clone())?;
-        let pt = self
-            .wallet
-            .custody
-            .open_note_discovery(&envelope)
-            .map_err(|_| bad.clone())?;
-        let cm = [peer.args.cm_out0, peer.args.cm_out1];
-        if decode_v3_note(&scope, TREE, 0, &cm, &pt) != Some(self.invoice) {
-            return Err(bad);
-        }
-        let mut legs = [
-            rfq::capsule(&self.proposal.args).ok_or_else(|| bad.clone())?,
-            rfq::capsule(&peer.args).ok_or_else(|| bad.clone())?,
+impl DreggFiClientWallet {
+    /// Use an authenticated successful exchange and trusted append tree.
+    /// Returns incoming payment and change, including any zero change.
+    pub fn recover_rfq(
+        &self,
+        scope: [u8; 32],
+        tree: &SparsePool5Tree,
+        expiry: u64,
+        legs: &[ExecutePool5JoinSplitArgs; 2],
+        first: u32,
+        backup: &[u8],
+    ) -> Result<[Funding; 2], Error> {
+        let bad = || Error::InvalidConfig("wrong RFQ backup or append");
+        let orders = [
+            rfq::capsule(&legs[0]).ok_or_else(bad)?,
+            rfq::capsule(&legs[1]).ok_or_else(bad)?,
         ];
-        legs.swap(0, self.side);
-        let digest = rfq::quote(&scope, self.expiry, &legs).ok_or(bad)?;
-        Ok(Review {
-            digest,
-            scope,
-            expiry: self.expiry,
-            side: self.side,
-            pay: self.witness.out_note0,
-            receive: self.invoice,
-            change: self.witness.out_note1.amount,
-        })
+        let quote = rfq::quote(&scope, expiry, &orders).ok_or_else(bad)?;
+        let env = NoteDiscoveryEnvelope::decode(backup).map_err(|_| bad())?;
+        let pt = self.custody.open_note_discovery(&env).map_err(|_| bad())?;
+        if tree.depth() != 12
+            || pt.len() != 41 + 2 * POOL5_NOTE_PREIMAGE_LEN
+            || &pt[..8] != BACKUP
+            || pt[8..40] != quote
+            || pt[40] > 1
+        {
+            return Err(bad());
+        }
+        let side = usize::from(pt[40]);
+        if pool5_joinsplit_memo_hash(&[backup]) != legs[side].memo_hash {
+            return Err(bad());
+        }
+        let open = |raw: &[u8], leg: usize, change: bool| {
+            let note =
+                DrgPool5Note::from_preimage(raw.try_into().map_err(|_| bad())?).ok_or_else(bad)?;
+            let cm = if change {
+                legs[leg].cm_out1
+            } else {
+                legs[leg].cm_out0
+            };
+            let index = first
+                .checked_add(2 * leg as u32 + u32::from(change))
+                .ok_or_else(bad)?;
+            let (path, _) = tree.opening(index).ok_or_else(bad)?;
+            if !note.is_standard()
+                || note.owner_root != self.owner_root()
+                || note.commitment() != cm
+                || quad_path_root(&cm, &path) != tree.root()
+            {
+                return Err(bad());
+            }
+            Ok(Funding { note, index })
+        };
+        let (payment, change) = pt[41..].split_at(POOL5_NOTE_PREIMAGE_LEN);
+        Ok([open(payment, 1 - side, false)?, open(change, side, true)?])
+    }
+}
+
+impl Draft {
+    pub fn review(&self, slot: u64) -> Result<&Review, Error> {
+        if slot > self.review.expiry {
+            return Err(Error::InvalidConfig("expired RFQ"));
+        }
+        Ok(&self.review)
     }
 
-    /// Consume the frozen witness and compare the final receipt to both the
-    /// reviewed capsule and the exact route checked by the Solana consumer.
+    /// Retain each revision under its own review.args.memo_hash until the
+    /// winning append is final. Replacement does not invalidate old proofs.
+    pub fn backup(&self) -> &[u8] {
+        &self.backup
+    }
+
+    /// Compare the entire local authorization and read back durable
+    /// custody before releasing a proof. No peer data enters this step.
     pub fn approve(
-        mut self,
-        peer: &Proposal,
-        accepted: &[u8; 32],
+        self,
+        accepted: &Review,
+        stored: &[u8],
         slot: u64,
         tier: SolanaSecurityTier,
     ) -> Result<ProvedSlab, Error> {
-        let review = self.review(peer, slot)?;
-        if review.digest != *accepted {
-            return Err(Error::InvalidConfig("RFQ changed after review"));
+        if self.review(slot)? != accepted || stored != self.backup.as_slice() {
+            return Err(Error::InvalidConfig("RFQ approval or backup mismatch"));
         }
-        let a = &self.proposal.args;
-        self.witness.relayer_terms = rfq::terms(accepted, a.memo_hash);
         let entropy = Zeroizing::new(draw_os_bytes::<32>()?);
         let (stmt, _, proof) = prove_pool5_joinsplit_sbf(&self.witness, Banked, tier, &entropy)?;
-        if Some(stmt) != rfq::statement(&review.scope, accepted, a) {
+        if Some(stmt) != rfq::statement(&accepted.scope, &accepted.quote, &accepted.args) {
             return Err(Error::InvalidConfig("RFQ statement drift"));
         }
         Ok(proof)

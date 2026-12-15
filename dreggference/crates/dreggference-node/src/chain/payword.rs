@@ -5,7 +5,7 @@ use super::*;
 use dreggference_sdk::{coreceipt_flash::ix_settle_or_refund_pool5_payword, pool_tab::*};
 use dreggference_wire::{
     coreceipt_flash::SettleOrRefundPool5PayWordArgs as Args,
-    pool5::{pool5_scope, Pool5State, POOL5_QUAD_DEPTH},
+    pool5::{pool5_scope, refresh::PREFIX_PROOF_BYTES, Pool5State, POOL5_QUAD_DEPTH},
     pool5_payword::*,
 };
 use dsig_solana_wire::{pcs::SolanaSecurityTier, wire::*, wprg::VkView};
@@ -31,6 +31,10 @@ pub struct Job {
     tier: u8,
     args: Vec<u8>,
     proof: Vec<u8>,
+    // Replaceable public transport data, excluded from package, stage salt
+    // and obligation. Pending packets always replay their exact signed bytes.
+    #[serde(skip)]
+    prefix: Option<Box<[u8; PREFIX_PROOF_BYTES]>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -103,6 +107,17 @@ pub enum Action {
 pub use dreggference_sdk::pool_tab::payword::sbf_key_digest;
 
 impl Job {
+    /// Original proven root for a public mirror to locate in append history.
+    pub fn spend_root(&self) -> Result<[u8; 32], ChainError> {
+        Ok(self.statement()?.0.pool_root)
+    }
+
+    /// Attach the result of SparsePool5Tree::prefix_proof for this run.
+    /// The driver authenticates the anchor before signing a new packet.
+    pub fn attach_prefix(&mut self, proof: [u8; PREFIX_PROOF_BYTES]) {
+        self.prefix = Some(Box::new(proof));
+    }
+
     pub fn route(&self) -> Route {
         self.route
     }
@@ -203,6 +218,7 @@ impl Job {
             tier: tier.tag(),
             args: args.encode_bytes().to_vec(),
             proof: proof.proof_bytes,
+            prefix: None,
         })
     }
 
@@ -297,7 +313,7 @@ impl Job {
             r.binding(&self.scope, args.expiry_slot, args.settle_mode),
         );
         let app = Address::from(r.program);
-        let consumer = ix_settle_or_refund_pool5_payword(
+        let mut consumer = ix_settle_or_refund_pool5_payword(
             &app,
             &writer,
             &verifier,
@@ -379,10 +395,13 @@ impl Job {
                 || pool.verifier_program() != &r.verifier
                 || pool.payword_vk_digest() != key
                 || pool.min_security_tier() > self.tier
-                || !pool.is_known_root(&args.pool_root)
             {
                 return Err(bad("stale opening or wrong deployment"));
             }
+            let suffix = self.prefix.as_deref().map_or(&[][..], |p| p.as_slice());
+            pool.check_spend_root(&args.pool_root, suffix)
+                .map_err(|_| bad("stale opening or invalid Pool5 prefix proof"))?;
+            consumer.data.extend_from_slice(suffix);
             if args.settle_mode == PAYWORD_SETTLE_MODE_REFUND && slot < args.expiry_slot {
                 return Ok(Progress::WaitingForExpiry(args.expiry_slot));
             }

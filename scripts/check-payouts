@@ -1,0 +1,15 @@
+#!/bin/bash
+# Run against warm libraries without editing a shared build tree.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+: "${PANZK:?path to warm libpanzk_zkvm rlib}" "${FIELD:?matching libdsig_field rlib}" "${BINFIELD:?matching libdsig_binfield rlib}"
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+lean +"$(cat panzk/lean/lean-toolchain)" -j2 --run docs/notes/AtomicPayouts.lean >"$work/expected"
+cp panzk/crates/panzk-zkvm/src/anchor_powercall.rs docs/notes/payout-oracle.rs "$work/"
+rustc +1.99.1 --edition 2024 -Ccodegen-units=1 -Copt-level=1 \
+  -L "dependency=$(dirname "$PANZK")" --extern "original=$PANZK" \
+  --extern "dsig_field=$FIELD" --extern "dsig_binfield=$BINFIELD" \
+  "$work/payout-oracle.rs" -o "$work/verify"
+"$work/verify" <"$work/expected"

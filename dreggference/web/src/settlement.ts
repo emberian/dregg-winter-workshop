@@ -1,4 +1,22 @@
-import { objectString } from "./api";
+import { ApiError, objectString, responseSignature } from "./api";
+
+/** Preserve the lookup key even for non-2xx responses. Only the explicit
+ * relay report distinguishes a mirror error from unknown inclusion. */
+export function relayFailure(error: unknown, fallbackTitle: string) {
+  const details = error instanceof ApiError ? error.details : undefined;
+  const signature = responseSignature(details);
+  const output = error instanceof Error ? error.message : "Unexpected application error.";
+  if (!signature) return { error: true, title: fallbackTitle, output };
+  const reconcile = objectString(details, "tx_status") === "confirmed" &&
+    objectString(details, "mirror_status") === "reconciliation_required";
+  return {
+    error: true, signature,
+    title: reconcile
+      ? "Relay reports confirmation · wallet sync incomplete"
+      : "Confirmation unknown · check the transaction before retrying",
+    output: `${output}\nTransaction signature: ${signature}\nSave this signature. Check finality and sync your wallet. Do not resend while the outcome is unresolved.`,
+  };
+}
 
 export function swapOutcome(response: unknown) {
   const route = objectString(response, "settlement_route");

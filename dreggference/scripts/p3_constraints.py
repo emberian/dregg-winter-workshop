@@ -8,13 +8,13 @@ fold values and Cantor coordinates. This kernel alone cannot certify a proof.
 
 import argparse
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
-from row_effects import local_osaka, transaction_sender
 from p3_fold import arithmetic, pack64
-from tower_fold import W, M
-
+from p3_profile import NORMAL
+from row_effects import local_osaka, transaction_sender
+from tower_fold import M, W
 
 FOLDS = (11, 12, 13, 14, 17, 18, 19, 20, 23, 24, 25, 26, 27, 28, 29, 30, 31)
 COUNTS = (43, 31, 22)
@@ -23,9 +23,13 @@ SELECTORS = sum(n * d for n, d in zip(COUNTS, DIMS, strict=True))
 FOLD_BYTES = (sum(COUNTS) + SELECTORS) * 32
 
 
-def payload(path, transcript, ring, fold):
+def payload(path, transcript, ring, fold, profile=NORMAL):
     """Trusted derived inputs plus the indicated slices of the original proof."""
-    assert len(transcript) == 1152 and len(ring) == 48 and len(fold) == FOLD_BYTES
+    assert (
+        len(transcript) == profile.draws
+        and len(ring) == 48
+        and len(fold) == profile.fold
+    )
 
     def read(name, size):
         data = (path / f"{name}.bin").read_bytes()
@@ -60,7 +64,7 @@ def basis():
     )
 
 
-def source(words=False):
+def source(words=False, profile=NORMAL):
     table, conversion = basis()
 
     # Re-encode raw GF192 once. Packed inputs are six planes of GF32.
@@ -76,7 +80,10 @@ def source(words=False):
     # Cache ab once per batch, and mask parity after combining all 3 terms.
     parts = []
     for i in range(6):
-        raw = [f"mulmod(limb({a},{i}),{b},@M@)" for a, b in [("a", "x"), ("b", "y"), ("c", "z")]]
+        raw = [
+            f"mulmod(limb({a},{i}),{b},@M@)"
+            for a, b in [("a", "x"), ("b", "y"), ("c", "z")]
+        ]
         parts.append(f"shl({i},and(xor({raw[0]},xor({raw[1]},{raw[2]})),@W@))")
     # At each Cantor coordinate perform the direct monomial recurrence
     # F[2i] + x * F[2i+1]. Unroll the fixed 32-coefficient schedule.
@@ -198,11 +205,14 @@ contract P3Constraints {
     }
 }
 """
-    order = "\n".join(f"mstore(add(r,{i * 32}),mload(add(data,{j * 32})))" for i, j in enumerate(FOLDS))
+    order = "\n".join(
+        f"mstore(add(r,{i * 32}),mload(add(data,{j * 32})))"
+        for i, j in enumerate(FOLDS)
+    )
     batches = []
     offset = 2472
-    coords = offset + 96 * 32
-    for i, (n, k) in enumerate(zip(COUNTS[:2], DIMS[:2], strict=True), 1):
+    coords = offset + sum(profile.counts) * 32
+    for i, (n, k) in enumerate(zip(profile.counts[:2], DIMS[:2], strict=True), 1):
         offset += n * 32
         coords += k * n * 32
         b = 32 * (10 + 6 * i)
@@ -218,17 +228,17 @@ contract P3Constraints {
                 weight:=xor(weight,times(u,xor(ood(mload(add(data,{b - 32})),p,{k * 32}),w)))
                 sigma:=rounds(sigma,p,add(terms,{a * 2}),128)
             }}""")
-    fields = dict(
-        EVAL="\n".join(eval_code),
-        PAIR="\n".join(f"v:=xor(v,{part})" for part in parts),
-        ORDER=order,
-        BATCHES="\n".join(batches),
-        WIDE=arithmetic(),
-        TABLE=table,
-        CONVERSION=conversion,
-        W=W,
-        M=M,
-    )
+    fields = {
+        "EVAL": "\n".join(eval_code),
+        "PAIR": "\n".join(f"v:=xor(v,{part})" for part in parts),
+        "ORDER": order,
+        "BATCHES": "\n".join(batches),
+        "WIDE": arithmetic(),
+        "TABLE": table,
+        "CONVERSION": conversion,
+        "W": W,
+        "M": M,
+    }
     for name, data in fields.items():
         script = script.replace(f"@{name}@", data)
     if words:
@@ -247,6 +257,13 @@ contract P3Constraints {
             mstore(add(data,1056),h)
             let alpha := mload(add(data,320))""",
         )
+    end = 2472 + profile.fold
+    script = script.replace("lt(j,22)", f"lt(j,{profile.counts[2]})")
+    script = script.replace(
+        "sub(5512,", f"sub({2472 + 32 * (sum(profile.counts) - 1)},"
+    )
+    for base in (35880, 36288, 36264):
+        script = script.replace(str(base), str(end + base - 35880))
     assert "@" not in script
     return script
 
@@ -284,7 +301,7 @@ def test(args):
         print("P3Constraints", len(runtime), "runtime bytes")
         for path in args.fixtures:
 
-            def read(name):
+            def read(name, path=path):
                 return (path / (name + ".bin")).read_bytes()
 
             data = payload(path, read("draws"), read("ring"), read("fold"))
@@ -294,12 +311,16 @@ def test(args):
                 # direct proof must bind its supplied point independently.
                 h = bytearray(data[792:816])
                 h[0] ^= 1
-                point = bytearray(b"".join(data[24 * i : 24 * i + 24] for i in reversed(FOLDS)))
+                point = bytearray(
+                    b"".join(data[24 * i : 24 * i + 24] for i in reversed(FOLDS))
+                )
                 point[:24] = bytes(a ^ b for a, b in zip(point[:24], h))
                 data = data[:792] + bytes(24) + data[816:] + point
             if args.emit:
                 (args.emit / (path.name + ".bin")).write_bytes(data)
-            result = rpc("eth_call", dict(to=target, data="0x" + data.hex()), "latest")
+            result = rpc(
+                "eth_call", {"to": target, "data": "0x" + data.hex()}, "latest"
+            )
             assert int(result, 16) == 1
             gas = int(send(data, target)["gasUsed"], 16)
             intrinsic = 21000 + len(data) * 16 - data.count(0) * 12

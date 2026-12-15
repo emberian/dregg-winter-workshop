@@ -108,6 +108,7 @@ fn fixture() -> (Job, Value, Value) {
         tier: 1,
         args: args.encode_bytes().to_vec(),
         proof: vec![4; 8000],
+        prefix: None,
     };
     let mut vk = vec![0; VK_HEADER_BYTES];
     vk[..8].copy_from_slice(VK_MAGIC);
@@ -434,8 +435,35 @@ fn resume_uses_the_stage_byte_cursor_after_lost_history() {
 
 #[test]
 fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
-    let (job, pool, _) = fixture();
+    exercise_verified_header(false);
+    exercise_verified_header(true);
+}
+
+fn exercise_verified_header(delayed: bool) {
+    let (mut job, mut pool, _) = fixture();
     let payer = Keypair::new();
+    if delayed {
+        use dreggference_wire::pool5::{SparsePool5Tree, POOL5_RECENT_ROOTS_CAP};
+        let mut data = BASE64.decode(pool["data"][0].as_str().unwrap()).unwrap();
+        let mut ledger = Pool5State::load(&mut data).unwrap();
+        let mut mirror = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        for i in 1..=POOL5_RECENT_ROOTS_CAP + 1 {
+            let leaf = [i as u8; 32];
+            ledger.insert_leaf(leaf).unwrap();
+            mirror.insert(leaf).unwrap();
+            if i == 1 {
+                job.args[1..33].copy_from_slice(&mirror.root());
+            }
+        }
+        let root = job.spend_root().unwrap();
+        assert!(!ledger.is_known_root(&root));
+        let salt = Session::salt(&job, payer.pubkey()).unwrap();
+        let serialized = serde_json::to_vec(&job).unwrap();
+        job.attach_prefix(mirror.prefix_proof(1, &root).unwrap());
+        assert_eq!(salt, Session::salt(&job, payer.pubkey()).unwrap());
+        assert_eq!(serialized, serde_json::to_vec(&job).unwrap());
+        pool = account(job.route.program, &data);
+    }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("job");
     SponsorBook::create(&path, payer.pubkey(), 2_000_000).unwrap();
@@ -498,7 +526,11 @@ fn verified_header_drives_opcode_102_and_rechecks_confirmation_after_restart() {
         wincode::deserialize(&bytes).unwrap();
     let ix = &tx.message.instructions()[0];
     assert_eq!(ix.data[0], 102);
-    assert_eq!(ix.data, job.args);
+    assert_eq!(&ix.data[..job.args.len()], job.args.as_slice());
+    assert_eq!(
+        &ix.data[job.args.len()..],
+        job.prefix.as_deref().map_or(&[][..], |p| p.as_slice())
+    );
     assert_eq!(
         tx.message.static_account_keys()[ix.program_id_index as usize],
         job.route.program.into()

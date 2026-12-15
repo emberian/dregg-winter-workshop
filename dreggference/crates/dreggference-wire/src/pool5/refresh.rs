@@ -6,6 +6,8 @@
 //! without learning which old leaf the wallet holds. This does not establish
 //! ownership, non-consumption, availability or finality. New leaves need an
 //! initial opening. A proof already bound to an old root still names that root.
+//! For a delayed spend, [`Pool5State::check_spend_root`] instead authenticates
+//! that exact old root as a padded prefix of a retained on-chain snapshot.
 
 use super::{Pool5State, POOL5_QUAD_DEPTH as DEPTH, POOL5_QUAD_ZERO_HASHES};
 use crate::pool_spend::{quad_node_hash, quad_path_root, QuadStep};
@@ -113,31 +115,173 @@ pub fn publish(
     let path = checked_path(&last_old_leaf, old.count - 1, path_at_new)?;
     let mut encoded = [0u8; MAX_UPDATE_BYTES];
     let mut offset = 0;
-    let mut prior = last_old_leaf;
-    let mut current = last_old_leaf;
-    for (l, step) in path.iter().enumerate() {
-        let mut row = step.children(&current);
+    verify_boundary(last_old_leaf, old.root, new.root, |l, current| {
+        let step = path[l];
+        let row = step.children(current);
         for k in changes(old.count, new.count, l) {
             encoded[offset..offset + 32].copy_from_slice(&row[k]);
             offset += 32;
         }
-        current = quad_node_hash(&row);
-        // The left siblings of the old boundary leaf remain unchanged.
-        // Replace its current subtree and clear later siblings to reconstruct
-        // the old root alongside the new one without copying a second path.
-        let pos = usize::from(step.position);
-        row[pos] = prior;
-        row[pos + 1..].fill(POOL5_QUAD_ZERO_HASHES[l]);
-        prior = quad_node_hash(&row);
-    }
-    if prior != old.root {
-        return Err(RefreshError::OldRootMismatch);
-    }
-    if current != new.root {
-        return Err(RefreshError::NewRootMismatch);
-    }
+        step
+    })?;
     out[..len].copy_from_slice(&encoded[..len]);
     Ok(len)
+}
+
+// Both the mirror and the ledger fold the same boundary path. The ledger
+// decodes one row at a time, without a heap allocation or full path copy.
+fn verify_boundary(
+    last_old_leaf: [u8; 32],
+    old_root: [u8; 32],
+    new_root: [u8; 32],
+    mut step_at: impl FnMut(usize, &[u8; 32]) -> QuadStep,
+) -> Result<(), RefreshError> {
+    let mut prior = last_old_leaf;
+    let mut current = last_old_leaf;
+    for (l, zero) in POOL5_QUAD_ZERO_HASHES[..DEPTH].iter().enumerate() {
+        let step = step_at(l, &current);
+        let mut row = step.children(&current);
+        current = quad_node_hash(&row);
+        // Left siblings are unchanged. Replace the boundary subtree and
+        // clear later siblings to recover the padded prefix at every level.
+        let pos = usize::from(step.position);
+        row[pos] = prior;
+        row[pos + 1..].fill(*zero);
+        prior = quad_node_hash(&row);
+    }
+    if prior != old_root {
+        return Err(RefreshError::OldRootMismatch);
+    }
+    if current != new_root {
+        return Err(RefreshError::NewRootMismatch);
+    }
+    Ok(())
+}
+
+/// Optional spend suffix. Two u32 LE counts (old, anchor), the commitment
+/// at old − 1, then its 12 rows of three siblings in the anchor tree.
+/// Positions are derived from the public count, never from the spent leaf.
+pub const PREFIX_PROOF_BYTES: usize = 8 + 32 + MAX_UPDATE_BYTES;
+
+/// Split an ordinary single-root instruction from its optional suffix.
+pub fn split_spend_body(body: &[u8], width: usize) -> Option<(&[u8], &[u8])> {
+    let suffix = body.get(width..)?;
+    (suffix.is_empty() || suffix.len() == PREFIX_PROOF_BYTES).then(|| body.split_at(width))
+}
+
+/// RFQ can have distinct roots. An extended body adds a nonzero mask
+/// (bit 0 for A, bit 1 for B), then the selected witnesses in leg order.
+pub fn split_rfq_body(body: &[u8]) -> Option<(&[u8], [&[u8]; 2])> {
+    let width = 8 + 2 * super::ExecutePool5JoinSplitArgs::BODY_LEN;
+    let base = body.get(..width)?;
+    let Some((&mask, proofs)) = body[width..].split_first() else {
+        return Some((base, [&[], &[]]));
+    };
+    let pair = match mask {
+        1 if proofs.len() == PREFIX_PROOF_BYTES => [proofs, &[][..]],
+        2 if proofs.len() == PREFIX_PROOF_BYTES => [&[][..], proofs],
+        3 if proofs.len() == 2 * PREFIX_PROOF_BYTES => {
+            let (a, b) = proofs.split_at(PREFIX_PROOF_BYTES);
+            [a, b]
+        }
+        _ => return None,
+    };
+    Some((base, pair))
+}
+
+impl<D: AsRef<[u8]>> Pool5State<D> {
+    // Check both ring ages before modular indexing. Never accept a slot
+    // recycled for a different count, even if supplied with its new hash.
+    fn prefix_anchor(&self, count: u32) -> Option<[u8; 32]> {
+        use crate::anon_pool::{CHECKPOINT_INTERVAL, CHECKPOINT_ROOTS_CAP};
+        let tip = self.next_leaf_index();
+        if count == 0 || count > tip {
+            return None;
+        }
+        if tip - count < super::POOL5_RECENT_ROOTS_CAP as u32 {
+            return Some(*self.recent_root_at(Self::root_slot(count)));
+        }
+        let checkpoint = count / CHECKPOINT_INTERVAL;
+        if count % CHECKPOINT_INTERVAL == 0
+            && tip / CHECKPOINT_INTERVAL - checkpoint < CHECKPOINT_ROOTS_CAP as u32
+        {
+            return Some(*self.checkpoint_root_at(Self::checkpoint_slot(checkpoint)));
+        }
+        None
+    }
+
+    /// Verify a spend's exact statement root against this authenticated
+    /// pool, without promoting the root into either ring. An absent suffix
+    /// retains the ordinary root check. A supplied suffix must always verify.
+    pub fn check_spend_root(&self, root: &[u8; 32], suffix: &[u8]) -> Result<(), RefreshError> {
+        if suffix.is_empty() {
+            return self
+                .is_known_root(root)
+                .then_some(())
+                .ok_or(RefreshError::OldRootMismatch);
+        }
+        if suffix.len() != PREFIX_PROOF_BYTES {
+            return Err(RefreshError::WrongLength);
+        }
+        let old = u32::from_le_bytes(suffix[..4].try_into().unwrap());
+        let anchor = u32::from_le_bytes(suffix[4..8].try_into().unwrap());
+        if self.depth() as usize != DEPTH || old == 0 || old >= anchor || anchor > self.capacity() {
+            return Err(RefreshError::InvalidInterval);
+        }
+        let tip = self
+            .prefix_anchor(anchor)
+            .ok_or(RefreshError::InvalidSnapshot)?;
+        let leaf = suffix[8..40].try_into().unwrap();
+        if leaf == [0; 32] || *root == [0; 32] || tip == [0; 32] {
+            return Err(RefreshError::InvalidOpening);
+        }
+        verify_boundary(leaf, *root, tip, |l, _| QuadStep {
+            position: (((old - 1) >> (2 * l)) & 3) as u8,
+            siblings: core::array::from_fn(|i| {
+                let start = 40 + (l * 3 + i) * 32;
+                suffix[start..start + 32].try_into().unwrap()
+            }),
+        })
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl super::SparsePool5Tree {
+    /// Build a delayed-spend suffix from public appends only. Prefer a
+    /// checkpoint for its longer lifetime. The caller supplies the count
+    /// captured with the original proof, never the private input index.
+    pub fn prefix_proof(
+        &self,
+        old: u32,
+        old_root: &[u8; 32],
+    ) -> Result<[u8; PREFIX_PROOF_BYTES], RefreshError> {
+        use crate::anon_pool::CHECKPOINT_INTERVAL;
+        if self.depth() != DEPTH || old == 0 || old >= self.len() {
+            return Err(RefreshError::InvalidInterval);
+        }
+        let checkpoint = self.len() / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL;
+        let anchor = if checkpoint > old {
+            checkpoint
+        } else {
+            self.len()
+        };
+        let (path, tip) = self
+            .opening_at(old - 1, anchor)
+            .ok_or(RefreshError::InvalidOpening)?;
+        let leaf = self.node(0, old - 1);
+        verify_boundary(leaf, *old_root, tip, |l, _| path[l])?;
+        let mut out = [0; PREFIX_PROOF_BYTES];
+        out[..4].copy_from_slice(&old.to_le_bytes());
+        out[4..8].copy_from_slice(&anchor.to_le_bytes());
+        out[8..40].copy_from_slice(&leaf);
+        for (dst, hash) in out[40..]
+            .chunks_exact_mut(32)
+            .zip(path.iter().flat_map(|s| &s.siblings))
+        {
+            dst.copy_from_slice(hash);
+        }
+        Ok(out)
+    }
 }
 
 /// Verify the saved path, apply an untrusted public update and verify the
@@ -366,6 +510,9 @@ mod tests {
                 tree.insert(leaf(i)).unwrap()
             );
         }
+        let first = pin(&tree, 1);
+        let stale = tree.prefix_proof(1, &first.root).unwrap();
+        host.check_spend_root(&first.root, &stale).unwrap();
         let old = Snapshot::from_pool(&host, &program).unwrap();
         let prior = tree.opening(13).unwrap().0;
         for i in 64..4160 {
@@ -376,6 +523,23 @@ mod tests {
         }
         let new = Snapshot::from_pool(&host, &program).unwrap();
         assert!(!host.is_known_root(&old.root));
+        // Slot 64 now holds 4160. A certificate for the displaced
+        // checkpoint is stale, but a fresh one can rescue the same proof.
+        assert_eq!(
+            host.check_spend_root(&first.root, &stale),
+            Err(RefreshError::InvalidSnapshot)
+        );
+        assert!(host.check_spend_root(&old.root, &[]).is_err());
+        let proof = tree.prefix_proof(old.count, &old.root).unwrap();
+        host.check_spend_root(&old.root, &proof).unwrap();
+        assert!(!host.is_known_root(&old.root));
+        assert!(host.check_spend_root(&first.root, &proof).is_err());
+        assert!(host.check_spend_root(&old.root, &proof[1..]).is_err());
+        for offset in [0, 4, 8, 40, PREFIX_PROOF_BYTES - 1] {
+            let mut changed = proof;
+            changed[offset] ^= 1;
+            assert!(host.check_spend_root(&old.root, &changed).is_err());
+        }
         let mut packet = [0; MAX_UPDATE_BYTES];
         let bytes = publish(
             old,
@@ -387,5 +551,18 @@ mod tests {
         .unwrap();
         let path = refresh(old, new, 13, leaf(13), &prior, &packet[..bytes]).unwrap();
         assert_eq!(&path[..], &tree.opening(13).unwrap().0[..]);
+        // The anchor survives leaving the fast ring. Exercise the long
+        // checkpoint path and a non-aligned boundary in the live tree.
+        for i in 4160..4400 {
+            host.insert_leaf(leaf(i)).unwrap();
+            tree.insert(leaf(i)).unwrap();
+        }
+        host.check_spend_root(&old.root, &proof).unwrap();
+        for n in [1, 2, 3, 4, 21, 63, 65, 4095, 4097, 4399] {
+            let root = pin(&tree, n).root;
+            let p = tree.prefix_proof(n, &root).unwrap();
+            host.check_spend_root(&root, &p).unwrap();
+            assert!(tree.prefix_proof(n, &[3; 32]).is_err());
+        }
     }
 }

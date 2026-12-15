@@ -13,16 +13,18 @@ fn publish(
     pool: &mut AccountView,
     record: &mut AccountView,
     leaves: &[u8],
+    capsule: &[u8],
 ) -> ProgramResult {
     let first = rd_u64(&pool.try_borrow()?, COUNT).to_le_bytes();
     let key = pool.address().as_ref();
-    let len = LEAVES + leaves.len();
+    let len = LEAVES + leaves.len() + capsule.len();
     create_pda_funded(id, payer, record, &[RECORD, key, &first], len, len)?;
     let mut out = record.try_borrow_mut()?;
     out[..8].copy_from_slice(RECORD);
     out[8..40].copy_from_slice(key);
     out[FIRST..LEAVES].copy_from_slice(&first);
-    out[LEAVES..].copy_from_slice(leaves);
+    out[LEAVES..LEAVES + leaves.len()].copy_from_slice(leaves);
+    out[LEAVES + leaves.len()..].copy_from_slice(capsule);
     let mut data = pool.try_borrow_mut()?;
     for leaf in leaves.as_chunks::<32>().0 {
         let root = append(&H, &mut data, *leaf).ok_or(BAD)?;
@@ -36,7 +38,7 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let [payer, pool, record, system] = a else {
         return Err(BAD);
     };
-    if data.len() != 97 || system.address() != &pinocchio_system::ID {
+    if !matches!(data.len(), 97 | 129) || system.address() != &pinocchio_system::ID {
         return Err(BAD);
     }
     let genesis: &[u8; 32] = data[..32].try_into().unwrap();
@@ -70,8 +72,8 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         lamports: amount,
     }
     .invoke()?;
-    let leaf = deposit_leaf(&H, amount, owner, data[73..].try_into().unwrap());
-    publish(id, payer, pool, record, &leaf)
+    let leaf = deposit_leaf(&H, amount, owner, data[73..97].try_into().unwrap());
+    publish(id, payer, pool, record, &leaf, &data[97..])
 }
 
 #[inline(never)]
@@ -106,7 +108,7 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
     let header = stage::payload_start(&s).ok_or(STATE)?;
     // A lease cannot be consumed without returning its entire balance.
     // Once expired, only the independent sweep path remains.
-    let (refunds, payout) = if data.is_empty() {
+    let (refunds, payout) = if matches!(data.len(), 0 | 32) {
         refunds.split_at_mut(refunds.len())
     } else if refunds.len() == 3 && data.len() == 12 {
         refunds.split_at_mut(2)
@@ -162,6 +164,12 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         )
         .ok_or(BAD)?;
         (memo, amount - fee, shares)
+    } else if data.len() == 32 {
+        if amount == 0 || !padded_from(&H, io, 1) {
+            return Err(BAD);
+        }
+        let memo = send_memo(&H, to, data.try_into().unwrap()).ok_or(BAD)?;
+        (memo, amount, [0; 3])
     } else {
         (*to, amount, [0; 3])
     };
@@ -185,7 +193,7 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
             || &b[..8] != POOL
             || b[TIER] != s[stage::PROFILE]
             || b[SCOPE..TIER] != io[..32]
-            || !matches!(root.len(), DEPOSIT_LEN | SPEND_LEN)
+            || leaf_bytes(root.len()).is_none()
             || &root[..8] != RECORD
             || &root[8..40] != pool_key.as_ref()
             || root[ROOT..ROOT + 32] != io[32..64]
@@ -206,7 +214,13 @@ fn spend(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
         )?;
         marker.try_borrow_mut()?.copy_from_slice(SPENT);
     }
-    publish(id, payer, pool, record, &io[128..224])?;
+    if data.len() == 32 {
+        publish(id, payer, pool, record, &io[128..160], data)?;
+    } else if amount == 0 || !padded_from(&H, io, 0) {
+        // General spends retain every output. A full withdrawal with
+        // three verified pads needs no new root, even at tree capacity.
+        publish(id, payer, pool, record, &io[128..224], &[])?;
+    }
     if amount != 0 {
         pool.set_lamports(pool.lamports().checked_sub(amount).ok_or(STATE)?);
         credit(dest, net)?;

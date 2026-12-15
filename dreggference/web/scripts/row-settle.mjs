@@ -53,8 +53,22 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool,la
     ? (await transact(build.phi+args.at(-1),"0x0")).contractAddress : null;
   const implementation=service
     ? (await transact(build.judge+args.join("")+word(0),"0x0")).contractAddress : null;
+  const p3=process.env.ROW_P3_BUNDLE;
+  let dotArgs="",dotProof;
+  if(p3) {
+    assert.equal(await rpc("eth_chainId"),"0x7a69");
+    assert.match(await rpc("web3_clientVersion"),/anvil/i);
+    const init=JSON.parse(readFileSync(p3,"utf8"));
+    const deployed=[];
+    for(const code of init) deployed.push(code?(await transact(code,"0x0")).contractAddress:"0x0");
+    const decision=execFileSync("python3",["-B",
+      fileURLToPath(new URL("../../scripts/p3_dot.py",import.meta.url)),
+      "--decision",...deployed.slice(0,6)],{encoding:"utf8",stdio:["ignore","pipe","inherit"]}).trim();
+    dotProof=(await transact(decision,"0x0")).contractAddress;
+    dotArgs=word(dotProof)+word(deployed[6]);
+  }
   const verifier = (await transact(build.stages+args.join("")+word(pool)
-    +(service?word(implementation):"")+(terminal?word(terminal):"")+(tower?word(tower):""),"0x0")).contractAddress;
+    +(service?word(implementation):"")+(terminal?word(terminal):"")+(tower?word(tower):"")+dotArgs,"0x0")).contractAddress;
   const vk = await rpc("web3_sha3","0x"+build.blocks[0]);
   if (process.env.ROW_RESIDENT) {
     const deployments=[];
@@ -129,7 +143,7 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool,la
     const y = result.proof.slice(26384*2,44624*2);
     const grouped=stream && paired;
     const blocks=stream?build.soloBlocks:build.blocks;
-    const {tree,hint,phi,advice,answerNanos,quotientNanos,release,priorWire=[]} = grouped
+    const {tree,hint,phi,dot,swapped,advice,answerNanos,quotientNanos,release,priorWire=[]} = grouped
       ? await batch.take(result)
       : relay(stream?"solo":"expand",Buffer.from(result.statement+result.proof,"hex"),stream?build.soloKey:vk);
     const wire = [...priorWire];
@@ -167,6 +181,29 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool,la
     const openingAdvice=phi?.slice(0,11600);
     const endpoint=joint?phi.slice(11600):"";
     const bind=point=>encode("start(bytes,bytes)",[state,result.proof.slice(0,44624*2)+point]);
+    let dotCost;
+    if(p3) {
+      const prefix=result.proof.slice(0,23392*2);
+      const data=cert=>encode("proveDot(bytes,bytes,bytes)",[state,prefix,cert]);
+      // The original unproved continuation cannot activate the next step.
+      await reject(verifier,bind(endpoint));
+      for(const offset of [0,32,968,1328,dot.length/2-1])
+        await reject(verifier,data(mutate(dot,offset)));
+      if(swapped) {
+        // This changes the authenticated operands, but retains all products
+        // and the sum. First check that the proof itself is valid.
+        assert.equal(swapped.slice(2656,2736),dot.slice(2656,2736));
+        const subject=await rpc("web3_sha3","0x"+state.slice(2160)+prefix.slice(0,23344*2)+dot.slice(2656,2736));
+        const checked=await rpc("eth_call",{to:dotProof,data:sig("checkedDotPoint()")+subject.slice(2)+swapped},"latest");
+        assert.equal(checked.length,2+312*2);
+        await assert.rejects(()=>rpc("eth_call",{to:verifier,data:data(swapped)},"latest"),/dot operands/);
+      }
+      const used=data(dot);
+      state=next(await stage(used));
+      dotCost=wire.at(-1);
+      await reject(verifier,used);
+      await reject(vault,call);
+    }
     if (joint) await reject(verifier,bind(mutate(endpoint,0)));
     const bound=await stage(bind(endpoint));
     state=next(bound);
@@ -208,7 +245,7 @@ export async function deployRows({tier,deploy,transact,rpc,sig,word,tail,pool,la
     await reject(verifier,last);
     await reject(vault,call);
     if (paired) assert.ok(await ready(result));
-    return {...(joint?{joined:true,phiBytes:6800}:terminal?{phiGas:gas.at(-2),phiBytes:5800}:{}),...(advice?{layerAdvice:advice.length/2,answerNanos,quotientNanos}:{}),transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
+    return {...(p3?{p3Residual:dotCost,swapRefused:!!swapped}:{}),...(joint?{joined:true,phiBytes:6800}:terminal?{phiGas:gas.at(-2),phiBytes:5800}:{}),...(advice?{layerAdvice:advice.length/2,answerNanos,quotientNanos}:{}),transactions:gas.length,gas:gas.reduce((a,b)=>a+b),peak:Math.max(...gas),
       wire,bytes:wire.reduce((sum,r)=>sum+r.bytes,0),hash:receipt.transactionHash,
       ...(joint?{jointFinalGas:gas.at(-1)}:paired?{openingOnlyGas:gas.at(-1)}:{openingAndVaultGas:gas.at(-1)})};
   }

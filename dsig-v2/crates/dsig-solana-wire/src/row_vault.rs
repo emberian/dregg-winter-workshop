@@ -14,12 +14,23 @@ pub const COUNT: usize = 48;
 pub const BALANCE: usize = 56;
 pub const FRONTIER: usize = 64;
 pub const POOL_LEN: usize = FRONTIER + 16 * 3 * 32;
-// Each published record commits one deposit or the three spend outputs.
+// A capsule record holds one leaf and one opaque recovery capsule.
+// Only the leaf is appended to the frontier.
 pub const ROOT: usize = 40;
 pub const FIRST: usize = 72;
 pub const LEAVES: usize = 80;
 pub const DEPOSIT_LEN: usize = LEAVES + 32;
+pub const CAPSULE_LEN: usize = DEPOSIT_LEN + 32;
 pub const SPEND_LEN: usize = LEAVES + 96;
+
+/// Number of actual leaf bytes, excluding the optional capsule.
+pub fn leaf_bytes(record_len: usize) -> Option<usize> {
+    match record_len {
+        DEPOSIT_LEN | CAPSULE_LEN => Some(32),
+        SPEND_LEN => Some(96),
+        _ => None,
+    }
+}
 pub const VK: [u8; 32] = [
     0xa3, 0x0f, 0x0a, 0x2d, 0x62, 0x98, 0x37, 0x2e, 0x6d, 0x37, 0x0c, 0x77, 0xb5, 0x46, 0x78, 0x39,
     0x1a, 0x38, 0x31, 0x65, 0xcd, 0x56, 0x71, 0xa3, 0xb1, 0xaa, 0xd5, 0x9a, 0x41, 0xbb, 0x0c, 0x4f,
@@ -67,6 +78,33 @@ pub fn deposit_leaf(
         salt,
     ])
 }
+
+/// The verified output must open to this specific zero-valued native
+/// note to omit it. Never elide an arbitrary commitment on a caller hint.
+/// The two nullifiers and zero-based slot make each padding note distinct.
+pub fn padding(h: &impl Keccak256Oracle, io: &[u8], slot: u8) -> [u8; 32] {
+    let owner = h.keccak256_slices(&[b"ROWPAD02", &io[..32], &io[64..128], &[slot]]);
+    deposit_leaf(h, 0, &owner, &[0; 24])
+}
+
+pub fn padded_from(h: &impl Keccak256Oracle, io: &[u8], first: u8) -> bool {
+    first < 3
+        && io.len() == 352
+        && (first..3).all(|slot| {
+            let i = 128 + usize::from(slot) * 32;
+            io[i..i + 32] == padding(h, io, slot)
+        })
+}
+
+/// Disjoint from a plain payout, which must match the memo's low 20 bytes.
+pub fn send_memo(
+    h: &impl Keccak256Oracle,
+    destination: &[u8; 32],
+    capsule: &[u8; 32],
+) -> Option<[u8; 32]> {
+    let memo = h.keccak256_slices(&[b"ROWSEND2", destination, capsule]);
+    (memo[12..] != destination[12..]).then_some(memo)
+}
 /// Base-four frontier. Save only completed siblings to the left of
 /// the next leaf. The other children are the level's empty subtree.
 pub fn append(h: &impl Keccak256Oracle, pool: &mut [u8], mut node: [u8; 32]) -> Option<[u8; 32]> {
@@ -111,4 +149,34 @@ pub fn exit_memo(
 ) -> Option<[u8; 32]> {
     let memo = h.keccak256_slices(&[b"ROWEXIT1", program, recipient, sponsor, writer, quote]);
     (recipient != &[0; 32] && memo[12..] != recipient[12..]).then_some(memo)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keccak::HostKeccak256 as H;
+
+    #[test]
+    fn only_native_padding_at_the_proved_slot_is_elidable() {
+        let mut io = [0u8; 352];
+        io[64] = 1;
+        for slot in 0..3 {
+            let pad = padding(&H, &io, slot);
+            let i = 128 + usize::from(slot) * 32;
+            io[i..i + 32].copy_from_slice(&pad);
+        }
+        assert!(padded_from(&H, &io, 0));
+        for slot in 0..3 {
+            let mut changed = io;
+            let i = 128 + slot * 32;
+            changed[i..i + 32].copy_from_slice(&deposit_leaf(&H, 1, &[1; 32], &[0; 24]));
+            assert!(!padded_from(&H, &changed, 0));
+            assert_eq!(padded_from(&H, &changed, 1), slot == 0);
+        }
+        for offset in [0, 64, 96, 160, 192] {
+            let mut changed = io;
+            changed[offset] ^= 1;
+            assert!(!padded_from(&H, &changed, 1));
+        }
+    }
 }

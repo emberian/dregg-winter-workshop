@@ -1,36 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
 //! Ordered bilateral, fee-free shielded swaps. Each side proves a *single* spend.
 //! The quoted output commitment is checked privately by its intended recipient.
-//! Never include the resulting route binding in a capsule (hash cycle).
+//! Each leg pins one one-shot nullifier across all funding revisions.
 
 use super::{
     keccak256_hash, ExecutePool5JoinSplitArgs, Pool5JoinSplitPublic, Pool5JoinSplitRelayerTerms,
 };
 
-const DOMAIN: &[u8] = b"DRGPOOL5/SOL/RFQ/v1";
+const DOMAIN: &[u8] = b"DRGPOOL5/SOL/RFQ/v2";
 
-/// Digest of the canonical instruction body, then the payment commitment.
-/// Change, membership root, both nullifiers and discovery are fixed before consent.
+/// Only the payment and order nullifier are shared across revisions.
+/// Every other field is still bound by the payer's individual statement.
+pub fn order(payment: &[u8; 32], nf: &[u8; 32]) -> [u8; 64] {
+    let mut out = [0; 64];
+    out[..32].copy_from_slice(payment);
+    out[32..].copy_from_slice(nf);
+    out
+}
+
 pub fn capsule(a: &ExecutePool5JoinSplitArgs) -> Option<[u8; 64]> {
     if a.public_withdraw_amount != 0
         || a.relayer_fee != 0
         || a.pub_asset != [0; 32]
         || a.decimals != 0
         || a.cm_out0 == [0; 32]
+        || a.nf1 == [0; 32]
         || a.nf0 == a.nf1
     {
         return None;
     }
-    let mut out = [0; 64];
-    out[..32].copy_from_slice(&keccak256_hash(&a.encode_bytes()[1..]));
-    out[32..].copy_from_slice(&a.cm_out0);
-    Some(out)
+    Some(order(&a.cm_out0, &a.nf1))
 }
 
 /// The last valid slot is inclusive. The caller checks the clock at execution.
 /// The consumer recomputes both capsules from the supplied canonical bodies.
 pub fn quote(scope: &[u8; 32], expiry: u64, legs: &[[u8; 64]; 2]) -> Option<[u8; 32]> {
-    if expiry == 0 || legs[0] == legs[1] || legs.iter().any(|c| c[32..] == [0; 32]) {
+    if expiry == 0
+        || legs[0][..32] == legs[1][..32]
+        || legs[0][32..] == legs[1][32..]
+        || legs
+            .iter()
+            .any(|c| c[..32] == [0; 32] || c[32..] == [0; 32])
+    {
         return None;
     }
     const N: usize = DOMAIN.len();

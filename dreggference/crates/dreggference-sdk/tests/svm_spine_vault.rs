@@ -836,11 +836,11 @@ impl Env {
 fn a_vault_on_the_prefix_spine_rail_pays_a_payout_proven_under_the_lean_slbc_circuit() {
     use dreggference_sdk::spine_vault::{ix_claim_zk_spine_outbox_slbc, SpineOutboxSlbc, OUTBOX_SPINE_SLBC};
     use dreggference_wire::spine_outbox::SpineOutboxClaim;
-    use dsig_solana_sbf::prover::{encode_slbc_vk_payload, prove_slbc_for_sbf};
+    use dsig_solana_sbf::prover::{encode_slbc_vk_payload_for_sbf, prove_slbc_for_sbf};
 
     let mut env = setup();
     let program = env.program;
-    let (vk_payload, vk_digest) = encode_slbc_vk_payload(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
+    let (vk_payload, vk_digest) = encode_slbc_vk_payload_for_sbf(OUTBOX_SPINE_SLBC).expect("the circuit fits the SBF verifier");
     assert_eq!(vk_digest, dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST);
     let registrar = funded(&mut env.svm, 40);
     let spine_vk = freeze_vk(&mut env.svm, &env.verifier, &registrar, [0x5B; 32], &vk_payload);

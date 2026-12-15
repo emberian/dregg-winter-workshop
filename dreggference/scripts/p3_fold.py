@@ -11,15 +11,15 @@ Each query's coordinates run from W_(k-1) through W_0. No authentication
 or sumcheck comparisons are performed in the folding kernel itself.
 """
 
+import struct
 from functools import reduce
 from operator import xor
 from pathlib import Path
-import struct
 
 from native_basis import transport
 from p3_profile import NORMAL
-from tower_fold import W, M
 from row_wide import WIDE_OPS
+from tower_fold import M, W
 
 BASE = (1 << 64) - 1
 DEPTHS = (18, 16, 15)
@@ -95,7 +95,10 @@ def cantor_basis():
         0xCD68,
         0x110A454,
         0x220108C,
-        0x0CC04AE6, 0x06608FE0, 0x66764360, 0xBECBA7E2,
+        0x0CC04AE6,
+        0x06608FE0,
+        0x66764360,
+        0xBECBA7E2,
     )
     powers = [1]
     for x in images:
@@ -131,8 +134,8 @@ def fold(vals, coins):
     return vals[0]
 
 
-def readings(data,profile=NORMAL):
-    assert len(data) == profile.draws+sum(profile.rows)
+def readings(data, profile=NORMAL):
+    assert len(data) == profile.draws + sum(profile.rows)
 
     def read(p, n):
         return int.from_bytes(data[p : p + n], "little")
@@ -160,8 +163,8 @@ def readings(data,profile=NORMAL):
     assert at == len(data)
 
 
-def reference(data,profile=NORMAL):
-    folds, points = zip(*readings(data,profile))
+def reference(data, profile=NORMAL):
+    folds, points = zip(*readings(data, profile))
     return b"".join(pack(x).to_bytes(32, "big") for x in folds) + b"".join(
         pack64(x).to_bytes(32, "big") for p in points for x in p
     )
@@ -175,7 +178,7 @@ def check_final(path, data, profile=NORMAL):
     assert len(coeffs) == 32
     # SelectStatement::verify uses monomials on additive coordinates,
     # distinct from the multilinear interpolation on the queried rows.
-    for expected, points in list(readings(data,profile))[-profile.counts[2]:]:
+    for expected, points in list(readings(data, profile))[-profile.counts[2] :]:
         vals = coeffs
         for x in reversed(points):
             vals = [a ^ mul(b, x) for a, b in zip(vals[::2], vals[1::2], strict=True)]
@@ -229,13 +232,17 @@ def selector_basis(profile):
     # In Plonky3's Cantor basis W_j(domain_point(i)) = domain_point(i>>j).
     # Every used vector lies in the GF32 subfield in the packed EVM basis.
     init = []
-    for j, x in enumerate(CANTOR[:max(profile.depths)]):
+    for j, x in enumerate(CANTOR[: max(profile.depths)]):
         v = pack64(x)
         assert not v & ~int(W, 16)
         init.append(
             f"addGenerator(add(tab,{2048 * (j // 6)}),{32 << (j % 6)},{hex(v)})"
         )
-    higher = "mload(add(add(tab,6144),and(shr(13,index),2016)))" if max(profile.depths)>18 else "0"
+    higher = (
+        "mload(add(add(tab,6144),and(shr(13,index),2016)))"
+        if max(profile.depths) > 18
+        else "0"
+    )
     return f"""
             function addGenerator(p,delta,v) {{
                 for {{let end:=add(p,delta)}} lt(p,end) {{p:=add(p,32)}} {{
@@ -378,10 +385,10 @@ def row_loop(base):
 
 
 def source(profile=NORMAL):
-    n0,n1,n2=profile.counts
-    h0,h1,h2=profile.depths
-    size=profile.draws
-    total=size+sum(profile.rows)
+    n0, n1, n2 = profile.counts
+    h0, h1, h2 = profile.depths
+    size = profile.draws
+    total = size + sum(profile.rows)
     return f"""// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 contract P3Fold {{
@@ -426,11 +433,11 @@ contract P3Fold {{
             weights(tab,wt,{17 * 24})
             extRows(tab,{size + n0 * 128},add(out,{n0 * 32}),{n1})
             weights(tab,wt,{23 * 24})
-            extRows(tab,{size + n0 * 128 + n1 * 384},add(out,{(n0+n1) * 32}),{n2})
+            extRows(tab,{size + n0 * 128 + n1 * 384},add(out,{(n0 + n1) * 32}),{n2})
             initSelectors(tab)
-            let target:=selectors(tab,768,add(out,{sum(profile.counts)*32}),{n0},13,{1<<h0})
-            target:=selectors(tab,{768 + n0 * 4},target,{n1},9,{1<<h1})
-            pop(selectors(tab,{768 + (n0+n1) * 4},target,{n2},5,{1<<h2}))
+            let target:=selectors(tab,768,add(out,{sum(profile.counts) * 32}),{n0},13,{1 << h0})
+            target:=selectors(tab,{768 + n0 * 4},target,{n1},9,{1 << h1})
+            pop(selectors(tab,{768 + (n0 + n1) * 4},target,{n2},5,{1 << h2}))
             return(out,{profile.fold})
         }}
     }}
@@ -444,16 +451,16 @@ def compile_fold(compiler=None):
 
     if compiler is None:
         compiler = Path.home() / "Library/Application Support/svm/0.8.30/solc-0.8.30"
-    build = dict(
-        language="Solidity",
-        sources={"P3Fold.sol": dict(content=source())},
-        settings=dict(
-            viaIR=True,
-            optimizer=dict(enabled=True, runs=10000),
-            evmVersion="cancun",
-            outputSelection={"*": {"*": ["evm.bytecode.object"]}},
-        ),
-    )
+    build = {
+        "language": "Solidity",
+        "sources": {"P3Fold.sol": {"content": source()}},
+        "settings": {
+            "viaIR": True,
+            "optimizer": {"enabled": True, "runs": 10000},
+            "evmVersion": "cancun",
+            "outputSelection": {"*": {"*": ["evm.bytecode.object"]}},
+        },
+    }
     output = json.loads(
         subprocess.check_output(
             [compiler, "--standard-json"], input=json.dumps(build).encode()
@@ -467,8 +474,9 @@ def compile_fold(compiler=None):
 
 
 if __name__ == "__main__":
-    from row_effects import local_osaka, transaction_sender
     import argparse
+
+    from row_effects import local_osaka, transaction_sender
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="+", type=Path)
@@ -487,7 +495,9 @@ if __name__ == "__main__":
             expected = reference(data)
             check_final(path, data)
             got = bytes.fromhex(
-                rpc("eth_call", dict(to=address, data="0x" + data.hex()), "latest")[2:]
+                rpc("eth_call", {"to": address, "data": "0x" + data.hex()}, "latest")[
+                    2:
+                ]
             )
             if got != expected:
                 i = (
@@ -534,9 +544,9 @@ if __name__ == "__main__":
         random_data[1152 : 1152 + 128] = bytes([255]) * 128
         random_data[-384:] = bytes([255]) * 384
         got = bytes.fromhex(
-            rpc("eth_call", dict(to=address, data="0x" + random_data.hex()), "latest")[
-                2:
-            ]
+            rpc(
+                "eth_call", {"to": address, "data": "0x" + random_data.hex()}, "latest"
+            )[2:]
         )
         assert got == reference(random_data)
         print("boundary control passed")

@@ -8,85 +8,98 @@ D12 pool, two test mints and the Everyday80 banked JoinSplit verifier.
 
 ## Wallet protocol
 
-1. Pin the deployment, counterparty descriptor, asset identifiers, raw
-   quantities, side and inclusive last slot in each wallet. Each receiver
-   creates its own standard note with a fresh 24-byte salt. Send this
-   invoice privately to the payer. Disclosure of a note preimage reveals
-   its terms but does not give the other party its spending key.
-2. Call `DreggFiClientWallet::draft_rfq` with local funding and the two
-   invoices. Each wallet consumes one real input and samples a dummy
-   input independently. It freezes the recipient payment at output 0,
-   change to self at output 1, the two encrypted discovery frames,
-   membership path, nullifiers and link salts. Pass only the public
-   `Proposal` to the peer. This reveals nullifiers before acceptance.
-3. Each wallet runs `Draft::review` against the other proposal. The
-   receiving wallet decrypts its incoming frame, checks both output
-   commitments and compares the plaintext with its exact local invoice.
-   This check matters even when the amount and commitment are correct.
-   A digest of broken ciphertext alone would still bind an unusable memo.
-   Display the review locally and retain both encrypted proposals before
-   releasing a proof. Each proposal has two 2,136-byte framed envelopes.
-   Delivery and persistent storage are separate obligations. The exchange
-   instruction commits to the memo hashes and emits append records.
-4. `Draft::approve` consumes the draft, repeats review and compares the
-   ordered digest against the user's approval. Each instance runs the
-   banked D12 SBF prover on just its own witness. A successful preview
-   does not establish the peer's unspentness, membership or funding.
-5. The sponsor stages and verifies the two count-one proofs separately.
-   The first final crank can share a transaction with
-   `OP_SHRINK_VERIFIED`. The writer recovers the excess rent and keeps
-   the verified 168-byte receipt header while uploading the second proof.
-   Opcode 115 checks both roots against the same pre-state, verifies
-   each receipt against the pinned key and statement, burns four
-   nullifiers including the dummy pair, appends four commitments in
-   order, closes both stages and emits two discovery records.
-6. Each receiver checks the append against its authenticated local
-   ledger root and opens the ordered envelopes through
-   `scan_joinsplit_memos`. The unspent change and the newly received
-   payment can each exit via `prove_d12_exit` and ordinary opcode 103.
-   The recipient needs no additional data or signature from its peer.
-   The fixture also checks the native build of the Wasm vault scanner
-   against these same encrypted frames.
+1. Pin the deployment, peer descriptor, mints, amounts, side and
+   inclusive deadline. Each receiver calls `rfq_invoice` and sends the
+   other wallet a fresh salted standard note and a 32-byte order
+   nullifier. Send these 167 bytes privately over an authenticated
+   channel. The note reveals the agreed terms to the payer. It gives
+   them no spending key. Reuse an invoice only to revise the same order.
+2. Each wallet calls `draft_rfq` with those two invoices and its own
+   funding. Alice may approve, prove and go offline before Bob chooses
+   a funding note. No peer proposal, encrypted delivery, membership
+   path or real input nullifier is needed for her approval.
+3. Display `Draft::review` locally. Check the exact incoming and outgoing
+   notes, scope, deadline, side, change, funding and quote. Keep this
+   complete local review for approval. The shared quote alone cannot
+   authorize a change to the payer's own funding.
+4. Persist `Draft::backup()` keyed by `review.args.memo_hash`. This one
+   encrypted DRGDISC2 bucket holds the wallet's incoming invoice and
+   its own change, tagged with the quote and side. Read it back for
+   `Draft::approve`, which checks byte equality and the complete review
+   before proving. The caller must actually persist it. Keep every
+   released revision until finality. A failed upload or a lost reply
+   leaves the old proof usable.
+5. Give the sponsor the public body, proof and original tree count.
+   The sponsor stages each count-one proof independently. The first
+   final crank can include `OP_SHRINK_VERIFIED`, leaving just the
+   verified 168-byte header while the next proof uploads. Opcode 115
+   checks both roots against the same pre-state, consumes both receipts,
+   marks four nullifiers, appends four commitments in order, closes
+   the stages and emits two append records atomically.
+6. After finality, call `recover_rfq` with the authenticated successful
+   exchange, first append index, trusted local tree and winning local
+   backup. The wallet checks the quote, backup hash, ownership, exact
+   commitments and both Merkle paths at their actual indices. Positive
+   proceeds and change can exit via `prove_d12_exit` and opcode 103.
+   The other wallet need never deliver a memo or co-sign a withdrawal.
 
 ## Wire agreement
 
-The final instruction is 619 bytes before transaction framing. Its three
-fields are opcode 115, the last valid slot encoded as a little-endian
-u64 and two ordered 305-byte JoinSplit bodies. Those bodies exclude the
-ordinary instruction tag and route binding. The quote has no hash cycle.
+The base instruction is 619 bytes before transaction framing. It holds
+opcode 115, a little-endian u64 last slot and two ordered 305-byte
+JoinSplit bodies. The v2 domain requires matching application and SDK
+builds. Earlier quotes cannot be consumed on this route.
 
 ```text
-capsule(i) = Keccak256(body(i)) || cm_out0(i)
-quote      = Keccak256("DRGPOOL5/SOL/RFQ/v1" || pool_scope || expiry_le64
-                      || capsule(0) || capsule(1))
+order(i) = cm_out0(i) || nf1(i)
+quote    = Keccak256("DRGPOOL5/SOL/RFQ/v2" || pool_scope || expiry_le64
+                     || order(0) || order(1))
 ```
 
-Each leg binds its own ordinary memo hash and the same quote through
-`target_chain_scope`. Both the logical recipient and relayer are zero,
-as are public asset, decimals, withdrawal and fee. Membership and
-nullifiers continue to use the actual pool scope. The ordinary spend
-route uses the pool scope as target and cannot release a quoted leg on
-its own. An ordinary batch requires one count-two receipt.
+Each issuer's invoice supplies the other side's payment commitment and
+its own outgoing order nullifier. The SDK uses one real input in slot
+zero. In slot one it uses a zero-valued dummy with the incoming
+invoice's asset, owner and random 24-byte salt, at index zero. This
+fixes the order nullifier under the issuer's spend key and deployment
+while allowing fresh PoI blinds. The circuit need only prove a valid
+JoinSplit. The program checks the actual second nullifier in each
+ordered body, regardless of whether that input is a dummy. Even two
+valid pairs with entirely different real funding must collide on the
+permanent order markers. No extra account is required.
 
-The sponsor signs as writer on both stages. Another sponsor can stage
-the same proofs afresh. Substituting a different refund account for the
-existing writer is rejected. This design does not price sponsor service
-or guarantee availability, anonymity of the pair, timely inclusion or
-compensation for abandoned uploads.
+The quote pins both exact payment effects. It does not promise any
+particular peer funding identity, change or encrypted memo. Each
+payer's proof still fixes its own root, both nullifiers, both outputs,
+PoI links and memo hash. Both legs use the quote as
+`target_chain_scope`. Membership and nullifiers use the actual pool
+scope. Logical recipient, relayer, public asset, decimals, withdrawal
+and fee are all zero. A standalone spend targets the pool scope and
+an ordinary batch requires a count-two receipt.
 
-## Cancellation and availability
+## Replacement, delayed execution and cancellation
 
-Before releasing a proof the wallet can discard the draft. Once released
-the swap remains executable while both inputs are unspent, the roots
-are retained and the current slot is at most the expiry. A competing
-ordinary spend can cancel by consuming the original nullifier first.
-The final instruction is atomic even if that conflict occurs on the
-second leg. No reservation freezes the original notes while a peer
-or sponsor is offline. Expiry alone does not close a writer's stages.
-Observers can link the two legs. Counterparties know their agreed terms.
-The fixture uses one local process and in-memory envelope storage.
-Browser proving, durable private delivery and remote finality require
-separate work.
+A wallet may change its real funding, root, change and backup by
+approving a new local review under the same two invoices. Any compatible
+pair of released revisions can win once. An ordinary competing spend
+cancels only versions sharing that real input. To cancel all outstanding
+versions, spend every released funding note first or wait past expiry.
+The deadline remains inclusive. Nothing reserves either note. Order
+nullifiers link revisions and are visible to the peer before proving.
+The paired settlement itself is public.
+
+If a root ages out, a sponsor can append public prefix evidence with
+`root_refresh::refresh_rfq`. A one-byte mask selects the legs, followed
+by one 1,192-byte boundary proof per selected leg. A shared stale root
+only needs one proof. Each proof reconstructs the original padded root
+against a retained anchor. No private path, new proof or wallet contact
+is needed. A commitment mirror must be available. A retained proof
+continues to bind the same deadline.
+
+The local fixture uses temporary files and fresh PRF unlocks. The API
+does not provide a durable storage service, browser proving, a finality
+oracle, sponsor pricing or a guarantee of timely inclusion. A sponsor
+can stage public proofs afresh but cannot redirect an existing stage's
+rent. Expiry does not close an abandoned stage.
 
 ## Local checks
 
@@ -100,49 +113,58 @@ cargo test --locked -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_
 cargo test --locked -j2 -p dreggference-sdk --test pool5_payword102_and_relayer_litesvm -- --ignored --exact independent_rfq_d12 --test-threads=1 --nocapture
 ```
 
-The fast test pins a digest assembled independently with `cast keccak`.
-The signed fixture starts at 125 and 300 units, checks exits of 250 and
-25 for Alice and 100 and 50 for Bob, then requires zero liability in
-both vaults. It also exercises a real rival second-leg exit in both
-execution orders, expired and modified quotes, standalone leg attempts,
-stage substitutions, premature and repeated shrink, and replay.
-When pricing a normal exchange count only the first two proof runs
-and the successful opcode 115. Replace the first control's final crank
-CU by the fused crank-and-shrink CU. Keep the independent rival proof,
-failed transactions, setup and four optional exits separate.
+The fast test pins an independently assembled `cast keccak` vector.
+The signed fixture deposits 125 and 300 units and checks cold exits of
+250 and 25 for Alice and 100 and 50 for Bob, leaving both vault
+liabilities at zero. A separate fork evicts the original root through
+208 real deposits, then funds revisions from 135 and 310 units. Both
+old/new pairings can settle independently. After A1+B2 wins, A2+B1
+must fail without consuming either fresh real input, despite carrying
+valid proofs and valid prefix evidence. The test also checks stale and
+corrupt prefixes, stale backups, rival exits in both execution orders,
+modified terms, isolated legs, wrong stages and repeated shrink.
 
 - [Quote and statement encoding](../../dreggference/crates/dreggference-wire/src/pool5_joinsplit/rfq.rs)
 - [Wallet custody and consent](../../dreggference/crates/dreggference-sdk/src/dreggfi_router/rfq.rs)
 - [Signed funding, discovery and exits](../../dreggference/crates/dreggference-sdk/tests/support/rfq.rs)
 - [Settlement controls](../../dreggference/crates/dreggference-sdk/tests/support/rfq_consume.rs)
 
-## Local signed measurements
+## Signed measurement boundaries
 
-One fresh Everyday80 run used the roomy compact layout on both D12
-proofs. All counts include v1 signatures. The largest packet was
-4,096 bytes. This table starts with funded notes and a registered key.
+`RFQ first=` reports both proof stages, including all signed uploads,
+cranks and the fused shrink. `RFQ settle=` reports the successful
+opcode 115 packet and total exchange cost. `RFQ delayed` prices the
+mixed-root settlement separately. `RFQ four optional cold exits=`
+counts the four additional proofs and opcode 103 withdrawals. Setup,
+replacement and rival proof controls, rejected transactions and root
+eviction deposits are excluded from the ordinary exchange total.
 
-| Work | Packets | Signed bytes | Total CU | Peak CU |
-|---|---:|---:|---:|---:|
-| First proof with receipt shrink | 80 | 286,421 | 30,387,755 | 1,077,834 |
-| Second proof | 80 | 284,779 | 30,349,668 | 1,067,372 |
-| Atomic exchange, opcode 115 | 1 | 1,099 | 360,189 | 360,189 |
-| Exchange total | 161 | 572,299 | 61,097,612 | 1,077,834 |
-| Four subsequent withdrawals including opcode 103 | 324 | 1,142,391 | 122,247,748 | 1,075,859 |
+### Signed LiteSVM run, 2026-12-15
 
-The last crank on the first leg went from 250 to 257 bytes and
-271,358 to 271,708 CU when fused with shrink. This released
-1,508,648,240 lamports and retained 1,503,680 in the 168-byte header.
-Peak simultaneous stage rent was 1,510,151,920 lamports, the larger
-of the full first stage and the second stage plus the retained header.
-The exchange returned the remaining 1,503,405,680 lamports and left
-5,689,600 in markers. Its 161 single-signature fees totaled 805,000
-lamports without priority bids. The two wallets independently recovered
-25 and 250, then 100 and 50, with both vault liabilities reaching zero.
+Everyday80 with the roomy compact layout, already funded notes and
+a registered D12 key. Bytes include v1 signatures. The largest packet
+was 4,096 bytes. Proof lengths vary between runs.
 
-The separate competing proof, deliberately rejected transactions and
-retry controls are excluded. Registration of the 640,777-byte VK took
-174 packets, 680,998 signed bytes, 7,557,701 CU and 1,249,045 peak CU.
-The proof lengths vary on rerun. The application checks two independent
-receipts. No cross-wallet proof aggregation or later cooperation is
-required to withdraw once the encrypted deliveries are available.
+| Work | Packets | Signed bytes | Total CU | Peak CU | Fees (lamports) |
+|---|---:|---:|---:|---:|---:|
+| First proof and fused shrink | 79 | 282,981 | 30,329,153 | 1,072,815 | 395,000 |
+| Second proof | 78 | 278,049 | 30,249,748 | 1,058,718 | 390,000 |
+| Opcode 115, current roots | 1 | 1,099 | 357,322 | 357,322 | 5,000 |
+| **Ordinary exchange** | **158** | **562,129** | **60,936,223** | **1,072,815** | **790,000** |
+| Four optional cold withdrawals | 322 | 1,135,122 | 122,068,146 | 1,071,925 | 1,610,000 |
+| One-time 640,777-byte VK registration | 174 | 680,998 | 7,557,701 | 1,249,045 | 870,000 |
+
+Peak stage rent was 1,493,855,280 lamports. The first terminal crank
+released 1,492,351,600, retaining 1,503,680 for its 168-byte header.
+Settlement returned the remaining 1,471,462,640 across both stages
+and left 5,689,600 in four permanent markers. The rival spend rollback
+used 197,578 CU and charged only its 5,000-lamport transaction fee.
+
+Delayed settlement replaces only the opcode 115 packet. Alice's receipt
+at count 2 remained usable when Bob funded a new revision at count 212.
+The sponsor supplied the prefix evidence with no re-upload by Alice.
+
+| Opcode 115 variant | Signed bytes | CU |
+|---|---:|---:|
+| Old Alice, fresh Bob | 2,292 | 503,158 |
+| Fresh Alice, old Bob | 2,292 | 502,842 |

@@ -1,10 +1,10 @@
 import { normalizeContactName, SessionContacts } from "./contacts";
-import { swapOutcome, refreshAfterReceipt, describeSend } from "./settlement";
+import { swapOutcome, refreshAfterReceipt, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import { watchInference } from "./payword";
 import {
   DreggFiApi, configuredApiBase, explorerTransactionUrl, objectBoolean, objectNumber,
-  objectString, objectValue,
+  objectString, objectValue, responseSignature,
 } from "./api";
 import type { JsonObject } from "./api";
 import {
@@ -462,10 +462,6 @@ function selectInputs(asset: AssetInfo, required: bigint, trees: readonly LeafTr
   throw new Error(`Insufficient spendable ${scope}${asset.symbol}: a 2×2 proof needs at most two notes from one tree covering the amount and fee.`);
 }
 
-function responseSignature(response: JsonObject): string | undefined {
-  return objectString(response, "tx_signature", "signature", "transaction_signature");
-}
-
 async function faucet(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("faucet-submit");
@@ -486,10 +482,10 @@ async function faucet(event: SubmitEvent): Promise<void> {
       ],
       ...(signature ? { signature } : {}),
     });
-    await refreshStatus();
-    try { await syncNotes(); } catch (error) { toast(`Shielded, but scan failed: ${errorMessage(error)}`, true); }
+    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
+      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
-    showResult("faucet-result", { title: "Faucet request failed", output: errorMessage(error), error: true });
+    showResult("faucet-result", relayFailure(error, "Faucet request failed"));
   } finally {
     setBusy(submit, false);
   }
@@ -573,6 +569,7 @@ async function swap(event: SubmitEvent): Promise<void> {
       return;
     }
     if (outcome.kind === "unknown") throw new Error("Incomplete swap receipt.");
+    const signature = responseSignature(response);
     const { sold: soldAmount, delivered, route } = outcome;
     const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
     showResult("swap-result", {
@@ -584,13 +581,13 @@ async function swap(event: SubmitEvent): Promise<void> {
         ["BuyProceedsNote", objectString(response, "buy_proceeds_cm") ?? "Pending scan"],
         ["Route", route],
       ],
-      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
+      ...(signature ? { signature } : {}),
     });
     fillSecret.fill(0);
     await refreshAfterReceipt(refreshStatus, syncNotes, error =>
       toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
-    showResult("swap-result", { title: submitted ? "Swap outcome unknown · sync before retrying" : "Swap was not submitted", output: errorMessage(error), error: true });
+    showResult("swap-result", relayFailure(error, submitted ? "Swap outcome unknown · sync before retrying" : "Swap was not submitted"));
   } finally {
     fillSecret?.fill(0);
     setBusy(submit, false);
@@ -775,11 +772,12 @@ async function send(event: SubmitEvent): Promise<void> {
       input_tree: tree,
     });
     if (descriptor !== session) return;
+    const signature = responseSignature(response);
     const verified = objectBoolean(response, "poi_verified") === true;
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
     showResult("send-result", {
-      title: responseSignature(response) && objectString(response, "output_tree_root")
+      title: signature && objectString(response, "output_tree_root")
         ? "Relay reports a private send" : "Send outcome unknown · sync before retrying",
       fields: [
         ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
@@ -792,17 +790,17 @@ async function send(event: SubmitEvent): Promise<void> {
         ["Output leaves", ["out0_leaf_index", "out1_leaf_index"].map(key => objectString(response, key) ?? "?").join(", ")],
         ["Gas paid by browser", "0 SOL"],
       ],
-      ...(responseSignature(response) ? { signature: responseSignature(response)! } : {}),
-      error: !verified || !responseSignature(response) || !objectString(response, "output_tree_root"),
+      ...(signature ? { signature } : {}),
+      error: !verified || !signature || !objectString(response, "output_tree_root"),
     });
     await refreshAfterReceipt(refreshStatus, syncNotes, error =>
       toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
     if (descriptor !== session) return;
-    if (submitted) setText("send-placement", "Relay response unavailable. Check the reference before sending again.");
-    setText("poi-status", "NOT VERIFIED");
+    if (submitted) setText("send-placement", "Output placement unknown. Save the reference and check it before sending again.");
+    setText("poi-status", submitted ? "UNKNOWN" : "NOT VERIFIED");
     byId("poi-status").className = "badge failure";
-    showResult("send-result", { title: submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted", output: errorMessage(error), error: true });
+    showResult("send-result", relayFailure(error, submitted ? "Send outcome unknown · sync before retrying" : "Send was not submitted"));
   } finally {
     busSalts?.forEach((salt) => salt.fill(0));
     setBusy(submit, false);

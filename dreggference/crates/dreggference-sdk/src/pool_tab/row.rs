@@ -4,7 +4,7 @@ use super::{
     system_program, upload_packets_v1, zk_ix, zk_write, AccountMeta, Address, Instruction,
 };
 pub use dsig_solana_wire::row_tree::suffix::Schedule;
-use dsig_solana_wire::{keccak::HostKeccak256, row_stage::*, wire::MAX_RESIZE_STEP};
+use dsig_solana_wire::{keccak::HostKeccak256, row_stage::*};
 #[derive(Clone, Copy)]
 pub struct RentLease {
     pub sponsor: Address,
@@ -242,12 +242,8 @@ impl RowStage {
             return None;
         }
         let len = statement.len().checked_add(proof.len())?;
-        let total = size(len)?
-            + if self.lease.is_some() {
-                LEASE_HEADER - HEADER
-            } else {
-                0
-            };
+        let off = if self.lease.is_some() { LEASE_HEADER } else { HEADER };
+        let total = size(len)? + (off - HEADER);
         let mut data = vec![INIT];
         data.extend_from_slice(&self.commitment);
         data.push(profile(self.schedule));
@@ -289,8 +285,8 @@ impl RowStage {
             },
             finish,
             &[statement, proof].concat(),
-            0,
-            total.div_ceil(MAX_RESIZE_STEP) - 1,
+            off,
+            total,
         )
     }
 }
@@ -308,6 +304,9 @@ pub struct RowVault {
 /// of the last publication, which can append one or three leaves.
 pub struct RowSnapshot {
     pub leaves: Vec<u8>,
+    /// Opaque recovery hints, indexed by leaf. Authenticate the bank
+    /// reader and recompute the note commitment after decoding each hint.
+    pub capsules: Vec<(u64, [u8; 32])>,
     pub root: [u8; 32],
     pub first: u64,
 }
@@ -383,6 +382,7 @@ impl RowVault {
             return None;
         }
         let mut prefix = Vec::new();
+        let mut capsules = Vec::new();
         prefix.try_reserve_exact(count.checked_mul(32)?).ok()?;
         let mut tree = [0u8; v::POOL_LEN];
         let mut first = 0;
@@ -390,18 +390,21 @@ impl RowVault {
         while prefix.len() / 32 < count {
             first = (prefix.len() / 32) as u64;
             let (owner, data) = read(self.record(first))?;
+            let bytes = v::leaf_bytes(data.len())?;
             if owner != self.verifier
-                || !matches!(data.len(), v::DEPOSIT_LEN | v::SPEND_LEN)
                 || &data[..8] != v::RECORD
                 || &data[8..40] != address.as_ref()
                 || data[v::FIRST..v::LEAVES] != first.to_le_bytes()
             {
                 return None;
             }
-            if (data.len() - v::LEAVES) / 32 > count - prefix.len() / 32 {
+            if bytes / 32 > count - prefix.len() / 32 {
                 return None;
             }
-            for leaf in data[v::LEAVES..].as_chunks::<32>().0 {
+            if data.len() == v::CAPSULE_LEN {
+                capsules.push((first, data[v::DEPOSIT_LEN..].try_into().ok()?));
+            }
+            for leaf in data[v::LEAVES..v::LEAVES + bytes].as_chunks::<32>().0 {
                 root = v::append(&HostKeccak256, &mut tree, *leaf)?;
                 prefix.extend_from_slice(leaf);
             }
@@ -412,6 +415,7 @@ impl RowVault {
         (prefix.len() / 32 == count && pool[v::FRONTIER..] == tree[v::FRONTIER..]).then_some(
             RowSnapshot {
                 leaves: prefix,
+                capsules,
                 root,
                 first,
             },
@@ -442,6 +446,22 @@ impl RowVault {
             ],
             data,
         )
+    }
+
+    /// Preserve the receiver's opaque recovery hint on the deposit record.
+    /// Deposit fields themselves are public. Use an authenticated invoice.
+    pub fn deposit_with_capsule(
+        &self,
+        payer: Address,
+        first: u64,
+        amount: u64,
+        owner: [u8; 32],
+        salt: [u8; 24],
+        capsule: &[u8; 32],
+    ) -> Instruction {
+        let mut ix = self.deposit(payer, first, amount, owner, salt);
+        ix.data.extend_from_slice(capsule);
+        ix
     }
 
     /// Resume from an authenticated account read. The final packet runs
@@ -511,6 +531,13 @@ impl RowVault {
         } else {
             Address::new_from_array(io[320..352].try_into().ok()?)
         };
+        // A canonical full exit has no dependency on the next append
+        // address. Reuse the read-only root in the unused account slot.
+        let publication = if io[256..288] != [0; 32] && v::padded_from(&HostKeccak256, io, 0) {
+            AccountMeta::new_readonly(self.record(known), false)
+        } else {
+            AccountMeta::new(self.record(next), false)
+        };
         let mut spend = zk_ix(
             &self.verifier,
             vec![
@@ -518,7 +545,7 @@ impl RowVault {
                 AccountMeta::new(self.address(), false),
                 AccountMeta::new_readonly(stage.address, false),
                 AccountMeta::new_readonly(self.record(known), false),
-                AccountMeta::new(self.record(next), false),
+                publication,
                 AccountMeta::new(self.spent_marker(io[64..96].try_into().ok()?), false),
                 AccountMeta::new(self.spent_marker(io[96..128].try_into().ok()?), false),
                 AccountMeta::new(destination, false),
@@ -582,8 +609,26 @@ impl RowFeeQuote {
     /// Reject a different public amount, fee route or underwriting pair
     /// before the relay pays for the first upload.
     pub fn check(&self, stage: &RowStage, statement: &[u8; STATEMENT]) -> Option<()> {
+        self.check_send(stage, statement, None)
+    }
+
+    /// Bind the recovery hint before financing the proof. A general
+    /// transfer without a capsule still publishes all three outputs.
+    pub fn check_send(
+        &self,
+        stage: &RowStage,
+        statement: &[u8; STATEMENT],
+        capsule: Option<&[u8; 32]>,
+    ) -> Option<()> {
         let io = &statement[89..441];
         let dest = self.destination(stage.verifier)?;
+        let memo = match capsule {
+            Some(c) if v::padded_from(&HostKeccak256, io, 1) => {
+                v::send_memo(&HostKeccak256, dest.as_array(), c)?
+            }
+            Some(_) => return None,
+            None => dest.to_bytes(),
+        };
         if stage.lease?.sponsor != self.sponsor
             || stage.writer != self.writer
             || expected(&HostKeccak256, stage.schedule, statement)? != stage.commitment
@@ -591,7 +636,7 @@ impl RowFeeQuote {
             || io[280..288] != self.total.to_be_bytes()
             || io[288..300] != [0; 12]
             || io[300..320] != dest.as_ref()[12..]
-            || io[320..352] != dest.to_bytes()
+            || io[320..352] != memo
         {
             return None;
         }
@@ -611,10 +656,29 @@ impl RowFeeQuote {
         known: u64,
         next: u64,
     ) -> Option<Vec<Instruction>> {
+        self.next_send_packet(vault, stage, owner, data, closer, known, next, None)
+    }
+
+    pub fn next_send_packet(
+        &self,
+        vault: &RowVault,
+        stage: &RowStage,
+        owner: Address,
+        data: &[u8],
+        closer: Address,
+        known: u64,
+        next: u64,
+        capsule: Option<&[u8; 32]>,
+    ) -> Option<Vec<Instruction>> {
         let start = payload_start(data)?;
-        self.check(stage, data.get(start..start + STATEMENT)?.try_into().ok()?)?;
+        self.check_send(stage, data.get(start..start + STATEMENT)?.try_into().ok()?, capsule)?;
         let mut packet = vault.next_packet_by(closer, stage, owner, data, known, next)?;
-        if packet.last()?.data.first() == Some(&v::SPEND) {
+        let last = packet.last_mut()?;
+        if last.data.first() == Some(&v::SPEND) {
+            if let Some(c) = capsule {
+                last.accounts.get_mut(7)?.pubkey = self.destination(vault.verifier)?;
+                last.data.extend_from_slice(c);
+            }
             packet.push(self.distribute(vault.verifier, closer)?);
         }
         Some(packet)

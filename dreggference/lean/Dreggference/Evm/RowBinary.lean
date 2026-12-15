@@ -90,7 +90,7 @@ private def cubic (side : Nat) : List EvmStmt :=
      cross 0 1 9, cross 0 2 10, cross 1 2 11, value 12,
      op 0x9b] ++ List.replicate 12 (op 0x50)
 
-private def times192 : EvmFn :=
+def times192 : EvmFn :=
   let r := atSlot
   let high := fun (i : Nat) => lane (raw (lit coeff)
     (parity (fun h => if i = 0 then r 1 h else eShr (r 1 h) (c i)))) i

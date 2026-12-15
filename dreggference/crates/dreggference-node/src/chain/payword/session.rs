@@ -105,11 +105,7 @@ impl Session {
             None => {
                 let key =
                     VkView::parse(&pool5_payword_d12_vk().0).ok_or_else(|| bad("VK parse"))?;
-                let tail = if layout == 0 {
-                    key.wprg.scratch_tail_bytes_for_tier(job.tier)
-                } else {
-                    compact_tail_len(&key)
-                };
+                let tail = slab_tail_len(&key, job.tier, layout);
                 self.layout_tail = Some((layout, tail));
                 tail
             }

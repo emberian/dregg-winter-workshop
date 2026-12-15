@@ -1,25 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Separate custody, one sponsor. After settlement only the encrypted proposals,
+//! Separate custody, one sponsor. After settlement only local sealed backups,
 //! the authenticated append positions, and a fresh PRF unlock reach each wallet.
 use super::*;
 use dreggference_sdk::{
     coreceipt_flash::{ix_execute_pool5_joinsplit, JoinSplitSplAccounts},
     dreggfi_router::{
         draw_os_bytes,
-        rfq::{Funding, Proposal},
+        rfq::{Draft, Funding},
         DreggFiClientWallet as Wallet,
     },
     pool_tab::ix_zk_close_stage,
 };
-use dreggference_wire::{
-    pool5_discovery::TREE_POOL5_L1 as TREE,
-    pool5_joinsplit::{pool5_joinsplit_memo_hash, ExecutePool5JoinSplitArgs},
-};
+use dreggference_wire::pool5_joinsplit::ExecutePool5JoinSplitArgs;
 use dsig_solana_wire::prover::ProvedSlab;
-use panzk_passkey_wasm::pool5::WasmPool5Vault;
+use std::{fs, io::Write};
 
 #[path = "rfq_consume.rs"]
 mod rfq_consume;
+
+#[path = "pool5_short.rs"]
+mod pool5_short;
 
 const EXPIRY: u64 = 500;
 const TIER: SolanaSecurityTier = SolanaSecurityTier::Everyday80;
@@ -37,7 +37,29 @@ pub(super) struct Fixture<'a> {
     pub budget: usize,
 }
 
+struct Backup(PathBuf);
+
+impl Backup {
+    fn release(draft: Draft) -> (Self, ProvedSlab) {
+        let review = draft.review(200).unwrap().clone();
+        let path = std::env::temp_dir().join(format!("rfq-{:x?}", review.args.memo_hash));
+        let mut file = fs::File::create_new(&path).unwrap();
+        let backup = Self(path);
+        file.write_all(draft.backup()).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+        let stored = fs::read(&backup.0).unwrap();
+        (backup, draft.approve(&review, &stored, 200, TIER).unwrap())
+    }
+}
+impl Drop for Backup {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
 struct Exit {
+    cost: Cost,
     stage: Address,
     ix: Instruction,
     args: ExecutePool5JoinSplitArgs,
@@ -51,11 +73,11 @@ impl Fixture<'_> {
         assert_eq!(Pool5State::load(data).unwrap().current_root(), tree.root());
     }
 
-    fn stage(&self, svm: &mut LiteSVM, proof: ProvedSlab, shrink: bool) -> Address {
+    fn stage(&self, svm: &mut LiteSVM, proof: ProvedSlab, shrink: bool) -> (Address, Cost, u64) {
         assert_eq!(proof.batch_count, 1);
         assert_eq!(proof.security_tier, ZK_RECEIPT_TIER);
         let key = VkView::parse(self.payload).unwrap();
-        let stage = compact::compare(
+        let (stage, mut cost) = compact::compare(
             svm,
             &self.verifier,
             self.writer,
@@ -71,10 +93,18 @@ impl Fixture<'_> {
             },
             false,
         );
+        let rent = svm.get_balance(&stage).unwrap();
         if shrink {
-            rfq_consume::shrink(svm, &self.verifier, self.writer, &stage, &proof.proof_bytes);
+            rfq_consume::shrink(
+                svm,
+                &self.verifier,
+                self.writer,
+                &stage,
+                &proof.proof_bytes,
+                &mut cost,
+            );
         }
-        stage
+        (stage, cost, rent)
     }
 
     fn fund(
@@ -87,7 +117,9 @@ impl Fixture<'_> {
     ) -> Funding {
         let depositor = Keypair::new();
         svm.airdrop(&depositor.pubkey(), SOL).unwrap();
-        set_token22_mint(svm, asset, 6);
+        if svm.get_account(&asset).is_none() {
+            set_token22_mint(svm, asset, 6);
+        }
         let source = create_token22_account(svm, asset, depositor.pubkey(), amount);
         let note = DrgPool5Note::standard(
             asset.to_bytes(),
@@ -132,7 +164,7 @@ impl Fixture<'_> {
                 TIER,
             )
             .unwrap();
-        let stage = self.stage(svm, proof, false);
+        let (stage, cost, _) = self.stage(svm, proof, false);
         let ix = ix_execute_pool5_joinsplit(
             &self.program,
             &writer,
@@ -148,6 +180,7 @@ impl Fixture<'_> {
             }),
         );
         Exit {
+            cost,
             stage,
             ix,
             args,
@@ -161,71 +194,233 @@ impl Fixture<'_> {
         tree: &mut SparsePool5Tree,
         assets: [Address; 2],
         seeds: [[u8; 32]; 2],
-    ) -> [Proposal; 2] {
+    ) -> ([ExecutePool5JoinSplitArgs; 2], [Backup; 2]) {
         let [alice, bob] = seeds.map(|s| Wallet::from_webauthn_prf(s, None).unwrap());
         let a = self.fund(svm, tree, assets[0], &alice, DEPOSITS[0]);
         let b = self.fund(svm, tree, assets[1], &bob, DEPOSITS[1]);
-        let to_bob = DrgPool5Note::standard(
-            a.note.asset_id,
-            PRICES[0],
-            bob.owner_root(),
-            draw_os_bytes().unwrap(),
-        );
-        let to_alice = DrgPool5Note::standard(
-            b.note.asset_id,
-            PRICES[1],
-            alice.owner_root(),
-            draw_os_bytes().unwrap(),
-        );
-        let left = alice
-            .draft_rfq(
-                self.scope,
-                tree,
-                a,
-                &bob.descriptor(),
-                to_bob,
-                to_alice,
-                0,
-                EXPIRY,
-            )
+        let to_bob = bob
+            .rfq_invoice(self.scope, a.note.asset_id, PRICES[0])
             .unwrap();
-        let right = bob
-            .draft_rfq(
+        let to_alice = alice
+            .rfq_invoice(self.scope, b.note.asset_id, PRICES[1])
+            .unwrap();
+        let left = |tree: &SparsePool5Tree, funding| {
+            alice
+                .draft_rfq(
+                    self.scope,
+                    tree,
+                    funding,
+                    &bob.descriptor(),
+                    to_bob,
+                    to_alice,
+                    0,
+                    EXPIRY,
+                )
+                .unwrap()
+        };
+        let right = |tree: &SparsePool5Tree, funding| {
+            bob.draft_rfq(
                 self.scope,
                 tree,
-                b,
+                funding,
                 &alice.descriptor(),
                 to_alice,
                 to_bob,
                 1,
                 EXPIRY,
             )
-            .unwrap();
-        let proposals = [left.proposal().clone(), right.proposal().clone()];
-        let [pa, pb] = &proposals;
-        let qa = left.review(pb, 200).unwrap();
-        let qb = right.review(pa, 200).unwrap();
-        assert_eq!(qa.digest, qb.digest);
-        assert_eq!((qa.pay, qa.receive, qa.change), (to_bob, to_alice, 25));
-        assert_eq!((qb.pay, qb.receive, qb.change), (to_alice, to_bob, 50));
-        assert!(left.review(pb, EXPIRY + 1).is_err());
-        assert!(left.review(pa, 200).is_err());
-        let mut forged = pb.clone();
-        forged.envelopes[0][100] ^= 1;
-        forged.args.memo_hash = pool5_joinsplit_memo_hash(&forged.frames());
-        assert!(left.review(&forged, 200).is_err());
-        let mut altered = pb.clone();
-        altered.args.poi_link_commit1[0] ^= 1;
-        assert_ne!(left.review(&altered, 200).unwrap().digest, qa.digest);
-        let first = self.stage(svm, left.approve(pb, &qa.digest, 200, TIER).unwrap(), true);
-        let second = self.stage(
-            svm,
-            right.approve(pa, &qb.digest, 200, TIER).unwrap(),
-            false,
+            .unwrap()
+        };
+
+        let draft = left(tree, a);
+        let qa = draft.review(200).unwrap().clone();
+        assert_eq!(
+            (qa.pay, qa.receive, qa.change),
+            (to_bob.note, to_alice.note, 25)
         );
+        assert!(draft.review(EXPIRY + 1).is_err());
+        let (ba, proof_a) = Backup::release(draft);
+        let (first, mut cost, rent_a) = self.stage(svm, proof_a, true);
+        // Alice's receipt already exists when Bob chooses his funding.
+        let draft = right(tree, b);
+        let qb = draft.review(200).unwrap().clone();
+        assert_eq!(qa.quote, qb.quote);
+        assert_eq!(
+            (qb.pay, qb.receive, qb.change),
+            (to_alice.note, to_bob.note, 50)
+        );
+        let (bb, proof_b) = Backup::release(draft);
+        let (second, cost_b, rent_b) = self.stage(svm, proof_b, false);
+        let peak = rent_a.max(svm.get_balance(&first).unwrap() + rent_b);
+        eprintln!("RFQ first={cost:?} second={cost_b:?} peak_stage_rent={peak}");
+        cost += cost_b;
+
+        // Both fresh real notes are independently spendable. Execute A1+B2,
+        // then attempt A2+B1: the old order nullifiers alone forbid replay.
+        {
+            let mut fork = svm.clone();
+            use dreggference_sdk::root_refresh::refresh_rfq;
+            let mut ledger = tree.clone();
+            let old = ledger.len();
+            // Both stages outlive their roots. Keep Alice's receipt unchanged
+            // while Bob changes funding and proves against the latest tree.
+            let src = create_token22_account(&mut fork, assets[0], self.writer.pubkey(), 500);
+            evict_root(
+                &mut fork,
+                &mut ledger,
+                self.program,
+                self.pool_id,
+                assets[0],
+                self.writer,
+                src,
+            );
+            self.check_root(&fork, &ledger);
+            let a2 = self.fund(&mut fork, &mut ledger, assets[0], &alice, 135);
+            let b2 = self.fund(&mut fork, &mut ledger, assets[1], &bob, 310);
+            let fresh_a = left(&ledger, a2);
+            let fresh_b = right(&ledger, b2);
+            let revisions = [&fresh_a, &fresh_b].map(|draft| draft.review(200).unwrap().clone());
+            for (old, new) in [&qa, &qb].iter().zip(&revisions) {
+                assert_eq!(old.quote, new.quote);
+                assert_eq!(old.args.nf1, new.args.nf1);
+                assert_ne!(old.args.nf0, new.args.nf0);
+                assert_ne!(old.args.cm_out1, new.args.cm_out1);
+                assert_ne!(old.args.pool_root, new.args.pool_root);
+            }
+            let denied = right(&ledger, b2);
+            let stored = denied.backup().to_vec();
+            assert!(denied.approve(&qb, &stored, 200, TIER).is_err());
+            let (_ba2, proof) = Backup::release(fresh_a);
+            let sa2 = self.stage(&mut fork, proof, false).0;
+            let (bb2, proof) = Backup::release(fresh_b);
+            let sb2 = self.stage(&mut fork, proof, false).0;
+            let winning = [qa.args, revisions[1].args];
+            let ix = |stages, legs| {
+                dreggference_sdk::coreceipt_flash::ix_execute_pool5_rfq(
+                    &self.program,
+                    &self.writer.pubkey(),
+                    &self.verifier,
+                    stages,
+                    &self.pool_id,
+                    EXPIRY,
+                    &legs,
+                )
+                .unwrap()
+            };
+            let mut retry = ix([sa2, second], [revisions[0].args, qb.args]);
+            refresh_rfq(&mut retry, &ledger, [None, Some(old)]).unwrap();
+            let mut alternate = fork.clone();
+            send_meta(
+                &mut alternate,
+                std::slice::from_ref(&retry),
+                self.writer,
+                &[self.writer],
+            );
+            // Same stale root shares one proof. Age the second root too
+            // to measure the upper bound with two independent witnesses.
+            {
+                let mut shared = ix([first, second], [qa.args, qb.args]);
+                refresh_rfq(&mut shared, &ledger, [Some(old); 2]).unwrap();
+                let mut same = Cost::default();
+                same.send(&mut fork.clone(), self.writer, &[shared]);
+                let mut aged = fork.clone();
+                let mut mirror = ledger.clone();
+                let new = ledger.len();
+                evict_root(
+                    &mut aged,
+                    &mut mirror,
+                    self.program,
+                    self.pool_id,
+                    assets[0],
+                    self.writer,
+                    src,
+                );
+                self.check_root(&aged, &mirror);
+                let mut both = ix([first, sb2], winning);
+                refresh_rfq(&mut both, &mirror, [Some(old), Some(new)]).unwrap();
+                let mut distinct = Cost::default();
+                distinct.send(&mut aged, self.writer, &[both]);
+                assert_eq!(
+                    distinct.bytes - same.bytes,
+                    dreggference_wire::pool5::refresh::PREFIX_PROOF_BYTES
+                );
+                eprintln!("RFQ delayed shared={same:?} distinct={distinct:?}");
+            }
+            let mut delayed = ix([first, sb2], winning);
+            let retained = fork.get_account(&first).unwrap();
+            let missing = send_err(
+                &mut fork,
+                std::slice::from_ref(&delayed),
+                self.writer,
+                &[self.writer],
+            );
+            expect_custom(
+                &missing,
+                DreggError::AnonPoolUnknownRoot as u32,
+                "old Alice root",
+            );
+            refresh_rfq(&mut delayed, &ledger, [Some(old), None]).unwrap();
+            let mut corrupt = delayed.clone();
+            *corrupt.data.last_mut().unwrap() ^= 1;
+            let err = send_err(&mut fork, &[corrupt], self.writer, &[self.writer]);
+            expect_custom(
+                &err,
+                DreggError::AnonPoolUnknownRoot as u32,
+                "wrong Alice prefix",
+            );
+            assert_eq!(fork.get_account(&first).unwrap(), retained);
+            let mut delayed_cost = Cost::default();
+            delayed_cost.send(&mut fork, self.writer, &[delayed]);
+            eprintln!(
+                "RFQ delayed old={old} new={} mixed={delayed_cost:?}",
+                ledger.len()
+            );
+            let start = ledger.len();
+            for leg in winning {
+                ledger.insert(leg.cm_out0).unwrap();
+                ledger.insert(leg.cm_out1).unwrap();
+            }
+            self.check_root(&fork, &ledger);
+            assert!(bob
+                .recover_rfq(
+                    self.scope,
+                    &ledger,
+                    EXPIRY,
+                    &winning,
+                    start,
+                    &fs::read(&bb.0).unwrap()
+                )
+                .is_err());
+            let recovered = bob
+                .recover_rfq(
+                    self.scope,
+                    &ledger,
+                    EXPIRY,
+                    &winning,
+                    start,
+                    &fs::read(&bb2.0).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(recovered[1].note.amount, 60);
+            let keys = [sa2, second, pool5_pda(&self.program, &self.pool_id).0];
+            let before = keys.map(|key| fork.get_account(&key));
+            let failed = send_err(&mut fork, &[retry], self.writer, &[self.writer]);
+            expect_custom(
+                &failed,
+                DreggError::NullifierAlreadySpent as u32,
+                "replacement replay",
+            );
+            assert_eq!(before, keys.map(|key| fork.get_account(&key)));
+            for nf in [revisions[0].args.nf0, qb.args.nf0] {
+                assert!(fork
+                    .get_account(&pool5_nullifier_pda(&self.program, &self.pool_id, &nf).0)
+                    .is_none());
+            }
+        }
+        let legs = [qa.args, qb.args];
         let rival = self.exit(svm, tree, &bob, b);
-        assert_eq!(rival.args.nf0, pb.args.nf0);
-        drop((alice, bob));
+        assert_eq!(rival.args.nf0, qb.args.nf0);
+        let mut settlement = Cost::default();
         rfq_consume::settle(
             svm,
             self.program,
@@ -234,10 +429,13 @@ impl Fixture<'_> {
             [first, second],
             self.pool_id,
             EXPIRY,
-            &[pa.args, pb.args],
+            &legs,
             rival.stage,
             rival.ix,
+            &mut settlement,
         );
+        cost += settlement;
+        eprintln!("RFQ settle={settlement:?} total={cost:?}");
         send_meta(
             svm,
             &[ix_zk_close_stage(
@@ -249,72 +447,43 @@ impl Fixture<'_> {
             &[self.writer],
         );
         assert_eq!(token22_balance(svm, &rival.destination), 0);
-        for p in &proposals {
-            tree.insert(p.args.cm_out0).unwrap();
-            tree.insert(p.args.cm_out1).unwrap();
+        for p in &legs {
+            tree.insert(p.cm_out0).unwrap();
+            tree.insert(p.cm_out1).unwrap();
         }
         self.check_root(svm, tree);
-        proposals
+        (legs, [ba, bb])
     }
 
     pub(super) fn exercise(&self, svm: &mut LiteSVM) {
         let mut tree = SparsePool5Tree::new(12).unwrap();
         let seeds = [draw_os_bytes().unwrap(), draw_os_bytes().unwrap()];
         let assets = [Address::new_unique(), Address::new_unique()];
-        let proposals = self.trade(svm, &mut tree, assets, seeds);
+        let mut cost = Cost::default();
+        let start = tree.len() + 2;
+        let (legs, backups) = self.trade(svm, &mut tree, assets, seeds);
         for (side, seed) in seeds.into_iter().enumerate() {
             let wallet = Wallet::from_webauthn_prf(seed, None).unwrap();
-            let wasm = WasmPool5Vault::open(seed, None).unwrap();
-            for (leg, p) in proposals.iter().enumerate() {
-                let first = 2 + 2 * leg as u32;
-                let cm = [p.args.cm_out0, p.args.cm_out1];
-                let a = tree.opening(first).unwrap().0;
-                let b = tree.opening(first + 1).unwrap().0;
-                let paths = [&a[..], &b[..]];
-                let found = wallet
-                    .scan_joinsplit_memos(
-                        &self.scope,
-                        TREE,
-                        &tree.root(),
-                        first.into(),
-                        &cm,
-                        paths,
-                        &p.args.memo_hash,
-                        p.frames(),
-                    )
-                    .unwrap();
-                let other = wasm
-                    .scan_pool5_joinsplit_memos(
-                        &self.scope,
-                        TREE,
-                        &tree.root(),
-                        first.into(),
-                        &cm,
-                        paths,
-                        &p.args.memo_hash,
-                        p.frames(),
-                    )
-                    .unwrap();
-                assert_eq!((found.len(), other.len()), (1, 1));
-                let item = &found[0];
-                assert_eq!(item.nullifier, other[0].nullifier);
-                assert_eq!(item.note, other[0].note);
-                let change = side == leg;
-                assert_eq!(item.leaf_idx, u64::from(first) + u64::from(change));
+            let stored = fs::read(&backups[side].0).unwrap();
+            assert!(wallet
+                .recover_rfq(self.scope, &tree, EXPIRY, &legs, start + 1, &stored)
+                .is_err());
+            let funds = wallet
+                .recover_rfq(self.scope, &tree, EXPIRY, &legs, start, &stored)
+                .unwrap();
+            for (i, funding) in funds.into_iter().enumerate() {
+                let change = i == 1;
+                let leg = if change { side } else { 1 - side };
                 let expected = if change {
                     DEPOSITS[leg] - PRICES[leg]
                 } else {
                     PRICES[leg]
                 };
-                assert_eq!(item.note.amount, expected);
-                assert_eq!(item.note.asset_id, assets[leg].to_bytes());
-                let funding = Funding {
-                    note: item.note,
-                    index: item.leaf_idx.try_into().unwrap(),
-                };
+                assert_eq!(funding.note.amount, expected);
+                assert_eq!(funding.note.asset_id, assets[leg].to_bytes());
                 let exit = self.exit(svm, &tree, &wallet, funding);
-                assert_eq!(exit.args.nf0, item.nullifier);
-                send_meta(svm, &[exit.ix], self.writer, &[self.writer]);
+                cost += exit.cost;
+                cost.send(svm, self.writer, &[exit.ix]);
                 assert_eq!(token22_balance(svm, &exit.destination), expected);
                 assert!(svm.get_account(&exit.stage).is_none());
                 tree.insert(exit.args.cm_out0).unwrap();
@@ -325,6 +494,7 @@ impl Fixture<'_> {
                 );
             }
         }
+        eprintln!("RFQ four optional cold exits={cost:?}");
         for (i, asset) in assets.iter().enumerate() {
             let addr = pool5_asset_vault_pda(&self.program, &self.pool_id, &asset.to_bytes()).0;
             let vault = Pool5AssetVault::unpack(&svm.get_account(&addr).unwrap().data).unwrap();
@@ -357,10 +527,10 @@ fn canonical_rfq_quote() {
     let b = body(9);
     let legs = [capsule(&a).unwrap(), capsule(&b).unwrap()];
     let expiry = 0x1122334455667788;
-    // Independently assembled 305-byte bodies, LE expiry and cast keccak.
+    // Independently assembled v2 payment/order pairs, LE expiry and cast keccak.
     let expected = [
-        23, 209, 2, 23, 35, 222, 246, 72, 86, 127, 173, 15, 126, 75, 83, 72, 145, 50, 248, 225,
-        187, 38, 62, 45, 211, 30, 54, 242, 157, 150, 218, 98,
+        146, 191, 148, 47, 171, 215, 0, 46, 208, 136, 173, 8, 121, 90, 151, 47, 26, 89, 80, 8, 26,
+        78, 219, 23, 153, 109, 19, 27, 200, 232, 230, 48,
     ];
     assert_eq!(quote(&[42; 32], expiry, &legs), Some(expected));
     assert_ne!(

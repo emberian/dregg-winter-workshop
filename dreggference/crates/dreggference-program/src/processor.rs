@@ -66,6 +66,7 @@ pub fn process_instruction(
 
     use dreggference_wire::solana_fill::origin as xc;
     let system_index = match op {
+        dreggference_wire::pool5_short::OP => Some(3),
         xc::RESERVE => Some(2),
         ix::INIT_CONFIG => Some(2),
         ix::REGISTER_MODEL => Some(3),
@@ -113,6 +114,9 @@ pub fn process_instruction(
     }
 
     match op {
+        dreggference_wire::pool5_short::OP => {
+            coreceipt_flash::pool5_short::close(program_id, accounts, body)
+        }
         ix::INIT_CONFIG => handle_init_config(program_id, accounts, body),
         ix::REGISTER_MODEL => handle_register_model(program_id, accounts, body),
         ix::BOND_OPERATOR => handle_bond_operator(program_id, accounts, body),

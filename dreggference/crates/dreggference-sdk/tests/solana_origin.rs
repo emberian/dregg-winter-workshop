@@ -123,7 +123,7 @@ fn open_solver_or_timeout() {
     let policy = OriginPolicy {
         adapter,
         spine: lane.spine_scope,
-        grace: 10,
+        rule: RefundRule::decode(10),
     };
     let escrow = reservation(program, id);
     let sibling = [73; 32];
@@ -150,12 +150,16 @@ fn open_solver_or_timeout() {
             vm.airdrop(&key, amount + 100_000_000).unwrap();
         }
         time(&mut vm, ts - 1);
-        let fund = reserve(&lane, order, &terms, maker.pubkey(), adapter, 10);
+        let fund = reserve(&lane, order, &terms, maker.pubkey(), adapter, policy.rule);
         send(&mut vm, &maker, fund.clone(), true);
         let account = vm.get_account(&escrow).unwrap();
         let read =
             |policy: &OriginPolicy| policy.read(program, id, escrow, account.owner, &account.data);
-        assert!(read(&OriginPolicy { grace: 1, ..policy }).is_none());
+        assert!(read(&OriginPolicy {
+            rule: RefundRule::decode(1),
+            ..policy
+        })
+        .is_none());
         assert!(read(&OriginPolicy {
             adapter: wrong,
             ..policy
@@ -315,7 +319,7 @@ fn competing_at_deadline() {
         policy: OriginPolicy {
             adapter: Address::new_unique(),
             spine: lane.spine_scope,
-            grace: 10,
+            rule: RefundRule::decode(10),
         },
     };
     let mut vm = LiteSVM::new();
@@ -336,7 +340,7 @@ fn competing_at_deadline() {
             &terms,
             maker.pubkey(),
             tracker.policy.adapter,
-            10,
+            tracker.policy.rule,
         ),
         true,
     );

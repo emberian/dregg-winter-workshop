@@ -45,6 +45,22 @@ pub struct VerifiedFill {
     pub checkpoint: Word,
 }
 
+impl VerifiedFill {
+    /// Singleton outbox plus the witness needed to reconstruct leaf zero.
+    /// The target scope and order are inside the authenticated leaf.
+    pub fn first_record(&self) -> Option<[u8; 104]> {
+        if self.index != 0 || self.count != 1 {
+            return None;
+        }
+        let mut b = [0; 104];
+        b[..8].copy_from_slice(origin::FIRST_TAG);
+        b[8..40].copy_from_slice(&self.fill.claim.spine_scope);
+        b[40..56].copy_from_slice(&self.note.amount.to_be_bytes());
+        b[72..].copy_from_slice(&self.fill.leaf_hash());
+        Some(b)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedEmpty {
     pub order: [u8; 596],
