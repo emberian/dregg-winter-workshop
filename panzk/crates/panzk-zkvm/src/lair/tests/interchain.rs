@@ -245,7 +245,8 @@ fn delayed_delivery_and_refund_resolve_distinct_local_watches() {
 #[test]
 fn open_solver_watch_commits_the_credited_account_after_retry() {
     use crate::lair::interchain::SCHEMA_OPEN_SOLANA_PAYOUT_V1;
-    use dreggference_wire::interchain::{SolanaOpenFill, SolanaOpenOrder};
+    use dreggference_wire::interchain::SolanaOpenOrder;
+    use dreggference_wire::solana_fill::origin::open_fill;
 
     let run = |payout_account| {
         let (mut lair, _) = make_test_lair(42, 0x55);
@@ -262,10 +263,7 @@ fn open_solver_watch_commits_the_credited_account_after_retry() {
             .watch_escrow(&source, id, &registry, [9; 50], vec![], 10, 50, [1; 4])
             .unwrap();
         assert_eq!(source.request_refund_by_id(&id, 111), Ok(121));
-        let mut fill = SolanaOpenFill {
-            payout_account,
-            claim: delayed_claim(spine_scope, &terms),
-        };
+        let mut fill = open_fill(&terms, spine_scope, payout_account, 99);
         // Local observation model only. Finality is supplied by the host.
         fill.claim.outbox_root = fill.leaf_hash();
         source.finalized_outbox_roots.insert(fill.claim.outbox_root);

@@ -64,7 +64,9 @@ pub fn process_instruction(
         .split_first()
         .ok_or(err(DreggError::InvalidInstruction))?;
 
+    use dreggference_wire::solana_fill::origin as xc;
     let system_index = match op {
+        xc::RESERVE => Some(2),
         ix::INIT_CONFIG => Some(2),
         ix::REGISTER_MODEL => Some(3),
         ix::BOND_OPERATOR => Some(7),
@@ -199,6 +201,9 @@ pub fn process_instruction(
         }
         spine_ix::EXECUTE_ANCHORCALL => {
             spine_vault::execute_anchorcall(program_id, accounts, body)
+        }
+        xc::RESERVE | xc::CLAIM | xc::REQUEST | xc::REFUND => {
+            crate::origin::process(program_id, accounts, op, body)
         }
         cf_ix::INIT_POOL5 => coreceipt_flash::init_pool5(program_id, accounts, body),
         cf_ix::DEPOSIT_POOL5_NOTE => coreceipt_flash::deposit_pool5_note(program_id, accounts, body),
