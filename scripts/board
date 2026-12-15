@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Workshop board. Run scripts/board help for the handoff protocol."""
+import argparse
+from contextlib import closing
+import os
+from pathlib import Path
+import re
+import sqlite3
+import sys
+import time
+
+HELP = """scripts/board [show | watch | history [LANE] | inbox LANE]
+scripts/board start LANE 'outcome' 'next move'
+scripts/board update LANE REV working|blocked|done 'what changed or comes next'
+scripts/board post FROM all|LANE 'finding, evidence and implication'
+scripts/board ask FROM LANE 'question or dependency'
+scripts/board reply FROM ID 'answer'
+scripts/board ack LANE ID
+
+Use one stable lane name per window. Show prints the latest revision (#).
+Start resumes a finished lane only. Update requires the current revision.
+Reads never clear messages. Reply closes a question, ack retires one post
+for one lane. Directed messages are visible to everyone on this local machine
+with access to the same board. Use xbus for existing file and build locks.
+See docs/notes/workshop-board.md for window prompts and examples."""
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS event (
+ id INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, author TEXT NOT NULL,
+ kind TEXT NOT NULL, body TEXT NOT NULL, target TEXT, parent INTEGER UNIQUE,
+ FOREIGN KEY(parent) REFERENCES event(id)
+);
+CREATE TABLE IF NOT EXISTS lane (
+ name TEXT PRIMARY KEY, goal TEXT NOT NULL, rev INTEGER REFERENCES event(id)
+);
+CREATE TABLE IF NOT EXISTS seen (
+ name TEXT, id INTEGER REFERENCES event(id), PRIMARY KEY(name,id)
+);
+"""
+STATES = ('working', 'blocked', 'done')
+
+
+def check(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def name(s):
+    check(re.fullmatch(r'[a-z][a-z0-9_-]{0,29}', s) and s != 'all',
+          'Use a short lowercase lane name. "all" is reserved.')
+    return s
+
+
+def line(s):
+    s = ' '.join(s.split())
+    check(0 < len(s) <= 800 and s.isprintable(), 'Use 1–800 printable characters.')
+    return s
+
+
+def event(db, author, kind, body, target=None, parent=None):
+    cur = db.execute('INSERT INTO event(stamp,author,kind,body,target,parent) VALUES(?,?,?,?,?,?)',
+                     (int(time.time()), author, kind, line(body), target, parent))
+    return cur.lastrowid
+
+
+def write(db, cmd, args):
+    db.execute('BEGIN IMMEDIATE')
+    who = name(args[0])
+    lane = db.execute('SELECT rev,kind FROM lane JOIN event ON rev=id WHERE name=?', (who,)).fetchone()
+    if cmd == 'start':
+        check(not lane or lane['kind'] == 'done', 'Lane already active. Read show and inbox first.')
+        rev = event(db, who, 'working', args[2], target=line(args[1]))
+        db.execute('INSERT OR REPLACE INTO lane VALUES(?,?,?)', (who, line(args[1]), rev))
+        return f'{who} #{rev}'
+    check(lane, 'Start your lane first.')
+    if cmd == 'update':
+        check(int(args[1].lstrip('#')) == lane['rev'], 'Stale revision. Read show before editing.')
+        check(lane['kind'] != 'done', 'Use start for a new outcome.')
+        check(args[2] in STATES, 'Choose working, blocked or done.')
+        rev = event(db, who, args[2], args[3])
+        db.execute('UPDATE lane SET rev=? WHERE name=?', (rev, who))
+        return f'{who} #{rev}'
+    if cmd in ('post', 'ask'):
+        to = args[1]
+        check(to != who, 'Choose a different lane.')
+        if cmd == 'ask' or to != 'all':
+            check(db.execute('SELECT 1 FROM lane WHERE name=?', (name(to),)).fetchone(),
+                  'Unknown destination. See show.')
+        return f'#{event(db, who, cmd, args[2], to)}'
+    index = int(args[1].lstrip('#'))
+    msg = db.execute('SELECT * FROM event WHERE id=?', (index,)).fetchone()
+    check(msg and msg['target'] in (who, 'all'), 'No such message for this lane.')
+    if cmd == 'reply':
+        check(msg['kind'] == 'ask' and not db.execute('SELECT 1 FROM event WHERE parent=?', (index,)).fetchone(),
+              'Expected an open question.')
+        return f"#{event(db, who, 'reply', args[2], msg['author'], index)}"
+    check(msg['kind'] in ('post', 'reply'), 'Answer an open question with reply.')
+    db.execute('INSERT OR IGNORE INTO seen VALUES(?,?)', (who, index))
+    return f'acknowledged #{index}'
+
+
+def describe(e):
+    when = time.strftime('%m-%d %H:%M', time.localtime(e['stamp']))
+    dest = (' → ' + e['target']) if e['target'] else ''
+    ref = f" to #{e['parent']}" if e['parent'] else ''
+    return f"#{e['id']} {when} {e['author']}{dest} · {e['kind']}{ref}   {e['body']}"
+
+
+def read(db, cmd, args):
+    db.execute('BEGIN')
+    if cmd == 'history':
+        rows = db.execute('SELECT * FROM event WHERE ? IS NULL OR author=? OR target IN (?,\'all\') ORDER BY id',
+                          (name(args[0]) if args else None,) * 3)
+        return '\n'.join(map(describe, rows))
+    if cmd == 'inbox':
+        who = name(args[0])
+        check(db.execute('SELECT 1 FROM lane WHERE name=?', (who,)).fetchone(), 'Unknown lane.')
+        rows = db.execute("""SELECT * FROM event e WHERE author<>? AND target IN (?, 'all')
+            AND kind IN ('ask','post','reply') AND NOT EXISTS (SELECT 1 FROM event WHERE parent=e.id)
+            AND NOT EXISTS (SELECT 1 FROM seen WHERE name=? AND id=e.id) ORDER BY id""", (who, who, who))
+        return '\n'.join(map(describe, rows)) or 'Inbox clear.'
+    out = ['DREGG   /   WORKSHOP     ' + time.strftime('%a %H:%M')]
+    for r in db.execute('SELECT * FROM lane JOIN event ON rev=id ORDER BY name'):
+        age = max(0, int(time.time()) - r['stamp']) // 60
+        out.extend(['', f"{r['name']}   {r['kind'].upper()}   #{r['rev']}   updated {age}m ago",
+                    '  ' + r['goal'], '  → ' + r['body']])
+    if len(out) == 1:
+        out.append('No lanes yet. Run scripts/board help.')
+    out.append('\nOPEN QUESTIONS')
+    questions = db.execute("""SELECT * FROM event e WHERE kind='ask'
+        AND NOT EXISTS (SELECT 1 FROM event WHERE parent=e.id) ORDER BY id""")
+    out.append('\n'.join(map(describe, questions)) or 'None.')
+    out.append('\nRECENT FINDINGS AND REPLIES')
+    recent = db.execute("SELECT * FROM event WHERE kind IN ('post','reply') ORDER BY id DESC LIMIT 8")
+    out.append('\n'.join(map(describe, recent)) or 'None.')
+    return '\n'.join(out)
+
+
+def main():
+    parser = argparse.ArgumentParser(usage=HELP, add_help=False)
+    parser.add_argument('cmd', nargs='?', default='show')
+    parser.add_argument('args', nargs='*')
+    if sys.argv[1:] in (['--help'], ['-h'], ['help']):
+        print(HELP)
+        return
+    ns = parser.parse_args()
+    cmd, args = ns.cmd, ns.args
+    arity = dict(show=0, watch=0, inbox=1, start=3, update=4, post=3, ask=3, reply=3, ack=2)
+    check((cmd == 'history' and len(args) <= 1) or arity.get(cmd) == len(args), HELP)
+    folder = Path(os.environ.get('DWW_BOARD_DIR', Path.home() / '.dww-board'))
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(folder / 'board.sqlite', timeout=10)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        db.executescript(SCHEMA)
+        if cmd in ('show', 'watch', 'history', 'inbox'):
+            last = None
+            while True:
+                with db:
+                    display = read(db, cmd, args)
+                if display != last:
+                    print(('\033[2J\033[H' if cmd == 'watch' and sys.stdout.isatty() else '') + display, flush=True)
+                    last = display
+                if cmd != 'watch':
+                    break
+                time.sleep(2)
+        else:
+            with db:
+                result = write(db, cmd, args)
+            print(result)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except (ValueError, sqlite3.Error, OSError) as exc:
+        sys.exit(str(exc))
