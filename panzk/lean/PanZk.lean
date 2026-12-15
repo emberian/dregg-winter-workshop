@@ -189,6 +189,7 @@ import PanZk.Authmesh.Keccak256Slab
 import PanZk.Authmesh.Pool5JoinSplitEvmSlabEmit
 import PanZk.Authmesh.Pool5JoinSplitEvmPorts
 import PanZk.Authmesh.Pool5JoinSplitEvmPortsLayout
+import PanZk.Authmesh.Pool5JoinSplitEvmPortsQuarter
 import PanZk.Bushel.DefeasibleReasonsAndIntention
 import PanZk.Zkvm.SemDsl
 import PanZk.Zkvm.EqSatAndCfgBooks
