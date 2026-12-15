@@ -76,7 +76,19 @@ fn deposit(id: &Address, a: &mut [AccountView], data: &[u8]) -> ProgramResult {
 
 #[inline(never)]
 fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
-    let [payer, pool, proof, known, record, nf0, nf1, dest, system] = a else {
+    let [
+        payer,
+        pool,
+        proof,
+        known,
+        record,
+        nf0,
+        nf1,
+        dest,
+        system,
+        refunds @ ..,
+    ] = a
+    else {
         return Err(BAD);
     };
     if system.address() != &pinocchio_system::ID
@@ -91,7 +103,23 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     if s.get(..8) != Some(stage::MAGIC) || s[stage::PHASE] != stage::COMPLETE {
         return Err(STATE);
     }
-    let io = &s[stage::HEADER + 89..stage::HEADER + 441];
+    let header = stage::payload_start(&s).ok_or(STATE)?;
+    // A lease cannot be consumed without returning its entire balance.
+    // Once expired, only the independent sweep path remains.
+    let refund = match (header, refunds) {
+        (stage::HEADER, []) => None,
+        (stage::LEASE_HEADER, [funder]) => {
+            use pinocchio::sysvars::{Sysvar, clock::Clock};
+            if &s[stage::FUNDER..stage::DEADLINE] != funder.address().as_ref()
+                || Clock::get()?.slot >= rd_u64(&s, stage::DEADLINE)
+            {
+                return Err(STATE);
+            }
+            Some(funder)
+        }
+        _ => return Err(STATE),
+    };
+    let io = s.get(header + 89..header + 441).ok_or(STATE)?;
     let amount = u64::from_be_bytes(io[280..288].try_into().unwrap());
     let to = dest.address().as_array();
     // The public memo word carries all 32 payout bytes. The legacy
@@ -104,6 +132,7 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
             && (io[320..352] != *to
                 || io[300..320] != to[12..]
                 || pool.address() == dest.address()
+                || proof.address() == dest.address()
                 || *to == [0; 32]))
     {
         return Err(BAD);
@@ -140,6 +169,10 @@ fn spend(id: &Address, a: &mut [AccountView]) -> ProgramResult {
     if amount != 0 {
         pool.set_lamports(pool.lamports().checked_sub(amount).ok_or(STATE)?);
         credit(dest, amount)?;
+    }
+    drop(s);
+    if let Some(funder) = refund {
+        super::wipe_close_and_refund(proof, funder)?;
     }
     Ok(())
 }
