@@ -3131,6 +3131,17 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         call: &SignedCall<A::Folded>,
         zkml_receipts: &[((PrincipalId, u64), &crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
     ) -> Result<Submitted, HostError> {
+        self.submit_with_meta_precommit(call, zkml_receipts, |_| Ok(()))
+    }
+
+    /// Run the hook only for an accepted meta step, after all possible refusals and before
+    /// changing the class, consuming discharges, or appending the acceptance to the journal.
+    fn submit_with_meta_precommit<E: From<HostError>>(
+        &mut self,
+        call: &SignedCall<A::Folded>,
+        zkml_receipts: &[((PrincipalId, u64), &crate::zkml_oracle::VerifiedBonsaiLayerReceipt)],
+        before_commit: impl FnOnce(&MetaState) -> Result<(), E>,
+    ) -> Result<Submitted, E> {
         let (seq, commit) = self.target(call);
         let domain = self.domain_of(call);
         let (b, i) = (call.bushel_id, call.instance_id);
@@ -3226,6 +3237,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                         }
                         let next = state_commit(b, i, seq + 1, &ms2.bytes());
                         let dom = ms2.default_domain.unwrap_or(OrderingDomain::LocalPeer);
+                        before_commit(&ms2)?;
                         self.classes.insert(i, (ms2, seq + 1));
                         accept(self, next, Vec::new(), dom)
                     }
@@ -3265,7 +3277,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 self.anchors.entry((b, i)).or_insert(AnchorSlot { domain: cell_dom, epoch: 0, frozen_to: None });
                 accept(self, next, vec![AssetDelta { asset: p.asset, delta: p.budget }], cell_dom)
             }
-            HostOp::PeerExit { .. } => Err(HostError::WrongOp),
+            HostOp::PeerExit { .. } => Err(HostError::WrongOp.into()),
             HostOp::Hold => {
                 let Some((ts, _)) = self.tabs.get(&(b, i)).copied() else {
                     return refuse(self, ctx.caller, era, Refusal::Auth(AuthFailure::UnknownTarget));
@@ -3455,9 +3467,19 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// Replace a bushel's method table by cheaper code that keeps every behaviour
     /// (`MetaOp::RatchetOptimize`). Anyone may submit it when the class's policy opens ratchets.
     pub fn ratchet_bushel_vk(&mut self, call: &SignedCall<A::Folded>) -> Result<Submitted, HostError> {
+        self.ratchet_bushel_vk_with(call, |_| Ok(()))
+    }
+
+    /// Let the Lair finalize a stapled bounty at the ratchet's commit point. A hook error
+    /// aborts the submission entirely. A host refusal is still journaled and skips the hook.
+    pub(crate) fn ratchet_bushel_vk_with<E: From<HostError>>(
+        &mut self,
+        call: &SignedCall<A::Folded>,
+        before_commit: impl FnOnce(&MetaState) -> Result<(), E>,
+    ) -> Result<Submitted, E> {
         match call.op {
-            HostOp::Meta(MetaOp::RatchetOptimize { .. }) => self.submit(call),
-            _ => Err(HostError::WrongOp),
+            HostOp::Meta(MetaOp::RatchetOptimize { .. }) => self.submit_with_meta_precommit(call, &[], before_commit),
+            _ => Err(HostError::WrongOp.into()),
         }
     }
 
