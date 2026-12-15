@@ -32,3 +32,6 @@ pub mod row_prefix;
 pub mod row_scalar;
 
 pub mod row_vault;
+
+#[cfg(feature = "std")]
+pub mod packets;

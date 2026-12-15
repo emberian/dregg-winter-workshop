@@ -1239,10 +1239,36 @@ pub fn prove_solana_slab_batch_with_tier(
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
 ) -> ProvedSlab {
+    prove_batch_with_digest(vk_payload, witnesses, pub_words_batch, tier, entropy, host_keccak256(vk_payload))
+}
+
+/// Prove for OP_FREEZE_VK, including oversized VKs which cannot fit one
+/// Solana hash syscall. Use `sbf_vk_digest` to pin the same key in a pool.
+pub fn prove_solana_slab_batch_for_sbf(
+    vk_payload: &[u8],
+    witnesses: &[&[u64]],
+    pub_words_batch: &[&[(u16, u64)]],
+    tier: SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> ProvedSlab {
+    assert!(vk_payload.len() <= MAX_VK_BYTES);
+    assert!(matches!(tier, SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128));
+    let digest = crate::keccak::sbf_vk_digest(&HostKeccak256, vk_payload);
+    prove_batch_with_digest(vk_payload, witnesses, pub_words_batch, tier, entropy, digest)
+}
+
+fn prove_batch_with_digest(
+    vk_payload: &[u8],
+    witnesses: &[&[u64]],
+    pub_words_batch: &[&[(u16, u64)]],
+    tier: SolanaSecurityTier,
+    entropy: &[u8; 32],
+    vk_digest: Digest,
+) -> ProvedSlab {
     if tier.is_ext3_layout() {
-        prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, tier, entropy)
+        prove_solana_slab_batch_tier::<ProverE80>(vk_payload, witnesses, pub_words_batch, tier, entropy, vk_digest)
     } else {
-        prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, tier, entropy)
+        prove_solana_slab_batch_tier::<ProverS128>(vk_payload, witnesses, pub_words_batch, tier, entropy, vk_digest)
     }
 }
 
@@ -1908,6 +1934,7 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
     pub_words_batch: &[&[(u16, u64)]],
     tier: SolanaSecurityTier,
     entropy: &[u8; 32],
+    vk_digest: Digest,
 ) -> ProvedSlab {
     let batch_count = witnesses.len();
     assert_eq!(batch_count, pub_words_batch.len());
@@ -1926,7 +1953,6 @@ fn prove_solana_slab_batch_tier<P: ProverTier>(
         }
     }
 
-    let vk_digest = host_keccak256(vk_payload);
     let (pub_blocks, statements_root) = encode_batched_statements(pub_words_batch);
     let wv_s = vk.wprg.word_vars_for_tier(tier.tag());
     let rv_s = vk.row_vars();

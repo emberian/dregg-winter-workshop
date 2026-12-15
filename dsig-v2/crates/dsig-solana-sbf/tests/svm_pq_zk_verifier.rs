@@ -29,7 +29,6 @@ use litesvm::{
 use sha2::{Digest as _, Sha256};
 use solana_account::Account;
 use solana_address::Address;
-use solana_compute_budget_interface::ComputeBudgetInstruction;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_instruction_error::InstructionError;
 use solana_keypair::Keypair;
@@ -337,7 +336,17 @@ fn profiled_schedule(costs: &[u64]) -> Vec<u8> {
     steps
 }
 
+#[derive(Debug, Default)]
+struct PacketCost {
+    packets: usize,
+    bytes: usize,
+    max_bytes: usize,
+    cu: u64,
+    peak: u64,
+}
+
 struct SvmHarness {
+    price: PacketCost,
     svm: LiteSVM,
     writer: Keypair,
 }
@@ -354,40 +363,20 @@ impl SvmHarness {
             .unwrap_or_else(|e| panic!("failed to load {}: {e}", path.display()));
         let writer = payer();
         svm.airdrop(&writer.pubkey(), 20_000_000_000).unwrap();
-        Self { svm, writer }
+        Self { svm, writer, price: PacketCost::default() }
     }
 
     fn signer(&self) -> AccountMeta {
         AccountMeta::new(self.writer.pubkey(), true)
     }
 
-    fn send_ixs_auto(
+    fn send_ixs_v1(
         &mut self,
         ixs: &[Instruction],
         cu_limit: Option<u32>,
     ) -> (TransactionResult, usize) {
         self.svm.expire_blockhash();
         let bh = self.svm.latest_blockhash();
-        let legacy_ixs: Vec<Instruction> = match cu_limit {
-            Some(limit) => {
-                let mut v = Vec::with_capacity(ixs.len() + 1);
-                v.push(ComputeBudgetInstruction::set_compute_unit_limit(limit));
-                v.extend_from_slice(ixs);
-                v
-            }
-            None => ixs.to_vec(),
-        };
-        let legacy_tx = Transaction::new_signed_with_payer(
-            &legacy_ixs,
-            Some(&self.writer.pubkey()),
-            &[&self.writer],
-            bh,
-        );
-        let legacy_packet = wincode::serialize(&legacy_tx).unwrap().len();
-        if legacy_packet <= SOLANA_LEGACY_TX_MAX_BYTES {
-            return (self.svm.send_transaction(legacy_tx), legacy_packet);
-        }
-        // Automatically upgrade to Solana SIMD-0385 4,096 B v1 transaction (inline CU + loaded data config!).
         let cfg = V1TransactionConfig::empty()
             .with_compute_unit_limit(cu_limit.unwrap_or(200_000))
             .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
@@ -405,7 +394,53 @@ impl SvmHarness {
             v1_packet <= SOLANA_V1_TX_MAX_BYTES,
             "v1 tx packet {v1_packet} B exceeds 4,096 B Solana v1 ceiling"
         );
-        (self.svm.send_transaction(v1_tx), v1_packet)
+        let result = self.svm.send_transaction(v1_tx);
+        if let Ok(meta) = &result {
+            self.price.packets += 1;
+            self.price.bytes += v1_packet;
+            self.price.max_bytes = self.price.max_bytes.max(v1_packet);
+            self.price.cu += meta.compute_units_consumed;
+            self.price.peak = self.price.peak.max(meta.compute_units_consumed);
+        }
+        (result, v1_packet)
+    }
+
+    fn stage_packets(
+        &self, stage: Address, init: Instruction, payload: &[u8],
+        off: usize, total: usize, finish: Vec<Instruction>,
+    ) -> Vec<Vec<Instruction>> {
+        let first = (off + payload.len().min(MAX_CHUNK_V1)).div_ceil(MAX_RESIZE_STEP).saturating_sub(2);
+        let write = |offset: u32, chunk: &[u8]| {
+            let mut data = vec![OP_WRITE_STAGE];
+            data.extend_from_slice(&offset.to_le_bytes());
+            data.extend_from_slice(chunk);
+            Instruction { program_id: PROGRAM, accounts: vec![self.signer(), rw(stage)], data }
+        };
+        dsig_solana_sbf::packets::upload(
+            init, write, finish, payload, first, total.div_ceil(MAX_RESIZE_STEP) - 1,
+            |ixs| {
+                let cfg = V1TransactionConfig::empty().with_compute_unit_limit(1_400_000)
+                    .with_loaded_accounts_data_size_limit(64 * 1024 * 1024);
+                let msg = msg_v1::Message::try_compile_with_config(
+                    &self.writer.pubkey(), ixs, self.svm.latest_blockhash(), cfg,
+                ).ok()?;
+                SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64)
+            },
+        ).expect("v1 packet plan")
+    }
+
+    fn stage_lattice(
+        &mut self, stage: Address, init: Instruction, payload: &[u8], off: usize, total: usize,
+    ) -> PacketCost {
+        self.price = PacketCost::default();
+        let packets = self.stage_packets(stage, init, payload, off, total, vec![]);
+        for packet in &packets {
+            self.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
+        }
+        let account = self.svm.get_account(&stage).unwrap();
+        assert_eq!(account.data.len(), total);
+        assert_eq!(&account.data[off..off + payload.len()], payload);
+        std::mem::take(&mut self.price)
     }
 
     fn send_with_cu(
@@ -415,7 +450,7 @@ impl SvmHarness {
         cu_limit: Option<u32>,
     ) -> (TransactionResult, usize) {
         let ix = Instruction { program_id: PROGRAM, accounts, data };
-        self.send_ixs_auto(&[ix], cu_limit)
+        self.send_ixs_v1(&[ix], cu_limit)
     }
 
     fn upload_vk(&mut self, salt: [u8; 32], vk_payload: &[u8]) -> (Address, Vec<u64>, u64) {
@@ -505,7 +540,7 @@ impl SvmHarness {
             if end == payload.len() {
                 ixs.push(op(vec![OP_FREEZE_VK]));
             }
-            let (res, bytes) = self.send_ixs_auto(&ixs, Some(400_000));
+            let (res, bytes) = self.send_ixs_v1(&ixs, Some(400_000));
             total_cu += res.unwrap().compute_units_consumed;
             peak_bytes = peak_bytes.max(bytes);
             ixs.clear();
@@ -519,7 +554,7 @@ impl SvmHarness {
     }
 
     /// Replay a profiled schedule through signed packets. For these two fixed
-    /// circuits all growth fits beside the short first chunk. Freeze and start
+    /// circuits the SDK plan shares growth and writes. Freeze and start
     /// verification on the last write, then close beside the final crank.
     fn fused_stage(
         &mut self,
@@ -534,22 +569,11 @@ impl SvmHarness {
         let before = self.svm.get_balance(&writer).unwrap();
         let stage = Address::find_program_address(&[STAGE_SEED, writer.as_ref(), &salt], &PROGRAM).0;
         let payload = &pf.proof_bytes;
-        // A full v1 write leaves 75 bytes. A second short write shares
-        // its accounts, using 11 bytes of framing. Leave the final packet's
-        // slack for freeze and the first crank instead.
-        const MIDDLE: usize = MAX_CHUNK_V1 + 60;
-        let uploads = (payload.len() - MAX_CHUNK_V1).div_ceil(MIDDLE) + 1;
-        assert!(uploads >= 2 && schedule.len() >= 2);
-        let short = payload.len() - (uploads - 2) * MIDDLE - MAX_CHUNK_V1;
-        assert!(short <= MAX_CHUNK_V1);
-        let writes = uploads + (uploads - 2);
+        assert!(schedule.len() >= 2);
         let off = stage_payload_off_for_tier(pf.security_tier).unwrap();
         let frozen = self.svm.get_account(&vk).unwrap();
         let view = VkView::from_frozen(&frozen.data[VK_HEADER_BYTES..]).unwrap();
         let tail = view.wprg.scratch_tail_bytes_for_tier(pf.security_tier);
-        // Both init and every write resize by up to one step.
-        let grows = (off + short).div_ceil(MAX_RESIZE_STEP).saturating_sub(2)
-            .max((off + payload.len() + tail).div_ceil(MAX_RESIZE_STEP).saturating_sub(writes + 1));
         let ix = |accounts, data| Instruction { program_id: PROGRAM, accounts, data };
         let crank = |steps| {
             let mut data = vec![OP_VERIFY_CRANK, steps];
@@ -562,19 +586,22 @@ impl SvmHarness {
         init.extend_from_slice(&pf.batch_count.to_le_bytes());
         init.push(pf.security_tier);
         init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        let mut ixs = vec![ix(vec![self.signer(), ro(vk), rw(stage), ro(SYSTEM)], init)];
-        for i in 0..grows {
-            let mut data = vec![OP_WRITE_STAGE];
-            data.extend_from_slice(&(u32::MAX - i as u32).to_le_bytes());
-            ixs.push(ix(vec![self.signer(), rw(stage)], data));
-        }
+        let init = ix(vec![self.signer(), ro(vk), rw(stage), ro(SYSTEM)], init);
+        let finish = vec![
+            ix(vec![self.signer(), ro(vk), rw(stage)], vec![OP_FREEZE_STAGE]),
+            crank(schedule[0]),
+        ];
+        let plan = self.stage_packets(stage, init, payload, off, off + payload.len() + tail, finish);
+        let uploads = plan.len();
+        let writes = plan.iter().flatten().filter(|i| i.data[0] == OP_WRITE_STAGE && i.data.len() > 5).count();
+        let grows = plan.iter().flatten().filter(|i| i.data[0] == OP_WRITE_STAGE && i.data.len() == 5).count();
 
         let mut packets = 0;
         let mut peak_bytes = 0;
         let mut peak_cu = 0;
         let mut total_cu = 0;
         let mut send = |host: &mut Self, ixs: &[Instruction]| {
-            let (res, bytes) = host.send_ixs_auto(ixs, Some(1_400_000));
+            let (res, bytes) = host.send_ixs_v1(ixs, Some(1_400_000));
             let meta = res.unwrap_or_else(|e| panic!("fused packet {packets}: {e:?}"));
             packets += 1;
             peak_bytes = peak_bytes.max(bytes);
@@ -582,25 +609,8 @@ impl SvmHarness {
             total_cu += meta.compute_units_consumed;
             meta
         };
-        let mut start = 0;
-        for i in 0..uploads {
-            let end = (short + i * MIDDLE).min(payload.len());
-            for chunk in payload[start..end].chunks(MAX_CHUNK_V1) {
-                let mut data = vec![OP_WRITE_STAGE];
-                data.extend_from_slice(&(start as u32).to_le_bytes());
-                data.extend_from_slice(chunk);
-                ixs.push(ix(vec![self.signer(), rw(stage)], data));
-                start += chunk.len();
-            }
-            if end == payload.len() {
-                ixs.push(ix(vec![self.signer(), ro(vk), rw(stage)], vec![OP_FREEZE_STAGE]));
-                ixs.push(crank(schedule[0]));
-            }
-            let meta = send(self, &ixs);
-            if end == payload.len() {
-                println!("Last write + freeze + {} steps: {} CU", schedule[0], meta.compute_units_consumed);
-            }
-            ixs.clear();
+        for packet in &plan {
+            send(self, packet);
         }
         assert_eq!(&self.svm.get_account(&stage).unwrap().data[off..off + payload.len()], payload);
         for &steps in &schedule[1..schedule.len() - 1] {
@@ -1281,17 +1291,10 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
     h.finalize_ephemeral_close(st_prof).unwrap();
 
     // Sink A: Zero-rent OP_FINALIZE_EPHEMERAL_CLOSE on B=4 proof.
-    let bal_before_a = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    let (st_a, _, w_a) = h.upload_stage_raw(
-        vk_pda,
-        [23u8; 32],
-        proved.statements_root,
-        proved.batch_count,
-        proved.security_tier,
-        &proved.proof_bytes,
-    );
-    let freeze_cu = h.freeze_stage(vk_pda, st_a).unwrap().compute_units_consumed;
-    // 16 substeps for B=4 (m=12, 4 inner trees) packed into 9 cranks (2.25 cranks/stmt, all <= 1.32M CU).
+    // Price the same aggregate with the common upload plan, including
+    // its last-write verification and ephemeral receipt packet.
+    h.fused_stage(vk_pda, [23; 32], &proved, &[4, 3, 2, 2, 1, 1, 3], DEFAULT_ROW_CHUNK as u16);
+    // Independent explicit schedule for persistent MMR appends below.
     let schedule = [
         (2u8, "Crank1:Outer(B=4)+ShoutT"),
         (2u8, "Crank2:ShoutGKR+PubInner"),
@@ -1303,24 +1306,6 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
         (1u8, "Crank7:InnerTree2"),
         (3u8, "Crank8:InnerTree3+InnerTree4+FinalPoly"),
     ];
-    let crank_cus = h.run_packed_cranks(vk_pda, st_a, &schedule, DEFAULT_ROW_CHUNK as u16, true);
-    let fin_a = h.finalize_ephemeral_close(st_a).unwrap();
-    assert_receipt(&fin_a, vk_digest, proved.statements_root, 4, TIER_EVERYDAY80, proved.proof_bytes.len());
-    let total_verify_cu: u64 = crank_cus.iter().sum::<u64>() + fin_a.compute_units_consumed;
-    let total_txs_a = (1 + w_a.len() + 1 + crank_cus.len() + 1) as u64;
-    let bal_after_a = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    assert_eq!(bal_before_a - bal_after_a, total_txs_a * 5_000, "0 permanent lamports locked!");
-    println!(
-        "Benchmark 3 (B=4 Ephemeral CPI) TOTAL: {} CU ({} CU / statement) across {} packed cranks | freeze={} CU | finalize={} CU | upload={} txs ({:.1} txs / stmt) | 0 permanent lamports",
-        total_verify_cu,
-        total_verify_cu / 4,
-        crank_cus.len(),
-        freeze_cu,
-        fin_a.compute_units_consumed,
-        1 + w_a.len() + 1,
-        (1 + w_a.len() + 1) as f64 / 4.0
-    );
-
     // Sink B: Fixed-size 1,680 B MMR accumulator tested across 17 real verified proofs (testing BOTH
     // recent_ring `< 1,000 CU` fast path AND evicted historical peak `< 5,000 CU` proof!).
     // Use a distinct `B = 1` verified proof at `leaf_index = 0` and `B = 4` verified proofs at
@@ -1435,7 +1420,7 @@ fn litesvm_sbfv3_benchmark3_batched_b4_zklean_shout_cpi_and_mmr_history() {
 }
 
 #[test]
-fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
+fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout() {
     let mut witnesses = Vec::new();
     let mut pub_words_owned = Vec::new();
     let mut vk_payload = Vec::new();
@@ -1469,48 +1454,10 @@ fn litesvm_sbfv3_benchmark4_batched_b8_zklean_shout_sub_1_tx_per_statement() {
     );
 
     let mut h = SvmHarness::new();
-    let (vk_pda, _, _) = h.upload_vk([61u8; 32], &vk_payload);
-    let bal_before = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    let (st, _, w_cus) = h.upload_stage_raw(
-        vk_pda,
-        [62u8; 32],
-        proved.statements_root,
-        proved.batch_count,
-        proved.security_tier,
-        &proved.proof_bytes,
-    );
-    let freeze_cu = h.freeze_stage(vk_pda, st).unwrap().compute_units_consumed;
-    // 17 substeps for B=8 (m=13, 5 inner trees) packed into 9 cranks (1.125 cranks / statement, all < 1.38M CU!).
-    let schedule = [
-        (2u8, "Crank1:Outer(B=8)+ShoutT"),
-        (2u8, "Crank2:ShoutGKR+PubInner"),
-        (3u8, "Crank3:WprgWeights+InnerFinal+RingSwitch(d4)"),
-        (1u8, "Crank4:BfSumcheck(m=13)+Wf0"),
-        (1u8, "Crank5:BfWf1+PoW"),
-        (2u8, "Crank6:Dom+Tree0Leaves+Tree0Merkle"),
-        (1u8, "Crank7:InnerTree1"),
-        (1u8, "Crank8:InnerTree2"),
-        (1u8, "Crank9:InnerTree3"),
-        (3u8, "Crank10:InnerTree4+InnerTree5+FinalPoly"),
-    ];
-    let crank_cus = h.run_packed_cranks(vk_pda, st, &schedule, DEFAULT_ROW_CHUNK as u16, true);
-    let fin = h.finalize_ephemeral_close(st).unwrap();
-    assert_receipt(&fin, vk_digest, proved.statements_root, 8, TIER_EVERYDAY80, proved.proof_bytes.len());
-    let total_verify_cu: u64 = crank_cus.iter().sum::<u64>() + fin.compute_units_consumed;
-    let total_txs = (1 + w_cus.len() + 1 + crank_cus.len() + 1) as u64;
-    let bal_after = h.svm.get_balance(&h.writer.pubkey()).unwrap();
-    assert_eq!(bal_before - bal_after, total_txs * 5_000, "0 permanent lamports locked!");
-    println!(
-        "Benchmark 4 (B=8 Ephemeral CPI) TOTAL: {} CU ({} CU / statement!) across {} packed cranks ({:.2} cranks / stmt) | freeze={} CU | finalize={} CU | upload={} txs ({:.1} txs / stmt) | 0 permanent lamports",
-        total_verify_cu,
-        total_verify_cu / 8,
-        crank_cus.len(),
-        crank_cus.len() as f64 / 8.0,
-        freeze_cu,
-        fin.compute_units_consumed,
-        1 + w_cus.len() + 1,
-        (1 + w_cus.len() + 1) as f64 / 8.0
-    );
+    let (vk_pda, _) = h.fused_small_vk([61; 32], &vk_payload, vk_digest);
+    // Count the proof bytes and finalization as well as the eight cranks.
+    let txs = h.fused_stage(vk_pda, [62; 32], &proved, &[2, 2, 3, 2, 2, 1, 1, 4], DEFAULT_ROW_CHUNK as u16);
+    println!("B=8 warm signed packets per statement: {:.2}", txs as f64 / 8.0);
 }
 
 #[test]
@@ -2596,7 +2543,13 @@ fn litesvm_sbfv3_4kb_v1_staging_vs_legacy_920b_and_oversize_rejection() {
         let mut ix = vec![OP_WRITE_STAGE];
         ix.extend_from_slice(&((i * MAX_CHUNK_LEGACY) as u32).to_le_bytes());
         ix.extend_from_slice(chunk);
-        let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_leg)], ix, None);
+        h.svm.expire_blockhash();
+        let tx = Transaction::new_signed_with_payer(
+            &[Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_leg)], data: ix }],
+            Some(&h.writer.pubkey()), &[&h.writer], h.svm.latest_blockhash(),
+        );
+        let pkt = wincode::serialize(&tx).unwrap().len();
+        let res = h.svm.send_transaction(tx);
         assert!(pkt <= SOLANA_LEGACY_TX_MAX_BYTES, "legacy chunk packet {pkt} > 1232 B");
         res.unwrap();
     }
@@ -2637,7 +2590,7 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
         PKA_OFF_B_ACC, PKA_OFF_DECIDER_WINDOWS, PKA_OFF_EPOCH_COUNT, PikkuFoldParams,
         PikkuFoldProverState, ProjectionMode, SoftwareSha256, pka_cm_acc_digest, pka_u_acc_digest,
     };
-    use dsig_lattice_pcs::radix8_ajtai::{DEG256, pack_ring256_q49};
+    use dsig_lattice_pcs::radix8_ajtai::{DEG256, Radix8AjtaiCrs, Radix8Modulus, pack_ring256_q49};
     use dsig_lattice_pcs::ring71::SecurityTier;
     use dsig_solana_sbf::lattice::{
         STAGE_PKF_PAYLOAD_OFF, encode_pkf_stage_payload, lattice_tier_to_solana,
@@ -2648,18 +2601,14 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
     h.svm.airdrop(&h.writer.pubkey(), 100_000_000_000).unwrap();
     let authority = h.writer.pubkey().to_bytes();
 
-    // Test Everyday80 (v_rings=8 & deployed v_rings=20 shape), Standard128 LRP (kappa=4), and Standard128 TTRP (kappa=6)!
-    // Using v_rings = 8 (256 rings = 65,536 ternary weights) exercises 100% of the exact same
-    // on-chain verifier math, kappa, m_JL, N_tr, K_4/K_8, and C_{80,0} spectral norm check fast in tests;
-    // we also run a full v_rings = 20 (N = 2^28 = 268M weights) proof at Everyday80 & Standard128?
-    // Wait: streaming 268M weights on host takes ~2.5s; v_rings=10 (262K weights) takes ~5ms, and
-    // we explicitly run v_rings=12 & v_rings=20? Let's run v_rings=10 across ALL 3 profiles + 2 epochs!
+    // Two dense epochs of 262,144 ternary coefficients per profile.
+    // The LRP tag currently uses the same TTRP checks and parameter sizing.
     let mut os_rng = dsig_field::rng::XofRng::from_os().expect("OS /dev/urandom entropy");
 
     for (idx, (label, params)) in [
         ("Everyday80-TTRP (k=4)", PikkuFoldParams::build(SecurityTier::Everyday80, ProjectionMode::Ttrp, 10, 64)),
         ("Standard128-LRP (k=4)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Lrp3Layer, 10, 64)),
-        ("Standard128-TTRP (k=6)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Ttrp, 10, 64)),
+        ("Standard128-TTRP (k=4)", PikkuFoldParams::build(SecurityTier::Standard128, ProjectionMode::Ttrp, 10, 64)),
     ]
     .into_iter()
     .enumerate()
@@ -2689,7 +2638,7 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             accounts: vec![h.signer(), rw(pka_pda)],
             data: vec![OP_INIT_PKA],
         };
-        let init_meta = h.send_ixs_auto(&[ix_create, ix_grow], Some(400_000)).0.unwrap();
+        let init_meta = h.send_ixs_v1(&[ix_create, ix_grow], Some(400_000)).0.unwrap();
 
         let vk_d = pkf_vk_digest(&HostKeccak256, pka_pda.as_array(), &crs_seed, &params);
         let (mmr_pda, mmr_res) = h.init_mmr([0xE0 + idx as u8; 32], vk_d);
@@ -2697,6 +2646,11 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
 
         let mut prover = PikkuFoldProverState::new(authority, crs_seed, params);
         let n_weights = (1usize << params.v_rings) * DEG256;
+        // Sample only the ring matrix. Materializing its rotated byte planes
+        // would use 1.75 GiB for the same 8 MiB of independent coefficients.
+        let rows = Radix8AjtaiCrs::sample_ring_rows(
+            Radix8Modulus::Q49, params.kappa as usize, 1 << params.v_rings, crs_seed,
+        );
         let mut epoch0_payload = Vec::new();
 
         for epoch in 0u32..2 {
@@ -2706,8 +2660,8 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             let w_fresh: Vec<i8> = raw_b.into_iter().map(|b| (b % 3) as i8 - 1).collect();
             let mut cm_fresh = Vec::with_capacity(params.cm_packed_bytes());
             let mut packed_row = [0u8; dsig_lattice_pcs::radix8_ajtai::RING256_Q49_BYTES];
-            for _ in 0..params.kappa {
-                let ring = core::array::from_fn(|_| os_rng.next_u64() % dsig_lattice_pcs::radix8_ajtai::Q49);
+            for row in &rows {
+                let ring = dsig_lattice_pcs::pikkufold::commit_ternary_row(row, &w_fresh).unwrap();
                 pack_ring256_q49(&ring, &mut packed_row);
                 cm_fresh.extend_from_slice(&packed_row);
             }
@@ -2733,68 +2687,50 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
                 accounts: vec![h.signer(), ro(pka_pda), rw(stage_pda), ro(SYSTEM)],
                 data: init_st,
             };
-            // Pack init + pre-grow into 1 tx!
-            let grow_steps = (STAGE_PKF_PAYLOAD_OFF + MAX_CHUNK_V1)
-                .saturating_sub(MAX_RESIZE_STEP)
-                .div_ceil(MAX_RESIZE_STEP);
-            let mut init_batch = vec![ix_init_st];
-            for g in 0..grow_steps {
-                let mut gd = vec![OP_WRITE_STAGE];
-                gd.extend_from_slice(&(u32::MAX - g as u32).to_le_bytes());
-                init_batch.push(Instruction {
-                    program_id: PROGRAM,
-                    accounts: vec![h.signer(), rw(stage_pda)],
-                    data: gd,
-                });
-            }
-            h.send_ixs_auto(&init_batch, Some(400_000)).0.unwrap();
-
-            // Upload payload in 3,800 B Solana v1 chunks!
-            let mut upload_txs = 0usize;
-            for (ci, chunk) in payload.chunks(MAX_CHUNK_V1).enumerate() {
-                let mut wd = vec![OP_WRITE_STAGE];
-                wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
-                wd.extend_from_slice(chunk);
-                let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_pda)], wd, None);
-                assert!(pkt <= SOLANA_V1_TX_MAX_BYTES);
-                res.unwrap();
-                upload_txs += 1;
-            }
-
-            // Crank PikkuFold verification (`max_steps = 1` per tx), proving mid-Phase-4 abandon
-            // via `OP_CLOSE_STAGE` is rejected while `PKA1` is locked (`PKA_OFF_RESERVED == 2`).
+            let crank = Instruction {
+                program_id: PROGRAM, accounts: vec![rw(pka_pda), rw(stage_pda)], data: vec![OP_VERIFY_PKF_CRANK, 1],
+            };
+            let append = Instruction {
+                program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda), rw(mmr_pda)],
+                data: vec![OP_FINALIZE_APPEND_MMR],
+            };
+            // The v=10 schedule takes two or three cranks. The first shares
+            // the last write, and the last commits the epoch and receipt together.
+            let initial = h.svm.get_account(&pka_pda).unwrap().data;
+            let packets = h.stage_packets(
+                stage_pda, ix_init_st, &payload, STAGE_PKF_PAYLOAD_OFF,
+                STAGE_PKF_PAYLOAD_OFF + payload.len(), vec![crank.clone()],
+            );
+            h.price = PacketCost::default();
             let mut crank_cus = Vec::new();
-            let mut tested_mid_fold_guard = false;
-            while h.svm.get_account(&stage_pda).unwrap().data[STAGE_PHASE] != PHASE_VERIFIED {
-                let meta = h
-                    .send_with_cu(vec![rw(pka_pda), rw(stage_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000))
-                    .0
-                    .unwrap_or_else(|e| panic!("{label} epoch {epoch} PKF crank failed: {e:?}"));
-                assert!(meta.compute_units_consumed <= 1_400_000);
-                crank_cus.push(meta.compute_units_consumed);
-                let stage_after = h.svm.get_account(&stage_pda).unwrap().data;
-                if stage_after[STAGE_PHASE] == PHASE_VERIFYING
-                    && stage_after[STAGE_CRANK_STEP] == 4
-                    && !tested_mid_fold_guard
-                {
-                    let pka_mid = h.svm.get_account(&pka_pda).unwrap().data;
-                    if pka_mid[dsig_lattice_pcs::pikkufold::PKA_OFF_RESERVED] == 2 {
-                        assert!(
-                            h.close_stage(stage_pda).is_err(),
-                            "OP_CLOSE_STAGE must refuse abandoning a live mid-Phase-4 PikkuFold stage"
-                        );
-                        tested_mid_fold_guard = true;
-                    }
+            for (i, packet) in packets.iter().enumerate() {
+                let meta = h.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
+                if i + 1 == packets.len() {
+                    crank_cus.push(meta.compute_units_consumed);
                 }
             }
-            assert!(
-                tested_mid_fold_guard,
-                "expected multi-step Phase-4 fold to exercise live OP_CLOSE_STAGE guard"
-            );
+            let upload = std::mem::take(&mut h.price);
+            assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
+            if sol_tier == TIER_STANDARD128 {
+                let m = h.send_ixs_v1(&[crank.clone()], Some(1_400_000)).0.unwrap();
+                crank_cus.push(m.compute_units_consumed);
+                assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
+            }
+            // The authority can abandon a verifying stage without a
+            // cleanup crank or a partial accumulator. Exercise a fork.
+            let saved = h.svm.clone();
+            let cost = std::mem::take(&mut h.price);
+            h.close_stage(stage_pda).unwrap();
+            assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, initial);
+            h.svm = saved;
+            h.price = cost;
+            let fin = h.send_ixs_v1(&[crank, append], Some(1_400_000)).0.unwrap();
+            crank_cus.push(fin.compute_units_consumed);
+            assert!(h.svm.get_account(&stage_pda).is_none());
 
             // Verify on-chain `PKA1` state matches host `prover.acc_state` BIT-FOR-BIT!
             let onchain_pka = h.svm.get_account(&pka_pda).unwrap().data;
-            assert_eq!(&onchain_pka[..PKA_OFF_EPOCH_COUNT + 4], &prover.acc_state[..PKA_OFF_EPOCH_COUNT + 4]);
+            assert_eq!(onchain_pka, prover.acc_state);
             let ep_after = u32::from_le_bytes(onchain_pka[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap());
             let b_acc_after = u64::from_le_bytes(onchain_pka[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].try_into().unwrap());
             assert_eq!(ep_after, epoch + 1);
@@ -2802,8 +2738,7 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             let u_dig = pka_u_acc_digest::<SoftwareSha256>(&onchain_pka);
             let exp_st_root = pkf_statements_root(&HostKeccak256, ep_after, b_acc_after, &cm_dig, &u_dig, &bps2_bind);
 
-            // Finalize into MMR + verify canonical 80 B PQVERF02 receipt!
-            let fin = h.finalize_append_mmr(stage_pda, mmr_pda).unwrap();
+            // Check the receipt emitted by the final crank + MMR packet.
             assert_receipt(&fin, vk_d, exp_st_root, 1, sol_tier, payload.len());
             let min_t = SolanaSecurityTier::from_tag(sol_tier).unwrap();
             assert_eq!(check_receipt_min_tier(&fin.return_data.data, &vk_d, &exp_st_root, 1, min_t), Ok(min_t));
@@ -2815,15 +2750,12 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             }
             h.verify_mmr_inclusion(mmr_pda, epoch as u64, vk_d, exp_st_root, 1, sol_tier, &[]).unwrap();
 
-            let total_txs = 1 + upload_txs + crank_cus.len() + 1;
-            let total_cu: u64 = crank_cus.iter().sum();
+            let checks = std::mem::take(&mut h.price);
+            assert_eq!(checks.packets, crank_cus.len()); // first crank in upload, then inclusion read
             println!(
-                "=== Solana SBPFv3 TTRP-PikkuFold [{label}] epoch={epoch}: proof={} B, stage_payload={} B | init_pka={} CU | uploads={upload_txs} v1 txs | cranks={} txs ({crank_cus:?} CU, sum={total_cu} CU) | total={total_txs} txs (${:.5} @ $150/SOL) ===",
-                proof.len(),
-                payload.len(),
-                init_meta.compute_units_consumed,
-                crank_cus.len(),
-                total_txs as f64 * 5_000.0 * 150.0 / 1e9,
+                "PikkuFold {label} epoch={epoch} proof={} B, payload={} B, init_pka={} CU, upload incl first={upload:?}, crank packets={crank_cus:?}, remaining incl append and inclusion={checks:?}, total_packets={}, total_cu={}",
+                proof.len(), payload.len(), init_meta.compute_units_consumed,
+                upload.packets + checks.packets, upload.cu + checks.cu,
             );
         }
 
@@ -2858,7 +2790,7 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
             r_batch.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(rep_pda)], data: gd });
         }
-        h.send_ixs_auto(&r_batch, Some(400_000)).0.unwrap();
+        h.send_ixs_v1(&r_batch, Some(400_000)).0.unwrap();
         for (ci, chunk) in epoch0_payload.chunks(MAX_CHUNK_V1).enumerate() {
             let mut wd = vec![OP_WRITE_STAGE];
             wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
@@ -2869,50 +2801,119 @@ fn litesvm_sbfv3_pikkufold_both_tiers_multi_epoch_and_teeth() {
             h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
             ERR_PUBLIC_IO_MISMATCH,
         );
-        // Negative tooth 3: `OP_CLOSE_STAGE` MUST refuse closing a PikkuFold stage mid-Phase-4
-        // fold (`PHASE_VERIFYING`, `phase_done == 4`, `trace_cursor > 0`).
-        {
-            let mut st_acc = h.svm.get_account(&rep_pda).unwrap();
-            st_acc.data[STAGE_PHASE] = PHASE_VERIFYING;
-            let scratch = dsig_lattice_pcs::pikkufold::PikkuFoldScratch::from_bytes_mut(
-                &mut st_acc.data[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
-            )
-            .unwrap();
-            scratch.phase_done = 4;
-            scratch.trace_cursor = 2;
-            h.svm.set_account(rep_pda, st_acc).unwrap();
-            assert!(
-                h.close_stage(rep_pda).is_err(),
-                "OP_CLOSE_STAGE must refuse mid-Phase-4 PikkuFold stage"
-            );
-            let mut st_acc = h.svm.get_account(&rep_pda).unwrap();
-            let scratch = dsig_lattice_pcs::pikkufold::PikkuFoldScratch::from_bytes_mut(
-                &mut st_acc.data[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
-            )
-            .unwrap();
-            scratch.trace_cursor = 0;
-            h.svm.set_account(rep_pda, st_acc).unwrap();
-        }
-        h.close_stage(rep_pda).unwrap();
-
-        // Apply [CDHZ25] periodic decider checkpoint and reclaim PKA1 rent!
+        // Authority checkpoint hook. The digest here represents an external
+        // decision, not an on-chain proof of a commitment opening.
         let cur_pka = h.svm.get_account(&pka_pda).unwrap().data;
         let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&cur_pka, params.kappa as usize);
         let mut dec_ix = vec![OP_APPLY_PKA_DECIDER];
         dec_ix.extend_from_slice(&cm_dig);
-        dec_ix.extend_from_slice(&[0x77; 32]);
-        h.send_with_cu(vec![h.signer(), rw(pka_pda)], dec_ix, None).0.unwrap();
+        let report = dsig_lattice_pcs::pikkufold::verify_checkpoint_opening::<SoftwareSha256>(
+            &cur_pka, &prover.w_acc,
+        ).expect("checkpoint authority must verify the private opening before signing");
+        dec_ix.extend_from_slice(&report);
+        let mut bad_dec = dec_ix.clone();
+        bad_dec[1] ^= 1;
+        custom(h.send_with_cu(vec![h.signer(), rw(pka_pda)], bad_dec, None).0.unwrap_err(),
+            ERR_PUBLIC_IO_MISMATCH);
+        assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, cur_pka);
+        let (res, bytes) = h.send_with_cu(vec![h.signer(), rw(pka_pda)], dec_ix, None);
+        println!("{label} authority checkpoint: {} CU, {bytes} B", res.unwrap().compute_units_consumed);
         let after_dec = h.svm.get_account(&pka_pda).unwrap().data;
         assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap()), 0);
         assert_eq!(u32::from_le_bytes(after_dec[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4].try_into().unwrap()), 1);
 
+        // The epoch counter is zero again, but the Fiat-Shamir domain
+        // includes the new checkpoint. A prior-window fold is invalid.
+        custom(
+            h.send_with_cu(vec![rw(pka_pda), rw(rep_pda)], vec![OP_VERIFY_PKF_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
+            ERR_OUTER_SUMCHECK,
+        );
+        assert_eq!(h.svm.get_account(&pka_pda).unwrap().data, after_dec);
+        h.close_stage(rep_pda).unwrap();
         h.send_with_cu(vec![h.signer(), rw(pka_pda)], vec![OP_CLOSE_PKA], None).0.unwrap();
         assert!(h.svm.get_account(&pka_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
     }
 }
 
+/// Capacity control. The public zero commitment genuinely opens the
+/// periodic all-zero witness. This exercises all 20 rounds and kappa=6
+/// without materializing a 268-million-coefficient witness or CRS.
+/// Dense two-epoch and checkpoint coverage lives in the test above.
+#[test]
+fn litesvm_sbfv3_pikkufold_depth20_capacity() {
+    use dsig_lattice_pcs::pikkufold::{PikkuFoldParams, PikkuFoldProverState, SoftwareSha256};
+    use dsig_solana_sbf::lattice::{
+        STAGE_PKF_PAYLOAD_OFF, encode_pkf_stage_payload, lattice_tier_to_solana, pkf_vk_digest,
+    };
+    for params in [PikkuFoldParams::everyday80(20), PikkuFoldParams::standard128(20)] {
+        let mut h = SvmHarness::new();
+        h.svm.airdrop(&h.writer.pubkey(), 5_000_000_000).unwrap();
+        let authority = h.writer.pubkey().to_bytes();
+        let tier = lattice_tier_to_solana(params.tier);
+        let seed = [36; 32];
+        let salt = [64; 32];
+        let pka = Address::find_program_address(&[PKA_SEED, &authority, &salt], &PROGRAM).0;
+        let ix = |accounts, data| Instruction {program_id: PROGRAM, accounts, data};
+        let mut create = vec![OP_INIT_PKA];
+        create.extend_from_slice(&salt);
+        create.extend_from_slice(&seed);
+        create.extend_from_slice(&[tier, params.proj_mode as u8, 20, 0]);
+        create.extend_from_slice(&params.t_max.to_le_bytes());
+        h.send_ixs_v1(&[
+            ix(vec![h.signer(), rw(pka), ro(SYSTEM)], create),
+            ix(vec![h.signer(), rw(pka)], vec![OP_INIT_PKA]),
+        ], Some(400_000)).0.unwrap();
+        let mut prover = PikkuFoldProverState::new(authority, seed, params);
+        let cm = vec![0; params.cm_packed_bytes()];
+        let bind = [47; 32];
+        let (proof, _) = prover.prove_fold_step_periodic_n28::<SoftwareSha256>(
+            &[0; 16 * 256], params.b_fresh, &cm, &bind,
+        ).unwrap();
+        let payload = encode_pkf_stage_payload(&cm, &bind, &proof);
+        let vk = pkf_vk_digest(&HostKeccak256, pka.as_array(), &seed, &params);
+        let (mmr, created) = h.init_mmr([56; 32], vk);
+        created.unwrap();
+        let stage = Address::find_program_address(&[STAGE_SEED, &authority, &salt], &PROGRAM).0;
+        let mut init = vec![OP_INIT_PKF_STAGE];
+        init.extend_from_slice(&salt);
+        init.push(tier);
+        init.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        let crank = ix(vec![rw(pka), rw(stage)], vec![OP_VERIFY_PKF_CRANK, 1]);
+        let packets = h.stage_packets(stage,
+            ix(vec![h.signer(), ro(pka), rw(stage), ro(SYSTEM)], init),
+            &payload, STAGE_PKF_PAYLOAD_OFF, STAGE_PKF_PAYLOAD_OFF + payload.len(),
+            vec![crank.clone()]);
+        h.price = PacketCost::default();
+        for packet in &packets {
+            h.send_ixs_v1(packet, Some(1_400_000)).0.unwrap();
+        }
+        let mut steps = 1;
+        while h.svm.get_account(&stage).unwrap().data[STAGE_CRANK_STEP] != 3 {
+            h.send_ixs_v1(&[crank.clone()], Some(1_400_000)).0.unwrap();
+            steps += 1;
+            assert!(steps <= 8);
+        }
+        h.send_ixs_v1(&[crank, ix(vec![h.signer(), rw(stage), rw(mmr)], vec![OP_FINALIZE_APPEND_MMR])],
+            Some(1_400_000)).0.unwrap();
+        assert!(h.svm.get_account(&stage).is_none());
+        assert_eq!(h.svm.get_account(&pka).unwrap().data, prover.acc_state);
+        println!("PikkuFold depth20 zero {:?} k={} proof={} B payload={} B cranks={} through append {:?}",
+            params.tier, params.kappa, proof.len(), payload.len(), steps+1, h.price);
+    }
+}
+
 #[test]
 fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
+    run_outer_lab_cases(false);
+}
+
+#[test]
+#[ignore = "extended Ring71 workloads: hundreds of signed LiteSVM transactions"]
+fn litesvm_sbfv3_ring71_outerlab_wide() {
+    run_outer_lab_cases(true);
+}
+
+fn run_outer_lab_cases(wide: bool) {
     use dsig_lattice_pcs::outer_lab::{OuterLabPlan, prove_outer_lab_seeded};
     use dsig_lattice_pcs::ring71::{Ring71Coeff, SecurityTier};
     use dsig_solana_sbf::lattice::{
@@ -2929,18 +2930,29 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
     let mut saved_e80_st = [0u8; 32];
     let mut saved_e80_lanes = 0usize;
 
-    // Test 1-round (`n0 = 16`, both tiers) + 2-round outer-committed `u_1` & `u_2` (`n0 = 32`, Everyday80)!
-    // The 2-round case exercises EVERY single outer-commitment step (`ACCUM_A=6`, `INIT_BT=7`,
-    // `ACCUM_BT=8`, `INIT_BH=9`, `ACCUM_BH=10`) live on Solana SBPFv3 LiteSVM!
-    let two_round_spec: &[(usize, bool, bool, u32)] = &[(2, true, true, 16), (2, false, false, 0)];
-    for (case_idx, (label, tier, n0, explicit_spec)) in [
-        ("Everyday80-1rd (n0=16)", SecurityTier::Everyday80, 16usize, None),
-        ("Standard128-1rd (n0=16)", SecurityTier::Standard128, 16usize, None),
-        ("Everyday80-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Everyday80, 32usize, Some(two_round_spec)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    // Wider folds exercise bounded t/h absorption, multiple alpha
+    // and folded-RHS cranks, and streaming final witness decode.
+    type Spec = &'static [(usize, bool, bool, u32)];
+    const TWO: Spec = &[(2, true, true, 16), (2, false, false, 0)];
+    const FOUR: Spec = &[(4, true, true, 16), (4, false, false, 0)];
+    let cases: &[(&str, SecurityTier, usize, Option<Spec>)] = if wide {
+        &[
+            ("Everyday80-A4", SecurityTier::Everyday80, 32, Some(&[(4, false, false, 0)])),
+            ("Everyday80-A4-outer", SecurityTier::Everyday80, 64, Some(FOUR)),
+            ("Standard128-A4-outer", SecurityTier::Standard128, 64, Some(FOUR)),
+            ("Everyday80-A4-uncommitted", SecurityTier::Everyday80, 64,
+                Some(&[(4, false, false, 0), (4, false, false, 0)])),
+            ("Standard128-A16", SecurityTier::Standard128, 128, Some(&[(16, false, false, 0)])),
+        ]
+    } else {
+        &[
+            ("Everyday80-1rd (n0=16)", SecurityTier::Everyday80, 16, None),
+            ("Standard128-1rd (n0=16)", SecurityTier::Standard128, 16, None),
+            ("Everyday80-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Everyday80, 32, Some(TWO)),
+            ("Standard128-2rd-OuterCommit (n0=32, u1+u2)", SecurityTier::Standard128, 32, Some(TWO)),
+        ]
+    };
+    for (case_idx, &(label, tier, n0, explicit_spec)) in cases.iter().enumerate() {
         let witness: Vec<Ring71Coeff> = (0..n0)
             .map(|_| {
                 Ring71Coeff::from_signed(&core::array::from_fn(|_| {
@@ -2957,7 +2969,7 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
             Some(spec) => OuterLabPlan::from_schedule_for_tier(n0, true_sq.max(1), spec, tier).unwrap(),
             None => OuterLabPlan::build_for_tier(n0, true_sq.max(1), tier).unwrap(),
         };
-        if explicit_spec.is_some() {
+        if explicit_spec.is_some_and(|spec| spec[0].1 && spec[0].2) {
             assert!(
                 plan.rounds.len() == 2 && plan.rounds[0].commit_t && plan.rounds[0].commit_h,
                 "explicit 2-round case must exercise both u_1 and u_2 outer commitments"
@@ -2996,58 +3008,7 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
             accounts: vec![h.signer(), rw(stage_pda), ro(SYSTEM)],
             data: init_d,
         };
-        let mut grow_txs = 0usize;
-        // Pack init + first 12 pure-grow instructions in tx 0!
-        let pre_steps = (STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1)
-            .saturating_sub(MAX_RESIZE_STEP)
-            .div_ceil(MAX_RESIZE_STEP);
-        let mut batch0 = vec![init_ix];
-        for g in 0..pre_steps.min(12) {
-            let mut gd = vec![OP_WRITE_STAGE];
-            gd.extend_from_slice(&(u32::MAX - g as u32).to_le_bytes());
-            batch0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
-        }
-        h.send_ixs_auto(&batch0, Some(400_000)).0.unwrap();
-        grow_txs += 1;
-
-        while h.svm.get_account(&stage_pda).unwrap().data.len() < STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1 {
-            let rem = (STAGE_OLAB_PAYLOAD_OFF + MAX_CHUNK_V1 - h.svm.get_account(&stage_pda).unwrap().data.len())
-                .div_ceil(MAX_RESIZE_STEP)
-                .min(16);
-            let mut b = Vec::with_capacity(rem);
-            for g in 0..rem {
-                let mut gd = vec![OP_WRITE_STAGE];
-                gd.extend_from_slice(&(u32::MAX - 100 - g as u32).to_le_bytes());
-                b.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
-            }
-            h.send_ixs_auto(&b, Some(400_000)).0.unwrap();
-            grow_txs += 1;
-        }
-
-        // Upload OLB1 payload in 3,800 B Solana v1 chunks!
-        let mut upload_txs = 0usize;
-        for (ci, chunk) in olb1.chunks(MAX_CHUNK_V1).enumerate() {
-            let mut wd = vec![OP_WRITE_STAGE];
-            wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
-            wd.extend_from_slice(chunk);
-            let (res, pkt) = h.send_with_cu(vec![h.signer(), rw(stage_pda)], wd, None);
-            assert!(pkt <= SOLANA_V1_TX_MAX_BYTES);
-            res.unwrap();
-            upload_txs += 1;
-        }
-        while h.svm.get_account(&stage_pda).unwrap().data.len() < full_len {
-            let rem = (full_len - h.svm.get_account(&stage_pda).unwrap().data.len())
-                .div_ceil(MAX_RESIZE_STEP)
-                .min(16);
-            let mut b = Vec::with_capacity(rem);
-            for g in 0..rem {
-                let mut gd = vec![OP_WRITE_STAGE];
-                gd.extend_from_slice(&(u32::MAX - 200 - g as u32).to_le_bytes());
-                b.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(stage_pda)], data: gd });
-            }
-            h.send_ixs_auto(&b, Some(400_000)).0.unwrap();
-            grow_txs += 1;
-        }
+        let upload = h.stage_lattice(stage_pda, init_ix, &olb1, STAGE_OLAB_PAYLOAD_OFF, full_len);
 
         // Crank Ring71 OuterLab verification on-chain!
         let mut cranks = 0usize;
@@ -3090,13 +3051,11 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
         h.verify_mmr_inclusion(mmr_pda, 0, vk_d, st_r, 1, sol_tier, &[]).unwrap();
         assert!(h.svm.get_account(&stage_pda).map_or(true, |a| a.lamports == 0 && a.data.is_empty()));
 
-        let total_txs = grow_txs + upload_txs + cranks + 1;
+        let checks = std::mem::take(&mut h.price);
+        assert_eq!(checks.packets, cranks + 3); // init, append, inclusion
         println!(
-            "=== Solana SBPFv3 Ring71 OuterLab [{label}]: rounds={} | proof={} B ({:.2} KiB) | init+grow={grow_txs} | v1_uploads={upload_txs} | cranks={cranks} (sum={total_cu} CU, max={max_cu} CU) | total={total_txs} txs (${:.5} @ $150/SOL) ===",
-            plan.rounds.len(),
-            olb1.len(),
-            olb1.len() as f64 / 1024.0,
-            total_txs as f64 * 5_000.0 * 150.0 / 1e9,
+            "Ring71 OuterLab {label} rounds={} proof={} B, upload={upload:?}, cranks={cranks}, sum={total_cu} CU, max={max_cu} CU, through MMR setup + append + inclusion={checks:?}, total_packets={}, total_cu={}",
+            plan.rounds.len(), olb1.len(), upload.packets + checks.packets, upload.cu + checks.cu,
         );
         for (st_id, n, sum, mx) in &by_step {
             println!("    - olab step={st_id:2}: {n:3} tx(s), sum={sum:9} CU, max={mx:7} CU");
@@ -3114,28 +3073,12 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
     d_init.extend_from_slice(&(saved_e80_olb1.len() as u32).to_le_bytes());
     d_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
     let d_full = STAGE_OLAB_PAYLOAD_OFF + saved_e80_olb1.len() + olab_stage_tail_len(saved_e80_olb1.len(), saved_e80_lanes);
-    let mut b0 = vec![Instruction {
+    let init = Instruction {
         program_id: PROGRAM,
         accounts: vec![h.signer(), rw(d_pda), ro(SYSTEM)],
         data: d_init,
-    }];
-    for g in 0..10u32 {
-        let mut gd = vec![OP_WRITE_STAGE];
-        gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
-        b0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(d_pda)], data: gd });
-    }
-    h.send_ixs_auto(&b0, Some(400_000)).0.unwrap();
-    for (ci, chunk) in saved_e80_olb1.chunks(MAX_CHUNK_V1).enumerate() {
-        let mut wd = vec![OP_WRITE_STAGE];
-        wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
-        wd.extend_from_slice(chunk);
-        h.send_with_cu(vec![h.signer(), rw(d_pda)], wd, None).0.unwrap();
-    }
-    while h.svm.get_account(&d_pda).unwrap().data.len() < d_full {
-        let mut gd = vec![OP_WRITE_STAGE];
-        gd.extend_from_slice(&u32::MAX.to_le_bytes());
-        h.send_with_cu(vec![h.signer(), rw(d_pda)], gd, None).0.unwrap();
-    }
+    };
+    h.stage_lattice(d_pda, init, &saved_e80_olb1, STAGE_OLAB_PAYLOAD_OFF, d_full);
     custom(
         h.send_with_cu(vec![rw(d_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0.unwrap_err(),
         ERR_TIER_DOWNGRADE,
@@ -3155,29 +3098,12 @@ fn litesvm_sbfv3_ring71_outerlab_slbz_core_both_tiers_and_teeth() {
     f_init.push(TIER_EVERYDAY80);
     f_init.extend_from_slice(&(forged.len() as u32).to_le_bytes());
     f_init.extend_from_slice(&(saved_e80_lanes as u32).to_le_bytes());
-    let mut fb0 = vec![Instruction {
+    let init = Instruction {
         program_id: PROGRAM,
         accounts: vec![h.signer(), rw(f_pda), ro(SYSTEM)],
         data: f_init,
-    }];
-    for g in 0..10u32 {
-        let mut gd = vec![OP_WRITE_STAGE];
-        gd.extend_from_slice(&(u32::MAX - g).to_le_bytes());
-        fb0.push(Instruction { program_id: PROGRAM, accounts: vec![h.signer(), rw(f_pda)], data: gd });
-    }
-    h.send_ixs_auto(&fb0, Some(400_000)).0.unwrap();
-    for (ci, chunk) in forged.chunks(MAX_CHUNK_V1).enumerate() {
-        let mut wd = vec![OP_WRITE_STAGE];
-        wd.extend_from_slice(&((ci * MAX_CHUNK_V1) as u32).to_le_bytes());
-        wd.extend_from_slice(chunk);
-        h.send_with_cu(vec![h.signer(), rw(f_pda)], wd, None).0.unwrap();
-    }
-    let f_full = STAGE_OLAB_PAYLOAD_OFF + forged.len() + olab_stage_tail_len(forged.len(), saved_e80_lanes);
-    while h.svm.get_account(&f_pda).unwrap().data.len() < f_full {
-        let mut gd = vec![OP_WRITE_STAGE];
-        gd.extend_from_slice(&u32::MAX.to_le_bytes());
-        h.send_with_cu(vec![h.signer(), rw(f_pda)], gd, None).0.unwrap();
-    }
+    };
+    h.stage_lattice(f_pda, init, &forged, STAGE_OLAB_PAYLOAD_OFF, d_full);
     let mut failed = false;
     for _ in 0..50 {
         let res = h.send_with_cu(vec![rw(f_pda)], vec![OP_VERIFY_OLAB_CRANK, 1], Some(1_400_000)).0;

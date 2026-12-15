@@ -606,6 +606,14 @@ fn lower_mul_block<S: LowerSink>(sink: &mut S, rec: usize, x: u32) -> Res<()> {
 /// Lower everything after the flat AND rows (`pos` is the byte after the last one): `IntMul`
 /// rows, tables, flat reads and blocks. Returns the extended word count.
 pub fn lower_tail<S: LowerSink>(b: &[u8], hdr: &SlbcHeader, pos: usize, sink: &mut S) -> Res<usize> {
+    let (words, end) = lower_tail_range(b, hdr, pos, sink)?;
+    if end != b.len() { return Err(Malformed); }
+    Ok(words)
+}
+
+// Return the exact source cursor as well, so uniform banks can stop
+// after a whole block and resume without decoding prior templates.
+fn lower_tail_range<S: LowerSink>(b: &[u8], hdr: &SlbcHeader, pos: usize, sink: &mut S) -> Res<(usize, usize)> {
     let nw = hdr.num_words;
     let mut r = Rd { b, pos };
     let mut next = nw;
@@ -705,8 +713,14 @@ pub fn lower_tail<S: LowerSink>(b: &[u8], hdr: &SlbcHeader, pos: usize, sink: &m
             }
         }
         let and_pos = r.pos;
-        for _ in 0..3 * n_and {
-            r.lin(n_refs)?;
+        // Only reads need a sizing pass for auxiliary words. A nonempty
+        // AND-only template can validate terms as it emits each row.
+        // Empty instances still need to consume the source bytes here.
+        let one_pass = n_reads == 0 && count > 0;
+        if !one_pass {
+            for _ in 0..3 * n_and {
+                r.lin(n_refs)?;
+            }
         }
         let mut pre = ReadCtx { block: true, bound: n_refs, index_mask, ..ctx_template() };
         let mut aux = 0usize;
@@ -741,15 +755,14 @@ pub fn lower_tail<S: LowerSink>(b: &[u8], hdr: &SlbcHeader, pos: usize, sink: &m
         for _ in 0..n_reads {
             lower_read(&mut rr, b, &tabs, hdr.n_tables, &mut pre, sink)?;
         }
-        if pre.aux_slot != aux || rr.pos != end_pos {
+        if one_pass {
+            r.pos = rr.pos;
+        } else if pre.aux_slot != aux || rr.pos != end_pos {
             return Err(Malformed);
         }
         sink.block_end()?;
     }
-    if r.pos != b.len() {
-        return Err(Malformed);
-    }
-    Ok(next)
+    Ok((next, r.pos))
 }
 
 const fn ctx_template() -> ReadCtx {
@@ -990,38 +1003,71 @@ impl<'a> SlbcVk<'a> {
     }
 }
 
-/// Resumable progress of a budgeted `SLBC` freeze: flat AND rows already checked and the byte
-/// offset of the next one inside the `SLBC` bytes.
+/// Progress of an immutable `SLBC` freeze. The source cursor points to
+/// the next unchecked flat AND row or the next template block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SlbcFreeze {
     pub rows_checked: usize,
     pub pos: usize,
+    /// Checked source blocks, including empty blocks omitted from SLIR.
+    pub source_blocks: usize,
+    pub emitted_blocks: usize,
 }
 
 impl SlbcFreeze {
-    pub const START: Self = Self { rows_checked: 0, pos: 0 };
+    pub const START: Self = Self { rows_checked: 0, pos: 0, source_blocks: 0, emitted_blocks: 0 };
 }
 
-/// One budgeted call of the `SLBC` freeze check: compares up to `term_budget` terms' worth of flat
-/// AND rows, and once all of them are checked, lowers and compares everything else. Returns
-/// `true` once the whole `SLIR` is checked.
+/// Compare a bounded run of flat rows. Uniform AND-only banks then
+/// advance a whole number of templates per call. Circuits requiring
+/// shared auxiliary state finish in one tail pass. Only a fully checked
+/// `SLIR` returns `true`. The host uses `usize::MAX` for one-shot lowering.
 pub fn slbc_freeze_step(payload: &[u8], st: &mut SlbcFreeze, term_budget: usize) -> Res<bool> {
     let (slbc, head, wprg, blocks) = split_payload(payload)?;
     let hdr = SlbcHeader::parse(slbc)?;
     let flat = WprgView::parse_header(wprg).ok_or(Malformed)?;
     let mut chk = SlirChecker::new(flat, blocks, st.rows_checked);
-    let pos = if st.rows_checked == 0 { hdr.and_off } else { st.pos };
+    let pos = if st.rows_checked == 0 && st.source_blocks == 0 { hdr.and_off } else { st.pos };
+    // Blocks with reads need retained table/auxiliary state. For plain
+    // banks every block is independent and the word count stays fixed.
+    let banked = term_budget != usize::MAX && hdr.n_blocks > 5
+        && hdr.n_mul == 0 && hdr.n_tables == 0 && hdr.n_reads == 0;
     if st.rows_checked < hdr.n_and {
-        let (done, next) = lower_and_rows(slbc, &hdr, pos, hdr.n_and - st.rows_checked, term_budget, &mut chk)?;
+        let mut rows = hdr.n_and - st.rows_checked;
+        if banked { rows = rows.min(512); }
+        let (done, next) = lower_and_rows(slbc, &hdr, pos, rows, term_budget, &mut chk)?;
         st.rows_checked += done;
         st.pos = next;
-        if st.rows_checked < hdr.n_and {
+        if st.rows_checked < hdr.n_and || banked {
             return Ok(false);
         }
     } else {
         st.pos = pos;
     }
-    let ext_words = lower_tail(slbc, &hdr, st.pos, &mut chk)?;
+    let ext_words = if banked {
+        // The account is immutable after writing the last byte. Rebuild
+        // the region layout from the already checked block headers.
+        if st.emitted_blocks > st.source_blocks || st.emitted_blocks > MAX_SLIR_BLOCKS {
+            return Err(Mismatch);
+        }
+        for _ in 0..st.emitted_blocks {
+            let (bv, len) = BlockView::parse(&blocks[chk.blk_at..]).ok_or(Mismatch)?;
+            chk.blk_at += len;
+            chk.blk += 1;
+            chk.vars[chk.blk] = (bv.tpl_vars + bv.inst_vars) as u8;
+        }
+        let n_blocks = hdr.n_blocks.checked_sub(st.source_blocks).ok_or(Mismatch)?.min(5);
+        let slice = SlbcHeader { n_blocks, ..hdr };
+        let (words, end) = lower_tail_range(slbc, &slice, st.pos, &mut chk)?;
+        st.source_blocks += n_blocks;
+        st.emitted_blocks = chk.blk;
+        st.pos = end;
+        if st.source_blocks < hdr.n_blocks { return Ok(false); }
+        if end != slbc.len() { return Err(Malformed); }
+        words
+    } else {
+        lower_tail(slbc, &hdr, st.pos, &mut chk)?
+    };
     chk.finish(&hdr, head, ext_words)?;
     if !flat.offsets_valid() {
         return Err(Mismatch);
@@ -1259,17 +1305,16 @@ pub fn eq_prefix_sum_f<F: SlabExt>(a: &[F], limit: usize) -> F {
     if n < usize::BITS as usize && limit >= (1usize << n) {
         return F::ONE;
     }
-    let mut prefix = F::ONE;
-    let mut acc = F::ZERO;
-    for k in (0..n).rev() {
-        if (limit >> k) & 1 == 1 {
-            acc ^= prefix * (F::ONE ^ a[k]);
-            prefix *= a[k];
-        } else {
-            prefix *= F::ONE ^ a[k];
-        }
+    // Grow the selected prefix from the least significant bit. When the
+    // count bit is set, add the complete lower half and the selected
+    // prefix of the upper half. A trailing zero contributes no work.
+    let first = limit.trailing_zeros() as usize;
+    let mut part = F::ONE ^ a[first];
+    for k in first + 1..n {
+        let hi = part * a[k];
+        part = if (limit >> k) & 1 == 1 { F::ONE ^ a[k] ^ hi } else { part ^ hi };
     }
-    acc
+    part
 }
 
 /// `sum_{x < limit} eq(a, x)` in `O(a.len())` multiplications.
@@ -1294,53 +1339,56 @@ pub fn eval_index_bit_sum_f<F: SlabExt>(
     let mut weight = [[F::ZERO; 2]; 2];
     let mut acc = [[F::ZERO; 2]; 2];
     weight[0][if full { 0 } else { 1 }] = F::ONE;
-    for k in 0..64 {
+    // Above the final variable there are only two possible constant
+    // suffixes (with or without carry). Fold their set bits together.
+    for k in 0..iv.min(64) {
         let bw = F::read_le(ws, w_off + k * F::BYTES);
         let bk = ((idx >> k) & 1) as usize;
         let mut nw = [[F::ZERO; 2]; 2];
         let mut na = [[F::ZERO; 2]; 2];
-        if k < iv {
-            let rw = [F::ONE ^ r_r[k], r_r[k]];
-            let ck = (count >> k) & 1;
-            for carry in 0..2 {
-                for cmp in 0..2 {
-                    let (w, a) = (weight[carry][cmp], acc[carry][cmp]);
-                    if w.is_zero() && a.is_zero() {
-                        continue;
-                    }
-                    let a_with = a ^ (w * bw);
-                    for (u, &ru) in rw.iter().enumerate() {
-                        let s = bk + carry + u;
-                        let nc = s >> 1;
-                        let ncmp = if full {
-                            0
-                        } else if u < ck {
-                            0
-                        } else if u > ck {
-                            1
-                        } else {
-                            cmp
-                        };
-                        nw[nc][ncmp] ^= ru * w;
-                        na[nc][ncmp] ^= ru * if s & 1 == 1 { a_with } else { a };
-                    }
-                }
-            }
-        } else {
-            for carry in 0..2 {
-                let (w, a) = (weight[carry][0], acc[carry][0]);
+        let rw = [F::ONE ^ r_r[k], r_r[k]];
+        let ck = (count >> k) & 1;
+        for carry in 0..2 {
+            for cmp in 0..2 {
+                let (w, a) = (weight[carry][cmp], acc[carry][cmp]);
                 if w.is_zero() && a.is_zero() {
                     continue;
                 }
-                let s = bk + carry;
-                nw[s >> 1][0] ^= w;
-                na[s >> 1][0] ^= if s & 1 == 1 { a ^ (w * bw) } else { a };
+                let a_with = a ^ (w * bw);
+                for (u, &ru) in rw.iter().enumerate() {
+                    let s = bk + carry + u;
+                    let nc = s >> 1;
+                    let ncmp = if full {
+                        0
+                    } else if u < ck {
+                        0
+                    } else if u > ck {
+                        1
+                    } else {
+                        cmp
+                    };
+                    nw[nc][ncmp] ^= ru * w;
+                    na[nc][ncmp] ^= ru * if s & 1 == 1 { a_with } else { a };
+                }
             }
         }
         weight = nw;
         acc = na;
     }
-    acc[0][0] ^ acc[1][0]
+    let mut sum = acc[0][0] ^ acc[1][0];
+    if iv < 64 {
+        for carry in 0..2 {
+            let mut high = (idx >> iv).wrapping_add(carry as u64) << iv;
+            if high == 0 || weight[carry][0].is_zero() { continue; }
+            let mut bits = F::ZERO;
+            while high != 0 {
+                bits ^= F::read_le(ws, w_off + high.trailing_zeros() as usize * F::BYTES);
+                high &= high - 1;
+            }
+            sum ^= weight[carry][0] * bits;
+        }
+    }
+    sum
 }
 
 /// `sum_{r < count} eq(r_r, r) * sum_k bit_w[k] * bit(idx_base + r, k)` by a carry automaton
@@ -1375,9 +1423,9 @@ pub fn affine_cluster_sum_f<F: SlabExt>(
     }
     for k in 0..iv {
         let bk = (base_hi >> k) & 1;
-        let (r0, r1) = (F::ONE ^ r_r[k], r_r[k]);
-        let (w0, w1) = (F::ONE ^ rho_hi[k], rho_hi[k]);
-        let wt = [[r0 * w0, r0 * w1], [r1 * w0, r1 * w1]];
+        let (r, w) = (r_r[k], rho_hi[k]);
+        let both = r * w;
+        let wt = [[F::ONE ^ r ^ w ^ both, w ^ both], [r ^ both, both]];
         let next_len = ((len + s_odd) >> 1) + 1;
         if next_len > DP_CAP {
             return None;

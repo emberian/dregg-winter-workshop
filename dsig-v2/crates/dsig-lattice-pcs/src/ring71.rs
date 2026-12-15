@@ -146,9 +146,26 @@ pub const fn shoup_precomp(w: u64) -> u64 {
     (((w as u128) << 64) / (P as u128)) as u64
 }
 
+/// Exact high half of a 64×64 product. On SBPFv3 a u128 product
+/// otherwise calls __multi3 and spills both halves at every butterfly.
+/// With B=2^32 each inner sum is at most (B-1)^2+B-1 < B^2.
+/// The outer sum is floor(x*y / B^2), so also fits a u64.
+#[cfg(any(target_os = "solana", test))]
+#[inline(always)]
+pub(crate) const fn mul_high_limbs(x: u64, y: u64) -> u64 {
+    let (a, b) = (x >> 32, x as u32 as u64);
+    let (c, d) = (y >> 32, y as u32 as u64);
+    let t = a * d + ((b * d) >> 32);
+    let u = b * c + t as u32 as u64;
+    a * c + (t >> 32) + (u >> 32)
+}
+
 /// Lazy Shoup product `x * w mod P` in `[0, 2 * P)` for any `x < 4 * P < 2^63` and `w < P`.
 #[inline(always)]
 pub const fn shoup_mul_lazy(x: u64, w: u64, w_shoup: u64) -> u64 {
+    #[cfg(target_os = "solana")]
+    let q = mul_high_limbs(x, w_shoup);
+    #[cfg(not(target_os = "solana"))]
     let q = ((x as u128 * w_shoup as u128) >> 64) as u64;
     x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P))
 }
@@ -1678,6 +1695,25 @@ mod tests {
 
     fn short(rng: &mut SplitMix64, bound: i64) -> Ring71Coeff {
         Ring71Coeff::from_signed(&core::array::from_fn(|_| (rng.next_u64() % (2 * bound as u64 + 1)) as i64 - bound))
+    }
+
+    #[test]
+    fn sbf_high_half_and_shoup_match_wide_products() {
+        let boundary = [0, 1, u32::MAX as u64, 1 << 32, P - 1, P, 2 * P, 4 * P - 1,
+                        1 << 63, u64::MAX - 1, u64::MAX];
+        let check = |x: u64, y: u64| {
+            assert_eq!(mul_high_limbs(x, y), ((x as u128 * y as u128) >> 64) as u64);
+            let (x, w) = (x % (4 * P), y % P);
+            let q = mul_high_limbs(x, shoup_precomp(w));
+            let v = x.wrapping_mul(w).wrapping_sub(q.wrapping_mul(P));
+            assert!(v < TWO_P);
+            assert_eq!(v % P, ((x as u128 * w as u128) % P as u128) as u64);
+        };
+        for x in boundary {
+            for y in boundary { check(x, y); }
+        }
+        let mut rng = SplitMix64::new(0x7171_5bf);
+        for _ in 0..65536 { check(rng.next_u64(), rng.next_u64()); }
     }
 
     #[test]
