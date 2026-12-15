@@ -550,6 +550,7 @@ interface IDreggFiVault {
     /// @notice A note entered the tree at `leafIndex`. The root is not recomputed until `commitRoot()`.
     event NoteInserted(uint32 indexed leafIndex, bytes32 indexed cm);
     /// @notice `commitRoot()` folded the first `leafCount` leaves into `root`, known since `timestamp`.
+    event SpendMemo(bytes32 indexed nf0, bytes32 memoHash);
     event RootCommitted(uint64 indexed leafCount, bytes32 indexed root, uint64 timestamp);
     event ShieldedDeposit(bytes32 indexed asset, uint128 amount, uint32 indexed leafIndex, bytes32 indexed cm);
 

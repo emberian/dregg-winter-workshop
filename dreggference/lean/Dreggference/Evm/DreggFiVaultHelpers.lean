@@ -398,8 +398,9 @@ def vFnTransferAssetOut : EvmFn := {
     ])
 }
 
-/-- Maximum proof-call byte length accepted by `_verifyProofCall` (`131,072 B`, the mempool's
-    transaction size limit): `PikkuFoldVerifier` envelopes (`12,072..17,070 B`) and the
+/-- Maximum proof-call byte length accepted by `_verifyProofCall` (`131,072 B`).
+    This is a local proof limit. A 128 KiB transaction pool policy also counts ABI and envelope bytes.
+    `PikkuFoldVerifier` envelopes (`12,072..17,070 B`) and the
     `WhirKeccakVerifier` openings (`37..81 KB` at `2^16..2^20` variables) pass through the
     `DreggFiVault` spend and flash paths. Nothing in memory above `0x1000` is live across the call,
     so the outbound buffer `0x1000 .. 0x1084 + len` may grow that far. -/

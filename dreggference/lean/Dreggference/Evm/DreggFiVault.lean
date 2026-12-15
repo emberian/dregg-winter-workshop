@@ -262,6 +262,9 @@ evm_fn vaultSpendPrivate := {
     emit_event! "ShieldedSpend(bytes32,bytes32,bytes32,uint128,address)"
       [nf0, nf1, pubAsset]
       [pubOut, recipient];
+    -- Let log-only wallets match an off-chain envelope even through nested calls.
+    -- Emit on every spend. A zero memo hash has no special effect on settlement.
+    emit_event! "SpendMemo(bytes32,bytes32)" [nf0] [cd[pushNat 292]];
   }
   stop!;
 }
