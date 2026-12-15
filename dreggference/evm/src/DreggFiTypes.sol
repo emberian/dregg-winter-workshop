@@ -562,6 +562,15 @@ interface IDreggFiVault {
     function depositErc20(address token, uint128 amount, bytes32 ownerRoot, bytes32 appTag, bytes24 salt)
         external
         returns (uint32 leafIndex, bytes32 cm);
+    /// @notice Publish a snapshot covering this deposit and all prior pending leaves in the same call.
+    function depositEthAndCommit(bytes32 ownerRoot, bytes32 appTag, bytes24 salt)
+        external
+        payable
+        returns (uint32 leafIndex, bytes32 cm, bytes32 root);
+    /// @notice Pull the exact approved amount and publish the resulting snapshot atomically.
+    function depositErc20AndCommit(address token, uint128 amount, bytes32 ownerRoot, bytes32 appTag, bytes24 salt)
+        external
+        returns (uint32 leafIndex, bytes32 cm, bytes32 root);
     function spendPrivate(SpendParams calldata p, bytes calldata proof) external;
     function flashBeginCoReceiptFill(
         FlashFillParams calldata p,
