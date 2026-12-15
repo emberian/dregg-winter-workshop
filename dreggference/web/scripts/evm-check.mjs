@@ -7,7 +7,6 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
 const port = await new Promise((resolve, reject) => {
   const server = listen().once("error", reject);
   server.listen(0, "127.0.0.1", () => {
@@ -38,18 +37,54 @@ try {
   assert.equal(local.exitCode, null);
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
-  const send = async (data, value="0x0") => {
-    const hash = await rpc("eth_sendTransaction", { from, to, data, value, gas: "0x500000" });
+  const send = async (data, value="0x0", target=to) => {
+    const hash = await rpc("eth_sendTransaction", { from, to:target, data, value, gas: "0x500000" });
     for (let attempt = 0; attempt < 100; attempt++) {
       const receipt = await rpc("eth_getTransactionReceipt", hash);
       if (receipt) {
         assert.equal(receipt.status, "0x1");
-        return;
+        return Number(BigInt(receipt.gasUsed));
       }
       await wait(20);
     }
     throw new Error("Anvil receipt timed out");
   };
+  // Compare two subclaims on the same local fork, with separate receipts.
+  // Neither call enters the vault. Never count these as spend receipts.
+  const evmHex = path => readFileSync(new URL("../../evm/" + path, import.meta.url)).toString("hex");
+  const fixed = evmHex("test/fixtures/jsp2-statement.bin");
+  const pub = fixed.slice(89 * 2, 441 * 2);
+  const descriptor = fixed.slice(445 * 2, 477 * 2);
+  const digest = fixed.slice(477 * 2);
+  const whir = evmHex("test/fixtures/jsp2-whir.bin");
+  const key = "15b30335ec55cfcd58434367167d4b065dbcd5f06f03d7eba571232202abe713";
+  const label = Buffer.from("jsp2/u32/v1").toString("hex").padEnd(64, "0");
+  const context = (await rpc("web3_sha3", "0x" + label + descriptor + digest + key)).slice(2);
+  const tail = hex => word(hex.length / 2) + hex.padEnd(Math.ceil(hex.length / 64) * 64, "0");
+  const checks = [
+    ["WhirKeccakVerifier", sig("verifyWhirOpening(bytes32,bytes32,bytes)") + key + context + word(96) + tail(whir)],
+    ["Jsp2WhirPublic", sig("jsp2WhirPublic(bytes32,bytes)") + digest + word(64) + tail(pub + whir)],
+  ];
+  let openingDigest;
+  for (const [name, data] of checks) {
+    const target = "0x" + "53".repeat(20);
+    await rpc("anvil_setCode", target, "0x" + evmHex("artifacts/" + name + ".bin"));
+    const got = await rpc("eth_call", {to:target, data}, "latest");
+    assert.equal(got.length, 66);
+    openingDigest ??= got;
+    assert.equal(got, openingDigest);
+    const gas = await send(data, "0x0", target);
+    console.log(JSON.stringify({osakaSubcheck:name, bytes:(data.length-2)/2, gas}));
+  }
+  if (!process.argv.includes("--terminal-only")) await browserChecks(send, descriptor, tail);
+} finally {
+  local.kill();
+  await browser?.close();
+  await vite?.close();
+}
+
+async function browserChecks(send, descriptor, tail) {
+  const { chromium } = createRequire(import.meta.url)("playwright");
   const runtime = readFileSync(new URL("../../evm/artifacts/DreggFiVault.bin", import.meta.url));
   await rpc("anvil_setCode", to, "0x" + runtime.toString("hex"));
   await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,456,789,1,2,3600].map(word).join(""));
@@ -125,10 +160,10 @@ try {
   // The raw statement result cannot be used as a vault receipt.
   const front = "0x" + "41".repeat(20);
   await rpc("anvil_setCode", front, "0x" + readFileSync("../evm/artifacts/Jsp2Statement.bin").toString("hex"));
-  const vk = "a30f0a2d6298372e6d370c77b54678391a383165cd5671a3b1aad59a41bb0c4f";
+  const vk = descriptor;
   const envelope = result.statement + result.proof;
   const input = sig("jsp2Statement(bytes32,bytes32,bytes)") + vk + result.digest.slice(2)
-    + word(96) + word(envelope.length / 2) + envelope.padEnd(Math.ceil(envelope.length / 64) * 64, "0");
+    + word(96) + tail(envelope);
   const statement = await rpc("eth_call", {to:front, data:input}, "latest");
   assert.equal(statement.length, 2 + 509 * 2);
   assert.equal(statement.slice(2 + 2 * 89), result.statement + "40000000" + vk + result.digest.slice(2));
@@ -140,8 +175,4 @@ try {
     }, {action,schedule,threads:Number(process.env.DSIG_THREADS ?? 3)});
     console.log(JSON.stringify(report));
   }
-} finally {
-  local.kill();
-  await browser?.close();
-  await vite?.close();
 }
