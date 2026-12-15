@@ -953,9 +953,8 @@ impl<'a> FixedPointVerifier<'a> {
         pre: [u64; 4],
         post: [u64; 4],
     ) -> Result<(), DagPcdError> {
-        let refs: Vec<_> = self.matrices.values().map(|m| m.as_ref()).collect();
-        ClosedFixedPointRecursiveProver::verify_fixed_point_zk(
-            proof, &self.leaf_book, budget, pre, post, &refs,
+        ClosedFixedPointRecursiveProver::verify_with_lookup(
+            proof, &self.leaf_book, budget, pre, post, |id| self.matrices.get(id).map(Box::as_ref),
         )
     }
 }
@@ -988,7 +987,10 @@ impl ClosedFixedPointRecursiveProver {
         // 1. Register public-matrix oracles & pre-verify every child proof outside `with_duplex_tap`
         //    (so `UniformPlan::verify_bound` opening queries do not pollute the pre-opening duplex tap!).
         let registry = FixedPointVerifier::new(leaf_program)?;
-        let oracles_by_id = &registry.matrices;
+        // Registered matrices take precedence. Preserve first-match semantics
+        // for caller-supplied extensions without rebuilding a Vec per child.
+        let lookup = |id: &BinDigest| registry.matrices.get(id).map(Box::as_ref)
+            .or_else(|| extra_oracles.iter().copied().find(|o| o.matrix_id() == *id));
         for child in children {
             match child {
                 FixedPointChildInput::Leaf {
@@ -1028,19 +1030,14 @@ impl ClosedFixedPointRecursiveProver {
                     }
                 }
                 FixedPointChildInput::Recursive { child_fixed_point, .. } => {
-                    let mut check_refs: Vec<&dyn PublicMatrixOracle> =
-                        oracles_by_id.values().map(|b| b.as_ref()).collect();
-                    check_refs.extend_from_slice(extra_oracles);
-                    if let Err(e) = Self::verify_fixed_point_zk(
+                    Self::verify_with_lookup(
                         child_fixed_point,
                         &leaf_book,
                         budget,
                         child_fixed_point.pre_state,
                         child_fixed_point.post_state,
-                        &check_refs,
-                    ) {
-                        return Err(e);
-                    }
+                        &lookup,
+                    )?;
                 }
             }
         }
@@ -1153,11 +1150,7 @@ impl ClosedFixedPointRecursiveProver {
         let mut precomputed_folds: Vec<(BinDigest, Vec<PublicMatrixClaim>, PublicMatrixFoldProof)> =
             Vec::with_capacity(mids.len());
         for mid in &mids {
-            let oracle: &dyn PublicMatrixOracle = if let Some(b) = oracles_by_id.get(mid) {
-                b.as_ref()
-            } else if let Some(&eo) = extra_oracles.iter().find(|o| o.matrix_id() == *mid) {
-                eo
-            } else {
+            let Some(oracle) = lookup(mid) else {
                 pending.discard_on_error();
                 return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
             };
@@ -1340,6 +1333,20 @@ impl ClosedFixedPointRecursiveProver {
         expected_post_state: [u64; 4],
         oracles: &[&dyn PublicMatrixOracle],
     ) -> Result<(), DagPcdError> {
+        Self::verify_with_lookup(
+            proof, expected_leaf_book, expected_budget, expected_pre_state, expected_post_state,
+            |id| oracles.iter().copied().find(|o| o.matrix_id() == *id),
+        )
+    }
+
+    fn verify_with_lookup<'a>(
+        proof: &ClosedFixedPointProof,
+        expected_leaf_book: &BinDigest,
+        expected_budget: DagPcdSecurityBudget,
+        expected_pre_state: [u64; 4],
+        expected_post_state: [u64; 4],
+        lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
+    ) -> Result<(), DagPcdError> {
         if proof.root_matrix_claims.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -1387,7 +1394,7 @@ impl ClosedFixedPointRecursiveProver {
         let mut pending = acc.into_grouped_by_matrix();
         let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
         for mid in &mids {
-            let Some(&oracle) = oracles.iter().find(|o| o.matrix_id() == *mid) else {
+            let Some(oracle) = lookup(mid) else {
                 pending.discard_on_error();
                 return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
             };
