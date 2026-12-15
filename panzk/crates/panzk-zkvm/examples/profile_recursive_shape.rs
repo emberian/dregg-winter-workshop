@@ -215,7 +215,7 @@ fn load(path: &str) -> Result<SemVmProgram> {
     if !matches!(
         base.name(),
         "fixed_point_semvm_verifier" | "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
-            | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair"
+            | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair" | "fixed_point_statement_journal"
     ) {
         return Ok(base);
     }

@@ -9,7 +9,7 @@ set_option autoImplicit false
 /-- The hidden shape vector commits only to the sum of sends and three
 slots per product. The registration must also fix the decomposition,
 the number of non-product equations and the public header length. -/
-private structure Run where
+structure Run where
   family : Nat
   sends : Nat
   products : Nat
@@ -17,8 +17,8 @@ private structure Run where
   checks : Nat
   header : Nat
 
-private def Run.slots (r : Run) := r.sends + 3 * r.products
-private def Run.queries (r : Run) := r.checks + 2 * r.products
+def Run.slots (r : Run) := max 1 (r.sends + 3 * r.products)
+def Run.queries (r : Run) := r.checks + 2 * r.products
 
 /-- PointerLinkCo without shared batches. One target index check, two
 share sums, one row check per host, and one batch per lifted claim. -/
@@ -74,7 +74,7 @@ ordinal from the registered schedule, checking run boundaries, shape,
 claim count and the final product pair of every product-bearing run.
 For a predecessor we enforce only the relative scale at the terminal
 channel seal. Its absolute ordinal depends on the active program. -/
-private def checkSchedule (parent : Bool) (profile : Profile)
+private def checkSchedule (parent : Bool) (runs : List Run)
     (en childCops cumCops pCops aUnifOff start nClaims bits count coeff l : Nat)
     (scale : List Nat) : SP Unit := do
   let z ← word 0
@@ -98,7 +98,6 @@ private def checkSchedule (parent : Bool) (profile : Profile)
       ← extNonZero (← SP.extAdd (← SP.extMul a l) t),
       ← neqWords (← SP.extToWords (← SP.extMul t l)) scale]))
   else
-    let runs := leafRuns profile
     let mut slots := 0
     let mut power ← SP.extConst 1
     -- The child-plan row has already pinned run zero to aRootOff + 6.
@@ -130,9 +129,12 @@ private def checkSchedule (parent : Bool) (profile : Profile)
 
 /-- The sequential register chooses counter or reflected upgrade at emission. -/
 def checkBatchPower (parent upgrade : Bool) :=
-  checkSchedule parent (if upgrade then .upgrade else .counter)
+  checkSchedule parent (leafRuns (if upgrade then .upgrade else .counter))
 
 /-- Both positions in the pair carry a HOL leaf, with independent banks. -/
-def checkHolBatchPower := checkSchedule false .hol
+def checkHolBatchPower := checkSchedule false (leafRuns .hol)
+
+/-- The verifier selects the entire run grammar before emission. -/
+def checkRegistered (runs : List Run) := checkSchedule false runs
 
 end PanZk.Zkvm.FpBank

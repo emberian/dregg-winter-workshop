@@ -287,6 +287,7 @@ inductive LeafMode where
   | transition
   | upgrade (cmd : Nat)
   | holPair
+  | journal
   deriving BEq
 
 abbrev OpeningCheck := OpeningView → (Nat × Nat × Nat × Nat) → List Nat → SP (List Nat)
@@ -509,6 +510,7 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
     ← neqWords (layoutHdr.drop 2) [← SP.const 5#64, ← SP.const 0x7972746e65#64, ← SP.const 11#64]]))
   let isStep ← SP.ltu one steps
   let pair := leafMode == .holPair
+  let journal := leafMode == .journal
   let wantRec ← if pair then pure z else SP.and isFirst isStep
   let badShape ← SP.xor wantRec recMask
   -- The ordinary transition ABI and the reflected zkLean upgrade
@@ -519,6 +521,14 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
         (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
         (← orAll [← SP.neZero childSteps, ← neqWords childSettled cFront,
           ← SP.neZero childEntry, ← SP.neZero childArg0, ← SP.neZero childArg1])
+    | .journal => do
+      -- The journal exposes the hash of the entire SemVM statement,
+      -- including the book, actual hash mode, input, output and shape.
+      -- No assumed transition ABI and no privileged entry index.
+      SP.trapIf (← neqWords ([chainMode] ++ cPre) [one,z,z,z,z])
+      SP.mux recMask
+        (← SP.neZero (← SP.xor (← SP.addK childSteps 1#64) steps))
+        (← orAll [← SP.neZero childSteps, ← neqWords cPost [cs0,cs1,cs2,cs3]])
     | .holPair => do
       -- Two closed theorem entries with the same binding of the theory.
       -- Position chooses the transcript program even at identical widths.
@@ -535,12 +545,12 @@ def fpChildPlanRowWith (opening : Option OpeningCheck) (leafMode : LeafMode := .
         ← neqWords [childEntry, childArg0, childArg1]
           [← SP.const 15#64, ← SP.const 10#64, ← SP.const (BitVec.ofNat 64 cmd)]]
   let badMode ← SP.mux sequential (← SP.or badShape badCount) (← SP.neZero childSteps)
-  let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords (if pair then frontPre else frontPost) cPre)
+  let badChain ← SP.and (← SP.and notFirst (← SP.bit0 chainMode)) (← neqWords (if pair || journal then frontPre else frontPost) cPre)
   let nextPre ← (List.range 4).mapM fun k => SP.mux isFirst (cPre.getD k z) (frontPre.getD k z)
   let foldPost ← ts12Al (frontPost.getD 0 z) (frontPost.getD 1 z) (frontPost.getD 2 z) (frontPost.getD 3 z)
     (cPost.getD 0 z) (cPost.getD 1 z) (cPost.getD 2 z) (cPost.getD 3 z)
   let nextPost ← (List.range 4).mapM fun k => do
-    let tail ← if pair then pure (foldPost.getD k z)
+    let tail ← if pair || journal then pure (foldPost.getD k z)
       else SP.mux (← SP.bit0 chainMode) (cPost.getD k z) (foldPost.getD k z)
     SP.mux isFirst (cPost.getD k z) tail
 

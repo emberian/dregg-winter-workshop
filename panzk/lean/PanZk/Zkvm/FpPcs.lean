@@ -233,9 +233,20 @@ structure Route where
   bankOffset : Nat
   coeffOffset : Nat
 
+/-- Multiple public application shapes may share a PCS schedule. Selection
+uses the authenticated mask and claim counts. Ambiguous keys are refused. -/
+structure Grammar where
+  bits : Nat
+  queries : Nat
+  runs : List FpBank.Run
+  deriving Inhabited
+
+def Grammar.masks (g : Grammar) := (g.runs.map FpBank.Run.slots).sum + 2 * g.bits
+def Grammar.claims (g : Grammar) := (g.runs.map FpBank.Run.claims).sum
+
 /-- Read the selected program's own pFC and bank header, using exactly
 the relocation applied by FpPcsLink. No extra address advice. -/
-def checkTail (route : Route) (mode : FixedPointSemVmVerifier.LeafMode) (tailId en : Nat)
+def checkTail (grammars : List Grammar) (route : Route) (mode : FixedPointSemVmVerifier.LeafMode) (tailId en : Nat)
     (v : FixedPointSemVmVerifier.OpeningView) : SP Unit := do
   let (_, fc) ← SP.consRead en (← addC v.base route.fcCell)
   let bank ← addC (← SP.add v.base fc) route.bankOffset
@@ -250,7 +261,16 @@ def checkTail (route : Route) (mode : FixedPointSemVmVerifier.LeafMode) (tailId 
   let lambdaCell ← idx3 v.rhoCell v.bits
   let lambda ← readVal en lambdaCell
   let upgrade := match mode with | .upgrade _ => true | _ => false
-  if mode == .holPair then
+  if mode == .journal && !route.parent then
+    let mut hits := (← SP.const 0#64)
+    for g in grammars.filter (·.bits == route.width) do
+      let selected ← SP.and en (← SP.and (← SP.eq count (← SP.const (BitVec.ofNat 64 g.masks)))
+        (← SP.eq v.nClaims (← SP.const (BitVec.ofNat 64 g.claims))))
+      FpBank.checkRegistered g.runs selected v.childCops v.cumCops v.pCops
+        v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+      hits ← SP.add hits selected
+    SP.trapIf (← SP.neZero (← SP.xor hits en))
+  else if mode == .holPair then
     FpBank.checkHolBatchPower en v.childCops v.cumCops v.pCops
       v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
   else if route.parent || route.width == 20 || upgrade then
@@ -268,11 +288,11 @@ transcript must start at the first physical lane. With predecessor rows
 registered, every sequential child must select exactly one checked route.
 The leaf-only control keeps the native predecessor check. -/
 def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVerifier.LeafMode := .transition)
-    (positional : Bool := false) : SemBook := Id.run do
+    (positional : Bool := false) (grammars : List Grammar := []) (extraLeaves : List Row := []) : SemBook := Id.run do
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
   let mut regions := parent.srcs
   let mut plans : List Route := []
-  for (isParent, r) in (false, leaf) :: parents.map (true, ·) do
+  for (isParent, r) in ((leaf :: extraLeaves).map (false, ·) ++ parents.map (true, ·)) do
     let p := txPlan r (.bound .merged) 1
     let start := regions.length
     let pad := Nat.log2 (r.queries + 1) + 1
@@ -294,7 +314,7 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     let leafRole ← SP.isZero v.secondRoute
     let parentRole ← SP.bit0 v.secondRoute
     let chain ← SP.bit0 v.mode
-    let enabled ← if parents.isEmpty then SP.and chain leafRole else pure chain
+    let enabled ← if parents.isEmpty && leafMode != .journal then SP.and chain leafRole else pure chain
     -- Validate the relocation before following pFC from its header.
     SP.trapIf (← orAll [← SP.bit0 base, ← SP.neZero (← SP.shr base 32),
       ← SP.and (← SP.isZero enabled) (← SP.neZero base),
@@ -305,7 +325,7 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
       let role := if route.parent then parentRole else leafRole
       let sameWidth ← SP.eq v.bits (← SP.const (BitVec.ofNat 64 route.width))
       let active ← SP.and enabled (← SP.and role sameWidth)
-      checkTail route leafMode tailId active v
+      checkTail grammars route leafMode tailId active v
       let _ ← FpPcsLink.checkBound route.start route.stmt active base ordinary (d0,d1,d2,d3)
       matched ← SP.add matched active
     SP.trapIf (← SP.neZero (← SP.xor enabled matched))
@@ -316,6 +336,7 @@ def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVeri
     name := match leafMode with
       | .upgrade _ => "fixed_point_with_upgrade_opening"
       | .holPair => "fixed_point_with_hol_pair"
+      | .journal => "fixed_point_statement_journal"
       | .transition => if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
     srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) leafMode) }
 
@@ -327,6 +348,48 @@ def parseRow (bits queries : String) : IO Row := do
   let some r := shippedRow n .qrom128 | throw (IO.userError "missing base row")
   return {r with queries := q}
 
+def grammar (s : String) : Option Grammar := do
+  let rows ← (s.trimAscii.toString.splitOn "\n").mapM fun row =>
+    (row.trimAscii.toString.splitOn " ").mapM String.toNat?
+  let [bits, queries] :: xs := rows | none
+  let runs ← xs.mapM fun row => do
+    let [tag, sends, products, claims, checks, header] := row | none
+    guard (tag ≤ 9 && header > 0 && row.all (· < 2^32))
+    return (⟨tag,sends,products,claims,checks,header⟩ : FpBank.Run)
+  let some first := runs.head? | none
+  guard (first.family == 0 && runs.length ≥ 2 && runs[1]?.map (·.family) == some 1)
+  let g : Grammar := ⟨bits,queries,runs⟩
+  guard (g.claims > 0 && g.claims < 2^32 && g.masks < 2^32)
+  return g
+
+def emitJournal (dest : String) (paths schedules : List String) (positional : Bool) : IO Unit := do
+  let mut gs : List Grammar := []
+  let mut leaves : List Row := []
+  let mut parents : List Row := []
+  for path in paths do
+    let some g := grammar (← IO.FS.readFile path) | throw (IO.userError s!"invalid grammar {path}")
+    if gs.any (fun p => p.bits == g.bits && p.masks == g.masks && p.claims == g.claims) then
+      throw (IO.userError "ambiguous statement grammar")
+    gs := gs ++ [g]
+    let r ← parseRow (toString g.bits) (toString g.queries)
+    if leaves.any (fun l => l.bitVars == r.bitVars && l.queries != r.queries) then
+      throw (IO.userError "different schedules at one width")
+    unless leaves.any (fun l => l.bitVars == r.bitVars) do
+      leaves := leaves ++ [r]
+  for pair in schedules do
+    let [bits,q] := pair.splitOn "/" | throw (IO.userError "expected parent bits/queries")
+    let r ← parseRow bits q
+    if parents.any (fun l => l.bitVars == r.bitVars) ||
+        leaves.any (fun l => l.bitVars == r.bitVars && l.queries != r.queries) then
+      throw (IO.userError "inconsistent parent schedule")
+    parents := parents ++ [r]
+  let leaf :: extra := leaves | throw (IO.userError "need a verifier-owned application grammar")
+  for r in leaves ++ parents do
+    emit dest r (Nat.log2 (r.queries + 1) + 1) false true
+  let b := inlineBook leaf parents .journal positional gs extra
+  IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (encodeSemBook b)
+  IO.println s!"Emitted {b.name} with {gs.length} grammars and {b.srcs.length} regions"
+
 end PanZk.Zkvm.FpPcs
 
 /-- Emit a book for a native Qrom148 slab at the supplied query count.
@@ -337,8 +400,11 @@ The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
   let positional := args.head? == some "--positional"
   let args := if positional then args.tail else args
-  unless !positional || ["--inline", "--hol-pair", "--upgrade"].contains (args.headD "") do
+  unless !positional || ["--inline", "--hol-pair", "--upgrade", "--journal"].contains (args.headD "") do
     throw (IO.userError "--positional requires a registered opening book")
+  if args.head? == some "--journal" then
+    let _ :: dest :: paths :: schedules := args | throw (IO.userError "expected --journal dir grammar[,grammar...] [parentBits/queries...]")
+    return ← PanZk.Zkvm.FpPcs.emitJournal dest (paths.splitOn ",") schedules positional
   let pair := args.head? == some "--hol-pair"
   if pair || args.head? == some "--upgrade" then
     let [_, dest] := args | throw (IO.userError "expected --hol-pair or --upgrade and directory")

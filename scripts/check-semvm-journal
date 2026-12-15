@@ -1,0 +1,95 @@
+#!/usr/bin/env python3
+"""Register trusted SemVM statement references, compile once, append in isolated processes."""
+import argparse
+import os
+import re
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+def main():
+    arg = argparse.ArgumentParser(description=__doc__)
+    arg.add_argument("binary", type=Path, help="panzk-zkvm library test executable")
+    arg.add_argument("emitter", type=Path, help="compiled FpPcs emitter")
+    arg.add_argument("items", type=Path, nargs="+", help="reference paths without .stmt/.svz/.sembook/.kind")
+    arg.add_argument("--parent", action="append", default=[], help="permitted predecessor bits/queries (repeatable)")
+    arg.add_argument("--register-only", action="store_true", help="check references and produce verifier inputs")
+    arg.add_argument("--independent", action="store_true",
+                     help="one single-entry journal per input, under the same compiled checker")
+    arg.add_argument("--registry", type=Path, help="reuse a trusted compiled directory instead of emitting")
+    args = arg.parse_args()
+    if not args.register_only and not args.independent and len(args.items) > 1 and not args.parent:
+        arg.error("register predecessor routes with --parent bits/queries")
+    root = Path(tempfile.mkdtemp(prefix="semvm-journal-"))
+    print(f"Journal artifacts in {root}", flush=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("DWW_", "DREGG_APPEND_"))}
+    env.update(DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+
+    def run(action, directory, **context):
+        directory.mkdir(exist_ok=True)
+        log = directory / f"{action}.log"
+        with log.open("x") as out:
+            p = subprocess.run([args.binary.resolve(), "--ignored", "--exact",
+                                "fixed_point_recursion::journal::" + action, "--nocapture", "--test-threads=1"],
+                               stdout=out, stderr=subprocess.STDOUT, env=dict(env, DWW_OUT=directory, **context))
+        text = log.read_text()
+        if p.returncode or "test result: ok. 1 passed" not in text:
+            raise SystemExit(f"Failed {log}\n{text[-2000:]}")
+        for line in text.splitlines():
+            if any(k in line for k in ["registered ", "cold journal", "journal count=", "inline PCS parent", "data_words=", "successor "]):
+                print(line.split(" ... ")[-1], flush=True)
+
+    # These are verifier-selected statements, not statements picked by the
+    # proof publisher. Only registration needs a verified reference for
+    # measuring the fixed public message framing of each shape.
+    schedules = {}
+    prior = {}
+    refs = []
+    for i, path in enumerate(args.items, 1):
+        directory = root / f"source{i}"
+        item = path.resolve()
+        run("register", directory, DWW_ITEM=item, **prior)
+        if not args.independent:
+            prior = {"DWW_PRIOR_HEAD": directory / "head"}
+        grammar = directory / "grammar"
+        schedules.setdefault(grammar.read_bytes(), grammar)
+        refs.append(item)
+    if args.register_only:
+        return
+    books = args.registry.resolve() if args.registry else root / "registry"
+    cold = root / "cold"
+    cold.mkdir()
+    if not args.independent:
+        for suffix in [".sembook", ".kind"]:
+            raw = refs[0].with_suffix(suffix).read_bytes()
+            if any(p.with_suffix(suffix).read_bytes() != raw for p in refs[1:]):
+                raise SystemExit("one journal requires one leaf program and hash mode")
+    if args.registry is None:
+        subprocess.run([args.emitter.resolve(), "--positional", "--journal", books,
+                        ",".join(map(str, schedules.values())), *args.parent], env=env, check=True)
+    shutil.copyfile(books / "fp_with_leaf.sembook", cold / "fp_with_leaf.sembook")
+    for i, item in enumerate(refs, 1):
+        head = root / f"source{i}" / "head"
+        out = root / f"step{i}"
+        run("append", out, DWW_ITEM=item, DWW_FP_PCS_INLINE=books, DWW_HEAD=head,
+            DWW_PREVIOUS=root / f"step{i-1}" / "receipt")
+        log = (out / "append.log").read_text()
+        count = 1 if args.independent else min(i, 2)
+        if f"host_openings=0 guest_openings={count} " not in log:
+            raise SystemExit("unexpected placement")
+        application = cold / f"application{i}"
+        for suffix in [".sembook", ".kind"]:
+            shutil.copyfile(item.with_suffix(suffix), application.with_suffix(suffix))
+        run("reopen", out, DWW_ITEM=application, DWW_FP_PCS_INLINE=cold,
+            DWW_HEAD=head, DWW_PREVIOUS=out / "receipt")
+        if not args.independent and i < len(refs):
+            next_route = re.search(r"successor (\d+/\d+)", (out / "reopen.log").read_text())
+            if not next_route or next_route[1] not in args.parent:
+                required = next_route[1] if next_route else "unknown"
+                raise SystemExit(f"Next parent needs --parent {required}. Register it before issuing step one.")
+
+
+if __name__ == "__main__":
+    main()

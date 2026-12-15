@@ -68,7 +68,7 @@ impl FixedPointVerifier<'_> {
         Some(w.finish())
     }
 
-    fn decode_receipt(&self, bytes: &[u8]) -> Option<ClosedFixedPointProof> {
+    pub(crate) fn decode_receipt(&self, bytes: &[u8]) -> Option<ClosedFixedPointProof> {
         let mut r = Reader::new(bytes);
         r.tag(TAG)?;
         let leaf_book_digest = r.digest()?;
