@@ -63,6 +63,10 @@ pub enum PaymentFoldMode {
     SharedLane,
     /// Cross-user heterogeneous linear functionals `l_0..l_{K-1}` (`K(K-1)/2` cross terms).
     HeterogeneousLanes,
+    /// Experiment only. Each mixed term precedes its own short challenge.
+    /// Adaptive challenges and multi-round extraction still require analysis.
+    #[cfg(test)]
+    SequentialMixed,
 }
 
 impl PaymentFoldMode {
@@ -71,6 +75,8 @@ impl PaymentFoldMode {
         match self {
             Self::SharedLane => 0,
             Self::HeterogeneousLanes => 1,
+            #[cfg(test)]
+            Self::SequentialMixed => 2,
         }
     }
 
@@ -79,6 +85,8 @@ impl PaymentFoldMode {
         match self {
             Self::SharedLane => 0,
             Self::HeterogeneousLanes => k * k.saturating_sub(1) / 2,
+            #[cfg(test)]
+            Self::SequentialMixed => k.saturating_sub(1),
         }
     }
 }
@@ -563,6 +571,8 @@ fn absorb_payment_statement(
     let lane_count = match plan.mode {
         PaymentFoldMode::SharedLane => 1,
         PaymentFoldMode::HeterogeneousLanes => instances.len(),
+        #[cfg(test)]
+        PaymentFoldMode::SequentialMixed => instances.len(),
     };
     let mut buf = [0u8; NTT71_LEN * 8];
     for (idx, inst) in instances.iter().take(lane_count).enumerate() {
@@ -606,6 +616,41 @@ fn sample_fold_challenges(tr: &mut Transcript, k: usize, tier: SecurityTier) -> 
         cs.push(sample_chal71_for_tier(tr, b"mpfold/chal", &label_pair(a, k), tier).to_ntt());
     }
     cs
+}
+
+// The caller has bound every instance and completed the shared JL checks.
+// At step i, <L+c*l_i,W+c*w_i> = Y+c*h_i+c²*y_i. Only the fresh witness
+// is scaled, so the original additive norm budget still applies. The caller
+// computes T_0 + sum c_i*T_i using fold_commits once the coins are known.
+// The mode byte isolates the transcript even at K=2 (identical wire shape).
+#[cfg(test)]
+fn sequential_mixed(
+    tr: &mut Transcript,
+    tier: SecurityTier,
+    instances: &[MicroPaymentInstance],
+    jl: &[Ring71Ntt],
+    corrected: &[Ring71Coeff],
+    mut mixed: impl FnMut(usize, &[Ring71Ntt], &[Ring71Ntt], &Ring71Ntt) -> Ring71Coeff,
+) -> (Vec<Ring71Ntt>, Ring71Coeff, Vec<Ring71Ntt>) {
+    let lane = |i: usize| instances[i].lane.iter().zip(jl).map(|(a, b)| a.add(b)).collect::<Vec<_>>();
+    let mut l = lane(0);
+    let mut y = corrected[0];
+    let mut cs = vec![Ring71Coeff::one().to_ntt()];
+    for i in 1..instances.len() {
+        let fresh = lane(i);
+        let h = mixed(i, &l, &fresh, &cs[i - 1]);
+        let label = label_pair(i, instances.len());
+        tr.absorb(b"mpfold/seq/step", &label);
+        tr.absorb(b"mpfold/seq/mixed", &h.to_wire_bytes());
+        let c = sample_chal71_for_tier(tr, b"mpfold/seq/chal", &label, tier);
+        let cn = c.to_ntt();
+        for (a, b) in l.iter_mut().zip(&fresh) {
+            *a = a.add(&cn.mul(b).reduce().to_ntt());
+        }
+        y = y.add(&c.mul(&h.add(&c.mul(&corrected[i]))));
+        cs.push(cn);
+    }
+    (l, y, cs)
 }
 
 fn fold_witnesses_ntt(ws_ntt: &[Vec<Ring71Ntt>], cs: &[Ring71Ntt]) -> Vec<Ring71Coeff> {
@@ -757,6 +802,22 @@ impl MicroPaymentFolder {
             .collect();
 
         let (cross_terms, l_fold, y_fold, cs) = match plan.mode {
+            #[cfg(test)]
+            PaymentFoldMode::SequentialMixed => {
+                let mut terms = Vec::with_capacity(k - 1);
+                let mut w = vec![Ring71Ntt::ZERO; n];
+                let (lane, rhs, coins) = sequential_mixed(tr, plan.tier, instances, &jl_comb_lane, &y_aug,
+                    |i, l, fresh, prev| {
+                        // Include the previous witness once its coin is fixed (c_0 = 1).
+                        for (a, b) in w.iter_mut().zip(&ws_ntt[i - 1]) {
+                            *a = a.add(&prev.mul(b).reduce().to_ntt());
+                        }
+                        let h = dot71(l, &ws_ntt[i]).add(&dot71(fresh, &w));
+                        terms.push(h);
+                        h
+                    });
+                (terms, lane, rhs, coins)
+            }
             PaymentFoldMode::SharedLane => {
                 let l_aug: Vec<Ring71Ntt> = (0..n).map(|j| instances[0].lane[j].add(&jl_comb_lane[j])).collect();
                 let cs = sample_fold_challenges(tr, k, plan.tier);
@@ -898,6 +959,10 @@ impl MicroPaymentFolder {
             .collect();
 
         let (l_fold, y_fold, cs) = match plan.mode {
+            #[cfg(test)]
+            PaymentFoldMode::SequentialMixed => sequential_mixed(
+                tr, plan.tier, instances, &jl_comb_lane, &y_aug, |i, _, _, _| proof.cross_terms[i - 1],
+            ),
             PaymentFoldMode::SharedLane => {
                 let l_aug: Vec<Ring71Ntt> = (0..n).map(|j| instances[0].lane[j].add(&jl_comb_lane[j])).collect();
                 let cs = sample_fold_challenges(tr, k, plan.tier);
@@ -985,6 +1050,75 @@ mod tests {
             .collect()
     }
 
+    // Same random-lane control as dsig-compress/examples/lattice_cross.rs.
+    // Counts MPF1 bodies only. Standard128 sizes the inputs to this experiment,
+    // without establishing the adaptive protocol's security or any hiding.
+    #[test]
+    fn sequential_mixed_against_pairwise() {
+        for k in [2, 16, 64] {
+            let n = 16;
+            let plan = |mode| MicroPaymentPlan::build_standard_128(k, n, mode, (n * DEG71 * 16) as u128).unwrap();
+            let pair = plan(PaymentFoldMode::HeterogeneousLanes);
+            let seq = plan(PaymentFoldMode::SequentialMixed);
+            assert_eq!(pair.fold_bound_sq, seq.fold_bound_sq);
+            assert_eq!(pair.outer_plan, seq.outer_plan);
+            let crs = MicroPaymentCrs::setup(&seq, [0x42; 32]);
+            let mut rng = SplitMix64::new(0x5011_CAFE);
+            // Match the two unused affine basis vectors in the random control.
+            let _basis = [random_lane(&mut rng, n), random_lane(&mut rng, n)];
+            let lanes: Vec<_> = (0..k).map(|_| random_lane(&mut rng, n)).collect();
+            let witnesses: Vec<_> = (0..k).map(|_| short_witness(&mut rng, n)).collect();
+            let inst: Vec<_> = lanes.into_iter().zip(&witnesses).map(|(lane, w)| {
+                let (commit, wn) = crs.commit_with_ntt(w);
+                MicroPaymentInstance { commit, rhs: dot71(&lane, &wn), lane }
+            }).collect();
+            let transcript = || Transcript::new(b"lattice-cross-test");
+            let run = |p: &MicroPaymentPlan| {
+                let mut t = transcript();
+                let start = Instant::now();
+                let proof = MicroPaymentFolder::settle(&crs, p, &mut t, &inst, &witnesses).unwrap();
+                let prove = start.elapsed();
+                let wire = proof.to_bytes();
+                assert_eq!(wire.len(), proof.wire_bytes());
+                let start = Instant::now();
+                let decoded = MicroPaymentSettlementProof::from_bytes(p, &wire).unwrap();
+                let mut v = transcript();
+                MicroPaymentFolder::verify_settlement(&crs, p, &mut v, &inst, &decoded).unwrap();
+                eprintln!("K={k} {:?} prove={prove:?} decode+verify={:?}", p.mode, start.elapsed());
+                assert_eq!(decoded, proof);
+                assert!(MicroPaymentSettlementProof::from_bytes(p, &wire[..wire.len() - 1]).is_none());
+                assert_eq!(t.challenge_bytes32(), v.challenge_bytes32());
+                decoded
+            };
+            let control = run(&pair);
+            let proof = run(&seq);
+            let cross = proof.cross_terms.len() * RING71_WIRE_BYTES;
+            assert_eq!(proof.cross_terms.len(), k - 1);
+            eprintln!("K={k} pair={} B sequential={} B (magic=4 JL={} mixed={cross} outer={})",
+                control.wire_bytes(), proof.wire_bytes(), proof.fold_overhead_bytes() - cross - 4,
+                proof.outer_proof.wire_bytes());
+            let reject = |p: &MicroPaymentPlan, inputs: &[MicroPaymentInstance], body: &MicroPaymentSettlementProof| {
+                assert!(MicroPaymentFolder::verify_settlement(&crs, p, &mut transcript(), inputs, body).is_err());
+            };
+            reject(&pair, &inst, &proof);
+            reject(&seq, &inst, &control);
+            for i in [0, k - 2] {
+                let mut bad = proof.clone();
+                bad.cross_terms[i].0[0] += Fp::ONE;
+                reject(&seq, &inst, &bad);
+            }
+            let mut bad = proof.clone();
+            bad.jl_msgs[0].trace_elems[0].0[0] += Fp::ONE;
+            reject(&seq, &inst, &bad);
+            let mut wrong = inst.clone();
+            wrong[k - 1].rhs.0[0] += Fp::ONE;
+            reject(&seq, &wrong, &proof);
+            let mut reordered = inst.clone();
+            reordered.swap(0, k - 1);
+            reject(&seq, &reordered, &proof);
+        }
+    }
+
     #[test]
     fn micro_payment_folder_standard128_k2_to_k64_streaming_and_tampers() {
         let mut rng = SplitMix64::new(0x5011_CAFE);
@@ -1012,6 +1146,7 @@ mod tests {
                 let lane = match mode {
                     PaymentFoldMode::SharedLane => shared_lane.clone(),
                     PaymentFoldMode::HeterogeneousLanes => random_lane(&mut rng, witness_len),
+                    PaymentFoldMode::SequentialMixed => unreachable!(),
                 };
                 let rhs = dot71(&lane, &w_ntt);
                 witnesses.push(w);

@@ -80,3 +80,52 @@ batch, then inspect the rank **after** removing the public commitment rows.
 For encrypted inference one must still prove the actual computation, key
 and ciphertext linkage, privacy, and whatever settlement condition consumes
 the result. This linear experiment does not discharge those obligations.
+
+## Change the order of the bilinear fold
+
+There is a different way to avoid sending the square matrix. It changes the
+protocol and the transcript. The [sequential experiment](../../dsig-v2/crates/dsig-lattice-pcs/src/micro_payment_fold.rs)
+lives under `cfg(test)`. Run it with
+
+```sh
+DSIG_THREADS=3 cargo test --locked --offline -j2 -p dsig-lattice-pcs --lib -- sequential_mixed_against_pairwise --nocapture
+```
+
+Fix every commitment, lane and right hand side and apply the existing JL
+corrections. Start with the first corrected claim ⟨L,W⟩ = Y. For each new
+claim ⟨l,w⟩ = y send just h = ⟨L,w⟩ + ⟨l,W⟩. **After** absorbing h, sample
+a fresh indexed short challenge c. The two parties can now compute
+
+    L' = L + c l          W' = W + c w       (prover only for W)
+    Y' = Y + c h + c² y   T' = T + c t       (t = A w)
+
+This is the product rule for the two sums. Each old witness keeps its
+coefficient. The original additive norm estimate and the final OuterLab
+check still apply. A balanced tree that scales entire subtrees would give
+products of short challenges and would need a different norm analysis.
+
+| Random lanes | Pairwise body | Sequential body | Pairwise prove / read and verify | Sequential prove / read and verify |
+| ---: | ---: | ---: | ---: | ---: |
+| 16 | 105,227 B | 49,178 B | 10.22 / 3.12 ms | 11.41 / 2.81 ms |
+| 64 | 1,209,667 B | 166,793 B | 51.08 / 13.58 ms | 35.09 / 7.27 ms |
+
+Seven-run medians on a shared machine. At 64 the proof has 4 B of framing,
+121,056 B of JL data, 63 × 534 B of mixed terms and 12,091 B of OuterLab.
+This excludes the statements and commitments. The example uses one prover
+with all witnesses. It checks the next challenge and rejects changes to the
+mixed terms, JL data, right hand side, order and mode. The existing shared
+lane mode still wins for identical maps with zero mixed terms.
+
+**What can be proved directly?** For fixed witnesses let D = ⟨L,W⟩ − Y
+and d = ⟨l,w⟩ − y. Even if h is chosen adaptively, the next residual is
+
+    D' = D + c (h_true − h) + c² d.
+
+At the last false diagonal, at most two challenges make this zero. Each
+later step with a nonzero residual has at most one repair root. If only the
+initial claim was false, the residual starts nonzero. Thus K/|C| bounds
+the chance of accepting false fixed diagonals with independent uniform
+interactive challenges from C in the Ring71 field. This argument does
+not extract short witnesses, cover adaptive Fiat–Shamir search or prove
+hiding. Rewinding one challenge can change every later message. The
+one-round extraction argument needs replacing before adopting the mode.
