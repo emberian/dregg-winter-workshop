@@ -1,4 +1,4 @@
-// Compile the certificate kernels and check their word laws.
+// Compile the certificate kernels and check the accelerator laws.
 // No Lake build, workspace writes or dependencies on a user's cached oleans.
 use std::{env, fs, path::PathBuf, process::Command};
 
@@ -45,7 +45,6 @@ fn main() {
         "PanZk/Native/Levels",
         "PanZk/Native/Exprs",
         "PanZk/Native/Hol",
-        "PanZk/Native/WordLaws",
     ] {
         let base = if name.starts_with("Dsig") {
             &dsig
@@ -67,9 +66,17 @@ fn main() {
             .arg("-c")
             .arg(&c)
             .arg(src));
-        if !name.ends_with("/WordLaws") {
-            files.push(c);
-        }
+        files.push(c);
+    }
+    for law in ["WordLaws", "Projection", "Feedback"] {
+        let src = lean.join(format!("PanZk/Native/{law}.lean"));
+        println!("cargo:rerun-if-changed={}", src.display());
+        run(Command::new(prefix.join("bin/lean"))
+            .current_dir(&out)
+            .env("LEAN_PATH", &out)
+            .args(["-j2", "-R"])
+            .arg(&lean)
+            .arg(src));
     }
     let mut ar = Command::new("ar");
     ar.current_dir(&out).args(["rcs", "libpanzk_native.a"]);

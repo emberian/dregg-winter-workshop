@@ -505,6 +505,18 @@ impl CompiledWordWitness {
         self.steps.len()
     }
 
+    /// Unique solution of d = g XOR (p AND (d << 1)). Squaring the
+    /// affine map doubles its shift. At 64 bits it is constant. See
+    /// PanZk.Native.Feedback for the fixed-point and row identities.
+    #[inline(always)]
+    fn feedback64(mut g: u64, mut p: u64) -> u64 {
+        for shift in [1, 2, 4, 8, 16, 32] {
+            g ^= p & (g << shift);
+            p &= p << shift;
+        }
+        g
+    }
+
     /// Solve a single-lane 64-bit `Add64Recur` step using the exact carry-chain identity.
     #[inline(always)]
     fn solve_add64_scalar(a: u64, b: u64, c: u64) -> u64 {
@@ -517,13 +529,7 @@ impl CompiledWordWitness {
             let top = p & (1u64 << 63);
             x.wrapping_add(y).wrapping_add(cin) ^ top
         } else {
-            let mut d = 0u64;
-            for bit in 0..64u32 {
-                let sh = d << 1;
-                let v = ((a ^ sh) & (b ^ sh)) ^ c ^ sh;
-                d |= v & (1u64 << bit);
-            }
-            d
+            Self::feedback64((a & b) ^ c, a ^ b)
         }
     }
 
@@ -567,6 +573,17 @@ impl CompiledWordWitness {
         sb: &[FlatTerm],
         sc: &[FlatTerm],
     ) -> u64 {
+        // The common comparison row has a single shifted self-term in
+        // one operand and in C. Never propagate across packed 32-bit lanes.
+        let shift_one = |xs: &[FlatTerm]| matches!(xs, [t] if t.op_tag == TAG_SLL && t.arg == 1);
+        if !is_32bit && shift_one(sc) {
+            if sa.is_empty() && shift_one(sb) {
+                return Self::feedback64((a_ext & b_ext) ^ c_ext, !a_ext);
+            }
+            if sb.is_empty() && shift_one(sa) {
+                return Self::feedback64((a_ext & b_ext) ^ c_ext, !b_ext);
+            }
+        }
         let mut d = 0u64;
         if is_32bit {
             for bit in 0..32u32 {
@@ -1526,6 +1543,28 @@ mod tests {
     use dsig_field::rng::XofRng;
     use dsig_slab::word_ops::{BitAndEntry, SimdWordAndCo, WordLin, fill_chacha20_witness};
     use dsig_slab::{Layout, SlabProver, SlabVerifier};
+
+    #[test]
+    fn feedback_matches_serial_rows() {
+        let mut rng = XofRng::from_seed([19; 32]);
+        for (a,b,c) in [(0,0,1), (u64::MAX,0,1), (0,u64::MAX,u64::MAX), (1,1,0)]
+            .into_iter().chain((0..4096).map(|_| (rng.next_u64(),rng.next_u64(),rng.next_u64())))
+        {
+            for (left,right,p) in [(true,false,!b), (false,true,!a), (true,true,a ^ b)] {
+                let mut d = 0;
+                for bit in 0..64 {
+                    let sh = d << 1;
+                    let x = if left { a ^ sh } else { a };
+                    let y = if right { b ^ sh } else { b };
+                    d |= ((x & y) ^ c ^ sh) & (1u64 << bit);
+                }
+                assert_eq!(CompiledWordWitness::feedback64((a & b) ^ c, p), d);
+                if left && right {
+                    assert_eq!(CompiledWordWitness::solve_add64_scalar(a,b,c), d);
+                }
+            }
+        }
+    }
 
     fn add64_row(x: &WordLin, y: &WordLin, sum_word: usize, carry_in: bool) -> BitAndEntry {
         let s = WordLin::word(sum_word);
