@@ -7,6 +7,14 @@ The paper URL is mutable. The copy used here has SHA-256
 `ff65316d397af37d2489a4b77a1f9db0ee48c208fd0f31a549320800789c0ff0`.
 The comparison script checks the published JSON digest.
 
+## Where policy evidence belongs
+
+The [Pool5 integration test](../../panzk/crates/panzk-zkvm/tests/pool5_joinsplit_poi.rs) compares identical public words for depth-12 clean inclusion and bad-gap exclusion. A single native run measured 176,216 proof bytes and 2.58 ms verification with UniformPlan Standard128, versus 1,194,624 bytes and 96.10 ms with MicroVoleith Fast128. These are different proof profiles. The linked 2-in/2-out relayer bundle test uses depth 2 and Fast128. Neither test proves arbitrary ancestry or exercises the Ethereum 2-in/3-out spend.
+
+A venue can request separate evidence locally. If an effect depends on the result, prove the policy and its exact link to the consumed inputs inside the authorized transition. Record the accepted set roots, their issuer and freshness rules. For splits, joins and refunds specify which provenance predicates survive each transition.
+
+The [vault](../lean/Dreggference/Evm/DreggFiVault.lean) already timestamps known roots and checks nullifiers against current state. Test wallet selection of a retained root containing all inputs. Measure observable output counts, events, fee routes and delivery sizes across ordinary and conditional operations. Fixed calldata slots alone do not equalize the number of inserted leaves.
+
 ## Sepolia payment leg of the interchain demonstration
 
 [General recursion and the portal architecture](../../docs/notes/portal-recursion.md) guide the implementation. Keep application policies in Dregg programs. The gates below test the Ethereum leg. A public interchain result also needs real source settlement, authenticated remote evidence and independent recovery.
