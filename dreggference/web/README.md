@@ -64,6 +64,15 @@ The devnet wallet checks membership against the supplied tree root and
 relies on the daemon for the snapshot. Spine balances have separate
 settlement semantics from direct Solana deposits.
 
+The browser scans the public feed on each refresh and keeps one page
+plus owned notes, paths, association witnesses and matching spent
+nullifiers. Paired outputs travel with their paths. Legacy memos and
+spent lists paginate separately, so the wallet may reread an earlier
+prefix once to recover records preceding discovery. All wallets request
+the same cursors for a given feed, including wallets with no matches.
+The reread checks snapshot metadata and skips decryption. This bounds
+retained witness memory at the cost of extra download traffic.
+
 To exercise discovery with the local single-threaded Wasm vault, run
 `node scripts/discovery-check.mjs --prove` from this directory with
 Foundry's `cast` on PATH. The script seals two pairs at the same initial

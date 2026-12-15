@@ -22,7 +22,6 @@ contract RowJoined is RowQuotient, RowTranscript {
 
     function setUp() public {
         vm.etch(address(treeVerifier), vm.readFileBinary("artifacts/RowTree.bin"));
-        vm.etch(address(0xB179),vm.readFileBinary("artifacts/Zku1SemVmVerifier.bin"));
         vm.etch(fold, vm.readFileBinary("artifacts/RowFold.bin"));
     }
 
@@ -31,9 +30,10 @@ contract RowJoined is RowQuotient, RowTranscript {
     }
 
     function contractions(bytes memory tree, bytes memory weights) private view returns (bytes memory) {
+        require(tree.length >= 80);
         uint n;
-        assembly { n := mload(add(tree,80)) }
-        require(n > 0 && n <= 56 && weights.length == 1280);
+        assembly ("memory-safe") { n := mload(add(tree,80)) }
+        require(n > 0 && n <= 56 && weights.length == 1280 && tree.length >= 80 + 288*n);
         bytes memory input = abi.encodePacked(bytes4(keccak256("rowFold()")),weights,new bytes(n*256));
         // Use the authenticated leaf bytes directly. Tree header = root48 + count32.
         assembly ("memory-safe") {
@@ -75,7 +75,7 @@ contract RowJoined is RowQuotient, RowTranscript {
         emit log_named_uint("tree bytes",tree.length);
     }
 
-    function testFrame() public {
+    function testFrame() public view {
         bytes memory tree = load("tree");
         bytes memory coeff = load("y");
         bytes memory fs = load("fs");
@@ -89,7 +89,7 @@ contract RowJoined is RowQuotient, RowTranscript {
         require(deriveRowWeights(tree,coeff,fs).length == 0);
     }
 
-    function testBinding() public {
+    function testBinding() public view {
         bytes memory tree = load("tree");
         bytes memory weights = load("weights");
         bytes memory coeff = load("y");

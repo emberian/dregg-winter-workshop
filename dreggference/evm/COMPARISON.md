@@ -38,14 +38,18 @@ Run [row_spend_budget.py](../scripts/row_spend_budget.py) after generating the s
 | --- | ---: |
 | Proof with full leaves and quotient hint | 105,696 B |
 | Envelope / ABI calldata | 106,048 / 106,436 B |
-| Intrinsic gas / calldata floor | 1,713,248 / 4,251,620 |
-| Joined opening execution | 11,159,032 |
+| Intrinsic gas / calldata floor | 1,713,176 / 4,251,440 |
+| Joined opening execution | 9,825,412 |
 | Separate settlement proxy | 167,749 |
-| Modeled subtotal before remaining checks | 13,040,029 |
-| Remaining to 16,777,216 | 3,737,187 |
-| Entire verifier allowance at 4,456,311 | 2,575,314 |
+| Modeled subtotal before remaining checks | 11,706,337 |
+| Remaining to 16,777,216 | 5,070,879 |
+| Entire verifier allowance at 4,456,311 | 2,575,386 |
 
 The subtotal combines a Cancun execution instrument with a separate settlement test and Osaka calldata accounting. The remaining margin must also cover call overhead, memory expansion and any gas needed to enter nested calls. The quotient already consumes packed tower hints. Counting their conversion as a future saving would double-count an existing optimization. The first target is a complete direct spend with no supplied intermediate claims. The reference price requires a further major reduction in execution.
+
+The [browser preflight](../web/src/evm-snapshot.ts) checks a Sepolia snapshot against independently configured addresses, scope and spend key digest. It checks code presence. Deployment and runtime identity still need independent confirmation.
+
+The modeled opening alone exceeds the entire reference verifier allowance by 7,250,026 gas. The floor leaves 204,871 gas below the standalone reference. At the 3M stretch goal even zero execution would require removing the equivalent of at least 31,286 nonzero bytes. For one funded-pool deposit, one standalone root publication and one self-submitted transfer, the published reference totals 5,605,274 gas. The two measured local setup calls cost 150,530 gas, leaving 5,454,744 gas for a break-even transfer in this combination. Shared publication changes the economics. Neither comparison includes withdrawal.
 
 ## Reproduce the measurements
 

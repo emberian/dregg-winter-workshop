@@ -1,14 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 pragma solidity ^0.8.24;
 
-interface RowField {
-    function extMul(uint256[5] calldata a, uint256[5] calldata b) external view returns (uint256[5] memory);
-}
-
 // Test-only suffix of BinTranscript::new_evm. The 72-byte pre-sumcheck
 // frame must come from replay of the earlier statement, claims and root.
 abstract contract RowTranscript {
-    RowField private constant field = RowField(address(0xB179));
+
 
     function swap64(uint w) private pure returns (uint) {
         assembly ("memory-safe") {
@@ -46,70 +42,57 @@ abstract contract RowTranscript {
     {
         bytes memory pair = block0;
         if ((wordLE(pair,0) & 0x3ffff) != 0) return false;
-        uint[56] memory sorted;
+        // The Y payload has been consumed. Its buffer can now hold the
+        // occupancy map. draw(frame,8,frame,0,0) uses only bytes 0..71.
+        uint seen;
+        assembly ("memory-safe") {
+            seen := add(frame,104)
+            calldatacopy(seen,calldatasize(),18248)
+        }
         uint n;
-        // The nonce consumed word zero. Draw exactly 56 words with
-        // replacement, retaining a sorted set for the authentication path.
+        // One bit per domain point. Count distinct draws, then require
+        // strictly ascending indices covering exactly that set.
         for (uint i = 1; i <= 56; ++i) {
             if ((i & 7) == 0) pair = draw(frame,8,frame,0,0);
             uint x = wordLE(pair,(i & 7)*8) & 0x3ffff;
             assembly ("memory-safe") {
-                let p := add(sorted,shl(5,n))
-                for {} gt(p,sorted) {} {
-                    let prev := mload(sub(p,32))
-                    if iszero(gt(prev,x)) { break }
-                    p := sub(p,32)
-                }
-                let unique := 1
-                if gt(p,sorted) { unique := iszero(eq(mload(sub(p,32)),x)) }
-                if unique {
-                    mcopy(add(p,32),p,sub(add(sorted,shl(5,n)),p))
-                    mstore(p,x)
-                    n := add(n,1)
-                }
+                let bit := shl(and(x,255),1)
+                let p := add(seen,shl(5,shr(8,x)))
+                let prior := mload(p)
+                n := add(n,iszero(and(prior,bit)))
+                mstore(p,or(prior,bit))
             }
         }
         uint count;
         assembly ("memory-safe") { count := mload(add(tree,80)) }
         if (count != n || tree.length < 80 + 288*n) return false;
+        uint last;
         for (uint i; i < n; ++i) {
             uint idx;
             assembly ("memory-safe") { idx := mload(add(add(tree,112),mul(i,288))) }
-            if (sorted[i] != idx) return false;
+            if (idx >= 262144 || (i > 0 && idx <= last)) return false;
+            uint present;
+            assembly ("memory-safe") {
+                present := and(mload(add(seen,shl(5,shr(8,idx)))),shl(and(idx,255),1))
+            }
+            if (present == 0) return false;
+            last = idx;
         }
         return true;
     }
 
     // Produce the entire wire-basis row selector locally. Empty output rejects.
     function deriveRowWeights(bytes memory tree, bytes memory coeff, bytes memory fs)
-        internal view returns (bytes memory weights)
+        internal pure returns (bytes memory weights)
     {
         if (fs.length != 480 || coeff.length != 456*40 || tree.length < 80) return "";
         if (bytes8(fs) != 0x0400024452474631) return "";
-        bytes memory frame = new bytes(72 + 456*40 + 8);
+        bytes memory frame = new bytes(72 + 32768);
         assembly ("memory-safe") { mcopy(add(frame,32),add(fs,32),72) }
 
-        uint[5][32] memory eqs;
-        eqs[0][0] = 1;
+        bytes[5] memory points;
         for (uint k; k < 5; ++k) {
-            bytes memory pair = draw(frame,k == 0 ? 2 : 5,fs,72 + k*80,80);
-            uint[5] memory r;
-            uint[5] memory remaining;
-            for (uint j; j < 5; ++j) {
-                r[j] = wordLE(pair,j*8);
-                remaining[j] = r[j];
-            }
-            // Before each split the weights sum to one. Infer the
-            // last upper-half entry by subtraction in characteristic two.
-            uint width = 1 << k;
-            for (uint i; i < width; ++i) {
-                uint[5] memory high = i+1 == width ? remaining : field.extMul(eqs[i],r);
-                for (uint j; j < 5; ++j) {
-                    eqs[i+width][j] = high[j];
-                    eqs[i][j] ^= high[j];
-                    remaining[j] ^= high[j];
-                }
-            }
+            points[k] = draw(frame,k == 0 ? 2 : 5,fs,72+k*80,80);
         }
         // Y and the nonce are absorbed without an intervening draw.
         assembly ("memory-safe") {
@@ -120,15 +103,97 @@ abstract contract RowTranscript {
         bytes memory powPair = draw(frame,5,frame,72,18248);
         if (!checkPositions(tree,frame,powPair)) return "";
         weights = new bytes(1280);
-        for (uint i; i < 32; ++i) {
-            for (uint j; j < 5; ++j) {
-                uint w = swap64(eqs[i][j]);
-                assembly ("memory-safe") {
-                    // Store the final eight bytes of a 32-byte window. The
-                    // first write preserves the length field of the array.
-                    let p := add(add(weights,8),add(mul(i,40),mul(j,8)))
-                    mstore(p,or(and(mload(p),not(0xffffffffffffffff)),w))
+
+        assembly ("memory-safe") {
+            function swap(w) -> out {
+                w := or(shl(8,and(w,0x00ff00ff00ff00ff)),and(shr(8,w),0x00ff00ff00ff00ff))
+                w := or(shl(16,and(w,0x0000ffff0000ffff)),and(shr(16,w),0x0000ffff0000ffff))
+                out := or(shl(32,and(w,0xffffffff)),shr(32,w))
+            }
+            // Each operand class has at most 13 bits, so a product has
+            // no carries between its five-bit lanes. The low bit of each
+            // lane supplies that coefficient modulo two.
+            function carryless(a,b) -> out {
+                let a0 := and(a,0x1084210842108421) let b0 := and(b,0x1084210842108421)
+                let a1 := and(a,0x2108421084210842) let b1 := and(b,0x2108421084210842)
+                let a2 := and(a,0x4210842108421084) let b2 := and(b,0x4210842108421084)
+                let a3 := and(a,0x8421084210842108) let b3 := and(b,0x8421084210842108)
+                let a4 := and(a,0x842108421084210) let b4 := and(b,0x842108421084210)
+                out := xor(out,and(0x21084210842108421084210842108421,xor(xor(xor(xor(mul(a0,b0),mul(a1,b4)),mul(a2,b3)),mul(a3,b2)),mul(a4,b1))))
+                out := xor(out,and(0x42108421084210842108421084210842,xor(xor(xor(xor(mul(a0,b1),mul(a1,b0)),mul(a2,b4)),mul(a3,b3)),mul(a4,b2))))
+                out := xor(out,and(0x4210842108421084210842108421084,xor(xor(xor(xor(mul(a0,b2),mul(a1,b1)),mul(a2,b0)),mul(a3,b4)),mul(a4,b3))))
+                out := xor(out,and(0x8421084210842108421084210842108,xor(xor(xor(xor(mul(a0,b3),mul(a1,b2)),mul(a2,b1)),mul(a3,b0)),mul(a4,b4))))
+                out := xor(out,and(0x10842108421084210842108421084210,xor(xor(xor(xor(mul(a0,b4),mul(a1,b3)),mul(a2,b2)),mul(a3,b1)),mul(a4,b0))))
+
+            }
+            function fold(h) -> r {
+                r := xor(xor(h,shl(1,h)),xor(shl(3,h),shl(4,h)))
+            }
+            function reduce(v) -> z {
+                v := xor(and(v,0xffffffffffffffff),fold(shr(64,v)))
+                z := xor(and(v,0xffffffffffffffff),fold(shr(64,v)))
+            }
+            // 5 diagonal + 10 mixed products. Reduce Y^5 = Y^2 + 1
+            // before reducing the five resulting GF(2^64) coefficients.
+            function multiply(a,b,c) {
+                let a0 := mload(add(a,0)) let b0 := mload(add(b,0))
+                let a1 := mload(add(a,32)) let b1 := mload(add(b,32))
+                let a2 := mload(add(a,64)) let b2 := mload(add(b,64))
+                let a3 := mload(add(a,96)) let b3 := mload(add(b,96))
+                let a4 := mload(add(a,128)) let b4 := mload(add(b,128))
+                let d0 := carryless(a0,b0)
+                let d1 := carryless(a1,b1)
+                let d2 := carryless(a2,b2)
+                let d3 := carryless(a3,b3)
+                let d4 := carryless(a4,b4)
+                let h8 := d4
+                let h7 := xor(xor(d3,d4),carryless(xor(a3,a4),xor(b3,b4)))
+                let h6 := xor(xor(xor(d2,d4),carryless(xor(a2,a4),xor(b2,b4))),d3)
+                let h5 := xor(xor(xor(xor(xor(xor(d1,d4),carryless(xor(a1,a4),xor(b1,b4))),d2),d3),carryless(xor(a2,a3),xor(b2,b3))),h8)
+                mstore(add(c,0),reduce(xor(d0,h5)))
+                mstore(add(c,32),reduce(xor(xor(xor(d0,d1),carryless(xor(a0,a1),xor(b0,b1))),h6)))
+                mstore(add(c,64),reduce(xor(xor(xor(xor(xor(d0,d2),carryless(xor(a0,a2),xor(b0,b2))),d1),h7),h5)))
+                mstore(add(c,96),reduce(xor(xor(xor(xor(xor(xor(xor(d0,d3),carryless(xor(a0,a3),xor(b0,b3))),d1),d2),carryless(xor(a1,a2),xor(b1,b2))),h8),h6)))
+                mstore(add(c,128),reduce(xor(xor(xor(xor(xor(xor(xor(d0,d4),carryless(xor(a0,a4),xor(b0,b4))),d1),d3),carryless(xor(a1,a3),xor(b1,b3))),d2),h7)))
+
+            }
+            function merge(p,q,r) {
+                let v := mload(q)
+                mstore(p,xor(mload(p),v))
+                mstore(r,xor(mload(r),v))
+            }
+            // Uninitialized memory above the free pointer is temporary.
+            let r := mload(0x40)
+            let remaining := add(r,160)
+            let eqs := add(r,320)
+            mstore(eqs,1)
+            calldatacopy(add(eqs,32),calldatasize(),128)
+            let width := 160
+            for {let k := 0} lt(k,160) {k := add(k,32)} {
+                let src := mload(add(points,k))
+                for {let j := 0} lt(j,160) {j := add(j,32)} {
+                    let v := swap(and(mload(add(add(src,8),shr(2,j))),0xffffffffffffffff))
+                    mstore(add(r,j),v)
+                    mstore(add(remaining,j),v)
                 }
+                // The upper weights sum to r. Recover the last one by XOR.
+                let end := add(eqs,width)
+                for {let p := eqs} lt(p,end) {p := add(p,160)} {
+                    let q := add(p,width)
+                    switch eq(add(p,160),end)
+                    case 1 { mcopy(q,remaining,160) }
+                    default { multiply(p,r,q) }
+                    merge(add(p,0),add(q,0),add(remaining,0))
+                    merge(add(p,32),add(q,32),add(remaining,32))
+                    merge(add(p,64),add(q,64),add(remaining,64))
+                    merge(add(p,96),add(q,96),add(remaining,96))
+                    merge(add(p,128),add(q,128),add(remaining,128))
+                }
+                width := shl(1,width)
+            }
+            for {let j := 0} lt(j,5120) {j := add(j,32)} {
+                let p := add(add(weights,8),shr(2,j))
+                mstore(p,or(and(mload(p),not(0xffffffffffffffff)),swap(mload(add(eqs,j)))))
             }
         }
     }

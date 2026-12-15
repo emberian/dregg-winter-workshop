@@ -2,8 +2,10 @@
 
 The quotient is a temporary gas instrument. Its wire inputs are the authenticated
 row indices, folded leaf values and the 456 active projection coefficients.
-The hint contains only the monomial quotient and barycentric weights (big-endian
-tower limbs). No points, preprocessed projection, or challenge arrive as hints.
+The hint contains only the monomial quotient and barycentric weights.
+Each quotient coefficient interleaves the first four tower limbs into a single
+word. The final limb and weights use big-endian tower order. No points,
+preprocessed projection, or challenge arrive as hints.
 """
 from functools import reduce
 from pathlib import Path
@@ -16,7 +18,7 @@ from native_basis import ZERO, domain, mul, point, transport
 from quotient_full import arithmetic
 from quotient_split import check, inv, quotient
 from test_tower_wire import layout
-from tower_fold import EVM, convert
+from tower_fold import EVM, W, convert
 
 DOMAIN = domain(transport)[5:14]
 NORMS = [inv(mul(row[1], row[1]) ^ row[1]) for row in DOMAIN]
@@ -41,12 +43,42 @@ def make_hint(tree, projection, claims):
     q = quotient(padded, NORMS, roots)
     assert not any(c != ZERO for c in q[COUNT-n:])
     assert check((13, 37, 0, 1, 9), padded, NORMS, roots, values, weights, q)
-    return b''.join(x.to_bytes(8, 'big') for c in q[:COUNT-n] for x in c) + b''.join(
+    return b''.join(pack_tower(c) for c in q[:COUNT-n]) + b''.join(
         w.to_bytes(8, 'big') for w in weights)
+
+
+def pack_tower(c):
+    # Each byte holds one bit of eight GF32 limbs. One mask and shift
+    # recovers each of those limbs in the byte-spaced MULMOD basis.
+    v = sum(((word >> bit) & 1) << (8*(bit % 32) + 2*j + bit//32)
+            for j, word in enumerate(c[:4]) for bit in range(64))
+    return v.to_bytes(32, 'big') + c[4].to_bytes(8, 'big')
+
+
+def first_three_rounds():
+    # Process each aligned group of eight as a stack of completed subtrees.
+    # Before coefficient i there is one stack entry per set bit of i.
+    def slot(ptr, j):
+        return f'add({ptr},{480*j})'
+
+    steps = []
+    for i in range(8):
+        j = i.bit_count()
+        steps.append(f'readWire(tab,add(y,{40*i}),{slot("d",j)})')
+        for k in range(3):
+            if not ((i >> k) & 1):
+                break
+            lo, hi = slot("d", j-1), slot("d", j)
+            steps.append(f'madd({lo},{hi},{slot("t",k)},{lo},tmp)')
+            j -= 1
+    return '\n'.join(steps)
 
 
 def code():
     basis = convert(8, wire=True)
+    read = '\n'.join(f'encode(tab,add(p,{8*i}),add(dst,{32*i}))' for i in range(5))
+    unpack = '\n'.join(f'storePair(add(dst,{i*32}),and(shr({2*i},v),{W}),'
+                       f'and(shr({2*i+1},v),{W}))' for i in range(4))
     spread = layout().split('    function gather')[0]
     setup = '\n'.join(f'putK(add(norms,{i*64}),{k})' for i, k in enumerate(NORMS[:-1]))
     roots = '\n'.join(f'if and(idx,{1 << j}) {{ u := xor(u,{v}) }}'
@@ -73,17 +105,13 @@ abstract contract RowQuotient {{
                 mstore(add(p,32),spread(shr(32,x)))
             }}
             function readTower(dst,p) {{
-                for {{let j := 0}} lt(j,160) {{j := add(j,32)}} {{
-                    let x := shr(192,mload(p))
-                    storePair(add(dst,j),spread(x),spread(shr(32,x)))
-                    p := add(p,8)
-                }}
+                let v := mload(p)
+                {unpack}
+                let x := shr(192,mload(add(p,32)))
+                storePair(add(dst,128),spread(x),spread(shr(32,x)))
             }}
             function readWire(tab,p,dst) {{
-                for {{let j := 0}} lt(j,160) {{j := add(j,32)}} {{
-                    encode(tab,p,add(dst,j))
-                    p := add(p,8)
-                }}
+                {read}
             }}
             function digest(p) -> h {{ h := keccak256(add(p,32),mload(p)) }}
             function draw(z,buf,tr,co,cl,hi) {{
@@ -92,9 +120,9 @@ abstract contract RowQuotient {{
                 mstore(add(buf,64),digest(co))
                 mstore(add(buf,96),digest(cl))
                 mstore(add(buf,128),digest(hi))
-                mstore(buf,"Dregg/RowQuotient/0")
+                mstore(buf,"Dregg/RowPacked/0")
                 let lo := keccak256(buf,160)
-                mstore(buf,"Dregg/RowQuotient/1")
+                mstore(buf,"Dregg/RowPacked/1")
                 let top := keccak256(buf,160)
                 mstore(buf,lo)
                 mstore(add(buf,32),top)
@@ -106,11 +134,21 @@ abstract contract RowQuotient {{
                 {setup}
                 p := add(tmp,480)
                 mcopy(t,z,480)
-                for {{let d := p}} lt(d,add(p,218880)) {{d := add(d,480)}} {{
-                    readWire(tab,y,d)
-                    y := add(y,40)
+                // The first three tower coordinates are shared by all 57
+                // octets. Store just 57 results plus three scratch slots.
+                for {{let i := 0}} lt(i,1440) {{i := add(i,480)}} {{
+                    let prev := add(t,i)
+                    let next := add(prev,480)
+                    madd(next,prev,prev,prev,tmp)
+                    scale(next,next,norms)
+                    norms := add(norms,64)
                 }}
-                for {{let count := 456}} gt(count,1) {{count := shr(1,add(count,1))}} {{
+                for {{let d := p}} lt(d,add(p,mul(57,480))) {{d := add(d,480)}} {{
+                    {first_three_rounds()}
+                    y := add(y,320)
+                }}
+                t := add(t,1440)
+                for {{let count := 57}} gt(count,1) {{count := shr(1,add(count,1))}} {{
                     let a := p
                     let limit := add(p,mul(shr(1,count),480))
                     for {{let d := p}} lt(d,limit) {{d := add(d,480)}} {{
@@ -209,7 +247,7 @@ def benchmark():
         scripts = Path(__file__).resolve().parent
         joined = scripts / 'RowJoined.t.sol.in'
         copy(scripts / 'RowTranscript.sol.in', root / 'test/RowTranscript.sol')
-        for name in ['RowFold', 'RowTree', 'Zku1SemVmVerifier']:
+        for name in ['RowFold', 'RowTree']:
             copy(EVM / f'artifacts/{name}.bin', root / 'artifacts')
         for name in ['tree', 'y', 'weights', 'claims', 'fs']:
             copy(fixtures / f'row-{name}.bin', root / 'test/fixtures')
