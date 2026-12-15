@@ -6,7 +6,7 @@ mod observer;
 
 use dreggference_sdk::{
     delegated_watch::{
-        DelegatedWatch as Controller, OBSERVE as READ, REQUEST_COLLECTION as SCHEDULE,
+        DelegatedWatch as Controller, WatchTime, OBSERVE as READ, REQUEST_COLLECTION as SCHEDULE,
     },
     dreggfi_router::{ChainDomain, ChainShieldedPool, DreggFiClientWallet},
     service_watch::{ServiceWatch, WatchAction},
@@ -195,4 +195,308 @@ fn delegated_watch_rechecks_authority_and_earnings_before_scheduling() {
         .schedule(&mut host, &pool, now(410), &retry)
         .is_err());
     assert_eq!(control.plan(&pool, 410).unwrap(), WatchAction::Closed);
+}
+
+/// A cumulative DTIK is real payment evidence. The local Pool5 mirror and
+/// identities are fixtures. Both recipients verify their own D12 outputs.
+#[test]
+fn delegated_watch_durable_request_to_two_wallets() {
+    use dreggference_sdk::{
+        delegated_watch::CollectionLimits, dreggfi_router::seal_dreggfi_joinsplit_memo,
+    };
+    use dreggference_wire::{
+        pool5_discovery::TREE_POOL5_L1,
+        pool5_joinsplit::pool5_joinsplit_memo_hash,
+        pool5_payword::{
+            pool5_payword_binding, prove_pool5_payword_settle_os, Pool5PayWordSettleWitness,
+            PAYWORD_SETTLE_MODE_TICKS, POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+        },
+    };
+    use dsig_solana_wire::pcs::SolanaSecurityTier;
+
+    let (mut host, sender) = setup();
+    let auth = authority(&host);
+    let ops = (1 << READ) | (1 << SCHEDULE);
+    delegate(&mut host, &sender, TARGET, ops, 90);
+    let mut pool = ChainShieldedPool::new(
+        ChainDomain::Solana {
+            cluster_genesis: [1; 32],
+            program_id: [2; 32],
+            pool_id: [3; 32],
+        },
+        POOL5_QUAD_DEPTH,
+    )
+    .unwrap();
+    let scope = pool.pool_scope();
+    let wallet = |id| DreggFiClientWallet::from_webauthn_prf([id; 32], None).unwrap();
+    let [worker, buyer] = [11, 12].map(wallet);
+    let mut payer = ShieldedPayWordPayer::new(
+        [4; 32],
+        scope,
+        5,
+        2,
+        500,
+        worker.owner_root(),
+        buyer.owner_root(),
+    )
+    .unwrap();
+    let terms = *payer.terms();
+    let (asset, secret, salt) = ([6; 32], [7; 32], [1; 24]);
+    let note = terms.channel_note(asset, 10, &secret, salt);
+    pool.deposit_note(note).unwrap();
+    let watch = ServiceWatch::new(&pool, scope, terms, &note, 0, &secret, 400).unwrap();
+    let controller_key = wallet(57).descriptor();
+    let controller = FaceIdPrfCustody::from_prf_secret([57; 32]).unwrap();
+    let recipient = wallet(55).descriptor();
+    let mut control = Controller::new(watch, auth, recipient.clone()).unwrap();
+    let payment = payer.issue_tick(3).unwrap();
+    control.accept(&payment.to_wire_bytes()).unwrap();
+    let time = WatchTime {
+        grant_era: 80,
+        pool_slot: 410,
+    };
+    let bounds = CollectionLimits {
+        max_earnings: 6,
+        last_pool_slot: 412,
+    };
+    // Invalid terms fail before invoking storage or exposing an observation.
+    for limits in [
+        CollectionLimits {
+            max_earnings: 5,
+            ..bounds
+        },
+        CollectionLimits {
+            last_pool_slot: 409,
+            ..bounds
+        },
+    ] {
+        assert!(control
+            .observe_durable(
+                &host,
+                &pool,
+                time,
+                limits,
+                &controller_key,
+                |_, _, _| -> Result<(), String> { panic!("out-of-bounds handoff") }
+            )
+            .is_err());
+    }
+    // Store the encrypted outgoing record and the private controller
+    // checkpoint together. The test retains the head independently in the
+    // caller. No complete record is visible until its file is synced.
+    use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
+    use std::{fs, io::Write};
+    let dir = std::env::temp_dir().join(format!(
+        "watch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&dir).unwrap();
+    let durable = dir.join("outbox");
+    let head = control
+        .observe_durable(
+            &host,
+            &pool,
+            time,
+            bounds,
+            &controller_key,
+            |o, bytes, head| {
+                let temp = dir.join("candidate");
+                let persist = || -> std::io::Result<()> {
+                    let mut file = fs::File::create_new(&temp)?;
+                    file.write_all(&o.pin)?;
+                    file.write_all(&o.capability)?;
+                    file.write_all(&o.encrypted)?;
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    drop(file);
+                    fs::rename(&temp, &durable)?;
+                    #[cfg(unix)]
+                    fs::File::open(&dir)?.sync_all()?;
+                    Ok(())
+                };
+                persist().map_err(|e| e.to_string())?;
+                Ok(head)
+            },
+        )
+        .unwrap();
+    drop(control);
+    // Recover from the independent head and the one persisted object.
+    let outbox = fs::read(&durable).unwrap();
+    fs::remove_file(&durable).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    let pin: [u8; 32] = outbox[..32].try_into().unwrap();
+    let cap: [u8; 50] = outbox[32..82].try_into().unwrap();
+    let (wire, bytes) = outbox[82..].split_at(NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES);
+    let holder = FaceIdPrfCustody::from_prf_secret([55; 32]).unwrap();
+    let mut remote = ServiceWatch::resume(&pool, 411, terms, &holder, wire, pin).unwrap();
+    let expected = WatchAction::Collect {
+        ticks: 3,
+        amount: 6,
+    };
+    assert_eq!(remote.plan(&pool, 411).unwrap(), expected);
+    let tag = sender
+        .tag(WATCHER, &auth.collection_message(&cap, &pin))
+        .unwrap();
+    drop(remote);
+    let reopen = |slot| {
+        Controller::restore(
+            &pool,
+            slot,
+            terms,
+            &controller,
+            auth,
+            recipient.clone(),
+            bytes,
+            head,
+        )
+        .unwrap()
+    };
+    let mut late = reopen(413);
+    let after = WatchTime {
+        grant_era: 81,
+        pool_slot: 413,
+    };
+    assert!(late.schedule(&mut host, &pool, after, &tag).is_err());
+    assert_eq!(late.plan(&pool, 413).unwrap(), expected);
+
+    let mut control = reopen(411);
+    assert!(control
+        .schedule(
+            &mut host,
+            &pool,
+            WatchTime {
+                grant_era: 79,
+                pool_slot: 411
+            },
+            &tag
+        )
+        .is_err());
+    assert!(control
+        .observe_durable(
+            &host,
+            &pool,
+            WatchTime {
+                pool_slot: 411,
+                ..time
+            },
+            bounds,
+            &controller_key,
+            |_, _, _| Err::<(), _>("cannot commit".into())
+        )
+        .is_err());
+    let deadline = WatchTime {
+        grant_era: 90,
+        pool_slot: 412,
+    };
+    let approved = control.schedule(&mut host, &pool, deadline, &tag).unwrap();
+    assert_eq!(approved, expected);
+    let (submitted, latest) = control.checkpoint(&controller_key).unwrap();
+    drop(control);
+    let mut control = Controller::restore(
+        &pool,
+        412,
+        terms,
+        &controller,
+        auth,
+        recipient,
+        &submitted,
+        latest,
+    )
+    .unwrap();
+    assert_eq!(control.plan(&pool, 412).unwrap(), WatchAction::Recheck);
+    assert!(control.schedule(&mut host, &pool, deadline, &tag).is_err());
+
+    // The controller's decision is only a trigger. The worker separately
+    // supplies its own spend authority, payment word and current opening.
+    let WatchAction::Collect { ticks, amount } = approved else {
+        panic!("missing request")
+    };
+    assert_eq!(ticks, payment.tick);
+    let notes = [
+        terms.payee_proceeds_note(asset, amount, [2; 24]),
+        terms.payer_refund_note(asset, 10 - amount, salt),
+    ];
+    let frames = [worker.descriptor(), buyer.descriptor()]
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            seal_dreggfi_joinsplit_memo(r, &scope, &notes, TREE_POOL5_L1, i as u8).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let memo = pool5_joinsplit_memo_hash(&[&frames[0], &frames[1]]);
+    let payout = FaceIdPrfCustody::from_prf_secret([11; 32]).unwrap();
+    let witness = Pool5PayWordSettleWitness {
+        depth: POOL5_QUAD_DEPTH,
+        max_steps: POOL5_PAYWORD_DEFAULT_MAX_STEPS,
+        pool_root: pool.current_root(),
+        pool_scope: scope,
+        asset_id: asset,
+        deposit_amt: 10,
+        salt_in: salt,
+        leaf_idx: 0,
+        chan_secret: secret,
+        terms,
+        path: pool.tree().opening(0).unwrap().0,
+        k: ticks.into(),
+        tick_preimage: payment.preimage,
+        payee_salt: notes[0].salt,
+        auth_sk: *payout.sk_spend(),
+        auth_guardian_policy_root: [0; 32],
+        binding: pool5_payword_binding(
+            &[2; 32],
+            &[3; 32],
+            &scope,
+            500,
+            PAYWORD_SETTLE_MODE_TICKS,
+            &[79; 32],
+            &[80; 32],
+            &memo,
+        ),
+    };
+    let tier = SolanaSecurityTier::Everyday80;
+    let (statement, proof) = prove_pool5_payword_settle_os(&witness, tier).unwrap();
+    let settle = |p: &mut ChainShieldedPool| {
+        p.settle_payword(
+            &statement,
+            &proof,
+            tier,
+            412,
+            [79; 32],
+            [80; 32],
+            frames.clone(),
+        )
+    };
+    assert_eq!(settle(&mut pool).unwrap(), (1, 2));
+    assert!(settle(&mut pool).is_err());
+    assert_eq!(control.plan(&pool, 413).unwrap(), WatchAction::Closed);
+    let commitments = [statement.payee_proceeds_cm, statement.payer_refund_cm];
+    for (i, w) in [wallet(11), wallet(12)].iter().enumerate() {
+        let found = w
+            .scan_joinsplit_memos(
+                &scope,
+                TREE_POOL5_L1,
+                &pool.current_root(),
+                1,
+                &commitments,
+                [
+                    &pool.tree().opening(1).unwrap().0,
+                    &pool.tree().opening(2).unwrap().0,
+                ],
+                &memo,
+                [&frames[0], &frames[1]],
+            )
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].note, notes[i]);
+    }
 }

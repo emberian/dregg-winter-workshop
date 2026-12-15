@@ -39,6 +39,7 @@ pub enum MarketError {
     NoEligibleOffer,
     AlreadyAwarded,
     TermsMismatch,
+    InvalidReservation,
 }
 
 impl fmt::Display for MarketError {
@@ -248,20 +249,144 @@ pub struct Plan {
     pub reserved: u64,
     pub switches: u32,
 }
+/// Signed by the operator only after holding capacity in its durable queue.
+/// Both sides reconstruct these values from the award and the proposed spend.
+pub const RESERVATION_DOMAIN: &[u8] = b"dreggference/full-pass/capacity/v1";
+pub type Acceptance = [u8; MLDSA44_SIG_LEN];
+
+#[derive(Clone, Copy)]
+pub struct Reservation<'a> {
+    pub operator: Digest,
+    pub offer: &'a SignedOffer,
+    pub terms: Pool5PayWordChannelTerms,
+    pub leaf: Digest,
+    /// Exclusive slot by which the confirmed lease must reach the operator.
+    pub activate_before: u64,
+}
+
 impl Plan {
+    /// Reconstruct the exact full-pass queue statement. The node separately
+    /// checks operator identity and current route against the signed directory.
+    pub fn reservation_digest(
+        &self,
+        index: usize,
+        r: &Reservation<'_>,
+        now: u64,
+    ) -> Result<Digest, MarketError> {
+        let lease = self
+            .leases
+            .get(index)
+            .ok_or(MarketError::InvalidReservation)?;
+        let ask = r.offer.offer;
+        if !self.request.valid()
+            || r.leaf == [0; 32]
+            || r.operator == [0; 32]
+            || now >= r.activate_before
+            || r.activate_before > self.request.deadline
+            || lease.ticks == 0
+            || lease.ticks > MAX
+            || lease.ticks > ask.capacity
+            || lease.unit_price != ask.unit_price
+            || lease.unit_price.checked_mul(u64::from(lease.ticks)) != Some(lease.reserved)
+            || lease.finish_by >= self.request.deadline
+        {
+            return Err(MarketError::InvalidReservation);
+        }
+        let start = self.leases[..index]
+            .last()
+            .map_or(0, |l| l.finish_by)
+            .max(ask.ready_at)
+            .max(r.activate_before - 1);
+        let duration = u64::from(lease.ticks)
+            .checked_mul(ask.slots_per_tick)
+            .ok_or(MarketError::InvalidReservation)?;
+        if start
+            .checked_add(duration)
+            .is_none_or(|end| end > lease.finish_by)
+        {
+            return Err(MarketError::InvalidReservation);
+        }
+        if !self.matches_terms(lease, &r.terms) {
+            return Err(MarketError::TermsMismatch);
+        }
+        r.offer.verify(
+            &self.request,
+            WorkerPin {
+                key_hash: lease.key_hash,
+                payee: lease.payee,
+            },
+            now,
+        )?;
+        Ok(sha256(&[
+            RESERVATION_DOMAIN,
+            &r.offer.to_bytes(),
+            &r.operator,
+            &r.terms.app_tag(),
+            &r.leaf,
+            &lease.finish_by.to_le_bytes(),
+            &r.activate_before.to_le_bytes(),
+        ]))
+    }
+
+    /// Preflight all proposed outputs together before proving the spend.
+    /// Use the locally retained plan, independently pinned operators and
+    /// commitments recomputed from the wallet's actual output openings.
+    pub fn verify_reservations(
+        &self,
+        holds: &[Reservation<'_>],
+        receipts: &[Acceptance],
+        now: u64,
+    ) -> Result<(), MarketError> {
+        if holds.len() != self.leases.len() || holds.len() != receipts.len() {
+            return Err(MarketError::InvalidReservation);
+        }
+        self.check_terms(&holds.iter().map(|h| h.terms).collect::<Vec<_>>())?;
+        for (i, (r, sig)) in holds.iter().zip(receipts).enumerate() {
+            if holds[..i]
+                .iter()
+                .any(|prev| prev.operator == r.operator || prev.leaf == r.leaf)
+            {
+                return Err(MarketError::InvalidReservation);
+            }
+            let digest = self.reservation_digest(i, r, now)?;
+            if !mldsa44_verify(&r.offer.attestation.pk, &digest, RESERVATION_DOMAIN, sig) {
+                return Err(MarketError::BadSignature);
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_terms(&self, l: &Lease, t: &Pool5PayWordChannelTerms) -> bool {
+        t.payee_owner_root == l.payee
+            && t.payer_refund_owner_root == self.request.buyer
+            && t.unit_price == l.unit_price
+            && t.max_ticks == u64::from(l.ticks)
+            && t.expiry_slot == self.request.deadline
+            && t.pay_root != [0; 32]
+    }
+
     /// Check the channel terms in award order before committing the spend.
     /// Funding still has to bind asset, scope, amounts, openings and leaves.
     pub fn check_terms(&self, terms: &[Pool5PayWordChannelTerms]) -> Result<(), MarketError> {
         let mut roots = BTreeSet::new();
-        if terms.len() != self.leases.len()
+        let mut keys = BTreeSet::new();
+        let mut payees = BTreeSet::new();
+        if !(1..=2).contains(&terms.len())
+            || terms.len() != self.leases.len()
+            || self
+                .leases
+                .iter()
+                .try_fold(0u64, |total, l| total.checked_add(l.reserved))
+                != Some(self.reserved)
             || !self.leases.iter().zip(terms).all(|(l, t)| {
-                t.payee_owner_root == l.payee
-                    && t.payer_refund_owner_root == self.request.buyer
-                    && t.unit_price == l.unit_price
-                    && t.max_ticks == u64::from(l.ticks)
-                    && t.expiry_slot == self.request.deadline
-                    && t.pay_root != [0; 32]
+                self.matches_terms(l, t)
                     && roots.insert(t.pay_root)
+                    && keys.insert(l.key_hash)
+                    && payees.insert(l.payee)
+                    && l.key_hash != [0; 32]
+                    && l.unit_price > 0
+                    && (1..=MAX).contains(&l.ticks)
+                    && l.unit_price.checked_mul(u64::from(l.ticks)) == Some(l.reserved)
             })
         {
             return Err(MarketError::TermsMismatch);
@@ -277,6 +402,8 @@ pub struct Market {
 
 impl Market {
     /// Restore from the controller's authenticated, current award log.
+    /// Preserve IDs even after expiry. An ID is supplied separately from the
+    /// deadline, so a fresh signature can accompany the same ID and a later deadline.
     pub fn from_awarded_ids(ids: impl IntoIterator<Item = Digest>) -> Self {
         Self {
             awarded: ids.into_iter().collect(),
@@ -347,6 +474,14 @@ impl Market {
                     .map(|o| (i, o))
             })
             .collect();
+        // Necessary conditions for any second lease. Include the first worker
+        // in these lower bounds so that using them cannot exclude a feasible pair.
+        let min_price = valid
+            .iter()
+            .map(|(_, o)| o.unit_price)
+            .min()
+            .ok_or(MarketError::NoEligibleOffer)?;
+        let min_slots = valid.iter().map(|(_, o)| o.slots_per_tick).min().unwrap();
         // Tick and quote products are bounded by the residual allowance.
         // A slot at expiry belongs to the refund path.
         let fit = |i: usize, offer: Offer, start: u64, left: u32, budget: u64| {
@@ -365,6 +500,7 @@ impl Market {
             })
         };
         let mut best = None;
+        // Each first lease has at most MAX (currently 16) possible lengths.
         // At most two channel outputs beside change. Enumerate first lengths
         // and both orderings. Given the first lease, filling the second to
         // its feasible maximum dominates any shorter second lease.
@@ -394,6 +530,15 @@ impl Market {
                     }
                 };
                 consider(usize::MAX, None);
+                // In particular, a one-token request now needs one linear scan.
+                // A later head costs more and finishes later. Its standalone
+                // plan can still win, so skip only the second-worker search.
+                if ticks == policy.ticks
+                    || policy.cap - head.reserved < min_price
+                    || request.deadline - head.finish_by <= min_slots
+                {
+                    continue;
+                }
                 for &(j, b) in &valid {
                     if i == j {
                         continue;
@@ -482,6 +627,79 @@ mod tests {
         Market::default()
             .award(&request(), &p, &pins(), bids, 400)
             .unwrap()
+    }
+
+    #[test]
+    fn only_current_complete_reservations_for_the_awarded_spend() {
+        let bids = [sign(0, offer(0, 2, 5)), sign(1, offer(1, 2, 5))];
+        let plan = award(policy(), &bids);
+        let holds = [0usize, 1].map(|i| {
+            let l = plan.leases[i];
+            let terms = Pool5PayWordChannelTerms::open_from_seed(
+                &[60 + i as u8; 32],
+                l.ticks.into(),
+                l.unit_price,
+                plan.request.deadline,
+                l.payee,
+                plan.request.buyer,
+            )
+            .unwrap();
+            Reservation {
+                operator: [70 + i as u8; 32],
+                offer: &bids[i],
+                terms,
+                leaf: terms
+                    .channel_note(
+                        plan.request.asset,
+                        l.reserved,
+                        &[10 + i as u8; 32],
+                        [12; 24],
+                    )
+                    .commitment(),
+                activate_before: 401,
+            }
+        });
+        let signatures = [0usize, 1].map(|i| {
+            let digest = plan.reservation_digest(i, &holds[i], 400).unwrap();
+            key(i).sign_message(&digest, RESERVATION_DOMAIN).unwrap()
+        });
+        plan.verify_reservations(&holds, &signatures, 400).unwrap();
+        assert!(plan.verify_reservations(&holds, &signatures, 401).is_err());
+        assert!(plan
+            .verify_reservations(&holds, &signatures[..1], 400)
+            .is_err());
+        assert!(plan
+            .verify_reservations(&holds[..1], &signatures[..1], 400)
+            .is_err());
+        let mut reversed = signatures;
+        reversed.reverse();
+        assert!(plan.verify_reservations(&holds, &reversed, 400).is_err());
+        let mut wrong = plan.clone();
+        wrong.request.scope[0] ^= 1;
+        assert!(wrong.verify_reservations(&holds, &signatures, 400).is_err());
+        let mut wrong = plan.clone();
+        wrong.reserved -= 1;
+        assert!(wrong.verify_reservations(&holds, &signatures, 400).is_err());
+        let mut wrong = plan.clone();
+        wrong.leases[1].finish_by -= 1;
+        assert!(wrong.reservation_digest(1, &holds[1], 400).is_err());
+        for change in 0..8 {
+            let mut bad = holds;
+            match change {
+                0 => bad[1].leaf[0] ^= 1,
+                1 => bad[1].operator[0] ^= 1,
+                2 => bad[1].terms.unit_price += 1,
+                3 => bad[1].terms.pay_root[0] ^= 1,
+                4 => bad[1].terms.payee_owner_root = holds[0].terms.payee_owner_root,
+                5 => bad[1].offer = &bids[0],
+                6 => bad[1].leaf = holds[0].leaf,
+                _ => bad[1].activate_before += 1,
+            }
+            assert!(
+                plan.verify_reservations(&bad, &signatures, 400).is_err(),
+                "change {change}"
+            );
+        }
     }
 
     #[test]
@@ -647,6 +865,88 @@ mod tests {
             &limited,
         );
         assert_eq!(budget.reserved, 12);
+    }
+
+    #[test]
+    fn expired_id_cannot_be_reissued_with_a_new_deadline_after_restore() {
+        let mut original = Market::default();
+        let q = request();
+        original
+            .award(&q, &policy(), &pins(), &[sign(0, offer(0, 2, 5))], 400)
+            .unwrap();
+        let mut resumed = Market::from_awarded_ids(original.awarded_ids());
+        assert_eq!(
+            resumed.award(&q, &policy(), &pins(), &[], 500),
+            Err(MarketError::BadRequest)
+        );
+        let later = Request { deadline: 600, ..q };
+        let renewed = [sign(
+            0,
+            Offer {
+                request: later,
+                ready_at: 500,
+                ..offer(0, 2, 5)
+            },
+        )];
+        // An independent controller accepts the new signature and window.
+        assert!(Market::default()
+            .award(&later, &policy(), &pins(), &renewed, 500)
+            .is_ok());
+        assert_eq!(
+            resumed.award(&later, &policy(), &pins(), &renewed, 500),
+            Err(MarketError::AlreadyAwarded)
+        );
+        assert_eq!(resumed.awarded_ids().collect::<Vec<_>>(), vec![q.id]);
+    }
+
+    #[test]
+    fn paired_search_respects_registered_tick_bound_and_strict_tail_deadline() {
+        assert_eq!(
+            MAX, 16,
+            "review award search bound if registered channel size changes"
+        );
+        let abundant = [0, 1].map(|i| sign(i, offer(i, 1, u32::MAX)));
+        let all = award(
+            BuyerPolicy {
+                ticks: u32::MAX,
+                cap: u64::MAX,
+                ..policy()
+            },
+            &abundant,
+        );
+        assert_eq!(all.leases.len(), 2);
+        assert_eq!(all.reserved, 32);
+        assert!(all.leases.iter().all(|l| l.ticks == MAX));
+        let one = award(
+            BuyerPolicy {
+                ticks: 1,
+                ..policy()
+            },
+            &abundant,
+        );
+        assert_eq!((one.leases.len(), one.reserved), (1, 1));
+        // With exactly enough budget, the final slot before expiry is usable.
+        // Spending one extra slot would put the second tick at expiry.
+        for (slots, count) in [(49, 2), (50, 1)] {
+            let asks = [0, 1].map(|i| {
+                sign(
+                    i,
+                    Offer {
+                        slots_per_tick: if i == 0 { 50 } else { slots },
+                        ..offer(i, 2, 1)
+                    },
+                )
+            });
+            let plan = award(
+                BuyerPolicy {
+                    ticks: 2,
+                    cap: 4,
+                    ..policy()
+                },
+                &asks,
+            );
+            assert_eq!(plan.leases.len(), count);
+        }
     }
 
     #[test]

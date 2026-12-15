@@ -75,7 +75,18 @@ pub struct WatchObservation {
     pub pin: [u8; 32],
     pub capability: Digest50,
 }
+/// Local limits for delegating one collection. The signed observation
+/// already commits to the exact ticks and the lease's immutable unit price.
+#[derive(Clone, Copy)]
+pub struct CollectionLimits {
+    pub max_earnings: u64,
+    /// Inclusive. The underlying watch also checks the service expiry slot.
+    pub last_pool_slot: u64,
+}
+
 struct Pending {
+    issued_era: u64,
+    last_pool_slot: u64,
     cap: Digest50,
     pin: [u8; 32],
     action: WatchAction,
@@ -121,18 +132,81 @@ impl DelegatedWatch {
         now: WatchTime,
         publish: impl FnOnce(&WatchObservation) -> Result<T, String>,
     ) -> Result<T, String> {
-        let cap = self.authority.permission(host, OBSERVE, now)?;
-        let action = self.watch.plan(pool, now.pool_slot)?;
-        let (wire, pin) = self.watch.seal_for(&self.recipient)?;
-        let result = publish(&WatchObservation {
-            encrypted: wire,
-            pin,
-            capability: cap,
-        })?;
-        self.pending =
-            matches!(action, WatchAction::Collect { .. }).then_some(Pending { cap, pin, action });
-        Ok(result)
+        self.stage(host, pool, now, None, |observation, _| publish(observation))
     }
+
+    /// Commit the controller checkpoint, its protected latest pin and the
+    /// outgoing encrypted observation in one local transaction. Dispatch from
+    /// the committed outbox only. The delegate never receives the checkpoint.
+    /// A storage error keeps the previous request in force. The supplied
+    /// storage adapter must resolve an ambiguous commit before retrying.
+    #[allow(clippy::too_many_arguments)]
+    pub fn observe_durable<A: CallAuthenticator, F: FloorChecker, T>(
+        &mut self,
+        host: &BushelHost<A, F>,
+        pool: &ChainShieldedPool,
+        now: WatchTime,
+        limits: CollectionLimits,
+        controller: &WalletPublicDescriptor,
+        commit: impl FnOnce(&WatchObservation, Vec<u8>, [u8; 32]) -> Result<T, String>,
+    ) -> Result<T, String> {
+        controller
+            .verify()
+            .map_err(|_| "invalid controller descriptor")?;
+        self.stage(host, pool, now, Some(limits), |obs, candidate| {
+            let (bytes, head) = candidate.checkpoint(controller)?;
+            commit(obs, bytes, head)
+        })
+    }
+
+    fn stage<A: CallAuthenticator, F: FloorChecker, T>(
+        &mut self,
+        host: &BushelHost<A, F>,
+        pool: &ChainShieldedPool,
+        now: WatchTime,
+        limits: Option<CollectionLimits>,
+        publish: impl FnOnce(&WatchObservation, &Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let cap = self.authority.permission(host, OBSERVE, now)?;
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.issued_era > now.grant_era)
+        {
+            return Err("watch grant clock regressed".into());
+        }
+        let action = self.watch.plan(pool, now.pool_slot)?;
+        if let Some(limit) = limits {
+            self.authority.permission(host, REQUEST_COLLECTION, now)?;
+            if now.pool_slot > limit.last_pool_slot
+                || !matches!(action,WatchAction::Collect{amount,..} if amount<=limit.max_earnings)
+            {
+                return Err("collection outside delegated limits".into());
+            }
+        }
+        let (encrypted, pin) = self.watch.seal_for(&self.recipient)?;
+        let next = matches!(action, WatchAction::Collect { .. }).then_some(Pending {
+            cap,
+            pin,
+            action,
+            issued_era: now.grant_era,
+            last_pool_slot: limits.map_or(u64::MAX, |l| l.last_pool_slot),
+        });
+        let previous = std::mem::replace(&mut self.pending, next);
+        let result = publish(
+            &WatchObservation {
+                encrypted,
+                pin,
+                capability: cap,
+            },
+            self,
+        );
+        if result.is_err() {
+            self.pending = previous;
+        }
+        result
+    }
+
     fn checkpoint_pin(
         authority: &WatchAuthority,
         recipient: &WalletPublicDescriptor,
@@ -140,7 +214,7 @@ impl DelegatedWatch {
     ) -> [u8; 32] {
         let context = authority.collection_message(&[0; 50], &recipient.dir_id);
         sha256(&[
-            b"DRGWCH01/controller/v1",
+            b"DRGWCH01/controller/v2",
             &context,
             &recipient.owner_root,
             bytes,
@@ -160,12 +234,16 @@ impl DelegatedWatch {
             cap,
             pin,
             action: WatchAction::Collect { ticks, amount },
+            issued_era,
+            last_pool_slot,
         }) = &self.pending
         {
             bytes.extend_from_slice(cap);
             bytes.extend_from_slice(pin);
             bytes.extend(ticks.to_le_bytes());
             bytes.extend(amount.to_le_bytes());
+            bytes.extend(issued_era.to_le_bytes());
+            bytes.extend(last_pool_slot.to_le_bytes());
         }
         let head = Self::checkpoint_pin(&self.authority, &self.recipient, &bytes);
         Ok((bytes, head))
@@ -184,7 +262,7 @@ impl DelegatedWatch {
     ) -> Result<Self, String> {
         const W: usize = NoteDiscoveryEnvelope::STANDARD_BUCKET_WIRE_BYTES;
         const BASE: usize = W + 32;
-        if (bytes.len() != BASE && bytes.len() != BASE + 94)
+        if (bytes.len() != BASE && bytes.len() != BASE + 110)
             || Self::checkpoint_pin(&authority, &recipient, bytes) != latest
         {
             return Err("wrong watch checkpoint or authority".into());
@@ -202,7 +280,17 @@ impl DelegatedWatch {
         if !tail.is_empty() {
             let ticks = u32::from_le_bytes(tail[82..86].try_into().unwrap());
             let amount = u64::from_le_bytes(tail[86..94].try_into().unwrap());
+            let last_pool_slot = u64::from_le_bytes(tail[102..110].try_into().unwrap());
+            if slot > last_pool_slot
+                || c.watch.plan(pool, slot)? != (WatchAction::Collect { ticks, amount })
+            {
+                // A newer claim or closed lease supersedes only the outstanding
+                // request. The authenticated watch itself remains recoverable.
+                return Ok(c);
+            }
             c.pending = Some(Pending {
+                issued_era: u64::from_le_bytes(tail[94..102].try_into().unwrap()),
+                last_pool_slot,
                 cap: tail[..50].try_into().unwrap(),
                 pin: tail[50..82].try_into().unwrap(),
                 action: WatchAction::Collect { ticks, amount },
@@ -224,6 +312,9 @@ impl DelegatedWatch {
             .pending
             .as_ref()
             .ok_or("no outstanding watch request")?;
+        if now.grant_era < pending.issued_era || now.pool_slot > pending.last_pool_slot {
+            return Err("watch reply outside its validity window".into());
+        }
         let cap = self.authority.permission(host, REQUEST_COLLECTION, now)?;
         let approved = self.authority.collection_message(&cap, &pending.pin);
         if cap != pending.cap
