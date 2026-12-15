@@ -618,6 +618,7 @@ mod tests {
                     p.zk_proof_bytes(), transcript.receipt.request_receipt.byte_len(),
                     transcript.receipt.response_receipt.byte_len());
             }
+            host.set_anchor(AnchorView { root_era: 1, now_era: 1 });
             let before = host.export_checkpoint().unwrap();
             assert!(BushelHost::restore_checkpoint(&unconfigured, &before.0, &before.1).is_err());
             assert!(BushelHost::restore_checkpoint(&no_gate, &before.0, &before.1).is_err());
@@ -635,6 +636,7 @@ mod tests {
             let new_bind = Some(next.action_digest());
             let replay = authorize(&host, next, new_bind, 0x46);
             assert_eq!(host.submit(&replay).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::DischargeReplayed)));
+            cold::durable(&deployment, &before, &call, &replay);
             cold::check(&deployment, &after, &replay, &host.export_checkpoint().unwrap(), true);
         } else {
             assert!(host.submit(&call).unwrap().accepted().is_some());
