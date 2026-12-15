@@ -45,6 +45,8 @@ use crate::row_bucket::RowBucket;
 use crate::slot_clock::SlotClock;
 use crate::stream_failover::FailoverConfig;
 
+mod packed_tab;
+
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
   bonsai-infer           --gguf FILE --worker HOST:PORT --worker-pubkey HEX114
@@ -71,9 +73,12 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          DPW_WORKER_PUBKEY by default; pass --in-process-dev explicitly for local
                          in-process development). Repeat --standby-worker + --standby-worker-pubkey to
                          enable GrieflessStreamWorkerPool failover across warm standbys with automatic
-                         slashing outbox. Pass --dispute-keypair to sign Ed448 DRGCHN/QAUTH/v1
+                         evidence outbox. Pass --dispute-keypair to sign Ed448 DRGCHN/QAUTH/v1
                          authorizations (291 B), verify Ed448 DRGCHN/SRCPT/v2 WorkerStreamReceipts
-                         (4,135 B), and export evidence JSON on any pre-decrypt sketch rejection.
+                         (4,135 B), and optionally save rejected answers with --dispute-evidence-out.
+                         Direct and standby runs export summaries. Packed DRGPKEV1 bundles support
+                         local review. Opening a bonded case also requires Ed25519 client
+                         authorization and deployment records. A failed sketch alone cannot assign fault.
                          With --in-process-dev, --drive-dispute-court PUBKEY --challenger-keypair KP
                          also opens each rejected projection as a bond-direct Dispute58 case over
                          JSON-RPC (ML-DSA-44 receipt job, OPEN_BOND_DISPUTE on --program-id, court
@@ -81,8 +86,10 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          Pass --packed-gpu R to run every trunk projection as an S4 multi-row packed
                          GPU query (R activation rows per ring) on one pinned worker. With
                          --tab-session FILE (written by open-tab) the worker is paid from that
-                         DRGTAB01 escrow: its PayWord verifier is registered on the worker, every
-                         packed query that passes its pre-decrypt check owes --tab-fee atomic units
+                         DRGTAB01 escrow. --channel and --model-id default to the session's escrow
+                         address and model. Overrides must agree, including --fee with --tab-fee.
+                         Connecting may release advance credit before the first answer. Every
+                         verified packed query incurs --tab-fee atomic units
                          (default: the escrow's unit price, one tick per query), each release is
                          covered by FILE before its DTIK0001 tick is sent (one write of FILE covers
                          the next --tab-sync-lease ticks, default 16, maximum 16; FILE stores the
@@ -199,10 +206,10 @@ fn default_bonsai_prompt(model: &BonsaiGgufModel) -> Vec<u32> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BonsaiDisputeCliOpts {
     keypair_path: PathBuf,
-    channel: [u8; 32],
-    model_id: u64,
+    channel: Option<[u8; 32]>,
+    model_id: Option<u64>,
     min_slot: u64,
-    fee: u64,
+    fee: Option<u64>,
     evidence_out: Option<PathBuf>,
     drive: Option<BonsaiDriveDisputeCliOpts>,
 }
@@ -291,7 +298,13 @@ enum MldsaPinSource {
 
 /// The `ML-DSA-44` pin of `operator`'s verified `OperatorNodeIdentity`; an operator without one
 /// is refused.
-fn onchain_mldsa44_pin(rpc_url: &str, program_id: Option<&str>, operator: &str) -> Result<[u8; 32], String> {
+fn onchain_mldsa44_pin(
+    rpc_url: &str,
+    program_id: Option<&str>,
+    operator: &str,
+    worker_pubkey: &[u8; 57],
+    session: Option<&PqTabPayer>,
+) -> Result<[u8; 32], String> {
     use crate::chain::{ChainClient, RpcChainClient};
     use dreggference_sdk::ed448_slash::node_id_pda;
     use dreggference_wire::ed448_slash::OperatorNodeIdentity;
@@ -309,6 +322,12 @@ fn onchain_mldsa44_pin(rpc_url: &str, program_id: Option<&str>, operator: &str) 
         .map_err(|e| e.to_string())?
         .and_then(|d| OperatorNodeIdentity::unpack(&d))
         .ok_or_else(|| format!("operator {operator} has no OperatorNodeIdentity on chain"))?;
+    if id.operator != operator.to_bytes() || id.ed448_pk != *worker_pubkey {
+        return Err("worker Ed448 identity does not match the selected operator".into());
+    }
+    if session.is_some_and(|s| s.open_args().worker_ed448_id != id.operator_id) {
+        return Err("tab names another operator identity or an earlier key generation".into());
+    }
     if id.verified != 1 {
         return Err(format!("operator {operator} has not proven possession of its Ed448 identity"));
     }
@@ -371,9 +390,9 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut manifest_root: Option<[u8; 32]> = None;
     let mut dispute_kp: Option<PathBuf> = None;
     let mut dispute_channel: Option<[u8; 32]> = None;
-    let mut dispute_model_id = 1u64;
+    let mut dispute_model_id = None;
     let mut dispute_min_slot = 0u64;
-    let mut dispute_fee = 0u64;
+    let mut dispute_fee = None;
     let mut dispute_evidence_out: Option<PathBuf> = None;
     let mut drive_dispute_court: Option<String> = None;
     let mut challenger_kp: Option<PathBuf> = None;
@@ -466,15 +485,18 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             }
             "--dispute-keypair" => dispute_kp = Some(PathBuf::from(args.value(&f)?)),
             "--channel" => dispute_channel = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
-            "--model-id" => dispute_model_id = args.parsed(&f)?,
+            "--model-id" => dispute_model_id = Some(args.parsed(&f)?),
             "--min-slot" => dispute_min_slot = args.parsed(&f)?,
-            "--fee" => dispute_fee = args.parsed(&f)?,
+            "--fee" => dispute_fee = Some(args.parsed(&f)?),
             "--dispute-evidence-out" => dispute_evidence_out = Some(PathBuf::from(args.value(&f)?)),
             "--drive-dispute-court" => drive_dispute_court = Some(args.value(&f)?),
             "--challenger-keypair" => challenger_kp = Some(PathBuf::from(args.value(&f)?)),
             "--in-process-dev" => in_process_dev = true,
             "--verify-fp32" => verify_fp32 = true,
             "--verifiable-token" => verifiable_token = true,
+            "--worker-operator" | "--mldsa44-pin" if mldsa44_pin.is_some() => {
+                return Err("choose exactly one primary --worker-operator or --mldsa44-pin".into());
+            }
             "--worker-operator" => mldsa44_pin = Some(MldsaPinSource::OnChain(args.value(&f)?)),
             "--mldsa44-pin" => {
                 mldsa44_pin = Some(MldsaPinSource::Given(hex_decode_fixed::<32>(&args.value(&f)?)?))
@@ -545,7 +567,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let dispute = match dispute_kp {
         Some(keypair_path) => Some(BonsaiDisputeCliOpts {
             keypair_path,
-            channel: dispute_channel.unwrap_or([0u8; 32]),
+            channel: dispute_channel,
             model_id: dispute_model_id,
             min_slot: dispute_min_slot,
             fee: dispute_fee,
@@ -672,11 +694,10 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             if tab_fee == Some(0) {
                 return Err("--tab-fee must be > 0".into());
             }
-            // Paying needs recourse: every paid answer must carry a QAUTH-bound ML-DSA-44 stream
-            // receipt from a worker whose operator's on-chain key can be slashed.
+            // A signed answer can be attributed to the pinned worker. Court admission is separate.
             if !dispute_kp_given {
                 return Err(
-                    "--tab-session pays a worker: pass --dispute-keypair so every paid answer carries a disputable ML-DSA-44 stream receipt".into(),
+                    "--tab-session pays a worker: pass --dispute-keypair so every paid answer carries an authenticated ML-DSA-44 stream receipt".into(),
                 );
             }
             if mldsa44_pin.is_none() {
@@ -1021,7 +1042,8 @@ fn report_tab_settlement(
     let payout = session.claim_voucher_at_open(&voucher).map_err(|e| e.to_string())?;
     let voucher_hex = hex_encode(&voucher.to_wire_bytes());
     if let Some(path) = voucher_out {
-        std::fs::write(path, format!("{voucher_hex}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+        crate::channel::write_private_atomic(path, format!("{voucher_hex}\n").as_bytes())
+            .map_err(|e| format!("{}: {e}", path.display()))?;
     }
     println!(
         "tab | escrow={} unit_price={unit_price} fee_per_query={} ticks_at_start={ticks_at_start} ticks_released={} ticks_sent={} ticks_acked={} blocked_queries={} owed={} remaining={} claim_check_payout={payout}",
@@ -1216,7 +1238,9 @@ fn prepare_packed_dsketch(
 }
 
 fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<(), String> {
-    let opts = parse_bonsai_infer_args(args)?;
+    let mut opts = parse_bonsai_infer_args(args)?;
+    // Resolve the exact paid statement before RPC, model setup, or worker credit.
+    let payment = packed_tab::bind(&mut opts, program_id)?;
     // With a chain configured, a remote worker must answer to an on-chain pin: a client that
     // skipped the check would pay an operator it could never get slashed.
     if opts.mldsa44_pin.is_none() && program_id.is_some() && matches!(opts.mode, BonsaiInferMode::RemoteWorker { .. }) {
@@ -1228,7 +1252,14 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
     let expected_mldsa44_pk_hash = match &opts.mldsa44_pin {
         None => None,
         Some(MldsaPinSource::Given(pin)) => Some(*pin),
-        Some(MldsaPinSource::OnChain(operator)) => Some(onchain_mldsa44_pin(rpc_url, program_id, operator)?),
+        Some(MldsaPinSource::OnChain(operator)) => {
+            let BonsaiInferMode::RemoteWorker { worker_pubkey, .. } = &opts.mode else {
+                return Err("--worker-operator requires a remote worker".into());
+            };
+            Some(onchain_mldsa44_pin(
+                rpc_url, program_id, operator, worker_pubkey, payment.as_ref().map(|(s, _)| s),
+            )?)
+        }
     };
     let model = BonsaiGgufModel::load(&opts.gguf, true).map_err(|e| e.to_string())?;
     let prompt = opts.tokens.unwrap_or_else(|| default_bonsai_prompt(&model));
@@ -1259,9 +1290,9 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     let client_sk = ed448_signing_key(&d.keypair_path)?;
                     Some((
                         WorkerEd448AuthConfig {
-                            channel: d.channel,
-                            model_id: d.model_id,
-                            fee_per_query: d.fee,
+                            channel: d.channel.unwrap_or_default(),
+                            model_id: d.model_id.unwrap_or(1),
+                            fee_per_query: d.fee.unwrap_or_default(),
                             client_sk,
                             current_slot: d.min_slot,
                             max_slot_skew: 64,
@@ -1296,33 +1327,15 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 };
                 let prestage_next_session =
                     opts.mtp_tokens.is_some() || prompt.len() + opts.max_new > packed_rows;
-                // The tab session is read first: a QAUTH must bind the fee the tab pays, or the
-                // worker refuses the query.
-                let tab_session = match &opts.tab {
-                    Some(tab) => Some(PqTabPayer::resume(&tab.session).map_err(|e| e.to_string())?),
-                    None => None,
-                };
-                let tab_fee = opts.tab.as_ref().zip(tab_session.as_ref()).map(|(tab, session)| {
-                    tab.fee_per_query.unwrap_or(session.open_args().unit_price)
-                });
                 let evidence_out = worker_auth_cfg.as_ref().and_then(|(_, ev)| ev.clone());
-                let qauth = match (worker_auth_cfg, tab_fee) {
-                    (Some((w, _)), Some(fee)) if w.fee_per_query != 0 && w.fee_per_query != fee => {
-                        return Err(format!(
-                            "--fee {} differs from the {fee} per query the tab pays; a QAUTH must bind the fee the worker is paid",
-                            w.fee_per_query
-                        ));
-                    }
-                    (Some((w, _)), fee) => Some(DpwPackedQAuthConfig {
-                        channel: w.channel,
-                        model_id: w.model_id,
-                        fee_per_query: fee.unwrap_or(w.fee_per_query),
-                        client_ed448_sk: w.client_sk,
-                        current_slot: w.current_slot,
-                        max_slot_skew: w.max_slot_skew,
-                    }),
-                    (None, _) => None,
-                };
+                let qauth = worker_auth_cfg.map(|(w, _)| DpwPackedQAuthConfig {
+                    channel: w.channel,
+                    model_id: w.model_id,
+                    fee_per_query: w.fee_per_query,
+                    client_ed448_sk: w.client_sk,
+                    current_slot: w.current_slot,
+                    max_slot_skew: w.max_slot_skew,
+                });
                 let packed_cfg = DpwPackedGpuConfig {
                     params: opts.run_cfg.stream_params(),
                     crs_seed: opts.run_cfg.crs_seed,
@@ -1363,7 +1376,15 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     _ => {}
                 }
                 let mut ticks_at_start = 0u32;
-                if let (Some(tab), Some(session), Some(fee)) = (&opts.tab, tab_session, tab_fee) {
+                if let (Some(tab), Some((session, fee))) = (&opts.tab, payment) {
+                    let open = session.open_args();
+                    if slot_clock.maybe_refresh() >= open.expiry_slot {
+                        return Err("tab expired before attaching the worker".into());
+                    }
+                    eprintln!(
+                        "tab | escrow={} model={} query_fee={fee} unit_price={} remaining={} worker may request advance credit before first answer",
+                        session.tab(), open.model_id, open.unit_price, session.remaining_budget(),
+                    );
                     ticks_at_start = session.released_ticks();
                     let session = match tab.window {
                         Some((ticks, ms)) => session.with_release_window(ticks, std::time::Duration::from_millis(ms))
@@ -1491,7 +1512,7 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 for sb in &standbys {
                     let pin = match &sb.mldsa44_pin {
                         MldsaPinSource::Given(pin) => *pin,
-                        MldsaPinSource::OnChain(operator) => onchain_mldsa44_pin(rpc_url, program_id, operator)?,
+                        MldsaPinSource::OnChain(operator) => onchain_mldsa44_pin(rpc_url, program_id, operator, &sb.worker_pubkey, None)?,
                     };
                     workers.push(
                         TcpDarkPouwStreamWorker::connect_pinned(
@@ -1593,9 +1614,9 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                     let client_sk = signing_key(&d.keypair_path.to_string_lossy())?;
                     Some((
                         StreamDisputeConfig {
-                            channel: d.channel,
-                            model_id: d.model_id,
-                            fee_per_query: d.fee,
+                            channel: d.channel.unwrap_or_default(),
+                            model_id: d.model_id.unwrap_or(1),
+                            fee_per_query: d.fee.unwrap_or_default(),
                             client_sk,
                             current_slot: d.min_slot,
                             max_slot_skew: 64,
@@ -2170,6 +2191,8 @@ mod tests {
         ])
         .expect("paid packed GPU run");
         // Fable #4: paying without recourse is refused (no QAUTH, or no operator ML-DSA-44 pin).
+        assert!(packed(&["--worker-operator", "operator", "--mldsa44-pin", &pin_hex])
+            .unwrap_err().contains("exactly one"));
         let no_qauth = packed(&["--packed-gpu", "8", "--tab-session", "tab.session", "--mldsa44-pin", &pin_hex]);
         assert!(no_qauth.unwrap_err().contains("--dispute-keypair"));
         let no_pin = packed(&["--packed-gpu", "8", "--tab-session", "tab.session", "--dispute-keypair", "client.ed448"]);
@@ -2265,10 +2288,10 @@ mod tests {
             with_d58.dispute,
             Some(BonsaiDisputeCliOpts {
                 keypair_path: PathBuf::from("client.json"),
-                channel: [0xAA; 32],
-                model_id: 7,
+                channel: Some([0xAA; 32]),
+                model_id: Some(7),
                 min_slot: 12345,
-                fee: 500,
+                fee: Some(500),
                 evidence_out: Some(PathBuf::from("ev.json")),
                 drive: None,
             })
