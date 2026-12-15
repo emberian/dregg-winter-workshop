@@ -159,6 +159,25 @@ that an independently reopened browser can find its invoice and withdraw
 staging and vault writes. See the [build instructions and cost breakdown](../../docs/notes/joined-row.md).
 The relay uses a scoped native test executable to expand public proof data.
 
+### Settle an atomic private quote on local Osaka
+
+Use the same Lean artifacts and row verifier as above. Build the local
+test token if its Foundry artifact is absent, then run the two-wallet check.
+
+```sh
+(cd ../evm && forge build --offline --use 0.8.30 -j2 test/DreggFiTestHelpers.sol)
+DSIG_THREADS=2 CARGO_BUILD_JOBS=2 node scripts/evm-check.mjs --rfq
+```
+
+The [quote rehearsal](../../docs/notes/settlement-rfq.md) trades ETH for
+units of a mock ERC20. Two independent browser wallets agree on an expiry
+and verify their expected invoice commitments before proving. One call
+settles both completed legs and publishes the new root. Reopened wallets
+withdraw the proceeds and each party's change. The test includes rejection
+of expired, incomplete and already spent pairs. The test conductor holds
+the invoice records and simulated identity inputs. This exercise uses no
+live assets, external RFQ service or production passkey provider.
+
 ### Recover an Ethereum target fill
 
 The fixture uses **synthetic Solana terms** and funds the Ethereum side
