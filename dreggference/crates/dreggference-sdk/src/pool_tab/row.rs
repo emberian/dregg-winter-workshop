@@ -304,6 +304,20 @@ pub struct RowVault {
     pub genesis: [u8; 32],
     pub schedule: Schedule,
 }
+/// Authenticated immutable prefix. The record key uses the *first* index
+/// of the last publication, which can append one or three leaves.
+pub struct RowSnapshot {
+    pub leaves: Vec<u8>,
+    pub root: [u8; 32],
+    pub first: u64,
+}
+
+impl RowSnapshot {
+    pub fn next(&self) -> u64 {
+        (self.leaves.len() / 32) as u64
+    }
+}
+
 impl RowVault {
     pub fn address(&self) -> Address {
         Address::find_program_address(
@@ -326,6 +340,12 @@ impl RowVault {
     pub fn record(&self, first: u64) -> Address {
         self.derive(v::RECORD, &first.to_le_bytes())
     }
+    /// Read the marker from an independently authenticated, current
+    /// bank. A known historical root alone does not establish unspentness.
+    pub fn spent_marker(&self, nullifier: &[u8; 32]) -> Address {
+        self.derive(v::SPENT, nullifier)
+    }
+
     /// Restore the committed prefix from public accounts, even after
     /// all proof stages have been reclaimed. Read the pool first to
     /// pin a consistent append count. A concurrent append is harmless.
@@ -333,8 +353,18 @@ impl RowVault {
     pub fn history(
         &self,
         max_leaves: usize,
-        mut read: impl FnMut(Address) -> Option<(Address, Vec<u8>)>,
+        read: impl FnMut(Address) -> Option<(Address, Vec<u8>)>,
     ) -> Option<Vec<u8>> {
+        self.snapshot(max_leaves, read).map(|s| s.leaves)
+    }
+
+    /// Return the authenticated publication key and root alongside the
+    /// prefix. No mutable proof stage or retained sender state is needed.
+    pub fn snapshot(
+        &self,
+        max_leaves: usize,
+        mut read: impl FnMut(Address) -> Option<(Address, Vec<u8>)>,
+    ) -> Option<RowSnapshot> {
         let address = self.address();
         let (owner, pool) = read(address)?;
         if owner != self.verifier
@@ -349,14 +379,16 @@ impl RowVault {
             pool[v::COUNT..v::COUNT + 8].try_into().ok()?,
         ))
         .ok()?;
-        if count > max_leaves {
+        if count == 0 || count > max_leaves {
             return None;
         }
         let mut prefix = Vec::new();
         prefix.try_reserve_exact(count.checked_mul(32)?).ok()?;
         let mut tree = [0u8; v::POOL_LEN];
+        let mut first = 0;
+        let mut root = [0; 32];
         while prefix.len() / 32 < count {
-            let first = (prefix.len() / 32) as u64;
+            first = (prefix.len() / 32) as u64;
             let (owner, data) = read(self.record(first))?;
             if owner != self.verifier
                 || !matches!(data.len(), v::DEPOSIT_LEN | v::SPEND_LEN)
@@ -366,7 +398,9 @@ impl RowVault {
             {
                 return None;
             }
-            let mut root = [0; 32];
+            if (data.len() - v::LEAVES) / 32 > count - prefix.len() / 32 {
+                return None;
+            }
             for leaf in data[v::LEAVES..].as_chunks::<32>().0 {
                 root = v::append(&HostKeccak256, &mut tree, *leaf)?;
                 prefix.extend_from_slice(leaf);
@@ -375,7 +409,13 @@ impl RowVault {
                 return None;
             }
         }
-        (prefix.len() / 32 == count && pool[v::FRONTIER..] == tree[v::FRONTIER..]).then_some(prefix)
+        (prefix.len() / 32 == count && pool[v::FRONTIER..] == tree[v::FRONTIER..]).then_some(
+            RowSnapshot {
+                leaves: prefix,
+                root,
+                first,
+            },
+        )
     }
 
     pub fn deposit(
@@ -479,8 +519,8 @@ impl RowVault {
                 AccountMeta::new_readonly(stage.address, false),
                 AccountMeta::new_readonly(self.record(known), false),
                 AccountMeta::new(self.record(next), false),
-                AccountMeta::new(self.derive(v::SPENT, &io[64..96]), false),
-                AccountMeta::new(self.derive(v::SPENT, &io[96..128]), false),
+                AccountMeta::new(self.spent_marker(io[64..96].try_into().ok()?), false),
+                AccountMeta::new(self.spent_marker(io[96..128].try_into().ok()?), false),
                 AccountMeta::new(destination, false),
                 AccountMeta::new_readonly(system_program::ID, false),
             ],

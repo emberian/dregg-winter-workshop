@@ -80,6 +80,10 @@ pub mod ix {
     /// `relayer_fee` to the bound relayer and `public_withdraw_amount` to the bound recipient, and
     /// emits the `DRGDISC2` discovery event.
     pub const EXECUTE_POOL5_JOINSPLIT: u8 = 103;
+    /// Execute two independently staged, mutually bound private JoinSplits.
+    /// Body: inclusive expiry slot (LE64), followed by two canonical
+    /// ExecutePool5JoinSplitArgs bodies in negotiated order.
+    pub const EXECUTE_POOL5_RFQ: u8 = 115;
 }
 
 /// Top-level opcode constant alias for `SETTLE_OR_REFUND_POOL5_PAYWORD` (`102`).
@@ -224,6 +228,11 @@ pub mod accounts {
     pub const JOINSPLIT_RECIPIENT_TOK: usize = 11;
     pub const JOINSPLIT_RELAYER_TOK: usize = 12;
     pub const JOINSPLIT_TOKEN_PROG: usize = 13;
+
+    // EXECUTE_POOL5_RFQ: [writer(s,w), stage_a(w), stage_b(w), pool(w),
+    // nf_a0(w), nf_a1(w), nf_b0(w), nf_b1(w), verifier(ro), system(ro)].
+    // No vault or token account participates in an entirely private transfer.
+    pub const RFQ_SYSTEM: usize = 9;
 }
 
 /// Ephemeral flash-fill lock PDA discriminator (`8 B`).

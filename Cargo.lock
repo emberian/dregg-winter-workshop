@@ -128,6 +128,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aikwua-telemetry"
+version = "0.1.0"
+dependencies = [
+ "dsig-field",
+ "dsig-piop",
+ "dsig-realcrypto",
+ "dsig-whir",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1725,6 +1735,7 @@ dependencies = [
 name = "dreggference-node"
 version = "0.1.0"
 dependencies = [
+ "aikwua-telemetry",
  "base64 0.22.1",
  "bincode",
  "blake3",

@@ -245,7 +245,16 @@ fn put_spec(w: &mut WireWriter, spec: &ToolCallSpec) -> Result<(), String> {
             if https.json_path.len() > MAX_JSON_SEGMENTS {
                 return Err("JSON path exceeds wire limit".into());
             }
-            w.u8(3);
+            // Distinct framing keeps an absent template from consuming the
+            // first field of the continuation following the tool spec.
+            if let Some(t) = &https.request_template {
+                if t.slots.len() > t.body.len() || t.body.len() > MAX_WIRE_BYTES {
+                    return Err("invalid request template length".into());
+                }
+                w.u8(5);
+            } else {
+                w.u8(3);
+            }
             w.u8(https.committee.threshold() as u8);
             w.u8(https.committee.size() as u8);
             for seat in https.committee.seats() {
@@ -295,7 +304,7 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
             max_result_len: r.u32()?,
             profile: get_profile(r)?,
         }),
-        3 => {
+        kind @ (3 | 5) => {
             let threshold = usize::from(r.u8()?);
             let n = usize::from(r.u8()?);
             let mut seats = Vec::with_capacity(n);
@@ -329,6 +338,18 @@ fn get_spec(r: &mut WireReader<'_>) -> Result<ToolCallSpec, WireError> {
                 committee, group_policy, sni_hostname, min_timestamp, max_timestamp,
                 request_commitment, json_path, require_peek_resistant: r.flag()?,
                 max_result_len: r.u32()?, profile: get_profile(r)?,
+                request_template: if kind == 5 {
+                    let body = bytes64(r)?;
+                    let n = r.usize()?;
+                    if n > body.len() {
+                        return Err(WireError::Limit("request template slots"));
+                    }
+                    let slots = r.take(n * 2)?.chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+                    Some(crate::zktls_oracle::PqTlsnJsonTemplate { body, slots })
+                } else {
+                    None
+                },
             })
         }
         4 => ToolCallSpec::ModelReceipt {

@@ -15,6 +15,7 @@ run one of the following.
 ```sh
 scripts/check-solana-rows
 scripts/check-solana-rows --standard128
+scripts/check-solana-rows --invoice
 ```
 
 The script reuses the browser WASM when available. Rebuild it with
@@ -23,8 +24,11 @@ predates row proving. Set `DSIG_SOLANA_SBF_SO` to an absolute path to
 reuse an existing `row-verifier` build. The feature is opt-in. The
 ordinary slab program has no native row custody instructions.
 
-The [browser fixture](../../dreggference/web/scripts/solana-rows.mjs)
-uses test PRFs, fixed amounts, salts and leaf positions. No live RPC,
+The [invoice route](solana-invoice.md) uses fresh salts and scans for
+spendable leaves after a concurrent append. The original
+[browser fixture](../../dreggference/web/scripts/solana-rows.mjs)
+uses test PRFs, fixed amounts, funded note salts and leaf positions.
+Both use fresh dummy input and empty output salts. No live RPC,
 wallet, deployment or remote finality service participates. Each proof
 starts in a fresh Chrome process. The [SDK test](../../dreggference/crates/dreggference-sdk/tests/row_stage.rs)
 reads commitments from published program accounts and reconstructs paths

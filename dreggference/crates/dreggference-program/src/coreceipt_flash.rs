@@ -1500,6 +1500,81 @@ pub(crate) fn execute_pool5_joinsplit(
     Ok(())
 }
 
+/// Private effects shared by a single transfer, ordered batch and RFQ.
+/// Asset debits, where authorized, are handled separately by apply_joinsplit.
+#[inline(never)]
+fn mark_and_append(
+    program_id: &Address,
+    writer: &AccountView,
+    pool: &mut AccountView,
+    markers: [&mut AccountView; 2],
+    meta: &Pool5Meta,
+    args: &ExecutePool5JoinSplitArgs,
+) -> Result<u32, ProgramError> {
+    let slot = Clock::get()?.slot;
+    let [nf0, nf1] = markers;
+    create_pool5_nullifier(program_id, writer, nf0, &meta.pool_id, &args.nf0, slot)?;
+    create_pool5_nullifier(program_id, writer, nf1, &meta.pool_id, &args.nf1, slot)?;
+    let first = insert_pool5_leaf(pool, args.cm_out0)?;
+    insert_pool5_leaf(pool, args.cm_out1)?;
+    Ok(first)
+}
+
+/// Opcode 115. A writer sponsors two separate public proof uploads.
+/// Both statements are bound to the same ordered quote, with no public
+/// outflow. Only the wallets know the agreed assets and quantities.
+#[inline(never)]
+pub(crate) fn execute_pool5_rfq(
+    program_id: &Address,
+    accounts: &mut [AccountView],
+    body: &[u8],
+) -> ProgramResult {
+    use dreggference_wire::pool5_joinsplit::rfq;
+    let [writer, sa, sb, pool, a0, a1, b0, b1, verifier, _system] = accounts else {
+        return Err(ProgramError::NotEnoughAccountKeys);
+    };
+    let invalid = || err(DreggError::InvalidInstruction);
+    let width = ExecutePool5JoinSplitArgs::BODY_LEN;
+    if body.len() != 8 + 2 * width || sa.address() == sb.address() {
+        return Err(invalid());
+    }
+    let expiry = u64::from_le_bytes(body[..8].try_into().map_err(|_| invalid())?);
+    if Clock::get()?.slot > expiry {
+        return Err(err(DreggError::ReceiptExpiredOrSkewed));
+    }
+    let a = ExecutePool5JoinSplitArgs::decode(&body[8..8 + width]).ok_or_else(invalid)?;
+    let b = ExecutePool5JoinSplitArgs::decode(&body[8 + width..]).ok_or_else(invalid)?;
+    let capsules = [rfq::capsule(&a).ok_or_else(invalid)?, rfq::capsule(&b).ok_or_else(invalid)?];
+    if a.nf0 == b.nf0 || a.nf0 == b.nf1 || a.nf1 == b.nf0 || a.nf1 == b.nf1 {
+        return Err(perr(Pool5Error::DuplicateNullifier));
+    }
+    // Check both roots against the same pre-state. Even a boundary
+    // eviction during the first append must not change either decision.
+    let meta = load_pool5_meta(pool, program_id, Some(&a.pool_root))?;
+    if a.pool_root != b.pool_root {
+        let bytes = pool.try_borrow()?;
+        let state = Pool5State::load(&*bytes).ok_or(err(DreggError::Pool5Invalid))?;
+        if !state.is_known_root(&b.pool_root) {
+            return Err(perr(Pool5Error::UnknownRoot));
+        }
+    }
+    let quote = rfq::quote(&meta.pool_scope, expiry, &capsules).ok_or_else(invalid)?;
+    for (leg, stage) in [(&a, &*sa), (&b, &*sb)] {
+        let stmt = rfq::statement(&meta.pool_scope, &quote, leg).ok_or_else(invalid)?;
+        consume_pool5_receipt(
+            writer, stage, verifier, &meta.verifier_program, &meta.joinsplit_vk_digest,
+            &stmt.statements_root(), meta.min_security_tier,
+        )?;
+    }
+    let first = mark_and_append(program_id, writer, pool, [a0, a1], &meta, &a)?;
+    let second = mark_and_append(program_id, writer, pool, [b0, b1], &meta, &b)?;
+    // Only emit after both applications succeeded. No private mint or
+    // amount is used to select a vault, and all liabilities are unchanged.
+    emit_joinsplit_discovery(&a, first);
+    emit_joinsplit_discovery(&b, second);
+    Ok(())
+}
+
 #[inline(never)]
 fn apply_joinsplit(
     program_id: &Address, accounts: &mut [AccountView], meta: &Pool5Meta,
@@ -1507,30 +1582,12 @@ fn apply_joinsplit(
 ) -> ProgramResult {
     let recipient_key = *accounts[acc::JOINSPLIT_RECIPIENT].address().as_array();
     let relayer_key = *accounts[acc::JOINSPLIT_RELAYER].address().as_array();
-    let slot = Clock::get()?.slot;
-    {
-        let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_NF0);
-        let (nf0_s, nf1_rest) = right.split_at_mut(1);
-        create_pool5_nullifier(
-            program_id,
-            &left[acc::JOINSPLIT_RELAYER],
-            &mut nf0_s[0],
-            &meta.pool_id,
-            &args.nf0,
-            slot,
-        )?;
-        create_pool5_nullifier(
-            program_id,
-            &left[acc::JOINSPLIT_RELAYER],
-            &mut nf1_rest[0],
-            &meta.pool_id,
-            &args.nf1,
-            slot,
-        )?;
-    }
-
-    let leaf_idx0 = insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out0)?;
-    insert_pool5_leaf(&mut accounts[acc::JOINSPLIT_POOL5], args.cm_out1)?;
+    let (left, right) = accounts.split_at_mut(acc::JOINSPLIT_NF0);
+    let (head, rest) = left.split_at_mut(acc::JOINSPLIT_POOL5);
+    let [nf0, nf1, ..] = right else { return Err(ProgramError::NotEnoughAccountKeys) };
+    let leaf_idx0 = mark_and_append(
+        program_id, &head[acc::JOINSPLIT_RELAYER], &mut rest[0], [nf0, nf1], meta, args,
+    )?;
 
     if args.relayer_fee != 0 || args.public_withdraw_amount != 0 {
         if spl {

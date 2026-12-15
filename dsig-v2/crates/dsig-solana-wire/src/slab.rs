@@ -552,6 +552,12 @@ fn ws_dp_off<F: SlabExt>() -> usize {
 
 const _: () = {
     // Everyday80 layout assertions.
+    // With Shout disabled, the prefix through inner final fits even at
+    // maximum public I/O. Ring switch starts after all scratch is released.
+    let prefix = PROOF_HEADER_BYTES + MAX_BATCH_COUNT * (2 + 10 * 64);
+    let outer = 3 * (6 + MAX_ROW_VARS_TOTAL + 1) + 3;
+    let inner = 2 * (6 + MAX_WORD_VARS_TOTAL + 1) + 3;
+    assert!(prefix + (outer + inner) * EXT3_BYTES <= STAGE_COMPACT_HEAD);
     assert!(TierE80::ST_ZK_G_EVAL + EXT3_BYTES <= STAGE_STATE_BYTES);
     assert!(TierE80::SCR_SMALL_BYTES + 2 * 512 * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
     assert!(TierE80::SCR_SMALL_BYTES + (512 + TBL_SHOUT_R_T_ENTRY + 8) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
@@ -1263,15 +1269,39 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
     let proof_len = rd_u32(stage, STAGE_PROOF_LEN) as usize;
     let tailed = vk.wprg.needs_scratch_tail();
     let tail_need = vk.wprg.scratch_tail_bytes_for_tier(L::TIER);
-    if stage.len() < L::PAYLOAD_OFF + proof_len + tail_need {
-        return Err(ERR_PROOF_FORMAT);
-    }
+    let step = stage[STAGE_CRANK_STEP];
+    let layout = stage[STAGE_LAYOUT];
+    let proof_len = if layout == 0 {
+        if stage.len() < L::PAYLOAD_OFF + proof_len + tail_need {
+            return Err(ERR_PROOF_FORMAT);
+        }
+        proof_len
+    } else {
+        let tail_need = compact_tail_len(vk);
+        // Before ring switch the split determines the location of live scratch.
+        // After it we read only the contiguous upload. Require the entire proof
+        // for the tree passes and final cursor equality, including trailing bytes.
+        let size = compact_size(stage[STAGE_TIER], layout, proof_len, tail_need)
+            .ok_or(ERR_PROOF_FORMAT)?;
+        let written = rd_u32(stage, STAGE_WRITTEN) as usize;
+        if stage.len() < size || stage_tail_len(stage) != tail_need
+            || vk.shout.enabled()
+            || written < STAGE_COMPACT_HEAD
+            || written > compact_write_limit(stage).ok_or(ERR_PROOF_FORMAT)?
+        {
+            return Err(ERR_PROOF_FORMAT);
+        }
+        match step {
+            STEP_TREE0_LEAVES..=STEP_DONE if written != proof_len => return Err(ERR_INCOMPLETE_UPLOAD),
+            STEP_RING_SWITCH..=STEP_DONE => written,
+            _ => compact_head(layout).ok_or(ERR_PROOF_FORMAT)?,
+        }
+    };
     let row_chunk = match (row_chunk, tailed) {
         (0, false) => L::DEFAULT_ROW_CHUNK_VAL,
         (0, true) => L::DEFAULT_TAIL_ROW_CHUNK_VAL,
         (n, _) => n,
     };
-    let step = stage[STAGE_CRANK_STEP];
     stage[STAGE_PHASE] = PHASE_VERIFYING;
 
     match step {
@@ -1381,7 +1411,14 @@ fn split_stage<L: TierLayout>(
     let (head_state, scratch) = head_state_scr.split_at_mut(L::SCRATCH_OFF);
     let (header, state_buf) = head_state.split_at_mut(STAGE_STATE_OFF);
     let (proof, tail) = proof_full.split_at_mut(proof_len);
-    (header, state_buf, scratch, &*proof, tail)
+    // A roomy head can still be uploading when verification starts. Never expose
+    // unreceived bytes (including zero-filled account storage) to a proof reader.
+    let visible = if header[STAGE_LAYOUT] == 0 {
+        proof_len
+    } else {
+        proof_len.min(rd_u32(header, STAGE_WRITTEN) as usize)
+    };
+    (header, state_buf, scratch, &proof[..visible], tail)
 }
 
 #[inline(always)]
@@ -1391,9 +1428,7 @@ fn split_tables<'a, L: TierLayout>(
     tail: &'a mut [u8],
 ) -> Result<(&'a mut [u8], &'a mut [u8]), u32> {
     if vk.wprg.needs_scratch_tail() {
-        if tail.len() < vk.wprg.scratch_tail_bytes_for_tier(L::TIER) {
-            return Err(ERR_PROOF_FORMAT);
-        }
+        // verify_crank_step_tier checked the layout-specific reservation.
         Ok((scratch, tail))
     } else {
         Ok(scratch.split_at_mut(L::SCR_SMALL_BYTES))
@@ -1801,7 +1836,9 @@ fn public_targets<F: SlabExt>(blocks: &[u8], count: usize, eta_pub: F, eta_batch
 }
 
 #[inline(never)]
-fn public_weights<F: SlabExt>(blocks: &[u8], rho_batch: &[F], eta_pub: F, eta_batch: F, words: &[u8]) -> F {
+fn public_weights<F: SlabExt>(
+    blocks: &[u8], rho_batch: &[F], eta_pub: F, eta_batch: F, words: WordWeights<'_>,
+) -> F {
     let count = 1 << rho_batch.len();
     let starts = public_starts(blocks, count);
     let first = rd_u16(blocks, 0) as usize;
@@ -1817,7 +1854,7 @@ fn public_weights<F: SlabExt>(blocks: &[u8], rho_batch: &[F], eta_pub: F, eta_ba
             if !v.is_zero() {
                 v = F::pre_mul_apply(&mul, v);
             }
-            v ^= F::read_le(words, w * F::BYTES);
+            v ^= words.at::<F>(w);
         }
         v
     };
@@ -1962,6 +1999,18 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
         }
         (TILE_BITS, &mut small[WORD_HIGH * L::F::BYTES..])
     } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() && L::TIER == TIER_EVERYDAY80 {
+        if cursor == 0 && header[STAGE_LAYOUT] != 0 {
+            fill_eq_in_scratch(small, RUN_LOW_CACHE * L::F::BYTES, &rho_w[..RUN_TILE_BITS]);
+            if sparse_words(vk) {
+                // At most 2^10 high entries. Clear every cache tag and all
+                // buckets before switching from expansion to the flat scan.
+                fill_eq_in_scratch(small, RUN_HIGH * L::F::BYTES, &rho_w[RUN_TILE_BITS..wv_s]);
+                let lo = tbl_eq_rho_w::<L::F>(vk);
+                tbl[lo..stage_tail_len(header)].fill(0);
+                header[STAGE_CRANK_STEP] = STEP_WPRG_WEIGHTS;
+                return Ok(());
+            }
+        }
         (RUN_TILE_BITS, &mut small[RUN_HIGH * L::F::BYTES..])
     } else {
         (TILE_BITS, &mut small[..0])
@@ -2236,13 +2285,18 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
     let rho_w_off = tbl_eq_rho_w::<L::F>(vk);
-    let bk_off = tbl_buckets::<L::F>(vk);
+    let sparse = header[STAGE_LAYOUT] != 0 && sparse_words(vk);
+    let bk_off = if sparse {
+        rho_w_off + SPARSE_WORD_ENTRIES * L::F::BYTES
+    } else {
+        tbl_buckets::<L::F>(vk)
+    };
     let row_end = (row_cursor + row_chunk).min(vk.wprg.num_and_rows);
 
     let tiles = if tiled::<L>(vk) { &small[..] } else { &[][..] };
     let mut i = row_cursor;
     while i < row_end {
-        if i + 5 <= row_end && chi_cycle(vk, i) {
+        if !sparse && i + 5 <= row_end && chi_cycle(vk, i) {
             let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
             let first = i;
             let start = rd_u32(vk.wprg.side_terms(i, 2), 0) as usize;
@@ -2277,7 +2331,11 @@ fn crank_wprg_weights_bucketed<L: TierLayout>(
                     continue;
                 };
                 let slot = (side * 512 + (t[4] as usize) * 64 + amt as usize) as u16;
-                let eq_w = L::F::read_le(tbl, rho_w_off + w * L::F::BYTES);
+                let eq_w = if sparse {
+                    cached_word::<L::F>(small, tbl, rho_w_off, w)
+                } else {
+                    L::F::read_le(tbl, rho_w_off + w * L::F::BYTES)
+                };
                 let mut k = 0usize;
                 while k < n && keys[k] != slot {
                     k += 1;
@@ -2326,7 +2384,11 @@ fn crank_weight_fold<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
     let mut slot = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
-    let bk_off = tbl_buckets::<L::F>(vk);
+    let bk_off = if header[STAGE_LAYOUT] == 0 {
+        tbl_buckets::<L::F>(vk)
+    } else {
+        stage_tail_len(header) - WEIGHT_BUCKETS * L::F::BYTES
+    };
 
     let gamma_word = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
     let pre_gamma = gamma_word.pre_mul();
@@ -2659,11 +2721,12 @@ fn crank_slir_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len:
     Ok(())
 }
 
-// The flat evaluator has finished with its row table. Reuse that space
-// for affine word selectors, template / instance equality and the rotation
-// kernel. No new stage bytes. These offsets are in field elements.
+// Affine selectors, template / instance equality and the rotation kernel
+// reuse the old row table (or the final 512 slots in compact layouts).
+// Offsets below are in field elements.
 const RUN_HIGH: usize = 128; // in small, after the two live bit tables
 const RUN_TILE_BITS: usize = 4;
+const RUN_LOW_CACHE: usize = RUN_HIGH + (1 << (MAX_WORD_VARS - RUN_TILE_BITS));
 const RUN_T: usize = 128;
 const RUN_I: usize = RUN_T + 32;
 const RUN_LO: usize = RUN_I + 32;
@@ -2672,8 +2735,47 @@ const RUN_META: usize = RUN_ROT + 64;
 const RUN_A: usize = RUN_META + 1;
 const _: () = {
     assert!(RUN_A + 32 <= 512);
-    assert!((RUN_HIGH + (1 << (MAX_WORD_VARS - RUN_TILE_BITS))) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+    assert!((RUN_LOW_CACHE + (1 << RUN_TILE_BITS)) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+    assert!(WEIGHT_BUCKETS >= 512);
 };
+
+// A compact SLIR pass no longer owns either dense equality table. The high
+// factors already cached for rotation runs and 16 low factors reproduce any
+// public or unstrided word exactly with one extra field multiplication.
+enum WordWeights<'a> {
+    Dense(&'a [u8]),
+    Factored(&'a [u8]),
+}
+
+impl WordWeights<'_> {
+    #[inline(always)]
+    fn at<F: SlabExt>(&self, word: usize) -> F {
+        match self {
+            Self::Dense(table) => F::read_le(table, word * F::BYTES),
+            Self::Factored(small) => {
+                let hi = RUN_HIGH + (word >> RUN_TILE_BITS);
+                let lo = RUN_LOW_CACHE + (word & ((1 << RUN_TILE_BITS) - 1));
+                F::read_le(small, hi * F::BYTES) * F::read_le(small, lo * F::BYTES)
+            }
+        }
+    }
+}
+
+// One direct-mapped line per low byte. Tags are exact one-based word
+// indices (zero denotes empty), so collisions can only cost another product.
+#[inline(never)]
+fn cached_word<F: SlabExt>(small: &[u8], tbl: &mut [u8], base: usize, word: usize) -> F {
+    const _: () = assert!(256 * 32 <= SPARSE_WORD_ENTRIES * EXT3_BYTES);
+    let line = base + (word & 255) * 32;
+    let tag = word as u32 + 1;
+    if rd_u32(tbl, line) == tag {
+        return F::read_le(tbl, line + 8);
+    }
+    let v = WordWeights::Factored(small).at::<F>(word);
+    wr_u32(tbl, line, tag);
+    v.write_le(tbl, line + 8);
+    v
+}
 
 /// Eligibility depends only on frozen, validated structure. All reference
 /// codes name consecutive affine words. A 16-aligned stride preserves the
@@ -2829,6 +2931,15 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
     let t_cur = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, _proof, tail) = split_stage::<L>(stage, proof_len);
     let (small, tbl) = split_tables::<L>(vk, scratch, tail)?;
+    // The compact upload can cover the old eq(row), eq(word) and the front
+    // of the folded buckets. Restrict all SLIR writes to the live suffix.
+    let compact = header[STAGE_LAYOUT] != 0;
+    let tbl = if compact {
+        let end = tbl.len();
+        &mut tbl[end - SLIR_COMPACT_BYTES..end]
+    } else {
+        tbl
+    };
     let b = rd_u32(state_buf, L::ST_SLIR_BLK) as usize;
     let blk = s.block(b).ok_or(ERR_PROOF_FORMAT)?;
     if blk.n_refs > MAX_BLOCK_REFS {
@@ -2975,7 +3086,12 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
             if !unstrided(stride) || c.is_zero() {
                 continue;
             }
-            g ^= c * L::F::read_le(tbl, tbl_eq_rho_w::<L::F>(vk) + off as usize * L::F::BYTES);
+            let words = if compact {
+                WordWeights::Factored(small)
+            } else {
+                WordWeights::Dense(&tbl[tbl_eq_rho_w::<L::F>(vk)..])
+            };
+            g ^= c * words.at::<L::F>(off as usize);
             L::F::ZERO.write_le(tbl, coeff_at(code));
             taken += 1;
         }
@@ -3039,8 +3155,7 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
 fn eval_pub_weights<L: TierLayout>(
     state_buf: &[u8],
     proof: &[u8],
-    tbl: &[u8],
-    rho_w_off: usize,
+    words: WordWeights<'_>,
     batch_count: usize,
     rho_j: &[L::F; 6],
     rho_batch: &[L::F],
@@ -3054,7 +3169,7 @@ fn eval_pub_weights<L: TierLayout>(
     }
     let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
     debug_assert_eq!(batch_count, 1 << rho_batch.len());
-    let pub_w_acc = public_weights(pub_blocks, rho_batch, eta_pub, eta_batch, &tbl[rho_w_off..]);
+    let pub_w_acc = public_weights(pub_blocks, rho_batch, eta_pub, eta_batch, words);
     Ok(beta_pub * eq_eval_f(&tau_j_pub, rho_j) * pub_w_acc)
 }
 
@@ -3126,7 +3241,12 @@ fn crank_inner_final<L: TierLayout>(
         w_shout = eval_shout_weights::<L>(vk, state_buf, small, tbl, rho_w_off, log_b, &rho_j, rho_batch);
     }
 
-    let w_pub = eval_pub_weights::<L>(state_buf, proof, tbl, rho_w_off, batch_count, &rho_j, rho_batch)?;
+    let words = if header[STAGE_LAYOUT] != 0 && vk.n_blocks() > 0 {
+        WordWeights::Factored(small)
+    } else {
+        WordWeights::Dense(&tbl[rho_w_off..])
+    };
+    let w_pub = eval_pub_weights::<L>(state_buf, proof, words, batch_count, &rho_j, rho_batch)?;
 
     let w_total = ((L::F::ONE ^ rho_b) * (w_data_total ^ w_shout ^ w_pub)) ^ (rho_b * w_blind);
     let mask_term = L::F::read_le(state_buf, L::ST_ZK_LAMBDA) * L::F::read_le(state_buf, L::ST_ZK_G_EVAL);
@@ -4079,7 +4199,8 @@ fn public_horner_matches_ragged_and_shared_order() {
                     bp *= beta;
                 }
                 assert_eq!(public_targets(&b[..pos], 1 << log, eta, beta, &table), target);
-                assert_eq!(public_weights(&b[..pos], &rho[..log], eta, beta, &words), weight);
+                let dense = WordWeights::Dense(&words);
+                assert_eq!(public_weights(&b[..pos], &rho[..log], eta, beta, dense), weight);
             }
         }
     }
@@ -4108,7 +4229,7 @@ fn slir_run_selectors_and_rotations_match_dense() {
         }
         assert_eq!(Ext3::read_le(&t, s * EXT3_BYTES), want);
     }
-    let mut small = [0u8; 256 * EXT3_BYTES];
+    let mut small = [0u8; STAGE_SCRATCH_BYTES];
     let mut buf = [0u8; 1024 * EXT3_BYTES];
     let mut cursor = 0;
     while let Some(next) = fill_eq_resumable(
@@ -4124,6 +4245,13 @@ fn slir_run_selectors_and_rotations_match_dense() {
     }
     fill_eq_in_scratch(&mut t, RUN_I * EXT3_BYTES, &x[..3]);
     fill_eq_in_scratch(&mut t, RUN_LO * EXT3_BYTES, &z[..4]);
+    fill_eq_in_scratch(&mut small, RUN_LOW_CACHE * EXT3_BYTES, &z[..RUN_TILE_BITS]);
+    let mut cache = [0u8; SPARSE_WORD_ENTRIES * EXT3_BYTES];
+    for word in (0..957).chain((0..957).rev()) {
+        let dense = Ext3::read_le(&buf, word * EXT3_BYTES);
+        assert_eq!(cached_word::<Ext3>(&small, &mut cache, 0, word), dense);
+        assert_eq!(cached_word::<Ext3>(&small, &mut cache, 0, word), dense);
+    }
     run_selectors::<Ext3>(&mut t, &small, 61, 128, 128, 7, 0);
     for i in 0..61 {
         let mut want = Ext3::ZERO;
@@ -4132,4 +4260,74 @@ fn slir_run_selectors_and_rotations_match_dense() {
         }
         assert_eq!(Ext3::read_le(&t, i * EXT3_BYTES), want);
     }
+}
+
+/// Generate with the dreggference-wire evm_fixtures example, args <dir> b12.
+/// Replay the actual slab to completion, overwriting every released byte at
+/// the earliest allowed step. This exercises more overlap than 4 KiB packets.
+#[test]
+#[ignore = "set COMPACT_FIXTURES to the evm_fixtures b12 output directory"]
+fn compact_banked_d12_retires_only_dead_bytes() {
+    extern crate std;
+    use crate::keccak::{HostKeccak256, sbf_vk_digest};
+    let dir = std::path::PathBuf::from(std::env::var_os("COMPACT_FIXTURES").unwrap());
+    let key = std::fs::read(dir.join("pool5_joinsplit_banked_d12.vk.bin")).unwrap();
+    let proof_hex = std::fs::read_to_string(
+        dir.join("pool5_joinsplit_banked_d12_everyday80.proof.hex"),
+    ).unwrap();
+    let proof: std::vec::Vec<_> = proof_hex.trim().as_bytes().chunks_exact(2)
+        .map(|b| u8::from_str_radix(core::str::from_utf8(b).unwrap(), 16).unwrap())
+        .collect();
+    let vk = VkView::parse(&key).unwrap();
+    assert!(sparse_words(&vk));
+    let h = HostKeccak256;
+    let (log_b, blocks) = parse_batched_pub_io(&proof).unwrap();
+    let root = compute_statements_root(&h, log_b, blocks, vk.wprg.num_words).unwrap();
+    let digest = sbf_vk_digest(&h, &key);
+    let run = |layout: u8, p: &[u8]| -> Result<usize, u32> {
+        let tail = compact_tail_len(&vk);
+        let bytes = compact_size(TIER_EVERYDAY80, layout, p.len(), tail).unwrap();
+        assert_eq!(bytes, STAGE_PAYLOAD_OFF + p.len());
+        let mut s = std::vec![0u8; bytes];
+        s[..8].copy_from_slice(STAGE_MAGIC);
+        s[STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT].copy_from_slice(&digest);
+        s[STAGE_STATEMENTS_ROOT..STAGE_TIER].copy_from_slice(&root);
+        s[STAGE_TIER] = TIER_EVERYDAY80;
+        s[STAGE_PHASE] = PHASE_FROZEN;
+        wr_u16(&mut s, STAGE_BATCH_COUNT, 1 << log_b);
+        wr_u32(&mut s, STAGE_PROOF_LEN, p.len() as u32);
+        wr_u32(&mut s, STAGE_TAIL_LEN, tail as u32);
+        s[STAGE_LAYOUT] = layout;
+        let mut n = 0;
+        let mut eq_steps = 0;
+        for _ in 0..256 {
+            let step = s[STAGE_CRANK_STEP];
+            eq_steps += usize::from(step == STEP_INNER_EQ);
+            let limit = if n == 0 { STAGE_COMPACT_HEAD } else { compact_write_limit(&s).unwrap() };
+            s[STAGE_PAYLOAD_OFF + n..STAGE_PAYLOAD_OFF + limit].copy_from_slice(&p[n..limit]);
+            n = limit;
+            wr_u32(&mut s, STAGE_WRITTEN, n as u32);
+            if step == STEP_TREE0_LEAVES {
+                let mut short = s.clone();
+                wr_u32(&mut short, STAGE_WRITTEN, (n - 1) as u32);
+                assert_eq!(verify_crank_step(&h, &vk, &mut short, 0), Err(ERR_INCOMPLETE_UPLOAD));
+            }
+            let done = verify_crank_step(&h, &vk, &mut s, 0)?;
+            assert!(s[STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + n] == p[..n]);
+            if done {
+                assert_eq!(s[STAGE_PHASE], PHASE_VERIFIED);
+                assert_eq!(rd_u32(&s, STAGE_PROOF_CURSOR) as usize, p.len());
+                return Ok(eq_steps);
+            }
+        }
+        panic!("compact D12 did not finish");
+    };
+    assert_eq!(run(COMPACT_SHARED, &proof), Ok(1));
+    assert_eq!(run(COMPACT_SHARED_ROOMY, &proof), Ok(1));
+    let mut altered = proof.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    assert!(run(COMPACT_SHARED, &altered).is_err());
+    let mut extra = proof;
+    extra.push(0);
+    assert_eq!(run(COMPACT_SHARED_ROOMY, &extra), Err(ERR_PROOF_FORMAT));
 }

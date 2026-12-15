@@ -1,0 +1,345 @@
+//! Signed local native invoice workflow. The Rust fixture plays a private
+//! wallet store, an authenticated local marker reader and the operator.
+//! Only the statement, digest and proof go to the operator.
+use super::*;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+const FEE: u64 = 3_500_000;
+type Invoice = [u8; 137];
+
+// Stand-in for the wallet's private store. Retain just the opening
+// before returning the request, then reload on each cold invocation.
+struct Retained(PathBuf);
+
+impl Retained {
+    fn save(invoice: &Invoice) -> Self {
+        let path = std::env::temp_dir().join(format!("row-invoice-{}", Keypair::new().pubkey()));
+        let mut options = std::fs::File::options();
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.create_new(true).write(true).open(&path).unwrap();
+        file.write_all(invoice).unwrap();
+        file.sync_all().unwrap();
+        Self(path)
+    }
+    fn read(&self) -> Invoice {
+        std::fs::read(&self.0).unwrap().try_into().unwrap()
+    }
+}
+
+impl Drop for Retained {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn decode(s: &str) -> Vec<u8> {
+    assert_eq!(s.len() % 2, 0);
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// Each call opens exactly one wallet, in its own Chrome process. Test
+/// PRF, private opening and public history are transmitted over stdin.
+fn wallet(vm: &LiteSVM, vault: RowVault, request: &str) -> (Option<Vec<u8>>, usize) {
+    let mut child = Command::new("node")
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web"))
+        .args([
+            "scripts/solana-rows.mjs",
+            "invoice",
+            &hex(&vault.scope()),
+            "quarter-everyday",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "ready");
+    writeln!(input, "{request}").unwrap();
+    let mut hits = 0;
+    let out = loop {
+        let line = lines.next().expect("missing wallet reply").unwrap();
+        if let Some(nf) = line.strip_prefix('?') {
+            let key = vault.spent_marker(&decode(nf).try_into().unwrap());
+            let spent = match vm.get_account(&key) {
+                None => false,
+                Some(a) if a.owner == Address::default() && a.data.is_empty() => false,
+                Some(a) => {
+                    assert_eq!(a.owner, vault.verifier);
+                    assert_eq!(a.data, v::SPENT);
+                    true
+                }
+            };
+            hits += usize::from(spent);
+            writeln!(input, "{}", u8::from(spent)).unwrap();
+        } else {
+            let s = line.strip_prefix('!').unwrap();
+            break (s != "unavailable").then(|| decode(s));
+        }
+    };
+    drop(input);
+    assert!(child.wait().unwrap().success());
+    (out, hits)
+}
+
+fn issue(vm: &LiteSVM, vault: RowVault, seed: u8, amount: u64) -> Retained {
+    let (bytes, reads) = wallet(vm, vault, &format!("{seed} {amount}"));
+    assert_eq!(reads, 0);
+    let inv: Invoice = bytes.unwrap().try_into().unwrap();
+    assert_eq!(&inv[..8], b"DRGINV01");
+    assert_eq!(inv[8], profile(vault.schedule));
+    assert_eq!(&inv[9..41], &vault.scope());
+    assert_eq!(&inv[41..49], &amount.to_le_bytes());
+    Retained::save(&inv)
+}
+
+fn order(
+    vm: &LiteSVM,
+    vault: RowVault,
+    owner: u8,
+    invoice: &Retained,
+    payee: Option<&Retained>,
+    to: Address,
+) -> (Option<Vec<u8>>, usize) {
+    let s = vault
+        .snapshot(64, |key| vm.get_account(&key).map(|a| (a.owner, a.data)))
+        .unwrap();
+    let fee = if payee.is_some() { FEE } else { 0 };
+    let (recipient, pin) = payee
+        .map(Retained::read)
+        .map(|x| (hex(&x), hex(&x[105..])))
+        .unwrap_or(("-".into(), "-".into()));
+    wallet(
+        vm,
+        vault,
+        &format!(
+            "{owner} {fee} {} {recipient} {pin} {} {} {}",
+            hex(&invoice.read()),
+            hex(to.as_ref()),
+            hex(&s.root),
+            hex(&s.leaves)
+        ),
+    )
+}
+
+pub(super) fn exercise() {
+    let verifier = Address::new_unique();
+    let vault = RowVault {
+        verifier,
+        genesis: [8; 32],
+        schedule: Schedule::Everyday80,
+    };
+    let mut vm = LiteSVM::new();
+    vm.add_program_from_file(verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
+        .unwrap();
+    let depositor = Keypair::new();
+    let sponsor = Keypair::new();
+    let writer = Keypair::new();
+    let closer = Keypair::new();
+    for (k, x) in [
+        (&depositor, 200_000_000),
+        (&sponsor, 2_000_000_000),
+        (&writer, 10_000_000),
+        (&closer, 30_000_000),
+    ] {
+        vm.airdrop(&k.pubkey(), x).unwrap();
+    }
+    let quote = RowFeeQuote {
+        total: FEE,
+        capital_bps: 200,
+        upload_bps: 600,
+        sponsor: sponsor.pubkey(),
+        writer: writer.pubkey(),
+    };
+    let pot = quote.destination(verifier).unwrap();
+    let bob_exit = Keypair::new().pubkey();
+    let carol_exit = Keypair::new().pubkey();
+    // Each wallet retains its own serialized openings, with no path, index,
+    // placement hint, nullifier, output log or sender-side reference.
+    let alice = issue(&vm, vault, 17, 50_000_000);
+    let bob1 = issue(&vm, vault, 23, 46_500_000);
+    let bob2 = issue(&vm, vault, 23, 46_500_000);
+    let carol = issue(&vm, vault, 37, 43_000_000);
+    assert_ne!(&bob1.read()[105..], &bob2.read()[105..]);
+    let deposit = |i| {
+        let alice = alice.read();
+        vault.deposit(
+            depositor.pubkey(),
+            i,
+            50_000_000,
+            alice[49..81].try_into().unwrap(),
+            alice[81..105].try_into().unwrap(),
+        )
+    };
+    let mut setup = Price::default();
+    send(&mut vm, &depositor, &[deposit(0)], &mut setup);
+    let rent = vm.get_balance(&vault.address()).unwrap() - 50_000_000;
+    let deadline = vm.get_sysvar::<solana_clock::Clock>().slot + 2000;
+    let mut all_nfs = std::collections::BTreeSet::<[u8; 32]>::new();
+    for (leg, (owner, input, output, dest, balance)) in [
+        (17, &alice, Some(&bob1), pot, 96_500_000),
+        (17, &alice, Some(&bob2), pot, 93_000_000),
+        (23, &bob1, Some(&carol), pot, 89_500_000),
+        (23, &bob2, None, bob_exit, 43_000_000),
+        (37, &carol, None, carol_exit, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let snapshot = |vm: &LiteSVM| {
+            vault
+                .snapshot(64, |k| vm.get_account(&k).map(|a| (a.owner, a.data)))
+                .unwrap()
+        };
+        let start = snapshot(&vm);
+        let (raw, hits) = order(&vm, vault, owner, input, output, dest);
+        assert_eq!(hits, usize::from(leg == 1));
+        let raw = raw.unwrap();
+        let statement = v::statement(
+            raw[..352].try_into().unwrap(),
+            raw[352..384].try_into().unwrap(),
+        );
+        assert_eq!(&raw[32..64], &start.root);
+        for nf in raw[64..128].chunks_exact(32) {
+            let nf: [u8; 32] = nf.try_into().unwrap();
+            assert!(all_nfs.insert(nf), "real or dummy nullifier reused");
+            assert!(vm.get_account(&vault.spent_marker(&nf)).is_none());
+        }
+        if let Some(payee) = output {
+            assert_eq!(raw[128..160], payee.read()[105..]);
+        }
+        let stage = RowStage::new(verifier, writer.pubkey(), vault.schedule, &statement)
+            .unwrap()
+            .leased(sponsor.pubkey(), deadline);
+        let lease = stage.lease.unwrap();
+        let reserve = lease.reserve(verifier, writer.pubkey());
+        if leg == 0 {
+            send(
+                &mut vm,
+                &sponsor,
+                &[lease.fund(verifier, writer.pubkey(), 1_500_000_000)],
+                &mut setup,
+            );
+        }
+        if output.is_some() {
+            quote.check(&stage, &statement).unwrap();
+        }
+        let mut cost = Price::default();
+        let role = |vm: &LiteSVM, k: &Keypair| vm.get_balance(&k.pubkey()).unwrap();
+        let capital = role(&vm, &sponsor);
+        let upload = role(&vm, &writer);
+        let finish = role(&vm, &closer);
+        let packets = stage.packets(&statement, &raw[384..], true).unwrap();
+        let uploads = packets.len();
+        for packet in packets {
+            send(&mut vm, &writer, &packet, &mut cost);
+        }
+        // The writer is done. A fresh payer needs just the public account
+        // data, authenticated record key, and fee terms to finish.
+        let next = |vm: &LiteSVM, index| {
+            let a = vm.get_account(&stage.address).unwrap();
+            if output.is_some() {
+                quote.next_packet(
+                    &vault,
+                    &stage,
+                    a.owner,
+                    &a.data,
+                    closer.pubkey(),
+                    start.first,
+                    index,
+                )
+            } else {
+                vault.next_packet_by(
+                    closer.pubkey(),
+                    &stage,
+                    a.owner,
+                    &a.data,
+                    start.first,
+                    index,
+                )
+            }
+            .unwrap()
+        };
+        let mut end = loop {
+            let packet = next(&vm, start.next());
+            if packet.len() > 1 {
+                break packet;
+            }
+            send(&mut vm, &closer, &packet, &mut cost);
+            assert!(cost.packets < 100);
+        };
+        let mut retry_fee = 0;
+        if leg == 0 {
+            // A genuine second deposit repeats the commitment while the
+            // old proof is in flight. Replay only the last packet.
+            send(&mut vm, &depositor, &[deposit(start.next())], &mut setup);
+            let unchanged = vm.get_account(&stage.address);
+            vm.expire_blockhash();
+            let tx = build_zk_tx_v1(
+                &end,
+                &closer.pubkey(),
+                &[&closer],
+                vm.latest_blockhash(),
+                Some(1_400_000),
+            )
+            .unwrap();
+            let err = vm.send_transaction(tx).unwrap_err();
+            assert!(format!("{:?}", err.err).contains("InstructionError(1,"));
+            retry_fee = err.meta.fee;
+            assert!(err.meta.compute_units_consumed < 1_400_000);
+            assert_eq!(vm.get_account(&stage.address), unchanged);
+            for nf in raw[64..128].chunks_exact(32) {
+                assert!(vm
+                    .get_account(&vault.spent_marker(nf.try_into().unwrap()))
+                    .is_none());
+            }
+            let later = snapshot(&vm);
+            assert_eq!(later.next(), 2);
+            assert_eq!(&later.leaves[0..32], &later.leaves[32..64]);
+            end = next(&vm, later.next());
+            eprintln!(
+                "invoice stale append rejected fee={} cu={}",
+                err.meta.fee, err.meta.compute_units_consumed
+            );
+        }
+        send(&mut vm, &closer, &end, &mut cost);
+        assert_eq!(vm.get_balance(&reserve), Some(1_500_000_000));
+        assert!(vm.get_account(&stage.address).is_none());
+        assert_eq!(vm.get_balance(&vault.address()), Some(rent + balance));
+        assert!(vm.get_account(&pot).is_none());
+        let durable: u64 = end[1].accounts[4..7]
+            .iter()
+            .map(|a| vm.get_balance(&a.pubkey).unwrap())
+            .sum();
+        let [s, w, k] = if output.is_some() {
+            quote.shares().unwrap()
+        } else {
+            [0; 3]
+        };
+        assert_eq!(role(&vm, &sponsor), capital + s);
+        assert_eq!(role(&vm, &writer), upload + w - uploads as u64 * 5000);
+        assert_eq!(
+            role(&vm, &closer),
+            finish + k - durable - retry_fee - (cost.packets - uploads) as u64 * 5000
+        );
+        let after = snapshot(&vm);
+        assert_eq!(after.first, 2 + 3 * leg as u64);
+        assert_eq!(after.next(), after.first + 3);
+        eprintln!(
+            "invoice leg={leg} proof={} uploads={uploads} durable={durable} {cost:?}",
+            raw.len() - 384
+        );
+    }
+    assert_eq!(vm.get_balance(&bob_exit), Some(46_500_000));
+    assert_eq!(vm.get_balance(&carol_exit), Some(43_000_000));
+    assert_eq!(all_nfs.len(), 10);
+    let (retry, hits) = order(&vm, vault, 17, &alice, None, bob_exit);
+    assert!(retry.is_none());
+    assert_eq!(hits, 2, "both occurrences spent, no new proof");
+    eprintln!("invoice setup (two deposits + lease) {setup:?}");
+}

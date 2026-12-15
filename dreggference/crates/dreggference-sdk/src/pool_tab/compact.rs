@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Stream one Everyday80 slab proof into retired verifier scratch.
+//! Layout selection is explicit. Use compact_tail_len with the pinned
+//! frozen key. Banked circuits may use a smaller word workspace.
+use super::*;
+use dsig_solana_wire::{slab::STEP_TREE0_LEAVES, wire::*};
+
+/// Rebuild from the original proof and the same salt after a restart.
+/// Keep the proof immutable through the entire upload. A header identifies
+/// the statement, but does not identify a particular randomized proof.
+pub struct CompactPlan<'a> {
+    verifier: Address,
+    writer: Address,
+    vk: Address,
+    stage: Address,
+    salt: [u8; 32],
+    root: [u8; 32],
+    layout: u8,
+    proof: &'a [u8],
+    tail: usize,
+    bytes: usize,
+}
+
+impl<'a> CompactPlan<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        verifier: Address,
+        writer: Address,
+        vk: Address,
+        salt: [u8; 32],
+        root: [u8; 32],
+        proof: &'a [u8],
+        tail: usize,
+        layout: u8,
+    ) -> Option<Self> {
+        let bytes = compact_size(ZK_RECEIPT_TIER, layout, proof.len(), tail)?;
+        if bytes > 10 * 1024 * 1024 {
+            return None;
+        }
+        Some(Self {
+            verifier,
+            writer,
+            vk,
+            stage: zk_stage_pda(&verifier, &writer, &salt),
+            salt,
+            root,
+            proof,
+            layout,
+            tail,
+            bytes,
+        })
+    }
+
+    pub fn stage(&self) -> Address {
+        self.stage
+    }
+    pub fn account_bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn write(&self, offset: u32, data: &[u8]) -> Instruction {
+        zk_write(
+            &self.verifier,
+            &self.writer,
+            &self.stage,
+            ZK_OP_WRITE_STAGE,
+            offset,
+            data,
+        )
+    }
+
+    /// Grow, upload the frozen prefix and start verification. Each vector is
+    /// one signed packet. On partial delivery use resume_prelude.
+    pub fn prelude(&self) -> Option<Vec<Vec<Instruction>>> {
+        let mut init = init_batch(
+            &self.verifier,
+            &self.writer,
+            &self.vk,
+            &self.salt,
+            &self.root,
+            ZK_RECEIPT_TIER,
+            self.proof.len() as u32,
+            1,
+        );
+        init.data.push(self.layout);
+        let finish = vec![
+            ix_zk_freeze_stage(&self.verifier, &self.writer, &self.vk, &self.stage),
+            ix_zk_verify_crank(&self.verifier, &self.vk, &self.stage, 1, None),
+        ];
+        let first = (STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK_V1)
+            .div_ceil(MAX_RESIZE_STEP)
+            .saturating_sub(2);
+        upload_packets_v1(
+            &self.writer,
+            init,
+            |offset, b| self.write(offset, b),
+            finish,
+            &self.proof[..STAGE_COMPACT_HEAD],
+            first,
+            self.bytes.div_ceil(MAX_RESIZE_STEP) - 1,
+        )
+    }
+
+    pub fn cursor(&self, key: &Address, owner: &Address, h: &[u8]) -> Option<usize> {
+        if h.len() < STAGE_STATE_OFF
+            || key != &self.stage
+            || owner != &self.verifier
+            || &h[..8] != STAGE_MAGIC
+            || h[STAGE_KIND] != STAGE_KIND_SLAB
+            || &h[STAGE_WRITER..STAGE_VK_KEY] != self.writer.as_ref()
+            || &h[STAGE_VK_KEY..STAGE_VK_DIGEST] != self.vk.as_ref()
+            || h[STAGE_STATEMENTS_ROOT..STAGE_TIER] != self.root
+            || h[STAGE_TIER] != ZK_RECEIPT_TIER
+            || h[STAGE_LAYOUT] != self.layout
+            || h[STAGE_BATCH_COUNT..STAGE_RESERVED] != 1u16.to_le_bytes()
+            || h[STAGE_PROOF_LEN..STAGE_WRITTEN] != (self.proof.len() as u32).to_le_bytes()
+            || stage_tail_len(h) != self.tail
+        {
+            return None;
+        }
+        let n = u32::from_le_bytes(h[STAGE_WRITTEN..STAGE_ROW_CURSOR].try_into().ok()?) as usize;
+        (n <= self.proof.len()).then_some(n)
+    }
+
+    /// Check all already delivered bytes on restart (full account read).
+    pub fn matches_upload(&self, key: &Address, owner: &Address, data: &[u8]) -> bool {
+        self.cursor(key, owner, data).is_some_and(|n| {
+            data.get(STAGE_PAYLOAD_OFF..STAGE_PAYLOAD_OFF + n) == Some(&self.proof[..n])
+        })
+    }
+
+    pub fn resume_prelude(
+        &self,
+        key: &Address,
+        owner: &Address,
+        data: &[u8],
+    ) -> Option<Vec<Vec<Instruction>>> {
+        let n = self.cursor(key, owner, data)?;
+        if data[STAGE_PHASE] != PHASE_WRITING || !self.matches_upload(key, owner, data) {
+            return None;
+        }
+        let mut packets = self.prelude()?;
+        let mut sent = 0;
+        for (i, p) in packets.iter().enumerate() {
+            sent += p
+                .iter()
+                .filter(|ix| ix.data[0] == ZK_OP_WRITE_STAGE)
+                .map(|ix| ix.data.len() - 5)
+                .sum::<usize>();
+            if sent == n {
+                return Some(packets.split_off(i + 1));
+            }
+        }
+        None
+    }
+
+    /// Use the latest program-owned 168-byte header after each confirmed
+    /// packet. Returns an empty packet when verified. None indicates an
+    /// incompatible account or phase. Re-read after any ambiguous send.
+    pub fn next(&self, key: &Address, owner: &Address, h: &[u8]) -> Option<Vec<Instruction>> {
+        let n = self.cursor(key, owner, h)?;
+        if h[STAGE_PHASE] == PHASE_VERIFIED {
+            return (n == self.proof.len()).then(Vec::new);
+        }
+        if !matches!(h[STAGE_PHASE], PHASE_FROZEN | PHASE_VERIFYING) || n < STAGE_COMPACT_HEAD {
+            return None;
+        }
+        let limit = compact_write_limit(h)?.min(self.proof.len());
+        let room = limit.checked_sub(n)?;
+        let crank = ix_zk_verify_crank_auto(&self.verifier, &self.vk, &self.stage, h);
+        if room == 0 {
+            return Some(vec![crank]);
+        }
+        let blank = self.write(n as u32, &[]);
+        let msg = msg_v1::Message::try_compile_with_config(
+            &self.writer,
+            &[blank, crank.clone()],
+            Hash::default(),
+            zk_v1_config(None),
+        )
+        .ok()?;
+        let cap = SOLANA_V1_TX_MAX_BYTES
+            .checked_sub(1 + 64 + msg.size())?
+            .min(ZK_MAX_CHUNK_V1);
+        let end = n + room.min(cap);
+        let mut packet = vec![self.write(n as u32, &self.proof[n..end])];
+        if h[STAGE_CRANK_STEP] != STEP_TREE0_LEAVES || end == self.proof.len() {
+            packet.push(crank);
+        }
+        Some(packet)
+    }
+}

@@ -296,20 +296,33 @@ impl<'a> Parser<'a> {
 /// Parse `doc`, whose bytes at the positions marked in `hidden` are unknown, and return the
 /// value at `path`. See the module documentation for what is refused.
 pub fn extract_json_path(doc: &[u8], hidden: &[bool], path: &[JsonPathSegment<'_>]) -> Result<JsonValue, ZkTlsError> {
+    match parse_document(doc, hidden, Some(path))? {
+        Some(value) => Ok(value),
+        None => json("the document has no value at the path"),
+    }
+}
+
+/// Validate a complete skeleton without requiring any one value to be disclosed.
+pub(crate) fn validate_template(doc: &[u8], hidden: &[bool]) -> Result<(), ZkTlsError> {
+    parse_document(doc, hidden, None).map(|_| ())
+}
+
+fn parse_document(
+    doc: &[u8],
+    hidden: &[bool],
+    path: Option<&[JsonPathSegment<'_>]>,
+) -> Result<Option<JsonValue>, ZkTlsError> {
     if hidden.len() != doc.len() {
         return json("the hidden-byte mask does not cover the document");
     }
     let mut parser = Parser { doc, hidden, pos: 0, found: None };
     parser.skip_whitespace()?;
-    parser.value(0, Some(path))?;
+    parser.value(0, path)?;
     parser.skip_whitespace()?;
     if parser.pos != doc.len() {
         return json("bytes follow the JSON value");
     }
-    match parser.found {
-        Some(value) => Ok(value),
-        None => json("the document has no value at the path"),
-    }
+    Ok(parser.found)
 }
 
 /// Whether a byte may be hidden inside a JSON string: the class the proof enforces.

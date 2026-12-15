@@ -43,6 +43,28 @@ current slot, funding or absence of a competing spend.
 payword-settlement verify PACKAGE
 ```
 
+Initialize **one private sponsor journal per payer**, shared by all jobs.
+Supply the payer's base58 public address. Only the local operator with
+write access to the journal should set its limit. Both limits below are
+absolute totals in lamports. Repeating a limit increase is idempotent.
+Initialization refuses to overwrite existing history.
+
+```text
+payword-settlement init JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS
+payword-settlement status JOURNAL
+payword-settlement raise-limit JOURNAL PAYER_ADDRESS SIGNATURE_FEE_LIMIT_LAMPORTS
+payword-settlement observe PACKAGE JOURNAL RPC PROGRAM VERIFIER
+```
+
+Status reports aggregate exposure offline. Observe reads the matching
+attempt and queries the trusted RPC. It needs no payer key, makes no
+changes and never sends a transaction. Keep the full journal local even
+during observation. It can contain signed packets for unrelated jobs.
+Delegate monitoring with [ServiceWatch](../../dreggference/crates/dreggference-sdk/src/service_watch.rs)
+instead of sharing this file. A late claim now records submission across
+encrypted watcher handoffs. Rechecking a changed cursor can suggest a
+retry but confers no spending authority.
+
 The two explicit signing operations have the following arguments.
 
 ```text
@@ -71,21 +93,84 @@ exit leaves the same journal usable on restart.
 * A successful consumption closes the stage by CPI. A failed attempt
   leaves the stage intact. With an aged-out root, close the old stage,
   refresh membership, and prepare a fresh job if the input is unspent.
-  Use a fresh journal for the new proof.
+  Use the same payer journal for the new proof.
 
-The [journal](../../dreggference/crates/dreggference-node/src/chain/payword.rs)
-locks concurrent writers and binds the job and payer. It persists signed
-bytes and the last valid block height before sending. A lost reply first
-triggers signature history lookup. While the blockhash is valid, retries
-reuse identical bytes. A missing result past the validity window at
-finalized height surfaces an error. Resuming checks the confirmed bank
-and follows its exact next write offset. An occupied nullifier by itself
-cannot determine who won. Only successful confirmation of this job's
-consumer signature produces a payment receipt. A subsequent invocation
-checks that receipt again and fails if it disappeared. Confirmation can
-roll back. This adapter confers no remote finality.
+### Exposure and recovery
+
+The [sponsor book](../../dreggference/crates/dreggference-node/src/chain/payword/risk.rs)
+groups attempts by deployment, scope, pool and channel-derived nullifier.
+A regenerated proof has its own stage under the same obligation. Another
+attempt must wait for the previous one to close. Different payers see the
+same obligation ID in `verify` but maintain separate budgets. There is no
+cross-device lock or guarantee of a unique sponsor. This assumes trusted
+local storage with no rollback, one book per payer and a trusted RPC.
+
+Under the local one-signature schedule a fresh ticket consumes 5,000
+lamports. The driver also sets aside one 5,000-lamport cleanup packet per
+active stage. A normal 159-packet collection therefore needs a limit of
+at least 800,000 lamports. It charges 795,000 and releases the cleanup
+reserve on confirmation. A failed close spends its reservation. A retry
+may need an explicit limit increase. **This bounds modeled signature
+fees only.** Budget separately for temporary stage rent, permanent spend
+markers, other account costs and any changes to the local fee schedule.
+A limit does not fund the account or establish compensation.
+
+The [driver](../../dreggference/crates/dreggference-node/src/chain/payword.rs)
+locks the book and persists the ticket serial, signed bytes, validity
+window and fee exposure in one atomic replacement before broadcast.
+While the blockhash is valid, a lost reply can replay identical bytes
+without an additional ticket. A missing status past finalized expiry
+raises an error and retains the charge. Resume from the exact confirmed
+write offset. A later history result can still recover a receipt.
+
+An occupied nullifier cannot tell which proof won. Confirmation requires
+this attempt's successful consumer signature and the expected program's
+spend marker at the derived address, with matching pool, nullifier, slot,
+bump and record shape. Resuming a confirmed attempt checks both again.
+An unchanged read-only observation leaves the book untouched. Run
+`settle` with the same package to record a recovered payment. RPC
+confirmation can roll back. It does not establish remote finality.
 
 ## Local measurements
+
+### Driver timing and calls
+
+The [session](../../dreggference/crates/dreggference-node/src/chain/payword/session.rs)
+pins the endpoint's genesis and pool scope once per `run`. It caches the
+job digest and upload plan for that invocation. Restarting, calling
+`step` directly or switching to `close` repeats the cluster check. Every
+new packet still reads the confirmed bank at or beyond the previous
+confirmation slot. A strictly increasing stage write may share a recent
+blockhash for fewer than eight slots after acquisition. Pure cranks
+request a blockhash every time because identical instructions on the
+same hash would produce a duplicate signature.
+
+The [transport tests](../../dreggference/crates/dreggference-node/src/chain/payword/session_tests.rs)
+exercise two consecutive signed uploads through loopback RPC. One initial
+status miss and two confirmations take ten RPC calls, two submissions
+and 100 ms of requested sleep. A fast run probes immediately. Repeated
+pending results back off from 100 ms to 800 ms. A run learns the last
+missed probe time, capped at 700 ms, as a delay before the next packet's
+first probe. It halves that delay on first-hit confirmations and drops
+it below 100 ms. With a simulated 400 ms confirmation delay this takes
+four, three, then two status calls per packet. Each first hit on a fast
+bank reduces the delay again. An early miss cannot trigger a second
+broadcast. A restart still checks the recorded signature before retrying
+the saved bytes.
+
+For a fresh uninterrupted settlement with `N` packets, `H` blockhash
+requests and immediate confirmations, the driver uses `3N + H + 3`
+RPC calls. Each packet requires a bank read, broadcast and status.
+The remaining calls check genesis, the frozen key and the final spend
+marker. On the historical 159-packet schedule below, assuming one slot
+per packet, 69 consecutive writes require nine blockhash requests.
+The resulting model gives 579 calls including the spend marker, down
+from 955 without that check. The deterministic scheduler test eliminates
+the old 71.55 seconds of mandatory sleeps over 318 ideal polls. These are
+call and timer counts. Network latency, confirmation delays, disk sync,
+RPC backoff and root turnover can still dominate real completion time.
+
+### Split-terminal reference
 
 One Everyday80 run of the signed [LiteSVM exercise](../../dreggference/crates/dreggference-sdk/tests/pool5_payword102_and_relayer_litesvm.rs)
 used real Token-2022 deposits and the compiled verifier and Pool5 programs.

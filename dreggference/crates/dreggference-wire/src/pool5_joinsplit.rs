@@ -5,6 +5,8 @@
 //! Association-Set Proof-of-Innocence hash helpers, and scoped read-only `vk_audit` helpers
 //! matching `PanZk.Authmesh.Pool5JoinSplitAndPoi` bit-for-bit.
 
+pub mod rfq;
+
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 

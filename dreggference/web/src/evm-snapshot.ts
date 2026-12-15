@@ -1,6 +1,7 @@
 // Read only. No account request, signing or transaction submission. Fetch the
 // entire prefix so the RPC provider doesn't learn which leaves the wallet uses.
 import { bytesToHex, hexToBytes } from "./encoding";
+import { invoiceIndices } from "./invoice-indices";
 import type { SolanaOrder, VaultWasm } from "./vault";
 
 export interface Provider {
@@ -110,16 +111,9 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
   // Locate an invoice locally. Request the same public logs for every invoice.
   if (!Array.isArray(selection)) {
     const { invoice } = selection;
-    if (invoice.length !== 32) throw new Error("Invalid invoice commitment.");
-    let match = -1;
-    for (let i = 0; i < received; i++) {
-      if (invoice.every((b, j) => leaves[i*32+j] === b)) {
-        match = i;
-        break;
-      }
-    }
-    if (match < 0) throw new Error("Invoice missing from the published prefix.");
-    indices[0] = match;
+    const match = invoiceIndices(leaves, invoice).next();
+    if (match.done) throw new Error("Invoice missing from the published prefix.");
+    indices[0] = match.value;
   }
   const {root, paths} = await vault.evmPaths(leaves, ...indices);
   if ("0x" + bytesToHex(root) !== current) throw new Error("Rebuilt root differs from the vault.");

@@ -200,7 +200,10 @@ pub fn fixed_point_semvm_verifier_program() -> Result<&'static SemVmProgram, Sem
     let book = experimental.as_deref().unwrap_or(book);
     let base = SemVmProgram::from_lean_book_bytes(book)?;
     #[cfg(test)]
-    if experimental.is_some() && !matches!(base.name(), "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings" | "fixed_point_with_upgrade_opening") {
+    if experimental.is_some() && !matches!(base.name(),
+        "fixed_point_with_leaf_opening" | "fixed_point_with_both_openings"
+        | "fixed_point_with_upgrade_opening" | "fixed_point_with_hol_pair"
+    ) {
         return Err(SemVmError::InvalidProgram("unexpected inline verifier book".into()));
     }
     let wired = attach_fixed_point_channel(base)?;
@@ -1061,7 +1064,16 @@ impl ClosedFixedPointRecursiveProver {
         // Positive counts encode a nonempty sequential history. Each append
         // consumes exactly one predecessor and one fresh transition.
         use FixedPointChildInput::{Leaf, Recursive};
+        // The experimental pair registration uses the two-child transcript
+        // framing with a common theory and two ordered goals. Only this
+        // verifier accepts two leaves in that framing.
+        #[cfg(test)]
+        let pair = self_prog.name() == "fixed_point_with_hol_pair";
+        #[cfg(not(test))]
+        let pair = false;
         let steps = match (chain_transitions, children) {
+            #[cfg(test)]
+            (true, [Leaf { twist_turn: None, .. }, Leaf { twist_turn: None, .. }]) if pair => 2,
             (false, _) => {
                 if children.iter().any(|c| matches!(c, Recursive { child_fixed_point: p, .. } if p.steps != 0)) {
                     return Err(DagPcdError::StatementMismatch("parallel fold of sequential receipt"));
@@ -1074,7 +1086,22 @@ impl ClosedFixedPointRecursiveProver {
             _ => return Err(DagPcdError::StatementMismatch("expected one transition or predecessor + transition")),
         };
         check_steps(steps, budget)?;
-        if chain_transitions {
+        #[cfg(test)]
+        if pair {
+            if !chain_transitions || steps != 2 || leaf_book != *crate::zolean::zkhol_semvm_program().book_digest() {
+                return Err(DagPcdError::StatementMismatch("expected two HOL leaves"));
+            }
+            for child in children {
+                let Leaf { statement: st, pre_state: a, post_state: b, .. } = child else {
+                    return Err(DagPcdError::StatementMismatch("expected a HOL proof"));
+                };
+                if (st.entry_region, st.arg0, st.arg1) != (0, 2, 0) || st.pre_root != *a
+                    || st.settled_root != ts12([a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]]) {
+                    return Err(DagPcdError::StatementMismatch("HOL theorem frontier"));
+                }
+            }
+        }
+        if chain_transitions && !pair {
             if let Some(Leaf { statement: st, pre_state: a, post_state: b, .. }) = children.last() {
                 let expected_entry = (0, 0, 0);
                 #[cfg(test)]
@@ -1369,7 +1396,7 @@ impl ClosedFixedPointRecursiveProver {
             if idx == 0 {
                 front_pre = c.pre_state;
                 front_post = c.post_state;
-            } else if chain_transitions {
+            } else if chain_transitions && !pair {
                 if front_post != c.pre_state {
                     return Err(DagPcdError::StatementMismatch(
                         "non-contiguous child frontier pre/post transition",
@@ -1377,6 +1404,9 @@ impl ClosedFixedPointRecursiveProver {
                 }
                 front_post = c.post_state;
             } else {
+                if pair && front_pre != c.pre_state {
+                    return Err(DagPcdError::StatementMismatch("HOL theory mismatch"));
+                }
                 front_post = ts12([
                     front_post[0], front_post[1], front_post[2], front_post[3],
                     c.post_state[0], c.post_state[1], c.post_state[2], c.post_state[3],
@@ -1696,3 +1726,7 @@ impl ClosedFixedPointRecursiveProver {
 #[cfg(test)]
 #[path = "fp_upgrade.rs"]
 mod upgrade;
+
+#[cfg(test)]
+#[path = "fp_hol.rs"]
+mod hol_pair;

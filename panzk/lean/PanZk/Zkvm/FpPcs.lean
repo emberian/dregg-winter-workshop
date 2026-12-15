@@ -1,4 +1,4 @@
-import PanZk.Zkvm.FpRaggedCore
+import PanZk.Zkvm.FpBankPower
 import PanZk.Zkvm.SemVmQueryPhase
 import PanZk.Zkvm.FpPcsLink
 import PanZk.Zkvm.FixedPointSemVmVerifier
@@ -39,6 +39,29 @@ def bankEq (rid : Nat) (fd : FdShape) : SemSrc :=
   let i1 ← SP.addK i 1#64
   SP.callNext (← SP.ltu i1 count) (← SP.const (BitVec.ofNat 64 rid)) i1 count [p]
 
+/-- Merge weights whose remaining table keys coincide. With a pad aligned
+to two columns, limbs 1 and 3 share a column pair with their left or
+right neighbour according to the starting parity. With four-column
+alignment the same rule then applies to the three surviving pairs.
+Even a row rollover preserves these alignments. In characteristic two,
+`x + b*x` is the part of x assigned to the left neighbour. -/
+private def mergeBankWeights (f0 pad covered : Nat) (terms : List (Nat × Nat)) :
+    SP (List (Nat × Nat)) := do
+  let mut out := terms
+  if pad ≥ 1 && covered ≥ f0 + 1 then
+    if let [(i,a), (_,b), (j,c), (_,d), (k,e)] := out then
+      let right ← bitE i f0
+      let br ← SP.extMul b right
+      let dr ← SP.extMul d right
+      out := [(i, ← SP.extLin 0 [(a,0),(b,0),(br,0)]),
+              (j, ← SP.extLin 0 [(br,0),(c,0),(d,0),(dr,0)]),
+              (k, ← SP.extAdd dr e)]
+  if pad ≥ 2 && covered ≥ f0 + 2 then
+    if let [(i,a), (_,b), (k,c)] := out then
+      let br ← SP.extMul b (← bitE i (f0 + 1))
+      out := [(i, ← SP.extLin 0 [(a,0),(b,0),(br,0)]), (k, ← SP.extAdd br c)]
+  return out
+
 /-- Each data row starts with a reserved pad. ReservedLayout consumes
 the remaining words in row order until the logical bank is exhausted.
 The committed code index places the row in the low f0 bits. -/
@@ -56,22 +79,26 @@ def bankSlot (rid f0 pad : Nat) (fd : FdShape) : SemSrc :=
   let words ← arenaWordsDyn one (← SP.add (← SP.shl base 1) (← mul5SP i)) 5
   let coeff ← SP.extFromWords words
   let chunkMask ← SP.const (BitVec.ofNat 64 (chunkSize fd - 1))
-  let endCode ← SP.const (BitVec.ofNat 64 (2 ^ fd.wv))
-  let dataStart ← SP.const (BitVec.ofNat 64 (2 ^ (pad + f0)))
+  -- The bit above the code index signals rollover. Skip the reserved
+  -- columns and increment the low row number with one modular addition.
+  let adjust := BitVec.ofNat 64 (2 ^ (pad + f0) + 1) - BitVec.ofNat 64 (2 ^ fd.wv)
   let y : Dsig.BinField.BinExt320 := Dsig.BinField.BinExt320.ofWords 0 1 0 0 0
-  let mut weights := []
+  let first ← addC p 6
+  let mut terms := []
   for limb in List.range 5 do
-    let mut eq ← SP.extConst 1
-    for k in List.range (chunks fd) do
-      let key ← SP.and chunkMask (← SP.shr index (k * chunkBits fd).toUInt8)
-      let cell ← idx3 (← addC p (6 + 3 * k * chunkSize fd)) key
-      let part ← readVal one cell
-      eq ← if k = 0 then pure part else SP.extMul eq part
-    weights := (eq, 0, y ^ limb) :: weights
+    let part ← readVal one (← idx3 first (← SP.and chunkMask index))
+    terms := terms ++ [(index, ← SP.extScale (y ^ limb) part)]
     let next ← addC index (2 ^ f0)
-    let rollover ← SP.addK (← SP.add dataStart (← SP.sub next endCode)) 1#64
-    index ← SP.mux (← SP.ltu next endCode) next rollover
-  let next ← SP.extAdd acc (← SP.extMul coeff (← SP.extLinC 0 weights))
+    index ← SP.mux (← SP.shr next fd.wv.toUInt8) (← SP.addK next adjust) next
+  for k in (List.range (chunks fd)).drop 1 do
+    terms ← mergeBankWeights f0 pad (k * chunkBits fd) terms
+    let table ← addC p (6 + 3 * k * chunkSize fd)
+    terms ← terms.mapM fun (index, weight) => do
+      let key ← SP.and chunkMask (← SP.shr index (k * chunkBits fd).toUInt8)
+      let part ← readVal one (← idx3 table key)
+      return (index, ← SP.extMul weight part)
+  let weight ← SP.extLin 0 (terms.map fun (_, w) => (w, 0))
+  let next ← SP.extAdd acc (← SP.extMul coeff weight)
   let hashed := (← spongeState (digest ++ words) stmtDomain).take 4
   let i1 ← SP.addK i 1#64
   let more ← SP.ltu i1 count
@@ -207,7 +234,7 @@ structure Route where
 
 /-- Read the selected program's own pFC and bank header, using exactly
 the relocation applied by FpPcsLink. No extra address advice. -/
-def checkTail (route : Route) (tailId en : Nat)
+def checkTail (route : Route) (mode : FixedPointSemVmVerifier.LeafMode) (tailId en : Nat)
     (v : FixedPointSemVmVerifier.OpeningView) : SP Unit := do
   let (_, fc) ← SP.consRead en (← addC v.base route.fcCell)
   let bank ← addC (← SP.add v.base fc) route.bankOffset
@@ -221,6 +248,13 @@ def checkTail (route : Route) (tailId en : Nat)
   let scale ← arenaWordsDyn en last 5
   let lambdaCell ← idx3 v.rhoCell v.bits
   let lambda ← readVal en lambdaCell
+  let upgrade := match mode with | .upgrade _ => true | _ => false
+  if mode == .holPair then
+    FpBank.checkHolBatchPower en v.childCops v.cumCops v.pCops
+      v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
+  else if route.parent || route.width == 20 || upgrade then
+    FpBank.checkBatchPower route.parent upgrade en v.childCops v.cumCops v.pCops
+      v.aUnifOff v.start v.nClaims v.bits count coeff lambda scale
   -- The entry has earlier queries, so the batch exponent is positive.
   SP.trapIf (← SP.and en (← SP.xor (← extNonZero lambda)
     (← extNonZero (← SP.extFromWords scale))))
@@ -232,7 +266,7 @@ def checkTail (route : Route) (tailId en : Nat)
 transcript must start at the first physical lane. With predecessor rows
 registered, every sequential child must select exactly one checked route.
 The leaf-only control keeps the native predecessor check. -/
-def inlineBook (leaf : Row) (parents : List Row) (upgradeCmd : Option Nat := none) : SemBook := Id.run do
+def inlineBook (leaf : Row) (parents : List Row) (leafMode : FixedPointSemVmVerifier.LeafMode := .transition) : SemBook := Id.run do
   let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
   let mut regions := parent.srcs
   let mut plans : List Route := []
@@ -253,8 +287,8 @@ def inlineBook (leaf : Row) (parents : List Row) (upgradeCmd : Option Nat := non
     let base := v.base
     let z ← SP.const 0#64
     let two ← SP.const 2#64
-    let leafRole ← SP.isZero v.recursive
-    let parentRole ← SP.bit0 v.recursive
+    let leafRole ← SP.isZero v.secondRoute
+    let parentRole ← SP.bit0 v.secondRoute
     let chain ← SP.bit0 v.mode
     let enabled ← if parents.isEmpty then SP.and chain leafRole else pure chain
     -- Validate the relocation before following pFC from its header.
@@ -267,7 +301,7 @@ def inlineBook (leaf : Row) (parents : List Row) (upgradeCmd : Option Nat := non
       let role := if route.parent then parentRole else leafRole
       let sameWidth ← SP.eq v.bits (← SP.const (BitVec.ofNat 64 route.width))
       let active ← SP.and enabled (← SP.and role sameWidth)
-      checkTail route tailId active v
+      checkTail route leafMode tailId active v
       let _ ← FpPcsLink.checkBound route.start route.stmt active base ordinary (d0,d1,d2,d3)
       matched ← SP.add matched active
     SP.trapIf (← SP.neZero (← SP.xor enabled matched))
@@ -275,9 +309,11 @@ def inlineBook (leaf : Row) (parents : List Row) (upgradeCmd : Option Nat := non
       (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
     (List.range 4).mapM fun j => SP.mux enabled (extended.getD j z) (acc.getD j z)
   return { parent with
-    name := if upgradeCmd.isSome then "fixed_point_with_upgrade_opening" else
-      if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
-    srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) upgradeCmd) }
+    name := match leafMode with
+      | .upgrade _ => "fixed_point_with_upgrade_opening"
+      | .holPair => "fixed_point_with_hol_pair"
+      | .transition => if parents.isEmpty then "fixed_point_with_leaf_opening" else "fixed_point_with_both_openings"
+    srcs := (regions ++ [batchTail tailId]).set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check) leafMode) }
 
 def parseRow (bits queries : String) : IO Row := do
   let some n := bits.toNat? | throw (IO.userError "invalid bit_vars")
@@ -295,12 +331,16 @@ For the sequential counter leaf run from panzk/lean with
 The Rust harness checks the plan against the concrete opening.
 The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
-  if args.head? == some "--upgrade" then
-    let [_, dest] := args | throw (IO.userError "expected --upgrade directory")
-    -- UpgradeCode::FLOOR_CODE.pack_cmd(true), checked independently in Rust.
-    let row ← PanZk.Zkvm.FpPcs.parseRow "31" "186"
+  let pair := args.head? == some "--hol-pair"
+  if pair || args.head? == some "--upgrade" then
+    let [_, dest] := args | throw (IO.userError "expected --hol-pair or --upgrade and directory")
+    let row ← if pair then PanZk.Zkvm.FpPcs.parseRow "27" "187"
+      else PanZk.Zkvm.FpPcs.parseRow "31" "186"
     PanZk.Zkvm.FpPcs.emit dest row 8 false true
-    let book := PanZk.Zkvm.FpPcs.inlineBook row [] (some 67174913)
+    -- Both HOL proofs use the same parameters and different Shift(0)
+    -- origins. UpgradeCode::FLOOR_CODE.pack_cmd(true) is checked in Rust.
+    let book := if pair then PanZk.Zkvm.FpPcs.inlineBook row [row] .holPair
+      else PanZk.Zkvm.FpPcs.inlineBook row [] (.upgrade 67174913)
     IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
     IO.println s!"Emitted {book.name} with {book.srcs.length} regions"
     return

@@ -11,10 +11,12 @@ import tempfile
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("books", type=Path, help="directory emitted by FpPcs --inline or --upgrade")
+    parser.add_argument("books", type=Path, help="directory emitted by FpPcs --inline, --upgrade or --hol-pair")
     parser.add_argument("binary", type=Path, help="panzk-zkvm library test executable")
     parser.add_argument("--steps", type=int, default=4)
-    parser.add_argument("--upgrade", action="store_true", help="wrap the reflected zkLean upgrade instead of the width regression")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--hol-pair", type=Path, help="directory with Qrom148 2026.zolean and 2033.zolean")
+    mode.add_argument("--upgrade", action="store_true", help="wrap the reflected zkLean upgrade instead of the width regression")
     args = parser.parse_args()
     if args.steps < 2:
         parser.error("need at least one predecessor and a leaf")
@@ -38,6 +40,18 @@ def main():
         if result.returncode or "test result: ok. 1 passed" not in text:
             raise SystemExit(f"{path} failed\n{text[-2400:]}")
         return text
+
+    if args.hol_pair:
+        case = "fixed_point_recursion::hol_pair::"
+        for bound in [2026, 2033]:
+            shutil.copyfile(args.hol_pair / f"{bound}.zolean", work / f"{bound}.zolean")
+        text = run(case + "wrap", "wrap", DWW_HOL_DIR=work, DWW_FP_PCS_INLINE=books)
+        if "fp children=2 host_openings=0 guest_openings=2" not in text:
+            raise SystemExit("expected two guest openings")
+        shutil.copyfile(work / "pair.fp", cold / "pair.fp")
+        text += run(case + "reopen", "reopen", DWW_HOL_DIR=cold, DWW_FP_PCS_INLINE=cold)
+        print("\n".join(re.findall(r"HOL pair .*|inline PCS (?:parent|data_words).*", text)))
+        return
 
     if args.upgrade:
         case = "fixed_point_recursion::upgrade::"

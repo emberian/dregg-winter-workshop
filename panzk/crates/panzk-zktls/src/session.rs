@@ -411,6 +411,7 @@ pub fn prove_session_response(
         reveals: &reveals,
         printable: hidden_header_values,
         json_hidden: hidden_json_strings,
+        equal_bytes: &[],
         provenance: Some(&statement),
     };
     let receipt = prove_word_spine_with(
@@ -462,6 +463,7 @@ pub fn verify_session_response(
         reveals: &reveals,
         printable: &receipt.hidden_header_values,
         json_hidden: &receipt.hidden_json_strings,
+        equal_bytes: &[],
         provenance: Some(&statement),
     };
     verify_word_spine_with(
@@ -637,6 +639,7 @@ fn prove_attested_exchange(
             reveals: &reveals,
             printable: request.hidden_header_values,
             json_hidden: &[],
+            equal_bytes: &[],
             provenance: Some(&statement),
         },
         profile,
@@ -665,6 +668,7 @@ fn prove_attested_exchange(
             reveals: &reveals,
             printable: response.hidden_header_values,
             json_hidden: response.hidden_json_strings,
+            equal_bytes: &[],
             provenance: Some(&statement),
         },
         profile,
@@ -728,6 +732,7 @@ pub fn verify_session_exchange(
             reveals: &reveals,
             printable: &receipt.request_hidden_values,
             json_hidden: &[],
+            equal_bytes: &[],
             provenance: Some(&exchange_statement(EXCHANGE_REQUEST_ROLE, &transcript_digest)),
         },
         profile,
@@ -756,6 +761,7 @@ pub fn verify_session_exchange(
             reveals: &reveals,
             printable: &receipt.response_hidden_header_values,
             json_hidden: &receipt.response_hidden_json_strings,
+            equal_bytes: &[],
             provenance: Some(&exchange_statement(EXCHANGE_RESPONSE_ROLE, &transcript_digest)),
         },
         profile,

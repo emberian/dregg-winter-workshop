@@ -75,12 +75,13 @@ pub use pqtlsn_bridge::{
     PQTLSN_STATEMENT_SHARED_LEN, PqGroupPolicy, PqNamedGroup, PqSeatPin, PqSeatScheme,
     PqTlsnCommittee, PqTlsnDeferredTranscript, PqTlsnNotarySeat, PqTlsnQuorumAttestation,
     PqTlsnReleaseBinding, PqTlsnReleaseToken, PqTlsnSeatEndorsement, PqTlsnSessionExchangeReceipt,
-    PqTlsnSessionPolicy, PqTlsnSolEndorsement, PqTlsnWireRelease, PqTlsnWireStatement,
+    PqTlsnRequestPolicy, PqTlsnSessionPolicy, PqTlsnSolEndorsement, PqTlsnWireRelease, PqTlsnWireStatement,
     check_pqtlsn_server_hello_group, jorts_ev80_sig_len, jorts_ev80_verify, pq_seat_key_hash,
     pqtlsn_deferred_response_commitment, pqtlsn_masked_commitment, pqtlsn_merkle_records_commitment,
     pqtlsn_pad_commitment, pqtlsn_release_lock, pqtlsn_sats_commitment, pqtlsn_seat_keys_digest,
     pqtlsn_server_id, pqtlsn_share_root, pqtlsn_transcript_id, pqtlsn_wire_record_bytes,
-    prove_pqtlsn_session_exchange, verify_pqtlsn_session_exchange,
+    prove_pqtlsn_session_exchange, prove_pqtlsn_session_exchange_with_policy,
+    verify_pqtlsn_session_exchange, verify_pqtlsn_session_exchange_with_policy,
 };
 pub use provenance::{
     Digest50, NotarizedHttpExchangeReceipt, NotarizedOracleReceipt, PROXY_ATTESTATION_DOMAIN,
@@ -129,6 +130,7 @@ const WORD_RECEIPT_MAGIC: &[u8; 8] = b"PWCP0002";
 const WORD_REVEAL_MAGIC: &[u8] = b"panzk-zktls/word-record/reveal/v1";
 const WORD_PRINTABLE_MAGIC: &[u8] = b"panzk-zktls/word-record/printable/v1";
 const WORD_PROVENANCE_MAGIC: &[u8] = b"panzk-zktls/word-record/provenance/v1";
+const WORD_BYTE_EQUAL_MAGIC: &[u8] = b"panzk-zktls/word-record/equal/v1";
 const WORD_JSON_STRING_MAGIC: &[u8] = b"panzk-zktls/word-record/json-string/v1";
 const WORD_KEY_SCHEDULE_MAGIC: &[u8] = b"panzk-zktls/word-record/tls13-key-schedule/v1";
 
@@ -735,6 +737,7 @@ fn build_word_chacha_poly_wiring(
     ct: &[u8],
     tag: &[u8; 16],
     reveals: &[(usize, &[u8])],
+    equal_bytes: &[(usize, usize)],
 ) -> Wiring {
     let mut w = Wiring::default();
 
@@ -776,6 +779,18 @@ fn build_word_chacha_poly_wiring(
             let in_blk = byte_idx % 64;
             let word_idx = wlayout.enc_blocks[byte_idx / 64].pt_words[in_blk / 8];
             w.fix_word(word_co.bit_position(spine_layout, word_idx, 8 * (in_blk % 8)), pb as u64, 8);
+        }
+    }
+
+    // Repeated input slots reuse their first occurrence's byte-class constraints.
+    // Tie the bits directly, without opening either byte or allocating more words.
+    for &(first, copy) in equal_bytes {
+        let position = |i: usize, bit: usize| {
+            let word = wlayout.enc_blocks[i / 64].pt_words[(i % 64) / 8];
+            word_co.bit_position(spine_layout, word, 8 * (i % 8) + bit)
+        };
+        for bit in 0..8 {
+            w.equal(position(first, bit), position(copy, bit));
         }
     }
 
@@ -878,12 +893,10 @@ fn word_aead_statement_bytes(
     ct: &[u8],
     tag: &[u8; 16],
     pt_len: usize,
-    reveals: &[(usize, &[u8])],
-    printable: &[Range<usize>],
-    json_hidden: &[Range<usize>],
+    options: &SpineOptions<'_>,
     binding: Option<&Tls13KeyBinding>,
-    provenance: Option<&[u8]>,
 ) -> Vec<u8> {
+    let SpineOptions { reveals, printable, json_hidden, equal_bytes, provenance } = *options;
     let mut out = Vec::with_capacity(WORD_STATEMENT_MAGIC.len() + 52 + aad.len() + ct.len());
     out.extend_from_slice(WORD_STATEMENT_MAGIC);
     out.extend_from_slice(nonce);
@@ -913,6 +926,11 @@ fn word_aead_statement_bytes(
         out.extend_from_slice(WORD_JSON_STRING_MAGIC);
         out.extend_from_slice(&(range.start as u64).to_le_bytes());
         out.extend_from_slice(&(range.len() as u64).to_le_bytes());
+    }
+    for &(first, copy) in equal_bytes {
+        out.extend_from_slice(WORD_BYTE_EQUAL_MAGIC);
+        out.extend_from_slice(&(first as u64).to_le_bytes());
+        out.extend_from_slice(&(copy as u64).to_le_bytes());
     }
     // A record bound to its handshake states the facts that fix its key and nonce. Its nonce
     // field above is zero: the nonce is derived, not stated.
@@ -971,6 +989,8 @@ pub(crate) struct SpineOptions<'a> {
     pub printable: &'a [Range<usize>],
     /// Hidden bytes that are JSON string content: not a control byte, `"` or `\`.
     pub json_hidden: &'a [Range<usize>],
+    /// Pairs of plaintext byte positions that must agree, including across encryption blocks.
+    pub equal_bytes: &'a [(usize, usize)],
     /// Bytes of a notary's attestation bound into the statement.
     pub provenance: Option<&'a [u8]>,
 }
@@ -1091,7 +1111,7 @@ pub(crate) fn prove_word_spine(
     profile: BinZkProfile,
     rng: &mut XofRng,
 ) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
-    let options = SpineOptions { reveals, printable, json_hidden: &[], provenance };
+    let options = SpineOptions { reveals, printable, json_hidden: &[], equal_bytes: &[], provenance };
     prove_word_spine_with(RecordKeying::Free { key, nonce }, aad, ct, tag, pt, &options, profile, rng)
 }
 
@@ -1107,7 +1127,7 @@ pub(crate) fn prove_word_spine_with(
     profile: BinZkProfile,
     rng: &mut XofRng,
 ) -> Result<WordChaChaPolyReceipt, ZkTlsError> {
-    let SpineOptions { reveals, printable, json_hidden, provenance } = *options;
+    let SpineOptions { reveals, printable, json_hidden, equal_bytes, .. } = *options;
     let (key, nonce, bound) = match keying {
         RecordKeying::Free { key, nonce } => (*key, *nonce, None),
         RecordKeying::Tls13 { handshake_secret, binding } => {
@@ -1118,6 +1138,11 @@ pub(crate) fn prove_word_spine_with(
     let (key, nonce) = (&key, &nonce);
     let binding = bound.map(|(_, binding)| binding);
     check_reveal_ranges(reveals, pt.len())?;
+    for &(first, copy) in equal_bytes {
+        if first >= pt.len() || copy >= pt.len() || pt[first] != pt[copy] {
+            return Err(ZkTlsError::Witness("the repeated plaintext bytes do not agree".into()));
+        }
+    }
     check_printable_ranges(printable, pt.len())?;
     check_printable_ranges(json_hidden, pt.len())?;
     if json_hidden.iter().flat_map(|r| &pt[r.clone()]).any(|&b| !json::is_hideable_json_string_byte(b)) {
@@ -1355,6 +1380,7 @@ pub(crate) fn prove_word_spine_with(
         ct,
         tag,
         reveals,
+        equal_bytes,
     );
 
     let mut data = vec![0u64; spine_layout.words()];
@@ -1372,7 +1398,7 @@ pub(crate) fn prove_word_spine_with(
     ];
     let stated_nonce = if binding.is_some() { [0u8; 12] } else { *nonce };
     let stmt_bytes =
-        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt.len(), reveals, printable, json_hidden, binding, provenance);
+        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt.len(), options, binding);
     for attempt in 0..MAX_GP_RETRIES {
         let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
         let mut prover = ZkSlabProver::commit_uniform(
@@ -1452,7 +1478,7 @@ pub(crate) fn verify_word_spine(
     profile: BinZkProfile,
     receipt: &WordChaChaPolyReceipt,
 ) -> Result<(), ZkTlsError> {
-    let options = SpineOptions { reveals, printable, json_hidden: &[], provenance };
+    let options = SpineOptions { reveals, printable, json_hidden: &[], equal_bytes: &[], provenance };
     verify_word_spine_with(RecordKeyingStatement::Free { nonce }, aad, ct, tag, pt_len, &options, profile, receipt)
 }
 
@@ -1468,7 +1494,7 @@ pub(crate) fn verify_word_spine_with(
     profile: BinZkProfile,
     receipt: &WordChaChaPolyReceipt,
 ) -> Result<(), ZkTlsError> {
-    let SpineOptions { reveals, printable, json_hidden, provenance } = *options;
+    let SpineOptions { reveals, printable, json_hidden, equal_bytes, .. } = *options;
     let (stated_nonce, binding) = match keying {
         RecordKeyingStatement::Free { nonce } => (*nonce, None),
         RecordKeyingStatement::Tls13 { binding } => ([0u8; 12], Some(binding)),
@@ -1480,6 +1506,9 @@ pub(crate) fn verify_word_spine_with(
         )));
     }
     check_reveal_ranges(reveals, pt_len)?;
+    if equal_bytes.iter().any(|&(a, b)| a >= pt_len || b >= pt_len) {
+        return Err(ZkTlsError::InvalidStatement("plaintext equality outside the record".into()));
+    }
     check_printable_ranges(printable, pt_len)?;
     check_printable_ranges(json_hidden, pt_len)?;
     let (word_sys, wlayout) = build_word_chacha_poly_system(aad, ct, printable, json_hidden, binding);
@@ -1506,6 +1535,7 @@ pub(crate) fn verify_word_spine_with(
         ct,
         tag,
         reveals,
+        equal_bytes,
     );
 
     let shapes = vec![
@@ -1514,7 +1544,7 @@ pub(crate) fn verify_word_spine_with(
         wiring.hidden_shape(&spine_layout).mask_shape(),
     ];
     let stmt_bytes =
-        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt_len, reveals, printable, json_hidden, binding, provenance);
+        word_aead_statement_bytes(&stated_nonce, aad, ct, tag, pt_len, options, binding);
     let mut t = BinTranscript::new(ZKTLS_WORD_DOMAIN);
     let mut verifier = ZkSlabVerifier::new_uniform(
         spine_layout,

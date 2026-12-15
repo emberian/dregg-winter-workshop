@@ -1016,3 +1016,12 @@ fn sponsor_exit_turns() {
         eprintln!("two-stage exit rival_mask={races} own={own} fee_cap={cap} returned={returned}");
     }
 }
+
+#[path = "support/row_invoice.rs"]
+mod row_invoice;
+
+#[test]
+#[ignore = "local Chrome with row WASM and DSIG_SOLANA_SBF_SO"]
+fn funded_browser_invoice_route() {
+    row_invoice::exercise();
+}
