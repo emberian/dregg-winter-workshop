@@ -14,8 +14,12 @@ ROOT = Path(__file__).resolve().parents[1]
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--article", type=Path, default=Path.home() / "dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art")
 parser.add_argument("--receipt", type=Path, help="reuse a previously searched prime-2026 receipt")
+parser.add_argument("--paid", action="store_true",
+                    help="fund a sponsor quote before two searches and pay recovery separately in LiteSVM")
 parser.add_argument("--bin-dir", type=Path, default=ROOT / "target/debug")
 args = parser.parse_args()
+if args.paid and args.receipt:
+    parser.error("--paid requires fresh independent derivations")
 tools = args.bin_dir.resolve()
 hol = tools / "examples/hol_library"
 repo = tools / "examples/proof_repository"
@@ -77,21 +81,72 @@ def transport(work, objects, wanted):
           "DPF response bodies", 2 * (32 + slot) * len(wanted), "B")
 
 
-def check(work):
+def search(proof, *options):
+    report = run(hol, "--prime-at-least", "2026", *options, "--save", proof, article)
+    print("\n".join(x for x in report.splitlines() if "produce " in x or "trials in" in x))
+
+
+@contextlib.contextmanager
+def sponsor(work):
+    if not args.paid:
+        yield None
+        return
+    paths = [work / name for name in ("policy", "direct.zolean", "alternate.zolean", "restored.zolean")]
+    with subprocess.Popen([tools / "examples/proof_bounty", *paths], cwd=ROOT, env=env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as client:
+        def expect(stage):
+            if client.stdout.readline().strip() != stage:
+                raise RuntimeError(f"sponsor did not reach {stage}")
+            print("sponsor", stage)
+
+        def advance(stage):
+            print(stage, file=client.stdin, flush=True)
+            if stage == "funded":
+                expect("awarded")
+
+        try:
+            expect("funded")
+            yield advance
+            advance("awarded")
+            report, _ = client.communicate(timeout=30)
+            if client.returncode:
+                raise RuntimeError("funded recovery failed")
+            print(report.strip())
+        finally:
+            if client.poll() is None:
+                client.kill()
+
+
+def check(work, advance):
     src = work / "publisher"
     src.mkdir()
     proof = src / "prime.zolean"
-    if args.receipt:
+    policy = work / "policy"
+    objects = [proof]
+    wanted = {0: work / "direct.zolean"}
+    if advance:
+        second_proof = src / "alternate.zolean"
+        search(proof, "--derivation", "trans")
+        search(second_proof, "--derivation", "eq_mp")
+        run(repo, work / "foreign", policy.with_suffix(".foreign"), "add", proof,
+            refusal="certificate refused by local policy or verifier")
+        # Check the other realization under exactly the same sponsor policy.
+        run(repo, work / "alternate", policy, "add", second_proof)
+        objects.append(second_proof)
+        wanted[1] = work / "alternate.zolean"
+    elif args.receipt:
         shutil.copyfile(args.receipt, proof)
     else:
-        report = run(hol, "--prime-at-least", "2026", "--search", "--save", proof, article)
-        print("\n".join(x for x in report.splitlines() if "produce " in x or "trials in" in x))
+        search(proof, "--search")
     # Pin the verifier's independently constructed public request, never a courier-supplied policy.
     permits = [x for x in verify(proof).splitlines() if x.startswith("admit ")]
     if not permits:
         raise RuntimeError("missing independently verified permit")
-    policy = work / "policy"
-    policy.write_text("\n".join(permits) + "\n")
+    if advance:
+        if policy.read_text().splitlines() != permits:
+            raise RuntimeError("sponsor and HOL policy disagree")
+    else:
+        policy.write_text("\n".join(permits) + "\n")
     tip = run(repo, src, policy, "add", proof)
     digest = hashlib.sha256(proof.read_bytes()).hexdigest()
     manifest, = (src / "da").iterdir()
@@ -100,7 +155,7 @@ def check(work):
     for sub in ("releases", "da"):
         shutil.copytree(src / sub, reader / sub)
     direct = work / "direct.zolean"
-    transport(work / "whole", [proof], {0: direct})
+    transport(work / "whole", objects, wanted)
     groups = [src / f"shard-{i}" / manifest.name for i in range(4)]
     second = work / "second"
     transport(work / "coded", groups, {2: reader / "shard-2" / manifest.name, 3: second})
@@ -108,6 +163,9 @@ def check(work):
     shutil.rmtree(src)
     print(next(line for line in verify(direct).splitlines() if line.startswith("Verified ")))
     verify(direct, 2027, "goal_expr_hash is not the expected goal")
+    if advance:
+        advance("funded")
+        wanted[1].unlink()
     direct.unlink()
     run(repo, reader, policy, "audit", tip, refusal="DA recovery needs two valid shards")
     (reader / "shard-3").mkdir()
@@ -118,7 +176,10 @@ def check(work):
     if hashlib.sha256(recovered.read_bytes()).hexdigest() != digest:
         raise RuntimeError("changed realization")
     print(next(line for line in verify(recovered).splitlines() if line.startswith("Verified ")))
+    if advance:
+        recovered.rename(work / "restored.zolean")
 
 
 with tempfile.TemporaryDirectory(prefix="dregg-delivery-") as tmp:
-    check(Path(tmp))
+    with sponsor(Path(tmp)) as advance:
+        check(Path(tmp), advance)
