@@ -576,6 +576,9 @@ impl<A: CallAuthenticator, F: FloorChecker> Lair<A, F> {
 #[cfg(test)]
 mod tests {
     mod interchain;
+    mod funded_upgrade;
+    mod upgrade_live;
+    mod upgrade_policy;
 
     use super::*;
     use crate::anchor_powercall::AsyncPowercallRequest;
