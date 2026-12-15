@@ -310,6 +310,33 @@ impl RpcChainClient {
         &self.rpc_url
     }
 
+    /// Read all funding accounts at the same confirmed bank, including
+    /// explicit nulls for absent nullifiers. Never infer the slot from getSlot.
+    pub(crate) fn confirmed_accounts(
+        &self,
+        addresses: &[Address],
+        min_slot: u64,
+    ) -> Result<(u64, Vec<Option<AccountInfoSummary>>), ChainError> {
+        let keys: Vec<_> = addresses.iter().map(ToString::to_string).collect();
+        let res = self.rpc_call(
+            "getMultipleAccounts",
+            json!([keys, {"encoding":"base64","commitment":"confirmed","minContextSlot":min_slot}]),
+        )?;
+        let slot = res.pointer("/context/slot").and_then(Value::as_u64)
+            .filter(|slot| *slot >= min_slot)
+            .ok_or_else(|| ChainError::Decode("stale or missing confirmed bank slot".into()))?;
+        let accounts = Self::decode_escrow_snapshots(&res, addresses.len())?;
+        for value in res["value"].as_array().expect("checked account batch") {
+            if !value.is_null() && (value["executable"] != false
+                || value["data"][1] != "base64"
+                || !value["lamports"].as_u64().is_some_and(|n| n > 0))
+            {
+                return Err(ChainError::Decode("invalid confirmed data account".into()));
+            }
+        }
+        Ok((slot, accounts))
+    }
+
     /// Read one ordered batch of escrow snapshots for worker recovery.
     /// Reject a shortened result rather than shifting the remaining accounts.
     pub(crate) fn escrow_snapshots(&self, tabs: &[Address]) -> Result<Vec<Option<AccountInfoSummary>>, ChainError> {
@@ -1068,3 +1095,5 @@ mod tests {
         assert!(RpcChainClient::new("https://api.devnet.solana.com").is_ok());
     }
 }
+
+pub mod payword;
