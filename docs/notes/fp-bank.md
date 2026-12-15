@@ -73,3 +73,93 @@ fixture.
 | Third and fourth predecessors | 29 | 771 | 117 | 9,893 |
 | Sparse RAM leaf | 22 | 223 | 103 | 3,493 |
 | Sparse RAM predecessor | 28 | 719 | 115 | 9,750 |
+
+## Shared ragged gate and per-region inner checks
+
+The second SemVM run has k active regions. The [emitted ragged
+book](../../panzk/lean/PanZk/Zkvm/FpRagged.lean) derives the following
+global zero-check ordinals from k. Ordinals start at zero.
+
+| Equation | Ordinal | Per-region factor |
+|---|---:|---|
+| Outer | 4 | α^m eq(τ,r) ∏_{j=w_m}^{W−1}(1+r_j) |
+| Inner m | 5+m | A_m + γ B_m + γ² C_m plus constant term |
+| Seal opening m | 5+k+2m | e A_m + z_m plus auxiliary mask |
+| Seal tie m | 6+k+2m | z_m B_m + e P_m + X_m |
+
+The next family starts at 5+3k. The segment coefficient combines the
+inner equation at λ^(5+m) with λ^q ∏ρ γ_batch^(1+m). The latter term
+comes from ClaimBatch's reuse of the same segment pad. Entry consumes
+the first claim, so the first ragged region uses γ_batch to power one.
+The fixture compares the residual of the ragged checks alone. Adding the
+batch's residual again here would double count it.
+
+[The common arithmetic](../../panzk/lean/PanZk/Zkvm/FpRaggedCore.lean)
+handles product deltas and cubic and quadratic pullbacks. Each reverse
+round advances three independent cursors over native sends, field draws
+and consecutive logical bank coefficients. No padded dense zero table is
+needed for a short region. The varying region widths determine where
+each walk stops. The last draw, send and maximum width must agree with
+the shared header.
+
+The [Rust differential](../../panzk/crates/panzk-zkvm/src/fp_ragged.rs)
+runs alongside the entry check under `DWW_FP_BANK=1`. It compares the
+selected slot limbs with the complete native PCS WordClaim, including
+implicit zero coefficients, then executes the emitted verifier and
+compares the aggregate scalar after removing all other coprocessors.
+These are arithmetic checks on the real child tapes, outside the
+registered recursive relation.
+
+| Child | k | Ragged slots | Entry + batch + ragged | Total slots |
+|---|---:|---:|---:|---:|
+| Counter leaf | 1 | 62 | 161 | 563 |
+| First predecessor | 10 | 426 | 535 | 7,964 |
+| Second predecessor | 13 | 538 | 653 | 9,850 |
+| Later predecessor | 13 | 541 | 658 | 9,893 |
+| Sparse RAM leaf | 3 | 150 | 253 | 3,493 or 3,513 |
+| Sparse RAM predecessor | 13 | 538 | 653 | 9,750 |
+
+The caller supplies the registered systems, segment widths, public
+wiring and constant matrix evaluations, global λ and γ_batch, final
+batch challenges and ordinal q. The independent Rust reference uses
+all three Boolean sides. Integrating this into a self-verifier requires
+binding the matrix views and shape and joining the other families to
+the same final bank and opening.
+
+### Local duplex boundary
+
+The ragged book replays the native duplex starting from entry's last
+seal state and five pending opened words. It absorbs run one and k,
+reads τ and α across the full 17-word rate, and squeezes again after
+each of the W 15-word cubic messages. It consumes all region finals
+before γ, then each ten-word quadratic message with the previous
+segment send preceding the next region. The final segment send and
+both product and cross blocks precede the seal challenge. A separate
+copy of the native verifier aligns after all opened values to give the
+closing state for this comparison.
+
+Both 25-word state pins are supplied by the differential harness.
+The local align is for the test only. The real transcript proceeds to
+the next family with pending words, so composition must carry that
+buffer or check the continuation against the same authenticated view.
+The counter leaf test changes both endpoints, the pending prefix,
+region count, draws, sends and coefficients independently.
+
+Regenerate the arithmetic books with warm Lean imports.
+
+```sh
+cd panzk/lean
+LEAN_NUM_THREADS=2 lake build PanZk.Zkvm.FpRaggedCore
+LEAN_NUM_THREADS=2 lake env lean -j2 --run PanZk/Zkvm/FpBankProduct.lean
+LEAN_NUM_THREADS=2 lake env lean -j2 --run PanZk/Zkvm/FpRagged.lean ../crates/panzk-zkvm/artifacts/sem_vm/fp_ragged.sembook
+```
+
+[Four Lean identities](../../panzk/lean/PanZk/Zkvm/FpRaggedAlgebra.lean)
+check the cubic send weights, quadratic pullback, product seal and reuse
+of segment pads under standard axioms. In particular, the last cubic
+message has fresh coefficients L₀+L₁, L₂ and L₃, whose sum is one.
+The last quadratic message has fresh c₀ coefficient one. Each seal check
+also contains a fresh coefficient one on α or the cross pad. These
+queries therefore stay sparse even at interpolation nodes before folding.
+This accounts for the claimed ordinals through the end of the ragged
+family. Later families and the final batch exponent remain separate.

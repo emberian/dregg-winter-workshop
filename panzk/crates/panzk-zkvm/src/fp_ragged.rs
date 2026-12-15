@@ -41,6 +41,8 @@ pub(crate) fn check_child(
     const BASE: usize = 59;
     const FIRST: usize = 4;
     let start = before.pending_len();
+    assert_eq!(start, 5);
+    let initial_state = *before.state();
     let (ragged, tape) = with_duplex_tap(|| {
         before.absorb_word(b"dsig-spine/zk/coprocessor", 1);
         let (_, qs) = run_coprocessor_verifier(co, layout, proof, BASE, &mut before).unwrap();
@@ -143,11 +145,14 @@ pub(crate) fn check_child(
     }
     assert_eq!(&tape.absorbed[start..start + 2], &[1, k as u64]);
     assert_eq!(tape.absorbed.len() - start - 2, 5 * slots);
-    let messages = arena.len();
-    arena.extend_from_slice(&tape.absorbed[start + 2..]);
+    let messages = arena.len() + start + 2;
+    arena.extend_from_slice(&tape.absorbed);
     let coefficient_base = arena.len();
     arena.extend(coeffs.into_iter().flat_map(limbs));
-    arena.resize((arena.len() + 4).next_multiple_of(2), 0);
+    let prior = arena.len();
+    arena.extend(initial_state);
+    arena.extend(*before.state());
+    arena.resize((arena.len() + 20).next_multiple_of(2), 0);
     let book =
         SemVmProgram::from_lean_book_bytes(include_bytes!("../artifacts/sem_vm/fp_ragged.sembook"))
             .unwrap();
@@ -165,6 +170,10 @@ pub(crate) fn check_child(
         let finals = messages + 15 * w;
         let product = messages + 5 * shape.sends;
         for word in [
+            prior,
+            prior + 25,
+            messages - 7,
+            messages - 1,
             2,
             6,
             11,

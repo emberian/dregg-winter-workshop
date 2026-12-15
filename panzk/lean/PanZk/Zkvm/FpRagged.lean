@@ -88,7 +88,7 @@ def views : SP Views := do
   let alpha ← plus5 tau w; let outer ← addC alpha 5
   let gamma ← plus5 outer w; let inner ← addC gamma 5
   let challenge ← plus5 inner m; let desc ← addC challenge 5
-  let msg ← SP.add desc (← SP.shl threeK 2)
+  let msg ← addC (← SP.add desc (← SP.shl threeK 2)) 7
   let finals ← plus15 msg w; let msgInner ← plus15 finals k
   let products ← plus5 msg sends; let cross ← plus5 products k
   let opened ← plus5 cross k; let coeff ← plus5 opened k
@@ -156,9 +156,86 @@ def regionRow : SemSrc := SP.regionC 4 "ragged_region" 1 28 do
     ((← nextWeights.flatMapM SP.extToWords) ++ [nextDraw,nextMsg,matched])
   SP.mux more r (← packExt5 (← SP.isZero more) (← SP.extToWords total))
 
+/-- Replay a complete ragged transcript interval. Input starts with the
+five pending words from the preceding entry seal, the run and region count.
+Output is the state at an isolated align after the last opened product.
+State pins come from the outer verifier in this differential. -/
+def duplexRow : SemSrc := SP.regionC 5 "ragged_duplex" 1 27 do
+  let z ← SP.const 0#64; let one ← SP.const 1#64
+  let five ← SP.const 5#64; let fifteen ← SP.const 15#64
+  let sixteen ← SP.const 16#64; let seventeen ← SP.const 17#64
+  let v ← views
+  let ptr ← SP.arg0; let draw ← SP.arg1
+  let st ← (List.range 25).mapM SP.carryIn
+  let innerEnd ← SP.carryIn 25; let region ← SP.carryIn 26
+
+  -- First draw packs the complete τ and α at rate 17, then each cubic
+  -- or quadratic message produces one field element in a fresh block.
+  let prefixDraw ← SP.ltu draw v.outer
+  let outer ← SP.ltu ptr v.finals
+  let finals ← SP.ltu ptr v.msgInner
+  let sealStart ← SP.sub v.products five
+  let inner ← SP.ltu ptr sealStart
+  let beforeOpen ← SP.ltu ptr v.opened
+  let advance ← SP.and inner (← SP.eq ptr innerEnd)
+  let nextRegion ← SP.add region (← SP.and advance one)
+  SP.trapIf (← SP.isZero (← SP.ltu nextRegion v.k))
+  let nextDesc ← SP.add v.desc (← SP.shl (← SP.add nextRegion (← SP.shl nextRegion 1)) 2)
+  let n := (← arenaWordsDyn advance (← addC nextDesc 1) 1).getD 0 z
+  let nextEnd ← SP.mux advance (← plus5 (← addC ptr 5) (← SP.shl n 1)) innerEnd
+  let innerWords ← SP.mux advance fifteen (← SP.const 10#64)
+  let remaining ← SP.mux prefixDraw (← SP.sub v.msg ptr)
+    (← SP.mux outer fifteen (← SP.mux finals (← SP.sub v.msgInner ptr)
+      (← SP.mux inner innerWords (← SP.sub (← SP.mux beforeOpen v.opened v.coeff) ptr))))
+  let close ← SP.ltu remaining seventeen
+  let len ← SP.mux close remaining sixteen
+  let drawLeft ← SP.sub v.outer draw
+  let tauWords ← SP.mux (← SP.ltu drawLeft seventeen) drawLeft seventeen
+  let consume ← SP.mux prefixDraw tauWords (← SP.and (← SP.and close beforeOpen) five)
+
+  -- Reproduce the word duplex with domain 0x30 and rate-word 16 padding.
+  let msg ← arenaWordsDyn one ptr 16
+  let mut input : List Nat := []
+  for i in List.range 25 do
+    let mut lane := st.getD i z
+    if i < 17 then
+      let j ← SP.const (BitVec.ofNat 64 i)
+      let pad ← SP.and (← SP.eq j len) (← SP.const 0x30#64)
+      let word ← SP.and (← SP.ltu j len) (msg.getD i z)
+      lane ← SP.xor lane (← SP.xor word pad)
+      if i = 16 then lane ← SP.xor lane (← SP.const 0x8000000000000000#64)
+    input := input ++ [lane]
+  let out ← SP.perm input
+  let expected ← arenaWordsDyn (← SP.neZero consume) draw 17
+  let mut bad := z
+  for i in List.range 17 do
+    let diff ← SP.xor (out.getD i z) (expected.getD i z)
+    bad ← SP.or bad (← SP.and (← SP.ltu (← SP.const (BitVec.ofNat 64 i)) consume) diff)
+  let nextPtr ← SP.add ptr len; let nextDraw ← SP.add draw consume
+  let more ← SP.ltu nextPtr v.coeff
+  let fin ← SP.isZero more
+  let statePtr ← plus15 (← plus5 v.coeff v.sends) v.k
+  let after ← arenaWordsDyn fin (← addC statePtr 25) 25
+  SP.trapIf (← orAll [← SP.neZero bad,
+    ← SP.and fin (← neqWords (out ++ [nextPtr,nextDraw,nextEnd,← addC nextRegion 1])
+      (after ++ [v.coeff,v.desc,sealStart,v.k]))])
+  SP.callNext more (← SP.const 5#64) nextPtr nextDraw (out ++ [nextEnd, nextRegion])
+
+def replay (v : Views) : SP Unit := do
+  let one ← SP.const 1#64
+  let z ← SP.const 0#64
+  let statePtr ← plus15 (← plus5 v.coeff v.sends) v.k
+  let st ← arenaWordsDyn one statePtr 25
+  let n := (← arenaWordsDyn one (← addC v.desc 1) 1).getD 0 z
+  let end0 ← plus5 v.msgInner (← SP.shl n 1)
+  SP.trapIf (← neqWords (← arenaWordsDyn one (← SP.subK v.msg 2#64) 2) [one,v.k])
+  let _ ← SP.callC one (← SP.const 5#64) (← SP.subK v.msg 7#64) v.tau (st ++ [end0,z])
+  pure ()
+
 def entry : SemSrc := SP.region 0 "ragged_bank" 1 do
   let z ← SP.const 0#64; let one ← SP.const 1#64
   let v ← views
+  replay v
   let lambda ← atExt (← SP.const 6#64)
   let l2 ← SP.extMul lambda lambda
   let l4 ← SP.extMul l2 l2
@@ -175,7 +252,7 @@ def entry : SemSrc := SP.region 0 "ragged_bank" 1 do
 
 def book : SemBook :=
   { name := "fp_ragged_bank", hashKind := .turboShake12, rootMode := .retWord,
-    srcs := [entry, reverseRow 1 false, reverseRow 2 true, factorRow, regionRow] }
+    srcs := [entry, reverseRow 1 false, reverseRow 2 true, factorRow, regionRow, duplexRow] }
 
 end PanZk.Zkvm.FpRagged
 
