@@ -40,6 +40,19 @@ done
 
 The tier selects the auction control. The program checks the handoff itself, then a separate process replays the work against independently supplied job and payout expectations.
 
+### Recovered purchases
+
+Both local auction profiles recovered 140 quote units, reserved 10 for each worker and returned 120 as immediate change. Each worker earned 4 for two verified tokens. The buyer reopened with 132 including both six-unit refunds. The controls recovered 136 with one idle lease and 140 with both idle. An unreadable memo did not prevent the buyer recovering the second refund from its ledger leaf.
+
+| Auction profile | Funding proof | Claim A | Claim B | Independently replayed responses |
+| --- | ---: | ---: | ---: | ---: |
+| Everyday80 | 268,792 B | 264,706 B | 263,442 B | 4,098,032 B |
+| Standard128 | 574,792 B | 577,250 B | 579,578 B | 4,097,750 B |
+
+Each fresh auditor checked four tokens and eight paid units against 1,148 bytes of independent pins. Separate sampled generations produced different tokens. The 244-byte private record recovered the same paid prefix across preparation, a real failure to replace the successor journal, and retry after linking. Both runs preserved the donor voucher and started successor billing at zero.
+
+The integrated build exposed a stale assumption that the auction returned just one delivery. The example now selects the buyer from the seller and buyer pair before scanning. The recorded executions used direct Rust linkage of that corrected example against the Cargo-built test-profile libraries while another lane held the build lock. The exact Cargo command above still needs a repeat on an idle target.
+
 ### Review results
 
 The [first review](review-cycle.md) led to 282 open items. A later full-file reading contributed 66 more. Thirty-four assignments covered all 348, with coordination for shared sources and separate integration checks. Multiple IDs can refer to the same repair.
