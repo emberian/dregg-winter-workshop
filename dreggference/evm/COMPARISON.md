@@ -56,23 +56,31 @@ the receipt cells empty until a real terminal verifier checks the spend.
 
 ### Target for the terminal verifier
 
-The seeded small proof wrapped in the current `spendPrivate` ABI would use
-106,532 calldata bytes. Its ordinary intrinsic cost is 1,715,516 gas and
-its transaction floor is 4,257,290 gas. With the upper-length settlement
-measurement above as a conservative proxy, the verifier could use about
-2,374,025 gas before lifting the transaction above its floor. The budget
-to match the published self-transfer receipt is about 2,573,046 gas
-(4,456,311 − 1,715,516 − 167,749). This is a planning estimate for that
-calldata shape. Recompute it for the actual terminal proof, call overhead
-and settlement state. Once verification fits under the floor, smaller
-calldata is needed for further receipt savings.
+The seeded Quarter proof is 93,656 bytes. Include 352 bytes for the
+public words required by the statement front, then ABI padding and the
+spend header. The 94,404 calldata bytes cost 1,521,264 gas at ordinary
+intrinsic prices and set a 3,771,660 gas floor. With the 167,749 gas
+settlement proxy, a verifier could use 2,082,647 gas before exceeding the
+floor, or 2,767,298 gas to match the 4,456,311 gas reference receipt.
+These numbers are budgets for this encoding. The measured binary Merkle
+subcheck alone costs 32,385,074 gas.
+
+The [direct WHIR experiment](test/Jsp2WhirPublic.t.sol) uses different
+calldata and proves a smaller claim. The 57,252-byte call costs an
+estimated 3,260,852 gas including intrinsic gas in the Foundry model.
+The isolated Prague Anvil trace used 3,257,897 gas. The verifier checks
+an opening and the public words. That leaves roughly 1.03M gas for all
+private constraints, additional calldata, call overhead and any settlement
+cost above the proxy after reserving 167,749 gas. Recompute this once the
+proof includes the private rows. The [recursive tree experiment](README.md#settlement-experiments)
+also checks a partial claim and currently expands a single proof.
 
 ### Client comparison
 
 Both direct relations have two inputs, three output commitments, uint128
 amounts and a 32-bit leaf index. The local tree has 16 four-way levels. SEAL
-has 32 binary levels. The local small proof measured 106,120 bytes on the
-seeded native fixture. SEAL reports 79,264–79,456 bytes for its EVM proof.
+has 32 binary levels. The native fixture measured 106,120 bytes for Small
+and 93,656 bytes for Quarter. SEAL reports 79,264–79,456 bytes for its EVM proof.
 The profiles differ. Its P100T direct proof reports 105.67 bits for the
 smallest term and 104.72 bits when summing the error terms. Our
 [conditional QROM opening certificate](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean)
@@ -80,10 +88,16 @@ targets 128 bits for the opening. Neither figure establishes the other
 system's whole-protocol security.
 
 Local Chrome 159 ran the two-input self-transfer workload three times per
-mode. The median of the last two runs was 2.207 s single-threaded and
-0.923 s on three threads with the small schedule. Wasm linear memory reached
-135.125 and 159 MiB. Timing includes witness construction and a self-check,
-excludes building the tree and loading the module. The reference reports
+mode. Median times for runs two and three include witness construction and
+the local proof check. They exclude module loading and tree construction.
+
+| Schedule | One thread | Three threads | Wasm linear memory, one / three |
+| --- | ---: | ---: | ---: |
+| Fast | 1.664 s | 0.732 s | 37.94 / 40.88 MiB |
+| Small | 2.212 s | 0.916 s | 135.19 / 151.63 MiB |
+| Quarter | 2.395 s | 1.006 s | 155.50 / 194.31 MiB |
+
+The reference reports
 4.35–4.80 s single-threaded and 0.82–0.90 s threaded on an M4 Pro, with 12
 Chromium or 8 WebKit threads. For a speed comparison rerun both clients on
 one machine with matching threads, browser version, cache state, timer
@@ -93,7 +107,7 @@ boundaries and process memory sampling. Keep raw repetitions.
 
 | Workstream | Current boundary | Next test of parity |
 | --- | --- | --- |
-| Settlement | Browser proofs verify locally and match the vault digest. WHIR fixtures check openings only. | Settle a one-note transfer, two-note transfer and withdrawal on Osaka with a verifier checking the entire relation. Check spent flags, balances, new commitments and publication. |
+| Settlement | Browser proofs verify locally and match the vault digest. The direct WHIR test checks an opening and public inputs. The binary front reconstructs the complete statement. | Settle a one-note transfer, two-note transfer and withdrawal on Osaka with a verifier checking the entire relation. Check spent flags, balances, new commitments and publication. |
 | Delivery and recovery | Passkey custody, snapshot reconstruction, proof-bound memo hashes and a log event. | Download the whole encrypted feed, authenticate each envelope against settlement, restore incoming notes from an encrypted export or sender file after relay expiry. Recover change and deposit openings without a daemon. |
 | Pending payments and links | Current standard inputs require one owner. Cross-chain refunds concern escrow. | Prove claim and refund branches with a shared nullifier and a delay measured from the recorded root. Test both orderings, old roots and a lone recipient. |
 | Relaying | A private fee note is possible. The benchmark withdrawal also uses a fee note. | Bind fee, expiry, submission context and delivery hash. Test sponsored permit deposits, a public withdrawal fee, relay failover and direct resubmission. Compare equivalent fee types. |
