@@ -837,6 +837,23 @@ pub enum EscrowLifecycle {
     RefundedToMaker,
 }
 
+/// First actionable origin timestamp after an inclusive waiting period.
+/// Both phases need this extra tick. See docs/notes/EscrowWindow.lean.
+#[cfg(feature = "alloc")]
+fn after_grace(start: u64, grace: u64) -> Result<u64, InterchainError> {
+    start.checked_add(grace).and_then(|t| t.checked_add(1)).ok_or(InterchainError::Overflow)
+}
+
+/// Wallet projection. The actual credit always comes from the stored terms.
+#[cfg(feature = "alloc")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryStep {
+    RequestFrom(u64),
+    FinalizeFrom(u64),
+    PaidSolver,
+    RefundedMaker,
+}
+
 #[cfg(feature = "alloc")]
 impl InterchainSettlementVerifier {
     pub fn new(spine_scope: [u8; 32], finality_grace_period: u64) -> Self {
@@ -867,6 +884,8 @@ impl InterchainSettlementVerifier {
         if terms.expiry_timestamp <= now_ts {
             return Err(InterchainError::OrderExpired);
         }
+        let first_request = after_grace(terms.expiry_timestamp, self.finality_grace_period)?;
+        after_grace(first_request, self.finality_grace_period)?;
         let id = terms.intent_id();
         if self.escrows.contains_key(&id) {
             return Err(InterchainError::IntentAlreadyExists);
@@ -1036,6 +1055,21 @@ impl InterchainSettlementVerifier {
         Ok(())
     }
 
+    /// Reload from the authoritative origin ledger using just the intent ID.
+    /// A deadline enables a call. It never establishes that the call succeeded.
+    pub fn recovery_step(&self, id: &[u8; 32]) -> Result<RecoveryStep, InterchainError> {
+        let (terms, status) = self.escrows.get(id).ok_or(InterchainError::IntentNotOpen)?;
+        Ok(match status {
+            EscrowLifecycle::Open => RecoveryStep::RequestFrom(
+                after_grace(terms.expiry_timestamp, self.finality_grace_period)?,
+            ),
+            EscrowLifecycle::RefundRequested { challenge_deadline, .. } =>
+                RecoveryStep::FinalizeFrom(challenge_deadline.checked_add(1).ok_or(InterchainError::Overflow)?),
+            EscrowLifecycle::SettledToSolver => RecoveryStep::PaidSolver,
+            EscrowLifecycle::RefundedToMaker => RecoveryStep::RefundedMaker,
+        })
+    }
+
     /// **Phase 1 of 2-phase async-safe origin refund (`W5_09 C2`):**
     /// After `expiry + finality_grace_period`, opens a refund challenge window
     /// `[now_ts, now_ts + finality_grace_period]` without releasing funds yet. Any solver
@@ -1046,36 +1080,26 @@ impl InterchainSettlementVerifier {
         terms: &CrossChainCoReceiptTerms,
         now_ts: u64,
     ) -> Result<u64, InterchainError> {
-        let id = terms.intent_id();
-        let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
-            return Err(InterchainError::IntentNotOpen);
-        };
-        if status != EscrowLifecycle::Open {
+        self.request_refund_by_id(&terms.intent_id(), now_ts)
+    }
+
+    pub fn request_refund_by_id(
+        &mut self,
+        id: &[u8; 32],
+        now_ts: u64,
+    ) -> Result<u64, InterchainError> {
+        let (terms, status) = self.escrows.get_mut(id).ok_or(InterchainError::IntentNotOpen)?;
+        if *status != EscrowLifecycle::Open {
             return Err(InterchainError::IntentNotOpen);
         }
-        let deadline = esc_terms
-            .expiry_timestamp
-            .checked_add(self.finality_grace_period)
-            .ok_or(InterchainError::Overflow)?;
-        if now_ts <= deadline {
+        if now_ts < after_grace(terms.expiry_timestamp, self.finality_grace_period)? {
             return Err(InterchainError::NotYetExpired);
         }
-        if self.filled_on_target.contains(&id) {
+        if self.filled_on_target.contains(id) {
             return Err(InterchainError::IntentAlreadySettled);
         }
-        let challenge_deadline = now_ts
-            .checked_add(self.finality_grace_period)
-            .ok_or(InterchainError::Overflow)?;
-        self.escrows.insert(
-            id,
-            (
-                esc_terms,
-                EscrowLifecycle::RefundRequested {
-                    requested_at: now_ts,
-                    challenge_deadline,
-                },
-            ),
-        );
+        let challenge_deadline = after_grace(now_ts, self.finality_grace_period)? - 1;
+        *status = EscrowLifecycle::RefundRequested { requested_at: now_ts, challenge_deadline };
         Ok(challenge_deadline)
     }
 
@@ -1087,11 +1111,19 @@ impl InterchainSettlementVerifier {
         terms: &CrossChainCoReceiptTerms,
         now_ts: u64,
     ) -> Result<(), InterchainError> {
-        let id = terms.intent_id();
-        let Some((esc_terms, status)) = self.escrows.get(&id).copied() else {
-            return Err(InterchainError::IntentNotOpen);
-        };
-        let challenge_deadline = match status {
+        self.finalize_refund_and_apply(&terms.intent_id(), now_ts, |_, _, _| Ok(()))
+    }
+
+    /// The host must stage its credit to the stored owner root or roll it
+    /// back on error. A failed credit leaves the existing request live.
+    pub fn finalize_refund_and_apply(
+        &mut self,
+        id: &[u8; 32],
+        now_ts: u64,
+        credit: impl FnOnce([u8; 32], [u8; 32], u128) -> Result<(), InterchainError>,
+    ) -> Result<(), InterchainError> {
+        let (terms, status) = self.escrows.get_mut(id).ok_or(InterchainError::IntentNotOpen)?;
+        let challenge_deadline = match *status {
             EscrowLifecycle::RefundRequested { challenge_deadline, .. } => challenge_deadline,
             EscrowLifecycle::Open => return Err(InterchainError::RefundNotRequested),
             EscrowLifecycle::SettledToSolver | EscrowLifecycle::RefundedToMaker => {
@@ -1101,10 +1133,11 @@ impl InterchainSettlementVerifier {
         if now_ts <= challenge_deadline {
             return Err(InterchainError::RefundChallengeWindowOpen);
         }
-        if self.filled_on_target.contains(&id) {
+        if self.filled_on_target.contains(id) {
             return Err(InterchainError::IntentAlreadySettled);
         }
-        self.escrows.insert(id, (esc_terms, EscrowLifecycle::RefundedToMaker));
+        credit(terms.owner_root, terms.sell_asset, terms.sell_amount)?;
+        *status = EscrowLifecycle::RefundedToMaker;
         Ok(())
     }
 
@@ -1225,6 +1258,70 @@ mod tests {
     }
 
     #[test]
+    fn recovery_after_departure_uses_stored_terms_and_real_request_time() {
+        use RecoveryStep::*;
+        let mut v = InterchainSettlementVerifier::new([42; 32], 10);
+        let id = v.escrow_on_origin(solana_fixture().2, 1).unwrap();
+        assert_eq!(v.recovery_step(&id), Ok(RequestFrom(111)));
+        assert_eq!(v.request_refund_by_id(&id, 115), Ok(125));
+        assert_eq!(v.recovery_step(&id), Ok(FinalizeFrom(126)));
+        assert_eq!(v.finalize_refund_and_apply(&id, 125, |_, _, _| unreachable!()),
+                   Err(InterchainError::RefundChallengeWindowOpen));
+        assert_eq!(v.finalize_refund_and_apply(&id, 126, |_, _, _| Err(InterchainError::Overflow)),
+                   Err(InterchainError::Overflow));
+        assert_eq!(v.recovery_step(&id), Ok(FinalizeFrom(126)));
+        v.finalize_refund_and_apply(&id, 127, |owner, asset, amount| {
+            assert_eq!((owner, asset, amount), ([12; 32], [10; 32], 73));
+            Ok(())
+        }).unwrap();
+        assert_eq!(v.recovery_step(&id), Ok(RefundedMaker));
+        assert_eq!(v.finalize_refund_and_apply(&id, 128, |_, _, _| unreachable!()),
+                   Err(InterchainError::IntentNotOpen));
+    }
+
+    #[test]
+    fn lean_refund_schedule_vectors() {
+        // Generated by docs/notes/EscrowVectors.lean, checked by check-recovery.sh.
+        let vectors = include_str!("../tests/fixtures/escrow-window.csv");
+        assert!(!vectors.is_empty());
+        for line in vectors.lines() {
+            let [expiry, grace, request, finish, expected]: [u64; 5] = line.split(',')
+                .map(|n| n.parse().unwrap()).collect::<alloc::vec::Vec<_>>().try_into().unwrap();
+            let mut v = InterchainSettlementVerifier::new([42; 32], grace);
+            let terms = CrossChainCoReceiptTerms { expiry_timestamp: expiry, ..solana_fixture().2 };
+            let result = match v.escrow_on_origin(terms, 0) {
+                Err(_) => 0,
+                Ok(id) => match v.request_refund_by_id(&id, request) {
+                    Err(_) => 1,
+                    Ok(_) => match v.finalize_origin_refund(&terms, finish) {
+                        Err(_) => 2,
+                        Ok(()) => 3,
+                    },
+                },
+            };
+            assert_eq!(result, expected, "{line}");
+        }
+    }
+
+    #[test]
+    fn representable_recovery_horizon() {
+        for grace in [0, 10] {
+            let mut v = InterchainSettlementVerifier::new([42; 32], grace);
+            let mut terms = solana_fixture().2;
+            terms.expiry_timestamp = u64::MAX - 2 * grace - 1;
+            assert_eq!(v.escrow_on_origin(terms, 0), Err(InterchainError::Overflow));
+            terms.expiry_timestamp -= 1;
+            let id = v.escrow_on_origin(terms, 0).unwrap();
+            let last = u64::MAX - grace - 1;
+            let mut late = v.clone();
+            assert_eq!(late.request_refund_by_id(&id, last + 1), Err(InterchainError::Overflow));
+            assert_eq!(late.recovery_step(&id), Ok(RecoveryStep::RequestFrom(last)));
+            assert_eq!(v.request_refund_by_id(&id, last), Ok(u64::MAX - 1));
+            assert_eq!(v.finalize_origin_refund(&terms, u64::MAX), Ok(()));
+        }
+    }
+
+    #[test]
     fn open_solver_payout_is_chosen_at_fill_and_authenticated_in_outbox() {
         let (scope, reserved, fixed_terms) = solana_fixture();
         let order = SolanaOpenOrder { salt: reserved.salt };
@@ -1290,6 +1387,7 @@ mod tests {
             paid = Some(p);
             Ok(())
         }).unwrap();
+        assert_eq!(v.recovery_step(&terms.intent_id()), Ok(RecoveryStep::PaidSolver));
         assert_eq!(paid, Some(SolanaOriginPayout { account: [19; 32], asset: [10; 32], amount: 73 }));
         assert_eq!(v.finalize_origin_refund(&terms, 122), Err(InterchainError::IntentNotOpen));
         assert_eq!(
