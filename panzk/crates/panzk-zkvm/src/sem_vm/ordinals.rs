@@ -30,9 +30,18 @@ impl SemVmProgram {
         stmt: &SemVmStatement,
         shape: &SemTraceShape,
     ) -> Result<Vec<RunOrdinal>, SemVmError> {
-        self.validate_shape(shape, true)?;
+        self.validate_successor_shape(shape)?;
         let plan = self.build_zk_systems_and_layout(shape, false)?;
-        let cos = self.hidden_coprocessors(&plan, stmt, shape, None)?;
+        self.zk_query_ordinals_with_plan(stmt, shape, &plan)
+    }
+
+    pub(super) fn zk_query_ordinals_with_plan(
+        &self,
+        stmt: &SemVmStatement,
+        shape: &SemTraceShape,
+        plan: &ZkPlan,
+    ) -> Result<Vec<RunOrdinal>, SemVmError> {
+        let cos = self.hidden_coprocessors(plan, stmt, shape, None)?;
         let mut runs = Vec::new();
         let (mut slot, mut claim, mut query) = (0, 0, 0);
         let layout = &plan.layout;
