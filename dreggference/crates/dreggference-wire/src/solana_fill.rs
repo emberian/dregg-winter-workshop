@@ -9,7 +9,7 @@ use crate::interchain::{
 };
 
 pub mod origin;
-#[cfg(feature = "alloc")]
+#[cfg(any(feature = "alloc", feature = "fill-evidence"))]
 pub mod evidence;
 
 type Word = [u8; 32];

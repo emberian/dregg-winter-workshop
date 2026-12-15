@@ -17,8 +17,8 @@ Each row takes an additional independent 92-byte pin. The fill used
 126,837 gas and publication used 86,647, for **213,484 target gas**.
 These are receipts from two real local calls. They exclude deployment,
 initialization, a subsequent private spend and the [Solana origin
-transactions](solana-origin.md). The evidence is checked off chain and
-the byte counts are raw witness sizes before transport.
+transactions](solana-origin.md). The byte counts are raw witnesses before
+transport. The host and the optional SBF adapter use the same verifier.
 
 ## Contract between Lair and the verifier
 
@@ -53,9 +53,33 @@ the byte counts are raw witness sizes before transport.
    assumes the sentinel cannot be cleared. A missing response, a truncated
    path or a different event supplies no evidence for recovery.
 
-The EVM note root, the execution block hash and the modeled Spine outbox
-root serve different purposes. Only the last enters the current Solana
-adapter account. A relay can require a negative before proposing recovery,
+## Optional Solana adapter
+
+The [standalone SBF program](../../dreggference/crates/dreggference-fill-adapter/src/lib.rs)
+moves the modeled boundary to a **checkpoint account**. The test harness
+assigns the read-only account to the fixed demo authority `[0xce; 32]`.
+Its 132 bytes contain `DRGXCP01`, the configured Spine scope and the
+92-byte pin. The adapter checks ownership, tag, size and scope. The
+operator must arrange for this account to represent a finalized block
+under that policy. No consensus client is included.
+
+The [SDK packet builder](../../dreggference/crates/dreggference-sdk/src/spine_vault/origin/adapter.rs)
+has the relayer and a fresh ephemeral key sign a single v1 packet. They
+create a 104-byte adapter-owned account, invoke the adapter with the raw
+witness inline, submit the origin instruction and close the temporary
+record. The validator checks the entire sequence atomically.
+
+| Opcode | Accounts in order | Result |
+|---|---|---|
+| 1 followed by the fill witness | Read-only checkpoint, writable zeroed record | `DRGXCR01` + Spine scope + target scope + singleton leaf hash |
+| 2 followed by the gap witness | Read-only checkpoint, writable zeroed record | `DRGXCA01` + Spine scope + intent ID + execution block hash |
+| 3 alone | Writable signing record, writable refund recipient | Close record and return its lamports |
+
+The EVM note root, execution block hash and Spine outbox root serve
+different purposes. Only the singleton outbox root in a positive record
+can satisfy the current origin claim. The origin derives the same leaf
+from its funded terms, the checked timestamp and the full payee address.
+A relay can require a negative before proposing recovery,
 but the current origin program permits timer-only recovery by another
 operator. Neither witness establishes consensus, canonicality, data
 availability, adapter publication or timely inclusion of the Solana
@@ -70,6 +94,14 @@ encoded trie nodes. After that prefix, `DRGFEV01` carries three byte
 strings for a shared receipt branch and leaves at RLP(0) and RLP(1).
 `DRGNAE01` carries the fill-key storage path. The decoder bounds the
 bundle at 65,535 bytes and paths at 65 nodes. These are local test limits.
+
+Build the optional adapter independently. Its narrow `fill-evidence`
+feature enables just the RLP decoder heap. It shares the origin program's
+Keccak syscall on SBF.
+
+```sh
+(cd dreggference/crates/dreggference-fill-adapter && DSIG_THREADS=2 cargo-build-sbf --arch v3 -j2)
+```
 
 Run the [offline tests](../../dreggference/crates/dreggference-wire/tests/solana_fill_evidence.rs)
 with the committed witnesses.

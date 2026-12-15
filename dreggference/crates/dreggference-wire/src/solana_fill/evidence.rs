@@ -5,7 +5,8 @@
 //! Spine root. The caller must match the order and Spine to its reservation.
 use super::*;
 use crate::interchain::{evm_quad_node_hash as evm_quad_node, EVM_QUAD_DEPTH};
-use alloc::vec::Vec;
+extern crate alloc;
+use self::alloc::vec::Vec;
 
 type Check<T> = Result<T, &'static str>;
 
@@ -116,7 +117,9 @@ impl<'a> Item<'a> {
             return Err("expected RLP list");
         }
         let mut b = self.body;
-        let mut v = Vec::new();
+        // The SBF bump allocator never recycles grown vectors. Arity is
+        // capped at 65, and most lists have an exact required length.
+        let mut v = Vec::with_capacity(max.min(self.body.len()));
         while !b.is_empty() {
             if v.len() >= max {
                 return Err("too many items");
@@ -221,6 +224,7 @@ struct Context {
     storage: Word,
 }
 
+#[inline(never)]
 fn context(
     pin: &Checkpoint,
     order: &[u8; 596],
@@ -345,6 +349,7 @@ fn bundle(bytes: &[u8]) -> Check<Item<'_>> {
 /// Verify a two-transaction block containing a native fill and publication.
 /// The receipt keys are RLP(0) and RLP(1). Restrict this first fixture to
 /// leaf zero, so all 48 siblings are deterministic empty subtrees.
+#[inline(never)]
 pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
     let [tag, order, header, account, scope, branch, a, b] = bundle(bytes)?.fields()?;
     if tag.bytes()? != b"DRGFEV01" {
@@ -403,6 +408,7 @@ pub fn verify(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedFill> {
 /// A strict negative requires a checkpoint past expiry under the same
 /// immutable vault and a verified gap at the shared fill-key mapping.
 /// A missing witness, or either ABI setting that key, cannot authorize it.
+#[inline(never)]
 pub fn verify_empty(pin: &Checkpoint, bytes: &[u8]) -> Check<VerifiedEmpty> {
     let [tag, order, header, account, scope, empty] = bundle(bytes)?.fields()?;
     if tag.bytes()? != b"DRGNAE01" {

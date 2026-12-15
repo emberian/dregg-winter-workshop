@@ -18,7 +18,7 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-use dsig_field::keccak::keccak256;
+use crate::anon_pool::keccak256_hash as keccak256;
 #[cfg(feature = "alloc")]
 use dsig_field::keccak::{round, RC, RC12};
 
