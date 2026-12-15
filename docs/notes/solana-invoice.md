@@ -159,3 +159,40 @@ authorizes exactly one price. Run `scripts/check-solana-service` for
 528 exit-range comparisons, including overflow boundaries, and the
 other service controls. These are arithmetic and model results. The
 signed SBF test separately checks account routing and rollback.
+
+## What would change the quote most
+
+A 50-packet spend costs operators 250,000 lamports of base fees and
+2,926,080 retained in accounts. At zero priority bid, eliminating all
+base fees would save 7.9% of those two items. In this LiteSVM run the
+two 8-byte spent accounts each retain 690,880 and the 176-byte
+publication retains 1,544,320. These are locked balances. They are
+distinct from signature charges and the recoverable stage advance.
+
+Run [scripts/solana-state-cost](../../scripts/solana-state-cost) for a
+candidate layout. Keep both exact 32-byte nullifiers, the published
+root and all three output commitments. Store 64 entries per page,
+with a 56-byte header. Spread the spent set over 256 prefixes. Each
+spend is still independent. On the observed local rent schedule, the
+following are *modeled average retained lamports per spend*.
+
+| Completed spends | Grow on use | Provision each page at first use |
+|---:|---:|---:|
+| 1 | 3,775,869 | 65,182,909 |
+| 5 | 2,999,223 | 30,792,639 |
+| 256 | 1,798,679 | 10,474,896 |
+| 4,096 | 1,048,385 | 1,373,505 |
+
+The model assumes independent uniform prefixes and a homogeneous
+spend-only history. It omits any new index, proof or account-lock cost.
+An adaptive user may select a crowded or empty prefix. A new page
+adds 934,720 lamports of overhead. A spend touching three fresh pages
+locks 3,779,520 before fees, exceeding the current quote. A flat quote
+therefore needs an explicit reserve or a payer for each new page.
+
+Before changing the layout, require an exact duplicate check across
+overflow pages, a bound on the accounts a single exit needs, a fallback
+for unavailable path providers, private lookup and a cold reconstruction
+test mixing deposits and spends. Compare growing pages to a committed
+spent-set root with independently refreshed witnesses. The latter saves
+ledger space only if the availability and refresh obligations are met.
