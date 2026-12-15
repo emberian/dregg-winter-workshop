@@ -1,3 +1,5 @@
+import Std.Data.HashSet
+import Std.Data.HashMap
 import PanZk.Zkvm.SemVmRegionsEmit
 
 /-! Relocate the bound opening verifier as an ordinary SemVM subprogram.
@@ -16,7 +18,51 @@ open PanZk.Zkvm.SemVmRegionsEmit
 
 set_option autoImplicit false
 
-private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) : SP Nat := do
+/-- Relocating the left operand commutes with address arithmetic,
+including across 64-bit wraparound. -/
+theorem relocateAdd (base x k : BitVec 64) : base + (x + k) = (base + x) + k := by
+  simp [BitVec.add_assoc]
+theorem relocateSub (base x k : BitVec 64) : base + (x - k) = (base + x) - k := by
+  simp [BitVec.sub_eq_add_neg, BitVec.add_assoc]
+
+/-- Local word operands and the optional address operand. A relocated
+sum needs only its left input in absolute coordinates. All guards, call
+arguments, return values and carries stay local. Field ids are separate. -/
+private def uses (op : SOp) (moveBase : Bool) : List Nat × Option Nat :=
+  match op with
+  | .consRead c p | .hashRead c p => ([c], some p)
+  | .add a b | .sub a b => if moveBase then ([b], some a) else ([a,b], none)
+  | .const _ | .extLin .. | .extMul .. | .extToWords .. => ([], none)
+  | .xor a b | .and a b | .or a b | .mul a b | .ltu a b => ([a,b], none)
+  | .not a | .shift a _ | .isZero a | .neZero a | .bit0 a | .trap a | .peek a .. =>
+    ([a], none)
+  | .mux c a b | .consAlloc c a b => ([c,a,b], none)
+  | .hashAlloc c a b d e => ([c,a,b,d,e], none)
+  | .hash c ws => (c :: ws, none)
+  | .hashAl ws _ | .extFromWords ws | .block _ ws => (ws, none)
+  | .call c dst a b carry _ => (c :: dst :: a :: b :: carry, none)
+  | .callRow0 c _ a b carry | .look c _ _ a b carry => (c :: a :: b :: carry, none)
+  | .tread c key .. => ([c,key], none)
+
+/-- Uses follow their definitions. Walking backwards, each definition
+therefore sees all consumers, including mixed address and ordinary uses. -/
+private def addressOnly (src : SemSrc) : Std.HashSet Nat := Id.run do
+  let mut ordinary : Std.HashSet Nat := ({} : Std.HashSet Nat).insert src.ret
+  let mut addresses : Std.HashSet Nat := {}
+  let mut moved : Std.HashSet Nat := {}
+  let mut i := src.ops.foldl (fun n op => n + op.outs) (2 + src.ncarry)
+  for op in src.ops.reverse do
+    i := i - op.outs
+    let candidate := match op with
+      | .add .. | .sub .. => addresses.contains i && !ordinary.contains i
+      | _ => false
+    if candidate then moved := moved.insert i
+    let (words, cell) := uses op candidate
+    for w in words do ordinary := ordinary.insert w
+    if let some p := cell then addresses := addresses.insert p
+  return moved
+
+private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) (addresses : Std.HashMap Nat Nat) : SP Nat := do
   let w := fun (i : Nat) => ids[i]!
   let reloc := fun id => SP.addK (w id) (BitVec.ofNat 64 offset)
   let relative := fun en ptr => do
@@ -37,8 +83,8 @@ private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) : SP Nat := d
   | .bit0 a => SP.bit0 (w a)
   | .mux m t f => SP.mux (w m) (w t) (w f)
   | .trap c => SP.emit (.trap (w c))
-  | .consRead c p => SP.emit (.consRead (w c) (← SP.add base (w p)))
-  | .hashRead c p => SP.emit (.hashRead (w c) (← SP.add base (w p)))
+  | .consRead c p => SP.emit (.consRead (w c) addresses[p]!)
+  | .hashRead c p => SP.emit (.hashRead (w c) addresses[p]!)
   | .consAlloc c f s => relative c (← SP.consAlloc (w c) (w f) (w s))
   | .hashAlloc c a b d e => relative c (← SP.hashAlloc (w c) (w a) (w b) (w d) (w e))
   | .hash c xs => SP.emit (.hash (w c) (xs.map w))
@@ -61,12 +107,46 @@ private def remap (op : SOp) (ids : Array Nat) (offset base : Nat) : SP Nat := d
 def region (offset : Nat) (src : SemSrc) : SemSrc :=
     SP.regionC (offset + src.regionId) s!"pcs{offset}_{src.name}" src.cost (src.ncarry + 1) do
   let base ← SP.carryIn src.ncarry
+  let moved := addressOnly src
   let mut ids := (List.range (2 + src.ncarry)).toArray
+  let mut addresses : Std.HashMap Nat Nat := {}
   for op in src.ops do
-    let out ← remap op ids offset base
+    let i := ids.size
+    -- A zero-word operation shares the following definition's id.
+    let moveBase := op.outs == 1 && moved.contains i
+    if let some p := (uses op moveBase).2 then
+      unless addresses.contains p do
+        let absolute ← SP.add base ids[p]!
+        addresses := addresses.insert p absolute
+    let out ← match op with
+      | .add a b => SP.add (if moveBase then addresses[a]! else ids[a]!) ids[b]!
+      | .sub a b => SP.sub (if moveBase then addresses[a]! else ids[a]!) ids[b]!
+      | _ => remap op ids offset base addresses
+    if moveBase then addresses := addresses.insert i out
     for j in List.range op.outs do
       ids := ids.push (out + j)
   return ids[src.ret]!
+
+-- Three reads, one conversion of the original pointer. The bases
+-- of the +1 and -1 expressions are used exclusively as addresses.
+private def stride : SemSrc :=
+  { regionId := 0, name := "stride", cost := 1, slotBase := 0, ret := 9,
+    ops := [.const 1#64, .consRead 2 0, .add 0 2, .consRead 2 5, .sub 5 2, .hashRead 2 8] }
+
+#guard (region 1 stride).ops ==
+  [.const 1#64, .add 2 0, .consRead 3 4, .add 4 3, .consRead 3 7, .sub 7 3, .hashRead 3 10]
+#guard (region 1 stride).ret == 11
+
+-- Returning the second address requires its local value. Both reads
+-- reuse the same converted cell. A trap appends no SSA word.
+private def mixed : SemSrc :=
+  { stride with
+    ret := 3
+    ops := [.const 1#64, .trap 1, .add 0 2, .consRead 2 3, .hashRead 2 3] }
+
+#guard (region 1 mixed).ops ==
+  [.const 1#64, .trap 1, .add 0 3, .add 2 4, .consRead 3 5, .hashRead 3 5]
+#guard (region 1 mixed).ret == 4
 
 def relocate (offset : Nat) (book : SemBook) : List SemSrc :=
   book.srcs.map (region offset)
