@@ -853,7 +853,7 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
       </div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <span class="badge b-std128">2.16× WASM SIMD128 PoI</span>
-        <span class="badge b-court">17,294 B EVM verifier</span>
+        <span class="badge b-court">16,740 B EVM verifier</span>
         <span class="badge b-muted">pq_ptlc.rs · PikkuFoldVerifier.lean</span>
       </div>
     </div>
@@ -893,8 +893,8 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
 
             <rect x="380" y="212" width="150" height="48" rx="5" fill="var(--amber-soft)" stroke="var(--amber)"/>
             <text x="455" y="228" text-anchor="middle" font-size="9.3" font-weight="700" fill="var(--amber)" font-family="var(--font-mono)">Bridge STATICCALL</text>
-            <text x="455" y="242" text-anchor="middle" font-size="9" fill="var(--fg-soft)">PikkuFoldVerifier (17.3 KB)</text>
-            <text x="455" y="254" text-anchor="middle" font-size="8.8" fill="var(--emerald)">13.36–16.07M receipt gas</text>
+            <text x="455" y="242" text-anchor="middle" font-size="9" fill="var(--fg-soft)">PikkuFoldVerifier (16.7 KB)</text>
+            <text x="455" y="254" text-anchor="middle" font-size="8.8" fill="var(--emerald)">11.66–12.95M receipt gas</text>
 
             <line x1="463" y1="284" x2="80" y2="284" stroke="var(--emerald)" stroke-width="1.8" marker-end="url(#arr-acc)"/>
             <text x="270" y="277" text-anchor="middle" font-size="9.5" fill="var(--emerald)" font-family="var(--font-mono)">5. Blind SURB Reply + DRGDISC2 + Upfront Finality</text>
@@ -923,9 +923,9 @@ vat_c.clock_wheel.<span class="fn">spend_soonvar_nullifier</span>(soonvar.id)?;
 
 <span class="cm">// Anchorcall to a hired chain. A separate Powercall enters DreggPortal.</span>
 <span class="cm">// Solana Op 91 takes direct validity or an accumulator paired with a whole-tip stage.</span>
-<span class="cm">// Jaune EVM (DreggFiSpineBridge.bin 19,240 B -&gt; PikkuFoldVerifier.bin 17,294 B):</span>
+<span class="cm">// Jaune EVM (DreggFiSpineBridge.bin 19,240 B -&gt; PikkuFoldVerifier.bin 16,740 B):</span>
 bridge.<span class="fn">settleSpineTipVerified</span>(tip, domain, vk, index, vk_path, proof);
-<span class="cm">// Isolated verifyReceipt calls cost 13.36–16.07M gas on local Osaka Anvil. Bridge work is extra.</span></pre>
+<span class="cm">// Isolated verifyReceipt calls cost 11.66–12.95M gas on local Osaka Anvil. Bridge work is extra.</span></pre>
     </div>
   </article>
 
@@ -2103,7 +2103,7 @@ const CONSTRUCTIONS = [
     algebra: "Ragged typed regions (SVB6) on ZKU1 UniformPlan, AlignedLinkCo + KeccakInPlaceCo hiding GKR, Twist RAM",
     tier: "Qrom148",
     tierText: "Qrom148 / Standard128 / Ev80",
-    metrics: "SemVm Standard128 GPU: 358 ms (542 KiB) · Pancake cap-ring weld: 325.4 ms prove / 23.4 ms ver (200.9 KiB) · untaken regions = 0 committed bits",
+    metrics: "SemVm Standard128 GPU: 358 ms (542 KiB) · Pancake cap-ring push: 378 ms prove / 27 ms verify (897 kB measured parts, including ~203 kB VM) · untaken regions = 0 committed bits",
     leanDepth: "circuit",
     leanSummary: "SemDsl, SlabDsl, SemBookWP, PancakeSemVmWeld.lean (15/15 #assert_std_axioms: FStmt -> SemM WP + TwistRam + PrefixUmem blind-frame + .zolean bus link)",
     role: "Converged semantic zkVM kernel compiling typed Lean protocol_class specs and Pancake systems kernels to single-source SVB6 .sembook artifacts.",
@@ -2278,7 +2278,7 @@ const CONSTRUCTIONS = [
     algebra: "Ring71 = Fp61[X]/Phi_71, PikkuFold R_q49 (SHA256 for Solana SBF & Keccak256 PKFK for Jaune EVM receipts), OuterLab 4-round, AjtaiVerkle71",
     tier: "Standard128",
     tierText: "Standard128 (>=128.2b q-SVP)",
-    metrics: "Solana TTRP-PikkuFold: 14 v1 txs ($0.0105, 6.65 KiB) · EVM PKFK fixtures 12,366–17,070 B (verifyReceipt costs 13.36–16.07M gas on Osaka Anvil) · OuterLab: 38 v1 txs ($0.0285) · AjtaiVerkle71 O(1) norm",
+    metrics: "Solana TTRP-PikkuFold: 14 v1 txs ($0.0105, 6.65 KiB) · EVM PKFK fixtures 12,366–17,070 B (verifyReceipt costs 11.66–12.95M gas on Osaka Anvil) · OuterLab: 38 v1 txs ($0.0285) · AjtaiVerkle71 O(1) norm",
     leanDepth: "proto",
     leanSummary: "FastBoolSumcheck.lean, AjtaiVerkleAndVolePsi.lean (21/21 #assert_std_axioms), PikkuFoldVerifier.lean (SWAR exactness), 4-round OLB_PLAN_BYTES_MAX=249 hardened",
     role: "Lattice folding supports Solana verifier stages and Keccak-based EVM receipt verification. The two chains have distinct tip settlement interfaces.",
@@ -2400,10 +2400,10 @@ const CONSTRUCTIONS = [
     algebra: "Zero-Mathlib emberian/jaune@90038ce (73,686 EEST v21.0.2 tests) Law #1 EVM compiler + Elab/Tactics + 4-lane 49-bit SWAR PikkuFoldVerifier.bin + upfront settleSpineTipVerified + EIP-1153 TSTORE",
     tier: "Standard128",
     tierText: "Std128 receipt fixtures",
-    metrics: "PikkuFoldVerifier.bin 17,294 B · DreggFiSpineBridge.bin 19,240 B · DreggFiVault.bin 23,975 B (601 B EIP-170 headroom) · DreggPortal.bin 9,456 B · KeccakReceiptVerifier.bin 2,630 B",
+    metrics: "PikkuFoldVerifier.bin 16,740 B · DreggFiSpineBridge.bin 19,240 B · DreggFiVault.bin 23,975 B (601 B EIP-170 headroom) · DreggPortal.bin 9,456 B · KeccakReceiptVerifier.bin 2,630 B",
     leanDepth: "byte",
     leanSummary: "CompileSound.lean (evmCompile_sound_jaune_entered directly against Jaune.Frame.run / settle), Elab.lean, Tactics.lean, PikkuFoldVerifier.lean — 4,226/4,226 AxiomGate theorems, 0 Mathlib, 0 solc",
-    role: "Lean-emitted verifier and bridge. The s128_lrp_n28 verifyReceipt transaction used 16,069,743 gas on Osaka Anvil. That measures one PKFK receipt. A separate Foundry fixture exercises the bridge. Browser JoinSplit settlement still needs full private verification.",
+    role: "Lean-emitted verifier and bridge. The s128_lrp_n28 verifyReceipt transaction used 12,949,738 gas on Osaka Anvil. That measures one PKFK receipt. A separate Foundry fixture exercises the bridge. Browser JoinSplit settlement still needs full private verification.",
     theorems: [
       "evmCompile_sound_jaune & evmCompile_sound_jaune_entered (direct Jaune.Frame.run / settle)",
       "swar_add4_exact, swar_sub4_exact, swar_reduce4_32sum_exact & tooth_swar_add4_unreduced_noncanonical",
@@ -2882,7 +2882,7 @@ function renderMatrixKpis() {
     { val: String(ALL_ITEMS.length), lbl: "Live Protocol Modules Indexed" },
     { val: "100% PQ", lbl: "Zero Elliptic Curves in Proof Core" },
     { val: "4,226", lbl: "Dreggference + Jaune EVM AxiomGate" },
-    { val: "17,294 B", lbl: "Cancun EVM Std128 PikkuFoldVerifier" },
+    { val: "16,740 B", lbl: "Cancun EVM Std128 PikkuFoldVerifier" },
     { val: `${weldedCount} / ${MYCELIAL_SEAMS.length}`, lbl: "Mycelial Cross-Crate Seams Welded" }
   ];
   document.getElementById("matrix-kpis").innerHTML = kpis.map(k =>

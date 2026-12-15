@@ -69,7 +69,10 @@ intrinsic prices and set a 3,771,660 gas floor. With the 167,749 gas
 settlement proxy, a verifier could use 2,082,647 gas before exceeding the
 floor, or 2,767,298 gas to match the 4,456,311 gas reference receipt.
 These numbers are budgets for this encoding. The measured binary Merkle
-subcheck alone costs 32,385,074 gas.
+subcheck alone costs 32,385,074 gas in the Lean runtime. The
+[packed tree probe](README.md#packing-verifier-arithmetic-into-256-bit-words)
+reduces this to 9,025,306 execution gas. Integrating that result into the
+emitter and deriving the indices and expanded leaves remain open.
 
 The [direct WHIR experiment](test/Jsp2WhirPublic.t.sol) checks a polynomial
 opening and its public inputs. The [12,392-cell trace](README.md#settlement-experiments)

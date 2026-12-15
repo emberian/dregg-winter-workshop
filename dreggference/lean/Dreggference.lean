@@ -13,6 +13,7 @@ import Dreggference.InterchainConservation
 import Dreggference.ObliviousNaming
 import Dreggference.FlappyRunSlabEmit
 import Dreggference.Evm.VaultRefine
+import Dreggference.Evm.PikkuFoldMulKat
 
 /-!
 # Formal invariants for `dreggference`
