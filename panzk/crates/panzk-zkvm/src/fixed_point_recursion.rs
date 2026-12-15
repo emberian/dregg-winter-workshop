@@ -713,12 +713,107 @@ fn build_fixed_point_arena(
     arena
 }
 
+// Each hidden ragged sumcheck round absorbs its message before drawing exactly
+// one Ext challenge. Finals separate the outer rounds from gamma, segment values
+// separate inner sums, and product sealing follows the final segment. Work back
+// from the verifier's seal offset so the variable-length header needn't be parsed.
+// The arena pads each 17-word native squeeze to 18 words.
+fn ragged_points(
+    tap: &DuplexTap,
+    seal_offset: usize,
+    outer_len: usize,
+    inner_len: usize,
+) -> Result<(Vec<BinExt>, Vec<BinExt>), DagPcdError> {
+    let bad = || DagPcdError::StatementMismatch("invalid ragged matrix challenge span");
+    let seal = seal_offset / 18;
+    if seal_offset % 18 != 0 || seal >= tap.squeezed.len() {
+        return Err(bad());
+    }
+    let inner = seal.checked_sub(inner_len).ok_or_else(bad)?;
+    let gamma = inner.checked_sub(1).ok_or_else(bad)?;
+    let outer = gamma.checked_sub(outer_len).ok_or_else(bad)?;
+    let draw = |range: std::ops::Range<usize>| {
+        tap.squeezed[range].iter().map(|s| words_to_ext(s[..5].try_into().unwrap())).collect()
+    };
+    Ok((draw(outer..gamma), draw(inner..seal)))
+}
+
+// Mirror RaggedSimdWordAndCo::verify_deferred's side queries at the hidden
+// verifier's actual points. Lane variables select the witness segment only.
+// These are still derived on the host. The book must ultimately constrain the
+// source claims to these points and consume their values in the child checks.
+fn leaf_word_claims(
+    program: &SemVmProgram,
+    proof: &SemVmZkProof,
+    trace: &ExtractedChildZkTrace,
+    tap: &DuplexTap,
+) -> Result<Vec<PublicMatrixClaim>, DagPcdError> {
+    let bad = || DagPcdError::StatementMismatch("invalid ragged matrix layout");
+    let step = trace.coprocessors.get(1).filter(|s| s.family_tag == 1 && s.products > 0).ok_or_else(bad)?;
+    let ragged = proof.regions.inner();
+    let (outer, inner) = ragged_points(
+        tap, step.o_seal_chal_off, ragged.outer.len(), ragged.inners.iter().map(Vec::len).sum(),
+    )?;
+    let mut claims = Vec::with_capacity(6 * ragged.inners.len());
+    let mut cursor = 0;
+    let mut active = proof.trace_shape.region_lane_vars.iter().enumerate().filter(|(_, lv)| lv.is_some());
+    for rounds in &ragged.inners {
+        let (rk, _) = active.next().ok_or_else(bad)?;
+        let system = &program.regions()[rk].system;
+        let wiring = WordSystemWiringOracle::new(system);
+        let constants = WordSystemConstOracle::new(system);
+        let row = outer.get(..6 + system.transparent_row_vars()).ok_or_else(bad)?;
+        if rounds.len() != system.transparent_segment_vars() {
+            return Err(bad());
+        }
+        let rho = &inner[cursor..cursor + rounds.len()];
+        cursor += rounds.len();
+        for side in 0..3 {
+            let selector = [BinExt::from_bit(side & 1 != 0), BinExt::from_bit(side & 2 != 0)];
+            let c = [row, &selector].concat();
+            let w = [rho, c.as_slice()].concat();
+            for (oracle, point) in [(&wiring as &dyn PublicMatrixOracle, w), (&constants, c)] {
+                claims.push(PublicMatrixClaim {
+                    matrix_id: oracle.matrix_id(),
+                    kind: oracle.kind(),
+                    claimed_val: oracle.eval(&point),
+                    point,
+                });
+            }
+        }
+    }
+    if active.next().is_some() {
+        return Err(bad());
+    }
+    Ok(claims)
+}
+
+#[test]
+fn ragged_points_follow_hidden_round_draws() {
+    let ((outer, inner, offset), tap) = with_duplex_tap(|| {
+        let mut t = BinTranscript::new(b"ragged-replay-test");
+        let mut draw = |n| {
+            t.absorb_ext(b"msg", &vec![BinExt::ONE; n]);
+            t.challenge_ext()
+        };
+        let _header = draw(5);
+        let outer = vec![draw(3), draw(3)];
+        let _gamma = draw(6);
+        let inner = vec![draw(2), draw(2), draw(2)];
+        let _seal = draw(4);
+        (outer, inner, 18 * (duplex_tap_cursor().1 - 1))
+    });
+    assert_eq!(ragged_points(&tap, offset, 2, 3).unwrap(), (outer, inner));
+    assert!(ragged_points(&tap, offset - 1, 2, 3).is_err());
+    assert!(ragged_points(&tap, 0, 2, 3).is_err());
+}
+
 /// Validator-owned public matrices. Prepare once from the registered leaf book
 /// and the embedded verifier book. No child executions or prover objects are
 /// required to decide the terminal matrix claims for the built-in families.
 pub struct FixedPointVerifier<'a> {
-    leaf_book: BinDigest,
-    matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>>,
+    pub(crate) leaf_book: BinDigest,
+    pub(crate) matrices: BTreeMap<BinDigest, Box<dyn PublicMatrixOracle + 'a>>,
 }
 
 impl<'a> FixedPointVerifier<'a> {
@@ -782,10 +877,7 @@ impl ClosedFixedPointRecursiveProver {
         //    (so `UniformPlan::verify_bound` opening queries do not pollute the pre-opening duplex tap!).
         let registry = FixedPointVerifier::new(leaf_program)?;
         let oracles_by_id = &registry.matrices;
-        let k_lin = KeccakThetaRhoPiOracle::new();
-        let k_iota = KeccakIotaOracle::new();
-        let mut acc = CarriedMatrixAccumulator::new();
-        for (idx, child) in children.iter().enumerate() {
+        for child in children {
             match child {
                 FixedPointChildInput::Leaf {
                     program,
@@ -795,11 +887,9 @@ impl ClosedFixedPointRecursiveProver {
                     ..
                 } => {
                     if *program.book_digest() != leaf_book {
-                        acc.discard_on_error();
                         return Err(DagPcdError::StatementMismatch("leaf child book_digest mismatch"));
                     }
                     if let Err(e) = program.verify_zk(statement, profile, zk_proof) {
-                        acc.discard_on_error();
                         return Err(DagPcdError::SemVm(e));
                     }
                     if let Some(tw) = twist_turn {
@@ -821,41 +911,8 @@ impl ClosedFixedPointRecursiveProver {
                             profile,
                             dsig_slab::zk::ZkPcsMode::Uniform,
                         ) {
-                            acc.discard_on_error();
                             return Err(DagPcdError::SemVm(SemVmError::Opening(format!("Twist verify: {e:?}"))));
                         }
-                    }
-                    // Bind authentic active-region `WordSystem` & `Keccak` obligations for this leaf trace!
-                    let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &zk_proof.opening;
-                    let mut dt = BinTranscript::new(b"panzk-zkvm/fp-leaf-carried-claims/v1");
-                    dt.absorb_word(b"child-idx", idx as u64);
-                    dt.absorb_digest(b"comm", &op.commitment.root);
-                    dt.absorb_words(b"settled", &statement.settled_root);
-                    for (rk, opt_lv) in zk_proof.trace_shape.region_lane_vars.iter().enumerate() {
-                        if opt_lv.is_some() {
-                            let ww = WordSystemWiringOracle::new(&program.regions()[rk].system);
-                            let wc = WordSystemConstOracle::new(&program.regions()[rk].system);
-                            for o in [&ww as &dyn PublicMatrixOracle, &wc] {
-                                let pt = dt.challenge_exts(o.num_vars());
-                                let val = o.eval(&pt);
-                                acc.extend([PublicMatrixClaim {
-                                    matrix_id: o.matrix_id(),
-                                    kind: o.kind(),
-                                    point: pt,
-                                    claimed_val: val,
-                                }]);
-                            }
-                        }
-                    }
-                    for o in [&k_lin as &dyn PublicMatrixOracle, &k_iota] {
-                        let pt = dt.challenge_exts(o.num_vars());
-                        let val = o.eval(&pt);
-                        acc.extend([PublicMatrixClaim {
-                            matrix_id: o.matrix_id(),
-                            kind: o.kind(),
-                            point: pt,
-                            claimed_val: val,
-                        }]);
                     }
                 }
                 FixedPointChildInput::Recursive { child_fixed_point, .. } => {
@@ -870,45 +927,15 @@ impl ClosedFixedPointRecursiveProver {
                         child_fixed_point.post_state,
                         &check_refs,
                     ) {
-                        acc.discard_on_error();
                         return Err(e);
                     }
-                    // Carry the recursive child's folded `root_matrix_claims` linearly into this node!
-                    for g in &child_fixed_point.root_matrix_claims {
-                        acc.extend([g.root_claim.clone()]);
-                    }
                 }
             }
         }
 
-        let pending = acc.into_grouped_by_matrix();
-        let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
-        let mut precomputed_folds: Vec<(BinDigest, Vec<PublicMatrixClaim>, PublicMatrixFoldProof)> =
-            Vec::with_capacity(mids.len());
-        for mid in &mids {
-            let oracle: &dyn PublicMatrixOracle = if let Some(b) = oracles_by_id.get(mid) {
-                b.as_ref()
-            } else if let Some(&eo) = extra_oracles.iter().find(|o| o.matrix_id() == *mid) {
-                eo
-            } else {
-                pending.discard_on_error();
-                return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
-            };
-            let cs = pending.claims_for(mid).to_vec();
-            let mut t_prove = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
-            match prove_fold_public_matrix_claims(oracle, &cs, &mut t_prove) {
-                Ok((fpf, _)) => precomputed_folds.push((*mid, cs, fpf)),
-                Err(e) => {
-                    pending.discard_on_error();
-                    return Err(DagPcdError::CarriedMatrix(e));
-                }
-            }
-        }
-        pending.discard_on_error();
-
-        // 2. Replay all `K` children + `Twist` turns + `CarriedMatrixClaim` group folds inside ONE
-        //    unified `with_duplex_tap` session to capture exact `0x30` duplex blocks and offsets!
-        let (tap_res, tap) = with_duplex_tap(|| -> Result<(Vec<ChildArenaEntry>, Vec<RecordedFpGroup>), DagPcdError> {
+        // Replay children first, then append the independent fold transcripts
+        // with rebased offsets. This avoids a second child replay for points.
+        let (tap_res, mut tap) = with_duplex_tap(|| -> Result<Vec<ChildArenaEntry>, DagPcdError> {
             let mut entries = Vec::with_capacity(children.len());
             for child in children {
                 match child {
@@ -983,13 +1010,64 @@ impl ClosedFixedPointRecursiveProver {
                 }
             }
 
+            Ok(entries)
+        });
+        let child_entries = tap_res?;
+        let mut acc = CarriedMatrixAccumulator::new();
+        for (child, entry) in children.iter().zip(&child_entries) {
+            match child {
+                FixedPointChildInput::Leaf { program, zk_proof, .. } => {
+                    // Keccak is checked eagerly. Do not add unrelated random probes.
+                    match leaf_word_claims(program, zk_proof, &entry.trace, &tap) {
+                        Ok(cs) => acc.extend(cs),
+                        Err(e) => {
+                            acc.discard_on_error();
+                            return Err(e);
+                        }
+                    }
+                }
+                FixedPointChildInput::Recursive { child_fixed_point, .. } => {
+                    // Carry the recursive child's folded `root_matrix_claims` linearly into this node!
+                    for g in &child_fixed_point.root_matrix_claims {
+                        acc.extend([g.root_claim.clone()]);
+                    }
+                }
+            }
+        }
+
+        let pending = acc.into_grouped_by_matrix();
+        let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
+        let mut precomputed_folds: Vec<(BinDigest, Vec<PublicMatrixClaim>, PublicMatrixFoldProof)> =
+            Vec::with_capacity(mids.len());
+        for mid in &mids {
+            let oracle: &dyn PublicMatrixOracle = if let Some(b) = oracles_by_id.get(mid) {
+                b.as_ref()
+            } else if let Some(&eo) = extra_oracles.iter().find(|o| o.matrix_id() == *mid) {
+                eo
+            } else {
+                pending.discard_on_error();
+                return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
+            };
+            let cs = pending.claims_for(mid).to_vec();
+            let mut t_prove = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+            match prove_fold_public_matrix_claims(oracle, &cs, &mut t_prove) {
+                Ok((fpf, _)) => precomputed_folds.push((*mid, cs, fpf)),
+                Err(e) => {
+                    pending.discard_on_error();
+                    return Err(DagPcdError::CarriedMatrix(e));
+                }
+            }
+        }
+        pending.discard_on_error();
+
+        let (fold_res, fold_tap) = with_duplex_tap(|| -> Result<Vec<RecordedFpGroup>, DagPcdError> {
             let mut groups = Vec::with_capacity(precomputed_folds.len());
             for (_mid, cs, fpf) in &precomputed_folds {
                 let mut ft = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
-                let a_head_off = duplex_tap_cursor().0 + ft.pending_len();
-                let (_, sq_before, _) = duplex_tap_cursor();
+                let a_head_off = tap.absorbed.len() + duplex_tap_cursor().0 + ft.pending_len();
+                let sq_before = tap.squeezed.len() + duplex_tap_cursor().1;
                 let folded_claim = fold_public_matrix_claims(cs, fpf, &mut ft)?;
-                let a_end = duplex_tap_cursor().0 + ft.pending_len();
+                let a_end = tap.absorbed.len() + duplex_tap_cursor().0 + ft.pending_len();
                 let a_fval_off = a_end - 5;
                 let o_alpha_off = 18 * sq_before;
                 let mut rounds = Vec::with_capacity(fpf.rounds.len());
@@ -1011,9 +1089,12 @@ impl ClosedFixedPointRecursiveProver {
                     a_fval_off,
                 });
             }
-            Ok((entries, groups))
+            Ok(groups)
         });
-        let (child_entries, recorded_groups) = tap_res?;
+        let recorded_groups = fold_res?;
+        tap.calls.extend(fold_tap.calls);
+        tap.absorbed.extend(fold_tap.absorbed);
+        tap.squeezed.extend(fold_tap.squeezed);
 
         // 3. Build `ClaimBatch` sumchecks from `tap.squeezed`, compute frontier + `vpBook` `DRGLINK/BUS/v1`
         //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,

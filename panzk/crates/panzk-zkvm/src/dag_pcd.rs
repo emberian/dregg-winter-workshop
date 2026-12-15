@@ -2012,7 +2012,8 @@ fn reduce_associative_tree(leaves: &[ShardBoundaryAccumulator]) -> ShardBoundary
 pub struct DagPcdPayload {
     /// Strictly increasing causal height `0` at `m = 0` leaves, `1 + max_{p in parents} p.epoch` at merges.
     pub epoch: u64,
-    /// Cumulative conserved value across the causal frontier (`sum(parents) + local_delta`).
+    /// Path sum (`sum(parents) + local_delta`). A shared ancestor contributes once per path.
+    /// For a conserved quantity use [`DagPcdEngine::verify_resource_frontier_with_budget`].
     pub cumulative_value: u64,
     /// Authenticated local transition tag `ts12(vk_domain, parent_payload_acc, local_secret)[0]`.
     pub state_tag: u64,
@@ -2123,6 +2124,16 @@ pub fn dag_pcd_node_settled_root(
     let out_cw = digest48_to_words(&export_port.commit);
     let r_lo = ts12([vk_domain, parent_ports.len() as u64, b[0], b[1], b[2], b[3], out_cw[0], out_cw[1]]);
     ts12([r_lo[0], r_lo[1], r_lo[2], r_lo[3], out_cw[2], out_cw[3], out_cw[4], out_cw[5]])
+}
+
+/// Host-authorized allocation of one fungible resource to a specific export commitment.
+/// An incoming amount of zero records a causal dependency without transferring value.
+#[derive(Clone, Copy, Debug)]
+pub struct DagPcdAllocation<'a> {
+    /// Newly authorized units at this node, independently pinned by the caller.
+    pub local_delta: u64,
+    /// Amounts received from parents, in the certificate's import order.
+    pub incoming: &'a [u64],
 }
 
 /// General Causal-Cone DAG Proof-Carrying Data Engine.
@@ -2479,6 +2490,77 @@ impl DagPcdEngine {
             nodes,
             parent_indices,
         )
+    }
+
+    /// Verify a complete single-sink SemVM frontier and return its conserved total.
+    ///
+    /// The host must have the private openings in topological order and an independently
+    /// authorized allocation map keyed by export commitment. This checks the partition
+    /// within this frontier only. Cross-frontier exclusivity still needs an anchor or
+    /// equivalent consumption rule. No allocation data is added to the public proof.
+    pub fn verify_resource_frontier_with_budget(
+        expected_vk_domain: u64,
+        budget: DagPcdSecurityBudget,
+        nodes: &[DagPcdCertificate],
+        parent_indices: &[Vec<usize>],
+        openings: &[&DagPcdPrivateOpening],
+        authorized: &BTreeMap<BinDigest, DagPcdAllocation<'_>>,
+    ) -> Result<u64, DagPcdError> {
+        Self::verify_linked_dag_frontier_with_budget(
+            expected_vk_domain, budget, None, nodes, parent_indices,
+        )?;
+        Self::account_verified_frontier(nodes, parent_indices, openings, authorized)
+    }
+
+    // Caller has verified the certificate links, parent counts and topological order.
+    fn account_verified_frontier(
+        nodes: &[DagPcdCertificate],
+        parent_indices: &[Vec<usize>],
+        openings: &[&DagPcdPrivateOpening],
+        authorized: &BTreeMap<BinDigest, DagPcdAllocation<'_>>,
+    ) -> Result<u64, DagPcdError> {
+        if openings.len() != nodes.len() || authorized.len() != nodes.len() {
+            return Err(DagPcdError::StatementMismatch("resource frontier length mismatch"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut remaining = vec![0u64; nodes.len()];
+        let mut forwarded = vec![false; nodes.len()];
+        for (i, cert) in nodes.iter().enumerate() {
+            let key = cert.export_bus_port.commit;
+            if !seen.insert(key) {
+                return Err(DagPcdError::BusLinkMismatch("duplicate resource export"));
+            }
+            if openings[i].to_public_port() != cert.export_bus_port {
+                return Err(DagPcdError::BusLinkMismatch("resource opening differs from export"));
+            }
+            let allocation = authorized.get(&key)
+                .ok_or(DagPcdError::StatementMismatch("missing resource authorization"))?;
+            if allocation.incoming.len() != parent_indices[i].len() {
+                return Err(DagPcdError::StatementMismatch("resource edge count mismatch"));
+            }
+            // Reconstruct the book's path sum separately to check the authorized delta.
+            // Only the allocated portions of the parents' balances enter the new balance.
+            let mut path_sum = allocation.local_delta;
+            let mut available = allocation.local_delta;
+            for (&parent, &amount) in parent_indices[i].iter().zip(allocation.incoming) {
+                path_sum = path_sum.checked_add(openings[parent].payload.cumulative_value)
+                    .ok_or(DagPcdError::ComplianceTrap("resource path sum overflow"))?;
+                remaining[parent] = remaining[parent].checked_sub(amount)
+                    .ok_or(DagPcdError::ComplianceTrap("resource allocation exceeds available units"))?;
+                forwarded[parent] = true;
+                available = available.checked_add(amount)
+                    .ok_or(DagPcdError::ComplianceTrap("resource balance overflow"))?;
+            }
+            if path_sum != openings[i].payload.cumulative_value {
+                return Err(DagPcdError::StatementMismatch("unauthorized resource delta"));
+            }
+            remaining[i] = available;
+        }
+        let total = remaining.pop().ok_or(DagPcdError::EmptyBatch)?;
+        if remaining.iter().enumerate().any(|(i, &left)| left != 0 || !forwarded[i]) {
+            return Err(DagPcdError::ComplianceTrap("resource partition leaves an unclosed branch"));
+        }
+        Ok(total)
     }
 }
 
@@ -2912,6 +2994,33 @@ mod tests {
         )
         .unwrap();
 
+        // The path sum is 350. Partition the 100 origin units 60/40, then add
+        // 50 on the left, 75 on the right and 25 at the merge to recover 250.
+        let allocations = BTreeMap::from([
+            (cert0.export_bus_port.commit, DagPcdAllocation { local_delta: 100, incoming: &[] }),
+            (cert1.export_bus_port.commit, DagPcdAllocation { local_delta: 50, incoming: &[60] }),
+            (cert2.export_bus_port.commit, DagPcdAllocation { local_delta: 75, incoming: &[40] }),
+            (cert3.export_bus_port.commit, DagPcdAllocation { local_delta: 25, incoming: &[110, 115] }),
+        ]);
+        let account = |plan: &BTreeMap<BinDigest, DagPcdAllocation<'_>>| {
+            DagPcdEngine::account_verified_frontier(&nodes, &edges, &[&open0, &open1, &open2, &open3], plan)
+        };
+        assert_eq!(account(&allocations), Ok(250));
+        let mut duplicated = allocations.clone();
+        duplicated.get_mut(&cert1.export_bus_port.commit).unwrap().incoming = &[100];
+        duplicated.get_mut(&cert2.export_bus_port.commit).unwrap().incoming = &[100];
+        duplicated.get_mut(&cert3.export_bus_port.commit).unwrap().incoming = &[150, 175];
+        assert_eq!(account(&duplicated), Err(DagPcdError::ComplianceTrap("resource allocation exceeds available units")));
+        let mut stranded = allocations.clone();
+        stranded.get_mut(&cert3.export_bus_port.commit).unwrap().incoming = &[110, 114];
+        assert_eq!(account(&stranded), Err(DagPcdError::ComplianceTrap("resource partition leaves an unclosed branch")));
+        let mut wrong_delta = allocations.clone();
+        wrong_delta.get_mut(&cert3.export_bus_port.commit).unwrap().local_delta = 26;
+        assert_eq!(account(&wrong_delta), Err(DagPcdError::StatementMismatch("unauthorized resource delta")));
+        assert!(DagPcdEngine::account_verified_frontier(
+            &nodes, &edges, &[&open0, &open2, &open1, &open3], &allocations,
+        ).is_err());
+
         // Tooth 1: Forged parent payload opening (`cumulative_value + 1`) rejected against parent's `DRGLINK/BUS/v1` commitment!
         let mut forged_open1 = open1.clone();
         forged_open1.payload.cumulative_value += 1;
@@ -3047,7 +3156,20 @@ mod tests {
         // 2. Full linked diamond frontier verification under `budget` (`Qrom148`).
         let nodes = vec![cert0, cert1, cert2, cert3.clone()];
         let edges = vec![vec![], vec![0], vec![0], vec![1, 2]];
-        DagPcdEngine::verify_linked_dag_frontier_with_budget(vk_domain, budget, None, &nodes, &edges).unwrap();
+        // Only the left branch receives the genesis units. The right branch
+        // depends on the same certificate and receives zero genesis units.
+        let allocations = BTreeMap::from([
+            (nodes[0].export_bus_port.commit, DagPcdAllocation { local_delta: 40, incoming: &[] }),
+            (nodes[1].export_bus_port.commit, DagPcdAllocation { local_delta: 20, incoming: &[40] }),
+            (nodes[2].export_bus_port.commit, DagPcdAllocation { local_delta: 30, incoming: &[0] }),
+            (nodes[3].export_bus_port.commit, DagPcdAllocation { local_delta: 10, incoming: &[60, 30] }),
+        ]);
+        assert_eq!(
+            DagPcdEngine::verify_resource_frontier_with_budget(
+                vk_domain, budget, &nodes, &edges, &[&open0, &open1, &open2, &open3], &allocations,
+            ),
+            Ok(100)
+        );
 
         // Tooth 1: A zero-headroom `Standard128` node proof is REFUSED under the `2^20`-cone budget!
         let (std_cert0, _) = DagPcdEngine::prove_node_zk(

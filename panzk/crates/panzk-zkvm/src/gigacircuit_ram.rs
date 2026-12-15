@@ -971,7 +971,7 @@ impl GigacircuitSparseRamSharder {
                 .collect()
         }
 
-        // Depth-1 left & right fixed-point proofs (verifying leaf `SemVmZkProof`s + `Twist` turns in-circuit!):
+        // The host checks leaf proofs and Twist turns before constructing each arena.
         let left_inputs = mk_leaf_inputs(&tree.leaves[..mid], leaf_prog);
         let right_inputs = mk_leaf_inputs(&tree.leaves[mid..], leaf_prog);
         let ent_l = derive_node_seed(b"panzk-zkvm/gigacircuit/fp-left/v1", 1, caller_entropy)?;
@@ -993,8 +993,18 @@ impl GigacircuitSparseRamSharder {
             ent_r,
         )?;
 
-        // Depth-2 CLOSED FIXED-POINT SELF-RECURSION: `fixed_point_semvm_verifier.sembook` verifies
-        // TWO `Qrom148` `SemVmZkProof`s of ITSELF (`is_recursive == 1`) in-circuit!
+        #[cfg(test)]
+        {
+            let v = crate::fixed_point_recursion::FixedPointVerifier::new(leaf_prog)?;
+            for (node, shards) in [(&fp_left, &tree.leaves[..mid]), (&fp_right, &tree.leaves[mid..])] {
+                let regions: usize = shards.iter().map(|l| l.sem_zk_proof.regions.inner().num_regions()).sum();
+                let claims: usize = node.root_matrix_claims.iter().map(|g| g.num_source_claims).sum();
+                assert_eq!(claims, 6 * regions);
+                eprintln!("depth1 sources={claims} groups={} receipt={}",
+                    node.root_matrix_claims.len(), v.encode_receipt(node).unwrap().len());
+            }
+        }
+        // At depth two the inputs are the two folded sets of matrix claims.
         let rec_inputs = [
             FixedPointChildInput::Recursive {
                 child_fixed_point: &fp_left,
@@ -1022,6 +1032,29 @@ impl GigacircuitSparseRamSharder {
 mod tests {
     use super::*;
     use crate::fixed_point_recursion::fixed_point_semvm_verifier_program;
+
+    // Spawned explicitly below. Only the expected public frontier crosses
+    // separately from the receipt. The book and budget come from this binary.
+    #[test]
+    #[ignore = "requires the parent fixture's public frontier and stdin receipt"]
+    fn fixed_point_cold_reader() {
+        use std::io::Read;
+        let expected: Vec<u64> = std::env::var("DREGG_TEST_FRONTIER").unwrap()
+            .split(',').map(|w| w.parse().unwrap()).collect();
+        let mut wire = Vec::new();
+        std::io::stdin().read_to_end(&mut wire).unwrap();
+        let start = std::time::Instant::now();
+        let book = embedded_gigacircuit_shard_program().unwrap();
+        let verifier = crate::fixed_point_recursion::FixedPointVerifier::new(book).unwrap();
+        verifier.verify_receipt(
+            &wire,
+            DagPcdSecurityBudget::ZERO_LOSS_128_1M,
+            expected[..4].try_into().unwrap(),
+            expected[4..].try_into().unwrap(),
+        ).expect("cold receipt verification");
+        eprintln!("cold registry + verify {:?}", start.elapsed());
+        println!("cold receipt accepted");
+    }
 
     #[test]
     fn gigacircuit_sparse_ram_qrom148_tree_cancellation_and_depth2_fixed_point_self_recursion() {
@@ -1087,9 +1120,11 @@ mod tests {
             .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
 
         // 2. Fold four host-checked shards through two levels of the fixed-point book.
+        let start = std::time::Instant::now();
         let mut fp_root =
             GigacircuitSparseRamSharder::fold_leaves_into_closed_fixed_point_zk(&tree, [0x77; 32])
                 .expect("depth-2 closed fixed-point Qrom148 proof");
+        eprintln!("depth2 fold tree elapsed {:?}", start.elapsed());
         // This parallel tree commits the first pre-state and the ordered
         // binary reduction of all four post-states, not the merged dictionary.
         let combine = |a: [u64; 4], b: [u64; 4]| ts12([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]);
@@ -1131,7 +1166,31 @@ mod tests {
 
         let verifier = crate::fixed_point_recursion::FixedPointVerifier::new(leaf_prog).unwrap();
         verifier.verify(&fp_root, budget, pre, expected).expect("independent book verification");
+        let mut receipt = verifier.encode_receipt(&fp_root).expect("encode public frontier");
+        eprintln!("depth2 receipt={} overhead={}", receipt.len(), receipt.len() - wire.len());
+        {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let frontier = pre.iter().chain(&expected).map(u64::to_string).collect::<Vec<_>>().join(",");
+            let mut reader = Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "fixed_point_cold_reader", "--nocapture"])
+                .env("DREGG_TEST_FRONTIER", frontier)
+                .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+            reader.stdin.take().unwrap().write_all(&receipt).unwrap();
+            let out = reader.wait_with_output().unwrap();
+            assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("cold receipt accepted"));
+        }
+        assert!(verifier.verify_receipt(&receipt[..receipt.len()-1], budget, pre, expected).is_err());
+        receipt.push(0);
+        assert!(verifier.verify_receipt(&receipt, budget, pre, expected).is_err());
+        receipt.pop();
+        receipt[8] ^= 1; // registered leaf book
+        assert!(verifier.verify_receipt(&receipt, budget, pre, expected).is_err());
         let mut tampered_fp = fp_root.clone();
+        tampered_fp.root_matrix_claims[0].root_claim.claimed_val += dsig_binfield::BinExt::ONE;
+        let altered = verifier.encode_receipt(&tampered_fp).unwrap();
+        assert!(verifier.verify_receipt(&altered, budget, pre, expected).is_err());
+        tampered_fp.clone_from(&fp_root);
         tampered_fp.post_state[0] ^= 1;
         assert!(verifier.verify(&tampered_fp, budget, pre, tampered_fp.post_state).is_err());
         assert!(verifier.verify(&fp_root, budget, pre, tampered_fp.post_state).is_err());

@@ -58,6 +58,7 @@
 //!   links are the transparent mode's coprocessors on the transparent mode's segments, run hiding
 //!   ([`ZkSlabProver::run_hidden`], `dsig_slab::hidden`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use dsig_binfield::pcs::{FiberWire, OpeningEncoding};
@@ -2856,15 +2857,17 @@ impl SemVmProgram {
                 return Err(SemVmError::InvalidStatement("intmul_log_n too small for active mul slots".into()));
             }
         }
+        let entry = load_entry_system(self.root_mode, false);
+        let active = || self.regions.iter().zip(&shape.region_lane_vars).filter_map(|(r, lv)| lv.map(|_| r));
         if let Some(a) = shape.arena {
             if a.log_k < 2 || !a.log_k.is_multiple_of(2) || a.log_k > 32 {
                 return Err(SemVmError::InvalidStatement("invalid arena shape".into()));
             }
-        } else if !self.link_hosts(LinkKind::Arena, &load_entry_system(self.root_mode, false), &shape.region_lane_vars).is_empty() {
+        } else if !entry.arena_ports.is_empty() || active().any(|r| !r.arena_ports.is_empty()) {
             // Without an arena there is no pointer link to hold an enabled arena port to a cell.
             return Err(SemVmError::InvalidStatement("active arena ports need an arena".into()));
         }
-        if !self.link_hosts(LinkKind::Hash, &load_entry_system(self.root_mode, false), &shape.region_lane_vars).is_empty() {
+        if active().any(|r| !r.hash_ports.is_empty()) {
             // Likewise a hash port needs a sponge table of at least two instances to point into.
             if shape.hash_log_instances.is_none_or(|lh| lh < 1) {
                 return Err(SemVmError::InvalidStatement("active hash ports need a sponge table".into()));
@@ -2872,12 +2875,11 @@ impl SemVmProgram {
         }
         // Entry's root call (width `RECORD_WORDS`) is always enabled, so an active region of width
         // `RECORD_WORDS` must exist. When a carried-input lookup call width `w` has zero active
-        // target regions (`exec_parts(..., w).is_empty()`), `adjacent_co` links every active
+        // target regions, `adjacent_co` links every active
         // caller's width-`w` lookup call ports against an empty `PublicTable` (all-zero record),
         // proving `en == 0` on every lane without allocating pointer columns.
-        let entry = load_entry_system(self.root_mode, false);
-        if !self.link_hosts(LinkKind::Exec(RECORD_WORDS), &entry, &shape.region_lane_vars).is_empty()
-            && self.exec_parts(&shape.region_lane_vars, RECORD_WORDS).is_empty()
+        if entry.exec_ports.iter().chain(active().flat_map(|r| &r.exec_ports)).any(|p| p.val_words.len() == RECORD_WORDS)
+            && !active().any(|r| r.record.len() == RECORD_WORDS)
         {
             return Err(SemVmError::InvalidStatement(format!(
                 "active call ports of record width {RECORD_WORDS} and no active region of that width"
@@ -3091,8 +3093,9 @@ impl SemVmProgram {
                 specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
+        let active_widths = self.active_record_widths(&shape.region_lane_vars);
         for w in self.exec_widths() {
-            if !self.exec_parts(&shape.region_lane_vars, w).is_empty() {
+            if active_widths.contains(&w) {
                 for host in self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars) {
                     specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
                 }
@@ -3186,6 +3189,24 @@ impl SemVmProgram {
             .collect()
     }
 
+    /// A shape query needs only widths. Materialize column offsets only for an actual link.
+    fn active_record_widths(&self, lanes: &[Option<usize>]) -> BTreeSet<usize> {
+        self.regions.iter().zip(lanes).filter_map(|(r, lv)| lv.map(|_| r.record.len())).collect()
+    }
+
+    /// Ports with no active target must read the empty public table. Group just those
+    /// ports in one pass, retaining ascending width and program order within each width.
+    fn empty_target_ports(r: &SemRegion, active: &BTreeSet<usize>) -> BTreeMap<usize, Vec<LinkPort>> {
+        let mut groups = BTreeMap::<usize, Vec<LinkPort>>::new();
+        for p in &r.exec_ports {
+            let w = p.val_words.len();
+            if !active.contains(&w) {
+                groups.entry(w).or_default().push(p.clone());
+            }
+        }
+        groups
+    }
+
     /// The record widths of the lookup call ports (the entry's root call is one of width `8`).
     fn exec_widths(&self) -> Vec<usize> {
         let mut ws: Vec<usize> =
@@ -3216,6 +3237,7 @@ impl SemVmProgram {
     /// region's, or its own). A test may switch a kind off (`skip_check`).
     fn adjacent_co(&self, layout: &Layout, shape: &SemTraceShape) -> Result<Option<AdjacentLinkCo>, SemVmError> {
         let seg_of = |k: usize| layout.id(&format!("r{k}")).ok_or_else(|| SemVmError::Layout(format!("missing r{k} seg")));
+        let active_widths = self.active_record_widths(&shape.region_lane_vars);
         let mut hosts = Vec::new();
         for (k, (r, opt_lv)) in self.regions.iter().zip(&shape.region_lane_vars).enumerate() {
             let Some(lv) = *opt_lv else { continue };
@@ -3233,27 +3255,20 @@ impl SemVmProgram {
                 });
             }
             if !skip_check("exec") {
-                for w in self.exec_widths() {
-                    if !self.exec_parts(&shape.region_lane_vars, w).is_empty() {
-                        continue;
-                    }
-                    let ports: Vec<LinkPort> =
-                        r.exec_ports.iter().filter(|p| p.val_words.len() == w).cloned().collect();
-                    if !ports.is_empty() {
-                        hosts.push(AdjacentHost {
-                            seg: seg_of(k)?,
-                            lane_vars: lv,
-                            stride_vars,
-                            target: StaticTarget::Row(0),
-                            source: RecordSource::Public(std::sync::Arc::new(PublicTable {
-                                lane_vars: 0,
-                                rows: Vec::new(),
-                            })),
-                            record: (0..w).collect(),
-                            ports,
-                            chain: false,
-                        });
-                    }
+                for (w, ports) in Self::empty_target_ports(r, &active_widths) {
+                    hosts.push(AdjacentHost {
+                        seg: seg_of(k)?,
+                        lane_vars: lv,
+                        stride_vars,
+                        target: StaticTarget::Row(0),
+                        source: RecordSource::Public(std::sync::Arc::new(PublicTable {
+                            lane_vars: 0,
+                            rows: Vec::new(),
+                        })),
+                        record: (0..w).collect(),
+                        ports,
+                        chain: false,
+                    });
                 }
             }
             if skip_check("static") {
@@ -3668,8 +3683,9 @@ impl SemVmProgram {
                 specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
             }
         }
+        let active_widths = self.active_record_widths(&shape.region_lane_vars);
         for w in self.exec_widths() {
-            if !self.exec_parts(&shape.region_lane_vars, w).is_empty() {
+            if active_widths.contains(&w) {
                 for host in self.link_hosts(LinkKind::Exec(w), &entry, &shape.region_lane_vars) {
                     specs.push((host.ptr_seg.clone(), vec![host_axes(&host)?]));
                 }
@@ -6903,6 +6919,27 @@ mod tests {
     /// The call effects of a region, in program order.
     fn subcalls(r: &SemRegion) -> Vec<SubcallPort> {
         r.effects.iter().filter_map(|e| if let SemEffect::Call(p) = e { Some(p.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn fixed_point_exec_routing_matches_dense_scan() {
+        let prog = crate::fixed_point_recursion::fixed_point_semvm_verifier_program().unwrap();
+        let widths = prog.exec_widths();
+        assert!(widths.len() > 1);
+        for period in [1, 2, 3, usize::MAX] {
+            let lanes: Vec<_> = (0..prog.regions.len()).map(|k| ((k + 1) % period == 0).then_some(0)).collect();
+            let active = prog.active_record_widths(&lanes);
+            let absent: Vec<_> = widths.iter().copied().filter(|&w| prog.exec_parts(&lanes, w).is_empty()).collect();
+            for r in &prog.regions {
+                let actual = SemVmProgram::empty_target_ports(r, &active);
+                let expected: Vec<_> = absent.iter().flat_map(|&w| r.exec_ports.iter().filter(move |p| p.val_words.len() == w)).collect();
+                let ports: Vec<_> = actual.values().flatten().collect();
+                assert_eq!(ports.len(), expected.len());
+                for (a, b) in ports.into_iter().zip(expected) {
+                    assert_eq!(a.val_words, b.val_words);
+                }
+            }
+        }
     }
 
     #[test]

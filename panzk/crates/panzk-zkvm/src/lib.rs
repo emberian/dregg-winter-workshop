@@ -31,6 +31,7 @@ pub mod defeasible_intent;
 #[cfg(feature = "full")]
 pub mod eqsat_cfg;
 pub mod fixed_point_recursion;
+mod fixed_point_wire;
 #[cfg(feature = "full")]
 pub mod floor_checker;
 pub mod floor_hol;
