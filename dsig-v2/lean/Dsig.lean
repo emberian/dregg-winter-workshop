@@ -70,6 +70,7 @@ import Dsig.Automata.Compositional
 import Dsig.Automata.DcborTreeAut
 import Dsig.Category.OpenPiop
 import Dsig.Category.HypergraphOptic
+import Dsig.Category.HadamardQuery
 import Dsig.Category.BlindedPortZk
 import Dsig.Hypergraph.Ir
 import Dsig.Hypergraph.Net
