@@ -1,6 +1,7 @@
 //! Claim preparation is independent of the buyer and GGUF. Offline reconciliation
 //! authenticates the buyer's already issued decision from both private journals.
 use super::*;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use dreggference_node::{
     bonsai_engine::meter::{InferenceMeter, WorkerMeter},
     chain::payword::{sbf_key_digest, Route},
@@ -10,6 +11,7 @@ use dreggference_sdk::dreggfi_router::WalletPublicDescriptor;
 use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms as Terms;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
+use panzk_passkey_wasm::pool5::{Pool5WalletDescriptor, POOL5_DESCRIPTOR_LEN};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,6 +101,42 @@ struct Recipient {
     dir_id: Word,
     ek_1024: Hex<1568>,
 }
+/// Public contact exported with approval by Cipherclerk. Treat the transfer
+/// channel as private. Only the lease determines which owner may be paid.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SelectedContact {
+    format: String,
+    raw_base64: String,
+    owner_root5: Word,
+    pool_scope: Word,
+}
+impl SelectedContact {
+    fn recipient(&self, scope: [u8; 32], owner: [u8; 32]) -> Result<WalletPublicDescriptor> {
+        if self.format != "drg-pool5-descriptor-v1"
+            || self.pool_scope.0 != scope
+            || self.owner_root5.0 != owner
+            || self.raw_base64.len() != POOL5_DESCRIPTOR_LEN.div_ceil(3) * 4
+        {
+            return Err("contact does not match the funded refund owner and pool".into());
+        }
+        let bytes = STANDARD
+            .decode(&self.raw_base64)
+            .map_err(|_| "invalid contact encoding")?;
+        let d =
+            Pool5WalletDescriptor::decode(&bytes).map_err(|_| "invalid receiving descriptor")?;
+        if d.owner_root != owner || d.receive_precommit != owner {
+            return Err("contact has a different refund destination".into());
+        }
+        Ok(WalletPublicDescriptor {
+            pk_prf: d.pk_prf,
+            guardian_policy_root: d.guardian_policy_root,
+            owner_root: owner,
+            dir_id: d.dir_id,
+            ek_1024: d.ek_1024,
+        })
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Wallet {
@@ -121,6 +159,7 @@ struct Wallet {
     collector_file: Option<PathBuf>,
     worker_journal: Option<PathBuf>,
     buyer: Option<Recipient>,
+    buyer_contact: Option<SelectedContact>,
     tier: Option<String>,
 }
 impl Drop for Wallet {
@@ -144,7 +183,8 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
             != usize::from(collect)
         || w.worker_journal.as_ref().is_some_and(|p| !p.is_absolute())
         || w.collector_file.as_ref().is_some_and(|p| !p.is_absolute())
-        || (!collect && w.buyer.is_some())
+        || (!collect && (w.buyer.is_some() || w.buyer_contact.is_some()))
+        || (w.buyer.is_some() && w.buyer_contact.is_some())
     {
         return Err(
             "expected private wallet, matching recovery mode and new absolute output".into(),
@@ -206,6 +246,22 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
         recipient_token: w.recipient_token.map(|x| x.0),
         memo_hash: [0; 32],
     };
+    let buyer = if let Some(contact) = &w.buyer_contact {
+        Some(contact.recipient(w.scope.0, terms.payer_refund_owner_root)?)
+    } else {
+        w.buyer.as_ref().map(|b| WalletPublicDescriptor {
+            pk_prf: b.pk_prf.0,
+            guardian_policy_root: b.guardian_policy_root.0,
+            owner_root: terms.payer_refund_owner_root,
+            dir_id: b.dir_id.0,
+            ek_1024: b.ek_1024.0,
+        })
+    };
+    if let Some(recipient) = &buyer {
+        recipient
+            .verify()
+            .map_err(|_| "invalid buyer delivery key")?;
+    }
     let mut rpc = RpcChainClient::new(&w.rpc_url).map_err(|_| "invalid RPC")?;
     // Hold the worker lock through durable publication so service cannot
     // advance its local claim while we are preparing the terminal proof.
@@ -234,13 +290,6 @@ pub(super) fn prepare(path: &Path, collect: bool) -> Result<()> {
                 &path,
             )
             .map_err(|_| "cannot confirm unspent channel")?;
-        let buyer = w.buyer.as_ref().map(|b| WalletPublicDescriptor {
-            pk_prf: b.pk_prf.0,
-            guardian_policy_root: b.guardian_policy_root.0,
-            owner_root: terms.payer_refund_owner_root,
-            dir_id: b.dir_id.0,
-            ek_1024: b.ek_1024.0,
-        });
         lease.prepare(
             &frame,
             w.expected_tick.ok_or("missing worker frontier")?,
@@ -498,7 +547,11 @@ fn cold_wallet_files_prepare_both_packages() {
                 } else {
                     wallet["worker_journal"] = json!(worker_path);
                 }
-                wallet["buyer"] = json!({"pk_prf":hex(&payer.pk_prf()),"guardian_policy_root":hex(&[0;32]),"dir_id":hex(&payer.dir_id()),"ek_1024":hex(payer.mlkem1024_encapsulation_key())});
+                if name == "journal" {
+                    wallet["buyer_contact"] = browser_contact(scope);
+                } else {
+                    wallet["buyer"] = json!({"pk_prf":hex(&payer.pk_prf()),"guardian_policy_root":hex(&[0;32]),"dir_id":hex(&payer.dir_id()),"ek_1024":hex(payer.mlkem1024_encapsulation_key())});
+                }
             }
             write("wallet.json", wallet);
             prepare(&d.join("wallet.json"), frontier > 0)
@@ -512,5 +565,35 @@ fn cold_wallet_files_prepare_both_packages() {
             assert_eq!(saved.envelopes.len(), if frontier > 0 { 2 } else { 1 });
             saved.job.verify().unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+fn browser_contact(scope: [u8; 32]) -> serde_json::Value {
+    let descriptor =
+        panzk_passkey_wasm::pool5::WasmPool5Vault::open_with_policy_root([11; 32], [0; 32])
+            .unwrap()
+            .descriptor();
+    json!({"format":"drg-pool5-descriptor-v1","rawBase64":STANDARD.encode(descriptor.encode()),"ownerRoot5":hex(&descriptor.owner_root),"poolScope":hex(&scope)})
+}
+
+#[test]
+fn selected_contact_binds_destination_before_rpc() {
+    let scope = [3; 32];
+    let value = browser_contact(scope);
+    let read = |v: &serde_json::Value| {
+        serde_json::from_slice::<SelectedContact>(&serde_json::to_vec(v).unwrap()).unwrap()
+    };
+    let c = read(&value);
+    let owner = c.owner_root5.0;
+    assert_eq!(c.recipient(scope, owner).unwrap().owner_root, owner);
+    assert!(c.recipient([4; 32], owner).is_err());
+    assert!(c.recipient(scope, [4; 32]).is_err());
+    for index in [0, 32, 64, 96, 128, 160] {
+        let mut bad = value.clone();
+        let mut bytes = STANDARD.decode(&c.raw_base64).unwrap();
+        bytes[index] ^= 1;
+        bad["rawBase64"] = json!(STANDARD.encode(bytes));
+        assert!(read(&bad).recipient(scope, owner).is_err());
     }
 }

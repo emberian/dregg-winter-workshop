@@ -1,3 +1,4 @@
+import { normalizeContactName, SessionContacts } from "./contacts";
 import { swapOutcome, refreshAfterReceipt, describeSend } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import { watchInference } from "./payword";
@@ -7,13 +8,13 @@ import {
 } from "./api";
 import type { JsonObject } from "./api";
 import {
-  base64ToBytes, bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
-  asArrayBuffer, hexToBytes, parseDecimal, randomBytes, textBytes,
+  bytesToBase64, bytesToBase64Url, bytesToHex, formatUnits,
+  asArrayBuffer, parseDecimal, randomBytes, textBytes,
 } from "./encoding";
 import { associationWitness, readNetworkStatus, scanSyncPages, sealTransfer } from "./sync";
 import type { AssetInfo, AssetKey, LeafTree, NetworkInfo, SyncInfo, TreeSync } from "./sync";
 import {
-  VaultWasm, associationProofToJson, descriptorFromBytes, encodeCoReceiptTerms,
+  VaultWasm, associationProofToJson, encodeCoReceiptTerms,
   makeStandardNote, spendProofToJson, walletProofTier,
 } from "./vault";
 import type {
@@ -351,6 +352,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     vault = module;
     descriptor = opened;
     credentialId = secret.credentialId;
+    clearContacts();
     replaceDeliveries([]);
     notes.clear();
     spentNullifiers = new Set();
@@ -374,6 +376,7 @@ async function unlock(kind: "create" | "existing" | "demo"): Promise<void> {
     }
     vault = undefined;
     descriptor = undefined;
+    clearContacts();
     byId("workspace").hidden = true;
     byId("locked-actions").hidden = false;
     byId("unlocked-identity").hidden = true;
@@ -396,7 +399,7 @@ function lockWallet(): void {
   byId("workspace").hidden = true;
   byId("locked-actions").hidden = false;
   byId("unlocked-identity").hidden = true;
-  textarea("send-recipient").value = "";
+  clearContacts();
   input("send-reference").value = "";
   replaceDeliveries([]);
   byId<HTMLDetailsElement>("send-lookup").open = false;
@@ -602,12 +605,83 @@ function u64ToBigInt(bytes: Uint8Array): bigint {
   return new DataView(bytes.buffer, bytes.byteOffset, 8).getBigUint64(0, true);
 }
 
-function decodeReceivingAddress(value: string): WalletDescriptor {
-  const trimmed = value.trim();
-  const encoded = trimmed.startsWith("dreggfi5:") ? trimmed.slice(9) : trimmed;
-  if (encoded.startsWith("0x") || /^[0-9a-fA-F]{3456}$/.test(encoded)) return descriptorFromBytes(hexToBytes(encoded));
-  return descriptorFromBytes(base64ToBytes(encoded));
+const contacts = new SessionContacts();
+const contactPicker = select("send-contact");
+const recipientAddress = textarea("send-recipient");
+const contactLabel = input("contact-name");
+let recipientRevision = 0;
+
+function reviewContact(): void {
+  ++recipientRevision;
+  const name = contactPicker.value;
+  const destination = contacts.selected(name, recipientAddress.value);
+  byId("contact-review").hidden = !name;
+  byId("contact-review").classList.toggle("error", !!name && !destination);
+  setText("contact-review", !name ? "" : destination
+    ? `Pinned · ${name} · owner ${bytesToHex(destination.descriptor.ownerRoot)}`
+    : "Descriptor differs from the pinned contact. Restore the pin or switch to manual entry.");
+  byId("contact-add").hidden = !!name;
+  button("restore-contact").hidden = !name || !!destination;
+  button("forget-contact").hidden = !name;
+  byId("contact-error").hidden = true;
+  setText("contact-error", "");
 }
+
+function chooseContact(): void {
+  const name = contactPicker.value;
+  recipientAddress.value = name ? `dreggfi5:${bytesToBase64Url(contacts.lookup(name).raw)}` : "";
+  contactLabel.value = "";
+  byId<HTMLDetailsElement>("contact-add").open = false;
+  reviewContact();
+}
+
+function refreshContacts(name = ""): void {
+  contactPicker.replaceChildren(new Option("Enter a descriptor manually", ""),
+    ...contacts.names().map(label => new Option(label, label)));
+  contactPicker.value = name;
+  chooseContact();
+}
+
+function clearContacts(): void {
+  contacts.clear();
+  refreshContacts();
+}
+
+async function pinContact(): Promise<void> {
+  const pin = button("pin-contact");
+  const session = descriptor;
+  const revision = recipientRevision;
+  const address = recipientAddress.value;
+  const label = contactLabel.value;
+  setBusy(pin, true);
+  try {
+    const name = normalizeContactName(label);
+    const validated = await requireVault().vault.validateDescriptor(contacts.recipient("", address).raw);
+    if (descriptor !== session || revision !== recipientRevision ||
+        address !== recipientAddress.value || label !== contactLabel.value || contactPicker.value) return;
+    if (!window.confirm(`Pin "${name}" for this session?\n\nCompare this owner fingerprint with the recipient\n${bytesToHex(validated.ownerRoot)}\n\nDirectory ID\n${bytesToHex(validated.dirId)}`)) return;
+    refreshContacts(contacts.pin(name, validated));
+  } catch (error) {
+    if (descriptor !== session || revision !== recipientRevision) return;
+    setText("contact-error", errorMessage(error));
+    byId("contact-error").hidden = false;
+  } finally { setBusy(pin, false); }
+}
+
+contactPicker.addEventListener("change", chooseContact);
+recipientAddress.addEventListener("input", reviewContact);
+contactLabel.addEventListener("keydown", event => {
+  if (event.key === "Enter") { event.preventDefault(); button("pin-contact").click(); }
+});
+button("pin-contact").addEventListener("click", () => void pinContact());
+button("restore-contact").addEventListener("click", chooseContact);
+button("forget-contact").addEventListener("click", () => {
+  const name = contactPicker.value;
+  if (name && window.confirm(`Remove the pin for "${name}" from this session?`)) {
+    contacts.forget(name);
+    refreshContacts();
+  }
+});
 
 async function send(event: SubmitEvent): Promise<void> {
   event.preventDefault();
@@ -618,12 +692,22 @@ async function send(event: SubmitEvent): Promise<void> {
   let submitted = false;
   let busSalts: [Uint8Array, Uint8Array] | undefined;
   const session = descriptor;
+  const revision = recipientRevision;
+  const contact = contactPicker.value;
+  const address = recipientAddress.value;
+  const checkRecipient = () => {
+    if (descriptor !== session || revision !== recipientRevision || contactPicker.value !== contact || recipientAddress.value !== address) {
+      throw new Error("Recipient changed during preparation. Review the destination and try again.");
+    }
+  };
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
   try {
     if (descriptor !== session) return;
     const { vault: activeVault, descriptor: activeDescriptor } = requireVault();
+    checkRecipient();
+    const recipient = await activeVault.validateDescriptor(contacts.recipient(contact, address).raw);
+    checkRecipient();
     const asset = requireAsset(select("send-asset").value as AssetKey);
-    const recipient = await activeVault.validateDescriptor(decodeReceivingAddress(textarea("send-recipient").value).raw);
     const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
     const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
     const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
@@ -675,6 +759,7 @@ async function send(event: SubmitEvent): Promise<void> {
     if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
     if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
+    checkRecipient();
     select("recovered-send").value = "";
     input("send-reference").value = bytesToHex(proof.memoHash);
     byId<HTMLDetailsElement>("send-lookup").open = true;
@@ -697,6 +782,7 @@ async function send(event: SubmitEvent): Promise<void> {
       title: responseSignature(response) && objectString(response, "output_tree_root")
         ? "Relay reports a private send" : "Send outcome unknown · sync before retrying",
       fields: [
+        ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
         ["JoinSplit wall time", `${joinSplitMs.toFixed(1)} ms`],
         ["PoI wall time", `${poiMs.toFixed(1)} ms · CleanInclusion / BadGapExclusion`],
@@ -863,6 +949,10 @@ const cipherclerk = installCipherclerkBridge({
   getVault: () => vault,
   getProver: () => prover,
   getDescriptor: () => descriptor,
+  getSelectedContact: () => {
+    const selected = descriptor && contacts.selected(contactPicker.value, recipientAddress.value);
+    return selected && { ...selected, revision: recipientRevision };
+  },
   getNetwork: () => network,
   lockVault: lockWallet,
 });

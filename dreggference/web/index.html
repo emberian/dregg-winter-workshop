@@ -136,7 +136,18 @@
           <form class="transaction-card" id="send-form">
             <div class="transaction-card-head"><div><span class="micro-label">GASLESS 2×2 JOINSPLIT</span><h3>Send shielded value</h3></div><span class="badge success">0 SOL NEEDED</span></div>
             <div class="form-row"><label>Asset<select id="send-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option><option value="dregg">DREGG</option></select></label><label>Amount<input id="send-amount" inputmode="decimal" value="1" required></label></div>
-            <label>Recipient stealth descriptor<textarea id="send-recipient" rows="3" placeholder="dreggfi5:…" required spellcheck="false"></textarea></label>
+            <label>Recipient<select id="send-contact" autocomplete="off"><option value="">Enter a descriptor manually</option></select></label>
+            <label>Recipient stealth descriptor<textarea id="send-recipient" autocomplete="off" rows="3" placeholder="dreggfi5:…" required spellcheck="false"></textarea></label>
+            <div id="contact-review" class="operation-result" role="status" hidden></div>
+            <details id="contact-add" class="operation-result">
+              <summary>Pin this recipient until lock</summary>
+              <label>Local name<input id="contact-name" placeholder="e.g. studio" maxlength="48" autocomplete="off" spellcheck="false"></label>
+              <p>Compare the owner fingerprint with the recipient through a trusted channel. Pins disappear on lock or reload.</p>
+              <button class="button secondary" type="button" id="pin-contact">Review and pin</button>
+              <p id="contact-error" role="alert" hidden></p>
+            </details>
+            <button class="button secondary" type="button" id="restore-contact" hidden>Restore pinned address</button>
+            <button class="button secondary" type="button" id="forget-contact" hidden>Remove pin</button>
             <div class="form-row compact"><label>Relayer fee<input id="send-fee" inputmode="decimal" value="0.0001" required></label><label>Proof-of-Innocence<select id="poi-mode"><option value="Both">Clean + bad-gap</option><option value="CleanInclusion">Clean inclusion</option><option value="BadGapExclusion">Bad-gap exclusion</option></select></label></div>
             <fieldset class="settlement-options"><legend>SETTLEMENT ROUTE</legend><label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine" checked><span><strong>ZkSpineVault · Layerless Spine</strong><small>One-transaction fast settlement</small></span></label><label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1"><span><strong>Direct L1 · dsig-solana-sbf</strong><small>4 KB v1 · PikkuFold verification</small></span></label></fieldset>
             <div class="poi-strip"><span class="shield-icon">◇</span><span><strong>Zero-Wait Proof-of-Innocence</strong><small>CleanInclusion / BadGapExclusion · relay-verified badge</small></span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>

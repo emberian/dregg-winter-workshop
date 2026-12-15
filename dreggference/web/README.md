@@ -52,6 +52,26 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
 - Balances sum locally discovered unspent standard notes in the daemon snapshot. Typed intent and channel notes are not counted as ordinary balances.
 
+### Pin a recipient for this session
+
+In **Private send**, paste a receiving address and open **Pin this recipient
+until lock**. Enter a name and choose **Review and pin**. Compare the full
+owner fingerprint with the intended recipient through a trusted channel.
+The wallet validates the descriptor locally. The name is a private alias
+and carries no directory attestation. Names are case-insensitive.
+
+Selecting a pin fills the address and shows the owner fingerprint. Each
+send checks the complete descriptor, including the discovery key and
+guardian policy. A changed address stops submission. Restore the pin or
+switch to manual entry. To replace a key under the same name, explicitly
+remove the existing pin and review the new one. Locking or reloading
+clears the list. A recipient you select can also be [shared after approval](API.md#share-one-selected-receiving-address-with-a-delegated-agent)
+through Cipherclerk.
+
+Run `node scripts/contacts-check.mjs` with Playwright and Chrome for the
+local test. It uses the shipped Wasm vault and an empty simulated pool.
+No send reaches a relay.
+
 ### Check an interrupted send
 
 Before relay submission the **Private send** panel displays a send reference
