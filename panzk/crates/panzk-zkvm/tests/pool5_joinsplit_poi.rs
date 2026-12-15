@@ -182,6 +182,20 @@ fn poi_inclusion_exclusion_both_micro_voleith_and_uniform_plan() {
         "[pool5-poi d=12] MicroVoleith Fast128 Both: prove={d12_prove_ms:.2}ms verify={d12_verify_ms:.2}ms proof_bytes={}",
         p12.to_bytes().len()
     );
+
+    // Compare the same deposit, set roots and link under the uniform PCS.
+    let start = Instant::now();
+    let (statement, proof) =
+        prove_poi_uniform(&wit_d12, BinZkProfile::Standard128, [0x43; 32]).unwrap();
+    let prove_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(statement.public_words(), s12.public_words());
+    let start = Instant::now();
+    verify_poi_uniform(12, &statement, BinZkProfile::Standard128, &proof).unwrap();
+    let verify_ms = start.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[pool5-poi d=12] UniformPlan Standard128 Both: prove={prove_ms:.2}ms verify={verify_ms:.2}ms proof_bytes={}",
+        proof.to_bytes().len()
+    );
 }
 
 #[test]
