@@ -101,3 +101,9 @@ DSIG_THREADS=2 cargo test -j2 --offline --locked -p dreggference-wire -p dsig-sl
 (cd dreggference/scripts && python3 -m unittest test_quarter_distribution && python3 quarter_distribution.py)
 (cd dsig-v2/lean && for f in Dsig/ConcreteSecurity/QuarterRowBound.lean Dsig/Crypto/MixedLaneDisclosure.lean Dsig/Crypto/JointMaskTranslation.lean; do lake env lean -j2 -DwarningAsError=true "$f" || exit 1; done)
 ```
+
+## Checks on the latest synthesis
+
+* [Two quotient controls](notes/quotient-hint.md#keeping-the-whole-discrepancy) passed. Benchmark the original GF320 domain against two GF160 halves. Original costs just 232 extra hint bytes. Repeating one projected identity retains the projection error.
+* Direct auction payouts should consume a locked budget and emit payout and change in one transition. For a bid for Q lots at limit L quote units per lot, lock QL, pay f lots and refund QL − fp at public price p. For an ask lock Q lots, pay fp and return Q − f lots. Convert lots to asset units, bound products and include fees separately. Preserve the [allocation rule](../dsig-v2/crates/dsig-dark-coord/src/dark_fba.rs#L570). One ask at tick 2 and two equal one-lot bids at tick 5 clear one lot at tick 2. Both bids beat 2 but only one fills. The private dual tick is 5. Test zero volume, deterministic recovery, expiry and exclusive consumption of locked funds.
+* An independently salted snapshot lets two continuations use fresh proof masks. A spent-state rule still governs exclusive assets. A checkpoint chain still costs linear work in epoch count unless another mechanism summarizes history. Price state availability separately.
