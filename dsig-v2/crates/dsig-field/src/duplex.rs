@@ -141,23 +141,32 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
-/// Execute `f` while recording every `0x30` word-duplex call on the current thread.
+/// Swap the recorder for one dynamic scope. Only the guard restores the
+/// caller's recorder, on both normal return and unwinding.
 #[cfg(feature = "std")]
-pub fn with_duplex_tap<R>(f: impl FnOnce() -> R) -> (R, DuplexTap) {
+fn scoped_tap<R>(tap: Option<DuplexTap>, f: impl FnOnce() -> R) -> (R, Option<DuplexTap>) {
     struct Guard(Option<DuplexTap>);
     impl Drop for Guard {
         fn drop(&mut self) {
-            let prev = self.0.take();
-            ACTIVE_DUPLEX_TAP.with(|slot| *slot.borrow_mut() = prev);
+            ACTIVE_DUPLEX_TAP.with(|slot| slot.replace(self.0.take()));
         }
     }
-    let prev = ACTIVE_DUPLEX_TAP.with(|slot| slot.borrow_mut().replace(DuplexTap::default()));
-    let mut guard = Guard(prev);
+    let _guard = Guard(ACTIVE_DUPLEX_TAP.with(|slot| slot.replace(tap)));
     let res = f();
-    let tap = ACTIVE_DUPLEX_TAP
-        .with(|slot| slot.borrow_mut().replace(guard.0.take().unwrap_or_default()))
-        .unwrap_or_default();
-    (res, tap)
+    (res, ACTIVE_DUPLEX_TAP.with(|slot| slot.take()))
+}
+
+/// Record calls on this thread, excluding nested recordings and paused scopes.
+#[cfg(feature = "std")]
+pub fn with_duplex_tap<R>(f: impl FnOnce() -> R) -> (R, DuplexTap) {
+    let (res, tap) = scoped_tap(Some(DuplexTap::default()), f);
+    (res, tap.expect("recording scope lost its tap"))
+}
+
+/// Run a host-only transcript suffix without storing its permutation trace.
+#[cfg(feature = "std")]
+pub fn without_duplex_tap<R>(f: impl FnOnce() -> R) -> R {
+    scoped_tap(None, f).0
 }
 
 /// Snapshot `(flushed_absorbed_words, squeeze_blocks, total_calls)` on the active thread-local [`DuplexTap`].
@@ -388,6 +397,32 @@ mod tests {
     use super::*;
     use crate::keccak::turboshake256;
     use crate::rng::SplitMix64;
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn nested_recordings_restore_the_parent_across_pause_and_unwind() {
+        fn emit(word: u64) {
+            let mut d = Duplex::new();
+            d.absorb(word);
+            d.draw();
+        }
+        let (_, outer) = with_duplex_tap(|| {
+            emit(1);
+            let (_, inner) = with_duplex_tap(|| emit(2));
+            assert_eq!(inner.absorbed, [2]);
+            emit(3);
+            without_duplex_tap(|| {
+                emit(4);
+                assert_eq!(duplex_tap_cursor(), (0, 0, 0));
+            });
+            assert_eq!(duplex_tap_cursor(), (2, 2, 2));
+            assert!(std::panic::catch_unwind(|| without_duplex_tap(|| panic!("interrupted"))).is_err());
+            emit(5);
+        });
+        assert_eq!(outer.absorbed, [1, 3, 5]);
+        assert_eq!(outer.squeezed.len(), 3);
+        assert_eq!(duplex_tap_cursor(), (0, 0, 0));
+    }
 
     #[derive(Clone, Copy, Debug)]
     enum Op {
