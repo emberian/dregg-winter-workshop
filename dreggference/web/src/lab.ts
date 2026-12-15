@@ -677,7 +677,7 @@ class ProtocolLab {
     tactic.addEventListener("change", refreshTraps);
     refreshTraps();
     const view = new ResultView();
-    const profile = selectOf([["standard128", "Standard128"], ["everyday80", "Everyday80"]]);
+    const profile = selectOf([["everyday80", "Everyday80"], ["standard128", "Standard128"]]);
     const runCard = card("SEMVM · REFLECTIVE TACTICS", "Prove a theorem on the reflective kernel",
       "Builds the tactic's certificate, runs it through the SemVm prover, then the verifier. Traps feed the kernel inputs it must reject.",
       h("div", { class: "lab-form" }, field("Tactic", tactic), field("Negative trap", trap), field("Profile", profile)),
@@ -723,7 +723,7 @@ class ProtocolLab {
   private proverPanel(): HTMLElement {
     const workloads: [string, BenchWorkload][] = [
       ...(["transfer", "fee", "withdraw", "single"] as const).flatMap(action =>
-        (["quarter", "small", "fast"] as const).map((schedule): [string, BenchWorkload] =>
+        (["quarter-everyday", "quarter", "small", "fast"] as const).map((schedule): [string, BenchWorkload] =>
           [`evm-${action}-${schedule}`, { kind: "evm", action, schedule }])),
       ["poi-2", { kind: "poi", depth: 2 }],
       ["poi-6", { kind: "poi", depth: 6 }],

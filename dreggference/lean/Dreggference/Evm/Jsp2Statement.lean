@@ -5,7 +5,9 @@ import Dsig.Tactics.StdAxioms
 
 /-!
 Compute the 509-byte slab statement for JSP2 from the vault's two digests
-and a candidate envelope (11 ABI words followed by the JSPQ wire).
+and a candidate envelope (11 ABI words followed by the JSPQ or JSPE wire).
+Each runtime pins a single wire tag and ZKU1 profile. Both consume the
+same public relation. Transcript consumers must separately pin the domain.
 Checks the pinned descriptor, amount/address widths and opening header.
 This is a transcript input, with no proof acceptance or receipt selector.
 -/
@@ -20,7 +22,10 @@ private def atCd (i : Nat) := eCalldataLoad (pushNat i)
 private def check (cond : EvmStmt) := require cond "InvalidStatement()"
 private def put (atByte n : Nat) := mstore (pushNat (4096 + atByte)) (pushNat n)
 
-private def statement : EvmStmt :=
+private def statement (everyday : Bool) : EvmStmt :=
+  let tag := if everyday then 0x4a53504500000000 else 0x4a53505100000000
+  -- BinZkProfile::id is 0 for Everyday80 and 1 for Standard128.
+  let header := if everyday then 0x5a4b5531000000000000000000000000 else 0x5a4b5531000000000100000000000000
   let len := atCd 100
   let pub := 132
   let wire := pub + 352
@@ -36,8 +41,8 @@ private def statement : EvmStmt :=
     check (eIsZero (eShr (atCd (pub + 256)) (pushNat 128))),
     check (eIsZero (eShr (atCd (pub + 288)) (pushNat 160))),
     check (eEq (atCd 36) (eSpendStatementsRoot (atCd pub) (pub + 32))),
-    check (eEq (eShr (atCd wire) (pushNat 192)) (pushNat 0x4a53505100000000)),
-    check (eEq (eShr (atCd opening) (pushNat 128)) (pushNat 0x5a4b5531000000000100000000000000)),
+    check (eEq (eShr (atCd wire) (pushNat 192)) (pushNat tag)),
+    check (eEq (eShr (atCd opening) (pushNat 128)) (pushNat header)),
     -- Slab statement tag, 50-byte circuit digest and le32(44).
     put 0 0x647369672d736c61622f736c61622d636972637569742f73746174656d656e74,
     put 32 0x2f7631902c3046a3bf501b7671f768d46a853b00dcdae8fd59da6c7d36ffce08,
@@ -47,10 +52,13 @@ private def statement : EvmStmt :=
     calldataCopy (pushNat (4096 + 445)) (pushNat 4) (pushNat 64),
     pushNat 509, pushNat 4096, .halt .returnOp]
 
-def prog : EvmProg := {
+private def forProfile (everyday : Bool) : EvmProg := {
   fns := #[]
-  main := selectorDispatch [("jsp2Statement(bytes32,bytes32,bytes)", statement)] (revertErr "InvalidStatement()")
+  main := selectorDispatch [("jsp2Statement(bytes32,bytes32,bytes)", statement everyday)] (revertErr "InvalidStatement()")
 }
+
+def prog : EvmProg := forProfile false
+def everydayProg : EvmProg := forProfile true
 
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
@@ -59,5 +67,13 @@ theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
   evmCompile_sound_jaune_exit prog code hComp ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem everydayProg_refines (code : ByteArray) (hComp : everydayProg.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (everydayProg.eval ctx s) :=
+  evmCompile_sound_jaune_exit everydayProg code hComp ctx hCode s hEmpty
+
+#assert_std_axioms everydayProg_refines
 
 end Dreggference.Evm.Jsp2Statement

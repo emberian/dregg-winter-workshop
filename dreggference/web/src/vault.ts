@@ -173,8 +173,28 @@ export interface AssociationProof {
   profile: "Qrom128";
 }
 
-/** The wallet and its default benchmark use the relay's Standard128 minimum. */
-export const WALLET_PROOF_TIER = 2;
+/** Local benchmark and preferred Pool5 demo tier. Existing relay pins still apply. */
+export const WALLET_PROOF_TIER = 1;
+
+export function walletProofTier(minimum: unknown, requestStandard: boolean): 1 | 2 {
+  if (minimum === undefined || minimum === "Standard128") return 2;
+  if (minimum !== "Everyday80") throw new Error("Unsupported relay proof tier.");
+  return requestStandard ? 2 : WALLET_PROOF_TIER;
+}
+
+export type EvmSchedule = "fast" | "small" | "quarter" | "quarter-everyday";
+export const EVM_DEMO_SCHEDULE = "quarter-everyday" as const;
+const EVM_SCHEDULES: Record<EvmSchedule, { tag: number; magic: string; tier: string }> = {
+  fast: { tag: 0, magic: "JSPF", tier: "Standard128" },
+  small: { tag: 1, magic: "JSPF", tier: "Standard128" },
+  quarter: { tag: 2, magic: "JSPQ", tier: "Standard128" },
+  "quarter-everyday": { tag: 3, magic: "JSPE", tier: "Everyday80" },
+};
+
+export function evmProfile(schedule: EvmSchedule) {
+  if (!Object.hasOwn(EVM_SCHEDULES, schedule)) throw new Error("Unknown EVM proof schedule.");
+  return EVM_SCHEDULES[schedule];
+}
 
 export interface SpendProof {
   vkDigest: Uint8Array;
@@ -654,11 +674,12 @@ export class VaultWasm {
   }
 
   /** Binary-field proof for local use. The EVM verifier has a different proof format. */
-  async proveEvm(input: EvmJoinSplit, schedule: "fast" | "small" | "quarter") {
+  async proveEvm(input: EvmJoinSplit, schedule: EvmSchedule = EVM_DEMO_SCHEDULE) {
+    const profile = evmProfile(schedule);
     const entropy = randomBytes(32);
     try {
       const fields = fieldsExactly(await this.call("dw_evm_prove", [
-        Uint8Array.of(({ fast: 0, small: 1, quarter: 2 } as const)[schedule]), input.asset, input.poolScope, input.root,
+        Uint8Array.of(profile.tag), input.asset, input.poolScope, input.root,
         ...input.inputs.flatMap(i => [
           ...evmNoteFields(i.note), Uint8Array.of(Number(i.dummy ?? false)),
           u64le(BigInt(i.index)), i.path,
@@ -666,6 +687,7 @@ export class VaultWasm {
         ...input.outputs.flatMap(evmNoteFields), amount128(input.withdrawal),
         input.recipient, input.memoHash, entropy,
       ]), 3, "EVM proof");
+      if (!equalBytes(fields[2]!.slice(0, 4), textBytes(profile.magic))) throw new Error("EVM proof header differs from the requested schedule.");
       return { statement: expectLength(fields[0]!, 352, "Statement"),
         digest: expectLength(fields[1]!, 32, "Spend digest"), proofBytes: fields[2]! };
     } finally {

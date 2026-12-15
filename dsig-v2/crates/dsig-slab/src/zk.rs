@@ -415,9 +415,6 @@ impl UniformBackend {
     ) -> Result<(UniformPlan, ReservedLayout), ZkSlabError<core::convert::Infallible>> {
         #[cfg(feature = "row-lab")]
         if let Self::RowLab = self {
-            if profile != BinZkProfile::Standard128 {
-                return Err(ZkSlabError::ProfileMismatch);
-            }
             // Require an explicit Quarter schedule. select_uniform_plan also
             // checks the whole canonical descriptor and coset via UniformPlan.
             if !params.as_ref().is_some_and(pcs::row_lab::is_quarter) {
@@ -432,7 +429,12 @@ impl UniformBackend {
             }
             // The transcript ignores labels. Absorb the backend as header
             // bytes before the shared descriptor, statement and root.
-            _t.absorb_header(LABEL_STATEMENT, b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q56");
+            let domain = match profile {
+                BinZkProfile::Standard128 => b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q56",
+                BinZkProfile::Everyday80 => b"dsig-spine/zk/pcs/quarter-row-lab/novel-456/q42",
+                BinZkProfile::Qrom148 => return Err(ZkSlabError::ProfileMismatch),
+            };
+            _t.absorb_header(LABEL_STATEMENT, domain);
         }
         Ok((plan, reserved))
     }
@@ -1390,6 +1392,9 @@ mod tests {
         assert_ne!(challenge, first(row, Some(params.clone()), profile, 2).unwrap());
         assert!(first(row, None, profile, 1).is_err());
         assert!(first(row, Some(params.clone()), BinZkProfile::Everyday80, 1).is_err());
+        let daily = pcs::BinPcsParams::new_with_schedule(20, 9, vec![6], 8, BinTarget::Classical128, 18).unwrap();
+        assert_ne!(first(row, Some(daily.clone()), BinZkProfile::Everyday80, 1).unwrap(), challenge);
+        assert!(first(row, Some(daily), profile, 1).is_err());
         assert!(first(row, Some(params.with_encoding(pcs::OpeningEncoding::CanopyPaths)), profile, 1).is_err());
     }
 

@@ -4,23 +4,23 @@
 import { concatBytes, randomBytes } from "./encoding";
 import { associationWitness } from "./sync";
 import {
-  type EvmJoinSplit, type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
+  type EvmJoinSplit, type EvmSchedule, evmProfile, type JoinSplitProveInput, type PoiProveInput, type ProverInfo, type QuadPathStep, VaultWasm,
   type WalletDescriptor, defaultProverThreads, makeStandardNote, multiThreadAvailable,
 } from "./vault";
 
 export type BenchWorkload =
-  | { kind: "evm"; schedule: "fast" | "small" | "quarter"; action: "transfer" | "fee" | "withdraw" | "single" }
+  | { kind: "evm"; schedule: EvmSchedule; action: "transfer" | "fee" | "withdraw" | "single" }
   | { kind: "poi"; depth: 2 | 6 | 12 }
   | { kind: "joinsplit"; depth: 2 | 12; tier: number };
 
 export const JOINSPLIT_TIERS: [number, string][] = [
-  [2, "Standard128"], [1, "Everyday80"], [3, "EvmUnique80"], [4, "EvmJohnson128"], [5, "EvmJohnson106"],
+  [1, "Everyday80"], [2, "Standard128"], [3, "EvmUnique80"], [4, "EvmJohnson128"], [5, "EvmJohnson106"],
 ];
 
 export function workloadLabel(workload: BenchWorkload): string {
   if (workload.kind === "evm") {
     const label = { transfer: "2 notes · self", fee: "2 notes · fee note", withdraw: "2 notes · ETH exit + fee", single: "1 note · self" };
-    return `Ethereum · ${label[workload.action]} · BinPcs Standard128 · d16 · ${workload.schedule}`;
+    return `Ethereum · ${label[workload.action]} · BinPcs ${evmProfile(workload.schedule).tier} · d16 · ${workload.schedule}`;
   }
   if (workload.kind === "poi") return `PoI · MicroVoleith Qrom128 · depth ${workload.depth} · 2 statements`;
   const tier = JOINSPLIT_TIERS.find(([tag]) => tag === workload.tier)?.[1];

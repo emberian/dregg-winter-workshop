@@ -7,6 +7,9 @@ Each quotient coefficient interleaves the first four tower limbs into a single
 word. The final limb and weights use big-endian tower order. No points,
 preprocessed projection, or challenge arrive as hints.
 """
+import argparse
+import os
+import re
 from functools import reduce
 from pathlib import Path
 from shutil import copy
@@ -230,14 +233,22 @@ abstract contract RowQuotient {{
 """
 
 
-def benchmark():
-    fixtures = EVM / 'test/fixtures'
+SCHEDULES = {'Everyday80': 42, 'Standard128': 56}
+
+
+def benchmark(profile, fixtures):
+    draws = SCHEDULES[profile]
 
     def load(name):
         return (fixtures / f'row-{name}.bin').read_bytes()
 
+    proof = load('proof')
+    expected_tag = {'Everyday80': b'JSPER42', 'Standard128': b'JSPQR56'}[profile]
+    if not proof.startswith(expected_tag):
+        raise ValueError(f'Expected {expected_tag!r} in {fixtures}, select matching --profile and --fixtures')
     hint = make_hint(load('tree'), load('y'), load('claims'))
-    print(f'row quotient and weights: {len(hint)} bytes', flush=True)
+    print(f'{profile} row measurement: {draws} draws, 18 grind bits, '
+          f'{len(proof)} proof bytes, {len(hint)} hint bytes', flush=True)
     with TemporaryDirectory() as directory:
         root = Path(directory)
         (root / 'test/fixtures').mkdir(parents=True)
@@ -246,7 +257,8 @@ def benchmark():
         copy(EVM / 'foundry.toml', root)
         scripts = Path(__file__).resolve().parent
         joined = scripts / 'RowJoined.t.sol.in'
-        copy(scripts / 'RowTranscript.sol.in', root / 'test/RowTranscript.sol')
+        transcript = (scripts / 'RowTranscript.sol.in').read_text()
+        (root / 'test/RowTranscript.sol').write_text(transcript.replace('@ROW_DRAWS@', str(draws)))
         for name in ['RowFold', 'RowTree', 'RowScalar']:
             copy(EVM / f'artifacts/{name}.bin', root / 'artifacts')
         for name in ['tree', 'y', 'weights', 'claims', 'fs', 'scalar']:
@@ -254,8 +266,23 @@ def benchmark():
         (root / 'test/fixtures/row-hint.bin').write_bytes(hint)
         (root / 'test/RowQuotient.sol').write_text(code())
         copy(joined, root / 'test/RowJoined.t.sol')
-        run(['forge', 'test', '--offline', '--use', '0.8.30', '-vv'], cwd=root, check=True)
+        result = run(['forge', 'test', '--offline', '--use', '0.8.30', '-vv'],
+                     cwd=root, text=True, stdout=-1)
+        print(result.stdout, end='')
+        result.check_returncode()
+        totals = re.findall(r'joined incl scalar, upstream supplied:\s*(\d+)', result.stdout)
+        if len(totals) != 1:
+            raise ValueError("Expected a single scalar-inclusive measurement")
+        return int(totals[0])
+
+
+def parse_args(description):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument('--profile', choices=SCHEDULES, default=os.getenv('DREGG_ROW_TIER', 'Everyday80'))
+    parser.add_argument('--fixtures', type=Path, default=os.getenv('ROW_FIXTURES', EVM / 'test/fixtures'))
+    return parser.parse_args()
 
 
 if __name__ == '__main__':
-    benchmark()
+    args = parse_args(__doc__)
+    benchmark(args.profile, args.fixtures)

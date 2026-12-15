@@ -4,6 +4,9 @@ pragma solidity ^0.8.24;
 // Test-only suffix of BinTranscript::new_evm. The 72-byte pre-sumcheck
 // frame must come from replay of the earlier statement, claims and root.
 abstract contract RowTranscript {
+    // Pinned at harness generation. Distinct indices can be fewer than
+    // draws, so the serialized tree count cannot select a schedule.
+    uint private constant ROW_DRAWS = @ROW_DRAWS@;
 
 
     function swap64(uint w) private pure returns (uint) {
@@ -52,7 +55,7 @@ abstract contract RowTranscript {
         uint n;
         // One bit per domain point. Count distinct draws, then require
         // strictly ascending indices covering exactly that set.
-        for (uint i = 1; i <= 56; ++i) {
+        for (uint i = 1; i <= ROW_DRAWS; ++i) {
             if ((i & 7) == 0) pair = draw(frame,8,frame,0,0);
             uint x = wordLE(pair,(i & 7)*8) & 0x3ffff;
             assembly ("memory-safe") {

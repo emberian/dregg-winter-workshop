@@ -1,16 +1,15 @@
 """Price a candidate spend envelope. No proof acceptance or network submission."""
-from row_quotient import make_hint
+from row_quotient import benchmark, make_hint, parse_args
 from settlement_budget import FIXTURES, costs
 
-# Execution from the seed-25 joined instrument and the separate settlement test.
-OPENING = 9_825_412
+# Settlement proxy from a separate test. Measure the verifier on the chosen fixture.
 VAULT_PROXY = 167_749
 CAP = 1 << 24
 REFERENCE = 4_456_311
 
 
-def targets(data, opening, vault):
-    """Maximum full verifier work allowed, including the measured opening.
+def targets(data, measured, vault):
+    """Maximum full verifier work allowed, including the measured verifier stages.
 
     A negative remainder is the minimum execution saving before adding the
     omitted checks. These are necessary conditions, excluding call reserves.
@@ -23,12 +22,14 @@ def targets(data, opening, vault):
                   f'reduce by the equivalent of at least {(floor-cap+39)//40:,} nonzero bytes at this encoding')
             continue
         limit = cap - intrinsic - vault
-        print(f'{name}: verifier budget {limit:,}, balance after opening {limit-opening:+,}')
+        print(f'{name}: verifier budget {limit:,}, balance after measured stages {limit-measured:+,}')
 
 
-def estimate():
+def estimate(profile, fixtures):
+    measured = benchmark(profile, fixtures)
+
     def load(name):
-        return (FIXTURES / f'row-{name}.bin').read_bytes()
+        return (fixtures / f'row-{name}.bin').read_bytes()
 
     proof, y, tree = load('proof'), load('y'), load('tree')
     hint = make_hint(tree, y, load('claims'))
@@ -50,13 +51,13 @@ def estimate():
     envelope = public + expanded
     head = bytes.fromhex('5db45e00') + public[32:] + (352).to_bytes(32,'big')
     data = head + len(envelope).to_bytes(32,'big') + envelope + bytes(-len(envelope) % 32)
-    intrinsic, floor, subtotal = costs(data, OPENING + VAULT_PROXY)
-    print('Candidate encoding only. Fixed seed-25 execution and settlement proxy.')
+    intrinsic, floor, subtotal = costs(data, measured + VAULT_PROXY)
+    print('Candidate encoding only. Joined measurement includes the scalar, excludes upstream derivation. Separate settlement proxy.')
     print(f'proof + expansion + hint {len(expanded):,}, envelope {len(envelope):,}, calldata {len(data):,}')
     print(f'intrinsic {intrinsic:,}, floor {floor:,}, subtotal {subtotal:,}')
     print(f'headroom to cap {CAP-subtotal:,}, verifier allowance at reference {REFERENCE-intrinsic-VAULT_PROXY:,}')
     print(f'reference minus floor {REFERENCE-floor:,}')
-    targets(data, OPENING, VAULT_PROXY)
+    targets(data, measured, VAULT_PROXY)
     # Compare the same three standalone calls in both systems. No withdrawal.
     our_setup = 61_713 + 88_817
     ref_setup = 120_484 + 1_028_479
@@ -66,4 +67,5 @@ def estimate():
 
 
 if __name__ == '__main__':
-    estimate()
+    args = parse_args(__doc__)
+    estimate(args.profile, args.fixtures)

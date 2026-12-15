@@ -691,6 +691,7 @@ pub unsafe extern "C" fn dw_evm_prove(ptr: *const u8, len: usize) -> i32 {
             [0] => Schedule::Fast,
             [1] => Schedule::Small,
             [2] => Schedule::Quarter,
+            [3] => Schedule::QuarterEveryday,
             _ => return Err("Unknown EVM proof schedule".into()),
         };
         let asset = f.array("asset")?;

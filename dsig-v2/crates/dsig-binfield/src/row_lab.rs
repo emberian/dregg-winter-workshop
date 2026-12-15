@@ -47,7 +47,32 @@ pub fn shorten(table: &mut [u64]) {
 const DOMAIN: usize = 1 << 18;
 // The row code evaluates 456 coefficients on 2^18 points. The original
 // Quarter descriptor below is used only to fix the shared slab allocation.
+/// Upper bound on the number of distinct positions in either measurement.
 pub const QUERIES: usize = 56;
+pub const EVERYDAY_QUERIES: usize = 42;
+
+#[derive(Clone, Copy)]
+enum Sampling {
+    Standard,
+    Everyday,
+}
+
+impl Sampling {
+    fn draws(self) -> usize {
+        match self {
+            Self::Standard => QUERIES,
+            Self::Everyday => EVERYDAY_QUERIES,
+        }
+    }
+
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Standard => b"Quarter/row/32x456/novel/56/18/eta/72/keccak-pair-384/addr10",
+            Self::Everyday => b"Quarter/row/32x456/novel/42/18/eta/72/keccak-pair-384/addr10",
+        }
+    }
+}
+
 const POW: u32 = 18;
 type Evaluation = (Vec<E>, E);
 
@@ -87,10 +112,6 @@ fn bind(
     if dot(lanes, &eq_table(&eval.0[..6])) != eval.1 {
         return Err(Error::RingSwitch);
     }
-    t.absorb_header(
-        b"row",
-        b"Quarter/row/32x456/novel/56/18/eta/72/keccak-pair-384/addr10",
-    );
     t.absorb_ext(b"eval", &eval.0);
     t.absorb_ext(b"values", &[eval.1, bank.value]);
     t.absorb_count(b"terms", bank.terms.len());
@@ -145,12 +166,12 @@ fn message(f: &[E], w: &[E]) -> [E; 2] {
     [c0, c2]
 }
 
-fn positions(t: &mut BinTranscript, nonce: u64) -> Result<Vec<usize>, Error> {
+fn positions(sampling: Sampling, t: &mut BinTranscript, nonce: u64) -> Result<Vec<usize>, Error> {
     t.absorb_word(b"binpcs/pow", nonce);
     if t.draw_word() & ((1 << POW) - 1) != 0 {
         return Err(Error::Pow);
     }
-    let mut indices: Vec<_> = (0..QUERIES)
+    let mut indices: Vec<_> = (0..sampling.draws())
         .map(|_| t.challenge_index(DOMAIN.ilog2() as usize))
         .collect();
     indices.sort_unstable();
@@ -202,10 +223,11 @@ impl RowState {
         t: &mut BinTranscript,
         observe: impl FnOnce(&[E], &[E], &[E], &[usize]) -> T,
     ) -> Result<(BinPcsProof, T), Error> {
-        check_bound(bound, &self.commitment)?;
+        let sampling = check_bound(bound, &self.commitment)?;
         if table.len() != ROWS * COLS || eval.0.len() != 20 {
             return Err(Error::Shape);
         }
+        t.absorb_header(b"row", sampling.tag());
         let lanes = lane_evals(table.len(), |i| table[i], &eval.0[6..]);
         let Claim {
             mut sigma,
@@ -236,7 +258,7 @@ impl RowState {
         f.drain(PAD..PAD_END);
         t.absorb_ext(b"Y", &f);
         let pow_nonce = t.find_pow_nonce(b"binpcs/pow", POW, None);
-        let indices = positions(t, pow_nonce)?;
+        let indices = positions(sampling, t, pow_nonce)?;
         if !row_rank::check(&right, &w, &r, &indices) {
             return Err(Error::Shape);
         }
@@ -266,27 +288,36 @@ impl RowState {
     }
 }
 
-/// Pin the unmodified parent descriptor for layout and transcript binding.
-/// Row sampling is fixed separately under the row domain tag. The parent's
-/// 58-query soundness calculation does not apply to the 56-query code.
+/// Both descriptors reserve 16 rows with 64 pad words. Their parent
+/// soundness calculations do not automatically transfer to this row code.
 pub fn is_quarter(p: &super::BinPcsParams) -> bool {
-    p.bit_vars == 20
-        && p.log_inv_rate == 9
-        && p.queries == 58
-        && p.pow_bits == POW
-        && p.fold_schedule == [6]
-        && p.final_vars == 8
-        && p.encoding == super::OpeningEncoding::Merged
-        && p.target == super::BinTarget::Qrom128
+    sampling(p).is_some()
 }
 
-// The enclosing slab absorbs the statement and root before the hidden
-// claims, and pins the backend independently of the wire.
-fn check_bound(bound: &super::BoundStatement, root: &BinCommitment) -> Result<(), Error> {
-    if bound.root() != &root.root || !is_quarter(bound.params()) {
+fn sampling(p: &super::BinPcsParams) -> Option<Sampling> {
+    if p.bit_vars != 20
+        || p.log_inv_rate != 9
+        || p.pow_bits != POW
+        || p.fold_schedule != [6]
+        || p.final_vars != 8
+        || p.encoding != super::OpeningEncoding::Merged
+    {
+        return None;
+    }
+    match (p.target, p.queries) {
+        (super::BinTarget::Qrom128, 58) => Some(Sampling::Standard),
+        (super::BinTarget::Classical128, 40) => Some(Sampling::Everyday),
+        _ => None,
+    }
+}
+
+// Sample according to the enclosing verifier's pinned statement. The
+// number of distinct indices in a proof cannot select the draw count.
+fn check_bound(bound: &super::BoundStatement, root: &BinCommitment) -> Result<Sampling, Error> {
+    if bound.root() != &root.root {
         return Err(Error::Shape);
     }
-    Ok(())
+    sampling(bound.params()).ok_or(Error::Shape)
 }
 
 /// The full authenticated columns and row weights for the EVM verifier.
@@ -364,7 +395,7 @@ fn verify_inner<T>(
     t: &mut BinTranscript,
     finish: impl FnOnce(Vec<usize>, Vec<[K; ROWS]>, Vec<E>, Vec<u8>, E, Vec<E>, Vec<E>) -> T,
 ) -> Result<T, Error> {
-    check_bound(bound, root)?;
+    let sampling = check_bound(bound, root)?;
     if p.lane_evals.len() != 1
         || p.sumcheck.len() != ROUNDS
         || !p.fold_terms.is_empty()
@@ -376,6 +407,7 @@ fn verify_inner<T>(
     {
         return Err(Error::Shape);
     }
+    t.absorb_header(b"row", sampling.tag());
     let Claim {
         mut sigma,
         mut w,
@@ -403,7 +435,7 @@ fn verify_inner<T>(
         return Err(Error::Sumcheck);
     }
     t.absorb_ext(b"Y", &p.final_coeffs);
-    let indices = positions(t, p.pow_nonce)?;
+    let indices = positions(sampling, t, p.pow_nonce)?;
     let op = &p.openings[0];
     if op.base_fibers.len() != (ROWS - 5) * indices.len() {
         return Err(Error::Shape);
