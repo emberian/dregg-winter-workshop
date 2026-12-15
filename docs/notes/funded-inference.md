@@ -46,6 +46,8 @@ The buyer uses [a private write-ahead record](../../dreggference/crates/dreggfer
 | Donor retired, successor journal write failed | Retain the donor's last voucher for redelivery. Recover the missing successor link with zero inherited charges. |
 | Successor already paid for another token | Return the existing packet. Preserve the successor's payment cursor and any outstanding work. |
 
+A [shared publication directory](market-log-dec15.md#a-transfer-without-a-successor-payment) records the funded award and the selected handoff separately. Keep that directory private, durable and common to participating controllers. After retirement, a missing winning decision stops recovery. An idle successor is auditable before it produces a token. The independent replay checks the original grant and requires a zero payout entry for B. The local example also checks the old donor cannot be selected for further work once the decision exists.
+
 Use the same controller receipt, funded terms, job description, journal paths, custody inputs and private record for recovery. This assumes one authoritative history. The [market log](market-log-dec15.md) explains what remains when the controller or the latest record is lost. Set `DREGG_AUCTION_TIER=Standard128` to select the stronger auction control explicitly.
 
 In the original Everyday80 and Standard128 runs, A exited after two tokens. B accepted a 180-byte continuation, started at zero billable ticks, produced the third token and restarted before the fourth. A replacement watcher reconciled a lost settlement reply against the spent channel. Workers recovered 4 each and the buyer recovered 132 including change. With one worker idle the buyer recovered 136 and with both idle 140.

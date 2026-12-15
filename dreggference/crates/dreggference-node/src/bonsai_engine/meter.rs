@@ -18,7 +18,9 @@ use super::{engine_err, InferenceError, TabTickFrame};
 pub use bonsai_model::four_russians_sumcheck::VrfServerCommitment;
 pub use client_resume::{InferenceMeter, IssuedHistory};
 use dreggference_wire::receipt::sha256;
-pub use policy::{InferenceCall, InferencePolicy};
+pub use policy::{handoff_predecessor, HandoffWinner, InferenceCall, InferencePolicy};
+mod publication;
+pub use publication::PortalHandoff;
 pub use worker_resume::{WorkerGeneration, WorkerJournal, WorkerMeter};
 
 #[cfg(test)]

@@ -4,6 +4,7 @@
 //! the record in private local storage. It contains no usable payment word.
 //! The journal authentication key is derived from both custody keys, so a
 //! public packet, even one with a matching digest, cannot authorize a write.
+use super::super::policy::{confirm_winner, handoff_predecessor, HandoffWinner};
 use super::{
     engine_err, sha256, stapled_prompt_digest_for_tokens, Checkpoint, Digest, GenerationHandoff,
     InferenceError, InferenceMeter, Journal, Pending, Pool5PayWordChannelTerms, Zeroizing,
@@ -88,6 +89,7 @@ impl InferenceMeter<'_> {
         paid: (u32, Digest),
         inherited: Option<Digest>,
         request: &[u8; 48],
+        winner: &mut (impl HandoffWinner + ?Sized),
     ) -> Result<GenerationHandoff, InferenceError> {
         // Lock all three records before inspecting effects. The journal
         // locks are nonblocking, including when paths alias one another.
@@ -131,19 +133,31 @@ impl InferenceMeter<'_> {
         if !retired && donor.tip.continuation != inherited {
             return Err(engine_err("another handoff consumed the donor"));
         }
-        if target.tip.continuation == pin {
-            // A retry can arrive after additional payments. Never replace
-            // a linked successor's tokens, challenge or payment cursor.
+        let linked = target.tip.continuation == pin;
+        if linked {
             if !retired {
                 return Err(engine_err("linked successor with unretired donor"));
             }
-            return Ok(packet);
-        }
-        if target.pending.is_some()
+        } else if target.pending.is_some()
             || target.tip.continuation.is_some()
             || !target.tip.tokens.is_empty()
         {
             return Err(engine_err("handoff successor is no longer unused"));
+        }
+
+        // Only valid, locked participants may compete. Two independently
+        // restored donor copies can both be valid here. The authority must
+        // agree on one destination even when neither copy shows retirement.
+        confirm_winner(
+            winner,
+            handoff_predecessor(scope, &terms[0]),
+            packet.digest(),
+            retired,
+        )?;
+        if linked {
+            // A retry can arrive after additional payments. Never replace
+            // a linked successor's tokens, challenge or payment cursor.
+            return Ok(packet);
         }
 
         // Only the missing suffix is applied. The same digest is a donor

@@ -5,18 +5,64 @@ mod observer;
 
 use super::{
     audit::{Archive, ExpectedCall},
-    InferenceCall, InferenceMeter, InferencePolicy, WorkerJournal, WorkerMeter,
+    engine_err,
+    policy::{handoff_predecessor, HandoffWinner},
+    InferenceCall, InferenceError, InferenceMeter, InferencePolicy, WorkerJournal, WorkerMeter,
 };
 use crate::bonsai_engine::{fixtures::synth_bonsai_model, BonsaiRunConfig, StapledReplayModel};
 use dreggference_wire::{pool5_payword::Pool5PayWordChannelTerms as Terms, receipt::sha256};
 use panzk_zkvm::{
     anchor_powercall::AnchorPortalHost, bushel_host::MacKeyring, captp_vat::MembraneRegistry,
 };
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io::Write, path::Path};
 
 const SCOPE: [u8; 32] = [11; 32];
 const TEMP: u32 = 65536;
 const PROMPT: &[u32] = &[3, 4, 5, 6, 7, 8, 9];
+
+// A single independent decision, outside both buyer journals. The first
+// handle loses connectivity immediately after its durable choice. A new
+// handle can only look it up. No in-memory winner survives that boundary.
+struct Decision<'a> {
+    file: &'a Path,
+    predecessor: [u8; 32],
+    writable: bool,
+}
+
+impl HandoffWinner for Decision<'_> {
+    fn lookup(&self, predecessor: [u8; 32]) -> Result<Option<[u8; 32]>, InferenceError> {
+        assert_eq!(predecessor, self.predecessor);
+        match fs::read(self.file) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(engine_err(e.to_string())),
+            Ok(_) if self.writable => Err(engine_err("lost confirmation after choice")),
+            Ok(bytes) => {
+                assert_eq!(bytes.len(), 64);
+                assert_eq!(bytes[..32], predecessor);
+                Ok(Some(bytes[32..].try_into().unwrap()))
+            }
+        }
+    }
+
+    fn choose(
+        &mut self,
+        predecessor: [u8; 32],
+        candidate: [u8; 32],
+    ) -> Result<[u8; 32], InferenceError> {
+        assert!(self.writable, "recovery attempted a second choice");
+        assert_eq!(predecessor, self.predecessor);
+        let mut file = fs::File::create_new(self.file).unwrap();
+        file.write_all(&predecessor).unwrap();
+        file.write_all(&candidate).unwrap();
+        file.sync_all().unwrap();
+        #[cfg(unix)]
+        fs::File::open(self.file.parent().unwrap())
+            .unwrap()
+            .sync_all()
+            .unwrap();
+        Ok(candidate)
+    }
+}
 
 fn operator(terms: Terms, journal: WorkerJournal<'_>) -> WorkerMeter {
     let asset = [9; 32];
@@ -128,14 +174,88 @@ fn interrupted_successor_requires_paid_prefix() {
     let alternate_terms = *alternate.terms();
     assert_ne!(alternate_terms.pay_root, terms[1].pay_root);
     let other_record = dir.path().join("other-grant");
-    policy
+    let losing_pin = policy
         .prepare_handoff(&donor, &last, &alternate, &other_record)
         .unwrap();
     assert!(policy
         .prepare_handoff(&donor, &last, &next, &other_record)
         .is_err());
     drop(alternate);
-    let grant = policy.handoff(donor, &last, &mut next, &record).unwrap();
+    let candidate = policy
+        .prepare_handoff(&donor, &last, &next, &record)
+        .unwrap();
+    assert_ne!(candidate, losing_pin);
+    let predecessor = handoff_predecessor(SCOPE, &terms[0]);
+    assert_ne!(predecessor, handoff_predecessor([23; 32], &terms[0]));
+    assert_ne!(predecessor, handoff_predecessor(SCOPE, &terms[1]));
+    let decision = dir.path().join("independent-decision");
+    let reader = || Decision {
+        file: &decision,
+        predecessor,
+        writable: false,
+    };
+    let keys = [&custody[0], &custody[1]];
+
+    // Another process has genuine copies of the exact paid donor and the
+    // unused recipient. Simulate a crash after the choice and before either
+    // local write, leaving both that copy and the live donor unretired.
+    let fresh_a = dir.path().join("fresh-a");
+    fs::copy(&a, &fresh_a).unwrap();
+    let fresh_b = dir.path().join("fresh-b");
+    fs::copy(&b, &fresh_b).unwrap();
+    let copies = [fresh_a.as_path(), fresh_b.as_path()];
+    let copy_snapshot = || copies.map(|path| fs::read(path).unwrap());
+    let before = copy_snapshot();
+    let retry = |p: &InferencePolicy<'_, MacKeyring, observer::Fixed>,
+                 winner: &mut Decision<'_>| {
+        p.recover_handoff(
+            &last, SCOPE, terms, copies, keys, plan, PROMPT, TEMP, &record, winner,
+        )
+    };
+    assert!(retry(
+        &policy,
+        &mut Decision {
+            writable: true,
+            ..reader()
+        }
+    )
+    .is_err());
+    assert_eq!(before, copy_snapshot());
+    assert_eq!(reader().lookup(predecessor).unwrap(), Some(candidate));
+
+    // Even before either donor has a tombstone, the same authoritative tip
+    // cannot migrate to the separately funded C. Do not alter either file.
+    let prior_c = fs::read(&c).unwrap();
+    let losing = policy.recover_handoff(
+        &last,
+        SCOPE,
+        [terms[0], alternate_terms],
+        [&before_retirement, &c],
+        keys,
+        plan,
+        PROMPT,
+        TEMP,
+        &other_record,
+        &mut reader(),
+    );
+    assert!(
+        matches!(losing, Err(InferenceError::Gguf(msg)) if msg == "another successor won the handoff")
+    );
+    assert_eq!(before[0], fs::read(&before_retirement).unwrap());
+    assert_eq!(prior_c, fs::read(&c).unwrap());
+    assert_eq!(before, copy_snapshot());
+    policy.registry = &revoked;
+    assert!(retry(&policy, &mut reader()).is_err());
+    assert_eq!(before, copy_snapshot());
+    policy.registry = &registry;
+    assert_eq!(retry(&policy, &mut reader()).unwrap().digest(), candidate);
+    let after = copy_snapshot();
+    assert_ne!(before[0], after[0]);
+    assert_ne!(before[1], after[1]);
+    let grant = policy
+        .handoff(donor, &last, &mut next, &record, &mut reader())
+        .unwrap();
+    assert_eq!(grant.digest(), candidate);
     assert_eq!(next.released(), 0);
     assert!(next.tokens().is_empty());
     assert_eq!(next.inherited_tokens(), grant.tokens());
@@ -150,13 +270,30 @@ fn interrupted_successor_requires_paid_prefix() {
                    keys: [&[u8; 32]; 2],
                    location: &Path| {
         p.recover_handoff(
-            call, SCOPE, terms, paths, keys, plan, PROMPT, TEMP, location,
+            call,
+            SCOPE,
+            terms,
+            paths,
+            keys,
+            plan,
+            PROMPT,
+            TEMP,
+            location,
+            &mut reader(),
         )
     };
     let paths = [a.as_path(), b.as_path()];
-    let keys = [&custody[0], &custody[1]];
     let snapshot = || paths.map(|path| fs::read(path).unwrap());
     let initial = snapshot();
+    assert_eq!(initial, after);
+    // Neither local tombstones nor linked receipts authorize reconstructing
+    // a vanished external winner. Restore it before continuing the test.
+    let parked = dir.path().join("parked-decision");
+    fs::rename(&decision, &parked).unwrap();
+    assert!(recover(&policy, &last, paths, keys, &record).is_err());
+    assert_eq!(initial, snapshot());
+    assert!(!decision.exists());
+    fs::rename(&parked, &decision).unwrap();
     let pristine = fs::read(&record).unwrap();
     assert!(recover(&policy, &first, paths, keys, &record).is_err());
     assert!(recover(&policy, &last, [&older, &b], keys, &record).is_err());
@@ -176,6 +313,7 @@ fn interrupted_successor_requires_paid_prefix() {
             PROMPT,
             TEMP,
             &other_record,
+            &mut reader(),
         )
         .is_err());
     assert_eq!(untouched, fs::read(&c).unwrap());
