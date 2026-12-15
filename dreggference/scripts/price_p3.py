@@ -32,10 +32,11 @@ def display(samples):
     print("log-rate fold regime term   proof B   prove ms  verify ms   P3 bits   40 gas/B")
     for case, sample in zip(CASES, samples, strict=True):
         n, rate, regime, term, bits, fold = case
-        assert (sample["rows"], sample["width"]) == (1 << n, 1625)
-        assert sample["fields"] == "gf64-gf192" and sample["hash"] == "keccak-256"
-        assert sample["pcs"] == "whir" and sample["whir"]["regime"] == regime
-        assert sample["whir"]["term_security_bits"] == term and sample["security_bits"] >= bits
+        if ((sample["rows"], sample["width"]) != (1 << n, 1625)
+                or sample["fields"] != "gf64-gf192" or sample["hash"] != "keccak-256"
+                or sample["pcs"] != "whir" or sample["whir"]["regime"] != regime
+                or sample["whir"]["term_security_bits"] != term or not sample["security_bits"] >= bits):
+            raise ValueError(f"measurement does not match expected case {case}")
         size = sample["proof_bytes"]
         print(f"{rate:8} {fold:4} {regime:15} {term} {size:8} "
               f"{1000*sample['prove_seconds']:9.2f} {1000*sample['verify_seconds']:9.2f} "
@@ -51,8 +52,6 @@ if __name__ == "__main__":
     source.add_argument("--exe", type=Path, help="Run an already-built prove_hash_binary example")
     parser.add_argument("--save", type=Path, help="Write fresh results to a new file")
     args = parser.parse_args()
-    if not __debug__:
-        parser.error("enable assertions for benchmark checks")
     if args.revision is not None and (not args.exe or args.revision != REV):
         parser.error(f"--revision requires --exe and the pinned upstream revision {REV}")
     if args.exe:

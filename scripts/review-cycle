@@ -36,7 +36,7 @@ def index(rows):
     by_id = {}
     for item in rows:
         key = item["id"]
-        if key in by_id or not re.fullmatch(r"[RS]\d+-\d+", key):
+        if key in by_id or not re.fullmatch(r"[RSF]\d+-\d+", key):
             raise ValueError(f"duplicate or malformed ID {key}")
         by_id[key] = item
     return by_id

@@ -20,6 +20,8 @@ import sys
 import tempfile
 import time
 
+from funded_build import check_fresh
+
 ROOT = Path(__file__).resolve().parents[1]
 EXE = Path(os.getenv("CARGO_TARGET_DIR", ROOT / "target")) / "debug/examples/funded_inference"
 
@@ -191,8 +193,9 @@ def main():
         args.interval = 0.1 if args.synthetic else 0.5
     if not math.isfinite(args.interval) or not 0.02 <= args.interval <= 10 or args.timeout <= 0:
         parser.error("expected --interval 0.02 to 10 and a positive timeout")
-    if not EXE.is_file():
-        parser.error("build with cargo build --profile test --offline --locked -j2 -p dreggference-sdk --example funded_inference")
+    if not __debug__:
+        parser.error("enable assertions for measurement controls")
+    check_fresh(ROOT, EXE)
     cmd = [EXE]
     if args.synthetic:
         cmd.append("--synthetic")

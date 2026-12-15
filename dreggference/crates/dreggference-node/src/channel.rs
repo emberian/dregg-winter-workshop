@@ -1580,6 +1580,36 @@ impl PasskeyDelegationTree {
     }
 }
 
+#[test]
+fn deposit_refusal_preserves_both_trees_and_vault() {
+    let policy = AnonPoolPolicyConfig {
+        pool_id: [1; 32], depth: 1, denomination: 10,
+        qsag_vault: [0; 32], qsag_program_id: None,
+        rp_id: b"example.org".to_vec(), origin: "https://example.org".into(),
+        require_uv: true, min_epoch: 1, worker_ed448_id: [2; 32],
+        spend_gate: PoolSpendGate { verifier_program: [3; 32], spend_vk_digest: [4; 32] },
+    };
+    let address = Address::new_from_array([5; 32]);
+    let mut pool = AnonPoolLedger::new(address, [6; 32], address, 1, address, policy).unwrap();
+    let snapshot = |p: &AnonPoolLedger| (
+        p.state.as_bytes().to_vec(), p.vault.as_bytes().to_vec(),
+        p.quad_tree.len(), p.quad_tree.root(),
+        p.delegation_tree.next_leaf_index, p.delegation_tree.current_root(),
+    );
+    pool.vault.set_liability_lamports(u64::MAX);
+    let before = snapshot(&pool);
+    assert!(pool.deposit_leaf([1; 32], 10, None).is_err());
+    assert_eq!(snapshot(&pool), before);
+    pool.vault.set_liability_lamports(0);
+    for i in 0..2 {
+        assert_eq!(pool.deposit_leaf([i + 1; 32], 10, None).unwrap().0, u32::from(i));
+    }
+    let before = snapshot(&pool);
+    assert!(matches!(pool.deposit_leaf([3; 32], 10, None),
+        Err(AnonPoolOpenError::Pool(AnonPoolError::PoolFull))));
+    assert_eq!(snapshot(&pool), before);
+}
+
 /// Authoritative off-chain anonymous pool coordinator mirroring the canonical on-chain 4-ary
 /// `TurboSHAKE256` `DRGPOOL4` account (`state` + `SparseQuadPoolTree`), alongside the host-only
 /// binary `BLAKE3` `DRGDEL02` passkey delegation index, `PoolVaultState` conservation tracking,
@@ -1823,6 +1853,28 @@ impl AnonPoolLedger {
             ),
         };
 
+        let (index, root) = self.record_deposit(id_leaf)?;
+        Ok((index, root, deposit_ix))
+    }
+
+    fn record_deposit(&mut self, id_leaf: [u8; 32]) -> Result<(u32, [u8; 32]), AnonPoolOpenError> {
+        // The binary delegation tree can fill before the canonical quad tree.
+        // Check every later refusal before the first append, without copying
+        // either sparse tree. insert_leaf checks the canonical capacity and leaf.
+        let idx = self.state.next_leaf_index();
+        if idx != self.quad_tree.len() || idx != self.delegation_tree.next_leaf_index {
+            return Err(AnonPoolOpenError::InvalidBundle("inconsistent deposit indices".into()));
+        }
+        if u64::from(idx) >= 1u64 << self.delegation_tree.depth
+            || u64::from(idx) >= 1u64 << (2 * self.quad_tree.depth())
+        {
+            return Err(AnonPoolOpenError::Pool(AnonPoolError::PoolFull));
+        }
+        let liability = self
+            .vault
+            .liability_lamports()
+            .checked_add(self.state.denomination())
+            .ok_or_else(|| AnonPoolOpenError::InvalidBundle("vault liability overflow".into()))?;
         let (idx_q, root_q) = self
             .state
             .insert_leaf(id_leaf)
@@ -1838,15 +1890,10 @@ impl AnonPoolLedger {
             .insert(id_leaf)
             .map_err(AnonPoolOpenError::Pool)?;
         debug_assert_eq!(idx_d, idx_q);
-        let liability = self
-            .vault
-            .liability_lamports()
-            .checked_add(denomination)
-            .ok_or_else(|| AnonPoolOpenError::InvalidBundle("vault liability overflow".into()))?;
         self.vault.set_liability_lamports(liability);
         self.vault
             .set_total_deposits(self.vault.total_deposits().saturating_add(1));
-        Ok((idx_d, root_d, deposit_ix))
+        Ok((idx_d, root_d))
     }
 
     /// Generate the `O(D)` binary `BLAKE3` Merkle inclusion proof for `leaf_index` against the

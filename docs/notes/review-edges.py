@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import runpy
 import shlex
+import tempfile
+import os
+import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -36,7 +39,7 @@ def claims():
 
 
 def stale(dep, untested):
-    # Match the script's current allowlist without executing a controller.
+    # Compare the old allowlist without executing a controller.
     sdk = ROOT / "dreggference/crates/dreggference-sdk"
     node = sdk.parent / "dreggference-node/src/bonsai_engine"
     watched = {sdk / "examples/funded_inference.rs", sdk / "tests/support/auction.rs",
@@ -57,12 +60,16 @@ def stale(dep, untested):
     print("File inclusion is not evidence that an individual function ran.")
     exe = Path(shlex.split(target)[0])
     stamp = exe.stat().st_mtime_ns if exe.is_file() else None
-    print("Captured local deps", len(deps), "outside the script's list", len(deps - watched))
+    print("Captured local deps", len(deps), "outside the original list", len(deps - watched))
     if stamp is not None:
         changed = [p for p in deps - watched if p.is_file() and p.stat().st_mtime_ns > stamp]
         print("Unlisted dependencies newer than the example", len(changed))
         for p in sorted(changed)[:5]:
             print("  ", p.relative_to(ROOT))
+    import funded_build
+    checked = funded_build.inputs(ROOT, exe)
+    if checked != {p.resolve() for p in deps}:
+        raise ValueError("freshness check disagrees with captured input list")
     print("This compares captured dependencies only. New edges, features and build flags require a build manifest.")
 
 
@@ -78,12 +85,42 @@ def schedules():
             if got != [(i, i) for i in range(n)]:
                 bad.append(n)
         print(mode, "mismatched schedules", len(bad), "of 65, first", bad[:4])
-    print("The original script uses powers of two only. Decide which widths belong in the contract.")
+        if bad:
+            raise SystemExit("packing dropped or shifted lanes")
+
+
+def build_control():
+    import funded_build
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp) / "path with spaces"
+        entry = root / funded_build.ENTRY
+        entry.parent.mkdir(parents=True)
+        exe = root / "demo"
+        library = root / "linked.rs"
+        def escape(p): return str(p).replace(" ", chr(92) + " ")
+        for p in (exe, entry, library):
+            p.touch()
+            os.utime(p, (10, 10))
+        exe.with_suffix(".d").write_text(f"{escape(exe)}: {escape(entry)} {escape(library)}\n")
+        funded_build.check_fresh(root, exe)
+        os.utime(library, (12,12))
+        for state in ("changed", "removed"):
+            if state == "removed":
+                library.unlink()
+            try:
+                funded_build.check_fresh(root, exe)
+            except SystemExit as e:
+                if "linked.rs" not in str(e): raise
+            else:
+                raise RuntimeError(f"{state} dependency accepted")
+        print("Fresh, changed and removed dependency controls passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dep", type=Path, default=ROOT / "target/debug/examples/funded_inference.d")
     args = parser.parse_args()
+    sys.path.insert(0, str(ROOT / "scripts"))
+    build_control()
     stale(args.dep, claims())
     schedules()

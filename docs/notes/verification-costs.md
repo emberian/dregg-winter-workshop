@@ -37,7 +37,7 @@ Each branch starts from the same registered root and unconsumed keys. The compar
 | 32 | 2,180,896 | 1,232,329 | $0.0409 |
 | 64 | 4,361,564 | 2,419,481 | $0.0401 |
 
-At 64 the fee fell **44.5%**, from $4.63 to $2.57. Including registration, the batch used 5,188 calldata bytes over two calls versus 33,060 over 65. The one-time helper deployment cost 543,287 gas. A single group of 32 or 64 more than covers that deployment difference. With one record the direct route is cheaper.
+At 64 the fee fell **44.5%**, from $4.63 to $2.57. Including registration, the batch used 5,188 calldata bytes over two calls versus 33,060 over 65. The one-time helper deployment cost 543,299 gas in the [recorded run](verification-costs.json#L533). A single group of 32 or 64 more than covers that deployment difference. With one record the direct route is cheaper.
 
 The helper accepts powers of two through 64 for this experiment. The full ordered list must be available. With 32 entries one caller consumed the last port directly. A different sender then consumed the first 31 through the helper. The observed bitmap matched exactly, and the history cost 1,273,211 gas including registration. Reordered, truncated, changed and fully consumed packets failed. Only the explicit spent-port error can be skipped. **Never use partial application for the linked legs of a trade.** The [quote route](settlement-rfq-host.md) rolls both legs back together.
 

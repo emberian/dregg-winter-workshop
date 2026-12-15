@@ -2,6 +2,8 @@
 
 15 December 2026. Three changes look worth pursuing first. Give the sparse opening prover a density-aware choice of strategy. Price the verifier's arithmetic and source wiring together on an actual target. Give a public opening service an explicit deadline for releasing each participant to finish alone.
 
+See [the decision queue and ten follow-up probes](review-cycle.md) for the second round.
+
 ## Six results that change the engineering decision
 
 | Experiment | Result | Decision |

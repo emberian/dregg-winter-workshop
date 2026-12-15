@@ -180,8 +180,7 @@
     },
     {
       "name": "zero-custodian Dark-PoUW",
-      "path": "hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs",
-      "module_declaration": "pending"
+      "path": "hfhss/crates/dark-pouw/src/zero_custodian_pouw.rs"
     }
   ],
   "axiom_roots": [
