@@ -162,7 +162,7 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
   });
 
   const routes = bindings.getSelectedContact ? Object.freeze([...ROUTES, "selected_contact"]) : ROUTES;
-  let confirmingContact = false;
+  let confirmingShare = false;
   const bridge: CipherclerkBridge = Object.freeze({
     version: "1.0.0" as const,
     protocol: "dreggos-cipherclerk-v1" as const,
@@ -210,7 +210,7 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
       // The page chooses the recipient. A caller cannot probe names or supply the
       // address to be approved. Never publish the selection on the event bus.
       if (arguments.length) throw new Error("Select a contact in the wallet. This method takes no arguments.");
-      if (confirmingContact) throw new Error("Contact approval already pending.");
+      if (confirmingShare) throw new Error("A sharing approval is already pending.");
       const vault = bindings.getVault();
       const session = bindings.getDescriptor();
       if (!vault || !session) throw new Error("Unlock the wallet before sharing a contact.");
@@ -235,7 +235,7 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
         }
       };
 
-      confirmingContact = true;
+      confirmingShare = true;
       try {
         const checked = await vault.validateDescriptor(descriptor.raw.slice());
         if (bytesToBase64(checked.raw) !== rawBase64 || bytesToHex(checked.ownerRoot) !== ownerRoot5) {
@@ -253,25 +253,49 @@ export function installCipherclerkBridge(bindings: CipherclerkHostBindings): Cip
         checkSelection();
         return Object.freeze({ format: "drg-pool5-descriptor-v1", rawBase64, ownerRoot5, poolScope });
       } finally {
-        confirmingContact = false;
+        confirmingShare = false;
       }
     },
 
     async requestDisclosure(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport> {
+      if (confirmingShare) throw new Error("A sharing approval is already pending.");
       const activeVault = bindings.getVault();
-      if (!activeVault || !bindings.getDescriptor()) {
-        throw new Error("Cipherclerk vault is locked. Unlock with passkey first.");
+      const session = bindings.getDescriptor();
+      if (!activeVault || !session) throw new Error("Cipherclerk vault is locked. Unlock with passkey first.");
+      const checkWallet = () => {
+        if (bindings.getVault() !== activeVault || bindings.getDescriptor() !== session) {
+          throw new Error("Wallet changed during disclosure. Review the request again.");
+        }
+      };
+      confirmingShare = true;
+      try {
+        // Review and export the same primitive fields, including across async consent.
+        const { scope_id, epoch_start, epoch_end, allow_incoming, allow_outgoing } = scope;
+        const epoch = (v: string) => typeof v === "string" && /^[0-9]{1,20}$/.test(v) && BigInt(v) < (1n << 64n);
+        if (typeof scope_id !== "string" || !/^[0-9a-f]{64}$/.test(scope_id) || /^0+$/.test(scope_id) ||
+            !epoch(epoch_start) || !epoch(epoch_end) || BigInt(epoch_start) > BigInt(epoch_end) ||
+            typeof allow_incoming !== "boolean" || typeof allow_outgoing !== "boolean" ||
+            !(allow_incoming || allow_outgoing)) {
+          throw new Error("Invalid viewing scope, epoch range or access direction.");
+        }
+        const request = Object.freeze({ scope_id, epoch_start, epoch_end, allow_incoming, allow_outgoing });
+        const directions = allow_incoming && allow_outgoing ? "incoming and outgoing" : allow_incoming ? "incoming" : "outgoing";
+        checkWallet();
+        const approve = bindings.confirmDisclosure
+          ? await bindings.confirmDisclosure(request)
+          : window.confirm(
+              `Share read-only access to ${directions} activity with this page?\n\n` +
+              `Scope ${scope_id}\nEpochs ${epoch_start} through ${epoch_end} inclusive\n\n` +
+              "The page can keep the viewing key. It cannot use this key to spend.",
+            );
+        if (approve !== true) throw new Error("User denied scoped viewing-key disclosure request.");
+        checkWallet();
+        const exported = await activeVault.exportScopedViewingKey(request);
+        checkWallet();
+        return exported;
+      } finally {
+        confirmingShare = false;
       }
-      const approve = bindings.confirmDisclosure
-        ? await bindings.confirmDisclosure(scope)
-        : window.confirm(
-            `Export read-only Cipherclerk viewing key for scope ${scope.scope_id.slice(0, 12)}… ` +
-              `(epochs ${scope.epoch_start}..${scope.epoch_end}, no spend authority)?`,
-          );
-      if (!approve) {
-        throw new Error("User denied scoped viewing-key disclosure request.");
-      }
-      return activeVault.exportScopedViewingKey(scope);
     },
 
     submitOnion(envelope: JsonObject): Promise<JsonObject> {

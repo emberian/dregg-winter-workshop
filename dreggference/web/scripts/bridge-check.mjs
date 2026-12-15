@@ -147,6 +147,41 @@ try {
   }
   await assert.rejects(contacts.requestSelectedContact(), /Unlock/);
   assert.equal(requests.length, calls);
+  // An asynchronous reviewer approves a fixed scope for one wallet.
+  session = {};
+  let exports = 0;
+  const view = { scope_id: "bc".repeat(32), epoch_start: "7", epoch_end: "9", allow_incoming: true, allow_outgoing: false };
+  vault.exportScopedViewingKey = async scope => { ++exports; return { scope }; };
+  let approve;
+  const review = installCipherclerkBridge({ ...host, confirmDisclosure: scope => {
+    assert.ok(Object.isFrozen(scope));
+    return new Promise(resolve => { approve = resolve; });
+  } }).bridge;
+  const original = { ...view };
+  const issued = review.requestDisclosure(original);
+  original.allow_outgoing = true;
+  original.epoch_end = "99";
+  await assert.rejects(review.requestDisclosure(view), /already pending/);
+  approve(true);
+  assert.deepEqual((await issued).scope, view);
+  const interrupted = review.requestDisclosure(view);
+  session = {};
+  approve(true);
+  await assert.rejects(interrupted, /changed/);
+  assert.equal(exports, 1);
+  for (const fields of [{ allow_incoming: false }, { epoch_end: "6" }, { epoch_end: "18446744073709551616" }, { scope_id: "00".repeat(32) }]) {
+    await assert.rejects(contacts.requestDisclosure({ ...view, ...fields }), /Invalid viewing/);
+  }
+  consent = false;
+  for (const [incoming, outgoing, label] of [[true, false, "incoming"], [false, true, "outgoing"], [true, true, "incoming and outgoing"]]) {
+    await assert.rejects(contacts.requestDisclosure({ ...view, allow_incoming: incoming, allow_outgoing: outgoing }), /denied/);
+    const prompt = prompts.at(-1);
+    assert.ok(prompt.includes("access to " + label + " activity") && prompt.includes(view.scope_id));
+  }
+  assert.equal(exports, 1);
+  assert.equal(requests.length, calls);
+  host.lockVault();
+  console.log("Disclosure scope, directions, epoch limits and wallet continuity passed.");
   if (process.argv.includes("--vault")) {
     const { VaultWasm } = await server.ssrLoadModule("/src/vault.ts");
     const { SessionContacts } = await server.ssrLoadModule("/src/contacts.ts");
