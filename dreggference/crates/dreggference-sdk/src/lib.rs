@@ -8,6 +8,7 @@
 //! ([`ed448_slash`]).
 
 pub mod bond_dispute;
+pub mod capability_directory;
 pub mod coreceipt_flash;
 pub mod delegated_watch;
 pub mod dreggfi_router;
@@ -15,6 +16,7 @@ pub mod ed448_slash;
 pub mod oblivious_naming;
 pub mod named_recipient;
 pub mod pay_channel;
+pub mod payment_intent;
 pub mod pool5_short;
 pub mod pool_tab;
 pub mod pq_receipt;
