@@ -11,7 +11,7 @@ import json
 import subprocess
 from pathlib import Path
 
-from p3_fold import arithmetic, pack64
+from p3_fold import pack64
 from p3_profile import NORMAL
 from row_effects import local_osaka, transaction_sender
 from tower_fold import M, W
@@ -64,8 +64,100 @@ def basis():
     )
 
 
+def _constraints_basis():
+    """Five-bit slices of the 64-bit binary basis map, little-endian input.
+
+    Keep basis() unchanged for the smaller native gate readers. With the
+    larger word count here it pays to trade 5 KiB of code for fewer loads.
+    The final slice is four bits. The table starts at a constant scratch
+    address above the free memory pointer, guarded before any write.
+    """
+    base = 0x4800
+    tab = bytearray()
+    ops = []
+    for j in range(0, 64, 5):
+        width = min(64 - j, 5)
+        mask = 32 * ((1 << width) - 1)
+        idx = f"and(shr({187 + j},x),{mask})"
+        ops.append(f"r:=xor(r,mload(add({base + len(tab)},{idx})))")
+        for v in range(1 << width):
+            value = sum(((v >> k) & 1) << ((j + k) ^ 56) for k in range(width))
+            tab.extend(pack64(value).to_bytes(32, "big"))
+    assert len(tab) == 12800
+    return (
+        tab.hex(),
+        f"""
+            function readFold64(src) -> r {{
+                let x:=calldataload(src)
+                {" ".join(ops)}
+            }}
+            function readFold192(src) -> r {{
+                r:=or(readFold64(src),or(shl(2,readFold64(add(src,8))),shl(4,readFold64(add(src,16)))))
+            }}
+    """,
+    )
+
+
+def _arithmetic():
+    """Cubic-over-quadratic products with parity deferred until recombination."""
+    return """
+        function limb(a,i) -> v {v:=and(shr(i,a),@W@)}
+        function f(a,b) -> v {v:=and(mulmod(a,b,@M@),@W@)}
+        function pack(a,b,c,d) -> v {v:=or(or(a,shl(1,b)),or(shl(2,c),shl(3,d)))}
+        // Keep parity bits of the raw cubic partials only when needed.
+        function tri(x,y) -> l,m,n {
+            let a:=limb(x,0)
+            let b:=limb(x,2)
+            let c:=limb(x,4)
+            let d:=limb(y,0)
+            let e:=limb(y,2)
+            let g:=limb(y,4)
+            let i:=mulmod(a,d,@M@)
+            let j:=mulmod(b,e,@M@)
+            let k:=mulmod(c,g,@M@)
+            let r:=xor(i,mulmod(xor(b,c),xor(e,g),@M@))
+            l:=xor(r,xor(j,k))
+            m:=xor(r,mulmod(xor(a,b),xor(d,e),@M@))
+            n:=xor(xor(i,j),mulmod(xor(a,c),xor(d,g),@M@))
+        }
+        function times(x,y) -> z {
+            let x1:=shr(1,x)
+            let y1:=shr(1,y)
+            let a,b,c:=tri(x,y)
+            let d,e,g:=tri(x1,y1)
+            let s,t,u:=tri(xor(x,x1),xor(y,y1))
+            let v:=or(and(xor(a,mulmod(and(d,@W@),@C@,@M@)),@W@),
+                    or(shl(2,and(xor(b,mulmod(and(e,@W@),@C@,@M@)),@W@)),
+                       shl(4,and(xor(c,mulmod(and(g,@W@),@C@,@M@)),@W@))))
+            let w:=or(and(xor(a,s),@W@),or(shl(2,and(xor(b,t),@W@)),shl(4,and(xor(c,u),@W@))))
+            z:=or(v,shl(1,w))
+        }
+        // In characteristic two all cross terms disappear on squaring.
+        // Reduce the high coefficient of y^4 = y^2 + y into both planes.
+        function sq(x) -> v {
+            let a:=limb(x,0)
+            let b:=limb(x,1)
+            let c:=limb(x,2)
+            let d:=limb(x,3)
+            let e:=limb(x,4)
+            let g:=limb(x,5)
+            let h0:=f(b,b)
+            let h1:=f(g,g)
+            let h2:=xor(f(d,d),h1)
+            let l0:=xor(f(a,a),f(h0,@C@))
+            let l1:=xor(f(e,e),f(h1,@C@))
+            let l2:=xor(f(c,c),xor(l1,f(xor(h2,h1),@C@)))
+            v:=or(pack(l0,h0,l1,h1),or(shl(4,l2),shl(5,h2)))
+        }
+        function scale(x,k) -> z {
+            z:=or(pack(f(limb(x,0),k),f(limb(x,1),k),f(limb(x,2),k),f(limb(x,3),k)),
+                  or(shl(4,f(limb(x,4),k)),shl(5,f(limb(x,5),k))))
+        }
+    """
+
+
 def source(words=False, profile=NORMAL):
-    table, conversion = basis()
+    table, conversion = _constraints_basis()
 
     # Re-encode raw GF192 once. Packed inputs are six planes of GF32.
     # r[0] names the *last* coordinate, since WHIR binds the suffix first.
@@ -74,16 +166,21 @@ def source(words=False, profile=NORMAL):
     # (LE Poly192), then 96 folded values and 948 selector coordinates packed.
     # Only the last 23 draws enter this kernel. In words mode the final
     # 408 bytes give 17 coordinates in natural order and slot 33 is zero.
-    # P3Fold maps these 18 Cantor generators into the GF32 subfield.
+    # P3Fold maps up to 21 Cantor generators into the GF32 subfield.
     # The selectors are therefore single-plane multipliers. Pair adjacent
     # selector factors: (1 + ax)(1 + by) = 1 + ax + by + (ab)(xy).
-    # Cache ab once per batch, and mask parity after combining all 3 terms.
+    # Cache ab once per challenge pair, and mask parity after combining all 3 terms.
+    # The 9-coordinate selector is a suffix of the 13-coordinate one.
+    # Pre-split each of six adjacent (a,b,a*b) triples into six groups
+    # of three base-field operands, for reuse in both query batches.
     parts = []
+    cache = []
     for i in range(6):
-        raw = [
-            f"mulmod(limb({a},{i}),{b},@M@)"
-            for a, b in [("a", "x"), ("b", "y"), ("c", "z")]
-        ]
+        raw = []
+        for j, (a, x) in enumerate([("a", "x"), ("b", "y"), ("c", "z")]):
+            at = 32 * (3 * i + j)
+            cache.append(f"mstore(add(ptr,{at}),limb({a},{i}))")
+            raw.append(f"mulmod(mload(add(t,{at})),{x},@M@)")
         parts.append(f"shl({i},and(xor({raw[0]},xor({raw[1]},{raw[2]})),@W@))")
     # At each Cantor coordinate perform the direct monomial recurrence
     # F[2i] + x * F[2i+1]. Unroll the fixed 32-coefficient schedule.
@@ -122,7 +219,7 @@ contract P3Constraints {
                 w := xor(1,xor(z,mload(r)))
                 let limit := add(r,n)
                 for {r:=add(r,32)} lt(r,limit) {r:=add(r,32)} {
-                    z := times(z,z)
+                    z := sq(z)
                     w := times(w,xor(1,xor(z,mload(r))))
                 }
             }
@@ -132,23 +229,28 @@ contract P3Constraints {
                 let x:=xor(1,calldataload(add(coord,32)))
                 let y:=xor(1,calldataload(coord))
                 let z:=f(x,y)
-                let a:=mload(t)
-                let b:=mload(add(t,32))
-                let c:=mload(add(t,1632))
                 v:=1
                 @PAIR@
             }
-            function batch(alpha,r,n,lastValue,lastPoint,count) -> ys,ws {
-                for {let p:=r} lt(p,sub(add(r,n),32)) {p:=add(p,64)} {
-                    mstore(add(p,1632),times(mload(p),mload(add(p,32))))
+            function cachePairs(r,ptr) {
+                let last:=add(r,512)
+                for {let p:=add(r,128)} lt(p,last) {p:=add(p,64)} {
+                    let a:=mload(p)
+                    let b:=mload(add(p,32))
+                    let c:=times(a,b)
+                    @CACHE@
+                    ptr:=add(ptr,576)
                 }
+            }
+            function batch(alpha,r,n,lastValue,lastPoint,count,pairs) -> ys,ws {
+                let ptr:=add(pairs,mul(576,div(n,64)))
                 let limit := sub(lastValue,count)
                 for {} gt(lastValue,limit) {} {
                     lastValue := sub(lastValue,32)
                     lastPoint := sub(lastPoint,64)
-                    let part := pairTerms(r,lastPoint)
+                    let part := pairTerms(pairs,lastPoint)
                     let end := sub(add(r,n),32)
-                    for {let t := add(r,64)} lt(t,end) {t:=add(t,64)} {
+                    for {let t := add(pairs,576)} lt(t,ptr) {t:=add(t,576)} {
                         lastPoint := sub(lastPoint,64)
                         part := times(part,pairTerms(t,lastPoint))
                     }
@@ -183,16 +285,18 @@ contract P3Constraints {
                 result:=mload(poly)
             }
             must(eq(calldatasize(),35880),1)
-            let tab := add(basisTable,32)
-            let data := mload(64)
+            must(lt(mload(64),18432),89)
+            mcopy(18432,add(basisTable,32),mload(basisTable))
+            let data := add(18432,mload(basisTable))
             let r := add(data,3296)
             for {let i:=9} lt(i,103) {i:=add(i,1)} {
-                mstore(add(data,shl(5,i)),readFold192(tab,mul(i,24)))
+                mstore(add(data,shl(5,i)),readFold192(mul(i,24)))
             }
             @ORDER@
             let alpha := mload(add(data,320))
             let sigma := xor(mload(add(data,1088)),times(alpha,mload(add(data,1024))))
             let weight := xor(ood(mload(add(data,288)),r,544),times(alpha,mload(add(data,1056))))
+            cachePairs(r,add(r,2048))
             let terms := add(data,1184)
             sigma := rounds(sigma,r,terms,128)
             @BATCHES@
@@ -221,7 +325,7 @@ contract P3Constraints {
             {{
                 let u:=mload(add(data,{b}))
                 let p:=add(r,{a})
-                let y,w:=batch(u,p,{k * 32},{offset},{coords},{n * 32})
+                let y,w:=batch(u,p,{k * 32},{offset},{coords},{n * 32},add(r,{2048 + 1152 * (i - 1)}))
                 // Existing claim has coefficient one, OOD uses u, then
                 // STIR queries use powers u^2 through u^(query_count+1).
                 sigma:=xor(sigma,times(u,xor(mload(add(data,{1088 + 32 * i})),y)))
@@ -233,7 +337,9 @@ contract P3Constraints {
         "PAIR": "\n".join(f"v:=xor(v,{part})" for part in parts),
         "ORDER": order,
         "BATCHES": "\n".join(batches),
-        "WIDE": arithmetic(),
+        "WIDE": _arithmetic(),
+        "CACHE": "\n".join(cache),
+        "C": hex(1 << 200),
         "TABLE": table,
         "CONVERSION": conversion,
         "W": W,
@@ -251,7 +357,7 @@ contract P3Constraints {
             must(iszero(mload(add(data,1056))),3)
             let h:=1
             for {let i:=0} lt(i,17) {i:=add(i,1)} {
-                let z:=readFold192(tab,sub(36264,mul(i,24)))
+                let z:=readFold192(sub(36264,mul(i,24)))
                 h:=times(h,xor(1,xor(z,mload(add(r,shl(5,i))))))
             }
             mstore(add(data,1056),h)
