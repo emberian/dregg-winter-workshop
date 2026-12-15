@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "dreggference/scripts"
 WEB = ROOT / "dreggference/web/scripts"
 ARCHIVE = ROOT / "docs/notes/direct-p3-payment.json"
+LEAN_ARCHIVE = ROOT / "docs/notes/direct-p3-jaune.json"
 
 
 def check(row, rate, folded, target=None, *, archive=False, emit=print):
@@ -40,6 +41,8 @@ def check(row, rate, folded, target=None, *, archive=False, emit=print):
         part = row[leg]
         if (part.get("directP3"), part["rate"], part["folded"]) != (True, rate, folded):
             raise ValueError(f"{leg} profile mismatch")
+        if size <= 0 or part["proofMs"] <= 0:
+            raise ValueError("missing proof size or browser timing")
         wire = part["wire"]
         if not len(wire) == part["transactions"] == (1 if folded else 2):
             raise ValueError("unexpected number of paid transactions")
@@ -68,6 +71,63 @@ def check(row, rate, folded, target=None, *, archive=False, emit=print):
     return fit
 
 
+
+def check_setup(setup):
+    names = {"ring", "transcript", "merkle", "fold", "constraints", "pcs", "regular", "book", "ordinary", "air", "router"}
+    costs = setup["directSetup"]
+    sizes = setup["runtimes"]
+    if (setup["compiler"]!="EvmDsl" or set(sizes)!=names or len(costs)!=len(names)
+            or sum(costs)!=setup["gas"] or not all(0 < n <= 24576 for n in sizes.values())
+            or not all(0 < n <= 2**24 for n in costs)):
+        raise ValueError("invalid Lean deployment record")
+
+
+def check_trade(rows, rate, target):
+    if len(rows) != 5 or any(r["tier"]!="DirectP3Lab" for r in rows):
+        raise ValueError("wrong trade tier")
+    funding, branches, match, payment, change = rows
+    if not (match["atomicQuote"] and payment["atomicQuote"] and payment["reopened"]
+            and payment["paidWei"]==100 and payment["paidTokenUnits"]==250
+            and change["emptyReserves"]):
+        raise ValueError("missing withdrawals or nonempty reserves")
+    legs = [*match["stages"],match["settlement"]]
+    exits = payment["exits"]
+    refunds = change["changeExits"]
+    if (len(legs),len(exits),len(refunds))!=(2,2,2):
+        raise ValueError("expected two legs, two proceeds and two change notes")
+    if [leg["proofBytes"] for leg in legs] != funding["quoteProofBytes"]:
+        raise ValueError("inconsistent trade proof sizes")
+    if any(e["rate"]!=rate or e["folded"] is not True for e in exits+refunds):
+        raise ValueError("wrong trade withdrawal profile")
+    wires=[]
+    for part, overhead in zip(legs+exits+refunds,[964,932,484,484,484,484],strict=True):
+        (w,)=part["wire"]
+        if (part["proofBytes"] <= 0 or part["proofMs"] <= 0
+                or not part["directP3"] or part["transactions"]!=1
+                or w["bytes"]!=part["proofBytes"]+overhead or w["bytes"]!=part["bytes"]
+                or not w["gas"]==part["gas"]==part["peak"]):
+            raise ValueError("invalid trade transaction")
+        wires.append(w)
+    def aggregate(group):
+        for w in group:
+            n=w["bytes"]
+            if (not 0 <= w["zeros"] <= n or
+                    not 21000+40*n-30*w["zeros"]==w["floor"]<=w["gas"]<=2**24):
+                raise ValueError("invalid trade floor or cap")
+        return dict(gas=sum(w["gas"] for w in group),bytes=sum(w["bytes"] for w in group),
+                    transactions=len(group),peak=max(w["gas"] for w in group))
+    if (not aggregate(wires[:2])==match["trade"]==payment["trade"]
+            or aggregate(wires[:4])!=payment["throughBothExits"]
+            or aggregate(wires)!=change["throughAllExits"]
+            or aggregate(branches["reverseWire"])!=branches["reverseOrder"]):
+        raise ValueError("wrong cumulative trade costs")
+    if (not branches["combinedStale"]==branches["combinedExpired"]==wires[1]["floor"]
+            or branches["stagedStale"]!=branches["reverseWire"][1]["floor"]):
+        raise ValueError("expected stale or expired trade at calldata floor")
+    print(f'rate {rate}  trade {match["trade"]["gas"]:,} gas  through proceeds {payment["throughBothExits"]["gas"]:,}  with change {change["throughAllExits"]["gas"]:,}')
+    return target is None or max(w["gas"] for w in wires) <= target
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument(
@@ -80,7 +140,8 @@ def main():
         "--unfolded", action="store_true", help="exact ring evaluation in two calls"
     )
     cli.add_argument(
-        "--target", type=int, default=20_000_000, help="aggregate limit per spend"
+        "--target", type=int, default=20_000_000,
+        help="aggregate limit per payment spend; per transaction for RFQ"
     )
     cli.add_argument("--wasm", type=Path, help="matching prebuilt direct-only WASM")
     cli.add_argument("--p3-target", type=Path, help="warm p3-native-deps.py target")
@@ -90,12 +151,27 @@ def main():
         type=Path,
         help="new directory for public synthetic test packets",
     )
+    cli.add_argument("--rfq", action="store_true", help="Fund and settle both sides of an atomic ETH/token trade, including four exits")
+    cli.add_argument("--rank-check", action="store_true", help="Build the optional local fixed-coin masking test into the wallet")
     args = cli.parse_args()
+    if args.rfq and (args.unfolded or args.export_public):
+        cli.error("--rfq requires folding and does not export packets")
+    if args.rank_check and (args.archive or args.wasm):
+        cli.error("--rank-check applies only when building a new wallet")
     if not __debug__:
         cli.error("run with assertions enabled")
     if args.archive:
-        runs = json.loads(ARCHIVE.read_text())["runs"]
+        current = json.loads(LEAN_ARCHIVE.read_text())
         ok = True
+        if args.rfq:
+            for trade in current["trades"].values():
+                check_setup(trade["verifier_setup"])
+                ok &= check_trade(trade["receipts"], trade["rate"], args.target)
+            return ok
+        runs = json.loads(ARCHIVE.read_text())["runs"]
+        for name,entry in current["runs"].items():
+            check_setup(entry["verifier_setup"])
+            runs["Lean "+name]=entry
         for name, entry in runs.items():
             print(name)
             ok &= check(entry["receipt"], entry["rate"], entry["folded"], args.target, archive=True)
@@ -144,12 +220,19 @@ def main():
                 "--out",
                 wallet,
                 *flags,
+                *(["--rank-check"] if args.rank_check else []),
             )
+        if args.rfq:
+            flags.append("--rfq")
         if args.export_public:
             flags += ["--export-public", args.export_public.resolve()]
         output = run(SCRIPTS / "p3_native.py", "--wasm", wallet, *flags, capture=True)
         print(output, end="")
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
+        (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))
+        check_setup(setup)
+        if args.rfq:
+            return check_trade(rows, args.rate, args.target)
         (receipt,) = (r for r in rows if r.get("settled"))
         return check(receipt, args.rate, not args.unfolded, args.target)
 
