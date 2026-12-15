@@ -117,8 +117,8 @@ def coreOpStackSpec (op : UInt8) : Option (Nat × Nat × Nat) :=
     | 0x10 | 0x11 | 0x12 | 0x13 | 0x14
     | 0x16 | 0x17 | 0x18 | 0x1a | 0x1b | 0x1c | 0x1d
     | 0x20 => some (2, 1, 2)
-    -- Unary -> 1
-    | 0x15 | 0x19 | 0x31 | 0x35 | 0x51 | 0x54 | 0x5c => some (1, 1, 1)
+    -- Unary -> 1 (`EXTCODESIZE` `0x3b` included)
+    | 0x15 | 0x19 | 0x31 | 0x35 | 0x3b | 0x51 | 0x54 | 0x5c => some (1, 1, 1)
     -- Nullary -> 1
     | 0x30 | 0x33 | 0x34 | 0x36 | 0x3d | 0x42 | 0x46 | 0x47
     | 0x59 | 0x5a | 0x5f => some (0, 1, 0)
@@ -128,8 +128,9 @@ def coreOpStackSpec (op : UInt8) : Option (Nat × Nat × Nat) :=
     | 0x52 | 0x53 | 0x55 | 0x5d => some (2, 0, 2)
     -- Pop 3 -> 0 (CALLDATACOPY, RETURNDATACOPY, MCOPY)
     | 0x37 | 0x3e | 0x5e => some (3, 0, 3)
-    -- CALL (7 -> 1) & STATICCALL (6 -> 1)
+    -- CALL (7 -> 1), CREATE2 (4 -> 1) & STATICCALL (6 -> 1)
     | 0xf1 => some (7, 1, 7)
+    | 0xf5 => some (4, 1, 4)
     | 0xfa => some (6, 1, 6)
     | _ => none
 
@@ -749,6 +750,10 @@ def eShr (val shift : EvmStmt) : EvmStmt := seqList [val, shift, .prim (.coreOp 
 
 def eAddress        : EvmStmt := .prim (.coreOp 0x30)
 def eBalance (a : EvmStmt) : EvmStmt := unOp 0x31 a
+def eExtCodeSize (a : EvmStmt) : EvmStmt := unOp 0x3b a
+/-- `CREATE2` (`0xf5`): pops `value, offset, size, salt` and pushes the new address (`0` on failure). -/
+def eCreate2 (value off size salt : EvmStmt) : EvmStmt :=
+  seqList [salt, size, off, value, .prim (.coreOp 0xf5)]
 def eCaller         : EvmStmt := .prim (.coreOp 0x33)
 def eCallvalue      : EvmStmt := .prim (.coreOp 0x34)
 def eCalldataLoad (off : EvmStmt) : EvmStmt := unOp 0x35 off

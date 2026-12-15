@@ -70,8 +70,8 @@ library DreggFiTypes {
     /// @notice Native ETH asset sentinel (mirrors Solana `NATIVE_SOL_MINT = [0u8; 32]`).
     bytes32 internal constant NATIVE_ASSET = bytes32(0);
 
-    /// @notice 4-ary shielded note tree depth (`4^12 = 16,777,216` notes, matching `DRGPOOL5`).
-    uint8 internal constant QUAD_DEPTH = 12;
+    /// @notice 4-ary shielded note tree depth (`4^16 = 2^32` notes).
+    uint8 internal constant QUAD_DEPTH = 16;
 
     /// @notice Basis-point denominator (`10_000`) and slash finder bounty (`10%`, matching `SPINE_FINDER_BPS`).
     uint16 internal constant BPS_DENOM = 10_000;
@@ -547,10 +547,18 @@ interface IDreggFiVault {
         uint64 finalityGracePeriod
     ) external;
 
+    /// @notice A note entered the tree at `leafIndex`. The root is not recomputed until `commitRoot()`.
+    event NoteInserted(uint32 indexed leafIndex, bytes32 indexed cm);
+    /// @notice `commitRoot()` folded the first `leafCount` leaves into `root`, known since `timestamp`.
+    event RootCommitted(uint64 indexed leafCount, bytes32 indexed root, uint64 timestamp);
+    event ShieldedDeposit(bytes32 indexed asset, uint128 amount, uint32 indexed leafIndex, bytes32 indexed cm);
+
     function depositEth(bytes32 ownerRoot, bytes32 appTag, bytes24 salt)
         external
         payable
         returns (uint32 leafIndex, bytes32 cm);
+    /// @notice Fold every leaf inserted since the last commit into a new known root (permissionless).
+    function commitRoot() external returns (bytes32 root);
     function depositErc20(address token, uint128 amount, bytes32 ownerRoot, bytes32 appTag, bytes24 salt)
         external
         returns (uint32 leafIndex, bytes32 cm);
@@ -605,10 +613,14 @@ interface IDreggFiVault {
     function spendVkDigest() external view returns (bytes32);
     function coreceiptFillVkDigest() external view returns (bytes32);
     function finalityGracePeriod() external view returns (uint64);
-    function nextLeafIndex() external view returns (uint32);
+    function nextLeafIndex() external view returns (uint64);
+    /// @notice Leaves folded into `currentRoot()`; below `nextLeafIndex()` until `commitRoot()`.
+    function committedLeafCount() external view returns (uint64);
     function currentRoot() external view returns (bytes32);
     function zeroHashes(uint256 level) external view returns (bytes32);
     function knownRoots(bytes32 root) external view returns (bool);
+    /// @notice When `root` was first committed (`0` for a root never committed).
+    function rootTimestamp(bytes32 root) external view returns (uint64);
     function nullifiers(bytes32 nf) external view returns (bool);
     function vaultLiability(bytes32 asset) external view returns (uint128);
     function targetChainFilled(bytes32 fillKey) external view returns (bool);

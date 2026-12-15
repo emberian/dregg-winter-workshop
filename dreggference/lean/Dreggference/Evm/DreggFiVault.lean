@@ -15,6 +15,10 @@ set_option autoImplicit false
 
 open EvmDsl Elab
 
+/-- The `knownRoots` word of a root committed now: `block.timestamp`, or `1` at timestamp `0`, so
+    a known root's word is never zero. -/
+def eRootStamp : EvmStmt := eAdd eTimestamp (eIsZero eTimestamp)
+
 /-- `initialize(bytes32,address,address,bytes32,bytes32,uint64)` — write-once deployment initializer. -/
 evm_fn vaultInitialize := {
   require_non_payable! "TransferFailed()";
@@ -46,17 +50,15 @@ evm_fn vaultInitialize := {
   sstore[pushNat vSlotSpendVk]       := spendVk;
   sstore[pushNat vSlotFillVk]        := fillVk;
   sstore[pushNat vSlotFinalityGrace] := grace;
-  -- Compute 4-ary empty-tree zeroHashes[0..12]
+  -- The empty depth-16 root is the first known root, timestamped now.
   let_var zHash := pushNat 0;
-  sstore[pushNat vSlotZeroHashesBase] := pushNat 0;
-  let_var lvl := pushNat 1;
-  while! eLe lvl (pushNat 12) => {
+  let_var lvl := pushNat 0;
+  while! eLt lvl (pushNat vaultTreeDepth) => {
     zHash := eQuadNodeHash zHash zHash zHash zHash;
-    sstore[eAdd (pushNat vSlotZeroHashesBase) lvl] := zHash;
     lvl := eAdd lvl (pushNat 1);
   }
   sstore[pushNat vSlotCurrentRoot] := zHash;
-  sstore_map[vMapKnownRoots, zHash] := pushNat 1;
+  sstore_map[vMapKnownRoots, zHash] := eRootStamp;
   stop!;
 }
 
@@ -108,6 +110,66 @@ evm_fn vaultDepositErc20 := {
     [received];
   tstore[pushNat vTSlotOuterMutex] := pushNat 0;
   return_words! [leafIdx, cm];
+}
+
+/-- `commitRoot()` (`permissionless`) -> `bytes32 root`.
+
+Folds the lazy frontier of `_insertLeaf` into the depth-16 root of the first `n = nextLeafIndex`
+leaves: at level `l` with digit `c = (n >> 2l) & 3`, the node is
+`H(frontier[l][0..c), carried, zero[l], ...)`, where `carried` is the node folded from level
+`l - 1` (`0` at the leaves) and `zero[l]` the empty level-`l` subtree, recomputed alongside rather
+than read from storage. A full tree (`n = 4^16`) has every digit `0`; its root is the node the last
+insertion carried out of row `15` into slot `vSlotFrontierBase + 48`.
+
+Writes `currentRoot`, the committed leaf count, and `knownRoots[root] = block.timestamp` if the root
+is new (so a root's snapshot time never moves), and emits
+`RootCommitted(uint64 indexed leafCount, bytes32 indexed root, uint64 timestamp)`. With nothing
+inserted since the last commit it only returns `currentRoot`. -/
+evm_fn vaultCommitRoot := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  require! eIsZero (eTload (pushNat vTSlotOuterMutex)) else revert "FlashLockAlreadyOpen()";
+  let_var n := sload[pushNat vSlotNextLeafIndex];
+  let_var cur := sload[pushNat vSlotCurrentRoot];
+  when! eNe n (eSload (pushNat vSlotCommittedLeafCount)) => {
+    cur := pushNat 0;
+    let_var z := pushNat 0;
+    let_var idx := n;
+    let_var row := pushNat vSlotFrontierBase;
+    while! eLt row (pushNat (vSlotFrontierBase + 3 * vaultTreeDepth)) => {
+      let_var c := eAnd idx (pushNat 3);
+      let_var c0 := cur;
+      let_var c1 := z;
+      let_var c2 := z;
+      let_var c3 := z;
+      when! c => {
+        c0 := sload[row];
+        c1 := cur;
+        when! eGt c (pushNat 1) => {
+          c1 := sload[eAdd row (pushNat 1)];
+          c2 := cur;
+          when! eEq c (pushNat 3) => {
+            c2 := sload[eAdd row (pushNat 2)];
+            c3 := cur;
+          }
+        }
+      }
+      cur := eQuadNodeHash c0 c1 c2 c3;
+      z := eQuadNodeHash z z z z;
+      idx := eShr idx (pushNat 2);
+      row := eAdd row (pushNat 3);
+    }
+    when! eShr n (pushNat (2 * vaultTreeDepth)) => {
+      cur := sload[pushNat (vSlotFrontierBase + 3 * vaultTreeDepth)];
+    }
+    sstore[pushNat vSlotCurrentRoot] := cur;
+    sstore[pushNat vSlotCommittedLeafCount] := n;
+    when! eIsZero (eSloadMap cur vMapKnownRoots) => {
+      sstore_map[vMapKnownRoots, cur] := eRootStamp;
+    }
+    emit_event! "RootCommitted(uint64,bytes32,uint64)" [n, cur] [sload_map[vMapKnownRoots, cur]];
+  }
+  return_words! [cur];
 }
 
 /-- Compute `spendStatementsRoot` for `SpendParams` at calldata byte `4` (`320` B). -/
@@ -417,6 +479,7 @@ def dreggFiVaultProg : EvmProg := {
       vaultSpendPrivate),
     ("depositEth(bytes32,bytes32,bytes24)", vaultDepositEth),
     ("depositErc20(address,uint128,bytes32,bytes32,bytes24)", vaultDepositErc20),
+    ("commitRoot()", vaultCommitRoot),
     ("escrowCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32))",
       vaultEscrowCrossChainIntent),
     ("fillCrossChainIntentOnTarget((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32),uint128,address)",

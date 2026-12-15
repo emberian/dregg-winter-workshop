@@ -1,0 +1,30 @@
+| circuit | tier | queries | proof B | prove ms | verify ms | keccak calls | keccak words | gf64 mul | ext3 mul | tampers rejected |
+|---|---|---|---|---|---|---|---|---|---|---|
+| smoke_and_row | Everyday80 | 195 | 101656 | 14.3 | 1.7 | 3083 | 9704 | 21645 | 1847 | 12 |
+| smoke_and_row | EvmUnique80 | 174 | 119552 | 38.3 | 1.4 | 3604 | 11308 | 22214 | 1831 | 12 |
+| smoke_and_row | EvmJohnson128 | 59 | 58984 | 42.4 | 0.9 | 1765 | 5493 | 14984 | 1715 | 12 |
+| smoke_and_row | EvmJohnson106 | 43 | 43656 | 229.6 | 0.7 | 1308 | 4058 | 13589 | 1700 | 12 |
+| pool5_joinsplit_d2 | Everyday80 | 195 | 225338 | 265.0 | 6.9 | 6860 | 21408 | 372405 | 59120 | 14 |
+| pool5_joinsplit_d2 | EvmUnique80 | 174 | 238954 | 245.4 | 7.0 | 7260 | 22600 | 372018 | 59100 | 14 |
+| pool5_joinsplit_d2 | EvmJohnson128 | 59 | 108346 | 224.7 | 5.7 | 3280 | 10145 | 360771 | 58985 | 14 |
+| pool5_joinsplit_d2 | EvmJohnson106 | 43 | 83978 | 396.4 | 5.5 | 2543 | 7850 | 358983 | 58969 | 14 |
+| pool5_joinsplit_d12 | Everyday80 | 195 | 266866 | 378.4 | 11.6 | 8111 | 25253 | 740407 | 120144 | 14 |
+| pool5_joinsplit_d12 | EvmUnique80 | 174 | 281802 | 896.7 | 11.9 | 8552 | 26556 | 739982 | 120123 | 14 |
+| pool5_joinsplit_d12 | EvmJohnson128 | 59 | 115522 | 855.7 | 10.4 | 3502 | 10808 | 727241 | 120008 | 14 |
+| pool5_joinsplit_d12 | EvmJohnson106 | 43 | 92090 | 863.8 | 12.2 | 2790 | 8596 | 725597 | 119992 | 14 |
+| pool5_joinsplit_d16 | Everyday80 | 195 | 266506 | 397.1 | 13.9 | 8101 | 25221 | 847153 | 137941 | 14 |
+| pool5_joinsplit_d16 | EvmUnique80 | 174 | 281682 | 919.2 | 13.4 | 8542 | 26524 | 846728 | 137920 | 14 |
+| pool5_joinsplit_d16 | EvmJohnson128 | 59 | 119154 | 905.7 | 11.8 | 3611 | 11144 | 834185 | 137805 | 14 |
+| pool5_joinsplit_d16 | EvmJohnson106 | 43 | 91602 | 1068.8 | 11.5 | 2774 | 8548 | 832379 | 137789 | 14 |
+| pool5_joinsplit_banked_d2 | Everyday80 | 195 | 224266 | 214.4 | 22.4 | 6829 | 21306 | 1435020 | 236248 | 14 |
+| pool5_joinsplit_banked_d2 | EvmUnique80 | 174 | 239978 | 261.0 | 21.7 | 7292 | 22690 | 1434672 | 236227 | 14 |
+| pool5_joinsplit_banked_d2 | EvmJohnson128 | 59 | 103730 | 257.2 | 20.2 | 3142 | 9721 | 1423353 | 236112 | 14 |
+| pool5_joinsplit_banked_d2 | EvmJohnson106 | 43 | 81658 | 243.8 | 20.1 | 2473 | 7636 | 1421673 | 236096 | 14 |
+| pool5_joinsplit_banked_d12 | Everyday80 | 195 | 271010 | 397.6 | 32.4 | 8236 | 25643 | 2178409 | 359766 | 14 |
+| pool5_joinsplit_banked_d12 | EvmUnique80 | 174 | 277618 | 908.8 | 32.8 | 8422 | 26157 | 2177552 | 359745 | 14 |
+| pool5_joinsplit_banked_d12 | EvmJohnson128 | 59 | 118586 | 898.3 | 30.9 | 3592 | 11089 | 2165171 | 359630 | 14 |
+| pool5_joinsplit_banked_d12 | EvmJohnson106 | 43 | 93058 | 994.8 | 30.5 | 2820 | 8687 | 2163347 | 359614 | 14 |
+| pool5_joinsplit_banked_d16 | Everyday80 | 195 | 264954 | 644.4 | 46.7 | 8053 | 25072 | 2854003 | 472431 | 14 |
+| pool5_joinsplit_banked_d16 | EvmUnique80 | 174 | 279258 | 1440.5 | 50.0 | 8475 | 26312 | 2853470 | 472410 | 14 |
+| pool5_joinsplit_banked_d16 | EvmJohnson128 | 59 | 118562 | 987.9 | 40.2 | 3592 | 11089 | 2841161 | 472295 | 14 |
+| pool5_joinsplit_banked_d16 | EvmJohnson106 | 43 | 90450 | 985.2 | 39.9 | 2740 | 8444 | 2839283 | 472279 | 14 |

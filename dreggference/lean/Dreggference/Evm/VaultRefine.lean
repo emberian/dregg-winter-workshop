@@ -6,6 +6,7 @@ import Dreggference.Evm.KeccakReceiptVerifier
 import Dreggference.Evm.DreggFiSpineBridge
 import Dreggference.Evm.PikkuFoldVerifier
 import Dreggference.Evm.DreggPortal
+import Dreggference.Evm.DreggFiVaultJoinSplit
 import Dsig.Tactics.StdAxioms
 import Dsig.Tooth
 
@@ -51,7 +52,8 @@ def dreggFiArtifacts : List (String × EvmProg) := [
   ("DreggFiVault", dreggFiVaultProg),
   ("DreggFiSpineBridge", dreggFiSpineBridgeProg),
   ("PikkuFoldVerifier", pikkuFoldVerifierProg),
-  ("DreggPortal", dreggPortalProg)
+  ("DreggPortal", dreggPortalProg),
+  ("DreggFiJoinSplitVault", dreggFiJoinSplitVaultProg)
 ]
 
 /-! ## 1. Direct `emberian/jaune` Refinement Theorems -/
@@ -400,6 +402,12 @@ unchained rotation at pinned roots `cur ≠ prev`, overwriting them, and refused
 end Dreggference.Evm
 
 #assert_std_axioms
+  Dreggference.Evm.dreggFiJoinSplitVault_refine
+  Dreggference.Evm.dreggFiJoinSplitVault_refine_entered
+  Dreggference.Evm.jsInitialize_reverts_on_value
+  Dreggference.Evm.jsSpendJoinSplit_reverts_on_reentrancy
+  Dreggference.Evm.jsDepositEth_reverts_on_reentrancy
+  Dreggference.Evm.jsDepositErc20_reverts_on_reentrancy
   Dreggference.Evm.dreggFiArtifacts_refine_exit
   Dreggference.Evm.dreggFiArtifacts_refine
   Dreggference.Evm.dreggFiArtifacts_refine_entered
