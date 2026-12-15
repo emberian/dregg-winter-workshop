@@ -1,0 +1,26 @@
+#!/bin/sh
+set -eu
+case ${PROOF_REPO_FIXTURE:-} in
+  ''|/*) ;;
+  *) PROOF_REPO_FIXTURE="$PWD/$PROOF_REPO_FIXTURE" ;;
+esac
+case ${PROOF_REPO_MERGE:-} in
+  ''|/*) ;;
+  *) PROOF_REPO_MERGE="$PWD/$PROOF_REPO_MERGE" ;;
+esac
+cd "$(dirname "$0")"
+work=$(mktemp -d)
+fixture=
+merge=
+trap 'if [ -n "$merge" ]; then rm -f "$merge"; fi; if [ -n "$fixture" ]; then rm -f "$fixture"; fi; rm -rf "$work"' EXIT
+if [ -n "${PROOF_REPO_FIXTURE:-}" ]; then
+    fixture=$(mktemp ./test/.fixture.XXXXXXXX)
+    cp "$PROOF_REPO_FIXTURE" "$fixture"
+    export PROOF_REPO_FIXTURE="$fixture"
+fi
+if [ -n "${PROOF_REPO_MERGE:-}" ]; then
+    merge=$(mktemp ./test/.merge.XXXXXXXX)
+    cp "$PROOF_REPO_MERGE" "$merge"
+    export PROOF_REPO_MERGE="$merge"
+fi
+forge test --offline --use 0.8.30 -j2 --out "$work/out" --cache-path "$work/cache" --gas-report
