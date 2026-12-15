@@ -397,6 +397,14 @@ impl OpenHypergraph {
         &self.outputs
     }
 
+    /// Change the public output from f(x) to (f(x), x), reusing the input wires.
+    /// This lets an output-checking verifier pin the exact public input without
+    /// an identity matrix, extra edges or a second input commitment.
+    pub fn expose_inputs(mut self) -> Self {
+        self.outputs.extend_from_slice(&self.inputs);
+        self
+    }
+
     /// The payloads of all edges, laid out by each op's `at`.
     pub fn params(&self) -> &[Fp] {
         &self.params
