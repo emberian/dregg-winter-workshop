@@ -9469,27 +9469,15 @@ impl ZoleanCert {
             salt_imp,
             salt_hyp,
         )?;
-        let exp_imp = cert_imp
-            .bus_port_commits
-            .first()
-            .filter(|p| p.direction == BusPortDir::Export)
-            .ok_or(ZoleanError::LinkMismatch("cert_imp missing Export bus port"))?;
-        let exp_hyp = cert_hyp
-            .bus_port_commits
-            .first()
-            .filter(|p| p.direction == BusPortDir::Export)
-            .ok_or(ZoleanError::LinkMismatch("cert_hyp missing Export bus port"))?;
-        let want_imp = wit_link.bus_ports[0].to_public();
-        let want_hyp = wit_link.bus_ports[1].to_public();
-        if exp_imp.schema != want_imp.schema || exp_imp.commit != want_imp.commit {
-            return Err(ZoleanError::LinkMismatch(
-                "cert_imp Export commitment does not match (P -> Q, salt_imp)",
-            ));
-        }
-        if exp_hyp.schema != want_hyp.schema || exp_hyp.commit != want_hyp.commit {
-            return Err(ZoleanError::LinkMismatch(
-                "cert_hyp Export commitment does not match (P, salt_hyp)",
-            ));
+        // A derived theorem can import several parents before exporting
+        // its own conclusion. Look up the exact requested export by value.
+        for (cert, import) in [cert_imp, cert_hyp].into_iter().zip(&wit_link.bus_ports) {
+            let want = import.to_public();
+            if !cert.bus_port_commits.iter().any(|p| {
+                p.direction == BusPortDir::Export && p.schema == want.schema && p.commit == want.commit
+            }) {
+                return Err(ZoleanError::LinkMismatch("missing matching proposition export"));
+            }
         }
         ZoleanCert::prove_zklean_zk(env, &wit_link, profile, seed)
     }
@@ -9836,24 +9824,71 @@ mod tests {
             .expect("verify linked 3-cert ModusPonens chain");
             let ver_ms = tv.elapsed().as_millis();
 
-            let expected_q_hash = env
-                .decl_type_hash_in_file(&file, "ZoleanCorpus.ChainQ")
-                .or_else(|_| {
-                    // `ChainQ` is a constant `Const(chainq_id, [])` in the implication consequent!
-                    let cid = env.const_id("ZoleanCorpus.ChainQ").unwrap();
-                    let mut a = DagArena::new();
-                    let nil = a.nil_ulst;
-                    let c = a.mk_const(cid, nil);
-                    Ok::<BinDigest, ZoleanError>(a.exprs[c as usize].digest48)
-                })
-                .unwrap();
-            assert_ne!(expected_q_hash, [0u8; 48]);
-            assert_eq!(d3.goal_expr_hash, chain_q_hash);
-
+            // A second producer needs a reusable Q export, while the first
+            // consumer only needs the terminal claim. Both share the same
+            // checked implication and hypothesis under this receiver's pins.
+            use crate::dag_pcd::{DAG_PCD_BUS_SCHEMA, DagPcdSecurityBudget, TheoremDag};
+            let p = qa.mk_const(env.const_id("ZoleanCorpus.ChainP").unwrap(), q_nil);
+            let mut linked = build_modus_ponens_linker_witness(
+                qa.levels.iter().map(|l| l.kind).collect(),
+                qa.exprs.iter().map(|e| e.kind).collect(),
+                p, cq, salt_imp, salt_hyp,
+            ).unwrap();
+            linked.bus_ports.push(ZoleanBusWitness {
+                direction: BusPortDir::Export,
+                schema: ZOLEAN_PROP_BUS_SCHEMA,
+                payload_words: qa.exprs[cq as usize].hash256,
+                salt: [17, 19, 23, 29],
+            });
+            let q_port = linked.bus_ports.last().unwrap().commit48();
+            let exported = ZoleanCert::prove_zklean_zk(&env.holo, &linked, profile, seed(tag_base + 3)).unwrap();
+            let mut dag = match profile {
+                BinZkProfile::Standard128 => TheoremDag::with_budget(
+                    env.holo.env_root, DagPcdSecurityBudget::new(126, 2),
+                ).unwrap(),
+                _ => TheoremDag::hiding(env.holo.env_root, profile),
+            };
+            let p_hash = env.decl_type_hash_in_file(&file, "ZoleanCorpus.lemma1").unwrap();
+            let imp_hash = env.decl_type_hash_in_file(&file, "ZoleanCorpus.lemma2").unwrap();
+            assert!(dag.verify(&chain_q_hash, &exported).is_err());
+            assert_eq!(dag.exported_goal(&q_port), None);
+            assert!(dag.verify(&chain_q_hash, &d1).is_err());
+            let mut other = d1.clone();
+            other.env_root[0] ^= 1;
+            assert!(dag.verify(&p_hash, &other).is_err());
+            other = d1.clone();
+            other.bus_port_commits[0].schema = DAG_PCD_BUS_SCHEMA;
+            assert!(dag.verify(&p_hash, &other).is_err());
+            assert_eq!(dag.checked_nodes(), 0);
+            dag.verify(&p_hash, &d1).unwrap();
+            assert!(dag.verify(&p_hash, &d1).is_err());
+            assert!(dag.verify(&chain_q_hash, &d3).is_err());
+            dag.verify(&imp_hash, &d2).unwrap();
+            let (hyp_bytes, imp_bytes) = (b1.len(), b2.len());
+            drop((other, cert_hyp, cert_imp, d1, d2, b1, b2));
+            let mut reordered = exported.clone();
+            reordered.bus_port_commits.swap(0, 1);
+            assert!(dag.verify(&chain_q_hash, &reordered).is_err());
+            assert_eq!(dag.checked_nodes(), 2);
+            assert_eq!(dag.exported_goal(&q_port), None);
+            let reuse = Instant::now();
+            dag.verify(&chain_q_hash, &d3).unwrap();
+            dag.verify(&chain_q_hash, &exported).unwrap();
+            let reuse_ms = reuse.elapsed().as_millis();
+            assert_eq!(dag.checked_nodes(), 4);
+            assert_eq!(dag.exported_goal(&q_port), Some(&chain_q_hash));
+            if profile == BinZkProfile::Standard128 {
+                assert_eq!(dag.verify(&chain_q_hash, &d3),
+                    Err(ZoleanError::LinkMismatch("theorem DAG exceeds verification budget")));
+            }
+            eprintln!(
+                "[theorem DAG {label}] 2 shared parents={}B, terminal={}B, reusable={}B, both downstream checks={reuse_ms}ms",
+                hyp_bytes + imp_bytes, b3.len(), exported.to_bytes().len(),
+            );
             eprintln!(
                 "[zolean_export link {label}] lemma1={}B ({ms1}ms) lemma2={}B ({ms2}ms) link={}B ({ms3}ms) chain_verify={ver_ms}ms",
-                b1.len(),
-                b2.len(),
+                hyp_bytes,
+                imp_bytes,
                 b3.len(),
             );
         }

@@ -4975,18 +4975,6 @@ impl ZoleanCert {
                 "goal_expr_hash is not the expected goal",
             ));
         }
-        self.verify_closed_in_env(expected_env_root, profile, target)
-    }
-
-    /// The closed check with the environment pinned and the goal left as the certificate states it.
-    /// Only for a link in a chain whose intermediate goal the verifier is not meant to know: the
-    /// chain verifier binds that goal through the bus port commitments instead.
-    fn verify_closed_in_env(
-        &self,
-        expected_env_root: &BinDigest,
-        profile: BinZkProfile,
-        target: BinTarget,
-    ) -> Result<(), ZoleanError> {
         if self.env_root != *expected_env_root {
             return Err(ZoleanError::StatementMismatch(
                 "env_root is not the expected environment (or theory) root",
@@ -5308,57 +5296,13 @@ pub fn verify_linked_modus_ponens_chain(
     profile: BinZkProfile,
     target: BinTarget,
 ) -> Result<(), ZoleanError> {
-    if cert_imp.domain != ZoleanDomain::ZkLean
-        || cert_hyp.domain != ZoleanDomain::ZkLean
-        || cert_q.domain != ZoleanDomain::ZkLean
-    {
-        return Err(ZoleanError::LinkMismatch("all linked certificates must be ZkLean"));
-    }
-    if !matches!(cert_imp.entry_mode, ZoleanEntryMode::Theorem)
-        || !matches!(cert_hyp.entry_mode, ZoleanEntryMode::Theorem)
-        || !matches!(cert_q.entry_mode, ZoleanEntryMode::Theorem)
-    {
-        return Err(ZoleanError::LinkMismatch("linked certificates must use Theorem entry mode"));
-    }
-    if cert_q.env_root != *expected_env_root {
-        return Err(ZoleanError::StatementMismatch(
-            "linked goal certificate is not in the expected environment",
-        ));
-    }
-    if cert_q.goal_expr_hash != *expected_goal_expr_hash {
-        return Err(ZoleanError::StatementMismatch(
-            "linked goal certificate does not prove the expected goal",
-        ));
-    }
-    let exp_imp = cert_imp
-        .bus_port_commits
-        .first()
-        .filter(|p| p.direction == BusPortDir::Export)
-        .ok_or(ZoleanError::LinkMismatch("cert_imp missing Export bus port"))?;
-    let exp_hyp = cert_hyp
-        .bus_port_commits
-        .first()
-        .filter(|p| p.direction == BusPortDir::Export)
-        .ok_or(ZoleanError::LinkMismatch("cert_hyp missing Export bus port"))?;
-    if cert_q.bus_port_commits.len() != 2 {
+    let [imp, hyp] = cert_q.bus_port_commits.as_slice() else {
         return Err(ZoleanError::LinkMismatch("cert_q must carry exactly 2 ImportHyp bus ports"));
-    }
-    let imp0 = &cert_q.bus_port_commits[0];
-    let imp1 = &cert_q.bus_port_commits[1];
-    if imp0.direction != BusPortDir::ImportHyp || imp1.direction != BusPortDir::ImportHyp {
-        return Err(ZoleanError::LinkMismatch("cert_q bus ports must be ImportHyp"));
-    }
-    if imp0.schema != exp_imp.schema || imp0.commit != exp_imp.commit {
-        return Err(ZoleanError::LinkMismatch("implication 48B DRGLINK/BUS/v1 commitment mismatch"));
-    }
-    if imp1.schema != exp_hyp.schema || imp1.commit != exp_hyp.commit {
-        return Err(ZoleanError::LinkMismatch("hypothesis 48B DRGLINK/BUS/v1 commitment mismatch"));
-    }
-    cert_imp.verify_closed_in_env(expected_env_root, profile, target)?;
-    cert_hyp.verify_closed_in_env(expected_env_root, profile, target)?;
-    // `cert_q` carries the two imports matched above and nothing else, so its own statement is
-    // fully discharged here.
-    cert_q.verify_with_open_imports(profile, target)
+    };
+    let mut dag = crate::dag_pcd::TheoremDag::linker(*expected_env_root, profile, target);
+    dag.closed_parent(imp, cert_imp)?;
+    dag.closed_parent(hyp, cert_hyp)?;
+    dag.verify(expected_goal_expr_hash, cert_q)
 }
 
 // ------------------------------------------------------------------------------------------------
