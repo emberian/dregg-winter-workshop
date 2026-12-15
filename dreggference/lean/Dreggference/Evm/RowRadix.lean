@@ -296,4 +296,364 @@ theorem basis_products : ∀ i j : Fin 64,
 #print axioms wire_roundtrip
 #print axioms basis_products
 
+-- Linearity extends the finite tower certificate to arbitrary encoded inputs.
+private theorem xor_bytes {n : Nat} {a b : Nat → Nat}
+    (ha : ∀ i, i < n → a i ≤ 1) (hb : ∀ i, i < n → b i ≤ 1) :
+    bytes n a ^^^ bytes n b = bytes n (fun i => (a i + b i) % 2) := by
+  induction n with
+  | zero => simp [bytes,total]
+  | succ n ih =>
+    have eqn (g : Nat → Nat) : bytes (n+1) g = 2^(8*n) * g n + bytes n g := by
+      change bytes n g + g n * B^n = _
+      rw [Nat.pow_mul, Nat.add_comm, Nat.mul_comm (g n)]; rfl
+    have hA : ∀ i, i < n → a i < 256 := fun i hi => Nat.lt_of_le_of_lt (ha i (by omega)) (by decide)
+    have hB : ∀ i, i < n → b i < 256 := fun i hi => Nat.lt_of_le_of_lt (hb i (by omega)) (by decide)
+    have hp : ∀ i, i < n → (a i + b i) % 2 < 256 := by intros; omega
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [eqn,eqn,eqn,Nat.testBit_xor,Nat.testBit_two_pow_mul_add _ (byte_bound hA),
+        Nat.testBit_two_pow_mul_add _ (byte_bound hB),Nat.testBit_two_pow_mul_add _ (byte_bound hp)]
+    split
+    · rw [← Nat.testBit_xor,ih (fun i h => ha i (by omega)) (fun i h => hb i (by omega))]
+    · have ab : a n ^^^ b n = (a n + b n) % 2 := by
+        have h := ha n (by omega)
+        have g := hb n (by omega)
+        rcases (show a n = 0 ∨ a n = 1 by omega) with x|x <;>
+          rcases (show b n = 0 ∨ b n = 1 by omega) with y|y <;> rw [x,y] <;> decide
+      rw [← Nat.testBit_xor,ab]
+
+def Packed (x : Nat) := ∃ a : Nat → Nat, bits a ∧ x = pack a
+
+private theorem parity_bits (a : Nat → Nat) : bits fun i => a i % 2 := by
+  intro i _
+  change a i % 2 ≤ 1
+  omega
+
+theorem Packed.xor {x y : Nat} (hx : Packed x) (hy : Packed y) : Packed (x ^^^ y) := by
+  obtain ⟨a,ha,rfl⟩ := hx
+  obtain ⟨b,hb,rfl⟩ := hy
+  exact ⟨_,parity_bits (fun i => a i + b i),xor_bytes ha hb⟩
+
+theorem Packed.mul {x y : Nat} (hx : Packed x) (hy : Packed y) : Packed (mul32 x y) := by
+  obtain ⟨a,ha,rfl⟩ := hx
+  obtain ⟨b,hb,rfl⟩ := hy
+  exact ⟨_,parity_bits _,mulmod_parity ha hb⟩
+
+private theorem parity_sum (n : Nat) {f g : Nat → Nat} (h : ∀ i, f i % 2 = g i % 2) :
+    total n f % 2 = total n g % 2 := by
+  induction n with
+  | zero => rfl
+  | succ n ih => rw [total,total,Nat.add_mod,ih,h,← Nat.add_mod]
+
+theorem mul32_xor {x y z : Nat} (hx : Packed x) (hy : Packed y) (hz : Packed z) :
+    mul32 (x ^^^ y) z = (mul32 x z ^^^ mul32 y z) := by
+  obtain ⟨a,ha,rfl⟩ := hx
+  obtain ⟨b,hb,rfl⟩ := hy
+  obtain ⟨c,hc,rfl⟩ := hz
+  unfold mul32
+  rw [show pack a ^^^ pack b = pack (fun i => (a i + b i) % 2) from xor_bytes ha hb]
+  rw [mulmod_parity (parity_bits (fun i => a i + b i)) hc, mulmod_parity ha hc, mulmod_parity hb hc]
+  rw [show pack _ ^^^ pack _ = _ from xor_bytes (parity_bits (product a c)) (parity_bits (product b c))]
+  congr 1
+  funext i
+  rw [← Nat.add_mod]
+  unfold product
+  rw [← total_add]
+  apply parity_sum
+  intro j
+  rw [← total_add]
+  apply parity_sum
+  intro k
+  rw [← Nat.add_mul,← Nat.add_mul,Nat.mul_assoc,Nat.mod_mul_mod,Nat.mul_assoc]
+
+theorem mul32_comm (x y : Nat) : mul32 x y = mul32 y x := by
+  unfold mul32; rw [Nat.mul_comm]
+
+theorem mul32_xor_right {x y z : Nat} (hx : Packed x) (hy : Packed y) (hz : Packed z) :
+    mul32 x (y ^^^ z) = (mul32 x y ^^^ mul32 x z) := by
+  rw [mul32_comm, mul32_xor hy hz hx, mul32_comm y, mul32_comm z]
+
+def Valid (u : Tower) := Packed u.1 ∧ Packed u.2
+
+theorem packed_spread (x : Nat) : Packed (spread x) := ⟨_,parity_bits _,rfl⟩
+
+private theorem packed_coeff : Packed (B^25) := by
+  rw [show B^25 = spread (2^25) by decide +kernel]
+  exact packed_spread _
+
+theorem Valid.add {a b : Tower} (ha : Valid a) (hb : Valid b) : Valid (towerAdd a b) :=
+  ⟨ha.1.xor hb.1, ha.2.xor hb.2⟩
+
+theorem Valid.mul {a b : Tower} (ha : Valid a) (hb : Valid b) : Valid (towerMul a b) :=
+  ⟨(ha.1.mul hb.1).xor ((ha.2.mul hb.2).mul packed_coeff),
+    (ha.1.mul hb.1).xor ((ha.1.xor ha.2).mul (hb.1.xor hb.2))⟩
+
+private theorem add_swap (a b c d : Nat) :
+    (a ^^^ b) ^^^ (c ^^^ d) = (a ^^^ c) ^^^ (b ^^^ d) := by ac_rfl
+
+theorem tower_mul_add {u v z : Tower} (hu : Valid u) (hv : Valid v) (hz : Valid z) :
+    towerMul (towerAdd u v) z = towerAdd (towerMul u z) (towerMul v z) := by
+  simp only [towerMul, towerAdd]
+  rw [mul32_xor hu.1 hv.1 hz.1, mul32_xor hu.2 hv.2 hz.2,
+    mul32_xor (hu.2.mul hz.2) (hv.2.mul hz.2) packed_coeff,
+    add_swap u.1 v.1 u.2 v.2, mul32_xor (hu.1.xor hu.2) (hv.1.xor hv.2) (hz.1.xor hz.2)]
+  exact Prod.ext (add_swap ..) (add_swap ..)
+
+theorem tower_comm (u v : Tower) : towerMul u v = towerMul v u := by
+  unfold towerMul
+  rw [mul32_comm u.1 v.1,mul32_comm u.2 v.2,mul32_comm (u.1 ^^^ u.2)]
+
+theorem tower_add_mul {u v z : Tower} (hu : Valid u) (hv : Valid v) (hz : Valid z) :
+    towerMul z (towerAdd u v) = towerAdd (towerMul z u) (towerMul z v) := by
+  rw [tower_comm, tower_mul_add hu hv hz, tower_comm u, tower_comm v]
+
+private theorem zero_valid : Valid (0,0) := by
+  have p : Packed 0 := by rw [show 0 = spread 0 by decide +kernel]; exact packed_spread _
+  exact ⟨p,p⟩
+
+theorem wire_valid (i : Nat) : Valid (wirePow i) := by
+  induction i with
+  | zero =>
+    have p : Packed 1 := by rw [show 1 = spread 1 by decide +kernel]; exact packed_spread _
+    exact ⟨p,zero_valid.2⟩
+  | succ i ih => exact ih.mul ⟨packed_spread _,packed_spread _⟩
+
+theorem encode_valid (n a : Nat) : Valid (encode n a) := by
+  induction n with
+  | zero => exact zero_valid
+  | succ n ih =>
+    rw [encode]; split
+    · exact ih.add (wire_valid _)
+    · exact ih
+
+-- Explicit carryless polynomial product on the wire. Rows and columns
+-- correspond to the set bits of the first and second inputs.
+def row : Nat → Nat → Nat → Tower
+  | 0, _, _ => (0,0)
+  | n+1, i, b =>
+    if b.testBit n then towerAdd (row n i b) (wireReduced (i+n)) else row n i b
+
+def matrix : Nat → Nat → Nat → Tower
+  | 0, _, _ => (0,0)
+  | n+1, a, b =>
+    if a.testBit n then towerAdd (matrix n a b) (row 64 n b) else matrix n a b
+
+private theorem row_eq (n i b : Nat) (hn : n ≤ 64) (hi : i < 64) :
+    towerMul (wirePow i) (encode n b) = row n i b := by
+  induction n with
+  | zero => simp [encode,towerMul,mul32,row]
+  | succ n ih =>
+    rw [encode,row]
+    split
+    · rw [tower_add_mul (encode_valid ..) (wire_valid n) (wire_valid i),ih (by omega)]
+      exact congrArg _ (basis_products ⟨i,hi⟩ ⟨n,by omega⟩)
+    · exact ih (by omega)
+
+theorem wire_product (n a b : Nat) (hn : n ≤ 64) :
+    towerMul (encode n a) (encode 64 b) = matrix n a b := by
+  induction n with
+  | zero => simp [encode,towerMul,mul32,matrix]
+  | succ n ih =>
+    rw [encode,matrix]
+    split
+    · rw [tower_mul_add (encode_valid ..) (wire_valid n) (encode_valid ..),
+         ih (by omega),row_eq 64 n b (by omega) (by omega)]
+    · exact ih (by omega)
+
+/-! Quintic product at the arithmetic boundary of RowTower.plane.
+The implementation may delay masking across XORs. Compare its 15 MULMODs
+per plane with all 25 ordered products, then recombine three planes. -/
+
+abbrev Quint (α : Type) := Fin 5 → α
+
+def five {α : Type} (c0 c1 c2 c3 c4 : α) : Quint α := fun i =>
+  match i.val with
+  | 0 => c0
+  | 1 => c1
+  | 2 => c2
+  | 3 => c3
+  | _ => c4
+
+private theorem five0 {α : Type} (a b c d e : α) : five a b c d e 0 = a := rfl
+private theorem five1 {α : Type} (a b c d e : α) : five a b c d e 1 = b := rfl
+private theorem five2 {α : Type} (a b c d e : α) : five a b c d e 2 = c := rfl
+private theorem five3 {α : Type} (a b c d e : α) : five a b c d e 3 = d := rfl
+private theorem five4 {α : Type} (a b c d e : α) : five a b c d e 4 = e := rfl
+
+-- Reduce the nine coefficients of a product with Y^5 = Y^2 + 1.
+def quintic {α β : Type} (add : α → α → α) (mul : β → β → α) (a b : Quint β) : Quint α :=
+  let p := fun i j => mul (a i) (b j)
+  let h0 := p 0 0
+  let h1 := add (p 0 1) (p 1 0)
+  let h2 := add (add (p 0 2) (p 1 1)) (p 2 0)
+  let h3 := add (add (p 0 3) (p 1 2)) (add (p 2 1) (p 3 0))
+  let h4 := add (add (p 0 4) (p 1 3)) (add (p 2 2) (add (p 3 1) (p 4 0)))
+  let h5 := add (add (p 1 4) (p 2 3)) (add (p 3 2) (p 4 1))
+  let h6 := add (p 2 4) (add (p 3 3) (p 4 2))
+  let h7 := add (p 3 4) (p 4 3)
+  let h8 := p 4 4
+  five (add h0 (add h5 h8)) (add h1 h6) (add (add h2 h5) (add h7 h8))
+    (add h3 (add h6 h8)) (add h4 h7)
+
+def raw (x y : Nat) := x * y % M
+
+def plane (a b : Quint Nat) : Quint Nat :=
+  let d := fun i => raw (a i) (b i)
+  let c := fun i j => raw (a i ^^^ a j) (b i ^^^ b j)
+  let s5 := d 0 ^^^ d 1
+  let s6 := s5 ^^^ d 2
+  let s7 := s6 ^^^ d 3
+  let s8 := c 1 4 ^^^ c 2 3
+  let s9 := c 2 4
+  let s10 := c 3 4
+  let s11 := c 0 3
+  let s12 := c 0 4
+  five (s7 ^^^ s8)
+    ((s7 ^^^ d 4) ^^^ (s9 ^^^ c 0 1))
+    ((d 0 ^^^ d 4) ^^^ ((s8 ^^^ s10) ^^^ c 0 2))
+    ((s5 ^^^ s9) ^^^ (s11 ^^^ c 1 2))
+    ((s6 ^^^ s10) ^^^ (s12 ^^^ c 1 3))
+
+private theorem masked_raw (x y : Nat) : (raw x y &&& W) = mul32 x y := rfl
+
+private theorem xor_swap (a b c : Nat) : a ^^^ (b ^^^ c) = b ^^^ (a ^^^ c) := by ac_rfl
+private theorem xor_cancel (a b : Nat) : a ^^^ (a ^^^ b) = b := by
+  rw [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor]
+
+private theorem five_cases {P : Fin 5 → Prop}
+    (a : P 0) (b : P 1) (c : P 2) (d : P 3) (e : P 4) (i : Fin 5) : P i := by
+  have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 := by omega
+  rcases this with h|h|h|h|h <;> subst i <;> assumption
+
+set_option maxHeartbeats 1000000 in
+theorem plane_correct {a b : Quint Nat} (ha : ∀ i, Packed (a i)) (hb : ∀ i, Packed (b i)) :
+    (fun i => plane a b i &&& W) = quintic (· ^^^ ·) mul32 a b := by
+  have cross (i j : Fin 5) : mul32 (a i ^^^ a j) (b i ^^^ b j) =
+      ((mul32 (a i) (b i) ^^^ mul32 (a i) (b j)) ^^^
+       (mul32 (a j) (b i) ^^^ mul32 (a j) (b j))) := by
+    rw [mul32_xor (ha i) (ha j) ((hb i).xor (hb j)),mul32_xor_right (ha i) (hb i) (hb j),
+      mul32_xor_right (ha j) (hb i) (hb j)]
+  funext i
+  apply five_cases (P := fun i => (plane a b i &&& W) = quintic (· ^^^ ·) mul32 a b i) _ _ _ _ _ i
+  all_goals
+    simp only [plane,quintic,five0,five1,five2,five3,five4,Nat.and_xor_distrib_right,masked_raw,cross]
+    simp only [Nat.xor_assoc,Nat.xor_comm,xor_swap,xor_cancel,Nat.xor_self,Nat.zero_xor]
+
+def low (a : Quint Tower) : Quint Nat := fun i => (a i).1
+def high (a : Quint Tower) : Quint Nat := fun i => (a i).2
+def mix (a : Quint Tower) : Quint Nat := fun i => (a i).1 ^^^ (a i).2
+
+def maskedPlane (a b : Quint Nat) : Quint Nat := fun i => plane a b i &&& W
+def combine (l h m : Nat) : Tower := (l ^^^ mul32 h (B^25),l ^^^ m)
+
+def times (a b : Quint Tower) : Quint Tower := fun i =>
+  combine (maskedPlane (low a) (low b) i)
+    (maskedPlane (high a) (high b) i) (maskedPlane (mix a) (mix b) i)
+
+private theorem combine_add {h1 h2 : Nat} (l1 l2 m1 m2 : Nat) (x : Packed h1) (y : Packed h2) :
+    combine (l1 ^^^ l2) (h1 ^^^ h2) (m1 ^^^ m2) =
+      towerAdd (combine l1 h1 m1) (combine l2 h2 m2) := by
+  unfold combine towerAdd
+  rw [mul32_xor x y packed_coeff]
+  exact Prod.ext (add_swap ..) (add_swap ..)
+
+private theorem masked_eq {a b : Quint Nat} (ha : ∀ i, Packed (a i)) (hb : ∀ i, Packed (b i)) :
+    maskedPlane a b = quintic (· ^^^ ·) mul32 a b := plane_correct ha hb
+
+set_option maxHeartbeats 1000000 in
+theorem three_plane_product {a b : Quint Tower} (ha : ∀ i, Valid (a i)) (hb : ∀ i, Valid (b i)) :
+    times a b = quintic towerAdd towerMul a b := by
+  have ah (i) : Packed (high a i) := (ha i).2
+  have bh (i) : Packed (high b i) := (hb i).2
+  have al (i) : Packed (low a i) := (ha i).1
+  have bl (i) : Packed (low b i) := (hb i).1
+  have am (i) : Packed (mix a i) := (al i).xor (ah i)
+  have bm (i) : Packed (mix b i) := (bl i).xor (bh i)
+  unfold times
+  rw [masked_eq al bl,masked_eq ah bh,masked_eq am bm]
+  funext i
+  induction i using five_cases
+  all_goals
+    simp only [quintic,five0,five1,five2,five3,five4]
+    simp (disch := repeat first | apply ah | apply bh | apply Packed.mul | apply Packed.xor) only [combine_add]
+    rfl
+
+-- Join the two planes into one EVM word and recover the operands for
+-- the following product. This is the in-memory, byte-spaced tower format.
+def join (u : Tower) := u.1 ||| (u.2 <<< 1)
+
+def splitWord (x : Nat) : Tower := (x &&& W,(x >>> 1) &&& W)
+
+theorem Packed.mask {x : Nat} (hx : Packed x) : x &&& W = x := by
+  obtain ⟨a,ha,rfl⟩ := hx
+  rw [show W = bytes 32 (fun _ => 1) by decide +kernel,pack]
+  rw [byte_mask (f := a) (fun i hi => Nat.lt_of_le_of_lt (ha i hi) (by decide))]
+  unfold bytes
+  have aux : ∀ n, n ≤ 32 → total n (fun i => a i % 2 * B^i) = total n (fun i => a i * B^i) := by
+    intro n
+    induction n with
+    | zero => intros; rfl
+    | succ n ih =>
+      intro hn
+      rw [total,total,ih (by omega),Nat.mod_eq_of_lt (Nat.lt_succ_of_le (ha n (by omega)))]
+  exact aux _ (by decide)
+
+theorem split_join {u : Tower} (h : Valid u) : splitWord (join u) = u := by
+  have sh : u.2 <<< 1 &&& W = 0 := by
+    rw [← h.2.mask,Nat.shiftLeft_and_distrib,Nat.and_assoc,
+      show W <<< 1 &&& W = 0 by decide +kernel,Nat.and_zero]
+  have sr : u.1 >>> 1 &&& W = 0 := by
+    rw [← h.1.mask,Nat.shiftRight_and_distrib,Nat.and_assoc,
+      show W >>> 1 &&& W = 0 by decide +kernel,Nat.and_zero]
+  have cancel : u.2 <<< 1 >>> 1 = u.2 := by
+    rw [Nat.shiftRight_eq_div_pow,Nat.shiftLeft_eq,Nat.mul_div_cancel _ (by decide)]
+  unfold splitWord join
+  rw [Nat.and_or_distrib_right,Nat.shiftRight_or_distrib,Nat.and_or_distrib_right,
+    sh,sr,cancel,h.1.mask,h.2.mask,Nat.or_zero,Nat.zero_or]
+
+def rawTimes (a b : Quint Nat) : Quint Nat :=
+  let z := fun x i => x i &&& W
+  let o := fun x i => (x i >>> 1) &&& W
+  let m := fun x i => (x i ^^^ (x i >>> 1)) &&& W
+  let d := plane (z a) (z b)
+  let e := plane (o a) (o b)
+  let f := plane (m a) (m b)
+  fun i =>
+    let lo := d i ^^^ raw (e i &&& W) (B^25)
+    let hi := d i ^^^ f i
+    (lo &&& W) ||| ((hi &&& W) <<< 1)
+
+theorem raw_times_eq (a b : Quint Nat) :
+    rawTimes a b = fun i => join (times (splitWord ∘ a) (splitWord ∘ b) i) := by
+  funext i
+  simp only [rawTimes,join,times,combine,maskedPlane,Nat.and_xor_distrib_right,masked_raw]
+  rfl
+
+theorem packed_product {a b : Quint Tower} (ha : ∀ i, Valid (a i)) (hb : ∀ i, Valid (b i)) :
+    rawTimes (join ∘ a) (join ∘ b) = join ∘ quintic towerAdd towerMul a b := by
+  have undo {x : Quint Tower} (h : ∀ i, Valid (x i)) :
+      splitWord ∘ (join ∘ x) = x := funext (fun i => split_join (h i))
+  rw [raw_times_eq,undo ha,undo hb,three_plane_product ha hb]
+  rfl
+
+-- Specialize to the five little-endian 64-bit words of the native input.
+-- Every coefficient multiplication on the right is the binary polynomial
+-- product checked in wire_product.
+theorem from_wire (a b : Quint Nat) :
+    rawTimes (join ∘ encode 64 ∘ a) (join ∘ encode 64 ∘ b) =
+      join ∘ quintic towerAdd towerMul (encode 64 ∘ a) (encode 64 ∘ b) :=
+  packed_product (fun _ => encode_valid ..) (fun _ => encode_valid ..)
+
+-- Replace all 25 tower products by sums of wire monomials. This reference
+-- computation has no MULMOD or compiler arithmetic on either input.
+theorem from_wire_expanded (a b : Quint Nat) :
+    rawTimes (join ∘ encode 64 ∘ a) (join ∘ encode 64 ∘ b) =
+      join ∘ quintic towerAdd (fun u v => matrix 64 u v) a b := by
+  rw [from_wire]
+  simp only [quintic,Function.comp_apply,wire_product 64 _ _ (by decide)]
+
+#print axioms tower_mul_add
+#print axioms wire_product
+#print axioms from_wire_expanded
+
 end Dreggference.Evm.RowRadix
