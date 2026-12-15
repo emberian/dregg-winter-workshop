@@ -60,7 +60,7 @@ per successful redemption, the calculation in lamports is
 Both latter policies spend 0.59% of aggregate pre-fee credit in expectation.
 With tickets the chance of zero pay after 100 blocks is `0.99^100 ≈ 36.6%`.
 Relative standard deviation is `sqrt(99/n)`, still 44.5% at 500 blocks.
-The fixture reserves only 16 relay blocks and 100 worker ticks. Even one
+The single-inference fixture reserves only 16 relay blocks and 100 worker ticks. Even one
 winning relay ticket exceeds that channel's reserve. A cap on winners
 changes expected pay unless the issuance rule accounts for it.
 
@@ -71,16 +71,27 @@ abort, and one redemption per winner. A worker-selected signature and
 payer-selected leaf alone give no such guarantee. Compare against batching
 independent claims before adding that mechanism.
 
-## Local service experiment
+## Measured collection across reconnections
 
-Persist the relay registry and worker bills before acknowledging credit.
-Reuse one funded channel across reconnections. With capacity above 100
-blocks, run 100 through the meter, restart before collection, collect
-once and retry. Check 845,000 net and zero duplicate payout. Then request
-close below threshold and verify collection during grace and return of
-the remainder. Record answered fees, released ticks, delivered vouchers,
-settled ticks and net proceeds separately. Include an interrupted stream
-that uses bandwidth and yields no accepted inference.
+The [LiteSVM test](../../dreggference/crates/dreggference-node/tests/full_system/blind_onion.rs#L358)
+uses a separate 128-tick relay channel. A hundred loopback connections
+each bought a 64 KiB allowance, with 41,300 bytes of metadata responses
+in total. The relay registry restarted before settlement. The payer
+released 100 vouchers. No tick had been settled. The first collection
+paid 850,000 lamports to the relay before a 5,000 fee, giving 845,000
+net. The treasury got 150,000. Retrying added zero. A 101st stream was
+interrupted after its header. That bill was below the normal threshold.
+During close grace the relay collected 3,500 net for it. Closing released
+the remaining 270,000 back to the vault. Buying an allowance does not
+establish completion of an inference job.
+
+The tests also use full Merkle paths for self-contained vouchers, and
+fresh session material for each independent encrypted request. Production
+settlement logic is unchanged. With a local SBF build, run
+
+```sh
+DSIG_THREADS=2 cargo test -j2 --locked --offline -p dreggference-node --test full_system_litesvm_acceptance -- full_system::blind_onion:: pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close --nocapture --test-threads=1
+```
 
 For local credit, [Spined already runs the vault](../../dreggference/crates/dreggference-node/src/settlement.rs#L1135)
 and replays its ledger without Solana. Its test meters synthetic ticks.

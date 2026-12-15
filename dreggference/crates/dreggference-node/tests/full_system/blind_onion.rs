@@ -14,26 +14,29 @@ use dark_pouw::stream_reinspire::{ksk_upload_dispute58_root, DirectStreamSketch}
 use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::Ed448SigningKey;
 use dregg_onion::blind_stream::{
-    BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy, BlindRoute, BlindStreamClient, BlindStreamError,
+    BlindEgressRelay, BlindIngressRelay, BlindRelayPolicy, BlindRoute, BlindStreamClient, BlindStreamConfig, BlindStreamError,
     BLIND_STATUS_UNPAID,
 };
 use dregg_onion::hornet::generate_worker_keypair;
 use dreggference_node::binwire::{
     encode_pay_tab_tick_req, DrgBinFrame, QueryBinReq, QueryCompactBinResp, SessionSigner, StageKskBin,
-    DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY, OP_ERROR, OP_PAY_TAB_TICK, OP_QUERY_COMPACT, OP_RESP_BIT,
+    DRGBIN_MAGIC, FLAG_COMPACT_BSTAR_ONLY, OP_ERROR, OP_INFO, OP_PAY_TAB_TICK, OP_QUERY_COMPACT, OP_RESP_BIT,
     OP_STAGE_KSK,
 };
-use dreggference_node::blind_relay_pay::{blind_stream_config, channel_meter, RelayPayDesk, RelayTickTerms};
+use dreggference_node::blind_relay_pay::{blind_stream_config, channel_meter, RelayPayDesk, RelayTickTerms, MIN_RELAY_BYTES_PER_TICK};
 use dreggference_node::chain::{ChainClient, RpcChainClient};
 use dreggference_node::channel::StreamAnswer;
 use dreggference_node::http_node::{qauth_key_bind_message, submit_tab_claim, HttpWorkerClient};
 use dreggference_node::inference::{StreamReinsPireClient, DEFAULT_DIM_K};
-use dreggference_node::paychannel::{settle_due_channels, ChannelVoucherResponse, PayChannelRegistry};
+use dreggference_node::paychannel::{settle_due_channels, ChannelVoucherResponse, PayChannelRegistry, DEFAULT_CHANNEL_SETTLE_THRESHOLD};
 use dreggference_node::worker_ed448::WorkerQueryAuth;
-use dreggference_sdk::pay_channel::{ix_open_pay_channel, ix_open_vault, pay_channel_pda, user_vault_pda};
-use dreggference_wire::pay_channel::{channel_payer, release_commitment, split_payout, ChannelTerms, OpenVaultArgs};
+use dreggference_sdk::pay_channel::{
+    ix_close_pay_channel, ix_open_pay_channel, ix_open_vault, ix_request_channel_close, pay_channel_pda,
+    user_vault_pda,
+};
+use dreggference_wire::pay_channel::{channel_payer, release_commitment, split_payout, ChannelTerms, OpenVaultArgs, UserVault, CHANNEL_CLOSE_GRACE_SLOTS};
 use dreggference_wire::protocol::{compute_payment_split, DEFAULT_TREASURY_BPS};
-use dreggference_wire::tab_voucher::merkle::{keccak256_block104, merkle_capacity};
+use dreggference_wire::tab_voucher::merkle::{keccak256_block104, merkle_capacity, MerklePaywordPayer};
 use ed25519_dalek::{Signer as _, SigningKey};
 use solana_address::Address;
 use solana_keypair::Keypair;
@@ -44,22 +47,36 @@ use super::cluster::Deployment;
 const RELAY_PRICE: u64 = 10_000;
 const QUERY_FEE: u64 = 20_000;
 
-/// Give the ingress one prepaid block of traffic. Exercise the desk's request handlers in
+const CHANNEL_ID: [u8; 32] = [0xC7; 32];
+const SIGNATURE_FEE: u64 = 5_000;
+
+fn post(desk: &RelayPayDesk<RpcChainClient>, path: &str, body: serde_json::Value) -> ChannelVoucherResponse {
+    let (status, reply) = desk.handle("POST", path, &serde_json::to_vec(&body).unwrap());
+    assert_eq!(status, "200 OK", "{}", String::from_utf8_lossy(&reply));
+    serde_json::from_slice(&reply).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Fund and register the ingress channel. Exercise the desk's request handlers in
 /// process so the test leaves no pay-desk listener running. Account reads go through RPC.
-fn prepay_ingress(
+fn open_ingress(
     d: &Deployment,
     owner: &Keypair,
     payee: Address,
     registry: &Arc<Mutex<PayChannelRegistry>>,
-) -> (Address, Address) {
+    log2_len: u8,
+) -> (Address, Address, MerklePaywordPayer, RelayPayDesk<RpcChainClient>) {
     let program = d.program_id;
-    let open = OpenVaultArgs { nonce: [0x56; 32], deposit: 1_000_000, decimals: 9 };
-    let vault = user_vault_pda(&program, &owner.pubkey(), &open.nonce).0;
-    let channel_id = [0xC7; 32];
-    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
-    let (log2_len, log2_chains) = (2, 2);
+    let log2_chains = 2;
     let cap_ticks = merkle_capacity(log2_len, log2_chains).unwrap();
-    let (mut stream, seg_root) = channel_payer(
+    let open = OpenVaultArgs { nonce: [0x56; 32], deposit: RELAY_PRICE * u64::from(cap_ticks), decimals: 9 };
+    let vault = user_vault_pda(&program, &owner.pubkey(), &open.nonce).0;
+    let channel_id = CHANNEL_ID;
+    let channel = pay_channel_pda(&program, &vault, &channel_id).0;
+    let (stream, seg_root) = channel_payer(
         program.as_array(), vault.as_array(), &channel_id, log2_len, log2_chains, cap_ticks, [0x78; 32],
     )
     .unwrap();
@@ -91,23 +108,55 @@ fn prepay_ingress(
         payee,
         min_tick_price: RELAY_PRICE,
     };
-    let post = |path: &str, body: serde_json::Value| -> ChannelVoucherResponse {
-        let (status, reply) = desk.handle("POST", path, &serde_json::to_vec(&body).unwrap());
-        assert_eq!(status, "200 OK", "{}", String::from_utf8_lossy(&reply));
-        serde_json::from_slice(&reply).unwrap()
-    };
-    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    let ack = post("/v1/channel/register", serde_json::json!({
+    let ack = post(&desk, "/v1/channel/register", serde_json::json!({
         "vault_hex": hex(vault.as_array()), "channel_id_hex": hex(&channel_id),
     }));
     assert_eq!((ack.highest_tick, ack.accrued_payout), (0, 0));
-    let voucher = serde_json::json!({"voucher_hex": hex(&crate::next_channel_voucher(&mut stream))});
-    let ack = post("/v1/channel/voucher", voucher.clone());
-    assert_eq!((ack.delta_ticks, ack.accrued_payout), (1, RELAY_PRICE));
-    let repeat = post("/v1/channel/voucher", voucher);
-    assert_eq!((repeat.delta_ticks, repeat.accrued_payout), (0, RELAY_PRICE));
-    eprintln!("Ingress accepted one {RELAY_PRICE}-lamport voucher. Replaying it added no credit.");
-    (vault, channel)
+    (vault, channel, stream, desk)
+}
+
+fn prepay_block(desk: &RelayPayDesk<RpcChainClient>, stream: &mut MerklePaywordPayer) {
+    let voucher = serde_json::json!({"voucher_hex": hex(&crate::next_channel_voucher(stream))});
+    let ack = post(desk, "/v1/channel/voucher", voucher.clone());
+    let tick = stream.ticks_emitted();
+    assert_eq!((ack.delta_ticks, ack.highest_tick, ack.accrued_payout), (1, tick, u64::from(tick) * RELAY_PRICE));
+    if tick == 1 {
+        let repeat = post(desk, "/v1/channel/voucher", voucher);
+        assert_eq!((repeat.delta_ticks, repeat.accrued_payout), (0, RELAY_PRICE));
+        eprintln!("Ingress accepted one {RELAY_PRICE}-lamport voucher. Replaying it added no credit.");
+    }
+}
+
+/// Keep both loopback listeners alive across independent connections to the same worker.
+fn start_relays(
+    worker_addr: String,
+    registry: Arc<Mutex<PayChannelRegistry>>,
+    terms: RelayTickTerms,
+) -> impl Fn(&BlindStreamConfig) -> Result<BlindStreamClient, BlindStreamError> {
+    let meter = channel_meter(registry, terms);
+
+    // Ingress and egress relays; the egress pins the ingress and reaches only this worker.
+    let ingress_keys = generate_worker_keypair();
+    let ingress_pk = ingress_keys.public.clone();
+    let egress = BlindEgressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only([worker_addr.clone()]))
+        .with_ingress(ingress_pk.clone());
+    let egress_pk = egress.public_key().clone();
+    let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
+    let egress_addr = egress.local_addr().to_string();
+    let ingress = BlindIngressRelay::new(ingress_keys, BlindRelayPolicy::only([egress_addr.clone()]))
+        .with_meter(meter)
+        .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
+        .unwrap();
+    move |config| {
+        let route = BlindRoute {
+            ingress_addr: &ingress.local_addr().to_string(),
+            ingress_pk: &ingress_pk,
+            egress_addr: &egress.local_addr().to_string(),
+            egress_pk: &egress_pk,
+            worker_addr: &worker_addr,
+        };
+        BlindStreamClient::connect(&route, config)
+    }
 }
 
 /// `DRGBIN01` request/response over one blind stream.
@@ -173,40 +222,21 @@ fn paid_inference_through_drgblnd1_tunnel_claims_on_chain() {
     let dir = tempfile::tempdir().unwrap();
     let journal = dir.path().join("relay.channels");
     let registry = Arc::new(Mutex::new(PayChannelRegistry::open(&journal).unwrap()));
-    let (vault, channel) = prepay_ingress(&d, &owner, relay.pubkey(), &registry);
+    let (vault, channel, mut stream, desk) = open_ingress(&d, &owner, relay.pubkey(), &registry, 2);
+    prepay_block(&desk, &mut stream);
+    drop(desk);
     // One prepaid 4 MiB block covers both directions of this padded, single-query tunnel.
     let terms = RelayTickTerms::new(RELAY_PRICE, 4 * 1024 * 1024).unwrap();
-    let meter = channel_meter(Arc::clone(&registry), terms);
-
-    // Ingress and egress relays; the egress pins the ingress and reaches only this worker.
     let worker_addr = srv.base_url().trim_start_matches("http://").trim_end_matches('/').to_string();
-    let ingress_keys = generate_worker_keypair();
-    let ingress_pk = ingress_keys.public.clone();
-    let egress = BlindEgressRelay::new(generate_worker_keypair(), BlindRelayPolicy::only([worker_addr.clone()]))
-        .with_ingress(ingress_pk.clone());
-    let egress_pk = egress.public_key().clone();
-    let egress = egress.spawn(TcpListener::bind("127.0.0.1:0").unwrap()).unwrap();
-    let egress_addr = egress.local_addr().to_string();
-    let ingress = BlindIngressRelay::new(ingress_keys, BlindRelayPolicy::only([egress_addr.clone()]))
-        .with_meter(meter)
-        .spawn(TcpListener::bind("127.0.0.1:0").unwrap())
-        .unwrap();
-    let ingress_addr = ingress.local_addr().to_string();
-    let route = BlindRoute {
-        ingress_addr: &ingress_addr,
-        ingress_pk: &ingress_pk,
-        egress_addr: &egress_addr,
-        egress_pk: &egress_pk,
-        worker_addr: &worker_addr,
-    };
+    let connect = start_relays(worker_addr, Arc::clone(&registry), terms);
     assert!(matches!(
-        BlindStreamClient::connect(&route, &blind_stream_config(None).unwrap()),
+        connect(&blind_stream_config(None).unwrap()),
         Err(BlindStreamError::IngressRefused(BLIND_STATUS_UNPAID))
     ));
     assert_eq!(registry.lock().unwrap().backlog()[0].answered_fee, 0);
     eprintln!("Ingress refused an unpaid connection. Opening the padded tunnel with the PayChannel.");
     let paid = blind_stream_config(Some(&channel)).unwrap();
-    let mut tunnel = BlindDrgBin::open(BlindStreamClient::connect(&route, &paid).unwrap());
+    let mut tunnel = BlindDrgBin::open(connect(&paid).unwrap());
 
     let sp = http.stream_params().unwrap();
     let (lp, mask) = sp.to_layer_and_mask(false).unwrap();
@@ -281,8 +311,7 @@ fn paid_inference_through_drgblnd1_tunnel_claims_on_chain() {
     }
 
     drop(tunnel);
-    drop(ingress);
-    drop(egress);
+    drop(connect);
     drop(registry);
     // Recover the relay's bill and claim directly from the journal after disconnect.
     let recovered = Mutex::new(PayChannelRegistry::open(&journal).unwrap());
@@ -298,7 +327,6 @@ fn paid_inference_through_drgblnd1_tunnel_claims_on_chain() {
     assert_eq!(collect(), 0);
     assert_eq!(crate::pay_channel_at(&d, &channel).settled_tick, 1);
     let split = split_payout(RELAY_PRICE, 0, DEFAULT_TREASURY_BPS).unwrap();
-    const SIGNATURE_FEE: u64 = 5_000;
     assert_eq!(balance(&vault), vault_before - RELAY_PRICE);
     assert_eq!(balance(&relay.pubkey()) + SIGNATURE_FEE, relay_before + split.payee);
     assert_eq!(balance(&treasury), treasury_before + split.fee);
@@ -323,4 +351,99 @@ fn paid_inference_through_drgblnd1_tunnel_claims_on_chain() {
         "One blinded query verified all {} columns. Relay received {} and worker received {} lamports before signature fees. Treasury received {}.",
         clear.len(), split.payee, worker.worker_payout, split.fee + worker.treasury_payout
     );
+}
+
+/// Each new tunnel buys its own first 64 KiB allowance. These are 100 short, real metadata
+/// exchanges. The 101st stream is interrupted after the protocol header.
+#[test]
+fn relay_batches_reconnections_and_collects_during_close() {
+    let d = Deployment::boot();
+    let (srv, _) = d.worker(QUERY_FEE);
+    let worker_addr = srv.base_url().trim_start_matches("http://").trim_end_matches('/').to_string();
+    let owner = Keypair::new();
+    d.rpc.lock().chain.request_airdrop(&owner.pubkey(), 10_000_000).unwrap();
+    let relay = Keypair::new();
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("channels");
+    let registry = Arc::new(Mutex::new(PayChannelRegistry::open(&journal).unwrap()));
+    let (vault, channel, mut stream, mut desk) = open_ingress(&d, &owner, relay.pubkey(), &registry, 5);
+    assert_eq!(stream.remaining_ticks(), 128);
+    let paid = blind_stream_config(Some(&channel)).unwrap();
+    let terms = RelayTickTerms::new(RELAY_PRICE, MIN_RELAY_BYTES_PER_TICK).unwrap();
+    let collect = |registry: &Mutex<PayChannelRegistry>| {
+        settle_due_channels(registry, &mut d.rpc.lock().chain, &d.program_id, &relay, DEFAULT_CHANNEL_SETTLE_THRESHOLD)
+    };
+    let balance = |a: &Address| d.rpc.lock().chain.get_lamports(a).unwrap();
+    let treasury = Address::new_from_array(d.rpc.lock().chain.fetch_config(&d.program_id).unwrap().builder_treasury);
+    let (start, funds, fees) = (balance(&relay.pubkey()), balance(&vault), balance(&treasury));
+    let mut response_bytes = 0;
+    {
+        let reconnect = start_relays(worker_addr.clone(), Arc::clone(&registry), terms);
+        for n in 1..=100 {
+            prepay_block(&desk, &mut stream);
+            let mut client = BlindDrgBin::open(reconnect(&paid).unwrap());
+            let reply = client.call(OP_INFO, 0, Vec::new()).unwrap();
+            assert!(serde_json::from_slice::<serde_json::Value>(&reply).unwrap().is_object());
+            response_bytes += reply.len();
+            assert_eq!(registry.lock().unwrap().backlog()[0].answered_fee, n * RELAY_PRICE);
+            if n == 99 {
+                assert_eq!(collect(&registry), 0);
+            }
+        }
+    }
+    // Discard the live registry before collecting. Only the persisted voucher survives.
+    drop(registry);
+    drop(desk.registry);
+    desk.registry = Arc::new(Mutex::new(PayChannelRegistry::open(&journal).unwrap()));
+    let bill = desk.registry.lock().unwrap().backlog()[0].clone();
+    assert_eq!((stream.ticks_emitted(), bill.highest_tick, bill.claimed_tick), (100, 100, 0));
+    assert_eq!((bill.answered_fee, bill.unclaimed_payout), (1_000_000, 1_000_000));
+    assert_eq!(crate::pay_channel_at(&d, &channel).settled_tick, 0);
+    assert_eq!(collect(&desk.registry), 1);
+    assert_eq!(collect(&desk.registry), 0);
+    assert_eq!(crate::pay_channel_at(&d, &channel).settled_tick, 100);
+    assert_eq!(balance(&vault), funds - 1_000_000);
+    assert_eq!(balance(&treasury), fees + 150_000);
+    let net = balance(&relay.pubkey()) - start;
+    assert_eq!(net + SIGNATURE_FEE, bill.answered_fee - (balance(&treasury) - fees));
+    assert_eq!(net, 845_000);
+    eprintln!(
+        "100 reconnects bought 100 separate 64 KiB allowances for {response_bytes} bytes of metadata replies. \
+         Released {} ticks, delivered {} distinct vouchers, billed {}, settled {} ticks once. Relay net {net} lamports.",
+        stream.ticks_emitted(), bill.highest_tick, bill.answered_fee, crate::pay_channel_at(&d, &channel).settled_tick,
+    );
+
+    // Open a fresh tunnel and interrupt it after the protocol header, before any query.
+    prepay_block(&desk, &mut stream);
+    let reconnect = start_relays(worker_addr, Arc::clone(&desk.registry), terms);
+    let interrupted = BlindDrgBin::open(reconnect(&paid).unwrap());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while desk.registry.lock().unwrap().backlog()[0].answered_fee != 101 * RELAY_PRICE {
+        assert!(std::time::Instant::now() < deadline, "ingress never billed the stream header");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    drop(interrupted);
+    assert_eq!(collect(&desk.registry), 0);
+    let request = ix_request_channel_close(&d.program_id, &owner.pubkey(), &vault, &CHANNEL_ID);
+    d.rpc.lock().chain.send_and_confirm(&[request], &owner, &[&owner]).unwrap();
+    let end = crate::pay_channel_at(&d, &channel).close_requested_at + CHANNEL_CLOSE_GRACE_SLOTS;
+    assert_eq!(collect(&desk.registry), 1);
+    assert!(d.slot() < end);
+    assert_eq!(crate::pay_channel_at(&d, &channel).settled_tick, 101);
+    assert_eq!(collect(&desk.registry), 0);
+    assert_eq!(balance(&vault), funds - 1_010_000);
+    assert_eq!(balance(&relay.pubkey()), start + 845_000 + 3_500);
+    assert_eq!(balance(&treasury), fees + 151_500);
+    let read_vault = || {
+        let data = d.rpc.lock().chain.get_account_data(&vault).unwrap().unwrap();
+        UserVault::unpack(&data).unwrap()
+    };
+    let before = read_vault();
+    assert_eq!((before.free_balance, before.reserved_balance), (0, 270_000));
+    d.warp_to_slot(end);
+    let close = ix_close_pay_channel(&d.program_id, &vault, &CHANNEL_ID, &owner.pubkey());
+    d.rpc.lock().chain.send_and_confirm(&[close], &owner, &[&owner]).unwrap();
+    let after = read_vault();
+    assert_eq!((after.free_balance, after.reserved_balance, after.open_channels), (270_000, 0, 0));
+    eprintln!("Interrupted stream 101 bought bandwidth without inference. Close triggered collection during grace for 3500 net. The remaining 270000 lamports returned to the vault’s free balance.");
 }

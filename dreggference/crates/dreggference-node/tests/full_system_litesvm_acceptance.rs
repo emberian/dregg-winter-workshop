@@ -38,7 +38,8 @@ use dreggference_wire::protocol::NATIVE_SOL_MINT;
 use dreggference_wire::receipt::sha256;
 use dreggference_wire::tab_escrow::{TabEscrow, MIN_CLAIM_GRACE_SLOTS};
 use dreggference_wire::tab_voucher::merkle::{
-    keccak256_block104, merkle_capacity, MerklePaywordPayer, MerkleTabVoucher, MERKLE_VOUCHER_MAX_WIRE_BYTES,
+    keccak256_block104, merkle_capacity, merkle_tick_position, MerklePaywordPayer, MerkleTabVoucher,
+    MERKLE_VOUCHER_MAX_WIRE_BYTES,
 };
 use dreggference_wire::tab_voucher::DEFAULT_MAX_STEP_TICKS;
 use dark_pouw::stream_reinspire::ksk_upload_dispute58_root;
@@ -285,12 +286,17 @@ fn client_recourse_gate_refuses_before_any_worker_frame() {
 /// The next `DVCH0002` cold Merkle voucher of `payer`, wire-encoded as the client sends it.
 fn next_channel_voucher(payer: &mut MerklePaywordPayer) -> Vec<u8> {
     let tick = payer.next_tick().unwrap();
+    // The desk and worker require a self-contained voucher on every request. A streaming
+    // tick omits the siblings after the first tick of each chain, so fetch the full path.
+    let segment = payer.segment();
+    let (chain, _) = merkle_tick_position(segment.log2_len, tick.frame.tick);
+    let (depth, path) = payer.chain_path(chain).unwrap();
     let voucher = MerkleTabVoucher::new(
         tick.frame.tab_id,
-        payer.segment().seg_id,
+        segment.seg_id,
         tick.frame.tick,
         tick.frame.preimage,
-        tick.path(),
+        &path[..usize::from(depth)],
     )
     .unwrap();
     let mut wire = [0u8; MERKLE_VOUCHER_MAX_WIRE_BYTES];
@@ -371,14 +377,16 @@ fn pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close() {
     }
     let sp = client.stream_params().unwrap();
     let (lp, _mask) = sp.to_layer_and_mask(false).unwrap();
-    let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
     let signer = SessionSigner::new(channel.to_bytes(), owner_sk.clone());
-    let bind = signer.bind_at("paid", sc.upload(), d.slot()).unwrap();
-    client.stage_ksk_bin(0, "paid", sc.upload(), Some(&bind)).unwrap();
-    let ksk_root = ksk_upload_dispute58_root(sc.upload()).unwrap();
-
     let x: Vec<i8> = (0..DEFAULT_DIM_K).map(|k| (k % 7) as i8 - 3).collect();
-    let query = |seq: u64| {
+    // A secret row can encrypt only once on this layer. Stage all three sessions while
+    // credit remains so the third refusal comes from the query's own payment gate.
+    let prepare = |seq: u64| {
+        let sc = StreamReinsPireClient::new(&lp.params, &lp.seed, 1).unwrap();
+        let sid = format!("paid-{seq}");
+        let bind = signer.bind_at(&sid, sc.upload(), d.slot()).unwrap();
+        client.stage_ksk_bin(0, &sid, sc.upload(), Some(&bind)).unwrap();
+        let ksk_root = ksk_upload_dispute58_root(sc.upload()).unwrap();
         let (query, stream_query, _pending) = sc.encrypt(&lp, &x).unwrap();
         let min_slot = d.slot();
         let qauth = WorkerQueryAuth::sign(
@@ -390,25 +398,23 @@ fn pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close() {
             fee,
             &qauth_sk,
         );
-        client.query_compact_bin(
-            0,
-            &QueryBinReq {
-                tab: channel.to_bytes(),
-                seq,
-                fee,
-                min_slot,
-                m_rows: 1,
-                session_id: Some("paid".into()),
-                qauth: Some(qauth),
-                query,
-            },
-        )
+        QueryBinReq {
+            tab: channel.to_bytes(),
+            seq,
+            fee,
+            min_slot,
+            m_rows: 1,
+            session_id: Some(sid),
+            qauth: Some(qauth),
+            query,
+        }
     };
-    for seq in [1, 2] {
-        query(seq).unwrap_or_else(|e| panic!("prepaid query {seq}: {e}"));
+    let [first, second, third] = [1, 2, 3].map(prepare);
+    for req in [&first, &second] {
+        client.query_compact_bin(0, req).unwrap_or_else(|e| panic!("prepaid query {}: {e}", req.seq));
     }
     // Two answered fees use up two ticks: the third query is refused before it runs.
-    let err = query(3).err().expect("the worker refuses this query").to_string();
+    let err = client.query_compact_bin(0, &third).err().expect("the worker refuses this query").to_string();
     assert!(err.contains("DVCH0002") && err.contains("would be billed"), "{err}");
     let backlog = client.pay_channel_backlog().unwrap();
     assert_eq!((backlog[0].answered_fee, backlog[0].highest_tick), (2 * fee, 2));
@@ -442,6 +448,6 @@ fn pay_channel_vouchers_pay_for_inference_and_the_watcher_settles_on_close() {
     assert_eq!(lamports(&d.operator.pubkey()) + 5_000, payee_before + split.payee);
 
     // A closing channel is settled, not spent: even a covered query is refused.
-    let err = query(3).err().expect("the worker refuses this query").to_string();
+    let err = client.query_compact_bin(0, &third).err().expect("the worker refuses this query").to_string();
     assert!(err.contains("close was requested"), "{err}");
 }
