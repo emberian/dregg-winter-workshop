@@ -6,6 +6,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Cross-runtime test vectors only.
+verification-trace = []
 opcount = ["dsig-field/opcount"]
 # `BinTarget::Conventional128`: a parameter set for size and speed comparisons with systems that
 # use the conventional accounting. It is not a security target of this crate; off by default.

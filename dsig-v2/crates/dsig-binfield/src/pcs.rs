@@ -2939,6 +2939,31 @@ pub fn verify_bound_with_external_pow(
     verify_inner(Binding::InProof(bound), &bound.params, commitment, claims, None, proof, Some(external_pow), FiberWire::Full, t)
 }
 
+/// Cross-runtime test vectors for the most recent successful single-stage
+/// merged verification on this thread. Values are recovered by the verifier.
+#[cfg(feature = "verification-trace")]
+pub mod verification_trace {
+    use super::*;
+    #[derive(Debug)]
+    pub struct Trace {
+        pub state: [u64; 25],
+        pub sigma: BinExt,
+        pub end_state: [u64; 25],
+        pub claim: BinExt,
+        pub low_mle: BinExt,
+        pub folds: Vec<(BinExt, BinExt)>,
+        pub tail: Vec<BinExt>,
+        pub queries: Vec<usize>,
+        pub base_fibers: Vec<GF2_64>,
+    }
+    std::thread_local! {
+        pub(super) static LAST: std::cell::RefCell<Option<Trace>> = const { std::cell::RefCell::new(None) };
+    }
+    pub fn take() -> Option<Trace> {
+        LAST.with(|trace| trace.take())
+    }
+}
+
 fn verify_inner(
     binding: Binding<'_>,
     params: &BinPcsParams,
@@ -3006,6 +3031,8 @@ fn verify_inner(
     // Replay the sum-check: its first `total_folds` rounds draw the fold challenges `(alpha, beta)`,
     // an inner root after every stage but the last, then the final polynomial and the last
     // `final_vars` rounds.
+    #[cfg(feature = "verification-trace")]
+    let state = *t.state();
     let mut claim = sigma;
     let mut r_prime = Vec::with_capacity(params.word_vars);
     let mut fold_challenges = Vec::with_capacity(total_folds);
@@ -3033,6 +3060,8 @@ fn verify_inner(
     let mut final_hyp = proof.final_coeffs[..low].to_vec();
     hypercube_monomial_transform(&mut final_hyp);
     let final_mle = crate::poly::mle_eval(&final_hyp, &r_prime[total_folds..]);
+    #[cfg(feature = "verification-trace")]
+    let end_state = *t.state();
     let frob = RingFrobCoeffs::new(&pows);
     let mut w_eval = BinExt::ZERO;
     for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
@@ -3140,6 +3169,15 @@ fn verify_inner(
         if expected != folded {
             return Err(BinPcsError::FinalPoly);
         }
+    }
+    #[cfg(feature = "verification-trace")]
+    if n_stages == 1 {
+        verification_trace::LAST.with(|v| v.replace(Some(verification_trace::Trace {
+            state, sigma, end_state, claim, low_mle: final_mle,
+            folds: fold_challenges, tail: r_prime[total_folds..].to_vec(),
+            queries: fibers.stages[0].queries.clone(),
+            base_fibers: proof.openings[0].base_fibers.clone(),
+        })));
     }
     Ok(())
 }

@@ -1,7 +1,7 @@
 //! Native hiding proof of the depth-16 EVM JoinSplit relation.
 //! The EVM vault cannot consume this binary-field proof directly.
 use crate::pool5_joinsplit_evm::{
-    pool5_js_evm_ports, Pool5JoinSplitEvmPublic as Public, Pool5JoinSplitEvmWitness as Witness, POOL5_JS_EVM_PORT_WORDS,
+    pool5_js_evm_ports, pool5_js_evm_quarter_ports, POOL5_JS_EVM_QUARTER_WORDS, Pool5JoinSplitEvmPublic as Public, Pool5JoinSplitEvmWitness as Witness, POOL5_JS_EVM_PORT_WORDS,
 };
 use dsig_binfield::BinPcsParams;
 use dsig_binfield::{
@@ -11,7 +11,7 @@ use dsig_binfield::{
 use dsig_field::{keccak::keccak256, rng::XofRng};
 use dsig_slab::{
     hidden::{Coprocessor, HiddenProof},
-    keccak_in_place::{CheckpointPort, KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort},
+    keccak_in_place::{CheckpointPort, QuarterPort, KeccakInPlaceCo, KeccakInPlaceProof, PermHost, PermPort},
     slab_circuit::{LoadedSlabCircuit, SlabCircuitPlan},
     wiring::WiringProof,
     word_ops::WordAndProof,
@@ -27,13 +27,22 @@ pub enum Schedule {
     #[default]
     Fast,
     Small,
+    /// Same opening as Small, with six-round permutation checkpoints.
+    Quarter,
 }
 
 impl Schedule {
+    fn tag(self) -> &'static [u8] {
+        match self {
+            Self::Fast | Self::Small => b"JSPF",
+            Self::Quarter => b"JSPQ",
+        }
+    }
+
     fn params(self) -> Option<BinPcsParams> {
         match self {
             Self::Fast => None,
-            Self::Small => Some(
+            Self::Small | Self::Quarter => Some(
                 BinPcsParams::new_with_schedule(20, 9, vec![6], 8, dsig_slab::zk::uniform_target(PROFILE), 18)
                     .expect("pinned PCS schedule"),
             ),
@@ -43,7 +52,7 @@ impl Schedule {
     fn wire(self) -> dsig_binfield::pcs::FiberWire {
         match self {
             Self::Fast => dsig_binfield::pcs::FiberWire::Full,
-            Self::Small => dsig_binfield::pcs::FiberWire::Reduced,
+            Self::Small | Self::Quarter => dsig_binfield::pcs::FiberWire::Reduced,
         }
     }
 
@@ -51,6 +60,7 @@ impl Schedule {
         match self {
             Self::Fast => DOMAIN,
             Self::Small => b"DRGPOOL5/EVM/PORTS/d16/small/v1",
+            Self::Quarter => b"DRGPOOL5/EVM/PORTS/d16/quarter/v1",
         }
     }
 }
@@ -60,57 +70,74 @@ const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 
 struct Relation {
     circuit: LoadedSlabCircuit,
-    ports: Vec<CheckpointPort>,
+    ports: Vec<QuarterPort>,
+    quarter: bool,
     digest: [u8; 32],
 }
 
 impl Relation {
     // Verifier-owned Lean artifact. No port addresses come from the proof.
-    fn load() -> Self {
-        let raw = pool5_js_evm_ports();
-        let mut bytes = raw.strip_prefix(b"JSP1").expect("Lean JSP1");
+    fn load(schedule: Schedule) -> Self {
+        let quarter = matches!(schedule, Schedule::Quarter);
+        let (raw, magic, words) = if quarter {
+            (pool5_js_evm_quarter_ports(), b"JSP2", POOL5_JS_EVM_QUARTER_WORDS)
+        } else {
+            (pool5_js_evm_ports(), b"JSP1", POOL5_JS_EVM_PORT_WORDS)
+        };
+        let mut bytes = raw.strip_prefix(magic).expect("Lean port version");
         let mut state = || -> [usize; 25] {
             std::array::from_fn(|_| {
                 let (index, rest) = bytes.split_at(4);
                 bytes = rest;
                 let word = u32::from_le_bytes(index.try_into().unwrap()) as usize;
-                assert!(word < POOL5_JS_EVM_PORT_WORDS);
+                assert!(word < words);
                 word
             })
         };
         let ports = (0..48)
             .map(|i| {
                 let in_words = state().to_vec();
-                let midpoint = (i < 42).then(&mut state);
+                let segments = (if i < 42 { 2 } else { 1 }) * (if quarter { 2 } else { 1 });
+                let checkpoints = (1..segments).map(|_| state()).collect();
                 let out_words = state().to_vec();
-                CheckpointPort {
+                QuarterPort {
                     port: PermPort { in_words, out_words },
-                    midpoint,
+                    checkpoints,
                 }
             })
             .collect();
         let circuit = LoadedSlabCircuit::from_slbc_bytes(bytes).expect("Lean JoinSplit SLBC");
         assert!(circuit.is_word_and_only());
-        assert_eq!(circuit.num_words(), POOL5_JS_EVM_PORT_WORDS);
+        assert_eq!(circuit.num_words(), words);
         assert!(circuit.pub_io_words().iter().copied().eq(0..44));
         Self {
             circuit,
             ports,
+            quarter,
             digest: keccak256(raw),
         }
     }
 
     fn plan(&self, public: &Public) -> (SlabCircuitPlan<'_>, KeccakInPlaceCo, Vec<u8>) {
         let io = public.public_words();
-        let plan = self.circuit.build_plan(&io).expect("pinned circuit");
+        let plan = if self.quarter {
+            self.circuit.build_tiled_plan(&io)
+        } else {
+            self.circuit.build_plan(&io)
+        }.expect("pinned circuit");
         assert!(plan.mul_co.is_none() && plan.shout_cos.is_empty());
-        let host = PermHost {
-            seg: SegId(0),
-            lane_vars: 0,
-            stride_vars: 18,
-            ports: self.ports.clone(),
-        };
-        let co = KeccakInPlaceCo::checkpointed_compact(&plan.layout, vec![host]).expect("pinned port layout");
+        let co = if self.quarter {
+            KeccakInPlaceCo::quarter(&plan.layout, vec![PermHost {
+                seg: SegId(0), lane_vars: 0, stride_vars: 19, ports: self.ports.clone(),
+            }])
+        } else {
+            let ports = self.ports.iter().map(|p| CheckpointPort {
+                port: p.port.clone(), midpoint: p.checkpoints.first().copied(),
+            }).collect();
+            KeccakInPlaceCo::checkpointed_compact(&plan.layout, vec![PermHost {
+                seg: SegId(0), lane_vars: 0, stride_vars: 18, ports,
+            }])
+        }.expect("pinned port layout");
         let context = [self.digest, public.vault_spend_digest()].concat();
         let statement = self.circuit.statement_bytes(&io, &context);
         (plan, co, statement)
@@ -129,12 +156,15 @@ pub fn prove_with_entropy(witness: &Witness, schedule: Schedule, seed: [u8; 32])
 }
 
 fn prove_with_rng(witness: &Witness, schedule: Schedule, rng: &mut XofRng) -> Result<(Public, Vec<u8>), String> {
-    let (public, _, table) = witness.build_port_trace().map_err(|e| format!("{e:?}"))?;
+    let (public, _, table) = match schedule {
+        Schedule::Quarter => witness.build_quarter_trace(),
+        _ => witness.build_port_trace(),
+    }.map_err(|e| format!("{e:?}"))?;
     Ok((public, prove_table(&public, &table, schedule, rng)?))
 }
 
 fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut XofRng) -> Result<Vec<u8>, String> {
-    let relation = Relation::load();
+    let relation = Relation::load(schedule);
     relation
         .circuit
         .check_witness(&public.public_words(), table)
@@ -171,7 +201,7 @@ fn prove_table(public: &Public, table: &[u64], schedule: Schedule, rng: &mut Xof
             Err(e) => return Err(format!("opening: {e:?}")),
         };
         let mut w = Writer::new();
-        w.tag(b"JSPF");
+        w.tag(schedule.tag());
         rows.write_with(&mut w, &rows.inner().to_bytes());
         wiring.write_with(&mut w, &wiring.inner().to_bytes());
         hash.write_with(&mut w, &hash.inner().to_bytes());
@@ -197,17 +227,18 @@ fn verify_inner(public: &Public, bytes: &[u8], schedule: Schedule) -> Option<()>
         > match schedule {
             Schedule::Fast => 256 * 1024,
             Schedule::Small => 108_040,
+            Schedule::Quarter => 96_200,
         }
     {
         return None;
     }
     let mut r = Reader::new(bytes);
-    r.tag(b"JSPF")?;
+    r.tag(schedule.tag())?;
     let rows = HiddenProof::read_with(&mut r, WordAndProof::from_bytes)?;
     let wiring = HiddenProof::read_with(&mut r, WiringProof::from_bytes)?;
     let hash = HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes)?;
     let opening = ZkUniformOpening::from_bytes(r.rest())?;
-    let relation = Relation::load();
+    let relation = Relation::load(schedule);
     let (plan, co, statement) = relation.plan(public);
     let mut shapes = plan.shapes();
     shapes.push(co.hidden_shape(&plan.layout).mask_shape());
@@ -239,7 +270,7 @@ mod tests {
     use dsig_slab::zk::{resolve_uniform_plan, uniform_target};
     use std::time::Instant;
 
-    fn fixture(fee: u128, withdrawal: u128) -> Witness {
+    pub(super) fn fixture(fee: u128, withdrawal: u128) -> Witness {
         let key = [1; 32];
         let policy = [2; 32];
         let owner = pool5_owner_root(&pool5_pk_prf(&key), &policy);
@@ -282,7 +313,7 @@ mod tests {
         let start = Instant::now();
         assert!(verify(&public, &bytes));
         let verify_time = start.elapsed();
-        let rel = Relation::load();
+        let rel = Relation::load(Schedule::Fast);
         let (plan, co, _) = rel.plan(&public);
         let mut slots: Vec<_> = plan.hidden_shapes().iter().map(|s| s.slots()).collect();
         slots.push(co.hidden_shape(&plan.layout).slots());
@@ -330,7 +361,7 @@ mod tests {
             assert!(!verify(&other, &bytes));
         }
         // A midpoint is invisible to the ordinary glue rows.
-        table[rel.ports[0].midpoint.unwrap()[0]] ^= 1;
+        table[rel.ports[0].checkpoints[0][0]] ^= 1;
         rel.circuit.check_witness(&public.public_words(), &table).unwrap();
         if let Ok(bad) = prove_table(&public, &table, Schedule::Fast, &mut rng) {
             assert!(!verify(&public, &bad));
@@ -345,20 +376,136 @@ mod tests {
     }
     #[test]
     fn small_opening() {
+        opening_bill(Schedule::Small, 108_040);
+    }
+
+    #[test]
+    fn quarter_opening() {
+        opening_bill(Schedule::Quarter, 96_200);
+    }
+
+    #[test]
+    fn quarter_checkpoint_binds_hidden_witness() {
+        let (public, _, mut table) = fixture(5, 895).build_quarter_trace().unwrap();
+        let rel = Relation::load(Schedule::Quarter);
+        let mut rng = XofRng::from_seed([24; 32]);
+        for (port, checkpoint) in [(0, 0), (41, 2), (47, 0)] {
+            let word = rel.ports[port].checkpoints[checkpoint][0];
+            assert!(word >= POOL5_JS_EVM_PORT_WORDS);
+            table[word] ^= 1;
+            rel.circuit.check_witness(&public.public_words(), &table).unwrap();
+            if let Ok(proof) = prove_table(&public, &table, Schedule::Quarter, &mut rng) {
+                assert!(!verify_with_schedule(&public, &proof, Schedule::Quarter));
+            }
+            table[word] ^= 1;
+        }
+    }
+
+    /// Counterfactual hash cost only. Keep the real path shape, leaf data
+    /// and sibling byte strings fixed, and recompute a *different* root.
+    #[cfg(feature = "evm-fixtures")]
+    fn pair_hash_root(tree: &[u8]) -> [u8; 48] {
+        use std::collections::BTreeMap;
+        fn hash(level: u8, index: usize, data: &[u8]) -> [u8; 48] {
+            let mut preimage = vec![0; 32]; // tree 0
+            preimage[22] = level;
+            preimage[23..31].copy_from_slice(&(index as u64).to_be_bytes());
+            preimage.extend_from_slice(data);
+            let mut out = [0; 48];
+            out[..32].copy_from_slice(&keccak256(&preimage));
+            preimage[31] = 1;
+            out[32..].copy_from_slice(&keccak256(&preimage)[..16]);
+            out
+        }
+        let count = tree[79] as usize;
+        let (records, siblings) = tree[80..].split_at(count * 544);
+        let mut siblings = siblings.chunks_exact(48);
+        let mut nodes = BTreeMap::new();
+        for leaf in records.chunks_exact(544) {
+            let index = u64::from_be_bytes(leaf[24..32].try_into().unwrap()) as usize;
+            nodes.insert(index, hash(0, index, &leaf[32..]));
+        }
+        for level in 1..=17 {
+            let mut next = BTreeMap::new();
+            while let Some((index, child)) = nodes.pop_first() {
+                let sibling = nodes.remove(&(index ^ 1)).unwrap_or_else(|| siblings.next().unwrap().try_into().unwrap());
+                let ordered = if index % 2 == 0 { [child, sibling] } else { [sibling, child] };
+                next.insert(index / 2, hash(level, index / 2, &ordered.concat()));
+            }
+            nodes = next;
+        }
+        assert!(siblings.next().is_none() && siblings.remainder().is_empty());
+        assert_eq!(nodes.len(), 1);
+        nodes[&0]
+    }
+
+    #[cfg(feature = "evm-fixtures")]
+    fn write_vectors(dir: &std::path::Path, bytes: &[u8], statement: &[u8]) {
+        let v = dsig_binfield::pcs::verification_trace::take().unwrap();
+        let opening = ZkUniformOpening::from_bytes(&bytes[21_672..]).unwrap();
+        let pcs = opening.pcs.to_bytes();
+        let start = 8 + opening.pcs.lane_evals.len() * 64 * 40;
+        let mut terminal = Writer::new();
+        for x in v.state { terminal.word(x); }
+        terminal.ext(v.sigma);
+        terminal.part(&pcs[start..start + 11_912]);
+        for x in v.end_state { terminal.word(x); }
+        terminal.exts(&[v.claim, v.low_mle]);
+        for (alpha, beta) in v.folds { terminal.exts(&[alpha, beta]); }
+        terminal.exts(&v.tail);
+        assert_eq!(terminal.len(), 13_232);
+        let mut tree = Writer::new();
+        let uint = |n: usize| { let mut b = [0; 32]; b[24..].copy_from_slice(&(n as u64).to_be_bytes()); b };
+        tree.digest(&opening.commitment.root);
+        tree.part(&uint(v.queries.len()));
+        assert_eq!(v.base_fibers.len(), v.queries.len() * 64);
+        for (index, fiber) in v.queries.iter().zip(v.base_fibers.chunks_exact(64)) {
+            tree.part(&uint(*index));
+            tree.gf64s(fiber);
+        }
+        tree.digests(&opening.pcs.openings[0].siblings);
+        std::fs::create_dir_all(dir.join("binpcs")).unwrap();
+        std::fs::write(dir.join("binpcs/jsp2.bin"), terminal.finish()).unwrap();
+        let tree = tree.finish();
+        std::fs::write(dir.join("jsp2-pair-root.bin"), pair_hash_root(&tree)).unwrap();
+        std::fs::write(dir.join("jsp2-tree.bin"), tree).unwrap();
+        std::fs::write(dir.join("jsp2-proof.bin"), bytes).unwrap();
+        std::fs::write(dir.join("jsp2-statement.bin"), statement).unwrap();
+    }
+
+    fn opening_bill(schedule: Schedule, expected_max: usize) {
         let witness = fixture(0, 0);
         let mut rng = XofRng::from_seed([23; 32]);
         let start = Instant::now();
-        let (public, bytes) = prove_with_rng(&witness, Schedule::Small, &mut rng).unwrap();
+        let (public, bytes) = prove_with_rng(&witness, schedule, &mut rng).unwrap();
         let elapsed = start.elapsed();
         let start = Instant::now();
-        assert!(verify_with_schedule(&public, &bytes, Schedule::Small));
+        assert!(verify_with_schedule(&public, &bytes, schedule));
         println!(
-            "small proof={} prove={elapsed:?} verify={:?}",
+            "{schedule:?} proof={} prove={elapsed:?} verify={:?}",
             bytes.len(),
             start.elapsed()
         );
+        if matches!(schedule, Schedule::Quarter) {
+            assert!(!verify_with_schedule(&public, &bytes, Schedule::Small));
+            assert!(!verify_with_schedule(&public, &bytes[..bytes.len()-1], schedule));
+            let mut other = public;
+            other.memo_hash[0] ^= 1;
+            assert!(!verify_with_schedule(&other, &bytes, schedule));
+            let rel = Relation::load(schedule);
+            let (plan, co, statement) = rel.plan(&public);
+            let mut slots: Vec<_> = plan.hidden_shapes().iter().map(|s| s.slots()).collect();
+            slots.push(co.hidden_shape(&plan.layout).slots());
+            println!("slots={slots:?}");
+            assert_eq!(slots, [99, 40, 399]);
+            #[cfg(feature = "evm-fixtures")]
+            if let Some(dir) = std::env::var_os("JSP2_FIXTURES") {
+                write_vectors(std::path::Path::new(&dir), &bytes, &statement);
+            }
+            assert!(statement.ends_with(&public.vault_spend_digest()));
+        }
         let mut r = Reader::new(&bytes);
-        r.tag(b"JSPF").unwrap();
+        r.tag(schedule.tag()).unwrap();
         HiddenProof::read_with(&mut r, WordAndProof::from_bytes).unwrap();
         HiddenProof::read_with(&mut r, WiringProof::from_bytes).unwrap();
         HiddenProof::read_with(&mut r, KeccakInPlaceProof::from_bytes).unwrap();
@@ -381,18 +528,24 @@ mod tests {
         let mut call = keccak256(b"spendPrivate((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32),bytes)")[..4].to_vec();
         assert_eq!(call, [0x5d, 0xb4, 0x5e, 0x00]);
         call.extend(public.fields()[1..].concat());
-        for value in [352, bytes.len()] {
+        // JSP2 statement front reconstructs the full transcript from 11
+        // repeated words. Keep the historical JSP1 raw wire for comparison.
+        let envelope = match schedule {
+            Schedule::Quarter => [public.fields().concat(), bytes.clone()].concat(),
+            _ => bytes.clone(),
+        };
+        for value in [352, envelope.len()] {
             call.extend([0; 24]);
             call.extend((value as u64).to_be_bytes());
         }
-        call.extend_from_slice(&bytes);
-        call.resize(388 + bytes.len().next_multiple_of(32), 0);
+        call.extend_from_slice(&envelope);
+        call.resize(388 + envelope.len().next_multiple_of(32), 0);
         let tokens = call.iter().map(|b| if *b == 0 { 1 } else { 4 }).sum::<usize>();
         println!("spendPrivate bytes={} intrinsic={} floor={}", call.len(), 21_000 + 4 * tokens, 21_000 + 10 * tokens);
         assert!(call.len() <= 108_452);
-        assert_eq!(max, 108_040);
+        assert_eq!(max, expected_max);
         assert!(bytes.len() <= max);
-        let params = Schedule::Small.params().unwrap();
+        let params = schedule.params().unwrap();
         assert_eq!(
             (params.agreement, params.mca_m, params.mca_d, params.queries),
             (48729, 4117, 634547, 58)
@@ -400,3 +553,7 @@ mod tests {
         assert!(!verify(&public, &bytes));
     }
 }
+
+#[cfg(all(test, feature = "evm-whir-fixtures"))]
+#[path = "jsp2_whir.rs"]
+mod jsp2_whir;
