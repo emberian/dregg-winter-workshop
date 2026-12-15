@@ -113,15 +113,18 @@ actual reserved layout at 21 and 22 bit variables, with 23 as the
 existing fallback. The 21-bit case can fail even when raw data fits.
 
 For the separate theorem, [R4](../../panzk/lean/PanZk/ZkLean/SemVmBook.lean#L1083-L1150)
-currently executes 31 expression nodes plus one level and one export.
+originally executed 31 expression nodes plus one level and one export.
 A cap of 30 + 2 drops a required node. Instead skip a recursive child
 when its base index is at least the checked count and the table is
 **not** the port tree. Such a child certifies no entries and its result
 is unused. Preserve the port tree's padded hash semantics. The ten
 expressions omit subtrees [10,12) and [12,16), saving 3 + 7 calls.
-This gives 23 activations, padded to 32. At the old width the saving
-would be 10,976 words. Recompile and measure the changed gate count,
-book digest, pointer tables and actual width before crediting it.
+The updated Lean book and evaluation proof implement this rule. R4 now
+has 23 activations padded to 32 at width 347, giving 11,104 words versus
+21,952 previously. The region saves 10,848 words. Both pinned book checks
+passed. The Standard128 RV64 mmap fixture measured 977,376 proof-part bytes,
+682,832 in openings, in one run. R4 word savings do not directly predict
+serialized size. The existing embedded book and digest are compile inputs.
 
 For the first experiment change only the snapshot mode and hash host,
 keep the theorem separate, and verify the [ordered join](rv64-ordered-events.md).
