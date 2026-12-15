@@ -23,6 +23,10 @@
 //!    vs `7` byte-primes for `INT8` at `K = 17,408`) and `C_{127}^{(7)}` `TM-HSS` zero-mul local
 //!    share arithmetic across all 48 Gated-DeltaNet layers.
 
+mod checkpoint;
+mod rotations;
+const _: () = assert!(rotations::N == IDX71 && rotations::P == dsig_field::fp::P);
+
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -211,6 +215,64 @@ pub fn commit_ternary_packed(
     tile: &PackedTernaryTile,
     blinder_seed: [u8; 32],
 ) -> (AkitaProverState, TernaryCommitStats) {
+    commit_tile::<true>(params, tile.clone(), blinder_seed)
+}
+
+/// Immutable point-opening cache for public ternary weights. Keep the signed
+/// bitplanes, root and reduction witnesses, never a second dense trit image.
+/// The inner state is private: APIs for arbitrary dense linear forms require
+/// a full witness and must not receive this representation.
+pub struct CompactTernaryState(AkitaProverState);
+
+fn validate_tile(params: &AkitaParams, tile: &PackedTernaryTile) -> bool {
+    let s = &params.shape;
+    s.num_vars >= 10 && s.supports(ColumnKind::Ternary) && s.mask_counts == 0
+        && tile.num_rings_padded == s.num_rings() && tile.pos_words.len() == s.num_rings()
+        && tile.neg_words.len() == s.num_rings()
+        && tile.rows.checked_mul(tile.cols).is_some_and(|n| n > 0 && n <= s.num_scalars())
+        && tile.pos_words.iter().zip(&tile.neg_words).all(|(p, n)| p & n == 0)
+}
+
+impl CompactTernaryState {
+    pub fn commit(
+        params: &AkitaParams,
+        tile: PackedTernaryTile,
+        blinder_seed: [u8; 32],
+    ) -> Option<Self> {
+        if !validate_tile(params, &tile) {
+            return None;
+        }
+        let (state, _) = commit_tile::<false>(params, tile, blinder_seed);
+        Some(Self(state))
+    }
+
+    pub fn root(&self) -> &AkitaCommitment {
+        &self.0.root
+    }
+
+    pub fn open(
+        &self,
+        params: &AkitaParams,
+        point: &[Ext5],
+        tr: &mut Transcript,
+    ) -> Result<(Ext5, AkitaProof), crate::jl::ProveError> {
+        prove_open(params, &self.0, point, tr)
+    }
+
+    /// Live vector payload, excluding public parameters, capacities and allocator metadata.
+    pub fn payload_bytes(&self) -> usize {
+        let PackedWitness::Ternary { pos, neg } = &self.0.packed else { unreachable!() };
+        akita_prover_state_bytes(&self.0)
+            + core::mem::size_of_val(pos.as_slice()) + core::mem::size_of_val(neg.as_slice())
+            + core::mem::size_of_val(self.0.root.0.as_slice())
+    }
+}
+
+fn commit_tile<const DENSE: bool>(
+    params: &AkitaParams,
+    tile: PackedTernaryTile,
+    blinder_seed: [u8; 32],
+) -> (AkitaProverState, TernaryCommitStats) {
     let shape = params.shape;
     assert_eq!(tile.num_rings_padded, shape.num_rings());
     assert_eq!(shape.mask_counts, 0);
@@ -220,6 +282,15 @@ pub fn commit_ternary_packed(
     let neg_one_fp = fp_from_signed(-1);
 
     let rows: Vec<(Vec<Ring71Coeff>, Vec<Ring71Coeff>, usize, usize)> = par::map_range(m_rows, 1, |row| {
+        if !DENSE {
+            let range = row * n_col..(row + 1) * n_col;
+            let (sums, adds, subs) = rotations::accumulate(
+                &params.a_double, &tile.pos_words[range.clone()], &tile.neg_words[range],
+            );
+            let t1 = sums.into_iter().map(|s| reduce_cyclic(&s.map(Fp::new))).collect();
+            return (Vec::new(), t1, adds, subs);
+        }
+        // Keep the dense audit path as an independent wide-accumulator control.
         let mut pos = vec![[0u128; IDX71]; kappa_1];
         let mut neg = vec![[0u128; IDX71]; kappa_1];
         let mut limbs = vec![Ring71Coeff::ZERO; n_col];
@@ -273,19 +344,19 @@ pub fn commit_ternary_packed(
         (limbs, t1, p_adds, n_subs)
     });
 
-    let mut leaf_limbs = Vec::with_capacity(m_rows);
+    let mut leaf_limbs = if DENSE { Vec::with_capacity(m_rows) } else { Vec::new() };
     let mut tier1 = Vec::with_capacity(m_rows);
     let mut pos_adds = 0usize;
     let mut neg_subs = 0usize;
     for (l, c, pa, ns) in rows {
-        leaf_limbs.push(l);
+        if DENSE { leaf_limbs.push(l); }
         tier1.push(c);
         pos_adds += pa;
         neg_subs += ns;
     }
 
     let n_scalars = shape.num_scalars();
-    let evals: Vec<Fp> = par::map_range(n_scalars, 8192, |idx| {
+    let evals: Vec<Fp> = if DENSE { par::map_range(n_scalars, 8192, |idx| {
         let w = idx >> 6;
         let b = idx & 63;
         if ((tile.pos_words[w] >> b) & 1) == 1 {
@@ -295,13 +366,13 @@ pub fn commit_ternary_packed(
         } else {
             Fp::ZERO
         }
-    });
+    }) } else { Vec::new() };
 
-    let state = finish_root(
+    let mut state = finish_root(
         params,
         ColumnKind::Ternary,
         evals,
-        PackedWitness::Ternary { pos: tile.pos_words.clone(), neg: tile.neg_words.clone() },
+        PackedWitness::Ternary { pos: tile.pos_words, neg: tile.neg_words },
         leaf_limbs,
         tier1,
         Vec::new(),
@@ -309,6 +380,8 @@ pub fn commit_ternary_packed(
         0,
         pos_adds + neg_subs,
     );
+    // g_t already contains the decomposition needed by the opening.
+    if !DENSE { state.tier1 = Vec::new(); }
     let prover_state_bytes = akita_prover_state_bytes(&state);
     let active_entries = tile.rows * tile.cols;
     let stats = TernaryCommitStats {
