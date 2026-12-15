@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Two producers and an independent verifier for registered word transitions."""
 import argparse
+from contextlib import contextmanager
+import select
 import os
 from pathlib import Path
 import subprocess
@@ -15,9 +17,49 @@ def state_arg(s):
     return ",".join(map(str, s))
 
 
+@contextmanager
+def running_node(binary, journal, env):
+    """Stop the local test daemon without a graceful shutdown."""
+    proc = subprocess.Popen([binary, "--listen", "127.0.0.1:0", "--state-file", journal],
+                            env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        if not select.select([proc.stdout], [], [], 30)[0]:
+            raise RuntimeError("local daemon did not become ready")
+        line = proc.stdout.readline()
+        if not line.startswith("panzk-spined: serving 127.0.0.1:"):
+            raise RuntimeError(f"daemon startup failed {line!r}")
+        yield line.split()[2]
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait()
+
+
+def publish_and_reopen(binary, journal, env, state, count, advice, receipt):
+    size = journal.stat().st_size
+    with running_node(binary, journal, env) as addr:
+        submit = [binary, "submit-transition", "--connect", addr, "--steps", str(count),
+                  "--end", state_arg(state), "--advice", advice, "--receipt", receipt]
+        subprocess.run(submit, env=env, check=True)
+        accepted = journal.stat().st_size
+        subprocess.run(submit, env=env, check=True, stdout=subprocess.DEVNULL)
+        if journal.stat().st_size != accepted:
+            raise RuntimeError("duplicate submission consumed a frame")
+    expected = receipt.read_bytes()
+    receipt.unlink()
+    advice.unlink()
+    with running_node(binary, journal, env) as addr:
+        subprocess.run([binary, "export-transition", "--connect", addr, "--out", receipt],
+                       env=env, check=True)
+    if receipt.read_bytes() != expected:
+        raise RuntimeError("reopened proof differs from submission")
+    print(f"Durable journal growth {accepted-size} bytes, receipt recovered after exit.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, help="prebuilt recursive_transition example")
+    parser.add_argument("--spined", type=Path, help="submit and recover each receipt with this panzk-spined binary")
     parser.add_argument("--lanes", type=int, default=64, choices=range(1, 65), metavar="1..64")
     parser.add_argument("--program", choices=["mixer", "store"], default="mixer")
     args = parser.parse_args()
@@ -41,6 +83,16 @@ def main():
             result.check_returncode()
 
     with TemporaryDirectory(prefix="sheetpan-") as run:
+        journal = Path(run) / "journal"
+        if args.spined:
+            args.spined = args.spined.resolve()
+            subprocess.run([args.spined, "init", "--state-file", journal,
+                            "--chain-id", "53" * 32, "--controller", "1",
+                            "--nft-depth", "6", "--tct-log2-capacity", "8",
+                            "--transition-wprg", PROGRAMS / f"transition_{args.program}.wprg",
+                            "--transition-initial", state_arg(INITIAL),
+                            "--transition-lanes", str(args.lanes), "--transition-advice", "8"],
+                           env=env, check=True)
         state = INITIAL
         prior = []
         for block in range(2):
@@ -63,6 +115,10 @@ def main():
             witness.unlink()
             for old in prior:
                 old.unlink()
+            if args.spined:
+                advice = Path(run) / "advice"
+                advice.write_text(" ".join(row.split()[-1] for row in rows))
+                publish_and_reopen(args.spined, journal, env, state, count, advice, receipt)
             prior = [receipt]
         invoke(args.program, count, state, "verify", receipt)
         other = "store" if args.program == "mixer" else "mixer"

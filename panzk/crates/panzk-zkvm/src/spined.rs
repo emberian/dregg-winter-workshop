@@ -24,6 +24,14 @@
 //! | `16`   | `QUERY_OPERATOR_BOND`: account id         | [`OperatorBond`], if bonded  |
 //! | `17`   | `SUBMIT_SHEETPAN_CHECKPOINT`: `SSC1` proof of the last block's nullifier insertion | empty |
 //! | `18`   | `EXPORT_SHEETPAN_TIP`                     | [`SheetpanTipExport`]        |
+//! | `19`   | `SUBMIT_TRANSITION`: next count, state, public advice, SSP1 | empty |
+//! | `20`   | `EXPORT_TRANSITION`                       | optional [`TransitionTip`] |
+//!
+//! A registered transition has an independent application tip. The daemon
+//! checks the next public advice against its local state and the cumulative
+//! proof against genesis. Compact journal records and two alternating proof
+//! files preserve the latest receipt across restarts. This stream grants no
+//! vault or checkpoint authority.
 //!
 //! `SUBMIT_TURN` takes every [`HostOp`] under a clear delegation chain or a capability slot,
 //! including discharges carrying canonical zkTLS transcripts. Opcodes 6–8 carry the bounded
@@ -100,6 +108,8 @@ use crate::spine_sheetpan::{
 };
 
 mod snapshot;
+mod transition;
+pub use transition::{TransitionRegistration, TransitionTip};
 
 /// First eight bytes of a state file this daemon creates.
 pub const JOURNAL_MAGIC: &[u8; 8] = b"DRGSPNJ2";
@@ -140,6 +150,8 @@ pub const OP_SUBMIT_SCAN_SLASH: u8 = 15;
 pub const OP_QUERY_OPERATOR_BOND: u8 = 16;
 pub const OP_SUBMIT_SHEETPAN_CHECKPOINT: u8 = 17;
 pub const OP_EXPORT_SHEETPAN_TIP: u8 = 18;
+pub const OP_SUBMIT_TRANSITION: u8 = 19;
+pub const OP_EXPORT_TRANSITION: u8 = 20;
 
 const STATUS_OK: u8 = 0;
 const STATUS_ERR: u8 = 1;
@@ -1035,6 +1047,8 @@ pub struct SpinedGenesisWorker {
 /// [`BinZkProfile::Standard128`] over [`ZkPcsMode::Uniform`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpinedGenesis {
+    /// Optional public, permissionless WPRG application selected at node creation.
+    pub transition: Option<TransitionRegistration>,
     pub chain_id: [u8; 32],
     pub weight_registry_root: [u8; 32],
     /// Controller of the meta class: the principal that may register bushels.
@@ -1078,6 +1092,7 @@ impl SpinedGenesis {
     pub fn new(chain_id: [u8; 32], controller: PrincipalId) -> Self {
         Self {
             chain_id,
+            transition: None,
             weight_registry_root: [0u8; 32],
             controller,
             meta_floor_spec: [0u8; 50],
@@ -1180,6 +1195,9 @@ impl SpinedGenesis {
         ] {
             put_u64(&mut out, w);
         }
+        if let Some(config) = &self.transition {
+            config.put(&mut out);
+        }
         out
     }
 
@@ -1241,6 +1259,7 @@ impl SpinedGenesis {
             asert_halflife_ms: d.u64()?,
             asert_min_target: d.u64()?,
             asert_max_target: d.u64()?,
+            transition: if d.remaining() == 0 { None } else { Some(TransitionRegistration::get(&mut d)?) },
         };
         d.end()?;
         Ok(genesis)
@@ -1639,6 +1658,7 @@ impl ApplyTestGate {
 /// A spine host and the state file it is a replay of, shared by independent connection workers.
 #[derive(Clone)]
 pub struct Spined {
+    transition: Arc<Mutex<Option<transition::Stream>>>,
     state: Arc<Mutex<SpinedState>>,
     #[cfg(test)]
     test_apply_gate: Option<Arc<ApplyTestGate>>,
@@ -1653,6 +1673,10 @@ impl Spined {
     /// does not build.
     pub fn create(path: &Path, genesis: &SpinedGenesis) -> Result<(), SpinedError> {
         let _ = genesis.build_host()?;
+        if let Some(config) = &genesis.transition {
+            config.compile()?;
+            transition::check_empty_paths(path)?;
+        }
         let (frame, _) = journal_frame(JournalFormat::Tagged, &[0u8; JOURNAL_TAG_BYTES], &genesis.to_bytes())?;
         let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
         file.write_all(JOURNAL_MAGIC)?;
@@ -1705,7 +1729,9 @@ impl Spined {
             at = end;
         }
         let (genesis, _) = frames.split_first().ok_or(SpinedError::Malformed("state file has no genesis"))?;
-        let base = SpinedGenesis::from_bytes(genesis)?.build_host()?;
+        let config = SpinedGenesis::from_bytes(genesis)?;
+        let base = config.build_host()?;
+        let transition = transition::Stream::restore(path, config.transition, &frames[1..])?;
         let loaded = match snapshot::read(path, &base, &heads) {
             Ok(loaded) => loaded,
             Err(SpinedError::Malformed(_) | SpinedError::Unencodable(_)) => None,
@@ -1720,6 +1746,9 @@ impl Spined {
         };
         let replayed_frames = frames.len() - replay_from;
         for turn in &frames[replay_from..] {
+            if turn.first() == Some(&OP_SUBMIT_TRANSITION) {
+                continue; // Restored separately across snapshot boundaries.
+            }
             // A journaled request that the host could not carry out changed nothing then and
             // changes nothing now.
             if catch_unwind(AssertUnwindSafe(|| apply(&mut host, turn))).is_err() {
@@ -1742,6 +1771,7 @@ impl Spined {
             sheetpan_tip: None,
         };
         let spined = Self {
+            transition: Arc::new(Mutex::new(transition)),
             state: Arc::new(Mutex::new(state)),
             #[cfg(test)]
             test_apply_gate: None,
@@ -1852,6 +1882,9 @@ impl Spined {
     /// Handle exactly one decoded request. Mutations and sheetpan proofs are verified outside
     /// the shared host/journal lock; queries take it only for their read.
     pub fn handle(&self, request: &[u8]) -> io::Result<Vec<u8>> {
+        if matches!(request.first(), Some(&OP_SUBMIT_TRANSITION | &OP_EXPORT_TRANSITION)) {
+            return self.handle_transition(request);
+        }
         if request.first() == Some(&OP_SUBMIT_SHEETPAN_CHECKPOINT) {
             return Ok(self.submit_sheetpan_checkpoint(&request[1..]));
         }

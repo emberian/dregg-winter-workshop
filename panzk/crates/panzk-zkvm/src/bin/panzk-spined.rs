@@ -7,11 +7,12 @@
 //! ```
 
 use std::net::TcpListener;
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use dreggference_wire::mldsa44::MLDSA44_PK_LEN;
-use panzk_zkvm::spined::{Spined, SpinedGenesis};
+use panzk_zkvm::spined::{SpineRpcClient, Spined, SpinedGenesis, TransitionRegistration};
 
 const USAGE: &str = "\
 panzk-spined init --state-file PATH --chain-id HEX64 --controller ID
@@ -19,10 +20,22 @@ panzk-spined init --state-file PATH --chain-id HEX64 --controller ID
                   [--weight-registry-root HEX64] [--meta-floor-spec HEX100] [--meta-layout HEX100]
                   [--native-asset N] [--era-len N] [--nft-depth N] [--tct-log2-capacity N]
                   [--initial-target N] [--genesis-time-ms N] [--min-bond N]
+                  [--transition-wprg FILE --transition-lanes N --transition-initial a,b,c,d
+                   [--transition-advice i,j,...]]
     Write a new state file holding the genesis. An existing file is never overwritten.
     --principal enrolls a principal with its 1,312-byte ML-DSA-44 verifying key, as 2,624 hex
     digits or a file containing raw bytes or hex; --zklean-face adds the floor of a ZLFACE
     interface that class registrations are checked against.
+    Register a Lean word program with N transitions per block, four initial unsigned decimal
+    words and optional advice word indices in the order supplied by each lane.
+
+panzk-spined submit-transition --connect ADDR --steps N --end a,b,c,d --receipt FILE [--advice FILE]
+    Submit the cumulative proof and expected four-word endpoint after N logical transitions.
+    The node receives the latest block's advice in clear. Supply whitespace-separated unsigned
+    decimal words, one lane after another, in the order registered at genesis.
+
+panzk-spined export-transition --connect ADDR --out FILE
+    Write the current recursive receipt to a new file and print its count and endpoint.
 
 panzk-spined --listen ADDR --state-file PATH [--snapshot-every N] [--gpu-policy auto|off]
     Load PATH's verified snapshot when present, replay only its journal tail, and serve the spine
@@ -36,6 +49,12 @@ fn value(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<String, 
 
 fn number<T: std::str::FromStr>(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<T, String> {
     value(args, flag)?.parse().map_err(|_| format!("{flag} is not a number"))
+}
+
+fn state_words(text: &str, flag: &str) -> Result<[u64; 4], String> {
+    let bad = || format!("{flag} expects four comma-separated unsigned decimal words");
+    text.split(',').map(str::parse::<u64>).collect::<Result<Vec<_>, _>>()
+        .map_err(|_| bad())?.try_into().map_err(|_| bad())
 }
 
 fn hex<const N: usize>(s: &str, flag: &str) -> Result<[u8; N], String> {
@@ -68,11 +87,23 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut chain_id: Option<[u8; 32]> = None;
     let mut controller: Option<u64> = None;
     let mut genesis = SpinedGenesis::new([0u8; 32], 0);
+    let mut program = None;
+    let mut lanes = None;
+    let mut initial = None;
+    let mut advice_indices = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--state-file" => state_file = Some(PathBuf::from(value(&mut args, &flag)?)),
             "--chain-id" => chain_id = Some(hex(&value(&mut args, &flag)?, &flag)?),
             "--controller" => controller = Some(number(&mut args, &flag)?),
+            "--transition-wprg" => program = Some(value(&mut args, &flag)?),
+            "--transition-lanes" => lanes = Some(number(&mut args, &flag)?),
+            "--transition-initial" => initial = Some(state_words(&value(&mut args, &flag)?, &flag)?),
+            "--transition-advice" => {
+                let indices = value(&mut args, &flag)?;
+                advice_indices = Some(indices.split(',').map(str::parse::<usize>)
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| "--transition-advice expects comma-separated word indices")?);
+            }
             "--principal" => {
                 let spec = value(&mut args, &flag)?;
                 let (id, key) = spec.split_once(':').ok_or("--principal wants ID:MLDSA44_PK_HEX_OR_FILE")?;
@@ -99,9 +130,71 @@ fn init(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     }
     genesis.chain_id = chain_id.ok_or("init needs --chain-id")?;
     genesis.controller = controller.ok_or("init needs --controller")?;
+    if program.is_some() || lanes.is_some() || initial.is_some() || advice_indices.is_some() {
+        let path = program.ok_or("transition registration needs --transition-wprg")?;
+        genesis.transition = Some(TransitionRegistration {
+            lanes: lanes.ok_or("transition registration needs --transition-lanes")?,
+            initial: initial.ok_or("transition registration needs --transition-initial")?,
+            advice_indices: advice_indices.unwrap_or_default(),
+            wprg: std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?,
+        });
+    }
     let state_file = state_file.ok_or("init needs --state-file")?;
     Spined::create(&state_file, &genesis).map_err(|e| format!("{}: {e}", state_file.display()))?;
     println!("panzk-spined: wrote genesis to {}", state_file.display());
+    Ok(())
+}
+
+fn submit_transition(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut address = None;
+    let mut steps = None;
+    let mut end = None;
+    let mut advice = Vec::new();
+    let mut receipt = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--connect" => address = Some(value(&mut args, &flag)?),
+            "--steps" => steps = Some(number(&mut args, &flag)?),
+            "--end" => end = Some(state_words(&value(&mut args, &flag)?, &flag)?),
+            "--advice" => {
+                let path = value(&mut args, &flag)?;
+                let text = std::fs::read_to_string(&path).map_err(|e| format!("{path}: {e}"))?;
+                advice = text.split_whitespace().map(str::parse::<u64>)
+                    .collect::<Result<Vec<_>, _>>().map_err(|_| format!("{path}: expected unsigned decimal advice words"))?;
+            }
+            "--receipt" => receipt = Some(value(&mut args, &flag)?),
+            other => return Err(format!("unknown flag for submit-transition: {other}")),
+        }
+    }
+    let address = address.ok_or("submit-transition needs --connect")?;
+    let steps = steps.ok_or("submit-transition needs --steps")?;
+    let end = end.ok_or("submit-transition needs --end")?;
+    let path = receipt.ok_or("submit-transition needs --receipt")?;
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let mut client = SpineRpcClient::connect(&address).map_err(|e| format!("{address}: {e}"))?;
+    client.submit_transition(steps, end, &advice, &bytes).map_err(|e| e.to_string())?;
+    println!("accepted steps={steps} state={end:?}");
+    Ok(())
+}
+
+fn export_transition(mut args: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut address = None;
+    let mut output = None;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--connect" => address = Some(value(&mut args, &flag)?),
+            "--out" => output = Some(value(&mut args, &flag)?),
+            other => return Err(format!("unknown flag for export-transition: {other}")),
+        }
+    }
+    let address = address.ok_or("export-transition needs --connect")?;
+    let path = output.ok_or("export-transition needs --out")?;
+    let mut client = SpineRpcClient::connect(&address).map_err(|e| format!("{address}: {e}"))?;
+    let tip = client.export_transition().map_err(|e| e.to_string())?
+        .ok_or("the node has no accepted recursive transition yet")?;
+    let mut file = std::fs::File::create_new(&path).map_err(|e| format!("{path}: {e}"))?;
+    file.write_all(&tip.receipt).and_then(|()| file.sync_all()).map_err(|e| format!("{path}: {e}"))?;
+    println!("exported steps={} state={:?} bytes={} path={path}", tip.steps, tip.state, tip.receipt.len());
     Ok(())
 }
 
@@ -173,6 +266,14 @@ fn main() -> ExitCode {
         Some("init") => {
             args.next();
             init(args)
+        }
+        Some("submit-transition") => {
+            args.next();
+            submit_transition(args)
+        }
+        Some("export-transition") => {
+            args.next();
+            export_transition(args)
         }
         Some(_) => serve(args),
     };
