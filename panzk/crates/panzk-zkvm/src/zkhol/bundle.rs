@@ -77,33 +77,90 @@ impl Builder {
     }
 }
 
+impl Builder {
+    /// Recover one consequence of a previously checked, ordered bundle.
+    /// The source can be a local premise supplied by a certificate linker.
+    /// The enclosing checker must still discharge that premise.
+    pub fn project_bundle(
+        &mut self,
+        bundle: u32,
+        terms: &[u32],
+        i: usize,
+    ) -> Result<u32, &'static str> {
+        let target = *terms.get(i).ok_or("bundle index out of range")?;
+        if terms.len() > u16::MAX as usize {
+            return Err("selector exceeds HOL binder range");
+        }
+        let expected = self.bundle_goal(terms)?;
+        let src = self
+            .seqs
+            .get(bundle as usize)
+            .ok_or("missing bundle proof")?;
+        if !src.hyps.is_empty() || src.concl != expected {
+            return Err("different input bundle");
+        }
+        let b = self;
+        let bo = b.bool_ty();
+        let mut projection = b.bvar((terms.len() - 1 - i) as u32, bo);
+        for _ in terms {
+            projection = b.abs(bo, projection);
+        }
+        let r = b.refl(projection);
+        let applied = b.app_thm(bundle, r);
+        let (l, r, _) = b.eq_parts(b.seq(applied).concl).unwrap();
+        let right = reduce(b, r, terms.len());
+        let left = reduce(b, l, terms.len());
+        let eq = b.trans(applied, right);
+        // Symmetry by congruence on equality itself.
+        let View::App(partial, _, _) = b.view(b.seq(eq).concl) else {
+            panic!()
+        };
+        let View::App(e, _, _) = b.view(partial) else {
+            panic!()
+        };
+        let re = b.refl(e);
+        let rl = b.refl(l);
+        let step = b.app_thm(re, eq);
+        let step = b.app_thm(step, rl);
+        let sym = b.eq_mp(step, rl);
+        let id = b.bool_identity();
+        let truth = b.refl(id);
+        let lproof = b.eq_mp(sym, truth);
+        let p = b.eq_mp(left, lproof);
+        if b.seq(p).concl != target || !b.seq(p).hyps.is_empty() {
+            return Err("wrong projection");
+        }
+        Ok(p)
+    }
+}
+
+// Given a closed application (λf. f x₁ … xₖ) selector, derive its
+// equality with the selected argument using only β, appThm and trans.
+fn reduce(b: &mut Builder, redex: u32, n: usize) -> u32 {
+    let mut step = b.beta(redex);
+    for remaining in (0..n).rev() {
+        let (_, mut head, _) = b.eq_parts(b.seq(step).concl).unwrap();
+        let mut args = vec![];
+        for _ in 0..remaining {
+            let View::App(f, x, _) = b.view(head) else {
+                panic!()
+            };
+            head = f;
+            args.push(x);
+        }
+        let mut next = b.beta(head);
+        for x in args.into_iter().rev() {
+            let refl = b.refl(x);
+            next = b.app_thm(next, refl);
+        }
+        step = b.trans(step, next);
+    }
+    step
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Given a closed application (λf. f x₁ … xₖ) selector, derive its
-    // equality with the selected argument using only β, appThm and trans.
-    fn reduce(b: &mut Builder, redex: u32, n: usize) -> u32 {
-        let mut step = b.beta(redex);
-        for remaining in (0..n).rev() {
-            let (_, mut head, _) = b.eq_parts(b.seq(step).concl).unwrap();
-            let mut args = vec![];
-            for _ in 0..remaining {
-                let View::App(f, x, _) = b.view(head) else {
-                    panic!()
-                };
-                head = f;
-                args.push(x);
-            }
-            let mut next = b.beta(head);
-            for x in args.into_iter().rev() {
-                let refl = b.refl(x);
-                next = b.app_thm(next, refl);
-            }
-            step = b.trans(step, next);
-        }
-        step
-    }
 
     #[test]
     fn bundle_projections_need_only_the_bundle() {
@@ -120,32 +177,7 @@ mod tests {
         let a = b.axiom(&[], goal);
         let bundle = b.use_axiom(a);
         for (i, &target) in terms.iter().enumerate() {
-            let mut projection = b.bvar((terms.len() - 1 - i) as u32, bo);
-            for _ in &terms {
-                projection = b.abs(bo, projection);
-            }
-            let r = b.refl(projection);
-            let applied = b.app_thm(bundle, r);
-            let (l, r, _) = b.eq_parts(b.seq(applied).concl).unwrap();
-            let right = reduce(&mut b, r, terms.len());
-            let left = reduce(&mut b, l, terms.len());
-            let eq = b.trans(applied, right);
-            // Symmetry by congruence on equality itself.
-            let View::App(partial, _, _) = b.view(b.seq(eq).concl) else {
-                panic!()
-            };
-            let View::App(e, _, _) = b.view(partial) else {
-                panic!()
-            };
-            let re = b.refl(e);
-            let rl = b.refl(l);
-            let step = b.app_thm(re, eq);
-            let step = b.app_thm(step, rl);
-            let sym = b.eq_mp(step, rl);
-            let id = b.bool_identity();
-            let truth = b.refl(id);
-            let lproof = b.eq_mp(sym, truth);
-            let p = b.eq_mp(left, lproof);
+            let p = b.project_bundle(bundle, &terms, i).unwrap();
             assert_eq!(
                 b.seq(p),
                 &Seq {
@@ -154,6 +186,10 @@ mod tests {
                 }
             );
         }
+        assert!(b.project_bundle(bundle, &terms, terms.len()).is_err());
+        let mut changed = terms.clone();
+        changed.swap(0, 1);
+        assert!(b.project_bundle(bundle, &changed, 0).is_err());
         let d = b.finish();
         assert_eq!(d.axs.len(), 1);
         check_dag(&d).unwrap();
