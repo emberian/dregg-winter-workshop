@@ -122,6 +122,7 @@ import Dsig.Crypto.BitzZkGkr
 import Dsig.Crypto.BitzZkGkrCompose
 import Dsig.Crypto.BitzZkLeaf
 import Dsig.Crypto.OuterWrap
+import Dsig.Crypto.CarryExact
 import Dsig.Crypto.Phi71Chal
 import Dsig.Crypto.Phi71Field
 import Dsig.Crypto.PikkuFoldSound
@@ -215,6 +216,7 @@ import Dsig.ConcreteSecurity.BinPcsAffine
 import Dsig.ConcreteSecurity.BinPcsPlan
 import Dsig.ConcreteSecurity.EvmJoinSplitPlan
 import Dsig.ConcreteSecurity.QuarterRowBound
+import Dsig.ConcreteSecurity.RowHeadroom
 import Dsig.ConcreteSecurity.EvmCohortPlan
 import Dsig.ConcreteSecurity.AffineFamilyBudget
 import Dsig.ConcreteSecurity.BinPcsShipped
@@ -276,6 +278,7 @@ import Dsig.DarkCoord.CceSound
 import Dsig.DarkCoord.CollabProverPrivacy
 import Dsig.DarkCoord.DarkFbaSound
 import Dsig.DarkCoord.DirectPayout
+import Dsig.DarkCoord.OrderLock
 import Dsig.Tactics
 import Dsig.Crypto.JointP256Opening
 import Dsig.Emit.P256.EcdsaLinkedSound

@@ -109,8 +109,8 @@ folded leaves, then `python3 -B dreggference/scripts/quotient_split.py`.
 The latter checks the quotient identity, including the weight equation,
 on the original points and a second fixture with proposed GF32 points.
 It rejects changes to a claim, the highest quotient coefficient and a weight.
-These are arithmetic tests with fixed coins. Neither variant has a gas
-measurement or a Fiat–Shamir security argument.
+These are arithmetic tests with fixed coins. The [original-domain gas measurement](quotient-full.md) is now available.
+Neither variant has a Fiat–Shamir security argument.
 
 In the tower, collect the five low GF32 limbs into one GF160 element and
 the five high limbs into another. This works because the degree-five binary
