@@ -341,6 +341,32 @@ private def dualX :=
       set 1 (times (t 1) (plus z (scaleK (flip z) (eMload (eAdd (t 9) (t 0))))))],
     scaleK (plus (t 1) q) (shr d 2)]
 
+-- At embeddings i, i+64, i+128 the base field and the six-variable
+-- dual weight coincide. Only the cubic generator changes. Advance the
+-- 17 coordinates once per triple and multiply by the common weight once.
+-- For x = a + bV + cV² the 64th Frobenius maps (a,b,c) to (a,c,b+c).
+private def triple :=
+  let x := eMload (t 0)
+  let y := eMload (add (t 0) (ys-xs))
+  let twist := eOr (eAnd x (c (3*mask))) (eOr (eAnd (shr x 2) (c (12*mask)))
+    (eAnd (plus x (shl x 2)) (c (48*mask))))
+  let dual := plus (t 6) (byV (plus (byV (t 7)) (t 8)))
+  let update := seqList [set 4 (t 7),set 7 (plus (t 7) (t 8)),set 8 (t 4)]
+  seqList [
+    set 16 dual,update,set 17 dual,update,set 18 dual,
+    loop 15 0 (c 64) 1 [
+      set 9 (add (shl (t 15) 5) powers),
+      set 2 (t 16),set 3 (t 17),set 4 (t 18),
+      set 16 (t 3),set 17 (t 4),set 18 (t 2),
+      loop 0 xs (c (xs+17*32)) 32 [
+        set 5 twist,
+        set 2 (times (t 2) (plus x y)),
+        set 3 (times (t 3) (plus (t 5) y)),
+        set 4 (times (t 4) (plus (plus x (t 5)) (plus (eAnd x (c (3*mask))) y))),
+        mstore (t 0) (square x)],
+      set 12 (plus (t 12) (times (plus (t 2) (plus (t 3) (t 4))) dualX))],
+    set 11 (t 12)]
+
 private def closing (folded : Bool) :=
   let x := eMload (t 0)
   let v := eMload (add (t 0) vars)
@@ -351,7 +377,7 @@ private def closing (folded : Bool) :=
     set 3 (c 1),loop 0 64 (c 192) 32 [set 3 (times (t 3) (flip v))],
     loop 0 eqs (c (eqs+128)) 32 [mstore (t 0) (times (t 3) x)],
     set 12 (c 0),
-    loop 15 (if folded then 189 else 0) (c 192) 1 [
+    if folded then seqList [loop 15 189 (c 192) 1 [
       set 9 (add (shl (eAnd (t 15) (c 63)) 5) powers),
       set 5 (plus (t 6) (byV (plus (byV (t 7)) (t 8)))),
       set 4 (t 7),set 7 (plus (t 7) (t 8)),set 8 (t 4),
@@ -359,7 +385,7 @@ private def closing (folded : Bool) :=
         set 5 (times (t 5) (plus x (eMload (add (t 0) (ys-xs))))),
         mstore (t 0) (square x)],
       set 12 (plus (t 12) (times (t 5) dualX))],
-    if folded then check (eEq (t 12) (t 13)) else set 11 (t 12)]
+    check (eEq (t 12) (t 13))] else triple]
 
 def prog (folded : Bool) : EvmProg := {
   fns := P3Wide.fns ++ commonFns ++ if folded then #[shiftFn] else #[]

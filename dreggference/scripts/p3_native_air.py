@@ -3,14 +3,11 @@
 import subprocess
 from pathlib import Path
 
-from p3_decision import solc
-from p3_fold import arithmetic, conversion, pack64
 from p3_native_trace import Plan
-from p3_profile import NORMAL, PROFILES
-from row_effects import local_osaka, transaction_sender, word
+from p3_profile import PROFILES
+from row_effects import local_osaka, transaction_sender
 
 HERE = Path(__file__).resolve().parent
-COMPILER = Path.home() / "Library/Application Support/svm/0.8.30/solc-0.8.30"
 HEAD = 32 + 1632 + 72 + 1080 + 24
 
 
@@ -30,32 +27,15 @@ def key(profile, folded=False):
     )
 
 
-def source(profile, folded=False):
-    s = (HERE / "P3NativeAir.sol.in").read_text()
-    load = conversion()
-    other = (
-        load[load.index("function readFold64") :]
-        .replace("readFold", "readMem")
-        .replace("calldataload", "mload")
-    )
-    powers = []
-    for i in range(6):
-        powers.append(
-            f"k:=times(k,xor(1,times(at(v,{i}),{pack64(1 << (1 << i)) ^ 1})))"
-        )
-    return (
-        s.replace("@PROGRAM@", "0x" + key(profile, folded).hex())
-        .replace("@ARITHMETIC@", arithmetic())
-        .replace("@LOAD@", load + other)
-        .replace("@KPOW@", "\n".join(powers))
-    )
+def compile_air(profile, folded, regular, ordinary):
+    from p3_native_jaune import compile_programs
+
+    vk = int.from_bytes(key(profile, folded), "big")
+    expr = f"P3NativeAir.prog {vk} {int(regular, 16)} {int(ordinary, 16)}"
+    return compile_programs(["P3Wide", "P3NativeAir"], {"air": expr})["air"][0]
 
 
-def compile_air(profile=NORMAL, folded=False):
-    return solc(source(profile, folded), COMPILER)
-
-
-def test(root, profile, code):
+def test(root, profile):
     with local_osaka() as rpc:
         send = transaction_sender(rpc)
 
@@ -64,7 +44,7 @@ def test(root, profile, code):
 
         k = deploy((root / "P3NativeRegular.init.bin").read_bytes())
         w = deploy((root / "P3NativeOrdinary.init.bin").read_bytes())
-        air = deploy(code + word(int(k, 16)) + word(int(w, 16)))
+        air = deploy(compile_air(profile, False, k, w))
         for name in ("transfer", "partial", "withdraw"):
             d = root / name
             assert (d / "program.bin").read_bytes() == key(profile)
@@ -94,7 +74,4 @@ if __name__ == "__main__":
     cli.add_argument("--rate", type=int, choices=PROFILES, default=5)
     args = cli.parse_args()
     profile = PROFILES[args.rate]
-    code = compile_air(profile)
-    print("init", len(code))
-    (args.root / "P3NativeAir.init.bin").write_bytes(code)
-    test(args.root, profile, code)
+    test(args.root, profile)

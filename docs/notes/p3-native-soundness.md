@@ -55,7 +55,7 @@ share selector first. The model renumbers physical bits so Z(2i) and Z(2i+1)
 are the two shares of logical bit i. Both get the same weight W(i).
 `wiring_sum` proves the two-share sum equals the logical dot product.
 `dup_valid` and `wiring_degree` justify the linear first round and quadratic
-remaining rounds. The [EVM arithmetic](../../dreggference/scripts/P3NativeAir.sol.in)
+remaining rounds. The [EVM arithmetic](../../dreggference/lean/Dreggference/Evm/P3NativeAir.lean)
 delays the public constant K until the end. `postpone` proves the correction is
 K times the product of the challenges. The last comparison is against
 the product of the extended duplicated weights and **that same** Z̃(v).

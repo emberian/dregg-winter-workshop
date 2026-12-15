@@ -1,7 +1,8 @@
 // Two real, independently generated browser proofs on local Osaka Anvil.
 // Recovery uses test identities, incoming invoices and local change records.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 const field = (leg, i) => leg.statement.slice(i * 64, (i + 1) * 64);
 const gas = receipt => Number(BigInt(receipt.gasUsed));
@@ -60,12 +61,13 @@ async function proveLeg({ previews, memo, schedule, now }) {
   await refuse([legs[1], legs[0]], now, /payout differs/);
   await refuse(legs, plan.expiry + 1n, /expired/);
   const input = await approveEvmQuote(vault, plan, legs, agreed, now);
+  const began=performance.now();
   const { statement, digest, proofBytes } = await vault.proveEvm(input, schedule, true);
   if (bytesToHex(evmQuoteCapsule(statement)) !== previews[plan.side] ||
       bytesToHex(statement.subarray(320)) !== bytesToHex(agreed)) {
     throw new Error("Proved leg differs from approved quote.");
   }
-  return { statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes) };
+  return { proofMs:performance.now()-began, statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes) };
 }
 
 async function withdraw({ address, invoice, destination, schedule }) {
@@ -78,6 +80,7 @@ async function withdraw({ address, invoice, destination, schedule }) {
   const s = await readEvmSnapshot({ request: window.snapshotRpc }, vault, address, 0n, { invoice: commitment });
   if (s.state !== "verified") throw new Error("Invoice was not published.");
   const empty = () => ({ ownerRoot, amount: 0n, salt: randomBytes(24) });
+  const began=performance.now();
   const { statement, digest, proofBytes } = await vault.proveEvm({
     asset, poolScope: s.poolScope, root: s.root,
     inputs: [{ index: s.indices[0], path: s.paths[0], note },
@@ -85,17 +88,19 @@ async function withdraw({ address, invoice, destination, schedule }) {
     outputs: [empty(), empty(), empty()], withdrawal: invoice.amount, recipient: hexToBytes(destination, 20),
     memoHash: new Uint8Array(32),
   }, schedule, true);
-  return { statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes),
+  return { proofMs:performance.now()-began, statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes),
     received: bytesToHex(commitment), index: s.indices[0] };
 }
 
 export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, tier, schedule, vault }) {
   const [relay, alice, bob] = await rpc("eth_accounts");
   assert.equal(new Set([relay, alice, bob]).size, 3);
-  const artifact = new URL("../../evm/out/DreggFiTestHelpers.sol/MockERC20.json", import.meta.url);
-  const code = JSON.parse(readFileSync(artifact, "utf8")).bytecode.object;
-  const text = s => tail(Buffer.from(s).toString("hex"));
-  const token = (await transact(code + word(96) + word(160) + word(0) + text("Quote") + text("Q"), "0x0")).contractAddress;
+  const script = fileURLToPath(new URL("../../scripts/p3_native_jaune.py", import.meta.url));
+  const [code,runtime] = JSON.parse(execFileSync("python3",["-B",script,"--quote-token"],
+    {encoding:"utf8",stdio:["ignore","pipe","inherit"]}));
+  const issuance = await transact(code,"0x0");
+  const token = issuance.contractAddress;
+  assert.equal(await rpc("eth_getCode",token,"latest"),runtime);
   const wallets = [await reopen(17), await reopen(23)];
   assert.notEqual(wallets[0].owner, wallets[1].owner);
   const salt = wallet => wallet.page.evaluate(async () => {
@@ -134,6 +139,10 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
       + word(token) + word(m) + destination(1), vault, bob),
   ];
   for (const d of deposits) assert.equal(await balance(d.asset, vault), d.amount);
+  const remaining = await rpc("eth_call",{to:token,
+    data:sig("allowance(address,address)")+word(bob)+word(vault)},"latest");
+  assert.equal(BigInt(remaining),0n);
+  assert.equal(await balance(word(token),bob),0n);
   const clock = async () => BigInt((await rpc("eth_getBlockByNumber", "latest", false)).timestamp);
   const expiry = await clock() + 3600n;
   const previews = [];
@@ -159,7 +168,7 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
   assert.equal(field(rival, 2), field(legs[1], 2));
   for (const { page } of wallets) await page.context().close();
   console.log(JSON.stringify({ tier, quoteProofBytes: legs.map(l => l.proof.length / 2),
-    competingProofBytes: rival.proof.length / 2, setupGas: prep.map(gas), fundingGas: funding.map(gas) }));
+    competingProofBytes: rival.proof.length / 2, tokenCreationGas: gas(issuance), setupGas: prep.map(gas), fundingGas: funding.map(gas) }));
 
   const latest = data => rpc("eth_call", {to:vault, data}, "latest");
   const nfs = legs.flatMap(l => [field(l, 2), field(l, 3)]);
@@ -184,9 +193,13 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     assert.deepEqual(await snapshot(),initial);
     assert.deepEqual(await ready(),[false,false]);
   }
-  for (const leg of legs) {
+  // Each folded direct proof fits one call. Keep a checkpoint before
+  // either proof to exercise both possible last signers and stale legs.
+  const unstaged = rows.settleLast ? await rpc("evm_snapshot") : null;
+  const stageSide = i => rows.stageLeg(vault,legs[i],expiry,legs,i);
+  for (let i=0; i<2; i++) {
     await refuse(action);
-    stages.push(await rows.stageLeg(vault, leg));
+    stages.push(await stageSide(i));
     assert.deepEqual(await snapshot(), initial);
   }
   assert.deepEqual(await ready(), [true,true]);
@@ -233,7 +246,67 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     staleGas = await failPair();
   });
 
-  const settlement = await rows.settlePair(expiry, ...legs);
+  let settlement;
+  if (rows.settleLast) {
+    const standalone = await rows.settlePair(expiry,...legs);
+    const reference = await snapshot();
+    assert.deepEqual(reference.spent,[true,true,true,true]);
+    const separate=totals([...stages,standalone]);
+    assert.equal(await rpc("evm_revert",unstaged),true);
+    assert.deepEqual(await snapshot(),initial);
+    assert.deepEqual(await ready(),[false,false]);
+    await refuse(rows.lastCall(expiry,legs,0));
+    const unstarted = await rpc("evm_snapshot");
+    const firstRight=await stageSide(1);
+    // The staged side can still withdraw independently. A live proof
+    // for the other side must then fail before the expensive verifier.
+    const stagedRace=await rpc("evm_snapshot");
+    await rows.spend(vault,rival);
+    const afterSpent=await snapshot();
+    const oldLeg=await transact(rows.lastCall(expiry,legs,0),"0x0",rows.verifier,relay,"0x0");
+    assert.equal(oldLeg.logs.length,0);
+    assert.deepEqual(await snapshot(),afterSpent);
+    assert.deepEqual(await ready(),[false,true]);
+    assert.equal(await rpc("evm_revert",stagedRace),true);
+    const lastLeft=await rows.settleLast(expiry,legs,0);
+    assert.equal(gas(oldLeg),lastLeft.wire[0].floor);
+    assert.deepEqual(await snapshot(),reference);
+    assert.equal(await rpc("evm_revert",unstarted),true);
+    assert.deepEqual(await snapshot(),initial);
+    stages.length=0;
+    stages.push(await stageSide(0));
+    assert.deepEqual(await snapshot(),initial);
+    assert.deepEqual(await ready(),[true,false]);
+    const lone=await rpc("evm_snapshot");
+    const late = rows.lastCall(expiry,legs,1);
+    await rpc("evm_setNextBlockTimestamp", Number(expiry+1n));
+    const dead = await transact(late,"0x0",rows.verifier,relay,"0x0");
+    assert.equal(dead.logs.length,0);
+    assert.deepEqual(await snapshot(),initial);
+    await receipt(clear,rows.verifier,bob);
+    await refuse(rows.stageCall(expiry,legs,0));
+    assert.deepEqual(await ready(),[false,false]);
+    assert.equal(await rpc("evm_revert",lone),true);
+    // Spend the last leg's input before submission. The other side's
+    // approval stays intact and neither leg can be partially applied.
+    const race=await rpc("evm_snapshot");
+    await rows.spend(vault,rival);
+    const competed=await snapshot();
+    const stale=await transact(late,"0x0",rows.verifier,relay,"0x0");
+    assert.equal(stale.logs.length,0);
+    assert.deepEqual(await snapshot(),competed);
+    assert.deepEqual(await ready(),[true,false]);
+    assert.equal(await rpc("evm_revert",race),true);
+    settlement=await rows.settleLast(expiry,legs,1);
+    assert.equal(gas(stale),settlement.wire[0].floor);
+    assert.equal(gas(dead),settlement.wire[0].floor);
+    assert.deepEqual(await snapshot(),reference);
+    console.log(JSON.stringify({tier,separate,reverseOrder:totals([firstRight,lastLeft]),
+      combinedExpired:gas(dead),combinedStale:gas(stale),stagedStale:gas(oldLeg),
+      reverseWire:[firstRight.wire[0],lastLeft.wire[0]]}));
+  } else {
+    settlement=await rows.settlePair(expiry,...legs);
+  }
   const after = await snapshot();
   assert.deepEqual(after.spent, [true,true,true,true]);
   assert.deepEqual(after.held, initial.held);

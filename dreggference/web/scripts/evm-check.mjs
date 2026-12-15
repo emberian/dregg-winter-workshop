@@ -23,7 +23,7 @@ const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
 const schedule = standard ? "quarter" : "quarter-everyday";
-if (native && (!settle || rfq || stream || layers || service || standard
+if (native && (!settle || (rfq && solanaExit) || stream || layers || service || standard
     || !process.env.P3_NATIVE_INIT || !process.env.P3_NATIVE_WASM)) {
   throw new Error("Launch the direct payment via p3_native.py with the matching WASM and verifier.");
 }
@@ -337,7 +337,10 @@ async function browserChecks(send, descriptor, deploy, transact) {
     phase = "Transfer";
     const transfer = await rows.spend(to,result);
     phase = "Publish root";
-    const publication = await send(sig("commitRoot()"));
+    const publish = sig("commitRoot()");
+    const publication = await send(publish);
+    const publicationWire = {method:"commitRoot()", input:publish, bytes:4, zeros:0,
+      intrinsic:21064, floor:21160, gas:publication};
     console.log(JSON.stringify({tier,transfer,publication}));
     const buyer = await reopen(23);
     assert.equal(buyer.owner,recipient.owner);
@@ -397,7 +400,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
       assert.equal(rows.reduce((n,r)=>n+r.verifier.added-r.verifier.cleared,0),0);
       writeFileSync(process.env.EVM_CAPITAL_OUT, JSON.stringify({tier,proofBytes:[result.bytes,exit.proof.length/2],rows},null,2)+"\n",{flag:"wx"});
     }
-    console.log(JSON.stringify({tier,settled:true,conditional:service,paidWei:150,transfer,publication,withdrawal,
+    console.log(JSON.stringify({tier,settled:true,conditional:service,paidWei:150,transfer,publication,publicationWire,withdrawal,
       gas:transfer.gas+publication+withdrawal.gas,proofBytes:[result.bytes,exit.proof.length/2]}));
     return;
   }

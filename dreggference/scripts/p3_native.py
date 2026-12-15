@@ -7,51 +7,18 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-import p3_native_ordinary as ordinary
-import p3_native_regular as regular
-from p3_decision import solc
-from p3_native_air import COMPILER, HERE, compile_air, key
-from p3_native_decision import emit, modules
+from p3_native_air import HERE, key
+from p3_native_jaune import NAMES, bundle
 from p3_profile import PROFILES
-
-
-def bundle(profile, folded, warm, programs):
-    def code(name, compile_fn):
-        if programs and (programs / name).is_file():
-            return (programs / name).read_bytes()
-        return compile_fn()
-
-    def hexcode(b):
-        return "0x" + b.hex()
-
-    return {
-        "rate": profile.rate,
-        "folded": folded,
-        "key": hexcode(key(profile, folded)),
-        "kernels": [hexcode(x) for x in modules(profile, folded, warm)],
-        "regular": hexcode(
-            code("P3NativeRegular.init.bin", lambda: solc(regular.source(), COMPILER))
-        ),
-        "ordinary": hexcode(
-            code("P3NativeOrdinary.init.bin", ordinary.compile_ordinary)
-        ),
-        "air": hexcode(compile_air(profile, folded)),
-        "router": hexcode(solc((HERE / "NativePayment.sol.in").read_text(), COMPILER)),
-    }
-
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--rate", type=int, choices=PROFILES, default=5)
     ap.add_argument("--folded", action="store_true")
-    ap.add_argument("--warm", type=Path, help="Warm P3NativePCS subcontracts")
-    ap.add_argument(
-        "--programs", type=Path, help="Warm ordinary and regular wiring evaluators"
-    )
     ap.add_argument(
         "--link",
-        nargs=5,
-        help="Link the opening verifier to the deployed kernel addresses",
+        nargs=1 + len(NAMES),
+        help="Emit Lean bytecode for the vault followed by the proposed CREATE addresses",
     )
     ap.add_argument(
         "--export-public",
@@ -62,18 +29,39 @@ if __name__ == "__main__":
         "--wasm", type=Path, help="Direct-only wallet WASM for a fresh Osaka exercise"
     )
     ap.add_argument(
-        "--solana-exit", action="store_true",
+        "--solana-exit",
+        action="store_true",
         help="Withdraw the ETH note recovered from the local signed Solana reservation",
     )
+    ap.add_argument(
+        "--rfq",
+        action="store_true",
+        help="Two-wallet atomic exchange with direct proofs",
+    )
     args = ap.parse_args()
+    if args.rfq and (
+        not args.wasm
+        or args.solana_exit
+        or args.link
+        or not args.folded
+        or args.export_public
+    ):
+        ap.error(
+            "Use --rfq with --wasm --folded and without --export-public or --solana-exit"
+        )
     if args.solana_exit and (args.wasm is None or args.link):
         ap.error("--solana-exit requires --wasm and a fresh deployment")
     profile = PROFILES[args.rate]
     if args.link:
-        print("0x" + emit(args.link, profile, args.folded)[0].hex())
+        print(json.dumps(bundle(profile, args.folded, args.link[0], args.link[1:])))
     else:
         with TemporaryDirectory() as temp:
-            data = bundle(profile, args.folded, args.warm, args.programs)
+            data = {
+                "rate": args.rate,
+                "folded": args.folded,
+                "key": "0x" + key(profile, args.folded).hex(),
+                "names": NAMES,
+            }
             if args.wasm is None:
                 print(json.dumps(data))
             else:
@@ -91,7 +79,13 @@ if __name__ == "__main__":
                 if args.export_public:
                     args.export_public.mkdir(mode=0o700)
                     env["P3_NATIVE_PUBLIC"] = str(args.export_public.resolve())
-                mode = "--solana-exit" if args.solana_exit else "--settle"
+                mode = (
+                    "--solana-exit"
+                    if args.solana_exit
+                    else "--rfq"
+                    if args.rfq
+                    else "--settle"
+                )
                 subprocess.run(
                     ["node", "scripts/evm-check.mjs", mode, "--native"],
                     cwd=HERE.parent / "web",

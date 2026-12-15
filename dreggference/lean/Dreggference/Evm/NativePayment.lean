@@ -1,0 +1,176 @@
+-- SPDX-License-Identifier: Apache-2.0 OR MIT
+import Dreggference.Evm.DreggFiVault
+import Dreggference.Evm.CompileSound
+import Dsig.Tactics.StdAxioms
+
+/-!
+DirectP3Lab on local Osaka. The wallet proves the vault statement directly.
+One static link per deployed vault, AIR, opening decision and payment key.
+The AIR reading carries no payment authority. Only the current vault call can
+use a completed verification. An RFQ authorization is consumable only as a
+pair with its exact counter-leg and deadline. Neither side locks a note.
+-/
+namespace Dreggference.Evm.NativePayment
+set_option autoImplicit false
+open Dreggference.Evm EvmDsl
+
+structure Links where
+  pool : Nat
+  air : Nat
+  pcs : Nat
+  vk : Nat
+
+private def c := pushNat
+private def m (i : Nat) := eMload (c i)
+private def put (i : Nat) := mstore (c i)
+private def cd (i : Nat) := eCalldataLoad (c i)
+private def need (p : EvmStmt) := require p "InvalidPayment()"
+private def check (i x : Nat) := need (eEq (cd i) (c x))
+private def size (n : Nat) := need (eEq eCalldataSize (c n))
+private def tag := 0x52465131
+private def data := 0x1200
+private def leftId := 0x200
+private def rightId := 0x220
+private def memo := 0x240
+private def scope := 0x260
+private def result := 0x280
+private def held := 0x2a0
+private def target := 0x2c0
+private def len := 0x2e0
+private def start := 0x300
+private def command (sig : String) := put data (pushWord (abiSelectorLeftWord sig))
+
+-- Require canonical offsets and total ABI length. The bound precedes all
+-- additions on variable lengths. The supplied payload never includes padding.
+private def tailAt (off floor : Nat) := seqList [
+  put len (cd (off-32)), need (eLe (m len) (c 0x20000)), need (eGe (m len) (c floor)),
+  need (eEq eCalldataSize (eAdd (c off) (eAnd (eAdd (m len) (c 31)) (eNot (c 31)))))]
+private def viewWord (l : Links) (sig : String) (n dst : Nat) := seqList [
+  command sig, need (eStaticCall eGas (c l.pool) (c data) (c n) (c dst) (c 32)),
+  need (eEq eReturndataSize (c 32))]
+private def getScope (l : Links) := viewWord l "poolScope()" 4 scope
+private def subject (off id : Nat) := seqList [
+  check (off-32) 352, need (eEq (cd off) (m scope)),
+  need (eIsZero (eShr (cd (off+256)) (c 128))),
+  need (eIsZero (eShr (cd (off+288)) (c 160))),
+  put id (eSpendStatementsRoot (m scope) (off+32))]
+private def solo (l : Links) (off : Nat) := seqList [
+  getScope l, subject off leftId,
+  need (eNe (eShr (cd (off+320)) (c 224)) (c tag))]
+
+-- The reduction writes root || point || value over its own input buffer.
+private def reduce (l : Links) (s p : EvmStmt) := seqList [
+  need (eEq (eShr (eCalldataLoad p) (c 192)) (c 0x44575750334e3031)),
+  calldataCopy (c data) s (c 352),
+  calldataCopy (c (data+352)) (eAdd p (c 8)) (c 2840),
+  need (eStaticCall eGas (c l.air) (c data) (c 3192) (c data) (c 608)),
+  need (eEq eReturndataSize (c 608))]
+private def opening (l : Links) (p n : EvmStmt) := seqList [
+  calldataCopy (c (data+608)) p n,
+  need (eStaticCall eGas (c l.pcs) (c data) (eAdd (c 608) n) (c result) (c 32)),
+  need (eEq eReturndataSize (c 32)), need (eEq (m result) (c 1))]
+private def verify (l : Links) (s : EvmStmt) (p : Nat) := seqList [
+  reduce l s (c p), opening l (c (p+2848)) (eSub (m len) (c 2848))]
+
+-- The fixed vault is the only callee during the transient authorization.
+private def pay (l : Links) (off id : Nat) := seqList [
+  put data (c (0x5db45e00 <<< 224)), calldataCopy (c (data+4)) (c (off+32)) (c 320),
+  put (data+324) (c 352), put (data+356) (c 0),
+  tstore (c 0) (m id), tstore (c 1) (c 1),
+  need (eCall eGas (c l.pool) (c 0) (c data) (c 388) (c 0) (c 0)),
+  tstore (c 0) (c 0), tstore (c 1) (c 0)]
+private def callback (l : Links) := seqList [
+  size 132, check 68 96, check 100 0,
+  returnWords [eAnd (eAnd (eEq eCaller (c l.pool)) (eEq (cd 4) (c l.vk)))
+    (eAnd (eTload (c 1)) (eEq (cd 36) (eTload (c 0))))]]
+
+private def pendingKey := seqList [
+  put (data-32) (m leftId), eKeccakMem (c (data-32)) (c 640)]
+private def prepare (l : Links) := seqList [
+  check 4 64, check 36 448, check 452 2848, size (484+2848),
+  solo l 100, reduce l (c 100) (c 484),
+  sstoreMap pendingKey 0 (c 1),
+  put (data-64) (c 32), put (data-32) (c 608),
+  pushWord (abiEventTopic "Reading(bytes)"), c 672, c (data-64), .prim (.coreOp 0xa1), stopOk]
+private def finish (l : Links) := seqList [
+  check 4 96, check 36 480, check 68 1120, check 484 608, tailAt 1156 3256,
+  solo l 132, calldataCopy (c data) (c 516) (c 608),
+  put held (eMapSlot pendingKey 0),
+  need (eSload (m held)), sstore (m held) (c 0),
+  opening l (c 1156) (m len), pay l 132 leftId, stopOk]
+private def spend (l : Links) := seqList [
+  check 4 64, check 36 448, tailAt 484 (2848+3256),
+  solo l 100, verify l (c 100) 484, pay l 100 leftId, stopOk]
+
+private def privateLeg (s id : Nat) := seqList [
+  subject s id, need (cd (s+128)), check (s+224) 0, check (s+256) 0, check (s+288) 0]
+private def pair (l : Links) (s : Nat) (expired : Bool := false) :=
+  let r := s+384
+  let capsule := fun (off dst : Nat) => seqList [
+    calldataCopy (c data) (c off) (c 320), put dst (eKeccakMem (c data) (c 320))]
+  let hash := eKeccakPacked [
+    .ascii "DRGPOOL5/EVM/RFQ/v1", .b32 (cd 4),
+    .b32 (m 0x340), .b32 (cd (s+128)), .b32 (m 0x360), .b32 (cd (r+128))]
+  seqList [
+    need (cd 4), need (eIsZero (eShr (cd 4) (c 64))),
+    need (if expired then eGt eTimestamp (cd 4) else eLe eTimestamp (cd 4)),
+    getScope l, privateLeg s leftId, privateLeg r rightId,
+    need (eNe (m leftId) (m rightId)), capsule s 0x340, capsule r 0x360,
+    put memo (eOr (c (tag <<< 224)) (eShr hash (c 32))),
+    need (eEq (cd (s+320)) (m memo)), need (eEq (cd (r+320)) (m memo))]
+private def ready (id : Nat) := eSloadMap (m id) 1
+private def clear := seqList [sstoreMap (m leftId) 1 (c 0), sstoreMap (m rightId) 1 (c 0)]
+private def fresh (l : Links) (s : Nat) :=
+  seqList ([64,96,448,480].map fun off => seqList [
+    command "nullifiers(bytes32)", put (data+4) (cd (s+off)),
+    need (eStaticCall eGas (c l.pool) (c data) (c 36) (c result) (c 32)),
+    need (eEq eReturndataSize (c 32)),
+    need (eIsZero (m result))])
+private def applyBoth (l : Links) (s : Nat) := seqList [
+  clear, pay l s leftId, pay l (s+384) rightId, command "commitRoot()",
+  need (eCall eGas (c l.pool) (c 0) (c data) (c 4) (c result) (c 32)),
+  need (eEq eReturndataSize (c 32)),
+  emitEvent "Matched(bytes32,bytes32,bytes32,bytes32)" [m leftId,m rightId,m memo] [m result], stopOk]
+private def stage (l : Links) := seqList [
+  need (eLe (cd 36) (c 1)), check 68 160, check 100 544, check 132 928,
+  tailAt 964 (2848+3256), pair l 196,
+  put target (m leftId), put start (c 196),
+  whenDo (cd 36) (seqList [put target (m rightId), put start (c 580)]),
+  need (eIsZero (ready target)), fresh l 196, verify l (m start) 964,
+  sstoreMap (m target) 1 (c 1),
+  emitEvent "Ready(bytes32,bytes32)" [m target,m memo] [], stopOk]
+private def last (l : Links) := seqList [
+  check 36 128, check 68 512, check 100 896, tailAt 932 (2848+3256), pair l 164,
+  put held (ready leftId), need (eNe (m held) (ready rightId)),
+  put start (eAdd (c 164) (eMul (m held) (c 384))),
+  fresh l 164, verify l (m start) 932, applyBoth l 164]
+private def settle (l : Links) (expired : Bool) := seqList [
+  size 868, check 36 96, check 68 480, pair l 132 expired,
+  if expired then seqList [clear, stopOk]
+  else seqList [need (eAnd (ready leftId) (ready rightId)), applyBoth l 132]]
+
+def prog (l : Links) : EvmProg := {
+  fns := #[]
+  main := seqList [
+    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    selectorDispatch [
+      ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
+      ("spend(bytes,bytes)", spend l),
+      ("prepare(bytes,bytes)", prepare l),
+      ("finish(bytes,bytes,bytes)", finish l),
+      ("legReady(bytes32)", seqList [size 36, returnWords [eSloadMap (cd 4) 1]]),
+      ("stageQuoteLeg(uint256,bool,bytes,bytes,bytes)", stage l),
+      ("settleLast(uint256,bytes,bytes,bytes)", last l),
+      ("settlePair(uint256,bytes,bytes)", settle l false),
+      ("clearExpired(uint256,bytes,bytes)", settle l true)]
+      (revertErr "InvalidPayment()")] }
+
+theorem prog_refines (l : Links) (code : ByteArray)
+    (hc : (prog l).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((prog l).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms prog_refines
+end Dreggference.Evm.NativePayment

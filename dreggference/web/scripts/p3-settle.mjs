@@ -1,6 +1,7 @@
 // Local-only direct witness proof. No previous proof, fixture, or stage
 // contract is an input to this verifier. Only public bytes leave the wallet.
 import assert from "node:assert/strict";
+import { quoteCalls } from "./quote-calls.mjs";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,22 +18,35 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     assert.ok(receipt.contractAddress);
     return receipt.contractAddress;
   }
+  // Derive the actual CREATE sequence, including randomized local deployer
+  // nonces. A single Lean invocation binds every dependency immutably.
+  const [sender]=await rpc("eth_accounts");
+  let nonce=BigInt(await rpc("eth_getTransactionCount",sender,"latest"));
   const addresses=[];
-  for (const [i,code] of plan.kernels.entries()) {
-    addresses.push(await create(code+(i===1?word(addresses[0]):"")));
+  for (const _ of plan.names) {
+    let n=nonce.toString(16);
+    if(n.length % 2) n="0"+n;
+    if(nonce===0n) n="80";
+    else if(nonce>=128n) n=(128+n.length/2).toString(16)+n;
+    const list=(192+21+n.length/2).toString(16)+"94"+sender.slice(2)+n;
+    addresses.push("0x"+(await rpc("web3_sha3","0x"+list)).slice(-40));
+    nonce++;
   }
   const script=fileURLToPath(new URL("../../scripts/p3_native.py",import.meta.url));
-  const init=execFileSync("python3",["-B",script,"--rate",String(plan.rate),
-    ...(plan.folded?["--folded"]:[]),"--link",...addresses],
-    {encoding:"utf8",stdio:["ignore","pipe","inherit"]}).trim();
-  const pcs=await create(init);
-  const regular=await create(plan.regular);
-  const ordinary=await create(plan.ordinary);
-  const relation=await create(plan.air+word(regular)+word(ordinary));
-  const verifier=await create(plan.router+word(pool)+word(relation)+word(pcs)+word(plan.key));
-  console.log(JSON.stringify({directSetup:setup,gas:setup.reduce((x,y)=>x+y,0),program:plan.key}));
-  const encode=(name,...values)=>{
-    let cursor=values.length*32;
+  const programs=JSON.parse(execFileSync("python3",["-B",script,"--rate",String(plan.rate),
+    ...(plan.folded?["--folded"]:[]),"--link",pool,...addresses],
+    {encoding:"utf8",maxBuffer:4*1024*1024,stdio:["ignore","pipe","inherit"]}));
+  assert.deepEqual(programs.map(p=>p.name),plan.names);
+  for(const [i,p] of programs.entries()) {
+    const installed=await create(p.init);
+    assert.equal(installed,addresses[i]);
+    assert.equal(await rpc("eth_getCode",installed,"latest"),p.runtime);
+  }
+  const verifier=addresses[plan.names.indexOf("router")];
+  console.log(JSON.stringify({directSetup:setup,gas:setup.reduce((x,y)=>x+y,0),program:plan.key,
+    compiler:"EvmDsl",runtimes:Object.fromEntries(programs.map(p=>[p.name,(p.runtime.length-2)/2]))}));
+  const abi=(name,values,fixed="")=>{
+    let cursor=values.length*32+fixed.length/2;
     let body="",offsets="";
     for (const value of values) {
       offsets+=word(cursor);
@@ -40,8 +54,16 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
       cursor+=data.length/2;
       body+=data;
     }
-    return sig(name)+offsets+body;
+    return sig(name)+fixed+offsets+body;
   };
+  const encode=(name,...values)=>abi(name,values);
+  function wireCost(data,gas) {
+    const input=Buffer.from(data.slice(2),"hex");
+    const zeros=input.reduce((n,x)=>n+Number(!x),0);
+    const floor=21000+40*input.length-30*zeros;
+    assert.ok(gas>=floor && gas<=2**24);
+    return {bytes:input.length,zeros,floor,gas};
+  }
   const mutate=(raw,position)=>{
     const data=Buffer.from(raw,"hex");
     assert.ok(position<data.length);
@@ -60,12 +82,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     };
     const stage=async data=>{
       const receipt=await transact(data,"0x0",verifier);
-      const input=Buffer.from(data.slice(2),"hex");
-      const gas=Number(BigInt(receipt.gasUsed));
-      const zeros=input.reduce((n,x)=>n+Number(!x),0);
-      const floor=21000+40*input.length-30*zeros;
-      assert.ok(gas>=floor && gas<=2**24);
-      wire.push({bytes:input.length,zeros,floor,gas});
+      wire.push(wireCost(data,Number(BigInt(receipt.gasUsed))));
       return receipt;
     };
     const naked="0x5db45e00"+statement.slice(64)+word(352)+word(0);
@@ -117,5 +134,46 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
       bytes:wire.reduce((n,w)=>n+w.bytes,0),peak:Math.max(...wire.map(w=>w.gas)),
       transactions:wire.length,proofBytes:proof.length/2,proofMs:result.proofMs,hash:receipt.transactionHash};
   }
-  return {verifier,vk:plan.key,spend};
+  const shared=quoteCalls({rpc,verifier,transact,sig,word,encode:abi,wireCost});
+  const {statement,deadline,ready}=shared;
+
+  const stageCall=(expiry,legs,index,proof=legs[index].proof)=>abi(
+    "stageQuoteLeg(uint256,bool,bytes,bytes,bytes)",
+    [statement(legs[0]),statement(legs[1]),proof],deadline(expiry)+word(index));
+  const lastCall=(expiry,legs,index,proof=legs[index].proof)=>abi(
+    "settleLast(uint256,bytes,bytes,bytes)",
+    [statement(legs[0]),statement(legs[1]),proof],deadline(expiry));
+  async function sendQuote(data,who) {
+    const receipt=await transact(data,"0x0",verifier,who);
+    const cost=wireCost(data,Number(BigInt(receipt.gasUsed)));
+    return {wire:[cost],transactions:1,gas:cost.gas,peak:cost.gas,bytes:cost.bytes,hash:receipt.transactionHash};
+  }
+  const reject=data=>assert.rejects(()=>rpc("eth_call",{to:verifier,data,gas:"0x1000000"},"latest"),/revert/i);
+  async function stageLeg(to,leg,expiry,legs,index) {
+    assert.equal(to,pool);
+    assert.equal(legs[index],leg);
+    assert.ok(plan.folded);
+    await reject(encode("spend(bytes,bytes)",leg.statement,leg.proof));
+    await reject(encode("prepare(bytes,bytes)",leg.statement,leg.proof.slice(0,5696)));
+    await reject(stageCall(expiry,legs,index,legs[1-index].proof));
+    await reject(stageCall(expiry,legs,index,mutate(leg.proof,leg.proof.length/2-1)));
+    assert.equal(await ready(leg),false);
+    const accounts=await rpc("eth_accounts");
+    const data=stageCall(expiry,legs,index);
+    const result=await sendQuote(data,accounts[3+index]);
+    assert.equal(await ready(leg),true);
+    await reject(data);
+    return {...result,directP3:true,proofBytes:leg.proof.length/2,proofMs:leg.proofMs};
+  }
+  async function settleLast(expiry,legs,index) {
+    assert.ok(await ready(legs[1-index]) && !await ready(legs[index]));
+    await reject(lastCall(expiry,legs,index,legs[1-index].proof));
+    await reject(lastCall(expiry,legs,index,mutate(legs[index].proof,2848)));
+    const data=lastCall(expiry,legs,index);
+    const result=await sendQuote(data,(await rpc("eth_accounts"))[5]);
+    assert.ok(!await ready(legs[0]) && !await ready(legs[1]));
+    await reject(data);
+    return {...result,directP3:true,proofBytes:legs[index].proof.length/2,proofMs:legs[index].proofMs};
+  }
+  return {verifier,vk:plan.key,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
 }
