@@ -47,7 +47,7 @@ TITLES = [
     'Wallets and trades','Funding and yield','Anchorcalls and Powercalls',
     'Deposits per group','Powercall ports per root','Proof checks','Experimental costs',
     'Wallets and escrow','CoReceipt fills','Verification and setup',
-    'Inference checks','Upgrade certificates',
+    'Inference checks','Upgrade certificates','Funded verification experiments','DirectP3Lab experiments',
 ]
 LINKS = [
     'joined-row.md, settlement-rfq.md, workshop-wire.json','verification-costs.json',
@@ -56,6 +56,7 @@ LINKS = [
     'settlement-wide.md, workshop-wire.json','solana-rows.md, solana-workloads.md, solana-payword-rpc.md',
     'solana-workloads.md, coreceipt-cost.json','solana-mldsa.md, solana-workloads.md',
     'public-inference-equations.md','native-witness-folds.md, live-agent-upgrade.md',
+    'settlement-spends.json','direct-p3-payment.json',
 ]
 CONCLUSIONS = [
     ('Optimize the witness and its transport together.',
@@ -82,6 +83,10 @@ CONCLUSIONS = [
      'These are selected matrix checks. They do not establish complete token generation. The committed case moves far fewer bytes. A holder with weights has a different verification task.'),
     ('Fix a public capacity class before optimizing the prover.',
      'Automatic and fixed pairs use the same Everyday80 statement per role. The fixed class is narrower. The last row is a separate Standard128 exercise. The timings are individual runs.'),
+    ('Charge every call through independent exit.',
+     'Reduction experiments change verifier assumptions. Solo exit totals include publication gas. Only its 21,000 base gas enters the lower bound because publication bytes were unrecorded.'),
+    ('Compare gas savings with browser proving time.',
+     'Local Osaka payments with experimental proofs. Selected folded proofs have fixed-challenge rank checks. Hiding and end-to-end soundness remain open. Each total includes root publication once. Setup is separate.'),
 ]
 
 
@@ -103,6 +108,29 @@ def storage_minimum(row):
         return row['items']
     return {'portal reserve':1,'rotate 12':3,'anchor burn + emit + ETH':3,
             'request settled':11,'request expired':10}.get(key,0)
+
+
+def funded_experiment(r,entries):
+    # Publication has a receipt total only. Charge the base transaction
+    # cost without guessing a payload or borrowing a different run's wire.
+    missing = 'floor' not in r
+    if missing and r['name'] != 'Transfer through recipient exit':
+        raise ValueError('Unexpected incomplete receipt')
+    if missing:
+        parts = {x['name']:x for x in entries if x['evidence']==r['evidence'] and x is not r}
+        assert set(parts) == {'Private transfer','Independent withdrawal'}
+        assert sum(x['tx'] for x in parts.values())+1 == r['tx']
+        assert 21000 <= r['gas']-sum(x['gas'] for x in parts.values()) <= CAP
+        floor = 21000 + sum(x['floor'] for x in parts.values())
+        wire = dict(known_bytes=sum(x['data'] for x in parts.values()), basis='known calldata + base')
+    else:
+        floor = r['floor']
+        wire = dict(bytes=r['data'],wire_floor_gas=floor,intrinsic_gas=r['intrinsic'],basis='same calldata')
+    if 'proof_bytes' in r:
+        wire.update(proof_bytes=r['proof_bytes'],browser_prove_ms=r['browser_prove_ms'])
+    assert floor <= r['gas']
+    return dict(gas=r['gas'],catalog_gas=r['gas'],bound_gas=floor,fee_usd=GAS_USD*r['gas'],
+                bound_usd=GAS_USD*floor,multiple=r['gas']/floor,**wire)
 
 
 def ethereum(group,r,wire,raw):
@@ -200,17 +228,23 @@ def catalog():
     raw={r['name']:r for r in json.loads(snapshot.read_text())['rows']}
     wire=json.loads((NOTES/'workshop-wire.json').read_text())
     rows=[]
-    for g,((title,entries),expected) in enumerate(zip(groups.items(),TITLES,strict=True),1):
-        family,detail = title.split(' · ')
-        assert detail==expected
+    # Printed IDs and references follow this atlas, independent of calculator order.
+    sections = {title.split(' · ')[1]: (title.split(' · ')[0],entries) for title,entries in groups.items()}
+    assert len(groups)==len(sections)==len(TITLES)==len(LINKS)==len(CONCLUSIONS)
+    assert sections.keys()==set(TITLES)
+    for g,detail in enumerate(TITLES,1):
+        family,entries = sections[detail]
         for r in entries:
-            values = ethereum(g,r,wire,raw) if family=='EVM' else solana(g,r) if family=='Solana' else host(r)
+            if detail in ('Funded verification experiments','DirectP3Lab experiments'):
+                values = funded_experiment(r, entries)
+            else:
+                values = ethereum(g,r,wire,raw) if family=='EVM' else solana(g,r) if family=='Solana' else host(r)
             if 'fee_usd' in values:
                 values['per_item_usd']=values['fee_usd']/r['units']
             rows.append(dict(id=f'{len(rows)+1:03}',group=g,family=family,category=detail,
                              name=r['name'].replace('↳ ','Part · '),evidence=r['evidence'],
                              transactions=r.get('tx'),items=r['units'],**values))
-    assert len(rows)==112
+    assert len(rows)==135
     return rows
 
 
@@ -228,7 +262,7 @@ def usd(x):
 
 
 def markdown(rows):
-    lines = ['# The cost of 112 workshop operations','',
+    lines = [f'# The cost of {len(rows)} workshop operations','',
         '15 December 2026. Fixed scenario of $1,399.855/ETH, 0.758122594 gwei and $56/SOL. Fees exclude principal, deployment, refundable balances and durable reserves. Lines may overlap. Do not sum them.','',
         'A multiple compares current work with one named constraint. It is an upper limit on the speedup from changing only what the constraint leaves free. It is not a prediction of attainable savings. Host read times are illustrative. The methods and sources follow the tables.','']
     for i,title in enumerate(TITLES,1):

@@ -3,7 +3,8 @@ from decimal import Decimal
 import json
 import unittest
 
-from workshop_costs import DEFAULTS, NOTES, costs, priced
+from spend_price import direct_catalog
+from workshop_costs import DEFAULTS, NOTES, costs, priced, visual
 
 
 class Comparison(unittest.TestCase):
@@ -17,6 +18,22 @@ class Comparison(unittest.TestCase):
     def table(self,**kwargs):
         return {(r['group'].split(' · ')[1],r['name']):r
                 for r in priced(self.groups,{**self.params,**kwargs})}
+
+    def test_offline_atlas(self):
+        page = (NOTES.parent/'map/workshop-costs.html').read_text()
+        self.assertTrue(page == visual(self.groups,self.params,atlas=True),
+                        "Refresh with workshop_costs.py --atlas docs/map/workshop-costs.html")
+
+    def test_direct_lab_scope(self):
+        for key,value in [('tier','Everyday80'),('conditional',True),('settled',False),('publication',0)]:
+            data = json.loads((NOTES/'direct-p3-payment.json').read_text())
+            data['runs']['browser']['receipt'][key] = value
+            with self.assertRaises(ValueError):
+                list(direct_catalog(data))
+        data = json.loads((NOTES/'direct-p3-payment.json').read_text())
+        data['runs']['browser']['receipt']['publicationWire']['input'] = '0x00000000'
+        with self.assertRaises(ValueError):
+            list(direct_catalog(data))
 
     def test_snapshot(self):
         self.assertTrue(self.raw['excluded'])

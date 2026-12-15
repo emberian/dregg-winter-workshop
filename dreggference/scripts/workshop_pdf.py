@@ -37,10 +37,10 @@ def width(s,font='R',sz=11):
 
 
 class Book:
-    def __init__(self):
+    def __init__(self, count):
         OUT.parent.mkdir(exist_ok=True,parents=True)
         self.c = canvas.Canvas(str(OUT),pagesize=(WIDTH,HEIGHT),invariant=1)
-        self.c.setSubject('Fees, conditional lower bounds and engineering comparisons across 112 cases')
+        self.c.setSubject(f'Fees, conditional lower bounds and engineering comparisons across {count} cases')
         self.c.setCreator('Dregg winter workshop')
         self.c.setTitle('What does verification have to cost? | Dregg winter workshop')
         self.c.setAuthor('Dregg winter workshop')
@@ -84,7 +84,7 @@ class Book:
         assert self.paragraph(PAD,110,sub,sz=12,leading=16)<=161
         self.box(PAD,838,L,0.8,RULE)
         self.text(PAD,857,'15 DEC 2026     /     LOCAL MEASUREMENTS     /     FIXED PRICE SCENARIO',9,'B',QUIET)
-        self.text(END,857,f'{self.n:02}    /    17',10,'B',color,True)
+        self.text(END,857,f'{self.n:02}    /    {len(TITLES)+5}',10,'B',color,True)
 
     def note(self,y,title,body,fill=LIGHT):
         self.box(PAD,y,L,94,fill)
@@ -114,7 +114,7 @@ class Book:
 
 
 def intro(b,rows):
-    b.page('Cost atlas    /    112 scenarios','What does verification have to cost?',
+    b.page(f'Cost atlas    /    {len(rows)} scenarios','What does verification have to cost?',
            'The answer depends on what must stay fixed. Each teal bar shows how much of today’s fee is explained by a specific constraint. The rest includes useful work as well as avoidable overhead.')
     b.text(PAD,167,'SELECTED JOBS',10,'B',QUIET)
     for x,title in [(422,'FEE'),(517,'BOUND'),(END,'FEE / BOUND')]:
@@ -139,8 +139,8 @@ def intro(b,rows):
     b.heading(663,'Jump to a section')
     for j,(name,num) in enumerate([('Physics and information',2),('What the proof must carry',3),('How to read the bounds',4),
                                    ('EVM wallets and host actions',5),('Batching and proof checks',8),('Solana fees and capital',12),
-                                   ('Inference and upgrades',15),('Sources and reproduction',17)]):
-        b.jump(PAD+(j%2)*310,690+(j//2)*21,f'{num:02}    {name}',num)
+                                   ('Inference and upgrades',15),('Funded verification experiments',17),('DirectP3Lab experiments',18),('Sources and reproduction',19)]):
+        b.jump(PAD+(j%2)*310,688+(j//2)*19,f'{num:02}    {name}',num)
     b.paragraph(PAD,789,'Prices use $1,399.855 per ETH, 0.758122594 gwei, $56 per SOL and no priority bid. Totals exclude setup unless stated. Scenarios overlap. Adding the rows would double count.',sz=11.1,leading=15)
 
 
@@ -221,6 +221,10 @@ STORIES = [
      'At 1 Gbit/s, 4,721,605 bytes occupy 37.77 ms of link time. Committed activations reduce this to 6.34 ms. The experiments differ in their disclosure model and proving work.'),
     ('A smaller public capacity cut HOL proving time by 9.1x',
      'At the same Everyday80 statement the narrower public class reduced proving from 81.67 to 8.99 s. Checking improved only from 21.26 to 18.13 ms. The size class itself must be safe to publish.'),
+    ('Include the recipient’s withdrawal',
+     'The Everyday80 input experiment used four calls for transfer, one to publish and four to withdraw. The nine calls used 118,066,728 gas. The quote with all four exits took 27 calls.'),
+    ('A smaller proof takes longer in this run',
+     'Log inverse rate 8 used about 26.10M gas through exit and 12.83 seconds of browser proving. The first folded rate 5 capture used 28.77M gas and 2.50 seconds. These are individual local runs.'),
 ]
 
 
@@ -269,6 +273,10 @@ def group(b,n,rows):
         key = 'Link = one 1 Gbit/s transfer. Read = one 50 GB/s scan. Both are hypothetical reference times.'
     elif sol:
         key = 'Bound = fewer packets at fixed work. Bar = bound / fee. Fees exclude stage funding and rent.'
+    elif n==14:
+        key = 'Bound = recorded calldata. Each through-exit total includes row 123 once. Setup excluded.'
+    elif n==13:
+        key = 'Bound = measured calldata plus base gas only for the unrecorded publication payloads in 116 and 119.'
     else:
         key = 'Bound = same calldata. Bar = bound / fee. Includes fresh slots on rows 015-021 and 033-047.'
     b.text(PAD,y,key,10,'R',QUIET,limit=L)
@@ -327,11 +335,11 @@ def sources(b):
 
 if __name__=='__main__':
     rows=catalog()
-    b=Book()
+    b=Book(len(rows))
     intro(b,rows)
     foundations(b)
     for n in range(1,len(TITLES)+1):
         group(b,n,rows)
     sources(b)
-    assert b.n==17
+    assert b.n==len(TITLES)+5
     b.c.save()

@@ -45,10 +45,12 @@ def costs(snapshot):
     add(g,'Final pair call only','Requires two prior proofs',295807,1)
 
     # Keep experimental verifier reductions distinct from the original route.
-    g = 'EVM · Funded verification experiments'
-    catalog = runpy.run_path(str(HERE/'spend_price.py'))['catalog']
-    for name,evidence,bill in catalog(json.loads((NOTES/'settlement-spends.json').read_text())):
-        add(g,name,evidence,**bill)
+    spends = runpy.run_path(str(HERE/'spend_price.py'))
+    for g,loader,archive in [
+            ('EVM · Funded verification experiments','catalog','settlement-spends.json'),
+            ('EVM · DirectP3Lab experiments','direct_catalog','direct-p3-payment.json')]:
+        for name,evidence,bill in spends[loader](json.loads((NOTES/archive).read_text())):
+            add(g,name,evidence,**bill)
 
     g = 'EVM · Funding and yield'
     action(g,'ETH deposit and root','Same transaction','individual deposits 1')
@@ -205,6 +207,31 @@ def priced(groups,params):
             yield out
 
 
+def visual(groups,params,atlas=False):
+    src = (HERE/'workshop_costs.html.in').read_text()
+    values = {k:float(v) for k,v in params.items()}
+    payload = json.dumps([values,groups],separators=(',',':')).replace('<','\\u003c')
+    fragment = src.replace('@SCENARIOS@',payload)
+    if not atlas:
+        return fragment
+    return """<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Workshop costs · Local scenarios</title>
+<!-- Regenerate with python3 -B dreggference/scripts/workshop_costs.py --atlas docs/map/workshop-costs.html -->
+<style>
+body{--muted:#dbe7eb;--viz-series-1:#00776d;--orange:#af4810;background:#f7fafb;color:#122d3b;
+font:16px/1.5 system-ui;max-width:48rem;margin:2rem auto;padding:0 1rem;font-variant-numeric:tabular-nums}
+h2{margin:0}a{color:#086079}label{display:grid;gap:.3rem;font-size:.86rem;font-weight:600;min-width:0}
+input,select{min-width:0;max-width:100%;border:1px solid #89a7b0;padding:.6rem;border-radius:.35rem;font:inherit;background:white;color:inherit}
+.viz-controls:not([hidden]){display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.8rem}
+.text-small{font-size:.88rem;color:#395765}.cost-entry{background:white;padding:.8rem;border:1px solid var(--muted);border-radius:.5rem}
+</style>
+<main>
+<p>Local measurements and a historical Devnet trace. Change prices and budget to compare fees.
+Totals overlap. Refundable balances and durable reserves appear separately.</p>
+""" + fragment + "</main></html>\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for key,default in DEFAULTS.items():
@@ -213,6 +240,7 @@ def main():
     parser.add_argument('--snapshot',type=Path,default=NOTES/'verification-costs.json')
     parser.add_argument('--json',action='store_true')
     parser.add_argument('--visual',type=Path,help='Write an interactive comparison fragment')
+    parser.add_argument('--atlas',type=Path,help='Write the standalone offline comparison page')
     args_ = parser.parse_args()
     params = {k:getattr(args_,k) for k in DEFAULTS}
     for k,v in params.items():
@@ -220,13 +248,13 @@ def main():
             parser.error('invalid '+k)
     groups = costs(args_.snapshot)
     rows = list(priced(groups,params))
-    if args_.visual:
+    if args_.visual or args_.atlas:
         if any(v > 10**12 for v in params.values()):
             parser.error('interactive prices must be at most 1e12')
-        src = (HERE/'workshop_costs.html.in').read_text()
-        values = {k:float(v) for k,v in params.items()}
-        payload = json.dumps([values,groups],separators=(',',':')).replace('<','\\u003c')
-        args_.visual.write_text(src.replace('@SCENARIOS@',payload))
+        if args_.visual:
+            args_.visual.write_text(visual(groups,params))
+        if args_.atlas:
+            args_.atlas.write_text(visual(groups,params,atlas=True))
     if args_.json:
         print(json.dumps(rows,indent=2))
         return
@@ -243,6 +271,8 @@ def main():
             unit = Decimal(entry['each'])
             note = 'over budget' if not entry['fits'] else 'within budget'
             print(f"{entry['name']:31} {entry['tx']:3d} tx  ${cost:10,.5f} total  ${unit:10,.5f} each  {note:13}  {entry['evidence']}")
+            if 'proof_bytes' in entry:
+                print(f"    browser proof work {entry['proof_bytes']:,} B  {entry['browser_prove_ms']:,.1f} ms")
             if 'stage_usd' in entry:
                 print(f"    durable ${Decimal(entry['durable_usd']):.5f}  refundable peak ${Decimal(entry['stage_usd']):.5f}")
 

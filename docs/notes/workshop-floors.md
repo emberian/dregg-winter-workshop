@@ -52,13 +52,49 @@ The [SI value of c](https://www.nist.gov/pml/special-publication-330/sp-330-sect
 - **Host.** Timings are observations from [inference](public-inference-equations.md), [capacity classes](native-witness-folds.md) and the [upgrade test](live-agent-upgrade.md). No hardware hourly price is assumed. The host multiple divides measured check time by one hypothetical serial read of the published object. No mandatory number of reads or attainable speedup follows.
 - **Scope.** The complete [catalog](verification-costs.md) explains trust, setup costs and component tests. Multiple rows may describe the same history. In particular, proof steps, release calls, grouped runs and exits must not be added to their enclosing totals. The fresh [row wire counts](workshop-wire.json) replace the earlier browser run only for the paired gas and byte comparison. The CSV retains the original gas in a separate column. The [host snapshot](verification-costs.json) includes the aggregate costs of the separate-call controls.
 
+## Funded verification experiments
+
+The [offline calculator](../map/workshop-costs.html) places funded experiments near
+the original wallet route. The printed atlas keeps the earlier IDs and appends
+them as rows 113–122. The [receipt log](settlement-spends.json) has exact
+transaction bytes for the transfers, independent withdrawals and quotes.
+In rows 116 and 119 the publication receipt contributes its full gas charge,
+but the payload was not recorded. The bound counts only 21,000 base gas
+for publication. The CSV reports `known_bytes` and leaves the complete
+wire count empty. Extra reductions change verifier assumptions.
+
+## DirectP3Lab payments
+
+Rows 123–135 use a separate [local Osaka capture](direct-p3-payment.json).
+Each of four controls includes transfer, root publication and independent
+withdrawal. The 4-byte `commitRoot()` call cost 76,021 gas. Its exact
+transport floor is 21,160 gas. The calculator shows that call separately
+and includes it once in each total. No setup gas enters these totals.
+The earlier experiments above retain their own evidence limits.
+
+| Browser run | Calls through exit | Gas | Calldata bytes | Browser proving time |
+|---|---:|---:|---:|---:|
+| Folded, log inverse rate 5 | 3 | 28,769,277 | 140,204 | 2.50 s |
+| Folded, log inverse rate 8 | 3 | 26,095,784 | 119,308 | 12.83 s |
+| Unfolded, log inverse rate 5 | 5 | 37,413,213 | 136,436 | 2.49 s |
+| Folded rebuild, log inverse rate 5 | 3 | 28,780,729 | 140,716 | 2.49 s |
+
+Times sum browser proving for both legs in each individual capture.
+Log inverse rate 8 saved 2,673,493 gas over the first folded run while
+adding 10.34 seconds of proving. See the [settlement report](direct-p3-payment.md) for the scope of
+the fixed-challenge rank checks on folded proofs. Hiding and end-to-end soundness remain open.
+
 ## Reproduction
 
 Run from the repository root. The generator reads the recorded measurements and requires no network.
 
 ```sh
+mkdir -p output/pdf
 python3 -B dreggference/scripts/cost_floors.py --csv output/pdf/workshop-costs.csv --markdown output/pdf/workshop-costs.md
+python3 -B scripts/check-direct-p3-payment --archive
 python3 -B dreggference/scripts/test_cost_floors.py
+python3 -B dreggference/scripts/test_workshop_costs.py
+python3 -B docs/notes/review-claims.py --strict
 python3 -B dreggference/scripts/workshop_pdf.py
 ```
 

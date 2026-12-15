@@ -1,7 +1,7 @@
 # Can the combined q32 counter consume its own shape?
 
 **Yes for a fixed candidate shape, conditional on the child prefix.**
-The current 14,785,885-byte book with factored bank arithmetic passed
+The 14,785,885-byte book with factored bank arithmetic passed
 the same profiler. It charges 33,169,142 words under the candidate
 ceilings. The q32 slack is 17,003,530 words after 29,335 masks and
 alignment. At q31 the deficit is 8,162,294 words. Step four consumed
@@ -9,6 +9,18 @@ alignment. At q31 the deficit is 8,162,294 words. Step four consumed
 29,335. The respective duplex counts were 13,851 and 13,872.
 Both logs checked against the ceiling. The run still depends on the
 prefix assumptions below.
+
+## Native placement by registration
+
+Each q32 layout has 50,319,360 usable words. Each mask costs five words.
+Round the mask bank up to a multiple of 256 words before subtracting
+it and the tiled data from capacity. These are two historical layouts.
+See [guest routes](guest-routes.md) for the later positional-call results.
+
+| Registration bytes | Tiled words | Masks charged | Extra alignment words | Slack words |
+|---:|---:|---:|---:|---:|
+| 14,785,885 | 33,169,142 | 29,335 | 13 | 17,003,530 |
+| 14,714,405 | 42,242,210 | 29,351 | 189 | 7,930,206 |
 
 ## Earlier comparison
 
@@ -68,9 +80,8 @@ except that [bankSlot](../../panzk/lean/PanZk/Zkvm/FpPcs.lean) allocates
 its digest only once per route, on the last row. The 20-bit Arena
 therefore fits without a suffix cut.
 
-Native placement has 50,319,360 usable words at q32. The 29,287
-coprocessor masks and 64 batch masks cost 146,755 words plus 189 for
-alignment. After the tiled table, 7,930,206 words remain. The next bank
+For the 14,714,405-byte registration, 29,287 coprocessor masks and
+64 batch masks give the second [placement](#native-placement-by-registration). The next bank
 has 3,417 spare rows. On this registration one extra lane class of
 32,768 predecessor rows at 712 region words and 68 pointers per row
 would add 25,559,040 words, exceeding the margin.

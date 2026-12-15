@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Workshop costs · Local scenarios</title>
+<!-- Regenerate with python3 -B dreggference/scripts/workshop_costs.py --atlas docs/map/workshop-costs.html -->
+<style>
+body{--muted:#dbe7eb;--viz-series-1:#00776d;--orange:#af4810;background:#f7fafb;color:#122d3b;
+font:16px/1.5 system-ui;max-width:48rem;margin:2rem auto;padding:0 1rem;font-variant-numeric:tabular-nums}
+h2{margin:0}a{color:#086079}label{display:grid;gap:.3rem;font-size:.86rem;font-weight:600;min-width:0}
+input,select{min-width:0;max-width:100%;border:1px solid #89a7b0;padding:.6rem;border-radius:.35rem;font:inherit;background:white;color:inherit}
+.viz-controls:not([hidden]){display:grid;grid-template-columns:repeat(auto-fit,minmax(11rem,1fr));gap:.8rem}
+.text-small{font-size:.88rem;color:#395765}.cost-entry{background:white;padding:.8rem;border:1px solid var(--muted);border-radius:.5rem}
+</style>
+<main>
+<p>Local measurements and a historical Devnet trace. Change prices and budget to compare fees.
+Totals overlap. Refundable balances and durable reserves appear separately.</p>
+<div id="workshop-fees-v1" class="tabular-nums">
+  <style>
+    #workshop-fees-v1{display:grid;gap:14px;min-width:0;container-type:inline-size}
+    #workshop-fees-v1 .cost-entry{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:5px 16px;align-items:baseline}
+    #workshop-fees-v1 .cost-meta{display:flex;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;grid-column:1/-1}
+    #workshop-fees-v1 .cost-list{display:grid;gap:12px}
+    #workshop-fees-v1 .cost-line{height:5px;background:var(--muted);grid-column:1/-1;overflow:hidden;border-radius:3px}
+    #workshop-fees-v1 .cost-line span{display:block;height:100%;background:var(--viz-series-1)}
+    #workshop-fees-v1 .cost-price{text-align:end}
+    #workshop-fees-v1 .cost-line span.above{background:var(--orange)}
+    #workshop-fees-v1 .cost-entry strong{font-weight:500}
+    @container(max-width:410px){#workshop-fees-v1 .cost-entry{column-gap:6px}}
+  </style>
+  <h2>Workshop costs</h2>
+  <label class="form-label">Operation
+    <select id="cost-view" class="form-select"></select>
+  </label>
+  <div class="viz-controls" id="cost-controls"></div>
+  <div class="cost-meta text-small" id="cost-scale" aria-live="polite"></div>
+  <div id="cost-list" class="cost-list"></div>
+</div>
+<script>
+(() => {
+  const root = document.getElementById('workshop-fees-v1')
+  const [defaults, groups] = [{"eth":1399.855,"gwei":0.758122594,"sol":56.0,"bid":0.0,"budget":30.0},{"EVM \u00b7 Wallets and trades":[{"name":"Private transfer","evidence":"Accepted \u00b7 Everyday80","gas":101589007,"tx":9,"units":1},{"name":"Transfer through recipient exit","evidence":"Accepted \u00b7 Everyday80","gas":203314961,"tx":19,"units":1},{"name":"Private transfer","evidence":"Accepted \u00b7 Standard128","gas":102613245,"tx":9,"units":1},{"name":"Bilateral quote","evidence":"Accepted \u00b7 both legs","gas":203330266,"tx":19,"units":1},{"name":"Quote through both payouts","evidence":"Accepted \u00b7 both exits","gas":406562675,"tx":37,"units":1},{"name":"Quote through all four exits","evidence":"Accepted \u00b7 includes change","gas":609773256,"tx":55,"units":1},{"name":"Final pair call only","evidence":"Requires two prior proofs","gas":295807,"tx":1,"units":1}],"EVM \u00b7 Funded verification experiments":[{"name":"Exact arithmetic transfer","evidence":"Original equations \u00b7 Everyday80","gas":77145080,"tx":7,"units":1,"data":229436,"peak":13941961,"floor":9189260,"intrinsic":3763904},{"name":"Private transfer","evidence":"Extra reductions \u00b7 Everyday80 input","gas":58962985,"tx":4,"units":1,"data":192048,"peak":15525134,"floor":7640940,"intrinsic":3106776},{"name":"Independent withdrawal","evidence":"Extra reductions \u00b7 Everyday80 input","gas":59027722,"tx":4,"units":1,"data":192240,"peak":15524990,"floor":7649100,"intrinsic":3110040},{"name":"Transfer through recipient exit","evidence":"Extra reductions \u00b7 Everyday80 input","gas":118066728,"tx":9,"units":1},{"name":"Private transfer","evidence":"Extra reductions \u00b7 Standard128 input","gas":59799228,"tx":4,"units":1,"data":202256,"peak":16200832,"floor":8035790,"intrinsic":3264716},{"name":"Independent withdrawal","evidence":"Extra reductions \u00b7 Standard128 input","gas":59874337,"tx":4,"units":1,"data":202736,"peak":16276001,"floor":8056100,"intrinsic":3272840},{"name":"Transfer through recipient exit","evidence":"Extra reductions \u00b7 Standard128 input","gas":119749586,"tx":9,"units":1},{"name":"Bilateral quote","evidence":"Shared maps \u00b7 Everyday80 inputs","gas":106241242,"tx":11,"units":1,"data":461164,"peak":15525038,"floor":18361810,"intrinsic":7483324},{"name":"Quote through both payouts","evidence":"Shared maps \u00b7 Everyday80 inputs","gas":224244019,"tx":19,"units":1,"data":845580,"peak":15525290,"floor":33657150,"intrinsic":13702260},{"name":"Quote through all four exits","evidence":"Shared maps \u00b7 Everyday80 inputs","gas":342223685,"tx":27,"units":1,"data":1229420,"peak":15525314,"floor":48929930,"intrinsic":19912172}],"EVM \u00b7 DirectP3Lab experiments":[{"name":"Publish root","evidence":"Shared call shape \u00b7 included in totals","gas":76021,"tx":1,"units":1,"data":4,"peak":76021,"floor":21160,"intrinsic":21064},{"name":"Transfer","evidence":"Folded \u00b7 log inverse rate 5","gas":14311894,"tx":1,"units":1,"data":69988,"peak":14311894,"floor":2806150,"intrinsic":1135060,"proof_bytes":69504,"browser_prove_ms":1244.6299999952316},{"name":"Independent withdrawal","evidence":"Folded \u00b7 log inverse rate 5","gas":14381362,"tx":1,"units":1,"data":70212,"peak":14381362,"floor":2815260,"intrinsic":1138704,"proof_bytes":69728,"browser_prove_ms":1251.0149999856949},{"name":"Transfer through recipient exit","evidence":"Folded \u00b7 log inverse rate 5","gas":28769277,"tx":3,"units":1,"data":140204,"peak":14381362,"floor":5642570,"intrinsic":2294828,"proof_bytes":139232,"browser_prove_ms":2495.6449999809265},{"name":"Transfer","evidence":"Folded \u00b7 log inverse rate 8","gas":12984841,"tx":1,"units":1,"data":59812,"peak":12984841,"floor":2400490,"intrinsic":972796,"proof_bytes":59328,"browser_prove_ms":6471.009999990463},{"name":"Independent withdrawal","evidence":"Folded \u00b7 log inverse rate 8","gas":13034922,"tx":1,"units":1,"data":59492,"peak":13034922,"floor":2387630,"intrinsic":967652,"proof_bytes":59008,"browser_prove_ms":6361.310000002384},{"name":"Transfer through recipient exit","evidence":"Folded \u00b7 log inverse rate 8","gas":26095784,"tx":3,"units":1,"data":119308,"peak":13034922,"floor":4809280,"intrinsic":1961512,"proof_bytes":118336,"browser_prove_ms":12832.319999992847},{"name":"Transfer","evidence":"Unfolded \u00b7 log inverse rate 5","gas":18637799,"tx":2,"units":1,"data":68168,"peak":13094560,"floor":2744390,"intrinsic":1122956,"proof_bytes":66520,"browser_prove_ms":1253.7050000429153},{"name":"Independent withdrawal","evidence":"Unfolded \u00b7 log inverse rate 5","gas":18699393,"tx":2,"units":1,"data":68264,"peak":13155830,"floor":2750870,"intrinsic":1125548,"proof_bytes":66616,"browser_prove_ms":1233.7800000309944},{"name":"Transfer through recipient exit","evidence":"Unfolded \u00b7 log inverse rate 5","gas":37413213,"tx":5,"units":1,"data":136436,"peak":13155830,"floor":5516420,"intrinsic":2269568,"proof_bytes":133136,"browser_prove_ms":2487.4850000739098},{"name":"Transfer","evidence":"Folded rebuild \u00b7 log inverse rate 5","gas":14326680,"tx":1,"units":1,"data":70564,"peak":14326680,"floor":2828590,"intrinsic":1144036,"proof_bytes":70080,"browser_prove_ms":1252.6349999904633},{"name":"Independent withdrawal","evidence":"Folded rebuild \u00b7 log inverse rate 5","gas":14378028,"tx":1,"units":1,"data":70148,"peak":14378028,"floor":2812130,"intrinsic":1137452,"proof_bytes":69664,"browser_prove_ms":1233.824999988079},{"name":"Transfer through recipient exit","evidence":"Folded rebuild \u00b7 log inverse rate 5","gas":28780729,"tx":3,"units":1,"data":140716,"peak":14378028,"floor":5661880,"intrinsic":2302552,"proof_bytes":139744,"browser_prove_ms":2486.4599999785423}],"EVM \u00b7 Funding and yield":[{"name":"ETH deposit and root","evidence":"Same transaction","gas":154582,"tx":1,"units":1,"components":["individual deposits 1"],"data":100,"floor":23800,"intrinsic":22120},{"name":"ETH deposit then publish","evidence":"Separate publication","gas":182560,"tx":2,"units":1,"components":["first ETH deposit","publish first root"],"data":104,"floor":44960,"intrinsic":43184},{"name":"Counterfactual deposit","evidence":"Funding, sweep and root","gas":294222,"tx":3,"units":1,"components":["fund counterfactual address","sweep ETH into vault","publish swept root"],"data":232,"floor":68530,"intrinsic":65212},{"name":"Token deposit","evidence":"Mock ERC20 \u00b7 approval and root","gas":203438,"tx":2,"units":1,"components":["token approval","token deposit + publish"],"data":232,"floor":47590,"intrinsic":44236},{"name":"Yield deposit","evidence":"Mock pool \u00b7 approval and root","gas":390585,"tx":3,"units":1,"components":["yield approval","deposit yield","publish yield root"],"data":236,"floor":68270,"intrinsic":65108},{"name":"Yield exit","evidence":"Mock pool \u00b7 registered root","gas":217179,"tx":2,"units":1,"components":["yield exit root","redeem yield"],"data":584,"floor":55790,"intrinsic":47516},{"name":"Yield round trip","evidence":"Mock pool \u00b7 registered exit","gas":607764,"tx":5,"units":1,"components":["yield approval","deposit yield","publish yield root","yield exit root","redeem yield"],"data":820,"floor":124060,"intrinsic":112624}],"EVM \u00b7 Anchorcalls and Powercalls":[{"name":"Fund reserve","evidence":"Host only","gas":47708,"tx":1,"units":1,"components":["portal reserve"],"data":4,"floor":21160,"intrinsic":21064},{"name":"First rotation","evidence":"Includes registration","gas":165738,"tx":2,"units":1,"components":["rotate 12 root","rotate 12"],"data":456,"floor":53550,"intrinsic":46620},{"name":"Anchorcall and ETH","evidence":"Registered \u00b7 reserve already funded","gas":185443,"tx":2,"units":1,"components":["anchor root","anchor burn + emit + ETH"],"data":584,"floor":57650,"intrinsic":48260},{"name":"Consume one port","evidence":"Includes registration","gas":112550,"tx":2,"units":1,"components":["register 1","separate 1"],"data":360,"floor":51210,"intrinsic":45684},{"name":"Open asynchronous request","evidence":"Escrow only","gas":278328,"tx":1,"units":1,"components":["request settled"],"data":196,"floor":26740,"intrinsic":23296},{"name":"Request through fulfillment","evidence":"Registered response","gas":407286,"tx":3,"units":1,"components":["request settled","fulfill root","fulfill + release"],"data":524,"floor":75740,"intrinsic":68096},{"name":"Request through timeout","evidence":"Includes registered rotation","gas":425607,"tx":4,"units":1,"components":["request expired","rotate 15 root","rotate 15","timeout refund"],"data":688,"floor":101860,"intrinsic":91144},{"name":"Timeout refund alone","evidence":"After era advancement","gas":49917,"tx":1,"units":1,"components":["timeout refund"],"data":36,"floor":21510,"intrinsic":21204},{"name":"Bridge tip through payout","evidence":"Fixed fold fixture \u00b7 includes inflow","gas":12035720,"tx":3,"units":1,"components":["fund domain 1","settle fixed tip","outbox payout"],"data":13612,"floor":512920,"intrinsic":242968},{"name":"Outbox payout alone","evidence":"Requires finalized tip","gas":115761,"tx":1,"units":1,"components":["outbox payout"],"data":548,"floor":31820,"intrinsic":25328}],"EVM \u00b7 Deposits per group":[{"name":"Separate \u00d7 1","evidence":"Same payer \u00b7 same final root","gas":154582,"tx":1,"units":1,"components":["individual deposits 1"],"data":100,"floor":23800,"intrinsic":22120},{"name":"Bundled \u00d7 1","evidence":"Same payer \u00b7 same final root","gas":166777,"tx":1,"units":1,"components":["fund + publish 1"],"data":196,"floor":25510,"intrinsic":22804},{"name":"Separate \u00d7 4","evidence":"Same payer \u00b7 same final root","gas":477419,"tx":4,"units":4,"components":["individual deposits 4"],"data":400,"floor":95170,"intrinsic":88468},{"name":"Bundled \u00d7 4","evidence":"Same payer \u00b7 same final root","gas":276782,"tx":1,"units":4,"components":["fund + publish 4"],"data":484,"floor":33670,"intrinsic":26068},{"name":"Separate \u00d7 16","evidence":"Same payer \u00b7 same final root","gas":1653819,"tx":16,"units":16,"components":["individual deposits 16"],"data":1600,"floor":380740,"intrinsic":353896},{"name":"Bundled \u00d7 16","evidence":"Same payer \u00b7 same final root","gas":518840,"tx":1,"units":16,"components":["fund + publish 16"],"data":1636,"floor":66400,"intrinsic":39160},{"name":"Separate \u00d7 64","evidence":"Same payer \u00b7 same final root","gas":6361147,"tx":64,"units":64,"components":["individual deposits 64"],"data":6400,"floor":1522930,"intrinsic":1415572},{"name":"Bundled \u00d7 64","evidence":"Same payer \u00b7 same final root","gas":1289061,"tx":1,"units":64,"components":["fund + publish 64"],"data":6244,"floor":197230,"intrinsic":91492}],"EVM \u00b7 Powercall ports per root":[{"name":"Separate \u00d7 1","evidence":"Includes one registration","gas":112550,"tx":2,"units":1,"components":["register 1","separate 1"],"data":360,"floor":51210,"intrinsic":45684},{"name":"Packed \u00d7 1","evidence":"Includes one registration","gas":119063,"tx":2,"units":1,"components":["register 1","packed 1"],"data":148,"floor":47920,"intrinsic":44368},{"name":"Separate \u00d7 2","evidence":"Includes one registration","gas":176846,"tx":3,"units":2,"components":["register 2","separate 2"],"data":748,"floor":82540,"intrinsic":70816},{"name":"Packed \u00d7 2","evidence":"Includes one registration","gas":153143,"tx":2,"units":2,"components":["register 2","packed 2"],"data":228,"floor":51090,"intrinsic":45636},{"name":"Separate \u00d7 4","evidence":"Includes one registration","gas":307036,"tx":5,"units":4,"components":["register 4","separate 4"],"data":1588,"floor":147940,"intrinsic":122176},{"name":"Packed \u00d7 4","evidence":"Includes one registration","gas":222413,"tx":2,"units":4,"components":["register 4","packed 4"],"data":388,"floor":57490,"intrinsic":48196},{"name":"Separate \u00d7 8","evidence":"Includes one registration","gas":570336,"tx":9,"units":8,"components":["register 8","separate 8"],"data":3396,"floor":283560,"intrinsic":226824},{"name":"Packed \u00d7 8","evidence":"Includes one registration","gas":363210,"tx":2,"units":8,"components":["register 8","packed 8"],"data":708,"floor":70230,"intrinsic":53292},{"name":"Separate \u00d7 16","evidence":"Includes one registration","gas":1103172,"tx":17,"units":16,"components":["register 16","separate 16"],"data":7268,"floor":565370,"intrinsic":440348},{"name":"Packed \u00d7 16","evidence":"Includes one registration","gas":649586,"tx":2,"units":16,"components":["register 16","packed 16"],"data":1348,"floor":95740,"intrinsic":63496},{"name":"Separate \u00d7 32","evidence":"Includes one registration","gas":2180896,"tx":33,"units":32,"components":["register 32","separate 32"],"data":15524,"floor":1149200,"intrinsic":875480},{"name":"Packed \u00d7 32","evidence":"Includes one registration","gas":1232329,"tx":2,"units":32,"components":["register 32","packed 32"],"data":2628,"floor":146850,"intrinsic":83940},{"name":"Separate \u00d7 64","evidence":"Includes one registration","gas":4361564,"tx":65,"units":64,"components":["register 64","separate 64"],"data":33060,"floor":2359830,"intrinsic":1762932},{"name":"Packed \u00d7 64","evidence":"Includes one registration","gas":2419481,"tx":2,"units":64,"components":["register 64","packed 64"],"data":5188,"floor":249070,"intrinsic":124828},{"name":"1 early and 31 remaining","evidence":"Includes one registration","gas":1273211,"tx":3,"units":32,"components":["register 32","early port 31","remaining 31 of 32"],"data":3112,"floor":182020,"intrinsic":110608}],"EVM \u00b7 Proof checks":[{"name":"s128 bridge tip dom1","evidence":"PikkuFold step","gas":11666989,"tx":1,"units":1,"components":["s128_bridge_tip_dom1"],"data":12516,"floor":447330,"intrinsic":191532},{"name":"s128 lrp n28","evidence":"PikkuFold step","gas":12949738,"tx":1,"units":1,"components":["s128_lrp_n28"],"data":17220,"floor":322230,"intrinsic":141492},{"name":"s128 lrp v4","evidence":"PikkuFold step","gas":11664286,"tx":1,"units":1,"components":["s128_lrp_v4"],"data":12516,"floor":445830,"intrinsic":190932},{"name":"s128 ttrp v4","evidence":"PikkuFold step","gas":11660081,"tx":1,"units":1,"components":["s128_ttrp_v4"],"data":12516,"floor":444570,"intrinsic":190428},{"name":"n16 johnson106","evidence":"WHIR opening","gas":2249696,"tx":1,"units":1,"components":["n16_johnson106"],"data":37348,"floor":1506010,"intrinsic":615004},{"name":"n16 johnson106 zk","evidence":"WHIR opening","gas":2544453,"tx":1,"units":1,"components":["n16_johnson106_zk"],"data":45892,"floor":1846990,"intrinsic":751396},{"name":"n16 johnson128","evidence":"WHIR opening","gas":2784887,"tx":1,"units":1,"components":["n16_johnson128"],"data":47588,"floor":1914110,"intrinsic":778244},{"name":"n16 johnson128 zk","evidence":"WHIR opening","gas":3136076,"tx":1,"units":1,"components":["n16_johnson128_zk"],"data":57412,"floor":2305900,"intrinsic":934960},{"name":"n16 qrom128","evidence":"WHIR opening","gas":7096854,"tx":1,"units":1,"components":["n16_qrom128"],"data":126884,"floor":5073380,"intrinsic":2041952},{"name":"n16 unique80","evidence":"WHIR opening","gas":14924843,"tx":1,"units":1,"components":["n16_unique80"],"data":222628,"floor":8882830,"intrinsic":3565732},{"name":"n20 johnson106","evidence":"WHIR opening","gas":3598112,"tx":1,"units":1,"components":["n20_johnson106"],"data":64708,"floor":2595700,"intrinsic":1050880},{"name":"n20 johnson128","evidence":"WHIR opening","gas":4424642,"tx":1,"units":1,"components":["n20_johnson128"],"data":81092,"floor":3249080,"intrinsic":1312232},{"name":"johnson106","evidence":"One AND row","gas":11221714,"tx":1,"units":1,"components":["smoke_and_row_evmjohnson106"],"data":43908,"floor":1766070,"intrinsic":719028},{"name":"johnson128","evidence":"One AND row","gas":12760943,"tx":1,"units":1,"components":["smoke_and_row_evmjohnson128"],"data":59236,"floor":2376820,"intrinsic":963328}],"EVM \u00b7 Experimental costs":[{"name":"GF128 rehearsal","evidence":"Payment failed \u00b7 effects reversed","gas":12761443,"tx":1,"units":1},{"name":"GF192 rehearsal","evidence":"Payment failed \u00b7 effects reversed","gas":21338661,"tx":2,"units":1},{"name":"GF256 rehearsal","evidence":"Payment failed \u00b7 effects reversed","gas":44394204,"tx":3,"units":1},{"name":"GF192 initial port layout","evidence":"Arithmetic only","gas":8416447,"tx":1,"units":1},{"name":"GF192 aligned ports","evidence":"Arithmetic only","gas":8348559,"tx":1,"units":1}],"Solana \u00b7 Wallets and escrow":[{"name":"Everyday80 transfer","evidence":"Native SOL \u00b7 signed v1","tx":50,"cu":34468526,"units":1,"durable":1483200,"stage":571230275},{"name":"Everyday80 through exit","evidence":"Native SOL \u00b7 signed v1","tx":100,"cu":68947977,"units":1,"durable":2966400,"stage":572219075},{"name":"Everyday80 funding and exits","evidence":"Native SOL \u00b7 deposits and 3 spends","tx":152,"cu":103454728,"units":1,"durable":10135200,"stage":572219075},{"name":"Standard128 transfer","evidence":"Native SOL \u00b7 signed v1","tx":55,"cu":37754061,"units":1,"durable":1483200,"stage":597680675},{"name":"Standard128 through exit","evidence":"Native SOL \u00b7 signed v1","tx":110,"cu":75513242,"units":1,"durable":2966400,"stage":597680675},{"name":"Standard128 funding and exits","evidence":"Native SOL \u00b7 deposits and 3 spends","tx":167,"cu":113315688,"units":1,"durable":10135200,"stage":597680675},{"name":"Ordered pair","evidence":"Depth 2 \u00b7 trusted joint prover","tx":121,"cu":47714492,"units":2},{"name":"Separate payments","evidence":"Depth 2 \u00b7 warm key","tx":222,"cu":93461685,"units":2},{"name":"Flat JoinSplit and payout","evidence":"Token-2022 \u00b7 warm","tx":160,"cu":90597694,"units":1},{"name":"Banked JoinSplit and payout","evidence":"Token-2022 \u00b7 warm","tx":146,"cu":39430268,"units":1},{"name":"PayWord collection","evidence":"Depth 12 \u00b7 warm key","tx":159,"cu":89783575,"units":1},{"name":"PayWord refund","evidence":"Depth 12 \u00b7 warm key","tx":157,"cu":89573551,"units":1},{"name":"PayWord registration","evidence":"Reusable key \u00b7 one time","tx":737,"cu":5649769,"units":1},{"name":"Origin reserve and credit","evidence":"Injected adapter root","tx":2,"cu":26815,"units":1},{"name":"Reserve through refund","evidence":"Host clock and escrow","tx":3,"cu":29027,"units":1}],"Solana \u00b7 CoReceipt fills":[{"name":"Archived fill","evidence":"Devnet \u00b7 fee equivalent","tx":372,"cu":107533291,"units":1,"durable":721000,"stage":1765383950},{"name":"\u21b3 Upload","evidence":"Within archived fill","tx":244,"cu":58623,"units":1},{"name":"\u21b3 Verify","evidence":"Within archived fill","tx":124,"cu":107288031,"units":1},{"name":"\u21b3 Settle","evidence":"Within archived fill","tx":1,"cu":179217,"units":1},{"name":"Public choice","evidence":"LiteSVM \u00b7 Everyday80, disclosed","tx":100,"cu":36379159,"units":1},{"name":"Proved choice","evidence":"LiteSVM \u00b7 Everyday80","tx":142,"cu":41217858,"units":1},{"name":"Proved choice \u00b7 stronger","evidence":"LiteSVM \u00b7 Standard128","tx":323,"cu":100791262,"units":1}],"Solana \u00b7 Verification and setup":[{"name":"zkLean \u00d7 1","evidence":"Word and 16 reads \u00b7 warm","tx":32,"cu":6053151,"units":1},{"name":"zkLean \u00d7 4","evidence":"Word and 16 reads \u00b7 warm","tx":41,"cu":6850608,"units":4},{"name":"zkLean \u00d7 8","evidence":"Word and 16 reads \u00b7 warm","tx":49,"cu":7542173,"units":8},{"name":"ML-DSA direct","evidence":"Signature only","tx":1,"cu":1256116,"units":1},{"name":"ML-DSA prepare","evidence":"Two key groups","tx":2,"cu":1002272,"units":1},{"name":"ML-DSA prepared","evidence":"Signature only","tx":1,"cu":351244,"units":1},{"name":"ML-DSA close","evidence":"Reclaim public cache","tx":1,"cu":9646,"units":1},{"name":"PikkuFold TTRP","evidence":"Everyday80 \u00b7 append","tx":5,"cu":2132050,"units":1},{"name":"PikkuFold LRP","evidence":"Standard128 \u00b7 append","tx":7,"cu":3244277,"units":1},{"name":"PikkuFold TTRP","evidence":"Standard128 \u00b7 append","tx":7,"cu":3242109,"units":1},{"name":"OuterLab 16","evidence":"Everyday80 \u00b7 one round","tx":24,"cu":14704068,"units":1},{"name":"OuterLab 32","evidence":"Everyday80 \u00b7 two rounds","tx":130,"cu":109126426,"units":1},{"name":"OuterLab 32","evidence":"Standard128 \u00b7 two rounds","tx":218,"cu":199692176,"units":1}],"Host \u00b7 Inference checks":[{"name":"MLP with weights","prove":15.58,"verify":15.55,"data":4195811,"evidence":"Local projection","units":1},{"name":"MLP with checkpoint","prove":10998,"verify":17.51,"data":4721605,"evidence":"Local projection","units":1},{"name":"MLP committed activations","prove":12269,"verify":9.77,"data":792880,"evidence":"Local projection","units":1},{"name":"Attention and MLP","prove":11429,"verify":22.95,"data":6819875,"evidence":"Local projection","units":1}],"Host \u00b7 Upgrade certificates":[{"name":"HOL automatic","prove":81670,"verify":21.26,"data":753280,"evidence":"Everyday80 \u00b7 automatic capacity","units":1},{"name":"HOL pinned roles","prove":8990,"verify":18.13,"data":608288,"evidence":"Everyday80 \u00b7 narrower public class","units":1},{"name":"Lean floor automatic","prove":28340,"verify":44.35,"data":959176,"evidence":"Everyday80 \u00b7 automatic capacity","units":1},{"name":"Lean floor fixed","prove":15180,"verify":36.53,"data":893056,"evidence":"Everyday80 \u00b7 shared public tier","units":1},{"name":"Lean replacement automatic","prove":32150,"verify":37.7,"data":964408,"evidence":"Everyday80 \u00b7 automatic capacity","units":1},{"name":"Lean replacement fixed","prove":15040,"verify":35.38,"data":889072,"evidence":"Everyday80 \u00b7 shared public tier","units":1},{"name":"zkLean upgrade","prove":35910,"verify":38.47,"data":1152764,"evidence":"Standard128 \u00b7 gate exercise","units":1}]}]
+  const keys = Object.keys(groups)
+  const choice = root.querySelector('#cost-view')
+  const controls = root.querySelector('#cost-controls')
+  const scale = root.querySelector('#cost-scale')
+  const list = root.querySelector('#cost-list')
+  const fields = {eth:'ETH price (USD)',gwei:'Gas price (gwei)',sol:'SOL price (USD)',bid:'Extra lamports / packet',budget:'Total fee budget (USD)'}
+  const integer = n => n.toLocaleString('en-US')
+  const usd = x => x.toLocaleString('en-US',{style:'currency',currency:'USD',maximumFractionDigits:x<0.1?5:x<1?4:2})
+  const element = (tag, value, cls) => {
+    const e = document.createElement(tag)
+    if (cls) e.className = cls
+    if (value !== undefined) e.textContent = value
+    return e
+  }
+  const valid = (k,x) => Number.isFinite(x) && x <= 1e12 && (x>0 || (x===0 && (k==='gwei'||k==='bid'))) && (k!=='bid'||Number.isInteger(x))
+  let state = {...defaults}
+  for(const name of keys) choice.add(new Option(name,name))
+  function draw(){
+    const group = choice.value
+    const local = group.startsWith('Host')
+    const sol = group.startsWith('Solana')
+    const price = sol ? (5000+state.bid)*state.sol/1e9 : state.gwei*state.eth/1e9
+    const rows = groups[group]
+    const cost = r => (sol?r.tx:r.gas)*price
+    const max = Math.max(...rows.map(r=>local?r.data:cost(r)),0.000001)
+    const active = rows.filter(r=>cost(r)<=state.budget).length
+    scale.replaceChildren()
+    if(local) scale.append(element('span','Local proof or certificate sizes and elapsed time'))
+    else {
+      scale.append(element('strong',active+' of '+rows.length+' totals within budget'))
+      scale.append(element('span',sol?'One signature per packet · fees only':'Local Osaka · total gas fees'))
+    }
+    list.replaceChildren()
+    if(group==='EVM · DirectP3Lab experiments'){
+      list.append(element('span','Experimental local payments. Fixed-challenge rank checks on selected folded proofs only. Hiding and end-to-end soundness remain open. Setup excluded.','text-small'))
+    }
+    for(const r of rows){
+      const item = element('div',undefined,'cost-entry')
+      const value = local?r.data:cost(r)
+      const priceText = local?integer(r.data)+' B':usd(value)
+      item.append(element('strong',r.name),element('strong',priceText,'cost-price'))
+      const line = element('div',undefined,'cost-line')
+      const mark = element('span')
+      mark.style.width=(value/max*100)+'%'
+      if(!local && value>state.budget) mark.className='above'
+      line.append(mark)
+      item.append(line)
+      const meta = element('div',undefined,'cost-meta text-small')
+      meta.append(element('span',r.evidence))
+      const work = local?integer(r.prove)+' ms prove · '+integer(r.verify)+' ms verify':
+        (sol && r.cu===null?'':integer(sol?r.cu:r.gas)+(sol?' CU · ':' gas · '))+r.tx+(sol?(r.tx===1?' packet':' packets'):' tx')
+      meta.append(element('span',work))
+      item.append(meta)
+      if(!local){
+        const extras = element('div',undefined,'cost-meta text-small')
+        const note = r.units>1 ? usd(value/r.units)+' each' : (r.data ? integer(r.data)+' B calldata' : '')
+        extras.append(element('span',note),element('span',value>state.budget?usd(value-state.budget)+' over':'Within budget'))
+        item.append(extras)
+        if(r.proof_bytes){
+          item.append(element('div',integer(r.proof_bytes)+' proof bytes · '+(r.browser_prove_ms/1000).toFixed(2)+' s browser proving','cost-meta text-small'))
+        }
+        if(r.stage){
+          item.append(element('div',usd(r.stage*state.sol/1e9)+' refundable peak · '+usd(r.durable*state.sol/1e9)+' durable reserve','cost-meta text-small'))
+        }
+      }
+      list.append(item)
+    }
+  }
+  function save(){
+    window.openai?.setWidgetState?.({modelContent:{...state,group:choice.value},privateContent:null})?.catch(()=>{})
+  }
+  function restore(snapshot){
+    const saved = snapshot?.modelContent ?? {}
+    for(const k of Object.keys(defaults)) state[k]=valid(k,saved[k])?saved[k]:defaults[k]
+    const group = keys.includes(saved.group)?saved.group:'EVM · Anchorcalls and Powercalls'
+    const changed = group!==choice.value || !controls.children.length
+    choice.value=group
+    const visible = group.startsWith('Host')?[]:group.startsWith('Solana')?['sol','bid','budget']:['eth','gwei','budget']
+    if(changed) controls.replaceChildren()
+    controls.hidden=!visible.length
+    for(const k of visible){
+      let input=controls.querySelector('[name="'+k+'"]')
+      if(!input){
+        const label=element('label',fields[k],'form-label')
+        input=element('input',undefined,'form-control')
+        input.name=k
+        input.type='number'
+        input.step=k==='bid'?'1':'any'
+        input.max='1000000000000'
+        input.min=k==='bid'||k==='gwei'?'0':'0.000000001'
+        label.append(input)
+        controls.append(label)
+        input.addEventListener('input',()=>{
+          if(valid(k,input.valueAsNumber)){
+            state[k]=input.valueAsNumber
+            draw()
+            save()
+          }
+        })
+        input.addEventListener('change',()=>{if(!valid(k,input.valueAsNumber)) input.value=state[k]})
+      }
+      if(input.valueAsNumber!==state[k]) input.value=state[k]
+    }
+    draw()
+  }
+  choice.addEventListener('change',()=>{
+    controls.replaceChildren()
+    restore({modelContent:{...state,group:choice.value}})
+    save()
+  })
+  window.addEventListener('openai:set_globals',e=>{
+    if(e.detail?.globals && 'widgetState' in e.detail.globals) restore(e.detail.globals.widgetState)
+  })
+  restore(window.openai?.widgetState)
+})()
+</script>
+</main></html>

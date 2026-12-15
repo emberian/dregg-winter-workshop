@@ -20,7 +20,7 @@ WEB = ROOT / "dreggference/web/scripts"
 ARCHIVE = ROOT / "docs/notes/direct-p3-payment.json"
 
 
-def check(row, rate, folded, target):
+def check(row, rate, folded, target=None, *, archive=False, emit=print):
     if row.get("tier") != "DirectP3Lab" or row.get("conditional") is not False:
         raise ValueError("need a direct, unconditional test receipt")
     if not row.get("settled") or row.get("paidWei") != 150:
@@ -28,6 +28,13 @@ def check(row, rate, folded, target):
     total = row["publication"]
     if not 0 < total <= 2**24:
         raise ValueError("invalid publication gas")
+    if archive or "publicationWire" in row:
+        root = row.get("publicationWire")
+        if not root or (
+            root["method"], root["input"], root["bytes"], root["zeros"],
+            root["intrinsic"], root["floor"], root["gas"],
+        ) != ("commitRoot()", "0xd34353c9", 4, 0, 21000 + 4 * 16, 21000 + 4 * 40, total):
+            raise ValueError("invalid commitRoot publication receipt")
     fit = True
     for leg, size in zip(("transfer", "withdrawal"), row["proofBytes"], strict=True):
         part = row[leg]
@@ -51,13 +58,13 @@ def check(row, rate, folded, target):
         ):
             raise ValueError("inconsistent receipt totals")
         total += gas
-        fit &= gas <= target
-        print(
+        fit &= target is None or gas <= target
+        emit(
             f"{leg}  {gas:,} gas  {len(wire)} tx  {size:,} proof bytes  {part['proofMs']:.0f} ms"
         )
     if total != row["gas"]:
         raise ValueError("inconsistent transfer through exit")
-    print(f"including publication  {total:,} gas")
+    emit(f"including publication  {total:,} gas")
     return fit
 
 
@@ -91,7 +98,7 @@ def main():
         ok = True
         for name, entry in runs.items():
             print(name)
-            ok &= check(entry["receipt"], entry["rate"], entry["folded"], args.target)
+            ok &= check(entry["receipt"], entry["rate"], entry["folded"], args.target, archive=True)
         return ok
     if args.wasm and args.p3_target:
         cli.error("--p3-target builds a new wallet, omit it when supplying --wasm")

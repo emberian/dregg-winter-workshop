@@ -60,6 +60,45 @@ def trade(path):
     return result
 
 
+def direct_catalog(data):
+    """Replay DirectP3Lab's actual browser bills including root publication."""
+    from runpy import run_path
+    checker = Path(__file__).resolve().parents[2] / 'scripts/check-direct-p3-payment'
+    check = run_path(str(checker))['check']
+    profiles = {
+        'browser': (5, True, 'Folded'),
+        'higher-redundancy': (8, True, 'Folded'),
+        'unfolded': (5, False, 'Unfolded'),
+        'browser-recompiled': (5, True, 'Folded rebuild'),
+    }
+    if (data['chain'] != 'local Osaka Anvil (31337)' or data['scheme'] != 'DWWP3N01'
+            or data['runs'].keys() != profiles.keys()):
+        raise ValueError('Unexpected local DirectP3Lab capture')
+    publication = None
+    for key,(rate,folded,label) in profiles.items():
+        run = data['runs'][key]
+        receipt = run['receipt']
+        if run['rate'] != rate or run['folded'] is not folded:
+            raise ValueError(f'Unexpected DirectP3Lab terms for {key}')
+        check(receipt,rate,folded,archive=True,emit=lambda message: None)
+        root = receipt['publicationWire']
+        if publication is None:
+            publication = root
+            yield 'Publish root', 'Shared call shape · included in totals', bill([root])
+        elif root != publication:
+            raise ValueError('Split the publication row when recorded root costs differ')
+        evidence = f'{label} · log inverse rate {rate}'
+        legs = (receipt['transfer'],receipt['withdrawal'])
+        for name,leg,proof_size in zip(('Transfer','Independent withdrawal'),legs,receipt['proofBytes'],strict=True):
+            part = bill(leg['wire'])
+            if not 0 < proof_size <= part['data'] or leg['proofMs'] <= 0:
+                raise ValueError(f'Inconsistent {key} {name} receipt')
+            yield name,evidence,dict(part,proof_bytes=proof_size,browser_prove_ms=leg['proofMs'])
+        total = bill([*legs[0]['wire'],root,*legs[1]['wire']])
+        yield 'Transfer through recipient exit',evidence,dict(
+            total,proof_bytes=sum(receipt['proofBytes']),browser_prove_ms=sum(r['proofMs'] for r in legs))
+
+
 def catalog(data):
     exact = data['exact']
     yield 'Exact arithmetic transfer', 'Original equations · '+exact['tier'], bill(exact['transfer'])

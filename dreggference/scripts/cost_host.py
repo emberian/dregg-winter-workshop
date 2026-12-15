@@ -54,6 +54,16 @@ def altered(v):
     return v[:-1]+bytes([v[-1]^1])
 
 
+OSAKA_CAP = 1 << 24
+
+
+def at_osaka_cap(name, data):
+    # No receipt or measured gas for a failed eth_call. Any independent
+    # Forge estimate belongs to that run and cannot follow new proof bytes.
+    return dict(name=name, **summed_transport([data]), zero_bytes=data.count(0),
+                cap=OSAKA_CAP, reason='no acceptance at Osaka gas cap')
+
+
 class Local:
     def __init__(self,rpc):
         self.rpc = rpc
@@ -68,7 +78,7 @@ class Local:
         return int(self.rpc('eth_getBalance',addr,'latest'),16)
 
     def tx(self,to,data,value,actor):
-        tx = dict(data='0x'+data.hex(),gas='0x1000000',value=hex(value))
+        tx = dict(data='0x'+data.hex(),gas=hex(OSAKA_CAP),value=hex(value))
         tx['from'] = self.accounts[actor]
         if to:
             tx['to'] = to
@@ -156,7 +166,7 @@ def checks(c):
                     raise
                 accepted = False
             if not accepted:
-                c.excluded.append(dict(name=name,calldata=len(data),reason='no acceptance at Osaka gas cap'))
+                c.excluded.append(at_osaka_cap(name, data))
                 print('no Osaka acceptance at cap:',name,len(data),'calldata B')
                 continue
         c.verify(addr,name,bytes.fromhex(meta['vk_digest']+meta['statements_root']),
