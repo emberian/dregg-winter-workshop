@@ -1152,6 +1152,22 @@ pub struct CondSClkEnvelope {
     pub fuel_bucket: Option<EnvelopeBucket>,
 }
 
+fn trace_capacity(log: usize) -> Result<usize, SemVmError> {
+    u32::try_from(log).ok().and_then(|n| 1usize.checked_shl(n))
+        .ok_or_else(|| SemVmError::InvalidStatement("trace capacity does not fit the host".into()))
+}
+
+fn trace_mul_slots(rows: impl Iterator<Item = (usize, Option<usize>)>) -> Result<usize, SemVmError> {
+    let mut total = 0usize;
+    for (width, active) in rows {
+        let Some(log) = active else { continue };
+        let lanes = trace_capacity(log)?;
+        total = width.checked_mul(lanes).and_then(|n| total.checked_add(n))
+            .ok_or_else(|| SemVmError::InvalidStatement("trace multiplication count does not fit the host".into()))?;
+    }
+    Ok(total)
+}
+
 impl CondSClkEnvelope {
     /// Construct a `CondSClkEnvelope` directly from per-region `row_vars_envelope` bounds and
     /// optional arena/hash envelopes (using the deterministic envelope fuel ceiling by default).
@@ -1227,16 +1243,14 @@ impl CondSClkEnvelope {
                 "CondSClkEnvelope missing hash_log_instances envelope for program with hash operations".into(),
             ));
         }
-        let total_muls: usize = program
-            .regions
-            .iter()
-            .zip(&self.region_lane_vars)
-            .map(|(r, &lv)| r.muls.len().saturating_mul(1usize << lv))
-            .sum();
+        let total_muls = trace_mul_slots(program.regions.iter().zip(&self.region_lane_vars)
+            .map(|(r, &lv)| (r.muls.len(), Some(lv))))?;
         let intmul_log_n = if total_muls == 0 {
             None
         } else {
-            Some((total_muls.next_power_of_two().trailing_zeros() as usize).max(2))
+            let padded = total_muls.checked_next_power_of_two()
+                .ok_or_else(|| SemVmError::InvalidStatement("padded multiplication count does not fit the host".into()))?;
+            Some((padded.trailing_zeros() as usize).max(2))
         };
         let shape = SemTraceShape {
             region_lane_vars: self.region_lane_vars.iter().map(|&lv| Some(lv)).collect(),
@@ -2981,6 +2995,14 @@ impl SemVmProgram {
         if shape.region_lane_vars.len() != self.regions.len() {
             return Err(SemVmError::InvalidStatement("trace_shape region count mismatch".into()));
         }
+        // Check all dimensions before transparent counts or table layouts use them.
+        let total_muls = trace_mul_slots(self.regions.iter().zip(&shape.region_lane_vars)
+            .map(|(r, &lv)| (r.muls.len(), lv)))?;
+        for log in [shape.arena.map(|a| a.log_k), shape.hash_log_instances, shape.intmul_log_n]
+            .into_iter().flatten()
+        {
+            trace_capacity(log)?;
+        }
         match (&shape.tiles, zk) {
             (None, true) => {}
             (Some(c), false) => {
@@ -3002,12 +3024,6 @@ impl SemVmProgram {
         if shape.region_lane_vars.iter().all(Option::is_none) {
             return Err(SemVmError::InvalidStatement("at least one region must be active".into()));
         }
-        let total_muls: usize = self
-            .regions
-            .iter()
-            .zip(&shape.region_lane_vars)
-            .map(|(r, opt_lv)| opt_lv.map_or(0, |lv| r.muls.len() * (1usize << lv)))
-            .sum();
         if total_muls == 0 {
             if shape.intmul_log_n.is_some() {
                 return Err(SemVmError::InvalidStatement("unexpected intmul_log_n when active muls == 0".into()));
@@ -8225,6 +8241,24 @@ mod tests {
         assert!(env.check_execution_fits_for(&program, &exec).is_err());
         exec.statement.fuel_out = exec.statement.fuel_limit + 1;
         assert!(env.check_execution_fits(&exec).is_err());
+    }
+
+    #[test]
+    fn runtime_trace_capacity_agrees_for_active_and_absent_regions() {
+        let bits = usize::BITS as usize;
+        assert_eq!(trace_mul_slots([(3, Some(2)), (9, None), (1, Some(0))].into_iter()).unwrap(), 13);
+        assert!(trace_capacity(bits).is_err());
+        assert!(trace_capacity(usize::MAX).is_err());
+        assert!(trace_mul_slots([(2, Some(bits - 1))].into_iter()).is_err());
+        assert!(trace_mul_slots([(1, Some(bits - 1)); 2].into_iter()).is_err());
+        let program = SemVmProgram::embedded_oblivious_branch_and_loop().unwrap();
+        let env = CondSClkEnvelope::new(vec![0, 0, 0, 3], None, None);
+        let mut shape = env.to_trace_shape(&program).unwrap();
+        shape.region_lane_vars[0] = Some(bits);
+        assert!(program.validate_shape(&shape, true).is_err());
+        let mut shape = env.to_trace_shape(&program).unwrap();
+        shape.intmul_log_n = Some(bits);
+        assert!(program.validate_shape(&shape, true).is_err());
     }
 
     #[test]
