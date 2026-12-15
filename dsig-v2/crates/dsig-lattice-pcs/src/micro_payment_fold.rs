@@ -294,10 +294,12 @@ impl MicroPaymentCrs {
 
     /// Zero-hash Ajtai commitment `t = A w` directly from NTT-form witness.
     pub fn commit_ntt(&self, w_ntt: &[Ring71Ntt]) -> Ring71Commit {
+        assert!(!self.a_mat.is_empty() && self.a_mat.iter().all(|row| row.len() == w_ntt.len()),
+            "NTT witness must match every CRS row");
         if self.a_mat.len() * w_ntt.len() < 1024 {
             self.a_mat.iter().map(|row| dot71(row, w_ntt)).collect()
         } else {
-            par::map_range(self.a_mat.len(), 1, |r| dot71(&self.a_mat[r][..w_ntt.len()], w_ntt))
+            par::map_range(self.a_mat.len(), 1, |r| dot71(&self.a_mat[r], w_ntt))
         }
     }
 
@@ -1032,6 +1034,22 @@ mod tests {
     use crate::radix8_ajtai::Q49;
     use dsig_field::rng::SplitMix64;
     use std::time::Instant;
+
+    #[test]
+    fn ntt_commit_requires_exact_width_on_both_dispatch_paths() {
+        let plan = MicroPaymentPlan::build_standard_128(
+            2, 16, PaymentFoldMode::SequentialMixed, (16 * DEG71 * 16) as u128,
+        ).unwrap();
+        let mut crs = MicroPaymentCrs::setup(&plan, [3; 32]);
+        for width in [8, 513] {
+            crs.a_mat = vec![vec![Ring71Ntt::ZERO; width]; 2];
+            let w = vec![Ring71Ntt::ZERO; width + 1];
+            assert_eq!(crs.commit_ntt(&w[..width]), vec![Ring71Coeff::ZERO; 2]);
+            for bad in [width - 1, width + 1] {
+                assert!(std::panic::catch_unwind(|| crs.commit_ntt(&w[..bad])).is_err());
+            }
+        }
+    }
 
     fn short_witness(rng: &mut SplitMix64, len: usize) -> Vec<Ring71Coeff> {
         (0..len)

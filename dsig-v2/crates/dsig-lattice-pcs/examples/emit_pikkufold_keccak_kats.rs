@@ -89,7 +89,9 @@ fn main() {
         write_kat(&out_dir, "s128_ttrp_v4", &kat.vk_digest, &kat.statements_root, &kat.proof_envelope);
     }
 
-    // 3. Full Bonsai-scale N = 2^28 (268,435,456 weights, v_rings = 20) Standard128 LRP (kappa = 4)!
+    // 3. Standard128 LRP N = 2^28 (kappa = 6), verifier transcript only.
+    // The zero commitment is a placeholder. This fixture checks the envelope
+    // and fold transcript, and cannot establish a checkpoint opening for the tile.
     {
         let params = PikkuFoldParams::standard128_lrp_keccak(20);
         let crs_seed = [0x28u8; 32];

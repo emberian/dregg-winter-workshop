@@ -359,7 +359,8 @@ pub fn negacyclic_mul_256_q45(a: &[u64; DEG256], b: &[u64; DEG256]) -> [u64; DEG
 /// a sparse ternary challenge given as `(index, is_positive)` pairs (e.g. `C_{80,0}`).
 ///
 /// Exact in `i64`: `acc[k]` holds canonical residues `< Q49 < 2^49`, and adding at most `80`
-/// centered terms keeps `|tmp| < 81 * 2^49 < 2^56 << i64::MAX`, reducing once at the end!
+/// signed terms per chunk keeps the biased sum in [0, 161 * Q49), below 2^57.
+/// Reduce between chunks so longer inputs satisfy the same bound by induction.
 #[inline(never)]
 pub fn negacyclic_add_sparse_ternary_q49(
     acc: &mut [u64; DEG256],
@@ -367,7 +368,7 @@ pub fn negacyclic_add_sparse_ternary_q49(
     sparse_indices: &[u8],
     sparse_pos: &[bool],
 ) {
-    debug_assert_eq!(sparse_indices.len(), sparse_pos.len());
+    assert_eq!(sparse_indices.len(), sparse_pos.len());
     // Split at X^256 once per rotation. The sign is constant across
     // each piece, and 16 adjacent coefficients share loop control.
     #[inline(never)]
@@ -385,21 +386,24 @@ pub fn negacyclic_add_sparse_ternary_q49(
             *d = op(*d, s);
         }
     }
-    for (&shift, &positive) in sparse_indices.iter().zip(sparse_pos) {
-        let (wrap, plain) = acc.split_at_mut(shift as usize);
-        let (low, high) = rhs.split_at(DEG256 - shift as usize);
-        if positive {
-            update::<true>(wrap, high);
-            update::<false>(plain, low);
-        } else {
-            update::<false>(wrap, high);
-            update::<true>(plain, low);
+    const CHUNK: usize = 80;
+    for (indices, signs) in sparse_indices.chunks(CHUNK).zip(sparse_pos.chunks(CHUNK)) {
+        for (&shift, &positive) in indices.iter().zip(signs) {
+            let (wrap, plain) = acc.split_at_mut(shift as usize);
+            let (low, high) = rhs.split_at(DEG256 - shift as usize);
+            if positive {
+                update::<true>(wrap, high);
+                update::<false>(plain, low);
+            } else {
+                update::<false>(wrap, high);
+                update::<true>(plain, low);
+            }
         }
-    }
-    for x in acc {
-        // Wrapped sums of at most 80 signed residues are exact as i64.
-        // Bias before unsigned reduction, avoiding a signed division.
-        *x = reduce_q49_u64(x.wrapping_add(80 * Q49));
+        for x in acc.iter_mut() {
+            // Wrapped sums of at most 80 signed residues are exact as i64.
+            // Bias before unsigned reduction, avoiding a signed division.
+            *x = reduce_q49_u64(x.wrapping_add(CHUNK as u64 * Q49));
+        }
     }
 }
 
@@ -845,6 +849,34 @@ impl CrtAjtaiQ6Star {
 mod tests {
     use super::*;
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn sparse_chunks_match_per_rotation_reduction() {
+        let rhs = core::array::from_fn(|k| Q49 - 1 - k as u64);
+        for n in [0, 1, 79, 80, 81, 160, 161] {
+            for mixed in [false, true] {
+                let indices: Vec<u8> = (0..n).map(|k| if mixed { (k * 37) as u8 } else { 0 }).collect();
+                let signs: Vec<_> = (0..n).map(|k| mixed && k % 3 == 0).collect();
+                let mut got = [0; DEG256];
+                let mut want = got;
+                for (&shift, &pos) in indices.iter().zip(&signs) {
+                    for (k, &v) in rhs.iter().enumerate() {
+                        let j = k + shift as usize;
+                        let term = if pos ^ (j >= DEG256) { v } else { Q49 - v };
+                        want[j % DEG256] = (want[j % DEG256] + term) % Q49;
+                    }
+                }
+                negacyclic_add_sparse_ternary_q49(&mut got, &rhs, &indices, &signs);
+                assert_eq!(got, want);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn sparse_requires_a_sign_for_every_rotation() {
+        negacyclic_add_sparse_ternary_q49(&mut [0; DEG256], &[1; DEG256], &[1], &[]);
+    }
 
     #[test]
     fn balanced_radix8_decomposition_and_recombine_roundtrip() {

@@ -15,7 +15,7 @@ use dsig_slab::self_shout::SelfShoutProof;
 use dsig_slab::word_ops::{SimdWordAndCo, SimdWordAndProof};
 use dsig_slab::{SlabOpening, SlabProver, SlabVerifier};
 
-use crate::circuit::{StepError, StepVk, synthesize_step_witness};
+use crate::circuit::{StepError, StepVk, synthesize_absorbed};
 use crate::circuit_layout::{
     CANOPY_DEPTH, CANOPY_LEAVES, ParentProofInput, STEP_PROTOCOL_LABEL,
 };
@@ -186,7 +186,7 @@ fn prepare_step_inputs(
     prev: &ReceiptChainTip,
     receipts: &[BushelReceipt; BATCH_LANES],
     parent: Option<&SheetpanStepProof>,
-) -> Result<(StepStmt, ReceiptChainTip, Option<ParentProofInput>), StepError> {
+) -> Result<(StepStmt, ReceiptChainTip, Vec<u64>), StepError> {
     if !genesis.is_consistent() || !prev.is_consistent() {
         return Err(StepError::Receipt(ReceiptStepError::BadOpening));
     }
@@ -231,7 +231,8 @@ fn prepare_step_inputs(
         height,
         total_txs,
     };
-    Ok((stmt, tip, parent_input))
+    let words = synthesize_absorbed(vk, &stmt, genesis, prev, &absorbed, parent_input.as_ref())?;
+    Ok((stmt, tip, words))
 }
 
 /// Low-level prover operating directly on a pre-built `words` table and statement (useful both
@@ -307,8 +308,7 @@ pub fn prove_sheetpan_step(
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
 ) -> Result<(SheetpanStepProof, ReceiptChainTip), StepError> {
-    let (stmt, tip, parent_input) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
-    let words = synthesize_step_witness(vk, &stmt, genesis, prev, receipts, parent_input.as_ref())?;
+    let (stmt, tip, words) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
     Ok((prove_sheetpan_step_from_witness(vk, &stmt, words, seed)?, tip))
 }
 
@@ -378,8 +378,7 @@ pub fn prove_sheetpan_akita_tip(
     parent: Option<&SheetpanStepProof>,
     seed: [u8; 32],
 ) -> Result<(SheetpanAkitaTipProof, ReceiptChainTip), StepError> {
-    let (stmt, tip, parent_input) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
-    let words = synthesize_step_witness(vk, &stmt, genesis, prev, receipts, parent_input.as_ref())?;
+    let (stmt, tip, words) = prepare_step_inputs(vk, genesis, prev, receipts, parent)?;
 
     let akita_params = sheetpan_akita_params(vk)
         .ok_or_else(|| StepError::Prover("SlabAkitaParams (Standard128) unsupported for layout".into()))?;

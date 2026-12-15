@@ -170,3 +170,38 @@ pub fn run(ix: &[u8], account: &[u8], staged: Option<(&[u8], &[u8])>) -> Program
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn final_twiddles_fit_after_basis_conversion_and_run() {
+        // The native Cantor words are wide. The multiplier consumes their
+        // tower representations. Since both maps are binary-linear, the
+        // basis check covers every valid combination in either tree shape.
+        for i in 0..SHAPE[2].0 {
+            assert!(u32::try_from(tower_word(point(1 << i))).is_ok());
+        }
+        assert!(point(2) > u64::from(u32::MAX));
+        assert_eq!(tower_word(point(2)), 3);
+        // Polynomial X at index 2. Set every folding coin to zero, so the
+        // first row element must be exactly the reference value.
+        let mut account = [0u8; TOTAL];
+        let q = N0 + N1;
+        let addr = 768 + q * 4;
+        account[addr..addr + 4].copy_from_slice(&2u32.to_be_bytes());
+        let value = CANTOR[1].to_le_bytes();
+        let row = DRAWS + 128 * N0 + 384 * N1;
+        account[row..row + 8].copy_from_slice(&value);
+        account[FINAL + 24..FINAL + 32].copy_from_slice(&1u64.to_le_bytes());
+        let folded = FOLDS + q * 24;
+        account[folded..folded + 8].copy_from_slice(&value);
+        let points = POINTS + (13 * N0 + 9 * N1) * 8;
+        account[points + 24..points + 32].copy_from_slice(&1u64.to_le_bytes());
+        account[points + 32..points + 40].copy_from_slice(&value);
+        assert_eq!(run(&[2, 0, 1], &account, None), Ok(()));
+        account[FINAL + 24] ^= 1;
+        assert_eq!(run(&[2, 0, 1], &account, None), Err(ProgramError::Custom(3)));
+    }
+}

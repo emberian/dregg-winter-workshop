@@ -1207,6 +1207,12 @@ pub struct PikkuFoldParams {
 }
 
 impl PikkuFoldParams {
+    /// Storage for the two dense, fresh sumcheck tables alone. Excludes
+    /// equality tables, folding temporaries and both witnesses.
+    pub const fn dense_fresh_table_bytes(&self) -> usize {
+        2 * self.n_trace as usize * (1usize << self.v_rings) * core::mem::size_of::<K8>()
+    }
+
     /// First-class default shipping profile: **`Everyday80`** (`delta_0 <= 1.0045`, `m_JL = 320`,
     /// `K_4` `196b`, `256b` FS, `>= 80b` quantum Core-SVP & QROM).
     /// At `v_rings = 20` (`N = 2^28` ternary weights): `kappa = 4`, `5,580 B` (`5.45 KiB`) proof.
@@ -2487,15 +2493,17 @@ pub fn verify_fold_step<H: Hash32>(
 
 /// Fold a length-`2m` `K` table by challenge `r in K` (`out[j] = (1 - r) * t[2j] + r * t[2j+1]`).
 #[cfg(feature = "alloc")]
-fn fold_k_table(tbl: &[K8], r: K8, tier: SecurityTier) -> Vec<K8> {
+fn fold_k_table(tbl: &mut Vec<K8>, r: K8, tier: SecurityTier) {
+    debug_assert_eq!(tbl.len() % 2, 0);
     let half = tbl.len() / 2;
-    let mut out = Vec::with_capacity(half);
+    // Output j is behind the next unread pair, so folding requires no
+    // allocation and keeps only the input table's capacity.
     for j in 0..half {
         let v0 = tbl[2 * j];
         let v1 = tbl[2 * j + 1];
-        out.push(v0.add(v1.sub(v0).mul_for_tier(r, tier)));
+        tbl[j] = v0.add(v1.sub(v0).mul_for_tier(r, tier));
     }
-    out
+    tbl.truncate(half);
 }
 
 /// Evaluate the `G` Kronecker-TT ring sign tables `Pi_ring[g][i] in {-1, +1}` for `i in 0..2^v_rings`.
@@ -2517,7 +2525,9 @@ pub struct PikkuFoldProverState {
     /// Accumulated witness `w_acc` (`2^{v_rings}` rings of `256` signed `i64` coeffs — exact in `Z`
     /// since `||w_acc||_inf <= max_b_acc << q_49 / 2`!).
     /// Kept empty (`len == 0`) while `epoch_count == 0` so epoch 0 pays zero `w_acc` RAM.
+    /// After periodic proving call [`Self::materialize_opening`] for the full opening.
     pub w_acc: Vec<[i64; DEG256]>,
+    periodic_w_acc: Option<Vec<[i64; DEG256]>>,
     pub acc_state: Vec<u8>,
 }
 
@@ -2529,7 +2539,36 @@ impl PikkuFoldProverState {
         Self {
             params,
             w_acc: Vec::new(),
+            periodic_w_acc: None,
             acc_state,
+        }
+    }
+
+    /// Expand a retained periodic opening at most once. At v_rings=20 this
+    /// requires 2 GiB. Dense continuation performs this expansion automatically.
+    pub fn materialize_opening(&mut self) -> &[[i64; DEG256]] {
+        if let Some(tile) = self.periodic_w_acc.take() {
+            self.w_acc = tile.repeat((1usize << self.params.v_rings) / tile.len());
+        }
+        &self.w_acc
+    }
+
+    fn accumulate(acc: &mut [[i64; DEG256]], fresh: &[i8], chal: &Chal256) {
+        debug_assert_eq!(fresh.len(), acc.len() * DEG256);
+        // Update integer witness `w_acc[i] += c * w_fresh[i] (mod X^256 + 1)` exactly over `Z`!
+        for (acc_r, w_ring) in acc.iter_mut().zip(fresh.chunks_exact(DEG256)) {
+            for k in 0..CHAL256_WEIGHT {
+                let shift = chal.indices[k] as usize;
+                let is_pos = chal.pos[k];
+                for c in 0..shift {
+                    let v = w_ring[c + DEG256 - shift] as i64;
+                    if is_pos { acc_r[c] -= v; } else { acc_r[c] += v; }
+                }
+                for c in shift..DEG256 {
+                    let v = w_ring[c - shift] as i64;
+                    if is_pos { acc_r[c] += v; } else { acc_r[c] -= v; }
+                }
+            }
         }
     }
 
@@ -2537,8 +2576,9 @@ impl PikkuFoldProverState {
     /// (`len == 2^{v_rings} * 256` `i8` entries, with `||w_fresh||_2 <= b_fresh`) and `cm_fresh_packed`
     /// (`kappa * 1,568 B`), advancing `self.acc_state` and `self.w_acc` identically to on-chain!
     ///
-    /// Streams `w_fresh` in ring chunks so even a full **`N = 2^28` (`268M` weights)** epoch fold
-    /// needs only `~40 MiB` working sumcheck RAM!
+    /// At v_rings=20 the dense fresh tables alone require 512 MiB (Everyday80)
+    /// or 768 MiB (Standard128), plus a 2 GiB dense opening after success.
+    /// Use [`Self::prove_fold_step_periodic_n28`] for tiled first epochs.
     pub fn prove_fold_step<H: Hash32>(
         &mut self,
         w_fresh_i8: &[i8],
@@ -2558,14 +2598,18 @@ impl PikkuFoldProverState {
         let m_jl = params.m_jl();
         let ext_b = params.ext_bytes();
         let n_cores = v_rings.div_ceil(4);
-        assert_eq!(w_fresh_i8.len(), n_rings * DEG256);
-        assert_eq!(cm_fresh_packed.len(), params.cm_packed_bytes());
+        if w_fresh_i8.len() != n_rings * DEG256 || cm_fresh_packed.len() != params.cm_packed_bytes() {
+            return Err(PikkuFoldError::InvalidParams);
+        }
 
         let cur_epoch = u32::from_le_bytes(
             self.acc_state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4]
                 .try_into()
                 .unwrap(),
         );
+        if cur_epoch != 0 && self.materialize_opening().len() != n_rings {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let b_acc_prev = u64::from_le_bytes(
             self.acc_state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8]
                 .try_into()
@@ -2712,12 +2756,8 @@ impl PikkuFoldProverState {
         // Build per-ring sumcheck factors:
         //   sum_i [ sum_{t=0}^{n_tr-1} (gamma_tr[t] * pi_t(i)) * dual_t(w_fresh[i])
         //           + (if cur_epoch > 0: gamma_acc * eq(r_acc_prev, i) * phi_alpha(w_acc[i])) ]
-        // Notice: `pi_t(i)` is a base-field `F_{q_49}` scalar! We keep `n_tr` compact pair tables
-        // `(a_t[i], b_t[i])` OR even cleaner: fold all `n_tr` terms per round (each `a_t` is `n_rings`
-        // `K` elements, `b_t` is `n_rings` `K` elements; wait: at `n_rings = 2^20`, `2 * n_tr` tables
-        // would be `12 * 64 MiB = 768 MiB` — STILL totally fine on 64 GB Mac, OR fold `w_fresh`
-        // lazily for round 0!). Even better: notice `a_t[i]` is ONLY a scalar `F_{q_49}` in round 0,
-        // and we compute `a_t, b_t` cleanly for any `v_rings <= 20`!
+        // Both tables store full extension elements after multiplying by gamma.
+        // Their storage is accounted for by dense_fresh_table_bytes().
         let mut a_tables: Vec<Vec<K8>> = Vec::with_capacity(n_tr + 1);
         let mut b_tables: Vec<Vec<K8>> = Vec::with_capacity(n_tr + 1);
 
@@ -2810,10 +2850,15 @@ impl PikkuFoldProverState {
             let r = tr.challenge_k();
             r_sc.push(r);
             for term in 0..a_tables.len() {
-                a_tables[term] = fold_k_table(&a_tables[term], r, tier);
-                b_tables[term] = fold_k_table(&b_tables[term], r, tier);
+                fold_k_table(&mut a_tables[term], r, tier);
+                fold_k_table(&mut b_tables[term], r, tier);
             }
         }
+
+        // Release the original capacities before allocating the terminal
+        // equality table and the first epoch's dense integer opening.
+        drop(a_tables);
+        drop(b_tables);
 
         // 6. Compute exact terminal `R_{q_49}` evaluations `u_fresh_term` and `u_acc_term`:
         //    `u = sum_i eq_K(r_sc, i) * w[i]` in `R_{q_49}` via the `K_8^32` subalgebra coordinates!
@@ -2900,38 +2945,19 @@ impl PikkuFoldProverState {
         debug_assert_eq!(v_chal, chal);
 
         if cur_epoch == 0 {
+            self.periodic_w_acc = None;
             self.w_acc.resize(n_rings, [0; DEG256]);
             self.w_acc.fill([0; DEG256]);
         }
-        // Update integer witness `w_acc[i] += c * w_fresh[i] (mod X^256 + 1)` exactly over `Z`!
-        for i in 0..n_rings {
-            let w_ring = &w_fresh_i8[i * DEG256..(i + 1) * DEG256];
-            let acc_r = &mut self.w_acc[i];
-            for k in 0..CHAL256_WEIGHT {
-                let shift = chal.indices[k] as usize;
-                let is_pos = chal.pos[k];
-                for c in 0..shift {
-                    let v = w_ring[c + DEG256 - shift] as i64;
-                    if is_pos { acc_r[c] -= v; } else { acc_r[c] += v; }
-                }
-                for c in shift..DEG256 {
-                    let v = w_ring[c - shift] as i64;
-                    if is_pos { acc_r[c] += v; } else { acc_r[c] -= v; }
-                }
-            }
-        }
+        Self::accumulate(&mut self.w_acc, w_fresh_i8, &chal);
 
         Ok((proof, chal))
     }
 
-    /// Generate a genuine **`N = 2^28` (`v_rings = 20`, `268,435,456` weights)** proof for a
-    /// structured Bonsai-scale block-periodic witness `w_block` (of `block_rings` distinct `R_{q_49}`
-    /// rings tiled across `2^{v_rings}` rings) in `< 150 ms`!
-    ///
-    /// Notice: the verifier sees and verifies a **100% genuine full-`20`-round `N = 2^28` `PKF1`
-    /// proof** (zero shortcuts on the verifier — identical bytes, identical `m_JL`, identical `20`
-    /// sumcheck rounds, identical `C_{80,0}` Q16 spectral check, identical `kappa` homomorphic fold)!
-    /// For `v_rings <= 14` or full dense runs, use [`Self::prove_fold_step`] directly.
+    /// First epoch for a power-of-16 tile repeated across all rings. The
+    /// caller supplies the commitment to the entire witness. As in dense
+    /// proving, the fold verifier alone does not check that opening.
+    /// Retain one exact tile for later dense continuation or checkpointing.
     pub fn prove_fold_step_periodic_n28<H: Hash32>(
         &mut self,
         w_tile_i8: &[i8],
@@ -2947,8 +2973,15 @@ impl PikkuFoldProverState {
         let v_rings = params.v_rings as usize;
         let n_rings = 1usize << v_rings;
         let tile_rings = w_tile_i8.len() / DEG256;
-        assert!(tile_rings.is_power_of_two() && tile_rings <= n_rings && w_tile_i8.len() == tile_rings * DEG256);
+        if !tile_rings.is_power_of_two() || tile_rings > n_rings
+            || w_tile_i8.len() != tile_rings * DEG256 || cm_fresh_packed.len() != params.cm_packed_bytes()
+        {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let tile_bits = tile_rings.trailing_zeros() as usize;
+        if tile_bits % 4 != 0 {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let g_groups = params.g_groups as usize;
         let n_tr = params.n_trace as usize;
         let m_jl = params.m_jl();
@@ -2960,8 +2993,9 @@ impl PikkuFoldProverState {
                 .try_into()
                 .unwrap(),
         );
-        // Periodic shortcut supports epoch 0 (`w_acc = 0`) cleanly; multi-epoch dense uses `prove_fold_step`.
-        assert_eq!(cur_epoch, 0, "periodic N=2^28 fast prover requires epoch 0");
+        if cur_epoch != 0 {
+            return Err(PikkuFoldError::InvalidParams);
+        }
         let b_acc_prev = 0u64;
         let cm_fresh_dig = H::hash_slices(&[b"dsig/cm-fresh/v1", cm_fresh_packed]);
 
@@ -2989,7 +3023,6 @@ impl PikkuFoldProverState {
         // Each high core acts on disjoint bits. Its sum is its
         // population minus twice the number of negative entries.
         // Reuse suffix products during the high-variable sumcheck.
-        assert_eq!(tile_bits % 4, 0, "tile_bits must align to whole TT cores");
         let lo_cores = tile_bits / 4;
         let mut suffix = [[1i64; 6]; MAX_G_GROUPS];
         for g in 0..g_groups {
@@ -3158,10 +3191,10 @@ impl PikkuFoldProverState {
             let r = tr.challenge_k();
             r_sc.push(r);
             for g in 0..g_groups {
-                a_lo_g[g] = fold_k_table(&a_lo_g[g], r, tier);
+                fold_k_table(&mut a_lo_g[g], r, tier);
             }
             for t in 0..n_tr {
-                b_lo_t[t] = fold_k_table(&b_lo_t[t], r, tier);
+                fold_k_table(&mut b_lo_t[t], r, tier);
             }
         }
 
@@ -3228,7 +3261,7 @@ impl PikkuFoldProverState {
                 let r = tr.challenge_k();
                 r_sc.push(r);
                 for g in 0..g_groups {
-                    cur_g[g] = fold_k_table(&cur_g[g], r, tier);
+                    fold_k_table(&mut cur_g[g], r, tier);
                 }
             }
             for g in 0..g_groups {
@@ -3299,6 +3332,11 @@ impl PikkuFoldProverState {
             &proof,
         )?;
         debug_assert_eq!(v_chal, chal);
+        // Multiplication by the challenge acts independently on each ring.
+        let mut tile = vec![[0; DEG256]; tile_rings];
+        Self::accumulate(&mut tile, w_tile_i8, &chal);
+        self.w_acc = Vec::new();
+        self.periodic_w_acc = Some(tile);
         Ok((proof, chal))
     }
 }
@@ -4013,6 +4051,62 @@ mod tests {
             prover.prove_fold_step::<SoftwareSha256>(&w, params.b_fresh, &cm, &[23;32]).unwrap();
             verify_checkpoint_opening::<SoftwareSha256>(&prover.acc_state, &prover.w_acc).unwrap();
         }
+    }
+
+    #[test]
+    fn periodic_then_dense_matches_two_dense_epochs() {
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let params = PikkuFoldParams::build(tier, ProjectionMode::Ttrp, 5, 64);
+            let crs = Radix8AjtaiCrs::setup(Radix8Modulus::Q49, params.kappa as usize, 32, [7; 32]);
+            let mut dense = PikkuFoldProverState::new([1; 32], [7; 32], params);
+            let mut tiled = dense.clone();
+            let mut tile = vec![0; 16 * DEG256];
+            tile[31] = 1;
+            tile[DEG256 + 252] = -1;
+            let mut w = tile.repeat(2);
+            let cm = commit_witness_packed(&crs, &w);
+            let b = params.b_fresh;
+            let reference = dense.prove_fold_step::<SoftwareSha256>(&w, b, &cm, &[2; 32]).unwrap();
+            let first = tiled.prove_fold_step_periodic_n28::<SoftwareSha256>(&tile, b, &cm, &[2; 32]).unwrap();
+            assert_eq!(first, reference);
+            assert!(tiled.w_acc.is_empty());
+            assert_eq!(tiled.clone().materialize_opening(), dense.w_acc);
+            assert_eq!(tiled.prove_fold_step_periodic_n28::<SoftwareSha256>(&tile, b, &cm, &[2; 32]),
+                Err(PikkuFoldError::InvalidParams));
+            w[177] = -1;
+            let cm = commit_witness_packed(&crs, &w);
+            let reference = dense.prove_fold_step::<SoftwareSha256>(&w, b, &cm, &[3; 32]).unwrap();
+            assert_eq!(tiled.prove_fold_step::<SoftwareSha256>(&w, b, &cm, &[3; 32]).unwrap(), reference);
+            assert_eq!(tiled.acc_state, dense.acc_state);
+            assert_eq!(tiled.w_acc, dense.w_acc);
+            verify_checkpoint_opening::<SoftwareSha256>(&tiled.acc_state, &tiled.w_acc).unwrap();
+        }
+    }
+
+    #[test]
+    fn table_folding_preserves_allocation_and_matches_interpolation() {
+        for tier in [SecurityTier::Everyday80, SecurityTier::Standard128] {
+            let mut table: Vec<_> = (0..64).map(|i| K8::ONE.mul_base(i * i + 11)).collect();
+            let initial = table.as_ptr();
+            let r = K8::ONE.mul_base(7);
+            while table.len() > 1 {
+                let expected: Vec<_> = table.chunks_exact(2).map(|p| {
+                    p[0].mul_for_tier(K8::ONE.sub(r), tier).add(p[1].mul_for_tier(r, tier))
+                }).collect();
+                fold_k_table(&mut table, r, tier);
+                assert_eq!(table.as_ptr(), initial);
+                assert_eq!(table, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn n28_storage_and_kat_profile() {
+        let everyday = PikkuFoldParams::build(SecurityTier::Everyday80, ProjectionMode::Ttrp, 20, 64);
+        assert_eq!(everyday.dense_fresh_table_bytes(), 512 << 20);
+        let standard = PikkuFoldParams::standard128_lrp_keccak(20);
+        assert_eq!(standard.dense_fresh_table_bytes(), 768 << 20);
+        assert_eq!(standard.kappa, 6);
     }
 
     #[test]

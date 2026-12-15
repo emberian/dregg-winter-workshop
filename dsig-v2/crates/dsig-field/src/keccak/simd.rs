@@ -199,8 +199,10 @@ pub(crate) fn store_digest<const N: usize>(words: &[u64], out: &mut [u8; N]) {
     for i in 0..N / 8 {
         out[8 * i..8 * i + 8].copy_from_slice(&words[i].to_le_bytes());
     }
-    let tail = words[N / 8].to_le_bytes();
-    out[8 * (N / 8)..].copy_from_slice(&tail[..N % 8]);
+    if N % 8 != 0 {
+        let tail = words[N / 8].to_le_bytes();
+        out[8 * (N / 8)..].copy_from_slice(&tail[..N % 8]);
+    }
 }
 
 /// Structured validation error for batch Merkle node hashing APIs.
@@ -255,8 +257,10 @@ pub fn try_hash_nodes_batch_n<const N: usize>(
             j += 8;
         }
     }
-    let mut states = [[0u64; 25]; 8];
-    let w = width();
+    // Dedicated x8 hashing above leaves at most seven nodes on AVX-512.
+    // permute_batch can still dispatch a group of four to AVX2.
+    let mut states = [[0u64; 25]; 4];
+    let w = width().min(4);
     while j + w <= n && w > 1 {
         for k in 0..w {
             states[k] = load_node_state(&children[2 * (j + k)], &children[2 * (j + k) + 1]);
@@ -342,8 +346,10 @@ pub fn try_hash_salted_nodes_batch(
             j += 8;
         }
     }
-    let mut states = [[0u64; 25]; 8];
-    let w = width();
+    // Dedicated x8 hashing above leaves at most seven nodes on AVX-512.
+    // permute_batch can still dispatch a group of four to AVX2.
+    let mut states = [[0u64; 25]; 4];
+    let w = width().min(4);
     while j + w <= n && w > 1 {
         for k in 0..w {
             let idx = first_parent_idx + (j + k) as u64;
@@ -428,8 +434,10 @@ pub fn try_hash_addressed_nodes48_batch(
             j += 8;
         }
     }
-    let mut states = [[0u64; 25]; 8];
-    let w = width();
+    // Dedicated x8 hashing above leaves at most seven nodes on AVX-512.
+    // permute_batch can still dispatch a group of four to AVX2.
+    let mut states = [[0u64; 25]; 4];
+    let w = width().min(4);
     while j + w <= n && w > 1 {
         for k in 0..w {
             let idx = first_index + (j + k) as u64;
@@ -1458,6 +1466,21 @@ mod tests {
     use super::*;
     use crate::keccak::hash_node;
     use crate::rng::SplitMix64;
+
+    #[test]
+    fn store_digest_accepts_exact_word_count() {
+        fn check<const N: usize>() {
+            let words = [0x0706050403020100, 0x0f0e0d0c0b0a0908];
+            let mut out = [0; N];
+            store_digest(&words[..N.div_ceil(8)], &mut out);
+            assert_eq!(out, core::array::from_fn(|i| i as u8));
+        }
+        check::<0>();
+        check::<7>();
+        check::<8>();
+        check::<9>();
+        check::<16>();
+    }
 
     #[test]
     fn simd_keccak_p12_matches_scalar_on_all_widths() {

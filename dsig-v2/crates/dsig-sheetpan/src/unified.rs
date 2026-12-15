@@ -119,16 +119,13 @@ impl UnifiedStepProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let outer = r.rounds()?;
+        // Reader::exts checks the count against remaining bytes before
+        // allocation. Region counts are shape-specific, with no 64-region
+        // limit in the prover or spec.
         let nw = r.count()?;
-        if nw > 64 {
-            return None;
-        }
         let wf_flat = r.exts(nw.checked_mul(3)?)?;
         let word_finals: Vec<[BinExt; 3]> = wf_flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let nb = r.count()?;
-        if nb > 64 {
-            return None;
-        }
         let bf_flat = r.exts(nb.checked_mul(3)?)?;
         let be_finals: Vec<[BinExt; 3]> = bf_flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect();
         let bshout = match r.flag()? {
@@ -1675,4 +1672,22 @@ mod tests {
         bad_tr[layout.word_range(k_seg).start + 16] ^= 1;
         assert!(run(bad_tr, pub_word_val).is_err());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn unified_codec_allows_more_than_64_finals() {
+    let p = UnifiedStepProof {
+        outer: vec![],
+        word_finals: vec![[BinExt::ONE; 3]; 65],
+        be_finals: vec![[BinExt::ZERO; 3]; 67],
+        bshout: None,
+        ring_frob: None,
+        fft_gkr: None,
+        inner: vec![],
+        table_val: BinExt::ONE,
+    };
+    let bytes = p.to_bytes();
+    assert_eq!(UnifiedStepProof::from_bytes(&bytes).unwrap().to_bytes(), bytes);
+    assert!(UnifiedStepProof::from_bytes(&bytes[..bytes.len() / 2]).is_none());
 }

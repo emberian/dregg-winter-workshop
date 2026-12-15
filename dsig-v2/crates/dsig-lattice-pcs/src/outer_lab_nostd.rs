@@ -482,6 +482,8 @@ pub fn eval_schedule_nostd(
             return None;
         }
         let padded = arity.checked_mul(bw)?;
+        // Padded lane lengths and column cursors have to fit u32 too.
+        u32::try_from(padded).ok()?;
         if padded > max_lane_rings {
             max_lane_rings = padded;
         }
@@ -2164,6 +2166,14 @@ mod tests {
             }
             assert!(steps <= 5_000, "outer_lab_nostd exceeded 5,000 steps");
         }
+    }
+
+    #[test]
+    fn cursor_rejects_lane_padding_past_u32() {
+        let spec = [(2, false, false, 0)];
+        let tier = SecurityTier::Everyday80;
+        assert!(eval_schedule_nostd(u32::MAX as usize, 100, &spec, tier).is_none());
+        assert!(eval_schedule_nostd(u32::MAX as usize - 1, 100, &spec, tier).is_some());
     }
 
     #[test]

@@ -439,6 +439,16 @@ impl ZodaProverState {
         &self.data
     }
 
+    /// X and Z use the same row samples. Y is committed by column.
+    /// Reuse the three trees retained by the committing seat.
+    pub(crate) fn sample_siblings(
+        &self,
+        rows: &[usize],
+        cols: &[usize],
+    ) -> (Vec<BinDigest>, Vec<BinDigest>, Vec<BinDigest>) {
+        (self.tree_x.open(rows), self.tree_y.open(cols), self.tree_z.open(rows))
+    }
+
     #[inline]
     pub fn x_row(&self, row: usize) -> &[GF2_64] {
         let nc = self.plan.cols();
@@ -834,9 +844,7 @@ fn prove_zoda_at_point_inner(
 
     let x_rows: Vec<Vec<GF2_64>> = row_indices.iter().map(|&r| state.x_row(r).to_vec()).collect();
     let y_cols: Vec<Vec<GF2_64>> = col_indices.iter().map(|&c| state.y_col(c).to_vec()).collect();
-    let siblings_x = state.tree_x.open(&row_indices);
-    let siblings_y = state.tree_y.open(&col_indices);
-    let siblings_z = state.tree_z.open(&row_indices);
+    let (siblings_x, siblings_y, siblings_z) = state.sample_siblings(&row_indices, &col_indices);
 
     Ok((
         ZodaSampleProof {

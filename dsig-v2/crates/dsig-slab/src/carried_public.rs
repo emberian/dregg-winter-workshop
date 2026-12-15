@@ -41,7 +41,7 @@ use dsig_binfield::poly::{eq_eval, eq_table};
 use dsig_binfield::wire::{Reader, Writer};
 use dsig_binfield::robp::{ExactIntervalTilingOracle, WeightedIntervalSegment};
 use dsig_binfield::{BIN_DIGEST_BYTES, BIN_EXT_BYTES, BinDigest, BinExt, BinTranscript};
-use dsig_field::keccak::{RC, turboshake256};
+use dsig_field::keccak::{RC, Sponge, turboshake256};
 use dsig_keccak_gkr::{KeccakDeferredObligations, ROW_VARS as KECCAK_ROW_VARS, STATE_BITS as KECCAK_STATE_BITS, forward_linear_chi, wiring_vector_sides};
 
 use crate::layout::{Layout, PureTilingPiece};
@@ -277,6 +277,21 @@ impl PendingMatrixClaims {
 }
 
 impl CarriedMatrixAccumulator {
+    /// Run a deferred check. A rejected invocation invalidates every
+    /// obligation it emitted. Successful invocations retain the drop guard.
+    pub fn collect_checked<T, E>(
+        verify: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<(T, Self), E> {
+        let mut acc = Self::new();
+        match verify(&mut acc) {
+            Ok(value) => Ok((value, acc)),
+            Err(err) => {
+                acc.discard_on_error();
+                Err(err)
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self { claims: Vec::new() }
     }
@@ -396,14 +411,19 @@ pub fn word_system_const_matrix_id(sys: &WordSystem) -> BinDigest {
 /// table `values`, cryptographically binding both the caller tag and every entry of `values` so two
 /// distinct dense matrices sharing a tag can never collide or fold together.
 pub fn custom_matrix_id(tag: &[u8], values: &[BinExt]) -> BinDigest {
-    let mut payload = Vec::with_capacity(16 + tag.len() + values.len() * BIN_EXT_BYTES);
-    payload.extend_from_slice(&(tag.len() as u64).to_le_bytes());
-    payload.extend_from_slice(tag);
-    payload.extend_from_slice(&(values.len() as u64).to_le_bytes());
-    for v in values {
-        payload.extend_from_slice(&v.to_bytes());
+    // Absorb the original v2 framing without copying a potentially large
+    // public table twice (first into the payload, then into the hash input).
+    let domain = b"dsig-slab/matrix/custom/v2";
+    let mut sponge = Sponge::new(12);
+    sponge.absorb_u64(domain.len() as u64).absorb(domain);
+    sponge.absorb_u64(tag.len() as u64).absorb(tag);
+    sponge.absorb_u64(values.len() as u64);
+    for value in values {
+        sponge.absorb(&value.to_bytes());
     }
-    hash_matrix_id(b"dsig-slab/matrix/custom/v2", &payload)
+    let mut out = [0u8; BIN_DIGEST_BYTES];
+    sponge.finalize_into(0x2F, &mut out);
+    out
 }
 
 /// Push all linear and iota obligations emitted by [`dsig_keccak_gkr::verify_deferred`] into `acc`.
@@ -1881,15 +1901,23 @@ mod tests {
         .unwrap();
         let bits = Bits { layout: &layout, words: &table };
         let (proof, _) = co.prove(&bits, &mut rng, &mut BinTranscript::new(b"rag")).unwrap();
-        let eager_claims = co.verify(&layout, &proof, &mut BinTranscript::new(b"rag")).unwrap();
+        let mut eager = BinTranscript::new(b"rag");
+        let eager_claims = co.verify(&layout, &proof, &mut eager).unwrap();
         let (adv_claims, advice) = co.collect_deferred_advice(&layout, &proof, &mut BinTranscript::new(b"rag")).unwrap();
         assert_eq!(adv_claims, eager_claims);
 
         let ids = co.matrix_ids();
-        let mut acc = CarriedMatrixAccumulator::new();
-        let def_claims = co
-            .verify_deferred(&layout, &proof, &ids, &advice, &mut acc, &mut BinTranscript::new(b"rag"))
-            .unwrap();
+        let mut swapped = ids.clone();
+        swapped.swap(0, 1);
+        assert!(CarriedMatrixAccumulator::collect_checked(|acc| {
+            co.verify_deferred(&layout, &proof, &swapped, &advice, acc, &mut BinTranscript::new(b"rag"))
+        }).is_err());
+
+        let mut deferred = BinTranscript::new(b"rag");
+        let (def_claims, acc) = CarriedMatrixAccumulator::collect_checked(|acc| {
+            co.verify_deferred(&layout, &proof, &ids, &advice, acc, &mut deferred)
+        }).unwrap();
+        assert_eq!(eager.challenge_ext(), deferred.challenge_ext());
         assert_eq!(def_claims, eager_claims);
         assert_eq!(acc.len(), 2 * 6); // 3 wiring + 3 const per region
 
@@ -1910,12 +1938,27 @@ mod tests {
         // Negative tooth: tampering with one region's `w_sides` fails InnerFinal!
         let mut bad_adv = advice.clone();
         bad_adv.regions[1].0[2] ^= BinExt::ONE;
-        let mut bad_acc = CarriedMatrixAccumulator::new();
-        assert!(
-            co.verify_deferred(&layout, &proof, &ids, &bad_adv, &mut bad_acc, &mut BinTranscript::new(b"rag"))
-                .is_err()
-        );
-        bad_acc.discard_on_error();
+        assert!(CarriedMatrixAccumulator::collect_checked(|acc| {
+            co.verify_deferred(&layout, &proof, &ids, &bad_adv, acc, &mut BinTranscript::new(b"rag"))
+        }).is_err());
+    }
+
+    #[test]
+    fn streamed_custom_id_matches_v2_bytes() {
+        let mut rng = XofRng::from_seed([87; 32]);
+        for len in [0, 1, 3, 4, 17, 70] {
+            let values: Vec<_> = (0..len).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+            for tag in [b"".as_slice(), b"abc", &[5; 135]] {
+                let mut body = (tag.len() as u64).to_le_bytes().to_vec();
+                body.extend_from_slice(tag);
+                body.extend_from_slice(&(len as u64).to_le_bytes());
+                for v in &values {
+                    body.extend_from_slice(&v.to_bytes());
+                }
+                let expected = hash_matrix_id(b"dsig-slab/matrix/custom/v2", &body);
+                assert_eq!(custom_matrix_id(tag, &values), expected);
+            }
+        }
     }
 
     #[test]

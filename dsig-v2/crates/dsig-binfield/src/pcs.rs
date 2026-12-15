@@ -1655,26 +1655,42 @@ impl RingFrobCoeffs {
     /// Evaluate `sum_y eq(r_prime, y) * phi_alpha(eq(z_hi, y) * weight)` in characteristic 2:
     /// `= sum_{i=0}^{319} c[i] * weight^{2^i} * prod_t (1 + r_prime[t] + z_hi[t]^{2^i})`.
     pub fn eval(&self, r_prime: &[BinExt], z_hi: &[BinExt], weight: BinExt) -> BinExt {
-        assert_eq!(r_prime.len(), z_hi.len());
-        if weight == BinExt::ZERO {
-            return BinExt::ZERO;
-        }
-        let one_plus_r: Vec<BinExt> = r_prime.iter().map(|&r| BinExt::ONE ^ r).collect();
-        let mut z_cur = z_hi.to_vec();
-        let mut w_cur = weight;
-        let mut prods = [BinExt::ZERO; 320];
-        for slot in &mut prods {
-            let mut p = w_cur;
-            for (&or, &zc) in one_plus_r.iter().zip(&z_cur) {
-                p *= or ^ zc;
+        self.eval_sum(r_prime, [(z_hi, weight)])
+    }
+
+    /// Add evaluations sharing the same terminal point and ring coefficients.
+    /// Keep each query paired with its own Frobenius-conjugated weight. Only
+    /// the final linear contraction distributes across independent queries.
+    pub fn eval_sum<'a>(
+        &self,
+        r_prime: &[BinExt],
+        queries: impl IntoIterator<Item = (&'a [BinExt], BinExt)>,
+    ) -> BinExt {
+        let one_plus_r: Vec<_> = r_prime.iter().map(|&r| BinExt::ONE ^ r).collect();
+        let mut z_cur = Vec::with_capacity(r_prime.len());
+        let mut sums = [BinExt::ZERO; 320];
+        let mut nonempty = false;
+        for (z, mut weight) in queries {
+            assert_eq!(r_prime.len(), z.len());
+            if weight == BinExt::ZERO {
+                continue;
             }
-            *slot = p;
-            w_cur = w_cur.square();
-            for zc in &mut z_cur {
-                *zc = zc.square();
+            nonempty = true;
+            z_cur.clear();
+            z_cur.extend_from_slice(z);
+            for acc in &mut sums {
+                let mut p = weight;
+                for (&or, &zc) in one_plus_r.iter().zip(&z_cur) {
+                    p *= or ^ zc;
+                }
+                *acc ^= p;
+                weight = weight.square();
+                for zc in &mut z_cur {
+                    *zc = zc.square();
+                }
             }
         }
-        dot(&self.0, &prods)
+        if nonempty { dot(&self.0, &sums) } else { BinExt::ZERO }
     }
 }
 
@@ -3107,10 +3123,10 @@ fn verify_inner(
     #[cfg(feature = "verification-trace")]
     let end_state = *t.state();
     let frob = RingFrobCoeffs::new(&pows);
-    let mut w_eval = BinExt::ZERO;
-    for ((z, _), &ep) in claims.iter().zip(&eta_pows) {
-        w_eval ^= frob.eval(&r_prime, &z[6..], ep);
-    }
+    let mut w_eval = frob.eval_sum(
+        &r_prime,
+        claims.iter().zip(&eta_pows).map(|((z, _), &ep)| (&z[6..], ep)),
+    );
     if let Some(wc) = words {
         w_eval ^= cur_eta * wc.mle(&r_prime);
     }
@@ -3777,6 +3793,14 @@ mod tests {
             let dense = er.iter().zip(&ez).fold(BinExt::ZERO, |a, (&x, &y)| a ^ (x * phi.apply(y * weight)));
             let frob = RingFrobCoeffs::new(&pows);
             assert_eq!(frob.eval(&r, &z, weight), dense, "frob k = {k}");
+            let more: Vec<_> = (0..k).map(|_| ext()).collect();
+            let extra = ext();
+            let together = frob.eval_sum(&r, [
+                (z.as_slice(), weight), (more.as_slice(), extra), (z.as_slice(), BinExt::ZERO),
+            ]);
+            let second = dot(&ring_tensor(&r, &more, extra), &pows);
+            assert_eq!(together, dense ^ second);
+            assert_eq!(frob.eval_sum(&r, [(z.as_slice(), weight); 2]), BinExt::ZERO);
             let tensor_eval = dot(&ring_tensor(&r, &z, weight), &pows);
             assert_eq!(tensor_eval, dense, "tensor k = {k}");
         }

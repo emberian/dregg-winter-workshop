@@ -264,6 +264,12 @@ mod host {
 
     /// [`host_verify`], returning the crank step of every sub-step taken.
     fn host_verify_steps(vk_payload: &[u8], proof: &crate::prover::ProvedSlab) -> Result<Vec<u8>, u32> {
+        host_verify_with_chunk(vk_payload, proof, DEFAULT_ROW_CHUNK)
+    }
+
+    fn host_verify_with_chunk(
+        vk_payload: &[u8], proof: &crate::prover::ProvedSlab, chunk: usize,
+    ) -> Result<Vec<u8>, u32> {
         let vk = VkView::parse(vk_payload).expect("payload parses");
         let tail = vk.wprg.scratch_tail_bytes();
         let p = &proof.proof_bytes;
@@ -282,7 +288,10 @@ mod host {
         let mut steps = Vec::new();
         loop {
             steps.push(stage[STAGE_CRANK_STEP]);
-            if verify_crank_step(&HostKeccak256, &vk, &mut stage, DEFAULT_ROW_CHUNK)? {
+            // Exercise an override after the weight scan already has a nonzero cursor.
+            let first = stage[STAGE_ROW_CURSOR..STAGE_ROW_CURSOR + 4] == [0; 4];
+            let request = if chunk == usize::MAX && first { 1 } else { chunk };
+            if verify_crank_step(&HostKeccak256, &vk, &mut stage, request)? {
                 break;
             }
             assert!(steps.len() < 20_000, "crank does not terminate");
@@ -302,6 +311,7 @@ mod host {
         assert_eq!(s.block(2).unwrap().count, B1_COUNT as usize);
         let ext = extend_slbc_witness(&bytes, &wv).expect("extends");
         assert_eq!(ext.len(), s.ext_words);
+        assert_eq!(ext.capacity(), s.ext_words);
         let rows = host_rows(&vk);
         assert_eq!(rows.len(), s.row_span);
         assert!(host_rows_hold(&rows, &ext), "honest witness satisfies the lowering");
@@ -309,13 +319,29 @@ mod host {
             let mut bad = wv.clone();
             bad[k] = !bad[k];
             let ok = extend_slbc_witness(&bytes, &bad).map(|e| host_rows_hold(&rows, &e)).unwrap_or(false);
-            // Unread table entries, `h` (only its top bits are pinned) and the second operand of
-            // the 4-instance block (only its bits under the first are pinned) may change.
-            let k32 = k as u32;
-            let free = [T1_OFF + 4, T1_OFF + 6, T1_OFF + 7, H].contains(&k32)
-                || (k32 >= B2_OFF && k32 < Z && (k32 - B2_OFF) % 2 == 1);
-            if !free {
-                assert!(!ok, "flipping word {k} must break the circuit");
+            let idx = k as u32;
+            let expected = match idx {
+                H => {
+                    let addr = (bad[k] >> 61) as usize;
+                    let v = bad[V as usize];
+                    (bad[P as usize] ^ bad[Q as usize]) & bad[k] == v && bad[T1_OFF as usize + addr] == v
+                }
+                B2_OFF..Z if (idx - B2_OFF) % 2 == 1 => bad[k - 1] & bad[k] == bad[k - 1],
+                _ => [T1_OFF + 4, T1_OFF + 6, T1_OFF + 7].contains(&idx),
+            };
+            assert_eq!(ok, expected, "complementing word {k}");
+        }
+        // The shift address and the masked flat AND constrain different bits of H.
+        // Check a free and a pinned bit of each partially constrained operand.
+        for (idx, mask) in core::iter::once((H, (wv[P as usize] ^ wv[Q as usize]) | (7 << 61)))
+            .chain((0..4).map(|r| (B2_OFF + 2 * r + 1, (r as u64) << 1)))
+        {
+            for (bits, expected) in [(mask, false), (!mask, true)] {
+                if bits == 0 { continue; }
+                let mut changed = wv.clone();
+                changed[idx as usize] ^= 1 << bits.trailing_zeros();
+                let ext = extend_slbc_witness(&bytes, &changed).unwrap();
+                assert_eq!(host_rows_hold(&rows, &ext), expected, "word {idx}, mask {mask:#x}");
             }
         }
     }
@@ -363,6 +389,11 @@ mod host {
             };
             assert_eq!(out.proved.vk_digest, pin);
             assert_eq!(verify_solana_slab_host_min_tier(&payload, &out.proved, tier), Ok(tier));
+            for len in [63, max_proof_bytes_for_tier(out.proved.security_tier).unwrap() + 1] {
+                let mut bad = out.proved.clone();
+                bad.proof_bytes.resize(len, 0);
+                assert_eq!(crate::prover::verify_solana_slab_host(&payload, &bad), Err(ERR_PROOF_FORMAT));
+            }
             if pin != flat {
                 out.proved.vk_digest = flat;
                 assert!(verify_solana_slab_host_min_tier(&payload, &out.proved, tier).is_err());
@@ -399,6 +430,9 @@ mod host {
         let out = prove_slbc_for_sbf(&bytes, &[&wv], &[7; 32]).expect("proves");
         let steps = host_verify_steps(&out.vk_payload, &out.proved).expect("single statement verifies");
         let vk = VkView::parse(&out.vk_payload).unwrap();
+        for chunk in [0, usize::MAX] {
+            host_verify_with_chunk(&out.vk_payload, &out.proved, chunk).expect("alternate schedule verifies");
+        }
         // The two `IntMul` record runs (`2 * 520` words) put this circuit above `2^9` words.
         assert!(vk.wprg.needs_scratch_tail());
         for st in [crate::slab::STEP_OUTER_EQ, crate::slab::STEP_WEIGHT_FOLD, crate::slab::STEP_SLIR_CONST, crate::slab::STEP_SLIR_WEIGHTS] {
@@ -414,6 +448,7 @@ mod host {
         let vk = VkView::parse(&out.vk_payload).unwrap();
         assert!(!vk.wprg.needs_scratch_tail());
         let steps = host_verify_steps(&out.vk_payload, &out.proved).expect("fixed-scratch circuit verifies");
+        host_verify_with_chunk(&out.vk_payload, &out.proved, usize::MAX).expect("fixed-scratch override verifies");
         for st in [crate::slab::STEP_WPRG_WEIGHTS, crate::slab::STEP_SLIR_CONST, crate::slab::STEP_SLIR_WEIGHTS] {
             assert!(steps.contains(&st), "crank must take step {st}");
         }
@@ -524,6 +559,12 @@ mod host {
             calls += 1;
         }
         assert!(calls >= 5, "budgeted freeze took {calls} extra calls");
+        // A term budget is soft within one row. A tiny budget still advances
+        // by at least one complete flat row per call.
+        for budget in [1, 2, usize::MAX] {
+            let mut cursor = SlbcFreeze::START;
+            assert!((0..=c.and_rows.len()).any(|_| slbc_freeze_step(&payload, &mut cursor, budget).unwrap()));
+        }
 
         // Any change to the uploaded lowering is caught, whether in flat rows or blocks.
         let slir_at = 4 + bytes.len();

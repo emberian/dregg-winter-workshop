@@ -1431,6 +1431,15 @@ impl PointerLinkCo {
         let segs = layout.segments();
         let seg_ok = |id: SegId, vars: usize| segs.get(id.0).is_some_and(|s| s.vars == vars);
         let t = &self.target;
+        // Every pointer segment is written independently by fill_link_pointers.
+        // Neither another writer nor any host input may alias that destination.
+        let mut written = vec![false; segs.len()];
+        for host in &self.hosts {
+            let dst = written.get_mut(host.ptr_seg.0).ok_or(PointerLinkError::Segment)?;
+            if core::mem::replace(dst, true) {
+                return Err(PointerLinkError::Segment);
+            }
+        }
         let ok = t.fits(layout)
             && !self.hosts.is_empty()
             && self.hosts.iter().all(|h| {
@@ -1445,7 +1454,7 @@ impl PointerLinkCo {
                     })
                     && seg_ok(h.seg, h.lane_vars + h.stride_vars)
                     && seg_ok(h.ptr_seg, h.ptr_seg_vars())
-                    && h.ptr_seg != h.seg
+                    && !written[h.seg.0]
                     && !t.has_seg(h.ptr_seg)
             });
         if ok { Ok(()) } else { Err(PointerLinkError::Segment) }
@@ -2144,6 +2153,23 @@ mod tests;
 #[cfg(test)]
 mod entry_vars_guard_tests {
     use super::*;
+
+    #[test]
+    fn pointer_destinations_cannot_overlap_writers_or_host_inputs() {
+        let layout = Layout::new(&[("t", 10), ("h", 10), ("a", 10), ("b", 10)]).unwrap();
+        let target = LinkTarget::records(vec![TargetPart {
+            seg: SegId(0), entry_vars: 4, slot_vars: 6, columns: vec![0],
+        }]);
+        let host = |seg, ptr| LinkHost {
+            seg: SegId(seg), lane_vars: 4, stride_vars: 6, ptr_seg: SegId(ptr),
+            ports: vec![LinkPort { en_word: 0, addr_word: None, val_words: vec![0] }],
+        };
+        let check = |h| PointerLinkCo::new(&layout, target.clone(), vec![host(1, 2), h]);
+        assert!(check(host(1, 3)).is_ok());
+        assert_eq!(check(host(3, 2)), Err(PointerLinkError::Segment));
+        assert_eq!(check(host(2, 3)), Err(PointerLinkError::Segment));
+        assert_eq!(check(host(3, 1)), Err(PointerLinkError::Segment));
+    }
 
     #[test]
     fn pointer_link_rejects_entry_vars_ge_64_without_shift_overflow_panic() {

@@ -46,20 +46,31 @@ fn permutation_trace_and_endpoints() {
     }
 }
 
-/// Prove two blocks with fresh witnesses, or verify saved full SSP1 receipts
-/// from DWW_PERMUTATION_DIR/wide-{0,1}.ssp without invoking the prover.
+/// Verify saved SSP1 receipts in regular runs whenever supplied.
 #[test]
-#[ignore = "two 16-lane recursive blocks, or set DWW_PERMUTATION_DIR to verify existing receipts"]
+fn verify_saved_wide_permutation() {
+    let Some(dir) = std::env::var_os("DWW_PERMUTATION_DIR") else {
+        eprintln!("No saved permutation receipts supplied");
+        return;
+    };
+    run_wide_permutation(Some(dir.into()));
+}
+
+#[test]
+#[ignore = "proves two complete 16-lane recursive blocks"]
 fn wide_permutation_ivc() {
+    run_wide_permutation(std::env::var_os("DWW_PERMUTATION_DIR").map(Into::into));
+}
+
+fn run_wide_permutation(dir: Option<std::path::PathBuf>) {
     use dsig_sheetpan::transition::Transition;
-    use std::{env, fs, path::PathBuf, time::Instant};
+    use std::{fs, time::Instant};
 
     const LANES: usize = 16;
     let initial = [1, 17, 23, 41];
     let app = Transition::from_lean_wprg(PROGRAM, LANES).unwrap();
     assert_eq!(app.lane_words(), 256);
     assert!(Transition::from_lean_wprg(PROGRAM, LANES + 1).is_err());
-    let dir = env::var_os("DWW_PERMUTATION_DIR").map(PathBuf::from);
     let mut state = initial;
     let mut prior = None;
     for block in 0..2 {

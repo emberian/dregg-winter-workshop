@@ -614,6 +614,32 @@ impl AuthVec {
         AuthBinExt { shares, tags, keys }
     }
 
+    /// Compute both partial evaluations by visiting each authenticated plane
+    /// in row order. Apply the same linear maps to shares, tags and keys.
+    /// Materialize individual AuthBinExt values only when opening each result.
+    fn tensor_partials(&self, row_weights: &[BinExt], col_weights: &[BinExt]) -> (Self, Self) {
+        let (nr, nc) = (row_weights.len(), col_weights.len());
+        assert_eq!(nr * nc, self.len);
+        let mut y = Self::zero(self.n, nr);
+        let mut w = Self::zero(self.n, nc);
+        let evaluate = |plane: &[BinExt], out_y: &mut [BinExt], out_w: &mut [BinExt]| {
+            for (r, row) in plane.chunks_exact(nc).enumerate() {
+                out_y[r] = dot(row, col_weights);
+                mul_add_slice(row_weights[r], row, out_w);
+            }
+        };
+        for i in 0..self.n {
+            evaluate(&self.shares[i], &mut y.shares[i], &mut w.shares[i]);
+            for j in 0..self.n {
+                if i != j {
+                    evaluate(&self.tags[i][j], &mut y.tags[i][j], &mut w.tags[i][j]);
+                    evaluate(&self.keys[i][j], &mut y.keys[i][j], &mut w.keys[i][j]);
+                }
+            }
+        }
+        (y, w)
+    }
+
     /// Fold `(self[2*k], self[2*k+1]) -> (1 - r) * self[2*k] + r * self[2*k+1]` locally across all
     /// shares, tags, and keys.
     fn fold_var0(&self, r: BinExt) -> Self {
@@ -2028,17 +2054,24 @@ impl CoZodaProof {
     /// with [`crate::zoda::verify_zoda_mle`] when `N == 1`, or XOR-combined rows/cols for auditing).
     pub fn combined_sample_proof(&self) -> Option<ZodaSampleProof> {
         let n = self.seat_x_rows.len();
-        if n == 0 {
+        if n == 0 || self.seat_y_cols.len() != n {
             return None;
         }
-        let n_rows = self.seat_x_rows[0].len();
-        let n_cols = self.seat_y_cols[0].len();
+        for paths in [&self.seat_siblings_x, &self.seat_siblings_y, &self.seat_siblings_z] {
+            if paths.len() != n || paths.iter().any(|path| path.len() != paths[0].len()) {
+                return None;
+            }
+        }
+        for (seats, width) in [(&self.seat_x_rows, self.w_r_prime.len()), (&self.seat_y_cols, self.y_r.len())] {
+            if seats.iter().any(|samples| {
+                samples.len() != seats[0].len() || samples.iter().any(|fiber| fiber.len() != width)
+            }) {
+                return None;
+            }
+        }
         let mut x_rows = self.seat_x_rows[0].clone();
         let mut y_cols = self.seat_y_cols[0].clone();
         for seat in 1..n {
-            if self.seat_x_rows[seat].len() != n_rows || self.seat_y_cols[seat].len() != n_cols {
-                return None;
-            }
             for (dst, src) in x_rows.iter_mut().zip(&self.seat_x_rows[seat]) {
                 for (a, &b) in dst.iter_mut().zip(src) {
                     *a ^= b;
@@ -2405,9 +2438,11 @@ fn prove_co_zoda_inner(
         t.absorb_ext(b"cozod/mask_sum", &[m_sum]);
         let rho = t.challenge_ext();
         let masked_work = AuthVec::xor_vecs(&mat_auth, &r_auth.scale_ext(rho));
-        (masked_work, Some(m_sum), t_pub ^ (rho * m_sum))
+        (std::borrow::Cow::Owned(masked_work), Some(m_sum), t_pub ^ (rho * m_sum))
     } else {
-        (mat_auth.clone(), None, t_pub)
+        // Phase 3 still needs the original MACs. Borrow through round zero
+        // instead of cloning the whole authenticated matrix just to halve it.
+        (std::borrow::Cow::Borrowed(&mat_auth), None, t_pub)
     };
 
     let total_vars = plan.col_vars + plan.row_vars;
@@ -2425,7 +2460,7 @@ fn prove_co_zoda_inner(
         running_claim = c0 ^ (r_chal * (c1 ^ (r_chal * c2)));
         z_star.push(r_chal);
         m_pub = fold(&m_pub, r_chal);
-        work_auth = work_auth.fold_var0(r_chal);
+        work_auth = std::borrow::Cow::Owned(work_auth.fold_var0(r_chal));
     }
     let (z_col, z_row) = z_star.split_at(plan.col_vars);
 
@@ -2436,12 +2471,11 @@ fn prove_co_zoda_inner(
     let g_z_col = eq_table(z_col);
     let g_z_row = eq_table(z_row);
 
+    let (auth_y, auth_w) = mat_auth.tensor_partials(&g_z_row, &g_z_col);
+    drop(mat_auth);
     let mut y_r = Vec::with_capacity(nr);
     for r in 0..nr {
-        let mut acc = net.zero();
-        for c in 0..nc {
-            acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_col[c]));
-        }
+        let acc = auth_y.get(r);
         let (sf, mf) = match tamper {
             TamperSpec::ZodaPartialYShare { culprit, row, delta } if row == r => {
                 (Some((culprit, delta)), None)
@@ -2454,10 +2488,7 @@ fn prove_co_zoda_inner(
 
     let mut w_r_prime = Vec::with_capacity(nc);
     for c in 0..nc {
-        let mut acc = net.zero();
-        for r in 0..nr {
-            acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_row[r]));
-        }
+        let acc = auth_w.get(c);
         let sf = match tamper {
             TamperSpec::ZodaPartialWShare { culprit, col, delta } if col == c => {
                 Some((culprit, delta))
@@ -2470,31 +2501,24 @@ fn prove_co_zoda_inner(
     t.absorb_ext(b"cozod/y_r", &y_r);
     t.absorb_ext(b"cozod/w_r_prime", &w_r_prime);
 
-    let mask_partials: Option<[(Vec<BinExt>, Vec<BinExt>, Vec<AuthVec>); 5]> =
+    let mask_partials: Option<[(Vec<BinExt>, Vec<BinExt>); 5]> =
         if let Some(ref mask_mats) = seat_mask_mats {
             let mut limbs = Vec::with_capacity(5);
             for d in 0..5 {
                 let per_seat_d: Vec<Vec<GF2_64>> = (0..n).map(|i| mask_mats[i][d].clone()).collect();
                 let md_auth = AuthVec::authenticate_gf64_rows(&net, &per_seat_d, rngs);
+                let (my_auth, mw_auth) = md_auth.tensor_partials(&g_z_row, &g_z_col);
                 let mut my = Vec::with_capacity(nr);
                 for r in 0..nr {
-                    let mut acc = net.zero();
-                    for c in 0..nc {
-                        acc.add_assign(&md_auth.get(r * nc + c).scale(g_z_col[c]));
-                    }
-                    my.push(net.open_and_verify(&acc, None, None)?);
+                    my.push(net.open_and_verify(&my_auth.get(r), None, None)?);
                 }
                 let mut mw = Vec::with_capacity(nc);
                 for c in 0..nc {
-                    let mut acc = net.zero();
-                    for r in 0..nr {
-                        acc.add_assign(&md_auth.get(r * nc + c).scale(g_z_row[r]));
-                    }
-                    mw.push(net.open_and_verify(&acc, None, None)?);
+                    mw.push(net.open_and_verify(&mw_auth.get(c), None, None)?);
                 }
                 t.absorb_ext(b"cozod/mask_y_r", &my);
                 t.absorb_ext(b"cozod/mask_w_rp", &mw);
-                limbs.push((my, mw, Vec::new()));
+                limbs.push((my, mw));
             }
             Some(limbs.try_into().ok().expect("5 mask limbs"))
         } else {
@@ -2528,7 +2552,7 @@ fn prove_co_zoda_inner(
     for st in &seat_states {
         seat_x_rows.push(row_indices.iter().map(|&r| st.x_row(r).to_vec()).collect());
         seat_y_cols.push(col_indices.iter().map(|&c| st.y_col(c).to_vec()).collect());
-        let (sx, sy, sz) = open_zoda_seat_siblings(plan, st.data(), &row_indices, &col_indices);
+        let (sx, sy, sz) = st.sample_siblings(&row_indices, &col_indices);
         seat_siblings_x.push(sx);
         seat_siblings_y.push(sy);
         seat_siblings_z.push(sz);
@@ -2537,7 +2561,7 @@ fn prove_co_zoda_inner(
     let hiding_mask_openings = match (seat_mask_states, mask_partials) {
         (Some(m_states), Some(m_parts)) => {
             let mut arr = Vec::with_capacity(5);
-            for (d, (my, mw, _)) in m_parts.into_iter().enumerate() {
+            for (d, (my, mw)) in m_parts.into_iter().enumerate() {
                 let mut mx_rows = Vec::with_capacity(n);
                 let mut my_cols = Vec::with_capacity(n);
                 let mut msx = Vec::with_capacity(n);
@@ -2547,8 +2571,7 @@ fn prove_co_zoda_inner(
                     let st_d = &st_arr[d];
                     mx_rows.push(row_indices.iter().map(|&r| st_d.x_row(r).to_vec()).collect());
                     my_cols.push(col_indices.iter().map(|&c| st_d.y_col(c).to_vec()).collect());
-                    let (sx, sy, sz) =
-                        open_zoda_seat_siblings(plan, st_d.data(), &row_indices, &col_indices);
+                    let (sx, sy, sz) = st_d.sample_siblings(&row_indices, &col_indices);
                     msx.push(sx);
                     msy.push(sy);
                     msz.push(sz);
@@ -2592,6 +2615,7 @@ fn prove_co_zoda_inner(
 }
 
 /// Recompute addressed Merkle openings for a seat's `(X_enc, Y_enc, Z)` trees at `(row_indices, col_indices)`.
+#[cfg(test)]
 fn open_zoda_seat_siblings(
     plan: &TensorZodaPlan,
     data: &[GF2_64],
@@ -3346,6 +3370,18 @@ mod tests {
             .unwrap();
             assert_eq!(verified_eval, expected_eval);
             assert!(proof.combined_sample_proof().is_some());
+            let mut malformed = proof.clone();
+            malformed.seat_y_cols.clear();
+            assert!(malformed.combined_sample_proof().is_none());
+            let mut malformed = proof.clone();
+            malformed.seat_siblings_z.pop();
+            assert!(malformed.combined_sample_proof().is_none());
+            let mut malformed = proof.clone();
+            malformed.seat_x_rows[1][0].pop();
+            assert!(malformed.combined_sample_proof().is_none());
+            let mut malformed = proof.clone();
+            malformed.seat_y_cols[0][0].push(GF2_64::ZERO);
+            assert!(malformed.combined_sample_proof().is_none());
 
             // Public verifier rejects tampered statement fields (expected_eval, linear_constraints, r_row).
             let mut bad_eval_stmt = zoda_stmt.clone();
@@ -3544,12 +3580,19 @@ mod tests {
         let (z_col, z_row) = z_star.split_at(plan.col_vars);
         let g_z_col = eq_table(z_col);
         let g_z_row = eq_table(z_row);
+        let (auth_y, auth_w) = mat_auth.tensor_partials(&g_z_row, &g_z_col);
+        let check_plane = |expected: &AuthBinExt, actual: AuthBinExt| {
+            assert_eq!(expected.shares, actual.shares);
+            assert_eq!(expected.tags, actual.tags);
+            assert_eq!(expected.keys, actual.keys);
+        };
         let mut y_r = Vec::with_capacity(nr);
         for r in 0..nr {
             let mut acc = net.zero();
             for c in 0..nc {
                 acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_col[c]));
             }
+            check_plane(&acc, auth_y.get(r));
             y_r.push(net.open_and_verify(&acc, None, None).unwrap());
         }
         let mut w_r_prime = Vec::with_capacity(nc);
@@ -3558,6 +3601,7 @@ mod tests {
             for r in 0..nr {
                 acc.add_assign(&mat_auth.get(r * nc + c).scale(g_z_row[r]));
             }
+            check_plane(&acc, auth_w.get(c));
             w_r_prime.push(net.open_and_verify(&acc, None, None).unwrap());
         }
         tp.absorb_ext(b"cozod/y_r", &y_r);
@@ -3580,7 +3624,9 @@ mod tests {
         for st in &seat_states {
             seat_x_rows.push(row_indices.iter().map(|&r| st.x_row(r).to_vec()).collect());
             seat_y_cols.push(col_indices.iter().map(|&c| st.y_col(c).to_vec()).collect());
-            let (sx, sy, sz) = open_zoda_seat_siblings(&plan, st.data(), &row_indices, &col_indices);
+            let rebuilt = open_zoda_seat_siblings(&plan, st.data(), &row_indices, &col_indices);
+            assert_eq!(st.sample_siblings(&row_indices, &col_indices), rebuilt);
+            let (sx, sy, sz) = rebuilt;
             seat_siblings_x.push(sx);
             seat_siblings_y.push(sy);
             seat_siblings_z.push(sz);

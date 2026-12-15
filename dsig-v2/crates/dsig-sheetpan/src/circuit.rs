@@ -2299,8 +2299,24 @@ pub fn synthesize_step_witness(
     if genesis.state.root_bytes() != stmt.genesis_state {
         return Err(StepError::BadStatement("genesis tip is not the statement's genesis_state"));
     }
-    let prev_state = &prev.state.root_bytes();
     let absorbed = execute_receipt_batch(&genesis.params(), &prev.state, receipts).map_err(StepError::Receipt)?;
+    synthesize_absorbed(vk, stmt, genesis, prev, &absorbed, parent_opt)
+}
+
+/// Both entry paths check the genesis and prior openings, then execute
+/// the batch once. Only the outputs of that execution may reach this helper.
+pub(crate) fn synthesize_absorbed(
+    vk: &StepVk,
+    stmt: &StepStmt,
+    genesis: &ReceiptChainTip,
+    prev: &ReceiptChainTip,
+    absorbed: &[crate::receipt_step::AbsorbedReceipt],
+    parent_opt: Option<&ParentProofInput>,
+) -> Result<Vec<u64>, StepError> {
+    let prev_state = &prev.state.root_bytes();
+    if absorbed.len() != BATCH_LANES {
+        return Err(StepError::BadStatement("batch length mismatch"));
+    }
     if absorbed[BATCH_LANES - 1].tip.state.root_bytes() != stmt.current_state {
         return Err(StepError::BadStatement("current_state mismatch with batch execution"));
     }

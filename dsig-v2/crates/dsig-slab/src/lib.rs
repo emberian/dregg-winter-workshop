@@ -102,7 +102,7 @@ pub use self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase
 pub use slab_circuit::{
     LoadedSlabCircuit, SLAB_CIRCUIT_DEFAULT_PCS_MODE, SLAB_CIRCUIT_TRANSCRIPT_TAG, SlabCircuitError,
     SlabCircuitPlan, SlabCircuitProof, decode_coprocessor_proofs, encode_coprocessor_proofs,
-    prove_slab_circuit, verify_slab_circuit,
+    prove_slab_circuit, prove_slab_circuit_tiled, verify_slab_circuit, verify_slab_circuit_tiled,
 };
 pub use slab::{Bits, Claim, CoProver, CoVerifier, OpeningError, SlabError, SlabOpening, SlabProver, SlabVerifier};
 pub use streaming_vole::{

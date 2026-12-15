@@ -1149,6 +1149,40 @@ pub fn record_parent_transcript(
     spec_digest_wit: &Digest,
     parent: &ParentProofInput,
 ) -> Result<ParentTranscriptTrace, &'static str> {
+    // Reject malformed caller-supplied proof shapes before indexing them
+    // in either transcript recording or the subsequent witness writes.
+    let rounds = |rows: &[Vec<BinExt>], n, width| {
+        rows.len() == n && rows.iter().all(|row| row.len() == width)
+    };
+    let u = &parent.unified;
+    let bs = u.bshout.as_ref().ok_or("missing bshout proof")?;
+    let rf = u.ring_frob.as_ref().ok_or("missing ring_frob proof")?;
+    let fg = u.fft_gkr.as_ref().ok_or("missing fft_gkr proof")?;
+    let c = &parent.canopy;
+    let (oh, _) = c.one_hot.as_ref().ok_or("missing Base4 one_hot")?;
+    if !rounds(&c.k_rounds, STEP_CANOPY_LOG_K, 2)
+        || !rounds(&c.prod_rounds, STEP_CANOPY_LOG_N, STEP_CANOPY_D + 1)
+        || c.prod_finals.len() != STEP_CANOPY_D
+        || !rounds(oh, STEP_CANOPY_DV + STEP_CANOPY_LOG_N, 3)
+        || !rounds(&c.lin_rounds, 7 + STEP_CANOPY_LOG_N, 2)
+        || !rounds(&u.outer, STEP_OUTER_VARS, 3)
+        || u.word_finals.len() != STEP_NUM_WORD_REGIONS
+        || u.be_finals.len() != STEP_NUM_BINEXT_REGIONS
+        || u.inner.len() != STEP_BIT_VARS
+        || bs.k_rounds.len() != STEP_BSHOUT_LOG_K
+        || !rounds(&bs.prod_rounds, STEP_BSHOUT_LOG_N, STEP_BSHOUT_D + 1)
+        || bs.prod_finals.len() != STEP_BSHOUT_D
+        || !rounds(&bs.oh_rounds, STEP_BSHOUT_DV + STEP_BSHOUT_LOG_N, 3)
+        || rf.sc0_rounds.len() != RF_I_VARS
+        || rf.layers.len() != 5
+        || rf.layers.iter().enumerate().any(|(d, l)| {
+            !rounds(&l.rounds, RF_I_VARS, 3) || l.finals.len() != RF_LAYER_WIRES[d + 1]
+        })
+        || fg.layers.len() != STEP_R4FFT_LAYERS
+        || fg.layers.iter().enumerate().any(|(l, layer)| layer.rounds.len() != STEP_D_FINAL - 2 * l - 2)
+    {
+        return Err("bad recursive region shape");
+    }
     let keccak = &parent.keccak;
     let lane_vars = slots.batch_tau_l.len();
     let inner_rounds = 18 - lane_vars;

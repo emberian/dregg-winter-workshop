@@ -9,7 +9,7 @@ use crate::seal;
 use crate::tape_loader::{PinnedBatch, PinnedFba};
 use crate::witness::Fill;
 use crate::{Digest, Error, Proof};
-use dsig_certs::lrat_farkas::{Inequality, check_farkas_unsat};
+use dsig_certs::lrat_farkas::Inequality;
 use dsig_field::{Ext5, Fp, Transcript, fp::P, keccak::hash_leaf, rng::XofRng};
 use sha2::{Digest as Sha2Digest, Sha256};
 use std::array;
@@ -1502,10 +1502,24 @@ impl DarkFbaClearingCert {
         (rows, mults)
     }
 
-    /// Check the explicit integer Farkas infeasibility proof via `dsig_certs::lrat_farkas`.
+    /// Check the same Farkas combination as `farkas_unsat_proof` in one
+    /// pass. Every column has just two box terms, one signed balance term
+    /// and one signed objective term. Only the upper box and cutoff rows
+    /// contribute to the bound. Multipliers are nonnegative by construction.
     pub fn verify_farkas_unsat(&self) -> bool {
-        let (rows, mults) = self.farkas_unsat_proof();
-        check_farkas_unsat(&rows, &mults)
+        let mut bound = -(i128::from(self.surplus) + 1);
+        for &order in &self.orders {
+            let lambda = i128::from(Self::dual_lambda(self.dual, order));
+            let mu = i128::from(Self::dual_mu(self.dual, order));
+            let signed = i128::from(self.dual) - i128::from(order.tick);
+            if lambda - mu + (if order.buy { signed } else { -signed }) != 0 {
+                return false;
+            }
+            // Lambda is at most 255 and quantities are u16. Even usize::MAX
+            // entries on a 64-bit host fit well inside the i128 accumulator.
+            bound += lambda * i128::from(order.quantity);
+        }
+        bound < 0
     }
 
     /// Encode the salted book witness bytes (`32 + 3 * N` bytes) expected by `dreggference-darkfba`.
@@ -4505,6 +4519,13 @@ mod ext5_clearing_tests {
             assert_eq!(cert.orders, orders, "N={n} orders");
             cert.verify().unwrap();
             assert!(cert.verify_farkas_unsat(), "N={n} Farkas UNSAT lock");
+            for (dual, surplus) in [(cert.dual, cert.surplus), (0, 0), (255, 0), (cert.dual, 1)] {
+                let mut trial = (*cert).clone();
+                trial.dual = dual;
+                trial.surplus = surplus;
+                let (rows, weights) = trial.farkas_unsat_proof();
+                assert_eq!(trial.verify_farkas_unsat(), dsig_certs::lrat_farkas::check_farkas_unsat(&rows, &weights));
+            }
 
             // Check compact archival roundtrip and dreggference-darkfba wire encodings.
             let raw = cert.to_bytes().unwrap();
