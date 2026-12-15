@@ -98,7 +98,7 @@ pub(super) fn exprs(w: &ZoleanWitness, lvls: &[CertLevel]) -> Result<Vec<CertExp
         output.as_flattened_mut(),
     ) {
         return Err(ZoleanError::InvalidWitness(
-            "expr level or child handle out of bounds/order".into(),
+            "expr variable index or level/child handle out of bounds/order".into(),
         ));
     }
     Ok(output
@@ -194,8 +194,8 @@ mod tests {
                 env_idx: 8,
             },
             App(10, 9),
-            Bvar(u64::MAX),
-            Fvar(u64::MAX),
+            Bvar(65534),
+            Fvar(0xFFFF_FFFE),
         ];
         compare(&w);
     }
@@ -208,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    fn invalid_handles() {
+    fn invalid_handles_and_variable_indices() {
         use ZoleanExprKind::*;
         use ZoleanLevelKind::*;
         let mut w = witness();
@@ -220,6 +220,12 @@ mod tests {
         w.levels = vec![Zero];
         let ls = w.certify_levels_rust().unwrap();
         for bad in [
+            Bvar(65535),
+            Bvar(65536),
+            Bvar(u64::MAX),
+            Fvar(0xFFFF_FFFF),
+            Fvar(1 << 32),
+            Fvar(u64::MAX),
             Sort(1),
             Const {
                 const_id: 1,

@@ -106,7 +106,6 @@ const PQTLSN_RECORD_HEADER_DOMAIN: &[u8] = b"pqtlsn/rhdr";
 const PQTLSN_RECORD_CHUNK_DOMAIN: &[u8] = b"pqtlsn/chunk";
 const PQTLSN_MERKLE_NODE_DOMAIN: &[u8] = b"pqtlsn/node";
 const PQTLSN_RECORD_CHUNK_BYTES: usize = 64;
-const PQTLSN_MAX_RECORD_PAYLOAD: usize = (1 << 14) + 256;
 
 /// TLS 1.3 IANA `NamedGroup` code points.
 pub const GROUP_SECP256R1: u16 = 0x0017;
@@ -406,7 +405,7 @@ fn split_pqtlsn_wire_record(record: &[u8]) -> Result<([u8; 5], &[u8], [u8; 16]),
         return provenance("pqtlsn wire record header is not TLS 1.3 ApplicationData (17 03 03)");
     }
     let len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-    if len != record.len() - 5 || len > PQTLSN_MAX_RECORD_PAYLOAD || len <= 16 {
+    if len != record.len() - 5 || len > crate::TLS13_MAX_RECORD_PAYLOAD || len <= 16 {
         return provenance("pqtlsn wire record length header does not match payload");
     }
     let tag: [u8; 16] = record[record.len() - 16..].try_into().unwrap();
@@ -1503,8 +1502,10 @@ impl PqTlsnDeferredTranscript {
         Ok(group)
     }
 
-    /// Check exact field-for-field consistency with a decoded 355-byte [`PqTlsnWireStatement`]
-    /// produced by `pqtlsn`.
+    /// Compare the fields shared by the deferred transcript and native statement.
+    /// The native seat keys, 32-byte share commitments, template, binding and split
+    /// require independent application pins. The bridge's 50-byte share digests
+    /// cannot reconstruct the native share root. Verify the attestation separately.
     pub fn check_against_wire_statement(
         &self,
         wire_stmt: &PqTlsnWireStatement,
@@ -1514,7 +1515,10 @@ impl PqTlsnDeferredTranscript {
         let Some(expected_server_id) = pqtlsn_server_id(&self.sni_hostname, server_spki_sha256) else {
             return provenance("server name exceeds DNS length limit");
         };
-        if wire_stmt.sid != self.session_id
+        if usize::from(wire_stmt.seats) != self.committee_size
+            || usize::from(wire_stmt.threshold) != self.threshold
+            || self.share_commitments.len() != self.committee_size
+            || wire_stmt.sid != self.session_id
             || wire_stmt.context != self.context
             || wire_stmt.time_unix != self.timestamp_unix_s
             || wire_stmt.group != self.named_group
@@ -2058,25 +2062,7 @@ pub fn prove_pqtlsn_session_exchange_with_policy(
     let checks = request_checks(
         request_policy, &request_header_template, request.hidden_header_values, &framing, opening, request_pt.len(),
     )?;
-    let req_binding = transcript.binding(Tls13Direction::Client);
-    let req_stmt = pqtlsn_exchange_statement(checks.role, &transcript_digest);
-    let request_receipt = prove_word_spine_with(
-        RecordKeying::Tls13 { handshake_secret, binding: &req_binding },
-        &tls13_record_aad(request_pt.len())?,
-        &wire.request.ciphertext,
-        &wire.request.tag,
-        request_pt,
-        &SpineOptions {
-            reveals: &checks.reveals,
-            printable: &checks.printable,
-            json_hidden: &checks.json_hidden,
-            equal_bytes: &checks.equal_bytes,
-            provenance: Some(&req_stmt),
-        },
-        profile,
-        rng,
-    )?;
-
+    // Both templates must be admissible before either proof consumes randomness.
     let response_pt = response.inner_plaintext;
     check_printable_ranges(response.hidden_header_values, response_pt.len())?;
     check_printable_ranges(response.hidden_json_strings, response_pt.len())?;
@@ -2100,6 +2086,26 @@ pub fn prove_pqtlsn_session_exchange_with_policy(
     )?;
     let resp_reveals: Vec<(usize, &[u8])> =
         reading.public.iter().map(|r| (r.start, &response_pt[r.clone()])).collect();
+
+    let req_binding = transcript.binding(Tls13Direction::Client);
+    let req_stmt = pqtlsn_exchange_statement(checks.role, &transcript_digest);
+    let request_receipt = prove_word_spine_with(
+        RecordKeying::Tls13 { handshake_secret, binding: &req_binding },
+        &tls13_record_aad(request_pt.len())?,
+        &wire.request.ciphertext,
+        &wire.request.tag,
+        request_pt,
+        &SpineOptions {
+            reveals: &checks.reveals,
+            printable: &checks.printable,
+            json_hidden: &checks.json_hidden,
+            equal_bytes: &checks.equal_bytes,
+            provenance: Some(&req_stmt),
+        },
+        profile,
+        rng,
+    )?;
+
     let resp_binding = transcript.binding(Tls13Direction::Server);
     let resp_stmt = pqtlsn_exchange_statement(PQTLSN_EXCHANGE_RESPONSE_ROLE, &transcript_digest);
     let response_receipt = prove_word_spine_with(
@@ -2539,6 +2545,24 @@ mod tests {
             transcript_id: pqtlsn_transcript_id(&opening.hello_hash, &opening.handshake_hash, &fix.opened_shts),
             release: PqTlsnWireRelease::Deferred { pad_commit },
         };
+        // Compare the native statement to a separate 2-of-4 bridge fixture.
+        let (_, attestation) = attest_fixture(&fix);
+        let transcript = &attestation.transcript;
+        let mut aligned = wire_stmt;
+        aligned.sid = transcript.session_id;
+        aligned.context = transcript.context;
+        aligned.seats = 4;
+        aligned.threshold = 2;
+        aligned.req_commit = pqtlsn_merkle_records_commitment(
+            PQTLSN_REQUEST_RECORDS_DOMAIN, &aligned.sid, &[&req_wire],
+        ).unwrap();
+        let compare = |stmt: &PqTlsnWireStatement| {
+            transcript.check_against_wire_statement(stmt, &leaf_spki_hash, &fix.observation.wire)
+        };
+        compare(&aligned).unwrap();
+        for (seats, threshold) in [(1, 1), (4, 1), (3, 2)] {
+            assert!(compare(&PqTlsnWireStatement { seats, threshold, ..aligned }).is_err());
+        }
         let encoded = wire_stmt.to_bytes();
         assert_eq!(encoded.len(), PQTLSN_STATEMENT_SHARED_LEN);
         assert_eq!(PqTlsnWireStatement::from_bytes(&encoded), Ok(wire_stmt));
@@ -2724,6 +2748,39 @@ mod tests {
         assert!(verify_pqtlsn_session_exchange_with_policy(
             &policy, wire, spec, Some(&wrong), profile, &receipt,
         ).is_err());
+    }
+
+    #[test]
+    fn response_template_is_checked_before_request_proving() {
+        let fix = build_session_fixture(GROUP_MLKEM1024, [0x42; 32], BEARER);
+        let (committee, attestation) = attest_fixture(&fix);
+        let mut rng = XofRng::from_seed([0x7A; 32]);
+        let result = prove_pqtlsn_session_exchange(
+            &fix.handshake_secret,
+            &committee,
+            &PqGroupPolicy::RequirePostQuantum,
+            &fix.observation.wire,
+            &attestation,
+            &SessionRequestOpening {
+                inner_plaintext: &fix.request_pt,
+                hidden_header_values: &fix.request_hidden,
+                body_reveal: Some(0..POST_BODY.len()),
+            },
+            &SessionResponseOpening {
+                inner_plaintext: &fix.response_pt,
+                hidden_header_values: &fix.response_hidden_headers,
+                hidden_json_strings: &fix.response_hidden_json,
+            },
+            Some(&[Key(b"quote"), Key(b"absent_field")]),
+            PROFILE,
+            &mut rng,
+        );
+        assert!(result.is_err());
+        let mut actual = [0; 32];
+        let mut expected = [0; 32];
+        rng.fill(&mut actual);
+        XofRng::from_seed([0x7A; 32]).fill(&mut expected);
+        assert_eq!(actual, expected, "preflight consumed proof randomness");
     }
 
     #[test]

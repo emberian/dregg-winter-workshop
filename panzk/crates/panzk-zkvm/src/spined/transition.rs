@@ -196,49 +196,39 @@ impl Stream {
             .map_err(|_| SpinedError::Malformed("transition proof"))
     }
 
-    pub(super) fn restore(
-        path: &Path,
-        registration: Option<TransitionRegistration>,
-        frames: &[&[u8]],
-    ) -> Result<Option<Self>, SpinedError> {
-        let mut records = frames
-            .iter()
-            .copied()
-            .filter(|f| f.first() == Some(&OP_SUBMIT_TRANSITION));
-        let Some(config) = registration else {
-            if records.next().is_some() {
-                return Err(SpinedError::Malformed("missing transition registration"));
-            }
-            return Ok(None);
-        };
-        let mut stream = Self {
+    pub(super) fn begin_restore(config: TransitionRegistration) -> Result<Self, SpinedError> {
+        Ok(Self {
             program: config.compile()?,
             initial: config.initial,
             arity: config.advice_indices.len(),
             tip: None,
             latest_record: Vec::new(),
-        };
-        let mut expected = None;
-        for record in records {
-            let (header, hash) = stream.split(record)?;
-            let hash: Digest50 = hash
-                .try_into()
-                .map_err(|_| SpinedError::Malformed("transition digest"))?;
-            stream.tip = Some(stream.advance(header)?);
-            expected = Some(hash);
-            stream.latest_record = record.to_vec();
+        })
+    }
+
+    pub(super) fn restore_record(&mut self, record: &[u8]) -> Result<(), SpinedError> {
+        let (header, hash) = self.split(record)?;
+        if hash.len() != super::JOURNAL_TAG_BYTES {
+            return Err(SpinedError::Malformed("transition digest"));
         }
-        if let Some(hash) = expected {
-            let mut tip = stream.tip.take().expect("nonempty transition log");
-            let proof = std::fs::read(proof_path(path, stream.generation(tip.steps)))?;
-            if digest(&proof) != hash {
+        self.tip = Some(self.advance(header)?);
+        self.latest_record.clear();
+        self.latest_record.extend_from_slice(record);
+        Ok(())
+    }
+
+    pub(super) fn finish_restore(&mut self, path: &Path) -> Result<(), SpinedError> {
+        if let Some(mut tip) = self.tip.take() {
+            let (_, expected) = self.split(&self.latest_record)?;
+            let proof = std::fs::read(proof_path(path, self.generation(tip.steps)))?;
+            if digest(&proof) != expected {
                 return Err(SpinedError::Malformed("transition receipt checksum"));
             }
-            stream.verify(&tip, &proof)?;
+            self.verify(&tip, &proof)?;
             tip.receipt = proof;
-            stream.tip = Some(tip);
+            self.tip = Some(tip);
         }
-        Ok(Some(stream))
+        Ok(())
     }
 
     fn submit(&mut self, node: &Spined, request: &[u8]) -> Result<(), SpinedError> {

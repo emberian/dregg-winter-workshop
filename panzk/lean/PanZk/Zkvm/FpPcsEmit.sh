@@ -12,6 +12,10 @@ head -1 "$rsp" | grep -q '/ZkvmEmit.c.o.export"' || {
 dest=${1:?specify an existing output directory}
 dest=$(cd "$dest" && pwd)
 work=$(mktemp -d "$dest/build.XXXXXXXX")
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 export LEAN_NUM_THREADS=2
 
 # Lean resolves a module at the first search root containing its package.
@@ -41,4 +45,5 @@ done
 sed -E '1d; /\/(FpBank|FpRaggedCore|FpBankPower|GuestRoutes|FpPcsLink|FixedPointSemVmVerifier|FpPcs)\.c\.o\.export"/d' "$rsp" > "$work/emitter.rsp"
 MACOSX_DEPLOYMENT_TARGET=99.0 "$(lean --print-prefix)/bin/clang" \
     -o "$work/emit-fp-pcs" "$work"/*.o @"$work/emitter.rsp"
-cp "$work/emit-fp-pcs" "$dest/emit-fp-pcs"
+# Same filesystem. Publish the complete executable in one rename.
+python3 -c 'import os, sys; os.replace(*sys.argv[1:])' "$work/emit-fp-pcs" "$dest/emit-fp-pcs"

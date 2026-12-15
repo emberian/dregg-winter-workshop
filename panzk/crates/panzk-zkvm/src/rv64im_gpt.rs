@@ -868,6 +868,34 @@ pub struct Rv64ExecutionTrace {
     pub last_portal_args_rets: Option<(u64, u64, u64, u64, u64)>,
 }
 
+fn twist_cell(base: u64, offset: u64) -> Result<usize, Rv64GptError> {
+    base.checked_add(offset)
+        .and_then(|cell| usize::try_from(cell).ok())
+        .filter(|&cell| cell < RV64_TWIST_WORDS)
+        .ok_or(Rv64GptError::GptFault(GptFault::OutOfBoundsWord))
+}
+
+type PortalTuple = (u64, u64, u64, u64, u64);
+
+// The current certificate carries one portal commitment. Identical invocations
+// share it. A second distinct invocation needs a different certificate format.
+fn trace_portal(
+    seen: &mut Option<PortalTuple>,
+    id: u64,
+    a0: u64,
+    a1: u64,
+) -> Result<(u64, u64), Rv64GptError> {
+    if let Some((old_id, x, y, r0, r1)) = *seen {
+        if (old_id, x, y) != (id, a0, a1) {
+            return Err(Rv64GptError::GuestTrap("multiple distinct portal calls are unsupported"));
+        }
+        return Ok((r0, r1));
+    }
+    let (r0, r1) = eval_native_portal(id, a0, a1);
+    *seen = Some((id, a0, a1, r0, r1));
+    Ok((r0, r1))
+}
+
 /// Execute and trace a 64-bit `RV64IM` guest program over `gpt` and initial `MutableTwistRam`
 /// image `init_ram`, enforcing `x0 == 0`, `GptCNode` capability checks, zero-copy `MmapVerifiedProofData`
 /// loads (`0` Twist RAM events), `TwistOp` tracking on `MutableTwistRam`, and native `PortalCall`.
@@ -956,11 +984,10 @@ pub fn trace_rv64_guest(
                 return Err(Rv64GptError::GuestTrap("misaligned portal entry offset"));
             }
             let (in_a0, in_a1) = (regs[10], regs[11]);
-            let (r0, r1) = eval_native_portal(*portal_id, in_a0, in_a1);
+            let (r0, r1) = trace_portal(&mut last_portal_args_rets, *portal_id, in_a0, in_a1)?;
             regs[10] = r0;
             regs[11] = r1;
             portal_calls_executed += 1;
-            last_portal_args_rets = Some((*portal_id, in_a0, in_a1, r0, r1));
             step_hints.push(Rv64StepHint { hint0: 0, hint1: 0, is_portal_jalr: 0 });
             pc = pc.wrapping_add(4);
             continue;
@@ -979,14 +1006,13 @@ pub fn trace_rv64_guest(
                     return Err(Rv64GptError::GuestTrap("misaligned portal entry offset"));
                 }
                 let (in_a0, in_a1) = (regs[10], regs[11]);
-                let (r0, r1) = eval_native_portal(*portal_id, in_a0, in_a1);
+                let (r0, r1) = trace_portal(&mut last_portal_args_rets, *portal_id, in_a0, in_a1)?;
                 if rd != 0 {
                     regs[rd] = pc.wrapping_add(4);
                 }
                 regs[10] = r0;
                 regs[11] = r1;
                 portal_calls_executed += 1;
-                last_portal_args_rets = Some((*portal_id, in_a0, in_a1, r0, r1));
                 step_hints.push(Rv64StepHint { hint0: 0, hint1: 0, is_portal_jalr: 1 });
                 pc = pc.wrapping_add(4);
                 continue;
@@ -1007,7 +1033,7 @@ pub fn trace_rv64_guest(
                 .map_err(Rv64GptError::GptFault)?;
             let (w64, hint0) = match &d_res.leaf.backing {
                 FrameBacking::MutableTwistRam { ram_base_word, .. } => {
-                    let cell = (*ram_base_word + d_res.word_idx) as usize;
+                    let cell = twist_cell(*ram_base_word, d_res.word_idx)?;
                     let w = ram[cell];
                     twist_ops.push(TwistOp::Read(cell as u32));
                     ev_acc = ts12([
@@ -1058,7 +1084,7 @@ pub fn trace_rv64_guest(
             let FrameBacking::MutableTwistRam { ram_base_word, .. } = &d_res.leaf.backing else {
                 return Err(Rv64GptError::GuestTrap("STORE to non-MutableTwistRam frame"));
             };
-            let cell = (*ram_base_word + d_res.word_idx) as usize;
+            let cell = twist_cell(*ram_base_word, d_res.word_idx)?;
             let old_w = ram[cell];
             let sh = (d_res.byte_in_word * 8) as u32;
             if f3 != 3 {
@@ -1958,6 +1984,45 @@ mod tests {
             encode_rv64_ecall(),         // `a7 == 93` -> clean halt returning `a0`!
         ];
         build_rv64_mini_elf64(text_vaddr, text_vaddr, &insts)
+    }
+
+    #[test]
+    fn runtime_guest_rejects_out_of_range_physical_cells() {
+        let start = GptAddressSpace::standard_64bit().slot_vaddr(1, 0, 12);
+        for op in [encode_rv64_ld(10, 2, 8), encode_rv64_sd(10, 2, 8)] {
+            let elf = build_rv64_mini_elf64(start, start, &[op, encode_rv64_ecall()]);
+            let (mut gpt, boot, _) = rv64_elf_boot(&elf, [0; 8], 7, 1, 2, [1; 4], [2; 4]).unwrap();
+            for base in [RV64_TWIST_WORDS as u64, u64::MAX] {
+                gpt.slots[2].as_mut().unwrap().backing =
+                    FrameBacking::MutableTwistRam { ram_base_word: base, num_words: 2 };
+                assert!(matches!(
+                    trace_rv64_guest(&gpt, &boot, [0; RV64_TWIST_WORDS], 2),
+                    Err(Rv64GptError::GptFault(GptFault::OutOfBoundsWord))
+                ));
+            }
+        }
+        assert_eq!(twist_cell(0, RV64_TWIST_WORDS as u64 - 1).unwrap(), RV64_TWIST_WORDS - 1);
+    }
+
+    #[test]
+    fn runtime_guest_portal_requires_one_distinct_tuple() {
+        let mut seen = None;
+        let answer = trace_portal(&mut seen, 7, 1, 2).unwrap();
+        assert_eq!(answer, trace_portal(&mut seen, 7, 1, 2).unwrap());
+        assert!(trace_portal(&mut seen, 8, 1, 2).is_err());
+        let start = GptAddressSpace::standard_64bit().slot_vaddr(1, 0, 12);
+        let insts = [
+            encode_rv64_jalr(1, 13, 0),
+            encode_rv64_addi(10, 0, 3),
+            encode_rv64_addi(17, 13, 0),
+            encode_rv64_ecall(),
+        ];
+        let elf = build_rv64_mini_elf64(start, start, &insts);
+        let (gpt, boot, _) = rv64_elf_boot(&elf, [0; 8], 7, 1, 2, [1; 4], [2; 4]).unwrap();
+        assert!(matches!(
+            trace_rv64_guest(&gpt, &boot, [0; RV64_TWIST_WORDS], 4),
+            Err(Rv64GptError::GuestTrap("multiple distinct portal calls are unsupported"))
+        ));
     }
 
     #[test]

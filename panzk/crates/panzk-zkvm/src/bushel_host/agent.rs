@@ -386,6 +386,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         if form.bounds.is_some() && form.profile != self.zk_profile {
             return no("pending form proof profile");
         }
+        if form.bounds.is_some() && form.mode != self.zk_pcs_mode {
+            return no("pending form proof mode");
+        }
         let known = match &form.spec {
             ToolCallSpec::Kernel { kernel, .. } => self.agents.kernels.region(kernel).is_some(),
             ToolCallSpec::ChainedLearning { kernel, .. } => self.agents.kernels.chain(kernel).is_some(),

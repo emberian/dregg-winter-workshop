@@ -237,6 +237,17 @@ pub struct ZkTlsSessionOracleCaveat {
     pub profile: BinZkProfile,
 }
 
+/// Validate the local disclosure offset before quorum or record verification.
+/// The two policies only borrow the requested bytes for comparison.
+fn pinned_request_body(pin: Option<&(u64, Vec<u8>)>) -> Result<Option<(usize, &[u8])>, ZkTlsOracleError> {
+    pin.map(|(offset, bytes)| {
+        let at = usize::try_from(*offset).map_err(|_| {
+            ZkTlsOracleError::Proof(ZkTlsError::InvalidStatement("a request body offset exceeds usize".into()))
+        })?;
+        Ok((at, bytes.as_slice()))
+    }).transpose()
+}
+
 fn flagged_u64(value: Option<u64>) -> [u8; 9] {
     let mut out = [0u8; 9];
     if let Some(v) = value {
@@ -317,16 +328,15 @@ impl ZkTlsSessionOracleCaveat {
                 }
             });
         }
+        let pinned_body = pinned_request_body(self.request_body_reveal.as_ref())?;
         let claim = verify_session_exchange(&self.session_policy(), &transcript.wire, Some(&path), self.profile, &transcript.receipt)
             .map_err(ZkTlsOracleError::Proof)?;
         if claim.value.as_ref().map(|(value, _)| value) != Some(&self.expected_value) {
             return Err(bad("the JSON value at the path is not the caveat's"));
         }
-        let pinned_body = match &self.request_body_reveal {
-            Some((offset, bytes)) => Some((usize::try_from(*offset).map_err(|_| bad("a request body offset exceeds usize"))?, bytes.clone())),
-            None => None,
-        };
-        if pinned_body.is_some() && claim.request_body_reveal != pinned_body {
+        if let Some((offset, bytes)) = pinned_body
+            && claim.request_body_reveal.as_ref().map(|(at, b)| (*at, b.as_slice())) != Some((offset, bytes))
+        {
             return Err(bad("the request does not show the caveat's body range"));
         }
         Ok(())
@@ -546,6 +556,7 @@ impl PqTlsnOracleCaveat {
         }
         let request = self.request_template.as_ref()
             .map_or(PqTlsnRequestPolicy::Disclosure, PqTlsnJsonTemplate::policy);
+        let pinned_body = pinned_request_body(self.request_body_reveal.as_ref())?;
         let claim = verify_pqtlsn_session_exchange_with_policy(
             &self.session_policy(),
             &transcript.wire,
@@ -558,14 +569,9 @@ impl PqTlsnOracleCaveat {
         if claim.value.as_ref().map(|(value, _)| value) != Some(&self.expected_value) {
             return Err(bad("the JSON value at the path is not the caveat's"));
         }
-        let pinned_body = match &self.request_body_reveal {
-            Some((offset, bytes)) => Some((
-                usize::try_from(*offset).map_err(|_| bad("a request body offset exceeds usize"))?,
-                bytes.clone(),
-            )),
-            None => None,
-        };
-        if pinned_body.is_some() && claim.request_body_reveal != pinned_body {
+        if let Some((offset, bytes)) = pinned_body
+            && claim.request_body_reveal.as_ref().map(|(at, b)| (*at, b.as_slice())) != Some((offset, bytes))
+        {
             return Err(bad("the request does not show the caveat's body range"));
         }
         Ok(claim)

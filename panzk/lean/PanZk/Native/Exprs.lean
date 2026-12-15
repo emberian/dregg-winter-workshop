@@ -30,7 +30,9 @@ private def encodeExpr (lvls input : @& ByteArray) (out : ByteArray)
   let tag := readWord input p
   let x := readWord input (p + 1)
   if tag == 0 || tag == 1 || tag == 8 then
-    -- Bvar, Fvar and LitNat each carry a single full-width word.
+    -- R_6 stores variable successors in 16 and 32 bits. LitNat stays full width.
+    if (tag == 0 && x >= 65535) || (tag == 1 && x >= 0xFFFFFFFF) then
+      return ByteArray.empty
     let m := if tag == 0 then ((x + 1) &&& 0xFFFF) <<< 16
              else if tag == 1 then (0x101 : UInt64) ||| ((x + 1) <<< 32)
              else tag
@@ -85,7 +87,7 @@ private def encodeExpr (lvls input : @& ByteArray) (out : ByteArray)
   return writeExpr out i m 0 kids 0 (exprNodeHash m ab)
 
 /-- Certify topologically ordered expressions into a preallocated eight-word row
-per input. Invalid dimensions, tags or handles yield an empty buffer. -/
+per input. Invalid dimensions, tags, variable indices or handles yield an empty buffer. -/
 @[export panzk_cert_exprs]
 def certExprs (lvls input : ByteArray) (out : ByteArray) : ByteArray := Id.run do
   let n := input.size / 48

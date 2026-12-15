@@ -26,7 +26,8 @@ pub struct AgentCallStatus {
     pub frozen: bool,
     pub spent: u64,
     /// Maximum debit allowed by the pinned grant and form alone.
-    /// None for a read-only call or unavailable grant.
+    /// None for a read-only call or unavailable grant. An expired form
+    /// with a still available grant has zero headroom.
     pub grant_headroom: Option<u64>,
 }
 
@@ -44,6 +45,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let handler = slot.handlers.get(id).copied();
         let spent = slot.boundary.spent;
         let now = self.anchor.root_era;
+        let expired = form.expiry_era.is_some_and(|end| now > end);
         let grant_headroom = form.bounds.and_then(|b| {
             let cap = self.caps.slot(form.owner, b.cap_slot)?;
             if slot.grants.get(id) != Some(&super::super::cap_digest(cap))
@@ -55,7 +57,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 .caps
                 .invoke_via_slot(form.owner, b.cap_slot, b.target, b.op_bit)
                 .ok()?;
-            Some(grant.cap.checked_sub(spent)?.min(b.max_spend))
+            Some(if expired { 0 } else { grant.cap.checked_sub(spent)?.min(b.max_spend) })
         });
         Some(AgentCallStatus {
             handler,
@@ -64,7 +66,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                     .is_some_and(|c| covers(&c.method_table, &m))
             }),
             parked_output: slot.parked.get(id).map(ToolEvidence::output_digest),
-            expired: form.expiry_era.is_some_and(|end| now > end),
+            expired,
             frozen: self.frozen_cell(bushel, instance),
             spent,
             grant_headroom,

@@ -2831,14 +2831,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// Current commitment digest of a target `(bushel_id, instance_id)` at its live sequence number.
     pub fn target_commit(&self, bushel_id: BushelId, instance_id: InstanceId) -> Digest50 {
-        if bushel_id == META_BUSHEL_ID {
-            if let Some((ms, seq)) = self.classes.get(&instance_id) {
-                return state_commit(bushel_id, instance_id, *seq, &ms.bytes());
-            }
-        } else if let Some((ts, seq)) = self.tabs.get(&(bushel_id, instance_id)) {
-            return state_commit(bushel_id, instance_id, *seq, &self.tab_commit_bytes(bushel_id, instance_id, ts));
-        }
-        vacant_commit(bushel_id, instance_id)
+        self.cell_target(bushel_id, instance_id).1
     }
 
     /// The authenticator, for an embedder to update what it trusts (keys, pinned roots, the
@@ -2908,13 +2901,32 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
 
     /// The current sequence number and commitment of a call's target.
     fn target(&self, call: &SignedCall<A::Folded>) -> (u64, Digest50) {
-        let (b, i) = (call.bushel_id, call.instance_id);
+        self.cell_target(call.bushel_id, call.instance_id)
+    }
+
+    // Class turns and agent resumes have their own state commitments. A signed host
+    // operation on either kind uses the durable migration epoch as its sequence.
+    fn cell_target(&self, b: BushelId, i: InstanceId) -> (u64, Digest50) {
         if b == META_BUSHEL_ID {
             if let Some((ms, seq)) = self.classes.get(&i) {
                 return (*seq, state_commit(b, i, *seq, &ms.bytes()));
             }
         } else if let Some((ts, seq)) = self.tabs.get(&(b, i)) {
             return (*seq, state_commit(b, i, *seq, &self.tab_commit_bytes(b, i, ts)));
+        }
+        if b != META_BUSHEL_ID {
+            let state = if let Some(ci) = self.class_instances.get(&(b, i)) {
+                Some(digest50(b"bushel.host.class.v1", &[ci]))
+            } else {
+                self.agent_boundary(b, i).map(|boundary| {
+                    digest50(b"bushel.host.agent.v1", &[&boundary.root()])
+                })
+            };
+            if let Some(state) = state {
+                // Freeze reserves the successor epoch, installed upon activation.
+                let seq = self.anchor_epoch(b, i).saturating_add(u64::from(self.frozen_cell(b, i)));
+                return (seq, state_commit(b, i, seq, &state));
+            }
         }
         (0, vacant_commit(b, i))
     }
@@ -3205,8 +3217,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::Frozen));
         }
         let target = (b, i);
-        let all_discharges_used = ctx.all_discharges_used(target);
         let used_discharges = ctx.used_discharge_keys(target);
+        let all_discharges_used = used_discharges.len() == ctx.discharges.len();
         // Reject any accepted call carrying an unused or other-subject discharge token BEFORE
         // mutating host state or consuming discharges (`H-7` / `H21`).
         let ensure_discharges_used = |host: &mut Self| -> Option<Submitted> {
@@ -3223,6 +3235,13 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 })))
             }
         };
+        if matches!(&call.op, HostOp::Hold | HostOp::Freeze { .. }
+            | HostOp::MigrateCell { .. } | HostOp::PinPayword(_))
+        {
+            if let Some(sub) = ensure_discharges_used(self) {
+                return Ok(sub);
+            }
+        }
         let accept = |host: &mut Self, next_commit, deltas, domain| {
             for key in &used_discharges {
                 host.consumed_discharges.insert(*key);
@@ -3335,6 +3354,11 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if self.holds.contains_key(&(b, i)) {
                     return refuse(self, ctx.caller, era, Refusal::OffSpine(OffSpineRefusal::HeldOffSpine));
                 }
+                // Off-spine receipts commit only TabState. They cannot carry a PayWord
+                // anchor, just as PinPayword cannot change a held tab.
+                if self.paywords.contains_key(&(b, i)) {
+                    return refuse(self, ctx.caller, era, Refusal::Payword(PaywordRefusal::AlreadyPinned));
+                }
                 // The state is as it was at the next sequence number, so the call is good once.
                 // Record `era` so any contested exit evaluates expiry against hold initiation era.
                 let next = state_commit(b, i, seq + 1, &self.tab_commit_bytes(b, i, &ts));
@@ -3358,20 +3382,25 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if !authorized {
                     return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
+                // CellSnapshot cannot carry live agent reservations or PayWord state.
+                // Keep those cells local until the target can restore the complete state.
+                if self.agents.contains((b, i)) || self.paywords.contains_key(&(b, i)) {
+                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::SnapshotMismatch));
+                }
+                if seq == u64::MAX || self.anchor_epoch(b, i) == u64::MAX {
+                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::StaleEpoch));
+                }
                 let dom = self.cell_domain(b, i);
-                let next = if let Some((ts, tseq)) = tab_opt {
-                    let n = state_commit(b, i, tseq + 1, &self.tab_commit_bytes(b, i, &ts));
+                if let Some((ts, tseq)) = tab_opt {
                     self.tabs.insert((b, i), (ts, tseq + 1));
-                    n
-                } else {
-                    commit
-                };
+                }
                 let slot = self
                     .anchors
                     .entry((b, i))
                     .or_insert(AnchorSlot { domain: dom, epoch: 0, frozen_to: None });
                 slot.domain = dom;
                 slot.frozen_to = Some(*to);
+                let next = self.target_commit(b, i);
                 accept(self, next, Vec::new(), dom)
             }
             HostOp::MigrateCell { to } => {
@@ -3390,18 +3419,21 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 if !authorized {
                     return refuse(self, ctx.caller, era, Refusal::Meta(MetaRefusal::UnauthorizedCaller));
                 }
-                let next = if let Some((ts, tseq)) = tab_opt {
-                    let n = state_commit(b, i, tseq + 1, &self.tab_commit_bytes(b, i, &ts));
-                    self.tabs.insert((b, i), (ts, tseq + 1));
-                    n
-                } else {
-                    commit
+                let Some(next_seq) = seq.checked_add(1) else {
+                    return refuse(self, ctx.caller, era, Refusal::Migration(MigrationRefusal::StaleEpoch));
                 };
+                if let Some((ts, _)) = tab_opt {
+                    self.tabs.insert((b, i), (ts, next_seq));
+                }
                 let slot = self
                     .anchors
                     .entry((b, i))
                     .or_insert(AnchorSlot { domain: *to, epoch: 0, frozen_to: None });
                 slot.domain = *to;
+                if tab_opt.is_none() {
+                    slot.epoch = next_seq;
+                }
+                let next = self.target_commit(b, i);
                 accept(self, next, Vec::new(), *to)
             }
             HostOp::PinPayword(p) => {
@@ -3983,6 +4015,8 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
     /// moved by a `MixedJoint` or `CoReceipt` turn, binding exact `action_digest`, `traded_amount`,
     /// and one-shot non-replay (`H-8`, `M-8`)!
     ///
+    /// A SemBus predicate discharge proves a fill condition. It carries neither an
+    /// asset nor an action digest, so it cannot substitute for an issuer hook.
     /// Returns the list of dedicated `(asset, commit48)` keys to consume atomically upon acceptance.
     #[allow(clippy::too_many_arguments)]
     pub fn verify_issuer_hooks_for_action(
@@ -3991,7 +4025,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         expected_action_digest: &Digest50,
         expected_traded_amount: u64,
         discharges: &[crate::co_receipt::IssuerHookDischarge],
-        sem_bus_discharge: Option<&crate::co_receipt::SemBusPredicateDischarge>,
         profile: BinZkProfile,
         mode: ZkPcsMode,
     ) -> Result<Vec<(BushelId, dsig_binfield::BinDigest)>, HostError> {
@@ -4039,27 +4072,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 used_dedicated.push((h.asset, h.commit48));
                 continue;
             }
-            if let Some(sbd) = sem_bus_discharge {
-                if let crate::co_receipt::SemBusDischargePayload::SemDslBook { stmt, proof } = &sbd.payload {
-                    if stmt.vk_digest == hook_digest && stmt.bus_commit48 == sbd.commit48 {
-                        if stmt.bus_schema == crate::defeasible_intent::SCHEMA_DEFEASIBLE_POLICY_V1 {
-                            let win = crate::defeasible_intent::PolicyWindowInput::unpack_raw(
-                                stmt.sem_statement.arg1,
-                            );
-                            if u64::from(win.fill_amount) != expected_traded_amount {
-                                return Err(HostError::PeerDisagrees {
-                                    what: "SemBus issuer transfer hook fill_amount mismatch",
-                                });
-                            }
-                        }
-                        verify_semdsl_membrane_fill_with_mode(vk, stmt, profile, mode, proof)
-                            .map_err(|_| HostError::PeerDisagrees {
-                                what: "invalid issuer transfer hook SVB6 residual membrane proof",
-                            })?;
-                        continue;
-                    }
-                }
-            }
             return Err(HostError::PeerDisagrees {
                 what: "missing issuer transfer hook discharge for hook-pinned asset",
             });
@@ -4073,7 +4085,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         &self,
         deltas: &[AssetDelta],
         discharges: &[crate::co_receipt::IssuerHookDischarge],
-        sem_bus_discharge: Option<&crate::co_receipt::SemBusPredicateDischarge>,
         profile: BinZkProfile,
         mode: ZkPcsMode,
     ) -> Result<(), HostError> {
@@ -4092,7 +4103,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             &action_digest,
             amt,
             discharges,
-            sem_bus_discharge,
             profile,
             mode,
         )?;
@@ -4370,7 +4380,6 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             &action_digest,
             traded_amount,
             &fill.issuer_hook_discharges,
-            fill.sem_bus_discharge.as_ref(),
             co.profile,
             co.mode,
         )?;
@@ -4416,9 +4425,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         Ok(self.append(LogEntry::Accepted(receipt)))
     }
 
-    /// Verify and journal an [`crate::co_receipt::AssembledCoReceipt`]: routes through the FULL
-    /// conservation + anchor + era-fee + persistent-nullifier verifier [`Self::accept_co_receipt_with_anchor`]
-    /// (`H-1`, `H-2`, `F-2` — zero weak bypass!).
+    /// Verify and journal against the host's configured anchor. With no pin, only
+    /// the era index is local. The receipt supplies its root, native asset and fee.
+    /// For independent settlement use [`Self::with_co_receipt_anchor`] or pass
+    /// trusted inputs to [`Self::accept_co_receipt_with_anchor`].
     pub fn accept_co_receipt(
         &mut self,
         assembled: &crate::co_receipt::AssembledCoReceipt,
@@ -4671,7 +4681,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         .map_err(|_| HostError::PeerDisagrees {
             what: "batch co-receipt proof, clearing, conservation, anchor, or fee invalid",
         })?;
-        let mut used_hooks = Vec::new();
+        let mut used_hooks = BTreeSet::new();
         for (e, &(_asset, traded_amount)) in batch.edges.iter().zip(&trades) {
             let mut edge_deltas = e.co_receipt.delta_a.clone();
             edge_deltas.extend_from_slice(&e.fill.delta_b);
@@ -4681,11 +4691,12 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
                 &action_digest,
                 traded_amount,
                 &e.fill.issuer_hook_discharges,
-                e.fill.sem_bus_discharge.as_ref(),
                 e.co_receipt.profile,
                 e.co_receipt.mode,
             )?;
-            used_hooks.extend(hooks);
+            if hooks.into_iter().any(|key| !used_hooks.insert(key)) {
+                return Err(HostError::PeerDisagrees { what: "issuer transfer hook reused within batch" });
+            }
         }
         let dark = batch
             .verify_dark_fba()
@@ -4721,9 +4732,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         last.ok_or(HostError::PeerDisagrees { what: "empty batch" })
     }
 
-    /// Verify and journal a `k`-party [`crate::co_receipt::BatchCoReceipt`]: routes through the FULL
-    /// conservation + anchor + era-fee + persistent-nullifier verifier [`Self::accept_batch_co_receipt_with_anchor`]
-    /// (`H-1`, `H-2`, `F-2` — zero weak bypass!).
+    /// Verify and journal against the host's configured anchor. With no pin, only
+    /// the era index is local. The receipt supplies its root, native asset and fee.
+    /// For independent settlement use [`Self::with_co_receipt_anchor`] or pass
+    /// trusted inputs to [`Self::accept_batch_co_receipt_with_anchor`].
     pub fn accept_batch_co_receipt(
         &mut self,
         batch: &crate::co_receipt::BatchCoReceipt,
@@ -4980,8 +4992,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Some(MigrationRefusal::WrongTarget)
         } else if !source.finalized(receipt) {
             Some(MigrationRefusal::NoFinality)
-        } else if self.anchor_epoch(b, i) > receipt.epoch {
+        } else if receipt.epoch == u64::MAX || self.anchor_epoch(b, i) > receipt.epoch {
             Some(MigrationRefusal::StaleEpoch)
+        } else if snapshot.tab.is_some() == snapshot.class_instance.is_some() {
+            Some(MigrationRefusal::SnapshotMismatch)
         } else if self.cell_occupied(b, i)
             && (!self.frozen_cell(b, i)
                 || snapshot.tab.is_some() != self.tabs.contains_key(&(b, i))
@@ -5006,7 +5020,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         // Bootstrap class metadata if target host hasn't seen class `b` yet (without clobbering existing class state).
         self.classes.entry(b).or_insert_with(|| (snapshot.class.clone(), snapshot.class_seq));
-        let next_commit = if let Some((state, tab_seq, held)) = snapshot.tab {
+        if let Some((state, tab_seq, held)) = snapshot.tab {
             self.tabs.insert((b, i), (state, tab_seq));
             if held {
                 self.holds.insert(
@@ -5016,17 +5030,14 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             } else {
                 self.holds.remove(&(b, i));
             }
-            tab_commit(b, i, tab_seq, &state)
         } else if let Some(ci) = snapshot.class_instance {
             self.class_instances.insert((b, i), ci);
-            ci
-        } else {
-            receipt.commit
-        };
+        }
         self.anchors.insert(
             (b, i),
             AnchorSlot { domain: receipt.target, epoch: receipt.epoch + 1, frozen_to: None },
         );
+        let next_commit = self.target_commit(b, i);
         self.append(LogEntry::Accepted(AcceptedReceipt {
             bushel_id: b,
             instance_id: i,
@@ -5331,6 +5342,13 @@ fn cell_map_ok(ncells: usize, depth: u32, cell_map: &[u64]) -> bool {
     sorted.windows(2).all(|w| w[0] != w[1]) && cell_map.iter().all(|&k| k >> depth == 0)
 }
 
+fn checked_written_cells(written: &[usize], count: usize) -> Result<&[usize], HostError> {
+    if written.iter().any(|&slot| slot >= count) {
+        return Err(HostError::CircuitDisagrees { what: "cell count" });
+    }
+    Ok(written)
+}
+
 /// The state of an object of `2 ^ depth` word cells, committed by the Merkle root of
 /// `PanZk.Bushel.mroot` under `TurboSHAKE256`. Cells never written are zero and cost nothing:
 /// the object stores one root for each subtree that is not all zero.
@@ -5420,12 +5438,13 @@ impl SparseMerkleObject {
         let openings: Vec<SparseOpening> = cell_map.iter().filter_map(|&k| self.open(k)).collect();
         let cells: Vec<u64> = openings.iter().map(|o| o.value).collect();
         let (rv, out) = circuit.run_cells(args, &cells)?;
-        if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+        let written = checked_written_cells(circuit.written_cells(), cell_map.len())?;
+        if out.len() != cell_map.len() {
             return Err(HostError::CircuitDisagrees { what: "cell count" });
         }
         let mut updates = Vec::new();
         if rv == 1 {
-            for &j in circuit.written_cells() {
+            for &j in written {
                 let index = cell_map[j];
                 let (old, path) = (self.get(index), self.path(index).unwrap_or_default());
                 self.set(index, out[j]);
@@ -5459,7 +5478,8 @@ impl SparseMerkleObject {
         let openings: Vec<SparseOpening> = cell_map.iter().filter_map(|&k| self.open(k)).collect();
         let cells_in: Vec<u64> = openings.iter().map(|o| o.value).collect();
         let (rv, out) = circuit.run_cells(args, &cells_in)?;
-        if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+        let written = checked_written_cells(circuit.written_cells(), cell_map.len())?;
+        if out.len() != cell_map.len() {
             return Err(HostError::CircuitDisagrees { what: "cell count" });
         }
         if rv != 1 {
@@ -5467,9 +5487,9 @@ impl SparseMerkleObject {
         }
         // Apply updates on a staged copy first so any proving error leaves `self` untouched.
         let mut staged = self.clone();
-        let mut updates = Vec::with_capacity(circuit.written_cells().len());
-        let mut written_out = Vec::with_capacity(circuit.written_cells().len());
-        for &j in circuit.written_cells() {
+        let mut updates = Vec::with_capacity(written.len());
+        let mut written_out = Vec::with_capacity(written.len());
+        for &j in written {
             let index = cell_map[j];
             let (old, path) = (staged.get(index), staged.path(index).unwrap_or_default());
             staged.set(index, out[j]);
@@ -5538,7 +5558,7 @@ pub fn apply_sparse_merkle_turn_zk<C: ZkCellCircuit>(
             return Ok(Err(SparseRefusal::BadOpening { slot }));
         }
     }
-    let written = circuit.written_cells();
+    let written = checked_written_cells(circuit.written_cells(), cell_map.len())?;
     if turn.updates.len() != written.len()
         || written.iter().zip(&turn.updates).any(|(&j, u)| u.index != cell_map[j])
     {
@@ -5607,13 +5627,13 @@ pub fn apply_sparse_merkle_turn<C: CellCircuit>(
     }
     let cells: Vec<u64> = turn.openings.iter().map(|o| o.value).collect();
     let (rv, out) = circuit.run_cells(args, &cells)?;
-    if out.len() != cell_map.len() || circuit.written_cells().iter().any(|&j| j >= out.len()) {
+    let written = checked_written_cells(circuit.written_cells(), cell_map.len())?;
+    if out.len() != cell_map.len() {
         return Err(HostError::CircuitDisagrees { what: "cell count" });
     }
     if rv != 1 {
         return Ok(Err(SparseRefusal::StepRefused));
     }
-    let written = circuit.written_cells();
     if turn.updates.len() != written.len() || written.iter().zip(&turn.updates).any(|(&j, u)| u.index != cell_map[j] || u.new != out[j]) {
         return Ok(Err(SparseRefusal::WrongUpdates));
     }
@@ -5890,6 +5910,15 @@ pub fn sync_from_public_leaf_deltas(
     post_root: &Digest50,
     deltas: &[SaltedLeafDelta],
 ) -> Result<(), SparseRefusal> {
+    *object = staged_public_leaf_deltas(object, post_root, deltas)?;
+    Ok(())
+}
+
+fn staged_public_leaf_deltas(
+    object: &SaltedSparseMerkleObject,
+    post_root: &Digest50,
+    deltas: &[SaltedLeafDelta],
+) -> Result<SaltedSparseMerkleObject, SparseRefusal> {
     let mut staged = object.clone();
     for (entry, d) in deltas.iter().enumerate() {
         if !staged.set_leaf(d.index, d.new_leaf) {
@@ -5899,8 +5928,7 @@ pub fn sync_from_public_leaf_deltas(
     if staged.root() != *post_root {
         return Err(SparseRefusal::PostRootMismatch);
     }
-    *object = staged;
-    Ok(())
+    Ok(staged)
 }
 
 /// The values and salts a holder keeps for its own cells of a shared object.
@@ -6165,8 +6193,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let caller = cosigs.first().map_or(0, |c| c.0);
         if b == META_BUSHEL_ID
             || !self.classes.contains_key(&b)
-            || self.tabs.contains_key(&(b, i))
-            || self.peer_cohorts.contains_key(&(b, i))
+            || self.cell_occupied(b, i)
         {
             return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::UnknownTarget));
         }
@@ -6233,11 +6260,10 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         let signed = self.cohort_signed(&hold.params.cohort, &checkpoint.message(), cosigs);
         let later = hold.seq < checkpoint.seq || (hold.seq == checkpoint.seq && hold.synced_at_era.is_none());
         let unpaid = hold.exited.is_empty();
-        let mut object = hold.object.clone();
         if !signed {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::NotUnanimous));
         }
-        if !later || !unpaid || sync_from_public_leaf_deltas(&mut object, &checkpoint.root, deltas).is_err() {
+        if !later || !unpaid {
             return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
         }
         let domain = self.cell_domain(b, i);
@@ -6246,6 +6272,9 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Freshness::Stale { lag_eras } => Some(lag_eras),
             Freshness::Expired => { return self.refused(b, i, commit, caller, Refusal::Auth(AuthFailure::AnchorExpired));
             }
+        };
+        let Ok(object) = staged_public_leaf_deltas(&hold.object, &checkpoint.root, deltas) else {
+            return self.refused(b, i, commit, caller, Refusal::OffSpine(OffSpineRefusal::BrokenChain));
         };
         let now_era = self.anchor.root_era;
         let Some(hold) = self.peer_cohorts.get_mut(&(b, i)) else {
@@ -7355,6 +7384,45 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_requires_disjoint_cell_kinds() {
+        let (mut h, _) = host_with_tab(5);
+        assert!(h.bind_pay_vaults(*h.host_id()));
+        let state = [0xfa; 50];
+        h.open_class_instance(TAB_BUSHEL, 2, state).unwrap();
+        let mut image = h.snapshot_bytes().unwrap();
+        assert!(BushelHost::from_snapshot_bytes(&h, &image).is_ok());
+
+        // The class entry is (bushel, instance, digest). Change just the
+        // instance to alias the live tab, leaving each map internally unique.
+        let start = image.windows(state.len()).position(|w| w == state).unwrap();
+        assert_eq!(&image[start - 8..start], &2u64.to_le_bytes());
+        image[start - 8..start].copy_from_slice(&1u64.to_le_bytes());
+        assert!(matches!(
+            BushelHost::from_snapshot_bytes(&h, &image),
+            Err(crate::spined::SpinedError::Malformed("incompatible cell states"))
+        ));
+        h.class_instances.insert((TAB_BUSHEL, 1), state);
+        assert!(h.snapshot_bytes().is_err());
+    }
+
+    #[test]
+    fn class_cell_migration_uses_the_epoch_and_live_commitment() {
+        let (mut h, k) = host_with_tab(50);
+        h.open_class_instance(TAB_BUSHEL, 2, [7; 50]).unwrap();
+        let before = h.target_commit(TAB_BUSHEL, 2);
+        assert_ne!(before, vacant_commit(TAB_BUSHEL, 2));
+        let to = OrderingDomain::CheckpointSpine { domain_id: [8; 50] };
+        let call = signed(&k, ADMIN, ADMIN, Vec::new(), (TAB_BUSHEL, 2), 0, HostOp::MigrateCell { to });
+        let sub = h.submit(&call).unwrap();
+        let receipt = sub.accepted().unwrap();
+        assert_eq!(receipt.nullifier, before);
+        assert_eq!(receipt.next_commit, h.target_commit(TAB_BUSHEL, 2));
+        assert_ne!(before, receipt.next_commit);
+        assert_eq!(h.anchor_epoch(TAB_BUSHEL, 2), 1);
+        assert_eq!(h.submit(&call).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::WrongSequence)));
+    }
+
+    #[test]
     fn a_federation_root_is_usable_within_its_grace_and_the_receipt_says_so() {
         let (mut h, k) = host_with_tab(50);
         // Open sibling cell `(TAB_BUSHEL, 2)` on `LocalPeer` to verify per-cell isolation!
@@ -8029,7 +8097,11 @@ mod tests {
         };
         let bad_transcript = Some(Refusal::Auth(AuthFailure::BadOracleTranscript));
 
-        // Classical secp256r1 downgrade refused by host even with notary tag.
+        // Check group policy independently. The notaries themselves require PQ,
+        // so changing the group below also invalidates their endorsements.
+        assert!(caveat.group_policy.admits(GROUP_MLKEM1024).is_ok());
+        assert!(caveat.group_policy.admits(GROUP_SECP256R1).is_err());
+        // A changed transcript with a fresh outer notary tag is still refused.
         let mut downgraded = honest.clone();
         downgraded.receipt.attestation.transcript.named_group = GROUP_SECP256R1;
         assert_eq!(h.submit(&settle(vec![notarised(1, &downgraded)])).unwrap().refusal(), bad_transcript);
@@ -9217,6 +9289,12 @@ mod tests {
         assert!(h.submit(&pin).unwrap().accepted().is_some());
         assert_eq!(h.tab_payword(TAB_BUSHEL, 1).unwrap().last_tip, pay_root);
 
+        let hold = signed(&k, PAYER, PAYER, Vec::new(), (TAB_BUSHEL, 1), 2, HostOp::Hold);
+        let pinned = h.target_commit(TAB_BUSHEL, 1);
+        assert_eq!(h.submit(&hold).unwrap().refusal(), Some(Refusal::Payword(PaywordRefusal::AlreadyPinned)));
+        assert_eq!(h.target_commit(TAB_BUSHEL, 1), pinned);
+        assert!(!h.holds.contains_key(&(TAB_BUSHEL, 1)));
+
         // Stream 10 ticks through `TabTickVerifier` and settle the single `108 B` `DVCH0001` voucher!
         for _ in 0..10 {
             verifier.verify_tick(&payer_stream.next_tick().unwrap()).unwrap();
@@ -9393,6 +9471,12 @@ mod tests {
 
         // Two of three tags do not put the object under the anchor; three do, and the escrow enters.
         let open = peer_open_message(&genesis, &params);
+        let cell = (TAB_BUSHEL, COHORT);
+        assert!(anchor.class_instances.insert(cell, [9; 50]).is_none());
+        let occupied = anchor.hold_peer_cohort(&genesis, params.clone(), object.clone(), &sign(&all, &open));
+        assert_eq!(occupied.refusal(), Some(Refusal::Auth(AuthFailure::UnknownTarget)));
+        assert!(anchor.peer_cohort(TAB_BUSHEL, COHORT).is_none());
+        assert_eq!(anchor.class_instances.remove(&cell), Some([9; 50]));
         let refused = anchor.hold_peer_cohort(&genesis, params.clone(), object.clone(), &sign(&[alice, bob], &open));
         assert_eq!(refused.refusal(), Some(Refusal::OffSpine(OffSpineRefusal::NotUnanimous)));
         let opened = anchor.hold_peer_cohort(&genesis, params, object.clone(), &sign(&all, &open));
@@ -9491,6 +9575,49 @@ mod tests {
 
     const SALTED_PROFILE: BinZkProfile = BinZkProfile::Everyday80;
     const SALTED_MODE: ZkPcsMode = ZkPcsMode::Uniform;
+
+    #[test]
+    fn sparse_written_slots_stay_inside_the_cell_map() {
+        assert_eq!(checked_written_cells(&[0], 1), Ok(&[0][..]));
+        assert_eq!(checked_written_cells(&[], 0), Ok(&[][..]));
+        for slot in [1, usize::MAX] {
+            assert_eq!(
+                checked_written_cells(&[slot], 1),
+                Err(HostError::CircuitDisagrees { what: "cell count" })
+            );
+        }
+    }
+
+    #[test]
+    fn public_leaf_sync_is_atomic_across_many_paths() {
+        let mut local = SaltedSparseMerkleObject::new(16).unwrap();
+        for j in 0..1024 {
+            assert!(local.set_leaf(j, salted_leaf(j + 1, &[3; 32])));
+        }
+        let initial = local.root();
+        let mut after = local.clone();
+        let mut deltas = Vec::new();
+        for index in [0, 513, 65535, 0] {
+            let new_leaf = salted_leaf(index + deltas.len() as u64, &[4; 32]);
+            deltas.push(SaltedLeafDelta { index, new_leaf });
+            assert!(after.set_leaf(index, new_leaf));
+        }
+        let expected = after.root();
+        let mut invalid = deltas.clone();
+        invalid.push(SaltedLeafDelta { index: 65536, new_leaf: [1; 50] });
+        assert_eq!(
+            sync_from_public_leaf_deltas(&mut local, &expected, &invalid),
+            Err(SparseRefusal::BadUpdate { entry: 4 })
+        );
+        assert_eq!(local.root(), initial);
+        assert_eq!(
+            sync_from_public_leaf_deltas(&mut local, &initial, &deltas),
+            Err(SparseRefusal::PostRootMismatch)
+        );
+        assert_eq!(local.root(), initial);
+        sync_from_public_leaf_deltas(&mut local, &expected, &deltas).unwrap();
+        assert_eq!(local.nodes, after.nodes);
+    }
 
     #[test]
     fn shared_salted_object_public_leaf_deltas_let_every_holder_keep_turning() {
@@ -9966,7 +10093,6 @@ mod tests {
             host.verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             ),
@@ -9985,7 +10111,6 @@ mod tests {
             .verify_issuer_hooks_for_deltas(
                 &free_deltas,
                 &[],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
@@ -10042,7 +10167,6 @@ mod tests {
             .verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[discharge.clone()],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
@@ -10056,7 +10180,6 @@ mod tests {
             .verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[wrong_action],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
@@ -10068,7 +10191,6 @@ mod tests {
             .verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[wrong_amount],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
@@ -10080,23 +10202,34 @@ mod tests {
             .verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[tampered_commit],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
             .is_err());
 
-        let mut wrong_book = discharge;
+        let mut wrong_book = discharge.clone();
         wrong_book.stmt.vk_digest[0] ^= 0x01;
         assert!(host
             .verify_issuer_hooks_for_deltas(
                 &balanced_hooked,
                 &[wrong_book],
-                None,
                 BinZkProfile::Everyday80,
                 ZkPcsMode::Uniform,
             )
             .is_err());
+
+        host.consumed_issuer_hooks.insert((discharge.asset, discharge.commit48));
+        assert_eq!(
+            host.verify_issuer_hooks_for_deltas(
+                &balanced_hooked,
+                &[discharge],
+                BinZkProfile::Everyday80,
+                ZkPcsMode::Uniform,
+            ),
+            Err(HostError::PeerDisagrees {
+                what: "issuer transfer hook discharge already consumed (replay)",
+            })
+        );
     }
 
     #[test]
@@ -10127,6 +10260,27 @@ mod tests {
             payer: PAYER,
             payee: PAYEE,
         };
+        let to = OrderingDomain::CheckpointSpine { domain_id: [8; 50] };
+        let pin = TabPaywordParams {
+            payword_id: [7; 32],
+            allowance_id: [8; 32],
+            chain_id: bushel_tab_chain_id(h.host_id(), TAB_BUSHEL, 1, &[7; 32], &[8; 32], PAYER, PAYEE),
+            pay_root: [9; 32],
+            max_ticks: 10,
+            fee_per_tick: 1,
+            max_step_ticks: 10,
+            worker: PAYEE,
+        };
+        for op in [HostOp::Hold, HostOp::Freeze { to }, HostOp::MigrateCell { to }, HostOp::PinPayword(pin)] {
+            let call = signed_with(
+                &k, PAYER, PAYER, Vec::new(),
+                CallEvidence { amplifier: None, discharges: vec![victim_signed.clone()] },
+                (TAB_BUSHEL, 1), 1, op,
+            );
+            assert_eq!(h.submit(&call).unwrap().refusal(), Some(Refusal::Auth(AuthFailure::UnusedOrForeignDischarge)));
+            assert_eq!(h.tab_seq(TAB_BUSHEL, 1), Some(1));
+            assert!(!h.discharge_consumed(ADMIN, 7777));
+        }
         let grief_call = signed_with(
             &k,
             PAYER,

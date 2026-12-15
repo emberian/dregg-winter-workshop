@@ -280,6 +280,8 @@ pub struct GigacircuitTreeProof {
     pub root_pre_dict_digest: [u64; 4],
     pub root_post_dict_digest: [u64; 4],
     pub root_bus_port: ZoleanBusPort,
+    /// Opening of the already-public root dictionary only. Internal salts stay private.
+    pub root_export_salt: [u64; 4],
 }
 
 fn shard_twist_layout(num_slots: usize, num_ops: usize) -> Result<( usize, usize, TwistParams, Layout ), DagPcdError> {
@@ -796,6 +798,7 @@ impl GigacircuitSparseRamSharder {
             root_pre_dict_digest: root.pre_dict_digest,
             root_post_dict_digest: root.post_dict_digest,
             root_bus_port: root.export_bus_port,
+            root_export_salt: root.export_salt,
         })
     }
 
@@ -812,6 +815,29 @@ impl GigacircuitSparseRamSharder {
         }
         if tree.budget != expected_budget {
             return Err(DagPcdError::StatementMismatch("tree security budget mismatch"));
+        }
+        // Authenticate the published dictionary against the same bus port
+        // that the terminal SemVM statement below is required to prove.
+        let (pre, post) = sparse_dict_digests(&tree.root_slots);
+        let expected = ZoleanBusWitness {
+            direction: BusPortDir::Export,
+            schema: SCHEMA_GIGA_RAM_BUS,
+            payload_words: giga_summary_256(0, tree.leaves.len() as u64, pre, post),
+            salt: tree.root_export_salt,
+        }.to_public();
+        let terminal = if tree.leaves.len() == 1 {
+            let leaf = &tree.leaves[0];
+            (leaf.pre_dict_digest, leaf.post_dict_digest)
+        } else {
+            let [root] = tree.merge_levels.last().map(Vec::as_slice).unwrap_or_default() else {
+                return Err(DagPcdError::StatementMismatch("missing terminal RAM merge"));
+            };
+            (root.pre_dict_digest, root.post_dict_digest)
+        };
+        if expected != tree.root_bus_port || terminal != (pre, post)
+            || (tree.root_pre_dict_digest, tree.root_post_dict_digest) != (pre, post)
+        {
+            return Err(DagPcdError::StatementMismatch("root sparse dictionary opening mismatch"));
         }
         let profile = expected_budget.node_zk_profile()?;
         let shard_prog = embedded_gigacircuit_shard_program()?;
@@ -906,10 +932,6 @@ impl GigacircuitSparseRamSharder {
             || cur_frontier[0].2 != tree.root_bus_port
         {
             return Err(DagPcdError::BusLinkMismatch("tree root frontier mismatch"));
-        }
-        let (want_pre_d, want_post_d) = sparse_dict_digests(&tree.root_slots);
-        if tree.root_pre_dict_digest != want_pre_d || tree.root_post_dict_digest != want_post_d {
-            return Err(DagPcdError::StatementMismatch("root sparse dictionary digest mismatch"));
         }
         Ok(())
     }
@@ -1116,6 +1138,16 @@ mod tests {
                 SparseBoundarySlot { addr: a3, pre_val: 0, post_val: 2387 },
             ]
         );
+        let mut changed = tree.clone();
+        changed.root_slots[0].post_val ^= 1;
+        (changed.root_pre_dict_digest, changed.root_post_dict_digest) = sparse_dict_digests(&changed.root_slots);
+        changed.merge_levels.last_mut().unwrap()[0].post_dict_digest = changed.root_post_dict_digest;
+        assert!(GigacircuitSparseRamSharder::verify_ram_tree_zk(&changed, budget).is_err());
+        drop(changed);
+        let mut changed = tree.clone();
+        changed.merge_levels.last_mut().unwrap()[0].pre_dict_digest[0] ^= 1;
+        assert!(GigacircuitSparseRamSharder::verify_ram_tree_zk(&changed, budget).is_err());
+        drop(changed);
         GigacircuitSparseRamSharder::verify_ram_tree_zk(&tree, budget)
             .expect("verify 4-shard Qrom148 Gigacircuit sparse-RAM tree");
 

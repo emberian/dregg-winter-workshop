@@ -210,7 +210,7 @@ impl ProofCompiler {
 
     fn apply_cert_cuts(
         &self,
-        _env: &HolographicEnv,
+        env: &HolographicEnv,
         wit: &mut ZoleanWitness,
         expr_meta: &[MiniExprMeta],
     ) -> Result<usize, ZoleanError> {
@@ -271,7 +271,9 @@ impl ProofCompiler {
                 }
                 continue;
             }
-            let q_hash = expr_meta[q_expr as usize].expr_hash;
+            let q_hash = expr_meta.get(q_expr as usize)
+                .ok_or_else(|| ZoleanError::InvalidWitness("cut goal expression out of bounds".into()))?
+                .expr_hash;
             let mut matched_target: Option<CertCutTarget> = None;
             for rule in &self.cert_cuts {
                 if (rule.fast_check)(wit, q_expr, q_hash) {
@@ -284,6 +286,12 @@ impl ProofCompiler {
             };
             let cut_fact_idx = match target {
                 CertCutTarget::EnvTheorem { const_id, decl_kind, env_idx } => {
+                    let expected = ZoleanEnvEntry::DeclTyping {
+                        const_id, num_us: 0, decl_kind, raw_hash: q_hash,
+                    };
+                    if env.entries.get(env_idx) != Some(&expected) {
+                        return Err(ZoleanError::InvalidWitness("certificate cut does not match environment declaration".into()));
+                    }
                     let c_expr = intern_expr(
                         &mut wit.exprs,
                         ZoleanExprKind::Const {
@@ -336,6 +344,12 @@ impl ProofCompiler {
                     use_idx
                 }
                 CertCutTarget::BusHyp { port_idx, schema } => {
+                    let port = wit.bus_ports.get(port_idx)
+                        .ok_or_else(|| ZoleanError::InvalidWitness("certificate cut port out of bounds".into()))?;
+                    if port.direction != BusPortDir::ImportHyp || port.schema != schema
+                        || schema >> 48 != 0 || port.payload_words != q_hash {
+                        return Err(ZoleanError::InvalidWitness("certificate cut does not match import".into()));
+                    }
                     let h_expr = intern_expr(
                         &mut wit.exprs,
                         ZoleanExprKind::Fvar(950_000 + port_idx as u64),
@@ -3317,6 +3331,40 @@ mod tests {
             assert_eq!(a.mword, b.mword);
             assert_eq!(a.expr_hash, b.expr_hash);
         }
+    }
+
+    #[test]
+    fn runtime_compiler_checks_reflection_targets() {
+        let (env, mut wit, q) = build_multibranch_unoptimized_witness();
+        let hash = compute_expr_meta(&wit.levels, &wit.exprs).unwrap()[q as usize].expr_hash;
+        let compiler = |target| ProofCompiler::new().with_cert_cut(move |_, _, h| h == hash, target);
+        let env_cut = |id, kind, index| CertCutTarget::EnvTheorem {
+            const_id: id, decl_kind: kind, env_idx: index,
+        };
+        let port_idx = wit.bus_ports.len();
+        let schema = ZOLEAN_PROP_BUS_SCHEMA;
+        let bus_cut = CertCutTarget::BusHyp { port_idx, schema };
+        let before = (wit.goal_fact_idx, wit.facts.len(), wit.exprs.len());
+        for bad in [
+            env_cut(26, ZoleanDeclKind::Axiom, 7),
+            env_cut(25, ZoleanDeclKind::Defn, 7),
+            env_cut(25, ZoleanDeclKind::Axiom, usize::MAX),
+            bus_cut.clone(),
+        ] {
+            assert!(matches!(compiler(bad).compile(&env, &wit), Err(ZoleanError::InvalidWitness(_))));
+        }
+        assert_eq!(before, (wit.goal_fact_idx, wit.facts.len(), wit.exprs.len()));
+        for (direction, schema, payload_words) in [
+            (BusPortDir::Export, schema, hash),
+            (BusPortDir::ImportHyp, schema ^ 1, hash),
+            (BusPortDir::ImportHyp, schema, [0; 4]),
+        ] {
+            wit.bus_ports.push(ZoleanBusWitness { direction, schema, payload_words, salt: [3; 4] });
+            assert!(matches!(compiler(bus_cut.clone()).compile(&env, &wit), Err(ZoleanError::InvalidWitness(_))));
+            wit.bus_ports.pop();
+        }
+        let (good, _) = compiler(env_cut(25, ZoleanDeclKind::Axiom, 7)).compile(&env, &wit).unwrap();
+        good.execute(&env).unwrap();
     }
 
     #[test]

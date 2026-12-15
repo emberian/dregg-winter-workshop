@@ -446,7 +446,20 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         Self::from_snapshot_bytes(base, bytes)
     }
 
+    // AgentTable::valid_for checks agent intersections on both codec paths.
+    // Also check the three ordinary maps, including images without agents.
+    fn snapshot_cells_disjoint(&self) -> bool {
+        self.class_instances.keys().all(|key| !self.tabs.contains_key(key))
+            && self.peer_cohorts.keys().all(|key| {
+                !self.tabs.contains_key(key) && !self.class_instances.contains_key(key)
+            })
+            && self.paywords.keys().all(|key| !self.holds.contains_key(key))
+    }
+
     pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>, SpinedError> {
+        if !self.snapshot_cells_disjoint() {
+            return Err(SpinedError::Unencodable("incompatible cell states"));
+        }
         if !self.issuer_hooks.is_empty()
             || !self.method_circuits.is_empty()
             || self.content_addressed
@@ -908,6 +921,9 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             if out.peer_cohorts.insert(key, hold).is_some() {
                 return Err(SpinedError::Malformed("duplicate peer cohort"));
             }
+        }
+        if !out.snapshot_cells_disjoint() {
+            return Err(SpinedError::Malformed("incompatible cell states"));
         }
         let n = get_count(&mut d, 1)?;
         out.log.clear();

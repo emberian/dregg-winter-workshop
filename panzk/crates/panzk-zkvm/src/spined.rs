@@ -107,6 +107,7 @@ use crate::spine_sheetpan::{
     SHEETPAN_CURSOR_BYTES, SheetpanCursor, SpineSheetpanCheckpoint, verify_spine_sheetpan_checkpoint,
 };
 
+mod journal;
 mod snapshot;
 mod transition;
 pub use transition::{TransitionRegistration, TransitionTip};
@@ -1452,7 +1453,7 @@ struct ProvenSheetpanTip {
 }
 
 struct SpinedState {
-    host: SpinedHost,
+    host: Arc<SpinedHost>,
     journal: File,
     path: PathBuf,
     format: JournalFormat,
@@ -1678,10 +1679,7 @@ impl Spined {
             transition::check_empty_paths(path)?;
         }
         let (frame, _) = journal_frame(JournalFormat::Tagged, &[0u8; JOURNAL_TAG_BYTES], &genesis.to_bytes())?;
-        let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-        file.write_all(JOURNAL_MAGIC)?;
-        file.write_all(&frame)?;
-        file.sync_all()?;
+        journal::publish(path, &frame)?;
         Ok(())
     }
 
@@ -1694,77 +1692,77 @@ impl Spined {
     /// A torn last frame is cut off; a damaged earlier frame, or a request that panics when
     /// replayed, fails the open. `snapshot_every = 0` disables automatic checkpoints.
     pub fn open_with_snapshot_every(path: &Path, snapshot_every: u64) -> Result<Self, SpinedError> {
-        let bytes = std::fs::read(path)?;
-        let format = match bytes.get(..JOURNAL_MAGIC.len()) {
-            Some(m) if m == JOURNAL_MAGIC => JournalFormat::Tagged,
-            Some(m) if m == JOURNAL_MAGIC_V1 => JournalFormat::Untagged,
-            _ => return Err(SpinedError::Malformed("not a DRGSPNJ1 or DRGSPNJ2 state file")),
-        };
-        let tag_bytes = if format == JournalFormat::Tagged { JOURNAL_TAG_BYTES } else { 0 };
-        let mut at = JOURNAL_MAGIC.len();
-        let mut head = [0u8; JOURNAL_TAG_BYTES];
-        let mut frames: Vec<&[u8]> = Vec::new();
-        let mut heads: Vec<Digest50> = Vec::new();
-        while bytes.len() - at >= 4 {
-            let n = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes")) as usize;
-            if n > MAX_FRAME_BYTES {
-                return Err(SpinedError::Malformed("state file frame exceeds MAX_FRAME_BYTES"));
-            }
-            let end = at + 4 + n + tag_bytes;
-            if bytes.len() < end {
-                break;
-            }
-            let body = &bytes[at + 4..at + 4 + n];
-            let tag = journal_frame_tag(&head, body);
-            if format == JournalFormat::Tagged && bytes[at + 4 + n..end] != tag {
-                if end == bytes.len() {
-                    // Never synced, so never acknowledged.
-                    break;
-                }
-                return Err(SpinedError::Malformed("state file frame fails its tag"));
-            }
-            head = tag;
-            frames.push(body);
-            heads.push(head);
-            at = end;
-        }
-        let (genesis, _) = frames.split_first().ok_or(SpinedError::Malformed("state file has no genesis"))?;
+        // Verify the skipped prefix incrementally. Application records cross
+        // host checkpoints and must always be replayed from genesis.
+        let mut scan = journal::Scan::new(OpenOptions::new().read(true).write(true).open(path)?)?;
+        let genesis = scan.next()?.ok_or(SpinedError::Malformed("state file has no genesis"))?;
         let config = SpinedGenesis::from_bytes(genesis)?;
         let base = config.build_host()?;
-        let transition = transition::Stream::restore(path, config.transition, &frames[1..])?;
-        let loaded = match snapshot::read(path, &base, &heads) {
+        let begin = || config.transition.clone().map(transition::Stream::begin_restore).transpose();
+        let mut transition = begin()?;
+        let restore_record = |stream: &mut Option<transition::Stream>, frame: &[u8]| {
+            stream.as_mut().ok_or(SpinedError::Malformed("missing transition registration"))?
+                .restore_record(frame)
+        };
+        let mut scanned_prefix = false;
+        let loaded = match snapshot::read(path, &base, |frame_idx| {
+            scanned_prefix = frame_idx > 0;
+            while scan.count <= frame_idx {
+                let Some(frame) = scan.next()? else { return Ok(None) };
+                if frame.first() == Some(&OP_SUBMIT_TRANSITION) {
+                    restore_record(&mut transition, frame)?;
+                }
+            }
+            Ok(Some(scan.head))
+        }) {
             Ok(loaded) => loaded,
             Err(SpinedError::Malformed(_) | SpinedError::Unencodable(_)) => None,
             Err(error) => return Err(error),
         };
-        let (mut host, replay_from) = match loaded {
+        let mut host = match loaded {
             Some(loaded) => {
-                let index = usize::try_from(loaded.frame_idx).map_err(|_| SpinedError::Malformed("snapshot frame index"))?;
-                (loaded.host, index + 1)
+                debug_assert_eq!(loaded.frame_idx, scan.count - 1);
+                loaded.host
             }
-            None => (base, 1),
+            None => {
+                if scanned_prefix {
+                    // A stale snapshot consumed a prefix before its head or
+                    // state failed validation. Retry on the same open file.
+                    let mut file = scan.finish();
+                    file.rewind()?;
+                    scan = journal::Scan::new(file)?;
+                    scan.next()?.ok_or(SpinedError::Malformed("state file has no genesis"))?;
+                    transition = begin()?;
+                }
+                base
+            }
         };
-        let replayed_frames = frames.len() - replay_from;
-        for turn in &frames[replay_from..] {
+        let replay_from = scan.count;
+        while let Some(turn) = scan.next()? {
             if turn.first() == Some(&OP_SUBMIT_TRANSITION) {
-                continue; // Restored separately across snapshot boundaries.
+                restore_record(&mut transition, turn)?;
+                continue;
             }
-            // A journaled request that the host could not carry out changed nothing then and
-            // changes nothing now.
             if catch_unwind(AssertUnwindSafe(|| apply(&mut host, turn))).is_err() {
                 return Err(SpinedError::Malformed("a journaled request panics when replayed"));
             }
         }
-        let mut journal = OpenOptions::new().write(true).open(path)?;
-        journal.set_len(at as u64)?;
+        if let Some(stream) = &mut transition {
+            stream.finish_restore(path)?;
+        }
+        let replayed_frames = usize::try_from(scan.count - replay_from)
+            .map_err(|_| SpinedError::Malformed("journal frame count exceeds usize"))?;
+        let (format, head, frames, valid) = (scan.format, scan.head, scan.count, scan.valid);
+        let mut journal = scan.finish();
+        journal.set_len(valid)?;
         journal.seek(SeekFrom::End(0))?;
         let state = SpinedState {
-            host,
+            host: Arc::new(host),
             journal,
             path: path.to_path_buf(),
             format,
             head,
-            frames: frames.len() as u64,
+            frames,
             snapshot_every,
             mutations_since_snapshot: replayed_frames as u64,
             poisoned: false,
@@ -1823,7 +1821,8 @@ impl Spined {
 
     /// Stage one mutation against a host clone without holding the global state lock. The commit
     /// is optimistic: a concurrent frame invalidates the clone and causes a retry from the new
-    /// head. Only the short clone/check/append/snapshot sections are serialized.
+    /// head. Only the Arc pin, version check, durable append and checkpoint are serialized.
+    /// Deep copying and reclaiming the old host both occur outside the lock.
     fn handle_mutation(&self, request: &[u8]) -> io::Result<Vec<u8>> {
         if let Err(error) = parse_mutation(request) {
             return Ok(err_response(&error.to_string()));
@@ -1831,12 +1830,12 @@ impl Spined {
         #[cfg(test)]
         let mut first_attempt = true;
         loop {
-            let (version, mut staged_host) = {
+            let (version, base) = {
                 let state = self.state.lock().map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
                 if state.poisoned {
                     return Err(io::Error::other("state file poisoned by a failed append, snapshot, or panicking request"));
                 }
-                (state.frames, state.host.clone())
+                (state.frames, Arc::clone(&state.host))
             };
             #[cfg(test)]
             if first_attempt {
@@ -1849,10 +1848,12 @@ impl Spined {
                 if self.test_panic_apply.swap(false, AtomicOrdering::AcqRel) {
                     panic!("injected spined apply panic");
                 }
-                apply(&mut staged_host, request)
+                let mut staged_host = (*base).clone();
+                let result = apply(&mut staged_host, request);
+                (result, staged_host)
             }));
             let mut state = self.state.lock().map_err(|_| io::Error::other("spine host/journal lock poisoned"))?;
-            let applied = match applied {
+            let (applied, staged_host) = match applied {
                 Ok(applied) => applied,
                 Err(_) => {
                     state.poisoned = true;
@@ -1872,7 +1873,7 @@ impl Spined {
             state.append(request)?;
             state.mutations_since_snapshot = state.mutations_since_snapshot.saturating_add(1);
             if applied.is_ok() {
-                state.host = staged_host;
+                state.host = Arc::new(staged_host);
             }
             state.maybe_checkpoint()?;
             return Ok(response);
@@ -3125,6 +3126,24 @@ mod tests {
         assert_eq!(at_snapshot.replayed_frames(), 0);
         assert_eq!(state_view(&at_snapshot.host()), expected_view);
         drop(at_snapshot);
+
+        // A snapshot from a different journal may have a valid checksum and
+        // the right frame index. The streaming prefix must rewind on mismatch.
+        let other_path = dir.join("other.drgspn");
+        Spined::create(&other_path, &genesis).unwrap();
+        let other = Spined::open_with_snapshot_every(&other_path, 0).unwrap();
+        for (seq, amount) in [(0, 6), (1, 7), (2, 11)] {
+            let request = vault_credit_request(&controller_sk, &genesis.chain_id, 1, seq, amount);
+            assert_eq!(other.handle(&request).unwrap()[0], STATUS_OK);
+        }
+        other.checkpoint().unwrap();
+        drop(other);
+        std::fs::copy(snapshot::path_for(&other_path), &snapshot_path).unwrap();
+        let rewound = Spined::open_with_snapshot_every(&path, 2).unwrap();
+        assert_eq!(rewound.replayed_frames(), 3);
+        assert_eq!(state_view(&rewound.host()), expected_view);
+        assert_eq!(rewound.journal_head(), expected_head);
+        drop(rewound);
 
         // A corrupt companion is never trusted: the authoritative journal replays from genesis.
         let mut corrupt = std::fs::read(&snapshot_path).unwrap();

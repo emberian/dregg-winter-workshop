@@ -236,9 +236,34 @@ fn kat_of(
 /// The `sem_vm` proof of `recursive_tree` depth `depth`, and the `BinPcs` opening inside it under
 /// `encoding` with its aligned 25-word `DuplexState` (`SemVmProgram::binpcs_opening_input_with_encoding`).
 fn tree_opening(depth: usize, encoding: OpeningEncoding) -> (dsig_binfield::pcs::BoundStatement, Kat, BinTranscript) {
+    if depth == 13 && encoding == OpeningEncoding::Merged {
+        let prog = SemVmProgram::embedded_recursive_tree().unwrap();
+        let (stmt, proof) = merged_tree_child();
+        return checked_tree_opening(&prog, stmt, proof, encoding);
+    }
     let (prog, e) = tree_run(depth);
     let proof = prog.prove_binpcs_with_encoding(&e, BinTarget::Classical128, encoding, [0x5a; 32]).unwrap();
-    let (bound, claims, state) = prog.binpcs_opening_bound_with_encoding(&e.statement, BinTarget::Classical128, encoding, &proof).unwrap();
+    checked_tree_opening(&prog, &e.statement, &proof, encoding)
+}
+
+/// The merged opening KAT and the recursive composition test use exactly the same child.
+/// Share only the statement and proof. Drop the execution, arena and prover tables.
+fn merged_tree_child() -> &'static (SemVmStatement, SemVmBinPcsProof) {
+    static CHILD: std::sync::OnceLock<(SemVmStatement, SemVmBinPcsProof)> = std::sync::OnceLock::new();
+    CHILD.get_or_init(|| {
+        let (child, e) = tree_run(13);
+        let proof = child.prove_binpcs_with_encoding(&e, BinTarget::Classical128, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
+        (e.statement, proof)
+    })
+}
+
+fn checked_tree_opening(
+    prog: &SemVmProgram,
+    stmt: &SemVmStatement,
+    proof: &SemVmBinPcsProof,
+    encoding: OpeningEncoding,
+) -> (dsig_binfield::pcs::BoundStatement, Kat, BinTranscript) {
+    let (bound, claims, state) = prog.binpcs_opening_bound_with_encoding(stmt, BinTarget::Classical128, encoding, proof).unwrap();
     let t = BinTranscript::from_aligned_state(state);
     let k = kat_of(Vec::new(), bound.params(), &proof.opening.commitment.root, &claims, &proof.opening.pcs, Some(state));
     dsig_binfield::pcs::verify_bound(&bound, &proof.opening.commitment, &claims, &proof.opening.pcs, &mut t.clone()).unwrap();
@@ -1752,18 +1777,18 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
     };
 
     let target = BinTarget::Classical128;
-    let (child, e) = tree_run(13);
-    let child_proof = child.prove_binpcs_with_encoding(&e, target, OpeningEncoding::Merged, [0x5a; 32]).unwrap();
+    let child = SemVmProgram::embedded_recursive_tree().unwrap();
+    let (child_stmt, child_proof) = merged_tree_child();
     let (r, _, _) = honest(&T13);
     let ve = exec(&r.prog, lay_out(r.tx_arena.clone(), &r.qp, &r.adv));
     assert_eq!(ve.statement.outcome, SemOutcome::Ok);
     let vp_mode = SemOpeningMode::BinPcs(target);
     let vp_proof = r.prog.prove(&ve, vp_mode, [0x77; 32]).unwrap();
     let step = RecursiveOpeningStep {
-        child_stmt: &e.statement,
+        child_stmt,
         child_target: target,
         child_encoding: OpeningEncoding::Merged,
-        child_proof: &child_proof,
+        child_proof,
         vp_book: &r.prog,
         vp_stmt: &ve.statement,
         vp_mode,
