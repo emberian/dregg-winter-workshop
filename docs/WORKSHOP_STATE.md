@@ -2,6 +2,10 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## Existing testnet wallets
+
+Run `scripts/dregg-wallets eth` for the original Sepolia deployer or `scripts/dregg-wallets sol` for the Solana Devnet deployer. These are the faucet destinations. The hbox operating wallet is separate (`relay`). Use `scripts/dregg-wallets --balances` for current balances. Ember’s local public address book lives at `~/.config/dreggfi/wallets.json`. If the book is absent, consult the original deployment records before creating any new account.
+
 ## December 15 update
 
 The [fresh-process RAM verifier](notes/portal-recursion.md#four-shards-two-folds-and-a-fresh-verifier) checked a 997,128-byte Qrom148 receipt. The host derives matrix queries from child transcripts. Closing those checks inside the recursive book and binding a consumed effect remain open. [Funded clearing and recovery](notes/portal-recursion.md#funded-orders-and-what-the-next-owner-must-keep) now exercise the price/dual example and overflow recovery. [Provenance](notes/Provenance.lean) characterizes which future questions survive forgetting.
