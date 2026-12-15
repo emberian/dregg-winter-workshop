@@ -1,11 +1,14 @@
 //! Differential test for the Lean bank product component using the actual
-//! SemVM entry WordSystems. The standalone run supplies one fold challenge
-//! after the product seal. A full child draws it only after ClaimBatch.
+//! SemVM entry WordSystems. The single-region fixture appends ClaimBatch
+//! immediately after the entry run, then draws the bank folding challenge.
 
 use crate::sem_vm::{SemOutcome, SemVmProgram};
 use crate::simd_jit::CompiledWordWitness;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::{duplex::with_duplex_tap, rng::XofRng};
+use dsig_slab::claim_batch::{
+    Identity, prove_claim_batch_hidden, verify_claim_batch_hidden_with_weights,
+};
 use dsig_slab::hidden::{Coprocessor, run_coprocessor_prover, run_coprocessor_verifier};
 use dsig_slab::word_ops::{WordAndCo, WordSystem};
 use dsig_slab::{Bits, Layout};
@@ -54,18 +57,44 @@ fn entry_product_matches_native_sparse_bank() {
         let mut t = BinTranscript::new(b"fp-bank-entry-product");
         let start = t.pending_len();
         t.absorb_word(b"run", 0);
-        let (proof, _, expected) =
-            run_coprocessor_prover(&co, &bits, 0, &pads, &mut rng, &mut t.clone()).unwrap();
-        let ((queries, lambda), tape) = with_duplex_tap(|| {
-            let (_, queries) = run_coprocessor_verifier(&co, &layout, &proof, 0, &mut t).unwrap();
-            (queries, t.challenge_ext())
+        let mut prover = t.clone();
+        let (proof, claims, expected) =
+            run_coprocessor_prover(&co, &bits, 0, &pads, &mut rng, &mut prover).unwrap();
+        let n = layout.bit_vars();
+        let view = Identity(n);
+        let batch_pads: Vec<_> = (0..2 * n)
+            .map(|_| BinExt(core::array::from_fn(|_| GF2_64(rng.next_u64()))))
+            .collect();
+        let (batch, _, native_batch) = prove_claim_batch_hidden(
+            &view,
+            &words,
+            &claims,
+            shape.slots(),
+            &batch_pads,
+            &mut prover,
+        )
+        .unwrap();
+        let ((queries, lambda, batch_query, rhos, weight), tape) = with_duplex_tap(|| {
+            let (hidden, queries) =
+                run_coprocessor_verifier(&co, &layout, &proof, 0, &mut t).unwrap();
+            let ((rhos, _), batch_query, _, weight) = verify_claim_batch_hidden_with_weights(
+                &view,
+                &hidden,
+                shape.slots(),
+                &batch,
+                &mut t,
+            )
+            .unwrap();
+            (queries, t.challenge_ext(), batch_query, rhos, weight)
         });
         assert_eq!(queries, expected);
         assert_eq!(queries.len(), 4);
-        let mut arena = tape.absorbed[start..].to_vec();
-        assert_eq!(arena.len(), 297);
+        assert_eq!(batch_query, native_batch);
+        let batch_query = batch_query.unwrap();
+        let mut arena = tape.absorbed[start..start + 297].to_vec();
         arena.push(0);
-        let seal = tape.squeezed[tape.squeezed.len() - 2];
+        // After the seal follow γ, n round challenges and λ.
+        let seal = tape.squeezed[tape.squeezed.len() - n - 3];
         arena.extend_from_slice(&seal[..5]);
         arena.extend(lambda.0.map(|x| x.0));
 
@@ -90,16 +119,63 @@ fn entry_product_matches_native_sparse_bank() {
         for i in slots {
             arena.extend(coeffs[i].0.map(|x| x.0));
         }
+        // The native batch has the first segment pad at slot 55, then
+        // exactly two fresh pad slots per round. Zero coefficients may
+        // disappear from the sparse representation.
+        let mut batch_coeffs = vec![BinExt::ZERO; shape.slots() + 2 * n];
+        for &(slot, coeff) in &batch_query.terms {
+            assert!(slot == 55 || slot >= shape.slots());
+            batch_coeffs[slot] = power * coeff;
+        }
+        for (j, (&r, &msg)) in rhos.iter().zip(&batch.rounds).enumerate() {
+            arena.extend(r.0.map(|x| x.0));
+            arena.push(0);
+            let at = shape.slots() + 2 * j;
+            for v in [msg[0], msg[1], batch_coeffs[at], batch_coeffs[at + 1]] {
+                arena.extend(v.0.map(|x| x.0));
+            }
+        }
+        let tail = arena.len();
+        for v in [
+            batch.value,
+            weight,
+            batch_coeffs[55],
+            power * batch_query.value,
+        ] {
+            arena.extend(v.0.map(|x| x.0));
+        }
         let execute = |a| {
             program
-                .execute(0, 0, 0, 10000, [0; 4], a)
+                .execute(0, n as u64, 0, 10000, [0; 4], a)
                 .unwrap()
                 .statement
                 .outcome
         };
         assert_eq!(execute(arena.clone()), SemOutcome::Ok);
         for word in [
-            152, 157, 282, 287, 292, 298, 303, 308, 313, 318, 323, 328, 333,
+            152,
+            157,
+            282,
+            287,
+            292,
+            298,
+            303,
+            308,
+            313,
+            318,
+            323,
+            328,
+            333,
+            277,
+            338,
+            344,
+            349,
+            354,
+            359,
+            tail,
+            tail + 5,
+            tail + 10,
+            tail + 15,
         ] {
             let mut changed = arena.clone();
             changed[word] ^= 1;
