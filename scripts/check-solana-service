@@ -9,7 +9,7 @@ mkdir -p "$work"/{Dsig/Tactics,Dreggference/RowService}
 rustc --edition 2021 scripts/solana-service-vectors.rs -o "$work/compare"
 (cd dsig-v2/lean && lean -j1 -o "$work/Dsig/Tactics/StdAxioms.olean" Dsig/Tactics/StdAxioms.lean)
 cd dreggference/lean
-for name in RowService/{Fees,Reserve,Settlement,Quotes,Liveness,Handoff,Underwriting,Fairness,Rotation,Simulation,Environment,Adversary,Portfolio} RowService; do
+for name in RowService/{Fees,Reserve,Exit,Footprint,Settlement,Quotes,Liveness,Handoff,Underwriting,Fairness,Rotation,Simulation,Environment,Adversary,Portfolio} RowService; do
     lean -j1 -DwarningAsError=true -o "$work/Dreggference/$name.olean" "Dreggference/$name.lean"
 done
 lean -j1 -DwarningAsError=true --run RowServiceVectors.lean >"$work/vectors" || { head -40 "$work/vectors"; exit 1; }

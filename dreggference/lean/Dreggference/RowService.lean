@@ -1,5 +1,7 @@
 -- SPDX-License-Identifier: AGPL-3.0-or-later
 import Dreggference.RowService.Reserve
+import Dreggference.RowService.Exit
+import Dreggference.RowService.Footprint
 import Dreggference.RowService.Settlement
 import Dreggference.RowService.Handoff
 import Dreggference.RowService.Underwriting

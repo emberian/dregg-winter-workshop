@@ -68,6 +68,10 @@ has three independent controls.
 
 ## What kind of progress?
 
+The [sponsor wind-down proof](solana-exit-refinement.md) bounds one
+specific exit in processed turns and gross fees, including paid stale
+requests. It also gives a Veil counterexample to removing the latch.
+
 Following [van Glabbeek and Höfner](https://arxiv.org/abs/1810.07414)
 and [van Glabbeek's transition-based justness](https://arxiv.org/abs/1909.00286),
 choose the task, non-blocking actions and directed interference relation
