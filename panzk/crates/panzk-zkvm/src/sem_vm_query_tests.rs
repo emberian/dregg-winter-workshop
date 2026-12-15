@@ -1906,3 +1906,6 @@ fn recursive_opening_step_composes_prefix_vp_proof_and_statement_link() {
     assert!(pending3.fold(&mid, &fpf3, &mut t3.clone()).is_err(), "tampered carried claim fails its fold");
     pending3.discard_on_error();
 }
+
+#[path = "fp_pcs.rs"]
+pub(crate) mod fp_pcs;
