@@ -12,7 +12,13 @@
 | Share a result with several roles | [DRGRABE1](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L2395) supports role envelopes. The [prefix scope](../../panzk/crates/panzk-zkvm/src/prefix_umem.rs#L208) and [passkey implementation](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L2114) define matching policy IDs. | Reading a copy conveys no general right to act for the sender. Test role rotation separately from revoking a future operation. Plaintext already learned cannot be recalled. |
 | Choose an inference operator | [dregg-id](../../identity/crates/dregg-id/src/node.rs#L407) supplies epoch membership against a pinned root. [Worker discovery](../../dreggference/crates/dreggference-node/src/worker_discovery.rs#L440) separately checks adverts against operator, bond and model records. | A person's naming record, a service endpoint and the payee's Pool5 owner root serve distinct purposes. Require an independently accepted quote binding the actual operator, job, price and payee. |
 
-## A wallet feature hiding in the SDK
+## Contacts a wallet user can try
+
+Open Send, paste a receiving descriptor and choose **Review and pin**. Compare the owner fingerprint and directory ID over an independent channel. A changed descriptor blocks the pinned send. Remove a pin explicitly before replacing it. These local browser names last until lock or reload. A local alias conveys no global registration.
+
+An agent with access to [Cipherclerk](../../dreggference/web/API.md) can call `requestSelectedContact()`. Each call asks for consent to share the current public descriptor, owner root and pool scope. A change of selection, session or pool during review invalidates approval. Pass the approved object to the worker as [buyer_contact](paid-inference-cli.md#prepare-a-claim-after-disconnect) when it identifies the funded refund owner. The method does not export the address book or sign a send. Isolate callers that should have only this capability from the rest of the page.
+
+## Resolving pinned names from the SDK
 
 [Chapter 9](../manual/ch09-naming-and-pq-authmesh.typ#L25) describes four delivery regimes. The [SDK resolver](../../dreggference/crates/dreggference-sdk/src/oblivious_naming.rs#L3927) already combines three. The SDK and the new watcher integration exercise it. The browser send form still uses a wallet descriptor directly. The role envelope is a separate choice.
 
@@ -29,13 +35,17 @@ The [WIBE policy check](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_relea
 
 ## A named watcher
 
-The [watcher test](../../dreggference/crates/dreggference-sdk/tests/market_delivery.rs) registered a scoped secret name, finalized a directory epoch and used Everyday80 EpochPIR with an independently supplied local root. The petname book refused an owner mismatch. After explicit confirmation of the replacement identity, the resolver sealed the 80-byte Dragon’s Breath ticket to the current record. The prior custodian could not open the new ticket. The replacement picked up the encrypted watch state and checked the separately retained digest, lease and ledger before reporting three earned ticks.
+The [strict recipient API](../../dreggference/crates/dreggference-sdk/src/named_recipient.rs) returns a checked wallet descriptor for an existing local contact. Supply the exact local name, verified directory scope, pinned discovery key ID, guardian root and trusted era. It refuses a missing record, an expired lease and an unconfirmed change of owner. The issuer must authenticate the directory snapshot separately. A successful lookup advances the contact's minimum record sequence and epoch.
 
-This ran with a local mirror and two loopback replicas. Out-of-band confirmation is an input to the test. It neither proves authority to rotate a real registry entry nor revokes access to old material. The watcher can schedule collection without a payment secret.
+Use [PetnameBook::snapshot](../../dreggference/crates/dreggference-sdk/src/oblivious_naming/persistence.rs) to serialize the book privately. Persist the new bytes before advancing their independently protected digest. Restoring both bytes and digest from the same stale backup cannot establish freshness. The snapshot does not include separate delivery-key pins. Retain those with the wallet's trusted configuration.
+
+The [joined test](../../dreggference/crates/dreggference-sdk/tests/market_delivery.rs) registers a scoped secret name and uses Everyday80 EpochPIR. After an owner mismatch, explicit confirmation of the replacement allows a fresh lookup. The updated book survives serialization. The previous custodian cannot open the new ticket. The replacement retrieves the watch over loopback, checks the separately retained digest and observes three earned ticks. The controller accepts a matching authenticated recommendation once.
+
+[DelegatedWatch](../../dreggference/crates/dreggference-sdk/src/delegated_watch.rs) distinguishes observation and requesting collection. Configure a unique target for each lease, bind the host and holder, and supply trusted clocks for grant era and pool slot. [Separate controls](../../dreggference/crates/dreggference-sdk/tests/delegated_watch.rs) exercise revocation, re-granting the same slot, a different host, a read-only watcher, expiry, changed earnings and an already consumed channel. No payment word or spend authority travels with the observation.
 
 ## Still open
 
-Send a watcher handoff to a named custodian. Give them a Lair grant scoped to inspect one lease and request reconciliation. Use [private pickup](market-delivery.md) for the encrypted handoff and keep the expected digest independently. Restart the wallet, rotate the directory owner, revoke the old grant and replay the old notification. A valid historical delivery should remain intelligible. Only the current holder may resume the pending operation. Require no signer key in the courier, no authority to release a token, and no duplicate host effect. Keep a failed directory query distinct from a proven miss.
+These tests use a local mirror, an authenticated fixture keyring and independently supplied identity pins. Integrate persistent grant restoration and real operator authentication with the live wallet. A restart loses outstanding recommendations. Reobserve the lease and reconcile any earlier submission before acting. An owner rotation cannot erase material that the previous holder already received.
 
 ## Local evidence
 

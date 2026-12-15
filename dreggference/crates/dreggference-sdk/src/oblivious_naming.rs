@@ -3601,6 +3601,9 @@ pub fn petname_confusable_skeleton(raw: &str) -> Result<String, PetnameError> {
     Ok(skel)
 }
 
+mod persistence;
+pub use persistence::{PetnameSnapshotError, PETNAME_SNAPSHOT_MAX_BYTES};
+
 /// One locally pinned petname binding in [`PetnameBook`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PetnameEntry {
@@ -4793,6 +4796,10 @@ mod tests {
         let pinned = book.verify_resolved_and_advance("dualmac-user", &res2, 5).unwrap().unwrap();
         assert_eq!(pinned.min_record_seq, 2);
         assert_eq!(pinned.last_verified_epoch, 5);
+        // Exercise both rollback checks after a restart with a separately pinned head.
+        let (saved, head) = book.snapshot().unwrap();
+        drop(book);
+        let mut book = PetnameBook::restore(&saved, head).unwrap();
         // Rollback to seq=1 at epoch=6 MUST be rejected!
         assert!(matches!(
             book.verify_resolved_and_advance("dualmac-user", &mk_res(1), 6),
