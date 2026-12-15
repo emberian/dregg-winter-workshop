@@ -1105,13 +1105,19 @@ impl DreggFiPrivacyPlanner {
             ((u128::from(dark_cow_netted_amount) * 10_000) / u128::from(original_order_amount))
                 as u16
         };
-        if residual_external_amount == 0 {
+        // CoReceipt permits a final fill below min_lot only if it closes the order.
+        // Bucket dust or an unplanned balance makes every tranche a partial fill.
+        let u = self.policy.min_bucket_unit;
+        let split = self.split_into_canonical_buckets_with_rng(residual_external_amount, rng)?;
+        let routable = residual_external_amount - split.shielded_change;
+        let closes_order = routable == original_order_amount - dark_cow_netted_amount;
+        if routable == 0 || (!closes_order && routable < min_lot) {
             return Ok(ResidualRoutingPlan {
                 original_order_amount,
                 dark_cow_netted_amount,
-                residual_external_amount: 0,
+                residual_external_amount,
                 tranches: Vec::new(),
-                unroutable_shielded_change: 0,
+                unroutable_shielded_change: residual_external_amount,
                 exposure: CorrelationExposureReport {
                     public_dex_footprint_bps: 0,
                     cow_privacy_reduction_bps: cow_bps,
@@ -1130,16 +1136,8 @@ impl DreggFiPrivacyPlanner {
             ));
         }
 
-        let u = self.policy.min_bucket_unit;
-        let split = self.split_into_canonical_buckets_with_rng(residual_external_amount, rng)?;
         let mut raw_chunks = split.buckets;
         let unroutable_shielded_change = split.shielded_change;
-        if raw_chunks.is_empty() {
-            return Err(DreggFiRouterError::VenueRejected(
-                "residual_external_amount is smaller than min_bucket_unit".into(),
-            ));
-        }
-
         // Enforce >= min_tranches when residual allows splitting without violating min_lot or u.
         let floor_chunk = min_lot.max(u);
         while raw_chunks.len() < self.policy.min_tranches {
@@ -1297,6 +1295,19 @@ pub struct DarkCoWOrder {
     pub lots: u16,
 }
 
+impl DarkCoWOrder {
+    // Unfilled lots retain the original limit. Price improvement on filled lots
+    // belongs to the maker and cannot increase the external routing budget.
+    fn sell_budget(&self, terms: &DarkSettlementTerms, lots: u16) -> Result<u64, DreggFiRouterError> {
+        let unit = if self.buy_good {
+            terms.price(self.limit_tick).ok_or(DarkBatchError::PriceOverflow)?
+        } else {
+            terms.lot_size
+        };
+        Ok(u64::from(lots).checked_mul(unit).ok_or(Pool5Error::Overflow)?)
+    }
+}
+
 /// Per-order result of Dark CoW uniform-price clearing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DarkCoWOrderResult {
@@ -1385,6 +1396,8 @@ impl InterchainCoWNetter {
                     "dark CoW order requires positive lots and tick < 64",
                 ));
             }
+            // Require a representable order even if this batch happens to fill it.
+            o.sell_budget(&terms, o.lots)?;
             let raw = DarkOrder {
                 buy: o.buy_good,
                 tick: o.limit_tick,
@@ -1440,13 +1453,7 @@ impl InterchainCoWNetter {
                 .iter()
                 .enumerate()
                 .map(|(slot, o)| {
-                    let limit_price = terms.price(o.limit_tick).unwrap_or(terms.tick_base);
-                    let residual_sell = if o.buy_good {
-                        u64::from(o.lots).saturating_mul(limit_price)
-                    } else {
-                        u64::from(o.lots).saturating_mul(terms.lot_size)
-                    };
-                    DarkCoWOrderResult {
+                    Ok(DarkCoWOrderResult {
                         slot: slot as u32,
                         order_id: o.order_id,
                         principal_id: o.principal_id,
@@ -1456,10 +1463,10 @@ impl InterchainCoWNetter {
                         residual_lots: o.lots,
                         netted_good_amount: 0,
                         netted_quote_amount: 0,
-                        residual_sell_amount: residual_sell,
-                    }
+                        residual_sell_amount: o.sell_budget(&terms, o.lots)?,
+                    })
                 })
-                .collect();
+                .collect::<Result<Vec<_>, DreggFiRouterError>>()?;
             return Ok(DarkCoWBatchOutcome {
                 settlement: None,
                 clearing_vector: Vec::new(),
@@ -1505,22 +1512,15 @@ impl InterchainCoWNetter {
                     .entry((o.principal_id, terms.quote_asset))
                     .or_insert(0) -= sign * lots_i * i128::from(clearing_price);
             }
-            let residual_lots = o.lots.saturating_sub(fill_lots);
+            let residual_lots = o.lots.checked_sub(fill_lots).ok_or_else(|| {
+                DreggFiRouterError::ConservationViolation("dark fill exceeds submitted lots".into())
+            })?;
             let netted_good = u64::from(fill_lots)
                 .checked_mul(terms.lot_size)
                 .ok_or(Pool5Error::Overflow)?;
             let netted_quote = u64::from(fill_lots)
                 .checked_mul(clearing_price)
                 .ok_or(Pool5Error::Overflow)?;
-            let residual_sell = if o.buy_good {
-                u64::from(residual_lots)
-                    .checked_mul(clearing_price)
-                    .ok_or(Pool5Error::Overflow)?
-            } else {
-                u64::from(residual_lots)
-                    .checked_mul(terms.lot_size)
-                    .ok_or(Pool5Error::Overflow)?
-            };
             per_order.push(DarkCoWOrderResult {
                 slot: slot as u32,
                 order_id: o.order_id,
@@ -1531,7 +1531,7 @@ impl InterchainCoWNetter {
                 residual_lots,
                 netted_good_amount: netted_good,
                 netted_quote_amount: netted_quote,
-                residual_sell_amount: residual_sell,
+                residual_sell_amount: o.sell_budget(&terms, residual_lots)?,
             });
         }
         expected_flows.retain(|_, v| *v != 0);
@@ -2312,6 +2312,12 @@ pub struct PqTlsnOtcAdapter {
     executed_ids: HashSet<[u8; 32]>,
 }
 
+struct VerifiedOtcCommitments {
+    c_bus32: [u8; 32],
+    commit48: [u8; 48],
+    stmt_digest: [u8; 32],
+}
+
 impl PqTlsnOtcAdapter {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -2356,6 +2362,14 @@ impl PqTlsnOtcAdapter {
         &self,
         quote: &PqTlsnAttestedOtcQuote,
     ) -> Result<([u8; 32], [u8; 48]), DreggFiRouterError> {
+        let verified = self.verify_quote_commitments(quote)?;
+        Ok((verified.c_bus32, verified.commit48))
+    }
+
+    fn verify_quote_commitments(
+        &self,
+        quote: &PqTlsnAttestedOtcQuote,
+    ) -> Result<VerifiedOtcCommitments, DreggFiRouterError> {
         self.group_policy
             .admits(quote.wire_statement.group)
             .map_err(|e| DreggFiRouterError::ZkTls(format!("{e:?}")))?;
@@ -2449,7 +2463,55 @@ impl PqTlsnOtcAdapter {
                 DreggFiRouterError::ZkTls("pqtlsn bus_salt must be non-zero".into())
             })?;
         let commit48 = pqtlsn_statement_commit48(SCHEMA_PQTLSN_ORACLE_V1, &quote.wire_statement);
-        Ok((c_bus32, commit48))
+        Ok(VerifiedOtcCommitments {
+            c_bus32,
+            commit48,
+            stmt_digest,
+        })
+    }
+
+    // Quote and evidence derive from the same authenticated snapshot. Never
+    // cache across calls, since both the inventory and quote can change.
+    fn verified_quote(
+        &self,
+        sell_asset: &[u8; 32],
+        buy_asset: &[u8; 32],
+        sell_amount: u64,
+    ) -> Result<(ExternalVenueQuote, VerifiedOtcCommitments), DreggFiRouterError> {
+        let commitments = self.verify_quote_commitments(&self.active_quote)?;
+        if !ct_eq_32(sell_asset, &self.active_quote.sell_asset)
+            || !ct_eq_32(buy_asset, &self.active_quote.buy_asset)
+        {
+            return Err(DreggFiRouterError::VenueRejected(
+                "PqTlsnOtcAdapter quote asset mismatch".into(),
+            ));
+        }
+        if sell_amount == 0 || sell_amount > self.remaining_quote_sell {
+            return Err(DreggFiRouterError::VenueRejected(
+                "PqTlsnOtcAdapter quote capacity exceeded".into(),
+            ));
+        }
+        let buy_u128 = (u128::from(sell_amount) * u128::from(self.active_quote.rate_num))
+            / u128::from(self.active_quote.rate_den);
+        let buy_out = u64::try_from(buy_u128).map_err(|_| Pool5Error::Overflow)?;
+        let avail_buy = self.inventory.get(buy_asset).copied().unwrap_or(0);
+        if buy_out == 0 || buy_out > avail_buy {
+            return Err(DreggFiRouterError::VenueRejected(
+                "PqTlsnOtcAdapter insufficient buy-asset inventory".into(),
+            ));
+        }
+        let quote = ExternalVenueQuote {
+            venue_id: self.venue_id.clone(),
+            venue_kind: ExternalVenueKind::PqTlsnOtc,
+            chain: self.chain(),
+            sell_asset: *sell_asset,
+            buy_asset: *buy_asset,
+            sell_amount,
+            buy_out,
+            fee_paid: 0,
+            max_sell_capacity: self.max_sell_capacity(sell_asset, buy_asset),
+        };
+        Ok((quote, commitments))
     }
 }
 
@@ -2489,39 +2551,8 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         sell_amount: u64,
         _now_slot: u64,
     ) -> Result<ExternalVenueQuote, DreggFiRouterError> {
-        self.verify_quote_attestation(&self.active_quote)?;
-        if !ct_eq_32(sell_asset, &self.active_quote.sell_asset)
-            || !ct_eq_32(buy_asset, &self.active_quote.buy_asset)
-        {
-            return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter quote asset mismatch".into(),
-            ));
-        }
-        if sell_amount == 0 || sell_amount > self.remaining_quote_sell {
-            return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter quote capacity exceeded".into(),
-            ));
-        }
-        let buy_u128 = (u128::from(sell_amount) * u128::from(self.active_quote.rate_num))
-            / u128::from(self.active_quote.rate_den);
-        let buy_out = u64::try_from(buy_u128).map_err(|_| Pool5Error::Overflow)?;
-        let avail_buy = self.inventory.get(buy_asset).copied().unwrap_or(0);
-        if buy_out == 0 || buy_out > avail_buy {
-            return Err(DreggFiRouterError::VenueRejected(
-                "PqTlsnOtcAdapter insufficient buy-asset inventory".into(),
-            ));
-        }
-        Ok(ExternalVenueQuote {
-            venue_id: self.venue_id.clone(),
-            venue_kind: ExternalVenueKind::PqTlsnOtc,
-            chain: self.chain(),
-            sell_asset: *sell_asset,
-            buy_asset: *buy_asset,
-            sell_amount,
-            buy_out,
-            fee_paid: 0,
-            max_sell_capacity: self.max_sell_capacity(sell_asset, buy_asset),
-        })
+        self.verified_quote(sell_asset, buy_asset, sell_amount)
+            .map(|(quote, _)| quote)
     }
 
     fn execute_fill(
@@ -2537,8 +2568,12 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         buy_proceeds_cm: &[u8; 32],
         remainder_cm: &[u8; 32],
     ) -> Result<ExternalVenueExecution, DreggFiRouterError> {
-        let (c_bus32, commit48) = self.verify_quote_attestation(&self.active_quote)?;
-        let q = self.quote(sell_asset, buy_asset, sell_amount, now_slot)?;
+        let (q, commitments) = self.verified_quote(sell_asset, buy_asset, sell_amount)?;
+        let VerifiedOtcCommitments {
+            c_bus32,
+            commit48,
+            stmt_digest,
+        } = commitments;
         if q.buy_out < min_buy_out {
             return Err(CoReceiptFlashError::ShortfallBuyDelivered.into());
         }
@@ -2546,11 +2581,10 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         // remainder_cm, now_slot, pool_root, amounts, statement_digest)` so one quote attestation
         // can never be replayed as a duplicate execution receipt.
         let order_id = terms.app_tag();
-        let stmt_digest = self.active_quote.wire_statement.digest();
         let execution_id = tshake32(&[
             b"DREGGFI/PQTLSN-OTC-EXEC/v2",
             self.venue_id.as_bytes(),
-            &self.chain().pool_scope(),
+            &q.chain.pool_scope(),
             pool_root,
             &order_id,
             nullifier,
@@ -2596,9 +2630,9 @@ impl ExternalLiquidityVenue for PqTlsnOtcAdapter {
         self.executed_ids.insert(execution_id);
 
         Ok(ExternalVenueExecution {
-            venue_id: self.venue_id.clone(),
+            venue_id: q.venue_id,
             venue_kind: ExternalVenueKind::PqTlsnOtc,
-            chain: self.chain(),
+            chain: q.chain,
             sell_asset: *sell_asset,
             buy_asset: *buy_asset,
             sell_amount,
@@ -2786,6 +2820,8 @@ pub struct DiscoveredInterchainNote {
 /// pool-scope binding, `(leaf_idx, commitment)` pool inclusion checks, and duplicate suppression.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FmdWalletSyncReport {
+    /// Absolute index of the first envelope left unexamined. Only None means complete.
+    pub next_memo_index: Option<usize>,
     pub total_envelopes_scanned: usize,
     pub foreign_envelopes_scanned: usize,
     pub hint_skipped: usize,
@@ -2997,16 +3033,52 @@ impl DreggFiClientWallet {
 
     /// Bounded-decapsulation variant of [`Self::scan_chain_memos_fmd`] enforcing a hard cap on
     /// `ML-KEM-1024` decapsulations per scan to bound attacker hint-grinding CPU work (`#28`).
+    /// For incremental scans retain a [`Self::begin_fmd_scan`] cursor across batches.
     pub fn scan_chain_memos_fmd_with_budget(
         &self,
         pool: &ChainShieldedPool,
         envelopes: &[&[u8]],
         max_decapsulations: usize,
     ) -> FmdWalletSyncReport {
+        self.begin_fmd_scan(pool, envelopes).next_batch(max_decapsulations)
+    }
+
+    /// Pin one pool and envelope sequence for a resumable scan. Envelope and note
+    /// deduplication, including distinct seals of one note, span all batches.
+    pub fn begin_fmd_scan<'a>(
+        &'a self,
+        pool: &'a ChainShieldedPool,
+        envelopes: &'a [&'a [u8]],
+    ) -> FmdScan<'a> {
+        FmdScan {
+            wallet: self,
+            pool,
+            envelopes,
+            next: 0,
+            seen_env_digests: HashSet::new(),
+            seen_note_keys: HashSet::new(),
+        }
+    }
+}
+
+/// In-memory scan of a fixed snapshot. The pool borrow fixes the scope for all note keys.
+pub struct FmdScan<'a> {
+    wallet: &'a DreggFiClientWallet,
+    pool: &'a ChainShieldedPool,
+    envelopes: &'a [&'a [u8]],
+    next: usize,
+    seen_env_digests: HashSet<[u8; 32]>,
+    seen_note_keys: HashSet<(u64, [u8; 32], [u8; 32])>,
+}
+
+impl FmdScan<'_> {
+    /// Consume a prefix with at most this many decapsulations. A zero budget
+    /// does no work. Counts cover this batch and memo indices remain absolute.
+    pub fn next_batch(&mut self, max_decapsulations: usize) -> FmdWalletSyncReport {
         let started = Instant::now();
-        let pool_scope = pool.pool_scope();
-        let my_dir_id = self.custody.dir_id();
-        let my_owner_root = self.owner_root();
+        let pool_scope = self.pool.pool_scope();
+        let my_dir_id = self.wallet.custody.dir_id();
+        let my_owner_root = self.wallet.owner_root();
         let mut hint_skipped = 0usize;
         let mut hint_matched = 0usize;
         let mut mlkem_decapsulations = 0usize;
@@ -3014,10 +3086,12 @@ impl DreggFiClientWallet {
         let mut rejected_scope_or_inclusion_or_dup = 0usize;
         let mut total_kem_bytes_hashed: u64 = 0;
         let mut discovered_notes = Vec::new();
-        let mut seen_env_digests: HashSet<[u8; 32]> = HashSet::new();
-        let mut seen_note_keys: HashSet<([u8; 32], u64, [u8; 32], [u8; 32])> = HashSet::new();
-
-        for (memo_index, raw) in envelopes.iter().enumerate() {
+        let start = self.next;
+        for (memo_index, raw) in self.envelopes.iter().enumerate().skip(start) {
+            if mlkem_decapsulations >= max_decapsulations {
+                break;
+            }
+            self.next = memo_index + 1;
             if raw.len() < NoteDiscoveryEnvelope::HEADER_BYTES || &raw[0..8] != NOTE_DISCOVERY_MAGIC {
                 hint_skipped += 1;
                 continue;
@@ -3038,12 +3112,8 @@ impl DreggFiClientWallet {
             }
             hint_matched += 1;
             let env_digest = tshake32(&[b"DREGGFI/MEMO-DEDUP/v1", raw]);
-            if !seen_env_digests.insert(env_digest) {
+            if !self.seen_env_digests.insert(env_digest) {
                 rejected_scope_or_inclusion_or_dup += 1;
-                continue;
-            }
-            if mlkem_decapsulations >= max_decapsulations {
-                false_positive_hints += 1;
                 continue;
             }
             let Ok(env) = NoteDiscoveryEnvelope::decode(raw) else {
@@ -3051,7 +3121,7 @@ impl DreggFiClientWallet {
                 continue;
             };
             mlkem_decapsulations += 1;
-            let Ok(pt) = self.custody.open_note_discovery(&env) else {
+            let Ok(pt) = self.wallet.custody.open_note_discovery(&env) else {
                 false_positive_hints += 1;
                 continue;
             };
@@ -3078,12 +3148,12 @@ impl DreggFiClientWallet {
             let app_metadata = pt[DREGGFI_MEMO_FIXED_LEN..].to_vec();
             let commitment = note.commitment();
             // Verify authenticated pool inclusion of `(leaf_idx, commitment)` before accepting!
-            if pool.leaf_commitment(leaf_idx) != Some(commitment) {
+            if self.pool.leaf_commitment(leaf_idx) != Some(commitment) {
                 rejected_scope_or_inclusion_or_dup += 1;
                 continue;
             }
             let nullifier = if ct_eq_32(&note.owner_root, &my_owner_root) {
-                pool5_nullifier(self.custody.sk_spend(), &commitment, leaf_idx, &pool_scope)
+                pool5_nullifier(self.wallet.custody.sk_spend(), &commitment, leaf_idx, &pool_scope)
             } else if app_metadata.len() == ShieldedCoReceiptTerms::LEN + 32 {
                 let Some(terms) =
                     ShieldedCoReceiptTerms::decode(&app_metadata[..ShieldedCoReceiptTerms::LEN])
@@ -3107,7 +3177,7 @@ impl DreggFiClientWallet {
                 false_positive_hints += 1;
                 continue;
             };
-            if !seen_note_keys.insert((pool_scope, leaf_idx, commitment, nullifier)) {
+            if !self.seen_note_keys.insert((leaf_idx, commitment, nullifier)) {
                 rejected_scope_or_inclusion_or_dup += 1;
                 continue;
             }
@@ -3122,7 +3192,7 @@ impl DreggFiClientWallet {
         }
 
         let total_elapsed_us = started.elapsed().as_micros();
-        let total = envelopes.len();
+        let total = self.next - start;
         let foreign = total.saturating_sub(discovered_notes.len());
         let foreign_skip_rate_pct = if foreign == 0 {
             100.0
@@ -3136,6 +3206,7 @@ impl DreggFiClientWallet {
         };
 
         FmdWalletSyncReport {
+            next_memo_index: (self.next < self.envelopes.len()).then_some(self.next),
             total_envelopes_scanned: total,
             foreign_envelopes_scanned: foreign,
             hint_skipped,
@@ -3151,7 +3222,9 @@ impl DreggFiClientWallet {
             us_per_envelope,
         }
     }
+}
 
+impl DreggFiClientWallet {
     /// Build and prove a gasless cross-chain `ShieldedCoReceipt` order submission spending one
     /// Chain A shielded note through the Lean-emitted `2-in / 2-out` `Pool5JoinSplit` circuit
     /// (real input + zero-value dummy input):
@@ -4728,6 +4801,10 @@ impl OnionBlindRelayerIngress {
     /// Full 3-hop blind relayer round-trip: unwrap `R_1 -> R_2 -> R_3` + hybrid worker payload,
     /// invoke `handler(route, request_body)` with ZERO client IP or network identity, seal the
     /// reply bytes into the single-use `180 B` [`AffineSurbEnvelope`], and traverse `R_3 -> R_2 -> R_1`.
+    ///
+    /// Admission consumes the packet even if the handler or reply path fails. A transport
+    /// error says nothing about whether the handler committed. Use a fresh packet and
+    /// return ticket for retries, with application-level deduplication at the commit point.
     pub fn process_blind_3hop<F>(
         &mut self,
         mut pkt: CompactForwardPacket,
@@ -4804,13 +4881,45 @@ pub struct VerifiedFiatPaymentJson {
 /// `wire`, and check the three structural JSON payment confirmation claims (`status`,
 /// `recipient_iban_hash`, `amount_cents >= min_amount_cents`) over the redacted JSON body (where
 /// sender account number / balance strings remain hidden in zero knowledge).
+/// Supply the order ID and asset from the local escrow. Settlement must also
+/// check the discharge statement and consume session freshness exactly once.
 pub fn verify_redacted_fiat_payment_response(
     policy: &PqTlsnSessionPolicy,
     wire: &ExchangeWire,
     receipt: &PqTlsnSessionExchangeReceipt,
     spec: &PqTlsnFiatPaymentSpec,
+    order_id: &[u8; 32],
+    usdc_asset: &[u8; 32],
     profile: BinZkProfile,
 ) -> Result<VerifiedFiatPaymentJson, DreggFiRouterError> {
+    // Derive the expected context from the local escrow, independently of the
+    // notary-endorsed transcript checked by verify_pqtlsn_session_exchange below.
+    if receipt.attestation.transcript.context != spec.context_digest(order_id, usdc_asset) {
+        return Err(DreggFiRouterError::ZkTls("payment escrow context mismatch".into()));
+    }
+
+    // Locate the HTTP/1.1 body inside `receipt.response_template` (excluding trailing TLS `0x17` record type).
+    let raw = &receipt.response_template;
+    let body_start = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|p| p + 4)
+        .ok_or_else(|| DreggFiRouterError::ZkTls("HTTP response missing CRLFCRLF".into()))?;
+    let body_end = raw.len().saturating_sub(1);
+    if body_start >= body_end || raw[body_end] != 0x17 {
+        return Err(DreggFiRouterError::ZkTls(
+            "malformed TLS 1.3 inner response record".into(),
+        ));
+    }
+    let body = &raw[body_start..body_end];
+    for range in &receipt.response_hidden_json_strings {
+        if range.start > range.end || range.start < body_start || range.end > body_end {
+            return Err(DreggFiRouterError::ZkTls(
+                "invalid hidden JSON string range".into(),
+            ));
+        }
+    }
+
     let status_path = [JsonPathSegment::Key(b"status")];
     let claim = verify_pqtlsn_session_exchange(policy, wire, Some(&status_path), profile, receipt)
         .map_err(|e| DreggFiRouterError::ZkTls(format!("verify_pqtlsn_session_exchange: {e:?}")))?;
@@ -4831,27 +4940,8 @@ pub fn verify_redacted_fiat_payment_response(
         )));
     }
 
-    // Locate the HTTP/1.1 body inside `receipt.response_template` (excluding trailing TLS `0x17` record type).
-    let raw = &receipt.response_template;
-    let body_start = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .map(|p| p + 4)
-        .ok_or_else(|| DreggFiRouterError::ZkTls("HTTP response missing CRLFCRLF".into()))?;
-    let body_end = raw.len().saturating_sub(1);
-    if body_start >= body_end || raw[body_end] != 0x17 {
-        return Err(DreggFiRouterError::ZkTls(
-            "malformed TLS 1.3 inner response record".into(),
-        ));
-    }
-    let body = &raw[body_start..body_end];
     let mut hidden_mask = vec![false; body.len()];
     for range in &receipt.response_hidden_json_strings {
-        if range.start < body_start || range.end > body_end {
-            return Err(DreggFiRouterError::ZkTls(
-                "hidden JSON string range falls outside response body".into(),
-            ));
-        }
         hidden_mask[range.start - body_start..range.end - body_start].fill(true);
     }
 
@@ -5888,3 +5978,6 @@ impl IntersectingNetworkCycleAndPtlcRouter {
         })
     }
 }
+
+#[cfg(test)]
+mod blitz_tests;

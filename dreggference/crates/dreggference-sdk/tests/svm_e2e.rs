@@ -720,28 +720,28 @@ fn init_config_rejects_freeze_authority_and_enforces_bond_unbond_reputation() {
         .unwrap();
         let frozen_mint = Address::new_unique();
         set_token_mint(&mut svm, frozen_mint, 6, COption::Some(auth.pubkey()));
-        let err = send_tx_err(
-            &mut svm,
-            &[ix_init_config(
-                &program_id,
-                &auth.pubkey(),
-                &InitConfigArgs {
-                    col_dispute_program_id: court_id.to_bytes(),
-                    dregg_mint: frozen_mint.to_bytes(),
-                    builder_treasury: auth.pubkey().to_bytes(),
-                    treasury_bps: DEFAULT_TREASURY_BPS,
-                    slash_bps: DEFAULT_SLASH_BPS,
-                    unbond_slots: ProtocolConfig::min_required_unbond_slots(16).unwrap(),
-                    challenge_window_slots: 16,
-                    max_bond_cap: 100_000_000_000,
-                    min_operator_bond: 1_000_000_000,
-                    dregg_decimals: 6,
-                },
-            )],
-            &auth,
-            &[&auth],
-        );
+        let args = InitConfigArgs {
+            col_dispute_program_id: court_id.to_bytes(),
+            dregg_mint: frozen_mint.to_bytes(),
+            builder_treasury: auth.pubkey().to_bytes(),
+            treasury_bps: DEFAULT_TREASURY_BPS,
+            slash_bps: DEFAULT_SLASH_BPS,
+            unbond_slots: ProtocolConfig::min_required_unbond_slots(16).unwrap(),
+            challenge_window_slots: 16,
+            max_bond_cap: 100_000_000_000,
+            min_operator_bond: 1_000_000_000,
+            dregg_decimals: 6,
+        };
+        let init = |args| ix_init_config(&program_id, &auth.pubkey(), args);
+        let err = send_tx_err(&mut svm, &[init(&args)], &auth, &[&auth]);
         expect_custom(&err, DreggError::InvalidAccountData);
+
+        set_token_mint(&mut svm, frozen_mint, 6, COption::None);
+        let zero = InitConfigArgs { builder_treasury: [0; 32], ..args };
+        let err = send_tx_err(&mut svm, &[init(&zero)], &auth, &[&auth]);
+        expect_custom(&err, DreggError::InvalidBpsConfig);
+        assert!(svm.get_account(&dreggference_sdk::config_pda(&program_id).0).is_none());
+        send_tx(&mut svm, &[init(&args)], &auth, &[&auth]);
     }
 
     // 2. Reputation scaling, Sybil cap, unbond cooldown & withdrawal.
@@ -5249,11 +5249,21 @@ mod ed448_slash_e2e {
         expect_custom(&open(&mut env, &mixed_ch, &mixed), DreggError::MldsaKeyNotPinned);
         assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
 
+        // The current pair is already active, and the opposite mixed pair is invalid too.
+        let mut log = CuLog::new("rotation_boundary");
+        let current_ch = new_challenger(&mut env);
+        let current = equivocation(new_id, 44, &new_sk);
+        assert_eq!(prove(&mut env, &current_ch, &op.pubkey(), &current, &mut log), job_state::ACCEPTED);
         env.pq_seeds.insert(op.pubkey(), *old_sk.as_seed());
+        let reverse_ch = new_challenger(&mut env);
+        let reverse = equivocation(new_id, 45, &new_sk);
+        accept_stmt_pq(&mut env, &reverse_ch.kp, &op.pubkey(), &[reverse.stmt_a, reverse.stmt_b]);
+        expect_custom(&open(&mut env, &reverse_ch, &reverse), DreggError::MldsaKeyNotPinned);
+        assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
+
         let ch = new_challenger(&mut env);
         let old_fraud = equivocation(old_id, 41, &old_sk);
         let before = bond(&env, &op.pubkey());
-        let mut log = CuLog::new("rotated_out_key_slash");
         assert_eq!(prove(&mut env, &ch, &op.pubkey(), &old_fraud, &mut log), job_state::ACCEPTED);
         let after = bond(&env, &op.pubkey());
         assert_eq!(after.slashed_count, before.slashed_count + 1, "the replaced key is still slashable");
@@ -5265,6 +5275,10 @@ mod ed448_slash_e2e {
         let late = equivocation(old_id, 42, &old_sk);
         accept_stmt_pq(&mut env, &late_ch.kp, &op.pubkey(), &[late.stmt_a, late.stmt_b]);
         warp_slot(&mut env.svm, until);
+        // Both mixed openings rolled back and left their accepted attestations staged.
+        // Now the old ID is unknown and the current ID still rejects the old pin.
+        expect_custom(&open(&mut env, &mixed_ch, &mixed), DreggError::Ed448FraudInvalid);
+        expect_custom(&open(&mut env, &reverse_ch, &reverse), DreggError::MldsaKeyNotPinned);
         expect_custom(&open(&mut env, &late_ch, &late), DreggError::Ed448FraudInvalid);
         assert_eq!(bond(&env, &op.pubkey()).active_disputes, 0);
         let late_digest = [0xD7; 32];
@@ -6235,6 +6249,22 @@ fn update_config_and_model_record_are_authority_gated_and_bounded() {
     // Model royalty terms: the authority sets them, the creator only moves and lowers its own.
     env.authority = next_authority.insecure_clone();
     env.svm.airdrop(&next_authority.pubkey(), 10_000_000_000).unwrap();
+    let invalid = RegisterModelArgs {
+        model_id: 0x5150,
+        ptq1_merkle_root: [0x5A; 32],
+        dim_m: 1,
+        dim_k: 5120,
+        dim_n: 128,
+        dim_r: 128,
+        num_layers: 1,
+        block_admissible_flag: 1,
+        creator_royalty_pubkey: [0; 32],
+        royalty_bps: 1,
+    };
+    let ix = dreggference_sdk::ix_register_model(&program, &next_authority.pubkey(), &invalid);
+    let failed = send_tx_err(&mut env.svm, &[ix], &next_authority, &[&next_authority]);
+    expect_custom(&failed, DreggError::InvalidBpsConfig);
+    assert!(env.svm.get_account(&model_pda(&program, invalid.model_id).0).is_none());
     register_model(&mut env, 0x5150, 5120, 128, [0x5A; 32]);
     let model_addr = model_pda(&program, 0x5150).0;
     let model = |svm: &LiteSVM| ModelRecord::unpack(&svm.get_account(&model_addr).unwrap().data).unwrap();
@@ -6243,6 +6273,11 @@ fn update_config_and_model_record_are_authority_gated_and_bounded() {
     let terms = UpdateModelRecordArgs { creator_royalty_pubkey: creator.pubkey().to_bytes(), royalty_bps: 500 };
     let failed = send_tx_err(&mut env.svm, &[ix_update_model_record(&program, &stranger.pubkey(), 0x5150, &terms)], &stranger, &[&stranger]);
     expect_custom(&failed, DreggError::Unauthorized);
+    let zero = UpdateModelRecordArgs { creator_royalty_pubkey: [0; 32], ..terms };
+    let ix = ix_update_model_record(&program, &next_authority.pubkey(), 0x5150, &zero);
+    let failed = send_tx_err(&mut env.svm, &[ix], &next_authority, &[&next_authority]);
+    expect_custom(&failed, DreggError::InvalidBpsConfig);
+    assert_eq!(model(&env.svm).royalty_bps, 0);
     send_tx(&mut env.svm, &[ix_update_model_record(&program, &next_authority.pubkey(), 0x5150, &terms)], &next_authority, &[&next_authority]);
     assert_eq!((model(&env.svm).creator_royalty_pubkey, model(&env.svm).royalty_bps), (terms.creator_royalty_pubkey, 500));
     let raise = UpdateModelRecordArgs { royalty_bps: 501, ..terms };

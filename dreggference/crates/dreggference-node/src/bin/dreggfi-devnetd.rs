@@ -438,6 +438,8 @@ struct PersistedWibeGraduation {
     ek_1024_b64: String,
     guardian_policy_root_hex: String,
     escrow_nullifier_hex: String,
+    intro_surb_b64: String,
+    sealed_nonce: [u8; 24],
     lease_era: u64,
 }
 
@@ -728,10 +730,38 @@ struct RestingDarkCoWOrder {
     buy_mint: [u8; 32],
     terms: ShieldedCoReceiptTerms,
     fill_secret: [u8; 32],
-    order_note: DrgPool5Note,
-    order_leaf_idx: u32,
+    order_leaf_idx: Option<u32>,
     desc: Pool5WalletDescriptor,
-    spent_nfs_from_proof: Vec<[u8; 32]>,
+    spent_nfs_from_proof: [[u8; 32]; 2],
+}
+
+/// A deposited order has a real Pool5 nullifier. An immediate proof output is
+/// consumed in the same local transition that spends its two funding inputs.
+/// Bind its proceeds to those inputs without fabricating a DRGPOOL5 leaf.
+fn dark_order_binding(
+    st: &DaemonState,
+    cm: &[u8; 32],
+    index: Option<u32>,
+    funding: [[u8; 32]; 2],
+    key: &[u8; 32],
+    scope: &[u8; 32],
+) -> Result<[u8; 32], (u16, Value)> {
+    st.check_inputs_unspent(funding, LeafTree::Pool5L1, false)?;
+    let Some(index) = index else {
+        return Ok(keccak256_parts(&[
+            b"DRGPOOL5/DARK-COW-IMMEDIATE/v1", scope, cm, &funding[0], &funding[1],
+        ]));
+    };
+    if st.leaf_commitment_at(index) != Some(*cm) {
+        return Err((400, json!({"error": "order commitment does not match order_leaf_idx"})));
+    }
+    let nf = pool5_nullifier(key, cm, u64::from(index), scope);
+    if st.spent_nullifiers.contains(&nf) || st.l1_nullifier_pda_exists(&[nf])
+        .map_err(|e| (502, json!({"error": format!("order nullifier probe: {e}")})))?
+    {
+        return Err((409, json!({"error": "deposited order already consumed"})));
+    }
+    Ok(nf)
 }
 
 /// A [`PersistedFiatEscrow`] decoded for settlement (`#32`).
@@ -989,6 +1019,7 @@ struct DaemonState {
     onion_ingress: OnionBlindRelayerIngress,
     wibe_cohort: WibeCohortState,
     dark_cow_book: Vec<RestingDarkCoWOrder>,
+    reconciliation: Option<Value>,
     pqtlsn_committee: PinnedPqTlsnCommittee,
     fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
     receipt_pickup_cache: BTreeMap<String, Value>,
@@ -997,6 +1028,31 @@ struct DaemonState {
     /// Before an off-`DRGPOOL5` settlement spends `DRGPOOL5` notes, refuse it if `DRGPOOL5` already
     /// holds a nullifier PDA for either input (a spend made directly on chain, past the daemon).
     probe_l1_nullifiers_onchain: bool,
+}
+
+const PENDING_DEPOSIT: &str = "pending-wibe-deposit.json";
+const RECOVERY_MARKER: &str = "reconciliation-required.json";
+
+fn sync_directory(dir: &Path) -> Result<(), String> {
+    fs::File::open(dir).and_then(|f| f.sync_all()).map_err(|e| format!("sync ledger directory: {e}"))
+}
+
+/// Never overwrite evidence of an earlier interrupted settlement.
+fn write_recovery_file(dir: &Path, name: &str, record: &impl Serialize) -> Result<(), String> {
+    let mut file = fs::OpenOptions::new().create_new(true).write(true).open(dir.join(name))
+        .map_err(|e| format!("create {name}: {e}"))?;
+    serde_json::to_writer(&mut file, record).map_err(|e| format!("write {name}: {e}"))?;
+    file.sync_all().map_err(|e| format!("sync {name}: {e}"))?;
+    sync_directory(dir)
+}
+
+fn require_reconciled(dir: &Path) -> Result<(), String> {
+    for name in [PENDING_DEPOSIT, RECOVERY_MARKER] {
+        if dir.join(name).try_exists().map_err(|e| e.to_string())? {
+            return Err(format!("reconcile {name} against the chain and ledger before serving"));
+        }
+    }
+    Ok(())
 }
 
 /// Write `ledger.json` through an fsynced temporary file and an atomic rename.
@@ -1009,12 +1065,29 @@ fn write_ledger_atomic(state_dir: &Path, ledger: &PersistedLedger) -> Result<(),
     f.sync_all().map_err(|e| format!("fsync ledger tmp: {e}"))?;
     drop(f);
     fs::rename(&tmp, &path).map_err(|e| format!("rename ledger.json: {e}"))?;
-    Ok(())
+    sync_directory(state_dir)
 }
 
 impl DaemonState {
-    fn save_ledger(&self) -> Result<(), String> {
-        write_ledger_atomic(&self.state_dir, &self.ledger)
+    fn quarantine(&mut self, mut reason: Value) {
+        reason["mirror_status"] = json!("reconciliation_required");
+        if let Err(e) = write_recovery_file(&self.state_dir, RECOVERY_MARKER, &reason) {
+            eprintln!("could not persist recovery marker: {e}");
+        }
+        self.reconciliation = Some(reason);
+    }
+
+    fn save_ledger(&mut self) -> Result<(), String> {
+        if self.reconciliation.is_some() {
+            return Err("ledger writes suspended pending reconciliation".into());
+        }
+        let result = write_ledger_atomic(&self.state_dir, &self.ledger);
+        if let Err(e) = &result {
+            if e.starts_with("sync ledger directory") {
+                self.quarantine(json!({"error": e}));
+            }
+        }
+        result
     }
 
     fn sync_onion_replay_to_ledger(&mut self) {
@@ -1163,15 +1236,8 @@ impl DaemonState {
         }
     }
 
-    /// Refuse inputs whose nullifiers are spent: they must be distinct, unknown to the daemon on
-    /// every route, and (for an off-`DRGPOOL5` spend of `DRGPOOL5` notes) have no nullifier PDA on
-    /// `DRGPOOL5`.
-    fn check_inputs_unspent(
-        &self,
-        nfs: [[u8; 32]; 2],
-        input_tree: LeafTree,
-        settles_on_l1: bool,
-    ) -> Result<(), (u16, Value)> {
+    /// Refuse duplicate inputs and spends already known to the daemon on any route.
+    fn check_local_inputs_unspent(&self, nfs: [[u8; 32]; 2]) -> Result<(), (u16, Value)> {
         if nfs[0] == nfs[1] {
             return Err((400, json!({"error": "duplicate nullifiers nf0 == nf1"})));
         }
@@ -1184,6 +1250,16 @@ impl DaemonState {
         if nfs.iter().any(|nf| self.spent_nullifiers.contains(nf)) {
             return Err((409, json!({"error": "nullifier already spent"})));
         }
+        Ok(())
+    }
+
+    fn check_inputs_unspent(
+        &self,
+        nfs: [[u8; 32]; 2],
+        input_tree: LeafTree,
+        settles_on_l1: bool,
+    ) -> Result<(), (u16, Value)> {
+        self.check_local_inputs_unspent(nfs)?;
         if input_tree == LeafTree::Pool5L1 && !settles_on_l1 {
             match self.l1_nullifier_pda_exists(&nfs) {
                 Ok(false) => {}
@@ -1485,38 +1561,75 @@ fn get_latest_blockhash(rpc_url: &str) -> Result<Hash, String> {
     Hash::from_str(bh).map_err(|e| format!("bad blockhash: {e}"))
 }
 
-fn send_raw_wire_and_confirm(rpc_url: &str, wire: &[u8]) -> Result<String, String> {
-    let b64 = BASE64.encode(wire);
-    let sig = rpc_raw_call(
+fn send_raw_wire_and_confirm(rpc_url: &str, wire: &[u8]) -> Result<String, ChainError> {
+    send_signed_wire(rpc_url, wire, None)
+}
+
+fn send_signed_wire(rpc_url: &str, wire: &[u8], local_sig: Option<String>) -> Result<String, ChainError> {
+    let response = rpc_raw_call(
         rpc_url,
         "sendTransaction",
-        json!([b64, {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}]),
-    )?
-    .as_str()
-    .ok_or("sendTransaction non-string")?
-    .to_string();
+        json!([BASE64.encode(wire), {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}]),
+    );
+    // For v0 execution we know the signature even if the send response was lost.
+    let sig = match local_sig {
+        Some(sig) => sig,
+        None => response.map_err(ChainError::Rpc)?.as_str()
+            .ok_or_else(|| ChainError::Rpc("sendTransaction non-string".into()))?.to_string(),
+    };
+    poll_wire_confirmation(sig, Duration::from_secs(90), Duration::from_millis(500), |sig| {
+        rpc_raw_call(rpc_url, "getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))
+    })
+}
+
+fn poll_wire_confirmation(
+    sig: String,
+    timeout: Duration,
+    interval: Duration,
+    mut status: impl FnMut(&str) -> Result<Value, String>,
+) -> Result<String, ChainError> {
     let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(90) {
-        let st = rpc_raw_call(
-            rpc_url,
-            "getSignatureStatuses",
-            json!([[sig], {"searchTransactionHistory": true}]),
-        )?;
-        if let Some(item) = st.pointer("/value/0").filter(|v| !v.is_null()) {
-            if let Some(err) = item.get("err").filter(|v| !v.is_null()) {
-                return Err(format!("tx {sig} failed on-chain: {err}"));
-            }
-            let conf = item
-                .get("confirmationStatus")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if conf == "confirmed" || conf == "finalized" {
-                return Ok(sig);
+    while start.elapsed() < timeout {
+        if let Ok(st) = status(&sig) {
+            if let Some(item) = st.pointer("/value/0") {
+                if matches!(item.get("confirmationStatus").and_then(Value::as_str), Some("confirmed" | "finalized")) {
+                    match item.get("err") {
+                        Some(Value::Null) => return Ok(sig),
+                        Some(err) => return Err(ChainError::TransactionFailed {
+                            message: format!("tx {sig} failed on-chain: {err}"),
+                            logs: String::new(),
+                        }),
+                        None => {}
+                    }
+                }
             }
         }
-        thread::sleep(Duration::from_millis(500));
+        thread::sleep(interval);
     }
-    Err(format!("confirmation timeout for {sig}"))
+    Err(ChainError::ConfirmTimeout(timeout.as_secs(), sig))
+}
+
+fn stage_failure(
+    operation: &str,
+    err: ChainError,
+    stage: &Address,
+    cleanup: impl FnOnce() -> Result<(), ChainError>,
+) -> (u16, Value) {
+    let terminal = matches!(&err, ChainError::TransactionFailed { .. } | ChainError::Signing(_));
+    let (code, mut body) = dispatch_error(operation, err);
+    body["stage_pda"] = json!(stage.to_string());
+    body["stage_status"] = if terminal {
+        match cleanup() {
+            Ok(()) => json!("closed"),
+            Err(e) => {
+                body["cleanup_error"] = json!(e.to_string());
+                json!("cleanup_unconfirmed")
+            }
+        }
+    } else {
+        json!("retained_for_reconciliation")
+    };
+    (code, body)
 }
 
 fn send_v0_and_confirm(
@@ -1525,20 +1638,24 @@ fn send_v0_and_confirm(
     payer: &Keypair,
     signers: &[&Keypair],
     alts: &[AddressLookupTableAccount],
-) -> Result<String, String> {
-    let bh = get_latest_blockhash(rpc_url)?;
-    let msg = V0Message::try_compile(&payer.pubkey(), ixs, alts, bh)
-        .map_err(|e| format!("v0 message compile: {e}"))?;
-    let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), signers)
-        .map_err(|e| format!("v0 tx sign: {e}"))?;
-    let wire = bincode::serialize(&tx).map_err(|e| format!("v0 serialize: {e}"))?;
-    if wire.len() > 1_232 {
-        return Err(format!(
-            "v0 tx size {} B exceeds 1,232 B Solana MTU",
-            wire.len()
-        ));
-    }
-    send_raw_wire_and_confirm(rpc_url, &wire)
+) -> Result<String, ChainError> {
+    let prepare = || -> Result<_, String> {
+        let bh = get_latest_blockhash(rpc_url)?;
+        let msg = V0Message::try_compile(&payer.pubkey(), ixs, alts, bh)
+            .map_err(|e| format!("v0 message compile: {e}"))?;
+        let tx = VersionedTransaction::try_new(VersionedMessage::V0(msg), signers)
+            .map_err(|e| format!("v0 tx sign: {e}"))?;
+        let wire = bincode::serialize(&tx).map_err(|e| format!("v0 serialize: {e}"))?;
+        if wire.len() > 1_232 {
+            return Err(format!(
+                "v0 tx size {} B exceeds 1,232 B Solana MTU",
+                wire.len()
+            ));
+        }
+        Ok((wire, tx.signatures[0].to_string()))
+    };
+    let (wire, sig) = prepare().map_err(ChainError::Signing)?;
+    send_signed_wire(rpc_url, &wire, Some(sig))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -3552,15 +3669,16 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             json!({"error": format!("coreceipt_proof host verification failed: {e:?}")}),
         );
     }
-    let spent_nfs_from_proof = vec![sp.nf0, sp.nf1];
+    let spent_nfs_from_proof = [sp.nf0, sp.nf1];
     let _ = pool_depth;
 
-    // Locate or verify pre-committed `order_leaf_idx` (or commit verified `cm_out0` from the
-    // maker's verified `Pool5Spend` proof strictly under Dark CoW mode!).
-    let opt_order_leaf_idx = body
-        .get("order_leaf_idx")
-        .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-        .map(|v| v as u32);
+    let opt_order_leaf_idx = match body.get("order_leaf_idx") {
+        None => None,
+        Some(v) => match v.as_u64().or_else(|| v.as_str()?.parse().ok()).and_then(|i| u32::try_from(i).ok()) {
+            Some(index) => Some(index),
+            None => return (400, json!({"error": "invalid order_leaf_idx"})),
+        },
+    };
 
     // LIVE DARK-COW NETTING ROUTE:
     // When `allow_dark_cow_netting: true` (or `settlement_mode` requests dark CoW), attempt
@@ -3568,16 +3686,33 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     // orders BEFORE touching any public AMM!
     if allow_dark_cow || settlement_mode == "dark_cow_queue" || settlement_mode == "dark_cow_netting" {
         let mut st = state.lock().unwrap();
-        // Re-check nullifiers under lock after host proof verification (including resting dark CoW book).
-        if st.spent_nullifiers.contains(&sp.nf0)
-            || st.spent_nullifiers.contains(&sp.nf1)
-            || st.dark_cow_book.iter().any(|p| {
-                p.spent_nfs_from_proof.contains(&sp.nf0)
-                    || p.spent_nfs_from_proof.contains(&sp.nf1)
-            })
-        {
-            return (409, json!({"error": "coreceipt_proof nullifier already spent or reserved"}));
+        let now_slot = if st.probe_l1_nullifiers_onchain {
+            match st.rpc.get_slot() {
+                Ok(slot) => slot,
+                Err(e) => return (502, json!({"error": format!("cannot check Dark CoW expiry: {e}")})),
+            }
+        } else {
+            // Only the offline fixture disables chain probes.
+            1
+        };
+        st.dark_cow_book.retain(|p| p.terms.expiry_slot >= now_slot);
+        let my_floor = match terms.min_buy_for_fill(terms.total_sell, now_slot) {
+            Ok(floor) => floor,
+            Err(e) => return (400, json!({"error": format!("Dark CoW order ineligible: {e:?}")})),
+        };
+        if st.dark_cow_book.iter().any(|p| {
+            p.order_id == expected_order_cm || p.spent_nfs_from_proof.contains(&sp.nf0)
+                || p.spent_nfs_from_proof.contains(&sp.nf1)
+        }) {
+            return (409, json!({"error": "order or funding nullifier already reserved"}));
         }
+        let my_fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(&terms.app_tag(), &fill_secret);
+        let my_nf = match dark_order_binding(
+            &st, &expected_order_cm, opt_order_leaf_idx, spent_nfs_from_proof, &my_fk, &pool_scope,
+        ) {
+            Ok(binding) => binding,
+            Err(e) => return e,
+        };
         let match_pos = st.dark_cow_book.iter().position(|peer| {
             peer.sell_mint == buy_mint.to_bytes()
                 && peer.buy_mint == sell_mint.to_bytes()
@@ -3585,6 +3720,22 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         });
         if let Some(pos) = match_pos {
             let peer = st.dark_cow_book[pos].clone();
+            let peer_floor = match peer.terms.min_buy_for_fill(peer.terms.total_sell, now_slot) {
+                Ok(floor) => floor,
+                Err(e) => return (409, json!({"error": format!("resting order ineligible: {e:?}")})),
+            };
+            let peer_fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(&peer.terms.app_tag(), &peer.fill_secret);
+            let peer_nf = match dark_order_binding(
+                &st, &peer.order_id, peer.order_leaf_idx, peer.spent_nfs_from_proof, &peer_fk, &pool_scope,
+            ) {
+                Ok(binding) => binding,
+                Err(e) => {
+                    if e.0 != 502 {
+                        st.dark_cow_book.remove(pos);
+                    }
+                    return e;
+                }
+            };
             // Dimensionally consistent Dark CoW clearing:
             // `good` = incoming maker's `sell_mint` (`terms.total_sell`),
             // `quote` = incoming maker's `buy_mint` (`peer.terms.total_sell`).
@@ -3592,10 +3743,10 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             let my_lots = u16::try_from(terms.total_sell / lot_size)
                 .unwrap_or(u16::MAX)
                 .max(1);
-            let peer_lots = u16::try_from(peer.terms.end_min_buy.div_ceil(lot_size))
+            let peer_lots = u16::try_from(peer_floor.div_ceil(lot_size))
                 .unwrap_or(u16::MAX)
                 .max(1);
-            let my_min_quote_per_lot = terms.end_min_buy.div_ceil(u64::from(my_lots));
+            let my_min_quote_per_lot = my_floor.div_ceil(u64::from(my_lots));
             let peer_max_quote_per_lot = peer.terms.total_sell / u64::from(peer_lots);
             if peer_max_quote_per_lot >= my_min_quote_per_lot {
                 let midpoint_price = my_min_quote_per_lot
@@ -3639,31 +3790,18 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                     let netted_buy = cow_outcome.per_order[0]
                         .netted_quote_amount
                         .min(peer.terms.total_sell);
-                    if netted_sell > 0
-                        && netted_buy >= terms.end_min_buy
-                        && netted_sell >= peer.terms.end_min_buy
+                    // No remainder notes exist on this route. Only consume complete orders.
+                    if netted_sell == terms.total_sell && netted_buy == peer.terms.total_sell
+                        && netted_buy >= my_floor && netted_sell >= peer_floor
                     {
-                        let my_fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(
-                            &terms.app_tag(),
-                            &fill_secret,
-                        );
-                        let my_leaf = opt_order_leaf_idx.unwrap_or(st.tree.len());
-                        let my_nf = pool5_nullifier(
-                            &my_fk,
-                            &expected_order_cm,
-                            u64::from(my_leaf),
-                            &pool_scope,
-                        );
-                        let peer_fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(
-                            &peer.terms.app_tag(),
-                            &peer.fill_secret,
-                        );
-                        let peer_nf = pool5_nullifier(
-                            &peer_fk,
-                            &peer.order_note.commitment(),
-                            u64::from(peer.order_leaf_idx),
-                            &pool_scope,
-                        );
+                        // Nullifier probes and clearing can span several slots.
+                        if st.probe_l1_nullifiers_onchain {
+                            match st.rpc.get_slot() {
+                                Ok(slot) if slot >= now_slot && slot <= terms.expiry_slot.min(peer.terms.expiry_slot) => {}
+                                Ok(_) => return (409, json!({"error": "Dark CoW slot changed outside clearing window"})),
+                                Err(e) => return (502, json!({"error": format!("recheck clearing slot: {e}")})),
+                            }
+                        }
                         let my_proceeds = terms.buy_proceeds_note(netted_buy, &fill_secret, &my_nf);
                         let peer_proceeds =
                             peer.terms
@@ -3702,19 +3840,19 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                             )?;
                             let m1_b64 = BASE64.encode(&m1);
                             let m2_b64 = BASE64.encode(&m2);
-                            // Netting settles inside the daemon: every input and order note it
-                            // consumes is a `DRGPOOL5` note that `DRGPOOL5` never sees spent.
+                            // Only actual deposited notes are cross-layer spends.
                             for nf_item in spent_nfs_from_proof
                                 .iter()
                                 .chain(peer.spent_nfs_from_proof.iter())
-                                .chain([my_nf, peer_nf].iter())
+                                .chain(opt_order_leaf_idx.map(|_| &my_nf))
+                                .chain(peer.order_leaf_idx.map(|_| &peer_nf))
                             {
                                 st.mark_cross_layer_l1_spent(*nf_item, "dark_cow_netting");
                             }
                             st.ledger.spine_drgdisc2_memos_b64.push(m1_b64.clone());
                             st.ledger.spine_drgdisc2_memos_b64.push(m2_b64.clone());
-                            st.dark_cow_book.remove(pos);
                             st.save_ledger()?;
+                            st.dark_cow_book.remove(pos);
                             Ok((my_idx, peer_idx, m1_b64, m2_b64))
                         })();
                         match commit_res {
@@ -3748,15 +3886,13 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             }
         }
         if settlement_mode == "dark_cow_queue" || settlement_mode == "dark_cow_netting" {
-            let leaf_idx = opt_order_leaf_idx.unwrap_or(st.tree.len());
             st.dark_cow_book.push(RestingDarkCoWOrder {
                 order_id: expected_order_cm,
                 sell_mint: sell_mint.to_bytes(),
                 buy_mint: buy_mint.to_bytes(),
                 terms,
                 fill_secret,
-                order_note,
-                order_leaf_idx: leaf_idx,
+                order_leaf_idx: opt_order_leaf_idx,
                 desc,
                 spent_nfs_from_proof,
             });
@@ -3764,6 +3900,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
                 200,
                 json!({
                     "settlement_route": "dark_cow_queued",
+                    "order_source": if opt_order_leaf_idx.is_some() { "pool5_l1" } else { "immediate_spend_output" },
                     "order_id": hex_encode(&expected_order_cm),
                     "resting_orders": st.dark_cow_book.len(),
                 }),
@@ -3911,6 +4048,11 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     };
     let fill_vk_pda = Address::from_str(&fill_vk_pda_str).unwrap();
     let (fill_vk_payload, _) = coreceipt_fill_d12_vk();
+    let alt_key = Address::from_str(&cfg_clone.alt_address).unwrap();
+    let alt_account = match load_alt_account(&rpc, &alt_key) {
+        Ok(a) => a,
+        Err(e) => return (502, json!({"error": format!("load ALT: {e}")})),
+    };
     let rpc_url = cfg_clone.rpc_url.clone();
     let stage_pda = match stage_and_crank_proof_devnet(
         &rpc_url,
@@ -3981,24 +4123,28 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         Some((&solver_buy_tok, &tok_prog)),
     ) {
         Some(v) => v,
-        None => return (500, json!({"error": "failed to build atomic flash fill instructions"})),
+        None => return stage_failure("atomic flash-swap", ChainError::Signing("build fill instructions".into()), &stage_pda, || {
+            rpc.send_and_confirm(
+                &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
+                &relayer_copy, &[&relayer_copy],
+            ).map(|_| ())
+        }),
     };
     ixs.extend(flash_ixs);
 
-    let alt_key = Address::from_str(&cfg_clone.alt_address).unwrap();
-    let alt_account = match load_alt_account(&rpc, &alt_key) {
-        Ok(a) => a,
-        Err(e) => return (502, json!({"error": format!("load ALT: {e}")})),
-    };
     let sig = match send_v0_and_confirm(&rpc_url, &ixs, &relayer_copy, &[&relayer_copy], &[alt_account]) {
         Ok(s) => s,
         Err(e) => {
-            let _ = rpc.send_and_confirm(
-                &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
-                &relayer_copy,
-                &[&relayer_copy],
-            );
-            return (502, json!({"error": format!("atomic flash-swap v0 tx failed: {e}")}));
+            let failed = stage_failure("atomic flash-swap v0 tx", e, &stage_pda, || {
+                rpc.send_and_confirm(
+                    &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
+                    &relayer_copy, &[&relayer_copy],
+                ).map(|_| ())
+            });
+            if failed.1["stage_status"] == "retained_for_reconciliation" {
+                state.lock().unwrap().quarantine(failed.1.clone());
+            }
+            return failed;
         }
     };
 
@@ -4216,18 +4362,25 @@ fn parse_relay_request(
     Ok((req, pair))
 }
 
-/// Check a relayed JoinSplit against daemon policy and state before any gas is spent: pinned
-/// depth and tier, discovery placement policy, pool scope, the
-/// origin tree of both inputs, nullifier freshness on every layer, the relayer binding, the host
-/// proof, and mandatory `Qrom128` Proof-of-Innocence for both inputs against that tree's current
-/// association roots. Returns the input tree.
-fn verify_joinsplit_request(
+/// Copy just the policy and public commitments needed for expensive host verification.
+struct JoinSplitContext {
+    input_tree: LeafTree,
+    pool_scope: [u8; 32],
+    relayer: [u8; 32],
+    min_tier: SolanaSecurityTier,
+    roots: ([u8; 32], [u8; 32]),
+    poi_depth: usize,
+}
+
+fn joinsplit_context(
     st: &DaemonState,
     req: &JoinSplitRequest,
-    body: &Value,
     settlement: JoinSplitSettlement,
-) -> Result<LeafTree, (u16, Value)> {
+) -> Result<JoinSplitContext, (u16, Value)> {
     let stmt = &req.stmt;
+    if let Some(reason) = &st.reconciliation {
+        return Err((503, reason.clone()));
+    }
     let output_tree = settlement.output_tree();
     if req.depth != st.cfg.pool_depth {
         return Err((
@@ -4254,15 +4407,53 @@ fn verify_joinsplit_request(
     let input_tree = st
         .joinsplit_input_tree(&stmt.pool_root, settlement, req.declared_input_tree)
         .map_err(|e| (400, json!({"error": e})))?;
+    st.check_local_inputs_unspent([stmt.nf0, stmt.nf1])?;
+    Ok(JoinSplitContext {
+        input_tree,
+        pool_scope,
+        relayer: st.relayer.pubkey().to_bytes(),
+        min_tier: st.min_tier,
+        roots: st.association_roots_of(input_tree),
+        poi_depth: st.cfg.poi_depth,
+    })
+}
+
+/// Recheck under the settlement lock. A newly sanctioned leaf must invalidate even a
+/// mathematically valid PoI prepared while the association roots were different.
+fn recheck_joinsplit(
+    st: &DaemonState,
+    req: &JoinSplitRequest,
+    settlement: JoinSplitSettlement,
+    verified: &JoinSplitContext,
+) -> Result<LeafTree, (u16, Value)> {
+    let current = joinsplit_context(st, req, settlement)?;
+    if current.input_tree != verified.input_tree || current.roots != verified.roots
+        || current.min_tier.tag() != verified.min_tier.tag() || current.relayer != verified.relayer
+        || current.poi_depth != verified.poi_depth
+    {
+        return Err((409, json!({"error": "JoinSplit policy or roots changed during verification"})));
+    }
+    let stmt = &req.stmt;
+    let input_tree = current.input_tree;
     st.check_inputs_unspent(
         [stmt.nf0, stmt.nf1],
         input_tree,
         settlement == JoinSplitSettlement::DirectL1,
     )?;
 
+    Ok(input_tree)
+}
+
+fn verify_joinsplit_request(
+    ctx: &JoinSplitContext,
+    req: &JoinSplitRequest,
+    body: &Value,
+) -> Result<(), (u16, Value)> {
+    let stmt = &req.stmt;
+    let pool_scope = ctx.pool_scope;
     let relayer_terms = Pool5JoinSplitRelayerTerms {
         recipient: req.recipient,
-        relayer: st.relayer.pubkey().to_bytes(),
+        relayer: ctx.relayer,
         relayer_fee: stmt.relayer_fee,
         public_withdraw_amount: stmt.public_withdraw_amount,
         target_chain_scope: req.target_chain_scope.unwrap_or(pool_scope),
@@ -4271,7 +4462,7 @@ fn verify_joinsplit_request(
     if relayer_terms.binding() != stmt.relayer_recipient_binding {
         return Err((400, json!({"error": "relayer_recipient_binding mismatch"})));
     }
-    if let Err(e) = verify_pool5_joinsplit(req.depth, stmt, &relayer_terms, st.min_tier, &req.proved) {
+    if let Err(e) = verify_pool5_joinsplit(req.depth, stmt, &relayer_terms, ctx.min_tier, &req.proved) {
         return Err((400, json!({"error": format!("Pool5JoinSplit host verification failed: {e:?}")})));
     }
 
@@ -4297,14 +4488,14 @@ fn verify_joinsplit_request(
         }
     };
     let expected_links = [stmt.poi_link_commit0, stmt.poi_link_commit1];
-    let (expected_clean_root, expected_bad_root) = st.association_roots_of(input_tree);
+    let (expected_clean_root, expected_bad_root) = ctx.roots;
     for (idx, item) in arr.iter().enumerate() {
         let p_depth = item
             .get("depth")
             .and_then(Value::as_u64)
-            .unwrap_or(st.cfg.poi_depth as u64) as usize;
-        if p_depth != st.cfg.poi_depth {
-            return Err((400, json!({"error": format!("PoI #{idx} depth {p_depth} != poi_depth {}", st.cfg.poi_depth)})));
+            .unwrap_or(ctx.poi_depth as u64) as usize;
+        if p_depth != ctx.poi_depth {
+            return Err((400, json!({"error": format!("PoI #{idx} depth {p_depth} != poi_depth {}", ctx.poi_depth)})));
         }
         let profile_str = item.get("profile").and_then(Value::as_str).unwrap_or("");
         if profile_str != "Qrom128" {
@@ -4366,7 +4557,21 @@ fn verify_joinsplit_request(
             return Err((400, json!({"error": format!("PoI #{idx} verification failed: {e:?}")})));
         }
     }
-    Ok(input_tree)
+    Ok(())
+}
+
+fn verify_before_settlement<'a>(
+    state: &'a Arc<Mutex<DaemonState>>,
+    req: &JoinSplitRequest,
+    body: &Value,
+    settlement: JoinSplitSettlement,
+) -> Result<(std::sync::MutexGuard<'a, DaemonState>, LeafTree), (u16, Value)> {
+    let ctx = joinsplit_context(&state.lock().unwrap(), req, settlement)?;
+    verify_joinsplit_request(&ctx, req, body)?;
+    let st = state.lock().unwrap();
+    let input_tree = recheck_joinsplit(&st, req, settlement, &ctx)?;
+    Ok((st, input_tree))
+
 }
 
 /// The two `SpineObject` lanes of a Layerless Spine JoinSplit. Lane 0 commits `nf0` and moves the
@@ -4520,12 +4725,11 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         Ok(parsed) => parsed,
         Err(e) => return e,
     };
-    let mut st = state.lock().unwrap();
-    let input_tree = match verify_joinsplit_request(&st, &req, body, settlement) {
+    let (mut st, input_tree) = match verify_before_settlement(state, &req, body, settlement) {
         Ok(t) => t,
         Err(e) => return e,
     };
-    let JoinSplitRequest { tier, stmt, proved, memo_hash, recipient, .. } = req;
+    let JoinSplitRequest { tier, ref stmt, ref proved, memo_hash, recipient, .. } = req;
 
     // Settle on LIVE Solana Devnet!
     let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
@@ -4556,6 +4760,12 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         let js_vk_pda = Address::from_str(&js_vk_pda_str).unwrap();
         let (js_vk_payload, _) = pool5_joinsplit_vk(POOL_DEPTH).unwrap();
         let rpc_url = st.cfg.rpc_url.clone();
+        let verified = match joinsplit_context(&st, &req, settlement) {
+            Ok(context) => context,
+            Err(response) => return response,
+        };
+        // Staging uses a fresh salt and makes no ledger or nullifier changes.
+        drop(st);
         let stage_pda = match stage_and_crank_proof_devnet(
             &rpc_url,
             &verifier_id,
@@ -4570,6 +4780,17 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             Ok(s) => s,
             Err(e) => return (502, json!({"error": format!("stage/crank JoinSplit failed: {e}")})),
         };
+        st = state.lock().unwrap();
+        if let Err((status, mut reason)) = recheck_joinsplit(&st, &req, settlement, &verified) {
+            reason["stage_pda"] = json!(stage_pda.to_string());
+            if let Err(e) = st.rpc.send_and_confirm(
+                &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
+                &relayer_copy, &[&relayer_copy],
+            ) {
+                reason["cleanup_error"] = json!(e.to_string());
+            }
+            return (status, reason);
+        }
         let outflow = stmt.public_withdraw_amount.saturating_add(stmt.relayer_fee);
         let (decimals, spl_info) = if outflow > 0 && stmt.pub_asset != [0u8; 32] {
             let asset = if stmt.pub_asset == Address::from_str(&st.cfg.wsol.mint).unwrap().to_bytes() {
@@ -4588,7 +4809,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
         } else {
             (0, None)
         };
-        let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, decimals);
+        let args = ExecutePool5JoinSplitArgs::from_public(stmt, memo_hash, decimals);
         let recip_addr = if recipient == [0u8; 32] {
             relayer_pk
         } else {
@@ -4617,28 +4838,41 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
                 confirmed_logs = r.logs;
                 r.signature
             }
-            Err(e) => return dispatch_error("EXECUTE_POOL5_JOINSPLIT", e),
+            Err(e) => {
+                let failed = stage_failure("EXECUTE_POOL5_JOINSPLIT", e, &stage_pda, || {
+                    st.rpc.send_and_confirm(
+                        &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
+                        &relayer_copy, &[&relayer_copy],
+                    ).map(|_| ())
+                });
+                if failed.1["stage_status"] == "retained_for_reconciliation" {
+                    st.quarantine(failed.1.clone());
+                }
+                return failed;
+            }
         }
     };
 
     if settlement == JoinSplitSettlement::DirectL1 {
         let (pool_addr, _) = pool5_pda(&program_id, &pool_id);
         let checked = (|| -> Result<(), String> {
-            if confirmed_joinsplit_event(&confirmed_logs, &program_id, st.tree.len(), &stmt, &memo_hash)? {
+            if confirmed_joinsplit_event(&confirmed_logs, &program_id, st.tree.len(), stmt, &memo_hash)? {
                 return Ok(());
             }
             let raw = st.rpc.get_account_data(&pool_addr)
                 .map_err(|e| format!("read confirmed DRGPOOL5: {e}"))?
                 .ok_or("confirmed DRGPOOL5 missing")?;
             let pool = Pool5State::load(raw.as_slice()).ok_or("invalid DRGPOOL5 state")?;
-            check_l1_pair_placement(&st.tree, &stmt, &pool)
+            check_l1_pair_placement(&st.tree, stmt, &pool)
         })();
         if let Err(e) = checked {
-            return mirror_error(502, Some(&tx_sig), format!("cannot verify JoinSplit placement: {e}"));
+            let failed = mirror_error(502, Some(&tx_sig), format!("cannot verify JoinSplit placement: {e}"));
+            st.quarantine(failed.1.clone());
+            return failed;
         }
     }
 
-    publish_confirmed_joinsplit(&mut st, settlement, input_tree, &stmt, pair, &tx_sig)
+    publish_confirmed_joinsplit(&mut st, settlement, input_tree, stmt, pair, &tx_sig)
 }
 
 /// Both routes have already verified PoI and confirmed the transaction.
@@ -4654,7 +4888,11 @@ fn publish_confirmed_joinsplit(
     let (out0_idx, out1_idx, output_root) =
         match st.commit_joinsplit_outputs(settlement, input_tree, stmt, pair, tx_sig) {
             Ok(v) => v,
-            Err(e) => return mirror_error(500, Some(tx_sig), format!("post-settlement mirror commit/persist failed: {e}")),
+            Err(e) => {
+                let failed = mirror_error(500, Some(tx_sig), format!("post-settlement mirror commit/persist failed: {e}"));
+                st.quarantine(failed.1.clone());
+                return failed;
+            }
         };
     (
         200,
@@ -4828,7 +5066,12 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         escrow_usdc_amount: terms.total_sell,
     };
 
-    let mut st = state.lock().unwrap();
+    // The lock settles inside the daemon, so it is verified as a spine settlement: outputs to the
+    // spine tree, inputs from either tree.
+    let (mut st, input_tree) = match verify_before_settlement(state, &funding, funding_body, JoinSplitSettlement::LayerlessSpine) {
+        Ok(t) => t,
+        Err(e) => return e,
+    };
     let asset = match st.asset_cfg(asset_key) {
         Ok(a) => a.clone(),
         Err(e) => return (400, json!({"error": e})),
@@ -4840,12 +5083,6 @@ fn handle_fiat_escrow(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     if st.fiat_escrow_pos(&escrow_id).is_some() {
         return (409, json!({"error": "fiat escrow already registered"}));
     }
-    // The lock settles inside the daemon, so it is verified as a spine settlement: outputs to the
-    // spine tree, inputs from either tree.
-    let input_tree = match verify_joinsplit_request(&st, &funding, funding_body, JoinSplitSettlement::LayerlessSpine) {
-        Ok(t) => t,
-        Err(e) => return e,
-    };
     let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
     let committee_digest = st.pqtlsn_committee.committee.digest();
     let fk = dreggference_wire::coreceipt_flash::coreceipt_fill_key(&terms.app_tag(), &fill_secret);
@@ -5632,6 +5869,99 @@ fn derive_wibe_escrow_spend_key(claim_seed: &[u8; 32], gate_id: &[u8; 32]) -> [u
     out
 }
 
+/// Stage both deposit variants under one lock. Persist the encrypted candidate
+/// before broadcasting so even a lost RPC response leaves a recoverable opening.
+/// A pending file requires reconciliation, never blind replay.
+fn commit_wibe_deposit(
+    st: &mut DaemonState,
+    snapshot: MirrorSnapshot,
+    note: DrgPool5Note,
+    asset_key: &str,
+    asset: &AssetConfig,
+    kind: &str,
+) -> Result<(Option<String>, [u8; 32]), (u16, Value)> {
+    if let Some(reason) = st.reconciliation.clone() {
+        st.restore_mirror(snapshot);
+        return Err((503, reason));
+    }
+    let (_, root) = match st.record_leaf(note.commitment()) {
+        Ok(value) => value,
+        Err(e) => {
+            st.restore_mirror(snapshot);
+            return Err(mirror_error(500, None, e));
+        }
+    };
+    let dir = st.state_dir.clone();
+    let finish = || {
+        fs::remove_file(dir.join(PENDING_DEPOSIT)).map_err(|e| e.to_string())?;
+        sync_directory(&dir)
+    };
+    let tx_sig = if st.submit_wibe_onchain {
+        if let Err(e) = write_recovery_file(&dir, PENDING_DEPOSIT, &st.ledger) {
+            st.restore_mirror(snapshot);
+            return Err(mirror_error(500, None, e));
+        }
+        let mint = Address::from_str(&asset.mint).unwrap();
+        let amount = note.amount;
+        let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
+        let pool_id = hex_decode_fixed::<32>(&st.cfg.pool_id_hex).unwrap();
+        let tok_prog = Address::from_str(&asset.token_program).unwrap();
+        let relayer_pk = st.relayer.pubkey();
+        let relayer_ata = derive_ata(&relayer_pk, &mint, &tok_prog);
+        let mut ixs = Vec::new();
+        if asset_key.eq_ignore_ascii_case("usdc") {
+            if let Ok(ix) = spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
+                ixs.push(ix);
+            }
+        }
+        ixs.push(ix_compute_unit_limit(400_000));
+        ixs.push(ix_deposit_pool5_note(
+            &program_id,
+            &relayer_pk,
+            &pool_id,
+            &DepositPool5NoteArgs {
+                note,
+                decimals: asset.decimals,
+            },
+            Some((&relayer_ata, &tok_prog)),
+        ));
+        let relayer_copy = st.relayer.insecure_clone();
+        match st.rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
+            Ok(receipt) => {
+                st.record_tx(&receipt.signature, kind);
+                Some(receipt.signature)
+            }
+            Err(e) => {
+                let terminal = matches!(&e, ChainError::TransactionFailed { .. } | ChainError::Signing(_));
+                let response = dispatch_error(kind, e);
+                st.restore_mirror(snapshot);
+                if !terminal || finish().is_err() {
+                    st.quarantine(response.1.clone());
+                }
+                return Err(response);
+            }
+        }
+    } else {
+        None
+    };
+    if let Err(e) = st.save_ledger() {
+        st.restore_mirror(snapshot);
+        let response = mirror_error(500, tx_sig.as_deref(), format!("persist {kind}: {e}"));
+        if tx_sig.is_some() {
+            st.quarantine(response.1.clone());
+        }
+        return Err(response);
+    }
+    if tx_sig.is_some() {
+        if let Err(e) = finish() {
+            let response = mirror_error(500, tx_sig.as_deref(), format!("clear deposit journal: {e}"));
+            st.quarantine(response.1.clone());
+            return Err(response);
+        }
+    }
+    Ok((tx_sig, root))
+}
+
 /// `POST /v1/wibe/deposit`: pre-onboarding shielded `DRGPOOL5` escrow locked to a `DRGWIBE1`
 /// `gate_id` (`64 B` L1 footprint: `note_cm(32) || wibe_memo_hash(32)`), OR automatic `0`-cohort
 /// `2,126 B` `DRGDISC2` graduation if `gate_id` already published a verified [`PrfDirectoryEntry`].
@@ -5665,20 +5995,21 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         .map(ToString::to_string);
 
     // Optional attached `DRGRABE1` multi-slot policy envelope (`<= 4,096 B`) stored alongside sync memos.
-    let mut attached_rabe1: Option<(String, usize, usize)> = None;
-    if let Some(rabe_b64) = body.get("rabe1_memo_b64").and_then(Value::as_str) {
-        let raw = match BASE64.decode(rabe_b64) {
-            Ok(b) => b,
-            Err(e) => return (400, json!({"error": format!("invalid rabe1_memo_b64: {e}")})),
-        };
-        let env = match AuthmeshRabe1Envelope::decode(&raw) {
-            Ok(e) => e,
-            Err(e) => return (400, json!({"error": format!("invalid DRGRABE1 envelope: {e:?}")})),
-        };
-        attached_rabe1 = Some((rabe_b64.to_string(), env.slots.len(), raw.len()));
-    }
+    let attached_rabe1 = if body.get("rabe1_memo_b64").is_some() {
+        match parse_rabe_memo(body) {
+            Ok(memo) => Some(memo),
+            Err(response) => return response,
+        }
+    } else {
+        None
+    };
 
     let mut st = state.lock().unwrap();
+    if let Some(memo) = &attached_rabe1 {
+        if let Err(response) = memo.admit(&st.ledger) {
+            return response;
+        }
+    }
     let asset = match st.asset_cfg(asset_key) {
         Ok(a) => a.clone(),
         Err(e) => return (400, json!({"error": e})),
@@ -5696,48 +6027,8 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
             OsRng.fill_bytes(&mut salt);
             let note = DrgPool5Note::standard(mint.to_bytes(), amount, owner_root, salt);
 
-            let tx_sig = if st.submit_wibe_onchain {
-                let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
-                let pool_id = hex_decode_fixed::<32>(&st.cfg.pool_id_hex).unwrap();
-                let tok_prog = Address::from_str(&asset.token_program).unwrap();
-                let relayer_pk = st.relayer.pubkey();
-                let relayer_ata = derive_ata(&relayer_pk, &mint, &tok_prog);
-                let mut ixs = Vec::new();
-                if asset_key.eq_ignore_ascii_case("usdc") {
-                    if let Ok(ix) = spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
-                        ixs.push(ix);
-                    }
-                }
-                ixs.push(ix_compute_unit_limit(400_000));
-                ixs.push(ix_deposit_pool5_note(
-                    &program_id,
-                    &relayer_pk,
-                    &pool_id,
-                    &DepositPool5NoteArgs {
-                        note,
-                        decimals: asset.decimals,
-                    },
-                    Some((&relayer_ata, &tok_prog)),
-                ));
-                let relayer_copy = st.relayer.insecure_clone();
-                match st.rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
-                    Ok(r) => {
-                        st.record_tx(&r.signature, "wibe_graduated_drgdisc2");
-                        Some(r.signature)
-                    }
-                    Err(e) => {
-                        return dispatch_error("Devnet graduated deposit", e);
-                    }
-                }
-            } else {
-                None
-            };
-
             let cm = note.commitment();
-            let (leaf_idx, pool_root) = match st.record_leaf(cm) {
-                Ok(v) => v,
-                Err(e) => return mirror_error(500, tx_sig.as_deref(), e),
-            };
+            let leaf_idx = st.tree.len();
             let mut memo_seed = [0u8; 32];
             OsRng.fill_bytes(&mut memo_seed);
             let env_bytes = match seal_pool5_discovery_memo_scoped(
@@ -5750,16 +6041,20 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
                 &memo_seed,
             ) {
                 Ok(b) => b,
-                Err(e) => return mirror_error(500, tx_sig.as_deref(), format!("DRGDISC2 seal failed: {e:?}")),
+                Err(e) => return mirror_error(500, None, format!("DRGDISC2 seal failed: {e:?}")),
             };
             let memo_b64 = BASE64.encode(&env_bytes);
+            let snapshot = st.snapshot_mirror();
             st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
-            if let Some((rabe_b64, _, _)) = &attached_rabe1 {
-                st.ledger.drgrabe1_memos_b64.push(rabe_b64.clone());
+            if let Some(memo) = &attached_rabe1 {
+                memo.store(&mut st.ledger);
             }
-            if let Err(e) = st.save_ledger() {
-                return mirror_error(500, tx_sig.as_deref(), format!("failed to persist graduated deposit: {e}"));
-            }
+            let (tx_sig, pool_root) = match commit_wibe_deposit(
+                &mut st, snapshot, note, asset_key, &asset, "wibe_graduated_drgdisc2",
+            ) {
+                Ok(v) => v,
+                Err(response) => return response,
+            };
             return (
                 200,
                 json!({
@@ -5793,46 +6088,8 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     let escrow_owner_root = pool5_owner_root(&pk_escrow, &[0u8; 32]);
     let escrow_note = DrgPool5Note::standard(mint.to_bytes(), amount, escrow_owner_root, salt);
 
-    let tx_sig = if st.submit_wibe_onchain {
-        let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
-        let pool_id = hex_decode_fixed::<32>(&st.cfg.pool_id_hex).unwrap();
-        let tok_prog = Address::from_str(&asset.token_program).unwrap();
-        let relayer_pk = st.relayer.pubkey();
-        let relayer_ata = derive_ata(&relayer_pk, &mint, &tok_prog);
-        let mut ixs = Vec::new();
-        if asset_key.eq_ignore_ascii_case("usdc") {
-            if let Ok(ix) = spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
-                ixs.push(ix);
-            }
-        }
-        ixs.push(ix_compute_unit_limit(400_000));
-        ixs.push(ix_deposit_pool5_note(
-            &program_id,
-            &relayer_pk,
-            &pool_id,
-            &DepositPool5NoteArgs {
-                note: escrow_note,
-                decimals: asset.decimals,
-            },
-            Some((&relayer_ata, &tok_prog)),
-        ));
-        let relayer_copy = st.relayer.insecure_clone();
-        match st.rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
-            Ok(r) => {
-                st.record_tx(&r.signature, "wibe_escrow_deposit");
-                Some(r.signature)
-            }
-            Err(e) => return dispatch_error("Devnet WIBE escrow deposit", e),
-        }
-    } else {
-        None
-    };
-
     let cm = escrow_note.commitment();
-    let (leaf_idx, pool_root) = match st.record_leaf(cm) {
-        Ok(v) => v,
-        Err(e) => return mirror_error(500, tx_sig.as_deref(), e),
-    };
+    let leaf_idx = st.tree.len();
     let expected_escrow_nf = pool5_nullifier(&sk_escrow, &cm, u64::from(leaf_idx), &pool_scope);
 
     let escrow_secret_json = json!({
@@ -5852,7 +6109,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         &secret_bytes,
     ) {
         Ok(c) => c,
-        Err(e) => return mirror_error(500, tx_sig.as_deref(), format!("DRGWIBE1 encrypt failed: {e:?}")),
+        Err(e) => return mirror_error(500, None, format!("DRGWIBE1 encrypt failed: {e:?}")),
     };
     drop(secret_bytes);
     drop(sk_escrow);
@@ -5865,6 +6122,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     let wibe_header_bytes = ct.header_wire_bytes().len();
     let wibe_ct_b64 = BASE64.encode(ct.encode());
 
+    let snapshot = st.snapshot_mirror();
     st.ledger.wibe_escrows.push(WibeEscrowRecord {
         escrow_id_hex: escrow_id_hex.clone(),
         gate_id_hex: gate_id_hex.clone(),
@@ -5880,12 +6138,15 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
         claimed: false,
         claimed_leaf_indices: Vec::new(),
     });
-    if let Some((rabe_b64, _, _)) = &attached_rabe1 {
-        st.ledger.drgrabe1_memos_b64.push(rabe_b64.clone());
+    if let Some(memo) = &attached_rabe1 {
+        memo.store(&mut st.ledger);
     }
-    if let Err(e) = st.save_ledger() {
-        return mirror_error(500, tx_sig.as_deref(), format!("failed to persist WIBE escrow: {e}"));
-    }
+    let (tx_sig, pool_root) = match commit_wibe_deposit(
+        &mut st, snapshot, escrow_note, asset_key, &asset, "wibe_escrow_deposit",
+    ) {
+        Ok(v) => v,
+        Err(response) => return response,
+    };
 
     (
         200,
@@ -5902,7 +6163,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
             "wibe_header_bytes": wibe_header_bytes,
             "wibe_ct_b64": wibe_ct_b64,
             "pool_root": hex_encode(&pool_root),
-            "attached_rabe1": attached_rabe1.map(|(_, s, b)| json!({"slot_count": s, "wire_bytes": b})),
+            "attached_rabe1": attached_rabe1.map(|m| json!({"slot_count": m.slots, "wire_bytes": m.bytes})),
             "tx_signature": tx_sig,
         }),
     )
@@ -6244,6 +6505,45 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 return e;
             }
 
+            let gate_id_bytes = match hex_decode_fixed::<32>(&escrow_rec.gate_id_hex) {
+                Ok(v) => v,
+                Err(_) => return mirror_error(500, None, "corrupt escrow gate_id".into()),
+            };
+            // Construct a valid intro SURB + `NamingRecord` and register directly into `ObliviousDirectory`!
+            let intro_surb_bytes = match st.onion_ingress.setup_client_circuit(1, 1, 1024) {
+                Ok(c) => {
+                    let (env, _) = c.build_affine_surb_envelope(
+                        AffineSurbMode::SingleMac,
+                        1,
+                        ONION_MAX_REPLY_PAYLOAD_LEN,
+                    );
+                    env.to_bytes()
+                }
+                Err(e) => return mirror_error(500, None, format!("build graduation intro SURB failed: {e:?}")),
+            };
+            let lease_era = st.ledger.spine_tip_height.saturating_add(1);
+            let naming_rec = NamingRecord {
+                ek_mlkem1024: ek_1024,
+                pk_prf,
+                onion_intro_surb: intro_surb_bytes,
+                onion_surb_mode: AffineSurbMode::SingleMac,
+                owner_cap_commit: guardian_policy_root,
+                lease_era,
+                record_seq: match st.oblivious_dir.next_wibe_record_seq(&gate_id_bytes) {
+                    Ok(seq) => seq,
+                    Err(e) => return (409, json!({"error": format!("graduation sequence: {e:?}")})),
+                },
+            };
+
+            // Validate registration on a private copy before committing an irreversible sweep.
+            let mut next_dir = st.oblivious_dir.clone();
+            let (dir_slot, dir_root) = match next_dir.register_wibe_graduated(
+                &gate_id_bytes, recipient_owner_root, &naming_rec, expected_escrow_nf,
+            ) {
+                Ok(pair) => pair,
+                Err(e) => return (409, json!({"error": format!("graduation rejected: {e:?}")})),
+            };
+
             // When `submit_wibe_onchain` is true, confirm the actual Layerless Spine transition
             // BEFORE modifying the local mirror (`#4`)!
             let mut onchain_tx_sig: Option<String> = None;
@@ -6264,35 +6564,8 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 }
             }
 
-            let gate_id_bytes = match hex_decode_fixed::<32>(&escrow_rec.gate_id_hex) {
-                Ok(v) => v,
-                Err(_) => return mirror_error(500, onchain_tx_sig.as_deref(), "corrupt escrow gate_id".into()),
-            };
-            // Construct a valid intro SURB + `NamingRecord` and register directly into `ObliviousDirectory`!
-            let intro_surb_bytes = match st.onion_ingress.setup_client_circuit(1, 1, 1024) {
-                Ok(c) => {
-                    let (env, _) = c.build_affine_surb_envelope(
-                        AffineSurbMode::SingleMac,
-                        1,
-                        ONION_MAX_REPLY_PAYLOAD_LEN,
-                    );
-                    env.to_bytes()
-                }
-                Err(e) => return mirror_error(500, onchain_tx_sig.as_deref(), format!("build graduation intro SURB failed: {e:?}")),
-            };
-            let lease_era = st.ledger.spine_tip_height + 1;
-            let naming_rec = NamingRecord {
-                ek_mlkem1024: ek_1024,
-                pk_prf,
-                onion_intro_surb: intro_surb_bytes,
-                onion_surb_mode: AffineSurbMode::SingleMac,
-                owner_cap_commit: guardian_policy_root,
-                lease_era,
-                record_seq: 0,
-            };
-
             let mirror_snap = st.snapshot_mirror();
-            let dir_snap = st.oblivious_dir.clone();
+
 
             // The sweep settles through `ASSERT_SPINE_TIP`, never `DRGPOOL5`, so its outputs belong
             // to the spine tree (also when on-chain submission is disabled: nothing reaches
@@ -6301,15 +6574,6 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 let (idx0, idx1, spine_root) = st.append_discovery_pair(
                     LeafTree::LayerlessSpine, &stmt, pair, onchain_tx_sig.as_deref().unwrap_or_default(),
                 )?;
-                let (dir_slot, dir_root) = st
-                    .oblivious_dir
-                    .register_wibe_graduated(
-                        &gate_id_bytes,
-                        recipient_owner_root,
-                        &naming_rec,
-                        expected_escrow_nf,
-                    )
-                    .map_err(|e| format!("ObliviousDirectory::register_wibe_graduated: {e:?}"))?;
                 st.mark_cross_layer_l1_spent(stmt.nf0, "wibe_sweep_and_graduate");
                 st.mark_cross_layer_l1_spent(stmt.nf1, "wibe_sweep_and_graduate");
                 st.ledger.wibe_escrows[escrow_pos].claimed = true;
@@ -6321,9 +6585,13 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                     ek_1024_b64: BASE64.encode(ek_1024),
                     guardian_policy_root_hex: hex_encode(&guardian_policy_root),
                     escrow_nullifier_hex: hex_encode(&expected_escrow_nf),
+                    intro_surb_b64: BASE64.encode(&naming_rec.onion_intro_surb),
+                    sealed_nonce: next_dir.entry_at_slot(dir_slot)
+                        .ok_or("missing newly registered directory slot")?.sealed_record.nonce,
                     lease_era,
                 });
                 st.save_ledger()?;
+                st.oblivious_dir = next_dir;
                 Ok((idx0, idx1, spine_root, dir_slot, dir_root.root_digest))
             })();
             match commit_res {
@@ -6349,8 +6617,11 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 ),
                 Err(e) => {
                     st.restore_mirror(mirror_snap);
-                    st.oblivious_dir = dir_snap;
-                    mirror_error(500, onchain_tx_sig.as_deref(), format!("atomic sweep_and_graduate failed: {e}"))
+                    let response = mirror_error(500, onchain_tx_sig.as_deref(), format!("atomic sweep_and_graduate failed: {e}"));
+                    if onchain_tx_sig.is_some() {
+                        st.quarantine(response.1.clone());
+                    }
+                    response
                 }
             }
         }
@@ -6361,48 +6632,83 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
     }
 }
 
-/// `POST /v1/rabe/memo`: validate, deduplicate, cap, and store a Zero-PKG `< 4 KB` `DRGRABE1`
-/// multi-slot policy KEM envelope.
-fn handle_rabe_memo(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
+struct RabeMemo<'a> {
+    b64: &'a str,
+    digest: String,
+    policy_id: String,
+    slots: usize,
+    bytes: usize,
+    fallback: bool,
+}
+
+impl RabeMemo<'_> {
+    // Keep the same state lock from admission through persistence, including attached deposits.
+    fn admit(&self, ledger: &PersistedLedger) -> Result<(), (u16, Value)> {
+        if ledger.drgrabe1_digests_hex.contains(&self.digest)
+            || ledger.drgrabe1_memos_b64.iter().any(|b| b == self.b64)
+        {
+            return Err((409, json!({"error": "duplicate DRGRABE1 envelope rejected"})));
+        }
+        if ledger.drgrabe1_memos_b64.len() >= MAX_RABE_MEMOS {
+            return Err((429, json!({"error": format!("DRGRABE1 storage quota reached ({MAX_RABE_MEMOS} envelopes)")})));
+        }
+        Ok(())
+    }
+
+    fn store(&self, ledger: &mut PersistedLedger) {
+        ledger.drgrabe1_memos_b64.push(self.b64.to_owned());
+        ledger.drgrabe1_digests_hex.push(self.digest.clone());
+    }
+}
+
+fn parse_rabe_memo(body: &Value) -> Result<RabeMemo<'_>, (u16, Value)> {
     let b64 = match body.get("rabe1_memo_b64").and_then(Value::as_str) {
         Some(v) => v,
-        None => return (400, json!({"error": "missing rabe1_memo_b64"})),
+        None => return Err((400, json!({"error": "missing rabe1_memo_b64"}))),
     };
     // Reject impossible base64 lengths BEFORE allocation/decoding!
     if b64.is_empty() || b64.len() > MAX_RABE_B64_CHARS {
-        return (
+        return Err((
             413,
             json!({"error": format!("rabe1_memo_b64 length {} exceeds hard cap {MAX_RABE_B64_CHARS}", b64.len())}),
-        );
+        ));
     }
     let raw = match BASE64.decode(b64) {
         Ok(b) => b,
-        Err(e) => return (400, json!({"error": format!("invalid rabe1_memo_b64: {e}")})),
+        Err(e) => return Err((400, json!({"error": format!("invalid rabe1_memo_b64: {e}")}))),
     };
     if raw.len() > 4_096 {
-        return (413, json!({"error": "DRGRABE1 envelope exceeds 4,096 B ceiling"}));
+        return Err((413, json!({"error": "DRGRABE1 envelope exceeds 4,096 B ceiling"})));
     }
     let env = match AuthmeshRabe1Envelope::decode(&raw) {
         Ok(e) => e,
-        Err(e) => return (400, json!({"error": format!("invalid DRGRABE1 envelope: {e:?}")})),
+        Err(e) => return Err((400, json!({"error": format!("invalid DRGRABE1 envelope: {e:?}")}))),
     };
     let mut digest = [0u8; 32];
     turboshake256(&raw, 0x1F, &mut digest);
-    let digest_hex = hex_encode(&digest);
+    Ok(RabeMemo {
+        b64,
+        digest: hex_encode(&digest),
+        policy_id: hex_encode(&env.policy_id),
+        slots: env.slots.len(),
+        bytes: raw.len(),
+        fallback: (env.flags & RABE1_FLAG_HAS_WIBE_FALLBACK) != 0,
+    })
+}
 
+/// `POST /v1/rabe/memo`: validate, deduplicate, cap, and store a Zero-PKG `< 4 KB` `DRGRABE1`
+/// multi-slot policy KEM envelope.
+fn handle_rabe_memo(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
+    let memo = match parse_rabe_memo(body) {
+        Ok(memo) => memo,
+        Err(response) => return response,
+    };
     let mut st = state.lock().unwrap();
-    if st.ledger.drgrabe1_digests_hex.iter().any(|d| d == &digest_hex) {
-        return (409, json!({"error": "duplicate DRGRABE1 envelope rejected"}));
-    }
-    if st.ledger.drgrabe1_memos_b64.len() >= MAX_RABE_MEMOS {
-        return (
-            429,
-            json!({"error": format!("DRGRABE1 storage quota reached ({MAX_RABE_MEMOS} envelopes)")}),
-        );
+    if let Err(response) = memo.admit(&st.ledger) {
+        return response;
     }
     let idx = st.ledger.drgrabe1_memos_b64.len();
-    st.ledger.drgrabe1_memos_b64.push(b64.to_string());
-    st.ledger.drgrabe1_digests_hex.push(digest_hex);
+    memo.store(&mut st.ledger);
     if let Err(e) = st.save_ledger() {
         st.ledger.drgrabe1_memos_b64.pop();
         st.ledger.drgrabe1_digests_hex.pop();
@@ -6414,10 +6720,10 @@ fn handle_rabe_memo(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Valu
             "ok": true,
             "format": "DRGRABE1",
             "index": idx,
-            "policy_id": hex_encode(&env.policy_id),
-            "slot_count": env.slots.len(),
-            "wire_bytes": raw.len(),
-            "has_wibe_fallback": (env.flags & RABE1_FLAG_HAS_WIBE_FALLBACK) != 0,
+            "policy_id": memo.policy_id,
+            "slot_count": memo.slots,
+            "wire_bytes": memo.bytes,
+            "has_wibe_fallback": memo.fallback,
         }),
     )
 }
@@ -7019,6 +7325,13 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if method == "POST" {
+        let blocked = state.lock().unwrap().reconciliation.clone();
+        if let Some(reason) = blocked {
+            write_http_json(&mut stream, 503, &allowed_origin, &reason);
+            return;
+        }
+    }
     let (status, resp) = match (method, path) {
         ("GET", "/health") => (200, json!({"ok": true, "network": "solana-devnet"})),
         ("GET", "/v1/status") => handle_status(&state),
@@ -7165,12 +7478,6 @@ fn rebuild_state_from_ledger(
     let pool_scope = hex_decode_fixed::<32>(&cfg.pool_scope_hex)?;
     let mut oblivious_dir =
         ObliviousDirectory::new(pool_scope, 8, 64).map_err(|e| format!("ObliviousDirectory::new: {e:?}"))?;
-    let dummy_surb_bytes = onion_ingress
-        .setup_client_circuit(1, 1, 1024)
-        .map_err(|e| format!("{e:?}"))?
-        .build_affine_surb_envelope(AffineSurbMode::SingleMac, 1, ONION_MAX_REPLY_PAYLOAD_LEN)
-        .0
-        .to_bytes();
     for g in &ledger.wibe_graduations {
         let gate_id = hex_decode_fixed::<32>(&g.gate_id_hex)?;
         let owner_root = hex_decode_fixed::<32>(&g.owner_root_hex)?;
@@ -7186,14 +7493,16 @@ fn rebuild_state_from_ledger(
         let rec = NamingRecord {
             ek_mlkem1024: ek_1024,
             pk_prf,
-            onion_intro_surb: dummy_surb_bytes.clone(),
+            onion_intro_surb: BASE64.decode(&g.intro_surb_b64)
+                .map_err(|e| format!("corrupt graduation intro SURB: {e}"))?,
             onion_surb_mode: AffineSurbMode::SingleMac,
             owner_cap_commit: guard_root,
             lease_era: g.lease_era,
-            record_seq: 0,
+            record_seq: oblivious_dir.next_wibe_record_seq(&gate_id)
+                .map_err(|e| format!("replay graduation sequence: {e:?}"))?,
         };
         oblivious_dir
-            .register_wibe_graduated(&gate_id, owner_root, &rec, escrow_nf)
+            .replay_wibe_graduated(&gate_id, owner_root, &rec, escrow_nf, g.sealed_nonce)
             .map_err(|e| format!("replay ObliviousDirectory graduation: {e:?}"))?;
     }
 
@@ -7245,6 +7554,7 @@ fn cmd_serve(
     state_dir: &Path,
     relayer_path: &Path,
 ) -> Result<(), String> {
+    require_reconciled(state_dir)?;
     let cfg_raw = fs::read_to_string(state_dir.join("config.json"))
         .map_err(|e| format!("failed to read config.json: {e}"))?;
     let mut cfg: DevnetConfig = serde_json::from_str(&cfg_raw).map_err(|e| e.to_string())?;
@@ -7330,6 +7640,7 @@ fn cmd_serve(
         onion_ingress,
         wibe_cohort,
         dark_cow_book: Vec::new(),
+        reconciliation: None,
         pqtlsn_committee,
         fiat_replay_guard,
         receipt_pickup_cache: BTreeMap::new(),
@@ -7760,7 +8071,7 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let cmd = args.get(1).map(String::as_str).unwrap_or("help");
+    let cmd = args.get(1).map(String::as_str).unwrap_or("");
     let res = match cmd {
         #[cfg(feature = "litesvm-harness")]
         "flappy-local-payout" => flappy_payout::replay(&args),
@@ -7823,10 +8134,15 @@ fn main() {
             eprintln!(
                 "Usage:\n  \
                  dreggfi-devnetd init-devnet --dreggfi-program <ID> --dsig-verifier-program <ID> --col-dispute-program <ID> [--rpc-url ...] [--state-dir ...] [--relayer-keypair ...] [--deployer-keypair ...] [--skip-vk-upload]\n  \
+                 dreggfi-devnetd upload-vks [--state-dir ...] [--relayer-keypair ...] [--only ...]\n  \
                  dreggfi-devnetd serve [--bind 127.0.0.1:47920] [--state-dir ...] [--relayer-keypair ...] [--rpc-url ...]\n  \
                  dreggfi-devnetd smoke [--api http://127.0.0.1:47920]"
             );
-            Ok(())
+            match cmd {
+                "help" | "--help" | "-h" => Ok(()),
+                "" => Err("missing subcommand".to_owned()),
+                _ => Err(format!("unknown subcommand: {cmd}")),
+            }
         }
     };
     if let Err(e) = res {
@@ -7953,6 +8269,7 @@ mod tests {
             onion_ingress: OnionBlindRelayerIngress::new(777),
             wibe_cohort,
             dark_cow_book: Vec::new(),
+            reconciliation: None,
             pqtlsn_committee,
             fiat_replay_guard: PqTlsnFiatSessionReplayGuard::new(),
             receipt_pickup_cache: BTreeMap::new(),
@@ -8302,6 +8619,13 @@ mod tests {
         };
         let mal_out0 = DrgPool5Note::standard(usdc_id, 50_000_000, mallory_owner, [0x92u8; 24]);
         let mal_out1 = DrgPool5Note::standard(usdc_id, 0, mallory_owner, [0x93u8; 24]);
+        let mal_wallet = DreggFiClientWallet::from_webauthn_prf([0xEE; 32], None).unwrap();
+        let [mal_env0, mal_env1] = [0, 1].map(|slot| {
+            seal_dreggfi_joinsplit_memo(
+                &mal_wallet.descriptor(), &pool_scope, &[mal_out0, mal_out1], TREE_LAYERLESS_SPINE, slot,
+            ).unwrap()
+        });
+        let mal_hash = pool5_joinsplit_memo_hash(&[&mal_env0, &mal_env1]);
         let mal_wit = Pool5JoinSplitWitness {
             depth: POOL_DEPTH,
             pool_root: mallory_root,
@@ -8327,7 +8651,7 @@ mod tests {
             ],
             out_note0: mal_out0,
             out_note1: mal_out1,
-            relayer_terms: relayer_terms.clone(),
+            relayer_terms: Pool5JoinSplitRelayerTerms { memo_hash: mal_hash, ..relayer_terms.clone() },
         };
         let (mal_stmt, _, mal_proved) =
             prove_pool5_joinsplit(&mal_wit, SolanaSecurityTier::Standard128).unwrap();
@@ -8365,15 +8689,18 @@ mod tests {
                     },
                     "proof_bytes": BASE64.encode(&mal_proved.proof_bytes),
                 },
-                "memo_hash": hex_encode(&memo_hash),
+                "memo_hash": hex_encode(&mal_hash),
                 "output_tree": "layerless_spine",
-                "drgdisc3_memos": [BASE64.encode(&env0), BASE64.encode(&env1)],
+                "drgdisc3_memos": [BASE64.encode(&mal_env0), BASE64.encode(&mal_env1)],
             }),
         );
         assert_eq!(
             hijack_st, 400,
             "unrelated JoinSplit MUST NOT hijack sweep_and_graduate: {hijack_resp}"
         );
+
+        assert!(hijack_resp["error"].as_str().unwrap().contains("does not consume this escrow_id"),
+            "wrong rejection: {hijack_resp}");
 
         let js_wit = Pool5JoinSplitWitness {
             depth: POOL_DEPTH,
@@ -8508,6 +8835,14 @@ mod tests {
                 .expect("graduated record must be in ObliviousDirectory");
             assert_eq!(owner, bob_owner_root);
             assert_eq!(rec.pk_prf, bob_dir.pk_prf);
+            let mut onion = OnionBlindRelayerIngress::new(777);
+            let rebuilt = rebuild_state_from_ledger(&st.cfg, &st.ledger, &mut onion).unwrap();
+            let (_, replay_owner, replay) = rebuilt.oblivious_dir.lookup_wibe_graduated(&gate_id_bytes).unwrap();
+            assert_eq!(replay_owner, owner);
+            assert_eq!(replay.onion_intro_surb, rec.onion_intro_surb);
+            assert_eq!(replay.record_seq, rec.record_seq);
+            assert_eq!(rebuilt.oblivious_dir.directory_root().root_digest,
+                st.oblivious_dir.directory_root().root_digest);
         }
 
         // 5. Subsequent send to `github:emberian` AUTOMATICALLY graduates to `0`-cohort `2,126 B` scoped `DRGDISC2`!
@@ -8562,6 +8897,21 @@ mod tests {
             &json!({"rabe1_memo_b64": BASE64.encode(&rabe_wire)}),
         );
         assert_eq!(dup_st, 409);
+        let before = state.lock().unwrap().tree.len();
+        for (attached, expected) in [
+            (BASE64.encode(&rabe_wire), 409),
+            ("A".repeat(MAX_RABE_B64_CHARS + 4), 413),
+            (BASE64.encode([0u8; 4097]), 413),
+        ] {
+            for force in [false, true] {
+                let (status, _) = handle_wibe_deposit(&state, &json!({
+                    "condition": github_cond_json, "amount": 1, "force_wibe": force,
+                    "rabe1_memo_b64": attached,
+                }));
+                assert_eq!(status, expected);
+                assert_eq!(state.lock().unwrap().tree.len(), before);
+            }
+        }
         let (big_st, _) = handle_rabe_memo(
             &state,
             &json!({"rabe1_memo_b64": "A".repeat(MAX_RABE_B64_CHARS + 4)}),
@@ -9205,6 +9555,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(q_resp["settlement_route"], json!("dark_cow_queued"));
+        assert_eq!(q_resp["order_source"], "immediate_spend_output");
+        {
+            let st = state.lock().unwrap();
+            let peer = &st.dark_cow_book[0];
+            assert_eq!(dark_order_binding(&st, &peer.order_id, Some(a_idx), peer.spent_nfs_from_proof,
+                &[0; 32], &[0; 32]).unwrap_err().0, 400);
+        }
 
         let bob_terms = ShieldedCoReceiptTerms {
             sell_mint: wsol_id,
@@ -9774,6 +10131,43 @@ mod tests {
     }
 
     #[test]
+    fn pending_deposit_blocks_restart_and_preserves_first_candidate() {
+        let (dir, state) = test_daemon_state();
+        let mut st = state.lock().unwrap();
+        st.record_leaf([1; 32]).unwrap();
+        write_recovery_file(dir.path(), PENDING_DEPOSIT, &st.ledger).unwrap();
+        assert!(require_reconciled(dir.path()).is_err());
+        assert!(write_recovery_file(dir.path(), PENDING_DEPOSIT, &json!({})).is_err());
+        let candidate: PersistedLedger = serde_json::from_slice(&fs::read(dir.path().join(PENDING_DEPOSIT)).unwrap()).unwrap();
+        assert_eq!(candidate.leaves[0].note_cm_hex, hex_encode(&[1; 32]));
+        assert!(load_persisted_ledger_strict(dir.path()).unwrap().leaves.is_empty());
+    }
+
+    #[test]
+    fn wire_confirmation_retries_and_stage_cleanup_requires_final_failure() {
+        let mut polls = 0;
+        let receipt = poll_wire_confirmation("sig".into(), Duration::from_secs(1), Duration::ZERO, |_| {
+            polls += 1;
+            match polls {
+                1 => Err("transport".into()),
+                2 => Ok(json!({"value":[{"confirmationStatus":"processed", "err":"provisional"}]})),
+                _ => Ok(json!({"value":[{"confirmationStatus":"finalized", "err":null}]})),
+            }
+        }).unwrap();
+        assert_eq!((receipt.as_str(), polls), ("sig", 3));
+        let stage = Address::new_from_array([1; 32]);
+        let timeout = poll_wire_confirmation("sig".into(), Duration::ZERO, Duration::ZERO, |_| unreachable!()).unwrap_err();
+        let (_, pending) = stage_failure("execute", timeout, &stage, || panic!("unsafe close"));
+        assert_eq!(pending["tx_signature"], "sig");
+        assert_eq!(pending["stage_status"], "retained_for_reconciliation");
+        let failed = poll_wire_confirmation("sig".into(), Duration::from_secs(1), Duration::ZERO, |_| {
+            Ok(json!({"value":[{"confirmationStatus":"confirmed", "err":"rejected"}]}))
+        }).unwrap_err();
+        let (_, rejected) = stage_failure("execute", failed, &stage, || Ok(()));
+        assert_eq!(rejected["stage_status"], "closed");
+    }
+
+    #[test]
     fn failed_spine_joinsplit_commit_rolls_back_spine_and_l1_mirrors() {
         let (dir, state) = test_daemon_state();
         let mut st = state.lock().unwrap();
@@ -9794,6 +10188,9 @@ mod tests {
             assert_eq!(status, 500);
             assert!(body["error"].as_str().unwrap().contains("ledger"), "{body}");
             assert_eq!(body["tx_signature"], sig);
+            assert_eq!(st.reconciliation.as_ref().unwrap()["tx_signature"], sig);
+            assert!(st.save_ledger().is_err());
+            st.reconciliation = None; // independent failure for the other settlement mode
             assert_eq!(body["tx_status"], "confirmed");
             assert_eq!(body["mirror_status"], "reconciliation_required");
             for field in ["out0_leaf_index", "out1_leaf_index", "output_tree_root"] {
@@ -10105,7 +10502,12 @@ mod tests {
 
         for (i, body) in bodies.iter().enumerate() {
             let (req, pair) = parse_relay_request(body, settlement).unwrap();
-            let source = verify_joinsplit_request(&st, &req, body, settlement).unwrap();
+            let mut ctx = joinsplit_context(&st, &req, settlement).unwrap();
+            verify_joinsplit_request(&ctx, &req, body).unwrap();
+            ctx.roots.1[0] ^= 1;
+            assert_eq!(recheck_joinsplit(&st, &req, settlement, &ctx).unwrap_err().0, 409);
+            ctx.roots.1[0] ^= 1;
+            let source = recheck_joinsplit(&st, &req, settlement, &ctx).unwrap();
             assert_eq!(source, LeafTree::Pool5L1);
             // Exercise the same post-confirmation commit without submitting a live transaction.
             let (first, last, _) = st.commit_joinsplit_outputs(
@@ -10114,7 +10516,7 @@ mod tests {
             assert_eq!((first as usize, last as usize), (2 * i, 2 * i + 1));
             assert_eq!(st.association_roots_of(LeafTree::Pool5L1), (clean, gap));
         }
-        assert_eq!(verify_joinsplit_request(&st, &req, &bodies[0], settlement).unwrap_err().0, 409);
+        assert_eq!(joinsplit_context(&st, &req, settlement).err().unwrap().0, 409);
         assert!(st.ledger.spine_drgdisc2_memos_b64.is_empty());
         let root = st.spine.tree.root();
         let cfg = st.cfg.clone();

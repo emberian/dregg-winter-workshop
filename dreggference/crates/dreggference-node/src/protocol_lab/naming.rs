@@ -775,12 +775,9 @@ fn pir_query_in(lab: &mut NamingLab, req: &ModeRequest, tamper: bool) -> (u16, V
         return (200, base);
     }
 
-    // ScopedPublic reads need the slot's companion KEM ciphertext; it is public directory data.
-    let kem_ct = (1..=lab.dir.registered_count() as u64)
-        .find(|&s| lab.dir.entry_at_slot(s).is_some_and(|e| e.name_key == name_key))
-        .and_then(|s| lab.dir.scoped_public_kem_ct(s).copied());
-    let reader = match (&mode, &kem_ct) {
-        (NamingScopeMode::ScopedPublic { .. }, Some(ct)) => Some((&*lab.reader_dk, ct)),
+    // Phase two privately fetches the reader ciphertext with the record.
+    let reader = match &mode {
+        NamingScopeMode::ScopedPublic { .. } => Some(&*lab.reader_dk),
         _ => None,
     };
 

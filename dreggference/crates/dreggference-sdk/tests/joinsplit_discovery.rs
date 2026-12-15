@@ -29,7 +29,74 @@ fn sdk_and_wasm_agree_on_mixed_sender_pair() {
         &[15; 32],
     )
     .unwrap();
-    let envelopes = [&frame0[..], &frame1[..]];
+    check_pair(
+        &native,
+        &wasm,
+        scope,
+        tree,
+        notes,
+        [&frame0[..], &frame1[..]],
+    );
+}
+
+// An immutable pair of randomized V3 frames from the public fixture wallet.
+// Pin both decoders to these exact bytes even when both producers change.
+#[test]
+fn naming_v3_golden_pair() {
+    use dreggference_wire::{pool5_discovery::V3_FRAME_LEN, receipt::sha256};
+    let native = DreggFiClientWallet::from_webauthn_prf([7; 32], None).unwrap();
+    let wasm = WasmPool5Vault::open([7; 32], None).unwrap();
+    let notes = [
+        DrgPool5Note::standard([8; 32], 17, native.owner_root(), [2; 24]),
+        DrgPool5Note::standard([8; 32], 11, wasm.owner_root(), [3; 24]),
+    ];
+    let pair: &[u8; 2 * V3_FRAME_LEN] = include_bytes!("fixtures/join-v3-pair.bin");
+    let (a, b) = pair.split_at(V3_FRAME_LEN);
+    assert_eq!(
+        hex(sha256(&[a])),
+        "7ef7fc200ef685e7753fd87672c5727192493fbad353cf1c2d37823efef467df"
+    );
+    assert_eq!(
+        hex(sha256(&[b])),
+        "ba7474a719af83cbc8002b5bc82db915e1235ad931f2d65ffeaf97aeb7ce594a"
+    );
+    let (hash, root, nfs) = check_pair(
+        &native,
+        &wasm,
+        [11; 32],
+        TREE_LAYERLESS_SPINE,
+        notes,
+        [a, b],
+    );
+    assert_eq!(
+        hex(hash),
+        "5105b50f5294f3c763deba2bf1e2b92e9ccee95a80a3542660fa9e3471a6d135"
+    );
+    assert_eq!(
+        hex(root),
+        "48bcaf3ef054b599194dce3471cfa5c15a9222dd711494fa943dcae497abfab8"
+    );
+    assert_eq!(
+        hex(nfs[0]),
+        "9e9f262c7d3c8c624fa47c351ffc7e0709a11d60e6ef01498a3897ced0b07b3c"
+    );
+    assert_eq!(
+        hex(nfs[1]),
+        "2899be47a492a624381f57a961ccc0b216536115ef94ffec25d4482c881419f0"
+    );
+}
+type Hash = [u8; 32];
+fn hex(x: Hash) -> String {
+    x.iter().map(|v| format!("{v:02x}")).collect()
+}
+fn check_pair(
+    native: &DreggFiClientWallet,
+    wasm: &WasmPool5Vault,
+    scope: Hash,
+    tree: u8,
+    notes: [DrgPool5Note; 2],
+    envelopes: [&[u8]; 2],
+) -> (Hash, Hash, [Hash; 2]) {
     let hash = pool5_joinsplit_memo_hash(&envelopes);
     let cm = notes.map(|n| n.commitment());
     let mut pool = SparsePool5Tree::new(12).unwrap();
@@ -54,4 +121,9 @@ fn sdk_and_wasm_agree_on_mixed_sender_pair() {
         assert_eq!(n.leaf_idx, w.leaf_idx);
         assert_eq!(n.nullifier, w.nullifier);
     }
+    (
+        hash,
+        pool.root(),
+        [received[0].nullifier, received[1].nullifier],
+    )
 }
