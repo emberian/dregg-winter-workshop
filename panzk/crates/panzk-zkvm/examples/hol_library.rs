@@ -1,0 +1,766 @@
+//! OpenTheory v6 replay probe for the public HOL Light theorem articles.
+//! This is an untrusted translator for the selected subset. It checks
+//! derivations relative to their imports. It assumes local, well-formed files.
+mod math_support;
+use dsig_binfield::BinZkProfile;
+use panzk_zkvm::zkhol::*;
+use panzk_zkvm::zolean::{
+    HolTheory, ZoleanCert, ZoleanSmoothBucket, expr_hash_to_digest48, hol_sequent_hash48,
+    zkhol_semvm_program,
+};
+use panzk_zkvm::zolean::{
+    ZoleanDomain,
+    search::{Claim, Search},
+};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug)]
+enum O {
+    N(String),
+    I(u32),
+    L(Vec<O>),
+}
+impl O {
+    fn i(&self) -> u32 {
+        let O::I(i) = self else { panic!("{self:?}") };
+        *i
+    }
+    fn n(&self) -> &str {
+        let O::N(x) = self else { panic!("{self:?}") };
+        x
+    }
+    fn l(self) -> Vec<O> {
+        let O::L(v) = self else { panic!("{self:?}") };
+        v
+    }
+}
+fn name(b: &mut Builder, x: O) -> u32 {
+    let mut cs = vec![String::new()];
+    let mut chars = x.n().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '.' => cs.push(String::new()),
+            '\\' => cs.last_mut().unwrap().push(match chars.next().unwrap() {
+                'n' => '\n',
+                't' => '\t',
+                c => c,
+            }),
+            _ => cs.last_mut().unwrap().push(c),
+        }
+    }
+    b.name(&cs.iter().map(String::as_str).collect::<Vec<_>>())
+}
+fn main() {
+    let mut b = Builder::new();
+    let mut seen = HashMap::new();
+    let mut hits = 0;
+    let mut exports = vec![];
+    let mut args = std::env::args().skip(1);
+    let mut files = Vec::new();
+    let mut search = false;
+    let mut save = None;
+    let mut verify = None;
+    let (mut query, mut prove, mut slices, mut axioms) = (None, false, false, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--prime-at-least" => {
+                query = Some(
+                    args.next()
+                        .expect("supply a natural bound")
+                        .parse::<u32>()
+                        .unwrap(),
+                )
+            }
+            "--prove" => prove = true,
+            "--verify" => {
+                verify = Some(std::path::PathBuf::from(
+                    args.next().expect("supply receipt path"),
+                ));
+                prove = true;
+            }
+            "--search" => {
+                search = true;
+                prove = true;
+            }
+            "--save" => {
+                save = Some(std::path::PathBuf::from(
+                    args.next().expect("supply output path"),
+                ));
+                prove = true;
+            }
+            "--slices" => slices = true,
+            "--axioms" => axioms = true,
+            _ => files.push(arg),
+        }
+    }
+    assert!(!files.is_empty(), "supply OpenTheory article paths");
+    assert!(
+        !prove || query.is_some(),
+        "--prove requires --prime-at-least N"
+    );
+    if query.is_some() {
+        assert_eq!(files.len(), 1, "use the pinned prime article alone");
+    }
+    for file in files {
+        let mut d = HashMap::new();
+        let mut s = Vec::<O>::new();
+        macro_rules! pop {
+            () => {
+                s.pop().unwrap()
+            };
+        }
+        macro_rules! i {
+            () => {
+                pop!().i()
+            };
+        }
+        let article = std::fs::read_to_string(&file).unwrap();
+        if query.is_some() {
+            let digest: String = dsig_realcrypto::sha256::sha256(article.as_bytes())
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            assert_eq!(
+                digest, "d56e4359a1b39e4b3a8f1e3a29008e1f782574e513ceb59158fc16839742d8c0",
+                "unexpected prime article"
+            );
+        }
+        for line in article.lines() {
+            let c = line.trim();
+            let y = match c {
+                "" => continue,
+                "version" => {
+                    assert_eq!(i!(), 6);
+                    continue;
+                }
+                "def" => {
+                    let k = i!();
+                    d.insert(k, s.last().unwrap().clone());
+                    continue;
+                }
+                "ref" => {
+                    let k = i!();
+                    s.push(d[&k].clone());
+                    continue;
+                }
+                "remove" => {
+                    let k = i!();
+                    s.push(d.remove(&k).unwrap());
+                    continue;
+                }
+                "nil" => {
+                    s.push(O::L(vec![]));
+                    continue;
+                }
+                "cons" => {
+                    let mut l = pop!().l();
+                    l.insert(0, pop!());
+                    s.push(O::L(l));
+                    continue;
+                }
+                "const" | "typeOp" => name(&mut b, pop!()),
+                "opType" => {
+                    let l = pop!().l();
+                    let n = i!();
+                    match l.as_slice() {
+                        [] => b.ty_op0(n),
+                        [a] => b.ty_op1(n, a.i()),
+                        [a, z] => b.ty_op2(n, a.i(), z.i()),
+                        _ => panic!(),
+                    }
+                }
+                "varType" => b.ty_var(pop!().n()),
+                "var" => {
+                    let t = i!();
+                    let n = name(&mut b, pop!());
+                    b.fvar(n, t)
+                }
+                "varTerm" => continue,
+                "constTerm" => {
+                    let t = i!();
+                    b.konst(i!(), t)
+                }
+                "absTerm" => {
+                    let t = i!();
+                    let v = i!();
+                    let (_, a) = b.close(t, v, 0);
+                    b.abs(b.ty_of(v), a)
+                }
+                "appTerm" => {
+                    let t = i!();
+                    b.app(i!(), t)
+                }
+                "axiom" | "thm" => {
+                    let t = i!();
+                    let mut hs = pop!().l().iter().map(O::i).collect::<Vec<_>>();
+                    hs.sort_unstable();
+                    if c == "thm" {
+                        let p = i!();
+                        let mut actual = b.seq(p).hyps.clone();
+                        actual.sort_unstable();
+                        assert_eq!((actual, b.seq(p).concl), (hs.clone(), t));
+                        seen.insert((hs, t), p);
+                        exports.push(p);
+                        continue;
+                    }
+                    if let Some(&p) = seen.get(&(hs.clone(), t)) {
+                        hits += 1;
+                        p
+                    } else {
+                        let a = b.axiom(&hs, t);
+                        b.use_axiom(a)
+                    }
+                }
+                "assume" => b.assume(i!()),
+                "refl" => b.refl(i!()),
+                "betaConv" => b.beta(i!()),
+                "absThm" => {
+                    let p = i!();
+                    b.abs_thm(p, i!())
+                }
+                "appThm" | "trans" | "deductAntisym" | "eqMp" | "proveHyp" => {
+                    let q = i!();
+                    let p = i!();
+                    match c {
+                        "appThm" => b.app_thm(p, q),
+                        "trans" => b.trans(p, q),
+                        "deductAntisym" => b.deduct(p, q),
+                        "eqMp" => b.eq_mp(p, q),
+                        _ => {
+                            let r = b.deduct(p, q);
+                            b.eq_mp(r, p)
+                        }
+                    }
+                }
+                "sym" => {
+                    let p = i!();
+                    let View::App(f, _, _) = b.view(b.seq(p).concl) else {
+                        panic!()
+                    };
+                    let View::App(e, x, _) = b.view(f) else {
+                        panic!()
+                    };
+                    let re = b.refl(e);
+                    let rx = b.refl(x);
+                    let r = b.app_thm(re, p);
+                    let rr = b.app_thm(r, rx);
+                    b.eq_mp(rr, rx)
+                }
+                "subst" => {
+                    let mut p = i!();
+                    let mut ls = pop!().l();
+                    let ts = ls.pop().unwrap().l();
+                    let tys = ls
+                        .pop()
+                        .unwrap()
+                        .l()
+                        .into_iter()
+                        .map(O::l)
+                        .collect::<Vec<_>>();
+                    if !tys.is_empty() {
+                        p = b.inst_type(
+                            p,
+                            &tys.iter().map(|v| (v[0].n(), v[1].i())).collect::<Vec<_>>(),
+                        )
+                    }
+                    if !ts.is_empty() {
+                        p = b.subst(
+                            p,
+                            &ts.into_iter()
+                                .map(O::l)
+                                .map(|v| (v[0].i(), v[1].i()))
+                                .collect::<Vec<_>>(),
+                        )
+                    }
+                    p
+                }
+                "pop" | "pragma" => {
+                    pop!();
+                    continue;
+                }
+                _ if c.starts_with('"') => {
+                    s.push(O::N(c[1..c.len() - 1].to_string()));
+                    continue;
+                }
+                _ if c.starts_with('#') => continue,
+                _ => c.parse().unwrap_or_else(|_| panic!("unknown {c}")),
+            };
+            s.push(O::I(y))
+        }
+        assert!(s.is_empty());
+    }
+    if let Some(n) = query {
+        let k = *exports.last().unwrap();
+        let start = b.sequents().len();
+        let p = specialize(&mut b, k, n, false);
+        let count = b.sequents().len() - start;
+        let alternative = search.then(|| specialize(&mut b, k, n, true));
+        let full = b.finish();
+        check_dag(&full).unwrap();
+        let inline = slice(&full, p);
+        assert!(matches!(
+            full.w.view_at(full.steps[k as usize].hyps),
+            View::HNil
+        ));
+        // The checked earlier export becomes a local assumption only for the warm query.
+        let warm = rebuild(&full, p, Some(k));
+        for a in [&inline, &warm] {
+            println!(
+                "extra={} ax={} steps={} nodes={} memo={} {}",
+                count,
+                a.axs.len(),
+                a.steps.len(),
+                a.w.ar.len(),
+                a.w.memo.len(),
+                pp(&a.w, a.steps.last().unwrap().concl)
+            )
+        }
+        // A wrong substitution or cut conclusion must fail even if well typed.
+        assert_eq!(warm.axs.len(), 3);
+        let goal = verify_reuse(&full, &inline, &warm, k as usize, n);
+        if prove {
+            let mut candidates = vec![("trans", &warm)];
+            let other = alternative.map(|p| rebuild(&full, p, Some(k)));
+            if let Some(other) = other.as_ref() {
+                assert_eq!(
+                    HolTheory::from_dag(other).theory_root,
+                    HolTheory::from_dag(&warm).theory_root
+                );
+                candidates.push(("eq_mp", other));
+            }
+            compete(&candidates, goal, save, verify);
+        }
+        let mut bad = warm.clone();
+        let last = bad.steps.last_mut().unwrap();
+        assert_ne!(last.concl, bad.axs[0].1);
+        last.concl = bad.axs[0].1;
+        assert!(check_dag(&bad).is_err());
+        return;
+    }
+    let mut d = b.finish();
+    check_dag(&d).unwrap();
+    let mut hist = [0; 11];
+    for m in &d.w.memo {
+        hist[m.kind as usize] += 1
+    }
+    if axioms {
+        for (i, &(h, t)) in d.axs.iter().enumerate() {
+            println!("{i} {h} {}", pp(&d.w, t))
+        }
+    }
+    println!(
+        "exports {} reused {} axs {} steps {} nodes {} env {} memo {} hist {:?}",
+        exports.len(),
+        hits,
+        d.axs.len(),
+        d.steps.len(),
+        d.w.ar.len(),
+        d.w.fv_envs.len() + d.w.ty_envs.len(),
+        d.w.memo.len(),
+        hist
+    );
+    if slices {
+        for (i, &k) in exports.iter().enumerate() {
+            let a = slice(&d, k);
+            println!(
+                "{i} ax={} steps={} nodes={} memo={} {}",
+                a.axs.len(),
+                a.steps.len(),
+                a.w.ar.len(),
+                a.w.memo.len(),
+                pp(&d.w, d.steps[k as usize].concl)
+            );
+        }
+    }
+    let k = *exports.last().unwrap() as usize;
+    d.steps[k].concl = u32::MAX;
+    assert!(check_dag(&d).is_err());
+}
+// Rebuild a single target from just the transitive closure of its premises.
+struct Slice<'a> {
+    cut: Option<u32>,
+    d: &'a Dag,
+    b: Builder,
+    terms: HashMap<u32, u32>,
+    steps: HashMap<u32, u32>,
+}
+impl Slice<'_> {
+    fn term(&mut self, t: u32) -> u32 {
+        if let Some(&z) = self.terms.get(&t) {
+            return z;
+        }
+        let z = match self.d.w.view_at(t) {
+            View::TyVar(i) => self.b.ty_var(&self.d.w.tb.strs[i as usize]),
+            View::TyOp0(n) => self.b.ty_op0(n),
+            View::TyOp1(n, a) => {
+                let x = self.term(a);
+                self.b.ty_op1(n, x)
+            }
+            View::TyOp2(n, a, b) => {
+                let x = self.term(a);
+                let y = self.term(b);
+                self.b.ty_op2(n, x, y)
+            }
+            View::Const(n, a) => {
+                let x = self.term(a);
+                self.b.konst(n, x)
+            }
+            View::Fvar(n, a) => {
+                let x = self.term(a);
+                self.b.fvar(n, x)
+            }
+            View::Bvar(i, a) => {
+                let x = self.term(a);
+                self.b.bvar(i, x)
+            }
+            View::App(f, x, _) => {
+                let a = self.term(f);
+                let b = self.term(x);
+                self.b.app(a, b)
+            }
+            View::Abs(t, x, _) => {
+                let a = self.term(t);
+                let b = self.term(x);
+                self.b.abs(a, b)
+            }
+            _ => panic!(),
+        };
+        self.terms.insert(t, z);
+        z
+    }
+    fn hyps(&mut self, mut h: u32) -> Vec<u32> {
+        let mut hs = vec![];
+        while let View::HCons(t, l) = self.d.w.view_at(h) {
+            hs.push(self.term(t));
+            h = l
+        }
+        assert_eq!(self.d.w.view_at(h), View::HNil);
+        hs
+    }
+    fn step(&mut self, k: u32) -> u32 {
+        if let Some(&z) = self.steps.get(&k) {
+            return z;
+        }
+        let s = self.d.steps[k as usize];
+        let d = self.d;
+        let z = if self.cut == Some(k) {
+            let t = self.term(s.concl);
+            let i = self.b.axiom(&[], t);
+            self.b.use_axiom(i)
+        } else {
+            match s.rule {
+                R_REFL | R_BETA => {
+                    let (l, _, _) = Dag::eq_parts(&d.w, s.concl).unwrap();
+                    let x = self.term(l);
+                    if s.rule == R_REFL {
+                        self.b.refl(x)
+                    } else {
+                        self.b.beta(x)
+                    }
+                }
+                R_ASSUME => {
+                    let t = self.term(s.concl);
+                    self.b.assume(t)
+                }
+                R_AXIOM => {
+                    let (h, t) = d.axs[s.aux as usize];
+                    let hs = self.hyps(h);
+                    let t = self.term(t);
+                    let i = self.b.axiom(&hs, t);
+                    self.b.use_axiom(i)
+                }
+                R_ABS => {
+                    let p = self.step(s.p0);
+                    let v = self.term(s.aux);
+                    self.b.abs_thm(p, v)
+                }
+                R_SUBST => {
+                    let p = self.step(s.p0);
+                    let env = d.w.fv_envs[s.aux as usize]
+                        .iter()
+                        .map(|&(v, x)| (self.term(v), self.term(x)))
+                        .collect::<Vec<_>>();
+                    self.b.subst(p, &env)
+                }
+                R_INST => {
+                    let p = self.step(s.p0);
+                    let env = d.w.ty_envs[s.aux as usize]
+                        .iter()
+                        .map(|&(n, x)| (d.w.tb.strs[n as usize].as_str(), self.term(x)))
+                        .collect::<Vec<_>>();
+                    self.b.inst_type(p, &env)
+                }
+                _ => {
+                    let p = self.step(s.p0);
+                    let q = self.step(s.p1);
+                    match s.rule {
+                        R_TRANS => self.b.trans(p, q),
+                        R_APP => self.b.app_thm(p, q),
+                        R_DEDUCT => self.b.deduct(p, q),
+                        R_EQMP => self.b.eq_mp(p, q),
+                        _ => panic!(),
+                    }
+                }
+            }
+        };
+        self.steps.insert(k, z);
+        z
+    }
+}
+fn slice(d: &Dag, k: u32) -> Dag {
+    rebuild(d, k, None)
+}
+fn rebuild(d: &Dag, k: u32, cut: Option<u32>) -> Dag {
+    let mut b = Builder::new();
+    for n in &d.w.tb.names {
+        b.name(&n.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    for s in &d.w.tb.strs {
+        b.str_handle(s);
+    }
+    let mut sl = Slice {
+        cut,
+        d,
+        b,
+        terms: HashMap::new(),
+        steps: HashMap::new(),
+    };
+    let p = sl.step(k);
+    let s = d.steps[k as usize];
+    let t = sl.term(s.concl);
+    let hs = sl.hyps(s.hyps);
+    assert_eq!(sl.b.seq(p), &Seq { concl: t, hyps: hs });
+    let small = sl.b.finish();
+    check_dag(&small).unwrap();
+    small
+}
+fn pp(w: &Witness, t: u32) -> String {
+    match w.view_at(t) {
+        View::App(f, x, _) => format!("({} {})", pp(w, f), pp(w, x)),
+        View::Abs(_, x, _) => format!("λ.{}", pp(w, x)),
+        View::Const(n, _) | View::Fvar(n, _) => w.tb.names[n as usize].last().unwrap().to_owned(),
+        View::Bvar(i, _) => format!("#{i}"),
+        _ => panic!(),
+    }
+}
+// |- forall n. exists p. n <= p and prime p   ->   |- exists p. bound <= p and prime p
+fn specialize(b: &mut Builder, src: u32, bound: u32, chain_mp: bool) -> u32 {
+    let View::App(all, p, _) = b.view(b.seq(src).concl) else {
+        panic!()
+    };
+    let View::Abs(n, _, _) = b.view(p) else {
+        panic!()
+    };
+    let lookup = |b: &Builder, t: u32| {
+        b.sequents()
+            .iter()
+            .position(|s| s.concl == t && s.hyps.is_empty())
+            .unwrap() as u32
+    };
+    let tn = b.name(&["Data", "Bool", "T"]);
+    let bo = b.bool_ty();
+    let truth = b.konst(tn, bo);
+    let tt = lookup(b, truth);
+    let a = b.ty_var("A");
+    let pred = b.arrow(a, bo);
+    let aty = b.arrow(pred, bo);
+    let an = b.name(&["Data", "Bool", "!"]);
+    let generic = b.konst(an, aty);
+    let id = b.bvar(0, pred);
+    let tru = b.abs(a, truth);
+    let eq = b.eq(id, tru);
+    let rhs = b.abs(pred, eq);
+    let def = b.eq(generic, rhs);
+    let da = lookup(b, def);
+    let dn = b.inst_type(da, &[("A", n)]);
+    assert_eq!(b.eq_parts(b.seq(dn).concl).unwrap().0, all);
+    let r = b.refl(p);
+    let app = b.app_thm(dn, r);
+    let beta = b.beta(b.eq_parts(b.seq(app).concl).unwrap().1);
+    // Two different derivations of the same equality. Compose equalities
+    // before transport, or transport twice under the same hypotheses.
+    let ext = if chain_mp {
+        let intermediate = b.eq_mp(app, src);
+        b.eq_mp(beta, intermediate)
+    } else {
+        let defp = b.trans(app, beta);
+        b.eq_mp(defp, src)
+    };
+    let arg = numeral(b, n, bound);
+    let r = b.refl(arg);
+    let app = b.app_thm(ext, r);
+    let (l, u, _) = b.eq_parts(b.seq(app).concl).unwrap();
+    let left = b.beta(l);
+    let right = b.beta(u);
+    let to_truth = b.trans(app, right);
+    let View::App(f, _, _) = b.view(b.seq(to_truth).concl) else {
+        panic!()
+    };
+    let View::App(e, x, _) = b.view(f) else {
+        panic!()
+    };
+    let re = b.refl(e);
+    let rx = b.refl(x);
+    let r = b.app_thm(re, to_truth);
+    let rr = b.app_thm(r, rx);
+    let sym = b.eq_mp(rr, rx);
+    let px = b.eq_mp(sym, tt);
+    b.eq_mp(left, px)
+}
+
+fn numeral(b: &mut Builder, n: u32, bound: u32) -> u32 {
+    let zero = b.name(&["Number", "Natural", "zero"]);
+    let mut arg = b.konst(zero, n);
+    let nn = b.arrow(n, n);
+    if bound == 0 {
+        return arg;
+    }
+    for bit in format!("{bound:b}").chars() {
+        let op = b.name(&[
+            "Number",
+            "Natural",
+            if bit == '1' { "bit1" } else { "bit0" },
+        ]);
+        let f = b.konst(op, nn);
+        arg = b.app(f, arg)
+    }
+    arg
+}
+
+// Construct the requested target independently of the proof's conclusion.
+// The approved article fixes the namespaces and the type of each symbol.
+fn requested_goal(table: &Tables, bound: u32) -> dsig_binfield::BinDigest {
+    let mut b = Builder::new();
+    for name in &table.names {
+        b.name(&name.iter().map(String::as_str).collect::<Vec<_>>());
+    }
+    for s in &table.strs {
+        b.str_handle(s);
+    }
+    let n = b.name(&["Number", "Natural", "natural"]);
+    let nat = b.ty_op0(n);
+    let bo = b.bool_ty();
+    let pred = b.arrow(nat, bo);
+    let cmp = b.arrow(nat, pred);
+    let quant = b.arrow(pred, bo);
+    let bb = b.arrow(bo, bo);
+    let conn = b.arrow(bo, bb);
+    let mut symbol = |path: &[&str], ty| {
+        let name = b.name(path);
+        b.konst(name, ty)
+    };
+    let exists = symbol(&["Data", "Bool", "?"], quant);
+    let and = symbol(&["Data", "Bool", "/\\"], conn);
+    let prime = symbol(&["Number", "Natural", "prime"], pred);
+    let le = symbol(&["Number", "Natural", "<="], cmp);
+    let arg = numeral(&mut b, nat, bound);
+    let x = b.bvar(0, nat);
+    let partial = b.app(le, arg);
+    let lhs = b.app(partial, x);
+    let rhs = b.app(prime, x);
+    let conjunction = b.app(and, lhs);
+    let body = b.app(conjunction, rhs);
+    let abs = b.abs(nat, body);
+    let goal = b.app(exists, abs);
+    let nil = b.hlist(&[]);
+    let witness = b.finish().w;
+    assert_eq!(&witness.tb, table);
+    hol_sequent_hash48(&witness.ar, nil, goal)
+}
+
+// A host checking the article once can admit the universal sequent
+// into a new theory. Every other import must already be an assumption
+// of the checked article. Include the hypotheses and the symbol tables.
+fn verify_reuse(
+    full: &Dag,
+    inline: &Dag,
+    warm: &Dag,
+    cut: usize,
+    bound: u32,
+) -> dsig_binfield::BinDigest {
+    let lit = |d: &Dag, h, c| hol_sequent_hash48(&d.w.ar, h, c);
+    assert_eq!(full.w.tb, warm.w.tb);
+    assert_eq!(full.w.tb, inline.w.tb);
+    let s = full.steps[cut];
+    let proved = lit(full, s.hyps, s.concl);
+    let imports: std::collections::HashSet<_> = HolTheory::from_dag(full)
+        .axiom_seq_hashes
+        .into_iter()
+        .map(expr_hash_to_digest48)
+        .collect();
+    assert!(!imports.contains(&proved));
+    let mut used = 0;
+    for &(h, c) in &warm.axs {
+        let dep = lit(warm, h, c);
+        if dep == proved {
+            used += 1
+        } else {
+            assert!(imports.contains(&dep))
+        }
+    }
+    assert_eq!(used, 1);
+    let t = inline.steps.last().unwrap();
+    let goal = requested_goal(&full.w.tb, bound);
+    assert_eq!(goal, lit(inline, t.hyps, t.concl));
+    assert_ne!(goal, requested_goal(&full.w.tb, bound ^ 1));
+    let q = warm.steps.last().unwrap();
+    assert_eq!(goal, lit(warm, q.hyps, q.concl));
+    goal
+}
+
+fn compete(
+    candidates: &[(&str, &Dag)],
+    goal: dsig_binfield::BinDigest,
+    save: Option<std::path::PathBuf>,
+    verify: Option<std::path::PathBuf>,
+) {
+    let theory = HolTheory::from_dag(candidates[0].1);
+    let profile = BinZkProfile::Everyday80;
+    let class = |lanes: Vec<u8>, hash_log_instances| {
+        let mut budget = ZoleanSmoothBucket {
+            region_lane_vars: lanes,
+            arena_log_k: 14,
+            hash_log_instances,
+            fuel_bucket: 0,
+        };
+        let mut envelope = budget.to_envelope();
+        envelope.fuel_bucket = None;
+        budget.fuel_bucket = envelope
+            .resolved_fuel_bucket(zkhol_semvm_program())
+            .fuel_envelope;
+        budget
+    };
+    let mut classes = vec![(
+        "standard",
+        class(vec![3, 7, 7, 10, 8, 8, 8, 7, 7, 7, 7, 3], 10),
+    )];
+    if candidates.len() > 1 || verify.is_some() {
+        classes.push(("small", class(vec![3, 5, 5, 9, 8, 8, 7, 5, 6, 5, 5, 3], 9)));
+    }
+    let mut s = Search::new(Claim {
+        domain: ZoleanDomain::ZkHol,
+        root: theory.theory_root,
+        goal,
+        profile,
+        budgets: classes.iter().map(|x| x.1.clone()).collect(),
+    });
+    if let Some(path) = verify {
+        math_support::verify(s.claim(), path);
+        return;
+    }
+    for (name, d) in candidates {
+        for (size, b) in &classes {
+            math_support::trial(&mut s, &format!("{name}/{size}"), || {
+                ZoleanCert::prove_zkhol_zk_oblivious(
+                    d,
+                    &theory,
+                    d.steps.len() - 1,
+                    b.clone(),
+                    profile,
+                    [27; 32],
+                )
+            });
+        }
+    }
+    math_support::finish(s, save);
+}

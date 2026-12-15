@@ -10,6 +10,7 @@
 mod lean_ffi;
 #[cfg(feature = "lean-native")]
 mod native;
+pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;

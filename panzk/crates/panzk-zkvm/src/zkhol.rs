@@ -538,10 +538,15 @@ impl Dag {
 
     /// `PanZk.ZkHol.eqParts`.
     pub fn eq_parts(w: &Witness, c: u32) -> Option<(u32, u32, u32)> {
-        let View::App(c1, r, tb) = w.view_at(c) else { return None };
-        let View::App(e, l, a1) = w.view_at(c1) else { return None };
-        let View::Const(n, eq_ty) = w.view_at(e) else { return None };
-        let (View::TyOp2(n1, al, b), View::TyOp2(n2, al2, a1b)) = (w.view_at(a1), w.view_at(eq_ty)) else {
+        Self::eq_parts_in(&w.ar, c)
+    }
+
+    fn eq_parts_in(ar: &[Node], c: u32) -> Option<(u32, u32, u32)> {
+        let view = |h: u32| ar.get(h as usize).map_or(View::Bad, Node::view);
+        let View::App(c1, r, tb) = view(c) else { return None };
+        let View::App(e, l, a1) = view(c1) else { return None };
+        let View::Const(n, eq_ty) = view(e) else { return None };
+        let (View::TyOp2(n1, al, b), View::TyOp2(n2, al2, a1b)) = (view(a1), view(eq_ty)) else {
             return None;
         };
         (n == NAME_EQ
@@ -549,8 +554,8 @@ impl Dag {
             && n2 == NAME_ARROW
             && al2 == al
             && a1b == a1
-            && w.view_at(b) == View::TyOp0(NAME_BOOL)
-            && w.view_at(tb) == View::TyOp0(NAME_BOOL))
+            && view(b) == View::TyOp0(NAME_BOOL)
+            && view(tb) == View::TyOp0(NAME_BOOL))
             .then_some((l, r, al))
     }
 
@@ -718,6 +723,26 @@ pub struct Seq {
     pub concl: u32,
 }
 
+/// Memo obligations are indexed by environment handle. Preserve order
+/// and repeated keys because lookup uses the first matching binding.
+#[derive(Default)]
+struct Environments {
+    rows: Vec<Vec<(u32, u32)>>,
+    ids: HashMap<Vec<(u32, u32)>, u32>,
+}
+
+impl Environments {
+    fn intern(&mut self, pairs: &[(u32, u32)]) -> u32 {
+        if let Some(&id) = self.ids.get(pairs) {
+            return id;
+        }
+        let id = self.rows.len() as u32;
+        self.rows.push(pairs.to_vec());
+        self.ids.insert(pairs.to_vec(), id);
+        id
+    }
+}
+
 /// Builds a hash-consed arena, its memo table and a proof DAG.
 pub struct Builder {
     ar: Vec<Node>,
@@ -728,8 +753,8 @@ pub struct Builder {
     str_index: HashMap<String, u32>,
     memo: Vec<MRow>,
     memo_index: HashMap<(u8, u32, u32, u32, u32), u32>,
-    ty_envs: Vec<Vec<(u32, u32)>>,
-    fv_envs: Vec<Vec<(u32, u32)>>,
+    ty_envs: Environments,
+    fv_envs: Environments,
     axs: Vec<(u32, u32)>,
     steps: Vec<Step>,
     seqs: Vec<Seq>,
@@ -752,8 +777,8 @@ impl Builder {
             str_index: HashMap::new(),
             memo: Vec::new(),
             memo_index: HashMap::new(),
-            ty_envs: Vec::new(),
-            fv_envs: Vec::new(),
+            ty_envs: Environments::default(),
+            fv_envs: Environments::default(),
             axs: Vec::new(),
             steps: Vec::new(),
             seqs: Vec::new(),
@@ -1003,7 +1028,7 @@ impl Builder {
     }
 
     fn ty_env(&self, e: u32) -> &[(u32, u32)] {
-        &self.ty_envs[e as usize]
+        &self.ty_envs.rows[e as usize]
     }
 
     /// `tySubst σ src`.
@@ -1071,7 +1096,7 @@ impl Builder {
         }
         let (dst, ms) = match self.view_at(src) {
             View::Fvar(..) => {
-                let found = self.fv_envs[env as usize].iter().find(|p| self.view_at(p.0) == self.view_at(src));
+                let found = self.fv_envs.rows[env as usize].iter().find(|p| self.view_at(p.0) == self.view_at(src));
                 (found.map_or(src, |p| p.1), [0; 3])
             }
             View::App(f, x, ty) => {
@@ -1148,6 +1173,14 @@ impl Builder {
     // Steps
     // --------------------------------------------------------------------------------------------
 
+    pub fn sequents(&self) -> &[Seq] {
+        &self.seqs
+    }
+
+    pub fn eq_parts(&self, c: u32) -> Option<(u32, u32, u32)> {
+        Dag::eq_parts_in(&self.ar, c)
+    }
+
     pub fn seq(&self, k: u32) -> &Seq {
         &self.seqs[k as usize]
     }
@@ -1185,9 +1218,8 @@ impl Builder {
     /// From `l = m` and `m = r`, `l = r`.
     pub fn trans(&mut self, p0: u32, p1: u32) -> u32 {
         let (s0, s1) = (self.seq(p0).clone(), self.seq(p1).clone());
-        let w = self.peek();
-        let (l, _, _) = Dag::eq_parts(&w, s0.concl).expect("trans: not an equation");
-        let (_, r, _) = Dag::eq_parts(&w, s1.concl).expect("trans: not an equation");
+        let (l, _, _) = self.eq_parts(s0.concl).expect("trans: not an equation");
+        let (_, r, _) = self.eq_parts(s1.concl).expect("trans: not an equation");
         let c = self.eq(l, r);
         let hyps = Self::union(&s0.hyps, &s1.hyps);
         let hl = self.hlist(&hyps);
@@ -1199,9 +1231,8 @@ impl Builder {
     /// From `f = g` and `x = y`, `f x = g y`.
     pub fn app_thm(&mut self, p0: u32, p1: u32) -> u32 {
         let (s0, s1) = (self.seq(p0).clone(), self.seq(p1).clone());
-        let w = self.peek();
-        let (f, g, _) = Dag::eq_parts(&w, s0.concl).expect("appThm: not an equation");
-        let (x, y, _) = Dag::eq_parts(&w, s1.concl).expect("appThm: not an equation");
+        let (f, g, _) = self.eq_parts(s0.concl).expect("appThm: not an equation");
+        let (x, y, _) = self.eq_parts(s1.concl).expect("appThm: not an equation");
         let fx = self.app(f, x);
         let gy = self.app(g, y);
         let c = self.eq(fx, gy);
@@ -1215,8 +1246,7 @@ impl Builder {
     /// From `l = r`, `(λv. l) = (λv. r)` for the free variable row `v`.
     pub fn abs_thm(&mut self, p0: u32, v: u32) -> u32 {
         let s0 = self.seq(p0).clone();
-        let w = self.peek();
-        let (l, r, _) = Dag::eq_parts(&w, s0.concl).expect("absThm: not an equation");
+        let (l, r, _) = self.eq_parts(s0.concl).expect("absThm: not an equation");
         let View::Fvar(_, vty) = self.view_at(v) else { panic!("absThm: not a variable") };
         let (o1, bl) = self.close(l, v, 0);
         let (o2, br) = self.close(r, v, 0);
@@ -1248,8 +1278,7 @@ impl Builder {
     /// From `l = r` and `l`, `r`.
     pub fn eq_mp(&mut self, p0: u32, p1: u32) -> u32 {
         let (s0, s1) = (self.seq(p0).clone(), self.seq(p1).clone());
-        let w = self.peek();
-        let (_, r, _) = Dag::eq_parts(&w, s0.concl).expect("eqMp: not an equation");
+        let (_, r, _) = self.eq_parts(s0.concl).expect("eqMp: not an equation");
         let hyps = Self::union(&s0.hyps, &s1.hyps);
         let hl = self.hlist(&hyps);
         let o1 = self.sub_into(&s0.hyps, hl);
@@ -1274,8 +1303,7 @@ impl Builder {
 
     /// Substitute closed terms for free variables: `theta` pairs free variable rows with terms.
     pub fn subst(&mut self, p0: u32, theta: &[(u32, u32)]) -> u32 {
-        let env = self.fv_envs.len() as u32;
-        self.fv_envs.push(theta.to_vec());
+        let env = self.fv_envs.intern(theta);
         let s0 = self.seq(p0).clone();
         let (o1, c) = self.fsub(s0.concl, env);
         let mut hyps = Vec::new();
@@ -1294,8 +1322,7 @@ impl Builder {
     /// Instantiate type variables: `sigma` pairs type variable names with type rows.
     pub fn inst_type(&mut self, p0: u32, sigma: &[(&str, u32)]) -> u32 {
         let pairs: Vec<(u32, u32)> = sigma.iter().map(|&(s, t)| (self.str_handle(s), t)).collect();
-        let env = self.ty_envs.len() as u32;
-        self.ty_envs.push(pairs);
+        let env = self.ty_envs.intern(&pairs);
         let s0 = self.seq(p0).clone();
         let (o1, c) = self.tminst(s0.concl, env);
         let mut hyps = Vec::new();
@@ -1341,13 +1368,19 @@ impl Builder {
             ar: self.ar.clone(),
             tb: Tables { names: self.names.clone(), strs: self.strs.clone() },
             memo: self.memo.clone(),
-            ty_envs: self.ty_envs.clone(),
-            fv_envs: self.fv_envs.clone(),
+            ty_envs: self.ty_envs.rows.clone(),
+            fv_envs: self.fv_envs.rows.clone(),
         }
     }
 
     pub fn finish(self) -> Dag {
-        let w = self.peek();
+        let w = Witness {
+            ar: self.ar,
+            tb: Tables { names: self.names, strs: self.strs },
+            memo: self.memo,
+            ty_envs: self.ty_envs.rows,
+            fv_envs: self.fv_envs.rows,
+        };
         Dag { w, axs: self.axs, steps: self.steps }
     }
 }
@@ -1381,13 +1414,13 @@ pub fn sample_dag() -> (Dag, u32) {
     let s7 = b.refl(p); //                       ⊢ p = p
     let s8 = b.app_thm(s4, s7); //               ⊢ F p = G p
     let gp = {
-        let Some((_, gp, _)) = Dag::eq_parts(&b.peek(), b.seq(s8).concl) else { unreachable!() };
+        let Some((_, gp, _)) = b.eq_parts(b.seq(s8).concl) else { unreachable!() };
         gp
     };
     let s9 = b.beta(gp); //                      ⊢ (λx. x) p = p
     let s10 = b.trans(s8, s9); //                ⊢ F p = p
     let fp = {
-        let Some((fp, _, _)) = Dag::eq_parts(&b.peek(), b.seq(s10).concl) else { unreachable!() };
+        let Some((fp, _, _)) = b.eq_parts(b.seq(s10).concl) else { unreachable!() };
         fp
     };
     let s11 = b.assume(fp); //                   F p ⊢ F p
@@ -1401,6 +1434,32 @@ pub fn sample_dag() -> (Dag, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zkhol_env_sharing_preserves_first_match() {
+        let mut b = Builder::new();
+        let bo = b.bool_ty();
+        let n = b.name(&["x"]);
+        let x = b.fvar(n, bo);
+        let n = b.name(&["p"]);
+        let p = b.konst(n, bo);
+        let n = b.name(&["q"]);
+        let q = b.konst(n, bo);
+        let s = b.assume(x);
+        let a = b.subst(s, &[(x,p),(x,q)]);
+        let memo = b.memo.len();
+        let again = b.subst(s, &[(x,p),(x,q)]);
+        assert_eq!(memo, b.memo.len());
+        let other = b.subst(s, &[(x,q),(x,p)]);
+        assert_eq!(b.seq(a), b.seq(again));
+        assert_eq!(b.seq(a).concl, p);
+        assert_eq!(b.seq(other).concl, q);
+        let preview = b.peek();
+        let d = b.finish();
+        assert_eq!(preview, d.w);
+        assert_eq!(d.w.fv_envs.len(), 2);
+        check_dag(&d).unwrap();
+    }
 
     #[test]
     fn zkhol_pack_roundtrip() {
