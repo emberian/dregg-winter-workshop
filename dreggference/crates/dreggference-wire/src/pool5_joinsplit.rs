@@ -407,6 +407,16 @@ impl Pool5JoinSplitPublic {
         keccak256_hash(&buf)
     }
 
+    /// The order is the execution order, with both independently
+    /// recomputed relayer and recipient bindings.
+    pub fn pair_root(&self, second: &Self) -> [u8; 32] {
+        let mut buf = [0u8; 66];
+        buf[..2].copy_from_slice(&2u16.to_le_bytes());
+        buf[2..34].copy_from_slice(&keccak256_hash(&self.public_io()));
+        buf[34..].copy_from_slice(&keccak256_hash(&second.public_io()));
+        keccak256_hash(&buf)
+    }
+
     /// On-chain relayer/contract check ensuring `(recipient, relayer, relayer_fee,
     /// public_withdraw_amount, target_chain_scope, memo_hash)` were not altered by the relayer.
     pub fn verify_relayer_terms(&self, terms: &Pool5JoinSplitRelayerTerms) -> bool {
@@ -1219,7 +1229,56 @@ pub fn prove_pool5_joinsplit_in(
     entropy: &[u8; 32],
 ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), Pool5Error>
 {
-    let (vk_payload, vk_digest) = pool5_joinsplit_vk_in(wit.depth, form).ok_or(Pool5Error::InvalidDepth)?;
+    prove_joinsplit_with_policy(wit, form, tier, entropy, false)
+}
+
+/// Payload and native Solana digest. For oversized VKs, OP_FREEZE_VK
+/// binds two ordered halves instead of attempting one over-budget syscall.
+#[cfg(feature = "std")]
+pub fn pool5_joinsplit_sbf_vk(
+    depth: usize,
+    form: Pool5JoinSplitForm,
+) -> Option<(&'static [u8], [u8; 32])> {
+    use dsig_solana_wire::keccak::{HostKeccak256, SBF_VK_SINGLE_HASH_LIMIT, sbf_vk_digest};
+    let (payload, pinned) = pool5_joinsplit_vk_in(depth, form)?;
+    let digest = if payload.len() > SBF_VK_SINGLE_HASH_LIMIT {
+        sbf_vk_digest(&HostKeccak256, payload)
+    } else {
+        *pinned
+    };
+    Some((payload, digest))
+}
+
+/// Prove and self-verify for a Solana pool pinned to [`pool5_joinsplit_sbf_vk`].
+#[cfg(feature = "std")]
+pub fn prove_pool5_joinsplit_sbf(
+    wit: &Pool5JoinSplitWitness,
+    form: Pool5JoinSplitForm,
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    entropy: &[u8; 32],
+) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), Pool5Error>
+{
+    use dsig_solana_wire::pcs::SolanaSecurityTier::{Everyday80, Standard128};
+    if !matches!(tier, Everyday80 | Standard128) {
+        return Err(Pool5Error::InvalidSpendGate);
+    }
+    prove_joinsplit_with_policy(wit, form, tier, entropy, true)
+}
+
+#[cfg(feature = "std")]
+fn prove_joinsplit_with_policy(
+    wit: &Pool5JoinSplitWitness,
+    form: Pool5JoinSplitForm,
+    tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    entropy: &[u8; 32],
+    sbf: bool,
+) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], dsig_solana_wire::prover::ProvedSlab), Pool5Error>
+{
+    let (vk_payload, vk_digest) = if sbf {
+        pool5_joinsplit_sbf_vk(wit.depth, form)
+    } else {
+        pool5_joinsplit_vk_in(wit.depth, form).map(|(p, d)| (p.as_slice(), *d))
+    }.ok_or(Pool5Error::InvalidDepth)?;
     if is_zero_32(entropy) {
         return Err(Pool5Error::InvalidSpendGate);
     }
@@ -1239,18 +1298,15 @@ pub fn prove_pool5_joinsplit_in(
     for (i, &word) in pub_raw.iter().enumerate() {
         pub_words[i] = (i as u16, word);
     }
-    let proved = dsig_solana_wire::prover::prove_solana_slab_with_tier(
-        vk_payload,
-        &trace,
-        &pub_words,
-        tier,
-        entropy,
-    );
-    if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
-        return Err(Pool5Error::InvalidSpendGate);
-    }
-    dsig_solana_wire::prover::verify_solana_slab_host_min_tier(vk_payload, &proved, tier)
-        .map_err(|_| Pool5Error::ConservationViolation)?;
+    let prove = if sbf {
+        dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf
+    } else {
+        dsig_solana_wire::prover::prove_solana_slab_batch_with_tier
+    };
+    let proved = prove(vk_payload, &[&trace], &[&pub_words], tier, entropy);
+    verify_joinsplit_with_key(
+        vk_payload, &vk_digest, &stmt, &wit.relayer_terms, tier, &proved,
+    )?;
     Ok((stmt, out_notes, proved))
 }
 
@@ -1279,6 +1335,43 @@ pub fn verify_pool5_joinsplit_in(
     proved: &dsig_solana_wire::prover::ProvedSlab,
 ) -> Result<(), Pool5Error> {
     let (vk_payload, vk_digest) = pool5_joinsplit_vk_in(depth, form).ok_or(Pool5Error::InvalidDepth)?;
+    verify_joinsplit_with_key(vk_payload, vk_digest, stmt, expected_terms, min_tier, proved)
+}
+
+/// Verify a Solana proof with the same segmented-key policy as the frozen
+/// account. The submitter cannot choose which key digest the host accepts.
+#[cfg(feature = "std")]
+pub fn verify_pool5_joinsplit_sbf(
+    depth: usize,
+    form: Pool5JoinSplitForm,
+    stmt: &Pool5JoinSplitPublic,
+    expected_terms: &Pool5JoinSplitRelayerTerms,
+    min_tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    proved: &dsig_solana_wire::prover::ProvedSlab,
+) -> Result<(), Pool5Error> {
+    use dsig_solana_wire::pcs::SolanaSecurityTier;
+    use SolanaSecurityTier::{Everyday80, Standard128};
+    if !matches!(min_tier, Everyday80 | Standard128)
+        || !matches!(SolanaSecurityTier::from_tag(proved.security_tier), Some(Everyday80 | Standard128))
+    {
+        return Err(Pool5Error::InvalidSpendGate);
+    }
+    let (vk, pin) = pool5_joinsplit_sbf_vk(depth, form).ok_or(Pool5Error::InvalidDepth)?;
+    verify_joinsplit_with_key(vk, &pin, stmt, expected_terms, min_tier, proved)
+}
+
+#[cfg(feature = "std")]
+fn verify_joinsplit_with_key(
+    vk_payload: &[u8],
+    vk_digest: &[u8; 32],
+    stmt: &Pool5JoinSplitPublic,
+    expected_terms: &Pool5JoinSplitRelayerTerms,
+    min_tier: dsig_solana_wire::pcs::SolanaSecurityTier,
+    proved: &dsig_solana_wire::prover::ProvedSlab,
+) -> Result<(), Pool5Error> {
+    if proved.batch_count != 1 {
+        return Err(Pool5Error::InvalidSpendGate);
+    }
     if !stmt.verify_relayer_terms(expected_terms) {
         return Err(Pool5Error::InvalidSpendGate);
     }
@@ -1337,6 +1430,19 @@ mod tests {
             relayer_terms: terms,
         };
         (wit, terms)
+    }
+
+    #[test]
+    fn oversized_solana_joinsplit_uses_only_the_frozen_digest() {
+        let (wit, terms) = two_real_witness(12);
+        let form = Pool5JoinSplitForm::Flat;
+        let tier = SolanaSecurityTier::Everyday80;
+        let (stmt, _, proof) = prove_pool5_joinsplit_sbf(&wit, form, tier, &[9; 32]).unwrap();
+        verify_pool5_joinsplit_sbf(12, form, &stmt, &terms, tier, &proof).unwrap();
+        assert!(verify_pool5_joinsplit_in(12, form, &stmt, &terms, tier, &proof).is_err());
+        let mut wrong = terms;
+        wrong.relayer_fee += 1;
+        assert!(verify_pool5_joinsplit_sbf(12, form, &stmt, &wrong, tier, &proof).is_err());
     }
 
     #[test]

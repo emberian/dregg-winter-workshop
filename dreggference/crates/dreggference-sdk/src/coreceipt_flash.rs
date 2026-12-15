@@ -409,6 +409,70 @@ pub fn ix_execute_pool5_joinsplit(
     }
 }
 
+/// Two ordered public payouts share a mint, vault, fee destination and token program.
+#[derive(Clone, Copy, Debug)]
+pub struct JoinSplitPairSplAccounts<'a> {
+    pub recipient_toks: [&'a Address; 2],
+    pub relayer_tok: &'a Address,
+    pub token_program: &'a Address,
+}
+
+/// Settle exactly two statements in the same order used for
+/// [`crate::pool_tab::zk_batch_packets_v1`]. A failed leg rolls back the
+/// entire transaction, including stage consumption and all four nullifiers.
+pub fn ix_execute_pool5_joinsplit_pair(
+    program_id: &Address,
+    relayer: &Address,
+    zk_verifier_program: &Address,
+    zk_stage: &Address,
+    pool_id: &[u8; 32],
+    recipients: [&Address; 2],
+    args: [&ExecutePool5JoinSplitArgs; 2],
+    spl: Option<JoinSplitPairSplAccounts<'_>>,
+) -> Option<Instruction> {
+    let [a, b] = args;
+    let nullifiers = [a.nf0, a.nf1, b.nf0, b.nf1];
+    if a.pub_asset != b.pub_asset
+        || a.pool_root != b.pool_root
+        || a.decimals != b.decimals
+        || nullifiers
+            .iter()
+            .enumerate()
+            .any(|(i, nf)| nullifiers[..i].contains(nf))
+        || (a.pub_asset == NATIVE_SOL_MINT) != spl.is_none()
+    {
+        return None;
+    }
+    a.public_outflow()?.checked_add(b.public_outflow()?)?;
+    let mut ix = ix_execute_pool5_joinsplit(
+        program_id,
+        relayer,
+        zk_verifier_program,
+        zk_stage,
+        pool_id,
+        recipients[0],
+        a,
+        spl.map(|s| JoinSplitSplAccounts {
+            recipient_tok: s.recipient_toks[0],
+            relayer_tok: s.relayer_tok,
+            token_program: s.token_program,
+        }),
+    );
+    ix.data.extend_from_slice(&b.encode_bytes()[1..]);
+    for nf in [&b.nf0, &b.nf1] {
+        ix.accounts.push(AccountMeta::new(
+            pool5_nullifier_pda(program_id, pool_id, nf).0,
+            false,
+        ));
+    }
+    ix.accounts.push(AccountMeta::new(*recipients[1], false));
+    if let Some(s) = spl {
+        ix.accounts
+            .push(AccountMeta::new(*s.recipient_toks[1], false));
+    }
+    Some(ix)
+}
+
 /// Build standalone `dsig-solana-sbf` `OP_VERIFY_MMR_INCLUSION` instruction bound to
 /// `bus_port_commit` (`C_bus`).
 pub fn ix_verify_mmr_bus_link(

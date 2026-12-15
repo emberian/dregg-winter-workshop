@@ -339,11 +339,19 @@ pub fn ix_zk_init_stage_with_tier(
     tier: u8,
     proof_len: u32,
 ) -> Instruction {
+    init_batch(verifier, writer, vk, salt, statements_root, tier, proof_len, 1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn init_batch(
+    verifier: &Address, writer: &Address, vk: &Address, salt: &[u8; 32],
+    statements_root: &[u8; 32], tier: u8, proof_len: u32, count: u16,
+) -> Instruction {
     let mut data = Vec::with_capacity(72);
     data.push(ZK_OP_INIT_STAGE);
     data.extend_from_slice(salt);
     data.extend_from_slice(statements_root);
-    data.extend_from_slice(&1u16.to_le_bytes());
+    data.extend_from_slice(&count.to_le_bytes());
     data.push(tier);
     data.extend_from_slice(&proof_len.to_le_bytes());
     zk_ix(
@@ -382,7 +390,7 @@ pub fn ix_zk_init_stage(
 
 /// Maximum pure-grow `OP_WRITE_STAGE` (`5 B`) instructions packed into one Solana transaction
 /// (`16 * 10,240 B = 163.84 KiB` stage growth per transaction in `< 25k CU`!).
-pub const MAX_PURE_GROW_IXS_PER_TX: usize = 16;
+pub use dsig_solana_wire::packets::MAX_PURE_GROW_IXS_PER_TX;
 
 /// Grow the stage by one resize step (`10,240` bytes) towards its full size without writing.
 /// The first proof write needs the stage to reach `ZK_STAGE_PAYLOAD_OFF + ZK_MAX_CHUNK` bytes, and
@@ -487,6 +495,42 @@ pub fn zk_stage_packets_v1(
     tail_bytes: usize,
     first_crank_steps: u8,
 ) -> Option<Vec<Vec<Instruction>>> {
+    batch_packets(verifier, writer, vk, salt, statements_root, tier, proof, tail_bytes, first_crank_steps, 1)
+}
+
+/// Plan one slab proof of an ordered batch. The application chooses
+/// the expected public words independently, including verdict words.
+/// The account address must identify the intended frozen key.
+/// This checks the envelope before upload. SBF checks the proof.
+#[allow(clippy::too_many_arguments)]
+pub fn zk_batch_packets_v1(
+    verifier: &Address,
+    writer: &Address,
+    vk: &Address,
+    salt: &[u8; 32],
+    expected: &[&[(u16, u64)]],
+    tier: u8,
+    proof: &[u8],
+    tail_bytes: usize,
+    first_crank_steps: u8,
+) -> Option<Vec<Vec<Instruction>>> {
+    use dsig_solana_wire::{prover::encode_batched_statements, slab::parse_batched_pub_io};
+    let (log_b, public) = parse_batched_pub_io(proof)?;
+    if proof[5] != tier || expected.len() != 1 << log_b || expected.iter().any(|v| v.len() > 64) {
+        return None;
+    }
+    let (words, root) = encode_batched_statements(expected);
+    if public != words { return None; }
+    batch_packets(verifier, writer, vk, salt, &root, tier, proof,
+        tail_bytes, first_crank_steps, expected.len() as u16)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn batch_packets(
+    verifier: &Address, writer: &Address, vk: &Address, salt: &[u8; 32],
+    statements_root: &[u8; 32], tier: u8, proof: &[u8], tail_bytes: usize,
+    first_crank_steps: u8, count: u16,
+) -> Option<Vec<Vec<Instruction>>> {
     use dsig_solana_wire::wire::{max_proof_bytes_for_tier, stage_payload_off_for_tier, MAX_RESIZE_STEP};
 
     let off = stage_payload_off_for_tier(tier)?;
@@ -498,7 +542,7 @@ pub fn zk_stage_packets_v1(
         return None;
     }
     let stage = zk_stage_pda(verifier, writer, salt);
-    let init = ix_zk_init_stage_with_tier(
+    let init = init_batch(
         verifier,
         writer,
         vk,
@@ -506,6 +550,7 @@ pub fn zk_stage_packets_v1(
         statements_root,
         tier,
         proof.len() as u32,
+        count,
     );
     let mut finish = vec![ix_zk_freeze_stage(verifier, writer, vk, &stage)];
     if first_crank_steps > 0 {
@@ -527,120 +572,19 @@ fn upload_packets_v1(
     writer: &Address,
     init: Instruction,
     make_write: impl Fn(u32, &[u8]) -> Instruction,
-    mut finish: Vec<Instruction>,
+    finish: Vec<Instruction>,
     payload: &[u8],
     first: usize,
     steps: usize,
 ) -> Option<Vec<Vec<Instruction>>> {
-    // A pure grow has exactly the write header size. V1 has fixed-width
-    // instruction lengths, so measure the four packet shapes once without
-    // serializing the payload. Repeated grows add no new account keys.
-    let room = |setup: bool, seal: bool, extra: bool| {
-        let mut ixs = Vec::new();
-        if setup {
-            ixs.push(init.clone());
-        }
-        ixs.push(make_write(0, &[]));
-        if extra {
-            ixs.push(make_write(0, &[]));
-        }
-        if seal {
-            ixs.extend_from_slice(&finish);
-        }
-        let msg = msg_v1::Message::try_compile_with_config(writer, &ixs, Hash::default(), zk_v1_config(None))
+    dsig_solana_wire::packets::upload(init, make_write, finish, payload, first, steps, |ixs| {
+        let msg = msg_v1::Message::try_compile_with_config(writer, ixs, Hash::default(), zk_v1_config(None))
             .ok()?;
         SOLANA_V1_TX_MAX_BYTES.checked_sub(1 + msg.size() + 64) // prefix + body + signature
-    };
-    let plain = room(false, false, false)?;
-    let grow_size = plain.checked_sub(room(false, false, true)?)?;
-    let capacity = [
-        plain,
-        room(true, false, false)?,
-        room(false, true, false)?,
-        room(true, true, false)?,
-    ];
-
-    // A second write can use the last few dozen bytes in an otherwise
-    // full packet. Try this only if it reduces the number of packets.
-    let mut count = payload
-        .len()
-        .div_ceil(plain - grow_size)
-        .max(steps.div_ceil(MAX_PURE_GROW_IXS_PER_TX + 1));
-    let mut layout = loop {
-        if count > payload.len() {
-            return None;
-        }
-        let mut left = steps.saturating_sub(count).max(first);
-        let mut packets = Vec::with_capacity(count);
-        for i in 0..count {
-            let room = capacity[usize::from(i == 0) + 2 * usize::from(i + 1 == count)];
-            let free = room.saturating_sub(ZK_MAX_CHUNK_V1) / grow_size;
-            let grows = left.min(
-                free.min(MAX_PURE_GROW_IXS_PER_TX)
-                    .max(if i == 0 { first } else { 0 }),
-            );
-            left -= grows;
-            packets.push((grows, room - grows * grow_size));
-        }
-        // Spend space in the already short first packet before shrinking
-        // any full writes. The last packet reserves its freeze/crank space.
-        let mut single_capacity = 0;
-        for (grows, room) in &mut packets {
-            let extra = left.min(MAX_PURE_GROW_IXS_PER_TX - *grows);
-            *grows += extra;
-            *room -= extra * grow_size;
-            single_capacity += (*room).min(ZK_MAX_CHUNK_V1);
-            left -= extra;
-        }
-        let mut deficit = payload.len().saturating_sub(single_capacity);
-        for (grows, room) in &mut packets {
-            // A second write also grows the stage, so replace one pure
-            // grow if present. Init never has spare room for two writes.
-            let overhead = if *grows == 0 { grow_size } else { 0 };
-            let extra = deficit.min(room.saturating_sub(ZK_MAX_CHUNK_V1 + overhead));
-            if extra != 0 {
-                *grows = grows.saturating_sub(1);
-                deficit -= extra;
-            }
-            *room = (*room).min(ZK_MAX_CHUNK_V1) + extra;
-        }
-        if left == 0 && deficit == 0 {
-            break packets;
-        }
-        count += 1;
-    };
-
-    // Give the slack to the first write, preserving contiguous offsets.
-    let mut remaining = payload.len();
-    for (i, (_, bytes)) in layout.iter_mut().enumerate().rev() {
-        *bytes = (*bytes).min(remaining - i);
-        remaining -= *bytes;
-    }
-    let mut packets = Vec::with_capacity(count);
-    let mut offset = 0;
-    let mut tag = u32::MAX;
-    for (grows, bytes) in layout {
-        let mut packet = Vec::new();
-        if offset == 0 {
-            packet.push(init.clone());
-        }
-        for _ in 0..grows {
-            packet.push(make_write(tag, &[]));
-            tag -= 1;
-        }
-        for chunk in payload[offset..offset + bytes].chunks(ZK_MAX_CHUNK_V1) {
-            packet.push(make_write(offset as u32, chunk));
-            offset += chunk.len();
-        }
-        if offset == payload.len() {
-            packet.append(&mut finish);
-        }
-        packets.push(packet);
-    }
-    Some(packets)
+    })
 }
 
-fn zk_v1_config(compute_unit_limit: Option<u32>) -> V1TransactionConfig {
+pub(crate) fn zk_v1_config(compute_unit_limit: Option<u32>) -> V1TransactionConfig {
     // Omitted v1 config fields default to zero. Set both limits explicitly.
     V1TransactionConfig::empty()
         .with_compute_unit_limit(compute_unit_limit.unwrap_or(200_000))
@@ -727,8 +671,9 @@ pub fn ix_zk_verify_crank(
 
 // These exact depth-two Pool5 keys have measured WPRG row costs. Refreshed
 // keys automatically fall back to the verifier defaults pending profiling.
-// See tests/pool5_payword102_and_relayer_litesvm.rs for the SBF measurements.
-fn profiled_pool5_weights(stage: &[u8]) -> bool {
+// See tests/pool5_{payword102_and_relayer,coreceipt_flash}_litesvm.rs.
+fn profiled_pool5_weights(stage: &[u8], tier: u8) -> Option<u16> {
+    use dreggference_wire::anon_pool::ZK_RECEIPT_TIER_STANDARD128;
     use dsig_solana_wire::wire::{STAGE_STATEMENTS_ROOT, STAGE_VK_DIGEST};
     const PAYWORD: [u8; 32] = [
         247, 184, 65, 77, 227, 123, 51, 254, 18, 170, 225, 246, 236, 240, 81, 9,
@@ -742,10 +687,35 @@ fn profiled_pool5_weights(stage: &[u8]) -> bool {
         0, 70, 90, 70, 253, 28, 78, 145, 249, 132, 54, 161, 198, 89, 136, 181,
         109, 221, 180, 92, 92, 127, 163, 196, 231, 42, 93, 14, 23, 144, 163, 6,
     ];
-    matches!(
-        stage.get(STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT).and_then(|d| <[u8; 32]>::try_from(d).ok()),
-        Some(PAYWORD | SPEND | JOINSPLIT)
-    )
+    const FILL: [u8; 32] = [
+        22, 105, 194, 15, 43, 149, 115, 244, 156, 5, 178, 224, 28, 21, 183, 92,
+        151, 237, 199, 232, 142, 202, 49, 220, 149, 255, 61, 100, 66, 75, 109, 13,
+    ];
+    const CONSOLIDATE: [u8; 32] = [
+        6, 1, 158, 42, 213, 179, 129, 158, 192, 11, 129, 170, 144, 27, 116, 242,
+        144, 179, 174, 107, 177, 214, 217, 4, 38, 241, 236, 185, 163, 161, 197, 15,
+    ];
+    // Native segmented VK digest, not the monolithic EVM fixture digest.
+    const JOINSPLIT_D12: [u8; 32] = [
+        23, 189, 224, 158, 18, 164, 65, 208, 58, 19, 144, 172, 173, 203, 213, 247,
+        83, 151, 222, 58, 208, 176, 240, 63, 119, 31, 252, 252, 23, 198, 212, 61,
+    ];
+    // The depth-ten Spine outbox pool key also fits 260-row cranks.
+    // See the fused payout and challenged object in svm_spine_vault.
+    const EVERYDAY: &[[u8; 32]] = &[
+        PAYWORD, SPEND, JOINSPLIT, JOINSPLIT_D12, FILL, CONSOLIDATE,
+        dreggference_wire::pool_spend::POOL_SPEND_VK_DIGEST,
+    ];
+    const STANDARD: &[[u8; 32]] = &[SPEND, FILL, CONSOLIDATE];
+    let digest = stage.get(STAGE_VK_DIGEST..STAGE_STATEMENTS_ROOT)?;
+    // Signed v1 LiteSVM packets peaked at 1.252M and 1.212M CU respectively.
+    match tier {
+        ZK_RECEIPT_TIER if EVERYDAY.iter().any(|key| key == digest) => Some(260),
+        // The prefix Spine rail is denser. 190 rows peak at 1.246M CU.
+        ZK_RECEIPT_TIER if digest == dreggference_wire::spine_outbox::SPINE_OUTBOX_SLBC_VK_DIGEST => Some(190),
+        ZK_RECEIPT_TIER_STANDARD128 if STANDARD.iter().any(|key| key == digest) => Some(90),
+        _ => None,
+    }
 }
 
 /// Select the crank schedule from the stage header. An unprofiled VK keeps
@@ -766,20 +736,70 @@ pub fn ix_zk_verify_crank_auto(
     } else {
         stage_data.get(STAGE_CRANK_STEP).copied().unwrap_or(STEP_OUTER)
     };
-    let (max_steps, row_chunk): (u8, Option<u16>) = if tier == ZK_RECEIPT_TIER {
-        match step {
-            // Checked cycles with 32-row correlation tables. 260 rows reached
-            // 1.252M CU in LiteSVM, below the 1.4M transaction budget.
-            STEP_WPRG_WEIGHTS if profiled_pool5_weights(stage_data) => (1, Some(260)),
-            STEP_OUTER_CONST if profiled_pool5_weights(stage_data) => (2, None),
-            STEP_INNER_FINAL => (2, None), // inner final and ring switch
-            _ => (1, None),
-        }
-    } else {
-        // Standard128 (`Ext5`, 48 B double-Keccak): each chunk is already tuned near 1.0–1.25M CU.
-        (1, None)
+    let rows = profiled_pool5_weights(stage_data, tier);
+    let (max_steps, row_chunk) = match step {
+        STEP_WPRG_WEIGHTS => (1, rows),
+        STEP_OUTER_CONST if tier == ZK_RECEIPT_TIER && rows.is_some() => (2, None),
+        // Merge inner final and ring switch on measured Standard128 keys too.
+        STEP_INNER_FINAL if tier == ZK_RECEIPT_TIER || rows.is_some() => (2, None),
+        _ => (1, None),
     };
     ix_zk_verify_crank(verifier, vk, stage, max_steps, row_chunk)
+}
+
+/// True when the slab's last polynomial check can run immediately before
+/// application consumption, or verification has already finished. This is a
+/// scheduling hint. Only the verifier CPI establishes receipt validity.
+pub fn zk_stage_can_finish(data: &[u8]) -> bool {
+    use dsig_solana_wire::slab::{STEP_FINAL_CHECK, STEP_INNER_TREES};
+    use dsig_solana_wire::wire::{STAGE_TREE_CURSOR, STAGE_TIER, STAGE_TAIL_LEN, STAGE_PAYLOAD_OFF};
+    use dsig_solana_wire::pcs::BaseFoldParams;
+    use dsig_solana_wire::wire::{
+        PHASE_VERIFYING, STAGE_CRANK_STEP, STAGE_KIND, STAGE_KIND_SLAB, STAGE_MAGIC,
+        STAGE_PHASE, STAGE_STATE_OFF,
+    };
+    if data.len() < STAGE_STATE_OFF || &data[..8] != STAGE_MAGIC || data[STAGE_KIND] != STAGE_KIND_SLAB {
+        return false;
+    }
+    if zk_stage_verified(data) { return true; }
+    if data[STAGE_PHASE] != PHASE_VERIFYING { return false; }
+    if data[STAGE_CRANK_STEP] == STEP_FINAL_CHECK { return true; }
+    // Tailed Everyday80 stages fuse the final tree and polynomial check.
+    // Frozen proof header bytes 6 and 8 carry word vars and log batch.
+    if data[STAGE_CRANK_STEP] != STEP_INNER_TREES || data[STAGE_TIER] != ZK_RECEIPT_TIER
+        || data[STAGE_TAIL_LEN..STAGE_TAIL_LEN + 4] == [0; 4] || data.len() < STAGE_PAYLOAD_OFF + 9
+    { return false; }
+    let vars = data[STAGE_PAYLOAD_OFF + 6] as usize + data[STAGE_PAYLOAD_OFF + 8] as usize;
+    BaseFoldParams::everyday80(vars)
+        .is_some_and(|params| data[STAGE_TREE_CURSOR] as usize + 1 == params.num_trees)
+}
+
+/// Finish an authenticated read of `stage` from `verifier` and let the
+/// application consume it atomically. The writer signs the consumer, which
+/// checks the key and statement by CPI. Budget both calls together and
+/// check the signed size. If either limit would be exceeded, crank separately
+/// and resume with a fresh read. A failed application rolls back the crank.
+pub fn zk_finish_stage(
+    verifier: &Address,
+    stage: &Address,
+    data: &[u8],
+    consumer: Instruction,
+) -> Option<Vec<Instruction>> {
+    use dsig_solana_wire::wire::{STAGE_VK_KEY, STAGE_VK_DIGEST, STAGE_WRITER};
+    if !zk_stage_can_finish(data)
+        || !consumer.accounts.iter().any(|a| a.pubkey == *stage && a.is_writable)
+        || !consumer.accounts.iter().any(|a| a.pubkey == *verifier)
+        || !consumer.accounts.iter().any(|a| a.is_signer && a.pubkey.as_ref() == &data[STAGE_WRITER..STAGE_VK_KEY])
+    {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(2);
+    if !zk_stage_verified(data) {
+        let vk = Address::new_from_array(data[STAGE_VK_KEY..STAGE_VK_DIGEST].try_into().ok()?);
+        packet.push(ix_zk_verify_crank(verifier, &vk, stage, 1, None));
+    }
+    packet.push(consumer);
+    Some(packet)
 }
 
 /// Abandon a stage in any phase, returning all of its rent to `writer`.

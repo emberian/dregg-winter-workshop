@@ -19,7 +19,7 @@ use dreggference_sdk::coreceipt_flash::{
     ix_spend_pool5_private, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda,
 };
 use dreggference_sdk::pool_tab::{
-    build_zk_tx_auto, build_zk_tx_v1, ix_zk_freeze_vk, ix_zk_verify_crank_auto,
+    build_zk_tx_v1, ix_zk_freeze_vk, ix_zk_verify_crank_auto,
     zk_vk_packets_v1, zk_stage_packets_v1, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
 };
 use dreggference_sdk::{
@@ -43,6 +43,7 @@ use dreggference_wire::pool5_payword::{
 use dreggference_wire::protocol::{
     DreggError, InitConfigArgs, DEFAULT_SLASH_BPS, DEFAULT_TREASURY_BPS, MIN_UNBOND_SLOTS,
 };
+use dreggference_wire::pool5_joinsplit::Pool5JoinSplitForm;
 use dsig_solana_wire::pcs::SolanaSecurityTier;
 use dsig_solana_wire::wprg::VkView;
 use litesvm::types::{FailedTransactionMetadata, TransactionMetadata};
@@ -94,9 +95,14 @@ fn send_meta(
 ) -> TransactionMetadata {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None).expect("build tx");
-    svm.send_transaction(tx)
-        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")))
+    let tx = build_zk_tx_v1(ixs, &payer.pubkey(), signers, bh, Some(1_400_000)).unwrap();
+    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    assert!(bytes <= 4096);
+    let meta = svm
+        .send_transaction(tx)
+        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")));
+    eprintln!("v1 ledger op={} bytes={bytes} cu={}", ixs.last().unwrap().data[0], meta.compute_units_consumed);
+    meta
 }
 
 fn send_err(
@@ -107,7 +113,9 @@ fn send_err(
 ) -> FailedTransactionMetadata {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None).expect("build tx");
+    let tx = build_zk_tx_v1(ixs, &payer.pubkey(), signers, bh, Some(1_400_000)).unwrap();
+    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    assert!(bytes <= 4096);
     svm.send_transaction(tx)
         .expect_err("expected transaction to fail")
 }
@@ -185,40 +193,9 @@ fn token22_balance(svm: &LiteSVM, addr: &Address) -> u64 {
         .amount
 }
 
-#[derive(Debug, Default)]
-struct Cost {
-    packets: usize,
-    bytes: usize,
-    max_bytes: usize,
-    cu: u64,
-    peak: u64,
-}
-
-impl Cost {
-    fn send(&mut self, svm: &mut LiteSVM, writer: &Keypair, ixs: &[Instruction]) -> u64 {
-        svm.expire_blockhash();
-        let tx = build_zk_tx_v1(
-            ixs,
-            &writer.pubkey(),
-            &[writer],
-            svm.latest_blockhash(),
-            Some(1_400_000),
-        )
-        .unwrap();
-        let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
-        assert!(bytes <= 4096);
-        let cu = svm
-            .send_transaction(tx)
-            .unwrap_or_else(|e| panic!("packet {} failed: {e:?}", self.packets))
-            .compute_units_consumed;
-        self.packets += 1;
-        self.bytes += bytes;
-        self.max_bytes = self.max_bytes.max(bytes);
-        self.cu += cu;
-        self.peak = self.peak.max(cu);
-        cu
-    }
-}
+#[path = "support/v1.rs"]
+mod v1;
+use v1::Cost;
 
 fn upload_and_freeze_vk(
     svm: &mut LiteSVM,
@@ -241,7 +218,7 @@ fn upload_and_freeze_vk(
         cost.send(svm, writer, &[ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)]);
         freezes += 1;
     }
-    eprintln!("VK bytes={} freezes={freezes} {cost:?}", vk_payload.len());
+    eprintln!("VK bytes={} extra_freezes={freezes} {cost:?}", vk_payload.len());
     assert!(zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data));
     vk_pda
 }
@@ -274,6 +251,38 @@ fn stage_and_crank_proof(
         1,
     )
     .expect("v1 stage plan");
+    run_packets(
+        svm,
+        verifier,
+        writer,
+        vk_pda,
+        stage_pda,
+        packets,
+        tier,
+        proof.len(),
+        tail_len,
+        crank_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_packets(
+    svm: &mut LiteSVM,
+    verifier: &Address,
+    writer: &Keypair,
+    vk_pda: &Address,
+    stage_pda: Address,
+    packets: Vec<Vec<Instruction>>,
+    tier: u8,
+    proof_len: usize,
+    tail_len: usize,
+    crank_budget: usize,
+) -> Address {
+    use dsig_solana_wire::slab::{STEP_INNER_TREES, STEP_TREE0_LEAVES};
+    use dsig_solana_wire::wire::{STAGE_ACTIVE_COUNT, STAGE_PROOF_CURSOR, STAGE_TREE_CURSOR};
+    let mut prefix = None;
+    let mut active = [0usize; 8];
+    let mut trees = 0;
     let mut cost = Cost::default();
     for ixs in &packets {
         cost.send(svm, writer, ixs);
@@ -285,8 +294,37 @@ fn stage_and_crank_proof(
     let upload_cu = cost.cu;
     while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
         let acc = svm.get_account(&stage_pda).unwrap();
+        // The verifier already counted each distinct fiber. Record its
+        // first live frontier before a subsequent crank can merge it.
+        let tree = acc.data[STAGE_TREE_CURSOR] as usize;
+        if acc.data[STAGE_CRANK_STEP] == STEP_TREE0_LEAVES && prefix.is_none() {
+            prefix = Some(u32::from_le_bytes(
+                acc.data[STAGE_PROOF_CURSOR..STAGE_PROOF_CURSOR + 4]
+                    .try_into()
+                    .unwrap(),
+            ) as usize);
+            active[0] = u16::from_le_bytes(
+                acc.data[STAGE_ACTIVE_COUNT..STAGE_ACTIVE_COUNT + 2]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            trees = 1;
+        }
         let ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data);
         let cu = cost.send(svm, writer, &[ix]);
+        if acc.data[STAGE_CRANK_STEP] == STEP_INNER_TREES && tree == trees {
+            let next = svm.get_account(&stage_pda).unwrap();
+            active[tree] = u16::from_le_bytes(
+                next.data[STAGE_ACTIVE_COUNT..STAGE_ACTIVE_COUNT + 2]
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            if next.data[STAGE_CRANK_STEP] != STEP_INNER_TREES
+                || next.data[STAGE_TREE_CURSOR] as usize != tree
+            {
+                trees += 1;
+            }
+        }
         match acc.data[STAGE_CRANK_STEP] {
             STEP_WPRG_WEIGHTS => weights += cu,
             STEP_INNER_EQ | STEP_OUTER_EQ => eq += cu,
@@ -294,8 +332,23 @@ fn stage_and_crank_proof(
         }
         assert!(cost.packets - packets.len() <= crank_budget);
     }
+    if let Some(prefix) = prefix {
+        let (ext, digest, salt) = if tier == ZK_RECEIPT_TIER {
+            (24, 32, 16)
+        } else {
+            (40, 48, 32)
+        };
+        let leaf_bytes = active[0] * (16 + 2 * ext + salt);
+        let inner_bytes = active[..trees]
+            .windows(2)
+            .map(|w| (4 * w[1] - w[0]) * ext)
+            .sum::<usize>();
+        let paths = proof_len - prefix - leaf_bytes - inner_bytes;
+        assert_eq!(paths % digest, 0);
+        eprintln!("proof census prefix={prefix} stage0={leaf_bytes} inner={inner_bytes} siblings={paths} frontiers={:?}",&active[..trees]);
+    }
     eprintln!("proof={} tail={tail_len} through_first={} remaining={} remaining_cu={} weights={weights} eq={eq} {cost:?}",
-        proof.len(), packets.len(), cost.packets - packets.len(), cost.cu - upload_cu);
+        proof_len, packets.len(), cost.packets - packets.len(), cost.cu - upload_cu);
     stage_pda
 }
 
@@ -560,7 +613,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof1.proof_bytes,
-        76,
+        71,
     );
     let refund_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: refund_stmt1.pool_root,
@@ -605,7 +658,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &settle_proof1.statements_root,
         ZK_RECEIPT_TIER,
         &settle_proof1.proof_bytes,
-        76,
+        71,
     );
     let settle_args1 = SettleOrRefundPool5PayWordArgs {
         pool_root: settle_stmt1.pool_root,
@@ -764,7 +817,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &refund_proof2.statements_root,
         ZK_RECEIPT_TIER,
         &refund_proof2.proof_bytes,
-        76,
+        71,
     );
     send_meta(
         &mut svm,
@@ -895,7 +948,7 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
         &spend_proved.statements_root,
         ZK_RECEIPT_TIER,
         &spend_proved.proof_bytes,
-        52,
+        47,
     );
 
     // Negative: Relayer attempting to redirect `3,500` Token-2022 withdrawal to `relayer_hijack_tok` fails!
@@ -945,10 +998,45 @@ fn litesvm_sbfv3_opcode102_shielded_payword_settle_refund_and_gasless_relayer_e2
 
 #[test]
 fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
+    exercise_joinsplit(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51);
+}
+
+// Permit one extra crank for sampling variation. The two production-depth
+// tests use the same ledger flow and public constraints with different VKs.
+#[test]
+fn joinsplit_d12_flat() {
+    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Flat, 91);
+}
+
+#[test]
+fn joinsplit_d12_banked() {
+    exercise_joinsplit(Pool5DepthMode::ProductionD12, Pool5JoinSplitForm::Banked, 76);
+}
+
+#[path = "support/funded_pair.rs"]
+mod funded_pair;
+
+#[test]
+fn funded_ordered_joinsplit_pair() {
+    exercise_joinsplit_with_pair(Pool5DepthMode::FastD2, Pool5JoinSplitForm::Flat, 51, true);
+}
+
+fn exercise_joinsplit(mode: Pool5DepthMode, form: Pool5JoinSplitForm, budget: usize) {
+    exercise_joinsplit_with_pair(mode, form, budget, false)
+}
+
+fn exercise_joinsplit_with_pair(
+    mode: Pool5DepthMode,
+    form: Pool5JoinSplitForm,
+    budget: usize,
+    pair: bool,
+) {
+    use dreggference_wire::coreceipt_flash::coreceipt_fill_d12_vk;
+    use dreggference_wire::pool5_payword::pool5_payword_d12_vk;
     use dreggference_sdk::coreceipt_flash::{ix_execute_pool5_joinsplit, JoinSplitSplAccounts};
     use dreggference_wire::pool5::{pool5_owner_root, pool5_pk_prf};
     use dreggference_wire::pool5_joinsplit::{
-        pool5_joinsplit_memo_hash, pool5_joinsplit_vk, prove_pool5_joinsplit,
+        pool5_joinsplit_memo_hash, pool5_joinsplit_sbf_vk, prove_pool5_joinsplit_sbf,
         ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitRelayerTerms,
         Pool5JoinSplitWitness,
     };
@@ -1022,12 +1110,22 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
     let attacker_wallet = Address::new_unique();
     let attacker_tok = create_token22_account(&mut svm, usdc_mint, attacker_wallet, 0);
 
-    let (_, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::FastD2);
-    let (_, fill_vk_digest) = coreceipt_fill_d2_vk();
-    let (_, payword_vk_digest) = pool5_payword_d2_vk();
-    let (js_vk_payload, js_vk_digest) = pool5_joinsplit_vk(2).unwrap();
+    let depth = mode.depth();
+    let (_, spend_vk_digest) = pool5_spend_vk(mode);
+    let ((_, fill_vk_digest), (_, payword_vk_digest)) = match mode {
+        Pool5DepthMode::FastD2 => (coreceipt_fill_d2_vk(), pool5_payword_d2_vk()),
+        Pool5DepthMode::ProductionD12 => (coreceipt_fill_d12_vk(), pool5_payword_d12_vk()),
+    };
+    let (js_vk_payload, js_vk_digest) = pool5_joinsplit_sbf_vk(depth, form).unwrap();
+    eprintln!("d{depth} {form:?}");
     let js_vk_pda =
         upload_and_freeze_vk(&mut svm, &verifier_id, &authority, &[0xD1; 32], js_vk_payload);
+
+    // The host pin must be identical to the immutable digest assembled by
+    // the program, including both ordered halves for the flat depth-12 key.
+    let vk_data = svm.get_account(&js_vk_pda).unwrap().data;
+    use dsig_solana_wire::wire::{VK_DIGEST, VK_PHASE};
+    assert_eq!(&vk_data[VK_DIGEST..VK_PHASE], &js_vk_digest);
 
     let pool_id = [0x71; 32];
     let cluster_genesis = [0x72; 32];
@@ -1045,8 +1143,8 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
                 spend_vk_digest: *spend_vk_digest,
                 coreceipt_fill_vk_digest: *fill_vk_digest,
                 payword_vk_digest: *payword_vk_digest,
-                joinsplit_vk_digest: *js_vk_digest,
-                depth: 2,
+                joinsplit_vk_digest: js_vk_digest,
+                depth: depth as u8,
                 min_security_tier: ZK_RECEIPT_TIER,
             },
         )],
@@ -1057,7 +1155,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
     let sk = [0x41u8; 32];
     let guard = [0x52u8; 32];
     let owner = pool5_owner_root(&pool5_pk_prf(&sk), &guard);
-    let mut tree = SparsePool5Tree::new(2).unwrap();
+    let mut tree = SparsePool5Tree::new(depth).unwrap();
     let note0 = DrgPool5Note::standard(usdc_mint.to_bytes(), 700, owner, [0x11; 24]);
     let note1 = DrgPool5Note::standard(usdc_mint.to_bytes(), 500, owner, [0x22; 24]);
     for note in [note0, note1] {
@@ -1089,7 +1187,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         memo_hash,
     };
     let wit = Pool5JoinSplitWitness {
-        depth: 2,
+        depth,
         pool_root: root,
         pool_scope,
         tx_asset_id: usdc_mint.to_bytes(),
@@ -1117,7 +1215,25 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         out_note1: DrgPool5Note::standard(usdc_mint.to_bytes(), 500, owner, [0x44; 24]),
         relayer_terms,
     };
-    let (stmt, _, proved) = prove_pool5_joinsplit(&wit, SolanaSecurityTier::Everyday80).unwrap();
+    if pair {
+        return funded_pair::Pair {
+            program: program_id,
+            verifier: verifier_id,
+            vk: js_vk_pda,
+            payload: js_vk_payload,
+            pool_id,
+            depositor: &depositor,
+            depositor_tok,
+            relayer: &relayer_kp,
+            relayer_tok,
+            first_tok: recipient_tok,
+        }
+        .exercise(&mut svm, tree, wit);
+    }
+    let mut entropy = [0u8; 32];
+    dsig_field::rng::XofRng::from_os().unwrap().fill(&mut entropy);
+    let (stmt, _, proved) =
+        prove_pool5_joinsplit_sbf(&wit, form, SolanaSecurityTier::Everyday80, &entropy).unwrap();
     let stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
@@ -1128,7 +1244,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        56,
+        budget,
     );
     let args = ExecutePool5JoinSplitArgs::from_public(&stmt, memo_hash, 6);
 
@@ -1268,7 +1384,7 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         &proved.statements_root,
         ZK_RECEIPT_TIER,
         &proved.proof_bytes,
-        56,
+        budget,
     );
     let replay_err = send_err(
         &mut svm,
@@ -1294,4 +1410,139 @@ fn litesvm_sbfv3_opcode103_pool5_joinsplit_gasless_relayer_e2e() {
         DreggError::NullifierAlreadySpent as u32,
         "opcode103_double_spend_replay",
     );
+}
+
+/// Compare one proof and an ordered pair under the same registered key.
+/// This control exercises only verification and statement binding.
+/// `funded_ordered_joinsplit_pair` separately measures actual token payments.
+#[test]
+#[ignore = "two Pool5 proofs and v1 SBF verification"]
+fn ordered_joinsplit_pair() {
+    use dreggference_sdk::pool_tab::{ix_zk_close_stage, zk_batch_packets_v1};
+    use dreggference_wire::pool5::{pool5_owner_root, pool5_pk_prf};
+    use dreggference_wire::pool5_joinsplit::*;
+    use dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf;
+    use dsig_solana_wire::wire::{STAGE_BATCH_COUNT, STAGE_STATEMENTS_ROOT};
+    let mut svm = LiteSVM::new();
+    let verifier = Address::new_from_array([0xE9; 32]);
+    svm.add_program_from_file(verifier, deploy_so("dsig_solana_sbf.so"))
+        .unwrap();
+    let writer = Keypair::new();
+    svm.airdrop(&writer.pubkey(), 100 * SOL).unwrap();
+    let form = Pool5JoinSplitForm::Flat;
+    let (payload, digest) = pool5_joinsplit_sbf_vk(2, form).unwrap();
+    let vk = upload_and_freeze_vk(&mut svm, &verifier, &writer, &[0xd4; 32], payload);
+    let view = VkView::parse(payload).unwrap();
+    let tier = SolanaSecurityTier::Everyday80;
+    let tail = view.wprg.scratch_tail_bytes_for_tier(tier.tag());
+    let (asset, scope, guard) = ([7; 32], [13; 32], [17; 32]);
+    let sk = [21u8, 22];
+    let owner = sk.map(|k| pool5_owner_root(&pool5_pk_prf(&[k; 32]), &guard));
+    let mut tree = SparsePool5Tree::new(2).unwrap();
+    let notes: [_; 4] = core::array::from_fn(|j| {
+        DrgPool5Note::standard(asset, 600, owner[j / 2], [j as u8 + 1; 24])
+    });
+    let mut root = [0; 32];
+    for note in notes {
+        root = tree.insert(note.commitment()).unwrap().1;
+    }
+    let mut traces = Vec::new();
+    let mut public = Vec::new();
+    for i in 0..2 {
+        let terms = Pool5JoinSplitRelayerTerms {
+            recipient: [30 + i as u8; 32],
+            relayer: writer.pubkey().to_bytes(),
+            relayer_fee: 20,
+            public_withdraw_amount: 80,
+            target_chain_scope: scope,
+            memo_hash: [40 + i as u8; 32],
+        };
+        let wit = Pool5JoinSplitWitness {
+            depth: 2,
+            pool_root: root,
+            pool_scope: scope,
+            tx_asset_id: asset,
+            inputs: core::array::from_fn(|k| {
+                let j = i * 2 + k;
+                Pool5JoinSplitInput {
+                    is_dummy: false,
+                    sk_spend: [sk[i]; 32],
+                    guardian_policy_root: guard,
+                    note: notes[j],
+                    leaf_idx: j as u64,
+                    path: tree.opening(j as u32).unwrap().0,
+                    bus_salt: [50 + j as u8; 32],
+                }
+            }),
+            out_note0: DrgPool5Note::standard(asset, 500, owner[i], [61; 24]),
+            out_note1: DrgPool5Note::standard(asset, 600, owner[i], [62; 24]),
+            relayer_terms: terms,
+        };
+        let (stmt, _, trace) = wit.build_statement_and_trace_in(form).unwrap();
+        assert_eq!(stmt.relayer_recipient_binding, terms.binding());
+        public.push(
+            stmt.public_words()
+                .into_iter()
+                .enumerate()
+                .map(|(j, w)| (j as u16, w))
+                .collect::<Vec<_>>(),
+        );
+        traces.push(trace);
+    }
+    for n in [1usize, 2] {
+        let inputs: Vec<_> = traces[..n].iter().map(|v| v.as_slice()).collect();
+        let expected: Vec<_> = public[..n].iter().map(|v| v.as_slice()).collect();
+        let mut entropy = [0; 32];
+        dsig_field::rng::XofRng::from_os()
+            .unwrap()
+            .fill(&mut entropy);
+        let proof = prove_solana_slab_batch_for_sbf(payload, &inputs, &expected, tier, &entropy);
+        assert_eq!(proof.vk_digest, digest);
+        let salt = [70 + n as u8; 32];
+        let plan = |words: &[&[(u16, u64)]]| {
+            zk_batch_packets_v1(
+                &verifier,
+                &writer.pubkey(),
+                &vk,
+                &salt,
+                words,
+                tier.tag(),
+                &proof.proof_bytes,
+                tail,
+                1,
+            )
+        };
+        assert!(plan(&expected[..n - 1]).is_none());
+        if n == 2 {
+            assert!(plan(&[expected[1], expected[0]]).is_none());
+        }
+        let stage = zk_stage_pda(&verifier, &writer.pubkey(), &salt);
+        eprintln!("JoinSplit batch {n}");
+        run_packets(
+            &mut svm,
+            &verifier,
+            &writer,
+            &vk,
+            stage,
+            plan(&expected).unwrap(),
+            tier.tag(),
+            proof.proof_bytes.len(),
+            tail,
+            90,
+        );
+        let account = svm.get_account(&stage).unwrap();
+        assert_eq!(
+            &account.data[STAGE_BATCH_COUNT..STAGE_BATCH_COUNT + 2],
+            &(n as u16).to_le_bytes()
+        );
+        assert_eq!(
+            &account.data[STAGE_STATEMENTS_ROOT..STAGE_STATEMENTS_ROOT + 32],
+            &proof.statements_root
+        );
+        Cost::default().send(
+            &mut svm,
+            &writer,
+            &[ix_zk_close_stage(&verifier, &writer.pubkey(), &stage)],
+        );
+    }
 }
