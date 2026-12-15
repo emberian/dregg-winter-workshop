@@ -34,19 +34,27 @@ def samples(log):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("log", type=Path, help="local diagnostic log (one test thread)")
+    parser.add_argument("log", nargs="?", type=Path, help="local diagnostic log (one test thread)")
     parser.add_argument("--books", type=Path, help="emitted books (default log directory)")
     parser.add_argument("--binary", type=Path, help="prebuilt profile_recursive_shape example")
     parser.add_argument("--input", help="filter by input bit_vars, or 'composed'")
     parser.add_argument("--bank-cap", type=int, help="price a public bank-lane ceiling and one repeated disabled lane")
     parser.add_argument("--arena-cap", type=int, help="price a public Arena ceiling in words with a zero suffix")
+    parser.add_argument("--envelope", action="store_true", help="price the standalone q30 worst-case shape using --books")
     args = parser.parse_args()
-    traces = [r for r in samples(args.log) if args.input in (None, r[0])]
+    if args.envelope:
+        if not args.books or any(v is not None for v in (args.log, args.input, args.bank_cap, args.arena_cap)):
+            parser.error("--envelope requires --books and uses its own counts and caps")
+        traces = [("q30 envelope", "q30.sembook", "-", "envelope", "-")]
+    elif args.log:
+        traces = [r for r in samples(args.log) if args.input in (None, r[0])]
+    else:
+        parser.error("provide a log or use --envelope --books DIR")
     if not traces:
         parser.error("no matching activation vectors")
-    if len(traces) != 1 and (args.bank_cap is not None or args.arena_cap is not None):
-        parser.error("select one trace with --input when specifying cap")
-    binary = args.binary
+    if len({r[0] for r in traces}) > 1 and (args.bank_cap is not None or args.arena_cap is not None):
+        parser.error("select one input size with --input when specifying a cap")
+    binary = args.binary.resolve() if args.binary else None
     if not binary:
         root = Path(__file__).resolve().parents[1]
         target = os.environ.get("CARGO_TARGET_DIR", "target")
@@ -54,7 +62,8 @@ def main():
                         "--example", "profile_recursive_shape"], cwd=root, check=True)
         binary = root / target / "debug/examples/profile_recursive_shape"
     for name, book, arena, counts, live in traces:
-        print(f"{name} input, arena={arena}, bank_cap={args.bank_cap}, arena_cap={args.arena_cap}", flush=True)
+        if not args.envelope:
+            print(f"{name} input, arena={arena}, bank_cap={args.bank_cap}, arena_cap={args.arena_cap}", flush=True)
         subprocess.run([binary, (args.books or args.log.parent) / book, arena, counts.replace(" ", ""),
                         live,
                         str(args.bank_cap) if args.bank_cap is not None else "-",
