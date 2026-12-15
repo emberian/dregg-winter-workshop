@@ -11,6 +11,10 @@ Output is 32 GF192 scalars in draw order (zero-based):
 Then 43+31+22 unsigned 32-bit big-endian positions in draw order, with
 duplicates preserved. Caller must separately constrain the supplied point,
 tensor reading, all sumchecks and each tree against these same bytes.
+In --words mode replace the 1,536-byte tensor by the public 24-byte value.
+The first nine output slots are reserved zeros. The other slots keep their
+roles and offsets but use the new transcript, so all challenge values change.
+
 Example (set RUSTUP_TOOLCHAIN to the version that produced the rlibs):
 python3 -B p3_transcript.py --rlib /path/libp3_binary_field-xxx.rlib \
     --solc /path/solc-0.8.30 --export /path/wallet /path/panzk
@@ -90,9 +94,13 @@ QUERIES = [(43, 18), (31, 16), (22, 15)]
 LOW = b"".join((1 << i).to_bytes(24, "little") for i in range(64))
 
 
-def payload(path):
+WORD_WIRE = tuple(("value", 24) if k == "tensor" else (k, n) for k, n in WIRE)
+WORD_DOMAIN = b"Dregg/WHIR/words/v1....."
+
+
+def payload(path, words=False):
     data = bytearray()
-    for name, size in WIRE:
+    for name, size in WORD_WIRE if words else WIRE:
         part = (Path(path) / (name + ".bin")).read_bytes()
         if len(part) != size:
             raise ValueError(f"wrong length for {name}")
@@ -100,18 +108,40 @@ def payload(path):
     return bytes(data)
 
 
-def schedule():
+def schedule(words=False):
     # Each step starts with an absorb, cancelling unused output. Across
     # adjacent draws with no absorb, P3 consumes the remaining digest.
+    wire = WORD_WIRE if words else WIRE
     fields = {
-        name: (sum(n for _, n in WIRE[:i]), size) for i, (name, size) in enumerate(WIRE)
+        name: (sum(n for _, n in wire[:i]), size) for i, (name, size) in enumerate(wire)
     }
-    yield (
-        [COMMIT, fields["tree0-root"], CLAIMS, fields["point"], LOW, fields["tensor"]],
-        9,
-        None,
-    )
-    yield [OOD], 1, None
+    if words:
+        yield (
+            [
+                COMMIT,
+                fields["tree0-root"],
+                WORD_DOMAIN,
+                fields["point"],
+                fields["value"],
+                OOD,
+            ],
+            1,
+            None,
+        )
+    else:
+        yield (
+            [
+                COMMIT,
+                fields["tree0-root"],
+                CLAIMS,
+                fields["point"],
+                LOW,
+                fields["tensor"],
+            ],
+            9,
+            None,
+        )
+        yield [OOD], 1, None
     yield [fields["tree0-ood"], WHIR], 1, None
     for r, num in enumerate((4, 4, 4, 5)):
         start, _ = fields[f"pcs-sumcheck{r}"]
@@ -140,12 +170,13 @@ def cast_hash(data):
     )
 
 
-def replay(data, digest=cast_hash, trace=None):
-    if len(data) != 3696:
-        raise ValueError("expected 3696 transcript bytes")
+def replay(data, digest=cast_hash, trace=None, words=False):
+    expected = 2184 if words else 3696
+    if len(data) != expected:
+        raise ValueError(f"expected {expected} transcript bytes")
     h = b""
-    values, positions = bytearray(), bytearray()
-    for fields, n, q in schedule():
+    values, positions = bytearray(216 if words else 0), bytearray()
+    for fields, n, q in schedule(words):
         msg = h + b"".join(
             x if isinstance(x, bytes) else data[x[0] : sum(x)] for x in fields
         )
@@ -178,7 +209,7 @@ def index_text(response):
     )
 
 
-def source():
+def source(words=False):
     constants = bytearray()
     starts = {}
     script = []
@@ -193,8 +224,11 @@ def source():
             return f"mcopy(add(buf,{offset}),add(tags,{32 + starts[part]}),{len(part)})"
         return f"calldatacopy(add(buf,{offset}),{part[0]},{part[1]})"
 
-    dest, query_dest = 0, 768
-    for j, (fields, n, q) in enumerate(schedule()):
+    dest, query_dest = (216 if words else 0), 768
+    if words:
+        # Preserve the bit-mode output coordinates for the shared WHIR tail.
+        script.append("calldatacopy(result,calldatasize(),216)")
+    for j, (fields, n, q) in enumerate(schedule(words)):
         size = 32 if j else 0
         for x in fields:
             script.append(copy(size, x))
@@ -224,7 +258,7 @@ pragma solidity ^0.8.24;
 contract P3Transcript {
     // Exactly one raw proof transcript. Outputs are challenges, never acceptance.
     fallback() external {
-        require(msg.data.length==3696);
+        require(msg.data.length==@SIZE@);
         bytes memory tags=hex"@TAGS@";
         assembly ("memory-safe") {
             function reverse(x) -> y {
@@ -258,13 +292,14 @@ contract P3Transcript {
         }
     }
 }
-""".replace("@TAGS@", constants.hex())
+""".replace("@SIZE@", "2184" if words else "3696")
+        .replace("@TAGS@", constants.hex())
         .replace("@REVERSE@", "\n".join(reverse))
         .replace("@SCRIPT@", "\n".join(script))
     )
 
 
-def compile_solc(solc):
+def compile_solc(solc, words=False):
     import json
 
     obj = json.loads(
@@ -281,7 +316,7 @@ def compile_solc(solc):
                 "bin,bin-runtime",
                 "-",
             ],
-            input=source().encode(),
+            input=source(words).encode(),
         )
     )
     (c,) = obj["contracts"].values()
@@ -323,7 +358,7 @@ def compile_oracle(lib, exe):
 def test(args):
     from row_effects import local_osaka, transaction_sender
 
-    creation, runtime = compile_solc(args.solc)
+    creation, runtime = compile_solc(args.solc, args.words)
     with local_osaka() as rpc:
         send = transaction_sender(rpc)
         target = send(creation)["contractAddress"]
@@ -338,9 +373,11 @@ def test(args):
             return bytes.fromhex(rpc("web3_sha3", "0x" + data.hex())[2:])
 
         for path in args.fixtures:
-            wire = payload(path)
+            wire = payload(path, args.words)
             trace = bytearray()
-            answer = replay(wire, digest, trace)
+            answer = replay(wire, digest, trace, words=args.words)
+            if args.words:
+                assert trace == (path / "trace.bin").read_bytes()
             if args.oracle:
                 assert trace == subprocess.check_output([args.oracle, path])
             assert view(wire) == answer
@@ -369,11 +406,13 @@ def test(args):
             # Every public field changes at least one challenge. Altering a
             # late message must leave the already sampled positions intact.
             p = 0
-            for _, size in WIRE:
+            for _, size in WORD_WIRE if args.words else WIRE:
                 changed = bytearray(wire)
                 changed[p] ^= 1
                 other = view(changed)
-                assert other != answer and other == replay(changed, digest)
+                assert other != answer and other == replay(
+                    changed, digest, words=args.words
+                )
                 if p == len(wire) - 240:
                     assert other[768:] == answer[768:]
                 p += size
@@ -391,11 +430,18 @@ if __name__ == "__main__":
     reference.add_argument(
         "--rlib", type=Path, help="warm p3_binary_field rlib to compile the oracle"
     )
+    parser.add_argument(
+        "--words",
+        action="store_true",
+        help="direct 17-coordinate Poly64 claim (p3_words.py)",
+    )
     parser.add_argument("--export", action="store_true")
     parser.add_argument("--solc", default="solc")
     from tempfile import TemporaryDirectory
 
     args = parser.parse_args()
+    if args.words and (args.oracle or args.rlib):
+        parser.error("--words uses the recording produced by p3_words.py")
     if not __debug__:
         parser.error("enable assertions")
     with TemporaryDirectory() as directory:
