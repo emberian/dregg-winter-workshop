@@ -4051,17 +4051,9 @@ pub fn execute_hol_semvm_with_bus(
 
     // 1. `nodeArr` (`R_4: hol_node`):
     let mut node_elems = Vec::with_capacity(dag.w.ar.len());
-    for (i, n) in dag.w.ar.iter().enumerate() {
+    for (i, witness) in dag.w.binder_witnesses().enumerate() {
         let [w0, w1] = node_packed[i];
-        let bv_memo_idx = if n.tag == 8 {
-            dag.w
-                .memo
-                .iter()
-                .position(|q| q.kind == zkhol::K_BVOK && q.src == n.b && q.env == n.a && q.cut == 0)
-                .unwrap_or(0) as u64
-        } else {
-            0
-        };
+        let bv_memo_idx = witness.unwrap_or(0) as u64;
         let item_ptr = ar.alloc_even_words(&[i as u64, w0, w1, bv_memo_idx]);
         node_elems.push((4u64, item_ptr));
     }
