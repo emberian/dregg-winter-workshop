@@ -1,5 +1,7 @@
 # A Plonky3 proof that a shielded payment actually needs
 
+**Historical integration experiment.** The intended design is [one direct Plonky3 payment proof](../foundations/direct-plonky3-settlement.md). This experiment retains the original proof.
+
 The local Osaka vault settled a fresh browser payment with a mandatory Plonky3 check. The recipient closed and reopened its wallet, recovered its 150 wei note from the invoice and the published tree, then proved a second spend with the same verifier and received the ETH. The normal Osaka cap applied to every call. No challenge window, external signer or public-chain action was involved.
 
 **The complete transfer used 65,528,618 gas.** The separate 4,876,989 gas result proves multiplication on a committed table. It does not settle a payment. The [faster four-call payment](incremental-sharing.md) remains cheaper at 58,962,985 gas. The original route remains the default. [Recorded gas and bytes](p3-settlement.json) use fresh wallet entropy. Funding, setup, unsuccessful controls and verifier deployments are separate.
@@ -9,7 +11,7 @@ The local Osaka vault settled a fresh browser payment with a mandatory Plonky3 c
 | Everyday80 | 65,528,618 | 76,021 | 65,572,694 | 131,177,333 | 15,419,412 |
 | Standard128 | 66,361,986 | 76,021 | 66,403,952 | 132,841,959 | 16,252,374 |
 
-Each route used five calls per spend plus publication. The names describe the browser inputs. The added checks need a separate security argument, including in the stronger control. The public relay computes a new proof from the already public wallet packet. All private note proving remains in the browser.
+Each route used five calls per spend plus publication. A third control omitted the layer and terminal reductions and kept only the Plonky3 substitution and exact optimizations. Its transfer cost 83,671,694 gas, compared with 77,145,080 for the same design with the local scalar product. The names describe the browser inputs. The added checks need a separate security argument, including in the stronger control. The public relay computes a new proof from the already public wallet packet. All private note proving remains in the browser.
 
 ## The payment cut
 
@@ -85,7 +87,27 @@ The configuration uses the [Johnson-bound profile](https://github.com/Plonky3/Pl
 
 An illustrative budget starts with 4,876,989 gas and leaves 3,123,011 for everything else. The real residual application already spends more than that extra amount on operand binding and transport. Its public output is small, but defining the operands is expensive. Replacing another small dot independently would repeat the same bill.
 
-I would next commit the bank, transcript, terminal checks and original opening as regions of one computation. Represent fixed rotations and copies by index maps the verifier can evaluate cheaply. Enforce the remaining input connections in the same sumcheck as the products. The [host experiment](p3-wiring.md) included 16,963 wire equations without increasing the thirteen rounds, but still used an expensive public map. The verifier must derive the public sources from the same statement and packet, authenticate every shared reading, enforce the complete original decision, and bind precisely the public effects that the vault rechecks. The present 4.88M opening has a fixed capacity. It is not a price quote for a much larger wrapper.
+The [direct wallet design](../foundations/direct-plonky3-settlement.md) removes the old proof from the circuit and the EVM. A public wrapper remains interesting for verifying pre-existing proofs after their producers leave. The distinction matters. A wrapper needs the old public verifier trace. The direct wallet needs the private witness and end-to-end hiding.
 
-The independent alternative is a [direct wallet proof](p3-direct-payment.md). That avoids proving the old verifier and instead needs new public connections, the private circuit, a joint hiding argument, a wallet and independent exits. Both routes keep the Lair's expected program and effect fixed. Neither can substitute a raw product result for an Anchorcall's application-specific verification.
+## Reproduce the local control
 
+Follow the [wallet setup](incremental-sharing.md#reproduce) for the original browser artifacts, byte opening, tower, library and helper paths. Use a release build of the [pinned Plonky3 example](p3-binary-whir.md#reproduce). Its target directory must contain matching unambiguous release rlibs. Set P3_RUSTUP_TOOLCHAIN to the toolchain that built those upstream dependencies. The local test used nightly for that helper and the workshop toolchain for the other helpers.
+
+```sh
+export P3_RUSTUP_TOOLCHAIN=nightly DSIG_THREADS=2 LEAN_NUM_THREADS=1 CARGO_BUILD_JOBS=2
+p3=("$P3_TARGET"/release/deps/libp3_binary_field-*.rlib)
+python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --p3-rlib "${p3[0]}" --p3-swap
+python3 -B "$driver" layers "${base[@]}" "${extras[@]}" --p3-rlib "${p3[0]}" --p3-swap --standard128
+python3 -B "$driver" direct "${base[@]}" --p3-rlib "${p3[0]}" --p3-swap
+```
+
+The commands above use Bash array indexing. The helper creates its own temporary programs. Pass a saved p3_words executable via --p3-driver instead of --p3-rlib to reuse a matching binary. The negative control proves both orders of the operands. No real note witness is written to the relay.
+
+For the matched standalone comparison, use the [raw product export](p3-wrapper.md) as the input directory, the same executable and separate fresh destinations. The measured native command was `/usr/bin/time -lp word-driver wallet destination 8` with one worker, repeated at 5. The third argument is the log inverse rate. This native comparison excludes the subsequent Ethereum transaction. For a complete export with transcript checks and an EVM comparison, use the following commands with a fresh output directory for each rate.
+
+```sh
+for r in 5 8; do
+    python3 -B dreggference/scripts/p3_words.py --exe "$P3_DRIVER" --rate "$r" --out "$work/r$r" "$fixtures/wallet" "$fixtures/panzk"
+    python3 -B dreggference/scripts/p3_decision.py --mode words --rate "$r" --negative "$work/r$r"/{wallet,panzk}-words
+done
+```
