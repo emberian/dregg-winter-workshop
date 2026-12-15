@@ -161,11 +161,15 @@ pub(crate) fn projection(mu: &[BinExt]) -> [BinExt; PRODUCT_BITS] {
 /// pack variable is the segment.
 pub fn iota_shift(claim: &Claim, rcs: &[u64]) -> BinExt {
     let sum = |rc: u64| (0..64).filter(|z| rc >> z & 1 == 1).fold(BinExt::ZERO, |a, z| a ^ claim.weights[z]);
-    let kappa = claim.mu.iter().fold(BinExt::ZERO, |a, &m| a ^ m);
+    mix_iota(&claim.mu, &claim.point, rcs, sum)
+}
+
+pub(crate) fn mix_iota(mu: &[BinExt], point: &[BinExt], rcs: &[u64], sum: impl Fn(u64) -> BinExt) -> BinExt {
+    let kappa = mu.iter().fold(BinExt::ZERO, |a, &m| a ^ m);
     let per_segment = match rcs {
         [rc] => sum(*rc),
         [lo, hi] => {
-            let h = *claim.point.last().expect("a segment variable");
+            let h = *point.last().expect("a segment variable");
             let (a, b) = (sum(*lo), sum(*hi));
             a ^ (h * (a ^ b))
         }
@@ -828,21 +832,35 @@ pub(crate) fn prove_layer_with<C: GkrChannel>(
 /// The verifier's side of [`prove_layer`]: the claim on the layer's input, or which check failed
 /// (`true` for the product polynomial's projection, `false` for the sum-checks' end).
 pub fn verify_layer(shape: Shape, claim: &Claim, proof: &LayerProof, t: &mut BinTranscript) -> Result<Claim, bool> {
-    let (mut next, val) = verify_layer_with(shape, claim, claim.value, proof, &mut PlainGkrAlgebra, t)?;
-    next.value = val;
-    Ok(next)
+    // This public API also accepts arbitrary dense weights supplied by a caller.
+    let mut eq = Vec::new();
+    let (value, mu, point, _, beta) = verify_layer_with(
+        shape, claim.value, &claim.mu, &claim.point, proof, &mut PlainGkrAlgebra, t,
+        |x| {
+            eq = eq_table(x);
+            dot(&claim.weights, &eq[..STATE_BITS])
+        },
+    )?;
+    let mut weights = ChiGate::wiring_vector(&eq, beta);
+    weights.truncate(STATE_BITS);
+    Ok(Claim { value, mu, point, weights })
 }
 
+/// Leave the row in challenge form. The next sumcheck only needs one evaluation
+/// of its weights, so materializing the whole transpose is unnecessary.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     shape: Shape,
-    claim_pub: &Claim,
     claim_val: A::V,
+    mu_in: &[BinExt],
+    point_in: &[BinExt],
     proof: &LayerProof,
     alg: &mut A,
     t: &mut BinTranscript,
-) -> Result<(Claim, A::V), bool> {
+    eval_w_at: impl FnOnce(&[BinExt; ROW_VARS]) -> BinExt,
+) -> Result<(A::V, Vec<BinExt>, Vec<BinExt>, [BinExt; ROW_VARS], BinExt), bool> {
     // 2. The product polynomial meets the claim.
-    let pi = projection(&claim_pub.mu);
+    let pi = projection(mu_in);
     let prod_v = alg.recv(t, LABEL_PRODUCT, &proof.product);
     let projected = pi.iter().zip(&prod_v).fold(A::V::from(BinExt::ZERO), |a, (&p, u)| a + u.clone() * p);
     if !alg.zero(projected + claim_val) {
@@ -853,24 +871,32 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     let mut value = poly_eval_v(&prod_v, s);
     // 4. The packs.
     let mut rho_y = Vec::with_capacity(shape.y_vars);
-    for (c, &r) in proof.packs.chunks_exact(2).zip(&claim_pub.point) {
+    for (c, &r) in proof.packs.chunks_exact(2).zip(point_in) {
         let cv = alg.recv(t, LABEL_PACK, c);
         let x = t.challenge_ext();
         let c0 = value + (cv[0].clone() + cv[1].clone()) * r;
         value = c0 + cv[0].clone() * x + cv[1].clone() * (x * x);
         rho_y.push(x);
     }
-    // 5. The positions.
-    let mut rho_x = Vec::with_capacity(ROW_VARS);
-    for c in proof.positions.chunks_exact(3) {
-        let cv = alg.recv(t, LABEL_POSITION, c);
-        let x = t.challenge_ext();
-        let c1 = value + cv[1].clone() + cv[2].clone();
-        value = cv[0].clone() + c1 * x + cv[1].clone() * (x * x) + cv[2].clone() * (x * x * x);
-        rho_x.push(x);
+    // 5. Draw in transcript order, then expand the recurrence backwards.
+    // v' = x v + c0 + (x+x²)c2 + (x+x³)c3. Each hidden linear form is
+    // scaled once, instead of multiplying a growing prefix at every step.
+    let mut rho_x = [BinExt::ZERO; ROW_VARS];
+    let mut messages = Vec::with_capacity(ROW_VARS);
+    for (slot, c) in rho_x.iter_mut().zip(proof.positions.chunks_exact(3)) {
+        messages.push(alg.recv(t, LABEL_POSITION, c));
+        *slot = t.challenge_ext();
     }
-    let ex = eq_table(&rho_x);
-    let w_at = dot(&claim_pub.weights, &ex[..STATE_BITS]);
+    let mut scale = BinExt::ONE;
+    let mut acc = A::V::from(BinExt::ZERO);
+    for (&x, cv) in rho_x.iter().zip(messages).rev() {
+        let sx = scale * x;
+        let sx2 = sx * x;
+        acc = acc + cv[0].clone() * scale + cv[1].clone() * (sx ^ sx2) + cv[2].clone() * (sx ^ sx2 * x);
+        scale = sx;
+    }
+    value = value * scale + acc;
+    let w_at = eval_w_at(&rho_x);
     let tv = alg.recv(t, LABEL_VALUES, &proof.values);
     let prod12 = alg.mul(tv[1].clone() + A::V::from(kappa), tv[2].clone());
     let rhs = (tv[0].clone() * kappa + prod12) * w_at;
@@ -879,10 +905,8 @@ pub(crate) fn verify_layer_with<A: GkrAlgebra>(
     }
     // 6.
     let beta = t.challenge_ext();
-    let mut weights = ChiGate::wiring_vector(&ex, beta);
-    weights.truncate(STATE_BITS);
     let next_val = tv[0].clone() + tv[1].clone() * beta + tv[2].clone() * (beta * beta);
-    Ok((Claim { value: BinExt::ZERO, mu, point: rho_y, weights }, next_val))
+    Ok((next_val, mu, rho_y, rho_x, beta))
 }
 
 /// Deferred/holographic layer verifier: runs the exact same Fiat-Shamir transcript checks as
