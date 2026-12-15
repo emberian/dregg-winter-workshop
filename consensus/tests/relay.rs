@@ -231,6 +231,51 @@ fn authenticated_post_expiry_absence() {
 }
 
 #[test]
+fn checked_tip_serves_repeated_requests_without_new_votes() -> Result<(), &'static str> {
+    use query::{Plan, Request};
+
+    let anchor = anchor();
+    let (a, b) = headers();
+    let ca = sign(&anchor.proposal(a, committee(10))?, 1);
+    let middle = anchor.advance(a, &ca, NOW, 60)?;
+    let cb = sign(&middle.proposal(b, committee(20))?, 10);
+    let tip = middle.advance(b, &cb, NOW, 60)?;
+    let paid = Request::delivered(ORDER, tip.height);
+    let plan = Plan::new(&tip, [paid, paid], 0)?;
+    assert_eq!((plan.header_count(), plan.fact_count()), (0, 1));
+    let mut count = 0;
+    let answers = plan.verify(
+        |_| panic!(),
+        |_| {
+            count += 1;
+            Ok(V4.to_vec())
+        },
+    )?;
+    assert_eq!(count, 1);
+    assert!(matches!(&answers[&paid], Outcome::Fill(v) if v.index == 5 && v.note.amount == 100));
+    // Neither an earlier checkpoint nor an adjacent evidence domain suffices.
+    assert!(Plan::new(&middle, [paid], 10).is_err());
+    assert!(plan
+        .verify(|_| panic!(), |_| Ok(fixture!("empty.bin").to_vec()))
+        .is_err());
+    let earlier = Request::delivered(ORDER, middle.height);
+    assert!(Plan::new(&tip, [earlier], 0).is_err());
+    let prior = Plan::new(&tip, [earlier], 1)?;
+    assert!(matches!(
+        prior.verify(|_| Ok(b.to_vec()), |_| Ok(V4.to_vec())),
+        Err("wrong historical block")
+    ));
+    assert!(matches!(
+        prior.verify(|_| Ok(a.to_vec()), |_| panic!()),
+        Err("header mismatch")
+    ));
+    let mut other = *ORDER;
+    other[156] ^= 1;
+    assert!(Plan::new(&tip, [Request::delivered(&other, 10)], 0).is_err());
+    Ok(())
+}
+
+#[test]
 fn conflicting_histories_identify_shared_signers() {
     let p = anchor();
     let (a, _) = headers();

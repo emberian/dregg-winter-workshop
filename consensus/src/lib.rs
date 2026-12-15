@@ -7,6 +7,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use sha2::{Digest, Sha256};
 use sha3::Keccak256;
 
+pub mod query;
+
 type Hash = [u8; 32];
 type Check<T> = Result<T, &'static str>;
 pub type Committee = [(Hash, u64); 4];
@@ -229,22 +231,32 @@ pub fn consume(
     evidence: &[u8],
 ) -> Check<(State, Outcome)> {
     let child = prior.advance(header, cert, clock.0, clock.1)?;
-    if order[156..188] != child.spine_scope {
+    let pin = Checkpoint::decode(&child.adapter_data()[40..]).ok_or("adapter layout")?;
+    let outcome = check_outcome(child.spine_scope, &pin, order, empty, evidence)?;
+    Ok((child, outcome))
+}
+
+fn check_outcome(
+    scope: Hash,
+    pin: &Checkpoint,
+    order: &[u8; 596],
+    empty: bool,
+    evidence: &[u8],
+) -> Check<Outcome> {
+    if order[156..188] != scope {
         return Err("scope");
     }
-    let pin = Checkpoint::decode(&child.adapter_data()[40..]).ok_or("adapter layout")?;
-    let outcome = if empty {
-        let v = evidence::verify_empty(&pin, evidence)?;
+    if empty {
+        let v = evidence::verify_empty(pin, evidence)?;
         if v.order != *order {
             return Err("reservation");
         }
-        Outcome::Empty(Box::new(v))
+        Ok(Outcome::Empty(Box::new(v)))
     } else {
-        let v = evidence::verify(&pin, evidence)?;
+        let v = evidence::verify(pin, evidence)?;
         if v.legacy[..596] != order[..] {
             return Err("reservation");
         }
-        Outcome::Fill(Box::new(v))
-    };
-    Ok((child, outcome))
+        Ok(Outcome::Fill(Box::new(v)))
+    }
 }
