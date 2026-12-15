@@ -56,6 +56,12 @@ the receipt cells empty until a real terminal verifier checks the spend.
 
 ### Target for the terminal verifier
 
+Run `python3 dreggference/scripts/opening_budget.py` to split the seeded
+proof into components and vary the fold width, rate and cost of paths.
+The [recursive proof budget](../../docs/foundations/recursive-proof-budget.md)
+compares these estimates with Mina's approach and distinguishes a lattice
+fold from a complete settlement proof.
+
 The seeded Quarter proof is 93,656 bytes. Include 352 bytes for the
 public words required by the statement front, then ABI padding and the
 spend header. The 94,404 calldata bytes cost 1,521,264 gas at ordinary
