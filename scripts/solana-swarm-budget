@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Offline forecast against the existing workshop catalog, no Cargo build.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d "${TMPDIR:-/tmp}/dww-swarm.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+rustc --edition 2021 scripts/solana-swarm-budget.rs -o "$work/budget"
+python3 - <<'PY' | "$work/budget" "$@"
+import runpy
+catalog = runpy.run_path("dreggference/scripts/workshop_costs.py")
+groups = catalog["costs"](catalog["NOTES"]/"verification-costs.json")
+for group, rows in groups.items():
+    if not group.startswith("Solana"):
+        continue
+    for row in rows:
+        if row["name"].startswith("↳"):
+            continue  # a subtotal of the archive
+        print(row["tx"], row["cu"], row["name"], row["evidence"], sep="\t")
+PY
