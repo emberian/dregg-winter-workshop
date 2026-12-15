@@ -77,6 +77,13 @@ The workshop security analysis remains open for either profile.
 
 ## What remains
 
+A useful control is to change just the first byte of the subject digest
+(offset 4) in a private copy of the prepared decision.bin, leaving all
+draws and oracle answers fixed. On the rate-8 wallet run the sample
+meter still passed. In contrast, changing the last authentication sibling
+failed. This isolates the exact limit of the measurement. It says nothing
+about acceptance of that altered digest by the EVM decision.
+
 The meter checks a supplied selection against roots in the uploaded bytes.
 An actual verifier must derive the challenges and draw positions, reduce
 the product claims, check out-of-domain and sumcheck relations, and use
