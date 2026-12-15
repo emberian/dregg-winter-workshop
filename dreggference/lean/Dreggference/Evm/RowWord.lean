@@ -78,8 +78,8 @@ private def runWord := seqList [
   put cursor (c planStart),
   whileDo (eLt (g cursor) eCalldataSize) (seqList [
     readIndex, put destination (g instruction),
-    .callFn BinPcsTerminal.prog.fns.size, cp (c mEA) (c mMSG),
-    .callFn BinPcsTerminal.prog.fns.size, cp (c mEB) (c mMSG), .callFn fnExtMul,
+    .callFn RowProduct.fns.size, cp (c mEA) (c mMSG),
+    .callFn RowProduct.fns.size, cp (c mEB) (c mMSG), .callFn fnExtMul,
     put source (fieldAddr (g destination)),
     ifThenElse (eShr (g destination) (c 15)) (cp (g source) (c mER))
       (limbs fun j => mstore (plus (g source) j)
@@ -87,7 +87,7 @@ private def runWord := seqList [
   c 320, c (reg 1), .halt .returnOp]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns.push sum
+  fns := RowProduct.fns.push sum
   main := selectorDispatch [("rowWord()",runWord)] (revertErr "InvalidRowWord()")
 }
 

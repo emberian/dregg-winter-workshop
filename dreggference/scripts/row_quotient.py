@@ -72,7 +72,7 @@ def first_three_rounds():
             if not ((i >> k) & 1):
                 break
             lo, hi = slot("d", j-1), slot("d", j)
-            steps.append(f'madd({lo},{hi},{slot("t",k)},{lo},tmp)')
+            steps.append(f'maddPrepared({lo},{hi},add(mat,{1440*k}),{lo},tmp)')
             j -= 1
     return '\n'.join(steps)
 
@@ -100,7 +100,7 @@ abstract contract RowQuotient {{
         if(n == 0 || n > 56 || tree.length < 80 + 288*n || claims.length != 40*n ||
            hint.length != 40*(456-n)+8*n) return false;
         assembly ("memory-safe") {{
-            {arithmetic()}
+            {arithmetic(row=True)}
             {basis}
             {spread}
             function putK(p,x) {{
@@ -146,6 +146,12 @@ abstract contract RowQuotient {{
                     scale(next,next,norms)
                     norms := add(norms,64)
                 }}
+                // Scratch holds tmp plus up to 60 expanded coefficients.
+                // Each prepared multiplier uses 3 planes of 15 words.
+                let mat := add(tmp,29280)
+                prepare(t,mat)
+                prepare(add(t,480),add(mat,1440))
+                prepare(add(t,960),add(mat,2880))
                 for {{let d := p}} lt(d,add(p,mul(57,480))) {{d := add(d,480)}} {{
                     {first_three_rounds()}
                     y := add(y,320)
@@ -167,12 +173,15 @@ abstract contract RowQuotient {{
                 }}
             }}
             function horner(r,z,q,w,t,tmp) {{
+                // The octet challenge tables are dead after evaluateY.
+                let mat := add(tmp,29280)
+                prepare(z,mat)
                 w := sub(w,40)
                 readTower(r,w)
                 for {{}} gt(w,q) {{}} {{
                     w := sub(w,40)
                     readTower(t,w)
-                    madd(r,r,z,t,tmp)
+                    maddPrepared(r,r,mat,t,tmp)
                 }}
             }}
             function root(idx) -> u {{

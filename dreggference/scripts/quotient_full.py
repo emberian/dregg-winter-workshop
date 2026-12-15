@@ -33,18 +33,13 @@ def inputs():
     return dict(z=[z], coeff=coeff, claims=claims, hint=q, roots=roots, weights=weights, norms=norms)
 
 
-def arithmetic():
+def arithmetic(*, row=False):
     def five(fn, args):
         return ' '.join(f"{fn}({','.join(f'add({arg},{i})' for arg in args.split())})"
                         for i in range(0, 160, 32))
 
-    return f"""
+    multiply = row_arithmetic() if row else f"""
         {product()}
-        function storePair(p,a,h) {{
-            mstore(p,a)
-            mstore(add(p,160),h)
-            mstore(add(p,320),xor(a,h))
-        }}
         function combine(dst,c,tmp) {{
             let u := mload(tmp)
             let v := and(mload(add(tmp,160)),{W})
@@ -59,6 +54,14 @@ def arithmetic():
             prod(add(a,320),add(rhs,320),add(tmp,320))
             {five('combine','dst c tmp')}
         }}
+    """
+    return f"""
+        {multiply}
+        function storePair(p,a,h) {{
+            mstore(p,a)
+            mstore(add(p,160),h)
+            mstore(add(p,320),xor(a,h))
+        }}
         function scalar(dst,a,k) {{
             let x := mload(a)
             let y := mload(add(a,160))
@@ -71,6 +74,45 @@ def arithmetic():
         }}
         function scale(dst,a,k) {{
             {' '.join(f'scalar(add(dst,{i}),add(a,{i}),k)' for i in range(0,160,32))}
+        }}
+    """
+
+
+def row_arithmetic():
+    """Inline five independent output lanes and share RHS forms across evaluations."""
+    from tower_fold import row_products
+
+    def combine(j):
+        return f"""{{
+            let x := add(tmp,{j})
+            let u := mload(x)
+            let v := and(mload(add(x,160)),{W})
+            let lo := xor(mload(add(c,{j})),and(xor(u,mulmod(v,{hex(1<<200)},{M})),{W}))
+            let h := xor(mload(add(c,{j+160})),and(xor(u,mload(add(x,320))),{W}))
+            mstore(add(dst,{j}),lo)
+            mstore(add(dst,{j+160}),h)
+            mstore(add(dst,{j+320}),xor(lo,h))
+        }}"""
+
+    lanes = '\n'.join(combine(j) for j in range(0,160,32))
+    return f"""
+        {row_products()}
+        function prepare(rhs,out) {{
+            preparePlane(rhs,out)
+            preparePlane(add(rhs,160),add(out,480))
+            preparePlane(add(rhs,320),add(out,960))
+        }}
+        function madd(dst,a,rhs,c,tmp) {{
+            prod(a,rhs,tmp)
+            prod(add(a,160),add(rhs,160),add(tmp,160))
+            prod(add(a,320),add(rhs,320),add(tmp,320))
+            {lanes}
+        }}
+        function maddPrepared(dst,a,rhs,c,tmp) {{
+            prodPrepared(a,rhs,tmp)
+            prodPrepared(add(a,160),add(rhs,480),add(tmp,160))
+            prodPrepared(add(a,320),add(rhs,960),add(tmp,320))
+            {lanes}
         }}
     """
 

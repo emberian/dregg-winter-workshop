@@ -64,7 +64,7 @@ private def runSlots : EvmStmt := seqList [
   c (578*40), c output, .halt .returnOp]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns
+  fns := RowProduct.fns
   main := selectorDispatch [("rowSlots()",runSlots)] (revertErr "InvalidSlots()")
 }
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)

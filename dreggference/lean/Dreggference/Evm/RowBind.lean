@@ -141,7 +141,7 @@ private def runBind := seqList [
   c 192, c result, .halt .returnOp]
 
 def prog : EvmProg := {
-  fns := BinPcsTerminal.prog.fns
+  fns := RowProduct.fns
   main := selectorDispatch [("rowBind()", runBind)] (revertErr "InvalidRowBind()")
 }
 theorem prog_refines (code : ByteArray) (hComp : prog.compile = .ok code)
