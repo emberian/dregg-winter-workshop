@@ -149,6 +149,16 @@ wire tag and opening profile. Rebuild the vaults with `npm run build:wasm`
 and emit Lean bytecode with `lake exe emit-dreggfi-evm` in `../lean` before
 running the check. No live network is involved.
 
+### Settle a browser payment on local Osaka
+
+Run `DSIG_THREADS=2 node scripts/evm-check.mjs --settle` for Everyday80.
+Add `--standard128` for the control. The test deploys the local verifier
+before proving, submits a private transfer, publishes the root and checks
+that an independently reopened browser can find its invoice and withdraw
+150 wei. Both spends use real vault receipts. The JSON totals include
+staging and vault writes. See the [build instructions and cost breakdown](../../docs/notes/joined-row.md).
+The relay uses a scoped native test executable to expand public proof data.
+
 ### Recover an Ethereum target fill
 
 The fixture uses **synthetic Solana terms** and funds the Ethereum side
@@ -168,8 +178,7 @@ insertion logs. It combines this note and the earlier deposit in a Quarter
 JoinSplit while another deposit awaits publication. `recoveryMs` includes
 snapshot reconstruction and matching the supplied event. `proofMs` includes
 local verification. The EVM checks the spend digest and reconstructs the
-transcript input. Full EVM proof verification and spending remain open,
-so the script reports `settled: false`.
+transcript input. The standalone fill check stops here and reports `settled: false`.
 
 The fill exposes the assets, amounts, owner roots and a linkable intent ID.
 Anyone with the terms and event can reconstruct the note opening. Spending
@@ -181,11 +190,10 @@ the 852-byte lane, salt, terms, topics and data in the Solana tests.
 Add `--withdraw-fill` to direct the public fill to a different browser
 identity, close both contexts and prove a 100 wei withdrawal from that
 note alone. The other input is a zero dummy. This tests an independent
-recipient of the public fill. The payment output from the first scenario
-has no published leaf until the vault can accept the private proof.
+recipient of the public fill. Use `--settle` for withdrawal from the private payment output.
 
 Add `--row` for the experimental row commitment. The browser proves and
 self-checks JSPER42 (or JSPQR56 with `--standard128`). Set
 `ROW_BROWSER_ENVELOPE` to a new file for the public statement and proof.
 See [joined row replay](../../docs/notes/joined-row.md) for the independent
-native verifier and the two partial Osaka checks.
+native verifier and staged Osaka verification.

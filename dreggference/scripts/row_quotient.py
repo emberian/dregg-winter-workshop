@@ -278,7 +278,8 @@ def benchmark(profile, fixtures, osaka=None):
         (root / 'test/fixtures/row-terminals.bin').write_bytes(hints(compact))
         copy(scripts / 'RowContractions.sol.in', root / 'test/RowContractions.sol')
         if osaka:
-            copy(scripts / 'RowStages.sol.in', root / 'test/RowStages.sol')
+            from row_program import compile_stages
+            blocks = compile_stages(scripts,root)
         (root / 'test/fixtures/row-hint.bin').write_bytes(hint)
         (root / 'test/RowQuotient.sol').write_text(code())
         copy(joined, root / 'test/RowJoined.t.sol')
@@ -291,7 +292,7 @@ def benchmark(profile, fixtures, osaka=None):
             raise ValueError("Expected a single scalar-inclusive measurement")
         if osaka:
             from row_osaka import measure
-            measure(root, EVM, osaka.read_bytes(), profile, load, compact, hint)
+            measure(root, EVM, osaka.read_bytes(), profile, load, compact, hint, blocks)
         return int(totals[0])
 
 
@@ -299,7 +300,7 @@ def parse_args(description):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument('--profile', choices=SCHEDULES, default=os.getenv('DREGG_ROW_TIER', 'Everyday80'))
     parser.add_argument('--fixtures', type=Path, default=os.getenv('ROW_FIXTURES', EVM / 'test/fixtures'))
-    parser.add_argument('--osaka', type=Path, help="browser envelope for linked partial receipts")
+    parser.add_argument('--osaka', type=Path, help="browser envelope for staged proof verification")
     return parser.parse_args()
 
 

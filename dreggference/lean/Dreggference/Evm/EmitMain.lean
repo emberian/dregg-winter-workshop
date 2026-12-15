@@ -12,6 +12,7 @@ import Dreggference.Evm.RowPrefix
 import Dreggference.Evm.RowFunctional
 import Dreggference.Evm.RowSlots
 import Dreggference.Evm.RowWord
+import Dreggference.Evm.RowPage
 import Dreggference.Evm.Jsp2Statement
 import Dreggference.Evm.Jsp2WhirPublic
 import Dreggference.Evm.DreggFiYieldAdapter
@@ -87,6 +88,7 @@ def extraArtifacts : List (String × EvmProg) :=
    ("RowFunctional", RowFunctional.prog),
    ("RowSlots", RowSlots.prog),
    ("RowWord", RowWord.prog),
+   ("RowPage", RowPage.prog),
    ("RowPrefix", RowPrefix.prog false),
    ("RowPrefixEveryday", RowPrefix.prog true),
    ("Jsp2Keccak400", Jsp2Keccak400.prog),

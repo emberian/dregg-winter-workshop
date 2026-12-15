@@ -29,7 +29,8 @@ function pin(value: string, bytes: number, name: string) {
 }
 
 export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
-  address: string, deployment: bigint, indices: [number, number], sepolia?: SepoliaPins) {
+  address: string, deployment: bigint, selection: [number, number] | { invoice: Uint8Array }, sepolia?: SepoliaPins) {
+  const indices: [number, number] = Array.isArray(selection) ? selection : [0, 0];
   const to = hex(address.trim(), 20);
   const rpc = (method: string, ...params: unknown[]) => provider.request({ method, params });
   const chain = async () => hex(await rpc("eth_chainId"));
@@ -106,11 +107,25 @@ export async function readEvmSnapshot(provider: Provider, vault: VaultWasm,
     }
   }
   if (received !== Number(count)) throw new Error("Missing leaves. Check the deployment block and RPC log limits.");
+  // Locate an invoice locally. Request the same public logs for every invoice.
+  if (!Array.isArray(selection)) {
+    const { invoice } = selection;
+    if (invoice.length !== 32) throw new Error("Invalid invoice commitment.");
+    let match = -1;
+    for (let i = 0; i < received; i++) {
+      if (invoice.every((b, j) => leaves[i*32+j] === b)) {
+        match = i;
+        break;
+      }
+    }
+    if (match < 0) throw new Error("Invoice missing from the published prefix.");
+    indices[0] = match;
+  }
   const {root, paths} = await vault.evmPaths(leaves, ...indices);
   if ("0x" + bytesToHex(root) !== current) throw new Error("Rebuilt root differs from the vault.");
   await stable();
   const commitments = indices.map(i => leaves.slice(i * 32, (i + 1) * 32));
-  return { ...status, state: "verified", root, paths, commitments, poolScope: hexToBytes(scope, 32) } as const;
+  return { ...status, state: "verified", root, paths, indices, commitments, poolScope: hexToBytes(scope, 32) } as const;
 }
 
 /** Recover a fill from public logs and the recipient's copy of the terms.

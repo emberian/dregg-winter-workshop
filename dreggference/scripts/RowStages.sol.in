@@ -8,28 +8,32 @@ interface NativeTree {
     function verifyRowTree(bytes calldata) external view returns (bool);
 }
 
-// Local gas instrument only. No vault selector, nullifiers or payment receipt.
-// The first stage still accepts external bank claims. Anyone can populate it.
-contract RowStages is RowTranscript, RowQuotient {
+// Local experimental staged verifier. Anyone may carry public continuations.
+// Only a complete projection and opening can publish a statement digest.
+contract RowStages {
+    RowOpening immutable opening;
+    address immutable page;
+    bytes32 constant program = 0x@PROGRAM@;
+    mapping(bytes32 => bool) private accepted;
+
     address immutable front;
     address immutable replay;
     address immutable binder;
     address immutable scalar;
     address immutable functional;
-    NativeTree immutable treeVerifier;
-    address immutable fold;
+
     mapping(bytes32 => bool) private partialChecks;
     event Frame(bytes state);
     event Next(bytes state);
 
-    constructor(address f, address r, address b, address s, address math, NativeTree t, address w) {
+    constructor(address f, address r, address b, address s, address math, RowOpening o, address arithmetic) {
+        page = arithmetic;
         front = f;
         replay = r;
         binder = b;
         scalar = s;
         functional = math;
-        treeVerifier = t;
-        fold = w;
+        opening = o;
     }
 
     // Untrusted callers can transport continuations using the public logs.
@@ -57,8 +61,8 @@ contract RowStages is RowTranscript, RowQuotient {
         return out;
     }
 
-    function start(bytes calldata prefix, bytes calldata claims) external {
-        require(prefix.length == 352+44624 && claims.length == 23168);
+    function prepare(bytes calldata prefix) external {
+        require(prefix.length == 352+44624);
         bytes32 digest = keccak256(abi.encodePacked("DRGPOOL5/EVM/SPEND/v1",
             prefix[:256], prefix[272:288], prefix[300:352]));
         (bool ok,bytes memory statement) = front.staticcall(abi.encodeWithSignature(
@@ -67,12 +71,42 @@ contract RowStages is RowTranscript, RowQuotient {
             digest,prefix));
         require(ok && statement.length == 509);
         bytes calldata proof = prefix[352:];
-        // All Fiat-Shamir frames are replayed. Hidden equations remain open.
+
         (bool derived,bytes memory pre) = replay.staticcall(abi.encodePacked(
             bytes4(keccak256("rowPrefix()")),statement,proof[:23392]));
         require(derived && pre.length == 17880);
+        bytes memory src = bytes.concat(cut(pre,984,16896),proof[:23392],statement);
+        bytes memory offsets = hex"@INPUTS@";
+        bytes memory registers = bytes.concat(hex"@CONSTANTS@",new bytes(20*offsets.length));
+        assembly ("memory-safe") {
+            let dest := add(registers,272)
+            for {let i := 0} lt(i,mload(offsets)) {i := add(i,2)} {
+                let at := shr(240,mload(add(add(offsets,32),i)))
+                mcopy(dest,add(add(src,32),at),40)
+                dest := add(dest,40)
+            }
+        }
+        advance(10,abi.encodePacked(keccak256(prefix),digest,cut(pre,0,984),program,registers));
+    }
+
+    function step(bytes calldata state, bytes calldata blockData) external {
+        consume(10,state);
+        require(keccak256(blockData)==bytes32(state[1048:1080]),"program page");
+        bytes32 successor = bytes32(blockData[:32]);
+        (bool ok,bytes memory out) = page.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowPage()")),blockData[32:],state[1080:]));
+        require(ok && out.length == uint16(bytes2(blockData[36:38]))*uint256(40),"arithmetic");
+        advance(successor==0 ? 11 : 10,bytes.concat(state[:1048],successor,out));
+    }
+
+    function start(bytes calldata state,bytes calldata prefix) external {
+        consume(11,state);
+        require(keccak256(prefix)==bytes32(state[:32]) && state.length==1080+23160);
+        bytes calldata proof=prefix[352:];
+        bytes calldata pre=state[64:1048];
+        bytes memory claims=bytes.concat(state[1080:1120],hex"4a0b000000000000",state[1120:]);
         (bool bound,bytes memory output) = binder.staticcall(abi.encodePacked(
-            bytes4(keccak256("rowBind()")), cut(pre,0,984), claims, proof[23392:25952]));
+            bytes4(keccak256("rowBind()")), pre, claims, proof[23392:25952]));
         require(bound && output.length == 192);
         bytes memory frame = new bytes(72);
         bytes memory sigma = new bytes(40);
@@ -85,12 +119,12 @@ contract RowStages is RowTranscript, RowQuotient {
         (bool checked, bytes memory answer) = scalar.staticcall(abi.encodePacked(
             bytes4(keccak256("rowFinish()")),fs,sigma));
         require(checked && answer.length == 360);
-        bytes32 key = keccak256(abi.encodePacked(proof[21688:21736],fs,y));
+        bytes32 key = keccak256(abi.encodePacked(state[32:64],proof[21688:21736],fs,y));
         // key | H(Y) | alpha | low coordinates | sigma | challenges |
         // high coordinates | eta | H(slot coefficients)
         emit Frame(frame);
-        advance(1,abi.encodePacked(key,keccak256(y),cut(output,152,40),cut(pre,384,360),
-            cut(answer,200,160),cut(answer,0,200),cut(pre,744,200),cut(output,112,40),keccak256(claims[48:])));
+        advance(1,abi.encodePacked(key,keccak256(y),cut(output,152,40),pre[384:744],
+            cut(answer,200,160),cut(answer,0,200),pre[744:944],cut(output,112,40),keccak256(state[1120:])));
     }
 
     function bank(bytes calldata state, bytes calldata slots, bytes calldata y) external {
@@ -122,14 +156,28 @@ contract RowStages is RowTranscript, RowQuotient {
         partialChecks[bytes32(state[:32])] = true;
     }
 
-    function finish(bytes calldata tree, bytes calldata fs, bytes calldata y, bytes calldata hint) external {
+    function finish(bytes32 digest,bytes calldata tree, bytes calldata fs, bytes calldata y, bytes calldata hint) external {
         require(fs.length == 480 && y.length == 18240);
-        bytes32 key = keccak256(abi.encodePacked(tree[:48],fs[:472],y));
+        bytes32 key = keccak256(abi.encodePacked(digest,tree[:48],fs[:472],y));
         require(partialChecks[key], "missing stage");
         delete partialChecks[key];
+        require(opening.check(tree,fs,y,hint));
+        accepted[digest]=true;
+    }
+
+    function verifyReceipt(bytes32 vk,bytes32 digest,bytes calldata proof) external view returns(bool) {
+        return vk==program && proof.length==0 && accepted[digest];
+    }
+}
+
+contract RowOpening is RowTranscript, RowQuotient {
+    NativeTree immutable treeVerifier;
+    address immutable fold;
+    constructor(NativeTree t,address w) { treeVerifier=t; fold=w; }
+    function check(bytes calldata tree,bytes calldata fs,bytes calldata y,bytes calldata hint) external view returns(bool) {
         bytes memory weights = deriveRowWeights(tree,y,fs);
         require(weights.length == 1280 && treeVerifier.verifyRowTree(tree));
         bytes memory claims = RowContractions.contractions(fold,tree, weights);
-        require(verifyQuotient(tree,y,claims,hint));
+        return verifyQuotient(tree,y,claims,hint);
     }
 }
