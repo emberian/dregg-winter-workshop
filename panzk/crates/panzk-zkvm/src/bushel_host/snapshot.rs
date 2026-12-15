@@ -2,7 +2,8 @@
 //!
 //! V2 appends a nonempty agent table to the existing V1 payload, rebuilding its
 //! expiry index on load. Empty agent tables retain V1 for byte-stable checkpoints.
-//! Directly installed oracle, method and identity registries are still unsupported.
+//! V3 commits to oracle policy supplied by the restoring host. Directly installed
+//! method and identity registries are still unsupported.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -18,6 +19,7 @@ use crate::spined::{
 
 const MAGIC: &[u8; 8] = b"BUSHSNP1";
 const AGENT_MAGIC: &[u8; 8] = b"BUSHSNP2";
+const ORACLE_MAGIC: &[u8; 8] = b"BUSHSNP3";
 
 pub(super) fn count(out: &mut Vec<u8>, n: usize) {
     put_u64(out, n as u64);
@@ -381,22 +383,90 @@ fn get_peer_params(d: &mut Dec<'_>) -> Result<PeerCohortParams, SpinedError> {
     Ok(params)
 }
 
+impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
+    /// Bind registered oracle terms and the delegated calls that require them.
+    /// Verifier keys, current credential and grant roots and the latest snapshot
+    /// must be authenticated independently of this policy commitment.
+    pub fn oracle_policy_digest(&self) -> Option<Digest50> {
+        if self.zktls_caveats.is_empty() && self.pqtlsn_caveats.is_empty()
+            && self.zkml_caveats.is_empty() && self.delegated_oracles.is_empty()
+        {
+            return None;
+        }
+        fn registry<T>(out: &mut Vec<u8>, entries: &BTreeMap<(u64, u64), T>, digest: impl Fn(&T) -> Digest50) {
+            count(out, entries.len());
+            for (&(verifier, id), terms) in entries {
+                put_u64(out, verifier);
+                put_u64(out, id);
+                out.extend_from_slice(&digest(terms));
+            }
+        }
+        let mut out = Vec::new();
+        registry(&mut out, &self.zktls_caveats, |c| c.digest());
+        registry(&mut out, &self.pqtlsn_caveats, |c| c.digest());
+        registry(&mut out, &self.zkml_caveats, |c| c.caveat.digest());
+        count(&mut out, self.delegated_oracles.len());
+        for (&(root, (bushel, object)), conditions) in &self.delegated_oracles {
+            put_u64(&mut out, root);
+            put_u64(&mut out, bushel);
+            put_u64(&mut out, object);
+            let mut keys: Vec<_> = conditions.iter().map(|c| (c.verifier, c.caveat_id)).collect();
+            keys.sort_unstable();
+            count(&mut out, keys.len());
+            for (verifier, id) in keys {
+                put_u64(&mut out, verifier);
+                put_u64(&mut out, id);
+            }
+        }
+        Some(digest50(b"bushel.snapshot.oracle-policy/v1", &[&out]))
+    }
+}
+
 impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
+    /// Save a local Bushel checkpoint. Keep the bytes private and durably pin
+    /// the returned digest outside the backup before acknowledging the action.
+    /// This covers Bushel state only. A Spine node also needs its own journal.
+    pub fn export_checkpoint(&self) -> Result<(Vec<u8>, Digest50), SpinedError> {
+        if self.pay_vaults.settle_dom() != self.host_id {
+            return Err(SpinedError::Unencodable("vault ledger must be bound to host"));
+        }
+        let bytes = self.snapshot_bytes()?;
+        let pin = digest50(b"bushel.checkpoint/v1", &[&bytes]);
+        Ok((bytes, pin))
+    }
+
+    /// Restore using a freshly configured base and the latest independently
+    /// authenticated checkpoint digest. Loading a digest from the backup itself
+    /// cannot detect rollback. The embedder supplies current authority roots
+    /// and must advance the clock before admitting new work.
+    pub fn restore_checkpoint(base: &Self, bytes: &[u8], latest: &Digest50) -> Result<Self, SpinedError> {
+        if digest50(b"bushel.checkpoint/v1", &[bytes]) != *latest {
+            return Err(SpinedError::Malformed("bushel checkpoint differs from trusted head"));
+        }
+        Self::from_snapshot_bytes(base, bytes)
+    }
+
     pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>, SpinedError> {
-        if !self.zktls_caveats.is_empty()
-            || !self.zkml_caveats.is_empty()
-            || !self.pqtlsn_caveats.is_empty()
-            || !self.issuer_hooks.is_empty()
+        if !self.issuer_hooks.is_empty()
             || !self.method_circuits.is_empty()
             || self.content_addressed
             || self.identities != Default::default()
         {
             return Err(SpinedError::Unencodable(
-                "snapshot codec needs extending for a directly installed oracle, method, issuer hook or identity registry",
+                "snapshot codec needs extending for a directly installed method, issuer hook or identity registry",
             ));
         }
         let include_agents = !self.agents.snapshot_is_empty();
-        let mut out = if include_agents { AGENT_MAGIC } else { MAGIC }.to_vec();
+        let mut out = if let Some(pin) = self.oracle_policy_digest() {
+            let mut header = ORACLE_MAGIC.to_vec();
+            header.extend_from_slice(&pin);
+            header.push(u8::from(include_agents));
+            header
+        } else if include_agents {
+            AGENT_MAGIC.to_vec()
+        } else {
+            MAGIC.to_vec()
+        };
         out.extend_from_slice(&self.host_id);
         out.push(self.zk_profile.id());
         out.push(match self.zk_pcs_mode {
@@ -550,8 +620,15 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
     pub(crate) fn from_snapshot_bytes(base: &Self, bytes: &[u8]) -> Result<Self, SpinedError> {
         let mut d = Dec(bytes);
         let magic = d.take(8)?;
-        if magic != MAGIC && magic != AGENT_MAGIC {
+        let (pin, include_agents) = if magic == ORACLE_MAGIC {
+            (Some(d.arr::<50>()?), d.flag()?)
+        } else if magic == MAGIC || magic == AGENT_MAGIC {
+            (None, magic == AGENT_MAGIC)
+        } else {
             return Err(SpinedError::Malformed("bushel snapshot magic"));
+        };
+        if pin != base.oracle_policy_digest() {
+            return Err(SpinedError::Malformed("bushel snapshot oracle policy differs from deployment"));
         }
         let mut out = base.clone();
         out.agents = agent::AgentTable::default();
@@ -845,7 +922,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             .ok_or(SpinedError::Malformed("vault ledger snapshot"))?;
         out.op_bonds = BondLedger::from_snapshot_bytes(get_blob(&mut d)?)
             .ok_or(SpinedError::Malformed("bond ledger snapshot"))?;
-        if magic == AGENT_MAGIC {
+        if include_agents {
             out.agents = agent::AgentTable::read_snapshot(&out, &mut d)?;
         }
         d.end()?;
