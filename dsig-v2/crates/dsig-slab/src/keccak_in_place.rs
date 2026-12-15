@@ -17,6 +17,10 @@
 //! lane of a single host, [`KeccakInPlaceCo::with_shared_gather`] combines
 //! them into one sum-check over the same committed words.
 //!
+//! [`KeccakInPlaceCo::quarter`] instead groups rounds into four six-round
+//! segments. A full permutation occupies all four, TurboSHAKE only the last
+//! two. Eight boundary claims share a single sum-check over the host.
+//!
 //! [`crate::keccak::KeccakCo`] keeps its instances in a segment of its own, so with a port in a
 //! region every state is committed twice (the region's words and the segment) and a link
 //! ([`crate::aligned_link::AlignedLinkCo`]) says they agree. Here the GKR's boundary tables are
@@ -48,9 +52,11 @@ use dsig_field::keccak::{RC, keccak_p, round};
 use dsig_field::poly::{eq_at_index, eq_table};
 use dsig_field::rng::XofRng;
 use dsig_keccak_gkr::{
-    Boundary, COMPACT_TAG, GkrAlgebra, GkrChannel, GkrError, GkrProof, ROW_VARS, State, Variant,
-    bind_and_draw_compact_r0, bind_and_draw_r0, compact_gkr_element_count, gkr_element_count,
-    prove_paired_compact_with_r0, prove_paired_with_r0, prove_with_r0, verify_compact_with_r0, verify_with_r0,
+    Boundary, COMPACT_TAG, QUARTER_TAG, GkrAlgebra, GkrChannel, GkrError, GkrProof, ROW_VARS, State, Variant,
+    bind_and_draw_compact_r0, bind_and_draw_quarter_r0, bind_and_draw_r0,
+    compact_gkr_element_count, gkr_element_count, quarter_gkr_element_count,
+    prove_paired_compact_with_r0, prove_paired_with_r0, prove_quarter_with_r0, prove_with_r0,
+    verify_compact_with_r0, verify_quarter_with_r0, verify_with_r0,
 };
 
 use crate::adjacent_link::BilinearGather;
@@ -95,6 +101,16 @@ pub struct CheckpointPort {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuarterPort {
+    pub port: PermPort,
+    /// In chronological order, the states after rounds 6, 12, 18 of a full
+    /// permutation, or after the first six rounds of a 12-round permutation.
+    pub checkpoints: Vec<[usize; STATE_WORDS]>,
+}
+
+type PortCheckpoints = Vec<[usize; STATE_WORDS]>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PermHost<P = PermPort> {
     pub seg: SegId,
     pub lane_vars: usize,
@@ -109,7 +125,7 @@ pub struct KeccakInPlaceCo {
     pub variant: Variant,
     pub hosts: Vec<PermHost>,
     /// Indexed by host, then port. Only present in checkpointed mode.
-    checkpoints: Option<Vec<Vec<Option<[usize; STATE_WORDS]>>>>,
+    checkpoints: Option<Vec<Vec<PortCheckpoints>>>,
     /// Whether `bind` absorbs the description of the hosts and ports.
     described: bool,
     mode: BatchMode,
@@ -120,6 +136,7 @@ enum BatchMode {
     Separate,
     Shared,
     Compact,
+    Quarter,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,21 +200,25 @@ struct Block {
     off: usize,
 }
 
-/// The two midpoint claims in the GKR are distinct in a mixed batch.
+/// A boundary of one segment in the GKR stack, numbered chronologically.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Gather {
-    Output,
-    LowOutput,
-    HighInput,
-    Input,
+    Output(usize),
+    Input(usize),
 }
 
 impl Gather {
-    fn table(self) -> Boundary {
+    fn segment(self) -> usize {
         match self {
-            Self::Output => Boundary::Output,
-            Self::LowOutput | Self::HighInput => Boundary::Midpoint,
-            Self::Input => Boundary::Input,
+            Self::Output(i) | Self::Input(i) => i,
+        }
+    }
+
+    fn table(self, segments: usize) -> Boundary {
+        match self {
+            Self::Output(i) if i + 1 == segments => Boundary::Output,
+            Self::Input(0) => Boundary::Input,
+            _ => Boundary::Midpoint,
         }
     }
 }
@@ -213,16 +234,31 @@ impl KeccakInPlaceCo {
     /// Supply the state after the first 12 rounds of every full permutation.
     /// A missing midpoint selects TurboSHAKE, which uses only the last 12 rounds.
     pub fn checkpointed(layout: &Layout, hosts: Vec<PermHost<CheckpointPort>>) -> Result<Self, KeccakInPlaceError> {
+        Self::grouped(layout, hosts, BatchMode::Separate, |p| (p.port, p.midpoint.into_iter().collect()))
+    }
+
+    /// Six GKR layers over four groups of rounds on a single host with no
+    /// lane variables. All eight claims share a batch. Eager verification only.
+    pub fn quarter(layout: &Layout, hosts: Vec<PermHost<QuarterPort>>) -> Result<Self, KeccakInPlaceError> {
+        Self::grouped(layout, hosts, BatchMode::Quarter, |p| (p.port, p.checkpoints))
+    }
+
+    fn grouped<P>(
+        layout: &Layout,
+        hosts: Vec<PermHost<P>>,
+        mode: BatchMode,
+        split: impl Fn(P) -> (PermPort, PortCheckpoints),
+    ) -> Result<Self, KeccakInPlaceError> {
         let (hosts, checkpoints) = hosts
             .into_iter()
             .map(|h| {
-                let (ports, mids) = h.ports.into_iter().map(|p| (p.port, p.midpoint)).unzip();
+                let (ports, mids) = h.ports.into_iter().map(&split).unzip();
                 (PermHost { seg: h.seg, lane_vars: h.lane_vars, stride_vars: h.stride_vars, ports }, mids)
             })
             .unzip();
         let co = Self {
             variant: Variant::Keccak24Checkpointed, hosts, checkpoints: Some(checkpoints),
-            described: true, mode: BatchMode::Separate,
+            described: true, mode,
         };
         co.check(layout)?;
         Ok(co)
@@ -237,9 +273,9 @@ impl KeccakInPlaceCo {
         Ok(co)
     }
 
-    /// Combine all four checkpointed boundary claims in one sum-check. The
+    /// Combine all checkpointed boundary claims in one sum-check. The
     /// single host makes each target equal to its GKR value plus public padding.
-    /// With no lane variables, the table is identical across the four claims.
+    /// With no lane variables, the table is identical across the claims.
     pub fn with_shared_gather(mut self) -> Result<Self, KeccakInPlaceError> {
         if !self.can_share() {
             return Err(KeccakInPlaceError::Segment);
@@ -254,9 +290,22 @@ impl KeccakInPlaceCo {
         self.variant.mixed() && self.hosts.len() == 1 && self.hosts[0].lane_vars == 0
     }
 
+    fn segment_vars(&self) -> usize {
+        if self.mode == BatchMode::Quarter { 2 } else { usize::from(self.variant.mixed()) }
+    }
+
+    fn rounds(&self) -> usize {
+        if self.mode == BatchMode::Quarter { 6 } else { self.variant.gkr_rounds() }
+    }
+
     fn gathers(&self) -> &'static [Gather] {
         use Gather::*;
-        if self.variant.mixed() { &[Output, LowOutput, HighInput, Input] } else { &[Output, Input] }
+        // GKR returns outputs in descending segment order, then inputs in the same order.
+        match self.segment_vars() {
+            2 => &[Output(3), Output(2), Output(1), Output(0), Input(3), Input(2), Input(1), Input(0)],
+            1 => &[Output(1), Output(0), Input(1), Input(0)],
+            _ => &[Output(0), Input(0)],
+        }
     }
 
     fn check(&self, layout: &Layout) -> Result<(), KeccakInPlaceError> {
@@ -273,7 +322,15 @@ impl KeccakInPlaceCo {
                 }
                 let Some(words) = 1usize.checked_shl((h.stride_vars - BIT_VARS) as u32) else { return false };
                 self.checkpoints.as_ref().is_none_or(|m| {
-                    m[hi].len() == h.ports.len() && m[hi].iter().flatten().flatten().all(|&w| w < words)
+                    m[hi].len() == h.ports.len()
+                        && m[hi].iter().all(|mid| {
+                            let valid = if self.mode == BatchMode::Quarter {
+                                matches!(mid.len(), 1 | 3)
+                            } else {
+                                mid.len() <= 1
+                            };
+                            valid && mid.iter().flatten().all(|&w| w < words)
+                        })
                 }) && h.ports.iter().all(|p| {
                     p.in_words.len() == STATE_WORDS
                         && p.out_words.len() == STATE_WORDS
@@ -316,10 +373,9 @@ impl KeccakInPlaceCo {
                 desc.extend(p.in_words.iter().chain(&p.out_words).map(|&w| w as u64));
                 if let Some(mids) = &self.checkpoints {
                     let mid = &mids[hi][pi];
-                    desc.push(u64::from(mid.is_some()));
-                    if let Some(indices) = mid {
-                        desc.extend(indices.iter().map(|&w| w as u64));
-                    }
+                    // Counts zero and one preserve the original half-batch header.
+                    desc.push(mid.len() as u64);
+                    desc.extend(mid.iter().flatten().map(|&w| w as u64));
                 }
             }
         }
@@ -331,21 +387,25 @@ impl KeccakInPlaceCo {
         self.bind_header(layout, &mut PublicHeader::new(t))
     }
 
-    /// For a TurboSHAKE port the low half has zero gather weight. Its
-    /// placeholder words are never used as inputs to the low trace.
-    fn words(&self, hi: usize, pi: usize, table: Gather) -> &[usize] {
-        let p = &self.hosts[hi].ports[pi];
-        match table {
-            Gather::Input => &p.in_words,
-            Gather::Output => &p.out_words,
-            Gather::LowOutput | Gather::HighInput => self.checkpoints.as_ref().expect("checkpointed")[hi][pi]
-                .as_ref()
-                .map_or(&p.in_words, |m| m.as_slice()),
-        }
+    /// Short permutations occupy a suffix of the stack. Both the prover's
+    /// trace and the verifier's two weights per segment use this same offset.
+    fn start_segment(&self, hi: usize, pi: usize) -> usize {
+        self.checkpoints.as_ref().map_or(0, |m| (1usize << self.segment_vars()) - 1 - m[hi][pi].len())
     }
 
-    fn low_padding(&self, b: &Block) -> bool {
-        self.checkpoints.as_ref().is_some_and(|m| m[b.host][b.port].is_none())
+    /// Adjacent segments share exactly the same checkpoint indices. Inactive
+    /// segments use zero gather weight, so the input indices are placeholders.
+    fn words(&self, hi: usize, pi: usize, table: Gather) -> &[usize] {
+        let p = &self.hosts[hi].ports[pi];
+        let start = self.start_segment(hi, pi);
+        let position = table.segment() + usize::from(matches!(table, Gather::Output(_)));
+        if position <= start {
+            &p.in_words
+        } else if position == 1 << self.segment_vars() {
+            &p.out_words
+        } else {
+            &self.checkpoints.as_ref().expect("checkpointed")[hi][pi][position - start - 1]
+        }
     }
 
     /// Per-host port block selector weights `w_{h, p} = eq(r_i[lv_h..], off_{h, p} >> lv_h)` and
@@ -365,7 +425,7 @@ impl KeccakInPlaceCo {
         let mut host_weights: Vec<Vec<BinExt>> = self.hosts.iter().map(|h| vec![BinExt::ZERO; h.ports.len()]).collect();
         let mut total_weight = BinExt::ZERO;
         for b in blocks {
-            if matches!(table, Gather::LowOutput | Gather::Input) && self.low_padding(b) {
+            if table.segment() < self.start_segment(b.host, b.port) {
                 continue;
             }
             let lv = self.hosts[b.host].lane_vars;
@@ -382,16 +442,20 @@ impl KeccakInPlaceCo {
 
     /// Padding term `(1 - total_weight) * Z~(r_b, r_w)` (`Z = Keccak-p(0)` for `Output`, `0` for `Input`).
     fn pad_term(&self, table: Gather, r_b: &[BinExt], eq_w: &[BinExt], total_weight: BinExt) -> BinExt {
-        if matches!(table, Gather::Input | Gather::HighInput) || total_weight == BinExt::ONE {
+        if matches!(table, Gather::Input(_)) || total_weight == BinExt::ONE {
             return BinExt::ZERO;
         }
         let mut z: State = [0; STATE_WORDS];
-        if table == Gather::LowOutput {
-            for &rc in &RC[..12] {
+        if self.variant.mixed() {
+            // Each group is padded independently, with the image of zero
+            // under only that group's round constants.
+            let rounds = self.rounds();
+            let start = table.segment() * rounds;
+            for &rc in &RC[start..start + rounds] {
                 round(&mut z, rc);
             }
         } else {
-            keccak_p(&mut z, self.variant.gkr_rounds());
+            keccak_p(&mut z, self.rounds());
         }
         let eq_b = eq_table(r_b);
         let zv = z.iter().zip(eq_w).fold(BinExt::ZERO, |s, (&x, &e)| {
@@ -444,8 +508,8 @@ impl KeccakInPlaceCo {
         }
     }
 
-    /// The batch draws beta after all four GKR claims are fixed and uses
-    /// powers 0..3 in GKR order. The additional batching error is at most 3/|E|.
+    /// The batch draws beta after all GKR claims are fixed and uses successive
+    /// powers in GKR order. For k claims the additional error is at most (k-1)/|E|.
     fn shared_claims<V: Val>(
         &self,
         blocks: &[Block],
@@ -516,10 +580,10 @@ impl Coprocessor for KeccakInPlaceCo {
 
     fn hidden_shape(&self, _layout: &Layout) -> HiddenShape {
         let (_, n) = self.blocks();
-        let gkr_sends = if self.mode == BatchMode::Compact {
-            compact_gkr_element_count(self.variant, n)
-        } else {
-            gkr_element_count(self.variant, n)
+        let gkr_sends = match self.mode {
+            BatchMode::Quarter => quarter_gkr_element_count(self.variant, n),
+            BatchMode::Compact => compact_gkr_element_count(self.variant, n),
+            _ => gkr_element_count(self.variant, n),
         };
         let batch_sends: usize = self.hosts.iter().map(|h| 2 * h.stride_vars + 1).sum();
         let sends = gkr_sends + if self.mode != BatchMode::Separate {
@@ -529,7 +593,7 @@ impl Coprocessor for KeccakInPlaceCo {
         };
         HiddenShape {
             sends,
-            products: self.variant.gkr_rounds(),
+            products: self.rounds(),
         }
     }
 
@@ -538,32 +602,33 @@ impl Coprocessor for KeccakInPlaceCo {
         let (blocks, n, r0) = tx.bind_public_header(|h| {
             self.bind_header(layout, h)?;
             let (blocks, n) = self.blocks();
-            let tag = if self.mode == BatchMode::Compact { COMPACT_TAG } else { self.variant.tag() };
+            let tag = match self.mode {
+                BatchMode::Quarter => QUARTER_TAG,
+                BatchMode::Compact => COMPACT_TAG,
+                _ => self.variant.tag(),
+            };
             h.absorb_small(b"keccak-bin-gkr/params", &[tag, n as u8]);
             h.absorb_header(b"keccak-bin-gkr/statement-boundary", STATEMENT);
-            let r0 = h.draw_challenges(ROW_VARS + n + usize::from(self.variant.mixed()));
+            let r0 = h.draw_challenges(ROW_VARS + n + self.segment_vars());
             Ok((blocks, n, r0))
         })?;
         let count = 1usize << n;
-        let mut inputs = vec![[0; STATE_WORDS]; count * (1 + usize::from(self.variant.mixed()))];
+        let segments = 1 << self.segment_vars();
+        let mut inputs = vec![[0; STATE_WORDS]; count * segments];
         for b in &blocks {
             let h = &self.hosts[b.host];
             let seg = table.segment(h.seg);
             let lw = 1usize << (h.stride_vars - BIT_VARS);
-            for u in 0..1usize << h.lane_vars {
-                let load = |which| {
-                    let idx = self.words(b.host, b.port, which);
-                    core::array::from_fn(|j| seg[u * lw + idx[j]])
-                };
-                if !self.low_padding(b) {
-                    inputs[b.off + u] = load(Gather::Input);
-                }
-                if self.variant.mixed() {
-                    inputs[count + b.off + u] = load(Gather::HighInput);
+            for segment in self.start_segment(b.host, b.port)..segments {
+                let idx = self.words(b.host, b.port, Gather::Input(segment));
+                for u in 0..1usize << h.lane_vars {
+                    inputs[segment * count + b.off + u] = core::array::from_fn(|j| seg[u * lw + idx[j]]);
                 }
             }
         }
-        let (boundary, gkr) = if self.mode == BatchMode::Compact {
+        let (boundary, gkr) = if self.mode == BatchMode::Quarter {
+            prove_quarter_with_r0(&inputs, &r0, &mut TxGkrChannel(tx))
+        } else if self.mode == BatchMode::Compact {
             prove_paired_compact_with_r0(&inputs, &r0, &mut TxGkrChannel(tx))
         } else if self.variant.mixed() {
             prove_paired_with_r0(&inputs, &r0, &mut TxGkrChannel(tx))
@@ -623,9 +688,16 @@ impl Coprocessor for KeccakInPlaceCo {
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, KeccakInPlaceError> {
         self.bind(layout, t)?;
         let (blocks, n) = self.blocks();
-        let compact = self.mode == BatchMode::Compact;
-        let draw = if compact { bind_and_draw_compact_r0 } else { bind_and_draw_r0 };
-        let verify = if compact { verify_compact_with_r0 } else { verify_with_r0 };
+        let draw = match self.mode {
+            BatchMode::Quarter => bind_and_draw_quarter_r0,
+            BatchMode::Compact => bind_and_draw_compact_r0,
+            _ => bind_and_draw_r0,
+        };
+        let verify = match self.mode {
+            BatchMode::Quarter => verify_quarter_with_r0,
+            BatchMode::Compact => verify_compact_with_r0,
+            _ => verify_with_r0,
+        };
         let r0 = draw(self.variant, 1 << n, STATEMENT, t).map_err(KeccakInPlaceError::Gkr)?;
         let boundary = verify(self.variant, 1 << n, &r0, &proof.gkr, &mut AlgGkrWrap(a), t)
             .map_err(KeccakInPlaceError::Gkr)?;
@@ -641,7 +713,7 @@ impl KeccakInPlaceCo {
         proof: &KeccakInPlaceProof,
         t: &mut BinTranscript,
     ) -> Result<(Vec<Claim>, dsig_keccak_gkr::KeccakDeferredAdvice), KeccakInPlaceError> {
-        if self.mode == BatchMode::Compact {
+        if matches!(self.mode, BatchMode::Compact | BatchMode::Quarter) {
             return Err(KeccakInPlaceError::ProofShape);
         }
         self.bind(layout, t)?;
@@ -663,7 +735,7 @@ impl KeccakInPlaceCo {
         acc: &mut dyn crate::carried_public::DeferredPublicEval,
         t: &mut BinTranscript,
     ) -> Result<Vec<Claim>, KeccakInPlaceError> {
-        if self.mode == BatchMode::Compact {
+        if matches!(self.mode, BatchMode::Compact | BatchMode::Quarter) {
             return Err(KeccakInPlaceError::ProofShape);
         }
         self.bind(layout, t)?;
@@ -699,7 +771,7 @@ impl KeccakInPlaceCo {
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, KeccakInPlaceError> {
         if boundary.len() != self.gathers().len()
-            || boundary.iter().zip(self.gathers()).any(|(c, &g)| c.table != g.table() || c.point.len() != ROW_VARS + n)
+            || boundary.iter().zip(self.gathers()).any(|(c, &g)| c.table != g.table(1 << self.segment_vars()) || c.point.len() != ROW_VARS + n)
         {
             return Err(KeccakInPlaceError::ProofShape);
         }
@@ -1046,6 +1118,82 @@ mod tests {
         assert_eq!(KeccakInPlaceProof::from_bytes(&proof.inner().to_bytes()).as_ref(), Some(proof.inner()));
         words[75] ^= 1;
         assert_eq!(run_hid(&layout, &words, &co, mode, Cheat::default()).unwrap_err(), "prove: Masks");
+    }
+
+    #[test]
+    fn quarter_binds_eight_boundaries_on_a_tiled_host() {
+        use crate::hidden::harness::{Cheat, false_checks_are_refused, run as run_hid};
+        use crate::layout::Axis;
+        use crate::zk::ZkPcsMode;
+
+        let layout = Layout::tiled(&[("mixed", &[Axis::zero(13, 6176)])]).unwrap();
+        let mut words = vec![0; layout.words()];
+        let mut ports = Vec::new();
+        // Place the final output at the edge of the last live tile.
+        let mut at = 6176 - 42 * 125 - 6 * 75;
+        for i in 0..48 {
+            let start = at;
+            let mut state: State = core::array::from_fn(|j| (start + j + 1) as u64 * 3163);
+            let mut expected = state;
+            let rounds = if i < 42 { 24 } else { 12 };
+            keccak_p(&mut expected, rounds);
+            words[at..at + 25].copy_from_slice(&state);
+            let mut checkpoints = Vec::new();
+            for block in RC[24 - rounds..].chunks_exact(6) {
+                for &rc in block {
+                    round(&mut state, rc);
+                }
+                at += 25;
+                words[at..at + 25].copy_from_slice(&state);
+                if at != start + 25 * (rounds / 6) {
+                    checkpoints.push(core::array::from_fn(|j| at + j));
+                }
+            }
+            assert_eq!(state, expected);
+            let port = PermPort { in_words: (start..start + 25).collect(), out_words: (at..at + 25).collect() };
+            ports.push(QuarterPort { port, checkpoints });
+            at += 25;
+        }
+        assert_eq!(at, 6176);
+        let mut host = PermHost { seg: SegId(0), lane_vars: 0, stride_vars: 19, ports };
+        let co = KeccakInPlaceCo::quarter(&layout, vec![host.clone()]).unwrap();
+        assert_eq!(co.hidden_shape(&layout), HiddenShape { sends: 342 + 39, products: 6 });
+        assert_eq!(co.hidden_shape(&layout).slots(), 399);
+        let mode = ZkPcsMode::Uniform;
+        let proof = run_hid(&layout, &words, &co, mode, Cheat::default()).unwrap();
+        assert_eq!(proof.inner().gkr.element_count(), 342);
+        assert_eq!(proof.inner().gkr.boundary_count(), 8);
+        assert!(proof.inner().vals.is_empty());
+        assert_eq!(proof.inner().batches.len(), 1);
+        let mut wire = Writer::new();
+        proof.write_with(&mut wire, &proof.inner().to_bytes());
+        let bytes = wire.finish();
+        assert_eq!(bytes.len(), 16_032);
+        let mut reader = Reader::new(&bytes);
+        let decoded = crate::hidden::HiddenProof::read_with(&mut reader, KeccakInPlaceProof::from_bytes).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(&decoded, &proof);
+
+        // Changing the first active checkpoint while recomputing everything
+        // after it must fail even though every subsequent segment is valid.
+        for pi in [0, 47] {
+            let mut forged = words.clone();
+            let mut index = host.ports[pi].checkpoints[0][0];
+            forged[index] ^= 1;
+            let mut state = forged[index..index + 25].try_into().unwrap();
+            let start = if pi == 0 { 6 } else { 18 };
+            for block in RC[start..].chunks_exact(6) {
+                for &rc in block {
+                    round(&mut state, rc);
+                }
+                index += 25;
+                forged[index..index + 25].copy_from_slice(&state);
+            }
+            assert_eq!(run_hid(&layout, &forged, &co, mode, Cheat::default()).unwrap_err(), "prove: Masks");
+            false_checks_are_refused(&layout, &forged, &co, mode).unwrap();
+        }
+        host.ports[0].checkpoints.pop();
+        assert_eq!(KeccakInPlaceCo::quarter(&layout, vec![host]), Err(KeccakInPlaceError::Segment));
     }
 
     #[test]

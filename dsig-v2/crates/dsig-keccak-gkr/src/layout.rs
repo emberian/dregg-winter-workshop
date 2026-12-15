@@ -169,46 +169,40 @@ impl Trace {
     /// Low and high 12-round permutations. The caller supplies both inputs and is
     /// responsible for tying high inputs to low outputs where a full permutation is intended.
     pub(crate) fn paired(all_in: &[State]) -> Self {
-        assert!(all_in.len() >= 2 && all_in.len().is_power_of_two());
-        let count = all_in.len() / 2;
-        let total_halves = 2 * count;
-        let num_blocks = total_halves.div_ceil(64);
-        let blocks: Vec<Vec<Block>> = par::map_range(num_blocks, 4, |blk_idx| {
+        Self::segmented(all_in, 2)
+    }
+
+    /// Stack equal-size segments in increasing round-constant order. A single
+    /// bitslice can straddle several segments when proving small batches.
+    pub(crate) fn segmented(all_in: &[State], segments: usize) -> Self {
+        assert!(matches!(segments, 2 | 4));
+        assert!(all_in.len() >= segments && all_in.len().is_power_of_two());
+        let rounds = 24 / segments;
+        let count = all_in.len() / segments;
+        let total_halves = all_in.len();
+        let blocks = par::map_range(total_halves.div_ceil(64), 4, |blk_idx| {
             let start = blk_idx * 64;
             let end = (start + 64).min(total_halves);
-            let mut layers = Vec::with_capacity(13);
+            let active = u64::MAX >> (64 - (end - start));
+            let mut layers = Vec::with_capacity(rounds + 1);
             layers.push(bitsliced::pack(&all_in[start..end]));
-            for r in 0..12 {
-                let prev = &layers[r];
-                let (w0, w1, w2) = bitsliced::chi_inputs(prev);
-                // Instances `< count` are low halves (`RC[r]`), `>= count` are high halves (`RC[12+r]`).
-                let lo_mask = if end <= count {
-                    if total_halves >= 64 { u64::MAX } else { (1u64 << total_halves) - 1 }
-                } else if start >= count {
-                    0u64
-                } else {
-                    (1u64 << count) - 1
-                };
-                let full_mask = if total_halves >= 64 { u64::MAX } else { (1u64 << total_halves) - 1 };
-                let hi_mask = full_mask ^ lo_mask;
-                let mut out = [0u64; STATE_BITS];
-                for j in 0..STATE_BITS {
-                    out[j] = (w0[j] ^ ((!w1[j]) & w2[j])) & full_mask;
-                }
-                let (rc_lo, rc_hi) = (RC[r], RC[12 + r]);
-                for z in 0..64 {
-                    if (rc_lo >> z) & 1 == 1 {
-                        out[z] ^= lo_mask;
-                    }
-                    if (rc_hi >> z) & 1 == 1 {
-                        out[z] ^= hi_mask;
+            for r in 0..rounds {
+                let mut out = bitsliced::round(&layers[r], 0, active);
+                for seg in start / count..=(end - 1) / count {
+                    let lo = (seg * count).max(start) - start;
+                    let hi = ((seg + 1) * count).min(end) - start;
+                    let mask = (u64::MAX << lo) & (u64::MAX >> (64 - hi));
+                    let mut rc = RC[seg * rounds + r];
+                    while rc != 0 {
+                        out[rc.trailing_zeros() as usize] ^= mask;
+                        rc &= rc - 1;
                     }
                 }
                 layers.push(out);
             }
             layers
         });
-        Trace { rounds: 12, total_halves, blocks }
+        Trace { rounds, total_halves, blocks }
     }
 
     #[cfg(test)]

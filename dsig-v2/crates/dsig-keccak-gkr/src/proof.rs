@@ -9,13 +9,49 @@ use crate::layout::{ROW_VARS, Variant};
 
 /// Reserved wire and transcript tag for direct-bit checkpointed proofs.
 pub const COMPACT_TAG: u8 = 4;
+/// Four six-round segments with direct-bit layers.
+pub const QUARTER_TAG: u8 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Packed,
+    Compact,
+    Quarter,
+}
+
+impl Mode {
+    pub(crate) fn tag(self, variant: Variant) -> u8 {
+        match self {
+            Self::Packed => variant.tag(),
+            Self::Compact => COMPACT_TAG,
+            Self::Quarter => QUARTER_TAG,
+        }
+    }
+
+    pub(crate) fn segment_vars(self, variant: Variant) -> usize {
+        if self == Self::Quarter { 2 } else { variant.mixed() as usize }
+    }
+
+    pub(crate) fn rounds(self, variant: Variant) -> usize {
+        if self == Self::Quarter { 6 } else { variant.gkr_rounds() }
+    }
+
+    pub(crate) fn shape(self, log: usize, variant: Variant) -> Shape {
+        if self == Self::Packed {
+            Shape::new(log, variant.mixed())
+        } else {
+            debug_assert!(variant.mixed());
+            Shape { pack_vars: 0, y_vars: log + self.segment_vars(variant), skip: 0 }
+        }
+    }
+}
 
 const MAX_LOG_INSTANCES: u8 = 40;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GkrProof {
     pub(crate) variant: Variant,
-    pub(crate) compact: bool,
+    pub(crate) mode: Mode,
     pub(crate) log_instances: u8,
     pub(crate) top: Vec<BinExt>,
     pub(crate) layers: Vec<LayerProof>,
@@ -26,35 +62,46 @@ pub struct GkrProof {
     pub(crate) below: Vec<BinExt>,
 }
 
-/// Values of the top claim and of the claim below: two when checkpointed.
-pub(crate) fn boundary_len(variant: Variant) -> usize {
-    if variant.mixed() { 2 } else { 1 }
-}
-
 /// Rounds of the input reduction: the positions, then the places of a pack.
 pub(crate) fn bottom_rounds(shape: Shape) -> usize {
     ROW_VARS + shape.pack_vars
 }
 
 pub fn gkr_element_count(variant: Variant, log_instances: usize) -> usize {
-    elements(variant, log_instances, false)
+    elements(variant, log_instances, Mode::Packed)
 }
 
 /// Number of messages for the direct-bit checkpointed shape.
 pub fn compact_gkr_element_count(variant: Variant, log_instances: usize) -> usize {
     assert!(variant.mixed(), "compact GKR requires a checkpointed variant");
-    elements(variant, log_instances, true)
+    elements(variant, log_instances, Mode::Compact)
 }
 
-fn elements(variant: Variant, log_instances: usize, compact: bool) -> usize {
-    let shape = Shape::for_mode(log_instances, variant.mixed(), compact);
+/// Number of messages for the four-segment direct-bit protocol.
+pub fn quarter_gkr_element_count(variant: Variant, log_instances: usize) -> usize {
+    assert!(variant.mixed(), "quarter GKR requires a checkpointed variant");
+    elements(variant, log_instances, Mode::Quarter)
+}
+
+fn elements(variant: Variant, log_instances: usize, mode: Mode) -> usize {
+    let shape = mode.shape(log_instances, variant);
     let (a, b, c, d) = layer_shape(shape);
-    2 * boundary_len(variant) + variant.gkr_rounds() * (a + b + c + d) + 2 * bottom_rounds(shape)
+    (2 << mode.segment_vars(variant)) + mode.rounds(variant) * (a + b + c + d) + 2 * bottom_rounds(shape)
 }
 
 impl GkrProof {
     pub fn variant(&self) -> Variant {
         self.variant
+    }
+
+    /// Number of layers for this wire profile, including the six-round case.
+    pub fn rounds(&self) -> usize {
+        self.mode.rounds(self.variant)
+    }
+
+    /// One input and one output claim per segment.
+    pub fn boundary_count(&self) -> usize {
+        2 << self.mode.segment_vars(self.variant)
     }
 
     pub fn log_instances(&self) -> u8 {
@@ -70,20 +117,20 @@ impl GkrProof {
     }
 
     pub fn has_valid_shape(&self) -> bool {
-        if self.log_instances > MAX_LOG_INSTANCES || (self.compact && !self.variant.mixed()) {
+        if self.log_instances > MAX_LOG_INSTANCES || (self.mode != Mode::Packed && !self.variant.mixed()) {
             return false;
         }
         let log = self.log_instances as usize;
-        let shape = Shape::for_mode(log, self.variant.mixed(), self.compact);
+        let shape = self.mode.shape(log, self.variant);
         let (a, b, c, _) = layer_shape(shape);
-        self.top.len() == boundary_len(self.variant)
-            && self.layers.len() == self.variant.gkr_rounds()
+        self.top.len() == self.boundary_count() / 2
+            && self.layers.len() == self.rounds()
             && self.layers.iter().all(|lp| (lp.product.len(), lp.packs.len(), lp.positions.len()) == (a, b, c))
             && self.bottom.len() == 2 * bottom_rounds(shape)
-            && self.below.len() == boundary_len(self.variant)
+            && self.below.len() == self.boundary_count() / 2
     }
 
-    /// The top values: the `Output` claim's, then the `Midpoint`'s when checkpointed.
+    /// The output values in increasing segment order (last is the final output).
     pub fn top(&self) -> &[BinExt] {
         &self.top
     }
@@ -105,7 +152,7 @@ impl GkrProof {
 
     /// Bytes of the proof of `instances` (a power of two) permutations of `variant`.
     pub fn encoded_len(variant: Variant, instances: usize) -> usize {
-        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize, false)
+        2 * COUNT_BYTES + BIN_EXT_BYTES * elements(variant, instances.trailing_zeros() as usize, Mode::Packed)
     }
 
     fn all(&self) -> impl Iterator<Item = &BinExt> {
@@ -122,7 +169,7 @@ impl GkrProof {
 
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut w = Writer::with_capacity(self.proof_size_bytes());
-        w.flag(if self.compact { COMPACT_TAG } else { self.variant.tag() });
+        w.flag(self.mode.tag(self.variant));
         w.flag(self.log_instances);
         self.all().for_each(|&e| w.ext(e));
         w.finish()
@@ -131,21 +178,24 @@ impl GkrProof {
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::new(bytes);
         let tag = r.flag()?;
-        let compact = tag == COMPACT_TAG;
-        let variant = if compact { Variant::Keccak24Checkpointed } else { Variant::from_tag(tag)? };
+        let (variant, mode) = match tag {
+            COMPACT_TAG => (Variant::Keccak24Checkpointed, Mode::Compact),
+            QUARTER_TAG => (Variant::Keccak24Checkpointed, Mode::Quarter),
+            _ => (Variant::from_tag(tag)?, Mode::Packed),
+        };
         let log_instances = r.flag()?;
         if log_instances > MAX_LOG_INSTANCES {
             return None;
         }
         let log = log_instances as usize;
-        if r.remaining() != elements(variant, log, compact).checked_mul(BIN_EXT_BYTES)? {
+        if r.remaining() != elements(variant, log, mode).checked_mul(BIN_EXT_BYTES)? {
             return None;
         }
         let mut take = |count: usize| r.exts(count).expect("length checked above");
-        let shape = Shape::for_mode(log, variant.mixed(), compact);
+        let shape = mode.shape(log, variant);
         let (a, b, c, _) = layer_shape(shape);
-        let top = take(boundary_len(variant));
-        let layers = (0..variant.gkr_rounds())
+        let top = take(1 << mode.segment_vars(variant));
+        let layers = (0..mode.rounds(variant))
             .map(|_| {
                 let product = take(a);
                 let packs = take(b);
@@ -155,7 +205,7 @@ impl GkrProof {
             })
             .collect();
         let bottom = take(2 * bottom_rounds(shape));
-        let below = take(boundary_len(variant));
-        Some(Self { variant, compact, log_instances, top, layers, bottom, below })
+        let below = take(1 << mode.segment_vars(variant));
+        Some(Self { variant, mode, log_instances, top, layers, bottom, below })
     }
 }

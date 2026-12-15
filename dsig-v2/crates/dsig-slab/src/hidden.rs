@@ -807,16 +807,16 @@ impl ApprovedHidingPayload for crate::aligned_link::AlignedLinkProof {
 impl payload_seal::Sealed for crate::keccak_in_place::KeccakInPlaceProof {}
 impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     fn payload_field_count(&self) -> Option<usize> {
-        let boundaries = if self.gkr.variant().mixed() { 4 } else { 2 };
+        let boundaries = self.gkr.boundary_count();
         if !self.gkr.has_valid_shape() {
             return None;
         }
-        // A single-host shared gather reuses the four GKR boundary values.
+        // A single-host shared gather reuses the GKR boundary values.
         // The verifier independently checks the mode against the bound layout.
         if self.gkr.variant().mixed() && self.vals.is_empty() && self.batches.len() == 1 {
             return self.gkr.element_count().checked_add(claim_batch_field_count(&self.batches[0])?);
         }
-        if self.vals.len() != boundaries {
+        if boundaries > 4 || self.vals.len() != boundaries {
             return None;
         }
         let n_hosts = self.vals[0].len();
@@ -832,7 +832,7 @@ impl ApprovedHidingPayload for crate::keccak_in_place::KeccakInPlaceProof {
     }
 
     fn matches_hidden_shape(&self, shape: HiddenShape) -> bool {
-        self.gkr.variant().gkr_rounds() == shape.products
+        self.gkr.rounds() == shape.products
             && self.payload_field_count() == Some(shape.sends)
     }
 }
