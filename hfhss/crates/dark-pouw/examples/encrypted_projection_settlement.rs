@@ -5,7 +5,7 @@
 //!
 //! Deterministic benchmark keys only. The optional argument is an output path
 //! prefix for binary test vectors. No secret probes are exported. Pass --batch
-//! after the prefix to also check a 2-row × 2-layer contraction.
+//! after the prefix to check the online and closed 2-row × 2-layer contractions.
 //!
 //! The context, query, upload and response files use the Stream codecs. The warm
 //! EVM vector is signed i8 row-major W then m, B and b* as big-endian u64s.
@@ -254,6 +254,13 @@ fn batch(p: &StreamParams, crs: &[u8; 32]) {
         transcript.absorb(&upload);
     }
     let mut jobs = Vec::new();
+    // This second, deterministic check exercises online arithmetic only.
+    // Its fixed test coins are not used by the public transcript below.
+    let mut online = OnlineWindow::new(p.n * p.ell);
+    let mut local = Ts::new(ds::FREIVALDS);
+    local.absorb(b"dark-pouw/online-window/test-only");
+    let mut coins = local.reader();
+    let alpha = [sample(&mut coins), sample(&mut coins)];
     for layer in [11, 12] {
         let w = IntWeight::from_integers(
             K,
@@ -278,8 +285,39 @@ fn batch(p: &StreamParams, crs: &[u8; 32]) {
             .absorb(&context)
             .absorb(&q.to_bytes())
             .absorb(&r.to_bytes());
+        // Two scheduled layers. A row arriving late has one missing
+        // label. Feed responses in opposite orders at the two layers.
+        let rho: Vec<_> = (0..N).map(|_| sample(&mut coins)).collect();
+        let projected =
+            public_packing_adjoint(&server.public, &w, std::slice::from_ref(&rho)).unwrap();
+        let v: Vec<_> = projected[0].iter().flatten().copied().collect();
+        let l = jobs.len();
+        online.add_layer(l, &v);
+        for token in [l, 1 - l] {
+            let key = sess.upload()[token].flatten_gadget_major();
+            let delta = rho.iter().enumerate().fold(0, |acc, (j, &weight)| {
+                let d = residue(i128::from(r.b_star[token * N + j]) - scan_entry(&q, &w, token, j));
+                add_product(acc, weight, d)
+            });
+            assert!(online.accept(token, l, alpha[token], &key, delta));
+            assert!(!online.accept(token, l, alpha[token], &key, delta));
+            let (left, right, dots) = online.evaluate();
+            assert_eq!(left, right);
+            // A changed projected response at this position cannot disappear.
+            let c = online.poly[token];
+            assert_ne!(
+                add_product(left, alpha[token], add_product(c[0], c[1], l as u64)),
+                right
+            );
+            println!(
+                "online: jobs={:?}, layer index={l}, row={token}, terminal dots={dots}",
+                online.seen
+            );
+        }
         jobs.push((server.public, w, q, r));
     }
+    assert_eq!(online.seen, [3, 3]);
+    assert_eq!(online.evaluate().2, 1);
     let mut stream = transcript.reader();
     let a = [sample(&mut stream), sample(&mut stream)];
     let mut key = vec![0; p.n * p.ell];
@@ -316,4 +354,84 @@ fn batch(p: &StreamParams, crs: &[u8; 32]) {
     assert_eq!(lhs, rhs);
     assert_ne!(tampered_lhs, rhs);
     println!("2x2: {bytes} B of contexts and ciphertexts, {} products in terminal key dot, both sides {lhs}",key.len());
+}
+
+/// Fixed two-layer horizon, labels 0 and 1. The application must fix
+/// membership independently of this arithmetic. No decryption or plaintext
+/// activations are needed for these updates. Layer availability is public.
+struct OnlineWindow {
+    seen: [u8; 2],
+    poly: [[u64; 2]; 2],
+    moments: [[u64; 2]; 2],
+    keys: [Vec<u64>; 2],
+    adjoints: [Vec<u64>; 2],
+    layers: u8,
+}
+
+impl OnlineWindow {
+    fn new(d: usize) -> Self {
+        Self {
+            seen: [0; 2],
+            poly: [[0; 2]; 2],
+            moments: [[0; 2]; 2],
+            keys: std::array::from_fn(|_| vec![0; d]),
+            adjoints: std::array::from_fn(|_| vec![0; d]),
+            layers: 0,
+        }
+    }
+
+    fn add_layer(&mut self, layer: usize, v: &[u64]) {
+        assert!(layer < 2 && self.layers & (1 << layer) == 0);
+        assert_eq!(v.len(), self.adjoints[0].len());
+        self.layers |= 1 << layer;
+        for (dst, factor) in self.adjoints.iter_mut().zip([1, layer as u64]) {
+            for (x, &y) in dst.iter_mut().zip(v) {
+                *x = add_product(*x, factor, y);
+            }
+        }
+    }
+
+    fn accept(&mut self, t: usize, layer: usize, a: u64, key: &[u64], delta: u64) -> bool {
+        assert!(t < 2 && layer < 2 && self.layers & (1 << layer) != 0);
+        assert_eq!(key.len(), self.keys[0].len());
+        if self.seen[t] & (1 << layer) != 0 {
+            return false;
+        }
+        self.seen[t] |= 1 << layer;
+        let p = match self.seen[t] {
+            1 => [Q - 1, 1], // X - 1 vanishes on the missing second layer
+            2 => [0, 1],     // X vanishes on the missing first layer
+            3 => [1, 0],     // no holes
+            _ => unreachable!(),
+        };
+        for (i, power) in [1, layer as u64].into_iter().enumerate() {
+            self.moments[t][i] = add_product(self.moments[t][i], power, add_product(0, a, delta));
+            let change = (p[i] + Q - self.poly[t][i]) % Q;
+            let factor = add_product(0, a, change);
+            for (dst, &x) in self.keys[i].iter_mut().zip(key) {
+                *dst = add_product(*dst, factor, x);
+            }
+        }
+        self.poly[t] = p;
+        true
+    }
+
+    fn evaluate(&self) -> (u64, u64, usize) {
+        let mut lhs = 0;
+        let mut rhs = 0;
+        let mut dots = 0;
+        for i in 0..2 {
+            if self.poly.iter().all(|p| p[i] == 0) {
+                continue;
+            }
+            for t in 0..2 {
+                lhs = add_product(lhs, self.poly[t][i], self.moments[t][i]);
+            }
+            dots += 1;
+            for (&x, &y) in self.keys[i].iter().zip(&self.adjoints[i]) {
+                rhs = add_product(rhs, x, y);
+            }
+        }
+        (lhs, rhs, dots)
+    }
 }
