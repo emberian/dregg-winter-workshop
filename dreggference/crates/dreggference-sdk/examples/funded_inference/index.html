@@ -302,7 +302,7 @@ footer details p {font-size:14px; margin:10px 0}
         </svg>
         <div class="hero-meta">
           <span class="status micro"><span class="dot"></span><span id="status">Connecting</span></span>
-          <span class="micro" id="pid">Tiny Bonsai</span>
+          <span class="micro" id="pid">Bonsai</span>
         </div>
         <h2 id="headline" aria-live="polite">Opening the pool…</h2>
         <p id="hint">Reading the current auction and worker state.</p>
@@ -312,6 +312,7 @@ footer details p {font-size:14px; margin:10px 0}
       <div class="tokens">
         <div><p class="micro">Verified token IDs</p><p id="count">— / 5</p></div>
         <ol id="tokens" class="token-list" aria-label="Verified token IDs by tick"></ol>
+        <p id="generation" aria-live="polite" hidden>The capital of France is<strong id="continuation" style="white-space:pre-wrap"></strong></p>
       </div>
     </section>
     <section class="ledger panel" aria-labelledby="ledger-title">
@@ -343,7 +344,7 @@ footer details p {font-size:14px; margin:10px 0}
   <details>
     <summary>How verification works <svg class="chevron" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m3 6 5 5 5-5"/></svg></summary>
     <p>The local auction returns 140 quote and 10 goods to the buyer. Funding puts 10 quote in a Pool5 channel and leaves 130 as change. Each verified token earns the worker 2 quote, up to 5 tokens.</p>
-    <p>A separate worker process runs a small Bonsai model with synthetic weights. Its output is an integer token ID. The native client replays each full response against its own model before releasing a cumulative payment. The browser controls the run and displays the evidence.</p>
+    <p><span id="model-info"></span> Its output is an integer token ID. The native client replays each full response against its own model before releasing a cumulative payment. The browser controls the run and displays the evidence.</p>
     <p>Disconnect stops the worker and closes the client. Resume uses the saved history. The worker can collect earned quote after disconnect. With no work delivered, the buyer can reclaim the full reserve at slot 500.</p>
   </details>
   <span>Trusted local pool simulation · Native proofs · No live funds</span>
@@ -465,7 +466,8 @@ function render(s) {
   const phase = phases.indexOf(s.phase);
   if(phase < 0 || n > 5 || s.paid !== 2*n || !Number.isFinite(s.recovered)) throw Error('Invalid snapshot');
   $('tier').textContent = s.tier;
-  $('pid').textContent = 'Tiny Bonsai'+(s.pid ? ' · PID '+s.pid : '');
+  $('model-info').textContent = (s.real2b ? 'A separate worker runs the 24-layer Ternary-Bonsai-2-2B model on “The capital of France is”.' : 'A separate worker runs a four-layer synthetic Bonsai fixture.') + ' The client checks '+s.projections+' projections per pass. The worker sees the prompt.';
+  $('pid').textContent = (s.real2b ? 'Ternary Bonsai 2B' : 'Tiny Bonsai')+(s.pid ? ' · PID '+s.pid : '');
   document.querySelectorAll('.track li').forEach((li,i)=>{
     li.classList.toggle('past',i<phase);
     if(i === phase) li.setAttribute('aria-current','step'); else li.removeAttribute('aria-current');
@@ -501,6 +503,8 @@ function render(s) {
     action('reset','New auction');
   }
   $('count').textContent = n+' of 5  ·  2 quote each';
+  $('generation').hidden = !s.real2b;
+  $('continuation').textContent = new TextDecoder().decode(Uint8Array.from(s.outputHex.match(/../g) || [], x=>parseInt(x,16)));
   $('tokens').replaceChildren();
   for(let i=0;i<5;i++) {
     const token = s.tokens[i];

@@ -3,16 +3,39 @@
 ## Try the local market
 
 ```sh
+export DREGG_BONSAI_2B_GGUF="$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
 DSIG_THREADS=2 cargo run --offline --locked --profile test -j2 -p dreggference-sdk --example funded_inference
 ```
+
+The [loader](../../dreggference/crates/dreggference-sdk/examples/funded_inference/model.rs) checks the 429,183,456-byte GGUF on both sides against SHA-256 `36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa`, the 24-layer, 2048-wide configuration and the vocabulary for “The capital of France is”. The buyer prepares 97 projection commitments including the language model head before serving the page. Cold setup takes minutes. The worker prepares its own cache on the first offer and again after a restart.
+
+**The worker sees the prompt.** This example uses cleartext verified replay with sampled output. The [confidential 2B benchmark](../../dreggference/README.md) uses a separate encrypted backend and a local head. Everyday80 selects the pool proof tier here. The replay weight commitments use Standard128 Akita.
+
+To run a quick greedy FP32 check of the installed file or purchase just one verified token, respectively, use
+
+```sh
+cargo test -p dreggference-sdk --example funded_inference pinned_2b -- --ignored --nocapture
+python3 scripts/check-funded-inference.py --single
+```
+
+For a quick rehearsal without weights, unset `DREGG_BONSAI_2B_GGUF` and append `-- --synthetic` to the cargo run command or `--synthetic` to the Python command. The synthetic fixture uses four layers and 17 projections.
 
 Open the loopback URL printed by the [controller](../../dreggference/crates/dreggference-sdk/examples/funded_inference.rs). Fund 10 quote, verify one token and choose **Test lost payment**. The native client accepts the second token but its payment never reaches the worker. The worker process exits. Choose **Resume & retry** and compare the new process ID with the old one. Two tokens should still cost four quote. Generate a third, disconnect and collect six. The buyer recovers 134 including change.
 
 The controller can also collect an interrupted last payment without resuming generation. Try a new auction with no work to return the full 140 at expiry. The web controls share one local session. A stale tab gets current balances without repeating the charge. Refreshing the page reads state. Use Disconnect to close the client and worker. Stopping the controller ends the demo and loses the in-memory pool, custody and policy history.
 
-The browser shows token IDs, response digests and balances. The native client verifies the proofs. A [separate worker](../../dreggference/crates/dreggference-sdk/examples/funded_inference/worker.rs) receives its opening and service terms over a bounded local pipe. The controller keeps the payment authority and handles the two test wallets. The process boundary exercises restart and independent model computation. Local processes share an OS account and the example uses public fixture identities.
+The browser shows the decoded 2B continuation, token IDs, response digests and balances. The native client verifies the proofs. A [separate worker](../../dreggference/crates/dreggference-sdk/examples/funded_inference/worker.rs) receives its opening and service terms over a bounded local pipe. The controller keeps the payment authority and handles the two test wallets. The process boundary exercises restart and independent model computation. Local processes share an OS account and the example uses public fixture identities.
 
 After building, `python3 scripts/check-funded-inference.py` exercises the browser API on a new private loopback instance. It covers stale requests, changed worker PID, interrupted payment, partial payout, exhaustion and no-service recovery. The [two-worker regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) uses the same auction, but reserves 20 quote and also proves withdrawals.
+
+## What is auctioned
+
+The buyer funds a fixed-price lease with change from a goods auction. A [separate simulation](token-auction.rs) reopens bidding for each short lot of future passes. It compares a posted price, lowest ask and a policy that prices moving a generation to another worker. An offer must predict completion of the whole lot strictly before expiry. These tests use modeled asks, readiness, throughput and handoff costs. The live example has no competing inference offers. A worker taking over an ongoing generation would need authorized state or enough input to replay the prefix.
+
+```sh
+rustc --edition=2021 --test docs/notes/token-auction.rs -o /tmp/token-auction
+/tmp/token-auction --nocapture
+```
 
 ## Two workers and a shared cap
 
