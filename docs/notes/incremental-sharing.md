@@ -25,9 +25,11 @@ The four-call transfer used **42% less gas** than the original. Browser runs use
 
 The first three calls carry obligations forward. Only the fourth applies a payment. A failed opening cannot burn either input. The helper runs outside the wallet, on the statement and proof. It has no spending key, vote or copy of the private witness.
 
-## What 25M and 8M require
+## What 25M, 8M and 2M require
 
 The bill has 3,106,776 gas of ordinary intrinsic charges. With the same four input frames, the current 55,856,209 gas above intrinsic needs to fall to at most **21,893,224** for 25M and **4,893,224** for 8M. These require 2.55× and 11.42× reductions in execution respectively. Per-transaction floors can make those conditions stricter. Do not add the floor to execution. It is a lower bound on the receipt. The 8M target leaves only 359,060 gas of floor headroom, or 8,976 more nonzero bytes spread over the existing calls. The measured Standard128 input already has an 8,035,790 gas floor. These are properties of this transport on Osaka, not universal cryptographic lower bounds.
+
+At 2M even sending the bare proof fails. The 77,072-byte captured transfer with 486 zero bytes costs 3,089,300 gas at the floor before ABI or vault calls. A new proof for a single transaction with all nonzero bytes would need at most 49,475 bytes and would leave at most 1,187,400 gas for execution if filled to that size. See the [binary WHIR experiments](p3-binary-whir.md) for options that change the proof itself and the [short code](row-short.md) for a narrower challenge field.
 
 Even an oracle for the first two calls would leave 30,889,820 gas. Even deleting the last two calls would leave 28,073,165. Changing only the number of opening draws has little leverage. The [separate opening measurement](row-opening-price.md) alone was 8,060,405 gas at 42 draws. The 8M goal therefore needs to change both the public equations and the closing argument. The [21.34M GF192 experiment](settlement-wide.md) checked an opening on a synthetic matrix and the bank equation failed. It is excluded from the accepted table.
 
@@ -90,4 +92,4 @@ python3 -B dreggference/scripts/spend_price.py "$work/transfer.log"
 python3 -B dreggference/scripts/workshop_costs.py --json
 ```
 
-The library hash is the local example. Use the matching row-lab artifact on another build. Pass `--target 25000000` or `--target 8000000` to spend_price.py to require **both** solo spends to pass individually. It rejects conditional-service logs and does not score an isolated stage or a pair average. Neither target passes on the present receipts.
+The library hash is the local example. Use the matching row-lab artifact on another build. Pass `--target 25000000`, `--target 8000000` or `--target 2000000` to spend_price.py to require **both** solo spends to pass individually. It rejects conditional-service logs and does not score an isolated stage or a pair average. None of those targets passes on the present receipts.

@@ -183,8 +183,8 @@ def sumcheck(field,table, weights, bank, alpha, eta, lanes, v, frame, digest):
     return proof,frame,field.eq(coins),f[0],sigma
 
 
-def proof_paths(tree,indices):
-    nodes, out = [N+i for i in indices],bytearray()
+def proof_paths(tree,indices,domain=N):
+    nodes, out = [domain+i for i in indices],bytearray()
     while nodes != [1]:
         present = set(nodes)
         for i in nodes:
@@ -277,7 +277,7 @@ def build_host(path):
                     str(HERE/'row_direct.rs'),'-o',str(path)],check=True)
 
 
-def source(prefix=None,field=NARROW,tail=None,front=False,middle=False,last=False):
+def source(prefix=None,field=NARROW,tail=None,front=False,middle=False,last=False,control=None):
     from row_direct_bank import TAIL
     from row_direct_terminal import terminal, PREFIX, NARROW_OPS
     src = (HERE/'RowDirect.sol.in').read_text()
@@ -316,6 +316,8 @@ def source(prefix=None,field=NARROW,tail=None,front=False,middle=False,last=Fals
                 NONCE=leaves-8,LEAVES=leaves,HINT=hint,BARY=bary,SIBLINGS=bary+4*Q,
                 LIMIT=bary+4*Q+32*18*Q+1,
                 ETA='pairHash(frame,1)' if wide else 'shl(128,frame)')
+    if control is not None:
+        src=control(src,args)
     for _ in range(2):
         for k,v in args.items():
             src = src.replace(f'@{k}@',str(v))

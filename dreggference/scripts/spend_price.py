@@ -90,7 +90,7 @@ if __name__ == '__main__':
     for key in ('transfer','withdrawal'):
         b = bill(spend[key])
         print(key, json.dumps(b))
-        for target in dict.fromkeys([25_000_000,8_000_000]+([] if args.target is None else [args.target])):
+        for target in dict.fromkeys([25_000_000,8_000_000,2_000_000]+([] if args.target is None else [args.target])):
             status = 'within' if b['gas'] <= target else 'over'
             print(f"  {status} {target:,} by {abs(b['gas']-target):,} gas, "
                   f"remaining after intrinsic {target-b['intrinsic']:,}, floor fits {b['floor']<=target}")
