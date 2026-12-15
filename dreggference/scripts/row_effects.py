@@ -34,8 +34,8 @@ def sig(name):
 def transaction_sender(rpc, account=0):
     sender = rpc('eth_accounts')[account]
 
-    def send(data, to=None, success=True):
-        tx = dict(data='0x'+data.hex(),gas='0x1000000')
+    def send(data, to=None, success=True, *, value=0):
+        tx = dict(data='0x'+data.hex(),gas='0x1000000',value=hex(value))
         tx['from'] = sender
         if to:
             tx['to'] = to

@@ -1,0 +1,25 @@
+    // Each address names 1..24,575 bytes of immutable data following
+    // STOP. The original program hash still authenticates all bytes.
+    function resident(bytes calldata handles,bytes32 expected)
+        private view returns(bytes32 successor,bytes memory code) {
+        require(handles.length>0 && handles.length<=100 && handles.length%20==0);
+        bytes memory data=new bytes(122875);
+        uint256 offset;
+        for(uint256 i;i<handles.length;i+=20) {
+            address a=address(bytes20(handles[i:i+20]));
+            uint256 n=a.code.length-1;
+            require(n>0 && n<=24575);
+            assembly ("memory-safe") {
+                extcodecopy(a,add(add(data,32),offset),1,n)
+            }
+            offset+=n;
+        }
+        require(offset>=40);
+        assembly ("memory-safe") { mstore(data,offset) }
+        require(keccak256(data)==expected,"resident page");
+        assembly ("memory-safe") {
+            successor:=mload(add(data,32))
+            code:=add(data,32)
+            mstore(code,sub(offset,32))
+        }
+    }

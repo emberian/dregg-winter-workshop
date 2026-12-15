@@ -107,6 +107,30 @@ def word():
     return gate,reg[1],reg[2],wiring,target
 
 
+def keccak_layer(j,u,beta):
+    """The same public polynomial is evaluated at six distinct points."""
+    w=eq(j[6:])
+    projected=[]
+    for i in range(25):
+        x,y=i%5,i//5
+        base=5*((2*x+3*y)%5)
+        projected.append(w[base+y]^beta*(w[base+(y+4)%5]^beta*w[base+(y+3)%5]))
+    first=u[5]^j[5]
+    rot=[one^first,first]
+    for k in reversed(range(5)):
+        carry=u[k]*(one^j[k])
+        nxt=[]
+        for i,v in enumerate(rot):
+            mix=(u[k]^j[k])*v
+            nxt.extend([v^mix,mix^carry*(v^rot[(i+1)%len(rot)])])
+        rot=nxt
+    w=eq(u[6:])[:25]
+    columns=[total(w[i::5]) for i in range(5)]
+    weight=total(projected[i]*((w[i]^columns[(i+4)%5])*rot[t]^
+                          columns[(i+1)%5]*rot[(t+1)%64]) for i,t in enumerate(RHO))
+    return weight,projected
+
+
 def keccak():
     weights=[]
     shifts=[]
@@ -118,26 +142,8 @@ def keccak():
             weights.append(prefix(j,u,1600))
             projected=[prod(one^x for x in j[6:])]
         else:
-            w=eq(j[6:])
-            beta=ch[89+20*layer]
-            projected=[]
-            for i in range(25):
-                x,y=i%5,i//5
-                base=5*((2*x+3*y)%5)
-                projected.append(w[base+y]^beta*(w[base+(y+4)%5]^beta*w[base+(y+3)%5]))
-            first=u[5]^j[5]
-            rot=[one^first,first]
-            for k in reversed(range(5)):
-                carry=u[k]*(one^j[k])
-                nxt=[]
-                for i,v in enumerate(rot):
-                    mix=(u[k]^j[k])*v
-                    nxt.extend([v^mix,mix^carry*(v^rot[(i+1)%len(rot)])])
-                rot=nxt
-            w=eq(u[6:])[:25]
-            columns=[total(w[i::5]) for i in range(5)]
-            weights.append(total(projected[i]*((w[i]^columns[(i+4)%5])*rot[t]^
-                                  columns[(i+1)%5]*rot[(t+1)%64]) for i,t in enumerate(RHO)))
+            weight,projected = keccak_layer(j,u,ch[89+20*layer])
+            weights.append(weight)
         if layer==6: break
         bits=eq(j[:6])
         sel=top[-2:] if layer==0 else ch[76+20*layer:78+20*layer]
@@ -409,7 +415,7 @@ def encode_page(live, page, after, loaded):
     return bytes(data)
 
 
-def partition_pages(kept, count, last):
+def partition_pages(kept, count, last, tower=False):
     """Minimize continuation bytes with an estimated Osaka gas bound.
 
     Score cuts every 32 instructions. An extra page carries about 125
@@ -419,6 +425,9 @@ def partition_pages(kept, count, last):
     from bisect import bisect_left
     from collections import Counter
     limit = 14_500_000
+    # The tower pays a conversion at each end, but its MULMOD kernel
+    # allows more products per transaction.
+    product,start,finish = (3570,2700,2200) if tower else (6150,1500,1100)
     cuts = [0]
     sizes = [count]
     cost = [0]
@@ -426,7 +435,7 @@ def partition_pages(kept, count, last):
     ended = Counter(last.values())
     total = 0
     for i, (kind, _, _, v) in enumerate(kept, 1):
-        total += 6150 if kind else 470
+        total += product if kind else 470
         live += 1 - ended[v-count]
         if i % 32 == 0 or i == len(kept):
             cuts.append(i)
@@ -436,10 +445,10 @@ def partition_pages(kept, count, last):
     # Each entry records the minimum score and the preceding cut.
     best = [(0, -1)]
     for j in range(1, len(cuts)):
-        threshold = cost[j] + sizes[j]*1100 - limit
+        threshold = cost[j] + sizes[j]*finish - limit
         candidates = ((best[i][0] + sizes[j] + 125, i)
                       for i in range(bisect_left(cost, threshold), j)
-                      if cost[i] - sizes[i]*1500 >= threshold)
+                      if cost[i] - sizes[i]*start >= threshold)
         best.append(min(candidates, default=(float('inf'), -1)))
 
     chunks = []
@@ -453,7 +462,7 @@ def partition_pages(kept, count, last):
     return chunks[::-1]
 
 
-def pages(outputs):
+def pages(outputs, tower=False):
     count=len(inputs)
     # Walk backwards once to drop dead operations and find last uses.
     last = {v:len(ops) for v in outputs}
@@ -465,7 +474,7 @@ def pages(outputs):
             last.setdefault(b,i)
             kept.append((op,a,b,count+i))
     kept.reverse()
-    chunks = partition_pages(kept, count, last)
+    chunks = partition_pages(kept, count, last, tower)
     live=list(range(count))
     loaded=len(live)
     for page_id,page in enumerate(chunks):
@@ -523,11 +532,11 @@ if __name__=='__main__':
         check(Path(directory),out)
 
 
-def program_blocks(outputs):
+def program_blocks(outputs, tower=False):
     import subprocess
     chain=bytes(32)
     blocks=[]
-    for page in reversed(list(pages(outputs))):
+    for page in reversed(list(pages(outputs,tower))):
         block=chain+page
         blocks.append(block)
         chain=bytes.fromhex(subprocess.check_output(['cast','keccak','0x'+block.hex()],text=True).strip()[2:])

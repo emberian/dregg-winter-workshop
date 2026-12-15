@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// Fixed arithmetic programs and binary maps. Starts with STOP. No
+// transaction supplies programs or chooses the native tower constants.
+contract PhiTables {
+    constructor(bytes memory code) {
+        assembly ("memory-safe") { return(add(code,32),mload(code)) }
+    }
+}
+
+contract RowPhi {
+    address immutable tables;
+    address immutable page;
+    constructor(address engine) {
+        require(block.chainid==31337);
+        page=engine;
+        tables=address(new PhiTables(hex"@TAPE@"));
+    }
+
+    function read(uint start,uint size) private view returns(bytes memory result) {
+        address src=tables;
+        result=new bytes(size);
+        assembly ("memory-safe") { extcodecopy(src,add(result,32),start,size) }
+    }
+
+    function run(bytes memory code,bytes memory args,uint n) private view returns(bytes memory) {
+        (bool ok,bytes memory out)=page.staticcall(abi.encodePacked(
+            bytes4(keccak256("rowPage()")),code,bytes32(0),bytes8(0),bytes1(0x01),
+            bytes32(0),bytes7(0),args));
+        require(ok && out.length==40*n,"phi page");
+        return out;
+    }
+
+    function subset(bytes memory x,uint start,uint len) private pure returns(bytes memory out) {
+        require(start+len<=x.length);
+        out=new bytes(len);
+        assembly ("memory-safe") { mcopy(add(out,32),add(add(x,32),start),len) }
+    }
+
+    function checkZero(bytes memory data) private pure {
+        require(keccak256(subset(data,0,40))==keccak256(new bytes(40)),"phi equation");
+    }
+
+    // Apply the 64-by-64 binary matrix to every limb. Each of the first
+    // seven exponents is a multiple of five and fixes the tower generator.
+    // For exponent one also reduce Y^(2i) modulo Y^5+Y^2+1.
+    function twist(bytes memory matrices,uint index,bytes memory src) private pure returns(bytes memory out) {
+        out=new bytes(src.length);
+        assembly ("memory-safe") {
+            function swap(x) -> v {
+                x:=or(shl(8,and(x,0xff00ff00ff00ff)),and(shr(8,x),0xff00ff00ff00ff))
+                x:=or(shl(16,and(x,0xffff0000ffff)),and(shr(16,x),0xffff0000ffff))
+                v:=or(shl(32,and(x,0xffffffff)),shr(32,x))
+            }
+            function get(p) -> x { x:=shr(192,mload(p)) }
+            function put(p,x) { mstore(p,shl(192,x)) }
+            let tab:=mload(64)
+            let mat:=add(add(matrices,32),mul(index,512))
+            for {let i:=0} lt(i,8192) {i:=add(i,512)} {
+                let p:=add(tab,i)
+                mstore(p,0)
+                for {let step:=32} lt(step,512) {step:=shl(1,step)} {
+                    let value:=get(mat)
+                    mat:=add(mat,8)
+                    for {let j:=0} lt(j,step) {j:=add(j,32)} {
+                        mstore(add(add(p,j),step),xor(value,mload(add(p,j))))
+                    }
+                }
+            }
+            let dst:=add(out,32)
+            for {let i:=0} lt(i,mload(src)) {i:=add(i,8)} {
+                let x:=swap(get(add(add(src,32),i)))
+                put(add(dst,i),swap(@APPLY@))
+            }
+            if eq(index,7) {
+                for {let i:=0} lt(i,mload(src)) {i:=add(i,40)} {
+                    let p:=add(dst,i)
+                    let a:=get(p)
+                    let b:=get(add(p,8))
+                    let c:=get(add(p,16))
+                    let d:=get(add(p,24))
+                    let e:=get(add(p,32))
+                    // Write exactly 40 bytes, preserving the next element.
+                    mstore(add(p,8),or(shl(192,d),or(shl(128,xor(b,e)),or(shl(64,xor(d,e)),c))))
+                    mstore(p,or(shl(192,xor(a,e)),shr(64,mload(add(p,8)))))
+                }
+            }
+        }
+    }
+
+    function columns(bytes calldata s,bytes calldata y,bytes calldata advice)
+        private view returns(bytes memory a,bytes32 seed) {
+        // Native delta comes in five expanded EVM words, unlike the other
+        // inputs, which have already been encoded in wire order.
+        bytes memory sigma=new bytes(40);
+        for(uint i;i<5;i++) {
+            uint off=464+i*32;
+            uint limb=uint(bytes32(s[off:off+32]));
+            require(limb<=type(uint64).max);
+            for(uint j;j<8;j++) sigma[8*i+j]=bytes1(uint8(limb>>(8*j)));
+        }
+        seed=keccak256(abi.encodePacked("JSP2/phi/v2",s[64:464],s[824:],s[624:824],sigma,y));
+        bytes memory x=new bytes(360);
+        for(uint i;i<9;i++) {
+            seed=keccak256(abi.encodePacked(seed,advice[80*i:80*i+80]));
+            assembly ("memory-safe") { mstore(add(add(x,32),mul(i,40)),seed) }
+        }
+        seed=keccak256(abi.encodePacked(seed,advice[720:760]));
+        bytes memory result=run(read(@COL@),bytes.concat(s[64:104],sigma,s[624:824],x,advice[:760],y),26);
+        checkZero(result);
+        a=subset(result,40,1000);
+    }
+
+    function verify(bytes calldata s,bytes calldata y,bytes calldata advice) external view returns(bool) {
+        require((s.length==1024 || s.length==1056) && y.length==18240 && advice.length==5800);
+        (bytes memory a,bytes32 seed)=columns(s[:1024],y,advice);
+        bytes memory matrices=read(@MATRIX@);
+        bytes memory line=read(@LINE@);
+        bytes memory nodes=new bytes(760);
+        for(uint j;j<19;j++) nodes[40*j]=bytes1(uint8(2+j));
+        for(uint j;j<6;j++) {
+            bytes calldata msgPart=advice[760+840*j:1600+840*j];
+            seed=keccak256(abi.encodePacked(seed,msgPart));
+            // First endpoint is Frobenius(current + v), then 24
+            // twisted coordinates and the original 24 coordinates.
+            for(uint k;k<40;k++) a[k]^=msgPart[k];
+            a=run(line,abi.encodePacked(nodes,twist(matrices,j,a),subset(a,40,960),
+                msgPart,seed,bytes8(0)),25);
+        }
+        if(s.length==1056) return keccak256(a)==bytes32(s[1024:]);
+        return end(matrices,bytes.concat(s[104:464],s[824:]),a);
+    }
+
+    function checkEnd(bytes calldata input,bytes calldata a) external view returns(bool) {
+        require(input.length==560 && a.length==1000);
+        return end(read(@MATRIX@),input,a);
+    }
+
+    function end(bytes memory matrices,bytes memory input,bytes memory a) private view returns(bool) {
+        bytes memory z=twist(matrices,6,input);
+        bytes memory last=bytes.concat(read(@CONST@),a,z);
+        for(uint i;i<4;i++) {
+            z=twist(matrices,7,z);
+            last=bytes.concat(last,z);
+        }
+        checkZero(run(read(@END@),last,1));
+        return true;
+    }
+}
+
+// ROUTER
+    RowPhi private immutable phi;
+    function projectPhi(bytes calldata state,bytes calldata y,bytes calldata advice) public {
+        consume(2,state);
+        require(keccak256(y)==bytes32(state[32:64]));
+        require(phi.verify(state,y,advice));
+        partialChecks[bytes32(state[:32])]=true;
+    }
+
+
+    // Verify the same scalar and opening against one physical copy of Y.
+    // All authorization and the vault transition remain in the old closers.
+    function closePhi(bytes32 digest,bytes calldata state,bytes calldata advice,
+        bytes calldata tree,bytes calldata fs,bytes calldata y,bytes calldata hint,
+        bytes calldata effect) external {
+        require(state.length==1056);
+        projectPhi(state,y,advice);
+        if(effect.length==352) {
+            require(legDigest(effect)==digest);
+            this.stageLeg(effect,tree,fs,y,hint);
+        } else this.finish(digest,tree,fs,y,hint,effect);
+    }

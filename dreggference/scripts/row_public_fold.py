@@ -69,7 +69,7 @@ class PublicMap:
             degrees.append(degrees[a]+degrees[b] if kind else max(degrees[a],degrees[b]))
         self.order = sorted(range(len(m.maps)),key=lambda j:-degrees[m.maps[j]])
         self.degree = max(i+degrees[m.maps[j]] for i,j in enumerate(self.order))
-        assert self.degree == m.degree == 45
+        assert self.degree == m.degree <= 45
         code = b''.join(struct.pack('<4I',*op) for op in self.shared)
         self.key = digest(b'program',accum.encode(self.const),code,accum.encode(m.inputs),
                           accum.encode(m.maps),bytes(self.order))

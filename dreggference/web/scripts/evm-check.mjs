@@ -7,8 +7,15 @@ import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
 
+const service = process.argv.includes("--service");
+const stream = process.argv.includes("--stream");
+const layers = process.argv.includes("--layers");
+if (stream && layers) throw new Error("--stream already includes the layer reduction.");
 const rfq = process.argv.includes("--rfq");
 const settle = rfq || process.argv.includes("--settle");
+if (service && (stream || layers || rfq || !settle || process.env.EVM_CAPITAL_OUT)) {
+  throw new Error("Use --service only with --settle in the isolated local test.");
+}
 const rowLab = settle || process.argv.includes("--row");
 const withdrawFill = process.argv.includes("--withdraw-fill");
 const standard = process.argv.includes("--standard128");
@@ -16,6 +23,7 @@ const schedule = standard ? "quarter" : "quarter-everyday";
 const tier = standard ? "Standard128" : "Everyday80";
 const fillOnly = settle || process.argv.includes("--fill-only");
 const terminalOnly = process.argv.includes("--terminal-only");
+if ((layers || stream) && !settle) throw new Error("--layers requires --settle or --rfq.");
 if (settle && withdrawFill) throw new Error("--settle exercises payment and exit together.");
 if (terminalOnly && (rowLab || withdrawFill)) throw new Error("Row and withdrawal checks require the browser.");
 if (fillOnly && terminalOnly) throw new Error("Choose either --fill-only or --terminal-only.");
@@ -117,7 +125,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const { chromium } = createRequire(import.meta.url)("playwright");
   to = await deploy("DreggFiVault");
   const rows = settle && await (await import("./row-settle.mjs")).deployRows({
-    tier,deploy,transact,rpc,sig,word,tail,pool:to
+    tier,deploy,transact,rpc,sig,word,tail,pool:to,layers,stream,service
   });
   await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
   vite = await createServer({server:{ port: 0, host: "127.0.0.1", strictPort: false }});
@@ -342,7 +350,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
       assert.equal(rows.reduce((n,r)=>n+r.verifier.added-r.verifier.cleared,0),0);
       writeFileSync(process.env.EVM_CAPITAL_OUT, JSON.stringify({tier,proofBytes:[result.bytes,exit.proof.length/2],rows},null,2)+"\n",{flag:"wx"});
     }
-    console.log(JSON.stringify({tier,settled:true,paidWei:150,transfer,publication,withdrawal,
+    console.log(JSON.stringify({tier,settled:true,conditional:service,paidWei:150,transfer,publication,withdrawal,
       gas:transfer.gas+publication+withdrawal.gas,proofBytes:[result.bytes,exit.proof.length/2]}));
     return;
   }

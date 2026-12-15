@@ -92,7 +92,7 @@ fn draw(seed: &mut [u8; 32], msg: &[E]) -> E {
     v[..32].copy_from_slice(seed);
     E::from_bytes(&v)
 }
-fn sc(y: &[E], h: &[E], seed: &mut [u8; 32]) -> (E, E, E, Vec<E>) {
+fn sc(y: &[E], h: &[E], seed: &mut [u8; 32], proof: &mut Vec<E>) -> (E, E, E, Vec<E>) {
     let mut coins = vec![];
     let mut sigma = dot(y, h);
     let (mut a, mut b) = (y.to_vec(), h.to_vec());
@@ -102,6 +102,7 @@ fn sc(y: &[E], h: &[E], seed: &mut [u8; 32]) -> (E, E, E, Vec<E>) {
             c0 ^= a[j] * b[j];
             c2 ^= (a[j] ^ a[j + 1]) * (b[j] ^ b[j + 1]);
         }
+        proof.extend([c0, c2]);
         let t = draw(seed, &[c0, c2]);
         coins.push(t);
         sigma = c0 ^ t * (sigma ^ c2 ^ t * c2);
@@ -200,7 +201,9 @@ fn control(
     expected: &[E],
     start: E,
     seed: &mut [u8; 32],
+    proof: &mut Vec<E>,
 ) {
+    proof.push(start);
     draw(seed, &[start]);
     let orbit = Orbit::new(z);
     let mut a = r.to_vec();
@@ -239,6 +242,7 @@ fn control(
         work += now.elapsed();
         let mut message = vec![v];
         message.extend_from_slice(&q);
+        proof.extend_from_slice(&message);
         let t = draw(seed, &message);
         let mut vq = q[19];
         for i in (0..19).rev() {
@@ -275,6 +279,10 @@ fn control(
     }
     assert_eq!(folded, answer);
     assert_eq!(answer, current);
+    // Optional split point. The EVM may evaluate the last five terms up
+    // front and check this complete preimage after replaying all coins.
+    proof.push(current);
+    proof.extend_from_slice(&a);
     assert_ne!(answer, wrong);
     println!(
         "Native reduced 320 -> 5, 6/6 quotient identities passed, {work:?} helper, changed claim refused"
@@ -290,14 +298,6 @@ fn main() {
     let alpha = take(1)[0];
     let z = take(14);
     let r = take(5);
-    let mut seed = keccak::host_keccak256(
-        &[
-            b"JSP2/phi/v1".as_slice(),
-            &d[..21 * 40],
-            &d[21 * 40..(21 + 1 + 578 + 512) * 40],
-        ]
-        .concat(),
-    );
     let native = take(1)[0];
     let bank = take(578);
     let y = take(512);
@@ -339,14 +339,44 @@ fn main() {
             .all(|((&a, &b), &v)| a ^ eta * b == v)
     );
     assert_eq!(dot(&y, &h) ^ contribution, native);
-    let (_, f, g, coins) = sc(&y, &h, &mut seed);
+    // The EVM has already verified the bank contribution. Bind the
+    // residual and every input to the remaining public equation.
+    let mut transcript = b"JSP2/phi/v2".to_vec();
+    for x in [alpha]
+        .iter()
+        .chain(&z)
+        .chain(&r)
+        .chain(&[native ^ contribution])
+        .chain(&y[..72])
+        .chain(&y[128..])
+    {
+        transcript.extend_from_slice(&x.to_bytes());
+    }
+    let mut seed = keccak::host_keccak256(&transcript);
+    let mut proof = Vec::new();
+    let (_, f, g, coins) = sc(&y, &h, &mut seed, &mut proof);
     let c = RingFrobCoeffs::new(&powers);
     let start = Instant::now();
     let val = terminal(&z, &r, &coins, c.coeffs());
     let dt = start.elapsed();
 
     assert_eq!(g, val);
-    control(&z, &r, &coins, &powers, c.coeffs(), val, &mut seed);
+    control(
+        &z,
+        &r,
+        &coins,
+        &powers,
+        c.coeffs(),
+        val,
+        &mut seed,
+        &mut proof,
+    );
+    assert_eq!(proof.len(), 170);
+    if let Some(output) = std::env::args().nth(1) {
+        let bytes: Vec<u8> = proof.iter().flat_map(|x| x.to_bytes()).collect();
+        std::fs::write(output, bytes).unwrap();
+        return;
+    }
     assert_eq!(dot(&y, &eq(&coins)), f);
     assert_eq!(c.coeffs().iter().filter(|x| **x != E::ZERO).count(), 320);
     let alt = &powers[..64];
@@ -356,7 +386,7 @@ fn main() {
             (0..32).fold(E::ZERO, |s, i| s ^ lam[i] * frob(rows[flip(i)] * w, alt))
         })
         .collect::<Vec<_>>();
-    let (q2, f2, g2, coins2) = sc(&y, &h2, &mut seed);
+    let (q2, f2, g2, coins2) = sc(&y, &h2, &mut seed, &mut proof);
     let begin = Instant::now();
     let val2 = terminal(&z, &r, &coins2, alt);
     let dt2 = begin.elapsed();
