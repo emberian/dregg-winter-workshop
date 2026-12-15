@@ -53,11 +53,51 @@ impl Codec {
         self.sent.map(|i| column[i])
     }
 
+    // Reuse the inverse-transformed weights across all columns. The last
+    // five inputs are the limbs of the projection evaluated at this point.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn prepare(&self, table: &mut [[E; 16]; 8]) {
+        for (entries, weights) in table.iter_mut().zip(self.decode.chunks_exact(4)) {
+            entries[0] = E::ZERO;
+            for mask in 1usize..16 {
+                entries[mask] =
+                    entries[mask & (mask - 1)] ^ weights[mask.trailing_zeros() as usize];
+            }
+        }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn recover_table(&self, rest: &[K; 27], target: E, table: &[[E; 16]; 8]) -> [K; 32] {
+        self.recover_with(rest, target, |input| {
+            let mut acc = E::ZERO;
+            for b in (0..64).rev() {
+                acc = acc.mul_x();
+                for (xs, entries) in input.chunks_exact(4).zip(table) {
+                    let mut index = 0;
+                    for (j, x) in xs.iter().enumerate() {
+                        index |= (((x.0 >> b) & 1) as usize) << j;
+                    }
+                    acc ^= entries[index];
+                }
+            }
+            acc
+        })
+    }
+
     pub(super) fn recover(&self, rest: &[K; 27], target: E) -> [K; 32] {
+        self.recover_with(rest, target, |input| dot_gf64(&self.decode, input))
+    }
+
+    fn recover_with(
+        &self,
+        rest: &[K; 27],
+        target: E,
+        contract: impl FnOnce(&[K; 32]) -> E,
+    ) -> [K; 32] {
         let mut input = [K::ZERO; 32];
         input[..27].copy_from_slice(rest);
         input[27..].copy_from_slice(&target.0);
-        let omitted = dot_gf64(&self.decode, &input);
+        let omitted = contract(&input);
         let mut column = [K::ZERO; 32];
         for (i, &x) in self.sent.iter().zip(rest) {
             column[*i] = x;
