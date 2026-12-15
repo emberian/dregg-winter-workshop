@@ -7,6 +7,8 @@
 //! Matrix prices, packed row counts and layer claims never become token terms.
 //! A quote does not reserve capacity or prove that a worker served anything.
 
+pub mod queue;
+
 use super::{normalize_endpoint, DiscoveryError, OperatorChainState, WorkerClusterDirectory};
 use crate::paid_service::REGISTERED;
 use dreggference_sdk::provider_market::{
