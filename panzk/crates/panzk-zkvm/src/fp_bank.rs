@@ -6,6 +6,9 @@ use crate::sem_vm::{SemOutcome, SemVmProgram};
 use crate::simd_jit::CompiledWordWitness;
 use dsig_binfield::{BinExt, BinTranscript, GF2_64};
 use dsig_field::{duplex::with_duplex_tap, rng::XofRng};
+use dsig_slab::carried_public::{
+    PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
+};
 use dsig_slab::claim_batch::{
     Identity, prove_claim_batch_hidden, verify_claim_batch_hidden_with_weights,
 };
@@ -144,6 +147,66 @@ fn entry_product_matches_native_sparse_bank() {
         ] {
             arena.extend(v.0.map(|x| x.0));
         }
+        // Entry binds ten τ coordinates in the first three squeeze blocks.
+        // Each later challenge starts a fresh block after its message.
+        let tau_words: Vec<_> = tape.squeezed[..3].iter().flatten().copied().collect();
+        let ext = |ws: &[u64]| BinExt(core::array::from_fn(|i| GF2_64(ws[i])));
+        let tau: Vec<_> = tau_words.chunks_exact(5).map(ext).collect();
+        let outer: Vec<_> = tape.squeezed[3..13].iter().map(|w| ext(w)).collect();
+        let gamma = ext(&tape.squeezed[13]);
+        let inner: Vec<_> = tape.squeezed[14..25].iter().map(|w| ext(w)).collect();
+
+        // Derive public factors without reading any returned slot or residual.
+        let at = |x: &[BinExt], i: usize| {
+            x.iter().enumerate().fold(BinExt::ONE, |prod, (j, &xj)| {
+                prod * (xj ^ BinExt::from_bit((i >> j) & 1 == 0))
+            })
+        };
+        let gate =
+            (0..64 * sys.num_rows()).fold(BinExt::ZERO, |sum, i| sum ^ at(&tau, i) * at(&outer, i));
+        let wiring = WordSystemWiringOracle::new(&sys);
+        let constants = WordSystemConstOracle::new(&sys);
+        let mut wire = BinExt::ZERO;
+        let mut constant = BinExt::ZERO;
+        let mut factor = BinExt::ONE;
+        for side in 0..3 {
+            let mut point = outer.clone();
+            point.extend([BinExt::from_bit(side == 1), BinExt::from_bit(side == 2)]);
+            constant ^= factor * constants.eval(&point);
+            wire ^= factor * wiring.eval(&[inner.as_slice(), &point].concat());
+            factor *= gamma;
+        }
+        for x in [gate, wire, constant, gamma] {
+            arena.extend(x.0.map(|x| x.0));
+        }
+
+        // The native reference folds all five checks in their original order.
+        let mut full = vec![BinExt::ZERO; shape.slots() + 2 * n];
+        let mut scalar = BinExt::ZERO;
+        let mut pow = BinExt::ONE;
+        for q in queries.iter().chain([&batch_query]) {
+            scalar ^= pow * q.value;
+            for &(slot, c) in &q.terms {
+                full[slot] ^= pow * c;
+            }
+            pow *= lambda;
+        }
+        for slot in [30, 31, 32, 55, 56, 57, 58] {
+            arena.extend(full[slot].0.map(|x| x.0));
+        }
+        arena.extend(scalar.0.map(|x| x.0));
+        for (draws, degree, base) in [(&outer, 3, 0), (&inner, 2, 33)] {
+            for (j, rho) in draws.iter().enumerate() {
+                arena.extend(rho.0.map(|x| x.0));
+                arena.push(0);
+                let first = base + j * degree;
+                arena.extend_from_within(2 + 5 * first..2 + 5 * (first + degree));
+                for c in &full[first..first + degree] {
+                    arena.extend(c.0.map(|x| x.0));
+                }
+            }
+        }
+
         let execute = |a| {
             program
                 .execute(0, n as u64, 0, 10000, [0; 4], a)
@@ -152,9 +215,26 @@ fn entry_product_matches_native_sparse_bank() {
                 .outcome
         };
         assert_eq!(execute(arena.clone()), SemOutcome::Ok);
-        for word in [
+        // Every native coefficient, including the seven overlaps and
+        // the total residual, must affect the emitted relation.
+        let mut probes = Vec::new();
+        for i in 0..n {
+            probes.extend([338 + 26 * i + 16, 338 + 26 * i + 21]);
+        }
+        probes.extend((0..7).map(|i| tail + 40 + 5 * i));
+        for i in 0..10 {
+            let start = tail + 80 + 36 * i + 21;
+            probes.extend([start, start + 5, start + 10]);
+        }
+        for i in 0..11 {
+            let start = tail + 440 + 26 * i + 16;
+            probes.extend([start, start + 5]);
+        }
+        assert_eq!(probes.len(), full.len());
+        probes.extend([
             152,
             157,
+            277,
             282,
             287,
             292,
@@ -166,17 +246,22 @@ fn entry_product_matches_native_sparse_bank() {
             323,
             328,
             333,
-            277,
             338,
             344,
             349,
-            354,
-            359,
             tail,
             tail + 5,
             tail + 10,
             tail + 15,
-        ] {
+            tail + 20,
+            tail + 25,
+            tail + 30,
+            tail + 35,
+            tail + 75,
+            tail + 80,
+            tail + 440,
+        ]);
+        for word in probes {
             let mut changed = arena.clone();
             changed[word] ^= 1;
             assert_eq!(execute(changed), SemOutcome::Trap, "changed word {word}");
