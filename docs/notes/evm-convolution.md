@@ -1,6 +1,6 @@
 # Binary multiplication on a 256-bit EVM
 
-A scalar microbenchmark for [the terminal fold](../../dreggference/evm/test/BinPcsSwar.t.sol).
+Two scalar kernels and a full benchmark for [the terminal fold](../../dreggference/evm/test/BinPcsSwar.t.sol).
 For a binary polynomial of degree below 32, store coefficient i at bit 8i.
 Write B = 256, K = B³², W = (K−1)/255 and P(z) = z AND W.
 Each GF64 value takes two stack words. XOR adds in either basis.
@@ -80,6 +80,33 @@ cb477398, 4a27a1e3. All-ones inputs also passed.
 
 These slopes include repeated internal calls. They exclude expansion,
 basis conversion, memory traffic for coefficient arrays and the outer
-degree-five product. The existing fold costs 1,472,631 / 255 ≈ 5,775 gas
-per Ext320 butterfly including tables. A comparison needs an integrated
-fold with those costs, especially for single-use wire inputs.
+degree-five product.
+
+## Full 255-butterfly fold
+
+Run `python3 dreggference/scripts/tower_fold.py` from the repository root
+with Forge and solc 0.8.30 installed. The [generator](../../dreggference/scripts/tower_fold.py)
+copies the SWAR fixture harness into a temporary project and runs both
+implementations. All six tests passed, including the Rust fixture and the
+dense and sparse coefficient checks against the Lean runtime.
+
+| Fixture stage | Gas |
+|---|---:|
+| Build tables and convert 1,280 input limbs and 40 challenge limbs | 821,514 |
+| Tower fold | 1,222,467 |
+| Convert five outputs back | 41,489 |
+| **Tower total including 13 gas of instrumentation** | **2,085,483** |
+| SWAR total including tables | 1,472,631 |
+| Lean differential | 2,537,825 |
+
+Each tower butterfly multiplies three pairs of degree-four polynomials
+modulo Y⁵+Y²+1. The five diagonal products and ten pairwise sums recover
+each polynomial product in 15 MULMODs. Folding t² after the Y reduction
+costs five more, for 50 MULMODs per butterfly. The input lookup tables
+group six bits and pack both GF32 components into the two lowest bits of
+each byte. Eight-bit tables gave 2,088,716 gas overall.
+
+Keep SWAR for this boundary. The tower saves 250,164 gas inside the fold,
+then spends 863,016 on conversion and instrumentation. Reusing expanded
+data across four comparable folds would cover that overhead if intermediate
+results stayed in the tower. This fixture consumes each input once.
