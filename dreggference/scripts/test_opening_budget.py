@@ -1,11 +1,27 @@
 import unittest
 from itertools import product
 
-from opening_budget import Parts, estimate, fitted, fixture_parts, occupied, room, schedules, staged, sweep
+from opening_budget import Parts, estimate, fitted, fixture_parts, occupied, quarter_layouts, room, schedules, staged, sweep
 from settlement_budget import FIXTURES, immediate_call
 
 
 class OpeningBudgetTest(unittest.TestCase):
+    def test_layout_preference_changes_with_query_count(self):
+        # Match only the classical query threshold and 22-bit credit.
+        # Both sample errors are at most the reference threshold at 19,
+        # while 18 draws would be insufficient in either code.
+        from fractions import Fraction
+        target = Fraction(19, 18 * 32) ** 17
+        for theta in (Fraction(48_729, 1 << 20), Fraction(10_972, 1 << 18)):
+            self.assertLessEqual(theta ** 19, target)
+            self.assertGreater(theta ** 18, target)
+        self.assertEqual(tuple(map(round, quarter_layouts(19, 32))), (54_099, 56_603))
+        self.assertEqual(tuple(map(round, quarter_layouts(56))), (92_068, 87_184))
+        for digest, threshold in ((32, 31), (42, 32), (48, 33)):
+            for q in range(1, 59):
+                quarter, rows = quarter_layouts(q, digest)
+                self.assertEqual(rows < quarter, q >= threshold)
+
     def test_quarter_fixture(self):
         _, proof = immediate_call()
         tree = (FIXTURES / "jsp2-tree.bin").read_bytes()
