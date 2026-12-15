@@ -693,7 +693,7 @@ counters need no step. Counters use natural numbers within their implementation 
 
 inductive HopMeter (cellsPerTick window : Nat) : Nat → Nat → Prop where
   | start : HopMeter cellsPerTick window 0 0
-  | admit {cells highest} : HopMeter cellsPerTick window cells highest →
+  | acceptCell {cells highest} : HopMeter cellsPerTick window cells highest →
       cells + 1 - highest * cellsPerTick ≤ window →
       HopMeter cellsPerTick window (cells + 1) highest
   | voucher {cells highest next} : HopMeter cellsPerTick window cells highest →
@@ -708,7 +708,7 @@ theorem hop_unpaid_exposure {cellsPerTick window cells highest : Nat}
   have bound : cells - highest * cellsPerTick ≤ window := by
     induction h with
     | start => simp
-    | admit _ guard _ => exact guard
+    | acceptCell _ guard _ => exact guard
     | voucher _ advance ih =>
       exact Nat.le_trans (Nat.sub_le_sub_left (Nat.mul_le_mul_right _ (Nat.le_of_lt advance)) _) ih
   exact ⟨bound, Nat.mul_le_mul_right _ bound⟩
