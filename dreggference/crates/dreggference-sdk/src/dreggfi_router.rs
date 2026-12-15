@@ -285,6 +285,15 @@ impl ChainDomain {
     }
 }
 
+/// Index a pair of ordinary Pool5 leaves and their two encrypted discovery
+/// frames. The two offsets can differ when other deposits omit frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuctionDelivery {
+    pub first_leaf: u32,
+    pub first_memo: usize,
+    pub memo_hash: [u8; 32],
+}
+
 /// Live in-memory `DRGPOOL5` multi-asset shielded pool ledger on one [`ChainDomain`]:
 /// tracks the 4-ary `TurboSHAKE256` Merkle tree, bounded root ring + checkpoint history matching
 /// on-chain [`dreggference_wire::pool5::Pool5State`], leaf commitments for exact inclusion checks,
@@ -303,6 +312,7 @@ pub struct ChainShieldedPool {
     /// Leaf commitments indexed by `leaf_idx` for exact `O(1)` membership verification during scan/spend.
     leaf_commitments: Vec<[u8; 32]>,
     spent_nullifiers: HashSet<[u8; 32]>,
+    consumed_auction_locks: HashSet<[u8; 32]>,
     vault_balances: BTreeMap<[u8; 32], u64>,
     published_memos: Vec<Vec<u8>>,
 }
@@ -322,6 +332,7 @@ impl ChainShieldedPool {
             checkpoint_head: 0,
             leaf_commitments: Vec::new(),
             spent_nullifiers: HashSet::new(),
+            consumed_auction_locks: HashSet::new(),
             vault_balances: BTreeMap::new(),
             published_memos: Vec::new(),
         })
@@ -446,30 +457,57 @@ impl ChainShieldedPool {
         &mut self,
         stmt: &Pool5JoinSplitPublic,
     ) -> Result<([u32; 2], [u8; 32]), DreggFiRouterError> {
-        if !ct_eq_32(&stmt.pool_scope, &self.pool_scope) {
-            return Err(DreggFiRouterError::TamperDetected(
-                "joinsplit statement pool_scope does not match this pool".into(),
-            ));
-        }
-        if !self.is_known_root(&stmt.pool_root) {
-            return Err(Pool5Error::UnknownRoot.into());
-        }
-        if stmt.nf0 == [0u8; 32] || stmt.nf1 == [0u8; 32] {
-            return Err(Pool5Error::ZeroNullifier.into());
-        }
-        if ct_eq_32(&stmt.nf0, &stmt.nf1) {
-            return Err(Pool5Error::DuplicateNullifier.into());
-        }
-        if self.spent_nullifiers.contains(&stmt.nf0) || self.spent_nullifiers.contains(&stmt.nf1) {
-            return Err(Pool5Error::NullifierAlreadySpent.into());
-        }
         let pub_out = stmt
             .public_withdraw_amount
             .checked_add(stmt.relayer_fee)
             .ok_or(Pool5Error::Overflow)?;
+        self.apply_verified_outputs(
+            stmt.pool_scope, stmt.pool_root, [stmt.nf0, stmt.nf1],
+            stmt.pub_asset, pub_out, [stmt.cm_out0, stmt.cm_out1],
+        )
+    }
+
+    /// Apply a previously verified three-output Pool5 spend. As with JoinSplit,
+    /// the host must verify the proof and bind its intended payout first.
+    pub fn apply_spend_transition(
+        &mut self,
+        stmt: &dreggference_wire::pool5::Pool5SpendPublic,
+    ) -> Result<([u32; 3], [u8; 32]), DreggFiRouterError> {
+        self.apply_verified_outputs(
+            stmt.pool_scope, stmt.pool_root, [stmt.nf0, stmt.nf1],
+            stmt.pub_asset, stmt.pub_out, stmt.cm_out,
+        )
+    }
+
+    fn apply_verified_outputs<const N: usize>(
+        &mut self,
+        scope: [u8; 32],
+        root: [u8; 32],
+        [nf0, nf1]: [[u8; 32]; 2],
+        asset: [u8; 32],
+        pub_out: u64,
+        outputs: [[u8; 32]; N],
+    ) -> Result<([u32; N], [u8; 32]), DreggFiRouterError> {
+        if !ct_eq_32(&scope, &self.pool_scope) {
+            return Err(DreggFiRouterError::TamperDetected(
+                "spend statement pool_scope does not match this pool".into(),
+            ));
+        }
+        if !self.is_known_root(&root) {
+            return Err(Pool5Error::UnknownRoot.into());
+        }
+        if nf0 == [0u8; 32] || nf1 == [0u8; 32] {
+            return Err(Pool5Error::ZeroNullifier.into());
+        }
+        if ct_eq_32(&nf0, &nf1) {
+            return Err(Pool5Error::DuplicateNullifier.into());
+        }
+        if self.spent_nullifiers.contains(&nf0) || self.spent_nullifiers.contains(&nf1) {
+            return Err(Pool5Error::NullifierAlreadySpent.into());
+        }
         let new_bal = if pub_out > 0 {
             Some(
-                self.vault_balance(&stmt.pub_asset)
+                self.vault_balance(&asset)
                     .checked_sub(pub_out)
                     .ok_or(Pool5Error::InsufficientVaultFunds)?,
             )
@@ -477,17 +515,20 @@ impl ChainShieldedPool {
             None
         };
         let capacity = 1u64 << (2 * self.tree.depth());
-        if u64::from(self.tree.len()) + 2 > capacity {
+        if u64::from(self.tree.len()) + N as u64 > capacity {
             return Err(Pool5Error::PoolFull.into());
         }
 
-        if let Some(bal) = new_bal {
-            self.vault_balances.insert(stmt.pub_asset, bal);
+        if outputs.contains(&[0; 32]) {
+            return Err(Pool5Error::ZeroLeaf.into());
         }
-        self.spent_nullifiers.insert(stmt.nf0);
-        self.spent_nullifiers.insert(stmt.nf1);
-        let mut indices = [0u32; 2];
-        for (i, cm) in [stmt.cm_out0, stmt.cm_out1].into_iter().enumerate() {
+        if let Some(bal) = new_bal {
+            self.vault_balances.insert(asset, bal);
+        }
+        self.spent_nullifiers.insert(nf0);
+        self.spent_nullifiers.insert(nf1);
+        let mut indices = [0u32; N];
+        for (i, cm) in outputs.into_iter().enumerate() {
             let (idx, root) = self.tree.insert(cm).ok_or(Pool5Error::PoolFull)?;
             indices[i] = idx;
             self.leaf_commitments.push(cm);
@@ -536,6 +577,93 @@ impl ChainShieldedPool {
             None
         };
         Ok((rem_idx, self.current_root()))
+    }
+
+    /// Clear an externally funded book into ordered [goods, quote] pairs.
+    /// This in-memory host assumes authenticated, exclusively reserved inbound
+    /// funds, asset IDs, terms, owners and time. The certificate binds only the
+    /// book and allocation. The host must consume the external reservations
+    /// atomically with this call and prevent recovery against those same locks.
+    /// Each recipient gets both slots even when one amount is zero.
+    /// The host must authenticate the recipient descriptors at admission.
+    /// Prepare every delivery before publishing any leaves or consuming locks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_funded_auction(
+        &mut self,
+        salt: [u8; 32],
+        terms: dark_fba::funded::Terms,
+        locks: &[dark_fba::funded::FundedOrder],
+        cert: &dark_fba::DarkFbaClearingCert,
+        now: u64,
+        assets: [[u8; 32]; 2],
+        recipients: &[WalletPublicDescriptor],
+    ) -> Result<Vec<AuctionDelivery>, DreggFiRouterError> {
+        use dreggference_wire::pool5_discovery::{TREE_LAYERLESS_SPINE, TREE_POOL5_L1};
+        use dreggference_wire::pool5_joinsplit::pool5_joinsplit_memo_hash;
+        if recipients.len() != locks.len() {
+            return Err(DreggFiRouterError::InvalidConfig("expected a recipient per lock"));
+        }
+        let tree = match self.chain {
+            ChainDomain::LayerlessSpine { .. } => TREE_LAYERLESS_SPINE,
+            _ => TREE_POOL5_L1,
+        };
+        if assets[0] == assets[1] {
+            return Err(Pool5Error::AssetMismatch.into());
+        }
+        for lock in locks {
+            if lock.held.key == [0; 32] || lock.held.owner == [0; 32] {
+                return Err(DreggFiRouterError::InvalidConfig("missing lock or owner"));
+            }
+            if self.consumed_auction_locks.contains(&lock.held.key) {
+                return Err(DreggFiRouterError::DarkCoord("auction lock already consumed".into()));
+            }
+        }
+        let issued = dark_fba::funded::FundedBatch::freeze(cert.batch_address, salt, terms, locks)
+            .and_then(|mut book| book.settle(cert, now))
+            .map_err(|e| DreggFiRouterError::DarkCoord(format!("{e:?}")))?;
+        let capacity = 1u64 << (2 * self.tree.depth());
+        if u64::from(self.tree.len()) + 2 * issued.len() as u64 > capacity {
+            return Err(Pool5Error::PoolFull.into());
+        }
+        let mut balances = assets.map(|asset| self.vault_balance(&asset));
+        let mut deliveries = Vec::with_capacity(issued.len());
+        let mut memos = Vec::with_capacity(issued.len() * 2);
+        let mut commitments = Vec::with_capacity(issued.len() * 2);
+        let mut rng = os_xof_rng()?;
+        for (holding, recipient) in issued.into_iter().zip(recipients) {
+            let amounts = [holding.goods, holding.quote];
+            let notes = [0, 1].map(|i| {
+                let mut salt = [0; 24];
+                rng.fill(&mut salt);
+                DrgPool5Note::standard(assets[i], amounts[i], holding.owner, salt)
+            });
+            for (i, note) in notes.iter().enumerate() {
+                balances[i] = balances[i].checked_add(note.amount).ok_or(Pool5Error::Overflow)?;
+                let cm = note.commitment();
+                if cm == [0; 32] {
+                    return Err(Pool5Error::ZeroLeaf.into());
+                }
+                commitments.push(cm);
+            }
+            let first_leaf = self.tree.len() + commitments.len() as u32 - 2;
+            let first_memo = self.published_memos.len() + memos.len();
+            let first = seal_dreggfi_joinsplit_memo(recipient, &self.pool_scope, &notes, tree, 0)?;
+            let second = seal_dreggfi_joinsplit_memo(recipient, &self.pool_scope, &notes, tree, 1)?;
+            let memo_hash = pool5_joinsplit_memo_hash(&[&first, &second]);
+            deliveries.push(AuctionDelivery { first_leaf, first_memo, memo_hash });
+            memos.extend([first, second]);
+        }
+        // SparsePool5Tree::insert rejects only a zero leaf or insufficient
+        // capacity. Preflight both for the whole book without cloning the tree.
+        for cm in commitments {
+            let (_, root) = self.tree.insert(cm).expect("preflighted auction leaf");
+            self.leaf_commitments.push(cm);
+            self.record_root(self.tree.len(), root);
+        }
+        self.vault_balances.extend(assets.into_iter().zip(balances));
+        self.consumed_auction_locks.extend(locks.iter().map(|lock| lock.held.key));
+        self.published_memos.extend(memos);
+        Ok(deliveries)
     }
 
     /// Atomically credit incoming settlement proceeds into this chain's shielded vault and insert
