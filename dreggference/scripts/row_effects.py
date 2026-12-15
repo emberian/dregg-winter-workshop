@@ -31,8 +31,8 @@ def sig(name):
     return bytes.fromhex(subprocess.check_output(['cast','sig',name],text=True).strip()[2:])
 
 
-def transaction_sender(rpc):
-    sender = rpc('eth_accounts')[0]
+def transaction_sender(rpc, account=0):
+    sender = rpc('eth_accounts')[account]
 
     def send(data, to=None, success=True):
         tx = dict(data='0x'+data.hex(),gas='0x1000000')

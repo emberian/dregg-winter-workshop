@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.24;
 
-// Experimental GF128 opening of two claims on a 32 x 456 word matrix.
+// Experimental binary row opening of two claims on a 32 x 456 word matrix.
 // No payment semantics or vault authority. All calldata offsets are bytes.
 contract DirectControl {
     fallback() external {
@@ -27,6 +27,7 @@ contract DirectControl {
             }
             function read(x) -> z {
                 z := pack(spread(shr(224,x)),spread(shr(192,x)),spread(shr(160,x)),spread(shr(128,x)))
+                @EXTRA_LIMBS@
             }
             function from64(x) -> z {
                 z := or(spread(x),shl(1,spread(shr(32,x))))
@@ -37,33 +38,7 @@ contract DirectControl {
                 lo := xor(v,f(f(b,d),@C@))
                 hi := xor(v,f(xor(a,b),xor(c,d)))
             }
-            function times(x,y) -> z {
-                let a := limb(x,0)
-                let b := limb(x,1)
-                let c := limb(x,2)
-                let d := limb(x,3)
-                let e := limb(y,0)
-                let g := limb(y,1)
-                let h := limb(y,2)
-                let i := limb(y,3)
-                let u,v := pair(a,b,e,g)
-                let j,k := pair(c,d,h,i)
-                let l,m := pair(xor(a,c),xor(b,d),xor(e,h),xor(g,i))
-                z := pack(xor(u,f(k,@C2@)),xor(v,f(xor(j,k),@C@)),xor(l,u),xor(m,v))
-            }
-            function scale64(x,y) -> z {
-                let a,b := pair(limb(x,0),limb(x,1),limb(y,0),limb(y,1))
-                let c,d := pair(limb(x,2),limb(x,3),limb(y,0),limb(y,1))
-                z := pack(a,b,c,d)
-            }
-            function scale(x,k) -> z {
-                z := pack(f(limb(x,0),k),f(limb(x,1),k),f(limb(x,2),k),f(limb(x,3),k))
-            }
-            function byV(x) -> z {
-                let j := limb(x,2)
-                let k := limb(x,3)
-                z := pack(f(k,@C2@),f(xor(j,k),@C@),xor(limb(x,0),j),xor(limb(x,1),k))
-            }
+            @FIELD_OPS@
             function expand(p,x,sz) {
                 for { let i := p } lt(i,add(p,sz)) { i := add(i,32) } {
                     let y := mload(i)
@@ -85,10 +60,10 @@ contract DirectControl {
             // The query challenge depends on the projection and 18-bit nonce.
             // Enforce distinct sorted positions for this fixed-shape test.
             function positions(frame,dst) {
-                let p := alloc(7296)
-                calldatacopy(p,1248,7296)
-                mstore(0,pairHash(frame,keccak256(p,7296)))
-                mstore(32,calldataload(8544))
+                let p := alloc(@Y_BYTES@)
+                calldatacopy(p,@Y@,@Y_BYTES@)
+                mstore(0,pairHash(frame,keccak256(p,@Y_BYTES@)))
+                mstore(32,calldataload(@NONCE@))
                 let draw := keccak256(0,40)
                 must(iszero(and(draw,262143)),11)
                 for { let j := 0 } lt(j,42) { j := add(j,1) } {
@@ -106,7 +81,7 @@ contract DirectControl {
             }
             function columns(idx,lambdas,claims,hashes) {
                 let buf := alloc(288)
-                let src := 8552
+                let src := @LEAVES@
                 for { let j := 0 } lt(j,1344) { j := add(j,32) } {
                     mstore(buf,mload(add(idx,j)))
                     calldatacopy(add(buf,32),src,256)
@@ -124,7 +99,7 @@ contract DirectControl {
                 let scratch := alloc(96)
                 let ids := alloc(1344)
                 mcopy(ids,indices,1344)
-                let ptr := 26096
+                let ptr := @SIBLINGS@
                 let n := 1344
                 for { let level := 1 } lt(level,19) { level := add(level,1) } {
                     let out := 0
@@ -182,20 +157,20 @@ contract DirectControl {
             function quotient(y,indices,claims) {
                 // Domain separate the final challenge and bind the entire hint.
                 let p := alloc(add(32,calldatasize()))
-                mstore(p,"Dregg/Row128/quotient/test")
+                mstore(p,"Dregg/Row@BITS@/quotient/test")
                 calldatacopy(add(p,32),0,calldatasize())
                 let z := read(keccak256(p,add(32,calldatasize())))
                 let yz := evaluate(y,z)
                 let r := 0
-                for {let q := 25928} gt(q,19304) {} {
-                    q := sub(q,16)
+                for {let q := @BARY@} gt(q,@HINT@) {} {
+                    q := sub(q,@WIDTH@)
                     r := xor(times(r,z), read(calldataload(q)))
                 }
                 let a := 0
                 let v := 1
                 for {let i := 0} lt(i,1344) {i := add(i,32)} {
                     let d := xor(z,spread(add(262144,mload(add(indices,i)))))
-                    let w := spread(shr(224,calldataload(add(25928,shr(3,i)))))
+                    let w := spread(shr(224,calldataload(add(@BARY@,shr(3,i)))))
                     let vw := scale(v,w)
                     a := xor(times(a,d),vw)
                     r := xor(times(r,d),times(vw,mload(add(claims,i))))
@@ -206,7 +181,7 @@ contract DirectControl {
             }
             let costs := alloc(384)
             mstore(costs,gas())
-            must(and(iszero(lt(calldatasize(),add(@TAIL@,26096))),lt(calldatasize(),add(@TAIL@,51000))),1)
+            must(and(iszero(lt(calldatasize(),add(@TAIL@,@SIBLINGS@))),lt(calldatasize(),add(@TAIL@,@LIMIT@))),1)
             let point := alloc(640)
             let bank := alloc(18496)
             let seed := pairHash(@TAG@,calldataload(0))
@@ -214,12 +189,12 @@ contract DirectControl {
             let lambdas := alloc(1024)
             let y := alloc(14592)
             for {let i := 0} lt(i,14592) {i := add(i,32)} {
-                mstore(add(y,i),read(calldataload(add(1248,shr(1,i)))))
+                mstore(add(y,i),read(calldataload(add(@Y@,div(mul(i,@WIDTH@),32)))))
             }
-            let frame,sigma := binding(point,bank,seed,lambdas,y,costs)
+            @BINDING@
             mstore(add(costs,320),sigma)
             mstore(add(costs,160),gas())
-            let indices := alloc(1344)
+            @OPENING@
             let claims := alloc(1344)
             let hashes := alloc(1344)
             positions(frame,indices)

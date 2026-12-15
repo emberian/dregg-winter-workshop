@@ -2,6 +2,7 @@
 
 The table and upstream transcript are synthetic. Neither is a payment.
 """
+from dataclasses import dataclass
 from functools import reduce
 from operator import xor
 import argparse
@@ -11,8 +12,8 @@ import struct
 import subprocess
 from tempfile import TemporaryDirectory
 
-from quotient_hint import inverse, limbs, scale, spaced, times
-from row_binary import check_field, interleave
+from quotient_hint import inverse, spaced, times
+from row_binary import check_field, interleave, cubic_product, quartic_product
 from row_effects import HERE, compile_control, local_osaka, transaction_sender, word
 from tower_fold import M, W, gf
 
@@ -26,12 +27,55 @@ METRICS = ['prefix', 'dot', 'lanes', 'sumcheck', 'terminal', 'query',
            'leaf fold', 'paths', 'quotient', 'end']
 
 
-def wire(x):
-    return struct.pack('>4I', *limbs(x))
+@dataclass(frozen=True)
+class Field:
+    size: int
+
+    @property
+    def limbs(self):
+        return self.size//4
+
+    @property
+    def words(self):
+        return self.size//8
+
+    @property
+    def mul(self):
+        return {16:times,24:cubic_product,32:quartic_product}[self.size]
+
+    @property
+    def tag(self):
+        return TAG.replace(b'128',str(self.size*8).encode())
+
+    def scale(self,x,k):
+        return sum(gf((x>>i)&0xffffffff,k)<<i for i in range(0,self.size*8,32))
+
+    def wire(self,x):
+        return struct.pack(f'>{self.limbs}I',*((x>>(32*i))&0xffffffff for i in range(self.limbs)))
+
+    def read(self,raw):
+        return sum(x << (32*i) for i,x in enumerate(struct.unpack_from(f'>{self.limbs}I',raw)))
+
+    def eq(self,xs):
+        out = [1]
+        for x in xs:
+            hi = [self.mul(v,x) for v in out]
+            out = [v^h for v,h in zip(out,hi)] + hi
+        return out
+
+    def dot(self,a,b):
+        return reduce(xor,(self.mul(x,y) for x,y in zip(a,b,strict=True)),0)
+
+    def fold(self,table,r):
+        return [[a^self.mul(r,a^b) for a,b in zip(lo,hi,strict=True)]
+                for lo,hi in zip(table[::2],table[1::2],strict=True)]
+
+    def coordinates(self,j):
+        r,k = divmod(j,384//self.words)
+        return r,72+self.words*k
 
 
-def read(raw):
-    return sum(x << (32*i) for i, x in enumerate(struct.unpack('>4I', raw)))
+NARROW,WIDE,FULL = Field(16),Field(24),Field(32)
 
 
 def column_basis():
@@ -48,7 +92,7 @@ def column_basis():
 NORMS = column_basis()
 
 
-def quotient(y, roots):
+def quotient(field,y, roots):
     # Convert from the additive basis using the full univariate
     # polynomials, then perform ordinary monic synthetic division.
     polys = [[c] for c in y] + [[0] for _ in range(512-len(y))]
@@ -60,7 +104,7 @@ def quotient(y, roots):
             for i, v in enumerate(b):
                 if v:
                     for j,t in linear.items():
-                        c[i+j] ^= scale(v,t)
+                        c[i+j] ^= field.scale(v,t)
             merged.append(c)
         polys = merged
         if step != 8:
@@ -71,43 +115,26 @@ def quotient(y, roots):
     poly = polys[0][:len(y)]
     for x in roots:
         for i in range(len(poly)-1,0,-1):
-            poly[i-1] ^= scale(poly[i],x)
+            poly[i-1] ^= field.scale(poly[i],x)
         poly = poly[1:]
     return poly
 
 
-def eq(xs):
-    out = [1]
-    for x in xs:
-        hi = [times(v,x) for v in out]
-        out = [v^h for v,h in zip(out,hi)] + hi
-    return out
-
-
-def dot(a,b):
-    return reduce(xor,(times(x,y) for x,y in zip(a,b,strict=True)),0)
-
-
-def phi_map(alpha):
+def phi_map(field,alpha):
     # A binary-linear map, using eight-bit windows for the host prover.
     power, maps = 1,[]
-    for _ in range(16):
+    for _ in range(field.size):
         lut = [0]
         for _ in range(8):
             lut += [x^power for x in lut]
-            power = times(power,alpha)
+            power = field.mul(power,alpha)
         maps.append(lut)
     return lambda x: reduce(xor, (lut[(x >> (8*j)) & 255] for j,lut in enumerate(maps)))
 
 
-def fold(table,r):
-    return [[a^times(r,a^b) for a,b in zip(lo,hi,strict=True)]
-            for lo,hi in zip(table[::2],table[1::2],strict=True)]
-
-
-def claims(table, point):
-    cols, rows = eq(point[6:15])[:WIDTH],eq(point[15:])
-    weights = [[times(r,c) for c in cols] for r in rows]
+def claims(field,table, point):
+    cols, rows = field.eq(point[6:15])[:WIDTH],field.eq(point[15:])
+    weights = [[field.mul(r,c) for c in cols] for r in rows]
     lanes = [0]*64
     for row, coeff in zip(table,weights):
         for x,w in zip(row,coeff):
@@ -115,27 +142,28 @@ def claims(table, point):
                 b = x & -x
                 lanes[b.bit_length()-1] ^= w
                 x ^= b
-    p = dot(eq(point[:6]),lanes)
+    p = field.dot(field.eq(point[:6]),lanes)
     return p,lanes,weights
 
 
-def bank_value(table,bank):
+def bank_value(field,table,bank):
     v = 0
     for j,b in enumerate(bank):
-        r, c = divmod(j,192)
-        lo,hi = table[r][72+2*c:74+2*c]
-        v ^= times(b,lo | (hi << 64))
+        r,c = field.coordinates(j)
+        x = sum(table[r][c+h]<<(64*h) for h in range(field.words))
+        v ^= field.mul(b,x)
     return v
 
 
-def sumcheck(table, weights, bank, alpha, eta, lanes, v, frame, digest):
-    phi = phi_map(alpha)
+def sumcheck(field,table, weights, bank, alpha, eta, lanes, v, frame, digest):
+    phi = phi_map(field,alpha)
+    times,dot = field.mul,field.dot
     sigma = times(eta,v) ^ dot([1<<i for i in range(64)], list(map(phi,lanes)))
     w = [[phi(x) for x in row] for row in weights]
     for j,b in enumerate(bank):
-        r, k = divmod(j,192)
-        w[r][72+2*k] ^= times(eta,b)
-        w[r][73+2*k] ^= times(times(eta,b), 1<<64)
+        r,c = field.coordinates(j)
+        for h in range(field.words):
+            w[r][c+h] ^= times(times(eta,b), 1<<(64*h))
     f = table
     proof, coins = b'',[]
     for _ in range(5):
@@ -144,15 +172,15 @@ def sumcheck(table, weights, bank, alpha, eta, lanes, v, frame, digest):
             c0 ^= dot(f[i],w[i])
             c2 ^= dot([a^b for a,b in zip(f[i],f[i+1])],
                       [a^b for a,b in zip(w[i],w[i+1])])
-        message = wire(c0)+wire(c2)
+        message = field.wire(c0)+field.wire(c2)
         proof += message
         frame = digest(frame+message)
-        r = read(frame[:16])
+        r = field.read(frame)
         coins.append(r)
         sigma = c0 ^ times(r, sigma ^ c2 ^ times(r,c2))
-        f,w = fold(f,r),fold(w,r)
+        f,w = field.fold(f,r),field.fold(w,r)
     assert sigma == dot(f[0],w[0])
-    return proof,frame,eq(coins),f[0],sigma
+    return proof,frame,field.eq(coins),f[0],sigma
 
 
 def proof_paths(tree,indices):
@@ -167,8 +195,8 @@ def proof_paths(tree,indices):
     return bytes(out)
 
 
-def opening(tree, exe, frame, lambdas, y, digest):
-    data = b''.join(map(wire,y))
+def opening(field,tree, exe, frame, lambdas, y, digest):
+    data = b''.join(map(field.wire,y))
     seed = digest(frame + digest(data))
     nonce = subprocess.check_output([exe,'nonce'],input=seed)
     drawn = digest(seed+nonce)
@@ -177,7 +205,7 @@ def opening(tree, exe, frame, lambdas, y, digest):
     assert len(indices) == Q, 'control needs distinct queries, use another table seed'
     roots = [N+i for i in indices]
     bary = [inverse(reduce(gf, (x ^ t for t in roots if x != t),1)) for x in roots]
-    q = quotient(y,roots)
+    q = quotient(field,y,roots)
     leaves = bytearray()
     for i,u in zip(indices,roots):
         pos = N*64+256*i
@@ -188,19 +216,19 @@ def opening(tree, exe, frame, lambdas, y, digest):
         row = y+[0]*(512-len(y))
         x = u
         for k in range(9):
-            row = [a^scale(b,x) for a,b in zip(row[::2],row[1::2])]
+            row = [a^field.scale(b,x) for a,b in zip(row[::2],row[1::2])]
             if k < 8:
                 x = gf(gf(x,x)^x,NORMS[k])
-        assert row[0] == dot(lambdas,struct.unpack('>32Q',leaf))
+        assert row[0] == field.dot(lambdas,struct.unpack('>32Q',leaf))
         leaves.extend(leaf)
     siblings = proof_paths(tree,indices)
-    hint = b''.join(map(wire,q)) + struct.pack(f'>{Q}I',*bary)
+    hint = b''.join(map(field.wire,q)) + struct.pack(f'>{Q}I',*bary)
     print('opening Y, nonce, leaf, sibling, hint B:',len(data),len(nonce),len(leaves),
           len(siblings),len(hint),flush=True)
     return data+nonce+bytes(leaves)+hint+siblings
 
 
-def example(rpc,exe,seed,model=None,public=None):
+def example(rpc,exe,seed,model=None,public=None,field=NARROW):
     def digest(data):
         return bytes.fromhex(rpc('web3_sha3','0x'+data.hex())[2:])
 
@@ -210,28 +238,38 @@ def example(rpc,exe,seed,model=None,public=None):
     tree = subprocess.check_output([exe],input=raw)
     assert len(tree) == N*320
     root = tree[32:64]
-    seed = digest(TAG+root)
+    seed = digest(field.tag+root)
     tail, gap = b'',0
     if model is None:
-        point = [read(digest(seed+word(i))[:16]) for i in range(20)]
-        bank = [read(digest(seed+word(20+i))[:16]) for i in range(BANK)]
-        p,lanes,weights = claims(table,point)
-        v = bank_value(table,bank)
+        point = [field.read(digest(seed+word(i))) for i in range(20)]
+        bank = [field.read(digest(seed+word(20+i))) for i in range(BANK)]
+        p,lanes,weights = claims(field,table,point)
+        v = bank_value(field,table,bank)
     else:
         from row_direct_bank import tape, evaluate
-        point,seed,inputs,sent,tail = tape(rng,public,seed,digest)
-        p,lanes,weights = claims(table,point)
-        bank,residual = evaluate(model,inputs,sent,p)
-        v = bank_value(table,bank)
+        point,seed,inputs,sent,tail = tape(field,rng,public,seed,digest)
+        p,lanes,weights = claims(field,table,point)
+        bank,residual,start = evaluate(field,model,inputs,sent,p)
+        v = bank_value(field,table,bank)
         gap = v ^ residual
         assert gap
+        before = seed
         seed = digest(seed+interleave(residual))
-    statement = wire(p)+wire(v)+b''.join(map(wire,lanes))
+    statement = field.wire(p)+field.wire(v)+b''.join(map(field.wire,lanes))
     frame = digest(seed+statement)
-    alpha,eta = read(frame[:16]),read(frame[16:])
-    proof,frame,lambdas,y,sigma = sumcheck(table,weights,bank,alpha,eta,lanes,v,frame,digest)
+    alpha = field.read(frame)
+    eta = field.read(digest(frame+word(1)) if field.size>16 else frame[16:])
+    proof,frame,lambdas,y,sigma = sumcheck(field,table,weights,bank,alpha,eta,lanes,v,frame,digest)
     print('committed root',root.hex(),'terminal',hex(sigma),flush=True)
-    return root+statement+proof+opening(tree,exe,frame,lambdas,y,digest)+tail,sigma,gap
+    packet = root+statement+proof+opening(field,tree,exe,frame,lambdas,y,digest)
+    if field.size>16:
+        state = public[:352]+root+interleave(p)
+        state += before+interleave(start) if field.size==32 else seed+interleave(residual)
+        state += b''.join(map(interleave,point+bank))
+        if field.size==32:
+            state += digest(tail[352:352+571*32])
+        return root+field.wire(p)+tail,packet,state,sigma,gap
+    return packet+tail,sigma,gap
 
 
 def build_host(path):
@@ -239,17 +277,48 @@ def build_host(path):
                     str(HERE/'row_direct.rs'),'-o',str(path)],check=True)
 
 
-def source(prefix=None):
+def source(prefix=None,field=NARROW,tail=None,front=False,middle=False,last=False):
     from row_direct_bank import TAIL
-    from row_direct_terminal import terminal, PREFIX
+    from row_direct_terminal import terminal, PREFIX, NARROW_OPS
     src = (HERE/'RowDirect.sol.in').read_text()
     copies = lambda gap: sum(1 << (i*gap) for i in range(6))
     groups = sum((63 if i < 5 else 3) << (48*i) for i in range(6))
     norms = '\n'.join(f'mstore(add(norms,{32*i}),{spaced(v)})' for i,v in enumerate(NORMS))
-    for k,v in dict(TAIL=TAIL if prefix else 0,W=W, M=M, COPIES42=copies(42), COPIES7=copies(7), GROUPS=groups,
-                    C=spaced(1<<25), C2=spaced(gf(1<<25,1<<25)), TAG='0x'+TAG.hex(),
-                    NORMS=norms, TERMINAL=terminal(),PREFIX=prefix or PREFIX).items():
-        src = src.replace(f'@{k}@',str(v))
+    wide = field.size>16
+    if wide:
+        from row_wide import WIDE_OPS, FULL_OPS
+    width = field.size
+    y = 32+76*width
+    leaves = y+WIDTH*width+8
+    hint = leaves+256*Q
+    bary = hint+width*(WIDTH-Q)
+    assert sum((front,middle,last)) <= 1
+    binding = 'let frame,sigma := binding(point,bank,seed,lambdas,y,costs)'
+    opening = 'let indices := alloc(1344)'
+    if front:
+        src = src.split('@TERMINAL@')[0]+prefix+'\n        }\n    }\n}\n'
+    if middle or last:
+        from row_wide import MIDDLE_SAVE, LAST_LOAD
+        if middle:
+            src = src.split('            @OPENING@')[0]+MIDDLE_SAVE+'\n        }\n    }\n}\n'
+            src = src.replace('@SIBLINGS@','@NONCE@').replace('@LIMIT@','add(@NONCE@,1)')
+        else:
+            binding = LAST_LOAD
+    args = dict(BINDING=binding,OPENING=opening,TAIL=(TAIL if prefix else 0) if tail is None else tail,W=W,M=M,
+                COPIES42=copies(42),COPIES7=copies(7),GROUPS=groups,C=spaced(1<<25),
+                C2=spaced(gf(1<<25,1<<25)),TAG='0x'+field.tag.hex(),NORMS=norms,
+                TERMINAL=terminal(field,middle),PREFIX=prefix or PREFIX,
+                EXTRA_LIMBS='\n'.join(f'z := or(z,shl({i},spread(shr({224-32*i},x))))' for i in range(4,field.limbs)),
+                FIELD_OPS={24:WIDE_OPS,32:FULL_OPS}[width] if wide else NARROW_OPS,BITS=width*8,WIDTH=width,
+                LIMBS=field.limbs,ACC_BYTES=32*32*field.limbs,ACC_STEP=32*field.limbs,
+                SLOTS=384//field.words,SLOT_STEP=32*field.words,
+                V=32+width,LANES=32+2*width,ROUNDS=32+66*width,Y=y,Y_BYTES=WIDTH*width,
+                NONCE=leaves-8,LEAVES=leaves,HINT=hint,BARY=bary,SIBLINGS=bary+4*Q,
+                LIMIT=bary+4*Q+32*18*Q+1,
+                ETA='pairHash(frame,1)' if wide else 'shl(128,frame)')
+    for _ in range(2):
+        for k,v in args.items():
+            src = src.replace(f'@{k}@',str(v))
     assert '@' not in src
     return src
 
@@ -262,11 +331,11 @@ def deploy(rpc,send,src,name):
     return target
 
 
-def metered_vault(rpc,send,control):
+def metered_vault(rpc,send,control,tail=10880):
     from row_effects import VAULT,sig
     vault = send(VAULT.read_bytes())['contractAddress']
     args = word(int(vault,16))+word(int(control,16))
-    code = compile_control((HERE/'RowDirectMeter.sol.in').read_text(),'DirectMeter')
+    code = compile_control((HERE/'RowDirectMeter.sol.in').read_text().replace('@TAIL@',str(tail)),'DirectMeter')
     target = send(code+args)['contractAddress']
     send(sig('initialize(bytes32,address,address,bytes32,bytes32,uint64)')+
          b''.join(map(word,[123,int(target,16),789,1,2,3600])),vault)

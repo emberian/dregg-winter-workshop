@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+// The first stage records verified arithmetic. Only a live, exact state
+// advances. The last target measures a rolled-back vault call.
+contract WideControl {
+    address immutable front;
+    address immutable middle;
+    address immutable meter;
+    mapping(bytes32 => uint256) private status;
+    event Continuation(bytes state);
+
+    constructor(address f,address m,address end) {
+        front = f;
+        middle = m;
+        meter = end;
+    }
+    function stage(address target, bytes calldata data,uint256 expected,uint256 number)
+        private returns(bytes memory) {
+        (bool ok,bytes memory state) = target.staticcall(data);
+        require(ok && state.length == expected);
+        bytes32 id = keccak256(state);
+        require(status[id] == 0);
+        status[id] = number;
+        emit Continuation(state);
+        return state;
+    }
+    function consume(bytes calldata data,uint256 len,uint256 number) private {
+        bytes32 key = keccak256(data[data.length-len:]);
+        require(status[key] == number);
+        status[key] = 3;
+    }
+    fallback(bytes calldata data) external returns(bytes memory) {
+        if (data.length == @FIRST@) return stage(front,data,@STATE@,1);
+        if (middle != address(0) && data.length == @SECOND@) {
+            consume(data,@STATE@,1);
+            return stage(middle,data,@LAST@,2);
+        }
+        consume(data,@LAST@,middle == address(0) ? 1 : 2);
+        (bool checked,bytes memory out) = meter.call(data);
+        require(checked && out.length == 384);
+        return out;
+    }
+}
