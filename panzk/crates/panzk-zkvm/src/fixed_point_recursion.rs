@@ -152,6 +152,7 @@ pub fn fixed_point_settled_root(
     post_state: [u64; 4],
     vp_bus_commit48: &BinDigest,
     matrix_acc: [u64; 4],
+    steps: u64,
 ) -> Result<[u64; 4], DagPcdError> {
     let (bw, _, _) = encode_budget_word(budget)?;
     let vk_pair = fixed_point_vk_pair(self_book_digest, leaf_book_digest, bw);
@@ -160,7 +161,7 @@ pub fn fixed_point_settled_root(
         post_state[0], post_state[1], post_state[2], post_state[3],
     ]);
     let vb = digest48_to_words(vp_bus_commit48);
-    let bus_dig = ts12([DOM_FP_SETTLED, bw, vb[0], vb[1], vb[2], vb[3], vb[4], vb[5]]);
+    let bus_dig = ts12([DOM_FP_SETTLED ^ steps, bw, vb[0], vb[1], vb[2], vb[3], vb[4], vb[5]]);
     let m1 = ts12([
         vk_pair[0], vk_pair[1], vk_pair[2], vk_pair[3],
         frontier[0], frontier[1], frontier[2], frontier[3],
@@ -241,6 +242,8 @@ pub enum FixedPointChildInput<'a> {
 /// recursion depth `d` or fan-in `K`.
 #[derive(Clone, Debug)]
 pub struct ClosedFixedPointProof {
+    /// Zero denotes a parallel frontier. Positive values count linked transitions.
+    pub steps: u64,
     pub budget: DagPcdSecurityBudget,
     pub leaf_book_digest: BinDigest,
     pub pre_state: [u64; 4],
@@ -404,6 +407,7 @@ fn extract_twist_turn_trace(
 
 struct ChildArenaEntry {
     is_recursive: bool,
+    steps: u64,
     trace: ExtractedChildZkTrace,
     commitment_root: BinDigest,
     certified_qrom_bits: u64,
@@ -436,7 +440,7 @@ fn build_fixed_point_arena(
     leaf_book: &BinDigest,
     vp_export_salt: [u64; 4],
     vp_bus_commit48: &BinDigest,
-    chain_transitions: bool,
+    steps: u64,
     pre_state: [u64; 4],
     post_state: [u64; 4],
     settled_root: [u64; 4],
@@ -451,7 +455,8 @@ fn build_fixed_point_arena(
     arena[22..28].copy_from_slice(&digest48_to_words(leaf_book));
     arena[28..32].copy_from_slice(&vp_export_salt);
     arena[32..38].copy_from_slice(&digest48_to_words(vp_bus_commit48));
-    arena[38] = u64::from(chain_transitions);
+    arena[38] = u64::from(steps != 0);
+    arena[39] = steps;
     arena[40..44].copy_from_slice(&pre_state);
     arena[44..48].copy_from_slice(&post_state);
     arena[48..52].copy_from_slice(&settled_root);
@@ -517,10 +522,10 @@ fn build_fixed_point_arena(
     for (c, &snap_cell) in children.iter().zip(&child_snap_cells) {
         // The book derives the fixed-stride stream addresses and checks the
         // same rho in both the quadratic recurrence and UniformPlan point.
-        let mut batch = [0; 16];
-        batch[..5].copy_from_slice(&ext_to_words(c.trace.batch_initial));
-        batch[5..10].copy_from_slice(&ext_to_words(c.trace.batch_weight));
-        batch[10..15].copy_from_slice(&ext_to_words(c.trace.batch_offset_c));
+        let mut batch = [0; 12];
+        batch[0] = c.trace.a_cb_start as u64;
+        batch[1..6].copy_from_slice(&ext_to_words(c.trace.batch_weight));
+        batch[6..11].copy_from_slice(&ext_to_words(c.trace.batch_offset_c));
         let batch_cell = alloc_even(&mut arena, &batch);
 
         let params_dig = crate::sem_vm::binpcs_params_digest(&c.trace.uniform_plan.params);
@@ -569,7 +574,7 @@ fn build_fixed_point_arena(
         child_words.extend_from_slice(&c.pre_state);
         child_words.extend_from_slice(&c.post_state);
         child_words.extend_from_slice(&c.rec_vp_bus48);
-        child_words.extend_from_slice(&[batch_cell as u64, 0]);
+        child_words.extend_from_slice(&[batch_cell as u64, c.steps]);
 
         let a_nm = (c.trace.a_uniform_off + 2) as u64;
         let a_bv = (c.trace.a_params_off + 1) as u64;
@@ -908,7 +913,7 @@ impl<'a> FixedPointVerifier<'a> {
         Ok(Self { leaf_book: *leaf.book_digest(), matrices })
     }
 
-    /// The caller supplies the expected frontier independently of the receipt.
+    /// Check a parallel frontier supplied independently of the receipt.
     pub fn verify(
         &self,
         proof: &ClosedFixedPointProof,
@@ -916,6 +921,17 @@ impl<'a> FixedPointVerifier<'a> {
         pre: [u64; 4],
         post: [u64; 4],
     ) -> Result<(), DagPcdError> {
+        self.verify_at(proof, budget, 0, pre, post)
+    }
+
+    /// Pin a nonzero sequential count or zero for a parallel frontier.
+    pub fn verify_at(
+        &self, proof: &ClosedFixedPointProof, budget: DagPcdSecurityBudget,
+        steps: u64, pre: [u64; 4], post: [u64; 4],
+    ) -> Result<(), DagPcdError> {
+        if proof.steps != steps {
+            return Err(DagPcdError::StatementMismatch("wrong fixed-point mode or step count"));
+        }
         ClosedFixedPointRecursiveProver::verify_with_lookup(
             proof, &self.leaf_book, budget, pre, post, |id| self.matrices.get(id).map(Box::as_ref),
         )
@@ -926,10 +942,20 @@ impl<'a> FixedPointVerifier<'a> {
 /// `fixed_point_semvm_verifier.sembook` in hiding `ZkPcsMode::Uniform` (`Qrom148` / `Standard128`) ZK.
 pub struct ClosedFixedPointRecursiveProver;
 
+// One leaf proof and one wrapper proof per transition. This is a
+// structural count, not a bound on the soundness of unfinished obligations.
+fn check_steps(steps: u64, budget: DagPcdSecurityBudget) -> Result<(), DagPcdError> {
+    if steps > u32::MAX as u64 || steps * 2 > budget.max_cone_nodes().unwrap_or(0) {
+        return Err(DagPcdError::StatementMismatch("transition count exceeds proof budget"));
+    }
+    Ok(())
+}
+
 impl ClosedFixedPointRecursiveProver {
     /// Fold `K >= 1` child hiding [`SemVmZkProof`]s (either base leaf proofs with optional
-    /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`)
-    /// using host child verification and the fixed-point book. The public frontier
+    /// `UmemTwistCo` `Twist` turn proofs, or recursive [`ClosedFixedPointProof`]s at depth `d >= 2`).
+    /// Use one endpoint-committing leaf, then predecessor + leaf, for a chain.
+    /// This uses host child verification and the fixed-point book. The public frontier
     /// has fixed arity. Proof bytes and the number of matrix groups can vary.
     pub fn prove_step_zk<'a>(
         leaf_program: &'a SemVmProgram,
@@ -947,6 +973,30 @@ impl ClosedFixedPointRecursiveProver {
         let self_book = *self_prog.book_digest();
         let leaf_book = *leaf_program.book_digest();
 
+        // Positive counts encode a nonempty sequential history. Each append
+        // consumes exactly one predecessor and one fresh transition.
+        use FixedPointChildInput::{Leaf, Recursive};
+        let steps = match (chain_transitions, children) {
+            (false, _) => {
+                if children.iter().any(|c| matches!(c, Recursive { child_fixed_point: p, .. } if p.steps != 0)) {
+                    return Err(DagPcdError::StatementMismatch("parallel fold of sequential receipt"));
+                }
+                0
+            }
+            (true, [Leaf { twist_turn: None, .. }]) => 1,
+            (true, [Recursive { child_fixed_point: p, .. }, Leaf { twist_turn: None, .. }])
+                if p.steps > 0 && p.steps < u32::MAX as u64 => p.steps + 1,
+            _ => return Err(DagPcdError::StatementMismatch("expected one transition or predecessor + transition")),
+        };
+        check_steps(steps, budget)?;
+        if chain_transitions {
+            if let Some(Leaf { statement: st, pre_state: a, post_state: b, .. }) = children.last() {
+                if (st.entry_region, st.arg0, st.arg1) != (0,0,0)
+                    || st.settled_root != ts12([a[0],a[1],a[2],a[3],b[0],b[1],b[2],b[3]]) {
+                    return Err(DagPcdError::StatementMismatch("leaf must settle the transition endpoints"));
+                }
+            }
+        }
         // Check public pins, matrix decisions and Twist before tapping SemVM.
         let registry = FixedPointVerifier::new(leaf_program)?;
         // Registered matrices take precedence. Preserve first-match semantics
@@ -1037,6 +1087,7 @@ impl ClosedFixedPointRecursiveProver {
                         let (cert_qrom, cert_rbr) = compute_certified_bits(&trace.uniform_plan.params);
                         entries.push(ChildArenaEntry {
                             is_recursive: false,
+                            steps: 0,
                             commitment_root: op.commitment.root,
                             certified_qrom_bits: cert_qrom,
                             certified_rbr_bits: cert_rbr,
@@ -1067,6 +1118,7 @@ impl ClosedFixedPointRecursiveProver {
                         let (cert_qrom, cert_rbr) = compute_certified_bits(&trace.uniform_plan.params);
                         entries.push(ChildArenaEntry {
                             is_recursive: true,
+                            steps: child_fixed_point.steps,
                             commitment_root: op.commitment.root,
                             certified_qrom_bits: cert_qrom,
                             certified_rbr_bits: cert_rbr,
@@ -1213,6 +1265,7 @@ impl ClosedFixedPointRecursiveProver {
             front_post,
             &vp_port.commit,
             matrix_acc,
+            steps,
         )?;
 
         let arena = build_fixed_point_arena(
@@ -1221,7 +1274,7 @@ impl ClosedFixedPointRecursiveProver {
             &leaf_book,
             vp_export_salt,
             &vp_port.commit,
-            chain_transitions,
+            steps,
             front_pre,
             front_post,
             settled_root,
@@ -1229,6 +1282,18 @@ impl ClosedFixedPointRecursiveProver {
             &child_entries,
             &recorded_groups,
         );
+        #[cfg(test)]
+        if steps != 0 {
+            // Probe the emitted relation itself, bypassing the Rust preflight.
+            let first = 2 * arena[9] as usize;
+            let last = first + 36 * (children.len() - 1);
+            for i in [38, 39, first + 35, last + 20] {
+                let mut changed = arena.clone();
+                changed[i] ^= 1;
+                let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "arena word {i}");
+            }
+        }
         // Exercise the emitted relation itself with a changed child residual,
         // keeping all transcript, opening and frontier words fixed. Only run
         // once per process to avoid repeating the full execution at every node.
@@ -1239,7 +1304,7 @@ impl ClosedFixedPointRecursiveProver {
                 let mut changed = arena.clone();
                 let child = 2 * changed[9] as usize;
                 let batch = 2 * changed[child + 34] as usize;
-                changed[batch + 10] ^= 1;
+                changed[batch + 6] ^= 1;
                 let rejected = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed).unwrap();
                 assert_eq!(rejected.statement.outcome, SemOutcome::Trap);
             });
@@ -1296,6 +1361,7 @@ impl ClosedFixedPointRecursiveProver {
 
         Ok((
             ClosedFixedPointProof {
+                steps,
                 budget,
                 leaf_book_digest: leaf_book,
                 pre_state: front_pre,
@@ -1320,6 +1386,9 @@ impl ClosedFixedPointRecursiveProver {
         expected_post_state: [u64; 4],
         oracles: &[&dyn PublicMatrixOracle],
     ) -> Result<(), DagPcdError> {
+        if proof.steps != 0 {
+            return Err(DagPcdError::StatementMismatch("use verify_at for a chain"));
+        }
         Self::verify_with_lookup(
             proof, expected_leaf_book, expected_budget, expected_pre_state, expected_post_state,
             |id| oracles.iter().copied().find(|o| o.matrix_id() == *id),
@@ -1351,6 +1420,7 @@ impl ClosedFixedPointRecursiveProver {
         expected_post_state: [u64; 4],
         lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
     ) -> Result<(), DagPcdError> {
+        check_steps(proof.steps, expected_budget)?;
         if proof.root_matrix_claims.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -1382,6 +1452,7 @@ impl ClosedFixedPointRecursiveProver {
             expected_post_state,
             &proof.vp_link_bus_port.commit,
             matrix_acc,
+            proof.steps,
         )?;
         if st.settled_root != want_settled {
             return Err(DagPcdError::StatementMismatch(
