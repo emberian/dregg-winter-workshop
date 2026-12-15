@@ -181,10 +181,21 @@ corrections and splitting χ into AND and XOR gives 79,440 B, or 75,717 B
 with 61-bit packing. Adding the existing 43,136 B opening puts even that
 packed sample at **4,750,370 gas** on the Osaka calldata floor alone. This
 uses seeded masks over zero summands to model byte frequencies. It excludes
-wiring, mask claims, bit decomposition and execution. Exact-degree messages
-could take 59,520 B but require a new hiding argument and today's mask
-disclosures add 13,680 B. Screen other designs from the repository root with
-`cargo test -p dreggference-wire --features evm-whir-fixtures --lib -- quarter_calldata_screen --nocapture`.
+wiring, mask claims, bit decomposition and execution.
+
+Exact-degree messages could take 59,520 B plus 13,680 B of mask sums and
+evaluations in the current format. The [Lean simulator bijection](../../dsig-v2/lean/Dsig/Crypto/HalfDimRingSwitch.lean#L833)
+already allows arbitrary degree with uniform polynomial masks, invertible
+2 and ρ, fixed challenges and equal starting and final claims. The
+`exact_degree_shared_opening` test converts coefficient vectors of degrees
+four and six to power-point tables and checks both mask evaluations and
+the public prefix in one native WHIR opening. This two-product sample takes
+44,400 B with three explicit claims. Each claim at n14 includes a 560 B
+point and a 40 B value, so a full design should also batch the claims.
+A full proof still needs to enforce degrees, relate the implemented
+mask distribution to the simulator, and establish hiding of intermediate
+claims and the composed Fiat–Shamir protocol. Run both experiments with
+`cargo test -p dreggference-wire --features evm-whir-fixtures --lib -- jsp2_whir:: --nocapture`.
 
 Keep the binary proof as the complete local spending check. Evaluate WHIR
 as an EVM option by proving a six-round Keccak segment over the same
