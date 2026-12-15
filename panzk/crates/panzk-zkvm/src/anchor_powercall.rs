@@ -394,6 +394,45 @@ pub struct AnchorPortalHost {
     emitted_ptlc_signals: BTreeSet<[u8; 32]>,
 }
 
+/// Stage only touched balances. A callback may credit the same account as
+/// the target, and a clock advance may refund several calls to one owner.
+#[derive(Default)]
+struct PowercallPayouts {
+    escrow: BTreeMap<u64, u128>,
+    balances: BTreeMap<([u8; 32], u64), u128>,
+}
+
+impl PowercallPayouts {
+    fn credit(&mut self, host: &AnchorPortalHost, owner: [u8; 32], asset: u64, amount: u128)
+        -> Result<(), AnchorPowercallError>
+    {
+        if amount == 0 {
+            return Ok(());
+        }
+        let balance = self.balances.entry((owner, asset))
+            .or_insert_with(|| host.caller_balance(&owner, asset));
+        *balance = balance.checked_add(amount).ok_or(AnchorPowercallError::ArithmeticOverflow)?;
+        Ok(())
+    }
+
+    fn release(&mut self, host: &AnchorPortalHost, owner: [u8; 32], asset: u64, amount: u128)
+        -> Result<(), AnchorPowercallError>
+    {
+        if amount == 0 {
+            return Ok(());
+        }
+        let held = self.escrow.entry(asset)
+            .or_insert_with(|| host.escrowed_powercall_assets.get(&asset).copied().unwrap_or(0));
+        *held = held.checked_sub(amount).ok_or(AnchorPowercallError::ArithmeticOverflow)?;
+        self.credit(host, owner, asset, amount)
+    }
+
+    fn apply(self, host: &mut AnchorPortalHost) {
+        host.escrowed_powercall_assets.extend(self.escrow);
+        host.caller_balances.extend(self.balances);
+    }
+}
+
 impl AnchorPortalHost {
     /// Construct a fresh portal anchored at `start_era` with pinned `vk_kernel` (`!= 0`).
     pub fn new(
@@ -913,12 +952,10 @@ impl AnchorPortalHost {
 
         // Commit escrow, wheel, and SoonId record atomically.
         if req.attached_amount > 0 {
-            let bal = self.caller_balances.entry((req.caller, req.attached_asset)).or_insert(0);
-            *bal -= req.attached_amount;
             let esc = self.escrowed_powercall_assets.entry(req.attached_asset).or_insert(0);
-            *esc = esc
-                .checked_add(req.attached_amount)
-                .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
+            *esc = esc.checked_add(req.attached_amount).ok_or(AnchorPowercallError::ArithmeticOverflow)?;
+            // Balance and wheel admission were checked above. Nothing fallible remains.
+            *self.caller_balances.get_mut(&(req.caller, req.attached_asset)).expect("checked") -= req.attached_amount;
         }
         self.powercall_wheel = staged_wheel;
         self.next_soon_id = next_id;
@@ -980,6 +1017,15 @@ impl AnchorPortalHost {
                 got: return_amount,
             });
         }
+        let target = rec.request.target_cell_or_class;
+        let callback_target = rec.request.callback_target;
+        let attached_asset = rec.request.attached_asset;
+        let attached_amount = rec.request.attached_amount;
+        let return_asset = rec.request.return_asset;
+
+        let mut payouts = PowercallPayouts::default();
+        payouts.release(self, target, attached_asset, attached_amount)?;
+        payouts.credit(self, callback_target, return_asset, return_amount)?;
         if !verify_fulfillment_proof(
             soon_id,
             &rec.request_port_commit48,
@@ -989,29 +1035,7 @@ impl AnchorPortalHost {
             return Err(AnchorPowercallError::ProofRejected("powercall fulfillment proof rejected"));
         }
 
-        let target = rec.request.target_cell_or_class;
-        let callback_target = rec.request.callback_target;
-        let attached_asset = rec.request.attached_asset;
-        let attached_amount = rec.request.attached_amount;
-        let return_asset = rec.request.return_asset;
-
-        // Release attached escrow to target cell/class and credit return_amount to callback_target.
-        if attached_amount > 0 {
-            let esc = self.escrowed_powercall_assets.entry(attached_asset).or_insert(0);
-            *esc = esc
-                .checked_sub(attached_amount)
-                .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-            let tgt = self.caller_balances.entry((target, attached_asset)).or_insert(0);
-            *tgt = tgt
-                .checked_add(attached_amount)
-                .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-        }
-        if return_amount > 0 {
-            let cb = self.caller_balances.entry((callback_target, return_asset)).or_insert(0);
-            *cb = cb
-                .checked_add(return_amount)
-                .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-        }
+        payouts.apply(self);
         let rec_mut = self.async_powercalls.get_mut(&soon_id).expect("checked");
         rec_mut.status = PowercallStatus::Fulfilled {
             return_amount,
@@ -1039,27 +1063,16 @@ impl AnchorPortalHost {
             .advance_to(new_era)
             .map_err(AnchorPowercallError::ClockWheel)?;
 
+        let mut payouts = PowercallPayouts::default();
         let mut refunds = Vec::new();
         for entry in evicted {
             let soon_id = entry.payload.soon_id;
-            if let Some(rec) = self.async_powercalls.get_mut(&soon_id) {
+            if let Some(rec) = self.async_powercalls.get(&soon_id) {
                 if rec.status == PowercallStatus::Pending {
                     let amt = rec.request.attached_amount;
                     let asset = rec.request.attached_asset;
                     let caller = rec.request.caller;
-                    if amt > 0 {
-                        let esc = self.escrowed_powercall_assets.entry(asset).or_insert(0);
-                        *esc = esc
-                            .checked_sub(amt)
-                            .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-                        let bal = self.caller_balances.entry((caller, asset)).or_insert(0);
-                        *bal = bal
-                            .checked_add(amt)
-                            .ok_or(AnchorPowercallError::ArithmeticOverflow)?;
-                    }
-                    rec.status = PowercallStatus::TimedOutRefunded {
-                        refunded_era: new_era,
-                    };
+                    payouts.release(self, caller, asset, amt)?;
                     refunds.push(PowercallTimeoutRefund {
                         soon_id,
                         caller,
@@ -1069,6 +1082,12 @@ impl AnchorPortalHost {
                     });
                 }
             }
+        }
+        // Publish statuses only after the whole refund batch fits.
+        payouts.apply(self);
+        for refund in &refunds {
+            self.async_powercalls.get_mut(&refund.soon_id).expect("checked").status =
+                PowercallStatus::TimedOutRefunded { refunded_era: new_era };
         }
         self.nullifier_validator = staged_val;
         self.powercall_wheel = staged_wheel;
@@ -1168,6 +1187,61 @@ mod tests {
             portal.execute_anchorcall(&cross_frame, cross_et.as_ref(), &cross_m, |_, _| true),
             Err(AnchorPowercallError::NullifierAlreadySpent)
         );
+    }
+
+    #[test]
+    fn refused_powercall_accounting_preserves_funds_and_pending_calls() {
+        let caller = [1; 32];
+        let target = [2; 32];
+        let request = AsyncPowercallRequest {
+            caller, target_cell_or_class: target, method_tag: [3; 32], payload: vec![],
+            attached_asset: 1, attached_amount: 1, return_asset: 1, min_return_floor: 0,
+            expiry_era: 25, callback_target: target, bus_salt: [1, 2, 3, 4],
+        };
+        let mut portal = AnchorPortalHost::new([4; 32], 10, 6, false).unwrap();
+        portal.credit_caller_balance(caller, 1, 2).unwrap();
+        portal.escrowed_powercall_assets.insert(1, u128::MAX);
+        let wheel = portal.powercall_wheel_commit();
+        assert_eq!(portal.powercall_send_async(request.clone()).unwrap_err(), AnchorPowercallError::ArithmeticOverflow);
+        assert_eq!(portal.caller_balance(&caller, 1), 2);
+        assert_eq!(portal.powercall_wheel_commit(), wheel);
+        portal.escrowed_powercall_assets.clear();
+        let first = portal.powercall_send_async(request.clone()).unwrap().soon_id;
+        assert_eq!(first, 1);
+        let second = portal.powercall_send_async(request).unwrap().soon_id;
+
+        // Target and callback alias. Both credits fit separately, but not together.
+        portal.credit_caller_balance(target, 1, u128::MAX - 1).unwrap();
+        assert_eq!(portal.fulfill_powercall(first, 1, [7; 48], |_, _, _, _| panic!("premature callback")).unwrap_err(),
+            AnchorPowercallError::ArithmeticOverflow);
+        assert_eq!(portal.caller_balance(&target, 1), u128::MAX - 1);
+        assert_eq!(portal.escrowed_powercall_assets[&1], 2);
+
+        let mut alias = portal.clone();
+        alias.caller_balances.insert((target, 1), u128::MAX - 2);
+        assert!(alias.fulfill_powercall(first, 1, [7; 48], |_, _, _, _| false).is_err());
+        assert_eq!(alias.caller_balance(&target, 1), u128::MAX - 2);
+        assert_eq!(alias.escrowed_powercall_assets[&1], 2);
+        alias.fulfill_powercall(first, 1, [7; 48], |_, _, _, _| true).unwrap();
+        assert_eq!(alias.caller_balance(&target, 1), u128::MAX);
+        assert_eq!(alias.escrowed_powercall_assets[&1], 1);
+
+        // First refund would fit. A second must leave even the first pending.
+        portal.credit_caller_balance(caller, 1, u128::MAX - 1).unwrap();
+        let wheel = portal.powercall_wheel_commit();
+        assert_eq!(portal.advance_era(25).unwrap_err(), AnchorPowercallError::ArithmeticOverflow);
+        assert_eq!(portal.current_era(), 10);
+        assert_eq!(portal.powercall_wheel_commit(), wheel);
+        assert_eq!(portal.caller_balance(&caller, 1), u128::MAX - 1);
+        assert_eq!(portal.escrowed_powercall_assets[&1], 2);
+        for id in [first, second] {
+            assert_eq!(portal.async_powercall(id).unwrap().status, PowercallStatus::Pending);
+        }
+        portal.caller_balances.insert((caller, 1), 0);
+        assert_eq!(portal.advance_era(25).unwrap().len(), 2);
+        assert_eq!(portal.caller_balance(&caller, 1), 2);
+        assert_eq!(portal.escrowed_powercall_assets[&1], 0);
+        assert!(portal.advance_era(26).unwrap().is_empty());
     }
 
     #[test]
