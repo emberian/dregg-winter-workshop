@@ -300,6 +300,10 @@ pub struct RowOpening {
     pub siblings: Vec<crate::BinDigest>,
     pub weights: Vec<E>,
     pub projection: Vec<E>,
+    /// Verifier-derived values for differential tests. Never accept as proof input.
+    pub scalar_start: E,
+    pub row_challenges: Vec<E>,
+    pub column_weights: Vec<E>,
     /// Normalized coordinates s_0 at the sampled indices.
     pub points: Vec<K>,
     /// s_{j+1} = (s_j² + s_j) * scales[j].
@@ -314,7 +318,7 @@ pub fn verify(
     p: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), Error> {
-    verify_inner(bound, root, eval, bank, p, t, |_, _, _, _| ())
+    verify_inner(bound, root, eval, bank, p, t, |_, _, _, _, _, _, _| ())
 }
 
 /// Verify the same opening and export the data recovered by verification.
@@ -334,7 +338,10 @@ pub fn verify_expanded(
         bank,
         p,
         t,
-        |indices, columns, weights, fs| RowOpening {
+        |indices, columns, weights, fs, scalar_start, row_challenges, column_weights| RowOpening {
+            scalar_start,
+            row_challenges,
+            column_weights,
             fs,
             root: root.root,
             points: indices.iter().copied().map(row_tree::point).collect(),
@@ -355,7 +362,7 @@ fn verify_inner<T>(
     bank: &WordClaim,
     p: &BinPcsProof,
     t: &mut BinTranscript,
-    finish: impl FnOnce(Vec<usize>, Vec<[K; ROWS]>, Vec<E>, Vec<u8>) -> T,
+    finish: impl FnOnce(Vec<usize>, Vec<[K; ROWS]>, Vec<E>, Vec<u8>, E, Vec<E>, Vec<E>) -> T,
 ) -> Result<T, Error> {
     check_bound(bound, root)?;
     if p.lane_evals.len() != 1
@@ -377,6 +384,7 @@ fn verify_inner<T>(
         ..
     } = bind(eval, bank, &p.lane_evals[0], t)?;
     let mut r = Vec::with_capacity(ROUNDS);
+    let scalar_start = sigma;
     let fs = t.evm_pending_frame().unwrap_or_default().to_vec();
     for &m in &p.sumcheck {
         let x = sumcheck_challenge(t, &mut sigma, m);
@@ -412,5 +420,5 @@ fn verify_inner<T>(
     if !row_tree::verify(&root.root, &indices, &columns, &op.siblings) {
         return Err(Error::Merkle { tree: 0 });
     }
-    Ok(finish(indices, columns, weights, fs))
+    Ok(finish(indices, columns, weights, fs, scalar_start, r, w))
 }

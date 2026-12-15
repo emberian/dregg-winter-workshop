@@ -45,3 +45,19 @@ python3 -B dreggference/scripts/row_quotient.py
 ```
 
 The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native verification without writing files. The temporary Foundry project uses the repository's Cancun configuration and solc 0.8.30. The three tests check the joined path and changed round messages, nonce, position, leaf, fold weight, projection, quotient and interpolation weights.
+
+## Scalar consumer on the same Rust spend
+
+Regenerate the row fixtures above, then run `python3 -B docs/notes/row_scalar.py` (or point `ROW_FIXTURES` at the same temporary directory for both commands). The exporter adds diagnostic values in row-scalar.bin. It does not change the proof. The initial scalar, five row challenges and full column weights come from the Rust verifier. Python and a temporary Forge harness evolve the scalar using the ten transmitted coefficients and check the dot with the actual Y, skipping positions 72 through 127 in h. The regenerated Y was byte-identical to the joined fixture.
+
+| Isolated pre-spread arithmetic | Execution gas |
+| --- | ---: |
+| Five updates | 56,207 |
+| 456 immediate products and additions | 2,255,879 |
+| Accumulate before combining tower limbs | 2,151,169 |
+| Separate diagonal and mixed passes | 1,571,658 |
+| Same passes in 19 blocks of 24 | 1,624,562 |
+
+The split loop keeps five products on the stack, accumulating with XOR. Byte parity commutes with XOR. This argument does not permit deferring reduction through dependent Horner products. The blocked schedule can work on 23,040 bytes of expanded input pairs at once. The harness preloads both vectors and excludes this preparation from the counters.
+
+These measurements are outside the joined total. They omit upstream derivation, input conversion, memory expansion and integration. In particular, binding the 2,890 bank terms absorbs 138,720 derived index and weight bytes before eta. Those bytes cost work even when absent from calldata. A direct verifier must derive its own initial scalar, challenges and weights. Never supply row-scalar.bin as evidence of these facts.

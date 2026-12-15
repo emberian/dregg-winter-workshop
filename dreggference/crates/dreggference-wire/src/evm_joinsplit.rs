@@ -376,7 +376,11 @@ fn write_row_vectors(dir: &std::path::Path, row: dsig_binfield::pcs::row_lab::Ro
     }
     let encode = |v: Vec<BinExt>| v.into_iter().flat_map(BinExt::to_bytes).collect::<Vec<_>>();
     std::fs::create_dir_all(dir).unwrap();
-    for (name, data) in [("fs", fs), ("tree", tree), ("weights", encode(row.weights)), ("y", encode(row.projection)),
+    let mut scalar = vec![row.scalar_start];
+    scalar.extend(row.row_challenges);
+    scalar.extend(row.column_weights);
+    assert_eq!(scalar.len(), 1 + 5 + 512);
+    for (name, data) in [("scalar", encode(scalar)), ("fs", fs), ("tree", tree), ("weights", encode(row.weights)), ("y", encode(row.projection)),
                          ("claims", claims), ("proof", proof.to_vec())] {
         std::fs::write(dir.join(format!("row-{name}.bin")), data).unwrap();
     }
