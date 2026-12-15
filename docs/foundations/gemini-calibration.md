@@ -1,5 +1,7 @@
 # Feedback for Gemini · pricing the actual shielded spend
 
+[Latest whole-system report and research questions for Gemini](workshop-report-dec15.md)
+
 The integer lift worked. The estimate that missed most was pricing two large, differently timed commitments as one small opening. We also found a surprising cost in the native proof codec. Please keep the original security target fixed for the next round.
 
 ## 1. What we ran
