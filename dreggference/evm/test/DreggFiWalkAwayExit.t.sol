@@ -128,6 +128,8 @@ contract WalkAwayRecovery {
         bytes32 root;
         uint64 leafCount;
         bytes32 loggedRoot;
+        // A matching deposit beyond the last snapshot needs a commit before a path exists.
+        uint64 pendingDeposits;
         Found[] notes;
     }
 
@@ -196,10 +198,13 @@ contract WalkAwayRecovery {
             uint64 leafIndex = uint64(uint256(logs[i].topics[2]));
             bytes32 cm = logs[i].topics[3];
             uint128 amount = abi.decode(logs[i].data, (uint128));
-            if (leafIndex >= r.leafCount) continue;
             for (uint256 j = 0; j < MAX_SALT_INDEX; j++) {
                 bytes24 salt = saltAt(secret, j);
                 if (DreggFiTypes.noteCommitment(asset, amount, r.ownerRoot, bytes32(0), salt) != cm) continue;
+                if (leafIndex >= r.leafCount) {
+                    r.pendingDeposits++;
+                    break;
+                }
                 Found memory f;
                 f.asset = asset;
                 f.amount = amount;
@@ -253,7 +258,6 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         wverifier = new WitnessSpendVerifier(SPEND_VK);
         wvault = IDreggFiVault(_etchLean("DreggFiVault", keccak256("walkaway.vault")));
         wvault.initialize(keccak256("walkaway.pool"), address(wverifier), address(bridge), SPEND_VK, FILL_VK, FINALITY_GRACE);
-        factory = IDreggFiDepositFactory(_etchLean("DreggFiDepositFactory", bytes32(0)));
         recovery = new WalkAwayRecovery();
         vm.deal(ALICE, 10 ether);
         vm.deal(address(this), 100 ether);
@@ -286,16 +290,19 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
     /// @dev Everything before the loss: deposits by Alice (direct ETH, ERC-20 via an exchange
     ///      withdrawal to her counterfactual address), other users, a sweep by a relayer, a commit.
     function _history() internal {
+        factory = IDreggFiDepositFactory(_etchLean("DreggFiDepositFactory", bytes32(0)));
         bytes32 ownerRoot = SpendWitness.ownerRootOf(recovery.spendKey(SECRET));
+        bytes24 depositSalt = recovery.saltAt(SECRET, 0);
+        bytes24 sweepSalt = recovery.saltAt(SECRET, 1);
         _noise(5);
         vm.prank(ALICE);
-        wvault.depositEth{value: 4 ether}(ownerRoot, bytes32(0), recovery.saltAt(SECRET, 0));
+        wvault.depositEth{value: 4 ether}(ownerRoot, bytes32(0), depositSalt);
         _noise(6);
         address cf = _aliceCounterfactual();
         vm.prank(EXCHANGE);
         usdc.transfer(cf, 2_500e6);
         vm.prank(RELAYER);
-        factory.sweepErc20(address(usdc), address(wvault), ownerRoot, bytes32(0), recovery.saltAt(SECRET, 1), USDC_FEE_CAP, ALICE, 1e6);
+        factory.sweepErc20(address(usdc), address(wvault), ownerRoot, bytes32(0), sweepSalt, USDC_FEE_CAP, ALICE, 1e6);
         _noise(9);
         vm.prank(address(0xC0FFEE));
         wvault.commitRoot();
@@ -342,6 +349,43 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         proof = abi.encode(w);
     }
 
+    /// No more users, scheduled job, or relayer. Time alone cannot publish an EVM root.
+    /// Test the recovery and settlement flow with the cleartext witness verifier above.
+    function test_LoneDepositorCanDiscoverCommitAndExit() public {
+        bytes32 owner = SpendWitness.ownerRootOf(recovery.spendKey(SECRET));
+        bytes24 salt = recovery.saltAt(SECRET, 0);
+        vml.recordLogs();
+        vm.prank(ALICE);
+        wvault.depositEth{value: 1 ether}(owner, bytes32(0), salt);
+        VmLogs.Log[] memory deposits = vml.getRecordedLogs();
+
+        vm.warp(block.timestamp + 30 days);
+        assertEq(wvault.nextLeafIndex(), 1);
+        assertEq(wvault.committedLeafCount(), 0);
+        WalkAwayRecovery.Recovered memory beforeCommit = recovery.recover(SECRET, address(wvault), deposits);
+        assertEq(beforeCommit.pendingDeposits, 1);
+        assertEq(beforeCommit.notes.length, 0);
+        assertEq(recovery.recover(keccak256("other wallet"), address(wvault), deposits).pendingDeposits, 0);
+
+        vml.recordLogs();
+        vm.prank(ALICE);
+        bytes32 root = wvault.commitRoot();
+        VmLogs.Log[] memory commits = vml.getRecordedLogs();
+        VmLogs.Log[] memory logs = new VmLogs.Log[](deposits.length + commits.length);
+        for (uint256 i; i < deposits.length; i++) logs[i] = deposits[i];
+        for (uint256 i; i < commits.length; i++) logs[deposits.length + i] = commits[i];
+        WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs);
+        assertEq(r.root, root);
+        assertEq(r.loggedRoot, root);
+        assertEq(r.pendingDeposits, 0);
+        assertEq(r.notes.length, 1);
+        (IDreggFiVault.SpendParams memory p, bytes memory proof) = _spendAll(r, r.notes[0], ALICE_FRESH);
+        uint256 balance = ALICE_FRESH.balance;
+        vm.prank(ALICE);
+        wvault.spendPrivate(p, proof);
+        assertEq(ALICE_FRESH.balance - balance, 1 ether);
+    }
+
     function test_WalkAwayExitFromSecretAndLogsAlone() public {
         vml.recordLogs();
         _history();
@@ -351,6 +395,7 @@ contract DreggFiWalkAwayExitTest is DreggFiLeanFixture {
         WalkAwayRecovery.Recovered memory r = recovery.recover(SECRET, address(wvault), logs);
 
         assertEq(r.leafCount, 22);
+        assertEq(r.pendingDeposits, 0); // the three uncommitted leaves belong to others
         assertEq(wvault.committedLeafCount(), 22);
         assertEq(wvault.nextLeafIndex(), 25);
         assertEq(r.root, r.loggedRoot);
