@@ -18,9 +18,9 @@ use dsig_field::rng::XofRng;
 use dsig_slab::Layout;
 use dsig_slab::carried_public::{
     CarriedMatrixAccumulator, CarriedMatrixError, KeccakIotaOracle,
-    KeccakThetaRhoPiOracle, PublicMatrixClaim, PublicMatrixFoldProof, PublicMatrixKind,
+    KeccakThetaRhoPiOracle, PublicMatrixClaim, PublicMatrixKind,
     PublicMatrixOracle, WordSystemConstOracle, WordSystemWiringOracle,
-    fold_public_matrix_claims, prove_fold_public_matrix_claims,
+    prove_fold_public_matrix_claims,
 };
 use dsig_slab::hidden::{Coprocessor, run_coprocessor_verifier};
 use dsig_slab::twist::{UmemTurnProof, params as twist_params, segments as twist_segments, UmemTwistCo};
@@ -370,9 +370,9 @@ fn extract_twist_turn_trace(
             coprocessor: "twist".into(),
             reason: format!("{e:?}"),
         }))?;
-    let (a_cross_off, o_seal_chal_off) = if hs.products > 0 {
+    let (a_cross_off, seal_squeeze) = if hs.products > 0 {
         let (_, n_sq, _) = duplex_tap_cursor();
-        (cur_a(&t) - 10 * hs.products, 18 * (n_sq - 1))
+        (cur_a(&t) - 10 * hs.products, n_sq - 1)
     } else {
         (0, 0)
     };
@@ -398,7 +398,7 @@ fn extract_twist_turn_trace(
             products: hs.products,
             a_run_off,
             a_cross_off,
-            o_seal_chal_off,
+            seal_squeeze,
         },
         a_num_masks_off: a_uniform_off + 2,
         a_bit_vars_off: a_params_off + 1,
@@ -420,10 +420,14 @@ struct ChildArenaEntry {
     twist_trace: Option<ExtractedTwistTrace>,
 }
 
+// One extension element plus one word for cell alignment. SemVM
+// records squeeze indices, so the physical stride lives only here.
+const DRAW_WORDS: usize = 6;
+
 struct RecordedFpGroup {
     summary: FoldedMatrixGroupSummary,
     a_head_off: usize,
-    o_alpha_off: usize,
+    alpha_cell: usize,
     a_fval_off: usize,
 }
 
@@ -503,14 +507,14 @@ fn build_fixed_point_arena(
     let p_absorbed = 2 * p_abs_cell;
     arena.extend([0u64; 32]);
 
-    // 4. Squeezed rate blocks `O` (`9` cells = `18` words per squeeze).
-    let mut sq_words = Vec::with_capacity(18 * tap.squeezed.len().max(1));
+    // 4. Only the first extension element of each squeeze has consumers.
+    let mut sq_words = Vec::with_capacity(DRAW_WORDS * tap.squeezed.len().max(1));
     for s in &tap.squeezed {
-        sq_words.extend_from_slice(s);
+        sq_words.extend_from_slice(&s[..5]);
         sq_words.push(0);
     }
     if sq_words.is_empty() {
-        sq_words.resize(18, 0);
+        sq_words.resize(DRAW_WORDS, 0);
     }
     let p_squeezed = alloc_even(&mut arena, &sq_words);
 
@@ -561,7 +565,7 @@ fn build_fixed_point_arena(
             c.trace.a_profile_off as u64,
             c.trace.a_root_off as u64,
             snap_cell as u64,
-            c.trace.first_rho_word as u64,
+            (DRAW_WORDS * c.trace.first_rho_squeeze) as u64,
             c.trace.a_batch_final_val_off as u64,
             open_msg_word_base as u64,
             multiples,
@@ -588,7 +592,7 @@ fn build_fixed_point_arena(
                 step.products as u64,
                 step.a_run_off as u64,
                 step.a_cross_off as u64,
-                step.o_seal_chal_off as u64,
+                (DRAW_WORDS * step.seal_squeeze) as u64,
                 a_nm,
                 a_bv,
             ]);
@@ -602,7 +606,7 @@ fn build_fixed_point_arena(
                 tw.step.products as u64,
                 tw.step.a_run_off as u64,
                 tw.step.a_cross_off as u64,
-                tw.step.o_seal_chal_off as u64,
+                (DRAW_WORDS * tw.step.seal_squeeze) as u64,
                 tw.a_num_masks_off as u64,
                 tw.a_bit_vars_off as u64,
             ]);
@@ -617,7 +621,7 @@ fn build_fixed_point_arena(
     // group. Neighbours share a cursor, so the book checks a partition
     // without a variable-width multiplication or a copy of the claims.
     let recursive: Vec<_> = children.iter().filter(|c| c.is_recursive).collect();
-    let mut grp_words = Vec::with_capacity(6 * groups.len());
+    let mut grp_words = Vec::with_capacity(4 * groups.len());
     for g in groups {
         let mut off = 0;
         let mut grid = Vec::with_capacity(2 * (recursive.len() + 1));
@@ -631,11 +635,10 @@ fn build_fixed_point_arena(
         grid.extend([off, 0]);
         let grid_cell = alloc_even(&mut arena, &grid);
         grp_words.extend_from_slice(&[
-            kind_tag_words(&g.summary.root_claim.kind).len() as u64,
             g.a_head_off as u64,
-            g.o_alpha_off as u64,
+            g.alpha_cell as u64,
             g.a_fval_off as u64,
-            grid_cell as u64, 0,
+            grid_cell as u64,
         ]);
     }
     let p_groups = alloc_even(&mut arena, &grp_words);
@@ -734,7 +737,7 @@ fn ragged_points(
     }
     absorb(proof.cross(), &mut at)?;
     let _seal = draw(at)?;
-    if step.o_seal_chal_off != (sq - 1) * 18 {
+    if step.seal_squeeze != sq - 1 {
         return Err(bad());
     }
     Ok((outer, inner, gamma))
@@ -873,7 +876,7 @@ fn check_ragged_draws(pad: BinExt) {
         (claims, ExtractedCoprocessorStep {
             family_tag: 1, sends: shape.sends, products: shape.products, a_run_off,
             a_cross_off: words + t.pending_len() - 10 * shape.products,
-            o_seal_chal_off: 18 * (sq - 1),
+            seal_squeeze: sq - 1,
         })
     });
     let ends = squeeze_ends(&tap);
@@ -1195,52 +1198,55 @@ impl ClosedFixedPointRecursiveProver {
 
         let pending = acc.into_grouped_by_matrix();
         let mids: Vec<BinDigest> = pending.matrix_ids().copied().collect();
-        let mut precomputed_folds: Vec<(BinDigest, Vec<PublicMatrixClaim>, PublicMatrixFoldProof)> =
-            Vec::with_capacity(mids.len());
+        // The book now replays the exact matrix grammar. Take the messages
+        // directly from the prover and keep no per-call descriptors. The
+        // ordinary fold verifier remains an independent test oracle.
+        let mut recorded_groups = Vec::with_capacity(mids.len());
         for mid in &mids {
             let Some(oracle) = lookup(mid) else {
                 pending.discard_on_error();
                 return Err(DagPcdError::CarriedMatrix(CarriedMatrixError::MatrixMismatch));
             };
-            let cs = pending.claims_for(mid).to_vec();
-            let mut t_prove = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
-            match prove_fold_public_matrix_claims(oracle, &cs, &mut t_prove) {
-                Ok((fpf, _)) => precomputed_folds.push((*mid, cs, fpf)),
+            let cs = pending.claims_for(mid);
+            let (result, fold) = with_duplex_tap(|| {
+                let mut t = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+                let head = t.pending_len();
+                let result = prove_fold_public_matrix_claims(oracle, cs, &mut t);
+                t.align();
+                result.map(|(proof, claim)| (head, proof, claim))
+            });
+            let (head, _proof, root_claim) = match result {
+                Ok(r) => r,
                 Err(e) => {
                     pending.discard_on_error();
                     return Err(DagPcdError::CarriedMatrix(e));
                 }
+            };
+            #[cfg(test)]
+            {
+                let mut t = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
+                let expected = dsig_slab::carried_public::fold_public_matrix_claims(cs, &_proof, &mut t).unwrap();
+                assert_eq!(expected, root_claim);
+            }
+            let rounds = if cs.len() == 1 { 0 } else { root_claim.point.len() };
+            let words = head + 8 + kind_tag_words(&root_claim.kind).len()
+                + 5 * (1 + root_claim.point.len()) * cs.len() + 10 * rounds + 5;
+            if fold.absorbed.len() != words || fold.squeezed.len() != rounds + 1 {
+                pending.discard_on_error();
+                return Err(DagPcdError::StatementMismatch("unexpected matrix transcript shape"));
+            }
+            recorded_groups.push(RecordedFpGroup {
+                summary: FoldedMatrixGroupSummary { num_source_claims: cs.len(), root_claim },
+                a_head_off: tap.absorbed.len() + head,
+                alpha_cell: (DRAW_WORDS / 2) * tap.squeezed.len(),
+                a_fval_off: tap.absorbed.len() + words - 5,
+            });
+            tap.absorbed.extend(fold.absorbed);
+            if rounds != 0 {
+                tap.squeezed.extend(fold.squeezed);
             }
         }
         pending.discard_on_error();
-
-        let (fold_res, fold_tap) = with_duplex_tap(|| -> Result<Vec<RecordedFpGroup>, DagPcdError> {
-            let mut groups = Vec::with_capacity(precomputed_folds.len());
-            for (_mid, cs, fpf) in &precomputed_folds {
-                let mut ft = BinTranscript::new(b"panzk-zkvm/fold-group/v1");
-                let a_head_off = tap.absorbed.len() + duplex_tap_cursor().0 + ft.pending_len();
-                let sq_before = tap.squeezed.len() + duplex_tap_cursor().1;
-                let folded_claim = fold_public_matrix_claims(cs, fpf, &mut ft)?;
-                let a_end = tap.absorbed.len() + duplex_tap_cursor().0 + ft.pending_len();
-                let a_fval_off = a_end - 5;
-                let o_alpha_off = 18 * sq_before;
-                ft.align();
-                groups.push(RecordedFpGroup {
-                    summary: FoldedMatrixGroupSummary {
-                        num_source_claims: cs.len(),
-                        root_claim: folded_claim,
-                    },
-                    a_head_off,
-                    o_alpha_off,
-                    a_fval_off,
-                });
-            }
-            Ok(groups)
-        });
-        let recorded_groups = fold_res?;
-        tap.calls.extend(fold_tap.calls);
-        tap.absorbed.extend(fold_tap.absorbed);
-        tap.squeezed.extend(fold_tap.squeezed);
 
         // 3. Compute the frontier and `vpBook` `DRGLINK/BUS/v1`
         //    commitment + constant-arity `settled_root`, execute `fixed_point_semvm_verifier.sembook`,
@@ -1336,9 +1342,23 @@ impl ClosedFixedPointRecursiveProver {
             });
         }
         #[cfg(test)]
+        if let Some((i, group)) = recorded_groups.iter().enumerate().find(|(_, g)| g.summary.num_source_claims > 1) {
+            // No legacy duplex descriptors cover the fold. Changing only
+            // its context leaves every arithmetic operand intact.
+            let desc = 2 * arena[15] as usize + 4 * i;
+            let context = arena[6] as usize + group.a_head_off - 1;
+            let alpha = 2 * (arena[7] as usize + group.alpha_cell);
+            for word in [context, alpha, alpha + DRAW_WORDS, desc + 2] {
+                let mut changed = arena.clone();
+                changed[word] ^= 1;
+                let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap, "matrix word {word}");
+            }
+        }
+        #[cfg(test)]
         if child_entries.iter().any(|c| c.is_recursive) {
             let group = 2 * arena[15] as usize;
-            let grid = 2 * arena[group + 4] as usize;
+            let grid = 2 * arena[group + 3] as usize;
             // Only alter the child's multiplicity. All parent folds, child
             // statements, absorbed words and challenges remain valid.
             for word in [grid + 1, grid + 2] {
@@ -1361,7 +1381,9 @@ impl ClosedFixedPointRecursiveProver {
                 "fixed_point_semvm_verifier.sembook trapped on execution",
             ));
         }
-        debug_assert_eq!(exec.statement.settled_root, settled_root);
+        if exec.statement.settled_root != settled_root {
+            return Err(DagPcdError::StatementMismatch("emitted fold root differs from prover"));
+        }
         // Compare standalone terminal schedules on exactly the same execution.
         // The causal-cone budget still selects the real proof below.
         #[cfg(test)]

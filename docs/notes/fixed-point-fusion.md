@@ -196,3 +196,52 @@ under the recursive profile as required.
 DSIG_THREADS=2 cargo test --offline --locked -j2 -p dsig-field --lib -- duplex::tests
 DSIG_THREADS=2 DSIG_FP_EVERYDAY80=1 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- sequential_receipt_survives_prover_exit gigacircuit_sparse_ram_qrom148 ragged_points_follow_hidden_round_draws zero_child_opening_retains_query_weight --nocapture --test-threads=1
 ```
+
+## Direct matrix transcript and projected draws
+
+The current book keeps 13 regions. Region 1 has two callers. Entry supplies
+a nonzero descriptor pointer for the child transcripts. Region 9 supplies
+zero and starts a fresh, zero-state matrix transcript for a multi-source
+group. Its first five words are the format word, context length and
+`panzk-zkvm/fold-group/v1`. The matrix tag determines the header length.
+Region 10 independently requires the source walk to end at the first
+quadratic message.
+
+The matrix walk absorbs the prefix in blocks of at most sixteen words,
+drawing α on the last block even if it is full. Exactly n ten-word messages
+follow, each drawing one ρ. The book checks these outputs at the addresses
+used by the reduction and root digest. The final scalar has no later
+challenge consumer. It enters the final equation and the root digest.
+Singletons check their sole source directly and need no matrix draw.
+No matrix block descriptors remain. The production path records the
+prover's messages once. Tests compare with the native fold verifier and
+change context, α, first ρ and the final-value offset independently.
+
+Every current squeeze consumer addresses only the first five words.
+Each output view now uses three aligned cells instead of nine. All 25
+state words still pass between permutations. The child recorder retains
+the complete native blocks on the host. New consumers of later lanes
+must widen the view or derive the extra words directly.
+
+This binds the matrix fold's local Fiat–Shamir schedule. It does not
+authenticate the entire child transcript grammar or derive child PCS
+verification. Two static entry candidates remain (widths 33 and 14).
+Both widths are shared. The matrix caller now also needs width 38.
+No hiding schedule changed.
+
+On the same four-shard fixture, before and after the direct matrix walk:
+
+| Terminal execution | Separate fold descriptors | Direct fold walk |
+|---|---:|---:|
+| Arena words | 273,462 | 188,992 |
+| Arena link | 96,216 B | 86,336 B |
+| Wide execution links | 71,872 B | 78,224 B |
+| SemVM excluding opening payload | 418,392 B | 415,184 B |
+| Qrom148 opening | 565,656 B | 570,104 B |
+| Complete Qrom148 receipt | 990,280 B | 991,520 B |
+
+The fixed portion fell by 3,208 bytes. Opening variability exceeded the
+saving in this run. Standalone Everyday80 used 797,192 bytes including a
+382,008-byte opening and was rejected under Qrom148. The five-process
+counter reached 920,288 bytes at step five. Four tests passed, including
+the cold RAM check at 50.71 ms with registry reconstruction.
