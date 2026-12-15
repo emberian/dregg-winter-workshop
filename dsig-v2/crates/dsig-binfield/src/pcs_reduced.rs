@@ -100,6 +100,11 @@ pub(super) fn reduce(p: &BinPcsParams, proof: &mut BinPcsProof, coins: &OpeningC
     Ok(())
 }
 
+pub(super) struct Expanded {
+    pub(super) proof: BinPcsProof,
+    pub(super) expected: Vec<(usize, BinExt)>,
+}
+
 pub(super) fn expand(
     p: &BinPcsParams,
     proof: &BinPcsProof,
@@ -107,16 +112,19 @@ pub(super) fn expand(
     folds: &[(BinExt, BinExt)],
     subs: &Subspaces,
     scratch: &mut [BinExt],
-) -> Result<BinPcsProof, BinPcsError> {
+) -> Result<Expanded, BinPcsError> {
     let w = width(p)?;
     let reduced = &proof.openings[0].base_fibers;
     if reduced.len() != queries.len() * (w - N) {
         return Err(BinPcsError::Shape);
     }
     let mut out = vec![GF2_64::ZERO; queries.len() * w];
+    let mut evaluate = final_evaluator(p, &proof.final_coeffs, subs, queries.len(), scratch);
+    let mut expected = Vec::with_capacity(queries.len());
     let mut iter = reduced.iter();
     for (&q, fiber) in queries.iter().zip(out.chunks_exact_mut(w)) {
-        let value = final_codeword_at(p, &proof.final_coeffs, subs, q, scratch);
+        let value = evaluate(q);
+        expected.push((q, value));
         let eq = Equations::new(subs, q, folds, value)?;
         for (i, x) in fiber.iter_mut().enumerate() {
             if !eq.pivots.contains(&i) {
@@ -129,5 +137,5 @@ pub(super) fn expand(
     }
     let mut full = proof.clone();
     full.openings[0].base_fibers = out;
-    Ok(full)
+    Ok(Expanded { proof: full, expected })
 }
