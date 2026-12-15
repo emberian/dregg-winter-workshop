@@ -3611,7 +3611,9 @@ mod tests {
 
     #[test]
     fn co_zoda_hiding_mode_enforces_unmasked_eval_and_rejects_blinding_constraints() {
-        let plan = TensorZodaPlan::new(7, 7, 2, 2, ZodaSecurityTarget::Das80).unwrap();
+        // GeneralCodeThird at rate 1/4 reserves 196 samples plus five mask rows
+        // on each axis. A 256-word side leaves 55 data positions.
+        let plan = TensorZodaPlan::new(8, 8, 2, 2, ZodaSecurityTarget::Das80).unwrap();
         let nr = plan.rows();
         let nc = plan.cols();
         let hiding_rows = plan.sample_rows + 5;

@@ -1,5 +1,5 @@
 //! Packed 1-bit-per-bit Binary Polynomial Commitment Scheme (`BinPcs`) over `(GF2_64, BinExt)`
-//! with 50-byte `TurboSHAKE256` Octopus-deduplicated Merkle openings.
+//! with 48-byte `TurboSHAKE256` Octopus-deduplicated Merkle openings.
 //!
 //! **Zero-knowledge boundary**: `BinPcs` is a **non-ZK** public/coprocessor commitment scheme (opened
 //! `GF2_64` code fibers are deterministic Reed–Solomon evaluations of the packed bit table). Private
@@ -15,7 +15,7 @@
 //!    coefficients (via [`mobius_gf64`]) are evaluated on the standard `F_2`-linear subspace
 //!    `U^(0) = span(1, X, ..., X^(d-1))` (`d = (n - 6) + log_inv_rate`) in the Novel Polynomial
 //!    Basis, yielding a genuine `[2^d, 2^(n-6), 2^d - 2^(n-6) + 1]` MDS Reed–Solomon codeword over
-//!    `GF2_64`. Contiguous fibers of `2^fold` symbols are committed into a 50-byte `TurboSHAKE256`
+//!    `GF2_64`. Contiguous fibers of `2^fold` symbols are committed into a 48-byte `TurboSHAKE256`
 //!    Merkle tree.
 //! 3. **Ring-Switching ([DP24] §4)**: To open `K` multilinear bit claims `m~(z^(i)_lo, z^(i)_hi) = v^(i)`,
 //!    the prover sends `s^(i) in E^64` (`s^(i)_u = m~(u, z^(i)_hi)`). The verifier checks
@@ -102,7 +102,7 @@ pub enum BinTarget {
     ///
     /// It exists so that proof sizes and prover times can be set beside systems that use the
     /// conventional accounting. The comparison is still not like for like: the challenge field
-    /// stays `GF(2^320)` (40-byte symbols) and Merkle digests stay 50 bytes. No Lean statement
+    /// stays `GF(2^320)` (40-byte symbols) and Merkle digests stay 48 bytes. No Lean statement
     /// covers it. It has no settlement wire code ([`BinTarget::is_deployable`]).
     #[cfg(feature = "comparison-params")]
     Conventional128,
