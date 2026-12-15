@@ -36,7 +36,7 @@ Cut-the-Hash evaluates only the secret hash-oracle layer inside MPC (depth 16 fo
 `BeltLatch` and `HemDynamicShamirQuorum` preserve one validator key across roster/threshold rotations, anchored to TPM 2.0 NV counters (`Tpm2NvMonotoneAnchor`), disjoint filesystem mounts (`FsDirectoryMonotoneAnchor`), and VM generation guards (`VmGenIdForkGuard`). `run_dealerless_personal_release_dkg_over_wire` handles dealerless enrollment; `OtMesh` runs echo-committed active Beaver sacrifice (`31 µs` online check).
 
 ### Pure-Quintic Hem / `QSAGIVC2` Aggregation & Vulkan GPU Parity (`qsag-agg`, `qsag-accel`)
-- **Fine-grained parallel CPU prover (`QSAGHQM2` / `QSAGHEM\x04` / `QSAGIVC2`):** Parallel degree-9 row sumcheck, per-signer trace population, and spawn-flat Goldilocks NTT produce byte-identical proofs over $\mathbb{F}_{p^5}$ ($p = 2^{64} - 2^{32} + 1$) with `TurboShake400` or `Poseidon2Gl24` canopies. On a 24-thread Ryzen 9 9950X, 128-signer Beam (`4 × 32` Jorts) subnet-0 proving runs in **`1.64 s`** (`< 2.28 s` slot budget, `4.0×` speedup) and verifies in **`4.02 ms`** multi-core (i9-12900). High-arity `QSAGIVC2` packs up to `131,072` `(shard, signer)` leaves into one Johnson-radius WHIR opening (`256` shards proved in **`18.0 s`**, `761,549 B`).
+- **Fine-grained parallel CPU prover (`QSAGHQM2` / `QSAGHEM\x04` / `QSAGIVC2`):** Parallel degree-9 row sumcheck, per-signer trace population, and spawn-flat Goldilocks NTT produce byte-identical proofs over $\mathbb{F}_{p^5}$ ($p = 2^{64} - 2^{32} + 1$) with `TurboShake400` or `Poseidon2Gl24` canopies. On a 24-thread Ryzen 9 9950X, 128-signer Beam (`4 × 32` Jorts) subnet-0 proving runs in **`1.64 s`** (`< 2.28 s` slot budget, `4.0×` speedup) and verifies in **`4.02 ms`** multi-core (i9-12900). High-arity `QSAGIVC2` packs up to `131,072` `(shard, signer)` leaves into one Johnson-radius WHIR opening (`256` single-signer shards proved in **`18.0 s`**, `761,549 B`).
 - **Zero-knowledge statements (`zk-Hem v2`: `QSAGZKH2` / `QSAGZKS2`):** Tags 16–19 (`Johnson400`, `RateHalfJohnson`) with Lean-verified WHIR schedule certificates over `2^16..2^28`.
 - **Vulkan GPU parity:** `VulkanSpirvBackend::try_new_portability()?.public_fp5_session()` matches CPU proof bytes bit-for-bit on Apple M2 Max (MoltenVK, subgroup 32) and Linux `llvmpipe` (subgroup 8) for fused `coset_lde -> canopy` and complete `HemQuintic128` proofs. `try_new_audited()` runs VRAM-resident fused pipelines on AMD RX 6750 XT (Mesa RADV) enforcing Wave32, zero scratch, zero register spills, VRAM scrubbing, and keyed `ExecutionReceipt`s.
 
@@ -45,7 +45,7 @@ Cut-the-Hash evaluates only the secret hash-oracle layer inside MPC (depth 16 fo
 - **Wallets, policy & credentials:** `PiHdCommitInventory` HD wallets, velocity/allowlist `qsag-policy`, `SpongeMacaroon`, `PqBiscuit`, unlinkable `QSAGCAU1`, Shamir-SPDZ Poseidon2 TOPRF, threshold ML-DSA-44/65/87, and BlindVC.
 
 ### Formal Verification (`lean/`, `aeneas/`)
-The Lean 4 protocol library (`lean/`, 367 modules, including `JortsKeccakProfiles` and all 13 `zk-Hem v2` WHIR schedule certificates) covers the signing, threshold, and aggregation math; Aeneas MIR extractions (`aeneas/lean/`, `aeneas/lean-whir/`) connect `174 / 197` custody functions and `86` WHIR functions to their specifications; and ELF/SPIR-V checks cover secret-independence and equivalence for 28 `.rlib` symbols and `poseidon2_perm12.spv`. Full breakdown and per-theorem boundaries live in [`ASSURANCE.md`](ASSURANCE.md).
+The [protocol library](lean/Qsag) covers signing, custody and aggregation. Two Aeneas packages connect selected Rust functions to Lean. The [assurance guide](ASSURANCE.md) distinguishes proof statements, call-site inventories, runtime audits and machine-code checks. See the [workshop design review](../docs/foundations/qsag.md) for the responsibilities of each path.
 
 ## Measured Benchmarks
 
@@ -54,9 +54,9 @@ The Lean 4 protocol library (`lean/`, 367 modules, including `JortsKeccakProfile
 | Solana SBF treasury (`Everyday80-1TX`, default) | Solana Devnet (`4.5.0-rc.1`, SBPFv3) & LiteSVM | **1 atomic tx · `84,957 CU` live Devnet** | `1,081–1,113 B` tx · `5,000` lamports · `0` staging rent |
 | Solana SBF treasury (`Standard128` dual-auth) | LiteSVM / Agave 4.3.2 (3-of-4 + Guard) | **7 txs · `167,789–167,931 CU`** (`164k` settle) | `4,564 B` staged · `35,000` lamports (rent refunded) |
 | `QSAGHQM2`, 1 / 2 / 4 / 8 Jorts signers | Ryzen 9 9950X (24T, `TurboShake400`) | **`92 / 144 / 260 / 454 ms`** prove (`2.7×–3.7×`) | `309–391 KB` · `1.2–2.1 ms` verify |
-| Beam `4 × 32` Jorts (`QSAGHEM\x04`) | 9950X prove / i9-12900 verify | **`1.64 s`** subnet-0 (`6.34 s` joint) · **`4.02 ms`** verify | `2,072,874 B` (`0.15×` ML-DSA-44) |
-| Beam `16` Jorts + `2` Corduroy | 9950X prove / i9-12900 verify | **`827 ms`** subnet-0 (`2.54 s` joint) · **`3.57 ms`** verify | `978,020 B` (`0.04×` ML-DSA-44) |
-| `QSAGIVC2`, 2 / 16 / 256 shards | Ryzen 9 9950X (24T, `TurboShakeJohnson400`) | **`460 ms` / `1.28 s` / `18.0 s`** prove (`4.6×` at 256) | `350–762 KB` · `32–35 ms` verify |
+| Beam `4 × 32` Jorts (`QSAGHEM\x04`) | 9950X prove / i9-12900 verify | **`1.64 s`** subnet-0 (`6.34 s` joint) · **`4.02 ms`** verify | `2,072,874 B` (`6.69×` the `309,760 B` of 128 raw ML-DSA-44 signatures) |
+| Beam `16` Jorts + `2` Corduroy | 9950X prove / i9-12900 verify | **`827 ms`** subnet-0 (`2.54 s` joint) · **`3.57 ms`** verify | `978,020 B` (`22.45×` the `43,560 B` of 18 raw ML-DSA-44 signatures) |
+| `QSAGIVC2`, 2 / 16 / 256 single-signer shards | Ryzen 9 9950X (24T, `TurboShakeJohnson400`) | **`460 ms` / `1.28 s` / `18.0 s`** prove (`4.6×` at 256) | `350–762 KB` · `32–35 ms` verify |
 | 3-of-4 BFT Shamir / 2-of-3 Prepared Jorts | i9-12900 / Zen 5 | **`0.87 ms`** / **`1.0 ms`** mem (`81 ms` WAN) | `4,172 B` / `4,328 B` |
 | `Compact1122` batch verify (`1,200` votes) | 8 threads (`1.23 s` 1-core) | **`158–187 ms`** | `1,122 B` / vote |
 | RX 6750 XT VRAM `coset_lde -> canopy` & Merkle | Mesa RADV Wave32 (`0` spills) | **`1.06×–1.29×`** fused · **`39.29 ms`** `2^20` Merkle (`74.8×`) | `2.39×` 1-signer `Poseidon2Gl24` prove |

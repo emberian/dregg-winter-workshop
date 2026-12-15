@@ -592,6 +592,12 @@ fn vulkan_wire_parity_hqm2() {
 /// and verify wall time, wire bytes and a proof-bytes digest per committee size. The digest is
 /// the bit-identity control for prover-only changes: it must not move when the proof format is
 /// unchanged.
+///
+/// `QSAG_WORKERS=2 cargo test --release --locked -j2 -p qsag-agg --lib hqm2_small_committee_timings -- --ignored --nocapture`
+///
+/// Both paths start with known keys and one shared message. The raw control checks
+/// decoded signatures for distinct keys, without registry lookup or duplicate tracking.
+/// Its two-worker column amortizes thread creation over 40 batches (one worker at n=1).
 #[test]
 #[ignore = "small-committee prover benchmark"]
 fn hqm2_small_committee_timings() {
@@ -606,6 +612,25 @@ fn hqm2_small_committee_timings() {
             .iter_mut()
             .map(|k| k.sign_stateful_for_unit_test(msg, 0).unwrap())
             .collect();
+        let raw_bytes: usize = sigs.iter().map(|s| s.to_bytes().len()).sum();
+        let check = |keys: &[ValidatorPublicKey], signatures: &[ValidatorSignature]| {
+            for _ in 0..40 {
+                for (pk, sig) in keys.iter().zip(signatures) {
+                    assert!(crate::verify_individual_signature(pk, msg, sig));
+                }
+            }
+        };
+        let start = std::time::Instant::now();
+        check(&pks, &sigs);
+        let raw_ms = start.elapsed().as_secs_f64() * 1000.0 / 40.0;
+        let start = std::time::Instant::now();
+        std::thread::scope(|scope| {
+            let chunk = n.div_ceil(2);
+            for (keys, signatures) in pks.chunks(chunk).zip(sigs.chunks(chunk)) {
+                scope.spawn(move || check(keys, signatures));
+            }
+        });
+        let raw_two_ms = start.elapsed().as_secs_f64() * 1000.0 / 40.0;
         let bitmap =
             SignerBitmap::from_active_indices(n as u32, &(0..n).collect::<Vec<_>>()).unwrap();
         let start = std::time::Instant::now();
@@ -615,20 +640,26 @@ fn hqm2_small_committee_timings() {
         let prove = start.elapsed();
         let bytes = proof.to_bytes();
         let start = std::time::Instant::now();
-        assert!(verify_hem_quintic_128(
-            HemQuinticProfile::TurboShake400,
-            &pks,
-            &mode,
-            &proof
-        ));
-        let verify = start.elapsed();
+        let verify = |p: &HemQuinticProof| {
+            verify_hem_quintic_128(HemQuinticProfile::TurboShake400, &pks, &mode, p)
+        };
+        for _ in 0..20 {
+            assert!(verify(&proof));
+        }
+        let verify_ms = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        let start = std::time::Instant::now();
+        for _ in 0..20 {
+            assert!(verify(&HemQuinticProof::from_bytes(&bytes).unwrap()));
+        }
+        let parse_verify_ms = start.elapsed().as_secs_f64() * 1000.0 / 20.0;
         let digest = crate::sponge::cshake256_32(b"QSAG.TEST.HQM2_SMALL_COMMITTEE", &bytes);
         let digest_hex: alloc::string::String =
             digest.iter().map(|b| std::format!("{b:02x}")).collect();
         std::println!(
-            "signers={n} prove_ms={:.3} verify_ms={:.3} bytes={} digest={digest_hex}",
+            "signers={n} prove_ms={:.3} verify_ms={verify_ms:.3} bytes={} digest={digest_hex} \
+             parse_verify_ms={parse_verify_ms:.3} raw_bytes={raw_bytes} \
+             raw_ms={raw_ms:.3} raw_two_ms={raw_two_ms:.3}",
             prove.as_secs_f64() * 1000.0,
-            verify.as_secs_f64() * 1000.0,
             bytes.len(),
         );
     }

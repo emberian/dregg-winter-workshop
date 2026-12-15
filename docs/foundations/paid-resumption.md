@@ -22,13 +22,23 @@ counts alone give no wall-clock deadline.
 ### When a reservation becomes a claim
 
 For delegation to independent payees, [the manual, chapter 12](../manual/ch12-qsag-custody-and-credentials.typ#L472)
-already describes a funded design. QSAG's [`TabEscrowState`](../../qsag/crates/qsag-cred/src/tab.rs#L3098)
+describes interval accounting over an assumed budget. QSAG's [`TabEscrowState`](../../qsag/crates/qsag-cred/src/tab.rs#L3098)
 registers disjoint intervals for allowances and sub-tabs. It records the
 highest valid voucher per allowance. A cooperative close or a two-phase
 expiry reclaim determines the payout and releases slack. The registry is
 append-only, so closing an allowance never makes its old interval reusable.
 [The Lean model](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1156) proves
 `escrow_registry_never_overcommits` and [payee protection within grace](../../qsag/lean/Qsag/Cred/TabAllowance.lean#L1434).
+
+In the [credential benchmark](../../panzk/crates/panzk-zkvm/tests/uniform_blind_vc_bench.rs#L266),
+the folded capability authorizes a Bushel debit of 350. That call supplies
+neither a PayWord preimage nor the QSAG escrow registry. For funded
+multi-payee operation, test a reservation against the existing
+[UserVault and PayChannel](../../identity/crates/dregg-tab/src/vault.rs)
+and [program custody](../../dreggference/crates/dreggference-program/src/pay_channel.rs)
+before adding any new funds ledger. The channel uses a Merkle segment
+per payee and recycles unspent money after closing. QSAG's registered
+intervals are permanent within that escrow.
 
 The Dreggference payer below handles one worker and does not register these
 intervals. Sharing a tick format does not give it QSAG's settlement rules.

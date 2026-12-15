@@ -4851,6 +4851,48 @@ mod tests {
     }
 
     #[test]
+    fn tab_sibling_reclaim_after_restart_preserves_voucher_and_interval() {
+        let mut issuer = TabSigner::mldsa44([1; 32]);
+        let a = TabSigner::mldsa44([2; 32]).party_id();
+        let b = TabSigner::mldsa44([3; 32]).party_id();
+        let (mut tab, mut escrow) = open(&issuer, 100, 0, 100);
+        escrow.advance_era(1).unwrap();
+        let (_, first) = grant_registered(&mut tab, &mut escrow, &mut issuer, [4; 32], make_scope(a, 10, 6, 80), 5, 5);
+        let mut before_b = tab.clone();
+        let (mut payer, second) =
+            grant_registered(&mut tab, &mut escrow, &mut issuer, [6; 32], make_scope(b, 10, 4, 30), 5, 7);
+        assert_eq!((first.allowance.budget_offset, second.allowance.budget_offset), (0, 60));
+        let id = second.allowance.allowance_id;
+        let mut payee = verifier(&second, &b, &escrow);
+        payee.verify_tick(&payer.issue_tick(3).unwrap(), &req(RES), 2).unwrap();
+        let voucher = payee.current_voucher();
+
+        // The caller stopped waiting. B still holds a claim on its registered interval.
+        escrow.advance_era(35).unwrap();
+        assert_eq!(escrow.initiate_expiry_reclaim(&id), Err(TabError::ExpiryGraceNotElapsed));
+        escrow.advance_era(36).unwrap();
+        assert_eq!(escrow.initiate_expiry_reclaim(&id), Ok(37));
+        let mut escrow = TabEscrowState::from_wire(&escrow.to_wire()).unwrap();
+        assert_eq!(escrow.locked_budget(), Ok(100));
+        assert_eq!(escrow.finalize_expiry_reclaim(&id), Err(TabError::ChallengeWindowOpen));
+        assert_eq!(escrow.settle_payee_voucher(&voucher), Ok(3));
+        assert_eq!(escrow.settle_payee_voucher(&voucher), Ok(3));
+        escrow.advance_era(37).unwrap();
+        let settled = escrow.finalize_expiry_reclaim(&id).unwrap();
+        assert_eq!((settled.payout, settled.slack_reclaimed), (30, 10));
+        assert_eq!(escrow.locked_budget(), Ok(60));
+
+        // Released slack cannot be reissued from a stale issuer snapshot.
+        let replacement = before_b
+            .grant_allowance(&mut issuer, [8; 32], make_scope(b, 10, 1, 80), 5, [9; 32], 37)
+            .unwrap();
+        assert_eq!(escrow.register_allowance(&replacement), Err(TabError::BudgetPartitionOverlap));
+        before_b.sync_capacity(&escrow).unwrap();
+        assert_eq!(before_b.available_budget(), 0);
+        escrow.check_invariants().unwrap();
+    }
+
+    #[test]
     fn tab_sibling_double_grant_refused_by_partition_and_slashed() {
         let mut coord = TabSigner::mldsa44([0xA1; 32]);
         let p1 = TabSigner::mldsa44([0xA2; 32]);

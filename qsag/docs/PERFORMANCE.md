@@ -34,10 +34,12 @@ cargo run --locked --release -p qsag-agg --example mock_ethereum_beam
 
 Measured on `2026-12-01` (runtime AVX2/AVX-512/NEON SIMD 12-round TurboSHAKE256 + 24-round cSHAKE256, zero-copy verification) on an idle `Intel Core i9-12900` (16 P-threads + 8 E-threads, 24 hardware threads, `Linux x86_64`, `rustc 1.99.1`, canonical `--release` profile, `24 GiB` memory limit, host load average `3.77 -> 4.27` during `mock_ethereum_beam`, zero competing CPU workloads). Both Beam hierarchy workloads verify well under the `8.0 ms` multi-core target (`4.02 ms` and `3.57 ms`; an earlier quiet-host run at `load 1.89` measured `4.13 ms` and `3.22 ms`; `3-of-4 BftShamirJorts` DVT signing ran in `0.87 ms`, `4,172 B`). Timings exclude key generation and signing.
 
-| Beam workload (`TurboShake400`) | Shards | Signers | Hierarchy wire (B) | vs ML-DSA-44 (×) | Subnet 0 prove (ms) | Joint prove (ms) | Verify, all workers (ms) | Verify, one worker (ms) |
+Both hierarchies are larger than the raw ML-DSA-44 signatures for the same signer count. The numerator includes every regional proof. The denominator counts one 2,420-byte signature per active signer, excluding keys, policy and framing. All members sign in these fixtures, giving 309,760 bytes for 128 signers and 43,560 bytes for 18. This compares payload sizes only.
+
+| Beam workload (`TurboShake400`) | Shards | Signers | Hierarchy wire (B) | Hierarchy bytes / raw ML-DSA-44 bytes | Subnet 0 prove (ms) | Joint prove (ms) | Verify, all workers (ms) | Verify, one worker (ms) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4 × 32 Jorts | 4 | 128 | 2,072,874 | 0.15 | 7,348.5 | 27,678.1 | **4.02** | 16.93 |
-| 16 Jorts + 2 Corduroy | 2 | 18 | 978,020 | 0.04 | 3,630.0 | 10,724.3 | **3.57** | 9.12 |
+| 4 × 32 Jorts | 4 | 128 | 2,072,874 | 6.69× | 7,348.5 | 27,678.1 | **4.02** | 16.93 |
+| 16 Jorts + 2 Corduroy | 2 | 18 | 978,020 | 22.45× | 3,630.0 | 10,724.3 | **3.57** | 9.12 |
 
 ```sh
 cargo run --locked --release -p qsag-agg --example mock_ethereum_beam

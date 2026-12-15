@@ -237,11 +237,12 @@ fn run_beam_hierarchy_bench(label: &str, subnet_specs: &[(u64, AggSigProfile, us
     let (gas_2028, gas_7623) = evm_calldata_gas(&wire);
     let mldsa_raw = total_signers * ML_DSA_44_SIG_BYTES;
     println!(
-        "[{label}] signers={total_signers} wire={} B ({:.2}x vs ML-DSA-44) gas_2028={gas_2028} gas_7623={gas_7623} \
+        "[{label}] signers={total_signers} wire={} B raw_mldsa44={mldsa_raw} B wire_over_raw_mldsa44={:.2}x \
+         gas_2028={gas_2028} gas_7623={gas_7623} \
          sub0_prove={sub_prove_ms:.1} ms joint_prove={joint_prove_ms:.1} ms (slot={BEAM_SLOT_BUDGET_MS:.0} ms) \
          verify_mc={verify_mc_ms:.2} ms verify_1c={verify_1c_ms:.2} ms (target={BEAM_VERIFY_TARGET_MS:.1} ms)",
         wire.len(),
-        mldsa_raw as f64 / wire.len() as f64,
+        wire.len() as f64 / mldsa_raw as f64,
     );
 }
 
