@@ -104,6 +104,18 @@ private def ext : EvmFn := { name := "_row_ext", body := seqList [partials, comb
 def fns :=
   ((BinPcsTerminal.prog.fns.set! fnClmul2 clmul).set! fnRed red).set! fnExtMul ext
 
+-- The inlined product is cheaper than a call per packed pair, even
+-- with per-term reduction. Keep the five reduced sums in mMSG. The
+-- caller owns the operands mEA and mEB and may retain mCLAIM throughout.
+def dotInit : EvmStmt := seqList ((List.range 5).map fun i => put (mMSG+32*i) (c 0))
+
+def dotTerm : EvmStmt := seqList [
+  .callFn fnExtMul,
+  seqList ((List.range 5).map fun i =>
+    put (mMSG+32*i) (eXor (ld (mMSG+32*i)) (ld (mER+32*i))))]
+
+def dotFinish : EvmStmt := mcopy (c mER) (c mMSG) (c 160)
+
 theorem mask4_class_sizes : ∀ i, i < 4 →
     ((List.range 64).filter (fun j => 4 ≤ j && j % 4 == i)).length = 15 := by
   intro i hi
