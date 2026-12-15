@@ -31,7 +31,11 @@ fn main() {
         let params = if row_control {
             use dsig_lattice_pcs::ring71::SecurityTier;
             println!("Standard128 dense bit capacity control");
-            AkitaParams::setup_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
+            if std::env::args().any(|s| s == "--norm1") {
+                AkitaParams::setup_norm1_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
+            } else {
+                AkitaParams::setup_for_tier(log_n, SecurityTier::Standard128, [0x42; 32])
+            }
         } else {
             AkitaParams::setup(log_n, [0x42; 32])
         }.unwrap();
@@ -86,7 +90,10 @@ fn main() {
         );
 
         if row_control {
-            println!("Proof body: {} bytes", pf_b.wire_bytes());
+            report_bit_wire(&params, &pf_b);
+            if std::env::args().any(|s| s == "--norm1") {
+                estimate_hidden_linear();
+            }
             continue;
         }
         // 3. General `Fp61` (`6` balanced base-`2^11` limbs).
@@ -110,5 +117,73 @@ fn main() {
                 log_n, "General Fp61(6L)", pf_f.wire_bytes() as f64 / 1024.0, setup_ms, com_fp_ms, prv_fp_ms, vfy_fp_ms
             );
         }
+    }
+}
+
+fn report_bit_wire(params: &AkitaParams, proof: &dsig_lattice_pcs::prover::AkitaProof) {
+    use dsig_field::ext5::EXT_BYTES;
+    use dsig_lattice_pcs::outer_lab::{HCommitMsg, TCommitMsg};
+    use dsig_lattice_pcs::ring71::RING71_WIRE_BYTES as R;
+
+    let s = &params.shape;
+    println!("{} rows × {} rings, {} leaf limbs, root {} B (separate)",
+        s.m_rows, s.n_col, s.leaf_limbs, params.commit_wire_bytes());
+    let fields = [
+        ("tag", 1),
+        ("weight", proof.weight.unwrap().to_le_bytes().len()),
+        ("FastBool", proof.fastbool_proj.as_ref().unwrap().to_bytes().len()),
+        ("sumcheck + final", proof.sumcheck_msgs.wire_bytes() + EXT_BYTES),
+        ("row evaluations", proof.row_evals.len() * EXT_BYTES),
+        ("u_v", proof.u_v.len() * R),
+        ("row nonce", 1),
+    ];
+    let mut total = 0;
+    for (label, bytes) in fields {
+        println!("{label}: {bytes} B");
+        total += bytes;
+    }
+    let plan = params.lab_for(ColumnKind::Bit).0;
+    println!("OuterLab (bytes): n_in arity t projection traces h nonce");
+    for (r, p) in proof.outer_lab.rounds.iter().zip(&plan.rounds) {
+        let t = R * match &r.t_msg {
+            TCommitMsg::Outer(c) => c.len(),
+            TCommitMsg::Direct(cs) => cs.iter().map(Vec::len).sum(),
+        };
+        let h = R * match &r.h_msg {
+            HCommitMsg::Outer(c) => c.len(),
+            HCommitMsg::Direct(hs) => hs.len(),
+        };
+        let projection = r.jl.projection.len();
+        let traces = r.jl.trace_elems.len() * R;
+        println!("{} {} {t} {projection} {traces} {h} 1", p.n_in, p.arity);
+        total += t + projection + traces + h + 1;
+    }
+    let z = proof.outer_lab.final_witness.len();
+    println!("Final witness: {z} B");
+    total += z;
+    assert_eq!(total, proof.to_bytes().len());
+    assert_eq!(total, proof.wire_bytes());
+    println!("Proof body: {total} bytes");
+}
+
+// A separate sizing exercise. LnpSegment.inf describes the honest witness.
+// LNP-Lite alone does not enforce caller bitness or a prior data commitment.
+fn estimate_hidden_linear() {
+    use dsig_lattice_pcs::lnp_lite::{LnpLiteShape, LnpSegment};
+    use dsig_lattice_pcs::ring71::SecurityTier;
+
+    const WORDS: usize = 9_130;
+    const CARRY_BITS: usize = 320 * 19;
+    let segments = [
+        LnpSegment { rings: WORDS, inf: 1 },
+        LnpSegment { rings: CARRY_BITS / 64, inf: 1 },
+    ];
+    let bound_sq = (WORDS * 64 + CARRY_BITS) as u128;
+    match LnpLiteShape::new(SecurityTier::Standard128, &segments, bound_sq) {
+        Some(shape) => println!(
+            "Separate LNP-Lite linear estimate (no caller bit check): {} rings, {} tail rings, {} B",
+            WORDS + CARRY_BITS / 64, shape.tail_plan.n0, shape.estimate_bytes()
+        ),
+        None => println!("No Standard128 LNP-Lite shape for the linear estimate"),
     }
 }

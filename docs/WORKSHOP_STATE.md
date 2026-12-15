@@ -2,6 +2,10 @@
 
 Price a complete useful operation. For Dreggnet count client, prover, validator and recovery work. For Ethereum and Solana count all bytes and transactions through acceptance. [Design map](foundations/proof-design-map.md) · [System atlas](map/MAP.md)
 
+## Full-strength synthesis
+
+[Swarm findings and checked budgets](notes/long-horizon.md). Two smaller domains meet the conditional 148-bit row budget. The scalar replay and 320 parity equations share a physical table. The full hiding proof is still open. Keep the ordinary spend small and compare prepaid local order settlement with optional general VM policies.
+
 ## Private trading and reusable settlement
 
 * [Ethereum benchmarks](../dreggference/evm/COMPARISON.md). Price a transfer (4,456,311 gas reference) and an atomic two-leg RFQ (8,790,619 gas) separately. Require independent witnesses, bound terms and expiry, both payouts recoverable and spendable, and no partial debit on failure. Count all transactions. Neither row has a complete DreggFi receipt yet.
