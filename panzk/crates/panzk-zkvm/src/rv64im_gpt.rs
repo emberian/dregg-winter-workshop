@@ -26,10 +26,9 @@ use dsig_slab::twist::{
 use dsig_slab::zk::ZkPcsMode;
 use dsig_twist::{Init, Op as TwistOp, TwistError, TwistParams, TwistWitness, UmemRoot};
 
-use crate::DOM_DRGLINK_A;
-use crate::DOM_DRGLINK_B;
+use crate::ts12;
 use crate::sem_vm::{
-    HashSpongeKind, SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement,
+    SemExecution, SemOutcome, SemVmError, SemVmProgram, SemVmStatement,
     SemVmZkProof,
 };
 use crate::zolean::{
@@ -82,33 +81,12 @@ const SEED_DOM_ZOLEAN: &[u8] = b"panzk-zkvm/rv64im_gpt/zolean/v1";
 
 static PINNED_RV64IM_GPT_PROGRAM: OnceLock<SemVmProgram> = OnceLock::new();
 
-#[inline]
-fn ts12(inputs: [u64; 8]) -> [u64; 4] {
-    HashSpongeKind::TurboShake12.hash64(inputs)
-}
-
 fn os_fresh_seed(domain: &[u8], caller_entropy: [u8; 32]) -> Result<[u8; 32], Rv64GptError> {
     crate::fresh_zk_seed(domain, caller_entropy)
         .map_err(|e| Rv64GptError::EntropyUnavailable(e.to_string()))
 }
 
-#[inline]
-pub fn words_to_digest48(words: [u64; 6]) -> BinDigest {
-    let mut out = [0u8; BIN_DIGEST_BYTES];
-    for (i, w) in words.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&w.to_le_bytes());
-    }
-    out
-}
-
-#[inline]
-pub fn digest48_to_words(d: &BinDigest) -> [u64; 6] {
-    let mut out = [0u64; 6];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u64::from_le_bytes(d[i * 8..(i + 1) * 8].try_into().unwrap());
-    }
-    out
-}
+pub use dsig_field::drglink::{digest48_to_words, words_to_digest48};
 
 /// Errors produced by `RV64IM + GptCNode + Mmap` loading, execution, proving, or verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -641,34 +619,8 @@ pub fn load_rv64_mini_elf64(elf: &[u8]) -> Result<ParsedRv64Elf, Rv64GptError> {
 // 3. `DRGLINK/BUS/v1` 48-Byte Commitments, `.zolean` Proof-Object Bridge, & Native Portal Eval
 // =================================================================================================
 
-/// Compute salted 48-byte `DRGLINK/BUS/v1` commitment matching Lean `rv64BusCommit48` and
-/// `ZoleanBusWitness::commit48` bit-for-bit.
-pub fn rv64_bus_commit48(schema: u64, payload: [u64; 4], salt: [u64; 4]) -> BinDigest {
-    let sh = ts12([
-        DOM_DRGLINK_A,
-        DOM_DRGLINK_B,
-        schema,
-        salt[0],
-        salt[1],
-        salt[2],
-        salt[3],
-        6,
-    ]);
-    let c_lo = ts12([
-        sh[0], sh[1], sh[2], sh[3], payload[0], payload[1], payload[2], payload[3],
-    ]);
-    let c_hi = ts12([
-        DOM_DRGLINK_A ^ 1,
-        schema,
-        payload[0] ^ salt[0],
-        payload[1] ^ salt[1],
-        payload[2] ^ salt[2],
-        payload[3] ^ salt[3],
-        c_lo[0],
-        c_lo[1],
-    ]);
-    words_to_digest48([c_lo[0], c_lo[1], c_lo[2], c_lo[3], c_hi[0], c_hi[1]])
-}
+/// Same port as Lean `rv64BusCommit48` and `ZoleanBusWitness::commit48`.
+pub use crate::drglink_bus_commit48 as rv64_bus_commit48;
 
 /// Compute 48-byte `objDigest48` + 256-bit `dLo` over an 8-word zero-copy `MmapVerifiedProofData` frame.
 pub fn mmap_obj_digest48(words8: &[u64; 8]) -> ([u64; 4], BinDigest) {

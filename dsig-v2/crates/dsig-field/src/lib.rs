@@ -19,6 +19,7 @@ extern crate alloc;
 pub mod binmerkle;
 #[cfg(feature = "alloc")]
 pub mod dcbor;
+pub mod drglink;
 pub mod duplex;
 pub mod ext5;
 pub mod field;

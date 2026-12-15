@@ -1028,7 +1028,9 @@ fn extract_witness_with_bound(
     })
 }
 
-/// Compute canonical 48-byte `DRGLINK/BUS/v1` salted payload commitment
+/// Delivery envelope for arbitrary bytes. Its payload digest and byte-stream
+/// encoding differ from the three-block word commitment in
+/// `dsig_field::drglink::drglink_bus_commit48`. Preserve this wire format:
 /// `TurboSHAKE256("DRGLINK/BUS/v1" || bus_schema || payload_digest32 || bus_salt)[0..48]`.
 pub fn compute_drglink_bus_commit48(
     bus_schema: &[u8; 8],

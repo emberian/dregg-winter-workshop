@@ -85,19 +85,7 @@ pub mod zktls_oracle;
 pub mod zolean;
 pub mod zolean_export;
 
-/// Canonical `DRGLINK/BUS/v1` first domain word (`"DRGLINK/"` little-endian), matching
-/// `PanZk.ZkLean.SemVmBook` bit-for-bit.
-pub const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244;
-/// Canonical `DRGLINK/BUS/v1` second domain word (`"BUS/v1\0\0"` little-endian), matching
-/// `PanZk.ZkLean.SemVmBook` bit-for-bit.
-pub const DOM_DRGLINK_B: u64 = 0x0000_3176_2F53_5542;
-
-/// Single-block 64-byte `TurboShake12` sponge evaluation (`8` input words -> `4` digest words),
-/// shared across `.zolean`, `eqsat_cfg`, `defeasible_intent`, and `DRGLINK/BUS/v1` helpers.
-#[inline]
-pub fn ts12(inputs: [u64; 8]) -> [u64; 4] {
-    sem_vm::HashSpongeKind::TurboShake12.hash64(inputs)
-}
+pub use dsig_field::drglink::{DOM_DRGLINK_A, DOM_DRGLINK_B, drglink_bus_commit48, ts12_words as ts12};
 
 /// Salted 256-bit `DRGLINK/BUS/v1` 2-call `TurboShake12` commitment matching Lean
 /// `PanZk.ZkLean.SemVmBook.busPortCommit256` bit-for-bit.
@@ -123,47 +111,6 @@ pub fn bus_port_commit_256(schema: u64, payload: [u64; 4], salt: [u64; 4]) -> [u
         payload[2],
         payload[3],
     ])
-}
-
-/// Salted 384-bit (`48 B` [`dsig_binfield::BinDigest`]) `DRGLINK/BUS/v1` commitment matching
-/// `.zolean` `ZoleanBusWitness::commit48` and `PanZk.ZkLean.SemVmBook` bit-for-bit.
-#[inline]
-pub fn drglink_bus_commit48(
-    schema: u64,
-    payload: [u64; 4],
-    salt: [u64; 4],
-) -> dsig_binfield::BinDigest {
-    let sh = ts12([
-        DOM_DRGLINK_A,
-        DOM_DRGLINK_B,
-        schema,
-        salt[0],
-        salt[1],
-        salt[2],
-        salt[3],
-        6,
-    ]);
-    let c_lo = ts12([
-        sh[0],
-        sh[1],
-        sh[2],
-        sh[3],
-        payload[0],
-        payload[1],
-        payload[2],
-        payload[3],
-    ]);
-    let c_hi = ts12([
-        DOM_DRGLINK_A ^ 1,
-        schema,
-        payload[0] ^ salt[0],
-        payload[1] ^ salt[1],
-        payload[2] ^ salt[2],
-        payload[3] ^ salt[3],
-        c_lo[0],
-        c_lo[1],
-    ]);
-    zolean::words_to_digest48([c_lo[0], c_lo[1], c_lo[2], c_lo[3], c_hi[0], c_hi[1]])
 }
 
 /// Injective domain-separated lift of an in-circuit 256-bit `DRGLINK/BUS/v1` `settled_root`

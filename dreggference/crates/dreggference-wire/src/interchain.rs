@@ -8,7 +8,7 @@
 #[cfg(feature = "alloc")]
 use alloc::collections::{BTreeMap, BTreeSet};
 
-use dsig_field::keccak::{keccak_p12, State};
+pub use dsig_field::drglink::{drglink_bus_commit48, ts12_words, DOM_DRGLINK_A, DOM_DRGLINK_B};
 
 use crate::anon_pool::keccak256_hash;
 use crate::pool5::pool5_scope;
@@ -18,11 +18,6 @@ pub const INTERCHAIN_NATIVE_ASSET: [u8; 32] = [0u8; 32];
 
 /// Pure-Keccak 4-ary EVM shielded note tree depth of `DreggFiVault` (`4^16 = 2^32` notes).
 pub const EVM_QUAD_DEPTH: usize = 16;
-
-/// Canonical `DRGLINK/BUS/v1` first domain word (`"DRGLINK/"` LE), matching `panzk_zkvm::DOM_DRGLINK_A`.
-pub const DOM_DRGLINK_A: u64 = 0x2F4B_4E49_4C47_5244;
-/// Canonical `DRGLINK/BUS/v1` second domain word (`"BUS/v1\0\0"` LE), matching `panzk_zkvm::DOM_DRGLINK_B`.
-pub const DOM_DRGLINK_B: u64 = 0x0000_3176_2F53_5542;
 
 /// Domain separators matching `DreggFiTypes.sol` byte-for-byte.
 pub const EVM_POOL_SCOPE_DOMAIN: &[u8] = crate::pool5_joinsplit_evm::EVM_SCOPE_TAG;
@@ -280,63 +275,6 @@ impl EvmLocalCoReceiptTerms {
 // -------------------------------------------------------------------------------------------------
 // Canonical `DRGLINK/BUS/v1` `commit48` Bridge (Bit-Exact Parity with `panzk-zkvm` / Lean SemVmBook)
 // -------------------------------------------------------------------------------------------------
-
-/// Single-block 64-byte `TurboShake12` sponge (`domain = 0x1F`, `rounds = 12`), bit-identical to
-/// `panzk_zkvm::ts12`.
-#[inline]
-pub fn ts12_words(inputs: [u64; 8]) -> [u64; 4] {
-    let mut st: State = [0u64; 25];
-    st[..8].copy_from_slice(&inputs);
-    st[8] = 0x1F;
-    st[16] = 1u64 << 63;
-    keccak_p12(&mut st);
-    [st[0], st[1], st[2], st[3]]
-}
-
-#[inline]
-fn words_to_digest48(words: [u64; 6]) -> [u8; 48] {
-    let mut out = [0u8; 48];
-    for i in 0..6 {
-        out[8 * i..8 * i + 8].copy_from_slice(&words[i].to_le_bytes());
-    }
-    out
-}
-
-/// Salted 384-bit (`48 B`) `DRGLINK/BUS/v1` commitment, bit-identical to
-/// `panzk_zkvm::drglink_bus_commit48` and `PanZk.ZkLean.SemVmBook`!
-pub fn drglink_bus_commit48(schema: u64, payload: [u64; 4], salt: [u64; 4]) -> [u8; 48] {
-    let sh = ts12_words([
-        DOM_DRGLINK_A,
-        DOM_DRGLINK_B,
-        schema,
-        salt[0],
-        salt[1],
-        salt[2],
-        salt[3],
-        6,
-    ]);
-    let c_lo = ts12_words([
-        sh[0],
-        sh[1],
-        sh[2],
-        sh[3],
-        payload[0],
-        payload[1],
-        payload[2],
-        payload[3],
-    ]);
-    let c_hi = ts12_words([
-        DOM_DRGLINK_A ^ 1,
-        schema,
-        payload[0] ^ salt[0],
-        payload[1] ^ salt[1],
-        payload[2] ^ salt[2],
-        payload[3] ^ salt[3],
-        c_lo[0],
-        c_lo[1],
-    ]);
-    words_to_digest48([c_lo[0], c_lo[1], c_lo[2], c_lo[3], c_hi[0], c_hi[1]])
-}
 
 /// Split a `48 B` `DRGLINK/BUS/v1` commitment into `(lo32, hi16)` for Solidity calldata.
 pub fn split_commit48(c: &[u8; 48]) -> ([u8; 32], [u8; 16]) {
