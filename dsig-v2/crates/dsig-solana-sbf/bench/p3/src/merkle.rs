@@ -13,12 +13,9 @@ const MAX: usize = 43;
 /// Frame = root || original rows || BE32 draws || PrunedMerklePaths.
 #[inline(never)]
 pub fn run(ix: &[u8], account: &[u8]) -> ProgramResult {
-    let (_, count, width): (u32, usize, usize) = match ix {
-        [0] => (18, 43, 128),
-        [1] => (16, 31, 384),
-        [2] => (15, 22, 384),
-        _ => return Err(BAD),
-    };
+    let (_, count, width) = *crate::SHAPE
+        .get((*ix.first().ok_or(BAD)?) as usize)
+        .ok_or(BAD)?;
     let (root, body) = account.split_first_chunk::<32>().ok_or(BAD)?;
     let (rows, rest) = body.split_at_checked(count * width).ok_or(BAD)?;
     let (draws, tape) = rest.split_at_checked(count * 4).ok_or(BAD)?;
@@ -48,12 +45,7 @@ pub fn verify(tree: u8, input: &Frame<'_>) -> ProgramResult {
         draws,
         mut tape,
     } = *input;
-    let (depth, count, width): (u32, usize, usize) = match tree {
-        0 => (18, 43, 128),
-        1 => (16, 31, 384),
-        2 => (15, 22, 384),
-        _ => return Err(BAD),
-    };
+    let (depth, count, width) = *crate::SHAPE.get((tree) as usize).ok_or(BAD)?;
     if rows.len() != count * width || draws.len() != count * 4 {
         return Err(BAD);
     }

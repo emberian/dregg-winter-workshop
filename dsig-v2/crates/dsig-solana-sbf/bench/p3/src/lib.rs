@@ -11,6 +11,16 @@ pinocchio::program_entrypoint!(process, 2);
 mod fold;
 mod merkle;
 
+#[cfg(feature = "rate8")]
+const SHAPE: [(u32, usize, usize); 3] = [(21, 27, 128), (19, 22, 384), (18, 17, 384)];
+#[cfg(not(feature = "rate8"))]
+const SHAPE: [(u32, usize, usize); 3] = [(18, 43, 128), (16, 31, 384), (15, 22, 384)];
+const N0: usize = SHAPE[0].1;
+const N1: usize = SHAPE[1].1;
+const N2: usize = SHAPE[2].1;
+const DRAWS: usize = 768 + 4 * (N0 + N1 + N2);
+const ROW_BYTES: usize = N0 * 128 + (N1 + N2) * 384;
+
 fn process(program: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     // Stage [writer, cursor, payload] with signed, contiguous writes.
     // The two isolated read-only kernels below use separate input frames.
@@ -53,8 +63,8 @@ fn process(program: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Progra
         let data = scratch.try_borrow()?;
         let oracle = reference.try_borrow()?;
         let rows = if *words == 1 { 3084 } else { 4620 };
-        let first = rows + 25856;
-        if data.len() < 36 + first || oracle.len() < 1152 {
+        let first = rows + ROW_BYTES;
+        if data.len() < 36 + first || oracle.len() < DRAWS {
             return Err(bad);
         }
         let wire = &data[36..];
@@ -69,8 +79,8 @@ fn process(program: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Progra
         for tree in *start..*end {
             let i = tree as usize;
             let root = [36, rows - 1504, rows - 1256][i];
-            let r = [rows, rows + 5504, rows + 17408, first];
-            let q = [768, 768 + 43 * 4, 768 + 74 * 4, 1152];
+            let r = [rows, rows + N0 * 128, rows + N0 * 128 + N1 * 384, first];
+            let q = [768, 768 + N0 * 4, 768 + (N0 + N1) * 4, DRAWS];
             let path = [first, second, third, wire.len()];
             let frame = merkle::Frame {
                 root: &wire[root..root + 32],
@@ -80,7 +90,7 @@ fn process(program: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Progra
             };
             merkle::verify(tree, &frame)?;
             fold::run(
-                &[tree, 0, [43, 31, 22][i]],
+                &[tree, 0, SHAPE[i].1 as u8],
                 &oracle,
                 Some((frame.rows, &wire[rows - 1008..rows - 240])),
             )?;

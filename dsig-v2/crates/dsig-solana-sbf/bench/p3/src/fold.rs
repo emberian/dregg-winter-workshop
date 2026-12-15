@@ -6,14 +6,15 @@ use dsig_solana_wire::{
 };
 use pinocchio::{ProgramResult, error::ProgramError};
 
-const FINAL: usize = 1152 + 43 * 128 + 53 * 384;
+use crate::{DRAWS, N0, N1, N2, ROW_BYTES, SHAPE};
+const FINAL: usize = DRAWS + ROW_BYTES;
 const FOLDS: usize = FINAL + 32 * 24;
-const POINTS: usize = FOLDS + 96 * 24;
-const TOTAL: usize = POINTS + 948 * 8;
+const POINTS: usize = FOLDS + (N0 + N1 + N2) * 24;
+const TOTAL: usize = POINTS + (13 * N0 + 9 * N1 + 5 * N2) * 8;
 
 // Native polynomial-basis Cantor vectors from p3_fold.cantor_basis().
-// W_j(domain(i)) = domain(i >> j). Three six-bit lookups suffice.
-const CANTOR: [u64; 18] = [
+// W_j(domain(i)) = domain(i >> j). Use one lookup per six bits.
+const CANTOR: [u64; 24] = [
     1,
     0x19c9369f278adc03,
     0xb848d14948d52b97,
@@ -32,11 +33,17 @@ const CANTOR: [u64; 18] = [
     0xa221e6bddc52370b,
     0x5a8a2150f1199d10,
     0xa646c4ced5ebfb52,
+    0xed78145bce5f13b5,
+    0x535abdf47e23045b,
+    0x1f495b2fc7c16f0c,
+    0,
+    0,
+    0, // indices are strictly below 2^21
 ];
-static SELECT: [[u64; 64]; 3] = {
-    let mut t = [[0; 64]; 3];
+static SELECT: [[u64; 64]; 4] = {
+    let mut t = [[0; 64]; 4];
     let mut k = 0;
-    while k < 3 {
+    while k < 4 {
         let mut i = 1usize;
         while i < 64 {
             t[k][i] = t[k][i & (i - 1)] ^ CANTOR[6 * k + i.trailing_zeros() as usize];
@@ -49,7 +56,12 @@ static SELECT: [[u64; 64]; 3] = {
 
 #[inline(always)]
 fn point(i: usize) -> u64 {
-    SELECT[0][i & 63] ^ SELECT[1][(i >> 6) & 63] ^ SELECT[2][(i >> 12) & 63]
+    let high = if cfg!(feature = "rate8") {
+        SELECT[3][(i >> 18) & 7]
+    } else {
+        0
+    };
+    high ^ SELECT[0][i & 63] ^ SELECT[1][(i >> 6) & 63] ^ SELECT[2][(i >> 12) & 63]
 }
 
 #[inline(always)]
@@ -90,7 +102,7 @@ fn fold(row: &[u8], coins: &[PreMulExt3; 4]) -> Ext3 {
 }
 
 // Final statement uses monomial coefficients, not the interpolation rule
-// above. The last tree has only 15 address bits, in the GF(2^16) subfield.
+// above. Both presets use at most 18 address bits in the final tree.
 #[inline(never)]
 fn evaluate(coeffs: &[Ext3; 32], idx: usize) -> Result<Ext3, ProgramError> {
     let mut v = *coeffs;
@@ -111,20 +123,12 @@ pub fn run(ix: &[u8], account: &[u8], staged: Option<(&[u8], &[u8])>) -> Program
     let &[tree, start, count] = ix else {
         return Err(ProgramError::InvalidInstructionData);
     };
-    let (n, first, depth, vars, p0, rows, width) = match tree {
-        0 => (43, 0, 18, 13, 0, 1152, 128),
-        1 => (31, 43, 16, 9, 43 * 13, 1152 + 43 * 128, 384),
-        2 => (
-            22,
-            74,
-            15,
-            5,
-            43 * 13 + 31 * 9,
-            1152 + 43 * 128 + 31 * 384,
-            384,
-        ),
-        _ => return Err(ProgramError::InvalidInstructionData),
-    };
+    let i = tree as usize;
+    let &(depth, n, width) = SHAPE.get(i).ok_or(ProgramError::InvalidInstructionData)?;
+    let first = [0, N0, N0 + N1][i];
+    let vars = [13, 9, 5][i];
+    let p0 = [0, 13 * N0, 13 * N0 + 9 * N1][i];
+    let rows = [DRAWS, DRAWS + 128 * N0, DRAWS + 128 * N0 + 384 * N1][i];
     let start = start as usize;
     let end = start + count as usize;
     if count == 0 || end > n {
