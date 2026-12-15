@@ -1,8 +1,8 @@
 //! Canonical persistent state of the `BushelHost` embedded in `spined`.
 //!
-//! The daemon wire cannot directly install agent/oracle registries or arbitrary method circuits.
-//! Those extensions fail encoding explicitly; every state the current daemon wire can reach has a
-//! strict encoding here. Derived hash chains and Merkle cells are rebuilt rather than trusted.
+//! V2 appends a nonempty agent table to the existing V1 payload, rebuilding its
+//! expiry index on load. Empty agent tables retain V1 for byte-stable checkpoints.
+//! Directly installed oracle, method and identity registries are still unsupported.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,12 +17,13 @@ use crate::spined::{
 };
 
 const MAGIC: &[u8; 8] = b"BUSHSNP1";
+const AGENT_MAGIC: &[u8; 8] = b"BUSHSNP2";
 
-fn count(out: &mut Vec<u8>, n: usize) {
+pub(super) fn count(out: &mut Vec<u8>, n: usize) {
     put_u64(out, n as u64);
 }
 
-fn get_count(d: &mut Dec<'_>, width: usize) -> Result<usize, SpinedError> {
+pub(super) fn get_count(d: &mut Dec<'_>, width: usize) -> Result<usize, SpinedError> {
     let n = usize::try_from(d.u64()?)
         .map_err(|_| SpinedError::Malformed("snapshot count does not fit usize"))?;
     if width == 0 || n > d.remaining() / width {
@@ -31,15 +32,15 @@ fn get_count(d: &mut Dec<'_>, width: usize) -> Result<usize, SpinedError> {
     Ok(n)
 }
 
-fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
+pub(super) fn put_blob(out: &mut Vec<u8>, bytes: &[u8]) {
     put_u64(out, bytes.len() as u64);
     out.extend_from_slice(bytes);
 }
 
-fn get_blob(d: &mut Dec<'_>) -> Result<Vec<u8>, SpinedError> {
+pub(super) fn get_blob<'a>(d: &mut Dec<'a>) -> Result<&'a [u8], SpinedError> {
     let n =
         usize::try_from(d.u64()?).map_err(|_| SpinedError::Malformed("snapshot blob length"))?;
-    Ok(d.take(n)?.to_vec())
+    d.take(n)
 }
 
 fn put_optional_u64(out: &mut Vec<u8>, value: Option<u64>) {
@@ -175,6 +176,7 @@ fn refusal_from_code(code: [u8; 2]) -> Option<Refusal> {
         [2, 2] => Refusal::Meta(MetaRefusal::LayoutIncompatible),
         [2, 3] => Refusal::Meta(MetaRefusal::MeasureNotReduced),
         [2, 4] => Refusal::Meta(MetaRefusal::GoodhartFeatureLoss),
+        [2, 5] => Refusal::Meta(MetaRefusal::PendingHandler),
         [3, 0] => Refusal::Register(RegisterRefusal::IdTaken),
         [3, 1] => Refusal::Register(RegisterRefusal::FloorRegression),
         [3, 2] => Refusal::Register(RegisterRefusal::VkNotTableDigest),
@@ -383,16 +385,18 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
     pub(crate) fn snapshot_bytes(&self) -> Result<Vec<u8>, SpinedError> {
         if !self.zktls_caveats.is_empty()
             || !self.zkml_caveats.is_empty()
+            || !self.pqtlsn_caveats.is_empty()
+            || !self.issuer_hooks.is_empty()
             || !self.method_circuits.is_empty()
-            || !self.agents.snapshot_is_empty()
             || self.content_addressed
             || self.identities != Default::default()
         {
             return Err(SpinedError::Unencodable(
-                "snapshot codec needs extending for a directly installed agent, oracle, method or identity registry",
+                "snapshot codec needs extending for a directly installed oracle, method, issuer hook or identity registry",
             ));
         }
-        let mut out = MAGIC.to_vec();
+        let include_agents = !self.agents.snapshot_is_empty();
+        let mut out = if include_agents { AGENT_MAGIC } else { MAGIC }.to_vec();
         out.extend_from_slice(&self.host_id);
         out.push(self.zk_profile.id());
         out.push(match self.zk_pcs_mode {
@@ -537,15 +541,20 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
         }
         put_blob(&mut out, &self.pay_vaults.snapshot_bytes());
         put_blob(&mut out, &self.op_bonds.snapshot_bytes());
+        if include_agents {
+            self.agents.put_snapshot(self, &mut out)?;
+        }
         Ok(out)
     }
 
     pub(crate) fn from_snapshot_bytes(base: &Self, bytes: &[u8]) -> Result<Self, SpinedError> {
         let mut d = Dec(bytes);
-        if d.take(8)? != MAGIC {
+        let magic = d.take(8)?;
+        if magic != MAGIC && magic != AGENT_MAGIC {
             return Err(SpinedError::Malformed("bushel snapshot magic"));
         }
         let mut out = base.clone();
+        out.agents = agent::AgentTable::default();
         out.host_id = d.arr()?;
         out.zk_profile = BinZkProfile::from_id(d.u8()?)
             .ok_or(SpinedError::Malformed("snapshot proof profile"))?;
@@ -606,7 +615,7 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
                 let profile = BinZkProfile::from_id(d.u8()?)
                     .ok_or(SpinedError::Malformed("membrane proof profile"))?;
                 let c_membrane = d.arr()?;
-                let vk = ResidualCircuitVk::from_wire_bytes(&get_blob(&mut d)?)
+                let vk = ResidualCircuitVk::from_wire_bytes(get_blob(&mut d)?)
                     .map_err(|_| SpinedError::Malformed("residual membrane verification key"))?;
                 Some(PinnedMembrane {
                     vk,
@@ -832,10 +841,13 @@ impl<A: CallAuthenticator + Clone, F: FloorChecker + Clone> BushelHost<A, F> {
             out.log.push(entry);
             out.heads.push(head);
         }
-        out.pay_vaults = VaultLedger::from_snapshot_bytes(&get_blob(&mut d)?)
+        out.pay_vaults = VaultLedger::from_snapshot_bytes(get_blob(&mut d)?)
             .ok_or(SpinedError::Malformed("vault ledger snapshot"))?;
-        out.op_bonds = BondLedger::from_snapshot_bytes(&get_blob(&mut d)?)
+        out.op_bonds = BondLedger::from_snapshot_bytes(get_blob(&mut d)?)
             .ok_or(SpinedError::Malformed("bond ledger snapshot"))?;
+        if magic == AGENT_MAGIC {
+            out.agents = agent::AgentTable::read_snapshot(&out, &mut d)?;
+        }
         d.end()?;
         if out.pay_vaults.settle_dom() != out.host_id || !out.verify_log() {
             return Err(SpinedError::Malformed(
