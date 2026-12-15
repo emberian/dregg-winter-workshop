@@ -1,0 +1,82 @@
+# Reconstructing the quadratic part of a Ring71 fold
+
+The [heterogeneous MPF1 prover](../../dsig-v2/crates/dsig-lattice-pcs/src/micro_payment_fold.rs)
+has a large, redundant message. Each of K witnesses has a linear claim with
+a different public vector. Folding both vectors and witnesses produces
+a symmetric cross term for each pair. At 534 bytes per ring element, the
+2,016 terms for 64 witnesses cost 1,076,544 bytes. The verifier already
+knows all the linear maps and their Ajtai commitments. How much can it
+reconstruct?
+
+## Measured proof bodies
+
+The [experiment](../../dsig-v2/crates/dsig-compress/examples/lattice_cross.rs)
+uses the existing Standard128 plan, 16 Ring71 elements per witness and
+coefficients in [−4,4]. The affine fixture uses distinct lanes U + i V.
+The random fixture uses independently sampled lanes. The last two rows
+encode the **same proof**.
+
+| K | Lanes | Anchor rows | Cross terms sent | MPF1 bytes | With reconstruction | Decode |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 16 | Affine | 2 | 31 | 105,229 | 57,703 | 1 ms |
+| 64 | Affine | 2 | 127 | 1,209,701 | 200,975 | 5 ms |
+| 64 | Random | 17 | 952 | 1,209,667 | 641,491 | 236 ms |
+| 64 | Random using the commitment | 11 | 649 | 1,209,667 | 479,689 | 254 ms |
+
+Native decode times are single runs and exclude ordinary verification.
+The decoder rebuilds the MPF1 proof byte for byte, verifies it and checks
+the next transcript challenge. A shortened cross block fails decoding and
+a changed entry fails verification. To reproduce from the workspace root, run
+
+```sh
+DSIG_THREADS=3 cargo run --offline --locked --profile test -j2 -p dsig-compress --example lattice_cross
+```
+
+## Why a commitment pays twice
+
+Let W contain the witnesses as rows. Let L hold the public linear forms
+after adding the same Johnson–Lindenstrauss correction to every row.
+The verifier has T = W Aᵀ, where A is the public Ajtai matrix. MPF1 sends
+the strict upper triangle of H = L Wᵀ + W Lᵀ.
+
+Choose b anchor rows B. Solve L = C L[B,:] + M A with C[B,:] = I,
+M[B,:] = 0 and every row of C summing to one. The last condition lets
+the decoder work directly on the original lanes, since the common
+correction cancels. For a generic 16-element lane and six independent
+rows of A there are only ten remaining dimensions, hence eleven affine
+anchors. The verifier can compute M Tᵀ + T Mᵀ from public inputs.
+Subtract it from the observed entries of H to obtain entries of G.
+
+With P selecting B, (I − C P)(L − M A) = 0. Consequently
+
+    (I − C P) G (I − C P)ᵀ = 0
+    G = C G[B,:] + G[:,B] Cᵀ − C G[B,B] Cᵀ.
+
+Sending the b anchor rows without diagonals leaves b unknowns. Each
+extra off-diagonal observation (i,j) gives one linear equation with
+coefficients C[i,a] C[j,a] in those missing diagonals. Solve that small
+system, reconstruct the remaining entries and add the known terms back.
+This sends b K − b(b−1)/2 ring elements. On this fixture the first b
+rows and the next b edges from row b give invertible systems. Check the
+ranks and use ordinary MPF1 when the chosen samples fail. A shared lane
+already has its own mode with zero cross terms.
+
+## Where this belongs
+
+The example treats b and the reconstruction mode as fixed by the application.
+The figures exclude statement, setup and transport framing. The 64 random
+lanes alone would add 546,816 bytes if sent as canonical Ring71 vectors.
+The 64 six-ring commitments cost another 205,056 bytes if sent fresh.
+Deriving lanes from public context and reusing already available commitments
+matter. Recovery uses the original commitments and the same single proof,
+without requesting another opening. It preserves the existing transcript,
+norm checks and challenges. It adds no hiding or quantum random-oracle
+guarantees. The verifier still processes all cross terms. No EVM execution
+saving has been measured.
+
+A good target is a batch of public linear checks with known low-dimensional
+variation. First check whether the same public relation works for the whole
+batch, then inspect the rank **after** removing the public commitment rows.
+For encrypted inference one must still prove the actual computation, key
+and ciphertext linkage, privacy, and whatever settlement condition consumes
+the result. This linear experiment does not discharge those obligations.
