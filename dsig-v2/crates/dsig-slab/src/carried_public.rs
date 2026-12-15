@@ -50,6 +50,8 @@ use crate::word_ops::{
     eval_step_weight_sides, forward_step_rows_at_col,
 };
 
+mod keccak_eval;
+
 const LABEL_FOLD_HEAD: &[u8] = b"dsig-slab/carried-matrix/fold/v1";
 const LABEL_FOLD_POINT: &[u8] = b"dsig-slab/carried-matrix/fold/point";
 const LABEL_FOLD_VALUE: &[u8] = b"dsig-slab/carried-matrix/fold/value";
@@ -1023,14 +1025,7 @@ impl PublicMatrixOracle for KeccakThetaRhoPiOracle {
 
     fn eval(&self, point: &[BinExt]) -> BinExt {
         debug_assert_eq!(point.len(), KECCAK_LINEAR_VARS);
-        let r_u = &point[..KECCAK_ROW_VARS];
-        let r_j = &point[KECCAK_ROW_VARS..2 * KECCAK_ROW_VARS];
-        let r_m = &point[2 * KECCAK_ROW_VARS..];
-        let eq_m = eq_table(r_m);
-        let eq_j = eq_table(r_j);
-        let eq_u = eq_table(r_u);
-        let k_vec = wiring_vector_sides(&eq_j, [eq_m[0], eq_m[1], eq_m[2]]);
-        dot(&k_vec[..KECCAK_STATE_BITS], &eq_u[..KECCAK_STATE_BITS])
+        keccak_eval::linear(point)
     }
 
     fn prove_fold_sumcheck(
@@ -1116,13 +1111,21 @@ impl PublicMatrixOracle for KeccakThetaRhoPiOracle {
 
 /// Public-matrix oracle for the universal FIPS 202 Keccak-GKR `iota` round-constant image matrix
 /// `M_iota~(r_j: 11, r_rc: 5, r_m: 2)` (`18` variables).
-pub struct KeccakIotaOracle {
-    /// For each `rc_idx in 0..24` and `m in 0..3`, the 1600-bit forward image `M_m(RC[rc_idx])`.
-    rc_images: Vec<[[u64; 25]; 3]>,
-}
+pub struct KeccakIotaOracle;
 
 impl KeccakIotaOracle {
     pub fn new() -> Self {
+        Self
+    }
+
+    // Only the fold prover needs the dense images. Keep the verifier independent
+    // of their construction and share them between proofs of the same matrix.
+    fn rc_images() -> &'static [[[u64; 25]; 3]] {
+        static IMAGES: std::sync::OnceLock<Vec<[[u64; 25]; 3]>> = std::sync::OnceLock::new();
+        IMAGES.get_or_init(Self::build_images)
+    }
+
+    fn build_images() -> Vec<[[u64; 25]; 3]> {
         let mut rc_images = Vec::with_capacity(RC.len());
         for &rc in &RC {
             let mut rc_vec = [BinExt::ZERO; KECCAK_STATE_BITS];
@@ -1144,7 +1147,7 @@ impl KeccakIotaOracle {
             };
             rc_images.push([pack(&w0), pack(&w1), pack(&w2)]);
         }
-        Self { rc_images }
+        rc_images
     }
 
     fn dot_bits(bits: &[u64; 25], ej: &[BinExt]) -> BinExt {
@@ -1194,27 +1197,7 @@ impl PublicMatrixOracle for KeccakIotaOracle {
 
     fn eval(&self, point: &[BinExt]) -> BinExt {
         debug_assert_eq!(point.len(), KECCAK_IOTA_VARS);
-        let r_j = &point[..KECCAK_ROW_VARS];
-        let r_rc = &point[KECCAK_ROW_VARS..KECCAK_ROW_VARS + KECCAK_IOTA_RC_VARS];
-        let r_m = &point[KECCAK_ROW_VARS + KECCAK_IOTA_RC_VARS..];
-        let ej = eq_table(r_j);
-        let eq_rc = eq_table(r_rc);
-        let eq_m = eq_table(r_m);
-        let mut acc = BinExt::ZERO;
-        for (rc_idx, imgs) in self.rc_images.iter().enumerate() {
-            let w_rc = eq_rc[rc_idx];
-            if w_rc == BinExt::ZERO {
-                continue;
-            }
-            let mut inner = BinExt::ZERO;
-            for m in 0..3 {
-                if eq_m[m] != BinExt::ZERO {
-                    inner ^= eq_m[m] * Self::dot_bits(&imgs[m], &ej);
-                }
-            }
-            acc ^= w_rc * inner;
-        }
-        acc
+        keccak_eval::iota(point)
     }
 
     fn prove_fold_sumcheck(
@@ -1240,7 +1223,7 @@ impl PublicMatrixOracle for KeccakIotaOracle {
                 groups.len() - 1
             };
             let h = &mut groups[pos].0;
-            for (rc_idx, imgs) in self.rc_images.iter().enumerate() {
+            for (rc_idx, imgs) in Self::rc_images().iter().enumerate() {
                 let w_rc = alpha * eq_rc[rc_idx];
                 if w_rc == BinExt::ZERO {
                     continue;
@@ -1279,7 +1262,7 @@ impl PublicMatrixOracle for KeccakIotaOracle {
         let ej = eq_table(&r_j_star);
         let tail_vars = KECCAK_IOTA_RC_VARS + 2;
         let mut m_tab = vec![BinExt::ZERO; 1 << tail_vars];
-        for (rc_idx, imgs) in self.rc_images.iter().enumerate() {
+        for (rc_idx, imgs) in Self::rc_images().iter().enumerate() {
             for m in 0..3 {
                 m_tab[(m << KECCAK_IOTA_RC_VARS) | rc_idx] = Self::dot_bits(&imgs[m], &ej);
             }
@@ -1816,8 +1799,10 @@ mod tests {
         pending.fold(&iota_oracle.matrix_id(), &pf_iota, &mut BinTranscript::new(b"fiota")).unwrap();
         let a_fold = dsig_field::opcount::snapshot();
 
+        let b_decide = dsig_field::opcount::snapshot();
         pending.decide(&lin_oracle).expect("root Keccak linear decider accepts");
         pending.decide(&iota_oracle).expect("root Keccak iota decider accepts");
+        let decide_muls = dsig_field::opcount::snapshot()[0] - b_decide[0];
         assert!(pending.is_empty());
 
         // Negative tooth: tampering with ONE advice entry causes deferred verifier rejection.
@@ -1839,8 +1824,8 @@ mod tests {
         let def_muls = a_def[0] - b_def[0];
         let fold_muls = a_fold[0] - b_fold[0];
         eprintln!(
-            "Keccak-24 GKR verifier BinExt muls: eager={eager_muls} deferred={def_muls} fold_verify={fold_muls} total_recursive={}",
-            def_muls + fold_muls
+            "Keccak-24 GKR verifier BinExt muls: eager={eager_muls} deferred={def_muls} fold_verify={fold_muls} decide={decide_muls} total={}",
+            def_muls + fold_muls + decide_muls
         );
     }
 
