@@ -57,6 +57,12 @@ cannot establish that availability or justify changing slashing policy.
 
 ## Acceptance tests for the integration
 
+[The Lean example](../../dreggference/lean/Dreggference/AvailabilityAndIcGames.lean)
+checks the first scenario's accounting and proves that both orders fit the
+deposit. Its replay check assumes exact recovery of the payer checkpoint and
+the sequence guard in `PqTabPayer::verify_stream`. Calling `pay(fee)` directly
+has no such guard. The model does not exercise disk recovery or Lair dispatch.
+
 * **Cancel B while A runs.** Another caller can use B's 40 units. A may
   finish for 51 units. With no prior release, the payer emits through tick
   six. The nine units of rounding credit stay on that tab. A repeat answer
