@@ -115,6 +115,24 @@ separately. Test a two-hop payment followed by a unilateral exit with both
 senders and the operator offline. Require bounded exit cost and hidden
 ancestry before treating local acceptance as a usable payment.
 
+### What sharing a proof buys today
+
+The [Spine conservation benchmark](../../panzk/crates/panzk-zkvm/examples/conservation_batch.rs)
+shows a real benefit and its limit. In one Standard128 run, three individual
+proofs totaled 353,624 B versus 181,176 B together. At sixteen, 1,897,840 B
+became 475,944 B. Of that joint proof, 207,736 B was the shared opening and
+268,208 B remained. Both the per-turn messages and the opening matter.
+Multipath sizes vary with the challenges.
+
+One prover derives all witnesses from public conservation statements. This
+excludes private JoinSplit data, nullifier proofs, receipts and settlement.
+Do not apply this ratio to independent wallets. First show that the prover
+can combine their evidence without learning the private openings.
+
+```sh
+DSIG_THREADS=2 cargo run --locked -j2 -p panzk-zkvm --profile test --example conservation_batch
+```
+
 ### Client comparison
 
 Both direct relations have two inputs, three output commitments, uint128
