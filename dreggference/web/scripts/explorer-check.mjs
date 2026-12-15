@@ -12,6 +12,12 @@ try {
   const { replay } = await s.ssrLoadModule("/src/replay-proof.ts");
   const { transaction: tx, pool, path, leaf } = data;
   const fill = inspect(tx, pool, SAMPLE);
+  assert.equal(fill.retained, 721000);
+  assert.equal(fill.released, 1765383950);
+  assert.equal(fill.marker, "AVcpHSU891BUub1x9Sd5ENb4majydxrMgrTtJjp1aZQ2");
+  const prefunded = structuredClone(tx);
+  prefunded.meta.preBalances[2] = 100;
+  assert.equal(inspect(prefunded, pool, SAMPLE).retained, 720900);
   assert.equal(fill.sold, 15000000n);
   assert.equal(fill.minimum, 80000000n);
   assert.equal(fill.buy, 94965947n);
@@ -23,6 +29,9 @@ try {
   assert.throws(() => pathRoot(fill.proceeds, leaf + 1, path));
   assert.notEqual(pathRoot("00".repeat(32), leaf, path), fill.pool.root);
   for (const mutate of [
+    (t) => (t.meta.postBalances[3] = 1),
+    (t) => (t.meta.postBalances[2] = -1),
+    (t) => (t.meta.preBalances[3] = Number.MAX_SAFE_INTEGER + 1),
     (t) => (t.meta.postTokenBalances.find((b) => b.accountIndex === 17).uiTokenAmount.amount = "194965946"),
     (t) => (t.meta.logMessages = []),
     (t) => (t.transaction.message.instructions[1].accounts[0] = 1),
@@ -44,6 +53,9 @@ try {
     assert.equal(fill.proofBytes, proof.length);
     const costs = JSON.parse(file("coreceipt-cost.json"));
     assert.equal(costs.rows.length, data.history.length);
+    assert.equal(costs.rows.reduce((n, row) => n + row.fee, 0), 1860000);
+    assert(costs.rows.slice(0, -1).every((row) => row.stage === fill.released));
+    assert.equal(costs.rows.at(-1).stage, 0);
     assert.equal(costs.rows.at(-1).end, proof.length);
     const original = await replay(wasm, fill.receipt, vk, proof);
     assert.equal(original, 0);

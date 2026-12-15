@@ -173,7 +173,29 @@ function render(data: Evidence, sig: string, archive?: Archive) {
   el("reset").onclick = () => replay(f.buy);
   attachReplay(f.receipt, archive);
   el("journey").hidden = events.at(-1)?.signature !== sig;
-  if (!el("journey").hidden) stage(events, archive, t.meta.fee, t.meta.computeUnitsConsumed, f.released);
+  if (!el("journey").hidden) stage(events, archive, t.meta.fee, t.meta.computeUnitsConsumed);
+  const lamports = (v: bigint) => v.toLocaleString("en-US") + " lamports";
+  const asSol = (v: bigint) => {
+    const digits = v.toString().padStart(10, "0");
+    return (digits.slice(0, -9) + "." + digits.slice(-9)).replace(/\.?0+$/, "") + " SOL";
+  };
+  const fees = archive ? archive.rows.reduce((sum, r) => sum + BigInt(r.fee), 0n) : BigInt(t.meta.fee);
+  write("feeScope", archive ? "All " + num(archive.rows.length) + " transactions" : "Final transaction only");
+  for (const [id, value] of [["retained", BigInt(f.retained)], ["released", BigInt(f.released)],
+    ["fees", fees]] as const) {
+    write(id, asSol(value));
+    el(id).title = lamports(value);
+  }
+  (el("marker") as HTMLAnchorElement).href =
+    "https://explorer.solana.com/address/" + encodeURIComponent(f.marker) + "?cluster=devnet";
+  const fills = input("fills");
+  const project = () => {
+    const count = BigInt(fills.value);
+    write("growth", count.toLocaleString("en-US") + (count === 1n ? " fill" : " fills") +
+      " · " + asSol(count * BigInt(f.retained)) + " retained");
+  };
+  fills.oninput = project;
+  project();
   write(
     "limits",
     "The browser checks the receipt’s public statement, token deltas and any available proceeds path against the supplied records. It trusts the RPC for execution and finality. Proof replay is a separate local check for the featured swap. Output ownership is private.",
@@ -182,6 +204,7 @@ function render(data: Evidence, sig: string, archive?: Archive) {
   for (const [label, v] of Object.entries({
     Transaction: sig,
     "Proof staging account": f.stage,
+    "Spent-order marker": f.marker,
     Program: PROGRAM,
     Verifier: VERIFIER,
     Pool5: POOL,

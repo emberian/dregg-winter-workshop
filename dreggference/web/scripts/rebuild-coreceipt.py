@@ -87,7 +87,9 @@ for e in example["history"]:
             phase = "verify"
         else:
             raise ValueError(op)
-    rows.append(dict(phase=phase,cu=meta["computeUnitsConsumed"],fee=meta["fee"],end=len(proof)))
+    index = keys.index(stage)
+    assert meta["preBalances"][index] == (rows[-1]["stage"] if rows else 0)
+    rows.append(dict(stage=meta["postBalances"][index],phase=phase,cu=meta["computeUnitsConsumed"],fee=meta["fee"],end=len(proof)))
 assert phase == "settle"
 (public/"coreceipt-proof.bin").write_bytes(proof)
 (public/"coreceipt-cost.json").write_text(json.dumps(dict(rows=rows,sha256=hashlib.sha256(proof).hexdigest()),separators=(",",":")))

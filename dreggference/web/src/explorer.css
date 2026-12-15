@@ -372,3 +372,32 @@ dd {
 @media (max-width: 840px) {
   #rail { gap: 0; }
 }
+#capital, #forecast {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 18px;
+  padding: 20px;
+  margin: 20px 0 12px;
+  background: #102021;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+#capital strong {
+  display: block;
+  font: 600 clamp(16px, 2vw, 23px)/1.5 var(--mono);
+  color: var(--ink);
+  margin: 5px 0;
+}
+#capital #retained, #growth { color: var(--purple); }
+#forecast {
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+}
+#fills { padding: 0; accent-color: var(--purple); min-width: 0; }
+#growth, #running { font: 13px/1.5 var(--mono); }
+#running { color: var(--mint); }
+@media (max-width: 760px) {
+  #capital, #forecast { grid-template-columns: 1fr; }
+}

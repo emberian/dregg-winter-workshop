@@ -274,6 +274,19 @@ export function inspect(tx: Tx, p: Account, sig: string) {
   );
   movement(begin.accounts[10]!, sellMint, -sold, b[465]!);
   movement(end.accounts[7]!, buyMint, buy, settle[9]!);
+  // CoReceipt FlashBegin accounts 1, 4 and 5 are the stage, nullifier and flash lock.
+  function balance(index: number, after: boolean) {
+    const amount = (after ? meta.postBalances : meta.preBalances)[index]!;
+    check(Number.isSafeInteger(amount) && amount >= 0, "Invalid lamport balance");
+    return amount;
+  }
+  const marker = account(begin, 4);
+  const markerIndex = begin.accounts[4]!;
+  const released = balance(begin.accounts[1]!, false);
+  const retained = balance(markerIndex, true) - balance(markerIndex, false);
+  check(marker && new Set([solver, stage, marker, account(begin, 5)]).size === 4 &&
+    released > 0 && retained >= 0 && Number.isSafeInteger(meta.fee) && meta.fee >= 0,
+    "Inconsistent settlement balances");
   return {
     stage,
     solver,
@@ -294,7 +307,7 @@ export function inspect(tx: Tx, p: Account, sig: string) {
     proofBytes: new DataView(receipt.buffer).getUint32(76, true),
     pool,
     exchange: keys[swap.programIdIndex]!,
-    released: meta.preBalances[begin.accounts[1]!]!,
+    released, retained, marker,
     inputRoot: hex(b.slice(1, 33)),
   };
 }
