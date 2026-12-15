@@ -23,35 +23,25 @@ pub(super) fn levels(w: &ZoleanWitness) -> Result<Vec<CertLevel>, ZoleanError> {
             [tag, pack32(a.unwrap_or(0) as u64, b.unwrap_or(0) as u64)]
         })
         .collect();
-    let mut output = vec![[0; 12]; input.len()];
+    let mut output = vec![[0; 8]; input.len()];
     if !lean_ffi::run(0, &[], input.as_flattened(), output.as_flattened_mut()) {
         return Err(ZoleanError::InvalidWitness("level child out of bounds/order".into()));
     }
-    Ok(w.levels
-        .iter()
-        .zip(output)
-        .map(|(&kind, row)| {
-            // A zero child index is indistinguishable from an absent child in packed kids.
-            let (_, ch1, ch2) = level_fields(kind);
-            let [mword, kids, lval, has_param, a, b, c, d, e, f, g, h] = row;
-            CertLevel {
-                mword,
-                kids,
-                ch1,
-                ch2,
-                lval,
-                has_param,
-                hash: [a, b, c, d],
-                cert_leaf: [e, f, g, h],
-            }
+    Ok(output
+        .into_iter()
+        .map(|[mword, kids, lval, has_param, a, b, c, d]| CertLevel {
+            mword,
+            kids,
+            lval,
+            has_param,
+            hash: [a, b, c, d],
         })
         .collect())
 }
 
-fn level_words(l: &CertLevel) -> [u64; 12] {
+fn level_words(l: &CertLevel) -> [u64; 8] {
     let [a, b, c, d] = l.hash;
-    let [e, f, g, h] = l.cert_leaf;
-    [l.mword, l.kids, l.lval, l.has_param, a, b, c, d, e, f, g, h]
+    [l.mword, l.kids, l.lval, l.has_param, a, b, c, d]
 }
 
 fn expr_words(kind: ZoleanExprKind) -> [u64; 6] {
@@ -100,7 +90,7 @@ fn expr_words(kind: ZoleanExprKind) -> [u64; 6] {
 pub(super) fn exprs(w: &ZoleanWitness, lvls: &[CertLevel]) -> Result<Vec<CertExpr>, ZoleanError> {
     let levels: Vec<_> = lvls.iter().map(level_words).collect();
     let input: Vec<_> = w.exprs.iter().copied().map(expr_words).collect();
-    let mut output = vec![[0; 13]; input.len()];
+    let mut output = vec![[0; 8]; input.len()];
     if !lean_ffi::run(
         1,
         levels.as_flattened(),
@@ -111,21 +101,14 @@ pub(super) fn exprs(w: &ZoleanWitness, lvls: &[CertLevel]) -> Result<Vec<CertExp
             "expr level or child handle out of bounds/order".into(),
         ));
     }
-    Ok(w.exprs
-        .iter()
-        .zip(output)
-        .map(|(&kind, row)| {
-            let [is_node, mword, d1, kids, aux, a, b, c, d, e, f, g, h] = row;
-            CertExpr {
-                is_node: is_node != 0,
-                mword,
-                d1,
-                kids,
-                aux,
-                expr_hash: [a, b, c, d],
-                cert_leaf: [e, f, g, h],
-                kind,
-            }
+    Ok(output
+        .into_iter()
+        .map(|[mword, d1, kids, aux, a, b, c, d]| CertExpr {
+            mword,
+            d1,
+            kids,
+            aux,
+            expr_hash: [a, b, c, d],
         })
         .collect())
 }
@@ -160,32 +143,8 @@ mod tests {
     fn compare(w: &ZoleanWitness) {
         let ls = levels(w).unwrap();
         let expected = w.certify_levels_rust().unwrap();
-        assert_eq!(ls.len(), expected.len());
-        for (i, (l, r)) in ls.iter().zip(&expected).enumerate() {
-            assert_eq!(
-                (l.ch1, l.ch2, level_words(l)),
-                (r.ch1, r.ch2, level_words(r)),
-                "level {i}"
-            );
-        }
-        let es = exprs(w, &ls).unwrap();
-        let expected = w.certify_exprs_rust(&expected).unwrap();
-        assert_eq!(es.len(), expected.len());
-        for (i, (l, r)) in es.iter().zip(&expected).enumerate() {
-            let fields = |e: &CertExpr| {
-                (
-                    e.is_node,
-                    e.mword,
-                    e.d1,
-                    e.kids,
-                    e.aux,
-                    e.expr_hash,
-                    e.cert_leaf,
-                    e.kind,
-                )
-            };
-            assert_eq!(fields(l), fields(r), "expr {i}");
-        }
+        assert_eq!(ls, expected);
+        assert_eq!(exprs(w, &ls).unwrap(), w.certify_exprs_rust(&expected).unwrap());
     }
 
     #[test]
