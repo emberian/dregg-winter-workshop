@@ -761,6 +761,22 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             close_and_refund(stage, writer)
         }
 
+        // Explicitly public predicates are evaluated in full. Never
+        // emit PQVERF02 or append under the private proof's VK digest.
+        (crate::public_policy::APPEND_PUBLIC, [authority, mmr]) => {
+            if !authority.is_signer() || !mmr.owned_by(id) || mmr.data_len()!=MMR_BYTES {
+                return Err(STATE);
+            }
+            let mut m=mmr.try_borrow_mut()?;
+            if &m[MMR_AUTHORITY..MMR_NAMESPACE]!=authority.address().as_ref() {
+                return Err(ProgramError::IncorrectAuthority);
+            }
+            let (pin, root, tier) = crate::public_policy::evaluate(&SolKeccak256, data).ok_or(BAD)?;
+            mmr_append(&SolKeccak256, &mut m, &pin, &root, 1, tier)
+                .map(|_| ())
+                .map_err(ProgramError::Custom)
+        }
+
         // OP_VERIFY_MMR_INCLUSION:
         // data = [leaf_index: u64][vk_digest: 32 B][statements_root: 32 B][batch_count: u16]
         //        [security_tier: u8][num_siblings: u8][siblings: num_siblings * 32 B]

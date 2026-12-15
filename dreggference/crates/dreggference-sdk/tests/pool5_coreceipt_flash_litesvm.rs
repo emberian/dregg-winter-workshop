@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 OR MIT
-//! Multi-Program Solana `SBPFv3` (`LiteSVM`) End-to-End Test:
-//! `DRGPOOL5` + `ShieldedCoReceipt` Rolling Partial-Fill Flash Settlement (`Standard128`) +
-//! Unbricked Opcode `101` (`CANCEL_OR_RECLAIM_CORECEIPT`) + `PQMMRA02` `DRGLINK/BUS/v1` Linking +
-//! `DRGDISC2` Padded `ML-KEM-1024` Discovery + `8-to-1` Consolidation + Adversarial Teeth.
-//!
-//! Zero mock verifiers: compiles and loads fresh `dsig_solana_sbf.so` and `dreggference_program.so`
-//! with real Token-2022 mints, real `OP_INIT_VK` / `OP_VERIFY_CRANK` `Standard128` proofs, and
-//! real atomic `[FLASH_BEGIN_CORECEIPT_FILL, DEX Token-2022 swap, FLASH_SETTLE_CORECEIPT_FILL]`.
+//! Pool5 rolling partial fills on LiteSVM. Token-2022 custody, two signed
+//! flash swaps, linked predicate receipts, encrypted discovery, withdrawal,
+//! owner cancellation and timeout reclaim run on compiled programs.
+//! Everyday80 is the demo. Run the ignored Standard128 test for downgrade
+//! checks. The separate eight-slot consolidation proof is finalized and
+//! closed without applying its outputs. The actual withdrawal consumes
+//! the two discovered notes directly.
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -17,16 +16,15 @@ use dreggference_sdk::coreceipt_flash::{
     pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda, pool5_token_vault_pda, zk_mmr_pda,
 };
 use dreggference_sdk::pool_tab::{
-    ix_zk_close_stage, ix_zk_freeze_stage, ix_zk_freeze_vk, ix_zk_init_stage_with_tier,
-    ix_zk_init_vk, ix_zk_verify_crank_auto, ixs_zk_grow_stage_packed, ixs_zk_write_stage,
-    ixs_zk_write_vk, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
+    build_zk_tx_v1, zk_stage_can_finish, zk_finish_stage, ix_zk_close_stage, ix_zk_freeze_vk, ix_zk_verify_crank_auto,
+    zk_vk_packets_v1, zk_stage_packets_v1, zk_stage_pda, zk_stage_verified, zk_vk_frozen, zk_vk_pda,
 };
 use dreggference_sdk::{
-    dregg_mint_address, ix_compute_unit_limit, ix_init_config, loader_program_address,
+    dregg_mint_address, ix_init_config, loader_program_address,
     program_data_address, token_2022_program_address,
 };
 use dreggference_wire::anon_pool::{
-    zk_stage_payload_off_for_tier, ZK_ERR_TIER_DOWNGRADE, ZK_MAX_CHUNK, ZK_RECEIPT_TIER,
+    ZK_ERR_TIER_DOWNGRADE, ZK_RECEIPT_TIER,
     ZK_RECEIPT_TIER_STANDARD128,
 };
 use dreggference_wire::coreceipt_flash::{
@@ -76,12 +74,10 @@ use solana_address::Address;
 use solana_clock::Clock;
 use solana_instruction::{AccountMeta, Instruction};
 use solana_keypair::Keypair;
-use solana_message::Message;
 use solana_program_option::COption;
 use solana_program_pack::Pack;
 use solana_signer::Signer;
 use solana_system_interface::program as system_program;
-use solana_transaction::Transaction;
 use spl_token_2022_interface::state::{
     Account as TokenAccountState, AccountState, Mint as TokenMintState,
 };
@@ -113,6 +109,10 @@ fn deploy_so(name: &str) -> PathBuf {
     );
 }
 
+#[path = "support/v1.rs"]
+mod v1;
+use v1::Cost;
+
 fn send_meta(
     svm: &mut LiteSVM,
     ixs: &[Instruction],
@@ -121,10 +121,17 @@ fn send_meta(
 ) -> TransactionMetadata {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
-        .expect("build_zk_tx_auto");
-    svm.send_transaction(tx)
-        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")))
+    let tx = build_zk_tx_v1(ixs, &payer.pubkey(), signers, bh, Some(1_400_000)).expect("v1");
+    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    assert!(bytes <= 4096);
+    let meta = svm
+        .send_transaction(tx)
+        .unwrap_or_else(|e| panic!("tx failed: {:?}\nlogs:\n{}", e.err, e.meta.logs.join("\n")));
+    println!(
+        "[APPLY] op={} signed_bytes={bytes} cu={}",
+        ixs[0].data[0], meta.compute_units_consumed
+    );
+    meta
 }
 
 fn send_err(
@@ -135,8 +142,9 @@ fn send_err(
 ) -> FailedTransactionMetadata {
     svm.expire_blockhash();
     let bh = svm.latest_blockhash();
-    let tx = dreggference_sdk::pool_tab::build_zk_tx_auto(ixs, &payer.pubkey(), signers, bh, None)
-        .expect("build_zk_tx_auto");
+    let tx = build_zk_tx_v1(ixs, &payer.pubkey(), signers, bh, Some(1_400_000)).expect("v1");
+    let bytes = tx.message.serialize().len() + 64 * tx.signatures.len();
+    assert!(bytes <= 4096);
     svm.send_transaction(tx)
         .expect_err("expected transaction to fail")
 }
@@ -265,28 +273,35 @@ fn step_name(step: u8, tree: u8) -> String {
     }
 }
 
-/// Minimal HVZK `8`-public-word predicate circuit linking `(linked_context_digest[0..4],
-/// bus_port_commit[4..8])` into `PQMMRA02` matching `linked_bus_public_io`.
-fn build_linked_bus_predicate_vk() -> (Vec<u8>, [u8; 32]) {
+/// Maker's public two-lot policy. The linked predicate key pins the
+/// context and both salted fill commitments before the order opens.
+/// One sign bit selects an entire commitment, never a mix of limbs.
+fn build_linked_bus_predicate_vk(
+    context: &[u8; 32],
+    lots: [&[u8; 32]; 2],
+) -> (Vec<u8>, [u8; 32]) {
     let mut b = LeanWprgBuilder::new(8);
-    let check = b.alloc_word();
-    // Simple non-vacuous word constraint: check = word[0] & word[4] (binds context & bus commit).
-    b.push_row(
-        0,
-        vec![(0, LeanShiftOp::Id)],
-        0,
-        vec![(4, LeanShiftOp::Id)],
-        0,
-        vec![(check, LeanShiftOp::Id)],
-    );
-    let wprg = b.encode();
-    encode_vk_payload(&wprg, &[], &[])
+    let choice = b.alloc_word();
+    for i in 0..4 {
+        let word = |x: &[u8; 32]| u64::from_le_bytes(x[8 * i..8 * i + 8].try_into().unwrap());
+        // (actual_context XOR required_context) AND -1 = 0
+        b.push_row(word(context), vec![(i, LeanShiftOp::Id)], u64::MAX, vec![], 0, vec![]);
+        // (lot0 XOR lot1) AND sign(choice) = lot0 XOR public_commitment
+        b.push_row(
+            word(lots[0]) ^ word(lots[1]), vec![],
+            0, vec![(choice, LeanShiftOp::Sar(63))],
+            word(lots[0]), vec![(4 + i, LeanShiftOp::Id)],
+        );
+    }
+    encode_vk_payload(&b.encode(), &[], &[])
 }
 
-fn prove_linked_bus_predicate_s128(
+fn prove_linked_bus_predicate(
+    tier: SolanaSecurityTier,
     vk_payload: &[u8],
     linked_context: &[u8; 32],
     bus_port_commit: &[u8; 32],
+    second_lot: bool,
     entropy: &[u8; 32],
 ) -> dsig_solana_wire::prover::ProvedSlab {
     let mut witness = [0u64; 9];
@@ -294,15 +309,19 @@ fn prove_linked_bus_predicate_s128(
         witness[i] = u64::from_le_bytes(linked_context[8 * i..8 * i + 8].try_into().unwrap());
         witness[4 + i] = u64::from_le_bytes(bus_port_commit[8 * i..8 * i + 8].try_into().unwrap());
     }
-    witness[8] = witness[0] & witness[4];
+    witness[8] = u64::from(second_lot) << 63;
+    let vk = VkView::parse(vk_payload).unwrap();
+    assert!(vk.wprg.eval_check(&witness));
+    let mut wrong = witness;
+    wrong[8] ^= 1 << 63;
+    assert!(!vk.wprg.eval_check(&wrong));
+    for i in 0..8 {
+        let mut wrong = witness;
+        wrong[i] ^= 1;
+        assert!(!vk.wprg.eval_check(&wrong));
+    }
     let pub_words: [(u16, u64); 8] = core::array::from_fn(|i| (i as u16, witness[i]));
-    let proved = prove_solana_slab_with_tier(
-        vk_payload,
-        &witness,
-        &pub_words,
-        SolanaSecurityTier::Standard128,
-        entropy,
-    );
+    let proved = prove_solana_slab_with_tier(vk_payload, &witness, &pub_words, tier, entropy);
     assert_eq!(
         proved.statements_root,
         linked_bus_statements_root(linked_context, bus_port_commit)
@@ -320,39 +339,23 @@ fn upload_and_freeze_vk(
     label: &str,
 ) -> Address {
     let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
-    send_meta(
-        svm,
-        &[ix_zk_init_vk(verifier, &writer.pubkey(), salt, vk_payload.len() as u32)],
-        writer,
-        &[writer],
-    );
-    let writes = ixs_zk_write_vk(verifier, &writer.pubkey(), salt, vk_payload);
-    let num_writes = writes.len();
-    for ix in writes {
-        send_meta(svm, &[ix], writer, &[writer]);
+    let mut cost = Cost::default();
+    for packet in zk_vk_packets_v1(verifier, &writer.pubkey(), salt, vk_payload).unwrap() {
+        cost.send(svm, writer, &packet);
     }
-    let mut freeze_cus = Vec::new();
-    for _ in 0..32 {
-        if zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data) {
-            break;
-        }
-        let m = send_meta(
+    let mut freezes = 1;
+    while !zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data) {
+        assert!(freezes < 32, "key {label} did not freeze");
+        cost.send(
             svm,
-            &[ix_compute_unit_limit(1_400_000), ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)],
             writer,
-            &[writer],
+            &[ix_zk_freeze_vk(verifier, &writer.pubkey(), salt)],
         );
-        freeze_cus.push(m.compute_units_consumed);
+        freezes += 1;
     }
-    assert!(
-        zk_vk_frozen(&svm.get_account(&vk_pda).unwrap().data),
-        "VK [{label}] did not reach PHASE_FROZEN"
-    );
     println!(
-        "[VK {label}] payload={} B ({num_writes} write txs) | freeze_calls={} max_freeze_cu={}",
-        vk_payload.len(),
-        freeze_cus.len(),
-        freeze_cus.iter().copied().max().unwrap_or(0)
+        "[VK {label}] payload={} freezes={freezes} {cost:?}",
+        vk_payload.len()
     );
     vk_pda
 }
@@ -370,110 +373,61 @@ fn stage_and_crank_proof(
     statements_root: &[u8; 32],
     tier: u8,
     proof: &[u8],
+    finish_in_apply: bool,
     label: &str,
-) -> (Address, usize, u64, u64) {
+) -> Address {
     let stage_pda = zk_stage_pda(verifier, &writer.pubkey(), salt);
     let vk_view = VkView::parse(vk_payload).expect("valid vk_payload");
-    let payload_off = zk_stage_payload_off_for_tier(tier).expect("valid tier");
     let tail_len = vk_view.wprg.scratch_tail_bytes_for_tier(tier);
-    let full_len = payload_off + proof.len() + tail_len;
-
-    send_meta(
-        svm,
-        &[ix_zk_init_stage_with_tier(
-            verifier,
-            &writer.pubkey(),
-            vk_pda,
-            salt,
-            statements_root,
-            tier,
-            proof.len() as u32,
-        )],
-        writer,
-        &[writer],
-    );
-    let mut grow_txs = 0usize;
-    let cur_len = svm.get_account(&stage_pda).unwrap().data.len();
-    let pre_target = payload_off + ZK_MAX_CHUNK;
-    if cur_len < pre_target {
-        let steps = (pre_target - cur_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
-            send_meta(svm, &batch, writer, &[writer]);
-            grow_txs += 1;
-        }
+    let packets = zk_stage_packets_v1(
+        verifier,
+        &writer.pubkey(),
+        vk_pda,
+        salt,
+        statements_root,
+        tier,
+        proof,
+        tail_len,
+        1,
+    )
+    .unwrap();
+    let mut cost = Cost::default();
+    for packet in &packets {
+        cost.send(svm, writer, packet);
     }
-    for ix in ixs_zk_write_stage(verifier, &writer.pubkey(), &stage_pda, proof) {
-        send_meta(svm, &[ix], writer, &[writer]);
-    }
-    let post_len = svm.get_account(&stage_pda).unwrap().data.len();
-    if post_len < full_len {
-        let steps = (full_len - post_len).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-        for batch in ixs_zk_grow_stage_packed(verifier, &writer.pubkey(), &stage_pda, steps) {
-            send_meta(svm, &batch, writer, &[writer]);
-            grow_txs += 1;
-        }
-    }
-    let freeze_meta = send_meta(
-        svm,
-        &[
-            ix_compute_unit_limit(1_400_000),
-            ix_zk_freeze_stage(verifier, &writer.pubkey(), vk_pda, &stage_pda),
-        ],
-        writer,
-        &[writer],
-    );
-
-    let mut cranks = 0usize;
-    let mut total_cu = freeze_meta.compute_units_consumed;
-    let mut max_cu = freeze_meta.compute_units_consumed;
-    let mut by_step: Vec<(String, usize, u64)> = Vec::new();
-    while !zk_stage_verified(&svm.get_account(&stage_pda).unwrap().data) {
+    let mut remaining = 0;
+    let mut by_step: Vec<(String, usize, u64, u64)> = Vec::new();
+    loop {
         let acc = svm.get_account(&stage_pda).unwrap();
+        if zk_stage_verified(&acc.data) || (finish_in_apply && zk_stage_can_finish(&acc.data)) {
+            break;
+        }
         let lbl = step_name(acc.data[STAGE_CRANK_STEP], acc.data[STAGE_TREE_CURSOR]);
-        svm.expire_blockhash();
-        let bh = svm.latest_blockhash();
-        let ixs = [
-            ix_compute_unit_limit(1_400_000),
-            ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data),
-        ];
-        let tx = Transaction::new(
-            &[writer],
-            Message::new_with_blockhash(&ixs, Some(&writer.pubkey()), &bh),
-            bh,
-        );
-        let m = svm.send_transaction(tx).unwrap_or_else(|e| {
-            panic!(
-                "[{label}] crank #{cranks} [{lbl}] failed: {:?}\nlogs:\n{}",
-                e.err,
-                e.meta.logs.join("\n")
-            )
-        });
-        let cu = m.compute_units_consumed;
-        assert!(
-            cu <= 1_400_000,
-            "[{label}] crank [{lbl}] exceeded 1.4M CU: {cu}"
-        );
-        cranks += 1;
-        total_cu += cu;
-        max_cu = max_cu.max(cu);
-        match by_step.iter_mut().find(|(l, _, _)| *l == lbl) {
-            Some((_, n, mx)) => {
+        let crank = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &acc.data);
+        let cu = cost.send(svm, writer, &[crank]);
+        remaining += 1;
+        match by_step.iter_mut().find(|(l, _, _, _)| *l == lbl) {
+            Some((_, n, mx, sum)) => {
+                *sum += cu;
                 *n += 1;
                 *mx = (*mx).max(cu);
             }
-            None => by_step.push((lbl, 1, cu)),
+            None => by_step.push((lbl, 1, cu, cu)),
         }
-        assert!(cranks <= 1_500, "[{label}] did not verify within 1,500 cranks");
+        assert!(
+            remaining < 1_500,
+            "[{label}] did not verify within 1,500 cranks"
+        );
     }
-    println!(
-        "[CRANK {label}] tier={tier} proof={} B ({:.2} KiB) grow_txs={grow_txs} cranks={cranks} max_cu={max_cu} total_cu={total_cu}",
-        proof.len(),
-        proof.len() as f64 / 1024.0
-    );
-    for (lbl, n, mx) in &by_step {
-        println!("    - {lbl}: {n} step(s), max {mx} CU");
+    println!("[CRANK {label}] tier={tier} proof={} tail={tail_len} through_first={} remaining={remaining} allow_fused_finish={finish_in_apply} {cost:?}", proof.len(), packets.len());
+    for (lbl, n, mx, sum) in &by_step {
+        println!("    - {lbl}: {n} step(s), {sum} CU, max {mx} CU");
+        if lbl == "WprgWeights" && tail_len > 0 {
+            let rows = if tier == ZK_RECEIPT_TIER { 260 } else { 90 };
+            assert!(*n <= vk_view.wprg.num_and_rows.div_ceil(rows), "unprofiled key: {label}");
+        }
     }
-    (stage_pda, cranks, max_cu, total_cu)
+    stage_pda
 }
 
 fn sample_guardian_policy() -> GuardianPolicy {
@@ -502,8 +456,22 @@ fn sample_guardian_policy() -> GuardianPolicy {
 }
 
 #[test]
-fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidate_and_adversarial()
-{
+fn coreceipt_flash_everyday80() {
+    run(SolanaSecurityTier::Everyday80, false);
+}
+
+#[test]
+#[ignore = "full Standard128 control with stage and receipt downgrade checks"]
+fn coreceipt_flash_standard128() {
+    run(SolanaSecurityTier::Standard128, false);
+}
+
+#[test]
+fn coreceipt_public_policy() {
+    run(SolanaSecurityTier::Everyday80, true);
+}
+
+fn run(tier: SolanaSecurityTier, direct: bool) {
     let t_start = Instant::now();
     let mut svm = LiteSVM::new();
 
@@ -608,15 +576,36 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         "coreceipt_fill_d2",
     );
 
-    let (pred_vk_payload, pred_vk_digest) = build_linked_bus_predicate_vk();
-    let pred_vk_pda = upload_and_freeze_vk(
-        &mut svm,
-        &verifier_id,
-        &authority,
-        &[0xA3; 32],
-        &pred_vk_payload,
-        "drglink_bus_predicate",
-    );
+    let linked_ctx = [0x91; 32];
+    let bus_salt_1 = [0x71; 32];
+    let bus_payload_1 =
+        coreceipt_fill_bus_words_80b(mint_a.as_array(), mint_b.as_array(), 250, 500);
+    let c_bus_1 =
+        bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_payload_1, &bus_salt_1).unwrap();
+    let bus_salt_2 = [0x72; 32];
+    let bus_payload_2 =
+        coreceipt_fill_bus_words_80b(mint_a.as_array(), mint_b.as_array(), 350, 700);
+    let c_bus_2 =
+        bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_payload_2, &bus_salt_2).unwrap();
+    let (pred_vk_payload, private_pin) =
+        build_linked_bus_predicate_vk(&linked_ctx, [&c_bus_1, &c_bus_2]);
+    use dsig_solana_wire::keccak::HostKeccak256;
+    use dsig_solana_wire::public_policy;
+    let pred_vk_digest = if direct {
+        public_policy::pin(&HostKeccak256, tier.tag(), &pred_vk_payload)
+    } else {
+        private_pin
+    };
+    let pred_vk_pda = (!direct).then(|| {
+        upload_and_freeze_vk(
+            &mut svm,
+            &verifier_id,
+            &authority,
+            &[0xA3; 32],
+            &pred_vk_payload,
+            "drglink_bus_predicate",
+        )
+    });
 
     let (cons_vk_payload, cons_vk_digest) = pool5_consolidate_d2_vk();
     let cons_vk_pda = upload_and_freeze_vk(
@@ -643,7 +632,73 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let m_mmr = send_meta(&mut svm, &[init_mmr_ix], &solver, &[&solver]);
     println!("[CU] OP_INIT_MMR (PQMMRA02): {}", m_mmr.compute_units_consumed);
 
-    // Initialize `DRGPOOL5` with `min_security_tier = TIER_STANDARD128 (2)`!
+    let public_lot = |bus: &[u8; 32], second: bool| {
+        let mut trace = [0u64; 9];
+        for (i, word) in linked_ctx
+            .chunks_exact(8)
+            .chain(bus.chunks_exact(8))
+            .enumerate()
+        {
+            trace[i] = u64::from_le_bytes(word.try_into().unwrap());
+        }
+        trace[8] = (second as u64) << 63;
+        let data = public_policy::append_data(
+            tier.tag(),
+            &pred_vk_payload,
+            &trace,
+            &public_policy::pin(&HostKeccak256, tier.tag(), &pred_vk_payload),
+            &linked_bus_statements_root(&linked_ctx, bus),
+        )
+        .unwrap();
+        Instruction {
+            program_id: verifier_id,
+            accounts: vec![
+                AccountMeta::new_readonly(solver.pubkey(), true),
+                AccountMeta::new(mmr_pda, false),
+            ],
+            data,
+        }
+    };
+    let prepend = |mut packet: Vec<Instruction>, bus: &[u8; 32], second: bool| {
+        if direct {
+            packet.insert(0, public_lot(bus, second));
+        }
+        packet
+    };
+    if !direct {
+        // The existing proof-only policy must reject the same relation
+        // evaluated publicly, even for a correct witness.
+        let rejected = send_err(
+            &mut svm,
+            &[public_lot(&c_bus_1, false)],
+            &solver,
+            &[&solver],
+        );
+        expect_custom(
+            &rejected,
+            dsig_solana_wire::wire::ERR_VK_MISMATCH,
+            "private policy pin",
+        );
+    }
+    if direct {
+        assert_ne!(pred_vk_digest, private_pin);
+        let before = svm.get_account(&mmr_pda).unwrap();
+        let mut wrong_tier = public_lot(&c_bus_1, false);
+        wrong_tier.data[1] = SolanaSecurityTier::Standard128.tag();
+        let mut wrong_ctx = public_lot(&c_bus_1, false);
+        wrong_ctx.data[4 + pred_vk_payload.len()] ^= 1;
+        let mut wrong_choice = public_lot(&c_bus_1, false);
+        *wrong_choice.data.last_mut().unwrap() ^= 0x80;
+        let mut wrong_bus = public_lot(&c_bus_1, false);
+        wrong_bus.data[4 + pred_vk_payload.len() + 32] ^= 1;
+        for bad in [wrong_choice, wrong_bus, wrong_tier, wrong_ctx] {
+            let failure = send_err(&mut svm, &[bad], &solver, &[&solver]);
+            assert!(failure.meta.compute_units_consumed < 1_400_000);
+            assert_eq!(svm.get_account(&mmr_pda).unwrap(), before);
+        }
+    }
+
+    // Initialize `DRGPOOL5` with the selected minimum tier!
     let pool_id = [0x55; 32];
     let cluster_genesis = [0x77; 32];
     let pool_scope = pool5_scope(program_id.as_array(), &cluster_genesis, &pool_id);
@@ -652,7 +707,6 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let init_pool_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_init_pool5(
                 &program_id,
                 &authority.pubkey(),
@@ -667,7 +721,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
                         .expect("depth-2 joinsplit vk")
                         .1,
                     depth: 2,
-                    min_security_tier: ZK_RECEIPT_TIER_STANDARD128,
+                    min_security_tier: tier.tag(),
                 },
             ),
         ],
@@ -675,7 +729,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         &[&authority],
     );
     println!(
-        "[CU] INIT_POOL5 (d=2, min_tier=S128): {}",
+        "[CU] INIT_POOL5 (d=2, min_tier={tier:?}): {}",
         init_pool_meta.compute_units_consumed
     );
 
@@ -683,7 +737,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let check_pool_sync = |svm: &LiteSVM, tree: &SparsePool5Tree| {
         let acc = svm.get_account(&pool5_addr).unwrap();
         let st = Pool5State::load(acc.data.as_slice()).unwrap();
-        assert_eq!(st.min_security_tier(), ZK_RECEIPT_TIER_STANDARD128);
+        assert_eq!(st.min_security_tier(), tier.tag());
         assert_eq!(st.next_leaf_index(), tree.len());
         assert_eq!(st.current_root(), tree.root());
     };
@@ -691,7 +745,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
 
     // ---------------------------------------------------------------------------------------------
     // 1. Maker opens `FaceIdPrfCustody` (`WasmPool5Vault`), shields `1,000` Token-A into `DRGPOOL5`,
-    //    and proves a `Standard128` `2-in / 3-out` `SPEND_POOL5_PRIVATE` creating a
+    //    and proves a `2-in / 3-out` `SPEND_POOL5_PRIVATE` creating a
     //    `ShieldedCoReceipt` (`sell 600 Token-A for >= 1,200 Token-B`, linked to `PQMMRA02`)!
     // ---------------------------------------------------------------------------------------------
     let guardian_policy = sample_guardian_policy();
@@ -708,7 +762,6 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let dep_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_deposit_pool5_note(
                 &program_id,
                 &maker.pubkey(),
@@ -740,7 +793,6 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
 
     // Create `ShieldedCoReceipt` terms (`sell 600 Token-A for >= 1,200 Token-B`, `min_lot = 100`,
     // bound to `pred_vk_digest` + `linked_ctx` via `PQMMRA02`!).
-    let linked_ctx = [0x91; 32];
     let terms = ShieldedCoReceiptTerms {
         sell_mint: mint_a.to_bytes(),
         buy_mint: mint_b.to_bytes(),
@@ -776,7 +828,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     );
     let create_req = Pool5SpendRequest::create_coreceipt_order(
         Pool5DepthMode::FastD2,
-        SolanaSecurityTier::Standard128,
+        tier,
         root_after_dep,
         pool_scope,
         [
@@ -799,12 +851,12 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let t_p1 = Instant::now();
     let create_bundle = maker_vault.prove_spend(&create_req, &[0xD1; 32]).unwrap();
     println!(
-        "[PROVE] SPEND_POOL5_PRIVATE (create CoReceipt, S128): {:.2} ms, proof={} B",
+        "[PROVE] SPEND_POOL5_PRIVATE (create CoReceipt, {tier:?}): {:.2} ms, proof={} B",
         t_p1.elapsed().as_secs_f64() * 1_000.0,
         create_bundle.proof_bytes.len()
     );
 
-    let (create_stage, _, _, _) = stage_and_crank_proof(
+    let create_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &maker,
@@ -812,14 +864,14 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         spend_vk_payload,
         &[0x11; 32],
         &create_bundle.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &create_bundle.proof_bytes,
-        "SPEND1_CREATE_CORECEIPT_S128",
+        false,
+        "SPEND1_CREATE_CORECEIPT",
     );
     let create_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_spend_pool5_private(
                 &program_id,
                 &maker.pubkey(),
@@ -915,7 +967,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     );
 
     // ---------------------------------------------------------------------------------------------
-    // 2. Solver proves `coReceiptFillWprg` (`Standard128`) + linked `PQMMRA02` `DRGLINK/BUS/v1`
+    // 2. Solver proves `coReceiptFillWprg` + linked `PQMMRA02` `DRGLINK/BUS/v1`
     //    statement for Partial Fill #1 (`250` of `600` Token-A -> `>= 500` Token-B), verifies:
     //    - Blinded `buy_proceeds_cm` (its in-circuit salt never appears in calldata);
     //    - Adversarial (b1) unpaired `FLASH_BEGIN` aborts;
@@ -933,43 +985,48 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let proc1_note = terms.buy_proceeds_note(500, &fill_secret, &nf_fill1);
     let proc1_cm = proc1_note.commitment();
 
-    // Prove & append `PQMMRA02` `Standard128` statement bound to `c_bus_1`!
-    let bus_salt_1 = [0x71; 32];
-    let bus_payload_1 =
-        coreceipt_fill_bus_words_80b(mint_a.as_array(), mint_b.as_array(), 250, 500);
-    let c_bus_1 =
-        bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_payload_1, &bus_salt_1).unwrap();
-    let pred1 = prove_linked_bus_predicate_s128(&pred_vk_payload, &linked_ctx, &c_bus_1, &[0xE1; 32]);
-    let (pred1_stage, _, _, _) = stage_and_crank_proof(
-        &mut svm,
-        &verifier_id,
-        &solver,
-        &pred_vk_pda,
-        &pred_vk_payload,
-        &[0x21; 32],
-        &pred1.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
-        &pred1.proof_bytes,
-        "PREDICATE_BUS_LINK_1_S128",
-    );
-    let app1_meta = send_meta(
-        &mut svm,
-        &[Instruction {
-            program_id: verifier_id,
-            accounts: vec![
-                AccountMeta::new(solver.pubkey(), true),
-                AccountMeta::new(pred1_stage, false),
-                AccountMeta::new(mmr_pda, false),
-            ],
-            data: vec![OP_FINALIZE_APPEND_MMR],
-        }],
-        &solver,
-        &[&solver],
-    );
-    println!(
-        "[CU] OP_FINALIZE_APPEND_MMR (leaf 0, S128): {}",
-        app1_meta.compute_units_consumed
-    );
+    // Prove & append `PQMMRA02` statement bound to `c_bus_1`!
+    if !direct {
+        let pred1 = prove_linked_bus_predicate(
+            tier,
+            &pred_vk_payload,
+            &linked_ctx,
+            &c_bus_1,
+            false,
+            &[0xE1; 32],
+        );
+        let pred1_stage = stage_and_crank_proof(
+            &mut svm,
+            &verifier_id,
+            &solver,
+            pred_vk_pda.as_ref().unwrap(),
+            &pred_vk_payload,
+            &[0x21; 32],
+            &pred1.statements_root,
+            tier.tag(),
+            &pred1.proof_bytes,
+            false,
+            "PREDICATE_BUS_LINK_1",
+        );
+        let app1_meta = send_meta(
+            &mut svm,
+            &[Instruction {
+                program_id: verifier_id,
+                accounts: vec![
+                    AccountMeta::new(solver.pubkey(), true),
+                    AccountMeta::new(pred1_stage, false),
+                    AccountMeta::new(mmr_pda, false),
+                ],
+                data: vec![OP_FINALIZE_APPEND_MMR],
+            }],
+            &solver,
+            &[&solver],
+        );
+        println!(
+            "[CU] OP_FINALIZE_APPEND_MMR (leaf 0, {tier:?}): {}",
+            app1_meta.compute_units_consumed
+        );
+    }
 
     let (order_path, _) = tree.opening(order_idx).unwrap();
     let fill1_binding = coreceipt_fill_binding(
@@ -1010,9 +1067,9 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     };
     let t_f1 = Instant::now();
     let (fill1_stmt, fill1_proved) =
-        prove_coreceipt_fill(&fill1_wit, SolanaSecurityTier::Standard128, &[0xD2; 32]).unwrap();
+        prove_coreceipt_fill(&fill1_wit, tier, &[0xD2; 32]).unwrap();
     println!(
-        "[PROVE] CoReceiptFill #1 (250/600, S128): {:.2} ms, proof={} B",
+        "[PROVE] CoReceiptFill #1 (250/600, {tier:?}): {:.2} ms, proof={} B",
         t_f1.elapsed().as_secs_f64() * 1_000.0,
         fill1_proved.proof_bytes.len()
     );
@@ -1040,7 +1097,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         )
     );
 
-    let (fill1_stage, _, _, _) = stage_and_crank_proof(
+    let fill1_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &solver,
@@ -1048,9 +1105,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         fill_vk_payload,
         &[0x22; 32],
         &fill1_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &fill1_proved.proof_bytes,
-        "CORECEIPT_FILL_1_S128",
+        false,
+        "CORECEIPT_FILL_1",
     );
 
     let fill1_begin_args = FlashBeginCoReceiptFillArgs {
@@ -1069,7 +1127,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
             vk_digest: pred_vk_digest,
             linked_context_digest: linked_ctx,
             batch_count: 1,
-            security_tier: ZK_RECEIPT_TIER_STANDARD128,
+            security_tier: tier.tag(),
             num_siblings: 0, // < 1,000 CU PQMMRA02 recent_ring fast path!
             siblings: [[0u8; 32]; MAX_MMR_SIBLINGS],
         }),
@@ -1093,7 +1151,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         Some((&solver_tok_a, &tok22)),
     )
     .unwrap();
-    let unpaired_err = send_err(&mut svm, &[unpaired_ix], &solver, &[&solver]);
+    let unpaired_err = send_err(&mut svm, &prepend(vec![unpaired_ix], &c_bus_1, false), &solver, &[&solver]);
     expect_custom(
         &unpaired_err,
         DreggError::CoReceiptAtomicPairMissing as u32,
@@ -1106,32 +1164,32 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         ix_token22_transfer_checked(&solver_tok_a, &mint_a, &dex_tok_a, &solver.pubkey(), 250, 6),
         ix_token22_transfer_checked(&dex_tok_b, &mint_b, &solver_tok_b, &dex_pool.pubkey(), 499, 6),
     ];
-    let mut underpay_ixs = vec![ix_compute_unit_limit(1_400_000)];
-    underpay_ixs.extend(
-        build_atomic_flash_fill_instructions(
-            &program_id,
-            &solver.pubkey(),
-            &verifier_id,
-            &fill1_stage,
-            &pool_id,
-            &fill1_begin_args,
-            Some(&mmr_pda),
-            Some((&solver_tok_a, &tok22)),
-            underpay_swap,
-            &FlashSettleCoReceiptFillArgs {
-                buy_delivered: 499,
-                buy_decimals: 6,
-            },
-            Some((&solver_tok_b, &tok22)),
-        )
-        .unwrap(),
-    );
+    let underpay_ixs = build_atomic_flash_fill_instructions(
+        &program_id,
+        &solver.pubkey(),
+        &verifier_id,
+        &fill1_stage,
+        &pool_id,
+        &fill1_begin_args,
+        Some(&mmr_pda),
+        Some((&solver_tok_a, &tok22)),
+        underpay_swap,
+        &FlashSettleCoReceiptFillArgs {
+            buy_delivered: 499,
+            buy_decimals: 6,
+        },
+        Some((&solver_tok_b, &tok22)),
+    )
+    .unwrap();
+    let underpay_ixs = prepend(underpay_ixs, &c_bus_1, false);
+    let before_mmr = svm.get_account(&mmr_pda).unwrap();
     let underpay_err = send_err(&mut svm, &underpay_ixs, &solver, &[&solver, &dex_pool]);
     expect_custom(
         &underpay_err,
         DreggError::CoReceiptShortfall as u32,
         "under-delivering 499 < 500 Token-B",
     );
+    assert_eq!(svm.get_account(&mmr_pda).unwrap(),before_mmr);
     // Confirm 100% atomic rollback: zero state changed, stage still verified!
     assert_eq!(token22_balance(&svm, &vault_a_tok), 1_000);
     assert_eq!(token22_balance(&svm, &solver_tok_a), 0);
@@ -1146,26 +1204,24 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         ix_token22_transfer_checked(&solver_tok_a, &mint_a, &dex_tok_a, &solver.pubkey(), 250, 6),
         ix_token22_transfer_checked(&dex_tok_b, &mint_b, &solver_tok_b, &dex_pool.pubkey(), 500, 6),
     ];
-    let mut fill1_ixs = vec![ix_compute_unit_limit(1_400_000)];
-    fill1_ixs.extend(
-        build_atomic_flash_fill_instructions(
-            &program_id,
-            &solver.pubkey(),
-            &verifier_id,
-            &fill1_stage,
-            &pool_id,
-            &fill1_begin_args,
-            Some(&mmr_pda),
-            Some((&solver_tok_a, &tok22)),
-            swap1,
-            &FlashSettleCoReceiptFillArgs {
-                buy_delivered: 500,
-                buy_decimals: 6,
-            },
-            Some((&solver_tok_b, &tok22)),
-        )
-        .unwrap(),
-    );
+    let fill1_ixs = build_atomic_flash_fill_instructions(
+        &program_id,
+        &solver.pubkey(),
+        &verifier_id,
+        &fill1_stage,
+        &pool_id,
+        &fill1_begin_args,
+        Some(&mmr_pda),
+        Some((&solver_tok_a, &tok22)),
+        swap1,
+        &FlashSettleCoReceiptFillArgs {
+            buy_delivered: 500,
+            buy_decimals: 6,
+        },
+        Some((&solver_tok_b, &tok22)),
+    )
+    .unwrap();
+    let fill1_ixs = prepend(fill1_ixs, &c_bus_1, false);
     let fill1_meta = send_meta(&mut svm, &fill1_ixs, &solver, &[&solver, &dex_pool]);
     println!(
         "[CU] ATOMIC PARTIAL FILL #1 (FLASH_BEGIN + PQMMRA02 + Token-2022 DEX swap + FLASH_SETTLE): {}",
@@ -1219,38 +1275,43 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let proc2_note = terms.buy_proceeds_note(700, &fill_secret, &nf_fill2);
     let proc2_cm = proc2_note.commitment();
 
-    let bus_salt_2 = [0x72; 32];
-    let bus_payload_2 =
-        coreceipt_fill_bus_words_80b(mint_a.as_array(), mint_b.as_array(), 350, 700);
-    let c_bus_2 =
-        bus_port_commitment(SCHEMA_CORECEIPT_FILL_V1, &bus_payload_2, &bus_salt_2).unwrap();
-    let pred2 = prove_linked_bus_predicate_s128(&pred_vk_payload, &linked_ctx, &c_bus_2, &[0xE2; 32]);
-    let (pred2_stage, _, _, _) = stage_and_crank_proof(
-        &mut svm,
-        &verifier_id,
-        &solver,
-        &pred_vk_pda,
-        &pred_vk_payload,
-        &[0x23; 32],
-        &pred2.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
-        &pred2.proof_bytes,
-        "PREDICATE_BUS_LINK_2_S128",
-    );
-    send_meta(
-        &mut svm,
-        &[Instruction {
-            program_id: verifier_id,
-            accounts: vec![
-                AccountMeta::new(solver.pubkey(), true),
-                AccountMeta::new(pred2_stage, false),
-                AccountMeta::new(mmr_pda, false),
-            ],
-            data: vec![OP_FINALIZE_APPEND_MMR],
-        }],
-        &solver,
-        &[&solver],
-    );
+    if !direct {
+        let pred2 = prove_linked_bus_predicate(
+            tier,
+            &pred_vk_payload,
+            &linked_ctx,
+            &c_bus_2,
+            true,
+            &[0xE2; 32],
+        );
+        let pred2_stage = stage_and_crank_proof(
+            &mut svm,
+            &verifier_id,
+            &solver,
+            pred_vk_pda.as_ref().unwrap(),
+            &pred_vk_payload,
+            &[0x23; 32],
+            &pred2.statements_root,
+            tier.tag(),
+            &pred2.proof_bytes,
+            false,
+            "PREDICATE_BUS_LINK_2",
+        );
+        send_meta(
+            &mut svm,
+            &[Instruction {
+                program_id: verifier_id,
+                accounts: vec![
+                    AccountMeta::new(solver.pubkey(), true),
+                    AccountMeta::new(pred2_stage, false),
+                    AccountMeta::new(mmr_pda, false),
+                ],
+                data: vec![OP_FINALIZE_APPEND_MMR],
+            }],
+            &solver,
+            &[&solver],
+        );
+    }
 
     let (rem1_path, _) = tree.opening(rem1_idx).unwrap();
     let fill2_binding = coreceipt_fill_binding(
@@ -1291,15 +1352,15 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     };
     let t_f2 = Instant::now();
     let (fill2_stmt, fill2_proved) =
-        prove_coreceipt_fill(&fill2_wit, SolanaSecurityTier::Standard128, &[0xD3; 32]).unwrap();
+        prove_coreceipt_fill(&fill2_wit, tier, &[0xD3; 32]).unwrap();
     assert_eq!(fill2_stmt.remainder_or_refund_cm, [0u8; 32]);
     println!(
-        "[PROVE] CoReceiptFill #2 (350/350 final closeout, S128): {:.2} ms, proof={} B",
+        "[PROVE] CoReceiptFill #2 (350/350 final closeout, {tier:?}): {:.2} ms, proof={} B",
         t_f2.elapsed().as_secs_f64() * 1_000.0,
         fill2_proved.proof_bytes.len()
     );
 
-    let (fill2_stage, _, _, _) = stage_and_crank_proof(
+    let fill2_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &solver,
@@ -1307,9 +1368,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         fill_vk_payload,
         &[0x24; 32],
         &fill2_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &fill2_proved.proof_bytes,
-        "CORECEIPT_FILL_2_S128",
+        true,
+        "CORECEIPT_FILL_2",
     );
 
     let fill2_begin_args = FlashBeginCoReceiptFillArgs {
@@ -1328,7 +1390,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
             vk_digest: pred_vk_digest,
             linked_context_digest: linked_ctx,
             batch_count: 1,
-            security_tier: ZK_RECEIPT_TIER_STANDARD128,
+            security_tier: tier.tag(),
             num_siblings: 0,
             siblings: [[0u8; 32]; MAX_MMR_SIBLINGS],
         }),
@@ -1337,27 +1399,53 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         ix_token22_transfer_checked(&solver_tok_a, &mint_a, &dex_tok_a, &solver.pubkey(), 350, 6),
         ix_token22_transfer_checked(&dex_tok_b, &mint_b, &solver_tok_b, &dex_pool.pubkey(), 700, 6),
     ];
-    let mut fill2_ixs = vec![ix_compute_unit_limit(1_400_000)];
-    fill2_ixs.extend(
-        build_atomic_flash_fill_instructions(
-            &program_id,
-            &solver.pubkey(),
-            &verifier_id,
-            &fill2_stage,
-            &pool_id,
-            &fill2_begin_args,
-            Some(&mmr_pda),
-            Some((&solver_tok_a, &tok22)),
-            swap2,
-            &FlashSettleCoReceiptFillArgs {
-                buy_delivered: 700,
-                buy_decimals: 6,
-            },
-            Some((&solver_tok_b, &tok22)),
-        )
-        .unwrap(),
+    let mut fill2_ixs = build_atomic_flash_fill_instructions(
+        &program_id,
+        &solver.pubkey(),
+        &verifier_id,
+        &fill2_stage,
+        &pool_id,
+        &fill2_begin_args,
+        Some(&mmr_pda),
+        Some((&solver_tok_a, &tok22)),
+        swap2,
+        &FlashSettleCoReceiptFillArgs {
+            buy_delivered: 700,
+            buy_decimals: 6,
+        },
+        Some((&solver_tok_b, &tok22)),
+    )
+    .unwrap();
+    // If the last tree has not already consumed the final check, finish
+    // it in the application packet. A wrong MMR context must roll back
+    // both the proof-account transition and every token movement.
+    let pre_final = svm.get_account(&fill2_stage).unwrap();
+    assert!(zk_stage_can_finish(&pre_final.data));
+    let packet = zk_finish_stage(
+        &verifier_id,
+        &fill2_stage,
+        &pre_final.data,
+        fill2_ixs.remove(0),
+    ).unwrap();
+    let mut packet = prepend(packet, &c_bus_2, true);
+    let begin = packet.len() - 1;
+    println!("[FLASH2] crank_in_apply={begin}");
+    packet.extend(fill2_ixs);
+    let mut wrong = fill2_begin_args;
+    wrong.mmr_link.as_mut().unwrap().linked_context_digest[31] ^= 1;
+    let mut wrong_packet = packet.clone();
+    wrong_packet[begin].data = wrong.encode_vec().unwrap();
+    expect_custom(
+        &send_err(&mut svm, &wrong_packet, &solver, &[&solver, &dex_pool]),
+        DreggError::CoReceiptMmrLinkFailed as u32,
+        "wrong linked predicate context",
     );
-    let fill2_meta = send_meta(&mut svm, &fill2_ixs, &solver, &[&solver, &dex_pool]);
+    assert_eq!(svm.get_account(&fill2_stage).unwrap().data, pre_final.data);
+    assert_eq!(token22_balance(&svm, &vault_a_tok), 750);
+    assert_eq!(token22_balance(&svm, &vault_b_tok), 500);
+    assert!(svm.get_account(&pool5_nullifier_pda(&program_id, &pool_id, &nf_fill2).0).is_none());
+    check_pool_sync(&svm, &tree);
+    let fill2_meta = send_meta(&mut svm, &packet, &solver, &[&solver, &dex_pool]);
     println!(
         "[CU] ATOMIC PARTIAL FILL #2 (final closeout rem_after=0): {}",
         fill2_meta.compute_units_consumed
@@ -1402,8 +1490,8 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
 
     // ---------------------------------------------------------------------------------------------
     // 4. Maker scans `DRGDISC2` `ML-KEM-1024` memos, discovers BOTH `BuyProceedsNote`s
-    //    (`500 + 700 = 1,200 Token-B`), proves `8-to-1` `Pool5Consolidate` (`S128`), spends them
-    //    on-chain (`S128`), verifies relayer recipient-hijack rejection, AND verifies adversarial
+    //    (`500 + 700 = 1,200 Token-B`), proves `8-to-1` `Pool5Consolidate`, spends them
+    //    on-chain, verifies relayer recipient-hijack rejection, AND verifies adversarial
     //    `Everyday80 -> Standard128` downgrade refusal!
     // ---------------------------------------------------------------------------------------------
     let discovered = maker_vault.scan_pool5_discovery_memos(
@@ -1420,7 +1508,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     let (p1_path, _) = tree.opening(discovered[0].leaf_idx as u32).unwrap();
     let (p2_path, _) = tree.opening(discovered[1].leaf_idx as u32).unwrap();
 
-    // 4a. Adversarial: Everyday80 proof against an S128 pool MUST be rejected!
+    // 4a. Build the two-note spend. The stronger control also tests both downgrade paths.
     let spend2_memo_hash = [0xB2; 32];
     let spend2_binding = pool5_spend_binding(
         program_id.as_array(),
@@ -1459,86 +1547,72 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         reveal_pub_asset_when_zero: false,
         binding: spend2_binding,
     };
-    let e80_bundle = maker_vault.prove_spend(&spend_proceeds_e80_req, &[0xD4; 32]).unwrap();
+    if tier == SolanaSecurityTier::Standard128 {
+        let e80_bundle = maker_vault
+            .prove_spend(&spend_proceeds_e80_req, &[0xD4; 32])
+            .unwrap();
 
-    // Downgrade check #1: submitting an Everyday80 proof into a Standard128 stage fails at
-    // `OP_FREEZE_STAGE` with `dsig_solana_wire::wire::ERR_TIER_DOWNGRADE = 19`!
-    let down_salt = [0x41; 32];
-    let down_stage = zk_stage_pda(&verifier_id, &maker.pubkey(), &down_salt);
-    let s128_off = zk_stage_payload_off_for_tier(ZK_RECEIPT_TIER_STANDARD128).unwrap();
-    let s128_tail = VkView::parse(spend_vk_payload)
-        .unwrap()
-        .wprg
-        .scratch_tail_bytes_for_tier(ZK_RECEIPT_TIER_STANDARD128);
-    send_meta(
-        &mut svm,
-        &[ix_zk_init_stage_with_tier(
+        // Downgrade check #1: submitting an Everyday80 proof into a Standard128 stage fails at
+        // `OP_FREEZE_STAGE` with `dsig_solana_wire::wire::ERR_TIER_DOWNGRADE = 19`!
+        let down_salt = [0x41; 32];
+        let down_stage = zk_stage_pda(&verifier_id, &maker.pubkey(), &down_salt);
+        let s128_tail = VkView::parse(spend_vk_payload)
+            .unwrap()
+            .wprg
+            .scratch_tail_bytes_for_tier(ZK_RECEIPT_TIER_STANDARD128);
+        let down_packets = zk_stage_packets_v1(
             &verifier_id,
             &maker.pubkey(),
             &spend_vk_pda,
             &down_salt,
             &e80_bundle.statements_root,
             ZK_RECEIPT_TIER_STANDARD128,
-            e80_bundle.proof_bytes.len() as u32,
-        )],
-        &maker,
-        &[&maker],
-    );
-    {
-        let cur = svm.get_account(&down_stage).unwrap().data.len();
-        if cur < s128_off + ZK_MAX_CHUNK {
-            let steps = (s128_off + ZK_MAX_CHUNK - cur).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-            for batch in ixs_zk_grow_stage_packed(&verifier_id, &maker.pubkey(), &down_stage, steps) {
-                send_meta(&mut svm, &batch, &maker, &[&maker]);
-            }
+            &e80_bundle.proof_bytes,
+            s128_tail,
+            0,
+        )
+        .unwrap();
+        let (last, uploads) = down_packets.split_last().unwrap();
+        let mut cost = Cost::default();
+        for packet in uploads {
+            cost.send(&mut svm, &maker, packet);
         }
-    }
-    for ix in ixs_zk_write_stage(&verifier_id, &maker.pubkey(), &down_stage, &e80_bundle.proof_bytes) {
-        send_meta(&mut svm, &[ix], &maker, &[&maker]);
-    }
-    {
-        let target = s128_off + e80_bundle.proof_bytes.len() + s128_tail;
-        let cur = svm.get_account(&down_stage).unwrap().data.len();
-        if cur < target {
-            let steps = (target - cur).div_ceil(dsig_solana_wire::wire::MAX_RESIZE_STEP);
-            for batch in ixs_zk_grow_stage_packed(&verifier_id, &maker.pubkey(), &down_stage, steps) {
-                send_meta(&mut svm, &batch, &maker, &[&maker]);
-            }
-        }
-    }
-    let freeze_down_err = send_err(
-        &mut svm,
-        &[ix_zk_freeze_stage(&verifier_id, &maker.pubkey(), &spend_vk_pda, &down_stage)],
-        &maker,
-        &[&maker],
-    );
-    assert_eq!(ERR_TIER_DOWNGRADE, ZK_ERR_TIER_DOWNGRADE);
-    expect_custom(
-        &freeze_down_err,
-        ERR_TIER_DOWNGRADE,
-        "E80 proof in S128 stage -> ERR_TIER_DOWNGRADE",
-    );
-    send_meta(&mut svm, &[ix_zk_close_stage(&verifier_id, &maker.pubkey(), &down_stage)], &maker, &[&maker]);
+        let freeze_down_err = send_err(&mut svm, last, &maker, &[&maker]);
+        assert_eq!(ERR_TIER_DOWNGRADE, ZK_ERR_TIER_DOWNGRADE);
+        expect_custom(
+            &freeze_down_err,
+            ERR_TIER_DOWNGRADE,
+            "E80 proof in S128 stage -> ERR_TIER_DOWNGRADE",
+        );
+        send_meta(
+            &mut svm,
+            &[ix_zk_close_stage(
+                &verifier_id,
+                &maker.pubkey(),
+                &down_stage,
+            )],
+            &maker,
+            &[&maker],
+        );
 
-    // Downgrade check #2: genuinely verified Everyday80 stage (`PQVERF02` receipt with tier=1)
-    // submitted to an S128 `DRGPOOL5` pool MUST be rejected by `dreggference_program.so`!
-    let (e80_stage, _, _, _) = stage_and_crank_proof(
-        &mut svm,
-        &verifier_id,
-        &maker,
-        &spend_vk_pda,
-        spend_vk_payload,
-        &[0x42; 32],
-        &e80_bundle.statements_root,
-        ZK_RECEIPT_TIER,
-        &e80_bundle.proof_bytes,
-        "ADVERSARIAL_E80_ON_S128_POOL",
-    );
-    let pool_down_err = send_err(
-        &mut svm,
-        &[
-            ix_compute_unit_limit(400_000),
-            ix_spend_pool5_private(
+        // Downgrade check #2: genuinely verified Everyday80 stage (`PQVERF02` receipt with tier=1)
+        // submitted to an S128 `DRGPOOL5` pool MUST be rejected by `dreggference_program.so`!
+        let e80_stage = stage_and_crank_proof(
+            &mut svm,
+            &verifier_id,
+            &maker,
+            &spend_vk_pda,
+            spend_vk_payload,
+            &[0x42; 32],
+            &e80_bundle.statements_root,
+            ZK_RECEIPT_TIER,
+            &e80_bundle.proof_bytes,
+            false,
+            "ADVERSARIAL_E80_ON_S128_POOL",
+        );
+        let pool_down_err = send_err(
+            &mut svm,
+            &[ix_spend_pool5_private(
                 &program_id,
                 &maker.pubkey(),
                 &verifier_id,
@@ -1556,21 +1630,26 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
                     decimals: 6,
                 },
                 Some((&maker_tok_b, &tok22)),
-            ),
-        ],
-        &maker,
-        &[&maker],
-    );
-    expect_custom(
-        &pool_down_err,
-        DreggError::ZkTierDowngrade as u32,
-        "verified E80 receipt rejected by S128 DRGPOOL5 pool",
-    );
-    // Clean up rejected E80 stage (100% rent refund).
-    send_meta(&mut svm, &[ix_zk_close_stage(&verifier_id, &maker.pubkey(), &e80_stage)], &maker, &[&maker]);
-    assert_eq!(token22_balance(&svm, &maker_tok_b), 0);
+            )],
+            &maker,
+            &[&maker],
+        );
+        expect_custom(
+            &pool_down_err,
+            DreggError::ZkTierDowngrade as u32,
+            "verified E80 receipt rejected by S128 DRGPOOL5 pool",
+        );
+        // Clean up rejected E80 stage (100% rent refund).
+        send_meta(
+            &mut svm,
+            &[ix_zk_close_stage(&verifier_id, &maker.pubkey(), &e80_stage)],
+            &maker,
+            &[&maker],
+        );
+        assert_eq!(token22_balance(&svm, &maker_tok_b), 0);
+    }
 
-    // 4b. Prove real `8-to-1` `Pool5Consolidate` (`Standard128`, `pool5_consolidate_d2.wprg.gz`)
+    // 4b. Prove real `8-to-1` `Pool5Consolidate` (`pool5_consolidate_d2.wprg.gz`)
     //     consolidating the 2 discovered `BuyProceedsNote`s (`500 + 700 = 1,200 Token-B`) + 6 dummy
     //     slots and verify it directly on-chain on `dsig_solana_sbf.so`!
     let maker_custody =
@@ -1603,7 +1682,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     };
     let t_cons = Instant::now();
     let (cons_stmt, cons_note, cons_proved) =
-        prove_pool5_consolidate(&cons_wit, SolanaSecurityTier::Standard128, &[0xD5; 32]).unwrap();
+        prove_pool5_consolidate(&cons_wit, tier, &[0xD5; 32]).unwrap();
     assert_eq!(cons_note.amount, 1_200);
     assert_eq!(cons_note.asset_id, mint_b.to_bytes());
     assert_eq!(cons_note.owner_root, maker_desc.owner_root);
@@ -1611,11 +1690,11 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         assert_eq!(cons_stmt.nfs[k], [0u8; 32], "dummy slot {k} must not burn a nullifier");
     }
     println!(
-        "[PROVE] Pool5Consolidate 8-to-1 (500+700 -> 1,200 Token-B, S128): {:.2} ms, proof={} B",
+        "[PROVE] Pool5Consolidate 8-to-1 (500+700 -> 1,200 Token-B, {tier:?}): {:.2} ms, proof={} B",
         t_cons.elapsed().as_secs_f64() * 1_000.0,
         cons_proved.proof_bytes.len()
     );
-    let (cons_stage, _, _, _) = stage_and_crank_proof(
+    let cons_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &maker,
@@ -1623,9 +1702,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         cons_vk_payload,
         &[0x43; 32],
         &cons_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &cons_proved.proof_bytes,
-        "POOL5_CONSOLIDATE_8TO1_S128",
+        false,
+        "POOL5_CONSOLIDATE_8TO1",
     );
     let cons_fin = send_meta(
         &mut svm,
@@ -1646,55 +1726,55 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
             cons_vk_digest,
             &cons_proved.statements_root,
             1,
-            SolanaSecurityTier::Standard128,
+            tier,
         ),
-        Ok(SolanaSecurityTier::Standard128)
+        Ok(tier)
     );
 
     // 4c. Maker spends both discovered `BuyProceedsNote`s (`500 + 700 = 1,200 Token-B`) on-chain
-    //     under `Standard128`: `200 Token-B` consolidated shielded note + `1,000 Token-B` withdrawal!
-    let spend_proceeds_s128_req = Pool5SpendRequest {
-        tier: SolanaSecurityTier::Standard128,
+    //     `200 Token-B` consolidated shielded note + `1,000 Token-B` withdrawal!
+    let withdraw_req = Pool5SpendRequest {
+        tier,
         ..spend_proceeds_e80_req
     };
-    let s128_spend_bundle = maker_vault
-        .prove_spend(&spend_proceeds_s128_req, &[0xD6; 32])
+    let withdraw_bundle = maker_vault
+        .prove_spend(&withdraw_req, &[0xD6; 32])
         .unwrap();
-    let (s128_spend_stage, _, _, _) = stage_and_crank_proof(
+    let withdraw_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &maker,
         &spend_vk_pda,
         spend_vk_payload,
         &[0x44; 32],
-        &s128_spend_bundle.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
-        &s128_spend_bundle.proof_bytes,
-        "SPEND2_WITHDRAW_PROCEEDS_S128",
+        &withdraw_bundle.statements_root,
+        tier.tag(),
+        &withdraw_bundle.proof_bytes,
+        false,
+        "SPEND2_WITHDRAW_PROCEEDS",
     );
     // P0 Tooth (Relayer Recipient-Hijack Rejection): substituting `attacker_tok_b` (or `attacker`)
     // on an already-verified `SPEND_POOL5_PRIVATE` proof MUST fail on-chain via deterministic
-    // `pool5_spend_binding`, leaving `attacker_tok_b` at 0 and `s128_spend_stage` untouched!
+    // `pool5_spend_binding`, leaving `attacker_tok_b` at 0 and `withdraw_stage` untouched!
     let attacker = Keypair::new();
     let attacker_tok_b = create_token22_account(&mut svm, mint_b, attacker.pubkey(), 0);
     let hijack_err = send_err(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_spend_pool5_private(
                 &program_id,
                 &maker.pubkey(),
                 &verifier_id,
-                &s128_spend_stage,
+                &withdraw_stage,
                 &pool_id,
                 &maker.pubkey(),
                 &SpendPool5PrivateArgs {
-                    pool_root: s128_spend_bundle.statement.pool_root,
-                    nf0: s128_spend_bundle.statement.nf0,
-                    nf1: s128_spend_bundle.statement.nf1,
-                    cm_out: s128_spend_bundle.statement.cm_out,
-                    pub_asset: s128_spend_bundle.statement.pub_asset,
-                    pub_out: s128_spend_bundle.statement.pub_out,
+                    pool_root: withdraw_bundle.statement.pool_root,
+                    nf0: withdraw_bundle.statement.nf0,
+                    nf1: withdraw_bundle.statement.nf1,
+                    cm_out: withdraw_bundle.statement.cm_out,
+                    pub_asset: withdraw_bundle.statement.pub_asset,
+                    pub_out: withdraw_bundle.statement.pub_out,
                     memo_hash: spend2_memo_hash,
                     decimals: 6,
                 },
@@ -1710,26 +1790,25 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         "relayer recipient_tok hijack rejected on-chain",
     );
     assert_eq!(token22_balance(&svm, &attacker_tok_b), 0);
-    assert!(zk_stage_verified(&svm.get_account(&s128_spend_stage).unwrap().data));
+    assert!(zk_stage_verified(&svm.get_account(&withdraw_stage).unwrap().data));
 
     let spend2_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_spend_pool5_private(
                 &program_id,
                 &maker.pubkey(),
                 &verifier_id,
-                &s128_spend_stage,
+                &withdraw_stage,
                 &pool_id,
                 &maker.pubkey(),
                 &SpendPool5PrivateArgs {
-                    pool_root: s128_spend_bundle.statement.pool_root,
-                    nf0: s128_spend_bundle.statement.nf0,
-                    nf1: s128_spend_bundle.statement.nf1,
-                    cm_out: s128_spend_bundle.statement.cm_out,
-                    pub_asset: s128_spend_bundle.statement.pub_asset,
-                    pub_out: s128_spend_bundle.statement.pub_out,
+                    pool_root: withdraw_bundle.statement.pool_root,
+                    nf0: withdraw_bundle.statement.nf0,
+                    nf1: withdraw_bundle.statement.nf1,
+                    cm_out: withdraw_bundle.statement.cm_out,
+                    pub_asset: withdraw_bundle.statement.pub_asset,
+                    pub_out: withdraw_bundle.statement.pub_out,
                     memo_hash: spend2_memo_hash,
                     decimals: 6,
                 },
@@ -1743,14 +1822,14 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         "[CU] SPEND_POOL5_PRIVATE (spend 500+700 Token-B -> 200 shielded + 1,000 Token-B withdrawal): {}",
         spend2_meta.compute_units_consumed
     );
-    assert!(svm.get_account(&s128_spend_stage).is_none());
-    for cm in s128_spend_bundle.statement.cm_out {
+    assert!(svm.get_account(&withdraw_stage).is_none());
+    for cm in withdraw_bundle.statement.cm_out {
         tree.insert(cm).unwrap();
     }
     check_pool_sync(&svm, &tree);
 
     // ---------------------------------------------------------------------------------------------
-    // 5. Unbricked Opcode `101` (`CANCEL_OR_RECLAIM_CORECEIPT`) End-to-End under `Standard128`
+    // 5. Unbricked Opcode `101` (`CANCEL_OR_RECLAIM_CORECEIPT`)
     //    verified against `meta.coreceipt_fill_vk_digest`:
     //    - 5a: Owner Cancel (`mode = 0`, slot `150 <= 500`): refunds `150` shielded + `50` public
     //          Token-A, AND proves a subsequent solver fill collides on the EXACT SAME `fill_key`
@@ -1773,7 +1852,6 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_deposit_pool5_note(
                 &program_id,
                 &maker.pubkey(),
@@ -1830,7 +1908,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         binding: cancel2_binding,
     };
     let (cancel2_stmt, cancel2_proved) =
-        prove_coreceipt_fill(&cancel2_wit, SolanaSecurityTier::Standard128, &[0xD7; 32]).unwrap();
+        prove_coreceipt_fill(&cancel2_wit, tier, &[0xD7; 32]).unwrap();
     assert_eq!(cancel2_stmt.nf, nf_order2);
     assert_eq!(cancel2_stmt.remainder_or_refund_cm, refund2_cm);
     assert_eq!(
@@ -1853,7 +1931,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
             6,
         )
     );
-    let (cancel2_stage, _, _, _) = stage_and_crank_proof(
+    let cancel2_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &maker,
@@ -1861,14 +1939,14 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         fill_vk_payload,
         &[0x45; 32],
         &cancel2_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &cancel2_proved.proof_bytes,
-        "CORECEIPT_OWNER_CANCEL_S128",
+        false,
+        "CORECEIPT_OWNER_CANCEL",
     );
     let cancel2_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_cancel_or_reclaim_coreceipt(
                 &program_id,
                 &maker.pubkey(),
@@ -1936,12 +2014,12 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         binding: fill_dup_binding,
     };
     let (fill_dup_stmt, fill_dup_proved) =
-        prove_coreceipt_fill(&fill_dup_wit, SolanaSecurityTier::Standard128, &[0xD8; 32]).unwrap();
+        prove_coreceipt_fill(&fill_dup_wit, tier, &[0xD8; 32]).unwrap();
     assert_eq!(
         fill_dup_stmt.nf, nf_order2,
         "1-Note-1-Nullifier Law: solver fill and maker cancel MUST emit the exact same fill_key nullifier"
     );
-    let (fill_dup_stage, _, _, _) = stage_and_crank_proof(
+    let fill_dup_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &solver,
@@ -1949,9 +2027,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         fill_vk_payload,
         &[0x46; 32],
         &fill_dup_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &fill_dup_proved.proof_bytes,
-        "CORECEIPT_POST_CANCEL_DOUBLE_SPEND_S128",
+        false,
+        "CORECEIPT_POST_CANCEL_DOUBLE_SPEND",
     );
     let fill_dup_begin = FlashBeginCoReceiptFillArgs {
         pool_root: root_before_cancel,
@@ -1966,29 +2045,26 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         sell_decimals: 6,
         mmr_link: None,
     };
-    let mut dup_ixs = vec![ix_compute_unit_limit(1_400_000)];
-    dup_ixs.extend(
-        build_atomic_flash_fill_instructions(
-            &program_id,
-            &solver.pubkey(),
-            &verifier_id,
-            &fill_dup_stage,
-            &pool_id,
-            &fill_dup_begin,
-            None,
-            Some((&solver_tok_a, &tok22)),
-            vec![
-                ix_token22_transfer_checked(&solver_tok_a, &mint_a, &dex_tok_a, &solver.pubkey(), 200, 6),
-                ix_token22_transfer_checked(&dex_tok_b, &mint_b, &solver_tok_b, &dex_pool.pubkey(), 400, 6),
-            ],
-            &FlashSettleCoReceiptFillArgs {
-                buy_delivered: 400,
-                buy_decimals: 6,
-            },
-            Some((&solver_tok_b, &tok22)),
-        )
-        .unwrap(),
-    );
+    let dup_ixs = build_atomic_flash_fill_instructions(
+        &program_id,
+        &solver.pubkey(),
+        &verifier_id,
+        &fill_dup_stage,
+        &pool_id,
+        &fill_dup_begin,
+        None,
+        Some((&solver_tok_a, &tok22)),
+        vec![
+            ix_token22_transfer_checked(&solver_tok_a, &mint_a, &dex_tok_a, &solver.pubkey(), 200, 6),
+            ix_token22_transfer_checked(&dex_tok_b, &mint_b, &solver_tok_b, &dex_pool.pubkey(), 400, 6),
+        ],
+        &FlashSettleCoReceiptFillArgs {
+            buy_delivered: 400,
+            buy_decimals: 6,
+        },
+        Some((&solver_tok_b, &tok22)),
+    )
+    .unwrap();
     let dup_err = send_err(&mut svm, &dup_ixs, &solver, &[&solver, &dex_pool]);
     expect_custom(
         &dup_err,
@@ -2013,7 +2089,6 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_deposit_pool5_note(
                 &program_id,
                 &maker.pubkey(),
@@ -2067,8 +2142,8 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         binding: reclaim3_binding,
     };
     let (_, reclaim3_proved) =
-        prove_coreceipt_fill(&reclaim3_wit, SolanaSecurityTier::Standard128, &[0xD9; 32]).unwrap();
-    let (reclaim3_stage, _, _, _) = stage_and_crank_proof(
+        prove_coreceipt_fill(&reclaim3_wit, tier, &[0xD9; 32]).unwrap();
+    let reclaim3_stage = stage_and_crank_proof(
         &mut svm,
         &verifier_id,
         &maker,
@@ -2076,9 +2151,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         fill_vk_payload,
         &[0x47; 32],
         &reclaim3_proved.statements_root,
-        ZK_RECEIPT_TIER_STANDARD128,
+        tier.tag(),
         &reclaim3_proved.proof_bytes,
-        "CORECEIPT_POST_EXPIRY_RECLAIM_S128",
+        false,
+        "CORECEIPT_POST_EXPIRY_RECLAIM",
     );
     let reclaim3_args = CancelOrReclaimCoReceiptArgs {
         pool_root: root_before_reclaim,
@@ -2091,10 +2167,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
         decimals: 6,
     };
     // Before expiry (`slot 150 <= 500`), post-expiry reclaim MUST fail with `CoReceiptNotYetExpired`!
+    warp_slot(&mut svm, terms3.expiry_slot);
     let early_reclaim_err = send_err(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_cancel_or_reclaim_coreceipt(
                 &program_id,
                 &maker.pubkey(),
@@ -2116,11 +2192,10 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     );
 
     // Advance past `expiry_slot = 500` -> post-expiry reclaim succeeds and refunds all 150 Token-A!
-    warp_slot(&mut svm, 501);
+    warp_slot(&mut svm, terms3.expiry_slot + 1);
     let reclaim3_meta = send_meta(
         &mut svm,
         &[
-            ix_compute_unit_limit(400_000),
             ix_cancel_or_reclaim_coreceipt(
                 &program_id,
                 &maker.pubkey(),
@@ -2156,7 +2231,7 @@ fn litesvm_sbfv3_pool5_coreceipt_s128_rolling_partial_fills_discovery_consolidat
     assert_eq!(va_final.total_inflow, 1_350);
     assert_eq!(va_final.total_outflow, 800);
     println!(
-        "[E2E PASS] Full SBPFv3 LiteSVM S128 DRGPOOL5 + CoReceiptFill + Opcode 101 Cancel/Reclaim + PQMMRA02 + DRGDISC2 + 8-to-1 Consolidate finished in {:.2} s",
+        "[E2E PASS] Full SBPFv3 LiteSVM {tier:?} DRGPOOL5 + CoReceiptFill + Opcode 101 Cancel/Reclaim + PQMMRA02 + DRGDISC2 + 8-to-1 Consolidate finished in {:.2} s",
         t_start.elapsed().as_secs_f64()
     );
 }
