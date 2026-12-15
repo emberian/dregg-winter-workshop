@@ -94,6 +94,22 @@ def estimate(r, k, queries, digest=48):
     return staged(r, (k,), queries, digest)
 
 
+def quarter_layouts(queries, digest=48):
+    """Expected complete wire bytes for two fixed shapes at the same sampling cost.
+
+    Independent uniform draws with replacement and merged paths. The 64-row
+    layout has a smaller terminal message, the 32-row code shorter samples.
+    This prices the supplied knobs. It does not qualify a security profile.
+    """
+    quarter = 21_672 + (5_960 - 48) + digest + sum(estimate(9, 6, queries, digest))
+    # The row code commits 32 words per position in a height-18 tree.
+    # Recover five per distinct sample from the 456-element projection.
+    siblings = sum(2 * occupied(i, queries) - occupied(i + 1, queries) for i in range(18))
+    rows = (21_672 + (4_760 - 48) + digest + 456 * 40
+            + 27 * 8 * occupied(18, queries) + digest * siblings)
+    return quarter, rows
+
+
 def schedules(prefix=()):
     """All ordered folds leaving 6..12 terminal variables out of 14."""
     used = sum(prefix)
@@ -136,6 +152,11 @@ def report():
     print(f"JSPQ {len(proof):,} B = {prefix:,} before opening + {sum(measured):,} below"
           f" + {len(proof)-prefix-sum(measured):,} other opening bytes")
     print(f"Proposed call {len(call):,} B, calldata floor {costs(call)[1]:,} gas")
+    print("Wire shape sensitivities (no security recalibration)")
+    print("Draws   digest   64 rows   32 rows")
+    for q, width in [(19, 32), (40, 48), (56, 48), (58, 48)]:
+        first, second = quarter_layouts(q, width)
+        print(f"{q:5} {width:8} {first:9,.0f} {second:9,.0f}")
     print("Three terms only         r k  q     paths   samples     coeff     total")
 
     def row(label, shape, parts):
