@@ -50,9 +50,9 @@ a finalization packet twice when it shares a crank.
 
 | zkLean word + 16 Shout reads | Proof bytes | Upload through first | Cranks including first | Warm packets incl close | CU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| One statement | 103,860 | 27 | 6 | 32 | 6,548,599 |
-| Four | 131,980 | 35 | 7 | 41 | 7,400,458 |
-| Eight | 161,996 | 42 | 8 | 49 | 8,127,724 |
+| One statement | 103,860 | 27 | 6 | 32 | 6,053,151 |
+| Four | 131,980 | 35 | 7 | 41 | 6,850,608 |
+| Eight | 161,996 | 42 | 8 | 49 | 7,542,173 |
 
 Eight cranks for eight statements sounds like one transaction each.
 The actual average is 6.125 signed packets per statement. The shared
@@ -135,7 +135,7 @@ token account failed after the first leg's transfers. Both balances,
 the four markers, the tree, liability and the verified stage rolled back.
 
 * With the sponsor present, a different live token account owned by the
-  same recipient sufficed. One 1,355-byte packet and 170,943 CU settled
+  same recipient sufficed. One 1,355-byte packet and 170,950 CU settled
   the unchanged proof.
 * With the sponsor gone, the first sender could prove a single spend
   while the second account remained frozen. A later batch attempt failed
@@ -147,14 +147,14 @@ the four markers, the tree, liability and the verified stage rolled back.
 
 | Successful depth-two execution, warm key | Signed packets | CU |
 | --- | ---: | ---: |
-| Ordered pair including settlement | 121 | 51,911,545 |
-| First solo including settlement | 111 | 50,971,270 |
-| Second solo including settlement | 110 | 50,825,749 |
-| Both solo | 221 | 101,797,019 |
+| Ordered pair including settlement | 121 | 47,714,492 |
+| First solo including settlement | 112 | 46,836,471 |
+| Second solo including settlement | 110 | 46,625,214 |
+| Both solo | 222 | 93,461,685 |
 
 These compare alternatives, excluding negative probes and initial
 funding. A pair abandoned after verification **already spent 120
-packets**. Two solo retries bring that to 341 packets before the failed
+packets**. Two solo retries bring that to 342 packets before the failed
 settlement and rent recovery. Neither party should give up an independent
 opening, path source or fee budget merely because the aggregate is cheaper.
 The test uses a still-known root. If it expires, the wallet needs a new
@@ -181,13 +181,13 @@ were weakened to get these results.
 
 | Single JoinSplit | VK packets | Proof bytes | Stage packets | Stage CU | Token payout CU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Flat | 740 | 264,458 | 159 | 98,639,227 | 203,116 |
-| Banked | 174 | 267,674 | 145 | 43,289,768 | 200,559 |
+| Flat | 740 | 265,370 | 159 | 90,394,574 | 203,120 |
+| Banked | 174 | 268,890 | 145 | 39,229,704 | 200,564 |
 
 Both paid 80 + 20 and retained 1,100. Each payout is one additional
 918-byte packet. On the banked proof, the verifier cursors counted
-5,706 B before the opening, 15,600 B in initial leaves, 66,336 B in inner
-field values and **180,032 B in authentication siblings**. The extra
+5,706 B before the opening, 15,600 B in initial leaves, 66,624 B in inner
+field values and **180,960 B in authentication siblings**. The extra
 proof bytes relative to flat are within sampling variation. The principal
 saving is verification work. The banked key uses fewer packets, although
 checking its lowering took 7.56M CU versus 5.67M for the flat key.
@@ -203,15 +203,26 @@ input commitment, and appends to the signer's pinned MMR. It emits no
 private proof receipt. The pin binds the public mode, tier and program.
 A private-policy MMR refused a correct public evaluation.
 
-The first direct lot took 101 private verification packets and a
-1,992-byte, 119,749 CU packet containing the public evaluation, append,
-flash borrow, swap and repayment. The proof-backed first lot used 100
+The first direct lot took 99 private verification packets and a
+1,992-byte, 119,728 CU packet containing the public evaluation, append,
+flash borrow, swap and repayment. The proof-backed first lot used 101
 private verification packets, 39 predicate packets, one append and one
-application packet. Sampling accounts for the one-packet difference
+application packet. Sampling accounts for the two-packet difference
 between the private proofs. The direct version has **no predicate proof**
 or separate predicate key registration. Failed repayment rolled back
 the append. Never use this policy for a secret trace. Its entire witness
 is published, and the public mode is a separate choice at order creation.
+
+| First Token-2022 fill, warm keys | Signed v1 packets | Total CU | Peak CU |
+|---|---:|---:|---:|
+| Everyday80 public choice | 100 | 36,379,159 | 1,161,451 |
+| Everyday80 proved choice | 142 | 41,217,858 | 1,161,451 |
+| Standard128 proved choice | 323 | 100,791,262 | 1,057,717 |
+
+These costs include the predicate, MMR append, private fill verification
+and atomic swap. They exclude order creation, registration, failed probes
+and subsequent fills. The [field update](solana-row-compiler.md) applies
+to all three. The historical deployed swap used another program build.
 
 ## Reproduce locally
 

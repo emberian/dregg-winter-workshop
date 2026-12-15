@@ -59,7 +59,9 @@ must fit u64. For withdrawals the proof's memo word carries the entire
 The last signed packet verifies the last scalar step, applies the spend
 and reclaims the stage rent atomically. A second test branch removes
 the writer before the last step and lets a different payer finish and
-spend. Only the writer can reclaim stage rent. Wrong roots, a changed
+spend. On ordinary stages the writer alone can reclaim rent. The
+[leased branch](solana-rent-lease.md) instead closes to a dedicated
+reserve and tests recovery without the sponsor or writer. Wrong roots, a changed
 high payout byte, unfinished proofs and a replay against a free append
 slot all fail. Application replay protection comes from the nullifier
 accounts, independently of stage lifetime.
@@ -72,43 +74,43 @@ compute limit. Randomized proof lengths and PDA costs vary.
 
 | Profile and operation | Proof B | Signed B | Packets | CU | Peak CU |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Everyday80 transfer | 77,600 | 90,252 | 54 | 37,869,610 | 1,234,503 |
-| Recipient exit | 76,784 | 89,468 | 54 | 37,864,173 | 1,230,051 |
-| Change exit | 77,216 | 89,900 | 54 | 37,870,570 | 1,233,069 |
-| Standard128 transfer | 87,440 | 101,262 | 59 | 41,148,832 | 1,227,045 |
-| Recipient exit | 87,200 | 101,021 | 59 | 41,153,383 | 1,228,595 |
-| Change exit | 87,536 | 101,412 | 59 | 41,163,587 | 1,233,114 |
+| Everyday80 transfer | 77,216 | 88,956 | 50 | 34,468,526 | 1,315,521 |
+| Recipient exit | 77,600 | 89,372 | 50 | 34,479,451 | 1,315,521 |
+| Change exit | 77,264 | 89,036 | 50 | 34,471,897 | 1,315,521 |
+| Standard128 transfer | 87,488 | 100,431 | 55 | 37,754,061 | 1,315,524 |
+| Recipient exit | 87,248 | 100,179 | 55 | 37,759,181 | 1,315,524 |
+| Change exit | 87,488 | 100,463 | 55 | 37,766,092 | 1,315,524 |
 
 The two deposits used two packets totaling 760 bytes. Counting those
-deposits gives 164 packets and 113,642,205 CU at Everyday80, or 179
-and 123,496,154 at Standard128. Peak packet sizes were 4,065 and
+deposits gives 152 packets and 103,454,728 CU at Everyday80, or 167
+and 113,315,688 at Standard128. Peak packet sizes were 4,028 and
 4,096 bytes. These totals exclude rejected probes, the independent
 replay branch, program deployment and browser proving. The local pool
 kept 8,778,240 lamports of rent plus separate permanent records and
 nullifier markers. The temporary stage is expensive despite reclamation.
-The 77,072-byte settlement fixture occupied 260,829 account bytes and
-temporarily required 1,325,661,560 lamports in this LiteSVM.
+The 77,072-byte settlement fixture occupied 221,565 account bytes and
+temporarily required 1,126,200,440 lamports in this LiteSVM.
 
 ## What SBF derives
 
 Only a 509-byte statement and the compressed proof are uploaded. The
 77,072-byte transfer fixture used 21 packets through the first step,
-then 33 more. Its verification total fell from 53,021,374 CU to
-37,824,647 CU on the same bytes. That is a 28.7% reduction. The signed
-packets occupy 89,511 bytes through verification. The first step shares
+then 29 more. Its verification total fell from 53,021,374 CU to
+34,435,798 CU on the same bytes. That is a 35.1% reduction. The signed
+packets occupy 88,599 bytes through verification. The first step shares
 the last upload packet. Settlement fixtures exclude vault effects.
 
 | Phase | Packets | CU |
 | --- | ---: | ---: |
-| Upload, replay, lane check, first public factors | 21 | 1,023,001 |
-| Remaining hidden checks, bank and expansion | 18 | 19,519,915 |
-| Derive scalar, prepare shared map and equality factors | 1 | 1,057,809 |
-| Projection evaluation, recovered columns and Merkle paths | 9 | 10,198,791 |
-| Direct scalar contraction | 5 | 6,025,131 |
+| Upload, replay, lane check, first public factors | 21 | 931,703 |
+| Remaining hidden checks, bank and expansion | 14 | 16,939,522 |
+| Derive scalar, prepare shared map and equality factors | 1 | 957,691 |
+| Projection evaluation, recovered columns and Merkle paths | 9 | 10,184,821 |
+| Direct scalar contraction | 5 | 5,422,061 |
 
 ### What did the interpreter cost?
 
-An intermediate control kept the original schedule and the new 13-product
+An intermediate control kept the original schedule and the previous 13-product
 field formula. Generating straight-line Rust in blocks of sixteen operations
 for all 2,178 WordAnd products reduced transfer verification from 50,563,192
 to 50,096,581 CU. The ELF grew from 2,211,696 to 3,312,320 bytes. That
@@ -122,8 +124,8 @@ other base-field work, 94,058 ordinary and 91,532 prelogged GF64
 products ran. The original SBF instruction bodies took 219 and 166
 instructions respectively including nested calls. That accounts for
 roughly 35.8M instructions before outer operations, dispatch or memory
-traffic in the callers. The optimized census is 5,664 + 4,400 extension
-products and 74,932 + 69,030 base products. The base kernels now use
+traffic in the callers. The optimized census is 5,656 + 4,400 extension
+products and 52,204 + 51,430 base products. The base kernels now use
 179 and 143 instructions. This model counts straight-line function bodies
 and excludes lookup-table substitutions. The table above is measured.
 
@@ -134,24 +136,27 @@ cargo test -j2 -p dsig-solana-wire --features row-verifier,opcount --test row_co
 ```
 
 The [field implementation](../../dsig-v2/crates/dsig-solana-wire/src/field.rs)
-combines multiplication and reduction modulo Y⁵ + Y² + 1. Each of
-thirteen products multiplies the same XOR of coefficients from both
-inputs. Checking all 25 basis pairs certifies the five XOR output maps
-by bilinearity. Scaling both 16-bit halves before log-table indexing
+uses two GF(4) cosets and infinity for nine base products at GF320.
+GF192 takes five. The [compiler notes](solana-row-compiler.md) derive
+the identities and separate accepted proofs from the uniform layout
+experiment. The tests check all binary basis pairs for both fields.
+Scaling both 16-bit halves before log-table indexing
 and sharing table bases cuts the repeated GF64 work. A complete equality
 table also has a free last high child at each level, since the high
 children sum to the coordinate itself.
 
 The [bank](../../dsig-v2/crates/dsig-solana-wire/src/row_bank.rs)
 pulls 27 checks back to 578 slot coefficients and a public residual.
-The WordAnd contractions use a 18,302-byte fixed schedule compiled
-from the Lean book, with 991 live registers and 1,746 products. Sparse
+The WordAnd contractions use an 18,302-byte fixed schedule compiled
+from the Lean book, with 991 allocated registers and 1,746 products. Sparse
 binary elimination factors each incidence matrix into outer products.
 The EVM consumer retains its original 23,078-byte schedule.
 The [generator](../../dsig-v2/crates/dsig-solana-wire/src/row_bank/word/compile.py)
 checks the committed schedule by default. Keccak, pointer and padded
 batch factors derive from the replayed challenges. Reuse of the
-142,312-byte hash preimage space keeps total work storage at 183,160 bytes.
+142,312-byte hash preimage space keeps total work storage at 143,896 bytes.
+After replay and reduction, the first 23,160 proof bytes hold the bank.
+Archive the original upload separately if it is needed later.
 The bank expands to 2,890 indexed terms before the row challenges.
 Lane consistency now rejects changed hidden messages on crank one instead
 of crank 28. The bank preserves tower coefficients for the terminal check.
@@ -169,7 +174,7 @@ a recomputed spend digest. Each failed with invalid instruction data and
 unchanged stage bytes, within budget. For these additional checks set
 `ROW_TRANSFER`, `ROW_WITHDRAW`, `ROW_STANDARD` to directories containing
 `row-statement.bin` and `row-proof.bin` from the browser replay and set
-`DSIG_SOLANA_SBF_SO`. Run `cargo test -j2 -p dreggference-sdk --test row_stage -- --ignored --test-threads=1 --nocapture`.
+`DSIG_SOLANA_SBF_SO`. Run `cargo test -j2 -p dreggference-sdk --test row_stage -- --ignored --test-threads=1 --nocapture browser_rows`.
 
 ## Ordinary Pool5
 
@@ -178,14 +183,14 @@ Across repeated Keccak rounds, the slab verifier now retains high equality
 prefixes and contracts contiguous outputs in 32-row tiles. The low five
 bits have only 63 signed displacements. Boundary rows fall back to
 individual products. The same scratch is reused by later phases.
-260 rows per weight crank applies only to the three profiled Everyday80
+260 rows per weight crank applies only to the profiled Everyday80
 keys, including the new recoverable PayWord key.
 
 | Depth-two proof | Upload through first + remaining | Weights CU | Equality CU | Total stage CU |
 | --- | ---: | ---: | ---: | ---: |
-| PayWord settle | 69 + 76 | 43,297,123 | 18,619,701 | 74,268,053 |
-| Spend | 58 + 52 | 23,457,498 | 10,198,818 | 44,152,068 |
-| JoinSplit | 59 + 56 | 27,930,193 | 12,151,976 | 50,924,316 |
+| PayWord settle | 70 + 70 | 40,275,682 | 16,292,654 | 68,033,536 |
+| Spend | 60 + 46 | 21,829,340 | 8,926,589 | 40,542,144 |
+| JoinSplit | 58 + 50 | 25,993,551 | 10,634,608 | 46,503,380 |
 
 These stage prices exclude reusable key uploads and business instructions.
 The native JSP2 experiment and depth-two Pool5 have different trees,
