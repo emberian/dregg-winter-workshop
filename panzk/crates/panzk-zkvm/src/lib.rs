@@ -35,6 +35,8 @@ mod fixed_point_wire;
 #[cfg(feature = "full")]
 pub mod floor_checker;
 pub mod floor_hol;
+#[cfg(test)]
+mod fp_bank;
 pub mod gigacircuit_ram;
 #[cfg(feature = "full")]
 pub mod lair;
