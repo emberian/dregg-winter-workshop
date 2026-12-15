@@ -1,0 +1,42 @@
+#!/usr/bin/env python3
+"""Resolve the approved HOL inputs by theorem ID and replay the public link or its proof."""
+import argparse
+from pathlib import Path
+import os
+import subprocess
+import tempfile
+
+root = Path(__file__).resolve().parents[1]
+cli = argparse.ArgumentParser(description=__doc__)
+cli.add_argument("repository", type=Path)
+cli.add_argument("policy", type=Path)
+cli.add_argument("release")
+cli.add_argument("index", type=int, choices=range(8))
+cli.add_argument("--bin-dir", type=Path, default=root / "target/debug/examples")
+mode = cli.add_mutually_exclusive_group()
+mode.add_argument("--verify", type=Path)
+mode.add_argument("--prove", type=Path)
+args = cli.parse_args()
+env = dict(os.environ, DSIG_THREADS="2")
+linker = args.bin_dir / "hol_linker"
+repo = args.bin_dir / "proof_repository"
+abi = subprocess.check_output([linker, "--imports"], env=env, text=True)
+claims = list(dict.fromkeys(line.split()[0] for line in abi.splitlines()))
+if len(claims) != 2:
+    cli.error("expected two distinct public imports")
+
+with tempfile.TemporaryDirectory(prefix="hol-link-") as tmp:
+    paths = []
+    for claim in claims:
+        path = Path(tmp) / claim
+        subprocess.run([repo, args.repository, args.policy, "resolve", args.release, claim, path],
+                       env=env, check=True)
+        paths.append(path)
+    command = [linker, *paths, str(args.index)]
+    if args.verify is not None:
+        command.extend(["--verify", args.verify])
+    if args.prove is not None:
+        command.extend(["--prove", args.prove])
+    # Independent process, so the verifier does not trust an external
+    # "already checked" flag. Direct file mode needs only the latter check.
+    raise SystemExit(subprocess.run(command, env=env).returncode)
