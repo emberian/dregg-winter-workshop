@@ -8,6 +8,17 @@ Run `python3 -B docs/notes/review-claims.py` from the workshop. Add `--strict` f
 
 On December 15 the checker found one discrepancy in 20 accounting and arithmetic checks. The remaining 4,096 checks enumerate the knots of a single softmax construction. The [cost report](verification-costs.md) originally quoted 543,287 gas to deploy CostBatch. Its [receipt table](verification-costs.json) lists 543,299. This establishes a 12-gas discrepancy. The older number may describe a different run. The report now links to the measured row and quotes 543,299.
 
+The follow-up adds 13 checks. The excluded Unique80 fixture reconstructs
+the calldata locally. Its modeled execution is derived from the scoped Forge
+total less intrinsic gas. The unsuccessful capped call supplies no gas receipt.
+The Quarter check compares a seeded call with the largest of three observed
+samples. The q32 check prices two distinct registrations with aligned banks.
+
+Ten further checks replay the [DirectP3Lab price table](workshop-floors.md#directp3lab-payments).
+They compare each whole payment, including root publication, with the recorded
+gas, calldata bytes, call count and browser proving time. The rate comparison
+subtracts unrounded individual captures.
+
 Several other review reports resolve by recovering the original conditions.
 
 * [Osaka floor](p3-binary-whir.md). A 49,475-byte all-nonzero call reaches the 2M floor. At 16 gas per byte plus 21,000 base, ordinary intrinsic costs 812,600. There is still 1,187,400 for execution because the receipt charges the maximum of the two calculations.

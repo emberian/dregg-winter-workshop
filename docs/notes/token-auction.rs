@@ -192,6 +192,16 @@ impl Session {
         true
     }
 
+    // Stop accepting responses. Only close can release the reservation.
+    fn interrupt(&mut self, channel: usize) -> bool {
+        if self.live != Some(channel) {
+            return false;
+        }
+        self.live = None;
+        self.conserved();
+        true
+    }
+
     // A worker can submit its last accepted cumulative voucher after the
     // next tender. Model delivery of that exact voucher before expiry.
     // Pool5 itself permits an earlier voucher, and after expiry the payer
@@ -289,8 +299,10 @@ fn switching_does_not_duplicate_the_prefix_or_the_budget() {
     assert!(s.accept(first, 1));
     assert!(!s.accept(first, 1)); // duplicate response
     assert!(s.tender(Pricing::Rolling, 2, 5, 2, &[ask(2, 1)]).is_none());
-    s.live = None; // freeze A's request stream, leave its voucher collectible
+    assert!(s.interrupt(a));
+    assert!(!s.interrupt(a));
     let b = s.tender(Pricing::Rolling, 2, 5, 2, &[ask(2, 1)]).unwrap();
+    assert!(!s.interrupt(a)); // a late disconnect cannot interrupt B
     assert_eq!(s.leases[b].cap, 4); // 12 still locked, 8 free at bid time
     assert_eq!(s.free, 4);
     assert!(!s.accept(next(&s, a), 2));
@@ -340,6 +352,9 @@ fn no_work_no_pay_and_no_unfunded_offer() {
         )
         .unwrap();
     assert_eq!((s.leases[id].worker, s.leases[id].cap), (5, MAX_TICKS));
+    assert!(s.interrupt(id));
+    assert!(!s.accept(next(&s, id), 1));
+    assert_eq!(s.free, 100 - MAX_TICKS);
     assert!(!s.accept(next(&s, id), 10));
     assert!(!s.close(id, 5, 0, 9));
     assert!(s.close(id, 5, 0, 10));

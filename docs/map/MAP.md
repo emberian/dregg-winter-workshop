@@ -40,9 +40,15 @@
    - Searchable, filterable matrix across **31 modules** spanning `dsig-v2`, `panzk`, `dreggference`, `hfhss`, `dark-pouw`, `dregg-onion` / `dragons-breath`, `pqtlsn`, and `emberian/jaune` with measured timings, wire sizes, security tiers, Lean 4 `#assert_std_axioms` / `#tooth` mechanization depth, and exact repo paths.
 
 5. **Tab 5 — Mycelial Wiring & Cross-Crate Seam Map (Shortcut `5`)**
-   - Interactive SVG cross-repository wiring topology and filterable seam ledger (`All`, `Welded & Verified` [13 active buses], `Ready for Next Pass` [7 next-pass integration seams], plus domain filters) mapping how `DRGLINK/BUS/v1`, `Pool5CellBridge`, `DaIntermediatedBleEscrow`, `AffineSurbEnvelope`, `PqTlsnFact`, `StatelessGapAccumulator`, `HierarchicalClockWheel`, `PikkuFoldKeccak`, `PqPtlc`, `ObliviousDirectory`, `StreamingVoleSession`, `DRGWIBE1`/`DRGRABE1`, and `.zolean` Custom Inductives link crates across the workshop.
+   - Interactive SVG cross-repository wiring topology and filterable seam ledger (`All`, `Welded` [11 tested connections], `Proof wired` [2 awaiting settlement], `Ready for Next Pass` [7 next-pass integration seams], plus domain filters) mapping how `DRGLINK/BUS/v1`, `Pool5CellBridge`, `DaIntermediatedBleEscrow`, `AffineSurbEnvelope`, `PqTlsnFact`, `StatelessGapAccumulator`, `HierarchicalClockWheel`, `PikkuFoldKeccak`, `PqPtlc`, `ObliviousDirectory`, `StreamingVoleSession`, `DRGWIBE1`/`DRGRABE1`, and `.zolean` Custom Inductives link crates across the workshop.
 
 ---
+
+## Reproduce the views locally
+
+- [Open workshop costs](workshop-costs.html) offline. Vary ETH, SOL and packet bids, then inspect [recorded measurements](../notes/verification-costs.md#reproduce) and [floor tables](../notes/workshop-floors.md#reproduction). Run `python3 -B dreggference/scripts/workshop_costs.py --atlas docs/map/workshop-costs.html` to refresh it.
+- [Solana explorer](../../dreggference/web/README.md#protocol-explorer) opens a historical Devnet swap at `/explorer/`. Refresh requires network access. See [durable account costs](../notes/solana-invoice.md) and [checking an interrupted send](../../dreggference/web/README.md#check-an-interrupted-send).
+- [Ethereum explorer](../../dreggference/web/README.md#ethereum-settlement-explorer) replays local Osaka measurements at `/explorer/evm/`.
 
 ## Integration review · December 14
 

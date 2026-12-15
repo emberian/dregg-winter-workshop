@@ -118,11 +118,17 @@ a separate directory for the cold check.
 article="$HOME/dev/opentheory/data/theories/natural-prime-thm/natural-prime-thm.art"
 "$D/emit-fp-pcs" --hol-pair "$D/pair"
 cargo build --offline --locked -j2 --profile test -p panzk-zkvm --no-default-features --example hol_library
-for n in 2026 2033; do
-  target/debug/examples/hol_library --prime-at-least "$n" --guest "$D/pair/$n.zolean" "$article"
-done
-scripts/check-recursive-guest "$D/pair" "$TEST_BINARY" --hol-pair "$D/pair"
+scripts/check-recursive-guest "$D/pair" "$TEST_BINARY" --hol-pair "$D/pair" \
+  --hol-producer target/debug/examples/hol_library --article "$article"
 ```
+
+On Linux and macOS the harness records each fresh process in
+`rss.jsonl` next to the logs. Report peak resident bytes for
+`produce-2026`, `produce-2033`, `wrap` and `reopen` separately.
+These are per-process high-water marks including setup. The earlier
+timing table has no RSS sample. To reuse existing certificates, leave
+off the producer and article arguments. Only the last two phases will
+then be measured.
 
 ## What changed in the bank
 

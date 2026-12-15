@@ -16,7 +16,8 @@ def main : IO Unit := do
       if expiry == 0 then continue
       let t : Terms := ⟨expiry, grace⟩
       let first := expiry + grace + 1
-      for r in [first-1, first, first+4, maxTime-grace, maxTime] do
+      -- Boundary probes coincide at zero grace and near maxTime.
+      for r in [first-1, first, first+4, maxTime-grace, maxTime] |>.eraseDups do
         if r > maxTime then continue
         for f in [min maxTime (r+grace), min maxTime (r+grace+1)] |>.eraseDups do
           IO.println s!"{expiry},{grace},{r},{f},{outcome t r f}"

@@ -1131,6 +1131,15 @@
     {
       "name": "smoke_and_row_evmunique80",
       "calldata": 119812,
+      "zero_bytes": 710,
+      "intrinsic": 1929472,
+      "floor": 4792180,
+      "cap": 16777216,
+      "model": {
+        "source": "EvmShieldedSlabBench.t.sol test_verify_smoke_u80, scoped Forge run reported in verification-costs.md",
+        "execution_derived_from_total_minus_intrinsic": 18235346,
+        "total": 20164818
+      },
       "reason": "no acceptance at Osaka gas cap"
     }
   ]

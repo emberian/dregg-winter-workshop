@@ -5,8 +5,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from cost_floors import catalog, GAS_USD, PACKET, NOTES, nullifier_bits, markdown, save_csv
+from cost_floors import costs, catalog, GAS_USD, PACKET, NOTES, nullifier_bits, markdown, save_csv
 
 
 class Floors(unittest.TestCase):
@@ -21,8 +22,8 @@ class Floors(unittest.TestCase):
         return row
 
     def test_coverage(self):
-        self.assertEqual(len(self.rows),112)
-        for i in range(1,113):
+        self.assertEqual(len(self.rows),135)
+        for i in range(1,136):
             r = self.row(i)
             if r['family']=='Host':
                 self.assertNotIn('fee_usd',r)
@@ -30,8 +31,39 @@ class Floors(unittest.TestCase):
             else:
                 self.assertLessEqual(r['bound_usd'],r['fee_usd'])
                 self.assertAlmostEqual(r['multiple'],float(r['fee_usd']/r['bound_usd']))
-        self.assertEqual(sum(r['family']=='EVM' for r in self.rows),66)
+        self.assertEqual(sum(r['family']=='EVM' for r in self.rows),89)
         self.assertEqual(sum(r['family']=='Solana' for r in self.rows),35)
+
+    def test_calculator_order_does_not_renumber_atlas(self):
+        groups = costs(NOTES/'verification-costs.json')
+        with patch('cost_floors.costs',return_value=dict(reversed(groups.items()))):
+            self.assertEqual(catalog(), self.rows)
+
+    def test_funded_experiments(self):
+        self.assertEqual(self.row(113)['gas'],77145080)
+        self.assertEqual(self.row(122)['transactions'],27)
+        for i in (116,119):
+            through = self.row(i)
+            self.assertNotIn('bytes',through)
+            self.assertNotIn('wire_floor_gas',through)
+            parts = (self.row(i-2),self.row(i-1))
+            self.assertEqual(through['known_bytes'],sum(r['bytes'] for r in parts))
+            self.assertEqual(through['bound_gas'],21000+sum(r['wire_floor_gas'] for r in parts))
+            self.assertGreater(through['gas'],21000+sum(r['gas'] for r in parts))
+
+    def test_direct_lab_bills(self):
+        root = self.row(123)
+        self.assertEqual((root['bytes'],root['intrinsic_gas'],root['wire_floor_gas'],root['gas']),
+                         (4,21064,21160,76021))
+        for i,tx,gas,amount in [(126,3,28769277,140204),(129,3,26095784,119308),
+                                (132,5,37413213,136436),(135,3,28780729,140716)]:
+            parts = (self.row(i-2),self.row(i-1))
+            total = self.row(i)
+            self.assertEqual((total['transactions'],total['gas'],total['bytes']),(tx,gas,amount))
+            for key in ('bytes','gas','bound_gas','wire_floor_gas','intrinsic_gas','transactions'):
+                self.assertEqual(total[key],sum(x[key] for x in (*parts,root)))
+            for key in ('proof_bytes','browser_prove_ms'):
+                self.assertEqual(total[key],sum(x[key] for x in parts))
 
     def test_all_recorded_wires(self):
         for packets in self.wire.values():

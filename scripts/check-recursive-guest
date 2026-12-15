@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Exercise a registered SemVM book with a fresh process per append and decision."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 
@@ -14,10 +16,15 @@ def main():
     parser.add_argument("books", type=Path, help="directory emitted by FpPcs --inline, --upgrade or --hol-pair")
     parser.add_argument("binary", type=Path, help="panzk-zkvm library test executable")
     parser.add_argument("--steps", type=int, default=4)
+    parser.add_argument("--hol-producer", type=Path, help="produce both children in fresh processes with hol_library")
+    parser.add_argument("--article", type=Path, help="pinned HOL article for --hol-producer")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--hol-pair", type=Path, help="directory with Qrom148 2026.zolean and 2033.zolean")
     mode.add_argument("--upgrade", action="store_true", help="wrap the reflected zkLean upgrade instead of the width regression")
     args = parser.parse_args()
+    if args.hol_producer or args.article:
+        if not (args.hol_pair and args.hol_producer and args.article):
+            parser.error("child production requires --hol-pair, --hol-producer and --article together")
     if args.steps < 2:
         parser.error("need at least one predecessor and a leaf")
     books = args.books.resolve()
@@ -30,21 +37,41 @@ def main():
            if not k.startswith(("DWW_FP_", "DREGG_APPEND_", "DREGG_WEIGHT_BOOK"))}
     env["DSIG_THREADS"] = "2"
 
-    def run(case, label, **settings):
+    def invoke(label, command, **settings):
         path = work / (label + ".log")
-        with path.open("x") as output:
-            result = subprocess.run(
-                [args.binary.resolve(), "--ignored", "--exact", case, "--nocapture", "--test-threads=1"],
-                env={**env, **settings}, stdout=output, stderr=subprocess.STDOUT)
+        with path.open("x") as output, subprocess.Popen(
+                command, env={**env, **settings}, stdout=output, stderr=subprocess.STDOUT) as child:
+            # RUSAGE_CHILDREN is cumulative. Reap the exact process once
+            # so a large producer cannot hide a small cold verifier.
+            if sys.platform in ("darwin", "linux"):
+                _, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+                peak = usage.ru_maxrss * (1024 if sys.platform == "linux" else 1)
+                with (work / "rss.jsonl").open("a") as report:
+                    print(json.dumps(dict(phase=label, peak_rss_bytes=peak,
+                                          platform=sys.platform, exit_code=child.returncode)), file=report)
+                print(f"{label} peak RSS {peak / 2**20:.2f} MiB", flush=True)
         text = path.read_text()
-        if result.returncode or "test result: ok. 1 passed" not in text:
+        if child.returncode:
             raise SystemExit(f"{path} failed\n{text[-2400:]}")
+        return text
+
+    def run(case, label, **settings):
+        text = invoke(label, [args.binary.resolve(), "--ignored", "--exact", case,
+                              "--nocapture", "--test-threads=1"], **settings)
+        if "test result: ok. 1 passed" not in text:
+            raise SystemExit(f"{label} expected one passing test\n{text[-2400:]}")
         return text
 
     if args.hol_pair:
         case = "fixed_point_recursion::hol_pair::"
         for bound in [2026, 2033]:
-            shutil.copyfile(args.hol_pair / f"{bound}.zolean", work / f"{bound}.zolean")
+            target = work / f"{bound}.zolean"
+            if args.hol_producer:
+                invoke(f"produce-{bound}", [args.hol_producer.resolve(), "--prime-at-least", str(bound),
+                                            "--guest", target, args.article.resolve()])
+            else:
+                shutil.copyfile(args.hol_pair / target.name, target)
         text = run(case + "wrap", "wrap", DWW_HOL_DIR=work, DWW_FP_PCS_INLINE=books)
         if "fp children=2 host_openings=0 guest_openings=2" not in text:
             raise SystemExit("expected two guest openings")

@@ -1569,7 +1569,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
       <li><strong>Single-Source Law #1 &amp; EVM Weld:</strong> <code>UniformZkByteVerify.lean</code> executes bit-for-bit on Rust <code>ZKU1</code> bytes; <code>emberian/jaune</code> emits the EVM contracts from Lean (<code>4,226/4,226</code> <code>Dreggference</code>+<code>Evm</code> AxiomGate theorems, <code>0</code> Mathlib, <code>0 solc</code>); <code>SLBC</code>/<code>WPRG</code>/<code>SVB6</code> artifacts are checked by <code>slab_law1_ast_gate</code> (<code>10/10</code> PASS). Outside emitted bytecode/circuits and Aeneas extraction (<code>qsag</code>), Rust host drivers agree with Lean models via compiled KATs and differential tests.</li>
       <li><strong>Different settlement claims.</strong> Solana <code>Op 91</code> consumes a verified stage. Its accumulator mode also requires a distinct whole-tip stage. The EVM bridge checks an admitted key and calls <code>verifyReceipt</code>. The direct <code>Jsp2WhirPublic</code> experiment checks a polynomial opening and public inputs for 2,594,318 gas on local Osaka Anvil. The private JoinSplit constraints and settlement are outside that measurement. See <a href="../../dreggference/evm/COMPARISON.md">the comparison tracker</a>.</li>
       <li><strong>Active Verification Boundaries:</strong> In <code>co_akita71.rs</code>, tightening aggregate 32-bit range rings pushed the conservative <code>nv = 8</code> estimator slightly above 64 KiB (<code>67,193 B</code>; <code>nv = 6</code> stays <code>62,613 B &lt; 64 KiB</code>), and in <code>dark-ram/src/malicious_tree.rs</code> the <code>n_bits = 20</code> multi-limb test currently exceeds <code>dark-3pc-core</code>'s <code>64 MiB</code> single-frame transport cap — both tracked explicitly for tightening without weakening assertions.</li>
-      <li><strong>Next-Pass Mycelial Integration Seams:</strong> See <strong>Tab 5 · Mycelial Seams</strong> for the 7 cross-crate integrations with work remaining (Cipherclerk UI for onion/WIBE/RABE/BLE/naming, <code>CapTpVat ↔ Pool5CellPort &amp; Onion SURB</code>, <code>bushel_host.rs</code> decomposition, and L1 mounting of <code>96 B DRGBLE1</code> / <code>forced_box</code> / <code>StatelessGap</code>).</li>
+      <li><strong>Next-Pass Mycelial Integration Seams:</strong> See <strong>Tab 5 · Mycelial Seams</strong> for two proof integrations awaiting settlement and seven further integrations (Cipherclerk UI for onion/WIBE/RABE/BLE/naming, <code>CapTpVat ↔ Pool5CellPort &amp; Onion SURB</code>, <code>bushel_host.rs</code> decomposition, and L1 mounting of <code>96 B DRGBLE1</code> / <code>forced_box</code> / <code>StatelessGap</code>).</li>
     </ul>
   </div>
 </section>
@@ -1581,7 +1581,7 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
   <div class="sec-head">
     <div>
       <h2>Mycelial Wiring &amp; Cross-Crate Seam Map</h2>
-      <p>How every cryptographic bus — <code>DRGLINK/BUS/v1</code>, <code>Pool5CellBridge</code>, <code>DaIntermediatedBleEscrow</code>, <code>AffineSurbEnvelope</code>, <code>PqTlsnFact</code>, <code>StatelessGapAccumulator</code>, <code>ClockWheel</code>, and <code>PikkuFoldKeccak</code> — connects crates across the 7 repositories, and where <strong>7 integrations need further work</strong>. Green marks a tested component connection. Amber includes partial integrations. Neither label certifies a full production flow. Click any repo hub, bus edge, or ledger row to inspect.</p>
+      <p>How every cryptographic bus — <code>DRGLINK/BUS/v1</code>, <code>Pool5CellBridge</code>, <code>DaIntermediatedBleEscrow</code>, <code>AffineSurbEnvelope</code>, <code>PqTlsnFact</code>, <code>StatelessGapAccumulator</code>, <code>ClockWheel</code>, and <code>PikkuFoldKeccak</code> — connects crates across the 7 repositories, and where <strong>settlement or integration remains open</strong>. Green marks a tested component connection. Amber includes proof integrations awaiting delivery, recovery or authoritative settlement. Neither label certifies a full production flow. Click any repo hub, bus edge, or ledger row to inspect.</p>
     </div>
   </div>
 
@@ -1590,9 +1590,10 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
   <div class="card" style="padding:12px 14px;margin-bottom:14px;">
     <div class="pill-row" id="mycel-status-filters" style="margin-bottom:8px;">
       <span style="font-size:11.5px;color:var(--muted);font-weight:600;margin-right:4px;">Status:</span>
-      <button class="pill active" data-status="all">All Seams (20)</button>
-      <button class="pill" data-status="welded">Welded &amp; Verified (13)</button>
-      <button class="pill" data-status="ready">Ready for Next Pass (7)</button>
+      <button class="pill active" data-status="all">All Seams</button>
+      <button class="pill" data-status="welded">Welded</button>
+      <button class="pill" data-status="partial">Proof wired · settlement pending</button>
+      <button class="pill" data-status="ready">Ready for Next Pass</button>
     </div>
     <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
       <div class="pill-row" id="mycel-domain-filters" style="margin-bottom:0;">
@@ -1625,9 +1626,9 @@ vc.<span class="fn">verify_with_positive_era_heartbeat</span>(&amp;heartbeat_32b
       <!-- Legend -->
       <rect x="18" y="388" width="1224" height="36" rx="7" fill="var(--bg-elev)" stroke="var(--line)"/>
       <line x1="36" y1="406" x2="74" y2="406" stroke="var(--emerald)" stroke-width="2.4" marker-end="url(#m-arr-ok)"/>
-      <text x="84" y="410" font-size="11" fill="var(--fg-soft)" font-family="var(--font-mono)">Solid Green = Welded &amp; Verified Cross-Crate Bus (13)</text>
+      <text x="84" y="410" font-size="11" fill="var(--fg-soft)" font-family="var(--font-mono)">Solid Green = Tested Component Connection</text>
       <line x1="486" y1="406" x2="524" y2="406" stroke="var(--amber)" stroke-width="2.4" stroke-dasharray="6 4" marker-end="url(#m-arr-next)"/>
-      <text x="534" y="410" font-size="11" fill="var(--fg-soft)" font-family="var(--font-mono)">Dashed Amber = Ready for Next Integration Pass (7)</text>
+      <text x="534" y="410" font-size="11" fill="var(--fg-soft)" font-family="var(--font-mono)">Dashed Amber = Settlement or Integration Pending</text>
       <text x="920" y="410" font-size="11" fill="var(--muted)" font-family="var(--font-mono)">Click any Repo Hub to filter · Click Edge/Row to inspect</text>
     </svg>
   </div>
@@ -2534,7 +2535,7 @@ const REPO_HUBS = [
 ];
 
 const MYCELIAL_SEAMS = [
-  // --- 13 WELDED & VERIFIED CROSS-CRATE BUSES ---
+  // --- TESTED COMPONENTS AND PARTIAL INTEGRATIONS ---
   {
     id: "seam-drglink",
     name: "DRGLINK/BUS/v1 (48 B Ports)",
@@ -2566,7 +2567,7 @@ const MYCELIAL_SEAMS = [
   {
     id: "seam-pikkufold-evm",
     name: "PikkuFoldKeccak <-> Jaune EVM & SBF",
-    status: "welded",
+    status: "partial",
     domain: "l1",
     noun: "Anchorcall / Powercall",
     from: "dsig-v2", to: "jaune",
@@ -2608,7 +2609,7 @@ const MYCELIAL_SEAMS = [
   {
     id: "seam-ble-da",
     name: "DaIntermediatedBleEscrow (DRGBLE1)",
-    status: "welded",
+    status: "partial",
     domain: "crypto",
     noun: "Anchorcall / DA",
     from: "dsig-v2", to: "dsig-v2",
@@ -2954,14 +2955,26 @@ let mycelStatus = "all";
 let mycelDomain = "all";
 let mycelHub = "all";
 
+const seamLabels = { welded: "Welded", partial: "Proof wired · settlement pending", ready: "Next Pass" };
+
+function seamBadge(status) {
+  const color = status === "welded" ? "b-std128" : "b-ev80";
+  return `<span class="badge ${color}">${seamLabels[status]}</span>`;
+}
+
 function renderMycelKpis() {
+  document.querySelectorAll("#mycel-status-filters [data-status]").forEach(btn => {
+    const status = btn.dataset.status;
+    const count = MYCELIAL_SEAMS.filter(s => status === "all" || status === s.status).length;
+    btn.textContent = `${seamLabels[status] || "All Seams"} (${count})`;
+  });
   const welded = MYCELIAL_SEAMS.filter(s => s.status === "welded").length;
   const ready = MYCELIAL_SEAMS.filter(s => s.status === "ready").length;
   const kpis = [
     { val: String(REPO_HUBS.length), lbl: "Connected Workshop Repos" },
-    { val: String(welded), lbl: "Welded & Verified Buses" },
+    { val: String(welded), lbl: "Welded Component Connections" },
     { val: String(ready), lbl: "Ready for Next Integration Pass" },
-    { val: "48 B", lbl: "DRGLINK/BUS/v1 Universal Glue" },
+    { val: String(MYCELIAL_SEAMS.filter(s => s.status === "partial").length), lbl: seamLabels.partial },
     { val: "3 Nouns", lbl: "Anchorcalls · Powercalls · Soonvars" }
   ];
   document.getElementById("mycel-kpis").innerHTML = kpis.map(k =>
@@ -3069,9 +3082,7 @@ function renderMycelTable() {
   }
 
   tbody.innerHTML = filtered.map(s => {
-    const stBadge = s.status === "welded"
-      ? '<span class="badge b-std128">Welded</span>'
-      : '<span class="badge b-ev80">Next Pass</span>';
+    const stBadge = seamBadge(s.status);
     return `
       <tr class="clickable" data-seam="${s.id}">
         <td><strong>${esc(s.name)}</strong></td>
@@ -3190,9 +3201,7 @@ function openLawInspector(law) {
 
 function openSeamInspector(seam) {
   if (!seam) return;
-  const stBadge = seam.status === "welded"
-    ? '<span class="badge b-std128">Welded &amp; Verified</span>'
-    : '<span class="badge b-ev80">Ready for Next Pass</span>';
+  const stBadge = seamBadge(seam.status);
   document.getElementById("ins-title").textContent = seam.name;
   document.getElementById("ins-badges").innerHTML = `
     ${stBadge}
@@ -3207,7 +3216,7 @@ function openSeamInspector(seam) {
       </div>
     </div>
     <div>
-      <div class="ins-sec-title">${seam.status === "welded" ? "Live Wiring Summary" : "Next-Pass Integration Scope"}</div>
+      <div class="ins-sec-title">${seam.status === "ready" ? "Next-Pass Integration Scope" : "Tested Scope and Limits"}</div>
       <p style="margin:0;font-size:13px;color:var(--fg-soft);">${esc(seam.summary)}</p>
     </div>
     <div>
@@ -3367,7 +3376,7 @@ function runGlobalSearch() {
   }
   for (const seam of MYCELIAL_SEAMS) {
     const hay = [seam.name, seam.status, seam.noun, seam.crates, seam.wire, seam.summary, ...(seam.paths || []), ...(seam.theorems || [])].join(" ").toLowerCase();
-    if (hay.includes(q)) hits.push({ kind: seam.status === "welded" ? "Seam" : "Next Pass", title: seam.name, sub: `${seam.noun} · ${seam.crates}`, action: () => { activateTab("tab-mycelium"); openSeamInspector(seam); } });
+    if (hay.includes(q)) hits.push({ kind: seamLabels[seam.status], title: seam.name, sub: `${seam.noun} · ${seam.crates}`, action: () => { activateTab("tab-mycelium"); openSeamInspector(seam); } });
   }
   for (const law of OPEN_WORLD_LAWS) {
     const hay = [law.title, law.num, law.eq, law.body, law.refs, ...law.theorems].join(" ").toLowerCase();

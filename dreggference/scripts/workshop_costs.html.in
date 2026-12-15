@@ -56,6 +56,9 @@
       scale.append(element('span',sol?'One signature per packet · fees only':'Local Osaka · total gas fees'))
     }
     list.replaceChildren()
+    if(group==='EVM · DirectP3Lab experiments'){
+      list.append(element('span','Experimental local payments. Fixed-challenge rank checks on selected folded proofs only. Hiding and end-to-end soundness remain open. Setup excluded.','text-small'))
+    }
     for(const r of rows){
       const item = element('div',undefined,'cost-entry')
       const value = local?r.data:cost(r)
@@ -78,6 +81,9 @@
         const note = r.units>1 ? usd(value/r.units)+' each' : (r.data ? integer(r.data)+' B calldata' : '')
         extras.append(element('span',note),element('span',value>state.budget?usd(value-state.budget)+' over':'Within budget'))
         item.append(extras)
+        if(r.proof_bytes){
+          item.append(element('div',integer(r.proof_bytes)+' proof bytes · '+(r.browser_prove_ms/1000).toFixed(2)+' s browser proving','cost-meta text-small'))
+        }
         if(r.stage){
           item.append(element('div',usd(r.stage*state.sol/1e9)+' refundable peak · '+usd(r.durable*state.sol/1e9)+' durable reserve','cost-meta text-small'))
         }

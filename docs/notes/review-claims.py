@@ -5,6 +5,7 @@ from pathlib import Path
 import argparse
 import json
 import re
+import sys
 from fractions import Fraction
 from math import comb
 
@@ -37,6 +38,76 @@ def check(equalities):
     return counts, failed
 
 
+def transport(data, report):
+    # Exercise the actual offline call encoders. Pin the selector so this
+    # remains a pure checkout check without cast, Anvil or any RPC calls.
+    sys.path.insert(0, str(HERE.parents[1] / "dreggference/scripts"))
+    try:
+        import cost_host as host
+        import settlement_budget
+        import spend_price
+    finally:
+        sys.path.pop(0)
+    name = "smoke_and_row_evmunique80"
+    excluded, = (row for row in data["excluded"] if row["name"] == name)
+    meta = json.loads((host.FIX / f"{name}.json").read_text())
+    vk = bytes.fromhex((host.FIX / "smoke_and_row.vk.hex").read_text())
+    proof = bytes.fromhex((host.FIX / f"{name}.proof.hex").read_text())
+    payload = host.num(len(vk), 4) + vk + proof
+    call = bytes.fromhex("1cde29ca") + host.args(
+        bytes.fromhex(meta["vk_digest"] + meta["statements_root"]), (host.blob(payload),))
+    yield "Osaka excluded transport", {k: v for k, v in excluded.items() if k != "model"}, host.at_osaka_cap(name, call)
+    yield "Osaka excluded from accepted rows", any(row["name"] == name for row in data["rows"]), False
+    total, = re.findall(r"modeled ([\d,]+)-gas transaction", report)
+    model = excluded["model"]
+    yield "Osaka independent model", model["total"], number(total)
+    intrinsic, floor, modeled = settlement_budget.costs(call, model["execution_derived_from_total_minus_intrinsic"])
+    yield "Osaka transaction", (excluded["intrinsic"], excluded["floor"], model["total"]), (intrinsic, floor, modeled)
+    yield "Osaka cap exceeded", model["total"] > excluded["cap"] == 2**24, True
+
+    report = (HERE / "workshop-floors.md").read_text()
+    archive = json.loads((HERE / "direct-p3-payment.json").read_text())
+    totals = {label.replace(" · ", ", "): bill for name,label,bill in spend_price.direct_catalog(archive)
+              if name == "Transfer through recipient exit"}
+    for row in table(report, "Browser run"):
+        label = row["Browser run"]
+        bill = totals[label]
+        actual = tuple(number(row[k]) for k in ("Calls through exit", "Gas", "Calldata bytes"))
+        yield f"DirectP3 {label} bill", actual, (bill["tx"], bill["gas"], bill["data"])
+        yield f"DirectP3 {label} proving time", row["Browser proving time"], f'{bill["browser_prove_ms"]/1000:.2f} s'
+    first, second = (totals[f"Folded, log inverse rate {r}"] for r in (5, 8))
+    saving, = re.findall(r"rate 8 saved ([\d,]+) gas", report)
+    extra, = re.findall(r"adding ([\d.]+) seconds of proving", report)
+    yield "DirectP3 gas saved", number(saving), first["gas"] - second["gas"]
+    yield "DirectP3 proving delta", extra, f'{(second["browser_prove_ms"] - first["browser_prove_ms"])/1000:.2f}'
+
+    report = (HERE / "seal-budgets.md").read_text()
+    seeded, = re.findall(r"\[([\d,]+)-byte proposed call\]", report)
+    peak, = re.findall(r"needs \*\*([\d,]+) bytes\*\* for the call", report)
+    samples, = (row["Proof bytes for seeds 23, 24, 25"] for row in table(report, "Slab profile")
+                if row["Slab profile"] == "Standard128")
+    call, proof = settlement_budget.immediate_call()
+    yield "Quarter seeded call", number(seeded), len(call)
+    sizes = list(map(number, samples.split(" / ")))
+    yield "Quarter seeded proof", sizes[0], len(proof)
+    padded = lambda n: n + (-n % 32)
+    yield "Quarter largest observed call", number(peak), len(call) - padded(len(proof)) + padded(max(sizes))
+
+
+def placement():
+    text = (HERE / "guest-capacity.md").read_text()
+    capacity, = re.findall(r"q32 layout has ([\d,]+) usable words", text)
+    records = {}
+    for row in table(text, "Registration bytes"):
+        book, tiled, masks, padding, slack = map(number, row.values())
+        records[book] = (tiled, masks, slack)
+        yield f"Placement {book} padding", padding, -(5 * masks) % 256
+        yield f"Placement {book} slack", slack, number(capacity) - tiled - 5 * masks - padding
+    summary, = re.findall(r"The ([\d,]+)-byte book.*?charges ([\d,]+) words.*?slack is ([\d,]+) words after ([\d,]+) masks", text, re.S)
+    book, tiled, slack, masks = map(number, summary)
+    yield "Placement summary", (tiled, masks, slack), records[book]
+
+
 def claims():
     # Select the receipt by name AND scope. A deployment is a one-off charge.
     data = json.loads((HERE / "verification-costs.json").read_text())
@@ -44,6 +115,9 @@ def claims():
     text = (HERE / "verification-costs.md").read_text()
     gas, = re.findall(r"one-time helper deployment cost ([\d,]+) gas", text)
     yield "CostBatch deployment gas", number(gas), deployment["gas"]
+
+    yield from transport(data, text)
+    yield from placement()
 
     # These are paper bounds under the all-nonzero assumption, not VM receipts.
     text = (HERE / "p3-binary-whir.md").read_text()
@@ -111,7 +185,7 @@ if __name__ == "__main__":
     tests = list(claims())
     counts, failed = check(tests)
     required = {"Softmax": 4096, "Effects": 7, "Invoice": 2, "Keccak": 2,
-                "Floor": 6, "Norm": 2, "CostBatch": 1}
+                "Floor": 6, "Norm": 2, "CostBatch": 1, "Osaka": 5, "Quarter": 3, "Placement": 5, "DirectP3": 10}
     if counts != required:
         raise ValueError(f"incomplete coverage, found {len(tests)} checks")
     print(dict(counts))
