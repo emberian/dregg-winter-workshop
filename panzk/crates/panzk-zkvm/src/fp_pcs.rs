@@ -6,6 +6,12 @@ use super::*;
 use dsig_binfield::pcs::{WordClaim, uniform::UniformPlan};
 use dsig_slab::zk::ZkUniformOpening;
 
+// Optional capacity probe: verify the PCS suffix of the verifier's own
+// proof before the native verifier. Bound this to one extra execution.
+thread_local! {
+    static NEXT_OPENING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn digest(words: &[u64]) -> [u64; 4] {
     let bytes = words
         .iter()
@@ -16,7 +22,7 @@ fn digest(words: &[u64]) -> [u64; 4] {
     core::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()))
 }
 
-pub(crate) fn check(
+pub(crate) fn prepare(
     plan: &UniformPlan,
     opening: &ZkUniformOpening,
     state: [u64; 25],
@@ -24,20 +30,24 @@ pub(crate) fn check(
     value: BinExt,
     num_masks: usize,
     bank: Option<&WordClaim>,
-) {
-    let Some(dir) = std::env::var_os("DWW_FP_PCS_DIR") else {
-        return;
-    };
+    inline: Option<&std::path::Path>,
+) -> Option<([u64; 4], Vec<u64>)> {
+    let dir = inline
+        .map(std::path::Path::to_owned)
+        .or_else(|| std::env::var_os("DWW_FP_PCS_DIR").map(std::path::PathBuf::from))?;
     let p = &plan.params;
-    let dir = std::path::PathBuf::from(dir);
     let stem = dir.join(format!("q{}", p.bit_vars));
     eprintln!(
         "child PCS shape {:?}, bank terms={}",
         p.descriptor_words(),
         bank.map_or(0, |w| w.terms.len())
     );
-    if std::env::var_os("DWW_FP_PCS_BITS").is_some_and(|b| b != p.bit_vars.to_string().as_str()) {
-        return;
+    let nested = NEXT_OPENING.get();
+    if inline.is_none()
+        && !nested
+        && std::env::var_os("DWW_FP_PCS_BITS").is_some_and(|b| b != p.bit_vars.to_string().as_str())
+    {
+        return None;
     }
     assert_eq!(p.target, BinTarget::Qrom148);
     assert_eq!(plan.uniform_rows, 16);
@@ -46,9 +56,6 @@ pub(crate) fn check(
         (p.queries + 2).next_power_of_two().ilog2() as usize
     );
     let bank = bank.expect("expected nonempty bank for this child");
-    let prog =
-        SemVmProgram::from_lean_book_bytes(&std::fs::read(stem.with_extension("sembook")).unwrap())
-            .unwrap();
     let tx = tx_plan(&std::fs::read(stem.with_extension("txplan")).unwrap());
     let qp = qp_plan(&std::fs::read(stem.with_extension("qpplan")).unwrap());
     assert!(tx.is_bound && qp.is_bound && qp.encoding == OpeningEncoding::Merged);
@@ -147,6 +154,25 @@ pub(crate) fn check(
         coeff_start - end - 12
     );
     words.resize(words.len().next_multiple_of(2) + 64, 0);
+    if inline.is_some() {
+        return Some((expected, words));
+    }
+    let prog =
+        SemVmProgram::from_lean_book_bytes(&std::fs::read(stem.with_extension("sembook")).unwrap())
+            .unwrap();
+    let linked = prog.name() == "linked_uniform_child_opening";
+    let offset = if linked {
+        let mut header = vec![0; 24];
+        let base = header.len() / 2;
+        header[0] = base as u64;
+        header[4..8].copy_from_slice(&expected);
+        header[8..12].copy_from_slice(&adv.stmt);
+        header.append(&mut words);
+        words = header;
+        2 * base
+    } else {
+        0
+    };
     let start = std::time::Instant::now();
     let execution = exec(&prog, words.clone());
     eprintln!(
@@ -158,6 +184,10 @@ pub(crate) fn check(
     );
     assert_eq!(execution.statement.outcome, SemOutcome::Ok);
     assert_eq!(execution.statement.settled_root, expected);
+    eprintln!(
+        "opening verifier post-execution words={}",
+        execution.arena_words.len()
+    );
     let shape = prog.compute_shape(&execution, true, false);
     let layout = prog
         .build_zk_systems_and_layout(&shape, false)
@@ -185,12 +215,19 @@ pub(crate) fn check(
         layout.committed_data_bits() / 64,
         &segments[..segments.len().min(8)]
     );
+    if nested {
+        // This pass measures the honest next shape only. The outer pass
+        // already exercises the mutations and optional proof roundtrip.
+        return None;
+    }
     if std::env::var_os("DWW_FP_PCS_PROVE").is_some_and(|s| s == "1") {
         dsig_field::duplex::without_duplex_tap(|| {
             let profile = opening.profile;
             let start = std::time::Instant::now();
             let proof = prog.prove_zk(&execution, profile, [67; 32]).unwrap();
             let prove = start.elapsed();
+            let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &proof.opening;
+            eprintln!("opening verifier output bit_vars={}", op.batch.rounds.len());
             let bytes = proof.to_bytes();
             let decoded = SemVmZkProof::from_bytes(&bytes).unwrap();
             assert_eq!(decoded.to_bytes(), bytes);
@@ -202,19 +239,28 @@ pub(crate) fn check(
                 bytes.len(),
                 start.elapsed()
             );
+            if std::env::var_os("DWW_FP_PCS_NEST").is_some_and(|s| s == "1") {
+                NEXT_OPENING.set(true);
+                let (recorded, _) = dsig_field::duplex::with_duplex_tap(|| {
+                    prog.verify_zk_and_record(&execution.statement, profile, &decoded)
+                });
+                NEXT_OPENING.set(false);
+                recorded.unwrap();
+            }
             let mut changed = execution.statement.clone();
             changed.settled_root[0] ^= 1;
             assert!(prog.verify_zk(&changed, profile, &decoded).is_err());
         });
     }
     drop(execution);
-    for index in [
+    for local in [
         end,
         end + 6,
         end + 12,
         coeff_start,
         coeff_start + 5 * (num_masks - 1),
     ] {
+        let index = offset + local;
         words[index] ^= 1;
         let changed = exec(&prog, words.clone());
         assert!(
@@ -223,6 +269,19 @@ pub(crate) fn check(
         );
         words[index] ^= 1;
     }
+    if linked {
+        // The caller supplies the expected digest independently. Corrupt
+        // its high limb and the base alignment separately.
+        for index in [7, 11, 0] {
+            words[index] ^= 1;
+            assert_eq!(
+                exec(&prog, words.clone()).statement.outcome,
+                SemOutcome::Trap
+            );
+            words[index] ^= 1;
+        }
+    }
+    None
 }
 
 /// Run the emitted bank-aware opening relation against a real counter
@@ -247,4 +306,48 @@ fn uniform_counter_child_opening() {
         leaf.verify_zk_and_record(&exec.statement, profile, &proof)
     });
     result.unwrap();
+}
+
+/// Reopen just the public two-step receipt in a fresh process. Neither
+/// the opening arena nor the producer's transcript plans are required.
+#[test]
+#[ignore = "requires a two-step DWW_FP_PCS_RECEIPT fixture"]
+fn reopen_inline_counter_receipt() {
+    use crate::fixed_point_recursion::FixedPointVerifier;
+    let bytes = std::fs::read(std::env::var_os("DWW_FP_PCS_RECEIPT").unwrap()).unwrap();
+    let leaf = SemVmProgram::from_lean_book_bytes(include_bytes!(
+        "../artifacts/sem_vm/fp_counter_step.sembook"
+    ))
+    .unwrap();
+    let start = std::time::Instant::now();
+    let v = FixedPointVerifier::new(&leaf).unwrap();
+    let budget = crate::dag_pcd::DagPcdSecurityBudget::ZERO_LOSS_128_1M;
+    let first = [0, 17, 23, 41];
+    let last = [2, 17, 23, 41];
+    let result = v.verify_chain_receipt(&bytes, budget, 2, first, last);
+    if std::env::var_os("DWW_FP_PCS_INLINE").is_none() {
+        assert!(
+            result.is_err(),
+            "default verifier must reject the other book"
+        );
+        return;
+    }
+    let root = result.unwrap();
+    let dsig_slab::zk::ZkSlabOpening::Uniform(op) = &root.zk_proof.opening;
+    eprintln!(
+        "inline counter {} B, wrapper bit_vars={}, opening={} B, cold check={:?}",
+        bytes.len(),
+        op.batch.rounds.len(),
+        root.zk_proof.opening.byte_len(),
+        start.elapsed()
+    );
+    assert_eq!(v.encode_receipt(&root).unwrap(), bytes);
+    assert!(
+        v.verify_chain_receipt(&bytes, budget, 1, first, last)
+            .is_err()
+    );
+    assert!(
+        v.verify_chain_receipt(&bytes, budget, 2, first, [3, 17, 23, 41])
+            .is_err()
+    );
 }

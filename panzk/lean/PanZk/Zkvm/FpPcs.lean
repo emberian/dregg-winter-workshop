@@ -1,4 +1,6 @@
 import PanZk.Zkvm.SemVmQueryPhase
+import PanZk.Zkvm.FpPcsLink
+import PanZk.Zkvm.FixedPointSemVmVerifier
 
 /-! A bound one-claim uniform BinPcs verifier, including the folded bank
 word query. The caller supplies a canonical plan and independently binds
@@ -161,15 +163,40 @@ def openingBook (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
 
 /-- Compile one native descriptor. The caller checks the descriptor
 digest against the native parameters, including tag and query count. -/
-def emit (dest : String) (r : Row) (pad : Nat) : IO Unit := do
+def emit (dest : String) (r : Row) (pad : Nat) (linked : Bool := false) : IO Unit := do
   let p := txPlan r (.bound .merged) 1
   let sts := qpStages r p
   let name := s!"{dest}/q{r.bitVars}"
   IO.FS.createDirAll dest
   IO.FS.writeBinFile (name ++ ".txplan") (encodeTxPlan p)
   IO.FS.writeBinFile (name ++ ".qpplan") (encodeQpPlan p.arena r.powBits .merged true sts)
-  IO.FS.writeBinFile (name ++ ".sembook") (encodeSemBook (openingBook r p pad))
+  let book := openingBook r p pad
+  let program := if linked then FpPcsLink.linked book (stmtCell p.arena sts.length) else book
+  IO.FS.writeBinFile (name ++ ".sembook") (encodeSemBook program)
   IO.println s!"Emitted {name} for {r.queries} queries"
+
+/-- Register a single opening verifier for the sequential leaf. The
+predecessor remains a separate obligation. One opening invocation per
+shape lets the Shift(0) template start at its own first physical lane. -/
+def inlineLeaf (r : Row) (p : TxPlan) (pad : Nat) : SemBook :=
+  let parent := FixedPointSemVmVerifier.fixedPointSemVmVerifierBook
+  let offset := parent.srcs.length
+  let dc := stmtCell p.arena r.folds.length
+  let check : FixedPointSemVmVerifier.OpeningCheck := fun mode recFlag base ordinary acc => do
+    let z ← SP.const 0#64
+    let two ← SP.const 2#64
+    let leaf ← SP.and (← SP.bit0 mode) (← SP.isZero recFlag)
+    SP.trapIf (← SP.or (← SP.and (← SP.isZero leaf) (← SP.neZero base))
+      (← SP.and leaf (← SP.ltu base two)))
+    let (d0,d1,d2,d3) ← SP.hashRead leaf (← SP.sub base two)
+    let _ ← FpPcsLink.checkBound offset dc leaf base ordinary (d0,d1,d2,d3)
+    let extended ← FixedPointSemVmVerifier.ts12Al (acc.getD 0 z) (acc.getD 1 z)
+      (acc.getD 2 z) (acc.getD 3 z) d0 d1 d2 d3
+    (List.range 4).mapM fun j => SP.mux leaf (extended.getD j z) (acc.getD j z)
+  let srcs := parent.srcs.set 3 (FixedPointSemVmVerifier.fpChildPlanRowWith (some check))
+  { parent with
+    name := "fixed_point_with_leaf_opening"
+    srcs := srcs ++ FpPcsLink.relocate offset (openingBook r p pad) }
 
 end PanZk.Zkvm.FpPcs
 
@@ -179,12 +206,21 @@ For the sequential counter leaf run from panzk/lean with
 The Rust harness checks the plan against the concrete opening.
 The caller remains responsible for the cryptographic schedule. -/
 def main (args : List String) : IO Unit := do
-  let [dest, bits, queries] := args
-    | throw (IO.userError "expected output directory, bit_vars and queries")
+  let linked := args.head? == some "--linked"
+  let integrated := args.head? == some "--inline"
+  let [dest, bits, queries] := if linked || integrated then args.tail else args
+    | throw (IO.userError "expected [--linked|--inline] output directory, bit_vars and queries")
   let some n := bits.toNat? | throw (IO.userError "invalid bit_vars")
   let some q := queries.toNat? | throw (IO.userError "invalid queries")
   unless 20 ≤ n && n ≤ 40 && 0 < q && q ≤ 1024 do
     throw (IO.userError "expected 20..40 bits and 1..1024 queries")
   let some r := PanZk.Zkvm.SemVmTranscript.shippedRow n .qrom128
     | throw (IO.userError "missing base row")
-  PanZk.Zkvm.FpPcs.emit dest {r with queries := q} (Nat.log2 (q + 1) + 1)
+  let row := {r with queries := q}
+  let pad := Nat.log2 (q + 1) + 1
+  PanZk.Zkvm.FpPcs.emit dest row pad linked
+  if integrated then
+    let p := PanZk.Zkvm.SemVmTranscript.txPlan row (.bound .merged) 1
+    let book := PanZk.Zkvm.FpPcs.inlineLeaf row p pad
+    IO.FS.writeBinFile s!"{dest}/fp_with_leaf.sembook" (PanZk.Zkvm.SemVmRegionsEmit.encodeSemBook book)
+    IO.println s!"Emitted fp_with_leaf.sembook with {book.srcs.length} regions"
