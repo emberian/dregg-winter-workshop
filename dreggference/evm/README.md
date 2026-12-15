@@ -49,7 +49,7 @@ authorization protocol between unrelated payers.
 * [WHIR](../lean/Dreggference/Evm/WhirKeccakVerifier.lean) verifies an opening
   bound to a statement. On the n16 ZK fixtures, the Foundry transaction model
   fell from 2,796,116 to 2,550,762 gas at Johnson106 and from 3,445,320 to
-  3,151,304 at Johnson128. The vault fixture costs 2,683,882 gas including
+  3,151,304 at Johnson128. The vault fixture costs 2,685,290 gas including
   settlement. Its proof demonstrates a polynomial opening. A spend verifier
   must also derive and check the claims required by the JoinSplit relation.
   Multiple evaluations of **one** committed table can share that opening.
@@ -70,28 +70,93 @@ The operation counters cover native verification. Vectorized products may
 only appear in the carryless count. These numbers exclude the surrounding
 JoinSplit relation and outer framing. The 16 lanes share a prover.
 
+## Complete native JoinSplit
+
+The [browser and native prover](../crates/dreggference-wire/src/evm_joinsplit.rs)
+uses the same two inputs, three commitments and eleven public fields as the
+vault. The proof includes the ordinary rows, public wiring, both halves of
+each Keccak permutation, and one hiding opening. Direct verification is
+implemented in Rust and Wasm. The deployed EVM proof interface cannot verify
+this wire yet. Do not submit it as a spend.
+
+The [Lean circuit](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPorts.lean)
+retains 859 ordinary words, one shared zero, 42 full permutation slots of 67
+words and six shorter slots of 42. That is 3,926 words instead of 29,059.
+The second block of each note takes its eight capacity words directly from
+the previous output. [Layout proofs](../../panzk/lean/PanZk/Authmesh/Pool5JoinSplitEvmPortsLayout.lean)
+cover every emitted port address and relate their equations to the spend
+theorem. The theorem assumes satisfied rows and correct checkpoint equations.
+Serialization, Rust decoding and the cryptographic verifier are separate obligations.
+
+Both schedules use one bit per GKR pack, one shared gather, Standard128 and
+18 grinding bits. Removing the packed multiplication messages and three
+redundant gathers saves 591 mask slots. That leaves 834. At 20 committed
+variables the bank needs 5 × (834 + 40) = 4,370 words. After alignment it
+occupies 4,416 words. The padded table uses another 4,096. The small
+schedule provides 9,216 usable words.
+
+| Two funded inputs, self-submitted statement | Fast | Small |
+| --- | ---: | ---: |
+| Committed bits | 2^21 | 2^20 |
+| Encoded base symbols | 2^18 | 2^23 |
+| Queries | 174 | 58 |
+| Ordinary rows including tag + wiring | 5,480 B | 5,480 B |
+| Hidden Keccak | 28,032 B | 28,032 B |
+| Opening in the seeded test | 131,392 B | 72,608 B |
+| Complete native proof | 164,904 B | 106,120 B |
+
+The larger code domain of the small schedule takes more proving time and
+memory. Its [Lean certificate](../../dsig-v2/lean/Dsig/ConcreteSecurity/EvmJoinSplitPlan.lean)
+checks the conditional opening bound at the exact query count and proximity
+witness. This certificate does not establish whole-protocol security.
+
+The [single-stage codec](../../dsig-v2/crates/dsig-binfield/src/pcs_reduced.rs)
+omits five base symbols per distinct query. The final polynomial evaluation
+and the fold challenges determine five linear equations over GF(2^64).
+The verifier selects pivots from the public matrix, reconstructs the missing
+symbols, and still checks every leaf hash and fold. Rank failure is an error.
+No pivot indices travel on the wire.
+
+For the small schedule, fixed bytes total 33,512 + 16,240. At most 58
+different groups of 59 transmitted words cost 27,376 bytes. At depth i,
+at most min(2^i, 58) nodes of the height-17 tree are occupied. Summing twice
+the occupied parents minus the occupied children gives at most 644 siblings
+of 48 bytes each. Hence the proof is at most **108,040 bytes**. Rounding
+the proof up to whole ABI words and adding the 388-byte spend header gives
+108,452 bytes before the Ethereum transaction envelope.
+
+The vault's 131,072-byte proof cap is a local policy. The
+[Geth legacy pool](https://github.com/ethereum/go-ethereum/blob/master/core/txpool/legacypool/legacypool.go)
+applies its 128 KiB limit to the entire encoded transaction.
+[EIP-7825](https://eips.ethereum.org/EIPS/eip-7825) sets the Osaka per-transaction
+gas limit to 16,777,216. The [calldata floor](https://eips.ethereum.org/EIPS/eip-7623)
+sets a minimum transaction charge. Take the maximum of the ordinary transaction gas and this floor.
+The seeded small proof alone implies a floor of 4,246,270 gas including
+the transaction base, before any ABI bytes.
+
 ## Integration work
 
-1. Replace the flat [witness layout](../crates/dreggference-wire/src/pool5_joinsplit_evm.rs)
-   in the Lean relation and Rust witness builder together. At depth 16 it
-   needs 29,059 words and the flat path caps depth at six. Retaining IO and
-   full midpoints gives an estimated 4,309 words before additional constraints.
-   Reusing one constrained zero across eight capacity words on each of the 32
-   path nodes would bring this to 4,054. Check the actual padded size. Bind
-   every port, padding byte, absorption XOR, sibling order, amount and public
-   field. Use the same committed words on both sides of every full midpoint.
-2. Close the proof before crossing the EVM boundary. Even the single-lane
-   182,072 bytes exceed the vault's 131,072-byte proof cap. The opening alone
-   takes 130,320 bytes. The binary slab, the Ext3 slab front end and the
-   prime-field WHIR verifier have distinct proof formats. Keep individual
-   proofs live while testing aggregation of independently proved statements.
+1. Implement an EVM-verifiable terminal proof. The binary slab, the Ext3
+   front end and the prime-field WHIR verifier use different fields and
+   transcripts. Bind the full JoinSplit relation, its port plan, the ordered
+   public words and the packed vault digest. A digest-only check cannot
+   replace verification. Keep a direct path usable by one user.
+2. Test a six-round checkpoint schedule. It needs 90 additional 25-word
+   states. The model budgets 6,176 words and a 2,944-word aligned bank.
+   A dense power-of-two host no longer fits. A tiled host has just 96
+   spare words. The projected 12,000-byte saving depends on a four-part
+   GKR, its round constants, and a matching Lean relation and witness.
 3. Connect the actual child obligations to the recursive statement.
    [Fixed-point recursion](../../panzk/crates/panzk-zkvm/src/fixed_point_recursion.rs)
    checks the leaf on the host and samples fresh public-matrix evaluations.
    [DAG PCD](../../panzk/crates/panzk-zkvm/src/dag_pcd.rs) extracts deferred
-   claims but passes an empty sumcheck list in that path. Bind the child spend
-   statements, ordered state transition, verifier checks and terminal opening.
-   Demonstrate rejection when a child statement, transition or opening changes.
+   claims but passes an empty sumcheck list in that path. Bind child spend
+   statements, ordered state transitions, verifier checks and the terminal
+   opening. Measure the total for independent clients, including all
+   authentication, certification and settlement calls.
+
+See [the comparison and wallet coverage tracker](COMPARISON.md) for the
+reference workload, remaining protocol features and measurement boundaries.
 
 ## Replaying the checks
 
@@ -102,4 +167,15 @@ From the repository root with the WHIR fixtures available locally, run
 (cd dreggference/evm && forge test --match-path 'test/DreggFi*.t.sol')
 (cd dreggference/evm && forge test --match-path test/WhirKeccakEvmBench.t.sol -vv)
 cargo run --release -p dsig-slab --example keccak_mix --features dsig-binfield/opcount,dsig-field/opcount
+```
+
+
+To regenerate and test the depth-16 proof, run
+
+```sh
+(cd panzk/lean && lake build PanZk.Authmesh.Pool5JoinSplitEvmPortsLayout && lake env lean --run Pool5EvmPortsEmit.lean /tmp/d16.jsp)
+gzip -dc dreggference/crates/dreggference-wire/artifacts/pool5_joinsplit_evm_d16.jsp.gz | cmp - /tmp/d16.jsp
+(cd dsig-v2/lean && lake build Dsig.ConcreteSecurity.EvmJoinSplitPlan)
+cargo test -p dreggference-wire --features evm-proof --lib -- evm_joinsplit pool5_joinsplit_evm --test-threads=1 --nocapture
+cargo run -p dsig-slab --example evm_rates
 ```
