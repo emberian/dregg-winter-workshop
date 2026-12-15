@@ -359,3 +359,21 @@ fn values_that_cancel_under_an_unbound_gamma_are_rejected() {
     assert_ne!(bind_claims(&mut BinTranscript::new(b"claim-batch-test"), n, &bad), coef);
     assert_eq!(check(&bad, &proof), Err(ClaimBatchError::FinalCheck));
 }
+
+#[test]
+fn sparse_blocks_preserve_both_terminal_evaluations() {
+    // Leave gaps, overlap the last block and include a two-block support.
+    for n in [19, 20] {
+        let words = table(n, 47);
+        let claims = lifted_claims_on(&words, n, &[(18, 0), (17, (1 << (n - 17)) - 1), (6, words.len() - 1)]);
+        let mut t = BinTranscript::new(b"sparse-terminal");
+        for gamma in [t.challenge_exts(claims.len()), vec![BinExt::ZERO; claims.len()]] {
+            let (_, r, value, weight) = prove_claim_batch_core(
+                &Identity(n), &words, claims.iter().map(|c| c.0.as_slice()), &gamma, |msg| (msg, t.challenge_ext()),
+            ).unwrap();
+            let expected = claims.iter().zip(&gamma).fold(BinExt::ZERO, |acc, ((z, _), g)| acc ^ *g * eq_eval(z, &r));
+            assert_eq!(weight, expected);
+            assert_eq!(value, mle_eval_bits(&words, &r));
+        }
+    }
+}
