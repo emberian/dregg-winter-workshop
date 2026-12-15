@@ -2345,6 +2345,8 @@ pub struct BushelHost<A: CallAuthenticator, F: FloorChecker> {
     pqtlsn_caveats: BTreeMap<(PrincipalId, u64), crate::zktls_oracle::PqTlsnOracleCaveat>,
     /// The terms and public layer specs of each `zkML` Bonsai caveat `(verifier, caveat_id)`.
     zkml_caveats: BTreeMap<(PrincipalId, u64), crate::zkml_oracle::RegisteredZkMlBonsaiCaveat>,
+    /// Deployment requirements on delegated signed calls, independent of how the grant was proved.
+    delegated_oracles: BTreeMap<(PrincipalId, Target), Vec<ThirdPartyCaveat>>,
     /// Optional `dregg-tab` `DVCH0001` PayWord anchors pinned to open tab escrows.
     paywords: BTreeMap<(BushelId, InstanceId), TabPaywordAnchor>,
     /// Lean-emitted `LoadedSlabCircuit` bytecodes indexed by canonical 50-byte `digest50()`,
@@ -2416,6 +2418,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             zktls_caveats: BTreeMap::new(),
             pqtlsn_caveats: BTreeMap::new(),
             zkml_caveats: BTreeMap::new(),
+            delegated_oracles: BTreeMap::new(),
             paywords: BTreeMap::new(),
             method_circuits: BTreeMap::new(),
             floor_tables: BTreeMap::new(),
@@ -2776,6 +2779,34 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         self.zkml_caveats.get(&(verifier, caveat_id)).map(|r| &r.caveat)
     }
 
+    /// Require a registered oracle on every delegated `SignedCall` for this root and object.
+    /// The embedder pins the exact terms independently of the presenter. Registration alone
+    /// only tells the host how to check a discharge. This makes presenting one mandatory.
+    ///
+    /// Requirements accumulate. Each needs a verified, one-shot token bound to this action.
+    /// The owner's own calls remain independent. Configure before accepting calls, alongside
+    /// the oracle registrations. Like those registrations, this is local deployment policy.
+    pub fn require_delegated_oracle(
+        &mut self,
+        root: PrincipalId,
+        target: Target,
+        condition: ThirdPartyCaveat,
+        expected_terms: &Digest50,
+    ) -> Result<(), AuthFailure> {
+        let key = (condition.verifier, condition.caveat_id);
+        let terms = self.pqtlsn_caveats.get(&key).map(|c| c.digest())
+            .or_else(|| self.zktls_caveats.get(&key).map(|c| c.digest()))
+            .or_else(|| self.zkml_caveats.get(&key).map(|c| c.caveat.digest()));
+        if terms.as_ref() != Some(expected_terms) {
+            return Err(AuthFailure::BadOracleCaveat);
+        }
+        let required = self.delegated_oracles.entry((root, target)).or_default();
+        if !required.contains(&condition) {
+            required.push(condition);
+        }
+        Ok(())
+    }
+
     /// Whether an accepted batch settled the fill of `slot` of the dark auction `auction_id`.
     pub fn dark_fill_settled(&self, auction_id: &Digest50, slot: u32) -> bool {
         self.dark_settled_slots.contains(&(*auction_id, slot))
@@ -2967,7 +2998,7 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
             Freshness::Stale { lag_eras } => Some(lag_eras),
             Freshness::Expired => return Err(AuthFailure::AnchorExpired),
         };
-        let grant = match &call.authority {
+        let mut grant = match &call.authority {
             CallAuthority::Chain(links) => self.walk_chain(call.root, links)?,
             CallAuthority::Folded(proof) => {
                 let grant = self
@@ -3099,6 +3130,22 @@ impl<A: CallAuthenticator, F: FloorChecker> BushelHost<A, F> {
         }
         let target = (call.bushel_id, call.instance_id);
         let call_digest = Some(call.action_digest());
+        if call.caller != call.root
+            && let Some(required) = self.delegated_oracles.get(&(call.root, target))
+        {
+            // Only verified tokens reach here. Carry these obligations into the ordinary
+            // grant so the same acceptance path accounts for and consumes their nonces.
+            for condition in required {
+                if !discharges.iter().any(|d| {
+                    d.call_bind.is_some() && d.discharges(condition, call.caller, target, call_digest.as_ref())
+                }) {
+                    return Err(AuthFailure::BadOracleTranscript);
+                }
+                if !grant.caveats.contains(condition) {
+                    grant.caveats.push(*condition);
+                }
+            }
+        }
         Ok((AuthCtx { caller: call.caller, grant, target, verified_era, amplifier, discharges, call_digest }, stale))
     }
 
@@ -8001,6 +8048,27 @@ mod tests {
         assert!(h.submit(&settle(vec![notarised(4, &honest)])).unwrap().accepted().is_some());
         assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
         assert!(h.discharge_consumed(ADMIN, 4));
+
+        // The same object policy applies to a plain chain and a capability installed earlier.
+        // Neither grant carries a condition of its own. A sibling's policy has no effect.
+        let target = (TAB_BUSHEL, 1);
+        let via_chain = signed(&k, PAYEE, PAYER, allowance(&k, 500), target, 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
+        let genesis = CapTable::genesis(&[(PAYEE, 0, payee_grant(1 << TAB_SETTLE_BIT, 0, 500))]).unwrap();
+        assert!(h.install_cap_genesis(genesis));
+        let mut via_slot = via_chain.clone().with_authority(CallAuthority::Slot(0));
+        via_slot.tag = local_tag(&k, PAYEE, &via_slot.message()).unwrap();
+        let condition = ThirdPartyCaveat { verifier: ADMIN, caveat_id: 191 };
+        h.require_delegated_oracle(PAYER, (TAB_BUSHEL, 2), condition, &caveat.digest()).unwrap();
+        for call in [&via_chain, &via_slot] {
+            assert_eq!(h.authenticate_call(call).unwrap().0.acts_for(TAB_SETTLE_BIT), PAYER);
+        }
+        h.require_delegated_oracle(PAYER, target, condition, &caveat.digest()).unwrap();
+        for call in [&via_chain, &via_slot] {
+            assert_eq!(h.submit(call).unwrap().refusal(), bad_transcript);
+        }
+        assert_eq!(h.tab(TAB_BUSHEL, 1).unwrap().settled, 5);
+        let owner = signed(&k, PAYER, PAYER, vec![], target, 2, HostOp::Tab(TabOp::Settle { tick: 6 }));
+        assert!(h.authenticate_call(&owner).is_ok());
         assert!(h.verify_log());
     }
 

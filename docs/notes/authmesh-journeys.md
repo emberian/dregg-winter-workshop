@@ -29,9 +29,32 @@ An agent with access to [Cipherclerk](../../dreggference/web/API.md) can call `r
 
 ## Where authority begins
 
-[Bushel's Lean model](../../panzk/lean/PanZk/Bushel/Authmesh.lean#L6) gives grants a target scope, operation mask, budget interval, expiry and caveats. Its guarantees assume a host authenticated the caller, target and issuers. [BushelHost](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2795) constructs the call context. The [QSAG folded authenticator](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs#L1) uses a pinned root scope and current registry root. Its folded grant carries no third-party caveat. Exercise the explicitly caveated grant path for one-shot discharges.
+[Bushel's Lean model](../../panzk/lean/PanZk/Bushel/Authmesh.lean#L6) gives grants a target scope, operation mask, budget interval, expiry and caveats. Its guarantees assume a host authenticated the caller, target and issuers. [BushelHost](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2826) constructs the call context. The [folded authenticators](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs) use a pinned root scope and current registry root. The hidden hops encode no third-party caveats. A host can require evidence independently of the route taken by the delegate.
 
 The [WIBE policy check](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L908) checks the root, region, operation subset, upper era bound, claimed fresh discharges and a digest bound to the ephemeral key root and proof bytes. The [anchor check](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L744) uses an exact digest or a signature from a pinned key. A separate predicate verifier can be installed. The daemon cohort setup shown above uses the default parameters. This path alone cannot establish that a particular Bushel consumed a discharge or still permits an action. The [daemon fixture](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L8019) transports an example string as `auth_grant_b64`.
+
+## A privately delegated API call
+
+Suppose an agent can settle up to 500 units on tab 1. The deployment also requires a quote from an approved API for each delegated settlement. Which participant knows which facts?
+
+* The credential issuer knows the issued attributes. The holder proves membership, a range predicate and a chain of attenuations. The host sees the root, caller, selected attributes and effective grant. Intermediate holders and hop count stay hidden.
+* The [API verifier](stapled-api.md) checks the pinned request template and response field. In this fixture the mint is public and the three bytes for the side are private. The notary signs the transcript commitment and a token naming the holder, scope, action digest, expiry and one-shot nonce.
+* The holder signs the call including the token. The action digest excludes the evidence, so the notary can bind the token to the exact operation before the holder builds the presentation. The host checks both and consumes the nonce on acceptance.
+
+Register the oracle under its authenticated terms, then call [require_delegated_oracle](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L2789) with an independently expected digest. Registration tells the host how to verify a condition. Requiring it makes it mandatory on all delegated signed calls for that exact root and object. Multiple requirements accumulate. The owner's direct calls remain separate. The [check](../../panzk/crates/panzk-zkvm/src/bushel_host.rs#L3133) is shared by a clear delegation chain, a local slot and a private folded proof. No additional proof circuit is needed.
+
+Two local [Everyday80 runs](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs#L433) used 129,424 and 130,352 bytes for the combined credential and two-hop grant proof. The request used 215,608 bytes and the response 217,848 in both. The three proof payloads totaled 562,880 and 563,808 bytes, excluding signatures, wire records, attestation and framing. The host settled 350 once. It rejected absent and unbound evidence, a freshly proved 351 with the 350 authorization, and a new action with the consumed nonce. The quote is a condition on the settlement. The fixture does not derive 350 from the price or prove the source of the private request bytes.
+
+[Lean](../../panzk/lean/PanZk/Bushel/DelegatedOracle.lean) starts with a verified context. Adding requirements attenuates its grant. Once their action-bound tokens are present, every operation retains its original acting principal, even under amplification. Successful consumption spends a matching key for each requirement. This models the authority decision. The cryptographic checks and Rust implementation are separate obligations.
+
+The test uses an in-memory tab and local notary seats. Restore the trusted policies and consumed keys together before resuming service. The [snapshot codec](../../panzk/crates/panzk-zkvm/src/bushel_host/snapshot.rs#L386) refuses installed oracles and [spined](../../panzk/crates/panzk-zkvm/src/spined.rs) currently transports chain and slot calls. Live folded submission requires transport and durable policy support.
+
+From the workshop root, run the private call and the clear-chain and slot controls together.
+
+```sh
+(cd panzk/lean && lake env lean -j1 PanZk/Bushel/DelegatedOracle.lean)
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --lib -- everyday80_folded_delegation a_pqtlsn_oracle_caveat --test-threads=1 --nocapture
+```
 
 ## A named watcher
 
