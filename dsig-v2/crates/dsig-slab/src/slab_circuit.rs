@@ -43,7 +43,7 @@ use dsig_field::rng::XofRng;
 
 use crate::hidden::{Coprocessor, HiddenProof};
 use crate::intmul::{IntMulCo, IntMulError, IntMulInstance, IntMulMode, IntMulProof};
-use crate::layout::{Layout, LayoutError};
+use crate::layout::{Axis, Layout, LayoutError, SegId};
 use crate::self_shout::{SelfShoutCo, SelfShoutError, SelfShoutProof, ShoutDigitBase};
 use crate::wiring::{Wiring, WiringError, WiringProof};
 use crate::word_ops::{
@@ -649,10 +649,30 @@ impl LoadedSlabCircuit {
 
     /// The layout, coprocessors and public wiring shared by prover and verifier.
     pub fn build_plan(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
+        self.build_instance_plan(pub_io, false)
+    }
+
+    /// As [`Self::build_plan`], omitting the zero tail of the word segment from the commitment.
+    /// The logical word positions, including any appended projection words, stay the same.
+    /// Both prover and verifier must select this layout.
+    pub fn build_tiled_plan(&self, pub_io: &[u64]) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
+        self.build_instance_plan(pub_io, true)
+    }
+
+    fn build_instance_plan(&self, pub_io: &[u64], tile_words: bool) -> Result<SlabCircuitPlan<'_>, SlabCircuitError> {
         if pub_io.len() != self.pub_io_words.len() {
             return Err(SlabCircuitError::PubIoLength);
         }
-        let layout = layout_of(&self.plan_segments(""))?;
+        let mut layout = layout_of(&self.plan_segments(""))?;
+        let live = self.system.word_count;
+        if tile_words && live > 1 && !live.is_power_of_two() {
+            let words = [Axis::zero(self.system.transparent_word_vars(), live)];
+            let segments: Vec<_> = layout.segments().iter().enumerate().map(|(i, seg)| {
+                let axes = if seg.name == "words" { words.as_slice() } else { layout.axes(SegId(i)) };
+                (seg.name.as_str(), axes)
+            }).collect();
+            layout = Layout::tiled(&segments).map_err(SlabCircuitError::Layout)?;
+        }
         let mut wiring = Wiring::default();
         let (word_co, mul_co, shout_cos) = self.lower_instance(&layout, "", pub_io, &mut wiring)?;
         Ok(SlabCircuitPlan { layout, word_co, mul_co, shout_cos, wiring })
@@ -932,6 +952,8 @@ impl LoadedSlabCircuit {
     }
 
     /// Populate all segment data of `plan.layout` from a validated `num_words`-word witness.
+    /// [`WordAndCo::fill`] zeroes the logical word tail, including when [`Self::build_tiled_plan`]
+    /// omits it from the commitment.
     /// `rng` is rebound to `statement` (the [`Self::statement_bytes`] the proof binds) and the
     /// witness, so every coin drawn from `rng` afterwards (mask bank pads, uniform PCS padding
     /// words) is bound to the witness and a seed reused with another witness draws unrelated blinds.
@@ -1909,6 +1931,51 @@ mod tests {
             verify_slab_circuit(&c, &pub_io, b"gp-retry", BinZkProfile::Everyday80, ZkPcsMode::Uniform, &proof),
             Ok(())
         );
+    }
+
+    #[test]
+    fn slab_circuit_tiled_words_preserve_public_wiring_and_hidden_opening() {
+        // Public inputs at the first two words and public output at the final live word.
+        let mut b = b"SLBC".to_vec();
+        b.extend(u32s(&[1, 6176, 3, 1, 0, 0, 0, 0, 1, 6175]));
+        b.extend([word(0), word(1), word(6175)].concat());
+        let c = LoadedSlabCircuit::from_slbc_bytes(&b).unwrap();
+        let io = [0xaa, 0x0f, 0x0a];
+        let mut witness = vec![0x55; c.num_words()];
+        witness[..2].copy_from_slice(&io[..2]);
+        witness[6175] = io[2];
+        c.check_witness(&io, &witness).unwrap();
+        assert!(matches!(c.build_tiled_plan(&io[..2]), Err(SlabCircuitError::PubIoLength)));
+        let plan = c.build_tiled_plan(&io).unwrap();
+        let classic = c.build_plan(&io).unwrap();
+        assert_eq!(plan.layout.axes(SegId(0)), &[Axis::zero(13, 6176)]);
+        assert_eq!(plan.layout.words(), 8192);
+        assert_eq!(plan.layout.committed_data_bits(), 6176 * 64);
+        assert_eq!(classic.layout.committed_data_bits(), 8192 * 64);
+        assert_eq!(plan.shapes(), classic.shapes());
+        let mut rng = XofRng::from_seed([0x61; 32]);
+        let statement = c.statement_bytes(&io, b"tiled-words");
+        let data = c.fill_table_words(&plan, &witness, &statement, &mut rng);
+        assert_eq!(&data[..6176], &witness);
+        assert!(data[6176..].iter().all(|&w| w == 0));
+        let profile = BinZkProfile::Standard128;
+        let mut t = BinTranscript::new(TRANSCRIPT_TAG);
+        let mut prover = ZkSlabProver::commit_uniform(
+            plan.layout.clone(), &data, &plan.shapes(), &statement, profile, &mut rng, &mut t,
+        ).unwrap();
+        let rows = prover.run_hidden(&plan.word_co, &mut rng, &mut t).unwrap();
+        let wiring = prover.run_hidden(&plan.wiring, &mut rng, &mut t).unwrap();
+        let opening = prover.open_uniform(&mut t).unwrap();
+        let check = |p: &SlabCircuitPlan<'_>| {
+            let mut t = BinTranscript::new(TRANSCRIPT_TAG);
+            let mut v = ZkSlabVerifier::new_uniform(p.layout.clone(), &p.shapes(), &opening, &statement, profile, &mut t).unwrap();
+            v.run_hidden(&p.word_co, &rows, &mut t).is_ok()
+                && v.run_hidden(&p.wiring, &wiring, &mut t).is_ok()
+                && v.finish_uniform(&opening, &mut t).is_ok()
+        };
+        assert!(check(&c.build_tiled_plan(&io).unwrap()));
+        assert!(!check(&classic));
+        assert!(!check(&c.build_tiled_plan(&[io[0], io[1], io[2] ^ 1]).unwrap()));
     }
 
     #[test]

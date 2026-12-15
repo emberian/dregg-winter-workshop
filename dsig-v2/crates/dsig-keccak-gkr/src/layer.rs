@@ -88,15 +88,6 @@ impl Shape {
         Self { pack_vars, y_vars, skip: y_vars.min(MAX_SKIP) }
     }
 
-    pub(crate) fn for_mode(log_instances: usize, mixed: bool, compact: bool) -> Self {
-        if compact {
-            debug_assert!(mixed);
-            Self { pack_vars: 0, y_vars: log_instances + 1, skip: 0 }
-        } else {
-            Self::new(log_instances, mixed)
-        }
-    }
-
     // Ordinary one-instance proofs still use the RMFE path. Their only possible
     // shapes with pack_vars = 0 have either no pack variables or a nonzero skip.
     fn identity(self) -> bool {
@@ -178,8 +169,7 @@ pub(crate) fn projection(mu: &[BinExt]) -> [BinExt; PRODUCT_BITS] {
 }
 
 /// `kappa_mu * sum over segments of (segment weight) * sum_{z in RC} w[z]`: the claim's part
-/// carried by `iota`. `rcs` holds one round constant, or the low and high halves' when the last
-/// pack variable is the segment.
+/// carried by `iota`. The high pack variables select the segment's round constant.
 pub fn iota_shift(claim: &Claim, rcs: &[u64]) -> BinExt {
     let sum = |rc: u64| (0..64).filter(|z| rc >> z & 1 == 1).fold(BinExt::ZERO, |a, z| a ^ claim.weights[z]);
     mix_iota(&claim.mu, &claim.point, rcs, sum)
@@ -194,7 +184,15 @@ pub(crate) fn mix_iota(mu: &[BinExt], point: &[BinExt], rcs: &[u64], sum: impl F
             let (a, b) = (sum(*lo), sum(*hi));
             a ^ (h * (a ^ b))
         }
-        _ => unreachable!("one or two round constants"),
+        [a, b, c, d] => {
+            let x = point[point.len() - 2];
+            let y = point[point.len() - 1];
+            let [a, b, c, d] = [*a, *b, *c, *d].map(sum);
+            let lo = a ^ x * (a ^ b);
+            let hi = c ^ x * (c ^ d);
+            lo ^ y * (lo ^ hi)
+        }
+        _ => unreachable!("one, two or four round constants"),
     };
     kappa * per_segment
 }

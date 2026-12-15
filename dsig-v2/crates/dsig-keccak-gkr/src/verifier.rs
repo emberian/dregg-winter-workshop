@@ -8,7 +8,7 @@ use dsig_field::keccak::RC;
 use crate::layer::{GkrAlgebra, Shape, mix_iota, verify_layer_deferred, verify_layer_with};
 use crate::wiring::{linear_sides, round_sides};
 use crate::layout::{ROW_VARS, Variant};
-use crate::proof::GkrProof;
+use crate::proof::{GkrProof, Mode};
 use crate::prover::{
     BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, layer_rcs,
 };
@@ -55,23 +55,33 @@ impl core::fmt::Display for GkrError {
 
 impl std::error::Error for GkrError {}
 
-fn check_shape(variant: Variant, log_instances: usize, proof: &GkrProof, compact: bool) -> Result<(), GkrError> {
+fn check_shape(variant: Variant, log_instances: usize, proof: &GkrProof, mode: Mode) -> Result<(), GkrError> {
     let ok = proof.variant == variant
-        && proof.compact == compact
+        && proof.mode == mode
         && proof.log_instances as usize == log_instances
         && proof.has_valid_shape();
     if ok { Ok(()) } else { Err(GkrError::ProofShape) }
 }
 
-fn combine_halves_v<V>(values: &[V], h: BinExt) -> V
-where
-    V: Clone + core::ops::Add<Output = V> + core::ops::Mul<BinExt, Output = V>,
-{
-    match values {
-        [v] => v.clone(),
-        [lo, hi] => lo.clone() + (lo.clone() + hi.clone()) * h,
-        _ => unreachable!(),
+pub(crate) fn boundary_claims<V: Clone>(top: &[BinExt], outputs: &[V], bottom: &[BinExt], inputs: &[V]) -> Vec<BoundaryClaim<V>> {
+    let mut claims = Vec::with_capacity(outputs.len() + inputs.len());
+    for (seg, value) in outputs.iter().enumerate().rev() {
+        let table = if seg + 1 == outputs.len() { Boundary::Output } else { Boundary::Midpoint };
+        claims.push(BoundaryClaim { table, point: top.to_vec(), value: value.clone() });
     }
+    for (seg, value) in inputs.iter().enumerate().rev() {
+        let table = if seg == 0 { Boundary::Input } else { Boundary::Midpoint };
+        claims.push(BoundaryClaim { table, point: bottom.to_vec(), value: value.clone() });
+    }
+    claims
+}
+
+fn combine_segments<V>(values: &[V], selector: &[BinExt]) -> V
+where
+    V: Clone + From<BinExt> + core::ops::Add<Output = V> + core::ops::Mul<BinExt, Output = V>,
+{
+    debug_assert_eq!(values.len(), 1 << selector.len());
+    values.iter().zip(eq_table(selector)).fold(V::from(BinExt::ZERO), |acc, (v, w)| acc + v.clone() * w)
 }
 
 /// Bind public Keccak-GKR parameters into `transcript` and draw the initial `r0` evaluation point.
@@ -97,6 +107,26 @@ pub fn bind_and_draw_compact_r0(
     boundary_statement: &[u8],
     transcript: &mut BinTranscript,
 ) -> Result<Vec<BinExt>, GkrError> {
+    bind_direct(variant, num_instances, boundary_statement, transcript, Mode::Compact)
+}
+
+/// Bind the six-round checkpointed protocol and draw both high selector variables.
+pub fn bind_and_draw_quarter_r0(
+    variant: Variant,
+    num_instances: usize,
+    boundary_statement: &[u8],
+    transcript: &mut BinTranscript,
+) -> Result<Vec<BinExt>, GkrError> {
+    bind_direct(variant, num_instances, boundary_statement, transcript, Mode::Quarter)
+}
+
+fn bind_direct(
+    variant: Variant,
+    num_instances: usize,
+    boundary_statement: &[u8],
+    transcript: &mut BinTranscript,
+    mode: Mode,
+) -> Result<Vec<BinExt>, GkrError> {
     if !variant.mixed() {
         return Err(GkrError::ProofShape);
     }
@@ -104,9 +134,9 @@ pub fn bind_and_draw_compact_r0(
         return Err(GkrError::InstanceCount);
     }
     let log = num_instances.trailing_zeros() as usize;
-    transcript.absorb_small(b"keccak-bin-gkr/params", &[crate::COMPACT_TAG, log as u8]);
+    transcript.absorb_small(b"keccak-bin-gkr/params", &[mode.tag(variant), log as u8]);
     transcript.absorb_header(b"keccak-bin-gkr/statement-boundary", boundary_statement);
-    Ok(transcript.challenge_exts(ROW_VARS + log + 1))
+    Ok(transcript.challenge_exts(ROW_VARS + log + mode.segment_vars(variant)))
 }
 
 /// Public row weights before and after a chi reduction. Neither case needs
@@ -150,7 +180,7 @@ pub fn verify_with_r0<A: GkrAlgebra>(
     alg: &mut A,
     transcript: &mut BinTranscript,
 ) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
-    verify_mode(variant, num_instances, r0, proof, alg, transcript, false)
+    verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Packed)
 }
 
 /// Verify a direct-bit proof after [`bind_and_draw_compact_r0`].
@@ -163,7 +193,20 @@ pub fn verify_compact_with_r0<A: GkrAlgebra>(
     alg: &mut A,
     transcript: &mut BinTranscript,
 ) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
-    verify_mode(variant, num_instances, r0, proof, alg, transcript, true)
+    verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Compact)
+}
+
+/// Verify a four-segment proof after [`bind_and_draw_quarter_r0`].
+#[must_use = "returned BoundaryClaims must be discharged against the boundary commitments"]
+pub fn verify_quarter_with_r0<A: GkrAlgebra>(
+    variant: Variant,
+    num_instances: usize,
+    r0: &[BinExt],
+    proof: &GkrProof,
+    alg: &mut A,
+    transcript: &mut BinTranscript,
+) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
+    verify_mode(variant, num_instances, r0, proof, alg, transcript, Mode::Quarter)
 }
 
 fn verify_mode<A: GkrAlgebra>(
@@ -173,36 +216,26 @@ fn verify_mode<A: GkrAlgebra>(
     proof: &GkrProof,
     alg: &mut A,
     transcript: &mut BinTranscript,
-    compact: bool,
+    mode: Mode,
 ) -> Result<Vec<BoundaryClaim<A::V>>, GkrError> {
     if !num_instances.is_power_of_two() {
         return Err(GkrError::InstanceCount);
     }
     let log_instances = num_instances.trailing_zeros() as usize;
-    check_shape(variant, log_instances, proof, compact)?;
-    let mixed = variant.mixed();
-    let shape = Shape::for_mode(log_instances, mixed, compact);
-    let n = ROW_VARS + log_instances + mixed as usize;
-    if r0.len() != n {
+    check_shape(variant, log_instances, proof, mode)?;
+    let segment_vars = mode.segment_vars(variant);
+    let shape = mode.shape(log_instances, variant);
+    if r0.len() != ROW_VARS + log_instances + segment_vars {
         return Err(GkrError::ProofShape);
     }
-
+    let (top, selector) = r0.split_at(ROW_VARS + log_instances);
     let top_v = alg.recv(transcript, b"keccak-gkr/top", &proof.top);
-    let mut claims = Vec::with_capacity(4);
-    if mixed {
-        let p = r0[..n - 1].to_vec();
-        claims.push(BoundaryClaim { table: Boundary::Output, point: p.clone(), value: top_v[1].clone() });
-        claims.push(BoundaryClaim { table: Boundary::Midpoint, point: p, value: top_v[0].clone() });
-    } else {
-        claims.push(BoundaryClaim { table: Boundary::Output, point: r0.to_vec(), value: top_v[0].clone() });
-    }
-
     let mut row = Row::Top(r0[..ROW_VARS].try_into().expect("row"));
     let mut mu = eq_table(&r0[ROW_VARS..ROW_VARS + shape.pack_vars]);
     let mut point = r0[ROW_VARS + shape.pack_vars..].to_vec();
-    let mut claim_val = combine_halves_v(&top_v, r0[n - 1]);
-    for (lp, l) in proof.layers.iter().zip((1..=variant.gkr_rounds()).rev()) {
-        let shift = mix_iota(&mu, &point, &layer_rcs(variant, l), |rc| row.shift(rc));
+    let mut claim_val = combine_segments(&top_v, selector);
+    for (lp, l) in proof.layers.iter().zip((1..=proof.rounds()).rev()) {
+        let shift = mix_iota(&mu, &point, &mode.rcs(variant, l), |rc| row.shift(rc));
         let (next_val, next_mu, next_point, rx, beta) = verify_layer_with(
             shape, claim_val + A::V::from(shift), &mu, &point, lp, alg, transcript, |u| row.at(u),
         ).map_err(
@@ -218,7 +251,7 @@ fn verify_mode<A: GkrAlgebra>(
 
     let (point, bel_v) = verify_inputs_with(
         shape,
-        mixed,
+        segment_vars,
         &row,
         &mu,
         &point,
@@ -228,11 +261,7 @@ fn verify_mode<A: GkrAlgebra>(
         alg,
         transcript,
     )?;
-    if mixed {
-        claims.push(BoundaryClaim { table: Boundary::Midpoint, point: point.clone(), value: bel_v[1].clone() });
-    }
-    claims.push(BoundaryClaim { table: Boundary::Input, point, value: bel_v[0].clone() });
-    Ok(claims)
+    Ok(boundary_claims(top, &top_v, &point, &bel_v))
 }
 
 struct PlainVerifierAlgebra;
@@ -273,7 +302,7 @@ pub fn verify(
         return Err(GkrError::InstanceCount);
     }
     let log_instances = num_instances.trailing_zeros() as usize;
-    check_shape(variant, log_instances, proof, false)?;
+    check_shape(variant, log_instances, proof, Mode::Packed)?;
     let r0 = bind_and_draw_r0(variant, num_instances, boundary_statement, transcript)?;
     verify_with_r0(variant, num_instances, &r0, proof, &mut PlainVerifierAlgebra, transcript)
 }
@@ -353,7 +382,7 @@ pub fn collect_deferred_advice(
         return Err(GkrError::InstanceCount);
     }
     let log_instances = num_instances.trailing_zeros() as usize;
-    check_shape(variant, log_instances, proof, false)?;
+    check_shape(variant, log_instances, proof, Mode::Packed)?;
     let mixed = variant.mixed();
     let shape = Shape::new(log_instances, mixed);
     let n = ROW_VARS + log_instances + mixed as usize;
@@ -479,7 +508,7 @@ pub fn verify_deferred(
         return Err(GkrError::InstanceCount);
     }
     let log_instances = num_instances.trailing_zeros() as usize;
-    check_shape(variant, log_instances, proof, false)?;
+    check_shape(variant, log_instances, proof, Mode::Packed)?;
     let mixed = variant.mixed();
     let rounds = variant.gkr_rounds();
     if advice.layer_linear.len() != rounds - 1
@@ -603,7 +632,7 @@ pub fn verify_deferred(
 #[allow(clippy::too_many_arguments)]
 fn verify_inputs_with<A: GkrAlgebra>(
     shape: Shape,
-    mixed: bool,
+    segment_vars: usize,
     row: &Row,
     mu: &[BinExt],
     point: &[BinExt],
@@ -613,7 +642,7 @@ fn verify_inputs_with<A: GkrAlgebra>(
     alg: &mut A,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, Vec<A::V>), GkrError> {
-    let rest = if mixed { &point[..shape.y_vars - 1] } else { point };
+    let (rest, selector) = point.split_at(shape.y_vars - segment_vars);
     let mut rho = Vec::with_capacity(rounds.len() / 2);
     // As in verify_layer_with, collect the messages before applying
     // suffix products, here for v' = x v + c0 + (x+x²)c2.
@@ -631,10 +660,9 @@ fn verify_inputs_with<A: GkrAlgebra>(
     }
     value = value * scale + acc;
     let bel_v = alg.recv(t, LABEL_INPUT_VALUES, below);
-    let h = if mixed { *point.last().expect("segment") } else { BinExt::ONE };
     let w_at = row.at(rho[..ROW_VARS].try_into().expect("row"));
     let mu_at = mle_eval(mu, &rho[ROW_VARS..]);
-    if !alg.zero(value + combine_halves_v(&bel_v, h) * (w_at * mu_at)) {
+    if !alg.zero(value + combine_segments(&bel_v, selector) * (w_at * mu_at)) {
         return Err(GkrError::Input);
     }
     Ok((rho.into_iter().chain(rest.iter().copied()).collect(), bel_v))
@@ -763,6 +791,66 @@ mod compact_tests {
     use dsig_binfield::poly::mle_eval_bits;
     use dsig_field::keccak::round;
     use dsig_field::rng::SplitMix64;
+
+    #[test]
+    fn quarter_mixed_checkpoint_boundaries() {
+        use crate::{QUARTER_TAG, prove_quarter_with_r0, quarter_gkr_element_count};
+        let variant = Variant::Keccak24Checkpointed;
+        let mut rng = SplitMix64::new(105);
+        // The small cases also exercise multiple RC selectors inside one 64-way bitslice.
+        for (log, full, turbo) in [(0usize, 1, 0), (3, 3, 2), (6, 42, 6)] {
+            let n = 1usize << log;
+            let mut inputs = vec![[0; 25]; 4 * n];
+            let mut outputs = inputs.clone();
+            for i in 0..n {
+                let original: crate::State = [(); 25].map(|_| rng.next_u64());
+                let start = if i < full { 0 } else if i < full + turbo { 2 } else { 4 };
+                for seg in 0..4 {
+                    let j = seg * n + i;
+                    inputs[j] = match seg.cmp(&start) {
+                        core::cmp::Ordering::Less => [0; 25],
+                        core::cmp::Ordering::Equal => original,
+                        core::cmp::Ordering::Greater => outputs[j - n],
+                    };
+                    outputs[j] = inputs[j];
+                    for &rc in &RC[6 * seg..6 * (seg + 1)] {
+                        round(&mut outputs[j], rc);
+                    }
+                }
+                if start < 4 {
+                    let mut expected = original;
+                    dsig_field::keccak::keccak_p(&mut expected, 24 - 6 * start);
+                    assert_eq!(outputs[3 * n + i], expected);
+                }
+            }
+
+            let mut pt = BinTranscript::new(b"quarter");
+            let r0 = bind_and_draw_quarter_r0(variant, n, b"mixed", &mut pt).unwrap();
+            let (claims, proof) = prove_quarter_with_r0(&inputs, &r0, &mut pt);
+            assert!(proof.has_valid_shape());
+            assert_eq!(proof.rounds(), 6);
+            assert_eq!(proof.boundary_count(), 8);
+            assert_eq!(proof.element_count(), quarter_gkr_element_count(variant, log));
+            assert_eq!(proof.element_count(), 8 + 22 + 6 * (36 + 2 * (log + 2)));
+            let bytes = proof.to_bytes();
+            assert_eq!(bytes[0], QUARTER_TAG);
+            assert_eq!(bytes.len(), proof.proof_size_bytes());
+            let decoded = GkrProof::from_bytes(&bytes).unwrap();
+            assert_eq!(decoded, proof);
+            let mut vt = BinTranscript::new(b"quarter");
+            let r0 = bind_and_draw_quarter_r0(variant, n, b"mixed", &mut vt).unwrap();
+            let verified = verify_quarter_with_r0(variant, n, &r0, &decoded, &mut PlainVerifierAlgebra, &mut vt).unwrap();
+            assert_eq!(claims, verified);
+            assert_eq!(pt.challenge_ext(), vt.challenge_ext());
+            assert_eq!(claims.len(), 8);
+            let tables = outputs.chunks_exact(n).rev().chain(inputs.chunks_exact(n).rev());
+            for (j, (c, states)) in claims.iter().zip(tables).enumerate() {
+                assert_eq!(c.table, match j { 0 => Boundary::Output, 7 => Boundary::Input, _ => Boundary::Midpoint });
+                assert_eq!(c.point.len(), ROW_VARS + log);
+                assert_eq!(c.value, mle_eval_bits(&boundary_words(states), &c.point));
+            }
+        }
+    }
 
     #[test]
     fn compact_direct_bit_paired_boundaries() {
