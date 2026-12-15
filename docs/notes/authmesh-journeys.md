@@ -47,7 +47,7 @@ Two local [Everyday80 runs](../../panzk/crates/panzk-zkvm/src/bushel_cap_fold.rs
 
 [Lean](../../panzk/lean/PanZk/Bushel/DelegatedOracle.lean) starts with a verified context. Adding requirements attenuates its grant. Once their action-bound tokens are present, every operation retains its original acting principal, even under amplification. Successful consumption spends a matching key for each requirement. This models the authority decision. The cryptographic checks and Rust implementation are separate obligations.
 
-The test uses an in-memory tab and local notary seats. Restore the trusted policies and consumed keys together before resuming service. The [snapshot codec](../../panzk/crates/panzk-zkvm/src/bushel_host/snapshot.rs#L386) refuses installed oracles and [spined](../../panzk/crates/panzk-zkvm/src/spined.rs) currently transports chain and slot calls. Live folded submission requires transport and durable policy support.
+The test uses a local tab and local notary seats. The [restart experiment](authmesh-restart.md#a-cold-verifier-for-a-folded-call) sends the full signed call and a checkpoint to a fresh embedded host. It rebuilds public oracle policy before checking the saved state. The standard [daemon](../../panzk/crates/panzk-zkvm/src/spined.rs) still admits chain and slot calls. Its genesis, journal and authenticator need folded-call integration.
 
 From the workshop root, run the private call and the clear-chain and slot controls together.
 
@@ -68,7 +68,7 @@ The [joined test](../../dreggference/crates/dreggference-sdk/tests/market_delive
 
 ## Still open
 
-These tests use a local mirror, an authenticated fixture keyring and independently supplied identity pins. Integrate persistent grant restoration and real operator authentication with the live wallet. A restart loses outstanding recommendations. Reobserve the lease and reconcile any earlier submission before acting. An owner rotation cannot erase material that the previous holder already received.
+These tests use a local mirror, an authenticated fixture keyring and independently supplied identity pins. Integrate persistent grant restoration and real operator authentication with the live wallet. [Checkpoint and restore](../../dreggference/crates/dreggference-sdk/src/delegated_watch.rs#L153) can retain a pending recommendation under the controller's own recovery key. Persist the encrypted checkpoint and advance its separately protected pin before sending the attempt outside the controller. Recovery checks the current capability, holder and watch. The [restart test](../../dreggference/crates/dreggference-sdk/tests/delegated_watch.rs#L147) exercises both sides of scheduling. A scheduled attempt says nothing about host acceptance. Reobserve the leaf and spent status and reconcile the [submission journal](solana-payword-rpc.md) before retrying or reporting a payout. An owner rotation cannot erase material that the previous holder already received.
 
 ## Local evidence
 
@@ -82,3 +82,34 @@ Sixteen additional checks passed from existing compiled test executables in this
 | panzk-passkey · [role KEM](../../panzk/crates/panzk-passkey/src/prf_custody.rs#L3195) and WIBE ephemeral tree | 2 |
 | dsig-dark-coord · [Standard128 WIBE gate conditions](../../dsig-v2/crates/dsig-dark-coord/src/sec_gated_release.rs#L5544) | 1 |
 | dreggfi-devnetd · [deposit, claim, sweep, graduation, direct send and role opening](../../dreggference/crates/dreggference-node/src/bin/dreggfi-devnetd.rs#L7981) with chain submission disabled | 1 |
+
+## Receiving a grant, exercising it and recovering the answer
+
+The [role delivery test](../../dreggference/crates/dreggference-sdk/tests/mesh_release.rs)
+gives an auditor and a payee access to the same owner-authorized grant.
+The auditor reads the encrypted envelope. Two seats out of three release
+the payee's copy. Only the designated holder can sign the operation.
+Bushel enforces the 500-unit ceiling and expiry even while the release
+anchor still verifies. This SDK fixture uses Standard128 for WIBE, an
+exact ciphertext and claimant anchor, a local keyring and a test floor.
+It exercises a different delivery path from the private folded proof.
+
+A third permission matters after execution. In the [lost reply design](lost-reply.md),
+a recipient may have permission to fetch an encrypted answer without
+permission to order new work. The holder's current read rights, the
+worker's earned payment and the completed action have distinct lifetimes.
+
+[DelegatedChoice.lean](DelegatedChoice.lean) asks who retains an unresolved
+choice. A wallet authorizing an arbitrary subset of 128 providers must
+retain 128 policy bits across every set of participants promised to
+survive. Two halves and their XOR let any two of three resolvers recover
+the policy with 64 bits each. This assumes correct, same-version shares
+and known departures. It provides availability only. A deployment still
+needs privacy, version agreement and a single authoritative spend decision.
+
+A returning wallet also needs a consistent view during discovery. Run
+`node docs/notes/participant-absence.mjs` for the offline
+[page reader experiment](participant-absence.mjs) with a synthetic daemon
+and stub decryptor. Moving only the Spine tip and tree on request two or
+five prevents all eight attempts from completing. A simulated pinned view
+finishes in five requests and retains the earlier spent marker.
