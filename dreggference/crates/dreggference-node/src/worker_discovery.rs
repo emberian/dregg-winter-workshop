@@ -706,7 +706,7 @@ impl WorkerClusterDirectory {
 mod tests {
     use super::*;
 
-    fn keys(seed: u8) -> (Ed448SigningKey, ReceiptPqKey) {
+    pub(super) fn keys(seed: u8) -> (Ed448SigningKey, ReceiptPqKey) {
         let ed = Ed448SigningKey::from_seed([seed; 57]);
         let pq = ReceiptPqKey::from_ed448(&ed);
         (ed, pq)
@@ -730,7 +730,7 @@ mod tests {
         }
     }
 
-    fn directory() -> WorkerClusterDirectory { WorkerClusterDirectory::new([7; 32], [9; 32], 77, [3; 32], 100) }
+    pub(super) fn directory() -> WorkerClusterDirectory { WorkerClusterDirectory::new([7; 32], [9; 32], 77, [3; 32], 100) }
 
     fn advert(seed: u8, shard: Option<(u16, u16)>, price: u64, load: u16, slot: u64) -> (SignedWorkerAdvert, OperatorChainState) {
         let (ed, pq) = keys(seed);
@@ -976,7 +976,7 @@ mod tests {
         assert_eq!(d.assemble_col_shard_roster(2).unwrap_err(), DiscoveryError::SingleOperatorSybilRoster);
     }
 
-    fn advert_with(seed: u8, url: &str, shard: Option<(u16, u16)>, price: u64, load: u16, slot: u64, bond: u64) -> (SignedWorkerAdvert, OperatorChainState) {
+    pub(super) fn advert_with(seed: u8, url: &str, shard: Option<(u16, u16)>, price: u64, load: u16, slot: u64, bond: u64) -> (SignedWorkerAdvert, OperatorChainState) {
         let (ed, pq) = keys(seed);
         let mut p = payload(&ed, seed, shard, price, load, slot);
         p.endpoint_url = url.to_string();

@@ -97,6 +97,13 @@ impl Drop for LiveLease {
     }
 }
 impl LiveLease {
+    /// Capacity activation needs the observed commitment and terms, never the opening.
+    pub(crate) fn reservation_binding(
+        &self,
+    ) -> ([u8; 32], [u8; 32], [u8; 32], Pool5PayWordChannelTerms, u64) {
+        (self.scope, self.asset, self.leaf, self.terms, self.observed_slot)
+    }
+
     /// Trusted adapter boundary. The callback must check inclusion at index
     /// and non-consumption at one authenticated snapshot in expected_scope.
     /// Neither the worker nor a discovery memo can authorize this callback.
