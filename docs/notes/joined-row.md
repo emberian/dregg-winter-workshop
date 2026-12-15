@@ -1,0 +1,45 @@
+# One payment fixture through the EVM row opening
+
+The depth-16, two-input, three-output Rust JoinSplit now produces a proof whose actual tree, transcript suffix, folded columns and projection pass one joined Forge instrument. It costs **11,159,032 execution gas** on seed 25. This is a partial verifier. It cannot authorize a payment.
+
+| Same execution, in order | Gas |
+| --- | ---: |
+| Replay five row challenges, derive 32 weights, check grind and 56 positions | 1,003,059 |
+| Check the native addressed tree including call overhead | 429,544 |
+| Pack authenticated columns and call the Lean subset fold | 2,037,265 |
+| Convert wire results and check the full GF320 quotient and interpolation weights | 7,689,164 |
+| Total between gas counters | 11,159,032 |
+
+This includes no fixture file reads, comparison to Rust reference outputs, transaction intrinsic costs, earlier circuit checks or vault writes. The 131.74M Quarter replay uses a different opening and different pins. Comparing these numbers as a speedup on the same operation would overstate the result.
+
+## What the verifier knows
+
+Rust verifies the full statement, then exports the reconstructed columns. The EVM instrument starts with **72 supplied bytes** of transcript state after the lane and bank claims, plus the supplied root. It absorbs five pairs of field elements, the degree-455 projection and the nonce. It derives the weights and checks the sorted distinct positions against the tree. Each leaf goes directly from authentication to the fold. The quotient challenge binds tree, projection, contractions and hint. The instrument compares the computed weights and contractions against Rust only after stopping the gas counter.
+
+The fixture inputs total 81,616 bytes, comprising 46,448 tree bytes, 18,240 projection bytes, 480 transcript bytes and 16,448 hint bytes. They overlap the native proof. Do not add the entire fixture to the native proof. Expanding the omitted five words in each of 56 leaves costs 2,240 bytes. The hint adds another 16,448. With the 87,008-byte proof that makes 105,696 bytes before any framing changes, assuming indices are reconstructed. This is a size calculation, not a submitted transaction.
+
+The [tree](../../dreggference/lean/Dreggference/Evm/Jsp2Keccak400.lean) and [fold](../../dreggference/lean/Dreggference/Evm/RowFold.lean) are Lean-emitted runtimes. Their compiler theorems relate DSL execution to Jaune bytecode execution. Field correctness still relies on differential tests. The [transcript replay](../../dreggference/scripts/RowTranscript.sol.in) uses the existing Lean field multiplier. It and the [quotient](../../dreggference/scripts/row_quotient.py) are test instruments. To close the verifier, derive the frame and root from the statement and proof, verify hidden circuit and claim reductions, and enforce the sumcheck scalar recurrence and final dot product against the folded functional. Then connect the result to vault state and price an actual transaction.
+
+## What transfers
+
+* **Reusable arithmetic and representation.** The 32-row projection reuses weights across the queried columns. This enables subset lookup on the EVM and parallelism elsewhere. Another consumer needs compatible layout, field, degree and hiding analysis. The generic BinPcs and SemVM paths do not automatically inherit these numbers.
+* **CPU versus EVM.** The row tree uses two KECCAK256 calls per digest, retaining 32 + 16 bytes. A 10-byte address (level, big-endian u64 index, branch) gives 266-byte leaves and 106-byte parents. Discarding 22 zero bytes saves 524,288 full permutations over the entire tree. The focused CPU test went from 159.40 to 137.54 ms. The earlier 12-round tree took 90.95 ms. Full-round SIMD is reusable across Keccak consumers.
+* **Local payment costs.** In a two-thread native rerun without fixture I/O over seeds 23–25, median standard Quarter was 94,376 bytes, 200.08 ms prove and 5.32 ms verify. The EVM row variant was 87,008 bytes, 230.00 ms prove and 5.67 ms verify. These are Rust timings. The smaller proof comes with greater CPU work.
+* **Settlement-specific work.** Spaced arithmetic and the quotient hint trade relay bandwidth for execution gas. Keep them out of the native wire. The hint accounts for more bytes than the entire reduction from Quarter to the row proof.
+
+The experiment keeps the Standard128 schedule parameters, 48-byte digests and full-width algebra. Its new hash pair and transcript require their own soundness and joint hiding analyses. The 50-byte control is a separate experiment. Passing these tests does not certify a security tier.
+
+## Reproduce
+
+From the repository root with the local Rust, Lean and Forge toolchains, run
+
+```sh
+(cd dreggference/lean && lake build Dreggference.Evm.EmitMain &&
+  for name in RowTree RowFold Zku1SemVmVerifier; do
+    lake env lean --run Dreggference/Evm/EmitMain.lean --only "$name" || exit 1
+  done)
+ROW_FIXTURES="$PWD/dreggference/evm/test/fixtures" DSIG_THREADS=2 cargo test --offline --locked -j2 -p dreggference-wire --features row-lab --lib -- evm_joinsplit::tests::quarter_row_lab --nocapture
+python3 -B dreggference/scripts/row_quotient.py
+```
+
+The last accepted seed supplies the fixture. Omit ROW_FIXTURES to time native verification without writing files. The temporary Foundry project uses the repository's Cancun configuration and solc 0.8.30. The three tests check the joined path and changed round messages, nonce, position, leaf, fold weight, projection, quotient and interpolation weights.

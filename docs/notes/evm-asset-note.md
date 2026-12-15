@@ -49,8 +49,7 @@ cd dreggference/scripts
 python3 -c 'import note_frontier as n; print([n.shape(h,1) for h in (10,11,16)])'
 ```
 
-No deployed format changes here. A new version requires an address range
+Integration requires an address range
 constraint on all effective assets including hidden inputs, matching Lean
-deposit and spend encodings, updated wallet codecs and a versioned verifier.
-Keep the old spending route for existing commitments. Measure proof bytes
+deposit and spend encodings, updated wallet codecs and the matching verifier. Measure proof bytes
 and whole-transaction gas only after synthesis.

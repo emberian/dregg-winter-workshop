@@ -82,7 +82,10 @@ fn bind(
     if dot(lanes, &eq_table(&eval.0[..6])) != eval.1 {
         return Err(Error::RingSwitch);
     }
-    t.absorb_header(b"row", b"Quarter/row/32x456/novel/56/18/eta/72");
+    t.absorb_header(
+        b"row",
+        b"Quarter/row/32x456/novel/56/18/eta/72/keccak-pair-384/addr10",
+    );
     t.absorb_ext(b"eval", &eval.0);
     t.absorb_ext(b"values", &[eval.1, bank.value]);
     t.absorb_count(b"terms", bank.terms.len());
@@ -274,6 +277,23 @@ fn check_bound(bound: &super::BoundStatement, root: &BinCommitment) -> Result<()
     Ok(())
 }
 
+/// The full authenticated columns and row weights for the EVM verifier.
+/// The projection lists novel-basis coefficients in ascending degree order.
+pub struct RowOpening {
+    pub root: crate::BinDigest,
+    /// EVM transcript frame immediately before row sumcheck, empty for other transcripts.
+    pub fs: Vec<u8>,
+    pub indices: Vec<usize>,
+    pub columns: Vec<[K; ROWS]>,
+    pub siblings: Vec<crate::BinDigest>,
+    pub weights: Vec<E>,
+    pub projection: Vec<E>,
+    /// Normalized coordinates s_0 at the sampled indices.
+    pub points: Vec<K>,
+    /// s_{j+1} = (s_j² + s_j) * scales[j].
+    pub scales: [K; 8],
+}
+
 pub fn verify(
     bound: &super::BoundStatement,
     root: &BinCommitment,
@@ -282,6 +302,49 @@ pub fn verify(
     p: &BinPcsProof,
     t: &mut BinTranscript,
 ) -> Result<(), Error> {
+    verify_inner(bound, root, eval, bank, p, t, |_, _, _, _| ())
+}
+
+/// Verify the same opening and export the data recovered by verification.
+/// A caller must still authenticate the upstream transcript and statement.
+pub fn verify_expanded(
+    bound: &super::BoundStatement,
+    root: &BinCommitment,
+    eval: &Evaluation,
+    bank: &WordClaim,
+    p: &BinPcsProof,
+    t: &mut BinTranscript,
+) -> Result<RowOpening, Error> {
+    verify_inner(
+        bound,
+        root,
+        eval,
+        bank,
+        p,
+        t,
+        |indices, columns, weights, fs| RowOpening {
+            fs,
+            root: root.root,
+            points: indices.iter().copied().map(row_tree::point).collect(),
+            scales: row_tree::scales(),
+            indices,
+            columns,
+            siblings: p.openings[0].siblings.clone(),
+            weights,
+            projection: p.final_coeffs.clone(),
+        },
+    )
+}
+
+fn verify_inner<T>(
+    bound: &super::BoundStatement,
+    root: &BinCommitment,
+    eval: &Evaluation,
+    bank: &WordClaim,
+    p: &BinPcsProof,
+    t: &mut BinTranscript,
+    finish: impl FnOnce(Vec<usize>, Vec<[K; ROWS]>, Vec<E>, Vec<u8>) -> T,
+) -> Result<T, Error> {
     check_bound(bound, root)?;
     if p.lane_evals.len() != 1
         || p.sumcheck.len() != ROUNDS
@@ -298,6 +361,7 @@ pub fn verify(
         mut sigma, mut w, ..
     } = bind(eval, bank, &p.lane_evals[0], t)?;
     let mut r = Vec::with_capacity(ROUNDS);
+    let fs = t.evm_pending_frame().unwrap_or_default().to_vec();
     for &m in &p.sumcheck {
         let x = sumcheck_challenge(t, &mut sigma, m);
         r.push(x);
@@ -316,7 +380,8 @@ pub fn verify(
     if op.base_fibers.len() != (ROWS - 5) * indices.len() {
         return Err(Error::Shape);
     }
-    let codec = row_recover::Codec::new(&eq_table(&r)).ok_or(Error::Shape)?;
+    let weights = eq_table(&r);
+    let codec = row_recover::Codec::new(&weights).ok_or(Error::Shape)?;
     // Five symbols per leaf are uniquely determined by the authenticated
     // weighted sum. Reconstruct *before* hashing, including at repeated draws.
     let columns: Vec<_> = indices
@@ -327,5 +392,5 @@ pub fn verify(
     if !row_tree::verify(&root.root, &indices, &columns, &op.siblings) {
         return Err(Error::Merkle { tree: 0 });
     }
-    Ok(())
+    Ok(finish(indices, columns, weights, fs))
 }

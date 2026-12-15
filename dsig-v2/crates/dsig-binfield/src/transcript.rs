@@ -21,7 +21,17 @@ use crate::merkle::BinDigest;
 pub const FORMAT_WORD: u64 = u64::from_le_bytes(*b"dsig/w1\0");
 
 #[derive(Clone)]
-pub struct BinTranscript(Duplex);
+pub struct BinTranscript(Engine);
+
+#[derive(Clone)]
+enum Engine {
+    Native(Duplex),
+    #[cfg(feature = "row-lab")]
+    Evm(evm::Chain),
+}
+
+#[cfg(feature = "row-lab")]
+mod evm;
 
 /// Bytes as little-endian words, the last one padded with zeros (no length word: for values of
 /// a width the schedule fixes).
@@ -40,20 +50,51 @@ impl BinTranscript {
         let mut d = Duplex::new();
         d.absorb(FORMAT_WORD);
         d.absorb_bytes(context);
-        Self(d)
+        Self(Engine::Native(d))
+    }
+
+    /// Experimental EVM row path. Same application word schedule as [`Self::new`].
+    /// Each block is the concatenation of two native KECCAK256 outputs on
+    /// `limb || op || consumed || "DRGF1" || chain64 || pending`. Limb is byte
+    /// 4 then 5. Op is byte 0 for draws, 1 for alignment. Consumed is the
+    /// number of u64 words read from the preceding output (0..8). Start at
+    /// 64 zero bytes. Pending words and challenge words are little-endian.
+    /// Absorbing after a draw discards unread words. The next block binds the
+    /// full previous output even if only one word was consumed. A new block
+    /// is drawn after eight consecutive words. Align closes any pending
+    /// absorbs or draws and leaves the chain ready for another frame.
+    ///
+    /// This differs from the P12 duplex and needs a separate Fiat–Shamir
+    /// analysis. The duplex-only state export and PoW accelerator do not apply.
+    #[cfg(feature = "row-lab")]
+    pub fn new_evm(context: &[u8]) -> Self {
+        let mut t = Self(Engine::Evm(evm::Chain::new()));
+        t.absorb_word(b"format", FORMAT_WORD);
+        t.absorb_header(b"context", context);
+        t
+    }
+
+    /// First KECCAK256 preimage if the next operation draws, discarding
+    /// any unread output. Empty absorbs after this snapshot are a no-op.
+    #[cfg(feature = "row-lab")]
+    pub fn evm_pending_frame(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Engine::Native(_) => None,
+            Engine::Evm(d) => Some(&d.frame),
+        }
     }
 
     /// The transcript an aligned one handed over as its 25 state words (a verifier program
     /// resuming an opening inside a proof).
     pub fn from_aligned_state(state: State) -> Self {
-        Self(Duplex::from_aligned_state(state))
+        Self(Engine::Native(Duplex::from_aligned_state(state)))
     }
 
     /// `GF(2^64)` elements, one word each.
     #[inline]
     pub fn absorb_gf64(&mut self, _label: &[u8], values: &[GF2_64]) {
         for v in values {
-            self.0.absorb(v.0);
+            self.absorb_word(_label, v.0);
         }
     }
 
@@ -66,25 +107,31 @@ impl BinTranscript {
     /// Words: indices, parameters, packed bits, nonces.
     #[inline]
     pub fn absorb_words(&mut self, _label: &[u8], words: &[u64]) {
-        self.0.absorb_words(words);
+        for &w in words {
+            self.absorb_word(_label, w);
+        }
     }
 
     /// One word.
     #[inline]
     pub fn absorb_word(&mut self, _label: &[u8], word: u64) {
-        self.0.absorb(word);
+        match &mut self.0 {
+            Engine::Native(d) => d.absorb(word),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.absorb(word),
+        }
     }
 
     /// A count or a length, one word.
     #[inline]
     pub fn absorb_count(&mut self, _label: &[u8], count: usize) {
-        self.0.absorb(count as u64);
+        self.absorb_word(_label, count as u64);
     }
 
     /// A digest of the binary system's Merkle trees ([`BinDigest`]), six words.
     #[inline]
     pub fn absorb_digest(&mut self, _label: &[u8], digest: &BinDigest) {
-        self.0.absorb_digest48(digest);
+        words_of(digest).for_each(|w| self.absorb_word(_label, w));
     }
 
     /// An application digest (`Digest50`: a nullifier, a key, a statement digest) absorbed on a
@@ -92,63 +139,85 @@ impl BinTranscript {
     /// application's, not the proof system's.
     #[inline]
     pub fn absorb_app_digest(&mut self, _label: &[u8], digest: &Digest) {
-        words_of(digest).for_each(|w| self.0.absorb(w));
+        words_of(digest).for_each(|w| self.absorb_word(_label, w));
     }
 
     /// A 32-byte digest (the `Everyday80` trees of the hiding openings), four words.
     #[inline]
     pub fn absorb_digest32(&mut self, _label: &[u8], digest: &Digest32) {
-        words_of(digest).for_each(|w| self.0.absorb(w));
+        words_of(digest).for_each(|w| self.absorb_word(_label, w));
     }
 
     /// Small parameters (tags, tiers, shift amounts), one word each.
     #[inline]
     pub fn absorb_small(&mut self, _label: &[u8], params: &[u8]) {
-        params.iter().for_each(|&b| self.0.absorb(b as u64));
+        params.iter().for_each(|&b| self.absorb_word(_label, b as u64));
     }
 
     /// A byte string of the header (wire.md 2.2): one word holding its length in bytes, then the
     /// bytes as little-endian words, zero-padded.
     #[inline]
     pub fn absorb_header(&mut self, _label: &[u8], bytes: &[u8]) {
-        self.0.absorb_bytes(bytes);
+        self.absorb_count(_label, bytes.len());
+        words_of(bytes).for_each(|w| self.absorb_word(_label, w));
     }
 
     /// Close the pending block (wire.md 2.3): where an opening inside a proof starts, so a
     /// program verifying it resumes from the 25 state words with nothing pending.
     #[inline]
     pub fn align(&mut self) {
-        self.0.align();
+        match &mut self.0 {
+            Engine::Native(d) => d.align(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.align(),
+        };
     }
 
     /// Whether nothing is pending (as after [`Self::align`]).
     #[inline]
     pub fn is_aligned(&self) -> bool {
-        self.0.is_aligned()
+        self.pending_len() == 0 && self.squeeze_pos().is_none()
     }
 
     /// The duplex's 25 state words (meaningful as a hand-over only when [`Self::is_aligned`]).
+    /// Panics for EVM frames. Clone the transcript to retain the backend.
     #[inline]
     pub fn state(&self) -> &State {
-        self.0.state()
+        match &self.0 {
+            Engine::Native(d) => d.state(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(_) => panic!("P12 duplex state unavailable on an EVM transcript"),
+        }
     }
 
     /// Number of pending un-flushed absorbed words in the underlying [`Duplex`].
     #[inline]
     pub const fn pending_len(&self) -> usize {
-        self.0.pending_len()
+        match &self.0 {
+            Engine::Native(d) => d.pending_len(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.pending_len(),
+        }
     }
 
-    /// Current word position in the active 17-word squeeze block (`None` when absorbing).
+    /// Current word position in the active squeeze block (17 native or 8 EVM words) (`None` when absorbing).
     #[inline]
     pub const fn squeeze_pos(&self) -> Option<usize> {
-        self.0.squeeze_pos()
+        match &self.0 {
+            Engine::Native(d) => d.squeeze_pos(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.squeeze_pos(),
+        }
     }
 
     /// The next drawn word.
     #[inline]
     pub fn draw_word(&mut self) -> u64 {
-        self.0.draw()
+        match &mut self.0 {
+            Engine::Native(d) => d.draw(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.draw(),
+        }
     }
 
     /// A uniform element of `GF(2^64)`: one drawn word (every 64-bit string is canonical).
@@ -172,7 +241,7 @@ impl BinTranscript {
     #[inline]
     pub fn challenge_index(&mut self, bits: usize) -> usize {
         assert!(bits < 64);
-        (self.0.draw_index(bits as u32)) as usize
+        (self.draw_word() & ((1u64 << bits) - 1)) as usize
     }
 
     /// Four drawn words as 32 bytes (a seed: per-round tree salts, an off-transcript grind).
@@ -183,16 +252,25 @@ impl BinTranscript {
 
     /// The padded `Keccak-p[1600, 12]` base state and nonce word index (`0..16`) for
     /// [`Self::find_pow_nonce`].
+    /// Panics for EVM frames, which use full-round Keccak.
     #[inline]
     pub fn pow_base(&self) -> (State, usize) {
-        self.0.pow_base()
+        match &self.0 {
+            Engine::Native(d) => d.pow_base(),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(_) => panic!("P12 duplex pow_base unavailable on an EVM transcript"),
+        }
     }
 
     /// The smallest nonce `n` such that absorbing `n` (as [`Self::absorb_word`]) and drawing one
     /// word gives a word whose low `bits` bits are zero (wire.md 2.4). The label is not absorbed.
     #[inline]
     pub fn find_pow_nonce(&self, _label: &[u8], bits: u32, workers_override: Option<usize>) -> u64 {
-        self.0.find_pow_nonce(bits, workers_override)
+        match &self.0 {
+            Engine::Native(d) => d.find_pow_nonce(bits, workers_override),
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(d) => d.find_pow_nonce(bits, workers_override),
+        }
     }
 }
 

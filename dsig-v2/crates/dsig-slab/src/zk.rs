@@ -1017,10 +1017,21 @@ impl ZkSlabVerifier {
 
     /// The enclosing verifier pins the codec independently of the proof.
     pub fn finish_uniform_encoded(
+        self,
+        opening: &ZkUniformOpening,
+        wire: pcs::FiberWire,
+        t: &mut BinTranscript,
+    ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
+        self.finish_with_rows(opening, wire, t, #[cfg(feature = "row-lab")] |_| {})
+    }
+
+    /// Deliver the reconstructed columns only after the complete native row check.
+    pub fn finish_with_rows(
         mut self,
         opening: &ZkUniformOpening,
         wire: pcs::FiberWire,
         t: &mut BinTranscript,
+        #[cfg(feature = "row-lab")] emit: impl FnOnce(pcs::row_lab::RowOpening),
     ) -> Result<(), ZkSlabError<core::convert::Infallible>> {
         if opening.profile != self.profile {
             return Err(ZkSlabError::ProfileMismatch);
@@ -1049,7 +1060,8 @@ impl ZkSlabVerifier {
                     return Err(ZkSlabError::Pcs(BinPcsError::Shape));
                 }
                 let bank = word_claim.as_ref().ok_or(ZkSlabError::Masks)?;
-                pcs::row_lab::verify(&u.bound, &self.commitment, &reduced, bank, &opening.pcs, t).map_err(ZkSlabError::Pcs)
+                pcs::row_lab::verify_expanded(&u.bound, &self.commitment, &reduced, bank, &opening.pcs, t)
+                    .map(emit).map_err(ZkSlabError::Pcs)
             }
         }
     }

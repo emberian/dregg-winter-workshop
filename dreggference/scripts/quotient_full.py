@@ -33,54 +33,12 @@ def inputs():
     return dict(z=[z], coeff=coeff, claims=claims, hint=q, roots=roots, weights=weights, norms=norms)
 
 
-def benchmark():
-    data = bytearray()
-    pos, addresses = {}, []
-    size = 0
-    for name, items in inputs().items():
-        pos[name] = len(data)
-        addresses.append(f'let {name} := add(start,{size})')
-        for item in items:
-            for limb in (item if isinstance(item, tuple) else (item,)):
-                data.extend(limb.to_bytes(8, 'big'))
-            size += 480 if isinstance(item, tuple) else 64
-    for name in ['zero', 't', 'work', 'van', 'cert', 'diff', 'aux', 'tmp']:
-        addresses.append(f'let {name} := add(start,{size})')
-        size += 480
-
+def arithmetic():
     def five(fn, args):
         return ' '.join(f"{fn}({','.join(f'add({arg},{i})' for arg in args.split())})"
                         for i in range(0, 160, 32))
 
-    code = f"""
-// SPDX-License-Identifier: AGPL-3.0-or-later
-pragma solidity ^0.8.24;
-interface Vm {{function readFileBinary(string calldata path) external view returns(bytes memory);}}
-contract Full {{
-    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
-    event log_named_uint(string k,uint v);
-    function read() private view returns(bytes memory) {{return vm.readFileBinary("test/fixtures/q.bin");}}
-    function test_good() public {{require(verify(read()));}}
-    function test_badHigh() public {{alter({pos['claims']-8});}}
-    function test_badClaim() public {{alter({pos['claims']+39});}}
-    function test_badQ() public {{alter({pos['roots']-1});}}
-    function test_badWeight() public {{alter({pos['weights']});}}
-    function alter(uint i) private {{
-        bytes memory b = read();
-        b[i] ^= 0x01;
-        require(!verify(b));
-    }}
-    function test_weightsAlone() public {{
-        bytes memory b = read();
-        for(uint i={pos['coeff']};i<{pos['roots']};i++) b[i]=0;
-        require(verify(b));
-        b[{pos['weights']}] ^= 0x01;
-        require(!verify(b));
-    }}
-    function verify(bytes memory data) internal returns(bool ok) {{
-      uint[4] memory g;
-      assembly ("memory-safe") {{
-        {layout()}
+    return f"""
         {product()}
         function storePair(p,a,h) {{
             mstore(p,a)
@@ -114,6 +72,54 @@ contract Full {{
         function scale(dst,a,k) {{
             {' '.join(f'scalar(add(dst,{i}),add(a,{i}),k)' for i in range(0,160,32))}
         }}
+    """
+
+
+def benchmark():
+    data = bytearray()
+    pos, addresses = {}, []
+    size = 0
+    for name, items in inputs().items():
+        pos[name] = len(data)
+        addresses.append(f'let {name} := add(start,{size})')
+        for item in items:
+            for limb in (item if isinstance(item, tuple) else (item,)):
+                data.extend(limb.to_bytes(8, 'big'))
+            size += 480 if isinstance(item, tuple) else 64
+    for name in ['zero', 't', 'work', 'van', 'cert', 'diff', 'aux', 'tmp']:
+        addresses.append(f'let {name} := add(start,{size})')
+        size += 480
+
+    code = f"""
+// SPDX-License-Identifier: AGPL-3.0-or-later
+pragma solidity ^0.8.24;
+interface Vm {{function readFileBinary(string calldata path) external view returns(bytes memory);}}
+contract Full {{
+    Vm constant vm = Vm(address(uint160(uint256(keccak256("hevm cheat code")))));
+    event log_named_uint(string k,uint v);
+    function read() private view returns(bytes memory) {{return vm.readFileBinary("test/fixtures/q.bin");}}
+    function test_good() public {{require(verify(read()));}}
+    function test_badHigh() public {{alter({pos['claims']-8});}}
+    function test_badClaim() public {{alter({pos['claims']+39});}}
+    function test_badQ() public {{alter({pos['roots']-1});}}
+    function test_badWeight() public {{alter({pos['weights']});}}
+    function alter(uint i) private {{
+        bytes memory b = read();
+        b[i] ^= 0x01;
+        require(!verify(b));
+    }}
+    function test_weightsAlone() public {{
+        bytes memory b = read();
+        for(uint i={pos['coeff']};i<{pos['roots']};i++) b[i]=0;
+        require(verify(b));
+        b[{pos['weights']}] ^= 0x01;
+        require(!verify(b));
+    }}
+    function verify(bytes memory data) internal returns(bool ok) {{
+      uint[4] memory g;
+      assembly ("memory-safe") {{
+        {layout()}
+        {arithmetic()}
         let start := mload(0x40)
         {' '.join(addresses)}
         let then := gas()
