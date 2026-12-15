@@ -140,6 +140,20 @@ fn pre_gf32_mul(l0: usize, l1: usize, lm: usize, b: u64) -> u64 {
     join32(l0 + b0, l1 + b1, lm + bm)
 }
 
+/// All BaseFold domain twiddles are in T5. A T4 scalar acts
+/// independently on four T4 limbs; a T5 scalar on both T5 halves.
+#[inline(always)]
+fn mul_twiddle_limb(a: u64, tw: u32) -> u64 {
+    if tw <= u16::MAX as u32 {
+        let log = log_byte_off(tw as u16);
+        let scale = |x: u64| exp_at_byte(log_byte_off(x as u16) + log) as u64;
+        scale(a) | (scale(a >> 16) << 16) | (scale(a >> 32) << 32) | (scale(a >> 48) << 48)
+    } else {
+        let [lo, hi, mid] = logs32(tw as u64);
+        pre_gf32_mul(lo, hi, mid, a) | (pre_gf32_mul(lo, hi, mid, a >> 32) << 32)
+    }
+}
+
 /// `T_5 = GF(2^32)` multiplication by `X_4`: `(q0 + q1 X_4) X_4 = q1 + (q0 ^ q1 X_3) X_4`.
 #[inline(always)]
 fn gf32_mul_x4(p: u32) -> u32 {
@@ -1093,6 +1107,17 @@ fn ext5_combine(p: [u64; 13]) -> Ext5 {
 }
 
 #[test]
+fn twiddles_match_full_width_products() {
+    for tw in [0, 1, 2, 0x5555, 0xffff, 0x10000, 0x12345678, u32::MAX] {
+        let s = GF2_64(tw as u64);
+        let a = Ext5([0, u64::MAX, 1, 0x3456_1234_fedc_935a, 0x1234_1234_1234_1234]);
+        let b = Ext3([a.0[3], a.0[1], a.0[4]]);
+        assert_eq!(a.mul_twiddle(tw), a.mul_gf64(s));
+        assert_eq!(b.mul_twiddle(tw), b.mul_gf64(s));
+    }
+}
+
+#[test]
 fn reduced_product_basis_certificate() {
     for i in 0..5 {
         for j in 0..5 {
@@ -1104,6 +1129,8 @@ fn reduced_product_basis_certificate() {
             let want = Ext5(core::array::from_fn(|k| u64::from(reduced >> k & 1)));
             assert_eq!(basis(i) * basis(j), want);
             assert_eq!(PreMulExt5::new(basis(i)).mul(basis(j)), want);
+            let shifted = basis(i) ^ Ext5::from_gf64(GF2_64::ONE);
+            assert_eq!(PreFoldExt5::new(shifted).fold_pair(Ext5::ZERO, basis(j), GF2_64::ONE), want);
         }
     }
 }
@@ -1131,99 +1158,69 @@ impl PreMulExt5 {
     }
 }
 
-/// Pre-logged BaseFold fold-challenge helper for [`Ext5`] (`364 B`), caching the 9 `tw`-invariant
-/// Karatsuba factors across all fibers of a Merkle stage.
+/// A rank-13 bilinear formula tailored to `r ^ tw`. Only forms containing
+/// the constant coefficient vary across a fiber, so eight of thirteen
+/// products can reuse the pre-logged challenge. The four nonconstant
+/// singleton forms also serve the base-field inputs in tree zero.
 #[derive(Clone, Copy, Debug)]
 pub struct PreFoldExt5 {
-    r: [u64; 5],
-    /// `[a1, a2, a3, a4, a2^a3, a2^a4, a3^a4, a1^a3, a1^a3^a4]`.
-    f: [PreMulGf64; 9],
+    varying: [u64; 5],
+    fixed: [PreMulGf64; 8],
 }
 
 impl PreFoldExt5 {
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
-    pub fn new(r: Ext5) -> Self {
-        let [_, a1, a2, a3, a4] = r.0;
-        let s1 = a1 ^ a3;
+    #[cfg_attr(not(target_os = "solana"), inline)]
+    pub fn new(Ext5([a, b, c, d, e]): Ext5) -> Self {
         Self {
-            r: r.0,
-            f: [
-                PreMulGf64::new(GF2_64(a1)),
-                PreMulGf64::new(GF2_64(a2)),
-                PreMulGf64::new(GF2_64(a3)),
-                PreMulGf64::new(GF2_64(a4)),
-                PreMulGf64::new(GF2_64(a2 ^ a3)),
-                PreMulGf64::new(GF2_64(a2 ^ a4)),
-                PreMulGf64::new(GF2_64(a3 ^ a4)),
-                PreMulGf64::new(GF2_64(s1)),
-                PreMulGf64::new(GF2_64(s1 ^ a4)),
-            ],
+            // Masks 1, 3, 15, 19, 21.
+            varying: [a, a ^ b, a ^ b ^ c ^ d, a ^ b ^ e, a ^ c ^ e],
+            // Masks 2, 4, 8, 16, 10, 20, 26, 28.
+            fixed: [b, c, d, e, b ^ d, c ^ e, b ^ d ^ e, c ^ d ^ e]
+                .map(|x| PreMulGf64::new(GF2_64(x))),
         }
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair(&self, lo: Ext5, hi: Ext5, tw: GF2_64) -> Ext5 {
-        let [b0, b1, b2, b3, b4] = (lo ^ hi).0;
-        let a0 = self.r[0] ^ tw.0;
-        let [_, a1, a2, a3, a4] = self.r;
-        let s0 = a0 ^ a2;
-        let s1 = a1 ^ a3;
-
-        let l0 = gf64_mul(a0, b0);
-        let l2 = self.f[0].mul_u64(b1);
-        let l1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ l0 ^ l2;
-
-        let h0 = self.f[1].mul_u64(b2);
-        let d3 = self.f[2].mul_u64(b3);
-        let h4 = self.f[3].mul_u64(b4);
-        let h1 = self.f[4].mul_u64(b2 ^ b3) ^ h0 ^ d3;
-        let h2 = self.f[5].mul_u64(b2 ^ b4) ^ h0 ^ h4 ^ d3;
-        let h3 = self.f[6].mul_u64(b3 ^ b4) ^ d3 ^ h4;
-
-        let (t0, t1) = (b0 ^ b2, b1 ^ b3);
-        let q0 = gf64_mul(s0, t0);
-        let q1 = self.f[7].mul_u64(t1);
-        let m1 = gf64_mul(s0 ^ s1, t0 ^ t1) ^ q0 ^ q1;
-        let m2 = gf64_mul(s0 ^ a4, t0 ^ b4) ^ q0 ^ h4 ^ q1;
-        let m3 = self.f[8].mul_u64(t1 ^ b4) ^ q1 ^ h4;
-
-        let c0 = q0 ^ l0 ^ h0;
-        let c1 = m1 ^ l1 ^ h1;
-        let c2 = m2 ^ l2 ^ h2;
-        let c3 = m3 ^ h3;
-
-        let r0 = l0;
-        let r1 = l1;
-        let r2 = l2 ^ c0;
-        let r3 = c1;
-        let r4 = c2 ^ h0;
-        let r5 = c3 ^ h1;
-        let r6 = h2;
-        let r7 = h3;
-        let r8 = h4;
-
-        Ext5([
-            lo.0[0] ^ r0 ^ r5 ^ r8,
-            lo.0[1] ^ r1 ^ r6,
-            lo.0[2] ^ r2 ^ r5 ^ r7 ^ r8,
-            lo.0[3] ^ r3 ^ r6 ^ r8,
-            lo.0[4] ^ r4 ^ r7,
+        let [a, b, c, d, e] = (lo ^ hi).0;
+        let f = &self.fixed;
+        let v = &self.varying;
+        let p0 = gf64_mul(v[0] ^ tw.0, a);
+        let p1 = f[0].mul_u64(b);
+        let p2 = gf64_mul(v[1] ^ tw.0, a ^ b);
+        let p3 = f[1].mul_u64(c);
+        let p4 = f[2].mul_u64(d);
+        let p5 = f[4].mul_u64(b ^ d);
+        let p6 = gf64_mul(v[2] ^ tw.0, a ^ b ^ c ^ d);
+        let p7 = f[3].mul_u64(e);
+        let p8 = gf64_mul(v[3] ^ tw.0, a ^ b ^ e);
+        let p9 = f[5].mul_u64(c ^ e);
+        let p10 = gf64_mul(v[4] ^ tw.0, a ^ c ^ e);
+        let p11 = f[6].mul_u64(b ^ d ^ e);
+        let p12 = f[7].mul_u64(c ^ d ^ e);
+        let x = p1 ^ p2 ^ p4;
+        let y = p0 ^ p8 ^ p10 ^ p12;
+        lo ^ Ext5([
+            p0 ^ p4 ^ p5 ^ p9 ^ p11 ^ p12,
+            p0 ^ x ^ p3 ^ p7 ^ p9,
+            x ^ y,
+            y ^ p1 ^ p6 ^ p9 ^ p11,
+            x ^ p3 ^ p8 ^ p11,
         ])
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair_gf64(&self, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Ext5 {
         let dm = m0.0 ^ m1.0;
-        let a0 = self.r[0] ^ tw.0;
         Ext5([
-            m0.0 ^ gf64_mul(a0, dm),
-            self.f[0].mul_u64(dm),
-            self.f[1].mul_u64(dm),
-            self.f[2].mul_u64(dm),
-            self.f[3].mul_u64(dm),
+            m0.0 ^ gf64_mul(self.varying[0] ^ tw.0, dm),
+            self.fixed[0].mul_u64(dm),
+            self.fixed[1].mul_u64(dm),
+            self.fixed[2].mul_u64(dm),
+            self.fixed[3].mul_u64(dm),
         ])
     }
 }
@@ -1261,6 +1258,7 @@ pub trait SlabExt:
     fn limb(self, idx: usize) -> u64;
     fn limb_basis(limb: usize) -> Self;
     fn mul_gf64(self, s: GF2_64) -> Self;
+    fn mul_twiddle(self, tw: u32) -> Self { self.mul_gf64(GF2_64(tw as u64)) }
     fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self;
     fn mul_x0(self) -> Self;
     fn mul_x1(self) -> Self;
@@ -1271,6 +1269,13 @@ pub trait SlabExt:
     fn square(self) -> Self;
     fn frob16(self) -> Self;
     fn frob32(self) -> Self;
+    /// Inverse of the 32-squaring automorphism. One application of
+    /// frob32 followed by the inverse of relative Frobenius.
+    fn inverse_frob32(self) -> Self {
+        let mut x = self.frob32();
+        for _ in 1..Self::LIMBS { x = x.frob32().frob32(); }
+        x
+    }
     fn inverse(self) -> Self;
     fn read_le(buf: &[u8], off: usize) -> Self;
     fn write_le(self, buf: &mut [u8], off: usize);
@@ -1312,6 +1317,8 @@ impl SlabExt for Ext3 {
     }
     #[inline(always)]
     fn mul_gf64(self, s: GF2_64) -> Self { Ext3::mul_gf64(self, s) }
+    #[inline(never)]
+    fn mul_twiddle(self, tw: u32) -> Self { Self(self.0.map(|x| mul_twiddle_limb(x, tw))) }
     #[inline(always)]
     fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self {
         Ext3([pre.mul_u64(self.0[0]), pre.mul_u64(self.0[1]), pre.mul_u64(self.0[2])])
@@ -1334,6 +1341,8 @@ impl SlabExt for Ext3 {
     fn frob16(self) -> Self { Ext3::frob16(self) }
     #[inline(always)]
     fn frob32(self) -> Self { Ext3::frob32(self) }
+    #[inline(always)]
+    fn inverse_frob32(self) -> Self { self.frob32().frob2() }
     #[inline(always)]
     fn inverse(self) -> Self { Ext3::inverse(self) }
     #[inline(always)]
@@ -1414,6 +1423,8 @@ impl SlabExt for Ext5 {
     }
     #[inline(always)]
     fn mul_gf64(self, s: GF2_64) -> Self { Ext5::mul_gf64(self, s) }
+    #[inline(never)]
+    fn mul_twiddle(self, tw: u32) -> Self { Self(self.0.map(|x| mul_twiddle_limb(x, tw))) }
     #[inline(always)]
     fn mul_pre_gf64(self, pre: &PreMulGf64) -> Self {
         Ext5([
@@ -1442,6 +1453,8 @@ impl SlabExt for Ext5 {
     fn frob16(self) -> Self { Ext5::frob16(self) }
     #[inline(always)]
     fn frob32(self) -> Self { Ext5::frob32(self) }
+    #[inline(always)]
+    fn inverse_frob32(self) -> Self { self.frob32().frob1().frob1().frob1().frob1() }
     #[inline(always)]
     fn inverse(self) -> Self { Ext5::inverse(self) }
     #[inline(always)]
@@ -1961,6 +1974,7 @@ mod tests {
                 e32 = e32.square();
             }
             assert_eq!(a.frob32(), e32);
+            assert_eq!(a.inverse_frob32().frob32(), a);
             assert_eq!((a ^ b).square(), a.square() ^ b.square());
             assert_eq!(a * (b ^ c), (a * b) ^ (a * c));
             assert_eq!(PreMulExt3::new(a).mul(b), a * b);
@@ -2092,6 +2106,7 @@ mod tests {
                 e32 = e32.square();
             }
             assert_eq!(a.frob32(), e32);
+            assert_eq!(a.inverse_frob32().frob32(), a);
             let mut e64 = e32;
             for _ in 0..32 {
                 e64 = e64.square();

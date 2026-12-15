@@ -486,6 +486,7 @@ struct Crt16Tables {
     w32_inv_pows_div16: [u64; 16],
     fwd_stage_w: [[u64; 8]; 4],
     inv_stage_w: [[u64; 8]; 4],
+    scale_dual: [[u64; 8]; 16],
     scale_even: [[u64; 8]; 16],
     scale_even_inv: [[u64; 8]; 16],
 }
@@ -530,6 +531,7 @@ const CRT16: Crt16Tables = {
 
     // Odd inverses mod 16 for `(2m + 1) * s == 1 (mod 16)`:
     const INV_ODD16: [usize; 16] = [1, 11, 13, 7, 9, 3, 5, 15, 1, 11, 13, 7, 9, 3, 5, 15];
+    let mut scale_dual = [[0u64; 8]; 16];
     let mut scale_even = [[0u64; 8]; 16];
     let mut scale_even_inv = [[0u64; 8]; 16];
     let mut m = 0usize;
@@ -544,6 +546,7 @@ const CRT16: Crt16Tables = {
             let q_exp = (sm * k) >> 3;
             let sc = fq49_mul(fq49_pow(cm, k as u64), fq49_pow(wm, q_exp as u64));
             scale_even[m][k] = sc;
+            scale_dual[m][k] = if k == 0 { sc } else { fq49_mul(sc, W32_INV_Q49) };
             scale_even_inv[m][k] = fq49_inv(sc);
             k += 1;
         }
@@ -555,59 +558,37 @@ const CRT16: Crt16Tables = {
         w32_inv_pows_div16,
         fwd_stage_w,
         inv_stage_w,
+        scale_dual,
         scale_even,
         scale_even_inv,
     }
 };
 
-/// 4-stage radix-2 16-point forward negacyclic FFT in place (`128 B` stack).
+/// The two 16-point transforms differ only in twiddles. Specializing
+/// the four strides removes all fifteen unit-twiddle multiplications.
 #[inline(never)]
-fn dft16_fwd(a: &mut [u64; 16]) {
-    let mut s = 0usize;
-    while s < 4 {
-        let half = 1usize << s;
-        let stride = half << 1;
-        let mut base = 0usize;
-        while base < 16 {
-            let mut j = 0usize;
-            while j < half {
-                let u = a[base + j];
-                let v = fq49_mul(a[base + j + half], CRT16.fwd_stage_w[s][j]);
-                a[base + j] = fq49_add(u, v);
-                a[base + j + half] = fq49_sub(u, v);
-                j += 1;
+fn dft16(a: &mut [u64; 16], twiddles: &[[u64; 8]; 4]) {
+    #[inline(always)]
+    fn pass<const HALF: usize>(a: &mut [u64;16], w: &[u64;8]) {
+        for i in 0..(8 / HALF) {
+            for j in 0..HALF {
+                let k = i * (2 * HALF) + j;
+                let u = a[k];
+                let mut v = a[k + HALF];
+                if j != 0 { v = fq49_mul(v, w[j]); }
+                a[k] = fq49_add(u,v);
+                a[k + HALF] = fq49_sub(u,v);
             }
-            base += stride;
         }
-        s += 1;
     }
-}
-
-/// 4-stage radix-2 16-point dual negacyclic FFT in place (`128 B` stack).
-#[inline(never)]
-fn dft16_dual(a: &mut [u64; 16]) {
-    let mut s = 0usize;
-    while s < 4 {
-        let half = 1usize << s;
-        let stride = half << 1;
-        let mut base = 0usize;
-        while base < 16 {
-            let mut j = 0usize;
-            while j < half {
-                let u = a[base + j];
-                let v = fq49_mul(a[base + j + half], CRT16.inv_stage_w[s][j]);
-                a[base + j] = fq49_add(u, v);
-                a[base + j + half] = fq49_sub(u, v);
-                j += 1;
-            }
-            base += stride;
-        }
-        s += 1;
-    }
+    pass::<1>(a, &twiddles[0]);
+    pass::<2>(a, &twiddles[1]);
+    pass::<4>(a, &twiddles[2]);
+    pass::<8>(a, &twiddles[3]);
 }
 
 /// Transform `u in R_{q_49}` into its `32` `K_8` coordinates (`out[2*m]` even, `out[2*m+1]` odd)
-/// using `16` 4-stage butterflies (`512` `fq49_mul`s total; zero large stack buffers).
+/// using `16` 4-stage butterflies (`272` butterfly products total; zero large stack buffers).
 #[inline(never)]
 pub fn ring_to_k8_coords(u: &[u64; DEG256], out: &mut [K8; 32]) {
     let mut r = 0usize;
@@ -618,7 +599,7 @@ pub fn ring_to_k8_coords(u: &[u64; DEG256], out: &mut [K8; 32]) {
             lane[BITREV4[q]] = fq49_mul(u[16 * q + r], CRT16.w32_pows[q]);
             q += 1;
         }
-        dft16_fwd(&mut lane);
+        dft16(&mut lane, &CRT16.fwd_stage_w);
         let parity = r & 1;
         let half_r = (r >> 1) as u8;
         let mut m = 0usize;
@@ -645,19 +626,14 @@ pub fn dual_k8_functional(h: &[u64; DEG256], ys: &mut [K8; 32]) {
             lane[BITREV4[q]] = fq49_mul(h[16 * q + r], CRT16.w32_inv_pows_div16[q]);
             q += 1;
         }
-        dft16_dual(&mut lane);
+        dft16(&mut lane, &CRT16.inv_stage_w);
         let parity = r & 1;
         let half_r = r >> 1;
         let mut m = 0usize;
         while m < 16 {
             let k = ((2 * m + 1) * half_r) & 7;
-            let vk = fq49_mul(lane[m], CRT16.scale_even[m][k]);
-            let dst_slot = if k == 0 { 0 } else { 8 - k };
-            ys[2 * m + parity].0[dst_slot] = if k == 0 {
-                vk
-            } else {
-                fq49_mul(vk, W32_INV_Q49)
-            };
+            let dst_slot = (8 - k) & 7;
+            ys[2 * m + parity].0[dst_slot] = fq49_mul(lane[m], CRT16.scale_dual[m][k]);
             m += 1;
         }
         r += 1;
@@ -680,7 +656,7 @@ pub fn k8_coords_to_ring(coords: &[K8; 32], out: &mut [u64; DEG256]) {
         }
         // Inverse 16-pt DFT: `u[16*q + r] = inv16 * sum_m slot[m][r] * w32^{-(2m+1)*q}`
         //                                 = (inv16 * w32^{-q}) * sum_m slot[m][r] * w16^{-m*q}.
-        dft16_dual(&mut lane);
+        dft16(&mut lane, &CRT16.inv_stage_w);
         let mut q = 0usize;
         while q < 16 {
             out[16 * q + r] = fq49_mul(lane[q], CRT16.w32_inv_pows_div16[q]);
@@ -1105,31 +1081,47 @@ impl Chal256 {
     /// Exact maximum squared Q16 spectral magnitude `max_{j in 0..128} |c_q16(zeta_{512}^{2j+1})|^2`.
     #[inline(never)]
     pub fn max_op_norm_sq_q16(&self) -> i64 {
-        let mut max_sq = 0i64;
-        let mut j = 0usize;
-        while j < 128 {
-            let step = 2 * j + 1;
-            let mut re = 0i64;
-            let mut im = 0i64;
-            let mut k = 0usize;
-            while k < CHAL256_WEIGHT {
-                let t = (self.indices[k] as usize) * step;
-                let cv = cos_q16(t);
-                let sv = sin_q16(t);
-                if self.pos[k] {
-                    re += cv;
-                    im += sv;
-                } else {
-                    re -= cv;
-                    im -= sv;
+        // Pair odd exponents t and 256-t: the second value is the
+        // conjugate of the difference of the even and odd parts at t.
+        // The integer cosine table has these same exact symmetries.
+        const ROOTS: [(i32, i32); 512] = {
+            let mut roots = [(0, 0); 512];
+            let mut i = 0;
+            while i < 512 {
+                roots[i] = (cos_q16(i) as i32, sin_q16(i) as i32);
+                i += 1;
+            }
+            roots
+        };
+        let mut exps = [0usize; CHAL256_WEIGHT];
+        let mut even = 0;
+        let mut odd = CHAL256_WEIGHT;
+        for (&idx, &positive) in self.indices.iter().zip(&self.pos) {
+            // Adding 256 negates every odd power and preserves parity.
+            let exp = idx as usize + if positive { 0 } else { 256 };
+            if idx & 1 == 0 {
+                exps[even] = exp;
+                even += 1;
+            } else {
+                odd -= 1;
+                exps[odd] = exp;
+            }
+        }
+        let mut max_sq = 0;
+        for j in 0..64 {
+            let sum = |indices: &[usize]| {
+                let (mut re, mut im) = (0i64, 0i64);
+                for &i in indices {
+                    let (x,y) = ROOTS[(i * (2 * j + 1)) & 511];
+                    re += x as i64;
+                    im += y as i64;
                 }
-                k += 1;
-            }
-            let sq = re * re + im * im;
-            if sq > max_sq {
-                max_sq = sq;
-            }
-            j += 1;
+                (re, im)
+            };
+            let (a,b) = sum(&exps[..even]);
+            let (c,d) = sum(&exps[even..]);
+            // max(|u+v|², |u-v|²) = |u|² + |v|² + 2|u.v|.
+            max_sq = max_sq.max(a*a + b*b + c*c + d*d + 2*(a*c+b*d).abs());
         }
         max_sq
     }
@@ -1507,7 +1499,17 @@ pub fn read_pka_params(state: &[u8]) -> Result<PikkuFoldParams, PikkuFoldError> 
 #[inline(never)]
 pub fn pka_cm_acc_digest<H: Hash32>(state: &[u8], kappa: usize) -> [u8; 32] {
     let end = PKA_OFF_CM_ACC + kappa * DEG256 * 8;
-    H::hash_slices(&[b"dsig/pka-cm-acc/v1", &state[PKA_OFF_CM_ACC..end]])
+    let windows = &state[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4];
+    if windows == [0; 4] {
+        // Genesis also serves the independent single-fold EVM envelope.
+        return H::hash_slices(&[b"dsig/pka-cm-acc/v1", &state[PKA_OFF_CM_ACC..end]]);
+    }
+    // Epoch numbers restart at zero. Carry the previous checkpoint into
+    // every challenge, pre-mutation state check and published receipt.
+    H::hash_slices(&[
+        b"dsig/pka-cm-acc/window/v1", windows,
+        &state[PKA_OFF_DECIDER_DIGEST..PKA_OFF_R_ACC], &state[PKA_OFF_CM_ACC..end],
+    ])
 }
 
 /// Digest of the current accumulated evaluation `u_acc` inside `state`.
@@ -1516,8 +1518,84 @@ pub fn pka_u_acc_digest<H: Hash32>(state: &[u8]) -> [u8; 32] {
     H::hash_slices(&[b"dsig/pka-u-acc/v1", &state[PKA_OFF_U_ACC..PKA_OFF_U_ACC + DEG256 * 8]])
 }
 
-/// Apply a verified `[CDHZ25]` straight-line periodic decider checkpoint finalizing all accumulated
-/// epochs (`epoch_count > 0`) and resetting `cm_acc, u_acc, b_acc, epoch_count` for the next window.
+/// Direct, non-succinct check at the checkpoint authority. Supply the
+/// actual program state and **private** accumulated integer opening.
+/// Reconstruct the seeded CRS, exact norm and the polynomial evaluation
+/// at the recorded point. The digest identifies the verified statement
+/// and must only be authorized by the party that ran this check. SBF does
+/// not see the opening and cannot infer that policy from a digest.
+#[cfg(feature = "alloc")]
+pub fn verify_checkpoint_opening<H: Hash32>(
+    state: &[u8],
+    opening: &[[i64; DEG256]],
+) -> Result<[u8; 32], PikkuFoldError> {
+    use crate::radix8_ajtai::{Radix8AjtaiCrs, Radix8Modulus, negacyclic_mul_256_q49};
+
+    let p = read_pka_params(state)?;
+    let epochs = u32::from_le_bytes(state[PKA_OFF_EPOCH_COUNT..PKA_OFF_DECIDER_WINDOWS].try_into().unwrap());
+    let bound = u64::from_le_bytes(state[PKA_OFF_B_ACC..PKA_OFF_AUTHORITY].try_into().unwrap());
+    if epochs == 0 || epochs > p.t_max as u32 || state[PKA_OFF_RESERVED] != 0 {
+        return Err(PikkuFoldError::EpochMismatch);
+    }
+    let rings = 1usize << p.v_rings;
+    if H::MODE != p.hash_mode || opening.len() != rings || bound > p.max_b_acc() {
+        return Err(PikkuFoldError::InvalidParams);
+    }
+    let mut remaining = (bound as u128).pow(2);
+    for x in opening.iter().flatten() {
+        remaining = remaining.checked_sub((x.unsigned_abs() as u128).pow(2))
+            .ok_or(PikkuFoldError::JlNormExceeded)?;
+    }
+    let seed = state[PKA_OFF_CRS_SEED..PKA_OFF_LAST_BPS2_BIND].try_into().unwrap();
+    for (r, seed) in Radix8AjtaiCrs::row_seeds(seed, p.kappa as usize).into_iter().enumerate() {
+        let mut sum = [0; DEG256];
+        let row = Radix8AjtaiCrs::sample_row(Radix8Modulus::Q49, rings, seed);
+        for (a, w) in row.zip(opening) {
+            let product = negacyclic_mul_256_q49(&a, &w.map(fq49_from_i64));
+            for (s, v) in sum.iter_mut().zip(product) {
+                *s = fq49_add(*s, v);
+            }
+        }
+        let mut stored = [0; DEG256];
+        read_ring_u64s_from_state(state, PKA_OFF_CM_ACC + 8 * DEG256 * r, &mut stored);
+        if sum != stored {
+            return Err(PikkuFoldError::DeciderDigestMismatch);
+        }
+    }
+    let mut point = [K8::ZERO; MAX_V_RINGS];
+    for (i, r) in point[..p.v_rings as usize].iter_mut().enumerate() {
+        let at = PKA_OFF_R_ACC + i * p.ext_bytes();
+        *r = K8::unpack_for_tier(p.tier, &state[at..at + p.ext_bytes()])
+            .ok_or(PikkuFoldError::CorruptState)?;
+    }
+    let mut total = [K8::ZERO; 32];
+    for (i, w) in opening.iter().enumerate() {
+        let mut eq = K8::ONE;
+        for (bit, &r) in point[..p.v_rings as usize].iter().enumerate() {
+            let v = if i >> bit & 1 == 0 { K8::ONE.sub(r) } else { r };
+            eq = eq.mul_for_tier(v, p.tier);
+        }
+        let mut coords = [K8::ZERO; 32];
+        ring_to_k8_coords(&w.map(fq49_from_i64), &mut coords);
+        for (sum, x) in total.iter_mut().zip(coords) {
+            // The witness can have odd coordinates even on K4.
+            *sum = sum.add(x.mul_k8(eq));
+        }
+    }
+    let mut stored = [0; DEG256];
+    let mut expected = [0; DEG256];
+    read_ring_u64s_from_state(state, PKA_OFF_U_ACC, &mut stored);
+    k8_coords_to_ring(&total, &mut expected);
+    if expected != stored {
+        return Err(PikkuFoldError::SumcheckBoundaryMismatch);
+    }
+    let end = PKA_OFF_CM_ACC + p.kappa as usize * DEG256 * 8;
+    Ok(H::hash_slices(&[b"dsig/pikkufold-direct-opening/v1", &state[..end]]))
+}
+
+/// Record an externally authorized checkpoint and reset the current window.
+/// This function checks the expected accumulator, **not** the supplied
+/// proof digest. The SBF entrypoint authenticates the authority only.
 #[inline(never)]
 pub fn apply_periodic_decider<H: Hash32>(
     state: &mut [u8],
@@ -1547,13 +1625,14 @@ pub fn apply_periodic_decider<H: Hash32>(
         state[PKA_OFF_DECIDER_WINDOWS + 2],
         state[PKA_OFF_DECIDER_WINDOWS + 3],
     ])
-    .wrapping_add(1);
+    .checked_add(1).ok_or(PikkuFoldError::EpochCapExceeded)?;
+    // Commit the state being retired, including the domain, evaluation,
+    // norm, last external binding and prior checkpoint. Exclude scratch.
     let new_digest = H::hash_slices(&[
-        b"dsig/pikkufold-cdhz25-decider/v1",
-        &state[PKA_OFF_DECIDER_DIGEST..PKA_OFF_DECIDER_DIGEST + 32],
+        b"dsig/pikkufold-checkpoint/v2",
+        &state[..PKA_OFF_CM_ACC],
         &cm_dig,
         decider_proof_digest,
-        &epoch_count.to_le_bytes(),
     ]);
     state[PKA_OFF_DECIDER_DIGEST..PKA_OFF_DECIDER_DIGEST + 32].copy_from_slice(&new_digest);
     state[PKA_OFF_DECIDER_WINDOWS..PKA_OFF_DECIDER_WINDOWS + 4].copy_from_slice(&windows.to_le_bytes());
@@ -1567,6 +1646,39 @@ pub fn apply_periodic_decider<H: Hash32>(
 
 // ---------------------------------------------------------------------------------------------
 // Deterministic `TTRP` / `LRP` Projection Specification (`Pi_ring ⊗ H_coeff`)
+
+/// Commit a ternary witness to a row sampled with
+/// `Radix8AjtaiCrs::sample_ring_rows(Q49, ...)`. Use the sparse ternary
+/// kernel in bounded batches instead of expanding the full byte matrix.
+#[cfg(feature = "alloc")]
+pub fn commit_ternary_row(
+    row: &[[u64; DEG256]], witness: &[i8],
+) -> Result<[u64; DEG256], PikkuFoldError> {
+    if witness.len() != row.len() * DEG256 {
+        return Err(PikkuFoldError::InvalidParams);
+    }
+    let mut result = [0; DEG256];
+    let mut indices = [0; CHAL256_WEIGHT];
+    let mut signs = [false; CHAL256_WEIGHT];
+    for (poly, values) in row.iter().zip(witness.chunks_exact(DEG256)) {
+        let mut n = 0;
+        for (i, &v) in values.iter().enumerate() {
+            if v == 0 { continue; }
+            if v != 1 && v != -1 { return Err(PikkuFoldError::InvalidParams); }
+            indices[n] = i as u8;
+            signs[n] = v > 0;
+            n += 1;
+            if n == CHAL256_WEIGHT {
+                negacyclic_add_sparse_ternary_q49(&mut result, poly, &indices, &signs);
+                n = 0;
+            }
+        }
+        if n > 0 {
+            negacyclic_add_sparse_ternary_q49(&mut result, poly, &indices[..n], &signs[..n]);
+        }
+    }
+    Ok(result)
+}
 
 /// Derive the `32` Rademacher coefficient rows `h_j[0..256]` (`0 => +1`, `1 => -1`, packed as
 /// `[u32; 8]` = `256` bits per row, `1,024 B` total) from `tt_seed`.
@@ -1601,20 +1713,18 @@ pub fn derive_tt_core_masks<H: Hash32>(
 fn build_small_eq_k(r_slice: &[K8], tier: SecurityTier, out: &mut [K8; 16]) {
     let bits = r_slice.len();
     out[0] = K8::ONE;
-    let mut len = 1usize;
-    let mut b = 0usize;
-    while b < bits {
-        let rb = r_slice[b];
-        let one_minus = K8::ONE.sub(rb);
-        let mut j = 0usize;
-        while j < len {
-            let v = out[j];
-            out[j + len] = v.mul_for_tier(rb, tier);
-            out[j] = v.mul_for_tier(one_minus, tier);
-            j += 1;
+    for (b, &rb) in r_slice[..bits].iter().enumerate() {
+        let len = 1usize << b;
+        // Parent weights sum to 1, so all high children sum to rb.
+        let mut last = rb;
+        for j in 0..len - 1 {
+            let hi = out[j].mul_for_tier(rb, tier);
+            last = last.sub(hi);
+            out[j] = out[j].sub(hi);
+            out[j + len] = hi;
         }
-        len <<= 1;
-        b += 1;
+        out[len - 1] = out[len - 1].sub(last);
+        out[2*len - 1] = last;
     }
 }
 
@@ -1632,11 +1742,7 @@ pub fn eval_ttrp_ring_mle<H: Hash32>(
     let mut masks = [[0u16; 5]; MAX_G_GROUPS];
     derive_tt_core_masks::<H>(tt_seed, g_groups, n_cores, &mut masks);
 
-    let mut g = 0usize;
-    while g < g_groups {
-        out[g] = K8::ONE;
-        g += 1;
-    }
+    if n_cores == 0 { out[..g_groups].fill(K8::ONE); }
     let mut eq_buf = [K8::ZERO; 16];
     let mut s = 0usize;
     while s < n_cores {
@@ -1646,18 +1752,16 @@ pub fn eval_ttrp_ring_mle<H: Hash32>(
         build_small_eq_k(&r_sc[start..end], tier, &mut eq_buf);
         let mut gg = 0usize;
         while gg < g_groups {
-            let m = masks[gg][s];
-            let mut sum = K8::ZERO;
-            let mut a = 0usize;
-            while a < core_len {
-                if ((m >> a) & 1) == 0 {
-                    sum = sum.add(eq_buf[a]);
-                } else {
-                    sum = sum.sub(eq_buf[a]);
-                }
-                a += 1;
+            let mut m = (masks[gg][s] as usize) & ((1 << core_len) - 1);
+            // Sum of all weights is one. Sum only the negative terms,
+            // then subtract twice that subtotal.
+            let mut neg = K8::ZERO;
+            while m != 0 {
+                neg = neg.add(eq_buf[m.trailing_zeros() as usize]);
+                m &= m - 1;
             }
-            out[gg] = out[gg].mul_for_tier(sum, tier);
+            let sum = K8::ONE.sub(neg.add(neg));
+            out[gg] = if s == 0 { sum } else { out[gg].mul_for_tier(sum, tier) };
             gg += 1;
         }
         s += 1;
@@ -1730,27 +1834,40 @@ fn eval_trace_dual_term<H: Hash32>(
     h_scratch: &mut [u64; DEG256],
     ys_scratch: &mut [K8; 32],
 ) -> K8 {
-    let mut c = 0usize;
-    while c < DEG256 {
-        h_scratch[c] = 0;
-        c += 1;
-    }
-    let mut j = 0usize;
-    while j < J_COEFF_ROWS {
-        let muj = mu[j];
-        let neg_muj = fq49_neg(muj);
-        let bits = derive_h_coeff_bits::<H>(tt_seed, j);
-        let mut cc = 0usize;
-        while cc < DEG256 {
-            let add_v = if ((bits[cc >> 3] >> (cc & 7)) & 1) == 0 {
-                muj
-            } else {
-                neg_muj
-            };
-            h_scratch[cc] = fq49_add(h_scratch[cc], add_v);
-            cc += 1;
+    h_scratch.fill(0);
+    // Four Rademacher rows share a 16-entry table. The bits of four
+    // source words are interleaved sixteen columns at a time. Each
+    // table entry is below 5q and eight gathers below 40q < 2^55,
+    // so reduction can wait until all 32 rows have contributed.
+    for j in (0..J_COEFF_ROWS).step_by(4) {
+        let mut tab = [0u64;16];
+        let mut masks = [[0; 32];4];
+        for i in 0..4 {
+            masks[i] = derive_h_coeff_bits::<H>(tt_seed, j+i);
+            tab[0] = fq49_add(tab[0], mu[j+i]);
         }
-        j += 1;
+        for i in 0..4 {
+            let neg = fq49_neg(fq49_add(mu[j+i], mu[j+i]));
+            for k in 0..(1 << i) {
+                tab[k + (1 << i)] = tab[k] + neg;
+            }
+        }
+        const MASK: u64 = 0x1111_1111_1111_1111;
+        for block in 0..4 {
+            let at = |i: usize| u64::from_le_bytes(masks[i].as_chunks::<8>().0[block]);
+            let (a,b,c,d) = (at(0),at(1),at(2),at(3));
+            for k in 0..4 {
+                let mut x = ((a >> k) & MASK) | (((b >> k) & MASK) << 1)
+                    | (((c >> k) & MASK) << 2) | (((d >> k) & MASK) << 3);
+                for i in 0..16 {
+                    h_scratch[64*block + 4*i + k] += tab[(x & 15) as usize];
+                    x >>= 4;
+                }
+            }
+        }
+    }
+    for c in h_scratch.iter_mut() {
+        *c = reduce_q49_u64(*c);
     }
     dual_k8_functional(h_scratch, ys_scratch);
     dot_k8_32(coords_u_fresh, ys_scratch, tier)
@@ -1891,9 +2008,7 @@ fn fold_cm_acc_range_scratch(
     Ok(())
 }
 
-/// Phase 0 (`~450k CU` on SBF): validate header/tier/epoch/JL norm, run Fiat-Shamir transcript,
-/// check `N_tr` trace constants, run `v_rings` sumcheck rounds, evaluate Kronecker-TT `pi_ring`,
-/// unpack `u_fresh` + `u_acc`, and derive `chal_seed`.
+/// Check the header, canonical commitments, norm, trace constants and sumcheck transcript.
 #[inline(never)]
 fn pkf_crank_phase0<H: Hash32>(
     state: &[u8],
@@ -1952,7 +2067,7 @@ fn pkf_crank_phase0<H: Hash32>(
         return Err(PikkuFoldError::InvalidProof);
     }
     // Canonical-validate ALL `kappa` rows of `cm_fresh_packed` upfront in Phase 0 before any
-    // PKA accumulator mutation or Phase-4 fold lock can occur (`H2`).
+    // accumulator mutation can occur.
     let mut r_check = 0usize;
     while r_check < params.kappa as usize {
         let p_off = r_check * RING256_Q49_BYTES;
@@ -1994,16 +2109,18 @@ fn pkf_crank_phase0<H: Hash32>(
     let off_u_acc = off_jl + m_jl * 4;
 
     let jl_limit_sq = (m_jl as u128) * (b_fresh as u128) * (b_fresh as u128);
-    let mut jl_norm_sq = 0u128;
+    let mut jl_norm_sq = 0u64;
     let mut idx = 0usize;
     while idx < m_jl {
         let p = off_jl + idx * 4;
         let v = i32::from_le_bytes([proof[p], proof[p + 1], proof[p + 2], proof[p + 3]]) as i64;
-        let v2 = (v * v) as u128;
+        let v2 = (v * v) as u64;
+        // The accepted norm is at most 544 * (2^14)^2. A saturated
+        // total always exceeds the limit even for malformed i32 inputs.
         jl_norm_sq = jl_norm_sq.saturating_add(v2);
         idx += 1;
     }
-    if jl_norm_sq > jl_limit_sq {
+    if jl_norm_sq as u128 > jl_limit_sq {
         return Err(PikkuFoldError::JlNormExceeded);
     }
 
@@ -2120,9 +2237,7 @@ fn pkf_crank_phase0<H: Hash32>(
     Ok(())
 }
 
-/// Phase 1 (`~350k CU` on SBF): evaluate Kronecker-TT `pi_ring` and unpack `(u_fresh, u_acc)`
-/// (`ring_to_k8_coords(&u_fresh)`), keeping full `v_rings = 20` (`N = 2^28`) `Standard128` well
-/// under `1.4M CU`.
+/// Evaluate the Kronecker projection and unpack the ring evaluations.
 #[inline(never)]
 fn pkf_crank_phase1_prep<H: Hash32>(
     state: &[u8],
@@ -2152,8 +2267,8 @@ fn pkf_crank_phase1_prep<H: Hash32>(
     Ok(())
 }
 
-/// Phase 1 (`~500k CU` per crank on SBF): evaluate up to `2` trace-dual terms per crank; on the
-/// final trace term verify the `u_acc` accumulator boundary and `claim == expected`.
+/// Evaluate a tier-specific trace batch. At the last trace check the
+/// accumulator boundary and the terminal claim.
 #[inline(never)]
 fn pkf_crank_phase1_traces<H: Hash32>(
     state: &[u8],
@@ -2165,7 +2280,14 @@ fn pkf_crank_phase1_traces<H: Hash32>(
     let g_groups = params.g_groups as usize;
     let v_rings = params.v_rings as usize;
     let start = scratch.trace_cursor as usize;
-    let end = (start + 2).min(n_tr);
+    // At up to 12 variables the first Everyday80 trace pair shares
+    // the setup crank. Reserve room for the final accumulator check.
+    let traces = match (tier, v_rings <= 12 && params.kappa <= 4) {
+        (SecurityTier::Everyday80, true) => 2,
+        (SecurityTier::Standard128, true) => 5,
+        _ => 4,
+    };
+    let end = (start + traces).min(n_tr);
     let mut t4 = start;
     while t4 < end {
         let mut pi_t = K8::ZERO;
@@ -2216,7 +2338,7 @@ fn pkf_crank_phase1_traces<H: Hash32>(
     Ok(())
 }
 
-/// Phase 3 (`~350k CU` on SBF): sample `C_{80,0}` challenge and check exact `i64` Q16 spectral
+/// Sample the `C_{80,0}` challenge and check exact `i64` Q16 spectral
 /// operator norm `||c||_op <= 18.0`.
 #[inline(never)]
 fn pkf_crank_phase2_chal<H: Hash32>(scratch: &mut PikkuFoldScratch) -> Result<(), PikkuFoldError> {
@@ -2225,13 +2347,10 @@ fn pkf_crank_phase2_chal<H: Hash32>(scratch: &mut PikkuFoldScratch) -> Result<()
         return Err(PikkuFoldError::ChallengeOpNormExceeded);
     }
     scratch.store_chal(&chal);
-    scratch.trace_cursor = 0; // reused as cm_acc row fold cursor in phase 4
-    scratch.phase_done = 4;
     Ok(())
 }
 
-/// Phase 3 (`~450k CU` per crank on SBF): re-check `PKA1` unchanged, fold `u_acc` + up to `2`
-/// `cm_acc` rows per crank, and commit updated `PKA1` state on the final row.
+/// Recheck the snapshot and commit the whole fold in a single crank.
 #[inline(never)]
 fn pkf_crank_phase3_fold<H: Hash32>(
     state: &mut [u8],
@@ -2252,52 +2371,33 @@ fn pkf_crank_phase3_fold<H: Hash32>(
     if cur_epoch != scratch.cur_epoch || cur_epoch >= params.t_max as u32 {
         return Err(PikkuFoldError::EpochMismatch);
     }
-    let row_start = scratch.trace_cursor as usize;
     let kappa = params.kappa as usize;
     let chal = scratch.load_chal();
-    if row_start == 0 {
-        if pka_cm_acc_digest::<H>(state, kappa) != scratch.cm_acc_dig
-            || pka_u_acc_digest::<H>(state) != scratch.u_acc_dig
-        {
-            return Err(PikkuFoldError::CorruptState);
-        }
-        negacyclic_add_sparse_ternary_q49(&mut scratch.ring_b, &scratch.ring_a, &chal.indices, &chal.pos);
-        write_ring_u64s_to_state(state, PKA_OFF_U_ACC, &scratch.ring_b);
+    if pka_cm_acc_digest::<H>(state, kappa) != scratch.cm_acc_dig
+        || pka_u_acc_digest::<H>(state) != scratch.u_acc_dig
+    {
+        return Err(PikkuFoldError::CorruptState);
     }
-    let row_end = (row_start + 2).min(kappa);
+    negacyclic_add_sparse_ternary_q49(&mut scratch.ring_b, &scratch.ring_a, &chal.indices, &chal.pos);
+    write_ring_u64s_to_state(state, PKA_OFF_U_ACC, &scratch.ring_b);
     fold_cm_acc_range_scratch(
-        state,
-        row_start,
-        row_end,
-        cm_fresh_packed,
-        &chal,
-        &mut scratch.ring_a,
-        &mut scratch.ring_b,
+        state, 0, kappa, cm_fresh_packed, &chal, &mut scratch.ring_a, &mut scratch.ring_b,
     )?;
-    scratch.trace_cursor = row_end as u8;
-    if row_end == kappa {
-        let tier = params.tier;
-        let ext_b = params.ext_bytes();
-        let v_rings = params.v_rings as usize;
-        let mut ri = 0usize;
-        while ri < v_rings {
-            let o = PKA_OFF_R_ACC + ri * ext_b;
-            scratch.r_sc[ri].pack_for_tier(tier, &mut state[o..o + ext_b]);
-            ri += 1;
-        }
-        state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4]
-            .copy_from_slice(&(cur_epoch + 1).to_le_bytes());
-        state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].copy_from_slice(&scratch.b_acc_next.to_le_bytes());
-        state[PKA_OFF_LAST_BPS2_BIND..PKA_OFF_LAST_BPS2_BIND + 32].copy_from_slice(bps2_bind_digest);
-        state[PKA_OFF_DECIDER_READY] = 0;
-        scratch.phase_done = 5;
-        return Ok(Some(chal));
+    let ext_b = params.ext_bytes();
+    for (ri, x) in scratch.r_sc[..params.v_rings as usize].iter().enumerate() {
+        let o = PKA_OFF_R_ACC + ri * ext_b;
+        x.pack_for_tier(params.tier, &mut state[o..o + ext_b]);
     }
-    Ok(None)
+    state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].copy_from_slice(&(cur_epoch + 1).to_le_bytes());
+    state[PKA_OFF_B_ACC..PKA_OFF_B_ACC + 8].copy_from_slice(&scratch.b_acc_next.to_le_bytes());
+    state[PKA_OFF_LAST_BPS2_BIND..PKA_OFF_LAST_BPS2_BIND + 32].copy_from_slice(bps2_bind_digest);
+    state[PKA_OFF_DECIDER_READY] = 0;
+    scratch.phase_done = 5;
+    Ok(Some(chal))
 }
 
-/// Advance zero-alloc `TTRP-PikkuFold` verification by ONE bounded crank (`<= 1.15M CU` on SBF,
-/// `< 1.5 KiB` stack/frame). Returns `Ok(Some(chal))` once `PKA1` is updated and verified.
+/// Advance one bounded crank on immutable proof bytes. All intermediate
+/// results stay in scratch. Only the final call updates the accumulator.
 #[inline(never)]
 pub fn verify_fold_step_crank<H: Hash32>(
     state: &mut [u8],
@@ -2309,6 +2409,14 @@ pub fn verify_fold_step_crank<H: Hash32>(
     match scratch.phase_done {
         0 => {
             pkf_crank_phase0::<H>(state, cm_fresh_packed, bps2_bind_digest, proof, scratch)?;
+            let small = state[PKA_OFF_V_RINGS] <= 12 && state[PKA_OFF_KAPPA] <= 4;
+            let everyday = state[PKA_OFF_TIER] == SecurityTier::Everyday80 as u8;
+            if small || everyday {
+                pkf_crank_phase1_prep::<H>(state, proof, scratch)?;
+            }
+            if small && everyday {
+                pkf_crank_phase1_traces::<H>(state, scratch)?;
+            }
             Ok(None)
         }
         1 => {
@@ -2317,13 +2425,16 @@ pub fn verify_fold_step_crank<H: Hash32>(
         }
         2 => {
             pkf_crank_phase1_traces::<H>(state, scratch)?;
+            if scratch.phase_done == 3 && state[PKA_OFF_V_RINGS] <= 12 && state[PKA_OFF_KAPPA] <= 4 {
+                pkf_crank_phase2_chal::<H>(scratch)?;
+                return pkf_crank_phase3_fold::<H>(state, cm_fresh_packed, bps2_bind_digest, scratch);
+            }
             Ok(None)
         }
         3 => {
             pkf_crank_phase2_chal::<H>(scratch)?;
-            Ok(None)
+            pkf_crank_phase3_fold::<H>(state, cm_fresh_packed, bps2_bind_digest, scratch)
         }
-        4 => pkf_crank_phase3_fold::<H>(state, cm_fresh_packed, bps2_bind_digest, scratch),
         5 => Ok(Some(scratch.load_chal())),
         _ => Err(PikkuFoldError::CorruptState),
     }
@@ -2788,8 +2899,9 @@ impl PikkuFoldProverState {
         )?;
         debug_assert_eq!(v_chal, chal);
 
-        if self.w_acc.is_empty() {
-            self.w_acc = vec![[0i64; DEG256]; n_rings];
+        if cur_epoch == 0 {
+            self.w_acc.resize(n_rings, [0; DEG256]);
+            self.w_acc.fill([0; DEG256]);
         }
         // Update integer witness `w_acc[i] += c * w_fresh[i] (mod X^256 + 1)` exactly over `Z`!
         for i in 0..n_rings {
@@ -2874,22 +2986,20 @@ impl PikkuFoldProverState {
         let h_bits: [[u8; 32]; J_COEFF_ROWS] =
             core::array::from_fn(|j| derive_h_coeff_bits::<H>(&tt_seed, j));
 
-        // Because `w[i] = w_tile[i & tile_mask]`, sum over high bits `hi in 0..(n_rings / tile_rings)`
-        // factors out cleanly!
-        let hi_count = n_rings >> tile_bits;
-        let mut hi_sum_g = [0i64; MAX_G_GROUPS];
-        for g in 0..g_groups {
-            let mut s = 0i64;
-            for hi in 0..hi_count {
-                s += eval_tt_group_sign(&masks[g], n_cores, hi << tile_bits) as i64;
-            }
-            hi_sum_g[g] = s;
-        }
-        // Note: `eval_tt_group_sign(i) = eval_tt_group_sign(lo) * eval_tt_group_sign(hi << tile_bits)`
-        // whenever `tile_bits` is a multiple of 4 (each 4-bit core is purely in `lo` or purely in `hi`)!
-        assert_eq!(tile_bits % 4, 0, "tile_bits must be a multiple of 4 (e.g. 4 or 8)");
+        // Each high core acts on disjoint bits. Its sum is its
+        // population minus twice the number of negative entries.
+        // Reuse suffix products during the high-variable sumcheck.
+        assert_eq!(tile_bits % 4, 0, "tile_bits must align to whole TT cores");
         let lo_cores = tile_bits / 4;
-
+        let mut suffix = [[1i64; 6]; MAX_G_GROUPS];
+        for g in 0..g_groups {
+            for s in (lo_cores..n_cores).rev() {
+                let len = 1usize << (v_rings - 4 * s).min(4);
+                let active = (masks[g][s] as usize) & ((1 << len) - 1);
+                let sum = len as i64 - 2 * active.count_ones() as i64;
+                suffix[g][s] = sum * suffix[g][s + 1];
+            }
+        }
         let mut p_jl = vec![0i64; m_jl];
         for lo in 0..tile_rings {
             let w_ring = &w_tile_i8[lo * DEG256..(lo + 1) * DEG256];
@@ -2905,10 +3015,7 @@ impl PikkuFoldProverState {
             }
             for g in 0..g_groups {
                 let lo_sgn = eval_tt_group_sign(&masks[g], lo_cores, lo) as i64;
-                // Because `masks[g][s]` for `s >= lo_cores` evaluated at `0` in `hi = 0` had sign `s0_hi`,
-                // actually `eval_tt_group_sign(hi << tile_bits)` included `lo = 0`'s sign (`s0_lo`)!
-                let s0_lo = eval_tt_group_sign(&masks[g], lo_cores, 0) as i64;
-                let mult = lo_sgn * (hi_sum_g[g] * s0_lo);
+                let mult = lo_sgn * suffix[g][lo_cores];
                 let base = g * J_COEFF_ROWS;
                 for j in 0..J_COEFF_ROWS {
                     p_jl[base + j] += mult * h_dots[j];
@@ -2963,13 +3070,12 @@ impl PikkuFoldProverState {
             }
         }
 
-        // Exact trace values `T_t` = `sum_g lam[t][g] * (hi_sum_g[g] * s0_lo) * sum_lo lo_sgn(g, lo) * dual_tile[t][lo]`.
+        // Exact trace values `T_t` = `sum_g lam[t][g] * (suffix[g][lo_cores]) * sum_lo lo_sgn(g, lo) * dual_tile[t][lo]`.
         let mut trace_bytes = vec![0u8; n_tr * ext_b];
         for t in 0..n_tr {
             let mut tv = K8::ZERO;
             for g in 0..g_groups {
-                let s0_lo = eval_tt_group_sign(&masks[g], lo_cores, 0) as i64;
-                let mult = fq49_mul(lam_grp[t][g], fq49_from_i64(hi_sum_g[g] * s0_lo));
+                let mult = fq49_mul(lam_grp[t][g], fq49_from_i64(suffix[g][lo_cores]));
                 let mut inner = K8::ZERO;
                 for lo in 0..tile_rings {
                     let lo_sgn = eval_tt_group_sign(&masks[g], lo_cores, lo);
@@ -2995,7 +3101,7 @@ impl PikkuFoldProverState {
         // Factored sumcheck over `lo` (`0..tile_bits`) THEN `hi` (`tile_bits..v_rings`)!
         // Because `w` only depends on `lo`, for EVERY group `g` and `t`:
         //   sum_{hi} Pi_hi[g](hi) * sum_{lo} Pi_lo[g](lo) * dual_tile[t][lo]!
-        // During rounds `0..tile_bits` (folding `lo`), `hi` is summed into `hi_sum_g[g] * s0_lo`,
+        // During rounds `0..tile_bits` (folding `lo`), `hi` is summed into `suffix[g][lo_cores]`,
         // and during rounds `tile_bits..v_rings` (folding `hi`), `w` is CONSTANT `b_after_lo[t]`!
         let mut a_lo_g: Vec<Vec<K8>> = (0..g_groups)
             .map(|g| {
@@ -3017,8 +3123,7 @@ impl PikkuFoldProverState {
         // Precompute `hi_mult[g] = sum_{hi} prod_{s >= lo_cores} sign(masks[g][s], hi_s)`!
         let mut hi_mult_fq = [0u64; MAX_G_GROUPS];
         for g in 0..g_groups {
-            let s0_lo = eval_tt_group_sign(&masks[g], lo_cores, 0) as i64;
-            hi_mult_fq[g] = fq49_from_i64(hi_sum_g[g] * s0_lo);
+            hi_mult_fq[g] = fq49_from_i64(suffix[g][lo_cores]);
         }
 
         // First `tile_bits` rounds (variable `lo`):
@@ -3078,20 +3183,6 @@ impl PikkuFoldProverState {
         }
         // Collapse `hi` cores one 4-bit core at a time (each core is ONLY 16 entries -> < 1 ms for N=2^28!!).
         let hi_cores = n_cores - lo_cores;
-        let mut core_sums = [[K8::ZERO; 5]; MAX_G_GROUPS];
-        for g in 0..g_groups {
-            for s in lo_cores..n_cores {
-                let start = s * 4;
-                let bits = (start + 4).min(v_rings) - start;
-                let len = 1usize << bits;
-                let m = masks[g][s];
-                let mut sum_i = 0i64;
-                for a in 0..len {
-                    sum_i += if ((m >> a) & 1) == 0 { 1 } else { -1 };
-                }
-                core_sums[g][s] = K8::from_base(fq49_from_i64(sum_i));
-            }
-        }
         for c_idx in 0..hi_cores {
             let s = lo_cores + c_idx;
             let start = s * 4;
@@ -3100,11 +3191,7 @@ impl PikkuFoldProverState {
             // Product of all OTHER remaining hi cores `s' > s`:
             let mut tail_prod = [K8::ONE; MAX_G_GROUPS];
             for g in 0..g_groups {
-                let mut p = K8::ONE;
-                for sp in (s + 1)..n_cores {
-                    p = p.mul_for_tier(core_sums[g][sp], tier);
-                }
-                tail_prod[g] = w_const_g[g].mul_for_tier(p, tier);
+                tail_prod[g] = w_const_g[g].mul_base(fq49_from_i64(suffix[g][s + 1]));
             }
             // Active core table `cur_g[g][0..len]` of length `<= 16`:
             let mut cur_g: Vec<Vec<K8>> = (0..g_groups)
@@ -3885,7 +3972,19 @@ mod tests {
                 assert_eq!(stored_row, expected_row, "homomorphic cm_acc must equal A * w_acc!");
             }
 
-            // Apply periodic [CDHZ25] decider checkpoint and verify reset + wrong-digest rejection!
+            let report = verify_checkpoint_opening::<SoftwareSha256>(&prover.acc_state, &prover.w_acc).unwrap();
+            let mut wrong = prover.acc_state.clone();
+            wrong[PKA_OFF_U_ACC] ^= 1;
+            assert_eq!(verify_checkpoint_opening::<SoftwareSha256>(&wrong, &prover.w_acc),
+                Err(PikkuFoldError::SumcheckBoundaryMismatch));
+            wrong = prover.acc_state.clone();
+            wrong[PKA_OFF_CM_ACC] ^= 1;
+            assert_eq!(verify_checkpoint_opening::<SoftwareSha256>(&wrong, &prover.w_acc),
+                Err(PikkuFoldError::DeciderDigestMismatch));
+            let mut bad_opening = prover.w_acc.clone();
+            bad_opening[0][0] = i64::MIN;
+            assert_eq!(verify_checkpoint_opening::<SoftwareSha256>(&prover.acc_state, &bad_opening),
+                Err(PikkuFoldError::JlNormExceeded));
             let cm_dig = pka_cm_acc_digest::<SoftwareSha256>(&prover.acc_state, params.kappa as usize);
             let mut wrong_dig = cm_dig;
             wrong_dig[0] ^= 0xFF;
@@ -3893,13 +3992,26 @@ mod tests {
                 apply_periodic_decider::<SoftwareSha256>(&mut prover.acc_state, &wrong_dig, &[0x99; 32]),
                 Err(PikkuFoldError::DeciderDigestMismatch)
             );
-            apply_periodic_decider::<SoftwareSha256>(&mut prover.acc_state, &cm_dig, &[0x99; 32])
+            apply_periodic_decider::<SoftwareSha256>(&mut prover.acc_state, &cm_dig, &report)
                 .expect("periodic decider must finalize and reset accumulator");
             assert_eq!(prover.acc_state[PKA_OFF_DECIDER_READY], 1);
             assert_eq!(
                 u32::from_le_bytes(prover.acc_state[PKA_OFF_EPOCH_COUNT..PKA_OFF_EPOCH_COUNT + 4].try_into().unwrap()),
                 0
             );
+            // The cleared epoch count must also retire the previous integer
+            // opening when the host advances into the next window.
+            let mut w = vec![0; (1 << v_rings) * DEG256];
+            w[19] = 1;
+            let cm = commit_witness_packed(&crs, &w);
+            for r in 0..params.kappa as usize {
+                let expected = commit_ternary_row(&crs.a_rings[r], &w).unwrap();
+                let mut ring = [0; DEG256];
+                assert!(unpack_ring256_q49(&cm[r * RING256_Q49_BYTES..], &mut ring));
+                assert_eq!(ring, expected);
+            }
+            prover.prove_fold_step::<SoftwareSha256>(&w, params.b_fresh, &cm, &[23;32]).unwrap();
+            verify_checkpoint_opening::<SoftwareSha256>(&prover.acc_state, &prover.w_acc).unwrap();
         }
     }
 

@@ -25,7 +25,7 @@ use crate::pcs::{
 };
 use crate::slbc::{
     BlockRef, CLUSTER_SPAN, DP_CAP, MAX_BLOCK_REFS, MAX_ODD_STRIDE, SlbcVk, affine_cluster_sum_f,
-    eq_at_index_in_range_f, eq_prefix_sum_f, eval_index_bit_sum_f,
+    eq_prefix_sum_f, eval_index_bit_sum_f,
 };
 use crate::transcript::{KeccakTranscript, KeccakTranscript48, SlabTranscript};
 use crate::wire::*;
@@ -312,9 +312,9 @@ trait TierLayout: Sized {
     const SCR_MERKLE_HASH: usize = Self::SCR_MERKLE_IDX + Self::Q_CAP * 4;
     const SCR_ROOTS: usize = Self::SCR_MERKLE_HASH + Self::Q_CAP * Self::DIGEST_BYTES;
     const SCR_FINAL_COEFFS: usize = Self::SCR_ROOTS + MAX_TREES * Self::DIGEST_BYTES;
-    const SCR_NEXT_IDX: usize = Self::SCR_FINAL_COEFFS + MAX_FINAL_COEFFS * Self::F::BYTES;
-    const SCR_NEXT_VAL: usize = Self::SCR_NEXT_IDX + Self::Q_CAP * 4;
-    const SCR_S_WORK: usize = Self::SCR_NEXT_VAL + Self::Q_CAP * Self::F::BYTES;
+    // Sorted fibers compact into ACTIVE in place. No second index/value
+    // array is required, including across Standard128 continuations.
+    const SCR_S_WORK: usize = Self::SCR_FINAL_COEFFS + MAX_FINAL_COEFFS * Self::F::BYTES;
     const SCR_FINAL_CODE: usize = Self::SCR_S_WORK + 64 * Self::F::BYTES;
     const SCR_FINAL_TMP: usize = Self::SCR_FINAL_CODE + 64 * Self::F::BYTES;
     const SCR_DOM_TW: usize = Self::SCR_FINAL_TMP + 64 * Self::F::BYTES;
@@ -441,7 +441,7 @@ impl TierLayout for TierS128 {
     // A standard draw has at most 307 unique leaves. Two balanced
     // slices now fit thanks to the precomputed affine domain.
     const LEAF0_CHUNK: usize = 154;
-    const INNER_FIBER_CHUNK: usize = 112;
+    const INNER_FIBER_CHUNK: usize = 144;
     const ALWAYS_CHUNK_MERKLE: bool = true;
 
     #[inline]
@@ -727,6 +727,42 @@ fn check_pinned_pub_words(s: &SlbcVk<'_>, log_b: usize, pub_blocks: &[u8]) -> Re
     Ok(())
 }
 
+/// Four-bit subset tables transpose eight public rows per pass. This
+/// bounds 256*64 independent bit tests by 32*64 paired accumulations.
+/// Outline to keep the two tables and the 64 accumulators in separate
+/// SBF frames on the wider tier.
+#[inline(never)]
+fn shout_transpose<F: SlabExt>(vk: &VkView<'_>, weights: &[u8], acc: &mut [F; 64]) {
+    const M: u64 = 0x1111_1111_1111_1111;
+    let mut tab = [[F::ZERO; 16]; 2];
+    for first in (0..vk.shout.table_len()).step_by(8) {
+        let mut entries = [0u64; 8];
+        for (k, entry) in entries.iter_mut().enumerate() {
+            *entry = vk.shout.table_entry(first + k);
+            let v = F::read_le(weights, (first + k) * F::BYTES);
+            let half = 1 << (k & 3);
+            let t = &mut tab[k >> 2];
+            for j in 0..half {
+                t[j + half] = t[j] ^ v;
+            }
+        }
+        for k in 0..4 {
+            let mix = |i: usize| {
+                ((entries[i] >> k) & M)
+                    | (((entries[i + 1] >> k) & M) << 1)
+                    | (((entries[i + 2] >> k) & M) << 2)
+                    | (((entries[i + 3] >> k) & M) << 3)
+            };
+            let (mut a, mut b) = (mix(0), mix(4));
+            for t in 0..16 {
+                acc[4 * t + k] ^= tab[0][(a & 15) as usize] ^ tab[1][(b & 15) as usize];
+                a >>= 4;
+                b >>= 4;
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn eval_shout_table_mle_from_scratch<L: TierLayout>(
     vk: &VkView<'_>,
@@ -736,31 +772,23 @@ fn eval_shout_table_mle_from_scratch<L: TierLayout>(
 ) -> L::F {
     let mut bit_acc = [L::F::ZERO; 64];
     let table_len = vk.shout.table_len();
-    let mut or_mask = 0u64;
-    for tidx in 0..table_len {
-        let entry = vk.shout.table_entry(tidx);
-        if entry == 0 {
-            continue;
-        }
-        or_mask |= entry;
-        let et = L::F::read_le(tbl, eq_t_off + tidx * L::F::BYTES);
-        let mut x = entry;
-        while x != 0 {
-            let j = x.trailing_zeros() as usize;
-            x &= x - 1;
-            // SAFETY: `x != 0`, so `j <= 63 < 64`.
-            unsafe {
-                *bit_acc.get_unchecked_mut(j) ^= et;
+    if table_len >= 64 {
+        shout_transpose(vk, &tbl[eq_t_off..], &mut bit_acc);
+    } else {
+        for tidx in 0..table_len {
+            let mut x = vk.shout.table_entry(tidx);
+            let et = L::F::read_le(tbl, eq_t_off + tidx * L::F::BYTES);
+            while x != 0 {
+                bit_acc[x.trailing_zeros() as usize] ^= et;
+                x &= x - 1;
             }
         }
     }
     let mut t_mle = L::F::ZERO;
-    while or_mask != 0 {
-        let j = or_mask.trailing_zeros() as usize;
-        or_mask &= or_mask - 1;
-        // SAFETY: `or_mask != 0`, so `j <= 63 < 64`.
-        let sum_t = unsafe { *bit_acc.get_unchecked(j) };
-        t_mle ^= L::F::read_le(scratch, L::SCR_EQ_RHO_J + j * L::F::BYTES) * sum_t;
+    for (j, sum_t) in bit_acc.iter().copied().enumerate() {
+        if !sum_t.is_zero() {
+            t_mle ^= L::F::read_le(scratch, L::SCR_EQ_RHO_J + j * L::F::BYTES) * sum_t;
+        }
     }
     t_mle
 }
@@ -852,7 +880,7 @@ fn fill_eq_resumable<F: SlabExt>(
     base_off: usize,
     r: &[F],
     count: usize,
-    high: &mut [u8],
+    (tile_bits, high): (usize, &mut [u8]),
     mut cursor: usize,
     mut budget: usize,
 ) -> Option<usize> {
@@ -870,7 +898,7 @@ fn fill_eq_resumable<F: SlabExt>(
             let end = done + parents - cursor;
             // Copy once before the first split within a tile. A resume
             // halfway through this level has already overwritten parents.
-            if var + 1 == TILE_BITS && end == parents && !high.is_empty() {
+            if var + 1 == tile_bits && end == parents && !high.is_empty() {
                 let bytes = parents * F::BYTES;
                 high[..bytes].copy_from_slice(&buf[base_off..base_off + bytes]);
             }
@@ -1060,7 +1088,7 @@ fn crank_shortcuts_match_full_tables_and_interpolation() {
             for count in [1, 2, 3, 17, 255, 256, 301, 511, 512] {
                 let mut table = [0xA5; 512 * EXT5_BYTES];
                 let mut cursor = 0;
-                while let Some(next) = fill_eq_resumable(&mut table, 0, &coords, count, &mut [], cursor, 7) {
+                while let Some(next) = fill_eq_resumable(&mut table, 0, &coords, count, (TILE_BITS, &mut []), cursor, 7) {
                     assert!(next > cursor);
                     cursor = next;
                 }
@@ -1165,7 +1193,7 @@ fn ring_switch_lhs_d4_in_scratch<L: TierLayout>(scratch: &mut [u8], alpha: L::F)
     }
 
     let a16 = L::F::pre_mul_apply(&pre_alpha, ap);
-    let a32 = a16 * a16;
+    let a32 = a16.square();
     let a48 = a32 * a16;
     acc[0] ^ (a16 * acc[1]) ^ (a32 * acc[2]) ^ (a48 * acc[3])
 }
@@ -1319,11 +1347,18 @@ fn verify_crank_step_tier<L: TierLayout, H: Keccak256Oracle>(
             crank_tree0_merkle::<L, H>(h, vk, stage, proof_len)?;
             Ok(false)
         }
-        STEP_INNER_TREES => {
-            crank_inner_tree::<L, H>(h, vk, stage, proof_len)?;
-            Ok(false)
-        }
-        STEP_FINAL_CHECK => {
+        STEP_INNER_TREES | STEP_FINAL_CHECK => {
+            if step == STEP_INNER_TREES {
+                crank_inner_tree::<L, H>(h, vk, stage, proof_len)?;
+                // A last tree has at most 64 fibers for the two Solana
+                // tiers (128 for EVM). Its climb and final code fit one
+                // crank. Keep the small, fixed E80 packed schedules.
+                if stage[STAGE_CRANK_STEP] != STEP_FINAL_CHECK
+                    || (!L::ALWAYS_CHUNK_MERKLE && !tailed)
+                {
+                    return Ok(false);
+                }
+            }
             crank_final_check::<L>(vk, stage, proof_len)?;
             stage[STAGE_CRANK_STEP] = STEP_DONE;
             stage[STAGE_PHASE] = PHASE_VERIFIED;
@@ -1560,7 +1595,7 @@ fn crank_outer_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
         &mut []
     };
     if let Some(next) = fill_eq_resumable(
-        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, high, cursor, budget,
+        tbl, TBL_EQ_R_I, &r_i[..fv], vk.wprg.num_and_rows, (TILE_BITS, high), cursor, budget,
     ) {
         wr_u32(header, STAGE_ROW_CURSOR, next as u32);
     } else {
@@ -1728,6 +1763,89 @@ fn crank_shout_gkr<L: TierLayout, H: Keccak256Oracle>(
     Ok(())
 }
 
+// The proof stores public words in ascending exponent order. Walking
+// the immutable blocks backwards lets both reductions use Horner, even
+// when neighboring instances disclose different numbers of words.
+#[inline(never)]
+fn public_starts(blocks: &[u8], count: usize) -> [usize; MAX_BATCH_COUNT] {
+    let mut starts = [0; MAX_BATCH_COUNT];
+    let mut pos = 0;
+    for offset in &mut starts[..count] {
+        *offset = pos;
+        pos += 2 + 10 * rd_u16(blocks, pos) as usize;
+    }
+    starts
+}
+
+#[inline(never)]
+fn public_targets<F: SlabExt>(blocks: &[u8], count: usize, eta_pub: F, eta_batch: F, bit_eq: &[u8]) -> F {
+    let mul = eta_pub.pre_mul();
+    let starts = public_starts(blocks, count);
+    let mut total = F::ZERO;
+    for &pos in starts[..count].iter().rev() {
+        let mut v = F::ZERO;
+        for p in (0..rd_u16(blocks, pos) as usize).rev() {
+            if !v.is_zero() {
+                v = F::pre_mul_apply(&mul, v);
+            }
+            let word = rd_u64(blocks, pos + 4 + 10 * p);
+            if word.count_ones() > 32 {
+                v ^= F::ONE ^ mle_u64_from_scratch::<F>(!word, bit_eq, 0);
+            } else {
+                v ^= mle_u64_from_scratch::<F>(word, bit_eq, 0);
+            }
+        }
+        total = if total.is_zero() { v } else { eta_batch * total ^ v };
+    }
+    total
+}
+
+#[inline(never)]
+fn public_weights<F: SlabExt>(blocks: &[u8], rho_batch: &[F], eta_pub: F, eta_batch: F, words: &[u8]) -> F {
+    let count = 1 << rho_batch.len();
+    let starts = public_starts(blocks, count);
+    let first = rd_u16(blocks, 0) as usize;
+    let shared = starts[1..count].iter().all(|&pos| {
+        rd_u16(blocks, pos) as usize == first
+            && (0..first).all(|i| rd_u16(blocks, pos + 2 + 10 * i) == rd_u16(blocks, 2 + 10 * i))
+    });
+    let mul = eta_pub.pre_mul();
+    let eval = |pos: usize| {
+        let mut v = F::ZERO;
+        for i in (0..rd_u16(blocks, pos) as usize).rev() {
+            let w = rd_u16(blocks, pos + 2 + 10 * i) as usize;
+            if !v.is_zero() {
+                v = F::pre_mul_apply(&mul, v);
+            }
+            v ^= F::read_le(words, w * F::BYTES);
+        }
+        v
+    };
+    if shared {
+        // Sum_i eta_batch^i eq(rho_batch,i) factors by address bit.
+        let mut total = eval(0);
+        let mut x = eta_batch;
+        for (k, &r) in rho_batch.iter().enumerate() {
+            if k > 0 {
+                x = x.square();
+            }
+            total *= F::ONE ^ r ^ (r * x);
+        }
+        total
+    } else {
+        let mut eq = [F::ZERO; MAX_BATCH_COUNT];
+        fill_eq_table_f(rho_batch, &mut eq);
+        let mut total = F::ZERO;
+        for i in (0..count).rev() {
+            if i + 1 < count {
+                total *= eta_batch;
+            }
+            total ^= eq[i] * eval(starts[i]);
+        }
+        total
+    }
+}
+
 #[inline(never)]
 fn crank_pub_and_inner<L: TierLayout, H: Keccak256Oracle>(
     h: &H,
@@ -1756,27 +1874,9 @@ fn crank_pub_and_inner<L: TierLayout, H: Keccak256Oracle>(
     let eta_batch = t.challenge_nonzero(h);
     fill_eq_in_scratch(small, L::SCR_EQ_RHO_J, &tau_j_pub);
 
-    let pre_eta_pub = eta_pub.pre_mul();
-    let pre_eta_batch = eta_batch.pre_mul();
-    let mut pub_target = L::F::ZERO;
-    let mut eta_b_pow = L::F::ONE;
-    let mut pos = 0usize;
-    for _inst in 0..batch_count {
-        let num_pub = rd_u16(pub_blocks, pos) as usize;
-        let blk = &pub_blocks[pos..pos + 2 + 10 * num_pub];
-        let mut inst_acc = L::F::ZERO;
-        let mut eta_p_pow = L::F::ONE;
-        for p in 0..num_pub {
-            let val = rd_u64(blk, 2 + 10 * p + 2);
-            if val != 0 {
-                inst_acc ^= eta_p_pow * mle_u64_from_scratch::<L::F>(val, small, L::SCR_EQ_RHO_J);
-            }
-            eta_p_pow = L::F::pre_mul_apply(&pre_eta_pub, eta_p_pow);
-        }
-        pub_target ^= eta_b_pow * inst_acc;
-        eta_b_pow = L::F::pre_mul_apply(&pre_eta_batch, eta_b_pow);
-        pos += 2 + 10 * num_pub;
-    }
+    let pub_target = public_targets(
+        pub_blocks, batch_count, eta_pub, eta_batch, &small[L::SCR_EQ_RHO_J..],
+    );
 
     let beta_sv = t.challenge_nonzero(h);
     let beta_sa = t.challenge_nonzero(h);
@@ -1860,9 +1960,11 @@ fn crank_inner_eq<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: u
         if cursor == 0 {
             tile_correlations(small, &load_r_i::<L>(state_buf, TILE_BITS), &rho_w);
         }
-        &mut small[WORD_HIGH * L::F::BYTES..]
+        (TILE_BITS, &mut small[WORD_HIGH * L::F::BYTES..])
+    } else if vk.n_blocks() > 0 && vk.wprg.needs_scratch_tail() && L::TIER == TIER_EVERYDAY80 {
+        (RUN_TILE_BITS, &mut small[RUN_HIGH * L::F::BYTES..])
     } else {
-        &mut []
+        (TILE_BITS, &mut small[..0])
     };
     if let Some(next) = fill_eq_resumable(
         tbl, tbl_eq_rho_w::<L::F>(vk), &rho_w[..wv_s], vk.wprg.num_words, high, cursor, budget,
@@ -2026,7 +2128,7 @@ fn tiled_chi_coefficients_and_output_dots_match_dense() {
     for (point, base, high) in [(&rows, 0, ROW_HIGH), (&words, WORDS, WORD_HIGH)] {
         let mut cursor = 0;
         while let Some(next) = fill_eq_resumable(
-            &mut table, base, point, N, &mut scratch[high * EXT3_BYTES..], cursor, 3,
+            &mut table, base, point, N, (TILE_BITS, &mut scratch[high * EXT3_BYTES..]), cursor, 3,
         ) {
             assert!(next > cursor);
             cursor = next;
@@ -2401,6 +2503,54 @@ fn crank_wprg_weights<L: TierLayout>(
     Ok(())
 }
 
+/// Without an Index reference the entire constant phase is independent
+/// of the term stream. In particular, never scan a full permutation bank
+/// just to discover that its 1,088 terms are all affine.
+#[inline(never)]
+fn static_block<F: SlabExt>(
+    block: &crate::slbc::BlockView<'_>,
+    r_i: &[F],
+    gamma: F,
+    bit_eq: &[u8],
+    eq: &mut [u8],
+) -> F {
+    let tv = block.tpl_vars;
+    let cv = tv + block.inst_vars;
+    let mut terms = [F::ZERO; 3];
+    let mut ones = [F::ZERO; 3];
+    let mut ready = false;
+    for i in 0..block.n_rows {
+        let c = block.row_consts(i);
+        if c == [0; 3] {
+            continue;
+        }
+        if !ready {
+            fill_eq_in_scratch(eq, 0, &r_i[..tv]);
+            ready = true;
+        }
+        let weight = F::read_le(eq, i * F::BYTES);
+        for side in 0..3 {
+            let mut bits = c[side];
+            if bits.count_ones() > 32 {
+                ones[side] ^= weight;
+                bits = !bits;
+            }
+            if bits != 0 {
+                terms[side] ^= weight * mle_u64_from_scratch::<F>(bits, bit_eq, 0);
+            }
+        }
+    }
+    if !ready {
+        return F::ZERO;
+    }
+    let [a, b, c] = core::array::from_fn(|i| terms[i] ^ ones[i]);
+    let mut stat = a ^ gamma * (b ^ gamma * c);
+    if !block.count.is_power_of_two() {
+        stat *= eq_prefix_sum_f(&r_i[tv..cv], block.count);
+    }
+    stat * eq_at_index_f(&r_i[cv..], block.row_base >> cv)
+}
+
 #[inline(never)]
 fn crank_slir_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
     let s = vk.slbc.as_ref().ok_or(ERR_PROOF_FORMAT)?;
@@ -2414,6 +2564,35 @@ fn crank_slir_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len:
     let (tv, cv) = (blk.tpl_vars, blk.tpl_vars + blk.inst_vars);
     let r_r = &r_i[tv..cv];
 
+    // The second bit table is dead until the Shout/public draws. Count
+    // dense constants conservatively even if every one has 32 set bits.
+    if t_cur == 0 && rd_u32(state_buf, L::ST_SLIR_PHASE) == 0 {
+        let mut next = b;
+        let mut sum = L::F::ZERO;
+        let mut rows_left = if L::TIER == TIER_EVERYDAY80 { 128 } else { 32 };
+        let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
+        let (rj, tmp) = small.split_at_mut(L::SCR_EQ_RHO_J);
+        while next < s.n_blocks && next - b < 4 {
+            let block = s.block(next).ok_or(ERR_PROOF_FORMAT)?;
+            if block.n_rows > rows_left
+                || block.n_rows > 64
+                || (0..block.n_refs).any(|i| block.reference(i) == BlockRef::Index)
+            {
+                break;
+            }
+            sum ^= static_block(&block, &r_i[..rv_s], gamma, &rj[L::SCR_EQ_R_J..], tmp);
+            rows_left -= block.n_rows;
+            next += 1;
+        }
+        if next > b {
+            let target =
+                L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (L::F::read_le(state_buf, L::ST_SCALE_DATA) * sum);
+            target.write_le(state_buf, L::ST_W_DATA_ACC);
+            slir_advance::<L>(header, state_buf, next, s.n_blocks, step_after_consts(vk));
+            return Ok(());
+        }
+    }
+
     let block_const = if rd_u32(state_buf, L::ST_SLIR_PHASE) == 0 {
         let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
         let g2 = gamma * gamma;
@@ -2421,7 +2600,10 @@ fn crank_slir_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len:
             small[L::SCR_EQ_RHO_J..L::SCR_EQ_RHO_J + 64 * L::F::BYTES].fill(0);
             (L::F::ZERO, 0u32)
         } else {
-            (L::F::read_le(state_buf, L::ST_SLIR_ACC), rd_u32(state_buf, L::ST_SLIR_FLAG))
+            (
+                L::F::read_le(state_buf, L::ST_SLIR_ACC),
+                rd_u32(state_buf, L::ST_SLIR_FLAG),
+            )
         };
         let end = blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, 0);
         for t in t_cur..end {
@@ -2477,6 +2659,168 @@ fn crank_slir_const<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len:
     Ok(())
 }
 
+// The flat evaluator has finished with its row table. Reuse that space
+// for affine word selectors, template / instance equality and the rotation
+// kernel. No new stage bytes. These offsets are in field elements.
+const RUN_HIGH: usize = 128; // in small, after the two live bit tables
+const RUN_TILE_BITS: usize = 4;
+const RUN_T: usize = 128;
+const RUN_I: usize = RUN_T + 32;
+const RUN_LO: usize = RUN_I + 32;
+const RUN_ROT: usize = RUN_LO + 16;
+const RUN_META: usize = RUN_ROT + 64;
+const RUN_A: usize = RUN_META + 1;
+const _: () = {
+    assert!(RUN_A + 32 <= 512);
+    assert!((RUN_HIGH + (1 << (MAX_WORD_VARS - RUN_TILE_BITS))) * EXT3_BYTES <= STAGE_SCRATCH_BYTES);
+};
+
+/// Eligibility depends only on frozen, validated structure. All reference
+/// codes name consecutive affine words. A 16-aligned stride preserves the
+/// low four bits, and Id is rotation by zero. Cap group count to bound CU.
+#[inline(never)]
+fn rotation_run(block: &crate::slbc::BlockView<'_>) -> Option<(usize, usize)> {
+    if block.n_rows > 32 || block.count > 32 || block.n_refs == 0 || block.n_refs > 100 || block.total_terms > 1088 {
+        return None;
+    }
+    let BlockRef::Affine { off, stride } = block.reference(0) else {
+        return None;
+    };
+    if stride & 15 != 0 || stride == 0 {
+        return None;
+    }
+    for i in 1..block.n_refs {
+        if block.reference(i)
+            != (BlockRef::Affine {
+                off: off + i as u32,
+                stride,
+            })
+        {
+            return None;
+        }
+    }
+    let mut groups = 0;
+    for t in 0..block.n_rows {
+        for side in 0..3 {
+            let mut last = 64;
+            for term in block.side_terms(t, side).chunks_exact(6) {
+                if term[4] != 0 && term[4] != 5 {
+                    return None;
+                }
+                let rot = term[5] & 63;
+                if rot != last {
+                    groups += 1;
+                    last = rot;
+                }
+            }
+        }
+    }
+    (groups <= 224).then_some((off as usize, stride as usize))
+}
+
+/// All cyclic shifts at once. Even offsets have no carry. Odd offsets
+/// read the old value and its successor, wrapping at the end of the word.
+#[inline(never)]
+fn rotation_kernel<F: SlabExt>(u: &[F], v: &[F], out: &mut [u8]) {
+    let first = u[5] ^ v[5];
+    (F::ONE ^ first).write_le(out, 0);
+    first.write_le(out, F::BYTES);
+    for k in (0..5).rev() {
+        let n = 32 >> k;
+        let carry = (u[k] * (F::ONE ^ v[k])).pre_mul();
+        let cross = (u[k] ^ v[k]).pre_mul();
+        let mut next = F::read_le(out, 0);
+        for i in (0..n).rev() {
+            let w = F::read_le(out, i * F::BYTES);
+            let mix = F::pre_mul_apply(&cross, w);
+            (w ^ mix).write_le(out, 2 * i * F::BYTES);
+            (mix ^ F::pre_mul_apply(&carry, w ^ next)).write_le(out, (2 * i + 1) * F::BYTES);
+            next = w;
+        }
+    }
+}
+
+/// Pull the instance sum through each reference once. For an entire
+/// contiguous strip of 16 words the same high part is selected, so a
+/// single instance dot suffices. Prefix capture includes the ragged tile.
+#[inline(never)]
+fn run_selectors<F: SlabExt>(
+    tbl: &mut [u8],
+    small: &[u8],
+    refs: usize,
+    first: usize,
+    stride: usize,
+    count: usize,
+    mut i: usize,
+) {
+    while i < refs {
+        let word = first + i;
+        let mut high = F::ZERO;
+        for k in 0..count {
+            let at = RUN_HIGH + ((word + k * stride) >> 4);
+            high ^= F::read_le(tbl, (RUN_I + k) * F::BYTES) * F::read_le(small, at * F::BYTES);
+        }
+        let pre = high.pre_mul();
+        let end = (i + 16 - (word & 15)).min(refs);
+        while i < end {
+            let low = F::read_le(tbl, (RUN_LO + ((first + i) & 15)) * F::BYTES);
+            F::pre_mul_apply(&pre, low).write_le(tbl, i * F::BYTES);
+            i += 1;
+        }
+    }
+}
+
+/// Contract each run of equal rotations once. The instance dot, shift
+/// kernel and bit-selector factors are independent of side and row.
+#[inline(never)]
+fn rotated_side<F: SlabExt>(mut terms: &[u8], tbl: &[u8]) -> F {
+    let mut inner = F::ZERO;
+    while !terms.is_empty() {
+        let rot = terms[5] & 63;
+        let mut group = F::ZERO;
+        loop {
+            group ^= F::read_le(tbl, rd_u32(terms, 0) as usize * F::BYTES);
+            terms = &terms[6..];
+            if terms.is_empty() || terms[5] & 63 != rot {
+                break;
+            }
+        }
+        inner ^= group * F::read_le(tbl, (RUN_ROT + rot as usize) * F::BYTES);
+    }
+    inner
+}
+
+/// The same chi operand occurs across adjacent rows (B_i = A_{i+1},
+/// C_i = output + A_{i-1}). Compare the entire frozen linear stream
+/// before reusing the contraction. Row cuts and wraps use the generic path.
+#[inline(never)]
+fn contract_run<F: SlabExt>(block: &crate::slbc::BlockView<'_>, tbl: &mut [u8], gamma: F) -> F {
+    for t in 0..block.n_rows {
+        rotated_side::<F>(block.side_terms(t, 0), tbl).write_le(tbl, (RUN_A + t) * F::BYTES);
+    }
+    let a = |t| F::read_le(tbl, (RUN_A + t) * F::BYTES);
+    let mut sums = [F::ZERO; 3];
+    for t in 0..block.n_rows {
+        let b = block.side_terms(t, 1);
+        let b = if t + 1 < block.n_rows && b == block.side_terms(t + 1, 0) {
+            a(t + 1)
+        } else {
+            rotated_side(b, tbl)
+        };
+        let c = block.side_terms(t, 2);
+        let c = if t != 0 && c.len() >= 6 && c[4] == 0 && &c[6..] == block.side_terms(t - 1, 0) {
+            a(t - 1) ^ F::read_le(tbl, rd_u32(c, 0) as usize * F::BYTES) * F::read_le(tbl, RUN_ROT * F::BYTES)
+        } else {
+            rotated_side(c, tbl)
+        };
+        let et = F::read_le(tbl, (RUN_T + t) * F::BYTES).pre_mul();
+        for (s, x) in sums.iter_mut().zip([a(t), b, c]) {
+            *s ^= F::pre_mul_apply(&et, x);
+        }
+    }
+    sums[0] ^ gamma * (sums[1] ^ gamma * sums[2])
+}
+
 #[inline(never)]
 fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len: usize) -> Result<(), u32> {
     let s = vk.slbc.as_ref().ok_or(ERR_PROOF_FORMAT)?;
@@ -2502,10 +2846,6 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
     let ws_dp = ws_dp_off::<L::F>();
 
     if rd_u32(state_buf, L::ST_SLIR_PHASE) == 0 {
-        if t_cur == 0 {
-            tbl[coeff_at(0)..coeff_at(blk.n_refs)].fill(0);
-            L::F::ZERO.write_le(state_buf, L::ST_SLIR_ACC);
-        }
         let gamma = L::F::read_le(state_buf, L::ST_GAMMA_WORD);
         let g2 = gamma * gamma;
         let mut r_j = [L::F::ZERO; 6];
@@ -2513,6 +2853,73 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
         for k in 0..6 {
             r_j[k] = L::F::read_le(state_buf, L::ST_R_J + k * L::F::BYTES);
             rho_j[k] = L::F::read_le(state_buf, L::ST_RHO_J + k * L::F::BYTES);
+        }
+        if t_cur == 0
+            && L::TIER == TIER_EVERYDAY80
+            && vk.wprg.needs_scratch_tail()
+            && let Some((off, stride)) = rotation_run(&blk)
+        {
+            let mut next = b;
+            let (mut blk, mut off, mut stride) = (blk, off, stride);
+            loop {
+                let tv = blk.tpl_vars;
+                let cv = tv + blk.inst_vars;
+                let r_r = &r_i[tv..cv];
+                // Adjacent windows often overlap (e.g. rows 0..32 and
+                // 32..64 of a Keccak permutation both read the middle state).
+                // Carry their common instance contractions forward, only
+                // after matching both selector dimensions and the address map.
+                let meta = RUN_META * L::F::BYTES;
+                let mut reuse = 0;
+                let valid = next != b || rd_u32(state_buf, L::ST_SLIR_FLAG) != 0;
+                if !valid {
+                    rotation_kernel(&r_j, &rho_j, &mut tbl[RUN_ROT * L::F::BYTES..]);
+                    fill_eq_in_scratch(tbl, RUN_LO * L::F::BYTES, &rho_w[..RUN_TILE_BITS]);
+                }
+                if valid && rd_u32(tbl, meta) as usize == tv && rd_u32(tbl, meta + 4) as usize == blk.count {
+                    if rd_u32(tbl, meta + 8) as usize == stride {
+                        let d = off.wrapping_sub(rd_u32(tbl, meta + 12) as usize);
+                        reuse = (rd_u32(tbl, meta + 16) as usize).saturating_sub(d).min(blk.n_refs);
+                        if reuse != 0 {
+                            tbl.copy_within(d * L::F::BYTES..(d + reuse) * L::F::BYTES, 0);
+                        }
+                    }
+                } else {
+                    fill_eq_in_scratch(tbl, RUN_T * L::F::BYTES, &r_i[..tv]);
+                    fill_eq_in_scratch(tbl, RUN_I * L::F::BYTES, r_r);
+                    wr_u32(tbl, meta, tv as u32);
+                    wr_u32(tbl, meta + 4, blk.count as u32);
+                }
+                wr_u32(tbl, meta + 8, stride as u32);
+                wr_u32(tbl, meta + 12, off as u32);
+                wr_u32(tbl, meta + 16, blk.n_refs as u32);
+                run_selectors::<L::F>(tbl, small, blk.n_refs, off, stride, blk.count, reuse);
+                let dot = contract_run(&blk, tbl, gamma);
+                let scale =
+                    L::F::read_le(state_buf, L::ST_SCALE_DATA) * eq_at_index_f(&r_i[cv..rv_s], blk.row_base >> cv);
+                let w = L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (scale * dot);
+                w.write_le(state_buf, L::ST_W_DATA_ACC);
+                next += 1;
+                if next >= s.n_blocks || next - b == 2 || !valid || blk.count > 4 {
+                    break;
+                }
+                let other = s.block(next).ok_or(ERR_PROOF_FORMAT)?;
+                if other.count > 4 {
+                    break;
+                }
+                let Some((o, d)) = rotation_run(&other) else { break };
+                (blk, off, stride) = (other, o, d);
+            }
+            slir_advance::<L>(header, state_buf, next, s.n_blocks, STEP_INNER_FINAL);
+            if next < s.n_blocks {
+                wr_u32(state_buf, L::ST_SLIR_FLAG, 1);
+            }
+            return Ok(());
+        }
+        if t_cur == 0 {
+            tbl[coeff_at(0)..coeff_at(blk.n_refs)].fill(0);
+            L::F::ZERO.write_le(state_buf, L::ST_SLIR_ACC);
+            wr_u32(state_buf, L::ST_SLIR_FLAG, 0);
         }
         let mut cache = SmallShiftCache::<L::F>::new();
         let end = blk.row_run_end(t_cur, SLIR_TPL_ROWS_PER_STEP, 1);
@@ -2552,32 +2959,29 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
             break;
         }
     }
-    let Some(lead_stride) = lead else {
-        let scale = L::F::read_le(state_buf, L::ST_SCALE_DATA) * eq_at_index_f(&r_i[cv..rv_s], blk.row_base >> cv);
-        let w = L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (scale * L::F::read_le(state_buf, L::ST_SLIR_ACC));
-        w.write_le(state_buf, L::ST_W_DATA_ACC);
-        slir_advance::<L>(header, state_buf, b + 1, s.n_blocks, STEP_INNER_FINAL);
-        return Ok(());
-    };
-
-    let part = if unstrided(lead_stride) {
+    let part = if lead.is_none() {
+        L::F::ZERO
+    } else if lead.is_some_and(unstrided) {
         let mut g = L::F::ZERO;
         let mut taken = 0usize;
         for code in 0..blk.n_refs {
             if taken == SLIR_FLAT_REFS_PER_STEP {
                 break;
             }
-            let BlockRef::Affine { off, stride } = blk.reference(code) else { continue };
+            let BlockRef::Affine { off, stride } = blk.reference(code) else {
+                continue;
+            };
             let c = L::F::read_le(tbl, coeff_at(code));
             if !unstrided(stride) || c.is_zero() {
                 continue;
             }
-            g ^= c * eq_at_index_in_range_f(rho_w, off as usize);
+            g ^= c * L::F::read_le(tbl, tbl_eq_rho_w::<L::F>(vk) + off as usize * L::F::BYTES);
             L::F::ZERO.write_le(tbl, coeff_at(code));
             taken += 1;
         }
         g * eq_prefix_sum_f(r_r, count)
     } else {
+        let lead_stride = lead.ok_or(ERR_PROOF_FORMAT)?;
         let tz = lead_stride.trailing_zeros() as usize;
         let s_odd = (lead_stride >> tz) as usize;
         if s_odd > MAX_ODD_STRIDE || tz > wv_s {
@@ -2595,23 +2999,38 @@ fn crank_slir_weights<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_le
         tbl[ws_dp..ws_dp + (CLUSTER_SPAN + 1) * L::F::BYTES].fill(0);
         let mut d_len = 1usize;
         for code in 0..blk.n_refs {
-            let BlockRef::Affine { off, stride } = blk.reference(code) else { continue };
+            let BlockRef::Affine { off, stride } = blk.reference(code) else {
+                continue;
+            };
             let c = L::F::read_le(tbl, coeff_at(code));
             let d = ((off as usize) >> tz).wrapping_sub(base_hi);
             if stride != lead_stride || c.is_zero() || d > CLUSTER_SPAN {
                 continue;
             }
             let lo_mask = (1usize << tz) - 1;
-            let w = if tz == 0 { c } else { c * eq_at_index_f(&rho_w[..tz], off as usize & lo_mask) };
+            let w = if tz == 0 {
+                c
+            } else {
+                c * eq_at_index_f(&rho_w[..tz], off as usize & lo_mask)
+            };
             let at = ws_dp + d * L::F::BYTES;
             (L::F::read_le(tbl, at) ^ w).write_le(tbl, at);
             L::F::ZERO.write_le(tbl, coeff_at(code));
             d_len = d_len.max(d + 1);
         }
-        affine_cluster_sum_f(tbl, ws_dp, r_r, count, &rho_w[tz..], base_hi, s_odd, d_len)
-            .ok_or(ERR_PROOF_FORMAT)?
+        affine_cluster_sum_f(tbl, ws_dp, r_r, count, &rho_w[tz..], base_hi, s_odd, d_len).ok_or(ERR_PROOF_FORMAT)?
     };
-    (L::F::read_le(state_buf, L::ST_SLIR_ACC) ^ part).write_le(state_buf, L::ST_SLIR_ACC);
+    let total = L::F::read_le(state_buf, L::ST_SLIR_ACC) ^ part;
+    // The DP consumes references by clearing coefficients. Advance now
+    // when the last cluster was consumed, without an empty crank.
+    if (0..blk.n_refs).all(|code| L::F::read_le(tbl, coeff_at(code)).is_zero()) {
+        let scale = L::F::read_le(state_buf, L::ST_SCALE_DATA) * eq_at_index_f(&r_i[cv..rv_s], blk.row_base >> cv);
+        let w = L::F::read_le(state_buf, L::ST_W_DATA_ACC) ^ (scale * total);
+        w.write_le(state_buf, L::ST_W_DATA_ACC);
+        slir_advance::<L>(header, state_buf, b + 1, s.n_blocks, STEP_INNER_FINAL);
+    } else {
+        total.write_le(state_buf, L::ST_SLIR_ACC);
+    }
     Ok(())
 }
 
@@ -2634,25 +3053,8 @@ fn eval_pub_weights<L: TierLayout>(
         tau_j_pub[k] = L::F::read_le(state_buf, L::ST_TAU_J_PUB + k * L::F::BYTES);
     }
     let (_, pub_blocks) = parse_batched_pub_io(proof).ok_or(ERR_PROOF_FORMAT)?;
-    let pre_eta_pub = eta_pub.pre_mul();
-    let pre_eta_batch = eta_batch.pre_mul();
-    let mut pub_w_acc = L::F::ZERO;
-    let mut eta_b_pow = L::F::ONE;
-    let mut pos = 0usize;
-    for inst in 0..batch_count {
-        let num_pub = rd_u16(pub_blocks, pos) as usize;
-        let blk = &pub_blocks[pos..pos + 2 + 10 * num_pub];
-        let mut inst_w = L::F::ZERO;
-        let mut eta_p_pow = L::F::ONE;
-        for p in 0..num_pub {
-            let w_idx = rd_u16(blk, 2 + 10 * p) as usize;
-            inst_w ^= eta_p_pow * L::F::read_le(tbl, rho_w_off + w_idx * L::F::BYTES);
-            eta_p_pow = L::F::pre_mul_apply(&pre_eta_pub, eta_p_pow);
-        }
-        pub_w_acc ^= (eta_b_pow * eq_at_index_f(rho_batch, inst)) * inst_w;
-        eta_b_pow = L::F::pre_mul_apply(&pre_eta_batch, eta_b_pow);
-        pos += 2 + 10 * num_pub;
-    }
+    debug_assert_eq!(batch_count, 1 << rho_batch.len());
+    let pub_w_acc = public_weights(pub_blocks, rho_batch, eta_pub, eta_batch, &tbl[rho_w_off..]);
     Ok(beta_pub * eq_eval_f(&tau_j_pub, rho_j) * pub_w_acc)
 }
 
@@ -2755,7 +3157,6 @@ fn eval_shout_weights<L: TierLayout>(
     let rvars_s = vk.shout.read_vars();
     let rvars_total = rvars_s + log_b;
     let depth = vk.shout.gkr_depth();
-    let log_t = vk.shout.log_table;
 
     let mut tau_j_shout = [L::F::ZERO; 6];
     let mut tau_k_shout = [L::F::ZERO; MAX_SHOUT_RVARS_TOTAL];
@@ -2771,24 +3172,14 @@ fn eval_shout_weights<L: TierLayout>(
     for k in 0..depth {
         r_gkr_b[k] = L::F::read_le(state_buf, L::ST_R_GKR_B + k * L::F::BYTES);
     }
-    let eq_js_rho = eq_eval_f(&tau_j_shout, rho_j);
-    let mut hi_bit_dot = eq_js_rho;
-    let mut lo_bit_dot = L::F::ZERO;
-    let mut tau_j_hi_zero = L::F::ONE;
-    for bit in depth..6 {
-        tau_j_hi_zero *= L::F::ONE ^ tau_j_shout[bit];
-    }
-    let mut eq_tj_lo = [L::F::ZERO; 8];
-    let mut eq_gb = [L::F::ZERO; 8];
-    fill_eq_table_f(&tau_j_shout[..depth], &mut eq_tj_lo);
-    fill_eq_table_f(&r_gkr_b[..depth], &mut eq_gb);
-    let mut lo_tj_dot = L::F::ZERO;
-    for b in 0..log_t {
-        let eq_rho_b = L::F::read_le(small, L::SCR_EQ_RHO_J + b * L::F::BYTES);
-        lo_tj_dot ^= eq_tj_lo[b] * eq_rho_b;
-        lo_bit_dot ^= eq_gb[b] * eq_rho_b;
-    }
-    hi_bit_dot ^= tau_j_hi_zero * lo_tj_dot;
+    // log_table is a power of two. The address bits are exactly
+    // the low cube times a zero selector on the remaining bits.
+    let lo = eq_eval_f(&tau_j_shout[..depth], &rho_j[..depth]);
+    let rho_zero = eq_at_index_f(&rho_j[depth..], 0);
+    let tau_zero = eq_at_index_f(&tau_j_shout[depth..], 0);
+    let eq_js_rho = lo * eq_eval_f(&tau_j_shout[depth..], &rho_j[depth..]);
+    let hi_bit_dot = eq_js_rho ^ lo * tau_zero * rho_zero;
+    let lo_bit_dot = eq_eval_f(&r_gkr_b[..depth], &rho_j[..depth]) * rho_zero;
 
     fill_eq_in_scratch(small, L::SCR_EQ_R_J, &tau_k_shout[..rvars_s]);
     fill_eq_in_scratch(tbl, TBL_EQ_R_I, &r_gkr_k[..rvars_s]);
@@ -2808,9 +3199,9 @@ fn eval_shout_weights<L: TierLayout>(
     }
     let eq_tau_kb = eq_eval_f(&tau_k_shout[rvars_s..rvars_total], rho_batch);
     let eq_gkr_kb = eq_eval_f(&r_gkr_k[rvars_s..rvars_total], rho_batch);
-    (beta_sv * eq_js_rho * eq_tau_kb * sv_acc)
-        ^ (beta_sa * lo_bit_dot * eq_gkr_kb * sa_acc)
-        ^ (beta_shi * hi_bit_dot * eq_tau_kb * shi_acc)
+    let sv = beta_sv * eq_js_rho * sv_acc ^ beta_shi * hi_bit_dot * shi_acc;
+    let sa = beta_sa * lo_bit_dot * sa_acc;
+    if log_b == 0 { sv ^ sa } else { sv * eq_tau_kb ^ sa * eq_gkr_kb }
 }
 
 #[inline(never)]
@@ -2868,7 +3259,6 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
     let wv_total = vk.wprg.word_vars_for_tier(L::TIER) + log_b;
     let params = L::params(stage[STAGE_TIER], wv_total).ok_or(ERR_PROOF_FORMAT)?;
     let total_folds = params.total_folds();
-    let n_final = 1usize << params.final_vars;
     let z_len = params.code_word_vars - 1;
     let r_cur = rd_u32(stage, STAGE_ROW_CURSOR) as usize;
     let (header, state_buf, scratch, proof, _tail) = split_stage::<L>(stage, proof_len);
@@ -2918,6 +3308,7 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
             }
         }
 
+        let n_final = 1usize << params.final_vars;
         let fc_start = cur;
         for i in 0..n_final {
             let c = read_proof_elem::<L::F>(proof, &mut cur)?;
@@ -2976,10 +3367,10 @@ fn crank_bf_sumcheck<L: TierLayout, H: Keccak256Oracle>(
     }
 
     let a16 = alpha_rs * ap;
-    let a32 = a16 * a16;
+    let a32 = a16.square();
     let active_u = 1usize << (params.final_vars - 1);
-    for i in 0..n_final {
-        let v = if i < active_u { w_lo[i] ^ (a32 * w_hi[i]) } else { L::F::ZERO };
+    for i in 0..active_u {
+        let v = w_lo[i] ^ (a32 * w_hi[i]);
         v.write_le(scratch, L::SCR_FINAL_TMP + i * L::F::BYTES);
     }
     a16.write_le(state_buf, L::ST_W_DATA_ACC);
@@ -3003,9 +3394,14 @@ fn ring_switch_w_final_paired_chunk<F: SlabExt>(
 ) {
     let tf = r_fold.len();
     let tail_vars = final_vars - 1;
+    // For phi = Frobenius^32, product_t(a_t + phi(z_t)) =
+    // phi(product_t(phi^-1(a_t) + z_t)). Challenges stay constant
+    // throughout the chunk; only one product needs mapping per round.
     let mut one_plus_r = [F::ZERO; MAX_TOTAL_FOLDS];
+    let mut inverse = [F::ZERO; MAX_TOTAL_FOLDS];
     for t in 0..tf {
         one_plus_r[t] = F::ONE ^ r_fold[t];
+        inverse[t] = one_plus_r[t].inverse_frob32();
     }
     let pre_alpha = alpha.pre_mul();
 
@@ -3037,10 +3433,11 @@ fn ring_switch_w_final_paired_chunk<F: SlabExt>(
         }
         accum_tail(prod0, &z_cur[tf..], tail_vars, w_lo);
 
-        let mut prod2 = one_plus_r[0] ^ z_cur[0].frob32();
+        let mut prod2 = inverse[0] ^ z_cur[0];
         for t in 1..tf {
-            prod2 *= one_plus_r[t] ^ z_cur[t].frob32();
+            prod2 *= inverse[t] ^ z_cur[t];
         }
+        prod2 = prod2.frob32();
         if r != 0 {
             prod2 *= *ap;
         }
@@ -3180,24 +3577,22 @@ fn crank_bf_wfinal_and_pow<L: TierLayout, H: Keccak256Oracle>(
     let mut t = L::T::read_state(state_buf, L::ST_TRANSCRIPT);
     let a16 = L::F::read_le(state_buf, L::ST_W_DATA_ACC);
     let bf_claim = L::F::read_le(state_buf, L::ST_BF_CLAIM);
-    let mut w_final = [L::F::ZERO; MAX_FINAL_COEFFS];
     let mut final_hyp = [L::F::ZERO; MAX_FINAL_COEFFS];
     for i in 0..n_final {
-        w_final[i] = L::F::read_le(scratch, L::SCR_FINAL_TMP + i * L::F::BYTES);
         final_hyp[i] = L::F::read_le(scratch, L::SCR_FINAL_COEFFS + i * L::F::BYTES);
     }
-    let a32 = a16 * a16;
+    let a32 = a16.square();
     let s_hi = a32 * a16;
-    let active_u = 1usize << (params.final_vars - 1);
-    for u in 0..active_u {
-        w_final[u] ^= (a16 * w_lo[u]) ^ (s_hi * w_hi[u]);
-    }
-    w_final[n_final / 2] ^= eval_zk_mask_final::<L>(state_buf, &r_fold[..total_folds], wv_total);
-
+    // The extra mask variable selects a disjoint half of the domain:
+    // only its index-zero entry has nonzero weight in that half.
     xor_transform_f(&mut final_hyp[..n_final]);
-    let mut dot_val = L::F::ZERO;
-    for i in 0..n_final {
-        dot_val ^= w_final[i] * final_hyp[i];
+    let active_u = n_final / 2;
+    let mut dot_val = eval_zk_mask_final::<L>(state_buf, &r_fold[..total_folds], wv_total)
+        * final_hyp[active_u];
+    for i in 0..active_u {
+        let w = L::F::read_le(scratch, L::SCR_FINAL_TMP + i * L::F::BYTES)
+            ^ (a16 * w_lo[i]) ^ (s_hi * w_hi[i]);
+        dot_val ^= w * final_hyp[i];
     }
     if dot_val != bf_claim {
         return Err(ERR_BASEFOLD_SUMCHECK);
@@ -3267,6 +3662,11 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
     if end >= count {
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_CRANK_STEP] = STEP_TREE0_MERKLE;
+        if merkle_chunked::<L>(&params)
+            && full_climb_fits::<L>(count, params.d0() - 1, end - start, true)
+        {
+            return crank_tree0_merkle::<L, H>(h, vk, stage, proof_len);
+        }
     } else {
         wr_u32(header, STAGE_ROW_CURSOR, end as u32);
     }
@@ -3276,6 +3676,25 @@ fn crank_tree0_leaves<L: TierLayout, H: Keccak256Oracle>(
 #[inline(always)]
 fn merkle_chunked<L: TierLayout>(params: &BaseFoldParams) -> bool {
     L::ALWAYS_CHUNK_MERKLE || params.code_word_vars >= 14
+}
+
+/// An occupied-parent bound for the sorted, deduplicated leaf frontier.
+/// At level h there are at most 2^h nodes, and a parent needs at least
+/// one opened leaf. Only fuse a complete climb when both the bounded
+/// leaf work and the worst-case sibling placement fit the same crank.
+/// The CU prices include parent addressing, framing and hash writes.
+#[inline]
+fn full_climb_fits<L: TierLayout>(leaves: usize, height: usize, just_opened: usize, first: bool) -> bool {
+    let mut parents = 0;
+    for h in 0..height {
+        parents += leaves.min(1 << h);
+    }
+    let (leaf_cost, hash_cost) = if L::TIER == TIER_STANDARD128 {
+        (if first { 6300 } else { 8200 }, 600)
+    } else {
+        (if first { 3150 } else { 4000 }, 325)
+    };
+    parents <= L::MERKLE_BUDGET && parents * hash_cost + just_opened * leaf_cost <= 1_260_000
 }
 
 #[inline(never)]
@@ -3452,18 +3871,14 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         while a_pos < count && done_fibers < L::INNER_FIBER_CHUNK {
             let fib = (rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * a_pos) as usize) >> 2;
             let mut full_fiber = [L::F::ZERO; 4];
-            let mut present = [false; 4];
-            while a_pos < count
-                && ((rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * a_pos) as usize) >> 2) == fib
-            {
-                let slot = (rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * a_pos) as usize) & 3;
-                full_fiber[slot] = L::F::read_le(scratch, L::SCR_ACTIVE_VAL + a_pos * L::F::BYTES);
-                present[slot] = true;
-                a_pos += 1;
-            }
-            for slot in 0..4 {
-                if !present[slot] {
-                    full_fiber[slot] = read_proof_elem::<L::F>(proof, &mut cur)?;
+            // The active indices are strictly increasing. Fill each slot
+            // once, choosing either the next known value or a proof word.
+            for (slot, v) in full_fiber.iter_mut().enumerate() {
+                if a_pos < count && rd_u32(scratch, L::SCR_ACTIVE_IDX + 4 * a_pos) as usize == (fib << 2) + slot {
+                    *v = L::F::read_le(scratch, L::SCR_ACTIVE_VAL + a_pos * L::F::BYTES);
+                    a_pos += 1;
+                } else {
+                    *v = read_proof_elem::<L::F>(proof, &mut cur)?;
                 }
             }
             wr_u32(scratch, L::SCR_MERKLE_IDX + 4 * next_count, fib as u32);
@@ -3478,8 +3893,11 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
             let tw_hi = dom_twiddle(params.d0(), step0 + 1, fib);
             let folded = L::F::pre_fold_pair(&pre_r1, u0, u1, tw_hi);
 
-            wr_u32(scratch, L::SCR_NEXT_IDX + 4 * next_count, fib as u32);
-            folded.write_le(scratch, L::SCR_NEXT_VAL + next_count * L::F::BYTES);
+            // Each completed fiber consumes at least one active slot.
+            // Its output can overwrite an already consumed input; the
+            // original suffix starts at a_pos on the next crank.
+            wr_u32(scratch, L::SCR_ACTIVE_IDX + 4 * next_count, fib as u32);
+            folded.write_le(scratch, L::SCR_ACTIVE_VAL + next_count * L::F::BYTES);
             next_count += 1;
             done_fibers += 1;
         }
@@ -3493,17 +3911,11 @@ fn crank_inner_tree<L: TierLayout, H: Keccak256Oracle>(
         if next_count == 0 {
             return Err(ERR_MERKLE_FAILED);
         }
-        // Bulk copies keep the resumable NEXT layout intact across cranks.
-        scratch.copy_within(L::SCR_NEXT_IDX..L::SCR_NEXT_IDX + 4 * next_count, L::SCR_ACTIVE_IDX);
-        scratch.copy_within(
-            L::SCR_NEXT_VAL..L::SCR_NEXT_VAL + L::F::BYTES * next_count,
-            L::SCR_ACTIVE_VAL,
-        );
         wr_u16(header, STAGE_ACTIVE_COUNT, next_count as u16);
         wr_u32(header, STAGE_ROW_CURSOR, 0);
         header[STAGE_MERKLE_LVL] = 0;
         wr_u16(header, STAGE_MERKLE_COUNT, next_count as u16);
-        if chunked {
+        if chunked && !full_climb_fits::<L>(next_count, height, done_fibers, false) {
             return Ok(());
         }
     }
@@ -3559,12 +3971,23 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
 
     let m = params.final_vars;
     let start_step = params.total_folds();
-    for k in 0..code_len {
-        let coeff = final_coeffs[bit_reverse(k >> (d_final - m), m)];
-        coeff.write_le(scratch, L::SCR_FINAL_A + k * L::F::BYTES);
+    // The first butterfly reads the same two coefficients at every
+    // address in its group. Start there directly instead of materializing
+    // a bit-reversed table with 8 or 16 identical copies of each value.
+    let half = 1 << (d_final - m);
+    for group in 0..n_final / 2 {
+        let even = final_coeffs[bit_reverse(2 * group, m)];
+        let odd = final_coeffs[bit_reverse(2 * group + 1, m)];
+        for j in 0..half {
+            let tw = dom_twiddle(params.d0(), start_step + m - 1, j);
+            let lo = even ^ odd.mul_twiddle(tw.0 as u32);
+            let off = L::SCR_FINAL_A + 2 * (group * half + j) * L::F::BYTES;
+            lo.write_le(scratch, off);
+            (lo ^ odd).write_le(scratch, off + L::F::BYTES);
+        }
     }
     let mut in_code = true;
-    for s in (0..m).rev() {
+    for s in (0..m - 1).rev() {
         let half_bits = d_final - s - 1;
         let half = 1usize << half_bits;
         let half_mask = half - 1;
@@ -3580,7 +4003,7 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
             let base = group * block;
             let tw = dom_twiddle(params.d0(), start_step + s, j);
             let o = L::F::read_le(scratch, src_off + (base + half + j) * L::F::BYTES);
-            let lo = L::F::read_le(scratch, src_off + (base + j) * L::F::BYTES) ^ o.mul_gf64(tw);
+            let lo = L::F::read_le(scratch, src_off + (base + j) * L::F::BYTES) ^ o.mul_twiddle(tw.0 as u32);
             lo.write_le(scratch, dst_off + (2 * p) * L::F::BYTES);
             (lo ^ o).write_le(scratch, dst_off + (2 * p + 1) * L::F::BYTES);
         }
@@ -3603,4 +4026,110 @@ fn crank_final_check<L: TierLayout>(vk: &VkView<'_>, stage: &mut [u8], proof_len
         }
     }
     Ok(())
+}
+
+#[test]
+fn public_horner_matches_ragged_and_shared_order() {
+    fn check<F: SlabExt>() {
+        let mut seed = 71u64;
+        let mut draw = || {
+            let mut bytes = [0; DIGEST48_BYTES];
+            for word in bytes.chunks_exact_mut(8) {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                word.copy_from_slice(&seed.to_le_bytes());
+            }
+            F::from_challenge_bytes(&bytes)
+        };
+        let mut table = [0u8; 64 * EXT5_BYTES];
+        let mut words = [0u8; 64 * EXT5_BYTES];
+        let tau: [F; 6] = core::array::from_fn(|_| draw());
+        fill_eq_in_scratch(&mut table, 0, &tau);
+        for i in 0..64 {
+            draw().write_le(&mut words, i * F::BYTES);
+        }
+        let eta = draw();
+        let beta = draw();
+        let rho: [F; 3] = core::array::from_fn(|_| draw());
+        for log in 0..=3 {
+            for mode in 0..3 {
+                let mut b = [0u8; 8 * (2 + 10 * 7)];
+                let mut pos = 0;
+                let mut bp = F::ONE;
+                let mut target = F::ZERO;
+                let mut weight = F::ZERO;
+                for inst in 0..1 << log {
+                    let n = if mode == 2 { inst } else { 6 };
+                    wr_u16(&mut b, pos, n as u16);
+                    pos += 2;
+                    let mut ep = F::ONE;
+                    for j in 0..n {
+                        let idx = if mode == 0 { j } else { j + inst };
+                        let val = if j == 0 {
+                            u64::MAX
+                        } else {
+                            seed.rotate_left((j * 7 + inst) as u32)
+                        };
+                        wr_u16(&mut b, pos, idx as u16);
+                        b[pos + 2..pos + 10].copy_from_slice(&val.to_le_bytes());
+                        target ^= bp * ep * mle_u64_from_scratch::<F>(val, &table, 0);
+                        weight ^= bp * ep * eq_at_index_f(&rho[..log], inst) * F::read_le(&words, idx * F::BYTES);
+                        pos += 10;
+                        ep *= eta;
+                    }
+                    bp *= beta;
+                }
+                assert_eq!(public_targets(&b[..pos], 1 << log, eta, beta, &table), target);
+                assert_eq!(public_weights(&b[..pos], &rho[..log], eta, beta, &words), weight);
+            }
+        }
+    }
+    check::<Ext3>();
+    check::<Ext5>();
+}
+
+#[test]
+fn slir_run_selectors_and_rotations_match_dense() {
+    let mut seed = 11u64;
+    let mut draw = || {
+        Ext3(core::array::from_fn(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        }))
+    };
+    let x: [Ext3; 6] = core::array::from_fn(|_| draw());
+    let y: [Ext3; 6] = core::array::from_fn(|_| draw());
+    let z: [Ext3; 10] = core::array::from_fn(|_| draw());
+    let mut t = [0u8; 512 * EXT3_BYTES];
+    rotation_kernel(&x, &y, &mut t);
+    for s in 0..64 {
+        let mut want = Ext3::ZERO;
+        for j in 0..64 {
+            want ^= eq_at_index_f(&x, j) * eq_at_index_f(&y, (j + s) % 64);
+        }
+        assert_eq!(Ext3::read_le(&t, s * EXT3_BYTES), want);
+    }
+    let mut small = [0u8; 256 * EXT3_BYTES];
+    let mut buf = [0u8; 1024 * EXT3_BYTES];
+    let mut cursor = 0;
+    while let Some(next) = fill_eq_resumable(
+        &mut buf,
+        0,
+        &z,
+        957,
+        (4, &mut small[RUN_HIGH * EXT3_BYTES..]),
+        cursor,
+        5,
+    ) {
+        cursor = next;
+    }
+    fill_eq_in_scratch(&mut t, RUN_I * EXT3_BYTES, &x[..3]);
+    fill_eq_in_scratch(&mut t, RUN_LO * EXT3_BYTES, &z[..4]);
+    run_selectors::<Ext3>(&mut t, &small, 61, 128, 128, 7, 0);
+    for i in 0..61 {
+        let mut want = Ext3::ZERO;
+        for k in 0..7 {
+            want ^= eq_at_index_f(&x[..3], k) * eq_at_index_f(&z, 128 + i + 128 * k);
+        }
+        assert_eq!(Ext3::read_le(&t, i * EXT3_BYTES), want);
+    }
 }

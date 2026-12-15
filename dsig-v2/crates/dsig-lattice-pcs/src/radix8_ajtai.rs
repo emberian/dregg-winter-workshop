@@ -368,48 +368,38 @@ pub fn negacyclic_add_sparse_ternary_q49(
     sparse_pos: &[bool],
 ) {
     debug_assert_eq!(sparse_indices.len(), sparse_pos.len());
-    let mut tmp = [0i64; DEG256];
-    let mut k = 0usize;
-    while k < DEG256 {
-        tmp[k] = acc[k] as i64;
-        k += 1;
-    }
-    let mut t = 0usize;
-    while t < sparse_indices.len() {
-        let shift = sparse_indices[t] as usize;
-        let is_pos = sparse_pos[t];
-        // Coefficients `0..shift` wrap around `X^256 = -1` (flipped sign).
-        // Coefficients `shift..256` do not wrap (original sign).
-        let mut c = 0usize;
-        while c < shift {
-            let v = rhs[c + DEG256 - shift] as i64;
-            if is_pos {
-                tmp[c] -= v;
-            } else {
-                tmp[c] += v;
+    // Split at X^256 once per rotation. The sign is constant across
+    // each piece, and 16 adjacent coefficients share loop control.
+    #[inline(never)]
+    fn update<const SUB: bool>(dst: &mut [u64], src: &[u64]) {
+        debug_assert_eq!(dst.len(), src.len());
+        let op = |x: u64, y: u64| if SUB { x.wrapping_sub(y) } else { x.wrapping_add(y) };
+        let (to, dst_rest) = dst.as_chunks_mut::<16>();
+        let (from, src_rest) = src.as_chunks::<16>();
+        for (d, s) in to.iter_mut().zip(from) {
+            for j in 0..16 {
+                d[j] = op(d[j], s[j]);
             }
-            c += 1;
         }
-        while c < DEG256 {
-            let v = rhs[c - shift] as i64;
-            if is_pos {
-                tmp[c] += v;
-            } else {
-                tmp[c] -= v;
-            }
-            c += 1;
+        for (d, &s) in dst_rest.iter_mut().zip(src_rest) {
+            *d = op(*d, s);
         }
-        t += 1;
     }
-    let q_i64 = Q49 as i64;
-    let mut out_i = 0usize;
-    while out_i < DEG256 {
-        let mut v = tmp[out_i] % q_i64;
-        if v < 0 {
-            v += q_i64;
+    for (&shift, &positive) in sparse_indices.iter().zip(sparse_pos) {
+        let (wrap, plain) = acc.split_at_mut(shift as usize);
+        let (low, high) = rhs.split_at(DEG256 - shift as usize);
+        if positive {
+            update::<true>(wrap, high);
+            update::<false>(plain, low);
+        } else {
+            update::<false>(wrap, high);
+            update::<true>(plain, low);
         }
-        acc[out_i] = v as u64;
-        out_i += 1;
+    }
+    for x in acc {
+        // Wrapped sums of at most 80 signed residues are exact as i64.
+        // Bias before unsigned reduction, avoiding a signed division.
+        *x = reduce_q49_u64(x.wrapping_add(80 * Q49));
     }
 }
 
@@ -441,24 +431,22 @@ pub fn unpack_ring256_q49(bytes: &[u8], out: &mut [u64; DEG256]) -> bool {
     if bytes.len() < RING256_Q49_BYTES {
         return false;
     }
-    let mut acc = 0u128;
-    let mut bits = 0u32;
-    let mut pos = 0usize;
-    let mut i = 0usize;
-    while i < DEG256 {
-        while bits < 49 {
-            acc |= (bytes[pos] as u128) << bits;
-            pos += 1;
-            bits += 8;
+    // Eight coefficients occupy exactly 49 bytes. Read each little-endian
+    // window in one load; the last ends exactly at the frame boundary.
+    for (chunk, dst) in bytes[..RING256_Q49_BYTES].as_chunks::<49>().0.iter()
+        .zip(out.as_chunks_mut::<8>().0)
+    {
+        let mut max = 0;
+        for i in 0..8 {
+            let at = (6 * i).min(41);
+            let v = (u64::from_le_bytes(chunk[at..at+8].try_into().unwrap())
+                >> (49 * i - 8 * at)) & Q49_MASK;
+            max = max.max(v);
+            dst[i] = v;
         }
-        let v = (acc as u64) & Q49_MASK;
-        if v >= Q49 {
+        if max >= Q49 {
             return false;
         }
-        out[i] = v;
-        acc >>= 49;
-        bits -= 49;
-        i += 1;
     }
     true
 }
@@ -562,27 +550,40 @@ impl Radix8AjtaiCrs {
 
     /// Deterministically derive `A` from `seed` and pre-slice `Rot(A)` into `L` balanced `i8` planes.
     pub fn setup(modulus: Radix8Modulus, kappa: usize, m_blocks: usize, seed: [u8; 32]) -> Self {
-        assert!(kappa > 0 && m_blocks > 0);
+        Self::from_rings(modulus, seed, Self::sample_ring_rows(modulus, kappa, m_blocks, seed))
+    }
+
+    /// Derive the same ring matrix without constructing rotated byte planes.
+    /// Useful for individual commitments and direct checks on the prover.
+    pub fn sample_ring_rows(
+        modulus: Radix8Modulus, kappa: usize, m_blocks: usize, seed: [u8; 32],
+    ) -> Vec<Vec<[u64; DEG256]>> {
+        let seeds = Self::row_seeds(seed, kappa);
+        par::map_range(kappa, 1, |r| Self::sample_row(modulus, m_blocks, seeds[r]).collect())
+    }
+
+    pub(crate) fn row_seeds(seed: [u8; 32], kappa: usize) -> Vec<[u8; 32]> {
+        assert!(kappa > 0);
+        let mut master = XofRng::from_seed(seed);
+        (0..kappa).map(|_| {
+            let mut row = [0; 32];
+            master.fill(&mut row);
+            row
+        }).collect()
+    }
+
+    /// The clear checkpoint verifier streams one polynomial at a time.
+    pub(crate) fn sample_row(
+        modulus: Radix8Modulus, m_blocks: usize, seed: [u8; 32],
+    ) -> impl Iterator<Item = [u64; DEG256]> {
+        assert!(m_blocks > 0);
         let q = modulus.q();
         let mask = match modulus {
             Radix8Modulus::Q45 => Q45_MASK,
             Radix8Modulus::Q49 => Q49_MASK,
         };
-        let mut master = XofRng::from_seed(seed);
-        let row_seeds: Vec<[u8; 32]> = (0..kappa)
-            .map(|_| {
-                let mut s = [0u8; 32];
-                master.fill(&mut s);
-                s
-            })
-            .collect();
-        let a_rings: Vec<Vec<[u64; DEG256]>> = par::map_range(kappa, 1, |r| {
-            let mut rrng = XofRng::from_seed(row_seeds[r]);
-            (0..m_blocks)
-                .map(|_| core::array::from_fn(|_| sample_mod_q(&mut rrng, q, mask)))
-                .collect()
-        });
-        Self::from_rings(modulus, seed, a_rings)
+        let mut rng = XofRng::from_seed(seed);
+        (0..m_blocks).map(move |_| core::array::from_fn(|_| sample_mod_q(&mut rng, q, mask)))
     }
 
     /// Build the pre-sliced `L x n_sis x k_dim` `i8` plane tensor from explicit `A` rings.

@@ -205,6 +205,34 @@ mod row;
 #[path = "vault.rs"]
 mod vault;
 
+// These phases cannot be written to or used as a verifying key. Start
+// hashing only after all source and lowered bytes have been checked.
+const VK_HASH_LEFT: u8 = 4;
+const VK_HASH_RIGHT: u8 = 5;
+
+fn seal_vk(head: &mut [u8], payload: &[u8]) {
+    use crate::keccak::{SBF_VK_SINGLE_HASH_LIMIT, sbf_vk_leaf, sbf_vk_root};
+    let h = SolKeccak256;
+    let digest = match head[VK_PHASE] {
+        VK_HASH_LEFT => {
+            head[VK_DIGEST..VK_PHASE].copy_from_slice(&sbf_vk_leaf(&h, payload, false));
+            head[VK_PHASE] = VK_HASH_RIGHT;
+            return;
+        }
+        VK_HASH_RIGHT => {
+            let left = head[VK_DIGEST..VK_PHASE].try_into().unwrap();
+            sbf_vk_root(&h, payload.len(), left, &sbf_vk_leaf(&h, payload, true))
+        }
+        _ if payload.len() > SBF_VK_SINGLE_HASH_LIMIT => {
+            head[VK_PHASE] = VK_HASH_LEFT;
+            return;
+        }
+        _ => h.keccak256(payload),
+    };
+    head[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
+    head[VK_PHASE] = PHASE_FROZEN;
+}
+
 pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> ProgramResult {
     let (&op, data) = ix.split_first().ok_or(BAD)?;
     #[cfg(feature = "row-verifier")]
@@ -292,7 +320,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             if &v[0..8] != VK_MAGIC || &v[VK_WRITER..VK_DIGEST] != writer.address().as_ref() {
                 return Err(STATE);
             }
-            if v[VK_PHASE] != PHASE_WRITING {
+            if !matches!(v[VK_PHASE], PHASE_WRITING | VK_HASH_LEFT | VK_HASH_RIGHT) {
                 return Err(ProgramError::Custom(ERR_FROZEN));
             }
             let total_len = rd_u32(&v, VK_TOTAL_LEN) as usize;
@@ -302,6 +330,10 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
             }
             let (head, payload) = v.split_at_mut(VK_HEADER_BYTES);
             let payload = &payload[..total_len];
+            if head[VK_PHASE] != PHASE_WRITING {
+                seal_vk(head, payload);
+                return Ok(());
+            }
             let checked = (rd_u32(head, VK_CHECKED_TERMS) & 0x00FF_FFFF) as usize;
             let bad = || ProgramError::Custom(ERR_INVALID_VK);
 
@@ -309,17 +341,22 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 // An `SLBC` payload's `SLIR` is checked against the canonical lowering of its
                 // `SLBC` bytes, `FREEZE_SLBC_TERM_CHUNK` flat-row terms per call. Until the VK is
                 // frozen, `VK_DIGEST[..4]` holds the byte offset of the next unchecked AND row.
-                let mut st = SlbcFreeze { rows_checked: checked, pos: rd_u32(head, VK_DIGEST) as usize };
+                let mut st = SlbcFreeze {
+                    rows_checked: checked,
+                    pos: rd_u32(head, VK_DIGEST) as usize,
+                    source_blocks: rd_u32(head, VK_DIGEST + 4) as usize,
+                    emitted_blocks: rd_u32(head, VK_DIGEST + 8) as usize,
+                };
                 let done = slbc_freeze_step(payload, &mut st, FREEZE_SLBC_TERM_CHUNK).map_err(|_| bad())?;
                 if !done {
                     head[VK_CHECKED_TERMS..VK_CHECKED_TERMS + 3]
                         .copy_from_slice(&(st.rows_checked as u32).to_le_bytes()[..3]);
                     wr_u32(head, VK_DIGEST, st.pos as u32);
+                    wr_u32(head, VK_DIGEST + 4, st.source_blocks as u32);
+                    wr_u32(head, VK_DIGEST + 8, st.emitted_blocks as u32);
                     return Ok(());
                 }
-                let digest = SolKeccak256.keccak256(payload);
-                head[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
-                head[VK_PHASE] = PHASE_FROZEN;
+                seal_vk(head, payload);
                 return Ok(());
             }
 
@@ -351,9 +388,7 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                     return Ok(());
                 }
             }
-            let digest = SolKeccak256.keccak256(payload);
-            head[VK_DIGEST..VK_PHASE].copy_from_slice(&digest);
-            head[VK_PHASE] = PHASE_FROZEN;
+            seal_vk(head, payload);
             Ok(())
         }
 
@@ -619,25 +654,11 @@ pub fn process(id: &Address, accounts: &mut [AccountView], ix: &[u8]) -> Program
                 return Err(STATE);
             }
             {
-                let mut s = stage.try_borrow_mut()?;
+                let s = stage.try_borrow()?;
                 if &s[0..8] != STAGE_MAGIC
                     || &s[STAGE_WRITER..STAGE_VK_KEY] != writer.address().as_ref()
                 {
                     return Err(STATE);
-                }
-                // Refuse abandoning a PikkuFold stage mid-Phase-4 accumulator mutation so a
-                // partial fold of `u_acc` / `cm_acc` rows can never be left uncommitted on `PKA1`.
-                if s[STAGE_KIND] == STAGE_KIND_PIKKUFOLD
-                    && s[STAGE_PHASE] == PHASE_VERIFYING
-                    && s.len() >= STAGE_PKF_PAYLOAD_OFF
-                {
-                    let scratch = PikkuFoldScratch::from_bytes_mut(
-                        &mut s[STAGE_STATE_OFF..STAGE_PKF_PAYLOAD_OFF],
-                    )
-                    .ok_or(STATE)?;
-                    if scratch.phase_done == 4 && scratch.trace_cursor > 0 {
-                        return Err(STATE);
-                    }
                 }
             }
             close_and_refund(stage, writer)
@@ -977,8 +998,7 @@ fn handle_verify_pkf_crank(
     let max_steps = max_steps_raw.max(1).min(8) as usize;
     let pka_addr: [u8; 32] = *pka.address().as_array();
     let mut p = pka.try_borrow_mut()?;
-    let pka_lock = p[PKA_OFF_RESERVED];
-    if pka_lock != 0 && pka_lock != 2 {
+    if p[PKA_OFF_RESERVED] != 0 {
         return Err(ProgramError::Custom(ERR_INVALID_VK));
     }
     let params = read_pka_params(&p).map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
@@ -1011,9 +1031,6 @@ fn handle_verify_pkf_crank(
         return Err(ProgramError::Custom(ERR_TIER_DOWNGRADE));
     }
     if phase == PHASE_WRITING {
-        if pka_lock != 0 {
-            return Err(STATE);
-        }
         let proof_tier_byte = s[STAGE_PKF_PAYLOAD_OFF + cm_bytes + 32 + 4];
         if let Some(pt) = SecurityTier::from_u8(proof_tier_byte) {
             if (pt as u8) < (params.tier as u8) {
@@ -1032,26 +1049,15 @@ fn handle_verify_pkf_crank(
     let proof = &payload[cm_bytes + 32..];
     let scratch = PikkuFoldScratch::from_bytes_mut(scratch_bytes).ok_or(STATE)?;
 
-    // Exclusive Phase-4 fold lock: while `PKA_OFF_RESERVED == 2`, only the stage already in
-    // Phase-4 (`phase_done == 4 && trace_cursor > 0`) may advance `PKA1`, and `OP_CLOSE_STAGE`
-    // refuses closing that stage until Phase 4 completes. Because `OP_VERIFY_PKF_CRANK` is
-    // permissionless, any party can finish the remaining Phase-4 rows to restore `PKA_OFF_RESERVED = 0`.
-    let mid_fold = scratch.phase_done == 4 && scratch.trace_cursor > 0;
-    if (pka_lock == 2) != mid_fold {
-        return Err(STATE);
-    }
-
+    // No pending state is stored in the accumulator. The final crank
+    // checks its snapshot, applies all rows and publishes atomically.
     for _ in 0..max_steps {
         let done = verify_fold_step_crank::<SolSha256>(&mut p, cm_fresh, bps2_bind, proof, scratch)
             .map_err(|e| ProgramError::Custom(map_pkf_err(e)))?;
         head[STAGE_CRANK_STEP] = scratch.phase_done;
         if done.is_some() {
-            p[PKA_OFF_RESERVED] = 0;
             finish_pkf_verified(&p, head, params.kappa as usize, bps2_bind);
             break;
-        }
-        if scratch.phase_done == 4 && scratch.trace_cursor > 0 {
-            p[PKA_OFF_RESERVED] = 2;
         }
     }
     Ok(())

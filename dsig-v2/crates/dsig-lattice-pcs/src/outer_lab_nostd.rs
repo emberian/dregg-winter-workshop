@@ -18,7 +18,8 @@ use dsig_field::fp::{Fp, P};
 use dsig_field::keccak::{DOMAIN_RNG, RATE, State, keccak_p12};
 use dsig_field::transcript::{Transcript, WordChannel};
 
-use crate::golomb_rice::{WIDE_MAX_BITS, unpack_l2_witness_into, unpack_wide_into};
+mod witness;
+use crate::golomb_rice::{WIDE_MAX_BITS, unpack_wide_into};
 use crate::ring71::{
     CHAL71_L2_SQ, CHAL71_STD128_L2_SQ, DEG71, NTT71_LEN, RING71_WIRE_BYTES, Ring71Coeff,
     SecurityTier, add_mul_deg2_acc, exact_decomp_params, fp_from_signed, mul_deg2_71,
@@ -76,13 +77,13 @@ pub const OLAB_STEP_FINAL_COMMIT: u8 = 13;
 pub const OLAB_STEP_DONE: u8 = 14;
 
 /// Default work chunks per crank tuned to stay comfortably under `1.4M CU` on Solana `SBPFv3`.
-pub const OLAB_LANE_INIT_CHUNK: usize = 16;
+pub const OLAB_LANE_INIT_CHUNK: usize = 19;
 pub const OLAB_JL_BLOCKS_E80: usize = 2;
 pub const OLAB_JL_BLOCKS_S128: usize = 1;
-pub const OLAB_FOLD_LANE_CHUNK: usize = 6;
-pub const OLAB_MAT_COL_CHUNK: usize = 5;
-pub const OLAB_DIGIT_INIT_CHUNK: usize = 5;
-pub const OLAB_FINAL_COL_CHUNK: usize = 10;
+pub const OLAB_FOLD_LANE_CHUNK: usize = 16;
+pub const OLAB_MAT_COL_CHUNK: usize = 16;
+pub const OLAB_DIGIT_INIT_CHUNK: usize = 32;
+pub const OLAB_FINAL_COL_CHUNK: usize = 16;
 
 /// Verification errors returned by the zero-alloc `Ring71 OuterLab` verifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -761,20 +762,24 @@ fn crt_reduce_raw(v: &[u64; NTT71_LEN], out: &mut [u64; DEG71]) {
     }
 }
 
-#[inline(never)]
-fn ntt_one_raw(out: &mut [u64; NTT71_LEN], ctmp: &mut [u64; DEG71]) {
-    *ctmp = [0; DEG71];
-    ctmp[0] = 1;
-    crt_forward_raw(ctmp, out);
+/// All operands here are canonical (wire decoding rejects noncanonical
+/// words). Even the largest multiply-add is <= P*(P-1) < 2^122.
+#[inline(always)]
+fn mul_add_raw(a: u64, b: u64, c: u64) -> u64 {
+    debug_assert!(a < P && b < P && c < P);
+    #[cfg(target_os = "solana")]
+    let product = ((crate::ring71::mul_high_limbs(a, b) as u128) << 64)
+        | a.wrapping_mul(b) as u128;
+    #[cfg(not(target_os = "solana"))]
+    let product = a as u128 * b as u128;
+    dsig_field::fp::reduce122(product + c as u128)
 }
 
 #[inline(never)]
 fn ntt_mul_raw(a: &[u64; NTT71_LEN], b: &[u64; NTT71_LEN], out: &mut [u64; NTT71_LEN]) {
     let mut s = 0usize;
     while s < NTT71_LEN {
-        let av = Fp::from_canonical(a[s]).unwrap();
-        let bv = Fp::from_canonical(b[s]).unwrap();
-        out[s] = (av * bv).value();
+        out[s] = mul_add_raw(a[s], b[s], 0);
         s += 1;
     }
 }
@@ -783,10 +788,7 @@ fn ntt_mul_raw(a: &[u64; NTT71_LEN], b: &[u64; NTT71_LEN], out: &mut [u64; NTT71
 fn ntt_mul_add_raw(acc: &mut [u64; NTT71_LEN], a: &[u64; NTT71_LEN], b: &[u64; NTT71_LEN]) {
     let mut s = 0usize;
     while s < NTT71_LEN {
-        let av = Fp::from_canonical(a[s]).unwrap();
-        let bv = Fp::from_canonical(b[s]).unwrap();
-        let cur = Fp::from_canonical(acc[s]).unwrap();
-        acc[s] = (cur + av * bv).value();
+        acc[s] = mul_add_raw(a[s], b[s], acc[s]);
         s += 1;
     }
 }
@@ -818,8 +820,7 @@ fn ntt_sub_raw(a: &[u64; NTT71_LEN], b: &[u64; NTT71_LEN], out: &mut [u64; NTT71
 fn ntt_neg_scale_raw(a: &[u64; NTT71_LEN], scale: Fp, out: &mut [u64; NTT71_LEN]) {
     let mut s = 0usize;
     while s < NTT71_LEN {
-        let av = Fp::from_canonical(a[s]).unwrap();
-        out[s] = ((Fp::ZERO - av) * scale).value();
+        out[s] = mul_add_raw(a[s], (Fp::ZERO - scale).value(), 0);
         s += 1;
     }
 }
@@ -887,41 +888,28 @@ fn take_ring_wire_checked<'a>(
 #[inline(never)]
 fn read_lane_raw(lane_bytes: &[u8], idx: usize, out: &mut [u64; NTT71_LEN]) {
     let base = idx * NTT71_LEN * 8;
-    let mut s = 0usize;
-    while s < NTT71_LEN {
-        let p = base + s * 8;
-        out[s] = u64::from_le_bytes([
-            lane_bytes[p], lane_bytes[p + 1], lane_bytes[p + 2], lane_bytes[p + 3],
-            lane_bytes[p + 4], lane_bytes[p + 5], lane_bytes[p + 6], lane_bytes[p + 7],
-        ]);
-        s += 1;
+    let lane = &lane_bytes[base..base + NTT71_LEN * 8];
+    for (w, &bytes) in out.iter_mut().zip(lane.as_chunks::<8>().0) {
+        *w = u64::from_le_bytes(bytes);
     }
 }
 
 #[inline(never)]
 fn write_lane_raw(lane_bytes: &mut [u8], idx: usize, val: &[u64; NTT71_LEN]) {
     let base = idx * NTT71_LEN * 8;
-    let mut s = 0usize;
-    while s < NTT71_LEN {
-        let p = base + s * 8;
-        lane_bytes[p..p + 8].copy_from_slice(&val[s].to_le_bytes());
-        s += 1;
+    let lane = &mut lane_bytes[base..base + NTT71_LEN * 8];
+    for (bytes, &w) in lane.as_chunks_mut::<8>().0.iter_mut().zip(val) {
+        *bytes = w.to_le_bytes();
     }
 }
 
 #[inline(never)]
 fn add_lane_raw(lane_bytes: &mut [u8], idx: usize, delta: &[u64; NTT71_LEN]) {
     let base = idx * NTT71_LEN * 8;
-    let mut s = 0usize;
-    while s < NTT71_LEN {
-        let p = base + s * 8;
-        let w = u64::from_le_bytes([
-            lane_bytes[p], lane_bytes[p + 1], lane_bytes[p + 2], lane_bytes[p + 3],
-            lane_bytes[p + 4], lane_bytes[p + 5], lane_bytes[p + 6], lane_bytes[p + 7],
-        ]);
-        let sum = Fp::from_canonical(w).unwrap() + Fp::from_canonical(delta[s]).unwrap();
-        lane_bytes[p..p + 8].copy_from_slice(&sum.value().to_le_bytes());
-        s += 1;
+    let lane = &mut lane_bytes[base..base + NTT71_LEN * 8];
+    for (bytes, &d) in lane.as_chunks_mut::<8>().0.iter_mut().zip(delta) {
+        let sum = u64::from_le_bytes(*bytes) + d;
+        *bytes = (if sum >= P { sum - P } else { sum }).to_le_bytes();
     }
 }
 
@@ -961,152 +949,89 @@ fn take_ring_wire_ntt_raw(
     Ok(())
 }
 
+/// Preserve the native transcript order but bound the number of 560-byte
+/// ring messages hashed per crank. The caller emits the prefix once.
 #[inline(never)]
-fn absorb_t_msg_from_proof(
+fn absorb_rings(
     tr: &mut Transcript,
-    rnd: usize,
-    rp: &OlabRoundPlanPod,
     proof: &[u8],
     cursor: &mut usize,
-) -> Result<(), OlabError> {
-    if rp.commit_t() {
-        let ro = rp.rank_o as usize;
-        tr.absorb_words(b"olab/u1-rnd", &[round_word(rnd, ro)]);
-        let mut r = 0usize;
-        while r < ro {
-            let wire = take_ring_wire_checked(proof, cursor)?;
-            tr.absorb_bytes(b"olab/u1", wire);
-            r += 1;
-        }
+    col: &mut u32,
+    label: &[u8],
+    count: usize,
+) -> Result<bool, OlabError> {
+    let end = count.min(*col as usize + 12);
+    while (*col as usize) < end {
+        tr.absorb_bytes(label, take_ring_wire_checked(proof, cursor)?);
+        *col += 1;
+    }
+    if end == count {
+        *col = 0;
+        Ok(true)
     } else {
-        let arity = rp.arity as usize;
-        let ra = rp.rank_a as usize;
-        tr.absorb_words(b"olab/t-rnd", &[round_word(rnd, arity)]);
-        let mut b = 0usize;
-        while b < arity {
-            let mut r = 0usize;
-            while r < ra {
-                let wire = take_ring_wire_checked(proof, cursor)?;
-                tr.absorb_bytes(b"olab/t", wire);
-                r += 1;
-            }
-            b += 1;
-        }
+        Ok(false)
     }
-    Ok(())
 }
 
+/// The h messages start with the nontrivial diagonal c_i²−1, then
+/// unordered pairs c_i c_j. Emit their degree <=138 evaluations in n0.
+/// Digit initialization only needs to scale this by a field element.
+/// Multiplication by another ring must first normalize the polynomial.
 #[inline(never)]
-fn absorb_h_msg_from_proof(
-    tr: &mut Transcript,
-    rnd: usize,
-    rp: &OlabRoundPlanPod,
-    proof: &[u8],
-    cursor: &mut usize,
-) -> Result<(), OlabError> {
-    if rp.commit_h() {
-        let ro = rp.rank_o as usize;
-        tr.absorb_words(b"olab/u2-rnd", &[round_word(rnd, ro)]);
-        let mut r = 0usize;
-        while r < ro {
-            let wire = take_ring_wire_checked(proof, cursor)?;
-            tr.absorb_bytes(b"olab/u2", wire);
-            r += 1;
-        }
-    } else {
-        let nh = rp.num_h();
-        tr.absorb_words(b"olab/h-rnd", &[round_word(rnd, nh)]);
-        let mut i = 0usize;
-        while i < nh {
-            let wire = take_ring_wire_checked(proof, cursor)?;
-            tr.absorb_bytes(b"olab/h", wire);
-            i += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Evaluate `rhs += sum_{a=1..arity} (c_a^2 - 1) h_{a,a} + sum_{0 <= a < b < arity} c_a c_b h_{a,b}`
-/// streaming `h` directly from `proof[h_off..]` using `scr` (`< 256 B` stack!).
-#[inline(never)]
-fn eval_folded_rhs_into(
-    rhs: &mut [u64; DEG71],
-    proof: &[u8],
-    mut h_off: usize,
-    cs: &[[u64; NTT71_LEN]; OLB_MAX_ARITY],
-    arity: usize,
-    scr: &mut OlabScratch,
-) -> Result<(), OlabError> {
-    ntt_one_raw(&mut scr.n3, &mut scr.c0);
-    scr.n0 = [0; NTT71_LEN];
-    let mut a = 1usize;
-    while a < arity {
-        ntt_mul_red_raw(&cs[a], &cs[a], &mut scr.n1, &mut scr.c0);
-        // `scr.n1 = cs[a]^2 - 1`
-        let mut s = 0usize;
-        while s < NTT71_LEN {
-            let av = Fp::from_canonical(scr.n1[s]).unwrap();
-            let ov = Fp::from_canonical(scr.n3[s]).unwrap();
-            scr.n1[s] = (av - ov).value();
-            s += 1;
-        }
-        take_ring_wire_ntt_raw(proof, &mut h_off, &mut scr.n2, &mut scr.c0)?;
-        ntt_mul_add_raw(&mut scr.n0, &scr.n1, &scr.n2);
-        a += 1;
-    }
-    let mut a2 = 0usize;
-    while a2 < arity {
-        let mut b = a2 + 1;
-        while b < arity {
-            if a2 == 0 {
-                scr.n1 = cs[b];
-            } else {
-                ntt_mul_red_raw(&cs[a2], &cs[b], &mut scr.n1, &mut scr.c0);
-            }
-            take_ring_wire_ntt_raw(proof, &mut h_off, &mut scr.n2, &mut scr.c0)?;
-            ntt_mul_add_raw(&mut scr.n0, &scr.n1, &scr.n2);
-            b += 1;
-        }
-        a2 += 1;
-    }
-    crt_reduce_raw(&scr.n0, &mut scr.c0);
-    coeff_add_assign_raw(rhs, &scr.c0);
-    Ok(())
-}
-
-#[inline(never)]
-fn neg_hc_into(
+fn h_coefficient(
     ring_idx: usize,
     arity: usize,
     cs: &[[u64; NTT71_LEN]; OLB_MAX_ARITY],
-    scale: Fp,
     scr: &mut OlabScratch,
 ) {
     if ring_idx < arity - 1 {
-        ntt_one_raw(&mut scr.n2, &mut scr.c0);
-        ntt_mul_red_raw(&cs[ring_idx + 1], &cs[ring_idx + 1], &mut scr.n0, &mut scr.c0);
-        ntt_sub_raw(&scr.n0, &scr.n2, &mut scr.n1);
-        ntt_neg_scale_raw(&scr.n1, scale, &mut scr.n0);
+        ntt_mul_raw(&cs[ring_idx + 1], &cs[ring_idx + 1], &mut scr.n1);
+        ntt_sub_raw(&scr.n1, &cs[0], &mut scr.n0);
         return;
     }
     let mut rem = ring_idx - (arity - 1);
-    let mut a = 0usize;
-    while a < arity {
+    for a in 0..arity {
         let cnt = arity - 1 - a;
         if rem < cnt {
             let b = a + 1 + rem;
             if a == 0 {
-                ntt_neg_scale_raw(&cs[b], scale, &mut scr.n0);
+                scr.n0 = cs[b];
             } else {
-                ntt_mul_red_raw(&cs[a], &cs[b], &mut scr.n1, &mut scr.c0);
-                ntt_neg_scale_raw(&scr.n1, scale, &mut scr.n0);
+                ntt_mul_raw(&cs[a], &cs[b], &mut scr.n0);
             }
             return;
         }
         rem -= cnt;
-        a += 1;
     }
-    scr.n0 = [0; NTT71_LEN];
+    unreachable!()
+}
+
+/// Sum up to six h products and preserve an unfinished sum in final_lhs.
+#[inline(never)]
+fn eval_folded_rhs(st: &mut OlabState, proof: &[u8]) -> Result<bool, OlabError> {
+    let rp = st.rounds[st.cur_round as usize];
+    let arity = rp.arity as usize;
+    let start = st.col_cursor as usize;
+    let end = rp.num_h().min(start + 6);
+    let mut off = st.round_h_off as usize + start * RING71_WIRE_BYTES;
+    for i in start..end {
+        h_coefficient(i, arity, &st.cs, &mut st.scr);
+        if !(arity - 1..2 * (arity - 1)).contains(&i) {
+            crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
+            crt_forward_raw(&st.scr.c0, &mut st.scr.n0);
+        }
+        take_ring_wire_ntt_raw(proof, &mut off, &mut st.scr.n1, &mut st.scr.c0)?;
+        ntt_mul_add_raw(&mut st.final_lhs, &st.scr.n0, &st.scr.n1);
+    }
+    if end < rp.num_h() {
+        st.col_cursor = end as u32;
+        return Ok(false);
+    }
+    crt_reduce_raw(&st.final_lhs, &mut st.scr.c0);
+    coeff_add_assign_raw(&mut st.rhs, &st.scr.c0);
+    st.final_lhs.fill(0);
+    st.col_cursor = 0;
+    Ok(true)
 }
 
 #[inline(never)]
@@ -1232,8 +1157,10 @@ fn step_round_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> 
     let mut cursor = st.proof_cursor as usize;
 
     if st.row_cursor == 0 {
-        st.round_t_off = cursor as u32;
-        if rnd == 0 {
+        if st.col_cursor == 0 {
+            st.round_t_off = cursor as u32;
+        }
+        if rnd == 0 && st.col_cursor == 0 {
             let mut plan_buf = [0u8; OLB_PLAN_BYTES_MAX];
             let plen = encode_plan_transcript_bytes(
                 tier,
@@ -1244,7 +1171,19 @@ fn step_round_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> 
             );
             tr.absorb_bytes(b"olab/plan", &plan_buf[..plen]);
         }
-        absorb_t_msg_from_proof(&mut tr, rnd, &rp, payload, &mut cursor)?;
+        let (prefix, label, n, count): (&[u8], &[u8], _, _) = if rp.commit_t() {
+            (b"olab/u1-rnd", b"olab/u1", rp.rank_o as usize, rp.rank_o as usize)
+        } else {
+            (b"olab/t-rnd", b"olab/t", rp.arity as usize, rp.arity as usize * rp.rank_a as usize)
+        };
+        if st.col_cursor == 0 {
+            tr.absorb_words(prefix, &[round_word(rnd, n)]);
+        }
+        if !absorb_rings(&mut tr, payload, &mut cursor, &mut st.col_cursor, label, count)? {
+            st.tr.save(&tr);
+            st.proof_cursor = cursor as u32;
+            return Ok(());
+        }
 
         let mut rep = 0usize;
         while rep < jl_reps {
@@ -1357,46 +1296,47 @@ fn step_round_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> 
     Ok(())
 }
 
+// The packed two-bit digit alphabet is +1, -1, 0, 0. Build the
+// four nontrivial sums once per pair. P is a valid representative of
+// zero here: the lazy bound below includes the endpoints.
+#[inline(always)]
+fn jl_nibble(a: u64, b: u64) -> [u64; 16] {
+    let plus = if a + b >= P { a + b - P } else { a + b };
+    let diff = if a < b { a + P - b } else { a - b };
+    [plus, P - diff, b, b, diff, P - plus, P - b, P - b,
+     a, P - a, 0, 0, a, P - a, 0, 0]
+}
+
 #[inline(never)]
 fn jl_build_nibble_lut(
     betas: &[[u64; OLB_JL_MAX_ROWS]; OLB_JL_COPIES],
     row0: usize,
-    lo_lut: &mut [[u64; OLB_JL_COPIES]; 16],
-    hi_lut: &mut [[u64; OLB_JL_COPIES]; 16],
+    lo: &mut [[u64; OLB_JL_COPIES]; 16],
+    hi: &mut [[u64; OLB_JL_COPIES]; 16],
 ) {
-    let mut c = 0usize;
-    while c < OLB_JL_COPIES {
-        let r0 = betas[c][row0];
-        let r1 = betas[c][row0 + 1];
-        let r2 = betas[c][row0 + 2];
-        let r3 = betas[c][row0 + 3];
-        let n0 = if r0 == 0 { 0 } else { P - r0 };
-        let n1 = if r1 == 0 { 0 } else { P - r1 };
-        let n2 = if r2 == 0 { 0 } else { P - r2 };
-        let n3 = if r3 == 0 { 0 } else { P - r3 };
-        let s0 = [r0, n0, 0, 0];
-        let s1 = [r1, n1, 0, 0];
-        let s2 = [r2, n2, 0, 0];
-        let s3 = [r3, n3, 0, 0];
-        let mut b1 = 0usize;
-        while b1 < 4 {
-            let v1 = s1[b1];
-            let v3 = s3[b1];
-            let mut b0 = 0usize;
-            while b0 < 4 {
-                let idx = b0 | (b1 << 2);
-                let mut a = s0[b0] + v1;
-                if a >= P { a -= P; }
-                let mut b = s2[b0] + v3;
-                if b >= P { b -= P; }
-                lo_lut[idx][c] = a;
-                hi_lut[idx][c] = b;
-                b0 += 1;
-            }
-            b1 += 1;
+    for c in 0..OLB_JL_COPIES {
+        let r = &betas[c][row0..row0 + 4];
+        let l = jl_nibble(r[0], r[1]);
+        let h = jl_nibble(r[2], r[3]);
+        for i in 0..16 {
+            lo[i][c] = l[i];
+            hi[i][c] = h[i];
         }
-        c += 1;
     }
+}
+
+// Fold the top three bits into the low 61. For u64 input this leaves
+// at most (2^61 - 1) + 7*(2^54 - 1) < 2P. Three quads add at most
+// six more P before the next fold, and 8P fits in u64.
+#[inline(always)]
+fn jl_fold(x: u64) -> u64 {
+    x - (x >> 61) * P
+}
+
+#[inline(always)]
+fn jl_canonical(x: u64) -> u64 {
+    let y = jl_fold(x);
+    if y < P { y } else { y - P }
 }
 
 #[inline(never)]
@@ -1434,12 +1374,25 @@ fn flush_jl_ring(
     add_lane_raw(lane_bytes, ring_idx, &scr.n0);
 }
 
-/// Number of `4`-row JL quads (`1` `keccak_p12` + `136` unrolled byte lookups) per crank.
-/// `64` = one full `256`-row JL rep of one `136`-coeff block (`~550k CU` on SBPFv3).
-const OLAB_JL_QUADS_PER_STEP: usize = 64;
-
+/// A full block also flushes at most two rings. Allow 80 quads
+/// across a single flush and 68 when both sides of a boundary finish.
 #[inline(never)]
 fn step_jl_combine(st: &mut OlabState, lane_bytes: &mut [u8]) {
+    let left = OLB_JL_QUADS * st.jl_reps as usize - st.row_cursor as usize;
+    jl_block(st, lane_bytes, 80);
+    if left < 80 && st.step == OLAB_STEP_JL_COMBINE {
+        let budget = if st.jl_reps == 1 && left + OLB_JL_QUADS <= 80 {
+            // Crossing two block ends would require four ring transforms.
+            if left > 4 { OLB_JL_QUADS - 1 } else { OLB_JL_QUADS }
+        } else {
+            80 - left
+        };
+        jl_block(st, lane_bytes, budget);
+    }
+}
+
+#[inline(never)]
+fn jl_block(st: &mut OlabState, lane_bytes: &mut [u8], budget: usize) {
     let rnd = st.cur_round as usize;
     let rp = st.rounds[rnd];
     let total_coeffs = (rp.arity as usize) * (rp.bw as usize) * DEG71;
@@ -1457,86 +1410,44 @@ fn step_jl_combine(st: &mut OlabState, lane_bytes: &mut [u8]) {
     let c_start = blk * OLB_JL_BLOCK_COEFFS;
     let n_coeffs = OLB_JL_BLOCK_COEFFS.min(total_coeffs - c_start);
 
-    // Borrow `st.work_rings` (`3,456` `u64`s):
-    // - `[0..n_coeffs*6]`: `(lo, hi)` `u64` pairs for `c in 0..3` (`<= 816` `u64`s)
-    // - `[816..816 + n_coeffs*3]`: fast overflow-free 3-quad `u64` sub-accumulators (`<= 408` `u64`s)
-    let acc_u64 = st.work_rings.as_mut_ptr() as *mut u64;
-    let sub_u64 = unsafe { acc_u64.add(OLB_JL_BLOCK_COEFFS * 6) };
-
     let q_start = st.row_cursor as usize;
-    let q_end = (q_start + OLAB_JL_QUADS_PER_STEP).min(total_quads);
+    let q_end = (q_start + budget).min(total_quads);
+    // No high limbs, sub-accumulator, or raw pointers. Each step begins
+    // and ends on a lazy reduction boundary, including the rep split.
+    let acc = &mut st.work_rings.as_flattened_mut()[..OLB_JL_BLOCK_COEFFS * 3];
     if q_start == 0 {
-        let mut z = 0usize;
-        while z < n_coeffs * 6 {
-            unsafe { *acc_u64.add(z) = 0; }
-            z += 1;
-        }
+        acc.fill(0);
     }
-
     let mut lo_lut = [[0u64; OLB_JL_COPIES]; 16];
     let mut hi_lut = [[0u64; OLB_JL_COPIES]; 16];
     let mut q = q_start;
     while q < q_end {
         let batch_end = (q + 3).min(q_end);
-        let mut zs = 0usize;
-        while zs < n_coeffs * 3 {
-            unsafe { *sub_u64.add(zs) = 0; }
-            zs += 1;
-        }
         while q < batch_end {
             let rep = q / OLB_JL_QUADS;
             let quad = q % OLB_JL_QUADS;
-            let seed = st.jl_seeds[rep];
             jl_build_nibble_lut(&st.betas, rep * OLB_JL_ROWS + 4 * quad, &mut lo_lut, &mut hi_lut);
             let mut ks: State = [0u64; 25];
-            ks[0] = seed[0];
-            ks[1] = seed[1];
-            ks[2] = seed[2];
-            ks[3] = seed[3];
+            ks[..4].copy_from_slice(&st.jl_seeds[rep]);
             ks[4] = (blk as u64) | ((quad as u64) << 32);
             ks[5] = DOMAIN_RNG as u64;
             ks[16] = 1u64 << 63;
             keccak_p12(&mut ks);
-
-            // Process 8 bytes per `u64` lane, unrolled across `c = 0, 1, 2` with zero carry branches
-            // (`3 quads * 2 * P = 6 * P < 2^64`).
-            let mut k = 0usize;
-            while k < n_coeffs {
-                let b = ((ks[k >> 3] >> ((k & 7) << 3)) & 0xFF) as usize;
-                let lo = &lo_lut[b & 15];
-                let hi = &hi_lut[b >> 4];
-                let sb = k * 3;
-                unsafe {
-                    *sub_u64.add(sb) += lo[0] + hi[0];
-                    *sub_u64.add(sb + 1) += lo[1] + hi[1];
-                    *sub_u64.add(sb + 2) += lo[2] + hi[2];
+            for (dst, word) in acc.as_chunks_mut::<24>().0.iter_mut().zip(&ks) {
+                for (triple, b) in dst.as_chunks_mut::<3>().0.iter_mut().zip(word.to_le_bytes()) {
+                    let lo = &lo_lut[(b & 15) as usize];
+                    let hi = &hi_lut[(b >> 4) as usize];
+                    triple[0] += lo[0] + hi[0];
+                    triple[1] += lo[1] + hi[1];
+                    triple[2] += lo[2] + hi[2];
                 }
-                k += 1;
             }
             q += 1;
         }
-        // Fold the 3-quad `u64` sub-accumulators into `(lo, hi)` `u128` pairs once every 3 quads.
-        let mut k = 0usize;
-        while k < n_coeffs {
-            let sb = k * 3;
-            let ab = k * 6;
-            unsafe {
-                let s0 = *sub_u64.add(sb);
-                let (n0, c0) = (*acc_u64.add(ab)).overflowing_add(s0);
-                *acc_u64.add(ab) = n0;
-                *acc_u64.add(ab + 1) += c0 as u64;
-
-                let s1 = *sub_u64.add(sb + 1);
-                let (n1, c1) = (*acc_u64.add(ab + 2)).overflowing_add(s1);
-                *acc_u64.add(ab + 2) = n1;
-                *acc_u64.add(ab + 3) += c1 as u64;
-
-                let s2 = *sub_u64.add(sb + 2);
-                let (n2, c2) = (*acc_u64.add(ab + 4)).overflowing_add(s2);
-                *acc_u64.add(ab + 4) = n2;
-                *acc_u64.add(ab + 5) += c2 as u64;
+        if q < total_quads {
+            for a in acc.iter_mut() {
+                *a = jl_fold(*a);
             }
-            k += 1;
         }
     }
 
@@ -1548,15 +1459,9 @@ fn step_jl_combine(st: &mut OlabState, lane_bytes: &mut [u8]) {
     // All `jl_reps * 64` quads for block `blk` finished: flush coefficients into `jl_ring_acc` / `lane`.
     let mut k = 0usize;
     while k < n_coeffs {
-        let base = k * 6;
         let ci = st.jl_coeff_in_ring as usize;
-        unsafe {
-            let v0 = (*acc_u64.add(base) as u128) | ((*acc_u64.add(base + 1) as u128) << 64);
-            let v1 = (*acc_u64.add(base + 2) as u128) | ((*acc_u64.add(base + 3) as u128) << 64);
-            let v2 = (*acc_u64.add(base + 4) as u128) | ((*acc_u64.add(base + 5) as u128) << 64);
-            st.jl_ring_acc[0][ci] = Fp::from_u128(v0).value();
-            st.jl_ring_acc[1][ci] = Fp::from_u128(v1).value();
-            st.jl_ring_acc[2][ci] = Fp::from_u128(v2).value();
+        for c in 0..OLB_JL_COPIES {
+            st.jl_ring_acc[c][ci] = jl_canonical(acc[3 * k + c]);
         }
         let next_ci = ci + 1;
         if next_ci == DEG71 {
@@ -1611,6 +1516,9 @@ fn sample_uniform71_ntt_raw(
     crt_forward_raw(ctmp, out_n);
 }
 
+/// Prepare one fold without requiring all messages, challenges or
+/// rank rows to fit one instruction. row_cursor selects the phase, and
+/// col_cursor advances within it. Only the first two phases draw coins.
 #[inline(never)]
 fn step_fold_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> {
     let tier = st.tier_enum().ok_or(OlabError::Shape)?;
@@ -1619,88 +1527,112 @@ fn step_fold_prep(st: &mut OlabState, payload: &[u8]) -> Result<(), OlabError> {
     let is_last = rnd + 1 == st.num_rounds as usize;
     let arity = rp.arity as usize;
     let ra = rp.rank_a as usize;
-    let mut tr = st.tr.load().ok_or(OlabError::Shape)?;
-    let mut cursor = st.proof_cursor as usize;
-
-    st.round_h_off = cursor as u32;
-    absorb_h_msg_from_proof(&mut tr, rnd, &rp, payload, &mut cursor)?;
-
-    if cursor >= payload.len() {
-        return Err(OlabError::Shape);
-    }
-    let fold_nonce = payload[cursor];
-    cursor += 1;
-    if fold_nonce >= tier.fold_max_trials() {
-        return Err(OlabError::Shape);
-    }
-    let mut fn_buf = [0u8; 5];
-    fn_buf[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
-    fn_buf[4] = fold_nonce;
-    tr.absorb_bytes(b"olab/fold-nonce", &fn_buf);
-
-    ntt_one_raw(&mut st.cs[0], &mut st.scr.c0);
-    let mut b = 1usize;
-    while b < arity {
-        sample_chal71_ntt_raw(&mut tr, rnd, b, tier, &mut st.cs[b], &mut st.scr.c0);
-        b += 1;
-    }
-
-    let mut r = 0usize;
-    while r < ra {
-        st.crs_master.fill(&mut st.row_seeds[r]);
-        r += 1;
-    }
-
-    if is_last {
-        if rp.commit_t() || rp.commit_h() {
+    // Small schedules fit the fused path; larger ones resume at boundaries.
+    let fused = arity == 2 && (is_last || (rp.commit_h() && rp.commit_t() && ra <= 6 && rp.rank_o <= 6));
+    if st.row_cursor == 0 {
+        let mut tr = st.tr.load().ok_or(OlabError::Shape)?;
+        let mut cursor = st.proof_cursor as usize;
+        let (prefix, label, count): (&[u8], &[u8], _) = if rp.commit_h() {
+            (b"olab/u2-rnd", b"olab/u2", rp.rank_o as usize)
+        } else {
+            (b"olab/h-rnd", b"olab/h", rp.num_h())
+        };
+        if st.col_cursor == 0 {
+            st.round_h_off = cursor as u32;
+            tr.absorb_words(prefix, &[round_word(rnd, count)]);
+        }
+        if !absorb_rings(&mut tr, payload, &mut cursor, &mut st.col_cursor, label, count)? {
+            st.tr.save(&tr);
+            st.proof_cursor = cursor as u32;
+            return Ok(());
+        }
+        let nonce = *payload.get(cursor).ok_or(OlabError::Shape)?;
+        if nonce >= tier.fold_max_trials() {
             return Err(OlabError::Shape);
         }
-        eval_folded_rhs_into(&mut st.rhs, payload, st.round_h_off as usize, &st.cs, arity, &mut st.scr)?;
-        st.final_lhs = [0; NTT71_LEN];
-    } else {
-        if !rp.commit_h() {
-            eval_folded_rhs_into(&mut st.rhs, payload, st.round_h_off as usize, &st.cs, arity, &mut st.scr)?;
+        let mut fn_buf = [0u8; 5];
+        fn_buf[..4].copy_from_slice(&(rnd as u32).to_le_bytes());
+        fn_buf[4] = nonce;
+        tr.absorb_bytes(b"olab/fold-nonce", &fn_buf);
+        st.tr.save(&tr);
+        st.proof_cursor = (cursor + 1) as u32;
+        st.cs[0].fill(1);
+        st.col_cursor = 1;
+        st.row_cursor = 1;
+        if !fused { return Ok(()); }
+    }
+    if st.row_cursor == 1 {
+        let mut tr = st.tr.load().ok_or(OlabError::Shape)?;
+        let start = st.col_cursor as usize;
+        let end = arity.min(start + 4);
+        for b in start..end {
+            sample_chal71_ntt_raw(&mut tr, rnd, b, tier, &mut st.cs[b], &mut st.scr.c0);
         }
-        sample_uniform71_ntt_raw(&mut tr, rnd, &mut st.alpha_base, &mut st.scr.c0);
-        st.alpha_cur = st.alpha_base;
-
-        let mut r2 = 0usize;
-        while r2 < ra {
+        if end < arity {
+            st.tr.save(&tr);
+            st.col_cursor = end as u32;
+            return Ok(());
+        }
+        for seed in &mut st.row_seeds[..ra] {
+            st.crs_master.fill(seed);
+        }
+        if !is_last {
+            sample_uniform71_ntt_raw(&mut tr, rnd, &mut st.alpha_base, &mut st.scr.c0);
+            st.alpha_cur = st.alpha_base;
+        }
+        st.tr.save(&tr);
+        st.final_lhs.fill(0);
+        st.col_cursor = 0;
+        st.row_cursor = 2;
+        if !fused { return Ok(()); }
+    }
+    if st.row_cursor == 2 {
+        if !rp.commit_h() && !eval_folded_rhs(st, payload)? {
+            return Ok(());
+        }
+        st.row_cursor = 3;
+        if !rp.commit_h() && !is_last { return Ok(()); }
+    }
+    if !is_last && st.row_cursor == 3 {
+        let start = st.col_cursor as usize;
+        let end = ra.min(start + 8);
+        for r in start..end {
             advance_alpha_pow_into(
                 &mut st.alpha_cur,
                 &st.alpha_base,
-                &mut st.work_rings[r2],
+                &mut st.work_rings[r],
                 &mut st.scr.n0,
                 &mut st.scr.c0,
             );
-            r2 += 1;
         }
-        if !rp.commit_t() {
-            let t_base = st.round_t_off as usize;
-            st.scr.n3 = [0; NTT71_LEN];
-            let mut r3 = 0usize;
-            while r3 < ra {
-                let mut o0 = t_base + r3 * RING71_WIRE_BYTES;
-                take_ring_wire_ntt_raw(payload, &mut o0, &mut st.scr.n0, &mut st.scr.c0)?;
-                let mut b2 = 1usize;
-                while b2 < arity {
-                    let mut ob = t_base + (b2 * ra + r3) * RING71_WIRE_BYTES;
-                    take_ring_wire_ntt_raw(payload, &mut ob, &mut st.scr.n1, &mut st.scr.c0)?;
-                    ntt_mul_add_raw(&mut st.scr.n0, &st.cs[b2], &st.scr.n1);
-                    b2 += 1;
-                }
-                crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
-                crt_forward_raw(&st.scr.c0, &mut st.scr.n1);
-                ntt_mul_add_raw(&mut st.scr.n3, &st.work_rings[r3], &st.scr.n1);
-                r3 += 1;
-            }
-            crt_reduce_raw(&st.scr.n3, &mut st.scr.c0);
-            coeff_add_assign_raw(&mut st.rhs, &st.scr.c0);
+        if end < ra {
+            st.col_cursor = end as u32;
+            return Ok(());
         }
+        st.col_cursor = 0;
+        st.row_cursor = 4;
+        if !rp.commit_t() { return Ok(()); }
     }
-
-    st.tr.save(&tr);
-    st.proof_cursor = cursor as u32;
+    if !is_last && !rp.commit_t() {
+        // Finish one row at a time. At most 16 ring messages are
+        // transformed and one intermediate polynomial normalized.
+        let r = st.col_cursor as usize;
+        let mut off = st.round_t_off as usize + r * RING71_WIRE_BYTES;
+        take_ring_wire_ntt_raw(payload, &mut off, &mut st.scr.n0, &mut st.scr.c0)?;
+        for b in 1..arity {
+            let mut ob = st.round_t_off as usize + (b * ra + r) * RING71_WIRE_BYTES;
+            take_ring_wire_ntt_raw(payload, &mut ob, &mut st.scr.n1, &mut st.scr.c0)?;
+            ntt_mul_add_raw(&mut st.scr.n0, &st.cs[b], &st.scr.n1);
+        }
+        crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
+        crt_forward_raw(&st.scr.c0, &mut st.scr.n1);
+        ntt_mul_add_raw(&mut st.final_lhs, &st.work_rings[r], &st.scr.n1);
+        st.col_cursor += 1;
+        if st.col_cursor < rp.rank_a { return Ok(()); }
+        crt_reduce_raw(&st.final_lhs, &mut st.scr.c0);
+        coeff_add_assign_raw(&mut st.rhs, &st.scr.c0);
+        st.final_lhs.fill(0);
+    }
     st.col_cursor = 0;
     st.row_cursor = 0;
     st.step = OLAB_STEP_FOLD_LANE;
@@ -1715,7 +1647,11 @@ fn step_fold_lane(st: &mut OlabState, lane_bytes: &mut [u8]) {
     let arity = rp.arity as usize;
     let bw = rp.bw as usize;
     let start = st.col_cursor as usize;
-    let end = (start + OLAB_FOLD_LANE_CHUNK).min(bw);
+    // The last round must normalize before multiplying by z. Earlier
+    // folds can share the final matrix row's reduction below.
+    let per_column = (if is_last { 78 } else { 0 }) + 18 * (arity - 1) + 4;
+    let chunk = OLAB_FOLD_LANE_CHUNK.min(1200 / per_column);
+    let end = (start + chunk).min(bw);
 
     let mut j = start;
     while j < end {
@@ -1726,9 +1662,11 @@ fn step_fold_lane(st: &mut OlabState, lane_bytes: &mut [u8]) {
             ntt_mul_add_raw(&mut st.scr.n0, &st.cs[b], &st.scr.n1);
             b += 1;
         }
-        crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
-        crt_forward_raw(&st.scr.c0, &mut st.scr.n1);
-        write_lane_raw(lane_bytes, j, &st.scr.n1);
+        if is_last {
+            crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
+            crt_forward_raw(&st.scr.c0, &mut st.scr.n0);
+        }
+        write_lane_raw(lane_bytes, j, &st.scr.n0);
         j += 1;
     }
 
@@ -1737,12 +1675,46 @@ fn step_fold_lane(st: &mut OlabState, lane_bytes: &mut [u8]) {
         st.col_cursor = 0;
         st.row_cursor = 0;
         if is_last {
+            st.scr.n2[..witness::WORDS].fill(0);
             st.step = OLAB_STEP_FINAL_UNPACK;
         } else {
             st.stream_rng.reset(&st.row_seeds[0]);
             st.step = OLAB_STEP_ACCUM_A;
         }
     }
+}
+
+/// The initial fold, t/h digit weights and all matrix contributions
+/// are *sums* of products of reduced degree-69 polynomials. The 144
+/// evaluation slots therefore determine the complete degree <=138
+/// polynomial until the next fold. Normalize once per output column,
+/// immediately after its last addition, before any further product.
+/// Intermediate cranks persist field elements in the same lane slots.
+#[inline(never)]
+fn accumulate_row(
+    st: &mut OlabState,
+    lanes: &mut [u8],
+    base: usize,
+    width: usize,
+    rank: usize,
+) -> usize {
+    let row = st.row_cursor as usize;
+    let last = row + 1 == rank;
+    let chunk = if last { 8 } else { OLAB_MAT_COL_CHUNK };
+    let start = st.col_cursor as usize;
+    let end = (start + chunk).min(width);
+    for j in start..end {
+        st.stream_rng.ring71_ntt_into(&mut st.scr.n0, &mut st.scr.c0);
+        read_lane_raw(lanes, base + j, &mut st.scr.n1);
+        ntt_mul_add_raw(&mut st.scr.n1, &st.work_rings[row], &st.scr.n0);
+        if last {
+            crt_reduce_raw(&st.scr.n1, &mut st.scr.c0);
+            crt_forward_raw(&st.scr.c0, &mut st.scr.n1);
+        }
+        write_lane_raw(lanes, base + j, &st.scr.n1);
+    }
+    st.col_cursor = end as u32;
+    end
 }
 
 #[inline(never)]
@@ -1752,18 +1724,7 @@ fn step_accum_a(st: &mut OlabState, lane_bytes: &mut [u8]) {
     let bw = rp.bw as usize;
     let ra = rp.rank_a as usize;
     let row = st.row_cursor as usize;
-    let start = st.col_cursor as usize;
-    let end = (start + OLAB_MAT_COL_CHUNK).min(bw);
-
-    let mut j = start;
-    while j < end {
-        st.stream_rng.ring71_ntt_into(&mut st.scr.n0, &mut st.scr.c0);
-        ntt_mul_red_raw(&st.work_rings[row], &st.scr.n0, &mut st.scr.n1, &mut st.scr.c0);
-        add_lane_raw(lane_bytes, j, &st.scr.n1);
-        j += 1;
-    }
-
-    st.col_cursor = end as u32;
+    let end = accumulate_row(st, lane_bytes, 0, bw, ra);
     if end == bw {
         let next_row = row + 1;
         st.col_cursor = 0;
@@ -1808,7 +1769,9 @@ fn step_init_bt(st: &mut OlabState, payload: &[u8], lane_bytes: &mut [u8]) -> Re
             if b == 0 {
                 ntt_neg_scale_raw(&st.work_rings[r], radix, &mut st.scr.n0);
             } else {
-                ntt_mul_red_raw(&st.cs[b], &st.work_rings[r], &mut st.scr.n1, &mut st.scr.c0);
+                if col == start || d == 0 {
+                    ntt_mul_raw(&st.cs[b], &st.work_rings[r], &mut st.scr.n1);
+                }
                 ntt_neg_scale_raw(&st.scr.n1, radix, &mut st.scr.n0);
             }
             write_lane_raw(lane_bytes, bw + col, &st.scr.n0);
@@ -1862,18 +1825,7 @@ fn step_accum_bt(st: &mut OlabState, lane_bytes: &mut [u8]) {
     let ro = rp.rank_o as usize;
     let len_t = rp.len_t_digits();
     let row = st.row_cursor as usize;
-    let start = st.col_cursor as usize;
-    let end = (start + OLAB_MAT_COL_CHUNK).min(len_t);
-
-    let mut col = start;
-    while col < end {
-        st.stream_rng.ring71_ntt_into(&mut st.scr.n0, &mut st.scr.c0);
-        ntt_mul_red_raw(&st.work_rings[row], &st.scr.n0, &mut st.scr.n1, &mut st.scr.c0);
-        add_lane_raw(lane_bytes, bw + col, &st.scr.n1);
-        col += 1;
-    }
-
-    st.col_cursor = end as u32;
+    let end = accumulate_row(st, lane_bytes, bw, len_t, ro);
     if end == len_t {
         let next_row = row + 1;
         st.col_cursor = 0;
@@ -1912,8 +1864,11 @@ fn step_init_bh(st: &mut OlabState, payload: &[u8], lane_bytes: &mut [u8]) -> Re
             let ring_idx = col / digits;
             let d = col % digits;
             let radix = Fp::new(1u64 << (dbits * d));
-            neg_hc_into(ring_idx, arity, &st.cs, radix, &mut st.scr);
-            write_lane_raw(lane_bytes, base_off + col, &st.scr.n0);
+            if col == start || d == 0 {
+                h_coefficient(ring_idx, arity, &st.cs, &mut st.scr);
+            }
+            ntt_neg_scale_raw(&st.scr.n0, radix, &mut st.scr.n1);
+            write_lane_raw(lane_bytes, base_off + col, &st.scr.n1);
             col += 1;
         }
         st.col_cursor = end as u32;
@@ -1963,18 +1918,7 @@ fn step_accum_bh(st: &mut OlabState, lane_bytes: &mut [u8]) {
     let ro = rp.rank_o as usize;
     let len_h = rp.len_h_digits();
     let row = st.row_cursor as usize;
-    let start = st.col_cursor as usize;
-    let end = (start + OLAB_MAT_COL_CHUNK).min(len_h);
-
-    let mut col = start;
-    while col < end {
-        st.stream_rng.ring71_ntt_into(&mut st.scr.n0, &mut st.scr.c0);
-        ntt_mul_red_raw(&st.work_rings[row], &st.scr.n0, &mut st.scr.n1, &mut st.scr.c0);
-        add_lane_raw(lane_bytes, base_off + col, &st.scr.n1);
-        col += 1;
-    }
-
-    st.col_cursor = end as u32;
+    let end = accumulate_row(st, lane_bytes, base_off, len_h, ro);
     if end == len_h {
         let next_row = row + 1;
         st.col_cursor = 0;
@@ -2004,17 +1948,8 @@ fn step_final_unpack(st: &mut OlabState, payload: &[u8], lane_bytes: &mut [u8]) 
     let z_slice: &mut [i64] = unsafe {
         core::slice::from_raw_parts_mut(lane_bytes.as_mut_ptr().add(z_off) as *mut i64, count)
     };
-    unpack_l2_witness_into(fw_bytes, z_slice).ok_or(OlabError::Shape)?;
-
-    let mut norm_sq = 0u128;
-    let mut i = 0usize;
-    while i < count {
-        let a = z_slice[i].unsigned_abs() as u128;
-        norm_sq = norm_sq.saturating_add(a.saturating_mul(a));
-        i += 1;
-    }
-    if norm_sq > rp.out_bound_sq() {
-        return Err(OlabError::FinalL2Bound);
+    if !witness::step(&mut st.scr.n2, fw_bytes, z_slice, rp.out_bound_sq())? {
+        return Ok(());
     }
     st.final_lhs = [0; NTT71_LEN];
     st.col_cursor = 0;
@@ -2034,15 +1969,9 @@ fn step_final_lhs(st: &mut OlabState, lane_bytes: &mut [u8]) -> Result<(), OlabE
     let mut j = start;
     while j < end {
         let p_base = z_off + j * DEG71 * 8;
-        let mut c = 0usize;
-        while c < DEG71 {
-            let p = p_base + c * 8;
-            let zv = i64::from_le_bytes([
-                lane_bytes[p], lane_bytes[p + 1], lane_bytes[p + 2], lane_bytes[p + 3],
-                lane_bytes[p + 4], lane_bytes[p + 5], lane_bytes[p + 6], lane_bytes[p + 7],
-            ]);
-            st.scr.c0[c] = fp_from_signed(zv).value();
-            c += 1;
+        let z = &lane_bytes[p_base..p_base + DEG71 * 8];
+        for (c, &bytes) in st.scr.c0.iter_mut().zip(z.as_chunks::<8>().0) {
+            *c = fp_from_signed(i64::from_le_bytes(bytes)).value();
         }
         crt_forward_raw(&st.scr.c0, &mut st.scr.n0);
         read_lane_raw(lane_bytes, j, &mut st.scr.n1);
@@ -2077,7 +2006,13 @@ fn step_final_commit(st: &mut OlabState, payload: &[u8], lane_bytes: &[u8]) -> R
     let ra = rp.rank_a as usize;
     let row = st.row_cursor as usize;
     let start = st.col_cursor as usize;
-    let end = (start + OLAB_FINAL_COL_CHUNK).min(bw);
+    // Reserve the end of a row for verifying its commitment.
+    let tail = (15usize.saturating_sub(arity)).max(1);
+    let end = if bw - start <= tail {
+        bw
+    } else {
+        (start + OLAB_FINAL_COL_CHUNK).min(bw - 1)
+    };
 
     let mut j = start;
     while j < end {
@@ -2089,7 +2024,6 @@ fn step_final_commit(st: &mut OlabState, payload: &[u8], lane_bytes: &[u8]) -> R
 
     st.col_cursor = end as u32;
     if end == bw {
-        crt_reduce_raw(&st.final_lhs, &mut st.scr.c1);
         let t_base = st.round_t_off as usize;
         let mut o0 = t_base + row * RING71_WIRE_BYTES;
         take_ring_wire_ntt_raw(payload, &mut o0, &mut st.scr.n0, &mut st.scr.c0)?;
@@ -2100,8 +2034,10 @@ fn step_final_commit(st: &mut OlabState, payload: &[u8], lane_bytes: &[u8]) -> R
             ntt_mul_add_raw(&mut st.scr.n0, &st.cs[b], &st.scr.n1);
             b += 1;
         }
-        crt_reduce_raw(&st.scr.n0, &mut st.scr.c0);
-        if st.scr.c1 != st.scr.c0 {
+        // Compare the difference after a single linear CRT reduction.
+        ntt_sub_raw(&st.scr.n0, &st.final_lhs, &mut st.scr.n1);
+        crt_reduce_raw(&st.scr.n1, &mut st.scr.c0);
+        if st.scr.c0 != [0; DEG71] {
             return Err(OlabError::AjtaiCommitment);
         }
         st.final_lhs = [0; NTT71_LEN];
@@ -2132,6 +2068,9 @@ pub fn olab_verify_crank_step(
     match st.step {
         OLAB_STEP_INIT => {
             step_init(st, expected_tier, payload, lane_bytes)?;
+            if st.n0 <= 16 {
+                step_init_lane(st, lane_bytes);
+            }
             Ok(false)
         }
         OLAB_STEP_INIT_LANE => {
@@ -2139,6 +2078,14 @@ pub fn olab_verify_crank_step(
             Ok(false)
         }
         OLAB_STEP_ROUND_PREP => {
+            if st.row_cursor == 1 {
+                // The projection is already absorbed. Fuse the beta
+                // traces while retaining a bounded final gamma pass.
+                step_round_prep(st, payload)?;
+                if st.jl_reps == 1 {
+                    step_round_prep(st, payload)?;
+                }
+            }
             step_round_prep(st, payload)?;
             Ok(false)
         }

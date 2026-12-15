@@ -56,6 +56,33 @@ pub trait Keccak256Oracle {
     }
 }
 
+/// The Solana Keccak syscall charges roughly half a CU per byte.
+/// Leave header/dispatch room under the 1.4M transaction ceiling. An
+/// oversized key is always frozen in two immutable halves, each at most
+/// 2 MiB for MAX_VK_BYTES. This policy is specific to Solana key accounts.
+pub const SBF_VK_SINGLE_HASH_LIMIT: usize = 2_790_000;
+
+pub fn sbf_vk_leaf(h: &impl Keccak256Oracle, payload: &[u8], right: bool) -> Digest {
+    let (lo, hi) = payload.split_at(payload.len() / 2);
+    h.keccak256_slices(&[
+        b"DRG/SBF/VK/LEAF/v1", &(payload.len() as u64).to_le_bytes(),
+        &[right as u8], if right { hi } else { lo },
+    ])
+}
+
+pub fn sbf_vk_root(h: &impl Keccak256Oracle, len: usize, left: &Digest, right: &Digest) -> Digest {
+    h.keccak256_slices(&[b"DRG/SBF/VK/ROOT/v1", &(len as u64).to_le_bytes(), left, right])
+}
+
+/// Digest to pin in the Solana pool, proof transcript, stage and receipt.
+/// EVM fixtures keep their existing flat Keccak digest even at large sizes.
+pub fn sbf_vk_digest(h: &impl Keccak256Oracle, payload: &[u8]) -> Digest {
+    if payload.len() <= SBF_VK_SINGLE_HASH_LIMIT {
+        return h.keccak256(payload);
+    }
+    sbf_vk_root(h, payload.len(), &sbf_vk_leaf(h, payload, false), &sbf_vk_leaf(h, payload, true))
+}
+
 /// Solana SBF native `sol_keccak256` syscall backend (`target_os = "solana"`).
 #[cfg(target_os = "solana")]
 #[derive(Clone, Copy, Debug, Default)]
@@ -351,4 +378,25 @@ mod tests {
         assert_eq!(d48, d48_split);
         assert_ne!(&d48[..32], &host_keccak256(&input)[..]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn sbf_vk_digest_binds_both_halves_and_length() {
+    extern crate std;
+    let h = HostKeccak256;
+    let mut p = std::vec![0u8; SBF_VK_SINGLE_HASH_LIMIT + 1];
+    let small = &p[..SBF_VK_SINGLE_HASH_LIMIT];
+    assert_eq!(sbf_vk_digest(&h, small), h.keccak256(small));
+    let left = sbf_vk_leaf(&h, &p, false);
+    let right = sbf_vk_leaf(&h, &p, true);
+    let root = sbf_vk_digest(&h, &p);
+    assert_eq!(root, sbf_vk_root(&h, p.len(), &left, &right));
+    assert_ne!(root, sbf_vk_root(&h, p.len(), &right, &left));
+    assert_ne!(root, sbf_vk_root(&h, p.len() - 1, &left, &right));
+    p[0] = 1;
+    assert_ne!(root, sbf_vk_digest(&h, &p));
+    p[0] = 0;
+    *p.last_mut().unwrap() = 1;
+    assert_ne!(root, sbf_vk_digest(&h, &p));
 }

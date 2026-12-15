@@ -470,6 +470,41 @@ mod host {
         }
     }
 
+    #[test]
+    fn plain_bank_freeze_resumes_after_empty_source_blocks() {
+        let mut blocks = vec![Blk {
+            count: 2,
+            idx_base: 0,
+            refs: vec![Affine(0, 1)],
+            and_rows: vec![[word(0), word(0), word(0)]],
+            reads: vec![],
+        }; 12];
+        blocks[0].count = 0;
+        blocks[4].and_rows.clear();
+        blocks[8].count = 0;
+        let mut circuit = Slbc { num_words: 2, blocks, ..Slbc::default() };
+        // Check both the all-block case and the transition from a
+        // multi-call flat region into the independent template bank.
+        for n in [0, 530] {
+            circuit.and_rows = vec![[word(0), word(0), word(0)]; n];
+            let (payload, _) = encode_slbc_vk_payload(&circuit.encode()).unwrap();
+            let run = |p: &[u8]| -> Res<SlbcFreeze> {
+                let mut st = SlbcFreeze::START;
+                for _ in 0..10 {
+                    if slbc_freeze_step(p, &mut st, FREEZE_SLBC_TERM_CHUNK)? {
+                        return Ok(st);
+                    }
+                }
+                panic!("freeze did not terminate");
+            };
+            let st = run(&payload).unwrap();
+            assert_eq!((st.rows_checked, st.source_blocks, st.emitted_blocks), (n, 12, 9));
+            let mut bad = payload.clone();
+            *bad.last_mut().unwrap() ^= 1;
+            assert!(run(&bad).is_err(), "late lowering mismatch must fail");
+        }
+    }
+
     /// GLM S-3: a block whose single template row is over the crank's per-step work budget would
     /// freeze and then never crank under 1.4M CU. The freeze refuses it; normal blocks still freeze
     /// and every row of them fits one sub-step.
