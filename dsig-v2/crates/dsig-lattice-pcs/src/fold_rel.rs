@@ -213,6 +213,19 @@ impl AkitaFoldPublic<'_> {
         tr_rings: &[Ring71Coeff; JL_COPIES],
         padded_len: usize,
     ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
+        self.aggregated_lane_inner(alpha, gammas, ws, tr_rings, padded_len, None)
+    }
+
+    pub(crate) fn aggregated_lane_inner(
+        &self,
+        alpha: &Ring71Ntt,
+        gammas: &[[Fp; 3]; JL_COPIES],
+        ws: &[Vec<Fp>; JL_COPIES],
+        tr_rings: &[Ring71Coeff; JL_COPIES],
+        padded_len: usize,
+        pending: Option<&mut crate::verifier::setup::Trace>,
+    ) -> (Vec<Ring71Ntt>, Ring71Coeff) {
+        let defer = pending.is_some();
         let p = self.params;
         let s = &p.shape;
         let gw = self.kind.limb_count();
@@ -301,16 +314,20 @@ impl AkitaFoldPublic<'_> {
             };
 
             if idx < len_z {
-                for r in 0..s.kappa_1 {
-                    add_prod(&p.a_ntt[r][idx], &w_a[r]);
+                if !defer {
+                    for r in 0..s.kappa_1 {
+                        add_prod(&p.a_ntt[r][idx], &w_a[r]);
+                    }
                 }
                 for si in 0..3 {
                     add_prod(&self.h_duals[si][idx], &w_h[si]);
                 }
             } else if idx < len_z + len_root {
                 let col = idx - len_z;
-                for r in 0..s.kappa_0 {
-                    add_prod(&p.b_ntt[r][col], &w_root[r]);
+                if !defer {
+                    for r in 0..s.kappa_0 {
+                        add_prod(&p.b_ntt[r][col], &w_root[r]);
+                    }
                 }
                 if col < len_gt {
                     let ring_idx = col / s.d_t;
@@ -320,8 +337,10 @@ impl AkitaFoldPublic<'_> {
                 }
             } else {
                 let col = idx - (len_z + len_root);
-                for r in 0..s.kappa_v {
-                    add_prod(&p.bv_ntt[r][col], &w_uv[r]);
+                if !defer {
+                    for r in 0..s.kappa_v {
+                        add_prod(&p.bv_ntt[r][col], &w_uv[r]);
+                    }
                 }
                 let ring_idx = col / s.d_v;
                 let d = col % s.d_v;
@@ -339,6 +358,9 @@ impl AkitaFoldPublic<'_> {
             coeff.to_ntt()
         });
 
+        if let Some(trace) = pending {
+            trace.initial = [w_a, w_root, w_uv];
+        }
         (lane, rhs)
     }
 }
