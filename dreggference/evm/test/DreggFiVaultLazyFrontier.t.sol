@@ -104,6 +104,53 @@ contract DreggFiVaultLazyFrontierTest is DreggFiLeanFixture {
         }
     }
 
+    function test_ImmediateDepositPublishesSnapshotAndIncludesPendingTail() public {
+        bytes32 owner = keccak256("owner");
+        bytes32 tag = keccak256("tag");
+        bytes24 salt = bytes24(keccak256("salt"));
+        (uint32 index, bytes32 cm, bytes32 root) = vault.depositEthAndCommit{value: 1 ether}(owner, tag, salt);
+        assertEq(index, 0);
+        assertEq(cm, DreggFiTypes.noteCommitment(bytes32(0), 1 ether, owner, tag, salt));
+        bytes32[] memory first = new bytes32[](1);
+        first[0] = cm;
+        assertEq(root, _levelRoot(first));
+        assertEq(vault.currentRoot(), root);
+        assertEq(vault.committedLeafCount(), 1);
+        assertTrue(vault.knownRoots(root));
+
+        // Cross a four-child carry and include two unrelated lazy deposits.
+        bytes32[] memory all = new bytes32[](4);
+        all[0] = cm;
+        all[1] = _deposit(1);
+        all[2] = _deposit(2);
+        assertEq(vault.committedLeafCount(), 1);
+        usdc.mint(address(this), 100e6);
+        usdc.approve(address(vault), 100e6);
+        (uint32 last, bytes32 tokenCm, bytes32 snapshot) =
+            vault.depositErc20AndCommit(address(usdc), 100e6, owner, tag, salt);
+        assertEq(last, 3);
+        bytes32 asset = DreggFiTypes.assetFromToken(address(usdc));
+        assertEq(tokenCm, DreggFiTypes.noteCommitment(asset, 100e6, owner, tag, salt));
+        all[3] = tokenCm;
+        assertEq(snapshot, _levelRoot(all));
+        assertEq(vault.currentRoot(), snapshot);
+        assertEq(vault.commitRoot(), snapshot);
+        assertEq(vault.committedLeafCount(), 4);
+        assertEq(vault.vaultLiability(asset), 100e6);
+        assertTrue(vault.knownRoots(snapshot));
+        assertTrue(vault.knownRoots(root));
+    }
+
+    function test_FailedImmediateDepositCannotPublishOtherPendingLeaves() public {
+        _deposit(1);
+        bytes32 oldRoot = vault.currentRoot();
+        vmt.expectRevert(IDreggFiVault.ZeroAmount.selector);
+        vault.depositEthAndCommit(bytes32(0), bytes32(0), bytes24(0));
+        assertEq(vault.committedLeafCount(), 0);
+        assertEq(vault.nextLeafIndex(), 1);
+        assertEq(vault.currentRoot(), oldRoot);
+    }
+
     /// @dev Batched commits: insert in uneven batches, commit once per batch.
     function test_BatchedCommitsMatchReference() public {
         uint256[6] memory batch = [uint256(3), 1, 12, 47, 2, 64];

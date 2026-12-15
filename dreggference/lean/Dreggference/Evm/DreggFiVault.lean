@@ -62,6 +62,11 @@ evm_fn vaultInitialize := {
   stop!;
 }
 
+def vFnIdxCommitRoot : Nat := 5
+
+def ethAndCommit := "depositEthAndCommit(bytes32,bytes32,bytes24)"
+def erc20AndCommit := "depositErc20AndCommit(address,uint128,bytes32,bytes32,bytes24)"
+
 /-- `depositEth(bytes32,bytes32,bytes24)` (`1e80585e`). -/
 evm_fn vaultDepositEth := {
   raw! vRequireInitialized;
@@ -81,6 +86,11 @@ evm_fn vaultDepositEth := {
   emit_event! "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
     [pushNat 0, leafIdx, cm]
     [eCallvalue];
+  when! eEq (getVar 0) (pushU32 (abiSelector32 ethAndCommit)) => {
+    let_sub! root := vFnIdxCommitRoot ();
+    tstore[pushNat vTSlotOuterMutex] := pushNat 0;
+    return_words! [leafIdx, cm, root];
+  }
   tstore[pushNat vTSlotOuterMutex] := pushNat 0;
   return_words! [leafIdx, cm];
 }
@@ -108,6 +118,11 @@ evm_fn vaultDepositErc20 := {
   emit_event! "ShieldedDeposit(bytes32,uint128,uint32,bytes32)"
     [token, leafIdx, cm]
     [received];
+  when! eEq (getVar 0) (pushU32 (abiSelector32 erc20AndCommit)) => {
+    let_sub! root := vFnIdxCommitRoot ();
+    tstore[pushNat vTSlotOuterMutex] := pushNat 0;
+    return_words! [leafIdx, cm, root];
+  }
   tstore[pushNat vTSlotOuterMutex] := pushNat 0;
   return_words! [leafIdx, cm];
 }
@@ -125,10 +140,7 @@ Writes `currentRoot`, the committed leaf count, and `knownRoots[root] = block.ti
 is new (so a root's snapshot time never moves), and emits
 `RootCommitted(uint64 indexed leafCount, bytes32 indexed root, uint64 timestamp)`. With nothing
 inserted since the last commit it only returns `currentRoot`. -/
-evm_fn vaultCommitRoot := {
-  raw! vRequireInitialized;
-  require_non_payable! "TransferFailed()";
-  require! eIsZero (eTload (pushNat vTSlotOuterMutex)) else revert "FlashLockAlreadyOpen()";
+def vFnCommitRoot : EvmFn := evm_subroutine "_commitRoot" {
   let_var n := sload[pushNat vSlotNextLeafIndex];
   let_var cur := sload[pushNat vSlotCurrentRoot];
   when! eNe n (eSload (pushNat vSlotCommittedLeafCount)) => {
@@ -169,7 +181,15 @@ evm_fn vaultCommitRoot := {
     }
     emit_event! "RootCommitted(uint64,bytes32,uint64)" [n, cur] [sload_map[vMapKnownRoots, cur]];
   }
-  return_words! [cur];
+  raw! setVar 47 cur;
+}
+
+evm_fn vaultCommitRoot := {
+  raw! vRequireInitialized;
+  require_non_payable! "TransferFailed()";
+  require! eIsZero (eTload (pushNat vTSlotOuterMutex)) else revert "FlashLockAlreadyOpen()";
+  let_sub! root := vFnIdxCommitRoot ();
+  return_words! [root];
 }
 
 /-- Compute `spendStatementsRoot` for `SpendParams` at calldata byte `4` (`320` B). -/
@@ -470,15 +490,22 @@ def vaultFlashSettleCoReceiptFill : EvmStmt :=
 
 /-- Single-source structured EVM program for `DreggFiVault`. -/
 def dreggFiVaultProg : EvmProg := {
-  fns := #[vFnInsertLeaf, vFnPullErc20Exact, vFnTransferAssetOut, vFnVerifyProofCall, vFnValidateCrossChainIntent]
+  fns := #[vFnInsertLeaf, vFnPullErc20Exact, vFnTransferAssetOut, vFnVerifyProofCall, vFnValidateCrossChainIntent,
+           vFnCommitRoot,
+           -- Terminal handlers shared by the lazy and immediate selectors. Both
+           -- return directly to the caller and use the entrypoint register bank.
+           { name := "depositEth", body := vaultDepositEth },
+           { name := "depositErc20", body := vaultDepositErc20 }]
   main := selectorDispatch ([
     ("flashSettleCoReceiptFill(bytes32,uint128)", vaultFlashSettleCoReceiptFill),
     ("flashBeginCoReceiptFill((bytes32,bytes32,(bytes32,bytes32,uint128,uint128,uint128,uint64,uint64,uint64,uint128,bytes32,bytes32,bytes32,bytes32),uint128,uint128,bytes32,bytes32),bytes,address,bytes)",
       vaultFlashBeginCoReceiptFill),
     ("spendPrivate((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32),bytes)",
       vaultSpendPrivate),
-    ("depositEth(bytes32,bytes32,bytes24)", vaultDepositEth),
-    ("depositErc20(address,uint128,bytes32,bytes32,bytes24)", vaultDepositErc20),
+    ("depositEth(bytes32,bytes32,bytes24)", .callFn 6),
+    ("depositErc20(address,uint128,bytes32,bytes32,bytes24)", .callFn 7),
+    (ethAndCommit, .callFn 6),
+    (erc20AndCommit, .callFn 7),
     ("commitRoot()", vaultCommitRoot),
     ("escrowCrossChainIntent((bytes32,bytes32,bytes32,bytes32,uint128,bytes32,uint128,bytes32,bytes32,bytes32,uint64,bytes32,bytes16,bytes32))",
       vaultEscrowCrossChainIntent),

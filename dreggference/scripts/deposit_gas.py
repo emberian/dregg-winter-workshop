@@ -2,7 +2,9 @@
 
 Run with Python 3 and Foundry after emitting DreggFiVault.bin. Includes intrinsic
 gas and calldata. The last leaf tests publication of a one-note tail at every
-batch size. Each published snapshot must agree with per-note publication.
+batch size. "direct" uses the immediate selector on the last deposit of each
+group. "separate" adds a commit transaction. "bundle" funds the entire group
+in one transaction. Each published snapshot must agree with per-note publication.
 """
 
 import hashlib
@@ -73,27 +75,33 @@ def bench(port, bundle_code, vault_code):
     init += "".join(map(word, [123, 456, 789, 1, 2, 3600]))
     deposit = selector("depositEth(bytes32,bytes32,bytes24)")
     commit = selector("commitRoot()")
+    immediate = selector("depositEthAndCommit(bytes32,bytes32,bytes24)")
     bundle = selector("bundle(address,(bytes32,bytes24,uint128)[])")
     getters = list(map(selector, ["nextLeafIndex()", "committedLeafCount()", "currentRoot()"]))
     roots = {}
 
     print("mode      size    first group    gas/leaf (leaves 64..127)    one-note tail")
-    for atomic in [True, False]:
+    for group, mode in enumerate(["direct", "bundle", "separate"]):
         for size in [1, 2, 4, 8, 16, 32, 64]:
-            vault = "0x" + f"{size + 64 * atomic:02x}" * 20
+            vault = "0x" + f"{size + 64 * group:02x}" * 20
             rpc("anvil_setCode", vault, vault_code)
             send(vault, init)
             costs = []
             for start in range(0, 129, size):
                 end = min(start + size, 129)
                 items = [item(n) for n in range(start, end)]
-                if atomic:
+                if mode == "bundle":
                     data = bundle + word(int(vault, 16)) + word(64) + word(len(items))
                     data += "".join(o + s + word(v) for o, s, v in items)
                     gas = send(helper, data, sum(v for _, _, v in items))
                 else:
-                    gas = sum(send(vault, deposit + o + word(0) + s, v) for o, s, v in items)
-                    gas += send(vault, commit)
+                    gas = 0
+                    for i, (owner, salt, value) in enumerate(items):
+                        publish = mode == "direct" and i == len(items) - 1
+                        fn = immediate if publish else deposit
+                        gas += send(vault, fn + owner + word(0) + salt, value)
+                    if mode == "separate":
+                        gas += send(vault, commit)
                 costs.append(gas)
                 nxt, count, root = (
                     int(rpc("eth_call", {"to": vault, "data": fn}, "latest"), 16)
@@ -101,7 +109,6 @@ def bench(port, bundle_code, vault_code):
                 )
                 if nxt != end or count != end or root != roots.setdefault(end, root):
                     raise RuntimeError(f"Snapshot mismatch after {end} deposits")
-            mode = "atomic" if atomic else "separate"
             steady = sum(costs[64 // size : -1]) / 64
             print(f"{mode:8} {size:5} {costs[0]:14} {steady:28.1f} {costs[-1]:16}")
 
