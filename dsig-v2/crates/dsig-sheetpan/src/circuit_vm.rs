@@ -86,6 +86,55 @@ fn const_bit_sum_vm(
     res
 }
 
+/// Pull a wide batch's wiring query through runs of word indices advancing
+/// in lockstep with row indices. One run contributes
+/// Σ_i eq(r_i, i) eq(ρ_w, i + δ), multiplied by the side and bit-shift
+/// factors. The extra high bit of the word index is zero on the row side.
+/// The source tape remains the ordinary validated flat WordSystem.
+fn wide_batch_weight(
+    vm: &mut EvalVmBuilder,
+    sys: &WordSystem,
+    rows: &[SlotId],
+    cols: &[SlotId],
+    r_j: &[SlotId],
+    rho_j: &[SlotId],
+    sides: [SlotId; 3],
+) -> SlotId {
+    let mut row_point = rows.to_vec();
+    row_point.resize(cols.len(), vm.zero());
+    let mut ranges = BTreeMap::<(u32, usize, isize), Vec<usize>>::new();
+    for i in 0..sys.num_rows() {
+        for side in 0..3 {
+            for term in sys.row_terms(i, side) {
+                let delta = term.word_index() as isize - i as isize;
+                ranges.entry((term.op, side, delta)).or_default().push(i);
+            }
+        }
+    }
+    let mut factors = BTreeMap::<(u32, usize), Vec<SlotId>>::new();
+    for ((op, side, delta), indices) in ranges {
+        let mut rest = indices.as_slice();
+        let accumulator = factors.entry((op, side)).or_default();
+        while let Some(&start) = rest.first() {
+            let mut count = 1;
+            while rest.get(count) == Some(&(start + count)) {
+                count += 1;
+            }
+            let column = start.checked_add_signed(delta).expect("validated word index");
+            accumulator.push(vm.eq_shifted_range(&row_point, cols, start, column, count));
+            rest = &rest[count..];
+        }
+    }
+    let mut a = Vec::with_capacity(factors.len());
+    let mut b = Vec::with_capacity(factors.len());
+    for ((op, side), ranges) in factors {
+        let shift = vm.shift_bilinear(ShiftOp::unpack(op).expect("validated shift"), r_j, rho_j);
+        a.push(vm.mul(shift, sides[side]));
+        b.push(vm.sum_xor(&ranges));
+    }
+    vm.dot(&a, &b)
+}
+
 /// Compile the complete parent verifier into one static [`EvalVmProgram`].
 #[allow(clippy::too_many_arguments)]
 pub fn compile_parent_verifier_vm(
@@ -166,20 +215,31 @@ pub fn try_compile_parent_verifier_vm(
         let g = slots.batch_gamma;
         let g2 = vm.square(g);
         let eq_r_j = vm.eq_table(r_j);
-        let eq_r_i = vm.eq_table(r_i);
+        // Dense row/column tables no longer fit typical applications
+        // beyond 256 rows. Smaller keys retain the original lowering.
+        let wide = r_i.len() > 8;
+        let eq_r_i = if wide { Vec::new() } else { vm.eq_table(r_i) };
         let mut const_terms_a = Vec::new();
         let mut const_terms_b = Vec::new();
         let mut batch_cbs_cache: HashMap<u64, SlotId> = HashMap::new();
-        for i in 0..batch_sys.num_rows() {
+        let mut i = 0;
+        while i < batch_sys.num_rows() {
+            let mut count = 1;
+            if wide {
+                while batch_sys.consts.get(i + count) == Some(&batch_sys.consts[i]) {
+                    count += 1;
+                }
+            }
             let [ca, cb, cc] = batch_sys.consts[i];
             let sa = const_bit_sum_vm(&mut vm, ca, r_j, &eq_r_j, &mut batch_cbs_cache);
             let sb = const_bit_sum_vm(&mut vm, cb, r_j, &eq_r_j, &mut batch_cbs_cache);
             let sc_v = const_bit_sum_vm(&mut vm, cc, r_j, &eq_r_j, &mut batch_cbs_cache);
             let row_c = vm.dot(&[vm.one(), g, g2], &[sa, sb, sc_v]);
             if row_c != vm.zero() {
-                const_terms_a.push(eq_r_i[i]);
+                const_terms_a.push(if wide { vm.eq_range_sum(r_i, i, count) } else { eq_r_i[i] });
                 const_terms_b.push(row_c);
             }
+            i += count;
         }
         let const_sum = vm.dot(&const_terms_a, &const_terms_b);
         let inner_target = vm.dot(&[vm.one(), g, g2, vm.one()], &[va, vb, vc, const_sum]);
@@ -188,35 +248,39 @@ pub fn try_compile_parent_verifier_vm(
         // `eval_step_weight` grouped by `(word_idx, op)`.
         let rho_step_j = &batch_rho_step[..6];
         let rho_step_w = &batch_rho_step[6..];
-        let eq_rho_w = vm.eq_table(rho_step_w);
         let side_g = [vm.one(), g, g2];
-        let mut op_sb_cache: HashMap<u32, SlotId> = HashMap::new();
-        let mut by_wop: BTreeMap<(usize, u32), Vec<SlotId>> = BTreeMap::new();
-        for i in 0..batch_sys.num_rows() {
-            for side in 0..3usize {
-                let c_row = vm.mul(eq_r_i[i], side_g[side]);
-                for &term in batch_sys.row_terms(i, side) {
-                    by_wop.entry((term.word_idx as usize, term.op)).or_default().push(c_row);
+        let w_rho = if wide {
+            wide_batch_weight(&mut vm, batch_sys, r_i, rho_step_w, r_j, rho_step_j, side_g)
+        } else {
+            let eq_rho_w = vm.eq_table(rho_step_w);
+            let mut op_sb_cache: HashMap<u32, SlotId> = HashMap::new();
+            let mut by_wop: BTreeMap<(usize, u32), Vec<SlotId>> = BTreeMap::new();
+            for i in 0..batch_sys.num_rows() {
+                for side in 0..3usize {
+                    let c_row = vm.mul(eq_r_i[i], side_g[side]);
+                    for &term in batch_sys.row_terms(i, side) {
+                        by_wop.entry((term.word_idx as usize, term.op)).or_default().push(c_row);
+                    }
                 }
             }
-        }
-        let mut wa = Vec::with_capacity(by_wop.len());
-        let mut wb = Vec::with_capacity(by_wop.len());
-        for ((w_idx, op_packed), coeffs) in by_wop {
-            let coeff = vm.sum_xor(&coeffs);
-            let sb = if let Some(&cached) = op_sb_cache.get(&op_packed) {
-                cached
-            } else {
-                let op = ShiftOp::unpack(op_packed).expect("valid batch op");
-                let v = vm.shift_bilinear(op, r_j, rho_step_j);
-                op_sb_cache.insert(op_packed, v);
-                v
-            };
-            let w_sb = vm.mul(eq_rho_w[w_idx], sb);
-            wa.push(coeff);
-            wb.push(w_sb);
-        }
-        let w_rho = vm.dot(&wa, &wb);
+            let mut wa = Vec::with_capacity(by_wop.len());
+            let mut wb = Vec::with_capacity(by_wop.len());
+            for ((w_idx, op_packed), coeffs) in by_wop {
+                let coeff = vm.sum_xor(&coeffs);
+                let sb = if let Some(&cached) = op_sb_cache.get(&op_packed) {
+                    cached
+                } else {
+                    let op = ShiftOp::unpack(op_packed).expect("valid batch op");
+                    let v = vm.shift_bilinear(op, r_j, rho_step_j);
+                    op_sb_cache.insert(op_packed, v);
+                    v
+                };
+                let w_sb = vm.mul(eq_rho_w[w_idx], sb);
+                wa.push(coeff);
+                wb.push(w_sb);
+            }
+            vm.dot(&wa, &wb)
+        };
         let exp_inner = vm.mul(w_rho, slots.batch_seg_val);
         vm.assert_eq_if_nz(SumcheckMap::deg2_final(sc.batch_inner, inner_rounds), exp_inner);
     }
@@ -2092,4 +2156,57 @@ fn parent_compiler_reports_first_exhausted_resource() {
         geom.fma2_banks.clear();
         geom.xor7_banks.clear();
     });
+}
+
+#[test]
+fn wide_wiring_matches_direct_terminal_query() {
+    use dsig_binfield::poly::eq_table;
+    use dsig_field::rng::SplitMix64;
+    use dsig_slab::word_ops::WordLin;
+
+    // Include disjoint runs, duplicate terms, both signs of delta, a
+    // column in the upper half, and an isolated irregular term.
+    let mut sys = WordSystem::new(1024);
+    for i in 0..512 {
+        let mut left = WordLin::shifted(i + 512, ShiftOp::Rotr64(41));
+        if i == 140 {
+            left.terms.extend([(23, ShiftOp::Id), (23, ShiftOp::Id), (1, ShiftOp::Sll(3))]);
+        }
+        let mid = if (30..99).contains(&i) || i >= 219 { WordLin::word(i - 27) } else { WordLin::zero() };
+        sys.push_lin(&left, &mid, &WordLin::word(i + 1));
+    }
+    let layout = Layout::new(&[("arena", 22)]).unwrap();
+    let seg = layout.id("arena").unwrap();
+    let mut vm = EvalVmBuilder::new(EvalVmGeometry::single_segment(
+        seg, 10, 8, 4, 16, 480, 496, 128, 624, 128, 752, 256, 0, 0, 7, 0,
+    ));
+    let slots: Vec<SlotId> = (0..34).collect();
+    let out = wide_batch_weight(
+        &mut vm, &sys, &slots[..9], &slots[9..19], &slots[19..25], &slots[25..31], [31, 32, 33],
+    ) as usize;
+    let program = vm.try_finish().unwrap();
+    let mut rng = SplitMix64::new(92);
+    for _ in 0..3 {
+        let mut table = vec![0u64; layout.words()];
+        let point: Vec<_> = (0..slots.len()).map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))).collect();
+        for (i, &v) in point.iter().enumerate() {
+            RowBinExtRegion::write_slot(&mut table[layout.word_range(seg)], 3, i >> 3, i & 7, v);
+        }
+        program.execute(&layout, &mut table);
+        let got = RowBinExtRegion::read_slot(&table[layout.word_range(seg)], 3, out >> 3, out & 7);
+        let rows = eq_table(&point[..9]);
+        let cols = eq_table(&point[9..19]);
+        let r = eq_table(&point[19..25]);
+        let rho = eq_table(&point[25..31]);
+        let mut direct = BinExt::ZERO;
+        for (i, er) in rows.iter().enumerate() {
+            for side in 0..3 {
+                for &term in sys.row_terms(i, side) {
+                    let shift = crate::structured::shift_bilinear(term.shift_op(), &r, &rho);
+                    direct ^= *er * cols[term.word_index()] * shift * point[31 + side];
+                }
+            }
+        }
+        assert_eq!(got, direct);
+    }
 }
