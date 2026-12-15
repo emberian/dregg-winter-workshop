@@ -37,6 +37,7 @@ mod prover;
 pub mod rmfe;
 mod sumcheck;
 mod verifier;
+pub mod wiring;
 pub mod zk;
 
 pub use dsig_binfield::zk_bitpcs::{ZkBitCommitment, ZkBitError, ZkBitParams, ZkBitProof};

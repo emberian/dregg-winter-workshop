@@ -1,17 +1,16 @@
 //! Binary-tower Keccak GKR verifier and committed PCS discharge verifier.
 
-use dsig_binfield::ext::dot;
 use dsig_binfield::pcs::{self, BinCommitment, BinPcsError, BinPcsParams};
 use dsig_binfield::poly::{eq_eval, eq_table, mle_eval};
 use dsig_binfield::{BinExt, BinTarget, BinTranscript};
 use dsig_field::keccak::RC;
 
-use crate::layer::{Claim, GkrAlgebra, Shape, iota_shift, layer_shape, verify_layer_deferred, verify_layer_with};
-use crate::layers::ChiGate;
-use crate::layout::{ROW_VARS, STATE_BITS, Variant};
+use crate::layer::{GkrAlgebra, Shape, layer_shape, mix_iota, verify_layer_deferred, verify_layer_with};
+use crate::wiring::{linear_sides, round_sides};
+use crate::layout::{ROW_VARS, Variant};
 use crate::proof::{GkrProof, bottom_rounds, boundary_len};
 use crate::prover::{
-    BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, first_claim, layer_rcs,
+    BatchCommitProof, LABEL_INPUT_ROUND, LABEL_INPUT_VALUES, bind_params, combine_halves, layer_rcs,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +95,35 @@ pub fn bind_and_draw_r0(
     Ok(transcript.challenge_exts(n))
 }
 
+/// Public row weights before and after a chi reduction. Neither case needs
+/// witness data or additional advice, including under the hiding algebra.
+enum Row {
+    Top([BinExt; ROW_VARS]),
+    Folded([BinExt; ROW_VARS], BinExt),
+}
+
+impl Row {
+    fn at(&self, u: &[BinExt; ROW_VARS]) -> BinExt {
+        match self {
+            Self::Top(j) => eq_prefix_1600(j, u),
+            Self::Folded(j, beta) => {
+                let [a, b, c] = linear_sides(j, u);
+                a ^ *beta * (b ^ *beta * c)
+            }
+        }
+    }
+
+    fn shift(&self, rc: u64) -> BinExt {
+        match self {
+            Self::Top(j) => top_iota_eval(j, rc),
+            Self::Folded(j, beta) => {
+                let [a, b, c] = round_sides(j, rc);
+                a ^ *beta * (b ^ *beta * c)
+            }
+        }
+    }
+}
+
 /// Verify a batch of `num_instances` permutations from a caller-bound initial `r0` point in an
 /// arbitrary [`GkrAlgebra`] `alg` (used by both transparent verification and
 /// `dsig_slab::hidden::Coprocessor` hiding mode).
@@ -130,23 +158,31 @@ pub fn verify_with_r0<A: GkrAlgebra>(
         claims.push(BoundaryClaim { table: Boundary::Output, point: r0.to_vec(), value: top_v[0].clone() });
     }
 
-    let mut claim_pub = first_claim(r0, shape, BinExt::ZERO);
+    let mut row = Row::Top(r0[..ROW_VARS].try_into().expect("row"));
+    let mut mu = eq_table(&r0[ROW_VARS..ROW_VARS + shape.pack_vars]);
+    let mut point = r0[ROW_VARS + shape.pack_vars..].to_vec();
     let mut claim_val = combine_halves_v(&top_v, r0[n - 1]);
     for (lp, l) in proof.layers.iter().zip((1..=variant.gkr_rounds()).rev()) {
-        claim_val = claim_val + A::V::from(iota_shift(&claim_pub, &layer_rcs(variant, l)));
-        let (next_pub, next_val) = verify_layer_with(shape, &claim_pub, claim_val, lp, alg, transcript).map_err(
+        let shift = mix_iota(&mu, &point, &layer_rcs(variant, l), |rc| row.shift(rc));
+        let (next_val, next_mu, next_point, rx, beta) = verify_layer_with(
+            shape, claim_val + A::V::from(shift), &mu, &point, lp, alg, transcript, |u| row.at(u),
+        ).map_err(
             |bad_product| {
                 if bad_product { GkrError::Product { layer: l } } else { GkrError::Layer { layer: l } }
             },
         )?;
-        claim_pub = next_pub;
+        row = Row::Folded(rx, beta);
+        mu = next_mu;
+        point = next_point;
         claim_val = next_val;
     }
 
     let (point, bel_v) = verify_inputs_with(
         shape,
         mixed,
-        &claim_pub,
+        &row,
+        &mu,
+        &point,
         claim_val,
         &proof.bottom,
         &proof.below,
@@ -265,37 +301,6 @@ fn top_iota_eval(r0_row: &[BinExt], rc: u64) -> BinExt {
     high0 * sum
 }
 
-/// Evaluate `[M_0~(r_j, r_u), M_1~(r_j, r_u), M_2~(r_j, r_u)]` directly for prover-side advice.
-fn eval_keccak_linear_sides(r_j: &[BinExt; ROW_VARS], r_u: &[BinExt; ROW_VARS]) -> [BinExt; 3] {
-    let ej = eq_table(r_j);
-    let eu = eq_table(r_u);
-    let [w0, w1, w2] = ChiGate::forward_linear_chi(&eu);
-    [
-        dot(&ej[..STATE_BITS], &w0[..STATE_BITS]),
-        dot(&ej[..STATE_BITS], &w1[..STATE_BITS]),
-        dot(&ej[..STATE_BITS], &w2[..STATE_BITS]),
-    ]
-}
-
-/// Evaluate `[sum_{z in RC[rc_idx]} M_m~(r_j, z)]_{m=0..3}` directly for prover-side advice.
-fn eval_keccak_iota_sides(r_j: &[BinExt; ROW_VARS], rc_idx: usize) -> [BinExt; 3] {
-    let rc = RC[rc_idx];
-    let mut rc_vec = [BinExt::ZERO; STATE_BITS];
-    let mut v = rc;
-    while v != 0 {
-        let z = v.trailing_zeros() as usize;
-        rc_vec[z] = BinExt::ONE;
-        v &= v - 1;
-    }
-    let ej = eq_table(r_j);
-    let [w0, w1, w2] = ChiGate::forward_linear_chi(&rc_vec);
-    [
-        dot(&ej[..STATE_BITS], &w0[..STATE_BITS]),
-        dot(&ej[..STATE_BITS], &w1[..STATE_BITS]),
-        dot(&ej[..STATE_BITS], &w2[..STATE_BITS]),
-    ]
-}
-
 /// Compute the honest [`KeccakDeferredAdvice`] for `proof` by running the GKR transcript once on
 /// the prover side.
 pub fn collect_deferred_advice(
@@ -362,10 +367,10 @@ pub fn collect_deferred_advice(
         } else {
             let (prev_rx, prev_beta) = prev.expect("previous layer");
             let rc_lo_idx = variant.rc_index(l);
-            let ilo = eval_keccak_iota_sides(&prev_rx, rc_lo_idx);
+            let ilo = round_sides(&prev_rx, RC[rc_lo_idx]);
             layer_iota.push(ilo);
             let per_seg = if mixed {
-                let ihi = eval_keccak_iota_sides(&prev_rx, 12 + rc_lo_idx);
+                let ihi = round_sides(&prev_rx, RC[12 + rc_lo_idx]);
                 layer_iota_hi.push(ihi);
                 let h = *point.last().expect("segment");
                 let a = ilo[0] ^ prev_beta * (ilo[1] ^ prev_beta * ilo[2]);
@@ -377,7 +382,7 @@ pub fn collect_deferred_advice(
             value ^= kappa_mu * per_seg;
             let mut lin_out = [BinExt::ZERO; 3];
             let (nv, nmu, npt, rx, beta) = verify_layer_deferred(shape, value, &mu, &point, lp, transcript, |rho_x| {
-                lin_out = eval_keccak_linear_sides(&prev_rx, rho_x);
+                lin_out = linear_sides(&prev_rx, rho_x);
                 lin_out[0] ^ prev_beta * (lin_out[1] ^ prev_beta * lin_out[2])
             })
             .map_err(|bad_p| if bad_p { GkrError::Product { layer: l } } else { GkrError::Layer { layer: l } })?;
@@ -403,7 +408,7 @@ pub fn collect_deferred_advice(
     transcript.absorb_ext(LABEL_INPUT_VALUES, &proof.below);
     let h = if mixed { *point.last().expect("segment") } else { BinExt::ONE };
     let rho_row: [BinExt; ROW_VARS] = rho[..ROW_VARS].try_into().expect("ROW_VARS");
-    let input_linear = eval_keccak_linear_sides(&prev_rx, &rho_row);
+    let input_linear = linear_sides(&prev_rx, &rho_row);
     let w_at = input_linear[0] ^ prev_beta * (input_linear[1] ^ prev_beta * input_linear[2]);
     let mu_at = mle_eval(&mu, &rho[ROW_VARS..]);
     if value != w_at * mu_at * combine_halves(&proof.below, h) {
@@ -560,26 +565,36 @@ pub fn verify_deferred(
 fn verify_inputs_with<A: GkrAlgebra>(
     shape: Shape,
     mixed: bool,
-    claim_pub: &Claim,
+    row: &Row,
+    mu: &[BinExt],
+    point: &[BinExt],
     mut value: A::V,
     rounds: &[BinExt],
     below: &[BinExt],
     alg: &mut A,
     t: &mut BinTranscript,
 ) -> Result<(Vec<BinExt>, Vec<A::V>), GkrError> {
-    let rest = if mixed { &claim_pub.point[..shape.y_vars - 1] } else { &claim_pub.point[..] };
+    let rest = if mixed { &point[..shape.y_vars - 1] } else { point };
     let mut rho = Vec::with_capacity(rounds.len() / 2);
+    // As in verify_layer_with, collect the messages before applying
+    // suffix products, here for v' = x v + c0 + (x+x²)c2.
+    let mut messages = Vec::with_capacity(rounds.len() / 2);
     for c in rounds.chunks_exact(2) {
-        let cv = alg.recv(t, LABEL_INPUT_ROUND, c);
-        let x = t.challenge_ext();
-        let c1 = value + cv[1].clone();
-        value = cv[0].clone() + c1 * x + cv[1].clone() * (x * x);
-        rho.push(x);
+        messages.push(alg.recv(t, LABEL_INPUT_ROUND, c));
+        rho.push(t.challenge_ext());
     }
+    let mut scale = BinExt::ONE;
+    let mut acc = A::V::from(BinExt::ZERO);
+    for (&x, cv) in rho.iter().zip(messages).rev() {
+        let sx = scale * x;
+        acc = acc + cv[0].clone() * scale + cv[1].clone() * (sx ^ sx * x);
+        scale = sx;
+    }
+    value = value * scale + acc;
     let bel_v = alg.recv(t, LABEL_INPUT_VALUES, below);
-    let h = if mixed { *claim_pub.point.last().expect("segment") } else { BinExt::ONE };
-    let w_at = dot(&claim_pub.weights, &eq_table(&rho[..ROW_VARS])[..STATE_BITS]);
-    let mu_at = mle_eval(&claim_pub.mu, &rho[ROW_VARS..]);
+    let h = if mixed { *point.last().expect("segment") } else { BinExt::ONE };
+    let w_at = row.at(rho[..ROW_VARS].try_into().expect("row"));
+    let mu_at = mle_eval(mu, &rho[ROW_VARS..]);
     if !alg.zero(value + combine_halves_v(&bel_v, h) * (w_at * mu_at)) {
         return Err(GkrError::Input);
     }
