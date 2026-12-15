@@ -6076,10 +6076,55 @@ impl<'m> StapledReplayModel<'m> {
     }
 }
 
-/// Feeds a bundle's proved projection outputs into the portable forward pass in place of
-/// matmuls, after checking that each proved input is exactly the activation the replay derived.
+/// Open replay transport. Same payload codec as DRGSTPL1, with all x vectors empty.
+/// The magic distinguishes it from a self-contained projection proof.
+pub const STAPLED_REPLAY_MAGIC: &[u8; 8] = b"DRGRPLY1";
+
+impl StapledInferenceBundle {
+    /// Consume a full bundle, retaining the input commitments, proofs and public outputs.
+    /// Only [`StapledReplayVerifier::verify_next_replay_bytes`] can verify this transport.
+    pub fn into_replay_bytes(mut self) -> Vec<u8> {
+        for rec in &mut self.projections {
+            rec.proof.x_vec = Vec::new();
+        }
+        let mut bytes = self.to_bytes();
+        bytes[..8].copy_from_slice(STAPLED_REPLAY_MAGIC);
+        bytes
+    }
+
+    fn decode_replay_bytes(mut bytes: Vec<u8>) -> Result<Self, StapledBundleError> {
+        if !bytes.starts_with(STAPLED_REPLAY_MAGIC) {
+            return Err(StapledBundleError::BadMagicOrVersion);
+        }
+        bytes[..8].copy_from_slice(STAPLED_BUNDLE_MAGIC);
+        let bundle = Self::from_bytes(&bytes)?;
+        if bundle.projections.iter().any(|rec| !rec.proof.x_vec.is_empty()) {
+            return Err(StapledBundleError::MalformedWire(
+                "DRGRPLY1 must omit every projection input".into(),
+            ));
+        }
+        Ok(bundle)
+    }
+}
+
+enum ReplayBundle<'b> {
+    Full(&'b StapledInferenceBundle),
+    Reconstruct(&'b mut StapledInferenceBundle),
+}
+
+impl ReplayBundle<'_> {
+    fn bundle(&self) -> &StapledInferenceBundle {
+        match self {
+            Self::Full(b) => b,
+            Self::Reconstruct(b) => b,
+        }
+    }
+}
+
+/// Feed projection outputs into the portable pass. Full bundles already passed sumcheck.
+/// Compact bundles receive the derived inputs here and must pass sumcheck before release.
 struct StapledReplayBackend<'b> {
-    records: &'b [StapledProjectionRecord],
+    source: ReplayBundle<'b>,
     act_bits: u8,
     next: usize,
     last_logit_scale_bits: u32,
@@ -6098,11 +6143,12 @@ impl BonsaiProjectionBackend for StapledReplayBackend<'_> {
     ) -> Result<Vec<f32>, InferenceError> {
         use bonsai_model::four_russians_sumcheck::{fp_from_i64, fp_to_centered_i64};
         let idx = self.next;
-        let rec = self.records.get(idx).ok_or_else(|| {
+        let records = &self.source.bundle().projections;
+        let rec = records.get(idx).ok_or_else(|| {
             engine_err(format!(
                 "model executes projection {idx} ('{}') but the bundle proves only {}",
                 weight.name,
-                self.records.len()
+                records.len()
             ))
         })?;
         let p = &rec.proof;
@@ -6113,12 +6159,12 @@ impl BonsaiProjectionBackend for StapledReplayBackend<'_> {
             )));
         }
         let qa = quantize_activations_absmax(x_rot, rows, weight.k, self.act_bits)?;
-        let same_input = p.x_vec.len() == qa.data.len()
-            && p.x_vec
-                .iter()
-                .zip(qa.data.iter())
-                .all(|(&proved, &replayed)| proved == fp_from_i64(i64::from(replayed)));
-        if !same_input {
+        // Compact replay reads y before sumcheck. Bound all accesses by the local model.
+        if rows.checked_mul(weight.n) != Some(p.y_vec.len()) {
+            return Err(engine_err(format!("projection {idx}: wrong output length")));
+        }
+        let derived = qa.data.iter().map(|&v| fp_from_i64(i64::from(v)));
+        if matches!(self.source, ReplayBundle::Full(_)) && !p.x_vec.iter().copied().eq(derived.clone()) {
             return Err(engine_err(format!(
                 "projection {idx} ('{}'): proved input is not the activation the model computes",
                 weight.name
@@ -6132,6 +6178,9 @@ impl BonsaiProjectionBackend for StapledReplayBackend<'_> {
             weight.n,
             p.weight_opening.scale_opening.is_some(),
         );
+        if let ReplayBundle::Reconstruct(bundle) = &mut self.source {
+            bundle.projections[idx].proof.x_vec = derived.collect();
+        }
         self.next += 1;
         self.last_logit_scale_bits = scale_bits;
         Ok(out)
@@ -6204,6 +6253,44 @@ impl<'a> StapledReplayVerifier<'a> {
         step_index: u64,
         temperature_q16: u32,
     ) -> Result<StapledVerdict, StapledBundleError> {
+        self.verify_replaying(
+            ReplayBundle::Full(bundle),
+            client_nonce,
+            server_commit,
+            step_index,
+            temperature_q16,
+        )
+    }
+
+    /// Verify a DRGRPLY1 bundle in one portable pass, deriving every x from local state
+    /// and the supplied y values. Those outputs remain provisional until *all* the
+    /// original projection, draw and scale checks succeed. Discard the verifier on failure.
+    pub fn verify_next_replay_bytes(
+        &mut self,
+        bytes: Vec<u8>,
+        client_nonce: [u8; 32],
+        server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        step_index: u64,
+        temperature_q16: u32,
+    ) -> Result<StapledVerdict, StapledBundleError> {
+        let mut bundle = StapledInferenceBundle::decode_replay_bytes(bytes)?;
+        self.verify_replaying(
+            ReplayBundle::Reconstruct(&mut bundle),
+            client_nonce,
+            server_commit,
+            step_index,
+            temperature_q16,
+        )
+    }
+
+    fn verify_replaying(
+        &mut self,
+        source: ReplayBundle<'_>,
+        client_nonce: [u8; 32],
+        server_commit: bonsai_model::four_russians_sumcheck::VrfServerCommitment,
+        step_index: u64,
+        temperature_q16: u32,
+    ) -> Result<StapledVerdict, StapledBundleError> {
         if self.poisoned {
             return Err(StapledBundleError::ReplayMismatch(
                 "an earlier step failed replay; the forward state is no longer usable".into(),
@@ -6218,12 +6305,18 @@ impl<'a> StapledReplayVerifier<'a> {
             chain: self.chain,
             projection_count: Some(self.committed.projection_count),
         };
-        let verdict = verify_stapled_spot_check(bundle, &exp, Some(&self.committed.scale_tables))?;
+        let verify = |bundle: &StapledInferenceBundle| {
+            verify_stapled_spot_check(bundle, &exp, Some(&self.committed.scale_tables))
+        };
+        let preverified = match &source {
+            ReplayBundle::Full(bundle) => Some(verify(bundle)?),
+            ReplayBundle::Reconstruct(_) => None,
+        };
 
         // The replay mutates the KV/recurrent state; only a complete match clears this.
         self.poisoned = true;
         let mut replay = StapledReplayBackend {
-            records: &bundle.projections,
+            source,
             act_bits: self.act_bits,
             next: 0,
             last_logit_scale_bits: 0,
@@ -6238,6 +6331,7 @@ impl<'a> StapledReplayVerifier<'a> {
             None,
         )
         .map_err(|e| StapledBundleError::ReplayMismatch(e.to_string()))?;
+        let bundle = replay.source.bundle();
         if replay.next != bundle.projections.len() {
             return Err(StapledBundleError::ReplayMismatch(format!(
                 "bundle proves {} projections, the model executed {}",
@@ -6245,6 +6339,10 @@ impl<'a> StapledReplayVerifier<'a> {
                 replay.next
             )));
         }
+        let verdict = match preverified {
+            Some(verdict) => verdict,
+            None => verify(bundle)?,
+        };
         if replay.last_logit_scale_bits != bundle.logit_scale_f32_bits {
             return Err(StapledBundleError::LogitScaleMismatch {
                 declared: bundle.logit_scale_f32_bits,
@@ -16823,6 +16921,18 @@ pub(crate) mod tests {
         assert!(v1.proves_whole_pass());
         assert_eq!(replay.chain(), &chain);
 
+        // Compact replay must reconstruct both prefill and the next token from its KV/GDN state.
+        let mut compact = StapledReplayVerifier::new(&committed, &cfg, &prompt, prompt_digest).unwrap();
+        for (step, (bundle, verdict)) in [(&b0, v0), (&b1, v1)].into_iter().enumerate() {
+            let bytes = bundle.clone().into_replay_bytes();
+            eprintln!("step {step} DRGSTPL1={} DRGRPLY1={}", bundle.to_bytes().len(), bytes.len());
+            let got = compact
+                .verify_next_replay_bytes(bytes, client_nonce, server_commits[step], step as u64, temp)
+                .unwrap();
+            assert_eq!(got, verdict);
+        }
+        assert_eq!(compact.chain(), &chain);
+
         // The bundle alone, and the full-witness audit, are projections-only.
         let exp0 = StapledExpectations {
             model_commitment: committed.model_commitment(),
@@ -17057,6 +17167,54 @@ pub(crate) mod tests {
             "{err}"
         );
         assert_eq!(verifier.chain(), &exp.chain);
+
+        let full = honest.to_bytes();
+        let wire = honest.clone().into_replay_bytes();
+        let omitted = honest.projections.iter().map(|p| p.proof.x_vec.len() * 8).sum::<usize>();
+        eprintln!("one layer DRGSTPL1={} DRGRPLY1={} saved={omitted}", full.len(), wire.len());
+        assert_eq!(full.len() - wire.len(), omitted);
+        assert!(StapledInferenceBundle::from_bytes(&wire).is_err());
+        let mut mislabeled = full.clone();
+        mislabeled[..8].copy_from_slice(STAPLED_REPLAY_MAGIC);
+        assert!(StapledInferenceBundle::decode_replay_bytes(mislabeled).is_err());
+
+        // Check reconstruction byte for byte, including unchanged sumcheck messages and draw.
+        let mut decoded = StapledInferenceBundle::decode_replay_bytes(wire.clone()).unwrap();
+        fresh()
+            .verify_replaying(ReplayBundle::Reconstruct(&mut decoded), client, server_commit, 0, temp)
+            .unwrap();
+        assert_eq!(decoded.to_bytes(), full);
+
+        let mut bad = fresh();
+        let err = bad.verify_next_replay_bytes(skipped.into_replay_bytes(), client, server_commit, 0, temp);
+        assert!(matches!(
+            err,
+            Err(StapledBundleError::Proof(
+                bonsai_model::four_russians_sumcheck::SumcheckVerifyError::ActivationCommitmentMismatch
+            ))
+        ));
+        assert_eq!(bad.chain(), &exp.chain);
+        assert!(bad.verify_next_replay_bytes(wire, client, server_commit, 0, temp).is_err());
+
+        // Even a failure at the draw, after all projection checks, cannot advance the chain.
+        let mut wrong_draw = honest.clone();
+        wrong_draw.vrf_sample.server_nonce[0] ^= 1;
+        let mut bad = fresh();
+        assert!(matches!(
+            bad.verify_next_replay_bytes(wrong_draw.into_replay_bytes(), client, server_commit, 0, temp),
+            Err(StapledBundleError::Proof(_))
+        ));
+        assert_eq!(bad.chain(), &exp.chain);
+        assert!(bad.verify_next_step(&honest, client, server_commit, 0, temp).is_err());
+
+        let mut short = honest;
+        short.projections[down].proof.y_vec.pop();
+        let mut bad = fresh();
+        assert!(matches!(
+            bad.verify_next_replay_bytes(short.into_replay_bytes(), client, server_commit, 0, temp),
+            Err(StapledBundleError::ReplayMismatch(m)) if m.contains("wrong output length")
+        ));
+        assert_eq!(bad.chain(), &exp.chain);
     }
 
     /// Convert a synthetic `BonsaiGgufModel` into a canonical `bonsai_model::algebraic::AlgebraicBonsaiModel`
