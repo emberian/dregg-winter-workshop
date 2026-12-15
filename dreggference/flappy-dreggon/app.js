@@ -1,6 +1,8 @@
 // Flappy DREGGon — 60 Hz HTML5 Canvas + Real Rust-WASM Game & Fog-of-War Bounty Mapmaker
 // Pure ES module, zero external CDN dependencies.
 
+import { matchesClaim } from "./claim-receipt.mjs";
+
 const TILE = {
   EMPTY: 0,
   OBSIDIAN: 1,
@@ -587,7 +589,7 @@ function showEndOverlay() {
   el.endPortals.textContent = String(hud.portalsUsed);
   el.endVoleUs.textContent = `${avgVoleUs.toFixed(1)} µs`;
   const drgStr = formatMicroDrg(hud.bountyAmountStr ?? hud.bountyAmount);
-  el.endBountyStatus.textContent = cleared && hud.bountyEnabled ? `SEAL TO CLAIM ${drgStr} DRG` : "LOCKED";
+  el.endBountyStatus.textContent = cleared && hud.bountyEnabled ? `SEAL RUN FOR ${drgStr} DRG` : "LOCKED";
   el.endBountyStatus.style.color = cleared && hud.bountyEnabled ? "var(--gold)" : "var(--text-dim)";
   el.endOverlay.classList.remove("hidden");
 }
@@ -1415,7 +1417,7 @@ function runSealProof() {
   el.prScore.textContent = `${res.finalScore} (${res.cleared ? "CLEARED" : "PARTIAL"})`;
   const drgStr = formatMicroDrg(res.bountyAmountStr ?? res.bountyAmount);
   el.prBounty.textContent = res.bountyClaimable
-    ? `WITNESS READY (${drgStr} DRG — submit to claim)`
+    ? `WITNESS READY (${drgStr} DRG target)`
     : "LOCKED (not cleared)";
   el.prBounty.style.color = res.bountyClaimable ? "var(--gold)" : "var(--text-dim)";
   el.prTape.textContent = shortHex(res.inputTapeCommit);
@@ -1440,6 +1442,7 @@ async function exportPortableProof() {
 async function submitBountyClaim(overrideUrl = null) {
   if (!wasm || !lastSealedProof) return null;
   const bundle = wasm.exportSealedProof();
+  const submitted = lastSealedProof;
   const endpoint = (overrideUrl || el.inputClaimUrl?.value || "http://127.0.0.1:47920/v1/flappy/bounty").trim();
   el.claimResult.classList.remove("hidden");
   el.claimResult.className = "probe-out";
@@ -1457,21 +1460,25 @@ async function submitBountyClaim(overrideUrl = null) {
       }),
     });
     const data = await resp.json().catch(() => ({ error: `HTTP ${resp.status}` }));
-    if (!resp.ok || !data.claimed) {
+    if (submitted !== lastSealedProof) return { ok: false, status: resp.status, data };
+    if (!resp.ok || !matchesClaim(bundle, data)) {
       el.claimResult.className = "probe-out";
-      el.claimResult.textContent = `Claim rejected (HTTP ${resp.status}): ${data.error || "unconfirmed"}`;
+      el.claimResult.textContent = resp.ok
+        ? "Claim outcome unknown. The daemon receipt does not match this run."
+        : `Daemon returned HTTP ${resp.status} · ${data?.error || "claim unconfirmed"}`;
       return { ok: false, status: resp.status, data };
     }
     el.claimResult.className = "probe-out reject-ok";
     el.claimResult.textContent =
-      `CONFIRMED CLAIM TX ${data.claim_tx_id} · nullifier ${shortHex(data.bounty_nullifier_hex)}`;
-    el.prBounty.textContent = `SETTLED (${formatMicroDrg(data.bounty_amount_str ?? data.bounty_amount)} DRG)`;
+      `Daemon accepted proof · local reference ${data.claim_tx_id} · nullifier ${shortHex(data.bounty_nullifier_hex)}`;
+    el.prBounty.textContent = `PROOF ACCEPTED · NO PAYOUT CONFIRMED`;
     el.prBounty.style.color = "var(--green)";
     el.btnClaimBounty.disabled = true;
     return { ok: true, status: resp.status, data };
   } catch (err) {
+    if (submitted !== lastSealedProof) return { ok: false, error: String(err) };
     el.claimResult.className = "probe-out";
-    el.claimResult.textContent = `Endpoint unreachable (${endpoint}): ${err.message || err}`;
+    el.claimResult.textContent = `Claim outcome unknown · ${err.message || err}`;
     return { ok: false, error: String(err) };
   }
 }
@@ -1655,7 +1662,7 @@ function wireEvents() {
       wasm.setBounty(enable, microDrg);
       syncPlayBuffersFromWasm();
       updateHudDom();
-      el.mmShareStatus.textContent = `Bound ${formatMicroDrg(microDrg)} DRG (${microDrg} µDRG) DRGPOOL5 CoReceipt escrow`;
+      el.mmShareStatus.textContent = `Set ${formatMicroDrg(microDrg)} DRG target in run terms`;
     } catch (err) {
       el.mmShareStatus.textContent = `Invalid bounty amount: ${err.message}`;
     }

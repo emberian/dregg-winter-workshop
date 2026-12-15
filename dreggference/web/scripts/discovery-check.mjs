@@ -7,6 +7,7 @@ import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
 try {
+  const { recoveredSends } = await server.ssrLoadModule("/src/recovered-sends.ts");
   const { describeSend } = await server.ssrLoadModule("/src/settlement.ts");
   const { VaultWasm, WALLET_PROOF_TIER, makeStandardNote, spendProofToJson } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
@@ -146,6 +147,14 @@ try {
   const ref = end.drgdisc3_pairs[0].memo_hash;
   const spineRef = page.spine_tree.drgdisc3_pairs[0].memo_hash;
   assert.equal(reopened.sendPlacements.size, 3);
+  const choices = recoveredSends(reopened.sendPlacements, reopened.found, { usdc: { id: word(1), symbol: "USDC", decimals: 1 } });
+  assert.deepEqual(choices.map(c => [c.tree, c.firstIndex]), [["pool5_l1", 2n], ["pool5_l1", 0n], ["layerless_spine", 0n]]);
+  assert.equal(choices[0].reference, ref);
+  assert.equal(choices[2].reference, spineRef);
+  assert.match(choices[0].label, /change 1.1 USDC/);
+  assert.match(choices[2].label, /change 1.3 USDC/);
+  const conflicting = { ...reopened.found.find(n => n.tree === "pool5_l1" && n.leafIndex === 3n), amount: 99n };
+  assert.doesNotMatch(recoveredSends(reopened.sendPlacements, [...reopened.found, conflicting], {})[0].label, /change/);
   assert.deepEqual(reopened.sendPlacements.get(ref), { tree: "pool5_l1", firstIndex: 2n });
   assert.match(describeSend(ref.toUpperCase(), reopened.sendPlacements), /leaves 2 and 3.*Pool5/);
   assert.match(describeSend(spineRef, reopened.sendPlacements), /leaves 0 and 1.*Layerless Spine/);
@@ -160,6 +169,7 @@ try {
     },
   }, trace(first, end).load, defaults);
   assert.equal(incoming.sendPlacements.size, 0);
+  assert.deepEqual(recoveredSends(incoming.sendPlacements, reopened.found, {}), []);
   assert.equal(compact.envelopeCount, 7);
   const ids = notes => notes.map(n => n.tree + ":" + bytesToHex(n.nullifier)).sort();
   assert.deepEqual(ids(compact.found), ids([...found, ...mixed]));

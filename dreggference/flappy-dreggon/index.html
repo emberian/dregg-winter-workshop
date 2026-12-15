@@ -55,7 +55,7 @@
                 <input id="chk-fog" type="checkbox" />
                 <span>Fog-of-War</span>
               </label>
-              <label class="toggle-chip" title="Bind a DRGPOOL5 ShieldedCoReceipt bounty pot into the MicroVoleith run proof">
+              <label class="toggle-chip" title="Include a bounty target in the run proof">
                 <input id="chk-bounty" type="checkbox" checked />
                 <span>Bounty <strong id="lbl-bounty-drg">250</strong> DRG</span>
               </label>
@@ -74,7 +74,7 @@
                 <p class="overlay-desc">
                   Press <kbd>Space</kbd> / <kbd>↑</kbd> / <kbd>W</kbd> or <strong>Click Canvas</strong> to flap.
                   Ride thermal wind shafts, time crumbling ash gates, warp through <code>DRGLINK</code> wormholes,
-                  and reach the Exit Gate to claim the shielded bounty!
+                  and reach the Exit Gate to prove the run!
                 </p>
                 <div class="overlay-actions">
                   <button id="btn-overlay-start" class="btn-primary btn-lg">▶ FLAP TO LAUNCH</button>
@@ -186,11 +186,11 @@
             <div class="card-actions stack">
               <button id="btn-seal-proof" class="btn-accent">⚡ Seal Post-Quantum Run Proof</button>
               <button id="btn-export-proof" class="btn-secondary" disabled>📦 Export Portable FDRP0002 Proof</button>
-              <button id="btn-claim-bounty" class="btn-primary" disabled>💸 Submit Claim to /v1/flappy/bounty</button>
+              <button id="btn-claim-bounty" class="btn-primary" disabled>Submit proof to daemon</button>
               <button id="btn-tamper-score" class="btn-danger" disabled>🧪 Tamper Test: DevTools score=9999</button>
             </div>
             <div class="hash-row">
-              <span>Claim Endpoint</span>
+              <span>Claim endpoint · records proof only, no payout</span>
               <input id="input-claim-url" type="text" value="http://127.0.0.1:47920/v1/flappy/bounty" aria-label="Flappy bounty claim endpoint" style="width:100%;font-size:11px;padding:3px 6px;background:#100d20;color:#d6d2f0;border:1px solid rgba(46,242,255,0.28);border-radius:4px;" />
             </div>
 
@@ -272,18 +272,18 @@
 
           <div class="crypto-card mm-card">
             <div class="card-head">
-              <h3>💰 Shielded Bounty Pot (DRGPOOL5 CoReceipt)</h3>
-              <span class="pill pill-gold">ESCROW BOUND</span>
+              <h3>Bounty terms</h3>
+              <span class="pill pill-gold">RUN PROOF</span>
             </div>
             <div class="bounty-editor">
               <label>
-                <span>Bounty Pot (DRG)</span>
+                <span>Target (DRG)</span>
                 <input id="input-bounty-drg" type="text" inputmode="decimal" value="250" />
               </label>
-              <button id="btn-apply-bounty" class="btn-primary">Bind Bounty Escrow</button>
+              <button id="btn-apply-bounty" class="btn-primary">Apply bounty terms</button>
             </div>
             <p class="mm-hint">
-              Clearing this dungeon produces a post-quantum <code>MicroVoleith</code> proof with
+              Setting a target moves no funds. Clearing this dungeon produces a post-quantum <code>MicroVoleith</code> proof with
               <code>cleared=1 &amp; bounty_enabled=1 =&gt; bounty_claimable=1</code> bound to
               <code>ShieldedCoReceiptTerms::app_tag()</code>.
             </p>
