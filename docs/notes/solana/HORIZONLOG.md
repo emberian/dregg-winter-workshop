@@ -2,6 +2,8 @@
 
 [Forelog](FORELOG.md) · [Aftlog](AFTLOG.md) · [Backlog](BACKLOG.md)
 
+[Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
+
 ## 15 December 2026 · The durable unit is a right to an outcome
 
 A route can change. A payer's authorization, a recipient's entitlement

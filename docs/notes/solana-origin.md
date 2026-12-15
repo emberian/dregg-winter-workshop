@@ -50,9 +50,10 @@ so the same intent cannot be opened twice under two rules.
 
 **A strict order can get stuck.** The adapter recognizes an insertion
 at any depth-16 position with immediate root publication, provided the
-fill and publication are transactions 0 and 1 in the same Osaka block.
+fill and publication are ordered in one Osaka block or in adjacent
+blocks with the fill in the authenticated parent.
 An occupied key from the other payout format, a missing frontier,
-unavailable receipts or a later publication may preclude both outcomes.
+unavailable receipts or a gap of several blocks before publication may preclude both outcomes.
 A stalled target or unavailable checkpoint can also block refund. The
 rule does not prove universal progress. A general target would need
 persistent, format-bound outcomes that a later block can attest.
@@ -79,22 +80,31 @@ A failed last packet rolls back to the saved prefix. The scratch signer
 can abandon it and reclaim the temporary balance. Retain that signing
 key until the close is confirmed.
 
-| Local path including funding | Signed packets | Signed bytes | Total CU | Peak CU | Fee, lamports |
-|---|---:|---:|---:|---:|---:|
-| Strict payout at index 0 | 2 | 4,816 | 63,242 | 54,835 | 15,000 |
-| Strict payout at index 5 | 3 | 5,285 | 63,755 | 54,998 | 25,000 |
-| Strict refund with absence | 2 | 3,831 | 38,376 | 29,969 | 15,000 |
-| Challenge payout at index 0 | 2 | 4,816 | 63,178 | 54,789 | 15,000 |
-| Challenge payout at index 5 | 3 | 5,235 | 63,293 | 54,554 | 25,000 |
-| Challenge refund, voluntarily proving both steps | 3 | 6,773 | 66,911 | 29,307 | 25,000 |
+When a reply is lost, use `Relay::resume_packets` with a regenerated
+local plan, the original evidence and an authenticated read. Check the
+owner, address, exact prefix and offset before paying for the unwritten
+suffix. Both successful and negative paths can be staged. A terminal
+observation, a closed stage and an inconsistent stage require different
+actions. Never take a supplied plan as signing authority.
 
-These signed controls use the checked-in witnesses. At position 5,
-the 3,562-byte witness cost 18,806,160 temporary lamports, returned in
-full. The fresh [browser withdrawal](solana-exit.md) ran against a
-different block with a 3,690-byte witness. Both used a 605-byte strict
-terminal account with 3,723,640 retained lamports. The controls exclude
-failed attempts, checkpoint publication and destination execution.
-PDA derivation and block evidence sizes vary.
+| Strict path including funding | Signed packets | Signed bytes | Total CU | Peak CU | Fee, lamports |
+|---|---:|---:|---:|---:|---:|
+| First leaf, original receipt pair | 2 | 4,816 | 70,262 | 61,855 | 15,000 |
+| Index 5, original pair | 3 | 5,285 | 70,784 | 62,027 | 25,000 |
+| First leaf, positions 2 and 4 | 3 | 5,497 | 75,758 | 67,001 | 25,000 |
+| Index 5, positions 128 and 130 | 3 | 6,308 | 86,763 | 78,006 | 25,000 |
+| Index 5, adjacent blocks | 3 | 6,079 | 78,316 | 69,559 | 25,000 |
+| Index 255, adjacent blocks | 3 | 6,985 | 84,306 | 75,549 | 25,000 |
+| Small gap | 2 | 3,831 | 44,021 | 35,614 | 15,000 |
+| Staged 3,850-byte gap | 3 | 5,507 | 53,788 | 45,031 | 25,000 |
+
+These are recorded LiteSVM controls with checked-in witnesses. Prices
+exclude failed attempts, checkpoint publication and target execution.
+The large gap used 20,269,200 temporary lamports and the index 255
+fill used 27,442,160, both returned on close. The [fresh browser
+run](solana-exit.md) funds the order before the solver submits on
+Anvil and prices a different block. The unqualified SDK tests are
+still small standalone controls with a modeled observation account.
 
 ## Recovering the destination note
 
@@ -133,7 +143,7 @@ uses public data. A replacement relayer can follow the same plan.
    conflicting outcomes. Keep the new checkpoint before dispatch.
 3. At a pinned target block, `checked_fill` verifies the native ETH
    fill and publication and matches the full 596-byte order prefix,
-   including the locally selected Spine. The positive rehearsal uses a
+   including the locally selected Spine. The original empty-vault case uses a
    3,432-byte witness. Wait for a valid adapter record. Pass that observation
    to `plan` to prepare a permissionless claim. The committed target note
    root and the adapter's outbox root serve different purposes.

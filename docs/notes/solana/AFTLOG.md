@@ -2,11 +2,13 @@
 
 [Forelog](FORELOG.md) · [Horizonlog](HORIZONLOG.md) · [Backlog](BACKLOG.md)
 
-Both directions ran in a single local command. The chains are an
+In the earlier fixed-price rehearsal both directions ran in a single local command. The chains are an
 ephemeral Osaka Anvil and signed LiteSVM banks. They have independent
 clocks, local test credentials and explicitly modeled checkpoints.
 The two directions are separate purchases. They do not recycle the
 same principal into a round trip.
+
+[Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
 
 ## SOL → ETH → withdrawal
 

@@ -20,7 +20,7 @@ def compile_control(source, name):
         root = Path(directory)
         (root/'src').mkdir()
         (root/'src/Experiment.sol').write_text(source)
-        subprocess.run(['forge','build','--offline','-j2','--use','0.8.30','--via-ir',
+        subprocess.run(['forge','build','--root',str(root),'--offline','-j2','--use','0.8.30','--via-ir',
                         '--optimize','--optimizer-runs','10000','--evm-version','cancun','--silent'],
                        check=True,cwd=root)
         obj = json.loads((root/f'out/Experiment.sol/{name}.json').read_text())
@@ -34,8 +34,13 @@ def sig(name):
 def transaction_sender(rpc, account=0):
     sender = rpc('eth_accounts')[account]
 
-    def send(data, to=None, success=True, *, value=0):
+    def send(data, to=None, success=True, *, value=0, funding_limit=None):
         tx = dict(data='0x'+data.hex(),gas='0x1000000',value=hex(value))
+        if funding_limit is not None:
+            gas, max_price = funding_limit
+            if gas <= 0 or max_price <= 0:
+                raise ValueError("invalid funding ceiling")
+            tx.update(gas=hex(gas), maxFeePerGas=hex(max_price), maxPriorityFeePerGas="0x0")
         tx['from'] = sender
         if to:
             tx['to'] = to

@@ -4,10 +4,9 @@
 use super::*;
 use dreggference_sdk::{
     dreggfi_router::ChainDomain,
-    payment_intent::{PaymentBook, PaymentLimits},
+    payment_intent::{Error, PaymentLimits, ReverseAction, ReverseObservation},
 };
 use dreggference_wire::interchain::CrossChainCoReceiptTerms as Terms;
-use dsig_solana_wire::keccak::{HostKeccak256, Keccak256Oracle};
 use dsig_solana_wire::row_order::{EXPIRED, FILLED, MAGIC};
 use row_invoice::decode;
 use solana_clock::Clock;
@@ -17,6 +16,8 @@ use std::io;
 mod intent_fixture;
 #[path = "named_fixture.rs"]
 mod named_fixture;
+#[path = "reverse_solver.rs"]
+mod reverse_solver;
 #[path = "capability_directory.rs"]
 mod routes;
 
@@ -35,7 +36,6 @@ fn bytes<const N: usize>() -> [u8; N] {
 }
 
 pub(super) fn exercise() {
-    let dir = PathBuf::from(std::env::var_os("REVERSE_BOOK").unwrap());
     let vault = RowVault {
         verifier: Keypair::new().pubkey(),
         genesis: Keypair::new().pubkey().to_bytes(),
@@ -44,11 +44,16 @@ pub(super) fn exercise() {
     let mut vm = LiteSVM::new();
     vm.add_program_from_file(vault.verifier, std::env::var("DSIG_SOLANA_SBF_SO").unwrap())
         .unwrap();
+    let cold_cost = dreggference_sdk::payment_intent::solver::fill_debit(0, 0, 5000, |size| {
+        vm.minimum_balance_for_rent_exemption(size)
+    })
+    .unwrap();
     println!(
-        "\n@bank {} {} {}",
+        "\n@bank {} {} {} {}",
         hex(&vault.scope()),
         hex(vault.verifier.as_ref()),
-        hex(&vault.genesis)
+        hex(&vault.genesis),
+        cold_cost
     );
     let unrelated = RowVault {
         schedule: Schedule::Standard128,
@@ -79,14 +84,46 @@ pub(super) fn exercise() {
     // The same LiteSVM bank, deployed program and vault for both makers.
     let count: usize = read().parse().unwrap();
     assert!((1..=3).contains(&count));
-    for i in 0..count {
-        let book = dir.join(i.to_string());
-        std::fs::create_dir(&book).unwrap();
-        run(&mut vm, vault, unrelated, book);
+    for _ in 0..count {
+        run(&mut vm, vault, unrelated);
     }
 }
 
-fn run(vm: &mut LiteSVM, vault: RowVault, unrelated: RowVault, dir: PathBuf) {
+fn destination() -> RowVault {
+    RowVault {
+        verifier: Address::new_from_array(bytes()),
+        genesis: bytes(),
+        schedule: Schedule::Everyday80,
+    }
+}
+
+fn origin() -> ChainDomain {
+    ChainDomain::Evm {
+        chain_id: read().parse().unwrap(),
+        vault_address: bytes(),
+        pool_id: bytes(),
+    }
+}
+
+fn book_path(token: &[u8; 16]) -> PathBuf {
+    PathBuf::from("/tmp").join(format!("dww-maker.{}", hex(token)))
+}
+
+#[test]
+#[ignore = "isolated wallet for reverse_order.py"]
+fn maker() {
+    let token = dreggference_sdk::dreggfi_router::draw_os_bytes().unwrap();
+    let root = book_path(&token);
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(&root).unwrap();
+    let dir = intent_fixture::Wallet::new(root, bytes());
+    println!("\n@book {}", hex(&token));
+    let vault = destination();
     let issuer = bytes::<32>();
     let payer = named_fixture::Payer::new();
     println!("@payer {}", hex(&payer.descriptor()));
@@ -106,20 +143,22 @@ fn run(vm: &mut LiteSVM, vault: RowVault, unrelated: RowVault, dir: PathBuf) {
     terms.validate().unwrap();
     assert_eq!(terms.intent_id(), id);
     assert_eq!(pda, vault.outcome(&terms));
-    let origin = ChainDomain::Evm {
-        chain_id: read().parse().unwrap(),
-        vault_address: bytes(),
-        pool_id: bytes(),
-    };
+    let origin = origin();
     let maker = bytes();
     let wrapper = bytes();
     let spine = bytes();
     let grace = read().parse().unwrap();
-    let total: u128 = read().parse().unwrap();
+    let rate: u64 = read().parse().unwrap();
+    let quote: u64 = read().parse().unwrap();
+    let debit_cap: u128 = read().parse().unwrap();
+    let gas_limit: u64 = read().parse().unwrap();
+    let principal = u128::from(amount) * u128::from(rate);
+    let total = principal.checked_add(u128::from(quote)).unwrap();
+    assert!(total.checked_add(u128::from(gas_limit)).unwrap() <= debit_cap);
     let payout = bytes();
     let now = read().parse().unwrap();
     let expiry: u64 = read().parse().unwrap();
-    // The signed quote includes one wei inside the fixed ETH price.
+    // The wallet prices the approved amount itself, independently of the order body.
     let limits = PaymentLimits {
         origin,
         maker,
@@ -127,52 +166,151 @@ fn run(vm: &mut LiteSVM, vault: RowVault, unrelated: RowVault, dir: PathBuf) {
         spine,
         grace,
         asset: [0; 32],
-        principal: total.checked_sub(1).unwrap(),
-        max_fee: 1,
+        principal,
+        max_fee: quote,
         valid_from: now,
         valid_until: expiry + 1,
     };
-    routes::with_route(&terms, 1, now, payout, |route| {
+    routes::with_route(&terms, quote, now, payout, |route| {
         let payment = intent_fixture::approve(&dir, &approved, route, &limits, &terms, now);
         let empty = bytes::<320>();
-        assert!(PaymentBook::open(&dir)
-            .unwrap()
-            .can_fund(&payment, &empty, now)
-            .unwrap());
-        println!("@authorize {}", hex(&payment.terms().encode()));
+        assert!(dir.open().can_fund(&payment, &empty, now).unwrap());
+        assert!(payment.funding_price_limit(total, gas_limit).is_err());
+        assert!(payment.funding_price_limit(debit_cap, 0).is_err());
+        let max_price = payment.funding_price_limit(debit_cap, gas_limit).unwrap();
+        assert!(total + u128::from(gas_limit) * max_price <= debit_cap);
+        assert!(total + u128::from(gas_limit) * (max_price + 1) > debit_cap);
+        println!(
+            "@authorize {} {}",
+            hex(&payment.terms().encode()),
+            max_price
+        );
     });
-    drop(approved);
-    let funded = bytes::<320>();
-    let pin = bytes::<32>();
-    assert_eq!(
-        pin,
-        HostKeccak256.keccak256_slices(&[vault.verifier.as_ref(), &vault.genesis, pda.as_ref(),])
+    // The local chain driver drops the funding reply and closes this pipe.
+    let mut eof = String::new();
+    assert_eq!(io::stdin().read_line(&mut eof).unwrap(), 0);
+}
+
+#[test]
+#[ignore = "restart payer using only private storage and authenticated reads"]
+fn resume() {
+    let dir = intent_fixture::Wallet::reopen(book_path(&bytes()), bytes());
+    let book = dir.open();
+    let vault = destination();
+    let cm = bytes();
+    let saved = book.lookup(cm).unwrap().unwrap();
+    println!(
+        "\n@read {} {}",
+        hex(&saved.terms().intent_id()),
+        if saved.terminal().is_some() {
+            "terminal"
+        } else {
+            "pending"
+        }
     );
+    let observation = ReverseObservation {
+        intent: saved.terms().intent_id(),
+        origin: origin(),
+        adapter: bytes(),
+        timestamp: read().parse().unwrap(),
+        escrow: &bytes::<320>(),
+        deadline: read().parse().unwrap(),
+        pin: bytes(),
+    };
+    let mut wrong = observation;
+    wrong.adapter[0] ^= 1;
+    assert!(matches!(
+        book.resume_reverse(cm, vault, wrong),
+        Err(Error::WrongOrigin)
+    ));
+    assert!(matches!(
+        book.resume_reverse(
+            cm,
+            vault,
+            ReverseObservation {
+                escrow: &[],
+                ..observation
+            }
+        ),
+        Err(Error::WrongEscrow)
+    ));
+    let (payment, action) = book.resume_reverse(cm, vault, observation).unwrap();
+    assert!(!book
+        .can_fund(&payment, &[0; 320], payment.terms().expiry_timestamp - 1)
+        .unwrap());
+    let escrow = observation.escrow;
+    let pin = observation.pin;
+    match action {
+        ReverseAction::CheckDestination { invoice } => {
+            intent_fixture::check_funded(&dir, &payment, escrow, pin);
+            println!(
+                "@action destination {} {} {}",
+                hex(&payment.terms().encode()),
+                hex(&invoice),
+                hex(&payment.payout())
+            );
+        }
+        ReverseAction::WaitThrough(deadline) => {
+            intent_fixture::check_refund_request(&dir, &payment, escrow, deadline, pin);
+            assert!(matches!(
+                book.resume_reverse(
+                    cm,
+                    vault,
+                    ReverseObservation {
+                        timestamp: deadline,
+                        ..observation
+                    }
+                )
+                .unwrap()
+                .1,
+                ReverseAction::WaitThrough(_)
+            ));
+            assert!(matches!(
+                book.resume_reverse(
+                    cm,
+                    vault,
+                    ReverseObservation {
+                        timestamp: deadline + 1,
+                        ..observation
+                    }
+                )
+                .unwrap()
+                .1,
+                ReverseAction::Collect { .. }
+            ));
+            println!("@action wait {deadline}");
+        }
+        ReverseAction::Collect { adapter, calldata } => {
+            if observation.deadline == 0 {
+                intent_fixture::check_uncollected(&dir, &payment, escrow, pin);
+            }
+            println!("@action collect {} {}", hex(&adapter), hex(&calldata));
+        }
+        ReverseAction::Paid | ReverseAction::Refunded => {
+            let paid = action == ReverseAction::Paid;
+            intent_fixture::observe(&dir, &payment, escrow, pin, paid);
+            println!("@action {}", if paid { "paid" } else { "refunded" });
+            if read() == "ack" {
+                std::fs::remove_dir_all(&dir.root).unwrap();
+            }
+        }
+    }
+}
+
+fn run(vm: &mut LiteSVM, vault: RowVault, unrelated: RowVault) {
+    let terms = Terms::decode(&bytes::<{ Terms::LEN }>()).unwrap();
+    terms.validate().unwrap();
+    let invoice = bytes::<169>();
+    let payout = bytes();
+    let amount = terms.min_buy_amount.try_into().unwrap();
+    let pda = vault.outcome(&terms);
+    assert!(vm.get_account(&pda).is_none());
     let fill = match read().as_str() {
         "fill" => true,
         "expire" => false,
         _ => panic!("unsupported bank action"),
     };
-    let payment = PaymentBook::open(&dir)
-        .unwrap()
-        .lookup(terms.target_proceeds_cm)
-        .unwrap()
-        .unwrap();
-    intent_fixture::check_funded(&dir, &payment, &funded, pin);
-    assert_eq!(payment.payout(), payout);
-    let terms = payment.terms();
-    let approved = PaymentBook::open(&dir)
-        .unwrap()
-        .restore_invoice(vault, &payment)
-        .unwrap();
-    execute(
-        vm,
-        vault,
-        terms,
-        approved.row_invoice(),
-        payment.payout(),
-        fill,
-    );
+    reverse_solver::execute(vm, vault, &terms, &invoice, payout, fill);
     let account = vm.get_account(&pda).unwrap();
     assert_eq!(account.owner, vault.verifier);
     // Trusted observer. Never accept a solver-supplied record. Include
@@ -194,22 +332,6 @@ fn run(vm: &mut LiteSVM, vault: RowVault, unrelated: RowVault, dir: PathBuf) {
         record(unrelated.address()),
         record(unrelated.record(0))
     );
-    if !fill {
-        intent_fixture::check_refund_request(
-            &dir,
-            &payment,
-            &bytes::<320>(),
-            read().parse().unwrap(),
-            pin,
-        );
-        let uncollected = bytes::<320>();
-        let uncollected_pin = bytes::<32>();
-        intent_fixture::check_uncollected(&dir, &payment, &uncollected, uncollected_pin);
-    }
-    let decided = bytes::<320>();
-    let final_pin = bytes::<32>();
-    intent_fixture::observe(&dir, &payment, &funded, pin, &decided, final_pin, fill);
-    println!("@observed");
     if fill {
         withdraw(vm, vault, amount);
         assert_eq!(vm.get_account(&pda), Some(account));
@@ -249,126 +371,6 @@ fn at(bank: &mut LiteSVM, when: u64) {
     bank.set_sysvar(&clock);
 }
 
-fn execute(
-    vm: &mut LiteSVM,
-    vault: RowVault,
-    terms: &Terms,
-    invoice: &[u8],
-    payout: [u8; 20],
-    fill: bool,
-) {
-    let solver = Keypair::new();
-    let closer = Keypair::new();
-    for key in [&solver, &closer] {
-        vm.airdrop(&key.pubkey(), 100_000_000).unwrap();
-    }
-    let pda = vault.outcome(terms);
-    let amount = u64::try_from(terms.min_buy_amount).unwrap();
-    let pool_before = vm.get_account(&vault.address());
-    let first = if pool_before.is_some() {
-        vault
-            .snapshot(8, |k| vm.get_account(&k).map(|a| (a.owner, a.data)))
-            .unwrap()
-            .next()
-    } else {
-        0
-    };
-    let fill_ix = vault
-        .fill_order(solver.pubkey(), first, terms, invoice, payout)
-        .unwrap();
-    let expire_ix = vault.expire_order(closer.pubkey(), terms).unwrap();
-    let expiry = terms.expiry_timestamp;
-    at(vm, expiry);
-    refused(vm, &closer, &expire_ix);
-    // Bypass client validation. Test the on-chain pin even for changes
-    // that leave the amount, salt and commitment intact.
-    let start = fill_ix.data.len() - 20 - invoice.len();
-    for offset in [start + 41, start + 81, start + 105, start + 137] {
-        let mut wrong = fill_ix.clone();
-        wrong.data[offset] ^= 1;
-        refused(vm, &solver, &wrong);
-    }
-    let stale = vault
-        .fill_order(solver.pubkey(), first + 1, terms, invoice, payout)
-        .unwrap();
-    refused(vm, &solver, &stale);
-    let mut wrong = fill_ix.clone();
-    wrong.accounts.last_mut().unwrap().pubkey = Keypair::new().pubkey();
-    refused(vm, &solver, &wrong);
-    let mut zero = fill_ix.clone();
-    zero.data[start + invoice.len()..].fill(0);
-    refused(vm, &solver, &zero);
-
-    let (payer, ix, kind, paid, payer_id) = if fill {
-        (&solver, &fill_ix, FILLED, amount, payout)
-    } else {
-        at(vm, expiry + 1);
-        refused(vm, &solver, &fill_ix);
-        (&closer, &expire_ix, EXPIRED, 0, [0; 20])
-    };
-    let mut cost = Price::default();
-    send(vm, payer, std::slice::from_ref(ix), &mut cost);
-    let outcome = vault
-        .read_outcome(terms, |k| vm.get_account(&k).map(|a| (a.owner, a.data)))
-        .unwrap();
-    assert_eq!(outcome.kind, kind);
-    assert_eq!(outcome.payer, payer.pubkey().to_bytes());
-    assert_eq!(outcome.payee, payer_id);
-    assert_eq!(outcome.timestamp, expiry + u64::from(!fill));
-    assert_eq!(
-        outcome.encode().as_slice(),
-        vm.get_account(&pda).unwrap().data
-    );
-    let rent = |addr| {
-        let account = vm.get_account(&addr).unwrap();
-        let min = vm.minimum_balance_for_rent_exemption(account.data.len());
-        assert_eq!(
-            account.lamports,
-            min + if addr == vault.address() { paid } else { 0 }
-        );
-        min
-    };
-    let mut durable = rent(pda);
-    if fill {
-        if pool_before.is_none() {
-            durable += rent(vault.address());
-        }
-        durable += rent(vault.record(first));
-        let s = vault
-            .snapshot(8, |k| vm.get_account(&k).map(|a| (a.owner, a.data)))
-            .unwrap();
-        assert_eq!(&s.leaves[first as usize * 32..], &terms.target_proceeds_cm);
-        assert_eq!(
-            s.capsules.last(),
-            Some(&(first, invoice[137..].try_into().unwrap()))
-        );
-        // Replay with a fresh, correct append index while still timely.
-        let next = vault
-            .fill_order(solver.pubkey(), first + 1, terms, invoice, payout)
-            .unwrap();
-        refused(vm, &solver, &next);
-    } else {
-        assert_eq!(vm.get_account(&vault.address()), pool_before);
-        assert!(vm.get_account(&vault.record(first)).is_none());
-    }
-    assert_eq!(
-        vm.get_balance(&payer.pubkey()),
-        Some(100_000_000 - paid - durable - 5000)
-    );
-    assert_eq!(
-        vm.get_balance(&if fill {
-            closer.pubkey()
-        } else {
-            solver.pubkey()
-        }),
-        Some(100_000_000)
-    );
-    at(vm, expiry + 1);
-    refused(vm, &closer, &expire_ix);
-    refused(vm, &solver, &fill_ix);
-    eprintln!("destination kind={kind} deposit={paid} rent={durable} fee=5000 {cost:?}");
-}
-
 fn wallet_reply(vm: &LiteSVM, vault: RowVault, expected: &[bool]) -> String {
     let mut hits = Vec::new();
     loop {
@@ -387,8 +389,13 @@ fn wallet_reply(vm: &LiteSVM, vault: RowVault, expected: &[bool]) -> String {
 // The recipient has no SOL before the exit. The fee is paid from the
 // gross amount to the lease provider, writer and closing relayer.
 fn withdraw(vm: &mut LiteSVM, vault: RowVault, amount: u64) {
-    let owner = Keypair::new();
-    let recipient = owner.pubkey();
+    // The recipient chooses both addresses before the exit quote. This
+    // process never has a keypair for either account.
+    println!("@destination");
+    let recipient = Address::new_from_array(bytes::<32>());
+    let onward = Address::new_from_array(bytes::<32>());
+    assert_ne!(recipient, onward);
+    assert!(vm.get_account(&onward).is_none());
     let sponsor = Keypair::new();
     let writer = Keypair::new();
     let closer = Keypair::new();
@@ -493,8 +500,6 @@ fn withdraw(vm: &mut LiteSVM, vault: RowVault, amount: u64) {
         raw.len() - 384
     );
     // Demonstrate control of the withdrawn funds in a separate transaction.
-    let onward = Keypair::new().pubkey();
-    let mut spend = Price::default();
     let transfer = Instruction {
         program_id: solana_system_interface::program::ID,
         accounts: vec![
@@ -503,10 +508,18 @@ fn withdraw(vm: &mut LiteSVM, vault: RowVault, amount: u64) {
         ],
         data: [&2u32.to_le_bytes()[..], &1_000_000u64.to_le_bytes()].concat(),
     };
-    send(vm, &owner, &[transfer], &mut spend);
+    // Only a blockhash crosses to the signer. Reconstruct its expected
+    // legacy System transfer independently, including the fee payer.
+    vm.expire_blockhash();
+    let mut tx = solana_transaction::Transaction::new_with_payer(&[transfer], Some(&recipient));
+    tx.message.recent_blockhash = vm.latest_blockhash();
+    println!("@onward {}", hex(tx.message.recent_blockhash.as_ref()));
+    tx.signatures[0] = bytes::<64>().into();
+    tx.verify().unwrap();
+    let spend = vm.send_transaction(tx).unwrap();
     assert_eq!(vm.get_balance(&recipient), Some(net - 1_005_000));
     assert_eq!(vm.get_balance(&onward), Some(1_000_000));
-    eprintln!("onward 1000000 {spend:?}");
+    eprintln!("onward 1000000 cu={}", spend.compute_units_consumed);
     println!("@withdrawn");
     assert_eq!(wallet_reply(vm, vault, &[true]), "done");
 }
