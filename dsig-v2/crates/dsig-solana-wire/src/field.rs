@@ -432,93 +432,79 @@ impl PreMulGf64 {
     }
 }
 
-/// Pre-logged fixed [`Ext3`] multiplier storing all 6 Karatsuba `GF2_64` factors (`216 B`).
+// A quadratic is fixed by its values on GF(4) and infinity. For the
+// product, interpolation on GF(4) folds the fourth coefficient into
+// the first. Reduction by Y³+Y+1 folds it into both first and second.
+#[inline(always)]
+fn ext3_forms(Ext3([a, b, c]): Ext3) -> [u64; 5] {
+    let [p, q, r, s] = eval4([a, b, c, 0]);
+    [p, q, r, s, c]
+}
+
+#[inline(always)]
+fn ext3_combine([a, b, c, d, top]: [u64; 5]) -> Ext3 {
+    let [r, s, t, u] = interp4([a, b, c, d]);
+    Ext3([r ^ u, s ^ u, t ^ top])
+}
+
+/// Pre-logged evaluations of a fixed [`Ext3`] multiplier.
 #[derive(Clone, Copy, Debug)]
 pub struct PreMulExt3 {
-    f: [PreMulGf64; 6],
+    f: [PreMulGf64; 5],
 }
 
 impl PreMulExt3 {
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(a: Ext3) -> Self {
-        let [a0, a1, a2] = a.0;
-        Self {
-            f: [
-                PreMulGf64::new(GF2_64(a0)),
-                PreMulGf64::new(GF2_64(a1)),
-                PreMulGf64::new(GF2_64(a2)),
-                PreMulGf64::new(GF2_64(a0 ^ a1)),
-                PreMulGf64::new(GF2_64(a0 ^ a2)),
-                PreMulGf64::new(GF2_64(a1 ^ a2)),
-            ],
-        }
+        Self { f: ext3_forms(a).map(|x| PreMulGf64::new(GF2_64(x))) }
     }
 
-    /// Multiply this pre-logged `Ext3` by `rhs` (skips all 54 `LOG16` loads of `self`!).
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul(&self, rhs: Ext3) -> Ext3 {
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::EXT3_MUL);
-        let [b0, b1, b2] = rhs.0;
-        let d0 = self.f[0].mul_u64(b0);
-        let d1 = self.f[1].mul_u64(b1);
-        let d2 = self.f[2].mul_u64(b2);
-        let c1 = self.f[3].mul_u64(b0 ^ b1) ^ d0 ^ d1;
-        let c2 = self.f[4].mul_u64(b0 ^ b2) ^ d0 ^ d2 ^ d1;
-        let c3 = self.f[5].mul_u64(b1 ^ b2) ^ d1 ^ d2;
-        Ext3([d0 ^ c3, c1 ^ c3 ^ d2, c2 ^ d2])
+        let b = ext3_forms(rhs);
+        ext3_combine(core::array::from_fn(|i| self.f[i].mul_u64(b[i])))
     }
 
-    /// Multiply this pre-logged `Ext3` by a `GF2_64` scalar (uses `f[0..3]` only).
+    /// Recover the three scaled coefficients from 0, 1 and infinity.
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_gf64(&self, s: GF2_64) -> Ext3 {
-        Ext3([self.f[0].mul_u64(s.0), self.f[1].mul_u64(s.0), self.f[2].mul_u64(s.0)])
+        let a = self.f[0].mul_u64(s.0);
+        let c = self.f[4].mul_u64(s.0);
+        Ext3([a, self.f[1].mul_u64(s.0) ^ a ^ c, c])
     }
 }
 
-/// Pre-logged BaseFold fold-challenge helper (`132 B`) caching `r.0[1]`, `r.0[2]`, and
-/// `r.0[1] ^ r.0[2]` across all fibers of a Merkle stage (since only `r.0[0] ^ tw` varies).
+/// Adding the twiddle shifts all four finite evaluations equally.
+/// Cache the leading coefficient and the linear term for base inputs.
 #[derive(Clone, Copy, Debug)]
 pub struct PreFoldExt3 {
-    r0: u64,
-    r1: u64,
-    r2: u64,
+    values: [u64; 4],
     f1: PreMulGf64,
     f2: PreMulGf64,
-    f12: PreMulGf64,
 }
 
 impl PreFoldExt3 {
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn new(r: Ext3) -> Self {
-        let [r0, r1, r2] = r.0;
         Self {
-            r0,
-            r1,
-            r2,
-            f1: PreMulGf64::new(GF2_64(r1)),
-            f2: PreMulGf64::new(GF2_64(r2)),
-            f12: PreMulGf64::new(GF2_64(r1 ^ r2)),
+            values: eval4([r.0[0], r.0[1], r.0[2], 0]),
+            f1: PreMulGf64::new(GF2_64(r.0[1])),
+            f2: PreMulGf64::new(GF2_64(r.0[2])),
         }
     }
 
-    /// Evaluate `lo ^ ((r ^ tw) * (lo ^ hi))` reusing pre-logged `(r1, r2, r1 ^ r2)`.
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair(&self, lo: Ext3, hi: Ext3, tw: GF2_64) -> Ext3 {
-        let [b0, b1, b2] = (lo ^ hi).0;
-        let a0 = self.r0 ^ tw.0;
-        let d0 = gf64_mul(a0, b0);
-        let d1 = self.f1.mul_u64(b1);
-        let d2 = self.f2.mul_u64(b2);
-        let c1 = gf64_mul(a0 ^ self.r1, b0 ^ b1) ^ d0 ^ d1;
-        let c2 = gf64_mul(a0 ^ self.r2, b0 ^ b2) ^ d0 ^ d2 ^ d1;
-        let c3 = self.f12.mul_u64(b1 ^ b2) ^ d1 ^ d2;
-        Ext3([lo.0[0] ^ d0 ^ c3, lo.0[1] ^ c1 ^ c3 ^ d2, lo.0[2] ^ c2 ^ d2])
+        let b = ext3_forms(lo ^ hi);
+        let [a, c, d, e] = core::array::from_fn(|i| gf64_mul(self.values[i] ^ tw.0, b[i]));
+        lo ^ ext3_combine([a, c, d, e, self.f2.mul_u64(b[4])])
     }
 
     /// Evaluate `Ext3::from_gf64(m0) ^ (r ^ tw).mul_gf64(m0 ^ m1)` reusing pre-logged `(r1, r2)`.
@@ -526,7 +512,7 @@ impl PreFoldExt3 {
 #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair_gf64(&self, m0: GF2_64, m1: GF2_64, tw: GF2_64) -> Ext3 {
         let dm = m0.0 ^ m1.0;
-        let a0 = self.r0 ^ tw.0;
+        let a0 = self.values[0] ^ tw.0;
         Ext3([m0.0 ^ gf64_mul(a0, dm), self.f1.mul_u64(dm), self.f2.mul_u64(dm)])
     }
 }
@@ -655,21 +641,15 @@ impl Ext3 {
         Self([self.0[0] ^ rhs.0[0], self.0[1] ^ rhs.0[1], self.0[2] ^ rhs.0[2]])
     }
 
-    /// Karatsuba-3 multiplication over `T_6[Y] / (Y^3 + Y + 1)` (`6` `gf64_mul` = `54` `T_4` table muls).
+    /// Five base products via evaluation on GF(4) and infinity.
     #[cfg_attr(target_os = "solana", inline(never))]
-#[cfg_attr(not(target_os = "solana"), inline)]
+    #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_t(self, rhs: Self) -> Self {
         #[cfg(feature = "opcount")]
         opcount::bump(&opcount::EXT3_MUL);
-        let [a0, a1, a2] = self.0;
-        let [b0, b1, b2] = rhs.0;
-        let d0 = gf64_mul(a0, b0);
-        let d1 = gf64_mul(a1, b1);
-        let d2 = gf64_mul(a2, b2);
-        let c1 = gf64_mul(a0 ^ a1, b0 ^ b1) ^ d0 ^ d1;
-        let c2 = gf64_mul(a0 ^ a2, b0 ^ b2) ^ d0 ^ d2 ^ d1;
-        let c3 = gf64_mul(a1 ^ a2, b1 ^ b2) ^ d1 ^ d2;
-        Self([d0 ^ c3, c1 ^ c3 ^ d2, c2 ^ d2])
+        let a = ext3_forms(self);
+        let b = ext3_forms(rhs);
+        ext3_combine(core::array::from_fn(|i| gf64_mul(a[i], b[i])))
     }
 
     /// Multiply by a base-field scalar `s in T_6`, pre-logging `s` ONCE across all 3 limbs.
@@ -866,7 +846,7 @@ impl Ext5 {
     }
 
     /// Direct symmetric bilinear product modulo Y^5 + Y^2 + 1.
-    /// Thirteen base products suffice when reduction is part of the map.
+    /// Nine base products via two four-point cosets and infinity.
     #[cfg_attr(target_os = "solana", inline(never))]
     #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn mul_t(self, rhs: Self) -> Self {
@@ -1081,28 +1061,63 @@ impl MulAssign for Ext5 {
     }
 }
 
-// Each input mask m contributes the symmetric outer product mm^T.
-// Over F2, the five reduced output matrices lie in the span of the
-// thirteen masks 1,2,6,7,8,9,10,12,17,19,20,23,30 (low bit first).
-// Check all 25 pairs of basis vectors below. Bilinearity extends this
-// certificate to any characteristic-two coefficient field.
+// Evaluate a cubic on 0, 1, w, 1+w where w=X0 and w²=w+1.
+// The two nontrivial points share one packed multiplication by w.
 #[inline(always)]
-fn ext5_forms(Ext5([a,b,c,d,e]): Ext5) -> [u64; 13] {
+fn eval4([a, b, c, d]: [u64; 4]) -> [u64; 4] {
     let bc = b ^ c;
-    let ae = a ^ e;
-    [a, b, bc, a ^ bc, d, a ^ d, b ^ d, c ^ d, ae, ae ^ b, c ^ e, ae ^ bc, bc ^ d ^ e]
+    let y = a ^ d ^ c ^ mul_x0_u64(bc);
+    [a, a ^ d ^ bc, y, y ^ bc]
 }
 
 #[inline(always)]
-fn ext5_combine(p: [u64; 13]) -> Ext5 {
-    let ab = p[0] ^ p[1];
-    let de = p[3] ^ p[4] ^ p[11];
+fn interp4([a, b, c, d]: [u64; 4]) -> [u64; 4] {
+    let bc = c ^ d;
+    let top = a ^ b ^ bc;
+    let mid = c ^ a ^ top ^ mul_x0_u64(bc);
+    [a, bc ^ mid, mid, top]
+}
+
+// Substitute Y+t, t=X1. In this tower t² = 1+w*t and t⁴+t = w.
+// In characteristic two the same translation undoes itself.
+#[inline(always)]
+fn translate4([a, b, c, d]: [u64; 4]) -> [u64; 4] {
+    let td = mul_x1_u64(d);
+    let linear = b ^ d ^ mul_x0_u64(td);
+    [a ^ mul_x1_u64(linear ^ mul_x1_u64(c)), linear, c ^ td, d]
+}
+
+// A quartic A = R + e*S with deg(R)<4 and S=Y⁴+Y. S vanishes
+// on GF(4) and is w on t+GF(4). The ninth value is A at infinity.
+#[inline(always)]
+fn ext5_forms(Ext5([a, b, c, d, e]): Ext5) -> [u64; 9] {
+    let r = [a, b ^ e, c, d];
+    let [u, v, x, y] = eval4(r);
+    let mut shifted = translate4(r);
+    shifted[0] ^= mul_x0_u64(e);
+    let [i, j, k, l] = eval4(shifted);
+    [u, v, x, y, i, j, k, l, e]
+}
+
+// Write the degree-eight product as R + S*Q + h*S². The first four
+// evaluations yield R. The translated four yield R+w*Q+w²*h, so
+// Q=(1+w)*(translated+R)+w*h. Reduction is especially cheap here:
+// Y*S=1 and S²=1+Y³ modulo Y⁵+Y²+1.
+#[inline(always)]
+fn ext5_combine([a, b, c, d, e, f, g, h, top]: [u64; 9]) -> Ext5 {
+    let r = interp4([a, b, c, d]);
+    let shifted = translate4(interp4([e, f, g, h]));
+    let mut q: [u64; 4] = core::array::from_fn(|i| {
+        let v = r[i] ^ shifted[i];
+        v ^ mul_x0_u64(v)
+    });
+    q[0] ^= mul_x0_u64(top);
     Ext5([
-        de ^ p[7] ^ p[8] ^ p[10],
-        ab ^ de ^ p[9],
-        p[1] ^ p[6] ^ p[9] ^ p[11] ^ p[12],
-        ab ^ p[2] ^ p[5] ^ p[10],
-        p[2] ^ p[3] ^ p[7] ^ p[11] ^ p[12],
+        r[0] ^ q[1] ^ top,
+        r[1] ^ q[2] ^ q[0],
+        r[2] ^ q[3],
+        r[3] ^ top,
+        q[0],
     ])
 }
 
@@ -1117,28 +1132,49 @@ fn twiddles_match_full_width_products() {
     }
 }
 
+// Verify every binary basis pair, including the packed subfield maps
+// and both flavors of cached multiplication. The independent reference
+// reduces a single monomial over the original GF64 multiplier.
 #[test]
 fn reduced_product_basis_certificate() {
-    for i in 0..5 {
-        for j in 0..5 {
-            let basis = |k| Ext5(core::array::from_fn(|l| u64::from(k == l)));
-            let mut reduced = 1u16 << (i+j);
-            for bit in (5..=8).rev() {
-                if reduced & (1 << bit) != 0 { reduced ^= 0b100101 << (bit-5); }
+    macro_rules! check {
+        ($field:ident, $fixed:ident, $fold:ident, $n:literal, $poly:literal) => {{
+            let basis = |k: usize| $field(core::array::from_fn(|l| {
+                if k / 64 == l { 1u64 << (k % 64) } else { 0 }
+            }));
+            for i in 0..64 * $n {
+                let a = basis(i);
+                let fixed = $fixed::new(a);
+                let tw = GF2_64(1u64 << (i % 64));
+                let fold = $fold::new(a ^ $field::from_gf64(tw));
+                for j in 0..64 * $n {
+                    let b = basis(j);
+                    let mut reduced = 1u16 << (i / 64 + j / 64);
+                    for bit in ($n..2 * $n - 1).rev() {
+                        if reduced & (1 << bit) != 0 { reduced ^= $poly << (bit - $n); }
+                    }
+                    let limb = gf64_mul(1u64 << (i % 64), 1u64 << (j % 64));
+                    let want = $field(core::array::from_fn(|k| {
+                        if reduced >> k & 1 != 0 { limb } else { 0 }
+                    }));
+                    assert_eq!(a * b, want);
+                    assert_eq!(fixed.mul(b), want);
+                    assert_eq!(fold.fold_pair($field::ZERO, b, tw), want);
+                    if j < 64 {
+                        assert_eq!(fold.fold_pair_gf64(GF2_64::ZERO, GF2_64(b.0[0]), tw), want);
+                    }
+                }
             }
-            let want = Ext5(core::array::from_fn(|k| u64::from(reduced >> k & 1)));
-            assert_eq!(basis(i) * basis(j), want);
-            assert_eq!(PreMulExt5::new(basis(i)).mul(basis(j)), want);
-            let shifted = basis(i) ^ Ext5::from_gf64(GF2_64::ONE);
-            assert_eq!(PreFoldExt5::new(shifted).fold_pair(Ext5::ZERO, basis(j), GF2_64::ONE), want);
-        }
+        }};
     }
+    check!(Ext3, PreMulExt3, PreFoldExt3, 3, 0b1011);
+    check!(Ext5, PreMulExt5, PreFoldExt5, 5, 0b100101);
 }
 
-/// Fixed multiplier using the same thirteen linear forms as direct multiplication.
+/// Fixed multiplier using the same nine linear forms as direct multiplication.
 #[derive(Clone, Copy, Debug)]
 pub struct PreMulExt5 {
-    f: [PreMulGf64; 13],
+    f: [PreMulGf64; 9],
 }
 
 impl PreMulExt5 {
@@ -1158,57 +1194,33 @@ impl PreMulExt5 {
     }
 }
 
-/// A rank-13 bilinear formula tailored to `r ^ tw`. Only forms containing
-/// the constant coefficient vary across a fiber, so eight of thirteen
-/// products can reuse the pre-logged challenge. The four nonconstant
-/// singleton forms also serve the base-field inputs in tree zero.
+/// A twiddle added to the constant term shifts all finite evaluations.
+/// Keep the leading coefficient pre-logged along with the other three
+/// nonconstant limbs for base-field inputs in the first tree.
 #[derive(Clone, Copy, Debug)]
 pub struct PreFoldExt5 {
-    varying: [u64; 5],
-    fixed: [PreMulGf64; 8],
+    varying: [u64; 8],
+    fixed: [PreMulGf64; 4],
 }
 
 impl PreFoldExt5 {
     #[cfg_attr(target_os = "solana", inline(never))]
     #[cfg_attr(not(target_os = "solana"), inline)]
-    pub fn new(Ext5([a, b, c, d, e]): Ext5) -> Self {
+    pub fn new(r: Ext5) -> Self {
+        let values = ext5_forms(r);
         Self {
-            // Masks 1, 3, 15, 19, 21.
-            varying: [a, a ^ b, a ^ b ^ c ^ d, a ^ b ^ e, a ^ c ^ e],
-            // Masks 2, 4, 8, 16, 10, 20, 26, 28.
-            fixed: [b, c, d, e, b ^ d, c ^ e, b ^ d ^ e, c ^ d ^ e]
-                .map(|x| PreMulGf64::new(GF2_64(x))),
+            varying: core::array::from_fn(|i| values[i]),
+            fixed: core::array::from_fn(|i| PreMulGf64::new(GF2_64(r.0[i + 1]))),
         }
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]
     #[cfg_attr(not(target_os = "solana"), inline)]
     pub fn fold_pair(&self, lo: Ext5, hi: Ext5, tw: GF2_64) -> Ext5 {
-        let [a, b, c, d, e] = (lo ^ hi).0;
-        let f = &self.fixed;
-        let v = &self.varying;
-        let p0 = gf64_mul(v[0] ^ tw.0, a);
-        let p1 = f[0].mul_u64(b);
-        let p2 = gf64_mul(v[1] ^ tw.0, a ^ b);
-        let p3 = f[1].mul_u64(c);
-        let p4 = f[2].mul_u64(d);
-        let p5 = f[4].mul_u64(b ^ d);
-        let p6 = gf64_mul(v[2] ^ tw.0, a ^ b ^ c ^ d);
-        let p7 = f[3].mul_u64(e);
-        let p8 = gf64_mul(v[3] ^ tw.0, a ^ b ^ e);
-        let p9 = f[5].mul_u64(c ^ e);
-        let p10 = gf64_mul(v[4] ^ tw.0, a ^ c ^ e);
-        let p11 = f[6].mul_u64(b ^ d ^ e);
-        let p12 = f[7].mul_u64(c ^ d ^ e);
-        let x = p1 ^ p2 ^ p4;
-        let y = p0 ^ p8 ^ p10 ^ p12;
-        lo ^ Ext5([
-            p0 ^ p4 ^ p5 ^ p9 ^ p11 ^ p12,
-            p0 ^ x ^ p3 ^ p7 ^ p9,
-            x ^ y,
-            y ^ p1 ^ p6 ^ p9 ^ p11,
-            x ^ p3 ^ p8 ^ p11,
-        ])
+        let b = ext5_forms(lo ^ hi);
+        let [p, q, r, s, u, v, x, y] =
+            core::array::from_fn(|i| gf64_mul(self.varying[i] ^ tw.0, b[i]));
+        lo ^ ext5_combine([p, q, r, s, u, v, x, y, self.fixed[3].mul_u64(b[8])])
     }
 
     #[cfg_attr(target_os = "solana", inline(never))]

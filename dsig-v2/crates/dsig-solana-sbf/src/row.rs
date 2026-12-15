@@ -80,7 +80,7 @@ pub(super) fn process(
             }
             let (header, rest) = s.split_at_mut(HEADER);
             let (payload, work) = rest.split_at_mut(len);
-            let (statement, proof) = payload.split_at(STATEMENT);
+            let (statement, proof) = payload.split_at_mut(STATEMENT);
             let sched = schedule(header[PROFILE]).ok_or(STATE)?;
             if header[PHASE] == WRITING {
                 if proof.get(..8) != Some(tag(sched))

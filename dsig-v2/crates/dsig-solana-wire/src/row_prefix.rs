@@ -3,7 +3,7 @@
 //! module checks framing and derives the Fiat–Shamir tape. The hidden
 //! equations and bank are a separate reduction over that tape.
 //!
-//! All calls share a verifier-owned scratch buffer and immutable inputs.
+//! Once the bank is sealed only the proof tail starting at byte 23344 is live.
 //! The wire uses the polynomial basis throughout, including on hashing.
 //! The arithmetic bank coefficients and cached terminal inputs stay in the Solana tower.
 
@@ -12,14 +12,18 @@ use crate::keccak::Keccak256Oracle;
 use crate::row_tree::suffix::{Boundary, Schedule, tower_element, tower_word, wire_word};
 
 pub const FRAMES_BYTES: usize = 264 * 64;
-pub const SCRATCH_BYTES: usize = 160_000;
+pub const SCRATCH_BYTES: usize = crate::row_stage::WORK;
+pub(crate) const OPEN_START: usize = 16 * 40;
+const BIND_LEN: usize = 142_312;
+const POINT_BYTES: usize = 21 * 64;
 pub const SUFFIX_OFFSET: usize = 25_952;
-const BANK_BYTES: usize = 579 * 40;
-const META: usize = FRAMES_BYTES + 142_312;
+const BANK_BYTES: usize = crate::row_stage::BANK_OUTPUT;
+const META: usize = BIND_LEN + POINT_BYTES;
 const COINS: usize = META + 8;
 const CLAIM: usize = COINS + 144;
 const POINT: usize = 243 * 64;
-const _: () = assert!(CLAIM + 40 <= SCRATCH_BYTES);
+const ROOT: usize = CLAIM + 40;
+const _: () = assert!(ROOT + 48 <= SCRATCH_BYTES && POINT + POINT_BYTES == FRAMES_BYTES);
 
 pub struct PrefixResult {
     pub boundary: Boundary,
@@ -318,6 +322,8 @@ pub fn replay(
     // The lane equation needs only the replayed draws and public messages.
     // Reject inconsistent openings before committing to the bank cranks.
     check_lanes(frames, proof, buf)?;
+    // Preserve the only live data in the consumed portion of the proof.
+    scratch[ROOT..ROOT + 48].copy_from_slice(&proof[21688..21736]);
     scratch[META + 1] = tier(schedule);
     scratch[META] = 1;
     Some(())
@@ -341,13 +347,13 @@ fn expand(
 ) -> Option<()> {
     let mut p = Payload { buf, pos: 0 };
     p.raw(b"\x04\0\x05DRGF1");
-    p.raw(&frames[FRAMES_BYTES - 64..]);
+    p.raw(&frames[POINT_BYTES - 64..]);
     p.header(match schedule {
         Schedule::Everyday80 => b"Quarter/row/32x456/novel/42/18/eta/72/keccak-pair-384/addr10",
         Schedule::Standard128 => b"Quarter/row/32x456/novel/56/18/eta/72/keccak-pair-384/addr10",
     });
     for i in 0..20 {
-        p.raw(&frames[POINT + i * 64..POINT + i * 64 + 40]);
+        p.raw(&frames[i * 64..i * 64 + 40]);
     }
     p.raw(&proof[23344..23384]);
     p.raw(&bank[..40]);
@@ -371,7 +377,7 @@ fn expand(
         }
     }
     p.raw(&proof[23392..SUFFIX_OFFSET]);
-    (p.pos == 142312).then_some(())
+    (p.pos == BIND_LEN).then_some(())
 }
 
 /// Eta consumes 5 words. Alpha crosses the frame boundary (3+2).
@@ -455,9 +461,12 @@ pub fn step(
     }
     match scratch[META] {
         1 => {
-            let (frames, tmp) = scratch.split_at_mut(FRAMES_BYTES);
-            let (buf, meta) = tmp.split_at_mut(META - FRAMES_BYTES);
-            expand(schedule, frames, proof, bank, buf)?;
+            // Preserve the final point and chain. All other challenges
+            // are dead, so the contiguous Keccak preimage can start at 0.
+            scratch.copy_within(POINT..FRAMES_BYTES, BIND_LEN);
+            let (buf, tmp) = scratch.split_at_mut(BIND_LEN);
+            let (point, meta) = tmp.split_at_mut(POINT_BYTES);
+            expand(schedule, point, proof, bank, buf)?;
             coins(h, buf, &mut meta[COINS - META..]);
             scratch[META] = 2;
             Some(false)
@@ -466,13 +475,13 @@ pub fn step(
             // The transcript tape is dead after binding. Cache the sixteen
             // terminal inputs once, leaving the hash preimage reusable.
             for i in 0..14 {
-                lift(scratch, POINT + (6 + i) * 64).write_le(scratch, i * 40);
+                lift(scratch, BIND_LEN + (6 + i) * 64).write_le(scratch, i * 40);
             }
             lift(scratch, COINS).write_le(scratch, 14 * 40);
             lift(scratch, COINS + 40).write_le(scratch, 15 * 40);
             // The preimage is dead. Write the shared 64-power map at
             // its final address, beyond the opening's temporary region.
-            const MAP: usize = FRAMES_BYTES
+            const MAP: usize = OPEN_START
                 + crate::row_tree::suffix::SCRATCH_BYTES
                 + crate::row_scalar::MAP_OFFSET;
             const END: usize = MAP + crate::row_scalar::MAP_BYTES;
@@ -497,13 +506,13 @@ pub fn step(
 /// Read the derived inputs for row sumcheck and the terminal contraction.
 #[inline(never)]
 pub fn result(schedule: Schedule, proof: &[u8], scratch: &[u8]) -> Option<PrefixResult> {
-    if scratch.len() < SCRATCH_BYTES || scratch[META] != 3 || scratch[META + 1] != tier(schedule) {
+    if proof.len() < SUFFIX_OFFSET || scratch.len() < SCRATCH_BYTES || scratch[META] != 3 || scratch[META + 1] != tier(schedule) {
         return None;
     }
     Some(PrefixResult {
         boundary: Boundary {
             schedule,
-            root: proof.get(21688..21736)?.try_into().ok()?,
+            root: scratch[ROOT..ROOT + 48].try_into().ok()?,
             prior_chain: scratch[COINS + 64..COINS + 128].try_into().ok()?,
             scalar: Ext5::read_le(scratch, CLAIM),
         },

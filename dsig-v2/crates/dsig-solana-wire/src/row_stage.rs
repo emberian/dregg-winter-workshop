@@ -18,10 +18,11 @@ pub const WRITTEN: usize = 80;
 pub const HEADER: usize = 88;
 pub const STATEMENT: usize = 509;
 pub const MAX_PROOF: usize = 96_200;
-pub const PREFIX: usize = 160_000;
+/// Peak live data is the bind preimage, the final 21 frames and metadata.
+/// Stage account layout only. The signed statement and proof wire are unchanged.
+pub const WORK: usize = 142_312 + 21 * 64 + 240;
 #[cfg(feature = "row-verifier")]
 const TEMP: usize = 142_312;
-pub const WORK: usize = PREFIX + BANK_OUTPUT;
 pub const BANK_OUTPUT: usize = 579 * 40;
 pub const WRITING: u8 = 0;
 pub const REPLAY: u8 = 1;
@@ -97,6 +98,8 @@ pub(crate) fn expand_eq(s: &mut [u8], offset: usize, r: &[crate::field::Ext5]) {
 
 /// One deterministic transition. The account owner guarantees that scratch
 /// starts zero, and only successful steps are committed to the account.
+/// After the last reduction step the proof prefix becomes scratch. Keep
+/// the same program-owned proof buffer for all subsequent steps.
 #[cfg(feature = "row-verifier")]
 #[inline(never)]
 pub fn step(
@@ -104,17 +107,17 @@ pub fn step(
     phase: u8,
     sched: Schedule,
     statement: &[u8],
-    proof: &[u8],
+    proof: &mut [u8],
     scratch: &mut [u8],
 ) -> Option<u8> {
     use crate::{row_bank as bank, row_prefix as prefix, row_scalar as scalar, row_tree::suffix};
     const {
-        assert!(prefix::SCRATCH_BYTES <= PREFIX);
-        assert!(bank::SCRATCH <= TEMP);
+        assert!(BANK_OUTPUT <= 23344);
+        assert!(prefix::FRAMES_BYTES + bank::SCRATCH <= TEMP);
         assert!(suffix::SCRATCH_BYTES + scalar::SCRATCH <= TEMP);
     }
-    let (pre, b) = scratch.get_mut(..WORK)?.split_at_mut(PREFIX);
-    let pre = &mut pre[..prefix::SCRATCH_BYTES];
+    let pre = scratch.get_mut(..WORK)?;
+    if proof.len() < prefix::SUFFIX_OFFSET { return None; }
     let done = match phase {
         REPLAY => {
             prefix::replay(h, sched, statement, proof, pre)?;
@@ -132,23 +135,26 @@ pub fn step(
             let (frames, tmp) = pre.split_at_mut(prefix::FRAMES_BYTES);
             let ok = bank::step(statement, proof, frames, &mut tmp[..bank::SCRATCH])?;
             if ok {
-                b.copy_from_slice(&tmp[..BANK_OUTPUT]);
+                // Only the verifier can write after replay. The public
+                // sends have all been contracted and the root was saved
+                // during replay. Keep the statement and suffix intact.
+                proof[..BANK_OUTPUT].copy_from_slice(&tmp[..BANK_OUTPUT]);
                 // Expand the last residual immediately, leaving BIND to
                 // derive the initial scalar and prepare the shared map.
-                if prefix::step(h, sched, statement, proof, b, pre)? {
+                if prefix::step(h, sched, statement, proof, &proof[..BANK_OUTPUT], pre)? {
                     return None;
                 }
             }
             ok
         }
         BIND => {
-            let ok = prefix::step(h, sched, statement, proof, b, pre)?;
+            let ok = prefix::step(h, sched, statement, proof, &proof[..BANK_OUTPUT], pre)?;
             if ok {
                 // The lane equation has already written the alpha map in
                 // scalar scratch. Clear only the opening area.
                 let result = prefix::result(sched, proof, pre)?;
                 let (opening, rest) =
-                    pre[prefix::FRAMES_BYTES..][..TEMP].split_at_mut(suffix::SCRATCH_BYTES);
+                    pre[prefix::OPEN_START..][..TEMP].split_at_mut(suffix::SCRATCH_BYTES);
                 opening.fill(0);
                 scalar::init(&mut rest[..scalar::SCRATCH], &result.point);
             }
@@ -156,8 +162,8 @@ pub fn step(
         }
         OPEN | SCALAR => {
             let result = prefix::result(sched, proof, pre)?;
-            let bank = b;
-            let work = &mut pre[prefix::FRAMES_BYTES..][..TEMP];
+            let bank = &proof[..BANK_OUTPUT];
+            let work = &mut pre[prefix::OPEN_START..][..TEMP];
             let (opening, rest) = work.split_at_mut(suffix::SCRATCH_BYTES);
             if phase == OPEN {
                 suffix::crank(
