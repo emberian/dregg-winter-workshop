@@ -1,7 +1,10 @@
 //! End-to-end verified Pancake (`TwistRam`) ↔ `sem_vm` (`SemDsl`) ↔ `UmemTwistCo` / `PrefixUmem` ↔
 //! `.zolean` weld over salted 48-byte (`384`-bit) `DRGLINK/BUS/v1` commitments.
 //!
-//! Single-source Lean 4 theorem & artifact mirror:
+//! Version boundary: this module uses the embedded 16-event book. The current
+//! Lean source counts 25 events. See docs/DRIFT_LEDGER.md before transferring
+//! claims about the source to the embedded artifact.
+//! Related Lean definitions:
 //! `panzk/lean/PanZk/Zkvm/PancakeSemVmWeld.lean` (`pancake_semvm_bus_weld_sound`,
 //! `capRingPushStep_preserves_safety`, `pancakeCapRingBook`).
 //!
@@ -73,7 +76,7 @@ pub const HOARE_SAFETY_THM_CONST_ID: u64 = 7003;
 pub const CAP_RING_LOG_K: usize = 4;
 /// Number of 64-bit cells in the bounded capability ring-buffer RAM page (`2^4 = 16`).
 pub const CAP_RING_CELLS: usize = 1 << CAP_RING_LOG_K;
-/// Number of static `RamEvent` sites emitted by `capRingPushProg` (`capRingPushProg_ramEvents = 16`).
+/// Number of static `RamEvent` sites in the embedded book.
 pub const CAP_RING_STATIC_EVENTS: usize = 16;
 /// `log2(16)` = `4` cycle bits matching the 16 static `RamEvent` cycles exactly.
 pub const CAP_RING_LOG_T: usize = 4;
