@@ -146,6 +146,7 @@ import PanZk.Bushel.TabFloorInstance
 import PanZk.Bushel.CompiledFloor
 import PanZk.Bushel.ZkTlsProvenance
 import PanZk.Bushel.AgentContinuation
+import PanZk.Bushel.LiveUpgrade
 import PanZk.HolMeta.BaseDischarge
 import PanZk.ZkHol.Arena
 import PanZk.ZkHol.SubstMemo
