@@ -34,6 +34,8 @@ use spl_token_2022_interface::state::Account as TokenAccountState;
 use thiserror::Error;
 
 #[cfg(feature = "litesvm-harness")]
+pub mod artifact_bounty;
+#[cfg(feature = "litesvm-harness")]
 #[path = "chain_litesvm.rs"]
 mod litesvm_backend;
 #[cfg(feature = "litesvm-harness")]
