@@ -679,3 +679,5 @@ mod indexed_receipt_controls {
         assert_eq!(verify(&p3, &unordered), Err("unordered receipts"));
     }
 }
+
+pub mod history;
