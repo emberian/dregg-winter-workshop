@@ -73,7 +73,18 @@ applicable durable reserve and fees to budget cash on hand.
 
 The arithmetic is reproducible offline with
 [`scripts/solana-terminal-costs`](../../scripts/solana-terminal-costs).
-It also checks the alternate publication layout below. For new proof
+The [wallet estimator](../../scripts/dregg-budget) reads the same measured
+packet counts and largest stage sizes for both profiles, then queries
+testnet balances and rent. Earlier runs are labeled by revision. For a
+batch of four runs with `--parallel 2`, it reserves two stages by default.
+`--retained-stages 1` reserves three in case a failed close overlaps the
+next wave. `--no-reuse` reserves all four. Each occupied stage also
+reserves rent for `--buffer-bytes` unless `--buffer-scope shared` names
+one account shared across the batch. Fees and permanent records are
+budgeted for all planned runs. Extra retries are outside the estimate.
+
+The [offline calculator](../../scripts/solana-terminal-costs)
+also checks the alternate publication layout below. For new proof
 measurements run `scripts/check-solana-rows` and repeat with
 `--standard128` using the [local prerequisites](solana-rows.md).
 

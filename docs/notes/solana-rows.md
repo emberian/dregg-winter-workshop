@@ -19,9 +19,9 @@ scripts/check-solana-rows --invoice
 scripts/check-solana-rows --invoice-paid
 ```
 
-The script reuses the browser WASM when available. Rebuild it with
-`(cd dreggference/web && CARGO_BUILD_JOBS=2 npm run build:wasm)` if it
-predates row proving. Set `DSIG_SOLANA_SBF_SO` to an absolute path to
+The script runs the locked, dependency-aware vault build for both browser
+WASM targets on every invocation, then copies the outputs into `public/`.
+Unchanged inputs can reuse warm Cargo artifacts. Set `DSIG_SOLANA_SBF_SO` to an absolute path to
 reuse an existing `row-verifier` build. The feature is opt-in. The
 ordinary slab program has no native row custody instructions.
 

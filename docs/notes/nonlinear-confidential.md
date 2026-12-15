@@ -77,7 +77,11 @@ sacrifice, giving 96 × 16 × (128 + T) aggregate bytes. Separate blocks
 repeat the query term. The counts omit the square, correlations per read,
 possible share handovers, final checks and framing. Newly generated K,V
 cannot be cached before they exist, even though setup is labeled offline.
-The space crossover alone cannot choose the fastest flush interval.
+At 32, 512 and 2,048 frozen rows it takes respectively 35, 137 and
+161 reads of the same cache to spread setup below one counted read per
+use. Run `python3 -B scripts/check-evidence-costs.py` for the integer
+ratios. These are byte comparisons. The space crossover alone cannot
+choose the fastest flush interval.
 
 ## The dense basis used by both MPC implementations
 

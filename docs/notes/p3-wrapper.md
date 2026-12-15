@@ -22,9 +22,11 @@ The original bank has 7,719 products. Adding 571 sends pushes the trace past 8,1
 | Withdrawal | 105,011 | 315 | 4,211,990 |
 | Standard128 input | 104,338 | 290 | 4,185,820 |
 
-The [Keccak preset](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186cd283b1fd2d8e493655c82/binary-pcs/src/whir/preset.rs) requested 104 PCS security bits, inverse rate four, first and later fold four, first reduction two, commitment out-of-domain checks and zero query grinding. That request has no bearing on whether the combined argument meets either native security tier. The floor uses actual postcard bytes, without ABI or execution. An EVM verifier has yet to run.
+The [Keccak preset](https://github.com/Plonky3/Plonky3/blob/0d803737b681774186cd283b1fd2d8e493655c82/binary-pcs/src/whir/preset.rs) requested 104 PCS security bits, inverse rate four, first and later fold four, first reduction two, commitment out-of-domain checks and zero query grinding. That request has no bearing on whether the combined argument meets either native security tier. The floor uses actual postcard bytes, without ABI or execution. This table predates the [funded Osaka experiment](p3-settlement.md), which substituted a specific scalar product inside a payment that retained the original proof. Its settlement cost belongs to that hybrid route.
 
 A sweep on the same transfer brought the PCS to **68,892 bytes**, 182 of them zero, at inverse rate 32, fold four, first reduction two. The PCS-only floor was **2,771,220 gas**. With the 1,329 other bytes above, the partial argument uses 70,221 bytes before framing. Fold four at inverse rates 8 and 16 used 87,959 and 75,699 bytes. Higher inverse rates make the prover encode more symbols.
+
+For the 70,221-byte partial argument, unknown zero counts in the extra 1,329 bytes give a floor range of 2,784,510 to 2,824,380 gas before framing. Run `python3 -B scripts/check-evidence-costs.py` to check the three PCS rows and that range. The [checker](../../scripts/check-evidence-costs.py) also sums the measured hybrid calls by recorded transaction hash and cross-checks publication, total and independent exit against the [local record](p3-settlement.json). It checks recorded arithmetic only. See the [subsequent wiring experiment](p3-wiring.md) for the joint constraint and its remaining obligations.
 
 ## Where the next test should fail if the circuit is incomplete
 
