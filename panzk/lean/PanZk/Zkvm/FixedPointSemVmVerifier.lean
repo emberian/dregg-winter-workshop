@@ -225,6 +225,7 @@ def fpVpTokenSinkSrc : SemSrc := SP.region 7 "fp_vp_token_sink" 1 do
   let _ ← SP.arg0
   SP.arg1
 
+set_option maxRecDepth 2048 in
 /-- Region 3 (`fp_child_plan_row`, `ncarry = 21`): reconstructs child `SemVmStatement` & `BinPcs`
 opening digests in-circuit, enforces `UniformPlan` (`J == 16`, `pad_null >= 5`, `check_shape`,
 `Qrom148` headroom), verifies self-recursion fixed-point claims, and folds frontier transitions. -/
@@ -238,10 +239,11 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let frontPost ← (List.range 4).mapM fun k => SP.carryIn (8 + k)
   let cumCops ← SP.carryIn 12
   let reqQrom ← SP.carryIn 13; let reqProf ← SP.carryIn 14; let reqTag ← SP.carryIn 15
-  let budgetWord ← SP.carryIn 16; let chainMode ← SP.carryIn 17
+  let budgetWord ← SP.carryIn 16; let recIdx ← SP.carryIn 17
+  let (chainMode, _) ← SP.consRead one (← SP.const 19#64)
   let pChildren ← SP.carryIn 18; let pAbsorbed ← SP.carryIn 19; let pSqueezed ← SP.carryIn 20
 
-  let cw ← readCells one (← SP.add pChildren (← mul20NoMulSP idx)) 20
+  let cw ← readCells one (← SP.add pChildren (← SP.shl (← mul9SP idx) 1)) 18
   let isRec := cw.getD 0 z; let aParamsOff := cw.getD 1 z; let aUnifOff := cw.getD 2 z
   let aStmtHdrOff := cw.getD 3 z; let stmtTotalWords := cw.getD 4 z
   let aProfOff := cw.getD 5 z; let aRootOff := cw.getD 6 z; let snapCell := cw.getD 7 z
@@ -250,8 +252,8 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let childCops := cw.getD 14 z; let hasVp := cw.getD 15 z
   let vpDig := (cw.drop 16).take 4
   let cPre := (cw.drop 20).take 4; let cPost := (cw.drop 24).take 4
-  let recVpBus48 := (cw.drop 28).take 6; let recMatAcc := (cw.drop 34).take 4
-  let batchCell := cw.getD 38 z; let padB := cw.getD 39 z
+  let recVpBus48 := (cw.drop 28).take 6
+  let batchCell := cw.getD 34 z; let padB := cw.getD 35 z
 
   -- 1. Child `SemVmStatement` reconstruction & self-VK / leaf-VK check in `pAbsorbed`.
   let selfBook ← readCells one (← SP.const 8#64) 3
@@ -278,6 +280,14 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
     (lVkD.getD 0 z) (lVkD.getD 1 z) (lVkD.getD 2 z) (lVkD.getD 3 z)
   let cFront ← ts12Al (cPre.getD 0 z) (cPre.getD 1 z) (cPre.getD 2 z) (cPre.getD 3 z)
     (cPost.getD 0 z) (cPost.getD 1 z) (cPost.getD 2 z) (cPost.getD 3 z)
+  -- Rebuild the child's matrix commitment from the parent fold's own
+  -- absorbed sources. Recursive children occupy the prefix of each group.
+  let (nRec, _) ← SP.consRead one (← SP.const 6#64)
+  let (nGroups, pGroups) ← SP.consRead one (← SP.const 7#64)
+  let nextRec ← SP.add recIdx isRec
+  let matPtr ← SP.callC recMask (← SP.const 9#64) z nGroups [z,z,z,z,pGroups,pAbsorbed,nextRec]
+  let (m0,m1,m2,m3) ← SP.hashRead recMask matPtr
+  let recMatAcc := [m0,m1,m2,m3]
   let wantRecSettled ← fpSettledRootAlSP vkPair budgetWord cFront recVpBus48 recMatAcc
   let badRecPin ← SP.and recMask (← orAll [← SP.neZero childEntry, ← SP.neZero childArg0,
     ← SP.neZero childArg1, ← neqWords childSettled wantRecSettled])
@@ -373,9 +383,10 @@ def fpChildPlanRowSrc : SemSrc := SP.regionC 3 "fp_child_plan_row" 1 21 do
   let nextVpAcc ← ts12Al (vpMid.getD 0 z) (vpMid.getD 1 z) (vpMid.getD 2 z) (vpMid.getD 3 z) od0 od1 od2 od3
   let nextCops ← SP.add cumCops childCops
   let idx1 ← SP.addK idx 1#64; let more ← SP.ltu idx1 nChildren; let fin ← SP.isZero more
+  SP.trapIf (← SP.and fin (← neqWords [nextRec] [nRec]))
   let r ← SP.callNext more selfId idx1 nChildren
     (nextVpAcc ++ nextPre ++ nextPost ++
-      [nextCops, reqQrom, reqProf, reqTag, budgetWord, chainMode, pChildren, pAbsorbed, pSqueezed])
+      [nextCops, reqQrom, reqProf, reqTag, budgetWord, nextRec, pChildren, pAbsorbed, pSqueezed])
   let pVp ← SP.hashAlloc fin (nextVpAcc.getD 0 z) (nextVpAcc.getD 1 z) (nextVpAcc.getD 2 z) (nextVpAcc.getD 3 z)
   let pPr ← SP.hashAlloc fin (nextPre.getD 0 z) (nextPre.getD 1 z) (nextPre.getD 2 z) (nextPre.getD 3 z)
   let pPo ← SP.hashAlloc fin (nextPost.getD 0 z) (nextPost.getD 1 z) (nextPost.getD 2 z) (nextPost.getD 3 z)
@@ -502,9 +513,13 @@ def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
   let rlcId ← SP.const 10#64; let rsHashId ← SP.const 6#64
   let g ← SP.arg0; let nGroups ← SP.arg1
   let acc ← (List.range 4).mapM SP.carryIn
-  let pGroups ← SP.carryIn 4; let pAbsorbed ← SP.carryIn 5; let pSqueezed ← SP.carryIn 6
+  let pGroups ← SP.carryIn 4; let pAbsorbed ← SP.carryIn 5; let child ← SP.carryIn 6
+  let parent ← SP.isZero child; let source ← SP.neZero child
+  let (_, pSqueezed) ← SP.consRead one (← SP.const 3#64)
+  let (nRec, _) ← SP.consRead one (← SP.const 6#64)
+  let (nChildren, _) ← SP.consRead one (← SP.const 4#64)
   -- The host supplies offsets, not a second copy of the transcript header.
-  let gw ← readCells one (← SP.add pGroups (← SP.shl g 1)) 2
+  let gw ← readCells one (← SP.add pGroups (← SP.add g (← SP.shl g 1))) 3
   let kindLen := gw.getD 0 z; let aHeadOff := gw.getD 1 z
   let oAlphaOff := gw.getD 2 z; let aFvalOff := gw.getD 3 z
   let hdrW ← arenaWordsDyn one (← SP.add pAbsorbed aHeadOff) 11
@@ -516,19 +531,38 @@ def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
   let kClaims ← SP.mux short (hdrW.getD 8 z) (← SP.mux long (hdrW.getD 10 z) (hdrW.getD 9 z))
   let aClaimsOff ← SP.add aHeadOff (← SP.addK kindLen 8#64)
   let fiveNVars ← mul5NoMulSP nVars
-  let fvalW ← arenaWordsDyn one (← SP.add pAbsorbed aFvalOff) 5
-  let isK1 ← SP.eq kClaims one; let isMulti ← SP.ltu one kClaims
+  let isK1 ← SP.eq kClaims one; let isMulti ← SP.and parent (← SP.ltu one kClaims)
   let claimPtr ← SP.add pAbsorbed aClaimsOff
   let msgWords ← SP.shl fiveNVars 1
   let msgPtr ← SP.add pAbsorbed (← SP.sub aFvalOff msgWords)
+  -- Adjacent rows share a boundary cell. Zero count skips this child
+  -- without consuming a source. A nonzero count belongs to the child
+  -- digest and consumes exactly one point/value pair in the parent.
+  let slot ← SP.add (gw.getD 4 z) (← SP.sub child one)
+  let (off, count) ← SP.consRead source slot
+  let (stop, _) ← SP.consRead source (← SP.addK slot 1#64)
+  let present ← SP.neZero count
+  let stride ← SP.addK fiveNVars 5#64
+  let endOff ← SP.sub (← SP.mux isK1 aFvalOff (← SP.sub aFvalOff msgWords)) aClaimsOff
+  let exact ← SP.and (← SP.eq child nRec) (← SP.eq nRec nChildren)
+  SP.trapIf (← SP.and source (← orAll [
+    ← SP.and (← SP.eq child one) (← SP.neZero off),
+    ← neqWords [stop] [← SP.add off (← SP.and present stride)],
+    ← SP.ltu stop off, ← SP.ltu endOff stop,
+    ← SP.and exact (← neqWords [stop] [endOff])]))
+  let usePoint ← SP.or parent present
+  let srcPtr ← SP.add claimPtr off
+  let valPtr ← SP.mux parent (← SP.add pAbsorbed aFvalOff) (← SP.add srcPtr fiveNVars)
+  let fvalW ← arenaWordsDyn usePoint valPtr 5
   let rhoPtr ← SP.addK (← SP.add (← SP.shl pSqueezed 1) oAlphaOff) 18#64
   SP.trapIf (← orAll [← SP.and isMulti (← SP.ltu aFvalOff msgWords),
     ← SP.and isK1 (← neqWords [aFvalOff] [← SP.add aClaimsOff (← SP.addK fiveNVars 5#64)])])
   -- The root point is a view of existing transcript words. A singleton
   -- inherits the absorbed input. A fold uses exactly its round challenges.
-  let pointBase ← SP.mux isK1 claimPtr rhoPtr
-  let pointStride ← SP.mux isK1 (← SP.const 5#64) (← SP.const 18#64)
-  let badK1 ← SP.and isK1 (← neqWords fvalW (← arenaWordsDyn isK1 (← SP.add pAbsorbed (← SP.add aClaimsOff fiveNVars)) 5))
+  let pointBase ← SP.mux parent (← SP.mux isK1 claimPtr rhoPtr) srcPtr
+  let pointStride ← SP.mux (← SP.or source isK1) (← SP.const 5#64) (← SP.const 18#64)
+  let singleton ← SP.and parent isK1
+  let badK1 ← SP.and singleton (← neqWords fvalW (← arenaWordsDyn singleton (← SP.add pAbsorbed (← SP.add aClaimsOff fiveNVars)) 5))
   let alphaW ← arenaWordsDyn isMulti (← SP.add (← SP.shl pSqueezed 1) oAlphaOff) 5
   let pairPtr ← SP.callC isMulti rlcId z kClaims
     (alphaW ++ [one, z, z, z, z] ++ List.replicate 10 z ++ [nVars, claimPtr, rhoPtr, fiveNVars, msgPtr])
@@ -536,14 +570,16 @@ def fpGroupLoopSrc : SemSrc := SP.regionC 9 "fp_group_loop" 1 7 do
   let redPtr ← SP.callC isMulti roundId z nVars ((← unpackExt5 isMulti pRlc) ++ [msgPtr, rhoPtr])
   let diff ← SP.extAdd (← SP.extFromWords (← unpackExt5 isMulti redPtr))
     (← SP.extMul (← SP.extFromWords fvalW) (← SP.extFromWords (← unpackExt5 isMulti pWAt)))
-  SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nVars), ← SP.isZero (← SP.ltu z kClaims),
+  SP.trapIf (← orAll [← SP.isZero (← SP.ltu z nVars), ← SP.neZero (← SP.shr nVars 32), ← SP.neZero (← SP.shr kClaims 32), ← SP.isZero (← SP.ltu z kClaims),
     ← SP.isZero (← SP.ltu z kindLen), ← SP.isZero (← SP.ltu kindLen four),
     badK1, ← SP.and isMulti (← extNonZeroMask diff)])
-  let rsDigPtr ← SP.callC one rsHashId z nVars [z, z, z, z, pointBase, pointStride]
-  let (rd0, rd1, rd2, rd3) ← SP.hashRead one rsDigPtr
-  let nextAcc := (← spongeState (acc ++ mId ++ [kindLen, kt0, kt1, kt2, nVars, kClaims, rd0, rd1, rd2, rd3] ++ fvalW) stmtDomain).take 4
+  let rsDigPtr ← SP.callC usePoint rsHashId z nVars [z, z, z, z, pointBase, pointStride]
+  let (rd0, rd1, rd2, rd3) ← SP.hashRead usePoint rsDigPtr
+  let k ← SP.mux parent kClaims count
+  let hashed := (← spongeState (acc ++ mId ++ [kindLen, kt0, kt1, kt2, nVars, k, rd0, rd1, rd2, rd3] ++ fvalW) stmtDomain).take 4
+  let nextAcc ← (List.range 4).mapM fun j => SP.mux usePoint (hashed.getD j z) (acc.getD j z)
   let g1 ← SP.addK g 1#64; let more ← SP.ltu g1 nGroups; let fin ← SP.isZero more
-  let r ← SP.callNext more selfId g1 nGroups (nextAcc ++ [pGroups, pAbsorbed, pSqueezed])
+  let r ← SP.callNext more selfId g1 nGroups (nextAcc ++ [pGroups, pAbsorbed, child])
   SP.mux more r (← SP.hashAlloc fin (nextAcc.getD 0 z) (nextAcc.getD 1 z) (nextAcc.getD 2 z) (nextAcc.getD 3 z))
 
 /-- Region 0 (`fp_entry`): top-level orchestrator settling the constant-arity fixed-point root. -/
@@ -557,7 +593,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let pAbsorbed := hdr.getD 6 z; let pSqueezed := hdr.getD 7 z
   let nChildren := hdr.getD 8 z; let pChildren := hdr.getD 9 z
   let nCops := hdr.getD 10 z; let pCops := hdr.getD 11 z
-  let nSc := hdr.getD 12 z; let pSc := hdr.getD 13 z
+  let pad := hdr.getD 13 z
   let nGroups := hdr.getD 14 z; let pGroups := hdr.getD 15 z
 
   let reqQrom ← SP.add targetBits headroomBits
@@ -587,7 +623,7 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let _ ← SP.callC one (← SP.const 1#64) z nDuplex
     (List.replicate 25 z ++ [z, z, pDuplex, pAbsorbed, pSqueezed])
   let topPtr ← SP.callC one (← SP.const 3#64) z nChildren
-    (List.replicate 12 z ++ [z, reqQrom, reqProf, reqTag, budgetWord, chainMode, pChildren, pAbsorbed, pSqueezed])
+    (List.replicate 12 z ++ [z, reqQrom, reqProf, reqTag, budgetWord, z, pChildren, pAbsorbed, pSqueezed])
   let (pM, pF) ← SP.consRead one topPtr
   let (pVp, totalChildCops) ← SP.consRead one pM
   let (pPr, pPo) ← SP.consRead one pF
@@ -596,8 +632,8 @@ def fpEntrySrc : SemSrc := SP.region 0 "fp_entry" 1 do
   let (po0, po1, po2, po3) ← SP.hashRead one pPo
 
   let _ ← SP.callC one (← SP.const 5#64) z nCops [one, z, z, pCops, pAbsorbed, pSqueezed]
-  SP.trapIf (← SP.or (← SP.neZero nSc) (← SP.neZero pSc))
-  let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, pSqueezed]
+  SP.trapIf (← SP.neZero pad)
+  let grpPtr ← SP.callC one (← SP.const 9#64) z nGroups [z, z, z, z, pGroups, pAbsorbed, z]
   let (ga0, ga1, ga2, ga3) ← SP.hashRead one grpPtr
 
   let domVk ← SP.const domFpVk; let domVk1 ← SP.const (domFpVk ^^^ 1#64)

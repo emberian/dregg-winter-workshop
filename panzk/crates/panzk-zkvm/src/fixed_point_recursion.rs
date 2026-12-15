@@ -412,7 +412,7 @@ struct ChildArenaEntry {
     pre_state: [u64; 4],
     post_state: [u64; 4],
     rec_vp_bus48: [u64; 6],
-    rec_matrix_acc: [u64; 4],
+    source_counts: BTreeMap<BinDigest, usize>,
     twist_trace: Option<ExtractedTwistTrace>,
 }
 
@@ -509,9 +509,9 @@ fn build_fixed_point_arena(
     }
     let p_squeezed = alloc_even(&mut arena, &sq_words);
 
-    // 5. Per-child `ClaimBatch` scalar inputs, opening message buffers, descriptors (`20` cells = `40` words),
+    // 5. Per-child `ClaimBatch` scalar inputs, opening message buffers, descriptors (`18` cells = `36` words),
     //    and flattened coprocessor steps (`5` cells = `10` words per coprocessor).
-    let mut child_words = Vec::with_capacity(40 * children.len());
+    let mut child_words = Vec::with_capacity(36 * children.len());
     let mut cop_words = Vec::new();
     let mut total_cops = 0usize;
     for (c, &snap_cell) in children.iter().zip(&child_snap_cells) {
@@ -569,7 +569,6 @@ fn build_fixed_point_arena(
         child_words.extend_from_slice(&c.pre_state);
         child_words.extend_from_slice(&c.post_state);
         child_words.extend_from_slice(&c.rec_vp_bus48);
-        child_words.extend_from_slice(&c.rec_matrix_acc);
         child_words.extend_from_slice(&[batch_cell as u64, 0]);
 
         let a_nm = (c.trace.a_uniform_off + 2) as u64;
@@ -609,13 +608,29 @@ fn build_fixed_point_arena(
 
     // The book reads ID, kind arguments and dimensions from the absorbed
     // header. The point is the singleton claim or the strided round draws.
-    let mut grp_words = Vec::with_capacity(4 * groups.len());
+    // Each recursive source consumes exactly one (point, value) in the
+    // group. Neighbours share a cursor, so the book checks a partition
+    // without a variable-width multiplication or a copy of the claims.
+    let recursive: Vec<_> = children.iter().filter(|c| c.is_recursive).collect();
+    let mut grp_words = Vec::with_capacity(6 * groups.len());
     for g in groups {
+        let mut off = 0;
+        let mut grid = Vec::with_capacity(2 * (recursive.len() + 1));
+        for c in &recursive {
+            let count = c.source_counts.get(&g.summary.root_claim.matrix_id).copied().unwrap_or(0);
+            grid.extend([off, count as u64]);
+            if count != 0 {
+                off += 5 * (g.summary.root_claim.point.len() as u64 + 1);
+            }
+        }
+        grid.extend([off, 0]);
+        let grid_cell = alloc_even(&mut arena, &grid);
         grp_words.extend_from_slice(&[
             kind_tag_words(&g.summary.root_claim.kind).len() as u64,
             g.a_head_off as u64,
             g.o_alpha_off as u64,
             g.a_fval_off as u64,
+            grid_cell as u64, 0,
         ]);
     }
     let p_groups = alloc_even(&mut arena, &grp_words);
@@ -633,7 +648,7 @@ fn build_fixed_point_arena(
         p_children as u64,
         total_cops as u64,
         p_cops as u64,
-        0, // reserved, child ClaimBatch now runs inside the code-point walk
+        recursive.len() as u64,
         0,
         groups.len() as u64,
         p_groups as u64,
@@ -932,8 +947,7 @@ impl ClosedFixedPointRecursiveProver {
         let self_book = *self_prog.book_digest();
         let leaf_book = *leaf_program.book_digest();
 
-        // 1. Register public-matrix oracles & pre-verify every child proof outside `with_duplex_tap`
-        //    (so `UniformPlan::verify_bound` opening queries do not pollute the pre-opening duplex tap!).
+        // Check public pins, matrix decisions and Twist before tapping SemVM.
         let registry = FixedPointVerifier::new(leaf_program)?;
         // Registered matrices take precedence. Preserve first-match semantics
         // for caller-supplied extensions without rebuilding a Vec per child.
@@ -943,16 +957,11 @@ impl ClosedFixedPointRecursiveProver {
             match child {
                 FixedPointChildInput::Leaf {
                     program,
-                    statement,
-                    zk_proof,
                     twist_turn,
                     ..
                 } => {
                     if *program.book_digest() != leaf_book {
                         return Err(DagPcdError::StatementMismatch("leaf child book_digest mismatch"));
-                    }
-                    if let Err(e) = program.verify_zk(statement, profile, zk_proof) {
-                        return Err(DagPcdError::SemVm(e));
                     }
                     if let Some(tw) = twist_turn {
                         let tp = twist_params(tw.log_k, tw.log_t)
@@ -978,7 +987,13 @@ impl ClosedFixedPointRecursiveProver {
                     }
                 }
                 FixedPointChildInput::Recursive { child_fixed_point, .. } => {
-                    Self::verify_with_lookup(
+                    if child_fixed_point.root_matrix_claims.iter().any(|g| g.num_source_claims == 0)
+                        || child_fixed_point.root_matrix_claims.windows(2)
+                            .any(|w| w[0].root_claim.matrix_id >= w[1].root_claim.matrix_id)
+                    {
+                        return Err(DagPcdError::StatementMismatch("noncanonical child matrix groups"));
+                    }
+                    Self::check_public_claims(
                         child_fixed_point,
                         &leaf_book,
                         budget,
@@ -990,8 +1005,9 @@ impl ClosedFixedPointRecursiveProver {
             }
         }
 
-        // Replay children first, then append the independent fold transcripts
+        // Verify and record children once, then append the independent fold transcripts
         // with rebased offsets. This avoids a second child replay for points.
+        let mut openings = Vec::new();
         let (tap_res, mut tap) = with_duplex_tap(|| -> Result<Vec<ChildArenaEntry>, DagPcdError> {
             let mut entries = Vec::with_capacity(children.len());
             for child in children {
@@ -1005,7 +1021,7 @@ impl ClosedFixedPointRecursiveProver {
                         vp_settled_root,
                         twist_turn,
                     } => {
-                        let trace = program.extract_zk_verifier_trace(statement, profile, zk_proof)?;
+                        let trace = program.verify_zk_and_record(statement, profile, zk_proof, &mut openings)?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
                                 return Err(DagPcdError::StatementMismatch(
@@ -1028,16 +1044,17 @@ impl ClosedFixedPointRecursiveProver {
                             pre_state: *pre_state,
                             post_state: *post_state,
                             rec_vp_bus48: [0; 6],
-                            rec_matrix_acc: [0; 4],
+                            source_counts: BTreeMap::new(),
                             trace,
                             twist_trace: tw_tr,
                         });
                     }
                     FixedPointChildInput::Recursive { child_fixed_point, vp_settled_root } => {
-                        let trace = self_prog.extract_zk_verifier_trace(
+                        let trace = self_prog.verify_zk_and_record(
                             &child_fixed_point.statement,
                             profile,
                             &child_fixed_point.zk_proof,
+                            &mut openings,
                         )?;
                         if let Some(vp) = vp_settled_root {
                             if *vp != trace.opening_stmt_digest {
@@ -1057,7 +1074,8 @@ impl ClosedFixedPointRecursiveProver {
                             pre_state: child_fixed_point.pre_state,
                             post_state: child_fixed_point.post_state,
                             rec_vp_bus48: digest48_to_words(&child_fixed_point.vp_link_bus_port.commit),
-                            rec_matrix_acc: compute_matrix_groups_digest(&child_fixed_point.root_matrix_claims),
+                            source_counts: child_fixed_point.root_matrix_claims.iter()
+                                .map(|g| (g.root_claim.matrix_id, g.num_source_claims)).collect(),
                             trace,
                             twist_trace: None,
                         });
@@ -1068,9 +1086,15 @@ impl ClosedFixedPointRecursiveProver {
             Ok(entries)
         });
         let child_entries = tap_res?;
+        for opening in openings { opening()?; }
         let ends = squeeze_ends(&tap);
         let mut acc = CarriedMatrixAccumulator::new();
-        for (child, entry) in children.iter().zip(&child_entries) {
+        // Stable recursive prefix within each matrix, even at mixed levels.
+        // Keep the original order for frontier and VP commitments.
+        let pairs = children.iter().zip(&child_entries);
+        for (child, entry) in pairs.clone().filter(|(_, e)| e.is_recursive)
+            .chain(pairs.filter(|(_, e)| !e.is_recursive))
+        {
             match child {
                 FixedPointChildInput::Leaf { program, zk_proof, .. } => {
                     // Keccak is checked eagerly. Do not add unrelated random probes.
@@ -1214,12 +1238,32 @@ impl ClosedFixedPointRecursiveProver {
             CHECK.call_once(|| {
                 let mut changed = arena.clone();
                 let child = 2 * changed[9] as usize;
-                let batch = 2 * changed[child + 38] as usize;
+                let batch = 2 * changed[child + 34] as usize;
                 changed[batch + 10] ^= 1;
                 let rejected = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed).unwrap();
                 assert_eq!(rejected.statement.outcome, SemOutcome::Trap);
             });
         }
+        #[cfg(test)]
+        if child_entries.iter().any(|c| c.is_recursive) {
+            let group = 2 * arena[15] as usize;
+            let grid = 2 * arena[group + 4] as usize;
+            // Only alter the child's multiplicity. All parent folds, child
+            // statements, absorbed words and challenges remain valid.
+            for word in [grid + 1, grid + 2] {
+                let mut changed = arena.clone();
+                changed[word] ^= 1;
+                let bad = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], changed)?;
+                assert_eq!(bad.statement.outcome, SemOutcome::Trap);
+            }
+        }
+        #[cfg(test)]
+        eprintln!("fp children={} host_openings={} twist={} absorbed={} draws={} arena_words={} recursive_sources={} leaf_sources={}",
+            children.len(), child_entries.len(), child_entries.iter().filter(|c| c.twist_trace.is_some()).count(),
+            tap.absorbed.len(), tap.squeezed.len(), arena.len(),
+            child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>(),
+            recorded_groups.iter().map(|g| g.summary.num_source_claims).sum::<usize>()
+                - child_entries.iter().map(|c| c.source_counts.len()).sum::<usize>());
         let exec = self_prog.execute(0, 0, 0, 1 << 30, [0; 4], arena)?;
         if exec.statement.outcome != SemOutcome::Ok {
             return Err(DagPcdError::ComplianceTrap(
@@ -1290,6 +1334,23 @@ impl ClosedFixedPointRecursiveProver {
         expected_post_state: [u64; 4],
         lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
     ) -> Result<(), DagPcdError> {
+        Self::check_public_claims(proof, expected_leaf_book, expected_budget,
+            expected_pre_state, expected_post_state, lookup)?;
+        let (_, profile, _) = encode_budget_word(expected_budget)?;
+        fixed_point_semvm_verifier_program()?.verify_zk(&proof.statement, profile, &proof.zk_proof)?;
+        Ok(())
+    }
+
+    // Both callers must additionally verify the SemVM proof. The recursive
+    // prover does that while recording the pre-opening transcript.
+    fn check_public_claims<'a>(
+        proof: &ClosedFixedPointProof,
+        expected_leaf_book: &BinDigest,
+        expected_budget: DagPcdSecurityBudget,
+        expected_pre_state: [u64; 4],
+        expected_post_state: [u64; 4],
+        lookup: impl Fn(&BinDigest) -> Option<&'a dyn PublicMatrixOracle>,
+    ) -> Result<(), DagPcdError> {
         if proof.root_matrix_claims.is_empty() {
             return Err(DagPcdError::EmptyBatch);
         }
@@ -1311,7 +1372,6 @@ impl ClosedFixedPointRecursiveProver {
         if st.outcome != SemOutcome::Ok || st.entry_region != 0 || st.arg0 != 0 || st.arg1 != 0 {
             return Err(DagPcdError::StatementMismatch("invalid fixed-point statement pins or outcome"));
         }
-        let (_, profile, _) = encode_budget_word(expected_budget)?;
         let self_prog = fixed_point_semvm_verifier_program()?;
         let matrix_acc = compute_matrix_groups_digest(&proof.root_matrix_claims);
         let want_settled = fixed_point_settled_root(
@@ -1328,7 +1388,6 @@ impl ClosedFixedPointRecursiveProver {
                 "fixed-point statement settled_root does not match self_vk, leaf_vk, budget, frontier, vp_bus, and matrix_acc",
             ));
         }
-        self_prog.verify_zk(st, profile, &proof.zk_proof)?;
 
         let mut acc = CarriedMatrixAccumulator::new();
         for g in &proof.root_matrix_claims {

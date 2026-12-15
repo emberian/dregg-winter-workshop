@@ -5588,16 +5588,17 @@ impl SemVmProgram {
         Ok((digest, oracles))
     }
 
-    /// Replay a hiding `SemVmZkProof` inside an active [`dsig_field::duplex::with_duplex_tap`]
+    /// Verify a hiding `SemVmZkProof` inside an active [`dsig_field::duplex::with_duplex_tap`]
     /// session, capturing exact `0x30` word-duplex offsets, multi-coprocessor `HiddenShape` &
     /// `MaskBank` steps, `ClaimBatchProof` sumcheck rounds, `UniformPlan::code_point(rho)`,
     /// aligned 25-word `DuplexState` handoff call index, and `binpcs_opening_stmt_digest` for
     /// `fixed_point_semvm_verifier.sembook`.
-    pub(crate) fn extract_zk_verifier_trace(
+    pub(crate) fn verify_zk_and_record(
         &self,
         stmt: &SemVmStatement,
         profile: BinZkProfile,
         proof: &SemVmZkProof,
+        openings: &mut Vec<Box<dyn FnOnce() -> Result<(), SemVmError> + '_>>,
     ) -> Result<ExtractedChildZkTrace, SemVmError> {
         let shape = &proof.trace_shape;
         self.validate_shape(shape, true)?;
@@ -5830,36 +5831,8 @@ impl SemVmProgram {
             all_sparse.push(q);
         }
         // Fold bank queries (`lambda = t.challenge_ext()`) and align `t`!
-        let word_claim = if all_sparse.is_empty() {
-            None
-        } else {
-            let lambda = t.challenge_ext();
-            let mut slot_coeffs = vec![BinExt::ZERO; num_masks];
-            let mut value = BinExt::ZERO;
-            let mut pow = BinExt::ONE;
-            for q in &all_sparse {
-                for &(slot, c) in &q.terms {
-                    if slot >= num_masks {
-                        return Err(SemVmError::Opening("mask slot out of range".into()));
-                    }
-                    slot_coeffs[slot] ^= pow * c;
-                }
-                value ^= pow * q.value;
-                pow *= lambda;
-            }
-            let mut terms = Vec::with_capacity(num_masks * 5);
-            for (slot, &coeff) in slot_coeffs.iter().enumerate() {
-                if coeff == BinExt::ZERO {
-                    continue;
-                }
-                let mut w = coeff;
-                for limb in 0..5 {
-                    terms.push((reserved.bank_word_index(5 * slot + limb), w));
-                    w = w.mul_y();
-                }
-            }
-            (!terms.is_empty()).then_some(dsig_binfield::pcs::WordClaim { terms, value })
-        };
+        let word_claim = dsig_slab::zk::fold_bank_queries(&reserved, num_masks, &all_sparse, &mut t)
+            .map_err(|e| SemVmError::Opening(format!("bank: {e:?}")))?;
         t.align();
         let (_, _, calls_after_align) = dsig_field::duplex::duplex_tap_cursor();
         let snapshot_call_idx = calls_after_align - 1;
@@ -5873,9 +5846,16 @@ impl SemVmProgram {
             &[(code_point_rho.clone(), batch_final_val)],
         );
 
-        // Also verify the actual coset `UniformPlan` `BinPcs` opening on an untrapped aligned transcript
-        // (suspend tap or verify outside tap!).
-        let _ = (bound, word_claim);
+        // Defer only the opening until the outer recording closes. The
+        // continuation owns the exact verified transcript and query.
+        let pcs = opening.pcs.clone();
+        let commitment = opening.commitment.clone();
+        let plan = uplan.clone();
+        openings.push(Box::new(move || {
+            plan.verify_bound(&bound, &commitment, &[(rho, batch_final_val)],
+                word_claim.as_ref(), &pcs, &mut t)
+                .map_err(|e| SemVmError::Opening(format!("child PCS: {e:?}")))
+        }));
 
         Ok(ExtractedChildZkTrace {
             uniform_plan: uplan,
