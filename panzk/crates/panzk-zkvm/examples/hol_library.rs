@@ -3,7 +3,8 @@
 //! derivations relative to their imports. It assumes local, well-formed files.
 //! Repeat --prime-at-least N to produce one ordered, shared HOL bundle.
 //! For an already admitted library, --verify with no article uses the pinned
-//! root and the symbol projection below. --compare prices separate receipts. Only use diagnostic counters
+//! root and the symbol projection below. --derivation trans or eq_mp
+//! searches the permitted sizes for just that derivation. --compare prices separate receipts. Only use diagnostic counters
 //! and search timings on public fixtures.
 mod math_support;
 #[path = "math_support/prime.rs"]
@@ -60,6 +61,7 @@ fn main() {
     let mut files = Vec::new();
     let mut ends = Vec::new();
     let mut search = false;
+    let mut derivation = None;
     let mut save = None;
     let mut verify = None;
     let mut queries = Vec::new();
@@ -83,6 +85,11 @@ fn main() {
                 ));
                 prove = true;
             }
+            "--derivation" => {
+                derivation = Some(args.next().expect("supply a derivation name"));
+                search = true;
+                prove = true;
+            }
             "--search" => {
                 search = true;
                 prove = true;
@@ -98,6 +105,10 @@ fn main() {
             _ => files.push(arg),
         }
     }
+    assert!(
+        derivation.is_none() || (verify.is_none() && !compare),
+        "derivation selection is for proof production"
+    );
     if files.is_empty() && !queries.is_empty() {
         let path = verify.expect("supply either the article or --verify with an approved receipt");
         assert!(!compare && !search && save.is_none());
@@ -357,7 +368,7 @@ fn main() {
                     *sum += value;
                 }
                 if compare {
-                    compete(&[("independent", &dag)], claim, 1, None, None);
+                    compete(&[("independent", &dag)], claim, 1, false, None, None);
                 }
             }
             println!("independent sum steps/nodes/memos {total:?}");
@@ -376,7 +387,11 @@ fn main() {
         if prove {
             let mut candidates = vec![("trans", &warm)];
             candidates.extend(others.iter().map(|(name, d)| (*name, d)));
-            compete(&candidates, goal, queries.len(), save, verify);
+            if let Some(name) = derivation {
+                candidates.retain(|(label, _)| *label == name);
+                assert_eq!(candidates.len(), 1, "unknown derivation {name}");
+            }
+            compete(&candidates, goal, queries.len(), search, save, verify);
         }
         let mut bad = warm.clone();
         let last = bad.steps.last_mut().unwrap();
@@ -805,13 +820,14 @@ fn compete(
     candidates: &[(&str, &Dag)],
     goal: dsig_binfield::BinDigest,
     arity: usize,
+    search: bool,
     save: Option<std::path::PathBuf>,
     verify: Option<std::path::PathBuf>,
 ) {
     let theory = HolTheory::from_dag(candidates[0].1);
     let profile = BinZkProfile::Everyday80;
     assert_eq!(theory.theory_root, PRIME_ROOT);
-    let classes = budgets(arity, candidates.len() > 1 || verify.is_some());
+    let classes = budgets(arity, search || verify.is_some());
     let mut s = Search::new(prime_claim(goal, &classes));
     if let Some(path) = verify {
         math_support::verify(s.claim(), path);
