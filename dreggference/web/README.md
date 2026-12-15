@@ -52,6 +52,26 @@ The thin adapter in `wasm/` only packs linear-memory fields. It calls `WasmPool5
 - The audit dialog downloads read-only `vk_audit` JSON restricted by scope, epochs, and direction. It cannot spend or derive nullifiers.
 - Balances sum locally discovered unspent standard notes in the daemon snapshot. Typed intent and channel notes are not counted as ordinary balances.
 
+### Check an interrupted send
+
+Before relay submission the **Private send** panel displays a send reference
+(the proof-bound memo hash). Keep a private copy if you may need to check
+after a restart. Anyone who learns it could identify the transfer in the
+public memo feed. Locking clears the field. The wallet stores no send log.
+
+Reopen the original wallet, select **Check an interrupted send**, paste the
+reference and scan. The wallet compares the reference locally against
+paired deliveries whose change slot it opened and whose paths it checked.
+The result names the tree and both leaf indices in the daemon snapshot.
+This check establishes neither remote finality nor recipient access. An
+absent result can mean a delayed or incomplete feed. Never treat absence
+as permission to resend. A failed initial scan leaves local custody open
+and balances unavailable until a scan succeeds.
+
+Run `node scripts/discovery-check.mjs --prove` for the Wasm recovery
+regression and `node scripts/send-recovery-check.mjs` with Playwright
+and Chrome for the offline unlock and retry flow.
+
 ### Restoring payments after concurrent transfers
 
 The wallet scans individual deposit and proceeds envelopes alongside

@@ -332,11 +332,20 @@ export async function sealTransfer(
   return { memos, relayFields: { output_tree: tree, drgdisc3_memos: memos.map(bytesToBase64) } };
 }
 
-export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync) {
+export type SendPlacement = { tree: LeafTree; firstIndex: bigint };
+
+/** Only record pairs whose change slot we opened. A legacy envelope at
+ * the same index must never count as evidence for a paired delivery. */
+export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync,
+                               returns?: Map<string, SendPlacement>) {
   const found = await vault.scan(scope, sync.envelopes);
   for (const pair of sync.placements) {
     if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
-    found.push(...await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair));
+    const opened = await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair);
+    if (returns && opened.some(note => note.memoIndex === 1)) {
+      returns.set(bytesToHex(pair.memoHash), { tree, firstIndex: pair.firstIndex });
+    }
+    found.push(...opened);
   }
   return found.map(note => ({ ...note, tree }));
 }
@@ -352,6 +361,7 @@ export async function scanSyncPages(
     pool5_l1: new Map(), layerless_spine: new Map(),
   };
   const ownedNullifiers = new Set<string>();
+  const sendPlacements = new Map<string, SendPlacement>();
   let envelopeCount = 0;
   let sawSpent = false;
   let replayBefore = 0;
@@ -386,7 +396,7 @@ export async function scanSyncPages(
       // prefix and never asks the daemon for a particular owned leaf.
       if (data.envelopes.length || (sawSpent && data.placements.length)) replayBefore = cursor;
       envelopeCount += data.envelopes.length + 2 * data.placements.length;
-      for (const note of await scanTree(vault, scope, tree, depth, data)) {
+      for (const note of await scanTree(vault, scope, tree, depth, data, sendPlacements)) {
         const key = String(note.leafIndex);
         if (!discovered[tree].has(key)) discovered[tree].set(key, cursor);
         ownedNullifiers.add(bytesToHex(note.nullifier));
@@ -402,7 +412,7 @@ export async function scanSyncPages(
     await collectPages(load, async (page, cursor) => prune(page, cursor, true),
       { into: sync, before: replayBefore });
   }
-  return { sync, found, envelopeCount };
+  return { sync, found, envelopeCount, sendPlacements };
 }
 
 function zeroPath(depth: number): QuadPathStep[] {

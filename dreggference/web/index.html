@@ -140,6 +140,13 @@
             <button class="button primary full" id="send-submit" type="submit">Prove &amp; relay private send <span>↗</span></button>
             <p class="form-note">The relayer pays gas and receives its fee from the shielded input. Recipient memos are sealed before the proof is bound.</p>
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
+            <details id="send-lookup" class="operation-result">
+              <summary>Check an interrupted send</summary>
+              <label>Send reference<input id="send-reference" autocomplete="off" spellcheck="false" placeholder="64 hexadecimal characters"></label>
+              <p>Save this reference privately to check after reopening. It can link you to the send. This browser keeps it only while unlocked.</p>
+              <button type="button" id="check-send" class="button secondary">Scan and check reference</button>
+              <p id="send-placement" role="status"></p>
+            </details>
           </form>
           <div class="feature-intro"><p class="eyebrow">ZERO-WAIT COMPLIANCE</p><h2>Prove good standing.<br><em>Reveal nothing else.</em></h2><p>Two input notes become two output notes. A proof-bound bus links each input to clean-set inclusion and sorted-gap exclusion without publishing its history.</p><div class="metric-card"><span class="micro-label">ASSOCIATION PROOF TARGET</span><strong>&lt; 75 ms</strong><span>Actual wall time reported by your browser / relay</span></div><div class="metric-card"><span class="micro-label">BROWSER GAS BALANCE</span><strong>0 SOL</strong><span>Relayer fee is constrained inside the circuit</span></div></div>
         </div>
