@@ -1,0 +1,88 @@
+{
+  "pair_cases": 32805,
+  "seed": 5016,
+  "width": 128,
+  "depth": 64,
+  "results": [
+    {
+      "fractional_bits": 0,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 127,
+      "rounded": 128,
+      "sum_excess": 88381549,
+      "separated": 0
+    },
+    {
+      "fractional_bits": 1,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 126,
+      "rounded": 128,
+      "sum_excess": 172224266,
+      "separated": 0
+    },
+    {
+      "fractional_bits": 2,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 338366148,
+      "separated": 6
+    },
+    {
+      "fractional_bits": 3,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 663257072,
+      "separated": 36
+    },
+    {
+      "fractional_bits": 4,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 1307374188,
+      "separated": 78
+    },
+    {
+      "fractional_bits": 5,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 2568746966,
+      "separated": 103
+    },
+    {
+      "fractional_bits": 6,
+      "examples": 128,
+      "certified": 0,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 5070450162,
+      "separated": 113
+    },
+    {
+      "fractional_bits": 8,
+      "examples": 128,
+      "certified": 16,
+      "depth_bound": 0,
+      "same_greedy_id": 128,
+      "rounded": 128,
+      "sum_excess": 19408397158,
+      "separated": 124
+    }
+  ]
+}
