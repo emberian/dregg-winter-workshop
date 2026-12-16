@@ -16,6 +16,8 @@ Private registered inference and local D12 settlement. No live transactions.
 
 Funding host
   funding-peer LISTEN_IP:PORT STATE
+  compact-payout-host LISTEN_IP:PORT STATE
+  Send bounded D12 paths. Trust the pinned host for the opaque ledger pin.
   payout-host LISTEN_IP:PORT STATE
   Payout shares private ledger snapshots with funded operators. Run only on
   a ledger whose operators are trusted to read them. Pin STATE/provider.
@@ -25,8 +27,10 @@ Funding host
 Operator
   operator MODEL STATE - PRICE CAPACITY JOBS
   resume-operator MODEL STATE - PRICE CAPACITY JOBS
+  compact-payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
+  Stop serving before payout. The compact wallet runs inside the operator.
   payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
-  Stop serving before payout. Set EARNED_EXIT to the operator wallet binary.
+  For full replay, set EARNED_EXIT to the operator wallet binary.
   export-payment STATE BASE58_LEAF EXPECTED_TICK > payment.bin
 
   Set DREGG_LISTEN to a private IP:PORT and DREGG_FUNDING_PEER to the

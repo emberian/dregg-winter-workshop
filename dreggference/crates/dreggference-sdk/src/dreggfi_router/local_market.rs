@@ -116,6 +116,71 @@ pub struct LocalMarket {
     uncertain: bool,
 }
 
+/// A wallet can reconstruct this effect without unrelated ledger entries.
+/// Both the channel and spend statements must already have been verified.
+/// The checkpoint covers all predecessor state. The new root covers the
+/// ordered receipt, optional refund, and three withdrawal commitments.
+pub fn payout_effect(
+    base: Pin,
+    root: Pin,
+    channel: Pin,
+    mut spent: [Pin; 2],
+    asset: Pin,
+    due: u64,
+    deliveries: &[Vec<u8>],
+) -> Pin {
+    use dreggference_wire::pool5_joinsplit::pool5_joinsplit_memo_hash;
+    spent.sort_unstable();
+    let memo = pool5_joinsplit_memo_hash(&deliveries.iter().map(Vec::as_slice).collect::<Vec<_>>());
+    sha256(&[
+        b"DREGGFI/PAYOUT-EFFECT/v1", &base, &root, &channel, &spent[0], &spent[1],
+        &asset, &due.to_le_bytes(), &memo,
+    ])
+}
+
+impl ChainShieldedPool {
+    /// Identify one atomic PayWord payout in a verified append-only history.
+    /// Used both before publication and when reconstructing a lost reply.
+    /// This is a comparison of effects, never proof verification.
+    pub fn payout_effect_since(
+        &self,
+        before: &Self,
+        base: Pin,
+        channel: Pin,
+        asset: Pin,
+        due: u64,
+    ) -> Result<Pin, String> {
+        let invalid = || "not an isolated PayWord claim and withdrawal".to_string();
+        let start = before.published_memos.len();
+        let added = self.published_memos.get(start..).ok_or_else(invalid)?;
+        let first = before.tree.len();
+        let refund = match added.len() {
+            1 => None,
+            2 => Some((first + 1, start + 1)),
+            _ => return Err(invalid()),
+        };
+        if due == 0
+            || self.pool_scope != before.pool_scope
+            || before.vault_balance(&asset).checked_sub(due) != Some(self.vault_balance(&asset))
+            || self.tree.len() != first + added.len() as u32 + 3
+            || self.payword_refunds.get(&channel) != Some(&refund)
+            || self.payword_refunds.len() != before.payword_refunds.len() + 1
+            || before.is_nullifier_spent(&channel)
+            || !self.is_nullifier_spent(&channel)
+            || self.spent_nullifier_count() != before.spent_nullifier_count() + 3
+        {
+            return Err(invalid());
+        }
+        let mut new = self.spent_nullifiers.difference(&before.spent_nullifiers)
+            .copied().filter(|nf| *nf != channel);
+        let spent = [new.next().ok_or_else(invalid)?, new.next().ok_or_else(invalid)?];
+        if new.next().is_some() {
+            return Err(invalid());
+        }
+        Ok(payout_effect(base, self.current_root(), channel, spent, asset, due, added))
+    }
+}
+
 impl LocalMarket {
     /// Opens or creates a private market directory. The exclusive lock blocks
     /// competing opens until drop and survives replacement of the head file.

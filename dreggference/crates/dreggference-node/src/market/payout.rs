@@ -1,5 +1,7 @@
-//! Private payout peer. The selected operator can read a sensitive
-//! checkpoint. Only independently replayed transitions enter host history.
+//! The private host chooses full disclosure or compact D12 openings.
+//! Only independently replayed transitions enter host history.
+#[path = "compact.rs"]
+mod compact;
 use super::{
     close, funding_peer::Observation, operator_claim, payout_apply, payout_rpc, policy_digest,
     LocalMarket, ReceiptPqKey, ReservationRequest, Result, QUOTE,
@@ -14,9 +16,7 @@ use dreggference_wire::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
     io::Write,
-    os::unix::fs::DirBuilderExt,
     path::Path,
     process::{Command, Stdio},
 };
@@ -54,6 +54,17 @@ enum Request<'a> {
         claim: &'a [u8],
         spend: &'a [u8],
     },
+    CompactFetch {
+        payment: &'a [u8],
+    },
+    CompactSubmit {
+        payment: &'a [u8],
+        base: Word,
+        effect: Word,
+        due: u64,
+        claim: &'a [u8],
+        spend: &'a [u8],
+    },
 }
 #[derive(Serialize, Deserialize)]
 enum Reply<'a> {
@@ -73,6 +84,23 @@ enum Reply<'a> {
     },
     Moved,
     Accepted(Word),
+    Compact {
+        index: u32,
+        nf: Word,
+        reservation: Word,
+        head: Word,
+        buyer: &'a [u8],
+        first: u32,
+        root: Word,
+        witness: &'a [u8],
+    },
+    CompactSpent {
+        index: u32,
+        nf: Word,
+        reservation: Word,
+        receipt: compact::Receipt,
+    },
+    CompactAccepted(compact::Receipt),
 }
 fn take<const N: usize>(bytes: &mut &[u8]) -> Result<[u8; N]> {
     let (word, rest) = bytes
@@ -154,8 +182,16 @@ fn authenticate(binding: Word, mut packet: &[u8]) -> Result<(Word, Word, Request
     Ok((leaf, sha256(&[&pk]), decode(packet)?))
 }
 
-pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn handle(root: &Path, binding: Word, packet: &[u8], compact: bool) -> Result<Vec<u8>> {
     let (leaf, key, request) = authenticate(binding, packet)?;
+    if compact
+        != matches!(
+            request,
+            Request::CompactFetch { .. } | Request::CompactSubmit { .. }
+        )
+    {
+        return Err("payout disclosure mode differs from host".into());
+    }
     let raw = close::read(&root.join(name(leaf)), 4096 + ReservationRequest::MAX_LEN)?;
     let g: Grant = decode(&raw)?;
     let r = ReservationRequest::from_bytes(g.reservation)?;
@@ -169,7 +205,10 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8
     // A funded operator alone has no read access. Require the buyer's
     // cumulative PayWord before disclosing even one private snapshot.
     let payment = match &request {
-        Request::Fetch { payment } | Request::Submit { payment, .. } => *payment,
+        Request::Fetch { payment }
+        | Request::Submit { payment, .. }
+        | Request::CompactFetch { payment }
+        | Request::CompactSubmit { payment, .. } => *payment,
     };
     let mut verifier = ShieldedPayWordVerifier::new(
         r.terms,
@@ -192,6 +231,16 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8
         return Err("payout outside ordered history".into());
     }
     let head = host.pin().ok_or("missing checkpoint")?;
+    if !pool.is_nullifier_spent(&g.nf) {
+        let amount = r
+            .terms
+            .registered_amount()
+            .map_err(|_| "invalid payout amount")?;
+        pool.check_payout_room(earned < amount)?;
+        if pool.vault_balance(&QUOTE) < earned {
+            return Err("insufficient payout reserves".into());
+        }
+    }
     let reply = |value: Reply<'_>| -> Result<Vec<u8>> { Ok(bincode::serialize(&value)?) };
     match request {
         Request::Fetch { .. } => {
@@ -218,9 +267,39 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8
                 ledger: &bytes,
             })
         }
+        Request::CompactFetch { .. } => {
+            if let Some(terminal) = host.first_spend(g.nf)? {
+                let receipt = compact::recover(&host, terminal, g.nf, earned)?;
+                return reply(Reply::CompactSpent {
+                    index: g.index,
+                    nf: g.nf,
+                    reservation,
+                    receipt,
+                });
+            }
+            let witness = super::compact_tree::witness_for_pool(pool, g.index)?;
+            reply(Reply::Compact {
+                index: g.index,
+                nf: g.nf,
+                reservation,
+                head,
+                buyer: g.buyer,
+                root: pool.current_root(),
+                first: pool.tree().len(),
+                witness: &witness,
+            })
+        }
         Request::Submit {
             base,
-            terminal,
+            terminal: expected,
+            due,
+            claim,
+            spend,
+            ..
+        }
+        | Request::CompactSubmit {
+            base,
+            effect: expected,
             due,
             claim,
             spend,
@@ -243,13 +322,28 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8
             drop(host);
             let (candidate, verified_pin) =
                 payout_apply::apply(candidate, g.nf, due, claim, spend)?;
-            if verified_pin != terminal {
-                return Err("operator and host disagree on terminal".into());
-            }
+            let terminal = verified_pin;
             let mut host = LocalMarket::open(root)?;
             if host.pin() != Some(head) {
                 return reply(Reply::Moved);
             }
+            let receipt = if compact {
+                let prior = host.pool().ok_or("missing payout predecessor")?;
+                let effect = candidate.payout_effect_since(prior, base, g.nf, QUOTE, due)?;
+                if expected != effect {
+                    return Err("operator and host disagree on transition".into());
+                }
+                Some(compact::Receipt {
+                    base,
+                    terminal,
+                    effect,
+                })
+            } else {
+                if expected != terminal {
+                    return Err("operator and host disagree on terminal".into());
+                }
+                None
+            };
             if host.commit(candidate)? != terminal {
                 return Err("wrong committed terminal".into());
             }
@@ -258,7 +352,7 @@ pub(super) fn handle(root: &Path, binding: Word, packet: &[u8]) -> Result<Vec<u8
             if std::env::var_os("DREGG_CUT_PAYOUT_COMMIT").is_some() {
                 std::process::exit(75);
             }
-            reply(Reply::Accepted(terminal))
+            reply(receipt.map_or(Reply::Accepted(terminal), Reply::CompactAccepted))
         }
     }
 }
@@ -310,10 +404,15 @@ fn withdraw(dir: &Path, authority: &[u8; 72]) -> Result<Word> {
 
 pub(super) fn run(args: &[String]) -> Result<()> {
     if let [cmd, listen, state] = args {
-        if cmd == "--payout-host" {
+        if cmd == "--payout-host" || cmd == "--compact-payout-host" {
             let root =
                 std::env::var_os("DREGG_MARKET_ROOT").ok_or("payout host needs ordered ledger")?;
-            return payout_rpc::serve(listen, Path::new(state), Path::new(&root));
+            return payout_rpc::serve(
+                listen,
+                Path::new(state),
+                Path::new(&root),
+                cmd == "--compact-payout-host",
+            );
         }
     }
     let [cmd, state, id, tick, provider] = args else {
@@ -321,7 +420,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             "expected payout-host LISTEN STATE or payout OPERATOR LEAF TICK PROVIDER".into(),
         );
     };
-    if cmd != "--payout" {
+    if cmd != "--payout" && cmd != "--compact-payout" {
         return Err("invalid payout command".into());
     }
     let root = Path::new(state);
@@ -341,6 +440,10 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             signed(key, binding, leaf, &bincode::serialize(&body)?)
         })
     };
+    if cmd == "--compact-payout" {
+        let terminal = compact::collect(&job, &paid, leaf, expected, call)?;
+        return Ok(std::io::stdout().lock().write_all(&terminal)?);
+    }
     for _ in 0..3 {
         let reply = call(Request::Fetch { payment })?;
         let (index, nf, reservation, pin, active) = match decode(&reply)? {
@@ -393,24 +496,17 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         if pool.leaf_commitment(index.into()) != Some(leaf) || pool.is_nullifier_spent(&nf) {
             return Err("wrong or spent payout leaf".into());
         }
-        let (authority, claim) = operator_claim::prove(&paid, &pool, index, descriptor(buyer)?)?;
+        let attempt = job.join(format!("payout-{}", bs58::encode(pin).into_string()));
+        let (authority, claim) =
+            operator_claim::prove(&paid, &attempt, &pool, index, descriptor(buyer)?)?;
         if authority[..32] != pin || authority[32..64] != nf || authority[64..] != due.to_le_bytes()
         {
             return Err("worker claim authority changed".into());
-        }
-        let attempt = job.join(format!("payout-{}", bs58::encode(pin).into_string()));
-        if !attempt.try_exists()? {
-            fs::DirBuilder::new().mode(0o700).create(&attempt)?;
-            File::open(&job)?.sync_all()?;
-        }
-        if !attempt.symlink_metadata()?.is_dir() {
-            return Err("wrong payout directory".into());
         }
         // claim.pin denotes a live shared writer to earned_exit. This
         // local wallet copy is only a candidate against the pinned snapshot.
         ensure(&attempt, "snapshot.pin", &pin)?;
         ensure(&attempt, "ledger.bin", bytes)?;
-        ensure(&attempt, "claim.bin", &claim)?;
         let terminal = withdraw(&attempt, &authority)?;
         let spend = close::read(&attempt.join("spend.bin"), LIMIT)?;
         let (name, message) = intent(terminal);

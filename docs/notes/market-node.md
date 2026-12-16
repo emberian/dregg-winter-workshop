@@ -57,6 +57,45 @@ The paid exercise exits the first buyer after controller admission and reopens t
 
 ## Collect from the operator after the buyer leaves
 
+### Compact payout
+
+Use this mode when the worker should receive only its funding witness and refund delivery descriptor. It needs no ledger mount or external wallet executable. The pinned host still orders the ledger, authorizes the unspent state, checks reserves and supplies the opaque terminal digest. Use the full mode below when the operator must independently replay the complete private ledger. Neither mode establishes public finality.
+
+```sh
+scripts/check-market-node compact MODEL.gguf NEW_PRIVATE_DIR ROW_CACHE
+```
+
+For separate processes, set the same auction tier at funding and payout. Give the host a new private state directory, distinct from any full payout service. Provision its public `provider` file independently to the operator. Endpoint state remembers its disclosure mode. Starting a compact service under a retained full identity or the reverse fails. Older state without a mode marker requires a new endpoint and fresh pinning.
+
+```sh
+# Host
+DREGG_MARKET_ROOT="$LEDGER" market-node compact-payout-host 127.0.0.1:0 "$COMPACT_STATE"
+# Operator, after stopping service
+DREGG_LOCAL_WORKER=43 market-node compact-payout "$STATE" "$LEAF" "$TICK" "$PROVIDER" > terminal.bin
+# Buyer, even if the terminal file was never delivered
+DREGG_MARKET_ROOT="$LEDGER" market-node recover-balance "$ORDER" 3 3 1 "$FUNDED_PIN"
+```
+
+The host verifies the awarded key and earned cumulative PayWord. It opens the funding leaf and rightmost occupied leaf together. The worker checks the two paths against the authenticated root and count, then reconstructs the receipt and optional change paths locally. It checks the claim slab, decrypts its exact receipt, proves the withdrawal, verifies it, and derives the new tree root including all three spend outputs. Neither the other users' memos nor the pool's spent set or liability map travels in the reply. The proof exposes the note count, position and neighboring commitments. The current cap is 2,216 bytes for the tree witness and 4,300 for the application reply. The submission still contains both proofs.
+
+The worker signs the expected effects before submitting. They bind the prior pin, channel nullifier, resulting tree root, two spend markers, asset, amount and ordered delivery hash. The full request signature separately covers the proof bytes and QUIC channel. The host checks both proofs, rederives the effects from its own ledger, and compares the head before commit. The worker relies on the authenticated host for the mapping from these checked effects to a private ledger pin. The host can reconstruct the same mapping from the first accepted spend and its predecessor after restart. No separate host receipt file is needed. Protect the ordered history against rollback and loss.
+
+The shared [wallet API](../../dreggference/crates/dreggference-node/src/paid_service/compact.rs) accepts an independently held worker vault. The host calls `tree::witness_for_pool`. An operator authenticates the lease, paid amount, channel nullifier, current root and count, then uses `FundingWitness::path` to refresh its channel proof. `FundingWitness::withdraw` takes the verified channel identity, earned amount, optional cached proof and a `Delivery` carrying the exact funded amount, slab, encrypted envelopes, vault and tier. It returns spend bytes and the expected final tree root. These are still a candidate. The registered node supplies the ordered host protocol. An encrypted replacement must supply its own verified lease and voucher before using this API.
+
+The fresh compact run delivered a 20,138,843-byte registered proof, recovered the same token after one reconnect, paid 3 and returned 6 unused units. The worker used no external wallet program. Its compact attempt directory contained `claim.bin`, a 32-byte keyed `claim.tag`, and `spend.bin`. The served and standalone browser workbenches both checked that claim. A separate regression opened a single-output exhausted channel from the two-operator purchase and matched the final ordered root. Use the second operator's `DREGG_LOCAL_WORKER` and the run from `scripts/check-market-network` for `exhausted_channel_uses_the_actual_ordered_position`.
+
+After 209 unrelated deposits in an isolated paid run, full replies grew from 13,130 to 19,858 bytes. Compact replies grew from 1,956 to 2,404 bytes. These counts exclude transport framing. Cold recovery succeeded twice after the worker stopped before submission, then the host died immediately after commit and a later deposit moved the ledger. The 2,420-byte operator signature was sufficient above the common job files after commit. On the fresh compact run, the baseline was 5,400 bytes. The 535,177 bytes of attempt files alone failed to recover the receipt. Baseline size depends on the provider descriptor and attempt size depends on randomized proofs. A same-size damaged signature also failed. Keep the entire attempt while settlement is unresolved. See the [retention study](receipt-retention.md#a-second-consumer-cares-about-intent).
+
+Run the compact interruption check against a previous three-tick, one-token run. It works in an isolated fork. The deliberate interruption settings are for tests only.
+
+```sh
+DREGG_NETWORK_RUN="$PAID_RUN" VERIFIED_PURCHASE="$MARKET_NODE" \
+  cargo test --profile dev --locked -j2 -p dreggference-node --bin market-node \
+  compact_worker_after_intent_and_host_death -- --ignored --nocapture --test-threads=1
+```
+
+### Full checkpoint payout
+
 To run the complete iroh purchase and operator payout on private loopback, build the same two binaries as above, then run the following with a new directory.
 
 ```sh
@@ -99,7 +138,7 @@ Use tick 0 to recover a timeout. The ordinary `balance` command still checks an 
 3. The worker proves on the current root and uses its wallet to inspect the exact receipt, prove the spend and confirm the candidate transition. It saves a signed candidate before submission. The host independently replays the claim and spend proofs, checks the public debit and destination, and compares the candidate pin. The wallet checks which private receipt it spent. The host relies on the operator signature for that association.
 4. Verification runs outside the ledger lock. If the predecessor changes before commit, the worker can try a fresh snapshot up to three times. The worker keeps its randomized claim and spend per attempt. After a committed spend, the original accepted terminal must match a signed candidate for this reservation and payment. A timeout or unrelated later deposit cannot supply that evidence.
 
-The following regression uses a completed one-token iroh job in an isolated fork. It creates an authentic grant from the original funding inputs, evicts the old root, removes buyer availability, kills the payout host immediately after commit, advances the ledger again and retrieves the original receipt twice. It exercises unauthorized reads, incorrect ticks, changed spend bytes, wrong debits and buyer recovery without a local exit package. The test-only `DREGG_CUT_PAYOUT_COMMIT=1` terminates the host with status 75.
+The following full-mode regression uses a completed one-token iroh job in an isolated fork. It creates an authentic grant from the original funding inputs, evicts the old root, removes buyer availability, kills the payout host immediately after commit, advances the ledger again and retrieves the original receipt twice. It exercises unauthorized reads, incorrect ticks, changed spend bytes, wrong debits and buyer recovery without a local exit package. The test-only `DREGG_CUT_PAYOUT_COMMIT=1` terminates the host with status 75.
 
 ```sh
 DREGG_NETWORK_RUN="$PAID_RUN" VERIFIED_PURCHASE="$MARKET_NODE" EARNED_EXIT="$EARNED_EXIT" \
@@ -185,8 +224,28 @@ DREGG_OPEN_FULL=1 DREGG_BONSAI_2B_GGUF="$MODEL" DREGG_OPEN_CACHE="$PAID_RUN/oper
   -p dreggference-node --lib registered_open_weight_probe -- --ignored --nocapture --test-threads=1
 ```
 
+## Sharing one weight evaluation across requests
+
+The [cohort experiment](../../dreggference/crates/dreggference-node/src/bonsai_engine/meter/open_weight_probe/cohort.rs) runs four distinct two-token inputs from fresh sequence states. The auditor knows the model, request order, row boundaries, and all opened activations. Only rows that use the same registered projection can share a proof. No sampling decisions, payment authorizations or recurrent states cross requests.
+
+| Four requests over all 97 projections | Prove | Verify | Opened proof size |
+| --- | ---: | ---: | ---: |
+| Separate proofs | 3.988 s | 4.018 s | 64,062,988 B |
+| Separate claims in one list per weight | 3.980 s | 4.027 s | 64,051,639 B |
+| One stacked matrix per weight | 1.144 s | 1.150 s | 63,607,171 B |
+
+These hbox timers cover the proof calls and the verifier's activation comparison. They exclude model loading, forward execution, input capture, checkpoint preparation and negative controls. The experiment retained 63,455,232 bytes of input and output rows. Buyer setup took 1.86 s for this run. Read the timings as a comparison within a single run on a shared machine.
+
+Repeating after the current model-engine updates gave 4.007 s separately, 4.021 s in a list and 1.151 s stacked, with identical proof sizes. A list still evaluates each weight matrix four times. Stacking the independent rows lets one sumcheck authenticate all four products against a single weight evaluation. The same approach gave 1.053 s verification for two requests versus 2.019 s separately. The four-request proof size fell by less than 1 percent. This is useful when a trusted auditor has several jobs ready together. It provides no cross-user confidentiality. Reordering or removing one request, or changing an output, invalidated the proof for every projection. Losing a participant before the batch is fixed requires a new transcript. Waiting time for a cohort and independent delivery to each buyer remain unmeasured.
+
+```sh
+DREGG_BONSAI_2B_GGUF="$MODEL" DREGG_OPEN_CACHE="$PAID_RUN/operator/state/rows" \
+  DSIG_THREADS=2 RAYON_NUM_THREADS=2 cargo test --profile dev --locked -j2 \
+  -p dreggference-node --lib registered_shared_auditor_cohort -- --ignored --nocapture --test-threads=1
+```
+
 ## Cross-protocol follow-ups
 
-* **Compact operator wallet.** Replace the full private checkpoint with authenticated membership paths and a transition witness. Preserve independent receipt discovery, spend verification and terminal confirmation across root eviction.
+* **Host retention.** Compact payout still requires ordered host history. The host uses complete snapshots and keeps up to 8,193 pins for the 8,192-leaf workshop checkpoint. An incremental store must reproduce the predecessor and the first accepted spend before reclaiming anything.
 * **Time and payment authority.** The funding observer signs a fresh challenge but uses a fixed slot. An independent advancing slot must travel with the accepted head and be checked again after a long computation. Exercise two orders, advance one to timeout while the other has pending work, and distinguish a new release from an already acknowledged payment. The SDK's delegated watch can schedule collection. It cannot sign a wallet spend.
-* **Other roles.** Keygate already has policy-controlled anonymous tab release. Test whether it can hold the Pool5 payer authority and persist the exact verified Powercall before releasing a frame. Onion's relay gate meters cells separately. Require a proof retry to count actual relay traffic without advancing the inference meter twice. Neither integration is active here.
+* **Other roles.** Keygate’s existing anonymous tab uses DRGPOOL2 and DRGTAB01, with a caller-supplied audit result. Pool5 would need a separate authority adapter binding a verified Powercall to the exact lease. Onion's relay gate meters cells separately. Require a proof retry to count actual relay traffic without advancing the inference meter twice. Neither integration is active here.

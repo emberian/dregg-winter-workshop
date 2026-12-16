@@ -9,8 +9,9 @@ use dreggference_node::{
 use dreggference_sdk::dreggfi_router::{ChainShieldedPool, WalletPublicDescriptor};
 use dreggference_wire::{
     mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN},
-    pool5::pool5_nullifier,
+    pool5::{pool5_nullifier, POOL5_QUAD_DEPTH},
     pool5_payword::{Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier},
+    pool_spend::QuadStep,
     receipt::sha256,
     tab_voucher::{TabTickFrame, TAB_TICK_WIRE_BYTES},
 };
@@ -23,6 +24,11 @@ use std::{
 use zeroize::Zeroizing;
 
 type Word = [u8; 32];
+// The ordered workshop host settles positive claims at slot 450 before
+// the registered expiry at 500. Neither is a remote clock observation.
+const CLAIM_SLOT: u64 = 450;
+const CLAIM_EXPIRY: u64 = 500;
+const LEAF_LIMIT: u32 = 1 << (2 * POOL5_QUAD_DEPTH);
 const OPEN: &str = "claim.opening";
 const MAGIC: &[u8; 8] = b"DRGEPAY1";
 const DOMAIN: &[u8] = b"dreggference/operator/earned/v1";
@@ -118,7 +124,6 @@ pub(super) struct Payment {
     cache_key: Zeroizing<Word>,
     secret: Zeroizing<Word>,
     salt: Zeroizing<[u8; 24]>,
-    job: std::path::PathBuf,
     // Keep the per-job journal locked through claim publication.
     _meter: WorkerMeter,
 }
@@ -185,7 +190,6 @@ pub(super) fn recover(root: &Path, leaf: Word, expected: u32) -> Result<Payment>
         )),
         secret: Zeroizing::new(*secret),
         salt: Zeroizing::new(salt),
-        job,
         _meter: meter,
     })
 }
@@ -194,9 +198,9 @@ impl Payment {
     fn settlement(&self, index: u32) -> Result<(Word, u64)> {
         let r = &self.request;
         let t = r.terms;
-        if index >= 1 << 24
+        if index >= LEAF_LIMIT
             || r.plan.request.asset != QUOTE
-            || t.expiry_slot != 500
+            || t.expiry_slot != CLAIM_EXPIRY
             || escrow::worker_root()? != t.payee_owner_root
         {
             return Err("wrong local worker or settlement channel".into());
@@ -218,6 +222,12 @@ impl Payment {
     pub(super) fn key(&self) -> &ReceiptPqKey {
         &self.key
     }
+    pub(super) fn reserved(&self) -> Result<u64> {
+        self.request
+            .terms
+            .registered_amount()
+            .map_err(|_| "invalid registered amount".into())
+    }
     pub(super) fn wire(&self) -> [u8; TAB_TICK_WIRE_BYTES] {
         self.frame.to_wire_bytes()
     }
@@ -237,14 +247,12 @@ impl Payment {
 // immutable result per authorized attempt, including across a lost response.
 // Never return an unrelated, damaged or substituted proof from this cache.
 fn cached_claim(
-    job: &Path,
+    path: &Path,
     id: Word,
     cache_key: &Word,
     create: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Vec<u8>> {
     const MAX: usize = 16 << 20;
-    let name = format!("claim-{}.bin", bs58::encode(id).into_string());
-    let path = job.join(&name);
     let tag = |proof: &[u8]| {
         let mut hash = blake3::Hasher::new_keyed(cache_key);
         hash.update(b"dreggference/operator/claim-cache/v1");
@@ -253,23 +261,30 @@ fn cached_claim(
         hash.finalize()
     };
     if path.try_exists()? {
-        let mut bytes = read(&path, MAX + 32, true)?;
-        let end = bytes.len().checked_sub(32).ok_or("short worker claim")?;
-        let (proof, saved) = bytes.split_at(end);
-        if proof.is_empty() || tag(proof) != blake3::Hash::from_bytes(saved.try_into()?) {
+        if !path.symlink_metadata()?.is_dir() {
+            return Err("invalid payout attempt".into());
+        }
+        let mut bytes = read(&path.join("claim.bin"), MAX, true)?;
+        let saved = read(&path.join("claim.tag"), 32, true)?;
+        if bytes.is_empty() || tag(&bytes) != blake3::Hash::from_bytes(saved.as_slice().try_into()?)
+        {
             return Err("wrong or damaged retained worker claim".into());
         }
-        bytes.truncate(end);
         return Ok(std::mem::take(&mut *bytes));
     }
-    let mut bytes = create()?;
+    // Publish the proof and its keyed context together. The held worker
+    // journal excludes competing writers. Both the wallet and the browser
+    // consume this exact claim.bin. No second proof copy is needed.
+    let bytes = create()?;
     if bytes.is_empty() || bytes.len() > MAX {
         return Err("invalid worker claim size".into());
     }
-    let auth = tag(&bytes);
-    bytes.extend_from_slice(auth.as_bytes());
-    close::retain(job, &name, &bytes)?;
-    bytes.truncate(bytes.len() - 32);
+    let parent = path.parent().ok_or("missing job directory")?;
+    let tmp = tempfile::tempdir_in(parent)?;
+    close::retain(tmp.path(), "claim.bin", &bytes)?;
+    close::retain(tmp.path(), "claim.tag", tag(&bytes).as_bytes())?;
+    std::fs::rename(tmp.path(), path)?;
+    std::fs::File::open(parent)?.sync_all()?;
     Ok(bytes)
 }
 
@@ -278,50 +293,113 @@ fn cached_claim(
 /// model or private order directory is required.
 pub(super) fn prove(
     paid: &Payment,
+    attempt: &Path,
     pool: &ChainShieldedPool,
     index: u32,
     buyer: WalletPublicDescriptor,
 ) -> Result<([u8; 72], Vec<u8>)> {
+    LiveLease::admit_local(
+        pool,
+        paid.request.plan.request.scope,
+        QUOTE,
+        u64::from(index),
+        paid.request.terms,
+        *paid.secret,
+        *paid.salt,
+        CLAIM_SLOT,
+    )?;
+    let (_, pin) = pool.export_ledger()?;
+    let (path, root) = pool
+        .tree()
+        .opening(index)
+        .ok_or("missing live worker path")?;
+    prove_compact(
+        paid,
+        attempt,
+        pin,
+        index,
+        pool.tree().len(),
+        root,
+        path,
+        buyer,
+    )
+}
+
+fn check_inclusion(
+    leaf: Word,
+    index: u32,
+    first: u32,
+    root: Word,
+    path: &[QuadStep],
+    refund: bool,
+) -> Result<()> {
+    if index >= first {
+        return Err("funding index outside occupied prefix".into());
+    }
+    super::compact_tree::check_room(first, refund)?;
+    super::compact_tree::check_path(leaf, index, root, path)?;
+    Ok(())
+}
+
+/// The pinned host authenticates the unspent status, reserves, append
+/// position, scope and root at this checkpoint. Verify inclusion from the
+/// private channel before using even a previously generated claim.
+pub(super) fn prove_compact(
+    paid: &Payment,
+    attempt: &Path,
+    pin: Word,
+    index: u32,
+    first: u32,
+    root: Word,
+    path: Vec<QuadStep>,
+    buyer: WalletPublicDescriptor,
+) -> Result<([u8; 72], Vec<u8>)> {
     let (nf, due) = paid.settlement(index)?;
     let terms = paid.request.terms;
+    let scope = paid.request.plan.request.scope;
+    let amount = terms
+        .registered_amount()
+        .map_err(|_| "invalid reserved amount")?;
+    let leaf = terms
+        .channel_note(QUOTE, amount, &paid.secret, *paid.salt)
+        .commitment();
+    if pin == [0; 32]
+        || scope == [0; 32]
+        || leaf != paid.request.leaf
+        || terms.expiry_slot <= CLAIM_SLOT
+        || due == 0
+        || due > amount
+    {
+        return Err("wrong worker funding or collection window".into());
+    }
+    check_inclusion(leaf, index, first, root, &path, due < amount)?;
     if buyer.owner_root != terms.payer_refund_owner_root || buyer.verify().is_err() {
         return Err("wrong or invalid refund descriptor".into());
     }
-    let scope = paid.request.plan.request.scope;
-    LiveLease::admit_local(
-        pool,
-        scope,
-        QUOTE,
-        u64::from(index),
-        terms,
-        *paid.secret,
-        *paid.salt,
-        450,
-    )?;
-    let (_, pin) = pool.export_ledger()?;
     let mut authority = [0; 72];
     authority[..32].copy_from_slice(&pin);
     authority[32..64].copy_from_slice(&nf);
     authority[64..].copy_from_slice(&due.to_le_bytes());
     let id = sha256(&[
-        b"dreggference/operator/claim/v1",
+        b"dreggference/operator/claim/v2",
         &authority,
+        &scope,
+        &root,
+        &index.to_le_bytes(),
+        &first.to_le_bytes(),
+        &CLAIM_SLOT.to_le_bytes(),
         &paid.reservation,
         &paid.frame.to_wire_bytes(),
         &buyer.dir_id,
         &[super::tier().tag()],
     ]);
-    let bytes = cached_claim(&paid.job, id, &paid.cache_key, || {
-        let (path, root) = pool
-            .tree()
-            .opening(index)
-            .ok_or("missing live worker path")?;
+    let bytes = cached_claim(attempt, id, &paid.cache_key, || {
         let opening = escrow::Opening {
             secret: *paid.secret,
             salt: *paid.salt,
             scope,
             index,
-            first: pool.tree().len(),
+            first,
             root,
             path,
             buyer,
@@ -390,6 +468,40 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn compact_claim_requires_exact_funded_path_and_room_for_refund() -> Result<()> {
+        use dreggference_wire::pool5::SparsePool5Tree;
+        let mut tree = SparsePool5Tree::new(POOL5_QUAD_DEPTH).unwrap();
+        let terms =
+            *ShieldedPayWordPayer::new([1; 32], [2; 32], 3, 2, CLAIM_EXPIRY, [3; 32], [4; 32])
+                .map_err(|e| format!("{e:?}"))?
+                .terms();
+        let leaf = terms.channel_note(QUOTE, 6, &[5; 32], [6; 24]).commitment();
+        tree.insert([7; 32]).unwrap();
+        let (index, old) = tree.insert(leaf).unwrap();
+        tree.insert([8; 32]).unwrap();
+        let (mut path, root) = tree.opening(index).unwrap();
+        let first = tree.len();
+        check_inclusion(leaf, index, first, root, &path, true)?;
+        assert!(check_inclusion(leaf, index, first, old, &path, true).is_err());
+        assert!(check_inclusion(leaf, 0, first, root, &path, true).is_err());
+        assert!(check_inclusion(leaf, index, index, root, &path, true).is_err());
+        assert!(check_inclusion(leaf, index, first, root, &path[1..], true).is_err());
+        assert!(check_inclusion(leaf, index, LEAF_LIMIT - 1, root, &path, true).is_err());
+        assert!(check_inclusion(leaf, index, LEAF_LIMIT - 1, root, &path, false).is_err());
+        assert!(check_inclusion(leaf, index, LEAF_LIMIT - 2, root, &path, true).is_err());
+        assert!(check_inclusion(leaf, index, LEAF_LIMIT - 4, root, &path, true).is_err());
+        check_inclusion(leaf, index, LEAF_LIMIT - 4, root, &path, false)?;
+        check_inclusion(leaf, index, LEAF_LIMIT - 5, root, &path, true)?;
+        path[0].position |= 4;
+        assert_eq!(
+            dreggference_wire::pool_spend::quad_path_root(&leaf, &path),
+            root
+        );
+        assert!(check_inclusion(leaf, index, first, root, &path, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn worker_claim_cache_binds_operator_and_attempt() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let job = dir.path();
@@ -397,16 +509,19 @@ mod tests {
         let id = [8; 32];
         let other = [9; 32];
         let never = || -> Result<Vec<u8>> { panic!("regenerated a retained claim") };
-        let original = cached_claim(job, id, &key, || Ok(vec![1, 2, 3]))?;
-        assert_eq!(cached_claim(job, id, &key, never)?, original);
-        assert!(cached_claim(job, id, &[12; 32], never).is_err());
-        let path = |name: Word| job.join(format!("claim-{}.bin", bs58::encode(name).into_string()));
-        fs::copy(path(id), path(other))?;
-        assert!(cached_claim(job, other, &key, never).is_err());
-        let mut damaged = fs::read(path(id))?;
+        let attempt = job.join("attempt");
+        let original = cached_claim(&attempt, id, &key, || Ok(vec![1, 2, 3]))?;
+        assert_eq!(cached_claim(&attempt, id, &key, never)?, original);
+        assert!(cached_claim(&attempt, id, &[12; 32], never).is_err());
+        assert!(cached_claim(&attempt, other, &key, never).is_err());
+        let file = attempt.join("claim.bin");
+        let mut damaged = fs::read(&file)?;
         damaged[0] ^= 1;
-        fs::write(path(id), damaged)?;
-        assert!(cached_claim(job, id, &key, never).is_err());
+        fs::write(&file, damaged)?;
+        assert!(cached_claim(&attempt, id, &key, never).is_err());
+        fs::write(&file, &original)?;
+        fs::remove_file(attempt.join("claim.tag"))?;
+        assert!(cached_claim(&attempt, id, &key, never).is_err());
         Ok(())
     }
 
