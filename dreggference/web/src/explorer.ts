@@ -1,4 +1,5 @@
 import markup from "./explorer.html?raw";
+import captures from "./proof-captures.json";
 import { bytesToHex, hexToBytes } from "./encoding";
 import { stage, attachReplay } from "./stage";
 import { explorerTransactionUrl } from "./api";
@@ -73,6 +74,24 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
   };
   root.classList.add("receipt-explorer");
   root.innerHTML = markup;
+  const more = el("more-captures") as HTMLSelectElement;
+  const titles: Record<string, string> = {
+    send: "Send", return: "Return", "payword-1": "PayWord · first close", "payword-browser": "PayWord · browser",
+  };
+  for (const [sig, {name}] of Object.entries(captures)) {
+    if (!examples.includes(sig)) more.add(new Option(titles[name] ?? name, sig));
+  }
+  more.onchange = () => void load(more.value);
+  const jumps = root.querySelectorAll<HTMLButtonElement>("[data-section]");
+  for (const jump of jumps) {
+    const target = el(jump.dataset.section!);
+    jump.onclick = () => {
+      if (target instanceof HTMLDetailsElement) target.open = true;
+      target.tabIndex = -1;
+      target.focus({preventScroll: true});
+      target.scrollIntoView({block: "start"});
+    };
+  }
   let stopWorker: (() => void) | undefined;
   let blob = "";
   let disposed = false;
@@ -103,7 +122,20 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       return a;
     };
     el("open-image").hidden = !projected;
-    if (projected) el("open-image").replaceChildren(objectLink("", "Inspect objects"));
+    root.querySelector<HTMLElement>(".proof-links")!.hidden = !projected;
+    if (projected) {
+      el("open-image").replaceChildren(objectLink("", "Open in Image"));
+      const activity = el("activity-link") as HTMLAnchorElement;
+      // Activity indexes a limited window on the current pool. The archive
+      // includes an older deployment, and file imports stay local.
+      const recent = !imported && !archived(sig);
+      activity.href = recent ? "#activity/" + sig : "#activity";
+      activity.textContent = recent ? "View in Activity" : "Recent pool activity";
+      const related = el("related-run") as HTMLAnchorElement;
+      related.href = payword ? "#lab/roles/tab" : swap ? "#protocol/swap/devnet" : "#lab/prover";
+      related.textContent = payword ? "Try PayWord settlement" : swap ?
+        (sig === examples[1] ? "Walk through this fill" : "Compare a recorded fill") : "Benchmark the browser prover";
+    }
     link("tx", sig, "Slot " + num(t.slot) + " ↗");
     el("rpc").onclick = () => void load(sig, true);
     const endpoint = (label: string, value: string, suffix?: string) => {
@@ -230,6 +262,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       stopWorker = attachReplay(el, p, imported);
       const events = p.history ?? [];
       el("journey").hidden = events.at(-1)?.signature !== sig;
+      for (const jump of jumps) jump.hidden = el(jump.dataset.section!).hidden;
       if (!el("journey").hidden) stage(el, events, p, t.meta.fee, t.meta.computeUnitsConsumed);
     }
     selectProof(main);
@@ -420,6 +453,7 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
     const {signal} = current;
     const saved = !file && !refresh && archived(sig);
     input("sig").value = file ? "" : sig;
+    more.value = saved && !examples.includes(sig) ? sig : "";
     buttons.forEach((id, i) => el(id).setAttribute("aria-pressed", String(saved && sig === examples[i])));
     el("notice").className = "";
     root.querySelector("article")!.hidden = true;
@@ -431,6 +465,13 @@ export function mountExplorer(root: HTMLElement, signature = TRANSFER) {
       if (signal.aborted) return;
       input("sig").value = bundle.signature;
       render(bundle, !!file);
+      // Return from Image to this transaction without reloading on every
+      // picker change. Never put an imported file's signature in the URL.
+      if (!window.transferPack && location.hash.split("/")[0] === "#explorer") {
+        const url = file || (bundle.signature === TRANSFER && location.hash === "#explorer")
+          ? "#explorer" : "#explorer/" + bundle.signature;
+        history.replaceState(history.state, "", url);
+      }
       const source = file ? "Local file · " + (bundle.proofs.length === 1 ? "Proof accepted" : "Both proofs accepted") :
         saved ? "Captured Devnet records" : "Finalized Devnet RPC";
       const time = new Date(bundle.data.transaction.blockTime * 1000).toISOString().slice(0, 19).replace("T", " ");

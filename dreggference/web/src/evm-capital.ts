@@ -1,5 +1,6 @@
 import { collections, limit, phases, sum, type Call, type Run } from "./settlement-runs";
 import { mountRecovery } from "./evm-recovery";
+import { journey, paymentRun, restoreSepolia, stepId } from "./image-sepolia";
 
 const num = (n: number) => n.toLocaleString("en-US");
 const slots = (n: number) => n + (n === 1 ? " slot" : " slots");
@@ -43,7 +44,23 @@ export function mountEthereum(view: HTMLElement) {
   const price = el<HTMLInputElement>("price");
   const rail = el("gas-rail");
   const download = el<HTMLAnchorElement>("download");
+  const base = el<HTMLSelectElement>("base");
   let active: Run | undefined;
+
+  // Reuse Image's pinned capture. A missing archive must not prevent
+  // offline comparison of the separately bundled Anvil measurements.
+  const publicCalls = el("public-calls");
+  void restoreSepolia().then(() => {
+    publicCalls.replaceChildren(...paymentRun().trace.steps.map((step, i) => {
+      const link = document.createElement("a");
+      link.href = "#image/" + encodeURIComponent(stepId(i));
+      link.append(label(journey[i]!, "b"), label(num(step.gasUsed) + " gas", "code"));
+      link.title = "Inspect block " + num(step.block) + " in Image";
+      return link;
+    }));
+  }).catch(() => {
+    publicCalls.textContent = "Sepolia archive unavailable. Open Activity for recent transactions.";
+  });
 
   function choose(run: Run) {
     history.replaceState(history.state, "", "#ethereum/" + run.id);
@@ -52,7 +69,7 @@ export function mountEthereum(view: HTMLElement) {
 
   const tabs = collections.map(group => {
     const tab = button(() => choose(group.runs[0]!));
-    tab.textContent = group.name;
+    tab.textContent = group.name === "Archive" ? "Earlier builds" : group.name;
     el("collections").append(tab);
     return tab;
   });
@@ -61,6 +78,22 @@ export function mountEthereum(view: HTMLElement) {
     tabs.forEach((tab, i) => tab.setAttribute("aria-pressed", String(group === collections[i])));
     el("scope").textContent = group.scope;
     const [first, second] = group.runs;
+    // A full payment includes the transfer and root publication. Only
+    // compare these with other full payments, including earlier builds.
+    const previous = base.value;
+    const peers = collections.filter(c => !!c.runs[0]!.exit === !!first!.exit);
+    base.replaceChildren();
+    for (const candidate of peers) {
+      const options = document.createElement("optgroup");
+      options.label = candidate.name;
+      for (const run of candidate.runs) {
+        const prefix = run.exit ? "" : candidate.name === "Archive" ? "Earlier · " : "Jaune · ";
+        options.append(new Option(prefix + run.name, run.id));
+      }
+      base.append(options);
+    }
+    base.value = previous;
+    if (!base.value) base.value = peers.find(c => c !== group)?.runs[0]!.id ?? group.runs[2]!.id;
     const timing = first!.exit ? "Browser" : "Proving";
     el("time-title").textContent = timing;
     const max = Math.max(...group.runs.map(r => sum(r.calls)));
@@ -86,6 +119,17 @@ export function mountEthereum(view: HTMLElement) {
         " gas over rate 5 and took " + seconds(total(second!.times!) - total(first!.times!)) + " longer to prove.";
     }
   }
+
+  function updateDelta() {
+    const other = collections.flatMap(group => group.runs).find(run => run.id === base.value);
+    if (!active || !other) return;
+    const delta = (n: number) => (n > 0 ? "+" : "") + num(n);
+    const gas = sum(active.calls) - sum(other.calls);
+    const bytes = sum(active.calls, "bytes") - sum(other.calls, "bytes");
+    el("delta").textContent = active === other ? "Select another run to see the difference." :
+      "Selected run · " + delta(gas) + " gas · " + delta(bytes) + " B calldata";
+  }
+  base.onchange = updateDelta;
 
   function inspect(run: Run, i: number) {
     const {calls, exit} = run;
@@ -152,6 +196,7 @@ export function mountEthereum(view: HTMLElement) {
     const group = collections.find(g => g.runs.includes(run))!;
     if (!active || !group.runs.includes(active)) compare(group);
     active = run;
+    updateDelta();
     const { calls, proofs, times, exit } = run;
     const gas = sum(calls);
     const storage = calls.every(c => c.storage);
