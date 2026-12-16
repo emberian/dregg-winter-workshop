@@ -3,7 +3,7 @@ import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { base58ToBytes, bytesToHex as hex, concatBytes, readU64le, textBytes, utf8 } from "../encoding";
 import pins from "../flows/service-pins.json";
 import { offerCurrent, orderLimit, serviceSite, tokenPrice, type ServicePins } from "../inference-offer";
-import { ethPayment, type EthPayer } from "./eth-payment";
+import { ethPayment, type EthConfirmation, type EthPayer } from "./eth-payment";
 import { ethDeployment } from "./eth-pins";
 import type { PaymentStorage } from "./payment-storage";
 import type { BuyerHandlers, BuyerResult, BuyerRuntime } from "./runtime";
@@ -18,6 +18,7 @@ type Lease = {
   channel: string;
   authorized: number;
   acknowledged: number;
+  confirmation?: EthConfirmation;
   dpwBytesIn: number;
   dpwBytesOut: number;
 };
@@ -197,10 +198,13 @@ async function run(request: Request, service: ServicePins) {
       await save("funding");
       if (!offerCurrent(offer)) throw new Error("The offer expired before funding.");
       const fund = "maxWei" in request
-        ? ethPayment(request.payer, storage, () => offerCurrent(offer), async hash => {
+        ? ethPayment(request.payer, storage, () => offerCurrent(offer), async (hash, status) => {
             signal.throwIfAborted();
+            const initial = !lease.signature;
             lease.signature = hash;
-            await save("funding");
+            lease.confirmation = status;
+            if (initial) await save("funding");
+            else onProgress(structuredClone(order));
           })
         : request.fund;
       const funded = await fund({ orderId, offset, count, signal });
@@ -208,6 +212,7 @@ async function run(request: Request, service: ServicePins) {
         signal.throwIfAborted();
         const terms = checkLease(funded, count, service);
         if (order.leases.some(l => l.channel === terms.channel)) throw new Error("Repeated reservation.");
+        delete lease.confirmation;
         lease.signature = terms.signature;
         lease.channel = terms.channel;
         await save("admitting");

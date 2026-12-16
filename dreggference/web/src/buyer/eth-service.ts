@@ -58,7 +58,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
           </dl>
           <p>Each lease requires a public test ETH deposit. The wallet shows gas separately.
             Another order may take the slot before confirmation. ${service.chain_id === 11155111
-              ? "The buyer waits for Ethereum’s safe block before admitting work." : ""}</p>
+              ? "Allow 6–16 minutes or more for each deposit to reach Ethereum’s safe or finalized block. Keep this tab open. Stopping will not reverse a deposit." : ""}</p>
           <p>The worker can collect earned groups after a disconnect. Check a saved deposit to reclaim the remainder
             after collection or expiry, about two hours after opening. Refunds require gas and go to the
             original payer. Use a wallet that can receive ETH directly from a contract.</p>
@@ -97,7 +97,8 @@ export function mountEthService(root: HTMLElement, weights: string) {
     root.querySelector("[data-cap]")!.textContent = root.querySelector("[data-limit]")!.textContent = valid ? cost(count) : "—";
     root.querySelector("[data-groups]")!.textContent = valid ? count * 4 + " groups" : "—";
     root.querySelector("[data-schedule]")!.textContent = valid ? leases + (leases === 1 ? " lease" : " leases") +
-      " · One wallet approval per deposit. Keep Compute open during the run." : "";
+      " · One wallet approval per deposit." + (leases > 1
+        ? " The buyer waits up to an hour for settlement and a fresh offer between leases." : "") : "";
     buyer?.update(valid ? count : 0, report?.offer, report?.detail ?? "");
   }
   tokens.oninput = update;

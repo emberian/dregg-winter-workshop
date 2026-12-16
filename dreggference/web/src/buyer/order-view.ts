@@ -2,7 +2,7 @@ import pins from "../flows/service-pins.json";
 import { inspectObject, offerObject, type Inspectable } from "../image";
 import type { VaultWasm } from "../vault";
 import { paymentStatus, type PaymentStorage } from "./payment";
-import { ethStatus } from "./eth-payment";
+import { ethStatus, type EthConfirmation } from "./eth-payment";
 import { ethAmount } from "./eth-pins";
 import { projectionObject } from "./projection-object";
 import { projection, publicReceipt, signedReceipt, type BuyerOrder } from "./session";
@@ -51,6 +51,28 @@ function ethLink(hash: string, chain: number) {
   } else link.textContent = hash;
   link.title = hash;
   return link;
+}
+
+function paymentLinks(hash: string, chain: number) {
+  const links = document.createElement("span");
+  if (chain === 11155111) {
+    const activity = document.createElement("a");
+    activity.href = "#activity/ethereum/" + encodeURIComponent(hash);
+    activity.textContent = "View receipt";
+    links.append(activity, " · Etherscan ");
+  }
+  links.append(ethLink(hash, chain));
+  return links;
+}
+
+function confirmationText(status: EthConfirmation) {
+  const { included, head, elapsed, retrying } = status;
+  const stage = included
+    ? "Included in block " + included + (head ? " · " + head.kind + " block " + head.height : "")
+    : "Submitted · waiting for inclusion";
+  const time = Math.floor(elapsed / 60) + "m " + (elapsed % 60) + "s";
+  return stage + " · " + time + " elapsed" + (retrying ? " · Retrying the chain check" :
+    status.waitingForWorker ? " · Waiting for worker availability" : "");
 }
 
 function downloadJSON(file: string, data: unknown) {
@@ -155,13 +177,27 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
     item.append(details);
     if (live && "chain_id" in summary && order.phase === "funding" &&
         lease === order.leases.at(-1) && lease.signature) {
-      item.append(summary.chain_id === 11155111 ? "Waiting for Ethereum’s safe block · " : "Confirming deposit · ",
-        ethLink(lease.signature, summary.chain_id));
+      const wait = document.createElement("p");
+      wait.setAttribute("role", "status");
+      wait.dataset.confirmation = "";
+      wait.textContent = confirmationText(lease.confirmation ?? { elapsed: 0 });
+      item.append(wait, ethLink(lease.signature, summary.chain_id));
+      if (summary.chain_id === 11155111) {
+        const note = document.createElement("p");
+        note.textContent = "The safe or finalized block must reach the deposit block. Keep this tab open. " +
+          "Stopping does not cancel the transaction. Check the deposit before ordering again.";
+        item.append(note);
+      }
     }
     if (!live) {
       const link = document.createElement("span");
       const chain = "chain_id" in summary ? summary.chain_id : undefined;
-      if (lease.signature) link.append(chain ? ethLink(lease.signature, chain) : receiptLink(lease.signature));
+      if (lease.signature) link.append(chain ? paymentLinks(lease.signature, chain) : receiptLink(lease.signature));
+      if (chain && lease.confirmation) {
+        const note = document.createElement("p");
+        note.textContent = "Confirmation interrupted. The deposit may still succeed. Check it before placing another order.";
+        item.append(note);
+      }
       const feedback = document.createElement("div");
       feedback.setAttribute("role", "status");
       item.append(link, action("Check deposit", () => {
@@ -173,7 +209,7 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
               feedback.textContent = "No saved reservation for this lease.";
               return;
             }
-            if (status.tx) link.replaceChildren(ethLink(status.tx, chain));
+            if (status.tx) link.replaceChildren(paymentLinks(status.tx, chain));
             const saved = status.lease;
             if (!saved) {
               feedback.textContent = "No deposit found at the latest block. Check the wallet for a pending transaction.";
@@ -182,7 +218,7 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
             feedback.textContent = saved.paidTicks + (saved.paidTicks === 1 ? " group" : " groups") + " collected · " +
               (saved.refunded ? ethAmount(status.remainder!) + " refunded" :
                 saved.closed ? "Closed" : "Expiry " + new Date(saved.expiry * 1000).toLocaleString());
-            if (status.refundTx) feedback.append(" · Refund ", ethLink(status.refundTx, chain));
+            if (status.refundTx) feedback.append(" · Refund ", paymentLinks(status.refundTx, chain));
             const refund = status.refund;
             if (refund) {
               if (status.refundTx) feedback.append(" · Check the previous refund before retrying. Both attempts may cost gas.");
@@ -190,7 +226,7 @@ export function displayOrder(root: HTMLElement, order: BuyerOrder,
                 action((status.refundTx ? "Retry refund " : "Refund ") + ethAmount(status.remainder!) + " · gas required", () =>
                   void task("Requesting refund…", "Check this deposit and the original payer account before retrying.", async () => {
                     const hash = await refund();
-                    feedback.replaceChildren("Refund confirmed · ", ethLink(hash, chain));
+                    feedback.replaceChildren("Refund confirmed · ", paymentLinks(hash, chain));
                   })));
             }
             return;
