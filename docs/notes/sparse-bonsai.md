@@ -4,6 +4,8 @@ The provider can commit to this fixture with **32 extra bytes alongside the answ
 
 I would use two kinds of sampling. Draw a few layers to catch widespread changes quickly. Independently draw occasional complete requests to catch isolated changes. Retain the ability to dispute a single calculation in either case.
 
+See [the batch scheduler, Lean guarantees and checksum experiments](bonsai-signals.md) for the subsequent implementation and its limits.
+
 ## What actually failed
 
 The [sparse audit example](../../dreggference/crates/dreggference-node/examples/sparse_audit.rs) ran the entire Bonsai 2.5 27B fixture on December 16. Five prompt tokens followed by five greedy draws gave nine consumed positions. Every run crossed the ChunkBuf flush at position eight. The checker reconstructed each layer from position zero with the pinned 10-bit ColMaxNorm7 projections and portable nonlinear arithmetic. It checked the embedding and readout separately. The vocabulary head was unchanged in the substitution trials.

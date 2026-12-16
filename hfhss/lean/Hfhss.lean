@@ -54,6 +54,9 @@ import Hfhss.QuadraticAttention
 import Hfhss.DeferredRmsNorm
 import Hfhss.LpnProfiles
 import Hfhss.RaaMvmdSound
+import Hfhss.BonsaiPolicy
+import Hfhss.BonsaiSyndrome
+import Hfhss.RadioLock
 import Hfhss.PartialUplift
 import Hfhss.C127SingleServerFhe
 import Hfhss.Dec5Cryptanalysis

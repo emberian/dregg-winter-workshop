@@ -28,7 +28,7 @@ compile() {
         --extern dark_pouw="$target/release/libdark_pouw.rlib" \
         --extern bonsai_model="$target/release/libbonsai_model.rlib" "$@"
 }
-for arm in prepare epoch stock check_public check_inventory buyer open closed_weight; do compile "$src/$arm.rs" -o "$dest/$arm"; done
+for arm in prepare epoch stock check_public check_inventory buyer open syndrome closed_weight; do compile "$src/$arm.rs" -o "$dest/$arm"; done
 for arm in stock test_scan epoch; do
     compile --test "$src/$arm.rs" -o "$dest/check-$arm"
     "$dest/check-$arm"
