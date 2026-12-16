@@ -1,5 +1,7 @@
 # Certifying decisions and composing hidden computation
 
+[Closed-weight proof control](sealed-decision.md) · [Exact common-scale argmax](band-head.md) · [RMSNorm bracket](rms-bracket.md) · [Triangular GDN check](chunk-factors.md) · [Binary syndrome rounding](binary-round.md)
+
 16 December 2026 · [Prior art](arithmetic-prior-art.md) · [Earlier co-design](arithmetic-and-evidence.md)
 
 The strongest measured readout result is **29 exact row openings for 72 greedy decisions**, after a dense signed-eight-bit pass and assuming its results are authenticated. This is the minimum in the independent interval model with an informed one-bit hint. The adaptive procedure used 30 openings and never assumes that hint is honest. This is a saving in additional work. It does not eliminate the full coarse head or establish a cheap proof of every trunk operation.

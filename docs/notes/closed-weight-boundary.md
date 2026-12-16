@@ -1,5 +1,7 @@
 # A closed-weight inference contract
 
+The [sealed decision experiment](sealed-decision.md) exercises the same private-weight computation with PanZK and dsig-slab. The [rounding band](band-head.md) carries the exact full-vocabulary decision relation in the arithmetic of dsig-field. The bridge between the two is open.
+
 The provider sees the prompt. The buyer pins a model release before sending the request. The provider returns tokens and proves execution under that release while keeping weights and intermediate values private. The privacy target permits what the advertised outputs themselves reveal. It offers no guarantee against model extraction through ordinary black-box queries.
 
 ## A disclosure in an otherwise valid projection proof

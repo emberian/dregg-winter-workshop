@@ -1,0 +1,37 @@
+{
+  "draws": 72,
+  "checked_logits": 17879040,
+  "max_abs_tick": 713371715908464,
+  "max_gap": 1077919996456338,
+  "above_24_bits": 17879011,
+  "widest_bin": 54855222,
+  "raw_argmax_mismatches": 0,
+  "runner_ups_rejected": 72,
+  "scope": "72 portable 27B readouts. One Ryzen core. Each lane is an 18-round cubic direct-oracle sumcheck. No commitment, masking or network costs. Fresh challenge points for each lane. Reference logits and true score integers supplied by the local experiment.",
+  "field_modulus": 2287828610704211969,
+  "controls": {
+    "runner_ups_rejected": "arithmetic criterion on all 72",
+    "omitted_candidate_equation": "accepted false claim on first draw",
+    "restored_candidate_equation": "rejected false claim on first draw",
+    "noncanonical_digit": "rejected on first draw",
+    "terminal_digit_change": "rejected on every draw and lane"
+  },
+  "runs": [
+    {
+      "degree": 5,
+      "lanes": 1,
+      "image_setup_s": 4.342884,
+      "fold_s": 57.938016,
+      "rss_kib": 7712388,
+      "cubic_message_bytes_per_draw": 2160
+    },
+    {
+      "degree": 1,
+      "lanes": 4,
+      "image_setup_s": 3.872413,
+      "fold_s": 30.788593,
+      "rss_kib": 7597540,
+      "cubic_message_bytes_per_draw": 1728
+    }
+  ]
+}

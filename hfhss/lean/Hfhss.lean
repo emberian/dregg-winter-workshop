@@ -60,6 +60,7 @@ import Hfhss.BonsaiCapacity
 import Hfhss.BonsaiContinuation
 import Hfhss.BonsaiQuadratic
 import Hfhss.BonsaiReadout
+import Hfhss.BonsaiBand
 import Hfhss.BonsaiEvidence
 import Hfhss.EnergyGame
 import Hfhss.BonsaiComposition
