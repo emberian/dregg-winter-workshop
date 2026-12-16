@@ -1,0 +1,89 @@
+{
+  "date": "2026-12-16",
+  "fixture": "trajectory-replay.json",
+  "trace": "trajectory-precision.csv",
+  "matrices": 256,
+  "draws": 64,
+  "field_modulus": 2147483647,
+  "transform": "sum E[t] z^(-t), z excludes 0 and 1, shared across matrices",
+  "runs": [
+    {
+      "commit": "fa927d6ed3848af88359b2a729db1a7632794cd0fbf70c8eb890726506df18d4",
+      "salt": "38bea9a8f741568745157630ca952e4682a7045c081dd5ab1e889246c0d82af1",
+      "folded_hash": "c976d3a87b9fdca4d0764b7d7f77c4ae739a71a19ba87bcf85d5b5e43d15fb5a",
+      "accepted": 64,
+      "z": 201694722,
+      "q": 1817422712,
+      "inputs": 2162688,
+      "outputs": 3899392,
+      "trace_s": 30.986996,
+      "commit_s": 1.14059,
+      "alternating": {
+        "at_1": 0,
+        "at_minus_1": 64,
+        "at_z": 825780358
+      },
+      "nonzero": {
+        "defect_entries": 249545834,
+        "folded_coordinates": 3899392,
+        "coordinates_at_1": 3899384,
+        "row_checks": 16384,
+        "folded_scalars": 256,
+        "first_coordinates": 256,
+        "transformed_matrices": 256
+      },
+      "seconds": {
+        "fold_e": 0.255494702,
+        "fold_a": 0.137384437,
+        "from_raw_weights": 4.982050777,
+        "scalar_identity_both_sides": 0.177490753
+      },
+      "recommit_matches": true
+    },
+    {
+      "commit": "fa927d6ed3848af88359b2a729db1a7632794cd0fbf70c8eb890726506df18d4",
+      "salt": "afddc0c2bae8879e7b80586ac6ae4c1afc986ed284fad9062ff85032428a8175",
+      "folded_hash": "800aa242ef121347a30efd0c21a671dee62cc868318a73e09f9d0030bf6c01c0",
+      "accepted": 64,
+      "z": 609750285,
+      "q": 1549036451,
+      "inputs": 2162688,
+      "outputs": 3899392,
+      "trace_s": 28.783283,
+      "commit_s": 1.159666,
+      "alternating": {
+        "at_1": 0,
+        "at_minus_1": 64,
+        "at_z": 1588758107
+      },
+      "nonzero": {
+        "defect_entries": 249545834,
+        "folded_coordinates": 3899392,
+        "coordinates_at_1": 3899384,
+        "row_checks": 16384,
+        "folded_scalars": 256,
+        "first_coordinates": 256,
+        "transformed_matrices": 256
+      },
+      "seconds": {
+        "fold_e": 0.262472061,
+        "fold_a": 0.14200199,
+        "from_raw_weights": 5.376013842,
+        "scalar_identity_both_sides": 0.188975516
+      },
+      "recommit_matches": true
+    }
+  ],
+  "root_census_second_run": {
+    "one_column_matrix_counts_by_bad_points": {
+      "0": 99,
+      "1": 86,
+      "2": 51,
+      "3": 16,
+      "4": 3,
+      "5": 1
+    },
+    "one_column_bad_point_union": 253,
+    "first_four_columns_total_bad_points": 0
+  }
+}

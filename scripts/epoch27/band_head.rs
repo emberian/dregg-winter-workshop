@@ -143,7 +143,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|_| band_fold::Fold::new(&w.trits, &w.col_scales, &mut rng))
         .collect();
     eprintln!("setup_s={:.6}", t.elapsed().as_secs_f64());
+    let block = match std::env::args().nth(2).as_deref() {
+        None => false,
+        Some("--block") => true,
+        _ => panic!("usage: band_head <model> [--block]"),
+    };
     let mut elapsed = 0.;
+    if block {
+        for (i, (batch, raw)) in rows
+            .chunks_exact(24)
+            .zip(ticks.chunks_exact(24))
+            .enumerate()
+        {
+            for (lane, fold) in folds.iter().enumerate() {
+                let seconds = fold.trajectory(batch, raw, i == 0 && lane == 0, &mut rng);
+                eprintln!("answer={i} lane={lane} seconds={seconds:.6}");
+                elapsed += seconds;
+            }
+        }
+    }
     let mut largest_gap = 0;
     let mut width_max = 0;
     let mut over24 = 0;
@@ -167,10 +185,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             largest_gap = largest_gap.max(gap);
         }
         let t = std::time::Instant::now();
-        for fold in &folds {
-            fold.check(q, &raw, lower, upper, &mut rng);
+        if !block {
+            for fold in &folds {
+                fold.check(q, &raw, lower, upper, &mut rng);
+            }
+            elapsed += t.elapsed().as_secs_f64();
         }
-        elapsed += t.elapsed().as_secs_f64();
         let alt = (0..V)
             .rev()
             .filter(|&i| i != c)

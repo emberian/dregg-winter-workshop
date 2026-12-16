@@ -1,6 +1,8 @@
 //! Direct-oracle, transparent arithmetic test for the band relation.
 //! Compile via band_head.rs. No transcript or private scores are exported.
 //! In a hiding implementation every witness-dependent message here needs masking.
+#[path = "trajectory_fold.rs"]
+mod trajectory_fold;
 use super::{K, V};
 use dsig_field::{fp::P, Fp};
 use std::ops::Add;
@@ -335,18 +337,7 @@ impl Fold {
         }
         let mut claim = m.target(&hist, &inv);
         for &r in &self.r {
-            let mut values = [ZERO; 4];
-            for i in 0..data.len() / 2 {
-                let a = data[2 * i];
-                let b = data[2 * i + 1];
-                values[0] = values[0] + a.eval(&m);
-                values[2] = values[2] + a.lerp(b, base(2)).eval(&m);
-                values[3] = values[3] + a.lerp(b, base(3)).eval(&m);
-                data[i] = a.lerp(b, r);
-            }
-            values[1] = claim - values[0];
-            claim = cubic(values, r);
-            data.truncate(data.len() / 2);
+            trajectory_fold::compress(&mut data, &m, &mut claim, r);
         }
         // Terminal recomputation from the hidden-state input and W image.
         // Direct access to folded digits and inverses stands in for ten

@@ -1,0 +1,80 @@
+{
+  "date": "2026-12-16",
+  "fixture": "trajectory-replay.json",
+  "field": 2147483647,
+  "policy": "q -> 2*floor(q/2), unmodified column step and quantized activations, nominal forward state",
+  "records": 256,
+  "column_count": 3899392,
+  "integer_dots": 249561088,
+  "changed_integer_dots": 249545834,
+  "scale_groups": 190054400,
+  "changed_scale_groups": 96962593,
+  "max_abs_error": 380842,
+  "l1_error": 1399782350658,
+  "histograms_by_columns_draws_rank": {
+    "1": {
+      "1": {
+        "1": 256
+      },
+      "4": {
+        "1": 256
+      },
+      "16": {
+        "1": 256
+      },
+      "64": {
+        "1": 256
+      }
+    },
+    "4": {
+      "1": {
+        "1": 256
+      },
+      "4": {
+        "4": 256
+      },
+      "16": {
+        "4": 256
+      },
+      "64": {
+        "4": 256
+      }
+    },
+    "16": {
+      "1": {
+        "1": 256
+      },
+      "4": {
+        "4": 256
+      },
+      "16": {
+        "16": 256
+      },
+      "64": {
+        "16": 256
+      }
+    },
+    "all": {
+      "1": {
+        "1": 256
+      },
+      "4": {
+        "4": 256
+      },
+      "16": {
+        "16": 256
+      },
+      "64": {
+        "48": 1,
+        "64": 255
+      }
+    }
+  },
+  "controls": {
+    "passes_with_same_csv": 2,
+    "greedy_ids_matched_per_pass": 64,
+    "scalar_crosschecks_second_pass": 32768,
+    "distinct_first_projection_inputs": 48,
+    "equal_error_rows_on_duplicate_inputs": true
+  }
+}

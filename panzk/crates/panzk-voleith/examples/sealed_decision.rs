@@ -2,6 +2,7 @@
 //! cargo run --locked --release -p panzk-voleith --example sealed_decision
 //! See docs/notes/sealed-decision.md. Public 64-byte input, private 8x8
 //! ternary recurrent map and 8x8 ternary readout, one public winner.
+//! Also proves a causal continuation of eight IDs. See docs/notes/trajectory-sealed.md.
 use dsig_binfield::{BinTranscript, BinZkProfile};
 use dsig_field::rng::XofRng;
 use dsig_realcrypto::sha256::{H0, pad, sha256 as hash};
@@ -18,9 +19,8 @@ const L: usize = 64;
 const TAG: &[u8; 7] = b"TRITv01";
 const PREFIX: usize = 7 + 16;
 const NSHA: usize = 768;
-const DATA: usize = L * D;
 const JOB: usize = 256;
-const PER_JOB: usize = DATA + JOB;
+const STEPS: usize = 8;
 
 fn random<const N: usize>() -> [u8; N] {
     let mut data = [0; N];
@@ -63,8 +63,7 @@ impl Release {
     fn digest(&self) -> [u8; 32] {
         hash(&self.message())
     }
-    fn eval(&self, query: &[u8; L]) -> [i8; D] {
-        let mut state = 0u8;
+    fn advance(&self, mut state: u8, query: &[u8]) -> u8 {
         for &v in query {
             let a = scores(&self.weights[..64], state ^ v);
             state = 0;
@@ -72,7 +71,20 @@ impl Release {
                 state |= u8::from(*s >= 0) << i;
             }
         }
-        scores(&self.weights[64..], state)
+        state
+    }
+    fn eval(&self, query: &[u8]) -> [i8; D] {
+        scores(&self.weights[64..], self.advance(0, query))
+    }
+    fn generate(&self, prompt: &[u8]) -> [u8; STEPS] {
+        let mut h = self.advance(0, prompt);
+        std::array::from_fn(|i| {
+            let token = winner(scores(&self.weights[64..], h));
+            if i + 1 < STEPS {
+                h = self.advance(h, &[token]);
+            }
+            token
+        })
     }
 }
 fn scores(w: &[i8], x: u8) -> [i8; D] {
@@ -149,16 +161,14 @@ impl Builder {
     }
 }
 
-fn circuit(batch: usize) -> Circuit {
-    assert!((1..=8).contains(&batch));
-    let inputs = NSHA + PER_JOB * batch;
+fn registration(inputs: usize) -> (Builder, Vec<Lin>, Vec<(Lin, Lin)>) {
     let sha = sha256();
     assert_eq!(sha.inputs(), NSHA);
     let shift = |i: u32| {
         if (i as usize) < NSHA {
             i
         } else {
-            i + (PER_JOB * batch) as u32
+            i + (inputs - NSHA) as u32
         }
     };
     let lift = |x: &Lin| Lin {
@@ -189,46 +199,65 @@ fn circuit(batch: usize) -> Circuit {
         w.push(pair);
     }
     outputs.push(invalid);
+    (b, outputs, w)
+}
+
+fn circuit(batch: usize, prompt: usize, steps: usize) -> Circuit {
+    assert!((1..=8).contains(&batch));
+    assert!((L..L + STEPS).contains(&prompt));
+    assert!(steps == 1 || (batch == 1 && prompt == L && steps == STEPS));
+    let per_job = prompt * D + JOB;
+    let inputs = NSHA + per_job * batch;
+    let (mut b, mut outputs, w) = registration(inputs);
     for job in 0..batch {
-        let start = NSHA + job * PER_JOB;
-        decision(&mut b, &w, start, &mut outputs);
+        let start = NSHA + job * per_job;
+        let mut h = vec![Lin::zero(); D];
+        for t in 0..prompt {
+            let byte = std::array::from_fn(|i| Lin::wire((start + t * D + i) as u32));
+            h = transition(&mut b, &w, &h, &byte);
+        }
+        for k in 0..steps {
+            let id = readout(&mut b, &w, &h);
+            outputs.extend_from_slice(&id);
+            if k + 1 < steps {
+                // Feed the actual pinned winner wires back as a zero-extended byte.
+                let byte = std::array::from_fn(|i| id.get(i).cloned().unwrap_or_else(Lin::zero));
+                h = transition(&mut b, &w, &h, &byte);
+            }
+        }
     }
     Circuit::from_rows(inputs, b.rows, outputs).unwrap()
 }
 
-fn decision(b: &mut Builder, w: &[(Lin, Lin)], start: usize, outputs: &mut Vec<Lin>) {
-    let mut h = vec![Lin::zero(); D];
-    for t in 0..L {
-        let x: Vec<_> = h
-            .iter()
-            .enumerate()
-            .map(|(i, v)| v.xor(&Lin::wire((start + t * D + i) as u32)))
-            .collect();
-        h = w[..64]
-            .chunks_exact(D)
-            .map(|row| {
-                let score = b.score(row, &x);
-                b.or(&score[3], &score[4])
-            })
-            .collect();
-    }
-    let mut best = b.score(&w[64..72], &h);
+fn transition(b: &mut Builder, w: &[(Lin, Lin)], h: &[Lin], byte: &[Lin; D]) -> Vec<Lin> {
+    let x: Vec<_> = h.iter().zip(byte).map(|(v, bit)| v.xor(bit)).collect();
+    w[..64]
+        .chunks_exact(D)
+        .map(|row| {
+            let score = b.score(row, &x);
+            b.or(&score[3], &score[4])
+        })
+        .collect()
+}
+
+fn readout(b: &mut Builder, w: &[(Lin, Lin)], h: &[Lin]) -> Vec<Lin> {
+    let mut best = b.score(&w[64..72], h);
     let mut id = vec![Lin::zero(); 3];
     for j in 1..D {
-        let next = b.score(&w[64 + j * D..72 + j * D], &h);
+        let next = b.score(&w[64 + j * D..72 + j * D], h);
         let take = b.greater(&next, &best);
         best = b.select(&take, &next, &best);
         let new_id: Vec<_> = (0..3).map(|i| Lin::constant((j >> i) & 1 != 0)).collect();
         id = b.select(&take, &new_id, &id);
     }
-    outputs.extend(id.into_iter().map(|v| b.pin(v)));
+    id.into_iter().map(|v| b.pin(v)).collect()
 }
 
 #[derive(Clone)]
 struct Request {
-    query: [u8; L],
+    query: Vec<u8>,
     job: [u8; 32],
-    token: u8,
+    tokens: Vec<u8>,
 }
 #[derive(Clone)]
 struct Statement {
@@ -236,11 +265,60 @@ struct Statement {
     requests: Vec<Request>,
 }
 
+// The input callback ends at the last public bit. Any remaining
+// graph inputs are private witness wires.
+fn pinned_instance<'a>(
+    graph: &'a Circuit,
+    pin: &[u8; 32],
+    inputs: impl FnOnce(&[u8; 64]) -> Vec<bool>,
+    answers: Vec<bool>,
+) -> Instance<'a> {
+    // Fixed SHA initial state, format tag and padding. Salt, trits
+    // and all internal wires remain private in both backends.
+    let mut blank = [0u8; 55];
+    blank[..TAG.len()].copy_from_slice(TAG);
+    let mut public = vec![true; graph.inputs()];
+    for byte in TAG.len()..blank.len() {
+        for bit in 0..8 {
+            public[sha_input(byte, bit)] = false;
+        }
+    }
+    let fixed = inputs(&pad(&blank)[0])
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| public[*i])
+        .map(|(i, x)| (i as u32, x))
+        .collect();
+    let mut expected = Vec::new();
+    for word in pin.chunks_exact(4) {
+        let v = u32::from_be_bytes(word.try_into().unwrap());
+        for j in 0..32 {
+            expected.push(v >> j & 1 != 0);
+        }
+    }
+    expected.push(false);
+    expected.extend(answers);
+    assert_eq!(expected.len(), graph.outputs().len());
+    let claims = graph.outputs().iter().cloned().zip(expected).collect();
+    Instance {
+        circuit: graph,
+        fixed,
+        claims,
+    }
+}
+
 impl Statement {
     fn valid(&self, graph: &Circuit) -> bool {
         (1..=8).contains(&self.requests.len())
-            && graph.inputs() == NSHA + self.requests.len() * PER_JOB
-            && self.requests.iter().all(|req| req.token < 8)
+            && self.requests.iter().all(|req| {
+                let len = req.query.len();
+                let n = req.tokens.len();
+                (L..L + STEPS).contains(&len)
+                    && (n == 1 || (self.requests.len() == 1 && len == L && n == STEPS))
+                    && graph.inputs() == NSHA + self.requests.len() * (len * D + JOB)
+                    && graph.outputs().len() == 257 + self.requests.len() * n * 3
+                    && req.tokens.iter().all(|&x| x < 8)
+            })
     }
     fn inputs(&self, block: &[u8; 64]) -> Vec<bool> {
         let mut x = sha256_inputs(&H0, block);
@@ -252,41 +330,13 @@ impl Statement {
     }
     fn instance<'a>(&self, graph: &'a Circuit) -> Instance<'a> {
         assert!(self.valid(graph));
-        // Fixed SHA initial state, format tag and padding. Salt, trits
-        // and all internal wires remain private in both backends.
-        let mut blank = [0u8; 55];
-        blank[..TAG.len()].copy_from_slice(TAG);
-        let mut public = vec![true; graph.inputs()];
-        for byte in TAG.len()..blank.len() {
-            for bit in 0..8 {
-                public[sha_input(byte, bit)] = false;
-            }
-        }
-        let fixed = self
-            .inputs(&pad(&blank)[0])
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| public[*i])
-            .map(|(i, x)| (i as u32, x))
-            .collect();
-        let mut expected = Vec::new();
-        for word in self.pin.chunks_exact(4) {
-            let v = u32::from_be_bytes(word.try_into().unwrap());
-            for j in 0..32 {
-                expected.push(v >> j & 1 != 0);
-            }
-        }
-        expected.push(false);
+        let mut answers = Vec::new();
         for req in &self.requests {
-            expected.extend(bits(&[req.token]).into_iter().take(3));
+            for &token in &req.tokens {
+                answers.extend(bits(&[token]).into_iter().take(3));
+            }
         }
-        assert_eq!(expected.len(), graph.outputs().len());
-        let claims = graph.outputs().iter().cloned().zip(expected).collect();
-        Instance {
-            circuit: graph,
-            fixed,
-            claims,
-        }
+        pinned_instance(graph, &self.pin, |block| self.inputs(block), answers)
     }
     fn witness(&self, graph: &Circuit, release: &Release) -> Vec<bool> {
         let msg = release.message();
@@ -306,9 +356,9 @@ impl Statement {
         bytes.extend(graph.digest());
         bytes.extend(self.pin);
         for req in &self.requests {
-            bytes.extend(req.query);
+            bytes.extend(&req.query);
             bytes.extend(req.job);
-            bytes.push(req.token);
+            bytes.extend(&req.tokens);
         }
         BinTranscript::new(&bytes)
     }
@@ -327,10 +377,13 @@ const PROFILE: BinZkProfile = BinZkProfile::Standard128;
 const DOMAIN: &[u8] = b"sealed-decision/v1";
 impl<'a> Slab<'a> {
     fn new(g: &'a Circuit, s: &Statement) -> Self {
+        Self::from_instance(s.instance(g))
+    }
+    fn from_instance(inst: Instance<'a>) -> Self {
+        let g = inst.circuit;
         let layout = Layout::new(&[("decision", g.segment_vars())]).unwrap();
         let co = XorAndCo::new(&layout, "decision", g).unwrap();
         let mut wiring = Wiring::default();
-        let inst = s.instance(g);
         for (i, bit) in inst.fixed {
             wiring.fix(co.position(&layout, i as usize), bit);
         }
@@ -446,9 +499,9 @@ impl Statement {
         let requests = queries
             .iter()
             .map(|q| Request {
-                query: *q,
+                query: q.to_vec(),
                 job: random(),
-                token: winner(model.eval(q)),
+                tokens: vec![winner(model.eval(q))],
             })
             .collect();
         Self {
@@ -468,7 +521,7 @@ fn reject_edits(backend: Backend, g: &Circuit, s: &Statement, wire: &[u8], alter
         match k {
             0 => req.query[L - 1] ^= 1,
             1 => req.job[31] ^= 1,
-            _ => req.token ^= 1,
+            _ => req.tokens[0] ^= 1,
         }
         assert!(!backend.check(g, &altered, wire));
     }
@@ -611,7 +664,7 @@ fn differential(graph: &Circuit, a: &Release, b: &Release) {
             let mut query = [0; L];
             query[L - 1] = x;
             let s = Statement::new(&model, &[query]);
-            assert_eq!(s.requests[0].token, winner(scores(&weights[64..], x)));
+            assert_eq!(s.requests[0].tokens[0], winner(scores(&weights[64..], x)));
             s.witness(graph, &model);
         }
     }
@@ -620,12 +673,12 @@ fn differential(graph: &Circuit, a: &Release, b: &Release) {
         salt: random(),
     };
     let tie = Statement::new(&zero, &[[0; L]]);
-    assert_eq!(tie.requests[0].token, 0);
+    assert_eq!(tie.requests[0].tokens[0], 0);
     tie.witness(graph, &zero);
     // Every recurrent dot is zero: thresholding at zero yields all +1.
     zero.weights[64 + 7 * D..].fill(1);
     let edge = Statement::new(&zero, &[[0; L]]);
-    assert_eq!(edge.requests[0].token, 7);
+    assert_eq!(edge.requests[0].tokens[0], 7);
     edge.witness(graph, &zero);
     let mut malformed = zero.message();
     malformed[PREFIX] |= 3;
@@ -654,7 +707,32 @@ fn differential(graph: &Circuit, a: &Release, b: &Release) {
     println!("differential_states=512 tie=true zero_threshold=true invalid_trit_rejected=true");
 }
 
+#[path = "sealed_decision/trajectory.rs"]
+mod trajectory;
+
+#[path = "sealed_decision/lossless.rs"]
+mod lossless;
+
+#[path = "sealed_decision/equilibrium.rs"]
+mod equilibrium;
+
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--bonsai-equilibrium") {
+        if let Err(e) = equilibrium::bonsai::main() {
+            eprintln!("rejected: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--equilibrium-block") {
+        return equilibrium::block_experiment();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--equilibrium") {
+        return equilibrium::experiment();
+    }
+    if std::env::args().nth(1).as_deref() == Some("--lossless") {
+        return lossless::experiment();
+    }
     // The two models differ only in the first column of the readout.
     // The difference adds one common offset to *all* scores for any state.
     let mut rng = XofRng::from_seed(random());
@@ -684,10 +762,10 @@ fn main() {
     }
     let queries: [[u8; L]; 8] = std::array::from_fn(|_| random());
     for batch in [1, 8] {
-        let g = circuit(batch);
+        let g = circuit(batch, L, 1);
         let s = Statement::new(&release, &queries[..batch]);
         for req in &s.requests {
-            assert_eq!(req.token, winner(other.eval(&req.query)));
+            assert_eq!(req.tokens[0], winner(other.eval(&req.query)));
         }
         measure(&g, &release, &s, &other);
         if batch == 1 {
@@ -695,6 +773,7 @@ fn main() {
         }
     }
     answer_classes();
+    trajectory::experiment();
     println!(
         "PASS all_state_equal_winners=256 distinct_score_vectors=256 fresh_proofs=true altered_pin_input_job_winner_proof_rejected=true"
     );

@@ -1,0 +1,286 @@
+{
+  "platform": "Apple M2 Max, rustc 1.99.1, release, LTO off, 8 codegen units, DSIG_THREADS=2, RAYON_NUM_THREADS=2",
+  "scope": "Per complete eight-token continuation. Each run has its own random synthetic release, salt, prompt and job. Within each run these are fixed across backends, paired plans and repetitions. Trace, issuance and verification times sum over the stated proof count. Clear time averages 512 passes. Bytes count encoded proofs only. The two extra altered-graph controls were added after the initial run.",
+  "runs": {
+    "initial": {
+      "measurements": [
+        {
+          "trajectory": 8,
+          "proofs": 1,
+          "rows": 46360,
+          "clear_us": 3.4902
+        },
+        {
+          "trajectory": 8,
+          "proofs": 8,
+          "rows": 342544,
+          "clear_us": 23.7905
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 0,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.348,
+          "prove_ms": 216.9385,
+          "verify_ms": 216.9248
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 0,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 4.484,
+          "prove_ms": 1604.772,
+          "verify_ms": 1541.0141
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 1,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 1.9314,
+          "prove_ms": 1635.5016,
+          "verify_ms": 1548.8192
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 1,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.4154,
+          "prove_ms": 223.9016,
+          "verify_ms": 217.034
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 2,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.2412,
+          "prove_ms": 229.5421,
+          "verify_ms": 219.6082
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 2,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 1.8856,
+          "prove_ms": 1642.1494,
+          "verify_ms": 1571.041
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 0,
+          "proofs": 1,
+          "bytes": 76136,
+          "witness_ms": 0.2162,
+          "prove_ms": 44.7927,
+          "verify_ms": 6.6258
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 0,
+          "proofs": 8,
+          "bytes": 609840,
+          "witness_ms": 1.9016,
+          "prove_ms": 348.5731,
+          "verify_ms": 52.8317
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 1,
+          "proofs": 8,
+          "bytes": 611584,
+          "witness_ms": 1.7731,
+          "prove_ms": 310.021,
+          "verify_ms": 51.6254
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 1,
+          "proofs": 1,
+          "bytes": 76824,
+          "witness_ms": 0.2533,
+          "prove_ms": 39.0674,
+          "verify_ms": 6.71
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 2,
+          "proofs": 1,
+          "bytes": 77240,
+          "witness_ms": 0.2465,
+          "prove_ms": 38.4835,
+          "verify_ms": 6.485
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 2,
+          "proofs": 8,
+          "bytes": 612048,
+          "witness_ms": 1.8151,
+          "prove_ms": 314.7741,
+          "verify_ms": 53.4344
+        }
+      ],
+      "controls": [
+        "PASS trajectory prefixes=8 omitted_and_crossed_history_rejected=true all_positions_bound=true",
+        "PASS all_state_equal_winners=256 distinct_score_vectors=256 fresh_proofs=true altered_pin_input_job_winner_proof_rejected=true"
+      ]
+    },
+    "with_graph_controls": {
+      "measurements": [
+        {
+          "trajectory": 8,
+          "proofs": 1,
+          "rows": 46360,
+          "clear_us": 3.4478
+        },
+        {
+          "trajectory": 8,
+          "proofs": 8,
+          "rows": 342544,
+          "clear_us": 24.745
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 0,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.402,
+          "prove_ms": 235.1435,
+          "verify_ms": 593.5449
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 0,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 5.6319,
+          "prove_ms": 1776.0343,
+          "verify_ms": 1676.0552
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 1,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 1.8513,
+          "prove_ms": 1633.9897,
+          "verify_ms": 1571.9197
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 1,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.4626,
+          "prove_ms": 219.9449,
+          "verify_ms": 230.5585
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 2,
+          "proofs": 1,
+          "bytes": 207772,
+          "witness_ms": 0.2607,
+          "prove_ms": 225.7224,
+          "verify_ms": 330.0872
+        },
+        {
+          "trajectory": 8,
+          "backend": "Vole",
+          "rep": 2,
+          "proofs": 8,
+          "bytes": 1542196,
+          "witness_ms": 1.9027,
+          "prove_ms": 1708.5182,
+          "verify_ms": 1588.1834
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 0,
+          "proofs": 1,
+          "bytes": 76632,
+          "witness_ms": 0.2297,
+          "prove_ms": 40.0703,
+          "verify_ms": 6.6972
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 0,
+          "proofs": 8,
+          "bytes": 608176,
+          "witness_ms": 1.819,
+          "prove_ms": 346.3163,
+          "verify_ms": 52.7551
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 1,
+          "proofs": 8,
+          "bytes": 610400,
+          "witness_ms": 1.8129,
+          "prove_ms": 312.7497,
+          "verify_ms": 52.01
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 1,
+          "proofs": 1,
+          "bytes": 76104,
+          "witness_ms": 0.246,
+          "prove_ms": 39.1237,
+          "verify_ms": 6.4
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 2,
+          "proofs": 1,
+          "bytes": 75480,
+          "witness_ms": 0.2641,
+          "prove_ms": 38.7197,
+          "verify_ms": 6.5318
+        },
+        {
+          "trajectory": 8,
+          "backend": "Slab",
+          "rep": 2,
+          "proofs": 8,
+          "bytes": 612048,
+          "witness_ms": 1.854,
+          "prove_ms": 312.8978,
+          "verify_ms": 52.216
+        }
+      ],
+      "controls": [
+        "PASS trajectory prefixes=8 omitted_and_crossed_history_rejected=true altered_feedback_graph_rejected=true all_positions_bound=true",
+        "PASS all_state_equal_winners=256 distinct_score_vectors=256 fresh_proofs=true altered_pin_input_job_winner_proof_rejected=true"
+      ]
+    }
+  }
+}
