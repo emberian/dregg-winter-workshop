@@ -24,7 +24,7 @@ pub fn bank(v: &Value, child: &[u8]) -> [u8; 32] {
     h(&[&inner, child])
 }
 
-fn record(v: &Value, p: &Value) -> Vec<u8> {
+pub(crate) fn record(v: &Value, p: &Value) -> Vec<u8> {
     let program = fixed(&p["program"]);
     let genesis = fixed(&p["genesis"]);
     assert_eq!(genesis, fixed(&v["genesis"]));

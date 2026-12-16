@@ -17,3 +17,15 @@ hex="0.4"
 solana-pubkey={version="4",features=["curve25519"]}
 [profile.release]
 overflow-checks=true
+
+[features]
+recursive = ["dep:dsig-sheetpan"]
+
+[dependencies.dsig-sheetpan]
+path = "../../../dsig-v2/crates/dsig-sheetpan"
+optional = true
+
+[[bin]]
+name = "chunk-recursion"
+path = "src/chunk_recursion.rs"
+required-features = ["recursive"]
