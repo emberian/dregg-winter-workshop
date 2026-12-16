@@ -351,7 +351,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mode = env::args().nth(1);
     if mode.as_deref() == Some("prepare-vulkan") {
-        return adjoint::prepare(&path, &model);
+        return adjoint::prepare(&model);
     }
     let scope = match mode.as_deref() {
         Some("all") => Scope::All,
