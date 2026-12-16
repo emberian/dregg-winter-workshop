@@ -3,7 +3,7 @@ import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
 /-!
-Exit1 Plonky3 binary WHIR transcript. Input is a 3,696-byte opening header
+Exit2 Plonky3 binary WHIR transcript. Input is a 3,696-byte opening header
 and the exact 168-byte public withdrawal request. The ring expands six
 low coordinates into 64 weights. The other 15 coordinates enter the
 transcript directly with the 192-word tensor.
@@ -15,10 +15,10 @@ namespace Dreggference.Evm.P3ExitTranscript
 set_option autoImplicit false
 open Dreggference.Evm EvmDsl
 
--- Exit1 profile, Keccak round constants and lane rotations as absorbed
+-- Exit2 profile, Keccak round constants and lane rotations as absorbed
 -- by p3_exit.rs. This prefix precedes the public withdrawal request.
-private def contextTag : List Nat := [
-  0x4457572f45786974312f31397832342f7175616431362f506f6c7936342d3139,
+def contextTag : List Nat := [
+  0x4457572f45786974322f31397832342f7175616431362f506f6c7936342d3139,
   0x322f32312f3433332f3130342f382f73616c7438010000000000000082800000,
   0x000000008a8000000000008000800080000000808b8000000000000001000080,
   0x00000000818000800000008009800000000000808a0000000000000088000000,

@@ -1,11 +1,13 @@
-# Exit1 · a dedicated one-note proof
+# Exit2 · a dedicated one-note proof
 
 A fresh Chrome wallet received a synthetic ETH deposit and produced complete
 withdrawal calldata in Wasm. A separate local fee payer submitted those
 bytes after Chrome closed and the root changed. The Lean-generated
-vault verified the proof and transferred 739 wei in **8,859,354 gas**
-on Osaka Anvil. [Two funded runs](p3-exit.json) include the full gas
-breakdown and separate setup costs.
+vault verified the proof and transferred 739 wei in **7,844,939 gas**
+on Osaka Anvil. The other funded run cost 7,863,129 gas.
+[Receipts](p3-exit.json) include two runs per layout, the ordinary
+graph pins and separate setup costs. These are standalone one-note
+withdrawals. Neither cost divides by users or notes.
 
 ## What the verifier checks
 
@@ -32,11 +34,7 @@ balance addition. The public payout is the exact amount inside the
 committed note. No separate assertion of balance equality is needed.
 
 The [Rust prover and verifier](../../dreggference/scripts/p3_exit.rs)
-allocate 15,656 logical witness words and 15,939 gate slots. A 32-word
-lane stride puts the regular products at their source addresses. The
-ordinary gates start at 15,200 and masks at 15,872 in the separate
-witness table. Both fit the padded
-20-bit tables. A masked gate sumcheck with 20 rounds reduces to three
+use separate 20-bit gate and witness tables. A masked gate sumcheck with 20 rounds reduces to three
 readings. A second sumcheck contracts their affine wiring and the mask
 terms against two XOR shares of the witness. It uses one share selector
 and 20 bit coordinates. The verifier generates every affine form and
@@ -44,6 +42,40 @@ evaluates the wiring at the derived point. It then checks the same value
 and point against a salted Plonky3 binary WHIR opening. The 21-variable
 profile uses log inverse rate 8, folds 4/3/3, first reduction 2, five
 terminal variables, one OOD sample per commitment and zero grinding.
+
+## Round-major layout
+
+The earlier Exit1 layout put each permutation into 25 consecutive states.
+The public verifier counted residues modulo 25 to recover round numbers.
+Exit2 groups the same round across 16 membership hashes and groups the
+three other hashes separately. For round r and local port p, the source
+states are 16r+p and 384+4r+p. After the last round the targets are
+480+p and 508+p. Each state spans 32 words, of which 25 carry Keccak
+lanes. The ordinary witness uses the fourth port of the three-port block
+for level-local temporaries. Its 16 child words per level are the input
+lanes themselves. Removing 256 copy checks and grouping each level into
+32 gate positions gives 595 ordinary slots starting at 15,360. The
+mask slots still start at 15,872 in the separate witness table.
+
+The [regular evaluator](../../dreggference/lean/Dreggference/Evm/P3ExitRegular.lean)
+sums over matching ports once and handles the last transition as a
+correction to the ordinary successor. The [ordinary compiler](../../dreggference/scripts/p3_exit_ordinary.py)
+factors the four common high bits out of every gate address. Its
+program went from 1,069 products to 619 after the layout change and
+562 after prefix extraction. Two alternative groupings used 655 and
+1,238 products and were discarded.
+
+| Inclusive gas | Exit1 | Exit2 |
+|---|---:|---:|
+| Keccak wiring | 1,186,993 | 927,926 |
+| Ordinary wiring | 1,764,601 | 1,025,445 |
+| Entire outer check including both rows | 3,567,710 | 2,569,487 |
+
+The outer check saved exactly 998,223 gas in both runs. The proof
+transcript now uses the Exit2 profile. The old ordinary graph failed
+the deployment pin check. The note preimages, WHIR dimensions, ring
+advice domain, folding and Merkle kernels are shared with Exit1.
+Each test deploys a new isolated pool. No migration was attempted.
 
 ## Funded experiment
 
@@ -58,12 +90,12 @@ funding.
 The [browser](../../dreggference/web/scripts/p3-exit-funded.mjs)
 generates a fresh synthetic secret in Chrome and gives the depositor
 its owner hash. The host funds seven leaves, with the 739-wei note
-at position five. The browser rebuilds the path from the deposit logs,
+at a randomly selected position. The browser rebuilds the path from the deposit logs,
 checks the resulting root and proves the full withdrawal to a fresh
 destination. The owner key stays in the browser. A native replay
 checks the public packet and matches its reconstruction against
 the exact browser calldata. A Python implementation independently
-matched all 3,624 advice bytes in the first run.
+matched all 3,624 advice bytes in the original Exit1 test.
 
 The [local driver](../../dreggference/scripts/p3_exit_evm.py) adds
 an eighth deposit after proving. The older root stays eligible. The
@@ -74,43 +106,47 @@ tree inputs. This run exercises one withdrawal.
 
 | Second run | Gas |
 |---|---:|
-| Ordinary transaction intrinsic charge | 872,780 |
-| Gate and wiring checks, including both evaluators | 3,567,710 |
-| Polynomial opening including ring advice, folds, Merkle and terminal | 4,331,318 |
-| Remaining vault and call costs | 87,546 |
-| **Total** | **8,859,354** |
+| Ordinary transaction intrinsic charge | 863,136 |
+| Gate and wiring checks, including both evaluators | 2,569,487 |
+| Polynomial opening including ring advice, folds, Merkle and terminal | 4,325,007 |
+| Remaining vault and call costs | 87,309 |
+| **Total** | **7,844,939** |
 
-The calldata floor was 2,150,450 gas for 53,648 bytes. Ordinary gas
+The calldata floor was 2,126,340 gas for 53,040 bytes. Ordinary gas
 dominated. The table uses inclusive costs only at the top level.
 The ring runs both directly and inside transcript replay. Adding all
 nested entries in the archive would double count work.
 
-Chrome spent 1.905 s creating, self-checking and encoding the proof,
-with 27.69 MiB of Wasm linear memory. The native proof was 53,569
+Chrome spent 1.924 s creating, self-checking and encoding the proof,
+with 27.31 MiB of Wasm linear memory. The native proof was 52,973
 bytes before conversion to the EVM format. The independent native
-check took 10.29 ms. These timings exclude setup and transaction
-inclusion. The first run cost 8,859,582 gas.
+check took 9.98 ms. These timings exclude setup and transaction
+inclusion. The first run cost 7,863,129 gas.
 
 The funded runner refused 19 changed inputs and lengths. A separate
 snapshot gave the selected destination a reverting fallback. The failed
-payout consumed 8,832,573 gas and left the vault balance, liability,
+payout consumed 7,818,158 gas and left the vault balance, liability,
 root, recipient balance and nullifier unchanged. After restoring the
 destination the original proof paid successfully. Replaying it cost
 the data floor and produced no second payout. Native checks also
 refused changed secret, path, position, all 21 request words, six
 packet locations and two frame lengths. A fresh S03 rate-5 encrypted
-delivery and both exits passed after the shared kernel edits. Both
-external review calls returned no report.
+delivery and both exits passed after the shared kernel edits. For Exit2 a dense field oracle matched two random and 40 boundary
+evaluations, and the factored ordinary graph matched a direct independent
+evaluation. Kimi's review prompted the graph version check and explicit
+top-level gas residual. GLM returned no report.
 
 ## Remaining work
 
-The 5M target requires another 3.86M gas of savings. The entire outer
-check costs less than that. The opening also needs improvement.
-The biggest measured components are ordinary wiring (1.76M), ring
-calls (1.81M), regular wiring (1.19M), folding (1.06M) and the
-terminal equations (1.03M). A proposed 333-product ordinary schedule
-lost terms in a consumed iterator and failed comparison. The deployed
-local schedule uses all 1,069 products.
+The 5M target requires another 2.85M gas of savings. In the second
+run the opening alone cost 4.33M. Even free outer verification would
+leave about 5.28M including intrinsic gas and vault overhead. The ring
+calls used 1.81M including the low-coordinate calculation, row folding
+1.06M and terminal equations 1.03M. The next experiment should measure
+the cost of committing directly to field words together with the extra
+constraints needed to enforce bit operations. The alternative is to
+share verified opening work across multiple exits while retaining this
+standalone path.
 
 This experimental pool supports public deposits and full withdrawals.
 It uses its own note, owner and nullifier rules. It has no private
