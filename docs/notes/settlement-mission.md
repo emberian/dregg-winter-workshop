@@ -43,18 +43,17 @@ fixtures. No public deployment or live payment is authorized in this wave.
 | P1 | Recursive receipt settlement | Port the real registered recursive verifier to an EVM decision, or prove a compatible adapter. Preserve the independently expected frontier and application policy. A hash or delivered receipt alone is insufficient. |
 | P1 | Cross-chain statement compatibility | Consume independently authenticated finalized state and the exact payout/absence evidence. Keep one authoritative spent domain for each asset movement. Coordinate proof, consensus, induction and Solana. |
 
-## Current parallel work
+## Latest parallel cycle
 
-* Delivery review closed changing-head recovery, absent-note isolation and
-  exact output-slot attribution. Focused regressions and funded tests passed.
-* [Privacy bridge work](p3-salted-bridge.md) proved API compatibility of
-  the stock salted MMCS with binary WHIR. The next step is an explicit
-  versioned profile and joint privacy analysis. The existing profile is unchanged.
-* Opening-cost work saved 81,898/59,256 gas in the terminal checker
-  at rates 5/8. Both funded delivery profiles passed after integration.
-  Full opening compression is still open.
-* Settlement integrates the changes, keeps complete bills and pending
-  obligations, and coordinates application authority with the other lanes.
+Five deputies completed a versioned [salted opening](p3-salted-wire.md),
+a [spendable-note reader](p3-spendable.md), a complete [opening bill](p3-opening-bill.md),
+a receiver [policy binding study](receipt-policy.md) and a [sponsorship model](p3-sponsor.md).
+The parent integrated encrypted delivery with shared verification and
+tested sixteen cold recipient exits. See [complete cycle results](p3-joint-delivery.md).
+
+General privacy remains P0. API-compatible salt support is an implementation
+milestone. It has not closed the hash-derived protocol proof. Durable
+wallet state and larger-history recovery remain active questions.
 
 ## Broader direction
 

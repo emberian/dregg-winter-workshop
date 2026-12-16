@@ -195,10 +195,8 @@ def bundle(profile, folded, pool, addresses, *, joint=False, width=8, delivery=F
         )
         assert tuple(programs) == NAMES + JOINT
     if delivery:
-        if joint:
-            raise ValueError("delivery route is standalone")
         programs["router"] = (
-            f"NativePayment.configured ⟨{pool}, {air}, {pcs}, {vk}⟩ false true"
+            f"NativePayment.configured ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()} true"
         )
     programs = compile_programs(names, programs)
     return [

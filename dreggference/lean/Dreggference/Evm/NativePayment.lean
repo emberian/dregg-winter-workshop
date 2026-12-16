@@ -162,13 +162,18 @@ private def viaBook (l : Links) := seqList [
   pay l 100 leftId,stopOk]
 
 -- Delivery bytes and vault effects share one atomic transaction.
-private def delivered (l : Links) := seqList [
+private def delivered (l : Links) (batch : Bool) :=
+ let extra := if batch then 192 else 0
+ seqList [
   check 4 96,check 36 480,check 68 6912,check 484 6386,
-  tailAt 6948 (2848+3256),solo l 132,
+  tailAt 6948 (2848+extra+3256),solo l 132,
   calldataCopy (c data) (c 516) (c 6386),
   need (eEq (eKeccakMem (c data) (c 6386)) (cd 452)),
   need (eEq (eShr (cd 516) (c 192)) (c 0x445247554d454d31)),
-  fresh l 132 [64,96],verify l (c 132) 6948,pay l 132 leftId,
+  fresh l 132 [64,96],
+  reduce l (c 132) (c 6948) batch,
+  opening l (c (6948+2848+extra)) (eSub (m len) (c (2848+extra))),
+  pay l 132 leftId,
   put data (c 32),put (data+32) (c (352+6386)),
   calldataCopy (c (data+64)) (c 132) (c 352),
   calldataCopy (c (data+64+352)) (c 516) (c 6386),
@@ -182,7 +187,10 @@ def configured (l : Links) (batch delivery : Bool) : EvmProg := {
     need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
-      if delivery then [("spendDelivered(bytes,bytes,bytes)",delivered l)] else [
+      if delivery then
+        [("spendDelivered(bytes,bytes,bytes)",delivered l false)] ++
+        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true)] else [])
+      else [
       ("spend(bytes,bytes)", spend l),
       ("prepare(bytes,bytes)", prepare l),
       ("finish(bytes,bytes,bytes)", finish l),

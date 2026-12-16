@@ -29,3 +29,28 @@ impl WasmPool5Vault {
         Ok(notes)
     }
 }
+
+impl WasmPool5Vault {
+    // Applied locally to an already discovered note. The caller supplies
+    // the whole public spent set, never a wallet-specific RPC query.
+    pub fn evm_note_spent(
+        &self,
+        scope: &[u8; 32],
+        commitment: &[u8; 32],
+        index: u64,
+        spent: &[u8],
+    ) -> Result<bool, String> {
+        if index >= 1u64 << 32 || spent.len() % 32 != 0 {
+            return Err("Invalid EVM spend history".into());
+        }
+        let nf = Zeroizing::new(pool5_nullifier(
+            self.custody.sk_spend(),
+            commitment,
+            index,
+            scope,
+        ));
+        Ok(spent
+            .chunks_exact(32)
+            .fold(false, |found, word| found | (word == nf.as_slice())))
+    }
+}

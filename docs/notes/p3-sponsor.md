@@ -58,9 +58,12 @@ lower gas limits and the all-in fee ceiling on zero-value calls.
 | Shared row, rate 8 / 5 | 8M / 9M |
 | Root publication | 150k |
 
-All observed receipts fit these numbers. Execution with the lower limits
-has **not** been tested. Gas forwarding, state and other variations can
-still cause failure. Do not apply the lower quote to the existing driver.
+All archived receipts fit these numbers. The subsequent
+[combined delivered batch](p3-joint-delivery.md) submitted its width-16,
+rate-8 certificate, individual rows, direct controls, publication and
+stale attempt with these caps and a fixed fee ceiling. Those local
+transactions passed. Other widths, profiles, states and live-network
+conditions still require their own validated limits.
 
 ## What a failed prefix costs
 
