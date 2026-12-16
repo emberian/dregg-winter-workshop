@@ -205,6 +205,10 @@ fn run() -> Result<()> {
     let paid = loop {
         let step = purchase.execute_next(&mut policy, &mut worker, fresh_challenge(counter)?)?;
         counter += 1;
+        eprintln!(
+            "Verified step {} of {}; earned {} quote units",
+            step.tick, request.steps, step.paid_total
+        );
         if step.done {
             break step.paid_total;
         }
@@ -222,6 +226,7 @@ fn run() -> Result<()> {
                 return Err("buyer restart changed verified prefix".into());
             }
             resumed = true;
+            eprintln!("Buyer reopened with the same funded lease and verified prefix");
         }
     };
     // Projection, not a claim that settlement or refund already occurred.
