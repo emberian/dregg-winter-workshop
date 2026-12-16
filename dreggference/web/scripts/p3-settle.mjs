@@ -11,6 +11,9 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   assert.equal(await rpc("eth_chainId"),"0x7a69");
   assert.match(await rpc("web3_clientVersion"),/anvil/i);
   const plan=JSON.parse(readFileSync(process.env.P3_NATIVE_INIT,"utf8"));
+  const envelope=plan.salted?"DWWP3S03":"DWWP3N01";
+  assert.equal(process.env.P3_NATIVE_FORMAT || "DWWP3N01",envelope,"Wallet and verifier profiles differ");
+  if(plan.salted) assert.ok(plan.folded && plan.delivery,"S03 requires folded delivery");
   const {checkNativeWalletKey}=await import("./p3-native-browser.mjs");
   checkNativeWalletKey(process.env.P3_NATIVE_WASM,plan.key,!!plan.salted);
   const setup=[];
@@ -75,7 +78,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   async function spend(to,result) {
     assert.equal(to,pool);
     const {statement,proof}=result;
-    assert.equal(Buffer.from(proof.slice(0,16),"hex").toString(),"DWWP3N01");
+    assert.equal(Buffer.from(proof.slice(0,16),"hex").toString(),envelope);
     const wire=[];
     let rejected=0;
     const reject=async (target,data)=>{
@@ -177,7 +180,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     await reject(data);
     return {...result,directP3:true,proofBytes:legs[index].proof.length/2,proofMs:legs[index].proofMs};
   }
-  const batch = plan.batch ? {width:plan.width,rate:plan.rate,book:addresses[plan.names.indexOf("wiring")],encode,wireCost} : null;
+  const batch = plan.batch ? {width:plan.width,rate:plan.rate,envelope,book:addresses[plan.names.indexOf("wiring")],encode,wireCost} : null;
   const saltedKernels=plan.salted?{air:addresses[plan.names.indexOf("air")],
     pcs:addresses[plan.names.indexOf("pcs")]}:undefined;
   return {verifier,vk:plan.key,batch,saltedKernels,delivery:plan.delivery,rate:plan.rate,salted:plan.salted,encode,wireCost,spend,stageLeg,settleLast,lastCall,stageCall,...shared};

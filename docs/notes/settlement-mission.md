@@ -43,7 +43,22 @@ fixtures. No public deployment or live payment is authorized in this wave.
 | P1 | Recursive receipt settlement | Port the real registered recursive verifier to an EVM decision, or prove a compatible adapter. Preserve the independently expected frontier and application policy. A hash or delivered receipt alone is insufficient. |
 | P1 | Cross-chain statement compatibility | Consume independently authenticated finalized state and the exact payout/absence evidence. Keep one authoritative spent domain for each asset movement. Coordinate proof, consensus, induction and Solana. |
 
-## Latest parallel cycle
+## Salted batches and receiver decisions
+
+* [S03 shared wiring](p3-salted-joint.md) joins encrypted wallet recovery
+  to shared computation and the two-thread coset prover. The shared
+  certificate pays for the public wiring calculation. Every row still
+  carries its own complete opening and can use the solo route.
+* [Replay-selected challenges](p3-salted-simulation.md) extends the
+  algebraic result to a conditional release distribution and ordered
+  fresh attempts. Connecting the real seeded prover to that model and
+  constructing an efficient simulator remain P0.
+* [The recursive receiver](receipt-terminal.md) verifies SDG1 and SDG2
+  against one approved graph and atomically records the result once.
+  The application is a local history checkpoint. A payout still needs
+  an effect relation and an EVM cryptographic decision.
+
+## Earlier parallel cycle
 
 Five deputies completed a versioned [salted opening](p3-salted-wire.md),
 a [spendable-note reader](p3-spendable.md), a complete [opening bill](p3-opening-bill.md),

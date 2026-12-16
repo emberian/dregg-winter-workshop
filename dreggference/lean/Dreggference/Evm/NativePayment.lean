@@ -182,15 +182,15 @@ private def delivered (l : Links) (batch salted : Bool) :=
   cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
   c 6816,c data,.prim (.coreOp 0xa3),stopOk]
 
-def configured (l : Links) (batch delivery : Bool) : EvmProg := {
+private def configuredFor (l : Links) (batch delivery salted : Bool) : EvmProg := {
   fns := #[]
   main := seqList [
     need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
-        [("spendDelivered(bytes,bytes,bytes)",delivered l false false)] ++
-        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true false)] else [])
+        [("spendDelivered(bytes,bytes,bytes)",delivered l false salted)] ++
+        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true salted)] else [])
       else [
       ("spend(bytes,bytes)", spend l),
       ("prepare(bytes,bytes)", prepare l),
@@ -203,15 +203,10 @@ def configured (l : Links) (batch delivery : Bool) : EvmProg := {
       (if batch then [("spendViaBook(bytes,bytes)", viaBook l)] else []))
       (revertErr "InvalidPayment()")] }
 
--- The salted deployment exposes only the statement-bound delivery ABI.
-def saltedDelivery (l : Links) : EvmProg := {
-  fns := #[]
-  main := seqList [
-    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
-    selectorDispatch [
-      ("verifyReceipt(bytes32,bytes32,bytes)",callback l),
-      ("spendDelivered(bytes,bytes,bytes)",delivered l false true)]
-      (revertErr "InvalidPayment()")] }
+def configured (l : Links) (batch delivery : Bool) := configuredFor l batch delivery false
+
+-- Both direct and shared S03 spends bind the same delivery statement to the PCS.
+def saltedDelivery (l : Links) (batch : Bool := false) := configuredFor l batch true true
 
 def linked (l : Links) (batch : Bool) := configured l batch false
 
@@ -242,11 +237,11 @@ theorem configured_refines (l : Links) (b d : Bool) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 #assert_std_axioms configured_refines
 
-theorem saltedDelivery_refines (l : Links) (code : ByteArray)
-    (hc : (saltedDelivery l).compile = .ok code)
+theorem saltedDelivery_refines (l : Links) (batch : Bool) (code : ByteArray)
+    (hc : (saltedDelivery l batch).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
     (hEmpty : frame.machine.stack = []) :
-    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l).eval ctx frame) :=
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l batch).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms saltedDelivery_refines
 end Dreggference.Evm.NativePayment

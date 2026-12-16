@@ -50,8 +50,8 @@ if __name__ == "__main__":
         "--salted", action="store_true", help="isolated S03 salted delivery profile"
     )
     args = ap.parse_args()
-    if args.salted and (not args.delivery or args.batch or args.export_public):
-        ap.error("--salted requires --delivery, without batch or packet export")
+    if args.salted and (not args.delivery or args.export_public):
+        ap.error("--salted requires --delivery, without packet export")
     if args.delivery and (
         args.rfq
         or args.solana_exit
