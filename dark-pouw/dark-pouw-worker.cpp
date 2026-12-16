@@ -1085,6 +1085,7 @@ struct packed_group_entry {
 };
 
 struct packed_mask_state {
+    bool device_inputs = false, device_horner = false;
     bool done = false;
     bool consumed = false; // true once all packed_rows slots have been consumed and `m` freed
     double ms = 0.0;
@@ -1442,8 +1443,8 @@ struct packed_worker_state {
             }
             const double ms = now_ms() - t0;
             if (opt.verbose) {
-                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu groups=%zu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms, %llu slices yielded to scans)\n",
-                        (unsigned long long) gr->gid, batch.size(), s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms,
+                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu groups=%zu (R=%zu, bc=%zu, %zu blocks, device inputs=%zu horner=%zu in %.1f ms, wall %.1f ms, %llu slices yielded to scans)\n",
+                        (unsigned long long) gr->gid, batch.size(), s->packed_rows, bc, st.blocks, st.engine_blocks, st.device_horner_blocks, st.engine_ms, ms,
                         (unsigned long long) (shared->gate.yields.load(std::memory_order_relaxed) - yields0));
             }
 
@@ -1465,6 +1466,9 @@ struct packed_worker_state {
                         mask.held_bytes = actual;
                     }
                     mask.ms = i == 0 ? ms : 0; // count a shared dispatch once
+                    // stream_pack_packed selects one path for this entire batch.
+                    mask.device_inputs = st.blocks && st.engine_blocks == st.blocks;
+                    mask.device_horner = st.blocks && st.device_horner_blocks == st.blocks;
                     mask.done = true;
                 }
             }
@@ -1812,6 +1816,7 @@ struct packed_worker_state {
         const size_t total = active_rows * n_cols;
         std::vector<uint64_t> m_slice;
         double pack_ms = 0.0;
+        bool device_inputs = false, device_horner = false;
         {
             std::unique_lock<std::mutex> lk(mu);
             done_cv.wait(lk, [&] { return stop || s->masks[gid].done || want_s != s; });
@@ -1836,6 +1841,8 @@ struct packed_worker_state {
                            ms.m.begin() + (ptrdiff_t) (slice_off + total));
             // Charge pack_ms once on the first slot consumption of this (sid, gid); subsequent sub-row reuses cost 0 ms pack.
             pack_ms = (ms.consumed_count == 0) ? ms.ms : 0.0;
+            device_inputs = ms.device_inputs;
+            device_horner = ms.device_horner;
             for (size_t r = row_offset; r < row_offset + active_rows; ++r) {
                 ms.consumed_rows[r] = true;
                 ++ms.consumed_count;
@@ -1913,6 +1920,11 @@ struct packed_worker_state {
             out.raw(sr, sr_len);
         } else {
             out.u8(DPW_STREAM_RECEIPT_NONE_CONST);
+        }
+        if (opt.verbose) {
+            fprintf(stderr, "[dpw-exec] layer=%llu rows=%zu inputs=%s horner=%s scan=%s\n",
+                    (unsigned long long) gr->layer_id, active_rows, device_inputs ? "device" : "cpu",
+                    device_horner ? "device" : "cpu", scanned_gpu ? "device" : "cpu");
         }
         return {};
     }
@@ -2750,6 +2762,9 @@ int main(int argc, char ** argv) {
             return 1;
         }
         backend = gpu_desc(g);
+#ifdef DPW_HAVE_METAL
+        backend += ", metal_device=METAL";
+#endif
     }
 #else
     (void) use_gpu;
@@ -2785,8 +2800,8 @@ int main(int argc, char ** argv) {
     char svc[16] = {};
     getnameinfo((sockaddr *) &ss, sl, nullptr, 0, svc, sizeof(svc), NI_NUMERICSERV);
     const std::string pk_hex = hex_encode(id->pubkey.data(), id->pubkey.size());
-    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream packing on the %s, verify_twice %d, y_ring %zu per session in %zu MiB, worker_pubkey=%s, listening on %s:%s\n",
-            backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? "GPU" : "CPU",
+    fprintf(stderr, "dark-pouw worker: %s, mode %s, prestage %d, stream device requested=%d, verify_twice %d, y_ring %zu per session in %zu MiB, worker_pubkey=%s, listening on %s:%s\n",
+            backend.c_str(), opt.mode.c_str(), opt.prestage ? 1 : 0, g && opt.stream_gpu ? 1 : 0,
             opt.verify_gpu_twice ? 1 : 0, opt.y_ring_size, opt.y_ring_budget_mb, pk_hex.c_str(), host.c_str(), svc);
     if (!port_file.empty()) {
         const std::string tmp = port_file + ".tmp";

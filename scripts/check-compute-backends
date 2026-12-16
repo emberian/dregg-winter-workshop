@@ -1,0 +1,125 @@
+#!/usr/bin/env python3
+"""Check verbose private_purchase or private_step gate logs without printing private data."""
+import argparse
+from pathlib import Path
+import re
+import sys
+
+# Only a completed packed response counts. An engine can prepare its inputs
+# on a device and still execute Horner on the CPU.
+PATHS = {
+    "gpu": ("device", "device", "device"),
+    "hybrid": ("device", "device", "cpu"),
+    "split": ("device", "cpu", "device"),
+    "input-only": ("device", "cpu", "cpu"),
+    "cpu": ("cpu", "cpu", "cpu"),
+}
+EVENT = re.compile(r"\[dpw-exec\] layer=(\d+) rows=(\d+) inputs=(\w+) horner=(\w+) scan=(\w+)")
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def check(log, expect, scope, leases):
+    gate = scope == "gate"
+    layers = [2] * 9 if gate else list(range(96))
+    require(leases > 0 and (not gate or leases == 1), "invalid lease count")
+    require(not re.search(r"panicked|^Error:|Exit status: [1-9]", log, re.M), "failed process")
+    require("packed GPU scan fallback to CPU" not in log
+            and "packed stream GPU kernels unavailable" not in log, "unexpected device fallback")
+    banners = re.findall(r"dark-pouw worker: ([^\n]+), mode stream, prestage ", log)
+    require(len(banners) == 1, "expected exactly one operator startup")
+    kind = re.search(r"(?:vulkan|metal)_device=(\w+)$", banners[0])
+    device = kind[1] if kind else "CPU" if banners[0] == "cpu" else "UNKNOWN"
+    if expect != "cpu":
+        require(device in ("DISCRETE", "INTEGRATED", "METAL"), "hardware device not identified")
+    else:
+        require(device != "UNKNOWN", "unrecognized worker banner")
+    pieces = log.split("GGUF pin and load ")
+    require(len(pieces) == leases + 1, "wrong number of pinned model loads")
+    require("[dpw-exec]" not in pieces[0], "responses before first model load")
+    if not gate:
+        require(log.count("fund D12 Everyday80 ") == leases, "wrong count of D12 funding events")
+    for i, part in enumerate(pieces[1:], 1):
+        prefix = f"session {i} "
+        if not gate:
+            require(pieces[i - 1].count("fund D12 Everyday80 ") == 1, prefix + "missing prior funding")
+        name = "Gate" if gate else "Decode"
+        require(f"scope={name} security=Everyday80 packed_rows=1" in part, prefix + "wrong profile")
+        events = EVENT.findall(part)
+        require(part.count("[dpw-exec]") == len(events) == len(layers), prefix + "wrong stage count")
+        for index, (event, layer) in enumerate(zip(events, layers), 1):
+            require(event[:2] == (str(layer), "1"), prefix + f"wrong layer/rows at {index}")
+            require(event[2:] == PATHS[expect], prefix + f"unexpected backend at {index}: {event[2:]}")
+        require(f"CPU bit equality {2 if gate else 96} projections " in part, prefix + "missing CPU audit")
+        summaries = re.findall(r"iteration 1 matched \[11751, 13\] ms=\[[^\n]+?\] tab_confirmed=(\S+) DpwPackedGpuStats \{([^}\n]+)\}", part)
+        require(len(summaries) == 1, prefix + "missing matched continuation")
+        tab, stats = summaries[0]
+        require(tab == ("Some(9)" if gate else "None"), prefix + "wrong payment path")
+        for counter in ("packed_queries", "verified_receipts", "compact_stream_receipts", "sk_reads",
+                        "rejected_queries", "rejected_sk_reads", "tab_ticks_released"):
+            expected = len(layers) if counter in ("packed_queries", "verified_receipts", "compact_stream_receipts", "sk_reads") else 0
+            if counter == "tab_ticks_released" and gate:
+                expected = 9
+            require(re.findall(rf"\b{counter}: (\d+)\b", stats) == [str(expected)], prefix + counter)
+        if not gate:
+            require("worker voucher=108 bytes tick=4" in part, prefix + "missing voucher")
+        if scope == "full":
+            require("worker=8 buyer=132 duplicate and timeout refused" in part, prefix + "missing settlement")
+        elif scope == "export":
+            require("Cold exit ready after parent departure: 8 earned" in part, prefix + "missing export")
+    return f"{scope} {leases} session(s), {len(layers) * leases} responses, {device}, inputs/horner/scan={'/'.join(PATHS[expect])}"
+
+
+def controls(log, expect, scope, leases):
+    # Exercise the same parser on damaged copies of real measurements.
+    event = EVENT.search(log)
+    scan = event[5]
+    cases = {
+        "missing response": log.replace(event[0], "", 1),
+        "extra response": log.replace(event[0], event[0] * 2, 1),
+        "fallback": log + "\npacked GPU scan fallback to CPU\n",
+        "wrong layer": log.replace(event[0], event[0].replace("layer=", "layer=99"), 1),
+        "scan change": log.replace(f"scan={scan}", "scan=" + ("device" if scan == "cpu" else "cpu"), 1),
+        "missing audit": log.replace("CPU bit equality", "omitted", 1),
+        "receipt discrepancy": log.replace("verified_receipts: ", "unavailable: "),
+        "partial settlement": log.replace("worker voucher=108", "worker voucher=0", 1)
+        if scope != "gate" else log.replace("tab_confirmed=Some(9)", "tab_confirmed=Some(8)", 1),
+    }
+    if expect != "cpu":
+        cases["software device"] = re.sub(
+            r"(vulkan|metal)_device=\w+", "vulkan_device=SOFTWARE", log
+        )
+    for label, altered in cases.items():
+        try:
+            check(altered, expect, scope, leases)
+        except ValueError:
+            continue
+        raise ValueError(f"negative control accepted: {label}")
+    return len(cases)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("log", type=Path)
+    parser.add_argument("--expect", choices=PATHS, required=True)
+    parser.add_argument("--scope", choices=("full", "gate", "export"), default="full")
+    parser.add_argument("--leases", type=int, default=1)
+    parser.add_argument("--negative-controls", action="store_true")
+    args = parser.parse_args()
+    try:
+        data = args.log.read_text()
+        result = check(data, args.expect, args.scope, args.leases)
+        if args.negative_controls:
+            result += f", {controls(data, args.expect, args.scope, args.leases)} negative controls rejected"
+        print(result)
+    except (ValueError, OSError) as err:
+        print(f"Backend evidence refused: {err}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
