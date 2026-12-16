@@ -64,9 +64,6 @@
   .im-scene{position:relative;min-width:0;overflow:auto;padding:12px 0;scroll-margin-top:58px;border-bottom:1px solid var(--im-rule)}
   .im-switch{padding:10px 18px;color:var(--im-muted);font-size:13px;background:var(--im-pane);border-bottom:1px solid var(--im-rule)}
   .im-art{display:block;color:var(--im-fg);fill:var(--im-fg);font-size:14px;font-family:var(--sans)}
-  .im-scene .im-art{min-width:790px}
-  .is-fit .im-scene .im-art{min-width:0}
-  @media(min-width:1240px){.im-fit{display:none}}
   .im-art .im-label{font-family:var(--mono);font-size:12px}
   .im-art .im-title{font-weight:600;font-size:16px;letter-spacing:-.01em}
   .im-art .im-sub{font-size:13px;fill:var(--im-muted)}
@@ -232,12 +229,10 @@
   .im-track input::-moz-range-thumb {width:15px;height:23px;background:#c65c22;border-radius:3px}
   .im-play button.im-back {gap:7px}
   .im-play button.im-back:not([aria-pressed=true]) svg {color:var(--tangerine)}
-  .im-play .im-fit {display:none}
   .im-count {font:600 11px var(--mono);text-transform:uppercase;letter-spacing:.04em}
   .im-side {top:62px;max-height:calc(100dvh - 68px)}
   .im-scene {scroll-margin-top:66px}
   @media(max-width:1239px) {
-    .im-play .im-fit {display:flex}
     .im-play {gap:9px;padding-inline:10px}
     .im-count {display:none}
   }
@@ -269,8 +264,6 @@
     .im-deck {gap:3px}
     .im-speed output {font-size:11px}
     .im-steps {flex-basis:calc(100% - 86px)}
-    .im-play:has(.im-fit) .im-fit {display:flex;order:4}
-    .im-play:has(.im-fit) .im-steps {flex-basis:calc(100% - 122px)}
     .im-play button {padding-inline:5px}
   }
 }
@@ -278,11 +271,78 @@
 @media(max-width:389px){
   #image-view {
     .im-play {gap:4px;padding-inline:4px}
-    .im-play:has(.im-fit) .im-fit {order:1}
-    .im-play:has(.im-fit) .im-steps {flex-basis:calc(100% - 76px)}
     .im-play .im-steps button {padding-inline:3px;flex:auto}
     .im-play .im-transport {min-width:53px;gap:4px}
     .im-play button {font-size:11px}
     .im-track input[type=range] {min-width:36px}
   }
 }
+
+/* A phone reader should be able to check an opening and return to the
+   exact same branch without scrolling past the rest of the receipt. */
+#image-view {
+  .im-orientation {
+    display:grid;gap:4px;padding:14px 17px;background:var(--im-pane);
+    border-block:1px solid var(--im-rule);font-size:14px;line-height:1.5;
+  }
+  .im-orientation strong {font-size:17px;color:var(--im-cyan)}
+  .im-orientation span:last-child{color:var(--im-muted)}
+  dialog.im-side {
+    margin:0;padding:0;border:0;border-left:1px solid var(--rule);width:100%;max-width:100%;
+    color:var(--ink);background:var(--panel);inset-inline:unset;
+  }
+  dialog.im-side:not([open]) {display:none}
+  @media(max-width:950px){
+    dialog.im-side[open] {
+      position:fixed;inset:auto 0 0;margin:auto auto 0;max-width:690px;
+      max-height:83dvh;overflow-y:auto;overscroll-behavior:contain;
+      border:1px solid var(--key-edge);border-radius:15px 15px 0 0;
+      box-shadow:0 -8px 36px #08132248;padding-bottom:env(safe-area-inset-bottom);
+    }
+    dialog.im-side::backdrop{background:#010e1b75}
+    .im-close-row{
+      position:sticky;top:0;z-index:1;display:flex;align-items:center;justify-content:space-between;
+      padding:7px 14px;color:var(--ink);background:var(--enamel);border-bottom:1px solid var(--rule);font-weight:650;
+    }
+    .im-close-row button{min-height:40px;background:var(--key-face);box-shadow:var(--rim)}
+    .im-side .im-tabs button{min-height:42px}
+    .im-side .im-inspector{padding:12px 15px}
+    .im-play button.im-inspect-key {color:var(--blue)}
+  }
+  @media(max-width:850px) {
+    .im-play {padding:5px 6px 6px;gap:5px;top:-48px}
+    .im-play:has(:focus-visible){top:0}
+    .im-play button {min-height:37px}
+    .im-play .im-steps {flex:1 0 calc(100% - 104px);order:2;width:auto}
+    .im-play .im-back {order:3}
+    .im-steps button{flex:1 1 auto}
+    .im-back svg{display:none}
+    .im-scene, .im-work [id] {scroll-margin-top:107px}
+  }
+  @media(max-width:555px) {
+    .im-bar {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:7px 8px;margin-bottom:12px}
+    .im-bar h1{margin-right:0}
+    .im-selection{grid-column:2/-1}
+    .im-bar select{width:100%;padding:8px 6px}
+    .im-bar .im-finder {order:0;grid-column:1/3;width:auto;min-width:0;margin:0}
+    .im-finder input[type=search]{font-size:14px}
+    .im-bar .im-main{grid-column:1/-1}
+    .im-play .im-track {min-width:47px;flex:1 1 47px}
+    .im-speed output{font-size:10px}
+    .im-play button {font-size:12px}
+    .im-play .im-rewind {display:none}
+    .im-play .im-steps {flex-basis:calc(100% - 83px)}
+    .im-play .im-back {padding-inline:7px}
+    .im-play .im-steps button{padding-inline:6px}
+    .im-heading {padding:10px 12px;font-size:12px}
+  }
+  @media(max-width:375px) {
+    .im-play {padding-inline:4px;gap:4px}
+    .im-play .im-steps{gap:3px;flex-basis:calc(100% - 72px)}
+    .im-play .im-steps button,.im-play button.im-back{padding-inline:3px;font-size:11.5px}
+    .im-play button.im-inspect-key{padding-inline:5px}
+    .im-play .im-transport {min-width:50px}
+    .im-speed output {min-width:3.2ch}
+  }
+}
+body:has(#image-view dialog.im-side:modal){overflow:hidden}

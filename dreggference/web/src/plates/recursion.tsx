@@ -1,4 +1,5 @@
-import { createMemo, createSignal, For, mergeProps, onCleanup, onMount, Show, untrack } from "solid-js";
+import { watchWidth } from "./measure";
+import { createMemo, createSignal, For, mergeProps, onMount, Show, untrack } from "solid-js";
 import { bytesToHex } from "../encoding";
 import { frames } from "../flows/records";
 import { CodeRef } from "./code-ref";
@@ -664,11 +665,7 @@ export function Recursion(props:Props) {
   let host!: HTMLDivElement;
   const [compact,setCompact]=createSignal(false);
   onMount(()=>{
-    const resize=()=>setCompact(host.clientWidth<820);
-    const observer=new ResizeObserver(resize);
-    observer.observe(host);
-    resize();
-    onCleanup(()=>observer.disconnect());
+    watchWidth(host,w=>setCompact(w<820));
   });
   const wide=(data:History)=><svg class="im-art history-rack" viewBox="0 0 960 1612" width="100%" role="group" aria-label="Recursive Sheetpan payment history">
       <Hardware/>

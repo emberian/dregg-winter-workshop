@@ -1,4 +1,5 @@
-import { createEffect, createMemo, createSignal, createUniqueId, onCleanup, onMount, For, Show } from "solid-js";
+import { watchWidth } from "./measure";
+import { createEffect, createMemo, createSignal, createUniqueId, onMount, For, Show } from "solid-js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, u32le } from "../encoding";
 import { proofLayout, type ProofPart } from "../proof-layout";
@@ -196,10 +197,7 @@ function Diagram(props: PlateProps & {model: Model}) {
   let panel!:HTMLElement;
   const [compact,setCompact] = createSignal(false);
   onMount(()=>{
-    setCompact(panel.clientWidth<830);
-    const observer = new ResizeObserver(([entry])=>setCompact(entry!.contentRect.width<830));
-    observer.observe(panel);
-    onCleanup(()=>observer.disconnect());
+    watchWidth(panel,w=>setCompact(w<830));
   });
   const [focusedQuery, setQuery] = createSignal(queries[Math.floor(queries.length / 3)]!);
   const progress = () => props.progress;
