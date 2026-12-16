@@ -60,6 +60,24 @@ private def sq64 (x : Nat) := prod64 x x
 private def frob (x n : Nat) := (List.range n).foldl (fun a _ => sq64 a) x
 private def inv5 := sq64 ((List.range 62).foldl (fun a _ => prod64 5 (sq64 a)) 5)
 
+-- The first eight draws are the dual selector. The listed entries
+-- are folding draws in most-significant coordinate order.
+private structure Layout where
+  highDraws : List Nat
+  drawCount : Nat
+  domain : String
+
+private def Layout.high (l : Layout) := l.highDraws.length
+private def Layout.pointEnd (l : Layout) := 24 + 24 * (l.high + 6)
+private def Layout.drawStart (l : Layout) := l.pointEnd + 1536
+private def Layout.adviceStart (l : Layout) := l.drawStart + 24 * l.drawCount
+
+private def paymentLayout : Layout :=
+  ⟨[31,30,29,28,27,26,25,24,23,20,19,18,17,14,13,12,11], 32, "P3Ring/native/v1"⟩
+
+private def exitLayout : Layout :=
+  ⟨[29,28,27,26,25,24,23,22,19,18,17,14,13,12,11], 30, "P3Ring/exit1/v01"⟩
+
 private def eqs := 0x1000
 private def table := 0x2000
 private def cols := 0x4000
@@ -67,7 +85,7 @@ private def maps := 0x5000
 private def powers := 0x7000
 private def xs := 0x8000
 private def ys := 0x8400
-private def low := ys+17*32
+private def low (l : Layout) := ys+l.high*32
 private def vars := 0x8800
 private def nodes := 0x8a00
 private def ctxBuf := 0x9000
@@ -199,8 +217,8 @@ private def butterfly (d : Nat) :=
       mstore p (plus (eMload p) (shl (t 2) d)),mstore q (plus (eMload q) (t 2)),
       set 1 (add p 32)]),set 0 (add (t 0) (64*d))])]
 
-private def validate :=
-  let limb := fun i => shr (eCalldataLoad (add (t 0) (576+512*i))) 192
+private def validate (l : Layout) :=
+  let limb := fun i => shr (eCalldataLoad (add (t 0) (l.pointEnd+512*i))) 192
   let src := add (t 1) eqs
   seqList [
     loop 0 0 (c 512) 8 [
@@ -213,7 +231,7 @@ private def validate :=
         (shl (decodeK (shl (t 5) 128)) 2) (shl (decodeK (shl (t 5) 64)) 4)))],
     set 2 (c 2048),
     loop 0 0 (c 144) 24 [
-      set 3 (readF (eSub (c 552) (t 0))),
+      set 3 (readF (eSub (c (l.pointEnd-24)) (t 0))),
       loop 1 0 (t 2) 64 [
         set 4 (eMload src),
         mstore (add (shr (t 1) 1) eqs)
@@ -227,11 +245,11 @@ private def dualZ (a b : EvmStmt) := seqList [
   set 7 (plus (t 7) (t 8)),set 8 (plus (t 6) (t 8)),
   set 6 (flip (plus (t 6) (t 7)))]
 
-private def sumTensor := seqList [
-  weights 2304,dualZ (readF (c 2112)) (readF (c 2136)),
+private def sumTensor (l : Layout) := seqList [
+  weights (l.drawStart+192),dualZ (readF (c l.drawStart)) (readF (c (l.drawStart+24))),
   set 10 (c 0),
   loop 0 0 (c 3) 1 [
-    set 3 (add (shl (t 0) 9) 576),set 2 (c 0),
+    set 3 (add (shl (t 0) 9) l.pointEnd),set 2 (c 0),
     loop 1 0 (c 512) 8 [
       set 2 (plus (t 2) (scaleK (eMload (add (shl (t 1) 2) eqs))
         (decodeK (eCalldataLoad (eAdd (t 3) (t 1))))))],
@@ -245,16 +263,15 @@ private def initPowers (folded : Bool) :=
     let i := start+k
     put (powers+32*i) (c (pack64 (frob 2 i) ||| (pack64 (frob inv5 i) <<< 2))))
 
-private def prep :=
-  let draws : List Nat := [31,30,29,28,27,26,25,24,23,20,19,18,17,14,13,12,11]
-  let packed := c (draws.foldl (fun a b => 256*a+b) 0 <<< 120)
+private def prep (l : Layout) :=
+  let packed := c (l.highDraws.foldl (fun a b => 256*a+b) 0 <<< (8*(32-l.high)))
   let k := seqList [packed,t 0,op 0x1a]
   seqList [
-    loop 0 0 (c 17) 1 [
+    loop 0 0 (c l.high) 1 [
       mstore (add (shl (t 0) 5) xs) (readF (add (mul (t 0) 24) 24)),
-      mstore (add (shl (t 0) 5) ys) (flip (readF (add (mul k 24) 2112)))],
+      mstore (add (shl (t 0) 5) ys) (flip (readF (add (mul k 24) l.drawStart)))],
     loop 0 0 (c 8) 1 [
-      mstore (add (shl (t 0) 5) low) (readF (add (mul (t 0) 24) 2112))]]
+      mstore (add (shl (t 0) 5) (low l)) (readF (add (mul (t 0) 24) l.drawStart))]]
 
 -- Six intervals reduce the sum to embeddings 189..191. All shifts
 -- fix the cubic generator. 96 is quadratic conjugation, requiring no
@@ -295,8 +312,8 @@ private def shiftFn : EvmFn :=
 private def shift := unary 7 0x4e0
 
 -- Interpolate each degree-25 line in Newton form at its new Keccak
--- challenge, then move all 25 coordinates along the same line.
-private def foldLine :=
+-- challenge, then move the high coordinates and eight selectors.
+private def foldLine (l : Layout) :=
   let pos := t 16
   let challenge := t 14
   let node := eMload (eSub (c (nodes+22*32)) (shl (t 0) 5))
@@ -308,21 +325,21 @@ private def foldLine :=
         (times (t 3) (plus challenge node)))],
     set 13 (plus (t 1) (times challenge
       (plus (plus (t 2) (t 1)) (times (flip challenge) (t 3))))),
-    loop 0 ys (c (ys+25*32)) 32 [mstore (t 0) (plus x (times challenge (plus x (shift x))))]]
+    loop 0 ys (c (ys+(l.high+8)*32)) 32 [mstore (t 0) (plus x (times challenge (plus x (shift x))))]]
 
-private def foldAdvice := seqList [
+private def foldAdvice (l : Layout) := seqList [
   shiftMaps,prepareShift (c 0),set 15 (c 1),
-  loop 0 xs (c (xs+17*32)) 32 [mstore (t 0) (shift (eMload (t 0)))],
+  loop 0 xs (c (xs+l.high*32)) 32 [mstore (t 0) (shift (eMload (t 0)))],
   seqList ((List.range 23).map fun i => put (nodes+32*i) (c (pack64 (i+2)))),
-  set 11 (readF (c 2880)), set 13 (t 11),
-  put ctxBuf (c (bytesToNatBE (asciiBytes "P3Ring/native/v1") <<< 128)),
-  calldataCopy (c (ctxBuf+16)) (c 0) (c 2904),
-  put ctxBuf (eKeccakMem (c ctxBuf) (c 2920)),
+  set 11 (readF (c l.adviceStart)), set 13 (t 11),
+  put ctxBuf (c (bytesToNatBE (asciiBytes l.domain) <<< 128)),
+  calldataCopy (c (ctxBuf+16)) (c 0) (c (l.adviceStart+24)),
+  put ctxBuf (eKeccakMem (c ctxBuf) (c (l.adviceStart+40))),
   loop 15 0 (c 6) 1 [
-    set 16 (add (mul (t 15) 600) 2904),
+    set 16 (add (mul (t 15) 600) (l.adviceStart+24)),
     calldataCopy (c (ctxBuf+32)) (t 16) (c 600),
     put ctxBuf (eKeccakMem (c ctxBuf) (c 632)),set 14 (decodeF (ld ctxBuf)),
-    whenDo (t 15) (prepareShift (t 15)),foldLine]]
+    whenDo (t 15) (prepareShift (t 15)),foldLine l]]
 
 -- Dual polynomial evaluation. The full Horner part factors into six
 -- terms. Only the first four weights contribute to the correction.
@@ -343,9 +360,9 @@ private def dualX :=
 
 -- At embeddings i, i+64, i+128 the base field and the six-variable
 -- dual weight coincide. Only the cubic generator changes. Advance the
--- 17 coordinates once per triple and multiply by the common weight once.
+-- high coordinates once per triple and multiply by the common weight once.
 -- For x = a + bV + cV² the 64th Frobenius maps (a,b,c) to (a,c,b+c).
-private def triple :=
+private def triple (l : Layout) :=
   let x := eMload (t 0)
   let y := eMload (add (t 0) (ys-xs))
   let twist := eOr (eAnd x (c (3*mask))) (eOr (eAnd (shr x 2) (c (12*mask)))
@@ -358,7 +375,7 @@ private def triple :=
       set 9 (add (shl (t 15) 5) powers),
       set 2 (t 16),set 3 (t 17),set 4 (t 18),
       set 16 (t 3),set 17 (t 4),set 18 (t 2),
-      loop 0 xs (c (xs+17*32)) 32 [
+      loop 0 xs (c (xs+l.high*32)) 32 [
         set 5 twist,
         set 2 (times (t 2) (plus x y)),
         set 3 (times (t 3) (plus (t 5) y)),
@@ -367,12 +384,12 @@ private def triple :=
       set 12 (plus (t 12) (times (plus (t 2) (plus (t 3) (t 4))) dualX))],
     set 11 (t 12)]
 
-private def closing (folded : Bool) :=
+private def closing (l : Layout) (folded : Bool) :=
   let x := eMload (t 0)
   let v := eMload (add (t 0) vars)
   seqList [
-    dualZ (ld low) (ld (low+32)),
-    loop 0 0 (c 192) 32 [mstore (add (t 0) vars) (eMload (eSub (c (low+224)) (t 0)))],
+    dualZ (ld (low l)) (ld (low l+32)),
+    loop 0 0 (c 192) 32 [mstore (add (t 0) vars) (eMload (eSub (c (low l+224)) (t 0)))],
     put eqs (c 1),set 2 (c 32),loop 0 0 (c 64) 32 [extend v],
     set 3 (c 1),loop 0 64 (c 192) 32 [set 3 (times (t 3) (flip v))],
     loop 0 eqs (c (eqs+128)) 32 [mstore (t 0) (times (t 3) x)],
@@ -381,23 +398,27 @@ private def closing (folded : Bool) :=
       set 9 (add (shl (eAnd (t 15) (c 63)) 5) powers),
       set 5 (plus (t 6) (byV (plus (byV (t 7)) (t 8)))),
       set 4 (t 7),set 7 (plus (t 7) (t 8)),set 8 (t 4),
-      loop 0 xs (c (xs+17*32)) 32 [
+      loop 0 xs (c (xs+l.high*32)) 32 [
         set 5 (times (t 5) (plus x (eMload (add (t 0) (ys-xs))))),
         mstore (t 0) (square x)],
       set 12 (plus (t 12) (times (t 5) dualX))],
-    check (eEq (t 12) (t 13))] else triple]
+    check (eEq (t 12) (t 13))] else triple l]
 
-def prog (folded : Bool) : EvmProg := {
+private def program (l : Layout) (folded : Bool) : EvmProg := {
   fns := P3Wide.fns ++ commonFns ++ if folded then #[shiftFn] else #[]
   main := seqList [
     check (eIsZero eCallvalue),
-    check (eOr (eEq eCalldataSize (c 144)) (eEq eCalldataSize (c (if folded then 6504 else 2880)))),
+    check (eOr (eEq eCalldataSize (c 144)) (eEq eCalldataSize (c (l.adviceStart + if folded then 3624 else 0)))),
     init,whenDo (eEq eCalldataSize (c 144)) shortEntry,
-    byteTables,validate,sumTensor,initPowers folded,prep,
-    if folded then foldAdvice else seqList [],
-    closing folded,call 4,
+    byteTables,validate l,sumTensor l,initPowers folded,prep l,
+    if folded then foldAdvice l else seqList [],
+    closing l folded,call 4,
     put 0 (encode (t 10)),put 24 (encode (t 11)),c 48,c 0,.halt .returnOp]
 }
+
+def prog (folded : Bool) := program paymentLayout folded
+
+def exit := program exitLayout true
 
 theorem prog_refines (folded : Bool) (code : ByteArray) (hc : (prog folded).compile = .ok code)
     (ctx : Jaune.CallContext) (hCode : ctx.code = code)

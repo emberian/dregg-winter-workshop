@@ -3,8 +3,8 @@ import Dreggference.Evm.P3Wide
 
 /-!
 Fold each of the three WHIR suffix trees and materialize the selector
-coordinates in query order. Input is 32 little-endian Poly192 draws,
-the big-endian 32-bit indices and the three sets of 16-symbol rows.
+coordinates in query order. Input is the little-endian Poly192 draws,
+the big-endian 32-bit indices and the three sets of rows at the selected profile's widths.
 Return all packed folds in tree order, then all packed Cantor coordinates
 in the same order (high variable first within each query). Authentication
 and transcript replay belong to the enclosing decision.
@@ -43,13 +43,13 @@ private def table := 0xa000
 #guard accum + 96*43 ≤ out
 #guard out + 32*(14*43 + 10*31 + 6*22) ≤ table
 
--- The first weight variable controls adjacent symbols. The next three
--- double the tensor in place, matching adjacent-pair interpolation.
+-- The first weight variable controls adjacent symbols. The remaining
+-- variables double the tensor in place, matching adjacent-pair interpolation.
 private def weights : EvmFn :=
   { name := "_weights"
     body := seqList [
       put wt (c 1), put step (c 32),
-      whileDo (eLt (g step) (c 512)) (seqList [
+      whileDo (eLt (g step) (g stop)) (seqList [
         put coin (P3Wide.readF table (g src)), inc src 24,
         put dst (c wt),
         whileDo (eLt (g dst) (add (g step) wt)) (seqList [
@@ -119,26 +119,26 @@ private def combine : EvmStmt :=
   let mix := eMload (add (g dst) 64)
   eXor (eXor low (P3Wide.byCoeff high)) (eShl (eXor low mix) (c 1))
 
-private def group (small : Bool) : EvmFn :=
+private def group (small : Bool) (columns : Nat) : EvmFn :=
   let stride := if small then 8 else 24
   { name := if small then "_baseRows" else "_extensionRows"
     body := seqList [
       -- Reading past the frame clears the accumulators for this tree.
       calldataCopy (c accum) eCalldataSize (eSub (g stop) (c accum)),
       put base (c wt),
-      whileDo (eLt (g base) (c (wt+512))) (seqList [
+      whileDo (eLt (g base) (c (wt+32*columns))) (seqList [
         -- Carry [stop, source, destination] through the hot inner loop.
         prepare small, g stop, g idx, c accum,
         whileDo (eLt (dup 2) (dup 3)) (seqList [
-          product small, c 96, op 1, swap 1, c (16*stride), op 1, swap 1]),
+          product small, c 96, op 1, swap 1, c (columns*stride), op 1, swap 1]),
         pop, pop, pop,
         inc base 32, inc idx stride]),
       put dst (c accum),
       whileDo (eLt (g dst) (g stop)) (seqList [
         mstore (g tmp) combine, inc tmp 32, inc dst 96])] }
 
-private def process (count offset start output : Nat) (small : Bool) : EvmStmt := seqList [
-  put src (c (offset*24)), .callFn P3Wide.fns.size,
+private def process (count offset start output columns : Nat) (small : Bool) : EvmStmt := seqList [
+  put src (c (offset*24)), put stop (c (32*columns)), .callFn P3Wide.fns.size,
   put idx (c start), put tmp (c output), put stop (c (accum+96*count)),
   .callFn (P3Wide.fns.size + if small then 1 else 2)]
 
@@ -190,28 +190,37 @@ private def selectors (start output count bits depth : Nat) : EvmStmt :=
       chunk 0, if bits > 8 then chunk 8 else .skip,
       inc src 4, inc dst (32*bits)]),pop]
 
-def prog (rate : Nat) : EvmProg :=
-  let (n0,n1,n2) := if rate == 5 then (43,31,22) else (27,22,17)
-  let d := if rate == 5 then 18 else 21
+private def scheduled (n0 n1 n2 : Nat) (d0 d1 d2 : Nat) (bits0 bits1 : Nat)
+    (drawBytes columns thirdDraw : Nat) : EvmProg :=
   let total := n0+n1+n2
-  let draws := 768 + 4*total
+  let draws := drawBytes + 4*total
+  let extensionRow := 24*columns
   let points := out + 32*total
-  let second := points + 32*13*n0
-  let third := second + 32*9*n1
-  { fns := P3Wide.fns ++ #[weights, group true, group false]
+  let second := points + 32*bits0*n0
+  let third := second + 32*bits1*n1
+  { fns := P3Wide.fns ++ #[weights, group true 16, group false columns]
     main := seqList [
-      check (c (if rate == 5 || rate == 8 then 1 else 0)),
       check (eIsZero eCallvalue),
-      check (eEq eCalldataSize (c (draws + 128*n0 + 384*(n1+n2)))),
+      check (eEq eCalldataSize (c (draws + 128*n0 + extensionRow*(n1+n2)))),
       P3Wide.init table,
-      process n0 11 draws out true,
-      process n1 17 (draws+128*n0) (out+32*n0) false,
-      process n2 23 (draws+128*n0+384*n1) (out+32*(n0+n1)) false,
-      generators d,
-      selectors 768 points n0 13 d,
-      selectors (768+4*n0) second n1 9 (d-2),
-      selectors (768+4*(n0+n1)) third n2 5 (d-3),
+      process n0 11 draws out 16 true,
+      process n1 17 (draws+128*n0) (out+32*n0) columns false,
+      process n2 thirdDraw (draws+128*n0+extensionRow*n1) (out+32*(n0+n1)) columns false,
+      generators d0,
+      selectors drawBytes points n0 bits0 d0,
+      selectors (drawBytes+4*n0) second n1 bits1 d1,
+      selectors (drawBytes+4*(n0+n1)) third n2 5 d2,
       c (third+32*5*n2-out),c out,.halt .returnOp] }
+
+def prog (rate : Nat) : EvmProg :=
+  if rate == 5 then scheduled 43 31 22 18 16 15 13 9 768 16 23
+  else if rate == 8 then scheduled 27 22 17 21 19 18 13 9 768 16 23
+  else { fns := #[], main := check (c 0) }
+
+-- Exit1 binds 15 packed variables as 4, 3, 3 and 5. The last two
+-- trees carry eight extension symbols per query.
+def exit1 : EvmProg :=
+  scheduled 27 22 18 19 18 17 11 8 720 8 22
 
 theorem prog_refines (rate : Nat) (code : ByteArray)
     (hc : (prog rate).compile = .ok code)
@@ -221,4 +230,13 @@ theorem prog_refines (rate : Nat) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem exit1_refines (code : ByteArray)
+    (hc : exit1.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (exit1.eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms exit1_refines
 end Dreggference.Evm.P3NativeFold

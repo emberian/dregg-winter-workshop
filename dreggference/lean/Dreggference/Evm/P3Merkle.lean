@@ -98,14 +98,20 @@ private def tree (salted : Bool) (height count width : Nat) : EvmStmt := seqList
   check (eEq (g (rows+32)) (g root))]
 
 -- The proof profile is fixed at emission, never taken from the packet.
-def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
-  let siblingOffset := (if salted then 64*(n0+n1+n2) else 0) + 3*32 + n0*(128+4) + (n1+n2)*(384+4)
+private def checked (salted : Bool) (d0 d1 d2 n0 n1 n2 extensionRow : Nat) : EvmProg :=
+  let siblingOffset := (if salted then 64*(n0+n1+n2) else 0) + 3*32 + n0*(128+4) + (n1+n2)*(extensionRow+4)
   { fns := #[]
     main := seqList [
       check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
-      tree salted height n0 128, tree salted (height-2) n1 384, tree salted (height-3) n2 384,
+      tree salted d0 n0 128, tree salted d1 n1 extensionRow, tree salted d2 n2 extensionRow,
       check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
       put 0 (c 1), c 32, c 0, .halt .returnOp] }
+
+def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
+  checked salted height (height-2) (height-3) n0 n1 n2 384
+
+def exit1 : EvmProg :=
+  checked true 19 18 17 27 22 18 192
 
 def scheduled := profile false
 
@@ -135,4 +141,13 @@ theorem profile_refines (s : Bool) (h a b d : Nat) (code : ByteArray)
     ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((profile s h a b d).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms profile_refines
+
+theorem exit1_refines (code : ByteArray)
+    (hc : exit1.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) (exit1.eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms exit1_refines
 end Dreggference.Evm.P3Merkle

@@ -1,7 +1,10 @@
 //! Local greenfield cash-out experiment. Synthetic secrets only.
 //! The native receiver derives the entire relation from its own request.
+mod p3_exit_wire;
 #[allow(dead_code)]
 mod p3_native_gate;
+#[allow(dead_code)]
+mod p3_native_ring;
 #[allow(dead_code)]
 mod p3_native_trace;
 #[allow(dead_code)]
@@ -31,15 +34,20 @@ use rand::{RngExt, SeedableRng, rngs::StdRng};
 use std::{fs, path::Path, time::Instant};
 
 const WORDS: usize = 1 << 14;
-const MASK_AT: usize = 16000;
+const KECCAK_LANES: usize = 25;
+const STATE_STRIDE: usize = 32;
+const PERMUTATION_STRIDE: usize = 25 * STATE_STRIDE;
+const ORDINARY: usize = 19 * PERMUTATION_STRIDE;
+const OUTER_BYTES: usize = 32 + 24 * (5 + 19 * 3 + 3 + 1 + 20 * 2 + 1);
+const MASK_AT: usize = 15872;
 const ROUNDS: usize = 20;
 const ZERO: F = F::new([K::new(0); 3]);
 const ONE: F = F::new([K::new(1), K::new(0), K::new(0)]);
 const PROFILE: &[u8] = b"DWW/Exit1/19x24/quad16/Poly64-192/21/433/104/8/salt8";
 type Hash = [u64; 4];
 type PathNodes = [[Hash; 4]; 16];
-type Challenger = BinaryChallenger<K, HashChallenger<u8, salted::Tag<2>, 32>>;
-type Pcs = BitCommitment<K, F, salted::Tree, Challenger>;
+type Challenger<H = salted::Tag<2>> = BinaryChallenger<K, HashChallenger<u8, H, 32>>;
+type Pcs<H = salted::Tag<2>> = BitCommitment<K, F, salted::Tree, Challenger<H>>;
 
 // Statement: scope, root, nullifier, asset, amount, destination (padded to 24 bytes).
 type Request = [u64; 21];
@@ -66,12 +74,29 @@ fn fixture() -> (Request, Opening) {
     let sample = |i| keccak(&[tag(b"EXIT/KAT"), i]);
     let key = sample(1);
     let salt = sample(2);
-    let index: u32 = 0xe41b_36c9;
-    let scope = sample(3);
-    let asset = sample(4);
-    let amount = [739, 1];
+    let index: u32 = 5;
+    // First CREATE from Anvil's fixture account. No RPC or deployment from this issuer.
+    let vault = [
+        0x5f, 0xbd, 0xb2, 0x31, 0x56, 0x78, 0xaf, 0xec, 0xb3, 0x67, 0xf0, 0x32, 0xd9, 0x3f, 0x64,
+        0x2f, 0x64, 0x18, 0x0a, 0xa3,
+    ];
+    let scope_bytes = Keccak256Hash.hash_iter(
+        b"EXIT/EVM"
+            .iter()
+            .copied()
+            .chain(31337u64.to_le_bytes())
+            .chain(vault),
+    );
+    let scope: Hash = std::array::from_fn(|i| {
+        u64::from_le_bytes(scope_bytes[8 * i..8 * i + 8].try_into().unwrap())
+    });
+    let asset = [0; 4];
+    let amount = [739, 0];
     let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
-    let note = keccak(&[&[tag(b"EXIT/CMT")][..], &asset, &amount, &owner, &salt].concat());
+    let commitment = |amount: [u64; 2], salt: Hash| {
+        keccak(&[&[tag(b"EXIT/CMT")][..], &asset, &amount, &owner, &salt].concat())
+    };
+    let note = commitment(amount, salt);
     let nf = keccak(
         &[
             &[tag(b"EXIT/NUL")][..],
@@ -83,10 +108,19 @@ fn fixture() -> (Request, Opening) {
         .concat(),
     );
     let mut root = note;
+    let mut empty = [0; 4];
     let path = std::array::from_fn(|level| {
-        let mut children: [Hash; 4] = std::array::from_fn(|j| sample((5 + 4 * level + j) as u64));
-        children[((index >> (2 * level)) & 3) as usize] = root;
+        let children = match level {
+            0 => [commitment([1, 0], sample(9)), root, empty, empty],
+            1 => {
+                let prior: [Hash; 4] =
+                    std::array::from_fn(|i| commitment([1, 0], sample(5 + i as u64)));
+                [keccak(prior.as_flattened()), root, empty, empty]
+            }
+            _ => [root, empty, empty, empty],
+        };
         root = keccak(children.as_flattened());
+        empty = keccak([empty; 4].as_flattened());
         children
     });
     let request = [scope.as_slice(), &root, &nf, &asset, &amount, &[17, 18, 19]]
@@ -135,6 +169,7 @@ struct Circuit {
     values: Vec<u64>,
     gates: Vec<[Side; 3]>,
     proving: bool,
+    permutations: usize,
 }
 
 impl Circuit {
@@ -158,19 +193,21 @@ impl Circuit {
         input.push(constant(1));
         input.resize(25, constant(0));
         input[16].constant |= 1 << 63;
-        let mut base = self.values.len();
-        for x in input {
-            let here = self.input(eval(&x, &self.values));
-            self.equal(here, x);
+        let mut base = self.permutations * PERMUTATION_STRIDE;
+        self.permutations += 1;
+        assert!(base + PERMUTATION_STRIDE <= ORDINARY);
+        for (lane, x) in input.into_iter().enumerate() {
+            self.values[base + lane] = eval(&x, &self.values);
+            self.equal(at(base + lane), x);
         }
         for rc in plan.rc {
-            let linear: Vec<_> = (0..25)
+            let linear: Vec<_> = (0..KECCAK_LANES)
                 .map(|j| Side {
                     constant: 0,
                     terms: p3_native_trace::Plan::b_terms(&plan.rho, base, j).to_vec(),
                 })
                 .collect();
-            for j in 0..25 {
+            for j in 0..KECCAK_LANES {
                 let row = 5 * (j / 5);
                 let a = xor(constant(u64::MAX), linear[row + (j + 1) % 5].clone());
                 let b = linear[row + (j + 2) % 5].clone();
@@ -180,10 +217,11 @@ impl Circuit {
                 } else {
                     0
                 };
-                let stored = self.input(next);
-                self.gates.push([a, b, xor(c, stored)]);
+                let next_word = base + STATE_STRIDE + j;
+                self.values[next_word] = next;
+                self.gates[base + j] = [a, b, xor(c, at(next_word))];
             }
-            base += 25;
+            base += STATE_STRIDE;
         }
         std::array::from_fn(|i| at(base + i))
     }
@@ -191,9 +229,10 @@ impl Circuit {
         // Only values depend on private data. All memory positions, gates
         // and public coefficients are generated in the same order on replay.
         let mut cs = Self {
-            values: vec![],
-            gates: vec![],
+            values: vec![0; ORDINARY],
+            gates: vec![std::array::from_fn(|_| constant(0)); ORDINARY],
             proving: private.is_some(),
+            permutations: 0,
         };
         let key = private.map_or([0; 4], |w| w.key).map(|x| cs.input(x));
         let salt = private.map_or([0; 4], |w| w.salt).map(|x| cs.input(x));
@@ -258,6 +297,7 @@ impl Circuit {
         for (x, &word) in current.into_iter().chain(nf).zip(&public[4..12]) {
             cs.equal(x, constant(word));
         }
+        assert_eq!(cs.permutations * PERMUTATION_STRIDE, ORDINARY);
         assert!(cs.values.len() <= MASK_AT && cs.gates.len() <= WORDS);
         cs
     }
@@ -273,7 +313,7 @@ impl Circuit {
     }
 }
 
-fn pcs(seed: [u8; 32]) -> Pcs {
+fn pcs<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(seed: [u8; 32]) -> Pcs<H> {
     let params = CommitmentParams {
         security_bits: 104,
         query_grinding: 0,
@@ -355,6 +395,9 @@ fn prove(
     gates.resize(WORDS, [0; 3]);
     let mut rng = StdRng::from_seed(seed);
     let mut words = cs.values.clone();
+    for lane in (0..ORDINARY).filter(|i| i % STATE_STRIDE >= KECCAK_LANES) {
+        words[lane] = rng.random();
+    }
     words.resize_with(2 * WORDS, || rng.random());
     let masks: Vec<_> = (0..5 + 3 * ROUNDS)
         .map(|i| F::new(std::array::from_fn(|j| K::new(words[MASK_AT + 4 * i + j]))))
@@ -363,7 +406,7 @@ fn prove(
         words[i] ^= words[i + WORDS];
     }
     let ctx = context(public, plan);
-    let mut ch = Challenger::from_hasher(ctx.clone(), salted::Tag);
+    let mut ch = Challenger::from_hasher(ctx.clone(), salted::Tag::<2>);
     let pcs = pcs(rng.random());
     let (cap, data) = pcs
         .commit(words.clone(), &mut ch)
@@ -399,9 +442,20 @@ fn prove(
 }
 
 // Verification takes no secret input or externally supplied challenges.
-fn verify(plan: &Permutation, public: &Request, packet: &[u8]) -> Result<(), String> {
-    const HEAD: usize = 32 + 24 * (5 + 19 * 3 + 3 + 1 + 20 * 2 + 1);
-    if packet.len() <= HEAD
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+struct Verified {
+    opening: salted::Proof,
+    point: Vec<F>,
+    value: F,
+}
+
+fn verify<H: CryptographicHasher<u8, [u8; 32]> + Send + Sync>(
+    plan: &Permutation,
+    public: &Request,
+    packet: &[u8],
+    hash: H,
+) -> Result<Verified, String> {
+    if packet.len() <= OUTER_BYTES
         || packet.len() > 200000
         || public[8..12] == [0; 4]
         || public[16..18] == [0; 2]
@@ -413,12 +467,12 @@ fn verify(plan: &Permutation, public: &Request, packet: &[u8]) -> Result<(), Str
     let root: [u8; 32] = packet[..32].try_into().unwrap();
     let ctx = context(public, plan);
     let mut tape = Tape::new(&ctx, &root);
-    let mut raw = &packet[32..HEAD];
+    let mut raw = &packet[32..OUTER_BYTES];
     let r: Vec<_> = (0..ROUNDS).map(|_| tape.draw(&[])).collect();
     let mut sum = ZERO;
     let mut eq = ONE;
     let mut u = Vec::new();
-    for (i, coin) in r.into_iter().enumerate() {
+    for (i, coin) in r.iter().copied().enumerate() {
         let (msg, t) = tape.replay(&mut raw, if i == 0 { 5 } else { 3 });
         sum = fold(sum, &msg, t);
         eq *= ONE + t + coin;
@@ -445,17 +499,22 @@ fn verify(plan: &Permutation, public: &Request, packet: &[u8]) -> Result<(), Str
     }
     point.reverse();
     let (opening, remaining): (salted::Proof, _) =
-        postcard::take_from_bytes(&packet[HEAD..]).map_err(|_| "opening codec")?;
-    if !remaining.is_empty() || postcard::to_allocvec(&opening).unwrap() != packet[HEAD..] {
+        postcard::take_from_bytes(&packet[OUTER_BYTES..]).map_err(|_| "opening codec")?;
+    if !remaining.is_empty() || postcard::to_allocvec(&opening).unwrap() != packet[OUTER_BYTES..] {
         return Err("opening framing".into());
     }
     let cap = keccak64::Commitment::new(vec![root]);
-    let mut ch = Challenger::from_hasher(ctx, salted::Tag);
+    let mut ch = Challenger::from_hasher(ctx, hash);
     let verifier = pcs([0; 32]);
     verifier.observe(&cap, &mut ch);
     verifier
         .verify(&cap, &[claim(&point, y)], &opening, &mut ch)
-        .map_err(|e| format!("opening: {e:?}"))
+        .map_err(|e| format!("opening: {e:?}"))?;
+    Ok(Verified {
+        opening,
+        point,
+        value: y,
+    })
 }
 #[cfg(target_arch = "wasm32")]
 mod browser {
@@ -465,6 +524,10 @@ mod browser {
     thread_local! {
         static ENTROPY: RefCell<[u8; 32]> = const { RefCell::new([0; 32]) };
         static PROOF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static CALL: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static KEY: RefCell<Hash> = const { RefCell::new([0;4]) };
+        // request || salt || index (u32) || 16 levels of four children
+        static INPUT: RefCell<[u8; 2252]> = const { RefCell::new([0;2252]) };
     }
 
     #[unsafe(no_mangle)]
@@ -479,12 +542,89 @@ mod browser {
         let plan = KECCAK;
         let (request, witness) = fixture();
         let packet = prove(&plan, &request, &witness, seed).unwrap();
-        verify(&plan, &request, &packet).unwrap();
+        verify(&plan, &request, &packet, salted::Tag::<2>).unwrap();
         let len = packet.len();
         PROOF.with(|proof| proof.replace(packet));
         len
     }
 
+    #[unsafe(no_mangle)]
+    pub extern "C" fn input_ptr() -> *mut u8 {
+        INPUT.with(|input| input.borrow_mut().as_mut_ptr())
+    }
+
+    fn words<const N: usize>(raw: &[u8]) -> [u64; N] {
+        std::array::from_fn(|i| u64::from_le_bytes(raw[8 * i..8 * i + 8].try_into().unwrap()))
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn new_owner() {
+        let secret = ENTROPY.with(|cell| cell.take());
+        assert_ne!(secret, [0; 32]);
+        let key: Hash = words(&secret);
+        let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
+        KEY.with(|cell| cell.replace(key));
+        INPUT.with(|cell| cell.borrow_mut()[..32].copy_from_slice(&bytes(&owner)));
+    }
+
+    // Reconstruct the selected note and derive its nullifier inside Wasm.
+    // The receiver supplies scope, root, asset, payout and destination.
+    #[unsafe(no_mangle)]
+    pub extern "C" fn withdraw() -> usize {
+        let key = KEY.with(|cell| cell.take());
+        let seed = ENTROPY.with(|cell| cell.take());
+        assert_ne!(key, [0; 4]);
+        assert_ne!(seed, [0; 32]);
+        let (request, opening) = INPUT.with(|cell| {
+            let mut input = cell.borrow_mut();
+            let mut public: Request = words(&input[..168]);
+            let salt: Hash = words(&input[168..200]);
+            let index = u32::from_le_bytes(input[200..204].try_into().unwrap());
+            let path = std::array::from_fn(|i| {
+                std::array::from_fn(|j| words(&input[204 + 128 * i + 32 * j..]))
+            });
+            let owner = keccak(&[&[tag(b"EXIT/OWN")][..], &key].concat());
+            let note = keccak(&[&[tag(b"EXIT/CMT")][..], &public[12..18], &owner, &salt].concat());
+            let nf = keccak(
+                &[
+                    &[tag(b"EXIT/NUL")][..],
+                    &public[..4],
+                    &key,
+                    &note,
+                    &[index as u64],
+                ]
+                .concat(),
+            );
+            public[8..12].copy_from_slice(&nf);
+            input[64..96].copy_from_slice(&bytes(&nf));
+            (
+                public,
+                Opening {
+                    key,
+                    salt,
+                    index,
+                    path,
+                },
+            )
+        });
+        let packet = prove(&KECCAK, &request, &opening, seed).unwrap();
+        let recorder = p3_exit_wire::Recorder::default();
+        let verified = verify(&KECCAK, &request, &packet, recorder.clone()).unwrap();
+        let frame = p3_exit_wire::frame(&packet, &verified, recorder).unwrap();
+        CALL.with(|cell| cell.replace([bytes(&request), frame.body].concat()));
+        let len = packet.len();
+        PROOF.with(|proof| proof.replace(packet));
+        len
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn call_ptr() -> *const u8 {
+        CALL.with(|data| data.borrow().as_ptr())
+    }
+    #[unsafe(no_mangle)]
+    pub extern "C" fn call_size() -> usize {
+        CALL.with(|data| data.borrow().len())
+    }
     #[unsafe(no_mangle)]
     pub extern "C" fn proof_ptr() -> *const u8 {
         PROOF.with(|proof| proof.borrow().as_ptr())
@@ -497,6 +637,7 @@ fn main() {
     let dir = Path::new(&args[2]);
     let plan = KECCAK;
     match args[1].as_str() {
+        "plan" => p3_exit_wire::plan(dir, &plan).unwrap(),
         "issue" => {
             let (request, witness) = fixture();
             let cs = Circuit::build(&plan, &request, Some(&witness));
@@ -535,12 +676,14 @@ fn main() {
             });
             let proof = fs::read(dir.join("proof")).unwrap();
             let start = Instant::now();
-            verify(&plan, &request, &proof).unwrap();
+            let recorder = p3_exit_wire::Recorder::default();
+            let verified = verify(&plan, &request, &proof, recorder.clone()).unwrap();
             println!("cold verification {:?}", start.elapsed());
+            p3_exit_wire::export(dir, &proof, &verified, recorder).unwrap();
             for i in 0..request.len() {
                 let mut changed = request;
                 changed[i] ^= 1;
-                assert!(verify(&plan, &changed, &proof).is_err());
+                assert!(verify(&plan, &changed, &proof, salted::Tag::<2>).is_err());
             }
             for i in [
                 0,
@@ -552,14 +695,14 @@ fn main() {
             ] {
                 let mut changed = proof.clone();
                 changed[i] ^= 1;
-                assert!(verify(&plan, &request, &changed).is_err());
+                assert!(verify(&plan, &request, &changed, salted::Tag::<2>).is_err());
             }
             let mut longer = proof.clone();
             longer.push(0);
-            assert!(verify(&plan, &request, &longer).is_err());
-            assert!(verify(&plan, &request, &proof[..proof.len() - 1]).is_err());
+            assert!(verify(&plan, &request, &longer, salted::Tag::<2>).is_err());
+            assert!(verify(&plan, &request, &proof[..proof.len() - 1], salted::Tag::<2>).is_err());
             println!("21 public-word changes, 6 proof changes and 2 length controls refused");
         }
-        _ => panic!("expected issue or verify"),
+        _ => panic!("expected plan, issue or verify"),
     }
 }
