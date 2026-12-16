@@ -133,13 +133,48 @@ pub fn execute(
     ends: [usize; 32],
     child: &[u8],
     mode: &str,
+    proof: Option<&[u8]>,
+    fault: &str,
+    digest: &[u8],
+) -> Checked<Vec<u8>> {
+    if child.len() != 2048 {
+        return Err("invalid child");
+    }
+    let outputs: Vec<_> = ends
+        .iter()
+        .enumerate()
+        .map(|(j, &node)| Port {
+            node,
+            start: 512,
+            value: child[64 * j..64 * (j + 1)].to_vec(),
+        })
+        .collect();
+    execute_ports(calls, &outputs, mode, proof, fault, digest)
+}
+
+pub struct Port {
+    pub node: usize,
+    pub start: usize,
+    pub value: Vec<u8>,
+}
+
+pub fn execute_ports(
+    calls: &[Call],
+    outputs: &[Port],
+    mode: &str,
     mut proof: Option<&[u8]>,
     fault: &str,
     digest: &[u8],
 ) -> Checked<Vec<u8>> {
     use std::collections::BTreeMap;
-    if child.len() != 2048 || calls.is_empty() || calls.len() > 65_536 {
-        return Err("invalid execution dimensions");
+    if calls.is_empty() || calls.len() > 65536 || outputs.is_empty() {
+        return Err("invalid ports");
+    }
+    if outputs
+        .iter()
+        .any(|p| p.node >= calls.len() || !matches!((p.start, p.value.len()), (0, 32) | (512, 64)))
+    {
+        return Err("invalid output port");
     }
     validate_links(calls)?;
     let circuit = circuit();
@@ -263,7 +298,7 @@ pub fn execute(
             }
             if proof.is_none() {
                 let mut inputs = expand(&inputs);
-                if base + lane == ends[31] {
+                if base + lane == outputs.last().unwrap().node {
                     if fault == "counter" {
                         inputs[24 * 32] = false;
                     }
@@ -304,20 +339,16 @@ pub fn execute(
                 }
             }
         }
-        for (j, &last) in ends.iter().enumerate() {
-            if last / limit != idx {
+        for port in outputs {
+            if port.node / limit != idx {
                 continue;
             }
-            let lane = last - base;
-            for i in 0..512 {
-                let p = output(lane, 512 + i);
-                let expected = child[64 * j + i / 8] >> (i % 8) & 1 != 0;
+            let lane = port.node - base;
+            for i in 0..port.value.len() * 8 {
+                let p = output(lane, port.start + i);
+                let expected = port.value[i / 8] >> (i % 8) & 1 != 0;
                 if proof.is_none() && fault != "high" {
-                    assert_eq!(
-                        words[p / 64] >> (p % 64) & 1 != 0,
-                        expected,
-                        "signed output"
-                    );
+                    assert_eq!(words[p / 64] >> (p % 64) & 1 != 0, expected, "output port");
                 }
                 wiring.fix(p, expected);
             }

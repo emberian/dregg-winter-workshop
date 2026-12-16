@@ -60,6 +60,7 @@ pub struct Call {
     // Symbolic identity of omitted input bytes. Live data is never
     // consulted to decide which witness variables the verifier equates.
     origin: Option<(usize, usize)>,
+    offset: Option<usize>,
     counter: u64,
     length: u32,
     flags: u32,
@@ -109,6 +110,7 @@ fn call(block: &[u8], counter: u64, flags: u32) -> Call {
         block: buf,
         free: 0,
         origin: None,
+        offset: None,
         counter,
         length: block.len() as u32,
         flags,
@@ -124,14 +126,29 @@ fn push(calls: &mut Vec<Call>, c: Call) -> usize {
 
 // The largest power-of-two strict prefix is BLAKE3's left subtree.
 fn tree(calls: &mut Vec<Call>, data: &[u8], chunk: u64) -> Call {
+    tree_import(calls, data, chunk, &[])
+}
+
+pub type Import = (usize, usize, [u8; 32]);
+fn tree_import(calls: &mut Vec<Call>, data: &[u8], chunk: u64, imports: &[Import]) -> Call {
     if data.len() > 1024 {
         let split = data.len().next_power_of_two() / 2;
-        let l = tree(calls, &data[..split], chunk);
-        let left = push(calls, l);
-        let r = tree(calls, &data[split..], chunk + (split / 1024) as u64);
-        let right = push(calls, r);
         let mut parent = call(&[0; 64], 0, PARENT);
-        parent.links = vec![(256, left, 0, 256), (512, right, 0, 256)];
+        for (begin, part, counter) in [
+            (0, &data[..split], chunk),
+            (32, &data[split..], chunk + (split / 1024) as u64),
+        ] {
+            if let Some((_, _, cv)) = imports
+                .iter()
+                .find(|&&(at, len, _)| at == counter as usize * 1024 && len == part.len())
+            {
+                parent.block[begin..begin + 32].copy_from_slice(cv);
+            } else {
+                let c = tree_import(calls, part, counter, imports);
+                let source = push(calls, c);
+                parent.links.push((256 + 8 * begin, source, 0, 256));
+            }
+        }
         return parent;
     }
     let mut prev = None;
@@ -139,6 +156,7 @@ fn tree(calls: &mut Vec<Call>, data: &[u8], chunk: u64) -> Call {
         let last = (i + 1) * 64 >= data.len();
         let flags = if i == 0 { CHUNK_START } else { 0 } | if last { CHUNK_END } else { 0 };
         let mut c = call(block, chunk, flags);
+        c.offset = Some(chunk as usize * 1024 + 64 * i);
         if let Some(p) = prev {
             c.links.push((0, p, 0, 256));
         }
@@ -154,6 +172,7 @@ pub enum View {
     Literal,
     Body { pivot: usize, same_middle: bool },
     Frontier(Vec<[u8; 32]>),
+    Reused { pivot: usize, imports: Vec<Import> },
 }
 
 pub fn plan(images: &[(bool, Vec<u8>)], parent: &[u8], shared: bool) -> (Vec<Call>, [usize; 32]) {
@@ -170,19 +189,31 @@ pub fn project(
     let mut ends = [0; 32];
     for (idx, (neg, data)) in images.iter().enumerate() {
         let begin = calls.len();
-        let mut root = tree(&mut calls, data, 0);
+        let imports = match views.get(idx) {
+            Some(View::Reused { imports, .. }) => imports.as_slice(),
+            _ => &[],
+        };
+        let mut root = tree_import(&mut calls, data, 0, imports);
         match views.get(idx) {
             None | Some(View::Literal) => {}
-            Some(View::Body { pivot, same_middle }) => {
+            Some(View::Body { pivot, .. }) | Some(View::Reused { pivot, .. }) => {
+                let same_middle = matches!(
+                    views.get(idx),
+                    Some(View::Body {
+                        same_middle: true,
+                        ..
+                    })
+                );
                 // Leaf compression calls appear in byte order, interspersed
                 // with parent nodes. The 65-byte suffix keeps the root block
                 // outside the payload, so no free data repeats across counters.
-                let mut at = 0;
+
                 for node in calls[begin..].iter_mut().chain(std::iter::once(&mut root)) {
                     if node.flags & PARENT != 0 {
                         continue;
                     }
-                    let offset = at;
+                    let offset = node.offset.unwrap();
+                    let mut at = offset;
                     for j in 0..node.length as usize {
                         if (8..data.len() - 65).contains(&at) && at != 8 + pivot {
                             node.free |= 1 << j;
@@ -193,7 +224,7 @@ pub fn project(
                         // Only complete chunks strictly inside the body.
                         let chunk = offset / 1024;
                         let owner =
-                            if *same_middle && chunk > 0 && (chunk + 1) * 1024 <= data.len() - 65 {
+                            if same_middle && chunk > 0 && (chunk + 1) * 1024 <= data.len() - 65 {
                                 idx - 1
                             } else {
                                 idx
@@ -201,7 +232,7 @@ pub fn project(
                         node.origin = Some((owner, offset));
                     }
                 }
-                assert_eq!(at, data.len());
+
                 assert_eq!(root.free, 0);
             }
             Some(View::Frontier(right)) => {
@@ -234,6 +265,27 @@ pub fn project(
         }
     }
     (calls, ends)
+}
+
+// One existential non-root subtree. Offset and length are public and
+// enter the root statement. Output is the first eight compression words.
+pub fn subtree(bytes: &[u8], offset: usize) -> (Vec<Call>, usize) {
+    assert!(offset % 1024 == 0 && bytes.len().is_power_of_two() && bytes.len() >= 1024);
+    assert!(offset % bytes.len() == 0);
+    let mut nodes = vec![];
+    let root = tree(&mut nodes, bytes, (offset / 1024) as u64);
+    let last = push(&mut nodes, root);
+    for node in &mut nodes {
+        if let Some(pos) = node.offset {
+            node.free = if node.length == 64 {
+                u64::MAX
+            } else {
+                (1u64 << node.length) - 1
+            };
+            node.origin = Some((0, pos));
+        }
+    }
+    (nodes, last)
 }
 
 // Public structural sharing only. Never deduplicate by an alleged output hash.

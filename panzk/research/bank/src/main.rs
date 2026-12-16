@@ -2,6 +2,7 @@ mod fragments;
 mod gate;
 mod plan;
 mod proof;
+mod reuse;
 use serde_json::Value;
 use std::{env, fs, time::Instant};
 fn bytes(v: &Value) -> Vec<u8> {
@@ -104,12 +105,23 @@ fn main() -> Result<(), &'static str> {
         println!("{}", enrolled);
         return Ok(());
     }
+    if args[1] == "subtrees" {
+        let reg: Value = serde_json::from_slice(&load(&args[3])?).unwrap();
+        reuse::build_batch(&v, &reg, std::path::Path::new(&args[4]));
+        return Ok(());
+    }
+    if args[1] == "admit-subtrees" {
+        reuse::admit(&v, &load(&args[3])?, &args[4])?;
+        return Ok(());
+    }
     let parent = bytes(&v["parent_raw"]);
     assert_eq!(parent.len(), 2048);
-    if matches!(args[1].as_str(), "export" | "public-export")
-        || args
-            .get(4)
-            .is_some_and(|a| matches!(a.as_str(), "fragment" | "frontier"))
+    if matches!(
+        args[1].as_str(),
+        "export" | "public-export" | "reuse-export" | "cached-export"
+    ) || args
+        .get(4)
+        .is_some_and(|a| matches!(a.as_str(), "fragment" | "frontier" | "reuse" | "cached"))
     {
         return fragments::dispatch(&args, &v, &parent);
     }
