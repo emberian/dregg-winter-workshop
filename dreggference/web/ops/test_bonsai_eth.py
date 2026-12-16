@@ -163,7 +163,9 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
         e = self.e
         secret = os.urandom(32)
         nonce = hashlib.sha256(secret).digest()
-        expiry = int(time.time()) + remaining
+        # After evm_revert the restored chain can lag wall time. The
+        # two-hour provisional cap is measured from the inclusion block.
+        expiry = int(self.rpc("eth_getBlockByNumber", "latest", False)["timestamp"], 16) + remaining
         scope = digest(b"DRGFI/ETH/DTIK/v1".ljust(32, b"\0") + word(31337) + e.contract
                        + word(int(self.payer, 16)) + e.worker + e.owner + e.model + nonce + word(e.price))
         domain = turbo(b"DRGPWDOM/1" + struct.pack("<QQQ", ticks, 1, expiry) + e.owner + scope)
@@ -371,7 +373,7 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
                            ("owner", bytes(32)), ("chain", 11155111)]:
             with patch.object(e, key, value), self.assertRaises(Refused):
                 await s.admit(grant)
-        with patch.object(s, "reserved", return_value=BUDGET - MAX_GAS*MAX_FEE + 1), self.assertRaises(Refused):
+        with patch.object(s, "accounting", return_value=(BUDGET - MAX_GAS*MAX_FEE + 1, 0)), self.assertRaises(Refused):
             await s.admit(grant)
         with s.key.open("rb") as other, s.key.open("rb") as gpu:
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)

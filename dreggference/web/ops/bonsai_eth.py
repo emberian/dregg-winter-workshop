@@ -2,6 +2,7 @@
 import argparse
 import asyncio
 from collections import deque
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import hmac
@@ -21,19 +22,19 @@ from urllib.parse import urlsplit
 
 from Crypto.Hash import TurboSHAKE256, keccak
 from eth_account import Account
+from eth_account.typed_transactions import TypedTransaction
+from hexbytes import HexBytes
 
 # Support python -I with a private, operator-owned sibling module.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bonsai_worker as bw
 from bonsai_worker import Refused, require
+from lease_activity import execute
+from lease_program import BUDGET, DELIVER, MAX_FEE, MAX_GAS, RELAY, SUBMIT_MARGIN, WORKER, WORKER_WEI
 
 NETWORKS = {31337: "ethereum-anvil", 11155111: "ethereum-sepolia"}
 P12_HASH = bytes.fromhex("85ebc83ab3f0120f07335bee6314ba852ffbfefc3971dfde7eea04f5d84fdbc3")
-MAX_GAS = 2_000_000
-MAX_FEE = 1_000_000_000
-BUDGET = 20_000_000_000_000_000
 MIN_REMAINING = 3600
-SUBMIT_MARGIN = 60
 ZERO = bytes(32)
 
 
@@ -401,42 +402,48 @@ class Operator(bw.Operator):
                     ticks_per_token=bw.TICKS_PER_TOKEN, asset=ZERO.hex(),
                     endpoint="wss://fi-demo.dregg.pro/eth/bonsai")
 
-    def reserved(self):
-        # Never release a reservation. Bound *lifetime* spend even if a
-        # process is lost mid-submission, a transaction fails or ETH returns.
+    def accounting(self):
+        # One authoritative scan. Do not treat a directory I/O error as
+        # absence. Committed gas is never returned to the lifetime budget.
         total = 0
-        for path in self.leases.glob("*/claim.json"):
-            gas = json.loads(path.read_bytes())["gas"]
-            require(type(gas) is int and 21000 <= gas <= MAX_GAS)
-            total += gas * MAX_FEE
-        return total
+        nonces = []
+        for directory in self.leases.iterdir():
+            if not bw.HEX.fullmatch(directory.name):
+                continue
+            journal = directory / "claim.json"
+            exported = directory / "handoff.json"
+            if not _present(journal):
+                require(not _present(exported))
+                continue
+            entry = _read_claim(journal)
+            total += entry["gas"] * MAX_FEE
+            require(total <= BUDGET)
+            loss = directory / "expired.json"
+            if _present(loss) and json.loads(loss.read_bytes())["nonce_used"] is False:
+                require(not _present(exported))
+                continue
+            nonces.append(entry["nonce"])
+        # The dedicated signer starts at zero. Refuse a gap, a reused
+        # nonce or an outstanding signature, including on local chains.
+        require(sorted(nonces) == list(range(len(nonces))))
+        return total, len(nonces)
+
+    def reserved(self):
+        return self.accounting()[0]
 
     def issued(self):
-        # The dedicated Sepolia signer starts at zero. Refuse to authorize
-        # fresh spending after a rolled-back snapshot or unrelated signing.
-        nonces = []
-        for path in self.leases.glob("*/claim.json"):
-            loss = path.parent / "expired.json"
-            if loss.exists() and json.loads(loss.read_bytes())["nonce_used"] is False:
-                continue
-            nonces.append(json.loads(path.read_bytes())["nonce"])
-        require(sorted(nonces) == list(range(len(nonces))))
-        return len(nonces)
+        return self.accounting()[1]
 
     async def idle_nonce(self):
-        e = self.bank
-        nonce = qty(await e.rpc("eth_getTransactionCount", e.signer, "latest"))
-        require(qty(await e.rpc("eth_getTransactionCount", e.signer, "pending")) == nonce)
-        return nonce
+        return await _idle_nonce(self.bank)
 
     async def capacity(self, base):
         e = self.bank
-        next_cost = MAX_GAS * MAX_FEE
-        require(base < MAX_FEE and self.reserved() + next_cost <= BUDGET)
-        require(qty(await e.rpc("eth_getBalance", e.signer, "latest")) >= next_cost)
+        reserved, issued = self.accounting()
+        require(base < MAX_FEE and reserved + WORKER_WEI <= BUDGET)
+        require(qty(await e.rpc("eth_getBalance", e.signer, "latest")) >= WORKER_WEI)
         nonce = await self.idle_nonce()
-        if e.chain == 11155111:
-            require(self.issued() == nonce)
+        require(issued == nonce)
         return nonce
 
     async def stage(self, grant, staging):
@@ -459,123 +466,21 @@ class Operator(bw.Operator):
         persist(directory/"credit", channel + bytes([0]))
         return directory, self.lease.ticks
 
-    async def deliver(self, directory, voucher, tick):
-        require(self.progress.answered == tick * 24 and time.time() < self.lease.expiry)
-        self.lease.verify(voucher, tick, self.bank.owner)
-        channel = bytes.fromhex(directory.name)
-        require((directory/"credit").read_bytes() == channel + bytes([tick-1]))
-        persist(directory/"earned", voucher)
-        persist(directory/"credit", channel + bytes([tick]))
-        return bytes([tick])
+    async def deliver(self, directory, voucher, tick, *, trace=None):
+        attempt = Delivery(self, directory, voucher, tick)
+        require(await execute(DELIVER, attempt, trace=trace))
+        return attempt.ack
 
     def sign(self, data, gas, nonce):
-        # No general transaction signing interface. Always pay zero value and
-        # call only the pinned contract on the pinned test chain.
-        require(type(gas) is int and 21000 <= gas <= MAX_GAS)
-        require(type(nonce) is int and 0 <= nonce < 2**64)
-        return self.account.sign_transaction(dict(
-            type=2, chainId=self.bank.chain, nonce=nonce, to=self.bank.contract[12:],
-            value=0, data=data, gas=gas, maxFeePerGas=MAX_FEE,
-            maxPriorityFeePerGas=10_000_000))
-
-    async def expire(self, directory, channel, lease):
-        # A missing receipt alone cannot retire work. Prove the collection
-        # window has actually closed and the worker received nothing.
-        e = self.bank
-        head = await e.rpc("eth_getBlockByNumber", e.safe, False)
-        require(qty(head["timestamp"]) >= lease.expiry)
-        observed = await e.lease(channel, e.safe)
-        require(observed.expiry == lease.expiry and observed.paid == 0)
-        journal = directory/"claim.json"
-        used = False
-        if journal.exists():
-            entry = json.loads(journal.read_bytes())
-            nonce = await self.idle_nonce()
-            txid = entry["hash"]
-            receipt = await e.rpc("eth_getTransactionReceipt", txid)
-            if receipt is None:
-                require(nonce == entry["nonce"])
-                require(await e.rpc("eth_getTransactionByHash", txid) is None)
-            else:
-                require(nonce == entry["nonce"] + 1 and receipt["transactionHash"] == txid
-                        and qty(receipt["status"]) == 0
-                        and qty(receipt["blockNumber"]) <= qty(head["number"]))
-                used = True
-        # Never return the gas reservation, even for a lost submission.
-        record(directory/"expired.json", nonce_used=used, observed_block=head["number"])
-        self.ready_at = 0
-        bw.LOG.warning("ETH collection expired unpaid")
+        return self.account.sign_transaction(_transaction(self.bank, data, gas, nonce))
 
     @staticmethod
     def finished(directory):
-        return any((directory/name).exists() for name in
+        return any(_present(directory / name) for name in
                    ("settled.json", "expired.json", "orphaned.json", "unearned.json"))
 
-    async def collect(self, directory):
-        early = directory/"early.json"
-        if self.finished(directory) or not (early.exists() or (directory/"earned").exists()):
-            return
-        e = self.bank
-        channel = bytes.fromhex(directory.name)
-        journal = directory/"claim.json"
-        stamp, base = await e.pin()
-        if early.exists():
-            lease = await e.confirm_early(channel, json.loads(early.read_bytes()))
-            if lease is None:
-                require(not journal.exists())
-                record(directory/"orphaned.json", paid=False)
-                bw.LOG.warning("Early ETH funding displaced before safe confirmation")
-                return
-            if not (directory/"earned").exists():
-                record(directory/"unearned.json", paid=False)
-                return
-        else:
-            lease = await e.lease(channel, "latest")
-        voucher = (directory/"earned").read_bytes()
-        tick = int.from_bytes(voucher[72:76], "little")
-        lease.verify(voucher, tick, e.owner)
-        if not lease.paid and stamp >= lease.expiry:
-            await self.expire(directory, channel, lease)
-            return
-        data = digest(b"collect(bytes32,bytes)")[:4] + channel + word(64) + word(108) + voucher.ljust(128, b"\x00")
-        require(self.files == self.pinned_files())
-        if journal.exists():
-            entry = json.loads(journal.read_bytes())
-        else:
-            require(not lease.closed and max(stamp, time.time()) + SUBMIT_MARGIN < lease.expiry)
-            nonce = await self.capacity(base)
-            tx = dict(to=e.address, data=encode(data), **{"from": e.signer})
-            estimate = qty(await e.rpc("eth_estimateGas", tx))
-            gas = (estimate*5 + 3)//4
-            require(time.time() + SUBMIT_MARGIN < lease.expiry)
-            signed = self.sign(data, gas, nonce)
-            entry = dict(gas=gas, nonce=nonce, hash=encode(signed.hash))
-            record(journal, **entry)
-
-        # Replay the same signed bytes across timeouts, never a new nonce.
-        txid = entry["hash"]
-        receipt = await e.rpc("eth_getTransactionReceipt", txid)
-        if receipt is None:
-            require(not lease.closed and stamp < lease.expiry)
-            known = await e.rpc("eth_getTransactionByHash", txid)
-            if known is None:
-                require(await self.idle_nonce() == entry["nonce"])
-                latest = await e.rpc("eth_getBlockByNumber", "latest", False)
-                require(max(time.time(), qty(latest["timestamp"])) + SUBMIT_MARGIN < lease.expiry)
-                signed = self.sign(data, entry["gas"], entry["nonce"])
-                require(encode(signed.hash) == txid)
-                require(await e.rpc("eth_sendRawTransaction", encode(signed.raw_transaction)) == txid)
-                # Propagation isn't inclusion, even on Anvil. Try once after
-                # a short delay, then let refresh reconcile the same claim.
-                await asyncio.sleep(0.2 if e.chain == 31337 else 10)
-            receipt = await e.rpc("eth_getTransactionReceipt", txid)
-        require(receipt and receipt["transactionHash"] == txid and qty(receipt["status"]) == 1)
-        paid = await e.lease(channel, e.safe)
-        require(paid.closed and paid.paid == tick)
-        record(directory/"settled.json", hash=txid, tick=tick, wei=str(tick*e.price))
-        self.ready_at = 0
-        bw.LOG.info("Confirmed ETH collection")
-
+    async def collect(self, directory, *, trace=None):
+        require(await execute(WORKER, Collection(self, directory), trace=trace))
 
     async def refresh(self):
         pinned = False
@@ -598,6 +503,361 @@ class Operator(bw.Operator):
                 self.ready_at = 0
                 bw.LOG.warning("ETH collection or readiness check pending")
             await asyncio.sleep(10 if not self.ready_at else 30)
+
+
+
+# Effects of the generated programs. All data belongs to one invocation.
+# RPC errors interrupt the attempt; they must never become negative answers.
+class Delivery:
+    def __init__(self, operator, directory, voucher, tick):
+        self.worker = operator
+        self.path = directory
+        self.voucher = voucher
+        self.tick = tick
+        self.channel = bytes.fromhex(directory.name)
+
+    async def answered(self):
+        return self.worker.progress.answered == self.tick * 24
+
+    async def live(self):
+        return time.time() < self.worker.lease.expiry
+
+    async def verifyVoucher(self):
+        self.worker.lease.verify(self.voucher, self.tick, self.worker.bank.owner)
+        return True
+
+    async def consecutive(self):
+        return (self.path / "credit").read_bytes() == self.channel + bytes([self.tick - 1])
+
+    async def persistEarned(self):
+        persist(self.path / "earned", self.voucher)
+        return True
+
+    async def persistCredit(self):
+        persist(self.path / "credit", self.channel + bytes([self.tick]))
+        return True
+
+    async def acknowledge(self):
+        self.ack = bytes([self.tick])
+        return True
+
+
+def _transaction(bank, data, gas, nonce):
+    require(type(gas) is int and 21000 <= gas <= MAX_GAS)
+    require(type(nonce) is int and 0 <= nonce < 2**64)
+    return dict(type=2, chainId=bank.chain, nonce=nonce, to=bank.contract[12:],
+                value=0, data=data, gas=gas, maxFeePerGas=MAX_FEE,
+                maxPriorityFeePerGas=10_000_000)
+
+
+def _read_claim(path):
+    """One bounded selection. Legacy hashes can be retried by the signer only."""
+    with path.open("rb") as f:
+        data = f.read(2049)
+    require(len(data) <= 2048)
+    try:
+        row = json.loads(data)
+    except (ValueError, RecursionError):
+        raise Refused from None
+    fields = {"gas", "nonce", "hash"}
+    require(type(row) is dict and row.keys() in (fields, fields | {"wire"}))
+    unhex(row["hash"], 32)
+    require(type(row["gas"]) is int and 21000 <= row["gas"] <= MAX_GAS)
+    require(type(row["nonce"]) is int and 0 <= row["nonce"] < 2**64)
+    return row
+
+
+def _check_wire(bank, row, data):
+    """Authenticate *every* field before even crediting an observed receipt."""
+    require("wire" in row)
+    raw = unhex(row["wire"])
+    require(raw[:1] == b"\x02" and encode(digest(raw)) == row["hash"])
+    expected = _transaction(bank, data, row["gas"], row["nonce"])
+    try:
+        signed = TypedTransaction.from_bytes(HexBytes(raw))
+        fields = signed.as_dict()
+        sender = Account.recover_transaction(raw)
+        canonical = signed.encode()
+    except Exception:
+        # The RLP and secp256k1 backends have different exception types.
+        # Never print an imported transaction on a decoding failure.
+        raise Refused from None
+    require(sender.lower() == bank.signer and canonical == raw)
+    require(not fields["accessList"] and fields["v"] in (0, 1))
+    require(all(fields[k] == v for k, v in expected.items()))
+    return row["wire"]
+
+
+async def _idle_nonce(bank):
+    nonce = qty(await bank.rpc("eth_getTransactionCount", bank.signer, "latest"))
+    require(qty(await bank.rpc("eth_getTransactionCount", bank.signer, "pending")) == nonce)
+    return nonce
+
+
+class Relay:
+    """No signer or reference to an Operator. Only reconcile one pinned selection."""
+    def __init__(self, bank, directory, expected_hash):
+        require(bw.HEX.fullmatch(directory.name))
+        self.bank = bank
+        self.path = directory
+        self.channel = bytes.fromhex(directory.name)
+        self.selected = expected_hash
+        self.journal = directory / "claim.json"
+
+    async def finished(self):
+        # Never accept a terminal marker from a transfer package.
+        return False
+
+    async def claim(self):
+        return _present(self.journal)
+
+    async def pin(self):
+        self.stamp, self.base = await self.bank.pin(getters=True)
+        return True
+
+    async def latest(self):
+        self.lease = await self.bank.lease(self.channel, "latest")
+        return True
+
+    async def verifyVoucher(self):
+        with (self.path / "earned").open("rb") as f:
+            self.voucher = f.read(109)
+        self.tick = int.from_bytes(self.voucher[72:76], "little")
+        self.lease.verify(self.voucher, self.tick, self.bank.owner)
+        self.data = (digest(b"collect(bytes32,bytes)")[:4] + self.channel + word(64)
+                     + word(108) + self.voucher.ljust(128, b"\0"))
+        return True
+
+    async def pinsMatch(self):
+        # The relay never relies on provisional admission from an old operator.
+        safe = await self.bank.lease(self.channel, self.bank.safe)
+        return self.lease[:5] == safe[:5]
+
+    async def readClaim(self):
+        self.entry = _read_claim(self.journal)
+        require(self.entry["hash"] == self.selected)
+        self.wire = _check_wire(self.bank, self.entry, self.data)
+        return True
+
+    async def receipt(self):
+        self.observed = await self.bank.rpc("eth_getTransactionReceipt", self.entry["hash"])
+        return self.observed is not None
+
+    async def openForRetry(self):
+        return not self.lease.closed and self.stamp < self.lease.expiry
+
+    async def known(self):
+        return await self.bank.rpc("eth_getTransactionByHash", self.entry["hash"]) is not None
+
+    async def nonceMatches(self):
+        return await _idle_nonce(self.bank) == self.entry["nonce"]
+
+    async def latestMargin(self):
+        latest = await self.bank.rpc("eth_getBlockByNumber", "latest", False)
+        return max(time.time(), qty(latest["timestamp"])) + SUBMIT_MARGIN < self.lease.expiry
+
+    async def exactWire(self):
+        # Only readClaim, persistClaim or the hash-checked legacy path can
+        # supply this private operand. No transaction is chosen in this step.
+        return self.wire == self.entry["wire"]
+
+    async def broadcast(self):
+        return await self.bank.rpc("eth_sendRawTransaction", self.wire) == self.entry["hash"]
+
+    async def wait(self):
+        await asyncio.sleep(0.2 if self.bank.chain == 31337 else 10)
+        return True
+
+    async def succeeded(self):
+        return (self.observed["transactionHash"] == self.entry["hash"]
+                and qty(self.observed["status"]) == 1)
+
+    async def paidSafe(self):
+        paid = await self.bank.lease(self.channel, self.bank.safe)
+        return paid.closed and paid.paid == self.tick and self.lease[:5] == paid[:5]
+
+    async def settled(self):
+        record(self.path / "settled.json", hash=self.entry["hash"], tick=self.tick,
+               wei=str(self.tick * self.bank.price))
+        return True
+
+
+async def relay_claim(bank, directory, expected_hash, *, trace=None):
+    """Check a private handoff and submit the exact selected wire if still needed.
+
+    Supply deployment and tx hash independently of the untrusted package.
+    A refusal says nothing about an earlier attempt having reached the chain.
+    """
+    unhex(expected_hash, 32)
+    require(await execute(RELAY, Relay(bank, directory, expected_hash), trace=trace))
+
+
+class Collection(Relay):
+    """Add worker-only selection, legacy reconstruction and expiry accounting."""
+    def __init__(self, worker, directory):
+        super().__init__(worker.bank, directory, None)
+        self.worker = worker
+
+    async def finished(self):
+        return self.worker.finished(self.path)
+
+    async def early(self):
+        return _present(self.path / "early.json")
+
+    async def earned(self):
+        return _present(self.path / "earned")
+
+    async def confirmEarly(self):
+        early = json.loads((self.path / "early.json").read_bytes())
+        self.lease = await self.bank.confirm_early(self.channel, early)
+        return self.lease is not None
+
+    async def expiredUnpaid(self):
+        return not self.lease.paid and self.stamp >= self.lease.expiry
+
+    async def pinsMatch(self):
+        return (self.worker.files == self.worker.pinned_files()
+                and await super().pinsMatch())
+
+    async def readClaim(self):
+        self.entry = _read_claim(self.journal)
+        if "wire" in self.entry:
+            self.wire = _check_wire(self.bank, self.entry, self.data)
+        return True
+
+    async def canSelect(self):
+        return (not self.lease.closed
+                and max(self.stamp, time.time()) + SUBMIT_MARGIN < self.lease.expiry)
+
+    async def capacity(self):
+        self.nonce = await self.worker.capacity(self.base)
+        return True
+
+    async def estimate(self):
+        tx = {"to": self.bank.address, "data": encode(self.data), "from": self.bank.signer}
+        estimate = qty(await self.bank.rpc("eth_estimateGas", tx))
+        self.gas = (estimate * 5 + 3) // 4
+        return True
+
+    async def margin(self):
+        return time.time() + SUBMIT_MARGIN < self.lease.expiry
+
+    async def sign(self):
+        signed = self.worker.sign(self.data, self.gas, self.nonce)
+        self.entry = dict(gas=self.gas, nonce=self.nonce, hash=encode(signed.hash),
+                          wire=encode(signed.raw_transaction))
+        self.wire = _check_wire(self.bank, self.entry, self.data)
+        return True
+
+    async def persistClaim(self):
+        # The supervisor serializes the dedicated signer and its journal.
+        with _locked(self.path):
+            require(not _present(self.journal))
+            record(self.journal, **self.entry)
+        return True
+
+    async def hasWire(self):
+        return "wire" in self.entry
+
+    async def restoreWire(self):
+        signed = self.worker.sign(self.data, self.entry["gas"], self.entry["nonce"])
+        require(encode(signed.hash) == self.entry["hash"])
+        self.wire = encode(signed.raw_transaction)
+        return True
+
+    async def orphaned(self):
+        record(self.path / "orphaned.json", paid=False)
+        bw.LOG.warning("Early ETH funding displaced before safe confirmation")
+        return True
+
+    async def unearned(self):
+        record(self.path / "unearned.json", paid=False)
+        return True
+
+    async def settled(self):
+        await super().settled()
+        self.worker.ready_at = 0
+        bw.LOG.info("Confirmed ETH collection")
+        return True
+
+    async def safeDeadline(self):
+        self.head = await self.bank.rpc("eth_getBlockByNumber", self.bank.safe, False)
+        return qty(self.head["timestamp"]) >= self.lease.expiry
+
+    async def unpaidSafe(self):
+        observed = await self.bank.lease(self.channel, self.bank.safe)
+        return observed[:5] == self.lease[:5] and observed.paid == 0
+
+    async def idleNonce(self):
+        self.nonce = await self.worker.idle_nonce()
+        return True
+
+    async def nonceEqual(self):
+        return self.nonce == self.entry["nonce"]
+
+    async def revertedSafe(self):
+        return (self.nonce == self.entry["nonce"] + 1
+                and self.observed["transactionHash"] == self.entry["hash"]
+                and qty(self.observed["status"]) == 0
+                and qty(self.observed["blockNumber"]) <= qty(self.head["number"]))
+
+    def _expire(self, used):
+        # An exported signature can still consume gas/nonce in a late revert.
+        # Never free that nonce on mere absence. Serialize with export_claim.
+        with _locked(self.path):
+            require(used or not _present(self.path / "handoff.json"))
+            record(self.path / "expired.json", nonce_used=used, observed_block=self.head["number"])
+        self.worker.ready_at = 0
+        bw.LOG.warning("ETH collection expired unpaid")
+        return True
+
+    async def expireUsed(self):
+        return self._expire(True)
+
+    async def expireUnused(self):
+        return self._expire(False)
+
+
+def _present(path):
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
+@contextmanager
+def _locked(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def export_claim(directory, destination):
+    """Private custody transfer. Release no signing key or buyer admission secret.
+
+    Mark exported before copying, including when a later publication fails.
+    Deliver the returned pin over an independently authenticated route.
+    """
+    require(directory.name == destination.name and bw.HEX.fullmatch(directory.name))
+    with _locked(directory):
+        require(not Operator.finished(directory))
+        entry = _read_claim(directory / "claim.json")
+        require("wire" in entry and encode(digest(unhex(entry["wire"]))) == entry["hash"])
+        voucher = (directory / "earned").read_bytes()
+        require(len(voucher) == 108)
+        record(directory / "handoff.json", hash=entry["hash"])
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            stage = Path(tmp) / directory.name
+            stage.mkdir(mode=0o700)
+            record(stage / "claim.json", **entry)
+            persist(stage / "earned", voucher)
+            os.rename(stage, destination)
+            bw.sync_dir(destination.parent)
+    return entry["hash"]
 
 
 async def main():
