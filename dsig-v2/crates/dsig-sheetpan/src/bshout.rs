@@ -11,6 +11,7 @@
 //!   `BinExt` slots in other segments (`(seg, lane_start, slot_idx, slot_vars)`), so queried `BinExt`
 //!   values need ZERO duplicate storage!
 
+use crate::weight_sink::WeightSink;
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -470,7 +471,7 @@ impl BinExtShoutSpec {
         sc_arena: BinExt,
         sc_val: BinExt,
         sc_ind: BinExt,
-        w_table: &mut [BinExt],
+        w_table: &mut (impl WeightSink + ?Sized),
     ) {
         // 1. Arena: `sum_k eq(r_k, k) * beta(b)` in `arena_seg`.
         let eq_rk = eq_table(&ob.r_k);
@@ -479,7 +480,7 @@ impl BinExtShoutSpec {
             let c = sc_arena * ek;
             if c != BinExt::ZERO {
                 let off = a_off + (k << SLOT_BIT_VARS);
-                expand_binext_frob_weights(&mut w_table[off..off + 320], 0, c);
+                w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, c));
             }
         }
 
@@ -492,7 +493,7 @@ impl BinExtShoutSpec {
                 if c != BinExt::ZERO {
                     let slot_global = ((vr.lane_start + t) << vr.slot_vars) | vr.slot_idx;
                     let off = v_off + (slot_global << SLOT_BIT_VARS);
-                    expand_binext_frob_weights(&mut w_table[off..off + 320], 0, c);
+                    w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, c));
                 }
             }
         }
@@ -512,7 +513,7 @@ impl BinExtShoutSpec {
                 let bit_col = Self::ind_bit(m, u);
                 let c = gp * eq_m[u];
                 for i in 0..n {
-                    w_table[i_off + (i << 6) + bit_col] ^= c * eq_ri[i];
+                    w_table.add(i_off + (i << 6) + bit_col, c * eq_ri[i]);
                 }
             }
             gp *= ob.gamma_ind;
@@ -522,7 +523,7 @@ impl BinExtShoutSpec {
                 let bit_col = self.oh_bit(c_idx, m);
                 let c = gp * eq_zm[m];
                 for i in 0..n {
-                    w_table[i_off + (i << 6) + bit_col] ^= c * eq_zi[i];
+                    w_table.add(i_off + (i << 6) + bit_col, c * eq_zi[i]);
                 }
             }
             gp *= ob.gamma_ind;

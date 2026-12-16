@@ -2,6 +2,7 @@
 //! `final_codeword` (`2^{final_vars + log_inv_rate}` `BinExt` elements) equals the Lin–Chung–Han
 //! Additive FFT of `final_coeffs` (`2^{final_vars}` `BinExt` slots) on `U^(total_folds)`.
 
+use crate::weight_sink::WeightSink;
 use crate::structured::{expand_binext_frob_weights, expand_gf64_frob_weights, quad_next_claim};
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::pcs::Subspaces;
@@ -956,7 +957,7 @@ impl Radix4FftGkrSpec {
         ob: &Radix4FftGkrObligation,
         sc_cw: BinExt,
         sc_coeffs: BinExt,
-        w_table: &mut [BinExt],
+        w_table: &mut (impl WeightSink + ?Sized),
     ) {
         let d_final = self.d_final();
         if sc_cw != BinExt::ZERO {
@@ -970,7 +971,7 @@ impl Radix4FftGkrSpec {
                 }
                 for limb in 0..5usize {
                     let bit_base = cw_off + (((limb * n_cw) + pos) << 6);
-                    expand_gf64_frob_weights(&mut w_table[bit_base..bit_base + 64], 0, c);
+                    w_table.expand::<64>(bit_base, |dst| expand_gf64_frob_weights(dst, 0, c));
                     if limb + 1 < 5 {
                         c = c.mul_y();
                     }
@@ -984,7 +985,7 @@ impl Radix4FftGkrSpec {
                 let coeff = sc_coeffs * ec;
                 if coeff != BinExt::ZERO {
                     let off = c_off + (c << SLOT_BIT_VARS);
-                    expand_binext_frob_weights(&mut w_table[off..off + 320], 0, coeff);
+                    w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, 0, coeff));
                 }
             }
         }

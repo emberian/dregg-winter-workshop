@@ -7,6 +7,7 @@
 //! claims (`w_eval`, `t_tab[0..5]`, `s_tab` residue sums, `r_prime[0..20]`, and `z_hi[0..20]^{2^a}`)
 //! directly into `UnifiedStepCo`'s single whole-table inner sumcheck with zero extra `prior_claims`.
 
+use crate::weight_sink::WeightSink;
 use dsig_binfield::ext::pair_products_c02;
 use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
@@ -656,27 +657,27 @@ impl RingFrobGkrSpec {
         layout: &Layout,
         ob: &RingFrobGkrObligation,
         scale: BinExt,
-        w_table: &mut [BinExt],
+        w_table: &mut (impl WeightSink + ?Sized),
     ) {
         if scale == BinExt::ZERO {
             return;
         }
         let seg_bit_start = layout.segment(self.seg).offset;
         let base = self.base_lane;
-        let add_slot = |w_table: &mut [BinExt], lane: usize, slot: usize, frob: u16, coeff: BinExt| {
+        let mut add_slot = |lane: usize, slot: usize, frob: u16, coeff: BinExt| {
             let off = seg_bit_start + (((lane << 3) | slot) << SLOT_BIT_VARS);
-            expand_binext_frob_weights(&mut w_table[off..off + 320], frob, coeff);
+            w_table.expand::<320>(off, |dst| expand_binext_frob_weights(dst, frob, coeff));
         };
 
         // 1. `w_eval` (`scale * 1`).
         let (wl, ws) = self.w_eval_loc();
-        add_slot(w_table, wl, ws, 0, scale);
+        add_slot(wl, ws, 0, scale);
 
         // 2. `t_tab[0..5]` (`scale * beta_rf^{1+m}`).
         let mut bp = scale * ob.beta_rf;
         for m in 0..5 {
             let (tl, ts) = self.t_tab_loc(m);
-            add_slot(w_table, tl, ts, 0, bp);
+            add_slot(tl, ts, 0, bp);
             bp *= ob.beta_rf;
         }
 
@@ -689,7 +690,7 @@ impl RingFrobGkrSpec {
         let eq_r0_lo = eq_table(&ob.r0[..6]);
         for a in 0..64 {
             let (sl, sslot) = self.s_tab_loc(a);
-            add_slot(w_table, sl, sslot, 0, s_scales[a % 5] * eq_r0_lo[a]);
+            add_slot(sl, sslot, 0, s_scales[a % 5] * eq_r0_lo[a]);
         }
 
         // 4. `r_prime[0..20]` (`bp * eq_range(r5, 0, 320) * beta_f^t`) and
@@ -700,13 +701,13 @@ impl RingFrobGkrSpec {
         let mut bf = BinExt::ONE;
         for t in 0..RF_WORD_VARS {
             let (rl, rs) = self.r_prime_loc(t);
-            add_slot(w_table, rl, rs, 0, bp * eq_r5_320 * bf);
+            add_slot(rl, rs, 0, bp * eq_r5_320 * bf);
             let z_blk = t / 8;
             let z_sl = t % 8;
             for a in 0..64 {
                 let c_a = bp * bf * eq_r5_lo[a];
                 for b in 0..5 {
-                    add_slot(w_table, base + z_blk * 64 + a, z_sl, (64 * b) as u16, c_a * eq_r5_hi[b]);
+                    add_slot(base + z_blk * 64 + a, z_sl, (64 * b) as u16, c_a * eq_r5_hi[b]);
                 }
             }
             bf *= ob.beta_f;

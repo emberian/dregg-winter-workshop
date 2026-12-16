@@ -48,6 +48,7 @@
 
 #![deny(warnings)]
 
+pub mod weight_sink;
 pub mod block;
 pub mod bshout;
 pub mod circuit;
