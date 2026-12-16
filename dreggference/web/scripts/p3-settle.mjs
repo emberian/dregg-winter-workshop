@@ -39,7 +39,7 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   }
   const script=fileURLToPath(new URL("../../scripts/p3_native.py",import.meta.url));
   const programs=JSON.parse(execFileSync("python3",["-B",script,"--rate",String(plan.rate),
-    ...(plan.folded?["--folded"]:[]),...(plan.batch?["--batch","--width",String(plan.width)]:[]),...(plan.delivery?["--delivery"]:[]),...(plan.salted?["--salted"]:[]),"--link",pool,...addresses],
+    ...(plan.folded?["--folded"]:[]),...(plan.batch?["--batch","--width",String(plan.width)]:[]),...(plan.delivery?["--delivery"]:[]),...(plan.salted?["--salted"]:[]),...(plan.quote?["--rfq"]:[]),"--link",pool,...addresses],
     {encoding:"utf8",maxBuffer:4*1024*1024,stdio:["ignore","pipe","inherit"]}));
   assert.deepEqual(programs.map(p=>p.name),plan.names);
   for(const [i,p] of programs.entries()) {
@@ -92,6 +92,20 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     };
     const naked="0x5db45e00"+statement.slice(64)+word(352)+word(0);
     await reject(pool,naked);
+    if (plan.quote) {
+      const cash = (s,p) => encode("spendDelivered(bytes,bytes,bytes)",s,"",p);
+      await reject(verifier,cash(statement,mutate(proof,proof.length/2-1)));
+      await reject(verifier,cash(mutate(statement,319),proof));
+      const action = cash(statement,proof);
+      const receipt = await stage(action);
+      await reject(verifier,action);
+      for (const j of [2,3]) {
+        const nf=statement.slice(j*64,(j+1)*64);
+        assert.equal(BigInt(await rpc("eth_call",{to:pool,data:sig("nullifiers(bytes32)")+nf},"latest")),1n);
+      }
+      return {directP3:true,rate:plan.rate,folded:true,salted:true,rejected,wire,gas:wire[0].gas,bytes:wire[0].bytes,peak:wire[0].gas,
+        transactions:1,proofBytes:proof.length/2,proofMs:result.proofMs,hash:receipt.transactionHash};
+    }
     const head=proof.slice(0,5696),suffix=proof.slice(5696);
     const prepare=(s,h)=>encode("prepare(bytes,bytes)",s,h);
     const commit=(s,p)=>encode("spend(bytes,bytes)",s,p);
@@ -158,6 +172,13 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
     assert.equal(to,pool);
     assert.equal(legs[index],leg);
     assert.ok(plan.folded);
+    if (plan.quote) {
+      assert.equal(Buffer.from(leg.proof.slice(0,16),"hex").toString(),envelope);
+      await reject(encode("spendDelivered(bytes,bytes,bytes)",leg.statement,"",leg.proof));
+      await reject(stageCall(expiry,legs,index,mutate(leg.proof,7)));
+      const naked="0x5db45e00"+leg.statement.slice(64)+word(352)+word(0);
+      await assert.rejects(()=>rpc("eth_call",{to:pool,data:naked},"latest"),/revert/i);
+    }
     await reject(encode("spend(bytes,bytes)",leg.statement,leg.proof));
     await reject(encode("prepare(bytes,bytes)",leg.statement,leg.proof.slice(0,5696)));
     await reject(stageCall(expiry,legs,index,legs[1-index].proof));
@@ -183,5 +204,5 @@ export async function deployDirect({rpc,sig,word,tail,pool,transact}) {
   const batch = plan.batch ? {width:plan.width,rate:plan.rate,envelope,book:addresses[plan.names.indexOf("wiring")],encode,wireCost} : null;
   const saltedKernels=plan.salted?{air:addresses[plan.names.indexOf("air")],
     pcs:addresses[plan.names.indexOf("pcs")]}:undefined;
-  return {verifier,vk:plan.key,batch,saltedKernels,delivery:plan.delivery,rate:plan.rate,salted:plan.salted,encode,wireCost,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
+  return {verifier,vk:plan.key,quoteS03:!!plan.quote,batch,saltedKernels,delivery:plan.delivery,rate:plan.rate,salted:plan.salted,encode,wireCost,spend,stageLeg,settleLast,lastCall,stageCall,...shared};
 }

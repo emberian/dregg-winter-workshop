@@ -70,7 +70,7 @@ try {
   assert.match(await rpc("web3_clientVersion"), /anvil/i);
   const [from] = await rpc("eth_accounts");
   // Move CREATE off the deterministic Anvil address in the named route.
-  if (solanaExit) await rpc("anvil_setNonce", from, "0x" + randomInt(1, 2 ** 46).toString(16));
+  if (solanaExit || (native && rfq && process.env.P3_NATIVE_FORMAT === "DWWP3S03")) await rpc("anvil_setNonce", from, "0x" + randomInt(1, 2 ** 46).toString(16));
   const transact = async (data, value, target, sender = from, expectedStatus = "0x1", budget) => {
     const hash = await rpc("eth_sendTransaction", { from:sender, ...(target ? {to:target} : {}), data, value, gas: settle ? "0x1000000" : "0x700000", ...(budget??{}) });
     for (let attempt = 0; attempt < 100; attempt++) {
@@ -158,7 +158,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
   const reopen = async (key, terms = []) => {
     const prf = Array.isArray(key) ? key : Array(32).fill(key);
     const page = await browser.newPage();
-    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM) : 1;
+    const threads = native ? await (await import("./p3-native-browser.mjs")).installNativeVault(page,process.env.P3_NATIVE_WASM,!!rows.quoteS03) : 1;
     await page.exposeFunction("snapshotRpc", async ({method, params}) => {
       assert.ok(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_call", "eth_getLogs"].includes(method));
       return rpc(method, ...params);
@@ -187,7 +187,7 @@ async function browserChecks(send, descriptor, deploy, transact) {
     }, {prf, terms, threads, fields:solanaExit ? null : orderBytes.map(b => [...b])});
     return {page, owner};
   };
-  if (native && rows.delivery && !rows.batch) {
+  if (native && rows.delivery && !rows.batch && !rfq) {
     return (await import("./p3-delivery-wallet.mjs")).runDelivery({rpc,transact,rows,reopen,vault:to,sig,word,schedule});
   }
   if (native && rows.batch) {

@@ -67,13 +67,15 @@ private def reduce (l : Links) (s p : EvmStmt) (batch : Bool := false) (salted :
   if batch then calldataCopy (c (data+3192)) (eAdd p (c 2848)) (c 192) else .skip,
   need (eStaticCall eGas (c l.air) (c data) (c (if batch then 3384 else 3192)) (c data) (c 608)),
   need (eEq eReturndataSize (c 608))]
-private def opening (l : Links) (p n : EvmStmt) (salted : Bool := false) := seqList [
+private def opening (l : Links) (p n : EvmStmt) (salted : Bool := false)
+    (statement : EvmStmt := c 132) := seqList [
   calldataCopy (c (data+608)) p n,
-  if salted then calldataCopy (eAdd (c (data+608)) n) (c 132) (c 352) else .skip,
+  if salted then calldataCopy (eAdd (c (data+608)) n) statement (c 352) else .skip,
   need (eStaticCall eGas (c l.pcs) (c data) (eAdd (c (if salted then 960 else 608)) n) (c result) (c 32)),
   need (eEq eReturndataSize (c 32)), need (eEq (m result) (c 1))]
-private def verify (l : Links) (s : EvmStmt) (p : Nat) := seqList [
-  reduce l s (c p), opening l (c (p+2848)) (eSub (m len) (c 2848))]
+private def verify (l : Links) (s : EvmStmt) (p : Nat) (salted : Bool := false) := seqList [
+  reduce l s (c p) false salted,
+  opening l (c (p+2848)) (eSub (m len) (c 2848)) salted s]
 
 -- The fixed vault is the only callee during the transient authorization.
 private def omitEmpty (base : Nat) :=
@@ -137,19 +139,19 @@ private def applyBoth (l : Links) (s : Nat) := seqList [
   need (eCall eGas (c l.pool) (c 0) (c data) (c 4) (c result) (c 32)),
   need (eEq eReturndataSize (c 32)),
   emitEvent "Matched(bytes32,bytes32,bytes32,bytes32)" [m leftId,m rightId,m memo] [m result], stopOk]
-private def stage (l : Links) := seqList [
+private def stage (l : Links) (salted : Bool := false) := seqList [
   need (eLe (cd 36) (c 1)), check 68 160, check 100 544, check 132 928,
   tailAt 964 (2848+3256), pair l 196,
   put target (m leftId), put start (c 196),
   whenDo (cd 36) (seqList [put target (m rightId), put start (c 580)]),
-  need (eIsZero (ready target)), fresh l 196, verify l (m start) 964,
+  need (eIsZero (ready target)), fresh l 196, verify l (m start) 964 salted,
   sstoreMap (m target) 1 (c 1),
   emitEvent "Ready(bytes32,bytes32)" [m target,m memo] [], stopOk]
-private def last (l : Links) := seqList [
+private def last (l : Links) (salted : Bool := false) := seqList [
   check 36 128, check 68 512, check 100 896, tailAt 932 (2848+3256), pair l 164,
   put held (ready leftId), need (eNe (m held) (ready rightId)),
   put start (eAdd (c 164) (eMul (m held) (c 384))),
-  fresh l 164, verify l (m start) 932, applyBoth l 164]
+  fresh l 164, verify l (m start) 932 salted, applyBoth l 164]
 private def settle (l : Links) (expired : Bool) := seqList [
   size 868, check 36 96, check 68 480, pair l 132 expired,
   if expired then seqList [clear, stopOk]
@@ -214,6 +216,31 @@ private def cashOut (l : Links) (batch : Bool) :=
 private def deliveryRoute (l : Links) (batch salted : Bool) :=
   if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true)
   else delivered l batch false
+
+-- RFQ1 packets use the selected leg for both AIR and salted PCS. On this
+-- isolated local pool the only independent spend is a full cash-out.
+def saltedQuote (l : Links) : EvmProg := {
+  fns := #[]
+  main := seqList [
+    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    selectorDispatch [
+      ("verifyReceipt(bytes32,bytes32,bytes)", callback l),
+      ("spendDelivered(bytes,bytes,bytes)", cashOut l false),
+      ("legReady(bytes32)", seqList [size 36, returnWords [eSloadMap (cd 4) 1]]),
+      ("stageQuoteLeg(uint256,bool,bytes,bytes,bytes)", stage l true),
+      ("settleLast(uint256,bytes,bytes,bytes)", last l true),
+      ("settlePair(uint256,bytes,bytes)", settle l false),
+      ("clearExpired(uint256,bytes,bytes)", settle l true)]
+      (revertErr "InvalidPayment()")] }
+
+theorem saltedQuote_refines (l : Links) (code : ByteArray)
+    (hc : (saltedQuote l).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (s : Jaune.Frame.State)
+    (hEmpty : s.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0, ctx, s⟩) ((saltedQuote l).eval ctx s) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
+
+#assert_std_axioms saltedQuote_refines
 
 private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : Nat := 31337) : EvmProg := {
   fns := #[]
