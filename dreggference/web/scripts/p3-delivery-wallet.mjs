@@ -132,25 +132,34 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
       const found=await discoverEvmPayments(provider,vault,address,router);
       if (found.length!==(expected===0?0:1)) throw new Error("Wrong recovered count");
       if(!expected) return {found:0};
+      const {note,snapshot:s}=found[0];
+      // Simulate a distinct spend carrying an unreadable envelope. Pair
+      // its router and vault logs so this tests memo handling, not replay.
+      const {evmSpendDigest}=await import("/src/evm-discovery.ts");
+      const {concatBytes,textBytes}=await import("/src/encoding.ts");
+      const hex=b=>"0x"+bytesToHex(b);
+      const topic=name=>hex(keccak_256(textBytes(name)));
+      const nf0=new Uint8Array(32).fill(31), nf1=new Uint8Array(32).fill(32);
+      const junk=new Uint8Array(6386), hash=keccak_256(junk);
+      const statement=concatBytes(s.poolScope,s.root,nf0,nf1,new Uint8Array(192),hash);
+      const frame=new Uint8Array(6816);
+      frame[31]=32;
+      new DataView(frame.buffer).setUint32(60,352+junk.length);
+      frame.set(statement,64);
+      const event={transactionHash:topic("invalid memo fixture"), blockNumber:s.block, blockHash:s.hash};
       const spammed={request:async q=>{
         const v=await window.snapshotRpc(q);
-        if(q.method==="eth_getLogs" && q.params[0].address===router && v.length) {
-          const {hexToBytes,bytesToHex}=await import("/src/encoding.ts");
-          const body=hexToBytes(v[0].data);body.fill(0,64+352);
-          const h="0x"+bytesToHex(keccak_256(body.slice(64+352,64+352+6386)));
-          // Match the public statement and digest to this bad memo.
-          body.set(hexToBytes(h,32),64+320);
-          const statement=body.slice(64,416);
-          const {concatBytes,textBytes}=await import("/src/encoding.ts");
-          const d="0x"+bytesToHex(keccak_256(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
-            statement.slice(0,256),statement.slice(272,288),statement.slice(300,352))));
-          v.unshift({...v[0],data:"0x"+bytesToHex(body),topics:[v[0].topics[0],d,h]});
-        }
+        if(q.method!=="eth_getLogs" || BigInt(q.params[0].toBlock)!==BigInt(s.block)) return v;
+        if(q.params[0].address===router) v.unshift({...event,address:router,
+          topics:[topic("Delivery(bytes32,bytes32,bytes)"),hex(evmSpendDigest(statement)),hex(hash)],data:hex(frame)});
+        if(q.params[0].address===address) v.unshift({...event,address,
+          topics:[topic("ShieldedSpend(bytes32,bytes32,bytes32,uint128,address)"),hex(nf0),hex(nf1),hex(new Uint8Array(32))],
+          data:hex(new Uint8Array(64))},{...event,address,
+          topics:[topic("SpendMemo(bytes32,bytes32)"),hex(nf0)],data:hex(hash)});
         return v;
       }};
       const afterSpam=await discoverEvmPayments(spammed,vault,address,router);
       if(afterSpam.length!==1) throw new Error("Malformed memo hid good delivery");
-      const {note,snapshot:s}=found[0];
       // All derived notes belong to the current scope and credential.
       const logs=await window.snapshotRpc({method:"eth_getLogs",params:[{address:router,fromBlock:"0x0",toBlock:"latest"}]});
       const entry=logs.find(l=>l.data.length===2+6816*2);

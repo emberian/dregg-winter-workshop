@@ -1,9 +1,11 @@
 // Run with node scripts/evm-spent-check.mjs. Real scan and synthetic custody/RPC.
 import assert from "node:assert/strict";
 import { createServer } from "vite";
-const server = await createServer({ server: { middlewareMode: true, hmr: false } });
+const server = await createServer({ optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, hmr: false, ws: false } });
 try {
-  const { discoverUnspentEvmPayments, evmMemoHash } = await server.ssrLoadModule("/src/evm-discovery.ts");
+  const { discoverEvmPayments, discoverUnspentEvmPayments, discoverWalletEvmPayments, evmMemoHash } =
+    await server.ssrLoadModule("/src/evm-discovery.ts");
   const { bytesToHex, concatBytes, hexToBytes, textBytes } = await server.ssrLoadModule("/src/encoding.ts");
   const hex = bytes => "0x" + bytesToHex(bytes);
   const word = n => "0x" + n.toString(16).padStart(64, "0");
@@ -15,10 +17,11 @@ try {
   const memo = topic("SpendMemo(bytes32,bytes32)");
   const flash = topic("FlashCoReceiptSettled(bytes32,bytes32,address,uint128,uint128,bytes32,bytes32)");
   const escrow = topic("CrossChainIntentEscrowed(bytes32,bytes32,bytes32,bytes32,uint128,uint64)");
+  const deposit = topic("ShieldedDeposit(bytes32,uint128,uint32,bytes32)");
 
   function fixture(options = {}) {
     const requests = [], deliveries = [], logs = [], checks = [];
-    const event = (tx, topics, data) => logs.push({ address: vault, blockNumber: "0x7d1",
+    const event = (tx, topics, data) => logs.push({ address: vault, blockNumber: "0x7d1", blockHash: word(6),
       transactionHash: word(tx), topics, data });
     let next = 0, chains = 0, headers = 0;
     const leaf = tx => event(tx, [inserted, word(next++), cm], "0x");
@@ -31,13 +34,14 @@ try {
       const hash = evmMemoHash(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
         statement.subarray(0, 256), statement.subarray(272, 288), statement.subarray(300, 352)));
       const data = concatBytes(hexToBytes(word(32)), hexToBytes(word(6738)), statement, ciphertext, new Uint8Array(14));
-      deliveries.push({ address: router, transactionHash: word(tx), blockNumber: "0x7d1",
+      deliveries.push({ address: router, transactionHash: word(tx), blockNumber: "0x7d1", blockHash:word(6),
         topics: [topic("Delivery(bytes32,bytes32,bytes)"), hex(hash), digest], data: hex(data) });
       for (const output of outputs) if (output !== word(0)) leaf(tx);
       event(tx, [spend, word(a), word(b), word(0)], hex(new Uint8Array(64)));
       event(tx, [memo, word(a)], digest);
     }
     leaf(9); // A deposit with the same commitment is outside the payment.
+    if (options.direct) event(9, [deposit, word(0), word(0), cm], word(100));
     payment(10, 20, 21, [cm, word(0), cm]);
     payment(11, 101, 102, [cm, cm, cm]); // Spends both copies, creates three more.
     payment(12, 22, 23, [word(0), word(0), word(0)]); // Unreadable but funded.
@@ -60,23 +64,30 @@ try {
         assert.ok(Object.hasOwn(views, params[0].data));
         return views[params[0].data];
       }
+      if (method === "eth_getTransactionByHash") {
+        assert.deepEqual(params, [word(9)]);
+        return { to: vault, hash: word(9), blockHash: word(6), blockNumber: "0x7d1", value:"0x64",
+          input: topic("depositEth(bytes32,bytes32,bytes24)").slice(0,10) + word(1).slice(2) + "00".repeat(64) };
+      }
       assert.equal(method, "eth_getLogs");
       const filter = params[0];
       if (filter.address === router) {
         assert.deepEqual(filter.topics, [topic("Delivery(bytes32,bytes32,bytes)")]);
-        return deliveries;
+      } else {
+        assert.equal(filter.address, vault);
+        assert.deepEqual(filter.topics, [[inserted, spend, memo, flash, escrow, ...(options.direct ? [deposit] : [])]]);
       }
-      assert.equal(filter.address, vault);
-      assert.deepEqual(filter.topics, [[inserted, spend, memo, flash, escrow]]);
       if (filter.fromBlock === "0x1") {
         assert.equal(filter.toBlock, "0x7d0");
         return [];
       }
       assert.equal(filter.fromBlock, "0x7d1");
       assert.equal(filter.toBlock, "0x7d1");
-      return logs;
+      return filter.address === router ? deliveries : logs;
     } };
     const wallet = {
+      async descriptor() { return {ownerRoot:hexToBytes(word(options.stranger ? 2 : 1))}; },
+      async evmCommitment() { return hexToBytes(cm); },
       async discoverEvmNotes(_, bytes) {
         assert.equal(bytes.length,6386);
         if (bytes[8] === 12) throw new Error("Invalid EVM memo");
@@ -95,7 +106,9 @@ try {
         return { root: hexToBytes(options.badRoot ? word(0) : root), paths: [] };
       },
     };
-    return { requests, checks, run: () => discoverUnspentEvmPayments(provider, wallet, vault, router, 1n) };
+    const discover = options.history ? discoverEvmPayments :
+      options.direct ? discoverWalletEvmPayments : discoverUnspentEvmPayments;
+    return { requests, checks, run: () => discover(provider, wallet, vault, router, 1n) };
   }
   const { encodeDeliveredSpend } = await server.ssrLoadModule("/src/evm-delivered-exit.ts");
   const empty = evmMemoHash(concatBytes(textBytes("DRGPN5K"), new Uint8Array(136)));
@@ -113,7 +126,7 @@ try {
     statement.fill(0,128,224);
     const digest = evmMemoHash(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
       statement.subarray(0,256),statement.subarray(272,288),statement.subarray(300)));
-    const event = {transactionHash:word(15),blockNumber:"0x7d1"};
+    const event = {transactionHash:word(15),blockNumber:"0x7d1",blockHash:word(6)};
     deliveries.push({...event,address:router,topics:[topic("Delivery(bytes32,bytes32,bytes)"),hex(digest),hex(statement.slice(320))],
       data:hex(concatBytes(hexToBytes(word(32)),hexToBytes(word(352)),statement))});
     logs.push({...event,address:vault,topics:[spend,word(105),word(106),word(0)],data:hex(statement.slice(256,320))},
@@ -130,6 +143,15 @@ try {
   assert.deepEqual(found.map(({ snapshot }) => snapshot.indices[0]), [5]);
   assert.deepEqual(await stranger.run(), []);
   assert.deepEqual(stranger.requests, owner.requests);
+  const history = fixture({history:true});
+  assert.deepEqual((await history.run()).map(p => p.snapshot.indices[0]), [1,2,3,4,5]);
+  assert.deepEqual(history.checks, []); // Already consumed deliveries are still history.
+  assert.deepEqual(history.requests, owner.requests);
+  const mixed = fixture({direct:true}), other = fixture({direct:true, stranger:true});
+  assert.deepEqual((await mixed.run()).map(({note,snapshot}) => [note.slot, snapshot.indices[0]]), [[-1,0],[2,5]]);
+  assert.deepEqual(mixed.checks, [0,1,2,3,4,5]);
+  assert.deepEqual(await other.run(), []);
+  assert.deepEqual(other.requests, mixed.requests);
   assert.deepEqual(await fixture({ count: 5 }).run(), []); // Last output awaiting publication.
   assert.deepEqual(await fixture({ count: 0 }).run(), []);
   await assert.rejects(fixture({ walletFailure: true }).run, /Custody stopped/);
@@ -141,6 +163,9 @@ try {
     logs => logs.splice(3, 1),
     logs => logs.splice(4, 1),
     logs => { logs[1].transactionHash = word(9); },
+    logs => { logs[1].blockHash = word(7); },
+    logs => { logs[4].blockHash = word(7); },
+    (_, deliveries) => { deliveries[0].blockHash = word(7); },
     logs => { logs[1].topics[2] = word(33); },
     logs => { logs[3].topics[2] = word(33); },
     logs => { logs[4].data = word(44); },
