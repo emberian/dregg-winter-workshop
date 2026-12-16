@@ -54,3 +54,68 @@ the absolute checkout path.
 ```sh
 SWARM_MEM_MAX=4G swarm-build taskset -c 4,5 env/bin/python -B ../research/lean-client/check.py "$FORK/build/certified"
 ```
+
+## Independent transaction replay
+
+The fork now executes both ledgers from Agave snapshots. This is separate
+from the three-line certified block handoff above. The independently
+computed hashes and the signed blocks agree, with the same local genesis
+and snapshot trust. No live validators or public funds were involved.
+
+* Run10 snapshot at 3 verified 352 live accounts, the full 2048-byte
+  lattice vector and the snapshot checksum. Offline replay executes
+  slots 4–13, including the failed transaction, actual SBF fill and
+  code and marker credits. The original client agreed through slot 12.
+  Slot 13 differed only in vote account data. The 300 ms genesis slot
+  duration meant a vote timestamp remained unchanged. Fixed 200 ms
+  advanced it by a second. Both JIT and interpreter matched 10/10 after
+  the timing correction.
+* The [epoch ledger](../epoch/README.md) snapshot at 30 contains the
+  earlier delegation. Replay 31–66 includes no user transactions but
+  crosses both reward boundaries. Stock replay first differs at slot
+  32. The fork's integer schedule matches 36/36 with budgets 8161005114
+  and 8161004652. Tests compare fixed-supply vectors against Agave
+  4.5.0 math-utils/src/inflation.rs compiled directly with rustc.
+  The supported integer profile is full inflation and accelerated taper
+  from genesis, no warmup, with the tested slot regimes. This does not
+  establish arbitrary activation histories or multi-validator authority.
+
+[spool.py](spool.py) writes LSBLOCK1 from the stopped private ledgers.
+Use the Agave Python environment, with the same private host and resource
+settings as the [original bank run](../../../docs/notes/frozen-bank.md).
+COPY below is a private copy of genesis.bin, genesis.tar.bz2 and rocksdb
+from the stopped ledger. No validator identity files are needed. Use a
+new scratch directory for each run. For the epoch ledger change 3 and
+13 to 30 and 66, and use count 36. Select the expected snapshot hash
+independently for real use.
+
+```sh
+swarm-build agave-ledger-tool -l "$COPY" create-snapshot 3 snapshot
+swarm-build "$CLIENT" snapshot --file snapshot/*.zst --accounts state --workers 2
+swarm-build "$PYTHON" "$WORKSHOP/consensus/research/lean-client/spool.py" "$CAPTURE" blocks 3 13
+swarm-build "$CLIENT" replay --state state --blocks blocks --count 10 --signatures 1 --require-match
+```
+
+Local hbox paths are ~/lanes/dww-compare.ee13D0 for the binaries and
+scratch stores, ~/lanes/dww-e-812/run10 and ~/lanes/dww-epoch.Yqo2HQyg/v1
+for the private source runs. The local fork is ~/dev/dregg-lean-solana,
+branch workshop/certified-bank. Keep the binary fixture, vote timing,
+integer budget and CLI verdict changes distinguishable in comparisons.
+
+Upstream reports are [vote timestamps](https://github.com/Lean-Client/lean-Solana-client/issues/9),
+[offline status](https://github.com/Lean-Client/lean-Solana-client/issues/10)
+and [inflation](https://github.com/Lean-Client/lean-Solana-client/issues/11).
+The offline flag checks replay agreement. Independently verify the
+certifying successor and its target before treating any result as final.
+
+Lean Audit Kit on official Lean 4.36.0 IR marked nested paths in
+Alpenglow and Block. For the 655-voter epoch-1100 fixture the median
+of seven native runs was 4.26 ms to rank and 54.61 ms for signer
+construction including ranking. Replay caches the ordering. An IR path
+alone does not establish a per-block bottleneck in the custom compiler.
+
+Two scoped reviews of the timing arithmetic prompted the warmup,
+overlap, saturation and crossing controls. The gate keys are mapped
+to effective slots by voteSchedule, including activation at slot zero.
+The effective slot is positive. The arithmetic helper requires shortest
+duration first, as supplied by the fixed gate table.
