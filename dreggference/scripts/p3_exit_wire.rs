@@ -84,18 +84,17 @@ pub(super) fn frame(
     }
     wire.extend(words(entity.tensor.rows().iter().copied()));
     let opening = &proof.opening;
-    let [round1, round2] = opening.rounds.as_slice() else {
-        return Err("expected three commitment trees".into());
-    };
-
-    for (i, (round, count, width, folds)) in [
-        (None, 27, 16, 4),
-        (Some(round1), 22, 8, 3),
-        (Some(round2), 18, 8, 3),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let (schedule, tail, wire_size): (&[(usize, usize, usize)], usize, usize) =
+        if cfg!(exit_two_trees) {
+            (&[(27, 32, 5), (18, 16, 4)], 6, 4408)
+        } else {
+            (&[(27, 16, 4), (22, 8, 3), (18, 8, 3)], 5, 3696)
+        };
+    if opening.rounds.len() + 1 != schedule.len() {
+        return Err("wrong number of commitment trees".into());
+    }
+    for (i, &(count, width, folds)) in schedule.iter().enumerate() {
+        let round = i.checked_sub(1).map(|j| &opening.rounds[j]);
         let (ood, sumcheck) = if let Some(round) = round {
             let Some([root]) = round.commitment.as_ref().map(|cap| cap.roots()) else {
                 return Err("unexpected cap layout".into());
@@ -114,7 +113,7 @@ pub(super) fn frame(
         wire.extend(encode(ood));
         wire.extend(encode(sumcheck.polynomial_evaluations.as_flattened()));
 
-        let query = if i == 2 {
+        let query = if i == opening.rounds.len() {
             &opening.final_openings
         } else {
             &opening.rounds[i].openings
@@ -155,15 +154,15 @@ pub(super) fn frame(
         .final_sumcheck
         .as_ref()
         .ok_or("missing final sumcheck")?;
-    if poly.as_slice().len() != 32
-        || last.polynomial_evaluations.len() != 5
+    if poly.as_slice().len() != 1 << tail
+        || last.polynomial_evaluations.len() != tail
         || !last.pow_witnesses.is_empty()
     {
         return Err("unexpected final round layout".into());
     }
     wire.extend(encode(poly.as_slice()));
     wire.extend(encode(last.polynomial_evaluations.as_flattened()));
-    if wire.len() != 3696 {
+    if wire.len() != wire_size {
         return Err(format!("unexpected opening length {}", wire.len()));
     }
 

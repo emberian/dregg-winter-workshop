@@ -3,8 +3,8 @@
 A fresh Chrome wallet received a synthetic ETH deposit and produced complete
 withdrawal calldata in Wasm. A separate local fee payer submitted those
 bytes after Chrome closed and the root changed. The Lean-generated
-vault verified the proof and transferred 739 wei in **7,844,939 gas**
-on Osaka Anvil. The other funded run cost 7,863,129 gas.
+vault verified the proof and transferred 739 wei in **7,807,428 gas**
+on Osaka Anvil. The other run with the same code cost 7,815,676 gas.
 [Receipts](p3-exit.json) include two runs per layout, the ordinary
 graph pins and separate setup costs. These are standalone one-note
 withdrawals. Neither cost divides by users or notes.
@@ -138,7 +138,7 @@ top-level gas residual. GLM returned no report.
 
 ## Two-tree control and the 5M budget
 
-The native-only `--two-trees` experiment uses the same Exit2 gates and
+The native and browser `--two-trees` experiment uses the same Exit2 gates and
 request, with a distinct transcript tag. It folds five variables first,
 reduces the domain by one bit, folds four more and terminates with six.
 The pinned constructor accepted the same 104-bit PCS target with zero
@@ -155,12 +155,14 @@ receiver controls passed.
 | Native proving, one run | 1.19 s | 1.00 s |
 | Native verification, one run | 9.19 ms | 8.62 ms |
 
-The two-tree packet plus 168-byte request cost 1,870,260 gas to send
-to an empty account. Its ordinary intrinsic charge was 760,704 gas.
-A paying verifier would need a new ring advice schedule, the two-tree
-transcript, wider base folding and a larger terminal polynomial.
-Calldata alone cannot establish the total. The host result justifies
-testing the wider fold against the savings in authentication.
+The earlier native data control measured the Postcard packet plus request.
+The updated meter sends exactly the browser decision, including advice.
+The two-tree Chrome run generated and self-checked a 46,047-byte proof
+and emitted 45,848 decision bytes in 1.826 s, with 27.31 MiB of Wasm
+linear memory. Native replay reproduced those bytes. An empty Osaka
+account charged 1,838,780 gas. The ordinary intrinsic component was
+748,112 gas. No EVM verifier accepts this schedule yet. The 104-bit
+constructor input alone does not establish end-to-end security.
 
 I also screened 1,280 raw WHIR geometries across packed and unpacked
 tables, log inverse rates 2–9, first folds 2–6, domain reductions 1
@@ -176,17 +178,97 @@ all the coefficients of the multilinear polynomial are binary. The
 protocol must commit before sampling r and account for both claims
 and their disclosure. This is a proposal only.
 
+## Difference folding
+
+Let w be the multilinear interpolation weights of a row x. For any
+column j the fold equals x[j] + Σ over i ≠ j of w[i]·(x[i] + x[j]).
+The weights sum to one by construction. In characteristic two the
+difference is XOR and commutes with linear basis conversion. No new
+challenge, commitment or proof byte is required.
+
+The [Lean emitter](../../dreggference/lean/Dreggference/Evm/P3NativeFold.lean)
+uses the last symbol as the reference, with the distance to it on the
+stack. This saves one multiplication per row in all three trees. Rate
+5 and 8 random and boundary payment folds matched the independent
+arithmetic evaluator. The funded Exit2 fold fell from 1,057,170 to
+1,015,161 gas. The larger fold module cost 121,158 extra deployment
+gas in the sample. That cost is recovered after three uses at this
+saving. The two later receipts are in `differenceFold`. Their full
+totals also vary with the authenticated paths and calldata contents.
+
+| Funded run | Intrinsic | Outer | Entire opening | Other vault and calls | Total |
+|---|---:|---:|---:|---:|---:|
+| A | 871,364 | 2,569,487 | 4,287,316 | 87,509 | 7,815,676 |
+| B | 866,304 | 2,569,487 | 4,284,253 | 87,384 | 7,807,428 |
+
+## Signed Solana comparison
+
+The [SBF meter](../../dsig-v2/crates/dsig-solana-sbf/bench/p3/src/exit.rs)
+consumes the same public decision bytes. The first two rows use the
+exact funded calldata above. The candidate uses a synthetic fixed
+request with fresh proof randomness. These are separate samples.
+A paired native control on the same request gave the same ranking
+(982,143 vs 1,291,441 CU). All figures use local signed LiteSVM v1
+transactions, stage creation, contiguous writes and rent return.
+The largest signed packet was 4,075 bytes.
+
+| Layout | Decision B | Packets | Total CU | Peak CU | Fees in lamports | Returned rent in lamports |
+|---|---:|---:|---:|---:|---:|---:|
+| Three trees A | 53,552 | 15 | 981,585 | 364,633 | 80,000 | 272,877,280 |
+| Three trees B | 53,232 | 15 | 979,221 | 363,884 | 80,000 | 271,251,680 |
+| Two trees | 45,848 | 13 | 1,290,213 | 685,679 | 70,000 | 233,740,960 |
+
+The [test](../../dreggference/crates/dreggference-sdk/tests/p3_meter.rs)
+checks salted Keccak memberships, row folding, selector coordinates
+and direct evaluation of every final query. A separate preinstalled
+account supplies coins, positions and expected answers. Its creation
+is excluded. Changed roots, rows, salts, terminal coefficients and
+siblings fail. A changed oracle coin fails. Rejecting the last sibling
+rolls back that upload. Changing the request alone still passes all
+isolated tree checks. Full transcript replay, outer constraints, ring switching,
+the remaining WHIR equations, authenticated progress and vault effects
+are outside this meter. These fees cannot be quoted as a SOL exit.
+
+Before sharing base weights, a valid two-tree sample exhausted the
+1.4M CU packet budget when checking everything on the final write.
+The meter now checks each tree as soon as its sibling tape is complete.
+The preceding prefix fails. This needs no extra transaction on these
+samples. A paying program would need to persist completed checks,
+bind them to the same session and derive its own challenges. The
+current stage is disposable and cannot authorize payment.
+
+The SBF kernel shares the weights of all 27 base rows and takes their
+first word as the reference. This saved 51,133 CU on a 16-word first
+tree and 111,575 on a 32-word one in the intermediate comparison. The
+two-tree schedule still doubles base symbols and increases the final
+direct folds from 18 × 31 to 18 × 63. Prefer three trees for now.
+A real Solana statement also needs a full 32-byte destination, a
+lamport range check and program, genesis and pool scope. Keep those
+bindings explicit in the transcript. The ETH request cannot authorize
+a Solana payment.
+
 ## Remaining work
 
-The 5M target requires another 2.85M gas of savings. In the second
-run the opening alone cost 4.33M. Even free outer verification would
-leave about 5.28M including intrinsic gas and vault overhead. The ring
-calls used 1.81M including the low-coordinate calculation, row folding
-1.06M and terminal equations 1.03M. The next experiment should measure
-the cost of committing directly to field words together with the extra
-constraints needed to enforce bit operations. The alternative is to
-share verified opening work across multiple exits while retaining this
-standalone path.
+Run B needs another 2,807,428 gas of savings. Removing the entire
+outer computation would still leave 5,237,941. At the same execution
+cost, the smaller decision saves only 118,192 intrinsic gas. The
+empty-account floor does not bind in the paid run. The ring's
+1,805,010 inclusive gas covers two distinct calls. The short entry
+expands low coordinates for transcript replay. The full entry checks
+the tensor, folded advice and final identity. Deleting either drops
+a required check. GLM suggested inspecting this overlap and pricing
+the ordinary intrinsic delta. Kimi returned no substantive second
+review in this round.
+
+A joint target for both machines is to reduce the cost of checking
+the public wiring and converting between bits and packed field words.
+One experiment is to use the same word-addressed Keccak layout for
+both the outer gate evaluation and the commitment, then charge all
+extra constraints needed to establish individual bit operations. At
+the current prices even a free ring leaves 6,002,418 gas, so that
+experiment must save over 1M elsewhere as well. Compare the complete
+decision, browser memory, signed packet sizes and CU before changing
+the proof profile. Keep a standalone exit independent of aggregation.
 
 This experimental pool supports public deposits and full withdrawals.
 It uses its own note, owner and nullifier rules. It has no private
@@ -208,12 +290,21 @@ Run from the workshop root.
 DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1 python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --settle
 ```
 
-To run the separate native schedule and data-only control.
+To run the two-tree browser and data-only control, then its Solana meter.
 
 ```sh
-python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --two-trees --meter
+work=$(mktemp -d)
+export DSIG_THREADS=2 RAYON_NUM_THREADS=1
+python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --two-trees --meter --out "$work/two"
+export P3_INPUT="$work/meter"
+python3 -B dreggference/scripts/solana_exit_shapes.py "$work/two/browser" "$P3_INPUT"
+(cd dsig-v2/crates/dsig-solana-sbf/bench/p3 && cargo-build-sbf --features rate8 --arch v3 -j2 --sbf-out-dir "$work")
+export P3_METER_SO="$work/p3_meter.so"
+cargo test -j2 --locked -p dreggference-sdk --test p3_meter -- price_exit_sections --ignored --nocapture
 ```
 
+For a funded comparison, point the exporter at the `funded` subdirectory
+of a fresh `--settle --out` run and use a new P3_INPUT directory.
 The optional `--out` takes a new directory for local test artifacts.
 Without `--settle` the command exercises a deterministic test request.
 The separate `--meter` mode measures calldata alone at an empty address.

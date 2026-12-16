@@ -243,3 +243,164 @@ fn price_binary_whir_sections() {
     assert_eq!(spent, 5000 * (combined.packets as u64 + 1));
     eprintln!("combined={combined:?} fees={spent}");
 }
+
+#[test]
+#[ignore = "rate8 P3_METER_SO and P3_INPUT prepared by solana_exit_shapes.py"]
+fn price_exit_sections() {
+    let path = PathBuf::from(std::env::var_os("P3_INPUT").unwrap());
+    let load = |part: &str| std::fs::read(path.join(format!("{part}.bin"))).unwrap();
+    let mut vm = LiteSVM::new();
+    let payer = Keypair::new();
+    let program = Address::new_unique();
+    let key = Address::new_unique();
+    vm.add_program_from_file(program, std::env::var_os("P3_METER_SO").unwrap())
+        .unwrap();
+    vm.airdrop(&payer.pubkey(), 2_000_000_000).unwrap();
+    let reference = load("reference");
+    vm.set_account(
+        key,
+        Account {
+            lamports: vm.minimum_balance_for_rent_exemption(reference.len()),
+            data: reference,
+            owner: program,
+            executable: false,
+            rent_epoch: 0,
+        },
+    )
+    .unwrap();
+    let profile = load("profile");
+    let trees = profile[0];
+    assert!(matches!(trees, 2 | 3) && profile.len() == 5);
+    let proof = load("decision");
+    let scratch = Keypair::new();
+    let address = scratch.pubkey();
+    let size = 36 + proof.len();
+    let rent = vm.minimum_balance_for_rent_exemption(size);
+    let create = dreggference_sdk::scan_slash::ix_create_scan_evidence_account(
+        &program,
+        &payer.pubkey(),
+        &address,
+        rent,
+        size,
+    );
+    let check = |a, b| Instruction {
+        program_id: program,
+        accounts: vec![
+            AccountMeta::new_readonly(address, false),
+            AccountMeta::new_readonly(key, false),
+        ],
+        data: [&[5, trees, a, b][..], &profile[1..]].concat(),
+    };
+    let pair = vec![
+        AccountMeta::new(payer.pubkey(), true),
+        AccountMeta::new(address, false),
+    ];
+    let close = Instruction {
+        program_id: program,
+        accounts: pair.clone(),
+        data: vec![4],
+    };
+    let start = vm.get_balance(&payer.pubkey()).unwrap();
+    let mut combined = Price::default();
+    // Exact end of each path tape in the decision. No extra packets.
+    let mut through = if trees == 2 {
+        24088 + 45 * 64
+    } else {
+        20688 + 67 * 64
+    };
+    let mut boundaries = vec![];
+    for count in profile[1..].chunks_exact(2).take(trees as usize - 1) {
+        through += 32 * u16::from_le_bytes(count.try_into().unwrap()) as usize;
+        boundaries.push(through);
+    }
+    boundaries.push(proof.len());
+    let mut offset = 0usize;
+    while offset < proof.len() {
+        let end = (offset + if offset == 0 { 3700 } else { 3800 }).min(proof.len());
+        let mut ixs = vec![];
+        let mut keys = vec![&payer];
+        if offset == 0 {
+            ixs.push(create.clone());
+            keys.push(&scratch);
+        }
+        ixs.push(Instruction {
+            program_id: program,
+            accounts: pair.clone(),
+            data: [
+                &[2][..],
+                &(offset as u32).to_le_bytes(),
+                &proof[offset..end],
+            ]
+            .concat(),
+        });
+        for (i, &boundary) in boundaries.iter().enumerate() {
+            if offset < boundary && boundary <= end && boundary < proof.len() {
+                let ix = check(i as u8, i as u8 + 1);
+                // The same check must fail before this write.
+                let mut early = vm.clone();
+                Price::default().send(&mut early, &payer, ix.clone(), false);
+                ixs.push(ix);
+            }
+        }
+        if end == proof.len() {
+            let mut trial = vm.clone();
+            let mut diagnostic = Price::default();
+            diagnostic.batch(&mut trial, &keys, &ixs, true);
+            let staged = trial.get_account(&address).unwrap();
+            assert_eq!(&staged.data[36..], proof);
+            for i in 0..trees {
+                let before = diagnostic.cu;
+                diagnostic.send(&mut trial, &payer, check(i, i + 1), true);
+                eprintln!("tree={i} cu={}", diagnostic.cu - before);
+            }
+            let (rows, salts, poly) = if trees == 2 {
+                (10264, 24088, 4816)
+            } else {
+                (9552, 20688, 4920)
+            };
+            for (at, tree) in [
+                (168, 0),
+                (rows, 0),
+                (salts, 0),
+                (poly, trees - 1),
+                (proof.len() - 1, trees - 1),
+            ] {
+                let mut bad = staged.clone();
+                bad.data[36 + at] ^= 1;
+                trial.set_account(address, bad).unwrap();
+                diagnostic.send(&mut trial, &payer, check(tree, tree + 1), false);
+            }
+            // Coverage control. This meter is intentionally blind to the request.
+            let mut changed = staged.clone();
+            changed.data[36] ^= 1;
+            trial.set_account(address, changed).unwrap();
+            for i in 0..trees {
+                diagnostic.send(&mut trial, &payer, check(i, i + 1), true);
+            }
+            // Check the transcript oracle really drives the row fold.
+            trial.set_account(address, staged).unwrap();
+            let mut oracle = trial.get_account(&key).unwrap();
+            oracle.data[11 * 24] ^= 1;
+            trial.set_account(key, oracle).unwrap();
+            diagnostic.send(&mut trial, &payer, check(0, 1), false);
+            // A rejected final check rolls back the same-packet upload.
+            let mut rejected = vm.clone();
+            let mut corrupt = ixs.clone();
+            *corrupt[0].data.last_mut().unwrap() ^= 1;
+            corrupt.push(check(trees - 1, trees));
+            diagnostic.batch(&mut rejected, &keys, &corrupt, false);
+            assert_eq!(rejected.get_account(&address), vm.get_account(&address));
+            ixs.push(check(trees - 1, trees));
+            ixs.push(close.clone());
+        }
+        combined.batch(&mut vm, &keys, &ixs, true);
+        offset = end;
+    }
+    assert_eq!(vm.get_balance(&address).unwrap_or_default(), 0);
+    let spent = start - vm.get_balance(&payer.pubkey()).unwrap();
+    assert_eq!(spent, 5000 * (combined.packets as u64 + 1));
+    eprintln!(
+        "trees={trees} wire={} rent={rent} combined={combined:?} fees={spent}",
+        proof.len()
+    );
+}

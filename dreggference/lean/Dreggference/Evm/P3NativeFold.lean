@@ -108,7 +108,11 @@ private def product (small : Bool) : EvmStmt :=
     let a := if i == 0 then dup 2 else add (dup (i+3)) (32*i)
     seqList [if small then scalar (prep+192*i) else cubic (prep+192*i),
       a,swap 1,dup 2,op 0x51,op 0x18,swap 1,op 0x52]
-  seqList [if small then P3Wide.readK table (dup 2) else P3Wide.readF table (dup 2),
+  -- Interpolation weights sum to one. Use the last symbol as the
+  -- constant term and multiply only the differences. XOR on the wire
+  -- commutes with binary-linear basis conversion.
+  let diff := seqList [dup 2, dup 5, op 1, op 0x35, dup 3, op 0x35, op 0x18]
+  seqList [if small then P3Wide.unpackK table diff else P3Wide.unpackF table diff,
     dup 1,c 1,op 0x1c,dup 1,dup 3,op 0x18,part 2,part 1,part 0]
 
 -- For T² = T + coeff, low = ac, high = bd, mix = (a+b)(c+d).
@@ -125,17 +129,19 @@ private def group (small : Bool) (columns : Nat) : EvmFn :=
     body := seqList [
       -- Reading past the frame clears the accumulators for this tree.
       calldataCopy (c accum) eCalldataSize (eSub (g stop) (c accum)),
-      put base (c wt),
-      whileDo (eLt (g base) (c (wt+32*columns))) (seqList [
-        -- Carry [stop, source, destination] through the hot inner loop.
-        prepare small, g stop, g idx, c accum,
+      put base (c wt), put coin (add (g idx) ((columns-1)*stride)),
+      whileDo (eLt (g base) (c (wt+32*(columns-1)))) (seqList [
+        -- Carry [distance to last symbol, stop, source, destination] through the hot inner loop.
+        prepare small, eSub (g coin) (g idx), g stop, g idx, c accum,
         whileDo (eLt (dup 2) (dup 3)) (seqList [
           product small, c 96, op 1, swap 1, c (columns*stride), op 1, swap 1]),
-        pop, pop, pop,
+        pop, pop, pop, pop,
         inc base 32, inc idx stride]),
       put dst (c accum),
       whileDo (eLt (g dst) (g stop)) (seqList [
-        mstore (g tmp) combine, inc tmp 32, inc dst 96])] }
+        mstore (g tmp) (eXor combine
+          (if small then P3Wide.readK table (g idx) else P3Wide.readF table (g idx))),
+        inc idx (columns*stride), inc tmp 32, inc dst 96])] }
 
 private def process (count offset start output columns : Nat) (small : Bool) : EvmStmt := seqList [
   put src (c (offset*24)), put stop (c (32*columns)), .callFn P3Wide.fns.size,

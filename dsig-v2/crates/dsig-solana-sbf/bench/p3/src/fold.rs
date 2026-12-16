@@ -1,7 +1,7 @@
 //! Differential P3 STIR arithmetic benchmark. Draws, authenticated rows and
 //! reference answers come from the host. No transcript or commitment authority.
 use dsig_solana_wire::{
-    field::{Ext3, GF2_64, PreMulExt3, SlabExt},
+    field::{Ext3, GF2_64, PreMulExt3, PreMulGf64, SlabExt},
     row_tree::suffix::tower_word,
 };
 use pinocchio::{ProgramResult, error::ProgramError};
@@ -55,7 +55,7 @@ static SELECT: [[u64; 64]; 4] = {
 };
 
 #[inline(always)]
-fn point(i: usize) -> u64 {
+pub(super) fn point(i: usize) -> u64 {
     let high = if cfg!(feature = "rate8") {
         SELECT[3][(i >> 18) & 7]
     } else {
@@ -65,12 +65,12 @@ fn point(i: usize) -> u64 {
 }
 
 #[inline(always)]
-fn word(b: &[u8], at: usize) -> u64 {
+pub(super) fn word(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
 
 #[inline(never)]
-fn ext(b: &[u8], at: usize) -> Ext3 {
+pub(super) fn ext(b: &[u8], at: usize) -> Ext3 {
     Ext3([
         tower_word(word(b, at)),
         tower_word(word(b, at + 8)),
@@ -78,22 +78,52 @@ fn ext(b: &[u8], at: usize) -> Ext3 {
     ])
 }
 
+// All rows of the base tree use the same interpolation weights. Expand
+// them once, then multiply base words only. Their sum is one, so omit
+// weight zero by subtracting (XORing) the first word from all others.
 #[inline(never)]
-fn fold(row: &[u8], coins: &[PreMulExt3; 4]) -> Ext3 {
-    let mut v = [Ext3::ZERO; 8];
+fn prepare<const W: usize>(oracle: &[u8], draw: usize, out: &mut [[PreMulGf64; 3]; W]) {
+    let mut weights = [Ext3::ZERO; W];
+    weights[0] = Ext3::ONE;
+    let mut size = 1;
+    while size < W {
+        let coin = PreMulExt3::new(ext(oracle, 24 * (draw + size.ilog2() as usize)));
+        for j in 0..size {
+            weights[size + j] = coin.mul(weights[j]);
+            weights[j] = weights[j] ^ weights[size + j];
+        }
+        size *= 2;
+    }
+    for j in 1..W {
+        out[j] = weights[j].0.map(|a| PreMulGf64::new(GF2_64(a)));
+    }
+}
+
+#[inline(never)]
+pub(super) fn base<const W: usize>(rows: &[u8], oracle: &[u8], draw: usize, out: &mut [Ext3]) {
+    let mut weights = [[PreMulGf64::new(GF2_64(0)); 3]; W];
+    prepare(oracle, draw, &mut weights);
+    for (row, result) in rows.chunks_exact(W * 8).zip(out) {
+        let a = word(row, 0);
+        let mut v = Ext3([tower_word(a), 0, 0]);
+        for (j, w) in weights.iter().enumerate().skip(1) {
+            let b = tower_word(word(row, 8 * j) ^ a);
+            v = v ^ Ext3([w[0].mul_u64(b), w[1].mul_u64(b), w[2].mul_u64(b)]);
+        }
+        *result = v;
+    }
+}
+
+#[inline(never)]
+pub(super) fn fold<const PAIRS: usize>(row: &[u8], coins: &[PreMulExt3]) -> Ext3 {
+    let mut v = [Ext3::ZERO; PAIRS];
     for (i, x) in v.iter_mut().enumerate() {
-        *x = if row.len() == 128 {
-            let a = word(row, 16 * i);
-            let b = word(row, 16 * i + 8);
-            Ext3::from_gf64(GF2_64(tower_word(a))) ^ coins[0].mul_gf64(GF2_64(tower_word(a ^ b)))
-        } else {
-            let a = ext(row, 48 * i);
-            let b = ext(row, 48 * i + 24);
-            a ^ coins[0].mul(a ^ b)
-        };
+        let a = ext(row, 48 * i);
+        let b = ext(row, 48 * i + 24);
+        *x = a ^ coins[0].mul(a ^ b);
     }
     for (pass, coin) in coins[1..].iter().enumerate() {
-        for j in 0..4 >> pass {
+        for j in 0..(PAIRS / 2) >> pass {
             let a = v[2 * j];
             v[j] = a ^ coin.mul(a ^ v[2 * j + 1]);
         }
@@ -104,12 +134,15 @@ fn fold(row: &[u8], coins: &[PreMulExt3; 4]) -> Ext3 {
 // Final statement uses monomial coefficients, not the interpolation rule
 // above. Both presets use at most 18 address bits in the final tree.
 #[inline(never)]
-fn evaluate(coeffs: &[Ext3; 32], idx: usize) -> Result<Ext3, ProgramError> {
+pub(super) fn evaluate<const N: usize>(
+    coeffs: &[Ext3; N],
+    idx: usize,
+) -> Result<Ext3, ProgramError> {
     let mut v = *coeffs;
-    for pass in 0..5 {
+    for pass in 0..N.ilog2() {
         let x = tower_word(point(idx >> pass));
         let twiddle = u32::try_from(x).map_err(|_| ProgramError::InvalidAccountData)?;
-        for i in 0..16 >> pass {
+        for i in 0..(N / 2) >> pass {
             v[i] = v[2 * i] ^ v[2 * i + 1].mul_twiddle(twiddle);
         }
     }
@@ -139,7 +172,16 @@ pub fn run(ix: &[u8], account: &[u8], staged: Option<(&[u8], &[u8])>) -> Program
     }
     let (leaves, polynomial) = staged.unwrap_or((&account[rows..], &account[FINAL..]));
     let draw = 11 + 6 * tree as usize;
-    let coins = core::array::from_fn(|i| PreMulExt3::new(ext(account, (draw + i) * 24)));
+    let mut bases = [Ext3::ZERO; N0];
+    if tree == 0 {
+        base::<16>(
+            &leaves[start * width..end * width],
+            account,
+            draw,
+            &mut bases[start..end],
+        );
+    }
+    let coins: [_; 4] = core::array::from_fn(|i| PreMulExt3::new(ext(account, (draw + i) * 24)));
     let mut coeffs = [Ext3::ZERO; 32];
     if tree == 2 {
         for (i, x) in coeffs.iter_mut().enumerate() {
@@ -154,7 +196,11 @@ pub fn run(ix: &[u8], account: &[u8], staged: Option<(&[u8], &[u8])>) -> Program
             return Err(ProgramError::InvalidAccountData);
         }
         let start = i * width;
-        let value = fold(&leaves[start..start + width], &coins);
+        let value = if tree == 0 {
+            bases[i]
+        } else {
+            fold::<8>(&leaves[start..start + width], &coins)
+        };
         if value != ext(account, FOLDS + q * 24) {
             return Err(ProgramError::Custom(1));
         }
@@ -174,6 +220,34 @@ pub fn run(ix: &[u8], account: &[u8], staged: Option<(&[u8], &[u8])>) -> Program
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpolation_selects_each_column_and_preserves_constants() {
+        fn check<const W: usize>() {
+            let mut rows = [0u8; 512];
+            let mut draws = [0u8; 120];
+            let mut answers = [Ext3::ZERO; 2];
+            for i in 0..W {
+                rows[8 * i] = i as u8;
+                rows[8 * (W + i)] = 73;
+            }
+            for index in 0..W {
+                for j in 0..W.ilog2() as usize {
+                    draws[j * 24] = ((index >> j) & 1) as u8;
+                }
+                base::<W>(&rows[..16 * W], &draws, 0, &mut answers);
+                assert_eq!(
+                    answers,
+                    [
+                        Ext3([tower_word(index as u64), 0, 0]),
+                        Ext3([tower_word(73), 0, 0])
+                    ]
+                );
+            }
+        }
+        check::<16>();
+        check::<32>();
+    }
 
     #[test]
     fn final_twiddles_fit_after_basis_conversion_and_run() {
@@ -202,6 +276,9 @@ mod tests {
         account[points + 32..points + 40].copy_from_slice(&value);
         assert_eq!(run(&[2, 0, 1], &account, None), Ok(()));
         account[FINAL + 24] ^= 1;
-        assert_eq!(run(&[2, 0, 1], &account, None), Err(ProgramError::Custom(3)));
+        assert_eq!(
+            run(&[2, 0, 1], &account, None),
+            Err(ProgramError::Custom(3))
+        );
     }
 }
