@@ -51,10 +51,34 @@ cyclic goal premise and a broken conversion ending at the right goal.
 Running `ZkLeanUpgradeEmit.lean` also checks `statementOk`, rejects four
 forged upgrades and writes the circuits, programs and witnesses.
 
-The regenerated public words of all three examples, the strong floor
-interface and the default example witness matched the checked-in Rust
-fixtures byte for byte. The new private upgrade witnesses were generated
-in a temporary directory. This change does not replace the Rust fixtures
-or benchmark proof generation. A smaller declared circuit for the reference
-case changes its shape, which a verifier must account for when selecting
-a circuit.
+The three generated private upgrade witnesses now ship in
+[`panzk-zkvm/artifacts`](../../panzk/crates/panzk-zkvm/artifacts). The
+compiler check regenerates them in a temporary directory and compares
+all three witnesses, public statements and both interfaces byte for
+byte. It never edits the receiver's pins. The default witness stayed
+unchanged. The Rust floor test can be run independently.
+
+```sh
+DSIG_THREADS=2 cargo test --offline --locked -j2 -p panzk-zkvm --features full --test zklean_floor_upgrade zklean_upgrade_gate_trace_satisfies_pinned_circuit -- --exact
+```
+
+### Rust consumer measurements
+
+Both original and regenerated witnesses executed against the pinned
+floor and produced the same goal for each code. The strong floor
+refused the weak statement. The weak fixture still executes against
+its own deliberately weaker policy. The test also refuses mismatched
+reflection and modified witnesses.
+
+| Case | Live SemVM region words | Arena words | Hash operations |
+|---|---:|---:|---:|
+| Reference | 7,105,524 → 6,223,409 | 182,180 → 156,956 | 4,927 → 4,394 |
+| Upgrade | 8,465,172 → 7,459,549 | 218,396 → 188,392 | 5,734 → 5,202 |
+
+The [witness budget](../../panzk/crates/panzk-zkvm/examples/witness_budget.rs)
+counts live region words as the sum of each region width times its
+activation count. The SemVM automatic lane exponents stayed the same
+for each statement. Both use the same fixed privacy envelope as before.
+The 43.7% change above concerns the direct Slab layout for the reference
+case. Complete proof time and bytes need a separate comparison under
+the same receiver policy.

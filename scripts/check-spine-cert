@@ -41,3 +41,18 @@ with tempfile.TemporaryDirectory(prefix="spine-cert-") as tmp:
         lean("tests/SharedCert.lean")
         lean("-o", Path(tmp) / "ZkLeanUpgradeEmit.olean", "ZkLeanUpgradeEmit.lean")
         lean("tests/SpineReuse.lean")
+        # The Rust floor consumes private witnesses directly. Check all
+        # three as well as the independently pinned public interface.
+        emitted = Path(tmp) / "exports"
+        emitted.mkdir()
+        lean("--run", "ZkLeanUpgradeEmit.lean", str(emitted))
+        artifacts = ROOT.parent / "crates/panzk-zkvm/artifacts"
+        for stem in ("zklean_upgrade", "zklean_upgrade_floorref", "zklean_upgrade_weak"):
+            for suffix in (".zlpub", ".zlwit"):
+                name = stem + suffix
+                if (emitted / name).read_bytes() != (artifacts / name).read_bytes():
+                    raise SystemExit(f"Lean export disagrees with {artifacts / name}")
+        for name in ("zklean_floor.zlface", "zklean_floor_weak.zlface"):
+            if (emitted / name).read_bytes() != (artifacts / name).read_bytes():
+                raise SystemExit(f"Floor interface changed in {name}")
+        print("All three Lean witnesses and their public interfaces match the Rust fixtures.")
