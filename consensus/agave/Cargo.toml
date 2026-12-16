@@ -1,0 +1,19 @@
+[package]
+name = "frozen-cert"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Research binary only. Keep the unstable native client out of the relay.
+[workspace]
+
+[dependencies]
+agave-bls-cert-verify = { version = "=4.5.0", features = ["agave-unstable-api"] }
+agave-votor-messages = { version = "=4.5.0", features = ["agave-unstable-api"] }
+hex = "0.4"
+solana-bls-signatures = "=4.0.2"
+solana-hash = "=4.7.0"
+
+[profile.dev]
+debug = 0
+incremental = false
