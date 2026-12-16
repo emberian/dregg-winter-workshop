@@ -39,12 +39,16 @@ def summary(path):
     require(float(run[2]) > 0, "comparison ran without audit")
     require("Exit status: 0" in text, "process failed")
     result["max_rss_kib"] = int(match(r"Maximum resident set size \(kbytes\): (\d+)", text)[1])
+    solo = path.name in ("buyer.log","mixer.log")
     passes = re.findall(r"^pass t=(\d+) (.*)$", text, re.M)
-    require([int(t) for t, _ in passes] == [0, 5, 6, 7, 8], "wrong prefill or decode positions")
+    if not solo:
+        require([int(t) for t, _ in passes] == [0, 5, 6, 7, 8], "wrong prefill or decode positions")
     driver = re.findall(r"^driver projections=(\d+) rows=(\d+) rpc=([.0-9]+) audit=([.0-9]+)", text, re.M)
     require([(int(n), int(r)) for n, r, _, _ in driver] ==
             [(256 * (j + 1), r) for j, r in enumerate([5, 1, 1, 1, 1])], "wrong matrix count")
     control = [float(m[1]) if (m := re.search(r"control=([.0-9]+)", line)) else 0 for _, line in passes]
+    if solo:
+        control = [0.] * 5
     inc = []
     rpc = []
     prior = (0, 0)
@@ -58,6 +62,18 @@ def summary(path):
         step_s_net=inc, projection_pipe_s_net=rpc, median_decode_s_net=median(inc[1:]),
         generation_s_net=round(float(run[1]) - float(run[2]) - control[-1], 5),
     )
+    if solo:
+        setup = match(r"buyer prep=(\[.*?\]) ready=([.0-9]+)", text)
+        count, sent, received, local = match(
+            r"verified scan calls=(\d+) sent=(\d+) received=(\d+) mixer_local=(true|false)",
+            text).groups()
+        mixer = path.name == "mixer.log"
+        require((int(count), local == "true") == ((960 if mixer else 1280), mixer),
+                "unexpected placement")
+        require("worker namespace denied 258 private paths" in text, "no sandbox")
+        result.update(setup_s=json.loads(setup[1]), ready_s=float(setup[2]),
+                      remote_calls=int(count), sent_B=int(sent), received_B=int(received))
+        return result
     last = passes[-1][1]
     if path.name == "stock.log":
         require("stock depleted" in text, "unconsumed masks")
@@ -77,7 +93,9 @@ def summary(path):
             result["model_load_and_records_s"] = list(map(float, match(
                 r"load 256 model=([.0-9]+) records=([.0-9]+)", text).groups()))
             result["worker_tables_bytes"] = int(match(r"worker weights\+masks=(\d+)", text)[1])
-            result["worker_scan_incl_controls_s"] = float(match(r"worker calls=1537 scan\+add=([.0-9]+)", text)[1])
+            if "buyer completed worker calls=1537" not in text:
+                # Old fixture only. New workers cannot write into buyer logs.
+                result["worker_scan_incl_controls_s"] = float(match(r"worker calls=1537 scan\+add=([.0-9]+)", text)[1])
             result["client_init_s"] = float(match(r"buyer_sessions=([.0-9]+)", text)[1])
             result["setup_mask_bytes"] = int(match(r"worker_mask_bytes=(\d+)", text)[1])
             result["ciphertext_pipe_incl_controls"] = list(map(int, match(
@@ -148,7 +166,7 @@ def collect(dirs):
         else:
             results["reference"] = ref
         found = False
-        for arm in ["epoch", "r1", "stock"]:
+        for arm in ["epoch", "r1", "stock","buyer","mixer"]:
             path = d / f"{arm}.log"
             if not path.exists():
                 continue
@@ -173,6 +191,9 @@ def collect(dirs):
                             r"Matched (\d+) public coefficients and 256 layer descriptors",
                             (d / "same.log").read_text())[1])
             results[name] = res
+        if (d / "inventory-check.log").exists():
+            t = match(r"PASS offline inventory matrices=256 slots=2304 bytes=280756224 honest_check_s=([.0-9]+) rejects=256 wall_with_load_and_negatives_s=([.0-9]+)", (d / "inventory-check.log").read_text())
+            results["inventory"] = dict(check_s=float(t[1]), total_s=float(t[2]), reject_count=256)
         if (d / "gpu-full.log").exists():
             require("gpu_rebuild" not in results, "duplicate GPU control")
             results["gpu_rebuild"] = rebuild(d)

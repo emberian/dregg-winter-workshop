@@ -6,6 +6,8 @@ An untrusted worker can compile each public matrix before there is a buyer. Afte
 
 The first full experiment used two independent keys, a worker child process, a five-position prefill and four dependent decode passes. All **1,280 projection calls** agreed bit for bit with the local quantized engine. A separate local run, the Vulkan R1 control and the optional supplier experiment gave exactly the same activation and logit transcript. The [numbers](epoch27.json) include setup, work left online and controls.
 
+See [the service experiments](epoch27-service.md) for buyer-only masks, local placement, whole-model speculative decoding, numerical fidelity, recovery, transport and pricing.
+
 ## What the buyer waits for
 
 | Matched nine-position workload | First step, 5 prompt rows | Median of next 4 decode steps | Generation after preparation | Measured job wall time including audit |
@@ -15,7 +17,7 @@ The first full experiment used two independent keys, a worker child process, a f
 | Optimized BSGS, sandboxed | **6.75 s** | **1.13 s** | **12.68 s** | **1,266.59 s** |
 | Two suppliers, different trust assumption | 6.85 s | 1.61 s | 14.76 s | 183.96 s |
 
-The optimized job has the fastest prepared decode in these runs. R1 still completed the cold job sooner. A recurring buyer benefits only if it can retain private verifier material and the worker can keep or distribute public tables. The nine-row job does not repay cold compilation.
+The optimized job has the fastest prepared decode among the four arms in this table. R1 still completed the cold job sooner. A recurring buyer benefits only if it can retain private verifier material and the worker can keep or distribute public tables. The nine-row job does not repay cold compilation.
 
 The first three timing columns subtract separately timed local audits and alternate-key controls from the live run. Generation also includes transcript bookkeeping and sampling. The last column sums the timed preparation and timed driver processes, including load, audit and extra controls. It excludes separate test jobs such as comparing the two public inventories, external checksum checks, compilation of binaries and the reference process. The raw optimized generation took 37.717 s including 17.336 s of local audit and 7.704 s of alternate-key control. No WAN round trips are included. These measurements should not be read as an isolated speedup over native inference. The local dev-profile oracle ran under concurrent load.
 
