@@ -10,7 +10,51 @@ use dreggference_wire::{
     pool_spend::quad_path_root,
 };
 use dsig_solana_wire::wire::{VK_DIGEST, VK_HEADER_BYTES, VK_MAGIC, VK_PHASE};
-use solana_signer::Signer;
+use solana_signature::Signature;
+use solana_signer::{Signer, SignerError};
+use std::cell::OnceCell;
+
+// A generic RPC send can obtain another blockhash if no status appears
+// before expiry. A deposit using that hash would be a second debit.
+// Allow only the first signed message and retain its lookup ID before
+// returning the signature to the broadcaster.
+struct OneDeposit<'a> {
+    key: &'a dyn Signer,
+    dir: &'a Path,
+    issued: OnceCell<(Vec<u8>, Signature)>,
+}
+
+impl Signer for OneDeposit<'_> {
+    fn try_pubkey(&self) -> std::result::Result<Address, SignerError> {
+        self.key.try_pubkey()
+    }
+    fn is_interactive(&self) -> bool {
+        self.key.is_interactive()
+    }
+    fn try_sign_message(&self, message: &[u8]) -> std::result::Result<Signature, SignerError> {
+        if let Some((first, signature)) = self.issued.get() {
+            if first == message {
+                return Ok(*signature);
+            }
+            return Err(SignerError::Custom(
+                "deposit already authorized. Reconcile deposit.signature before any new order"
+                    .into(),
+            ));
+        }
+        let signature = self.key.try_sign_message(message)?;
+        save(
+            self.dir,
+            "deposit.signature",
+            signature.to_string().as_bytes(),
+            false,
+        )
+        .map_err(|_| SignerError::Custom("cannot persist deposit ID".into()))?;
+        self.issued
+            .set((message.to_vec(), signature))
+            .map_err(|_| SignerError::Custom("duplicate deposit authorization".into()))?;
+        Ok(signature)
+    }
+}
 
 pub(super) fn state(pool: &FundingPool, rpc: &mut RpcChainClient) -> Result<Pool5State<Vec<u8>>> {
     let (pk, bump) = pool5_pda(&pool.program, &pool.pool_id);
@@ -150,17 +194,23 @@ pub(super) fn fund(
     )?;
     save(dir, "slot", &slot.to_le_bytes(), false)?;
     rpc.set_compute_unit_price(None);
-    let receipt = rpc.send_and_confirm(&[ix], &payer, &[&payer])?;
+    let once = OneDeposit {
+        key: &payer,
+        dir,
+        issued: OnceCell::new(),
+    };
+    let receipt = rpc.send_and_confirm(&[ix], &once, &[&once])?;
+    if once
+        .issued
+        .get()
+        .is_none_or(|(_, sig)| sig.to_string() != receipt.signature)
+    {
+        return Err("deposit signature mismatch. Retain the original order".into());
+    }
     eprintln!(
         "Devnet deposit {} at slot {}, {} lamports reserved through slot {}",
         receipt.signature, receipt.slot, amount, terms.expiry_slot
     );
-    save(
-        dir,
-        "deposit.signature",
-        receipt.signature.as_bytes(),
-        false,
-    )?;
     let after = state(pool, rpc)?;
     if !after.is_known_root(&quad_path_root(&grant.request.commitment.0, &grant.path())) {
         // A concurrent append may have beaten our transaction. For the last
@@ -218,4 +268,36 @@ fn frontier_matches_tree_through_quad_boundaries() {
             assert_eq!(after.siblings[lvl].map(|w| w.0), step.siblings);
         }
     }
+}
+
+#[test]
+fn deposit_retries_cannot_authorize_another_blockhash() {
+    // Inert stand-in for the local signer. No keys or network calls.
+    struct Stub;
+    impl Signer for Stub {
+        fn try_pubkey(&self) -> std::result::Result<Address, SignerError> {
+            Ok(Address::from([9; 32]))
+        }
+        fn is_interactive(&self) -> bool {
+            false
+        }
+        fn try_sign_message(&self, _: &[u8]) -> std::result::Result<Signature, SignerError> {
+            Ok(Signature::from([42; 64]))
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let payer = || OneDeposit {
+        key: &Stub,
+        dir: tmp.path(),
+        issued: OnceCell::new(),
+    };
+    let first = payer();
+    let sig = first.try_sign_message(b"one").unwrap();
+    assert_eq!(
+        fs::read_to_string(tmp.path().join("deposit.signature")).unwrap(),
+        sig.to_string()
+    );
+    assert_eq!(first.try_sign_message(b"one").unwrap(), sig);
+    assert!(first.try_sign_message(b"two").is_err());
+    assert!(payer().try_sign_message(b"two").is_err());
 }

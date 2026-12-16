@@ -628,10 +628,16 @@ fn headers(
 }
 
 fn broadcast(rpc: &RpcChainClient, p: &Packet) -> Result<Progress, ChainError> {
-    let received = rpc.rpc_call(
+    let received = match rpc.rpc_call(
         "sendTransaction",
         json!([p.bytes,{"encoding":"base64","preflightCommitment":"confirmed","maxRetries":0}]),
-    )?;
+    ) {
+        // An earlier broadcast of these exact journal bytes may have landed
+        // while the status RPC was still behind. Keep the existing ticket.
+        // Only reconcile() can advance it after checking this signature.
+        Err(ChainError::AlreadyProcessed) => return Ok(Progress::Pending(p.signature.clone())),
+        result => result?,
+    };
     if received.as_str() != Some(p.signature.as_str()) {
         return Err(bad("unexpected submission signature"));
     }

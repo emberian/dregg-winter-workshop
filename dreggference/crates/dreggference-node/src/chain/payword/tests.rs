@@ -50,7 +50,12 @@ fn mock_delivery(
                 result
             };
             calls.push(req["params"].clone());
-            let body = json!({"jsonrpc":"2.0","id":1,"result":result}).to_string();
+            let body = if let Some(error) = result.get("mock_error") {
+                json!({"jsonrpc":"2.0","id":1,"error":error})
+            } else {
+                json!({"jsonrpc":"2.0","id":1,"result":result})
+            }
+            .to_string();
             write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
         }
         calls
@@ -804,4 +809,76 @@ fn malformed_validity_is_an_error_without_spending_or_releasing_the_ticket() {
         assert_eq!(std::fs::read(&path).unwrap(), original);
         server.join().unwrap();
     }
+}
+
+#[test]
+fn already_processed_replay_reconciles_the_same_ticket() {
+    let (job, _, _) = fixture();
+    let payer = Address::from([1; 32]);
+    for kind in [Kind::Crank, Kind::Consume] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("book");
+        SponsorBook::create(&path, payer, 10_000).unwrap();
+        let mut j = Journal::open(&path, payer, &job, "a".into(), false).unwrap();
+        j.prepare(packet(kind, 0)).unwrap();
+        let mut script = vec![
+            status(Value::Null),
+            ("isBlockhashValid", json!({"value":true})),
+            (
+                "sendTransaction",
+                json!({"mock_error": {
+                    "code":-32002, "data":{"err":"AlreadyProcessed"},
+                    "message":"Transaction simulation failed: This transaction has already been processed"
+                }}),
+            ),
+            status(json!({"confirmationStatus":"confirmed","slot":3,"err":null})),
+        ];
+        if kind == Kind::Consume {
+            script.push(bank(3, json!([marker(&job, 3)])));
+        }
+        let (rpc, server) = mock(script);
+        assert_eq!(
+            reconcile(&rpc, &job, &mut j, false, true).unwrap(),
+            Progress::Pending("sig-0".into())
+        );
+        let book = SponsorBook::read(&path).unwrap();
+        assert_eq!((book.committed(), book.unresolved()), (5000, 1));
+        assert!(j.state().settled.is_none());
+        drop(j);
+        let mut restored = Journal::open(&path, payer, &job, "a".into(), false).unwrap();
+        let progress = reconcile(&rpc, &job, &mut restored, false, true).unwrap();
+        assert_eq!(
+            progress,
+            if kind == Kind::Consume {
+                Progress::Confirmed {
+                    signature: "sig-0".into(),
+                    slot: 3,
+                }
+            } else {
+                Progress::Advanced(1)
+            }
+        );
+        let book = SponsorBook::read(&path).unwrap();
+        assert_eq!((book.committed(), book.unresolved()), (5000, 0));
+        let calls = server.join().unwrap();
+        assert_eq!(calls[0], calls[3]);
+    }
+}
+
+#[test]
+fn unrelated_preflight_errors_never_count_as_already_processed() {
+    let message = "Transaction simulation failed: This transaction has already been processed";
+    assert!(already_processed(&json!({"code":-32002,"message":message})));
+    assert!(transient_rpc_error(&json!({"code":-32016})));
+    assert!(transient_rpc_error(&json!({"code":-32429})));
+    let err = json!({"code":-32002, "message":message,
+        "data":{"err":{"InstructionError":[0, {"Custom":429}]}, "logs":["AlreadyProcessed"]}});
+    assert!(!already_processed(&err));
+    assert!(!transient_rpc_error(&err));
+    let (rpc, server) = mock(vec![("sendTransaction", json!({"mock_error":err}))]);
+    assert!(matches!(
+        broadcast(&rpc, &packet(Kind::Crank, 0)),
+        Err(ChainError::Rpc(_))
+    ));
+    server.join().unwrap();
 }
