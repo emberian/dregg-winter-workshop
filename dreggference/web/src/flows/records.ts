@@ -10,7 +10,7 @@ import { SAMPLE } from "../coreceipt";
 export const number = (n: number) => n.toLocaleString("en-US");
 export const swap: Flow = {
   id: "swap",
-  title: "Shielded swap",
+  title: "Public AMM swap",
   platform: "Solana Devnet",
   method: "Proof replay",
   chapter: [8.4, "sec-exchange"],

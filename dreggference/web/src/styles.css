@@ -385,3 +385,10 @@
   }
 }
 @keyframes wallet-spin { to { transform: rotate(360deg); } }
+
+#account-view .swap-visibility {
+  background:var(--soft);border:1px solid var(--rule);border-left:3px solid var(--tangerine);
+  border-radius:5px;padding:12px 14px;display:grid;gap:5px;font-size:13px;line-height:1.48;
+}
+#account-view .swap-visibility p {margin:0;color:var(--muted)}
+#account-view .swap-visibility a {justify-self:start;font-weight:550}
