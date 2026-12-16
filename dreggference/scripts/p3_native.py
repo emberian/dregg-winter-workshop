@@ -49,7 +49,10 @@ if __name__ == "__main__":
     ap.add_argument(
         "--salted", action="store_true", help="isolated S03 salted delivery profile"
     )
+    ap.add_argument("--split", action="store_true", help="Use three independent output recipients")
     args = ap.parse_args()
+    if args.split and (not args.salted or args.batch):
+        ap.error("--split requires direct --salted delivery")
     if args.salted and (not args.delivery or args.export_public):
         ap.error("--salted requires --delivery, without packet export")
     if args.delivery and (
@@ -129,6 +132,7 @@ if __name__ == "__main__":
                     P3_NATIVE_WASM=str(args.wasm.resolve()),
                     P3_NATIVE_INIT=str(target),
                 )
+                env["P3_SPLIT"] = "1" if args.split else "0"
                 env["P3_NATIVE_FORMAT"] = "DWWP3S03" if args.salted else "DWWP3N01"
                 env.pop("P3_NATIVE_PUBLIC", None)
                 if args.batch:

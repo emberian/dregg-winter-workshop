@@ -7,6 +7,7 @@ import { createServer } from "vite";
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
 const { runs } = require("../../../docs/notes/p3-joint-delivery.json");
+const salted = require("../../../docs/notes/p3-salted-joint.json");
 const file = process.argv[2];
 const num = (n) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
 const wei = (gas) => BigInt(gas) * 758_122_594n;
@@ -48,10 +49,12 @@ try {
     assert.ok(await get("next").isHidden());
   };
 
-  for (const width of [16, 8]) {
-    if (width === 8) await page.click('#runs a[href$="/group-8"]');
-    await page.waitForSelector('#runs a[href$="/group-' + width + '"][aria-current]');
-    const { phases, result } = runs.find((r) => r.result.width === width);
+  for (const {phases, result} of [...runs, ...salted.runs]) {
+    const {width} = result;
+    const id = (result.salted ? "salted-" : "group-") + width;
+    const link = '#runs a[href$="/' + id + '"]';
+    await page.click(link);
+    await page.waitForSelector(link + '[aria-current]');
     const cap = result.caps ?? {
       certificate: 10_000_000,
       row: 9_000_000,
@@ -76,6 +79,10 @@ try {
       assert.equal(await funds.inputValue(), String(wei(p.total)));
       await includes("quote", num(full - wei(p.total)) + " wei");
       await funds.fill(String(full - 1n));
+      await includes("quote", "short by 1 wei");
+      await scenario.selectOption("direct");
+      assert.equal(await funds.inputValue(), String(full - 1n));
+      await scenario.selectOption("stale");
       await includes("quote", "short by 1 wei");
       await funds.fill("-1");
       assert.equal(await get("quote").getAttribute("data-status"), "error");
@@ -122,6 +129,12 @@ try {
       await includes("gas", num(p.controlTotal / width));
       await get("finish").click();
       await complete(width, p.controlTotal);
+      assert.equal(await get("withdraw").isHidden(), p.exit);
+      if (!p.exit) {
+        await get("withdraw").click();
+        assert.equal(await pane.locator("[name=phase]").inputValue(), "exit");
+        await includes("progress", "0 of " + width + " settled");
+      }
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
   }

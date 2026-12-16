@@ -95,9 +95,13 @@ private def slot (i : Nat) : Expr := fun h => dup (h-i)
 private def add (a b : Expr) : Expr := fun h => eXor (a (h+1)) (b h)
 private def prod (a b : Expr) : Expr := fun h =>
   eMulMod (a (h+2)) (b (h+1)) (slot 1 h)
-private def parity (a : Expr) (i : Nat) : Expr := fun h =>
-  let t := eAnd (a (h+1)) (slot 0 h)
-  if i == 0 then t else eShl t (c i)
+-- Stack suffix d0,d1,d2,q01,q02,q12. Consume each product at its
+-- last use. The low and middle coefficients share d0 XOR q12.
+-- maskDepth counts from q12 through the byte mask, inclusive.
+def reduceCubic (maskDepth : Nat) : List EvmStmt :=
+  [dup 6,op 0x18,op 0x91,dup 3,op 0x18,dup maskDepth,op 0x16,c 2,op 0x1b,
+   op 0x90,dup 6,op 0x18,dup 5,op 0x18,dup maskDepth,op 0x16,c 4,op 0x1b,op 0x18,
+   op 0x92,op 0x18,op 0x18,dup (maskDepth-3),op 0x16,op 0x18]
 
 private def cubic (side : Nat) : EvmStmt :=
   let planes := [0,32].flatMap fun p =>
@@ -109,21 +113,25 @@ private def cubic (side : Nat) : EvmStmt :=
       dup (5+p/32*3),op 0x16]
   let r (i : Nat) := slot (i+2)
   let cross (i j : Nat) := prod (add (r i) (r j)) (add (r (i+3)) (r (j+3)))
-  let v := add (r 6) (r 11)
-  let lo := parity (add v (add (r 7) (r 8))) 0
-  let mid := parity (add v (r 9)) 2
-  let hi := parity (add (r 6) (add (r 7) (r 10))) 4
   seqList ([c mask,c modulus] ++ planes ++ [
     prod (r 0) (r 3) 8, prod (r 1) (r 4) 9, prod (r 2) (r 5) 10,
-    cross 0 1 11, cross 0 2 12, cross 1 2 13,
-    lo 14,mid 15,op 0x18,hi 15,op 0x18,op 0x9d] ++ List.replicate 14 (op 0x50))
+    cross 0 1 11, cross 0 2 12, cross 1 2 13] ++
+    reduceCubic 14 ++ [op 0x98] ++ List.replicate 9 (op 0x50))
+
+-- Multiply every bit plane independently by X^25. The overflow is
+-- at most degree 24, so X^32 = X^7 + X^3 + X^2 + 1 needs one reduction.
+-- Each byte is one degree. XOR keeps adjoining planes independent.
+def byCoeff (x : EvmStmt) : EvmStmt := seqList [
+  x, dup 1, c 200, op 0x1b, op 0x90, c 56, op 0x1c,
+  dup 1, c 56, op 0x1b, dup 2, c 24, op 0x1b, op 0x18,
+  dup 2, c 16, op 0x1b, op 0x18, op 0x18, op 0x18]
 
 private def productFn : EvmFn :=
-  let high (i : Nat) : Expr := fun h => eShl (f (limb (slot 1 (h+4)) i) (c coeff)) (c i)
-  let lo := add (slot 0) (add (high 0) (add (high 2) (high 4)))
-  let hi : Expr := fun h => eShl (add (slot 0) (slot 2) h) (c 1)
   {name := "_wideProduct",body := seqList [
-    cubic 0,cubic 1,cubic 2,put 64 (add lo hi 3),op 0x50,op 0x50,op 0x50]}
+    cubic 0,cubic 1,cubic 2,
+    -- low, high, mix → low XOR coeff·high XOR ((low XOR mix) << 1)
+    dup 3,op 0x18,c 1,op 0x1b,op 0x90,byCoeff .skip,
+    op 0x18,op 0x18,c 64,op 0x52]}
 
 private def pairSquare (j : Nat) : EvmStmt :=
   let lo := limb (ld 0) j

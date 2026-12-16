@@ -91,14 +91,7 @@ private def cubic (p : Nat) : EvmStmt :=
     dup 4,c 2,op 0x1c,dup 4,op 0x16,
     dup 5,c 4,op 0x1c,dup 5,op 0x16,
     term p 0 (reg 3) 6,term p 1 (reg 4) 7,term p 2 (reg 5) 8,
-    cross 0 1 3 9,cross 0 2 4 10,cross 1 2 5 11,
-    -- Stack suffix [d0,d1,d2,q01,q02,q12]. Consume products at their
-    -- last use. r = d0 + q12 is shared by the low and middle limbs.
-    dup 6,op 0x18,swap 2,dup 3,op 0x18,dup 11,op 0x16,c 2,op 0x1b,
-    -- [d0,d1,d2,r,q02,mid]
-    swap 1,dup 6,op 0x18,dup 5,op 0x18,dup 11,op 0x16,c 4,op 0x1b,op 0x18,
-    -- [d0,d1,d2,r,mid+hi]
-    swap 3,op 0x18,op 0x18,dup 8,op 0x16,op 0x18,swap 7] ++ List.replicate 7 pop)
+    cross 0 1 3 9,cross 0 2 4 10,cross 1 2 5 11] ++ P3Wide.reduceCubic 11 ++ [swap 7] ++ List.replicate 7 pop)
 
 private def scalar (p : Nat) : EvmStmt :=
   let a := reg 3
@@ -124,8 +117,7 @@ private def combine : EvmStmt :=
   let low := eMload (g dst)
   let high := eMload (add (g dst) 32)
   let mix := eMload (add (g dst) 64)
-  let t := fun j => eShl (P3Wide.f (P3Wide.limb high j) (c P3Wide.coeff)) (c j)
-  eXor (eXor low (eXor (t 0) (eXor (t 2) (t 4)))) (eShl (eXor low mix) (c 1))
+  eXor (eXor low (P3Wide.byCoeff high)) (eShl (eXor low mix) (c 1))
 
 private def group (small : Bool) : EvmFn :=
   let stride := if small then 8 else 24
