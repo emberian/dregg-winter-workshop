@@ -12,6 +12,7 @@ import {
   unpackFields,
 } from "./encoding";
 import { type VaultExports, type VaultFamily, callVault, simd128Active } from "./vault-abi";
+import { checkSwapMemos, pool5JoinSplitMemoHash } from "./pool5-discovery";
 import type { JoinSplitPlacement, LeafTree } from "./sync";
 import type { VaultWorkerRequest, VaultWorkerResponse, VaultWorkerStats } from "./vault-mt.worker";
 
@@ -721,10 +722,52 @@ export class VaultWasm {
   async sealJoinSplitMemo(
     recipient: WalletDescriptor, scope: Uint8Array, outputs: [Uint8Array, Uint8Array], tree: LeafTree, slot: 0 | 1,
   ): Promise<Uint8Array> {
-    return this.call("dw_seal_joinsplit_memo", [
-      recipient.ek1024, recipient.dirId, scope, ...outputs,
-      new Uint8Array([tree === "pool5_l1" ? 0 : 1, slot]), randomBytes(32),
-    ]);
+    const seed = randomBytes(32);
+    try {
+      return await this.call("dw_seal_joinsplit_memo", [
+        recipient.ek1024, recipient.dirId, scope, ...outputs,
+        new Uint8Array([tree === "pool5_l1" ? 0 : 1, slot]), seed,
+      ]);
+    } finally { seed.fill(0); }
+  }
+
+  async sealJoinSplitPair(
+    scope: Uint8Array, recipients: [WalletDescriptor, WalletDescriptor],
+    outputs: [Uint8Array, Uint8Array], tree: LeafTree,
+  ): Promise<[Uint8Array, Uint8Array]> {
+    return [
+      await this.sealJoinSplitMemo(recipients[0], scope, outputs, tree, 0),
+      await this.sealJoinSplitMemo(recipients[1], scope, outputs, tree, 1),
+    ];
+  }
+
+  /** Opcode 98 appends the typed order, change and zero fee in order.
+   * Seal outputs 1 and 2 to this vault as one L1 pair, even on exact spends.
+   * The caller binds memoHash and checks both commitments against the proof. */
+  async sealSwapChange(
+    scope: Uint8Array, sellMint: Uint8Array, amount: bigint, change: Uint8Array, feeNote: Uint8Array,
+  ) {
+    const poolScope = expectLength(scope, 32, "Pool scope").slice();
+    expectLength(change, 135, "Change");
+    expectLength(feeNote, 135, "Fee note");
+    const self = await this.descriptor();
+    // Rebuild both standard notes from the intended terms and private salts.
+    // Keep the checked bytes stable across asynchronous calls to the worker.
+    const outputs: [Uint8Array, Uint8Array] = [
+      makeStandardNote(sellMint, amount, self.ownerRoot, change.subarray(111)),
+      makeStandardNote(sellMint, 0n, self.ownerRoot, feeNote.subarray(111)),
+    ];
+    try {
+      if (!equalBytes(outputs[0], change) || !equalBytes(outputs[1], feeNote)) {
+        throw new Error("Swap funding outputs must return the expected change and zero fee to this wallet.");
+      }
+      const commitments: [string, string] = [
+        bytesToHex(await this.noteCommitment(outputs[0])), bytesToHex(await this.noteCommitment(outputs[1])),
+      ];
+      const memos = await this.sealJoinSplitPair(poolScope, [self, self], outputs, "pool5_l1");
+      checkSwapMemos(memos);
+      return { memos, memoHash: pool5JoinSplitMemoHash(memos), commitments };
+    } finally { outputs.forEach(note => note.fill(0)); }
   }
 
   async scanJoinSplitMemos(scope: Uint8Array, tree: LeafTree, root: Uint8Array, depth: number, pair: JoinSplitPlacement): Promise<DiscoveredNote[]> {
