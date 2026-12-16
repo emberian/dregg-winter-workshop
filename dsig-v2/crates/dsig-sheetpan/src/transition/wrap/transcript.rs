@@ -41,6 +41,12 @@ pub struct Segs {
 pub struct Ports {
     pub seg: SegId,
     pub final_word: usize,
+    pub lane_evals_word: usize,
+    pub eta_word: usize,
+    pub start_word: usize,
+    /// Stride 64. Each round has c0 and c2 at offsets 0 and 8.
+    /// Fold rounds also use offsets 16 and 24 for e0 and e1.
+    pub round_word: usize,
     pub alpha_word: usize,
     pub beta_word: usize,
     pub query_word: usize,
@@ -290,6 +296,10 @@ pub fn compile_into(
     Ok(Ports {
         seg: data,
         final_word: FINAL,
+        lane_evals_word: LANES,
+        eta_word: ETA,
+        start_word: START,
+        round_word: ROUNDS,
         alpha_word: ALPHA,
         beta_word: BETA,
         query_word: QUERY,
@@ -326,6 +336,65 @@ mod tests {
             .collect();
         let raw: Vec<_> = (0..116).map(|_| r.word().unwrap()).collect();
         let opening = SlabOpening::from_bytes(r.rest()).unwrap();
+        exercise(prefix, opening, expected, raw);
+    }
+
+    #[test]
+    fn fixed_pcs_suffix() {
+        use dsig_binfield::{BinCommitment, BinPcsProof};
+        let prefix = core::array::from_fn(|i| i as u64 + 1);
+        let mut native = BinTranscript::from_aligned_state(prefix);
+        let p = BinPcsProof {
+            lane_evals: vec![[BinExt::ONE; 64]],
+            sumcheck: vec![[BinExt::ONE, BinExt::ZERO]; 23],
+            fold_terms: vec![[BinExt::ZERO, BinExt::ONE]; 11],
+            inner_roots: vec![[7; 48]],
+            final_coeffs: vec![BinExt::ONE; 4097],
+            openings: vec![],
+            // First valid nonce for this fixed message stream.
+            pow_nonce: 398277,
+            canopies: vec![],
+        };
+        native.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
+        native.challenge_ext();
+        native.challenge_ext();
+        let mut folds = vec![];
+        for (i, msg) in p.sumcheck.iter().enumerate() {
+            if i == 11 {
+                native.absorb_ext(b"binpcs/final", &p.final_coeffs);
+            }
+            native.absorb_ext(b"binpcs/sumcheck", msg);
+            if i < 11 {
+                native.absorb_ext(b"binpcs/fold_terms", &p.fold_terms[i]);
+                folds.push((native.challenge_ext(), native.challenge_ext()));
+                if i == 6 {
+                    native.absorb_digest(b"binpcs/inner_root", &p.inner_roots[0]);
+                }
+            } else {
+                native.challenge_ext();
+            }
+        }
+        native.absorb_word(b"binpcs/pow", p.pow_nonce);
+        assert_eq!(native.draw_word() & ((1 << 20) - 1), 0);
+        let raw = (0..116).map(|_| native.draw_word()).collect();
+        exercise(
+            prefix,
+            SlabOpening {
+                commitment: BinCommitment { root: [8; 48] },
+                batch: None,
+                pcs: p,
+            },
+            folds,
+            raw,
+        );
+    }
+
+    fn exercise(
+        prefix: State,
+        opening: SlabOpening,
+        expected: Vec<(BinExt, BinExt)>,
+        raw: Vec<u64>,
+    ) {
         let layout = Layout::new(&[("k", 23), ("t", 22), ("d", 22)]).unwrap();
         let segs = Segs {
             keccak: layout.id("k").unwrap(),
@@ -346,6 +415,7 @@ mod tests {
             transcript: None,
             squeeze: None,
         };
+        let empty = spec.clone();
         let ports = compile_into(&layout, segs, prefix, &opening, &mut words, &mut spec).unwrap();
         assert_eq!(expected, ports.folds);
         assert_eq!(raw, ports.raw_queries);
@@ -422,6 +492,31 @@ mod tests {
             sv.run(&v, &p, &mut tv).is_ok() && sv.finish(&open, &mut tv).is_ok()
         };
         assert!(decide(words.clone()));
+        // Rebuild the entire suffix with a failed grind. All challenge
+        // slots agree with the new Keccak outputs. Only the 20 low bits
+        // rule it out. No native verdict or nonce-dependent wiring.
+        let mut changed = opening.clone();
+        let mut bad_words = vec![0; layout.words()];
+        // A different nonce can also be valid, so select a failed one.
+        let found = (1..=16).any(|delta| {
+            changed.pcs.pow_nonce = opening.pcs.pow_nonce ^ delta;
+            let mut bad_spec = empty.clone();
+            let bad = compile_into(
+                &layout,
+                segs,
+                prefix,
+                &changed,
+                &mut bad_words,
+                &mut bad_spec,
+            )
+            .unwrap();
+            assert_eq!(spec.spec_digest(), bad_spec.spec_digest());
+            assert_eq!(ports.pins, bad.pins);
+            bad_words[layout.word_range(segs.data).start + POW] & ((1 << 20) - 1) != 0
+        });
+        assert!(found);
+        assert!(check(&bad_words).is_err());
+        assert!(!decide(bad_words));
         // Forge the last query in both its destination and its source.
         // It is the last of 117 draws (one grinding word and 116 draws)
         // and has no outgoing chain link. KeccakCo must catch it.
