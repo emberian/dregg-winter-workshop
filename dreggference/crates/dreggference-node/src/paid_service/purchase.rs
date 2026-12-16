@@ -87,6 +87,8 @@ impl<'a> Purchase<'a> {
     }
     /// Reconnect to the same funded purchase using the existing controller's
     /// independently checked frontier. This never approves or funds a new lease.
+    /// The frontier is borrowed so authentication or journal failures retain
+    /// the caller's authority to retry recovery.
     #[allow(clippy::too_many_arguments)]
     pub fn resume<A: CallAuthenticator, F: FloorChecker>(
         model: &'a PaidVerifier<'a>,
@@ -95,7 +97,7 @@ impl<'a> Purchase<'a> {
         outbox: &Path,
         custody: &Word,
         policy: &InferencePolicy<'_, A, F>,
-        frontier: ClientFrontier,
+        frontier: &ClientFrontier,
         session: &VerifiedSession,
     ) -> Result<Self, String> {
         request.reservation()?;
@@ -117,7 +119,7 @@ impl<'a> Purchase<'a> {
             outbox,
             custody,
             policy,
-            frontier,
+            frontier.clone(),
         )?;
         session.check_lease(lease, client.plan_digest(), policy.portal.current_era())?;
         if client.tokens().len() > request.steps as usize {
@@ -452,8 +454,21 @@ mod tests {
             &directory.join("outbox"),
             &[9; 32],
             &policy,
-            frontier.clone(),
+            &frontier,
             &valid_session
+        )
+        .is_err());
+        // A valid signature for a different lease is insufficient. Recovery
+        // must release the outbox lock and retain the frontier for retry.
+        assert!(Purchase::resume(
+            &verifier,
+            &request,
+            &live,
+            &directory.join("outbox"),
+            &[9; 32],
+            &policy,
+            &frontier,
+            &wrong_session,
         )
         .is_err());
         let resumed = Purchase::resume(
@@ -463,7 +478,7 @@ mod tests {
             &directory.join("outbox"),
             &[9; 32],
             &policy,
-            frontier,
+            &frontier,
             &valid_session,
         )
         .unwrap();
