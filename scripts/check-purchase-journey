@@ -30,7 +30,12 @@ def main():
     cli.add_argument("--expect", required=True, choices=["gpu", "hybrid", "split", "input-only", "cpu"])
     cli.add_argument("--withdraw", type=Path, metavar="EARNED_EXIT")
     cli.add_argument("--node", default="node", help="Node 22.18+ for aggregate receipt export")
+    cli.add_argument("--prepare-vulkan", type=Path, metavar="LOCAL_HELPER",
+                     help="build a fresh R1 cache before funding on a trusted buyer GPU")
+    cli.add_argument("--audit-setup", action="store_true", help="also compute every mask and contraction on CPU")
     args = cli.parse_args()
+    if args.audit_setup and not args.prepare_vulkan:
+        cli.error("--audit-setup requires --prepare-vulkan")
     purchase = args.purchase.resolve(strict=True)
     root = args.output.resolve()
     env = dict(os.environ)
@@ -40,6 +45,20 @@ def main():
     env.pop("DREGG_EXIT_PIN", None)
     os.umask(0o077)
     root.mkdir(mode=0o700)
+    if args.prepare_vulkan:
+        helper = args.prepare_vulkan.resolve(strict=True)
+        require(not helper.samefile(env["DPW_LIVE_WORKER_BIN"]), "never send verifier probes to the worker")
+        # The helper runs with no payment, worker process or connection. A
+        # preparer failure must not result in funding or an automatic fallback.
+        start = time.monotonic()
+        command = [env["PRIVATE_BUYER"], "prepare-vulkan", helper]
+        if args.audit_setup:
+            command.append("--audit")
+        with (root / "prepare.log").open("xb") as errors:
+            prepared = subprocess.run(command, cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.DEVNULL, stderr=errors)
+        require(prepared.returncode == 0, "buyer preparation failed before funding; see private prepare.log")
+        print(f"Buyer setup exited in {time.monotonic()-start:.3f} s", flush=True)
     authority = root / "authority"
     authority.mkdir()
     pin = authority / "buyer.pin"

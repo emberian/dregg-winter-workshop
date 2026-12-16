@@ -1292,26 +1292,33 @@ impl QuantizedPtq1Matrix {
         let mut col_l2sq_max = 0u64;
         let mut col_l1_max = 0u64;
         let mut wmax = 0u32;
-        for col in 0..self.n {
-            let mut l2 = 0u64;
-            let mut l1 = 0u64;
+        // Write the transpose in panels so the same 128 output cache lines
+        // serve a full column tile. Maintain the exact per-column norms.
+        const PANEL: usize = 64;
+        for start in (0..self.n).step_by(PANEL) {
+            let width = (self.n - start).min(PANEL);
+            let mut norms = [(0u64, 0u64); PANEL];
             for bl in 0..kb {
-                let q = self.group_scales[col * kb + bl] as i16;
-                let base_src = col * self.k + bl * TILE;
-                for e in 0..TILE {
-                    let kk = bl * TILE + e;
-                    let v = i16::from(self.trits[base_src + e]) * q;
-                    debug_assert!((-127..=127).contains(&v));
-                    let vi = v as i8;
-                    w[kk * self.n + col] = vi;
-                    let a = vi.unsigned_abs() as u64;
-                    l2 += a * a;
-                    l1 += a;
-                    wmax = wmax.max(a as u32);
+                for (x, (l1, l2)) in norms[..width].iter_mut().enumerate() {
+                    let col = start + x;
+                    let q = self.group_scales[col * kb + bl] as i16;
+                    let base = col * self.k + bl * TILE;
+                    for (e, &trit) in self.trits[base..base + TILE].iter().enumerate() {
+                        let v = i16::from(trit) * q;
+                        debug_assert!((-127..=127).contains(&v));
+                        let vi = v as i8;
+                        w[(bl * TILE + e) * self.n + col] = vi;
+                        let a = vi.unsigned_abs() as u64;
+                        *l2 += a * a;
+                        *l1 += a;
+                        wmax = wmax.max(a as u32);
+                    }
                 }
             }
-            col_l2sq_max = col_l2sq_max.max(l2);
-            col_l1_max = col_l1_max.max(l1);
+            for &(l1, l2) in &norms[..width] {
+                col_l2sq_max = col_l2sq_max.max(l2);
+                col_l1_max = col_l1_max.max(l1);
+            }
         }
         Ok(IntWeight {
             name: name.to_string(),
@@ -2425,6 +2432,32 @@ mod tests {
         }
         h.extend_from_slice(&data);
         std::fs::write(path, h).unwrap();
+    }
+
+    #[test]
+    fn panel_transpose_preserves_values_and_noise_bounds() {
+        let k = 3 * TILE;
+        let mut seed = 271;
+        for n in [1, 63, 64, 65, 129] {
+            let (raw, trits, _) = gguf_rows_with_wide_col_dr(k, n, &mut seed);
+            let q = quantize_ptq1_columns(&raw, k, n, ScaleQuantMode::ColMaxNorm7).unwrap();
+            let iw = q.to_int_weight("test").unwrap();
+            let (mut l1_max, mut l2_max, mut wmax) = (0, 0, 0);
+            for j in 0..n {
+                let (mut l1, mut l2) = (0u64, 0u64);
+                for i in 0..k {
+                    let value = trits[i * n + j] * q.group_scales[j * 3 + i / TILE] as i8;
+                    assert_eq!(iw.w[i * n + j], value);
+                    let abs = u64::from(value.unsigned_abs());
+                    l1 += abs;
+                    l2 += abs * abs;
+                    wmax = wmax.max(abs as u32);
+                }
+                l1_max = l1_max.max(l1);
+                l2_max = l2_max.max(l2);
+            }
+            assert_eq!((iw.col_l1_max, iw.col_l2sq_max, iw.wmax), (l1_max, l2_max, wmax));
+        }
     }
 
     #[test]

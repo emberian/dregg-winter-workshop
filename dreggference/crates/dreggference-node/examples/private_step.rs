@@ -4,6 +4,8 @@
 //! See docs/notes/compute-log.md for setup, modes and disclosure.
 //! Compare portable pass digests to an independent local execution. Only
 //! the packed checks gate per-query payment. No token proof goes on wire.
+#[path = "private_step/adjoint.rs"]
+mod adjoint;
 #[path = "private_step/delivery.rs"]
 mod delivery;
 
@@ -348,6 +350,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("The capital of France is")
     );
     let mode = env::args().nth(1);
+    if mode.as_deref() == Some("prepare-vulkan") {
+        return adjoint::prepare(&path, &model);
+    }
     let scope = match mode.as_deref() {
         Some("all") => Scope::All,
         Some("decode" | "verify") => Scope::Decode,

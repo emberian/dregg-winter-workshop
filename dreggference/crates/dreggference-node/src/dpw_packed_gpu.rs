@@ -25,7 +25,7 @@
 //!   `DPW_HELLO_FLAG_COMPACT_RECEIPTS` stream receipts omit it (`2,823 B` instead of `4,135 B`) and
 //!   the client rebuilds the self-contained `WorkerStreamReceipt`.
 
-mod registration;
+pub(crate) mod registration;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};

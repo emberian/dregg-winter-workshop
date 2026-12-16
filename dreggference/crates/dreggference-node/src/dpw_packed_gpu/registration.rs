@@ -27,12 +27,7 @@ impl DpwPackedGpuClient {
         let entry = reader
             .entry(name)
             .ok_or_else(|| client_err("missing registration entry"))?;
-        let mut tag = key.registration_hasher();
-        tag.update(&entry.digest).update(&layer.to_le_bytes());
-        for n in [w.k, w.n, name.len()] {
-            tag.update(&(n as u64).to_le_bytes());
-        }
-        tag.update(name.as_bytes()).update(&w.raw_blocks);
+        let tag = registration_tag(key, &entry.digest, layer, w.k, w.n, name, &w.raw_blocks);
         let path = dir.join(format!("registration-{layer}"));
         let size =
             w.n.checked_mul(4)
@@ -83,20 +78,42 @@ impl DpwPackedGpuClient {
             return Ok((summary, true));
         }
         let summary = self.register_packed_weight(w, u64::from(layer), self.cfg.scale_mode)?;
-        let mut data = Vec::with_capacity(size);
-        for v in &self.groups[name].col_scale {
-            data.extend_from_slice(&v.to_le_bytes());
-        }
-        let mac = tag.update(&data).finalize();
-        data.extend_from_slice(mac.as_bytes());
-        // A local memo is disposable. An I/O failure here must not turn a
-        // successful remote registration into an ambiguous retry.
-        if let Ok(mut f) = tempfile::NamedTempFile::new_in(dir) {
-            if f.write_all(&data).is_ok() {
-                let _ = f.persist(path);
-            }
-        }
+        remember(dir, layer, tag, &self.groups[name].col_scale);
         Ok((summary, false))
+    }
+}
+
+pub(crate) fn registration_tag(
+    key: &SketchMacKey,
+    digest: &[u8; 32],
+    layer: u32,
+    k: usize,
+    n: usize,
+    name: &str,
+    raw: &[u8],
+) -> blake3::Hasher {
+    let mut tag = key.registration_hasher();
+    tag.update(digest).update(&layer.to_le_bytes());
+    for v in [k, n, name.len()] {
+        tag.update(&(v as u64).to_le_bytes());
+    }
+    tag.update(name.as_bytes()).update(raw);
+    tag
+}
+
+// Call only after constructing or independently validating the packed record
+// against these exact raw PTQ1 bytes. A memo never replaces the record itself.
+pub(crate) fn remember(dir: &Path, layer: u32, mut tag: blake3::Hasher, scales: &[f32]) {
+    let mut data = Vec::with_capacity(4 * scales.len() + 32);
+    for v in scales {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let mac = tag.update(&data).finalize();
+    data.extend_from_slice(mac.as_bytes());
+    if let Ok(mut f) = tempfile::NamedTempFile::new_in(dir) {
+        if f.write_all(&data).is_ok() {
+            let _ = f.persist(dir.join(format!("registration-{layer}")));
+        }
     }
 }
 
