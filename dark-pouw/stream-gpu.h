@@ -33,6 +33,8 @@ class stream_gpu : public stream_block_engine {
                          std::vector<uint64_t> & out_blocks,
                          std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
                          std::string & err) override;
+    bool pack_window(const stream_params &, const std::vector<std::vector<uint64_t>> &,
+                     const uint64_t *, const uint64_t *, std::vector<stream_packed_job> &) override;
     // out = B W mod q (rows x N) for int8 (ColMaxNorm7), 2-bit packed ternary PTQ1_0, or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
     bool scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err);
 
@@ -50,6 +52,14 @@ class stream_gpu : public stream_block_engine {
     size_t f_cache_misses = 0;
 
   private:
+    bool pack_range(size_t offset, size_t total, int ring_n, int z_bits, int ell,
+                         const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                         int packed_rows, int block_cols,
+                         const uint64_t * ksk_a_hat, const uint64_t * key_slots,
+                         const std::vector<int> & jbs, bool want_masks,
+                         std::vector<uint64_t> & out_blocks,
+                         std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
+                         std::string & err);
     struct tables;
     struct packed;
     struct f_cache_state;

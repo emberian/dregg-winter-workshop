@@ -4,7 +4,7 @@
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
-//                          [--pool5-window operator-credit-file] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--pool5-window operator-credit-file [--pool5-resident]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
 //
@@ -1187,6 +1187,7 @@ struct packed_worker_state {
             return nullptr;
         }
         auto w = std::make_shared<packed_weight>();
+        const double begin = now_ms();
         bool qok = false;
         if (ttype == GGML_TYPE_PTQ1_0) {
             qok = ptq1_quantize_columns(blocks, k, n, scale_mode, scale_bits, w->qweight, err);
@@ -1196,7 +1197,10 @@ struct packed_worker_state {
             err = "unsupported weight quantization type for " + name;
         }
         if (!qok) return nullptr;
+        const double quantized = now_ms();
         w->w_digest = w->qweight.view().w_digest();
+        if (opt.verbose) fprintf(stderr, "weight setup %s quantize_ms=%.3f hash_ms=%.3f\n",
+                                 name.c_str(), quantized - begin, now_ms() - quantized);
         w->col_scales_sha256 = sha256_bytes(w->qweight.col_scale.data(), w->qweight.col_scale.size() * sizeof(float));
         return shared->insert(kk, std::move(w));
     }
@@ -1357,20 +1361,45 @@ struct packed_worker_state {
             }
             if (background && prestage_metered && prestage_credit > 0) --prestage_credit;
             stream_block_engine * eng = nullptr;
+            std::vector<std::shared_ptr<packed_group_entry>> batch{gr};
 #ifdef DPW_HAVE_GPU
             eng = pack_gpu;
+            // Only the private R1 profile guarantees a single active session,
+            // ordered group ids and a hard paid-work boundary. A block takes
+            // 32 MiB DFT scratch at n=2048, shared across the participating jobs.
+            if (pack_gpu && pack_gpu->block_runs() == 1 && opt.prestage && !prestage_metered &&
+                last_allowed_gid != UINT64_MAX && s->packed_rows == 1 && s->params.n == 2048) {
+                const char * setting = std::getenv("DPW_WINDOW_BLOCKS");
+                const int cap = setting ? std::clamp(std::atoi(setting), 1, 16) : 8;
+                const size_t unit = (size_t) s->params.n * sizeof(uint64_t);
+                size_t blocks = mask_bytes(*s, *gr) / unit;
+                for (uint64_t id = gr->gid + 1; id <= last_allowed_gid; ++id) {
+                    const auto it = groups.find(id);
+                    if (it == groups.end()) break;
+                    const auto & next = it->second;
+                    size_t cols = 0;
+                    if (!eligible_for(*s, *next, cols) || cols != bc) break;
+                    const size_t bytes = mask_bytes(*s, *next);
+                    if (blocks + bytes / unit > (size_t) cap) break;
+                    auto & mask = s->masks[id];
+                    if (mask.done || mask.consumed || !reserve_mask_locked(mask, bytes)) break;
+                    blocks += bytes / unit;
+                    batch.push_back(next);
+                }
+            }
 #endif
             lk.unlock();
 
             const double t0 = now_ms();
-            stream_packed_job job;
-            job.layer = gr->layer_id;
-            job.packed_rows = s->packed_rows;
-            job.block_cols = bc;
-            job.w = gr->w->qweight.view(&gr->w->pack_dev);
-            job.want_masks = false;
-            std::vector<stream_packed_job> jobs;
-            jobs.push_back(std::move(job));
+            std::vector<stream_packed_job> jobs(batch.size());
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                auto & job = jobs[i];
+                job.want_masks = false;
+                job.layer = batch[i]->layer_id;
+                job.packed_rows = s->packed_rows;
+                job.block_cols = bc;
+                job.w = batch[i]->w->qweight.view(&batch[i]->w->pack_dev);
+            }
             stream_pack_stats st;
             const uint64_t yields0 = shared->gate.yields.load(std::memory_order_relaxed);
             {
@@ -1395,6 +1424,15 @@ struct packed_worker_state {
                 }
 #endif
                 stream_pack_packed(s->params, s->seed, s->ksk.data(), jobs, eng, &st);
+                if (jobs.size() > 1 && std::getenv("DPW_WINDOW_PARITY")) {
+                    for (const auto & result : jobs) {
+                        std::vector<stream_packed_job> single{result};
+                        single.front().out.clear();
+                        stream_pack_packed(s->params, s->seed, s->ksk.data(), single, eng);
+                        GGML_ASSERT(result.out == single.front().out);
+                    }
+                    fprintf(stderr, "window parity: %zu masks matched standalone\n", jobs.size());
+                }
 #ifdef DPW_HAVE_GPU
                 if (pack_gpu) {
                     pack_gpu->preempt_point = nullptr;
@@ -1404,29 +1442,31 @@ struct packed_worker_state {
             }
             const double ms = now_ms() - t0;
             if (opt.verbose) {
-                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms, %llu slices yielded to scans)\n",
-                        (unsigned long long) gr->gid, s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms,
+                fprintf(stderr, "dark-pouw worker: packed S4 prestage gid=%llu groups=%zu (R=%zu, bc=%zu, %zu blocks, %zu GPU blocks in %.1f ms, wall %.1f ms, %llu slices yielded to scans)\n",
+                        (unsigned long long) gr->gid, batch.size(), s->packed_rows, bc, st.blocks, st.engine_blocks, st.engine_ms, ms,
                         (unsigned long long) (shared->gate.yields.load(std::memory_order_relaxed) - yields0));
             }
 
             lk.lock();
-            packed_mask_state & mask = s->masks[gr->gid];
-            if (s->evicted || mask.consumed) {
-                release_mask_locked(mask);
-            } else {
-                mask.block_cols = bc;
-                mask.out_blocks = jobs[0].out.size() / (size_t) s->params.n;
-                mask.m = std::move(jobs[0].out);
-                const size_t actual = mask.m.size() * sizeof(uint64_t);
-                if (actual != mask.held_bytes) {
-                    // keep the books on what is really held
-                    release_bytes_locked(mask.held_bytes);
-                    live_mask_bytes += actual;
-                    shared->live_mask_bytes.fetch_add(actual, std::memory_order_relaxed);
-                    mask.held_bytes = actual;
+            for (size_t i = 0; i < jobs.size(); ++i) {
+                packed_mask_state & mask = s->masks[batch[i]->gid];
+                if (s->evicted || mask.consumed) {
+                    release_mask_locked(mask);
+                } else {
+                    mask.block_cols = bc;
+                    mask.out_blocks = jobs[i].out.size() / (size_t) s->params.n;
+                    mask.m = std::move(jobs[i].out);
+                    const size_t actual = mask.m.size() * sizeof(uint64_t);
+                    if (actual != mask.held_bytes) {
+                        // keep the books on what is really held
+                        release_bytes_locked(mask.held_bytes);
+                        live_mask_bytes += actual;
+                        shared->live_mask_bytes.fetch_add(actual, std::memory_order_relaxed);
+                        mask.held_bytes = actual;
+                    }
+                    mask.ms = i == 0 ? ms : 0; // count a shared dispatch once
+                    mask.done = true;
                 }
-                mask.ms = ms;
-                mask.done = true;
             }
             done_cv.notify_all();
         }
@@ -1750,7 +1790,7 @@ struct packed_worker_state {
         std::vector<uint64_t> y_row_major;
         bool scanned_gpu = false;
 #ifdef DPW_HAVE_GPU
-        if (scan_gpu) {
+        if (scan_gpu && (scan_gpu->block_runs() != 1 || !std::getenv("DPW_STREAM_CPU_SCAN"))) {
             std::string serr;
             gpu_priority_gate::online_scope online(shared->gate);
             std::lock_guard<std::mutex> slk(shared->scan_mu);
@@ -2538,7 +2578,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
-                    "       [--pool5-window operator-credit-file] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--pool5-window operator-credit-file [--pool5-resident]] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
                     "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
@@ -2552,6 +2592,11 @@ int main(int argc, char ** argv) {
     std::vector<std::string> tab_verifier_specs, tab_attestor_hexes;
     miner_options opt;
     pool5_decode_window window;
+    // Bounded replay history per process. Exit after the last admitted
+    // connection instead of evicting a leaf or staying up but refusing all.
+    bool resident = false;
+    uint64_t lease_limit = 4096;
+    std::set<digest> admitted;
     bool use_gpu = true, once = false, drop = false;
     uint64_t model_id = 1;
     uint64_t max_frame_mb = 256;
@@ -2569,6 +2614,7 @@ int main(int argc, char ** argv) {
         };
         if (a == "--model") model = value();
         else if (a == "--pool5-window") window.path = value();
+        else if (a == "--pool5-resident") resident = true;
         else if (a == "--host") host = value();
         else if (a == "--port") port = value();
         else if (a == "--port-file") port_file = value();
@@ -2640,15 +2686,21 @@ int main(int argc, char ** argv) {
     }
     if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
 
+    if (resident) {
+        if (window.path.empty() || once || drop) usage();
+        if (const char * count = std::getenv("DPW_RESIDENT_LEASES")) {
+            if (!parse_u64_strict(count, lease_limit) || !lease_limit || lease_limit > 4096) usage();
+        }
+    }
     if (!window.path.empty()) {
         uint8_t paid = 0;
-        if (host != "127.0.0.1" || opt.mode != "stream" || !window.read_credit(window.leaf, paid)
-            || paid >= 4 || window.leaf == digest{}) usage();
+        if (host != "127.0.0.1" || opt.mode != "stream" || (!resident &&
+            (!window.read_credit(window.leaf, paid) || paid >= 4 || window.leaf == digest{}))) usage();
         // Only the operator can restart, at a durable paid boundary with
         // the previous connection gone. GIDs restart, QAUTH sequences do not.
         window.prefix = window.answered = 24 * paid;
         max_clients = 1;
-        once = true;
+        once = !resident;
     }
 
     std::signal(SIGPIPE, SIG_IGN);
@@ -2872,6 +2924,10 @@ int main(int argc, char ** argv) {
                     }
                     if (refused) write_error_reply("Pool5 window refused: check voucher and projection order", rt, reply);
                     if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
+                        // A health probe or failed HELLO must not consume the
+                        // grant. Only one client can register on this operator.
+                        if (resident && rt == MSG_OK && type == MSG_REGISTER_PACKED_GROUP && !window.registered)
+                            admitted.insert(window.leaf);
                         if (!window.path.empty() && rt == MSG_OK) window.accepted(type);
                         c.out_bytes += reply.size();
                         c.enqueue_frame(rt, reply);
@@ -2917,6 +2973,21 @@ int main(int argc, char ** argv) {
                     ::close(fd);
                     continue;
                 }
+                if (resident && admitted.size() >= lease_limit) { ::close(fd); break; }
+                // Resident loopback operator: only a fresh funded leaf may
+                // start a connection. Public weight buffers survive; session
+                // masks, receipts and online credit never cross connections.
+                if (resident) {
+                    pool5_decode_window fresh;
+                    fresh.path = window.path;
+                    uint8_t paid = 0;
+                    if (!fresh.read_credit(fresh.leaf, paid) || paid != 0 || fresh.leaf == digest{} ||
+                        admitted.count(fresh.leaf) != 0) {
+                        ::close(fd);
+                        continue;
+                    }
+                    window = std::move(fresh);
+                }
                 auto cc = std::make_unique<client_conn>();
                 cc->fd = fd;
                 cc->conn_id = next_conn_id++;
@@ -2937,6 +3008,10 @@ int main(int argc, char ** argv) {
                 served = true;
                 clients.push_back(std::move(cc));
             }
+        }
+        if (resident && clients.empty() && admitted.size() >= lease_limit) {
+            fprintf(stderr, "dark-pouw worker: completed resident limit of %zu leases; retiring\n", admitted.size());
+            break;
         }
         if (once && served && clients.empty()) break;
     }

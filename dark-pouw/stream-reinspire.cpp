@@ -8,6 +8,9 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#if defined(__AVX2__) || defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1459,13 +1462,22 @@ digest stream_weight::w_digest() const {
     std::vector<digest> leaves(n_leaves);
     const uint8_t tag = (uint8_t) 'W';
     const uint8_t * raw = w16 ? (const uint8_t *) w16 : (const uint8_t *) w8;
-    parallel_for((int64_t) n_leaves, [&](int64_t li) {
-        const size_t lo = (size_t) li * STREAM_OPERAND_LEAF_ENTRIES_CONST;
-        const size_t cnt = std::min(STREAM_OPERAND_LEAF_ENTRIES_CONST, total - lo);
-        ts h(ds::FREIVALDS);
-        h.absorb(STREAM_TAG_OPERAND_LEAF, sizeof(STREAM_TAG_OPERAND_LEAF) - 1).absorb(&tag, 1).absorb_u64((uint64_t) li);
-        h.absorb(raw + lo * width, cnt * width);
-        leaves[(size_t) li] = h.digest_out();
+    parallel_for((int64_t) ((n_leaves + 3) / 4), [&](int64_t batch) {
+        const size_t first = (size_t) batch * 4;
+        const size_t len = STREAM_OPERAND_LEAF_ENTRIES_CONST;
+        ts h[4] = {ts(ds::FREIVALDS), ts(ds::FREIVALDS), ts(ds::FREIVALDS), ts(ds::FREIVALDS)};
+        const size_t count = std::min<size_t>(4, n_leaves - first);
+        for (size_t j = 0; j < count; ++j) {
+            h[j].absorb(STREAM_TAG_OPERAND_LEAF, sizeof(STREAM_TAG_OPERAND_LEAF) - 1).absorb(&tag, 1).absorb_u64(first + j);
+        }
+        if (total - first * len >= 4 * len) {
+            digest_four(h, raw + first * len * width, len * width, leaves.data() + first);
+        } else {
+            for (size_t j = 0; j < count; ++j) {
+                const size_t lo = (first + j) * len;
+                leaves[first + j] = h[j].absorb(raw + lo * width, std::min(len, total - lo) * width).digest_out();
+            }
+        }
     });
     ts h(ds::FREIVALDS);
     const uint8_t tw[2] = {tag, (uint8_t) width};
@@ -1729,6 +1741,25 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
                 key_slots[(size_t) l * (size_t) n + (size_t) s] = ks[0][(size_t) s * (size_t) p.ell + (size_t) l];
             }
         }
+        if (jobs.size() > 1 && units.size() <= 16 && n == 2048 &&
+            std::all_of(jobs.begin(), jobs.end(), [](const auto & j) { return j.packed_rows == 1 && !j.want_masks; })) {
+            std::vector<std::vector<uint64_t>> specs(jobs.size());
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                const auto & job = jobs[j];
+                const auto ah = c.a_hat_packed(seed, job.layer, job.w.k, job.packed_rows, bcs[j]);
+                specs[j].reserve(ah.size());
+                for (const auto & v : ah) specs[j].push_back(v.w);
+            }
+            const double start = now_ms();
+            if (engine->pack_window(p, specs, ksk_a_hat.data(), key_slots.data(), jobs)) {
+                if (stats) {
+                    stats->engine_blocks += units.size();
+                    stats->engine_ms += now_ms() - start;
+                    stats->wall_ms += now_ms() - wall0;
+                }
+                return;
+            }
+        }
         const size_t gpu_batch = n >= 4096 ? 4 : (n >= 2048 ? 16 : 32);
         std::vector<std::shared_ptr<void>> local_dev(jobs.size());
         for (size_t j = 0; j < jobs.size(); ++j) {
@@ -1887,6 +1918,36 @@ void stream_scan_cpu(const stream_weight & w, const int64_t * b, size_t rows, st
         const int64_t c1 = std::min(w.n, c0 + COL_TILE);
         const int64_t cols = c1 - c0;
         const int64_t * brow = b + r * (size_t) w.k;
+#if defined(__AVX512F__)
+        // Exact signed dot products: b = hi * 2^31 + lo. Both limbs fit
+        // signed i32 and k <= 2^20 puts each i8 MAC sum below 2^59.
+        if (!w.w16 && cols == COL_TILE && w.k <= (1 << 20) &&
+            std::all_of(brow, brow + w.k, [](int64_t x) { return x >= -(1ll << 62) && x < (1ll << 62); })) {
+            __m512i lo[8] = {}, hi[8] = {};
+            for (int64_t kk = 0; kk < w.k; ++kk) {
+                const __m512i a = _mm512_set1_epi32((int) (brow[kk] & 0x7fffffff));
+                const __m512i b_hi = _mm512_set1_epi32((int) (brow[kk] >> 31));
+                const int8_t * row = w.w8 + kk * w.n + c0;
+                for (int t = 0; t < 4; ++t) {
+                    const __m512i v = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *) (row + 16 * t)));
+                    for (int parity = 0; parity < 2; ++parity) {
+                        const __m512i wt = parity ? _mm512_srli_epi64(v, 32) : v;
+                        const int i = 2 * t + parity;
+                        lo[i] = _mm512_add_epi64(lo[i], _mm512_mul_epi32(wt, a));
+                        hi[i] = _mm512_add_epi64(hi[i], _mm512_mul_epi32(wt, b_hi));
+                    }
+                }
+            }
+            for (int i = 0; i < 8; ++i) {
+                int64_t l[8], h[8];
+                _mm512_storeu_si512(l, lo[i]);
+                _mm512_storeu_si512(h, hi[i]);
+                for (int x = 0; x < 8; ++x)
+                    out[r * w.n + c0 + (i / 2) * 16 + 2 * x + i % 2] = res_q((i128) h[x] * (1ll << 31) + l[x]);
+            }
+            return;
+        }
+#endif
         i128 acc[COL_TILE];
         for (int64_t j = 0; j < cols; ++j) acc[j] = 0;
         if (w.w16) {
@@ -1906,6 +1967,31 @@ void stream_scan_cpu(const stream_weight & w, const int64_t * b, size_t rows, st
         for (int64_t j = 0; j < cols; ++j) dst[j] = res_q(acc[j]);
     });
 }
+
+#if defined(__AVX2__)
+// Unpack one additional index bit per stage. The 16 final vectors
+// contain adjacent columns, so no scattered byte stores are needed.
+static inline void transpose_trits(const __m128i * src, int8_t * dst, size_t stride) {
+    __m128i a[16], b[16], c[16];
+    for (int i = 0; i < 8; ++i) {
+        a[i]     = _mm_unpacklo_epi8(src[i*2], src[i*2+1]);
+        a[i + 8] = _mm_unpackhi_epi8(src[i*2], src[i*2+1]);
+    }
+    for (int i = 0; i < 8; ++i) {
+        b[i]     = _mm_unpacklo_epi16(a[i*2], a[i*2+1]);
+        b[i + 8] = _mm_unpackhi_epi16(a[i*2], a[i*2+1]);
+    }
+    for (int i = 0; i < 8; ++i) {
+        c[i]     = _mm_unpacklo_epi32(b[i*2], b[i*2+1]);
+        c[i + 8] = _mm_unpackhi_epi32(b[i*2], b[i*2+1]);
+    }
+    for (int i = 0; i < 8; ++i) {
+        const int r = ((i & 1) << 3) | ((i & 2) << 1) | ((i & 4) >> 1);
+        _mm_storeu_si128((__m128i *) (dst + stride * r), _mm_unpacklo_epi64(c[i*2], c[i*2+1]));
+        _mm_storeu_si128((__m128i *) (dst + stride * (r+1)), _mm_unpackhi_epi64(c[i*2], c[i*2+1]));
+    }
+}
+#endif
 
 bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t scale_mode, uint8_t scale_bits,
                            ptq1_quantized_weight & out, std::string & err) {
@@ -1957,62 +2043,97 @@ bool ptq1_quantize_columns(const uint8_t * blocks, int64_t k, int64_t n, uint8_t
     }
 
     std::atomic<bool> bad_scale{false};
-    parallel_for(n, [&](int64_t col) {
-        float s_max = 0.0f;
-        for (int64_t bl = 0; bl < kb; ++bl) {
-            const float d = ptq1_0_scale(blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES);
-            if (!std::isfinite(d) || d < 0.0f) {
-                bad_scale.store(true, std::memory_order_relaxed);
-                return;
+    // Expand one 128 x 64 panel at a time. Adjacent columns share
+    // output cache lines instead of revisiting k widely separated rows.
+    constexpr int TILE = 64;
+    parallel_for((n + TILE - 1) / TILE, [&](int64_t tile) {
+        const int64_t start = tile * TILE;
+        const int width = (int) std::min<int64_t>(TILE, n - start);
+        float maxima[TILE] = {};
+        for (int x = 0; x < width; ++x) {
+            const int64_t col = start + x;
+            float s_max = 0.0f;
+            for (int64_t bl = 0; bl < kb; ++bl) {
+                const float d = ptq1_0_scale(blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES);
+                if (!std::isfinite(d) || d < 0.0f) {
+                    bad_scale.store(true, std::memory_order_relaxed);
+                    return;
+                }
+                if (d > s_max) s_max = d;
             }
-            if (d > s_max) s_max = d;
+            if (s_max == 0.0f) {
+                continue;
+            }
+            float step = 0.0f;
+            if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
+                const int e_max = (int) std::floor(std::log2(s_max));
+                step = std::ldexp(1.0f, e_max - ((int) resolved_bits - 1));
+            } else {
+                step = s_max / (float) q_max;
+            }
+            out.col_scale[(size_t) col] = step;
+            maxima[x] = s_max;
         }
-        if (s_max == 0.0f) {
-            out.col_scale[(size_t) col] = 0.0f;
-            return;
-        }
-        float step = 0.0f;
-        if (scale_mode == PTQ1_SCALE_COL_SHARED_EXP) {
-            const int e_max = (int) std::floor(std::log2(s_max));
-            step = std::ldexp(1.0f, e_max - ((int) resolved_bits - 1));
-        } else {
-            step = s_max / (float) q_max;
-        }
-        out.col_scale[(size_t) col] = step;
         int8_t trits[R];
         for (int64_t bl = 0; bl < kb; ++bl) {
-            const uint8_t * blk = blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES;
-            const float d = ptq1_0_scale(blk);
-            uint32_t m = 0;
-            if (d > 0.0f && step > 0.0f) {
-                const double raw = (scale_mode == PTQ1_SCALE_COL_SHARED_EXP)
-                    ? ((double) d / (double) step)
-                    : (((double) d * (double) q_max) / (double) s_max);
-                const double rounded = std::round(raw);
-                m = (uint32_t) std::clamp(rounded, 0.0, (double) q_max);
-            }
-            if (m == 0) continue;
-            ptq1_0_decode_trits(blk, trits);
-            const int64_t k0 = bl * R;
-            if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
-                out.trit_scales[(size_t) bl * (size_t) n + (size_t) col] = (uint8_t) m;
-                for (int sub = 0; sub < R / 16; ++sub) {
-                    uint32_t word = 0;
-                    for (int j = 0; j < 16; ++j) {
-                        const int t = (int) trits[sub * 16 + j];
-                        const uint32_t code = t > 0 ? 1u : (t < 0 ? 3u : 0u);
-                        word |= code << (unsigned) (2 * j);
+#if defined(__AVX2__)
+            __m128i panel[R / 16][TILE] = {};
+#endif
+            for (int x = 0; x < width; ++x) {
+                const int64_t col = start + x;
+                const float step = out.col_scale[(size_t) col];
+                const float s_max = maxima[x];
+                const uint8_t * blk = blocks + (size_t) (col * kb + bl) * PTQ1_BLOCK_BYTES;
+                const float d = ptq1_0_scale(blk);
+                uint32_t m = 0;
+                if (d > 0.0f && step > 0.0f) {
+                    const double raw = (scale_mode == PTQ1_SCALE_COL_SHARED_EXP)
+                        ? ((double) d / (double) step)
+                        : (((double) d * (double) q_max) / (double) s_max);
+                    const double rounded = std::round(raw);
+                    m = (uint32_t) std::clamp(rounded, 0.0, (double) q_max);
+                }
+                if (m == 0) continue;
+                ptq1_0_decode_trits(blk, trits);
+                const int64_t k0 = bl * R;
+                if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+                    out.trit_scales[(size_t) bl * (size_t) n + (size_t) col] = (uint8_t) m;
+                    for (int sub = 0; sub < R / 16; ++sub) {
+#if defined(__AVX2__)
+                        const __m128i v = _mm_loadu_si128((const __m128i *) (trits + 16 * sub));
+                        panel[sub][x] = _mm_sign_epi8(_mm_set1_epi8((char) m), v);
+#endif
+#if defined(__BMI2__) && defined(__AVX2__)
+                        // Low two bits of each signed trit: -1 -> 11, 0 -> 00, 1 -> 01.
+                        const uint32_t sign = (uint32_t) _mm_movemask_epi8(v);
+                        const uint32_t nz = (uint32_t) ~_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_setzero_si128()));
+                        const uint32_t word = _pdep_u32(nz, 0x55555555u) | _pdep_u32(sign, 0xaaaaaaaau);
+#else
+                        uint32_t word = 0;
+                        for (int j = 0; j < 16; ++j)
+                            word |= ((uint32_t) trits[sub * 16 + j] & 3u) << (2 * j);
+#endif
+                        out.trits2[(size_t) (bl * (R / 16) + sub) * (size_t) n + (size_t) col] = word;
                     }
-                    out.trits2[(size_t) (bl * (R / 16) + sub) * (size_t) n + (size_t) col] = word;
-                }
-                for (int e = 0; e < R; ++e) {
-                    out.w8[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int8_t) ((int) trits[e] * (int) m);
-                }
-            } else {
-                for (int e = 0; e < R; ++e) {
-                    out.w16[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int16_t) ((int) trits[e] * (int) m);
+#if defined(__AVX2__)
+                    if (x < (width & ~15)) continue;
+#endif
+                    for (int e = 0; e < R; ++e) {
+                        out.w8[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int8_t) ((int) trits[e] * (int) m);
+                    }
+                } else {
+                    for (int e = 0; e < R; ++e) {
+                        out.w16[(size_t) (k0 + e) * (size_t) n + (size_t) col] = (int16_t) ((int) trits[e] * (int) m);
+                    }
                 }
             }
+#if defined(__AVX2__)
+            if (scale_mode == PTQ1_SCALE_COL_MAX_NORM7) {
+                for (int sub = 0; sub < R / 16; ++sub)
+                    for (int x = 0; x + 16 <= width; x += 16)
+                        transpose_trits(panel[sub] + x, out.w8.data() + (bl * R + sub * 16) * n + start + x, n);
+            }
+#endif
         }
     });
     if (bad_scale.load(std::memory_order_relaxed)) {

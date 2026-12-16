@@ -243,6 +243,34 @@ digest ts::digest_out() {
     return out;
 }
 
+void digest_four(ts (&h)[4], const uint8_t * src, size_t len, digest * out) {
+    size_t off = 0;
+#if defined(__AVX2__)
+    if (h[0].pos == h[1].pos && h[0].pos == h[2].pos && h[0].pos == h[3].pos && len >= 2 * RATE) {
+        off = RATE - h[0].pos;
+        for (int j = 0; j < 4; ++j) h[j].absorb(src + j * len, off);
+        __m256i v[25];
+        for (int i = 0; i < 25; ++i) {
+            v[i] = _mm256_set_epi64x(h[3].st[i], h[2].st[i], h[1].st[i], h[0].st[i]);
+        }
+        for (; len - off >= RATE; off += RATE) {
+            for (int i = 0; i < RATE / 8; ++i) {
+                uint64_t lane[4];
+                for (int j = 0; j < 4; ++j) memcpy(&lane[j], src + j * len + off + 8 * i, 8);
+                v[i] = _mm256_xor_si256(v[i], _mm256_loadu_si256((const __m256i *) lane));
+            }
+            keccak_p12_x4(v);
+        }
+        for (int i = 0; i < 25; ++i) {
+            uint64_t lane[4];
+            _mm256_storeu_si256((__m256i *) lane, v[i]);
+            for (int j = 0; j < 4; ++j) h[j].st[i] = lane[j];
+        }
+    }
+#endif
+    for (int j = 0; j < 4; ++j) out[j] = h[j].absorb(src + j * len + off, len - off).digest_out();
+}
+
 field_stream ts::reader() {
     finalize();
     field_stream fs;

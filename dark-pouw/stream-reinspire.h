@@ -82,6 +82,7 @@ struct stream_weight {
 // The block work that a device can take over: the chain inputs W+_k and W-_k (each n/2 x n residues mod q) of output
 // block jb (coefficients), from the weight and the Montgomery spectra of the A blocks over the auxiliary prime ZC_Q_RLWE
 // ([(2 b + limb) n + slot], two centered 29-bit limbs).
+struct stream_packed_job;
 struct stream_block_engine {
     virtual ~stream_block_engine() = default;
     virtual bool supports(int ring_n) const = 0;
@@ -117,6 +118,12 @@ struct stream_block_engine {
         (void) packed_rows; (void) block_cols; (void) ksk_a_hat; (void) key_slots;
         (void) jbs; (void) want_masks; (void) out_blocks; (void) a1_blocks; (void) a2_blocks;
         err = "pack_blocks_gpu not supported by this block engine";
+        return false;
+    }
+    // Optional joint dispatch. Each job retains its own public spectra and
+    // output range. A false return selects the ordinary per-matrix path.
+    virtual bool pack_window(const stream_params &, const std::vector<std::vector<uint64_t>> &,
+                             const uint64_t *, const uint64_t *, std::vector<stream_packed_job> &) {
         return false;
     }
 };
