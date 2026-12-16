@@ -150,20 +150,77 @@ impl<'a> PaidClient<'a> {
             custody,
         )
         .map_err(|e| e.to_string())?;
+        Ok(Self::before_binding(meter, scope, Funding::Draft, outbox))
+    }
+
+    /// Recover a previously approved reservation from an authenticated,
+    /// independently pinned operator record. Never opens a new channel or
+    /// writes a new approval. The caller must verify the grant, including
+    /// its asset and approval nonce, before invoking this method.
+    pub fn resume_approved(
+        model: &'a super::PaidVerifier<'a>,
+        prompt: &[u32],
+        temp: u32,
+        outbox: &Path,
+        custody: &Word,
+        approved: &FundingSummary,
+    ) -> Result<Self, String> {
+        check_model(&model.0)?;
+        if approved.model != REGISTERED
+            || approved.nonce == [0; 32]
+            || approved.scope == [0; 32]
+            || approved.amount == 0
+            || approved
+                .terms
+                .unit_price
+                .checked_mul(approved.terms.max_ticks)
+                != Some(approved.amount)
+        {
+            return Err("invalid retained approval".into());
+        }
+        let meter = InferenceMeter::resume(
+            &model.0,
+            &config(),
+            prompt,
+            temp,
+            approved.scope,
+            approved.terms,
+            outbox,
+            custody,
+            0,
+            [0; 32],
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(Self::before_binding(
+            meter,
+            approved.scope,
+            Funding::Approved(approved.clone()),
+            outbox,
+        ))
+    }
+
+    fn before_binding(
+        meter: InferenceMeter<'a>,
+        scope: Word,
+        funding: Funding,
+        outbox: &Path,
+    ) -> Self {
+        let expiry = meter.terms().expiry_slot;
         let mut client = Self {
             heartbeat: None,
             publication_floor: AtomicU64::new(0),
             meter,
             scope,
             failed: false,
-            funding: Funding::Draft,
+            funding,
             policy: None,
             acknowledged: 0,
             last: None,
             pending: None,
         };
         client.heartbeat = Heartbeat::configured(outbox, client.status(0), expiry);
-        Ok(client)
+        client
     }
 
     fn publish(&self, observed_slot: Option<u64>) {
@@ -320,6 +377,15 @@ impl<'a> PaidClient<'a> {
         policy: &mut InferencePolicy<'_, A, F>,
         offer: VrfServerCommitment,
     ) -> Result<Word, String> {
+        self.request_inner(policy, offer, false)
+    }
+
+    fn request_inner<A: CallAuthenticator, F: FloorChecker>(
+        &mut self,
+        policy: &mut InferencePolicy<'_, A, F>,
+        offer: VrfServerCommitment,
+        stage: bool,
+    ) -> Result<Word, String> {
         self.publish(Some(policy.portal.current_era()));
         let pin = self.check_policy(policy)?;
         if self.awaiting_ack() {
@@ -332,7 +398,12 @@ impl<'a> PaidClient<'a> {
             return Ok(pending.call.nonce());
         }
         self.failed = true;
-        let call = policy.request(&mut self.meter, offer).map_err(|e| {
+        let call = if stage {
+            policy.request_staged(&mut self.meter, offer)
+        } else {
+            policy.request(&mut self.meter, offer)
+        }
+        .map_err(|e| {
             self.publish(None);
             e.to_string()
         })?;
@@ -427,7 +498,7 @@ impl<'a> PaidClient<'a> {
         let model = &model.0;
         check_model(model)?;
         Self::resume_inner(
-            model, prompt, temp, lease, outbox, custody, policy, frontier,
+            model, prompt, temp, lease, outbox, custody, policy, frontier, false,
         )
     }
 
@@ -441,6 +512,7 @@ impl<'a> PaidClient<'a> {
         custody: &Word,
         policy: &InferencePolicy<'_, A, F>,
         mut frontier: ClientFrontier,
+        recorded_admission: bool,
     ) -> Result<Self, String> {
         check_resume_era(lease, policy.portal.current_era())?;
         if frontier.scope != lease.scope
@@ -474,6 +546,18 @@ impl<'a> PaidClient<'a> {
             None => reopen(prior, None)?,
             Some(pending) => match reopen(prior, Some(pending.call.nonce())) {
                 Ok(meter) => meter,
+                // In recorded mode an admitted request can precede the
+                // local pending write. Accept only the exact preceding
+                // settled state. A foreign pending challenge never matches.
+                Err(_)
+                    if recorded_admission
+                        && policy
+                            .portal
+                            .async_powercall(pending.call.id())
+                            .is_some_and(|r| r.status == PowercallStatus::Pending) =>
+                {
+                    reopen(prior, None)?
+                }
                 Err(_) => {
                     // A successful payment may already be durable even when
                     // its return packet never reached the caller.

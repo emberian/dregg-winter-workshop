@@ -672,3 +672,5 @@ fn interrupted_successor_requires_paid_prefix() {
         )
         .unwrap();
 }
+
+mod network;

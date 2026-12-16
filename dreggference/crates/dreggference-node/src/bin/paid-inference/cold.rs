@@ -12,7 +12,7 @@ struct Context {
     controller: Digest,
     initial_slot: u64,
     observed_slot: u64,
-    index: u64,
+    index: Option<u64>,
     client_pin: Digest,
 }
 
@@ -35,12 +35,27 @@ pub(super) struct Store<'a> {
     path: &'a Path,
     context: Context,
     current: Option<Digest>,
+    expiry_slot: u64,
     poisoned: bool,
 }
 
 impl<'a> Store<'a> {
+    #[cfg(test)]
     pub fn create(p: &Purchase, path: &'a Path, cm: Digest, slot: u64, index: u64) -> Result<Self> {
+        Self::create_at(p, path, cm, slot, Some(index))
+    }
+    fn create_at(
+        p: &Purchase,
+        path: &'a Path,
+        cm: Digest,
+        slot: u64,
+        index: Option<u64>,
+    ) -> Result<Self> {
+        if slot >= p.expiry_slot || index.is_some_and(|i| i >= 1 << 24) {
+            return Err("invalid initial controller slot or leaf".into());
+        }
         Ok(Self {
+            expiry_slot: p.expiry_slot,
             store: CheckpointStore::create(
                 &p.session_dir.join("controller.checkpoint"),
                 p.scope.0,
@@ -58,12 +73,20 @@ impl<'a> Store<'a> {
             },
         })
     }
+    #[cfg(test)]
     pub fn resume(
         p: &Purchase,
         path: &'a Path,
         cm: Digest,
         index: u64,
     ) -> Result<(Self, Vec<u8>, Digest)> {
+        let entry = Self::restore(p, path, cm)?;
+        if entry.0.index() != Some(index) {
+            return Err("wrong funded index".into());
+        }
+        Ok(entry)
+    }
+    pub fn restore(p: &Purchase, path: &'a Path, cm: Digest) -> Result<(Self, Vec<u8>, Digest)> {
         let latest = private_bytes(path)?;
         let pin = latest
             .as_slice()
@@ -82,7 +105,7 @@ impl<'a> Store<'a> {
         }
         let context: Context = serde_json::from_slice(&checkpoint.frontier)
             .map_err(|_| "invalid controller context")?;
-        if context.index != index
+        if context.index.is_some_and(|i| i >= 1 << 24)
             || context.controller != identity(p)
             || context.initial_slot > context.observed_slot
             || context.observed_slot >= p.expiry_slot
@@ -96,11 +119,40 @@ impl<'a> Store<'a> {
                 path,
                 context,
                 current: Some(pin),
+                expiry_slot: p.expiry_slot,
                 poisoned: false,
             },
             checkpoint.controller,
             client_pin,
         ))
+    }
+    pub fn index(&self) -> Option<u64> {
+        self.context.index
+    }
+    pub fn bind(&mut self, bank: u64, index: u64) -> Result<()> {
+        if self.index().is_some()
+            || bank < self.floor()
+            || bank >= self.expiry_slot
+            || index >= 1 << 24
+        {
+            return Err("invalid first funding observation".into());
+        }
+        self.context.initial_slot = bank;
+        self.context.observed_slot = bank;
+        self.context.index = Some(index);
+        Ok(())
+    }
+    pub fn approve(
+        p: &Purchase,
+        path: &'a Path,
+        cm: Digest,
+        slot: u64,
+        nonce: Digest,
+    ) -> Result<Self> {
+        let mut store = Self::create_at(p, path, cm, slot, None)?;
+        let pair = approval(p, nonce)?;
+        store.publish(slot, pair)?;
+        Ok(store)
     }
     pub fn initial_slot(&self) -> u64 {
         self.context.initial_slot
@@ -121,8 +173,8 @@ impl<'a> Store<'a> {
         if self.poisoned {
             return Err("publication interrupted, reopen from the independent pin".into());
         }
-        if slot < self.floor() {
-            return Err("controller slot regressed".into());
+        if slot < self.floor() || slot >= self.expiry_slot {
+            return Err("controller slot regressed or lease expired".into());
         }
         let next = Context {
             client_pin,
@@ -336,4 +388,203 @@ fn cold_wait_interrupted_before_pin_never_recreates_authority() {
     assert!(err.contains("prepare-refund"));
     assert!(!pin.exists());
     assert!(!session.path().join("controller.checkpoint").exists());
+}
+
+/// Exactly one copy. An absent exposed request is never regenerated from
+/// the checkpoint. The wallet must also deduplicate by commitment.
+pub fn request_path(p: &Purchase) -> Result<PathBuf> {
+    let staged = p.session_dir.join("wallet.intent");
+    let visible = p.session_dir.join("request.json");
+    let present = |path: &Path| match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Ok(m) if m.is_file() => Ok(true),
+        _ => Err("invalid wallet request path"),
+    };
+    match (present(&staged)?, present(&visible)?) {
+        (true, false) => Ok(staged),
+        (false, true) => Ok(visible),
+        _ => Err("missing or ambiguous private wallet request".into()),
+    }
+}
+
+/// Publish once under the exclusive controller lock in the private session.
+/// An existing request is never replaced, including after a wallet timeout.
+pub fn expose(p: &Purchase) -> Result<()> {
+    let source = request_path(p)?;
+    let visible = p.session_dir.join("request.json");
+    if source != visible {
+        if p.session_dir
+            .join("opening.json")
+            .try_exists()
+            .map_err(|_| "cannot inspect opening")?
+        {
+            return Err("opening exists before wallet publication".into());
+        }
+        fs::rename(source, visible).map_err(|_| "cannot expose wallet request")?;
+        File::open(&p.session_dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|_| "cannot sync wallet request")?;
+    }
+    Ok(())
+}
+
+fn approval(p: &Purchase, nonce: Digest) -> Result<(Vec<u8>, Digest)> {
+    if nonce == [0; 32] {
+        return Err("missing wallet approval".into());
+    }
+    let bytes = private_bytes(&request_path(p)?)?;
+    let plan = private_bytes(&p.session_dir.join("model.plan"))?;
+    if plan.len() != 32 {
+        return Err("missing approved model plan".into());
+    }
+    let digest = sha256(&[
+        b"DRG/paid-inference/intent/v1",
+        &identity(p),
+        &nonce,
+        &plan,
+        &bytes,
+    ]);
+    let tag = blake3::keyed_hash(&p.custody.0, &digest);
+    Ok((nonce.to_vec(), *tag.as_bytes()))
+}
+
+pub fn restore_approval(
+    p: &Purchase,
+    bytes: &[u8],
+    pin: Digest,
+    terms: dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+) -> Result<dreggference_node::paid_service::FundingSummary> {
+    let nonce = bytes.try_into().map_err(|_| "invalid wallet approval")?;
+    let (_, expected) = approval(p, nonce)?;
+    if blake3::Hash::from_bytes(expected) != blake3::Hash::from_bytes(pin) {
+        return Err("wallet request differs from approved intent".into());
+    }
+    Ok(dreggference_node::paid_service::FundingSummary {
+        scope: p.scope.0,
+        asset: p.asset.0,
+        terms,
+        amount: terms
+            .max_ticks
+            .checked_mul(terms.unit_price)
+            .ok_or("invalid approved amount")?,
+        model: dreggference_node::paid_service::REGISTERED,
+        nonce,
+    })
+}
+
+#[test]
+fn approved_intent_survives_wallet_wait_without_a_second_request() {
+    let session = tempfile::tempdir().unwrap();
+    let trusted = tempfile::tempdir().unwrap();
+    let pin = trusted.path().join("latest");
+    let dir = session.path();
+    let mut p = recovery::test_purchase(dir);
+    let bank = recovery::bank::fixture(dreggference_node::chain::payword::sbf_key_digest());
+    let terms = *bank.channel.terms();
+    let staged = dir.join("wallet.intent");
+    let published = dir.join("request.json");
+    let plan = dir.join("model.plan");
+    save(&plan, &[2; 32]).unwrap();
+    let cm = save_request_at(&staged, &bank.pool, &terms, 10, &[7; 32], &[8; 24]).unwrap();
+    let expected = private_bytes(&staged).unwrap();
+    let nonce = [3; 32];
+    // Stop after the initial pin is durable, before the wallet path exists.
+    drop(Store::approve(&p, &pin, cm, 18, nonce).unwrap());
+    assert!(!published.exists());
+    assert_eq!(recovery::reservation(&p).unwrap().3, cm);
+    p.steps -= 1;
+    assert!(Store::restore(&p, &pin, cm).is_err());
+    p.steps += 1;
+    let (store, body, tag) = Store::restore(&p, &pin, cm).unwrap();
+    assert_eq!(store.index(), None);
+    assert!(restore_approval(&p, &[4; 32], tag, terms).is_err());
+    p.custody.0[0] ^= 1;
+    assert!(restore_approval(&p, &body, tag, terms).is_err());
+    p.custody.0[0] ^= 1;
+    save(&plan, &[5; 32]).unwrap();
+    assert!(restore_approval(&p, &body, tag, terms).is_err());
+    save(&plan, &[2; 32]).unwrap();
+    save(&staged, b"modified").unwrap();
+    assert!(restore_approval(&p, &body, tag, terms).is_err());
+    assert!(!published.exists());
+    save(&staged, &expected).unwrap();
+    let grant = restore_approval(&p, &body, tag, terms).unwrap();
+    assert_eq!((grant.nonce, grant.amount), (nonce, 10));
+    expose(&p).unwrap();
+    assert!(!staged.exists());
+    let before = fs::metadata(&published).unwrap();
+    save(&dir.join("STOP"), b"").unwrap();
+    assert!(wait_for_wallet(&p).is_err());
+    drop(store);
+
+    // Resume after a lost wallet reply. The same inode remains visible.
+    let (mut store, body, tag) = Store::restore(&p, &pin, cm).unwrap();
+    assert_eq!(
+        restore_approval(&p, &body, tag, terms).unwrap().nonce,
+        nonce
+    );
+    expose(&p).unwrap();
+    assert_eq!(
+        private_bytes(&published).unwrap().as_slice(),
+        expected.as_slice()
+    );
+    assert_eq!(
+        before.modified().unwrap(),
+        fs::metadata(&published).unwrap().modified().unwrap()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(before.ino(), fs::metadata(&published).unwrap().ino());
+    }
+    assert!(store.bind(17, 1).is_err());
+    store.bind(20, 1).unwrap();
+    assert!(store.bind(20, 2).is_err());
+    store.publish(20, (vec![1; 16], [4; 32])).unwrap();
+    drop(store);
+    assert!(Store::resume(&p, &pin, cm, 2).is_err());
+    let (bound, _, _) = Store::resume(&p, &pin, cm, 1).unwrap();
+    assert_eq!(bound.initial_slot(), 20);
+    fs::remove_file(&published).unwrap();
+    assert!(expose(&p).is_err());
+    assert!(!published.exists());
+}
+
+#[test]
+fn bank_binding_and_expiry_bound_every_published_slot() {
+    let session = tempfile::tempdir().unwrap();
+    let trusted = tempfile::tempdir().unwrap();
+    let path = trusted.path().join("latest");
+    let p = recovery::test_purchase(session.path());
+    let cm = [7; 32];
+    let expiry = p.expiry_slot;
+    let prior = expiry - 5;
+    let bank = expiry - 1;
+    assert!(Store::create_at(&p, &path, cm, expiry, None).is_err());
+    let mut store = Store::create_at(&p, &path, cm, prior, None).unwrap();
+    store.publish(prior, (vec![1], [2; 32])).unwrap();
+    let pin = fs::read(&path).unwrap();
+    assert!(store.bind(expiry, 1).is_err());
+    assert!(store.bind(expiry + 1, 1).is_err());
+    assert!(store.index().is_none());
+    store.bind(bank, 1).unwrap();
+    assert_eq!(store.floor(), bank);
+    for slot in [prior, bank - 1, expiry, expiry + 1] {
+        assert!(store.publish(slot, (vec![3], [4; 32])).is_err());
+        assert_eq!(fs::read(&path).unwrap(), pin);
+    }
+    drop(store);
+    let (mut restored, bytes, _) = Store::restore(&p, &path, cm).unwrap();
+    assert_eq!(bytes, [1]);
+    assert_eq!(restored.index(), None);
+    assert_eq!(restored.floor(), prior);
+    restored.bind(bank, 1).unwrap();
+    restored.publish(bank, (vec![3], [4; 32])).unwrap();
+    drop(restored);
+    let (mut bound, bytes, _) = Store::resume(&p, &path, cm, 1).unwrap();
+    assert_eq!(bytes, [3]);
+    assert_eq!((bound.initial_slot(), bound.floor()), (bank, bank));
+    let pin = fs::read(&path).unwrap();
+    assert!(bound.publish(expiry, (vec![5], [6; 32])).is_err());
+    assert_eq!(fs::read(&path).unwrap(), pin);
 }

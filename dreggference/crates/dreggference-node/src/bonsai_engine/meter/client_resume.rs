@@ -506,6 +506,21 @@ impl<'a> InferenceMeter<'a> {
         (pay_seed, mac_key)
     }
 
+    /// A new controller snapshot must be reopenable under the payer's
+    /// existing custody. Check before advancing either state machine.
+    pub(crate) fn matches_custody(&self, custody: &Digest) -> bool {
+        let (_, key) = Self::job_keys(
+            custody,
+            &self.checkpoint.salt,
+            self.channel.current_voucher().allowance_id,
+            self.terms().chan_domain(),
+            self.model_plan,
+            self.chain().prompt_digest(),
+            self.temperature_q16,
+        );
+        blake3::Hash::from_bytes(*key) == blake3::Hash::from_bytes(*self.mac_key)
+    }
+
     /// Read authenticated local history without loading the model or creating
     /// authority for another request. Retain the journal lock until done.
     pub fn issued_history(
@@ -680,6 +695,34 @@ impl<'a> InferenceMeter<'a> {
         Ok(nonce)
     }
 
+    /// Finish an authenticated, pinned request on the prior decision.
+    /// Never generate a nonce or replace a different outstanding challenge.
+    pub(crate) fn commit_admission(
+        &mut self,
+        offer: VrfServerCommitment,
+        nonce: Digest,
+    ) -> Result<(), InferenceError> {
+        if self.failed
+            || self.channel.remaining_ticks() == 0
+            || self.pending.is_some_and(|p| p != (offer, nonce))
+        {
+            return Err(engine_err("cannot replace an inference challenge"));
+        }
+        self.pending = Some((offer, nonce));
+        self.save_pending()
+    }
+
+    pub(crate) fn restore_admission(
+        &mut self,
+        offer: VrfServerCommitment,
+        nonce: Digest,
+    ) -> Result<(), InferenceError> {
+        if self.pending == Some((offer, nonce)) {
+            return Ok(());
+        }
+        self.commit_admission(offer, nonce)
+    }
+
     /// Save the challenge before the controller exposes it. In case of a
     /// failed sync the caller must reopen against the authoritative frontier.
     pub(super) fn save_pending(&mut self) -> Result<(), InferenceError> {
@@ -759,11 +802,17 @@ impl<'a> InferenceMeter<'a> {
         digest: Digest,
     ) -> Result<TabTickFrame, InferenceError> {
         let checkpoint = Self::saved_payment(path, scope, terms)?;
-        if checkpoint.digest != digest || checkpoint.tokens.len() != tick as usize {
+        let frame = TabTickFrame::from_wire_bytes(&checkpoint.frame)
+            .map_err(|_| engine_err("bad payment frame"))?;
+        // Decode already sizes the token history from the wire tick. Check
+        // the exported frame directly against the independent receipt too.
+        if frame.tick != tick
+            || checkpoint.digest != digest
+            || checkpoint.tokens.len() != tick as usize
+        {
             return Err(engine_err("payment does not match controller receipt"));
         }
-        TabTickFrame::from_wire_bytes(&checkpoint.frame)
-            .map_err(|_| engine_err("bad payment frame"))
+        Ok(frame)
     }
 
     fn saved_payment(
@@ -824,6 +873,30 @@ mod tests {
                 .unwrap();
             *client.terms()
         };
+        let recover =
+            |tick| InferenceMeter::recover_confirmed_frame(&path, scope, terms, tick, digest);
+        assert_eq!(recover(2).unwrap().tick, 2);
+        assert!(recover(1).is_err());
+        // Keep the genuine tick-2 frame but delete one token. The public
+        // checksum must be valid so the decoder sees the truncated history.
+        let original = {
+            let journal = Journal::lock(&path, ROLE, &scope, &terms.app_tag()).unwrap();
+            let data = journal.read().unwrap();
+            journal
+                .save(&[&data[..HEADER], &data[HEADER + 4..]], false)
+                .unwrap();
+            let short = journal.read().unwrap();
+            assert_eq!(short.len(), HEADER + 4 + MAC);
+            assert!(Checkpoint::decode(&short, terms.max_ticks).is_err());
+            data
+        };
+        assert!(recover(1).is_err());
+        assert!(recover(2).is_err());
+        Journal::lock(&path, ROLE, &scope, &terms.app_tag())
+            .unwrap()
+            .save(&[&original], false)
+            .unwrap();
+        assert_eq!(recover(2).unwrap().tick, 2);
         let resume = || {
             InferenceMeter::resume(
                 &model, &cfg, &prompt, 65536, scope, terms, &path, &custody, 2, digest, None,

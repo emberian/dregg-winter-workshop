@@ -71,6 +71,13 @@ impl ClientFrontier {
 }
 
 impl<'a> PaidClient<'a> {
+    fn check_custody(&self, custody: &Word) -> Result<(), String> {
+        if !self.meter.matches_custody(custody) {
+            return Err("checkpoint custody differs from payer".into());
+        }
+        Ok(())
+    }
+
     pub fn pending_offer(&self) -> Option<VrfServerCommitment> {
         self.pending.as_ref().map(|p| p.offer)
     }
@@ -83,6 +90,7 @@ impl<'a> PaidClient<'a> {
         history: &mut ControllerHistory,
         custody: &Word,
     ) -> Result<(Vec<u8>, Word), String> {
+        self.check_custody(custody)?;
         self.check_policy(policy)?;
         let frontier = self.frontier()?;
         if let Some(call) = self
@@ -96,6 +104,47 @@ impl<'a> PaidClient<'a> {
         frontier.pair(history, custody)
     }
 
+    /// Admit a request without exposing its challenge until two writes
+    /// succeed. The authenticated controller snapshot is the write-ahead
+    /// record. The callback must durably publish the returned pin before
+    /// reporting success. On any uncertain write, discard the session and
+    /// reopen using the latest independently trusted pin.
+    pub fn request_recorded<A: CallAuthenticator, F: FloorChecker>(
+        &mut self,
+        policy: &mut InferencePolicy<'_, A, F>,
+        offer: VrfServerCommitment,
+        history: &mut ControllerHistory,
+        custody: &Word,
+        save: impl FnOnce(Vec<u8>, Word) -> Result<(), String>,
+    ) -> Result<Word, String> {
+        self.check_custody(custody)?;
+        self.frontier()?.matches_history(history)?;
+        let retry = self.pending.is_some();
+        let nonce = self.request_inner(policy, offer, true)?;
+        if retry {
+            // The matching challenge is already durable. Never issue a
+            // replacement or create a second callback.
+            return Ok(nonce);
+        }
+        let record = self.checkpoint(policy, history, custody);
+        self.failed = true;
+        let committed = record
+            .and_then(|(body, pin)| save(body, pin))
+            .and_then(|()| {
+                self.meter
+                    .commit_admission(offer, nonce)
+                    .map_err(|e| e.to_string())
+            });
+        if let Err(err) = committed {
+            self.pending = None;
+            self.publish(None);
+            return Err(err);
+        }
+        self.failed = false;
+        self.publish(Some(policy.portal.current_era()));
+        Ok(nonce)
+    }
+
     /// Commit the resolved callback while the durable client still points
     /// to its original challenge. No frame is released on storage failure.
     pub fn fulfill_recorded<A: CallAuthenticator, F: FloorChecker>(
@@ -106,6 +155,7 @@ impl<'a> PaidClient<'a> {
         custody: &Word,
         save: impl FnOnce(Vec<u8>, Word) -> Result<(), String>,
     ) -> Result<(u32, TabTickFrame), String> {
+        self.check_custody(custody)?;
         let frontier = self.frontier()?;
         frontier.matches_history(history)?;
         self.fulfill_after_snapshot(policy, response, |policy, call| {
@@ -181,8 +231,8 @@ impl<'a> PaidClient<'a> {
             let frontier =
                 ClientFrontier::restore(frontier, sha256(&[frontier]), custody, lease, policy)?;
             frontier.matches_history(&history)?;
-            let client = Self::resume_inner(
-                model, prompt, temp, lease, outbox, custody, policy, frontier,
+            let mut client = Self::resume_inner(
+                model, prompt, temp, lease, outbox, custody, policy, frontier, true,
             )?;
             // A completed payment write can promote the pending handle to
             // last during resume_inner. Validate that new frontier too.
@@ -196,6 +246,14 @@ impl<'a> PaidClient<'a> {
                     client.pending_offer(),
                 )
                 .map_err(|e| e.to_string())?;
+            // Only after every independent check succeeds may the pinned
+            // transition replace the previous buyer checkpoint.
+            if let Some(pending) = &client.pending {
+                client
+                    .meter
+                    .restore_admission(pending.offer, pending.call.nonce())
+                    .map_err(|e| e.to_string())?;
+            }
             Ok((client, history))
         })();
         if result.is_err() {

@@ -231,6 +231,20 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         nonce: [u8; 32],
         pin: [u8; 32],
     ) -> Result<(InferenceCall, [u8; 48]), InferenceError> {
+        self.retained_handle(id, tick, nonce, pin, false)
+    }
+
+    // A paid donor receipt remains historical evidence for an already
+    // published transfer. A pending callback or isolated client always
+    // needs the live lease, including after controller reconstruction.
+    fn retained_handle(
+        &self,
+        id: u64,
+        tick: u32,
+        nonce: [u8; 32],
+        pin: [u8; 32],
+        paid_donor: bool,
+    ) -> Result<(InferenceCall, [u8; 48]), InferenceError> {
         self.check_policy()?;
         let fail = || engine_err("unavailable inference control history");
         let req = self.portal.async_powercall(id).ok_or_else(fail)?;
@@ -242,7 +256,10 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
             || soon.header.soon_id != id
             || req.soon_id != id
             || req.request.request_port_commit48(id) != req.request_port_commit48
-            || req.request.expiry_era <= self.portal.current_era()
+            || (req.request.expiry_era <= self.portal.current_era()
+                && !(paid_donor
+                    && self.publication.is_some()
+                    && matches!(req.status, PowercallStatus::Fulfilled { .. })))
         {
             return Err(fail());
         }
@@ -272,6 +289,25 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
         &mut self,
         client: &mut InferenceMeter,
         commit: VrfServerCommitment,
+    ) -> Result<InferenceCall, InferenceError> {
+        self.admit_request(client, commit, true)
+    }
+
+    /// Private preparation for the recorded buyer. It must persist the
+    /// controller pin and finish the buyer write before exposing the nonce.
+    pub(crate) fn request_staged(
+        &mut self,
+        client: &mut InferenceMeter,
+        commit: VrfServerCommitment,
+    ) -> Result<InferenceCall, InferenceError> {
+        self.admit_request(client, commit, false)
+    }
+
+    fn admit_request(
+        &mut self,
+        client: &mut InferenceMeter,
+        commit: VrfServerCommitment,
+        persist: bool,
     ) -> Result<InferenceCall, InferenceError> {
         self.check_policy()?;
         let now = self.portal.current_era();
@@ -322,9 +358,11 @@ impl<A: CallAuthenticator, F: FloorChecker> InferencePolicy<'_, A, F> {
                 })
             });
         if opened.is_ok() {
-            if let Err(err) = client.save_pending() {
-                self.lair.soons = previous_soons;
-                return Err(err);
+            if persist {
+                if let Err(err) = client.save_pending() {
+                    self.lair.soons = previous_soons;
+                    return Err(err);
+                }
             }
             *self.portal = staged;
         } else {
