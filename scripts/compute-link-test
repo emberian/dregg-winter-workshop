@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Exercise the private link's two socket roles without a model or wallet.
+
+The records mimic already validated Rust artifacts. These controls test
+channel binding and transport, not the validity of a cryptographic grant.
+"""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import runpy
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+link = runpy.run_path(str(Path(__file__).with_name("compute-private-link")))
+connect, accept = link["connect"], link["accept"]
+read, seal, unseal = link["read"], link["seal"], link["unseal"]
+
+
+class Binding(unittest.TestCase):
+    def setUp(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.buyer, self.state = (Path(root.name) / s for s in ("buyer", "operator"))
+        self.leaf = bytes(range(32))
+        self.held = self.state / self.leaf.hex()
+        self.buyer.mkdir()
+        self.held.mkdir(parents=True)
+        self.ticks = 3
+        self.job = b"\0" * 31 + b"\1"
+        self.pin = bytes(range(89))
+        self.reservation = bytearray(4199)
+        self.reservation[:11] = b"DRGHLD01\1\0\0"
+        self.reservation[11:43] = link["digest"](b"private-suffix-operator/v1" + self.pin)
+        self.reservation[43:75] = self.leaf
+        self.reservation[115:123] = b"DRGASK01"
+        self.reservation[123:155] = self.job
+        self.reservation[-84:-52] = self.pin[57:]
+        self.reservation[-20:-16] = self.ticks.to_bytes(4, "little")
+        for directory in (self.buyer, self.held):
+            (directory / "activation.key").write_bytes(b"K" * 32)
+            (directory / "reservation").write_bytes(self.reservation)
+            (directory / "acceptance").write_bytes(b"S" * 2420)
+        for path in (self.buyer / "claim.pin", self.held / "activation.pin"):
+            path.write_bytes(b"F" * 32)
+        (self.buyer / "operator.pin").write_bytes(self.pin)
+        self.hold = self.state / ("held-" + "1" * 31 + "2")
+        self.hold.write_bytes(b"H" * 32)
+        self.seat = self.state / "seat"
+        self.seat.write_bytes(b"DRGSEAT1" + self.leaf + b"H" * 32 + b"\1")
+
+    def pair(self):
+        a, b = socket.socketpair()
+        for sock in (a, b):
+            self.addCleanup(sock.close)
+            sock.settimeout(3)
+        return a, b
+
+    def exchange(self, expect=True):
+        a, b = self.pair()
+        observed = []
+
+        def provider():
+            try:
+                with b:
+                    observed.append(accept(b, self.state))
+            except (EOFError, ValueError, ConnectionError):
+                pass
+
+        thread = threading.Thread(target=provider)
+        thread.start()
+        try:
+            with a:
+                if expect:
+                    keys = connect(a, self.buyer, self.leaf, self.ticks)
+                else:
+                    with self.assertRaises((EOFError, ValueError, ConnectionError)):
+                        connect(a, self.buyer, self.leaf, self.ticks)
+        finally:
+            thread.join(2)
+        self.assertFalse(thread.is_alive())
+        if expect:
+            self.assertEqual(observed, [(self.held, self.leaf, self.ticks, keys)])
+            return keys
+        self.assertEqual(observed, [])
+
+    def test_fresh_connection(self):
+        a, b = self.exchange(), self.exchange()
+        self.assertNotEqual(a, b)
+        self.assertNotEqual(a[0], a[1])
+
+    def test_mismatched_evidence(self):
+        for path in (self.seat, self.hold, self.buyer / "operator.pin",
+                     self.buyer / "claim.pin", self.held / "activation.pin",
+                     self.held / "activation.key", self.buyer / "acceptance",
+                     self.held / "reservation"):
+            with self.subTest(source=path.name):
+                saved = path.read_bytes()
+                path.write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+                self.exchange(False)
+                path.write_bytes(saved)
+        self.exchange()
+
+    def test_released_during_confirmation(self):
+        a, b = self.pair()
+        hello = link["HELLO"].pack(b"DRGACT02", self.leaf, self.ticks, b"N" * 32)
+        key, grant, _ = link["context"](self.buyer, self.leaf, self.ticks)
+        nonce = b"P" * 32
+        proof = link["mac"](key, b"buyer", grant + hello + nonce)
+        a.sendall(hello + proof)
+        check = link["match_seat"]
+
+        def race(*args):
+            check(*args)
+            (self.held / "released").touch()
+
+        with patch.object(link["secrets"], "token_bytes", return_value=nonce), \
+                patch.dict(accept.__globals__, match_seat=race):
+            with self.assertRaisesRegex(ValueError, "inactive"):
+                accept(b, self.state)
+
+    def test_same_proof_on_another_connection(self):
+        hello = link["HELLO"].pack(b"DRGACT02", self.leaf, self.ticks, b"N" * 32)
+        key, grant, _ = link["context"](self.buyer, self.leaf, self.ticks)
+        proof = link["mac"](key, b"buyer", grant + hello + b"A" * 32)
+        for nonce in (b"A" * 32, b"B" * 32):
+            a, b = self.pair()
+            a.sendall(hello + proof)
+            with patch.object(link["secrets"], "token_bytes", return_value=nonce):
+                if nonce == b"A" * 32:
+                    accept(b, self.state)
+                else:
+                    with self.assertRaisesRegex(ValueError, "challenge"):
+                        accept(b, self.state)
+
+    def test_no_legacy_downgrade(self):
+        a, b = self.pair()
+        a.sendall(link["HELLO"].pack(b"DRGACT01", self.leaf, self.ticks, b"N" * 32))
+        with self.assertRaisesRegex(ValueError, "authenticated"):
+            accept(b, self.state)
+        with patch.dict(os.environ, DREGG_COMPACT_ORDER="1", DREGG_LINK_LEGACY="1"):
+            with self.assertRaises(ValueError):
+                link["legacy"]()
+
+    def test_sized_owner_only_records(self):
+        path = self.buyer / "activation.key"
+        path.chmod(0o644)
+        self.exchange(False)
+        path.chmod(0o600)
+        path.write_bytes(b"K" * 33)
+        self.exchange(False)
+        path.unlink()
+        path.symlink_to(self.held / "activation.key")
+        with self.assertRaises(OSError):
+            link["context"](self.buyer, self.leaf, self.ticks)
+
+    def test_records_bound_to_connection_direction_and_order(self):
+        request, response = self.exchange()
+        message = b"unchanged DPW payload"
+        record = seal(request, 0, message)
+        a, b = self.pair()
+        a.sendall(record)
+        self.assertEqual(unseal(b, request, 0), message)
+        for data, key, pos in ((record, request, 1), (record, response, 0),
+                               (record, self.exchange()[0], 0),
+                               (record[:-1] + bytes([record[-1] ^ 1]), request, 0),
+                               (b"\xff" * 4, request, 0)):
+            a.sendall(data)
+            with self.assertRaises(ValueError):
+                unseal(b, key, pos)
+        a.sendall(record[:-1])
+        a.shutdown(socket.SHUT_WR)
+        with self.assertRaises(EOFError):
+            unseal(b, request, 0)
+
+    def test_spawn_only_for_fresh_authorized_grant(self):
+        # The probe exercises actual exec and the inherited socket. It writes
+        # one byte per invocation before looking at its private input.
+        operator = self.state / "probe"
+        marker = self.state / "started"
+        journal = self.state / "journal"
+        journal.mkdir()
+        operator.write_text(
+            f"#!{sys.executable}\n"
+            "import os, socket, sys\n"
+            "with open(os.environ['STARTED'], 'ab') as f: f.write(b'*')\n"
+            "assert sys.argv[sys.argv.index('--pool5-base') + 1] == '24'\n"
+            "s = socket.socket(fileno=0)\n"
+            "assert s.recv(1) == b'Q'\n"
+            "s.sendall(b'A')\n"
+            "assert s.recv(1) == b'K'\n")
+        operator.chmod(0o700)
+        (self.held / "ticks").write_bytes(bytes([self.ticks]))
+        for mode in ("wrong-key", "stale-credit", "used", "fresh"):
+            used = journal / ("dpw1-" + self.leaf.hex())
+            if mode == "used":
+                used.mkdir()
+            elif mode == "fresh":
+                # A separate fresh operator journal for this probe.
+                journal = self.state / "new"
+                journal.mkdir()
+            endpoint = self.state / mode
+            credit = self.leaf + bytes([int(mode == "stale-credit")])
+            (self.held / "credit").write_bytes(credit)
+            (self.buyer / "activation.key").write_bytes(
+                (b"X" if mode == "wrong-key" else b"K") * 32)
+            args = [sys.executable, Path(__file__).with_name("compute-private-link"),
+                    "serve", endpoint, self.state, journal]
+            env = dict(PATH=os.environ["PATH"], DPW_REAL_WORKER=str(operator),
+                       STARTED=str(marker), DREGG_BONSAI_2B_GGUF="unused")
+            with self.subTest(mode=mode), subprocess.Popen(
+                    args, env=env, stderr=subprocess.PIPE) as proc:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not endpoint.is_socket():
+                        self.assertIsNone(proc.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    with socket.socket(socket.AF_UNIX) as remote:
+                        remote.connect(str(endpoint))
+                        if mode == "wrong-key":
+                            with self.assertRaisesRegex(ValueError, "challenge"):
+                                connect(remote, self.buyer, self.leaf, self.ticks)
+                        else:
+                            tx, rx = connect(remote, self.buyer, self.leaf, self.ticks)
+                            if mode == "fresh":
+                                remote.sendall(seal(tx, 0, b"Q"))
+                                remote.settimeout(5)
+                                self.assertEqual(unseal(remote, rx, 0), b"A")
+                                remote.sendall(seal(tx, 1, b"K"))
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                    stderr = proc.communicate(timeout=5)[1]
+                    if mode == "fresh":
+                        self.assertEqual(marker.read_bytes(), b"*")
+                    else:
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertFalse(marker.exists())
+                        self.assertIn({"wrong-key": b"incomplete private stream",
+                                       "stale-credit": b"fresh credit",
+                                       "used": b"already used"}[mode], stderr)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+    def test_bidirectional_stream_exact_across_boundaries(self):
+        tx, rx = self.exchange()
+        buyer, client = self.pair()
+        a, b = self.pair()
+        server, worker = self.pair()
+        tasks = [threading.Thread(target=link["relay"], args=args, daemon=True)
+                 for args in ((client, a, tx, rx), (server, b, rx, tx))]
+        for task in tasks:
+            task.start()
+        try:
+            for size in (1, 144, 65536, 65537):
+                data = bytes(i % 256 for i in range(size))
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    forward = pool.submit(buyer.sendall, data)
+                    back = pool.submit(worker.sendall, data[::-1])
+                    self.assertEqual(read(worker, size, time.monotonic() + 4), data)
+                    self.assertEqual(read(buyer, size, time.monotonic() + 4), data[::-1])
+                    forward.result()
+                    back.result()
+        finally:
+            buyer.shutdown(socket.SHUT_RDWR)
+            for task in tasks:
+                task.join(2)
+                self.assertFalse(task.is_alive())
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    unittest.main(verbosity=2)
