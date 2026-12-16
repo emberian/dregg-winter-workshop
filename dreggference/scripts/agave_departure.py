@@ -33,6 +33,8 @@ from Crypto.Hash import keccak
 from solders.pubkey import Pubkey
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "consensus/recovery"))
+import subprocess
+
 from exit import quote
 from leave import assess
 from reserve import Book
@@ -129,7 +131,50 @@ def observe_wallet(wallet, job, ready):
     assert wallet._answer("spent", spent) == "unavailable"
 
 
+def lean_quote(job, ready, payment=False):
+    binary = os.environ.get("RECOVERY_LEAN")
+    if not binary:
+        return None
+    mode = (
+        "guarantee"
+        if ready is None and payment
+        else "reserve"
+        if ready is None
+        else "pay"
+        if payment
+        else "sweep"
+    )
+    response = subprocess.run(
+        [
+            binary,
+            mode,
+            str(int(bool(ready))),
+            str(slot()),
+            str(job["deadline"]),
+            "36",
+            "2",
+            str(BUDGET),
+        ],
+        text=True,
+        timeout=10,
+        stdout=subprocess.PIPE,
+        check=False,
+    )
+    reply = response.stdout.strip()
+    if response.returncode not in (0, 1):
+        raise ValueError("Lean receiver failed")
+    if reply.startswith("blocked "):
+        raise ValueError(reply)
+    tag, amount = reply.split()
+    if tag != "accepted":
+        raise ValueError(reply)
+    return int(amount)
+
+
 def need(job, ready, *, payment=False):
+    compiled = lean_quote(job, ready, payment)
+    if compiled is not None:
+        return compiled - FEE
     return quote(
         job_id(job),
         complete=ready,
@@ -368,7 +413,8 @@ def run(work, stack):
             pay.missing,
             flush=True,
         )
-        amount = decision.backup
+        amount = need(job, complete, payment=complete) + FEE
+        assert amount == decision.backup
         assert (
             amount <= maximum and amount == need(job, complete, payment=complete) + FEE
         )
