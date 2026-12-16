@@ -135,16 +135,17 @@ fn independent_worker_after_departure_and_lost_payout_reply() -> Result<()> {
         std::thread::sleep(Duration::from_millis(25));
     }
     copy_private(&state, &operator, "provider")?;
-    let collect = |tick: &str| {
-        command(&operator)
+    let collect_from = |root: &Path, tick: &str| {
+        command(root)
             .env("DREGG_LOCAL_WORKER", "43")
             .env("EARNED_EXIT", &exit)
             .arg("payout")
-            .arg(&operator)
+            .arg(root)
             .args([&leaf, tick])
-            .arg(operator.join("provider"))
+            .arg(root.join("provider"))
             .output()
     };
+    let collect = |tick: &str| collect_from(&operator, tick);
     let wrong = collect("2")?;
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
     {
@@ -205,6 +206,75 @@ fn independent_worker_after_departure_and_lost_payout_reply() -> Result<()> {
     assert!(later != terminal);
     let wrong = collect("2")?;
     assert!(!wrong.status.success() && wrong.stdout.is_empty());
+
+    // Reopen fresh worker directories against the same ledger after a
+    // lost ACK. Keep the original paid journal and identity in each copy
+    // and vary only the evidence of the prior withdrawal.
+    let cold = |name: &str| -> Result<(PathBuf, PathBuf, u64)> {
+        let root = work.path().join(name);
+        let job = root.join("jobs").join(&leaf);
+        let mut bytes = 0;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&job)?;
+        for file in ["operator.key", "provider"] {
+            copy_private(&operator, &root, file)?;
+            bytes += fs::metadata(root.join(file))?.len();
+        }
+        for file in ["claim.opening", "worker", "worker.frontier"] {
+            copy_private(&target, &job, file)?;
+            bytes += fs::metadata(job.join(file))?.len();
+        }
+        Ok((root, job, bytes))
+    };
+    let name = format!("candidate-{}", bs58::encode(terminal).into_string());
+    let (compact, compact_job, baseline_bytes) = cold("intent-only")?;
+    copy_private(&target, &compact_job, &name)?;
+    let intent_bytes = fs::metadata(compact_job.join(&name))?.len();
+    assert_eq!(
+        intent_bytes,
+        dreggference_wire::mldsa44::MLDSA44_SIG_LEN as u64
+    );
+    let (bulky, bulky_job, _) = cold("attempt-only")?;
+    let copied = bulky_job.join(attempt.file_name().unwrap());
+    fs::DirBuilder::new().mode(0o700).create(&copied)?;
+    let mut attempt_bytes = 0;
+    for entry in fs::read_dir(&attempt)? {
+        let entry = entry?;
+        copy_private(&attempt, &copied, entry.file_name().to_str().unwrap())?;
+        attempt_bytes += entry.metadata()?.len();
+    }
+    assert!(attempt_bytes > intent_bytes);
+    let missing = collect_from(&bulky, "1")?;
+    assert!(!missing.status.success() && missing.stdout.is_empty());
+    assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(later));
+    let (damaged, damaged_job, _) = cold("damaged-intent")?;
+    let mut changed = fs::read(target.join(&name))?;
+    changed[0] ^= 1;
+    super::super::close::retain(&damaged_job, &name, &changed)?;
+    let invalid = collect_from(&damaged, "1")?;
+    assert!(!invalid.status.success() && invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr)
+        .contains("spent channel differs from operator candidate"));
+    assert_eq!(LocalMarket::open(&ledger)?.pin(), Some(later));
+    // Add only the missing signature to the same copy and try again.
+    copy_private(&target, &bulky_job, &name)?;
+    for root in [&bulky, &compact, &compact] {
+        let retry = collect_from(root, "1")?;
+        assert!(retry.status.success() && retry.stdout == terminal);
+        let market = LocalMarket::open(&ledger)?;
+        assert_eq!(market.pin(), Some(later));
+        assert_eq!(market.pool().unwrap().vault_balance(&QUOTE), before - 3);
+    }
+    assert!(!compact_job
+        .join(attempt.file_name().unwrap())
+        .try_exists()?);
+    eprintln!(
+        "Payout after ACK loss, {baseline_bytes} B common worker state. \
+         Extra {attempt_bytes} B of attempt files or a damaged signature failed. \
+         Extra {intent_bytes} B of signed intent recovered the original terminal twice."
+    );
     for _ in 0..2 {
         let retry = collect("1")?;
         assert!(
