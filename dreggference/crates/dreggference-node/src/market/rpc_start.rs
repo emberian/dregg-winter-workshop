@@ -97,7 +97,7 @@ fn opening(
 // A buyer killed between checkpoint and Prove leaves no FIN. Negotiate
 // transport silence independently of the application deadline: iroh keeps
 // sending heartbeats while either participant is persisting or proving.
-fn session_options(heartbeat: Duration) -> iroh::endpoint::ConnectOptions {
+pub(super) fn session_options(heartbeat: Duration) -> iroh::endpoint::ConnectOptions {
     let transport = iroh::endpoint::QuicTransportConfig::builder()
         .keep_alive_interval(heartbeat)
         .default_path_keep_alive_interval(heartbeat)

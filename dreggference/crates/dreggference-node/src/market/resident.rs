@@ -461,7 +461,7 @@ fn publish(provider: &Provider, endpoint: &str, previous: Option<&str>) -> Resul
 }
 
 /// Separate persistent transport and receipt keys share no seed material.
-fn secret(state: &Path, name: &str, restart: bool) -> Result<zeroize::Zeroizing<Word>> {
+pub(super) fn secret(state: &Path, name: &str, restart: bool) -> Result<zeroize::Zeroizing<Word>> {
     if !restart {
         let bytes = zeroize::Zeroizing::new(draw_os_bytes::<32>().map_err(|e| format!("{e:?}"))?);
         close::retain(state, name, &bytes[..])?;

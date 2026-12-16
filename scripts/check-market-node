@@ -2,8 +2,8 @@
 # Direct iroh over loopback. No public relay, shared operator journal, or live chain.
 set -euo pipefail
 umask 077
-if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid ) ]]; then
-    echo 'usage: check-market-node admission|paid MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
+if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout ) ]]; then
+    echo 'usage: check-market-node admission|paid|payout MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
     exit 2
 fi
 mode=$1
@@ -11,7 +11,7 @@ model=$(realpath "$2")
 node=$(command -v "${MARKET_NODE:-market-node}")
 node=$(realpath "$node")
 command -v jq >/dev/null || { echo "check-market-node requires jq" >&2; exit 1; }
-if [[ $mode == paid ]]; then
+if [[ $mode != admission ]]; then
     exit_host=$(command -v "${EARNED_EXIT:-earned_exit}")
     exit_host=$(realpath "$exit_host")
 fi
@@ -26,7 +26,7 @@ export DREGG_MARKET_ROOT="$root/host/ledger" DREGG_BUYER_HEAD="$root/keys/head"
 observer=
 operator=
 other=
-unset DREGG_OPERATOR_PIN
+unset DREGG_CUT_PAYOUT_COMMIT DREGG_OPERATOR_PIN
 stop() {
     for pid in "$other" "$operator" "$observer"; do
         if [[ -n $pid ]]; then
@@ -130,6 +130,8 @@ if [[ $mode == admission ]]; then
     cmp early.head-before ledger/market-head
     "$node" timeout order 3 3 500 "$pin" >refund
     "$node" balance order 3 3 0 "$pin" <refund >first.bill
+    "$node" recover-balance order 3 3 0 "$pin" >first.recovered
+    cmp first.bill first.recovered
     cat first.bill
 
     # Keep the real observer route and substitute a different signer pin.
@@ -172,20 +174,48 @@ operator=
 cmp before-restart order/funded.bin
 test -s order/result.json
 test ! -e order/worker
-(
-    unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
-    cd "$root/operator"
-    "$node" export-payment state "$leaf" 1 >payment
-)
-export DREGG_OPERATOR_PAYMENT="$root/operator/payment"
-"$node" collect order 3 3 1 "$pin" >authority
-"$exit_host" --withdraw order/exit <authority >terminal
-"$node" balance order 3 3 1 "$pin" <terminal >paid.bill
-cat paid.bill
-mv order/exit/withdrawn.bin withdrawal.saved
-"$node" balance order 3 3 1 "$pin" <terminal >paid.cold
-cmp paid.bill paid.cold
-mv withdrawal.saved order/exit/withdrawn.bin
+if [[ $mode == payout ]]; then
+    # The host keeps only its ordered ledger and funding grants. The
+    # independent wallet gets a pinned descriptor and the actual paid job.
+    kill "$observer"
+    wait "$observer" 2>/dev/null || true
+    observer=
+    mv order "$root/keys/offline-order"
+    "$node" payout-host 127.0.0.1:0 payout-state >payout.log 2>&1 &
+    other=$!
+    ready payout-state/provider "$other"
+    cp payout-state/provider "$root/operator/payout-peer"
+    (
+        unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
+        cd "$root/operator"
+        export EARNED_EXIT="$exit_host"
+        "$node" payout state "$leaf" 1 payout-peer >terminal
+        "$node" payout state "$leaf" 1 payout-peer >retry
+        cmp terminal retry
+    )
+    test ! -e order
+    mv "$root/keys/offline-order" order
+    test ! -e order/exit
+    "$node" recover-balance order 3 3 1 "$pin" >paid.cold
+    "$node" balance order 3 3 1 "$pin" <"$root/operator/terminal" >paid.bill
+    cmp paid.bill paid.cold
+    cat paid.bill
+else
+    (
+        unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
+        cd "$root/operator"
+        "$node" export-payment state "$leaf" 1 >payment
+    )
+    export DREGG_OPERATOR_PAYMENT="$root/operator/payment"
+    "$node" collect order 3 3 1 "$pin" >authority
+    "$exit_host" --withdraw order/exit <authority >terminal
+    "$node" balance order 3 3 1 "$pin" <terminal >paid.bill
+    cat paid.bill
+    mv order/exit/withdrawn.bin withdrawal.saved
+    "$node" balance order 3 3 1 "$pin" <terminal >paid.cold
+    cmp paid.bill paid.cold
+    mv withdrawal.saved order/exit/withdrawn.bin
+fi
 "$node" recover-result "$model" order >recovered.json
 # Compare the actual answer against controller recovery and the accepted
 # withdrawal. A zero exit code from each command alone proves neither.

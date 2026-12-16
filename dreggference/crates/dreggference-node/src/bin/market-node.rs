@@ -13,12 +13,17 @@ Private registered inference and local D12 settlement. No live transactions.
 
 Funding host
   funding-peer LISTEN_IP:PORT STATE
+  payout-host LISTEN_IP:PORT STATE
+  Payout shares private ledger snapshots with funded operators. Run only on
+  a ledger whose operators are trusted to read them. Pin STATE/provider.
   Set DREGG_MARKET_ROOT to the ordered local ledger. Give each operator
   a trusted copy of STATE/provider. Use an independent source for key pins.
 
 Operator
   operator MODEL STATE - PRICE CAPACITY JOBS
   resume-operator MODEL STATE - PRICE CAPACITY JOBS
+  payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
+  Stop serving before payout. Set EARNED_EXIT to the operator wallet binary.
   export-payment STATE BASE58_LEAF EXPECTED_TICK > payment.bin
 
   Set DREGG_LISTEN to a private IP:PORT and DREGG_FUNDING_PEER to the
@@ -49,6 +54,7 @@ Buyer on the funding host
 Settlement on the funding host
   collect ORDER CAPACITY PRICE TICK FUNDED_PIN > authority.bin
   timeout ORDER CAPACITY PRICE SLOT FUNDED_PIN > terminal.bin
+  recover-balance ORDER CAPACITY PRICE TICK FUNDED_PIN
   balance ORDER CAPACITY PRICE TICK FUNDED_PIN < terminal.bin
   encrypted-balance DIR EXIT_AUTHORITY < terminal.bin
 
