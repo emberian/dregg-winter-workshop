@@ -59,6 +59,10 @@ For each query the [existing lookup](../../scripts/epoch27/oblivious_lookup.py) 
 
 Sizes exclude graph description, transport, nonce, version agreement and publisher authentication. This demonstrates a way to separate reusable model certification from input-oblivious selection. It has exponential table cost in the number of unrestricted input bits. Querying both choices reveals the entire permitted function. There is no protection from inference using legitimately obtained outputs, side channels or a malicious implementation. This is variable-time educational code with no deployed service changes.
 
+## Host cost
+
+On an M2 Max, Python 3.15.2 and libsodium, the [small timing control](../../scripts/epoch27/catgrad_bench.py) measured a 0.073 ms clear pass, 14.80 ms proving and 4.99 ms checking the public argument. Hidden registration took 31.09 ms and checking it took 15.02 ms. These are medians of five iterations after one warmup. Public proving takes an existing trace. Registration takes an existing two-input witness, excludes generation of that witness and does not include any online lookup. The proof costs dwarf the computation on this example. The datum to carry forward is the shape of the shared relation, not a speed claim.
+
 ## Reproduce
 
 Use Python 3.10 or later with libsodium providing Ristretto255. The Rust bridge also needs the two Hellas checkouts. The checked-in graph lets the Python controls run without rebuilding Rust.
@@ -67,5 +71,6 @@ Use Python 3.10 or later with libsodium providing Ristretto255. The Rust bridge 
 python3 -B scripts/epoch27/catgrad/check.py
 python3 -B scripts/epoch27/catgrad_cut.py
 python3 -B scripts/epoch27/catgrad_hidden.py
+python3 -B scripts/epoch27/catgrad_bench.py
 (cd hfhss/lean && lake env lean Hfhss/BonsaiContinuation.lean)
 ```
