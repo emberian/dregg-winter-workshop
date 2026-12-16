@@ -10972,7 +10972,43 @@ fn run_layer_ffn_tail_mode<B: BonsaiProjectionBackend>(
         h1[i] = x[i] + attn_out[i];
     }
 
-    let xn2 = norm_rows_mode(&h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps, lw.post_norm_mode)?;
+    ffn_from_residual(model, backend, lw, &h1, rows, math)
+}
+
+impl BonsaiGgufModel {
+    /// Recompute a single feed-forward transition from its post-mixer residual.
+    /// Use a local backend with the agreed quantization. This checks no mixer,
+    /// prefix or sampling, and the caller must authenticate the residual.
+    pub fn replay_ffn_row<B: BonsaiProjectionBackend>(
+        &self,
+        backend: &mut B,
+        index: usize,
+        residual: &[f32],
+    ) -> Result<Vec<f32>, InferenceError> {
+        let lw = self.layers.get(index).ok_or_else(|| engine_err("invalid FFN layer"))?;
+        if residual.len() != self.config.hidden_size || residual.iter().any(|v| !v.is_finite()) {
+            return Err(engine_err("invalid FFN residual"));
+        }
+        backend.begin_step(1)?;
+        let y = ffn_from_residual(self, backend, lw, residual, 1, TokenMathMode::Portable)?;
+        if y.iter().any(|v| !v.is_finite()) {
+            return Err(engine_err("invalid FFN result"));
+        }
+        Ok(y)
+    }
+}
+
+fn ffn_from_residual<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    lw: &BonsaiLayerWeights,
+    h1: &[f32],
+    rows: usize,
+    math: TokenMathMode,
+) -> Result<Vec<f32>, InferenceError> {
+    let cfg = &model.config;
+    let d = cfg.hidden_size;
+    let xn2 = norm_rows_mode(h1, &lw.post_attention_norm, rows, d, cfg.rms_norm_eps, lw.post_norm_mode)?;
     let [gt, up] = run_fused_projection(model, backend, &lw.ffn_gate_up, &xn2, rows)?;
     let act: Vec<f32> = match lw.ffn_mode {
         FfnMode::BilinearGlu => gt

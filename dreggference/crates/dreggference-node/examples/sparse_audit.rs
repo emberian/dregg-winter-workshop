@@ -321,11 +321,14 @@ fn read_pins(plan: &Hash, provider: &str, pins: &str) -> ResultOf<Pins> {
 // claimed prefix in one batch. At the first divergence the PREVIOUS boundary
 // matches both parties. The referee can therefore use the challenger's input.
 fn locate(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
-    use std::io::Write;
     let [provider, pins, witness] = args else {
         return Err("locate PROVIDER_ROOT PINS NEW_WITNESS".into());
     };
     let p = read_pins(plan, provider, pins)?;
+    replay_pins(m, &p, Some(Path::new(witness)))
+}
+fn replay_pins(m: &BonsaiGgufModel, p: &Pins, witness: Option<&Path>) -> ResultOf<()> {
+    use std::io::Write;
     if p.answer.iter().any(|&v| v as usize >= m.config.vocab_size) {
         return Err("out-of-range answer".into());
     }
@@ -340,9 +343,12 @@ fn locate(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
             .advance(&mut Local(Variant::Pinned), &x)?;
         if boundary(i + 1, &y) != p.layers[i + 1] {
             // Do not attribute a batching discrepancy to the provider.
-            if edge(m, &p, i, &x)? {
+            if edge(m, p, i, &x)? {
                 return Err("batch and sequential execution disagree, no verdict".into());
             }
+            let Some(witness) = witness else {
+                return Err(format!("invalid layer {i}").into());
+            };
             let raw: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
             std::fs::File::create_new(witness)?.write_all(&raw)?;
             println!(
@@ -354,7 +360,7 @@ fn locate(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
         }
         x = y;
     }
-    if !endpoints(m, &p, &x)? {
+    if !endpoints(m, p, &x)? {
         return Err("wrong readout or draw".into());
     }
     println!(
@@ -363,8 +369,85 @@ fn locate(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
     );
     Ok(())
 }
-fn referee(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
+// A trusted verifier selects the plan with scripts/epoch27/audit-plan
+// after fixing the roots. Never accept a provider-selected plan.
+fn screen(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
+    let [assignments, base] = args else {
+        return Err("screen PRIVATE_PLAN ARCHIVES".into());
+    };
+    let text = std::fs::read_to_string(assignments)?;
+    let mut seen = [[false; N]; 3];
+    let mut batch = Vec::new();
+    for line in text.lines() {
+        let cells: Vec<_> = line.split_whitespace().collect();
+        let [slot, provider, index, extra] = cells.as_slice() else {
+            return Err("bad assignment".into());
+        };
+        let row = slot.parse::<usize>()?;
+        let i = index.parse::<usize>()?;
+        let e = extra.parse::<usize>()?;
+        for (set, num) in seen.iter_mut().zip([row, i, e]) {
+            if num >= N || std::mem::replace(&mut set[num], true) {
+                return Err("invalid permutation".into());
+            }
+        }
+        batch.push((row, *provider, i, e));
+    }
+    if batch.len() != N {
+        return Err("incomplete assignment".into());
+    }
+    let mut failures = 0;
+    for (row, provider, i, e) in batch {
+        let dir = Path::new(base).join(row.to_string());
+        let pins = dir.join("pins");
+        let verdict = (|| -> ResultOf<()> {
+            let p = read_pins(plan, provider, pins.to_str().ok_or("invalid path")?)?;
+            if e == 0 {
+                // The entire trace is derived from pins, with no supplied openings.
+                return replay_pins(m, &p, None);
+            }
+            let end = read_opening(&dir.join(format!("input-{N}")))?;
+            if !endpoints(m, &p, &end)? {
+                return Err("endpoint mismatch".into());
+            }
+            let x = read_opening(&dir.join(format!("input-{i}")))?;
+            if boundary(i, &x) != p.layers[i] {
+                return Err("invalid opening".into());
+            }
+            if !edge(m, &p, i, &x)? {
+                return Err("invalid transition".into());
+            }
+            Ok(())
+        })();
+        let audit = if e == 0 { "full" } else { "spot" };
+        match verdict {
+            Ok(()) => println!("slot={row} provider={provider} audit={audit} index={i} ok"),
+            Err(err) => {
+                failures += 1;
+                eprintln!("slot={row} provider={provider} audit={audit} index={i} unresolved_or_rejected={err}");
+            }
+        }
+    }
+    if failures != 0 {
+        return Err(format!("{failures} of {N} audits failed").into());
+    }
+    println!("All scheduled checks passed. Unopened transitions remain unchecked.");
+    Ok(())
+}
+fn read_opening(path: &Path) -> ResultOf<Vec<f32>> {
     use std::{fs::File, io::Read};
+    let mut raw = vec![0; LEN * 4];
+    let mut file = File::open(path)?;
+    file.read_exact(&mut raw)?;
+    if file.read(&mut [0])? != 0 {
+        return Err("trailing data in opening".into());
+    }
+    Ok(raw
+        .chunks_exact(4)
+        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+        .collect())
+}
+fn referee(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
     let [provider, auditor, mask, index, pins, input] = args else {
         return Err("referee PROVIDER_ROOT AUDITOR_ROOT HEX_PASS_MASK INDEX PINS INPUT".into());
     };
@@ -378,14 +461,8 @@ fn referee(m: &BonsaiGgufModel, plan: &Hash, args: &[String]) -> ResultOf<()> {
     if *auditor != hex(report_root(&root, passes)) {
         return Err("verdict not bound to report".into());
     }
-    let mut raw = vec![0; LEN * 4];
-    let mut file = File::open(input)?;
-    file.read_exact(&mut raw)?;
-    let x: Vec<_> = raw
-        .chunks_exact(4)
-        .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-        .collect();
-    if file.read(&mut [0])? != 0 || boundary(i, &x) != p.layers[i] {
+    let x = read_opening(Path::new(input))?;
+    if boundary(i, &x) != p.layers[i] {
         return Err("invalid opening, no verdict".into());
     }
     let actual = edge(m, &p, i, &x)?;
@@ -419,6 +496,7 @@ fn main() -> ResultOf<()> {
     let args: Vec<_> = std::env::args().skip(2).collect();
     let archive = match args.as_slice() {
         [] => None,
+        [mode,rest @ ..] if mode=="screen"=>return screen(&m,&plan,rest),
         [mode, path] if mode == "issue" => return issue(&m, &plan, Path::new(path)),
         [mode, rest @ ..] if mode == "locate" => return locate(&m, &plan, rest),
         [mode, rest @ ..] if mode == "referee" => return referee(&m, &plan, rest),
@@ -428,7 +506,7 @@ fn main() -> ResultOf<()> {
         }
         _ => {
             return Err(
-                "expected no args, issue NEW_PINS, export NEW_DIR, locate ... or referee ..."
+                "expected no args, screen PLAN ARCHIVES, issue NEW_PINS, export NEW_DIR, locate ... or referee ..."
                     .into(),
             )
         }

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Run on the verifier. The manifest and resulting plan must be held independently
+# of the provider. Do not redraw a failed challenge.
+set -euo pipefail
+umask 077
+manifest=$(realpath "${1:?expected ordered list of 64 authenticated provider roots}")
+cd "$(dirname "$0")/../../hfhss/lean"
+build=$(mktemp -d)
+trap 'rm -f "$build"/Hfhss/*.olean*; rmdir "$build"/Hfhss "$build"' EXIT
+mkdir "$build/Hfhss"
+export LEAN_PATH="$build"
+for part in BonsaiSampling BonsaiTrace BonsaiPolicy; do
+    lean -o "$build/Hfhss/$part.olean" "Hfhss/$part.lean" >&2
+done
+lean --run ../../scripts/epoch27/Audit.lean "$manifest"
