@@ -87,10 +87,13 @@ fn main() {
         .ok()
         .map(|x| x.parse::<usize>().unwrap())
         .or(primary);
+    // Optional synthetic +/-1 Exit2 trace. Measure a single opening, never
+    // infer a valid Keccak computation from a polynomial evaluation.
+    let signs = std::env::var_os("WHIR_EXIT_SIGNS").map(|path| std::fs::read(path).unwrap());
     for e in [primary, late].into_iter().flatten() {
         assert!(
-            (4..=5).contains(&e),
-            "WHIR_TUNE selects 4 or 5 extra domain bits"
+            (4..=5).contains(&e) || (e == 6 && signs.is_some()),
+            "WHIR_TUNE selects 4 or 5 extra domain bits (also 6 for sign tables)"
         );
     }
     let mut profiles = Vec::new();
@@ -107,6 +110,9 @@ fn main() {
             (16, 49152, vec![4, 3, 3, 3])
         },
     ] {
+        if signs.is_some() && n != 20 {
+            continue;
+        }
         let extra = if n == 20 { primary } else { late };
         let tier = match std::env::var("WHIR_TIER").as_deref() {
             Err(std::env::VarError::NotPresent) | Ok("Qrom128") => EvmTier::Qrom128,
@@ -162,9 +168,20 @@ fn main() {
             .as_bytes(),
         ));
         let mut bits = vec![Fp::ZERO; 1 << n];
-        for x in &mut bits[..count] {
-            if rng.next_u64() & 1 == 1 {
-                *x = Fp::ONE;
+        if let Some(table) = &signs {
+            assert_eq!(table.len(), bits.len());
+            for (x, &b) in bits.iter_mut().zip(table) {
+                *x = match b {
+                    0 => Fp::ONE,
+                    1 => -Fp::ONE,
+                    _ => panic!("expected sign bits"),
+                };
+            }
+        } else {
+            for x in &mut bits[..count] {
+                if rng.next_u64() & 1 == 1 {
+                    *x = Fp::ONE;
+                }
             }
         }
         let start = Instant::now();
