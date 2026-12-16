@@ -183,6 +183,83 @@ impl BonsaiProjectionBackend for Run {
             .unwrap_or_default()
     }
 }
+// Recover only explicitly retired records. Other corruption, a changed key
+// or different geometry fails closed. Retain original manifest indices even
+// though the temporary replacement file contains only a subset of tensors.
+fn repair_retired(
+    path: &std::path::Path,
+    cache: &std::path::Path,
+    key: &dreggference_node::dsketch::SketchMacKey,
+    spec: &dreggference_node::dsketch::DsketchBuildSpec,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use dreggference_node::dsketch::{
+        build_dsketch_from_gguf, DsketchError, DsketchReader, DsketchWriter,
+    };
+    let t = Instant::now();
+    let mut reader = DsketchReader::open(cache, key)?;
+    if reader.provenance().crs != spec.crs
+        || reader.provenance().bindings.len() != spec.tensors.len()
+    {
+        return Err("wrong cache model or profile".into());
+    }
+    let mut missing = spec.clone();
+    missing.tensors.clear();
+    for (name, id) in &spec.tensors {
+        match reader.load_packed(name) {
+            Ok(r)
+                if r.layer.base.layer == *id
+                    && r.layer.packed_rows == spec.packed_rows
+                    && r.layer.base.params == spec.params => {}
+            Ok(_) => return Err("wrong cache geometry".into()),
+            Err(DsketchError::Retired(_)) => missing.tensors.push((name.clone(), *id)),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if missing.tensors.is_empty() {
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let file = tmp.path().join("fresh");
+    build_dsketch_from_gguf(
+        path,
+        &file,
+        key,
+        &missing,
+        &dark_pouw::xof::SeedSource::OsEntropy,
+    )?;
+    let mut fresh = DsketchReader::open(&file, key)?;
+    let mut writer = DsketchWriter::create(cache, key, &spec.crs)?;
+    for (name, id) in &spec.tensors {
+        let binding = reader
+            .provenance()
+            .binding(name)
+            .ok_or("missing binding")?
+            .clone();
+        let r = if missing.tensors.iter().any(|(_, n)| n == id) {
+            let mut new = fresh
+                .provenance()
+                .binding(name)
+                .ok_or("missing replacement")?
+                .clone();
+            new.matrix_idx = binding.matrix_idx;
+            if new != binding {
+                return Err("replacement tensor changed".into());
+            }
+            fresh.load_packed(name)?
+        } else {
+            reader.load_packed(name)?
+        };
+        writer.append_packed(name, &r, binding)?;
+    }
+    let bytes = writer.finish()?;
+    eprintln!(
+        "renewed {} records in {:?}, {} bytes",
+        missing.tensors.len(),
+        t.elapsed(),
+        bytes
+    );
+    Ok(())
+}
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("missing model")?);
     let t = Instant::now();
@@ -319,12 +396,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if scope == Scope::Gate { 1 } else { 96 }
     );
     let cache_dir = env::var_os("PRIVATE_SKETCH_DIR").map(PathBuf::from);
+    // Hold through any in-place retirement and through worker teardown.
+    let _guard = if let Some(base) = cache_dir.as_ref() {
+        let f = fs::File::options()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(base.join("lease.lock"))?;
+        f.try_lock()?;
+        Some(f)
+    } else {
+        None
+    };
     let prepared = if env::var_os("SPLIT_SETUP").is_none() {
         use dreggference_node::dsketch::{build_dsketch_from_gguf, SketchMacKey};
         let base = cache_dir.as_deref().unwrap_or(dir.path());
         let cache = base.join("packed");
         if cache.exists() {
-            Some((cache, SketchMacKey::load(&base.join("mac"))?))
+            let mac = SketchMacKey::load(&base.join("mac"))?;
+            repair_retired(&path, &cache, &mac, &spec)?;
+            Some((cache, mac))
         } else {
             let mac = SketchMacKey::create(&base.join("mac"))?;
             let t = Instant::now();
