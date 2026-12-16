@@ -6,6 +6,14 @@ change, and can the contributor get paid once? We have exercised those
 operations separately. The next work is to connect them without replaying
 every dependency or delegating the receiver's choice of authority.
 
+## Current work
+
+Use the [proof queue](proof-queue.md) for the current work split and
+acceptance tests. The [public observation runner](observation-replay.md)
+checks a complete 136-entry environment in 17 receipts. The [Lean
+upgrade check](lean-judgments.md) now compares the regenerated private
+witnesses against what the Rust consumer actually reads.
+
 ## Integrated results
 
 [Judgments and alternative evidence](judgment-plans.md) compares eight

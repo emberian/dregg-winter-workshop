@@ -9,6 +9,10 @@
 use super::*;
 use dsig_sheetpan::transition::State;
 
+#[path = "requests.rs"]
+mod requests;
+pub use requests::{GroupCost, ObservationSet};
+
 /// Fixed by the receiver independently of the supplied packet.
 #[derive(Clone, Copy)]
 pub struct ArenaQuery<'a> {
@@ -47,6 +51,13 @@ impl<'a> ArenaQuery<'a> {
     /// Prover only. The route can equally well come from a different
     /// scheduler, be reused across queries, or be supplied by hand.
     pub fn project(&self) -> Result<ReadPlan, StepError> {
+        match self.automatic()? {
+            ReadPlan::Full => Err(StepError::BadStatement("requires allocated cell")),
+            plan => Ok(plan),
+        }
+    }
+
+    fn automatic(&self) -> Result<ReadPlan, StepError> {
         let r = self.region()?;
         let row = r
             .arena_lane(self.args, self.image)
@@ -59,7 +70,9 @@ impl<'a> ArenaQuery<'a> {
             if let SemEffect::Read(p) = effect {
                 let index = (row[p.en_word] != 0).then_some(row[p.addr_word]);
                 if index.is_some_and(|i| i >= (self.image.len() / 2) as u64) {
-                    return Err(StepError::BadStatement("requires allocated cell"));
+                    // The staged evaluator already resolved this read in the
+                    // allocated suffix. Only the full plan can bind that source.
+                    return Ok(ReadPlan::Full);
                 }
                 reads.push(index);
             }
@@ -117,6 +130,19 @@ impl<'a> ArenaQuery<'a> {
             }
             parts.push(r);
         }
+        let key = Self::register(queries, &parts, words)?;
+        Ok((key, parts))
+    }
+
+    // Both callers have already checked the logical dimensions. Retain
+    // the local systems across retries and only redo the joint wiring.
+    fn register(
+        queries: &[Self],
+        parts: &[ArenaRelation<'a>],
+        words: usize,
+    ) -> Result<Transition, StepError> {
+        let n = queries.len();
+        debug_assert_eq!(n, parts.len());
         // Put the observation index in the low bits of both the row
         // and word coordinates for a power-of-two cohort. This lets
         // the existing wiring compiler reuse adjacent selectors. The
@@ -163,7 +189,7 @@ impl<'a> ArenaQuery<'a> {
             output: head.output.map(|i| i * n),
             lanes: 1,
         };
-        Ok((Transition::new(system, ports)?, parts))
+        Transition::new(system, ports)
     }
 
     pub fn prove_all(
@@ -171,7 +197,15 @@ impl<'a> ArenaQuery<'a> {
         plans: &[ReadPlan],
         seed: [u8; 32],
     ) -> Result<Vec<u8>, StepError> {
-        let (k, parts) = Self::bundle(queries, plans)?;
+        Self::issue(queries, plans, Self::bundle(queries, plans)?, seed)
+    }
+
+    fn issue(
+        queries: &[Self],
+        plans: &[ReadPlan],
+        (k, parts): (Transition, Vec<ArenaRelation<'a>>),
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, StepError> {
         let mut packet = vec![];
         let mut row = vec![0; k.lane_words()];
         for (i, ((q, r), plan)) in queries.iter().zip(parts).zip(plans).enumerate() {
