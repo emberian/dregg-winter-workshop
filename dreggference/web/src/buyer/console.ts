@@ -257,8 +257,16 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
     runtime?.dispose();
     runtime = undefined;
   }
+  // The order store and the chain wallet have separate passkey sessions.
+  // Keep a way back to each unlocked buyer even on a different chain.
+  function announceBuyer(unlocked: boolean) {
+    document.dispatchEvent(new CustomEvent("dregg-buyer", {
+      detail: { network: eth ? "ethereum" : "solana", unlocked },
+    }));
+  }
   function forgetAccount() {
     const closing = account;
+    if (closing) announceBuyer(false);
     account = payer = funds = selected = undefined;
     orders = [];
     history.replaceChildren();
@@ -414,6 +422,7 @@ export function mountBuyer(panel: HTMLElement, quantity: HTMLInputElement, weigh
         const saved = await listOrders(opened.storage, !!eth);
         signal.throwIfAborted();
         account = opened;
+        announceBuyer(true);
         orders = saved;
         for (const order of orders)
           history.add(new Option(new Date(order.created).toLocaleString() + " · " + order.tokens + " paid", order.orderId));
