@@ -201,7 +201,11 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     }
     if matches!(
         args[0].as_str(),
-        "--payout-host" | "--payout" | "--compact-payout-host" | "--compact-payout"
+        "--payout-host"
+            | "--payout"
+            | "--compact-payout-host"
+            | "--compact-payout"
+            | "--encrypted-payout"
     ) {
         return payout::run(&args);
     }

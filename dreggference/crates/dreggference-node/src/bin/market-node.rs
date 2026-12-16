@@ -27,6 +27,8 @@ Funding host
 Operator
   operator MODEL STATE - PRICE CAPACITY JOBS
   resume-operator MODEL STATE - PRICE CAPACITY JOBS
+  encrypted-payout SIGNER_STATE HEX_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
+  Requires the operator's own R1 signer records and exact confirmed voucher.
   compact-payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
   Stop serving before payout. The compact wallet runs inside the operator.
   payout STATE BASE58_LEAF EXPECTED_TICK PAYOUT_PROVIDER > terminal.bin
@@ -47,6 +49,8 @@ Discovery from a trusted directory
 
 Encrypted local buyer (private workshop, one Bonsai continuation)
   buy-encrypted ORDER [--prompt FILE | --ids FILE]
+  DREGG_COMPACT_ORDER=1 requires independent signers and compact payout.
+  Exit 75 while waiting for operators. Repeat to verify delivery.
   Supply local UTF-8 text or exact JSON token IDs. Omit on replay.
   Without input a new order uses the workshop sample.
   A private order directory identifies one purchase. Repeat the same command
@@ -99,11 +103,19 @@ fn main() {
         return;
     }
     if args[0] == "buy-encrypted" {
-        if let Err(e) = encrypted::run(&args[1..]) {
-            eprintln!("market-node: {e}");
-            std::process::exit(1);
+        match encrypted::run(&args[1..]) {
+            Ok(encrypted::Outcome::Delivered) => return,
+            Ok(encrypted::Outcome::AwaitingPayout) => {
+                eprintln!(
+                    "market-node: awaiting operator payout. Reopen this order after collection."
+                );
+                std::process::exit(75);
+            }
+            Err(e) => {
+                eprintln!("market-node: {e}");
+                std::process::exit(1);
+            }
         }
-        return;
     }
     // The purchase dispatcher owns command validation for both entry points.
     // Accept its existing spellings so the same integration harness can run here.

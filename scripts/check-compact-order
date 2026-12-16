@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""Exercise independent encrypted exits with both buyer workspaces offline.
+
+Run against a fresh private order. Reuse check-split-order's real worker
+supervisor and interruption schedule. Only aggregate results go to stdout.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess as sp
+import sys
+import time
+
+SUPERVISOR = Path(__file__).resolve().with_name("check-split-order")
+THREADS = {"DSIG_THREADS": "2", "RAYON_NUM_THREADS": "2"}
+ROLES = (("initial", "43", "3"), ("replacement", "45", "1"))
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def ready(proc, marker, size=None):
+    deadline = time.monotonic() + 15
+    while not marker.is_file() or (size is not None and marker.stat().st_size != size):
+        require(proc.poll() is None and time.monotonic() < deadline,
+                "process failed to publish its descriptor")
+        time.sleep(.02)
+
+
+def stop(proc):
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except sp.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def history(ledger):
+    head = (ledger / "market-head").read_bytes()
+    raw = head[:-32]
+    checksum = hashlib.sha256(b"DREGGFI/LOCAL-MARKET/HEAD/v1" + raw).digest()
+    require(raw and len(raw) % 32 == 0 and head[-32:] == checksum, "bad market history")
+    return [raw[i:i + 32] for i in range(0, len(raw), 32)]
+
+
+def no_snapshots(state):
+    for path in state.rglob("*"):
+        require(not path.is_symlink(), "unexpected signer symlink")
+        if path.is_file():
+            require(path.name not in {"ledger.bin", "withdrawn.bin", "settled.bin"},
+                    "full snapshot in signer state")
+            with path.open("rb") as stream:
+                require(stream.read(8) != b"DRGPLD01", "ledger copied to signer")
+
+
+def inspect_job(base, role, ticks, projections, log):
+    name, worker, _ = role
+    job = base / "order" / name
+    state = (job / "state").read_bytes()
+    require(len(state) >= 34 and state[:2] == bytes((int(worker), ticks)), "wrong lease")
+    leaf = state[2:34]
+    held = base / worker / leaf.hex()
+    for record in ("reservation", "acceptance", "channel", "credit", "earned"):
+        require((held / record).stat().st_size > 0, "missing independent " + record)
+    require((base / ("used" + worker) / ("dpw1-" + leaf.hex())).is_dir(), "no admission")
+    earned = (held / "earned").read_bytes()
+    require(len(earned) == 108 and earned.startswith(b"DTIK0001")
+            and int.from_bytes(earned[72:76], "little") == ticks
+            and earned == (job / "buyer/authorized").read_bytes(), "different paid ticks")
+    require((held / "credit").read_bytes() == leaf + bytes([ticks]), "wrong credit")
+    pin = (job / "pin").read_bytes()
+    require(len(pin) == 72 and int.from_bytes(pin[64:], "little") == 2 * ticks,
+            "wrong earned amount")
+    cut = base / (worker + ".cut")
+    if projections == 72:
+        require(not cut.exists() and "verified_receipts: 72," in log, "missing verified suffix")
+    else:
+        require(int(cut.read_text().split()[0].split("=")[1]) == projections
+                and f"worker disconnected after {projections} verified projections" in log,
+                "cut differs from verified progress")
+    return worker, leaf.hex(), ticks
+
+
+def run(base, mode):
+    finish = mode == "finish"
+    node = Path(os.environ["MARKET_NODE"]).resolve(strict=True)
+    worker_bin = Path(os.environ["DPW_LIVE_WORKER_BIN"]).resolve(strict=True)
+    require(os.access(SUPERVISOR, os.X_OK)
+            and os.access(SUPERVISOR.with_name("compute-break-worker"), os.X_OK),
+            "expected executable check-split-order and compute-break-worker siblings")
+    base.mkdir(mode=0o700)
+    order = base / "order"
+    ledger = order / "market"
+    public = base / "roster"
+    public.mkdir()
+    require(len(os.fsencode(public / "43.sock")) < 108, "use a shorter private path")
+    env = dict(os.environ, **THREADS, DREGG_COMPACT_ORDER="1", DREGG_TENDER_DIR=str(public),
+               DPW_REAL_WORKER=str(worker_bin), DPW_LIVE_WORKER_BIN=str(SUPERVISOR),
+               TEST_PRIVATE=str(base), TEST_MODE=mode)
+    for key in ("DREGG_SUFFIX_SLOTS", "DREGG_OPERATOR_ID", "DREGG_MARKET_ROOT",
+                "DPW_ORDER_PIN", "EARNED_EXIT"):
+        env.pop(key, None)
+
+    def buy(label, code):
+        path = base / (label + ".log")
+        with path.open("xb") as log:
+            result = sp.run([node, "buy-encrypted", order], env=env, stdin=sp.DEVNULL,
+                            stdout=sp.PIPE, stderr=log)
+        require(result.returncode == code, "unexpected buyer exit; inspect " + label + ".log")
+        return result.stdout, path.read_text(errors="replace")
+
+    signers = []
+    try:
+        for _, worker, slots in ROLES:
+            (base / ("used" + worker)).mkdir()
+            pin = public / (worker + ".pin")
+            with pin.open("xb") as out, (base / (worker + ".log")).open("xb") as log:
+                signer = sp.Popen([env["PRIVATE_PURCHASE"], "signer", worker, base / worker,
+                                   public / (worker + ".sock"), slots], stdin=sp.DEVNULL,
+                                  env=dict(THREADS, DREGG_COMPACT_ORDER="1"), stdout=out, stderr=log)
+            signers.append(signer)
+            ready(signer, pin, 89)
+        answer, log = buy("pending", 75)
+        if finish:
+            # Rehearse lost local delivery evidence before the buyer seals
+            # the last lease. A matching earned mirror cannot sign an ACK.
+            tip = order / "replacement"
+            state_bytes = (tip / "state").read_bytes()
+            ack_path = tip / "worker" / "ack-3"
+            ack_bytes = ack_path.read_bytes()
+            saved_head = history(ledger)
+            seals = [p for p in ledger.glob("r1-final-*") if p.read_bytes()[32:] == ack_bytes]
+            require(len(seals) == 1, "ambiguous delivery seal")
+            seal = seals[0]
+            seal_bytes = seal.read_bytes()
+
+            def interrupt(stage):
+                (tip / "state").rename(base / (stage + ".state"))
+                seal.rename(base / (stage + ".seal"))
+
+            interrupt("lost-ack")
+            ack_path.rename(base / "lost-ack.receipt")
+            response, _ = buy("redeliver", 75)
+            require(not response and ack_path.read_bytes() == ack_bytes
+                    and (tip / "state").read_bytes() == state_bytes
+                    and seal.read_bytes() == seal_bytes and history(ledger) == saved_head,
+                    "redelivery did not restore the exact signed decision")
+            interrupt("lost-signer")
+    finally:
+        for signer in signers:
+            stop(signer)
+    if finish:
+        response, _ = buy("offline-signer", 75)
+        require(not response and (tip / "state").read_bytes() == state_bytes
+                and seal.read_bytes() == seal_bytes and history(ledger) == saved_head,
+                "offline signer was required again for a verified receipt")
+    require(not answer and "awaiting operator payout" in log
+            and not (order / "complete.json").exists(), "buyer did not stop before settlement")
+    funded = history(ledger)
+    pending_again, _ = buy("pending-again", 75)
+    require(not pending_again and history(ledger) == funded, "pending retry moved funding")
+    for name, _, _ in ROLES:
+        require(not (order / name / "worker" / "ledger.bin").exists(), "redundant buyer-side snapshot")
+    require(len(funded) == 2, "expected only two funding transitions")
+    for (name, _, _), funding in zip(ROLES, funded):
+        require((order / name / "pin").read_bytes()[:32] == funding
+                and not (order / name / "settled.pin").exists(), "wrong funding checkpoint")
+    jobs = [inspect_job(base, ROLES[0], 1, 29, log),
+            inspect_job(base, ROLES[1], 3 if finish else 1, 72 if finish else 25, log)]
+    offline = base / "offline"
+    offline.mkdir()
+    for item in list(order.iterdir()):
+        if item != ledger:
+            item.rename(offline / item.name)
+    for name, _, _ in ROLES:
+        worker_tree = offline / name / "worker"
+        if worker_tree.exists():
+            worker_tree.rename(base / (name + "-worker"))
+    require(list(order.iterdir()) == [ledger], "buyer material remained online")
+
+    state = base / "host"
+    provider = public / "provider"
+    def start_host(cut):
+        host_env = dict(THREADS, DREGG_MARKET_ROOT=str(ledger))
+        if cut:
+            host_env["DREGG_CUT_PAYOUT_COMMIT"] = "1"
+        path = base / ("host.log" if cut else "restart.log")
+        with path.open("xb") as log:
+            proc = sp.Popen([node, "compact-payout-host", "127.0.0.1:0", state],
+                            env=host_env, cwd=ledger, stdin=sp.DEVNULL,
+                            stdout=sp.DEVNULL, stderr=log)
+        try:
+            deadline = time.monotonic() + 10
+            while b"Payout peer ready" not in path.read_bytes():
+                require(proc.poll() is None and time.monotonic() < deadline, "payout host unavailable")
+                time.sleep(.02)
+            return proc
+        except BaseException:
+            stop(proc)
+            raise
+
+    host = start_host(True)
+    try:
+        ready(host, state / "provider")
+        shutil.copyfile(state / "provider", provider)
+
+        def collect(worker, leaf, tick, reject=False, interrupt=None):
+            before = history(ledger)
+            root = base / worker
+            participant = dict(THREADS, DREGG_LOCAL_WORKER=worker)
+            if interrupt == "intent":
+                participant["DREGG_CUT_PAYOUT_INTENT"] = "1"
+            with (base / "payout.log").open("ab") as log:
+                result = sp.run([node, "encrypted-payout", root, leaf, str(tick), provider],
+                                env=participant, cwd=root,
+                                stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=log)
+            no_snapshots(root)
+            if interrupt == "intent":
+                require(result.returncode == 76 and not result.stdout and history(ledger) == before,
+                        "pre-submit crash changed money")
+            elif interrupt == "commit":
+                require(result.returncode == 1 and not result.stdout and host.wait(timeout=5) == 75,
+                        "expected host death after durable commit")
+            elif reject:
+                require(result.returncode == 1 and not result.stdout and history(ledger) == before,
+                        "bad collection advanced or disclosed a receipt")
+            else:
+                require(result.returncode == 0 and len(result.stdout) == 32,
+                        "payout failed; inspect payout.log")
+            return result.stdout
+
+        for worker, leaf, tick in jobs:
+            channel = base / worker / leaf / "channel"
+            saved = offline / (worker + ".channel")
+            channel.rename(saved)
+            try:
+                collect(worker, leaf, tick, reject=True)
+            finally:
+                saved.rename(channel)
+            collect(worker, leaf, 2, reject=True)
+            collect("45" if worker == "43" else "43", leaf, tick, reject=True)
+        receipts = {}
+        for job in (jobs if finish else reversed(jobs)):
+            prior = history(ledger)
+            collect(*job, interrupt="intent")
+            intent = list((base / job[0] / job[1]).glob("compact-intent-*"))
+            require(len(intent) == 1 and intent[0].stat().st_size == 2420, "missing operator intent")
+            original = intent[0].read_bytes()
+            if not receipts:
+                collect(*job, interrupt="commit")
+                require(len(history(ledger)) == len(prior) + 1, "lost response without commit")
+                host = start_host(False)
+                require((state / "provider").read_bytes() == provider.read_bytes(), "changed payout pin")
+            terminal = collect(*job)
+            require(intent[0].read_bytes() == original, "replaced signed intent")
+            require(terminal not in prior and history(ledger) == prior + [terminal],
+                    "expected exactly one independent payout")
+            receipts[job] = terminal
+        settled = history(ledger)
+        require(len(settled) == 4 and settled[:2] == funded, "unexpected order history")
+        for job, terminal in receipts.items():
+            # Attempt files are deliberately unavailable on cold recovery.
+            root = base / job[0] / job[1]
+            for path in root.glob("compact-*"):
+                if path.is_dir():
+                    path.rename(base / (job[0] + ".attempt"))
+            retained = next(root.glob("compact-intent-*"))
+            saved = base / (job[0] + ".intent")
+            retained.rename(saved)
+            try:
+                collect(*job, reject=True)
+            finally:
+                saved.rename(retained)
+            require(collect(*job) == terminal and history(ledger) == settled,
+                    "operator retry changed terminal or money")
+        require(list(order.iterdir()) == [ledger], "operator recreated buyer state")
+    finally:
+        stop(host)
+
+    for item in list(offline.iterdir()):
+        item.rename(order / item.name)
+    # A committed grant can outlive its buyer-side state rename. Lose both
+    # summaries and remove the launchers. Recovery must use no new service.
+    expected_states = {}
+    for name, _, _ in ROLES:
+        summary = order / name / "state"
+        expected_states[name] = summary.read_bytes()
+        summary.rename(base / (name + ".saved-state"))
+    for key in ("DPW_LIVE_WORKER_BIN", "DPW_REAL_WORKER", "TEST_PRIVATE"):
+        env.pop(key, None)
+    # A local payment is insufficient if the host lost the final decision.
+    marker = next(ledger.glob("r1-final-*"))
+    absent = base / "missing-final"
+    marker.rename(absent)
+    try:
+        answer, _ = buy("no-final", 1)
+        require(not answer and history(ledger) == settled and
+                not (order / "complete.json").exists(), "unconfirmed payout became a result")
+    finally:
+        absent.rename(marker)
+    prior_answer = None
+    for label in ("recover", "retry"):
+        answer, log = buy(label, int(not finish))
+        if finish:
+            result = json.loads(answer)
+            require(result["tokens"] == [11751, 13] and result["worker_quote"] == [[43, 2], [45, 6]],
+                    "wrong verified result or payout")
+            require("buyer 132 = 124 change + 8 refund" in log, "missing buyer balance")
+        else:
+            require(not answer and "settled 2 groups" in log and not (order / "complete.json").exists(),
+                    "second loss must pay without a token or third lease")
+            require("buyer 136 = 124 change + 12 refund" in log, "missing partial balance")
+        require(prior_answer is None or prior_answer == answer, "buyer replay changed answer")
+        prior_answer = answer
+        require(history(ledger) == settled, "buyer replay changed money")
+        for name, _, _ in ROLES:
+            require((order / name / "state").read_bytes() == expected_states[name],
+                    "reconstructed buyer state differs")
+            require(not (order / name / "worker").exists(), "buyer recreated a worker")
+            require((order / name / "settled.pin").stat().st_size == 32, "missing buyer receipt")
+    print(json.dumps(dict(case=mode, paid=[2 * t for _, _, t in jobs],
+                          withdrawal_order=[int(job[0]) for job in receipts],
+                          buyer=132 if finish else 136, completed=finish)))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if len(sys.argv) != 3 or sys.argv[2] not in ("finish", "twice"):
+        sys.exit("usage: check-compact-order NEW_DIR finish|twice")
+    run(Path(sys.argv[1]).resolve(), sys.argv[2])

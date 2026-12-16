@@ -91,8 +91,8 @@ struct Order {
     root: PathBuf,
     controller: PathBuf,
     buyer: PathBuf,
-    wallet: PathBuf,
-    worker: PathBuf,
+    wallet: Option<PathBuf>,
+    worker: Option<PathBuf>,
     model: PathBuf,
     sketches: PathBuf,
     tag: Option<String>,
@@ -141,16 +141,18 @@ impl Order {
             cmd.env_remove(key);
         }
         if let Some(tag) = &self.tag {
-            if bin != self.wallet {
+            if self.wallet.as_deref() != Some(bin) {
                 cmd.env("DREGG_BUYER_TAG", tag)
                     .env("DREGG_BUYER_REQUEST", self.root.join("request.bin"));
             }
+        }
+        if let Some(worker) = &self.worker {
+            cmd.env("DPW_LIVE_WORKER_BIN", worker);
         }
         cmd.current_dir(&self.root)
             .env("DREGG_MANAGED_ORDER", "1")
             .env("DREGG_MARKET_ROOT", self.root.join("market"))
             .env("PRIVATE_BUYER", &self.buyer)
-            .env("DPW_LIVE_WORKER_BIN", &self.worker)
             .env("DREGG_BONSAI_2B_GGUF", &self.model)
             .env("PRIVATE_SKETCH_DIR", &self.sketches)
             .stdin(Stdio::null())
@@ -186,12 +188,15 @@ impl Order {
             if self.root.join("complete.json").try_exists()? {
                 return Err("missing lease in completed order".into());
             }
+            let worker = program("DPW_LIVE_WORKER_BIN")?;
             create(&dir)?;
             if let Some(roster) = self.roster()? {
                 retain(&dir, "roster.pin", &roster)?;
             }
             let mut cmd = self.command(&self.controller);
-            cmd.current_dir(&dir).env("DREGG_EXIT_PIN", dir.join("pin"));
+            cmd.current_dir(&dir)
+                .env("DPW_LIVE_WORKER_BIN", worker)
+                .env("DREGG_EXIT_PIN", dir.join("pin"));
             if let Some(p) = prior {
                 cmd.arg("suffix")
                     .env("DREGG_PREFIX_JOB", p.dir.join("buyer"))
@@ -215,6 +220,19 @@ impl Order {
         };
         if saved != self.roster()? {
             return Err("operator roster changed".into());
+        }
+        if self.wallet.is_none()
+            && !dir.join("state").try_exists()?
+            && dir.join("buyer/authorized").try_exists()?
+        {
+            // The R1 grant and exact terminal authorization can outlive the
+            // local summary. Recover from them before considering redelivery.
+            let _status = self
+                .command(&self.controller)
+                .current_dir(&dir)
+                .arg("restore-summary")
+                .bounded(0)?
+                .status;
         }
         if !dir.join("state").try_exists()? {
             // The controller may have died after publication, on either
@@ -262,8 +280,8 @@ impl Order {
         {
             return Err("unexpected lease state".into());
         }
-        let settled = dir.join("settled.pin").try_exists()?;
-        let evidence = if dir.join("buyer/claim.pin").try_exists()? {
+        let mut settled = dir.join("settled.pin").try_exists()?;
+        let evidence = if self.wallet.is_none() || dir.join("buyer/claim.pin").try_exists()? {
             dir.join("buyer")
         } else {
             dir.join("worker")
@@ -271,7 +289,47 @@ impl Order {
         if pin[..32] != exact::<32>(&evidence.join("claim.pin"))? {
             return Err("wrong funding pin".into());
         }
-        if settled {
+        if let Some(p) = prior {
+            let status = self
+                .command(&self.controller)
+                .arg("audit")
+                .arg(&evidence)
+                .env("DREGG_PREFIX_JOB", p.dir.join("buyer"))
+                .stdin(File::open(p.dir.join("pin"))?)
+                .bounded(0)?
+                .status;
+            if !status.success() {
+                return Err("successor authorization failed".into());
+            }
+        }
+        if self.wallet.is_none() {
+            // A compact operator can have committed without returning its
+            // receipt. Authenticate the buyer grant even for a live lease.
+            let receipt = self
+                .command(&self.controller)
+                .arg("confirm")
+                .arg(&evidence)
+                .stdin(File::open(dir.join("pin"))?)
+                .bounded(32)?;
+            if !receipt.status.success() {
+                return Err("operator payout confirmation failed".into());
+            }
+            match receipt.stdout.len() {
+                0 if !settled && !self.root.join("complete.json").try_exists()? => (),
+                32 => {
+                    let digest = settled_pin(&dir, &receipt.stdout)?;
+                    if settled {
+                        if exact::<32>(&dir.join("settled.pin"))? != digest {
+                            return Err("operator payout differs from retained terminal".into());
+                        }
+                    } else {
+                        retain(&dir, "settled.pin", &digest)?;
+                        settled = true;
+                    }
+                }
+                _ => return Err("missing or invalid operator payout receipt".into()),
+            }
+        } else if settled {
             let ledger = LocalMarket::open(&self.root.join("market"))?;
             let terminal = ledger
                 .first_spend(pin[32..64].try_into()?)?
@@ -293,19 +351,6 @@ impl Order {
                 return Err("lease and durable payment records disagree".into());
             }
         }
-        if let Some(p) = prior {
-            let status = self
-                .command(&self.controller)
-                .arg("audit")
-                .arg(&evidence)
-                .env("DREGG_PREFIX_JOB", p.dir.join("buyer"))
-                .stdin(File::open(p.dir.join("pin"))?)
-                .bounded(0)?
-                .status;
-            if !status.success() {
-                return Err("successor authorization failed".into());
-            }
-        }
         Ok(Lease {
             dir,
             worker,
@@ -320,6 +365,7 @@ impl Order {
         if lease.settled {
             return Ok(());
         }
+        let wallet = self.wallet.as_deref().ok_or("awaiting operator payout")?;
         // The wallet recovers an existing terminal by nullifier after a lost
         // acknowledgement. Never issue a fresh channel to repair an exit.
         let pin = exact::<72>(&lease.dir.join("pin"))?;
@@ -342,7 +388,7 @@ impl Order {
             File::open(&worker)?.sync_all()?;
         }
         let withdraw = || -> std::io::Result<std::process::Output> {
-            self.command(&self.wallet)
+            self.command(wallet)
                 .arg("--withdraw")
                 .arg(lease.dir.join("worker"))
                 .env("DREGG_LOCAL_WORKER", lease.worker.to_string())
@@ -380,14 +426,20 @@ impl Order {
         )
     }
 
-    fn complete(&self) -> Result<()> {
+    fn complete(&self) -> Result<Outcome> {
         let first = self.start(None)?;
-        self.settle(&first)?;
+        // Compact payout runs independently. The original funding change
+        // can pay for a successor before either operator has withdrawn.
+        if self.wallet.is_some() {
+            self.settle(&first)?;
+        }
         let mut payments = vec![(first.worker, first.ticks * 2)];
         let second = if first.ticks < 4 {
             let next = self.start(Some(&first))?;
-            self.settle(&next)?;
-            if first.ticks + next.ticks != 4 {
+            if self.wallet.is_some() {
+                self.settle(&next)?;
+            }
+            if self.wallet.is_some() && first.ticks + next.ticks != 4 {
                 return Err(format!(
                     "replacement interrupted; settled {} groups, no third lease",
                     first.ticks + next.ticks
@@ -399,6 +451,11 @@ impl Order {
         } else {
             None
         };
+        if self.wallet.is_none()
+            && (!first.settled || second.as_ref().is_some_and(|next| !next.settled))
+        {
+            return Ok(Outcome::AwaitingPayout);
+        }
         let mut balance = self.command(&self.controller);
         balance.arg("balance").arg(&first.evidence);
         if let Some(next) = &second {
@@ -406,6 +463,12 @@ impl Order {
         }
         if !balance.bounded(0)?.status.success() {
             return Err("settled balances disagree".into());
+        }
+        let paid = first.ticks + second.as_ref().map_or(0, |next| next.ticks);
+        if paid != 4 {
+            return Err(
+                format!("replacement interrupted; settled {paid} groups, no third lease").into(),
+            );
         }
         let last = second.as_ref().unwrap_or(&first);
         let data = last.dir.join("buyer/result.bin");
@@ -450,11 +513,16 @@ impl Order {
         }
         File::open(&self.root)?.sync_all()?;
         println!("{}", std::str::from_utf8(&result)?);
-        Ok(())
+        Ok(Outcome::Delivered)
     }
 }
 
-pub(super) fn run(args: &[String]) -> Result<()> {
+pub(super) enum Outcome {
+    AwaitingPayout,
+    Delivered,
+}
+
+pub(super) fn run(args: &[String]) -> Result<Outcome> {
     let (name, input) = match args {
         [name] => (name, None),
         [name, flag, file] if matches!(flag.as_str(), "--prompt" | "--ids") => {
@@ -463,12 +531,32 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         _ => return Err("expected buy-encrypted ORDER [--prompt FILE | --ids FILE]".into()),
     };
     let root = std::path::absolute(name)?;
+    let compact = match env::var("DREGG_COMPACT_ORDER") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(value) if value == "0" => false,
+        Ok(value) if value == "1" => true,
+        _ => return Err("expected DREGG_COMPACT_ORDER=1 or 0".into()),
+    };
+    if compact {
+        match env::var("DREGG_AUCTION_TIER").as_deref() {
+            Ok("Everyday80") | Err(env::VarError::NotPresent) => (),
+            _ => return Err("compact encrypted orders require Everyday80".into()),
+        }
+    }
     let mut order = Order {
         tag: None,
         controller: program("PRIVATE_PURCHASE")?,
         buyer: program("PRIVATE_BUYER")?,
-        wallet: program("EARNED_EXIT")?,
-        worker: program("DPW_LIVE_WORKER_BIN")?,
+        wallet: if compact {
+            None
+        } else {
+            Some(program("EARNED_EXIT")?)
+        },
+        worker: if compact {
+            None
+        } else {
+            Some(program("DPW_LIVE_WORKER_BIN")?)
+        },
         model: PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("missing model")?)
             .canonicalize()?,
         sketches: PathBuf::from(
@@ -479,6 +567,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     };
     if !order.model.is_file() || !order.sketches.is_dir() {
         return Err("missing local model or sketches".into());
+    }
+    if compact && order.roster()?.is_none() {
+        return Err("compact order requires DREGG_TENDER_DIR".into());
     }
     let new_order = !order.root.try_exists()?;
     if new_order {
@@ -491,12 +582,21 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .map_err(|_| "another process owns this order")?;
     let request = order.root.join("request.bin");
     let fresh = !order.root.join("initial").try_exists()?;
-    if fresh && !new_order && input.is_none() && !request.try_exists()? {
+    let mode = order.root.join("settlement.mode");
+    if mode.try_exists()? {
+        if exact::<1>(&mode)? != [u8::from(compact)] {
+            return Err("settlement mode differs from retained order".into());
+        }
+    } else if !fresh {
+        return Err("missing settlement mode".into());
+    }
+    if fresh && !new_order && input.is_none() && !request.try_exists()? && !mode.try_exists()? {
         return Err("existing directory has no saved request; supply explicit input".into());
     }
     if fresh {
         for entry in fs::read_dir(&order.root)? {
-            if entry?.path() != request {
+            let path = entry?.path();
+            if path != request && path != mode {
                 return Err("refusing an unrelated or incomplete order directory".into());
             }
         }
@@ -525,6 +625,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             File::open(&order.root)?.sync_all()?;
             order.tag = Some(prompt::tag(&wire));
         }
+    }
+    if fresh && !mode.try_exists()? {
+        retain(&order.root, "settlement.mode", &[u8::from(compact)])?;
     }
     order.complete()
 }

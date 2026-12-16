@@ -3,6 +3,8 @@
 //! local pool snapshot and clock. No transport observation confers finality.
 pub mod checkpoint;
 pub mod compact;
+#[cfg(unix)]
+pub mod r1;
 mod client;
 mod collection;
 mod job;

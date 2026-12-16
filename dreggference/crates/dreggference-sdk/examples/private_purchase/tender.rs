@@ -8,7 +8,7 @@ use dreggference_sdk::provider_market::{
     RESERVATION_DOMAIN,
 };
 use dreggference_wire::receipt::sha256;
-pub(super) use peer::{credit, pin, signer};
+pub(super) use peer::{credit, pin, provision, signer};
 
 type Word = [u8; 32];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -46,15 +46,7 @@ impl Roster {
     }
 }
 
-fn policy_digest(remaining: u32) -> Word {
-    let policy = format!(
-        "R1/Everyday80/ColMaxNorm7/10/greedy/paid{}/remaining{}/group24/one-retry/cap{}/v1",
-        (4 - remaining) * 24,
-        remaining * 24,
-        remaining * 2
-    );
-    sha256(&[policy.as_bytes()])
-}
+use dreggference_node::paid_service::r1::policy as policy_digest;
 
 fn select(
     request: &Request,
@@ -196,19 +188,23 @@ impl Tender {
                 .ok_or("reservation signature")?,
         };
         self.plan.verify_reservations(&[hold], &[sig], NOW)?;
-        let mut f = fs::File::create_new(dir.join("award"))?;
-        f.write_all(&self.nonce)?;
-        for bid in &self.bids {
-            f.write_all(&bid.to_bytes())?;
+        if peer::compact()? {
+            let r =
+                dreggference_sdk::provider_market::ReservationRequest::new(&self.plan, 0, hold)?;
+            peer::record(dir, &r, &sig)?;
         }
-        f.write_all(&sig)?;
-        f.sync_all()?;
+        let mut award = self.nonce.to_vec();
+        for bid in &self.bids {
+            award.extend_from_slice(&bid.to_bytes());
+        }
+        award.extend_from_slice(&sig);
+        peer::store(&dir.join("award"), &award)?;
         self.check(dir, terms, leaf)?;
         eprintln!(
             "suffix winner={} finish={} award_bytes={} reserved={}",
             self.worker(),
             self.plan.leases[0].finish_by,
-            f.metadata()?.len(),
+            award.len(),
             self.plan.reserved
         );
         Ok(())
