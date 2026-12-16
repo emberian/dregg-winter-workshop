@@ -70,6 +70,15 @@ def test(programs, paths):
                 2503 + 32 * (n0 + n1 + n2),
                 len(wire) - 1,
             ]
+            # Every final-polynomial coefficient and every coordinate of
+            # one query in each tree exercises the fused two-variable fold
+            # and the remaining single-variable folds independently.
+            changes += [1704 + 24 * i for i in range(32)]
+            point_start = 2472 + 32 * (n0 + n1 + n2)
+            for count, width in ((n0, 13), (n1, 9), (n2, 5)):
+                changes += [point_start + 32 * i + 31 for i in range(width)]
+                point_start += 32 * count * width
+            changes = sorted(set(changes))
             for i in changes:
                 bad = bytearray(wire)
                 bad[i] ^= 1

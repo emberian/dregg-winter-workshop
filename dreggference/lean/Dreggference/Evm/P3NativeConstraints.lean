@@ -17,6 +17,8 @@ set_option autoImplicit false
 open Dreggference.Evm EvmDsl
 
 private def c := pushNat
+private def op (n : Nat) : EvmStmt := .prim (.coreOp (UInt8.ofNat n))
+private def dup (n : Nat) := op (0x7f+n)
 private def g (a : Nat) := eMload (c a)
 private def put (a : Nat) := mstore (c a)
 private def inc (a n : Nat) := put a (eAdd (g a) (c n))
@@ -98,19 +100,50 @@ private def cache := seqList [
 -- Adjacent factors give (1+a*x)(1+b*y) = 1+a*x+b*y+ab*xy.
 -- The caller derives x,y from the first 21 Cantor generators, all
 -- in GF32, so every plane uses the same two scalar multipliers.
+private abbrev Expr := Nat → EvmStmt
+private def reg (i : Nat) : Expr := fun h => dup (h-i)
+private def xorE (a b : Expr) : Expr := fun h => plus (a (h+1)) (b h)
+private def parity (a : Expr) (i : Nat) : Expr := fun h =>
+  let v := eAnd (a (h+1)) (reg 0 h)
+  if i == 0 then v else eShl v (c i)
+
+private def pairedProduct (constant : EvmStmt) :=
+  -- Stack registers hold mask, modulus, x, y, xy and the cache pointer.
+  -- All eighteen scalar products reuse those operands.
+  let rawMul (i j : Nat) : Expr := fun h =>
+    eMulMod (eMload (eAdd (reg 5 (h+3)) (c (32*(3*i+j)))))
+      (reg (2+j) (h+1)) (reg 1 h)
+  let lane (i : Nat) := parity (xorE (rawMul i 0)
+    (xorE (rawMul i 1) (rawMul i 2))) i
+  let result := (List.range 6).foldl (fun v i => xorE v (lane i))
+    (fun _ => constant)
+  seqList ([c mask, c modulus, g x, g y, g xy, g ptr,
+    put term (result 6)] ++ List.replicate 6 (op 0x50))
+
 private def pairFn : EvmFn :=
-  let lane (i : Nat) :=
-    let rawMul (j p : Nat) :=
-      eMulMod (eMload (eAdd (g ptr) (c (32*(3*i+j))))) (g p) (c modulus)
-    let v := plus (rawMul 0 x) (plus (rawMul 1 y) (rawMul 2 xy))
-    eShl (eAnd v (c mask)) (c i)
   { name := "_pairedSelector"
     body := seqList [
       dec lastPoint 32, put x (plus (c 1) (eCalldataLoad (g lastPoint))),
       dec lastPoint 32, put y (plus (c 1) (eCalldataLoad (g lastPoint))),
       put xy (eAnd (eMulMod (g x) (g y) (c modulus)) (c mask)),
-      put term ((List.range 6).foldl (fun v i => plus v (lane i)) (c 1)),
-      inc ptr 576] }
+      pairedProduct (c 1), inc ptr 576] }
+
+-- Scalar multiplication by a GF32 coordinate. Preserve the shared wide
+-- ABI, but hold the operands and reduction constants on the stack across
+-- the six independent coefficient planes.
+private def scaleFn : EvmFn :=
+  let rawMul (i : Nat) : Expr := fun h =>
+    let plane := eAnd (eShr (reg 2 (h+3)) (c i)) (reg 0 (h+2))
+    eMulMod plane (reg 3 (h+1)) (reg 1 h)
+  let result := (List.range 5).foldl (fun v i => xorE v (parity (rawMul (i+1)) (i+1)))
+    (parity (rawMul 0) 0)
+  { name := "_constraintScale"
+    body := seqList ([c mask, c modulus, g 0, g 32, put 64 (result 4)] ++
+      List.replicate 4 (op 0x50)) }
+
+private def scale (a b : EvmStmt) := seqList [
+  a, b, c 32, op 0x52, c 0, op 0x52,
+  .callFn (P3Wide.fns.size+1), g 64]
 
 -- The carried claim takes exponent zero. The new OOD claim takes
 -- exponent one and the sampled query claims begin at exponent two.
@@ -128,7 +161,7 @@ private def batch (stage count valEnd pointEnd : Nat) :=
       whileDo (eLt (g ptr) (c (pairs+6*576))) (seqList [
         nextPair, put part (times (g part) (g term))]),
       dec lastPoint 32,
-      put term (P3Wide.scale (g (r 16)) (plus (c 1) (eCalldataLoad (g lastPoint)))),
+      put term (scale (g (r 16)) (plus (c 1) (eCalldataLoad (g lastPoint)))),
       put part (times (g part) (plus (c 1) (g term))),
       put sumY (times alpha (plus (g sumY) (eCalldataLoad (g lastVal)))),
       put sumW (times alpha (plus (g sumW) (g part)))]),
@@ -140,15 +173,34 @@ private def batch (stage count valEnd pointEnd : Nat) :=
 -- Check every remaining STIR claim on the 32 coefficients. The
 -- direct evaluation uses a + x*b. The final multilinear evaluation
 -- uses a + x*(a+b) on exactly the same vector.
+private def stirCache := seqList ((List.range 8).map fun k => seqList (
+  (List.range 6).flatMap fun i => (List.range 3).map fun j =>
+    put (table+608*k+32*(3*i+j))
+      (eAnd (eShr (g (poly+128*k+32*(j+1))) (c i)) (c mask))))
+
+private def stirPairFn : EvmFn := { name := "_stirPair", body := seqList [
+  pairedProduct (c 0),
+  mstore (g dst) (plus (eMload (g src)) (g term)),
+  inc src 128, inc dst 32, inc ptr 608] }
+
 private def finalSTIR (valEnd pointEnd count : Nat) := seqList [
+  stirCache,
   put lastVal (c valEnd), put lastPoint (c pointEnd),
   whileDo (eGt (g lastVal) (c (valEnd-count*32))) (seqList [
-    seqList ((List.range 5).map fun j =>
-      let a := if j == 0 then poly else buf
+    -- Fuse the first two direct folds:
+    -- a + x*b + y*c + (x*y)*d. Their coefficients are fixed across
+    -- every query, so split them into GF32 planes only once.
+    dec lastPoint 32, put x (eCalldataLoad (g lastPoint)),
+    dec lastPoint 32, put y (eCalldataLoad (g lastPoint)),
+    put xy (P3Wide.f (g x) (g y)),
+    put src (c poly), put dst (c buf), put ptr (c table),
+    seqList (List.replicate 8 (.callFn (P3Wide.fns.size+2))),
+    seqList ((List.range 3).map fun k =>
+      let j := k+2
       seqList [
         dec lastPoint 32, put x (eCalldataLoad (g lastPoint)),
         seqList ((List.range (16 / 2^j)).map fun i =>
-          put (buf+32*i) (plus (g (a+64*i)) (P3Wide.scale (g (a+64*i+32)) (g x))))]),
+          put (buf+32*i) (plus (g (buf+64*i)) (scale (g (buf+64*i+32)) (g x))))]),
     dec lastVal 32, need (eEq (g buf) (eCalldataLoad (g lastVal)))])]
 
 private def finalMLE := seqList ((List.range 5).map fun j =>
@@ -164,7 +216,7 @@ def prog (rate : Nat) : EvmProg :=
   let third := second+32*9*n1
   let size := third+32*5*n2
   let alpha := g (raw 10)
-  { fns := P3Wide.fns.push pairFn
+  { fns := P3Wide.fns ++ #[pairFn, scaleFn, stirPairFn]
     main := seqList [
       need (c (if rate == 5 || rate == 8 then 1 else 0)),
       need (eIsZero eCallvalue), need (eEq eCalldataSize (c size)),
