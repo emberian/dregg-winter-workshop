@@ -1,0 +1,12 @@
+[package]
+name = "evm-quad"
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+dsig-field = { path = "../../../dsig-v2/crates/dsig-field" }
+dsig-binfield = { path = "../../../dsig-v2/crates/dsig-binfield" }
+dsig-slab = { path = "../../../dsig-v2/crates/dsig-slab" }
