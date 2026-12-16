@@ -7,7 +7,9 @@ mod collection;
 mod job;
 pub use job::SettlementPackage;
 mod worker;
-use crate::bonsai_engine::{BonsaiGgufModel, BonsaiRunConfig, StapledReplayModel};
+use crate::bonsai_engine::{
+    meter::RegisteredWorkerCache, BonsaiGgufModel, BonsaiRunConfig, StapledReplayModel,
+};
 pub use client::{ClientFrontier, FundingSummary, PaidClient};
 use dreggference_wire::{
     pool5_payword::{Pool5PayWordChannelTerms, POOL5_PAYWORD_DEFAULT_MAX_STEPS},
@@ -43,7 +45,7 @@ fn hex(bytes: &[u8]) -> String {
 pub struct PaidVerifier<'a>(StapledReplayModel<'a>);
 
 pub struct PaidModel {
-    weights: BonsaiGgufModel,
+    weights: RegisteredWorkerCache,
 }
 
 impl PaidModel {
@@ -65,15 +67,21 @@ impl PaidModel {
         if weights.layers.len() != 24 || weights.config.hidden_size != 2048 {
             return Err("Wrong Bonsai 2B architecture".into());
         }
-        Ok(Self { weights })
+        Ok(Self::from_weights(weights))
+    }
+
+    fn from_weights(weights: BonsaiGgufModel) -> Self {
+        Self {
+            weights: RegisteredWorkerCache::new(weights, config(), REGISTERED),
+        }
     }
 
     pub fn into_weights(self) -> BonsaiGgufModel {
-        self.weights
+        self.weights.into_model()
     }
 
     pub fn verifier(&self) -> Result<PaidVerifier<'_>, String> {
-        StapledReplayModel::from_registered_commitment(&self.weights, REGISTERED, 97)
+        StapledReplayModel::from_registered_commitment(self.weights.model(), REGISTERED, 97)
             .map(PaidVerifier)
             .map_err(|e| e.to_string())
     }

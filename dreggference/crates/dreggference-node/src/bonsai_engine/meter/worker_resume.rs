@@ -1,5 +1,6 @@
 //! Restore a funded worker from its accepted tokens. Proofs are kept only
 //! while unpaid. The model, prompt and sampling policy come from the worker.
+use super::super::SharedStapledWeightCache;
 use super::super::{
     engine_err, run_stapled_bonsai_pass, stapled_prompt_digest_for_tokens, BonsaiGgufModel,
     BonsaiModelState, BonsaiRunConfig, ClearFp32Backend, InferenceError, SeedSource,
@@ -13,7 +14,114 @@ use dreggference_wire::{
     receipt::sha256,
     tab_voucher::{TabTickFrame, TabTickVoucher, TAB_TICK_WIRE_BYTES as FRAME},
 };
-use std::path::Path;
+use std::{
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
+
+/// One immutable model and execution regime. Independent leases share only
+/// public preprocessing. A verifier-only model never allocates a worker map.
+pub(crate) struct RegisteredWorkerCache {
+    model: BonsaiGgufModel,
+    config: BonsaiRunConfig,
+    root: [u8; 32],
+    plan: OnceLock<[u8; 32]>,
+    packed: Mutex<Option<SharedStapledWeightCache>>,
+}
+
+impl RegisteredWorkerCache {
+    pub(crate) fn new(model: BonsaiGgufModel, config: BonsaiRunConfig, root: [u8; 32]) -> Self {
+        Self {
+            model,
+            config,
+            root,
+            plan: OnceLock::new(),
+            packed: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn model(&self) -> &BonsaiGgufModel {
+        &self.model
+    }
+
+    pub(crate) fn into_model(self) -> BonsaiGgufModel {
+        self.model
+    }
+
+    fn plan(&self) -> Result<[u8; 32], InferenceError> {
+        self.config.validate()?;
+        Ok(*self
+            .plan
+            .get_or_init(|| replay::fingerprint(&self.model, &self.config, &self.root)))
+    }
+
+    fn prepare(&self, path: &Path) -> Result<SharedStapledWeightCache, InferenceError> {
+        self.prepare_with(path, |weights, cache| {
+            super::weight_cache::checkpoint(weights, cache, path)
+        })
+    }
+
+    fn prepare_with(
+        &self,
+        path: &Path,
+        persist: impl FnOnce(&[&super::super::BonsaiPtq1Weight], &SharedStapledWeightCache),
+    ) -> Result<SharedStapledWeightCache, InferenceError> {
+        // Serialize first use so concurrent requests cannot each allocate
+        // a full model. Publish only an independently root-checked result.
+        // An ordinary preparation failure leaves the slot empty for retry.
+        let mut slot = self
+            .packed
+            .lock()
+            .map_err(|_| engine_err("worker cache unavailable"))?;
+        if let Some(cache) = &*slot {
+            return Ok(cache.clone());
+        }
+        let weights = self.model.worker_weights(false, true);
+        let (cache, rebuilt) =
+            super::weight_cache::load_or_build(&weights, self.root, std::fs::File::open(path))?;
+        *slot = Some(cache.clone());
+        drop(slot);
+        // The map is already verified. New leases need not wait for
+        // serialization, fsync or publication of a disposable disk copy.
+        if rebuilt {
+            persist(&weights, &cache);
+        }
+        Ok(cache)
+    }
+
+    pub(crate) fn offer(
+        &self,
+        worker: &WorkerMeter,
+        prompt: &[u32],
+        temperature_q16: u32,
+        slot: u64,
+    ) -> Result<VrfServerCommitment, InferenceError> {
+        worker.check_offer(prompt, temperature_q16, slot, || self.plan())
+    }
+
+    pub(crate) fn generation<'a>(
+        &'a self,
+        worker: &mut WorkerMeter,
+        prompt: &[u32],
+        temperature_q16: u32,
+        path: &Path,
+    ) -> Result<WorkerGeneration<'a>, InferenceError> {
+        worker.check_generation()?;
+        let session = worker.session_for(self.plan()?, prompt, temperature_q16)?;
+        // Check the generation before any cache I/O. No shared lock is
+        // held while replaying history or proving the next draw.
+        let cache = self.prepare(path)?;
+        worker.restore_generation(
+            &self.model,
+            &self.config,
+            prompt,
+            temperature_q16,
+            self.root,
+            session,
+            cache,
+        )
+    }
+}
 
 /// Supply the unspent leaf commitment from a trusted snapshot and the worker's
 /// own rate, asset and owner. Keep the opening privately for settlement.
@@ -36,7 +144,9 @@ pub struct WorkerMeter {
 enum Phase {
     Ready,
     Offered([u8; 32]),
-    AwaitingPayment(u32, [u8; 32]),
+    // Only recovery retains the checksummed journal buffer. Its first
+    // consumer takes ownership. Acknowledgment drops it even if unread.
+    AwaitingPayment(u32, [u8; 32], Mutex<Option<Vec<u8>>>),
     Failed,
 }
 
@@ -171,7 +281,9 @@ impl WorkerMeter {
                 if !bytes.starts_with(STAPLED_REPLAY_MAGIC) {
                     return Err(engine_err("invalid pending response"));
                 }
-                Phase::AwaitingPayment(u32::from_le_bytes([*a, *b, *c, *d]), sha256(&[bytes]))
+                let token = u32::from_le_bytes([*a, *b, *c, *d]);
+                let digest = sha256(&[bytes]);
+                Phase::AwaitingPayment(token, digest, Mutex::new(Some(data)))
             }
             _ => return Err(engine_err("invalid pending worker record")),
         };
@@ -180,12 +292,23 @@ impl WorkerMeter {
 
     /// Repeat delivery without another model pass or another random draw.
     pub fn pending_response(&self) -> Result<Vec<u8>, InferenceError> {
-        let Phase::AwaitingPayment(token, digest) = self.phase else {
+        let Phase::AwaitingPayment(token, digest, ref snapshot) = self.phase else {
             return Err(engine_err("no pending response"));
         };
-        let mut data = self.journal.read()?;
+        // The original locked snapshot has already passed the journal MAC,
+        // payment and digest checks. Subsequent deliveries read and validate
+        // the durable evidence again. No proof buffer survives a fresh draw.
+        let recovered = snapshot
+            .lock()
+            .map_err(|_| engine_err("worker snapshot unavailable"))?
+            .take();
+        let cached = recovered.is_some();
+        let mut data = match recovered {
+            Some(data) => data,
+            None => self.journal.read()?,
+        };
         let prefix = self.response_prefix(token);
-        if !data.starts_with(&prefix) || sha256(&[&data[prefix.len()..]]) != digest {
+        if !data.starts_with(&prefix) || (!cached && sha256(&[&data[prefix.len()..]]) != digest) {
             return Err(engine_err("pending worker response changed"));
         }
         data.copy_within(prefix.len().., 0);
@@ -300,7 +423,7 @@ impl WorkerMeter {
             return Err(engine_err("paid token prefix differs"));
         }
         if tokens.len() != paid {
-            let Phase::AwaitingPayment(token, _) = self.phase else {
+            let Phase::AwaitingPayment(token, _, _) = self.phase else {
                 return Err(engine_err("missing unpaid reply"));
             };
             if tokens.len() != paid + 1 || tokens[paid] != token {
@@ -363,7 +486,7 @@ impl WorkerMeter {
         };
         if session == [0; 32] || (self.session != [0; 32] && self.session != session) {
             return Err(engine_err(
-                "worker model, prompt or sampling policy changed",
+                "worker session mismatch. Check the model, prompt, sampling policy and original handoff",
             ));
         }
         Ok(session)
@@ -371,6 +494,7 @@ impl WorkerMeter {
 
     /// Validate an outstanding offer against the same model and policy used
     /// at admission without opening the row cache or replaying the prefix.
+    #[cfg(test)]
     pub(crate) fn registered_offer(
         &self,
         model: &BonsaiGgufModel,
@@ -380,18 +504,26 @@ impl WorkerMeter {
         root: [u8; 32],
         slot: u64,
     ) -> Result<VrfServerCommitment, InferenceError> {
+        self.check_offer(prompt, temperature_q16, slot, || {
+            config.validate()?;
+            Ok(replay::fingerprint(model, config, &root))
+        })
+    }
+
+    fn check_offer(
+        &self,
+        prompt: &[u32],
+        temperature_q16: u32,
+        slot: u64,
+        plan: impl FnOnce() -> Result<[u8; 32], InferenceError>,
+    ) -> Result<VrfServerCommitment, InferenceError> {
         if !self.can_generate || self.session == [0; 32] || slot >= self.terms.expiry_slot {
             return Err(engine_err("worker lease unavailable"));
         }
         let commitment = self
             .pending_offer()
             .ok_or_else(|| engine_err("missing worker offer"))?;
-        config.validate()?;
-        self.session_for(
-            replay::fingerprint(model, config, &root),
-            prompt,
-            temperature_q16,
-        )?;
+        self.session_for(plan()?, prompt, temperature_q16)?;
         Ok(commitment)
     }
 
@@ -429,21 +561,56 @@ impl WorkerMeter {
         temperature_q16: u32,
         registered: Option<([u8; 32], &Path)>,
     ) -> Result<WorkerGeneration<'a>, InferenceError> {
+        self.check_generation()?;
+        let (session, cache, commitment) = match registered {
+            Some((root, path)) => {
+                config.validate()?;
+                let plan = replay::fingerprint(model, config, &root);
+                let session = self.session_for(plan, prompt, temperature_q16)?;
+                let cache =
+                    super::weight_cache::prepare(&model.worker_weights(false, true), root, path)?;
+                (session, cache, root)
+            }
+            None => {
+                let (plan, cache, root) = replay::prepare_worker(model, config)?;
+                (
+                    self.session_for(plan, prompt, temperature_q16)?,
+                    cache,
+                    root,
+                )
+            }
+        };
+        self.restore_generation(
+            model,
+            config,
+            prompt,
+            temperature_q16,
+            commitment,
+            session,
+            cache,
+        )
+    }
+
+    fn check_generation(&self) -> Result<(), InferenceError> {
         if !self.can_generate || !matches!(self.phase, Phase::Ready | Phase::Offered(_)) {
             return Err(engine_err(
                 "replay requires a pinned lease and no unpaid response",
             ));
         }
-        let (plan, cache, commitment) = match registered {
-            Some((root, path)) => {
-                config.validate()?;
-                let cache =
-                    super::weight_cache::prepare(&model.worker_weights(false, true), root, path)?;
-                (replay::fingerprint(model, config, &root), cache, root)
-            }
-            None => replay::prepare_worker(model, config)?,
-        };
-        let session = self.session_for(plan, prompt, temperature_q16)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn restore_generation<'a>(
+        &mut self,
+        model: &'a BonsaiGgufModel,
+        config: &BonsaiRunConfig,
+        prompt: &[u32],
+        temperature_q16: u32,
+        commitment: [u8; 32],
+        session: [u8; 32],
+        cache: SharedStapledWeightCache,
+    ) -> Result<WorkerGeneration<'a>, InferenceError> {
         let history = [self.inherited(), &self.accepted].concat();
         let (state, input, chain) =
             replay::rebuild_cached(model, config, prompt, &history, &cache)?;
@@ -516,7 +683,7 @@ impl WorkerMeter {
             .map_err(|_| engine_err("invalid payment frame"))?;
         let current = self.voucher().tick;
         let saved = match self.phase {
-            Phase::AwaitingPayment(_, pending) if tick == current + 1 => Some(pending),
+            Phase::AwaitingPayment(_, pending, _) if tick == current + 1 => Some(pending),
             _ if tick == current => self.paid_digest,
             _ => None,
         };
@@ -539,7 +706,7 @@ impl WorkerMeter {
         if self.paid_frame() == Some(received) {
             return Ok(false);
         }
-        let Phase::AwaitingPayment(token, digest) = self.phase else {
+        let Phase::AwaitingPayment(token, digest, _) = self.phase else {
             return Err(engine_err("unexpected payment"));
         };
         if received.tick != v.tick + 1 {
@@ -641,7 +808,7 @@ impl WorkerGeneration<'_> {
         self.input.clear();
         self.input.push(token);
         self.poisoned = false;
-        worker.phase = Phase::AwaitingPayment(token, sha256(&[&bytes]));
+        worker.phase = Phase::AwaitingPayment(token, sha256(&[&bytes]), Mutex::new(None));
         Ok((token, bytes))
     }
 }
@@ -650,6 +817,137 @@ impl WorkerGeneration<'_> {
 mod tests {
     use super::*;
     use crate::bonsai_engine::fixtures::synth_bonsai_model;
+
+    fn worker(seed: u8, journal: WorkerJournal<'_>) -> WorkerMeter {
+        let terms =
+            Pool5PayWordChannelTerms::open_from_seed(&[seed; 32], 4, 2, 500, [4; 32], [5; 32])
+                .unwrap();
+        let leaf = terms
+            .channel_note([7; 32], 8, &[8; 32], [9; 24])
+            .commitment();
+        WorkerMeter::open(
+            [6; 32], leaf, [7; 32], [4; 32], 2, terms, &[8; 32], [9; 24], journal,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn restored_pending_buffer_is_taken_once_and_disk_stays_authoritative() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker");
+        let mut fresh = worker(1, WorkerJournal::Create(&path));
+        fresh.session = [3; 32];
+        fresh.migrated_step = Some((2, [77; 32]));
+        let bytes = [STAPLED_REPLAY_MAGIC.as_slice(), &[17; 1024]].concat();
+        fresh
+            .journal
+            .save(&[&fresh.response_prefix(9), &bytes], false)
+            .unwrap();
+        drop(fresh);
+        let recovered = worker(1, WorkerJournal::Resume(&path));
+        let held = || match &recovered.phase {
+            Phase::AwaitingPayment(_, _, pending) => {
+                pending.lock().unwrap().as_ref().map(|v| v.as_ptr())
+            }
+            _ => panic!("missing pending response"),
+        };
+        let ptr = held().unwrap();
+        let first = recovered.pending_response().unwrap();
+        assert_eq!(first.as_ptr(), ptr);
+        assert_eq!(first, bytes);
+        assert!(held().is_none());
+        assert_eq!(recovered.pending_response().unwrap(), bytes);
+        // Even another validly checksummed record cannot change the digest
+        // of this worker's outstanding delivery.
+        let mut changed = bytes;
+        changed[100] ^= 1;
+        recovered
+            .journal
+            .save(&[&recovered.response_prefix(9), &changed], false)
+            .unwrap();
+        assert!(recovered.pending_response().is_err());
+    }
+
+    #[test]
+    fn registered_worker_publishes_before_disk_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows");
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let cfg = BonsaiRunConfig::default();
+        let root = replay::prepare_worker(&model, &cfg).unwrap().2;
+        let shared = RegisteredWorkerCache::new(model, cfg, root);
+        let mut called = false;
+        shared
+            .prepare_with(&path, |weights, checked| {
+                called = true;
+                assert!(shared.packed.try_lock().is_ok());
+                let other = shared.prepare(&path).unwrap();
+                assert!(std::sync::Arc::ptr_eq(checked, &other));
+                assert!(!path.exists());
+                super::super::weight_cache::checkpoint(weights, checked, &path);
+            })
+            .unwrap();
+        assert!(called && path.is_file());
+    }
+
+    #[test]
+    fn registered_worker_reuses_only_public_preparation() {
+        use std::{sync::Arc, time::Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rows");
+        let other = dir.path().join("unused");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        let fresh = || synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let model = fresh();
+        let cfg = BonsaiRunConfig::default();
+        let root = replay::prepare_worker(&model, &cfg).unwrap().2;
+        let shared = RegisteredWorkerCache::new(model, cfg, root);
+        let mut a = worker(1, WorkerJournal::Create(&first));
+        assert!(shared.plan.get().is_none());
+        assert!(shared.packed.lock().unwrap().is_none());
+        let start = Instant::now();
+        let ga = shared.generation(&mut a, &[1, 2], 65536, &path).unwrap();
+        let cold = start.elapsed();
+        let offer = a.offer(401).unwrap();
+        assert!(path.is_file());
+        let mut b = worker(2, WorkerJournal::Create(&second));
+        let start = Instant::now();
+        let gb = shared.generation(&mut b, &[3, 4], 0, &other).unwrap();
+        let warm = start.elapsed();
+        assert!(!other.exists());
+        assert!(Arc::ptr_eq(
+            ga.backend.shared_cache.as_ref().unwrap(),
+            gb.backend.shared_cache.as_ref().unwrap()
+        ));
+        assert_ne!(ga.session, gb.session);
+        assert_eq!(ga.input(), &[1, 2]);
+        assert_eq!(gb.input(), &[3, 4]);
+        assert!(b.pending_offer().is_none());
+        drop((a, b, ga, gb));
+        drop(shared);
+        let restarted = RegisteredWorkerCache::new(fresh(), BonsaiRunConfig::default(), root);
+        let mut a = worker(1, WorkerJournal::ResumeAt(&first, 0));
+        assert_eq!(restarted.offer(&a, &[1, 2], 65536, 403).unwrap(), offer);
+        assert!(restarted.offer(&a, &[1, 2], 0, 403).is_err());
+        assert!(restarted.offer(&a, &[1, 2], 65536, 500).is_err());
+        assert!(restarted
+            .generation(&mut a, &[2, 1], 65536, &other)
+            .is_err());
+        assert!(restarted.packed.lock().unwrap().is_none());
+        assert!(!other.exists());
+        let start = Instant::now();
+        let restored = restarted.generation(&mut a, &[1, 2], 65536, &path).unwrap();
+        let disk = start.elapsed();
+        assert_eq!(restored.input(), &[1, 2]);
+        assert_eq!(a.pending_offer(), Some(offer));
+        eprintln!("registered worker first {cold:?}, same-model second lease {warm:?}, disk restore after offer validation {disk:?}");
+        let mut wrong = root;
+        wrong[0] ^= 1;
+        let changed = RegisteredWorkerCache::new(fresh(), BonsaiRunConfig::default(), wrong);
+        assert!(changed.prepare(&path).is_err());
+        assert!(changed.packed.lock().unwrap().is_none());
+    }
 
     #[test]
     fn compact_prover_matches_audit() {

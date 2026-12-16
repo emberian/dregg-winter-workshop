@@ -4,7 +4,7 @@
 //! One trusted private queue per operator. Protect against rollback. This
 //! cannot force a dishonest operator to use only one queue or to serve.
 //! Retain Queue::snapshot_pin in independent operator custody after each
-//! durable mutation, before releasing its result. Use Queue::resume_pinned
+//! operation, including refusals which can advance the observed slot. Use Queue::resume_pinned
 //! when the local snapshot could have been rolled back.
 use super::{Award, Bidder, Digest, FullPassTender, SignedOffer, WorkerClusterDirectory};
 use crate::{paid_service::LiveLease, receipt_pq::ReceiptPqKey};
@@ -137,6 +137,10 @@ struct State {
 pub struct Queue<'a> {
     _guard: File,
     head: std::cell::Cell<Option<Digest>>,
+    // One operator-local response. Never serialized or used as admission evidence.
+    last_hold: Option<Box<(Digest, u64, Acceptance)>>,
+    #[cfg(test)]
+    signatures: usize,
     path: PathBuf,
     signer: &'a ReceiptPqKey,
     capacity: usize,
@@ -146,6 +150,34 @@ pub struct Queue<'a> {
 /// than dropping an unexpired ID. The bound includes active/held slots.
 pub const MAX_LEASE_SLOTS: u64 = 65536;
 pub const RETAINED_PER_SLOT: usize = 256;
+
+/// Recovery inventory after a trusted slot observation. A live worker
+/// may still be winding down at expiry. Stop it before calling finish.
+/// No payment data or private openings are included.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Capacity {
+    pub held: usize,
+    pub active: usize,
+    pub past_deadline: usize,
+    pub available: usize,
+    pub next_hold_expiry: Option<u64>,
+    pub snapshot_pin: Digest,
+}
+
+/// This guard owns the journal and the capacity lock. Both survive
+/// a manager restart without permitting simultaneous use of this slot.
+pub struct Service<'model> {
+    worker: crate::paid_service::PaidWorker<'model>,
+    digest: Digest,
+    owner: Digest,
+    _lock: File,
+}
+impl<'model> Service<'model> {
+    pub fn worker(&mut self) -> &mut crate::paid_service::PaidWorker<'model> {
+        &mut self.worker
+    }
+}
+
 impl<'a> Queue<'a> {
     pub fn create(
         path: &Path,
@@ -192,8 +224,8 @@ impl<'a> Queue<'a> {
     /// Preserve this after every successful state change. A matching digest
     /// authenticates a snapshot only if the caller can establish freshness.
     pub fn snapshot_pin(&self) -> Result<Digest, String> {
-        self.read()?;
-        self.head.get().ok_or("missing operator checkpoint".into())
+        // No need to decode the history again just to attest the file.
+        self.checked_bytes().map(|(_, pin)| pin)
     }
 
     fn pin(&self, bytes: &[u8]) -> Digest {
@@ -230,18 +262,26 @@ impl<'a> Queue<'a> {
         Ok(Self {
             _guard: guard,
             head: std::cell::Cell::new(None),
+            last_hold: None,
+            #[cfg(test)]
+            signatures: 0,
             path: path.into(),
             signer,
             capacity,
             max_hold,
         })
     }
-    fn read(&self) -> Result<State, String> {
+    fn checked_bytes(&self) -> Result<(Vec<u8>, Digest), String> {
         let bytes = std::fs::read(&self.path).map_err(|e| e.to_string())?;
         let pin = self.pin(&bytes);
         if self.head.get().is_some_and(|previous| previous != pin) {
             return Err("reservation snapshot differs from current operator pin".into());
         }
+        Ok((bytes, pin))
+    }
+
+    fn read(&self) -> Result<State, String> {
+        let (bytes, pin) = self.checked_bytes()?;
         let s: State =
             serde_json::from_slice(&bytes).map_err(|_| "invalid reservation snapshot")?;
         if s.entries.len() > self.capacity
@@ -252,6 +292,18 @@ impl<'a> Queue<'a> {
         }
         if s.owner != self.owner() {
             return Err("wrong queue signer or limits".into());
+        }
+        // Pinning establishes freshness. Independently refuse impossible
+        // on-disk phases before issuing capacity, even on trusted resume.
+        if s.entries.iter().any(|e| {
+            e.until > e.deadline
+                || e.until == 0
+                || match e.phase {
+                    Phase::Held => e.until <= s.slot || e.paid != 0,
+                    Phase::Active(at) => at > s.slot || at >= e.until,
+                }
+        }) {
+            return Err("inconsistent reservation phase or clock".into());
         }
         self.head.set(Some(pin));
         Ok(s)
@@ -276,10 +328,16 @@ impl<'a> Queue<'a> {
         self.head.set(Some(self.pin(&bytes)));
         Ok(())
     }
-    fn load(&self, now: u64) -> Result<State, String> {
+    fn advance(&mut self, now: u64) -> Result<(State, bool), String> {
         let mut s = self.read()?;
         if now < s.slot {
             return Err("queue clock regressed".into());
+        }
+        if now == s.slot {
+            return Ok((s, false));
+        }
+        if self.last_hold.as_ref().is_some_and(|h| now >= h.1) {
+            self.last_hold = None;
         }
         s.slot = now;
         s.entries.retain(|e| match e.phase {
@@ -287,7 +345,51 @@ impl<'a> Queue<'a> {
             Phase::Active(_) => true,
         });
         s.finished.retain(|(_, _, deadline)| *deadline > now);
+        Ok((s, true))
+    }
+
+    fn load(&mut self, now: u64) -> Result<State, String> {
+        let (s, advanced) = self.advance(now)?;
+        // This is a trusted operator observation. Even a later refusal,
+        // interrupted journal lookup or process death must leave the new
+        // floor in force. Persist before starting any external work.
+        if advanced {
+            self.save(&s, false).map_err(|e| e.to_string())?;
+        }
         Ok(s)
+    }
+
+    /// Startup and idle-time sweep. Only unused holds expire automatically.
+    /// The replay-history bound may limit admissions before physical slots run out.
+    pub fn observe(&mut self, now: u64) -> Result<Capacity, String> {
+        let s = self.load(now)?;
+        let mut active = 0;
+        let mut past_deadline = 0;
+        let mut next_hold_expiry = None;
+        for entry in &s.entries {
+            match entry.phase {
+                Phase::Held => {
+                    next_hold_expiry = Some(entry.until.min(next_hold_expiry.unwrap_or(u64::MAX)))
+                }
+                Phase::Active(_) => {
+                    active += 1;
+                    if now >= entry.deadline {
+                        past_deadline += 1;
+                    }
+                }
+            }
+        }
+        let physical = self.capacity - s.entries.len();
+        let history =
+            self.capacity.saturating_mul(RETAINED_PER_SLOT) - s.entries.len() - s.finished.len();
+        Ok(Capacity {
+            held: s.entries.len() - active,
+            active,
+            past_deadline,
+            next_hold_expiry,
+            available: physical.min(history),
+            snapshot_pin: self.head.get().ok_or("missing operator snapshot")?,
+        })
     }
 
     /// Retry an identical hold without taking a second slot. Return the
@@ -297,6 +399,45 @@ impl<'a> Queue<'a> {
         p: &Proposal<'_>,
         obs: Observation<'_>,
     ) -> Result<Acceptance, String> {
+        let (mut s, advanced) = self.advance(obs.slot)?;
+        // Eligibility always uses current observations. A cached signature
+        // is usable only after matching the live digest in the durable queue.
+        let mut changed = advanced;
+        let result = self.prepare_hold(&s, p, obs).and_then(|(digest, entry)| {
+            if entry.is_none() {
+                if let Some(hit) = self.last_hold.as_ref().filter(|hit| hit.0 == digest) {
+                    return Ok((digest, hit.2, true));
+                }
+            }
+            #[cfg(test)]
+            {
+                self.signatures += 1;
+            }
+            let sig = self
+                .signer
+                .sign_message(&digest, DOMAIN)
+                .ok_or_else(|| "reservation signing failed".to_string())?;
+            if let Some(e) = entry {
+                s.entries.push(e);
+                changed = true;
+            }
+            Ok((digest, sig, false))
+        });
+        if changed {
+            self.save(&s, false).map_err(|e| e.to_string())?;
+        }
+        let (digest, sig, cached) = result?;
+        if !cached {
+            self.last_hold = Some(Box::new((digest, p.activate_before, sig)));
+        }
+        Ok(sig)
+    }
+    fn prepare_hold(
+        &self,
+        s: &State,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+    ) -> Result<(Digest, Option<Entry>), String> {
         if p.tender.request().deadline.saturating_sub(obs.slot) > MAX_LEASE_SLOTS {
             return Err("lease exceeds operator retention horizon".into());
         }
@@ -306,7 +447,6 @@ impl<'a> Queue<'a> {
         {
             return Err("wrong operator or excessive hold".into());
         }
-        let mut s = self.load(obs.slot)?;
         let req = p.tender.request();
         if s.finished
             .iter()
@@ -314,12 +454,12 @@ impl<'a> Queue<'a> {
         {
             return Err("already finished reservation".into());
         }
-        match s
+        let pending = match s
             .entries
             .iter()
             .find(|e| e.id == req.id || e.leaf == p.leaf)
         {
-            Some(e) if e.digest == digest && e.phase == Phase::Held => {}
+            Some(e) if e.digest == digest && e.phase == Phase::Held => None,
             Some(_) => return Err("conflicting or consumed reservation".into()),
             None => {
                 if s.entries.len() >= self.capacity {
@@ -330,7 +470,7 @@ impl<'a> Queue<'a> {
                 {
                     return Err("operator replay history full".into());
                 }
-                s.entries.push(Entry {
+                Some(Entry {
                     id: req.id,
                     scope: req.scope,
                     leaf: p.leaf,
@@ -339,15 +479,10 @@ impl<'a> Queue<'a> {
                     deadline: req.deadline,
                     phase: Phase::Held,
                     paid: 0,
-                });
+                })
             }
-        }
-        let sig = self
-            .signer
-            .sign_message(&digest, DOMAIN)
-            .ok_or("reservation signing failed")?;
-        self.save(&s, false).map_err(|e| e.to_string())?;
-        Ok(sig)
+        };
+        Ok((digest, pending))
     }
 
     /// Before activation persist the worker journal location and private
@@ -362,7 +497,8 @@ impl<'a> Queue<'a> {
         receipt: &Acceptance,
         lease: &LiveLease,
     ) -> Result<Active, String> {
-        self.activate_inner(p, obs, receipt, lease, 0)
+        let state = self.load(obs.slot)?;
+        self.activate_inner(state, p, obs, receipt, lease, 0)
     }
 
     /// Open the operator's independent journal before committing the hold.
@@ -378,6 +514,7 @@ impl<'a> Queue<'a> {
         journal: &Path,
         expected_tick: u32,
     ) -> Result<Active, String> {
+        let state = self.load(obs.slot)?;
         let worker = crate::paid_service::PaidWorker::recover(
             lease,
             p.terms.payee_owner_root,
@@ -387,13 +524,14 @@ impl<'a> Queue<'a> {
         if worker.voucher().tick != expected_tick {
             return Err("worker journal differs from retained payment".into());
         }
-        let result = self.activate_inner(p, obs, receipt, lease, expected_tick);
+        let result = self.activate_inner(state, p, obs, receipt, lease, expected_tick);
         drop(worker);
         result
     }
 
     fn activate_inner(
         &mut self,
+        mut s: State,
         p: &Proposal<'_>,
         obs: Observation<'_>,
         receipt: &Acceptance,
@@ -405,7 +543,6 @@ impl<'a> Queue<'a> {
         if lease.reservation_binding() != (req.scope, req.asset, p.leaf, p.terms, obs.slot) {
             return Err("wrong funded lease or bank slot".into());
         }
-        let mut s = self.load(obs.slot)?;
         let e = s
             .entries
             .iter_mut()
@@ -420,11 +557,15 @@ impl<'a> Queue<'a> {
             digest: e.digest,
             request: e.id,
             paid: e.paid,
+            deadline: e.deadline,
             slot: s.slot,
             scope: e.scope,
             leaf: e.leaf,
         };
         self.save(&s, false).map_err(|e| e.to_string())?;
+        if self.last_hold.as_ref().is_some_and(|h| h.0 == digest) {
+            self.last_hold = None;
+        }
         Ok(handle)
     }
 
@@ -440,8 +581,33 @@ impl<'a> Queue<'a> {
         expected_tick: u32,
         lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
     ) -> Result<crate::paid_service::PaidWorker<'static>, String> {
+        let mut state = self.load(obs.slot)?;
+        let (entry, lease, path) = Self::reopen(&mut state, p, obs, expected_tick, lookup)?;
+        let worker = crate::paid_service::PaidWorker::recover(
+            &lease,
+            p.terms.payee_owner_root,
+            p.terms.unit_price,
+            &path,
+        )?;
+        if worker.voucher().tick != expected_tick {
+            return Err("worker journal differs from retained payment".into());
+        }
+        if entry.paid != expected_tick {
+            entry.paid = expected_tick;
+            self.save(&state, false).map_err(|e| e.to_string())?;
+        }
+        Ok(worker)
+    }
+
+    fn reopen<'s>(
+        s: &'s mut State,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+        expected_tick: u32,
+        lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
+    ) -> Result<(&'s mut Entry, LiveLease, PathBuf), String> {
         let req = p.tender.request();
-        let mut s = self.load(obs.slot)?;
+
         let entry = s
             .entries
             .iter_mut()
@@ -461,18 +627,99 @@ impl<'a> Queue<'a> {
         if lease.reservation_binding() != (req.scope, req.asset, p.leaf, p.terms, obs.slot) {
             return Err("wrong funded lease or bank slot".into());
         }
-        let worker = crate::paid_service::PaidWorker::recover(
+        Ok((entry, lease, path))
+    }
+
+    // Only the manager holding the stable queue lock may create or
+    // remove these sidecars. Remove one only after durable release.
+    fn service_lock(&self, digest: Digest) -> Result<(File, PathBuf), String> {
+        let mut name = self.path.as_os_str().to_owned();
+        name.push(".service-");
+        for b in digest {
+            name.push(format!("{b:02x}"));
+        }
+        let path = PathBuf::from(name);
+        let guard = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|e| e.to_string())?;
+        guard
+            .try_lock()
+            .map_err(|_| "operator service still running")?;
+        Ok((guard, path))
+    }
+
+    /// The private store supplies the original authenticated job, fresh bank
+    /// observation and paid tick independently of the worker journal.
+    /// Attach any authorized handoff and match the original offer before
+    /// retrying a draw. No queue borrow is held during proof generation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_service<'m>(
+        &mut self,
+        p: &Proposal<'_>,
+        obs: Observation<'_>,
+        expected_tick: u32,
+        lookup: impl FnOnce(Digest) -> Result<(LiveLease, PathBuf), String>,
+        model: &'m crate::paid_service::PaidModel,
+        prompt: &[u32],
+        temperature_q16: u32,
+        cache: &Path,
+    ) -> Result<Service<'m>, String> {
+        let mut state = self.load(obs.slot)?;
+        let (entry, lease, path) = Self::reopen(&mut state, p, obs, expected_tick, lookup)?;
+        let digest = entry.digest;
+        let (guard, _) = self.service_lock(digest)?;
+        let worker = crate::paid_service::PaidWorker::open(
+            model,
             &lease,
             p.terms.payee_owner_root,
             p.terms.unit_price,
-            &path,
+            prompt,
+            temperature_q16,
+            crate::bonsai_engine::meter::WorkerJournal::ResumeAt(&path, expected_tick),
+            cache,
         )?;
-        if worker.voucher().tick != expected_tick {
-            return Err("worker journal differs from retained payment".into());
+        if entry.paid != expected_tick {
+            entry.paid = expected_tick;
+            self.save(&state, false).map_err(|e| e.to_string())?;
         }
-        entry.paid = expected_tick;
-        self.save(&s, false).map_err(|e| e.to_string())?;
-        Ok(worker)
+        Ok(Service {
+            worker,
+            digest,
+            owner: self.owner(),
+            _lock: guard,
+        })
+    }
+
+    /// Call after the worker journals a payment and before reporting it.
+    /// Persist the latest queue pin separately. A lost manager reply can
+    /// be retried while the worker and its journal remain locked.
+    pub fn checkpoint_service(
+        &mut self,
+        service: &Service<'_>,
+        now: u64,
+    ) -> Result<Digest, String> {
+        let mut s = self.load(now)?;
+        if service.owner != self.owner() {
+            return Err("wrong service operator".into());
+        }
+        let entry = s
+            .entries
+            .iter_mut()
+            .find(|e| e.digest == service.digest && matches!(e.phase, Phase::Active(_)))
+            .ok_or("unknown active reservation")?;
+        let paid = service.worker.voucher().tick;
+        if paid < entry.paid {
+            return Err("service payment regressed".into());
+        }
+        if entry.paid != paid {
+            entry.paid = paid;
+            self.save(&s, false).map_err(|e| e.to_string())?;
+        }
+        self.head.get().ok_or("missing operator snapshot".into())
     }
 
     /// Recover outstanding handles after a process restart. Ending a worker
@@ -486,12 +733,15 @@ impl<'a> Queue<'a> {
                 digest: e.digest,
                 request: e.id,
                 paid: e.paid,
+                deadline: e.deadline,
                 slot: s.slot,
                 scope: e.scope,
                 leaf: e.leaf,
             })
             .collect())
     }
+    /// Release computation only after the associated worker has stopped.
+    /// A stale payment handle must be refreshed through active() first.
     pub fn finish(&mut self, handle: Active, now: u64) -> Result<(), String> {
         let mut s = self.load(now)?;
         let index = s
@@ -499,14 +749,22 @@ impl<'a> Queue<'a> {
             .iter()
             .position(|e| e.digest == handle.digest && matches!(e.phase, Phase::Active(_)))
             .ok_or("unknown active reservation")?;
+        if handle.paid != s.entries[index].paid {
+            return Err("operator handle predates latest payment".into());
+        }
+        let (_guard, path) = self.service_lock(handle.digest)?;
         let entry = s.entries.swap_remove(index);
         if now < entry.deadline {
             s.finished.push((entry.id, entry.leaf, entry.deadline));
         }
-        self.save(&s, false).map_err(|e| e.to_string())
+        self.save(&s, false).map_err(|e| e.to_string())?;
+        // An orphaned empty lock file after interruption is harmless.
+        let _ = std::fs::remove_file(path);
+        Ok(())
     }
 }
 pub struct Active {
+    deadline: u64,
     paid: u32,
     slot: u64,
     digest: Digest,
@@ -515,6 +773,18 @@ pub struct Active {
     leaf: Digest,
 }
 impl Active {
+    /// Refresh via Queue::observe and active before deciding which workers
+    /// to stop. Expiry ends service but outstanding claims still need delivery.
+    pub fn past_deadline(&self) -> bool {
+        self.slot >= self.deadline
+    }
+
+    /// A lower bound for the private journal, never a replacement for the
+    /// independently retained voucher or its current operator checkpoint.
+    pub fn recorded_tick(&self) -> u32 {
+        self.paid
+    }
+
     /// Use the exact digest returned by Proposal::verify as the key of
     /// the private operator journal and opening record before activation.
     /// Its value survives queue restart. Never store openings in this queue.
@@ -550,13 +820,16 @@ impl Active {
 }
 
 #[cfg(test)]
+mod disruption;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::worker_discovery::tests::{advert_with, directory, keys};
     use dreggference_sdk::provider_market::{BuyerPolicy, Market, Offer, Request};
     use dreggference_wire::{pool5::pool5_scope, pool5_payword::ShieldedPayWordPayer};
 
-    struct Job {
+    pub(super) struct Job {
         tender: FullPassTender,
         award: Award,
         ask: SignedOffer,
@@ -566,7 +839,7 @@ mod tests {
     }
 
     impl Job {
-        fn new(obs: Observation<'_>, key: &ReceiptPqKey, buyer: u8) -> Self {
+        pub(super) fn new(obs: Observation<'_>, key: &ReceiptPqKey, buyer: u8) -> Self {
             let request = Request {
                 id: [buyer; 32],
                 buyer: [buyer; 32],
@@ -632,7 +905,7 @@ mod tests {
                 leaf,
             }
         }
-        fn proposal(&self, activate_before: u64) -> Proposal<'_> {
+        pub(super) fn proposal(&self, activate_before: u64) -> Proposal<'_> {
             Proposal {
                 tender: &self.tender,
                 award: &self.award,
@@ -643,7 +916,7 @@ mod tests {
                 activate_before,
             }
         }
-        fn observed(&self, slot: u64) -> LiveLease {
+        pub(super) fn observed(&self, slot: u64) -> LiveLease {
             let r = self.tender.request();
             // The bank adapter has separate RPC tests. This stand-in pins
             // the leaf and amount independently at the chosen bank slot.
@@ -859,10 +1132,11 @@ mod tests {
         let compact = queue.read().unwrap();
         assert!(compact.entries.is_empty());
         assert_eq!(compact.finished.len(), 1);
-        assert!(queue.load(600).unwrap().finished.is_empty());
+        assert_eq!(compact.slot, 522);
         assert!(queue.reserve(&b.proposal(530), at(522)).is_err());
         assert!(queue.reserve(&a.proposal(530), at(520)).is_err());
         queue.reserve(&a.proposal(530), at(522)).unwrap();
+        assert!(queue.load(600).unwrap().finished.is_empty());
     }
 
     #[test]
