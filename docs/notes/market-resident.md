@@ -1,6 +1,6 @@
 # Resident registered inference
 
-A private Unix operator can serve multiple local buyers while holding one registered model and one checked set of public preprocessing data. Each buyer runs in a separate process with a different fixture wallet and its own local D12 auction ledger. There is one active connection per operator. The worker keeps the signing key and the journal for each funded leaf under its own directory.
+A private Unix operator can serve multiple local buyers while holding one registered model and one checked set of public preprocessing data. Each buyer runs in a separate process with a different fixture wallet. The [competing operator exercise](market-network.md) now uses a common ordered D12 ledger, including the serial check below. There is one active connection per operator. The worker keeps the signing key and the journal for each funded leaf under its own directory.
 
 ## Run the exercise
 
@@ -16,10 +16,11 @@ For manual operation, these are the inputs to each role. Run the operator in a s
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
+export DREGG_MARKET_ROOT=/absolute/private/path/to/market
 verified_purchase --operator MODEL.gguf OPERATOR_DIR LEDGER_ROOT 3 5 2
 ```
 
-The numbers are price per tick, maximum ticks per lease and number of completed connections before shutdown. Give the buyer a trusted directory file containing one socket path and base58 operator public-key hash per line. A new operator writes its entry to OPERATOR_DIR/provider. The launcher provisions that record locally. Each buyer checks signed offers against the configured keys, requires a complete lease and selects the lowest eligible price. Equal offers use directory order. Operators in this exercise share a fixture payout wallet, so the buyer compares whole single-provider awards. There is no cross-buyer queue guarantee.
+Set DREGG_MARKET_ROOT to the same path in every participant process. LEDGER_ROOT names the parent of the order directories. The numbers are price per tick, maximum ticks per lease and number of completed connections before shutdown. Give the buyer a trusted directory file containing one socket path and base58 operator public-key hash per line. A new operator writes its entry to OPERATOR_DIR/provider. The launcher provisions that record locally. The third field is the base58 payout owner root. Each buyer checks signed offers against the configured keys, requires a complete lease and selects the lowest eligible price. Equal offers use directory order. The operator reserves one exclusive lease at a time. Another buyer can try a different signed offer before funding. Fixture operators 43 and 45 have distinct payout wallets.
 
 ```sh
 verified_purchase --buy MODEL.gguf LEDGER_ROOT/first 760,314 1 4 5 14 DIRECTORY
@@ -28,7 +29,7 @@ DREGG_LOCAL_BUYER=44 verified_purchase --buy MODEL.gguf LEDGER_ROOT/second 760,6
 
 The numbers after the prompt are output steps, lease capacity, maximum unit price and total spending limit. The operator signs a reservation for the leaf before the buyer funds it. Both sides check that leaf against the host ledger. The client requires a fresh operator signature tied to the selected reservation, funded lease, model and nonce before sending prompt bytes. Each paid step still uses the registered model verifier, Lair controller and PayWord payment checks. A peer acknowledgment flag by itself cannot confirm payment.
 
-The protected buyer head defaults to a sibling of the order directory, such as LEDGER_ROOT/first.head. DREGG_BUYER_HEAD selects an independently retained path. Preserve that path across retries. Use simple order names containing letters, digits, underscores or hyphens.
+Keep the job-specific buyer key beside its protected head, outside the order directory. The protected buyer head defaults to a sibling of the order directory, such as LEDGER_ROOT/first.head. DREGG_BUYER_HEAD selects an independently retained path. Preserve that path across retries. Use simple order names containing letters, digits, underscores or hyphens.
 
 ## Recovery and settlement
 
@@ -43,7 +44,9 @@ The reusable [transport](../../dreggference/crates/dreggference-node/src/paid_se
 All processes run on one trusted local machine. Unix process separation does not hide files from another process with the same filesystem privileges. The host trusts its configured ledger root and protected checkpoint heads. Rolling back an entire authority directory or copying a ledger can fork history. The test operator uses a persistent ML-DSA signing key and a fixture payout wallet. The discovery directory is provisioned manually. Live bank observation, distributed ordering, independent payout custody, encrypted prompt transport and concurrent admission remain separate obligations. The existing encrypted grouped-projection path has different inference guarantees.
 
 
-## Hbox results, 15 December
+## Earlier hbox results, 15 December
+
+These measurements preceded common-ledger funding. Current results and limits are in [market-network.md](market-network.md).
 
 | Registered exercise | Observed result |
 | --- | --- |

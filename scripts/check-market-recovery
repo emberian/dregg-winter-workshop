@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Restore both real purchases without their original order directories,
+# result files, or operator sockets. Keep the independent heads and keys.
+set -euo pipefail
+umask 077
+if [[ $# != 2 ]]; then echo 'usage: check-market-recovery MODEL NETWORK_RUN' >&2; exit 2; fi
+model=$1
+root=$2
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 DREGG_MARKET_ROOT="$root/ledger"
+market=${VERIFIED_PURCHASE:-verified_purchase}
+work=$(mktemp -d "$root/archive.XXXXXXXX")
+mkdir "$work/owner" "$work/a" "$work/c"
+for name in first second; do
+    if [[ $name == first ]]; then export DREGG_LOCAL_BUYER=42; else export DREGG_LOCAL_BUYER=44; fi
+    export DREGG_BUYER_HEAD="$root/private/$name"
+    key="$work/owner/$name"
+    save=("$market" --archive-result "$model" "$root/orders/$name" "$key" "$work/a/$name" "$work/b-$name/part" "$work/c/$name")
+    # Simulate an unavailable second store, then retry the retained generation.
+    if "${save[@]}" 2>"$work/$name.interrupted"; then exit 1; fi
+    test -s "$work/a/$name" && test -s "$key.pending" && test ! -f "$key"
+    cp "$work/a/$name" "$work/$name.before"
+    mkdir "$work/b-$name"
+    "${save[@]}"
+    cmp "$work/$name.before" "$work/a/$name"
+    test ! -e "$key.pending"
+    "$market" --recover-result "$model" "$root/orders/$name" >"$work/$name.original"
+    "$market" --recover-archive "$model" "$key" "$work/c/$name" "$work/a/$name" >"$work/$name.restored"
+    cmp "$work/$name.original" "$work/$name.restored"
+done
+refuse() {
+    if "$market" --recover-archive "$model" "$@" >"$work/refused" 2>"$work/refusal.log"; then exit 1; fi
+    test ! -s "$work/refused"
+}
+refuse "$key" "$work/a/second" "$work/c/first"
+refuse "$key" "$work/c/second" "$work/c/second"
+cp "$root/private/second" "$work/head-only"
+DREGG_BUYER_HEAD="$work/head-only" refuse "$key" "$work/a/second" "$work/c/second"
+DREGG_BUYER_HEAD="$root/private/first" refuse "$key" "$work/a/second" "$work/c/second"
+echo 'Both completed answers recovered. Mixed pieces, duplicate pieces, missing job key and another head refused.'

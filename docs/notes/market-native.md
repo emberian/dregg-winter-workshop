@@ -1,6 +1,6 @@
 # Native auction-funded purchases
 
-The [registered purchase caller](../../dreggference/crates/dreggference-node/examples/verified_purchase.rs) buys independently checked whole-model Bonsai passes from the buyer's recovered auction proceeds. The local D12 host verifies funding, channel settlement and withdrawal. The encrypted grouped-projection buyer shares the auction and exit machinery and retains its own inference contract.
+See [competing operators and private buyer recovery](market-network.md) for the shared ledger across participants and the encrypted route. The [registered purchase caller](../../dreggference/crates/dreggference-node/examples/verified_purchase.rs) buys independently checked whole-model Bonsai passes from the buyer's recovered auction proceeds. The local D12 host verifies funding, channel settlement and withdrawal. The encrypted grouped-projection buyer shares the auction and exit machinery and retains its own inference contract.
 
 The auction fixture issues 140 quote to the buyer and 110 to the seller. The buyer chooses a cap, rate and spending limit. The limit constrains the reservation. It never becomes the buyer's starting balance. The buyer verifies the signed reservation over the proposed channel before proving a spend. The worker checks the resulting leaf, pool, unspent status and vault backing. A fresh serving-key challenge precedes each paid execution. The Lair controller admits the request and the client checks the response before releasing a cumulative payment.
 

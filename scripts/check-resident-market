@@ -14,6 +14,7 @@ checks=$(dirname "$0")
 export RAYON_NUM_THREADS=2 DSIG_THREADS=2
 mkdir -m 700 "$root"
 mkdir "$root/orders"
+export DREGG_MARKET_ROOT="$root/ledger" DREGG_LOCAL_WORKER=43
 export DREGG_OPERATOR_DIR="$root/operator"
 unset DREGG_STOP_AFTER_RESPONSE DREGG_BUYER_HEAD DREGG_CUT_BUYER_ADMISSION
 DREGG_DROP_FIRST_RESPONSE=1 DREGG_DROP_FIRST_PAYMENT=1 "$market" --operator "$model" "$root/operator" "$root/orders" 3 5 2 >"$root/operator.log" 2>&1 &
