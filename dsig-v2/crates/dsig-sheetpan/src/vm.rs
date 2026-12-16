@@ -1,14 +1,17 @@
 //! Straight-line SSA multi-bank vector virtual machine (`EvalVmBuilder` / `EvalVmProgram`)
-//! executing inside `RowBinExtRegion` + `BinExtShoutSpec` across four compact lane formats:
+//! executing inside `RowBinExtRegion` + `BinExtShoutSpec` across six compact lane formats:
 //!
 //! 1. **`Mul2` (`2` ops/lane, `2` queries/op)**: computes BOTH `hi = a * b` AND `lo = a * (1 ^ b) = a ^ hi`
 //!    from a single `(a, b)` query pair (3x fewer queries for `eq_table` / `eq_at_index` / `eq_eval`).
 //! 2. **`Dot2` (`2` products/lane + global running XOR sum, `2` queries/product)**: accumulates
 //!    `run[l] = run[l-1] ^ a0*b0 ^ a1*b1`, so any length-`N` dot product uses `ceil(N/2)` lanes,
-//!    `2*N` queries, and `1` output subtraction `run[end] ^ run[start-1]`.
+//!    with `4` queries per lane. An odd-length dot cancels the previous run in the spare product.
+//!    A noninitial even-length dot uses `run[end] ^ run[start-1]`.
 //! 3. **`Xor7` (`7` inputs -> `1` XOR sum/lane, `1` query/summand)**: single linear `RowBinExtRow`
 //!    summing up to 7 arena values per lane.
 //! 4. **`Fma2` (`2` general `a * b ^ c` ops/lane, `3` queries/op)**: general fused multiply-add.
+//! 5. **`Dot2Pair` (`4` queries/lane)**: a standalone sum of two products.
+//! 6. **`EqStep` (`5` queries/lane)**: an accumulator times two multilinear equality factors.
 //!
 //! Any lane bank may reside either directly in `arena_seg` (`0` mirror overhead) or in an external
 //! `RowBinExtRegion` segment (`fold0`, `alg_aux`, `alg_extra`) whose outputs are mirrored compactly
@@ -907,6 +910,9 @@ pub struct EvalVmBuilder {
     exec_order: Vec<VmStepRef>,
     /// Cache for `Mul2` `(a, b) -> (hi = a*b, lo = a*(1^b))` (asymmetric in `a, b` because `lo = a ^ a*b`).
     mul2_cache: HashMap<(SlotId, SlotId), (SlotId, SlotId)>,
+    /// Both outputs of a split XOR back to the prefix, so sibling
+    /// selectors can be combined without issuing an arithmetic instruction.
+    sibling: HashMap<SlotId, (SlotId, SlotId)>,
     /// Symmetric cache for `a * b` regardless of operand order.
     mul_sym_cache: HashMap<(SlotId, SlotId), SlotId>,
     fma_cache: HashMap<(SlotId, SlotId, SlotId), SlotId>,
@@ -949,6 +955,7 @@ impl EvalVmBuilder {
             fma2_ops,
             exec_order: Vec::new(),
             mul2_cache: HashMap::new(),
+            sibling: HashMap::new(),
             mul_sym_cache: HashMap::new(),
             fma_cache: HashMap::new(),
             dot2_pair_cache: HashMap::new(),
@@ -1059,15 +1066,6 @@ impl EvalVmBuilder {
     }
 
     #[inline]
-    fn has_fma2_capacity(&self) -> bool {
-        self.geom
-            .fma2_banks
-            .iter()
-            .enumerate()
-            .any(|(bi, bk)| self.fma2_ops[bi].len() < bk.num_lanes * 2)
-    }
-
-    #[inline]
     fn has_dot2_pair_capacity(&self) -> bool {
         self.geom
             .dot2_pair_banks
@@ -1124,22 +1122,47 @@ impl EvalVmBuilder {
         if let Some(&out) = self.fma_cache.get(&key) {
             return out;
         }
-        let Some(bi) = self
+        let bank = self
             .geom
             .fma2_banks
             .iter()
             .enumerate()
             .find(|&(bi, bk)| self.fma2_ops[bi].len() < bk.num_lanes * 2)
-            .map(|(bi, _)| bi)
-        else {
-            return self.exhausted("Fma2");
+            .map(|(bi, _)| bi);
+        // Cache by expression, independent of which bank had room. A
+        // repeated request still succeeds after the last spill lane fills.
+        let out = if let Some(bi) = bank {
+            let op_idx = self.fma2_ops[bi].len();
+            self.fma2_ops[bi].push(Fma2Op { a, b, c });
+            self.exec_order.push(VmStepRef::Fma2 { bank: bi, op: op_idx });
+            self.geom.fma2_out_slot(bi, op_idx)
+        } else {
+            self.spill_fma(a, b, c)
         };
-        let op_idx = self.fma2_ops[bi].len();
-        self.fma2_ops[bi].push(Fma2Op { a: key.0, b: key.1, c: key.2 });
-        self.exec_order.push(VmStepRef::Fma2 { bank: bi, op: op_idx });
-        let out = self.geom.fma2_out_slot(bi, op_idx);
         self.fma_cache.insert(key, out);
         out
+    }
+
+    fn spill_fma(&mut self, a: SlotId, b: SlotId, c: SlotId) -> SlotId {
+        // EqStep evaluates acc * (1 ^ a0 ^ b0) * (1 ^ a1 ^ b1).
+        if self.has_eq2_capacity() {
+            if c == self.zero {
+                return self.emit_eq2(a, self.one, b, self.one, self.one);
+            }
+            if c == a || c == b {
+                let other = if c == a { b } else { a };
+                return self.emit_eq2(c, self.one, other, self.zero, self.one);
+            }
+        }
+        let linear = a == self.one || b == self.one;
+        if self.has_xor7_capacity() && (linear || self.has_mul2_capacity()) {
+            let product = self.mul(a, b);
+            return self.emit_xor7([product, c, self.zero, self.zero, self.zero, self.zero, self.zero]);
+        }
+        if self.has_dot2_pair_capacity() {
+            return self.emit_dot2_pair(a, b, c, self.one);
+        }
+        self.exhausted(if linear { "Xor7" } else { "Fma2" })
     }
 
     /// Emit a `Mul2` instruction computing BOTH `(hi = a * b, lo = a * (1 ^ b))` from 2 queries.
@@ -1171,12 +1194,14 @@ impl EvalVmBuilder {
         self.exec_order.push(VmStepRef::Mul2 { bank: bi, op: op_idx });
         let (hi, lo) = self.geom.mul2_out_slots(bi, op_idx);
         self.mul2_cache.insert((a, b), (hi, lo));
+        self.sibling.insert(hi, (lo, a));
+        self.sibling.insert(lo, (hi, a));
         let skey = if a <= b { (a, b) } else { (b, a) };
         self.mul_sym_cache.entry(skey).or_insert(hi);
         (hi, lo)
     }
 
-    /// Emit `a * b` (using `Mul2` at 2 queries/op, falling back to `Fma2` when `Mul2` is full).
+    /// Emit `a * b` on `Mul2` or spill through the scalar FMA scheduler.
     pub fn mul(&mut self, mut a: SlotId, mut b: SlotId) -> SlotId {
         if a == self.zero || b == self.zero {
             return self.zero;
@@ -1202,7 +1227,7 @@ impl EvalVmBuilder {
         }
     }
 
-    /// Emit `a * (1 ^ b)` in ONE `Mul2` op (`2` queries, `0.5` lanes!), falling back to `Fma2`.
+    /// Emit `a * (1 ^ b)` on `Mul2` or spill through the scalar FMA scheduler.
     pub fn mul_one_xor(&mut self, a: SlotId, b: SlotId) -> SlotId {
         if a == self.zero || b == self.one {
             return self.zero;
@@ -1210,7 +1235,7 @@ impl EvalVmBuilder {
         if b == self.zero {
             return a;
         }
-        if self.has_mul2_capacity() {
+        if self.has_mul2_capacity() || self.mul2_cache.contains_key(&(a, b)) {
             self.mul_split(a, b).1
         } else {
             self.emit_fma2_raw(a, b, a)
@@ -1218,7 +1243,7 @@ impl EvalVmBuilder {
     }
 
     /// Emit general `a * b ^ c` with algebraic simplifications and CSE deduplication.
-    pub fn fma(&mut self, mut a: SlotId, mut b: SlotId, c: SlotId) -> SlotId {
+    pub fn fma(&mut self, a: SlotId, b: SlotId, c: SlotId) -> SlotId {
         if a == self.zero || b == self.zero {
             return c;
         }
@@ -1231,30 +1256,13 @@ impl EvalVmBuilder {
         if b == self.one {
             return self.xor(a, c);
         }
-        if a == c && self.has_mul2_capacity() {
+        if a == c {
             return self.mul_one_xor(a, b);
         }
-        if b == c && self.has_mul2_capacity() {
+        if b == c {
             return self.mul_one_xor(b, a);
         }
-        if a > b {
-            core::mem::swap(&mut a, &mut b);
-        }
-        let key = (a, b, c);
-        if let Some(&out) = self.fma_cache.get(&key) {
-            return out;
-        }
-        if self.has_fma2_capacity() {
-            self.emit_fma2_raw(key.0, key.1, key.2)
-        } else if self.has_mul2_capacity() && self.has_xor7_capacity() {
-            // Gracefully spill to `Mul2` + `Xor7` when `Fma2` banks are full!
-            let prod = self.mul(a, b);
-            let out = self.emit_xor7([prod, c, self.zero, self.zero, self.zero, self.zero, self.zero]);
-            self.fma_cache.insert(key, out);
-            out
-        } else {
-            self.exhausted("Fma2")
-        }
+        self.emit_fma2_raw(a, b, c)
     }
 
     #[inline]
@@ -1268,18 +1276,19 @@ impl EvalVmBuilder {
         if a == b {
             return self.zero;
         }
+        if let Some(&(sibling, parent)) = self.sibling.get(&a) {
+            if sibling == b {
+                return parent;
+            }
+        }
         if a == self.one && self.has_mul2_capacity() {
             return self.mul_one_xor(self.one, b);
         }
         if b == self.one && self.has_mul2_capacity() {
             return self.mul_one_xor(self.one, a);
         }
-        // Use `Fma2` (`0.5` lanes, `3` queries) for 2-input XOR unless `Fma2` is full, in which case `Xor7`.
-        if self.has_fma2_capacity() {
-            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-            return self.emit_fma2_raw(self.one, lo, hi);
-        }
-        self.emit_xor7([a, b, self.zero, self.zero, self.zero, self.zero, self.zero])
+        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+        self.emit_fma2_raw(self.one, lo, hi)
     }
 
     #[inline]
@@ -1328,18 +1337,23 @@ impl EvalVmBuilder {
     /// `Xor7` (`7` summands/lane, `1` query/summand) whenever `>= 3` distinct terms remain and
     /// `Xor7` capacity is available (falling back to pairwise `xor` otherwise).
     pub fn sum_xor(&mut self, items: &[SlotId]) -> SlotId {
-        let mut live: Vec<SlotId> = items.iter().copied().filter(|&s| s != self.zero).collect();
-        live.sort_unstable();
-        let mut dedup: Vec<SlotId> = Vec::with_capacity(live.len());
-        let mut i = 0;
-        while i < live.len() {
-            if i + 1 < live.len() && live[i] == live[i + 1] {
-                i += 2;
-            } else {
-                dedup.push(live[i]);
-                i += 1;
+        // Feed a merged pair back through the same reduction, so a
+        // complete subtree of selectors collapses to its prefix.
+        let mut live = std::collections::BTreeSet::new();
+        for &item in items {
+            let mut slot = item;
+            while slot != self.zero && !live.remove(&slot) {
+                if let Some(&(sibling, parent)) = self.sibling.get(&slot) {
+                    if live.remove(&sibling) {
+                        slot = parent;
+                        continue;
+                    }
+                }
+                live.insert(slot);
+                break;
             }
         }
+        let dedup: Vec<_> = live.into_iter().collect();
         if dedup.is_empty() {
             return self.zero;
         }
@@ -1350,30 +1364,19 @@ impl EvalVmBuilder {
             return cached;
         }
         let orig_key = dedup.clone();
+        // Each full lane reduces the number of live terms by six.
+        // Only the final lane needs padding.
         let mut cur = dedup;
         while cur.len() >= 3 && self.has_xor7_capacity() {
-            let mut next = Vec::with_capacity(cur.len().div_ceil(7));
-            for chunk in cur.chunks(7) {
-                if chunk.len() == 1 {
-                    next.push(chunk[0]);
-                } else if chunk.len() == 2 {
-                    next.push(self.xor(chunk[0], chunk[1]));
-                } else if self.has_xor7_capacity() {
-                    let mut arr = [self.zero; 7];
-                    arr[..chunk.len()].copy_from_slice(chunk);
-                    next.push(self.emit_xor7(arr));
-                } else {
-                    let mut acc = self.zero;
-                    for &x in chunk {
-                        acc = self.xor(acc, x);
-                    }
-                    next.push(acc);
-                }
-            }
-            cur = next;
+            let n = cur.len().min(7);
+            let start = cur.len() - n;
+            let mut x = [self.zero; 7];
+            x[..n].copy_from_slice(&cur[start..]);
+            cur.truncate(start);
+            cur.push(self.emit_xor7(x));
         }
         let mut acc = self.zero;
-        for &x in &cur {
+        for x in cur {
             acc = self.xor(acc, x);
         }
         self.sum_xor_cache.insert(orig_key, acc);
@@ -1480,7 +1483,9 @@ impl EvalVmBuilder {
             let lin = self.sum_xor(&linear_xors);
             return self.fma(x, y, lin);
         }
-        if pairs.len() == 2 && self.has_dot2_pair_capacity() {
+        if pairs.len() == 2
+            && (self.has_dot2_pair_capacity() || self.dot2_pair_cache.contains_key(&[pairs[0], pairs[1]]))
+        {
             let dot_res = self.emit_dot2_pair(pairs[0].0, pairs[0].1, pairs[1].0, pairs[1].1);
             return if linear_xors.is_empty() {
                 dot_res
@@ -1505,15 +1510,17 @@ impl EvalVmBuilder {
                 let prev_slot = (start_lane > 0).then(|| self.geom.dot2_run_slot(bi, start_lane - 1));
                 for chunk in pairs.chunks(2) {
                     let (a0, b0) = chunk[0];
-                    let (a1, b1) = chunk.get(1).copied().unwrap_or((self.zero, self.zero));
+                    // An odd-length dot has a free product in the final lane.
+                    // Cancel the incoming prefix there, saving a separate XOR.
+                    let (a1, b1) = chunk.get(1).copied().unwrap_or((prev_slot.unwrap_or(self.zero), self.one));
                     let lane_off = self.dot2_ops[bi].len();
                     self.dot2_ops[bi].push(Dot2LaneOp { a0, b0, a1, b1 });
                     self.exec_order.push(VmStepRef::Dot2 { bank: bi, lane: lane_off });
                 }
                 let end_slot = self.geom.dot2_run_slot(bi, start_lane + need_lanes - 1);
                 match prev_slot {
-                    None => end_slot,
-                    Some(ps) => self.xor(end_slot, ps),
+                    Some(ps) if pairs.len().is_multiple_of(2) => self.xor(end_slot, ps),
+                    _ => end_slot,
                 }
             } else {
                 // Fallback when `Dot2` is unconfigured or full.
@@ -1611,7 +1618,13 @@ impl EvalVmBuilder {
             if (idx & 1) == 1 { point[0] } else { self.xor_one(point[0]) }
         } else {
             let hi = self.eq_at_index(&point[1..], idx >> 1);
-            if (idx & 1) == 1 {
+            // Keep the prefix in the first operand even for an odd index.
+            // Sorting operands for a plain multiply can lose the free sibling.
+            if self.has_mul2_capacity() && hi != self.one {
+                let (odd, even) = self.mul_split(hi, point[0]);
+                self.eq_idx_cache.insert((point.to_vec(), idx ^ 1), if idx & 1 == 1 { even } else { odd });
+                if idx & 1 == 1 { odd } else { even }
+            } else if idx & 1 == 1 {
                 self.mul(hi, point[0])
             } else {
                 self.mul_one_xor(hi, point[0])
@@ -2305,6 +2318,60 @@ mod tests {
         let program = vm.try_finish().unwrap();
         assert_eq!(program.exec_order.len(), 3);
         assert_eq!(program.fma2_ops[0].len(), 2);
+    }
+
+    #[test]
+    fn selector_siblings_share_one_split_in_either_order() {
+        let geom = EvalVmGeometry::single_segment(SegId(0), 4, 1, 1, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut vm = EvalVmBuilder::new(geom);
+        let point = [0, 1, 2];
+        let leaves = [3, 0, 2, 1].map(|idx| vm.eq_at_index(&point, idx));
+        let parent = vm.eq_at_index(&point[2..], 0);
+        assert_eq!(vm.xor(leaves[0], leaves[2]), vm.eq_at_index(&point[1..], 1));
+        assert_eq!(vm.sum_xor(&leaves), parent);
+        assert_eq!(vm.sum_xor(&[leaves[2], leaves[1], leaves[3], leaves[0], parent]), vm.zero());
+        assert_eq!(vm.try_finish().unwrap().exec_order.len(), 4);
+    }
+
+    #[test]
+    fn odd_dot_and_spills_match_direct_field_arithmetic() {
+        let layout = Layout::new(&[("arena", 16)]).unwrap();
+        let seg = layout.id("arena").unwrap();
+        // No Mul2, Fma2 or Xor7. The second odd dot has to cancel a
+        // nonempty prefix in its last product, and the two remaining
+        // pairs and two equality lanes must suffice for four scalar ops.
+        let mut geom = EvalVmGeometry::single_segment(seg, 4, 1, 1, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0);
+        let bank = |lane_start| VmLaneBank { seg, lane_vars: 4, lane_start, num_lanes: 2, mirror_lane_start: 0 };
+        geom.dot2_pair_banks.push(bank(6));
+        geom.eq2_banks.push(bank(8));
+        let mut vm = EvalVmBuilder::new(geom);
+        let first = vm.dot(&[0, 1, 2], &[3, 4, 5]);
+        let second = vm.dot(&[0, 2, 4], &[1, 3, 5]);
+        let fma = vm.fma(0, 2, first);
+        let xor = vm.xor(first, second);
+        let product = vm.mul(3, 4);
+        let low = vm.mul_one_xor(5, 1);
+        assert_eq!(vm.fma(2, 0, first), fma);
+        assert_eq!(vm.xor(second, first), xor);
+        assert_eq!(vm.mul_one_xor(5, 1), low);
+        let program = vm.try_finish().unwrap();
+        assert_eq!(program.exec_order.len(), 8);
+        let mut rng = SplitMix64::new(0x6bbe_a012);
+        let mut words = vec![0; layout.words()];
+        let [a, b, c, d, e, f] = [(); 6].map(|_| BinExt([(); 5].map(|_| GF2_64(rng.next_u64()))));
+        for (idx, value) in [a, b, c, d, e, f].into_iter().enumerate() {
+            RowBinExtRegion::write_slot(&mut words[layout.word_range(seg)], 3, 0, idx, value);
+        }
+        program.execute(&layout, &mut words);
+        let x = (a * d) ^ (b * e) ^ (c * f);
+        let y = (a * b) ^ (c * d) ^ (e * f);
+        for (slot, expected) in [
+            (first, x), (second, y), (fma, (a * c) ^ x), (xor, x ^ y), (product, d * e), (low, f * (BinExt::ONE ^ b)),
+        ] {
+            let sw = &words[layout.word_range(seg)];
+            let got = RowBinExtRegion::read_slot(sw, 3, slot as usize / 8, slot as usize % 8);
+            assert_eq!(got, expected);
+        }
     }
 
     #[test]
