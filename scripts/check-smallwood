@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# Scoped check using existing field, interpolation and counting artifacts.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+here=$PWD
+work=$(mktemp -d "${TMPDIR:-/tmp}/smallwood-lean.XXXXXXXX")
+trap 'rm -rf "$work"' EXIT
+export LEAN_PATH="$work" LEAN_NUM_THREADS=1 DSIG_THREADS=2
+mkdir -p "$work/Dsig/Crypto"
+(
+  cd dsig-v2/lean
+  base="$PWD/.lake/build/lib/lean/Dsig"
+  for name in Tactics/StdAxioms BinField/GF2 Piop/TwistNodes Piop/PiopSoundBus ConcreteSecurity/Counting; do
+    if [[ ! -f "$base/$name.olean" ]]; then
+      echo "Missing warm Lean import Dsig/$name" >&2
+      exit 1
+    fi
+  done
+  # Lean resolves the whole Dsig namespace under one root.
+  for dir in "$base"/*; do
+    if [[ -d "$dir" && ${dir##*/} != Crypto ]]; then ln -s "$dir" "$work/Dsig/"; fi
+  done
+  for name in Hankel Field Degree Team Extract; do
+    file="Dsig/Crypto/SmallWood$name"
+    lean -j1 -DwarningAsError=true -o "$work/$file.olean" "$file.lean"
+  done
+  lean -j1 -DwarningAsError=true --run "$here/scripts/SmallWoodVectors.lean" >"$work/vectors" || {
+    head -30 "$work/vectors"; exit 1;
+  }
+)
+python3 -B dreggference/scripts/exit_smallwood.py --team --vectors "$work/vectors"
