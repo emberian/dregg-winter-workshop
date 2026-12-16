@@ -9,6 +9,8 @@
 //!    `lo + (alpha + x + beta y)(lo + hi)` with the in-circuit Frobenius twiddle recurrence
 //!    `(tw^2 ^ tw) * g0_inv[s] == tw_next` (which is also `y = f(x)`).
 
+pub mod wrap_fiber;
+
 use dsig_binfield::{BinExt, GF2_64};
 use dsig_field::Field;
 
