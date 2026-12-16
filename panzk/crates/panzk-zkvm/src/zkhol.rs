@@ -21,6 +21,8 @@ use std::collections::HashMap;
 mod bundle;
 #[path = "zkhol/incremental.rs"]
 mod incremental;
+#[path = "zkhol/relations.rs"]
+pub mod relations;
 #[path = "zkhol/sharing.rs"]
 mod sharing;
 pub use incremental::CheckedDag;
@@ -706,12 +708,15 @@ impl Dag {
 
     /// `PanZk.ZkHol.stepOk`.
     pub fn step_ok(&self, k: u32, s: &Step) -> bool {
+        self.sequent_ok(s) && self.rule_ok(k, s)
+    }
+
+    fn sequent_ok(&self, s: &Step) -> bool {
         let w = &self.w;
         w.view_at(s.concl).is_tm()
             && w.view_at(w.ty_at(s.concl)) == View::TyOp0(NAME_BOOL)
             && w.rng_at(s.concl) == 0
             && w.view_at(s.hyps).is_list()
-            && self.rule_ok(k, s)
     }
 
     /// `PanZk.ZkHol.exports`.
