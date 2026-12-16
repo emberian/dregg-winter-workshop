@@ -2,6 +2,10 @@
 
 16 December 2026 · [Folded join](folded-join.md) · [Journal](endpoint-recursion.md) · [Queue](proof-queue.md)
 
+The [authenticated successor](authenticated-opening.md) now binds the
+ThreeStage fibers and paths to this terminal. The isolated SFT1
+measurements below remain the algebra-only control.
+
 ## Resume a Lair journal with one proof
 
 A receiver started at payment 4 with its 68-byte checkpoint, independently

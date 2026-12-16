@@ -12,10 +12,11 @@ the child is never a premise.
 ## Current boundary
 
 A [segmented journal](folded-successor.md) now consumes a two-segment
-suffix from its current pin. The SFT1 circuit proves the SFR2 transcript,
-sumcheck and codeword reads for all three profiles. The next step is
-to supply the same raw draws, challenge pairs, roots and symbols directly
-to an authenticated path circuit. Keep the order and multiplicity.
+suffix from its current pin. The [authenticated opening](authenticated-opening.md)
+consumes the ThreeStage transcript, 87 ordered draws, three trees, all
+folds and the terminal codeword in one proof. Its 181 input words are
+now the target outputs for the prefix compiler. The SFC1 comparison
+reader still derives those words natively.
 
 [SFR2](folded-join.md) has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
@@ -43,8 +44,8 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Connect SFT1 to authenticated SFR2 fibers. Start at the ThreeStage 855-word boundary. | Constrain the [6, 4, 4] leaf folds and compare its 5,655 directed hashes to a shared path gadget bounded at 4,209. Include routing and transcript work. Compare the four-stage and full-canopy controls. | Reject changed roots, work and address bits with recomputed sibling data. |
-| 1b | Compile the verifier of the compiled table. | Derive its weight at the queried point, including fixed VM links, one pair of Keccak claims and lookup. Compare a committed static wiring query to expanding every edge. | Substitute a same-shape graph with one changed pin or source mapping. |
+| 1a | Compile the ThreeStage SFR2 prefix on the [SFA1 boundary](authenticated-opening.md). | Replace the native 84,264-byte prefix reduction. Bind the 25 aligned state words, six root words and 150 words of evaluation to SFA1 directly. Reuse the 8,192-instance table if capacity permits. | Alter a reduction, root or query coordinate and regenerate downstream messages. |
+| 1b | Compile the weight of the actual 29-variable table, with 142 dynamic words and one Keccak argument. | Apply the [five-limb contraction](../../panzk/lean/PanZk/Zkvm/FoldedWeight.lean) to the 164,372 aligned operands. Measure committed wiring versus per-edge expansion. Account for 851 irregular singleton pairs and the remaining strided rules. | Substitute a same-shape graph with one changed pin or source mapping. |
 | 1c | Build the two-input transition and close its successor registration. | The verifier can consume either valid previous join under the named application policy, validate the ordered dependency and reissue in the same admitted family. Report the full cost of any alternating key. | Mix valid proofs from unrelated origins and retain the claimed final endpoint. |
 | 1d | Exercise [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | A fresh prover with only two prior joins and a receiver request issues the next proof. A cold receiver checks with only the descendant. Repeat with a diamond and repeated ancestor. | A complete descendant of an invalid join fails even after its issuer leaves. |
 | 2a | Give [HOL substitution](hol-relations.md) a constrained implementation. | On the same seven articles, check typed image handles against admitted terms, first-match environments and hypothesis sets. Link an actual export to the resulting evidence. | Keep the conclusion but replace a source hypothesis or the environment. |

@@ -20,6 +20,7 @@ pub(super) enum Protocol {
     Standalone,
     Folded,
     Successor,
+    Authenticated,
 }
 
 /// Fixed wiring for one schedule. Supply the pins from the enclosing
@@ -424,6 +425,7 @@ impl Key {
             Protocol::Standalone => b"SDO1",
             Protocol::Folded => b"SDF2",
             Protocol::Successor => b"SFT1",
+            Protocol::Authenticated => b"SFA1",
         }
     }
     fn label(&self) -> &'static [u8] {
@@ -431,6 +433,7 @@ impl Key {
             Protocol::Standalone => LABEL,
             Protocol::Folded => b"dsig-sheetpan/folded-join/v2",
             Protocol::Successor => b"dsig-sheetpan/folded-pcs-terminal/v1",
+            Protocol::Authenticated => b"dsig-sheetpan/folded-pcs-authenticated/v1",
         }
     }
 
@@ -536,6 +539,20 @@ impl Key {
         values: &[u64],
         packet: &[u8],
     ) -> Result<(SlabVerifier, SlabOpening, BinTranscript), String> {
+        self.reduce_with(values, packet, |tail| {
+            let mut r = Reader::new(tail);
+            let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
+            r.finish().ok_or(BAD)?;
+            Ok((opening.commitment.root, opening))
+        })
+    }
+
+    fn reduce_with<'a, T>(
+        &self,
+        values: &[u64],
+        packet: &'a [u8],
+        tail: impl FnOnce(&'a [u8]) -> Result<(BinDigest, T), String>,
+    ) -> Result<(SlabVerifier, T, BinTranscript), String> {
         let mut r = Reader::new(packet);
         r.tag(self.tag()).ok_or(BAD)?;
         let kp = (0..self.keccak.len())
@@ -543,12 +560,11 @@ impl Key {
             .collect::<Result<Vec<_>, _>>()?;
         let queries = SelfShoutProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let u = UnifiedStepProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
-        let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
-        r.finish().ok_or(BAD)?;
+        let (root, evidence) = tail(r.rest())?;
         let mut tx = BinTranscript::new(self.label());
         let mut sv = SlabVerifier::new_with_params(
             self.layout.clone(),
-            &opening.commitment,
+            &dsig_binfield::BinCommitment { root },
             self.pcs.clone(),
             &self.statement(values),
             &mut tx,
@@ -567,7 +583,55 @@ impl Key {
             prior_claims: &prior,
         };
         sv.run(&uni, &u, &mut tx).map_err(reason)?;
-        Ok((sv, opening, tx))
+        Ok((sv, evidence, tx))
+    }
+
+    // Retain the original prefix, then send the outer root followed by
+    // SFA1. The 181 public words are derived by the receiver. Issuance
+    // never invokes the original opening verifier.
+    pub(in crate::transition::join) fn replace_opening(
+        &self,
+        values: &[u64],
+        source: &[u8],
+        key: &super::authenticated::AuthenticatedOpening,
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        let (sv, (op, len), mut tx) = self.reduce_with(values, source, |tail| {
+            let mut r = Reader::new(tail);
+            let op = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
+            r.finish().ok_or(BAD)?;
+            Ok((op.commitment.root, (op, source.len() - tail.len())))
+        })?;
+        let claims = sv.opening_claims(&op, &mut tx).map_err(reason)?;
+        if claims.len() != 1 || op.batch.is_some() {
+            return Err(BAD.into());
+        }
+        let proof = key.prove(*tx.state(), &claims[0], &op, seed)?;
+        let mut w = Writer::new();
+        w.part(&source[..len]);
+        w.digest(&op.commitment.root);
+        w.part(&proof);
+        Ok(w.finish())
+    }
+
+    pub(in crate::transition::join) fn verify_replacement(
+        &self,
+        values: &[u64],
+        packet: &[u8],
+        key: &super::authenticated::AuthenticatedOpening,
+    ) -> Result<(), String> {
+        let (mut sv, (root, proof), mut tx) = self.reduce_with(values, packet, |tail| {
+            let mut r = Reader::new(tail);
+            let root = r.digest().ok_or(BAD)?;
+            Ok((root, (root, r.rest())))
+        })?;
+        // Precisely the unbatched case of SlabVerifier::opening_claims.
+        let claims = sv.take_claims();
+        if self.layout.is_tiled() || claims.len() != 1 {
+            return Err(BAD.into());
+        }
+        tx.align();
+        key.verify(*tx.state(), &root, &claims[0], proof)
     }
 
     pub(in crate::transition::join) fn inspect(

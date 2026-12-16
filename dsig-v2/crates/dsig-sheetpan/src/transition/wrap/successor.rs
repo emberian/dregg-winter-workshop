@@ -61,9 +61,9 @@ pub struct Terminal {
     key: Key,
 }
 
-struct Assembly {
-    key: Key,
-    words: Vec<u64>,
+pub(super) struct Assembly {
+    pub(super) key: Key,
+    pub(super) words: Vec<u64>,
     boundary: Boundary,
     #[cfg(test)]
     calls: usize,
@@ -77,15 +77,7 @@ impl Terminal {
     /// Assignments never select a rate, schedule, lookup or polynomial size.
     pub fn register(profile: FoldProfile) -> Result<Self, String> {
         let params = profile.params(29)?;
-        let (mut op, _) = Key::dummy();
-        op.pcs
-            .inner_roots
-            .resize(params.fold_schedule.len() - 1, [0; 48]);
-        op.pcs.openings.clear();
-        op.pcs
-            .final_coeffs
-            .resize((1 << params.final_vars) + 1, E::ZERO);
-        op.pcs.fold_terms.resize(params.total_folds(), [E::ZERO; 2]);
+        let op = dummy(&params);
         let key = compile(
             profile,
             &params,
@@ -126,6 +118,26 @@ impl Terminal {
     }
 }
 
+pub(super) fn dummy(params: &BinPcsParams) -> SlabOpening {
+    let (mut op, _) = Key::dummy();
+    op.pcs
+        .inner_roots
+        .resize(params.fold_schedule.len() - 1, [0; 48]);
+    op.pcs.openings.clear();
+    op.pcs
+        .final_coeffs
+        .resize((1 << params.final_vars) + 1, E::ZERO);
+    op.pcs.fold_terms.resize(params.total_folds(), [E::ZERO; 2]);
+    op
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Scope {
+    Algebra,
+    Register,
+    Authenticate,
+}
+
 fn compile(
     profile: FoldProfile,
     p: &BinPcsParams,
@@ -133,22 +145,40 @@ fn compile(
     claim: &Claim,
     op: &SlabOpening,
 ) -> Result<Assembly, String> {
+    assemble(profile, p, state, claim, op, Scope::Algebra)
+}
+
+pub(super) fn assemble(
+    profile: FoldProfile,
+    p: &BinPcsParams,
+    state: [u64; 25],
+    claim: &Claim,
+    op: &SlabOpening,
+    scope: Scope,
+) -> Result<Assembly, String> {
     if p.final_vars != 9 || p.queries.next_power_of_two() != 128 {
         return Err("unsupported SFT1 schedule".into());
     }
     let d = p.final_vars + p.log_inv_rate;
-    let layout = Layout::new(&[
-        ("keccak", 20),
+    let auth = scope != Scope::Algebra;
+    if auth && profile != FoldProfile::ThreeStage {
+        return Err("SFA1 needs ThreeStage".into());
+    }
+    let mut segments = vec![
+        if auth { ("tree", 25) } else { ("keccak", 20) },
         ("tape", 21),
         ("data", 22),
         ("mle", 22),
         ("tuples", d + 9),
         ("reads", 16),
-    ])
-    .map_err(why)?;
+    ];
+    if auth {
+        segments.extend(super::authenticated::SEGMENTS);
+    }
+    let layout = Layout::new(&segments).map_err(why)?;
     let id = |name: &str| layout.id(name).unwrap();
     let segs = transcript::Segs {
-        keccak: id("keccak"),
+        keccak: id(if auth { "tree" } else { "keccak" }),
         tape: id("tape"),
         data: id("data"),
     };
@@ -239,17 +269,33 @@ fn compile(
         count: p.queries,
         word_pairs: vec![(0, 0)],
     });
-    let data = layout.word_range(t.seg).start;
-    for i in 0..t.folds.len() {
-        for off in [data + t.alpha_word + 64 * i, data + t.beta_word + 8 * i] {
+    let base = layout.word_range(reads).start;
+    for (q, &raw) in t.raw_queries.iter().enumerate() {
+        words[base + 8 * q + 6] = raw;
+    }
+    if auth {
+        super::authenticated::wire(
+            &layout,
+            &mut words,
+            &mut spec,
+            p,
+            op,
+            &t,
+            scope == Scope::Register,
+        )?;
+    } else {
+        let data = layout.word_range(t.seg).start;
+        for i in 0..t.folds.len() {
+            for off in [data + t.alpha_word + 64 * i, data + t.beta_word + 8 * i] {
+                spec.dynamic_positions.extend(off..off + 5);
+            }
+        }
+        for q in 0..p.queries {
+            let off = layout.word_range(reads).start + 8 * q;
+
+            spec.dynamic_positions.push(off + 6);
             spec.dynamic_positions.extend(off..off + 5);
         }
-    }
-    for (q, &raw) in t.raw_queries.iter().enumerate() {
-        let off = layout.word_range(reads).start + 8 * q;
-        words[off + 6] = raw;
-        spec.dynamic_positions.push(off + 6);
-        spec.dynamic_positions.extend(off..off + 5);
     }
     spec.validate(&layout).map_err(why)?;
     let boundary = Boundary {
@@ -262,14 +308,18 @@ fn compile(
         draws,
     };
     let key = Key {
-        protocol: Protocol::Successor,
+        protocol: if auth {
+            Protocol::Authenticated
+        } else {
+            Protocol::Successor
+        },
         pcs: BinPcsParams::for_target(layout.committed_vars(), BinTarget::Classical128)
             .map_err(why)?,
         layout,
         spec,
         keccak: vec![KeccakCo {
             seg: segs.keccak,
-            instances: 256,
+            instances: if auth { 8192 } else { 256 },
             variant: Variant::TurboShake12,
         }],
         lookup,

@@ -554,15 +554,116 @@ pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinEx
 struct WordEquality {
     low: Vec<BinExt>,
     high: Vec<BinExt>,
-    lane: BinExt,
 }
 impl WordEquality {
-    fn new(lanes: &[BinExt], point: &[BinExt]) -> Self {
+    fn new(point: &[BinExt]) -> Self {
         let (lo, hi) = point.split_at(point.len() / 2);
-        Self { low: eq_table(lo), high: eq_table(hi), lane: eq_at_index(lanes, 0) }
+        Self { low: eq_table(lo), high: eq_table(hi) }
     }
     fn get(&self, index: usize) -> BinExt {
         self.low[index % self.low.len()] * self.high[index / self.low.len()]
+    }
+}
+
+/// A static extension operand is five consecutive words in an eight-word
+/// slot. For slot j in any link list, precontract the same low factor
+/// `sum_{i=0..4} eq(tau_pair, 5*j+i) eq(rho_word[..3], i)`.
+/// Pair indices keep their original order, including on duplicate reads.
+/// This is a local evaluator choice and changes no proof messages.
+struct SlotEquality {
+    addresses: WordEquality,
+    factors: Vec<BinExt>,
+}
+
+impl SlotEquality {
+    fn new(point: &[BinExt], pairs: &[BinExt]) -> Self {
+        let limb = eq_table(&point[..3]);
+        let factors = pairs.chunks_exact(5).take(51).map(|row| {
+            row.iter().zip(&limb).fold(BinExt::ZERO, |v, (&x, &y)| v ^ x * y)
+        }).collect();
+        Self { addresses: WordEquality::new(&point[3..]), factors }
+    }
+
+    fn sum(&self, src: usize, dst: usize, pairs: &[(usize, usize)]) -> BinExt {
+        let mut sum = BinExt::ZERO;
+        for (j, row) in pairs.chunks_exact(5).enumerate() {
+            let (s, d) = row[0];
+            let a = self.addresses.get((src + s) >> 3);
+            let b = self.addresses.get((dst + d) >> 3);
+            sum ^= self.factors[j] * (a ^ b);
+        }
+        sum
+    }
+}
+
+/// The wire only fixes a list of word pairs, so always validate the
+/// entire list before selecting the factored path.
+pub(crate) fn slot_list(src: usize, dst: usize, pairs: &[(usize, usize)]) -> bool {
+    (10..=255).contains(&pairs.len()) && pairs.len().is_multiple_of(5) && pairs.chunks_exact(5).all(|row| {
+        let (s, d) = row[0];
+        ((src + s) | (dst + d)) & 7 == 0 && (1..5).all(|i| row[i] == (s + i, d + i))
+    })
+}
+
+/// Lazy caches shared by all singleton rules of one verifier query.
+pub(crate) struct FixedQuery<'a> {
+    point: &'a [BinExt],
+    pairs: &'a [BinExt],
+    words: Option<WordEquality>,
+    slots: Option<SlotEquality>,
+}
+
+impl<'a> FixedQuery<'a> {
+    pub(crate) fn new(point: &'a [BinExt], pairs: &'a [BinExt]) -> Self {
+        Self { point, pairs, words: None, slots: None }
+    }
+
+    pub(crate) fn literal(&mut self, src: usize, dst: usize, pairs: &[(usize, usize)]) -> BinExt {
+        let words = self.words.get_or_insert_with(|| WordEquality::new(self.point));
+        let mut sum = BinExt::ZERO;
+        for (pi, &(sw, dw)) in pairs.iter().enumerate() {
+            sum ^= self.pairs[pi] * (words.get(src + sw) ^ words.get(dst + dw));
+        }
+        sum
+    }
+
+    pub(crate) fn sum(&mut self, src: usize, dst: usize, pairs: &[(usize, usize)]) -> BinExt {
+        if self.point.len() >= 3 && slot_list(src, dst, pairs) {
+            let slots = self.slots.get_or_insert_with(|| SlotEquality::new(self.point, self.pairs));
+            return slots.sum(src, dst, pairs);
+        }
+        self.literal(src, dst, pairs)
+    }
+}
+
+#[test]
+fn fixed_slot_queries_match_literal_words() {
+    let mut t = BinTranscript::new(b"folded-slot-query");
+    for bits in [4, 10, 23] {
+        for n in [1, 2, 3, 13, 51, 52] {
+            let slots = 1usize << (bits - 3);
+            let mut pairs: Vec<_> = (0..n).flat_map(|j| {
+                (0..5).map(move |i| (8 * ((j / 3) % slots) + i, 8 * ((j + 1) % slots) + i))
+            }).collect();
+            let mut point = t.challenge_exts(bits);
+            let mut tau = t.challenge_exts(9);
+            for mode in 0..4 {
+                if mode == 1 { point.fill(BinExt::ZERO); tau.fill(BinExt::ZERO); }
+                if mode == 2 { point.fill(BinExt::ONE); tau.fill(BinExt::ONE); }
+                if mode == 3 { point = t.challenge_exts(bits); tau = t.challenge_exts(9); }
+                let pair_eq = eq_table(&tau);
+                let mut q = FixedQuery::new(&point, &pair_eq);
+                assert_eq!(q.sum(0, 0, &pairs), q.literal(0, 0, &pairs));
+                assert_eq!(q.slots.is_some(), (2..=51).contains(&n));
+                // A malformed final limb must send the entire rule to
+                // the literal path, even after a long aligned prefix.
+                pairs.last_mut().unwrap().1 ^= 1;
+                assert!(!slot_list(0, 0, &pairs));
+                assert_eq!(q.sum(0, 0, &pairs), q.literal(0, 0, &pairs));
+                pairs.last_mut().unwrap().1 ^= 1;
+                assert_eq!(q.sum(1, 2, &pairs), q.literal(1, 2, &pairs));
+            }
+        }
     }
 }
 
@@ -575,10 +676,10 @@ fn fixed_address_queries_match_strided_sums() {
         for case in 0..3 {
             if case == 1 { rho.fill(BinExt::ONE); lane.fill(BinExt::ZERO); }
             if case == 2 { rho.fill(BinExt::ZERO); lane[0] = BinExt::ONE; }
-            let factored = WordEquality::new(&lane, &rho);
+            let factored = WordEquality::new(&rho);
             for idx in [0, (1 << bits) / 2, (1 << bits) - 1] {
                 for stride in [0, bits.min(6)] {
-                    assert_eq!(factored.lane * factored.get(idx),
+                    assert_eq!(eq_at_index(&lane, 0) * factored.get(idx),
                         eval_strided_word_sum(&lane, &rho, idx, stride, 1));
                 }
             }
@@ -1340,7 +1441,8 @@ impl<'a> UnifiedStepCo<'a> {
                 let eq_lo = eq_eval(&tau_b, rho_lo);
                 let eq_tp = eq_table(&tau_p);
                 let mut w_link = BinExt::ZERO;
-                let mut fixed = None;
+                let mut fixed = FixedQuery::new(rho_hi, &eq_tp);
+                let lane_zero = eq_at_index(&tau_l, 0);
 
                 for (ri, r) in self.spec.link_ranges.iter().enumerate() {
                     let er = eq_tr[ri];
@@ -1350,12 +1452,7 @@ impl<'a> UnifiedStepCo<'a> {
                     let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
                     let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
                     if r.count == 1 && rho_hi.len() <= 26 {
-                        let words = fixed.get_or_insert_with(|| WordEquality::new(&tau_l, rho_hi));
-                        let mut sum = BinExt::ZERO;
-                        for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
-                            sum ^= eq_tp[pi] * (words.get(s_start + sw) ^ words.get(d_start + dw));
-                        }
-                        w_link ^= (er * words.lane) * sum;
+                        w_link ^= (er * lane_zero) * fixed.sum(s_start, d_start, &r.word_pairs);
                         continue;
                     }
                     for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {

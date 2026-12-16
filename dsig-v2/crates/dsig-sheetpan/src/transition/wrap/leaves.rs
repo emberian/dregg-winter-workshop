@@ -1,0 +1,267 @@
+//! ThreeStage addressed leaf sponges. The route circuit bounds each index
+//! and the fold circuit supplies the same packed fiber as this hash. The
+//! caller runs TurboSHAKE12 over the whole tree segment, including paths.
+use super::fold_arith::{STRIDE, payload};
+use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordLin as W, StructWordRegion};
+use crate::unified::UnifiedStepSpec;
+use dsig_binfield::merkle::bin_leaf_addr;
+use dsig_field::keccak::{DOMAIN_LEAF, keccak_p12};
+use dsig_slab::Layout;
+
+use super::DRAWS;
+use super::INSTANCES;
+const RATE: usize = 17;
+// The route reserves its next six columns for three addresses,
+// the domain delimiter, the top padding bit and the capacity origin.
+const ADDR: usize = 22;
+const DOMAIN: usize = ADDR + 3;
+const TOP: usize = DOMAIN + 1;
+const ZERO: usize = TOP + 1;
+const WIDTHS: [usize; 3] = [64, 16 * 5, 16 * 5];
+pub(super) const LAST: [usize; 3] = {
+    let a = WIDTHS[0].div_ceil(RATE);
+    let b = a + WIDTHS[1].div_ceil(RATE);
+    [a - 1, b - 1, b + WIDTHS[2].div_ceil(RATE) - 1]
+};
+
+/// Blocks are stored draw-major within each round, so a previous
+/// permutation output is always INSTANCES - DRAWS lanes ahead of its
+/// successor's input. The last output rows are TREE_BASE + [3,8,13] * DRAWS + draw.
+pub(super) fn build(
+    layout: &Layout,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+) -> Result<(), String> {
+    let tree = layout.id("tree").ok_or("missing tree segment")?;
+    let fibers = layout.id("affine").ok_or("missing affine segment")?;
+    let route = layout.id("route").ok_or("missing route segment")?;
+    let k = layout.word_range(tree);
+    let f = layout.word_range(fibers);
+    let r = layout.word_range(route);
+    if words.len() != layout.words()
+        || k.len() != 2 * INSTANCES * 32
+        || f.len() != 128 << STRIDE
+        || r.len() != 128 * 32
+    {
+        return Err("incompatible ThreeStage leaf layout".into());
+    }
+    // Constrain padding once per draw in the small route table. The
+    // much larger permutation table then needs only static links.
+    let mut pad = StructWordRegion::new(route, 7, 5);
+    pad.push_xor(
+        0,
+        DRAWS,
+        W::same(DOMAIN as u32).with_const(DOMAIN_LEAF as u64),
+    );
+    pad.push_xor(0, DRAWS, W::same(TOP as u32).with_const(1 << 63));
+    pad.push_xor(0, DRAWS, W::same(ZERO as u32));
+    for q in 0..DRAWS {
+        let row = r.start + 32 * q;
+        words[row + DOMAIN] = DOMAIN_LEAF as u64;
+        words[row + TOP] = 1 << 63;
+        words[row + ZERO] = 0;
+    }
+    let mut first = super::TREE_BASE;
+    for (stage, width) in WIDTHS.into_iter().enumerate() {
+        let blocks = width.div_ceil(RATE);
+        let last = first + (blocks - 1) * DRAWS;
+        let suffix = width % RATE;
+        let tag = bin_leaf_addr(stage as u64, 0);
+
+        pad.push_xor(
+            0,
+            DRAWS,
+            W::same((ADDR + stage) as u32)
+                .xor_with(&W::same((1 + stage) as u32))
+                .with_const(tag),
+        );
+
+        // The first rate is a literal copy. The capacity starts at zero.
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: fibers,
+            src_word_base: 0,
+            src_stride_log: STRIDE,
+            dst_seg: tree,
+            dst_word_base: first * 32,
+            dst_stride_log: 5,
+            count: DRAWS,
+            word_pairs: (0..RATE).map(|w| (payload(stage, w), w)).collect(),
+        });
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: route,
+            src_word_base: 0,
+            src_stride_log: 5,
+            dst_seg: tree,
+            dst_word_base: first * 32,
+            dst_stride_log: 5,
+            count: DRAWS,
+            word_pairs: (RATE..25).map(|w| (ZERO, w)).collect(),
+        });
+
+        // All later blocks copy the previous capacity without modification.
+        spec.link_ranges.push(LinkRangeRule {
+            src_seg: tree,
+            src_word_base: (INSTANCES + first) * 32,
+            src_stride_log: 5,
+            dst_seg: tree,
+            dst_word_base: (first + DRAWS) * 32,
+            dst_stride_log: 5,
+            count: last - first,
+            word_pairs: (RATE..25).map(|w| (w, w)).collect(),
+        });
+        for block in 1..blocks {
+            let row = first + block * DRAWS;
+            let n = (width - block * RATE).min(RATE);
+            spec.link_triples.push(LinkTripleRule {
+                a_seg: tree,
+                a_word_base: (INSTANCES + row - DRAWS) * 32,
+                a_stride_log: 5,
+                b_seg: fibers,
+                b_word_base: 0,
+                b_stride_log: STRIDE,
+                c_seg: tree,
+                c_word_base: row * 32,
+                c_stride_log: 5,
+                count: DRAWS,
+                word_triples: (0..n)
+                    .map(|w| (w, payload(stage, block * RATE + w), w))
+                    .collect(),
+            });
+        }
+
+        // The final rate absorbs the address, the domain word,
+        // one or two zero words, and the top bit.
+        let padding = (suffix..RATE)
+            .map(|w| {
+                let col = match w - suffix {
+                    0 => ADDR + stage,
+                    1 => DOMAIN,
+                    _ if w == RATE - 1 => TOP,
+                    _ => ZERO,
+                };
+                (w, col, w)
+            })
+            .collect();
+        spec.link_triples.push(LinkTripleRule {
+            a_seg: tree,
+            a_word_base: (INSTANCES + last - DRAWS) * 32,
+            a_stride_log: 5,
+            b_seg: route,
+            b_word_base: 0,
+            b_stride_log: 5,
+            c_seg: tree,
+            c_word_base: last * 32,
+            c_stride_log: 5,
+            count: DRAWS,
+            word_triples: padding,
+        });
+
+        for q in 0..DRAWS {
+            let src = f.start + (q << STRIDE);
+            let index = words[r.start + 32 * q + stage + 1];
+            words[r.start + 32 * q + ADDR + stage] = tag ^ index;
+            let mut state = [0; 25];
+            for block in 0..blocks {
+                let offset = block * RATE;
+                let n = (width - offset).min(RATE);
+                for w in 0..n {
+                    state[w] ^= words[src + payload(stage, offset + w)];
+                }
+                if block + 1 == blocks {
+                    state[suffix] ^= tag ^ index;
+                    state[suffix + 1] ^= DOMAIN_LEAF as u64;
+                    state[RATE - 1] ^= 1 << 63;
+                }
+                let input = k.start + (first + block * DRAWS + q) * 32;
+                let output = input + INSTANCES * 32;
+                words[input..input + 25].copy_from_slice(&state);
+                keccak_p12(&mut state);
+                words[output..output + 25].copy_from_slice(&state);
+            }
+        }
+        first = last + DRAWS;
+    }
+    spec.word_regions.push(pad);
+    Ok(())
+}
+
+#[test]
+fn three_stage_leaf_blocks_match_native() {
+    use crate::transition::join::wrap::opening::empty;
+    use dsig_binfield::merkle::{bin_hash_leaf, squeeze_bin_digest};
+    use dsig_slab::Bits;
+
+    let layout = Layout::new(&[("tree", 25), ("affine", 24), ("route", 18)]).unwrap();
+    let start = |name| layout.word_range(layout.id(name).unwrap()).start;
+    let k = start("tree");
+    let f = start("affine");
+    let r = start("route");
+    let mut words = vec![0u64; layout.words()];
+    for q in 0..DRAWS {
+        let base = if q == 0 { 0 } else { (1 << 21) - q as u64 };
+        for (stage, width) in WIDTHS.into_iter().enumerate() {
+            words[r + 32 * q + 1 + stage] = base >> (4 * stage);
+            let src = f + (q << STRIDE);
+            for i in 0..width {
+                words[src + payload(stage, i)] =
+                    (src as u64 ^ ((i as u64) << 32)).wrapping_mul(0x9e3779b97f4a7c15);
+            }
+        }
+    }
+    // Leave sentinel words in both adjacent regions used by the
+    // transcript and the first path, including their output halves.
+    let guards = [super::TREE_BASE - 1, super::TREE_BASE + 14 * DRAWS];
+    for row in guards {
+        words[k + row * 32] = 1;
+        words[k + (row + INSTANCES) * 32] = 2;
+    }
+    let mut spec = empty();
+    build(&layout, &mut words, &mut spec).unwrap();
+    spec.validate(&layout).unwrap();
+    let check = |words: &[u64]| {
+        spec.check_witness(
+            &Bits {
+                layout: &layout,
+                words,
+            },
+            &[],
+        )
+    };
+    check(&words).unwrap();
+    for row in guards {
+        assert_eq!(words[k + row * 32], 1);
+        assert_eq!(words[k + (row + INSTANCES) * 32], 2);
+    }
+    for (stage, width) in WIDTHS.into_iter().enumerate() {
+        let first = super::TREE_BASE + [0, 4, 9][stage] * DRAWS;
+        let last = super::TREE_BASE + [3, 8, 13][stage] * DRAWS;
+        for q in 0..DRAWS {
+            let src = f + (q << STRIDE);
+            let bytes: Vec<_> = (0..width)
+                .flat_map(|i| words[src + payload(stage, i)].to_le_bytes())
+                .collect();
+            let addr = words[r + 32 * q + 1 + stage];
+            let output = k + (last + q + INSTANCES) * 32;
+            let mut actual = [0; 48];
+            squeeze_bin_digest(words[output..output + 25].try_into().unwrap(), &mut actual);
+            assert_eq!(actual, bin_hash_leaf(stage as u64, addr, &bytes));
+        }
+        let q = DRAWS - 1;
+        let from = f + (q << STRIDE);
+        let tail = k + (last + q) * 32;
+        for pos in [
+            from + payload(stage, 0),
+            from + payload(stage, width - 1),
+            r + 32 * q + 1 + stage,
+            k + (first + q) * 32 + 17,
+            k + (first + q + INSTANCES) * 32 + 24,
+        ]
+        .into_iter()
+        .chain(tail..tail + 25)
+        {
+            words[pos] ^= 1;
+            assert!(check(&words).is_err(), "unbound word {pos}");
+            words[pos] ^= 1;
+        }
+    }
+}

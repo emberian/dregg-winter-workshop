@@ -211,7 +211,7 @@ fn compile_pcs(
             if joined {
                 s.vars != 25
             } else {
-                !(20..=23).contains(&s.vars)
+                !(20..=23).contains(&s.vars) && s.vars != 25
             }
         })
         || layout
