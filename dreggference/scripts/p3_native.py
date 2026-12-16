@@ -51,7 +51,10 @@ if __name__ == "__main__":
     )
     ap.add_argument("--split", action="store_true", help="Use three independent output recipients")
     ap.add_argument("--pair-notes", action="store_true", help="Redeem two independent incoming notes per recipient")
+    ap.add_argument("--cash-out", action="store_true", help="One-call S03 withdrawal with no private outputs")
     args = ap.parse_args()
+    if args.cash_out and (not args.salted or args.split or args.pair_notes):
+        ap.error("--cash-out requires --salted delivery without --split or --pair-notes")
     if args.pair_notes and (not args.batch or not args.salted or args.split):
         ap.error("--pair-notes needs --batch --salted without --split")
     if args.split and not args.salted:
@@ -136,6 +139,7 @@ if __name__ == "__main__":
                     P3_NATIVE_INIT=str(target),
                 )
                 env["P3_PAIR_NOTES"] = "1" if args.pair_notes else "0"
+                env["P3_CASH_OUT"] = "1" if args.cash_out else "0"
                 env["P3_SPLIT"] = "1" if args.split else "0"
                 env["P3_NATIVE_FORMAT"] = "DWWP3S03" if args.salted else "DWWP3N01"
                 env.pop("P3_NATIVE_PUBLIC", None)

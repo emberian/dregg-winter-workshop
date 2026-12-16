@@ -163,6 +163,9 @@ def check_batch(run, target, *, send_budget=None, redeem_budget=None):
     fit = True
     for index, phase in enumerate(phases):
         exit_mode = index >= cohorts
+        cash = exit_mode and result.get("cashOut", False)
+        if phase.get("cash", False) is not cash or (cash and (not salted or paired or split)):
+            raise ValueError("inconsistent cash-out mode")
         if phase.get("salted", False) is not salted:
             raise ValueError("mixed batch transcript profiles")
         if (phase["scope"] != "DirectP3Lab" or phase["rate"] != result["rate"]
@@ -193,10 +196,14 @@ def check_batch(run, target, *, send_budget=None, redeem_budget=None):
                     or phase["staleGas"]>caps["row"]
                     or any(g>caps["solo"] for g in phase["control"])):
                 raise ValueError("submitted attempt ceiling below receipts")
-        if any(t["bytes"] != b+(6948 if encrypted else 484)+192 for t,b in zip(phase["spends"],phase["proofBytes"],strict=True)):
+        framing = 548 if cash else 6948 if encrypted else 484
+        if any(t["bytes"] != b+framing+192 for t,b in zip(phase["spends"],phase["proofBytes"],strict=True)):
             raise ValueError("wrong batch opening size")
-        if not all(0 < g <= 2**24 for g in [*phase["control"],phase["publication"],
-                                           phase["ordinaryPublication"],phase["staleGas"]]):
+        publications = [phase["publication"], phase["ordinaryPublication"]]
+        if cash and publications != [0, 0]:
+            raise ValueError("unexpected root publication after full exit")
+        if not all(0 < g <= 2**24 for g in [*phase["control"],phase["staleGas"],
+                                           *([] if cash else publications)]):
             raise ValueError("invalid control or publication")
         if phase["staleGas"] != phase["spends"][0]["floor"]:
             raise ValueError("stale row exceeded the calldata floor")
@@ -237,9 +244,11 @@ def batch_record(output):
     return {"setup":setup,"phases":[s for s in records if "exit" in s],"result":result}
 
 
-def check_delivery(run, target, split=False):
+def check_delivery(run, target, split=False, cash=False):
     check_setup(run["setup"])
     row=run["receipt"]
+    if row.get("cash", False) is not cash or (cash and (split or not row.get("salted"))):
+        raise ValueError("wrong full exit profile")
     amounts = [80, 70, 50] if split else [150, 50]
     if (row.get("split", False) is not split or (split and not row["independentGasAccounts"])
             or not row["deliverySettled"] or row["invoiceRetained"] or not row["emptyReserves"]
@@ -251,11 +260,16 @@ def check_delivery(run, target, split=False):
         if (not 0<=wire["zeros"]<=wire["bytes"] or
                 not 21000+40*wire["bytes"]-30*wire["zeros"]==wire["floor"]<=wire["gas"]<=2**24):
             raise ValueError("invalid memo transaction accounting")
+    if cash and (row["transfer"]["bytes"] != row["proofBytes"] + 6948
+                 or not 0 < row["publication"] <= 2**24 or not row["independentGasAccounts"]):
+        raise ValueError("incomplete cash-out funding or fee payer evidence")
     if split and (row["transfer"]["bytes"] != row["proofBytes"] + 6948
                   or not all(0 < gas <= 2**24 for gas in [row["publication"], *(e["publication"] for e in row["exits"])])):
         raise ValueError("invalid three-recipient framing or publication")
     for e in row["exits"]:
-        if e["wire"]["bytes"]!=e["proofBytes"]+6948:
+        if cash and e["publication"] != 0:
+            raise ValueError("unexpected full exit publication")
+        if e["wire"]["bytes"]!=e["proofBytes"]+(548 if cash else 6948):
             raise ValueError("delivery framing differs")
     first=row["transfer"]["gas"]+row["publication"]
     if (row["throughRecipientExit"]!=first+row["exits"][0]["wire"]["gas"]+row["exits"][0]["publication"]
@@ -310,7 +324,10 @@ def main():
     cli.add_argument("--pair-notes", action="store_true", help="Two sender groups pay the same recipients, who withdraw two notes each")
     cli.add_argument("--send-per-note", type=int, help="Mean send gas ceiling per incoming note for --pair-notes")
     cli.add_argument("--redeem-per-note", type=int, help="Mean withdrawal gas ceiling per incoming note for --pair-notes")
+    cli.add_argument("--cash-out", action="store_true", help="S03 full withdrawal with canonical empty outputs")
     args = cli.parse_args()
+    if args.cash_out and (not args.salted or args.pair_notes or args.split):
+        cli.error("--cash-out requires --salted delivery without --split or --pair-notes")
     for budget in (args.send_per_note, args.redeem_per_note):
         if budget is not None and (budget <= 0 or not args.pair_notes):
             cli.error("positive per-note budgets require --pair-notes")
@@ -341,13 +358,15 @@ def main():
         archive="p3-salted-delivery.json" if args.salted else "p3-delivery.json"
         if args.split:
             archive="p3-split-delivery.json"
+        if args.cash_out:
+            archive="p3-cash-out.json"
         records=json.loads((ROOT/"docs/notes"/archive).read_text())["runs"]
-        if args.split and (sorted(r["rate"] for r in records) != [5, 8]
+        if (args.split or args.cash_out) and (sorted(r["rate"] for r in records) != [5, 8]
                            or any(r["receipt"]["rate"] != r["rate"] for r in records)):
             raise ValueError("missing split payment profile")
         if any(bool(r["receipt"].get("salted"))!=args.salted for r in records):
             raise ValueError("wrong encrypted delivery profile")
-        return all([check_delivery(r,args.target,args.split) for r in records])
+        return all([check_delivery(r,args.target,args.split,args.cash_out) for r in records])
     if args.archive and args.batch:
         archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
         if args.salted:
@@ -356,6 +375,8 @@ def main():
             archive="p3-change-joint.json"
         if args.pair_notes:
             archive="p3-paired-exits.json"
+        if args.cash_out:
+            archive="p3-batch-cash-out.json"
         batch = json.loads((ROOT/"docs/notes"/archive).read_text())
         runs=batch["runs"]
         expected={(5,8),(8,16)} if args.delivery else {(5,8),(8,8),(8,16)}
@@ -363,7 +384,8 @@ def main():
             expected={(5,8)}
         if args.pair_notes:
             expected={(5,8),(8,8)}
-        if any(run["result"].get("split", False) is not args.split
+        if any(run["result"].get("cashOut", False) is not args.cash_out
+               or run["result"].get("split", False) is not args.split
                or run["result"].get("paired", False) is not args.pair_notes for run in runs):
             raise ValueError("wrong batch output profile")
         if len(runs) != len(expected) or any(run["result"].get("salted", False) is not args.salted for run in runs):
@@ -458,6 +480,8 @@ def main():
             flags.append("--delivery")
         if args.salted:
             flags.append("--salted")
+        if args.cash_out:
+            flags.append("--cash-out")
         if args.split:
             flags.append("--split")
         if args.pair_notes:
@@ -470,7 +494,8 @@ def main():
         print(output, end="")
         if args.batch:
             record = batch_record(output)
-            if (record["result"].get("salted", False) is not args.salted
+            if (record["result"].get("cashOut", False) is not args.cash_out
+                    or record["result"].get("salted", False) is not args.salted
                     or record["result"].get("split", False) is not args.split
                     or record["result"].get("paired", False) is not args.pair_notes):
                 raise ValueError("wrong batch transcript profile")
@@ -483,7 +508,7 @@ def main():
             (receipt,)=(x for x in entries if "deliverySettled" in x)
             if bool(receipt.get("salted")) != args.salted or receipt.get("rate") != args.rate:
                 raise ValueError("wrong encrypted delivery profile")
-            return check_delivery(dict(setup=setup,receipt=receipt),args.target,args.split)
+            return check_delivery(dict(setup=setup,receipt=receipt),args.target,args.split,args.cash_out)
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
         (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))
         check_setup(setup)

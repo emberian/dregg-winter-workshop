@@ -75,8 +75,11 @@ private def verify (l : Links) (s : EvmStmt) (p : Nat) := seqList [
   reduce l s (c p), opening l (c (p+2848)) (eSub (m len) (c 2848))]
 
 -- The fixed vault is the only callee during the transient authorization.
-private def pay (l : Links) (off id : Nat) := seqList [
+private def omitEmpty (base : Nat) :=
+  seqList ([0,32,64].map fun i => put (base+i) (c 0))
+private def pay (l : Links) (off id : Nat) (cash : Bool := false) := seqList [
   put data (c (0x5db45e00 <<< 224)), calldataCopy (c (data+4)) (c (off+32)) (c 320),
+  if cash then omitEmpty (data+100) else .skip,
   put (data+324) (c 352), put (data+356) (c 0),
   tstore (c 0) (m id), tstore (c 1) (c 1),
   need (eCall eGas (c l.pool) (c 0) (c data) (c 388) (c 0) (c 0)),
@@ -182,6 +185,35 @@ private def delivered (l : Links) (batch salted : Bool) :=
   cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
   c 6816,c data,.prim (.coreOp 0xa3),stopOk]
 
+-- Full S03 withdrawal. Verify the original circuit statement, then
+-- translate only three canonical zero-value notes into absent vault slots.
+-- The callback and the compact event bind the same resulting vault digest.
+private def cashOut (l : Links) (batch : Bool) :=
+ let extra := if batch then 192 else 0
+ seqList [
+  check 4 96, check 36 480, check 68 512, check 484 0,
+  tailAt 548 (2848+extra+3256), solo l 132,
+  need (cd 388), need (cd 420),
+  need (eEq (cd 452) (eKeccakMem (c 0) (c 0))),
+  put held (eNoteCommitment (cd 356) (c 0) (c 0) (c 0) (c 0)),
+  seqList ([260,292,324].map fun off => need (eEq (cd off) (m held))),
+  fresh l 132 [64,96],
+  reduce l (c 132) (c 548) batch true,
+  opening l (c (548+2848+extra)) (eSub (m len) (c (2848+extra))) true,
+  put leftId (eKeccakPacked [
+    .ascii "DRGPOOL5/EVM/SPEND/v1", .b32 (m scope), .b32 (cd 164),
+    .b32 (cd 196), .b32 (cd 228), .b32 (c 0), .b32 (c 0), .b32 (c 0),
+    .b32 (cd 356), .u128 (cd 388), .addr (cd 420), .b32 (cd 452)]),
+  pay l 132 leftId true,
+  put data (c 32), put (data+32) (c 352),
+  calldataCopy (c (data+64)) (c 132) (c 352), omitEmpty (data+64+128),
+  cd 452,m leftId,pushWord (abiEventTopic "Delivery(bytes32,bytes32,bytes)"),
+  c 416,c data,.prim (.coreOp 0xa3),stopOk]
+
+private def deliveryRoute (l : Links) (batch salted : Bool) :=
+  if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true)
+  else delivered l batch false
+
 private def configuredFor (l : Links) (batch delivery salted : Bool) : EvmProg := {
   fns := #[]
   main := seqList [
@@ -189,8 +221,9 @@ private def configuredFor (l : Links) (batch delivery salted : Bool) : EvmProg :
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
-        [("spendDelivered(bytes,bytes,bytes)",delivered l false salted)] ++
-        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",delivered l true salted)] else [])
+        [("spendDelivered(bytes,bytes,bytes)",
+          deliveryRoute l false salted)] ++
+        (if batch then [("spendDeliveredViaBook(bytes,bytes,bytes)",deliveryRoute l true salted)] else [])
       else [
       ("spend(bytes,bytes)", spend l),
       ("prepare(bytes,bytes)", prepare l),

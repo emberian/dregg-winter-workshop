@@ -15,20 +15,27 @@ use p3_binary_pcs::whir::{
 };
 
 fn main() {
-    for (first, reduction, step) in [(4, 2, 4), (5, 2, 3), (5, 1, 3)] {
+    let exit = std::env::args().nth(1).as_deref() == Some("--exit");
+    let sizes = if exit { 21 } else { 23 };
+    let schedules: &[(usize, usize, usize)] = if exit {
+        &[(3, 2, 3), (4, 2, 3)]
+    } else {
+        &[(4, 2, 4), (5, 2, 3), (5, 1, 3)]
+    };
+    for &(first, reduction, step) in schedules {
         let params = CommitmentParams {
             security_bits: 104, query_grinding: 0, log_inv_rate: 8,
             first_folding: first, first_reduction: reduction, folding: step,
             commitment_ood: true,
         };
-        let commitment = keccak64::witness_commitment(23, &params, 1).unwrap();
+        let commitment = keccak64::witness_commitment(sizes, &params, 1).unwrap();
         let pcs = commitment.pcs();
         let bits = pcs.readings_security(1, false).unwrap().error().bits();
         let shape = pcs.proof_shape(1, false).unwrap();
         let domain = BinaryWhirDomain::<keccak64::Val>::default();
         let config = BinaryWhirProfile::proven_list_decoding(104, 8, step)
             .with_first_round(first, reduction)
-            .config::<keccak64::Challenge, keccak64::Val, keccak64::Challenger, _>(17, &domain)
+            .config::<keccak64::Challenge, keccak64::Val, keccak64::Challenger, _>(sizes - 6, &domain)
             .unwrap();
         let rounds = config.round_parameters();
         let terminal = config.final_round_config();
@@ -52,7 +59,7 @@ fn main() {
 """
 
 
-def schedule_rows(deps):
+def schedule_rows(deps, *, exit_only=False):
     (pcs,) = deps.glob("libp3_binary_pcs-*.rlib")
     with TemporaryDirectory(prefix="p3-opening-shape-") as root:
         source = Path(root) / "geometry.rs"
@@ -64,7 +71,7 @@ def schedule_rows(deps):
              str(source), "-o", str(executable)],
             check=True,
         )
-        return subprocess.check_output([executable], text=True).splitlines()
+        return subprocess.check_output([executable, *(["--exit"] if exit_only else [])], text=True).splitlines()
 
 
 def frontier(depth, count):

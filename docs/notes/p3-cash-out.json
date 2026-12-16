@@ -1,0 +1,185 @@
+{
+  "scope": "Local Osaka Anvil S03 full exit with canonical empty output commitments",
+  "runs": [
+    {
+      "setup": {
+        "directSetup": [
+          3882593,
+          1452926,
+          643162,
+          2996556,
+          4339651,
+          309014,
+          4083208,
+          5239921,
+          2399929,
+          3570286,
+          1302668
+        ],
+        "gas": 30219914,
+        "program": "0xd3f3d1eb9c6d506155751b4bfd29ce31472eebf4ee723323ef31a62d85f9777a",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 17793,
+          "transcript": 6534,
+          "merkle": 2757,
+          "fold": 13653,
+          "constraints": 19868,
+          "pcs": 1204,
+          "regular": 18690,
+          "book": 24002,
+          "ordinary": 10905,
+          "air": 16328,
+          "router": 5912
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "split": false,
+        "cash": true,
+        "rate": 5,
+        "salted": true,
+        "proofBytes": 75520,
+        "independentGasAccounts": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "threads": 2,
+        "workerHighWater": 1,
+        "memoMs": 2.9049999713897705,
+        "proofMs": 1961.7350000143051,
+        "walletMemoryBytes": 36634624,
+        "transfer": {
+          "bytes": 82468,
+          "zeros": 648,
+          "floor": 3300280,
+          "gas": 12558421
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 76804,
+              "zeros": 570,
+              "floor": 3076060,
+              "gas": 12398198
+            },
+            "publication": 0,
+            "proofBytes": 76256,
+            "proofMs": 1440.6650000214577,
+            "recoveryAndProofMs": 3234.224709000002,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 76548,
+              "zeros": 570,
+              "floor": 3065820,
+              "gas": 12388724
+            },
+            "publication": 0,
+            "proofBytes": 76000,
+            "proofMs": 1582.4599999785423,
+            "recoveryAndProofMs": 1854.1870830000007,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 25028330,
+        "throughAllExits": 37417054,
+        "emptyReserves": true
+      },
+      "rate": 5,
+      "rankCheck": false,
+      "vaultSetupGas": 5194315
+    },
+    {
+      "setup": {
+        "directSetup": [
+          3882593,
+          1280531,
+          643162,
+          3046017,
+          4339651,
+          309014,
+          4083208,
+          5239921,
+          2399929,
+          3570286,
+          1302668
+        ],
+        "gas": 30096980,
+        "program": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 17793,
+          "transcript": 5736,
+          "merkle": 2757,
+          "fold": 13882,
+          "constraints": 19868,
+          "pcs": 1204,
+          "regular": 18690,
+          "book": 24002,
+          "ordinary": 10905,
+          "air": 16328,
+          "router": 5912
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "split": false,
+        "cash": true,
+        "rate": 8,
+        "salted": true,
+        "proofBytes": 63584,
+        "independentGasAccounts": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "threads": 2,
+        "workerHighWater": 1,
+        "memoMs": 1.8300000429153442,
+        "proofMs": 9160.22000002861,
+        "walletMemoryBytes": 42991616,
+        "transfer": {
+          "bytes": 70532,
+          "zeros": 554,
+          "floor": 2825660,
+          "gas": 11313631
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 64196,
+              "zeros": 545,
+              "floor": 2572490,
+              "gas": 11139227
+            },
+            "publication": 0,
+            "proofBytes": 63648,
+            "proofMs": 8606.82999998331,
+            "recoveryAndProofMs": 18570.254875,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 64164,
+              "zeros": 503,
+              "floor": 2572470,
+              "gas": 11132860
+            },
+            "publication": 0,
+            "proofBytes": 63616,
+            "proofMs": 9252.509999990463,
+            "recoveryAndProofMs": 9545.198916999994,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 22524569,
+        "throughAllExits": 33657429,
+        "emptyReserves": true
+      },
+      "rate": 8,
+      "rankCheck": true,
+      "vaultSetupGas": 5194315
+    }
+  ]
+}
