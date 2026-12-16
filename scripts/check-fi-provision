@@ -1,0 +1,189 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["solders==0.29.0"]
+# ///
+"""Offline unsigned replay. Pass the deployed DreggFi core ELF and release verifier ELF."""
+import argparse
+import contextlib
+import io
+import runpy
+import struct
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from solders.account import Account
+from solders.compute_budget import ComputeBudget
+from solders.litesvm import LiteSVM
+from solders.pubkey import Pubkey
+from solders.transaction_metadata import FailedTransactionMetadata
+
+fi = SimpleNamespace(**runpy.run_path(str(Path(__file__).with_name("fi-provision-pool.py"))))
+
+
+def refuse(action):
+    try:
+        action()
+    except RuntimeError:
+        return
+    raise RuntimeError("negative control unexpectedly passed")
+
+
+def loader_controls(core, verifier):
+    def account(data, executable=False):
+        return dict(executable=executable, owner=str(fi.LOADER), data=[fi.encode(data)])
+
+    for program, elf in [(fi.PROGRAM, core), (fi.VERIFIER, verifier)]:
+        link = struct.pack("<I", 2) + bytes(fi.program_data_address(program))
+        prefix = struct.pack("<IQB", 3, 1, 1) + bytes(fi.WRITER)
+        executable = account(link, True)
+        fi.checked_program(program, executable, account(prefix + elf))
+        refuse(lambda: fi.checked_program(program, account(link[:4] + bytes(32), True), account(prefix + elf)))
+        refuse(lambda: fi.checked_program(program, executable, account(prefix[:13] + bytes(32) + elf)))
+        refuse(lambda: fi.checked_program(program, executable, account(bytes(4) + prefix[4:] + elf)))
+        refuse(lambda: fi.checked_program(program, executable, account(prefix + elf + b"X")))
+
+
+def duplicate_controls(freeze):
+    # No key or connection. Use the real send bookkeeping and unsigned v1
+    # wire. Model an already-processed reply and a repeated recent hash.
+    class Fake(fi.Devnet):
+        def __init__(self):
+            self.ceiling = 2 * fi.FEE
+            self.signer = object()
+            self.submitted = set()
+            self.interval = self.last_send = self.reserved = self.slot = 0
+            self.packets = []
+
+        def blockhash(self):
+            return fi.Hash.new_unique()
+
+        def call(self, method, *params):
+            if method == "getSignatureStatuses":
+                return {"value": [dict(confirmationStatus="confirmed", err=None, slot=1)]}
+            fi.check(method == "sendTransaction", "unexpected RPC")
+            self.packets.append(params[0])
+            if len(self.packets) == 1:
+                raise RuntimeError("AlreadyProcessed")
+            return str(fi.Signature.default())
+
+    def unsigned(ixs, blockhash, _signer):
+        return fi.transaction(ixs, blockhash)
+
+    rpc = Fake()
+    with patch.dict(fi.Devnet.send.__globals__, transaction=unsigned):
+        rpc.send([freeze], fi.Hash.default())
+        rpc.send([freeze], fi.Hash.default())
+        refuse(lambda: rpc.send([freeze], fi.Hash.default()))
+    fi.check(len(set(rpc.packets)) == 2 and rpc.reserved == rpc.ceiling, "duplicate signature or wrong fee cap")
+
+
+def machine(core, verifier):
+    # LiteSVM 0.29 otherwise ignores the v1 inline CU budget.
+    budget = ComputeBudget(True)
+    budget.compute_unit_limit = 1_400_000
+    vm = LiteSVM().with_sigverify(False).with_transaction_history(0).with_compute_budget(budget)
+    vm.add_program(fi.VERIFIER, fi.verifier_elf(verifier))
+    vm.add_program(fi.PROGRAM, core)
+    vm.set_account(fi.WRITER, Account(200_000_000_000, b"", fi.SYSTEM))
+    bump = Pubkey.find_program_address([b"config"], fi.PROGRAM)[1]
+    config = b"DRGCONF5" + bytes(fi.WRITER) + bytes(133) + bytes([bump])
+    vm.set_account(fi.CONFIG, Account(3_500_000, config, fi.PROGRAM))
+    return vm
+
+
+class Replay:
+    def __init__(self, vm):
+        self.vm = vm
+        self.reserved = self.successes = self.rejects = 0
+        self.dropped = False
+        # Interrupt Spend in the middle of the upload and during the freeze.
+        self.interrupts = {22, 678}
+
+    def account(self, key, header=False):
+        data = self.vm.get_account(key)
+        if not data:
+            return None
+        return dict(owner=str(data.owner), space=len(data.data), executable=data.executable,
+                    data=[fi.encode(data.data[:84] if header else data.data)])
+
+    def call(self, method, length):
+        fi.check(method == "getMinimumBalanceForRentExemption", "unexpected RPC")
+        return (length + 128) * 2575  # Devnet quote as of 15 December
+
+    def blockhash(self):
+        return self.vm.latest_blockhash()
+
+    def simulate(self, ixs, rent):
+        tx = fi.transaction(ixs, self.blockhash())
+        result = self.vm.simulate_transaction(tx)
+        fi.check(not isinstance(result, FailedTransactionMetadata), str(result))
+
+    def send(self, ixs, blockhash, rent=0, confirm=True):
+        if self.successes in self.interrupts:
+            self.interrupts.remove(self.successes)
+            raise InterruptedError()
+        if self.successes == 67 and not self.dropped:
+            self.dropped = True
+            return
+        result = self.vm.send_transaction(fi.transaction(ixs, blockhash))
+        if isinstance(result, FailedTransactionMetadata):
+            fi.check(self.dropped and self.successes == 67 and not confirm and
+                     "InvalidInstructionData" in str(result.err()), str(result))
+            self.rejects += 1
+            return
+        self.successes += 1
+        self.reserved += 5000 + rent
+        if self.successes in (1, 2):
+            raise RuntimeError("lost confirmation after initialization")
+
+
+def replay(core, verifier, artifacts):
+    loader_controls(core, verifier)
+    duplicate_controls(fi.Registration("spend", artifacts).freeze)
+    rpc = Replay(machine(core, verifier))
+    probe = machine(core, verifier)
+    quote = fi.pool(rpc)
+    fi.pool(rpc, apply=True)
+    for role in fi.ROLES:
+        key = fi.Registration(role, artifacts)
+        quote += key.quote(rpc, probe)
+        if role == "fill":
+            # A prior session's initialization landed after the quote.
+            rpc.send(key.packet(0)[0], rpc.blockhash(), key.rent)
+        while True:
+            try:
+                key.apply(rpc)
+                break
+            except InterruptedError:
+                key = fi.Registration(role, artifacts)
+                remaining = key.quote(rpc, probe)
+                fi.check(key.written and not key.rent, "unexpected recreation on resume")
+                fi.check(remaining + rpc.reserved == quote, "wrong resumed fee quote")
+        fresh = fi.Registration(role, artifacts)
+        fi.check(fresh.quote(rpc, probe) == 0, "existing registration should be free")
+        fresh.payload = bytes([fresh.payload[0] ^ 1]) + fresh.payload[1:]
+        try:
+            fresh.state(rpc)
+        except RuntimeError as err:
+            fi.check("incompatible prefix" in str(err), str(err))
+        else:
+            raise RuntimeError("accepted a different payload at a reserved address")
+    fi.check(not rpc.interrupts and rpc.dropped and rpc.rejects > 0, "missed recovery controls")
+    fi.check(fi.pool(rpc) == 0 and rpc.reserved == quote == 25_629_366_900 and rpc.successes == 2606,
+             "unexpected quote or transaction count")
+    return rpc
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("core", type=Path)
+    parser.add_argument("verifier", type=Path)
+    parser.add_argument("--artifacts", type=Path, default=fi.ARTIFACTS)
+    args = parser.parse_args()
+    with patch("time.sleep"), contextlib.redirect_stdout(io.StringIO()):
+        run = replay(args.core.read_bytes(), args.verifier.read_bytes(), args.artifacts)
+    print(f"{run.successes} successful v1 transactions, {run.reserved} quoted lamports before retries. "
+          f"Recovered two lost confirmations, two interruptions, one lost packet and {run.rejects} rejected writes. "
+          "Loader, duplicate submission, delayed initialization and fee controls passed.")
