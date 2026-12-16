@@ -1,24 +1,33 @@
-# Operating DreggFi on Solana Devnet
+# Operating DreggFi on Solana Devnet and Ethereum Sepolia
 
 [Application](https://fi-demo.dregg.pro/) · [Native buyer](buy-confidential.md) · [Encrypted worker](confidential-operator.md) · [Collection and recovery](inference-sponsor.md)
 
-The December 15 installation serves a single depth-12 Pool5 with Everyday80 as the minimum tier. All amounts below are test assets. The proof viewer retains public records from earlier experiments. Wallet operations use the current deployment only.
+All amounts use test assets. Choose a settlement network in the header.
+Both networks support payments and confidential Bonsai inference. A switch
+changes the view and the next operation. It never moves a balance or transfers
+an outstanding lease. The Solana pool has depth 12 and requires Everyday80 or
+higher. The Ethereum vault uses the experimental S03 profile. General privacy
+and Fiat–Shamir soundness for that profile are still under study.
 
 ## What a visitor can use
 
-* **Wallet** creates or opens a device passkey, scans for notes, funds test balances, sends a note to an offline recipient, and submits swaps. An actual send or swap can need several minutes of chain verification. Look up a pending action before resubmitting it.
-* **Compute** obtains the operator's current quote. Run the native buyer locally. The buyer needs the pinned GGUF, local preprocessing, a private order directory and a funded Devnet fee payer. The browser never needs that key or the prompt.
-* **Activity** lists pool signatures from Solana alongside recent relay actions. A row marked Relay comes from that process's log. Finalized rows come from the RPC. The fee on a single row describes that transaction only.
-* **Explorer** decodes the selected transaction. The [first transfer](https://fi-demo.dregg.pro/#explorer/586Yyv9pV68AwdLionnRt9peWxj24L6e9a4tn6C95oWziKWBNV7nCcEkrPiXMvLSPQQzPvx3EF7HeR7WxZEAaohm) and the earlier swap have downloadable proof captures for local verification. Ethereum measurements come from local Osaka runs.
+* **Wallet** opens private notes with a device passkey. Solana supports the faucet, transfers and swaps. [Sepolia](https://fi-demo.dregg.pro/#sepolia) supports direct ETH deposits, transfers, root publication and full-note withdrawals. Use a direct Ethereum account for gas and deposits. A forwarding contract can hide the deposit salt from the history scan, so contract accounts are read-only. Keep the original passkey. Anyone can publish the root that makes a pending payment discoverable.
+* **Compute** offers a [browser buyer](buy-confidential.md) on both networks. The prompt, tokenization and checks stay local. The first token comes from local execution. Each subsequent token takes 96 verified encrypted projections. The control channel carries one cumulative payment voucher per 24 checks. Solana also has a terminal buyer.
+* **Activity** lists finalized Solana signatures and relay observations, or [Sepolia receipts](https://fi-demo.dregg.pro/#activity/ethereum) labeled by inclusion and safe head. An RPC report is the source of the chain observation. A light client does not run here.
+* **Explorer** decodes the selected Solana transaction. The [first transfer](https://fi-demo.dregg.pro/#explorer/586Yyv9pV68AwdLionnRt9peWxj24L6e9a4tn6C95oWziKWBNV7nCcEkrPiXMvLSPQQzPvx3EF7HeR7WxZEAaohm) and earlier swap have downloadable captures for local verification. [Ethereum](https://fi-demo.dregg.pro/#ethereum) links to the public payment run and the separate local Osaka gas comparisons.
+* **Image** connects five [Sepolia calls](https://fi-demo.dregg.pro/#image/sepolia) to calldata, three statements, three proofs, an encrypted memo and the Rust and Lean definitions. The viewer checks bytes and digests. Run `node scripts/rebuild-sepolia.mjs --check` from `dreggference/web` to reproduce the capture through a historical RPC.
 * **Lab** executes bounded tools against the selected host. **Research** holds recorded workloads and local checks. Keep experiment inputs separate from live wallet data.
 
 ## Installation
 
 | Process | Host | Responsibility |
 |---|---|---|
-| Caddy | anchor | HTTPS and WSS, with only the two native upgrade paths routed to the worker |
+| Caddy | anchor | HTTPS and WSS, with separate control and compute paths per network |
 | `dreggfi-demo-gateway` | workhorse | Static web, bounded wallet RPC, lab routing, model and offer reads |
 | `dreggfi-bonsai-proxy.socket` | workhorse | Pass the two streams to the private operator via Tailscale |
+| `dreggfi-bonsai-eth-proxy.socket` | workhorse | Pass Sepolia control and compute via Tailscale |
+| `dreggfi-eth-activity.timer` | workhorse | Refresh the public Sepolia receipt cache every 24 seconds after completion |
+| `dreggfi-bonsai-eth` | persvati | Verify the grant and funding, share the device lock with Solana, journal vouchers and collect against ETH escrow |
 | `dreggfi-lab` | workhorse | Isolated market, projection and tab operations with disposable inputs |
 | `dreggfi-relay` | hbox | Pool ledger, encrypted delivery, wallet submissions, native deposit and PayWord history reconciliation |
 | `dreggfi-sponsor` | hbox | Persistent submission journal, signature budget, verification stages and worker collection |
@@ -26,6 +35,54 @@ The December 15 installation serves a single depth-12 Pool5 with Everyday80 as t
 | `dreggfi-bonsai` | persvati | One private lease at a time, encrypted GPU projections and durable vouchers |
 
 The [unit files and gateway](../../dreggference/web/ops) are in the workshop. Caddy lives in `dregg-infra/edge/anchor/Caddyfile`. The relay and worker have private listeners. WSS terminates at the edge. The gateway can observe the grant, sizes and timing. The buyer retains the prompt, secret probes, decryption material and result. The worker learns the lease and encrypted requests. This transport provides no network anonymity guarantee.
+
+## Sepolia installation
+
+These are separate application contracts. Compute charges a public ETH
+account, even when the prompt is confidential. The vault is not required
+to buy inference. No cross-chain settlement or exchange is enabled here.
+
+| Contract | Sepolia address |
+|---|---|
+| [Vault](https://sepolia.etherscan.io/address/0x8461d91c0f17cfb7945646b4a911ad92f7bfef40) | `0x8461d91c0f17cfb7945646b4a911ad92f7bfef40` |
+| S03 verifier | `0xba7a2b51f7d4ab932fa1822690d0767524007d93` |
+| [Inference escrow](https://sepolia.etherscan.io/address/0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af) | `0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af` |
+| Voucher kernel | `0x2ef0380d6d8610ba8dca1ce5b120559400999815` |
+
+Rebuild the [linked vault](../../dreggference/evm/README.md) and check the
+[wallet manifest](../../dreggference/web/public/ethereum-deployment.json).
+The constructor creates and initializes the vault in one transaction. Use
+an independent gas estimate at each nonce on the target network. In this
+deployment the first four creations exhausted their Osaka-based limits.
+All twelve successful creations together used 227,159,995 Sepolia gas.
+The nonce-4 Osaka rehearsal used 32,063,005. The earlier addresses from
+nonces 0–3 have no contracts. Both [inference contracts](../../dreggference/web/public/inference-deployment.json)
+together used 34,607,154 Sepolia gas.
+
+Two browser passkeys made a 200 wei deposit, a transfer with 150 wei for
+the recipient and 50 in change, a root publication, and two withdrawals.
+The five calls used **35,012,805 gas** and cost **246,935,437,833,595 wei**
+in fees. One test account paid gas and received both exits. The vault
+balance returned to zero. The participants knew the private split from
+the test inputs. A public observer sees the deposit and exit values.
+
+Install the [worker](eth-operator.md) with a dedicated signer and the
+verified [escrow terms](eth-inference-lease.md). The ETH and Solana
+supervisors share a GPU slot on persvati. A ready quote on each network
+can refer to the same device. Also install the ETH proxy socket and
+service on workhorse. Caddy forwards only WebSocket upgrades on
+`/eth/bonsai/control` and `/eth/bonsai/compute` to port 47925. The public
+`/v1/eth/inference/offer` comes from that operator.
+
+For Activity, put `eth_activity.py` and both public deployment manifests
+above under `/opt/dreggfi-demo/sepolia` on workhorse. Install the two
+`dreggfi-eth-activity` units from [ops](../../dreggference/web/ops), run
+`systemctl daemon-reload` and enable the timer. The job reads a fixed RPC,
+checks the deployment blocks, reconciles a rolling 4,000-block window
+and atomically replaces its local snapshot. The gateway reads only that
+file at `/v1/eth/activity` and stops serving it after 180 seconds. The
+latest 100 successful direct calls are for browsing. Wallet recovery reads
+its own complete history through the connected provider.
 
 ## Checks before funding
 

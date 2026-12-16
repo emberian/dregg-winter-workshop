@@ -4,7 +4,8 @@
 
 [Encrypted inference](https://fi-demo.dregg.pro/#image/inference) follows
 a two-token purchase on Devnet. Choose [the browser settlement](https://fi-demo.dregg.pro/#image/browser),
-[a direct transfer](https://fi-demo.dregg.pro/#image/transfer),
+[a Solana transfer](https://fi-demo.dregg.pro/#image/transfer),
+[the Sepolia vault payment](https://fi-demo.dregg.pro/#image/sepolia),
 [the funded swap](https://fi-demo.dregg.pro/#image/swap) or
 [32 payment calls](https://fi-demo.dregg.pro/#image/history) to change
 the objects underneath the diagram. Animation time explains the order of
@@ -29,7 +30,23 @@ See `scripts/build-code-index.mjs --check` and `scripts/evidence-check.mjs`.
 
 ## Application routes
 
-The app opens the Devnet wallet. Use `#receive`, `#send`, `#swap`, `#faucet`
+Use the network selector to switch between Solana Devnet and Ethereum Sepolia.
+It preserves the current task across wallet, compute, activity, explorer and
+image. It does not move balances across chains.
+
+* [Sepolia wallet](https://fi-demo.dregg.pro/#sepolia) deposits ETH using a
+  direct account, recovers notes from public history, sends a private transfer,
+  publishes its root and withdraws a full note. The S03 proof profile is
+  experimental. General privacy and Fiat–Shamir soundness remain open.
+* [Sepolia Activity](https://fi-demo.dregg.pro/#activity/ethereum) reads
+  successful calls to the installed vault, router and inference escrow.
+  Add `/<transaction-hash>` to select one. The server follows public
+  receipts independently of a visitor's connected account.
+* [Ethereum Compute](https://fi-demo.dregg.pro/#buy/ethereum) pays the
+  confidential worker through a public escrow. See the [operator
+  guide](../../docs/notes/eth-operator.md) and [refund instructions](../../docs/notes/eth-inference-lease.md).
+
+The app opens the Solana Devnet wallet by default. Use `#receive`, `#send`, `#swap`, `#faucet`
 or `#recover` for a wallet action. Opening a link does not authorize it.
 `#activity` and `#network` show public data. `#activity/<signature>`
 selects a transaction from the latest 1,000 finalized signatures for the
@@ -117,7 +134,7 @@ only when missing. Neither the cache nor the weight endpoint is touched on
 page load. The local file picker bypasses both. The browser checks the
 length and SHA-256 of each selected or downloaded file before preparing
 private sketches. A DreggFi WebAuthn PRF passkey protects order
-records in IndexedDB. A separate Devnet payer authorizes each lease.
+records in IndexedDB. A separate payer on the selected chain authorizes each lease.
 Use **Terminal** for the native commands, also available in the offline edition.
 
 Serve the exact [Prism ML Bonsai model](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)
@@ -177,7 +194,11 @@ run `npm run build:wasm`.
 
 For Ethereum test payments, [prepare the two Plonky3 targets](../../docs/notes/p3-native-browser.md#s03-wallet-build)
 and export `DREGGFI_P3_ST_TARGET` and `DREGGFI_P3_MT_TARGET` before the
-build. This adds the S03 rate-8 prover to both vaults. The default
+build. Pin the installed Sepolia manifest during the build with
+`VITE_ETHEREUM_DEPLOYMENT_SHA256=10012b2689d42d8a1f016629b41dde10996dcfe4817674cb884299f74a6f344a`.
+This digest belongs to the deployment in [the installation guide](../../docs/notes/fi-operations.md).
+Rebuild and verify any replacement against the chain before changing it.
+This adds the S03 rate-8 prover to both vaults. The default
 build omits S03, so the Ethereum wallet will decline deposits and spends.
 
 - `dreggfi_vault.wasm` (`wasm32-unknown-unknown`, `+simd128`) runs in the page on one thread, in any browser.
@@ -536,7 +557,12 @@ the web root.
 
 ### Ethereum settlement explorer
 
-Open `/#ethereum` to inspect local Osaka Anvil receipts. The three comparisons
+Open `/#image/sepolia` for the five-call public run, statement and proof
+downloads and pinned source links. `node scripts/rebuild-sepolia.mjs --check`
+replays the archived calls against the previous block via the configured
+archive RPC. This trusts the RPC for chain history.
+
+Open `/#ethereum` to compare local Osaka Anvil receipts. The three comparisons
 cover separate experiments with synthetic funds. Selecting a run updates
 the URL, for example `/#ethereum/rate8` or `/#ethereum/exit2-2`. Existing links
 such as `/explorer/evm/#staged` redirect to the matching run.

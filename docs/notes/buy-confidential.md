@@ -1,15 +1,22 @@
-# Buy confidential Bonsai tokens on Solana Devnet
+# Buy confidential Bonsai tokens on Solana Devnet or Ethereum Sepolia
 
 Choose **1–64 paid tokens**. Your computer runs Ternary Bonsai 2B on
 your prompt and picks the first token locally. For each following token,
 the [worker](confidential-operator.md) performs 96 encrypted matrix
 projections. The buyer checks signed answers in groups of 24. Each
-verified group earns one Devnet lamport. The buyer saves the verified
+verified group releases a voucher. The buyer saves the verified
 text before authorizing the fourth group of each token.
 
-**Funding an order signs one public deposit per lease of up to four paid
-tokens.** The service costs four lamports per paid token. Transaction
-fees on each deposit and any initial vault rent are extra. The payer
+**You approve a public deposit for each lease of up to four paid tokens.**
+Network fees are extra. A partial token can cost one to three groups.
+Check which network holds the funds before approving.
+
+| Settlement | Per group | Per paid token | What you need |
+| --- | ---: | ---: | --- |
+| [Solana Devnet](https://fi-demo.dregg.pro/#buy) | 1 lamport | 4 lamports | Devnet SOL for the deposit, fees and any initial rent |
+| [Ethereum Sepolia](https://fi-demo.dregg.pro/#buy/ethereum) | 0.000001 ETH | 0.000004 ETH | Sepolia ETH for the deposit and gas, in a wallet that can receive direct ETH refunds |
+
+The payer
 address and deposits are public. The gateway and worker see payment
 details, encrypted inputs, sizes and timing. Keep the prompt, local
 verification data and wallet files on a computer you trust.
@@ -38,17 +45,22 @@ desktop Chrome and a platform passkey are a good starting point.
    with CPU. Both runs included the file hash check and WebAssembly startup.
    Times vary with hardware and load. An unavailable adapter falls back to CPU.
    After a GPU error, turn off WebGPU and prepare again.
-3. Unlock your DreggFi passkey or create one. Connect a Devnet payer
-   that supports Wallet Standard transaction signing. Alternatively,
-   choose **Temporary address**, connect and send it Devnet SOL.
-   **Reloading or closing the tab loses access to any balance left at
-   the temporary address.** The buyer passkey protects your order
-   records and refund identity independently of this payer.
-4. **Check balance** after a transfer. Review the total cap including
-   up to 5,000 lamports per deposit in network fees. The wallet also
-   needs a rent reserve. Select **Fund and run** to authorize the
-   order. Keep Compute open while it verifies each group. A worker
-   can become busy before admission even after you fund a deposit.
+3. Create or unlock a passkey to encrypt the orders in this browser.
+   Connect the payer separately.
+   * **Solana** supports Wallet Standard signing or a temporary address.
+     If using the latter, fund it with test SOL and check the balance.
+     **Reloading or closing the tab loses access to any balance left at
+     the temporary address.** Allow up to 5,000 lamports per deposit
+     in fees plus a rent reserve.
+   * **Ethereum** uses an injected browser wallet on Sepolia. The escrow
+     charges the public account directly. No vault deposit is needed.
+     Use an RPC with safe or finalized block support. Each deposit can
+     take 6–16 minutes or longer to clear, even after a wallet reports
+     successful inclusion. Activity reports the current safe block.
+4. Review the cap, select **Fund and run** and keep the tab open.
+   An offer does not reserve the worker. After a long wait, the buyer
+   checks availability again before sharing the admission secret.
+   Changing views keeps the active computation in this tab.
 
 **Local orders** shows verified output, authorized groups and worker
 acknowledgments. After an interruption, unlock with the same passkey in
@@ -56,12 +68,20 @@ the same browser profile. Choose the original order and **Check deposit**
 on each lease before considering another purchase. A spent marker shows
 that the lease closed. A matching settlement also shows what the worker
 collected and what returned to the buyer. Unconfirmed deposits may still
-land. The browser can check expired deposits but cannot submit refunds.
+land. A stopped order cannot resume generation.
+On Solana the browser can check expired deposits but cannot submit
+refunds. The terminal procedure below needs the original native buyer
+directory and does not import browser orders. On Sepolia, check the
+deposit and select **Refund** to return any unused funds after collection
+or expiry. This needs gas. See [recovery using just a public deposit
+receipt](eth-inference-lease.md#recover-from-the-deposit-receipt).
 
 Open a deposit in Activity, a signed projection in Image or a settlement
-in Explorer. Leaving Compute clears the prompt and private sketches.
-Activity looks for the deposit in the latest 1,000 finalized pool
-signatures. A recent payment may still be finalizing. Downloading
+in Explorer. **Lock buyer** clears the prompt, private sketches and
+visible order data for that buyer. Wallet and buyer locks are separate.
+Solana Activity looks for the deposit in the latest 1,000 finalized pool
+signatures. Sepolia Activity lists the newest 100 direct calls
+within the last 4,000 blocks. A recent payment may still be finalizing. Downloading
 public receipts can link deposits and worker activity. Settlement references
 link a payer to a close. Both exports omit the prompt, output text, token
 IDs, secret payment material and private verification data.
@@ -70,7 +90,7 @@ signatures, worker key pins and the exact bytes loaded from the local
 order. The buyer checks the ML-DSA signature during the purchase.
 Clearing site storage removes local orders even if you keep the passkey.
 
-## Install the terminal buyer
+## Install the Solana terminal buyer
 
 Use a Unix machine with Git, curl, a C compiler and linker, rustup and
 Python 3.11+ with venv and pip. The workspace pins Rust 1.99.1. The CPU
