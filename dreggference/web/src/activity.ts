@@ -66,6 +66,32 @@ function addressLine(container:HTMLElement, title:string, value:string, chain=tr
   container.append(row);
 }
 
+const rowStatus = (row:RecordRow) => row.slot ? (row.failed ? "Failed" : "Finalized") : "Relay";
+
+function usage(tx:Tx) {
+  const gauge=element("div","","ac-gauge"), fee=element("strong","Network fee");
+  fee.append(element("span",amount(tx.meta.fee)+" lamports"));
+  gauge.append(fee);
+  const used=tx.meta.computeUnitsConsumed;
+  if(!Number.isSafeInteger(used)) return gauge;
+  // SetComputeUnitLimit carries a little-endian u32. Display an explicit
+  // request only. An omitted limit depends on the instruction mix.
+  const msg=tx.transaction.message;
+  const limits=msg.instructions.filter(i=>msg.accountKeys[i.programIdIndex]==="ComputeBudget111111111111111111111111111111" &&
+    i.data.length>0 && i.data.length<=7).map(i=>base58ToBytes(i.data)).filter(d=>d.length===5 && d[0]===2);
+  const [instruction]=limits;
+  const limit=instruction && limits.length===1 ? new DataView(instruction.buffer,instruction.byteOffset).getUint32(1,true) : 0;
+  gauge.append(element("div","Compute · "+amount(used)+" CU"));
+  if(limit>0 && limit>=used) {
+    const meter=element("progress");
+    meter.setAttribute("aria-label","Compute units used");
+    meter.max=limit;
+    meter.value=used;
+    gauge.append(meter,element("div",amount(limit)+" CU requested · "+(used*100/limit).toFixed(1)+"% used"));
+  }
+  return gauge;
+}
+
 export function mountActivity(root:HTMLElement, network:boolean, target?:string) {
   // A base58 string supplied by the URL could equally be a private key.
   // Match it locally against this pool's public history. Never use the URL
@@ -90,7 +116,7 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
   root.innerHTML=`
     <div class="ac-title"><div><h1>${network?"Network":"Pool activity"}</h1>
     <p>Solana Devnet · Pool5</p></div>
-    <div><a href="${network?"#activity":"#network"}">${network?"Transaction history":"Deployment"}</a><button data-refresh>Refresh</button></div></div>
+    <div><a href="#wallet">Wallet</a><a href="#buy">Compute</a><a href="${network?"#activity":"#network"}">${network?"Transaction history":"Deployment"}</a><button data-refresh>Refresh</button></div></div>
     <div class="ac-metrics"></div>
     <div class="ac-data"></div>
     <p class="ac-foot" role="status">Reading the relay…</p>`;
@@ -139,12 +165,32 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
     const tools=element("div","","ac-tools"), search=element("input");
     search.placeholder="Filter by signature, operation or slot";
     search.type="search"; search.setAttribute("aria-label","Filter transactions");
-    const total=element("span");
-    tools.append(search,total);
+    search.spellcheck=false;
+    search.autocomplete="off";
+    const order=element("select");
+    order.setAttribute("aria-label","Sort transactions");
+    for(const name of ["Newest slot","Oldest slot","Relay first"])order.append(element("option",name));
+    order.onchange=()=>render();
+    tools.append(search,order);
+    const total=element("span"), filters=element("div","","ac-filters"), keys=element("div","","ac-keys");
+    total.setAttribute("role","status");
+    keys.setAttribute("role","group");
+    keys.setAttribute("aria-label","Transaction status");
+    let scope="All";
+    const options=["All","Finalized","Failed","Relay"].map(name=>{
+      const button=element("button",name+" "), count=element("b");
+      button.append(count);
+      button.onclick=()=>{scope=name;render();};
+      keys.append(button);
+      return {name,button,count};
+    });
+    filters.append(keys,total);
     const heading=element("div","","ac-row ac-caption");
-    for(const name of ["Operation","Signature","Slot","Source"]) heading.append(element("span",name));
-    const list=element("div");
-    panel.append(tools,heading,list);
+    for(const name of ["Operation","Signature","Slot","Status"]) heading.append(element("span",name));
+    const list=element("div","","ac-rows");
+    panel.append(tools,filters,heading,list);
+    panel.setAttribute("aria-label","Recent transactions");
+    detail.setAttribute("aria-label","Selected transaction");
     let selected="", source="Relay records";
     const pick=async(row:RecordRow)=>{
       const key=++seq;
@@ -154,10 +200,16 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       detail.replaceChildren(element("h2",row.label),summary);
       const id=element("div");
       addressLine(id,"Signature",row.sig,false);
-      detail.append(id,foot);
+      const back=element("button","↑ Transactions","ac-back");
+      back.onclick=()=>{panel.scrollIntoView({block:"start"});list.querySelector<HTMLButtonElement>("[aria-pressed=true]")?.focus({preventScroll:true});};
+      detail.append(foot,id,back);
       foot.append(link("Solana Explorer ↗",explorerTransactionUrl(row.sig)));
-      values(summary,[["Status",row.slot?(row.failed?"Failed":"Finalized"):"Reported by relay"],
-        ["Slot",row.slot?amount(row.slot):"—"],["Time",row.stamp?new Date(row.stamp*1000).toISOString().replace("T"," ").slice(0,19)+" UTC":"—"]]);
+      function receipt(slot?:number,stamp?:number,failed?:boolean) {
+        summary.replaceChildren();
+        values(summary,[["Status",slot?(failed?"Finalized · failed":"Finalized · success"):"Reported by relay"],
+          ["Slot",slot?amount(slot):"—"],["Time",stamp?new Date(stamp*1000).toISOString().replace("T"," ").slice(0,19)+" UTC":"—"]]);
+      }
+      receipt(row.slot,row.stamp,row.failed);
       const note=element("p","Loading transaction…");
       summary.append(note);
       try {
@@ -165,20 +217,25 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         if(!tx){
           tx=await rpc<Tx>("getTransaction",[row.sig,{encoding:"json",commitment:"finalized",maxSupportedTransactionVersion:1}]);
           if(tx?.transaction?.signatures?.[0]!==row.sig || !tx.meta || !Number.isSafeInteger(tx.slot))throw Error("Mismatched receipt");
-          txs.set(row.sig,tx);
         }
         if(key!==seq || !current())return;
+        if((row.slot && (tx.slot!==row.slot || !!tx.meta.err!==row.failed)) || !("err" in tx.meta) ||
+           !Number.isSafeInteger(tx.meta.fee) || tx.meta.fee<0)throw Error("Inconsistent receipt");
         const msg=tx.transaction.message;
         const loaded=tx.meta.loadedAddresses;
         const keys=loaded ? [...msg.accountKeys, ...loaded.writable, ...loaded.readonly] : msg.accountKeys;
         const codes=msg.instructions.filter(i=>keys[i.programIdIndex]===PROGRAM && i.data.length<=6000 &&
           i.accounts.some(index=>keys[index]===pins.pool))
           .map(i=>base58ToBytes(i.data)[0]!).filter(i=>operations.has(i));
-        if(row.sig===target && !codes.length)throw Error("No matching pool instruction");
-        note.remove();
-        values(summary,[["Network fee",amount(tx.meta.fee)+" lamports"],["Compute",amount(tx.meta.computeUnitsConsumed)+" CU"],
+        if((row.sig===target && !codes.length) || !keys.includes(pins.pool))throw Error("No matching pool instruction");
+        const budget=usage(tx);
+        txs.set(row.sig,tx);
+        receipt(tx.slot,tx.blockTime,!!tx.meta.err);
+        if(tx.meta.err)summary.append(element("p",JSON.stringify(tx.meta.err),"ac-red"));
+        summary.append(budget);
+        values(summary,[["Signatures",String(tx.transaction.signatures.length)],
           ["Instructions",String(msg.instructions.length)],["Pool opcodes",codes.join(" · ")||"—"]]);
-        summary.append(element("p","Values cover the selected transaction. Proof staging is charged separately."));
+        summary.append(element("p","This fee covers one transaction. Proof staging is charged separately."));
         if(!tx.meta.err && (codes.includes(103)||codes.includes(100)||codes.includes(102))){
           const proof=link("Inspect proof","#explorer/"+row.sig);proof.className="ac-primary";foot.prepend(proof);
           foot.append(link("Computation","#image/"+encodeURIComponent("tx/"+row.sig)));
@@ -186,14 +243,23 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         if(installation.has(row.sig)&&codes.includes(102))foot.prepend(link("Service terms","#buy"));
         if(codes.length && row.label==="Pool instruction"){
           row.label=operations.get(codes[codes.length-1]!)!;
-          detail.querySelector("h2")!.textContent=row.label; render();
+          detail.querySelector("h2")!.textContent=row.label;
+          list.querySelector("button[aria-pressed=true] strong")!.textContent=row.label;
         }
       }catch{note.textContent="Transaction details unavailable from the Devnet RPC.";}
     };
     function render(initial=false){
       const q=search.value.trim().toLowerCase();
-      const rows=Array.from(records.values()).sort((a,b)=>(b.slot??0)-(a.slot??0)).filter(r=>
-        [r.sig,r.label,String(r.slot??"")].some(field=>field.toLowerCase().includes(q)));
+      const matches=Array.from(records.values()).filter(r=>
+        [r.sig,r.label,String(r.slot??""),r.slot?amount(r.slot):""].some(field=>field.toLowerCase().includes(q)));
+      for(const {name,button,count} of options){
+        button.setAttribute("aria-pressed",String(scope===name));
+        count.textContent=String(name==="All"?matches.length:matches.filter(r=>rowStatus(r)===name).length);
+      }
+      const rows=matches.filter(r=>scope==="All" || rowStatus(r)===scope).sort((a,b)=>{
+        if(!a.slot || !b.slot)return (Number(!!b.slot)-Number(!!a.slot))*(order.selectedIndex===2?-1:1);
+        return (b.slot-a.slot)*(order.selectedIndex===1?-1:1);
+      });
       if(!initial && requested && !rows.some(row=>row.sig===requested)){
         requested=undefined;
         history.replaceState(null,"","#activity");
@@ -204,8 +270,12 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         const b=element("button","","ac-row");
         b.dataset.sig=row.sig;
         b.setAttribute("aria-pressed",String(row.sig===selected));
-        b.append(element("strong",row.label),element("code",compact(row.sig)),
-          element("span",row.slot?amount(row.slot):"—"),element("span",row.slot?(row.failed?"Failed":"Finalized"):"Relay",row.failed?"ac-red":row.slot?"ac-green":""));
+        const label=element("strong",row.label);
+        if(row.stamp && row.label==="Pool instruction") {
+          label.append(element("small",new Date(row.stamp*1000).toISOString().slice(5,19).replace("T"," ")+" UTC"));
+        }
+        b.append(label,element("code",compact(row.sig)),
+          element("span",row.slot?amount(row.slot):"—"),element("span",rowStatus(row),"ac-state "+(row.failed?"ac-red":row.slot?"ac-green":"")));
         b.onclick=()=>{
           // Only a finalized pool row can be restored on Back or reload.
           // Never copy filter text or an unconfirmed relay reference to the URL.
@@ -221,12 +291,16 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
         detail.replaceChildren(element("p","Requested transaction missing from the latest 1,000 finalized pool signatures. Refresh after finalization or select a row."));
       } else if(!rows.length){
         ++seq;selected="";
-        list.append(element("p",q?"No matching transactions.":"No transactions reported."));
+        list.append(element("p",q || scope!=="All"?"No matching transactions.":"No transactions reported."));
         detail.replaceChildren(element("p","No transaction selected."));
       } else if(!rows.some(v=>v.sig===selected)) {
         const row=initial && requested ? records.get(requested)! : rows[0]!;
         void pick(row);
-        if(initial && requested && matchMedia("(max-width:1000px)").matches)detail.scrollIntoView({block:"start"});
+        if(initial && requested) {
+          const active=list.querySelector("button[aria-pressed=true]")!;
+          list.scrollTop=active.getBoundingClientRect().top-list.getBoundingClientRect().top;
+          if(matchMedia("(max-width:1000px)").matches)detail.scrollIntoView({block:"start"});
+        }
       }
     }
     search.oninput=()=>render();
@@ -236,12 +310,12 @@ export function mountActivity(root:HTMLElement, network:boolean, target?:string)
       if(!Array.isArray(response))throw Error("No history");
       for(const [index,row] of response.entries()){
         if(index>=40 && row.signature!==requested)continue;
-        if(!signature.test(row.signature)||!Number.isSafeInteger(row.slot))continue;
+        if(!signature.test(row.signature)||!Number.isSafeInteger(row.slot)||row.slot<=0||!("err" in row))continue;
         records.set(row.signature,{sig:row.signature,
           label:records.get(row.signature)?.label??installation.get(row.signature)??"Pool instruction",
-          slot:row.slot, stamp:row.blockTime,failed:!!row.err});
+          slot:row.slot, stamp:Number.isSafeInteger(row.blockTime) && row.blockTime>0 && row.blockTime<253402300800 ? row.blockTime : 0,failed:!!row.err});
       }
-      source="Latest pool signatures from Devnet and recent relay records";
+      source="Latest Devnet signatures and recent relay records. Open a pool instruction to identify its operation";
     } catch{source="Devnet history unavailable · Showing recent relay records";}
     if(current()){render(true);status.textContent=source+" · "+new Date().toLocaleTimeString();}
   }
