@@ -148,6 +148,9 @@ pub struct InferenceMeter<'a> {
 /// the contents, while freshness still needs an independent checkpoint.
 pub struct IssuedHistory {
     _lock: Journal,
+    // An empty checkpoint has no frame from which to recover these IDs.
+    tab_id: Digest,
+    allowance_id: Digest,
     tip: Checkpoint,
     pending: bool,
 }
@@ -164,7 +167,9 @@ impl IssuedHistory {
     /// This does not establish ledger freshness or admit new work.
     pub fn delivery_matches(&self, worker: &super::WorkerMeter) -> bool {
         let tip = worker.voucher();
-        if !self.tip.tokens.starts_with(worker.accepted_tokens())
+        if tip.tab_id != self.tab_id
+            || tip.allowance_id != self.allowance_id
+            || !self.tip.tokens.starts_with(worker.accepted_tokens())
             || tip.tick as usize != worker.accepted_tokens().len()
         {
             return false;
@@ -403,7 +408,7 @@ impl<'a> InferenceMeter<'a> {
         if !checkpoint.tokens.is_empty() || !inherited.is_empty() {
             let history = [inherited.as_slice(), &checkpoint.tokens].concat();
             (replay.state, replay.pending_input, replay.chain) =
-                replay::rebuild(model.model, config, prompt, &history)?;
+                replay::rebuild(model, config, prompt, &history)?;
         }
         Ok(Self {
             model_plan,
@@ -546,6 +551,8 @@ impl<'a> InferenceMeter<'a> {
         }
         Ok(IssuedHistory {
             _lock: verified.journal,
+            tab_id: terms.app_tag(),
+            allowance_id: scope,
             tip: verified.tip,
             pending: verified.pending.is_some(),
         })
@@ -839,6 +846,163 @@ impl<'a> InferenceMeter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_delivery_still_requires_the_matching_tab_and_scope() {
+        use super::super::{WorkerJournal, WorkerMeter};
+        use crate::bonsai_engine::fixtures::synth_bonsai_model;
+
+        let dir = tempfile::tempdir().unwrap();
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let model = StapledReplayModel::commit(&model).unwrap();
+        let config = BonsaiRunConfig::default();
+        let prompt = [1, 2];
+        let custody = [11; 32];
+        let scope = [12; 32];
+        let buyer = |name: &str| {
+            let path = dir.path().join(name);
+            let meter = InferenceMeter::new(
+                &model, &config, &prompt, 65536, scope, 2, 1, 500, [4; 32], [5; 32], &path,
+                &custody,
+            )
+            .unwrap();
+            let terms = *meter.terms();
+            let plan = meter.plan_digest();
+            drop(meter);
+            let history =
+                InferenceMeter::issued_history(&path, scope, terms, plan, &prompt, 65536, &custody)
+                    .unwrap();
+            assert_eq!(history.authorized(), 0);
+            (history, terms)
+        };
+        let worker = |name: &str, terms: Pool5PayWordChannelTerms, allowance| {
+            let path = dir.path().join(name);
+            let leaf = terms
+                .channel_note([7; 32], 2, &[8; 32], [9; 24])
+                .commitment();
+            WorkerMeter::open(
+                allowance,
+                leaf,
+                [7; 32],
+                [4; 32],
+                1,
+                terms,
+                &[8; 32],
+                [9; 24],
+                WorkerJournal::Create(&path),
+            )
+            .unwrap()
+        };
+        // Fresh buyer journals have distinct salts even for the same job.
+        let (a, terms_a) = buyer("buyer-a");
+        let (b, terms_b) = buyer("buyer-b");
+        let wa = worker("worker-a", terms_a, scope);
+        let wb = worker("worker-b", terms_b, scope);
+        let wrong_scope = worker("wrong-scope", terms_a, [13; 32]);
+        assert!(a.delivery_matches(&wa));
+        assert!(b.delivery_matches(&wb));
+        assert!(!a.delivery_matches(&wb));
+        assert!(!b.delivery_matches(&wa));
+        assert!(!a.delivery_matches(&wrong_scope));
+    }
+
+    #[test]
+    fn registered_client_recovery_pack_cost_and_parity() {
+        use super::super::RegisteredWorkerCache;
+        use crate::bonsai_engine::fixtures::synth_bonsai_model;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("client");
+        let rows = dir.path().join("rows");
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let cfg = BonsaiRunConfig {
+            chunk_w: 8,
+            ..Default::default()
+        };
+        let count = model.worker_weights(false, true).len();
+        let root = replay::prepare_worker(&model, &cfg).unwrap().2;
+        let owner = RegisteredWorkerCache::new(model, cfg.clone(), root);
+        // Create the buyer before any worker is online.
+        let registered = owner.verifier(count).unwrap();
+        let prompt = [1];
+        let scope = [31; 32];
+        let custody = [32; 32];
+        let digest = [33; 32];
+        let terms = {
+            let mut client = InferenceMeter::new(
+                &registered,
+                &cfg,
+                &prompt,
+                65536,
+                scope,
+                16,
+                1,
+                500,
+                [34; 32],
+                [35; 32],
+                &path,
+                &custody,
+            )
+            .unwrap();
+            // Isolate recovery. Seed a synthetic accepted history with a
+            // real authenticated journal, payment cursor and final frame.
+            for token in 2..=17 {
+                let frame = client.channel.issue_and_verify_next_tick().unwrap();
+                client.checkpoint.frame = frame.to_wire_bytes();
+                client.checkpoint.tokens.push(token);
+            }
+            client.checkpoint.digest = digest;
+            client
+                .checkpoint
+                .save(&client.outbox, &client.mac_key, None, false)
+                .unwrap();
+            *client.terms()
+        };
+        let before = std::fs::read(&path).unwrap();
+        let resume = |label: &str, expected_packs| {
+            let mut samples = [std::time::Duration::ZERO; 3];
+            let mut result = None;
+            for sample in &mut samples {
+                replay::LOCAL_PACKS.set(0);
+                let start = Instant::now();
+                let meter = InferenceMeter::resume(
+                    &registered,
+                    &cfg,
+                    &prompt,
+                    65536,
+                    scope,
+                    terms,
+                    &path,
+                    &custody,
+                    16,
+                    digest,
+                    None,
+                )
+                .unwrap();
+                *sample = start.elapsed();
+                assert_eq!(replay::LOCAL_PACKS.get(), expected_packs);
+                assert_eq!(meter.released(), 16);
+                assert_eq!(meter.replay.pending_input, [17]);
+                result = Some((meter.state().clone(), meter.chain().digest()));
+            }
+            samples.sort();
+            eprintln!(
+                "registered client recovery {label} packs={expected_packs} median={:?}",
+                samples[1]
+            );
+            result.unwrap()
+        };
+        // Two eight-row windows through all trunk matrices, never LM head.
+        let cold = resume("verifier-only", 2 * (count - 1));
+        assert!(!rows.exists());
+        assert!(owner.ready_weights().is_none());
+        owner.prepare(&rows).unwrap();
+        let warm = resume("local worker ready", 0);
+        assert!(cold.0.state_bit_eq(&warm.0, false));
+        assert_eq!(cold.1, warm.1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
 
     #[test]
     fn client_resume_rejects_rechecksummed_history_at_exhaustion() {

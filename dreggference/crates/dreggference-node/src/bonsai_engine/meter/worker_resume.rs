@@ -26,7 +26,8 @@ pub(crate) struct RegisteredWorkerCache {
     config: BonsaiRunConfig,
     root: [u8; 32],
     plan: OnceLock<[u8; 32]>,
-    packed: Mutex<Option<SharedStapledWeightCache>>,
+    packed: OnceLock<SharedStapledWeightCache>,
+    preparing: Mutex<()>,
 }
 
 impl RegisteredWorkerCache {
@@ -36,7 +37,8 @@ impl RegisteredWorkerCache {
             config,
             root,
             plan: OnceLock::new(),
-            packed: Mutex::new(None),
+            packed: OnceLock::new(),
+            preparing: Mutex::new(()),
         }
     }
 
@@ -48,14 +50,48 @@ impl RegisteredWorkerCache {
         self.model
     }
 
-    fn plan(&self) -> Result<[u8; 32], InferenceError> {
-        self.config.validate()?;
-        Ok(*self
-            .plan
-            .get_or_init(|| replay::fingerprint(&self.model, &self.config, &self.root)))
+    /// Bind the verifier to this exact local registration. Scales still
+    /// come directly from authenticated PTQ1 bytes. Neither constructing
+    /// a verifier nor recovering a client can start worker preparation.
+    pub(crate) fn verifier(
+        &self,
+        count: usize,
+    ) -> Result<super::super::StapledReplayModel<'_>, InferenceError> {
+        let mut verifier = super::super::StapledReplayModel::from_registered_commitment(
+            &self.model,
+            self.root,
+            count,
+        )?;
+        verifier.registered = Some(self);
+        Ok(verifier)
     }
 
-    fn prepare(&self, path: &Path) -> Result<SharedStapledWeightCache, InferenceError> {
+    /// The verifier may predate worker preparation. Look up at restore
+    /// time without waiting for an unrelated lease to finish packing.
+    pub(super) fn ready_weights(&self) -> Option<SharedStapledWeightCache> {
+        self.packed.get().cloned()
+    }
+
+    pub(super) fn plan_for(&self, config: &BonsaiRunConfig) -> [u8; 32] {
+        // These are exactly the runtime inputs to replay::fingerprint.
+        // A verifier can also be used with a different execution regime.
+        if config.chunk_w != self.config.chunk_w
+            || config.decayed_ef != self.config.decayed_ef
+            || config.act_bits != self.config.act_bits
+        {
+            return replay::fingerprint(&self.model, config, &self.root);
+        }
+        *self
+            .plan
+            .get_or_init(|| replay::fingerprint(&self.model, &self.config, &self.root))
+    }
+
+    fn plan(&self) -> Result<[u8; 32], InferenceError> {
+        self.config.validate()?;
+        Ok(self.plan_for(&self.config))
+    }
+
+    pub(super) fn prepare(&self, path: &Path) -> Result<SharedStapledWeightCache, InferenceError> {
         self.prepare_with(path, |weights, cache| {
             super::weight_cache::checkpoint(weights, cache, path)
         })
@@ -66,21 +102,26 @@ impl RegisteredWorkerCache {
         path: &Path,
         persist: impl FnOnce(&[&super::super::BonsaiPtq1Weight], &SharedStapledWeightCache),
     ) -> Result<SharedStapledWeightCache, InferenceError> {
+        if let Some(cache) = self.ready_weights() {
+            return Ok(cache);
+        }
         // Serialize first use so concurrent requests cannot each allocate
         // a full model. Publish only an independently root-checked result.
         // An ordinary preparation failure leaves the slot empty for retry.
-        let mut slot = self
-            .packed
+        let guard = self
+            .preparing
             .lock()
             .map_err(|_| engine_err("worker cache unavailable"))?;
-        if let Some(cache) = &*slot {
-            return Ok(cache.clone());
+        if let Some(cache) = self.ready_weights() {
+            return Ok(cache);
         }
         let weights = self.model.worker_weights(false, true);
         let (cache, rebuilt) =
             super::weight_cache::load_or_build(&weights, self.root, std::fs::File::open(path))?;
-        *slot = Some(cache.clone());
-        drop(slot);
+        self.packed
+            .set(cache.clone())
+            .map_err(|_| engine_err("duplicate worker cache publication"))?;
+        drop(guard);
         // The map is already verified. New leases need not wait for
         // serialization, fsync or publication of a disposable disk copy.
         if rebuilt {
@@ -869,6 +910,42 @@ mod tests {
     }
 
     #[test]
+    fn registered_replay_respects_execution_regime_and_pins() {
+        let model = synth_bonsai_model(false, &mut 0x57A9_1ED1);
+        let cfg = BonsaiRunConfig::default();
+        let count = model.worker_weights(false, true).len();
+        let (plan, _, root) = replay::prepare_worker(&model, &cfg).unwrap();
+        let shared = RegisteredWorkerCache::new(model, cfg.clone(), root);
+        assert!(shared.verifier(count - 1).is_err());
+        let verifier = shared.verifier(count).unwrap();
+        assert!(shared.plan.get().is_none());
+        assert_eq!(replay::model_plan(&verifier, &cfg), plan);
+        assert_eq!(shared.plan.get(), Some(&plan));
+        for alternate in [
+            BonsaiRunConfig {
+                chunk_w: 8,
+                ..cfg.clone()
+            },
+            BonsaiRunConfig {
+                decayed_ef: false,
+                ..cfg.clone()
+            },
+            BonsaiRunConfig {
+                act_bits: 8,
+                ..cfg.clone()
+            },
+        ] {
+            let expected = replay::fingerprint(shared.model(), &alternate, &root);
+            assert_ne!(expected, plan);
+            assert_eq!(replay::model_plan(&verifier, &alternate), expected);
+            assert_eq!(shared.plan.get(), Some(&plan));
+        }
+        // No map is built or waited on by a verifier-only caller.
+        let _guard = shared.preparing.lock().unwrap();
+        assert!(shared.ready_weights().is_none());
+    }
+
+    #[test]
     fn registered_worker_publishes_before_disk_checkpoint() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rows");
@@ -880,7 +957,7 @@ mod tests {
         shared
             .prepare_with(&path, |weights, checked| {
                 called = true;
-                assert!(shared.packed.try_lock().is_ok());
+                assert!(shared.preparing.try_lock().is_ok());
                 let other = shared.prepare(&path).unwrap();
                 assert!(std::sync::Arc::ptr_eq(checked, &other));
                 assert!(!path.exists());
@@ -905,7 +982,7 @@ mod tests {
         let shared = RegisteredWorkerCache::new(model, cfg, root);
         let mut a = worker(1, WorkerJournal::Create(&first));
         assert!(shared.plan.get().is_none());
-        assert!(shared.packed.lock().unwrap().is_none());
+        assert!(shared.ready_weights().is_none());
         let start = Instant::now();
         let ga = shared.generation(&mut a, &[1, 2], 65536, &path).unwrap();
         let cold = start.elapsed();
@@ -934,7 +1011,7 @@ mod tests {
         assert!(restarted
             .generation(&mut a, &[2, 1], 65536, &other)
             .is_err());
-        assert!(restarted.packed.lock().unwrap().is_none());
+        assert!(restarted.ready_weights().is_none());
         assert!(!other.exists());
         let start = Instant::now();
         let restored = restarted.generation(&mut a, &[1, 2], 65536, &path).unwrap();
@@ -946,7 +1023,7 @@ mod tests {
         wrong[0] ^= 1;
         let changed = RegisteredWorkerCache::new(fresh(), BonsaiRunConfig::default(), wrong);
         assert!(changed.prepare(&path).is_err());
-        assert!(changed.packed.lock().unwrap().is_none());
+        assert!(changed.ready_weights().is_none());
     }
 
     #[test]

@@ -42,7 +42,10 @@ pub(super) fn fingerprint(
 }
 
 pub fn model_plan(model: &StapledReplayModel<'_>, config: &BonsaiRunConfig) -> [u8; 32] {
-    fingerprint(model.model, config, &model.model_commitment())
+    match model.registered {
+        Some(owner) => owner.plan_for(config),
+        None => fingerprint(model.model, config, &model.model_commitment()),
+    }
 }
 
 /// Pack the trunk and LM head once for both restoration and future proofs.
@@ -57,6 +60,13 @@ pub(super) fn prepare_worker(
         return Err(engine_err("ambiguous projection name in worker model"));
     }
     Ok((fingerprint(model, config, &commitment), cache, commitment))
+}
+
+// Count actual replay pack calls on the invoking test thread. Parallel
+// tests and one-time model registration do not contribute to this cost.
+#[cfg(test)]
+thread_local! {
+    pub(super) static LOCAL_PACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 struct LocalProjections<'a> {
@@ -87,7 +97,10 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
         require_stapled_ptq1(weight)?;
-        // Keep only one packed matrix live on clients without a prover cache.
+        // Deliberately repack on later windows for verifier-only clients.
+        // The small disk checkpoint contains Akita rows, not packed trits.
+        // Keeping the whole trunk here would impose worker memory on buyers.
+        // Only one locally packed matrix is live at a time.
         let local;
         let packed = if let Some(cache) = self.cache {
             cache
@@ -97,6 +110,8 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
                 .as_ref()
         } else {
             local = pack_stapled_weight(weight)?;
+            #[cfg(test)]
+            LOCAL_PACKS.set(LOCAL_PACKS.get() + 1);
             &local
         };
         let projection = stapled_projection(packed, weight, x_rot, rows, self.act_bits)?;
@@ -124,17 +139,20 @@ impl BonsaiProjectionBackend for LocalProjections<'_> {
 type Restored = (BonsaiModelState, Vec<u32>, StapledStepChain);
 
 pub(super) fn rebuild(
-    model: &BonsaiGgufModel,
+    model: &StapledReplayModel<'_>,
     config: &BonsaiRunConfig,
     prompt: &[u32],
     accepted: &[u32],
 ) -> Result<Restored, InferenceError> {
+    // Only an immutable local registration can supply this map. A
+    // matching name or a caller-provided commitment alone is insufficient.
+    let cache = model.registered.and_then(|owner| owner.ready_weights());
     restore(
-        model,
+        model.model,
         config,
         prompt,
         accepted,
-        &mut LocalProjections::new(config, None),
+        &mut LocalProjections::new(config, cache.as_ref()),
     )
 }
 
