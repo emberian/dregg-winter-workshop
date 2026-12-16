@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Read only a saved private workshop run. No live RPC or signing.
+set -euo pipefail
+if [[ $# != 1 || ! -d "$1/authority" ]]; then
+    echo "usage: scripts/return-personal RUN_DIRECTORY" >&2
+    exit 2
+fi
+export DWW_PERSONAL_READ="$(cd "$1" && pwd -P)"
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 CARGO_BUILD_JOBS=2
+cargo test --locked --offline -j2 -p dreggference-sdk --test personal_continuation -- \
+    --ignored --exact inspect_personal_machine --test-threads=1 --nocapture

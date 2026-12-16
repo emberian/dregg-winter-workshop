@@ -13,3 +13,5 @@ done
 cargo test --offline --locked -j2 -p dreggference-sdk --test personal_continuation -- --ignored --exact cold_continuation --test-threads=1 --nocapture
 test -s "$DWW_PERSONAL_RUN/recovered"
 test -s "$DWW_PERSONAL_RUN/refund/recovered"
+printf 'Reopen this test machine with scripts/return-personal %q\n' "$DWW_PERSONAL_RUN"
+printf 'Inspect the refund and pending service with scripts/return-personal %q\n' "$DWW_PERSONAL_RUN/refund"

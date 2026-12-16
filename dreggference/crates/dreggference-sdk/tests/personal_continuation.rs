@@ -1,5 +1,11 @@
 //! Private workshop driver. Every invocation is a different process.
 //! Deterministic test signers, no network client or real wallet.
+#[path = "support/personal_departure.rs"]
+mod departure;
+#[path = "support/personal_finish.rs"]
+mod personal_finish;
+#[path = "support/personal_view.rs"]
+mod personal_view;
 use dreggference_sdk::spine_vault::origin::{
     self, recovery::OriginWatch, OriginPolicy, RefundRule,
 };
@@ -100,12 +106,22 @@ fn role(root: &Path, phase: &str) {
     let store = root.join("authority");
     if phase == "enroll" {
         fs::create_dir(&store).unwrap();
+        personal_finish::enroll(root);
         for i in 1..=4 {
             save(&root.join(format!("key{i}")), &key(i).public_key());
         }
         return;
     }
     let p = policy(root);
+    if let Some(name) = phase.strip_prefix("restore-") {
+        return departure::restore_cold(root, &p, name);
+    }
+    match phase {
+        "collect" => return personal_view::collect(root),
+        "record-service" => return departure::close_service(root, &p),
+        "read-closed" => return departure::read_closed(root, &p),
+        _ => {}
+    }
     let lane = p.lane;
     let order = p.order;
     let fresh = || home(&p);
@@ -116,7 +132,7 @@ fn role(root: &Path, phase: &str) {
             admission: raw[32..].try_into().unwrap(),
         };
         if phase.starts_with("settle") {
-            let winner = p.resume(&store, pin, fresh(), &key(4)).unwrap();
+            let winner = personal_finish::resume(root, &p, pin, 16);
             let outcome = p.recover_at(&store, pin, fresh(), Some(winner)).unwrap();
             save(
                 &root.join(format!("{phase}.compare")),
@@ -128,6 +144,8 @@ fn role(root: &Path, phase: &str) {
         let id = get("settle-a").try_into().unwrap();
         assert!(p.recover_at(&store, pin, fresh(), Some([0; 32])).is_err());
         let out = p.recover_at(&store, pin, fresh(), Some(id)).unwrap();
+        departure::verify(root, &p, pin, id, &out);
+        personal_view::show(root, &p, pin, id, &out);
         // Same binary and format. Debug here is a test comparator only.
         assert_eq!(format!("{out:?}").as_bytes(), get("settle-a.compare"));
         let t = Reservation::unpack(&out.confirmed.terminal).unwrap().terms;
@@ -227,6 +245,7 @@ fn role(root: &Path, phase: &str) {
     }
 
     if phase == "prepare" {
+        personal_view::prepare(root);
         let expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -260,6 +279,10 @@ fn role(root: &Path, phase: &str) {
                 nonce: order.intent_nonce(lane.scope()).unwrap(),
             };
             let (approved, t) = p.prepare(fresh(), terms, expiry - 3600, &key(1)).unwrap();
+            if name == "actual" {
+                personal_finish::issue(root, &p, &approved);
+                departure::admit(root, &p, &approved);
+            }
             save(&root.join(format!("{name}.approved")), &approved);
             save(
                 &root.join(format!("{name}.order")),
@@ -936,6 +959,10 @@ fn exercise(root: &Path, refund_only: bool) {
     run("certify");
     run("controls");
     cold_check(root, &p, pin, &terminal.data);
+    run("collect");
+    departure::lose_and_restore(root, &p, pin, "paid", None);
+    run("record-service");
+    run("read-closed");
     let receipt = p.recover(&store, pin, home(&p)).unwrap();
     assert_eq!(receipt.confirmed.account, solver.pubkey().to_bytes());
     assert_eq!(receipt.intent, t.intent_id());
@@ -989,16 +1016,34 @@ fn cold_check(root: &Path, p: &Policy, pin: Pin, terminal: &[u8]) {
         let n = f.file_name();
         if !matches!(
             n.to_str().unwrap(),
-            "authority" | "maker" | "key1" | "key2" | "key3" | "key4" | "guard" | "offline"
+            "service"
+                | "service-head"
+                | "finish"
+                | "finish-holder"
+                | "finish-head"
+                | "finish-head-revoked"
+                | "parent"
+                | "authority"
+                | "maker"
+                | "key1"
+                | "key2"
+                | "key3"
+                | "key4"
+                | "guard"
+                | "offline"
         ) {
             fs::rename(f.path(), offline.join(n)).unwrap();
         }
     }
+    let draft = departure::lose_and_restore(root, p, pin, "draft", None);
     let mut first = child(root, "settle-a");
     assert_eq!(child(root, "settle-b").wait().unwrap().code(), Some(42));
     assert_eq!(first.wait().unwrap().code(), Some(42));
     assert_eq!(get("settle-a"), get("settle-b"));
     assert_eq!(get("settle-a.compare"), get("settle-b.compare"));
+    let receipt_id = get("settle-a").try_into().unwrap();
+    departure::lose_and_restore(root, p, pin, "terminal", Some(draft));
+    departure::record(root, p, pin, receipt_id);
     let winner = store.join(hex(&get("settle-a")));
     let backup = offline.join("winner");
     fs::rename(&winner, &backup).unwrap();
@@ -1020,4 +1065,18 @@ fn cold_check(root: &Path, p: &Policy, pin: Pin, terminal: &[u8]) {
     assert_eq!(child(root, "recover").wait().unwrap().code(), Some(42));
     assert_eq!(get("recovered"), terminal);
     assert_eq!(sealed, snapshot());
+}
+
+/// Re-open an existing test machine. This entry never creates new
+/// transactions or grants, and never invokes a live signer.
+#[test]
+#[ignore = "scripts/return-personal RUN"]
+fn inspect_personal_machine() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()
+        .unwrap();
+    std::env::set_current_dir(workspace).unwrap();
+    let root = std::path::PathBuf::from(std::env::var_os("DWW_PERSONAL_READ").unwrap());
+    departure::inspect(&root, &policy(&root));
 }
