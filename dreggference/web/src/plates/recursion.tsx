@@ -1,3 +1,4 @@
+import css from "./history-rack.css?url";
 import { createMemo, createSignal, For, mergeProps, Show, untrack } from "solid-js";
 import { bytesToHex } from "../encoding";
 import { frames } from "../flows/records";
@@ -10,9 +11,9 @@ export { counter } from "./history-data";
 
 type Props = Pick<PlateProps, "progress" | "playing" | "selected" | "offset" | "seek" | "select">;
 type View = { p: Props; data: History };
-const cyan = "var(--im-cyan)", violet = "var(--im-violet)", green = "var(--im-green)", orange = "var(--im-orange)";
-const edge = "var(--im-rule)", fg = "var(--im-fg)", muted = "var(--im-muted)", pane = "var(--im-pane)";
-const inks = [cyan, violet, green, orange];
+const cyan="var(--sky)", green="var(--mint)", orange="var(--amber)", gold="var(--gold)", cream="var(--cream)";
+const inks=[cyan,"#c9abff",green,"#ffa872"];
+const two=(i:number)=>String(i).padStart(2,"0");
 const fmt = (v:number) => v.toLocaleString("en-US");
 const range = (n:number) => Array.from({length:n}, (_,i)=>i);
 const clip = (x:number) => Math.min(1,Math.max(0,x));
@@ -35,156 +36,250 @@ function currentCall(p:Props) {
   return Math.min(31,Math.floor(32*clip(p.progress/callEnd)));
 }
 
-function Calls({ p, data }: View) {
-  const { steps, tip, received, fees } = data.result;
-  const active = createMemo(() => currentCall(p));
-  const call = () => steps[active()]!;
-  const col = (i:number) => 26 + 116 * (i >> 2) + 24 * (i % 4);
-  const first = (i:number) => {
-    p.seek((i+.5) * callEnd/32);
-    p.select(callId(i));
-  };
-  const compare = () => p.selected===frameId+"/order";
+function Hardware(){
+  return <defs>
+    <linearGradient id="hr-brass" x1="0" x2=".25" y2="1">
+      <stop stop-color="#9f7041"/><stop offset=".28" stop-color="#ffedba"/>
+      <stop offset=".72" stop-color="#bf8c49"/><stop offset="1" stop-color="#fff0c6"/>
+    </linearGradient>
+    <radialGradient id="hr-well" cx=".48" cy=".4" r=".78">
+      <stop stop-color="#1e5177"/><stop offset=".84" stop-color="#0a2943"/><stop offset="1" stop-color="#041c31"/>
+    </radialGradient>
+    <linearGradient id="hr-blue" x2="0" y2="1">
+      <stop stop-color="#47a6d3"/><stop offset=".46" stop-color="#106baf"/><stop offset="1" stop-color="#064678"/>
+    </linearGradient>
+    <linearGradient id="hr-chip" x2="0" y2="1">
+      <stop stop-color="#25445b"/><stop offset="1" stop-color="#0b2033"/>
+    </linearGradient>
+    <radialGradient id="hr-live" cx=".36" cy=".24" r=".76">
+      <stop stop-color="#ffffeb"/><stop offset=".4" stop-color="#ffda6e"/><stop offset="1" stop-color="#ed641b"/>
+    </radialGradient>
+    <radialGradient id="hr-off" cx=".4" cy=".24" r=".78">
+      <stop stop-color="#548199"/><stop offset=".6" stop-color="#17374c"/><stop offset="1" stop-color="#071224"/>
+    </radialGradient>
+    <pattern id="hr-dots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="7" r=".9" fill="#bddae5" opacity=".17"/>
+    </pattern>
+    <pattern id="hr-pins" width="10" height="7" patternUnits="userSpaceOnUse">
+      <path stroke="url(#hr-brass)" stroke-width="5" d="M2 0l.1 7"/>
+    </pattern>
+  </defs>;
+}
+
+function Lamp(v:{x:number;y:number;on:boolean}){
+  return <g transform={`translate(${v.x} ${v.y})`}>
+    <circle cy="1.4" r="8.5" fill="#071c30"/>
+    <circle r="8.5" fill="url(#hr-brass)"/>
+    <circle r="6.5" class="hr-lamp" classList={{"hr-glow":v.on}} fill={v.on?"url(#hr-live)":"url(#hr-off)"}/>
+    <circle cx="-2.4" cy="-2.6" r="1.5" fill="#ffffed" opacity=".85"/>
+  </g>;
+}
+
+function Screen(v:{y:number;height:number}){
   return <>
-    <text x="18" y="26" class="im-label" fill={cyan}>01 / SEMVM</text>
-    <text x="132" y="26" class="im-title">32 calls · {fees} transfers · {received} units paid</text>
-    <rect x="493" y="16" width="9" height="9" fill={cyan}/>
-    <text x="509" y="26" class="im-sub">First</text>
-    <rect x="562" y="16" width="9" height="9" fill={violet}/>
-    <text x="578" y="26" class="im-sub">Second transfer</text>
-    <g {...target("Payment book",()=>p.select(frameId+"/book"))}>
-      <text x="817" y="26" text-anchor="end" fill={cyan}>payment.sembook</text>
-    </g>
-    <CodeRef x={890} y={21} topic="paymentBook"/>
-    <For each={frames}>{(size,index)=>{
-      const b = index(), x = 18 + 116*b;
-      return <g {...target("Issuer "+(b+1)+" frontier",()=>{p.seek((b+.99)*callEnd/8);p.select(blockId(b));})}>
-        <title>Issuer {b+1} · {fmt(size)} proof bytes in the same 616,960-byte frame</title>
-        <rect x={x} y="39" width="110" height="99" rx="4" fill={cyan} fill-opacity={(active()>>2)===b ? .083 : 0}/>
-        <path d={`M${x+3} 54v-6h18m66 0h18v6M${x+4} 113h102`} stroke={(active()>>2)===b?cyan:edge} fill="none"/>
-        <text x={x+54} y="52" text-anchor="middle" class="im-label" fill={(active()>>2)===b?cyan:muted}>Issuer {b+1}</text>
-        <text x={x+54} y="131" text-anchor="middle" class="im-label">{fmt(size)} B</text>
-      </g>;
-    }}</For>
-    <For each={steps}>{(s,index)=>{
-      const i = index(), x = col(i);
-      return <g {...target("Call "+(i+1)+" · pay "+s.a+(s.b?" and "+s.b:""),()=>first(i))}>
-        <title>Call {i+1} · {s.a}{s.b?" + "+s.b:""} units · {s.b?2:1} in fees</title>
-        <rect x={x-2} width="23" y="58" height="55" fill="transparent"/>
-        <g opacity={i<=active()?1:.44}>
-          <rect x={x} y={111-s.a} width="18" height={s.a} rx="1" fill={cyan}/>
-          <Show when={s.b}><rect x={x} y={109-s.a-s.b} width="18" height={s.b} rx="1" fill={violet}/></Show>
-        </g>
-      </g>;
-    }}</For>
-    <path d="M0 0v56h22v-56" stroke={orange} stroke-width="2" fill="none" pointer-events="none"
-      transform={`translate(${col(active())-2} 58)`}/>
-    <path d={`M${col(active())+9} 138v5H114v10`}
-      fill="none" stroke={orange} stroke-opacity=".5" pointer-events="none"/>
-    <g {...target("Open active payment command",()=>first(active()))}>
-      <rect x="18" y="153" width="213" height="80" rx="5" fill={pane} stroke={edge}/>
-      <text x="30" y="174" class="im-label" fill={orange}>CALL {active()+1} / {call().b?"pay_twice":"pay_once"}</text>
-      <text x="30" y="199" class="im-title">
-        <tspan fill={cyan}>{call().a}</tspan><tspan fill={violet}>{call().b?" + "+call().b:""}</tspan>
-        <tspan> + {call().b?2:1} fee{call().b?"s":""}</tspan>
-      </text>
-      <text x="30" y="221" class="im-sub">Debit {call().a+call().b+(call().b?2:1)} · fuel 2</text>
-    </g>
-    <g {...target("Open current account and history",()=>p.select(callId(active())))}>
-      <path d="M231 190H251M266 164H251V210H266M251 187H266" fill="none" stroke={muted}/>
-      <text x="274" y="169" class="im-sub">Payer</text>
-      <text x="444" y="169" text-anchor="end" class="im-label">{fmt(call().payer)}</text>
-      <text x="274" y="192" class="im-sub">Recipient</text>
-      <text x="444" y="192" text-anchor="end" class="im-label" fill={green}>{call().received}</text>
-      <text x="274" y="215" class="im-sub">Fees</text>
-      <text x="444" y="215" text-anchor="end" class="im-label">{call().fees}</text>
-      <path d="M456 164h10v47h-10m10-23h30m-7-5 7 5-7 5" fill="none" stroke={muted}/>
-      <text x="507" y="165" class="im-sub">Account</text>
-      <text x="507" y="184" class="im-label" fill={green}>{short(bytesToHex(call().account))}</text>
-      <text x="507" y="208" class="im-sub">H(prior endpoint, call)</text>
-      <text x="507" y="227" class="im-label" fill={violet}>{short(bytesToHex(call().history))}</text>
-      <path d="M646 180C686 180 671 195 700 195M646 222C686 222 671 195 700 195M728 195H761m-6-4 6 4-6 4" stroke={muted} fill="none"/>
-      <circle cx="714" cy="195" r="14" fill={pane} stroke={cyan}/><text x="714" y="200" text-anchor="middle" fill={cyan}>H</text>
-      <text x="772" y="174" class="im-sub">New endpoint</text>
-      <text x="772" y="199" class="im-label" fill={cyan}>{short(call().output)}</text>
-      <text x="772" y="221" class="im-sub">TurboSHAKE12</text>
-    </g>
-    <g {...target("Compare call order",()=>p.select(frameId+"/order"))}>
-      <path d="M21 248h12l10 10h10m-5-4 5 4-5 4M21 258h10l10-10h12m-5-4 5 4-5 4" fill="none" stroke={violet}/>
-      <text x="65" y="258" fill={violet}>Exchange calls 1 and 2</text>
-      <text x="266" y="258" class="im-sub">Same final balances, different endpoint</text>
-      <text x="593" y="258" class="im-label" fill={compare()?violet:fg}>{short(tip)}  →  {short(data.swapped.tip)}</text>
-    </g>
+    <rect class="hr-glass" x="13" width="934" y={v.y} height={v.height} rx="10"/>
+    <rect class="hr-etching" x="13" width="934" y={v.y} height={v.height} rx="10"/>
   </>;
 }
 
-function Handoff({ p, data }: View) {
-  const active = createMemo(() => currentCall(p)>>2);
-  const segment = () => clip((p.progress-callEnd)/(gkrStart-callEnd));
-  const x = (at:number) => 18+924*at/data.frame.length;
-  const parts = data.layout.slice(6);
-  const labels = ["Slab opening","SIMD","Keccak","Canopy","Unified","Tree 0","Tree 1","Padding"];
-  const colors = [cyan,orange,violet,green,cyan,violet,green,muted];
+function Wire(v:{path:string;time:number;ink?:string}){
+  return <g class="hr-wire">
+    <path d={v.path} stroke="#031326" stroke-width="5" transform="translate(0 1.5)"/>
+    <path d={v.path} stroke={v.ink??gold}/>
+    <path d={v.path} pathLength="100" class="hr-pulse" stroke-dasharray="7 93"
+      stroke-dashoffset={-v.time*100} opacity={v.time>0&&v.time<1?1:0}/>
+  </g>;
+}
+
+function Rail(v:{y:number;name:string;title:string;topic:string;on:boolean}){
+  return <g transform={`translate(0 ${v.y})`}>
+    <path class="hr-divider" d="M0 0H960"/>
+    <Lamp x={27} y={23} on={v.on}/>
+    <text x="46" y="28" class="hr-etch">{v.name}</text>
+    <text x="220" y="29" class="hr-title">{v.title}</text>
+    <CodeRef x={890} y={23} topic={v.topic}/>
+  </g>;
+}
+
+function Calls({p,data}:View){
+  const {steps,tip,fees,received}=data.result;
+  // Only the comparison replays the exchanged order. The proof and the
+  // inspector's 32 command objects always belong to the recorded run.
+  const compare=()=>p.selected===frameId+"/order";
+  const active=createMemo(()=>currentCall(p));
+  const source=()=>compare()&&active()<2?1-active():active();
+  const call=()=>compare()?data.swapped.steps[active()]!:steps[active()]!;
+  const tick=()=>clip(p.progress/callEnd*32-active());
+  const first=(i:number)=>{p.seek((i+.5)*callEnd/32);p.select(callId(i));};
   return <>
-    <path d="M18 277H942" stroke={edge}/>
-    <text x="18" y="301" class="im-label" fill={cyan}>02 / SHEETPAN</text>
-    <text x="150" y="301" class="im-title">Each step checks four calls and binds its predecessor</text>
-    <g {...target("Registration",()=>p.select(frameId+"/registration"))}>
-      <text x="803" y="301" text-anchor="end" fill={cyan}>Registration ↗</text>
+    <Rail y={0} name="01 / SemVM" title="Payment sequencer" topic="paymentBook" on={p.progress<callEnd}/>
+    <text x="415" y="28" class="hr-print">{fees} transfers · {received} units paid</text>
+    <g {...target("Payment book",()=>p.select(frameId+"/book"))}>
+      <text x="818" y="28" text-anchor="end" class="hr-key">payment.sembook ↗</text>
     </g>
-    <CodeRef x={890} y={296} topic="paymentStep"/>
-    <g {...target("Previous frontier",()=>p.select(active()?blockId(active()-1):frameId+"/registration"))}>
-      <rect x="18" y="319" width="182" height="60" rx="4" stroke={violet} fill={pane}/>
-      <text x="109" y="342" text-anchor="middle" class="im-label" fill={violet}>{active()?"PRIOR FRAME "+active():"GENESIS"}</text>
-      <text x="109" y="365" text-anchor="middle">{active()?fmt(frames[active()-1]!)+" B proof":"Initial account"}</text>
-    </g>
-    <path d="M200 349H249M260 349H296M388 349H450M454 349H647M830 349H940" fill="none" stroke={muted}/>
-    <g {...button(p,"Transition key",16)}>
-      <circle cx="255" cy="349" r="13" fill={pane} stroke={violet}/>
-      <path d="M249 349l4 4 8-9" stroke={violet} fill="none"/>
-      <text x="255" y="323" text-anchor="middle" class="im-sub">Pin key</text>
-    </g>
-    <For each={range(4)}>{i=>{
-      const y = 318+i*20;
-      return <g {...target("Block lane "+(i+1),()=>p.select(callId(active()*4+i)))}>
-        <path d={`M294 349Q310 349 310 ${y}H330M363 ${y}H379Q379 349 393 349`} stroke={cyan} fill="none"/>
-        <rect x="327" y={y-8} width="39" height="16" rx="2" stroke={cyan} fill={pane}/>
-        <text x="346" y={y+4} text-anchor="middle" class="im-label">{active()*4+i+1}</text>
+    <For each={frames}>{(size,index)=>{
+      const b=index(), hot=()=>active()>>2===b;
+      return <g transform={`translate(${16+116*b} 45)`}>
+        <rect x="2" width="112" y="0" height="162" rx="7" stroke={hot()?"var(--blue)":"var(--rule)"} fill={hot()?"var(--selected)":"none"}/>
+        <g {...target("Issuer "+(b+1)+" frontier",()=>{p.seek((b+.99)*callEnd/8);p.select(blockId(b));})} aria-pressed={hot()}>
+          <title>Issuer {b+1} · {fmt(size)} proof bytes in a {fmt(data.frame.length)}-byte frame</title>
+          <rect x="6" y="129" width="104" height="28" rx="4" class="hr-plate" classList={{on:hot()}}/>
+          <text x="58" y="147" text-anchor="middle" fill={hot()?cream:"var(--blue)"}>{fmt(size)} B</text>
+        </g>
+        <text x="58" y="17" text-anchor="middle" class="hr-etch">ISSUER {b+1}</text>
+        <For each={range(4)}>{j=>{
+          const i=b*4+j, s=steps[i]!, x=19+26*j;
+          return <g {...target("Call "+(i+1)+" · pay "+s.a+(s.b?" and "+s.b:""),()=>first(i))}
+            aria-pressed={i===active()} transform={`translate(${x} 0)`}>
+            <title>Call {i+1} · {s.a}{s.b?" + "+s.b:""} units · {s.b?2:1} in fees</title>
+            <rect x="-12.5" y="19" width="25" height="108" fill="transparent"/>
+            <path d="M-10 27h3m-3 11h3m-3 11h3m-3 11h3m-3 11h3m-3 11h3" stroke="var(--engrave)"/>
+            <rect x="-6" width="13" y="24" height="61" rx="5" class="hr-slot"/>
+            <g opacity={i<=active()?1:.67}>
+              <rect x="-4" y={82-s.a} width="9" height={s.a} rx="1" fill={cyan}/>
+              <Show when={s.b}><rect x="-4" y={80-s.a-s.b} width="9" height={s.b} rx="1" fill="#ff995f"/></Show>
+            </g>
+            <path d={`M-6 ${79-s.a-s.b}h13`} stroke={cream} stroke-width="2"/>
+            <path d="M0 84v12" stroke="var(--engrave)" stroke-width="2"/>
+            <Lamp x={0} y={98} on={i===active()}/>
+            <text x="0" y="121" text-anchor="middle" fill={i===active()?"var(--tangerine)":"var(--ink)"} font-weight={i===active()?800:500}>{two(i+1)}</text>
+          </g>;
+        }}</For>
       </g>;
     }}</For>
-    <g {...button(p,"SIMD word checks",400616)}>
-      <rect x="427" y="321" width="174" height="56" rx="4" stroke={cyan} fill={pane}/>
-      <text x="514" y="343" text-anchor="middle">4,096 word slots</text>
-      <text x="514" y="364" text-anchor="middle" class="im-sub">36 hash slots</text>
+    <path d="M22 226h15" stroke="#1694bb" stroke-width="6"/><path d="M160 226h15" stroke="#ee8549" stroke-width="6"/>
+    <text x="46" y="231" class="hr-print">First transfer</text><text x="184" y="231" class="hr-print">Second transfer</text>
+    <text x="937" y="231" text-anchor="end" class="hr-print">{compare()?
+      "Exchanged replay below. The proof covers the original order.":
+      "Select a call to see the debit or an issuer’s proof size to inspect its frontier."}</text>
+    <Screen y={245} height={158}/>
+    <g class="hr-board">
+      <Wire path="M200 307 C240 307 200 280 251 280" ink={cyan} time={tick()*2}/>
+      <Wire path="M200 314 C225 314 209 359 251 359" ink={cyan} time={tick()*2}/>
+      <Wire path="M444 280 H485 M444 359 H485" time={tick()*2}/>
+      <Wire path="M511 280 H627 C707 280 640 316 714 316" ink={green} time={tick()*2-1}/>
+      <Wire path="M511 359 H627 C707 359 640 322 714 322" ink="#bda2fe" time={tick()*2-1}/>
+      <Wire path="M744 319 H922" time={tick()*3-2}/>
+      <g {...target("Open active payment command",()=>first(source()))}>
+        <rect x="48" y="263" width="141" height="103" fill="url(#hr-pins)"/>
+        <rect x="32" y="270" width="168" height="89" rx="5" class="hr-chip"/>
+        <circle cx="45" cy="282" r="4" fill={orange}/>
+        <text x="59" y="290" fill={orange}>{compare()?"REPLAY":"CALL"} {two(active()+1)}</text>
+        <text x="116" y="316" text-anchor="middle" font-weight="bold">{call().b?"pay_twice":"pay_once"} {call().a}{call().b?" + "+call().b:""}</text>
+        <text x="116" y="342" text-anchor="middle" fill={cyan}>Debit {call().a+call().b+(call().b?2:1)} · fuel 2</text>
+      </g>
+      <text x="115" y="386" text-anchor="middle">1 fee per transfer</text>
+      <g {...target("Open current account and history",()=>p.select(compare()?frameId+"/order":callId(active())))}>
+        <rect x="248" y="256" width="196" height="55" rx="5" class="hr-slot"/>
+        <text x="261" y="278">Payer</text><text x="430" y="278" text-anchor="end" fill={green}>{fmt(call().payer)}</text>
+        <text x="261" y="299">Paid {call().received}</text><text x="430" y="299" text-anchor="end">Fees {call().fees}</text>
+        <rect x="248" y="331" width="196" height="56" rx="5" class="hr-slot"/>
+        <text x="261" y="352">Prior endpoint + call</text><text x="261" y="374" fill={cyan}>{short(call().input)}</text>
+        <For each={[[498,280],[498,359],[729,319]]}>{pos=><g transform={`translate(${pos.join(" ")})`}>
+          <circle r="16" class="hr-slot" stroke="none"/><circle r="14" fill="none" stroke="url(#hr-brass)" stroke-width="2"/>
+          <text y="5" text-anchor="middle" font-size="16" fill={gold}>H</text>
+        </g>}</For>
+        <text x="530" y="272" fill={green}>ACCOUNT</text><text x="530" y="302">{short(bytesToHex(call().account))}</text>
+        <text x="530" y="351" fill="#d5bfff">HISTORY</text><text x="530" y="382">{short(bytesToHex(call().history))}</text>
+        <text x="766" y="280" fill={gold}>NEW ENDPOINT</text>
+        <text x="766" y="303">{short(call().output)}</text>
+        <path d="M915 313l9 6-9 6" stroke={gold} stroke-width="2" fill="none"/>
+        <text x="766" y="353" fill={cyan}>H = TurboSHAKE12</text>
+        <text x="766" y="374">32 B · domain 31</text>
+      </g>
     </g>
-    <g {...target("Open issuer frontier",()=>p.select(blockId(active())))}>
-      <rect x="647" y="319" width="183" height="60" rx="4" stroke={green} fill={pane}/>
-      <text x="738" y="342" text-anchor="middle" class="im-label" fill={green}>NEW FRONTIER {active()+1}</text>
-      <text x="738" y="365" text-anchor="middle" class="im-sub">{(active()+1)*4} calls · {(active()+1)*64} slots</text>
+    <g {...target("Compare call order",()=>p.select(compare()?frameId:frameId+"/order"))} aria-pressed={compare()}>
+      <rect x="20" y="418" width="49" height="23" rx="11" class="hr-slot"/>
+      <circle cx={compare()?57:32} cy="429.5" r="10" fill="url(#hr-brass)"/>
+      <circle cx={compare()?57:32} cy="429.5" r="7" fill={compare()?"url(#hr-live)":"url(#hr-blue)"}/>
+      <text x="82" y="434" class="hr-key">Exchange calls 1 and 2</text>
+      <text x="291" y="434" class="hr-print">{compare()?"Final balances match. The tip changes.":"Compare the two final endpoints"}</text>
+      <text x="935" y="434" text-anchor="end">
+        <tspan fill={compare()?"var(--muted)":"var(--positive)"}>{short(tip)}</tspan> → <tspan fill={compare()?"var(--tangerine)":"var(--muted)"}>{short(data.swapped.tip)}</tspan>
+      </text>
     </g>
-    <path d="M931 343l9 6-9 6" fill="none" stroke={muted}/>
-    <text x="887" y="333" text-anchor="middle" class="im-sub">{active()===7?"Receiver":"Next step"}</text>
-    <circle cx={200+740*segment()} cy="349" r="4" fill={orange} opacity={segment()>0&&segment()<1?1:0}/>
-    <text x="18" y="411" class="im-label" fill={cyan}>FINAL FRAME</text>
-    <text x="152" y="411">{fmt(data.statement.size)} B proof in {fmt(data.frame.length)} B</text>
+  </>;
+}
+function Handoff({p,data}:View){
+  const active=createMemo(()=>currentCall(p)>>2);
+  const segment=()=>clip((p.progress-callEnd)/(gkrStart-callEnd));
+  const x=(at:number)=>25+910*at/data.frame.length;
+  const parts=data.layout.slice(6);
+  const labels=["Slab opening","SIMD","Keccak","Canopy","Unified","Tree 0","Tree 1","Padding"];
+  const colors=[cyan,orange,"#b599ff",green,cyan,"#b599ff",green,"#8a99a7"];
+  return <g transform="translate(0 456)">
+    <Rail y={0} name="02 / Sheetpan" title="Bind four calls to the previous frontier" topic="paymentStep" on={segment()>0&&segment()<1}/>
+    <g {...target("Registration",()=>p.select(frameId+"/registration"))}>
+      <text x="818" y="28" text-anchor="end" class="hr-key">Registration ↗</text>
+    </g>
+    <Screen y={46} height={152}/>
+    <g class="hr-board">
+      <Wire path="M183 120H284" time={segment()*4}/>
+      <Wire path="M393 120H455" time={segment()*4-1}/>
+      <Wire path="M630 120H686" time={segment()*4-2}/>
+      <Wire path="M839 120H921" time={segment()*4-3}/>
+      <path d="M914 115l8 5-8 5" stroke={gold} stroke-width="2" fill="none"/>
+      <g {...target("Previous frontier",()=>p.select(active()?blockId(active()-1):frameId+"/registration"))}>
+        <rect x="30" y="81" width="154" height="78" rx="6" class="hr-chip"/>
+        <text x="107" y="106" text-anchor="middle" fill={cyan}>{active()?"PRIOR FRAME "+active():"GENESIS"}</text>
+        <text x="107" y="126" text-anchor="middle">{active()?fmt(frames[active()-1]!)+" B proof":"Initial account"}</text>
+        <text x="107" y="146" text-anchor="middle">{short(active()?data.result.steps[4*active()-1]!.output:data.result.genesis)}</text>
+      </g>
+      <g {...button(p,"Transition key",16)}>
+        <circle cx="232" cy="120" r="20" class="hr-slot"/>
+        <circle cx="232" cy="120" r="16" fill="url(#hr-blue)" stroke="url(#hr-brass)" stroke-width="2"/>
+        <path d="M225 120l5 5 9-11" stroke={cream} stroke-width="2" fill="none"/>
+        <text x="232" y="88" text-anchor="middle" fill={gold}>Pin key</text>
+      </g>
+      <For each={range(4)}>{i=>{
+        const y=75+i*30, lane=()=>active()*4+i;
+        return <g {...target("Block lane "+(i+1),()=>{p.seek((lane()+.5)*callEnd/32);p.select(callId(lane()));})}>
+          <Wire path={`M277 120 C298 120 282 ${y} 316 ${y} H361 C394 ${y} 377 120 402 120`} ink={cyan} time={segment()*4-1}/>
+          <rect x="311" y={y-12} width="56" height="24" rx="5" fill={lane()===currentCall(p)?"url(#hr-blue)":"url(#hr-chip)"} stroke={cyan}/>
+          <text x="339" y={y+5} text-anchor="middle">#{two(lane()+1)}</text>
+        </g>;
+      }}</For>
+      <g {...button(p,"SIMD word checks",400616)}>
+        <rect x="466" y="76" width="152" height="88" fill="url(#hr-pins)"/>
+        <rect x="455" y="83" width="175" height="74" rx="5" class="hr-chip"/>
+        <text x="542" y="105" text-anchor="middle" fill={cyan}>SIMD + HASH</text>
+        <text x="542" y="125" text-anchor="middle">4,096 word slots</text>
+        <text x="542" y="145" text-anchor="middle">36 hash slots</text>
+      </g>
+      <g {...target("Open issuer frontier",()=>p.select(blockId(active())))}>
+        <rect x="686" y="81" width="153" height="78" rx="6" class="hr-chip"/>
+        <text x="762" y="106" text-anchor="middle" fill={green}>FRONTIER {active()+1}</text>
+        <text x="762" y="126" text-anchor="middle">{(active()+1)*4} calls · {(active()+1)*64} slots</text>
+        <text x="762" y="146" text-anchor="middle">{short(data.result.steps[active()*4+3]!.output)}</text>
+      </g>
+      <text x="886" y="104" text-anchor="middle" fill={gold}>{active()===7?"Receiver":"Next step"}</text>
+      <Show when={active()!==7}>
+        <Wire path="M879 120C903 120 901 183 865 183H109Q71 183 71 159" time={segment()*8-7} ink={green}/>
+        <path d="M66 166l5-7 5 7" stroke={green} fill="none"/>
+      </Show>
+    </g>
+    <text x="21" y="228" class="hr-etch">FINAL FRAME</text>
+    <text x="145" y="228">{fmt(data.statement.size)} B proof in {fmt(data.frame.length)} B</text>
     <g {...button(p,"Genesis endpoint",66)}>
-      <text x="490" y="411" fill={green} class="im-label">GENESIS →</text>
+      <text x="478" y="228" class="hr-key">GENESIS →</text>
     </g>
     <g {...button(p,"Final endpoint",98)}>
-      <text x="563" y="411" fill={green} class="im-label">TIP · {short(data.statement.tip)}</text>
+      <text x="575" y="228" class="hr-key">TIP · {short(data.statement.tip)}</text>
     </g>
-    <CodeRef x={890} y={407} topic="paymentProof"/>
+    <CodeRef x={890} y={223} topic="paymentProof"/>
+    <rect x="20" y="242" width="920" height="28" rx="6" class="hr-slot"/>
     <For each={parts}>{(part,index)=>{
       const i=index(), color=colors[i]!, isSelected=()=>p.selected===frameId&&p.offset>=part.start&&p.offset<part.end;
-      const at=[18,185,264,374,483,598,691,790][i]!;
-      return <g {...button(p,part.label,part.start)}>
+      const at=[23,178,265,377,490,598,696,803][i]!;
+      return <g {...button(p,part.label,part.start)} aria-pressed={isSelected()}>
         <title>{part.label} · {fmt(part.end-part.start)} B · offset {part.start}</title>
-        <rect x={x(part.start)} y="422" width={x(part.end)-x(part.start)} height="20" fill={color} fill-opacity={isSelected()?1:.6} stroke={pane}/>
-        <rect x={at} y="454" width="9" height="9" fill={color}/>
-        <text x={at+16} y="463" fill={isSelected()?color:fg}>{labels[i]}</text>
+        <rect x={x(part.start)} y="247" width={x(part.end)-x(part.start)} height="18" fill={color} fill-opacity={isSelected()?1:.72} stroke="#071d32"/>
+        <rect x={at-2} y="280" width={i===0?133:82} height="27" fill="transparent"/>
+        <circle cx={at+8} cy="293" r="7" fill={color} stroke="#15354c" stroke-width="2"/>
+        <text x={at+23} y="298" fill={isSelected()?"var(--blue)":"var(--ink)"} font-weight={isSelected()?750:500}>{labels[i]}</text>
       </g>;
     }}</For>
-  </>;
+  </g>;
 }
 
 function sliderKey(e:KeyboardEvent, i:number, length:number, stride:number, choose:(j:number)=>void) {
@@ -197,11 +292,11 @@ function sliderKey(e:KeyboardEvent, i:number, length:number, stride:number, choo
 // Static paths group adjacent SVG marks by ink and intensity. The cursor can
 // travel all 1,236 elements without rebuilding a DOM node per field per tick.
 function Permutation({ p, data }:View) {
-  const width=8.4, x0=65, y0=572, height=14, total=rows*columns;
+  const width=8.4, x0=65, y0=139, height=16, total=rows*columns;
   const [hover, setHover] = createSignal<number>();
   const n = createMemo(()=>{
     const at = Math.floor((p.offset-firstField)/fieldBytes);
-    if(hover()!==undefined) return hover()!;
+    if(!p.playing && hover()!==undefined) return hover()!;
     if(!p.playing && p.selected===frameId && at>=0 && at<total) return at;
     return Math.min(total-1, Math.floor(total*clip((p.progress-gkrStart)/(treeStart-gkrStart))));
   });
@@ -223,48 +318,50 @@ function Permutation({ p, data }:View) {
     const j=i%columns, x=(x0+j*width).toFixed(1), y=y0+Math.floor(i/columns)*height;
     const color=groups.findIndex(g=>j<g.start+g.count);
     const bin=color*8+(data.frame[fieldAt(i)]!>>5);
-    bins[bin]+=`M${x} ${y}h7.3v12h-7.3Z`;
+    bins[bin]+=`M${x} ${y}h4.5q1.2 0 1.2 1.5v9q0 1.5-1.2 1.5h-4.5q-1.2 0-1.2-1.5v-9q0-1.5 1.2-1.5Z`;
   }
-  return <>
-    <path d="M18 482H942" stroke={edge}/>
-    <text x="18" y="507" class="im-label" fill={violet}>03 / KECCAK GKR</text>
-    <text x="177" y="507" class="im-title">From output to input, one round at a time</text>
-    <text x="810" y="507" text-anchor="end" class="im-sub">16,384 permutation slots</text>
-    <CodeRef x={890} y={502} topic="paymentGkr"/>
-    <text x="18" y="531" class="im-sub">χ(a, b, c) = a + (1 + b)c</text>
-    <text x="261" y="531" class="im-sub">16 instances per pack</text>
-    <text x="491" y="531" class="im-sub">1,024 packs → 1 evaluation</text>
-    <text x="735" y="531" class="im-sub">2,048 positions → 3 values</text>
-    <For each={groups}>{(g,i)=>{
-      const x=x0+width*g.start, color=inks[i()];
-      return <g {...target(g.label+" group",()=>inspect(row()*columns+g.start))}>
-        <title>{g.detail}</title>
-        <path d={`M${x} 566v-4h${width*g.count-2}v4`} fill="none" stroke={color}/>
-        <text x={g.start===100?941:x+4} y="556" text-anchor={g.start===100?"end":"start"} fill={color} class="im-label">
-          {[ "PRODUCT · 47 coefficients","PACKS · 10 × 2","POSITIONS · 11 × 3","T₀₁₂" ][i()]}
-        </text>
-      </g>;
-    }}</For>
-    <For each={range(rows)}>{i=><text x="18" y={y0+height*i+10} class="im-label" fill={row()===i?fg:muted}>RC {23-i}</text>}</For>
-    <For each={bins}>{(d,i)=><path d={d} fill={inks[i()>>3]} fill-opacity={.25+(i()%8)/10}/>}</For>
-    <rect x={x0-2} y={y0+row()*height-1} width={width*columns+3} height="14" stroke={fg} stroke-opacity=".6" fill="none"/>
-    <rect x={x0+col()*width-1} y={y0+row()*height-1} width={width+1} height="14" stroke={fg} stroke-width="2" fill="none"/>
-    <rect x={x0} y={y0} width={width*columns} height={height*rows} fill="transparent" cursor="crosshair"
-      tabindex="0" role="slider" aria-label="Keccak field" aria-valuemin="0" aria-valuemax={total-1} aria-valuenow={n()}
-      aria-valuetext={`Round ${23-row()} · ${group().label} ${col()-group().start}`}
-      onPointerMove={e=>setHover(hit(e))} onPointerLeave={()=>setHover(undefined)}
-      onClick={e=>inspect(hit(e))} onKeyDown={e=>sliderKey(e,n(),total,columns,inspect)}/>
-    <g {...target("Inspect focused field",()=>inspect(n()))}>
-      <text x="18" y="763" class="im-label" fill={fg}>RC {23-row()} · {group().label} {col()-group().start} · @{fieldAt(n())}</text>
-      <text x="309" y="763" class="im-label" fill={cyan}>{bytesToHex(data.frame.subarray(fieldAt(n()),fieldAt(n()+1)))}</text>
+  return <g transform="translate(0 774)">
+    <Rail y={0} name="03 / KECCAK GKR" title="Reduce the output claim back to the input" topic="paymentGkr"
+      on={p.progress>=gkrStart&&p.progress<treeStart}/>
+    <text x="816" y="28" class="hr-print" text-anchor="end">16,384 permutation slots</text>
+    <text x="24" y="62">χ(a, b, c) = a + (1 + b)c</text>
+    <text x="253" y="62">16 instances per pack</text>
+    <text x="468" y="62">1,024 packs → 1 evaluation</text>
+    <text x="720" y="62">2,048 positions → 3 values</text>
+    <Screen y={80} height={304}/>
+    <g class="hr-board">
+      <For each={groups}>{(g,i)=>{
+        const x=x0+width*g.start, color=inks[i()];
+        return <g {...target(g.label+" group",()=>inspect(row()*columns+g.start))}>
+          <title>{g.detail}</title>
+          <path d={`M${x} 130q0-7 7-7h${width*g.count-17}q7 0 7 7`} fill="none" stroke={color} stroke-width="1.6"/>
+          <text x={g.start===100?931:x+4} y="111" text-anchor={g.start===100?"end":"start"} fill={color}>
+            {["PRODUCT · 47 coefficients","PACKS · 10 × 2","POSITIONS · 11 × 3","T₀₁₂"][i()]}
+          </text>
+        </g>;
+      }}</For>
+      <For each={range(rows)}>{i=><text x="21" y={y0+height*i+11} fill={row()===i?orange:"#b9ccda"}>RC {23-i}</text>}</For>
+      <rect x={x0-4} y={y0-5} width={width*columns+6} height={height*rows+6} rx="4" class="hr-slot"/>
+      <For each={bins}>{(d,i)=><path d={d} fill={inks[i()>>3]} fill-opacity={.17+(i()%8)*.118}/>}</For>
+      <rect x={x0-3} y={y0+row()*height-2} width={width*columns+3} height="16" rx="3" stroke={cream} fill="none"/>
+      <rect x={x0+col()*width-1.7} y={y0+row()*height-1} width={width} height="14" stroke={orange} stroke-width="2" fill="none"/>
+      <rect x={x0} y={y0} width={width*columns} height={height*rows} fill="transparent" cursor="crosshair"
+        tabindex="0" role="slider" aria-label="Keccak field" aria-valuemin="0" aria-valuemax={total-1} aria-valuenow={n()}
+        aria-valuetext={`Round ${23-row()} · ${group().label} ${col()-group().start}`}
+        onPointerMove={e=>setHover(hit(e))} onPointerLeave={()=>setHover(undefined)}
+        onClick={e=>inspect(hit(e))} onKeyDown={e=>sliderKey(e,n(),total,columns,inspect)}/>
+      <g {...target("Inspect focused field",()=>inspect(n()))}>
+        <text x="25" y="364" fill={orange}>RC {23-row()} · {group().label} {col()-group().start} · @{fieldAt(n())}</text>
+        <text x="304" y="364" fill={cyan}>{bytesToHex(data.frame.subarray(fieldAt(n()),fieldAt(n()+1)))}</text>
+      </g>
     </g>
-    <text x="18" y="786" class="im-sub">Each cell shades the first byte of one 40-byte field value. Select a cell or use the arrow keys to inspect it.</text>
-  </>;
+    <text x="21" y="411" class="hr-print">Brightness encodes the first byte of each 40-byte field. Select a cell or use the arrow keys to inspect it.</text>
+  </g>;
 }
 
 function Canopy({ p, data, tree }:View & {tree:number}) {
   const { offset, root, levels } = data.statement.canopies[tree]!;
-  const ink = tree? violet : cyan, x0=20+472*tree, w=446, bottom=956, dy=11;
+  const ink = tree? green : cyan, x0=27+470*tree, w=436, bottom=271, dy=20;
   const x = (level:number, i:number) => x0+w*(i+.5)/(256 >> level);
   const y = (level:number) => bottom-dy*level;
   const [hover,setHover]=createSignal<number>();
@@ -279,38 +376,46 @@ function Canopy({ p, data, tree }:View & {tree:number}) {
     return 0;
   });
   const depth=()=>Math.round(8*clip((p.progress-treeStart)/(1-treeStart)));
-  const path=(level:number,i:number)=>`M${x(level,i)} ${y(level)}V${y(level)-dy/2}H${x(level+1,i>>1)}V${y(level+1)}`;
+  const path=(level:number,i:number)=>`M${x(level,i)} ${y(level)}C${x(level,i)} ${y(level)-dy*.8} ${x(level+1,i>>1)} ${y(level)-dy*.2} ${x(level+1,i>>1)} ${y(level+1)}`;
   const choose = (i:number) => { setHover(undefined); p.seek(1); p.select(frameId,offset+48*i); };
   const hit=(e:MouseEvent & {currentTarget:SVGRectElement})=>{
     const box=e.currentTarget.getBoundingClientRect();
     return Math.min(255,Math.floor(256*clip((e.clientX-box.left)/box.width)));
   };
-  const focus = () => Math.min(8, Math.max(0, depth()));
-  return <>
+  const focus = createMemo(() => {
+    if(p.selected===frameId && p.offset>=offset && p.offset<offset+256*48) return 0;
+    const level=levels.findIndex((_,i)=>p.selected===treeId(tree,i));
+    return level<0?depth():level;
+  });
+  return <g class="hr-board">
     <g {...button(p,"Tree "+tree+" commitment",roots[tree]!)}>
-      <text x={x0} y="854" class="im-label" fill={ink}>TREE {tree} · HEIGHT {tree?15:19}</text>
-      <text x={x0+w} text-anchor="end" y="854" class="im-label">{short(root)}</text>
+      <text x={x0} y="80" fill={ink}>TREE {tree} · HEIGHT {data.statement.canopies[tree]!.height}</text>
+      <text x={x0+w} text-anchor="end" y="80">ROOT ✓ {short(root)}</text>
     </g>
     <For each={range(8)}>{level=>
-      <path d={range(256>>level).map(i=>path(level,i)).join("")} stroke={ink} stroke-opacity={depth()>level ? .72 : .25}
-        fill="none" stroke-width={level<2 ? .55 : 1.15}/>
+      <path d={range(256>>level).map(i=>path(level,i)).join("")} stroke={ink} stroke-opacity={depth()>level ? .95 : .48}
+        fill="none" stroke-width={level<2 ? .75 : level<5 ? 1.5 : 2.5}/>
     }</For>
-    <path d={range(8).map(l=>path(l,pick()>>l)).join("")} fill="none" stroke={orange} stroke-width="1.8"/>
+    <path d={range(8).map(l=>path(l,pick()>>l)).join("")} fill="none" stroke={orange} stroke-width="2.4"/>
     <For each={levels}>{(bytes,index)=>{
       const level=index(), node=()=>pick()>>level;
       return <g {...target("Tree "+tree+" level "+level,()=>p.select(treeId(tree,level),node()*48))}>
         <title>{bytes.length/48} nodes · {short(bytesToHex(bytes.subarray(48*node(),48*(node()+1))))}</title>
-        <circle cx={x(level,node())} cy={y(level)} r={level===focus()?4:2.3} fill={orange}/>
+        <circle cx={x(level,node())} cy={y(level)} r="9" fill="transparent"/>
+        <circle cx={x(level,node())} cy={y(level)} r={level===focus()?7:4.5}
+          stroke="#11253a" fill={level===focus()?"url(#hr-live)":"url(#hr-brass)"}/>
       </g>;
     }}</For>
-    <rect x={x0} y={bottom-5} width={w} height="26" fill="transparent" cursor="crosshair"
+    <rect x={x0} y={bottom+4} width={w} height="38" fill="transparent" cursor="crosshair"
       tabindex="0" role="slider" aria-label={"Tree "+tree+" canopy node"} aria-valuemin="0" aria-valuemax="255" aria-valuenow={pick()}
       onPointerMove={e=>setHover(hit(e))} onPointerLeave={()=>setHover(undefined)}
       onClick={e=>choose(hit(e))} onKeyDown={e=>sliderKey(e,pick(),256,16,choose)}/>
-    <text x={x0} y="979" pointer-events="none" class="im-label" fill={ink}>
-      NODE {pick()} · @{offset+48*pick()} · {short(bytesToHex(levels[0]!.subarray(pick()*48,(pick()+1)*48)))}
-    </text>
-  </>;
+    <g pointer-events="none">
+      <path d={`M${x0} 284h${w}`} stroke={ink} stroke-dasharray="1 3" stroke-width="5"/>
+      <path d={`M${x(0,pick())} 277l6 11h-12z`} fill={orange}/>
+      <text x={x0} y="309" fill={ink}>NODE {pick()} · @{offset+48*pick()} · {short(bytesToHex(levels[0]!.subarray(pick()*48,(pick()+1)*48)))}</text>
+    </g>
+  </g>;
 }
 
 export function Recursion(props:Props) {
@@ -320,19 +425,24 @@ export function Recursion(props:Props) {
   const view = mergeProps(props, {
     get selected(){ return !props.playing && selection().at===props.progress ? selection().id : ""; },
   });
-  return <Show when={historyData()} fallback={<p>Reading the SemVM book and SSP1 frame…</p>}>{data=>
-    <svg class="im-art" viewBox="0 0 960 1040" width="100%" fill={fg} aria-label="Recursive Sheetpan payment history">
+  return <Show when={historyData()} fallback={<p>Reading the SemVM book and SSP1 frame…</p>}>{data=><>
+    <link rel="stylesheet" href={css}/>
+    <svg class="im-art history-rack" viewBox="0 0 960 1612" width="100%" role="group" aria-label="Recursive Sheetpan payment history">
+      <Hardware/>
       <Calls p={view} data={data()}/>
       <Handoff p={view} data={data()}/>
       <Permutation p={view} data={data()}/>
-      <path d="M18 802H942" stroke={edge}/>
-      <text x="18" y="827" class="im-label" fill={green}>04 / OPENING</text>
-      <text x="152" y="827" class="im-title">Recompute both Merkle roots</text>
-      <text x="942" y="827" text-anchor="end" class="im-sub">Each canopy folds 256 digests through eight levels</text>
-      <Canopy p={view} data={data()} tree={0}/>
-      <Canopy p={view} data={data()} tree={1}/>
-      <path d="M18 993H942" stroke={edge}/>
-      <text x="18" y="1019" class="im-sub">Browser checks the frame fingerprint, endpoints and canopies. Native Sheetpan verified the recursive proof in 20 ms after setup.</text>
+      <g transform="translate(0 1204)">
+        <Rail y={0} name="04 / OPENING" title="Recompute both Merkle roots" topic="recurrence" on={view.progress>=treeStart}/>
+        <text x="818" y="28" text-anchor="end" class="hr-print">256 digests → 8 levels → 1 root per tree</text>
+        <Screen y={46} height={280}/>
+        <path d="M480 59V311" stroke="#7090ab"/>
+        <Canopy p={view} data={data()} tree={0}/>
+        <Canopy p={view} data={data()} tree={1}/>
+        <text x="21" y="352" class="hr-print">Each parent hashes two 48-byte children, tree number, level and position. Pick a node, then follow the gold contacts.</text>
+        <path class="hr-divider" d="M0 368H960"/>
+        <text x="21" y="393" class="hr-print">Browser checks the frame fingerprint, endpoints and both roots. Native Sheetpan verified the recorded proof in 20 ms after setup.</text>
+      </g>
     </svg>
-  }</Show>;
+  </>}</Show>;
 }
