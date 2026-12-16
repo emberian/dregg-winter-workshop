@@ -97,11 +97,33 @@ struct Order {
     sketches: PathBuf,
     tag: Option<String>,
 }
+// A private checkpoint remembers an observed wallet terminal. It grants
+// nothing on its own. Require the same first spend on the ordered ledger.
+fn settled_pin(dir: &Path, terminal: &[u8]) -> Result<[u8; 32]> {
+    Ok(dreggference_wire::receipt::sha256(&[
+        b"private-order/settled/v1",
+        terminal,
+        &exact::<72>(&dir.join("pin"))?,
+        &fs::read(dir.join("state"))?,
+        &exact::<108>(&dir.join("buyer/authorized"))?,
+    ]))
+}
+fn retain(dir: &Path, name: &str, data: &[u8]) -> Result<()> {
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist_noclobber(dir.join(name))?;
+    File::open(dir)?.sync_all()?;
+    Ok(())
+}
+
 struct Lease {
     dir: PathBuf,
     worker: u8,
     ticks: u8,
     leaf: [u8; 32],
+    evidence: PathBuf,
+    settled: bool,
 }
 impl Order {
     fn command(&self, bin: &Path) -> Command {
@@ -136,6 +158,22 @@ impl Order {
         cmd
     }
 
+    fn roster(&self) -> Result<Option<[u8; 32]>> {
+        let Some(path) = env::var_os("DREGG_TENDER_DIR") else {
+            return Ok(None);
+        };
+        let dir = PathBuf::from(path);
+        private(&dir)?;
+        if !dir.is_absolute() {
+            return Err("absolute signer directory required".into());
+        }
+        Ok(Some(dreggference_wire::receipt::sha256(&[
+            b"private-order/roster/v1",
+            &exact::<89>(&dir.join("43.pin"))?,
+            &exact::<89>(&dir.join("45.pin"))?,
+        ])))
+    }
+
     fn start(&self, prior: Option<&Lease>) -> Result<Lease> {
         let dir = self.root.join(if prior.is_some() {
             "replacement"
@@ -149,6 +187,9 @@ impl Order {
                 return Err("missing lease in completed order".into());
             }
             create(&dir)?;
+            if let Some(roster) = self.roster()? {
+                retain(&dir, "roster.pin", &roster)?;
+            }
             let mut cmd = self.command(&self.controller);
             cmd.current_dir(&dir).env("DREGG_EXIT_PIN", dir.join("pin"));
             if let Some(p) = prior {
@@ -159,19 +200,42 @@ impl Order {
                 cmd.arg("managed");
             }
             let status = cmd.bounded(0)?.status;
-            if !status.success() {
+            if !status.success() && !dir.join("buyer/result.bin").try_exists()? {
                 return Err(
                     format!("lease stopped ({status}); retaining {}", dir.display()).into(),
                 );
             }
         }
         private(&dir)?;
+        let roster = dir.join("roster.pin");
+        let saved = if roster.try_exists()? {
+            Some(exact::<32>(&roster)?)
+        } else {
+            None
+        };
+        if saved != self.roster()? {
+            return Err("operator roster changed".into());
+        }
         if !dir.join("state").try_exists()? {
-            return Err(format!(
-                "no confirmed lease checkpoint in {}, refusing another debit",
-                dir.display()
-            )
-            .into());
+            // The controller may have died after publication, on either
+            // side of voucher delivery. Never turn an answer alone into pay.
+            let buyer = dir.join("buyer");
+            if !buyer.join("authorized").try_exists()?
+                || !buyer.join("result.bin").try_exists()?
+                || !self
+                    .command(&self.controller)
+                    .current_dir(&dir)
+                    .arg("reconcile-final")
+                    .bounded(0)?
+                    .status
+                    .success()
+            {
+                return Err(format!(
+                    "no confirmed lease checkpoint in {}, refusing another debit",
+                    dir.display()
+                )
+                .into());
+            }
         }
         let mut record = File::open(dir.join("state"))?;
         let mut state = [0; 34];
@@ -189,27 +253,51 @@ impl Order {
         let (worker, ticks) = (state[0], state[1]);
         let leaf = state[2..].try_into()?;
         let pin = exact::<72>(&dir.join("pin"))?;
-        let permit = exact::<33>(&dir.join("worker/credit"))?;
         let base = prior.map_or(0, |p| p.ticks);
         if !matches!(worker, 43 | 45)
             || (prior.is_none() && worker != 43)
             || !(1..=4).contains(&ticks)
             || base + ticks > 4
-            || (prior.is_some() && base + ticks != 4)
             || pin[64..] != (u64::from(ticks) * 2).to_le_bytes()
-            || pin[..32] != exact::<32>(&dir.join("worker/claim.pin"))?
-            || permit[..32] != state[2..]
-            || permit[32] != base + ticks
-            || exact::<108>(&dir.join("buyer/authorized"))?
-                != exact::<108>(&dir.join("worker/earned"))?
         {
-            return Err("lease and durable payment records disagree".into());
+            return Err("unexpected lease state".into());
+        }
+        let settled = dir.join("settled.pin").try_exists()?;
+        let evidence = if dir.join("buyer/claim.pin").try_exists()? {
+            dir.join("buyer")
+        } else {
+            dir.join("worker")
+        };
+        if pin[..32] != exact::<32>(&evidence.join("claim.pin"))? {
+            return Err("wrong funding pin".into());
+        }
+        if settled {
+            let ledger = LocalMarket::open(&self.root.join("market"))?;
+            let terminal = ledger
+                .first_spend(pin[32..64].try_into()?)?
+                .ok_or("missing accepted withdrawal")?;
+            if settled_pin(&dir, &terminal)? != exact::<32>(&dir.join("settled.pin"))? {
+                return Err("withdrawal differs from retained terminal".into());
+            }
+        } else {
+            let permit = exact::<33>(&dir.join("worker/credit"))?;
+            if permit[..32] != state[2..]
+                || (permit[32] != ticks
+                    && !(prior.is_some()
+                        && permit[32] == 4
+                        && base + ticks == 4
+                        && evidence == dir.join("worker")))
+                || exact::<108>(&dir.join("buyer/authorized"))?
+                    != exact::<108>(&dir.join("worker/earned"))?
+            {
+                return Err("lease and durable payment records disagree".into());
+            }
         }
         if let Some(p) = prior {
             let status = self
                 .command(&self.controller)
                 .arg("audit")
-                .arg(dir.join("worker"))
+                .arg(&evidence)
                 .env("DREGG_PREFIX_JOB", p.dir.join("buyer"))
                 .stdin(File::open(p.dir.join("pin"))?)
                 .bounded(0)?
@@ -223,10 +311,15 @@ impl Order {
             worker,
             ticks,
             leaf,
+            evidence,
+            settled,
         })
     }
 
     fn settle(&self, lease: &Lease) -> Result<()> {
+        if lease.settled {
+            return Ok(());
+        }
         // The wallet recovers an existing terminal by nullifier after a lost
         // acknowledgement. Never issue a fresh channel to repair an exit.
         let pin = exact::<72>(&lease.dir.join("pin"))?;
@@ -256,17 +349,18 @@ impl Order {
                 .stdin(File::open(lease.dir.join("pin"))?)
                 .bounded(32)
         };
-        let mut output = withdraw()?;
+        let mut reply = withdraw();
         let market = self.root.join("market");
         let nf = pin[32..64].try_into()?;
-        if (!output.status.success() || output.stdout.len() != 32)
+        if !matches!(&reply, Ok(out) if out.status.success() && out.stdout.len()==32)
             && LocalMarket::open(&market)?.first_spend(nf)?.is_some()
         {
             // The ledger advanced despite a lost wallet reply. Drop the
             // market lock before asking the wallet to recover that spend.
             eprintln!("recovering committed withdrawal");
-            output = withdraw()?;
+            reply = withdraw();
         }
+        let output = reply?;
         if !output.status.success() || output.stdout.len() != 32 {
             return Err("withdrawal unconfirmed; retry this order".into());
         }
@@ -279,7 +373,11 @@ impl Order {
         {
             return Err("withdrawal is outside ordered history".into());
         }
-        Ok(())
+        retain(
+            &lease.dir,
+            "settled.pin",
+            &settled_pin(&lease.dir, &output.stdout)?,
+        )
     }
 
     fn complete(&self) -> Result<()> {
@@ -289,15 +387,22 @@ impl Order {
         let second = if first.ticks < 4 {
             let next = self.start(Some(&first))?;
             self.settle(&next)?;
+            if first.ticks + next.ticks != 4 {
+                return Err(format!(
+                    "replacement interrupted; settled {} groups, no third lease",
+                    first.ticks + next.ticks
+                )
+                .into());
+            }
             payments.push((next.worker, next.ticks * 2));
             Some(next)
         } else {
             None
         };
         let mut balance = self.command(&self.controller);
-        balance.arg("balance").arg(first.dir.join("worker"));
+        balance.arg("balance").arg(&first.evidence);
         if let Some(next) = &second {
-            balance.arg(next.dir.join("worker"));
+            balance.arg(&next.evidence);
         }
         if !balance.bounded(0)?.status.success() {
             return Err("settled balances disagree".into());
@@ -375,7 +480,8 @@ pub(super) fn run(args: &[String]) -> Result<()> {
     if !order.model.is_file() || !order.sketches.is_dir() {
         return Err("missing local model or sketches".into());
     }
-    if !order.root.try_exists()? {
+    let new_order = !order.root.try_exists()?;
+    if new_order {
         create(&order.root)?;
     }
     private(&order.root)?;
@@ -385,6 +491,9 @@ pub(super) fn run(args: &[String]) -> Result<()> {
         .map_err(|_| "another process owns this order")?;
     let request = order.root.join("request.bin");
     let fresh = !order.root.join("initial").try_exists()?;
+    if fresh && !new_order && input.is_none() && !request.try_exists()? {
+        return Err("existing directory has no saved request; supply explicit input".into());
+    }
     if fresh {
         for entry in fs::read_dir(&order.root)? {
             if entry?.path() != request {

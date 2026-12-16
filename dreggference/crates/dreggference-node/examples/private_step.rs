@@ -592,9 +592,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(Purchase::open)
         .transpose()?;
     let funded = purchase.is_some();
-    let seed = [purchase.as_ref().map_or(46, |p| p.operator); 57];
-    fs::write(&key, seed)?;
-    let sk = Ed448SigningKey::from_seed(seed);
+    let (ed_pin, pq_pin) = if let Some(path) = env::var_os("DPW_ORDER_PIN") {
+        if !funded {
+            return Err("operator pin requires funded session".into());
+        }
+        let pin: [u8; 89] = fs::read(path)?
+            .try_into()
+            .map_err(|_| "expected Ed448 and ML-DSA pin")?;
+        (pin[..57].try_into()?, pin[57..].try_into()?)
+    } else {
+        let seed = [purchase.as_ref().map_or(46, |p| p.operator); 57];
+        if !funded {
+            fs::write(&key, seed)?;
+        }
+        let sk = Ed448SigningKey::from_seed(seed);
+        (
+            sk.verifying_key().0,
+            ReceiptPqKey::from_ed448(&sk).pk_hash(),
+        )
+    };
     if funded {
         assert!(matches!(
             purchase.as_ref().unwrap().mode.as_str(),
@@ -642,7 +658,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         packed_rows,
         params: cfg_run.stream_params(),
         crs_seed: cfg_run.crs_seed,
-        expected_mldsa44_pk_hash: Some(ReceiptPqKey::from_ed448(&sk).pk_hash()),
+        expected_mldsa44_pk_hash: Some(pq_pin),
         qauth: Some(DpwPackedQAuthConfig {
             channel: purchase
                 .as_ref()
@@ -762,7 +778,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         };
         (Some(worker), addr)
     };
-    let mut c = DpwPackedGpuClient::connect_pinned(&addr, sk.verifying_key().0, cfg)?;
+    let mut c = DpwPackedGpuClient::connect_pinned(&addr, ed_pin, cfg)?;
     if let Some(session) = session {
         let ack = c.attach_tab_payer(
             DpwPackedTabPayer::new(session, 100)?,
@@ -843,7 +859,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = run.client.as_mut().unwrap();
         if let Some(p) = &run.purchase {
             assert!(c.tab_payer().is_none());
-            if p.mode == "managed" && run.disconnected && result.is_err() {
+            if p.pay_after_delivery() && run.disconnected && result.is_err() {
                 let stats = c.stats();
                 assert_eq!(stats.verified_receipts, run.remote_calls as u64);
                 assert_eq!(stats.packed_queries, stats.verified_receipts + 1);

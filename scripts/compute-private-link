@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Trusted private workshop transport for a single signed suffix.
+
+The operator listens on a private Unix socket. The buyer adapter connects
+over a preconfigured private stream, with no public network discovery.
+The operator selects its own paths and model. No shell commands cross.
+"""
+import os
+from pathlib import Path
+import select
+import socket
+import sys
+
+
+def require(test, reason):
+    if not test:
+        raise RuntimeError(reason)
+
+
+def serve(endpoint, state, journal):
+    with socket.socket(socket.AF_UNIX) as listener:
+        listener.bind(str(endpoint))
+        listener.listen(1)
+        listener.settimeout(180)
+        peer, _ = listener.accept()
+    with peer:
+        peer.settimeout(10)
+        wire = bytearray()
+        while len(wire) < 41:
+            part = peer.recv(41 - len(wire))
+            require(part, "short activation")
+            wire.extend(part)
+        leaf = bytes(wire[8:40])
+        ticks = wire[40]
+        require(wire[:8] == b"DRGACT01" and 1 <= ticks <= 3, "expected suffix")
+        # Only the operator's signer can create this directory in the
+        # workshop trust model. Credit is advanced by the signer alone.
+        held = state / leaf.hex()
+        require((held / "ticks").read_bytes() == bytes([ticks]), "wrong reservation")
+        require((held / "credit").read_bytes() == leaf + b"\0", "expected fresh credit")
+        peer.setblocking(True)
+        os.dup2(peer.fileno(), 0)
+        exe = os.environ["DPW_REAL_WORKER"]
+        os.execv(exe, [exe, "--private-socket", "--mode", "stream", "--model-id", "1",
+                       "--threads", "2", "--model", os.environ["DREGG_BONSAI_2B_GGUF"],
+                       "--key-file", str(state / "key"), "--pool5-window", str(held / "credit"),
+                       "--pool5-admissions", str(journal), "--pool5-base", str(96 - 24 * ticks),
+                       "--pool5-ticks", str(ticks), "--verbose"])
+
+
+def bridge():
+    def field(flag):
+        require(sys.argv.count(flag) == 1, "missing or duplicate " + flag)
+        return sys.argv[sys.argv.index(flag) + 1]
+    require(field("--host") == "127.0.0.1" and field("--port") == "0", "loopback only")
+    require("--key-file" not in sys.argv, "unexpected key")
+    credit = Path(field("--pool5-window")).read_bytes()
+    ticks = int(field("--pool5-ticks"))
+    require(len(credit) == 33 and credit[-1] == 0 and 1 <= ticks <= 3
+            and int(field("--pool5-base")) == 96 - ticks * 24, "bad suffix")
+    endpoint = Path(os.environ["DREGG_TENDER_DIR_REMOTE"])
+    port = Path(field("--port-file"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(180)
+        with port.open("x") as f:
+            print(listener.getsockname()[1], file=f)
+        local, _ = listener.accept()
+    with local, socket.socket(socket.AF_UNIX) as remote:
+        local.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        local.settimeout(90)
+        remote.settimeout(90)
+        remote.connect(str(endpoint))
+        remote.sendall(b"DRGACT01" + credit[:32] + bytes([ticks]))
+        while True:
+            ready, _, _ = select.select([local, remote], [], [], 90)
+            require(ready, "private stream idle")
+            for src in ready:
+                buf = src.recv(65536)
+                if not buf:
+                    return
+                (remote if src is local else local).sendall(buf)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    if sys.argv[1:2] == ["serve"] and len(sys.argv) == 5:
+        serve(*map(Path, sys.argv[2:]))
+    else:
+        bridge()

@@ -1,11 +1,14 @@
 //! Two fixture operators bid using the same keys pinned for DPW receipts.
 use super::*;
+#[path = "tender/peer.rs"]
+mod peer;
 use dreggference_node::{paid_service::REGISTERED, receipt_pq::ReceiptPqKey};
 use dreggference_sdk::provider_market::{
     BuyerPolicy, Market, Offer, Plan, Request, Reservation, SignedOffer, WorkerPin,
     RESERVATION_DOMAIN,
 };
 use dreggference_wire::receipt::sha256;
+pub(super) use peer::{credit, pin, signer};
 
 type Word = [u8; 32];
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -14,14 +17,43 @@ const NOW: u64 = 450;
 pub(super) struct Tender {
     nonce: Word,
     request: Request,
-    pins: [WorkerPin; 2],
+    roster: Roster,
     bids: [SignedOffer; 2],
     plan: Plan,
     winner: usize,
 }
 
-fn key(i: usize) -> ReceiptPqKey {
+fn fixture_key(i: usize) -> ReceiptPqKey {
     ReceiptPqKey::from_classical_seed(&[46 + i as u8; 57])
+}
+
+struct Roster {
+    pins: [WorkerPin; 2],
+    peers: Option<peer::Peers>,
+}
+
+impl Roster {
+    fn load() -> Result<Self> {
+        let peers = peer::Peers::load()?;
+        let pins = [0, 1].map(|i| WorkerPin {
+            key_hash: match &peers {
+                Some(p) => p.key_hash(i),
+                None => fixture_key(i).pk_hash(),
+            },
+            payee: root(43 + 2 * i as u8),
+        });
+        Ok(Self { pins, peers })
+    }
+}
+
+fn policy_digest(remaining: u32) -> Word {
+    let policy = format!(
+        "R1/Everyday80/ColMaxNorm7/10/greedy/paid{}/remaining{}/group24/one-retry/cap{}/v1",
+        (4 - remaining) * 24,
+        remaining * 24,
+        remaining * 2
+    );
+    sha256(&[policy.as_bytes()])
 }
 
 fn select(
@@ -55,12 +87,6 @@ impl Tender {
     fn request(prefix: &handoff::Prefix, nonce: Word) -> Request {
         let remaining = prefix.remaining;
         // Keep the existing v1 encoding for previously issued two-group awards.
-        let policy = format!(
-            "R1/Everyday80/ColMaxNorm7/10/greedy/paid{}/remaining{}/group24/one-retry/cap{}/v1",
-            (4 - remaining) * 24,
-            remaining * 24,
-            remaining * 2
-        );
         Request {
             // Commit to the one-use generation, funding pin, nullifier,
             // amount and verified voucher without publishing that preimage.
@@ -77,33 +103,31 @@ impl Tender {
                     .as_bytes(),
             ]),
             model_plan: REGISTERED,
-            policy: sha256(&[policy.as_bytes()]),
+            policy: policy_digest(remaining),
             buyer: root(42),
             scope: prefix.scope,
             asset: QUOTE,
             deadline: 500,
         }
     }
-    fn pins() -> [WorkerPin; 2] {
-        [0, 1].map(|i| WorkerPin {
-            key_hash: key(i).pk_hash(),
-            payee: root(43 + 2 * i as u8),
-        })
-    }
     pub(super) fn run(prefix: &handoff::Prefix) -> Result<Self> {
         let nonce: Word = draw_os_bytes().map_err(|_| "tender entropy")?;
         let request = Self::request(prefix, nonce);
-        let pins = Self::pins();
+        let roster = Roster::load()?;
+        if let Some(peers) = &roster.peers {
+            let bids = [peers.bid(0, &request)?, peers.bid(1, &request)?];
+            return Self::from_bids(nonce, request, roster, bids, prefix.remaining);
+        }
         let duration = match env::var("DREGG_SUFFIX_SLOTS").as_deref() {
             Err(env::VarError::NotPresent) | Ok("3,1") => [3, 1],
             Ok("1,3") => [1, 3],
             _ => return Err("expected suffix slots 3,1 or 1,3".into()),
         };
         let bid = |i: usize| {
-            let signer = key(i);
+            let signer = fixture_key(i);
             Offer {
                 request,
-                payee: pins[i].payee,
+                payee: roster.pins[i].payee,
                 unit_price: 2,
                 capacity: prefix.remaining,
                 ready_at: NOW,
@@ -112,15 +136,16 @@ impl Tender {
             .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
         };
         let bids = [bid(0)?, bid(1)?];
-        Self::from_bids(nonce, request, pins, bids, prefix.remaining)
+        Self::from_bids(nonce, request, roster, bids, prefix.remaining)
     }
     fn from_bids(
         nonce: Word,
         request: Request,
-        pins: [WorkerPin; 2],
+        roster: Roster,
         bids: [SignedOffer; 2],
         remaining: u32,
     ) -> Result<Self> {
+        let pins = roster.pins;
         let plan = select(&request, &pins, &bids, remaining)?;
         let winner = pins
             .iter()
@@ -129,7 +154,7 @@ impl Tender {
         Ok(Self {
             nonce,
             request,
-            pins,
+            roster,
             bids,
             plan,
             winner,
@@ -151,7 +176,10 @@ impl Tender {
     }
     fn hold<'a>(&self, bid: &'a SignedOffer, terms: Terms, leaf: Word) -> Reservation<'a> {
         Reservation {
-            operator: self.pins[self.winner].key_hash,
+            operator: match &self.roster.peers {
+                Some(peers) => peers.operator(self.winner),
+                None => self.roster.pins[self.winner].key_hash,
+            },
             offer: bid,
             terms,
             leaf,
@@ -161,9 +189,13 @@ impl Tender {
     pub(super) fn reserve(&self, dir: &Path, terms: Terms, leaf: Word) -> Result<()> {
         let hold = self.hold(&self.bids[self.winner], terms, leaf);
         let digest = self.plan.reservation_digest(0, &hold, NOW)?;
-        let sig = key(self.winner)
-            .sign_message(&digest, RESERVATION_DOMAIN)
-            .ok_or("reservation signature")?;
+        let sig = match &self.roster.peers {
+            Some(peers) => peers.reserve(self.winner, &self.plan, hold)?,
+            None => fixture_key(self.winner)
+                .sign_message(&digest, RESERVATION_DOMAIN)
+                .ok_or("reservation signature")?,
+        };
+        self.plan.verify_reservations(&[hold], &[sig], NOW)?;
         let mut f = fs::File::create_new(dir.join("award"))?;
         f.write_all(&self.nonce)?;
         for bid in &self.bids {
@@ -225,7 +257,7 @@ impl Tender {
             return Err("trailing award bytes".into());
         }
         let remaining = u32::try_from(terms.max_ticks)?;
-        let saved = Self::from_bids(nonce, request(nonce), Self::pins(), bids, remaining)?;
+        let saved = Self::from_bids(nonce, request(nonce), Roster::load()?, bids, remaining)?;
         let hold = saved.hold(&saved.bids[saved.winner], terms, leaf);
         saved.plan.verify_reservations(&[hold], &[sig], NOW)?;
         Ok(saved)
