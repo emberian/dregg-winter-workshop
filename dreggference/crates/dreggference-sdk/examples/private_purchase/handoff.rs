@@ -11,10 +11,15 @@ pub(super) fn cursor(mode: &str, tick: u8) -> u8 {
     }
 }
 
-pub(super) fn replacement(
-    market: &LocalMarket,
-    terms: Terms,
-) -> Result<escrow::Escrow, Box<dyn std::error::Error>> {
+pub(super) struct Prefix {
+    pub scope: [u8; 32],
+    pub leaf: [u8; 32],
+    pub authority: [u8; 72],
+    pub authorized: [u8; 108],
+    index: u32,
+}
+
+fn prefix(market: &LocalMarket) -> Result<Prefix, Box<dyn std::error::Error>> {
     let dir = PathBuf::from(env::var_os("DREGG_PREFIX_JOB").ok_or("missing prefix job")?);
     let mut authority = [0; 72];
     let mut input = std::io::stdin().lock();
@@ -32,26 +37,71 @@ pub(super) fn replacement(
         o.index.into(),
         &o.scope,
     );
+    let authorized: [u8; 108] = fs::read(dir.join("authorized"))?
+        .try_into()
+        .map_err(|_| "invalid checkpoint length")?;
     if first.payee_owner_root != root(43)
-        || first.payer_refund_owner_root != terms.payer_refund_owner_root
+        || first.payer_refund_owner_root != root(42)
         || o.root != funded.current_root()
         || o.scope != funded.pool_scope()
         || funded.live_payword_leaf(&first, &channel, o.index.into(), &o.secret) != Some(leaf)
         || authority[32..64] != nf
         || authority[64..] != 4u64.to_le_bytes()
-        || verify(first, o.scope, &fs::read(dir.join("authorized"))?)? != 2
+        || verify(first, o.scope, &authorized)? != 2
     {
         return Err("wrong funded prefix or checkpoint".into());
     }
-    Ok(escrow::fund_change(
-        market.pool().ok_or("missing head")?.clone(),
-        &funded,
-        o.index,
-        terms,
-    )?)
+    Ok(Prefix {
+        scope: o.scope,
+        leaf,
+        authority,
+        authorized,
+        index: o.index,
+    })
 }
 
-/// Reopen the actual head using buyer custody. Verify both refunds and
+/// Reconstruct the award from the original buyer checkpoint and the
+/// authenticated funding snapshots. Never re-sign or issue a new lease.
+pub(super) fn audit(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let market = LocalMarket::open(Path::new(
+        &env::var_os("DREGG_MARKET_ROOT").ok_or("missing market")?,
+    ))?;
+    let prior = prefix(&market)?;
+    let (o, terms) = cold::codec::read_opening(dir, 2, 2, 500)?;
+    let pin = fs::read(dir.join("claim.pin"))?
+        .try_into()
+        .map_err(|_| "invalid funding pin")?;
+    let funded = market.snapshot(pin)?;
+    let note = terms.channel_note(QUOTE, 4, &o.secret, o.salt);
+    let leaf = note.commitment();
+    if o.scope != prior.scope
+        || o.scope != funded.pool_scope()
+        || o.root != funded.current_root()
+        || funded.live_payword_leaf(&terms, &note, o.index.into(), &o.secret) != Some(leaf)
+    {
+        return Err("wrong successor opening".into());
+    }
+    tender::Tender::audit(&prior, dir, terms, leaf)
+}
+
+pub(super) fn replacement(
+    market: &LocalMarket,
+    seed: &[u8; 32],
+) -> Result<(escrow::Escrow, Terms, tender::Tender), Box<dyn std::error::Error>> {
+    let prior = prefix(market)?;
+    let funded = market.snapshot(prior.authority[..32].try_into()?)?;
+    let award = tender::Tender::run(&prior)?;
+    let terms = award.terms(seed)?;
+    let bank = escrow::fund_change(
+        market.pool().ok_or("missing head")?.clone(),
+        &funded,
+        prior.index,
+        terms,
+    )?;
+    Ok((bank, terms, award))
+}
+
+/// Reopen the actual head using buyer custody. Verify the prefix refund and
 /// the spend state of both change notes rather than inferring a balance.
 pub(super) fn balance() -> Result<(), Box<dyn std::error::Error>> {
     use dreggference_sdk::dreggfi_router::PayWordStatus;
@@ -68,19 +118,21 @@ pub(super) fn balance() -> Result<(), Box<dyn std::error::Error>> {
         DreggFiClientWallet::from_webauthn_prf([42; 32], None).map_err(|e| format!("{e:?}"))?;
     let vault = WasmPool5Vault::open([42; 32], None)?;
     let mut total = 0;
-    for (dir, id, change, spent) in [(&dirs[0], 43, 130, true), (&dirs[1], 45, 120, false)] {
-        let (o, terms) = cold::codec::read_opening(dir, 5, 2, 500)?;
+    for (dir, change, spent) in [(&dirs[0], 130, true), (&dirs[1], 126, false)] {
+        let (o, terms) = cold::opening(dir)?;
         let pin = fs::read(dir.join("claim.pin"))?
             .try_into()
             .map_err(|_| "invalid pin")?;
         let funded = market.snapshot(pin)?;
         if funded.current_root() != o.root
             || o.scope != pool.pool_scope()
-            || terms.payee_owner_root != root(id)
+            || terms.max_ticks != if spent { 5 } else { 2 }
+            || !(terms.payee_owner_root == root(43)
+                || (!spent && terms.payee_owner_root == root(45)))
         {
             return Err("wrong job".into());
         }
-        let note = terms.channel_note(QUOTE, 10, &o.secret, o.salt);
+        let note = terms.channel_note(QUOTE, terms.max_ticks * 2, &o.secret, o.salt);
         match buyer
             .payword_status(pool, &terms, &note, o.index.into(), &o.secret)
             .map_err(|e| format!("{e:?}"))?
@@ -89,8 +141,9 @@ pub(super) fn balance() -> Result<(), Box<dyn std::error::Error>> {
                 ticks: 2,
                 output,
                 spent: false,
-            } if output.note.amount == 6 => total += output.note.amount,
-            _ => return Err("missing buyer refund".into()),
+            } if spent && output.note.amount == 6 => total += output.note.amount,
+            PayWordStatus::Exhausted if !spent => (),
+            _ => return Err("unexpected refund state".into()),
         }
         let notes = vault.scan_pool5_discovery_memos(
             &o.scope,
@@ -114,6 +167,6 @@ pub(super) fn balance() -> Result<(), Box<dyn std::error::Error>> {
     if pool.vault_balance(&QUOTE) != 242 || total != 132 {
         return Err("wrong final balance".into());
     }
-    eprintln!("buyer {total} = 120 change + 6 + 6 refunds, vault 242");
+    eprintln!("buyer {total} = 126 change + 6 refund, vault 242");
     Ok(())
 }

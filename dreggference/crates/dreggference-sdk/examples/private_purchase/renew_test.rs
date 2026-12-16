@@ -8,6 +8,7 @@ fn call(exe: &Path, role: &str, dir: &Path, market: &Path, pin: &[u8]) -> Result
     let mut child = Command::new(exe)
         .env_clear()
         .env("DREGG_MARKET_ROOT", market)
+        .env("DREGG_LOCAL_WORKER", escrow::worker_prf()?[0].to_string())
         .env("RAYON_NUM_THREADS", "2")
         .arg(role)
         .arg(dir)
@@ -61,9 +62,20 @@ fn recover_evicted_encrypted_earnings() -> Result<()> {
     assert_eq!(accepted(renew(&initial)?), initial);
     assert!(!dir.join("renewed.pin").exists());
 
+    // Neither the other schedule nor a changed price reconstructs the leaf.
+    let (o, terms) = opening(&dir)?;
+    let other = match terms.max_ticks {
+        2 => 5,
+        5 => 2,
+        _ => panic!("unexpected channel capacity"),
+    };
+    assert!(codec::read_opening(&dir, other, 2, 500).is_err());
+    assert!(codec::read_opening(&dir, terms.max_ticks, 1, 500).is_err());
+    let outputs = 1 + usize::from(due < terms.registered_amount().unwrap());
+    assert_eq!(codec::parse(&original)?.envelopes.len(), outputs);
+
     // A cryptographically valid lower tick can reuse the channel but
     // must never silently replace the independently retained amount.
-    let (o, terms) = codec::read_opening(&dir, 5, 2, 500)?;
     let earned = fs::read(dir.join("earned"))?;
     let voucher = TabTickFrame::from_wire_bytes(&earned).unwrap();
     let prior = dreggference_wire::pool5_payword::payword_step_ts12(
@@ -82,8 +94,8 @@ fn recover_evicted_encrypted_earnings() -> Result<()> {
     // Timeout is an actual buyer-authorized proof on a separate test fork.
     let refund = tmp.join("timeout");
     let mut fork = base.clone();
-    let (opening, terms) = codec::read_opening(&dir, 5, 2, 500)?;
-    let claim = opening.prove(terms, 0, terms.pay_root)?;
+    let (refund_opening, terms) = opening(&dir)?;
+    let claim = refund_opening.prove(terms, 0, terms.pay_root)?;
     assert_eq!(claim.stmt.nf.as_slice(), &initial[32..64]);
     fork.settle_payword(
         &claim.stmt,
@@ -131,6 +143,7 @@ fn recover_evicted_encrypted_earnings() -> Result<()> {
     assert_eq!(fs::read(dir.join("claim.bin"))?, original);
     let saved = package(&dir, moved).join("claim.bin");
     let bytes = fs::read(&saved)?;
+    assert_eq!(codec::parse(&bytes)?.envelopes.len(), outputs);
     // Cut after package sync but before pointer publication.
     fs::remove_file(dir.join("renewed.pin"))?;
     assert_eq!(accepted(renew(&initial)?), refreshed);

@@ -1,6 +1,6 @@
 # How much delay can the native buyer avoid before the first paid query?
 
-**Try a 16-request registration window.** This removes 90 of the 96
+**Use a 16-request registration window for cached native buyers.** This removes 90 of the 96
 registration round trips per lease while keeping responses in order.
 At 20 ms propagation RTT the modeled saving is 1.80 s per lease. A full
 96-request window buys another 100 ms. The gain at 0.5 ms RTT is only
@@ -23,7 +23,7 @@ without any measured speedup or claim about that run's bottleneck.
 
 | Five paid tokens, two leases | Serial exchanges | Transport floor at 20 ms RTT and 100 Mbps each way |
 |---|---:|---:|
-| Current | 701 | 16.721 s |
+| Serial at f6591264d | 701 | 16.721 s |
 | Window 16 | 521 | 13.121 s |
 | Window 96 | 511 | 12.921 s |
 
@@ -43,31 +43,46 @@ without any measured speedup or claim about that run's bottleneck.
   add it to an end-to-end measurement that already includes transport.
   A loaded application round trip includes processing and can double count.
 
-## Proposed native change and acceptance test
+## Measured 16 December on hbox
 
-[Service construction](../../dreggference/crates/dreggference-node/examples/confidential_buyer.rs)
-uses [cached registration](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu/registration.rs)
-for every matrix. Even on a hit,
-[`exchange_group`](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu.rs)
-writes one request and immediately waits for its scale hash. Split
-request preparation from reply checking. Prepare up to 16 validated
-memo hits, send ordinary frames in manifest order, then drain exactly
-that many replies. Flush pending hits before a cache miss. Publish the
-groups only after every check passes. Drop the connection on any failure.
-The worker already consumes consecutive frames and checks group IDs.
-No new wire format or saved response is necessary.
+[Reproduce the paid experiment](compute-tender.md#reproduce-the-four-conditions).
+Each run killed the original worker at 53, funded a fresh 48-projection
+suffix and verified the exact token, award and exits. The Linux loopback
+[relay](../../scripts/compute-registration-delay) delayed only ordinary
+registration frames, scheduling delivery in each direction independently.
+All 144 buyer memos hit. Both workers loaded and prepared weights afresh.
+These are single observations. Compare within each pair, since a different
+fixture won at each delay. The zero-delay relay still adds local overhead.
 
-Test with a peer that withholds its first reply until request 16.
-Compare the exact request sequence with window one. Inject an incorrect
-scale hash at positions 1, 16 and 96, insert a miss mid-window, then
-truncate the last reply. Each fault must prevent staging and vouchers.
-Preserve fresh KSK roots, all 96 signed checks, replay and prefix saving
-before voucher four. Repeat with a real worker and controlled delay on
-the private relay, logging registration wall time and comparing exact
-continuation and earned ticks. The first accepted registration consumes
-admission. Never automatically repeat a failed lease.
+| Added RTT | Window | Original 96 | Suffix 48 | Entire exercise | Max RSS KiB |
+|---|---:|---:|---:|---:|---:|
+| 20 ms | 1 | 4.236 s | 2.112 s | 25.79 s | 2,331,052 |
+| 20 ms | 16 | 2.047 s | 1.130 s | 22.78 s | 2,331,000 |
+| 0 ms | 1 | 1.995 s | 1.127 s | 22.90 s | 2,330,952 |
+| 0 ms | 16 | 1.914 s | 1.051 s | 22.54 s | 2,330,840 |
 
-Keep projection calls outside this change. The
-[paid worker](../../dark-pouw/dark-pouw-worker.cpp) accepts exactly one
-inline-authorized query per barrier and requires current credit before
-staging. The generic packed multi-query API cannot bypass that limit.
+The phase runs from first request at the relay to last reply delivery.
+GNU time RSS is the largest process high-water mark, excluding aggregate
+concurrency and GPU memory. The 20 ms pair saved 3.17 s in registration
+and 3.01 s overall. The estimate above counts propagation alone. Overlap
+with local work, scheduling overhead and run variation also affect the
+measurement. The zero-delay gap was small. Prioritize reusing verified
+worker setup next. The fresh 96-matrix worker alone reported 1.90 s
+of setup in the zero-delay window-16 run.
+
+## Checks
+
+Both [native service](../../dreggference/crates/dreggference-node/examples/confidential_buyer.rs)
+and private_step call the same [registration API](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu/registration.rs).
+The funded timing runs used private_step. Eight confidential_buyer tests
+passed separately. This experiment never touched the live service.
+
+The [loopback test](../../dreggference/crates/dreggference-node/src/dpw_packed_gpu/registration_test.rs)
+compares serial and windowed request bytes, withholding replies until
+the window is full. A corrupt memo at position eight forces a drain
+and a full registration. Wrong scale hashes at 1, 16 or 96 and a truncated
+last reply leave no published groups, staged keys or released ticks.
+Registration replies carry ordered scale hashes without request IDs.
+Any failed batch ends the session. Never retry an already consumed
+admission automatically. Subsequent signed encrypted calls and voucher
+barriers remain sequential.
