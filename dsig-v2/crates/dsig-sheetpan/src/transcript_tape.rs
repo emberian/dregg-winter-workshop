@@ -368,8 +368,17 @@ pub struct TranscriptRecorder {
 impl TranscriptRecorder {
     /// Mirror `BinTranscript::new(context)` (`FORMAT_WORD`, then `absorb_bytes(context)`).
     pub fn new(context: &[u8]) -> Self {
-        let mut r = Self {
-            state: [0u64; 25],
+        let mut r = Self::from_aligned_state([0; 25]);
+        r.absorb_const_word(FORMAT_WORD);
+        r.absorb_const_header(context);
+        r
+    }
+
+    /// Continue from a duplex boundary after align(). The caller must
+    /// constrain all 25 incoming words, including rate word 16.
+    pub fn from_aligned_state(state: State) -> Self {
+        Self {
+            state,
             pending: [0u64; BLOCK_WORDS],
             len: 0,
             squeezing: false,
@@ -381,10 +390,7 @@ impl TranscriptRecorder {
             total_squeezed_words: 0,
             const_runs: Vec::new(),
             witness_spans: Vec::new(),
-        };
-        r.absorb_const_word(FORMAT_WORD);
-        r.absorb_const_header(context);
-        r
+        }
     }
 
     /// Execute one duplex permutation `call(&self.pending[..k])`.
