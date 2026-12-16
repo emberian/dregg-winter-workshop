@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Native confidential buyer transport sensitivity. No network, wallet or model."""
+import argparse
+import json
+import math
+from pathlib import Path
+import re
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def observed():
+    # Fit the fixed and per-token payloads from 1,2 and check against 4.
+    note = (ROOT / "docs/notes/confidential-operator.md").read_text()
+    rows = {}
+    for line in note.splitlines():
+        match = re.fullmatch(r"\| ([124]) \| (\d+) \| ([\d,]+) \| ([\d,]+) \|", line)
+        if match:
+            count, *values = (int(x.replace(",", "")) for x in match.groups())
+            rows[count] = values
+    per = [b - a for a, b in zip(rows[1], rows[2])]
+    fixed = [a - b for a, b in zip(rows[1], per)]
+    if (fixed[0], per[0]) != (98, 97) or [a + 4*b for a, b in zip(fixed, per)] != rows[4]:
+        raise ValueError("R1 trace no longer fits the lease model")
+    return fixed, per
+
+
+def estimate(tokens, rtt_ms, up_mbps, down_mbps, window):
+    if not 1 <= tokens <= 64 or not 1 <= window <= 96:
+        raise ValueError("expected 1..64 tokens and a 1..96 registration window")
+    if not all(math.isfinite(x) and x > 0 for x in (up_mbps, down_mbps, rtt_ms)):
+        raise ValueError("expected finite positive rates and RTT")
+    fixed, per = observed()
+    leases = (tokens + 3) // 4
+    # Exclude supervisor HELLO (local), include buyer HELLO and grant ACK.
+    # Both are serial with registration. 97 DPW frames and 4 paid groups/token.
+    unchanged = 2 * leases + (per[0] + 4) * tokens
+    original = unchanged + 96 * leases
+    proposed = unchanged + math.ceil(96 / window) * leases
+    # Omit setup bytes entirely. Include 16-byte DPW headers in each
+    # direction, 108-byte cumulative vouchers and one-byte ACKs.
+    up = tokens * (per[1] + 16 * per[0] + 4 * 108)
+    down = tokens * (per[2] + 16 * per[0] + 4)
+    link = 8e-6 * (up / up_mbps + down / down_mbps)
+    return dict(tokens=tokens, leases=leases, window=window, rtt_ms=rtt_ms,
+                up_mbps=up_mbps, down_mbps=down_mbps,
+                registration_upload_bytes_per_lease=fixed[1] - 4 - 8 + 96 * 16,
+                registration_reply_bytes_per_lease=96 * (40 + 16),
+                token_phase_upload_bytes=up, token_phase_download_bytes=down,
+                serial_rounds=original, proposed_rounds=proposed,
+                token_phase_serialization_s=round(link, 6),
+                serial_transport_floor_s=round(link + original * rtt_ms / 1000, 6),
+                proposed_transport_floor_s=round(link + proposed * rtt_ms / 1000, 6),
+                propagation_s_removed=round((original - proposed) * rtt_ms / 1000, 6))
+
+
+def test():
+    def check(condition):
+        if not condition:
+            raise ValueError("unexpected transport accounting")
+    one = estimate(1, 20, 100, 100, 96)
+    check(one["serial_rounds"] == 199 and one["proposed_rounds"] == 104)
+    check(one["registration_upload_bytes_per_lease"] == 15802)
+    check(one["token_phase_upload_bytes"] == 2293789)
+    check(one["token_phase_download_bytes"] == 4457632)
+    for n in range(1, 65):
+        base = estimate(n, 20, 100, 100, 1)
+        check(base["propagation_s_removed"] == 0)
+        for w in (7, 16, 96):
+            alternative = estimate(n, 20, 100, 100, w)
+            check(base["token_phase_serialization_s"] == alternative["token_phase_serialization_s"])
+            check(alternative["proposed_rounds"] == n * 101 + len(range(0, n, 4)) * (2 + len(range(0, 96, w))))
+    print("R1 trace and 64 purchase lengths checked")
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--tokens", type=int, default=5)
+    p.add_argument("--rtt-ms", type=float, default=20)
+    p.add_argument("--up-mbps", type=float, default=100)
+    p.add_argument("--down-mbps", type=float, default=100)
+    p.add_argument("--window", type=int, default=96)
+    p.add_argument("--test", action="store_true")
+    options = vars(p.parse_args())
+    if options.pop("test"):
+        test()
+    else:
+        try:
+            print(json.dumps(estimate(**options), indent=2, allow_nan=False))
+        except ValueError as exc:
+            p.error(str(exc))
