@@ -1,0 +1,459 @@
+{
+  "fixture": "72 portable ten-bit teacher-forced 27B rows. Two fixed seeds, bytes 07 and 00 repeated, reset step at each prompt. One greedy arm. Continuous-law predictions use an idealized iid Gumbel.",
+  "vocab": 248320,
+  "max_entropy_nats": 12.422473515976991,
+  "cluster_count": 1024,
+  "ids_sha256": "8cda29f81e4435766aa2caf643e82765abaf021b5e887b6b8d37cee9632f832b",
+  "bounds_sha256": "ad27c1ef8662624ce60faf41000e40ed82f347674a47474de8742547220d17f5",
+  "schema": "opened counts individual survivors. whole charges every member of a surviving cluster. mean_slack is softmax weighted. Expected columns apply to positive temperatures only. At q16=0, entropy and weighted slack use T=1. Spearman order is entropy, clean margin, sampled margin. Null means constant cost.",
+  "controls": "All draws matched sample_verifiable_token. Replacing the winner cluster bound at T=1 with a smaller value changed the selected ID on all 144 attempts.",
+  "temperature_q16": {
+    "0": {
+      "entropy_nats_mean": 0.433967,
+      "means": {
+        "contiguous_oracle": {
+          "opened": 94.3056,
+          "whole": 242.4861,
+          "mean_slack": 0.0323,
+          "min_opened": 1
+        },
+        "global_oracle": {
+          "opened": 12398.0694,
+          "whole": 248320.0,
+          "mean_slack": 0.244,
+          "min_opened": 12
+        },
+        "sorted_oracle": {
+          "opened": 65.2222,
+          "whole": 243.0,
+          "mean_slack": 0.228,
+          "min_opened": 4
+        },
+        "static": {
+          "opened": 248320.0,
+          "whole": 248320.0,
+          "mean_slack": 99.1639,
+          "min_opened": 248320
+        },
+        "static_oracle": {
+          "opened": 15.0417,
+          "whole": 242.6111,
+          "mean_slack": 0.0051,
+          "min_opened": 1
+        }
+      },
+      "seed7_spearman": {
+        "contiguous_oracle": [
+          0.0722,
+          -0.0542,
+          -0.0542
+        ],
+        "global_oracle": [
+          0.1629,
+          -0.2029,
+          -0.2029
+        ],
+        "sorted_oracle": [
+          0.09,
+          -0.1407,
+          -0.1407
+        ],
+        "static": [
+          null,
+          null,
+          null
+        ],
+        "static_oracle": [
+          0.1146,
+          -0.1158,
+          -0.1158
+        ],
+        "dense": [
+          0.7028,
+          -0.7561,
+          -0.7561
+        ],
+        "energy32": [
+          0.8172,
+          -0.7326,
+          -0.7326
+        ]
+      }
+    },
+    "32768": {
+      "entropy_nats_mean": 0.176225,
+      "means": {
+        "contiguous_oracle": {
+          "opened": 143.2569,
+          "whole": 419.3056,
+          "mean_slack": 0.0031,
+          "expected": 129.8484,
+          "expected_whole": 405.7168,
+          "min_opened": 1
+        },
+        "global_oracle": {
+          "opened": 128936.5139,
+          "whole": 248320.0,
+          "mean_slack": 0.0436,
+          "expected": 118741.724,
+          "expected_whole": 248320.0,
+          "min_opened": 2838
+        },
+        "sorted_oracle": {
+          "opened": 126.5417,
+          "whole": 243.0,
+          "mean_slack": 0.0436,
+          "expected": 116.6679,
+          "expected_whole": 243.0001,
+          "min_opened": 1
+        },
+        "static": {
+          "opened": 248320.0,
+          "whole": 248320.0,
+          "mean_slack": 98.9524,
+          "expected": 248320.0,
+          "expected_whole": 248320.0,
+          "min_opened": 248320
+        },
+        "static_oracle": {
+          "opened": 144.125,
+          "whole": 456.5208,
+          "mean_slack": 0.0,
+          "expected": 130.4134,
+          "expected_whole": 429.7564,
+          "min_opened": 1
+        }
+      },
+      "seed7_spearman": {
+        "contiguous_oracle": [
+          0.1523,
+          -0.1646,
+          -0.284
+        ],
+        "global_oracle": [
+          -0.1024,
+          0.0882,
+          -0.0503
+        ],
+        "sorted_oracle": [
+          -0.0822,
+          0.068,
+          -0.0741
+        ],
+        "static": [
+          null,
+          null,
+          null
+        ],
+        "static_oracle": [
+          0.1396,
+          -0.1493,
+          -0.2705
+        ]
+      }
+    },
+    "65536": {
+      "entropy_nats_mean": 0.433967,
+      "means": {
+        "contiguous_oracle": {
+          "opened": 146.6528,
+          "whole": 941.3819,
+          "mean_slack": 0.0323,
+          "expected": 136.2303,
+          "expected_whole": 824.3548,
+          "min_opened": 1
+        },
+        "global_oracle": {
+          "opened": 120857.4792,
+          "whole": 248320.0,
+          "mean_slack": 0.244,
+          "expected": 112825.1565,
+          "expected_whole": 248320.0,
+          "min_opened": 2838
+        },
+        "sorted_oracle": {
+          "opened": 118.2569,
+          "whole": 243.0,
+          "mean_slack": 0.228,
+          "expected": 110.8501,
+          "expected_whole": 243.435,
+          "min_opened": 1
+        },
+        "static": {
+          "opened": 248320.0,
+          "whole": 248320.0,
+          "mean_slack": 99.1639,
+          "expected": 248320.0,
+          "expected_whole": 248320.0,
+          "min_opened": 248320
+        },
+        "static_oracle": {
+          "opened": 149.9583,
+          "whole": 1091.4028,
+          "mean_slack": 0.0051,
+          "expected": 139.3164,
+          "expected_whole": 973.1819,
+          "min_opened": 1
+        }
+      },
+      "seed7_spearman": {
+        "contiguous_oracle": [
+          0.1559,
+          -0.1529,
+          -0.3628
+        ],
+        "global_oracle": [
+          -0.2314,
+          0.2264,
+          0.0033
+        ],
+        "sorted_oracle": [
+          -0.2163,
+          0.2103,
+          -0.0177
+        ],
+        "static": [
+          null,
+          null,
+          null
+        ],
+        "static_oracle": [
+          0.1437,
+          -0.1318,
+          -0.3383
+        ],
+        "dense": [
+          0.6429,
+          -0.7067,
+          -0.7478
+        ],
+        "energy32": [
+          0.7422,
+          -0.6525,
+          -0.7024
+        ]
+      }
+    },
+    "131072": {
+      "entropy_nats_mean": 5.234668,
+      "means": {
+        "contiguous_oracle": {
+          "opened": 102.7778,
+          "whole": 3342.8333,
+          "mean_slack": 1.7386,
+          "expected": 102.7544,
+          "expected_whole": 3192.7702,
+          "min_opened": 1
+        },
+        "global_oracle": {
+          "opened": 76083.1875,
+          "whole": 248320.0,
+          "mean_slack": 8.3482,
+          "expected": 74693.4319,
+          "expected_whole": 248320.0,
+          "min_opened": 47
+        },
+        "sorted_oracle": {
+          "opened": 74.2222,
+          "whole": 310.3194,
+          "mean_slack": 0.939,
+          "expected": 73.6783,
+          "expected_whole": 326.3864,
+          "min_opened": 1
+        },
+        "static": {
+          "opened": 248320.0,
+          "whole": 248320.0,
+          "mean_slack": 107.3412,
+          "expected": 248320.0,
+          "expected_whole": 248320.0,
+          "min_opened": 248320
+        },
+        "static_oracle": {
+          "opened": 113.5625,
+          "whole": 4784.2153,
+          "mean_slack": 1.852,
+          "expected": 111.299,
+          "expected_whole": 4681.4352,
+          "min_opened": 1
+        }
+      },
+      "seed7_spearman": {
+        "contiguous_oracle": [
+          -0.2556,
+          0.2629,
+          -0.3623
+        ],
+        "global_oracle": [
+          -0.5703,
+          0.6092,
+          -0.0752
+        ],
+        "sorted_oracle": [
+          -0.582,
+          0.5977,
+          -0.0706
+        ],
+        "static": [
+          null,
+          null,
+          null
+        ],
+        "static_oracle": [
+          -0.1535,
+          0.1669,
+          -0.4551
+        ],
+        "dense": [
+          0.4197,
+          -0.3305,
+          -0.8849
+        ],
+        "energy32": [
+          0.608,
+          -0.4036,
+          -0.7146
+        ]
+      }
+    },
+    "262144": {
+      "entropy_nats_mean": 12.231113,
+      "means": {
+        "contiguous_oracle": {
+          "opened": 6.7014,
+          "whole": 1449.9028,
+          "mean_slack": 5.1547,
+          "expected": 6.2014,
+          "expected_whole": 1324.5524,
+          "min_opened": 1
+        },
+        "global_oracle": {
+          "opened": 1047.8958,
+          "whole": 248320.0,
+          "mean_slack": 25.448,
+          "expected": 1050.356,
+          "expected_whole": 248320.0,
+          "min_opened": 3
+        },
+        "sorted_oracle": {
+          "opened": 2.2292,
+          "whole": 369.0486,
+          "mean_slack": 0.2346,
+          "expected": 2.0126,
+          "expected_whole": 343.3154,
+          "min_opened": 1
+        },
+        "static": {
+          "opened": 248320.0,
+          "whole": 248320.0,
+          "mean_slack": 124.0535,
+          "expected": 248319.9494,
+          "expected_whole": 248319.9998,
+          "min_opened": 248320
+        },
+        "static_oracle": {
+          "opened": 9.0417,
+          "whole": 1959.9583,
+          "mean_slack": 6.5615,
+          "expected": 8.3395,
+          "expected_whole": 1835.8012,
+          "min_opened": 1
+        }
+      },
+      "seed7_spearman": {
+        "contiguous_oracle": [
+          -0.0302,
+          -0.1259,
+          -0.5447
+        ],
+        "global_oracle": [
+          -0.389,
+          0.4708,
+          -0.2544
+        ],
+        "sorted_oracle": [
+          -0.2279,
+          0.417,
+          -0.111
+        ],
+        "static": [
+          null,
+          null,
+          null
+        ],
+        "static_oracle": [
+          -0.0569,
+          -0.1755,
+          -0.5956
+        ],
+        "dense": [
+          0.0884,
+          -0.0895,
+          -0.9292
+        ],
+        "energy32": [
+          -0.0893,
+          -0.1821,
+          -0.4176
+        ]
+      }
+    }
+  },
+  "examples_at_T1_seed7": [
+    {
+      "row": 1.0,
+      "clean": 248068.0,
+      "winner": 1206.0,
+      "entropy": 2.9156464877,
+      "clean_gap": 0.1762332916,
+      "shifted_gap": 0.8969258375,
+      "energy32": 5273,
+      "dense": 2,
+      "static_oracle": 108
+    },
+    {
+      "row": 19.0,
+      "clean": 11190.0,
+      "winner": 46368.0,
+      "entropy": 0.9163263564,
+      "clean_gap": 0.0085258484,
+      "shifted_gap": 0.2208606864,
+      "energy32": 1200,
+      "dense": 4,
+      "static_oracle": 383
+    },
+    {
+      "row": 25.0,
+      "clean": 248068.0,
+      "winner": 1532.0,
+      "entropy": 2.6880640009,
+      "clean_gap": 0.039812088,
+      "shifted_gap": 0.6989526028,
+      "energy32": 4814,
+      "dense": 2,
+      "static_oracle": 102
+    },
+    {
+      "row": 37.0,
+      "clean": 303.0,
+      "winner": 303.0,
+      "entropy": 1.01088e-05,
+      "clean_gap": 16.0466432571,
+      "shifted_gap": 17.8150999241,
+      "energy32": 31,
+      "dense": 0,
+      "static_oracle": 31
+    },
+    {
+      "row": 58.0,
+      "clean": 2222.0,
+      "winner": 2222.0,
+      "entropy": 0.6821319828,
+      "clean_gap": 0.5010452271,
+      "shifted_gap": 0.0023587324,
+      "energy32": 1104,
+      "dense": 2,
+      "static_oracle": 67
+    }
+  ]
+}
