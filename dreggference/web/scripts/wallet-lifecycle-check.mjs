@@ -6,13 +6,13 @@ export async function loseOrder(page, slot) {
   await page.evaluate(async () => {
     const { VaultWasm } = await import("/src/vault.ts");
     const { DreggFiApi } = await import("/src/api.ts");
-    const { bytesToHex } = await import("/src/encoding.ts");
+    const { bytesToHex, hexToBytes } = await import("/src/encoding.ts");
     window.swapProbe = { submits: 0 };
-    VaultWasm.prototype.proveCoReceipt = async request => {
+    VaultWasm.prototype.proveCoReceipt = async function(request) {
       window.swapProbe.salt = bytesToHex(request.orderSalt);
       window.swapProbe.start = new DataView(request.terms.buffer, request.terms.byteOffset).getBigUint64(88, true).toString();
       return { statement: { cm_out0: "a7".repeat(32) }, tier: request.tier, batchCount: 1,
-        vkDigest: new Uint8Array(32), statementsRoot: new Uint8Array(32), proofBytes: new Uint8Array(1) };
+        vkDigest: hexToBytes((await this.pool5Keys(request.depth)).funding), statementsRoot: new Uint8Array(32), proofBytes: new Uint8Array(1) };
     };
     DreggFiApi.prototype.swap = async request => {
       window.swapProbe.submits++;
@@ -23,6 +23,7 @@ export async function loseOrder(page, slot) {
     };
   });
   await page.click("#tab-swap");
+  await page.selectOption("#swap-sell-asset", "wsol");
   await page.fill("#swap-sell-amount", "0.000000001");
   await page.click("#swap-submit");
   await page.waitForSelector("#swap-submit:not([disabled])");

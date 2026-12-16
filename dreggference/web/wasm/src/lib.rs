@@ -35,7 +35,7 @@ fn fresh_zk_seed(_domain: &[u8], _caller_entropy: [u8; 32]) -> Result<[u8; 32], 
 }
 use panzk_passkey_wasm::pool5::{
     Pool5DepthMode, Pool5SpendRequest, Pool5VaultInput, Pool5WalletDescriptor, WasmPool5Vault, decode_quad_path,
-    DiscoveredPool5Note, seal_pool5_joinsplit_memo,
+    DiscoveredPool5Note, JoinSplitTarget, pool5_spend_vk_digest, seal_pool5_joinsplit_memo,
 };
 
 static VAULT: Mutex<Option<WasmPool5Vault>> = Mutex::new(None);
@@ -309,6 +309,39 @@ fn discovery_records(found: Vec<DiscoveredPool5Note>) -> Vec<u8> {
     pack(&refs)
 }
 
+/// A public faucet deposit made by an old wallet may have no discovery
+/// envelope. Check ownership, position and inclusion before deriving its NF.
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_open_deposit(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let scope = f.array("Pool scope")?;
+        let root = f.array::<32>("Pool root")?;
+        let depth = mode(f.next()?)?.depth();
+        let leaf_idx = f.u64("Leaf index")?;
+        let note = note(f.next()?)?;
+        let path = decode_quad_path(f.next()?, depth)?;
+        f.finish()?;
+        with_vault(|vault| {
+            if note.owner_root != vault.owner_root() || note.app_tag != [0; 32] || note.amount == 0 {
+                return Err("Expected a standard deposit to this wallet".into());
+            }
+            let commitment = note.commitment();
+            let index = path.iter().rev().fold(0u64, |i, step| i * 4 + u64::from(step.position));
+            if leaf_idx != index || dreggference_wire::pool_spend::quad_path_root(&commitment, &path) != root {
+                return Err("Deposit is missing from this pool snapshot".into());
+            }
+            Ok(discovery_records(vec![DiscoveredPool5Note {
+                memo_index: 0, note, leaf_idx, commitment,
+                nullifier: vault.compute_nullifier(&commitment, leaf_idx, &scope),
+                app_metadata: Vec::new(),
+            }]))
+        })
+    })
+}
+
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
@@ -395,8 +428,34 @@ pub unsafe extern "C" fn dw_prove_coreceipt(ptr: *const u8, len: usize) -> i32 {
 /// # Safety
 /// `ptr..ptr+len` must be readable linear memory.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_pool5_keys(ptr: *const u8, len: usize) -> i32 {
+    respond(unsafe { request(ptr, len) }, |req| {
+        let mut f = Fields(req);
+        let mode = mode(f.next()?)?;
+        f.finish()?;
+        Ok(pack(&[
+            &pool5_spend_vk_digest(mode),
+            &JoinSplitTarget::Host.vk_digest(mode),
+            &JoinSplitTarget::Solana.vk_digest(mode),
+        ]))
+    })
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn dw_prove_joinsplit(ptr: *const u8, len: usize) -> i32 {
-    let req = unsafe { request(ptr, len) };
+    prove_joinsplit(unsafe { request(ptr, len) }, JoinSplitTarget::Host)
+}
+
+/// # Safety
+/// `ptr..ptr+len` must be readable linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dw_prove_joinsplit_sbf(ptr: *const u8, len: usize) -> i32 {
+    prove_joinsplit(unsafe { request(ptr, len) }, JoinSplitTarget::Solana)
+}
+
+fn prove_joinsplit(req: &[u8], target: JoinSplitTarget) -> i32 {
     respond(req, |req| {
         let mut fields = Fields(req);
         let mode = mode(fields.next()?)?;
@@ -426,8 +485,8 @@ pub unsafe extern "C" fn dw_prove_joinsplit(ptr: *const u8, len: usize) -> i32 {
             recipient, relayer, relayer_fee, public_withdraw_amount, target_chain_scope, memo_hash,
         };
         with_vault(|vault| {
-            let (s, _out_notes, proof) = vault.prove_joinsplit(
-                mode, tier, pool_root, pool_scope, asset, [in0, in1], [bus0, bus1],
+            let (s, _out_notes, proof) = vault.prove_joinsplit_for(
+                target, mode, tier, pool_root, pool_scope, asset, [in0, in1], [bus0, bus1],
                 out0, out1, relayer_terms, &entropy,
             )?;
             Ok(pack(&[

@@ -304,6 +304,9 @@ dialog form > label { margin: 1rem 0; }
 .hero-description { margin-block: 1rem 1.6rem; }
 .network-card { min-height: 0; align-self: center; }
 .network-stats { margin-top: 1.6rem; }
+.network-stats > div + div { margin-top: 1rem; }
+.settlement-options label:has(input:disabled) { opacity: .7; cursor: not-allowed; }
+.settlement-options strong, .settlement-options small { font-size: .76rem; line-height: 1.45; }
 .workspace { padding-top: 26px; }
 #send-lookup { margin-bottom: 22px; padding: 18px 22px; border: 1px solid var(--line-bright); border-radius: 10px; background: var(--panel); overflow-wrap: anywhere; scroll-margin-top: 90px; }
 #send-lookup summary { cursor: pointer; color: var(--mint); }

@@ -156,6 +156,8 @@ export interface CoReceiptProveInput {
 }
 
 export interface JoinSplitProveInput {
+  /** The native Solana verifier freezes oversized keys in two segments. */
+  settlement?: "direct_l1" | "layerless_spine";
   depth: number;
   tier: number;
   poolRoot: Uint8Array;
@@ -627,6 +629,20 @@ export class VaultWasm {
     return expectLength(await this.call("dw_note_commitment", [note]), 32, "Note commitment");
   }
 
+  async pool5Keys(depth: number) {
+    if (depth !== 2 && depth !== 12) throw new Error("Unsupported Pool5 depth.");
+    const [funding, spine, direct] = fieldsExactly(await this.call("dw_pool5_keys", [Uint8Array.of(depth)]), 3, "Pool5 keys");
+    return { funding: bytesToHex(funding!), spine: bytesToHex(spine!), direct: bytesToHex(direct!) };
+  }
+
+  async openDeposit(scope: Uint8Array, root: Uint8Array, depth: number, index: bigint, note: Uint8Array, path: QuadPathStep[]) {
+    const [opened] = this.decodeDiscovery(await this.call("dw_open_deposit", [
+      scope, root, Uint8Array.of(depth), u64le(index), note, encodePath(path, depth),
+    ]));
+    if (!opened) throw new Error("Deposit unavailable.");
+    return opened;
+  }
+
   async exportScopedViewingKey(scope: ScopedViewingKeyExport["scope"]): Promise<ScopedViewingKeyExport> {
     const scopeId = new Uint8Array(32);
     const encodedScope = scope.scope_id;
@@ -812,7 +828,8 @@ export class VaultWasm {
       u64le(input.relayerFee), u64le(input.publicWithdrawAmount), input.targetChainScope,
       packFields(input.memos), input.entropy,
     ];
-    const out = fieldsExactly(await this.call("dw_prove_joinsplit", fields), 18, "JoinSplit proof");
+    const method = input.settlement === "direct_l1" ? "dw_prove_joinsplit_sbf" : "dw_prove_joinsplit";
+    const out = fieldsExactly(await this.call(method, fields), 18, "JoinSplit proof");
     return {
       vkDigest: out[0]!, statementsRoot: out[1]!,
       statement: {

@@ -1,3 +1,5 @@
+import { VERIFIER as CURRENT_VERIFIER, PROGRAM, DEVNET_GENESIS, fundingBinding, type Deployment } from "./pool5-deployment";
+export { PROGRAM } from "./pool5-deployment";
 import { sha256 } from "@noble/hashes/sha2.js";
 import type { Archive } from "./stage";
 import { keccak_256 } from "@noble/hashes/sha3.js";
@@ -10,7 +12,7 @@ import {
 } from "@noble/hashes/utils.js";
 
 const TOKEN_2022 = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
-export const PROGRAM = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
+// Only for the signed historical example. Live fills use the current relay’s PDA.
 export const POOL = "2gYTLsbLGVQgEqkcQHNteHWmCDHVAaXJoQvS7pdD2QDS";
 export const VERIFIER = "2wdZXyWXYKQuZvhKeUNtx2V1Lxg2qcN6FNQsvU9nGK14";
 export const SAMPLE =
@@ -80,20 +82,25 @@ export function capturedCosts(history: Event[], archive: Archive, finalFee: numb
   return hex(sha256(text(evidence))) === COST_CAPTURE ? archive : undefined;
 }
 
-export function poolInfo(p: Account) {
+export function poolInfo(p: Account, active?: Deployment) {
   const b = base64(p.value.data[0]);
   check(
     p.value.owner === PROGRAM &&
       p.value.data[1] === "base64" &&
       b.length === 10096 &&
       hex(b.slice(0, 8)) === hex(text("DRGPOOL5")) &&
-      b[232] === 12 &&
-      hex(b.slice(72, 104)) === hex(base58(VERIFIER)),
+      b[232] === 12 && (b[234] === 1 || b[234] === 2) &&
+      hex(b.slice(40, 72)) === hex(base58(DEVNET_GENESIS)) &&
+      (!active || hex(b.slice(8, 40)) === hex(active.id)) &&
+      hex(b.slice(72, 104)) === hex(base58(active ? CURRENT_VERIFIER : VERIFIER)),
     "Unexpected Pool5 deployment",
   );
   const count = new DataView(b.buffer).getUint32(236, true),
     offset = 1392 + 32 * (count % 208);
   return {
+    address: active?.address ?? POOL,
+    verifier: active ? CURRENT_VERIFIER : VERIFIER,
+    fundingKey: hex(b.slice(104, 136)),
     id: b.slice(8, 40),
     scope: keccak_256(cat(text("DRGPOOL5/SCOPE/v1"), base58(PROGRAM), b.slice(40, 72), b.slice(8, 40))),
     vk: hex(b.slice(136, 168)),
@@ -124,18 +131,20 @@ export function pathRoot(cm: string, index: number, path: Step[]) {
 
 // Mirrors coreceipt_flash.rs::CoReceiptFillPublic::public_io, including wire indices.
 function statement(words: Uint8Array) {
-  check(words.length === 400, "Expected 50 public words");
-  const io = new Uint8Array(502);
-  io[0] = 50;
-  for (let i = 0; i < 50; i++) {
+  const count = words.length / 8;
+  check(count === 50 || count === 37, "Expected a Pool5 fill or funding statement");
+  const io = new Uint8Array(2 + 10 * count);
+  io[0] = count;
+  for (let i = 0; i < count; i++) {
     io[2 + 10 * i] = i;
     io.set(words.slice(8 * i, 8 * i + 8), 4 + 10 * i);
   }
   return hex(keccak_256(cat(Uint8Array.of(1, 0), keccak_256(io))));
 }
 
-export function inspect(tx: Tx, p: Account, sig: string) {
-  const pool = poolInfo(p),
+export function inspect(tx: Tx, p: Account, sig: string, active?: Deployment) {
+  check(active || sig === SAMPLE, "Missing live Pool5 deployment");
+  const pool = poolInfo(p, active),
     { meta, slot } = tx,
     m = tx.transaction.message,
     l = meta.loadedAddresses;
@@ -161,16 +170,16 @@ export function inspect(tx: Tx, p: Account, sig: string) {
     stage = account(begin, 1);
   check(
     begin.accounts[0]! < m.header.numRequiredSignatures &&
-      account(begin, 2) === POOL &&
-      account(begin, 6) === VERIFIER &&
+      account(begin, 2) === pool.address &&
+      account(begin, 6) === pool.verifier &&
       account(end, 0) === solver &&
-      account(end, 1) === POOL &&
+      account(end, 1) === pool.address &&
       account(end, 3) === account(begin, 5),
     "Pool, solver or fill lock mismatch",
   );
   const close = meta.innerInstructions
     .find((x) => x.index === at)
-    ?.instructions.find((i) => keys[i.programIdIndex] === VERIFIER);
+    ?.instructions.find((i) => keys[i.programIdIndex] === pool.verifier);
   check(
     close &&
       account(close, 1) === stage &&
@@ -178,21 +187,41 @@ export function inspect(tx: Tx, p: Account, sig: string) {
       meta.postBalances[begin.accounts[1]!] === 0,
     "Missing verifier close",
   );
-  const prefix = "Program return: " + VERIFIER + " ",
-    logs = meta.logMessages.filter((s) => s.startsWith(prefix));
-  check(logs.length === 1, "Expected a single verifier return");
-  const receipt = base64(logs[0]!.slice(prefix.length)),
-    tier = receipt[74];
-  check(
-    receipt.length === 80 &&
-      hex(receipt.slice(0, 8)) === hex(text("PQVERF02")) &&
-      receipt[72] === 1 &&
-      receipt[73] === 0 &&
-      receipt[75] === 0 &&
-      (tier === 1 || tier === 2) &&
-      hex(receipt.slice(8, 40)) === pool.vk,
-    "Receipt format or registered key mismatch",
-  );
+  // A funded fill has two verifier closes in program order. Refuse a
+  // second return without the matching funding instruction and statement.
+  const previous = ix[at - 1];
+  const funding = previous && keys[previous.programIdIndex] === PROGRAM &&
+    base58(previous.data)[0] === 98 ? previous : undefined;
+  const prefix = "Program return: " + pool.verifier + " ";
+  const logs = meta.logMessages.filter(s => s.startsWith(prefix));
+  check(logs.length === (funding ? 2 : 1), "Unexpected verifier return count");
+  function checkedReceipt(log: string, vk: string) {
+    const receipt = base64(log.slice(prefix.length));
+    const tier = receipt[74];
+    check(receipt.length === 80 && hex(receipt.slice(0, 8)) === hex(text("PQVERF02")) &&
+      receipt[72] === 1 && receipt[73] === 0 && receipt[75] === 0 &&
+      (tier === 1 || tier === 2) && tier >= pool.tier! &&
+      hex(receipt.slice(8, 40)) === vk, "Receipt format, tier or registered key mismatch");
+    return receipt;
+  }
+  const receipt = checkedReceipt(logs.at(-1)!, pool.vk);
+  const tier = receipt[74]!;
+  let fundingRoot: string | undefined;
+  if (funding) {
+    const bytes = base58(funding.data);
+    const fundingClose = meta.innerInstructions.find(x => x.index === at - 1)
+      ?.instructions.find(i => keys[i.programIdIndex] === pool.verifier);
+    check(active && fundingClose && bytes.length === 266 && !bytes.slice(225).some(Boolean) &&
+      account(funding, 0) === solver && account(funding, 2) === pool.address &&
+      account(funding, 6) === solver && account(funding, 7) === pool.verifier &&
+      account(funding, 1) !== stage && account(fundingClose, 1) === account(funding, 1) &&
+      hex(base58(fundingClose.data)) === "07" && meta.postBalances[funding.accounts[1]!] === 0,
+      "Expected a shielded spend with its own verifier close");
+    const fundingReceipt = checkedReceipt(logs[0]!, pool.fundingKey);
+    fundingRoot = statement(cat(bytes.slice(1, 33), pool.scope, bytes.slice(33, 233),
+      fundingBinding(active, base58(solver))));
+    check(hex(fundingReceipt.slice(40, 72)) === fundingRoot, "Incorrect funding statement");
+  }
   const b = base58(begin.data),
     settle = base58(end.data);
   check(
@@ -330,6 +359,7 @@ export function inspect(tx: Tx, p: Account, sig: string) {
     buy,
     sold,
     expected,
+    fundingRoot,
     rootFor,
     proceeds: hex(b.slice(369, 401)),
     nf: hex(b.slice(33, 65)),

@@ -93,6 +93,13 @@ try {
   }
   const owned = trace(first, end);
   const compact = await scanSyncPages(vault, owned.load, defaults);
+  // The recipient descriptor is public. An attacker can encrypt a real note to it
+  // at a made-up position. Its opening must match the claimed snapshot.
+  const badDeposit = structuredClone(first);
+  badDeposit.spine_tree.paths[2][0].siblings[1] = "cc".repeat(32);
+  await assert.rejects(() => scanSyncPages(vault, trace(badDeposit, end).load, defaults), /missing from this pool/);
+  await assert.rejects(() => vault.openDeposit(scope, compact.sync.poolRoot, 2, 1n,
+    notes[0], compact.sync.paths.get("2")), /missing from this pool/);
   assert.deepEqual(owned.requests, [0, 2, 0]);
   const emptyTrace = trace(first, end);
   let pairsScanned = 0;
@@ -164,6 +171,7 @@ try {
   // An incoming note in slot 0 is not an outgoing change receipt.
   const incoming = await scanSyncPages({
     scan: (...args) => vault.scan(...args),
+    openDeposit: (...args) => vault.openDeposit(...args),
     async scanJoinSplitMemos(...args) {
       return (await vault.scanJoinSplitMemos(...args)).filter(n => n.memoIndex === 0);
     },

@@ -1,3 +1,4 @@
+import { deployment, type Deployment } from "./pool5-deployment";
 import { stage, attachReplay, type Archive } from "./stage";
 import { DreggFiApi, explorerTransactionUrl } from "./api";
 import {
@@ -7,7 +8,6 @@ import {
   SAMPLE,
   POOL,
   PROGRAM,
-  VERIFIER,
   type Tx,
   type Event,
   type Account,
@@ -51,18 +51,19 @@ async function rpc<T>(method: string, ...params: unknown[]): Promise<T> {
   if (!body.result) throw Error("No finalized " + method + " result available");
   return body.result as T;
 }
-type Evidence = Pick<Capture, "transaction" | "pool"> & Partial<Pick<Capture, "path" | "leaf" | "history">>;
+type Evidence = { active?: Deployment } & Pick<Capture, "transaction" | "pool"> & Partial<Pick<Capture, "path" | "leaf" | "history">>;
 async function live(sig: string): Promise<Evidence> {
+  const active = sig === SAMPLE ? undefined : deployment(await api.status());
   const [transaction, pool] = await Promise.all([
     rpc<Tx>("getTransaction", sig, {
       encoding: "json",
-      maxSupportedTransactionVersion: 0,
+      maxSupportedTransactionVersion: 1,
       commitment: "finalized",
     }),
-    rpc<Account>("getAccountInfo", POOL, { encoding: "base64", commitment: "finalized" }),
+    rpc<Account>("getAccountInfo", active?.address ?? POOL, { encoding: "base64", commitment: "finalized" }),
   ]);
-  const f = inspect(transaction, pool, sig),
-    data: Evidence = { transaction, pool };
+  const f = inspect(transaction, pool, sig, active),
+    data: Evidence = { transaction, pool, ...(active ? { active } : {}) };
   await Promise.allSettled([
     rpc<(Event & { err: unknown })[]>("getSignaturesForAddress", f.stage, {
       limit: 1000,
@@ -89,7 +90,7 @@ async function live(sig: string): Promise<Evidence> {
 let blob = "";
 function render(data: Evidence, sig: string, archive?: Archive) {
   const { transaction: t, history: events = [], leaf, path } = data;
-  const f = inspect(t, data.pool, sig);
+  const f = inspect(t, data.pool, sig, sig === SAMPLE ? undefined : data.active);
   const buy = (v: bigint) => money(v, f.buyDecimals, f.buyMint);
   write("sold", money(f.sold, f.sellDecimals, f.sellMint));
   write("bought", buy(f.buy));
@@ -114,7 +115,9 @@ function render(data: Evidence, sig: string, archive?: Archive) {
   write("vk", "VK " + short(f.pool.vk));
   write(
     "exchange",
-    "Both vault balance changes match the amounts in the fill. The staging account closed in this transaction.",
+    f.fundingRoot
+      ? "Funding and fill statements match their receipts. Both proof stages closed. Both vault balance changes match the fill."
+      : "Both vault balance changes match the amounts in the fill. The staging account closed in this transaction.",
   );
   write("venue", short(f.exchange));
   let found = false;
@@ -207,8 +210,9 @@ function render(data: Evidence, sig: string, archive?: Archive) {
     "Proof staging account": f.stage,
     "Spent-order marker": f.marker,
     Program: PROGRAM,
-    Verifier: VERIFIER,
-    Pool5: POOL,
+    Verifier: f.pool.verifier,
+    Pool5: f.pool.address,
+    ...(f.fundingRoot ? { "Funding statement root": f.fundingRoot } : {}),
     "Pool minimum": tier(f.pool.tier),
     "Proof profile": tier(f.tier),
     Solver: f.solver,
