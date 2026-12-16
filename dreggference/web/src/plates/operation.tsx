@@ -1,4 +1,5 @@
-import {For, createMemo, createSignal, createUniqueId, onCleanup, onMount, type JSX} from "solid-js";
+import { watchWidth } from "./measure";
+import {For, createMemo, createSignal, createUniqueId, onMount, type JSX} from "solid-js";
 import {readStatement} from "../evidence";
 import {bytesToHex} from "../encoding";
 import {indexedStatement, statement} from "../coreceipt";
@@ -83,9 +84,7 @@ export function Operation(props:PlateProps){
   let board!:HTMLDivElement;
   const [narrow,setNarrow]=createSignal(false);
   onMount(()=>{
-    const observer=new ResizeObserver(([box])=>setNarrow(box!.contentRect.width<684));
-    observer.observe(board);
-    onCleanup(()=>observer.disconnect());
+    watchWidth(board,w=>setNarrow(w<684));
   });
   const turn=()=>narrow()?90:0;
   const [preview,setPreview]=createSignal<number>();

@@ -87,7 +87,21 @@ function ImageDesk(props:{initial:string;position:number}){
   const [copper,setCopper]=createSignal(plateMode==="copper");
   const [refresh,setRefresh]=createSignal(false);
   const [generation,remount]=createSignal(0);
-  let file!:HTMLInputElement, side!:HTMLDivElement;
+  const small=matchMedia("(max-width:950px)");
+  const [narrow,setNarrow]=createSignal(small.matches);
+  let file!:HTMLInputElement, side!:HTMLDialogElement;
+  let strip!:HTMLDivElement;
+  const [reading,setReading]=createSignal<number>();
+  function inspectSelection(){
+    if (!side || side.open || !narrow()) return;
+    stop();
+    side.showModal();
+    side.scrollTop=0;
+  }
+  function resizeInspector(){
+    if(side?.open)side.close();
+    setNarrow(small.matches);
+  }
   let epoch=0, frame=0, last=0;
   const put=(id:string,pos?:number,replace=false)=>{
     const view=related() ? (copper()?"/copper":"/patch") : "";
@@ -112,7 +126,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const objectCount=createMemo(()=>{version();return objects.size;});
   const pinned=createMemo(()=>{version();return Array.from(marks);});
   const evaluations=createMemo(()=>{version();return calls.slice(0,12);});
-  const [fit,setFit]=createSignal(false);
+
   const item=createMemo(()=>{version();return objects.get(focus());});
   const bundle=createMemo(()=>{version();return bundleFor(origin());});
   const primary=()=>bundle()?.proofs.at(-1);
@@ -127,10 +141,23 @@ function ImageDesk(props:{initial:string;position:number}){
   const length=(index:number)=>isHistory()||isSepolia()?duration():index===0?(compute()?12:6):index===1?11:8;
   const phase=(n:number)=>Math.max(0,Math.min(1,(clock()-startAt(n))/length(n)));
   const page=()=>Math.max(0,stages().filter((_,i)=>clock()>=startAt(i)).length-1);
+  // Keep the section keys in step with a reader who scrolls a paused trace.
+  function followReading(){
+    if(!bundle() || related() || playing() || !strip?.isConnected)return;
+    const top=Math.max(0,Math.min(strip.getBoundingClientRect().bottom,120));
+    let current:number|undefined;
+    for (let i=0; i<3; i++){
+      const r=document.getElementById("im-scene-"+i)?.getBoundingClientRect();
+      if(r && r.top<=top+48 && r.bottom>top)current=i;
+    }
+    setReading(current);
+  }
   function stop(){setPlaying(false);cancelAnimationFrame(frame);}
   function play(){
     if(playing()){stop();return;}
     if(clock()>=duration())setClock(0);
+    else if(reading()!==undefined && reading()!==page())setClock(startAt(reading()!));
+    setReading(undefined);
     setPlaying(true); last=performance.now();
     const advance=(t:number)=>{
       if(!playing())return;
@@ -147,7 +174,7 @@ function ImageDesk(props:{initial:string;position:number}){
     frame=requestAnimationFrame(advance);
   }
   function seek(n:number,t:number){
-    stop();
+    stop();setReading(undefined);
     setClock(startAt(n)+length(n)*Math.max(0,Math.min(1,t)));
   }
   // Selection is a link, including the selected wire offset. Refocusing
@@ -179,12 +206,14 @@ function ImageDesk(props:{initial:string;position:number}){
     put(id,pos,replace);
     queueMicrotask(()=>{
       side?.scrollTo(0,0);
-      if(!related()&&(pos!==undefined||isSepolia())&&matchMedia("(max-width:950px)").matches)side?.scrollIntoView({block:"start"});
+      if(!related() && (pos!==undefined || fromSearch || id.includes("/buyer-log") ||
+        id==="sepolia/router" || id==="sepolia/vault" || id.endsWith("/receipt")&&!nextStage))
+        inspectSelection();
     });
   };
   async function load(id:string,pos?:number,push=true){
     const current=++epoch;
-    stop();setBusy(true);setFailure("");setNotice("");setOpen(false);
+    stop();setReading(undefined);setBusy(true);setFailure("");setNotice("");setOpen(false);
     try{
       const x=await restore(id);
       if(current!==epoch)return;
@@ -198,6 +227,7 @@ function ImageDesk(props:{initial:string;position:number}){
         id.endsWith("/proof") || id.endsWith("/key") ? 1 : 0;
       if(!related()&&bundle()&&lane)queueMicrotask(()=>go(lane));
       if(push)put(id,pos);
+      if(!related() && pos!==undefined)queueMicrotask(inspectSelection);
     }catch(e){if(current===epoch)setFailure(e instanceof Error?e.message:"Could not load this object.");}
     finally{if(current===epoch)setBusy(false);}
   }
@@ -249,6 +279,8 @@ function ImageDesk(props:{initial:string;position:number}){
   onMount(()=>{
     if(!isSepolia())void prepareVerifier().catch(()=>{ /* show any failure on the actual operation */ });
     imageEvents.addEventListener("update",update);
+    small.addEventListener("change",resizeInspector);
+    window.addEventListener("scroll",followReading,{passive:true});
     const follow=(e:Event)=>void load((e as CustomEvent<string>).detail);
     imageEvents.addEventListener("focus",follow);
     const interval=setInterval(async()=>{
@@ -257,6 +289,8 @@ function ImageDesk(props:{initial:string;position:number}){
       catch{if(isPool())setFailure("Pool refresh failed. Displaying the last observed state.");}
     },15000);
     onCleanup(()=>{stop();epoch++;clearInterval(interval);
+      small.removeEventListener("change",resizeInspector);
+      window.removeEventListener("scroll",followReading);
       imageEvents.removeEventListener("update",update);imageEvents.removeEventListener("focus",follow);});
     void load(props.initial,props.position>=0?props.position:undefined,false);
   });
@@ -282,7 +316,7 @@ function ImageDesk(props:{initial:string;position:number}){
     }catch(e){setFailure(e instanceof Error?e.message:"No export for this selection.");}
   };
   const current=()=>{version();return labelFor(origin());};
-  return <section class="im-view" aria-label="Computation image" classList={{"is-fit":fit()}}>
+  return <section class="im-view" aria-label="Computation image">
     <div class="im-bar">
       <h1>Image</h1>
       <div class="im-selection">
@@ -328,7 +362,7 @@ function ImageDesk(props:{initial:string;position:number}){
       <div class="im-notice" role="status" classList={{"im-error":!!failure()}}>{failure()||notice()||"Reading public objects…"}</div>
     </Show>
     <Show when={item()}>{_item=><>
-      <div class="im-play">
+      <div class="im-play" ref={strip}>
         <Show when={bundle()||isHistory()||isSepolia()}>
           <div class="im-deck">
           <button class="im-rewind" title="Return to start" aria-label="Return to start" onClick={()=>{showWiring(false);go(0)}}>
@@ -348,16 +382,16 @@ function ImageDesk(props:{initial:string;position:number}){
                   e.preventDefault();showWiring(false);
                   go(Math.min(stages().length-1,Math.max(0,page()+(e.key==="PageUp"?-1:1))));
                 } else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){
-                  e.preventDefault();stop();showWiring(false);
+                  e.preventDefault();stop();showWiring(false);setReading(undefined);
                   setClock(t=>Math.max(0,Math.min(duration(),t+(e.key==="ArrowLeft"?-1:1)*(e.shiftKey ? .1 : 1))));
                 }
               }}
-              onInput={e=>{stop();showWiring(false);setClock(+e.currentTarget.value)}}/>
+              onInput={e=>{stop();showWiring(false);setReading(undefined);setClock(+e.currentTarget.value)}}/>
             <time title="Animation time, seconds">{clock().toFixed(1).padStart(4,"0")}<small> / {duration()}s</small></time>
           </div>
           <SpeedDial step={speed()} change={setSpeed}/>
           <div class="im-steps"><For each={stages()}>{(name,i)=>
-            <button aria-pressed={!related()&&i()===page()} onClick={()=>{showWiring(false);go(i())}}>{name}</button>
+            <button aria-pressed={!related()&&i()===(playing()?page():reading()??page())} onClick={()=>{showWiring(false);go(i())}}>{name}</button>
           }</For></div>
           <button class="im-back" aria-pressed={related()} title="Turn over the panel to trace object connections" onClick={()=>showWiring(!related())}>
             <svg aria-hidden="true" viewBox="0 0 26 22" width="24" height="19" fill="none" stroke="currentColor" stroke-width="1.8">
@@ -365,13 +399,16 @@ function ImageDesk(props:{initial:string;position:number}){
               <circle cx="5" cy="6" r="3"/><circle cx="20" cy="16" r="3"/><circle cx="20" cy="6" r="2"/><circle cx="5" cy="16" r="2"/>
             </svg>Relations
           </button>
-          <Show when={!isSepolia()}><button class="im-fit" aria-pressed={fit()} onClick={()=>setFit(v=>!v)}>{fit()?"Detail":"Fit"}</button></Show>
+
         </Show>
         <Show when={isPool()}>
           <button aria-pressed={refresh()} onClick={()=>setRefresh(!refresh())}>{refresh()?"Live · 15 s":"Paused"}</button>
           <a href="#activity">Pool activity</a>
         </Show>
         <Show when={recordedRun(focus())}>{href=><a href={href()}>← Open recorded run</a>}</Show>
+        <Show when={narrow()}>
+          <button class="im-inspect-key" title={"Inspect "+item()!.title} onClick={inspectSelection}>Inspect</button>
+        </Show>
         <span class="im-count">{objectCount()} objects</span>
       </div>
       <div class="im-surface">
@@ -407,6 +444,13 @@ function ImageDesk(props:{initial:string;position:number}){
                 </Show>
               </div>
               <div id="im-scene-1" class="im-scene">
+                <div class="im-orientation"><strong>What does the verifier check?</strong>
+                  <span>{p.kind==="payword" ? "The prover shows that a voucher authorizes the worker’s payment. The buyer checked model computation separately." :
+                    p.kind==="fill" ? "The prover ties the delivered notes to the agreed order and its minimum return." :
+                    p.kind==="funding" ? "The funding proof shows that spendable notes cover the order and change." :
+                    "The prover shows authority to spend and conservation of value without naming the input notes."}</span>
+                  <span>Follow the verifier from the public statement to the sampled bytes it checks against the prover’s commitments.</span>
+                </div>
                 <Show when={p.proof&&p.vk} fallback={<div class="im-heading">Stage payload unavailable · <a href={"#explorer/"+b.signature}>Recover upload history</a></div>}>
                   <Argument {...plate(b,p,1)}/>
                   <FoldLanes {...plate(b,p,1)}/>
@@ -417,12 +461,18 @@ function ImageDesk(props:{initial:string;position:number}){
             </>;
           }}</Show>
         </div>
-        <div ref={side} class="im-side" tabindex="-1" aria-label="Selected object">
+        <dialog ref={side} open={!narrow()} class="im-side" aria-label="Selected object"
+          onClick={e=>{if(e.target===side && narrow())side.close()}}>
+          <Show when={narrow()}>
+            <div class="im-close-row"><span>Inspector</span>
+              <button type="button" onClick={()=>side.close()}>Back to diagram</button>
+            </div>
+          </Show>
           <Show when={String(generation())+focus()} keyed>{_id=> <Inspector item={item()!} onPick={select} at={at()}
             changeByte={n=>{setAt(n);put(focus(),n,true);}} busy={busy()} run={run} revision={version()}
             pinned={pinned().includes(focus())} pin={()=>{if(!marks.delete(focus()))marks.add(focus());update();}}/>
           }</Show>
-        </div>
+        </dialog>
       </div>
       <Show when={pinned().length>0}>
         <div class="im-pins"><h2>Pinned objects</h2>

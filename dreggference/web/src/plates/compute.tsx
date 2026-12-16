@@ -1,4 +1,5 @@
-import { createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { watchWidth } from "./measure";
+import { createMemo, createSignal, For, onMount, Show } from "solid-js";
 import { bytesToHex, hexToBytes } from "../encoding";
 import { modelSize } from "../buyer/model-loader";
 import { offerObject } from "../image";
@@ -348,11 +349,7 @@ export function Compute(props:PlateProps) {
   const [panelWidth,setPanelWidth]=createSignal(window.innerWidth);
   const narrow=()=>panelWidth()<790;
   onMount(()=>{
-    const measure=()=>setPanelWidth(scope.clientWidth);
-    const observer=new ResizeObserver(measure);
-    observer.observe(scope);
-    onCleanup(()=>observer.disconnect());
-    measure();
+    watchWidth(scope,setPanelWidth);
     if(initial==="simd"||initial==="gpu") requestAnimationFrame(()=>scope?.scrollIntoView({block:"start"}));
   });
   return <>
