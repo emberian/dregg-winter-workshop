@@ -337,6 +337,43 @@ fn transient_rpc_error(err: &Value) -> bool {
 }
 
 impl RpcChainClient {
+    /// Irreversible local retention decisions use a separate, trusted RPC observation.
+    /// Keep the confirmed clock for receipt admission and transaction progress.
+    pub(crate) fn defense_retention_slot(&self, program: &Address) -> Result<u64, ChainError> {
+        use dreggference_wire::protocol::{DEFAULT_DISPUTE_OPEN_SLOTS, MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS};
+        let mut reader = self.clone();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        reader.request_deadline = Some(reader.request_deadline.map_or(deadline, |d| d.min(deadline)));
+        let (address, bump) = config_pda(program);
+        let snapshot = |commitment: &str| -> Result<(u64, u64), ChainError> {
+            let result = reader.rpc_call("getAccountInfo", json!([
+                address.to_string(), {"encoding":"base64", "commitment":commitment}
+            ]))?;
+            let slot = result.pointer("/context/slot").and_then(Value::as_u64)
+                .ok_or_else(|| ChainError::Decode("missing defense config slot".into()))?;
+            let value = &result["value"];
+            let account = Self::decode_account_info(value)?
+                .filter(|a| a.owner == *program && a.lamports > 0 && value["executable"] == false
+                    && value["data"][1] == "base64" && a.data.len() == ProtocolConfig::LEN)
+                .ok_or_else(|| ChainError::Decode("invalid defense config account".into()))?;
+            let config = ProtocolConfig::unpack(&account.data)
+                .filter(|cfg| cfg.bump == bump && cfg.challenge_window_slots >= MIN_ONCHAIN_CHALLENGE_WINDOW_SLOTS
+                    && ProtocolConfig::min_required_unbond_slots(cfg.challenge_window_slots)
+                        .is_some_and(|floor| cfg.unbond_slots >= floor))
+                .ok_or_else(|| ChainError::Decode("invalid defense retention policy".into()))?;
+            Ok((slot, config.challenge_window_slots))
+        };
+        // These observations share an RPC trust assumption. Defer through an
+        // in-flight policy change instead of combining different schedules.
+        let (slot, window) = snapshot("finalized")?;
+        let (confirmed, pending) = snapshot("confirmed")?;
+        if slot > confirmed || window != pending {
+            return Err(ChainError::Rpc("inconsistent defense retention observations".into()));
+        }
+        // The journal's fixed interval already includes the default open window.
+        Ok(slot.saturating_sub(window.saturating_sub(DEFAULT_DISPUTE_OPEN_SLOTS)))
+    }
+
     pub fn new(rpc_url: impl Into<String>) -> Result<Self, ChainError> {
         let url = rpc_url.into();
         if url.to_ascii_lowercase().contains("mainnet") {

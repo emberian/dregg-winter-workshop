@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Private worker and loopback RPC. No network fixture or deployed program needed.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 CARGO_BUILD_JOBS=2 SOLANA_RAYON_THREADS=2
+export SWARM_MEM_MAX=${SWARM_MEM_MAX:-10G} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
+runner=()
+if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+"${runner[@]}" lean +leanprover/lean4:v4.37.0-rc2 -j2 consensus/compiler/Journal.lean
+node_tests=(cargo test --locked --offline -j2 -p dreggference-node --lib --)
+"${runner[@]}" "${node_tests[@]}" --test-threads=1 --nocapture \
+    defense_journal::tests:: court_watcher_defends_dispute58_from_restarted_defense_journal \
+    metered_worker defense_expiry_reads_finalized \
+    offline_receipt_time expired_slot_refresh receipt_slots_follow
+"${runner[@]}" "${node_tests[@]}" --ignored --exact --nocapture \
+    defense_journal::tests::measure_defense_compaction

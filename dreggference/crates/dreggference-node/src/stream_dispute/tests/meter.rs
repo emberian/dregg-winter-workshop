@@ -16,6 +16,15 @@ use std::time::Instant;
 
 #[test]
 fn metered_worker_survives_restart_and_court_expiry() {
+    check_meter_retention(4_098);
+}
+
+#[test]
+fn metered_worker_compacts_one_file_without_losing_the_live_opening() {
+    check_meter_retention(17);
+}
+
+fn check_meter_retention(gap: u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker.defenses");
     let meter_dir = tempfile::tempdir().unwrap();
@@ -45,9 +54,8 @@ fn metered_worker_survives_restart_and_court_expiry() {
     let worker_pk = worker.verifying_key().to_bytes();
     const CONTEXT: &[u8] = b"DRGCHN/AKWDEF/v1";
     const FIRST: u64 = 10_002;
-    // Crossing the 4,096-slot segment boundary lets the first answer expire alone.
     for seq in 1..=2u64 {
-        let slot = FIRST + (seq - 1) * 4_098;
+        let slot = FIRST + (seq - 1) * gap;
         let seed = seq.to_le_bytes();
         let session =
             StreamSession::new(&params, &crs, 2, &SeedSource::FixedForBenchmark(&seed)).unwrap();
@@ -160,24 +168,42 @@ fn metered_worker_survives_restart_and_court_expiry() {
 
     let boundary = FIRST + DEFAULT_DISPUTE_OPEN_SLOTS + COURT_WINDOW_SLOTS;
     let (mut journal, _) = DefenseJournal::open_at(&path, boundary).unwrap();
-    for (ticket, (receipt, sig, opening)) in tickets.iter().zip(answers) {
-        let signed = SignedStreamReceipt::from_bytes(&receipt).unwrap();
+    for (ticket, (receipt, sig, opening)) in tickets.iter().zip(&answers) {
+        let signed = SignedStreamReceipt::from_bytes(receipt).unwrap();
         assert_eq!(signed.receipt.worker, worker_pk);
         assert_eq!(&signed.pq.pk, pq.pk());
         assert!(signed.verify_worker_sig());
         assert_eq!(ticket.job.receipt, signed.digest());
-        assert!(mldsa44_verify(pq.pk(), &ticket.evidence, CONTEXT, &sig));
+        assert!(mldsa44_verify(pq.pk(), &ticket.evidence, CONTEXT, sig));
         let (key, defenses) = journal
             .find_by_y_root(&signed.receipt.y_root)
             .unwrap()
             .unwrap();
         assert_eq!(key, (signed.receipt.tab, signed.receipt.seq));
-        assert_eq!(defenses[0].open_y_args(1, 139).unwrap(), opening);
+        assert_eq!(&defenses[0].open_y_args(1, 139).unwrap(), opening);
     }
     drop(journal);
+    let before = std::fs::metadata(&path).unwrap().len();
     let (mut journal, _) = DefenseJournal::open_at(&path, boundary + 1).unwrap();
     assert!(journal.find_by_y_root(&roots[0]).unwrap().is_none());
-    assert!(journal.find_by_y_root(&roots[1]).unwrap().is_some());
+    let (key, kept) = journal.find_by_y_root(&roots[1]).unwrap().unwrap();
+    assert_eq!(key, ([0xc5; 32], 2));
+    assert_eq!(kept[0].open_y_args(1, 139).unwrap(), answers[1].2);
+    drop(journal);
+    let after = std::fs::metadata(&path).unwrap().len();
+    if gap == 17 {
+        assert!(after < before);
+    }
+    let (mut journal, _) = DefenseJournal::open_at(&path, boundary + gap).unwrap();
+    let (_, live) = journal.find_by_y_root(&roots[1]).unwrap().unwrap();
+    assert_eq!(live[0].open_y_args(1, 139).unwrap(), answers[1].2);
+    drop(journal);
+    let (mut journal, recovered) = DefenseJournal::open_at(&path, boundary + gap + 1).unwrap();
+    assert!(recovered.is_empty());
+    assert!(journal.find_by_y_root(&roots[1]).unwrap().is_none());
+    let idle = std::fs::metadata(&path).unwrap().len();
+    assert!(idle < after);
+    eprintln!("meter gap={gap} active bytes {before} -> {after} -> {idle}");
     assert!(matches!(
         Archive::reopen(meter_dir.path(), enrollment, &tickets[..1]),
         Err(Error::StaleTickets)

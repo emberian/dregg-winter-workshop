@@ -18,6 +18,21 @@ def size (xs : File) : Nat := (xs.map Frame.bytes).sum
 
 def live (slot : Nat) (f : Frame) : Bool := decide (slot - f.issued ≤ 53430)
 
+/-- The receiver takes a finalized config observation. Preserve the
+    default minimum and extend it for a longer challenge window. -/
+def watermark (slot window : Nat) := slot - (window - 14400)
+
+private theorem adjust (slot issued window base court : Nat) :
+    slot - (window - base) - issued ≤ base + court ↔
+      slot ≤ issued + max base window + court := by omega
+
+theorem window_exact (slot window : Nat) (f : Frame) :
+    live (watermark slot window) f = true ↔
+      slot ≤ f.issued + max (14400 : Nat) window + 39030 := by
+  unfold live watermark
+  rw [decide_eq_true_iff]
+  exact adjust slot f.issued window 14400 39030
+
 def due (slot : Nat) (xs : File) := xs.filter (live slot)
 
 structure Restart where
@@ -114,6 +129,7 @@ theorem clock_matters :
     due 63432 (run [first, second] [⟨[], 63433, true⟩]).1 ≠ due 63432 [first, second] := by decide
 
 #print axioms amortized
+#print axioms window_exact
 #print axioms obligations
 #print axioms mixed_boundary
 #print axioms clock_matters
