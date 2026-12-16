@@ -10,7 +10,7 @@ import { Connections } from "./patchbay";
 import { PAYWORD } from "./payword-statement";
 import { BROWSER_PAYWORD } from "./payword-statement";
 import { FUNDED_SWAP } from "./proof-history";
-import { TRANSFER } from "./coreceipt";
+import { SAMPLE, TRANSFER } from "./coreceipt";
 import { Operation } from "./plates/operation";
 import { Compute, registerRunItem } from "./plates/compute";
 import { FoldLanes } from "./plates/fold-lanes";
@@ -37,6 +37,14 @@ const viewId=(v:string)=>v.startsWith("tx/")?v.split("/").slice(0,2).join("/"):
   v.startsWith("history/32")?"history/32":v.startsWith("sepolia/")?"sepolia":v;
 const sepoliaTime=(id:string)=>Number(/^sepolia\/([0-4])(?:\/|$)/.exec(id)?.[1]??0)*5;
 const labelFor=(v:string)=>entries.find(([id])=>id===v)?.[1]??objects.get(v)?.title??"Object";
+function recordedRun(id:string){
+  // The recorded swap opens the original Solana transaction. Other runs
+  // and their descendants share a research/<operation>/<run> root.
+  const [kind,operation,run]=id.split("/");
+  if(kind==="tx"&&operation===SAMPLE)return "#protocol/swap/devnet";
+  if(kind==="research"&&objects.get(`research/${operation}/${run}`)?.kind==="ResearchRun")
+    return `#protocol/${operation}/${run}`;
+}
 function safeId(value?:string){
   const route=entries.find(entry=>entry[2]===value);
   if(route) return route[0];
@@ -86,7 +94,13 @@ function ImageDesk(props:{initial:string;position:number}){
     const route=entries.find(([key])=>key===id);
     const name=view&&pos===undefined ? (route?.[2]??id) : id;
     const hash=linkTo(name,pos)+view;
-    if(location.hash!==hash)history[replace?"replaceState":"pushState"](null,"",hash);
+    if(location.hash===hash)return;
+    history[replace?"replaceState":"pushState"](null,"",hash);
+    // History updates keep playback in place and don't fire hashchange. Only
+    // chain-specific objects should retarget the shell's settlement links.
+    const network=viewId(id)==="sepolia"?"ethereum":
+      id.startsWith("tx/")||id==="pool"||id.startsWith("live/")?"solana":undefined;
+    if(network)document.dispatchEvent(new CustomEvent("dregg-image-network",{detail:{network}}));
   };
   function showWiring(next:boolean,back=copper()){
     if (next===related() && back===copper()) return;
@@ -357,6 +371,7 @@ function ImageDesk(props:{initial:string;position:number}){
           <button aria-pressed={refresh()} onClick={()=>setRefresh(!refresh())}>{refresh()?"Live · 15 s":"Paused"}</button>
           <a href="#activity">Pool activity</a>
         </Show>
+        <Show when={recordedRun(focus())}>{href=><a href={href()}>← Open recorded run</a>}</Show>
         <span class="im-count">{objectCount()} objects</span>
       </div>
       <div class="im-surface">

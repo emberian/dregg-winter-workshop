@@ -81,10 +81,22 @@ try {
       await page.evaluate(()=>{location.hash="activity/"+"x".repeat(88)});
       await root.getByText(/Requested transaction missing/).waitFor();
       assert.equal(transactions.length,seen);
-      await page.evaluate(sig=>{location.hash="activity/"+sig},signature);
+      // Choose the second finalized row. Entering the proof inspector and
+      // going Back must restore that row, not the missing target or first row.
+      await root.locator('[data-sig="'+signature+'"]').click();
       await root.getByText("Inspect proof").waitFor();
+      assert.equal(new URL(page.url()).hash,"#activity/"+signature);
       assert.equal(transactions.length,seen+1);
+      await root.getByText("Inspect proof").click();
+      await page.locator("#explorer-view article").waitFor();
+      assert.equal(await page.locator("#explorer-view #sig").inputValue(),signature);
+      await page.goBack();
+      await root.getByText("Inspect proof").waitFor();
+      assert.equal(new URL(page.url()).hash,"#activity/"+signature);
       assert.equal(await root.locator("[data-sig][aria-pressed=true]").getAttribute("data-sig"),signature);
+      await root.getByRole("searchbox").fill("missing");
+      await root.getByText("No matching transactions.").waitFor();
+      await page.waitForURL(/#activity$/);
       net=false;
       await root.getByText("Refresh",{exact:true}).click();
       await root.getByText(/Devnet history unavailable/).waitFor();
