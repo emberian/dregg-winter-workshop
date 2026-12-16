@@ -1,0 +1,1360 @@
+{
+  "draws": 12,
+  "layer_order": [
+    55,
+    59,
+    63
+  ],
+  "coffee_level": 0.10825368893779264,
+  "field": {
+    "prime": 2147483647,
+    "one_coordinate": {
+      "rank": 1,
+      "strip_ranks": [
+        1,
+        0,
+        0,
+        0
+      ],
+      "rows": 1,
+      "cols": 1,
+      "entries": 1
+    }
+  },
+  "garden": {
+    "clean_level": 0.01577241767690471,
+    "zero": {
+      "state_bit_equal": true,
+      "changed_logits": 0,
+      "changed_tail_logits": 0,
+      "tail_max_abs": 0.0,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 248068,
+        "gap": 0.03981208801269531,
+        "new_gap": 0.03981208801269531
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        },
+        "ffn_down": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        },
+        "residual": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        }
+      },
+      "level": 0.01577241767690471,
+      "layers": [
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        },
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        },
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        }
+      ]
+    },
+    "sustained": {
+      "state_bit_equal": false,
+      "changed_logits": 2979813,
+      "changed_tail_logits": 2483176,
+      "tail_max_abs": 0.08351945877075195,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 248068,
+        "gap": 0.03981208801269531,
+        "new_gap": 0.012602806091308594
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.005773042479559554,
+      "layers": [
+        {
+          "relative_norm": 0.0099999971,
+          "pairwise_drift": 3.8479929e-09,
+          "signed_mean": -0.0099999971,
+          "max_abs_projection": 0.010000002,
+          "coherence": 1.0,
+          "tail_share": 0.83333357,
+          "peak_share": 0.083333413
+        },
+        {
+          "relative_norm": 0.0083820594,
+          "pairwise_drift": 0.00053151678,
+          "signed_mean": -0.0071000692,
+          "max_abs_projection": 0.0086480998,
+          "coherence": 0.8007096,
+          "tail_share": 0.84132977,
+          "peak_share": 0.12102921
+        },
+        {
+          "relative_norm": 0.0052097277,
+          "pairwise_drift": 0.00099386074,
+          "signed_mean": -0.0027606172,
+          "max_abs_projection": 0.0034129528,
+          "coherence": 0.4805248,
+          "tail_share": 0.80362611,
+          "peak_share": 0.11085029
+        }
+      ]
+    },
+    "pulse": {
+      "state_bit_equal": false,
+      "changed_logits": 2731476,
+      "changed_tail_logits": 2483156,
+      "tail_max_abs": 0.0485076904296875,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 8160,
+        "gap": 0.03981208801269531,
+        "new_gap": -0.05932331085205078
+      },
+      "changed_draws": [
+        [
+          1,
+          248068,
+          8160
+        ]
+      ],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "ffn_down": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "residual": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        }
+      },
+      "level": 0.012911989463724224,
+      "layers": [
+        {
+          "relative_norm": 0.0099999995,
+          "pairwise_drift": 0.0079308049,
+          "signed_mean": -0.0028867512,
+          "max_abs_projection": 0.034641014,
+          "coherence": 0.083333333,
+          "tail_share": 0.0,
+          "peak_share": 1.0
+        },
+        {
+          "relative_norm": 0.0071835947,
+          "pairwise_drift": 0.0042320106,
+          "signed_mean": -0.0016353297,
+          "max_abs_projection": 0.018837769,
+          "coherence": 0.087199264,
+          "tail_share": 0.052625954,
+          "peak_share": 0.94737405
+        },
+        {
+          "relative_norm": 0.00550448,
+          "pairwise_drift": 0.0031458583,
+          "signed_mean": -0.00041216044,
+          "max_abs_projection": 0.0057828031,
+          "coherence": 0.097365315,
+          "tail_share": 0.14043394,
+          "peak_share": 0.85956606
+        }
+      ]
+    },
+    "balanced": {
+      "state_bit_equal": false,
+      "changed_logits": 2731480,
+      "changed_tail_logits": 2483160,
+      "tail_max_abs": 0.043753981590270996,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 8160,
+        "gap": 0.03981208801269531,
+        "new_gap": -0.05932331085205078
+      },
+      "changed_draws": [
+        [
+          1,
+          248068,
+          8160
+        ]
+      ],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        },
+        "ffn_down": {
+          "rank": 11,
+          "strip_ranks": [
+            11,
+            11,
+            11,
+            11
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        },
+        "residual": {
+          "rank": 11,
+          "strip_ranks": [
+            11,
+            11,
+            11,
+            11
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        }
+      },
+      "level": 0.01580772190035357,
+      "layers": [
+        {
+          "relative_norm": 0.010488088,
+          "pairwise_drift": 0.0086579531,
+          "signed_mean": 1.1898609e-09,
+          "max_abs_projection": 0.034641014,
+          "coherence": 9.7227298e-13,
+          "tail_share": 0.090909159,
+          "peak_share": 0.90909084
+        },
+        {
+          "relative_norm": 0.0076758778,
+          "pairwise_drift": 0.0047402375,
+          "signed_mean": 0.00049091586,
+          "max_abs_projection": 0.018837769,
+          "coherence": 0.037236391,
+          "tail_share": 0.17024664,
+          "peak_share": 0.82975336
+        },
+        {
+          "relative_norm": 0.0057613766,
+          "pairwise_drift": 0.0032882997,
+          "signed_mean": 0.00042893595,
+          "max_abs_projection": 0.0057828031,
+          "coherence": 0.086818674,
+          "tail_share": 0.21538007,
+          "peak_share": 0.78461993
+        }
+      ]
+    },
+    "single": {
+      "state_bit_equal": false,
+      "changed_logits": 2731460,
+      "changed_tail_logits": 2483144,
+      "tail_max_abs": 0.033069610595703125,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 248068,
+        "gap": 0.03981208801269531,
+        "new_gap": 0.013878822326660156
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "ffn_down": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "residual": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        }
+      },
+      "level": 0.014948030044880907,
+      "layers": [
+        {
+          "relative_norm": 0.0028867461,
+          "pairwise_drift": 0.0023116354,
+          "signed_mean": -0.00083333181,
+          "max_abs_projection": 0.0099999817,
+          "coherence": 0.083333333,
+          "tail_share": 0.0,
+          "peak_share": 1.0
+        },
+        {
+          "relative_norm": 0.0025444593,
+          "pairwise_drift": 0.0012534628,
+          "signed_mean": -0.00045343344,
+          "max_abs_projection": 0.005453067,
+          "coherence": 0.0858483,
+          "tail_share": 0.33019715,
+          "peak_share": 0.66980285
+        },
+        {
+          "relative_norm": 0.0024839741,
+          "pairwise_drift": 0.00096926629,
+          "signed_mean": -2.6011066e-05,
+          "max_abs_projection": 0.0016801413,
+          "coherence": 0.098865254,
+          "tail_share": 0.59089043,
+          "peak_share": 0.40910957
+        }
+      ]
+    },
+    "random": {
+      "state_bit_equal": false,
+      "changed_logits": 2979815,
+      "changed_tail_logits": 2483179,
+      "tail_max_abs": 0.07387292385101318,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 248068,
+        "gap": 0.03981208801269531,
+        "new_gap": 0.03815937042236328
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.015578707530714093,
+      "layers": [
+        {
+          "relative_norm": 0.0099999981,
+          "pairwise_drift": 1.3181734e-09,
+          "signed_mean": -0.00019330836,
+          "max_abs_projection": 0.00019331038,
+          "coherence": 1.0,
+          "tail_share": 0.83333329,
+          "peak_share": 0.083333369
+        },
+        {
+          "relative_norm": 0.0086463458,
+          "pairwise_drift": 0.00028899034,
+          "signed_mean": -0.00017180115,
+          "max_abs_projection": 0.0007204187,
+          "coherence": 0.8356911,
+          "tail_share": 0.83513132,
+          "peak_share": 0.095251046
+        },
+        {
+          "relative_norm": 0.0055270798,
+          "pairwise_drift": 0.00041723735,
+          "signed_mean": 2.0320404e-05,
+          "max_abs_projection": 0.00074547387,
+          "coherence": 0.63079289,
+          "tail_share": 0.81495362,
+          "peak_share": 0.09985826
+        }
+      ]
+    },
+    "strong": {
+      "state_bit_equal": false,
+      "changed_logits": 2979840,
+      "changed_tail_logits": 2483200,
+      "tail_max_abs": 1.5156173706054688,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 8160,
+        "gap": 0.03981208801269531,
+        "new_gap": -0.7874317169189453
+      },
+      "changed_draws": [
+        [
+          1,
+          248068,
+          8160
+        ]
+      ],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": -0.18120045038987787,
+      "layers": [
+        {
+          "relative_norm": 0.2,
+          "pairwise_drift": 3.4752165e-09,
+          "signed_mean": -0.2,
+          "max_abs_projection": 0.2,
+          "coherence": 1.0,
+          "tail_share": 0.83333334,
+          "peak_share": 0.083333337
+        },
+        {
+          "relative_norm": 0.16146806,
+          "pairwise_drift": 0.01294033,
+          "signed_mean": -0.14185164,
+          "max_abs_projection": 0.16750536,
+          "coherence": 0.84679242,
+          "tail_share": 0.84313552,
+          "peak_share": 0.11847428
+        },
+        {
+          "relative_norm": 0.092687623,
+          "pairwise_drift": 0.022535919,
+          "signed_mean": -0.056880996,
+          "max_abs_projection": 0.06994687,
+          "coherence": 0.58619328,
+          "tail_share": 0.79185305,
+          "peak_share": 0.12963673
+        }
+      ]
+    },
+    "reverse": {
+      "state_bit_equal": false,
+      "changed_logits": 2979809,
+      "changed_tail_logits": 2483173,
+      "tail_max_abs": 0.080474853515625,
+      "draw_1": {
+        "base": 248068,
+        "runner": 8160,
+        "winner": 248068,
+        "gap": 0.03981208801269531,
+        "new_gap": 0.07716083526611328
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.025767065443421108,
+      "layers": [
+        {
+          "relative_norm": 0.0099999997,
+          "pairwise_drift": 9.1711744e-10,
+          "signed_mean": 0.0099999997,
+          "max_abs_projection": 0.010000003,
+          "coherence": 1.0,
+          "tail_share": 0.83333324,
+          "peak_share": 0.083333394
+        },
+        {
+          "relative_norm": 0.0084948643,
+          "pairwise_drift": 0.00053621709,
+          "signed_mean": 0.0072378784,
+          "max_abs_projection": 0.0087780308,
+          "coherence": 0.80560573,
+          "tail_share": 0.84663879,
+          "peak_share": 0.12325088
+        },
+        {
+          "relative_norm": 0.0051387529,
+          "pairwise_drift": 0.00076111327,
+          "signed_mean": 0.0028097067,
+          "max_abs_projection": 0.0034887578,
+          "coherence": 0.50611101,
+          "tail_share": 0.81605814,
+          "peak_share": 0.10698476
+        }
+      ]
+    }
+  },
+  "ice": {
+    "clean_level": 0.12419847182766214,
+    "zero": {
+      "state_bit_equal": true,
+      "changed_logits": 0,
+      "changed_tail_logits": 0,
+      "tail_max_abs": 0.0,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 3.8993120193481445
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        },
+        "ffn_down": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        },
+        "residual": {
+          "rank": 0,
+          "strip_ranks": [
+            0,
+            0,
+            0,
+            0
+          ],
+          "rows": 0,
+          "cols": 0,
+          "entries": 0
+        }
+      },
+      "level": 0.12419847182766214,
+      "layers": [
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        },
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        },
+        {
+          "relative_norm": 0.0,
+          "pairwise_drift": 0.0,
+          "signed_mean": 0.0,
+          "max_abs_projection": 0.0,
+          "coherence": null,
+          "tail_share": null,
+          "peak_share": null
+        }
+      ]
+    },
+    "sustained": {
+      "state_bit_equal": false,
+      "changed_logits": 2979799,
+      "changed_tail_logits": 2483165,
+      "tail_max_abs": 0.07782459259033203,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 3.942946434020996
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.11433483933393501,
+      "layers": [
+        {
+          "relative_norm": 0.0099999991,
+          "pairwise_drift": 2.3754017e-09,
+          "signed_mean": -0.0099999991,
+          "max_abs_projection": 0.010000002,
+          "coherence": 1.0,
+          "tail_share": 0.83333346,
+          "peak_share": 0.083333377
+        },
+        {
+          "relative_norm": 0.008001836,
+          "pairwise_drift": 0.00038400723,
+          "signed_mean": -0.0065893781,
+          "max_abs_projection": 0.0069452865,
+          "coherence": 0.80205934,
+          "tail_share": 0.84111133,
+          "peak_share": 0.092047435
+        },
+        {
+          "relative_norm": 0.0048177136,
+          "pairwise_drift": 0.00088605874,
+          "signed_mean": -0.0024720228,
+          "max_abs_projection": 0.0036898638,
+          "coherence": 0.51021617,
+          "tail_share": 0.83602356,
+          "peak_share": 0.10143546
+        }
+      ]
+    },
+    "pulse": {
+      "state_bit_equal": false,
+      "changed_logits": 2731476,
+      "changed_tail_logits": 2483156,
+      "tail_max_abs": 0.06709027290344238,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 4.032731056213379
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "ffn_down": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "residual": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        }
+      },
+      "level": 0.1215863549555263,
+      "layers": [
+        {
+          "relative_norm": 0.009999993,
+          "pairwise_drift": 0.0075544083,
+          "signed_mean": -0.0028867493,
+          "max_abs_projection": 0.034640992,
+          "coherence": 0.083333333,
+          "tail_share": 0.0,
+          "peak_share": 1.0
+        },
+        {
+          "relative_norm": 0.0070750941,
+          "pairwise_drift": 0.0035835081,
+          "signed_mean": -0.0016382224,
+          "max_abs_projection": 0.018284228,
+          "coherence": 0.094895955,
+          "tail_share": 0.077562535,
+          "peak_share": 0.92243746
+        },
+        {
+          "relative_norm": 0.0048088283,
+          "pairwise_drift": 0.0023338746,
+          "signed_mean": -0.00085548143,
+          "max_abs_projection": 0.0071698964,
+          "coherence": 0.12133976,
+          "tail_share": 0.22681593,
+          "peak_share": 0.77318407
+        }
+      ]
+    },
+    "balanced": {
+      "state_bit_equal": false,
+      "changed_logits": 2731475,
+      "changed_tail_logits": 2483155,
+      "tail_max_abs": 0.05362844467163086,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 4.032731056213379
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        },
+        "ffn_down": {
+          "rank": 11,
+          "strip_ranks": [
+            11,
+            11,
+            11,
+            11
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        },
+        "residual": {
+          "rank": 11,
+          "strip_ranks": [
+            11,
+            11,
+            11,
+            11
+          ],
+          "rows": 11,
+          "cols": 5120,
+          "entries": 56320
+        }
+      },
+      "level": 0.12446269972492027,
+      "layers": [
+        {
+          "relative_norm": 0.010488082,
+          "pairwise_drift": 0.008236287,
+          "signed_mean": 1.9551274e-09,
+          "max_abs_projection": 0.034640992,
+          "coherence": 1.0688555e-12,
+          "tail_share": 0.090909203,
+          "peak_share": 0.9090908
+        },
+        {
+          "relative_norm": 0.0074868052,
+          "pairwise_drift": 0.0039591529,
+          "signed_mean": 0.0002443205,
+          "max_abs_projection": 0.018284228,
+          "coherence": 0.038534704,
+          "tail_share": 0.17622555,
+          "peak_share": 0.82377445
+        },
+        {
+          "relative_norm": 0.0049415971,
+          "pairwise_drift": 0.002345446,
+          "signed_mean": -6.9686519e-05,
+          "max_abs_projection": 0.0071698964,
+          "coherence": 0.082543691,
+          "tail_share": 0.26780498,
+          "peak_share": 0.73219502
+        }
+      ]
+    },
+    "single": {
+      "state_bit_equal": false,
+      "changed_logits": 2731466,
+      "changed_tail_logits": 2483147,
+      "tail_max_abs": 0.03304147720336914,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 3.920063018798828
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "ffn_down": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        },
+        "residual": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 1,
+          "cols": 5120,
+          "entries": 5120
+        }
+      },
+      "level": 0.12344683552131322,
+      "layers": [
+        {
+          "relative_norm": 0.0028867485,
+          "pairwise_drift": 0.0022058163,
+          "signed_mean": -0.00083333251,
+          "max_abs_projection": 0.0099999901,
+          "coherence": 0.083333333,
+          "tail_share": 0.0,
+          "peak_share": 1.0
+        },
+        {
+          "relative_norm": 0.0026611803,
+          "pairwise_drift": 0.0011045495,
+          "signed_mean": -0.00052051965,
+          "max_abs_projection": 0.0056052708,
+          "coherence": 0.093072978,
+          "tail_share": 0.38006794,
+          "peak_share": 0.61993206
+        },
+        {
+          "relative_norm": 0.0022949573,
+          "pairwise_drift": 0.00073968565,
+          "signed_mean": -0.00023230639,
+          "max_abs_projection": 0.0019086813,
+          "coherence": 0.099232454,
+          "tail_share": 0.65124652,
+          "peak_share": 0.34875348
+        }
+      ]
+    },
+    "random": {
+      "state_bit_equal": false,
+      "changed_logits": 2979799,
+      "changed_tail_logits": 2483167,
+      "tail_max_abs": 0.07248175144195557,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 3.900632858276367
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.12401118628340954,
+      "layers": [
+        {
+          "relative_norm": 0.0099999992,
+          "pairwise_drift": 1.7249778e-09,
+          "signed_mean": -0.00019330705,
+          "max_abs_projection": 0.00019331522,
+          "coherence": 1.0,
+          "tail_share": 0.83333335,
+          "peak_share": 0.083333355
+        },
+        {
+          "relative_norm": 0.0085756187,
+          "pairwise_drift": 0.00017102307,
+          "signed_mean": 6.8744474e-05,
+          "max_abs_projection": 0.00034509894,
+          "coherence": 0.82895589,
+          "tail_share": 0.83609362,
+          "peak_share": 0.090718133
+        },
+        {
+          "relative_norm": 0.0051979993,
+          "pairwise_drift": 0.00047450882,
+          "signed_mean": -0.0003945696,
+          "max_abs_projection": 0.0017961834,
+          "coherence": 0.61921106,
+          "tail_share": 0.83794926,
+          "peak_share": 0.11633923
+        }
+      ]
+    },
+    "strong": {
+      "state_bit_equal": false,
+      "changed_logits": 2979837,
+      "changed_tail_logits": 2483198,
+      "tail_max_abs": 1.4234891533851624,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 5.023950576782227
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": -0.0761710674919337,
+      "layers": [
+        {
+          "relative_norm": 0.2,
+          "pairwise_drift": 3.8046674e-09,
+          "signed_mean": -0.2,
+          "max_abs_projection": 0.2,
+          "coherence": 1.0,
+          "tail_share": 0.83333334,
+          "peak_share": 0.083333337
+        },
+        {
+          "relative_norm": 0.15410265,
+          "pairwise_drift": 0.0088869414,
+          "signed_mean": -0.13135987,
+          "max_abs_projection": 0.15032578,
+          "coherence": 0.8482204,
+          "tail_share": 0.83184255,
+          "peak_share": 0.10362762
+        },
+        {
+          "relative_norm": 0.087515604,
+          "pairwise_drift": 0.019351493,
+          "signed_mean": -0.053628614,
+          "max_abs_projection": 0.076018381,
+          "coherence": 0.62994812,
+          "tail_share": 0.83699923,
+          "peak_share": 0.1088893
+        }
+      ]
+    },
+    "reverse": {
+      "state_bit_equal": false,
+      "changed_logits": 2979808,
+      "changed_tail_logits": 2483170,
+      "tail_max_abs": 0.07931160926818848,
+      "draw_1": {
+        "base": 4350,
+        "runner": 248068,
+        "winner": 4350,
+        "gap": 3.8993120193481445,
+        "new_gap": 3.838015556335449
+      },
+      "changed_draws": [],
+      "field": {
+        "intended": {
+          "rank": 1,
+          "strip_ranks": [
+            1,
+            1,
+            1,
+            1
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "ffn_down": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        },
+        "residual": {
+          "rank": 12,
+          "strip_ranks": [
+            12,
+            12,
+            12,
+            12
+          ],
+          "rows": 12,
+          "cols": 5120,
+          "entries": 61440
+        }
+      },
+      "level": 0.13402542658746155,
+      "layers": [
+        {
+          "relative_norm": 0.010000002,
+          "pairwise_drift": 3.2303065e-09,
+          "signed_mean": 0.010000002,
+          "max_abs_projection": 0.010000014,
+          "coherence": 1.0,
+          "tail_share": 0.83333313,
+          "peak_share": 0.083333527
+        },
+        {
+          "relative_norm": 0.007955855,
+          "pairwise_drift": 0.00050263311,
+          "signed_mean": 0.0064321253,
+          "max_abs_projection": 0.0070321667,
+          "coherence": 0.78659196,
+          "tail_share": 0.8417651,
+          "peak_share": 0.094039456
+        },
+        {
+          "relative_norm": 0.0048840061,
+          "pairwise_drift": 0.00083903419,
+          "signed_mean": 0.0025726489,
+          "max_abs_projection": 0.00383484,
+          "coherence": 0.51424305,
+          "tail_share": 0.83733257,
+          "peak_share": 0.10917358
+        }
+      ]
+    }
+  }
+}

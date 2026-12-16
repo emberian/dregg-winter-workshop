@@ -61,6 +61,10 @@ import Hfhss.BonsaiContinuation
 import Hfhss.BonsaiQuadratic
 import Hfhss.BonsaiReadout
 import Hfhss.BonsaiBand
+import Hfhss.TrajectoryProbe
+import Hfhss.TrajectoryMargin
+import Hfhss.EquilibriumWinner
+import Hfhss.LosslessTrace
 import Hfhss.BonsaiEvidence
 import Hfhss.EnergyGame
 import Hfhss.BonsaiComposition

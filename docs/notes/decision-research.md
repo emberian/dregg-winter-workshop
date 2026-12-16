@@ -1,5 +1,7 @@
 # Certifying decisions and composing hidden computation
 
+[Semisymbolic private inference and the 64-token reranker](syndropil/README.md) · [Block evidence](trajectory.md) · [Signal model](signal-machine.md)
+
 [Closed-weight proof control](sealed-decision.md) · [Exact common-scale argmax](band-head.md) · [RMSNorm bracket](rms-bracket.md) · [Triangular GDN check](chunk-factors.md) · [Binary syndrome rounding](binary-round.md)
 
 16 December 2026 · [Prior art](arithmetic-prior-art.md) · [Earlier co-design](arithmetic-and-evidence.md)

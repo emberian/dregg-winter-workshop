@@ -1,0 +1,570 @@
+{
+  "v1": {
+    "seed": 1,
+    "output_ids": [
+      271,
+      1206,
+      7276,
+      279,
+      21388,
+      314,
+      7478,
+      10482,
+      11,
+      424,
+      579,
+      1786,
+      310,
+      1387,
+      424,
+      1441,
+      1083,
+      1141,
+      61010,
+      22373,
+      11,
+      430,
+      424,
+      369,
+      2944,
+      777,
+      1056,
+      1066,
+      328,
+      75440,
+      1149,
+      271,
+      8160,
+      369,
+      264,
+      3874,
+      314,
+      279,
+      46368,
+      3039,
+      25,
+      271,
+      13962,
+      220,
+      16,
+      13,
+      561,
+      77542,
+      462,
+      2875,
+      25,
+      44239,
+      337,
+      321,
+      417,
+      3143,
+      2022,
+      198,
+      760,
+      1118,
+      4062,
+      369,
+      2972,
+      79750
+    ],
+    "public_features_sha256": "77814acb2e6858cb9557847fb3739ec07189bd7d6b7e38ead02d5f3e1d01e0af",
+    "rejected": [
+      "different job",
+      "different pin",
+      "truncated",
+      "extra bytes",
+      "wrong final choice",
+      "wrong choice at issuance",
+      "reordered features",
+      "feature byte",
+      "crossed receipts",
+      "missing receipt"
+    ],
+    "median": {
+      "64": {
+        "issue": {
+          "rows_per_group": 1241536,
+          "bytes": 213292,
+          "graph_s": 0.206603,
+          "work_s": 0.631048,
+          "wall_s": 0.89616
+        },
+        "verify": {
+          "rows_per_group": 1241536,
+          "bytes": 213292,
+          "graph_s": 0.19985,
+          "work_s": 0.180897,
+          "wall_s": 0.421228
+        }
+      },
+      "8": {
+        "issue": {
+          "rows_per_group": 175912,
+          "bytes": 1087584,
+          "graph_s": 0.03518,
+          "work_s": 0.593812,
+          "wall_s": 0.641198
+        },
+        "verify": {
+          "rows_per_group": 175912,
+          "bytes": 1087584,
+          "graph_s": 0.035924,
+          "work_s": 0.109435,
+          "wall_s": 0.157198
+        }
+      },
+      "1": {
+        "issue": {
+          "rows_per_group": 42709,
+          "bytes": 4876448,
+          "graph_s": 0.015999,
+          "work_s": 2.584371,
+          "wall_s": 2.606749
+        },
+        "verify": {
+          "rows_per_group": 42709,
+          "bytes": 4876448,
+          "graph_s": 0.016131,
+          "work_s": 0.436524,
+          "wall_s": 0.458758
+        }
+      }
+    },
+    "runs": {
+      "64": [
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 214572,
+            "graph_s": 0.216713,
+            "work_s": 0.642864,
+            "wall_s": 0.928127
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 214572,
+            "graph_s": 0.19985,
+            "work_s": 0.171102,
+            "wall_s": 0.415926
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 211052,
+            "graph_s": 0.200003,
+            "work_s": 0.631048,
+            "wall_s": 0.89616
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 211052,
+            "graph_s": 0.196251,
+            "work_s": 0.180897,
+            "wall_s": 0.421228
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 213292,
+            "graph_s": 0.206603,
+            "work_s": 0.511533,
+            "wall_s": 0.786777
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 213292,
+            "graph_s": 0.203635,
+            "work_s": 0.184473,
+            "wall_s": 0.431157
+          }
+        }
+      ],
+      "8": [
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1087584,
+            "graph_s": 0.035601,
+            "work_s": 0.611906,
+            "wall_s": 0.660354
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1087584,
+            "graph_s": 0.037369,
+            "work_s": 0.109435,
+            "wall_s": 0.157198
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1089696,
+            "graph_s": 0.034668,
+            "work_s": 0.585376,
+            "wall_s": 0.634892
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1089696,
+            "graph_s": 0.035847,
+            "work_s": 0.112605,
+            "wall_s": 0.16286
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1086656,
+            "graph_s": 0.03518,
+            "work_s": 0.593812,
+            "wall_s": 0.641198
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1086656,
+            "graph_s": 0.035924,
+            "work_s": 0.108569,
+            "wall_s": 0.15452
+          }
+        }
+      ],
+      "1": [
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4876448,
+            "graph_s": 0.015746,
+            "work_s": 2.584371,
+            "wall_s": 2.606749
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4876448,
+            "graph_s": 0.016154,
+            "work_s": 0.436524,
+            "wall_s": 0.458758
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4873520,
+            "graph_s": 0.015999,
+            "work_s": 2.568711,
+            "wall_s": 2.591605
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4873520,
+            "graph_s": 0.01578,
+            "work_s": 0.427851,
+            "wall_s": 0.449828
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4879296,
+            "graph_s": 0.016172,
+            "work_s": 2.639392,
+            "wall_s": 2.663642
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4879296,
+            "graph_s": 0.016131,
+            "work_s": 0.527684,
+            "wall_s": 0.551433
+          }
+        }
+      ]
+    }
+  },
+  "v2": {
+    "seed": 2,
+    "output_ids": [
+      271,
+      72240,
+      279,
+      21388,
+      314,
+      7478,
+      10482,
+      13,
+      271,
+      1206,
+      7276,
+      279,
+      21388,
+      314,
+      7478,
+      10482,
+      11,
+      799,
+      1902,
+      2814,
+      421,
+      424,
+      369,
+      524,
+      264,
+      3074,
+      39029,
+      11,
+      694,
+      264,
+      6150,
+      11,
+      61010,
+      88453,
+      421,
+      4203,
+      83336,
+      11313,
+      383,
+      279,
+      55751,
+      11,
+      279,
+      2919,
+      11,
+      321,
+      1442,
+      279,
+      4299,
+      424,
+      12611,
+      678,
+      18563,
+      13,
+      271,
+      8160,
+      369,
+      264,
+      29006,
+      314,
+      1092,
+      421,
+      21388,
+      369
+    ],
+    "public_features_sha256": "a683d71097081f8bad237c3fd5f5d85723c98700b45526867c1287b7c3fbe870",
+    "rejected": [
+      "different job",
+      "different pin",
+      "truncated",
+      "extra bytes",
+      "wrong final choice",
+      "wrong choice at issuance",
+      "reordered features",
+      "feature byte",
+      "crossed receipts",
+      "missing receipt"
+    ],
+    "median": {
+      "64": {
+        "issue": {
+          "rows_per_group": 1241536,
+          "bytes": 213236,
+          "graph_s": 0.201917,
+          "work_s": 0.516555,
+          "wall_s": 0.78317
+        },
+        "verify": {
+          "rows_per_group": 1241536,
+          "bytes": 213236,
+          "graph_s": 0.201435,
+          "work_s": 0.175268,
+          "wall_s": 0.42353
+        }
+      },
+      "8": {
+        "issue": {
+          "rows_per_group": 175912,
+          "bytes": 1087280,
+          "graph_s": 0.035932,
+          "work_s": 0.595972,
+          "wall_s": 0.644703
+        },
+        "verify": {
+          "rows_per_group": 175912,
+          "bytes": 1087280,
+          "graph_s": 0.036538,
+          "work_s": 0.109523,
+          "wall_s": 0.156775
+        }
+      },
+      "1": {
+        "issue": {
+          "rows_per_group": 42709,
+          "bytes": 4879360,
+          "graph_s": 0.015816,
+          "work_s": 2.574445,
+          "wall_s": 2.597895
+        },
+        "verify": {
+          "rows_per_group": 42709,
+          "bytes": 4879360,
+          "graph_s": 0.015897,
+          "work_s": 0.435928,
+          "wall_s": 0.458347
+        }
+      }
+    },
+    "runs": {
+      "64": [
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 213236,
+            "graph_s": 0.209116,
+            "work_s": 0.481889,
+            "wall_s": 0.757303
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 213236,
+            "graph_s": 0.201435,
+            "work_s": 0.175268,
+            "wall_s": 0.42353
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 213924,
+            "graph_s": 0.201917,
+            "work_s": 0.516555,
+            "wall_s": 0.78317
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 213924,
+            "graph_s": 0.198418,
+            "work_s": 0.173881,
+            "wall_s": 0.415265
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 1241536,
+            "bytes": 211868,
+            "graph_s": 0.195955,
+            "work_s": 0.634461,
+            "wall_s": 0.899588
+          },
+          "verify": {
+            "rows_per_group": 1241536,
+            "bytes": 211868,
+            "graph_s": 0.202923,
+            "work_s": 0.177133,
+            "wall_s": 0.430238
+          }
+        }
+      ],
+      "8": [
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1087296,
+            "graph_s": 0.036899,
+            "work_s": 0.595972,
+            "wall_s": 0.644703
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1087296,
+            "graph_s": 0.036538,
+            "work_s": 0.107652,
+            "wall_s": 0.154216
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1082352,
+            "graph_s": 0.035932,
+            "work_s": 0.572188,
+            "wall_s": 0.621093
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1082352,
+            "graph_s": 0.036944,
+            "work_s": 0.109523,
+            "wall_s": 0.156775
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 175912,
+            "bytes": 1087280,
+            "graph_s": 0.035658,
+            "work_s": 0.600052,
+            "wall_s": 0.64982
+          },
+          "verify": {
+            "rows_per_group": 175912,
+            "bytes": 1087280,
+            "graph_s": 0.035964,
+            "work_s": 0.110459,
+            "wall_s": 0.157115
+          }
+        }
+      ],
+      "1": [
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4881216,
+            "graph_s": 0.015816,
+            "work_s": 2.576262,
+            "wall_s": 2.59892
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4881216,
+            "graph_s": 0.015897,
+            "work_s": 0.436695,
+            "wall_s": 0.458347
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4879360,
+            "graph_s": 0.015797,
+            "work_s": 2.574445,
+            "wall_s": 2.596491
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4879360,
+            "graph_s": 0.016157,
+            "work_s": 0.435113,
+            "wall_s": 0.457963
+          }
+        },
+        {
+          "issue": {
+            "rows_per_group": 42709,
+            "bytes": 4874528,
+            "graph_s": 0.01587,
+            "work_s": 2.574384,
+            "wall_s": 2.597895
+          },
+          "verify": {
+            "rows_per_group": 42709,
+            "bytes": 4874528,
+            "graph_s": 0.01576,
+            "work_s": 0.435928,
+            "wall_s": 0.458457
+          }
+        }
+      ]
+    }
+  }
+}
