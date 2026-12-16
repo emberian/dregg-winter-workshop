@@ -19,6 +19,53 @@ requested form gave the same 48-byte bus value. The sibling failed
 under that form's digest. A port populated by just hashing the public
 statement would have missed this difference.
 
+## Which obligations travel together?
+
+The [group delta checker](../../panzk/crates/panzk-zkvm/examples/powercall_evidence/fact.rs)
+separates three questions. Its only admitted operation is the pinned
+quantized Catena group projection and recurrent update.
+
+| Question | Evidence the receiver accepts | Reuse |
+|---|---|---|
+| What is the function value? | Evaluate the pinned region with `eval_honest` or check a receipt under its original pending form. Both produced the same 18 input words and four output words. | A `GroupDelta` occupies 176 bytes. Another consumer must match every input, including the recurrent state. |
+| Which actor question did that proof answer? | `CheckedReply::verify` calls `verify_tool_evidence` on the exact arguments and proof transcript. It yields an opaque local value with the 50-byte form digest and 32-byte payload digest. | Reuse the 82-byte check for that form after dropping the detached packet. There is no import path from arbitrary digest bytes. Evaluation alone cannot produce this check. |
+| May this host deliver? | Resolve the actual reservation at registration and again at delivery. Require a matching live handler, owner MAC and unconsumed port. | Each pending form has its own decision. A successful check confers no permission to resume another form. |
+
+We ran the older handler on a **fork** of the suspended actor. It refused
+the newer call's proof, its checked result and its MAC. Its own proof and
+MAC allowed delivery, leaving the newer form pending. A stale copy could
+neither consume again nor register the checked answer again. The original
+upgrade history still followed its recorded path, where the older call
+expired. The shared portal decided two different requests. It did not
+select a canonical actor history.
+
+### A second consumer with a different write
+
+The [Catena frame verifier](../../panzk/crates/panzk-zkvm/src/catena_umem.rs)
+uses the same kernel on four open pages assembled from the sibling's actual
+arguments. Its [port map](../../dsig-v2/crates/dsig-hypergraph/src/umem_ports.rs)
+reads sensory data, weights, recurrent state and an inbox. The actor's
+verified value let us predict the full post-root by applying the four
+outputs and clearing both one-use inbox cells. A newly proved frame
+verified against the receiver's pre-root and produced the predicted root.
+Replaying it against the advanced root failed.
+
+Changing a weight made the computation inapplicable. Changing an *unread*
+sensory cell left the computation and state outputs intact, but changed
+both memory roots. We supplied the corrected page, view and roots with
+the old proof. The verifier reached the region proof and refused it.
+Reproving the changed frame succeeded. Replacing just the receipt made
+the two frame objects equal. Substituting the actor proof into
+the original frame also failed at the region proof, despite an identical
+kernel statement. This is an open-page experiment with the actual actor
+inputs. It does not attest to a separate machine's memory.
+
+For a local preview, evaluate directly if the value is unknown. An
+already verified value also suffices. Demand a context-bound receipt
+when the consumer's protocol requires one. Both routes use the pinned
+kernel here. Agreement on this run gives no general equivalence theorem
+for other implementations.
+
 ## What crosses the boundary
 
 1. At suspension the receiver retains the two 64-bit target identifiers,
@@ -29,8 +76,9 @@ statement would have missed this difference.
    with the old circuit gives a different context. A separate 32-byte
    test owner MAC authorizes a resume with no additional action.
 2. A local issuer verifies the detached proof against its own pinned
-   Catena kernel, the requested inputs and the full form digest. It
-   registers one `IssuerHook` under the kernel and context. The public
+   Catena kernel, the requested inputs and the full form digest. It drops
+   the detached receipt and registers one `IssuerHook` from the local check
+   under the kernel and context. The public
    port uses `PWRPORT1`, a digest of the kernel statement and output,
    and the context in the salt field. No hiding is intended. Proof
    randomness and retry time cannot create another slot.
@@ -59,15 +107,21 @@ include local scheduling noise.
 
 | Operation | Time |
 |---|---:|
-| Read, authenticate and restore parked image | 7.03 ms |
-| Decode, independently check and register detached answer | 2.27 ms |
-| Read, authenticate and restore installed image | 2.57 ms |
-| Direct delivery on a copy of the installed host | 1.05 ms |
-| Delivery with staged portal and actor checks | 1.11 ms |
+| Read, authenticate and restore parked image | 2.48 ms |
+| Decode and independently check detached answer | 1.31 ms |
+| Register with the checked result | 13 µs |
+| Load pinned kernel and evaluate public inputs | 213 µs |
+| Predict open-page post-root with known value and mount | 8.58 µs |
+| Prove and verify mounted frame | 6.22 ms + 1.42 ms |
+| Prove and verify 45,868-byte sibling receipt | 4.11 ms + 1.17 ms |
+| Read, authenticate and restore installed image | 1.86 ms |
+| Direct delivery on a copy of the installed host | 1.21 ms |
+| Delivery with staged portal and actor checks | 1.16 ms |
 
-Both delivery measurements exclude registration, restoration and test
-controls. Direct delivery is sufficient when a single host controls its
-own history. The extra work buys a decision shared by controllers that
+These are separate decisions and controls. The delivery figures exclude
+registration and restoration. The small difference between them is within
+the observed variation across runs. Direct delivery is sufficient when a
+single host controls its own history. The extra work buys a decision shared by controllers that
 use the same portal. The producer stored one proof alongside 2,874 and
 5,204 bytes for the parked and installed images. Both restores still
 require the proof. The port supplies neither proof availability nor a
@@ -87,9 +141,9 @@ current heads and a recovery protocol for the actor and portal together.
 Use the warm full-feature library test binary and certificate directory
 from [the original rehearsal](funded-upgrade.md#reproduce) as
 `TEST_BINARY` and `CERTS`. Set `EXAMPLE` to the built `powercall_evidence`
-binary (the full-feature `panzk-zkvm` example). Run from the workspace root. The script saves each supervisor
-head as it is issued and uses the existing storage reader to expand the
-matching image. The private temporary directory retains the test run.
+binary (the full-feature `panzk-zkvm` example). Run from the workspace
+root. The script saves each supervisor head as it is issued and uses
+the existing storage reader to expand the matching image. The private temporary directory retains the test run.
 
 ```sh
 set -eu

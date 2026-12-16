@@ -12,15 +12,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(feature = "full")]
+#[path = "powercall_evidence/fact.rs"]
+mod fact;
+
+#[cfg(feature = "full")]
 mod experiment {
+    use super::fact::{self, CheckedReply, GroupDelta};
     use dsig_field::{keccak::digest50_framed, rng::XofRng};
     use dsig_hypergraph::kernel_receipt::{pinned, prove_compute};
     use dsig_realcrypto::sha256::sha256;
     use panzk_zkvm::{
-        agent_continuation::{
-            AgentPendingForm, ToolCallSpec, ToolEvidence, ToolKernels, resume_message,
-            verify_tool_evidence,
-        },
+        agent_continuation::{AgentPendingForm, ToolCallSpec, ToolEvidence, resume_message},
         anchor_powercall::{
             AnchorPortalHost, AnchorPowercallError, Digest48, PowercallPortKind,
             SCHEMA_POWERCALL_PORT_V1,
@@ -115,7 +117,7 @@ mod experiment {
 
     // Only the receiver's authenticated suspension supplies the form and
     // method. Neither the proof bytes nor the current era name a new right.
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, PartialEq)]
     struct Request<'a> {
         host: Id,
         form: &'a AgentPendingForm,
@@ -140,7 +142,15 @@ mod experiment {
         port: Digest48,
     }
 
-    impl Request<'_> {
+    impl<'a> Request<'a> {
+        fn resolve(host: &'a Host, (class, instance): (u64, u64), hole: &Digest50) -> Option<Self> {
+            Some(Self {
+                host: *host.host_id(),
+                form: host.agent_pending_hole(class, instance, hole)?,
+                handler: host.agent_call_status(class, instance, hole)?.handler?,
+            })
+        }
+
         fn pin(&self) -> Pin {
             Pin {
                 target: self.form.target(),
@@ -159,19 +169,20 @@ mod experiment {
             let ToolEvidence::Kernel(receipt) = evidence else {
                 return None;
             };
-            if receipt.kernel != *kernel
-                || self.form.bounds.is_some()
-                || self.form.membrane_vk.is_some()
-            {
+            if receipt.kernel != *kernel {
                 return None;
             }
-            // A kernel statement omits the Fiat-Shamir context. Commit to
-            // the exact handler reservation as well as the result.
+            self.answer(fact::payload(receipt, evidence.output_digest()))
+        }
+
+        fn answer(&self, payload: Id) -> Option<Answer> {
+            let ToolCallSpec::Kernel { kernel, .. } = &self.form.spec else {
+                return None;
+            };
+            if self.form.bounds.is_some() || self.form.membrane_vk.is_some() {
+                return None;
+            }
             let context = self.pin().context;
-            let payload = id(
-                b"powercall.actor.answer.v1",
-                &[&receipt.statement_digest(), &evidence.output_digest()],
-            );
             let port =
                 drglink_bus_commit48(SCHEMA_POWERCALL_PORT_V1, words(payload), words(context));
             Some(Answer {
@@ -183,22 +194,26 @@ mod experiment {
 
         fn certify(
             &self,
+            host: &Host,
             portal: &mut AnchorPortalHost,
-            evidence: &ToolEvidence,
+            checked: &CheckedReply,
         ) -> Result<Answer> {
-            let mut registry = ToolKernels::new();
-            let book = registry.register_region(pinned::catena_group_delta().unwrap());
+            if Request::resolve(host, self.form.target(), &self.form.digest()) != Some(*self) {
+                return Err("reservation mismatch".into());
+            }
+            let payload = checked
+                .for_form(self.form)
+                .ok_or("proof belongs to another call")?;
             let answer = self
-                .projection(evidence)
+                .answer(payload)
                 .ok_or("expected a read-only kernel request")?;
-            if answer.book != book || portal.vk_kernel() != book {
+            if portal.vk_kernel() != answer.book {
                 return Err("wrong kernel".into());
             }
-            verify_tool_evidence(&self.form.spec, evidence, &self.form.digest(), &registry)?;
             portal
                 .register_certified_port(
                     PowercallPortKind::IssuerHook,
-                    book,
+                    answer.book,
                     answer.context,
                     answer.port,
                 )
@@ -228,18 +243,8 @@ mod experiment {
             hole,
             context,
         } = pin;
-        let f = host
-            .agent_pending_hole(class, instance, &hole)
-            .ok_or(Refusal::Reservation)?;
-        let handler = host
-            .agent_call_status(class, instance, &hole)
-            .and_then(|s| s.handler)
-            .ok_or(Refusal::Reservation)?;
-        let request = Request {
-            host: *host.host_id(),
-            form: f,
-            handler,
-        };
+        let request = Request::resolve(host, pin.target, &hole).ok_or(Refusal::Reservation)?;
+        let f = request.form;
         // Reconstruct the expected reply from the current actor, independently
         // of the issuer's evidence packet. A wrong port must remain unconsumed.
         let parked = host
@@ -361,16 +366,7 @@ mod experiment {
         let form = call(2);
         let sibling = call(1);
         assert_eq!(form.spec, sibling.spec);
-        let handler = parked
-            .agent_call_status(CLASS, INSTANCE, &form.digest())
-            .unwrap()
-            .handler
-            .unwrap();
-        let request = Request {
-            host: *parked.host_id(),
-            form,
-            handler,
-        };
+        let request = Request::resolve(&parked, form.target(), &form.digest()).unwrap();
         let pin = request.pin();
         let evidence = parked
             .agent_parked_reply(CLASS, INSTANCE, &form.digest())
@@ -381,23 +377,42 @@ mod experiment {
         let mut empty = portal.clone();
         let start = Instant::now();
         let detached = ToolEvidence::from_wire_bytes(&bytes)?;
-        let answer = request.certify(&mut portal, &detached)?;
+        let (value, checked) = CheckedReply::verify(form, &detached)?;
+        let verification = start.elapsed();
+        assert_eq!(&detached, evidence);
+        drop(detached);
+        let start = Instant::now();
+        let answer = request.certify(&parked, &mut portal, &checked)?;
         println!(
-            "detached {} B, decode, verify and register {:?}",
+            "detached {} B, decode and verify {verification:?}, {} B bound result, register {:?}",
             bytes.len(),
+            std::mem::size_of_val(&checked),
             start.elapsed()
         );
-        assert_eq!(&detached, evidence);
         let mut extra = bytes.clone();
         extra.push(0);
         assert!(ToolEvidence::from_wire_bytes(&extra).is_err());
 
-        // A genuine proof for the other pending form has the same public
-        // kernel statement and the same output. Its proof transcript is
-        // bound to a different context.
+        // The semantic result is reusable even when the proof context differs.
         let ToolEvidence::Kernel(receipt) = evidence else {
             unreachable!()
         };
+        let start = Instant::now();
+        let evaluated = GroupDelta::evaluate(&sibling.spec)?;
+        let evaluating = start.elapsed();
+        assert_eq!(evaluated, value);
+        let mut wide = sibling.spec.clone();
+        let ToolCallSpec::Kernel { args, .. } = &mut wide else {
+            unreachable!()
+        };
+        args[0] = 1 << pinned::CATENA_GROUP_DELTA_INPUT_BITS;
+        assert!(GroupDelta::evaluate(&wide).is_err());
+        println!(
+            "native evaluation {evaluating:?}, same {} B public group delta",
+            std::mem::size_of_val(&evaluated)
+        );
+        fact::mounted_replay(&sibling.spec, &value, receipt)?;
+        let start = Instant::now();
         let other = prove_compute(
             &kernel,
             &receipt.inputs,
@@ -405,24 +420,25 @@ mod experiment {
             &mut XofRng::from_os().unwrap(),
         )
         .unwrap();
+        let proving = start.elapsed();
         assert_eq!(other.statement_digest(), receipt.statement_digest());
         let other = ToolEvidence::Kernel(Box::new(other));
         assert_eq!(other.output_digest(), evidence.output_digest());
-        verify_tool_evidence(
-            &sibling.spec,
-            &other,
-            &sibling.digest(),
-            parked.tool_kernels(),
-        )?;
+        let start = Instant::now();
+        let (other_value, old_checked) = CheckedReply::verify(sibling, &other)?;
+        let verification = start.elapsed();
+        println!(
+            "sibling proof {} B, prove {proving:?}, check {:?}",
+            other.to_wire_bytes()?.len(),
+            verification
+        );
+        assert_eq!(other_value, value);
         assert_eq!(request.projection(&other), request.projection(evidence));
-        assert!(request.certify(&mut empty, &other).is_err());
+        assert!(CheckedReply::verify(form, &other).is_err());
+        assert!(request.certify(&parked, &mut empty, &old_checked).is_err());
         let mut damaged = receipt.clone();
         damaged.outputs.swap(0, 2);
-        assert!(
-            request
-                .certify(&mut empty, &ToolEvidence::Kernel(damaged))
-                .is_err()
-        );
+        assert!(CheckedReply::verify(form, &ToolEvidence::Kernel(damaged)).is_err());
 
         let tag = keys
             .tag(
@@ -432,18 +448,49 @@ mod experiment {
             .unwrap();
         // The Catena proof itself does not bind the method. The two
         // handlers share a selector but have different circuit identities.
-        let old = parked
-            .agent_call_status(CLASS, INSTANCE, &sibling.digest())
-            .unwrap()
-            .handler
+        let earlier = Request::resolve(&parked, sibling.target(), &sibling.digest()).unwrap();
+        // Exercise the earlier handler on a fork of the suspended actor.
+        // Its proof, reply and consent are independent of the later call.
+        let mut fork = parked.clone();
+        let sibling_hole = earlier.pin().hole;
+        assert!(
+            fork.park_agent_reply(CLASS, INSTANCE, &sibling_hole, evidence)
+                .is_err()
+        );
+        fork.park_agent_reply(CLASS, INSTANCE, &sibling_hole, &other)
             .unwrap();
-        assert_eq!(old.selector, handler.selector);
-        assert_ne!(old.circuit, handler.circuit);
+        assert!(earlier.certify(&fork, &mut portal, &checked).is_err());
+        earlier.certify(&fork, &mut portal, &old_checked)?;
+        assert_eq!(
+            deliver(&mut fork, &mut portal, earlier.pin(), &tag),
+            Err(Refusal::Resume(HostError::PeerDisagrees {
+                what: "resume tag"
+            }))
+        );
+        let auth = keys
+            .tag(
+                sibling.owner,
+                &fork.signing_message(&resume_message(sibling, &other, None)),
+            )
+            .unwrap();
+        let mut stale = fork.clone();
+        let port = deliver(&mut fork, &mut portal, earlier.pin(), &auth).unwrap();
+        assert_ne!(port, answer.port);
+        assert_eq!(
+            deliver(&mut stale, &mut portal, earlier.pin(), &auth),
+            Err(Refusal::Portal(AnchorPowercallError::PortAlreadyConsumed))
+        );
+        assert_eq!(fork.agent_pending(CLASS, INSTANCE), Some(form));
+        println!("sibling fork delivered once, original form still pending");
+        assert!(earlier.certify(&stale, &mut portal, &old_checked).is_err());
+        assert_eq!(earlier.handler.selector, request.handler.selector);
+        assert_ne!(earlier.handler.circuit, request.handler.circuit);
         let alternate = Request {
-            handler: old,
+            handler: earlier.handler,
             ..request
         };
-        let other_method = alternate.projection(&detached).unwrap();
+        assert!(alternate.certify(&parked, &mut empty, &checked).is_err());
+        let other_method = alternate.projection(evidence).unwrap();
         assert_ne!(other_method.context, answer.context);
         assert_ne!(other_method.port, answer.port);
         assert_eq!(
