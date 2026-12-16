@@ -53,7 +53,25 @@ fn parse_buyer(value: &str) -> Result<u8, String> {
         _ => Err("DREGG_LOCAL_BUYER must be 42 or 44".into()),
     }
 }
-const WORKER: [u8; 32] = [43; 32];
+/// Independent fixture settlement keys. The operator and exit processes
+/// choose their own key; a buyer selects a public descriptor by owner root.
+pub(crate) fn worker_prf() -> Result<[u8; 32], String> {
+    match std::env::var("DREGG_LOCAL_WORKER").as_deref() {
+        Err(std::env::VarError::NotPresent) | Ok("43") => Ok([43; 32]),
+        Ok("45") => Ok([45; 32]),
+        _ => Err("DREGG_LOCAL_WORKER must be 43 or 45".into()),
+    }
+}
+
+pub(super) fn worker_descriptor(owner: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
+    for id in [43, 45] {
+        let d = descriptor([id; 32])?;
+        if d.owner_root == owner {
+            return Ok(d);
+        }
+    }
+    Err("unknown local worker payout".into())
+}
 fn reserve(terms: &Pool5PayWordChannelTerms) -> Result<u64, String> {
     if terms.expiry_slot <= 450 {
         return Err("lease must cover the local collection slot".into());
@@ -87,7 +105,7 @@ fn descriptor(id: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
 
 #[allow(dead_code)]
 pub(super) fn worker_root() -> Result<[u8; 32], String> {
-    Ok(descriptor(WORKER)?.owner_root)
+    Ok(descriptor(worker_prf()?)?.owner_root)
 }
 #[allow(dead_code)]
 pub(super) fn buyer_root() -> Result<[u8; 32], String> {
@@ -116,7 +134,13 @@ fn recovered(host: &ChainShieldedPool, notes: &[DiscoveredPool5Note]) -> Result<
 }
 
 pub fn auction() -> Result<(ChainShieldedPool, AuctionDelivery), String> {
-    let (host, [_, delivery]) = fixture::auction_for_buyer(buyer_prf()?[0])?;
+    auction_on(None)
+}
+
+pub fn auction_on(
+    pool: Option<ChainShieldedPool>,
+) -> Result<(ChainShieldedPool, AuctionDelivery), String> {
+    let (host, [_, delivery]) = fixture::auction_on(pool, buyer_prf()?[0])?;
     // The ready screen reports decrypted, spendable auction outputs.
     buyer_quote(&host, delivery, &WasmPool5Vault::open(buyer_prf()?, None)?)?;
     Ok((host, delivery))
@@ -136,7 +160,7 @@ fn buyer_quote(
     {
         return Err("unexpected partial fill".into());
     }
-    if host.is_nullifier_spent(&goods.nullifier) || host.vault_balance(&QUOTE) != 250 {
+    if host.is_nullifier_spent(&goods.nullifier) || host.vault_balance(&QUOTE) < quote.note.amount {
         return Err("unexpected auction ledger".into());
     }
     Ok(pair.into_iter().nth(1).expect("pair checked above"))
@@ -165,12 +189,9 @@ pub fn fund_with_opening(
     salt: [u8; 24],
 ) -> Result<Escrow, String> {
     let buyer = descriptor(buyer_prf()?)?;
-    let worker = descriptor(WORKER)?;
+    let worker = worker_descriptor(terms.payee_owner_root)?;
     let reserved = reserve(&terms)?;
-    if secret == [0; 32]
-        || terms.payer_refund_owner_root != buyer.owner_root
-        || terms.payee_owner_root != worker.owner_root
-    {
+    if secret == [0; 32] || terms.payer_refund_owner_root != buyer.owner_root {
         return Err("unexpected channel terms".into());
     }
     let scope = host.pool_scope();
@@ -227,7 +248,11 @@ pub fn fund_with_opening(
     {
         return Err("funding statement mismatch".into());
     }
+    let before = host.vault_balance(&QUOTE);
     let ([index, _, _], _) = host.apply_spend_transition(&stmt).map_err(err)?;
+    if host.vault_balance(&QUOTE) != before || !host.is_nullifier_spent(&quote.nullifier) {
+        return Err("funding did not consume the recovered quote exactly".into());
+    }
     let change_memo = host.published_memos().len();
     host.publish_memo(memo);
     let leaf = host
@@ -352,7 +377,7 @@ impl Escrow {
         let paid = if k == 0 {
             0
         } else {
-            let reopened = WasmPool5Vault::open(WORKER, None)?;
+            let reopened = WasmPool5Vault::open(worker_prf()?, None)?;
             let notes = if count == 2 {
                 fixture::scan_pair(
                     &pool,
@@ -389,7 +414,7 @@ impl Escrow {
             .ok_or("buyer balance overflow")?;
         if paid != due
             || paid.checked_add(total) != Some(self.recovered_quote)
-            || pool.vault_balance(&QUOTE) != 250
+            || pool.vault_balances() != self.host.vault_balances()
         {
             return Err("reopened balances do not conserve auction proceeds".into());
         }
@@ -467,7 +492,11 @@ impl Opening {
         let (signer, mode) = if k == 0 {
             (buyer_prf()?, PAYWORD_SETTLE_MODE_REFUND)
         } else {
-            (WORKER, PAYWORD_SETTLE_MODE_TICKS)
+            let worker = worker_prf()?;
+            if descriptor(worker)?.owner_root != self.worker.owner_root {
+                return Err("wrong local worker for this claim".into());
+            }
+            (worker, PAYWORD_SETTLE_MODE_TICKS)
         };
         let custody = FaceIdPrfCustody::from_prf_secret(signer).map_err(err)?;
         let recipient = [79; 32];
@@ -535,6 +564,47 @@ mod buyer_identity_tests {
             fixture::book().unwrap().recipients[1].owner_root,
             first.recipients[1].owner_root
         );
+        assert_ne!(first.address, second.address);
+        assert_ne!(first.salt, second.salt);
+        for lock in &first.locks {
+            assert!(second.locks.iter().all(|b| b.held.key != lock.held.key));
+        }
         assert!(fixture::book_for_buyer(43).is_err());
+        for worker in [43, 45] {
+            let owner = descriptor([worker; 32]).unwrap().owner_root;
+            assert_eq!(worker_descriptor(owner).unwrap().owner_root, owner);
+        }
+        assert!(worker_descriptor(first.recipients[1].owner_root).is_err());
+    }
+
+    #[test]
+    fn shared_auction_recovers_both_buyers_and_refuses_reissue() -> Result<(), String> {
+        for [a, b] in [[42, 44], [44, 42]] {
+            let (mut pool, [_, left]) = fixture::auction_on(None, a)?;
+            // An unrelated deposit changes the ledger root and makes the
+            // subsequent delivery's leaf and memo positions diverge.
+            pool.deposit_note(DrgPool5Note::standard(
+                QUOTE,
+                13,
+                descriptor([46; 32])?.owner_root,
+                [88; 24],
+            ))
+            .map_err(err)?;
+            let (bytes, pin) = pool.export_ledger()?;
+            let reopened = ChainShieldedPool::reopen_ledger(&bytes, pin)?;
+            let (pool, [_, right]) = fixture::auction_on(Some(reopened), b)?;
+            assert_eq!(pool.vault_balance(&QUOTE), 513);
+            assert_eq!(pool.vault_balance(&fixture::GOODS), 20);
+            assert_eq!(right.first_leaf as usize, right.first_memo + 1);
+            let (bytes, pin) = pool.export_ledger()?;
+            for (buyer, own, other) in [(a, left, right), (b, right, left)] {
+                let wallet = WasmPool5Vault::open([buyer; 32], None)?;
+                let reopened = ChainShieldedPool::reopen_ledger(&bytes, pin)?;
+                assert_eq!(buyer_quote(&reopened, own, &wallet)?.note.amount, 140);
+                assert!(buyer_quote(&reopened, other, &wallet).is_err());
+                assert!(fixture::auction_on(Some(reopened), buyer).is_err());
+            }
+        }
+        Ok(())
     }
 }

@@ -50,6 +50,16 @@ pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
             .map_err(err)
     };
     let recipients = [descriptor(41)?, descriptor(buyer)?];
+    // One previously reserved lot per fixture buyer. A retry after an
+    // unrelated purchase must present the original lock keys again.
+    let book_key = |purpose: &[u8]| {
+        dreggference_wire::receipt::sha256(&[
+            b"dregg/local-funded-book/v1",
+            &domain.pool_scope(),
+            &[buyer],
+            purpose,
+        ])
+    };
     let locks = [0, 1].map(|i| {
         let buy = i == 1;
         FundedOrder {
@@ -59,7 +69,11 @@ pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
                 quantity: if buy { 2 } else { 1 },
             },
             held: Holdings {
-                key: [10 + i as u8; 32],
+                key: if buy {
+                    book_key(b"quote")
+                } else {
+                    book_key(b"goods")
+                },
                 owner: recipients[i].owner_root,
                 goods: if buy { 0 } else { 10 },
                 quote: if buy { 250 } else { 0 },
@@ -69,8 +83,8 @@ pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
     });
     Ok(Book {
         domain,
-        address: [4; 32],
-        salt: [5; 32],
+        address: book_key(b"batch"),
+        salt: book_key(b"salt"),
         terms: Terms {
             lot: 10,
             base: 100,
@@ -83,7 +97,10 @@ pub fn book_for_buyer(buyer: u8) -> Result<Book, String> {
 
 impl Book {
     pub fn clear(&self) -> Result<DarkFbaClearingCert, String> {
-        let mut rng = XofRng::from_seed([6; 32]);
+        let mut rng = XofRng::from_seed(dreggference_wire::receipt::sha256(&[
+            b"dregg/local-clearing/v1",
+            &self.address,
+        ]));
         let mut committee = setup_ext5_committee([3, 7], &mut rng);
         for lock in &self.locks {
             ingest_sealed_order(&mut committee, lock.order, &mut rng).map_err(err)?;
@@ -104,6 +121,15 @@ pub fn auction() -> Result<(ChainShieldedPool, [AuctionDelivery; 2]), String> {
 }
 
 pub fn auction_for_buyer(buyer: u8) -> Result<(ChainShieldedPool, [AuctionDelivery; 2]), String> {
+    auction_on(None, buyer)
+}
+
+/// Append to the prior ordered host. The local fixture supplies external
+/// reservations; this function never assumes the initial vault is empty.
+pub fn auction_on(
+    pool: Option<ChainShieldedPool>,
+    buyer: u8,
+) -> Result<(ChainShieldedPool, [AuctionDelivery; 2]), String> {
     let book = book_for_buyer(buyer)?;
     let cert = book.clear()?;
     let Book {
@@ -117,7 +143,23 @@ pub fn auction_for_buyer(buyer: u8) -> Result<(ChainShieldedPool, [AuctionDelive
     let settle = |host: &mut ChainShieldedPool| {
         host.settle_funded_auction(salt, terms, &locks, &cert, 7, [GOODS, QUOTE], &recipients)
     };
-    let mut host = ChainShieldedPool::new(domain, 12).map_err(err)?;
+    let mut host = match pool {
+        Some(host) if host.chain() == domain && host.depth() == 12 => host,
+        Some(_) => return Err("wrong auction deployment or depth".into()),
+        None => ChainShieldedPool::new(domain, 12).map_err(err)?,
+    };
+    let first_leaf = host.tree().len();
+    let first_memo = host.published_memos().len();
+    let mut goods = host.vault_balance(&GOODS);
+    let mut quote = host.vault_balance(&QUOTE);
+    for lock in &locks {
+        goods = goods
+            .checked_add(lock.held.goods)
+            .ok_or("goods vault overflow")?;
+        quote = quote
+            .checked_add(lock.held.quote)
+            .ok_or("quote vault overflow")?;
+    }
     #[cfg(test)]
     let snapshot = |host: &ChainShieldedPool| {
         (
@@ -155,15 +197,19 @@ pub fn auction_for_buyer(buyer: u8) -> Result<(ChainShieldedPool, [AuctionDelive
         assert_eq!(snapshot(&host), before);
     }
     let issued = settle(&mut host).map_err(err)?;
+    if host.vault_balance(&GOODS) != goods
+        || host.vault_balance(&QUOTE) != quote
+        || host.tree().len() != first_leaf + 4
+        || host.published_memos().len() != first_memo + 4
+        || issued.iter().enumerate().any(|(i, d)| {
+            d.first_leaf != first_leaf + 2 * i as u32 || d.first_memo != first_memo + 2 * i
+        })
+    {
+        return Err("auction ledger delta differs from reserved holdings".into());
+    }
     #[cfg(test)]
     {
         assert_eq!(issued.len(), 2);
-        assert_eq!(host.published_memos().len(), 4);
-        assert_eq!(host.tree().len(), 4);
-        assert_eq!(
-            (host.vault_balance(&GOODS), host.vault_balance(&QUOTE)),
-            (10, 250)
-        );
         let after = snapshot(&host);
         assert!(settle(&mut host).is_err());
         assert_eq!(snapshot(&host), after);

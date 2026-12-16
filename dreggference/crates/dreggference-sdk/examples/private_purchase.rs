@@ -1,9 +1,14 @@
 //! Private loopback buyer and provider mailbox, funded by the local D12 auction.
+//! For full/cut with DREGG_MARKET_ROOT, retain a fresh DREGG_EXIT_PIN.
+//! Run earned_exit --withdraw on the same private directory and market.
+//! Keep the caller-supplied head directory protected across participants.
 #[path = "private_purchase/cold.rs"]
 mod cold;
 #[path = "funded_inference/escrow.rs"]
 mod escrow;
-use dreggference_sdk::dreggfi_router::{draw_os_bytes, DreggFiClientWallet};
+use dreggference_sdk::dreggfi_router::{
+    draw_os_bytes, local_market::LocalMarket, DreggFiClientWallet,
+};
 use dreggference_wire::pool5_payword::{
     Pool5PayWordChannelTerms as Terms, ShieldedPayWordVerifier,
 };
@@ -157,6 +162,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().write_all(&[tick as u8])?;
         return Ok(());
     }
+    if env::var_os("DREGG_MARKET_ROOT").is_some() {
+        if !matches!(arg.as_str(), "full" | "cut") || env::var_os("DREGG_EXIT_PIN").is_none() {
+            return Err(
+                "shared encrypted purchase requires full or cut and a fresh DREGG_EXIT_PIN".into(),
+            );
+        }
+        escrow::configure_buyer_from_env()?;
+        if escrow::buyer_prf()? != [42; 32]
+            || escrow::worker_prf()? != [43; 32]
+            || !matches!(
+                env::var("DREGG_AUCTION_TIER").as_deref(),
+                Err(env::VarError::NotPresent) | Ok("Everyday80")
+            )
+        {
+            return Err(
+                "shared encrypted purchase requires buyer 42, worker 43 and Everyday80".into(),
+            );
+        }
+        for name in [
+            "PRIVATE_BUYER",
+            "DPW_LIVE_WORKER_BIN",
+            "DREGG_BONSAI_2B_GGUF",
+        ] {
+            if !env::var_os(name).is_some_and(|p| Path::new(&p).is_file()) {
+                return Err(format!("missing encrypted purchase input {name}").into());
+            }
+        }
+    }
     if arg == "resident" {
         if env::var_os("DREGG_EXIT_PIN").is_some() || env::var_os("BUYER_RESULT_PIN").is_some() {
             return Err("resident runs require distinct pins per lease; unset DREGG_EXIT_PIN and BUYER_RESULT_PIN".into());
@@ -232,7 +265,11 @@ fn purchase(
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let start = Instant::now();
-    let (host, delivery) = escrow::auction()?;
+    let mut market = env::var_os("DREGG_MARKET_ROOT")
+        .map(|root| LocalMarket::open(Path::new(&root)))
+        .transpose()?;
+    let (host, delivery) =
+        escrow::auction_on(market.as_ref().and_then(LocalMarket::pool).cloned())?;
     eprintln!("auction {:?}", start.elapsed());
     let mut seed: [u8; 32] = draw_os_bytes().unwrap();
 
@@ -261,10 +298,26 @@ fn purchase(
         receiver.write_all(&pin)?;
         receiver.write_all(&nf)?;
         receiver.sync_all()?;
+        if let Some(shared) = market.as_mut() {
+            // Give the worker its opening and pin before publishing the debit.
+            // The exit reader must refuse a standalone replay of this package.
+            cold::provision(&dir, opening, terms)?;
+            let mut shared_pin = fs::File::create_new(dir.join("claim.pin"))?;
+            shared_pin.write_all(&pin)?;
+            shared_pin.sync_all()?;
+            fs::File::open(&dir)?.sync_all()?;
+            fs::File::open(env::current_dir()?)?.sync_all()?;
+            if shared.commit(bank.funded_pool().clone())? != pin {
+                return Err("shared funding head differs from issued channel".into());
+            }
+            eprintln!("ordered encrypted funding: {}", dir.display());
+        }
         Some(receiver)
     } else {
         None
     };
+    let shared = market.is_some();
+    drop(market);
     eprintln!(
         "fund D12 Everyday80 {:?} reserve={}",
         t.elapsed(),
@@ -296,7 +349,9 @@ fn purchase(
         return Ok(());
     }
     let t = Instant::now();
-    cold::provision(&dir, bank.opening()?, terms)?;
+    if !shared {
+        cold::provision(&dir, bank.opening()?, terms)?;
+    }
     if let Some((operator, _)) = resident {
         publish(operator, leaf, 0)?;
     } else {
@@ -344,7 +399,7 @@ fn purchase(
         last.len()
     );
     let t = Instant::now();
-    let paid = u64::from(tick) * 2;
+    let paid = u64::from(tick) * terms.unit_price;
     let result = Command::new(env::current_exe()?)
         .arg("prove")
         .arg(&dir)
@@ -481,6 +536,38 @@ fn spawn_worker(
     Ok((worker, port))
 }
 
+// Recheck the ordered head without holding the market lock while waiting
+// for the GPU, the buyer, or the mailbox. Each permit belongs to one leaf.
+fn check_live(
+    dir: &Path,
+    bank: &escrow::Escrow,
+    terms: Terms,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let Some(root) = env::var_os("DREGG_MARKET_ROOT") else {
+        return Ok(());
+    };
+    let market = LocalMarket::open(Path::new(&root))?;
+    let pin = fs::read(dir.join("claim.pin"))?
+        .try_into()
+        .map_err(|_| "invalid encrypted funding pin")?;
+    let opening = bank.opening()?;
+    let channel = terms.channel_note(
+        QUOTE,
+        terms.registered_amount().map_err(|_| "invalid terms")?,
+        &opening.secret,
+        opening.salt,
+    );
+    let pool = market.pool().ok_or("missing ordered ledger")?;
+    if !market.contains(pin)?
+        || pool.pool_scope() != opening.scope
+        || pool.live_payword_leaf(&terms, &channel, opening.index.into(), &opening.secret)
+            != Some(bank.leaf)
+    {
+        return Err("encrypted purchase channel unavailable at current ledger".into());
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn serve(
     arg: &str,
@@ -493,6 +580,7 @@ fn serve(
     resident: Option<(&Path, u16)>,
 ) -> Result<u32, Box<dyn std::error::Error>> {
     let leaf = bank.live_leaf(terms)?;
+    check_live(dir, bank, terms)?;
     let t = Instant::now();
     let (worker, port) = if let Some((_, port)) = resident {
         (None, port)
@@ -572,6 +660,7 @@ fn serve(
         foreign.pay_root[0] ^= 1;
         assert!(verify(foreign, bank.scope, &wire).is_err());
         assert_eq!(verify(terms, bank.scope, &wire)?, i);
+        check_live(dir, bank, terms)?;
         mailbox(dir, terms, bank.scope, &wire, true)?;
         let recorded = fs::read(dir.join("earned"))?;
         assert_eq!(verify(terms, bank.scope, &recorded)?, i);

@@ -9,7 +9,7 @@ use codec::{read_opening, write_claim};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 pub fn prove(dir: &Path) -> Result<()> {
     let (o, terms) = read_opening(dir, 5, 2, 500)?;
-    if o.worker.owner_root != super::root(43) {
+    if o.worker.owner_root != escrow::worker_root()? {
         return Err("wrong worker".into());
     }
     let scope = o.scope;
