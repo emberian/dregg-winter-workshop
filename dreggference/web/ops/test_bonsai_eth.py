@@ -265,6 +265,21 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(int(tx["gas"], 16), MAX_GAS)
         self.assertEqual((await e.lease(channel, "latest")).paid, 16)
 
+    async def test_refusing_payer_does_not_consume_refund(self):
+        channel, _, _ = self.open(ticks=4, remaining=600)
+        # Model a payer that acquires rejecting code after opening a lease.
+        self.rpc("anvil_setCode", self.payer, "0x60006000fd")
+        self.rpc("evm_increaseTime", 601)
+        self.rpc("evm_mine")
+        refund = digest(b"refund(bytes32)")[:4] + channel
+        send = transaction_sender(self.rpc, account=1)
+        send(refund, self.e.address, success=False)
+        self.assertEqual(int(self.rpc("eth_getBalance", self.e.address, "latest"), 16), 4*self.e.price)
+        self.assertFalse((await self.e.lease(channel, "latest")).refunded)
+        self.rpc("anvil_setCode", self.payer, "0x")
+        send(refund, self.e.address)
+        self.assertTrue((await self.e.lease(channel, "latest")).refunded)
+
 
 if __name__ == "__main__":
     unittest.main()

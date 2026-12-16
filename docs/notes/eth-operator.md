@@ -49,6 +49,8 @@ The [private socket](../../dreggference/web/ops/dreggfi-bonsai-eth-proxy.socket)
 
 Collection gas uses the node estimate plus 25%, capped at 2,000,000 gas. The maximum fee is 1 gwei per gas, including the priority fee. The worker reserves the entire signed ceiling against a 0.02 test ETH lifetime budget, even after successful payment. A new sale needs room for the worst case of 0.002 test ETH. A small payment can cost more to collect than it earns.
 
+Both addresses must accept native ETH. A rejecting payer makes the refund revert. Funds stay in escrow and anyone can retry after the payer can receive ETH. There is no alternate recipient. The buyer sets a two-hour expiry in Unix seconds. Custom clients must choose their expiry carefully because the contract imposes no upper bound and a payer cannot cancel early.
+
 ## Local checks
 
 From `dreggference/web/ops`, install the pinned dependencies and use Foundry with solc 0.8.30 cached locally. The ETH tests deploy the actual contract into ephemeral loopback Anvil and generate disposable worker keys. The GPU boundary in these tests uses simulated replies.
