@@ -17,6 +17,11 @@ use dsig_slab::{
     SlabVerifier,
 };
 
+#[path = "axis.rs"]
+mod axis;
+#[path = "pair.rs"]
+mod binary;
+
 const LABEL: &[u8] = b"dsig-sheetpan/terminal-dag/v1";
 const MAGIC: &[u8; 4] = b"SDG1";
 
@@ -175,6 +180,7 @@ pub struct Graph<'a> {
     nodes: Vec<Node>,
     count: usize,
     layout: Layout,
+    shared: Option<axis::Shared<'a>>,
 }
 impl<'a> Graph<'a> {
     pub fn new(relation: &'a Transition, nodes: &[Node]) -> Result<Self, StepError> {
@@ -237,7 +243,24 @@ impl<'a> Graph<'a> {
             nodes: nodes.to_vec(),
             count,
             layout,
+            shared: None,
         })
+    }
+
+    /// Register SDG2, with one common Keccak proof and one common canopy
+    /// lookup argument for the entire graph. Both sides choose this mode.
+    pub fn packed(mut self) -> Result<Self, StepError> {
+        let shared = axis::Shared::new(&self.relations[0].vk, self.count)?;
+        self.shared = Some(shared);
+        Ok(self)
+    }
+
+    fn protocol(&self) -> (&'static [u8], &'static [u8; 4]) {
+        if self.shared.is_some() {
+            (axis::LABEL, axis::MAGIC)
+        } else {
+            (LABEL, MAGIC)
+        }
     }
 
     fn prepare(
@@ -311,6 +334,11 @@ impl<'a> Graph<'a> {
                 ordinal += 1;
             }
         }
+        if self.shared.is_some() {
+            for view in &mut views {
+                axis::Shared::register(view)?;
+            }
+        }
         Ok((statement.finish(), views, headers))
     }
 
@@ -356,8 +384,12 @@ impl<'a> Graph<'a> {
             }
             words.extend(local);
         }
-        words.resize(self.layout.words(), 0);
-        let mut tx = BinTranscript::new(LABEL);
+        if let Some(axis) = &self.shared {
+            axis.populate(&mut words, self.count);
+        } else {
+            words.resize(self.layout.words(), 0);
+        }
+        let mut tx = BinTranscript::new(self.protocol().0);
         let mut rng = XofRng::from_seed(seed);
         let mut prover = SlabProver::commit(
             self.layout.clone(),
@@ -368,23 +400,56 @@ impl<'a> Graph<'a> {
         )
         .map_err(|e| StepError::Prover(reason(e)))?;
         let mut w = Writer::new();
-        w.tag(MAGIC);
+        w.tag(self.protocol().1);
         for output in &outputs[..outputs.len() - 1] {
             for &x in output {
                 w.word(x);
             }
         }
-        for view in &views {
-            let row = prover
-                .run(view, &mut rng, &mut tx)
+        if let Some(shared) = &self.shared {
+            let (hash, lookup) = prover
+                .run(shared, &mut rng, &mut tx)
                 .map_err(|e| StepError::Prover(reason(e)))?;
-            for part in [
-                row.keccak.to_bytes(),
-                row.canopy.to_bytes(),
-                row.unified.to_bytes(),
-            ] {
-                w.count(part.len());
-                w.part(&part);
+            for bytes in [hash.to_bytes(), lookup.to_bytes()] {
+                w.count(bytes.len());
+                w.part(&bytes);
+            }
+            let proofs = if self.count == 2 {
+                let fold = binary::Binary {
+                    views: &views,
+                    boundary: prover.take_claims(),
+                };
+                prover
+                    .run(&fold, &mut rng, &mut tx)
+                    .map_err(|e| StepError::Prover(reason(e)))?
+            } else {
+                views
+                    .iter()
+                    .map(|view| {
+                        prover
+                            .run(&axis::Local(view), &mut rng, &mut tx)
+                            .map_err(|e| StepError::Prover(reason(e)))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for proof in proofs {
+                let p = proof.to_bytes();
+                w.count(p.len());
+                w.part(&p);
+            }
+        } else {
+            for view in &views {
+                let row = prover
+                    .run(view, &mut rng, &mut tx)
+                    .map_err(|e| StepError::Prover(reason(e)))?;
+                for part in [
+                    row.keccak.to_bytes(),
+                    row.canopy.to_bytes(),
+                    row.unified.to_bytes(),
+                ] {
+                    w.count(part.len());
+                    w.part(&part);
+                }
             }
         }
         let opening = prover
@@ -398,7 +463,7 @@ impl<'a> Graph<'a> {
 
     pub fn verify(&self, expected: State, bytes: &[u8]) -> Result<(), StepError> {
         let mut r = Reader::new(bytes);
-        r.tag(MAGIC).ok_or(StepError::Codec)?;
+        r.tag(self.protocol().1).ok_or(StepError::Codec)?;
         let mut outputs = Vec::with_capacity(self.nodes.len());
         for _ in 1..self.nodes.len() {
             outputs.push([
@@ -411,16 +476,28 @@ impl<'a> Graph<'a> {
         outputs.push(expected);
         let (statement, views, _) = self.prepare(&outputs)?;
         let mut rows = Vec::new();
-        for _ in 0..self.count {
-            rows.push(Row {
-                keccak: GkrProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
-                canopy: SelfShoutProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
-                unified: UnifiedStepProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
-            });
+        let mut unified = Vec::new();
+        let mut combined = None;
+        if self.shared.is_some() {
+            combined = Some((
+                GkrProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
+                SelfShoutProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
+            ));
+            for _ in 0..self.count {
+                unified.push(UnifiedStepProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?);
+            }
+        } else {
+            for _ in 0..self.count {
+                rows.push(Row {
+                    keccak: GkrProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
+                    canopy: SelfShoutProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
+                    unified: UnifiedStepProof::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?,
+                });
+            }
         }
         let opening = SlabOpening::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?;
         r.finish().ok_or(StepError::Codec)?;
-        let mut tx = BinTranscript::new(LABEL);
+        let mut tx = BinTranscript::new(self.protocol().0);
         let mut v = SlabVerifier::new(
             self.layout.clone(),
             &opening.commitment,
@@ -429,9 +506,27 @@ impl<'a> Graph<'a> {
             &mut tx,
         )
         .map_err(|e| StepError::Verifier(reason(e)))?;
-        for (view, row) in views.iter().zip(&rows) {
-            v.run(view, row, &mut tx)
+        if let Some(shared) = &self.shared {
+            v.run(shared, &combined.ok_or(StepError::Codec)?, &mut tx)
                 .map_err(|e| StepError::Verifier(reason(e)))?;
+            if self.count == 2 {
+                let fold = binary::Binary {
+                    views: &views,
+                    boundary: v.take_claims(),
+                };
+                v.run(&fold, &unified, &mut tx)
+                    .map_err(|e| StepError::Verifier(reason(e)))?;
+            } else {
+                for (view, p) in views.iter().zip(&unified) {
+                    v.run(&axis::Local(view), p, &mut tx)
+                        .map_err(|e| StepError::Verifier(reason(e)))?;
+                }
+            }
+        } else {
+            for (view, row) in views.iter().zip(&rows) {
+                v.run(view, row, &mut tx)
+                    .map_err(|e| StepError::Verifier(reason(e)))?;
+            }
         }
         v.finish(&opening, &mut tx)
             .map_err(|e| StepError::Verifier(reason(e)))
