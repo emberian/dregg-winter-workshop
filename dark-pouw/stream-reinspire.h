@@ -208,6 +208,8 @@ struct stream_pack_stats {
     double engine_ms = 0, wall_ms = 0;
     double chain_ms = 0; // CPU chain phases (stream_pack_packed): slot transform of the inputs, chains, packing
     size_t engine_blocks = 0, blocks = 0;
+    // Packed jobs only. A device may compute inputs while the CPU runs Horner.
+    size_t device_horner_blocks = 0;
 };
 // With an engine that supports the ring degree the chain inputs come from the device while the chains of the previous
 // blocks run on the CPU. The result is the same. An engine failure aborts.

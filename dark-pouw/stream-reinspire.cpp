@@ -1754,6 +1754,7 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
             if (engine->pack_window(p, specs, ksk_a_hat.data(), key_slots.data(), jobs)) {
                 if (stats) {
                     stats->engine_blocks += units.size();
+                    stats->device_horner_blocks += units.size();
                     stats->engine_ms += now_ms() - start;
                     stats->wall_ms += now_ms() - wall0;
                 }
@@ -1785,6 +1786,7 @@ void stream_pack_packed(const stream_params & p, const digest & seed, const uint
                 if (stats) {
                     stats->engine_ms += now_ms() - t0;
                     stats->engine_blocks += cnt;
+                    stats->device_horner_blocks += cnt;
                 }
                 std::copy(out_blks_v.begin(), out_blks_v.end(), job.out.begin() + (ptrdiff_t) (jb0 * (size_t) n));
                 if (job.want_masks) {

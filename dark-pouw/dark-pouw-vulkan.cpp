@@ -837,7 +837,8 @@ gpu_ctx * gpu_init(std::string & err) {
 
     c->desc = std::string(props.deviceName) + ", Vulkan " + std::to_string(VK_API_VERSION_MAJOR(props.apiVersion)) + "." +
               std::to_string(VK_API_VERSION_MINOR(props.apiVersion)) + "." + std::to_string(VK_API_VERSION_PATCH(props.apiVersion)) +
-              ", dpw_mine 256 invocations/workgroup, row tiles 16/32/64/128, " + (c->dot4 ? "int8 dot4" : "scalar int8");
+              ", dpw_mine 256 invocations/workgroup, row tiles 16/32/64/128, " + (c->dot4 ? "int8 dot4" : "scalar int8") +
+              ", vulkan_device=" + (vk_is_cpu_or_sw(props) ? "SOFTWARE" : vk_type_name(props.deviceType));
     return c;
 }
 
