@@ -7,11 +7,37 @@ from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 
-from eth_activity import describe, COLLECT, REFUND, OPEN, SPEND
+from eth_activity import describe, snapshot, COLLECT, REFUND, OPEN, SPEND, NETWORK
 from gateway import Handler
 
 
 class PublicActivity(TestCase):
+    def test_forwarded_calls_cached_only_on_same_fork(self):
+        source = {"chainId": NETWORK, "deploymentBlock": 1, "deploymentHash": "base",
+                  "vault": "v", "verifier": "r", "escrow": "e"}
+        calls, skipped = [], []
+        block = "A"
+        def rpc(method, *params):
+            if method == "eth_chainId":
+                return hex(NETWORK)
+            if method == "eth_getBlockByNumber":
+                return dict(number="0x2", hash="base" if params[0] == "0x1" else block,
+                            timestamp=hex(int(time.time())))
+            if method == "eth_getLogs":
+                return [dict(transactionHash=str(i), transactionIndex=hex(i), blockHash=block,
+                             blockNumber="0x2", removed=False) for i in range(27)]
+            self.assertEqual(method, "eth_getTransactionReceipt")
+            calls.append(params[0])
+            return dict(transactionHash=params[0], blockHash=block, blockNumber="0x2",
+                        status="0x1", to="router")
+        with patch("eth_activity.rpc", rpc):
+            for expected in (24, 27, 27):
+                self.assertEqual(snapshot(source, source, {}, skipped)["transactions"], [])
+                self.assertEqual(len(calls), expected)
+            block = "B"
+            snapshot(source, source, {}, skipped)
+            self.assertEqual(len(calls), 27 + 24)
+
     def test_values(self):
         contracts = dict(escrow="e", vault="v", verifier="r")
         def call(to, topic, *values):

@@ -37,14 +37,14 @@ def describe(row, contracts, logs):
             continue
         topic = event["topics"][0]
         body = bytes.fromhex(event["data"][2:])
-        if to == contracts["verifier"] and event["address"] == contracts["vault"] and topic == SPEND:
+        if to == contracts["verifier"] and event["address"].lower() == contracts["vault"] and topic == SPEND:
             require(len(body) == 64)
             amount = int.from_bytes(body[:32], "big")
             if amount:
                 row.update(paid_wei=str(amount))
                 return "Withdraw"
             return "Transfer"
-        if to == contracts["escrow"] and event["address"] == to and topic in (OPEN, COLLECT, REFUND):
+        if to == contracts["escrow"] and event["address"].lower() == to and topic in (OPEN, COLLECT, REFUND):
             require(len(body) == (32 if topic == REFUND else 64))
             row.update(channel=event["topics"][1])
             if topic != REFUND:
@@ -54,7 +54,7 @@ def describe(row, contracts, logs):
             return {OPEN: "Open lease", COLLECT: "Collect", REFUND: "Refund"}[topic]
 
 
-def snapshot(manifest, lease, previous):
+def snapshot(manifest, lease, previous, skipped=None):
     require(manifest["chainId"] == lease["chainId"] == NETWORK == int(rpc("eth_chainId"), 16))
     contracts = {key: manifest[key] for key in ("vault", "verifier")}
     contracts["escrow"] = lease["escrow"]
@@ -73,6 +73,14 @@ def snapshot(manifest, lease, previous):
     known = {(r["hash"], r["block_hash"]): r for r in previous.get("transactions", [])
              if previous.get("contracts") == contracts}
     records, seen, stamps = [], set(), {}
+    # The timer shares one RPC allowance across all visitors. A forwarded
+    # call remains a non-row on the same block even when it emits many logs.
+    # Keep this small negative cache out of the public feed.
+    if skipped is None:
+        skipped = []
+    rejected = set(skipped)
+    skipped.clear()
+    misses = 0
     for log in sorted(logs, key=lambda x: (int(x["blockNumber"], 16), int(x["transactionIndex"], 16)), reverse=True):
         txid, block = log["transactionHash"], log["blockHash"]
         if txid in seen or log["removed"]:
@@ -83,27 +91,37 @@ def snapshot(manifest, lease, previous):
         if (txid, block) in known:
             records.append(known[txid, block])
             continue
+        cache_key = txid + "/" + block
+        if cache_key in rejected:
+            skipped.append(cache_key)
+            continue
+        if misses >= 24:
+            break
+        misses += 1
         receipt = rpc("eth_getTransactionReceipt", txid)
         require(receipt["transactionHash"] == txid and receipt["blockHash"] == block
                 and receipt["blockNumber"] == log["blockNumber"] and receipt["status"] == "0x1")
-        if receipt["to"] not in contracts.values():
+        if (receipt["to"] or "").lower() not in contracts.values():
+            skipped.append(cache_key)
             continue
         tx = rpc("eth_getTransactionByHash", txid)
-        require(tx["hash"] == txid and tx["blockHash"] == block and tx["to"] == receipt["to"]
-                and tx["from"] == receipt["from"])
+        require(tx["hash"] == txid and tx["blockHash"] == block and tx["to"].lower() == receipt["to"].lower()
+                and tx["from"].lower() == receipt["from"].lower())
         if block not in stamps:
             header = rpc("eth_getBlockByNumber", log["blockNumber"], False)
             require(header["hash"] == block)
             stamps[block] = int(header["timestamp"], 16)
         gas = int(receipt["gasUsed"], 16)
         row = dict(hash=txid, block_hash=block, block=int(log["blockNumber"], 16),
-                   to=tx["to"], value=str(int(tx["value"], 16)), gas=gas, time=stamps[block],
+                   to=tx["to"].lower(), value=str(int(tx["value"], 16)), gas=gas, time=stamps[block],
                    fee=str(gas * int(receipt["effectiveGasPrice"], 16)),
                    data_bytes=len(tx["input"]) // 2 - 1, selector=tx["input"][:10])
-        row["from"] = tx["from"]
+        row["from"] = tx["from"].lower()
         row["name"] = describe(row, contracts, receipt["logs"])
         if row["name"]:
             records.append(row)
+        else:
+            skipped.append(cache_key)
     require(rpc("eth_getBlockByNumber", hex(last), False)["hash"] == head["hash"])
     return dict(chain_id=NETWORK, head=last, first=first, safe=safe_number,
                 observed=int(time.time()), contracts=contracts, transactions=records)
@@ -111,9 +129,13 @@ def snapshot(manifest, lease, previous):
 
 if __name__ == "__main__":
     vault_path, lease_path, destination = map(Path, sys.argv[1:])
+    cache = destination.with_suffix(".ignored")
+    skipped = cache.read_text().splitlines() if cache.exists() else []
     feed = snapshot(json.loads(vault_path.read_text()), json.loads(lease_path.read_text()),
-                    json.loads(destination.read_text()) if destination.exists() else {})
+                    json.loads(destination.read_text()) if destination.exists() else {}, skipped)
     stage = destination.with_suffix(".next")
     stage.write_text(json.dumps(feed, separators=(",", ":")) + "\n")
     os.replace(stage, destination)
+    stage.write_text("\n".join(skipped[:4096]))
+    os.replace(stage, cache)
     print(f'Sepolia block {feed["head"]} · {len(feed["transactions"])} recent calls')
