@@ -426,6 +426,20 @@ fn parent(ctx: &Context, header: Item) -> Check<(Word, u64)> {
 #[inline(never)]
 fn ordered<'a>(ctx: &Context, tag: &[u8], fields: &[Item<'a>]) -> Check<Events<'a>> {
     let (first, last, timestamp, frontier) = match (tag, fields) {
+        // One type-2 transaction inserts, fills and publishes in order.
+        // The helper has no authority. verify_receipts checks all three
+        // emitters against the pinned vault, and enforces count == index+1.
+        (b"DRGFEV05", [i, path, frontier]) => {
+            let index = integer(i.bytes()?)?;
+            let events = logs(ctx.receipts, index, &path.items(19)?, 3)?;
+            return Ok(Events {
+                inserted: events[0],
+                filled: events[1],
+                published: events[2],
+                timestamp: ctx.timestamp,
+                frontier: frontier.bytes()?,
+            });
+        }
         (b"DRGFEV01", [branch, a, b]) => (
             logs(ctx.receipts, 0, &[*branch, *a], 2)?,
             logs(ctx.receipts, 1, &[*branch, *b], 1)?,
@@ -468,7 +482,7 @@ fn ordered<'a>(ctx: &Context, tag: &[u8], fields: &[Item<'a>]) -> Check<Events<'
     })
 }
 
-/// Verify arbitrary ordered receipt positions within a pinned block or
+/// Verify one atomic receipt, or ordered receipts within a pinned block or
 /// across its direct parent. No other insertion may precede publication
 /// after this note. Unrelated transactions are allowed in both blocks.
 #[inline(never)]
@@ -633,6 +647,30 @@ mod indexed_receipt_controls {
         assert!(byte < body.len());
         changed[offset + byte] ^= 1;
         changed
+    }
+
+    #[test]
+    fn atomic_fill_and_publication_use_one_authenticated_receipt() {
+        let proof = include_bytes!("../../tests/fixtures/solana-fill-evidence/v5-fill.bin");
+        let pin = Checkpoint::decode(include_bytes!(
+            "../../tests/fixtures/solana-fill-evidence/v5-pin.bin"
+        ))
+        .unwrap();
+        let v = verify(&pin, proof).unwrap();
+        assert_eq!((v.index, v.count, v.note.amount), (5, 6, 100));
+        let reference = Checkpoint::decode(include_bytes!(
+            "../../tests/fixtures/solana-fill-evidence/v4-pin.bin"
+        ))
+        .unwrap();
+        let delayed = verify(&reference, V4).unwrap();
+        assert_eq!(v.legacy, delayed.legacy);
+        assert_eq!(v.committed_root, delayed.committed_root);
+        assert_eq!(v.record(), delayed.record());
+        assert!(verify(&reference, proof).is_err());
+        // Tag, receipt index, trie node and insertion path are all checked.
+        for (field, byte) in [(0, 7), (5, 0), (6, 8), (7, 0)] {
+            assert!(verify(&pin, &mutate_field(proof, field, byte)).is_err());
+        }
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub(super) fn descend(
         bytes: 0,
         cu: 0,
         fee: 0,
+        peak_cu: 0,
+        peak_bytes: 0,
     };
     let mut peak = 0;
     let start = vm.get_account(&escrow);

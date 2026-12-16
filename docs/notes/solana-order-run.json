@@ -1,0 +1,42 @@
+{
+  "schema": "dww/solana-order-run/v1",
+  "environment": "local",
+  "trustedCheckpoint": true,
+  "publication": "atomic",
+  "intent": "aed4b382c2e805f2c853143b30e38f86c4cb7449e3c820dcd07e7023bd957c3f",
+  "reservedLamports": "5000000000",
+  "minimumWei": "99",
+  "links": 64,
+  "alternativeForks": {
+    "paid": {
+      "decision": "07bf27b7ebea641b2c72e10102a8d45358c8c0448764d0ffea855d0e391bbdeb",
+      "packets": 5,
+      "bytes": 16477,
+      "cu": 237068,
+      "peakBytes": 4051,
+      "peakCu": 60715,
+      "fees": 50000,
+      "rent": 3723640
+    },
+    "refunded": {
+      "decision": "2d58c6c55b4cec307808740ebbf29f786103be6dc21b7ec003fb74672136925d",
+      "packets": 5,
+      "bytes": 15951,
+      "cu": 215373,
+      "peakBytes": 3962,
+      "peakCu": 57683,
+      "fees": 50000,
+      "rent": 3378200
+    }
+  },
+  "paid": {
+    "tier": "Everyday80",
+    "index": 5,
+    "deliveredWei": "100",
+    "withdrawnWei": "100",
+    "openingBytes": 1588,
+    "proofBytes": 77648,
+    "transactions": 9,
+    "gas": 101647094
+  }
+}
