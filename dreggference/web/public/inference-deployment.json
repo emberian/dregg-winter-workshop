@@ -1,0 +1,26 @@
+{
+  "deploymentTx": "0x042c8831185eae54b4c4e7964c0da5f21843a92343e0dab46e111e194ea8982d",
+  "deploymentBlock": 12347501,
+  "deploymentHash": "0x2aed23eaafbabf0953646d4588e33b52fe6b3f4a4858adf762ea9ea697b7594b",
+  "chainId": 11155111,
+  "deployer": "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500",
+  "nonce": 16,
+  "worker": "0x45ea5c3f5c9962d4c6e7798bc7765e491d43e24e",
+  "workerOwner": "0x1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191",
+  "weiPerTick": "1000000000000",
+  "modelSha256": "0x36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa",
+  "p12": "0x2ef0380d6d8610ba8dca1ce5b120559400999815",
+  "escrow": "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af",
+  "contracts": [
+    {
+      "name": "p12",
+      "address": "0x2ef0380d6d8610ba8dca1ce5b120559400999815",
+      "runtimeHash": "0x85ebc83ab3f0120f07335bee6314ba852ffbfefc3971dfde7eea04f5d84fdbc3"
+    },
+    {
+      "name": "escrow",
+      "address": "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af",
+      "runtimeHash": "0xab71774a5ac95e1a2ee5917fa4d4daf120b50310bc490714522f4e53b5ace43d"
+    }
+  ]
+}

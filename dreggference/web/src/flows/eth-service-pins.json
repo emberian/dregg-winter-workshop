@@ -1,0 +1,21 @@
+{
+  "service": {
+    "version": 1,
+    "network": "ethereum-sepolia",
+    "pool": "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af",
+    "endpoint": "wss://fi-demo.dregg.pro/eth/bonsai",
+    "asset": "0000000000000000000000000000000000000000000000000000000000000000",
+    "model": "Ternary-Bonsai-2-2B",
+    "model_sha256": "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa",
+    "worker_owner": "1ee8420d7fa211d27f34b1403ae5e3e355976299f26b0b9b06393089eab69191",
+    "worker_ed448_pk": "2f3fd8885a11d034794ab6bf968a9ecc848f2e6c6f2aca2e2b6b87fc618891bdf0c54dae9d60d85fa3cefca268373ac314d9d87f31bbbb8600",
+    "worker_mldsa44_hash": "a905e6de0554fa75a2946b2398af794ff8ad26c879c30ac0afff9c9471786f06",
+    "unit_price": "1000000000000",
+    "max_ticks": 16,
+    "ticks_per_token": 4,
+    "chain_id": 11155111,
+    "worker": "0x45ea5c3f5c9962d4c6e7798bc7765e491d43e24e",
+    "p12": "0x2ef0380d6d8610ba8dca1ce5b120559400999815"
+  },
+  "code_hash": "0xab71774a5ac95e1a2ee5917fa4d4daf120b50310bc490714522f4e53b5ace43d"
+}
