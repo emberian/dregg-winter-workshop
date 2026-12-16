@@ -9,7 +9,6 @@ from hashlib import sha256, shake_256
 from math import isqrt
 from random import Random
 from secrets import token_bytes
-from struct import pack
 from time import perf_counter
 
 import numpy as np
@@ -37,14 +36,7 @@ def factor_ticket(ctx, grid, rank, key, recipients, price, bid):
     i, j = divmod(int(bid) * grid + price, c)
     correction = np.zeros(r + c, dtype=U)
     correction[i] = correction[r + j] = 1
-    seeds = token_bytes(32), token_bytes(32), token_bytes(32)
-    for seed in seeds[:2]:
-        correction -= pos.expand(seed, (r + c) // 2)
-    header = ctx + pack("<I", rank)
-    payloads = seeds[:2] + (seeds[2] + correction.tobytes(),)
-    boxes = tuple(pos.HPKE.encrypt(data, pk, header + bytes([party]))
-                  for party, (data, pk) in enumerate(zip(payloads, recipients, strict=True)))
-    return pos.Ticket(rank, boxes, key.sign(header + b"".join(boxes)))
+    return pos.seal_row(ctx, rank, key, recipients, correction)[0]
 
 
 def matrix(seed, n, d):

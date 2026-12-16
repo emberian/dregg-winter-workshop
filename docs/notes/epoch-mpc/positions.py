@@ -78,13 +78,21 @@ def submit(ctx, grid, rank, key, recipients, price, bid):
         raise ValueError("invalid client input")
     row = np.zeros(2*grid, dtype=U)
     row[int(bid)*grid + price] = 1
+    return seal_row(ctx, rank, key, recipients, row)
+
+
+def seal_row(ctx, rank, key, recipients, row):
+    """Encode an even-width row. Each caller binds its own policy in ctx."""
+    if row.dtype != U or row.ndim != 1 or len(row) % 2:
+        raise ValueError("wrong row shape")
     seeds = (token_bytes(32), token_bytes(32), token_bytes(32))
+    correction = row.copy()
     for seed in seeds[:2]:
-        row -= expand(seed, grid)
+        correction -= expand(seed, len(row)//2)
     header = ctx + pack("<I", rank)
     boxes = tuple(HPKE.encrypt(share, pk, header + bytes([party]))
                   for party, (share, pk) in enumerate(zip(
-                      (seeds[0], seeds[1], seeds[2]+row.tobytes()), recipients, strict=True)))
+                      (seeds[0], seeds[1], seeds[2]+correction.tobytes()), recipients, strict=True)))
     return Ticket(rank, boxes, key.sign(header + b"".join(boxes))), seeds
 
 
