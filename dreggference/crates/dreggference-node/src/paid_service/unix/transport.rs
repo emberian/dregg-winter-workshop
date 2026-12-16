@@ -27,13 +27,81 @@ pub fn is_disconnect(error: &str) -> bool {
     )
 }
 
+pub type Connection = UnixStream;
+
+/// UnixStream::connect waits for a full listen queue before any read or
+/// write timeout can take effect. Discovery treats a saturated queue as
+/// unavailable for this round and never leaves a waiting connector thread.
+fn unix_dial(path: &Path) -> std::io::Result<UnixStream> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+    let name = path.as_os_str().as_bytes();
+    // SAFETY: sockaddr_un is a plain C struct; zero-fill all padding and the
+    // pathname terminator. Only filesystem pathnames are supported.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if name.is_empty() || name.len() >= addr.sun_path.len() || name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid local operator socket path",
+        ));
+    }
+    addr.sun_family = libc::AF_UNIX as _;
+    for (dst, &src) in addr.sun_path.iter_mut().zip(name) {
+        *dst = src as libc::c_char;
+    }
+    let len = std::mem::size_of_val(&addr) as libc::socklen_t;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let kind = libc::SOCK_STREAM;
+    // SAFETY: socket returns a new owned fd on success. Transfer it exactly
+    // once into UnixStream so all early returns close it.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        // SAFETY: stream owns this live descriptor.
+        if unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    stream.set_nonblocking(true)?;
+    // SAFETY: the socket is live and the initialized address spans len bytes.
+    if unsafe {
+        libc::connect(
+            stream.as_raw_fd(),
+            (&addr as *const libc::sockaddr_un).cast(),
+            len,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 pub fn connect(path: &Path) -> Result<UnixStream, String> {
-    let stream = UnixStream::connect(path).map_err(|_| "cannot connect to local operator")?;
+    connect_timeout(path, TIMEOUT)
+}
+
+/// The dial is nonblocking even when the listener queue is full. The
+/// timeout bounds individual read/write operations after connection.
+pub fn connect_timeout(path: &Path, timeout: Duration) -> Result<UnixStream, String> {
+    if timeout.is_zero() {
+        return Err("missing connection budget".into());
+    }
+    let stream = unix_dial(path).map_err(|_| "cannot connect to local operator")?;
     stream
-        .set_read_timeout(Some(TIMEOUT))
+        .set_read_timeout(Some(timeout))
         .map_err(|_| "cannot set operator read timeout")?;
     stream
-        .set_write_timeout(Some(TIMEOUT))
+        .set_write_timeout(Some(timeout))
         .map_err(|_| "cannot set operator write timeout")?;
     Ok(stream)
 }
@@ -50,15 +118,16 @@ fn header(tag: u8, len: usize) -> Result<[u8; HEADER], String> {
     Ok(bytes)
 }
 
-pub fn send(stream: &mut UnixStream, tag: u8, data: &[u8]) -> Result<(), String> {
+pub fn send(stream: &mut (impl Write + ?Sized), tag: u8, data: &[u8]) -> Result<(), String> {
     let bytes = header(tag, data.len())?;
     stream
         .write_all(&bytes)
         .and_then(|_| stream.write_all(data))
+        .and_then(|_| stream.flush())
         .map_err(|_| WRITE_FAILED.into())
 }
 
-pub fn recv(stream: &mut UnixStream, limit: usize) -> Result<(u8, Vec<u8>), String> {
+pub fn recv(stream: &mut (impl Read + ?Sized), limit: usize) -> Result<(u8, Vec<u8>), String> {
     let mut bytes = [0; HEADER];
     stream
         .read_exact(&mut bytes)

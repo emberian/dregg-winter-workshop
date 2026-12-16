@@ -1,6 +1,6 @@
 //! Query pinned operators concurrently. Only a durable reservation
 //! over a proposed leaf permits funding a selected bid.
-use super::transport::{is_disconnect, recv, send};
+use super::transport::{connect_timeout, is_disconnect, recv, send};
 use dreggference_node::receipt_pq::ReceiptPqKey;
 use dreggference_sdk::provider_market::{
     Acceptance, BuyerPolicy, Market, Offer, Plan, Request, ReservationRequest, SignedOffer,
@@ -10,7 +10,7 @@ use dreggference_wire::pool5::pool5_scope;
 use std::{
     collections::BTreeSet,
     fs::File,
-    io::Read,
+    io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -31,6 +31,21 @@ fn word(s: &str) -> Option<[u8; 32]> {
     (bs58::decode(s).onto(&mut bytes[..]).ok()? == bytes.len()).then_some(bytes)
 }
 
+/// A malformed remote descriptor must never fall back to a local socket.
+fn is_iroh(path: &Path) -> Result<bool, String> {
+    let name = path.to_str().ok_or("invalid provider path")?;
+    if let Some(address) = name.strip_prefix("iroh://") {
+        if address.is_empty() || address.chars().any(char::is_whitespace) {
+            return Err("invalid iroh endpoint".into());
+        }
+        return Ok(true);
+    }
+    if name.contains("://") || name.starts_with("iroh:") {
+        return Err("unsupported provider endpoint".into());
+    }
+    Ok(false)
+}
+
 fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
     let mut input = String::new();
     File::open(directory)
@@ -44,7 +59,9 @@ fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
     let payee = super::escrow::worker_root()?;
     let mut paths = BTreeSet::new();
     let mut keys = BTreeSet::new();
+    let mut identities = BTreeSet::new();
     let mut entries = Vec::new();
+    let mut remote = None;
     for (n, line) in input.lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -60,7 +77,8 @@ fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
             .and_then(|(name, key)| word(key).map(|key| (name, key)))
         {
             Some((name, key)) => (name.trim_end(), key, last),
-            None => (prefix, last, payee),
+            None if !prefix.starts_with("iroh:") => (prefix, last, payee),
+            None => return Err("iroh providers require an explicit payout pin".into()),
         };
         if name.is_empty()
             || name.chars().any(char::is_control)
@@ -70,6 +88,16 @@ fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
             return Err(invalid());
         }
         let socket = PathBuf::from(name);
+        let mode = is_iroh(&socket)?;
+        if mode {
+            let addr = dreggference_node::paid_service::peer::parse(name)?;
+            if !identities.insert(addr.id) {
+                return Err(invalid());
+            }
+        }
+        if *remote.get_or_insert(mode) != mode {
+            return Err("use one transport per provider directory".into());
+        }
         if key_hash == [0; 32] || !paths.insert(socket.clone()) || !keys.insert(key_hash) {
             return Err(invalid());
         }
@@ -81,74 +109,41 @@ fn endpoints(directory: &Path) -> Result<Vec<(PathBuf, WorkerPin)>, String> {
     Ok(entries)
 }
 
-/// UnixStream::connect waits for a full listen queue before any read or
-/// write timeout can take effect. Discovery treats a saturated queue as
-/// unavailable for this round and never leaves a waiting connector thread.
-fn dial(path: &Path) -> std::io::Result<UnixStream> {
-    use std::os::{
-        fd::{AsRawFd, FromRawFd},
-        unix::ffi::OsStrExt,
-    };
-    let name = path.as_os_str().as_bytes();
-    // SAFETY: sockaddr_un is a plain C struct; zero-fill all padding and the
-    // pathname terminator. Only filesystem pathnames are supported.
-    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
-    if name.is_empty() || name.len() >= addr.sun_path.len() || name.contains(&0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid local operator socket path",
-        ));
-    }
-    addr.sun_family = libc::AF_UNIX as _;
-    for (dst, &src) in addr.sun_path.iter_mut().zip(name) {
-        *dst = src as libc::c_char;
-    }
-    let len = std::mem::size_of_val(&addr) as libc::socklen_t;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let kind = libc::SOCK_STREAM | libc::SOCK_CLOEXEC;
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    let kind = libc::SOCK_STREAM;
-    // SAFETY: socket returns a new owned fd on success. Transfer it exactly
-    // once into UnixStream so all early returns close it.
-    let fd = unsafe { libc::socket(libc::AF_UNIX, kind, 0) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    let stream = unsafe { UnixStream::from_raw_fd(fd) };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        // SAFETY: stream owns this live descriptor.
-        if unsafe { libc::fcntl(stream.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
+/// A socket timeout applies to *one* kernel call. Reapply the remaining
+/// budget before each partial read so a trickle cannot stall every buyer.
+struct Reply<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl Read for Reply<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // A later provider can have a complete reply already queued.
+            self.stream.set_nonblocking(true)?;
+        } else {
+            self.stream.set_read_timeout(Some(left))?;
         }
+        self.stream.read(bytes)
     }
-    stream.set_nonblocking(true)?;
-    // SAFETY: the socket is live and the initialized address spans len bytes.
-    if unsafe {
-        libc::connect(
-            stream.as_raw_fd(),
-            (&addr as *const libc::sockaddr_un).cast(),
-            len,
-        )
-    } != 0
-    {
-        return Err(std::io::Error::last_os_error());
-    }
-    stream.set_nonblocking(false)?;
-    Ok(stream)
 }
 
 fn exchange(path: &Path, tag: u8, body: &[u8], limit: usize) -> Result<Vec<u8>, String> {
-    let mut stream = dial(path).map_err(|_| "cannot connect to local operator")?;
-    let timeout = Some(BID_WINDOW);
+    let deadline = Instant::now() + BID_WINDOW;
+    let mut stream = connect_timeout(path, BID_WINDOW)?;
+    let left = deadline.saturating_duration_since(Instant::now());
     stream
-        .set_read_timeout(timeout)
-        .map_err(|e| e.to_string())?;
-    stream
-        .set_write_timeout(timeout)
+        .set_write_timeout(Some(left))
         .map_err(|e| e.to_string())?;
     send(&mut stream, tag, body)?;
-    let (reply, data) = recv(&mut stream, limit)?;
+    let (reply, data) = recv(
+        &mut Reply {
+            stream: &mut stream,
+            deadline,
+        },
+        limit,
+    )?;
     if reply != tag || data.len() != limit {
         return Err("malformed provider response".into());
     }
@@ -167,46 +162,74 @@ fn check_tender(t: &Request) -> Result<(), String> {
     Ok(())
 }
 
-/// Issue every request before waiting on any reply. MAX_BIDDERS bounds
-/// live sockets. After the common wait budget we still drain queued replies
-/// without waiting for any later peer.
+/// Send all local bids before collecting replies. Keep the original
+/// index through every refusal or timeout so signatures cannot shift pins.
+fn local_bids(peers: &[(PathBuf, WorkerPin)], tender: Request) -> Vec<Option<SignedOffer>> {
+    let request = tender.to_bytes();
+    let mut replies = vec![None; peers.len()];
+    let mut pending = Vec::with_capacity(peers.len());
+    let deadline = Instant::now() + BID_WINDOW;
+    for (idx, (socket, _)) in peers.iter().enumerate() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        let Ok(mut stream) = connect_timeout(socket, left) else {
+            continue;
+        };
+        if stream
+            .set_write_timeout(Some(deadline.saturating_duration_since(Instant::now())))
+            .is_ok()
+            && send(&mut stream, BID, &request).is_ok()
+        {
+            pending.push((idx, stream));
+        }
+    }
+    for (idx, mut stream) in pending {
+        if let Ok((BID, reply)) = recv(
+            &mut Reply {
+                stream: &mut stream,
+                deadline,
+            },
+            SignedOffer::LEN,
+        ) {
+            replies[idx] = SignedOffer::from_bytes(&reply).ok();
+        }
+    }
+    replies
+}
+
 pub(super) fn ranked(
     directory: &Path,
     tender: Request,
     policy: BuyerPolicy,
 ) -> Result<Vec<Candidate>, String> {
     check_tender(&tender)?;
-    let request = tender.to_bytes();
     let peers = endpoints(directory)?;
-    let mut pending = Vec::with_capacity(peers.len());
-    for (socket, pin) in peers {
-        let Ok(mut stream) = dial(&socket) else {
-            continue;
-        };
-        if stream.set_write_timeout(Some(BID_WINDOW)).is_ok()
-            && send(&mut stream, BID, &request).is_ok()
-        {
-            pending.push((socket, pin, stream));
-        }
+    let replies = if is_iroh(&peers[0].0)? {
+        let addresses = peers
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        super::rpc::bids(&addresses, tender)?
+    } else {
+        local_bids(&peers, tender)
+    };
+    rank_replies(peers, replies, tender, policy)
+}
+
+fn rank_replies(
+    peers: Vec<(PathBuf, WorkerPin)>,
+    replies: Vec<Option<SignedOffer>>,
+    tender: Request,
+    policy: BuyerPolicy,
+) -> Result<Vec<Candidate>, String> {
+    if replies.len() != peers.len() {
+        return Err("provider reply count differs from roster".into());
     }
-    let deadline = Instant::now() + BID_WINDOW;
-    let mut candidates = Vec::with_capacity(pending.len());
-    for (socket, pin, mut stream) in pending {
-        let wait = deadline.saturating_duration_since(Instant::now());
-        let ready = if wait.is_zero() {
-            stream.set_nonblocking(true)
-        } else {
-            stream.set_read_timeout(Some(wait))
-        };
-        if ready.is_err() {
-            continue;
-        }
-        let Ok((BID, reply)) = recv(&mut stream, SignedOffer::LEN) else {
-            continue;
-        };
-        let Ok(signed) = SignedOffer::from_bytes(&reply) else {
-            continue;
-        };
+    let mut candidates = Vec::with_capacity(peers.len());
+    for ((socket, pin), reply) in peers.into_iter().zip(replies) {
+        let Some(signed) = reply else { continue };
         if signed.offer.ready_at != SLOT || signed.offer.slots_per_tick != 1 {
             continue;
         }
@@ -276,19 +299,24 @@ pub(super) fn reserve(
     reservation: &ReservationRequest,
 ) -> Result<Acceptance, String> {
     check_selection(reservation)?;
-    let bytes = reservation.to_bytes().map_err(|e| e.to_string())?;
-    // A provider can durably hold the leaf before its reply goes missing.
-    // Retry the exact authenticated proposal. A busy/refused/malformed reply
-    // is terminal for this candidate and never reissued under another ID.
-    let mut attempts = 0;
-    let reply = loop {
-        attempts += 1;
-        match exchange(socket, RESERVE, &bytes, std::mem::size_of::<Acceptance>()) {
-            Err(e) if attempts < 3 && is_disconnect(&e) => continue,
-            result => break result?,
-        }
+    let sig: Acceptance = if is_iroh(socket)? {
+        // The typed client retries only interrupted reservation deliveries.
+        super::rpc::reserve(socket, reservation)?
+    } else {
+        let bytes = reservation.to_bytes().map_err(|e| e.to_string())?;
+        // A provider can durably hold the leaf before its reply goes missing.
+        // Retry the exact authenticated proposal. A busy/refused/malformed reply
+        // is terminal for this candidate and never reissued under another ID.
+        let mut attempts = 0;
+        let reply = loop {
+            attempts += 1;
+            match exchange(socket, RESERVE, &bytes, std::mem::size_of::<Acceptance>()) {
+                Err(e) if attempts < 3 && is_disconnect(&e) => continue,
+                result => break result?,
+            }
+        };
+        reply.try_into().map_err(|_| "wrong acceptance length")?
     };
-    let sig: Acceptance = reply.try_into().map_err(|_| "wrong acceptance length")?;
     reservation
         .plan
         .verify_reservations(&[reservation.reservation()], &[sig], SLOT)
@@ -334,8 +362,43 @@ fn sign_reservation(
         .ok_or_else(|| "reservation signing failed".into())
 }
 
+pub(super) fn hold_reply(
+    r: &ReservationRequest,
+    key: &ReceiptPqKey,
+    price: u64,
+    capacity: u32,
+    holds: &mut super::capacity::Capacity,
+) -> Result<Acceptance, String> {
+    sign_reservation(r, key, price, capacity, Some(holds))
+}
+
+pub(super) fn bid_reply(
+    request: Request,
+    key: &ReceiptPqKey,
+    price: u64,
+    capacity: u32,
+    holds: &super::capacity::Capacity,
+) -> Result<SignedOffer, String> {
+    if !holds.available() {
+        return Err("provider busy".into());
+    }
+    signed_quote(request, key, price, capacity)
+}
+
+#[cfg(test)]
 fn quote(data: &[u8], key: &ReceiptPqKey, price: u64, capacity: u32) -> Result<Vec<u8>, String> {
-    let request = Request::from_bytes(data).map_err(|e| e.to_string())?;
+    let tender = Request::from_bytes(data).map_err(|e| e.to_string())?;
+    Ok(signed_quote(tender, key, price, capacity)?
+        .to_bytes()
+        .to_vec())
+}
+
+fn signed_quote(
+    request: Request,
+    key: &ReceiptPqKey,
+    price: u64,
+    capacity: u32,
+) -> Result<SignedOffer, String> {
     check_tender(&request)?;
     let offer = Offer {
         request,
@@ -345,14 +408,13 @@ fn quote(data: &[u8], key: &ReceiptPqKey, price: u64, capacity: u32) -> Result<V
         ready_at: SLOT,
         slots_per_tick: 1,
     };
-    let signed = offer
+    offer
         .sign(*key.pk(), |msg, ctx| key.sign_message(msg, ctx))
-        .map_err(|e| e.to_string())?;
-    Ok(signed.to_bytes().to_vec())
+        .map_err(|e| e.to_string())
 }
 
 pub(super) fn answer(
-    stream: &mut UnixStream,
+    stream: &mut impl Write,
     tag: u8,
     data: &[u8],
     key: &ReceiptPqKey,
@@ -361,12 +423,13 @@ pub(super) fn answer(
     holds: &mut super::capacity::Capacity,
 ) -> Result<(), String> {
     let reply = match tag {
-        BID if holds.available() => quote(data, key, price, capacity),
+        BID => Request::from_bytes(data)
+            .map_err(|e| e.to_string())
+            .and_then(|r| bid_reply(r, key, price, capacity, holds))
+            .map(|offer| offer.to_bytes().to_vec()),
         RESERVE => ReservationRequest::from_bytes(data)
             .map_err(|e| e.to_string())
-            .and_then(|r| {
-                sign_reservation(&r, key, price, capacity, Some(holds)).map(|sig| sig.to_vec())
-            }),
+            .and_then(|r| hold_reply(&r, key, price, capacity, holds).map(|sig| sig.to_vec())),
         _ => Err("busy or unknown market operation".into()),
     };
     match reply {
@@ -507,7 +570,7 @@ mod tests {
         // SAFETY: the listener owns the descriptor. Linux permits one queued
         // connection at backlog zero. No accept occurs while ranking.
         assert_eq!(unsafe { libc::listen(blocked.as_raw_fd(), 0) }, 0);
-        let _queued = UnixStream::connect(&busy).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&busy).unwrap();
         let listener = UnixListener::bind(&good).unwrap();
         let key = ReceiptPqKey::from_xi(&[44; 32]);
         let roster = dir.path().join("directory");
@@ -750,6 +813,104 @@ mod tests {
             assert!(quote(&changed.to_bytes(), &key, 3, 5).is_err());
             prior = Some(signature);
         }
+    }
+
+    #[test]
+    fn iroh_directory_requires_distinct_pinned_peers_and_explicit_payouts(
+    ) -> super::super::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let file = tmp.path().join("roster");
+        let id = iroh::SecretKey::from_bytes(&[42; 32]).public();
+        let url = format!("iroh://{id}@127.0.0.1:7070");
+        let a = bs58::encode([1; 32]).into_string();
+        let b = bs58::encode([2; 32]).into_string();
+        let payer = bs58::encode([3; 32]).into_string();
+        let row = format!("{url} {a} {payer}");
+        fs::write(&file, &row)?;
+        let roster = endpoints(&file)?;
+        assert_eq!(roster[0].0, PathBuf::from(&url));
+        assert_eq!(roster[0].1.payee, [3; 32]);
+        for invalid in [
+            format!("{url} {a}"),
+            format!("{row}\n/local {b} {payer}"),
+            format!("{row}\niroh://{id}@127.0.0.1:8080 {b} {payer}"),
+            format!("iroh://{id}@127.0.0.1:0 {a} {payer}"),
+            format!("unknown://operator {b} {payer}"),
+        ] {
+            fs::write(&file, invalid)?;
+            assert!(endpoints(&file).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn typed_bid_positions_and_acceptance_must_match_original_pins() -> super::super::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let key = ReceiptPqKey::from_xi(&[71; 32]);
+        let mut holds = super::super::capacity::Capacity::open(tmp.path(), key.pk_hash(), false)?;
+        let tender = Request {
+            id: [1; 32],
+            model_plan: [2; 32],
+            policy: super::super::policy_digest(),
+            scope: pool5_scope(&[1; 32], &[2; 32], &[3; 32]),
+            asset: super::super::QUOTE,
+            buyer: [42; 32],
+            deadline: 500,
+        };
+        let policy = BuyerPolicy {
+            ticks: 2,
+            cap: 6,
+            max_price: 3,
+            incumbent: None,
+            switch_cost: 0,
+        };
+        let ask = bid_reply(tender, &key, 3, 2, &holds)?;
+        let payee = ask.offer.payee;
+        let slots = vec![
+            (
+                PathBuf::from("first"),
+                WorkerPin {
+                    key_hash: [2; 32],
+                    payee,
+                },
+            ),
+            (
+                PathBuf::from("second"),
+                WorkerPin {
+                    key_hash: key.pk_hash(),
+                    payee,
+                },
+            ),
+        ];
+        assert!(rank_replies(slots.clone(), vec![Some(ask.clone())], tender, policy).is_err());
+        assert!(
+            rank_replies(slots.clone(), vec![Some(ask.clone()), None], tender, policy).is_err()
+        );
+        let ranked = rank_replies(slots, vec![None, Some(ask)], tender, policy)?;
+        let (chosen, plan, signed) = &ranked[0];
+        assert_eq!(chosen, Path::new("second"));
+        let terms =
+            Pool5PayWordChannelTerms::open_from_seed(&[4; 32], 2, 3, 500, payee, tender.buyer)
+                .unwrap();
+        let leaf = terms
+            .channel_note(tender.asset, 6, &[8; 32], [9; 24])
+            .commitment();
+        let r = ReservationRequest::new(
+            plan,
+            0,
+            Reservation {
+                operator: key.pk_hash(),
+                offer: signed,
+                terms,
+                leaf,
+                activate_before: 21,
+            },
+        )?;
+        let sig = hold_reply(&r, &key, 3, 2, &mut holds)?;
+        assert!(bid_reply(tender, &key, 3, 2, &holds).is_err());
+        assert_eq!(hold_reply(&r, &key, 3, 2, &mut holds)?, sig);
+        plan.verify_reservations(&[r.reservation()], &[sig], SLOT)?;
+        Ok(())
     }
 
     #[test]

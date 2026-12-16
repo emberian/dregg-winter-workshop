@@ -1,0 +1,87 @@
+/*
+ * SPDX-License-Identifier: Apache-2.0 OR MIT
+ */
+//! CLI for the registered service, its funding observer and buyer wallets.
+#[cfg(unix)]
+#[path = "../market/mod.rs"]
+mod market;
+
+#[cfg(unix)]
+const HELP: &str = r#"market-node COMMAND [ARGUMENTS]
+
+Private registered inference and local D12 settlement. No live transactions.
+
+Funding host
+  funding-peer LISTEN_IP:PORT STATE
+  Set DREGG_MARKET_ROOT to the ordered local ledger. Give each operator
+  a trusted copy of STATE/provider. Use an independent source for key pins.
+
+Operator
+  operator MODEL STATE - PRICE CAPACITY JOBS
+  resume-operator MODEL STATE - PRICE CAPACITY JOBS
+  export-payment STATE BASE58_LEAF EXPECTED_TICK > payment.bin
+
+  Set DREGG_LISTEN to a private IP:PORT and DREGG_FUNDING_PEER to the
+  pinned funding descriptor. Set DREGG_LOCAL_WORKER to 43 or 45. Publish
+  only the provider entry from STATE. Keep identity and journals private.
+  For Unix sockets, omit both network variables, replace - with the orders
+  directory and set DREGG_MARKET_ROOT on the same trusted host.
+
+Buyer on the funding host
+  buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
+  prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
+  resume-buy MODEL ORDER
+  recover-result MODEL ORDER
+  archive-result MODEL ORDER NEW_RESCUE_KEY SHARD_A SHARD_B SHARD_C
+  recover-archive MODEL RESCUE_KEY SHARD_A SHARD_B
+
+  Set DREGG_MARKET_ROOT and keep DREGG_BUYER_HEAD and its adjacent job key
+  separately. DREGG_LOCAL_BUYER selects wallet 42 or 44. PROMPT_CSV holds
+  token IDs. Each trusted DIRECTORY line lists endpoint, signing key hash
+  and payee root. Retain the funding pin and acknowledged tick independently.
+
+Settlement on the funding host
+  collect ORDER CAPACITY PRICE TICK FUNDED_PIN > authority.bin
+  timeout ORDER CAPACITY PRICE SLOT FUNDED_PIN > terminal.bin
+  balance ORDER CAPACITY PRICE TICK FUNDED_PIN < terminal.bin
+  encrypted-balance DIR EXIT_AUTHORITY < terminal.bin
+
+  For remote collection set DREGG_OPERATOR_PAYMENT to payment.bin and
+  select the awarded DREGG_LOCAL_WORKER. Withdraw the verified claim with
+  earned_exit --withdraw ORDER/exit < authority.bin > terminal.bin
+  Keep the binary records private. Use tick 0 for a timeout balance.
+
+Network roles use typed irpc calls over direct iroh QUIC. Descriptors
+pin the transport ID, private address and application signing key. No public
+relays or external address discovery. Copy only the public provider entry.
+The registered operator sees the prompt after both parties authenticate.
+
+DREGG_AUCTION_TIER selects Everyday80 (default) or Standard128.
+See docs/notes/market-network.md for the local ledger trust assumptions."#;
+
+#[cfg(unix)]
+fn main() {
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
+    if args.is_empty()
+        || matches!(args[0].as_str(), "help" | "-h" | "--help")
+        || matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
+    {
+        println!("{HELP}");
+        return;
+    }
+    // The purchase dispatcher owns command validation for both entry points.
+    // Accept its existing spellings so the same integration harness can run here.
+    if !args[0].starts_with('-') {
+        args[0].insert_str(0, "--");
+    }
+    if let Err(e) = market::run_args(args) {
+        eprintln!("market-node: {e}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(unix))]
+fn main() {
+    eprintln!("market-node currently requires a Unix host.");
+    std::process::exit(1);
+}

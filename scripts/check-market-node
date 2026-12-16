@@ -1,0 +1,95 @@
+#!/usr/bin/env bash
+# Direct iroh over loopback. No public relay, shared operator journal, or live chain.
+set -euo pipefail
+umask 077
+if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid ) ]]; then
+    echo 'usage: check-market-node admission|paid MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
+    exit 2
+fi
+mode=$1
+model=$(realpath "$2")
+node=$(realpath "$(command -v "${MARKET_NODE:-market-node}")")
+if [[ $mode == paid ]]; then
+    exit_host=$(realpath "$(command -v "${EARNED_EXIT:-earned_exit}")")
+fi
+mkdir -m700 "$3"
+root=$(realpath "$3")
+mkdir "$root/host" "$root/operator" "$root/keys"
+export RAYON_NUM_THREADS=2 DSIG_THREADS=2
+unset DREGG_FUNDING_PEER DREGG_LISTEN DREGG_LOCAL_BUYER DREGG_LOCAL_WORKER
+unset DREGG_DROP_FIRST_RESPONSE DREGG_STOP_AFTER_RESPONSE DREGG_DROP_FIRST_PAYMENT
+unset DREGG_OPERATOR_DIR DREGG_OPERATOR_PAYMENT DREGG_CUT_BUYER_ADMISSION
+export DREGG_MARKET_ROOT="$root/host/ledger" DREGG_BUYER_HEAD="$root/keys/head"
+observer=
+operator=
+stop() {
+    for pid in "$operator" "$observer"; do
+        if [[ -n $pid ]]; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+}
+trap stop EXIT
+ready() {
+    for _ in {1..200}; do
+        if [[ -s $1 ]]; then return; fi
+        kill -0 "$2"
+        sleep 0.1
+    done
+    echo "missing provider record $1" >&2
+    exit 1
+}
+"$node" funding-peer 127.0.0.1:0 "$root/host/observer" >"$root/host/observer.log" 2>&1 &
+observer=$!
+ready "$root/host/observer/provider" "$observer"
+cp "$root/host/observer/provider" "$root/operator/observer"
+(
+    unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
+    cd "$root/operator"
+    export DREGG_FUNDING_PEER="$PWD/observer" DREGG_LISTEN=127.0.0.1:0 DREGG_DROP_FIRST_PAYMENT=1
+    exec "$node" operator "$model" state - 3 4 1
+) >"$root/operator/log" 2>&1 &
+operator=$!
+ready "$root/operator/state/provider" "$operator"
+cp "$root/operator/state/provider" "$root/host/directory"
+if [[ $# == 4 ]]; then cp "$4" "$root/operator/state/rows"; fi
+cd "$root/host"
+if [[ $mode == admission ]]; then
+    "$node" prepare-buy "$model" order 760,314 1 3 6 12 directory >prepared 2>buyer.log
+    pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
+    test -n "$pin"
+    # A second wallet cannot take a durable reservation before expiry.
+    if DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/other" "$node" prepare-buy "$model" early 760 1 1 5 5 directory >early.out 2>early.log; then exit 1; fi
+    test ! -e early/funded.pin
+    "$node" timeout order 3 3 500 "$pin" >refund
+    "$node" balance order 3 3 0 "$pin" <refund
+    # A fresh signed observation of that timeout makes the same slot available.
+    DREGG_LOCAL_BUYER=44 DREGG_BUYER_HEAD="$root/keys/next" "$node" prepare-buy "$model" next 760 1 1 5 5 directory >second.out 2>second.log
+    next=$(awk '/Retain ledger pin/{print $NF}' second.log)
+    DREGG_LOCAL_BUYER=44 "$node" timeout next 1 3 500 "$next" >other-refund
+    DREGG_LOCAL_BUYER=44 "$node" balance next 1 3 0 "$next" <other-refund
+    exit 0
+fi
+if DREGG_CUT_BUYER_ADMISSION=1 "$node" buy "$model" order 760,314 1 3 6 12 directory >admission.out 2>buyer.log; then exit 1; else test "$?" = 76; fi
+pin=$(awk '/Retain ledger pin/{print $NF}' buyer.log)
+leaf=$(awk '/^Channel leaf /{print $NF}' buyer.log)
+test -n "$pin" && test -n "$leaf"
+cp order/funded.bin before-restart
+"$node" resume-buy "$model" order >result.json 2>resume.log
+wait "$operator"
+operator=
+cmp before-restart order/funded.bin
+test -s order/result.json
+test ! -e order/worker
+(
+    unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
+    cd "$root/operator"
+    "$node" export-payment state "$leaf" 1 >payment
+)
+export DREGG_OPERATOR_PAYMENT="$root/operator/payment"
+"$node" collect order 3 3 1 "$pin" >authority
+"$exit_host" --withdraw order/exit <authority >terminal
+"$node" balance order 3 3 1 "$pin" <terminal
+"$node" recover-result "$model" order >recovered.json
+echo "Recovered after buyer restart and lost payment acknowledgment. Private answer in $root/host/recovered.json"

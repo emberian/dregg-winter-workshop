@@ -17,7 +17,14 @@ path = "src/main.rs"
 name = "dreggfi-devnetd"
 path = "src/bin/dreggfi-devnetd.rs"
 
+[[bin]]
+name = "market-node"
+path = "src/bin/market-node.rs"
+
 [dependencies]
+iroh = { version = "1.7.0", default-features = false, features = ["tls-ring-ml-kem"] }
+irpc = "1.0.0"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
 base64 = "0.22"
 bincode = "1.3"
 blake3 = { workspace = true }

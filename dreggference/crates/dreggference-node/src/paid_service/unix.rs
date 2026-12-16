@@ -1,5 +1,6 @@
 //! Bounded, synchronous local transport for the actual paid worker protocol.
 pub mod frontier;
+pub mod funding_peer;
 pub mod transport;
 use crate::{
     bonsai_engine::meter::VrfServerCommitment,
@@ -258,11 +259,13 @@ pub fn serve(
                     }
                     let tick = u32::from_le_bytes(request[..4].try_into().unwrap());
                     let digest = request[4..36].try_into().unwrap();
-                    let changed =
-                        worker.reconcile_recorded(&request[36..], tick, digest, || {
-                            frontier::before_payment(journal_file, &request[36..], tick, digest)
-                        })?;
-                    frontier::after_payment(journal_file, tick)?;
+                    let changed = frontier::commit_payment(
+                        worker,
+                        journal_file,
+                        &request[36..],
+                        tick,
+                        digest,
+                    )?;
                     Ok(vec![u8::from(changed)])
                 }
                 _ => Err("unknown paid worker operation".into()),

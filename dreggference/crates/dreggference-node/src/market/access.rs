@@ -16,10 +16,7 @@ use dreggference_wire::{
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
-    os::unix::{
-        fs::{MetadataExt, OpenOptionsExt},
-        net::UnixStream,
-    },
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use zeroize::Zeroizing;
@@ -107,7 +104,12 @@ fn statement(r: &ReservationRequest, session: Word, challenge: &Word) -> Result<
     ]))
 }
 
-fn answer(dir: &Path, r: &ReservationRequest, session: Word, challenge: &Word) -> Result<Vec<u8>> {
+pub(super) fn answer(
+    dir: &Path,
+    r: &ReservationRequest,
+    session: Word,
+    challenge: &Word,
+) -> Result<Vec<u8>> {
     let (key, nonce) = signer(dir, r.plan.request.id)?;
     let digest = statement(r, session, challenge)?;
     let signature = key
@@ -116,7 +118,12 @@ fn answer(dir: &Path, r: &ReservationRequest, session: Word, challenge: &Word) -
     Ok([nonce.as_slice(), key.pk().as_slice(), signature.as_slice()].concat())
 }
 
-fn verify(r: &ReservationRequest, session: Word, challenge: &Word, proof: &[u8]) -> Result<()> {
+pub(super) fn verify(
+    r: &ReservationRequest,
+    session: Word,
+    challenge: &Word,
+    proof: &[u8],
+) -> Result<()> {
     if proof.len() != PROOF_SIZE {
         return Err("invalid buyer proof size".into());
     }
@@ -132,7 +139,7 @@ fn verify(r: &ReservationRequest, session: Word, challenge: &Word, proof: &[u8])
 
 /// Buyer side. Invoke only after verifying the operator's signed response.
 pub(super) fn authenticate(
-    stream: &mut UnixStream,
+    stream: &mut (impl Read + Write),
     dir: &Path,
     r: &ReservationRequest,
     session: Word,
@@ -154,10 +161,22 @@ pub(super) fn authenticate(
 
 /// Operator side. Do not accept prompt bytes or expose the worker journal
 /// until the holder answers this connection's fresh challenge.
+#[cfg(test)]
 pub(super) fn authorize(
-    stream: &mut UnixStream,
+    stream: &mut (impl Read + Write),
     r: &ReservationRequest,
     session: Word,
+) -> Result<()> {
+    authorize_then(stream, r, session, || Ok(()))
+}
+
+/// The client releases its prompt upon ACCEPT. Only send that frame
+/// after both authentication and durable capacity activation succeed.
+pub(super) fn authorize_then(
+    stream: &mut (impl Read + Write),
+    r: &ReservationRequest,
+    session: Word,
+    activate: impl FnOnce() -> std::result::Result<(), String>,
 ) -> Result<()> {
     let challenge = draw_os_bytes::<32>().map_err(|_| "operator challenge entropy unavailable")?;
     send(stream, CHALLENGE, &challenge)?;
@@ -166,14 +185,16 @@ pub(super) fn authorize(
         return Err("expected buyer proof".into());
     }
     verify(r, session, &challenge, &proof)?;
+    activate()?;
     send(stream, ACCEPT, &[])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::prompt_tests::order;
     use super::*;
-    use crate::prompt_tests::order;
+    use std::os::unix::net::UnixStream;
 
     #[test]
     fn retained_key_opens_only_its_original_job() {
@@ -203,6 +224,25 @@ mod tests {
         let mut invalid = proof;
         invalid[PROOF_SIZE - 1] ^= 1;
         assert!(verify(&alice, session, &challenge, &invalid).is_err());
+    }
+
+    #[test]
+    fn authenticated_buyer_waits_for_durable_activation() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("job");
+        let (r, _, _, _) = order(&dir, [42; 32]);
+        let session = [5; 32];
+        let (mut buyer, mut server) = UnixStream::pair().unwrap();
+        let retained = r.clone();
+        let peer = std::thread::spawn(move || {
+            authorize_then(&mut server, &retained, session, || {
+                Err("reservation unavailable".to_string())
+            })
+            .unwrap_err()
+            .to_string()
+        });
+        assert!(authenticate(&mut buyer, &dir, &r, session).is_err());
+        assert_eq!(peer.join().unwrap(), "reservation unavailable");
     }
 
     #[test]
