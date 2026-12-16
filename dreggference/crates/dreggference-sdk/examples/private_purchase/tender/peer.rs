@@ -7,6 +7,8 @@ use dreggference_node::{
 };
 #[path = "grant.rs"]
 mod channel;
+#[path = "seat.rs"]
+mod seat;
 pub(crate) use channel::provision;
 pub(super) use channel::record;
 
@@ -152,12 +154,15 @@ impl Peers {
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.write_all(msg)?;
         socket.shutdown(Shutdown::Write)?;
-        let mut response = [0; N];
-        socket.read_exact(&mut response)?;
-        if socket.read(&mut [0])? != 0 {
-            return Err("trailing signer response".into());
+        let mut response = Vec::new();
+        socket.take(N as u64 + 1).read_to_end(&mut response)?;
+        // Advisory only. No short reply can authorize a spend or a grant.
+        if response.as_slice() == seat::BUSY {
+            return Err(seat::Busy.into());
         }
-        Ok(response)
+        response
+            .try_into()
+            .map_err(|_| "wrong signer response length".into())
     }
     pub(super) fn bid(&self, i: usize, req: &Request) -> Result<SignedOffer> {
         let raw = self.exchange::<{ SignedOffer::LEN }>(i, &req.to_bytes())?;
@@ -248,6 +253,7 @@ impl Signer {
         let mut public = [0; 89];
         public[..57].copy_from_slice(&keys.ed448_verifying_key().0);
         public[57..].copy_from_slice(&keys.mldsa44.pk_hash());
+        seat::open(&dir)?;
         Ok(Self {
             id,
             key: keys.mldsa44,
@@ -302,8 +308,11 @@ impl Signer {
                 }
                 channel::check_saved(&dir, &hold, &self.public)?;
             }
+            let signed = packet.starts_with(channel::PAY);
+            seat::credit(&self.dir, &hold, signed, &packet[40..])?;
             let tick = receive(&dir, hold.terms, hold.plan.request.scope, &packet[40..])?;
             publish(&dir, leaf, tick as u8)?;
+            seat::complete(&self.dir, &hold, signed, tick)?;
             if packet.starts_with(channel::PAY) {
                 let grant = Zeroizing::new(exact::<92>(&dir.join("channel"), true)?);
                 let digest = r1::delivery_digest(&hold, grant[56..88].try_into()?, &packet[40..])?;
@@ -342,11 +351,15 @@ impl Signer {
             return Err("hold differs from this operator's quote".into());
         }
         let digest = hold.plan.reservation_digest(0, &hold.reservation(), NOW)?;
-        // Lock one digest per request across process restarts. Re-sign only an
-        // exact retransmission. This is not a global capacity scheduler.
+        // Check request uniqueness *before* taking the seat. A conflicting
+        // retry must not strand an idle signer. Both precede signature release.
         let path = self
             .dir
             .join(format!("held-{}", Address::new_from_array(ask.request.id)));
+        if path.try_exists()? && exact::<32>(&path, true)? != digest {
+            return Err("conflicting reservation".into());
+        }
+        seat::acquire(&self.dir, &hold, digest, compact)?;
         if !path.try_exists()? {
             store(&path, &digest)?;
         }
@@ -417,7 +430,11 @@ fn serve(signer: &Signer, mut socket: UnixStream) -> Result<()> {
         packet.extend_from_slice(&buf[..n]);
     }
     socket.set_write_timeout(Some(TIMEOUT))?;
-    socket.write_all(&signer.respond(&packet)?)?;
+    match signer.respond(&packet) {
+        Ok(response) => socket.write_all(&response)?,
+        Err(e) if e.is::<seat::Busy>() => socket.write_all(seat::BUSY)?,
+        Err(e) => return Err(e),
+    }
     Ok(())
 }
 
