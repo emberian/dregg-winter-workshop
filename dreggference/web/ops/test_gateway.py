@@ -47,6 +47,13 @@ class GatewayTest(TestCase):
         self.open.return_value = reply
         h.do_GET()
         self.open.assert_called_once_with(OFFER, timeout=3)
+        self.open.reset_mock()
+        h.path = "/v1/eth/inference/offer?ignored=1"
+        self.open.return_value = Response(b'{"version":1,"available":false}')
+        self.open.return_value.status = 200
+        h.wfile = BytesIO()
+        h.do_GET()
+        self.open.assert_called_once_with("http://100.64.0.1:47925/v1/eth/inference/offer", timeout=3)
         self.assertIn(b"Cache-Control: no-store", h.wfile.getvalue())
         self.assertTrue(h.wfile.getvalue().endswith(b'{"version":1,"available":false}'))
         h.wfile = BytesIO()
