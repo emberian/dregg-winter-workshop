@@ -41,7 +41,10 @@ pub enum FoldProfile {
 }
 
 impl FoldProfile {
-    fn params(self, vars: usize) -> Result<dsig_binfield::BinPcsParams, String> {
+    pub(in crate::transition::join) fn params(
+        self,
+        vars: usize,
+    ) -> Result<dsig_binfield::BinPcsParams, String> {
         if vars != 29 {
             return Err("unsupported folded verifier width".into());
         }
@@ -560,6 +563,43 @@ impl FoldedVerifier<'_, '_> {
                 .sum(),
         )
     }
+    /// Native differential fixture only. Include the verifier-derived
+    /// incoming state and claim so a successor can be tested independently.
+    /// This is never accepted as a receipt or an admission verdict.
+    pub fn opening_fixture(&self, expected: State, packet: &[u8]) -> Result<Vec<u8>, StepError> {
+        let mut r = Reader::new(packet);
+        r.tag(MAGIC).ok_or(StepError::Codec)?;
+        let outputs = read_outputs(&mut r, self.graph.nodes.len(), expected)?;
+        let (state, claim, op) = self
+            .key
+            .inspect(&self.values(&outputs)?, r.rest())
+            .map_err(StepError::Verifier)?;
+        let mut w = Writer::new();
+        w.tag(b"SFX1");
+        for word in state {
+            w.word(word);
+        }
+        w.exts(&claim.0);
+        w.ext(claim.1);
+        w.part(&op.to_bytes());
+        Ok(w.finish())
+    }
+
+    /// Pin every graph output, including the seam between consecutive
+    /// histories. The receipt cannot choose an existential intermediate.
+    pub fn verify_outputs(&self, expected: &[State], packet: &[u8]) -> Result<(), StepError> {
+        let mut r = Reader::new(packet);
+        r.tag(MAGIC).ok_or(StepError::Codec)?;
+        let tip = *expected.last().ok_or(StepError::Codec)?;
+        let outputs = read_outputs(&mut r, self.graph.nodes.len(), tip)?;
+        if outputs != expected {
+            return Err(StepError::BadStatement("unexpected graph outputs"));
+        }
+        self.key
+            .verify_values(&self.values(expected)?, r.rest())
+            .map_err(StepError::Verifier)
+    }
+
     pub fn verify(&self, expected: State, packet: &[u8]) -> Result<(), StepError> {
         let mut r = Reader::new(packet);
         r.tag(MAGIC).ok_or(StepError::Codec)?;

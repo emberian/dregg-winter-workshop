@@ -4,7 +4,7 @@
 //! 2. [`SumcheckHighDegLayout`]: degree-8 (`bshout.prod`) and degree-9 (`SelfShout.prod`) Lagrange
 //!    chains using zero-mul char-2 pair polynomials `q_m(r) = r^2 ^ r ^ C_m`;
 //! 3. (the Keccak GKR verifier is [`crate::keccak_gkr`]);
-//! 4. [`FinalMleLayout`]: 10-step binary-tree `final_mle` evaluation;
+//! 4. [`FinalMleTree`]: variable-depth binary-tree `final_mle` evaluation;
 //! 5. [`Layer0BaseFoldLayout`] & [`Layer1BaseFoldLayout`]: the affine BaseFold
 //!    `lo + (alpha + x + beta y)(lo + hi)` with the in-circuit Frobenius twiddle recurrence
 //!    `(tw^2 ^ tw) * g0_inv[s] == tw_next` (which is also `y = f(x)`).
@@ -939,97 +939,68 @@ impl SumcheckHighDegLayout {
 }
 
 // ------------------------------------------------------------------------------------------------
-// 4. FinalMleLayout (`final_vars = 10`, `258` lanes)
+// 4. Binary evaluation of the low monomial coefficients
 // ------------------------------------------------------------------------------------------------
 
-/// Layout for `final_mle` (`dot(final_coeffs[0..1024], mono(r_hi[0..10]))`) inside `alg_aux`.
+/// The original flat step and SDW1 both commit 12-variable tails.
+pub type FinalMleLayout = FinalMleTree<12>;
+
+/// Packed tree with eight extension slots per lane. Every full level halves
+/// the lane count. The last three folds share one lane and the challenges
+/// immediately follow it. The high coefficient belongs to the codeword test.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct FinalMleLayout {
+pub struct FinalMleTree<const V: usize> {
     pub coeffs_base: usize,
     pub fold_base: usize,
 }
 
-impl FinalMleLayout {
-    pub const FINAL_VARS: usize = 12;
-    pub const COEFF_LANES: usize = 512;
-    pub const FOLD_LANES: usize = 514;
+impl<const V: usize> FinalMleTree<V> {
+    pub const FINAL_VARS: usize = V;
+    pub const COEFF_LANES: usize = 1 << (V - 3);
+    pub const FOLD_LANES: usize = Self::COEFF_LANES + V.div_ceil(8);
 
     pub fn r_hi_loc(&self, k: usize) -> (usize, usize) {
-        assert!(k < Self::FINAL_VARS);
-        (self.fold_base + 512 + (k / 8), k % 8)
+        assert!(k < V);
+        (self.fold_base + Self::COEFF_LANES + (k / 8), k % 8)
     }
 
     pub fn out_loc(&self) -> (usize, usize) {
-        (self.fold_base + 511, 0)
+        (self.fold_base + Self::COEFF_LANES - 1, 0)
     }
 
     pub fn emit_rows(&self, reg: &mut RowBinExtRegion) {
+        assert!(V >= 4);
         let r_term = |k: usize| {
             let (l, s) = self.r_hi_loc(k);
-            RowBinExtLin::zero().with_term(RowBinExtTerm {
-                slot: s as u32,
-                frob: 0,
-                gf64_word: None,
-                lane_ref: LaneRef::Fixed(l as u32),
-            })
+            RowBinExtLin::zero().with_term(RowBinExtTerm::fixed(s as u32, 0, l as u32))
         };
-        let c_off0 = (self.coeffs_base as i32) - 2 * (self.fold_base as i32);
-        for pair in 0..4usize {
-            reg.push_mul(
-                self.fold_base,
-                256,
-                RowBinExtLin::zero().with_term(RowBinExtTerm::child((2 * pair + 1) as u32, 0, c_off0)),
-                r_term(0),
-                RowBinExtLin::zero()
-                    .with_term(RowBinExtTerm::child((2 * pair) as u32, 0, c_off0))
-                    .with_term(RowBinExtTerm::same(pair as u32)),
-            );
-            reg.push_mul(
-                self.fold_base,
-                256,
-                RowBinExtLin::zero().with_term(RowBinExtTerm::child((2 * pair + 1) as u32, 0, c_off0 + 1)),
-                r_term(0),
-                RowBinExtLin::zero()
-                    .with_term(RowBinExtTerm::child((2 * pair) as u32, 0, c_off0 + 1))
-                    .with_term(RowBinExtTerm::same((4 + pair) as u32)),
-            );
-        }
-
-        let mut src_start = self.fold_base;
-        let mut dst_start = self.fold_base + 256;
-        for step in 1..9usize {
-            let dst_lanes = 256 >> step;
-            let off = (src_start as i32) - 2 * (dst_start as i32);
-            for pair in 0..4usize {
-                reg.push_mul(
-                    dst_start,
-                    dst_lanes,
-                    RowBinExtLin::zero().with_term(RowBinExtTerm::child((2 * pair + 1) as u32, 0, off)),
-                    r_term(step),
-                    RowBinExtLin::zero()
-                        .with_term(RowBinExtTerm::child((2 * pair) as u32, 0, off))
-                        .with_term(RowBinExtTerm::same(pair as u32)),
-                );
-                reg.push_mul(
-                    dst_start,
-                    dst_lanes,
-                    RowBinExtLin::zero().with_term(RowBinExtTerm::child((2 * pair + 1) as u32, 0, off + 1)),
-                    r_term(step),
-                    RowBinExtLin::zero()
-                        .with_term(RowBinExtTerm::child((2 * pair) as u32, 0, off + 1))
-                        .with_term(RowBinExtTerm::same((4 + pair) as u32)),
-                );
+        let mut src = self.coeffs_base;
+        let mut dst = self.fold_base;
+        for step in 0..V - 3 {
+            let count = Self::COEFF_LANES >> (step + 1);
+            let off = src as i32 - 2 * dst as i32;
+            for pair in 0..4u32 {
+                for side in 0..2u32 {
+                    let child = |slot| RowBinExtTerm::child(slot, 0, off + side as i32);
+                    reg.push_mul(
+                        dst,
+                        count,
+                        RowBinExtLin::zero().with_term(child(2 * pair + 1)),
+                        r_term(step),
+                        RowBinExtLin::zero().with_term(child(2 * pair)).with_term(RowBinExtTerm::same(4 * side + pair)),
+                    );
+                }
             }
-            src_start = dst_start;
-            dst_start += dst_lanes;
+            src = dst;
+            dst += count;
         }
-        debug_assert_eq!(dst_start, self.fold_base + 511);
+        debug_assert_eq!(dst, self.out_loc().0);
         for pair in 0..4usize {
             reg.push_mul(
-                dst_start,
+                dst,
                 1,
                 RowBinExtLin::zero().with_term(RowBinExtTerm::shifted((2 * pair + 1) as u32, 0, -1)),
-                r_term(9),
+                r_term(V - 3),
                 RowBinExtLin::zero()
                     .with_term(RowBinExtTerm::shifted((2 * pair) as u32, 0, -1))
                     .with_term(RowBinExtTerm::same((4 + pair) as u32)),
@@ -1037,57 +1008,52 @@ impl FinalMleLayout {
         }
         for pair in 0..2usize {
             reg.push_mul(
-                dst_start,
+                dst,
                 1,
                 RowBinExtLin::same((4 + 2 * pair + 1) as u32),
-                r_term(10),
+                r_term(V - 2),
                 RowBinExtLin::same((4 + 2 * pair) as u32).with_term(RowBinExtTerm::same((2 + pair) as u32)),
             );
         }
-        reg.push_mul(
-            dst_start,
-            1,
-            RowBinExtLin::same(3),
-            r_term(11),
-            RowBinExtLin::same(2).with_term(RowBinExtTerm::same(0)),
-        );
+        reg.push_mul(dst, 1, RowBinExtLin::same(3), r_term(V - 1), RowBinExtLin::same(2).with_term(RowBinExtTerm::same(0)));
     }
 
     pub fn fill(&self, seg_words: &mut [u64], final_coeffs: &[BinExt], r_hi: &[BinExt]) -> BinExt {
-        assert_eq!(final_coeffs.len(), 1 << Self::FINAL_VARS);
-        assert_eq!(r_hi.len(), Self::FINAL_VARS);
+        assert!(V >= 4);
+        assert_eq!(final_coeffs.len(), 1 << V);
+        assert_eq!(r_hi.len(), V);
         for (i, &c) in final_coeffs.iter().enumerate() {
             RowBinExtRegion::write_slot(seg_words, 3, self.coeffs_base + (i >> 3), i & 7, c);
         }
+        self.fold_in_place(seg_words, r_hi)
+    }
+
+    /// Evaluate directly in a segment already holding the low coefficients.
+    pub(crate) fn fold_in_place(&self, seg_words: &mut [u64], r_hi: &[BinExt]) -> BinExt {
+        assert_eq!(r_hi.len(), V);
         for (k, &r) in r_hi.iter().enumerate() {
             let (l, s) = self.r_hi_loc(k);
             RowBinExtRegion::write_slot(seg_words, 3, l, s, r);
         }
-        let mut cur = final_coeffs.to_vec();
-        let mut dst_start = self.fold_base;
-        for step in 0..9usize {
-            let half = cur.len() / 2;
-            let mut next = Vec::with_capacity(half);
-            for i in 0..half {
-                let v = cur[2 * i] ^ (r_hi[step] * cur[2 * i + 1]);
-                RowBinExtRegion::write_slot(seg_words, 3, dst_start + (i >> 3), i & 7, v);
-                next.push(v);
+        // Fold from the previous level in the witness itself. The last
+        // three outputs occupy slots 4..8, 2..4 and 0 of the same lane.
+        let mut src = self.coeffs_base * 8;
+        let mut dst = self.fold_base * 8;
+        for (step, &r) in r_hi.iter().enumerate() {
+            let count = 1usize << (V - step - 1);
+            let start = dst + if count == 4 || count == 2 { count } else { 0 };
+            for i in 0..count {
+                let a = RowBinExtRegion::read_slot(seg_words, 0, src + 2 * i, 0);
+                let b = RowBinExtRegion::read_slot(seg_words, 0, src + 2 * i + 1, 0);
+                RowBinExtRegion::write_slot(seg_words, 0, start + i, 0, a ^ (r * b));
             }
-            dst_start += half / 8;
-            cur = next;
+            src = start;
+            if count >= 8 {
+                dst += count;
+            }
         }
-        let mut s9 = [BinExt::ZERO; 4];
-        for i in 0..4 {
-            s9[i] = cur[2 * i] ^ (r_hi[9] * cur[2 * i + 1]);
-            RowBinExtRegion::write_slot(seg_words, 3, dst_start, 4 + i, s9[i]);
-        }
-        let s10_0 = s9[0] ^ (r_hi[10] * s9[1]);
-        let s10_1 = s9[2] ^ (r_hi[10] * s9[3]);
-        RowBinExtRegion::write_slot(seg_words, 3, dst_start, 2, s10_0);
-        RowBinExtRegion::write_slot(seg_words, 3, dst_start, 3, s10_1);
-        let out = s10_0 ^ (r_hi[11] * s10_1);
-        RowBinExtRegion::write_slot(seg_words, 3, dst_start, 0, out);
-        out
+        debug_assert_eq!(src, self.out_loc().0 * 8);
+        RowBinExtRegion::read_slot(seg_words, 0, src, 0)
     }
 }
 

@@ -103,6 +103,7 @@ import PanZk.Passkey.WebAuthnSlabWitness
 import PanZk.Zkvm.WordCompile
 import PanZk.Zkvm.ActivationChannel
 import PanZk.Zkvm.BinExtRecursion
+import PanZk.Zkvm.FoldedWeight
 import PanZk.Zkvm.StraightlineIvcReduction
 import PanZk.Zkvm.SheetpanStepSound
 import PanZk.Zkvm.SortedGapNft

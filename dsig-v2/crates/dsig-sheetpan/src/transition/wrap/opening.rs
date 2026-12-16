@@ -16,13 +16,20 @@ use dsig_slab::{
     KeccakCo, Layout, SelfShoutCo, ShoutDigitBase, SlabOpening, keccak::Variant, word_ops::ShiftOp,
 };
 
-/// Fixed wiring shared by every opening under this schedule. Supply the
-/// pins from the enclosing transcript, never from an untrusted assignment.
+pub(super) enum Protocol {
+    Standalone,
+    Folded,
+    Successor,
+}
+
+/// Fixed wiring for one schedule. Supply the pins from the enclosing
+/// transcript, never from an untrusted assignment.
 pub struct Key {
+    pub(super) protocol: Protocol,
     pub(in crate::transition::join) layout: Layout,
     pub(in crate::transition::join) spec: UnifiedStepSpec,
     pub(in crate::transition::join) keccak: Vec<KeccakCo>,
-    lookup: SelfShoutCo,
+    pub(super) lookup: SelfShoutCo,
     pub(in crate::transition::join) pcs: dsig_binfield::BinPcsParams,
 }
 
@@ -242,6 +249,7 @@ pub(in crate::transition::join) fn build_in(
     let cw = id("cw");
     let reads = id("reads");
     spec.fft_gkr = Some(Radix4FftGkrSpec {
+        order: crate::fft_gkr::CodewordOrder::Planar,
         d0: 26,
         total_folds: 11,
         final_vars: 12,
@@ -312,6 +320,11 @@ pub(in crate::transition::join) fn build_in(
     }
     Ok((
         Key {
+            protocol: if joined {
+                Protocol::Folded
+            } else {
+                Protocol::Standalone
+            },
             pcs: dsig_binfield::BinPcsParams::for_target(
                 layout.committed_vars(),
                 BinTarget::Classical128,
@@ -356,7 +369,8 @@ fn reason(e: impl std::fmt::Debug) -> String {
 
 impl Key {
     pub(in crate::transition::join) fn same_registration(&self, other: &Self) -> bool {
-        self.layout.descriptor_words() == other.layout.descriptor_words()
+        self.tag() == other.tag()
+            && self.layout.descriptor_words() == other.layout.descriptor_words()
             && self.keccak == other.keccak
             && self.lookup == other.lookup
             && self.pcs == other.pcs
@@ -406,17 +420,17 @@ impl Key {
     }
 
     fn tag(&self) -> &'static [u8; 4] {
-        if self.keccak.len() == 2 {
-            b"SDO1"
-        } else {
-            b"SDF2"
+        match self.protocol {
+            Protocol::Standalone => b"SDO1",
+            Protocol::Folded => b"SDF2",
+            Protocol::Successor => b"SFT1",
         }
     }
     fn label(&self) -> &'static [u8] {
-        if self.keccak.len() == 2 {
-            LABEL
-        } else {
-            b"dsig-sheetpan/folded-join/v2"
+        match self.protocol {
+            Protocol::Standalone => LABEL,
+            Protocol::Folded => b"dsig-sheetpan/folded-join/v2",
+            Protocol::Successor => b"dsig-sheetpan/folded-pcs-terminal/v1",
         }
     }
 
@@ -512,6 +526,16 @@ impl Key {
         values: &[u64],
         packet: &[u8],
     ) -> Result<(), String> {
+        let (sv, opening, mut tx) = self.reduce(values, packet)?;
+        sv.finish(&opening, &mut tx).map_err(reason)
+    }
+
+    // Prefix reduction alone never admits a packet.
+    fn reduce(
+        &self,
+        values: &[u64],
+        packet: &[u8],
+    ) -> Result<(SlabVerifier, SlabOpening, BinTranscript), String> {
         let mut r = Reader::new(packet);
         r.tag(self.tag()).ok_or(BAD)?;
         let kp = (0..self.keccak.len())
@@ -543,7 +567,22 @@ impl Key {
             prior_claims: &prior,
         };
         sv.run(&uni, &u, &mut tx).map_err(reason)?;
-        sv.finish(&opening, &mut tx).map_err(reason)
+        Ok((sv, opening, tx))
+    }
+
+    pub(in crate::transition::join) fn inspect(
+        &self,
+        values: &[u64],
+        packet: &[u8],
+    ) -> Result<([u64; 25], Claim, SlabOpening), String> {
+        let (sv, opening, mut tx) = self.reduce(values, packet)?;
+        let mut reference = tx.clone();
+        let claims = sv.opening_claims(&opening, &mut tx).map_err(reason)?;
+        sv.finish(&opening, &mut reference).map_err(reason)?;
+        if claims.len() != 1 || opening.batch.is_some() {
+            return Err("expected one terminal claim".into());
+        }
+        Ok((*tx.state(), claims.into_iter().next().unwrap(), opening))
     }
 }
 

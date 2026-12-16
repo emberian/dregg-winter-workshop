@@ -661,9 +661,18 @@ pub struct Radix4FftGkrObligation {
     pub coeffs_val: BinExt,
 }
 
+/// Physical order of the two word axes. Tuple order shares the
+/// codeword directly with a five-limb, single-address SelfShout arena.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodewordOrder {
+    Planar,
+    Tuple,
+}
+
 /// Folded radix-4 (`2` FFT steps per GKR layer, `final_vars` even) Additive FFT specification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Radix4FftGkrSpec {
+    pub order: CodewordOrder,
     pub d0: usize,
     pub total_folds: usize,
     pub final_vars: usize,
@@ -674,6 +683,20 @@ pub struct Radix4FftGkrSpec {
 }
 
 impl Radix4FftGkrSpec {
+    /// (position, limb) bit ranges for the analytical reader and verifier VM.
+    pub(crate) fn axes(&self) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        let d = self.d_final();
+        match self.order {
+            CodewordOrder::Planar => (6..6 + d, 6 + d..9 + d),
+            CodewordOrder::Tuple => (9..9 + d, 6..9),
+        }
+    }
+
+    fn strides(&self) -> (usize, usize) {
+        let (position, limb) = self.axes();
+        (1 << (position.start - 6), 1 << (limb.start - 6))
+    }
+
     #[inline]
     pub fn d_final(&self) -> usize {
         self.final_vars + self.log_inv_rate
@@ -705,7 +728,10 @@ impl Radix4FftGkrSpec {
     }
 
     pub fn append_digest_bytes(&self, out: &mut Vec<u8>) {
-        out.extend_from_slice(b"dsig-recursion/r4fft-spec/v1");
+        out.extend_from_slice(match self.order {
+            CodewordOrder::Planar => b"dsig-recursion/r4fft-spec/v1",
+            CodewordOrder::Tuple => b"dsig-recursion/r4fft-tuple/v1",
+        });
         for x in [
             self.d0,
             self.total_folds,
@@ -747,8 +773,9 @@ impl Radix4FftGkrSpec {
         // Evaluate committed planar `CW` at `r0`.
         let cw_seg = &words[layout.word_range(self.cw_seg)];
         let eq_r0 = eq_table(&r0);
+        let (pos_stride, limb_stride) = self.strides();
         let cw_val = (0..n_cw).fold(BinExt::ZERO, |acc, pos| {
-            let v = BinExt(core::array::from_fn(|limb| GF2_64(cw_seg[(limb << d_final) | pos])));
+            let v = BinExt(core::array::from_fn(|limb| GF2_64(cw_seg[limb * limb_stride + pos * pos_stride])));
             acc ^ (eq_r0[pos] * v)
         });
         t.absorb_ext(LABEL_R4FFT_CW_VAL, &[cw_val]);
@@ -959,16 +986,15 @@ impl Radix4FftGkrSpec {
         sc_coeffs: BinExt,
         w_table: &mut (impl WeightSink + ?Sized),
     ) {
-        let d_final = self.d_final();
         if sc_cw != BinExt::ZERO {
             let cw_off = layout.segment(self.cw_seg).offset;
             let eq_r0 = eq_table(&ob.r0);
-            let n_cw = 1usize << d_final;
-            w_table.add_extension_product(n_cw, |add| {
+            let (pos_stride, limb_stride) = self.strides();
+            w_table.add_extension_product(limb_stride, |add| {
                 for (pos, &ep) in eq_r0.iter().enumerate() {
                     let c = sc_cw * ep;
                     if c != BinExt::ZERO {
-                        add((cw_off >> 6) + pos, c);
+                        add((cw_off >> 6) + pos * pos_stride, c);
                     }
                 }
             });
@@ -996,13 +1022,13 @@ impl Radix4FftGkrSpec {
         sc_coeffs: BinExt,
         rho: &[BinExt],
     ) -> BinExt {
-        let d_final = self.d_final();
+        let (position, limb) = self.axes();
         let cw_seg = layout.segment(self.cw_seg);
         let cw_sel = eq_at_index(&rho[cw_seg.vars..], cw_seg.offset >> cw_seg.vars);
         let mut rho_cw_bit = [BinExt::ZERO; 9];
         rho_cw_bit[..6].copy_from_slice(&rho[..6]);
-        rho_cw_bit[6..9].copy_from_slice(&rho[6 + d_final..6 + d_final + 3]);
-        let w_cw = sc_cw * cw_sel * eq_eval(&ob.r0, &rho[6..6 + d_final]) * tilde_beta_frob(0, &rho_cw_bit);
+        rho_cw_bit[6..9].copy_from_slice(&rho[limb]);
+        let w_cw = sc_cw * cw_sel * eq_eval(&ob.r0, &rho[position]) * tilde_beta_frob(0, &rho_cw_bit);
 
         let c_seg = layout.segment(self.coeffs_seg);
         let coeff_vars = SLOT_BIT_VARS + self.final_vars;
@@ -1103,6 +1129,7 @@ mod tests {
 
         let layout = Layout::new(&[("cw", 6 + d_final + 3), ("coeffs", SLOT_BIT_VARS + final_vars + 1)]).unwrap();
         let spec = Radix4FftGkrSpec {
+            order: CodewordOrder::Planar,
             d0,
             total_folds,
             final_vars,

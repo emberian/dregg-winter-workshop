@@ -5,6 +5,8 @@ use super::*;
 use crate::word_ivc::sem::{EndpointIvc, Frontier, Invocation};
 use DagPcdError::StatementMismatch;
 
+pub use dsig_sheetpan::transition::join::prefix::FoldProfile;
+
 type Root = [u64; 4];
 
 /// Receiver-selected operation. Never take these fields from a prover's
@@ -76,7 +78,7 @@ fn digest(data: &[u8]) -> [u8; 32] {
 pub enum JournalPolicy {
     Native(BinZkProfile),
     /// Native admission with the same parameters as the hiding control.
-    /// Only EndpointJournal::inductive accepts a recursive proof as evidence.
+    /// Recursive evidence requires an inductive or segmented registration.
     BudgetedLeaf(DagPcdSecurityBudget),
 }
 
@@ -105,7 +107,7 @@ impl JournalPolicy {
 #[derive(Clone, Copy)]
 enum Admission<'a> {
     Leaf(JournalPolicy),
-    Inductive(&'a EndpointIvc<'a>, Root),
+    Inductive(&'a EndpointIvc<'a>, Root, Option<FoldProfile>),
 }
 
 /// Receiver-owned registration and current state. One registration per
@@ -162,7 +164,24 @@ impl<'a> EndpointJournal<'a> {
     ) -> Result<Self, DagPcdError> {
         Self::register(
             key.program(),
-            Admission::Inductive(key, genesis),
+            Admission::Inductive(key, genesis, None),
+            domain,
+            genesis,
+        )
+    }
+
+    /// Enroll a transparent journal that accepts both full histories
+    /// and two-segment SFR2 suffixes under this exact profile. Its
+    /// genesis history, checkpoint pins and Lair kernel are distinct.
+    pub fn segmented(
+        key: &'a EndpointIvc<'a>,
+        domain: [u8; 32],
+        genesis: Root,
+        profile: FoldProfile,
+    ) -> Result<Self, DagPcdError> {
+        Self::register(
+            key.program(),
+            Admission::Inductive(key, genesis, Some(profile)),
             domain,
             genesis,
         )
@@ -182,8 +201,18 @@ impl<'a> EndpointJournal<'a> {
         key.extend(domain);
         key.extend(position.encode());
         match admission {
-            Admission::Inductive(relation, _) => {
-                key.push(2);
+            Admission::Inductive(relation, _, profile) => {
+                if let Some(profile) = profile {
+                    key.push(3);
+                    key.extend(b"SFR2");
+                    key.push(match profile {
+                        FoldProfile::Standard => 0,
+                        FoldProfile::Compact => 1,
+                        FoldProfile::ThreeStage => 2,
+                    });
+                } else {
+                    key.push(2);
+                }
                 key.extend(relation.relation().key_digest());
             }
             Admission::Leaf(JournalPolicy::Native(profile)) => {
@@ -243,7 +272,7 @@ impl<'a> EndpointJournal<'a> {
                 .ok_or(StatementMismatch("invalid journal head"))?;
             match self.admission {
                 Admission::Leaf(policy) => policy.check_count(h.count())?,
-                Admission::Inductive(key, _) => {
+                Admission::Inductive(key, _, _) => {
                     if h.count() as usize % key.relation().ports().lanes != 0 {
                         return Err(StatementMismatch("checkpoint splits an inductive block"));
                     }
@@ -304,7 +333,7 @@ impl<'a> EndpointJournal<'a> {
     /// Genesis history binds the domain, program, registration and starting
     /// root. A resumed prover needs only this cursor and the current frame.
     pub fn frontiers(&self) -> Result<(Frontier, Frontier), DagPcdError> {
-        let Admission::Inductive(_, root) = self.admission else {
+        let Admission::Inductive(_, root, _) = self.admission else {
             return Err(StatementMismatch("expected inductive journal"));
         };
         let history = core::array::from_fn(|i| {
@@ -326,7 +355,7 @@ impl<'a> EndpointJournal<'a> {
         steps: &[(Invocation, Root)],
         proof: &[u8],
     ) -> Result<CheckedSuffix, DagPcdError> {
-        let Admission::Inductive(key, _) = self.admission else {
+        let Admission::Inductive(key, _, _) = self.admission else {
             return Err(StatementMismatch("expected inductive journal"));
         };
         if steps.is_empty() {
@@ -344,6 +373,50 @@ impl<'a> EndpointJournal<'a> {
             .map_err(|_| StatementMismatch("invalid operation"))?;
         key.verify(genesis, count.into(), end, proof)
             .map_err(|_| StatementMismatch("invalid recursive extension"))?;
+        Ok(self.checked_extension(end, count))
+    }
+
+    /// Verify a locally selected pair of consecutive segments rooted at
+    /// the current pin. Caller policy fixes the split, requests and proof
+    /// profile. No old receipt, native child verdict or prover metadata
+    /// is part of admission. This evidence advances only this journal.
+    pub fn verify_folded_extension(
+        &self,
+        steps: &[(Invocation, Root)],
+        split: usize,
+        receipt: &[u8],
+    ) -> Result<CheckedSuffix, DagPcdError> {
+        let Admission::Inductive(key, _, Some(profile)) = self.admission else {
+            return Err(StatementMismatch("expected segmented journal"));
+        };
+        let n = u32::try_from(steps.len()).map_err(|_| StatementMismatch("suffix too long"))?;
+        if split == 0 || split >= steps.len() {
+            return Err(StatementMismatch("invalid segment split"));
+        }
+        let count = self
+            .head()
+            .map_or(0, StatementHead::count)
+            .checked_add(n)
+            .ok_or(StatementMismatch("journal count exhausted"))?;
+        let (_, current) = self.frontiers()?;
+        let (a, b) = steps.split_at(split);
+        let graph = key
+            .segment_join(current, [a.len() as u64, b.len() as u64], profile)
+            .map_err(|_| StatementMismatch("invalid journal segments"))?;
+        let mid = key
+            .extend(current, a)
+            .map_err(|_| StatementMismatch("invalid first segment"))?;
+        let end = key
+            .extend(mid, b)
+            .map_err(|_| StatementMismatch("invalid second segment"))?;
+        graph
+            .register_folded()
+            .and_then(|k| k.verify_outputs(&[mid.commitment(), end.commitment()], receipt))
+            .map_err(|_| StatementMismatch("invalid folded extension"))?;
+        Ok(self.checked_extension(end, count))
+    }
+
+    fn checked_extension(&self, end: Frontier, count: u32) -> CheckedSuffix {
         let to = Position {
             state: end.root,
             head: Some(StatementHead {
@@ -351,11 +424,11 @@ impl<'a> EndpointJournal<'a> {
                 digest: end.history,
             }),
         };
-        Ok(CheckedSuffix {
+        CheckedSuffix {
             from: self.pin(),
             to,
             pin: self.pin_at(to),
-        })
+        }
     }
 
     /// Advance a verifier with no external effects.

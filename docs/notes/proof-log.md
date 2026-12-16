@@ -8,6 +8,12 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
+[Resumed journal and successor](folded-successor.md) connects SFR2 to
+one local Anchorcall at payment 12. The next terminal verifier consumes
+the actual SFR2 opening messages with one shared FFT and tuple lookup.
+The [Lean lemma](../../panzk/lean/PanZk/Zkvm/FoldedWeight.lean) covers
+the packed terminal equation.
+
 The [folded join](folded-join.md) now checks the original two-key
 SDW1 reductions and opening inside one proof. A cold reader accepted
 428,696 bytes by default, 374,560 for the shorter receipt and

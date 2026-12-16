@@ -30,6 +30,7 @@ def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
     cli.add_argument("run", type=Path, help="original check-recursive-dag --bridge --seals 2 run directory")
+    cli.add_argument("--fixtures", type=Path, help="export this verified profile for the SFT1 differential")
     cli.add_argument("--negative", action="store_true", help="also issue complete descendants of three invalid joins")
     cli.add_argument("--reuse", type=Path, help="artifact directory from a previous run of this script")
     profiles = cli.add_mutually_exclusive_group()
@@ -82,6 +83,11 @@ def main():
         account(receiver / dest)
         if source == "fold":
             run(receiver, "check-folded", "request", dest)
+            if args.fixtures:
+                args.fixtures.mkdir(parents=True, exist_ok=True)
+                name = "three" if args.three_stage else "compact" if args.rate16 else "standard"
+                fixture = args.fixtures.resolve() / (name + ".sfx")
+                run(receiver, "opening-fixture", "request", dest, fixture)
         else:
             reason = "Shape" if source == "wrong-path" else "OuterFinal"
             run(receiver, "reject-folded", "request", dest, expect=f"Coprocessor({reason})")

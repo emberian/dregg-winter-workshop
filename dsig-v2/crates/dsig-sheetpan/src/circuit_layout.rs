@@ -1989,6 +1989,7 @@ impl StepGadgets {
                 base_lane: AUX_RING_FROB_BASE,
             },
             fft_gkr: Radix4FftGkrSpec {
+                order: crate::fft_gkr::CodewordOrder::Planar,
                 d0: STEP_D0,
                 total_folds: STEP_TOTAL_FOLDS,
                 final_vars: STEP_FINAL_VARS,

@@ -11,6 +11,12 @@ the child is never a premise.
 
 ## Current boundary
 
+A [segmented journal](folded-successor.md) now consumes a two-segment
+suffix from its current pin. The SFT1 circuit proves the SFR2 transcript,
+sumcheck and codeword reads for all three profiles. The next step is
+to supply the same raw draws, challenge pairs, roots and symbols directly
+to an authenticated path circuit. Keep the order and multiplicity.
+
 [SFR2](folded-join.md) has taken the two-key SDW1 prefix and
 opening into a single 29-variable proof. Both outer verifiers, the
 ordered reduction and the alignment into the PCS are constrained.
@@ -37,7 +43,7 @@ result should be useful. Coordinate shared edits on the board first.
 
 | Order | Work and starting point | Close when | Failure to require |
 |---|---|---|---|
-| 1a | Close the output opening schedule. Use the actual [SFR2](folded-join.md) profiles with 117 and 87 draws. | Constrain the [6, 4, 4] opening and compare its 5,655 directed hashes to a shared path gadget bounded at 4,209. Include routing and transcript work. Compare the four-stage and full-canopy controls. | Reject changed roots, work and address bits with recomputed sibling data. |
+| 1a | Connect SFT1 to authenticated SFR2 fibers. Start at the ThreeStage 855-word boundary. | Constrain the [6, 4, 4] leaf folds and compare its 5,655 directed hashes to a shared path gadget bounded at 4,209. Include routing and transcript work. Compare the four-stage and full-canopy controls. | Reject changed roots, work and address bits with recomputed sibling data. |
 | 1b | Compile the verifier of the compiled table. | Derive its weight at the queried point, including fixed VM links, one pair of Keccak claims and lookup. Compare a committed static wiring query to expanding every edge. | Substitute a same-shape graph with one changed pin or source mapping. |
 | 1c | Build the two-input transition and close its successor registration. | The verifier can consume either valid previous join under the named application policy, validate the ordered dependency and reissue in the same admitted family. Report the full cost of any alternating key. | Mix valid proofs from unrelated origins and retain the claimed final endpoint. |
 | 1d | Exercise [the DAG driver](../../panzk/crates/panzk-zkvm/examples/recursive_dag.rs). | A fresh prover with only two prior joins and a receiver request issues the next proof. A cold receiver checks with only the descendant. Repeat with a diamond and repeated ancestor. | A complete descendant of an invalid join fails even after its issuer leaves. |

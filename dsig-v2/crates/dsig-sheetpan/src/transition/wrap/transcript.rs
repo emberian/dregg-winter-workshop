@@ -1,26 +1,23 @@
-//! SDW1 PCS transcript. Continue the existing recorder for a full join.
+//! SDW1 and SFR2 PCS transcripts. Continue the recorder for a full join.
 //! A standalone SDO1 verifier instead starts immediately after align().
 //! A fixed 25-word state is the boundary with the prefix verifier. It
 //! includes rate word 16, so the zero-origin SSP1 tape cannot be used
 //! unchanged. Here we bind every padded absorb word by exact XOR links.
 
+use super::super::prefix::FoldProfile;
 use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordLin as Lin, StructWordRegion};
 use crate::transcript_tape::{
     SqueezeCheckSpec, SqueezeDstSpan, TranscriptRecorder, WitnessElemKind,
 };
 use crate::unified::UnifiedStepSpec;
-use dsig_binfield::BinExt;
+use dsig_binfield::{BinExt, BinPcsParams};
 use dsig_field::keccak::{DOMAIN_DUPLEX, State, keccak_p12};
 use dsig_slab::{Layout, SegId, SlabOpening};
 
 pub const INSTANCES: usize = 2048;
-const OUT: usize = INSTANCES * 32;
 const PREFIX: usize = 34048;
 const ROOT: usize = PREFIX + 32;
 const INNER: usize = ROOT + 8;
-const NONCE: usize = INNER + 8;
-const POW: usize = NONCE + 1;
-const QUERY: usize = POW + 1;
 const ETA: usize = 34304;
 const START: usize = ETA + 8;
 const LANES: usize = START + 8;
@@ -31,9 +28,10 @@ const FINAL: usize = 0;
 
 #[derive(Clone, Copy)]
 pub struct Segs {
-    /// 23 variables. Run KeccakCo over all 2048 pairs in this segment.
+    /// Standalone SDW1 uses 23 variables, SFR2 needs only 20. Run
+    /// KeccakCo over all 2^(vars - 12) input/output pairs.
     pub keccak: SegId,
-    /// 22 variables, padded blocks with 32 words per lane.
+    /// 21 or 22 variables, padded blocks with 32 words per lane.
     pub tape: SegId,
     /// 22 variables, absorb and squeeze ports.
     pub data: SegId,
@@ -54,6 +52,7 @@ pub struct Ports {
     pub query_word: usize,
     pub state_word: usize,
     pub root_word: usize,
+    /// Each additional inner root advances by eight words.
     pub inner_root_word: usize,
     pub folds: Vec<(BinExt, BinExt)>,
     pub raw_queries: Vec<u64>,
@@ -123,6 +122,31 @@ pub fn compile_into(
     compile_tape(layout, segs, Origin::Standalone(state), op, words, spec).map(|(ports, _)| ports)
 }
 
+/// Constrain the transcript of a folded receipt under the receiver's
+/// selected profile. Supply the aligned state and bind every root to
+/// authentication and the claim to the sumcheck separately. Dynamic
+/// inputs are 25 state words, then six words per root in tree order.
+pub fn compile_folded_into(
+    layout: &Layout,
+    segs: Segs,
+    state: State,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    profile: FoldProfile,
+) -> Result<Ports, String> {
+    compile_pcs(
+        layout,
+        segs,
+        Origin::Standalone(state),
+        op,
+        words,
+        spec,
+        &profile.params(29)?,
+    )
+    .map(|(ports, _)| ports)
+}
+
 /// The standalone SDO1 boundary starts from externally supplied state.
 /// A folded join continues recording on the exact same transcript.
 pub(in crate::transition::join) enum Origin {
@@ -138,6 +162,21 @@ pub(in crate::transition::join) fn compile_tape(
     words: &mut [u64],
     spec: &mut UnifiedStepSpec,
 ) -> Result<(Ports, usize), String> {
+    let params = super::params().map_err(|e| format!("{e:?}"))?;
+    compile_pcs(layout, segs, origin, op, words, spec, &params)
+}
+
+// Both callers register a 29-variable, single-claim PCS. The schedule,
+// tree count, work and number of draws never come from the witness.
+fn compile_pcs(
+    layout: &Layout,
+    segs: Segs,
+    origin: Origin,
+    op: &SlabOpening,
+    words: &mut [u64],
+    spec: &mut UnifiedStepSpec,
+    params: &BinPcsParams,
+) -> Result<(Ports, usize), String> {
     let joined = matches!(origin, Origin::Joined(..));
     let (mut recorder, dst) = match origin {
         Origin::Standalone(state) => (TranscriptRecorder::from_aligned_state(state), Vec::new()),
@@ -148,30 +187,40 @@ pub(in crate::transition::join) fn compile_tape(
         return Err("invalid verifier prefix length".into());
     }
     let p = &op.pcs;
-    let params = super::params().map_err(|e| format!("{e:?}"))?;
+    let n_folds = params.total_folds();
     if op.batch.is_some()
         || p.lane_evals.len() != 1
-        || p.sumcheck.len() != 23
-        || p.fold_terms.len() != 11
-        || p.inner_roots.len() != 1
-        || p.final_coeffs.len() != 4097
-        || params.queries != 116
+        || p.sumcheck.len() != params.word_vars
+        || p.fold_terms.len() != n_folds
+        || p.inner_roots.len() + 1 != params.fold_schedule.len()
+        || p.final_coeffs.len() != (1 << params.final_vars) + 1
     {
-        return Err("SDW1 transcript shape".into());
+        return Err("PCS transcript shape".into());
     }
+    let nonce = INNER + 8 * p.inner_roots.len();
+    let pow = nonce + 1;
+    let query = pow + 1;
     let Segs { keccak, tape, data } = segs;
     if words.len() != layout.words()
         || spec.squeeze.is_some()
         || data == tape
-        || [
-            (keccak, if joined { 25 } else { 23 }),
-            (tape, 22),
-            (data, 22),
-        ]
-        .iter()
-        .any(|(seg, vars)| layout.segments().get(seg.0).is_none_or(|s| s.vars != *vars))
+        || keccak == data
+        || keccak == tape
+        || query + params.queries > ETA
+        || layout.segments().get(keccak.0).is_none_or(|s| {
+            if joined {
+                s.vars != 25
+            } else {
+                !(20..=23).contains(&s.vars)
+            }
+        })
+        || layout
+            .segments()
+            .get(tape.0)
+            .is_none_or(|s| !(21..=22).contains(&s.vars))
+        || layout.segments().get(data.0).is_none_or(|s| s.vars != 22)
     {
-        return Err("SDW1 transcript layout".into());
+        return Err("PCS transcript layout".into());
     }
     let dw = layout.word_range(data);
     let mut t = Tape {
@@ -180,55 +229,61 @@ pub(in crate::transition::join) fn compile_tape(
         data: &mut words[dw.clone()],
         dst,
     };
-    let outer = root(&op.commitment.root);
-    let inner = root(&p.inner_roots[0]);
     t.data[PREFIX..PREFIX + 25].copy_from_slice(&state);
-    t.data[ROOT..ROOT + 6].copy_from_slice(&outer);
-    t.data[INNER..INNER + 6].copy_from_slice(&inner);
-    let mut pins = vec![];
-    for (at, values) in [
-        (PREFIX, state.as_slice()),
-        (ROOT, outer.as_slice()),
-        (INNER, inner.as_slice()),
-    ] {
+    spec.dynamic_positions
+        .extend(dw.start + PREFIX..dw.start + PREFIX + 25);
+    let mut pins = state.to_vec();
+    for (i, bytes) in std::iter::once(&op.commitment.root)
+        .chain(&p.inner_roots)
+        .enumerate()
+    {
+        let at = ROOT + 8 * i;
+        let digest = root(bytes);
+        t.data[at..at + 6].copy_from_slice(&digest);
         spec.dynamic_positions
-            .extend(dw.start + at..dw.start + at + values.len());
-        pins.extend_from_slice(values);
+            .extend(dw.start + at..dw.start + at + 6);
+        pins.extend(digest);
     }
     t.exts(LANES, &p.lane_evals[0]);
     t.ext(ETA);
     t.ext(START);
-    let mut folds = vec![];
-    for (i, msg) in p.sumcheck.iter().enumerate() {
-        if i == 11 {
-            t.exts(FINAL, &p.final_coeffs);
-        }
-        let at = ROUNDS + 64 * i;
-        t.exts(at, msg);
-        if i < 11 {
+    let mut folds = Vec::with_capacity(n_folds);
+    for (stage, &count) in params.fold_schedule.iter().enumerate() {
+        for _ in 0..count {
+            let i = folds.len();
+            let at = ROUNDS + 64 * i;
+            t.exts(at, &p.sumcheck[i]);
             t.exts(at + 16, &p.fold_terms[i]);
             folds.push((t.ext(at + 32), t.ext(BETA + 8 * i)));
-            if i == 6 {
-                t.rec.absorb_witness_words(data, INNER, &inner);
-            }
-        } else {
-            t.ext(at + 32);
+        }
+        if let Some(inner) = p.inner_roots.get(stage) {
+            t.rec
+                .absorb_witness_words(data, INNER + 8 * stage, &root(inner));
         }
     }
-    t.data[NONCE] = p.pow_nonce;
-    t.rec.absorb_witness_words(data, NONCE, &[p.pow_nonce]);
-    t.word(POW);
-    let raw_queries = (0..params.queries).map(|i| t.word(QUERY + i)).collect();
+    t.exts(FINAL, &p.final_coeffs);
+    for (i, msg) in p.sumcheck.iter().enumerate().skip(n_folds) {
+        let at = ROUNDS + 64 * i;
+        t.exts(at, msg);
+        t.ext(at + 32);
+    }
+    t.data[nonce] = p.pow_nonce;
+    t.rec.absorb_witness_words(data, nonce, &[p.pow_nonce]);
+    t.word(pow);
+    let raw_queries = (0..params.queries).map(|i| t.word(query + i)).collect();
     let rec = t.rec.finish();
     let calls = rec.call_inputs.len() - prior;
-    if calls > INSTANCES {
-        return Err("SDW1 transcript call overflow".into());
+    if calls > INSTANCES
+        || calls > layout.word_range(keccak).len() / 64
+        || (!joined && calls > layout.word_range(tape).len() / 32)
+    {
+        return Err("PCS transcript call overflow".into());
     }
     let mut ctrl = StructWordRegion::new(data, 11, 5);
     ctrl.push_and(
-        POW / 32,
+        pow / 32,
         1,
-        Lin::same((POW % 32) as u32),
+        Lin::same((pow % 32) as u32),
         Lin::from_const((1u64 << params.pow_bits) - 1),
         Lin::zero(),
     );
@@ -269,7 +324,7 @@ pub(in crate::transition::join) fn compile_tape(
             round_word: ROUNDS,
             alpha_word: ALPHA,
             beta_word: BETA,
-            query_word: QUERY,
+            query_word: query,
             state_word: PREFIX,
             root_word: ROOT,
             inner_root_word: INNER,
@@ -328,7 +383,7 @@ fn compile_standalone(
             word_pairs: chunk.to_vec(),
         });
     }
-    let mut padding = StructWordRegion::new(tape, 11, 5);
+    let mut padding = StructWordRegion::new(tape, layout.segment(tape).vars - 11, 5);
     let mut start = 0;
     while start < calls {
         let k = rec.call_k_words[start];
@@ -350,7 +405,8 @@ fn compile_standalone(
     // Every call links the full capacity and XORs its padded message
     // into the preceding rate. Call zero takes its predecessor from the
     // supplied aligned state, the rest from KeccakCo outputs.
-    for (prev, base, first, n) in [(data, PREFIX, 0, 1), (keccak, OUT, 1, calls - 1)] {
+    let out = layout.word_range(keccak).len() / 2;
+    for (prev, base, first, n) in [(data, PREFIX, 0, 1), (keccak, out, 1, calls - 1)] {
         spec.link_triples.push(LinkTripleRule {
             a_seg: prev,
             a_word_base: base,
@@ -379,11 +435,11 @@ fn compile_standalone(
     kw.fill(0);
     let mut empty = [0; 25];
     keccak_p12(&mut empty);
-    for i in 0..INSTANCES {
+    for i in 0..out / 32 {
         if i < calls {
             kw[32 * i..32 * i + 25].copy_from_slice(&rec.call_inputs[i]);
         }
-        kw[OUT + 32 * i..OUT + 32 * i + 25]
+        kw[out + 32 * i..out + 32 * i + 25]
             .copy_from_slice(rec.call_outputs.get(i).unwrap_or(&empty));
     }
     Ok(())
@@ -393,7 +449,7 @@ fn compile_standalone(
 mod tests {
     use super::*;
     use crate::unified::UnifiedStepCo;
-    use dsig_binfield::{BinTarget, BinTranscript, wire::Reader};
+    use dsig_binfield::{BinCommitment, BinPcsProof, BinTarget, BinTranscript, wire::Reader};
     use dsig_field::rng::XofRng;
     use dsig_keccak_gkr::Variant;
     use dsig_slab::{Bits, KeccakCo, SlabProver, SlabVerifier};
@@ -418,9 +474,7 @@ mod tests {
 
     #[test]
     fn fixed_pcs_suffix() {
-        use dsig_binfield::{BinCommitment, BinPcsProof};
         let prefix = core::array::from_fn(|i| i as u64 + 1);
-        let mut native = BinTranscript::from_aligned_state(prefix);
         let p = BinPcsProof {
             lane_evals: vec![[BinExt::ONE; 64]],
             sumcheck: vec![[BinExt::ONE, BinExt::ZERO]; 23],
@@ -432,26 +486,7 @@ mod tests {
             pow_nonce: 398277,
             canopies: vec![],
         };
-        native.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
-        native.challenge_ext();
-        native.challenge_ext();
-        let mut folds = vec![];
-        for (i, msg) in p.sumcheck.iter().enumerate() {
-            if i == 11 {
-                native.absorb_ext(b"binpcs/final", &p.final_coeffs);
-            }
-            native.absorb_ext(b"binpcs/sumcheck", msg);
-            if i < 11 {
-                native.absorb_ext(b"binpcs/fold_terms", &p.fold_terms[i]);
-                folds.push((native.challenge_ext(), native.challenge_ext()));
-                if i == 6 {
-                    native.absorb_digest(b"binpcs/inner_root", &p.inner_roots[0]);
-                }
-            } else {
-                native.challenge_ext();
-            }
-        }
-        native.absorb_word(b"binpcs/pow", p.pow_nonce);
+        let (folds, mut native) = replay(prefix, &p, &[7]);
         assert_eq!(native.draw_word() & ((1 << 20) - 1), 0);
         let raw = (0..116).map(|_| native.draw_word()).collect();
         exercise(
@@ -464,6 +499,90 @@ mod tests {
             folds,
             raw,
         );
+    }
+
+    fn replay(
+        prefix: State,
+        p: &BinPcsProof,
+        boundaries: &[usize],
+    ) -> (Vec<(BinExt, BinExt)>, BinTranscript) {
+        let mut native = BinTranscript::from_aligned_state(prefix);
+        native.absorb_ext(b"binpcs/lanes", &p.lane_evals[0]);
+        native.challenge_ext();
+        native.challenge_ext();
+        let mut folds = vec![];
+        for (i, msg) in p.sumcheck.iter().enumerate() {
+            if i == p.fold_terms.len() {
+                native.absorb_ext(b"binpcs/final", &p.final_coeffs);
+            }
+            native.absorb_ext(b"binpcs/sumcheck", msg);
+            if i < p.fold_terms.len() {
+                native.absorb_ext(b"binpcs/fold_terms", &p.fold_terms[i]);
+                folds.push((native.challenge_ext(), native.challenge_ext()));
+                if let Some(stage) = boundaries.iter().position(|&end| end == i + 1) {
+                    native.absorb_digest(b"binpcs/inner_root", &p.inner_roots[stage]);
+                }
+            } else {
+                native.challenge_ext();
+            }
+        }
+        native.absorb_word(b"binpcs/pow", p.pow_nonce);
+        (folds, native)
+    }
+
+    #[test]
+    fn folded_draws_match_native_across_profiles() {
+        let layout = Layout::new(&[("k", 20), ("t", 22), ("d", 22)]).unwrap();
+        let segs = Segs {
+            keccak: layout.id("k").unwrap(),
+            tape: layout.id("t").unwrap(),
+            data: layout.id("d").unwrap(),
+        };
+        let state = core::array::from_fn(|i| i as u64 + 17);
+        for (profile, boundaries, draws) in [
+            (FoldProfile::Standard, &[6, 9, 12][..], 117),
+            (FoldProfile::Compact, &[6, 9, 12][..], 87),
+            (FoldProfile::ThreeStage, &[6, 10][..], 87),
+        ] {
+            // Exercise the recorder independently of grinding or path authentication.
+            let mut op = SlabOpening {
+                commitment: BinCommitment { root: [1; 48] },
+                batch: None,
+                pcs: BinPcsProof {
+                    lane_evals: vec![[BinExt::ONE; 64]],
+                    sumcheck: vec![[BinExt::ONE, BinExt::ZERO]; 23],
+                    fold_terms: vec![[BinExt::ZERO, BinExt::ONE]; 14],
+                    inner_roots: boundaries.iter().map(|&i| [i as u8; 48]).collect(),
+                    final_coeffs: vec![BinExt::ONE; 513],
+                    openings: vec![],
+                    pow_nonce: 42,
+                    canopies: vec![],
+                },
+            };
+            let (folds, mut native) = replay(state, &op.pcs, boundaries);
+            let mut words = vec![0; layout.words()];
+            let mut spec = super::super::opening::empty();
+            let ports =
+                compile_folded_into(&layout, segs, state, &op, &mut words, &mut spec, profile)
+                    .unwrap();
+            spec.validate(&layout).unwrap();
+            assert_eq!(ports.folds, folds);
+            assert_eq!(ports.pins.len(), 25 + 6 * (1 + boundaries.len()));
+            assert_eq!(
+                words[layout.word_range(segs.data).start + ports.query_word - 1],
+                native.draw_word()
+            );
+            assert_eq!(
+                ports.raw_queries,
+                (0..draws).map(|_| native.draw_word()).collect::<Vec<_>>()
+            );
+            op.pcs.inner_roots.pop();
+            let mut spec = super::super::opening::empty();
+            assert!(
+                compile_folded_into(&layout, segs, state, &op, &mut words, &mut spec, profile)
+                    .is_err()
+            );
+        }
     }
 
     fn exercise(
@@ -479,19 +598,7 @@ mod tests {
             data: layout.id("d").unwrap(),
         };
         let mut words = vec![0; layout.words()];
-        let mut spec = UnifiedStepSpec {
-            word_regions: vec![],
-            binext_regions: vec![],
-            link_ranges: vec![],
-            link_triples: vec![],
-            dynamic_positions: vec![],
-            min_link_dims: [0; 3],
-            bshout: None,
-            ring_frob: None,
-            fft_gkr: None,
-            transcript: None,
-            squeeze: None,
-        };
+        let mut spec = super::super::opening::empty();
         let empty = spec.clone();
         let ports = compile_into(&layout, segs, prefix, &opening, &mut words, &mut spec).unwrap();
         assert_eq!(expected, ports.folds);
@@ -521,11 +628,11 @@ mod tests {
             (segs.data, ROOT),
             (segs.data, INNER),
             (segs.data, FINAL + 4096 * 8),
-            (segs.data, NONCE),
-            (segs.data, POW),
+            (segs.data, ports.query_word - 2),
+            (segs.data, ports.query_word - 1),
             (segs.data, ALPHA + 64 * 10),
             (segs.data, BETA),
-            (segs.data, QUERY + 115),
+            (segs.data, ports.query_word + 115),
             (segs.tape, 16),
             (segs.keccak, 32 + 24),
         ] {
@@ -589,7 +696,8 @@ mod tests {
             .unwrap();
             assert_eq!(spec.spec_digest(), bad_spec.spec_digest());
             assert_eq!(ports.pins, bad.pins);
-            bad_words[layout.word_range(segs.data).start + POW] & ((1 << 20) - 1) != 0
+            bad_words[layout.word_range(segs.data).start + ports.query_word - 1] & ((1 << 20) - 1)
+                != 0
         });
         assert!(found);
         assert!(check(&bad_words).is_err());
@@ -597,8 +705,11 @@ mod tests {
         // Forge the last query in both its destination and its source.
         // It is the last of 117 draws (one grinding word and 116 draws)
         // and has no outgoing chain link. KeccakCo must catch it.
-        words[layout.word_range(segs.data).start + QUERY + 115] ^= 1;
-        words[layout.word_range(segs.keccak).start + OUT + 32 * (ports.calls - 1) + 116 % 17] ^= 1;
+        words[layout.word_range(segs.data).start + ports.query_word + 115] ^= 1;
+        words[layout.word_range(segs.keccak).start
+            + INSTANCES * 32
+            + 32 * (ports.calls - 1)
+            + 116 % 17] ^= 1;
         check(&words).unwrap();
         assert!(!decide(words));
     }
