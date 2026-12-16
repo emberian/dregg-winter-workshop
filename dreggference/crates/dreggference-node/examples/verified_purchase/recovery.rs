@@ -104,8 +104,11 @@ impl Records {
     }
 }
 
-pub(super) fn reopen(dir: &Path) -> Result<Reopened> {
-    if dir.join("exit/claim.bin").try_exists()? || dir.join("timeout-claim.bin").try_exists()? {
+pub(super) fn reopen(dir: &Path, read_only: bool) -> Result<Reopened> {
+    if !read_only
+        && (dir.join("exit/claim.bin").try_exists()?
+            || dir.join("timeout-claim.bin").try_exists()?)
+    {
         return Err("order already closing".into());
     }
     let bytes = read(&dir.join("order.json"), 256 << 10)?;
@@ -122,9 +125,13 @@ pub(super) fn reopen(dir: &Path) -> Result<Reopened> {
     if c.frontier != digest
         || reservation.plan.request.policy != policy_digest()
         || terms.payer_refund_owner_root != escrow::buyer_root()?
-        || terms.payee_owner_root != escrow::worker_root()?
     {
         return Err("changed order or wallet".into());
+    }
+    super::access::check(dir, reservation.plan.request.id)?;
+    escrow::worker_descriptor(terms.payee_owner_root)?;
+    if read(&dir.join("operator.pin"), 32)? != reservation.operator {
+        return Err("operator changed".into());
     }
     let acceptance: Acceptance = order
         .acceptance
@@ -170,6 +177,24 @@ pub(super) fn reopen(dir: &Path) -> Result<Reopened> {
     let (o, t) = codec::read_opening(dir, terms.max_ticks, terms.unit_price, terms.expiry_slot)?;
     if t != terms || pool.current_root() != o.root {
         return Err("funded order changed".into());
+    }
+    if read_only {
+        let market = super::shared_market()?.ok_or("missing ordered history")?;
+        if !market.contains(order.funded_pin)? {
+            return Err("order outside accepted history".into());
+        }
+        if !matches!(progress, Progress::Active(..)) {
+            return Err("no completed controller record".into());
+        }
+    } else {
+        super::check_head(
+            order.funded_pin,
+            &pool,
+            o.index.into(),
+            terms,
+            o.secret,
+            o.salt,
+        )?;
     }
     let lease = LiveLease::admit_local(
         &pool,

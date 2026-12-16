@@ -74,6 +74,7 @@ pub fn start(
     }
     let verified = challenge.verify(&SessionResponse::from_bytes(&signature)?, 20)?;
     verified.check_lease(lease, reservation.plan.request.model_plan, 20)?;
+    super::access::authenticate(&mut stream, dir, reservation, verified.digest())?;
     let mut job = temp.to_le_bytes().to_vec();
     for token in prompt {
         job.extend_from_slice(&token.to_le_bytes());
@@ -106,6 +107,7 @@ struct Provider {
     seed: zeroize::Zeroizing<Word>,
     price: u64,
     capacity: u32,
+    holds: super::capacity::Capacity,
     drop_once: bool,
     drop_payment: bool,
 }
@@ -115,8 +117,19 @@ impl Provider {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1800)))?;
         let (tag, bytes) = recv(stream, ReservationRequest::MAX_LEN + 141)?;
+        if tag == 1 && !self.holds.available() {
+            self.holds.reconcile(&self.ledger)?;
+        }
         if tag == 1 || tag == 2 {
-            directory::answer(stream, tag, &bytes, &self.key, self.price, self.capacity)?;
+            directory::answer(
+                stream,
+                tag,
+                &bytes,
+                &self.key,
+                self.price,
+                self.capacity,
+                &mut self.holds,
+            )?;
             return Ok(false);
         }
         if tag != START || bytes.len() < 42 {
@@ -154,6 +167,7 @@ impl Provider {
         {
             return Err("wrong or closed funding".into());
         }
+        super::check_head(pin, &pool, o.index.into(), terms, o.secret, o.salt)?;
         let lease = LiveLease::admit_local(
             &pool,
             o.scope,
@@ -166,6 +180,8 @@ impl Provider {
         )?;
         let challenge = SessionChallenge::from_wire(&bytes[..40], &r, &acceptance, &lease, 20, 20)?;
         send(stream, START, challenge.answer(&self.key)?.to_bytes())?;
+        super::access::authorize(stream, &r, challenge.digest())?;
+        self.holds.activate(&r)?;
         let (tag, job) = recv(stream, 4 + MAX_PROMPT * 4)?;
         if tag != PROMPT || job.len() < 8 || job.len() % 4 != 0 {
             return Err("invalid prompt frame".into());
@@ -225,6 +241,9 @@ impl Provider {
                     m.proof_bytes,
                     m.success
                 );
+                if m.success && m.phase == "finish" {
+                    self.holds.finish(&r)?;
+                }
                 if m.success && m.phase == "response" && self.drop_once {
                     self.drop_once = false;
                     if std::env::var_os("DREGG_STOP_AFTER_RESPONSE").is_some() {
@@ -299,9 +318,10 @@ pub fn run(args: &[String]) -> Result<()> {
     let socket = fs::canonicalize(&state)?.join("service.sock");
 
     let entry = format!(
-        "{} {}\n",
+        "{} {} {}\n",
         socket.display(),
-        bs58::encode(key.pk_hash()).into_string()
+        bs58::encode(key.pk_hash()).into_string(),
+        bs58::encode(super::escrow::worker_root()?).into_string()
     );
     if restart {
         use std::os::unix::fs::FileTypeExt;
@@ -319,7 +339,9 @@ pub fn run(args: &[String]) -> Result<()> {
     if !restart {
         close::retain(&state, "provider", entry.as_bytes())?;
     }
+    let holds = super::capacity::Capacity::open(&state, key.pk_hash(), restart)?;
     let mut provider = Provider {
+        holds,
         model,
         plan,
         state,
