@@ -1,0 +1,23 @@
+#!/bin/sh
+# Local differential only. Use a fresh output path and a prebuilt evm_read example.
+set -eu
+test "$#" = 2 || { echo "usage: $0 EVM_READ_BINARY NEW_OUTPUT_DIRECTORY" >&2; exit 2; }
+case $1 in /*) exe=$1;; *) exe=$PWD/$1;; esac
+test -x "$exe"
+mkdir "$2"
+work=$(cd "$2" && pwd)
+cd "$(dirname "$0")/.."
+root=$PWD
+export LEAN_NUM_THREADS=2 DSIG_THREADS=2 RAYON_NUM_THREADS=2 PYTHONDONTWRITEBYTECODE=1
+(
+  cd dreggference/lean
+  export LEAN_PATH="$root/panzk/lean/.lake/build/lib/lean${LEAN_PATH:+:$LEAN_PATH}"
+  lake env lean -j2 --run ../research/evm-read/ReadDiff.lean
+  lake env lean -j2 --run ../research/evm-read/Emit.lean ../evm/artifacts/DreggFiVault.bin "$work"
+)
+uv run --script dreggference/research/evm-read/capture.py "$work"
+(cd "$work" && "$exe" prove)
+# A second process starts with the local reader policy and archive, and
+# reconstructs the statement without consuming the prover's request.bin.
+uv run --script dreggference/research/evm-read/capture.py "$work" --reader
+(cd "$work" && "$exe" check)
