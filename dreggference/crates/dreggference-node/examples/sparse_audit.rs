@@ -61,10 +61,14 @@ fn cfg() -> BonsaiRunConfig {
         ..Default::default()
     }
 }
-fn boundary(i: usize, x: &[f32]) -> Hash {
+fn boundary_hasher(i: usize, len: usize) -> blake3::Hasher {
     let mut h = blake3::Hasher::new_derive_key("epoch27/whole-prefix-boundary/v1");
     h.update(&(i as u64).to_le_bytes());
-    h.update(&(x.len() as u64).to_le_bytes());
+    h.update(&(len as u64).to_le_bytes());
+    h
+}
+fn boundary(i: usize, x: &[f32]) -> Hash {
+    let mut h = boundary_hasher(i, x.len());
     for v in x {
         h.update(&v.to_le_bytes());
     }
@@ -91,21 +95,25 @@ impl Pins {
         h.finalize().into()
     }
 }
+fn readout(m: &BonsaiGgufModel, row: &[f32]) -> ResultOf<Vec<f32>> {
+    let y = m.lm_head_rows(
+        &mut Local(Variant::Pinned),
+        row,
+        1,
+        &m.output_norm,
+        false,
+        Some(Q),
+    )?;
+    if y.len() != m.config.vocab_size || y.iter().any(|v| !v.is_finite()) {
+        return Err("invalid logits".into());
+    }
+    Ok(y)
+}
 fn head(m: &BonsaiGgufModel, x: &[f32]) -> ResultOf<(Vec<u32>, Hash)> {
     let mut h = blake3::Hasher::new_derive_key("epoch27/readout/v1");
     let mut answer = vec![];
     for (i, row) in x.chunks_exact(WIDTH).enumerate() {
-        let y = m.lm_head_rows(
-            &mut Local(Variant::Pinned),
-            row,
-            1,
-            &m.output_norm,
-            false,
-            Some(Q),
-        )?;
-        if y.len() != m.config.vocab_size || y.iter().any(|v| !v.is_finite()) {
-            return Err("invalid logits".into());
-        }
+        let y = readout(m, row)?;
         for v in &y {
             h.update(&v.to_le_bytes());
         }
@@ -113,18 +121,22 @@ fn head(m: &BonsaiGgufModel, x: &[f32]) -> ResultOf<(Vec<u32>, Hash)> {
     }
     Ok((answer, h.finalize().into()))
 }
-// Only the provider needs this trace. It retains 65 residual streams and no
-// inner projections, logits, KV or recurrent state for subsequent openings.
-fn generate(m: &BonsaiGgufModel, kind: Variant) -> ResultOf<(Pins, Vec<Vec<f32>>)> {
+// Emit each activation while it is live. Slot N+1 is the vocabulary readout.
+const READOUT: usize = N + 1;
+fn decode(
+    m: &BonsaiGgufModel,
+    kind: Variant,
+    mut record: impl FnMut(usize, &[f32]),
+) -> ResultOf<[u32; STEPS]> {
     let mut states = (0..N)
         .map(|i| BonsaiLayerReplay::new(m, i, cfg().chunk_buf_config()))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut trace = vec![Vec::with_capacity(LEN); N + 1];
+
     let mut answer = [0; STEPS];
     let mut input = PROMPT.to_vec();
-    for next in &mut answer {
+    for (step, next) in answer.iter_mut().enumerate() {
         let mut x = m.embed(&input)?;
-        trace[0].extend_from_slice(&x);
+        record(0, &x);
         for (i, state) in states.iter_mut().enumerate() {
             let variant = match kind {
                 Variant::Single if i == 37 => Variant::Act8,
@@ -132,11 +144,62 @@ fn generate(m: &BonsaiGgufModel, kind: Variant) -> ResultOf<(Pins, Vec<Vec<f32>>
                 _ => kind,
             };
             x = state.advance(&mut Local(variant), &x)?;
-            trace[i + 1].extend_from_slice(&x);
+            record(i + 1, &x);
         }
-        *next = head(m, &x[x.len() - WIDTH..])?.0[0];
+        let y = readout(m, &x[x.len() - WIDTH..])?;
+        record(READOUT, &y);
+        *next = sample_verifiable_token(&y, &[0; 32], step as u64, 0);
         input = vec![*next];
     }
+    Ok(answer)
+}
+
+// Hash-only provider for full replay and first-disagreement disputes. An
+// arbitrary layer opening would need storage or a rerun. Pin the model once.
+fn issue(m: &BonsaiGgufModel, plan: &Hash, path: &Path) -> ResultOf<()> {
+    let start = Instant::now();
+    let mut layers = std::array::from_fn::<_, { N + 1 }, _>(|i| boundary_hasher(i, LEN));
+    let mut logits = blake3::Hasher::new_derive_key("epoch27/readout/v1");
+    let mut buf = Vec::new();
+    let mut cost = start.elapsed();
+    let answer = decode(m, Variant::Pinned, |i, x| {
+        let t = Instant::now();
+        let h = if i == READOUT {
+            &mut logits
+        } else {
+            &mut layers[i]
+        };
+        buf.clear();
+        buf.extend(x.iter().flat_map(|v| v.to_le_bytes()));
+        h.update(&buf);
+        cost += t.elapsed();
+    })?;
+    let t = Instant::now();
+    let pins = Pins {
+        answer,
+        layers: layers.map(|h| h.finalize().into()),
+        logits: logits.finalize().into(),
+    };
+    let provider = pins.root(plan);
+    cost += t.elapsed();
+    let wall = start.elapsed();
+    write_pins(path, &pins)?;
+    println!(
+        "answer={answer:?} provider={} wall_ms={:.3} commit_ms={:.3}",
+        hex(provider),
+        wall.as_secs_f64() * 1000.,
+        cost.as_secs_f64() * 1000.
+    );
+    Ok(())
+}
+
+fn generate(m: &BonsaiGgufModel, kind: Variant) -> ResultOf<(Pins, Vec<Vec<f32>>)> {
+    let mut trace = vec![Vec::with_capacity(LEN); N + 1];
+    let answer = decode(m, kind, |i, x| {
+        if i != READOUT {
+            trace[i].extend_from_slice(x);
+        }
+    })?;
     let layers = std::array::from_fn(|i| boundary(i, &trace[i]));
     let (tokens, logits) = head(m, &trace[N][LEN - STEPS * WIDTH..])?;
     assert_eq!(answer.as_slice(), tokens);
@@ -194,9 +257,8 @@ fn hex(d: Hash) -> String {
     blake3::Hash::from(d).to_hex().to_string()
 }
 
-fn export(dir: &Path, plan: &Hash, p: &Pins, trace: &[Vec<f32>], failed: &[usize]) -> ResultOf<()> {
-    use std::fs;
-    fs::create_dir(dir)?;
+fn write_pins(path: &Path, p: &Pins) -> ResultOf<()> {
+    use std::io::Write;
     let mut file = vec![];
     for token in p.answer {
         file.extend(token.to_le_bytes());
@@ -205,7 +267,14 @@ fn export(dir: &Path, plan: &Hash, p: &Pins, trace: &[Vec<f32>], failed: &[usize
         file.extend(h);
     }
     file.extend(p.logits);
-    fs::write(dir.join("pins"), file)?;
+    std::fs::File::create_new(path)?.write_all(&file)?;
+    Ok(())
+}
+
+fn export(dir: &Path, plan: &Hash, p: &Pins, trace: &[Vec<f32>], failed: &[usize]) -> ResultOf<()> {
+    use std::fs;
+    fs::create_dir(dir)?;
+    write_pins(&dir.join("pins"), p)?;
     for (i, x) in trace.iter().enumerate() {
         let data: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         fs::write(dir.join(format!("input-{i}")), data)?;
@@ -350,13 +419,19 @@ fn main() -> ResultOf<()> {
     let args: Vec<_> = std::env::args().skip(2).collect();
     let archive = match args.as_slice() {
         [] => None,
+        [mode, path] if mode == "issue" => return issue(&m, &plan, Path::new(path)),
         [mode, rest @ ..] if mode == "locate" => return locate(&m, &plan, rest),
         [mode, rest @ ..] if mode == "referee" => return referee(&m, &plan, rest),
         [mode, dir] if mode == "export" => {
             std::fs::create_dir(dir)?;
             Some(Path::new(dir))
         }
-        _ => return Err("expected no args, export NEW_DIR, locate ... or referee ...".into()),
+        _ => {
+            return Err(
+                "expected no args, issue NEW_PINS, export NEW_DIR, locate ... or referee ..."
+                    .into(),
+            )
+        }
     };
     let mut reference = None::<Pins>;
     for variant in [
