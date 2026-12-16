@@ -1,7 +1,12 @@
-//! Loopback only. Test identities and an unfunded tab. No prompt RPC.
+//! Loopback only. Fixture identities. Funded Pool5 or standalone test tab.
+//! Replay a completed purchase using private_step verify PATH PINFILE.
+//! No prompt RPC.
 //! See docs/notes/compute-log.md for setup, modes and disclosure.
 //! Compare portable pass digests to an independent local execution. Only
 //! the packed checks gate per-query payment. No token proof goes on wire.
+#[path = "private_step/delivery.rs"]
+mod delivery;
+
 use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::{
     bonsai_engine::*,
@@ -21,6 +26,16 @@ use std::{
     time::{Duration, Instant},
 };
 
+// Format each short line before writing so worker and controller messages
+// cannot interleave with individual fields in a shared stderr pipe.
+macro_rules! report {
+    ($($arg:tt)*) => {{
+        use std::io::Write;
+        let mut line = format!($($arg)*);
+        line.push('\n');
+        std::io::stderr().lock().write_all(line.as_bytes())?;
+    }}
+}
 const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
 const GATE: &str = "blk.0.ffn_gate.weight+blk.0.ffn_up.weight";
 struct Worker(Child);
@@ -170,7 +185,7 @@ impl BonsaiProjectionBackend for Run {
         if let Some(c) = &mut self.client {
             let t = Instant::now();
             c.begin_step(rows)?;
-            eprintln!("stage rows={rows} {:?}", t.elapsed());
+            report!("stage rows={rows} {:?}", t.elapsed());
         }
         Ok(())
     }
@@ -222,7 +237,7 @@ impl BonsaiProjectionBackend for Run {
                     p.release(p.prefix + self.remote_calls)
                         .map_err(|e| InferenceError::Gguf(e.to_string()))?;
                 }
-                eprintln!(
+                report!(
                     "remote {} rows={rows} {:?} cumulative={:?}",
                     w.name,
                     t.elapsed(),
@@ -233,7 +248,7 @@ impl BonsaiProjectionBackend for Run {
         }
         let y = w.apply_col_quant_rows(x, rows, MODE, 10)?;
         if w.name == GATE {
-            eprintln!("local gate rows={rows} {:?}", t.elapsed());
+            report!("local gate rows={rows} {:?}", t.elapsed());
         }
         Ok(y)
     }
@@ -313,7 +328,7 @@ fn repair_retired(
         writer.append_packed(name, &r, binding)?;
     }
     let bytes = writer.finish()?;
-    eprintln!(
+    report!(
         "renewed {} records in {:?}, {} bytes",
         missing.tensors.len(),
         t.elapsed(),
@@ -325,30 +340,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("missing model")?);
     let t = Instant::now();
     let m = PaidModel::load(&path)?;
-    eprintln!("GGUF pin and load {:?}", t.elapsed());
+    report!("GGUF pin and load {:?}", t.elapsed());
     let model = m.into_weights();
     let prompt = [760, 6511, 314, 9338, 369];
     assert_eq!(
         model.decode_tokens_lossy(&prompt).as_deref(),
         Some("The capital of France is")
     );
-    let scope = match env::args().nth(1).as_deref() {
+    let mode = env::args().nth(1);
+    let scope = match mode.as_deref() {
         Some("all") => Scope::All,
-        Some("decode") => Scope::Decode,
+        Some("decode" | "verify") => Scope::Decode,
         Some("gate") => Scope::Gate,
-        _ => return Err("expected gate, decode or all".into()),
+        _ => return Err("expected gate, decode, all or verify PATH PINFILE".into()),
     };
-    let packed_rows = env::var("PACKED_ROWS")
-        .unwrap_or_else(|_| "1".into())
-        .parse::<usize>()?;
-    assert!(matches!(packed_rows, 1 | 2 | 4 | 8));
-    let worker_bin = env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing worker")?;
     let cfg_run = config();
     assert_eq!(cfg_run.act_bits, 10);
-    eprintln!(
-        "scope={scope:?} security={:?} packed_rows={packed_rows}",
-        cfg_run.security
-    );
     let generate = |run: &mut Run| {
         generate_sampled_verifiable(
             &model,
@@ -373,7 +380,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
         audit_time: Duration::ZERO,
     })?;
-    eprintln!(
+    if mode.as_deref() == Some("verify") {
+        let mut args = env::args_os().skip(2);
+        let path = PathBuf::from(args.next().ok_or("missing result path")?);
+        let pin = args.next().ok_or("missing result pin")?;
+        if args.next().is_some() {
+            return Err("expected verify PATH PINFILE".into());
+        }
+        delivery::verify(&path, &PathBuf::from(pin), &reference)?;
+        let tokens = &reference.generation.generated_tokens;
+        let text = model
+            .decode_tokens_lossy(tokens)
+            .ok_or("missing tokenizer")?;
+        println!("Verified continuation {tokens:?} {text:?}");
+        return Ok(());
+    }
+    let packed_rows = env::var("PACKED_ROWS")
+        .unwrap_or_else(|_| "1".into())
+        .parse::<usize>()?;
+    assert!(matches!(packed_rows, 1 | 2 | 4 | 8));
+    let worker_bin = env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing worker")?;
+    report!(
+        "scope={scope:?} security={:?} packed_rows={packed_rows}",
+        cfg_run.security
+    );
+    report!(
         "local {:?} ms={:?}",
         reference.generation.generated_tokens,
         reference
@@ -499,7 +530,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &spec,
                 &dark_pouw::xof::SeedSource::OsEntropy,
             )?;
-            eprintln!("build {:?} bytes={}", t.elapsed(), report.file_bytes);
+            report!("build {:?} bytes={}", t.elapsed(), report.file_bytes);
             Some((cache, mac))
         }
     } else {
@@ -564,10 +595,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             DpwPackedTabPayer::new(session, 100)?,
             DEFAULT_MAX_STEP_TICKS,
         )?;
-        eprintln!("startup {:?} attach={ack:?}", t.elapsed());
+        report!("startup {:?} attach={ack:?}", t.elapsed());
         assert_eq!(ack.claim_ticks, 0);
     } else {
-        eprintln!("Pool5 startup {:?}", t.elapsed());
+        report!("Pool5 startup {:?}", t.elapsed());
     }
     let cached = prepared.is_some();
     if let Some((cache, mac)) = prepared {
@@ -597,7 +628,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .register_manifest_index(&w.name, i as u32);
         run.prepare_weight(w)?;
     }
-    eprintln!(
+    report!(
         "prepare {:?} worker_setup_ms={:.2} memo_hits={}",
         t.elapsed(),
         run.worker_setup_ms,
@@ -626,14 +657,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 assert_eq!(run.remote_calls, 24);
                 assert_eq!(c.stats().verified_receipts, 24);
                 assert_eq!(c.stats().sk_reads, 24);
-                eprintln!("unpaid 25th refused {err}");
+                report!("unpaid 25th refused {err}");
                 return Ok(());
             }
             if p.mode == "lost" {
                 let err = result.err().ok_or("expected ack loss")?;
                 assert!(err.to_string().contains("lost second acknowledgement"));
                 assert_eq!(run.remote_calls, 48);
-                eprintln!("buyer disconnected {:?} {err}", c.stats());
+                report!("buyer disconnected {:?} {err}", c.stats());
                 drop(worker);
                 drop(dir);
                 std::process::exit(76);
@@ -648,13 +679,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     assert!(err.to_string().contains("cut after 53"));
                 }
-                eprintln!("interrupted {err} {:?}", c.stats());
+                report!("interrupted {err} {:?}", c.stats());
                 return Ok(());
             }
         }
         if fault {
             let err = result.err().ok_or("accepted corrupted answer")?;
-            eprintln!("rejected {err} stats={:?}", c.stats());
+            report!("rejected {err} stats={:?}", c.stats());
             assert_eq!(c.stats().rejected_queries, 1);
             assert_eq!(c.stats().tab_ticks_blocked, 1);
             assert_eq!(c.stats().sk_reads, 0);
@@ -666,9 +697,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let got = result?;
         if run.audit {
-            eprintln!(
+            report!(
                 "CPU bit equality {} projections {:?}",
-                run.remote_calls, run.audit_time
+                run.remote_calls,
+                run.audit_time
             );
         }
         if let Some(p) = &run.purchase {
@@ -697,7 +729,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             got.generation.generated_tokens,
             reference.generation.generated_tokens
         );
-        eprintln!(
+        if let Some(p) = &run.purchase {
+            let dir = PathBuf::from(env::var_os("BUYER_OUTBOX").ok_or("missing buyer outbox")?);
+            delivery::publish(&dir, p.leaf, &got)?;
+            report!(
+                "private_step verify {:?} {:?}",
+                dir.join("result.bin"),
+                dir.join("result.pin")
+            );
+        }
+        report!(
             "iteration {iteration} matched {:?} ms={:?} tab_confirmed={:?} {:?}",
             got.generation.generated_tokens,
             got.generation
