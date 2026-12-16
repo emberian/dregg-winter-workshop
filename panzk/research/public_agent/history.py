@@ -72,8 +72,8 @@ def root(state):
     return _bag(*_frontier(state)).hex()
 
 
-def _push(count, peaks, record, index=None, path=None):
-    """Merge the new leaf into a private frontier, tracking one leaf if requested."""
+def _push(count, peaks, record, index=None, path=None, *, tracked=None):
+    """Merge the new leaf into a private frontier and update retained paths."""
     if count == LIMIT:
         raise OverflowError("history exhausted")
     carry = _leaf(count, record)
@@ -86,6 +86,10 @@ def _push(count, peaks, record, index=None, path=None):
         if index is not None and index >= count + 1 - 2 * width:
             path.append(left if index >= count + 1 - width else carry)
         height += 1
+        if tracked:
+            for ordinal, siblings in tracked.items():
+                if ordinal >= count + 1 - 2 * width:
+                    siblings.append(left if ordinal >= count + 1 - width else carry)
         carry = _node(height, left, carry)
     peaks.append(carry)
     return count + 1
@@ -136,6 +140,17 @@ def prove(records, index):
     return _proof(len(records), index, path, peaks)
 
 
+def _branch(index, record, path):
+    acc = _leaf(index, record)
+    yield acc
+    # Each peak starts at a multiple of its width. The low bits of the
+    # absolute index therefore give the directions, bottom-up.
+    for i, sibling in enumerate(path):
+        left, right = (sibling, acc) if index >> i & 1 else (acc, sibling)
+        acc = _node(i + 1, left, right)
+        yield acc
+
+
 def _open(root_hex, count, index, record, proof):
     expected = _digest(root_hex)
     rank, height = _locate(count, index)
@@ -145,12 +160,7 @@ def _open(root_hex, count, index, record, proof):
     peaks = _digests(proof["peaks"], count.bit_count() - 1)
     if len(set(path + peaks)) != len(path) + len(peaks):
         raise ValueError("duplicate history siblings")
-    acc = _leaf(index, record)
-    # Each peak starts at a multiple of its width. The low bits of the
-    # absolute index therefore give the directions, bottom-up.
-    for i, sibling in enumerate(path):
-        left, right = (sibling, acc) if index >> i & 1 else (acc, sibling)
-        acc = _node(i + 1, left, right)
+    acc = list(_branch(index, record, path))[-1]
     peaks.insert(rank, acc)
     if not compare_digest(expected, _bag(count, peaks)):
         raise ValueError("history root mismatch")

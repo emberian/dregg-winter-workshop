@@ -290,3 +290,128 @@ The outer delivery pin is distinct because it also covers pending state
 and a separate protocol scope. The runner tests lost replies, retry,
 rival clock progress and corrupt archives. Supplying an invalid source
 never yields a partial batch. A single bank is the unit of admission.
+
+## Long streams with old unanswered requests
+
+The [bounded ledger](../../panzk/research/public_agent/ledger.py) separates
+request order from completion. A request has a position, one of the
+15 questions and a 32-byte public audience context. The position is
+assigned by the ordered stream. Identical questions can occur for many
+audiences. An audience digest does not grant spending rights.
+
+A new position holds either a checked reply or a reservation. When a
+reservation is filled, the checker derives the original request from
+the pinned checkpoint and gets the answer from certified evidence.
+The pending leaf and its answer share the same inclusion path, but use
+different status tags. Every other pending leaf in that peak changes
+exactly one sibling, at the most significant differing bit of their
+indices. The old answer log is unnecessary. The new protocol has its
+own scope because a reservation may be replaced once. The earlier
+observer's history remains append-only.
+
+The binary checkpoint contains a 41-byte header, up to 64 Merkle peaks,
+and a 41-byte request for each outstanding position. Its path to a peak
+can have up to 63 siblings. Complete subtrees containing another pending
+request are reconstructed. External siblings are emitted once in
+height and position order. The reader derives each position from the
+count and sorted ordinals. Four unresolved requests is an experimental
+capacity choice. The conservative checkpoint bound is
+
+    41 + 64 × 32 + 4 × (41 + 63 × 32) = 10,317 bytes.
+
+The [handoff](../../panzk/research/public_agent/handoff.py) uses the
+three historical funded outcomes above. It generates audience digests
+and repeats the pinned projections to stress the lifetime of the
+obligations. It does not create 65,536 distinct payments or bank
+updates. The original process checks the public expiry packet once
+and memoizes its projections. Four credit questions remain open while
+65,532 later requests receive answers.
+
+A replacement directory has the checkpoint, an independently supplied
+32-byte pin, verifier code, trusted policy (3758 B), and only the late
+credit proof package including registration and clock suffix (358447 B).
+It has no expiry evidence, earlier response log or subscriber openings.
+It fills positions 2, 0, 3 and 1, serializing and restoring between
+fills. A separate audit replays the same request stream in order using
+public evidence. The two final roots agree.
+
+| Requests | Waiting checkpoint B | Closed checkpoint B | Extension for subscriber 7 B | Late changes for subscriber 7 B |
+|---:|---:|---:|---:|---:|
+| 65535 | 1133 | 553 | 864 | 33 |
+| 65536 | 685 | 73 | 416 | 33 |
+| 65537 | 717 | 105 | 448 | 33 |
+
+These are measured binary payloads. A power-of-two count collapses the
+peaks to one. The maximum checkpoint observed in these runs was 1133 B.
+At count 65536 the earlier independent-path encoding used 2285 B.
+The bounded experiment on hbox took 2.41 s and peaked at 24632 KiB
+including the subprocesses measured by GNU time. This included
+independent replay. The main loop measured serialization at every
+step and did not perform 65,536 durable database commits.
+
+The subscriber who received position 7 at count 8 kept a 537-byte
+receipt. It needed thirteen additional sibling hashes after 65528
+appends. One still-open position in its original peak supplied that
+shared path. The old peak must be unchanged. Without a suitable retained
+path, the checker requests archived siblings. Filling the last pending
+leaf can end this opportunity, so issue the extension first. There is
+no universal recovery guarantee for subscribers who did not save a
+receipt or whose required path has disappeared.
+
+The four late completions changed only one sibling in each of the
+sampled subscriber openings. The replacement sends the changed sibling
+position and its new hash (33 B) instead of the full 6214-byte JSON
+change trace. Other positions can require multiple replacements. The
+subscriber checks both its prior and updated opening against independently
+accepted roots and counts. This establishes membership of an unchanged
+answer. The patch alone never establishes that the new history is
+authoritative or that arbitrary intervening transitions were valid.
+
+## Durable admission and its price
+
+[service.py](../../panzk/research/public_agent/service.py) uses the
+existing single-winner SQLite store. It accepts reserve, answer and fill
+actions under a fresh scope. One immutable state value includes the
+ledger, a 32-byte retry identity and the most recent reply (bounded to
+16384 B with a two-byte checkpoint length). The ledger size in the
+table excludes these extras, the database, independent pins, evidence,
+recipient receipts and verifier binaries. The last reply survives
+a lost acknowledgment and an immediate identical retry needs no bank
+packet. An earlier reply requires recipient retention or an archive.
+The publication pin changes on a fill even though the request count
+does not. A trusted canonical, rollback-protected head is still required.
+
+A fifth deferral is refused until a waiting position is released. Ready
+requests can still proceed with four missing replies if the revision
+budget permits. At the end of the 64-bit revision space, every pending
+request owns one remaining turn. A new deferral consumes two units
+of slack, a ready answer consumes one, and a completion releases one
+reservation while consuming one turn. The
+[Lean arithmetic](../../panzk/research/public_agent/Reservations.lean)
+proves the admission inequality tight, preserves the invariant across
+arbitrary valid operations and permits draining the pending set if all
+necessary evidence becomes available. The checkpoint theorem assumes
+the stated structural bounds. It does not verify the Python encoder,
+the hash function, disclosure policy, scheduling fairness or data
+availability. Four abandoned reservations could deny further deferrals.
+There is no eviction or expiry policy.
+
+The existing runner also executes the long handoff. For only this
+experiment use a fresh directory on the private host. The bank and
+certificate binaries must already be built.
+
+    PA=panzk/research/public_agent
+    E=/tmp/watch-run/evidence
+    SWARM_MEM_MAX=1G DSIG_THREADS=2 swarm-build python3 -B "$PA/handoff.py" "$E" --save /tmp/long-reader
+
+The full run writes bounded/measurements.json. Independent controls
+compare every unaffected receipt after every permutation of four fills
+with a separate full-list tree, exercise random cut points and a
+synthetic maximal-height checkpoint, and reject wrong pins, stale
+ordinals, invalid audience bindings, damaged proofs, duplicate updates
+and changed roots. Both independent reviewers identified the original
+parent-height mismatch. All verification paths now use the same branch
+routine. Availability checks cover both successful catch-up and loss
+of the one remaining path. A separate real packet test injects a failure
+before commit, discards a successful terminal reply, and recovers the
+identical stored answer from another process.
