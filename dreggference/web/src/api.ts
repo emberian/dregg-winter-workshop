@@ -20,6 +20,8 @@ export class ApiError extends Error {
 const DEFAULT_LOCAL_API = "http://127.0.0.1:47920";
 
 function defaultApiBase(): string {
+  if (typeof document !== "undefined" && document.querySelector('meta[name="fi-local-preview"]'))
+    return window.location.origin;
   if (typeof window !== "undefined" && window.location.protocol === "https:") {
     return window.location.origin;
   }
