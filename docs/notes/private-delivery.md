@@ -3,7 +3,11 @@
 The [funded compute example](compute-log.md) writes two files to the buyer
 outbox after the computed continuation matches a complete local replay.
 Keep both private. Retain the 32-byte `result.pin` separately from the
-144-byte `result.bin` before moving the answer. The buyer prints the
+144-byte `result.bin` before moving the answer. Set
+`BUYER_RESULT_PIN` to a fresh file path in an existing private directory
+to publish the pin directly to separate storage. Use one path per lease.
+The default is `BUYER_OUTBOX/result.pin`. Both directories must have
+trusted writers. The buyer prints the
 verification command to stderr. In a fresh directory, with the pinned
 GGUF still available, run the printed command or its equivalent.
 
@@ -51,3 +55,18 @@ Persvati, 15 December 2026. The combined check passed using the registered
 GGUF, two logical CPUs, the Everyday80 local Pool5 auction and the Radeon
 operator. The worker reported 96 integrated-device input and Horner paths
 with CPU scans. Nine backend controls and all eight buyer controls rejected.
+
+
+## Publication recovery
+
+The buyer syncs and installs the result before publishing the pin.
+Publication retries require the original verified result and lease leaf.
+Existing bytes must match exactly. A record-only interruption, a legacy
+pin-only interruption and a lost final acknowledgement can all be retried
+without replacing either artifact. A missing authority directory leaves
+an incomplete result. Do not reconstruct a trusted pin from a supplied
+answer alone. This local retry does not restart the auction or reissue a
+voucher.
+
+Run `cargo test -p dreggference-node --example private_step delivery::tests`
+for the isolated filesystem checks. No GGUF or worker is needed.
