@@ -45,7 +45,14 @@ fn receive(dir: &Path, terms: Terms, scope: [u8; 32], wire: &[u8]) -> Result<u32
     lock.lock().map_err(|e| e.to_string())?;
     let old = fs::read(dir.join("earned"));
     let prior = match old {
-        Ok(b) if b == wire => return Ok(tick),
+        Ok(b) if b == wire => {
+            // The first attempt may have renamed the synced file but died
+            // before syncing its directory. Finish that publication before ACK.
+            fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|e| e.to_string())?;
+            return Ok(tick);
+        }
         Ok(b) => verify(terms, scope, &b)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
         Err(e) => return Err(e.to_string()),
