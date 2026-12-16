@@ -17,6 +17,7 @@ Over `PanZk.ZkLean`'s declarative typing and conversion judgments (`HasType` / `
    (`HasType env ctx Q (.sort .zero)`), redirecting every non-dependent proof consumer of `(ctx, Q)`
    to a single shared DAG handle for the minimum-cost derivation `p_min : Q` and pruning dead
    duplicate sub-trees (`quotientPropDag_preserves_check`, `quotientPropDag_cost_nonincreasing`).
+   The final `shareExact` pass also shares concrete values by exact replayed judgment.
 3. **Pass 3 — Necula `LF_i` Implicit-Spine Erasure & Guided Shortest-Join DefEq Oracle
    (`SpineCert` & `GuidedJoinCert`):**
    - Collapses curried `k`-argument application chains `((f a₁) … aₖ)` into a single `SpineCert`,
@@ -1413,18 +1414,73 @@ def synthesizeGuidedJoinAux (env : TCtx) (Γ : LCtx) : Nat → Expr → Expr →
           if c₁ = c₂ ∧ Level.equivList us₁ us₂ then some (.constLevelsJoin sL sR) else none
         | _, _ => none
 
+/-- Recover a pair of directed scripts from an existing conversion tree.
+At a transitivity node a reduction can continue on the other branch only
+when the two inner paths do not diverge. Applications and projections lift
+both paths independently. Unsupported conversions keep their old checker. -/
+def conversionScripts? : ConvCert → Option (List RedStep × List RedStep)
+  | .refl _ => some ([], [])
+  | .beta .. => some ([.headBeta], [])
+  | .delta .. => some ([.headDelta], [])
+  | .zetaLet .. => some ([.headZetaLet], [])
+  | .zetaFVar .. => some ([.headZetaFVar], [])
+  | .iota .. => some ([.headIota], [])
+  | .projStruct .. => some ([.headProj], [])
+  | .natLitZero => some ([.headNatLitZero], [])
+  | .natLitSucc .. => some ([.headNatLitSucc], [])
+  | .symm c => (conversionScripts? c).map Prod.swap
+  | .trans a b => do
+    let (l₁, r₁) ← conversionScripts? a
+    let (l₂, r₂) ← conversionScripts? b
+    guard (r₁.isEmpty || l₂.isEmpty)
+    return (l₁ ++ l₂, r₂ ++ r₁)
+  | .congApp f a => do
+    let (l₁, r₁) ← conversionScripts? f
+    let (l₂, r₂) ← conversionScripts? a
+    return (l₁.map .appL ++ l₂.map .appR, r₁.map .appL ++ r₂.map .appR)
+  | .congProj _ _ c => do
+    let (l, r) ← conversionScripts? c
+    return (l.map .projArg, r.map .projArg)
+  | _ => none
+
+def scriptJoin? (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs : Expr) : Option GuidedJoinCert := do
+  let (l, r) ← conversionScripts? c
+  return .join l r (← applyRedSteps env Γ l lhs)
+
+/-- Head search is bounded. A long conversion may still supply its own
+script. Replay the proposed join at *both* requested endpoints before use. -/
+def guidedFallback (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs rhs : Expr) : GuidedJoinCert :=
+  let fallback := GuidedJoinCert.kernelConv (elimConvScaffolding c)
+  match scriptJoin? env Γ c lhs with
+  | some j => if j.cost < fallback.cost ∧ checkGuidedJoin env Γ j lhs rhs = true then j else fallback
+  | none => fallback
+
+theorem guidedFallback_complete (env : TCtx) (Γ : LCtx) (c : ConvCert) (lhs rhs : Expr)
+    (hc : checkConv env Γ c = some (lhs, rhs)) :
+    checkGuidedJoin env Γ (guidedFallback env Γ c lhs rhs) lhs rhs = true := by
+  have hfb : checkGuidedJoin env Γ (.kernelConv (elimConvScaffolding c)) lhs rhs = true := by
+    simp [checkGuidedJoin, elimConvScaffolding_sound env Γ c lhs rhs hc]
+  unfold guidedFallback
+  dsimp only
+  split
+  · split
+    · rename_i h; exact h.2
+    · exact hfb
+  · exact hfb
+
+#assert_std_axioms guidedFallback_complete
+
 def synthesizeGuidedJoin (env : TCtx) (Γ : LCtx) (c : ConvCert) (t₁ t₂ : Expr) : GuidedJoinCert :=
   match synthesizeGuidedJoinAux env Γ 16 t₁ t₂ with
   | some gj =>
-    if checkGuidedJoin env Γ gj t₁ t₂ then gj else .kernelConv (elimConvScaffolding c)
-  | none => .kernelConv (elimConvScaffolding c)
+    if checkGuidedJoin env Γ gj t₁ t₂ then gj else guidedFallback env Γ c t₁ t₂
+  | none => guidedFallback env Γ c t₁ t₂
 
 theorem synthesizeGuidedJoin_complete (env : TCtx) (Γ : LCtx) (c : ConvCert) (t₁ t₂ : Expr)
     (hc : checkConv env Γ c = some (t₁, t₂)) :
     checkGuidedJoin env Γ (synthesizeGuidedJoin env Γ c t₁ t₂) t₁ t₂ = true := by
   unfold synthesizeGuidedJoin
-  have hfb : checkGuidedJoin env Γ (.kernelConv (elimConvScaffolding c)) t₁ t₂ = true := by
-    simp [checkGuidedJoin, elimConvScaffolding_sound env Γ c t₁ t₂ hc]
+  have hfb := guidedFallback_complete env Γ c t₁ t₂ hc
   split
   · rename_i gj _
     split
@@ -2606,6 +2662,87 @@ def emitReachableDag (steps : List CompiledNode) :
       let myNewIdx := out₁.length
       pure (myNewIdx, out₁ ++ [{ node with rule := rule' }], (idx, myNewIdx) :: remap₁)
 
+/-- Intern checked slots in topological order. The input indices start at
+zero. The output indices start after any reusable prefix. Only *identical*
+slots can share, including concrete arguments to dependent spines. Testing
+the term first avoids walking the context for most failed comparisons. -/
+def internSlots? (prior slots : List DagSlot) (D : CompiledCert) : Option CompiledCert := do
+  let mut seen := prior.toArray
+  let mut remap : List (Nat × Nat) := []
+  let mut out := #[]
+  for s in slots, n in D.steps, i in [:D.steps.length] do
+    let mut idx := seen.size
+    match seen.findIdx? (fun t =>
+        t.term? == s.term? && t.ty == s.ty && t.ctx == s.ctx) with
+    | some j => idx := j
+    | none =>
+      let rule ← remapRuleIndices remap n.rule
+      seen := seen.push s
+      out := out.push { n with rule }
+    remap := (i, idx) :: remap
+  return ⟨out.toList, ← lookupBinding remap D.rootNode⟩
+
+def checkedRoot (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) :
+    Option DagSlot := do
+  let slots ← evalCompiledSteps env cuts [] D.steps
+  slots[D.rootNode]?
+
+/-- The exact pass preserves even the proof expression when one is present.
+The checker replays the proposed DAG without consulting the intern table. -/
+def shareExact (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) : CompiledCert :=
+  match evalCompiledSteps env cuts [] D.steps with
+  | none => D
+  | some slots =>
+    match internSlots? [] slots D, slots[D.rootNode]? with
+    | some D', some s =>
+      if compiledCertCost D' < compiledCertCost D ∧ D'.steps.length ≤ D.steps.length ∧
+          checkedRoot env cuts D' = some s then D' else D
+    | _, _ => D
+
+theorem shareExact_checkedRoot (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) :
+    checkedRoot env cuts (shareExact env cuts D) = checkedRoot env cuts D := by
+  unfold shareExact
+  split
+  · rfl
+  · rename_i slots h
+    split
+    · rename_i D' s _ hs
+      split
+      · rename_i ok
+        rw [ok.2.2]
+        simp [checkedRoot, h, hs]
+      · rfl
+    · rfl
+
+theorem shareExact_checks (env : TCtx) (cuts : ReflectionCutTable env)
+    (Γ : LCtx) (D : CompiledCert) (T : Expr) :
+    ChecksCompiledCertWith env cuts Γ (shareExact env cuts D) T =
+      ChecksCompiledCertWith env cuts Γ D T := by
+  have aux (c : CompiledCert) : ChecksCompiledCertWith env cuts Γ c T =
+      match checkedRoot env cuts c with
+      | some r => decide (r.ctx = Γ ∧ r.ty = T)
+      | none => false := by
+    unfold ChecksCompiledCertWith checkedRoot
+    cases evalCompiledSteps env cuts [] c.steps <;> rfl
+  rw [aux, aux D, shareExact_checkedRoot]
+
+theorem shareExact_bounds (env : TCtx) (cuts : ReflectionCutTable env) (D : CompiledCert) :
+    compiledCertCost (shareExact env cuts D) ≤ compiledCertCost D ∧
+    (shareExact env cuts D).steps.length ≤ D.steps.length := by
+  unfold shareExact
+  split
+  · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  · split
+    · split
+      · rename_i ok
+        exact ⟨Nat.le_of_lt ok.1, ok.2.1⟩
+      · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+    · exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+
+#assert_std_axioms shareExact_checkedRoot
+#assert_std_axioms shareExact_checks
+#assert_std_axioms shareExact_bounds
+
 /-- **Pass 2 (`quotientPropDagWith` / `quotientPropDag`):**
 Replaces every proof sub-derivation of any certified proposition `Q : Prop` (`HasType env ctx Q (.sort 0)`)
 with a single shared reference to the minimum-cost derivation `p_min : Q` and prunes all dead
@@ -3292,7 +3429,7 @@ Executes:
 3. **Pass 2 (`quotientPropDagWith`)**: `Prop`-irrelevant minimum-cost DAG quotienting and dead-node
    compaction (`1` DAG node per unique `(ctx, Q : Prop)`).
 Guarantees cost non-increase against `rawBaselineCert env c` and 100% completeness! -/
-def compileTyCertWith (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
+def compileBeforeExact (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
     CompiledCert :=
   let base := rawBaselineCert env c
   let c₁ := elimScaffolding env [] c
@@ -3311,6 +3448,12 @@ def compileTyCertWith (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) 
   else
     quotientPropDagWith env cuts [] bestBase T
 
+/-- Finish DAG quotienting by sharing equal concrete slots as well as
+irrelevant proofs. Dependent arguments retain their checked terms. -/
+def compileTyCertWith (env : TCtx) (cuts : ReflectionCutTable env) (c : TyCert) (T : Expr) :
+    CompiledCert :=
+  shareExact env cuts (compileBeforeExact env cuts c T)
+
 def compileTyCert (env : TCtx) (c : TyCert) (T : Expr) : CompiledCert :=
   compileTyCertWith env (ReflectionCutTable.empty env) c T
 
@@ -3320,6 +3463,8 @@ theorem compileTyCertWith_complete (env : TCtx) (cuts : ReflectionCutTable env)
     ChecksCompiledCertWith env cuts [] (compileTyCertWith env cuts c T) T = true := by
   have hBase := rawBaselineCert_complete env cuts c pf T hc
   unfold compileTyCertWith
+  rw [shareExact_checks]
+  unfold compileBeforeExact
   let bestBase :=
     if (decide (compiledCertCost (rawBaselineCert env (elimScaffolding env [] c)) ≤
           compiledCertCost (rawBaselineCert env c)) &&
@@ -3351,6 +3496,8 @@ theorem compileKnownProof_cost_nonincreasing (env : TCtx) (cuts : ReflectionCutT
     (c : TyCert) (T : Expr) :
     compiledCertCost (compileTyCertWith env cuts c T) ≤ compiledCertCost (rawBaselineCert env c) := by
   unfold compileTyCertWith
+  refine Nat.le_trans (shareExact_bounds _ _ _).1 ?_
+  unfold compileBeforeExact
   let bestBase :=
     if (decide (compiledCertCost (rawBaselineCert env (elimScaffolding env [] c)) ≤
           compiledCertCost (rawBaselineCert env c)) &&
@@ -3922,7 +4069,7 @@ set_option maxHeartbeats 2000000 in
 /-- **Constructive Showcase Theorem #1 (`showcase_pure_cic_shrink_ge_4x`):**
 Even WITHOUT `CertCut` reflection (`ReflectionCutTable.empty`), Passes 1 + 2 + 3 (`elimScaffolding` +
 `quotientPropDag` + Necula `LF_i` `SpineCert` + `GuidedJoinCert`) shrink the 812-step (`cost = 2897`)
-multi-branch derivation down to 27 steps (`cost = 93` — a `31×` shrink, strictly `>= 4×`!) and
+multi-branch derivation by at least a factor of four and
 pass `ChecksCompiledCert`! -/
 theorem showcase_pure_cic_shrink_ge_4x :
     ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true ∧
@@ -3931,9 +4078,11 @@ theorem showcase_pure_cic_shrink_ge_4x :
   have hc : ChecksCompiledCert showcaseTCtx [] showcaseCompiledPureCic showcaseMultiBranchGoal = true :=
     compileTyCertWith_complete showcaseTCtx (ReflectionCutTable.empty showcaseTCtx)
       showcaseRawCert showcaseRawProof showcaseMultiBranchGoal showcase_raw_valid
-  have hle : Nat.ble (4 * compiledCertCost showcaseCompiledPureCic)
+  have hle : Nat.ble (4 * compiledCertCost (compileBeforeExact showcaseTCtx
+      (.empty showcaseTCtx) showcaseRawCert showcaseMultiBranchGoal))
       (compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert)) = true := by decide
-  exact ⟨hc, Nat.le_of_ble_eq_true hle⟩
+  exact ⟨hc, Nat.le_trans (Nat.mul_le_mul_left _ (shareExact_bounds _ _ _).1)
+    (Nat.le_of_ble_eq_true hle)⟩
 
 set_option maxRecDepth 200000 in
 set_option maxHeartbeats 2000000 in
@@ -3952,10 +4101,13 @@ theorem showcase_full_4pass_shrink_ge_10x :
       showcaseCompiledFull4Pass showcaseMultiBranchGoal = true :=
     compileTyCertWith_complete showcaseTCtx peanoAdd_reflectionCutTable
       showcaseRawCert showcaseRawProof showcaseMultiBranchGoal showcase_raw_valid
-  have hlen : Nat.ble showcaseCompiledFull4Pass.steps.length 6 = true := by decide
-  have hle : Nat.ble (10 * compiledCertCost showcaseCompiledFull4Pass)
+  have hlen : Nat.ble (compileBeforeExact showcaseTCtx peanoAdd_reflectionCutTable
+      showcaseRawCert showcaseMultiBranchGoal).steps.length 6 = true := by decide
+  have hle : Nat.ble (10 * compiledCertCost (compileBeforeExact showcaseTCtx
+      peanoAdd_reflectionCutTable showcaseRawCert showcaseMultiBranchGoal))
       (compiledCertCost (rawBaselineCert showcaseTCtx showcaseRawCert)) = true := by decide
-  exact ⟨hc, Nat.le_of_ble_eq_true hlen, Nat.le_of_ble_eq_true hle⟩
+  exact ⟨hc, Nat.le_trans (shareExact_bounds _ _ _).2 (Nat.le_of_ble_eq_true hlen),
+    Nat.le_trans (Nat.mul_le_mul_left _ (shareExact_bounds _ _ _).1) (Nat.le_of_ble_eq_true hle)⟩
 
 end Showcase
 

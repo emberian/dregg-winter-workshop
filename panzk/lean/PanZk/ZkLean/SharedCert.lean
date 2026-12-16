@@ -64,6 +64,42 @@ theorem every_goal {p : Prefix T cuts} {roots : List Nat} {goals : List Expr}
     rwa [hc,ht] at v
   · contradiction
 
+/-- A checked suffix whose root can lie anywhere in the extended prefix.
+The producer can retain the resulting state and transmit just the suffix and
+root index. These proofs are erased from the executable. -/
+structure Extension (p : Prefix T cuts) (D : CompiledCert) (goal : Expr) where
+  suffix : CompiledCert
+  next : Prefix T cuts
+  replay : advance p suffix.steps = some next
+  exactRoot : next.slots[suffix.rootNode]? = checkedRoot T cuts D
+  budget : compiledCertCost suffix ≤ compiledCertCost D
+  accepted : accepts next [suffix.rootNode] [goal] = true
+
+/-- Produce a checked prefix extension from a standalone DAG. Evaluate it
+under the very same environment and cuts. Recheck the remapped suffix against
+the actual prefix, including its independently requested closed goal. -/
+def link? (p : Prefix T cuts) (D : CompiledCert) (goal : Expr) : Option (Extension p D goal) :=
+  match he : evalCompiledSteps T cuts [] D.steps with
+  | none => none
+  | some slots => do
+    let suffix ← internSlots? p.slots slots D
+    if budget : compiledCertCost suffix ≤ compiledCertCost D then
+      match replay : advance p suffix.steps with
+      | none => none
+      | some next =>
+        if root : next.slots[suffix.rootNode]? = slots[D.rootNode]? then
+          if accepted : accepts next [suffix.rootNode] [goal] = true then
+            some ⟨suffix, next, replay, by simpa [checkedRoot, he] using root, budget, accepted⟩
+          else none
+        else none
+    else none
+
+theorem Extension.sound {p : Prefix T cuts} {D : CompiledCert} {goal : Expr}
+    (e : Extension p D goal) : ∃ pf, HasType T [] pf goal :=
+  every_goal e.accepted goal (by simp)
+
+#assert_std_axioms Extension.sound
+
 #assert_std_axioms every_goal
 #assert_std_axioms retained
 #assert_std_axioms composed
