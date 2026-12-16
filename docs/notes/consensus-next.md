@@ -2,6 +2,12 @@
 
 15 December 2026 · [Original evidence](frozen-bank.md)
 
+16 December update. [Fresh replay](../../consensus/research/epoch/authority/README.md)
+now derives the changed sole-voter table from a receiver-pinned checkpoint.
+The [three-voter test](../../consensus/research/epoch/lean/README.md)
+independently distinguishes 80% from 79% with generated votes. Combining
+both in one captured multi-validator history remains open.
+
 **Prioritize authenticated snapshot selection.** We can now check the
 actual block, code and outcomes given a trusted rank table. Four valid
 local certificates also pass against the wrong weight table. That leaves

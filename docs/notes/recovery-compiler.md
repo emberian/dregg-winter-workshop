@@ -59,12 +59,12 @@ purse. No separate fee book may allocate the same money.
 | Genesis balance 3,869,880 less protected floor 890,880 | 2,979,000 |
 | Hold the first job's maximum before upload | 900,880 |
 | Refuse a second simultaneous maximum of 2,078,120 | 900,880 |
-| First stage incomplete. Retire 900,880 on cleanup and return unused hold | 2,078,120 |
-| Admit second job, transfer its budget and retire the hold | 0 |
+| Atomically replace the first maximum with 900,880 for cleanup and 2,078,120 for payment | 0 |
+| Retire each hold against its own confirmed effects | 0 |
 
 The refusal is a real refusal of backup coverage. The second sponsor
 deliberately proceeds with its own upload in this controlled run. Until
-capacity returns, the second job has no guarantee of rescue. In a service
+the pair is bound, the second job has no guarantee of rescue. In a service
 requiring guaranteed coverage, bind the hold before accepting the job.
 The current run approves the rescue request before the first upload
 packet, after the corresponding escrow and deposit have already landed.
@@ -72,9 +72,10 @@ packet, after the corresponding escrow and deposit have already landed.
 Both writers were killed before acknowledging their last confirmed packet.
 Both sponsors exited before replacement funding. The recovery operator
 uses the public stage, quote, program and lease, checks the generation,
-and obtains a fresh key. The driver drops the response to the first
-accepted rescue transfer. Reconciliation uses the same signed wire and
-signature. No replacement transfer is issued.
+and obtains a fresh key. Both operators check their stages before the
+rescue signer commits both wires. The driver drops a funding response
+and kills the signer. A separate process reconciles the same signed wire.
+The [paired handoff](consensus-wave.md) exercises both loss positions.
 
 * After initialization and two writes, the first stage has an incomplete
   proof. A keeper sweeps at or after expiry and recalls the reserve to the
@@ -119,11 +120,12 @@ privacy guarantee.
 
 ## What still has to survive
 
-The enrolled signer and trusted controller, confirmed RPC reads, stage
+The enrolled signer through precommit, the trusted controller, confirmed RPC reads, stage
 and wallet data, the replacement's authority, a shared rollback-protected
 SQLite file and bounded fees and inclusion time. The book can reopen.
-The signing process retains its pending wire in memory only. Loss of that
-process requires external reconciliation. The coordinator already knows
+Pending wires survive signer death on private disk. The controller must
+independently retain the snapshot digest and reconcile before blockhash
+expiry or confirm the original signature from history. The coordinator already knows
 the route and the first assignment of a role is trusted. The exercise
 does not establish atomicity across SQLite, Solana and an EVM. A final
 credit to an absent key does not restore custody of that key.
