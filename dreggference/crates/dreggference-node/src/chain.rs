@@ -52,6 +52,9 @@ pub enum ChainError {
     Http(String),
     #[error("JSON-RPC error: {0}")]
     Rpc(String),
+    /// Duplicate submission alone establishes neither success nor finality.
+    #[error("transaction already processed, reconcile the original signature")]
+    AlreadyProcessed,
     #[error("transaction failed: {message}\nlogs:\n{logs}")]
     TransactionFailed { message: String, logs: String },
     #[error("account not found: {0}")]
@@ -309,6 +312,30 @@ pub fn with_priority_fee(ixs: &[Instruction], micro_lamports: Option<u64>) -> Ve
     }
 }
 
+// Inspect the RPC code and typed preflight error, never unrelated digits
+// or program logs from the transaction being simulated.
+fn already_processed(err: &Value) -> bool {
+    if err["code"].as_i64() != Some(-32002) {
+        return false;
+    }
+    match err.pointer("/data/err") {
+        Some(Value::String(reason)) => reason == "AlreadyProcessed",
+        None | Some(Value::Null) => err["message"].as_str().is_some_and(|text| {
+            matches!(text.trim_end_matches('.').to_ascii_lowercase().as_str(),
+                "transaction simulation failed: this transaction has already been processed"
+                | "transaction simulation failed: transaction already processed")
+        }),
+        _ => false,
+    }
+}
+
+fn transient_rpc_error(err: &Value) -> bool {
+    matches!(err["code"].as_i64(), Some(429 | -32429 | -32005 | -32016))
+        || err["message"].as_str().is_some_and(|text| {
+            text.starts_with("Too Many Requests") || text.starts_with("Node is behind")
+        })
+}
+
 impl RpcChainClient {
     pub fn new(rpc_url: impl Into<String>) -> Result<Self, ChainError> {
         let url = rpc_url.into();
@@ -469,12 +496,10 @@ impl RpcChainClient {
                 .into_json()
                 .map_err(|e| ChainError::Http(format!("{method} json parse: {e}")))?;
             if let Some(err) = val.get("error") {
-                let err_str = err.to_string();
-                if (err_str.contains("429")
-                    || err_str.contains("Too Many Requests")
-                    || err_str.contains("Node is behind"))
-                    && attempt < 6
-                {
+                if method == "sendTransaction" && already_processed(err) {
+                    return Err(ChainError::AlreadyProcessed);
+                }
+                if transient_rpc_error(err) && attempt < 6 {
                     backoff(backoff_ms)?;
                     backoff_ms = (backoff_ms * 2).min(8_000);
                     continue;

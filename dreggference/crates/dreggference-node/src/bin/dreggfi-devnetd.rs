@@ -1608,11 +1608,20 @@ fn send_signed_wire(rpc_url: &str, wire: &[u8], local_sig: Option<String>) -> Re
         "sendTransaction",
         json!([BASE64.encode(wire), {"encoding": "base64", "preflightCommitment": "confirmed", "maxRetries": 5}]),
     );
-    // For v0 execution we know the signature even if the send response was lost.
+    // A transport retry can arrive after the first accepted submission. Reconcile
+    // the exact local signature. AlreadyProcessed alone does not establish success.
     let sig = match local_sig {
         Some(sig) => sig,
-        None => response.map_err(ChainError::Rpc)?.as_str()
-            .ok_or_else(|| ChainError::Rpc("sendTransaction non-string".into()))?.to_string(),
+        None => match response {
+            Ok(value) => value.as_str()
+                .ok_or_else(|| ChainError::Rpc("sendTransaction non-string".into()))?.to_string(),
+            Err(e) if e.contains("AlreadyProcessed") || e.contains("already been processed") => {
+                let tx: VersionedTransaction = wincode::deserialize(wire)
+                    .map_err(|_| ChainError::Decode("missing local v1 transaction".into()))?;
+                tx.signatures.first().ok_or_else(|| ChainError::Decode("missing local signature".into()))?.to_string()
+            }
+            Err(e) => return Err(ChainError::Rpc(e)),
+        },
     };
     poll_wire_confirmation(sig, Duration::from_secs(90), Duration::from_millis(500), |sig| {
         rpc_raw_call(rpc_url, "getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))
@@ -1927,6 +1936,27 @@ fn signed_upload_v1(writer: &Keypair, ixs: &[Instruction], bh: Hash) -> Result<V
     Ok(wire)
 }
 
+/// Consecutive verifier steps often use identical instruction bytes and blockhash.
+/// Give each step on a stage a distinct signed loaded-account limit within the
+/// same 32 KiB page. This leaves CU limits, priority fees and packet size alone.
+/// Ordinary uploads already bind their offset; the terminal payment is separate.
+fn signed_progress_v1(
+    writer: &Keypair, ix: Instruction, bh: Hash, sequence: u32,
+) -> Result<Vec<u8>, String> {
+    use solana_message::v1::{Message, TransactionConfig};
+    if sequence >= 32_767 { return Err("verifier step budget exhausted".into()); }
+    let config = TransactionConfig::empty()
+        .with_compute_unit_limit(1_400_000)
+        .with_loaded_accounts_data_size_limit(64 * 1024 * 1024 - 1 - sequence);
+    let message = Message::try_compile_with_config(&writer.pubkey(), &[ix], bh, config)
+        .map_err(|e| format!("compile v1 progress: {e:?}"))?;
+    let tx = VersionedTransaction::try_new(VersionedMessage::V1(message), &[writer])
+        .map_err(|e| format!("sign v1 progress: {e}"))?;
+    let wire = wincode::serialize(&tx).map_err(|e| format!("encode v1 progress: {e}"))?;
+    if wire.len() > SOLANA_V1_TX_MAX_BYTES { return Err("oversize verifier step".into()); }
+    Ok(wire)
+}
+
 /// Only payload writes advance the cursor. A pure grow has a five-byte header.
 fn upload_range(packet: &[Instruction], opcode: u8) -> Result<std::ops::Range<usize>, String> {
     let mut writes = packet.iter()
@@ -2091,15 +2121,10 @@ fn upload_and_freeze_vk_devnet(
             eprintln!("[{label}] VK PDA {vk_pda} frozen in {step} steps!");
             return Ok(vk_pda);
         }
-        rpc.send_and_confirm(
-            &[
-                ix_compute_unit_limit(1_400_000),
-                ix_zk_freeze_vk(verifier, &writer.pubkey(), salt),
-            ],
-            writer,
-            &[writer],
-        )
-        .map_err(|e| format!("freeze_vk {label}: {e}"))?;
+        let freeze = ix_zk_freeze_vk(verifier, &writer.pubkey(), salt);
+        let wire = signed_progress_v1(writer, freeze, get_latest_blockhash(rpc_url)?, step)?;
+        send_raw_wire_and_confirm(rpc_url, &wire)
+            .map_err(|e| format!("freeze_vk {label}: {e}"))?;
     }
     Err(format!("VK {label} did not freeze within 64 steps"))
 }
@@ -2137,7 +2162,7 @@ fn stage_and_crank_proof_devnet(
             return Ok(stage_pda);
         }
         let crank_ix = ix_zk_verify_crank_auto(verifier, vk_pda, &stage_pda, &data);
-        let wire = signed_upload_v1(writer, &[crank_ix], get_latest_blockhash(rpc_url)?)?;
+        let wire = signed_progress_v1(writer, crank_ix, get_latest_blockhash(rpc_url)?, crank)?;
         send_raw_wire_and_confirm(rpc_url, &wire)
             .map_err(|e| format!("verify_crank {label} #{crank}: {e}"))?;
         if (crank + 1) % 25 == 0 {
@@ -8765,6 +8790,29 @@ mod tests {
             resume_vk_upload(&mut resumed, written);
             assert!(resumed.iter().flatten().all(|ix| ix.data[0] != ZK_OP_INIT_VK));
             check(&resumed, ZK_OP_WRITE_VK, written);
+        }
+    }
+
+    #[test]
+    fn v1_upload_distinct_steps_under_one_blockhash() {
+        let writer = Keypair::new();
+        let verifier = Address::new_from_array([31; 32]);
+        let vk = Address::new_from_array([32; 32]);
+        let stage = Address::new_from_array([33; 32]);
+        let crank = ix_zk_verify_crank_auto(&verifier, &vk, &stage, &[0; 168]);
+        let freeze = ix_zk_freeze_vk(&verifier, &writer.pubkey(), &[34; 32]);
+        for ix in [crank, freeze] {
+            let hash = Hash::default();
+            let original = signed_upload_v1(&writer, &[ix.clone()], hash.clone()).unwrap();
+            let mut seen = BTreeSet::new();
+            for sequence in 0..800 {
+                let wire = signed_progress_v1(&writer, ix.clone(), hash.clone(), sequence).unwrap();
+                assert_eq!(wire.len(), original.len());
+                let tx: VersionedTransaction = wincode::deserialize(&wire).unwrap();
+                assert_eq!(tx.verify_with_results(), vec![true]);
+                assert!(seen.insert(tx.signatures[0].to_string()));
+                assert_eq!(wire, signed_progress_v1(&writer, ix.clone(), hash.clone(), sequence).unwrap());
+            }
         }
     }
 
