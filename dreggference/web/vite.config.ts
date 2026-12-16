@@ -8,6 +8,23 @@ const crossOriginIsolation = {
 };
 
 export default defineConfig({
+  plugins: [{
+    name: "pin-vault-modules",
+    apply: "build",
+    async load(id) {
+      if (!id.endsWith("/src/vault-urls.ts")) return;
+      // Older open tabs still need the public filenames. Load new modules
+      // by content hash so a rollout cannot pair new JS with cached WASM.
+      const bindings = [];
+      for (const [key, name] of [["inlineVault", "dreggfi_vault.wasm"], ["threadedVault", "dreggfi_vault_mt.wasm"]] as const) {
+        this.addWatchFile("public/" + name);
+        const source = await this.fs.readFile("public/" + name);
+        const ref = this.emitFile({ type: "asset", name, source });
+        bindings.push(`export const ${key} = import.meta.ROLLUP_FILE_URL_${ref};`);
+      }
+      return bindings.join("\n");
+    },
+  }],
   server: {
     host: "127.0.0.1",
     port: 5173,

@@ -1,17 +1,21 @@
-// From web/, run node scripts/fresh-payment-check.mjs [packed-workbench.html] with Playwright available.
+// From web/, run node scripts/fresh-payment-check.mjs [packed-workbench.html | - dist].
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { keccak_256 } from "@noble/hashes/sha3.js";
-import { createServer } from "vite";
+import { createServer, preview } from "vite";
+import { resolve } from "node:path";
 
 const { chromium } = createRequire(import.meta.url)("playwright");
-const file = process.argv[2];
+const [, , arg, dir] = process.argv;
+const file = arg === "-" ? undefined : arg;
 const hash = bytes => Buffer.from(keccak_256(bytes)).toString("hex");
 let browser, server;
 try {
-  if (!file) {
+  if (dir) {
+    server = await preview({ preview: { host: "127.0.0.1", port: 0 }, build: { outDir: resolve(dir) } });
+  } else if (!file) {
     server = await createServer({ server: { host: "127.0.0.1", strictPort: false, hmr: false } });
     await server.listen();
   }
@@ -26,7 +30,13 @@ try {
   await page.route("**/*", route => {
     const request = route.request();
     const asset = new URL(request.url());
-    if (asset.pathname === "/dreggfi_vault.wasm") loads++;
+    if (asset.pathname === "/dreggfi_vault.wasm") {
+      // An old open tab may still need this URL. New builds must use
+      // their pinned copy even if the legacy URL has an incompatible ABI.
+      if (dir) return route.abort();
+      loads++;
+    }
+    if (dir && /^\/assets\/dreggfi_vault-[\w-]+\.wasm$/.test(asset.pathname)) loads++;
     if (request.method() === "GET" && (["data:", "blob:"].includes(asset.protocol)
       || (file ? asset.protocol === "file:" && asset.pathname === url.pathname : asset.origin === url.origin)))
       return route.continue();
@@ -99,8 +109,8 @@ try {
   await generate(95, "ok", true);
   await generate(100, "ok", true);
   await form.locator("select").selectOption("send");
-  if (!file) {
-    assert.equal(loads, 4);
+  if (!file) assert.equal(loads, 4);
+  if (!file && !dir) {
     // Spoil the returned digest after WASM's own verification. The UI must withhold both files.
     await page.evaluate(async () => {
       const { VaultWasm } = await import("/src/vault.ts");

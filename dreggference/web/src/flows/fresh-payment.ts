@@ -1,6 +1,7 @@
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToBase64, bytesToHex, concatBytes, randomBytes, textBytes } from "../encoding";
 import type { EvmJoinSplit, EvmNote, VaultWasm } from "../vault";
+import { inlineVault } from "../vault-urls";
 
 const balance = 100n;
 const fields = [
@@ -22,7 +23,7 @@ function vaultUrl() {
   const packed = window.DREGG_FILES?.[name];
   if (packed) return new URL("data:application/wasm;base64," + packed);
   if (location.protocol === "file:") throw Error("This file does not include the browser vault.");
-  return new URL("/" + name, document.baseURI);
+  return new URL(inlineVault, document.baseURI);
 }
 
 async function freshOwner(vault: VaultWasm) {
