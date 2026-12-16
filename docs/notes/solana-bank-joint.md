@@ -81,6 +81,19 @@ the exact number of internal hash calls. A literal loop at that rate
 is an unattractive starting point. Price a specialized opening backend
 with the same authenticated claims before adding another recursive layer.
 
+The same external-call loop measured 28,828 and 185,408 gas for one and
+65 calls to a native Keccak control, or 2,447 gas per extra call. It uses
+two domain-separated KECCAK256 evaluations to produce 48 bytes from the
+same children and address fields. It changes both framing and digest.
+Neither benchmark is on the funded BankGate route. Agave account hashing
+there still requires BLAKE3. The [joint prover](../../panzk/research/bank/src/proof.rs)
+uses the generic binary transcript and [addressed TurboSHAKE tree](../../dsig-v2/crates/dsig-binfield/src/merkle.rs).
+The [row-specific Keccak tree](../../dsig-v2/crates/dsig-binfield/src/row_tree.rs)
+and EVM transcript are precedents. Switching the transcript alone would
+leave the generic PCS tree unchanged. A new backend needs newly produced
+proofs, a distinct domain, matched prover and verifier, and its own
+security analysis.
+
 The direct [ImageBook](../../dreggference/scripts/bank_gate/ImageBook.sol)
 can also benefit. Its optional [constant generator](../../dreggference/scripts/bank_gate/zero_book.rs)
 precomputes 21 aligned zero spans in the direct gate's smaller tiling.
