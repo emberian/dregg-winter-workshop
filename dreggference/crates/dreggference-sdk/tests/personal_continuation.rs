@@ -41,8 +41,8 @@ impl FloorChecker for Closed {
         false
     }
 }
-fn home(p: &Policy) -> Lair<MacKeyring, Closed> {
-    let meta = MetaState {
+fn meta() -> MetaState {
+    MetaState {
         vk: table_digest(&[]),
         floor_spec: [0; 50],
         controller: 1,
@@ -54,11 +54,13 @@ fn home(p: &Policy) -> Lair<MacKeyring, Closed> {
         layout_epoch: 0,
         ratchet_min_drop: None,
         current_measure: 0,
-    };
+    }
+}
+fn home(p: &Policy) -> Lair<MacKeyring, Closed> {
     let b = BushelHost::new(
         MacKeyring::new(),
         Closed,
-        meta,
+        meta(),
         AnchorView {
             root_era: p.start,
             now_era: p.start,
@@ -698,6 +700,7 @@ fn exercise(root: &Path, refund_only: bool) {
     let solver = Keypair::new();
     assert!(vm.get_account(&solver.pubkey()).is_none());
     let pin = p.find(&store, home(&p), &approved).unwrap();
+    personal_finish::provision(root, &p, pin);
     save(&root.join("guard"), &[pin.funding, pin.admission].concat());
     for name in ["actual", "other"] {
         assert!(Command::new("python3")
@@ -1019,6 +1022,7 @@ fn cold_check(root: &Path, p: &Policy, pin: Pin, terminal: &[u8]) {
             "service"
                 | "service-head"
                 | "finish"
+                | "holder"
                 | "finish-holder"
                 | "finish-head"
                 | "finish-head-revoked"

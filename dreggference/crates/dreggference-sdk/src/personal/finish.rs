@@ -159,7 +159,8 @@ impl<'a> FinishGate<'a> {
         publish: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         let lock = File::open(self.dir).map_err(|e| e.to_string())?;
-        lock.lock().map_err(|e| e.to_string())?;
+        lock.try_lock()
+            .map_err(|e| format!("authority update not committed: {e}"))?;
         publish()
     }
 
@@ -175,14 +176,17 @@ impl<'a> FinishGate<'a> {
         mandate: &Signature,
         reply: &Signature,
     ) -> Result<Id, String> {
+        let lease = File::open(self.dir).map_err(|e| e.to_string())?;
+        lease
+            .try_lock_shared()
+            .map_err(|e| format!("grant authority unavailable: {e}"))?;
         let (approved, draft) = self
             .policy
             .finish_binding(self.dir, pin)
             .map_err(|e| e.to_string())?;
         // The holder neither supplies the clock nor chooses the table
         // revision. Keep a shared lease until immutable publication.
-        let lease = File::open(self.dir).map_err(|e| e.to_string())?;
-        lease.lock_shared().map_err(|e| e.to_string())?;
+
         let (now, head) = (self.authority)()?;
         if head != grants.caps().table_root() {
             return Err("stale grant table".into());
