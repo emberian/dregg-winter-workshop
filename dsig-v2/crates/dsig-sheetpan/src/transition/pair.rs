@@ -34,15 +34,13 @@ impl CoProver for Binary<'_> {
             table.words,
             &self.boundary,
             t,
-            |i, words, t, w| {
+            std::array::from_fn(|i| {
                 let view = &self.views[i];
-                let layout = &view.vk.layout;
-                view.unified(&[])
-                    .prove_prefix(&Bits { layout, words }, t, w)
-                    .map_err(reason)
-            },
+                (view.unified(&[]), &view.vk.layout)
+            }),
             |t| self.mix(t),
-        )?;
+        )
+        .map_err(reason)?;
         t.absorb_ext(LABEL_UNI_VAL, &[value]);
         proofs[0].inner = rounds;
         proofs[0].table_val = value;

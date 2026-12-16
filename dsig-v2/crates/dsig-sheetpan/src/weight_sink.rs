@@ -64,6 +64,19 @@ impl<'a> Cross<'a> {
             entries: vec![BinExt::ZERO; 4096],
         }
     }
+    /// Entry (i,j) sums W[h,i] M[h,j] over word addresses h. The view
+    /// selector is part of h, so mixing the two matrices is linear.
+    /// Future equality additions must see the entire concatenated table.
+    pub fn join(mut self, right: Self, words: &'a [u64], scale: BinExt) -> Self {
+        let (lo, hi) = words.split_at(words.len() / 2);
+        assert!(std::ptr::eq(self.words, lo) && std::ptr::eq(right.words, hi));
+        for (x, y) in self.entries.iter_mut().zip(right.entries) {
+            *x ^= scale * y;
+        }
+        self.words = words;
+        self
+    }
+
     pub fn rounds(
         mut self,
         label: &[u8],
@@ -130,22 +143,36 @@ impl WeightSink for Cross<'_> {
         }
     }
 }
-pub(crate) struct Bound {
-    low: Vec<BinExt>,
+/// Project directly into a caller-owned slice, one coefficient per word.
+/// A view multiplier can be absorbed into the 64 low weights once.
+pub(crate) struct Bound<'a> {
+    low: &'a [BinExt],
+    scale: BinExt,
     eq: Vec<BinExt>,
-    pub weights: Vec<BinExt>,
+    weights: &'a mut [BinExt],
 }
-impl Bound {
-    pub fn new(low: &[BinExt], words: usize) -> Self {
+impl<'a> Bound<'a> {
+    pub fn new(low: &'a [BinExt], weights: &'a mut [BinExt]) -> Self {
+        Self::scaled(low, weights, BinExt::ONE)
+    }
+
+    pub fn scaled(low: &'a [BinExt], weights: &'a mut [BinExt], scale: BinExt) -> Self {
         assert_eq!(low.len(), 6);
+        let mut eq = eq_table(low);
+        if scale != BinExt::ONE {
+            for v in &mut eq {
+                *v *= scale;
+            }
+        }
         Self {
-            low: low.to_vec(),
-            eq: eq_table(low),
-            weights: vec![BinExt::ZERO; words],
+            low,
+            scale,
+            eq,
+            weights,
         }
     }
 }
-impl WeightSink for Bound {
+impl WeightSink for Bound<'_> {
     fn len(&self) -> usize {
         self.weights.len() * 64
     }
@@ -157,9 +184,9 @@ impl WeightSink for Bound {
     fn add_eq(&mut self, z: &[BinExt], scale: BinExt) {
         assert_eq!(self.len(), 1 << z.len());
         crate::unified::add_prior_claim(
-            &mut self.weights,
+            self.weights,
             &z[6..],
-            scale * eq_eval(&self.low, &z[..6]),
+            self.scale * scale * eq_eval(self.low, &z[..6]),
         );
     }
 }
@@ -224,9 +251,10 @@ mod tests {
             }
             let mut a = BinTranscript::new(b"sink-inner");
             let mut b = a.clone();
-            let expected = crate::unified::prove_quad_bits_par(dense, &words, b"inner", &mut a);
+            let expected = crate::structured::prove_quad_bits(dense, &words, b"inner", &mut a);
             let (rounds, point) = cross.rounds(b"inner", &mut b);
-            let mut bound = Bound::new(&point, words.len());
+            let mut weights = vec![BinExt::ZERO; words.len()];
+            let mut bound = Bound::new(&point, &mut weights);
             for i in 0..1 << vars {
                 if i % 3 == 0 {
                     bound.add(i, random[i % 20]);
@@ -238,7 +266,7 @@ mod tests {
             for z in &points {
                 bound.add_eq(z, random[0]);
             }
-            let actual = finish(bound.weights, &words, b"inner", &mut b, rounds, point);
+            let actual = finish(weights, &words, b"inner", &mut b, rounds, point);
             assert_eq!(actual, expected);
             assert_eq!(a.challenge_ext(), b.challenge_ext());
         }
