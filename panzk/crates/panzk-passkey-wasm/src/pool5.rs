@@ -47,6 +47,9 @@ use panzk_passkey::prf_custody::{
 };
 use zeroize::{Zeroize, Zeroizing};
 
+#[cfg(feature = "evm-proof")]
+mod evm_delivery;
+
 /// Canonical magic header of a structured `DRGPOOL5` discovery memo plaintext inside `DRGDISC1`.
 pub const POOL5_MEMO_MAGIC: &[u8; 8] = b"DRGPM5\x01\0";
 /// Pool-scope-bound magic header (`DRGPM5\x02\0 || pool_scope(32) || note_preimage(135) || leaf_idx(8)`).

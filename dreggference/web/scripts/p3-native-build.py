@@ -1,12 +1,13 @@
 """Build the opt-in single-module P3 wallet without updating the public WASM.
 
-Use a warm cargo build of the existing single-threaded browser wallet. Rustc
+Use a warm cargo build of the matching browser wallet. Rustc
 relinks only its two entry crates, against that build's fingerprint-selected
 dependencies. The direct proof source is compiled into custody. Its interface
 is fn prove(&[u64], &[u8;352], &[u8;32]) -> Result<Vec<u8>, String>.
 """
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -19,6 +20,10 @@ ROOT = WEB.parents[1]
 TARGET = "wasm32-unknown-unknown"
 FLAGS = ["-C", "target-feature=+simd128"]
 WALLET = ROOT / "panzk/crates/panzk-passkey-wasm/src"
+# Pin the release profile independently of future research builds.
+PLONKY3_REV = "0d803737b681774186cd283b1fd2d8e493655c82"
+PLAN_SHA256 = "07340c5a7d93b81857cbd52a6c348c692cebba58ca11f5e59eeca07c8a683e48"
+PROVER = WEB.parent / "scripts/p3_native.rs"
 EXT = (
     "p3_binary_field",
     "p3_binary_pcs",
@@ -58,7 +63,26 @@ def bindings(release, manifest, skip=None):
     return files
 
 
-def warm(release):
+def build_wallet(release):
+    """Collect the current Cargo invocation's rlibs, including fresh cache hits."""
+    result = subprocess.run(
+        ["cargo", "build", "--manifest-path", WEB / "wasm/Cargo.toml", "--target", TARGET,
+         "--release", "--locked", "--message-format=json-render-diagnostics"],
+        cwd=ROOT,
+        check=True,
+        env=dict(os.environ, RUSTFLAGS=" ".join(FLAGS), CARGO_TARGET_DIR=str(release.parents[1])),
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    return {
+        Path(path).resolve()
+        for line in result.stdout.splitlines()
+        for path in json.loads(line).get("filenames", [])
+        if path.endswith(".rlib")
+    }
+
+
+def warm(release, current=None):
     choices = (release / ".fingerprint").glob(
         "dreggfi-web-vault-*/lib-dreggfi_web_vault.json"
     )
@@ -71,11 +95,15 @@ def warm(release):
                 if d[1] == "panzk_passkey_wasm"
             ]
             wallet = bindings(release, marker(release, "panzk_passkey_wasm", ref))
+            if current is not None:
+                selected = {p.resolve() for p in (*web.values(), *wallet.values())}
+                if not selected.issubset(current):
+                    continue
             return web, wallet
         except ValueError:
             continue
     raise RuntimeError(
-        f"No complete warm single-threaded wallet release found under {release}"
+        f"No complete warm wallet release found under {release}"
     )
 
 
@@ -93,6 +121,7 @@ def compile_module(
     rank_check=False,
     salted=False,
     stream_salts=False,
+    with_standard_abi=False,
 ):
     opts = [
         "rustc",
@@ -103,6 +132,10 @@ def compile_module(
         kind,
         "--crate-name",
         name,
+        # Temporary source paths appear in Rust panic strings. Avoid changing
+        # the public module hash on every build against the same dependencies.
+        "--remap-path-prefix",
+        f"{src.parent}=dreggfi/direct",
         "-C",
         "panic=abort",
         "-C",
@@ -115,6 +148,8 @@ def compile_module(
         "-o",
         artifact,
     ]
+    if with_standard_abi:
+        opts += ["--cfg", 'feature="evm-row-lab"']
     if salted:
         opts += ["--cfg", "p3_salted"]
     if stream_salts and "p3_binary_dft" in libs:
@@ -153,8 +188,9 @@ def build(
     rank_check=False,
     salted=False,
     stream_salts=False,
+    with_standard_abi=False,
 ):
-    web, wallet = warm(release)
+    web, wallet = warm(release, build_wallet(release) if with_standard_abi else None)
     extras = ("p3_binary_dft",) if stream_salts and (p3_deps.parents[2] / "cosets").is_file() else ()
     for name in EXT + extras + (("p3_merkle_tree",) if salted else ()):
         candidates = list(p3_deps.glob(f"lib{name}-*.rlib"))
@@ -177,29 +213,29 @@ def build(
     src = src.replace(
         "pub mod chan;", f'#[path = "{WALLET / "chan.rs"}"] pub mod chan;'
     )
+    src = src.replace("../../../../dreggference/", f"{ROOT}/dreggference/")
     src += f'\n#[allow(dead_code)] #[path = "{prover}"] mod p3_native;\n'
-    codec = WEB.parent / "crates/dreggference-sdk/src/uniform_memo.rs"
-    src += f'#[path = "{codec}"] pub mod uniform_memo;\n'
     src += "pub fn direct_payment_key() -> [u8;32] { p3_native::program() }\n"
     generated.write_text(src)
     body = (WALLET / "pool5.rs").read_text()
-    # The isolated EVM build has no registered PayWord funding entry.
-    # A concurrent PayWord SDK change can require newer wire dependencies
-    # than the already-built browser. Exclude the unrelated constructor
-    # in the temporary copy only, keeping the shared wallet untouched.
     body = body.replace(
-        "    pub fn fund_registered_payword_channel(",
-        '    #[cfg(feature = "payword")]\n    pub fn fund_registered_payword_channel(',
+        "mod evm_delivery;",
+        f'#[path = "{WALLET / "pool5/evm_delivery.rs"}"] mod evm_delivery;',
     )
-    begin = body.index("    /// Fill both input credentials inside the vault")
-    end = body.index("    /// Shielded `receive_precommit`", begin)
-    body = body[:begin] + body[end:]
+    if not with_standard_abi:
+        # The isolated EVM experiment can use an older wire without PayWord.
+        body = body.replace(
+            "    pub fn fund_registered_payword_channel(",
+            '    #[cfg(feature = "payword")]\n    pub fn fund_registered_payword_channel(',
+        )
+        begin = body.index("    /// Fill both input credentials inside the vault")
+        end = body.index("    /// Shielded `receive_precommit`", begin)
+        body = body[:begin] + body[end:]
     body = body.replace(
         'include_bytes!("../../../../dreggference/',
         f'include_bytes!("{ROOT}/dreggference/',
     )
     body += f'\ninclude!("{HERE / "p3-native-custody.rs"}");\n'
-    body += f'\ninclude!("{HERE / "p3-native-delivery.rs"}");\n'
     (folder / "pool5.rs").write_text(body)
     rlib = folder / "libpanzk_direct_wallet.rlib"
     compile_module(
@@ -215,13 +251,20 @@ def build(
         rank_check=rank_check,
         salted=salted,
         stream_salts=stream_salts,
+        with_standard_abi=with_standard_abi,
     )
 
     glue = (WEB / "wasm/src/lib.rs").read_text()
     glue = glue.replace("../../../../panzk/", f"{ROOT}/panzk/")
-    glue = (
-        glue[: glue.index('pub unsafe extern "C" fn dw_evm_prove(')]
-        + """
+    if not with_standard_abi:
+        glue = glue.replace("mod payment;", "")
+        prove = glue.index('pub unsafe extern "C" fn dw_evm_prove(')
+        glue = glue[:glue.rindex("/// # Safety", 0, prove)]
+    for name in ("evm_delivery", "payment"):
+        path = WEB / f"wasm/src/{name}.rs"
+        glue = glue.replace(f"mod {name};", f'#[path = "{path}"] mod {name};')
+    glue += """
+#[unsafe(no_mangle)]
 pub extern "C" fn dw_evm_program_key() -> i32 {
     replace_result(panzk_passkey_wasm::direct_payment_key().to_vec());
     0
@@ -238,9 +281,7 @@ pub unsafe extern "C" fn dw_evm_prove_direct(ptr: *const u8, len: usize) -> i32 
     })
 }
 """
-    )
     entry = folder / "direct.rs"
-    glue += f'\ninclude!("{HERE / "p3-native-delivery-abi.rs"}");\n'
     entry.write_text(glue)
     web["panzk_passkey_wasm"] = rlib
     wasm = folder / "direct.wasm"
@@ -257,6 +298,7 @@ pub unsafe extern "C" fn dw_evm_prove_direct(ptr: *const u8, len: usize) -> i32 
         rank_check=rank_check,
         salted=salted,
         stream_salts=stream_salts,
+        with_standard_abi=with_standard_abi,
     )
     with out.open("xb") as output:
         output.write(wasm.read_bytes())
@@ -267,7 +309,9 @@ if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--wallet-target", type=Path, default=ROOT / "target")
     cli.add_argument("--p3-target", type=Path, required=True)
-    cli.add_argument("--prover", type=Path, default=WEB.parent / "scripts/p3_native.rs")
+    cli.add_argument("--prover", type=Path, default=PROVER)
+    cli.add_argument("--with-standard-abi", action="store_true",
+                     help="Keep the full wallet ABI alongside the screened S03 rate-8 prover")
     cli.add_argument("--rate", type=int, choices=(5, 8), default=5)
     cli.add_argument(
         "--folded", action="store_true", help="Include the folded terminal check"
@@ -293,6 +337,15 @@ if __name__ == "__main__":
         cli.error("--stream-salts requires --salted")
     if args.plan is None:
         cli.error("supply --plan or P3_NATIVE_PLAN, generated by p3_native_trace.py")
+    if args.with_standard_abi:
+        marker_file = args.p3_target / "cosets"
+        if not (args.salted and args.stream_salts and args.rank_check and args.rate == 8
+                and marker_file.is_file()):
+            cli.error("--with-standard-abi requires cosets, --rate 8 --folded --salted --stream-salts --rank-check")
+        if marker_file.read_text().strip() != PLONKY3_REV:
+            cli.error("use the pinned Plonky3 coset dependencies for the standard wallet")
+        if args.prover.resolve() != PROVER or hashlib.sha256(args.plan.read_bytes()).hexdigest() != PLAN_SHA256:
+            cli.error("use the pinned Pool5 circuit plan and prover for the standard wallet")
     if args.out.exists():
         cli.error("choose a fresh --out file")
     with tempfile.TemporaryDirectory(dir=args.out.resolve().parent) as tmp:
@@ -308,4 +361,5 @@ if __name__ == "__main__":
             args.rank_check,
             args.salted,
             args.stream_salts,
+            args.with_standard_abi,
         )

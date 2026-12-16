@@ -44,6 +44,11 @@
 pub mod chan;
 pub mod pool5;
 
+// Compile the SDK's exact wire codec without its host RPC dependencies.
+#[cfg(feature = "evm-proof")]
+#[path = "../../../../dreggference/crates/dreggference-sdk/src/uniform_memo.rs"]
+pub mod uniform_memo;
+
 // Host supplies all randomness (`rng_seed`, `seed`, nonces) from `crypto.getRandomValues`; fail
 // closed if any transitive dependency tries to draw ambient OS randomness on `wasm32`.
 #[cfg(target_arch = "wasm32")]

@@ -1,5 +1,6 @@
-// Only included in the isolated DirectP3Lab wallet. The SDK codec and
-// custody routines are shared with the host implementation.
+//! EVM delivery and spend discovery run inside the same custody vault as proving.
+use super::{WasmPool5Vault, Zeroizing, pool5_nullifier};
+
 impl WasmPool5Vault {
     pub fn discover_evm_notes(
         &self,
@@ -28,9 +29,7 @@ impl WasmPool5Vault {
         }
         Ok(notes)
     }
-}
 
-impl WasmPool5Vault {
     // Applied locally to an already discovered note. The caller supplies
     // the whole public spent set, never a wallet-specific RPC query.
     pub fn evm_note_spent(
