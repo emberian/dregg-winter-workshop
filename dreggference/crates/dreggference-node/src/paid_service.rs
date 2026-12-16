@@ -5,6 +5,8 @@ pub mod checkpoint;
 mod client;
 mod collection;
 mod job;
+pub mod purchase;
+pub mod session;
 pub use job::SettlementPackage;
 mod worker;
 use crate::bonsai_engine::{

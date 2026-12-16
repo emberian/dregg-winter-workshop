@@ -25,6 +25,8 @@ pub struct PaidWorker<'a> {
     index: u64,
     observed_slot: u64,
     job: Option<Job<'a>>,
+    serving_key: Option<crate::receipt_pq::ReceiptPqKey>,
+    session_lease: [u8; 32],
 }
 
 impl PaidWorker<'static> {
@@ -41,6 +43,25 @@ impl PaidWorker<'static> {
 }
 
 impl<'a> PaidWorker<'a> {
+    /// Install the operator identity owned by this serving actor. A worker
+    /// without this key cannot execute an authenticated purchase.
+    pub fn with_session_key(mut self, key: crate::receipt_pq::ReceiptPqKey) -> Self {
+        self.serving_key = Some(key);
+        self
+    }
+
+    pub fn authenticate_session(
+        &self,
+        challenge: &super::session::SessionChallenge,
+    ) -> Result<super::session::SessionResponse, String> {
+        challenge.answer_for_worker(
+            self.serving_key
+                .as_ref()
+                .ok_or("worker has no operator identity")?,
+            self.session_lease,
+        )
+    }
+
     fn admit(
         lease: &LiveLease,
         worker: [u8; 32],
@@ -66,6 +87,8 @@ impl<'a> PaidWorker<'a> {
             index: lease.index,
             observed_slot: lease.observed_slot,
             job: None,
+            serving_key: None,
+            session_lease: super::session::lease_binding(lease),
         })
     }
 
