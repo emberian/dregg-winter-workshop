@@ -1,0 +1,67 @@
+{
+  "ordinary/packets/credit": {
+    "sha256": "2cb2ebd160e9b172143e6e825c398bc78a9276d7ac1cffb668fe16a362e2d7ca",
+    "proof": 341308,
+    "manifest": 12410,
+    "simd": 4432,
+    "wiring": 2176,
+    "opening": 332640,
+    "fibers": 140744,
+    "path_and_canopy": 163920,
+    "floor": 14124840,
+    "headroom_at_floor": 8462304,
+    "headroom_at_osaka_cap": 11114680
+  },
+  "ordinary/packets/expire": {
+    "sha256": "1a1e5f3822770097529302cbf1e41b7938c3f5ad527b0a21da7cf86d654840d8",
+    "proof": 348020,
+    "manifest": 13157,
+    "simd": 4432,
+    "wiring": 2176,
+    "opening": 339352,
+    "fibers": 141024,
+    "path_and_canopy": 170352,
+    "floor": 14420620,
+    "headroom_at_floor": 8639772,
+    "headroom_at_osaka_cap": 10996368
+  },
+  "certificate": {
+    "sha256": "6895aaf9e487e171bd5f76ace90b9e635ddc9b8ef33a55b12c1d49263c8d92d3",
+    "proof": 343628,
+    "manifest": 1028,
+    "simd": 4432,
+    "wiring": 2176,
+    "opening": 337008,
+    "fibers": 140744,
+    "path_and_canopy": 168288,
+    "floor": 13759510,
+    "headroom_at_floor": 8243106,
+    "headroom_at_osaka_cap": 11260812
+  },
+  "credit": {
+    "sha256": "905809a722cf49251ae81b043a74696a2fd1ad578a01f4bffc8df0f7fbb05dc8",
+    "proof": 251548,
+    "manifest": 15912,
+    "simd": 4192,
+    "wiring": 2016,
+    "opening": 243280,
+    "fibers": 92304,
+    "path_and_canopy": 103152,
+    "floor": 10684330,
+    "headroom_at_floor": 6397998,
+    "headroom_at_osaka_cap": 12490884
+  },
+  "expire": {
+    "sha256": "1c745431375d3dc47e400066056c3c13575aaf3fd398e999cee38f6b5ab7cfd4",
+    "proof": 294836,
+    "manifest": 16659,
+    "simd": 4312,
+    "wiring": 2096,
+    "opening": 286368,
+    "fibers": 135584,
+    "path_and_canopy": 102720,
+    "floor": 12440330,
+    "headroom_at_floor": 7451598,
+    "headroom_at_osaka_cap": 11788484
+  }
+}

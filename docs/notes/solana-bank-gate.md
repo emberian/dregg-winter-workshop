@@ -152,3 +152,49 @@ bash dreggference/scripts/bank_gate/check.sh
 
 For the path replay alone run
 `python3 -B dreggference/scripts/bank_gate/replay.py --path`.
+
+## How much room is there for a PanZK verifier?
+
+The two Run10 banks took 56,544,541 gas to admit using the code-path
+route, excluding deployment, funding and order-specific settlement.
+The matching [fragment proofs](panzk-fragments.md) and
+[reusable subtree proofs](panzk-reuse.md) already check the expensive
+BLAKE3 compression, wiring and accumulation in a native reader.
+They leave certificate, footer, interpretation and publication obligations
+to their consumer. The existing EVM WPRG verifier accepts another protocol.
+
+The [meter](../../dreggference/scripts/bank_gate/price_packets.py) loaded
+the actual Run10 packets and sent each raw proof concatenated with its
+verbatim JSON metadata to a no-code account on private Osaka. Five
+transactions individually matched the data floor. These are neither
+verifier measurements nor universal bounds for a different encoding.
+
+| Packet | Proof B | Opening B | Metadata B | Gas floor | Execution at same bill |
+|---|---:|---:|---:|---:|---:|
+| Ordinary credit | 341,308 | 332,640 | 12,410 | 14,124,840 | 8,462,304 |
+| Ordinary expiry pair | 348,020 | 339,352 | 13,157 | 14,420,620 | 8,639,772 |
+| Shared subtrees | 343,628 | 337,008 | 1,028 | 13,759,510 | 8,243,106 |
+| Credit importing subtrees | 251,548 | 243,280 | 15,912 | 10,684,330 | 6,397,998 |
+| Expiry pair importing subtrees | 294,836 | 286,368 | 16,659 | 12,440,330 | 7,451,598 |
+
+For the measured plain calls, let T be the number of zero bytes plus
+four times the number of nonzero bytes. The floor is 21,000 + 10T.
+Intrinsic gas is 21,000 + 4T. A single call can spend up to 6T on
+execution within the floor. A real verifier needs framing and may require
+multiple calls. The [measurements](../../dreggference/scripts/bank_gate/measured/transport.json)
+include hashes, individual frame lengths and headroom under the Osaka cap.
+
+The two ordinary receipts cost 28,545,460 gas to carry. Importing a
+previously checked certificate lowers that to 23,124,660. Charging the
+certificate to these two banks brings the total to 36,884,170. Use the
+ordinary pair as the first cold control. Rerun from the workshop root
+with `python3 -B dreggference/scripts/bank_gate/price_packets.py DIR`
+where DIR is the output of `reuse_demo.py produce` and contains the
+ordinary packets as well as the shared certificate and two importers.
+
+A useful first target is a single bank statement covering two independently
+requested endpoints. Test sharing the opening while retaining each order's
+ability to settle alone. Verify the exact same roots and old/new vectors,
+and reject a proof under a different deployment, cut, request or anchor.
+Keep native BLS and footer checks in the EVM comparison. A prover which
+only binds a host-supplied verdict would not meet this target.
