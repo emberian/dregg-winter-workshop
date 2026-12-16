@@ -269,3 +269,93 @@ theorem eligible_race (s0 : Live p s) (ok : Valid p s r) :
 #print axioms resume_correct
 #print axioms recovered_answer
 end PublicAgent
+
+/-! A ready reply may be read before an earlier request commits.
+Fix the unique observation history for the chosen program and signed inputs.
+A release needs both an eligible slot and the relevant authenticated bank.
+This model concerns logical availability, not exactly-once network delivery. -/
+namespace PublicAgent.Delayed
+
+structure Knowledge where
+  slot : Nat
+  admitted : Nat → Prop
+
+structure Schedule where
+  atSlot : Nat → Nat
+  bank : Nat → Nat
+
+def Ready (q : Schedule) (k : Knowledge) (i : Nat) : Prop :=
+  q.atSlot i ≤ k.slot ∧ k.admitted (q.bank i)
+
+def Grows (k l : Knowledge) : Prop :=
+  k.slot ≤ l.slot ∧ ∀ b, k.admitted b → l.admitted b
+
+def Emitted (q : Schedule) (k l : Knowledge) (i : Nat) : Prop :=
+  ¬ Ready q k i ∧ Ready q l i
+
+def Prefix (q : Schedule) (k : Knowledge) (n : Nat) : Prop :=
+  ∀ i, i < n → Ready q k i
+
+theorem ready_grows {q : Schedule} {k l : Knowledge} {i : Nat}
+    (g : Grows k l) (a : Ready q k i) : Ready q l i :=
+  ⟨Nat.le_trans a.1 g.1, g.2 _ a.2⟩
+
+theorem prefix_grows {q : Schedule} {k l : Knowledge} {n : Nat}
+    (g : Grows k l) (a : Prefix q k n) : Prefix q l n :=
+  fun i hi => ready_grows g (a i hi)
+
+theorem no_second_emit {q : Schedule} {a b c d : Knowledge} {i : Nat}
+    (first : Emitted q a b i) (g : Grows b c) : ¬ Emitted q c d i :=
+  fun later => later.1 (ready_grows g first.2)
+
+theorem partition_delivery {q : Schedule} {a b c : Knowledge} {i : Nat}
+    (ab : Grows a b) (bc : Grows b c) :
+    Emitted q a c i ↔ Emitted q a b i ∨ Emitted q b c i := by
+  constructor
+  · intro h
+    by_cases hb : Ready q b i
+    · exact Or.inl ⟨h.1,hb⟩
+    · exact Or.inr ⟨hb,h.2⟩
+  · rintro (h|h)
+    · exact ⟨h.1,ready_grows bc h.2⟩
+    · exact ⟨fun ha => h.1 (ready_grows ab ha),h.2⟩
+
+def tick (k : Knowledge) : Knowledge := { k with slot := k.slot + 1 }
+def resolve (k : Knowledge) (b : Nat) : Knowledge :=
+  { k with admitted := fun j => j = b ∨ k.admitted j }
+
+theorem tick_monotone (k : Knowledge) : Grows k (tick k) :=
+  ⟨Nat.le_succ _, fun _ h => h⟩
+theorem resolve_monotone (k : Knowledge) (b : Nat) : Grows k (resolve k b) :=
+  ⟨Nat.le_refl _, fun _ h => Or.inr h⟩
+
+theorem tick_resolve (k : Knowledge) (b : Nat) :
+    tick (resolve k b) = resolve (tick k) b := rfl
+
+theorem resolve_commute (k : Knowledge) (a b : Nat) :
+    resolve (resolve k a) b = resolve (resolve k b) a := by
+  unfold resolve
+  congr 1
+  funext j
+  exact propext (or_left_comm)
+
+theorem early_answer_preserved {p : Policy} {s : State} {r : Record}
+    (live : Live p s) (available : Answers p r) (included : r.id < s.revision) :
+    s.history[r.id]? = some r := by
+  obtain ⟨ids,_,len,_,_,_,auth⟩ := live_facts live
+  have valid : r.id < s.history.length := len ▸ included
+  let z := s.history[r.id]
+  have mem : z ∈ s.history := List.getElem_mem valid
+  have same : z.id = r.id := by
+    have h := congrArg (fun l : List Nat => l[r.id]?) ids
+    rw [List.getElem?_map, List.getElem?_eq_getElem valid, List.getElem?_eq_getElem
+      (by simpa using included : r.id < (List.range s.revision).length)] at h
+    simpa [z] using h
+  rw [List.getElem?_eq_getElem valid]
+  exact congrArg some (answer_unique (auth z mem) available same)
+
+#print axioms partition_delivery
+#print axioms no_second_emit
+#print axioms resolve_commute
+#print axioms early_answer_preserved
+end PublicAgent.Delayed

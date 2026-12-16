@@ -125,6 +125,28 @@ def validate_answer(i, answer):
             "wrong question")
 
 
+def drain(state):
+    """Commit the maximal available prefix in pinned request order."""
+    answers = []
+    while (i := state["history"]["count"]) < len(REQUESTS):
+        if REQUESTS[i][0] > state["clock"]["slot"] or str(i) not in state["later"]:
+            break
+        hist = state["history"]
+        kind, value = state["later"].pop(str(i))
+        answer = output(i, kind, value)
+        record = encode(answer)
+        if i == BOOKMARK:
+            state["saved"] = dict(answer=answer, proof=history.new_witness(hist, record))
+        elif i > BOOKMARK:
+            saved = state["saved"]
+            saved["proof"] = history.advance(history.root(hist), i, BOOKMARK, encode(saved["answer"]),
+                                              saved["proof"], [record])
+        state["history"] = history.append(hist, record)
+        state["fills" if kind == "fill" else "expiries"] += 1
+        answers.append(answer)
+    return answers
+
+
 def advance(raw, pin, packet, cert, *, reader=None, policy="public"):
     """Derive one successor from the checked predecessor. No persistence."""
     require(policy in ("public", "omitted"), "unknown evidence policy")
@@ -146,22 +168,8 @@ def advance(raw, pin, packet, cert, *, reader=None, policy="public"):
 
     state["clock"] = clock
     state["headers"] = history.append(state["headers"], encode([SCOPE, signal]))
-    answers = []
-    for i, name, field in due:
-        hist = state["history"]
-        require(hist["count"] == i and str(i) in later, "unavailable projection")
-        kind, value = later.pop(str(i))
-        answer = output(i, kind, value)
-        record = encode(answer)
-        if i == BOOKMARK:
-            state["saved"] = dict(answer=answer, proof=history.new_witness(hist, record))
-        elif i > BOOKMARK:
-            saved = state["saved"]
-            saved["proof"] = history.advance(history.root(hist), i, BOOKMARK, encode(saved["answer"]),
-                                              saved["proof"], [record])
-        state["history"] = history.append(hist, record)
-        state["fills" if kind == "fill" else "expiries"] += 1
-        answers.append(answer)
+    answers = drain(state)
+    require(len(answers) == len(due), "unavailable projection")
     candidate = encode(state)
     # Check the next reader's invariants before offering or publishing
     # anything. This structural check carries no authority of its own.

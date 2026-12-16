@@ -110,7 +110,19 @@ def read(path: Path, scope: str) -> tuple[int, str, bytes]:
         return _current(db, scope)[:3]
 
 
-def publish(path: Path, scope: str, revision: int, expected: str, next_state: bytes) -> str:
+def replies(path: Path, scope: str, pin: str) -> dict[int,bytes]:
+    """Public archive, independent of compact-state liveness. Validate before use."""
+    with _store(path,scope) as db:
+        db.execute("BEGIN")
+        if _current(db,scope)[1] != pin:
+            raise ValueError("stale archive read")
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='replies'").fetchone():
+            return {}
+        return dict(db.execute("SELECT id,record FROM replies WHERE scope=? ORDER BY id",(scope,)))
+
+
+def publish(path: Path, scope: str, revision: int, expected: str, next_state: bytes,
+            *, replies_by_id: dict[int,bytes] | None = None) -> str:
     """Compare and advance. On uncertain I/O, retry exactly or read the live head."""
     if type(revision) is not int or not 0 <= revision < 2**64:
         raise ValueError("invalid publication revision")
@@ -118,11 +130,22 @@ def publish(path: Path, scope: str, revision: int, expected: str, next_state: by
     with _store(path, scope, write=True) as db:
         live, head, state, prior, origin = _current(db, scope)
         if live == revision + 1 and prior == expected and state == next_state:
+            for i,record in (replies_by_id or {}).items():
+                if db.execute("SELECT record FROM replies WHERE scope=? AND id=?", (scope,i)).fetchone() != (record,):
+                    raise ValueError("inconsistent reply on retry")
             return "retry"
         if (live, head) != (revision, expected):
             return "conflict"
         if live == 2**64 - 1:
             raise OverflowError("publication revision exhausted")
+        if replies_by_id:
+            # The application chooses the logical IDs. Any collision aborts
+            # both the state advance and all sibling inserts.
+            db.execute("""CREATE TABLE IF NOT EXISTS replies(
+                scope TEXT NOT NULL, id INTEGER NOT NULL, record BLOB NOT NULL,
+                PRIMARY KEY(scope,id)) WITHOUT ROWID""")
+            db.executemany("INSERT INTO replies VALUES(?,?,?)",
+                           [(scope,i,record) for i,record in replies_by_id.items()])
         encoded = (live + 1).to_bytes(8, "big")
         parent = bytes.fromhex(head)
         tag = _tag(scope, origin, encoded, parent, next_head)
