@@ -748,6 +748,30 @@ impl Wiring {
         let at_word = |w: usize| w_lo[w & w_lo_mask] * w_hi[w >> wh];
 
         let mut total = BinExt::ZERO;
+        // A bit copied down a SIMD column has address lane + stride * wire.
+        // Lane contributes a constant factor; all lanes traversing the same
+        // wire run share the high-variable sum. Cache only within this rho.
+        // For width one, r_b is empty and r_k is determined solely by count.
+        let mut lane_eq = std::collections::HashMap::new();
+        let mut wire_sums = std::collections::HashMap::new();
+        let mut side = |count: usize, width: usize, start: usize, stride: usize| {
+            let bv = ceil_log2(width);
+            let r_k = &r[bv..bv + ceil_log2(count)];
+            let bits = stride.trailing_zeros() as usize;
+            if count < 2 || width != 1 || !stride.is_power_of_two() || bits < 3 || bits > rho.len().min(20) {
+                return eval_strided_side(r_k, count, &r[..bv], width, rho, start, stride);
+            }
+            let lane = lane_eq.entry(bits).or_insert_with(|| EqWeights::new(&rho[..bits]));
+            let base = start >> bits;
+            // Bound scratch on descriptors with mostly distinct bases.
+            if wire_sums.len() >= 4096 {
+                wire_sums.clear();
+            }
+            let sum = wire_sums.entry((bits, count, base)).or_insert_with(|| {
+                eval_affine_sum(r_k, count, &rho[bits..], base, 1, &[BinExt::ONE])
+            });
+            lane.at(start & (stride - 1)) * *sum
+        };
         for blk in &ch.blocks {
             if blk.hi_scale == BinExt::ZERO {
                 continue;
@@ -958,12 +982,12 @@ impl Wiring {
                 }
                 BlockKind::StridedCopy(idx) => {
                     let sc = &self.strided_copies[idx];
-                    eval_strided_side(r_k, sc.count, r_b, sc.bit_width, rho, sc.src_bit, sc.src_stride)
-                        ^ eval_strided_side(r_k, sc.count, r_b, sc.bit_width, rho, sc.dst_bit, sc.dst_stride)
+                    side(sc.count, sc.bit_width, sc.src_bit, sc.src_stride)
+                        ^ side(sc.count, sc.bit_width, sc.dst_bit, sc.dst_stride)
                 }
                 BlockKind::StridedZero(idx) => {
                     let sz = &self.strided_zeros[idx];
-                    eval_strided_side(r_k, sz.count, r_b, sz.bit_width, rho, sz.start_bit, sz.stride)
+                    side(sz.count, sz.bit_width, sz.start_bit, sz.stride)
                 }
                 BlockKind::FixedWordSlice(idx) => {
                     let fs = &self.fixed_word_slices[idx];
@@ -2470,6 +2494,32 @@ mod compact_wiring_tests {
 
         assert!(w.holds(&Bits { layout: &layout, words: &words }));
         (layout, w, words, tamper_bits)
+    }
+
+    #[test]
+    fn repeated_column_weights_match_scattering_at_independent_points() {
+        let layout = Layout::new(&[("lanes", 16)]).unwrap();
+        let mut w = Wiring::default();
+        for bits in 1..=10 {
+            let stride = 1 << bits;
+            for lane in 0..stride.min(9) {
+                for count in [0, 1, 3, 4, 15, 16] {
+                    for width in [1, 2] {
+                        w.equal_strided(lane + stride, stride, lane + 20 * stride, stride, count, width);
+                    }
+                }
+                w.fix_zero_strided(lane + 2 * stride, stride, 15, 1);
+            }
+        }
+        let mut t = BinTranscript::new(b"column-cache");
+        let ch = w.weights(&layout, &mut t).unwrap();
+        for extra in [0, 1, 0] {
+            let rho = t.challenge_exts(layout.bit_vars() + extra);
+            let eq = eq_table(&rho);
+            let mut expected = BinExt::ZERO;
+            w.for_each_weight(&ch, |p, e| expected ^= e * eq[p]);
+            assert_eq!(w.eval_weight_at_rho(&ch, &rho), expected);
+        }
     }
 
     #[test]
