@@ -731,12 +731,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         if let Some(p) = &run.purchase {
             let dir = PathBuf::from(env::var_os("BUYER_OUTBOX").ok_or("missing buyer outbox")?);
-            delivery::publish(&dir, p.leaf, &got)?;
-            report!(
-                "private_step verify {:?} {:?}",
-                dir.join("result.bin"),
-                dir.join("result.pin")
-            );
+            let pin = env::var_os("BUYER_RESULT_PIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| dir.join("result.pin"));
+            delivery::publish(&dir, &pin, p.leaf, &got)?;
+            report!("private_step verify {:?} {:?}", dir.join("result.bin"), pin);
         }
         report!(
             "iteration {iteration} matched {:?} ms={:?} tab_confirmed={:?} {:?}",

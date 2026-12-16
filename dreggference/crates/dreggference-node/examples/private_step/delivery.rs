@@ -43,18 +43,68 @@ fn encode(leaf: [u8; 32], result: &VerifiableGenerationResult) -> Result<[u8; LE
     Ok(record)
 }
 
-pub(super) fn publish(dir: &Path, leaf: [u8; 32], got: &VerifiableGenerationResult) -> Result<()> {
-    let record = encode(leaf, got)?;
+// No untrusted writer in either private directory. Never overwrite existing
+// bytes, even on a retry after the other file was durably installed.
+fn matches_existing(path: &Path, expected: &[u8]) -> Result<bool> {
+    let md = match fs::symlink_metadata(path) {
+        Ok(md) => md,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if !md.is_file() || md.len() != expected.len() as u64 {
+        return Err("conflicting delivery artifact".into());
+    }
+    let mut data = vec![0; expected.len()];
+    let mut f = fs::File::open(path)?;
+    f.read_exact(&mut data)?;
+    if data != expected || f.read(&mut [0])? != 0 {
+        return Err("conflicting delivery bytes".into());
+    }
+    f.sync_all()?;
+    Ok(true)
+}
+
+fn install(dir: &Path, path: &Path, data: &[u8]) -> Result<()> {
+    if matches_existing(path, data)? {
+        fs::File::open(dir)?.sync_all()?;
+        return Ok(());
+    }
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(&record)?;
+    tmp.write_all(data)?;
     tmp.as_file().sync_all()?;
-    let mut pin = tempfile::NamedTempFile::new_in(dir)?;
-    pin.write_all(&sha256(&[&record]))?;
-    pin.as_file().sync_all()?;
-    pin.persist_noclobber(dir.join("result.pin"))?;
-    tmp.persist_noclobber(dir.join("result.bin"))?;
+    if let Err(e) = tmp.persist_noclobber(path) {
+        if e.error.kind() != std::io::ErrorKind::AlreadyExists || !matches_existing(path, data)? {
+            return Err(e.into());
+        }
+    }
     fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+fn publish_record(dir: &Path, pin: &Path, record: &[u8; LEN]) -> Result<()> {
+    let pin_dir = pin
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let path = dir.join("result.bin");
+    if pin.file_name() == path.file_name() && pin_dir.canonicalize()? == dir.canonicalize()? {
+        return Err("result and pin need distinct paths".into());
+    }
+    let digest = sha256(&[record]);
+    // Check for a conflicting pin before writing a record. A matching
+    // pin-only state is recoverable from older, pin-first writers.
+    matches_existing(pin, &digest)?;
+    install(dir, &path, record)?;
+    install(pin_dir, pin, &digest)
+}
+
+pub(super) fn publish(
+    dir: &Path,
+    pin: &Path,
+    leaf: [u8; 32],
+    got: &VerifiableGenerationResult,
+) -> Result<()> {
+    publish_record(dir, pin, &encode(leaf, got)?)
 }
 
 pub(super) fn verify(
@@ -79,4 +129,73 @@ pub(super) fn verify(
         return Err("private result disagrees with pinned model replay".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recover_each_cut_and_refuse_replacement() -> Result<()> {
+        let bytes = [17; LEN];
+        let digest = sha256(&[&bytes]);
+        for old_record in [false, true] {
+            for old_pin in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let answer = dir.path().join("result.bin");
+                let pin = dir.path().join("result.pin");
+                if old_record {
+                    fs::write(&answer, bytes)?;
+                }
+                if old_pin {
+                    fs::write(&pin, digest)?;
+                }
+                if old_record || old_pin {
+                    assert!(publish_record(dir.path(), &pin, &[42; LEN]).is_err());
+                    assert_eq!(answer.exists(), old_record);
+                    assert_eq!(pin.exists(), old_pin);
+                }
+                publish_record(dir.path(), &pin, &bytes)?;
+                publish_record(dir.path(), &pin, &bytes)?;
+                assert_eq!(fs::read(&answer)?, bytes);
+                assert_eq!(fs::read(&pin)?, digest);
+            }
+        }
+        Ok(())
+    }
+    #[test]
+    fn distinct_pin_destination_can_be_restored_after_failure() -> Result<()> {
+        let bytes = [7; LEN];
+        let dir = tempfile::tempdir()?;
+        let answer = dir.path().join("result.bin");
+        let authority = dir.path().join("offline");
+        let pin = authority.join("answer.pin");
+        assert!(publish_record(dir.path(), &answer, &bytes).is_err());
+        assert!(!answer.exists());
+        assert!(publish_record(dir.path(), &pin, &bytes).is_err());
+        assert_eq!(fs::read(&answer)?, bytes);
+        assert!(!pin.exists());
+        fs::create_dir(&authority)?;
+        publish_record(dir.path(), &pin, &bytes)?;
+        assert_eq!(fs::read(&pin)?, sha256(&[&bytes]));
+        fs::write(&answer, &bytes[..LEN - 1])?;
+        assert!(publish_record(dir.path(), &pin, &bytes).is_err());
+        assert_eq!(fs::read(&answer)?, bytes[..LEN - 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn two_writers_cannot_mix_answer_and_pin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pin = dir.path().join("result.pin");
+        let outcomes = std::thread::scope(|scope| {
+            let first = scope.spawn(|| publish_record(dir.path(), &pin, &[10; LEN]).is_ok());
+            let second = scope.spawn(|| publish_record(dir.path(), &pin, &[11; LEN]).is_ok());
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_ne!(outcomes.0, outcomes.1);
+        let expected = if outcomes.0 { [10; LEN] } else { [11; LEN] };
+        assert_eq!(fs::read(dir.path().join("result.bin"))?, expected);
+        assert_eq!(fs::read(pin)?, sha256(&[&expected]));
+        Ok(())
+    }
 }

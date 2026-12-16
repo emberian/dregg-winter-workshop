@@ -27,6 +27,7 @@ def main():
     for name in ("PRIVATE_BUYER", "DREGG_BONSAI_2B_GGUF", "DPW_LIVE_WORKER_BIN", "PRIVATE_SKETCH_DIR"):
         env[name] = str(Path(env[name]).resolve(strict=True))
     env.pop("DREGG_EXIT_PIN", None)
+    env.pop("BUYER_RESULT_PIN", None)
     if args.expect:
         env["AUDIT_PROJECTIONS"] = "1"
     verifier_env = {key: env[key] for key in ("DREGG_BONSAI_2B_GGUF", "RAYON_NUM_THREADS") if key in env}
