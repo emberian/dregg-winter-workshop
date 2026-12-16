@@ -209,6 +209,73 @@ fn main() {
     let graph = plan(packed, bridge, relations, nodes).unwrap();
     let dest = Path::new(&args[3]);
     match action {
+        "check-wiring" => {
+            let bytes = fs::read(dest).unwrap();
+            let trace = graph.check_fold_witness(expected, &bytes).unwrap();
+            let control = graph.inspect_bridge(expected, &bytes).unwrap();
+            assert_eq!(trace.aligned_state, control.aligned_state);
+            assert_eq!(trace.claim, control.claim);
+            if let Some(out) = args.get(4) {
+                fs::write(out, trace.statement).unwrap();
+            }
+            println!("registered verifier, 29-coordinate claim and aligned state match");
+        }
+        "fold-join" => {
+            let source = fs::read(&args[4]).unwrap();
+            let start = Instant::now();
+            let packet = graph.fold_join(expected, &source, [87; 32]).unwrap();
+            println!(
+                "SFR1 {} bytes from {} in {:?}",
+                packet.len(),
+                source.len(),
+                start.elapsed()
+            );
+            fs::write(dest, packet).unwrap();
+        }
+        "check-folded" | "reject-folded" | "decision" => {
+            let packet = fs::read(dest).unwrap();
+            let start = Instant::now();
+            let key = graph.register_folded().unwrap();
+            let setup = start.elapsed();
+            let now = Instant::now();
+            let result = key.verify(expected, &packet);
+            if action == "reject-folded" {
+                let err = result.unwrap_err();
+                assert!(matches!(err, dsig_sheetpan::StepError::Verifier(_)));
+                println!("refused {err:?}");
+                return;
+            }
+            result.unwrap();
+            println!(
+                "SFR1 verified {} bytes setup={setup:?} decision={:?} dimensions={:?}",
+                packet.len(),
+                now.elapsed(),
+                key.dimensions()
+            );
+            if action == "check-folded" {
+                let mut wrong = expected;
+                wrong[3] ^= 1;
+                assert!(key.verify(wrong, &packet).is_err());
+                for offset in [0, 8, 40, packet.len() - 1] {
+                    let mut damaged = packet.clone();
+                    damaged[offset] ^= 1;
+                    assert!(key.verify(expected, &damaged).is_err());
+                }
+                let alternate =
+                    plan(false, true, &[single.relation(), single.relation()], nodes).unwrap();
+                assert!(matches!(
+                    alternate.verify_folded(expected, &packet),
+                    Err(dsig_sheetpan::StepError::Verifier(_))
+                ));
+                assert!(key.verify(expected, &packet[..packet.len() - 1]).is_err());
+                let mut extra = packet;
+                extra.push(0);
+                assert!(key.verify(expected, &extra).is_err());
+                println!(
+                    "wrong key, tip, altered intermediates, tag, opening, truncation and trailing bytes refused"
+                );
+            }
+        }
         "compact" => {
             let proof = fs::read(&args[4]).unwrap();
             let t = Instant::now();

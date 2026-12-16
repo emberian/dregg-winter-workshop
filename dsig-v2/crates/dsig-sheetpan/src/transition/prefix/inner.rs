@@ -14,7 +14,7 @@ const MIX: usize = 30 * 64;
 const TARGET: usize = MIX + 5 * 8;
 const WEIGHT: usize = 31 * 64;
 const VALUE: usize = WEIGHT + 16;
-const BOUNDARY: usize = 32 * 64;
+pub(super) const BOUNDARY: usize = 32 * 64;
 const EQUALITY: usize = 48 * 64;
 const POINT: usize = 3 * 8;
 
