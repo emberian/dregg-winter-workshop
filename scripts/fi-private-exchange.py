@@ -3,10 +3,10 @@
 # requires-python = ">=3.10"
 # dependencies = ["solders==0.29.0"]
 # ///
-"""Simulate a pair of private Pool5 transfers. Never sign or broadcast.
+"""Exercise two private Pool5 transfers. Never broadcast.
 
 Run with --devnet for read-only program checks or --images DIR for cached,
-hash-pinned public ELFs. Both modes exercise only local proofs in LiteSVM.
+hash-pinned public ELFs. Only --signed-local signs, using disposable LiteSVM keys.
 """
 import argparse
 import base64
@@ -21,8 +21,9 @@ from pathlib import Path
 from solders.account import Account
 from solders.compute_budget import set_compute_unit_limit
 from solders.instruction import AccountMeta, Instruction
+from solders.keypair import Keypair
 from solders.litesvm import LiteSVM
-from solders.message import Message, MessageV1
+from solders.message import Message, MessageV1, to_bytes_versioned
 from solders.pubkey import Pubkey
 from solders.rent import Rent
 from solders.signature import Signature
@@ -200,10 +201,11 @@ def dispatch(svm):
     return results
 
 
-def stage_leg(svm, leg, prove_ms):
+def stage_leg(svm, leg, prove_ms, keypair=None):
     start = time.perf_counter()
     actor = Pubkey.from_bytes(bytes.fromhex(leg["actor"]))
     check(actor != WRITER and actor.is_on_curve(), "need independent writers")
+    check(bytes.fromhex(leg["wordsHex"])[32:64].hex() == SCOPE, "wrong pool scope")
     svm.set_account(actor, Account(6_000_000_000, b"", SYSTEM))
     data = bytes.fromhex(leg["data"])
     proof = base64.b64decode(leg["proof"], validate=True)
@@ -214,6 +216,16 @@ def stage_leg(svm, leg, prove_ms):
     packets = []
 
     def advance(ixs):
+        if keypair is not None:
+            check(keypair.pubkey() == actor, "unrelated signing key")
+            # Identical consecutive cranks must sign different messages.
+            svm.expire_blockhash()
+            tx = VersionedTransaction(unsigned(actor, ixs, svm.latest_blockhash()).message, [keypair])
+            result = svm.send_transaction(tx)
+            if isinstance(result, FailedTransactionMetadata):
+                raise RuntimeError(f"local staging failed {result.err()}, {result.meta().logs()[-3:]}")
+            packets.append(dict(shape(tx), cu=result.compute_units_consumed(), feeLamports=result.fee()))
+            return
         metric, changes = simulate(svm, actor, ixs)
         packets.append(metric)
         for key, acct in changes.items():
@@ -302,22 +314,124 @@ def exercise(svm, plan):
     return legs, result, controls
 
 
+def signed_local(svm, plan, writers):
+    """Commit failures and success in one isolated bank with signature checks enabled."""
+    payer = Keypair()
+    svm = svm.with_sigverify(True)
+    check(svm.get_sigverify(), "local signature checks disabled")
+    svm.set_account(payer.pubkey(), Account(1_000_000_000, b"", SYSTEM))
+    staged = [stage_leg(svm, leg, ms, actor) for leg, ms, actor in
+              zip(plan["legs"], plan["timings"], writers, strict=True)]
+    ixs = [leg[0] for leg in staged]
+    actors = [w.pubkey() for w in writers]
+    stages = [ix.accounts[1].pubkey for ix in ixs]
+    markers = [ix.accounts[n].pubkey for ix in ixs for n in (4, 5)]
+    tracked = [POOL, VAULT, *stages, *markers, *actors]
+    check(len(set(tracked)) == len(tracked) and all(svm.get_account(k) is None for k in markers),
+          "expected four fresh markers")
+    for actor, stage, (_, leg) in zip(actors, stages, staged, strict=True):
+        check(svm.get_balance(actor) + svm.get_balance(stage) + leg["feeLamports"] == 6_000_000_000,
+              "stage funding or fee mismatch")
+
+    def message(group):
+        return unsigned(payer.pubkey(), group, svm.latest_blockhash()).message
+
+    def snapshot():
+        return [svm.get_account(key) for key in tracked]
+
+    def authorization(tx):
+        signers = [dict(key=bytes(key).hex(), signature=bytes(sig).hex())
+                   for key, sig in zip(tx.message.account_keys, tx.signatures)]
+        return dict(messageHex=to_bytes_versioned(tx.message).hex(), signers=signers)
+
+    before = snapshot()
+    balance = svm.get_balance(payer.pubkey())
+    pair = VersionedTransaction(message(ixs), [payer, *writers])
+    check(all(pair.verify_with_results()), "pair signature check failed")
+    split_controls = []
+    for ix, actor in zip(ixs, actors, strict=True):
+        # The fee payer cannot isolate either leg with a signature on the pair.
+        short = message([ix])
+        signature = pair.signatures[pair.message.account_keys.index(actor)]
+        split = VersionedTransaction.populate(short, [payer.sign_message(to_bytes_versioned(short)), signature])
+        check(split.verify_with_results() == [True, False], "unexpected split signature result")
+        refused = svm.send_transaction(split)
+        check(isinstance(refused, FailedTransactionMetadata)
+              and json.loads(refused.to_json())["err"] == "SignatureFailure", "accepted split")
+        split_controls.append(authorization(split))
+    check(svm.get_balance(payer.pubkey()) == balance and snapshot() == before, "signature refusal changed state")
+
+    # Deliberately re-sign a bad commitment so that both signatures pass and
+    # the second program invocation, rather than authentication, must fail.
+    altered = bytearray(ixs[1].data)
+    altered[97] ^= 1
+    bad = Instruction(PROGRAM, bytes(altered), ixs[1].accounts)
+    changed = VersionedTransaction(message([ixs[0], bad]), [payer, *writers])
+    check(all(changed.verify_with_results()), "altered payment needs valid signatures")
+    failed = svm.send_transaction(changed)
+    check(isinstance(failed, FailedTransactionMetadata)
+          and json.loads(failed.to_json())["err"] == {"InstructionError": [1, {"Custom": 35}]}
+          and f"Program {PROGRAM} success" in failed.meta().logs(), "expected second-leg refusal")
+    check(snapshot() == before, "failed pair left pool, vault, stage, writer or marker effects")
+    check(balance - svm.get_balance(payer.pubkey()) == failed.meta().fee() == 15_000,
+          "failed pair fee mismatch")
+    rollback = dict(poolUnchanged=True, stagesUnchanged=True, markersAbsent=True, writersUnchanged=True,
+                    failedInstruction=1, error="Custom(35)")
+
+    accepted = svm.send_transaction(pair)
+    if isinstance(accepted, FailedTransactionMetadata):
+        raise RuntimeError(f"valid signed pair failed {accepted.err()}")
+    check(balance - svm.get_balance(payer.pubkey()) == failed.meta().fee() + accepted.fee() == 30_000,
+          "settlement fee mismatch")
+    pool = svm.get_account(POOL)
+    pos = 1392 + 6 * 32
+    check(pool.data[236:240] == struct.pack("<I", 6) and pool.data[pos:pos + 32].hex() == plan["after"],
+          "unexpected paid tree")
+    check(pool.lamports == before[0].lamports and svm.get_account(VAULT) == before[1],
+          "public pool or vault balance changed")
+    for actor, stage, ix, (_, leg) in zip(actors, stages, ixs, staged, strict=True):
+        accounts = [svm.get_account(ix.accounts[i].pubkey) for i in (4, 5)]
+        check(svm.get_account(stage) is None and all(a.data[:8] == b"DRGPNUL1" for a in accounts),
+              "stage or marker mismatch")
+        check(svm.get_balance(actor) + sum(a.lamports for a in accounts) + leg["feeLamports"]
+              == 6_000_000_000, "stage refund or marker rent mismatch")
+    return dict(mode="signed-local", network=False, splitSignaturesRejected=2, committedRollbacks=1,
+                failedFeeLamports=failed.meta().fee(), successFeeLamports=accepted.fee(),
+                markers=len(markers), closedStages=len(stages), afterRoot=plan["after"],
+                beforeRoot=plan["before"], fixture=plan["fixture"], legs=[item[1] for item in staged],
+                rollback=rollback, markerLamports=sum(svm.get_balance(m) for m in markers),
+                recoveredBalances=plan["balances"], settlementCu=accepted.compute_units_consumed(),
+                coreSha256=P["CORE_SHA256"], verifierSha256=P["VERIFIER_SHA256"],
+                unrelatedWalletOpenings=0, inflationRejected=True,
+                authorization=dict(pair=authorization(pair), changedPayment=authorization(changed),
+                                   split=split_controls))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--images", type=Path, help="directory of pinned Devnet ELFs, offline")
     group.add_argument("--devnet", action="store_true", help="read public ELFs and simulate empty packet shapes")
     parser.add_argument("--bundle", type=Path, help="public browser fixture in place of fresh WASM proofs")
+    parser.add_argument("--signed-local", action="store_true", help="offline LiteSVM, fresh disposable signers")
     args = parser.parse_args()
+    if args.signed_local and (args.devnet or args.bundle):
+        parser.error("--signed-local requires --images and a fresh local fixture")
     core, verifier, slot, checks = images(args.images)
     cmd = ["node", str(HERE / "fi-private-exchange.mjs")]
     raw = b""
+    if args.signed_local:
+        writers = [Keypair(), Keypair()]
+        cmd.extend(["--writers", *(bytes(w.pubkey()).hex() for w in writers)])
     if args.bundle:
         check(args.bundle.stat().st_size <= 3_000_000, "bundle too large")
         cmd.append("--bundle")
         raw = args.bundle.read_bytes()
     plan = json.loads(subprocess.check_output(cmd, input=raw))
     svm = setup(core, verifier, plan)
+    if args.signed_local:
+        print(json.dumps(signed_local(svm, plan, writers), indent=2))
+        return
     probes = dispatch(svm)
     legs, settlement, controls = exercise(svm, plan)
     chain = dict(program=str(PROGRAM), verifier=str(VERIFIER), pool=str(POOL), scope=SCOPE, slot=slot,

@@ -120,7 +120,7 @@ function prepare(bundle) {
     after: hex(after.root), outputs, legs };
 }
 
-async function fixture() {
+async function fixture(writers) {
   const wasm = readFileSync(new URL("public/dreggfi_vault.wasm", web));
   globalThis.fetch = async () => new Response(wasm, { headers: { "Content-Type": "application/wasm" } });
   const entries = [
@@ -134,8 +134,8 @@ async function fixture() {
     const asset = Buffer.alloc(32, i + 1);
     const note = makeStandardNote(asset, BigInt(input), descriptor.ownerRoot);
     const commitment = await vault.noteCommitment(note);
-    // Use a fresh public writer address. We never sign a transaction.
-    const writer = ed25519.getPublicKey(randomBytes(32));
+    // The optional local bank owns disposable keys. Only public bytes enter Node.
+    const writer = writers ? bytes(writers[i]) : ed25519.getPublicKey(randomBytes(32));
     return { vault, prf, descriptor, asset, note, commitment, writer };
   }));
   const leaves = wallets.map(w => Buffer.from(w.commitment));
@@ -147,8 +147,7 @@ async function fixture() {
     const change = makeStandardNote(asset, BigInt(entries[i].change), descriptor.ownerRoot);
     const outNotes = [invoice, change];
     const { memos, relayFields } = await sealTransfer(vault, scope, [peer.descriptor, descriptor], outNotes, "pool5_l1");
-    const started = performance.now();
-    const proof = await vault.proveJoinSplit({
+    const request = {
       depth: 12, tier: 1, settlement: "direct_l1", poolScope: scope, poolRoot: root, assetId: asset,
       inputs: [
         { note, isDummy: false, leafIndex: BigInt(i), path: paths[i] },
@@ -157,8 +156,19 @@ async function fixture() {
       ],
       busSalts: [randomBytes(32), randomBytes(32)], outNotes, memos, entropy: randomBytes(32),
       recipient: writer, relayer: writer, relayerFee: 0n, publicWithdrawAmount: 0n, targetChainScope: scope,
-    });
+    };
+    if (writers) {
+      const inflated = makeStandardNote(asset, BigInt(entries[i].paid + 1), peer.descriptor.ownerRoot);
+      await assert.rejects(vault.proveJoinSplit({ ...request, outNotes: [inflated, change],
+        entropy: randomBytes(32) }), /ConservationViolation/);
+    }
+    const started = performance.now();
+    const proof = await vault.proveJoinSplit(request);
     timings.push(Math.round(performance.now() - started));
+    const opened = await vault.openDeposit(scope, root, 12, BigInt(i), note, paths[i]);
+    assert.equal(hex(opened.nullifier), proof.statement.nf0);
+    assert.equal(opened.amount, BigInt(entries[i].input));
+    assert.equal(hex(opened.assetId), hex(asset));
     assert.equal(proof.statement.cm_out0, hex(await peer.vault.noteCommitment(invoice)));
     assert.equal(proof.statement.cm_out1, hex(await vault.noteCommitment(change)));
     legs.push({ writer: hex(writer), joinsplit: spendProofToJson(proof, 12),
@@ -167,25 +177,38 @@ async function fixture() {
   }
   const bundle = { format, leaves: leaves.map(hex), legs };
   const projected = prepare(bundle);
+  const balances = [[0, 0], [0, 0]];
+  const stranger = await VaultWasm.load({ threads: 1, singleThreadUrl: web });
+  await stranger.open(randomBytes(32));
   for (const [i, { vault, prf }] of wallets.entries()) {
     await vault.clear();
     await vault.open(prf);
     prf.fill(0);
     for (const [j, { memos, memoHash, outNotes }] of deliveries.entries()) {
       const pair = projected.outputs.slice(2 * j, 2 * j + 2);
-      const opened = await vault.scanJoinSplitMemos(scope, "pool5_l1", bytes(projected.after), 12, {
+      const scan = reader => reader.scanJoinSplitMemos(scope, "pool5_l1", bytes(projected.after), 12, {
         firstIndex: BigInt(pair[0].index), commitments: pair.map(p => bytes(p.commitment)),
         paths: pair.map(p => p.path.map(step => ({ position: step.position, siblings: step.siblings.map(bytes) }))),
         memoHash, memos,
       });
+      const opened = await scan(vault);
+      if (i === 0) assert.deepEqual(await scan(stranger), []);
       const slot = i === j ? 1 : 0;
       assert.equal(opened.length, 1);
       assert.deepEqual(opened[0].preimage, outNotes[slot]);
       assert.equal(opened[0].leafIndex, BigInt(pair[slot].index));
+      assert.equal(hex(opened[0].assetId), hex(wallets[j].asset));
+      assert.equal(hex(opened[0].ownerRoot), hex(wallets[i].descriptor.ownerRoot));
+      balances[i][j] += Number(opened[0].amount);
     }
     await vault.clear();
     vault.dispose();
   }
+  await stranger.clear();
+  stranger.dispose();
+  assert.deepEqual(balances, [[25, 250], [100, 50]]);
+  for (const [i, { input }] of entries.entries()) assert.equal(balances[0][i] + balances[1][i], input);
+  if (writers) projected.balances = balances;
   return { bundle, projected, timings, fixture: { entries, recovered: true,
     wasmSha256: createHash("sha256").update(wasm).digest("hex") } };
 }
@@ -193,6 +216,7 @@ async function fixture() {
 if (process.argv[2] === "--bundle") {
   console.log(JSON.stringify(prepare(JSON.parse(readFileSync(0, "utf8")))));
 } else {
-  const { bundle, projected, timings, fixture: info } = await fixture();
+  const writers = process.argv[2] === "--writers" ? process.argv.slice(3) : undefined;
+  const { bundle, projected, timings, fixture: info } = await fixture(writers);
   console.log(JSON.stringify(process.argv[2] === "--export" ? bundle : { ...projected, timings, fixture: info }));
 }
