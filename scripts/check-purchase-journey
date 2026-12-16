@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Run a fresh D12 local purchase, then consume the buyer and worker outputs.
+
+See docs/notes/compute-hbox.md. The new directory is private and retained.
+Only summary.json is for the browser. --withdraw exercises a distinct exit
+from the same funded snapshot and never publishes the ordinary settlement.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("purchase", type=Path)
+    cli.add_argument("output", type=Path, help="new private directory")
+    cli.add_argument("--expect", required=True, choices=["gpu", "hybrid", "split", "input-only", "cpu"])
+    cli.add_argument("--withdraw", type=Path, metavar="EARNED_EXIT")
+    cli.add_argument("--node", default="node", help="Node 22.18+ for aggregate receipt export")
+    args = cli.parse_args()
+    purchase = args.purchase.resolve(strict=True)
+    root = args.output.resolve()
+    env = dict(os.environ)
+    for k in ("DREGG_BONSAI_2B_GGUF", "PRIVATE_SKETCH_DIR", "DPW_LIVE_WORKER_BIN", "PRIVATE_BUYER"):
+        env[k] = str(Path(env[k]).resolve(strict=True))
+    env["AUDIT_PROJECTIONS"] = "1"
+    env.pop("DREGG_EXIT_PIN", None)
+    os.umask(0o077)
+    root.mkdir(mode=0o700)
+    authority = root / "authority"
+    authority.mkdir()
+    pin = authority / "buyer.pin"
+    env["BUYER_RESULT_PIN"] = str(pin)
+    if args.withdraw:
+        env["DREGG_EXIT_PIN"] = str(authority / "pin.bin")
+        exit_bin = args.withdraw.resolve(strict=True)
+    log = root / "purchase.log"
+    start = time.monotonic()
+    with log.open("xb") as errors:
+        process = subprocess.run([purchase, "full"], cwd=root, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=errors)
+    require(process.returncode == 0, "purchase failed; see private purchase.log")
+    print(f"Purchase process exited in {time.monotonic()-start:.3f} s", flush=True)
+    scope = "export" if args.withdraw else "full"
+    subprocess.run([sys.executable, HERE / "check-compute-backends", "--scope", scope,
+                    "--expect", args.expect, "--negative-controls", log], check=True)
+    [buyer] = root.glob("buyer-*")
+    [job] = root.glob("private-full-*")
+    fresh = root / "fresh"
+    fresh.mkdir()
+    result = buyer / "result.bin"
+    require(pin.is_file(), "missing independent buyer pin; update private_step")
+    replay_env = {k: env[k] for k in ("DREGG_BONSAI_2B_GGUF", "RAYON_NUM_THREADS") if k in env}
+    verified = subprocess.run([env["PRIVATE_BUYER"], "verify", result, pin], cwd=fresh,
+                              env=replay_env, capture_output=True)
+    require(verified.returncode == 0 and b"[11751, 13]" in verified.stdout, "independent buyer replay failed")
+    print("Replayed buyer answer with pinned GGUF and no worker", flush=True)
+
+    if not args.withdraw:
+        exporter = ROOT / "dreggference/web/scripts/inference-receipt-check.mjs"
+        summary = subprocess.run([args.node, exporter, "--export"], input=log.read_bytes(), capture_output=True)
+        require(summary.returncode == 0, "browser receipt export refused")
+        report = json.loads(summary.stdout)
+        require(report["worker"] == 8 and report["buyer"] == 132, "unexpected split")
+        (root / "summary.json").write_bytes(summary.stdout)
+        print("Browser summary accepted: 96 receipts, four vouchers, 8 / 132")
+        return
+
+    # Give the new host only the public accounting inputs and an independent pin.
+    handoff = root / "exit"
+    handoff.mkdir()
+    for filename in ("ledger.bin", "claim.bin"):
+        (handoff / filename).write_bytes((job / filename).read_bytes())
+    runpy.run_path(str(HERE / "check-dreggference-wiring"))["preflight"](handoff, authority, 8)
+    ledger = runpy.run_path(str(HERE / "check-earned-exit.py"))["ledger"]
+    leaves = ledger((handoff / "ledger.bin").read_bytes())[1]
+    # Funding appends three outputs (channel, change, fee), even at zero fee.
+    # Check the actual operator grant too. Do not send the grant to the cold wallet.
+    grant = (job / "credit").read_bytes()
+    require(len(leaves) >= 3 and grant == leaves[-3] + bytes([4]) and
+            result.read_bytes()[8:40] == leaves[-3], "buyer receipt belongs to another funding leaf")
+    trusted = (authority / "pin.bin").read_bytes()
+
+    def claim(role, code):
+        reply = subprocess.run([exit_bin, role, handoff], input=trusted, cwd=fresh,
+                               env={"RAYON_NUM_THREADS": "2"}, capture_output=True)
+        require(reply.returncode == code and len(reply.stdout) == 32, f"{role} failed")
+        return reply.stdout
+
+    cut = claim("--cut", 75)
+    require(not (handoff / "withdrawn.bin").exists(), "early withdrawal")
+    saved = (handoff / "spend.bin").read_bytes()
+    terminal = claim("--withdraw", 0)
+    require(cut == terminal == claim("--withdraw", 0), "lost ACK changed terminal pin")
+    require(saved == (handoff / "spend.bin").read_bytes(), "lost ACK replaced spend proof")
+    (authority / "end.bin").write_bytes(terminal)
+    subprocess.run([sys.executable, HERE / "check-earned-exit.py", handoff,
+                    "--authority", authority, "--due", "8", "--self-test"], check=True)
+    print("Cold worker withdrawal survived both interruptions")
+
+
+if __name__ == "__main__":
+    main()
