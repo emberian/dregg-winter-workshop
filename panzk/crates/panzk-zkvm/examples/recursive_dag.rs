@@ -80,7 +80,8 @@ fn produce(i: usize, req: &Request, key: &EndpointIvc<'_>, dest: &Path, detached
 fn main() {
     let mut args: Vec<_> = env::args().collect();
     let packed = args.get(1).is_some_and(|v| v == "--packed");
-    if packed {
+    let bridge = args.get(1).is_some_and(|v| v == "--bridge");
+    if packed || bridge {
         args.remove(1);
     }
     let width = if args.get(1).is_some_and(|v| v == "--seals") {
@@ -167,13 +168,20 @@ fn main() {
     let relations = &relations[..width];
     fn plan<'a>(
         packed: bool,
+        bridge: bool,
         rs: &[&'a dsig_sheetpan::transition::Transition],
         graph: &[Node],
     ) -> Result<Graph<'a>, dsig_sheetpan::StepError> {
         let key = Graph::with_keys(rs, graph)?;
-        if packed { key.packed() } else { Ok(key) }
+        if bridge {
+            key.bridge()
+        } else if packed {
+            key.packed()
+        } else {
+            Ok(key)
+        }
     }
-    let graph = plan(packed, relations, nodes).unwrap();
+    let graph = plan(packed, bridge, relations, nodes).unwrap();
     let dest = Path::new(&args[3]);
     match action {
         "join" => {
@@ -201,6 +209,38 @@ fn main() {
             }
             result.unwrap();
             println!("cold decision bytes={} time={:?}", proof.len(), t.elapsed());
+            if bridge {
+                let replay = graph.inspect_bridge(expected, &proof).unwrap();
+                assert_eq!(replay.folds.len(), 11);
+                assert_eq!(replay.raw_queries.len(), 116);
+                for offset in [1, 1 + 256 * 48] {
+                    let mut changed = proof.clone();
+                    changed[proof.len() - offset] ^= 1;
+                    assert!(graph.verify(expected, &changed).is_err());
+                }
+                assert!(
+                    plan(true, false, relations, nodes)
+                        .unwrap()
+                        .verify(expected, &proof)
+                        .is_err()
+                );
+                let mut trace = vec![];
+                for (a, b) in replay.folds {
+                    for e in [a, b] {
+                        for limb in e.0 {
+                            trace.extend(limb.0.to_le_bytes());
+                        }
+                    }
+                }
+                for q in replay.raw_queries {
+                    trace.extend(q.to_le_bytes());
+                }
+                trace.extend(replay.opening.to_bytes());
+                fs::write(dest.with_extension("fibers"), trace).unwrap();
+                println!(
+                    "SDW1 packed GKR recording and 116-query transcript checked, changed canopies refused"
+                );
+            }
             let mut swapped = nodes.to_vec();
             if width == 2 {
                 swapped[1] = Node::Pair(Ref(0), Pin(read(1)));
@@ -208,13 +248,13 @@ fn main() {
                 swapped[5] = Node::Pair(Ref(4), Ref(2));
             }
             assert!(
-                plan(packed, relations, &swapped)
+                plan(packed, bridge, relations, &swapped)
                     .unwrap()
                     .verify(expected, &proof)
                     .is_err()
             );
             assert!(
-                plan(packed, &[single.relation(); 4][..width], nodes)
+                plan(packed, bridge, &[single.relation(); 4][..width], nodes)
                     .unwrap()
                     .verify(expected, &proof)
                     .is_err()
@@ -228,7 +268,7 @@ fn main() {
             assert!(graph.verify(expected, &proof[..proof.len() - 1]).is_err());
             let mut cyclic = nodes.to_vec();
             cyclic[1] = Node::Pair(Ref(2), Ref(0));
-            assert!(plan(packed, relations, &cyclic).is_err());
+            assert!(plan(packed, bridge, relations, &cyclic).is_err());
             println!("order, key, expected tip, intermediate, length and cycle controls passed");
         }
         _ => panic!("expected pin, issue, join, verify, detach or reject"),

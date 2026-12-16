@@ -3,9 +3,8 @@
 //! The selector is the last coordinate of the joint table.
 use super::*;
 use crate::structured::verify_quad_inner;
-use crate::unified::{LABEL_UNI_INNER, LABEL_UNI_VAL, add_prior_claim, prove_quad_bits_par};
-use dsig_binfield::{ext::scale_slice, poly::eq_eval};
-use dsig_field::par;
+use crate::unified::{LABEL_UNI_INNER, LABEL_UNI_VAL, inner_stream};
+use dsig_binfield::poly::eq_eval;
 
 pub(super) struct Binary<'a> {
     pub views: &'a [View<'a>],
@@ -31,34 +30,19 @@ impl CoProver for Binary<'_> {
         _: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(Self::Proof, Vec<Claim>), String> {
-        let width = 1usize << self.views[0].vk.layout.bit_vars();
-        let mut w = vec![BinExt::ZERO; 2 * width];
-        let mut proofs = Vec::with_capacity(2);
-        for (i, view) in self.views.iter().enumerate() {
-            let layout = &view.vk.layout;
-            let words = &table.words[i * layout.words()..(i + 1) * layout.words()];
-            proofs.push(
+        let (mut proofs, (rounds, point, value)) = inner_stream::binary_inner(
+            table.words,
+            &self.boundary,
+            t,
+            |i, words, t, w| {
+                let view = &self.views[i];
+                let layout = &view.vk.layout;
                 view.unified(&[])
-                    .prove_prefix(
-                        &Bits { layout, words },
-                        t,
-                        &mut w[i * width..(i + 1) * width],
-                    )
-                    .map_err(reason)?,
-            );
-        }
-        let (mix, coeffs) = self.mix(t);
-        par::for_each_aligned_chunk_mut(&mut w[width..], 4096, 4, |_, chunk| {
-            let mut scratch = vec![BinExt::ZERO; 4096];
-            for block in chunk.chunks_exact_mut(4096) {
-                scale_slice(mix, block, &mut scratch);
-                block.copy_from_slice(&scratch);
-            }
-        });
-        for ((z, _), c) in self.boundary.iter().zip(coeffs) {
-            add_prior_claim(&mut w, z, c);
-        }
-        let (rounds, point, value) = prove_quad_bits_par(w, table.words, LABEL_UNI_INNER, t);
+                    .prove_prefix(&Bits { layout, words }, t, w)
+                    .map_err(reason)
+            },
+            |t| self.mix(t),
+        )?;
         t.absorb_ext(LABEL_UNI_VAL, &[value]);
         proofs[0].inner = rounds;
         proofs[0].table_val = value;

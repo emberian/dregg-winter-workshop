@@ -79,8 +79,10 @@ selector permutation, joint transcript or binary reduction sound.
   Merkle heights [19,15]. That preserves the SSP1 heights and doubles the
   first fiber. [6,5] has heights [20,15] and doubles the second fiber.
   Expected PCS sizes were 460,692 and 480,986 bytes respectively.
-  Neither was issued in this run. Include both extension canopies, hash
-  lanes, fold gadgets and transcript changes in a real comparison.
+  The [subsequent SDW1 run](proof-swarm.md) issued [7,4] with a
+  460,200-byte opening on the first pair. The [6,5] comparison remains
+  open. Include both canopies, hash lanes, fold gadgets and transcript
+  changes in that comparison.
 * Price the **two** remaining outer reductions, wiring, field lookups,
   ring and FFT checks in a compiled verifier. Test shared static wiring
   for same-key joins and the two-key payment control separately.

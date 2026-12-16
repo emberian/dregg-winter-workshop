@@ -21,6 +21,24 @@ pub(super) struct Shared<'a> {
     packed: Layout,
 }
 
+fn packed_lookup(bits: usize) -> Result<(Layout, SelfShoutCo), StepError> {
+    // A full new base-four digit in the address, even for two seals.
+    // For a pair the two arenas repeat in the upper half, so the
+    // unused high address coordinate evaluates a constant polynomial.
+    let k = STEP_CANOPY_LOG_K + 2;
+    let n = STEP_CANOPY_LOG_N + bits;
+    let v = STEP_CANOPY_VAL_BITS;
+    let base = ShoutDigitBase::Base4;
+    let packed = Layout::new(&[
+        ("arena", SelfShoutCo::arena_vars(k, v)),
+        ("queries", SelfShoutCo::query_vars(k, n, v, base)),
+    ])
+    .map_err(|_| StepError::Codec)?;
+    let lookup = SelfShoutCo::new(&packed, "arena", "queries", k, n, v, base)
+        .map_err(|_| StepError::Codec)?;
+    Ok((packed, lookup))
+}
+
 impl<'a> Shared<'a> {
     pub(super) fn new(vk: &'a StepVk, count: usize) -> Result<Self, StepError> {
         if !(2..=VIEWS).contains(&count) {
@@ -29,20 +47,13 @@ impl<'a> Shared<'a> {
             ));
         }
         let bits = count.next_power_of_two().trailing_zeros() as usize;
-        // A full new base-four digit in the address, even for two seals.
-        // For a pair the two arenas repeat in the upper half, so the
-        // unused high address coordinate evaluates a constant polynomial.
-        let k = STEP_CANOPY_LOG_K + 2;
-        let n = STEP_CANOPY_LOG_N + bits;
-        let v = STEP_CANOPY_VAL_BITS;
-        let base = ShoutDigitBase::Base4;
-        let packed = Layout::new(&[
-            ("arena", SelfShoutCo::arena_vars(k, v)),
-            ("queries", SelfShoutCo::query_vars(k, n, v, base)),
-        ])
-        .map_err(|_| StepError::Codec)?;
-        let lookup = SelfShoutCo::new(&packed, "arena", "queries", k, n, v, base)
-            .map_err(|_| StepError::Codec)?;
+        let (packed, lookup) = packed_lookup(bits)?;
+        if packed.segment(lookup.arena_seg).vars != vk.layout.segment(vk.segs.canopy).vars + 2
+            || vk.layout.word_range(vk.segs.keccak).len()
+                != 2 * STEP_KECCAK_INSTANCES * WORDS_PER_STATE
+        {
+            return Err(StepError::BadStatement("changed packed verifier layout"));
+        }
         if packed.segment(lookup.query_seg).vars != vk.layout.segment(vk.segs.canopy_q).vars + bits
         {
             return Err(StepError::BadStatement("changed canopy query layout"));
@@ -58,7 +69,7 @@ impl<'a> Shared<'a> {
     /// Constrain packed addresses in the outer proof, including the row
     /// namespace. The original verification key still governs the child.
     pub(super) fn register(view: &mut View<'_>) -> Result<(), StepError> {
-        let mut rows = 0;
+        let mut rows = Vec::with_capacity(17);
         for region in &mut view.spec.word_regions {
             if region.seg != view.vk.segs.canopy_q {
                 continue;
@@ -70,13 +81,15 @@ impl<'a> Shared<'a> {
                 if term.op != ShiftOp::Srl(OLD_SHIFT) {
                     return Err(StepError::Codec);
                 }
-                term.op = ShiftOp::Srl(SHIFT);
-                row.c.constant ^= (view.index as u64) << STEP_CANOPY_LOG_K;
-                rows += 1;
+                rows.push((term, &mut row.c.constant));
             }
         }
-        if rows != 17 {
+        if rows.len() != 17 {
             return Err(StepError::BadStatement("unexpected canopy address rules"));
+        }
+        for (term, constant) in rows {
+            term.op = ShiftOp::Srl(SHIFT);
+            *constant ^= (view.index as u64) << STEP_CANOPY_LOG_K;
         }
         Ok(())
     }
@@ -154,6 +167,11 @@ impl<'a> Shared<'a> {
             .zip([self.vk.segs.canopy, self.vk.segs.canopy_q])
             .map(|((z, v), seg)| {
                 let vars = layout.segment(seg).vars;
+                // SelfShout lifts both claims into the entire packed
+                // table, including the segment selectors above the view.
+                if z.len() != self.packed.bit_vars() || z.len() < vars + self.bits {
+                    return Err("wrong shared lookup width".into());
+                }
                 let mut point = layout.lift(seg, &z[..vars]);
                 point.extend_from_slice(&z[vars..vars + self.bits]);
                 Ok((point, v))
@@ -262,5 +280,43 @@ impl CoVerifier for Local<'_> {
             .verify(&view.vk.layout, proof, t)
             .map_err(reason)?;
         Ok(view.lift(layout, claims))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_digit_is_one_hot_and_bound_to_the_numeric_view() {
+        let (layout, lookup) = packed_lookup(1).unwrap();
+        let mut words = vec![0; layout.words()];
+        let n = 1 << STEP_CANOPY_LOG_N;
+        let queries: Vec<_> = (0..2 * n)
+            .map(|i| ((i / n) << STEP_CANOPY_LOG_K, 0))
+            .collect();
+        lookup.fill_queries(&layout, &queries, &mut words);
+        // Equal values everywhere. Only the digit equations can reject
+        // a mismatched indicator. Keep the numeric address at view 1.
+        let col = lookup.indicator_bit_position(&layout, n, STEP_CANOPY_LOG_K / 2, 0);
+        assert_eq!(col % 64, OLD_SHIFT as usize);
+        assert_eq!(lookup.addr_bit_position(&layout, n, 0), col + 4);
+        let mut rng = XofRng::from_seed([31; 32]);
+        for digit in [2, 0, 3, 1, 7] {
+            let w = &mut words[col / 64];
+            *w = (*w & !(15 << OLD_SHIFT)) | (digit << OLD_SHIFT);
+            let transcript = || BinTranscript::new(b"packed-lookup-test");
+            let bits = Bits {
+                layout: &layout,
+                words: &words,
+            };
+            let (proof, claims) = lookup.prove(&bits, &mut rng, &mut transcript()).unwrap();
+            let result = lookup.verify(&layout, &proof, &mut transcript());
+            if digit == 2 {
+                assert_eq!(result.unwrap(), claims);
+            } else {
+                assert_eq!(result, Err(dsig_slab::SelfShoutError::OneHotFinal));
+            }
+        }
     }
 }

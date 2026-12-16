@@ -13,10 +13,15 @@ def main():
     cli.add_argument("--inputs", type=Path, help="reuse four prior SSP1 inputs named leaf0..leaf3")
     cli.add_argument("--negative", action="store_true",
                      help="also produce complete candidates with a detached branch and a damaged child")
-    cli.add_argument("--packed", action="store_true", help="combine Keccak and lookup proofs in SDG2")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--bridge", action="store_true", help="two-seal SDW1 with extension canopies")
+    mode.add_argument("--packed", action="store_true", help="combine Keccak and lookup proofs in SDG2")
     cli.add_argument("--seals", type=int, choices=(2,3,4), default=4,
                      help="stop at B, at the join, or at its consumer")
     args = cli.parse_args()
+    if args.bridge and args.seals != 2:
+        cli.error("--bridge requires --seals 2")
+    mode_flags = ["--bridge"] if args.bridge else ["--packed"] if args.packed else []
     binary = args.binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="sheetpan-join-"))
     print(f"Artifacts in {root}", flush=True)
@@ -28,7 +33,7 @@ def main():
     folder = root / "folder"
     folder.mkdir()
     def run(directory, *command):
-        subprocess.run([binary, *(["--packed"] if args.packed else []), "--seals", str(args.seals), *map(str, command)], cwd=directory, env=env, check=True)
+        subprocess.run([binary, *mode_flags, "--seals", str(args.seals), *map(str, command)], cwd=directory, env=env, check=True)
 
     run(checks, "pin", "expected")
     shutil.copyfile(checks / "expected", folder / "request")

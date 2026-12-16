@@ -32,6 +32,9 @@ use crate::structured::{
 };
 use crate::transcript_tape::{SqueezeCheckSpec, TranscriptCheckSpec};
 
+#[path = "transition/inner_stream.rs"]
+pub(crate) mod inner_stream;
+
 const BIT_VARS: usize = 6;
 const BINEXT_BITS: usize = 320;
 
@@ -636,6 +639,23 @@ pub(crate) fn prove_quad_bits_par(
         point.push(r);
         fold_prefix_in_place(&mut w, r);
     }
+    finish_quad_bits_par(w, words, label, t, rounds, point)
+}
+
+/// Both the single-table and binary provers switch to dense message
+/// folds after eliminating exactly the low four coordinates.
+fn finish_quad_bits_par(
+    mut w: Vec<BinExt>,
+    words: &[u64],
+    label: &[u8],
+    t: &mut BinTranscript,
+    mut rounds: Vec<[BinExt; 2]>,
+    mut point: Vec<BinExt>,
+) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
+    debug_assert_eq!(rounds.len(), 4);
+    debug_assert_eq!(point.len(), 4);
+    debug_assert_eq!(w.len(), 4 * words.len());
+    let vars = (words.len() * 64).trailing_zeros() as usize;
     w.shrink_to_fit();
     let eq = eq_table(&point);
     let mut lut = [[BinExt::ZERO; 256]; 2];

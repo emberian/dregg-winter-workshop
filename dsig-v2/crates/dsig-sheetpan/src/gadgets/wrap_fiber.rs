@@ -12,6 +12,9 @@ use dsig_binfield::{
 };
 
 use super::lin_twiddle;
+
+/// SDW1 starts the four extension rounds after seven base rounds.
+pub type WrapExtensionFoldLayout = super::ExtensionFoldLayout<7>;
 use crate::circuit_layout::{STEP_HEIGHT0, SW_Q_LANE_BASE, SW_W_POS0, SW_W_RAW_Q, SW_W_TW0_BASE};
 use crate::structured::{LaneRef, RowBinExtLin as Lin, RowBinExtRegion, RowBinExtTerm as Term};
 use crate::structured::{LinkRangeRule, LinkTripleRule, StructWordLin, StructWordRegion, StructWordTerm};
@@ -445,6 +448,68 @@ mod tests {
     };
     use dsig_field::rng::SplitMix64;
     use dsig_slab::{Bits, Layout};
+
+    #[test]
+    #[ignore="set DWW_WRAP_FIBERS to the SDW1 inspector export"]
+    fn wrap_fiber_recorded_opening() {
+        let wire = std::fs::read(std::env::var_os("DWW_WRAP_FIBERS").unwrap()).unwrap();
+        let mut r = dsig_binfield::wire::Reader::new(&wire);
+        let folds: Vec<_> = (0..11).map(|_| (r.ext().unwrap(), r.ext().unwrap())).collect();
+        let raw: Vec<_> = (0..116).map(|_| r.word().unwrap()).collect();
+        let opening = dsig_slab::SlabOpening::from_bytes(r.rest()).unwrap();
+        assert!(opening.batch.is_none());
+        exercise(&raw, &folds, &opening.pcs.openings);
+        exercise_extension(&raw, &folds, &opening.pcs);
+    }
+
+    fn exercise_extension(raw: &[u64], coins: &[(BinExt, BinExt)], proof: &dsig_binfield::pcs::BinPcsProof) {
+        use dsig_binfield::pcs::final_codeword;
+        let params = crate::transition::join::wrap::params().unwrap();
+        let subs = Subspaces::coset(26, 26);
+        let g = super::super::subspace_g0_invs(26, 26);
+        let qn = raw.len();
+        let (mut unique, _) = WrapBaseFoldLayout { q_count: qn }.unpack(raw, &proof.openings[0]).unwrap();
+        let pos: Vec<_> = unique.iter().map(|p| p >> 4).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let native = OpenedFibers::rebuild_openings(&params, &proof.openings, unique, coins, &subs).unwrap();
+        let next = &native.stages[1];
+        let fibers: Vec<[BinExt; 16]> = pos.iter().map(|p| {
+            let start = next.queries.binary_search(p).unwrap() * 16;
+            next.fibers[start..start + 16].try_into().unwrap()
+        }).collect();
+        let (high, low) = proof.final_coeffs.split_last().unwrap();
+        let cw = final_codeword(&params, low, &subs);
+        let full = final_codeword(&params, &proof.final_coeffs, &subs);
+        let values: Vec<_> = pos.iter().map(|&p| cw[p]).collect();
+        let expected: Vec<_> = pos.iter().map(|&p| full[p]).collect();
+        let fold = WrapExtensionFoldLayout { fiber_base: 0, fold_base: 2 * qn, chal_lane: 4 * qn, q_count: qn };
+        let layout = Layout::new(&[("ext", 22)]).unwrap();
+        let mut reg = RowBinExtRegion::new(layout.id("ext").unwrap(), 10, 3);
+        reg.packed_gf64_slots = 1 << 7;
+        fold.emit_rows(&mut reg, &subs, &g);
+        let mut words = vec![0; layout.words()];
+        let alpha = core::array::from_fn(|i| coins[7 + i].0);
+        let beta = core::array::from_fn(|i| coins[7 + i].1);
+        assert_eq!(fold.fill(&mut words, &pos, &fibers, &alpha, &beta, *high, &values, &subs, &g), expected);
+        reg.check_witness(&words).unwrap();
+        assert_eq!((reg.rows.len(), fold.end_lane()), (41, 814));
+        for (lane, slot) in [(0, 0), (fold.chal_lane, 7), (fold.cw_base(), 0), fold.high_loc(),
+                              (fold.high_loc().0 + 1, 6), (fold.cw_base(), 2)] {
+            let i = lane * 64 + slot * 8;
+            words[i] ^= 1;
+            assert!(reg.check_witness(&words).is_err(), "lane {lane}, slot {slot}");
+            words[i] ^= 1;
+        }
+        // Even a compensating low-word change preserving the final
+        // product must fail if the high coordinate is wrong.
+        let off = fold.cw_base() * 64;
+        words[off + 16] ^= 1;
+        for i in 0..5 {
+            words[off + i] ^= high.0[i].0;
+        }
+        assert!(reg.check_witness(&words).is_err());
+    }
 
     #[test]
     fn wrap_fiber_matches_native_openings() {

@@ -1,4 +1,4 @@
-# SDW1 first opening
+# SDW1 opening folds
 
 15 December 2026 · [Wrap shapes](wrap-shapes.md) · [Gadget](../../dsig-v2/crates/dsig-sheetpan/src/gadgets/wrap_fiber.rs)
 
@@ -81,3 +81,28 @@ A separate local probe replayed the same full-size witness checks using
 symbols. All 116 digests and selected fold outputs matched. This run
 checked the first-stage constraints on an issued opening. A recursive
 proof of the complete SDW1 verifier remains outstanding.
+
+## Second fold and final polynomial
+
+The shared [extension gadget](../../dsig-v2/crates/dsig-sheetpan/src/gadgets.rs)
+takes the number of prior base rounds as a type parameter. SSP1 starts
+at round 6. SDW1 starts at round 7. Each consumes 16 extension symbols
+and four challenge pairs. The SDW1 variant derives the coordinate
+multiplying the high coefficient from the fiber's last coordinate.
+Twelve Frobenius recurrences take point 11 to point 23. Four intermediate
+slots fit beside the low codeword opening, and another seven fit in one
+extra lane per query. The combined second stage occupies 814 lanes and
+41 row templates for 116 queries.
+
+On the [617,688-byte replay](proof-swarm.md) the recorded-opening test
+expands both fibers in transcript order. It independently evaluates the
+low and complete final codewords from the transmitted coefficients and
+compares all 116 folded values to the latter. Changes to the fiber,
+beta, low value, high coefficient and intermediate coordinates fail.
+A compensating change to both the high coordinate and low value that
+preserves the final product also fails.
+
+The two regions still receive their common values from the replay
+harness. The enclosing proof must connect them and bind each incoming
+twiddle, leaf, challenge and codeword lookup. This is an arithmetic
+differential on a full receipt. Neither test authorizes an SDW1 child.

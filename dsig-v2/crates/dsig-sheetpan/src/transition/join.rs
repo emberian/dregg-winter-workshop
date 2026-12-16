@@ -21,6 +21,8 @@ use dsig_slab::{
 mod axis;
 #[path = "pair.rs"]
 mod binary;
+#[path = "wrap.rs"]
+pub mod wrap;
 
 const LABEL: &[u8] = b"dsig-sheetpan/terminal-dag/v1";
 const MAGIC: &[u8; 4] = b"SDG1";
@@ -181,6 +183,7 @@ pub struct Graph<'a> {
     count: usize,
     layout: Layout,
     shared: Option<axis::Shared<'a>>,
+    bridge: bool,
 }
 impl<'a> Graph<'a> {
     pub fn new(relation: &'a Transition, nodes: &[Node]) -> Result<Self, StepError> {
@@ -244,6 +247,7 @@ impl<'a> Graph<'a> {
             count,
             layout,
             shared: None,
+            bridge: false,
         })
     }
 
@@ -255,8 +259,33 @@ impl<'a> Graph<'a> {
         Ok(self)
     }
 
+    /// Freeze the two-seal transcript under the two-stage extension
+    /// schedule. This issues the input to the proposed wrap verifier.
+    pub fn bridge(self) -> Result<Self, StepError> {
+        if self.count != 2 {
+            return Err(StepError::BadStatement("wrap requires exactly two seals"));
+        }
+        let mut graph = self.packed()?;
+        graph.bridge = true;
+        Ok(graph)
+    }
+
+    fn params(&self) -> Result<dsig_binfield::pcs::BinPcsParams, StepError> {
+        if self.bridge {
+            wrap::params()
+        } else {
+            dsig_binfield::pcs::BinPcsParams::for_target(
+                self.layout.bit_vars(),
+                BinTarget::Classical128,
+            )
+            .map_err(|_| StepError::Codec)
+        }
+    }
+
     fn protocol(&self) -> (&'static [u8], &'static [u8; 4]) {
-        if self.shared.is_some() {
+        if self.bridge {
+            (wrap::LABEL, wrap::MAGIC)
+        } else if self.shared.is_some() {
             (axis::LABEL, axis::MAGIC)
         } else {
             (LABEL, MAGIC)
@@ -391,10 +420,10 @@ impl<'a> Graph<'a> {
         }
         let mut tx = BinTranscript::new(self.protocol().0);
         let mut rng = XofRng::from_seed(seed);
-        let mut prover = SlabProver::commit(
+        let mut prover = SlabProver::commit_with_params(
             self.layout.clone(),
             words,
-            BinTarget::Classical128,
+            self.params()?,
             &stmt,
             &mut tx,
         )
@@ -452,16 +481,46 @@ impl<'a> Graph<'a> {
                 }
             }
         }
-        let opening = prover
-            .open(&mut tx)
-            .map_err(|e| StepError::Prover(reason(e)))?
-            .to_bytes();
+        let (opening, canopies) = if self.bridge {
+            prover
+                .open_with_canopy(crate::circuit_layout::CANOPY_DEPTH, &mut tx)
+                .map_err(|e| StepError::Prover(reason(e)))?
+        } else {
+            (
+                prover
+                    .open(&mut tx)
+                    .map_err(|e| StepError::Prover(reason(e)))?,
+                vec![],
+            )
+        };
+        let opening = opening.to_bytes();
         w.count(opening.len());
         w.part(&opening);
+        for canopy in canopies {
+            w.digests(&canopy);
+        }
         Ok((*outputs.last().unwrap(), w.finish()))
     }
 
     pub fn verify(&self, expected: State, bytes: &[u8]) -> Result<(), StepError> {
+        self.inspect(expected, bytes, false).map(drop)
+    }
+
+    /// Verify SDW1 before exposing its public PCS replay for differential
+    /// testing. Issuers must not treat a replay as a recursive verdict.
+    pub fn inspect_bridge(&self, expected: State, bytes: &[u8]) -> Result<wrap::Replay, StepError> {
+        if !self.bridge {
+            return Err(StepError::Codec);
+        }
+        self.inspect(expected, bytes, true)?.ok_or(StepError::Codec)
+    }
+
+    fn inspect(
+        &self,
+        expected: State,
+        bytes: &[u8],
+        trace: bool,
+    ) -> Result<Option<wrap::Replay>, StepError> {
         let mut r = Reader::new(bytes);
         r.tag(self.protocol().1).ok_or(StepError::Codec)?;
         let mut outputs = Vec::with_capacity(self.nodes.len());
@@ -496,16 +555,34 @@ impl<'a> Graph<'a> {
             }
         }
         let opening = SlabOpening::from_bytes(part(&mut r)?).ok_or(StepError::Codec)?;
+        let canopies = if self.bridge {
+            Some(wrap::read(&mut r, &opening)?)
+        } else {
+            None
+        };
         r.finish().ok_or(StepError::Codec)?;
         let mut tx = BinTranscript::new(self.protocol().0);
-        let mut v = SlabVerifier::new(
+        let mut v = SlabVerifier::new_with_params(
             self.layout.clone(),
             &opening.commitment,
-            BinTarget::Classical128,
+            self.params()?,
             &statement,
             &mut tx,
         )
         .map_err(|e| StepError::Verifier(reason(e)))?;
+        if trace {
+            let mut rec = crate::transcript_tape::TranscriptRecorder::new(wrap::LABEL);
+            rec.absorb_const_words(&self.params()?.descriptor_words());
+            rec.absorb_const_words(&self.layout.descriptor_words());
+            rec.absorb_const_header(&statement);
+            rec.absorb_const_digest(&opening.commitment.root);
+            rec.absorb_const_word(0);
+            let mut native = tx.clone();
+            native.absorb_word(b"run", 0);
+            let gkr = &combined.as_ref().ok_or(StepError::Codec)?.0;
+            crate::keccak_gkr::packed::check_recording(rec, native, gkr)
+                .map_err(StepError::Verifier)?;
+        }
         if let Some(shared) = &self.shared {
             v.run(shared, &combined.ok_or(StepError::Codec)?, &mut tx)
                 .map_err(|e| StepError::Verifier(reason(e)))?;
@@ -528,8 +605,13 @@ impl<'a> Graph<'a> {
                     .map_err(|e| StepError::Verifier(reason(e)))?;
             }
         }
+        let before = trace.then(|| tx.clone());
         v.finish(&opening, &mut tx)
-            .map_err(|e| StepError::Verifier(reason(e)))
+            .map_err(|e| StepError::Verifier(reason(e)))?;
+        match (before, canopies) {
+            (Some(prefix), Some(c)) => wrap::replay(prefix, tx, opening, c).map(Some),
+            _ => Ok(None),
+        }
     }
 }
 

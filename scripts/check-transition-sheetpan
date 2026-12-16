@@ -23,6 +23,7 @@ MODULES = [
     (NOTES, "TransitionPacking"),
     (NOTES, "EndpointInduction"),
     (NOTES, "SheetpanDag"),
+    (NOTES, "BinaryInner"),
 ]
 
 
