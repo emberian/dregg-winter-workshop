@@ -17,6 +17,7 @@ pin=e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
 [[ $(wc -l <index) == 256 ]]
 python3 -B "$here/plan.py" --check --positions 9 --index index >plan.json
 if [[ $arm == epoch ]]; then
+    if [[ ${GPU_REBUILD:-0} == 1 ]]; then test -x "$bin/rebuild"; fi
     "$bin/epoch" "$model" test-namespace
 fi
 /usr/bin/time -v "$bin/driver" "$model" france 5 >ref.log 2>&1
@@ -35,4 +36,10 @@ AUDIT=1 /usr/bin/time -v "$bin/driver" "$model" france 5 "$bin/$arm" "${args[@]}
 grep -E '^(completed|generation|transcript|PASS)' "$arm.log"
 grep -q '^completed calls=1280 rows=9$' "$arm.log"
 cmp <(grep '^transcript ' ref.log) <(grep '^transcript ' "$arm.log")
+if [[ $arm == epoch && ${GPU_REBUILD:-0} == 1 ]]; then
+    /usr/bin/time -v "$bin/rebuild" "$model" >gpu-full.log 2>&1
+    if [[ -n ${RETAIN_DOWN:-} ]]; then
+        "$bin/rebuild" --replay-down >replay-down.log
+    fi
+fi
 python3 -B "$here/report.py" . >result.json

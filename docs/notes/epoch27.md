@@ -36,6 +36,30 @@ The public compilation is still 73% of preparation. The time reduction across bo
 
 These are observations on a Ryzen AI 9 HX PRO 370 with a Radeon 890M and shared host load. Both preparation jobs used the same CPU affinity (0–11) and resource controls. The comparison includes differences in library builds and competing jobs. No isolated causal speedup is attributed to one kernel.
 
+## SIMD and Vulkan follow-up
+
+**The public GPU rebuild took 423.79 s across all 256 matrices.** All 249,561,088 public coefficients and all 499,122,176 personalized coefficients matched the CPU inventory used for the successful generation. This rebuild is a separate experiment. The public compilation and two-key personalization overlap, and the job includes compression, restoration, full comparisons and writing all down projections. It excludes the buyer's private sketch generation, so comparing 423.79 s directly to the cold 1,175.88 s as a speedup would be misleading.
+
+| Overlapping stage | Cumulative seconds |
+|---|---:|
+| Producer including GGUF input, window generation, quantization, copies and GPU | 419.55 |
+| Device kernel time within producer | 289.77 |
+| CPU fold, digit generation, NTTs and public mask construction | 109.95 |
+| Encode and decode | 9.77 + 9.76 |
+| Contract restored digits with both uploads | 104.92 |
+
+We retained the 64 down-projection tables, totaling 5,473,566,720 bytes. A new process read them, decoded them and reproduced all 41,943,040 personalized values in **10.51 seconds**, including comparison with the saved answers. Reads took 1.26 s, decoding 0.58 s, and both-key application 6.77 s. No cache flush, cold-storage or network measurement was attempted. No GPU compilation was needed on replay. This is the measured subset of the cache, not a full-trunk disk replay. An independent Vulkan test also checked every coefficient at all 2,048 shifts with extreme signed inputs, including slab boundaries and the negacyclic wrap.
+
+The first compiler did a degree-2,048 transform per 32-weight input tile and output column. The CPU version in the table instead uses AVX-512 VNNI to compute those correlations directly. Its remaining transform-domain fold evaluated 32 terms at 2,048 slots for each of 32 rotations across 121,856 output blocks. That is 255,550,554,112 modular products just for the inner sum.
+
+The next [coefficient fold](../../hfhss/crates/dark-pouw/src/stream_reinspire/coeff_fold.rs) uses signed shifts. For a baby automorphism a and an inverse giant automorphism b, form the sum of the input polynomials shifted by a⁻¹bj. Each shift is two contiguous spans with the negacyclic sign at the wrap. Apply a once and divide by 32. Since q ≡ 1 mod 32, adding the appropriate small multiple of q makes division a right shift. The temporary sum including the correction is at most 63q, below 2⁶⁴. The fallback still handles other shapes. The inner digit loop also used to request 8,984,199,168 tiny temporary vectors across the model. It now writes biased radix-128 digits directly. Weight registration and sketch creation each retain one weight digest check and no longer repeat that traversal inside the same operation.
+
+A stride-four diagnostic over 96 output blocks on each real geometry shortened the 17,408-wide correlation from 0.794/0.771 to 0.583/0.569 seconds. Visiting the overlap in that order retains seven of eight packed words. The shorter input widths did not consistently benefit. A more elaborate 16-start SIMD tile gave 0.604/0.623 seconds on the wide input and was dropped. These are kernel diagnostics only.
+
+The [Vulkan rebuild](../../scripts/epoch27/rebuild.rs) uses the existing [GPU scan](../../dark-pouw/stream-gpu.cpp) on 128-row slabs of centered public polynomials with 31 negated halo coefficients. The GPU producer reads the GGUF and computes the next matrix while the CPU folds the preceding result, encodes and decodes the digit cache, and contracts both public uploads. Only one matrix can be handed off at a time. The CPU job compares the restored digits to the fresh digits before use. It then compares every public polynomial and both sets of 64 masks against the saved 27B CPU run. This checks compiler and cache equivalence. It does not rerun token generation or build private sketches. Timers overlap, and device time is included in the producer timer. After this measurement a copy of the coefficient columns was replaced with a borrow and duplicate hash traversals were removed. The recorded wall time gives neither change any speed credit.
+
+The [cache codec](../../hfhss/crates/dark-pouw/src/stream_reinspire/digit_cache.rs) stores nine balanced digits in 58 bits by combining the eight low-digit biases and using the allowed centered interval to recover the high digit. Each 663,552-byte block takes 534,528 bytes. The 60.66 GiB total covers digits only. The separate public output masks, verifier material and per-key masks are additional. Cache decoding checks canonical representation. A real deployment must separately authenticate cache identity and contents. This test uses independent, previously computed response banks as its oracle. It reconstructs only public uploads from the local test seeds. It never reissues an activation query.
+
 ## The dependency that matters
 
 For a row and a public integer matrix W, abbreviate the input ciphertext as b and the key-switch upload as K. Suppress the slot extraction in this equation.
@@ -120,5 +144,7 @@ python3 scripts/epoch27/plan.py --check --positions 64 --index "$HOME/mdpool/bon
 To compare public data across two completed epoch jobs, run `"$bin/check_public" FIRST_DIR SECOND_DIR` on the buyer host. Only the public descriptors and masks are compared. Never send the complete records to the worker. The default run script uses fresh benchmark seeds, checks the fixed model pin, verifies the index geometry and records a local manifest against accidental file changes. It cannot provide anti-rollback against an attacker who controls the directory.
 
 The regression suite checks the two ring sizes, sparse and signed-digit kernels, caller and key binding, mask slicing, sketch retirement and wrong-key responses. It exercises the range accumulation on a single thread as well. The setup helper accepted a 17,408 × 2,048 down slice and refused a 17,536-wide operand and a buffer over 64 MiB. To rerun the CPU tests on the host, use `swarm-build cargo test --locked --release -p dark-pouw --lib -- bsgs epoch_ adjoint_tiles compile_fast --test-threads=1`. Set `REQUIRE_VNNI=1` for the harness build on the tested x86 host to require the hardware canary.
+
+To opt into the Vulkan rebuild after a fresh epoch run, set `GPU_REBUILD=1`. With `RETAIN_DOWN=1` the benchmark also retains the public tables for the 64 down projections and checks their replay from disk. To repeat only that replay, run `"$bin/rebuild" --replay-down` inside that private directory. The rebuild is a local diagnostic against existing records and needs the same optional Vulkan build as R1.
 
 For the optional R1 build, set `EPOCH_DPW_BUILD` to the directory containing `libdark-pouw.a` and the CMake test target's flags, and `EPOCH_GGML_LIB` to the directory containing `libggml.so` and the matching backend libraries. An existing compatible node rlib in a Cargo deps directory can be supplied via `EPOCH_NODE_RLIB`. The toolchain must match its compiler. This run used the resident dev-profile node library and optimized cryptographic helpers, including a private build without target-cpu=native after a compiler crash in unrelated dependencies. The first offline job used an earlier warm release library. The arithmetic counters and equality checks are stronger comparisons than isolated speed ratios under these conditions.
