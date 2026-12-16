@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# No GPU toolkit required. Only the arithmetic entry points run locally.
+set -euo pipefail
+umask 077
+ulimit -c 0
+here=$(cd "$(dirname "$0")" && pwd)
+hellas=${HELLAS_ROOT:-$HOME/hellas}
+work=$(mktemp -d "${TMPDIR:-/tmp}/epoch27-catena.XXXXXXXX")
+trap 'rm -f "$work"/{Cargo.lock,Cargo.toml,main.rs,projection.hex,memory.hex,generated.inc,bounds}; rmdir "$work" 2>/dev/null || true' EXIT
+if [[ $# != 0 && $# != 2 ]]; then
+    echo 'usage: run [MODEL.gguf CAPTURE] or run --emit generated.inc' >&2
+    exit 2
+fi
+ln -s "$here/emit.rs" "$work/main.rs"
+ln -s "$here/projection.hex" "$work/projection.hex"
+ln -s "$hellas/catena-models/src/catena/memory.hex" "$work/memory.hex"
+cat > "$work/Cargo.toml" <<TOML
+[workspace]
+[package]
+name="bonsai-catena"
+version="0.1.0"
+edition="2024"
+[[bin]]
+name="bonsai-catena"
+path="main.rs"
+[dependencies]
+catena-lang={path="$hellas/catena-lang/catena-lang",default-features=false}
+metacat="=0.3.0"
+[profile.dev]
+opt-level=1
+debug=0
+TOML
+export CARGO_TARGET_DIR="${CATENA_TEST_TARGET:-${XDG_CACHE_HOME:-$HOME/.cache}/epoch27-catena}"
+cargo run -q -j 2 --manifest-path "$work/Cargo.toml" > "$work/generated.inc"
+if [[ ${1:-} == --emit ]]; then
+    # Produce an include for a different CPU host.
+    (set -C; cat "$work/generated.inc" > "$2")
+    exit
+fi
+"${CXX:-c++}" -std=c++17 -O3 -march=native -ffp-contract=off -I"$work" "$here/bounds.cpp" -o "$work/bounds"
+if [[ $# == 2 ]]; then
+    test "$(shasum -a 256 "$1" | cut -d' ' -f1)" = e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431
+fi
+"$work/bounds" "$@"

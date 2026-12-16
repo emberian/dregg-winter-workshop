@@ -1,0 +1,50 @@
+# One PTQ1_0 step. Inputs are a running biased dot, x+512, packed byte,
+# digit weight (1,3,9,27 or 81), and group scale from 0 through 127.
+(def program bonsai.trit : {(u64 val) (u64 val)} -> (u64 val) =
+ ([byte power.]
+  ({[.byte] [.power]} stdlib.models.memory.u64.mul [rotate.])
+  ({[.rotate] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.rem [low.])
+  ({[.low] (const.u64.0x0000000000000003)} stdlib.models.memory.u64.mul [shift.])
+  ({[.shift] (const.u64.0x0000000000000100)} stdlib.models.memory.u64.div)
+ ))
+(def program exact : {(u64 val) (u64 val) (u64 val) (u64 val) (u64 val)} -> (u64 val) =
+ ([acc x byte power scale.]
+  ({[.byte] [.power]} bonsai.trit [trit.])
+  ({[.trit] [.scale]} stdlib.models.memory.u64.mul [w.])
+  ({[.w] [.x]} stdlib.models.memory.u64.mul [wx.])
+  ({[.scale] [.x]} stdlib.models.memory.u64.mul [sx.])
+  ({[.w] (const.u64.0x0000000000000200)} stdlib.models.memory.u64.mul [correction.])
+  ({[.scale] (const.u64.0x0000000000000200)} stdlib.models.memory.u64.mul [base.])
+  ({[.wx] (const.u64.0x000000000000fe00)} stdlib.models.memory.u64.add [u.])
+  ({[.u] [.base]} stdlib.models.memory.u64.add [v.])
+  ({[.v] [.correction]} stdlib.models.memory.u64.sub [q.])
+  ({[.q] [.sx]} stdlib.models.memory.u64.sub [term.])
+  ({[.acc] [.term]} stdlib.models.memory.u64.add)
+ ))
+# The coarse input is floor(x/4)+128. The two lanes hold simultaneous
+# lower and upper score bounds, each with bias 512*127 per step.
+(def program interval : {(u64 val) (u64 val) (u64 val) (u64 val) (u64 val)} -> (u64 val) =
+ ([acc high byte power scale.]
+  ({[.byte] [.power]} bonsai.trit [trit.])
+  ({[.trit] (const.u64.0x0000000000000002)} stdlib.models.memory.u64.div [pos.])
+  ({(const.u64.0x0000000000000002) [.trit]} stdlib.models.memory.u64.sub [opposite.])
+  ({[.opposite] (const.u64.0x0000000000000002)} stdlib.models.memory.u64.div [neg.])
+  ({[.pos] [.neg]} stdlib.models.memory.u64.add [nonzero.])
+  ({(const.u64.0x0000000000000001) [.nonzero]} stdlib.models.memory.u64.sub [zero.])
+  ({[.high] (const.u64.0x0000000000000004)} stdlib.models.memory.u64.mul [lo.])
+  ({(const.u64.0x00000000000003fd) [.lo]} stdlib.models.memory.u64.sub [nlo.])
+  ({[.pos] [.lo]} stdlib.models.memory.u64.mul [p.])
+  ({[.neg] [.nlo]} stdlib.models.memory.u64.mul [n.])
+  ({[.zero] (const.u64.0x0000000000000200)} stdlib.models.memory.u64.mul [z.])
+  ({[.p] [.n]} stdlib.models.memory.u64.add [pn.])
+  ({[.pn] [.z]} stdlib.models.memory.u64.add [pnz.])
+  ({[.pnz] [.scale]} stdlib.models.memory.u64.mul [scaled.])
+  ({(const.u64.0x000000000000007f) [.scale]} stdlib.models.memory.u64.sub [rest.])
+  ({[.rest] (const.u64.0x0000000000000200)} stdlib.models.memory.u64.mul [bias.])
+  ({[.scaled] [.bias]} stdlib.models.memory.u64.add [lower.])
+  ({[.lower] (const.u64.0x0000000100000001)} stdlib.models.memory.u64.mul [pair.])
+  ({[.nonzero] [.scale]} stdlib.models.memory.u64.mul [abs.])
+  ({[.abs] (const.u64.0x0000000300000000)} stdlib.models.memory.u64.mul [delta.])
+  ({[.pair] [.delta]} stdlib.models.memory.u64.add [term.])
+  ({[.acc] [.term]} stdlib.models.memory.u64.add)
+ ))
