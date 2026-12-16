@@ -36,8 +36,12 @@ That would duplicate an external payment. The integrated path removed it.
 2. The real SBF reservation matches the prediction byte for byte. Retrying
    charges a transaction fee and leaves the principal untouched. The maker
    drops out. The solver key is chosen after funding. Two local vaults
-   execute valid orders for 5,000,000 and 5,000,001 lamports. Only the
-   original order passes the SDK and Lair. An altered checkpoint signature
+   execute valid orders for 5,000,000 and 5,000,001 lamports. The control order also funds a separate PDA in a bank fork. Routing its
+   verified claim to the original PDA returns `InvalidInstructionData` at
+   instruction 2. Both reservations, the uploaded proof and the solver
+   balance remain unchanged. Retargeting the unmodified packet to its own
+   PDA pays 5,000,001. Its own valid receipt fails the original SDK and
+   Lair checks. An altered checkpoint signature
    and an altered bank acknowledgement both fail.
 3. At local era 12 the Lair reuses SoonId 1. At 13 and 15 it reattaches
    as SoonId 2 with the original admission as payload. The portal excludes
@@ -59,15 +63,19 @@ That would duplicate an external payment. The integrated path removed it.
    fresh executors resume after controller copies of approvals, responses,
    prior images and witnesses are moved offline. Both return the same
    terminal decision. A third process compares the complete outcome.
-   The archive stays byte-identical. Missing winner data and a wrong
+   The archive stays byte-identical. The parent compares the recovered
+   intent and all 596 public order bytes against the original. The cold
+   owner builds a depth-16 JSP2 withdrawal statement and witness trace for
+   100 wei. A wrong spend key or changed sibling fails. The trace alone
+   cannot release ETH. Missing winner data and a wrong
    terminal guard fail closed.
 
 ## Evidence and costs
 
-With the adapter and SDK at `2355c4a9c`, one unoptimized run took 3.02 s
+With the adapter and SDK at `2355c4a9c`, one unoptimized run took 4.68 s
 after compilation for both orders and controls. The approval was 3,786 B,
-the delayed DRGFEV04 proof 4,356 B, the terminal account 605 B and the
-paid authority directory 24,809 B. Proof sizes vary. The directory excludes
+the delayed DRGFEV04 proof 4,324 B, the terminal account 605 B and the
+paid authority directory 24,777 B. Proof sizes vary. The directory excludes
 the bank, deployment configuration, controller copies and temporary uploads.
 The terminal read reconstructed 100 wei at position 5.
 
@@ -101,9 +109,20 @@ GLM and Kimi independently flagged the early local balance, missing refund,
 signing interruption and retained controller data. The checks above exercise
 their replacements. A proposed oversize winner exceeded the sum of the
 actual bounded inputs. The writer now also checks the 64 KiB reader bound.
+The signing guard deliberately uses one slot per executor, Lair ID and
+sequence zero, independent of order and kernel. A different signed
+request cannot take it. Use a dedicated identity per order. The portal's
+existing competing-successors test rejects a different winner. An
+admission-specific advisory lock serializes calls to the live signer.
+A hung signer can delay progress. The immutable choice protects against
+equivocation, not repeated calls to the same signer after a lost response.
+
 A replay runs native verification and private staging again, with no bank
 submission. A separate durable external portal would need its own receipt
 or adoption protocol before replaying irreversible effects there.
+
+The integration run and five scoped interchain, rollback and publication
+tests passed. The full zkVM library also checked without cap-fold.
 
 The fixture administers checkpoint selection and the bank reader. It
 injects a DRGXCP01 checkpoint into LiteSVM. No consensus or cross-chain

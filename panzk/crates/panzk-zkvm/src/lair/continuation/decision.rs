@@ -86,6 +86,7 @@ impl Policy {
     ) -> Result<Id> {
         let mut s = self.load(dir, pin, home)?;
         let encoded = proof.encode()?;
+        let _signing_lock = archive::signing_lock(dir, pin.admission)?;
         let era = if let Some((_, prepared, original, _)) = self.draft(dir, pin)? {
             require(
                 prepared.encode()? == encoded,

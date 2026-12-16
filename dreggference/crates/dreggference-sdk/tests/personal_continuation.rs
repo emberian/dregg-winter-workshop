@@ -181,7 +181,40 @@ fn role(root: &Path, phase: &str) {
             u64::from(note.index),
             &t.target_chain_scope,
         );
-        assert_ne!(nf, [0; 32]);
+        use dreggference_wire::pool5_joinsplit_evm::{
+            EvmNote, Pool5JoinSplitEvmInput as Input, Pool5JoinSplitEvmWitness as Witness,
+        };
+        let input = Input {
+            is_dummy: false,
+            sk_spend: [77; 32],
+            guardian_policy_root: [0; 32],
+            note: note.note,
+            leaf_idx: u64::from(note.index),
+            path: note.path,
+        };
+        let mut dummy = input.clone();
+        dummy.is_dummy = true;
+        dummy.note.amount = 0;
+        let mut spend = Witness {
+            pool_scope: t.target_chain_scope,
+            pool_root: note.root,
+            tx_asset: note.note.asset,
+            depth: input.path.len(),
+            inputs: [input, dummy],
+            outputs: std::array::from_fn(|i| {
+                EvmNote::standard(t.buy_asset, 0, owner(81), [i as u8 + 1; 24])
+            }),
+            pub_out: note.note.amount,
+            recipient: [21; 20],
+            memo_hash: [0; 32],
+        };
+        let (statement, _, _) = spend.build_quarter_trace().unwrap();
+        assert_eq!((statement.nf0, statement.pub_out), (nf, 100));
+        spend.inputs[0].sk_spend = [78; 32];
+        assert!(spend.build_quarter_trace().is_err());
+        spend.inputs[0].sk_spend = [77; 32];
+        spend.inputs[0].path[0].siblings[0][0] ^= 1;
+        assert!(spend.build_quarter_trace().is_err());
 
         println!(
             "Cold receipt, {} B terminal, {} wei at {}, {} lamports paid",
@@ -358,7 +391,11 @@ fn role(root: &Path, phase: &str) {
                 (
                     format!("{name}/pin.bin"),
                     format!("{name}/fill.bin"),
-                    "bank-receipt",
+                    if name == "other" {
+                        "other-receipt"
+                    } else {
+                        "bank-receipt"
+                    },
                 )
             };
             let proof = Evidence {
@@ -609,6 +646,27 @@ fn exercise(root: &Path, refund_only: bool) {
         100_000_000
     );
     assert_eq!(vm.get_account(&address).unwrap(), open);
+    // Independent bank branch for a genuine second payment. It has the
+    // same original PDA too. Only this branch signs a second reserve.
+    let mut other_vm = vm.clone();
+    let (other, expected_other) = p.opening(home(&p), &alternate).unwrap();
+    let other_address = origin::reservation(program, other.intent_id());
+    send(
+        &mut other_vm,
+        &[origin::reserve(
+            &p.lane,
+            p.order,
+            &other,
+            maker.pubkey(),
+            adapter,
+            RefundRule::ProvenEmpty,
+        )],
+        &[&maker],
+        true,
+    );
+    let other_open = other_vm.get_account(&other_address).unwrap();
+    assert_eq!(other_open.data, expected_other);
+    assert_eq!(other_open.lamports, open.lamports + 1);
     drop(maker);
     save(&root.join("prior"), &open.data);
     run("fund");
@@ -664,6 +722,80 @@ fn exercise(root: &Path, refund_only: bool) {
         result: scratch.pubkey(),
         rent: vm.minimum_balance_for_rent_exemption(RESULT_BYTES),
     };
+    // Use a distinct signed strict proof on a fully funded twin order.
+    let other_raw = get("other/pin.bin");
+    let mut other_cp = vm.get_account(&checkpoint).unwrap();
+    other_cp.data[40..].copy_from_slice(&other_raw);
+    other_vm.set_account(checkpoint, other_cp).unwrap();
+    let other_watch = OriginWatch {
+        intent: other.intent_id(),
+        ..watch
+    };
+    let other_state = other_watch
+        .resume(
+            watch.genesis,
+            other_address,
+            other_open.owner,
+            &other_open.data,
+            None,
+        )
+        .unwrap();
+    let twin = relay
+        .claim_packets(
+            &other_state,
+            &p.lane,
+            &p.order,
+            &Checkpoint::decode(&other_raw).unwrap(),
+            &get("other/fill.bin"),
+            |n| other_vm.minimum_balance_for_rent_exemption(n),
+        )
+        .unwrap();
+    let (last, prefix) = twin.split_last().unwrap();
+    for upload in prefix {
+        send(&mut other_vm, upload, &[&payer, &scratch], true);
+    }
+    let mut wrong = last.clone();
+    let index = wrong
+        .iter()
+        .position(|ix| ix.program_id == program)
+        .unwrap();
+    assert_eq!(wrong[index].accounts[0].pubkey, other_address);
+    wrong[index].accounts[0].pubkey = address;
+    let scratch_before = other_vm.get_account(&scratch.pubkey());
+    let tx = build_zk_tx_v1(
+        &wrong,
+        &payer.pubkey(),
+        &[&payer, &scratch],
+        other_vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let failure = other_vm.send_transaction(tx).unwrap_err().err;
+    assert_eq!(
+        format!("{failure:?}"),
+        format!("InstructionError({index}, InvalidInstructionData)")
+    );
+    assert_eq!(other_vm.get_account(&scratch.pubkey()), scratch_before);
+    assert_eq!(other_vm.get_account(&address).unwrap(), open);
+    assert_eq!(other_vm.get_account(&other_address).unwrap(), other_open);
+    assert_eq!(other_vm.get_balance(&solver.pubkey()), None);
+    send(&mut other_vm, last, &[&payer, &scratch], true);
+    assert_eq!(other_vm.get_balance(&solver.pubkey()), Some(PRINCIPAL + 1));
+    let isolated = root.join("control");
+    fs::create_dir(&isolated).unwrap();
+    p.reserve_callback(&isolated, home(&p), &alternate).unwrap();
+    let other_pin = p
+        .fund(&isolated, home(&p), &alternate, &other_open.data, &key(2))
+        .unwrap();
+    let other_paid = other_vm.get_account(&other_address).unwrap();
+    save(
+        &root.join("other-receipt"),
+        &p.acknowledge(other_pin, &other_paid.data, &key(2)).unwrap(),
+    );
+    println!(
+        "Valid twin settled {} on its own PDA, original PDA refused at instruction {index}",
+        PRINCIPAL + 1
+    );
     let packets = relay
         .claim_packets(
             &state,
@@ -806,6 +938,12 @@ fn exercise(root: &Path, refund_only: bool) {
     cold_check(root, &p, pin, &terminal.data);
     let receipt = p.recover(&store, pin, home(&p)).unwrap();
     assert_eq!(receipt.confirmed.account, solver.pubkey().to_bytes());
+    assert_eq!(receipt.intent, t.intent_id());
+    let restored = Reservation::unpack(&receipt.confirmed.terminal).unwrap();
+    assert_eq!(
+        origin::order_bytes(&p.lane, &p.order, &restored.terms),
+        origin::order_bytes(&p.lane, &p.order, &t)
+    );
     let recipient = Keypair::new().pubkey();
     assert!(vm.get_account(&recipient).is_none());
     let onward = transfer(&solver.pubkey(), &recipient, receipt.confirmed.amount);
