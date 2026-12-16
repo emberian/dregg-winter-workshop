@@ -122,6 +122,46 @@ class Book:
             )
             return "reserved"
 
+    def bind_pair(self, first, second, *, previous):
+        """Replace one open maximum with two fixed holds in one transaction.
+
+        Only the trusted controller may narrow an assignment, after checking
+        that its new branch is sufficient and before funding either job.
+        A replay can confirm open holds. It cannot revive a retired job.
+        """
+        a, ca, amount_a = first
+        b, cb, amount_b = second
+        for value in (a, ca, b, cb):
+            _label(value)
+        old, x, y = map(_lamports, (previous, amount_a, amount_b))
+        if a == b or not 0 < amount_a <= previous or not amount_b:
+            raise ValueError("invalid pair")
+        with self._transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS paired (
+                job TEXT PRIMARY KEY, peer TEXT NOT NULL, prior BLOB
+            )""")
+            holds = dict((j, (c, amt, receipt)) for j, c, amt, receipt in db.execute(
+                "SELECT job, commitment, amount, receipt FROM holds WHERE job IN (?,?)", (a,b)
+            ))
+            history = db.execute(
+                "SELECT job, peer, prior FROM paired WHERE job IN (?,?)", (a,b)
+            ).fetchall()
+            if history:
+                if (set(history) == {(a,b,old), (b,a,None)}
+                        and holds == {a: (ca,x,None), b: (cb,y,None)}):
+                    return "replay"
+                raise ValueError("conflicting or closed pair")
+            if holds != {a: (ca, old, None)}:
+                raise ValueError("changed original hold")
+            remaining = self._free(db) + previous - amount_a - amount_b
+            if remaining < 0:
+                raise ValueError("insufficient capacity")
+            db.execute("UPDATE holds SET amount=? WHERE job=?", (x,a))
+            db.execute("INSERT INTO holds VALUES(?,?,?,NULL,NULL)", (b, cb, y))
+            db.executemany("INSERT INTO paired VALUES(?,?,?)", [(a,b,old), (b,a,None)])
+            db.execute("UPDATE capital SET free=? WHERE id=1", (_lamports(remaining),))
+            return "bound"
+
     def release(self, job, commitment, receipt, *, retired=0):
         """Return only the verified reusable portion. Retire sunk fees and
         inaccessible balances permanently. No positive earnings are added.

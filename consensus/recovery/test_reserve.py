@@ -44,6 +44,8 @@ def _crash(path, operation, before_commit):
     book = cls.open_existing(path, scope=SCOPE, capacity=SINGLE)
     if operation == "reserve":
         book.reserve("a", "A", SINGLE)
+    elif operation == "pair":
+        book.bind_pair(("a", "A", 5_000), ("b", "B", SINGLE - 5_000), previous=SINGLE)
     else:
         book.release("a", "A", "r", retired=5_000)
     os._exit(18)  # Commit completed, caller never got the reply.
@@ -58,6 +60,41 @@ class CapitalTests(unittest.TestCase):
 
     def existing(self, capacity=SINGLE):
         return Book.open_existing(self.path, scope=SCOPE, capacity=capacity)
+
+    def test_bind_pair_across_controller_death(self):
+        book = Book(self.path, scope=SCOPE, capacity=SINGLE)
+        book.reserve("a", "A", SINGLE)
+        pair = (("a", "A", 5_000), ("b", "B", SINGLE - 5_000))
+        for before in (True, False):
+            cut = self.ctx.Process(target=_crash, args=(self.path, "pair", before))
+            cut.start()
+            cut.join(10)
+            self.assertEqual(cut.exitcode, 17 if before else 18)
+            book = self.existing()
+            self.assertEqual(book.available(), 0)
+            if before:
+                self.assertEqual(book.reserve("a", "A", SINGLE), "replay")
+        self.assertEqual(book.bind_pair(*pair, previous=SINGLE), "replay")
+        with self.assertRaises(ValueError):
+            book.bind_pair(*reversed(pair), previous=SINGLE)
+        with self.assertRaises(ValueError):
+            book.reserve("a", "A", SINGLE)
+        book.release("a", "A", "cleaned", retired=5_000)
+        self.assertEqual(book.reserve(*pair[1]), "replay")
+        with self.assertRaises(ValueError):
+            book.bind_pair(*pair, previous=SINGLE)
+        with self.assertRaises(ValueError):
+            book.reserve("third", "third", 1)
+
+    def test_reservation_after_quote_blocks_pair_without_narrowing_original(self):
+        book = Book(self.path, scope=SCOPE, capacity=2_979_000)
+        book.reserve("a", "A", 2_078_120)
+        self.assertEqual(book.available(), 900_880)
+        self.existing(2_979_000).reserve("third", "C", 1)
+        with self.assertRaisesRegex(ValueError, "insufficient capacity"):
+            book.bind_pair(("a", "A", 900_880), ("b", "B", 2_078_120), previous=2_078_120)
+        self.assertEqual(book.reserve("a", "A", 2_078_120), "replay")
+        self.assertEqual(book.available(), 900_879)
 
     def concurrent(self, capacity, operations):
         gate = self.ctx.Barrier(len(operations))
