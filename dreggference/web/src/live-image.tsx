@@ -12,7 +12,8 @@ import { BROWSER_PAYWORD } from "./payword-statement";
 import { FUNDED_SWAP } from "./proof-history";
 import { TRANSFER } from "./coreceipt";
 import { Operation } from "./plates/operation";
-import { Compute } from "./plates/compute";
+import { Compute, registerRunItem } from "./plates/compute";
+import { FoldLanes } from "./plates/fold-lanes";
 import { Argument } from "./plates/argument";
 import { Settlement } from "./plates/settlement";
 import { Recursion, counter } from "./plates/recursion";
@@ -48,7 +49,9 @@ async function restore(id:string) {
     offerObject(await readPool());
   }else if(id.startsWith("tx/")){
     const signature=id.split("/")[1]!;
-    reflectEvidence(await loadEvidence(signature));
+    const b=await loadEvidence(signature);
+    reflectEvidence(b);
+    if(signature===PAYWORD && b.proofs.length)registerRunItem(ids(b,b.proofs.at(-1)!),id);
   }else if(viewId(id)==="sepolia")await (await import("./image-sepolia")).restoreSepolia();
   else if(id.startsWith("history/32"))await counter();
   else if(id.startsWith("research/"))await (await import("./research-evidence")).restoreResearchObject(id);
@@ -81,7 +84,7 @@ function ImageDesk(props:{initial:string;position:number}){
   const put=(id:string,pos?:number,replace=false)=>{
     const view=related() ? (copper()?"/copper":"/patch") : "";
     const route=entries.find(([key])=>key===id);
-    const name=route?.[2]??id;
+    const name=view&&pos===undefined ? (route?.[2]??id) : id;
     const hash=linkTo(name,pos)+view;
     if(location.hash!==hash)history[replace?"replaceState":"pushState"](null,"",hash);
   };
@@ -391,6 +394,7 @@ function ImageDesk(props:{initial:string;position:number}){
               <div id="im-scene-1" class="im-scene">
                 <Show when={p.proof&&p.vk} fallback={<div class="im-heading">Stage payload unavailable · <a href={"#explorer/"+b.signature}>Recover upload history</a></div>}>
                   <Argument {...plate(b,p,1)}/>
+                  <FoldLanes {...plate(b,p,1)}/>
                 </Show>
               </div>
               <div id="im-scene-2" class="im-scene"><Settlement {...plate(b,p,2)}/></div>
