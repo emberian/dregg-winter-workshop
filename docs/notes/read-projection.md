@@ -56,3 +56,20 @@ list of read ports with their wire indices and arm expressions.
 Correct port extraction, reuse of previously checked guards, Rust
 serialization, capacity checks, allocations, and binding the verifier's
 chosen image to any external state root remain separate obligations.
+
+## Bundled observations
+
+[ObservationBatch.lean](ObservationBatch.lean) checks the interleaving in
+[ArenaQuery::bundle](../../panzk/crates/panzk-zkvm/src/word_ivc/arena/projection.rs).
+Local word j of observation i occupies j × n + i. The row loop skips
+exhausted observations. For any positive count n, `bundle_iff` proves
+that the resulting constraints and the head's external port check hold
+exactly when every local trace satisfies its own rows and all four input
+and four result bindings. A singleton relies on the external check alone
+for those bindings. Larger batches repeat the head's pins alongside
+every other observation's pins.
+
+`bundle_exists` packs independent witnesses using remainder and quotient.
+`lane_reads` transfers the bounded read rule to any lane containing the
+normalized read rows. These statements concern the word equations and
+public ports, assuming the row loop covers the longest part.
