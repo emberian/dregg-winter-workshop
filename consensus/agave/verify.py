@@ -46,6 +46,7 @@ def authenticate(a, w):
         slot, a["version"], bytes.fromhex(w["block"]), w["footer"]
     )
     check(bank.hex() == w["bank"] and last.hex() == w["last"], "footer output")
+    check(len(w["parent_raw"]) == 4096, "parent vector length")
     rows = [
         Change(bytes.fromhex(x["key"]), image(x["old"]), image(x["new"]))
         for x in w["changes"]
@@ -57,6 +58,7 @@ def authenticate(a, w):
         rows,
     )
     changed = edge.authenticate(bank, last)
+    check(CLOCK in changed, "missing Clock")
     clock = changed[CLOCK]
     check(
         not clock.executable
@@ -102,9 +104,16 @@ def deployment(a, changed):
 
 
 def accept(a, p, w, credit=False):
-    rows, changed, now = authenticate(a, w)
+    """Run7 control requires externally replayed deployment history."""
+    record = _project(a, p, w["slot"], authenticate(a, w), credit)
+    check(record.hex() == w["record"], "record")
+    return record
+
+
+def _project(a, p, slot, verified, credit):
+    rows, changed, now = verified
     check(
-        w["slot"] == p["slot"] and p["genesis"] == a["genesis"],
+        slot == p["slot"] and p["genesis"] == a["genesis"],
         "requested network or slot",
     )
     route = Route(
@@ -116,9 +125,7 @@ def accept(a, p, w, credit=False):
     )
     record = route.record(changed)
     check(
-        record.hex() == w["record"]
-        and record[145:177].hex() == p["payer"]
-        and record[177:].hex() == p["payee"],
+        record[145:177].hex() == p["payer"] and record[177:].hex() == p["payee"],
         "record",
     )
     stamp = int.from_bytes(record[137:145], "big")
@@ -149,6 +156,26 @@ def accept(a, p, w, credit=False):
     return record
 
 
+def observe_credits(anchor, requests, witness):
+    """One certified code opening, many receiver-selected historical reads.
+
+    The caller pins the anchor and the requests. This local profile observes
+    one-lamport credits only. No claimed result or route comes from the archive.
+    """
+    check(0 < len(requests) <= 64, "read budget")
+    verified = authenticate(anchor, witness)
+    deployment(anchor, verified[1])
+    records = []
+    for request in requests:
+        record = _project(anchor, request, witness["slot"], verified, True)
+        check(
+            request["outcome"] == {1: "fill", 2: "expiry"}[record[136]],
+            "requested outcome",
+        )
+        records.append(record)
+    return tuple(records)
+
+
 def verify(d, gate=None, *, recovery=False):
     a = json.loads((d / "anchor.json").read_text())
     policy = json.loads((d / "policy.json").read_text())
@@ -173,9 +200,10 @@ def verify(d, gate=None, *, recovery=False):
         return out
     check(out["fill"] == out["credit"], "credit changed outcome")
     w = json.loads((d / "rollback.json").read_text())
-    _, changed, _ = authenticate(a, w)
+    rows, _, _ = authenticate(a, w)
     check(
-        w["slot"] == policy["rollback"] and out["fill"][64:96] not in changed,
+        w["slot"] == policy["rollback"]
+        and all(row.key != out["fill"][64:96] for row in rows),
         "rollback marker",
     )
     return out
