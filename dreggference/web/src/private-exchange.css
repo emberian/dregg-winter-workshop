@@ -121,3 +121,8 @@
 @container (max-width:440px) {
   .exchange .ex-signatures :is(th, td) {padding:6px 3px;font-size:12px}
 }
+
+.exchange .ex-visibility {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,254px),1fr));gap:1px;background:var(--rule);border:1px solid var(--rule);border-radius:6px;overflow:hidden}
+.exchange .ex-visibility p {display:flex;flex-direction:column;gap:5px;padding:12px 15px;background:var(--soft);line-height:1.5}
+.exchange .ex-visibility strong {color:var(--ink)}
+.exchange .ex-visibility a {align-self:flex-start;margin-top:auto;color:var(--blue);text-underline-offset:2px}
