@@ -26,6 +26,8 @@ mod named_forward;
 mod observer;
 #[path = "support/origin_ipc.rs"]
 mod origin_ipc;
+#[path = "support/origin_lair.rs"]
+mod origin_lair;
 #[path = "support/origin_restart.rs"]
 mod restart;
 use panzk_zkvm::{
@@ -39,6 +41,8 @@ struct Price {
     bytes: usize,
     cu: u64,
     fee: u64,
+    peak_cu: u64,
+    peak_bytes: usize,
 }
 
 impl std::ops::AddAssign for Price {
@@ -47,6 +51,8 @@ impl std::ops::AddAssign for Price {
         self.bytes += rhs.bytes;
         self.cu += rhs.cu;
         self.fee += rhs.fee;
+        self.peak_cu = self.peak_cu.max(rhs.peak_cu);
+        self.peak_bytes = self.peak_bytes.max(rhs.peak_bytes);
     }
 }
 
@@ -95,6 +101,8 @@ fn signed_packet(
         bytes,
         cu: meta.compute_units_consumed,
         fee: meta.fee,
+        peak_cu: meta.compute_units_consumed,
+        peak_bytes: bytes,
     };
     eprintln!("ops={ops:?} ok={ok} {price:?}");
     (price, signed)

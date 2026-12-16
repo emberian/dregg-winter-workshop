@@ -92,6 +92,7 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
         Address::new_unique(),
         rule,
         fill.claim.fill_timestamp - 1,
+        None,
         |_| {
             let read = |file: &str| std::fs::read(fixtures.join(file)).unwrap();
             let fill = |prefix: &str, index| {
@@ -115,6 +116,7 @@ fn exercise_rule(rule: RefundRule) -> Option<Vec<u8>> {
                     ("v3-", 0),
                     ("high-", 5),
                     ("large-", 255),
+                    ("v5-", 5),
                     ("v4-", 5),
                 ] {
                     cases.push(fill(prefix, Some(index)));
@@ -143,6 +145,7 @@ pub(super) fn exercise(
     adapter: Address,
     rule: RefundRule,
     now: u64,
+    call: Option<&origin_lair::Request>,
     after_funding: impl FnOnce(&[u8]) -> Vec<(Expected, Vec<u8>, Vec<u8>)>,
 ) -> Option<Vec<u8>> {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -197,6 +200,9 @@ pub(super) fn exercise(
         .unwrap();
     assert_eq!(live.maker, watch.maker.to_bytes());
     assert_eq!(live.terms, terms);
+    if let Some(call) = call {
+        call.check_open(&open.data);
+    }
     funded_call(&live, &lane, &order, now, terms.min_buy_amount, solver).unwrap();
     let mut mismatch = watch.policy;
     mismatch.rule = if rule == RefundRule::ProvenEmpty {
@@ -217,6 +223,17 @@ pub(super) fn exercise(
     let mut opening = None;
     for (expected, raw, proof) in after_funding(&signed) {
         let claimed = !matches!(expected, Expected::Empty | Expected::History(false, _));
+        let decision = call.map(|call| {
+            call.plan(
+                !claimed,
+                &raw,
+                &proof,
+                match &expected {
+                    Expected::History(_, a) => &a.headers,
+                    _ => &[],
+                },
+            )
+        });
         let mut price = funding;
         let mut vm = funded.clone();
         let checkpoint = Address::new_unique();
@@ -377,9 +394,15 @@ pub(super) fn exercise(
             if staged {
                 assert!(inline.is_err());
                 abandon_bad_upload(&vm, &packets, &signers, escrow);
-            } else {
+            } else if let Ok(inline) = inline {
                 assert_eq!(index, 0);
-                assert_eq!(packets[0], inline.unwrap());
+                assert_eq!(packets[0], inline);
+            } else {
+                // The whole staged witness fits beside account creation.
+                let complete = &packets[0][1];
+                assert_eq!(complete.data[0], if claimed { 5 } else { 6 });
+                assert_eq!(&complete.data[1..5], &[0; 4]);
+                assert_eq!(&complete.data[5..], proof);
             }
             let mut remaining = packets.clone();
             while remaining.len() > 1 {
@@ -604,6 +627,31 @@ pub(super) fn exercise(
             vm.get_balance(&watch.maker),
             Some(before + if claimed { 0 } else { amount })
         );
+        if let (Some(call), Some(decision)) = (call, decision) {
+            assert_eq!(final_account.owner, program);
+            let id = call.confirm(
+                decision,
+                &final_account.data,
+                if claimed { solver } else { watch.maker },
+                amount,
+                watch.intent,
+            );
+            // Aggregate public counters only. Never export controller archives.
+            println!(
+                "\nconfirmed {} {} {} {} {} {} {} {} {} {} {}",
+                if claimed { "paid" } else { "refunded" },
+                origin_ipc::hex(&watch.intent),
+                origin_ipc::hex(&id),
+                amount,
+                price.packets,
+                price.bytes,
+                price.cu,
+                price.peak_bytes,
+                price.peak_cu,
+                price.fee,
+                retained_rent
+            );
+        }
         let final_state = watch
             .resume(
                 lane.genesis,

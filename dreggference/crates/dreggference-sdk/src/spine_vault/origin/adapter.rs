@@ -136,8 +136,7 @@ impl Relay {
         const PAGE: usize = 3200;
         let size = 12 + bytes.len();
         let mut packets = vec![];
-        // Always start with a nonterminal upload. Keep enough room in
-        // the last transaction for the rent transfer, response and close.
+        // Both the first and last chunks can be the same packet.
         let mut cursor = 0;
         let chunk = |op: u8, start: usize, end: usize| Instruction {
             program_id: adapter,
@@ -150,27 +149,15 @@ impl Relay {
             ],
             data: [&[op][..], &(start as u32).to_le_bytes(), &bytes[start..end]].concat(),
         };
-        while cursor == 0 || bytes.len() - cursor > PAGE {
-            let end = (cursor + PAGE).min(bytes.len() - 1);
-            let mut upload = vec![];
-            if cursor == 0 {
-                upload.push(ix_create_scan_evidence_account(
-                    &adapter,
-                    &self.payer,
-                    &self.result,
-                    rent_min(size),
-                    size,
-                ));
-            }
-            upload.push(chunk(4, cursor, end));
-            packets.push(upload);
-            cursor = end;
-        }
-        let mut finish = vec![chunk(
-            if index.is_some() { 5 } else { 6 },
-            cursor,
-            bytes.len(),
-        )];
+        let create = ix_create_scan_evidence_account(
+            &adapter,
+            &self.payer,
+            &self.result,
+            rent_min(size),
+            size,
+        );
+        let op = if index.is_some() { 5 } else { 6 };
+        let mut finish = vec![chunk(op, 0, 0)];
         if let Some(position) =
             index.filter(|&i| i != 0 && state.watch.policy.rule == super::RefundRule::ProvenEmpty)
         {
@@ -191,6 +178,35 @@ impl Relay {
         }
         finish.push(response);
         finish.push(self.close(adapter));
+        // Opcodes 5/6 accept a complete witness at cursor zero. Measure
+        // the actual v1 frame including an optional historical close and
+        // its third signature. Keep both closes atomic even at the limit.
+        let mut frame = Vec::with_capacity(finish.len() + 2);
+        frame.push(create.clone());
+        frame.extend_from_slice(&finish);
+        frame.push(
+            Relay {
+                result: self.checkpoint,
+                ..*self
+            }
+            .close(adapter),
+        );
+        if history::packet_room(&self.payer, &frame, 3).is_some_and(|room| bytes.len() <= room) {
+            frame.pop();
+            frame[1] = chunk(op, 0, bytes.len());
+            return Ok(vec![frame]);
+        }
+        while cursor == 0 || bytes.len() - cursor > PAGE {
+            let end = (cursor + PAGE).min(bytes.len() - 1);
+            let mut upload = vec![];
+            if cursor == 0 {
+                upload.push(create.clone());
+            }
+            upload.push(chunk(4, cursor, end));
+            packets.push(upload);
+            cursor = end;
+        }
+        finish[0] = chunk(op, cursor, bytes.len());
         packets.push(finish);
         Ok(packets)
     }

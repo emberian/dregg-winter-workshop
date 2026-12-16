@@ -3,7 +3,7 @@
 The [wire verifier](../../dreggference/crates/dreggference-wire/src/solana_fill/evidence.rs)
 checks two possible histories of a native ETH order. The table below
 uses the original empty-vault fixtures. The [named browser journey](solana-exit.md)
-uses fresh orders and a later publication block. The relayer
+uses fresh orders and supports atomic or adjacent-block publication. The relayer
 must independently select the checkpoint and match the funded order.
 Choosing a checkpoint is still the job of a finality adapter.
 
@@ -21,6 +21,51 @@ initialization, a subsequent private spend and the [Solana origin
 transactions](solana-origin.md). The byte counts are raw witnesses before
 transport. The host and the optional SBF adapter use the same verifier.
 
+## Atomic publication on the existing vault
+
+Pass `--atomic` to the [local generator](../../dreggference/scripts/solana_fill_evidence.py).
+The solver signs one transaction whose initialization code calls
+`fillSolanaIntentOnTarget` with all supplied ETH, then `commitRoot` with
+zero value. Both calls go to the same independently selected vault.
+The code checks their success and return widths, reverts on failure and
+installs no helper runtime. The three events must come from the checked
+vault. No helper code hash, new custodian or other signing role enters
+the verifier.
+
+The atomic call keeps another insertion from separating delivery from
+its immediate root. On a discarded Anvil fork the test changes just the
+second selector, observes the first success and second failure in the
+call trace and checks a reverted receipt with no logs, unchanged vault
+ETH balance and unchanged vault storage root. The ordinary direct fill
+ABI still exists. A solver choosing it separately must arrange immediate
+publication under the existing rules. This change supplies no evidence
+for an old fill with intervening insertions, and does not guarantee
+archive availability or finality.
+
+One local fixture order inserted 100 wei at position 5. Each case included
+two unrelated transfers before the fill. The separate transaction case
+published after another transfer, and the atomic case put that transfer
+after the combined call. Gas covers the solver's fill and publication
+including creation in the atomic case. The control forks, setup, noise
+transactions and withdrawal are excluded.
+
+| Publication | Solver transactions | Target gas | Evidence |
+|---|---:|---:|---:|
+| Next block, DRGFEV04 | 2 | 149,418 | 4,356 B |
+| Atomic, DRGFEV05 | 1 | 165,543 | 3,403 B |
+| Atomic, no unrelated transfers | 1 | 165,543 | 3,235 B |
+
+An atomic fill in the same setup at receipt index 128 needed 3,751 B.
+A separate run at note position 255 with all prior deposits published
+needed 4,313 B. Crossing from position 4,095 to 4,096 reduced the
+witness from 4,182 to 3,635 bytes. All four variants verified against
+the original browser order with the Rust verifier.
+
+The SDK measures the signed v1 shape including growth
+rent and a possible cursor close. A small indexed witness can start and
+finish at cursor zero in one transaction. A larger one still uses the
+resumable upload. In either case, the temporary account must be funded.
+
 ## Contract between Lair and the verifier
 
 1. Pin the target execution block hash (32 bytes), big-endian chain ID
@@ -36,8 +81,9 @@ transport. The host and the optional SBF adapter use the same verifier.
    performs that check. The order is the first 596 bytes of the
    [browser export](../../dreggference/crates/dreggference-sdk/tests/fixtures/solana-fill.bin).
 3. For a positive, verify successful type-2 receipts against the authenticated
-   receipts roots. For a single block enforce fill index below publication
-   index. For adjacent blocks verify the parent hash, consecutive height
+   receipts roots. For an atomic receipt require exactly the ordered
+   insertion, fill and publication logs. For two receipts in a single
+   block enforce fill index below publication index. For adjacent blocks verify the parent hash, consecutive height
    and strictly increasing time before reading the parent's receipts root. Read the vault's insertion and
    [Solana fill](../../dreggference/lean/Dreggference/Evm/DreggFiVaultCrossChain.lean#L109)
    logs. The call declares 99 and delivers 100 wei. The actual amount
@@ -71,8 +117,11 @@ The [SDK packet builder](../../dreggference/crates/dreggference-sdk/src/spine_va
 has the relayer and a fresh ephemeral key sign a single v1 packet. They
 create an adapter-owned result, supply the witness and close the
 account atomically for small first-leaf and absence proofs. A larger
-positive or negative witness can use a signed upload and a final verify-and-close
-packet. See [storage and costs](solana-origin.md#checking-the-target-witness-in-sbf).
+positive or negative witness can use a signed upload and a final
+verify-and-close packet. Opcodes 5 and 6 also accept a complete witness
+at offset zero in the account creation packet. When using a
+[historical cursor](solana-history.md), its signer can close it in
+that same packet. See [storage and costs](solana-origin.md#checking-the-target-witness-in-sbf).
 
 | Opcode | Effect |
 |---|---|
@@ -120,6 +169,13 @@ index is a canonical unsigned integer. Its trie key is the RLP encoding
 of that integer, so index zero encodes as 0x80 and 128 as 0x8180.
 The proof consumes only hashed children, since inline children are
 present in the authenticated parent. Extra nodes are rejected.
+
+`DRGFEV05` has one canonical transaction index, one ordered receipt
+proof and the frontier. The wire unit test compares its full reconstructed
+852-byte fill, committed root and singleton outbox record against the
+adjacent-block fixture and rejects a different header pin, tag, receipt
+index, trie node or frontier. Reproduce the atomic fixture with
+`--position 5 --atomic`. The quiet control also sets `--before 0 --between 0`.
 
 The fixtures exercise transaction indices 2 and 4, then 128 and 130,
 and an adjacent-block pair at indices 2 and 1. To regenerate the large

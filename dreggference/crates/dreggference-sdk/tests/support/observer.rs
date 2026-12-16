@@ -16,6 +16,14 @@ impl FloorChecker for Fixed {
 }
 pub fn observer(era: u64) -> Lair<MacKeyring, Fixed> {
     let signer = MlDsa44VatSigner::from_seed([55; 32]);
+    build(42, signer.public_key(), era)
+}
+
+pub fn home(p: &panzk_zkvm::lair::continuation::Policy) -> Lair<MacKeyring, Fixed> {
+    build(p.lair_id, p.executor, p.start)
+}
+
+fn build(id: u64, pk: [u8; 1312], era: u64) -> Lair<MacKeyring, Fixed> {
     let meta = MetaState {
         vk: table_digest(&[]),
         floor_spec: [0; 50],
@@ -30,9 +38,9 @@ pub fn observer(era: u64) -> Lair<MacKeyring, Fixed> {
         current_measure: 0,
     };
     Lair::new(
-        42,
+        id,
         1,
-        signer.public_key(),
+        pk,
         BushelHost::new(
             MacKeyring::new(),
             Fixed,

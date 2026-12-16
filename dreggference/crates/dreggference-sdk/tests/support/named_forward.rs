@@ -11,8 +11,7 @@ use dreggference_sdk::{
 };
 use dreggference_wire::{
     interchain::{
-        drglink_bus_commit48, evm_pool_scope, solana_pool_scope, CrossChainCoReceiptTerms as Terms,
-        SolanaOpenOrder,
+        evm_pool_scope, solana_pool_scope, CrossChainCoReceiptTerms as Terms, SolanaOpenOrder,
     },
     protocol::NATIVE_SOL_MINT,
     solana_fill::SolanaFillLane,
@@ -22,11 +21,12 @@ use solana_address::Address;
 use zeroize::Zeroizing;
 
 pub(super) fn issue(
+    keys: super::origin_lair::Keys,
     maker: Address,
     program: Address,
     genesis: Address,
     fields: &[&str],
-) -> ApprovedEthOrder {
+) -> (ApprovedEthOrder, super::origin_lair::Request) {
     let [wallet, vault, pool, chain, now, lamports, wei, expiry] = fields else {
         panic!("missing order inputs")
     };
@@ -52,9 +52,6 @@ pub(super) fn issue(
         salt: draw_os_bytes().unwrap(),
     };
     let nonce = order.intent_nonce(lane.scope()).unwrap();
-    let words = |b: [u8; 32]| {
-        std::array::from_fn(|i| u64::from_le_bytes(b[8 * i..8 * i + 8].try_into().unwrap()))
-    };
     let terms = Terms {
         origin_chain_scope: solana_pool_scope(&lane.program, &lane.genesis, &lane.origin_pool),
         target_chain_scope: evm_pool_scope(lane.chain_id, &lane.vault, &lane.target_pool),
@@ -67,13 +64,10 @@ pub(super) fn issue(
         owner_root: limits.maker,
         target_proceeds_cm: [0; 32],
         expiry_timestamp: limits.expiry_timestamp,
-        drglink_bus_commit48: drglink_bus_commit48(
-            u64::from_le_bytes(*b"SOL-ETH1"),
-            words(nonce),
-            words(draw_os_bytes().unwrap()),
-        ),
+        drglink_bus_commit48: [0; 48],
         nonce,
     };
+    let (policy, owner, terms) = keys.propose(lane, order, terms, now);
     let payer = Payer::new();
     let address = payer.descriptor();
     let issuer = InvoiceIssuer::from_seed(&Zeroizing::new(draw_os_bytes().unwrap()));
@@ -117,7 +111,8 @@ pub(super) fn issue(
             .unwrap()
             .owner_auth_root
     );
-    resumed
+    let call = keys.approve(policy, owner, resumed.order().2, now);
+    (resumed, call)
 }
 
 pub(super) fn resume(approved: &ApprovedEthOrder) -> ApprovedEthOrder {

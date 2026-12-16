@@ -118,7 +118,7 @@ async function settle({request, first, scope, rpc, port, position, delivery}) {
     const transfers = process.env.SOLANA_HISTORY_EMPTY !== "1";
     execFileSync("python3", ["-B", generator, directory, "--order", approved,
       "--position", String(position), "--anvil-port", String(port), "--payout", payout,
-      "--delivery", String(delivery), "--delayed", "--history-links", String(links),
+      "--delivery", String(delivery), process.env.SOLANA_DELAYED === "1" ? "--delayed" : "--atomic", "--history-links", String(links),
       ...(transfers ? ["--history-transfers"] : [])], {stdio:"inherit"});
     // The paying branch reads its own head from the running bank before
     // opening the archive. The gap branch is a discarded local test fork.
@@ -144,11 +144,25 @@ async function settle({request, first, scope, rpc, port, position, delivery}) {
       assert.equal(evidence("pin"), pin);
       bank.stdin.end("claim " + ["pin","fill","empty-pin","empty"].map(evidence).join(" ") + "\n");
     }
+    const decisions = {};
+    for (const branch of ["paid","refunded"]) {
+      const [label, scoped, decision, amount, ...values] = await receive("confirmed");
+      assert.equal(label, branch);
+      assert.equal(scoped, intent);
+      decode(decision, 32);
+      assert.equal(BigInt(amount), lamports);
+      assert.equal(values.length, 7);
+      const [packets, bytes, cu, peakBytes, peakCu, fees, rent] = values.map(Number);
+      assert.ok(values.every(v => Number.isSafeInteger(Number(v)) && Number(v) > 0));
+      assert.ok(peakBytes <= 4096 && peakCu <= 1_400_000);
+      decisions[branch] = {decision, packets, bytes, cu, peakBytes, peakCu, fees, rent};
+    }
+    assert.notEqual(decisions.paid.decision, decisions.refunded.decision);
     const [opening] = await receive("opening");
     const cold = decode(opening, 1588);
     const [codeExit] = await completion;
     assert.equal(codeExit, 0, "Origin settlement failed");
-    return {cold, order};
+    return {cold, order, intent, decisions, links};
   } finally {
     lines.close();
     if (bank.exitCode === null) bank.kill();
@@ -177,7 +191,7 @@ export async function runExit({rpc, port, rows, reopen, tier, schedule, vault, s
   const expiry = now + BigInt(process.env.SOLANA_ETH_TTL ?? 3600);
   assert.ok(expiry > now);
   const request = {descriptor, vault:vault.slice(2).toLowerCase(), pool, chainId, now, lamports, wei, expiry};
-  const {cold, order} = await settle({request, first, scope, rpc, port, position, delivery});
+  const {cold, order, intent, decisions, links} = await settle({request, first, scope, rpc, port, position, delivery});
   assert.equal(cold.readUInt32BE(48), position);
   assert.equal(BigInt("0x" + cold.subarray(32,48).toString("hex")), delivery);
 
@@ -236,6 +250,17 @@ export async function runExit({rpc, port, rows, reopen, tier, schedule, vault, s
   assert.deepEqual(keccak_256(restored.getPublicKey().subarray(1)).slice(-20), destination);
   assert.equal(await balance(address) - before, delivery);
   assert.equal(held - await balance(vault), delivery);
-  console.log(JSON.stringify({tier, index:position, paidWei:String(delivery), openingBytes:cold.length,
-    proofMs:result.proofMs, proofBytes:result.proof.length/2, withdrawal}));
+  const report = {tier, index:position, paidWei:String(delivery), openingBytes:cold.length,
+    proofMs:result.proofMs, proofBytes:result.proof.length/2, withdrawal};
+  console.log(JSON.stringify(report));
+  // Local run summary, not a certificate. These are alternate bank forks.
+  if (process.env.SOLANA_RUN_SUMMARY) {
+    const summary = {schema:"dww/solana-order-run/v1", environment:"local", trustedCheckpoint:true,
+      publication:process.env.SOLANA_DELAYED === "1" ? "adjacent" : "atomic",
+      intent, reservedLamports:String(lamports), minimumWei:String(wei), links,
+      alternativeForks:decisions, paid:{tier,index:position,deliveredWei:String(delivery),
+        withdrawnWei:String(await balance(address)-before), openingBytes:cold.length,
+        proofBytes:report.proofBytes, transactions:withdrawal.transactions, gas:withdrawal.gas}};
+    writeFileSync(process.env.SOLANA_RUN_SUMMARY, JSON.stringify(summary,null,2)+"\n",{flag:"wx"});
+  }
 }

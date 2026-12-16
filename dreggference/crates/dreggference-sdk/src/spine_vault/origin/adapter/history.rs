@@ -33,7 +33,11 @@ fn delta(previous: &[u8], next: &[u8]) -> Vec<u8> {
     out
 }
 
-fn packet_room(payer: &Address, ixs: &[Instruction], signatures: usize) -> Option<usize> {
+pub(super) fn packet_room(
+    payer: &Address,
+    ixs: &[Instruction],
+    signatures: usize,
+) -> Option<usize> {
     use crate::pool_tab::{zk_v1_config, SOLANA_V1_TX_MAX_BYTES};
     use solana_message::{v1::Message, Hash};
     let msg =

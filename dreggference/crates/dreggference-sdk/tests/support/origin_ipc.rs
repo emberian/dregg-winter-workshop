@@ -42,7 +42,8 @@ fn signed_named_forward() {
     // local deployments. The channel models independently trusted setup.
     let program = Keypair::new().pubkey();
     let genesis = Keypair::new().pubkey();
-    let adapter = Keypair::new().pubkey();
+    let keys = origin_lair::Keys::fresh();
+    let adapter = keys.adapter();
     println!(
         "\ndeployment {} {} {}",
         hex(program.as_ref()),
@@ -58,7 +59,7 @@ fn signed_named_forward() {
     assert_eq!(fields.len(), 8);
     let now = fields[4].parse::<u64>().unwrap();
     let maker = Keypair::new();
-    let approved = named_forward::issue(maker.pubkey(), program, genesis, fields);
+    let (approved, call) = named_forward::issue(keys, maker.pubkey(), program, genesis, fields);
     let solver = Keypair::new();
     let payout = solver.pubkey();
     let opening = origin_adapter::exercise(
@@ -68,6 +69,7 @@ fn signed_named_forward() {
         adapter,
         RefundRule::ProvenEmpty,
         now,
+        Some(&call),
         |signed| {
             // Start on a fresh line even when libtest has printed a prefix.
             println!(

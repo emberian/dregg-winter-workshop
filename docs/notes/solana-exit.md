@@ -24,9 +24,10 @@ the settled reservation. No EVM event or snapshot reader enters recovery.
    Chrome checks the intended ETH note owner and
    closes. The [solver](../../dreggference/scripts/solana_fill_evidence.py)
    fills after five unrelated deposits of 1–5 wei. It declares 99 wei and
-   pays 100. The fill is transaction 2 and the root publication is
-   transaction 1 of the next block. [Execution evidence](solana-fill-evidence.md)
-   binds the two left siblings to the published root.
+   pays 100. The default transaction calls the vault twice and checks
+   both results. [Atomic publication](solana-fill-evidence.md) binds
+   all three events in one receipt. The negative control forces the
+   second call to fail and checks rollback of the first.
 4. The harness reads a retained head and verifies the vault runtime on
    its Anvil instance. By default this is 64 blocks **after** publication.
    The [history cursor](solana-history.md) authenticates the walk back to
@@ -50,7 +51,55 @@ local test control. The harness trusts the bank for inclusion and injects
 the destination checkpoint. These tests do not establish remote finality,
 real-world timeliness, durable enrollment or human approval.
 
-## Local measurements
+## One Powercall through actual withdrawal
+
+[Public test summary](solana-order-run.json) · [Controller](../../dreggference/crates/dreggference-sdk/tests/support/origin_lair.rs) · [Proof obligations](solana/OBLIGATIONS.md)
+
+The portal derives the real request port with the bus omitted from the
+inputs. The billing signer reviews those terms. The owner signs the
+same completed terms, reserves the callback and leaves before the maker
+funds the order. The local bank attests the exact open PDA. Both test
+forks copy the same pending directory. They are mutually exclusive
+histories. Never fork an authority directory for a live order.
+
+The original callback expires at era 13. At era 15 the controller
+reconstructs it from the funded approval and attaches another observation.
+It verifies the signed retained tip, complete descending chain and
+receipt or absence. Only after confirming the actual balance changes
+and exact predicted account does the test bank acknowledge the decision.
+A second submission at era 16 yields the same decision. A new process
+without signing keys replays the archive under the original policy and
+terminal pin. The recipient independently reconstructs the opening
+from the bank and its wallet checks and spends it. The Lair moves no SOL.
+
+| One local order with 64 nonempty descendants | Paid | Alternative refund |
+|---|---:|---:|
+| Signed Solana v1 transactions | 5 | 5 |
+| Signed bytes | 16,477 | 15,951 |
+| CU including funding and cleanup | 237,068 | 215,373 |
+| Peak CU | 60,715 | 57,683 |
+| Fees in lamports | 50,000 | 50,000 |
+| Permanent rent in lamports | 3,723,640 | 3,378,200 |
+
+The 3,348-byte DRGFEV05 evidence fit alongside both closes in one final
+transaction. A 3,497-byte fresh capture needed an additional upload.
+The paid branch used 165,567 target gas for fill and publication and
+101,647,094 gas for nine withdrawal transactions. The 77,648-byte
+Everyday80 proof withdrew exactly 100 wei. A separate Standard128
+run at index 15 with a direct checkpoint withdrew 177 wei under a
+2,000,000,001-lamport order. Both were local JSP2 payments.
+
+Run `SOLANA_RUN_SUMMARY=/new/path.json scripts/check-solana-intents --forward`
+with a new file path. The optional summary contains public test counters,
+intent and decision IDs, no signing material. It is an observation of a
+test, not an independently verifiable certificate. Set `SOLANA_DELAYED=1`
+for the adjacent-block control or `SOLANA_HISTORY_LINKS=0` for a direct
+checkpoint. The Lair envelope currently admits 50,000 bytes of evidence
+including the history and framing. Larger histories require a closer
+checkpoint or another representation. The signed tip is administered
+locally. The bank remains live during the two process restarts.
+
+## Earlier local measurements
 
 These earlier measurements use a direct pin (`SOLANA_HISTORY_LINKS=0`).
 Each row used a different vault, wallet, order and solver. The default

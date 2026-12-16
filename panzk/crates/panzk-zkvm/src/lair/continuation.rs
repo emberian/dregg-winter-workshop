@@ -20,7 +20,7 @@ use dreggference_wire::solana_fill::{
 };
 use dsig_field::keccak::keccak256;
 use std::path::Path;
-pub(in crate::lair) mod archive;
+mod archive;
 mod decision;
 
 type Id = [u8; 32];
@@ -93,6 +93,52 @@ pub struct Evidence {
     pub checkpoint: [u8; 92],
     pub witness: Vec<u8>,
     pub certificate: Signature,
+}
+
+impl Evidence {
+    // A receipt bundle is an RLP list, so this envelope is disjoint.
+    const WALK: &[u8; 8] = b"LSOLHST1";
+
+    /// Keep the original signed tip. Recheck the complete header walk on
+    /// every replay. No authority signs the archive's intermediate hashes.
+    pub fn with_history(mut self, headers: &[Vec<u8>]) -> Result<Self> {
+        require(
+            !headers.is_empty() && headers.len() <= evidence::history::MAX_LINKS as usize,
+            "history length",
+        )?;
+        let mut w = WireWriter::new();
+        w.raw(Self::WALK);
+        w.u8(headers.len() as u8);
+        for header in headers {
+            require(header.len() <= 4096, "header size")?;
+            w.blob(header);
+        }
+        w.blob(&self.witness);
+        self.witness = w.finish();
+        require(self.witness.len() <= 50000, "execution evidence size")?;
+        Ok(self)
+    }
+
+    fn target(&self, spine: Id, tip: Checkpoint) -> Result<(Checkpoint, &[u8])> {
+        require(self.witness.len() <= 50000, "execution evidence size")?;
+        let Some(bytes) = self.witness.strip_prefix(Self::WALK) else {
+            return Ok((tip, &self.witness));
+        };
+        let mut r = WireReader::new(bytes)?;
+        let count = r.u8()?;
+        require(
+            (1..=evidence::history::MAX_LINKS).contains(&count),
+            "history length",
+        )?;
+        let mut c = evidence::history::Cursor::new(spine, tip);
+        for _ in 0..count {
+            c = c.advance(r.blob(4096)?).map_err(WireError::nested)?;
+        }
+        let proof = r.blob(50000)?;
+        r.end()?;
+        c.check_target(proof).map_err(WireError::nested)?;
+        Ok((c.pin, proof))
+    }
 }
 
 pub struct Confirmed {
@@ -251,6 +297,19 @@ impl Policy {
             self.salt,
         )
         .map_err(WireError::nested)
+    }
+
+    /// Derive the actual request port for the recipient to review. This
+    /// performs no signing or publication. The payer must compare the full
+    /// reviewed terms with prepare's result before reserving the callback.
+    pub fn propose<A: CallAuthenticator, F: FloorChecker>(
+        &self,
+        home: Lair<A, F>,
+        terms: Terms,
+        funded_at: u64,
+    ) -> Result<Terms> {
+        require(terms.drglink_bus_commit48 == [0; 48], "cyclic request")?;
+        Ok(self.stage(home, terms, funded_at)?.pending.terms)
     }
 
     /// Persist these signed bytes before sending anything to the bank.
@@ -506,10 +565,10 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
                 ),
             "checkpoint authority",
         )?;
+        let (checkpoint, witness) = fill.target(p.lane.spine_scope, checkpoint)?;
         let active = self.reattach(p, pin, era)?;
         if fill.absence {
-            let empty =
-                evidence::verify_empty(&checkpoint, &fill.witness).map_err(WireError::nested)?;
+            let empty = evidence::verify_empty(&checkpoint, witness).map_err(WireError::nested)?;
             require(
                 empty.order[220..] == t.encode() && empty.order[156..188] == p.lane.spine_scope,
                 "absence for another order",
@@ -536,7 +595,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
                 callback: active,
             });
         }
-        let verified = evidence::verify(&checkpoint, &fill.witness).map_err(WireError::nested)?;
+        let verified = evidence::verify(&checkpoint, witness).map_err(WireError::nested)?;
         // The target authenticates scopes and nonce. The Spine is a local
         // routing choice and must be compared independently as well.
         require(

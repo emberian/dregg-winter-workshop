@@ -104,14 +104,46 @@ def target_call(terms, payout, declared):
     return bytes.fromhex("c79b6b83") + enc + word(declared) + payout
 
 
+def fill_and_commit(vault, fill_data, publish):
+    """One-shot private Osaka transaction. Leave no helper runtime.
+
+    The solver signs this initcode directly. Both calls target its chosen
+    vault. Each must succeed and return the expected ABI width. SBF relies
+    only on the vault's three ordered events under the authenticated header.
+    """
+    address = raw(vault)
+    assert len(address) == 20 and len(fill_data) == 516 and len(publish) == 4
+    payload = fill_data + publish
+
+    def code(offset):
+        # Copy both calldata slices into consecutive memory. CALL receives
+        # zero output space. RETURNDATASIZE checks the returned tuple.
+        init = bytearray(b"\x61" + len(payload).to_bytes(2, "big")
+                         + bytes([0x60, offset, 0x5f, 0x39]))
+        for start, size, value_op, returns in [
+            (0, len(fill_data), 0x34, 96),  # CALLVALUE, three words
+            (len(fill_data), 4, 0x5f, 32),  # PUSH0, one root
+        ]:
+            init.extend(bytes.fromhex("5f5f61") + size.to_bytes(2, "big")
+                        + b"\x61" + start.to_bytes(2, "big") + bytes([value_op, 0x73])
+                        + address + bytes.fromhex("5af1"))  # GAS, CALL
+            init.extend(bytes([0x3d, 0x60, returns, 0x14, 0x16]))  # EQ, AND success
+            init.extend(bytes([0x60, len(init) + 6, 0x57, 0x5f, 0x5f, 0xfd, 0x5b]))
+        return bytes(init) + b"\x00"  # STOP
+
+    return code(len(code(0))) + payload
+
+
 def mine_ordered(rpc, sender, calls, gas="0x200000"):
     """Mine one sender's nonce-ordered calls under manual mining."""
     nonce = int(rpc("eth_getTransactionCount", sender, "latest"), 16)
     submitted = {}
     for i, call in enumerate(calls):
         to, data, value = call
-        tx = dict(to=to, data="0x" + data.hex(), value=hex(value),
+        tx = dict(data="0x" + data.hex(), value=hex(value),
                   gas=gas if data else "0x5208", nonce=hex(nonce + i))
+        if to is not None:
+            tx["to"] = to
         tx["from"] = sender
         submitted[rpc("eth_sendTransaction", tx)] = call
     rpc("evm_mine")
@@ -175,15 +207,18 @@ def manual_mining(rpc):
 
 def generate(out, position=0, anvil_port=None, *, order=None, payout=None, delivery=None,
              delayed=False, legacy=False, before=2, between=1, publish_each=False,
-             osaka=local_osaka, history_links=0, history_transfers=False):
+             osaka=local_osaka, history_links=0, history_transfers=False, atomic=False):
     if not __debug__:
         raise RuntimeError("Evidence generation requires assertions enabled")
     if not 0 <= history_links <= 64:
         raise ValueError("History requires at most 64 descendants")
     if not 0 <= position <= 4096:
         raise ValueError("Rehearsal limits the number of local deposits to 4096")
-    if not 1 <= before <= 256 or not 1 <= between <= 256:
-        raise ValueError("Choose 1 to 256 unrelated transfers in each group")
+    minimum_noise = 0 if atomic else 1
+    if not minimum_noise <= before <= 256 or not minimum_noise <= between <= 256:
+        raise ValueError(f"Choose {minimum_noise} to 256 unrelated transfers in each group")
+    if atomic and (legacy or delayed):
+        raise ValueError("Atomic publication requires a single receipt")
     if legacy and (delayed or order is not None):
         raise ValueError("Legacy replay only supports a same-block fixture fill")
     fixture = None
@@ -311,6 +346,30 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
         fill = (vault, target_call(terms, payout, declared), delivery)
         commit = (vault, sig("commitRoot()"), 0)
 
+        if atomic:
+            fill = (None, fill_and_commit(vault, fill[1], commit[1]), delivery)
+
+        def reject_late_failure():
+            # Fail the *second* call on a discarded fork. Verify that the
+            # vault's balance and storage root, including its marker, survive.
+            def before_after():
+                proof = rpc("eth_getProof", vault, [], "latest")
+                return proof["balance"], proof["storageHash"]
+
+            with fork(rpc):
+                prior = before_after()
+                rpc("evm_setNextBlockTimestamp", timestamp)
+                bad = (None, fill[1][:-4] + bytes(4), delivery)
+                tx, = mine_ordered(rpc, sender, [bad])
+                r = rpc("eth_getTransactionReceipt", tx)
+                assert r["status"] == "0x0" and not r["logs"]
+                trace = rpc("debug_traceTransaction", tx, {"tracer": "callTracer"})
+                a, b = trace["calls"]
+                assert a["to"].lower() == b["to"].lower() == vault
+                assert not a.get("error") and len(raw(a["output"])) == 96
+                assert b.get("error") and before_after() == prior
+                print("reverted publication after successful fill; ETH and vault storage unchanged")
+
         def mine(calls):
             submitted = mine_ordered(rpc, sender, calls)
             b, h, pin = checkpoint()
@@ -337,9 +396,11 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
                 timestamp = max(latest + 1, int(time.time()))
                 if timestamp > expiry:
                     raise ValueError("Order expired before the solver could pay")
+            if atomic:
+                reject_late_failure()
             rpc("evm_setNextBlockTimestamp", timestamp)
             batch = [transfer] * (0 if legacy else before) + [fill]
-            publication = [transfer] * (0 if legacy else between) + [commit]
+            publication = [transfer] * (0 if legacy else between) + ([] if atomic else [commit])
             b, h, pin, mined = mine(batch if delayed else batch + publication)
             fill_header = h
             fill_block = b
@@ -348,13 +409,16 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
                 rpc("evm_setNextBlockTimestamp", timestamp + 12)
                 b, h, pin, mined = mine(publication)
                 assert b["parentHash"] == fill_block["hash"]
-            cr, cp = mined[commit]
+            cr, cp = (fr, fp) if atomic else mined[commit]
             fi, ci = (int(r["transactionIndex"], 16) for r in (fr, cr))
-            assert delayed or fi < ci
+            assert delayed or fi < ci or atomic
             filled = int(fill_block["timestamp"], 16)
             published = int(b["timestamp"], 16)
             assert filled <= expiry and (filled < published if delayed else filled == published)
-            event = fr["logs"][-1]
+            if atomic:
+                assert len(fr["logs"]) == 3
+                assert rpc("eth_getCode", fr["contractAddress"], "latest") == "0x"
+            event = fr["logs"][1]
             assert event["address"].lower() == vault
             assert list(map(raw, event["topics"][1:])) == [intent, key, terms[:32]]
             data = raw(event["data"])
@@ -365,9 +429,12 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
             state, scope = witness(b, word(2))
             assert word(scope) == terms[32:64]
             assert int(fr["logs"][0]["topics"][1], 16) == position
-            assert int(cr["logs"][0]["topics"][1], 16) == position + 1
-            assert int(cr["logs"][0]["data"], 16) == published
-            if legacy:
+            assert int(cr["logs"][-1]["topics"][1], 16) == position + 1
+            assert int(cr["logs"][-1]["data"], 16) == published
+            if atomic:
+                tag = b"DRGFEV05"
+                tail = [number(fi), fp, siblings]
+            elif legacy:
                 assert len(fp) == len(cp) == 2 and fp[0] == cp[0]
                 tag = b"DRGFEV02" if position else b"DRGFEV01"
                 tail = [*fp, cp[1], *([siblings] if position else [])]
@@ -379,7 +446,7 @@ def generate(out, position=0, anvil_port=None, *, order=None, payout=None, deliv
             (out / "pin.bin").write_bytes(pin)
             (out / "fill.bin").write_bytes(bundle)
             print(tag.decode(), "fill", fill_block["hash"], fi, "publication", b["hash"], ci,
-                  "gas", [int(r["gasUsed"], 16) for r in (fr, cr)], "bytes", len(bundle))
+                  "gas", [int(r["gasUsed"], 16) for r in ((fr,) if atomic else (fr, cr))], "bytes", len(bundle))
 
             # Capture the control before advancing beyond publication.
             with fork(rpc):
@@ -397,7 +464,8 @@ if __name__ == "__main__":
     parser.add_argument("--delivery", type=int, help="Wei to pay (default minimum + 1)")
     parser.add_argument("--publish-each", action="store_true", help="Publish every prior deposit to exercise a populated storage trie")
     parser.add_argument("--before", type=int, default=2, help="Transfers before the fill")
-    parser.add_argument("--between", type=int, default=1, help="Transfers before publication")
+    parser.add_argument("--between", type=int, default=1, help="Transfers before publication (after both calls if atomic)")
+    parser.add_argument("--atomic", action="store_true", help="Fill and publish in one solver transaction")
     parser.add_argument("--delayed", action="store_true", help="Publish in the next block")
     parser.add_argument("--history-transfers", action="store_true", help="Mine an unrelated transfer in every descendant")
     parser.add_argument("--history-links", type=int, default=0, help="Retain a later checkpoint on each local branch")
