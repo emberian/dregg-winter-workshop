@@ -10,6 +10,7 @@
 //! - [`BeltLatch`] monotonic outbound anti-equivocation with self-proving [`EquivocationProof`],
 //! - [`AnchorPortalHost`] downcalls (`Anchorcall`) & upcalls (`Powercall`).
 
+pub mod continuation;
 pub mod interchain;
 pub mod journal;
 

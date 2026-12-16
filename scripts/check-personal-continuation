@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Use swarm-build on workshop hosts. No live RPC or keys.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export DSIG_THREADS=2 RAYON_NUM_THREADS=2 CARGO_BUILD_JOBS=2
+export DWW_PERSONAL_RUN="$(mktemp -d)"
+echo "Private cold restart run $DWW_PERSONAL_RUN"
+export DREGG_PROGRAM_SO="${DREGG_PROGRAM_SO:-$PWD/dreggference/crates/dreggference-program/target/deploy/dreggference_program.so}"
+export DREGG_FILL_ADAPTER_SO="${DREGG_FILL_ADAPTER_SO:-$PWD/dreggference/crates/dreggference-fill-adapter/target/deploy/dreggference_fill_adapter.so}"
+for file in "$DREGG_PROGRAM_SO" "$DREGG_FILL_ADAPTER_SO" dreggference/evm/artifacts/DreggFiVault{,.init}.bin; do
+    test -s "$file" || { echo "Missing $file" >&2; exit 1; }
+done
+cargo test --offline --locked -j2 -p dreggference-sdk --test personal_continuation -- --ignored --exact cold_continuation --test-threads=1 --nocapture
+test -s "$DWW_PERSONAL_RUN/recovered"
