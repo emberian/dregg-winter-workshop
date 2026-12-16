@@ -30,6 +30,14 @@
 //! The relay is responsible for checking, before [`RelayPayTable::open_session`], that the escrow
 //! behind a [`HopPayOpen`] exists on its settlement layer with that `pay_root`, `max_ticks` and the
 //! price it charges.
+//!
+//! [`RelayPayTable::create_durable`] provisions a dedicated checked hop. Its
+//! cell admissions and ticks are persisted before success, and an exact
+//! latest-envelope retry can recover a missing acknowledgement through
+//! [`RelayPayTable::acknowledge_envelope`].
+
+mod recovery;
+pub use recovery::{HopContract, TickAck};
 
 use std::collections::HashMap;
 
@@ -71,8 +79,14 @@ pub enum RelayPayError {
     TableFull,
     /// Two hops of one circuit were given the same identifier.
     SharedHopIdentifier(&'static str),
+    /// Restored circuit payers must refer to the same sent-cell boundary.
+    CellCountMismatch,
     /// A tick envelope of the wrong length.
     MalformedEnvelope,
+    /// Storage failed or another writer advanced this meter. Reopen before retry.
+    Checkpoint,
+    /// This operation requires a dedicated durable session.
+    NotDurable,
 }
 
 impl From<TabVoucherError> for RelayPayError {
@@ -270,11 +284,12 @@ pub struct RelayPayTable {
     terms: RelayPayTerms,
     max_sessions: usize,
     sessions: HashMap<PaySessionId, RelayBandwidthGate>,
+    store: Option<recovery::Store>,
 }
 
 impl RelayPayTable {
     pub fn new(terms: RelayPayTerms, max_sessions: usize) -> Self {
-        Self { terms, max_sessions, sessions: HashMap::new() }
+        Self { terms, max_sessions, sessions: HashMap::new(), store: None }
     }
 
     pub fn terms(&self) -> RelayPayTerms {
@@ -304,8 +319,12 @@ impl RelayPayTable {
     }
 
     /// Account one authenticated cell of `session` about to be forwarded
-    /// ([`RelayBandwidthGate::admit_cell`]). A session seen for the first time starts unopened.
+    /// ([`RelayBandwidthGate::admit_cell`]). A volatile session seen for the
+    /// first time starts unopened. A durable table rejects unknown handles.
     pub fn admit_cell(&mut self, session: &PaySessionId, class: CellClass) -> Result<u64, RelayPayError> {
+        if self.store.is_some() {
+            return self.update(session, |gate| gate.admit_cell(class));
+        }
         self.gate_or_unopened(session)?.admit_cell(class)
     }
 
@@ -316,7 +335,10 @@ impl RelayPayTable {
 
     /// Verify one tick for `session`.
     pub fn apply_tick(&mut self, session: &PaySessionId, tick_wire: &[u8]) -> Result<u32, RelayPayError> {
-        self.sessions.get_mut(session).ok_or(RelayPayError::UnknownSession)?.apply_tick(tick_wire)
+        if let Some(store) = &self.store {
+            store.check_step(self.gate(session).ok_or(RelayPayError::UnknownSession)?, tick_wire)?;
+        }
+        self.update(session, |gate| gate.apply_tick(tick_wire))
     }
 
     /// Verify one [`hop_tick_envelope`].
@@ -330,14 +352,28 @@ impl RelayPayTable {
     }
 
     /// Close `session` and keep its meter, so the handle cannot start a fresh unpaid window.
-    /// Returns the settlement voucher.
+    /// Returns no voucher on storage failure. Use [`Self::try_close_session`] for the error.
     pub fn close_session(&mut self, session: &PaySessionId) -> Option<TabTickVoucher> {
-        self.sessions.get_mut(session).and_then(RelayBandwidthGate::close)
+        self.try_close_session(session).ok().flatten()
+    }
+
+    /// A durable close returns the voucher only after publishing the closed meter.
+    pub fn try_close_session(&mut self, session: &PaySessionId) -> Result<Option<TabTickVoucher>, RelayPayError> {
+        self.update(session, |gate| Ok(gate.close()))
     }
 
     /// Drop the meters of sessions whose circuits can no longer forward (their tick range ended),
-    /// returning each dropped session's settlement voucher.
+    /// returning each dropped session's settlement voucher. A durable table
+    /// keeps its single closed meter. Use [`Self::try_close_session`] to
+    /// distinguish an I/O failure from no expiration.
     pub fn expire(&mut self, mut expired: impl FnMut(&PaySessionId) -> bool) -> Vec<TabTickVoucher> {
+        if self.store.is_some() {
+            let id = *self.sessions.keys().next().expect("dedicated session");
+            if expired(&id) && !self.sessions[&id].closed {
+                return self.close_session(&id).into_iter().collect();
+            }
+            return Vec::new();
+        }
         let mut vouchers = Vec::new();
         self.sessions.retain(|id, gate| {
             if expired(id) {
@@ -358,7 +394,18 @@ pub struct HopPayer {
     terms: RelayPayTerms,
     open: HopPayOpen,
     payer: CheckpointedTabPayer,
+    // The final tick reveals the seed itself. Catch reuse even when the
+    // tab and chain domains make the public roots unrelated.
+    seed_check: SeedCheck,
     cells_sent: u64,
+}
+
+struct SeedCheck(zeroize::Zeroizing<Digest32>);
+
+impl std::fmt::Debug for SeedCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 impl HopPayer {
@@ -377,7 +424,8 @@ impl HopPayer {
         let terms = RelayPayTerms::new(terms.class, terms.cells_per_tick, terms.max_unpaid_cells)?;
         let (payer, pay_root) = CheckpointedTabPayer::new(tab_id, allowance_id, chain_id, max_ticks, pay_seed)?;
         let open = HopPayOpen { tab_id, allowance_id, chain_id, pay_root, max_ticks };
-        Ok(Self { session, terms, open, payer, cells_sent: 0 })
+        let seed_check = SeedCheck(zeroize::Zeroizing::new(*blake3::hash(&pay_seed).as_bytes()));
+        Ok(Self { session, terms, open, payer, seed_check, cells_sent: 0 })
     }
 
     pub fn session(&self) -> PaySessionId {
@@ -434,6 +482,12 @@ impl CircuitHopPayer {
         for i in 0..HOPS {
             for j in i + 1..HOPS {
                 let (a, b) = (&hops[i], &hops[j]);
+                if a.cells_sent != b.cells_sent {
+                    return Err(RelayPayError::CellCountMismatch);
+                }
+                let ids = |h: &HopPayer| {
+                    [h.session, h.open.tab_id, h.open.allowance_id, h.open.chain_id, h.open.pay_root]
+                };
                 let shared = if a.session == b.session {
                     Some("session")
                 } else if a.open.tab_id == b.open.tab_id {
@@ -444,6 +498,10 @@ impl CircuitHopPayer {
                     Some("chain_id")
                 } else if a.open.pay_root == b.open.pay_root {
                     Some("pay_root")
+                } else if ids(a).iter().any(|field| ids(b).contains(field)) {
+                    Some("cross-field")
+                } else if a.seed_check.0 == b.seed_check.0 {
+                    Some("pay_seed")
                 } else {
                     None
                 };
