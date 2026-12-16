@@ -51,7 +51,7 @@ function commitment(asset: Uint8Array, note: EvmNote) {
   );
 }
 
-async function prove(amount: bigint, active: () => boolean) {
+async function prove(amount: bigint, redeem: boolean, active: () => boolean) {
   const { VaultWasm } = await import("../vault");
   const vault = await VaultWasm.load({ threads: 1, singleThreadUrl: vaultUrl() });
   try {
@@ -66,26 +66,28 @@ async function prove(amount: bigint, active: () => boolean) {
       salt: randomBytes(24),
     });
     const asset = new Uint8Array(32);
-    const funded = note(balance);
-    const leaf = await vault.evmCommitment(asset, funded);
-    const { root, paths } = await vault.evmPaths(leaf, 0, 0);
+    const first = note(redeem ? 60n : balance);
+    const second = note(redeem ? 40n : 0n);
+    const leaf = await vault.evmCommitment(asset, first);
+    const leaves = redeem ? concatBytes(leaf, await vault.evmCommitment(asset, second)) : leaf;
+    const { root, paths } = await vault.evmPaths(leaves, 0, redeem ? 1 : 0);
     const payment: EvmJoinSplit = {
       asset,
       root,
       poolScope: randomBytes(32),
       inputs: [
-        { note: funded, index: 0, path: paths[0] },
-        { note: note(0n), index: 0, path: paths[1], dummy: true },
+        { note: first, index: 0, path: paths[0] },
+        { note: second, index: redeem ? 1 : 0, path: paths[1], dummy: !redeem },
       ],
-      outputs: [note(amount, payee), note(balance - amount), note(0n)],
-      withdrawal: 0n,
-      recipient: new Uint8Array(20),
+      outputs: [redeem ? note(0n) : note(amount, payee), note(balance - amount), note(0n)],
+      withdrawal: redeem ? amount : 0n,
+      recipient: redeem ? randomBytes(20) : new Uint8Array(20),
       memoHash: new Uint8Array(32),
     };
     const preview = await vault.previewEvm(payment);
     // Change only the withdrawal. Only a conservation error counts as a successful control.
     try {
-      await vault.previewEvm({ ...payment, withdrawal: 1n });
+      await vault.previewEvm({ ...payment, withdrawal: payment.withdrawal + 1n });
       throw Error("The preview accepted an extra unit.");
     } catch (error) {
       if (!(error instanceof Error && error.message.includes("ConservationViolation"))) throw error;
@@ -94,12 +96,15 @@ async function prove(amount: bigint, active: () => boolean) {
     // The ordinary JSPE prover calls verify_with_schedule before returning the proof.
     const result = await vault.proveEvm(payment, "quarter-everyday");
     const { statement, digest } = result;
+    const publicFields = new Uint8Array(128);
+    new DataView(publicFields.buffer).setBigUint64(56, payment.withdrawal);
+    publicFields.set(payment.recipient, 76);
     const expected = concatBytes(
       payment.poolScope,
       root,
       preview.slice(64, 128),
       ...payment.outputs.map((output) => commitment(asset, output)),
-      new Uint8Array(128),
+      publicFields,
     );
     if (bytesToHex(preview) !== bytesToHex(expected) || bytesToHex(statement) !== bytesToHex(expected))
       throw Error("The public statement disagrees with this payment.");
@@ -123,11 +128,11 @@ async function prove(amount: bigint, active: () => boolean) {
   }
 }
 
-function inspect(root: HTMLElement, result: Awaited<ReturnType<VaultWasm["proveEvm"]>>) {
+function inspect(root: HTMLElement, redeem: boolean, result: Awaited<ReturnType<VaultWasm["proveEvm"]>>) {
   const { proofBytes, statement, digest } = result;
   const details = document.createElement("details");
   details.innerHTML = `<summary>Inspect the proof and public statement</summary>
-    <p>The payment and change appear as commitments. The last four fields are zero because there’s no public withdrawal or memo.</p>
+    <p>${redeem ? "Two nullifiers consume the notes. The withdrawal amount and synthetic destination are public. Any remaining balance becomes private change." : "The payment and change appear as commitments. The last four fields are zero because there’s no public withdrawal or memo."}</p>
     <dl></dl>`;
   const list = details.querySelector("dl")!;
   const add = (name: string, bytes: Uint8Array) => {
@@ -142,7 +147,12 @@ function inspect(root: HTMLElement, result: Awaited<ReturnType<VaultWasm["proveE
   add("Proof · first 32 bytes", proofBytes.slice(0, 32));
   add("Proof · Keccak-256", keccak_256(proofBytes));
   add("Spend digest", digest);
-  fields.forEach((name, i) => add(name, statement.slice(i * 32, (i + 1) * 32)));
+  const labels = fields.slice();
+  if (redeem) {
+    labels[3] = "Second input nullifier";
+    labels[4] = "First padding commitment";
+  }
+  labels.forEach((name, i) => add(name, statement.slice(i * 32, (i + 1) * 32)));
   const download = (name: string, bytes: Uint8Array) => {
     const link = document.createElement("a");
     link.href = "data:application/octet-stream;base64," + bytesToBase64(bytes);
@@ -156,8 +166,10 @@ function inspect(root: HTMLElement, result: Awaited<ReturnType<VaultWasm["proveE
 export function mountFreshPayment(root: HTMLElement): void {
   root.innerHTML = `<form data-fresh-payment>
     <h2>Prove a private payment</h2>
-    <p>Split a synthetic 100-unit note between a recipient and your change. Each run uses fresh keys in this tab. No wallet, real funds or network transaction.</p>
-    <label>Payment · 1 to 100 units<input type="text" inputmode="numeric" autocomplete="off" value="35"></label>
+    <label>Action<select><option value="send">Send from one note</option>
+      <option value="redeem">Withdraw from two notes</option></select></label>
+    <p data-example></p>
+    <label>Amount · 1 to 100 units<input type="text" inputmode="numeric" autocomplete="off" value="35"></label>
     <button class="primary" type="submit">Generate proof</button>
     <output aria-live="polite"></output>
     <div data-files></div>
@@ -165,6 +177,7 @@ export function mountFreshPayment(root: HTMLElement): void {
   </form>`;
   const form = root.querySelector("form")!;
   const input = form.querySelector("input")!;
+  const action = form.querySelector("select")!;
   const button = form.querySelector("button")!;
   const output = form.querySelector("output")!;
   const files = form.querySelector<HTMLElement>("[data-files]")!;
@@ -173,8 +186,13 @@ export function mountFreshPayment(root: HTMLElement): void {
     output.dataset.status = status;
   };
   const parse = () => (/^(?:[1-9]\d?|100)$/.test(input.value) ? BigInt(input.value) : null);
-  const split = (n: bigint) => `${n} to the recipient · ${balance - n} in change`;
+  const split = (n: bigint) => action.value === "redeem"
+    ? `${n} withdrawn · ${balance - n} in change`
+    : `${n} to the recipient · ${balance - n} in change`;
   function edit() {
+    form.querySelector("[data-example]")!.textContent = action.value === "redeem"
+      ? "Combine two test notes worth 60 and 40 units. Withdraw to a fresh synthetic address and keep any change. This creates a local proof only."
+      : "Split a synthetic 100-unit note between a recipient and your change. Each run uses fresh keys in this tab. No wallet, real funds or network transaction.";
     const amount = parse();
     files.replaceChildren();
     button.disabled = amount === null;
@@ -182,23 +200,24 @@ export function mountFreshPayment(root: HTMLElement): void {
     if (amount === null) show("Enter a whole number from 1 to 100.", "refused");
     else show(split(amount) + ". Proving may pause this tab for a few seconds.");
   }
-  input.oninput = edit;
+  action.onchange = input.oninput = edit;
   edit();
   form.onsubmit = async (event) => {
     event.preventDefault();
     const amount = parse();
     if (amount === null || input.disabled) return;
-    input.disabled = button.disabled = true;
+    const redeem = action.value === "redeem";
+    action.disabled = input.disabled = button.disabled = true;
     files.replaceChildren();
     show("Preparing the local note and checking the proof…");
     // Give the browser time to paint before the synchronous single-threaded proof.
     await new Promise((resolve) => setTimeout(resolve, 35));
-    const active = () => form.isConnected && root.contains(form) && parse() === amount;
+    const active = () => form.isConnected && root.contains(form) && parse() === amount && (action.value === "redeem") === redeem;
     try {
       if (!active()) return;
-      const result = await prove(amount, active);
+      const result = await prove(amount, redeem, active);
       if (!result || !active()) return;
-      inspect(files, result);
+      inspect(files, redeem, result);
       show(
         split(amount) + ". The proof passed its local self-check. The preview rejected an extra unit.",
         "ok",
@@ -209,7 +228,7 @@ export function mountFreshPayment(root: HTMLElement): void {
         "error",
       );
     } finally {
-      input.disabled = false;
+      action.disabled = input.disabled = false;
       button.disabled = parse() === null;
     }
   };
