@@ -1,4 +1,4 @@
-"""Serve one funded R1 token per isolated Vulkan process. Python 3.11+, websockets 15."""
+"""Serve one funded R1 lease of 1–4 tokens per isolated Vulkan process. Python 3.11+, websockets 15."""
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
@@ -27,6 +27,8 @@ POOL = "BYu5TXc1CJLw1Z5GjFmAauyXVNuQ7CrpGx6PH4HY5Bwc"
 POOL_ID = "5b44915c71bb70797d952473313475f8e4a501cfdc8ca508d14c5358d21b047a"
 CONTROL = "/bonsai/control"
 COMPUTE = "/bonsai/compute"
+TICKS_PER_TOKEN = 4
+TICK_CAPS = (4, 8, 12, 16)
 HEX = re.compile("[0-9a-f]{64}")
 LOG = logging.getLogger("bonsai")
 
@@ -73,7 +75,7 @@ async def stop(child):
 
 
 @asynccontextmanager
-async def worker(binary, model, key, credit=None):
+async def worker(binary, model, key, credit=None, ticks=None):
     # The GPU process has no TCP listener. Pass a connected Unix stream and
     # only public model data, worker identity, and a private operator credit path.
     args = [binary, "--private-socket", "--model", model, "--key-file", key,
@@ -81,7 +83,8 @@ async def worker(binary, model, key, credit=None):
             "--max-packed-groups", "96", "--max-frame-mb", "8",
             "--handshake-timeout-ms", "60000"]
     if credit is not None:
-        args += ["--pool5-window", credit]
+        require(ticks in TICK_CAPS)
+        args += ["--pool5-window", credit, "--pool5-ticks", str(ticks)]
     parent, child = socket.socketpair()
     with parent, child:
         process = await asyncio.create_subprocess_exec(
@@ -134,11 +137,11 @@ async def message(ws, timeout=15):
         return body
 
 
-async def bridge(ws, reader, writer):
+async def bridge(ws, reader, writer, tokens):
     # The Rust and C++ ends enforce DPW1 framing. Cap aggregate traffic as
     # well as message sizes; a complete R1 pass uses <3 MiB up, <5 MiB down.
     async def upstream():
-        remaining = 4 << 20
+        remaining = (4 << 20) * tokens
         async for data in ws:
             require(isinstance(data, bytes) and 0 < len(data) <= remaining)
             remaining -= len(data)
@@ -146,7 +149,7 @@ async def bridge(ws, reader, writer):
             await writer.drain()
 
     async def downstream():
-        remaining = 8 << 20
+        remaining = (8 << 20) * tokens
         while data := await reader.read(65536):
             remaining -= len(data)
             require(remaining >= 0)
@@ -208,35 +211,52 @@ class Operator:
         self.owner = self.owner_id()
         self.pins = await self.identify()
         self.config = json.loads((self.root / "deployment.json").read_bytes())
-        require(self.config["pool_id"] == POOL_ID and self.config["max_ticks"] == 4
+        require(self.config["pool_id"] == POOL_ID
+                and type(self.config["max_ticks"]) is int and self.config["max_ticks"] in TICK_CAPS
                 and HEX.fullmatch(self.config["worker_owner"])
-                and type(self.config["unit_price"]) is int and self.config["unit_price"] > 0)
+                and type(self.config["unit_price"]) is int and self.config["unit_price"] == 1)
 
     def ready(self):
-        try:
-            return (not self.job.locked() and not self.pending_claim
-                    and 0 <= time.time() - self.ready_at < 60
-                    and self.files == self.pinned_files()
-                    and self.owner == self.owner_id()
-                    and self.sponsor_ready())
-        except (OSError, Refused):
-            return False
+        return self.status() == "ready"
 
-    def sponsor_ready(self):
-        # A signed settlement can advance the next delivery index. Wait for
-        # the sponsor's observation of the previous spend before admitting
-        # another job. Neither a stale heartbeat nor a proof alone suffices.
-        record, ready_time = sponsor_record(self.root / "sponsor.ready")
-        require(re.fullmatch(rb"[0-9]{10}\n", record))
-        require(0 <= time.time() - int(record) < 60)
-        for directory in tuple(self.outstanding):
-            receipt, settled_time = sponsor_record(directory / "settled.signature")
-            require(re.fullmatch(rb"[1-9A-HJ-NP-Za-km-z]{80,88}\n", receipt))
+    def status(self):
+        # Report the service state, never a lease, balance, tick or purchaser.
+        try:
+            if self.files != self.pinned_files() or self.owner != self.owner_id():
+                return "offline"
+        except OSError:
+            return "offline"
+        if self.pending_claim:
+            return "settlement_pending"
+        if self.job.locked():
+            return "busy"
+        sponsor = self.sponsor_status()
+        if sponsor != "ready":
+            return sponsor
+        return "ready" if 0 <= time.time() - self.ready_at < 60 else "offline"
+
+    def sponsor_status(self):
+        # The next delivery index may move after settlement. Observe the
+        # previous spend first, even if its sponsor stopped heartbeating.
+        try:
+            latest = 0
+            for directory in self.outstanding:
+                receipt, settled_time = sponsor_record(directory / "settled.signature")
+                require(re.fullmatch(rb"[1-9A-HJ-NP-Za-km-z]{80,88}\n", receipt))
+                latest = max(latest, settled_time)
+        except (OSError, Refused):
+            return "settlement_pending"
+        try:
+            record, ready_time = sponsor_record(self.root / "sponsor.ready")
+            require(re.fullmatch(rb"[0-9]{10}\n", record))
+            require(0 <= time.time() - int(record) < 60)
             # A fast settlement can exhaust the remaining budget before the
             # previous heartbeat expires. Require a fresh capacity decision.
-            require(ready_time > settled_time)
-            self.outstanding.remove(directory)
-        return True
+            require(ready_time > latest)
+        except (OSError, Refused):
+            return "sponsor_waiting"
+        self.outstanding.clear()
+        return "ready"
 
     def owner_id(self):
         # New lease hard links change ctime, but never file contents or identity.
@@ -244,20 +264,29 @@ class Operator:
         return st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_size, st.st_mtime_ns
 
     def offer(self):
-        if not self.ready():
-            return dict(version=1, available=False)
-        return dict(version=1, available=True, checked_unix_s=self.ready_at,
+        status = self.status()
+        public = dict(version=1, status=status, available=status == "ready",
+                      observed_unix_s=int(time.time()))
+        if not public["available"]:
+            return public
+        return dict(**public, checked_unix_s=self.ready_at,
                     model="Ternary-Bonsai-2-2B", model_sha256=MODEL_SHA,
                     **self.pins, worker_owner=self.config["worker_owner"],
-                    unit_price=str(self.config["unit_price"]), max_ticks=4,
-                    ticks_per_token=4, asset="0" * 64, network="solana-devnet",
+                    unit_price=str(self.config["unit_price"]), max_ticks=self.config["max_ticks"],
+                    ticks_per_token=TICKS_PER_TOKEN, asset="0" * 64, network="solana-devnet",
                     pool=POOL, endpoint="wss://fi-demo.dregg.pro/bonsai")
 
     async def admit(self, grant):
         # Commitment is only a directory key here. The Rust admission check
         # independently recomputes it and authenticates the live bank leaf.
-        commitment = json.loads(grant)["request"]["commitment"]
+        request = json.loads(grant)["request"]
+        commitment = request["commitment"]
         require(HEX.fullmatch(commitment))
+        # The configured cap can exceed the amount actually reserved. The
+        # mailbox checks the exact terms and funded amount of this grant.
+        require(request["max_ticks"] in tuple(map(str, TICK_CAPS)))
+        ticks = int(request["max_ticks"])
+        require(ticks <= self.config["max_ticks"])
         dest = self.leases / commitment
         require(not dest.exists())
         with tempfile.TemporaryDirectory(dir=self.root) as staging:
@@ -270,7 +299,7 @@ class Operator:
             sync_dir(directory)
             directory.rename(dest)
             sync_dir(self.leases)
-        return dest
+        return dest, ticks
 
     async def collect(self, directory):
         if (directory / "earned").exists() and not (directory / "settlement.json").exists():
@@ -293,9 +322,7 @@ class Operator:
                 # The registered verifier can be several MiB. Don't poll it
                 # without a sponsor. The check only reads the operator root,
                 # while an active buyer uses a distinct, per-lease lock.
-                try:
-                    self.sponsor_ready()
-                except (OSError, Refused):
+                if self.sponsor_status() != "ready":
                     self.ready_at = 0
                     await asyncio.sleep(5)
                     continue
@@ -312,16 +339,16 @@ class Operator:
         grant, nonce = request[:-32], request[-32:]
         require(nonce != bytes(32))
         async with self.job:
-            directory = await self.admit(grant)
+            directory, ticks = await self.admit(grant)
             credit = directory / "credit"
             try:
-                async with worker(self.worker, self.model, self.key, credit) as stream:
+                async with worker(self.worker, self.model, self.key, credit, ticks) as stream:
                     async with asyncio.timeout(30):
                         require(await hello(*stream) == self.pins)
-                    self.pending = nonce, stream
+                    self.pending = nonce, stream, ticks // TICKS_PER_TOKEN
                     try:
                         await ws.send(bytes([0]))
-                        for tick in range(1, 5):
+                        for tick in range(1, ticks + 1):
                             voucher = await message(ws, timeout=300)
                             require(len(voucher) == 108 and self.pending is None)
                             ack = await tab(self.tab, "deliver", directory, voucher)
@@ -344,11 +371,11 @@ class Operator:
     async def compute(self, ws):
         supplied = await message(ws)
         require(self.pending is not None and hmac.compare_digest(supplied, self.pending[0]))
-        _, (reader, writer) = self.pending
+        _, (reader, writer), tokens = self.pending
         self.pending = None
         self.compute_ws = ws
         try:
-            await bridge(ws, reader, writer)
+            await bridge(ws, reader, writer, tokens)
         finally:
             writer.close()
             if self.compute_ws is ws:

@@ -37,14 +37,24 @@ def wallet():
 
 def offer():
     s = get("/v1/inference/offer")
-    if s.get("available") is not True:
-        return "no open lease · check worker, sponsor and pending jobs", False
+    reason = s.get("status")
+    observed = s.get("observed_unix_s")
+    if type(observed) is not int or not 0 <= int(time.time()) - observed < 60:
+        return "missing or stale worker observation", False
+    if s.get("available") is not True or reason != "ready":
+        return {
+            "busy": ("busy · serving another order", True),
+            "settlement_pending": ("awaiting confirmation of prior payment", True),
+            "sponsor_waiting": ("awaiting fee sponsor", False),
+            "offline": ("worker offline", False),
+        }.get(reason, ("unknown service state", False))
     stamp = s.get("checked_unix_s")
     if type(stamp) is not int or not 0 <= int(time.time()) - stamp < 60:
         return "stale or missing quote time", False
     if not all(type(s.get(k)) is type(v) and s[k] == v for k, v in PINS.items()):
         return "offer differs from pinned deployment or price", False
-    return f"{s['model']} · {s['max_ticks']} ticks at {s['unit_price']} lamport", True
+    n = s["max_ticks"] // s["ticks_per_token"]
+    return f"{s['model']} · {n} tokens per lease · {s['ticks_per_token'] * int(s['unit_price'])} lamports each", True
 
 
 def catalog():

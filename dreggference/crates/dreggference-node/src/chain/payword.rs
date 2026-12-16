@@ -176,6 +176,18 @@ impl Job {
         .map_err(|_| bad("invalid saved PayWord proof"))
     }
 
+    /// Authenticate the saved proof before recovering a private delivery.
+    /// The caller must separately establish deployment and ledger inclusion.
+    pub fn verified_statement(&self) -> Result<Pool5PayWordSettlePublic, ChainError> {
+        self.verify()?;
+        let (args, _) = self.statement()?;
+        Ok(args.to_public(
+            self.scope,
+            self.route
+                .binding(&self.scope, args.expiry_slot, args.settle_mode),
+        ))
+    }
+
     fn statement(&self) -> Result<(Args, [u8; 32]), ChainError> {
         let a = Args::decode(self.args.get(1..).ok_or_else(|| bad("missing opcode"))?)
             .ok_or_else(|| bad("payword arguments"))?;
@@ -625,6 +637,50 @@ fn headers(
         }
     }
     Ok((slot, accounts))
+}
+
+/// Read the confirmed history of one marker at the slot recorded by its
+/// Pool5 program. A signature mentioning an address is not proof of a
+/// particular effect. Check the instruction and marker before reporting it.
+pub fn marker_history(
+    rpc: &RpcChainClient,
+    marker: Address,
+    spent_slot: u64,
+) -> Result<Vec<(String, Value)>, ChainError> {
+    let entries = rpc.rpc_call(
+        "getSignaturesForAddress",
+        json!([marker.to_string(),{"commitment":"confirmed","minContextSlot":spent_slot,"limit":16}]),
+    )?;
+    let mut out = Vec::new();
+    for row in entries
+        .as_array()
+        .ok_or_else(|| bad("missing marker history"))?
+        .iter()
+        .take(16)
+    {
+        if row["slot"].as_u64() != Some(spent_slot) || row.get("err") != Some(&Value::Null) {
+            continue;
+        }
+        let sig = row["signature"]
+            .as_str()
+            .ok_or_else(|| bad("missing marker signature"))?;
+        if sig.parse::<solana_signature::Signature>().is_err() {
+            return Err(bad("invalid marker signature"));
+        }
+        let tx = rpc.rpc_call(
+            "getTransaction",
+            json!([sig,{
+                "encoding":"json","commitment":"confirmed","maxSupportedTransactionVersion":1
+            }]),
+        )?;
+        if tx["slot"].as_u64() == Some(spent_slot)
+            && tx["transaction"]["signatures"][0].as_str() == Some(sig)
+            && tx.pointer("/meta/err") == Some(&Value::Null)
+        {
+            out.push((sig.to_owned(), tx));
+        }
+    }
+    Ok(out)
 }
 
 fn broadcast(rpc: &RpcChainClient, p: &Packet) -> Result<Progress, ChainError> {

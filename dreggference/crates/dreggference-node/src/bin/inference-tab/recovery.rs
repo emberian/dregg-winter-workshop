@@ -147,6 +147,110 @@ pub(super) fn salt(dir: &Path) -> Result<[u8; 24]> {
     Ok(private_bytes(&path)?.as_slice().try_into()?)
 }
 
+// Early workers saved only the encrypted delivery. Recover it through
+// local custody and the authenticated public proof. The expected append
+// position in a one-note envelope is a hint, since other buyers can append.
+pub(super) fn worker_delivery(
+    dir: &Path,
+    pool: &FundingPool,
+    key: &FaceIdPrfCustody,
+    terms: Terms,
+    input_nf: [u8; 32],
+    ticks: u8,
+) -> Result<DrgPool5Note> {
+    use dreggference_sdk::dreggfi_router::{DREGGFI_MEMO_FIXED_LEN, DREGGFI_MEMO_MAGIC};
+    use dreggference_wire::{
+        pool5::POOL5_NOTE_PREIMAGE_LEN,
+        pool5_discovery::{decode_v3_note, v3_envelope, TREE_POOL5_L1},
+        pool5_payword::PAYWORD_SETTLE_MODE_TICKS,
+    };
+    use panzk_passkey::prf_custody::NoteDiscoveryEnvelope;
+    let package = SettlementPackage::load(&dir.join("settlement.json"))?;
+    let route = package.job.route();
+    let stmt = package.job.verified_statement()?;
+    if route.program != pool.program.to_bytes()
+        || route.pool_id != pool.pool_id
+        || route.verifier != pool.verifier.to_bytes()
+        || route.vk != VK.parse::<Address>()?.to_bytes()
+        || route.recipient != terms.payee_owner_root
+        || route.recipient_token.is_some()
+        || stmt.pool_scope != pool.scope
+        || stmt.nf != input_nf
+        || stmt.expiry_slot != terms.expiry_slot
+        || stmt.settle_mode != PAYWORD_SETTLE_MODE_TICKS
+    {
+        return Err("settlement differs from worker grant".into());
+    }
+    let pair = stmt.payer_refund_cm != [0; 32];
+    let wire = match package.envelopes.as_slice() {
+        [single] if !pair => single.as_slice(),
+        [first, _] if pair => v3_envelope(first, TREE_POOL5_L1, 0).ok_or("invalid worker frame")?,
+        _ => return Err("wrong settlement output count".into()),
+    };
+    let env = NoteDiscoveryEnvelope::decode(wire).map_err(|_| "invalid worker delivery")?;
+    let pt = key
+        .open_note_discovery(&env)
+        .map_err(|_| "worker cannot open delivery")?;
+    let note = if pair {
+        decode_v3_note(
+            &pool.scope,
+            TREE_POOL5_L1,
+            0,
+            &[stmt.payee_proceeds_cm, stmt.payer_refund_cm],
+            &pt,
+        )
+    } else if pt.len() == DREGGFI_MEMO_FIXED_LEN
+        && &pt[..8] == DREGGFI_MEMO_MAGIC
+        && pt[8..40] == pool.scope
+    {
+        DrgPool5Note::from_preimage(pt[40..40 + POOL5_NOTE_PREIMAGE_LEN].try_into()?)
+    } else {
+        None
+    }
+    .ok_or("bad worker payout preimage")?;
+    if note.commitment() != stmt.payee_proceeds_cm
+        || note
+            != terms.payee_proceeds_note(pool.asset, u64::from(ticks) * terms.unit_price, note.salt)
+    {
+        return Err("payout differs from earned worker amount".into());
+    }
+    Ok(note)
+}
+
+pub(super) fn marker(
+    pool: &FundingPool,
+    rpc: &mut RpcChainClient,
+    grant: &Grant,
+    terms: Terms,
+) -> Result<Option<(Address, PoolNullifierRecord)>> {
+    let r = &grant.request;
+    let input_nf = pool5_nullifier(
+        &terms.channel_key(&r.channel_secret.0),
+        &r.commitment.0,
+        grant.opening.index,
+        &pool.scope,
+    );
+    if rpc.verify_not_mainnet()? != GENESIS {
+        return Err("wrong genesis".into());
+    }
+    let (marker, bump) = pool5_nullifier_pda(&pool.program, &pool.pool_id, &input_nf);
+    let Some(account) = rpc.get_account_info(&marker)? else {
+        return Ok(None);
+    };
+    let spent = PoolNullifierRecord::unpack(&account.data).ok_or("invalid channel marker")?;
+    if account.owner != pool.program
+        || account.executable
+        || spent.pool_id != pool.pool_id
+        || spent.nullifier != input_nf
+        || spent.bump != bump
+        || spent.chan_nym != [0; 32]
+        || spent.channel_pda != [0; 32]
+    {
+        return Err("channel marker mismatch".into());
+    }
+    Ok(Some((marker, spent)))
+}
+
 // Return positive outputs only. No matching buyer output can mean an
 // exhausted lease, an unsynchronized mirror, or no settlement yet.
 pub(super) fn proceeds(
@@ -160,37 +264,23 @@ pub(super) fn proceeds(
 ) -> Result<()> {
     let r = &grant.request;
     let (key, me) = owner(dir)?;
-    let input_nf = pool5_nullifier(
-        &terms.channel_key(&r.channel_secret.0),
-        &r.commitment.0,
-        grant.opening.index,
-        &pool.scope,
-    );
-    if rpc.verify_not_mainnet()? != GENESIS {
-        return Err("wrong genesis".into());
-    }
-    let (marker, bump) = pool5_nullifier_pda(&pool.program, &pool.pool_id, &input_nf);
-    let account = rpc
-        .get_account_info(&marker)?
-        .ok_or("channel not yet consumed")?;
-    let spent = PoolNullifierRecord::unpack(&account.data).ok_or("invalid channel marker")?;
-    if account.owner != pool.program
-        || account.executable
-        || spent.pool_id != pool.pool_id
-        || spent.nullifier != input_nf
-        || spent.bump != bump
-        || spent.chan_nym != [0; 32]
-        || spent.channel_pda != [0; 32]
-    {
-        return Err("channel marker mismatch".into());
-    }
+    let (_, spent) = marker(pool, rpc, grant, terms)?.ok_or("channel not yet consumed")?;
+    let input_nf = spent.nullifier;
     let notes: Vec<_> = if worker {
         let k = tick(terms, pool.scope, &private_bytes(&dir.join("earned"))?)?;
-        let s = private_bytes(&dir.join("payout.salt"))?;
-        vec![terms.payee_proceeds_note(pool.asset, u64::from(k) * PRICE, s.as_slice().try_into()?)]
+        if dir.join("payout.salt").try_exists()? {
+            let s = private_bytes(&dir.join("payout.salt"))?;
+            vec![terms.payee_proceeds_note(
+                pool.asset,
+                u64::from(k) * terms.unit_price,
+                s.as_slice().try_into()?,
+            )]
+        } else {
+            vec![worker_delivery(dir, pool, &key, terms, input_nf, k)?]
+        }
     } else {
-        (1..=TICKS)
-            .map(|k| terms.payer_refund_note(pool.asset, k * PRICE, r.channel_salt.0))
+        (1..=terms.max_ticks)
+            .map(|k| terms.payer_refund_note(pool.asset, k * terms.unit_price, r.channel_salt.0))
             .collect()
     };
     let from = start.unwrap_or(0).max(grant.opening.index as u32 + 1);
@@ -209,6 +299,9 @@ pub(super) fn proceeds(
         .is_some()
     {
         return Err("output already consumed".into());
+    }
+    if worker && !dir.join("payout.salt").try_exists()? {
+        save(dir, "payout.salt", &note.salt, false)?;
     }
     #[derive(Serialize)]
     struct Output {

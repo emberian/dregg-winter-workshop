@@ -18,29 +18,29 @@ fn devnet_pins_and_private_grants_are_checked() {
     );
     cfg.unit_price += 1;
     assert!(cfg.pool().is_err());
-    let (mut grant, _, _) = fixture();
+    let (mut grant, _, _) = fixture(TICKS_PER_TOKEN);
     let bytes = serde_json::to_vec(&grant).unwrap();
     assert!(bytes.len() < 16384);
     let bank = bank::fixture(sbf_key_digest());
     let worker = bank.worker.owner_root(&[0; 32]);
     let decoded: Grant = serde_json::from_slice(&bytes).unwrap();
-    assert!(decoded.check(&bank.pool, worker).is_ok());
-    assert!(decoded.check(&bank.pool, [17; 32]).is_err());
-    assert!(decoded.check(&pool, worker).is_err());
+    assert!(decoded.check(&bank.pool, worker, MAX_TICKS).is_ok());
+    assert!(decoded.check(&bank.pool, [17; 32], MAX_TICKS).is_err());
+    assert!(decoded.check(&pool, worker, MAX_TICKS).is_err());
     grant.request.channel_secret.0[0] ^= 1;
-    assert!(grant.check(&bank.pool, worker).is_err());
+    assert!(grant.check(&bank.pool, worker, MAX_TICKS).is_err());
     grant.request.channel_secret.0[0] ^= 1;
     grant.buyer.dir_id.0[3] ^= 1;
-    assert!(grant.check(&bank.pool, worker).is_err());
+    assert!(grant.check(&bank.pool, worker, MAX_TICKS).is_err());
 }
 
-fn fixture() -> (Grant, bank::Fixture, ShieldedPayWordPayer) {
+pub(super) fn fixture(ticks: u64) -> (Grant, bank::Fixture, ShieldedPayWordPayer) {
     let pin = sbf_key_digest();
     let b = bank::fixture(pin);
     let payer = ShieldedPayWordPayer::new(
         [9; 32],
         b.pool.scope,
-        TICKS,
+        ticks,
         PRICE,
         25,
         b.worker.owner_root(&[0; 32]),
@@ -49,7 +49,7 @@ fn fixture() -> (Grant, bank::Fixture, ShieldedPayWordPayer) {
     .unwrap();
     let terms = *payer.terms();
     let b = bank::with_terms(pin, Some(terms));
-    let request = Request::new(&b.pool, &terms, TICKS * PRICE, &[7; 32], &[8; 24]);
+    let request = Request::new(&b.pool, &terms, ticks * PRICE, &[7; 32], &[8; 24]);
     let grant = Grant {
         opening: Opening {
             version: 1,
@@ -69,13 +69,13 @@ fn fixture() -> (Grant, bank::Fixture, ShieldedPayWordPayer) {
 
 #[test]
 fn credit_requires_ordered_durable_earned_ticks() {
-    let (grant, b, mut payer) = fixture();
+    let (grant, b, mut payer) = fixture(MAX_TICKS);
     let d = tempfile::tempdir().unwrap();
     let dir = d.path();
     grant.credit(dir, 0).unwrap();
     let terms = *payer.terms();
     let mut frames = Vec::new();
-    for i in 1..=TICKS as u32 {
+    for i in 1..=MAX_TICKS as u32 {
         frames.push(payer.issue_tick(i).unwrap().to_wire_bytes());
     }
     let accept = |f: &[u8]| deliver(dir, &grant, terms, f);
@@ -99,15 +99,18 @@ fn credit_requires_ordered_durable_earned_ticks() {
         }
     }
     save(dir, "settlement.json", b"closed", false).unwrap();
-    assert!(accept(&frames[3]).is_err());
+    assert!(accept(frames.last().unwrap()).is_err());
 }
 
 #[test]
 #[ignore = "D12 native settlement proofs using a loopback bank"]
 fn independent_collect_and_timeout() {
-    let (grant, b, mut payer) = fixture();
-    let (terms, buyer) = grant.check(&b.pool, b.worker.owner_root(&[0; 32])).unwrap();
-    for collect in [true, false] {
+    for (reserved, ticks) in [(4, 2u8), (4, 4), (4, 0), (16, 5), (16, 16), (16, 0)] {
+        let (grant, b, mut payer) = fixture(reserved);
+        let (terms, buyer) = grant
+            .check(&b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
+            .unwrap();
+        let collect = ticks > 0;
         let d = tempfile::tempdir().unwrap();
         let dir = d.path();
         save(
@@ -118,7 +121,7 @@ fn independent_collect_and_timeout() {
         )
         .unwrap();
         if collect {
-            for i in 1..=2 {
+            for i in 1..=u32::from(ticks) {
                 deliver(
                     dir,
                     &grant,
@@ -139,9 +142,40 @@ fn independent_collect_and_timeout() {
         })
         .unwrap();
         let package = SettlementPackage::load(&dir.join("settlement.json")).unwrap();
-        package.job.verify().unwrap();
-        assert_eq!(package.envelopes.len(), if collect { 2 } else { 1 });
+        let statement = package.job.verified_statement().unwrap();
+        let remaining = reserved - u64::from(ticks);
+        let refund = if remaining == 0 {
+            [0; 32]
+        } else {
+            terms
+                .payer_refund_note(
+                    b.pool.asset,
+                    remaining * PRICE,
+                    grant.request.channel_salt.0,
+                )
+                .commitment()
+        };
+        assert_eq!(statement.payer_refund_cm, refund);
+        assert_eq!(statement.nf, b.nf);
+        assert_eq!(
+            package.envelopes.len(),
+            if collect && remaining != 0 { 2 } else { 1 }
+        );
         assert_eq!(package.job.spend_root().unwrap(), b.root);
+        if collect {
+            // Reproduce a lease from before the separate salt backup existed.
+            let original = private_bytes(&dir.join("payout.salt")).unwrap();
+            fs::rename(dir.join("payout.salt"), dir.join("test-only-backup")).unwrap();
+            let recover = |key: &FaceIdPrfCustody, nf, k| {
+                recovery::worker_delivery(dir, &b.pool, key, terms, nf, k)
+            };
+            let note = recover(&b.worker, b.nf, ticks).unwrap();
+            assert!(note.salt.as_slice() == original.as_slice());
+            assert_eq!(note.amount, u64::from(ticks) * PRICE);
+            assert!(recover(&b.payer, b.nf, ticks).is_err());
+            assert!(recover(&b.worker, [0; 32], ticks).is_err());
+            assert!(recover(&b.worker, b.nf, ticks - 1).is_err());
+        }
     }
 }
 
@@ -151,4 +185,59 @@ fn bounded_credit_session_has_room_to_collect() {
     assert!(check_window(10_000, 2_001, 5, 5).is_err());
     assert!(check_window(10_000, 2_000, 5, 606).is_err());
     assert!(check_window(10_000, 2_000, 5, 4).is_err());
+}
+
+#[test]
+fn buyer_and_worker_agree_on_exact_funded_length() {
+    let mut leaves = std::collections::BTreeSet::new();
+    let mut last_frame: Option<Vec<u8>> = None;
+    for tokens in 1..=4 {
+        let ticks = purchased_ticks(tokens, 16, MAX_TICKS).unwrap();
+        assert_eq!(ticks, 4 * tokens);
+        assert!(purchased_ticks(tokens, ticks - 1, MAX_TICKS).is_err());
+        let (mut grant, b, mut payer) = fixture(ticks);
+        let worker = b.worker.owner_root(&[0; 32]);
+        let (terms, _) = grant.check(&b.pool, worker, MAX_TICKS).unwrap();
+        let mut prefix = Vec::new();
+        grant
+            .buyer_prefix(&[9; 32], &b.pool, terms, 20, &mut prefix)
+            .unwrap();
+        assert_eq!(prefix.len(), 224);
+        assert_eq!(&prefix[64..96], &b.leaf);
+        assert_eq!(
+            u64::from_le_bytes(prefix[192..200].try_into().unwrap()),
+            ticks
+        );
+        assert_eq!(
+            u64::from_le_bytes(prefix[200..208].try_into().unwrap()),
+            PRICE
+        );
+        assert!(leaves.insert(b.leaf));
+        assert_eq!(grant.request.amount, (ticks * PRICE).to_string());
+        assert!(grant.check(&b.pool, worker, TICKS_PER_TOKEN).is_ok() == (tokens == 1));
+        bank::at_url(&b.keys, b.good.clone(), |url| {
+            let mut rpc = RpcChainClient::new(&url).unwrap();
+            grant
+                .observe(&b.pool, &mut rpc, terms, 18)
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        if let Some(ref frame) = last_frame {
+            assert!(tick(terms, b.pool.scope, frame).is_err());
+        }
+        last_frame = Some(payer.issue_tick(1).unwrap().to_wire_bytes().to_vec());
+        let changed = if ticks == 4 { 8 } else { 4 };
+        grant.request.max_ticks = changed.to_string();
+        grant.request.amount = changed.to_string();
+        assert!(grant.check(&b.pool, worker, MAX_TICKS).is_err());
+    }
+    for n in [0, 5, u64::MAX] {
+        assert!(purchased_ticks(n, u64::MAX, MAX_TICKS).is_err());
+    }
+    for ticks in [1, 3, 5, 10, 15] {
+        let (grant, b, _) = fixture(ticks);
+        assert!(grant
+            .check(&b.pool, b.worker.owner_root(&[0; 32]), MAX_TICKS)
+            .is_err());
+    }
 }

@@ -1,6 +1,9 @@
 //! Buyer side of scripts/buy-confidential. The local wallet controller owns
 //! the bank checks and voucher transport. Only the encrypted DPW stream
-//! reaches the compute connection. Stdout is reserved for DTIK during buy.
+//! reaches the compute connection. Stdout carries only DTIK and the local
+//! end-of-lease marker during buy.
+// Original DRGBUY01 verification only. New writes use immutable prefixes.
+#[allow(dead_code)]
 #[path = "private_step/delivery.rs"]
 mod delivery;
 
@@ -8,14 +11,16 @@ use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
 use dreggference_node::{
     bonsai_engine::{
-        generate_greedy_verifiable, BonsaiGgufModel, BonsaiProjStats, BonsaiProjectionBackend,
-        BonsaiPtq1Weight, VerifiableGenerationResult, VerifiableTokenMode,
+        forward_tokens_verifiable, generate_greedy_verifiable, BonsaiGgufModel, BonsaiModelState,
+        BonsaiProjStats, BonsaiProjectionBackend, BonsaiPtq1Weight, VerifiablePassTranscript,
+        VerifiableTokenMode,
     },
     dpw_packed_gpu::{DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedQAuthConfig},
     dsketch::{build_dsketch_from_loaded, DsketchBuildSpec, DsketchReader, SketchMacKey},
     gguf_import::ScaleQuantMode,
     inference::InferenceError,
     paid_service::{config, PaidModel},
+    verifiable_math::{sample_verifiable_token, stapled_prompt_digest_for_tokens},
 };
 use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
 use std::{
@@ -31,9 +36,11 @@ use zeroize::Zeroizing;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const GROUP: u64 = 24;
 const TICKS: u64 = 4;
+const LEASE_TOKENS: usize = 4;
+const MAX_TOKENS: usize = 64;
 const PROJECTIONS: u64 = GROUP * TICKS;
 const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
-const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--ids] | verify PROMPT OUTBOX [--ids]";
+const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--tokens N] [--ids] | verify PROMPT OUTBOX [--ids]";
 
 fn read_fixed<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -63,7 +70,8 @@ impl Lease {
         let expiry = u64::from_le_bytes(read_fixed(r)?);
         let slot = u64::from_le_bytes(read_fixed(r)?);
         let nonce = Zeroizing::new(read_fixed::<32>(r)?);
-        if ticks != TICKS
+        if !matches!(ticks, 4 | 8 | 12 | 16)
+            || price != 1
             || slot >= expiry
             || worker == buyer
             || [*seed, scope, leaf, worker, buyer, root, *nonce].contains(&[0; 32])
@@ -93,7 +101,7 @@ impl Lease {
         payments: &mut impl Write,
     ) -> io::Result<()> {
         let tick = self.acknowledged + 1;
-        if verified != tick * GROUP || tick > TICKS {
+        if verified != tick * GROUP || tick > self.payer.terms().max_ticks {
             return Err(io::Error::other(
                 "incomplete or out-of-order projection group",
             ));
@@ -286,17 +294,25 @@ struct Service<'a> {
     lease: Lease,
     outbox: &'a Path,
     verified: u64,
+    session_keys: &'a mut std::collections::HashSet<[u8; 32]>,
 }
 
 impl<'a> Service<'a> {
-    fn connect(model: &BonsaiGgufModel, sketch: &Sketch, outbox: &'a Path) -> Result<Self> {
+    fn connect(
+        model: &BonsaiGgufModel,
+        sketch: &Sketch,
+        lease: Lease,
+        session_keys: &'a mut std::collections::HashSet<[u8; 32]>,
+        outbox: &'a Path,
+    ) -> Result<Self> {
         let ed = pin("DPW_WORKER_ED448_PK")?;
         Ed448VerifyingKey::from_bytes(ed).map_err(|_| "invalid worker Ed448 key")?;
         let pq = pin("DPW_WORKER_MLDSA44_HASH")?;
         let port: u16 = env::var("POOL5_PORT")?.parse()?;
-        let lease = Lease::read(&mut io::stdin().lock())?;
+
         let cfg = DpwPackedGpuConfig {
             packed_rows: 1,
+            prestage_next_session: false,
             params: config().stream_params(),
             crs_seed: config().crs_seed,
             expected_mldsa44_pk_hash: Some(pq),
@@ -328,6 +344,7 @@ impl<'a> Service<'a> {
             lease,
             outbox,
             verified: 0,
+            session_keys,
         })
     }
 
@@ -341,12 +358,11 @@ impl<'a> Service<'a> {
     }
 }
 
-// A one-token prompt also has one row, but its entire prefill must stay
-// on the buyer. Distinguish passes by order instead of row count.
+// Local execution never opens a socket. The paid decoder is explicitly
+// installed only after the entire prompt has been consumed.
 #[derive(Default)]
 struct Generation<'a> {
     service: Option<Service<'a>>,
-    pass: usize,
 }
 
 impl BonsaiProjectionBackend for Generation<'_> {
@@ -354,12 +370,24 @@ impl BonsaiProjectionBackend for Generation<'_> {
         Ok(())
     }
     fn begin_step(&mut self, rows: usize) -> std::result::Result<(), InferenceError> {
-        self.pass += 1;
         if let Some(s) = &mut self.service {
-            match (self.pass, rows) {
-                (1, _) => (),
-                (2, 1) => s.client.begin_step(1)?,
-                _ => return Err(InferenceError::Gguf("unexpected decode shape".into())),
+            if rows != 1 || s.verified % PROJECTIONS != 0 {
+                return Err(InferenceError::Gguf("unexpected paid forward pass".into()));
+            }
+            // R1 consumes every slot. Demand a newly generated OS-random
+            // session and independently confirmed KSK root for each token.
+            let ack = s
+                .client
+                .begin_packed_step(1)?
+                .ok_or_else(|| InferenceError::Gguf("missing fresh session".into()))?;
+            if ack.sid != s.verified / PROJECTIONS + 1
+                || ack.packed_rows != 1
+                || u64::from(ack.staged_groups) != PROJECTIONS
+                || !s.session_keys.insert(ack.ksk_root)
+            {
+                return Err(InferenceError::Gguf(
+                    "repeated or incomplete session".into(),
+                ));
             }
         }
         Ok(())
@@ -370,14 +398,15 @@ impl BonsaiProjectionBackend for Generation<'_> {
         x: &[f32],
         rows: usize,
     ) -> std::result::Result<Vec<f32>, InferenceError> {
-        let Some(s) = self.service.as_mut().filter(|_| self.pass == 2) else {
+        let Some(s) = self.service.as_mut() else {
             return w.apply_col_quant_rows(x, rows, MODE, 10);
         };
         let y = s.client.project_rotated(w, x, rows)?;
         let n = s.verified + 1;
         let stats = s.client.stats();
         if rows != 1
-            || n > PROJECTIONS
+            || n > s.lease.payer.terms().max_ticks * GROUP
+            || stats.staged_ksks != n.div_ceil(PROJECTIONS)
             || stats.verified_receipts != n
             || stats.compact_stream_receipts != n
             || stats.packed_queries != n
@@ -389,7 +418,7 @@ impl BonsaiProjectionBackend for Generation<'_> {
             ));
         }
         s.verified = n;
-        if n % GROUP == 0 && n != PROJECTIONS {
+        if n % GROUP == 0 && n % PROJECTIONS != 0 {
             s.release()?;
         }
         Ok(y)
@@ -402,20 +431,283 @@ impl BonsaiProjectionBackend for Generation<'_> {
     }
 }
 
-fn generate(
-    model: &BonsaiGgufModel,
-    prompt: &[u32],
-    run: &mut Generation<'_>,
-) -> Result<VerifiableGenerationResult> {
-    Ok(generate_greedy_verifiable(
+// State spans all leases. A fresh paid transport never resets the attention
+// caches, recurrent state, position or chain of selected tokens.
+#[derive(Clone)]
+struct Decoder {
+    state: BonsaiModelState,
+    transcript: VerifiablePassTranscript,
+}
+
+impl Decoder {
+    fn prefill(model: &BonsaiGgufModel, prompt: &[u32]) -> Result<Self> {
+        let cfg = config();
+        cfg.validate()?;
+        let chunks = cfg.try_chunk_buf_config()?;
+        let plan = model.verifiable_model_plan_digest(
+            VerifiableTokenMode::ChunkBuf,
+            chunks,
+            10,
+            (MODE, 10),
+        );
+        let mut decoder = Self {
+            state: BonsaiModelState::new_for_model(model, chunks),
+            transcript: VerifiablePassTranscript::new(plan, None, 0),
+        };
+        decoder.step(model, &mut Generation::default(), prompt)?;
+        Ok(decoder)
+    }
+
+    fn step(
+        &mut self,
+        model: &BonsaiGgufModel,
+        backend: &mut Generation<'_>,
+        input: &[u32],
+    ) -> Result<()> {
+        let pos = self.state.pos as u64;
+        let (_, logits, activation, logit) = forward_tokens_verifiable(
+            model,
+            backend,
+            &mut self.state,
+            input,
+            VerifiableTokenMode::ChunkBuf,
+            false,
+            Some((MODE, 10)),
+        )?;
+        if self.state.total_gdn_wraps() != 0 {
+            return Err("recurrent state wrapped".into());
+        }
+        let next =
+            sample_verifiable_token(&logits, &[0; 32], self.transcript.passes.len() as u64, 0);
+        self.transcript.push_pass(
+            pos,
+            *input.last().ok_or("missing input")?,
+            activation,
+            logit,
+            next,
+        );
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct Prefix {
+    target: usize,
+    leaf: [u8; 32],
+    previous: [u8; 32],
+    prompt: [u8; 32],
+    plan: [u8; 32],
+    tip: [u8; 32],
+    tokens: Vec<u32>,
+    text: String,
+}
+
+impl Prefix {
+    fn create(
+        model: &BonsaiGgufModel,
+        prompt: &[u32],
+        transcript: &VerifiablePassTranscript,
+        paid: usize,
+        target: usize,
+        leaf: [u8; 32],
+        previous: [u8; 32],
+    ) -> Result<Self> {
+        if paid == 0 || paid > target || target > MAX_TOKENS || leaf == [0; 32] {
+            return Err("invalid continuation length or lease".into());
+        }
+        let steps = transcript
+            .passes
+            .get(..=paid)
+            .ok_or("missing verified pass")?;
+        let tokens: Vec<_> = steps.iter().map(|p| p.token_id).collect();
+        let text = String::from_utf8_lossy(&decode(model, &tokens)?).into_owned();
+        Ok(Self {
+            target,
+            leaf,
+            previous,
+            prompt: stapled_prompt_digest_for_tokens(prompt),
+            plan: transcript.model_plan_digest,
+            tip: steps[paid].pass_digest,
+            tokens,
+            text,
+        })
+    }
+
+    // Every prefix stands on its own after a cut. Publish the verified
+    // continuation before its final payment, even if the ACK never arrives.
+    fn save(&self, outbox: &Path) -> Result<[u8; 32]> {
+        let paid = self.tokens.len() - 1;
+        let data = serde_json::to_vec(self)?;
+        let pin = dreggference_wire::receipt::sha256(&[&data]);
+        let staged = tempfile::tempdir_in(outbox)?;
+        for (name, data) in [
+            ("result.json", data.as_slice()),
+            ("result.pin", pin.as_slice()),
+        ] {
+            let mut f = fs::File::options()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(staged.path().join(name))?;
+            f.write_all(data)?;
+            f.sync_all()?;
+        }
+        fs::File::open(staged.path())?.sync_all()?;
+        fs::rename(staged.path(), outbox.join(format!("step-{paid}")))?;
+        fs::File::open(outbox)?.sync_all()?;
+        Ok(pin)
+    }
+
+    fn read(outbox: &Path, paid: usize) -> Result<(Self, [u8; 32])> {
+        let dir = outbox.join(format!("step-{paid}"));
+        let mut data = vec![];
+        fs::File::open(dir.join("result.json"))?
+            .take(65537)
+            .read_to_end(&mut data)?;
+        let pin = dreggference_wire::receipt::sha256(&[&data]);
+        if data.len() > 65536 || fs::read(dir.join("result.pin"))? != pin {
+            return Err("invalid continuation pin".into());
+        }
+        let record = serde_json::from_slice(&data).map_err(|_| "invalid private continuation")?;
+        Ok((record, pin))
+    }
+}
+
+fn verify(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path) -> Result<()> {
+    let mut count = 0;
+    for i in 1..=MAX_TOKENS {
+        if outbox.join(format!("step-{i}")).try_exists()? {
+            count = i;
+        }
+    }
+    let replay = generate_greedy_verifiable(
         model,
-        run,
+        &mut Generation::default(),
         prompt,
-        2,
+        count.max(1) + 1,
         &config(),
         Some((MODE, 10)),
         VerifiableTokenMode::ChunkBuf,
-    )?)
+    )?;
+    replay.transcript.verify()?;
+    let tokens = &replay.generation.generated_tokens;
+    if count == 0 {
+        // Keep offline replay of original two-token DRGBUY01 records.
+        let bytes = decode(model, tokens)?;
+        delivery::verify(
+            &outbox.join("result.bin"),
+            &outbox.join("result.pin"),
+            &replay,
+        )?;
+        println!(
+            "{}",
+            serde_json::json!({"tokens":replay.generation.generated_tokens,"text":String::from_utf8_lossy(&bytes)})
+        );
+        return Ok(());
+    }
+    let mut previous = [0; 32];
+    let mut leaves = Vec::new();
+    let mut target = None;
+    for i in 1..=count {
+        let (record, pin) = Prefix::read(outbox, i)?;
+        if (i - 1) % LEASE_TOKENS == 0 {
+            if leaves.contains(&record.leaf) {
+                return Err("repeated continuation lease".into());
+            }
+            leaves.push(record.leaf);
+        }
+        let expected = *target.get_or_insert(record.target);
+        let leaf = *leaves.last().ok_or("missing lease")?;
+        if record
+            != Prefix::create(
+                model,
+                prompt,
+                &replay.transcript,
+                i,
+                expected,
+                leaf,
+                previous,
+            )?
+        {
+            return Err("saved prefix disagrees with model replay or prior lease".into());
+        }
+        previous = pin;
+    }
+    let text = decode(model, tokens)?;
+    println!(
+        "{}",
+        serde_json::json!({"tokens":tokens,"text":String::from_utf8_lossy(&text),
+        "paid_tokens":count,"requested":target,"complete":target == Some(count)})
+    );
+    Ok(())
+}
+
+fn buy(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path, target: usize) -> Result<()> {
+    let sketch = Sketch::open(model, false)?;
+    fs::DirBuilder::new().mode(0o700).create(outbox)?;
+    let mut decoder = Decoder::prefill(model, prompt)?;
+    let mut replay = decoder.clone();
+    let mut previous = [0; 32];
+    let mut sessions = std::collections::HashSet::new();
+    let mut leaves = std::collections::HashSet::new();
+    for offset in (0..target).step_by(LEASE_TOKENS) {
+        let lease = Lease::read(&mut io::stdin().lock())?;
+        let n = LEASE_TOKENS.min(target - offset);
+        let leaf = lease.leaf;
+        if lease.payer.terms().max_ticks != n as u64 * TICKS || !leaves.insert(leaf) {
+            return Err("lease does not match remaining paid steps".into());
+        }
+        let receipts = outbox.join(format!("lease-{}", offset / LEASE_TOKENS + 1));
+        fs::DirBuilder::new().mode(0o700).create(&receipts)?;
+        fs::File::open(outbox)?.sync_all()?;
+        let mut run = Generation {
+            service: Some(Service::connect(
+                model,
+                &sketch,
+                lease,
+                &mut sessions,
+                &receipts,
+            )?),
+        };
+        for i in 1..=n {
+            let input = [decoder
+                .transcript
+                .passes
+                .last()
+                .ok_or("missing prefill")?
+                .token_id];
+            decoder.step(model, &mut run, &input)?;
+            let service = run.service.as_mut().ok_or("missing funded session")?;
+            if service.verified != i as u64 * PROJECTIONS
+                || service.lease.acknowledged + 1 != i as u64 * TICKS
+            {
+                return Err("incomplete remote decode".into());
+            }
+            replay.step(model, &mut Generation::default(), &input)?;
+            if decoder.transcript != replay.transcript {
+                return Err("encrypted continuation disagrees with local replay".into());
+            }
+            decoder.transcript.verify()?;
+            previous = Prefix::create(
+                model,
+                prompt,
+                &decoder.transcript,
+                offset + i,
+                target,
+                leaf,
+                previous,
+            )?
+            .save(outbox)?;
+            service.release()?;
+        }
+        drop(run);
+        // Local handoff only. The controller must receive this exact marker
+        // before it may allocate the next lease.
+        io::stdout().write_all(b"LEASEOK1")?;
+        io::stdout().flush()?;
+    }
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -427,64 +719,51 @@ fn main() -> Result<()> {
         Some("buy" | "verify") => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
         _ => return Err(USAGE.into()),
     };
-    let ids = match args.next() {
-        None => false,
-        Some(s) if s == "--ids" && args.next().is_none() => true,
-        _ => return Err(USAGE.into()),
-    };
+    let mut ids = false;
+    let mut target = None;
+    while let Some(s) = args.next() {
+        match s.to_str() {
+            Some("--ids") if !ids => ids = true,
+            Some("--tokens") if mode == "buy" && target.is_none() => {
+                let n = args
+                    .next()
+                    .and_then(|n| n.into_string().ok())
+                    .ok_or(USAGE)?
+                    .parse::<usize>()?;
+                if !(1..=MAX_TOKENS).contains(&n) {
+                    return Err("expected 1 to 64 paid tokens".into());
+                }
+                target = Some(n);
+            }
+            _ => return Err(USAGE.into()),
+        }
+    }
     let path =
         PathBuf::from(env::var_os("DREGG_BONSAI_2B_GGUF").ok_or("missing DREGG_BONSAI_2B_GGUF")?);
     let model = PaidModel::load(&path)?.into_weights();
     let prompt = prompt(&model, &file, ids)?;
-    let Some(outbox) = outbox else {
-        Sketch::open(&model, true)?;
-        eprintln!("Private projection checks ready");
-        return Ok(());
-    };
-    let pin = outbox.join("result.pin");
-    if mode == "verify" {
-        let replay = generate(&model, &prompt, &mut Generation::default())?;
-        delivery::verify(&outbox.join("result.bin"), &pin, &replay)?;
-        let tokens = replay.generation.generated_tokens;
-        let bytes = decode(&model, &tokens)?;
-        println!(
-            "{}",
-            serde_json::json!({"tokens":tokens,"text":String::from_utf8_lossy(&bytes)})
-        );
-        return Ok(());
+    match outbox {
+        None => {
+            Sketch::open(&model, true)?;
+            eprintln!("Private projection checks ready");
+            Ok(())
+        }
+        Some(dir) if mode == "verify" => verify(&model, &prompt, &dir),
+        Some(dir) => buy(&model, &prompt, &dir, target.unwrap_or(1)),
     }
-
-    let sketch = Sketch::open(&model, false)?;
-    fs::DirBuilder::new().mode(0o700).create(&outbox)?;
-    let mut run = Generation {
-        service: Some(Service::connect(&model, &sketch, &outbox)?),
-        pass: 0,
-    };
-    let got = generate(&model, &prompt, &mut run)?;
-    let mut service = run.service.take().ok_or("missing funded session")?;
-    if service.verified != PROJECTIONS || service.lease.acknowledged != TICKS - 1 {
-        return Err("incomplete remote decode".into());
-    }
-    let replay = generate(&model, &prompt, &mut Generation::default())?;
-    if got.transcript != replay.transcript
-        || got.generation.generated_tokens != replay.generation.generated_tokens
-    {
-        return Err("encrypted continuation disagrees with independent local replay".into());
-    }
-    delivery::publish(&outbox, &pin, service.lease.leaf, &got)?;
-    service.release()?;
-    eprintln!("Verified 96 encrypted projections and acknowledged four PayWord ticks");
-    Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use dreggference_wire::pool5_payword::ShieldedPayWordVerifier;
 
     fn handoff() -> Vec<u8> {
+        handoff_for(4)
+    }
+
+    fn handoff_for(ticks: u64) -> Vec<u8> {
         let payer =
-            ShieldedPayWordPayer::new([1; 32], [2; 32], 4, 1, 500, [4; 32], [5; 32]).unwrap();
+            ShieldedPayWordPayer::new([1; 32], [2; 32], ticks, 1, 500, [4; 32], [5; 32]).unwrap();
         let mut bytes = [
             [1; 32],
             [2; 32],
@@ -494,7 +773,7 @@ mod tests {
             payer.terms().pay_root,
         ]
         .concat();
-        for n in [4u64, 1, 500, 10] {
+        for n in [ticks, 1, 500, 10] {
             bytes.extend_from_slice(&n.to_le_bytes());
         }
         bytes.extend_from_slice(&[6; 32]);
@@ -558,5 +837,66 @@ mod tests {
             table.iter().collect::<std::collections::HashSet<_>>().len(),
             256
         );
+    }
+
+    #[test]
+    fn funded_length_and_monotone_groups_survive_token_boundaries() -> Result<()> {
+        for ticks in 1..=17 {
+            let raw = handoff_for(ticks);
+            let open = Lease::read(&mut &raw[..]);
+            if ticks % 4 != 0 {
+                assert!(open.is_err());
+                continue;
+            }
+            let mut lease = open?;
+            let mut worker =
+                ShieldedPayWordVerifier::new(*lease.payer.terms(), [2; 32], 1).unwrap();
+            let dir = tempfile::tempdir()?;
+            for tick in 1..=ticks {
+                let mut wire = Vec::new();
+                lease.release(GROUP * tick, dir.path(), &mut &[tick as u8][..], &mut wire)?;
+                worker.verify_wire_tick(&wire).unwrap();
+                assert_eq!(worker.current_voucher().tick as u64, tick);
+            }
+            assert!(lease
+                .release(
+                    GROUP * (ticks + 1),
+                    dir.path(),
+                    &mut &[0][..],
+                    &mut Vec::new()
+                )
+                .is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn publication_keeps_prior_verified_steps_after_a_cut() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let out = dir.path();
+        let mut p = Prefix {
+            target: 4,
+            leaf: [2; 32],
+            previous: [0; 32],
+            prompt: [3; 32],
+            plan: [4; 32],
+            tip: [5; 32],
+            tokens: vec![11751, 13],
+            text: " Paris.".into(),
+        };
+        let first = p.save(out)?;
+        assert!(p.save(out).is_err());
+        p.previous = first;
+        p.tokens.push(198);
+        p.text.push('\n');
+        p.tip = [6; 32];
+        let second = p.save(out)?;
+        assert_ne!(first, second);
+        let (saved, pin) = Prefix::read(out, 2)?;
+        assert!(saved == p && pin == second);
+        fs::write(out.join("step-2/result.pin"), first)?;
+        assert!(Prefix::read(out, 2).is_err());
+        assert_eq!(Prefix::read(out, 1)?.1, first);
+        Ok(())
     }
 }

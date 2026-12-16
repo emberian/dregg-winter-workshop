@@ -15,13 +15,19 @@ CLAIM = "2b" * 32
 SIGNATURE = "3" * 88
 
 
-def package():
+def package(partial=False):
     route = dict(program=s["address"](s["PROGRAM"]), pool_id=list(s["POOL"]),
                  verifier=s["address"](s["VERIFIER"]), vk=s["address"](s["VK"]),
                  recipient=list(bytes.fromhex(OWNER)), recipient_token=None)
     args = [0] * 177
     args[0], args[65] = 102, 1
-    return dict(job=dict(scope=list(bytes.fromhex(s["SCOPE"])), tier=1, route=route, args=args))
+    frame = b"DRGDISC2" + bytes(2118)
+    deliveries = [list(frame)]
+    if partial:
+        args[97] = 1
+        deliveries = [list(b"DRGJSM03" + bytes([0, i]) + frame) for i in range(2)]
+    return dict(job=dict(scope=list(bytes.fromhex(s["SCOPE"])), tier=1, route=route, args=args),
+                envelopes=deliveries)
 
 
 class SponsorTest(unittest.TestCase):
@@ -41,6 +47,41 @@ class SponsorTest(unittest.TestCase):
             changed["job"]["args"][offset] ^= 1
             with self.assertRaises(ValueError):
                 validate(json.dumps(changed).encode(), OWNER)
+
+    def test_partial_close_binds_both_deliveries(self):
+        valid = package(partial=True)
+        s["validate"](json.dumps(valid).encode(), OWNER)
+        for deliveries in (valid["envelopes"][:1],valid["envelopes"][::-1],package()["envelopes"]):
+            changed = dict(valid, envelopes=deliveries)
+            with self.assertRaises(ValueError):
+                s["validate"](json.dumps(changed).encode(), OWNER)
+        with self.assertRaises(ValueError):
+            s["validate"](json.dumps(dict(package(), envelopes=valid["envelopes"])).encode(), OWNER)
+
+    def test_worker_disappears_after_partial_claim_is_saved(self):
+        step=s["step"]
+        raw=json.dumps(package(partial=True)).encode()
+        calls=[]
+
+        def offline(_opts, action, *args):
+            calls.append(action)
+            raise subprocess.TimeoutExpired("ssh", 40)
+
+        result = SimpleNamespace(stdout=f"Confirmed {SIGNATURE} in slot 25\n")
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(step.__globals__, remote=offline), \
+                patch("subprocess.run",return_value=result) as driver:
+            opts = SimpleNamespace(state=Path(tmp), worker_owner=OWNER, max_tabs=1,
+                                   fee_limit=800_000, check=False, driver="payword-settlement",
+                                   helius=True, devnet_payer="payer")
+            s["persist"](opts.state / "book.json", b'{"budget":800000,"next":1}')
+            s["persist"](opts.state / (CLAIM + ".package"),raw)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                step(opts)
+            self.assertEqual(calls,["ack"])
+            self.assertEqual(s["inventory"](opts.state), {CLAIM: True})
+            with self.assertRaises(subprocess.TimeoutExpired):
+                step(opts)
+            self.assertEqual(driver.call_count, 1)
 
     def test_lost_response_retains_package_and_does_not_reuse_budget(self):
         step = s["step"]

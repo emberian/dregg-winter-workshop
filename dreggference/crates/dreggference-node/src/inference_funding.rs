@@ -33,6 +33,11 @@ pub struct CollectionLease {
     path: Vec<QuadStep>,
 }
 impl CollectionLease {
+    /// Bank at which the opening, reserve and unspent status were checked.
+    pub fn observed_slot(&self) -> u64 {
+        self.lease.reservation_binding().4
+    }
+
     /// Authenticate the route against the independently observed pool.
     pub(crate) fn claim_inputs(
         &self,
