@@ -1,3 +1,14 @@
+/* Keep plate styles mounted when opening a different proof offline. */
+@import "./plates/operation.css";
+@import "./plates/layer-rack.css";
+@import "./plates/cpu-tile.css";
+@import "./plates/webgpu.css";
+@import "./plates/argument-rack.css";
+@import "./plates/fold-lanes.css";
+@import "./plates/settlement-rack.css";
+@import "./plates/sepolia-rack.css";
+@import "./plates/history-rack.css";
+
 /* Data-ink palette shared by the plates, object inspector and byte map. */
 #image-view{
   --im-bg:light-dark(#f9fbfe,#081321);

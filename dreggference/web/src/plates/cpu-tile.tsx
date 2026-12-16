@@ -1,7 +1,6 @@
 import { For, createMemo, createSignal, onCleanup } from "solid-js";
 import tile from "./bonsai-slice.json";
 import pins from "../flows/service-pins.json";
-import css from "./cpu-tile.css?url";
 
 const q = 288230373735792641n;
 const shift = 1n << 31n;
@@ -69,7 +68,6 @@ export function CpuTile(){
     </button>;
   };
   return <section class="ct" aria-label="SIMD scan of real Bonsai weights">
-    <link rel="stylesheet" href={css}/>
     <header>
       <div><small>CPU scan · AVX-512F path</small><h3>One broadcast, 64 columns</h3></div>
       <a href={scan+"#L1923-L1983"} target="_blank" rel="noopener">C++ kernel ↗</a>

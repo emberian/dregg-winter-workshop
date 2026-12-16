@@ -1,6 +1,5 @@
 import { For, createUniqueId, type JSX } from "solid-js";
 import { CodeRef } from "./code-ref";
-import css from "./layer-rack.css?url";
 
 type Matrix = { k: number; n: number; name: string };
 type RackProps = {
@@ -172,7 +171,6 @@ function SignalBoard(p:RackProps) {
 }
 export function LayerRack(p:RackProps) {
   return <section class="lr" aria-label="Encrypted Bonsai inference and the PayWord close">
-    <link rel="stylesheet" href={css}/>
     <div class="lr-top">
       <button onClick={p.model}>Ternary Bonsai 2B ↗</button>
       <span>Private prefill</span><b>→</b><span>24 layers</span><b>→</b><span>248,320 logits · local head</span>

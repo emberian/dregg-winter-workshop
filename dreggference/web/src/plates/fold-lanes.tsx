@@ -2,7 +2,6 @@ import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { proofLayout } from "../proof-layout";
 import { ids, type PlateProps } from "./types";
 import { repoCode } from "./code-ref";
-import sheet from "./fold-lanes.css?url";
 
 const lanes = Array.from({length:32}, (_, i) => i);
 const two = (i:number) => String(i).padStart(2, "0");
@@ -147,7 +146,6 @@ export function FoldLanes(p:PlateProps) {
     }
 
     return <section class="fold-lanes" aria-label="Ring switch bit lanes">
-      <link rel="stylesheet" href={sheet}/>
       <header>
         <div><span class="fl-label">Ring switch　/　First pass</span>
           <h2>32 lanes in one word</h2></div>

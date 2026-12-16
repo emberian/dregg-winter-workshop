@@ -1,4 +1,3 @@
-import css from "./sepolia-rack.css?url";
 import {evmSpendDigest} from "../evm-discovery";
 import {For, createMemo, createUniqueId} from "solid-js";
 import {bytesToHex,hexToBytes} from "../encoding";
@@ -154,7 +153,6 @@ export default function Sepolia(props:Plate){
     return "0x"+bytesToHex(evmSpendDigest(delivery));
   });
   return <div class="eth-image eth-rack" id="im-scene-0">
-    <link rel="stylesheet" href={css}/>
     <div class="im-heading"><span>Ethereum Sepolia / Pool5</span><Sources topic="sepolia"/></div>
     <div class="eth-story">
       <div class="eth-board"><PoolCircuit {...props} active={active()}/></div>

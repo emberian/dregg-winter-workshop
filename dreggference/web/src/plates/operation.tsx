@@ -5,7 +5,6 @@ import {indexedStatement, statement} from "../coreceipt";
 import {statementLayout} from "../proof-layout";
 import {ids, type PlateProps} from "./types";
 import {CodeRef} from "./code-ref";
-import css from "./operation.css?url";
 
 const short=(s:string)=>s.slice(0,7)+"…"+s.slice(-5);
 const two=(n:number)=>String(n).padStart(2,"0");
@@ -111,7 +110,6 @@ export function Operation(props:PlateProps){
     if(typeof target==="number"){e.preventDefault();inspect(Math.max(0,Math.min(count-1,target)));}
   }
   return <section class="im-operation" aria-label="State transition and public inputs">
-    <link rel="stylesheet" href={css}/>
     <div class="op-head">
       <button onClick={()=>props.select(scope.tx)}>{titles[kind]} ↗</button>
       <For each={facts}>{fact=><span>{fact}</span>}</For>
