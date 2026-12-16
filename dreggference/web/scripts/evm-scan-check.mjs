@@ -111,6 +111,14 @@ try {
     await assert.rejects(spend({...second,note:{...second.note,ownerRoot:raw(1)}}),/belong/);
     await assert.rejects(spend(second,{...cash,withdrawal:19n}),/selected balance/);
     await assert.rejects(spend(second,{...cash,withdrawal:0n}),/positive/);
+    const recipients = keys.map(descriptor => ({descriptor,amount:5n}));
+    await assert.rejects(spend(second,{recipients}),/exact/);
+    await assert.rejects(spend(second,{recipients:[]}),/recipients/);
+    await assert.rejects(spend(second,{recipients:[...recipients,recipients[0]]}),/recipients/);
+    await assert.rejects(spend(second,{recipients:recipients.map(r=>({...r,amount:7n}))}),/balance/);
+    await assert.rejects(spend(second,{...cash,recipients}),/either/);
+    await assert.rejects(spend(second,{recipients:[{descriptor:keys[1],amount:0n}]}),/positive/);
+    await assert.rejects(spend(second,{recipients:[{descriptor:{...keys[1],ownerRoot:raw(33)},amount:1n}]}),/reviewed/);
     console.log("Three scan slots matched standard recovery. Foreign wallet, wrong scope, framing, payload, duplicate and mixed inputs refused.");
   } finally {
     await vault.clear();

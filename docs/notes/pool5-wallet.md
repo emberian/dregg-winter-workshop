@@ -1,5 +1,10 @@
 # Pool5 after the first payment
 
+**Follow-up.** [Pool5 as a spendable balance](pool5-next.md) extends this
+rehearsal to four passkeys, up to three payees, automatic send selection,
+scan-first receiving codes and incremental history. The figures below
+record the earlier run.
+
 **Keep the note rules and the general JoinSplit. Specialize expensive
 operations and give the wallet real choices.** The existing S03 statement
 already has two input positions, three outputs, one asset and a public
@@ -173,6 +178,7 @@ nonce-zero local plan and Wasm directory as positional arguments.
 cd dreggference/web
 export DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1
 node_modules/.bin/tsc --noEmit
+node scripts/evm-select-check.mjs
 node scripts/evm-scan-check.mjs "$DREGGFI_WASM_OUT/dreggfi_vault.wasm"
 node scripts/evm-spent-check.mjs
 node scripts/evm-discovery-check.mjs

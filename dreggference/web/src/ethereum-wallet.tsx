@@ -1,13 +1,14 @@
-import { createSignal, For, onCleanup, onMount, Show } from "solid-js";
+import { createSignal, For, Index, onCleanup, onMount, Show } from "solid-js";
 import { render } from "solid-js/web";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { SessionContacts } from "./contacts";
 import { bytesToBase64Url, bytesToHex, formatUnits, hexToBytes, randomBytes, textBytes } from "./encoding";
-import { discoverWalletEvmPayments, evmMemoHash } from "./evm-discovery";
+import { createEvmWalletScanner, type discoverWalletEvmPayments, evmMemoHash } from "./evm-discovery";
 import { readEvmHeader, type Provider, type SepoliaPins } from "./evm-snapshot";
 import { evmLogPages } from "./evm-spent";
 import { SCAN_ADDRESS } from "./evm-scan-memo";
-import { buildEvmSpend } from "./evm-wallet-spend";
+import { selectEvmPayment } from "./evm-select";
+import { buildEvmSpend, type EvmRecipient } from "./evm-wallet-spend";
 import { readSepoliaActivity, type SepoliaActivity } from "./ethereum-activity";
 import type { VaultWasm, WalletDescriptor } from "./vault";
 
@@ -30,7 +31,7 @@ type Payment = Awaited<ReturnType<typeof discoverWalletEvmPayments>>[number];
 type Action = "deposit" | "send" | "withdraw" | "publish";
 type Review = {
   action: Action; amount: bigint; sender: string; session: Session;
-  payment?: Payment; additional?: Payment; recipient?: WalletDescriptor; scan?: boolean;
+  payment?: Payment; additional?: Payment; recipients?: EvmRecipient[]; scan?: boolean;
 };
 const SEPOLIA = 11155111;
 const ANVIL = 31337;
@@ -101,7 +102,7 @@ async function account(p: Provider) {
 const directAccount = async (p: Provider, address: string) =>
   await rpc(p, "eth_getCode", address, "latest") === "0x";
 
-async function inspect(p: Provider, d: Deployment, session?: Session) {
+async function inspect(p: Provider, d: Deployment, discover: ReturnType<typeof createEvmWalletScanner>, session?: Session) {
   const first = BigInt(d.deploymentBlock);
   const { status, stable } = await readEvmHeader(p, d.vault, first, d.chainId === SEPOLIA ? d : undefined);
   if (BigInt(status.chainId) !== BigInt(d.chainId) || status.scope !== d.scope)
@@ -129,7 +130,7 @@ async function inspect(p: Provider, d: Deployment, session?: Session) {
     // another block arrives. Keep the reader's chain and hash checks live.
     const pinned: Provider = { request: q => q.method === "eth_blockNumber"
       ? Promise.resolve(status.block) : p.request(q) };
-    payments = await discoverWalletEvmPayments(pinned, session.vault, d.vault, d.verifier, first);
+    payments = await discover(pinned, session.vault, d.vault, d.verifier, first, liability);
     if (payments.some(({ snapshot: s }) => s.hash !== status.hash || s.current !== status.current || s.scope !== d.scope
       || s.chainId !== status.chainId || s.to !== d.vault))
       throw new Error("The Ethereum snapshot changed. Scan again.");
@@ -166,7 +167,7 @@ async function prepare(review: Review, d: Deployment, fresh: Scan) {
     if (!payment) throw new Error("A selected note is no longer available. Refresh your notes.");
     return payment;
   };
-  const destination = review.recipient ? { descriptor: review.recipient, amount, scan: !!review.scan } : { address: sender, withdrawal: amount, scan: !!review.scan };
+  const destination = review.recipients ? { recipients: review.recipients, scan: !!review.scan } : { address: sender, withdrawal: amount, scan: !!review.scan };
   const { data, digest } = await buildEvmSpend(session.vault, session.descriptor,
     refind(review.payment!), destination, d.spendVkDigest, review.additional && refind(review.additional));
   return { to: d.verifier, data, value: "0x0", match: [topic("Delivery(bytes32,bytes32,bytes)"), digest] };
@@ -279,6 +280,7 @@ function RecentSepolia() {
 
 export function EthereumWallet(props: Props) {
   const p = provider();
+  let discover = createEvmWalletScanner();
   const [session, setSession] = createSignal(props.session());
   const [deployment, setDeployment] = createSignal<Deployment>();
   const [unavailable, setUnavailable] = createSignal("");
@@ -298,7 +300,7 @@ export function EthereumWallet(props: Props) {
   const [index, setIndex] = createSignal(-1);
   const [secondIndex, setSecondIndex] = createSignal(-1);
   const [amount, setAmount] = createSignal("");
-  const [recipient, setRecipient] = createSignal("");
+  const [recipients, setRecipients] = createSignal([{code:"", amount:""}]);
   const [scanChange, setScanChange] = createSignal(true);
   const [copied, setCopied] = createSignal(false);
   const notes = () => ethNotes(scan());
@@ -320,11 +322,12 @@ export function EthereumWallet(props: Props) {
     setReview(undefined);
     setAction(undefined);
     setAmount("");
-    setRecipient("");
+    setRecipients([{code:"", amount:""}]);
     setError("");
     setCopied(false);
   }
   function changed() {
+    discover = createEvmWalletScanner();
     revision++;
     reset();
     setHash("");
@@ -383,7 +386,7 @@ export function EthereumWallet(props: Props) {
       try { await check(d, tx, live); }
       catch (e) { if (live()) setError(message(e)); }
     }
-    const snapshot = await inspect(p, d, s);
+    const snapshot = await inspect(p, d, discover, s);
     if (live() && s?.descriptor === props.session()?.descriptor) setScan(snapshot);
   }
   function refresh() {
@@ -445,7 +448,7 @@ export function EthereumWallet(props: Props) {
     setHash("");
     setSecondIndex(-1);
     setScanChange(true);
-    setIndex(notes()[0] ? leaf(notes()[0]!) : -1);
+    setIndex(kind !== "send" && notes()[0] ? leaf(notes()[0]!) : -1);
     setAction(kind);
     if (kind === "publish") void preview();
   }
@@ -459,28 +462,42 @@ export function EthereumWallet(props: Props) {
         if (item.amount >= funds()!) throw new Error("Leave some ETH in the public account for gas.");
       }
       if (kind === "send" || kind === "withdraw") {
-        const payment = selected();
+        const targets = kind === "send" ? recipients().map(row => ({
+          code: row.code.trim(), amount: parseEth(row.amount),
+        })) : [];
+        const requested = kind === "send" ? targets.reduce((n,t) => n+t.amount,0n)
+          : amount().trim() ? parseEth(amount()) : undefined;
+        const [payment,other] = kind === "send" && index() === -1
+          ? selectEvmPayment(notes(),requested!,targets.length === 3) : [selected(),second()];
         if (!payment) throw new Error("Select a note to spend.");
         item.payment = payment;
-        if (secondIndex() >= 0) {
-          const other = second();
+        if (other || secondIndex() >= 0) {
           if (!other || leaf(other) === leaf(payment)) throw new Error("Choose a different second note.");
           item.additional = other;
         }
-        const total = selectedTotal();
+        const total = payment.note.amount + (other?.note.amount ?? 0n);
         if (total >= 1n << 128n) throw new Error("The combined amount exceeds the vault limit.");
-        item.amount = kind === "withdraw" && !amount().trim() ? total : parseEth(amount());
+        item.amount = requested ?? total;
         if (item.amount > total) throw new Error("The amount exceeds the selected balance.");
         if (kind === "withdraw" && item.amount < total) item.scan = scanChange();
         if (kind === "send") {
-          const raw = recipient().trim();
-          item.scan = raw.startsWith(SCAN_ADDRESS);
-          const code = SCAN_ADDRESS + dScope() + ":";
-          if (item.scan && !raw.startsWith(code)) throw new Error("This receiving code belongs to a different pool.");
-          try {
-            const target = new SessionContacts().recipient("", item.scan ? raw.slice(code.length) : raw);
-            item.recipient = await s.vault.validateDescriptor(target.raw);
-          } catch { throw new Error("Paste the complete Dregg descriptor from the recipient’s wallet."); }
+          if (targets.length === 3 && item.amount !== total)
+            throw new Error("Three recipients need an exact total. Leave a slot for change or adjust the amounts.");
+          item.scan = targets[0]!.code.startsWith(SCAN_ADDRESS);
+          const prefix = SCAN_ADDRESS + dScope() + ":";
+          item.recipients = [];
+          for (const {code,amount} of targets) {
+            if (code.startsWith(SCAN_ADDRESS) !== item.scan)
+              throw new Error("Use scan codes for everyone or standard descriptors for everyone.");
+            if (item.scan && !code.startsWith(prefix)) throw new Error("This receiving code belongs to a different pool.");
+            try {
+              const target = new SessionContacts().recipient("", item.scan ? code.slice(prefix.length) : code);
+              const descriptor = await s.vault.validateDescriptor(target.raw);
+              item.recipients.push({descriptor,amount});
+            } catch { throw new Error("Paste the complete Dregg descriptor from each recipient’s wallet."); }
+          }
+          if (new Set(item.recipients.map(r => hex(r.descriptor.ownerRoot))).size !== targets.length)
+            throw new Error("Combine payments to the same recipient into one amount.");
         }
       }
       if (live()) setReview(item);
@@ -523,7 +540,7 @@ export function EthereumWallet(props: Props) {
           throw new Error("Account or chain changed. Refresh and review again.");
       };
       await verify();
-      const fresh = await inspect(p, d, item.session);
+      const fresh = await inspect(p, d, discover, item.session);
       if (!current()) return;
       if (item.payment) setBusy("Building the proof in this browser…");
       const { to, data, value, match } = await prepare(item, d, fresh);
@@ -537,7 +554,6 @@ export function EthereumWallet(props: Props) {
       sessionStorage.setItem(key, JSON.stringify(tx));
       setPending(tx);
       setBusy("Approve in your Ethereum wallet…");
-      reset();
       try {
         const txid = await rpc(p, "eth_sendTransaction", { from, to, data, value, chainId: quantity(d.chainId) });
         tx.hash = checkedHex(txid, 32);
@@ -553,6 +569,8 @@ export function EthereumWallet(props: Props) {
           throw new Error("Transaction declined.");
         }
         throw new Error("No confirmed reply. Check your Ethereum wallet before retrying.");
+      } finally {
+        if (current()) reset();
       }
       setBusy("Waiting for a receipt…");
       for (let i = 0; i < 15 && current(); i++) {
@@ -577,10 +595,11 @@ export function EthereumWallet(props: Props) {
     return session() ? "dreggfi5:" + bytesToBase64Url(session()!.descriptor.raw) : "";
   }
   async function copy() {
-    try { await navigator.clipboard.writeText(receive()); setCopied(true); }
+    const local = !!deployment();
+    try { await navigator.clipboard.writeText(local ? scanAddress() : receive()); setCopied(true); }
     catch {
-      document.querySelector<HTMLTextAreaElement>("#eth-descriptor")?.select();
-      setError("Copy the selected descriptor manually.");
+      document.querySelector<HTMLTextAreaElement>(local ? "#eth-scan-code" : "#eth-descriptor")?.select();
+      setError("Copy the selected receiving code manually.");
     }
   }
 
@@ -656,12 +675,18 @@ export function EthereumWallet(props: Props) {
                   <Show when={kind() !== "deposit"}>
                     <label>Spend from
                       <select id="eth-note" onChange={e => { setIndex(Number(e.currentTarget.value)); setSecondIndex(-1); }}>
+                        <Show when={kind() === "send"}>
+                          <option value="-1">Automatic · up to two notes</option>
+                        </Show>
                         <For each={notes()}>{item =>
                           <option value={leaf(item)}>{ether(item.note.amount)} · Leaf {leaf(item)}</option>
                         }</For>
                       </select>
                     </label>
-                    <Show when={notes().length > 1}>
+                    <Show when={kind() === "send" && index() === -1}>
+                      <p>Use one note if possible, then minimize change. You’ll review the selection before paying.</p>
+                    </Show>
+                    <Show when={index() >= 0 && notes().length > 1}>
                       <label>Second note (optional)
                         <select id="eth-note-extra" value={String(secondIndex())}
                           onChange={e => setSecondIndex(Number(e.currentTarget.value))}>
@@ -674,17 +699,38 @@ export function EthereumWallet(props: Props) {
                       <p id="eth-selected-total">{ether(selectedTotal())} selected</p>
                     </Show>
                   </Show>
-                  <Show when={kind() === "send"}>
-                    <label>Recipient’s Dregg descriptor
-                      <textarea id="eth-recipient" required rows="2" autocomplete="off" spellcheck={false}
-                        placeholder="dreggfi5:…" value={recipient()} onInput={e => setRecipient(e.currentTarget.value)}/>
+                  <Show when={kind() === "send"} fallback={
+                    <label>Amount in ETH
+                      <input id="eth-amount" inputmode="decimal" required={kind() !== "withdraw"} autocomplete="off"
+                        placeholder={kind() === "withdraw" ? "All selected ETH" : "0.00"}
+                        maxlength="42" value={amount()} onInput={e => setAmount(e.currentTarget.value)}/>
                     </label>
+                  }>
+                    <Index each={recipients()}>{(row,i) => {
+                      const suffix = i ? "-" + (i+1) : "";
+                      const edit = (value: Partial<ReturnType<typeof row>>) =>
+                        setRecipients(rs => rs.map((r,j) => j === i ? {...r,...value} : r));
+                      return <>
+                        <label>Recipient {i+1} · Dregg descriptor or scan code
+                          <textarea id={"eth-recipient"+suffix} required rows="2" autocomplete="off" spellcheck={false}
+                            placeholder="dreggfi5:…" value={row().code} onInput={e => edit({code:e.currentTarget.value})}/>
+                        </label>
+                        <label>Amount in ETH
+                          <input id={"eth-amount"+suffix} inputmode="decimal" required autocomplete="off" placeholder="0.00"
+                            maxlength="42" value={row().amount} onInput={e => edit({amount:e.currentTarget.value})}/>
+                        </label>
+                        <Show when={i > 0}>
+                          <button type="button" onClick={() => setRecipients(rs => rs.filter((_,j) => j !== i))}>Remove recipient {i+1}</button>
+                        </Show>
+                      </>;
+                    }}</Index>
+                    <Show when={recipients().length < 3}>
+                      <button id="eth-add-recipient" type="button" onClick={() => setRecipients(rs => [...rs,{code:"",amount:""}])}>Add recipient</button>
+                    </Show>
+                    <Show when={recipients().length > 1}>
+                      <p>Everyone is paid together. Use the same receiving format for everyone. Three recipients use every slot, so the amounts must spend the selected notes exactly.</p>
+                    </Show>
                   </Show>
-                  <label>Amount in ETH
-                    <input id="eth-amount" inputmode="decimal" required={kind() !== "withdraw"} autocomplete="off"
-                      placeholder={kind() === "withdraw" ? "All selected ETH" : "0.00"}
-                      maxlength="42" value={amount()} onInput={e => setAmount(e.currentTarget.value)}/>
-                  </label>
                   <Show when={kind() === "withdraw"}>
                     <p>Leave blank to withdraw the selected balance. A smaller withdrawal returns encrypted change after root publication.</p>
                     <Show when={amount().trim()}>
@@ -707,10 +753,10 @@ export function EthereumWallet(props: Props) {
                   </Show>
                   <dt>Gas payer</dt><dd><code>{item().sender}</code></dd>
                   <dt>Contract</dt><dd><code>{item().payment ? deployment()!.verifier : deployment()!.vault}</code></dd>
-                  <Show when={item().recipient}>{receiver => <>
-                    <dt>Recipient owner</dt><dd><code>{hex(receiver().ownerRoot)}</code></dd>
-                  </>}</Show>
-                  <Show when={item().recipient || change(item()) > 0n}>
+                  <For each={item().recipients}>{(receiver,i) => <>
+                    <dt>Recipient {i()+1}</dt><dd class="eth-review-recipient">{ether(receiver.amount)}<br/><code>{hex(receiver.descriptor.ownerRoot)}</code></dd>
+                  </>}</For>
+                  <Show when={item().recipients || change(item()) > 0n}>
                     <dt>Delivery</dt><dd id="eth-delivery-mode">{item().scan ? "Local scan without routing hints" : "Standard routing hints"}</dd>
                   </Show>
                   <Show when={item().payment}>{first => <>
@@ -722,11 +768,11 @@ export function EthereumWallet(props: Props) {
                 </dl>
                 <p>{{
                   deposit: "The deposit publishes your amount, Ethereum address and Dregg owner fingerprint together. Submit directly from your account. This wallet cannot recover deposits routed through smart wallets or batchers.",
-                  send: "Compare the owner fingerprint with your recipient. Your gas payer is public. A second transaction publishes the root for the recipient and your change.",
+                  send: "Confirm each owner fingerprint and amount. Your gas payer is public. A second transaction publishes the new notes and any change.",
                   withdraw: "The withdrawal amount and gas payer receiving it are public. Combining notes can make the total recognizable.",
                   publish: "Update the root for all pending notes. You pay only the network fee.",
                 }[kind()]}</p>
-                <Show when={(item().recipient || change(item()) > 0n) && !item().scan}>
+                <Show when={(item().recipients || change(item()) > 0n) && !item().scan}>
                   <p>Someone who knows a descriptor can check for likely deliveries to it. Local scan codes omit those hints.</p>
                 </Show>
                 <Show when={item().scan}>
@@ -753,17 +799,17 @@ export function EthereumWallet(props: Props) {
         <Show when={session()}>{s =>
           <section>
             <header><h2>Receive a Dregg payment</h2>
-              <button id="eth-copy" onClick={copy}>{copied() ? "Copied" : "Copy descriptor"}</button>
+              <button id="eth-copy" onClick={copy}>{copied() ? "Copied" : deployment() ? "Copy scan code" : "Copy descriptor"}</button>
             </header>
-            <p>Share this descriptor to receive notes on {network()}. Ask the sender to compare your owner fingerprint.</p>
-            <textarea id="eth-descriptor" readonly aria-label="Ethereum Dregg descriptor" rows="2" value={receive()} />
-            <Show when={ready() && deployment()}>
-              <details>
-                <summary>Receive without routing hints</summary>
-                <p>Share this pool-specific code privately. It removes the public lookup hints from the payment and change. The wallet scans every encrypted slot, which takes longer. Use a scan-capable wallet for recovery.</p>
-                <textarea id="eth-scan-code" readonly aria-label="Ethereum local scan code" rows="2" value={scanAddress()} />
-              </details>
+            <Show when={deployment()}>
+              <p>Share this {network()} pool code privately. It omits public routing hints. Recovery scans every encrypted slot and needs a scan-capable wallet. Confirm your owner fingerprint with the sender.</p>
+              <textarea id="eth-scan-code" readonly aria-label="Ethereum local scan code" rows="2" value={scanAddress()} />
             </Show>
+            <details open={!deployment()}>
+              <summary>Standard descriptor for older wallets</summary>
+              <p>Someone who knows this descriptor can check public routing hints for likely payments to you.</p>
+              <textarea id="eth-descriptor" readonly aria-label="Ethereum Dregg descriptor" rows="2" value={receive()} />
+            </details>
             <details>
               <summary>Owner fingerprint</summary>
               <code>{hex(s().descriptor.ownerRoot)}</code>

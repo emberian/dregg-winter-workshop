@@ -5,7 +5,8 @@ import { evmMemoHash, evmSpendDigest, type discoverUnspentEvmPayments } from "./
 import type { EvmJoinSplit, EvmNote, VaultWasm, WalletDescriptor } from "./vault";
 
 type Payment = Awaited<ReturnType<typeof discoverUnspentEvmPayments>>[number];
-type Destination = { descriptor: WalletDescriptor; amount: bigint; scan?: boolean } | { address: string; withdrawal?: bigint; scan?: boolean };
+export type EvmRecipient = { descriptor: WalletDescriptor; amount: bigint };
+type Destination = { recipients: EvmRecipient[]; scan?: boolean } | { address: string; withdrawal?: bigint; scan?: boolean };
 const hex = (bytes: Uint8Array) => "0x" + bytesToHex(bytes);
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -51,8 +52,8 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
   const { note, snapshot } = first;
   const sender = descriptor.raw.slice();
   destination = structuredClone(destination);
-  if (("address" in destination && ("descriptor" in destination || "amount" in destination)) ||
-      ("descriptor" in destination && "withdrawal" in destination))
+  if (("address" in destination && ("recipients" in destination || "descriptor" in destination || "amount" in destination)) ||
+      ("recipients" in destination && "withdrawal" in destination))
     throw new Error("Choose either a private payment or a withdrawal.");
   const { poolScope, root, paths, indices, sepoliaPins } = snapshot;
   const key = spendVkDigest.toLowerCase();
@@ -102,14 +103,25 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
       memo = destination.scan ? encodeScanMemo(sealed, keys) : sealed;
     }
   } else {
-    const { amount } = destination;
-    if (typeof amount !== "bigint" || amount <= 0n || amount > total)
-      throw new Error("Send a positive amount within the selected balance.");
-    const receiver = await vault.validateDescriptor(destination.descriptor.raw);
-    if (!same(receiver.ownerRoot, destination.descriptor.ownerRoot))
-      throw new Error("The recipient differs from the receiving address.");
-    outputs = [fresh(amount, receiver.ownerRoot), fresh(total - amount), fresh()];
-    const keys = permuteDelivery(outputs, [receiver, self, self]);
+    const { recipients } = destination;
+    if (!Array.isArray(recipients) || recipients.length < 1 || recipients.length > 3)
+      throw new Error("Choose one to three recipients.");
+    outputs = [fresh(),fresh(),fresh()];
+    const keys: [WalletDescriptor,WalletDescriptor,WalletDescriptor] = [self,self,self];
+    let change = total;
+    for (const [i,{descriptor: target,amount}] of recipients.entries()) {
+      if (typeof amount !== "bigint" || amount <= 0n || amount > change)
+        throw new Error("Send a positive amount within the selected balance.");
+      const receiver = await vault.validateDescriptor(target.raw);
+      if (!same(receiver.ownerRoot, target.ownerRoot))
+        throw new Error("The recipient differs from the reviewed address.");
+      outputs[i] = fresh(amount, receiver.ownerRoot);
+      keys[i] = receiver;
+      change -= amount;
+    }
+    if (change && recipients.length === 3) throw new Error("Three recipients require an exact input total.");
+    if (change) outputs[recipients.length] = fresh(change);
+    permuteDelivery(outputs,keys);
     const sealed = await vault.sealEvmMemo(poolScope, note.asset, outputs, keys);
     memo = destination.scan ? encodeScanMemo(sealed, keys) : sealed;
     withdrawal = 0n;
