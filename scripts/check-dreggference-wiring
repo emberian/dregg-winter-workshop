@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Check Dreggference handoffs offline. Never invokes a wallet or submits a claim."""
+import argparse
+import json
+from pathlib import Path
+import re
+import runpy
+import shlex
+import struct
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+SDK = "dreggference/crates/dreggference-sdk/examples/"
+NODE = "dreggference/crates/dreggference-node/src/"
+WEB = "dreggference/web/"
+
+# Check both ends of each documented contract. These are source checks,
+# deliberately separate from local process tests and actual artifact checks.
+ROUTES = {
+    "encrypted decode → provider": {
+        SDK+"private_purchase.rs": ("PRIVATE_BUYER", "POOL5_PURCHASE", "--pool5-window", '"earned"'),
+        NODE+"../examples/private_step.rs": ("POOL5_PURCHASE", "issue_tick", "verified_receipts"),
+        "dark-pouw/dark-pouw-worker.cpp": ("--pool5-window", "admit(type, payload)"),
+        SDK+"private_purchase/cold.rs": ('join("earned")', "pub fn prove", "pub fn parse"),
+    },
+    "provider → claimant → independent auditor": {
+        SDK+"private_purchase.rs": ("DREGG_EXIT_PIN", '"ledger.bin"', '"claim.bin"'),
+        SDK+"earned_exit.rs": ('Some("--withdraw")', '"ledger.bin"', '"claim.bin"', '"settled.bin"', '"withdrawn.bin"', '"spend.bin"'),
+        "scripts/check-earned-exit.py": ("--authority", "--require-spend", "def audit("),
+        "docs/notes/market-map.html": ("DREGG_EXIT_PIN", "earned_exit", "--withdraw", "check-earned-exit.py"),
+    },
+    "native controller → settlement driver": {
+        NODE+"bin/paid-inference.rs": ('"prepare-collection"', '"prepare-refund"', "recovery::prepare"),
+        NODE+"bin/paid-inference/recovery.rs": ("SettlementPackage", ".save_new("),
+        NODE+"bin/payword-settlement.rs": ("SettlementPackage::load", 'cmd == "verify"', "job.verify()"),
+        "docs/notes/paid-inference-cli.md": ("prepare-collection", "prepare-refund"),
+        "docs/notes/solana-payword-rpc.md": ("payword-settlement verify",),
+    },
+    "packed GPU → tab claimant": {
+        NODE+"cli_total.rs": ('"--tab-voucher-out"', "voucher.to_wire_bytes()", "report_tab_settlement("),
+        NODE+"main.rs": ('"claim-tab" => cmd_claim_tab', "TabTickVoucher::from_wire_bytes"),
+        "docs/notes/dreggference-journeys.md": ("claim-tab", "--tab-voucher-out"),
+    },
+    "audited tokens → private buyer result": {
+        SDK+"service_network/result.rs": ("dregg.service.result.v1/tokens", "DREGG_RESULT"),
+        "scripts/buy-verified-service.py": ("def checked_result(", "dregg.service.result.v1/tokens", "publish(result,"),
+    },
+    "two-provider buyer → bill readers": {
+        "scripts/buy-verified-service.py": ("DREGG_BILL", "DREGG_RESULT", "DREGG_ORDER_PIN", "--registered-local"),
+        SDK+"service_network.rs": ('Some("--registered-local")', 'Some("--synthetic")'),
+        SDK+"service_network/bill.rs": ('path("DREGG_BILL")', 'path("DREGG_ORDER_PIN")'),
+        SDK+"service_network/result.rs": ('var_os("DREGG_RESULT")',),
+        "scripts/service-receipt.mjs": ("--purchase-id", "service-receipt.js"),
+        WEB+"market.html": ("service-receipt.js", "market-bill.js"),
+        WEB+"src/service-receipt.js": ("validateServiceBill",),
+    },
+    "standalone controller → proof worker": {
+        "scripts/check-funded-inference.py": ("--registered", "--interrupt", "--synthetic"),
+        SDK+"funded_inference.rs": ('Some("--worker")', 'Some("--registered")', 'Some("--synthetic")'),
+        SDK+"funded_inference/worker.rs": ('"--worker"',),
+    },
+    "synthetic audit archive → replica": {
+        NODE+"bonsai_engine/meter/audit.rs": ('b"DRGAUD01"',),
+        SDK+"service_network/bill.rs": ('path("DREGG_SYNTHETIC_ARCHIVE")',),
+        "scripts/replicate-service-archive.py": ("DRGAUD01", "--verify-only", "--sha256"),
+        "docs/notes/market-map.html": ("replicate-service-archive.py", "DREGG_SYNTHETIC_ARCHIVE"),
+    },
+    "headless game + public moves → local sponsor": {
+        "dreggference/flappy-dreggon/scripts/funded-run.mjs": ("exportSealedProof()", "bundle.flapsHex"),
+        NODE+"bin/devnet/flappy_payout.rs": ('"proofHex"', '"flapsHex"', "check_replay("),
+    },
+    "game proof → local acknowledgement": {
+        "dreggference/flappy-dreggon/app.js": ("/v1/flappy/bounty", "proof_hex:", "data.claim_tx_id"),
+        NODE+"bin/dreggfi-devnetd.rs": ('b"FDRP0002"', "/v1/flappy/bounty", "claim_tx_id:"),
+        "docs/notes/dreggference-journeys.md": ("flappy_bounty_",),
+    },
+}
+
+
+def examples(markdown):
+    """Check operator pins and QAUTH in the README's remote invocations."""
+    seen = set()
+    for line in re.sub(r"\\\s*\n", " ", markdown).splitlines():
+        if not line.strip().startswith("dreggference-node bonsai-infer "):
+            continue
+        flags = shlex.split(line)
+        count = flags.count
+        if "--standby-worker" in flags:
+            seen.add("standby")
+            if count("--standby-worker") != count("--standby-mldsa44-pin") + count("--standby-worker-operator"):
+                yield "each standby needs one ML-DSA operator pin"
+        if "--tab-session" in flags:
+            seen.add("paid")
+            if "--packed-gpu" not in flags or "--dispute-keypair" not in flags:
+                yield "paid packed queries need --packed-gpu and --dispute-keypair"
+        if "--standby-worker" in flags or "--tab-session" in flags:
+            if count("--worker-operator") + count("--mldsa44-pin") != 1:
+                yield "primary worker needs one ML-DSA operator pin"
+    for mode in {"standby", "paid"} - seen:
+        yield f"missing {mode} example"
+
+
+def inventory():
+    errors = []
+    for route, files in ROUTES.items():
+        prior = len(errors)
+        for name, needles in files.items():
+            path = ROOT / name
+            if not path.is_file():
+                errors.append(f"{name} missing")
+                continue
+            src = path.read_text()
+            errors.extend(f"{name} no longer contains {needle!r}" for needle in needles if needle not in src)
+        print("source", "OK" if prior == len(errors) else "CHECK", route)
+    errors.extend("dreggference/README.md " + problem for problem in examples((ROOT/"dreggference/README.md").read_text()))
+    market = (ROOT/"docs/notes/market-map.html").read_text()
+    targets = set(re.findall(r"(?:build|exe)\('([a-z_]+)'", market))
+    for target in sorted(targets):
+        directory = NODE+"../examples/" if target == "private_step" else SDK
+        if not (ROOT/directory/(target+".rs")).is_file():
+            errors.append(f"market-map.html references absent example {target}")
+    if not targets:
+        errors.append("no example commands found in market-map.html")
+    print(f"source  {len(targets)} market example targets inspected")
+    return errors
+
+
+def preflight(job, authority, due):
+    # Reuse the independent parser and its bounded no-follow file reads.
+    mod = runpy.run_path(str(ROOT/"scripts/check-earned-exit.py"))
+    read, check = mod["read_record"], mod["check"]
+    check(not job.samefile(authority), "keep authority separate")
+    raw, claim, pin = read(job, "ledger"), read(job, "claim"), read(authority, "pin")
+
+    def validate(raw, claim, pin):
+        check(len(pin) == 72 and pin[:32] == mod["pin"](raw), "ledger pin mismatch or incomplete authority")
+        check(int.from_bytes(pin[64:], "little") == due, "expected price differs from authority")
+        before = mod["ledger"](raw)
+        tip, leaves, spent, locks, assets, refunds, memos = before
+        check(list(mod["history"](leaves))[-1] == tip, "wrong funding root or root history")
+        # Predict only the two append positions so the same claim verifier
+        # can check the binding before a settled ledger exists.
+        nf = pin[32:64]
+        reader = mod["Reader"](claim)
+        reader.take(96)
+        outputs = [reader.take(), reader.take()]
+        reader.take(48)  # expiry, mode, binding
+        reader.take(67)  # VK, statement root, batch count, tier
+        reader.take(reader.count(mod["PROOF_LIMIT"][1]))
+        frames = [reader.take(reader.count(mod["FRAME_BYTES"])) for _ in outputs]
+        reader.finish()
+        pos = struct.pack("<II", len(leaves)+1, len(memos)+1)
+        projected = (None, leaves+outputs, spent|{nf}, locks, assets, refunds|{nf:pos}, memos+frames)
+        _, size = mod["claim"](claim, before, projected, nf, 1)
+        return size
+
+    size = validate(raw, claim, pin)
+    for args in ((raw, claim, pin[:64]), (raw, claim, pin[:32]+bytes(32)+pin[64:]),
+                 (raw, claim[:-1], pin), (raw, claim[:-1]+bytes([claim[-1]^1]), pin)):
+        try:
+            validate(*args)
+        except ValueError:
+            continue
+        raise ValueError("malformed handoff accepted")
+    print(f"preflight OK  D12 Everyday80, {due} quote expected, {size} proof bytes, four refusal controls")
+    print("Proof body opaque. Amount from authority only. No settlement, withdrawal or proof verification performed.")
+
+
+def bill_smoke():
+    # The Python and Node suites otherwise each use their own bill fixture.
+    fixtures = runpy.run_path(str(ROOT/"scripts/test_buy_verified_service.py"))
+    case = fixtures["Purchase"]()
+    case.setUp()
+    try:
+        pin = case.dir / "purchase.pin"
+        case.runner(json.dumps(fixtures["report"]()).encode())
+        if case.invoke("--order-pin", pin).returncode:
+            raise ValueError("buyer refused mock child")
+        if json.loads(case.result.read_bytes()) != fixtures["delivery"]():
+            raise ValueError("published buyer result differs from fixture")
+        cmd = ["node", "scripts/service-receipt.mjs", str(case.bill), "--budget", "20",
+               "--tier", "Everyday80", "--model", "synthetic", "--purchase-id"]
+        matched = subprocess.run(cmd+[pin.read_text().strip()], cwd=ROOT, check=True,
+                                 timeout=10, capture_output=True)
+        report = json.loads(matched.stdout)
+        private = subprocess.run(cmd[:2]+[str(case.result)]+cmd[3:]+[pin.read_text().strip()],
+                                 cwd=ROOT, timeout=10, capture_output=True)
+        if not private.returncode:
+            raise ValueError("reader confused private token output with a bill")
+        if not report["purchase_reference_compared"] or report["proof_verified"]:
+            raise ValueError("wrong receipt assurance")
+        mismatch = subprocess.run(cmd+["00"*32], cwd=ROOT, timeout=10, capture_output=True)
+        if not mismatch.returncode or json.loads(mismatch.stderr)["comparison"] != "refused":
+            raise ValueError("receipt reader failed to refuse altered reference")
+        print("process OK  Python buyer (mock worker) → Node bill reader, wrong reference refused")
+    finally:
+        case.doCleanups()
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--smoke", action="store_true", help="run existing offline buyer, replica and receipt boundary tests")
+    p.add_argument("--before-exit", type=Path, metavar="JOB", help="check an encrypted partial-claim export without withdrawal")
+    p.add_argument("--authority", type=Path, help="independent directory with pin.bin")
+    p.add_argument("--due", choices=(2,4,6,8), type=int, help="independently expected quote amount")
+    args = p.parse_args()
+    provided = [v is not None for v in (args.before_exit, args.authority, args.due)]
+    if any(provided) and not all(provided):
+        p.error("provide --before-exit, --authority and --due together")
+    errors = inventory()
+    if args.before_exit:
+        preflight(args.before_exit, args.authority, args.due)
+    if args.smoke:
+        bill_smoke()
+        for cmd in ([sys.executable, "-B", "scripts/test_buy_verified_service.py"],
+                    [sys.executable, "-B", "scripts/test_replicate_service_archive.py"],
+                    ["node", "--test", "scripts/test-service-receipt.mjs"]):
+            subprocess.run(cmd, cwd=ROOT, check=True, timeout=90)
+    for error in errors:
+        print("CHECK", error, file=sys.stderr)
+    return int(bool(errors))
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        sys.exit(f"wiring failed: {exc}")
