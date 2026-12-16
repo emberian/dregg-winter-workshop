@@ -15,45 +15,46 @@ const DOMAIN: &[u8; 16] = b"P3Ring/native/v1";
 /// This is a prover-side convenience. Only the verifier replays the hashes.
 /// Returns empty for invalid framing or an unsupported profile.
 pub fn first_draws(trace: &[u8], rate: usize) -> Vec<u8> {
-    fn extract(mut trace: &[u8], q: [usize; 3]) -> Option<Vec<u8>> {
-        let mut out = Vec::with_capacity(768);
-        let mut read = |n: usize, queries: usize| -> Option<()> {
-            let skip = queries * 8;
-            let mut buffer = Vec::with_capacity(skip + 24 * n + 31);
-            while buffer.len() < skip + 24 * n {
-                let size = u32::from_le_bytes(trace.get(..4)?.try_into().ok()?) as usize;
-                trace = trace.get(4..)?.get(size..)?;
-                buffer.extend(trace.get(..32)?.iter().rev().copied());
-                trace = trace.get(32..)?;
-            }
-            out.extend_from_slice(&buffer[skip..skip + 24 * n]);
-            Some(())
-        };
-        read(9, 0)?;
-        read(1, 0)?;
-        read(1, 0)?;
-        for (round, count) in q.into_iter().enumerate() {
-            for _ in 0..4 {
-                read(1, 0)?;
-            }
-            if round < 2 {
-                read(1, 0)?;
-                read(1, count)?;
-            } else {
-                read(0, count)?;
-            }
-        }
-        for _ in 0..5 {
-            read(1, 0)?;
-        }
-        (trace.is_empty() && out.len() == 768).then_some(out)
-    }
     let q = match rate {
         5 => [43, 31, 22],
         8 => [27, 22, 17],
         _ => return Vec::new(),
     };
-    extract(trace, q).unwrap_or_default()
+    extract(trace, q, [4, 4, 4]).unwrap_or_default()
+}
+
+fn extract(mut trace: &[u8], q: [usize; 3], folds: [usize; 3]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(768);
+    let mut read = |n: usize, queries: usize| -> Option<()> {
+        let skip = queries * 8;
+        let mut buffer = Vec::with_capacity(skip + 24 * n + 31);
+        while buffer.len() < skip + 24 * n {
+            let size = u32::from_le_bytes(trace.get(..4)?.try_into().ok()?) as usize;
+            trace = trace.get(4..)?.get(size..)?;
+            buffer.extend(trace.get(..32)?.iter().rev().copied());
+            trace = trace.get(32..)?;
+        }
+        out.extend_from_slice(&buffer[skip..skip + 24 * n]);
+        Some(())
+    };
+    read(9, 0)?;
+    read(1, 0)?;
+    read(1, 0)?;
+    for (round, count) in q.into_iter().enumerate() {
+        for _ in 0..folds[round] {
+            read(1, 0)?;
+        }
+        if round < 2 {
+            read(1, 0)?;
+            read(1, count)?;
+        } else {
+            read(0, count)?;
+        }
+    }
+    for _ in 0..5 {
+        read(1, 0)?;
+    }
+    (trace.is_empty() && out.len() == 24 * (20 + folds.iter().sum::<usize>())).then_some(out)
 }
 
 fn field(bytes: &[u8]) -> F {
@@ -76,12 +77,12 @@ fn cube(x: F) -> F {
     let [a, b, c] = x.coefficients();
     F::new([c, a + c, b])
 }
-struct Fixed {
-    point: [F; 17],
+struct Fixed<const HIGH: usize> {
+    point: [F; HIGH],
     powers: [K; 6],
     inverse: K,
 }
-fn orbit(mut point: [F; 17]) -> Vec<Fixed> {
+fn orbit<const HIGH: usize>(mut point: [F; HIGH]) -> Vec<Fixed<HIGH>> {
     let mut d = K::new(2);
     let mut inverse = K::new(5).invert_or_zero();
     (0..192)
@@ -107,7 +108,12 @@ fn orbit(mut point: [F; 17]) -> Vec<Fixed> {
 
 // Compose the 17 equality factors with the two cubic selector bits and
 // six base selector bits. Each restriction to a line has degree at most 25.
-fn evaluate(orbit: &[Fixed], start: usize, end: usize, values: &[F; 25]) -> F {
+fn evaluate<const HIGH: usize>(
+    orbit: &[Fixed<HIGH>],
+    start: usize,
+    end: usize,
+    values: &[F; 25],
+) -> F {
     let (a, b) = (values[0], values[1]);
     let z0 = (I + a) * (I + b);
     let (mut z1, mut z2) = ((I + a) * b, a * (I + b));
@@ -153,18 +159,45 @@ pub fn advice(input: &[u8], hash: impl Fn(&[u8]) -> [u8; 32]) -> Option<Vec<u8>>
     if input.len() != 2880 {
         return None;
     }
-    let orbit = orbit(core::array::from_fn(|j| field(&input[24 + 24 * j..])));
+    fold_advice::<17>(input, DOMAIN, (11..15).chain(17..21).chain(23..32), hash)
+}
+
+pub fn exit_advice(
+    opening: &[u8],
+    trace: &[u8],
+    hash: impl Fn(&[u8]) -> [u8; 32],
+) -> Option<Vec<u8>> {
+    if opening.len() != 2064 {
+        return None;
+    }
+    let draws = extract(trace, [27, 22, 18], [4, 3, 3])?;
+    let input = [opening, &draws].concat();
+    fold_advice::<15>(
+        &input,
+        b"P3Ring/exit1/v01",
+        (11..15).chain(17..20).chain(22..30),
+        hash,
+    )
+}
+
+fn fold_advice<const HIGH: usize>(
+    input: &[u8],
+    domain: &[u8; 16],
+    folds: impl DoubleEndedIterator<Item = usize>,
+    hash: impl Fn(&[u8]) -> [u8; 32],
+) -> Option<Vec<u8>> {
+    let orbit = orbit::<HIGH>(core::array::from_fn(|j| field(&input[24 + 24 * j..])));
+    // Exit1 has two fewer equality factors. Unused coordinates of the
+    // common degree-25 line evaluator stay zero.
     let mut xs = [Z; 25];
-    for (x, j) in xs
-        .iter_mut()
-        .zip((0..8).chain((11..15).chain(17..21).chain(23..32).rev()))
-    {
-        *x = field(&input[2112 + 24 * j..]);
+    let draw_start = (HIGH + 7) * 24 + 1536;
+    for (x, j) in xs.iter_mut().zip((0..8).chain(folds.rev())) {
+        *x = field(&input[draw_start + 24 * j..]);
     }
     let mut current = evaluate(&orbit, 0, 192, &xs);
     let mut out = Vec::with_capacity(3624);
     push(&mut out, current);
-    let mut state = hash(&[&DOMAIN[..], input, &out].concat());
+    let mut state = hash(&[&domain[..], input, &out].concat());
     let mut start = 0;
     for m in [96, 48, 24, 12, 6, 3] {
         start += m;

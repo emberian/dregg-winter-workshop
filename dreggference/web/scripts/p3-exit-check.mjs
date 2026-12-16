@@ -14,17 +14,27 @@ function word(n) {
 }
 const hash = (...pieces) => Buffer.from(keccak_256(Buffer.concat(pieces)));
 const sample = n => hash(Buffer.from("EXIT/KAT"), word(n));
-const key = sample(1), salt = sample(2), scope = sample(3), asset = sample(4);
-const amount = Buffer.concat([word(739), word(1)]);
-const index = 0xe41b36c9;
+const key = sample(1), salt = sample(2);
+const vault = Buffer.from("5fbdb2315678afecb367f032d93f642f64180aa3", "hex");
+const scope = hash(Buffer.from("EXIT/EVM"), word(31337), vault);
+const asset = Buffer.alloc(32);
+const amount = Buffer.concat([word(739), word(0)]);
+const index = 5;
 const owner = hash(Buffer.from("EXIT/OWN"), key);
-const note = hash(Buffer.from("EXIT/CMT"), asset, amount, owner, salt);
+const commitment = (value, noteSalt) => hash(Buffer.from("EXIT/CMT"), asset, value, owner, noteSalt);
+const note = commitment(amount, salt);
 const nullifier = hash(Buffer.from("EXIT/NUL"), scope, key, note, word(index));
-let root = note;
+const priorSalts = Array.from({length: 5}, (_, i) => sample(5 + i));
+const priorLeaves = priorSalts.map(noteSalt => commitment(Buffer.concat([word(1), word(0)]), noteSalt));
+writeFileSync(join(dir, "browser", "deposits.bin"),
+  Buffer.concat([...priorSalts, salt].flatMap(noteSalt => [owner, noteSalt])), {flag:"wx"});
+let root = note, empty = Buffer.alloc(32);
 for (let i = 0; i < 16; i++) {
-  const children = Array.from({length: 4}, (_, j) => sample(5 + 4*i + j));
-  children[(index >>> (2*i)) & 3] = root;
+  const children = i === 0 ? [priorLeaves[4], root, empty, empty]
+    : i === 1 ? [hash(...priorLeaves.slice(0,4)), root, empty, empty]
+    : [root, empty, empty, empty];
   root = hash(...children);
+  empty = hash(empty, empty, empty, empty);
 }
 const request = Buffer.concat([scope, root, nullifier, asset, amount, word(17), word(18), word(19)]);
 assert.deepEqual(request, readFileSync(join(dir, "request")));

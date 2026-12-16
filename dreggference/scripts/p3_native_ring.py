@@ -372,15 +372,22 @@ def advice(path,draws,exe=None):
         if len(proof)!=ring.ADVICE:
             raise ValueError("wrong advice size")
         return proof
+    return fold_advice(raw, 17, ring.FOLD, DOMAIN)
+
+
+def fold_advice(raw, high, fold_draws, domain):
     # Independent host check of the optional Rust implementation.
+    from functools import lru_cache
     from p3_transcript import cast_hash
+    invert = lru_cache(maxsize=None)(ring.inv)
     read=lambda k:int.from_bytes(raw[k:k+24],"little")
     wire=lambda v:v.to_bytes(24,'little')
-    terms=ring.orbit([read(24+24*i) for i in range(17)])
-    values=[read(2112+24*i) for i in [*range(8),*reversed(ring.FOLD)]]
+    terms=ring.orbit([read(24+24*i) for i in range(high)])
+    draws_start = 24 + 24 * (high + 6) + 1536
+    values=[read(draws_start+24*i) for i in [*range(8),*reversed(fold_draws)]]
     current=ring.evaluate(terms,0,192,values)
     result=bytearray(wire(current))
-    state=cast_hash(DOMAIN+raw+bytes(result))
+    state=cast_hash(domain+raw+bytes(result))
     start=0
     for m in ring.SHIFT:
         start+=m
@@ -392,10 +399,10 @@ def advice(path,draws,exe=None):
         q=[]
         for k in range(2,26):
             diff=ring.evaluate(terms,start,start+m,line(k))^v^ring.mul(u^v,k)
-            q.append(ring.mul(diff,ring.inv(ring.mul64(k,k^1))))
+            q.append(ring.mul(diff,invert(ring.mul64(k,k^1))))
         for i in range(1,24):
             for j in reversed(range(i,24)):
-                q[j]=ring.mul(q[j]^q[j-1],ring.inv((j+2)^(j+2-i)))
+                q[j]=ring.mul(q[j]^q[j-1],invert((j+2)^(j+2-i)))
         message=b"".join(map(wire,[v,*q]))
         result.extend(message)
         state=cast_hash(state+message)

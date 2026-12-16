@@ -1,10 +1,11 @@
 # Exit1 · a dedicated one-note proof
 
-This experiment starts with an independent note design. A holder proves
-knowledge of the secret, salt, position and membership path of one note.
-The entire value goes to a public destination. The verifier receives a
-168-byte request and a proof. It has no access to a witness trace or
-sender-supplied challenges. The fixture is public synthetic data.
+A fresh Chrome wallet received a synthetic ETH deposit and produced complete
+withdrawal calldata in Wasm. A separate local fee payer submitted those
+bytes after Chrome closed and the root changed. The Lean-generated
+vault verified the proof and transferred 739 wei in **8,859,354 gas**
+on Osaka Anvil. [Two funded runs](p3-exit.json) include the full gas
+breakdown and separate setup costs.
 
 ## What the verifier checks
 
@@ -31,7 +32,10 @@ balance addition. The public payout is the exact amount inside the
 committed note. No separate assertion of balance equality is needed.
 
 The [Rust prover and verifier](../../dreggference/scripts/p3_exit.rs)
-use 12,331 witness words and 12,139 gate words. Both fit the padded
+allocate 15,656 logical witness words and 15,939 gate slots. A 32-word
+lane stride puts the regular products at their source addresses. The
+ordinary gates start at 15,200 and masks at 15,872 in the separate
+witness table. Both fit the padded
 20-bit tables. A masked gate sumcheck with 20 rounds reduces to three
 readings. A second sumcheck contracts their affine wiring and the mask
 terms against two XOR shares of the witness. It uses one share selector
@@ -41,56 +45,93 @@ and point against a salted Plonky3 binary WHIR opening. The 21-variable
 profile uses log inverse rate 8, folds 4/3/3, first reduction 2, five
 terminal variables, one OOD sample per commitment and zero grinding.
 
-## Measurements
+## Funded experiment
 
-The synthetic native proof took 1.19 seconds and 53,297 bytes.
-With the streaming commitment adapter on one Chrome thread, proving
-and checking took 1.885 seconds and the Wasm linear memory reached
-26.94 MiB. The 53,708-byte browser proof passed native verification
-in 12.55 ms excluding process startup. These are individual runs.
-The receiver rejected changes in each of 21 public words, six proof
-locations, truncation and trailing data. The native issuer rejected
-a changed position, key and path. Six existing masked gate, trace and
-wiring tests passed with the shared helpers. Both requested independent
-review calls timed out.
+The [pool](../../dreggference/lean/Dreggference/Evm/ExitVault.lean)
+derives each leaf from the transaction value, owner and salt, and
+updates a depth-16 quaternary tree. The proof scope binds the chain
+and deployed vault address. Changing the deployment nonce on each run
+changes that address. The deployment pins an independently generated
+ordinary wiring graph and the addresses of all verifier modules before
+funding.
 
-The browser proof plus request used 53,876 calldata bytes in the raw
-data control, including 174 zero bytes. Osaka charged 2,170,820 gas.
-At the same encoding, ordinary intrinsic gas is 880,928. A 5M target
-therefore allows **4,119,072 gas** for all execution, since the floor
-and ordinary bill compete by maximum. Additional framing would change
-these numbers. Only the data control ran on Osaka.
+The [browser](../../dreggference/web/scripts/p3-exit-funded.mjs)
+generates a fresh synthetic secret in Chrome and gives the depositor
+its owner hash. The host funds seven leaves, with the 739-wei note
+at position five. The browser rebuilds the path from the deposit logs,
+checks the resulting root and proves the full withdrawal to a fresh
+destination. The owner key stays in the browser. A native replay
+checks the public packet and matches its reconstruction against
+the exact browser calldata. A Python implementation independently
+matched all 3,624 advice bytes in the first run.
 
-## Scope
+The [local driver](../../dreggference/scripts/p3_exit_evm.py) adds
+an eighth deposit after proving. The older root stays eligible. The
+vault checks the proof, consumes the nullifier, debits liability and
+pays the fixed address. Seven one-wei test deposits remain backed.
+The other deposits use synthetic random owner hashes and serve as
+tree inputs. This run exercises one withdrawal.
 
-The independently implemented JavaScript fixture computes the request
-from a synthetic branch covering every possible child direction. Chrome
-uses fresh randomness to prove the fixture. A separate native process
-replays the proof against the JavaScript request. Native fixture seeds
-are deterministic for testing only. The packet uses the native postcard
-opening encoding. An EVM reader and a structured, inexpensive terminal
-wiring evaluator remain open. The existing S03 verifier would need a
-different key, gate layout, proof parser and transcript.
+| Second run | Gas |
+|---|---:|
+| Ordinary transaction intrinsic charge | 872,780 |
+| Gate and wiring checks, including both evaluators | 3,567,710 |
+| Polynomial opening including ring advice, folds, Merkle and terminal | 4,331,318 |
+| Remaining vault and call costs | 87,546 |
+| **Total** | **8,859,354** |
 
-The receiver must independently establish the pool root, authorize the
-registered relation, prevent nullifier reuse across every spending method,
-and atomically account for the payout. A real pool also needs a matching
-issuance relation. This experiment does not grant spending authority.
-The mask and salt machinery has no disclosure theorem or rank screen
-for this new layout. The destination is bound by Fiat–Shamir replay.
-The circuit alone checks no external payment policy.
+The calldata floor was 2,150,450 gas for 53,648 bytes. Ordinary gas
+dominated. The table uses inclusive costs only at the top level.
+The ring runs both directly and inside transcript replay. Adding all
+nested entries in the archive would double count work.
+
+Chrome spent 1.905 s creating, self-checking and encoding the proof,
+with 27.69 MiB of Wasm linear memory. The native proof was 53,569
+bytes before conversion to the EVM format. The independent native
+check took 10.29 ms. These timings exclude setup and transaction
+inclusion. The first run cost 8,859,582 gas.
+
+The funded runner refused 19 changed inputs and lengths. A separate
+snapshot gave the selected destination a reverting fallback. The failed
+payout consumed 8,832,573 gas and left the vault balance, liability,
+root, recipient balance and nullifier unchanged. After restoring the
+destination the original proof paid successfully. Replaying it cost
+the data floor and produced no second payout. Native checks also
+refused changed secret, path, position, all 21 request words, six
+packet locations and two frame lengths. A fresh S03 rate-5 encrypted
+delivery and both exits passed after the shared kernel edits. Both
+external review calls returned no report.
+
+## Remaining work
+
+The 5M target requires another 3.86M gas of savings. The entire outer
+check costs less than that. The opening also needs improvement.
+The biggest measured components are ordinary wiring (1.76M), ring
+calls (1.81M), regular wiring (1.19M), folding (1.06M) and the
+terminal equations (1.03M). A proposed 333-product ordinary schedule
+lost terms in a consumed iterator and failed comparison. The deployed
+local schedule uses all 1,069 products.
+
+This experimental pool supports public deposits and full withdrawals.
+It uses its own note, owner and nullifier rules. It has no private
+transfer circuit, passkey recovery or Lair authorization integration.
+The synthetic depositor and test driver know the funded note and
+its payout. The new layout has no rank screen or general hiding proof.
+The Lean compiler refinements link generated programs to their DSL
+execution under the stated premises. They do not establish end-to-end
+cryptographic soundness or economic safety.
 
 ## Reproduce
 
-Use the existing native release libraries and a single-thread browser
-target from [the wallet dependency builder](p3-salted-delivery.md).
-For the streaming version build that dependency target with `--cosets`
-and omit `--threads`. NODE_PATH must make Playwright available.
+Use warm native release libraries, the single-threaded coset dependency
+target from [the wallet build](p3-salted-delivery.md), warm workshop
+Wasm libraries and Lean artifacts. NODE_PATH must resolve Playwright.
+Run from the workshop root.
 
 ```sh
-python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --meter
+DSIG_THREADS=2 LEAN_NUM_THREADS=1 RAYON_NUM_THREADS=1 python3 -B dreggference/scripts/p3_exit.py --deps "$P3_NATIVE_DEPS" --browser-target "$P3_WASM_TARGET" --settle
 ```
 
-Omit the browser target to exercise native issuance only. The optional
-meter sends the request and proof together to an empty address on a
-temporary loopback Osaka Anvil. This measures the data charge only.
+The optional `--out` takes a new directory for local test artifacts.
+Without `--settle` the command exercises a deterministic test request.
+The separate `--meter` mode measures calldata alone at an empty address.

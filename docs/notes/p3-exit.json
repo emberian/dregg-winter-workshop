@@ -1,0 +1,113 @@
+{
+  "chain": "Local Osaka Anvil 31337",
+  "scope": "Exit1 ETH full withdrawal from fresh synthetic deposit",
+  "runs": [
+    {
+      "setup": {
+        "vault": 683078,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 2995704,
+        "constraints": 4497990,
+        "pcs": 308450,
+        "regular": 5165426,
+        "book": 2823736,
+        "ordinary": 2399929,
+        "air": 3635934
+      },
+      "funding": [
+        476863,
+        171149,
+        173235,
+        153190,
+        171149,
+        156135,
+        158221
+      ],
+      "laterGas": 155264,
+      "browser": {
+        "browserMs": 1917,
+        "wasmBytes": 29032448,
+        "proofBytes": 53493
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "changedInputs": 19,
+      "replayGas": 2147200,
+      "bytes": 53584,
+      "zeros": 572,
+      "floor": 2147200,
+      "intrinsic": 871480,
+      "gas": 8859582,
+      "inclusiveCallGas": {
+        "air": 3567710,
+        "regular": 1186993,
+        "ordinary": 1764601,
+        "book": 4429,
+        "pcs": 4332871,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 394932,
+        "fold": 1057170,
+        "constraints": 1030704,
+        "payment": 0
+      }
+    },
+    {
+      "setup": {
+        "vault": 683078,
+        "ring": 3882569,
+        "transcript": 1311840,
+        "merkle": 642310,
+        "fold": 2995704,
+        "constraints": 4497990,
+        "pcs": 308450,
+        "regular": 5165426,
+        "book": 2823736,
+        "ordinary": 2399929,
+        "air": 3635934
+      },
+      "funding": [
+        476851,
+        171137,
+        173235,
+        153190,
+        171125,
+        156135,
+        158197
+      ],
+      "laterGas": 155264,
+      "browser": {
+        "browserMs": 1905.300000011921,
+        "wasmBytes": 29032448,
+        "proofBytes": 53569
+      },
+      "paidWei": 739,
+      "remainingWei": 7,
+      "historicalRoot": true,
+      "rejectedPayoutGas": 8832573,
+      "changedInputs": 19,
+      "replayGas": 2150450,
+      "bytes": 53648,
+      "zeros": 549,
+      "floor": 2150450,
+      "intrinsic": 872780,
+      "gas": 8859354,
+      "inclusiveCallGas": {
+        "air": 3567710,
+        "regular": 1186993,
+        "ordinary": 1764601,
+        "book": 4429,
+        "pcs": 4331318,
+        "transcript": 235066,
+        "ring": 1805010,
+        "merkle": 393355,
+        "fold": 1057170,
+        "constraints": 1030704,
+        "payment": 0
+      }
+    }
+  ]
+}

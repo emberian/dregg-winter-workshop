@@ -51,11 +51,11 @@ private def fetch (addr size digest : Nat) := seqList [
   need (eAnd (ld pos) (eEq eReturndataSize (c size))),
   need (eEq (eKeccakMem (c tape) (c size)) (c digest))]
 
-private def decode :=
+private def decode (scalarBytes : Nat) :=
   seqList [
     P3Wide.init table, put regs (c 0), put (reg 1) (c 1),
     put pos (c 0), put dst (c (reg 2)),
-    whileDo (eLt (ld pos) (c 1104)) (seqList [
+    whileDo (eLt (ld pos) (c scalarBytes)) (seqList [
       mstore (ld dst) (P3Wide.readF table (ld pos)),
       inc pos 24, inc dst 32])]
 
@@ -90,15 +90,15 @@ private def buildPart (start half : Nat) :=
           inc pos 32])]),
       inc tabPos 512])]
 
-private def publicWords :=
+private def publicWords (scalarBytes frameBytes : Nat) :=
   let nibble (j : Nat) :=
     let shift := 248 - 8*(j/2) + 4*(j%2)
     let atByte := eAnd (eShr (ld wordSlot) (c (shift-5))) (c 480)
     eMload (eAdd (c (table+512*j)) atByte)
   let bind := (List.range 15).foldl (fun acc i => eXor acc (nibble (i+1))) (nibble 0)
   seqList [
-    put pos (c 1104), put dst (c (reg 48)),
-    whileDo (eLt (ld pos) (c 1456)) (seqList [
+    put pos (c scalarBytes), put dst (c (reg (2+scalarBytes/24))),
+    whileDo (eLt (ld pos) (c frameBytes)) (seqList [
       put wordSlot (eCalldataLoad (ld pos)), mstore (ld dst) bind,
       inc pos 8, inc dst 32])]
 
@@ -128,17 +128,19 @@ structure Plan where
   constantAt : Nat
   matrixAt : Nat
 
-def prog (addr : Nat) (p : Plan) : EvmProg :=
+def progLayout (addr : Nat) (p : Plan) (scalarBytes frameBytes : Nat) : EvmProg :=
   let more := eLt (ld pos) (c (tape+p.size))
   { fns := P3Wide.fns
     main := seqList [
-      need (eIsZero eCallvalue), need (eEq eCalldataSize (c 1456)),
-      fetch addr p.size p.digest, decode, bitWeights p.n p.first,
-      buildPart p.bits0 0, buildPart p.bits1 1, publicWords,
+      need (eIsZero eCallvalue), need (eEq eCalldataSize (c frameBytes)),
+      fetch addr p.size p.digest, decode scalarBytes, bitWeights p.n p.first,
+      buildPart p.bits0 0, buildPart p.bits1 1, publicWords scalarBytes frameBytes,
       put pos (c (tape+p.first)), put dst (c (reg (p.n+p.first/4))),
       whileDo more (seqList [run false, whenDo more (run true)]),
       need (eEq (ld pos) (c (tape+p.size))), need (eEq (ld dst) (c (reg p.slots))),
       returnWords [ld (reg p.constantAt), ld (reg p.matrixAt)]] }
+
+def prog (addr : Nat) (p : Plan) : EvmProg := progLayout addr p 1104 1456
 
 -- Component entry points for the independent-child batch experiment.
 -- Neither entry has payment authority. The projection must happen before
@@ -147,8 +149,8 @@ def project (addr : Nat) (p : Plan) : EvmProg :=
   { fns := P3Wide.fns
     main := seqList [
       need (eIsZero eCallvalue), need (eEq eCalldataSize (c 1456)),
-      fetch addr p.size p.digest, decode, bitWeights p.n p.first,
-      buildPart p.bits0 0, buildPart p.bits1 1, publicWords,
+      fetch addr p.size p.digest, decode 1104, bitWeights p.n p.first,
+      buildPart p.bits0 0, buildPart p.bits1 1, publicWords 1104 1456,
       c (90*32), c (reg 2), .halt .returnOp] }
 
 -- The projected words now live in the extension field. The prefix only
