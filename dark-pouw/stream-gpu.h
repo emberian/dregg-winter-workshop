@@ -35,6 +35,10 @@ class stream_gpu : public stream_block_engine {
                          std::string & err) override;
     bool pack_window(const stream_params &, const std::vector<std::vector<uint64_t>> &,
                      const uint64_t *, const uint64_t *, std::vector<stream_packed_job> &) override;
+    // Buyer-local only. Probes and the resulting contractions must stay private.
+    bool local_adjoint(const digest & seed, uint64_t layer, const stream_weight & w,
+                       const std::vector<uint64_t> & probes, std::vector<uint64_t> & answers,
+                       std::vector<uint64_t> & m1, std::vector<uint64_t> & m2, std::string & err);
     // out = B W mod q (rows x N) for int8 (ColMaxNorm7), 2-bit packed ternary PTQ1_0, or int16 (ColMaxNorm8 / ColSharedExp) weights; |b| <= q / 2
     bool scan(const stream_weight & w, const int64_t * b, size_t rows, std::vector<uint64_t> & out, std::string & err);
 
@@ -59,7 +63,7 @@ class stream_gpu : public stream_block_engine {
                          const std::vector<int> & jbs, bool want_masks,
                          std::vector<uint64_t> & out_blocks,
                          std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
-                         std::string & err);
+                         std::string & err, const std::vector<uint64_t> * probes = nullptr);
     struct tables;
     struct packed;
     struct f_cache_state;

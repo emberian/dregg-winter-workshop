@@ -26,7 +26,13 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 1) readonly buffer OB { uint64_t O[]; };
 layout(set = 0, binding = 2) readonly buffer KB { u64vec2 ksk_buf[]; };
 layout(set = 0, binding = 3) buffer TB { uint64_t packed_ch[]; };
+#ifdef DPW_ADJOINT
+// Buyer-local preprocessing only. Never put probe spectra in a worker request.
+layout(set = 0, binding = 4) readonly buffer PB { u64vec2 probes[]; };
+uint step_k;
+#else
 layout(set = 0, binding = 4) writeonly buffer CB { uint64_t out_blocks[]; };
+#endif
 layout(set = 0, binding = 5) writeonly buffer MB { uint64_t masks_out[]; };
 layout(push_constant) uniform Push {
     uint mode_flags; // bit 0: 0 = Horner chains, 1 = combine + INTT; bit 1: want_masks
@@ -45,7 +51,22 @@ void ksk_mac_slot(inout uint64_t ch, inout uint64_t cl, inout uint64_t xh, inout
     uint64_t dv = fold64_lazy(dv_raw);
     u64vec2 ak = ksk_buf[l * N + sk];
     u128_mac(ch, cl, dv, ak.x);
+#ifdef DPW_ADJOINT
+    // Transpose the key contraction. Every invocation owns the same eight
+    // slots across all k. Accumulators have no cross-invocation dependencies.
+    uint h = uint(tab[TW_HK + step_k]);
+    uint r = (((2u * s + 1u) * h) & (2u * N - 1u)) >> 1u;
+    uint wg = gl_WorkGroupID.x;
+    u64vec2 rho = probes[(wg >> 1) * N + r];
+    uint pos = ((wg * pc.ell + l) * N + sk) * 2u;
+    uint64_t a = step_k == N/2u - 2u ? 0ul : packed_ch[pos];
+    uint64_t b = step_k == N/2u - 2u ? 0ul : packed_ch[pos+1u];
+    uint64_t d = fold64(dv);
+    packed_ch[pos] = addq(a, mulq(d, rho.x));
+    packed_ch[pos+1u] = addq(b, mulq(d, rho.y));
+#else
     u128_mac(xh, xl, dv, ak.y);
+#endif
 }
 
 uint64_t extract_inner_tw_u9(inout int64_t v, uint idx, int64_t half_z, uint64_t dmask, uint z_bits, uint z_off) {
@@ -147,6 +168,7 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
 
+#ifndef DPW_ADJOINT
     if ((pc.mode_flags & 1u) != 0u) {
         uint bi = wg;
         uint base0 = (2u * bi) * N;
@@ -163,6 +185,7 @@ void main() {
         return;
     }
 
+#endif
     uint bi = wg >> 1;
     uint ch = wg & 1u;
     bool minus = (ch == 1u);
@@ -212,6 +235,9 @@ void main() {
     uint z_sentinel = pc.mode_flags | 0x80000000u;
     for (int ki = int(m) - 2; ki >= 0; --ki) {
         uint k = uint(ki);
+#ifdef DPW_ADJOINT
+        step_k = k;
+#endif
         uint z_k = (k == z_sentinel) ? 1u : 0u;
         memoryBarrierShared();
         barrier();
@@ -446,12 +472,14 @@ void main() {
 #endif
         }
 
+#ifndef DPW_ADJOINT
         uint hk = uint(tab[TW_HK + k]);
         [[unroll]] for (uint q = 0u; q < EPC; ++q) {
             uint s = t + WG * q + z_k;
             uint r = (((2u * s + 1u) * hk) & (2u * N - 1u)) >> 1u;
             sh_acc[r] = addq(sh_acc[r], mod_q_128(x_hi[q], x_lo[q]));
         }
+#endif
         if (k != z_sentinel) {
             [[unroll]] for (uint q = 0u; q < EPC; ++q) {
                 c_lo[q] = mod_q_128(c_hi[q], c_lo[q]);
@@ -606,7 +634,9 @@ void main() {
     barrier();
     [[dont_unroll]] for (uint q = 0u; q < EPC; ++q) {
         uint idx = t + WG * q;
+#ifndef DPW_ADJOINT
         packed_ch[(2u * bi + ch) * N + idx] = sh_acc[idx];
+#endif
     }
     if ((pc.mode_flags & 2u) != 0u) {
         uint m_base = (ch * pc.num_blocks + bi) * N;

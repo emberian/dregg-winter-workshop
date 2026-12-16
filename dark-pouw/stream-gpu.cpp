@@ -515,6 +515,28 @@ bool stream_gpu::pack_window(const stream_params & p, const std::vector<std::vec
     return true;
 }
 
+bool stream_gpu::local_adjoint(const digest & seed, uint64_t layer, const stream_weight & w,
+                                 const std::vector<uint64_t> & probes, std::vector<uint64_t> & answers,
+                                 std::vector<uint64_t> & m1, std::vector<uint64_t> & m2, std::string & err) {
+    const auto p = stream_params::everyday80();
+    if (w.n <= 0 || w.n > 16 * p.n || w.k <= 0 || !w.w8 || w.w16 || p.n != 2048 || p.ell != 8 ||
+        preempt_point || !supports_pack_blocks_gpu(p.n)) {
+        err = "unsupported local adjoint geometry";
+        return false;
+    }
+    const size_t count = ((size_t) w.n + p.n - 1) / p.n;
+    if (probes.size() != 2 * count * p.n) {
+        err = "unexpected probe length";
+        return false;
+    }
+    std::vector<uint64_t> specs, a, zero(p.n * p.ell, 0);
+    stream_r1_spectra(p, seed, layer, w.k, specs, a);
+    std::vector<int> ids(count);
+    for (size_t i = 0; i < count; ++i) ids[i] = (int) i;
+    return pack_range(0, count, p.n, p.z_bits, p.ell, specs, w, 1, p.n, a.data(), zero.data(),
+                      ids, true, answers, &m1, &m2, err, &probes);
+}
+
 bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int ell,
                                  const std::vector<uint64_t> & a_specs, const stream_weight & w,
                                  int packed_rows, int block_cols,
@@ -522,7 +544,7 @@ bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int 
                                  const std::vector<int> & jbs, bool want_masks,
                                  std::vector<uint64_t> & out_blocks,
                                  std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
-                                 std::string & err) {
+                                 std::string & err, const std::vector<uint64_t> * probes) {
     if (!supports_pack_blocks_gpu(n)) {
         err = "full-GPU Horner chain not supported for this ring degree";
         return false;
@@ -615,12 +637,15 @@ bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int 
 
     const size_t nb = jbs.size();
     const size_t words = (size_t) n * n;
+    const size_t out_words = total * (size_t) n;
+    const size_t tmp_words = 2 * out_words * (probes ? 2 * ell : 1);
     if (!ensure(dev, t->o, t->o_bytes, total * 8 * words, err) ||
-        !ensure(dev, t->chain_tmp, t->chain_tmp_bytes, 2 * total * 8 * (size_t) n, err) ||
-        !ensure(dev, t->chain_out, t->chain_out_bytes, total * 8 * (size_t) n, err) ||
+        !ensure(dev, t->chain_tmp, t->chain_tmp_bytes, 8 * tmp_words, err) ||
+        !ensure(dev, t->chain_out, t->chain_out_bytes, (probes ? 16 : 8) * out_words, err) ||
         !ensure(dev, t->chain_masks, t->chain_masks_bytes, want_masks ? (2 * total * 8 * (size_t) n) : 8, err)) {
         return false;
     }
+
 
     const auto pw = device_weight(w, err);
     if (!pw) return false;
@@ -794,7 +819,7 @@ bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int 
     // Full-GPU Horner chains across all 2 * total chains in parallel, then combine + INTT into 16 KB/block output.
     {
         stream_step ch_step, fin_step;
-        ch_step.k = SK_CHAIN_PACK;
+        ch_step.k = probes ? SK_R1_ADJOINT : SK_CHAIN_PACK;
         ch_step.bufs = {t->tab.get(), t->o.get(), t->ksk_buf.get(), t->chain_tmp.get(), t->chain_out.get(), t->chain_masks.get()};
         ch_step.push[0] = want_masks ? 2u : 0u;
         ch_step.push[1] = (uint32_t) total;
@@ -811,16 +836,18 @@ bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int 
         fin_step.gx = (uint32_t) total;
 
         steps.push_back(std::move(ch_step));
-        steps.push_back(std::move(fin_step));
+        if (!probes) steps.push_back(std::move(fin_step));
     }
 
-    const size_t out_words = total * (size_t) n;
+    const size_t result_words = probes ? tmp_words : out_words;
     std::vector<uint64_t> prev_out, prev_a1, prev_a2;
     int attempt;
     for (attempt = 1;; ++attempt) {
-        out_blocks.resize(out_words);
+        // A successful adjoint dispatch clears the device buffers after readback.
+        if (probes && !stream_buf_write(t->chain_out.get(), probes->data(), 8 * probes->size(), err)) return false;
+        out_blocks.resize(result_words);
         std::vector<stream_read> reads;
-        reads.push_back({t->chain_out.get(), 0, out_blocks.data(), 8 * out_words});
+        reads.push_back({probes ? t->chain_tmp.get() : t->chain_out.get(), 0, out_blocks.data(), 8 * result_words});
         if (want_masks) {
             a1_blocks->resize(out_words);
             a2_blocks->resize(out_words);

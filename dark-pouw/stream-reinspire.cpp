@@ -1679,6 +1679,17 @@ void stream_pack_prepared(const stream_prepared & prep, const std::vector<const 
     }
 }
 
+void stream_r1_spectra(const stream_params & p, const digest & seed, uint64_t layer, int64_t k,
+                       std::vector<uint64_t> & a_hat, std::vector<uint64_t> & ksk_a_hat) {
+    const slot_ctx c(p, seed);
+    const auto a = c.a_hat_packed(seed, layer, k, 1, p.n);
+    a_hat.resize(a.size());
+    for (size_t i = 0; i < a.size(); ++i) a_hat[i] = a[i].w;
+    ksk_a_hat.resize((size_t) p.n * p.ell);
+    for (int l = 0; l < p.ell; ++l)
+        for (int s = 0; s < p.n; ++s) ksk_a_hat[l * p.n + s] = c.ksk_hat[0][l * p.n + s].w;
+}
+
 void stream_pack_packed(const stream_params & p, const digest & seed, const uint64_t * ksk,
                         std::vector<stream_packed_job> & jobs,
                         stream_block_engine * engine, stream_pack_stats * stats) {

@@ -95,6 +95,13 @@ if (DPW_GPU STREQUAL "vulkan")
     endforeach()
     # StreamReinsPIRe kernels, specialized per ring degree
     set(DPW_STREAM_COMMON ${CMAKE_CURRENT_SOURCE_DIR}/stream_common.glsl)
+    set(adjoint_spv ${CMAKE_CURRENT_BINARY_DIR}/stream_adjoint_n2048.spv.inc)
+    add_custom_command(OUTPUT ${adjoint_spv}
+        COMMAND ${Vulkan_GLSLC_EXECUTABLE} -fshader-stage=compute --target-env=vulkan1.2 -O
+                -DN=2048 -DLOGN=11 -DDPW_ADJOINT -mfmt=num -o ${adjoint_spv}
+                ${CMAKE_CURRENT_SOURCE_DIR}/stream_chain_pack.comp
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/stream_chain_pack.comp ${DPW_STREAM_COMMON})
+    list(APPEND DPW_SPV_INCS ${adjoint_spv})
     foreach (ring 256:8 2048:11 4096:12)
         string(REPLACE ":" ";" ring ${ring})
         list(GET ring 0 rn)
@@ -209,6 +216,11 @@ target_link_libraries(llama-dark-pouw-test-zc PRIVATE dark-pouw)
 
 add_executable(llama-dark-pouw-test-cmlwe test-cmlwe.cpp)
 target_link_libraries(llama-dark-pouw-test-cmlwe PRIVATE dark-pouw)
+
+if (DPW_GPU STREQUAL "vulkan" AND UNIX)
+    add_executable(llama-dark-pouw-local-adjoint local-adjoint.cpp)
+    target_link_libraries(llama-dark-pouw-local-adjoint PRIVATE dark-pouw)
+endif()
 
 add_executable(llama-dark-pouw-worker dark-pouw-worker.cpp)
 target_link_libraries(llama-dark-pouw-worker PRIVATE dark-pouw ggml)
