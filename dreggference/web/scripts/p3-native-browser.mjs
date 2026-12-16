@@ -54,7 +54,7 @@ export function checkNativeWalletKey(path, key, requireKey) {
   assert.equal(actual,key,"Wallet and deployment proof keys differ");
 }
 
-export async function installNativeVault(page, path) {
+export async function installNativeVault(page, path, combined=false) {
   assert.equal(page.url(), "about:blank", "Install the opt-in vault before navigation");
   const format=process.env.P3_NATIVE_FORMAT || "DWWP3N01";
   assert.ok(["DWWP3N01","DWWP3S03"].includes(format));
@@ -64,7 +64,8 @@ export async function installNativeVault(page, path) {
   const walletPath = threaded ? "/dreggfi_vault_mt.wasm" : "/dreggfi_vault.wasm";
   const method = threaded ? directMethod.replace('"st"', '"mt"').replace("single-threaded","threaded") : directMethod;
   const names = new Set(WebAssembly.Module.exports(module).map(({name}) => name));
-  assert.ok(names.has("dw_evm_prove_direct") && !names.has("dw_evm_prove"), "Expected direct-only vault");
+  assert.ok(names.has("dw_evm_prove_direct") && names.has("dw_evm_prove") === combined,
+    combined ? "Expected the combined browser vault" : "Expected direct-only vault");
   const local = url => url.protocol === "http:" && url.hostname === "127.0.0.1";
   await page.route(url => local(url) && url.pathname === walletPath, async route => {
     if (route.request().method() !== "GET" ||
@@ -72,6 +73,7 @@ export async function installNativeVault(page, path) {
     await route.fulfill({ status: 200, contentType: "application/wasm", body: wasm,
       headers: { "Cache-Control": "no-store", "Cross-Origin-Resource-Policy": "same-origin" } });
   });
+  if (combined) return threaded ? 2 : 1;
   await page.route(url => local(url) && url.pathname === "/src/vault.ts", async route => {
     if (route.request().method() !== "GET" ||
         new URL(page.url()).origin !== new URL(route.request().url()).origin) return route.abort();

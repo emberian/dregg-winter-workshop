@@ -145,6 +145,7 @@ def bundle(
     salted=False,
     chain_id=31337,
     include_vault=False,
+    quote=False,
 ):
     if chain_id != 31337 and not (
         chain_id == 11155111 and salted and delivery and folded and not joint
@@ -227,6 +228,10 @@ def bundle(
                 "router": f"NativePayment.saltedDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()}",
             }
         )
+    if quote:
+        if chain_id != 31337 or not (salted and delivery and folded) or joint or include_vault or rate != 8:
+            raise ValueError("quotes require local, unbatched rate-8 S03 and the multi-asset vault")
+        programs["router"] = f"NativePayment.saltedQuote ⟨{pool}, {air}, {pcs}, {vk}⟩"
     if chain_id == 11155111:
         programs["router"] = f"NativePayment.sepoliaDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩"
     if include_vault:

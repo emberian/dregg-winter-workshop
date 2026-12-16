@@ -61,8 +61,10 @@ if __name__ == "__main__":
         ap.error("--split requires --salted delivery")
     if args.salted and (not args.delivery or args.export_public):
         ap.error("--salted requires --delivery, without packet export")
+    if args.rfq and args.salted and (args.rate != 8 or args.split or args.cash_out):
+        ap.error("S03 quotes require rate 8 without --split or --cash-out")
     if args.delivery and (
-        args.rfq
+        (args.rfq and not args.salted)
         or args.solana_exit
         or not args.folded
         or (not args.link and not args.wasm)
@@ -86,9 +88,9 @@ if __name__ == "__main__":
     if args.axis_prover and not args.batch:
         ap.error("--axis-prover requires --batch")
     if args.rfq and (
-        not args.wasm
+        (not args.wasm and not (args.link and args.salted))
         or args.solana_exit
-        or args.link
+        or (args.link and not args.salted)
         or not args.folded
         or args.export_public
     ):
@@ -110,6 +112,7 @@ if __name__ == "__main__":
                     width=args.width,
                     delivery=args.delivery,
                     salted=args.salted,
+                    quote=args.rfq and args.salted,
                 )
             )
         )
@@ -124,6 +127,7 @@ if __name__ == "__main__":
                 "width": args.width,
                 "delivery": args.delivery,
                 "salted": args.salted,
+                "quote": args.rfq and args.salted,
             }
             if args.wasm is None:
                 print(json.dumps(data))

@@ -1,6 +1,7 @@
 // Two real, independently generated browser proofs on local Osaka Anvil.
 // Recovery uses test identities, incoming invoices and local change records.
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
@@ -39,7 +40,7 @@ async function prepare({ side, deposit, changeSalt, pays, receives, expiry, addr
   return bytesToHex(evmQuoteCapsule(await vault.previewEvm(spend)));
 }
 
-async function proveLeg({ previews, memo, schedule, now }) {
+async function proveLeg({ previews, memo, schedule, now, direct }) {
   const { approveEvmQuote, evmQuoteCapsule, evmQuoteMemo } = await import("/src/evm-rfq.ts");
   const { bytesToHex, hexToBytes } = await import("/src/encoding.ts");
   const { vault, plan } = window.fixture;
@@ -62,7 +63,7 @@ async function proveLeg({ previews, memo, schedule, now }) {
   await refuse(legs, plan.expiry + 1n, /expired/);
   const input = await approveEvmQuote(vault, plan, legs, agreed, now);
   const began=performance.now();
-  const { statement, digest, proofBytes } = await vault.proveEvm(input, schedule, true);
+  const { statement, digest, proofBytes } = direct ? await vault.proveEvmDirect(input) : await vault.proveEvm(input, schedule, true);
   if (bytesToHex(evmQuoteCapsule(statement)) !== previews[plan.side] ||
       bytesToHex(statement.subarray(320)) !== bytesToHex(agreed)) {
     throw new Error("Proved leg differs from approved quote.");
@@ -70,29 +71,44 @@ async function proveLeg({ previews, memo, schedule, now }) {
   return { proofMs:performance.now()-began, statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes) };
 }
 
-async function withdraw({ address, invoice, destination, schedule }) {
+async function withdraw({ address, invoice, destination, schedule, direct }) {
   const { readEvmSnapshot } = await import("/src/evm-snapshot.ts");
   const { bytesToHex, hexToBytes, randomBytes } = await import("/src/encoding.ts");
   const { vault, ownerRoot } = window.fixture;
-  const asset = hexToBytes(invoice.asset, 32);
-  const note = { ownerRoot, amount: invoice.amount, salt: hexToBytes(invoice.salt, 24) };
+  let note, asset;
+  if (invoice.sealed) {
+    const notes = await vault.discoverEvmNotes(hexToBytes(invoice.scope,32),hexToBytes(invoice.sealed,6386));
+    note = notes.find(x=>x.slot===0 && bytesToHex(x.commitment)===invoice.expected);
+    if(!note || note.amount<=0n || bytesToHex(note.ownerRoot)!==bytesToHex(ownerRoot))
+      throw Error("Wrong recovery record");
+    asset = note.asset;
+  } else {
+    asset = hexToBytes(invoice.asset, 32);
+    note = { ownerRoot, amount: invoice.amount, salt: hexToBytes(invoice.salt, 24) };
+  }
   const commitment = await vault.evmCommitment(asset, note);
+  if(invoice.sealed && bytesToHex(commitment)!==invoice.expected) throw Error("Wrong recovered commitment");
   const s = await readEvmSnapshot({ request: window.snapshotRpc }, vault, address, 0n, { invoice: commitment });
   if (s.state !== "verified") throw new Error("Invoice was not published.");
+  if (invoice.sealed && bytesToHex(s.poolScope)!==invoice.scope) throw Error("Wrong recovery scope");
   const empty = () => ({ ownerRoot, amount: 0n, salt: randomBytes(24) });
+  const absent = () => ({ ownerRoot:new Uint8Array(32), amount:0n, salt:new Uint8Array(24) });
+  const { evmMemoHash } = await import("/src/evm-discovery.ts");
   const began=performance.now();
-  const { statement, digest, proofBytes } = await vault.proveEvm({
+  const input = {
     asset, poolScope: s.poolScope, root: s.root,
     inputs: [{ index: s.indices[0], path: s.paths[0], note },
       { index: 0, path: s.paths[1], note: empty(), dummy: true }],
-    outputs: [empty(), empty(), empty()], withdrawal: invoice.amount, recipient: hexToBytes(destination, 20),
-    memoHash: new Uint8Array(32),
-  }, schedule, true);
+    outputs: direct ? [absent(),absent(),absent()] : [empty(), empty(), empty()], withdrawal: note.amount, recipient: hexToBytes(destination, 20),
+    memoHash: direct ? evmMemoHash(new Uint8Array()) : new Uint8Array(32),
+  };
+  const { statement, digest, proofBytes } = direct ? await vault.proveEvmDirect(input) : await vault.proveEvm(input, schedule, true);
   return { proofMs:performance.now()-began, statement: bytesToHex(statement), digest: "0x" + bytesToHex(digest), proof: bytesToHex(proofBytes),
     received: bytesToHex(commitment), index: s.indices[0] };
 }
 
 export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, tier, schedule, vault }) {
+  const direct = !!rows.quoteS03;
   const [relay, alice, bob] = await rpc("eth_accounts");
   assert.equal(new Set([relay, alice, bob]).size, 3);
   const script = fileURLToPath(new URL("../../scripts/p3_native_jaune.py", import.meta.url));
@@ -114,13 +130,13 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     { asset: word(token), amount: 300n, salt: await salt(wallets[1]) },
   ];
   const invoices = [
-    { asset: word(token), amount: 250n, owner: wallets[0].owner, salt: await salt(wallets[0]) },
-    { asset: word(0), amount: 100n, owner: wallets[1].owner, salt: await salt(wallets[1]) },
+    { asset: word(token), amount: 250n, owner: wallets[0].owner, salt: direct ? undefined : await salt(wallets[0]) },
+    { asset: word(0), amount: 100n, owner: wallets[1].owner, salt: direct ? undefined : await salt(wallets[1]) },
   ];
   // Retain each wallet's own change opening separately from the negotiation.
   const changes = [];
   for (const i of [0, 1]) changes.push({
-    asset: deposits[i].asset, owner: wallets[i].owner, salt: await salt(wallets[i]),
+    asset: deposits[i].asset, owner: wallets[i].owner, salt: direct ? undefined : await salt(wallets[i]),
     amount: deposits[i].amount - invoices[1-i].amount,
   });
   const balance = async (asset, account) => BigInt(asset === word(0)
@@ -146,7 +162,30 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
   const clock = async () => BigInt((await rpc("eth_getBlockByNumber", "latest", false)).timestamp);
   const expiry = await clock() + 3600n;
   const previews = [];
-  for (let i = 0; i < 2; i++) {
+  if (direct) {
+    const {issue,accept} = await import("./p3-rfq.mjs");
+    const secret = randomBytes(32), session = randomBytes(32).toString("hex");
+    const frames = [];
+    try {
+      for (const side of [0,1]) {
+        frames.push(await wallets[side].page.evaluate(issue, {side,secret:[...secret],session,expiry,
+          owners:wallets.map(w=>w.owner), address:vault, receive:invoices[side], deposit:deposits[side]}));
+      }
+    } finally { secret.fill(0); }
+    assert.deepEqual(frames.map(x=>x.length/2),[52,52]);
+    for (const side of [0,1]) {
+      const result = await wallets[side].page.evaluate(accept, {frame:frames[1-side],amount:invoices[1-side].amount});
+      Object.assign(invoices[side],result.incoming);
+      Object.assign(changes[side],result.change);
+      previews.push(result.preview);
+    }
+    const browserStats = [];
+    for (const { page } of wallets) browserStats.push(await page.evaluate(() => window.fixture.vault.prover.mode));
+    const sizes = invoices.map((note,i)=>(note.sealed.length+changes[i].sealed.length)/2);
+    assert.deepEqual(sizes,[12772,12772]);
+    console.log(JSON.stringify({quoteS03:true,invoiceFrameBytes:frames[0].length/2,invoiceRefusals:18,
+      encryptedRecoveryBytesPerWallet:sizes[0],profile:rows.vk,browserStats}));
+  } else for (let i = 0; i < 2; i++) {
     previews.push(await wallets[i].page.evaluate(prepare, {
       side: i, deposit: deposits[i], changeSalt: changes[i].salt,
       pays: invoices[1-i], receives: invoices[i], expiry, address: vault,
@@ -156,14 +195,14 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
   const memo = await rows.quote(expiry, ...previews);
   const legs = [];
   for (let i = 0; i < 2; i++) {
-    const leg = await wallets[i].page.evaluate(proveLeg, { previews, memo, schedule, now: await clock() });
+    const leg = await wallets[i].page.evaluate(proveLeg, { previews, memo, schedule, direct, now: await clock() });
     assert.equal("0x" + field(leg, 10), memo);
     legs.push(leg);
   }
   assert.equal(await rows.quote(expiry, ...legs), memo);
   // Competing direct spend for the stale-quote branch only.
   const rival = await wallets[1].page.evaluate(withdraw, {
-    address: vault, invoice: deposits[1], destination: bob, schedule,
+    address: vault, invoice: deposits[1], destination: bob, schedule, direct,
   });
   assert.equal(field(rival, 2), field(legs[1], 2));
   for (const { page } of wallets) await page.context().close();
@@ -226,20 +265,21 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     assert.deepEqual(await ready(), [true,true]);
     return gas(r);
   };
-  let expiredGas, staleGas;
+  let expiredGas, staleGas, oneReadyCleanup, rivalGas;
+  const cleanupGas=[];
   await branch(async () => {
     await rpc("evm_setNextBlockTimestamp", Number(expiry+1n));
     expiredGas = await failPair();
     assert.ok(await clock() > expiry);
     // An expired cleanup is idempotent. Neither attempt can change vault state.
     for (const caller of [bob, relay]) {
-      await receipt(clear, rows.verifier, caller);
+      cleanupGas.push(gas(await receipt(clear, rows.verifier, caller)));
       assert.deepEqual(await ready(), [false,false]);
       assert.deepEqual(await snapshot(), initial);
     }
   });
   await branch(async () => {
-    await rows.spend(vault, rival);
+    rivalGas=(await rows.spend(vault, rival)).gas;
     const afterRival = await snapshot();
     assert.deepEqual(afterRival.spent, [false,false,true,false]);
     assert.deepEqual(afterRival.held, [deposits[0].amount,0n]);
@@ -283,7 +323,7 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     const dead = await transact(late,"0x0",rows.verifier,relay,"0x0");
     assert.equal(dead.logs.length,0);
     assert.deepEqual(await snapshot(),initial);
-    await receipt(clear,rows.verifier,bob);
+    oneReadyCleanup=gas(await receipt(clear,rows.verifier,bob));
     await refuse(rows.stageCall(expiry,legs,0));
     assert.deepEqual(await ready(),[false,false]);
     assert.equal(await rpc("evm_revert",lone),true);
@@ -297,13 +337,16 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     assert.deepEqual(await snapshot(),competed);
     assert.deepEqual(await ready(),[true,false]);
     assert.equal(await rpc("evm_revert",race),true);
+    if(direct) await rpc("evm_setNextBlockTimestamp", Number(expiry));
     settlement=await rows.settleLast(expiry,legs,1);
+    if(direct) assert.equal(await clock(),expiry);
     assert.equal(gas(stale),settlement.wire[0].floor);
     assert.equal(gas(dead),settlement.wire[0].floor);
     assert.deepEqual(await snapshot(),reference);
     console.log(JSON.stringify({tier,separate,reverseOrder:totals([firstRight,lastLeft]),
       combinedExpired:gas(dead),combinedStale:gas(stale),stagedStale:gas(oldLeg),
-      reverseWire:[firstRight.wire[0],lastLeft.wire[0]]}));
+      reverseWire:[firstRight.wire[0],lastLeft.wire[0]],
+      ...(direct ? {settledAtDeadline:true,cleanupGas,oneReadyCleanup,rivalGas} : {})}));
   } else {
     settlement=await rows.settlePair(expiry,...legs);
   }
@@ -322,7 +365,17 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     const wallet = await reopen(i ? 23 : 17);
     assert.equal(wallet.owner, invoice.owner);
     const account = accounts[i];
-    const proof = await wallet.page.evaluate(withdraw, { address:vault, invoice, destination:account, schedule });
+    // The wallet receives no plaintext opening, amount, asset or position.
+    const args = {address:vault,destination:account,schedule,direct};
+    const record = direct ? {sealed:invoice.sealed,scope:invoice.scope,expected:field(legs[leg],4+slot)} : invoice;
+    if (direct) {
+      const refuseRecord = bad => assert.rejects(
+        () => wallet.page.evaluate(withdraw,{...args,invoice:bad}), /Wrong recovery record|Invalid EVM memo/);
+      await refuseRecord({...record,sealed:invoices[1-i].sealed});
+      await refuseRecord({...record,expected:word(0)});
+      await refuseRecord({...record,scope:word(0)});
+    }
+    const proof = await wallet.page.evaluate(withdraw, { ...args, invoice:record });
     await wallet.page.context().close();
     assert.equal(proof.received, field(legs[leg], 4+slot));
     assert.equal(proof.index, 2 + leg * 3 + slot);
@@ -348,5 +401,13 @@ export async function runQuote({ rpc, transact, sig, word, tail, rows, reopen, t
     assert.equal(await balance(changes[i].asset, vault), 0n);
   }
   const throughAllExits = totals([...stages, settlement, ...exits, ...changeExits]);
-  console.log(JSON.stringify({ tier, changeExits, throughAllExits, emptyReserves:true }));
+  const finalState=await snapshot();
+  assert.deepEqual(finalState.held,[0n,0n]);
+  if (direct) {
+    assert.equal(finalState.count,after.count);
+    assert.equal(finalState.next,after.next);
+    assert.equal(finalState.root,after.root);
+  }
+  console.log(JSON.stringify({ tier, changeExits, throughAllExits, emptyReserves:true,
+    ...(direct ? {recoveryRefusals:12, sealedOnly:true, noExitAppend:true} : {}) }));
 }

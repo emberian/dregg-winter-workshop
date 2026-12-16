@@ -1,0 +1,282 @@
+{
+  "scope": "Loopback Osaka Anvil 31337, combined threaded S03 rate 8, synthetic ETH/Q only",
+  "receipts": [
+    {
+      "localDeployment": "DreggFiVault",
+      "address": "0xaf4e05fe5b3e000f000d7acd3c9152057541acba",
+      "gas": 5194315
+    },
+    {
+      "directSetup": [
+        3882593,
+        1280531,
+        643162,
+        3168903,
+        4339651,
+        309014,
+        4083208,
+        5239921,
+        2399929,
+        3570286,
+        3715199
+      ],
+      "gas": 32632397,
+      "program": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+      "compiler": "EvmDsl",
+      "runtimes": {
+        "ring": 17793,
+        "transcript": 5736,
+        "merkle": 2757,
+        "fold": 14452,
+        "constraints": 19868,
+        "pcs": 1204,
+        "regular": 18690,
+        "book": 24002,
+        "ordinary": 10905,
+        "air": 16328,
+        "router": 17334
+      }
+    },
+    {
+      "quoteS03": true,
+      "invoiceFrameBytes": 52,
+      "invoiceRefusals": 18,
+      "encryptedRecoveryBytesPerWallet": 12772,
+      "profile": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+      "browserStats": [
+        "mt",
+        "mt"
+      ]
+    },
+    {
+      "tier": "DirectP3Lab",
+      "quoteProofBytes": [
+        63616,
+        63808
+      ],
+      "competingProofBytes": 63840,
+      "tokenCreationGas": 411859,
+      "setupGas": [
+        68296,
+        46245
+      ],
+      "fundingGas": [
+        95889,
+        172067
+      ]
+    },
+    {
+      "tier": "DirectP3Lab",
+      "separate": {
+        "transactions": 3,
+        "bytes": 130220,
+        "gas": 22370574,
+        "peak": 11041864
+      },
+      "reverseOrder": {
+        "transactions": 2,
+        "bytes": 129320,
+        "gas": 22301348,
+        "peak": 11259484
+      },
+      "combinedExpired": 2591460,
+      "combinedStale": 2591460,
+      "stagedStale": 2582880,
+      "reverseWire": [
+        {
+          "bytes": 64772,
+          "zeros": 668,
+          "floor": 2591840,
+          "gas": 11041864
+        },
+        {
+          "bytes": 64548,
+          "zeros": 668,
+          "floor": 2582880,
+          "gas": 11259484
+        }
+      ],
+      "settledAtDeadline": true,
+      "cleanupGas": [
+        45460,
+        45460
+      ],
+      "oneReadyCleanup": 45460,
+      "rivalGas": 11098186
+    },
+    {
+      "tier": "DirectP3Lab",
+      "atomicQuote": true,
+      "stages": [
+        {
+          "wire": [
+            {
+              "bytes": 64580,
+              "zeros": 699,
+              "floor": 2583230,
+              "gas": 11036679
+            }
+          ],
+          "transactions": 1,
+          "gas": 11036679,
+          "peak": 11036679,
+          "bytes": 64580,
+          "hash": "0x54652f236e33c70db46eaf9fbf2bbbcd285b390af4e66cd2b797ee4f30d0bf6a",
+          "directP3": true,
+          "proofBytes": 63616,
+          "proofMs": 8787.539999961853
+        }
+      ],
+      "settlement": {
+        "wire": [
+          {
+            "bytes": 64740,
+            "zeros": 638,
+            "floor": 2591460,
+            "gas": 11264626
+          }
+        ],
+        "transactions": 1,
+        "gas": 11264626,
+        "peak": 11264626,
+        "bytes": 64740,
+        "hash": "0x7e90fe830f8f64441173ca10818d133698212a8c3b71f279d1acc44f8eea9635",
+        "directP3": true,
+        "proofBytes": 63808,
+        "proofMs": 9475.384999990463
+      },
+      "trade": {
+        "transactions": 2,
+        "bytes": 129320,
+        "gas": 22301305,
+        "peak": 11264626
+      },
+      "expiredGas": 45460,
+      "staleGas": 178794
+    },
+    {
+      "tier": "DirectP3Lab",
+      "reopened": true,
+      "atomicQuote": true,
+      "paidWei": 100,
+      "paidTokenUnits": 250,
+      "trade": {
+        "transactions": 2,
+        "bytes": 129320,
+        "gas": 22301305,
+        "peak": 11264626
+      },
+      "exits": [
+        {
+          "directP3": true,
+          "rate": 8,
+          "folded": true,
+          "salted": true,
+          "rejected": 4,
+          "wire": [
+            {
+              "bytes": 64196,
+              "zeros": 496,
+              "floor": 2573960,
+              "gas": 11103300
+            }
+          ],
+          "gas": 11103300,
+          "bytes": 64196,
+          "peak": 11103300,
+          "transactions": 1,
+          "proofBytes": 63648,
+          "proofMs": 8727.865000009537,
+          "hash": "0x24d4dba0fafc7ab2d79c19e9f1f834cf83515734ff33391b98da7cc8ee865ebc"
+        },
+        {
+          "directP3": true,
+          "rate": 8,
+          "folded": true,
+          "salted": true,
+          "rejected": 4,
+          "wire": [
+            {
+              "bytes": 64132,
+              "zeros": 518,
+              "floor": 2570740,
+              "gas": 11077305
+            }
+          ],
+          "gas": 11077305,
+          "bytes": 64132,
+          "peak": 11077305,
+          "transactions": 1,
+          "proofBytes": 63584,
+          "proofMs": 9064.430000007153,
+          "hash": "0xf630049906a79c9b44e9f86894c97d205b669e71f10b8466f0f97e957233ae55"
+        }
+      ],
+      "throughBothExits": {
+        "transactions": 4,
+        "bytes": 257648,
+        "gas": 44481910,
+        "peak": 11264626
+      }
+    },
+    {
+      "tier": "DirectP3Lab",
+      "changeExits": [
+        {
+          "directP3": true,
+          "rate": 8,
+          "folded": true,
+          "salted": true,
+          "rejected": 4,
+          "wire": [
+            {
+              "bytes": 63972,
+              "zeros": 494,
+              "floor": 2565060,
+              "gas": 11068443
+            }
+          ],
+          "gas": 11068443,
+          "bytes": 63972,
+          "peak": 11068443,
+          "transactions": 1,
+          "proofBytes": 63424,
+          "proofMs": 8868.709999978542,
+          "hash": "0xaee75702c23b5d3fc0f9884c8bb7475139169a7b8894c5cc287a0872008ca4a6"
+        },
+        {
+          "directP3": true,
+          "rate": 8,
+          "folded": true,
+          "salted": true,
+          "rejected": 4,
+          "wire": [
+            {
+              "bytes": 63972,
+              "zeros": 490,
+              "floor": 2565180,
+              "gas": 11089101
+            }
+          ],
+          "gas": 11089101,
+          "bytes": 63972,
+          "peak": 11089101,
+          "transactions": 1,
+          "proofBytes": 63424,
+          "proofMs": 8918.194999992847,
+          "hash": "0x826cd554736539f4f881c8ed13bb40b221554da6b43abfd83ac940169cd2fb57"
+        }
+      ],
+      "throughAllExits": {
+        "transactions": 6,
+        "bytes": 385592,
+        "gas": 66639454,
+        "peak": 11264626
+      },
+      "emptyReserves": true,
+      "recoveryRefusals": 12,
+      "sealedOnly": true,
+      "noExitAppend": true
+    }
+  ]
+}
