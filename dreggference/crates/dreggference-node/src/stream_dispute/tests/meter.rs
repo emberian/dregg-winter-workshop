@@ -16,15 +16,22 @@ use std::time::Instant;
 
 #[test]
 fn metered_worker_survives_restart_and_court_expiry() {
-    check_meter_retention(4_098);
+    check_meter_retention(4_098, None);
 }
 
 #[test]
 fn metered_worker_compacts_one_file_without_losing_the_live_opening() {
-    check_meter_retention(17);
+    check_meter_retention(17, None);
 }
 
-fn check_meter_retention(gap: u64) {
+#[test]
+#[ignore = "requires receiver-checked configuration histories from scripts/check-consensus-wave"]
+fn signed_opening_after_policy_change() {
+    let marks: [u64; 2] = serde_json::from_str(&std::env::var("HISTORY_WATERMARKS").unwrap()).unwrap();
+    check_meter_retention(17, Some(marks));
+}
+
+fn check_meter_retention(gap: u64, history: Option<[u64; 2]>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("worker.defenses");
     let meter_dir = tempfile::tempdir().unwrap();
@@ -183,6 +190,25 @@ fn check_meter_retention(gap: u64) {
         assert_eq!(&defenses[0].open_y_args(1, 139).unwrap(), opening);
     }
     drop(journal);
+    if let Some([steady, extended]) = history {
+        // The test controller replays both histories before issuing the two
+        // local disposal clocks. Each copy starts with the same signed bytes.
+        assert_eq!((steady, extended), (65_000, 55_000));
+        for (mark, retain) in [(steady, false), (extended, true)] {
+            let copy = dir.path().join(format!("copy-{mark}"));
+            std::fs::copy(&path, &copy).unwrap();
+            let (mut reopened, _) = DefenseJournal::open_at(&copy, mark).unwrap();
+            for (index, root) in roots.iter().enumerate() {
+                let result = reopened.find_by_y_root(root).unwrap();
+                assert_eq!(result.is_some(), retain);
+                if let Some((key, bundle)) = result {
+                    assert_eq!(key, ([0xc5; 32], index as u64 + 1));
+                    assert_eq!(bundle[0].open_y_args(1, 139).unwrap(), answers[index].2);
+                }
+            }
+            eprintln!("slot 65000, disposal clock {mark}, signed openings retained={retain}");
+        }
+    }
     let before = std::fs::metadata(&path).unwrap().len();
     let (mut journal, _) = DefenseJournal::open_at(&path, boundary + 1).unwrap();
     assert!(journal.find_by_y_root(&roots[0]).unwrap().is_none());
