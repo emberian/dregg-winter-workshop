@@ -1,6 +1,7 @@
 // The shell owns hash changes, stylesheet loading and the page lifecycle.
 // Server strings go through textContent or h(), never through an HTML parser.
 
+import { labTools, type LabPath } from "./lab-tools";
 import { LabActions } from "./lab-actions";
 import { encodeObjects, inspectObject, offerObject, reachable, type Inspectable } from "./image";
 import { benchmarkGraph, labGraph, type LabGraph } from "./lab-objects";
@@ -291,20 +292,11 @@ function tool(context: string, title: string, summary: string, ...content: Child
     summary && h("p", { class: "lab-blurb" }, summary), ...content);
 }
 
-const roleRuns = [
-  {
-    id: "market", name: "Operator selection",
-    summary: "Verify signed offers for a two-layer model. The seed controls a bond-weighted draw and a second selection after the first operator starts unbonding. The daemon uses public keys and simulated chain records.",
-  },
-  {
-    id: "projection", name: "Encrypted projection",
-    summary: "Compare a valid pattern match with a signed incorrect result. The verifier checks the arithmetic before decryption. This run uses synthetic data and an insecure test ring.",
-  },
-  {
-    id: "tab", name: "PayWord settlement",
-    summary: "Settle the last cumulative voucher after the payer disconnects and refund the unused balance. Both parties and the escrow run in memory. No funds move.",
-  },
-] as const;
+const roleSummaries = {
+  market: "Verify signed offers for a two-layer model. The seed controls a bond-weighted draw and a second selection after the first operator starts unbonding. The daemon uses public keys and simulated chain records.",
+  projection: "Compare a valid pattern match with a signed incorrect result. The verifier checks the arithmetic before decryption. This run uses synthetic data and an insecure test ring.",
+  tab: "Settle the last cumulative voucher after the payer disconnects and refund the unused balance. Both parties and the escrow run in memory. No funds move.",
+};
 
 interface LastRun {
   inputs: string;
@@ -343,54 +335,81 @@ function roleTrace(data: JsonObject, inputs: string, previous: LastRun): HTMLEle
 // Group all tools by scope in a single index. Only the active tool is mounted.
 // A route change preserves prior results, including in-flight runs and comparisons.
 
-type LabTool = [path: string, label: string, build: () => HTMLElement];
+const glyphs: Record<LabPath, string> = {
+  naming: "M3 2h12v14H3zM1 5h4M1 9h4M1 13h4M7 13q3-4 6 0M10 9a2 2 0 1 0 0-4 2 2 0 0 0 0 4Z",
+  ble: "M3 8h12v8H3zM5 8V6a4 4 0 0 1 8 0v2M9 11v2",
+  lair: "m2 5 7-3 7 3-7 3zM2 9l7 3 7-3M2 13l7 3 7-3",
+  poa: "M2 6h14v9H2zM9 6V2M8 2h2M6 10v1M12 10v1",
+  zolean: "M6 3 1 9l5 6M12 3l5 6-5 6M10 5l-2 8",
+  "roles/market": "M2 4h5v5H2zM11 2h5v5h-5zM2 12h5v4H2zM10 13l2 2 4-5",
+  "roles/projection": "M2 3h5v5H2zM11 10h5v5h-5zM2 11v4h5M11 3h5v4M7 8l4 2",
+  "roles/tab": "M2 5h14v9H2zM2 8h14M5 11h2",
+  prover: "M4 4h10v10H4zM7 1v3m4-3v3M7 14v3m4-3v3M1 7h3m-3 4h3M14 7h3m-3 4h3M7 7h4v4H7z",
+  vault: "M2 2h14v14H2zM9 12a3 3 0 1 0 0-6 3 3 0 1 0 0 6M9 4v2m0 6v2M4 9h2m6 0h2",
+  zkml: "M1 10h4l2-7 4 12 2-7 2 2h2",
+  requests: "M2 4h14v11H2zM2 5l7 5 7-5",
+  bounty: "M5 2h8v5a4 4 0 0 1-8 0zM5 4H2q0 5 3 5M13 4h3q0 5-3 5M9 11v4m-4 1h8",
+};
+
+function toolIcon(path: LabPath) {
+  const ns = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(ns, "svg");
+  icon.setAttribute("viewBox", "0 0 18 18");
+  icon.setAttribute("aria-hidden", "true");
+  const glyph = document.createElementNS(ns, "path");
+  glyph.setAttribute("d", glyphs[path]);
+  icon.append(glyph);
+  return icon;
+}
 
 class ProtocolLab {
   private readonly actions = new LabActions();
   private readonly page: HTMLElement;
-  private readonly endpoint: HTMLElement;
   private readonly workspace = h("div", { class: "lab-workspace" });
   private readonly picker = h("select", { class: "lab-picker", "aria-label": "Lab tool" });
   private readonly tools = new Map<string, { link: HTMLAnchorElement; build: () => HTMLElement; panel?: HTMLElement }>();
 
   constructor(readonly api: DreggFiApi) {
-    const groups: [string, LabTool[]][] = [
-      ["Daemon lab", [
-        ["naming", "Authmesh & EpochPIR", () => this.namingPanel()],
-        ["ble", "Cuckoo encryption", () => this.blePanel()],
-        ["lair", "Lair", () => this.lairPanel()],
-        ["poa", "Operatorless agent", () => this.poaPanel()],
-        ["zolean", "Reflective kernel", () => this.zoleanPanel()],
-      ]],
-      ["Role traces", roleRuns.map(run => [`roles/${run.id}`, run.name, () => this.rolePanel(run)])],
-      ["Inspection", [
-        ["prover", "Browser prover", () => this.proverPanel()],
-        ["vault", "Ethereum vault", () => this.snapshotPanel()],
-        ["zkml", "Inference status", () => this.inferencePanel()],
-      ]],
-      ["Live requests", [
-        ["requests", "Escrow & messaging", () => this.requestsPanel()],
-        ["bounty", "Bounty proof", () => this.bountyPanel()],
-      ]],
-    ];
+    const panels: Record<LabPath, (name: string) => HTMLElement> = {
+      naming: () => this.namingPanel(),
+      ble: () => this.blePanel(),
+      lair: () => this.lairPanel(),
+      poa: () => this.poaPanel(),
+      zolean: () => this.zoleanPanel(),
+      "roles/market": name => this.rolePanel("market", name),
+      "roles/projection": name => this.rolePanel("projection", name),
+      "roles/tab": name => this.rolePanel("tab", name),
+      prover: () => this.proverPanel(),
+      vault: () => this.snapshotPanel(),
+      zkml: () => this.inferencePanel(),
+      requests: () => this.requestsPanel(),
+      bounty: () => this.bountyPanel(),
+    };
     const nav = h("nav", { class: "lab-index", "aria-label": "Lab tools" });
-    for (const [label, entries] of groups) {
-      const group = h("div", {}, h("h2", { class: "lab-label" }, label));
-      const options = h("optgroup", { label });
-      for (const [path, name, build] of entries) {
-        const link = h("a", { href: `#lab/${path}` }, name);
-        this.tools.set(path, { link, build });
-        group.append(link);
-        options.append(h("option", { value: path }, name));
+    for (const group of new Set(labTools.map(tool => tool.group))) {
+      const section = h("div", {}, h("h2", { class: "lab-label" }, group));
+      const options = h("optgroup", { label: group });
+      for (const { path, label, description } of labTools.filter(tool => tool.group === group)) {
+        const link = h("a", { href: `#lab/${path}`, title: description }, toolIcon(path), label);
+        this.tools.set(path, { link, build: () => panels[path](label) });
+        section.append(link);
+        options.append(h("option", { value: path }, label));
       }
       this.picker.append(options);
-      nav.append(group);
+      nav.append(section);
     }
     this.picker.addEventListener("change", () => { location.hash = `lab/${this.picker.value}`; });
-    this.endpoint = h("div", { class: "lab-endpoint" }, "Daemon", h("code", {}, this.api.baseUrl));
-    this.page = h("div", {},
-      h("div", { class: "lab-head" }, h("h1", {}, "Protocol lab"), this.endpoint),
-      h("div", { class: "lab-layout" }, nav, this.picker, this.workspace));
+    this.page = h("div", { class: "lab-layout" }, nav, this.picker, this.workspace);
+  }
+
+  private destination(path: string) {
+    const live = path === "requests" || path === "bounty";
+    const strip = (mode: string, target: string, url?: string) =>
+      h("div", { class: "lab-endpoint", "data-live": live },
+        h("strong", {}, mode), target, url && h("code", {}, url));
+    if (path === "prover") return strip("Local only", "This browser");
+    if (path === "vault") return strip("Read only", "Ethereum wallet provider");
+    return strip(live ? "Live request" : path === "zkml" ? "Read only" : "Test data", "Daemon", this.api.baseUrl);
   }
 
   mount(root: HTMLElement, route: string): void {
@@ -402,9 +421,8 @@ class ProtocolLab {
       else link.removeAttribute("aria-current");
     }
     this.picker.value = key;
-    this.endpoint.hidden = key === "prover" || key === "vault";
     selected.panel ??= selected.build();
-    if (selected.panel.parentElement !== this.workspace) this.workspace.replaceChildren(selected.panel);
+    if (selected.panel.parentElement !== this.workspace) this.workspace.replaceChildren(this.destination(key), selected.panel);
     if (this.page.parentElement !== root) root.replaceChildren(this.page);
   }
 
@@ -426,7 +444,7 @@ class ProtocolLab {
 
   /** A button that runs one request and renders it into `view`. */
   private runner(label: string, kind: string, view: ResultView, path: string, body: () => JsonObject | null, visual?: (d: JsonObject) => Node | null, after?: (res: LabResponse, submitted: JsonObject) => void): HTMLButtonElement {
-    const btn = h("button", { class: `lab-button ${kind}`, type: "button" }, label);
+    const btn = h("button", { class: `lab-button ${kind}`, type: "button", title: `POST ${path}` }, label);
     this.actions.bind(path, btn, async () => {
       const payload = body();
       if (!payload) return;
@@ -438,7 +456,7 @@ class ProtocolLab {
     return btn;
   }
 
-  private rolePanel({ id, name, summary }: typeof roleRuns[number]): HTMLElement {
+  private rolePanel(id: keyof typeof roleSummaries, name: string): HTMLElement {
     const path = `/v1/lab/${id}/run`;
     const seed = integer(7, 0, 65535);
     const ticks = id === "tab" ? integer(3, 1, 8) : null;
@@ -464,7 +482,7 @@ class ProtocolLab {
         run.disabled = false;
       }
     });
-    return tool(`POST ${path}`, name, summary, controls, view.el);
+    return tool(`POST ${path}`, name, roleSummaries[id], controls, view.el);
   }
 
   private namingPanel(): HTMLElement {
@@ -497,10 +515,19 @@ class ProtocolLab {
       isObject(d.record) ? kvGrid(d.record, ["slot_idx", "record_seq", "lease_era", "dir_id_hex", "owner_auth_root_hex",
         "ek_mlkem1024_sha256_hex", "gap_merkle_path_len", "record_merkle_path_len"]) : null);
 
-    const scopeField = field("Scope secret", scope, "Generated at registration if empty");
-    const ownerField = field("Owner root", owner);
+    const modeHint = h("small", { id: "lab-mode-hint", "aria-live": "polite" });
+    mode.setAttribute("aria-describedby", modeHint.id);
+    const modeField = h("div", { class: "lab-field" }, field("Mode", mode), modeHint);
+    const scopeField = field("Scope secret", scope, "Leave blank to generate one at registration.");
+    const ownerField = field("Owner root", owner, "Leave blank to use the daemon’s lab root.");
     const domainField = field("Domain", domain);
     const selectMode = () => {
+      switch (mode.value) {
+        case "scoped_secret": modeHint.textContent = "Use the same secret for lookup."; break;
+        case "scoped_public": modeHint.textContent = "The owner root scopes the name."; break;
+        case "web_attested": modeHint.textContent = "Registration requires the lab notary."; break;
+        case "global_handle": modeHint.textContent = "Registration generates a zero-reveal proof."; break;
+      }
       scopeField.hidden = mode.value !== "scoped_secret";
       ownerField.hidden = mode.value !== "scoped_public";
       domainField.hidden = notary.el.hidden = mode.value !== "web_attested";
@@ -524,7 +551,7 @@ class ProtocolLab {
 
     return tool("ObliviousDirectory · 32 slots", "Name registration and lookup",
       "Registration and EpochPIR queries use the daemon’s shared lab directory. Use test data only. The daemon receives names, queries and scope secrets in plain text.",
-      h("div", { class: "lab-form" }, field("Mode", mode), field("Name", name, "3–63 canonical bytes"), domainField, scopeField, ownerField),
+      h("div", { class: "lab-form" }, modeField, field("Name", name, "3–63 canonical bytes"), domainField, scopeField, ownerField),
       notary.el, h("div", { class: "lab-actions" }, register, query, reset),
       regView.el, pirView.el);
   }
