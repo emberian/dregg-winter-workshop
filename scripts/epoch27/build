@@ -19,7 +19,7 @@ if [[ -z ${EPOCH_NODE_RLIB:-} ]]; then
 else
     node_deps=$(dirname "$EPOCH_NODE_RLIB")
 fi
-for arm in driver quality mtp; do
+for arm in driver quality mtp teacher; do
     rustc --edition=2021 -O -C strip=debuginfo -L dependency="$node_deps" \
     --extern dreggference_node="$EPOCH_NODE_RLIB" "$src/$arm.rs" -o "$dest/$arm"
 done

@@ -1,8 +1,9 @@
 # Open weights and provider-visible inference
 
-For a cheap audit, sample **requests** after the provider binds its response. For
-a per-request proof, retain the complete replay verifier and change only the
-matrix check. Neither yields prompt privacy.
+Sample **requests** after the provider binds its response and execution trace.
+[The full 27B experiment](sparse-bonsai.md) also samples whole layers and
+rechecks an auditor's verdict independently. A per-request proof needs to
+bind and check all the transitions. None of these audits yields prompt privacy.
 
 ## What the buyer accepts
 

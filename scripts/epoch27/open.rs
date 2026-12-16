@@ -48,21 +48,22 @@ mod replay {
         for line in index.lines() {
             let (c, d) = timed(|| columns(&mut file, line));
             load += d;
-            let (check, d) = timed(|| (!write).then(|| Check::new(&c)));
-            prep += d;
             // Integer lifting must be unique in every output column.
-            let mut bound = 0u64;
+            let mut bound = 0u128;
             for j in 0..c.n {
-                let mut l1 = 0u64;
+                let mut l1 = 0u128;
                 for (group, &scale) in c.tr[j * c.k..(j + 1) * c.k]
                     .chunks_exact(128)
                     .zip(&c.groups[j * (c.k / 128)..])
                 {
-                    l1 += group.iter().map(|v| v.unsigned_abs() as u64).sum::<u64>() * scale as u64;
+                    assert!(scale >= 0);
+                    l1 += group.iter().map(|v| v.unsigned_abs() as u128).sum::<u128>() * scale as u128;
                 }
                 bound = bound.max(l1);
             }
-            assert!(bound * 511 <= P / 2);
+            assert!(bound * 511 <= (P / 2) as u128);
+            let (check, d) = timed(|| (!write).then(|| Check::new(&c)));
+            prep += d;
             checks.push(check);
             scales.push(c.scales.clone());
             let (table, d) = timed(|| write.then(|| Matrix::new(c)));
@@ -79,6 +80,7 @@ mod replay {
         serve(|i, t, k, n, x| {
             project_scaled(&scales[i], k, n, x, |a, rows| {
                 assert!(t + rows <= 9);
+                assert!(a.iter().all(|&v| (-511..=511).contains(&v)));
                 let v: Vec<_> = a
                     .iter()
                     .map(|&z| (z as i64).rem_euclid(P as i64) as u64)
