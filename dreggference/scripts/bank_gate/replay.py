@@ -284,8 +284,7 @@ class Run:
         print(name, len(edge), len(self.bills), int(receipt["gasUsed"], 16), flush=True)
 
 
-def program_path(image):
-    """Compute the receiver digest and untrusted path from approved bytes."""
+def rust_helper(source, data=b""):
     lib = Path(os.environ["BLAKE3_RLIB"]).resolve()
     with TemporaryDirectory() as work:
         exe = Path(work) / "path"
@@ -297,14 +296,19 @@ def program_path(image):
                 f"blake3={lib}",
                 "-L",
                 f"dependency={lib.parent}",
-                str(HERE / "code_path.rs"),
+                str(HERE / source),
                 "-o",
                 str(exe),
             ],
             cwd=HERE.parents[2],
             check=True,
         )
-        data = subprocess.check_output([exe], input=image)
+        return subprocess.check_output([exe], input=data)
+
+
+def program_path(image):
+    """Compute the receiver digest and untrusted path from approved bytes."""
+    data = rust_helper("code_path.rs", image)
     assert len(data) == 32 + 384
     return data[:32], data[32:]
 
@@ -328,8 +332,22 @@ def main():
         action="store_true",
         help="Run7 control with an external deployment assumption",
     )
+    parser.add_argument(
+        "--zero-book",
+        action="store_true",
+        help="Precompute fixed zero subtree constants with --path",
+    )
     parser.add_argument("--report", type=Path)
     args = parser.parse_args()
+    if args.zero_book:
+        if not args.path:
+            parser.error("--zero-book requires --path")
+        source = (
+            (HERE / "ImageBook.sol").read_text()
+            + "\n"
+            + rust_helper("zero_book.rs").decode()
+        )
+        codes["ImageBook"] = compile_control(source, "ZeroBook")
     path = None
     if not args.assume_code_history:
         pins = json.loads((DATA.parent / "research/deployment/pins.json").read_text())
@@ -383,6 +401,25 @@ def main():
             body,
             path,
         )
+        if args.zero_book:
+
+            def cached(data):
+                return primary.view(
+                    run.book,
+                    "cached(uint32,uint8,bytes32)",
+                    word(1) + word(1) + sha256(data).digest(),
+                )
+
+            assert cached(bytes(1024)) == word(1)
+            changed = flip(bytes(1024), 709)
+            assert cached(changed) == word(0)
+            snap = rpc("evm_snapshot")
+            primary.courier(
+                primary.sig("cache(uint32,bytes)") + encode(1, (changed,)),
+                addr(run.book),
+            )
+            assert cached(changed) == word(1)
+            assert rpc("evm_revert", snap) and cached(changed) == word(0)
         orders = {}
         for i, name in enumerate(("credit", "expire", "second")):
             o = primary if i == 0 else primary.sibling(4 + 2 * i, 5 + 2 * i)
@@ -460,6 +497,8 @@ def main():
         stats = dict(
             profile="Run7"
             if args.assume_code_history
+            else "Run10 path + zero book"
+            if args.zero_book
             else "Run10 path"
             if args.path
             else "Run10",

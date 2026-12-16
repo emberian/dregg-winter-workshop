@@ -31,21 +31,23 @@ for check in fast_cert bank_footer check_bank_footer check_account_xof check_ima
 done
 python3 -B "$here/replay.py" --report "$scratch/full.json"
 python3 -B "$here/replay.py" --path --report "$scratch/path.json"
+python3 -B "$here/replay.py" --path --zero-book --report "$scratch/zero.json"
 python3 -B "$here/replay.py" --assume-code-history --report "$scratch/control.json"
 python3 - "$scratch" <<'PY'
 from pathlib import Path
 import json, sys
 folder = Path(sys.argv[1])
 full, path, control = (json.loads((folder/name).read_text()) for name in ("full.json","path.json","control.json"))
-assert full["account_vectors"] == path["account_vectors"]
+zero = json.loads((folder/"zero.json").read_text())
+assert full["account_vectors"] == path["account_vectors"] == zero["account_vectors"]
 assert full["genesis"] == path["genesis"]
 for name in ("credit","expire","second"):
     for k in ("root","intent","solver_delta","maker_delta","outcome"):
-        assert full["orders"][name][k] == path["orders"][name][k]
-assert path["total_gas"] < full["total_gas"]
-print("Identical code-inclusive account vector digests and funded decisions across both routes")
+        assert full["orders"][name][k] == path["orders"][name][k] == zero["orders"][name][k]
+assert zero["total_gas"] < path["total_gas"] < full["total_gas"]
+print("Identical code-inclusive account vector digests and funded decisions across all three routes")
 PY
 if [[ -n "${BANK_GATE_REPORTS:-}" ]]; then
     mkdir "$BANK_GATE_REPORTS"
-    cp "$scratch"/{full,path,control}.json "$BANK_GATE_REPORTS/"
+    cp "$scratch"/{full,path,control,zero}.json "$BANK_GATE_REPORTS/"
 fi

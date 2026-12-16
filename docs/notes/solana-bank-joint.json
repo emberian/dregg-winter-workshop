@@ -1,0 +1,57 @@
+{
+  "joint-zero": {
+    "proof": 298796,
+    "manifest": 25570,
+    "floor": 12956040,
+    "sha256": "16c126d6b408a8e867eb22cf6d8c7369fd154e9cf54f44c30ebcdf61bcab40e1",
+    "simd": 4312,
+    "wiring": 2096,
+    "opening": 288280,
+    "fibers": 136056,
+    "path_and_canopy": 104160
+  },
+  "joint-general": {
+    "proof": 388268,
+    "manifest": 25570,
+    "floor": 16526370,
+    "sha256": "45299807baa074dd5079f74373b64880702889842296d094032a53f401573e90",
+    "simd": 4552,
+    "wiring": 2256,
+    "opening": 377352,
+    "fibers": 140528,
+    "path_and_canopy": 188208
+  },
+  "joint-zero-local": {
+    "proof": 349588,
+    "manifest": 25570,
+    "floor": 14982080,
+    "sha256": "e7f33c3db577f0b4e70d08f3023a3f2db426b98faa44cb3c63ea338b2f9698ea",
+    "simd": 4432,
+    "wiring": 2176,
+    "opening": 338872,
+    "fibers": 141984,
+    "path_and_canopy": 168912
+  },
+  "solo-credit": {
+    "proof": 253708,
+    "manifest": 12412,
+    "floor": 10629170,
+    "sha256": "cfa16ca334e31635bf7cbf44dde0d2eea1c149e45e6c830f63684fb473726da1",
+    "simd": 4192,
+    "wiring": 2016,
+    "opening": 245440,
+    "fibers": 93264,
+    "path_and_canopy": 104352
+  },
+  "solo-expire": {
+    "proof": 294780,
+    "manifest": 13159,
+    "floor": 12298720,
+    "sha256": "3e9831c49bbeb4030b89941d251fe849c912a0234e9a036e202cebdcde40417e",
+    "simd": 4312,
+    "wiring": 2096,
+    "opening": 286312,
+    "fibers": 136056,
+    "path_and_canopy": 102192
+  }
+}

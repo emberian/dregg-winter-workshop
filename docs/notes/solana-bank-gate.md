@@ -15,6 +15,12 @@ It uses historical test nonces and the matching local EVM scope. This is
 replay of known orders on a new private chain. The [WebAuthn order](solana-agave-wallet.md)
 still uses a separate trusted RPC publisher. No live bridge is running.
 
+**Later Run10 update.** The [joint bank experiment](solana-bank-joint.md)
+also tested deterministic zero-subtree constants on this direct gate.
+The matched [paid replay](../../dreggference/scripts/bank_gate/measured/zero.json)
+took 62,358,379 gas across 67 transactions. Use `--path --zero-book`.
+Tables below preserve the earlier controls.
+
 ## The actual authorization path
 
 1. The receiver enrolls a positive-stake genesis validator, network, shred
