@@ -48,7 +48,7 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
   const change=s=>(s[0]==="0"?"1":"0")+s.slice(1);
   await refuse(action(packet,change(packet.memo)));
   await refuse(action(packet,packet.memo.slice(2)));
-  await refuse(action({...packet,proof:packet.proof.slice(0,-2)+"00"}));
+  await refuse(action({...packet,proof:packet.proof.slice(0,-2)+change(packet.proof.slice(-2))}));
   await refuse(encode("spend(bytes,bytes)",packet.statement,packet.proof));
   await refuse(encode("prepare(bytes,bytes)",packet.statement,packet.proof.slice(0,5696)));
   const tx=action(packet);
@@ -73,9 +73,15 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
         const v=await window.snapshotRpc(q);
         if(q.method==="eth_getLogs" && q.params[0].address===router && v.length) {
           const {hexToBytes,bytesToHex}=await import("/src/encoding.ts");
-          const body=hexToBytes(v[0].data);body.fill(0,64);
-          const h="0x"+bytesToHex(keccak_256(body.slice(64,6450)));
-          v.unshift({...v[0],data:"0x"+bytesToHex(body),topics:[v[0].topics[0],v[0].topics[1],h]});
+          const body=hexToBytes(v[0].data);body.fill(0,64+352);
+          const h="0x"+bytesToHex(keccak_256(body.slice(64+352,64+352+6386)));
+          // Match the public statement and digest to this bad memo.
+          body.set(hexToBytes(h,32),64+320);
+          const statement=body.slice(64,416);
+          const {concatBytes,textBytes}=await import("/src/encoding.ts");
+          const d="0x"+bytesToHex(keccak_256(concatBytes(textBytes("DRGPOOL5/EVM/SPEND/v1"),
+            statement.slice(0,256),statement.slice(272,288),statement.slice(300,352))));
+          v.unshift({...v[0],data:"0x"+bytesToHex(body),topics:[v[0].topics[0],d,h]});
         }
         return v;
       }};
@@ -84,10 +90,10 @@ export async function runDelivery({rpc,transact,rows,reopen,vault,sig,word,sched
       const {note,snapshot:s}=found[0];
       // All derived notes belong to the current scope and credential.
       const logs=await window.snapshotRpc({method:"eth_getLogs",params:[{address:router,fromBlock:"0x0",toBlock:"latest"}]});
-      const entry=logs.find(l=>l.data.length===2+6464*2);
+      const entry=logs.find(l=>l.data.length===2+6816*2);
       if(!entry) throw new Error("No encrypted payload");
       const {hexToBytes}=await import("/src/encoding.ts");
-      const memoWire=hexToBytes(entry.data).slice(64,6450);
+      const memoWire=hexToBytes(entry.data).slice(64+352,64+352+6386);
       const wrongScope=s.poolScope.slice();wrongScope[0]^=1;
       if((await vault.discoverEvmNotes(wrongScope,memoWire)).length) throw new Error("Wrong scope opened");
       const bad=memoWire.slice();bad[bad.length-1]^=1;
