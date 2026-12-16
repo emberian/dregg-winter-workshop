@@ -150,4 +150,97 @@ export function mountInferenceReceipt(root: HTMLElement): void {
     if (current === revision) show(value, "Local summary");
   };
   show(publishedInference, "Recorded run");
+  const panel = document.createElement("section");
+  root.append(panel);
+  mountLocalClaim(panel);
+}
+
+function claimWorker(packed?: Record<string, string>) {
+  if (!packed) return new Worker(new URL("./local-claim.worker.ts", import.meta.url), { type: "module" });
+  const code = packed["local-claim.worker.js"];
+  if (!code || !packed["dregg_explorer.wasm"]) throw Error();
+  const bytes = Uint8Array.from(atob(code), c => c.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], { type: "text/javascript" }));
+  try {
+    return new Worker(url);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function mountLocalClaim(panel: HTMLElement) {
+  panel.innerHTML = `<h3>Verify a local Pool5 claim</h3>
+    <p>Choose a market-node claim.bin or timeout-claim.bin. Choose two together to compare channel nullifiers. Files stay in this browser.</p>
+    <button type="button" data-open>Open claims</button>
+    <input type="file" multiple hidden accept=".bin">
+    <button type="button" data-clear hidden>Clear</button>
+    <p aria-live="polite" data-proof></p>
+    <details hidden><summary>Inspect verified claims</summary><code></code></details>
+    <small>Checks the D12 Everyday80 proof and encrypted delivery binding. This cannot establish the model result, amounts, current slot or ledger acceptance.</small>`;
+  const input = panel.querySelector("input")!;
+  const status = panel.querySelector<HTMLElement>("[data-proof]")!;
+  const details = panel.querySelector("details")!;
+  const info = panel.querySelector("code")!;
+  const clear = panel.querySelector<HTMLButtonElement>("[data-clear]")!;
+  let worker: Worker | undefined;
+  let idle: number | undefined;
+  let busy = false;
+  function stop() {
+    window.clearTimeout(idle);
+    worker?.terminate();
+    worker = undefined;
+    busy = false;
+  }
+  function finish(text: string) {
+    busy = false;
+    window.clearTimeout(idle);
+    if (worker) idle = window.setTimeout(stop, 60_000);
+    status.textContent = text;
+    info.textContent = "";
+    details.hidden = true;
+    clear.hidden = !text;
+  }
+  clear.onclick = () => { stop(); finish(""); };
+  panel.querySelector<HTMLButtonElement>("[data-open]")!.onclick = () => input.click();
+  input.onchange = () => {
+    const files = Array.from(input.files ?? []);
+    input.value = "";
+    if (!files.length) return;
+    if (busy) stop();
+    if (files.length > 2 || files.some(f => f.size < 279 || f.size > 655360 + 4559)) {
+      finish("Choose one or two binary workshop claims within the D12 size limit.");
+      return;
+    }
+    finish("Checking the proof and delivery messages…");
+    window.clearTimeout(idle);
+    busy = true;
+    const failed = () => {
+      stop();
+      finish("Verifier unavailable. No claim was verified.");
+    };
+    try {
+      const packed = worker ? undefined : window.DREGG_FILES;
+      const active = worker ?? claimWorker(packed);
+      worker = active;
+
+      active.onerror = () => { if (worker === active) failed(); };
+      active.onmessage = ({ data }) => {
+        if (worker !== active) return;
+        if (data.progress) {
+          status.textContent = data.progress;
+          return;
+        }
+        if (data.unavailable) stop();
+        if (data.error) return finish(data.error);
+        const claims: { kind: string; channel: string; statement: string }[] = data.claims;
+        finish([claims.length === 1 ? "Proof verified." : "Both proofs verified.", ...claims.map(c => c.kind + "."), data.comparison].join(" ").trim());
+        info.textContent = claims.map(c =>
+          [c.kind, "Channel nullifier", c.channel, "Statement root", c.statement].join("\n")).join("\n\n");
+        details.hidden = false;
+      };
+      active.postMessage({ files, wasm: packed?.["dregg_explorer.wasm"] });
+    } catch {
+      failed();
+    }
+  };
 }

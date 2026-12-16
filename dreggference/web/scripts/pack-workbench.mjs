@@ -22,6 +22,15 @@ const archive = Object.fromEntries(
     "dreggfi_vault.wasm",
   ].map((key) => [key, encode("public/" + key)]),
 );
+// Use the same worker and pinned circuit when opened from a file.
+// The existing explorer Wasm in the archive is shared by both verifiers.
+const claim = await build({
+  entryPoints: ["src/flows/local-claim.worker.ts"],
+  define: { "import.meta.env.BASE_URL": '""' },
+  loader: { ".gz": "dataurl" },
+  write: false, bundle: true, minify: true, format: "iife", target: "es2022",
+});
+archive["local-claim.worker.js"] = Buffer.from(claim.outputFiles[0].contents).toString("base64");
 const { outputFiles } = await build({
   define: { "import.meta.url": "document.baseURI" },
   entryPoints: ["src/flows/app.ts"],
@@ -53,7 +62,7 @@ const content = `<!doctype html>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; base-uri 'none'; form-action 'none'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data:; connect-src data:; worker-src blob:; base-uri 'none'; form-action 'none'">
   <title>Research · DreggFi</title>
   <link rel="icon" href="${icon}">
   <style>${styles}</style>
