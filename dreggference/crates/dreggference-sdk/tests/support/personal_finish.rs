@@ -6,7 +6,6 @@ use dreggference_wire::mldsa44::MLDSA44_SIG_LEN;
 use panzk_zkvm::{
     bushel_host::{
         cap_turn_message, AnchorView, AuthGrant, BushelHost, CapTable, CapTurn, GrantScope,
-        META_BUSHEL_ID,
     },
     spined::{Mldsa44Keyring, MLDSA44_AUTH_CONTEXT},
 };
@@ -26,20 +25,30 @@ fn service(root: &Path, p: &Policy) -> (Host, FinishRight) {
         .unwrap()
         .try_into()
         .unwrap();
+    public_service(p.owner, holder_key, p.kernel, p.lair_id, p.start)
+}
+
+fn public_service(
+    owner: [u8; 1312],
+    holder_key: [u8; 1312],
+    kernel: [u8; 32],
+    id: u64,
+    start: u64,
+) -> (Host, FinishRight) {
     let mut keys = Mldsa44Keyring::new();
-    keys.enroll(OWNER, p.owner);
+    keys.enroll(OWNER, owner);
     keys.enroll(HOLDER, holder_key);
-    let meta = home(p).bushel.class(META_BUSHEL_ID).unwrap().clone();
+    let meta = super::meta();
     let mut host = BushelHost::new(
         keys,
         Closed,
         meta,
         AnchorView {
-            root_era: p.start,
-            now_era: p.start,
+            root_era: start,
+            now_era: start,
         },
     )
-    .with_host_id(p.kernel);
+    .with_host_id(kernel);
     let route = AuthGrant {
         holder: OWNER,
         cap: 0,
@@ -54,8 +63,8 @@ fn service(root: &Path, p: &Policy) -> (Host, FinishRight) {
         holder: HOLDER,
         holder_key,
         slot: 3,
-        host_id: p.kernel,
-        target: (u64::from_le_bytes(*b"FINISH01"), p.lair_id),
+        host_id: kernel,
+        target: (u64::from_le_bytes(*b"FINISH01"), id),
     };
     (host, right)
 }
@@ -119,8 +128,14 @@ pub(super) fn issue(root: &Path, p: &Policy, approved: &[u8]) {
 
 type Signature = [u8; MLDSA44_SIG_LEN];
 fn restore(root: &Path, p: &Policy) -> (Host, FinishRight, [u8; 32], Signature) {
-    let (mut host, right) = service(root, p);
-    let packet = fs::read(root.join("finish")).unwrap();
+    let pair = service(root, p);
+    restore_grant(pair, &fs::read(root.join("finish")).unwrap())
+}
+
+fn restore_grant(
+    (mut host, right): (Host, FinishRight),
+    packet: &[u8],
+) -> (Host, FinishRight, [u8; 32], Signature) {
     let (approval, rest) = packet.split_at(32);
     let (tag, mandate) = rest.split_at(MLDSA44_SIG_LEN);
     host.cap_turn(OWNER, 0, &grant(&right, 1 << FINISH), tag)
@@ -133,28 +148,53 @@ fn restore(root: &Path, p: &Policy) -> (Host, FinishRight, [u8; 32], Signature) 
     )
 }
 
+/// Public enrollment and the separately learned funding decision. The
+/// replacement never needs a path to the controller, bank or proof archive.
+pub(super) fn provision(root: &Path, p: &Policy, pin: Pin) {
+    let dir = root.join("holder");
+    fs::create_dir(&dir).unwrap();
+    let mut w = panzk_zkvm::wire::WireWriter::new();
+    w.raw(b"DRGFIN01");
+    w.raw(&p.owner);
+    w.raw(&p.kernel);
+    w.u64(p.lair_id);
+    w.u64(p.start);
+    w.raw(&pin.funding);
+    w.raw(&pin.admission);
+    w.raw(&fs::read(root.join("finish")).unwrap());
+    save(&dir.join("enrollment"), &w.finish());
+}
+
 const MARKER: &[u8] = b"FINISH-ANSWER/v1";
 #[test]
 #[ignore = "fresh holder process for the selected latch"]
 fn holder() {
     use std::io::{Read, Write};
-    let root = std::path::PathBuf::from(std::env::var_os("DWW_FINISH_ROOT").unwrap());
-    let p = super::policy(&root);
-    let (host, right, id, mandate) = restore(&root, &p);
-    let mut input = [0; 32 + 8];
-    std::io::stdin().read_exact(&mut input).unwrap();
-    // Independently retained admission. Never sign opaque challenge bytes.
-    let raw = fs::read(root.join("guard")).unwrap();
+    let bytes = fs::read("enrollment").unwrap();
+    let mut r = panzk_zkvm::wire::WireReader::new(&bytes).unwrap();
+    assert_eq!(r.take(8).unwrap(), b"DRGFIN01");
+    let owner = r.arr().unwrap();
+    let holder = key(5);
+    let base = public_service(
+        owner,
+        holder.public_key(),
+        r.arr().unwrap(),
+        r.u64().unwrap(),
+        r.u64().unwrap(),
+    );
     let pin = Pin {
-        funding: raw[..32].try_into().unwrap(),
-        admission: raw[32..].try_into().unwrap(),
+        funding: r.arr().unwrap(),
+        admission: r.arr().unwrap(),
     };
+    let (host, right, id, mandate) = restore_grant(base, r.take(32 + 2 * MLDSA44_SIG_LEN).unwrap());
+    r.end().unwrap();
+    let mut input = [0; 40];
+    std::io::stdin().read_exact(&mut input).unwrap();
     let draft = input[..32].try_into().unwrap();
     let now = u64::from_le_bytes(input[32..].try_into().unwrap());
     let challenge = right
-        .challenge(&host, now, id, pin, draft, &p.owner, &mandate)
+        .challenge(&host, now, id, pin, draft, &owner, &mandate)
         .unwrap();
-    let holder = key(5);
     assert_eq!(holder.public_key(), right.holder_key);
     let signature = holder.sign(&challenge, MLDSA44_AUTH_CONTEXT).unwrap();
     std::io::stdout()
@@ -177,7 +217,8 @@ pub(super) fn resume(root: &Path, p: &Policy, pin: Pin, now: u64) -> [u8; 32] {
             "--nocapture",
             "--test-threads=1",
         ])
-        .env("DWW_FINISH_ROOT", root)
+        .env_clear()
+        .current_dir(root.join("holder"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
