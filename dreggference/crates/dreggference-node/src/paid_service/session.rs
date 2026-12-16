@@ -10,12 +10,15 @@ use dreggference_wire::mldsa44::{mldsa44_verify, MLDSA44_PK_LEN, MLDSA44_SIG_LEN
 use dreggference_wire::receipt::sha256;
 
 type Word = [u8; 32];
+/// Maximum transport delay allowed for an unauthenticated challenge.
+pub const SESSION_CHALLENGE_MAX_AGE_SLOTS: u64 = 32;
 const DOMAIN: &[u8] = b"dreggference/serving-session/v1";
 
 /// Buyer-created challenge. Its private fields retain the selected key and
 /// exact lease binding; a response cannot substitute either.
 pub struct SessionChallenge {
     statement: Word,
+    nonce: Word,
     operator_key: [u8; MLDSA44_PK_LEN],
     lease: Word,
     plan: Word,
@@ -79,6 +82,56 @@ impl SessionChallenge {
         now: u64,
         nonce: Word,
     ) -> Result<Self, String> {
+        Self::reconstruct(reservation, acceptance, lease, accepted_at, now, now, nonce)
+    }
+
+    /// Only the fresh nonce and its issue slot cross the wire. All authority
+    /// is reconstructed from the server's independently retained reservation,
+    /// signed acceptance and authenticated funded opening.
+    pub fn wire(&self) -> [u8; 40] {
+        let mut wire = [0; 40];
+        wire[..32].copy_from_slice(&self.nonce);
+        wire[32..].copy_from_slice(&self.issued.to_le_bytes());
+        wire
+    }
+
+    pub fn from_wire(
+        bytes: &[u8],
+        reservation: &ReservationRequest,
+        acceptance: &Acceptance,
+        lease: &LiveLease,
+        accepted_at: u64,
+        now: u64,
+    ) -> Result<Self, String> {
+        if bytes.len() != 40 {
+            return Err("invalid serving challenge length".into());
+        }
+        let nonce = bytes[..32].try_into().unwrap();
+        let issued = u64::from_le_bytes(bytes[32..].try_into().unwrap());
+        Self::reconstruct(
+            reservation,
+            acceptance,
+            lease,
+            accepted_at,
+            issued,
+            now,
+            nonce,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn reconstruct(
+        reservation: &ReservationRequest,
+        acceptance: &Acceptance,
+        lease: &LiveLease,
+        accepted_at: u64,
+        issued: u64,
+        now: u64,
+        nonce: Word,
+    ) -> Result<Self, String> {
+        if issued < accepted_at || now < issued || now - issued > SESSION_CHALLENGE_MAX_AGE_SLOTS {
+            return Err("stale or future serving challenge".into());
+        }
         let held = reservation
             .plan
             .reservation_digest(reservation.index, &reservation.reservation(), accepted_at)
@@ -109,15 +162,16 @@ impl SessionChallenge {
             &held,
             &lease_pin,
             &nonce,
-            &now.to_le_bytes(),
+            &issued.to_le_bytes(),
             &expires.to_le_bytes(),
         ]);
         Ok(Self {
             statement,
+            nonce,
             operator_key,
             lease: lease_pin,
             plan: request.model_plan,
-            issued: now,
+            issued,
             expires,
         })
     }
@@ -151,6 +205,7 @@ impl SessionChallenge {
     /// Consumes the challenge so one local challenge cannot verify twice.
     pub fn verify(self, response: &SessionResponse, now: u64) -> Result<VerifiedSession, String> {
         if now < self.issued
+            || now - self.issued > SESSION_CHALLENGE_MAX_AGE_SLOTS
             || now >= self.expires
             || !mldsa44_verify(
                 &self.operator_key,
@@ -257,6 +312,40 @@ mod tests {
         let challenge = |nonce| {
             SessionChallenge::for_lease(&reservation, &acceptance, &live, 400, 402, nonce).unwrap()
         };
+        let client = challenge([7; 32]);
+        let wire = client.wire();
+        let (server_lease, _) =
+            LiveLease::admit_confirmed([6; 32], [7; 32], 2, terms, [8; 32], [9; 24], |_, _, _| {
+                Ok(403)
+            })
+            .unwrap();
+        // A newer independently checked bank snapshot must not alter the
+        // challenge statement or reject an otherwise fresh connection.
+        let server =
+            SessionChallenge::from_wire(&wire, &reservation, &acceptance, &server_lease, 400, 403)
+                .unwrap();
+        assert_eq!(server.digest(), client.digest());
+        let response = server
+            .answer_for_worker(&key, lease_binding(&server_lease))
+            .unwrap();
+        assert!(client.verify(&response, 403).is_ok());
+        assert!(
+            SessionChallenge::from_wire(&wire, &reservation, &acceptance, &live, 400, 435,)
+                .is_err()
+        );
+        assert!(
+            SessionChallenge::from_wire(&wire, &reservation, &acceptance, &live, 400, 401,)
+                .is_err()
+        );
+        assert!(SessionChallenge::from_wire(
+            &wire[..39],
+            &reservation,
+            &acceptance,
+            &live,
+            400,
+            403,
+        )
+        .is_err());
         assert!(challenge([1; 32]).answer(&wrong).is_err());
         let first = challenge([1; 32]);
         let response = first.answer(&key).unwrap();
@@ -284,6 +373,35 @@ mod tests {
         assert!(verified
             .check_lease(&other_index, request.model_plan, 403)
             .is_err());
+        let client = challenge([8; 32]);
+        let different_position = SessionChallenge::from_wire(
+            &client.wire(),
+            &reservation,
+            &acceptance,
+            &other_index,
+            400,
+            403,
+        )
+        .unwrap();
+        let response = different_position
+            .answer_for_worker(&key, lease_binding(&other_index))
+            .unwrap();
+        assert!(client.verify(&response, 403).is_err());
+        let (other_leaf, _) =
+            LiveLease::admit_confirmed([6; 32], [7; 32], 2, terms, [88; 32], [9; 24], |_, _, _| {
+                Ok(403)
+            })
+            .unwrap();
+        assert!(SessionChallenge::from_wire(
+            &wire,
+            &reservation,
+            &acceptance,
+            &other_leaf,
+            400,
+            403,
+        )
+        .is_err());
+
         assert!(challenge([6; 32])
             .answer_for_worker(&key, lease_binding(&other_index))
             .is_err());
