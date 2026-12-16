@@ -52,6 +52,9 @@ def sepolia():
         return "different contracts than the installed client", False
     if not 0 <= int(time.time()) - s["observed"] < 180:
         return "stale public activity", False
+    if (type(s["safe"]) is not int or type(s["head"]) is not int
+            or not vault["deploymentBlock"] <= s["safe"] <= s["head"]):
+        return "safe head missing or inconsistent", False
     return f'block {s["head"]} · safe {s["safe"]} · {len(s["transactions"])} recent calls', True
 
 
@@ -60,6 +63,9 @@ def offer(pins=PINS):
     s = get("/v1/eth/inference/offer" if eth else "/v1/inference/offer")
     reason = s.get("status")
     observed = s.get("observed_unix_s")
+    if (type(s.get("version")) is not int or s["version"] != pins["version"]
+            or type(s.get("available")) is not bool or s["available"] != (reason == "ready")):
+        return "inconsistent offer", False
     if type(observed) is not int or not 0 <= int(time.time()) - observed < 60:
         return "missing or stale worker observation", False
     if s.get("available") is not True or reason != "ready":
@@ -70,7 +76,7 @@ def offer(pins=PINS):
             "offline": ("worker offline", False),
         }.get(reason, ("unknown service state", False))
     stamp = s.get("checked_unix_s")
-    if type(stamp) is not int or not 0 <= int(time.time()) - stamp < 60:
+    if type(stamp) is not int or stamp > observed or not 0 <= int(time.time()) - stamp < 60:
         return "stale or missing quote time", False
     if not all(type(s.get(k)) is type(v) and s[k] == v for k, v in pins.items()):
         return "offer differs from pinned deployment or price", False
@@ -132,7 +138,7 @@ def main():
     parser.add_argument("--devnet", action="store_true", help="also compare finalized pool pins and registrations")
     args = parser.parse_args()
     jobs = {"wallet relay": wallet, "lab catalog": catalog, "model reporter": model,
-            "Solana offer": offer, "Sepolia history": sepolia, "Sepolia offer": lambda: offer(ETH)}
+            "Solana offer": offer, "Sepolia feed": sepolia, "Sepolia offer": lambda: offer(ETH)}
     if args.hosts:
         jobs.update({h: (lambda host=h: services(host)) for h in HOSTS})
     if args.devnet:
@@ -140,8 +146,11 @@ def main():
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         results = list(pool.map(sample, jobs.values()))
     for label, (description, ok) in zip(jobs, results):
-        print(f"{'OK' if ok else 'GAP':3}  {label:18} {description}")
-    print("Read-only checks. No purchase, payout or cross-chain settlement was attempted.")
+        waiting = ok and label.endswith(" offer") and description.startswith(("busy", "awaiting"))
+        code = "WAIT" if waiting else ("OK" if ok else "GAP")
+        print(f"{code:4}  {label:18} {description}")
+    print("Read-only observations. WAIT means the operator is responding and cannot accept another order.")
+    print("No signing, admission, funding or settlement attempted.")
     return int(not all(ok for _, ok in results))
 
 
