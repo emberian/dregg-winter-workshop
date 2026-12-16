@@ -152,6 +152,35 @@ pub(in crate::market) fn recover_encrypted(
     })
 }
 
+#[path = "../../../../dreggference-sdk/examples/private_purchase/tender/seat_record.rs"]
+#[allow(dead_code)]
+mod seat_record;
+
+impl Payment {
+    /// Called only after compact::collect confirms the exact signed effects.
+    /// The operator lock in Source::Encrypted remains live until after sync.
+    /// Leave the active pointer to Signer::open. A late replay must never
+    /// overwrite a second job which has meanwhile acquired that pointer.
+    pub(in crate::market) fn retire_paid_seat(&self) -> Result<()> {
+        let Source::Encrypted { job, .. } = &self.source else {
+            return Err("expected an encrypted lease".into());
+        };
+        let seat = job.parent().ok_or("missing signer state")?.join("seat");
+        // Historical wallets without a seat can still prove their earnings.
+        // Signer::open separately refuses new work on a missing journal.
+        if !seat.try_exists()? {
+            return Ok(());
+        }
+        let record = seat_record::for_hold(&self.request, true)?;
+        if !job.join("released").try_exists()?
+            && read(&seat, record.len(), true)?.as_slice() != record
+        {
+            return Err("payment confirmed but capacity belongs to a different lease".into());
+        }
+        super::immutable(job, "released", &record)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::close::retain;
