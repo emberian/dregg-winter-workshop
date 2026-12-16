@@ -33,6 +33,9 @@ enum Engine {
 #[cfg(feature = "row-lab")]
 mod evm;
 
+#[cfg(all(feature = "row-lab", feature = "verification-trace"))]
+pub use evm::EvmTranscriptCall;
+
 /// Bytes as little-endian words, the last one padded with zeros (no length word: for values of
 /// a width the schedule fixes).
 fn words_of(bytes: &[u8]) -> impl Iterator<Item = u64> + '_ {
@@ -68,14 +71,28 @@ impl BinTranscript {
     /// analysis. The duplex-only state export and PoW accelerator do not apply.
     #[cfg(feature = "row-lab")]
     pub fn new_evm(context: &[u8]) -> Self {
-        let mut t = Self(Engine::Evm(evm::Chain::new()));
+        Self::with_evm_chain(context, evm::Chain::new())
+    }
+
+    #[cfg(feature = "row-lab")]
+    fn with_evm_chain(context: &[u8], chain: evm::Chain) -> Self {
+        let mut t = Self(Engine::Evm(chain));
         t.absorb_word(b"format", FORMAT_WORD);
         t.absorb_header(b"context", context);
         t
     }
 
-    /// First KECCAK256 preimage if the next operation draws, discarding
-    /// any unread output. Empty absorbs after this snapshot are a no-op.
+    /// Whether this transcript uses the full-round EVM hash chain.
+    pub const fn is_evm(&self) -> bool {
+        match &self.0 {
+            Engine::Native(_) => false,
+            #[cfg(feature = "row-lab")]
+            Engine::Evm(_) => true,
+        }
+    }
+
+    /// The current limb-4 frame: header, chain, and pending absorbed words.
+    /// This is the next hash input if a draw needs a new output block.
     #[cfg(feature = "row-lab")]
     pub fn evm_pending_frame(&self) -> Option<&[u8]> {
         match &self.0 {

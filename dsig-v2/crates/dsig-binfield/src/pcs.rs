@@ -1,5 +1,6 @@
 //! Packed 1-bit-per-bit Binary Polynomial Commitment Scheme (`BinPcs`) over `(GF2_64, BinExt)`
-//! with 48-byte `TurboSHAKE256` Octopus-deduplicated Merkle openings.
+//! with 48-byte Octopus-deduplicated Merkle openings. TurboSHAKE256 is
+//! the default. The Keccak-256 pair is an experimental CPU-only option.
 //!
 //! **Zero-knowledge boundary**: `BinPcs` is a **non-ZK** public/coprocessor commitment scheme (opened
 //! `GF2_64` code fibers are deterministic Reed–Solomon evaluations of the packed bit table). Private
@@ -15,7 +16,7 @@
 //!    coefficients (via [`mobius_gf64`]) are evaluated on the standard `F_2`-linear subspace
 //!    `U^(0) = span(1, X, ..., X^(d-1))` (`d = (n - 6) + log_inv_rate`) in the Novel Polynomial
 //!    Basis, yielding a genuine `[2^d, 2^(n-6), 2^d - 2^(n-6) + 1]` MDS Reed–Solomon codeword over
-//!    `GF2_64`. Contiguous fibers of `2^fold` symbols are committed into a 48-byte `TurboSHAKE256`
+//!    `GF2_64`. Contiguous fibers of `2^fold` symbols are committed into a 48-byte addressed
 //!    Merkle tree.
 //! 3. **Ring-Switching ([DP24] §4)**: To open `K` multilinear bit claims `m~(z^(i)_lo, z^(i)_hi) = v^(i)`,
 //!    the prover sends `s^(i) in E^64` (`s^(i)_u = m~(u, z^(i)_hi)`). The verifier checks
@@ -32,7 +33,7 @@
 //!    trajectories. An opened fiber after stage 0 omits the symbols the verifier folds from the
 //!    stage before.
 
-use crate::merkle::{BIN_DIGEST_BYTES, BinDigest};
+use crate::merkle::{BIN_DIGEST_BYTES, BinDigest, BinMerkleHash};
 use crate::wire::{COUNT_BYTES, Reader, Writer};
 use dsig_field::par;
 
@@ -40,11 +41,16 @@ use crate::accounting;
 use crate::ext::{BIN_EXT_BYTES, BinExt, dot, dot2_shared_lhs, dot_gf64, mul_add_slice, mul_gf64_add_slice, scale_slice};
 use crate::gf64::GF2_64;
 use crate::merkle::{
-    BinMerkleTree, bin_canopy_root, bin_climb_path, bin_root_from_opening, hash_leaf_ext,
+    BinMerkleTree, bin_canopy_root, bin_climb_path, hash_leaf_ext,
     hash_leaf_gf64,
 };
 use crate::poly::{StreamingEq, WordBitMap, eq_table, mobius_gf64, transpose64};
 use crate::transcript::BinTranscript;
+
+#[path = "pcs_merkle.rs"]
+mod pcs_merkle;
+use pcs_merkle::MerkleOpeningCheck;
+pub use pcs_merkle::{KeccakMerkleWitness, with_keccak_merkle_witness};
 
 #[cfg(feature = "row-lab")]
 #[path = "row_lab.rs"]
@@ -180,9 +186,11 @@ pub struct BinPcsParams {
     /// word_vars + log_inv_rate`: `0` is the subspace itself, and any other value has a bit at
     /// `d0` or above ([`Self::on_coset`]). [`Self::descriptor`] binds it when it is not zero.
     pub domain_offset: u64,
-    /// The encoding of the Merkle openings ([`OpeningEncoding`]); [`Self::descriptor`] binds it
-    /// when it is not the merged one.
+    /// The Merkle suite and opening format ([`OpeningEncoding`]), bound by the descriptor.
     pub encoding: OpeningEncoding,
+    // Independent of path compression. Other consumers exhaustively
+    // distinguish the two path formats, including the SemVM compiler.
+    merkle: BinMerkleHash,
     /// The query agreement `theta = agreement / 2^AGREEMENT_BITS` and the interpolation pair
     /// `(mca_m, mca_d)` of `[CWYZ26]` Theorem 4.10 the accounting holds every fold to
     /// ([`accounting::proximity`]). They do not reach the wire.
@@ -390,6 +398,7 @@ impl BinPcsParams {
             pow_bits,
             domain_offset: 1u64 << d0,
             encoding: OpeningEncoding::Merged,
+            merkle: BinMerkleHash::TurboShake,
             agreement: prox.agreement,
             mca_m: prox.m,
             mca_d: prox.big_d,
@@ -491,22 +500,28 @@ impl BinPcsParams {
     /// row for its size and target ([`crate::pcs_plan`]) takes the row's witness and query count;
     /// any other shape is sized by the accounting's search.
     pub fn canonical(&self) -> Result<Self, BinPcsError> {
+        if self.uses_keccak_merkle() && self.encoding != OpeningEncoding::Merged {
+            return Err(BinPcsError::Shape);
+        }
         // UniformPlan checks exact equality with the recomputed descriptor.
         // Only recognize the named test rows, never arbitrary rates.
         #[cfg(feature = "verification-trace")]
         if (10..=12).contains(&self.log_inv_rate) {
-            let row = if self.log_inv_rate == 10 && self.queries == 59 {
+            let mut row = if self.log_inv_rate == 10 && self.queries == 59 {
                 Self::quarter_tighter_fixture()?
             } else {
                 Self::quarter_expansion_fixture(self.log_inv_rate)?
             };
+            if self.uses_keccak_merkle() {
+                row = row.with_keccak_merkle();
+            }
             return if self == &row { Ok(row) } else { Err(BinPcsError::Shape) };
         }
         if let Some(row) = crate::pcs_plan::plan(self.bit_vars, self.target)
             && (row.log_inv_rate, row.folds, row.final_vars, row.pow_bits)
                 == (self.log_inv_rate, self.fold_schedule.as_slice(), self.final_vars, self.pow_bits)
         {
-            return Ok(Self::from_row(row)?.with_encoding(self.encoding));
+            return Ok(Self::from_row(row)?.with_format_of(self));
         }
         if self.target == BinTarget::Qrom148
             && let Some(row) = crate::pcs_plan::plan(self.bit_vars, BinTarget::Qrom128)
@@ -523,7 +538,7 @@ impl BinPcsParams {
                 Some((row.agreement, row.mca_m, row.mca_d)),
                 None,
             )?
-            .with_encoding(self.encoding));
+            .with_format_of(self));
         }
         Ok(Self::new_with_schedule(
             self.bit_vars,
@@ -533,7 +548,29 @@ impl BinPcsParams {
             self.target,
             self.pow_bits,
         )?
-        .with_encoding(self.encoding))
+        .with_format_of(self))
+    }
+
+    fn with_format_of(mut self, other: &Self) -> Self {
+        self.encoding = other.encoding;
+        self.merkle = other.merkle;
+        self
+    }
+
+    /// Experimental two-branch Keccak-256 with merged openings. This
+    /// reuses the query geometry, without a security claim for the suite.
+    pub fn with_keccak_merkle(mut self) -> Self {
+        self.merkle = BinMerkleHash::Keccak;
+        self.encoding = OpeningEncoding::Merged;
+        self
+    }
+
+    pub const fn uses_keccak_merkle(&self) -> bool {
+        matches!(self.merkle, BinMerkleHash::Keccak)
+    }
+
+    pub(crate) const fn merkle_hash(&self) -> BinMerkleHash {
+        self.merkle
     }
 
     /// These parameters with the Merkle openings in `encoding`.
@@ -663,7 +700,8 @@ impl BinPcsParams {
             self.target.transcript_tag() as u64,
             self.pow_bits as u64,
             self.final_vars as u64,
-            self.encoding.descriptor_tag(),
+            // 0 and 1 keep both existing path formats byte-identical.
+            self.encoding.descriptor_tag() + 2 * u64::from(self.uses_keccak_merkle()),
             self.domain_offset,
             self.fold_schedule.len() as u64,
         ]);
@@ -1218,6 +1256,7 @@ impl BinProverState {
         commitment: BinCommitment,
         accel: Box<dyn AcceleratedBinProverState>,
     ) -> Self {
+        assert!(!params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
         Self {
             params,
             commitment,
@@ -1458,6 +1497,7 @@ pub fn commit_with_accelerator(
     bit_words: &[u64],
 ) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
+    assert!(!params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
     let (commitment, state) = accel.commit(params, bit_words);
     (commitment.clone(), BinProverState::from_accelerated(params.clone(), commitment, state))
 }
@@ -1466,7 +1506,7 @@ pub fn commit_with_accelerator(
 pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinProverState) {
     assert_eq!(bit_words.len(), 1 << params.word_vars, "packed bit word count");
     let active = ACTIVE_BINPCS_ACCEL.with(|slot| slot.borrow().clone());
-    if let Some(accel) = active {
+    if !params.uses_keccak_merkle() && let Some(accel) = active {
         return commit_with_accelerator(accel.as_ref(), params, bit_words);
     }
     let mut trace = PhaseTrace::start();
@@ -1484,7 +1524,7 @@ pub fn commit(params: &BinPcsParams, bit_words: &[u64]) -> (BinCommitment, BinPr
     drop(coeffs_rev);
     trace.lap(format_args!("commit: additive fft to 2^{d0}"));
     let f0 = 1usize << params.fold_schedule[0];
-    let tree0 = crate::merkle::tree_of_gf64_fibers(0, &code0, f0);
+    let tree0 = params.merkle_hash().tree_of_gf64_fibers(0, &code0, f0);
     trace.lap(format_args!("commit: merkle tree of 2^{} leaves of {f0} words", d0 - params.fold_schedule[0]));
     let commitment = BinCommitment { root: tree0.root() };
     (
@@ -2660,7 +2700,9 @@ fn open_pre_and_post(
     t: &mut BinTranscript,
     mut apply_pow: impl FnMut(&mut BinTranscript, u32) -> Result<(u64, Vec<u8>), BinPcsError>,
 ) -> Result<(BinPcsProof, Vec<u8>, Vec<Vec<BinDigest>>, OpeningCoins), BinPcsError> {
-    if *params != state.params {
+    if *params != state.params || (t.is_evm() && state.accel.is_some())
+        || (params.uses_keccak_merkle() && params.encoding != OpeningEncoding::Merged)
+    {
         return Err(BinPcsError::Shape);
     }
     let mut trace = PhaseTrace::start();
@@ -2796,7 +2838,7 @@ fn open_pre_and_post(
             let code_ext = fold_code(src, stage_first, &stage_coins, &subs);
             trace.lap(format_args!("open: stage {stage_idx}, {k_fold} code folds"));
             let next_fold = params.fold_schedule[stage_idx + 1];
-            let tree = crate::merkle::tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
+            let tree = params.merkle_hash().tree_of_ext_fibers((stage_idx + 1) as u64, &code_ext, 1 << next_fold);
             if let Some(depth) = canopy_depth {
                 canopies.push(tree.level(depth).to_vec());
             }
@@ -3092,7 +3134,7 @@ fn verify_inner(
     // an inner root after every stage but the last, then the final polynomial and the last
     // `final_vars` rounds.
     #[cfg(feature = "verification-trace")]
-    let state = *t.state();
+    let state = (!t.is_evm()).then(|| *t.state());
     let mut claim = sigma;
     let mut r_prime = Vec::with_capacity(params.word_vars);
     let mut fold_challenges = Vec::with_capacity(total_folds);
@@ -3121,7 +3163,7 @@ fn verify_inner(
     hypercube_monomial_transform(&mut final_hyp);
     let final_mle = crate::poly::mle_eval(&final_hyp, &r_prime[total_folds..]);
     #[cfg(feature = "verification-trace")]
-    let end_state = *t.state();
+    let end_state = (!t.is_evm()).then(|| *t.state());
     let frob = RingFrobCoeffs::new(&pows);
     let mut w_eval = frob.eval_sum(
         &r_prime,
@@ -3193,26 +3235,15 @@ fn verify_inner(
         let k_fold = params.fold_schedule[stage_idx];
         let width = 1usize << k_fold;
         let tree_id = stage_idx as u64;
-        let leaf_digests: Vec<(usize, BinDigest)> = if stage_idx == 0 {
-            stage
-                .queries
-                .iter()
-                .zip(proof.openings[0].base_fibers.chunks_exact(width))
-                .map(|(&q, f)| (q, hash_leaf_gf64(0, q as u64, f)))
-                .collect()
-        } else {
-            stage
-                .queries
-                .iter()
-                .zip(stage.fibers.chunks_exact(width))
-                .map(|(&q, f)| (q, hash_leaf_ext(tree_id, q as u64, f)))
-                .collect()
-        };
         let expected_root = if stage_idx == 0 { commitment.root } else { proof.inner_roots[stage_idx - 1] };
-        if bin_root_from_opening(tree_id, d_cur - k_fold, &leaf_digests, &proof.openings[stage_idx].siblings).as_ref()
-            != Some(&expected_root)
-        {
-            return Err(BinPcsError::Merkle { tree: stage_idx });
+        let opening = MerkleOpeningCheck {
+            params, tree_id, height: d_cur - k_fold, positions: &stage.queries, width,
+            siblings: &proof.openings[stage_idx].siblings, root: expected_root,
+        };
+        if stage_idx == 0 {
+            opening.verify_gf64(&proof.openings[0].base_fibers)?;
+        } else {
+            opening.verify_ext(&stage.fibers)?;
         }
         d_cur -= k_fold;
     }
@@ -3231,7 +3262,7 @@ fn verify_inner(
         }
     }
     #[cfg(feature = "verification-trace")]
-    if n_stages == 1 {
+    if n_stages == 1 && let (Some(state), Some(end_state)) = (state, end_state) {
         verification_trace::LAST.with(|v| v.replace(Some(verification_trace::Trace {
             state, sigma, end_state, claim, low_mle: final_mle,
             folds: fold_challenges, tail: r_prime[total_folds..].to_vec(),
@@ -3870,6 +3901,50 @@ mod tests {
                 assert!(verify(&params, &comm, &claims, &p, &mut BinTranscript::new(b"pcs-test")).is_err());
             }
         }
+    }
+
+    #[test]
+    fn keccak_merged_records_reconstructed_fibers_and_checks_roots() {
+        let mut rng = SplitMix64::new(709);
+        let native = BinPcsParams::new(16, 2, 2, BinTarget::Classical128).unwrap();
+        let params = native.clone().with_keccak_merkle();
+        assert_eq!(params.descriptor_words()[7], 2);
+        assert_eq!(params.canonical().unwrap(), params);
+        assert_eq!(params.clone().with_encoding(OpeningEncoding::CanopyPaths).canonical(), Err(BinPcsError::Shape));
+        let words: Vec<u64> = (0..1 << params.word_vars).map(|_| rng.next_u64()).collect();
+        let point: Vec<_> = (0..params.bit_vars).map(|_| rand_ext(&mut rng)).collect();
+        let claims = [(point.clone(), mle_eval_bits(&words, &point))];
+        let (commitment, state) = commit(&params, &words);
+        assert_ne!(commitment.root, commit(&native, &words).0.root);
+        let new_transcript = || BinTranscript::new(b"keccak-merkle-test");
+        let proof = open(&params, &state, &claims, &mut new_transcript()).unwrap();
+        let (result, witnesses) = with_keccak_merkle_witness(|| {
+            verify(&params, &commitment, &claims, &proof, &mut new_transcript())
+        });
+        result.unwrap();
+        assert_eq!(witnesses.len(), params.fold_schedule.len());
+        assert!(witnesses.len() > 1);
+        for (stage, witness) in witnesses.iter().enumerate() {
+            assert_eq!(witness.tree_id, stage as u64);
+            assert_eq!(witness.root, if stage == 0 { commitment.root } else { proof.inner_roots[stage - 1] });
+            assert_eq!(witness.siblings, proof.openings[stage].siblings);
+            let symbol_bytes = if stage == 0 { 8 } else { BIN_EXT_BYTES };
+            assert!(witness.leaves.iter().all(|(_, payload)| payload.len() == symbol_bytes << params.fold_schedule[stage]));
+            let leaves: Vec<_> = witness.leaves.iter().map(|(q, payload)| {
+                (*q, BinMerkleHash::Keccak.hash_leaf(witness.tree_id, *q as u64, payload))
+            }).collect();
+            assert_eq!(
+                BinMerkleHash::Keccak.root_from_opening(witness.tree_id, witness.height, &leaves, &witness.siblings),
+                Some(witness.root)
+            );
+        }
+        assert!(verify(&native, &commitment, &claims, &proof, &mut new_transcript()).is_err());
+        let mut corrupted = proof;
+        corrupted.openings[0].base_fibers[0] ^= GF2_64::ONE;
+        assert_eq!(
+            verify(&params, &commitment, &claims, &corrupted, &mut new_transcript()),
+            Err(BinPcsError::Merkle { tree: 0 })
+        );
     }
 
     fn with_drawn<R>(chosen: Vec<usize>, f: impl FnOnce() -> R) -> R {
