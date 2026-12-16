@@ -20,13 +20,14 @@ use panzk_zkvm::{
     },
     captp_vat::{CapTpError, MlDsa44VatSigner as Key, WormholeSigner},
     lair::{
-        continuation::{Fill, Policy},
+        continuation::{Confirmed, Evidence, Pin, Policy},
         Lair, BELT_LATCH_MLDSA_CTX,
     },
 };
 use solana_address::Address;
 use std::{fs, io::Write, path::Path};
 
+const PRINCIPAL: u64 = 5_000_000;
 #[derive(Clone)]
 struct Closed;
 impl FloorChecker for Closed {
@@ -67,6 +68,7 @@ impl WormholeSigner for Interrupt {
     }
     fn sign(&self, msg: &[u8], ctx: &[u8]) -> Result<[u8; 2420], CapTpError> {
         if ctx == BELT_LATCH_MLDSA_CTX {
+            let _lost = self.0.sign(msg, ctx)?;
             Err(CapTpError::SigningFailed)
         } else {
             self.0.sign(msg, ctx)
@@ -107,13 +109,100 @@ fn role(root: &Path, phase: &str) {
     let lane = p.lane;
     let order = p.order;
     let fresh = || home(&p);
+    if phase.starts_with("settle") || phase == "recover" {
+        let raw = get("guard");
+        let pin = Pin {
+            funding: raw[..32].try_into().unwrap(),
+            admission: raw[32..].try_into().unwrap(),
+        };
+        if phase.starts_with("settle") {
+            let winner = p.resume(&store, pin, fresh(), &key(4)).unwrap();
+            let outcome = p.recover_at(&store, pin, fresh(), Some(winner)).unwrap();
+            save(
+                &root.join(format!("{phase}.compare")),
+                format!("{outcome:?}").as_bytes(),
+            );
+            save(&root.join(phase), &winner);
+            return;
+        }
+        let id = get("settle-a").try_into().unwrap();
+        assert!(p.recover_at(&store, pin, fresh(), Some([0; 32])).is_err());
+        let out = p.recover_at(&store, pin, fresh(), Some(id)).unwrap();
+        // Same binary and format. Debug here is a test comparator only.
+        assert_eq!(format!("{out:?}").as_bytes(), get("settle-a.compare"));
+        let t = Reservation::unpack(&out.confirmed.terminal).unwrap().terms;
+        let program = Address::from(lane.program);
+        let watch = OriginWatch {
+            genesis: lane.genesis,
+            program,
+            intent: out.intent,
+            maker: Address::from(p.maker),
+            policy: OriginPolicy {
+                adapter: Address::from(keccak256(&p.finalizer)),
+                spine: lane.spine_scope,
+                rule: RefundRule::ProvenEmpty,
+            },
+        };
+        let address = origin::reservation(program, out.intent);
+        assert_eq!(
+            (out.original.soon_id, out.confirmed.callback.soon_id),
+            (1, 2)
+        );
+        assert_eq!(out.original.request_port_commit48, t.drglink_bus_commit48);
+        assert_eq!(
+            (out.confirmed.amount, out.receipt.eternal_burned),
+            (PRINCIPAL, 1)
+        );
+        let terminal = watch
+            .resume(
+                lane.genesis,
+                address,
+                program,
+                &out.confirmed.terminal,
+                None,
+            )
+            .unwrap();
+        save(&root.join("recovered"), &out.confirmed.terminal);
+        if out.confirmed.destination_root.is_none() {
+            assert_eq!(out.confirmed.account, p.maker);
+            assert!(terminal.destination_opening().is_none());
+            println!("Cold strict refund verified, maker received {PRINCIPAL}, no solver opening");
+            return;
+        }
+        let note = terminal.destination_opening().unwrap();
+        assert_eq!(Some(note.root), out.confirmed.destination_root);
+        assert_eq!((note.note.amount, note.index), (100, 5));
+        assert_eq!(phase, "recover");
+        assert_ne!(note.note.owner_root, owner(78));
+        assert_eq!(note.note.owner_root, owner(77));
+        let nf = pool5_nullifier(
+            &[77; 32],
+            &note.note.commitment(),
+            u64::from(note.index),
+            &t.target_chain_scope,
+        );
+        assert_ne!(nf, [0; 32]);
+
+        println!(
+            "Cold receipt, {} B terminal, {} wei at {}, {} lamports paid",
+            out.confirmed.terminal.len(),
+            note.note.amount,
+            note.index,
+            out.confirmed.amount
+        );
+        return;
+    }
+
     if phase == "prepare" {
         let expiry = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs()
             + 3600;
-        for (name, amount) in [("actual", 500), ("other", 501)] {
+        for (name, amount) in [
+            ("actual", u128::from(PRINCIPAL)),
+            ("other", u128::from(PRINCIPAL + 1)),
+        ] {
             let terms = Terms {
                 origin_chain_scope: dreggference_wire::interchain::solana_pool_scope(
                     &lane.program,
@@ -125,7 +214,7 @@ fn role(root: &Path, phase: &str) {
                     &lane.vault,
                     &lane.target_pool,
                 ),
-                origin_nullifier: [12; 32],
+                origin_nullifier: keccak256(&p.maker),
                 sell_asset: [0; 32],
                 sell_amount: amount,
                 buy_asset: [0; 32],
@@ -200,20 +289,95 @@ fn role(root: &Path, phase: &str) {
         );
         return;
     }
-    if phase == "certify" {
-        for name in ["actual", "other"] {
-            let checkpoint: [u8; 92] = get(&format!("{name}/pin.bin")).try_into().unwrap();
-            let witness = get(&format!("{name}/fill.bin"));
-            let cp = Checkpoint::decode(&checkpoint).unwrap();
-            let checked = evidence::verify(&cp, &witness).unwrap();
-            assert_eq!(&checked.legacy[..596], get(&format!("{name}.order")));
-            let cert = p.certify_tip(&checkpoint, &key(3)).unwrap();
-            let fill = Fill {
-                checkpoint,
-                witness,
-                certificate: cert,
-                bank_receipt: get("bank-receipt").try_into().unwrap(),
+    if phase == "plan" {
+        for (name, absence) in [
+            ("actual", false),
+            ("other", false),
+            ("empty", true),
+            ("at-expiry", true),
+            ("already-filled", true),
+        ] {
+            let (cp, bytes) = if absence {
+                (
+                    format!("actual/{name}-pin.bin"),
+                    format!("actual/{name}.bin"),
+                )
+            } else {
+                (format!("{name}/pin.bin"), format!("{name}/fill.bin"))
             };
+            let checkpoint: [u8; 92] = get(&cp).try_into().unwrap();
+            let cert = p.certify_tip(&checkpoint, &key(3)).unwrap();
+            let proof = Evidence {
+                absence,
+                checkpoint,
+                witness: get(&bytes),
+                certificate: cert,
+            };
+            if !absence {
+                let checked =
+                    evidence::verify(&Checkpoint::decode(&checkpoint).unwrap(), &proof.witness)
+                        .unwrap();
+                assert_eq!(&checked.legacy[..596], get(&format!("{name}.order")));
+            }
+            if name == "other" || name == "at-expiry" || name == "already-filled" {
+                assert!(p.plan(&store, pin, fresh(), 15, &proof).is_err());
+            } else {
+                let live = p.plan(&store, pin, fresh(), 12, &proof).unwrap();
+                let boundary = p.plan(&store, pin, fresh(), 13, &proof).unwrap();
+                let expired = p.plan(&store, pin, fresh(), 15, &proof).unwrap();
+                assert_eq!(
+                    (
+                        live.callback.soon_id,
+                        boundary.callback.soon_id,
+                        expired.callback.soon_id
+                    ),
+                    (1, 2, 2)
+                );
+                assert_eq!(live.terminal, boundary.terminal);
+                assert_eq!(boundary.terminal, expired.terminal);
+                save(&root.join(format!("{name}.plan")), &live.terminal);
+            }
+            save(&root.join(format!("{name}.certificate")), &cert);
+        }
+        return;
+    }
+    if phase == "certify" || phase == "refund" {
+        for name in if phase == "refund" {
+            vec!["empty"]
+        } else {
+            vec!["actual", "other"]
+        } {
+            let absence = name == "empty";
+            let (cp, bytes, bank) = if absence {
+                (
+                    "actual/empty-pin.bin".to_owned(),
+                    "actual/empty.bin".to_owned(),
+                    "refund-receipt",
+                )
+            } else {
+                (
+                    format!("{name}/pin.bin"),
+                    format!("{name}/fill.bin"),
+                    "bank-receipt",
+                )
+            };
+            let proof = Evidence {
+                absence,
+                checkpoint: get(&cp).try_into().unwrap(),
+                witness: get(&bytes),
+                certificate: get(&format!("{name}.certificate")).try_into().unwrap(),
+            };
+            let fill = Confirmed {
+                proof,
+                bank_receipt: get(bank).try_into().unwrap(),
+            };
+            if absence {
+                let err = p
+                    .settle(&store, pin, fresh(), 15, &fill, &Interrupt(key(4)))
+                    .unwrap_err();
+                assert!(err.to_string().contains("LatchSigningFailed"));
+                assert!(p.recover(&store, pin, fresh()).is_err());
+            }
             save(
                 &root.join(format!("{name}.receipt")),
                 &fill.encode().unwrap(),
@@ -221,90 +385,41 @@ fn role(root: &Path, phase: &str) {
         }
         return;
     }
-    if phase == "controls" || phase.starts_with("settle") {
-        let fill = Fill::decode(&get("actual.receipt")).unwrap();
-        let check = |f: &Fill| {
+    if phase == "controls" {
+        let fill = Confirmed::decode(&get("actual.receipt")).unwrap();
+        let check = |f: &Confirmed| {
             open.checked_fill(
                 &lane,
                 &order,
-                &Checkpoint::decode(&f.checkpoint).unwrap(),
-                &f.witness,
+                &Checkpoint::decode(&f.proof.checkpoint).unwrap(),
+                &f.proof.witness,
             )
         };
-        if phase == "controls" {
-            let other = Fill::decode(&get("other.receipt")).unwrap();
-            assert!(check(&other).is_err());
-            let err = p
-                .settle(&store, pin, fresh(), 15, &other, &key(4))
-                .unwrap_err();
-            assert!(err.to_string().contains("another order"), "{err:?}");
-            let mut bad = Fill::decode(&get("actual.receipt")).unwrap();
-            bad.certificate[0] ^= 1;
-            assert!(p.settle(&store, pin, fresh(), 15, &bad, &key(4)).is_err());
-            let mut unauthorized = Fill::decode(&get("actual.receipt")).unwrap();
-            unauthorized.bank_receipt[0] ^= 1;
-            assert!(p
-                .settle(&store, pin, fresh(), 15, &unauthorized, &key(4))
-                .unwrap_err()
-                .to_string()
-                .contains("unconfirmed origin credit"));
-            let err = p
-                .settle(&store, pin, fresh(), 15, &fill, &Interrupt(key(4)))
-                .unwrap_err();
-            assert!(err.to_string().contains("LatchSigningFailed"), "{err:?}");
-            assert!(p.recover(&store, pin, fresh()).is_err());
-            println!("Other valid fill, bad certificate and interrupted latch refused");
-        } else {
-            let good = check(&fill).unwrap();
-            let record = good.record().unwrap();
-            let mut r = Reservation::unpack(&prior).unwrap();
-            let proof = [
-                good.fill.claim.fill_timestamp.to_be_bytes(),
-                0u64.to_be_bytes(),
-            ]
-            .concat();
-            r.claim(good.fill.payout_account, &proof, &record).unwrap();
-            let mut terminal = vec![0; r.space()];
-            r.pack_with_frontier(&mut terminal, &good.frontier).unwrap();
-            let winner = p.settle(&store, pin, fresh(), 15, &fill, &key(4)).unwrap();
-            println!("decision {}", hex(&winner));
-            save(&root.join(phase), &winner);
-            assert_eq!(p.recover(&store, pin, fresh()).unwrap().terminal, terminal);
-        }
+        let other = Confirmed::decode(&get("other.receipt")).unwrap();
+        assert!(check(&other).is_err());
+        let err = p
+            .settle(&store, pin, fresh(), 15, &other, &key(4))
+            .unwrap_err();
+        assert!(err.to_string().contains("another order"), "{err:?}");
+        let mut bad = Confirmed::decode(&get("actual.receipt")).unwrap();
+        bad.proof.certificate[0] ^= 1;
+        assert!(p.settle(&store, pin, fresh(), 15, &bad, &key(4)).is_err());
+        let mut unauthorized = Confirmed::decode(&get("actual.receipt")).unwrap();
+        unauthorized.bank_receipt[0] ^= 1;
+        assert!(p
+            .settle(&store, pin, fresh(), 15, &unauthorized, &key(4))
+            .unwrap_err()
+            .to_string()
+            .contains("unconfirmed origin credit"));
+        let err = p
+            .settle(&store, pin, fresh(), 15, &fill, &Interrupt(key(4)))
+            .unwrap_err();
+        assert!(err.to_string().contains("LatchSigningFailed"), "{err:?}");
+        assert!(p.recover(&store, pin, fresh()).is_err());
+        println!("Other valid fill, bad certificate and interrupted latch refused");
         return;
     }
-    let out = p.recover(&store, pin, fresh()).unwrap();
-    assert_eq!((out.original.soon_id, out.callback.soon_id), (1, 2));
-    assert_eq!(out.original.request_port_commit48, t.drglink_bus_commit48);
-    assert_eq!((out.paid, out.receipt.eternal_burned), (500, 1));
-    assert_eq!(out.payout.as_slice(), get("payout"));
-    let terminal = watch
-        .resume(lane.genesis, address, program, &out.terminal, Some(&prior))
-        .unwrap();
-    assert!(watch
-        .resume(lane.genesis, address, program, &prior, Some(&out.terminal))
-        .is_none());
-    let note = terminal.destination_opening().unwrap();
-    assert_eq!(note.root, out.destination_root);
-    assert_eq!((note.note.amount, note.index), (100, 5));
-    assert_eq!(phase, "recover");
-    assert_ne!(note.note.owner_root, owner(78));
-    assert_eq!(note.note.owner_root, owner(77));
-    let nf = pool5_nullifier(
-        &[77; 32],
-        &note.note.commitment(),
-        u64::from(note.index),
-        &t.target_chain_scope,
-    );
-    assert_ne!(nf, [0; 32]);
-    save(&root.join("recovered"), &out.terminal);
-    println!(
-        "Cold receipt, {} B terminal, {} wei at {}, {} lamports paid",
-        out.terminal.len(),
-        note.note.amount,
-        note.index,
-        out.paid
-    );
+    panic!("unknown phase {phase}")
 }
 fn policy(root: &Path) -> Policy {
     let get = |name: &str| fs::read(root.join(name)).unwrap();
@@ -324,7 +439,7 @@ fn policy(root: &Path) -> Policy {
     let order = SolanaOpenOrder { salt: [11; 32] };
     let p = Policy {
         kernel: [13; 32],
-        lair_id: 42,
+        lair_id: u64::from_le_bytes(keccak256(&get("maker"))[..8].try_into().unwrap()),
         lane,
         order,
         code_hash: keccak256(&fs::read("dreggference/evm/artifacts/DreggFiVault.bin").unwrap()),
@@ -401,7 +516,13 @@ fn cold_continuation() {
         std::process::exit(42)
     }
     let root = Path::new(&std::env::var_os("DWW_PERSONAL_RUN").unwrap()).to_owned();
-    let root = root.as_path();
+    exercise(&root, false);
+    let refund = root.join("refund");
+    fs::create_dir(&refund).unwrap();
+    exercise(&refund, true);
+}
+
+fn exercise(root: &Path, refund_only: bool) {
     let run = |phase: &str| {
         assert_eq!(
             child(root, phase).wait().unwrap().code(),
@@ -411,15 +532,21 @@ fn cold_continuation() {
     };
     let get = |name: &str| fs::read(root.join(name)).unwrap();
     let maker = Keypair::new();
-    let solver = Keypair::new();
     let payer = Keypair::new();
     save(&root.join("maker"), maker.pubkey().as_ref());
-    save(&root.join("payout"), solver.pubkey().as_ref());
     run("enroll");
     run("prepare");
     let p = policy(root);
     let approved = get("actual.approved");
-    let (t, expected) = p.opening(home(&p), &approved).unwrap();
+    let store = root.join("authority");
+    let (t, expected) = p.reserve_callback(&store, home(&p), &approved).unwrap();
+    assert_eq!(
+        p.reserve_callback(&store, home(&p), &approved).unwrap().1,
+        expected
+    );
+    let alternate = get("other.approved");
+    assert!(p.opening(home(&p), &alternate).is_ok());
+    assert!(p.reserve_callback(&store, home(&p), &alternate).is_err());
     assert_eq!(
         origin::order_bytes(&p.lane, &p.order, &t).as_slice(),
         get("actual.order")
@@ -443,7 +570,7 @@ fn cold_continuation() {
         .unwrap();
     vm.add_program_from_file(adapter, std::env::var_os("DREGG_FILL_ADAPTER_SO").unwrap())
         .unwrap();
-    for who in [&maker, &payer, &solver] {
+    for who in [&maker, &payer] {
         vm.airdrop(&who.pubkey(), 100_000_000).unwrap();
     }
     let clock = |vm: &mut LiteSVM, t: u64| {
@@ -466,13 +593,17 @@ fn cold_continuation() {
     assert_eq!(open.owner, program);
     assert_eq!(
         open.lamports,
-        vm.minimum_balance_for_rent_exemption(open.data.len()) + 500
+        vm.minimum_balance_for_rent_exemption(open.data.len()) + PRINCIPAL
     );
     assert_eq!(
         vm.get_balance(&maker.pubkey()).unwrap() + cost + open.lamports,
         100_000_000
     );
     let retry = send(&mut vm, &[reserve], &[&maker], false);
+    println!(
+        "Reserve fee {cost}, refused retry fee {retry}, opening rent {}",
+        open.lamports - PRINCIPAL
+    );
     assert_eq!(
         vm.get_balance(&maker.pubkey()).unwrap() + cost + retry + open.lamports,
         100_000_000
@@ -482,8 +613,11 @@ fn cold_continuation() {
     save(&root.join("prior"), &open.data);
     run("fund");
     run("pending");
-    let store = root.join("authority");
+    // A previously unknown replacement solver starts with zero lamports.
+    let solver = Keypair::new();
+    assert!(vm.get_account(&solver.pubkey()).is_none());
     let pin = p.find(&store, home(&p), &approved).unwrap();
+    save(&root.join("guard"), &[pin.funding, pin.admission].concat());
     for name in ["actual", "other"] {
         assert!(Command::new("python3")
             .arg("dreggference/scripts/solana_fill_evidence.py")
@@ -497,6 +631,8 @@ fn cold_continuation() {
             .unwrap()
             .success());
     }
+    run("plan");
+    assert!(p.recover(&store, pin, home(&p)).is_err());
     clock(&mut vm, t.expiry_timestamp + 86400);
     let raw = get("actual/pin.bin");
     let cp = Checkpoint::decode(&raw).unwrap();
@@ -538,19 +674,102 @@ fn cold_continuation() {
             |n| vm.minimum_balance_for_rent_exemption(n),
         )
         .unwrap();
+    // One fork has an independently verified empty target after expiry.
+    // No keys of the departed maker or controller are used for the refund.
+    if refund_only {
+        let mut alternate = vm;
+        let mut cp_account = alternate.get_account(&checkpoint).unwrap();
+        let empty_pin = get("actual/empty-pin.bin");
+        cp_account.data[40..].copy_from_slice(&empty_pin);
+        alternate.set_account(checkpoint, cp_account).unwrap();
+        let refund = relay
+            .recover_packets(
+                &state,
+                t.expiry_timestamp + 86400,
+                &p.lane,
+                &p.order,
+                &Checkpoint::decode(&empty_pin).unwrap(),
+                &get("actual/empty.bin"),
+                |n| alternate.minimum_balance_for_rent_exemption(n),
+            )
+            .unwrap();
+        let before_maker = alternate.get_balance(&watch.maker).unwrap();
+        let fees: u64 = refund
+            .iter()
+            .map(|tx| send(&mut alternate, tx, &[&payer, &scratch], true))
+            .sum();
+        println!("{} refund packets, {fees} lamports in fees", refund.len());
+        assert_eq!(
+            alternate.get_balance(&watch.maker),
+            Some(before_maker + PRINCIPAL)
+        );
+        assert_eq!(alternate.get_balance(&solver.pubkey()), None);
+        let refunded = alternate.get_account(&address).unwrap();
+        assert_eq!(refunded.data, get("empty.plan"));
+        save(
+            &root.join("refund-receipt"),
+            &p.acknowledge(pin, &refunded.data, &key(2)).unwrap(),
+        );
+        run("refund");
+        cold_check(root, &p, pin, &refunded.data);
+        // A subsequently offered valid fill cannot supersede the refund.
+        let mut cp = alternate.get_account(&checkpoint).unwrap();
+        cp.data[40..].copy_from_slice(&raw);
+        alternate.set_account(checkpoint, cp).unwrap();
+        for tx in &packets[..packets.len() - 1] {
+            send(&mut alternate, tx, &[&payer, &scratch], true);
+        }
+        send(
+            &mut alternate,
+            packets.last().unwrap(),
+            &[&payer, &scratch],
+            false,
+        );
+        assert_eq!(alternate.get_account(&address).unwrap(), refunded);
+        assert_eq!(alternate.get_balance(&solver.pubkey()), None);
+        return;
+    }
     let (finish, uploads) = packets.split_last().unwrap();
+    let mut claim_fee = 0;
     for ix in uploads {
-        send(&mut vm, ix, &[&payer, &scratch], true);
+        claim_fee += send(&mut vm, ix, &[&payer, &scratch], true);
     }
     let before = vm.get_account(&scratch.pubkey());
-    let mut failed = finish.clone();
-    failed.push(transfer(&payer.pubkey(), &solver.pubkey(), u64::MAX));
-    send(&mut vm, &failed, &[&payer, &scratch], false);
+    let mut substituted = finish.clone();
+    let claim = substituted
+        .iter_mut()
+        .find(|ix| ix.program_id == program)
+        .unwrap();
+    assert_eq!(claim.accounts[1].pubkey, solver.pubkey());
+    let mut other = solver.pubkey().to_bytes();
+    other[0] ^= 1;
+    claim.accounts[1].pubkey = Address::from(other);
+    send(&mut vm, &substituted, &[&payer, &scratch], false);
     assert_eq!(vm.get_account(&scratch.pubkey()), before);
     assert_eq!(vm.get_account(&address).unwrap(), open);
-    assert_eq!(vm.get_balance(&solver.pubkey()), Some(100_000_000));
-    send(&mut vm, finish, &[&payer, &scratch], true);
+    assert!(vm.get_account(&Address::from(other)).is_none());
+    let mut failed = finish.clone();
+    failed.push(transfer(&payer.pubkey(), &solver.pubkey(), u64::MAX));
+    vm.expire_blockhash();
+    let tx = build_zk_tx_v1(
+        &failed,
+        &payer.pubkey(),
+        &[&payer, &scratch],
+        vm.latest_blockhash(),
+        Some(1_400_000),
+    )
+    .unwrap();
+    let error = vm.send_transaction(tx).unwrap_err().err;
+    assert!(
+        format!("{error:?}").starts_with(&format!("InstructionError({},", failed.len() - 1)),
+        "{error:?}"
+    );
+    assert_eq!(vm.get_account(&scratch.pubkey()), before);
+    assert_eq!(vm.get_account(&address).unwrap(), open);
+    assert_eq!(vm.get_balance(&solver.pubkey()), None);
+    claim_fee += send(&mut vm, finish, &[&payer, &scratch], true);
     let terminal = vm.get_account(&address).unwrap();
+    assert_eq!(terminal.data, get("actual.plan"));
     let live = watch
         .resume(
             watch.genesis,
@@ -561,36 +780,35 @@ fn cold_continuation() {
         )
         .unwrap();
     assert_eq!(live.destination_opening().unwrap().index, 5);
-    assert_eq!(vm.get_balance(&solver.pubkey()), Some(100_000_500));
+    assert!(watch
+        .resume(
+            watch.genesis,
+            address,
+            program,
+            &open.data,
+            Some(&terminal.data)
+        )
+        .is_none());
+    assert_eq!(vm.get_balance(&solver.pubkey()), Some(PRINCIPAL));
+    // Recreate even the successfully closed scratch and resubmit the whole proof.
+    for upload in uploads {
+        send(&mut vm, upload, &[&payer, &scratch], true);
+    }
     send(&mut vm, finish, &[&payer, &scratch], false);
     assert_eq!(vm.get_account(&address).unwrap(), terminal);
-    assert_eq!(vm.get_balance(&solver.pubkey()), Some(100_000_500));
+    assert_eq!(vm.get_balance(&solver.pubkey()), Some(PRINCIPAL));
     save(
         &root.join("bank-receipt"),
         &p.acknowledge(pin, &terminal.data, &key(2)).unwrap(),
     );
     run("certify");
     run("controls");
-    let mut first = child(root, "settle-a");
-    run("settle-b");
-    assert_eq!(first.wait().unwrap().code(), Some(42));
-    assert_eq!(get("settle-a"), get("settle-b"));
-    let offline = root.join("offline");
-    fs::create_dir(&offline).unwrap();
-    for name in [
-        "actual",
-        "other",
-        "actual.receipt",
-        "other.receipt",
-        "bank-receipt",
-    ] {
-        fs::rename(root.join(name), offline.join(name)).unwrap();
-    }
-    run("recover");
-    assert_eq!(get("recovered"), terminal.data);
+    cold_check(root, &p, pin, &terminal.data);
+    let receipt = p.recover(&store, pin, home(&p)).unwrap();
+    assert_eq!(receipt.confirmed.account, solver.pubkey().to_bytes());
     let recipient = Keypair::new().pubkey();
-    vm.airdrop(&recipient, 10_000_000).unwrap();
-    let onward = transfer(&solver.pubkey(), &recipient, 500);
+    assert!(vm.get_account(&recipient).is_none());
+    let onward = transfer(&solver.pubkey(), &recipient, receipt.confirmed.amount);
     let mut tx = build_zk_tx_v1(
         &[onward],
         &payer.pubkey(),
@@ -602,18 +820,66 @@ fn cold_continuation() {
     let signed = tx.clone();
     tx.signatures[1] = Default::default();
     assert!(vm.send_transaction(tx).is_err());
-    assert_eq!(vm.get_balance(&recipient), Some(10_000_000));
-    vm.send_transaction(signed.clone()).unwrap();
+    assert_eq!(vm.get_balance(&recipient), None);
+    let onward_fee = vm.send_transaction(signed.clone()).unwrap().fee;
+    println!(
+        "Successful claim fees {claim_fee}, extra rent {}, onward fee {onward_fee}",
+        terminal.lamports + PRINCIPAL - open.lamports
+    );
     assert!(vm.send_transaction(signed).is_err());
-    assert_eq!(vm.get_balance(&solver.pubkey()), Some(100_000_000));
-    assert_eq!(vm.get_balance(&recipient), Some(10_000_500));
+    assert_eq!(vm.get_balance(&solver.pubkey()), None);
+    assert_eq!(vm.get_balance(&recipient), Some(PRINCIPAL));
     let bytes: u64 = fs::read_dir(&store)
         .unwrap()
         .map(|f| f.unwrap().metadata().unwrap().len())
         .sum();
     println!(
-        "{} claim packets, {} B durable archive, 500 paid once and transferred onward",
+        "{} claim packets, {} B durable archive, {PRINCIPAL} paid once and transferred onward",
         packets.len(),
         bytes
     );
+}
+
+fn cold_check(root: &Path, p: &Policy, pin: Pin, terminal: &[u8]) {
+    let store = root.join("authority");
+    let get = |name: &str| fs::read(root.join(name)).unwrap();
+    // Both contenders have lost every request, proof and bank response.
+    let offline = root.join("offline");
+    fs::create_dir(&offline).unwrap();
+    for entry in fs::read_dir(root).unwrap() {
+        let f = entry.unwrap();
+        let n = f.file_name();
+        if !matches!(
+            n.to_str().unwrap(),
+            "authority" | "maker" | "key1" | "key2" | "key3" | "key4" | "guard" | "offline"
+        ) {
+            fs::rename(f.path(), offline.join(n)).unwrap();
+        }
+    }
+    let mut first = child(root, "settle-a");
+    assert_eq!(child(root, "settle-b").wait().unwrap().code(), Some(42));
+    assert_eq!(first.wait().unwrap().code(), Some(42));
+    assert_eq!(get("settle-a"), get("settle-b"));
+    assert_eq!(get("settle-a.compare"), get("settle-b.compare"));
+    let winner = store.join(hex(&get("settle-a")));
+    let backup = offline.join("winner");
+    fs::rename(&winner, &backup).unwrap();
+    assert!(p.recover(&store, pin, home(p)).is_err());
+    assert!(p.resume(&store, pin, home(p), &key(4)).is_err());
+    fs::rename(backup, &winner).unwrap();
+    let snapshot = || {
+        let mut files: Vec<_> = fs::read_dir(&store)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                (e.file_name(), fs::read(e.path()).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    };
+    let sealed = snapshot();
+    assert_eq!(child(root, "recover").wait().unwrap().code(), Some(42));
+    assert_eq!(get("recovered"), terminal);
+    assert_eq!(sealed, snapshot());
 }

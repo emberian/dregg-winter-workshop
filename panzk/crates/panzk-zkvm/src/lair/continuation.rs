@@ -21,6 +21,7 @@ use dreggference_wire::solana_fill::{
 use dsig_field::keccak::keccak256;
 use std::path::Path;
 mod archive;
+mod decision;
 
 type Id = [u8; 32];
 type Key = [u8; MLDSA44_PK_LEN];
@@ -86,26 +87,37 @@ struct Pending {
     origin: [u8; 48],
 }
 
-pub struct Fill {
+/// A checkpoint can authorize a proposed bank action, never a local payout.
+pub struct Evidence {
+    pub absence: bool,
     pub checkpoint: [u8; 92],
     pub witness: Vec<u8>,
     pub certificate: Signature,
+}
+
+pub struct Confirmed {
+    pub proof: Evidence,
     pub bank_receipt: Signature,
+}
+
+/// Predicted account image for comparison with a fresh authoritative read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub terminal: Vec<u8>,
+    pub destination_root: Option<Id>,
+    pub account: Id,
+    pub amount: u64,
+    pub callback: AsyncPowercallHandle,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
     pub intent: Id,
     pub original: AsyncPowercallHandle,
-    pub callback: AsyncPowercallHandle,
     pub response: [u8; 48],
     pub receipt: AnchorcallReceipt,
-    pub terminal: Vec<u8>,
-    pub destination_root: Id,
     pub latch_head: Digest50,
-    pub payout: Id,
-    /// Historical SOL paid by the external bank. No local credit.
-    pub paid: u64,
+    pub confirmed: Plan,
 }
 
 struct Session<A: CallAuthenticator, F: FloorChecker> {
@@ -166,11 +178,21 @@ impl Policy {
         funded_at: u64,
     ) -> Result<Session<A, F>> {
         require(
-            home.lair_id == self.lair_id && home.latch.next_seq() == 0,
+            home.lair_id == self.lair_id
+                && home.latch.lair_id() == self.lair_id
+                && home.latch.next_seq() == 0
+                && home.vat.vat_id == self.lair_id
+                && home.vat.mldsa44_pk == self.executor
+                && home.latch.head()
+                    == digest50(
+                        b"lair.genesis.v1",
+                        &[&words_bytes(&[self.lair_id, home.vat.principal])],
+                    ),
             "dedicated Lair",
         )?;
         let mut portal = self.portal()?;
-        let request = self.request(terms)?;
+        let mut request = self.request(terms)?;
+        request.payload.extend(home.latch.head());
         let handle = portal
             .powercall_send_async(request.clone())
             .map_err(WireError::nested)?;
@@ -224,7 +246,8 @@ impl Policy {
             digest50(b"LSOLEVM1/book", &[&self.kernel]),
             vec![],
             era,
-            handle.expiry_era,
+            // SoonTable includes its last era. The portal excludes it.
+            handle.expiry_era - 1,
             self.salt,
         )
         .map_err(WireError::nested)
@@ -283,7 +306,30 @@ impl Policy {
         Ok((s.pending.terms, bytes))
     }
 
-    /// Authenticated bank opening. A retry can recover without the bank key.
+    /// Reserve this dedicated Lair slot before the maker submits its bank
+    /// transaction. A second correctly signed order is still a different job.
+    /// A slot with an uncertain payment stays assigned.
+    pub fn reserve_callback<A: CallAuthenticator, F: FloorChecker>(
+        &self,
+        dir: &Path,
+        home: Lair<A, F>,
+        approved: &[u8],
+    ) -> Result<(Terms, Vec<u8>)> {
+        let opening = self.opening(home, approved)?;
+        let (guard, slot) = self.latch_domain()?;
+        archive::commit(&guard, dir, hash(OWNER, &[&slot]), approved)?;
+        Ok(opening)
+    }
+
+    fn original(&self, dir: &Path) -> Result<(Id, Vec<u8>)> {
+        let (guard, slot) = self.latch_domain()?;
+        let id = archive::head(&guard, dir, hash(OWNER, &[&slot]))?
+            .ok_or(WireError::Invalid("no reserved callback"))?;
+        Ok((id, archive::read(dir, id)?))
+    }
+
+    /// Authenticate the exact bank opening only after checking the
+    /// deployment, PDA and locked amount on the authoritative bank.
     pub fn fund<A: CallAuthenticator, F: FloorChecker>(
         &self,
         dir: &Path,
@@ -292,34 +338,26 @@ impl Policy {
         account: &[u8],
         bank: &dyn WormholeSigner,
     ) -> Result<Pin> {
-        let s = self.check(home, approved)?;
-        let mut bytes = vec![0; s.reservation.space()];
-        s.reservation
-            .pack(&mut bytes)
-            .ok_or(WireError::Invalid("opening"))?;
-        require(bytes == account, "wrong bank opening")?;
-        let funding = slot(&s.pending.terms);
-        let file = std::fs::File::open(dir).map_err(WireError::nested)?;
-        file.lock().map_err(WireError::nested)?;
-        if let Some(admission) = archive::head(&s.portal, dir, funding)? {
-            return self.lookup(dir, approved, Pin { funding, admission });
+        let (id, original) = self.original(dir)?;
+        require(original == approved, "another order owns this slot")?;
+        let (terms, expected) = self.opening(home, approved)?;
+        require(expected == account, "wrong bank opening")?;
+        let portal = self.portal()?;
+        let funding = slot(&terms);
+        if let Some(admission) = archive::head(&portal, dir, funding)? {
+            return self.lookup(dir, id, Pin { funding, admission });
         }
-        let funded = sign(bank, &self.bank, FUND, &hash(FUND, &[approved]))?;
-        let admission = archive::commit(&s.portal, dir, funding, &[approved, &funded].concat())?;
+        let funded = sign(bank, &self.bank, FUND, &id)?;
+        let admission = archive::commit(&portal, dir, funding, &[id.as_slice(), &funded].concat())?;
         Ok(Pin { funding, admission })
     }
 
-    fn lookup(&self, dir: &Path, approved: &[u8], pin: Pin) -> Result<Pin> {
+    fn lookup(&self, dir: &Path, id: Id, pin: Pin) -> Result<Pin> {
         let bytes = archive::read(dir, pin.admission)?;
         require(
-            bytes.starts_with(approved)
-                && bytes.len() == approved.len() + MLDSA44_SIG_LEN
-                && mldsa44_verify(
-                    &self.bank,
-                    &hash(FUND, &[approved]),
-                    FUND,
-                    &bytes[approved.len()..],
-                ),
+            bytes.len() == 32 + MLDSA44_SIG_LEN
+                && bytes[..32] == id
+                && mldsa44_verify(&self.bank, &id, FUND, &bytes[32..]),
             "different funded request",
         )?;
         Ok(pin)
@@ -331,11 +369,13 @@ impl Policy {
         home: Lair<A, F>,
         approved: &[u8],
     ) -> Result<Pin> {
+        let (id, original) = self.original(dir)?;
+        require(original == approved, "different approved request")?;
         let s = self.check(home, approved)?;
         let funding = slot(&s.pending.terms);
         let admission = archive::head(&s.portal, dir, funding)?
             .ok_or(WireError::Invalid("no funding decision"))?;
-        self.lookup(dir, approved, Pin { funding, admission })
+        self.lookup(dir, id, Pin { funding, admission })
     }
 
     fn load<A: CallAuthenticator, F: FloorChecker>(
@@ -344,18 +384,11 @@ impl Policy {
         pin: Pin,
         home: Lair<A, F>,
     ) -> Result<Session<A, F>> {
-        let bytes = archive::read(dir, pin.admission)?;
-        let (approved, sig) = bytes.split_at(
-            bytes
-                .len()
-                .checked_sub(MLDSA44_SIG_LEN)
-                .ok_or(WireError::Truncated)?,
-        );
-        let s = self.check(home, approved)?;
-        let terms = s.pending.terms;
+        let (id, approved) = self.original(dir)?;
+        self.lookup(dir, id, pin)?;
+        let s = self.check(home, &approved)?;
         require(
-            mldsa44_verify(&self.bank, &hash(FUND, &[approved]), FUND, sig)
-                && slot(&terms) == pin.funding
+            slot(&s.pending.terms) == pin.funding
                 && archive::head(&s.portal, dir, pin.funding)? == Some(pin.admission),
             "funding guard",
         )?;
@@ -436,7 +469,11 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
         }
         // A callback timeout is unrelated to the chain's refund decision.
         require(
-            refunds.iter().all(|r| r.refunded_amount == 0),
+            self.home
+                .soons
+                .get(old.soon_id)
+                .is_some_and(|r| r.is_broken())
+                && refunds.iter().all(|r| r.refunded_amount == 0),
             "unexpected local refund",
         )?;
         let mut q = self.pending.request.clone();
@@ -453,14 +490,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
         Ok(new)
     }
 
-    fn apply(
-        &mut self,
-        p: &Policy,
-        pin: Pin,
-        era: u64,
-        fill: &Fill,
-        signer: &dyn WormholeSigner,
-    ) -> Result<(Outcome, Signature, Signature)> {
+    fn plan(&mut self, p: &Policy, pin: Pin, era: u64, fill: &Evidence) -> Result<Plan> {
         let t = self.pending.terms;
         let checkpoint =
             Checkpoint::decode(&fill.checkpoint).ok_or(WireError::Invalid("checkpoint"))?;
@@ -476,6 +506,36 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
                 ),
             "checkpoint authority",
         )?;
+        let active = self.reattach(p, pin, era)?;
+        if fill.absence {
+            let empty =
+                evidence::verify_empty(&checkpoint, &fill.witness).map_err(WireError::nested)?;
+            require(
+                empty.order[220..] == t.encode() && empty.order[156..188] == p.lane.spine_scope,
+                "absence for another order",
+            )?;
+            let observation = [
+                dreggference_wire::solana_fill::origin::ABSENCE_TAG.as_slice(),
+                &p.lane.spine_scope,
+                &empty.intent_id,
+                &empty.checkpoint,
+            ]
+            .concat();
+            self.reservation
+                .refund(empty.timestamp, p.maker, Some(&observation))
+                .ok_or(WireError::Invalid("native refund"))?;
+            let mut terminal = vec![0; self.reservation.space()];
+            self.reservation
+                .pack(&mut terminal)
+                .ok_or(WireError::Invalid("refund image"))?;
+            return Ok(Plan {
+                terminal,
+                destination_root: None,
+                account: p.maker,
+                amount: u64::try_from(t.sell_amount).map_err(WireError::nested)?,
+                callback: active,
+            });
+        }
         let verified = evidence::verify(&checkpoint, &fill.witness).map_err(WireError::nested)?;
         // The target authenticates scopes and nonce. The Spine is a local
         // routing choice and must be compared independently as well.
@@ -484,7 +544,6 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
                 && verified.fill.claim.spine_scope == p.lane.spine_scope,
             "valid fill for another order",
         )?;
-        let active = self.reattach(p, pin, era)?;
         let record = verified
             .record()
             .ok_or(WireError::Invalid("strict claim"))?;
@@ -520,26 +579,44 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
         self.reservation
             .pack_with_frontier(&mut terminal, &verified.frontier)
             .ok_or(WireError::Invalid("terminal frontier"))?;
+        Ok(Plan {
+            terminal,
+            destination_root: Some(verified.committed_root),
+            account: payout.account,
+            amount: payout.amount,
+            callback: active,
+        })
+    }
+
+    fn apply(
+        &mut self,
+        p: &Policy,
+        pin: Pin,
+        era: u64,
+        confirmed: &Confirmed,
+        signer: &dyn WormholeSigner,
+    ) -> Result<(Outcome, Signature, Signature)> {
+        let plan = self.plan(p, pin, era, &confirmed.proof)?;
         require(
             mldsa44_verify(
                 &p.bank,
-                &hash(PAID, &[&pin.admission, &terminal]),
+                &hash(PAID, &[&pin.admission, &plan.terminal]),
                 PAID,
-                &fill.bank_receipt,
+                &confirmed.bank_receipt,
             ),
             "unconfirmed origin credit",
         )?;
-        let amount = u128::from(payout.amount);
+        let t = self.pending.terms;
+        let active = plan.callback;
         let result = hash(
             b"LSOLEVM1/result",
             &[
                 &pin.admission,
                 &t.intent_id(),
-                &checkpoint.block_hash,
-                &verified.committed_root,
-                &open.leaf_hash(),
+                &confirmed.proof.checkpoint,
+                &plan.terminal,
+                &plan.destination_root.unwrap_or_default(),
                 &active.request_port_commit48,
-                &amount.to_le_bytes(),
             ],
         );
         let words = std::array::from_fn(|i| {
@@ -559,7 +636,11 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
                 &[],
                 &MembraneRegistry::new(),
                 era,
-                super::interchain::SETTLED_TO_SOLVER,
+                if confirmed.proof.absence {
+                    super::interchain::REFUNDED_TO_MAKER
+                } else {
+                    super::interchain::SETTLED_TO_SOLVER
+                },
                 words,
                 None,
                 &SoonResolutionWitness {
@@ -597,7 +678,7 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
             emit_commits: AnchorcallEmitCommits {
                 commitments: vec![digest50(
                     b"LSOLEVM1/credit",
-                    &[&result, &payout.account, &response],
+                    &[&result, &plan.account, &response],
                 )],
                 da_payload_root: result,
             },
@@ -624,20 +705,16 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
             .map_err(WireError::nested)?;
         require(latch.verify(&p.executor), "latch signature")?;
         let out = Outcome {
-            terminal,
-            destination_root: verified.committed_root,
+            confirmed: plan,
             intent: t.intent_id(),
             original: self.pending.handle,
-            callback: active,
             response,
             receipt,
             latch_head: latch.next_head,
-            payout: payout.account,
-            paid: payout.amount,
         };
         require(
             self.portal.has_ptlc_signal(&result)
-                && self.portal.caller_balance(&payout.account, NATIVE) == 0,
+                && self.portal.caller_balance(&out.confirmed.account, NATIVE) == 0,
             "observation must not mint",
         )?;
         Ok((out, auth, latch.signature))
@@ -645,59 +722,22 @@ impl<A: CallAuthenticator, F: FloorChecker> Session<A, F> {
 }
 
 impl Policy {
-    /// Only the first validated controller can publish. The lock serializes
-    /// local signing. The portal decision is authoritative across restarts.
-    pub fn settle<A: CallAuthenticator, F: FloorChecker>(
+    /// Dry run on a reconstructed Lair. A predicted terminal image
+    /// is not evidence that the account was paid.
+    pub fn plan<A: CallAuthenticator, F: FloorChecker>(
         &self,
         dir: &Path,
         pin: Pin,
         home: Lair<A, F>,
         era: u64,
-        fill: &Fill,
-        executor: &dyn WormholeSigner,
-    ) -> Result<Id> {
+        evidence: &Evidence,
+    ) -> Result<Plan> {
         let mut s = self.load(dir, pin, home)?;
-        let file = std::fs::File::open(dir).map_err(WireError::nested)?;
-        file.lock().map_err(WireError::nested)?;
-        if let Some(winner) = archive::head(&s.portal, dir, pin.admission)? {
-            let bytes = archive::read(dir, winner)?;
-            let mut r = WireReader::new(&bytes)?;
-            require(
-                r.blob(56000)? == fill.encode()?,
-                "different terminal observation",
-            )?;
-            return Ok(winner);
-        }
-        let (_, frame, latch) = s.apply(self, pin, era, fill, executor)?;
-        let mut w = WireWriter::new();
-        w.blob(&fill.encode()?);
-        w.u64(era);
-        w.raw(&frame);
-        w.raw(&latch);
-        archive::commit(&s.portal, dir, pin.admission, &w.finish())
-    }
-
-    /// Read the terminal receipt without signing authority.
-    pub fn recover<A: CallAuthenticator, F: FloorChecker>(
-        &self,
-        dir: &Path,
-        pin: Pin,
-        home: Lair<A, F>,
-    ) -> Result<Outcome> {
-        let mut s = self.load(dir, pin, home)?;
-        let id = archive::head(&s.portal, dir, pin.admission)?
-            .ok_or(WireError::Invalid("still pending"))?;
-        let bytes = archive::read(dir, id)?;
-        let mut r = WireReader::new(&bytes)?;
-        let fill = Fill::decode(r.blob(56000)?)?;
-        let era = r.u64()?;
-        let signer = Saved {
-            key: &self.executor,
-            frame: r.arr()?,
-            latch: r.arr()?,
-        };
-        r.end()?;
-        let (out, _, _) = s.apply(self, pin, era, &fill, &signer)?;
-        Ok(out)
+        require(
+            archive::head(&s.portal, dir, pin.admission)?.is_none()
+                && self.draft(dir, pin)?.is_none(),
+            "already resolved",
+        )?;
+        s.plan(self, pin, era, evidence)
     }
 }

@@ -31,19 +31,22 @@ pub(super) fn read(dir: &Path, id: Id) -> Result<Vec<u8>> {
 }
 
 pub(super) fn commit(portal: &AnchorPortalHost, dir: &Path, key: Id, bytes: &[u8]) -> Result<Id> {
+    require(bytes.len() <= 65536, "archive size")?;
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let id = address(bytes);
     let path = dir.join(name(id));
-    let tmp = dir.join(format!(
-        ".order-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .map_err(WireError::nested)?;
+    let (tmp, mut file) = loop {
+        let tmp = dir.join(format!(
+            ".order-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(WireError::nested(e)),
+        }
+    };
     let staged = file
         .write_all(bytes)
         .and_then(|_| file.sync_all())
@@ -95,23 +98,27 @@ impl Pending {
     }
 }
 
-impl Fill {
+impl Confirmed {
     pub fn encode(&self) -> Result<Vec<u8>> {
-        require(self.witness.len() <= 50000, "execution evidence size")?;
+        require(self.proof.witness.len() <= 50000, "execution evidence size")?;
         let mut w = WireWriter::new();
-        w.raw(&self.checkpoint);
-        w.raw(&self.certificate);
+        w.flag(self.proof.absence);
+        w.raw(&self.proof.checkpoint);
+        w.raw(&self.proof.certificate);
+        w.blob(&self.proof.witness);
         w.raw(&self.bank_receipt);
-        w.blob(&self.witness);
         Ok(w.finish())
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = WireReader::new(bytes)?;
         let out = Self {
-            checkpoint: r.arr()?,
-            certificate: r.arr()?,
+            proof: Evidence {
+                absence: r.flag()?,
+                checkpoint: r.arr()?,
+                certificate: r.arr()?,
+                witness: r.blob(50000)?.to_vec(),
+            },
             bank_receipt: r.arr()?,
-            witness: r.blob(50000)?.to_vec(),
         };
         r.end()?;
         Ok(out)

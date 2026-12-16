@@ -2,51 +2,91 @@
 
 Experiment A · 15 December 2026 · persvati · private LiteSVM and Osaka Anvil
 
-**Decision.** Keep one source of spendable SOL. The strict origin program
-pays the account named in the verified fill. The Lair burns the observation
-right, emits a commitment and records a signal. Both local callback amounts
-are zero. The earlier reference-only experiment debited a local reserve
-and paid a local caller. Installing that alongside the bank would create
-another balance for the same work.
+**Keep one source of spendable SOL.** The strict origin program pays the
+account named in the verified fill, or refunds the maker on verified
+absence. The Lair consumes an observation right, emits a commitment and
+records a signal. Both local callback amounts are zero. The first
+reference experiment debited a local reserve and paid a local caller.
+That would duplicate an external payment. The integrated path removed it.
 
 [Host](../../panzk/crates/panzk-zkvm/src/lair/continuation.rs) ·
+[Decisions](../../panzk/crates/panzk-zkvm/src/lair/continuation/decision.rs) ·
 [Process and bank test](../../dreggference/crates/dreggference-sdk/tests/personal_continuation.rs) ·
 [Runner](../../scripts/check-personal-continuation)
 
-## What survived
+## What a returning person can use
 
-1. The owner process picks the open solver policy. The request commits
-   to the independent terms with the bus slot zeroed. The portal allocates
-   the actual SoonId. The Lair accepts it and the owner signs the request,
-   original port, wheel root, callback origin and completed 376-byte order.
-   The test stores the 3,736-byte approval before sending the signed reserve.
-2. A separate maker funds a 500-lamport reservation in LiteSVM. Retrying
-   costs a fee but creates no second reservation. The maker exits the flow.
-   A bank reader checks the exact opening. The next process locates the
-   funding decision by origin scope and nullifier without a funding reply.
-3. Two fresh local EVM deployments execute orders for 500 and 501 against
-   the same input. Both witnesses verify against their own checkpoints.
-   Only the original order may resolve this callback. The relay stages
-   the strict proof and the origin claims the winner. A failed transaction
-   leaves escrow, solver balance and upload unchanged.
-4. At local era 15 the original callback has expired at 13. A second
-   observation references the original admission. Two cold controllers
-   converge on one terminal decision. Without the live evidence producer
-   or executor, a reader verifies archived evidence and signatures again.
-   The SDK reopens the 100-wei note at position 5 from the 605-byte
-   terminal account, and rejects a regression to the prior open image.
-   The solver signs an onward transfer of the 500 lamports. A missing
-   signature and repeated transaction fail.
+| Retained information | Right or result |
+|---|---|
+| Original approval and bank read | The SDK can locate the reservation and compare the exact order again. `Policy::find` recovers a lost funding acknowledgement. |
+| Public policy, trusted archive and 64-byte funding pin | A replacement can check a proposed claim or refund with `plan`. A prediction cannot stand in for the terminal bank read. |
+| Same inputs and the executor signer | `resume` can complete the selected outbound message after a signing interruption. This slot belongs to one order. |
+| Same inputs without signing keys, plus an independently retained terminal digest when available | `recover_at` reconstructs the full receipt and terminal account. The SDK checks an earlier account against the new one and recovers the note path at insertion. |
+| Winning solver key | Spend the actual SOL credit. The test starts the solver at zero and transfers its full credit to a fresh recipient, with a separate fee payer. |
+| Recipient spending key | Check ownership of the recovered EVM note and derive its nullifier. Current unspentness and an actual EVM withdrawal remain separate. |
 
-First integrated run used 4,324 bytes of DRGFEV04 fill evidence, two
-signed claim packets and 20,540 bytes in the authority directory. Sizes
-exclude deployment pins, upload scratch, the bank and controller copies.
-The bank remains live while controller processes restart.
+## Experiment
+
+1. The owner signs the independent terms, real callback handle, wheel root,
+   original port, latch genesis and completed 376-byte order. The request
+   projects the terms with the bus slot zeroed before the portal allocates
+   the SoonId. The wrapper reserves the dedicated callback before the
+   maker signs the SOL reserve. A second correctly signed order differing
+   by one lamport cannot take the slot. Corrupting bus byte 47 fails.
+2. The real SBF reservation matches the prediction byte for byte. Retrying
+   charges a transaction fee and leaves the principal untouched. The maker
+   drops out. The solver key is chosen after funding. Two local vaults
+   execute valid orders for 5,000,000 and 5,000,001 lamports. Only the
+   original order passes the SDK and Lair. An altered checkpoint signature
+   and an altered bank acknowledgement both fail.
+3. At local era 12 the Lair reuses SoonId 1. At 13 and 15 it reattaches
+   as SoonId 2 with the original admission as payload. The portal excludes
+   its deadline, while SoonTable includes its last era. The local table
+   therefore ends one era earlier. Neither clock authorizes a chain refund.
+4. The strict destination witness drives the SDK relay, the wire
+   settlement verifier and the native reservation. The local bank checks
+   the adapter and origin programs. A high-byte payout substitution fails.
+   A failing instruction **after** the claim rolls back the payment and
+   upload state. Recreating the upload and submitting again cannot pay
+   twice. The SDK rejects a regression to the open account.
+5. A second independently funded order takes the absence branch. The
+   maker gets the whole principal back without signing again. An absence at
+   expiry, an absence after a fill and a fill after refund all fail. Each
+   test uses a separate private bank and dedicated Lair identity.
+6. Before signing the latch, the host durably selects the exact message
+   digest, era, admission and proof for the executor key, Lair ID and
+   sequence. The test signer produces the signature and loses it. Two
+   fresh executors resume after controller copies of approvals, responses,
+   prior images and witnesses are moved offline. Both return the same
+   terminal decision. A third process compares the complete outcome.
+   The archive stays byte-identical. Missing winner data and a wrong
+   terminal guard fail closed.
+
+## Evidence and costs
+
+With the adapter and SDK at `2355c4a9c`, one unoptimized run took 3.02 s
+after compilation for both orders and controls. The approval was 3,786 B,
+the delayed DRGFEV04 proof 4,356 B, the terminal account 605 B and the
+paid authority directory 24,809 B. Proof sizes vary. The directory excludes
+the bank, deployment configuration, controller copies and temporary uploads.
+The terminal read reconstructed 100 wei at position 5.
+
+| Local SOL operation | Successful packets | Fees, lamports | Rent retained, lamports |
+|---|---:|---:|---:|
+| Reserve | 1 | 5,000 | 3,378,200 |
+| Claim | 2 | 20,000 | 345,440 additional |
+| Onward transfer | 1 | 10,000 | 0 additional |
+| Refund instead of claim | 1 | 10,000 | 0 additional |
+
+The maker pays reserve costs. The relayer pays claim or refund fees and
+frontier growth. The onward transaction has a separate fee payer. The
+refused reserve retry cost another 5,000. The earlier 500-lamport fixture
+was smaller than the fees and relied on an already funded recipient.
 
 ## Reproduce
 
-Use a private tree with the workshop vault artifacts, Anvil and both
-SBF programs. From the workspace root on a workshop host:
+Use a private source and target tree with the workshop vault artifacts and
+Anvil in PATH. Run from the workspace root on a workshop host.
 
 ```sh
 for crate in dreggference-program dreggference-fill-adapter; do
@@ -55,13 +95,22 @@ done
 CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_TEST_OPT_LEVEL=0 swarm-build scripts/check-personal-continuation
 ```
 
-## Trust and limits
+## Review and remaining boundary
 
-The signed checkpoints are local fixture decisions. The test administers
-the adapter checkpoint account, the public keys and a private directory.
-The directory must be common to competing controllers, outside controller
-rollback, and support file locks, hard links and directory sync. No chain
-consensus or cross-chain atomicity is implied. The executor is an ML-DSA-44
-policy signer, not a recursive proof. No selectable proof tier applies to
-these native signature and receipt checks. The destination opening and
-owner-key check do not establish unspentness or an EVM withdrawal.
+GLM and Kimi independently flagged the early local balance, missing refund,
+signing interruption and retained controller data. The checks above exercise
+their replacements. A proposed oversize winner exceeded the sum of the
+actual bounded inputs. The writer now also checks the 64 KiB reader bound.
+A replay runs native verification and private staging again, with no bank
+submission. A separate durable external portal would need its own receipt
+or adoption protocol before replaying irreversible effects there.
+
+The fixture administers checkpoint selection and the bank reader. It
+injects a DRGXCP01 checkpoint into LiteSVM. No consensus or cross-chain
+atomicity is claimed. The bank stays live while clients restart. The
+archive must be shared, trusted against rollback and support hard links
+and directory sync. Copying the authority directory can fork the signing
+service. A signed receipt cannot choose between histories. Independent
+portal publication and finality are still needed across trust domains.
+The executor uses ML-DSA-44, not a recursive proof. No selectable proof
+tier applies to these native signature and receipt checks.
