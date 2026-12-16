@@ -1368,11 +1368,23 @@ fn read_gguf_int_weight<R: Read + Seek>(
     name: &str,
     max_tensor_bytes: &mut usize,
 ) -> Result<GgufMatrix, DsketchError> {
+    read_gguf_matrix(header, r, name, max_tensor_bytes, None)
+}
+
+fn read_gguf_matrix<R: Read + Seek>(
+    header: &GgufHeader,
+    r: &mut R,
+    name: &str,
+    max_tensor_bytes: &mut usize,
+    mut raw_ptq1: Option<&mut Vec<u8>>,
+) -> Result<GgufMatrix, DsketchError> {
     let mut parts = Vec::new();
     let mut part_type = None;
     let mut col_roots: Option<Vec<[u8; 32]>> = Some(Vec::new());
     for part_name in name.split('+') {
-        let tensor = header.find_tensor(part_name).ok_or_else(|| DsketchError::Missing(part_name.to_string()))?;
+        let tensor = header
+            .find_tensor(part_name)
+            .ok_or_else(|| DsketchError::Missing(part_name.to_string()))?;
         if part_type.is_some_and(|ty| ty != tensor.ggml_type) {
             return Err(DsketchError::Format("fused tensor parts use different GGUF types"));
         }
@@ -1381,6 +1393,9 @@ fn read_gguf_int_weight<R: Read + Seek>(
             GGML_TYPE_PTQ1_0 => {
                 let (k, n, raw) = header.read_ptq1_bytes(r, part_name)?;
                 *max_tensor_bytes = (*max_tensor_bytes).max(raw.len());
+                if let Some(bytes) = raw_ptq1.as_mut() {
+                    bytes.extend_from_slice(&raw);
+                }
                 let part_roots = transcode_tensor(&raw, k, n)
                     .ok()
                     .and_then(|(tiles, _)| w_matrix_root_from_ptq1_tiles(&tiles, k, n).ok())
@@ -1410,7 +1425,9 @@ fn read_gguf_int_weight<R: Read + Seek>(
         let refs: Vec<&IntWeight> = parts.iter().collect();
         IntWeight::hstack(name, &refs)
     };
-    let w_mat_root = col_roots.filter(|roots| roots.len() == iw.n).map(|roots| w_matrix_root(&roots));
+    let w_mat_root = col_roots
+        .filter(|roots| roots.len() == iw.n)
+        .map(|roots| w_matrix_root(&roots));
     Ok(GgufMatrix { iw, w_mat_root })
 }
 
@@ -1581,32 +1598,126 @@ pub fn build_dsketch_from_gguf(
     spec: &DsketchBuildSpec,
     entropy: &SeedSource,
 ) -> Result<DsketchBuildReport, DsketchError> {
+    build_dsketch_local(gguf, out, key, spec, entropy, None, false, None)
+}
+
+/// Hardware-assisted variant. The device must be trusted with buyer-only
+/// verification material. It is never the outsourced worker connection.
+#[allow(clippy::too_many_arguments)]
+pub fn build_dsketch_local(
+    gguf: &Path,
+    out: &Path,
+    key: &SketchMacKey,
+    spec: &DsketchBuildSpec,
+    entropy: &SeedSource,
+    mut device: Option<&mut dyn dark_pouw::stream_reinspire::LocalR1Adjoint>,
+    audit: bool,
+    private_memos: Option<&Path>,
+) -> Result<DsketchBuildReport, DsketchError> {
     let mut f = BufReader::new(File::open(gguf)?);
     let header = GgufHeader::read(&mut f)?;
     let mut writer = DsketchWriter::create(out, key, &spec.crs)?;
     let mut report = DsketchBuildReport::default();
-    for (idx, (name, layer)) in spec.tensors.iter().enumerate() {
+    let accelerated = device.is_some();
+    if accelerated && spec.tensors.is_empty() {
+        return Err(DsketchError::Format("cannot audit an empty accelerated plan"));
+    }
+    let mut need_canary = accelerated;
+    let mut load = |idx: usize| -> Result<_, DsketchError> {
+        let start = Instant::now();
+        let mut largest = 0;
+        let mut raw = Vec::new();
+        let m = read_gguf_matrix(
+            &header,
+            &mut f,
+            &spec.tensors[idx].0,
+            &mut largest,
+            private_memos.map(|_| &mut raw),
+        )?;
+        Ok((m, raw, largest, start.elapsed()))
+    };
+    let mut consume = |idx: usize,
+                       (m, raw, largest, read_time): (GgufMatrix, Vec<u8>, usize, std::time::Duration)|
+     -> Result<(), DsketchError> {
         let t0 = Instant::now();
-        let m = read_gguf_int_weight(&header, &mut f, name, &mut report.max_tensor_bytes)?;
-        let binding = gguf_binding(idx, &m);
-        let iw = m.iw;
+        let (name, layer) = &spec.tensors[idx];
+        report.max_tensor_bytes = report.max_tensor_bytes.max(largest);
+        let iw = &m.iw;
+        // Prefer a single-block matrix. A plan of only wide matrices
+        // must still check at least one whole record before publication.
+        let canary = need_canary && (iw.n <= spec.params.n || idx + 1 == spec.tensors.len());
+        need_canary &= !canary;
         let bc = default_packed_block_cols(spec.params.n, iw.k, spec.packed_rows)
             .ok_or(DsketchError::Stream(StreamError::Shape))?;
-        let (srv, mask, sketch) = PackedStreamServerLayer::setup_and_build_sketch_streaming(
+        let (srv, mask, sketch) = PackedStreamServerLayer::setup_with_local_adjoint(
             &spec.params,
             &spec.crs,
             *layer,
-            &iw,
+            iw,
             spec.packed_rows,
             bc,
             entropy,
+            dark_pouw::stream_reinspire::STREAM_SKETCH_TAU,
+            match device {
+                Some(ref mut d) => Some(&mut **d),
+                None => None,
+            },
+            audit || canary,
         )
         .map_err(DsketchError::Stream)?;
         let (k, n_cols) = (iw.k, iw.n);
-        drop(iw);
+        // Setup has already computed the canonical digest of this exact immutable matrix.
+        let binding = WeightBinding {
+            matrix_idx: idx as u32,
+            dim_k: k as u32,
+            dim_n: n_cols as u32,
+            w_digest: srv.public.base.w_digest,
+            w_mat_root: m.w_mat_root,
+            manifest_path: Vec::new(),
+        };
         let rec = PackedSketchRecord::new(srv.public, mask, sketch).map_err(DsketchError::Record)?;
         let bytes = writer.append_packed(name, &rec, binding)?;
-        report.entries.push((name.clone(), k, n_cols, bytes, t0.elapsed().as_secs_f64() * 1e3));
+        if let Some(dir) = private_memos.filter(|_| !raw.is_empty()) {
+            use crate::dpw_packed_gpu::registration::{registration_tag, remember};
+            let digest = &writer.entries.last().expect("appended above").digest;
+            let index = u32::try_from(*layer).map_err(|_| DsketchError::Format("layer beyond manifest"))?;
+            let tag = registration_tag(key, digest, index, k, n_cols, name, &raw);
+            remember(dir, index, tag, &iw.col_scale);
+        }
+        report.entries.push((
+            name.clone(),
+            k,
+            n_cols,
+            bytes,
+            (read_time + t0.elapsed()).as_secs_f64() * 1e3,
+        ));
+        Ok(())
+    };
+    if accelerated {
+        // Overlap decoding and court-root generation with the previous
+        // device contraction. Rendezvous bounds the reader to one ahead.
+        std::thread::scope(|scope| -> Result<(), DsketchError> {
+            let (tx, rx) = std::sync::mpsc::sync_channel(0);
+            let count = spec.tensors.len();
+            scope.spawn(move || {
+                for i in 0..count {
+                    if tx.send(load(i)).is_err() {
+                        break;
+                    }
+                }
+            });
+            for i in 0..count {
+                let m = rx
+                    .recv()
+                    .map_err(|_| DsketchError::Format("preparation reader stopped"))??;
+                consume(i, m)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        for i in 0..spec.tensors.len() {
+            consume(i, load(i)?)?;
+        }
     }
     report.file_bytes = writer.finish()?;
     Ok(report)

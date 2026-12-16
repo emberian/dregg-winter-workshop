@@ -1,0 +1,88 @@
+#!/usr/bin/env python3
+"""Local-only negative controls for private_step prepare-vulkan.
+
+Never point this at a service. It handles the buyer's secret probes.
+The child bridge changes one response without printing or retaining it.
+"""
+import argparse
+import os
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import tempfile
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+def bridge(mode):
+    # Only called by this test with --audit-gate (one complete record).
+    source, sink = sys.stdin.buffer, sys.stdout.buffer
+    with subprocess.Popen([os.environ["LOCAL_ADJOINT_TEST_HELPER"]],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+        hello = child.stdout.read(8)
+        require(hello == b"DRGADJ01", "helper startup")
+        sink.write(hello)
+        sink.flush()
+        header = source.read(32)
+        magic, _, k, n = struct.unpack("<8sQQQ", header)
+        require(magic == hello and (k, n) == (2048, 12288), "gate geometry")
+        # Forward a fixed-size record, never retaining the GGUF or probe buffer.
+        child.stdin.write(header)
+        left = 32 + k*n + n*16
+        while left:
+            chunk = source.read(min(left, 65536))
+            require(chunk, "short input")
+            child.stdin.write(chunk)
+            left -= len(chunk)
+        child.stdin.close()
+        require(child.stdout.read(32) == header, "wrong response")
+        sink.write(header)
+        # Skip the two masks. Flip a bit in the first adjoint residue.
+        sink.write(child.stdout.read(n*16))
+        data = child.stdout.read(1)
+        sink.write(bytes([data[0] ^ int(mode == "alter")]))
+        while chunk := child.stdout.read(65536):
+            sink.write(chunk)
+        sink.flush()
+        require(child.wait() == 0, "helper failed")
+    if mode == "trailing":
+        sink.write(b"!")
+        sink.flush()
+    if mode == "late":
+        raise SystemExit(75)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("helper", type=Path)
+    args = cli.parse_args()
+    env = {key: os.environ[key] for key in
+           ("DREGG_BONSAI_2B_GGUF", "RAYON_NUM_THREADS", "VK_ICD_FILENAMES",
+            "VK_DRIVER_FILES", "XDG_RUNTIME_DIR", "PATH", "HOME", "LD_LIBRARY_PATH")
+           if key in os.environ}
+    env["LOCAL_ADJOINT_TEST_HELPER"] = str(args.helper.resolve(strict=True))
+    with tempfile.TemporaryDirectory() as tmp:
+        cache = Path(tmp)
+        env["PRIVATE_SKETCH_DIR"] = tmp
+        for mode, expected in [("alter", b"Weight"), ("late", b"local helper failed"),
+                               ("trailing", b"trailing local adjoint data"), ("good", b"audit=true")]:
+            env["LOCAL_ADJOINT_TEST_MODE"] = mode
+            p = subprocess.run([os.environ["PRIVATE_BUYER"], "prepare-vulkan",
+                                str(Path(__file__).resolve()), "--audit-gate"],
+                               env=env, capture_output=True, timeout=120)
+            ok = mode == "good"
+            require((p.returncode == 0) == ok and expected in p.stderr, f"unexpected {mode} result")
+            require((cache / "packed").exists() == ok and (cache / "registration-2").exists() == ok,
+                    f"unexpected publication after {mode}")
+            print(f"{mode}: {'published checked record' if ok else 'refused before publication'}", flush=True)
+
+
+if __name__ == "__main__":
+    if "LOCAL_ADJOINT_TEST_MODE" in os.environ:
+        bridge(os.environ["LOCAL_ADJOINT_TEST_MODE"])
+    else:
+        main()

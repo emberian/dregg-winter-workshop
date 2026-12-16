@@ -6161,6 +6161,23 @@ pub struct PackedStreamServerLayer {
     pub public: PackedStreamLayerParams,
 }
 
+/// A trusted buyer-side accelerator. Both input probes and outputs are
+/// private verifier state. Never send them to an inference provider.
+/// The two probe spectra are interleaved by block and slot. Return the
+/// public masks [sign][block][slot], then the transposed contractions
+/// [block][sign][limb][slot][probe] modulo Q_STREAM.
+pub trait LocalR1Adjoint {
+    fn contract(
+        &mut self,
+        params: &StreamParams,
+        seed: &Digest,
+        layer: u64,
+        w: &IntWeight,
+        probes: &[u64],
+        out: &mut [u64],
+    ) -> Result<(), StreamError>;
+}
+
 impl PackedStreamServerLayer {
     fn check_single_upload(&self, upload: &KskUpload) -> bool {
         let p = &self.public.base.params;
@@ -6253,6 +6270,36 @@ impl PackedStreamServerLayer {
         entropy: &SeedSource,
         tau_probes: usize,
     ) -> Result<(Self, StreamMaskPublic, PackedDirectStreamSketch), StreamError> {
+        Self::setup_with_local_adjoint(
+            params,
+            seed,
+            layer,
+            w,
+            packed_rows,
+            block_cols,
+            entropy,
+            tau_probes,
+            None,
+            false,
+        )
+    }
+
+    /// Use a local device for the R1 recurrence only. With audit enabled
+    /// require exact agreement with an independent CPU recurrence on the
+    /// same private probes before publishing any sketch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn setup_with_local_adjoint(
+        params: &StreamParams,
+        seed: &Digest,
+        layer: u64,
+        w: &IntWeight,
+        packed_rows: usize,
+        block_cols: usize,
+        entropy: &SeedSource,
+        tau_probes: usize,
+        device: Option<&mut dyn LocalR1Adjoint>,
+        audit: bool,
+    ) -> Result<(Self, StreamMaskPublic, PackedDirectStreamSketch), StreamError> {
         params.validate()?;
         if packed_rows == 0
             || block_cols == 0
@@ -6265,7 +6312,7 @@ impl PackedStreamServerLayer {
         }
         let env = WeightEnvelope::of([w]);
         // Validate weight window before running the streaming pass.
-        let _ = PackedStreamLayerParams::derive_in_envelope(
+        let mut public = PackedStreamLayerParams::derive_in_envelope(
             params,
             seed,
             layer,
@@ -6280,21 +6327,84 @@ impl PackedStreamServerLayer {
         let rho: Vec<Vec<u64>> = (0..tau_probes)
             .map(|t| packed_rho_live(&rho_seed, params, layer, packed_rows, block_cols, t, total_outputs))
             .collect();
-        let eng = PackedEngine::new(params, seed, layer, w, packed_rows, block_cols);
-        let (mask, c_rows) = eng.stream_packed_blocks_and_adjoint(Some(&rho));
-        let w_digest = weight_digest_i8(&w.w, w.k, w.n);
-        let digest = packed_mask_public_digest(
+        let cpu = || {
+            PackedEngine::new(params, seed, layer, w, packed_rows, block_cols)
+                .stream_packed_blocks_and_adjoint(Some(&rho))
+        };
+        let (mask, c_rows) = if let Some(accel) = device {
+            if *params != StreamReinsPireProfile::Everyday80.params()
+                || packed_rows != 1
+                || block_cols != params.n
+                || tau_probes != 2
+                || w.n > 16 * params.n
+            {
+                return Err(StreamError::Params);
+            }
+            let (n, ell) = (params.n, params.ell);
+            let blocks = w.n.div_ceil(n);
+            let ntt = NttQ::for_degree(n);
+            let (ni, nis) = ntt.n_inv;
+            let mut probes = Zeroizing::new(vec![0u64; blocks * n * 2]);
+            let mut scratch = Zeroizing::new(vec![0u64; n]);
+            for (t, row) in rho.iter().enumerate() {
+                for (j, chunk) in row.chunks(n).enumerate() {
+                    scratch.fill(0);
+                    scratch[..chunk.len()].copy_from_slice(chunk);
+                    ntt.fwd(&mut scratch);
+                    scratch.reverse();
+                    ntt_q_simd::mul_scalar_shoup_q_inplace(&mut scratch, ni, nis);
+                    for (i, &v) in scratch.iter().enumerate() {
+                        probes[(j * n + i) * 2 + t] = v;
+                    }
+                }
+            }
+            let mut output = Zeroizing::new(vec![0u64; 2 * blocks * n * (1 + 2 * ell)]);
+            accel.contract(params, seed, layer, w, &probes, &mut output)?;
+            if output.iter().any(|&v| v >= Q_STREAM) {
+                return Err(StreamError::Shape);
+            }
+            let (masks, adj) = output.split_at(2 * blocks * n);
+            let mask = StreamMaskPublic {
+                a1: masks[..blocks * n].chunks_exact(n).map(<[u64]>::to_vec).collect(),
+                a2: masks[blocks * n..].chunks_exact(n).map(<[u64]>::to_vec).collect(),
+            };
+            let mut rows = vec![vec![vec![0u64; n]; ell]; 2];
+            for sign in adj.chunks_exact(ell * n * 2) {
+                for (l, limb) in sign.chunks_exact(n * 2).enumerate() {
+                    for (i, pair) in limb.chunks_exact(2).enumerate() {
+                        for t in 0..2 {
+                            rows[t][l][i] = addq(rows[t][l][i], pair[t]);
+                        }
+                    }
+                }
+            }
+            for limb in rows.iter_mut().flatten() {
+                ntt.fwd_transpose(limb);
+            }
+            let c_rows = vec![rows];
+            if audit {
+                let (reference, expected) = cpu();
+                if mask.a1 != reference.a1 || mask.a2 != reference.a2 || c_rows != expected {
+                    return Err(StreamError::Weight);
+                }
+            }
+            (mask, c_rows)
+        } else {
+            cpu()
+        };
+        // The mask digest is the sole unknown at the original derivation.
+        // Reuse its checked geometry and canonical digest of the same borrowed W.
+        public.base.mask_digest = packed_mask_public_digest(
             params,
             seed,
             layer,
             packed_rows,
             block_cols,
-            &w_digest,
+            &public.base.w_digest,
             &mask.a1,
             &mask.a2,
         );
-        let public =
-            PackedStreamLayerParams::derive_in_envelope(params, seed, layer, w, packed_rows, block_cols, digest, &env)?;
+
         let u: Vec<Vec<u64>> = rho
             .iter()
             .map(|r| {
