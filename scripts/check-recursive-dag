@@ -13,6 +13,9 @@ def main():
     cli.add_argument("--inputs", type=Path, help="reuse four prior SSP1 inputs named leaf0..leaf3")
     cli.add_argument("--negative", action="store_true",
                      help="also produce complete candidates with a detached branch and a damaged child")
+    cli.add_argument("--packed", action="store_true", help="combine Keccak and lookup proofs in SDG2")
+    cli.add_argument("--seals", type=int, choices=(2,3,4), default=4,
+                     help="stop at B, at the join, or at its consumer")
     args = cli.parse_args()
     binary = args.binary.resolve(strict=True)
     root = Path(tempfile.mkdtemp(prefix="sheetpan-join-"))
@@ -25,11 +28,11 @@ def main():
     folder = root / "folder"
     folder.mkdir()
     def run(directory, *command):
-        subprocess.run([binary, *map(str, command)], cwd=directory, env=env, check=True)
+        subprocess.run([binary, *(["--packed"] if args.packed else []), "--seals", str(args.seals), *map(str, command)], cwd=directory, env=env, check=True)
 
     run(checks, "pin", "expected")
     shutil.copyfile(checks / "expected", folder / "request")
-    leaves = [f"leaf{i}" for i in range(4)]
+    leaves = [f"leaf{i}" for i in range(args.seals)]
     for i, name in enumerate(leaves):
         if args.inputs is None:
             run(issuer, "issue", i, name)
@@ -42,9 +45,10 @@ def main():
 
     decide("fold", leaves, "verify")
     if args.negative:
-        run(issuer, "detach", 2, "sibling")
+        index = min(2, args.seals - 1)
+        run(issuer, "detach", index, "sibling")
         shutil.copyfile(issuer / "sibling", folder / "sibling")
-        decide("wrong-origin", [*leaves[:2], "sibling", leaves[3]], "reject")
+        decide("wrong-origin", [*leaves[:index], "sibling", *leaves[index+1:]], "reject")
         # Change only a canopy byte. All child statements and graph pins
         # are identical to the successful run. The linker must still emit.
         bad = bytearray((folder / leaves[1]).read_bytes())

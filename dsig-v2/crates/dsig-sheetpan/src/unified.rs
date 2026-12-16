@@ -514,7 +514,7 @@ impl<'a> UnifiedStepCo<'a> {
 /// Boolean coordinates select a single aligned segment in little-endian
 /// order. Factor the remaining equality into two small tables so even an
 /// unrestricted point needs only O(sqrt(N)) scratch, with no divisions.
-fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinExt) {
+pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinExt) {
     debug_assert_eq!(weights.len(), 1usize << z.len());
     if scale == BinExt::ZERO {
         return;
@@ -611,7 +611,7 @@ fn packed_quadratic_message<const B: usize>(w: &[BinExt], words: &[u64], point: 
 
 /// The first four inner rounds use packed entries of width 1, 2, 4 and 8 bits.
 /// Start dense field folds only once the message table has shrunk 16-fold.
-fn prove_quad_bits_par(
+pub(crate) fn prove_quad_bits_par(
     mut w: Vec<BinExt>,
     words: &[u64],
     label: &[u8],
@@ -682,6 +682,46 @@ impl CoProver for UnifiedStepCo<'_> {
         _rng: &mut XofRng,
         t: &mut BinTranscript,
     ) -> Result<(UnifiedStepProof, Vec<Claim>), UnifiedError> {
+        let mut weights = vec![BinExt::ZERO; 1 << table.layout.bit_vars()];
+        let mut proof = self.prove_prefix(table, t, &mut weights)?;
+        let (inner, rho, table_val) = prove_quad_bits_par(weights, table.words, LABEL_UNI_INNER, t);
+        t.absorb_ext(LABEL_UNI_VAL, &[table_val]);
+        proof.inner = inner;
+        proof.table_val = table_val;
+        Ok((proof, vec![(rho, table_val)]))
+    }
+}
+
+impl CoVerifier for UnifiedStepCo<'_> {
+    type Proof = UnifiedStepProof;
+    type Error = UnifiedError;
+
+    fn verify(
+        &self,
+        layout: &Layout,
+        proof: &UnifiedStepProof,
+        t: &mut BinTranscript,
+    ) -> Result<Vec<Claim>, UnifiedError> {
+        let (target, weight) = self.verify_prefix(layout, proof, t)?;
+        // 4. Verify single whole-table inner sumcheck.
+        let (rho, f_inner) =
+            verify_quad_inner(target, &proof.inner, layout.bit_vars(), LABEL_UNI_INNER, t)
+                .ok_or(UnifiedError::Shape)?;
+        t.absorb_ext(LABEL_UNI_VAL, &[proof.table_val]);
+
+        if f_inner != weight(&rho) * proof.table_val {
+            return Err(UnifiedError::InnerFinal);
+        }
+        Ok(vec![(rho, proof.table_val)])
+    }
+}
+
+impl<'a> UnifiedStepCo<'a> {
+    /// Stop before the linear table sumcheck, accumulating into one
+    /// caller-owned slice. A joint reduction can concatenate these slices.
+    pub(crate) fn prove_prefix(
+        &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut [BinExt],
+    ) -> Result<UnifiedStepProof, UnifiedError> {
         let layout = table.layout;
         self.bind_header(layout, t)?;
 
@@ -772,12 +812,11 @@ impl CoProver for UnifiedStepCo<'_> {
             v
         };
 
-        let n_bits = 1usize << layout.bit_vars();
-        let mut w_table = vec![BinExt::ZERO; n_bits];
+        debug_assert_eq!(w_table.len(), 1usize << layout.bit_vars());
 
         // 3a. Prior claims folded directly into `w_table`.
         for (z, _) in self.prior_claims {
-            add_prior_claim(&mut w_table, z, next_a());
+            add_prior_claim(w_table, z, next_a());
         }
 
         // 3b. Word regions inner weights (shared `gamma_w` across disjoint word regions!).
@@ -1058,7 +1097,7 @@ impl CoProver for UnifiedStepCo<'_> {
             let sc_arena = next_a();
             let sc_val = next_a();
             let sc_ind = next_a();
-            bs.accumulate_weights(layout, &bs_ob, sc_arena, sc_val, sc_ind, &mut w_table);
+            bs.accumulate_weights(layout, &bs_ob, sc_arena, sc_val, sc_ind, w_table);
             Some(bs_proof)
         } else {
             None
@@ -1067,7 +1106,7 @@ impl CoProver for UnifiedStepCo<'_> {
         // 3e'. Optional RingFrobGkr linear obligations.
         let ring_frob_proof = if let (Some(rf), Some((rf_proof, rf_ob))) = (&self.spec.ring_frob, rf_res) {
             let sc_rf = next_a();
-            rf.accumulate_weights(layout, &rf_ob, sc_rf, &mut w_table);
+            rf.accumulate_weights(layout, &rf_ob, sc_rf, w_table);
             Some(rf_proof)
         } else {
             None
@@ -1077,7 +1116,7 @@ impl CoProver for UnifiedStepCo<'_> {
         let fft_gkr_proof = if let (Some(fg), Some((fg_proof, fg_ob))) = (&self.spec.fft_gkr, fft_res) {
             let sc_cw = next_a();
             let sc_coeffs = next_a();
-            fg.accumulate_weights(layout, &fg_ob, sc_cw, sc_coeffs, &mut w_table);
+            fg.accumulate_weights(layout, &fg_ob, sc_cw, sc_coeffs, w_table);
             Some(fg_proof)
         } else {
             None
@@ -1088,46 +1127,31 @@ impl CoProver for UnifiedStepCo<'_> {
             let sc_tr = next_a();
             let zeta = t.challenge_ext();
             let eta = t.challenge_ext();
-            ts.accumulate_weights(layout, sc_tr, zeta, eta, &mut w_table);
+            ts.accumulate_weights(layout, sc_tr, zeta, eta, w_table);
         }
 
         // 3g. Optional SqueezeCheckSpec polynomial squeeze-stream binding (homogeneous, target += 0).
         if let Some(sq) = &self.spec.squeeze {
             let sc_sq = next_a();
             let zeta_sqz = t.challenge_ext();
-            sq.accumulate_weights(layout, sc_sq, zeta_sqz, &mut w_table);
+            sq.accumulate_weights(layout, sc_sq, zeta_sqz, w_table);
         }
 
-        // 4. Single whole-table degree-2 inner sumcheck!
-        let (inner, rho, table_val) = prove_quad_bits_par(w_table, table.words, LABEL_UNI_INNER, t);
-        t.absorb_ext(LABEL_UNI_VAL, &[table_val]);
-
-        Ok((
-            UnifiedStepProof {
-                outer,
-                word_finals,
-                be_finals,
-                bshout: bshout_proof,
-                ring_frob: ring_frob_proof,
-                fft_gkr: fft_gkr_proof,
-                inner,
-                table_val,
-            },
-            vec![(rho, table_val)],
-        ))
+        Ok(UnifiedStepProof {
+            outer, word_finals, be_finals,
+            bshout: bshout_proof,
+            ring_frob: ring_frob_proof,
+            fft_gkr: fft_gkr_proof,
+            inner: Vec::new(),
+            table_val: BinExt::ZERO,
+        })
     }
-}
 
-impl CoVerifier for UnifiedStepCo<'_> {
-    type Proof = UnifiedStepProof;
-    type Error = UnifiedError;
-
-    fn verify(
-        &self,
-        layout: &Layout,
-        proof: &UnifiedStepProof,
-        t: &mut BinTranscript,
-    ) -> Result<Vec<Claim>, UnifiedError> {
+    /// Return the public right-hand side and a function evaluating its
+    /// weight at the eventual opening point. This is an incomplete decision.
+    pub(crate) fn verify_prefix<'b>(
+        &'b self, layout: &'b Layout, proof: &UnifiedStepProof, t: &mut BinTranscript,
+    ) -> Result<(BinExt, impl FnOnce(&[BinExt]) -> BinExt + use<'a, 'b>), UnifiedError> {
         self.bind_header(layout, t)?;
         let k_w = self.spec.word_regions.len();
         let k_be = self.spec.binext_regions.len();
@@ -1318,142 +1342,135 @@ impl CoVerifier for UnifiedStepCo<'_> {
             None
         };
 
-        // 4. Verify single whole-table inner sumcheck.
-        let (rho, f_inner) =
-            verify_quad_inner(target, &proof.inner, layout.bit_vars(), LABEL_UNI_INNER, t)
-                .ok_or(UnifiedError::Shape)?;
-        t.absorb_ext(LABEL_UNI_VAL, &[proof.table_val]);
+        Ok((target, move |rho: &[BinExt]| {
+            // 5. Evaluate total analytical weight `W_total(rho)`.
+            let mut w_total = BinExt::ZERO;
 
-        // 5. Evaluate total analytical weight `W_total(rho)`.
-        let mut w_total = BinExt::ZERO;
+            for ((z, _), &sc) in self.prior_claims.iter().zip(&prior_scales) {
+                w_total ^= sc * eq_eval(z, rho);
+            }
 
-        for ((z, _), &sc) in self.prior_claims.iter().zip(&prior_scales) {
-            w_total ^= sc * eq_eval(z, &rho);
-        }
-
-        if let Some(gamma) = word_gamma {
-            for (reg, &sc) in self.spec.word_regions.iter().zip(&word_scales) {
-                let rv = reg.row_vars();
-                let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
-                let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
-                let seg_w = StructuredWordCo::eval_region_weight(reg, &eq_r_j, r_i, r_lane, &rho[..reg.segment_vars()], gamma);
-                w_total ^= sc * seg_selector_eq(layout, reg.seg, &rho) * seg_w;
-                if reg.rows.iter().any(|r| r.b_cross.is_some()) {
-                    let eq_r_i = eq_table(r_i);
-                    let eq_rho_j = eq_table(&rho[..BIT_VARS]);
-                    for (i, row) in reg.rows.iter().enumerate() {
-                        if let Some(bc) = row.b_cross {
-                            if row.active_count == 0 {
-                                continue;
+            if let Some(gamma) = word_gamma {
+                for (reg, &sc) in self.spec.word_regions.iter().zip(&word_scales) {
+                    let rv = reg.row_vars();
+                    let r_i = &r_outer[BIT_VARS..BIT_VARS + rv];
+                    let r_lane = &r_outer[BIT_VARS + rv..BIT_VARS + rv + reg.lane_vars];
+                    let seg_w = StructuredWordCo::eval_region_weight(reg, &eq_r_j, r_i, r_lane, &rho[..reg.segment_vars()], gamma);
+                    w_total ^= sc * seg_selector_eq(layout, reg.seg, rho) * seg_w;
+                    if reg.rows.iter().any(|r| r.b_cross.is_some()) {
+                        let eq_r_i = eq_table(r_i);
+                        let eq_rho_j = eq_table(&rho[..BIT_VARS]);
+                        for (i, row) in reg.rows.iter().enumerate() {
+                            if let Some(bc) = row.b_cross {
+                                if row.active_count == 0 {
+                                    continue;
+                                }
+                                let bc_sel = seg_selector_eq(layout, bc.seg, rho);
+                                let rho_bc_w = &rho[BIT_VARS..BIT_VARS + bc.word_vars];
+                                let rho_bc_lane = &rho[BIT_VARS + bc.word_vars..BIT_VARS + bc.word_vars + bc.lane_vars];
+                                let w_eq = eq_at_index(rho_bc_w, bc.word_idx as usize);
+                                let lw = if r_lane.len() == rho_bc_lane.len() {
+                                    eq_shifted_range(r_lane, rho_bc_lane, row.active_start, bc.lane_base, row.active_count)
+                                } else if r_lane.len() < rho_bc_lane.len() {
+                                    let mut ext = r_lane.to_vec();
+                                    ext.resize(rho_bc_lane.len(), BinExt::ZERO);
+                                    eq_shifted_range(&ext, rho_bc_lane, row.active_start, bc.lane_base, row.active_count)
+                                } else {
+                                    let mut ext = rho_bc_lane.to_vec();
+                                    ext.resize(r_lane.len(), BinExt::ZERO);
+                                    eq_shifted_range(r_lane, &ext, row.active_start, bc.lane_base, row.active_count)
+                                };
+                                let bw = shift_bilinear(bc.op, &eq_r_j, &eq_rho_j);
+                                w_total ^= (sc * gamma * eq_r_i[i]) * bc_sel * bw * w_eq * lw;
                             }
-                            let bc_sel = seg_selector_eq(layout, bc.seg, &rho);
-                            let rho_bc_w = &rho[BIT_VARS..BIT_VARS + bc.word_vars];
-                            let rho_bc_lane = &rho[BIT_VARS + bc.word_vars..BIT_VARS + bc.word_vars + bc.lane_vars];
-                            let w_eq = eq_at_index(rho_bc_w, bc.word_idx as usize);
-                            let lw = if r_lane.len() == rho_bc_lane.len() {
-                                eq_shifted_range(r_lane, rho_bc_lane, row.active_start, bc.lane_base, row.active_count)
-                            } else if r_lane.len() < rho_bc_lane.len() {
-                                let mut ext = r_lane.to_vec();
-                                ext.resize(rho_bc_lane.len(), BinExt::ZERO);
-                                eq_shifted_range(&ext, rho_bc_lane, row.active_start, bc.lane_base, row.active_count)
-                            } else {
-                                let mut ext = rho_bc_lane.to_vec();
-                                ext.resize(r_lane.len(), BinExt::ZERO);
-                                eq_shifted_range(r_lane, &ext, row.active_start, bc.lane_base, row.active_count)
-                            };
-                            let bw = shift_bilinear(bc.op, &eq_r_j, &eq_rho_j);
-                            w_total ^= (sc * gamma * eq_r_i[i]) * bc_sel * bw * w_eq * lw;
                         }
                     }
                 }
             }
-        }
 
-        if let (Some(gamma), Some((ttb, tts_all, ttl_all))) = (be_gamma, &shared_tail) {
-            for (reg, &sc) in self.spec.binext_regions.iter().zip(&be_scales) {
-                let rv = reg.row_vars();
-                let r_i = &r_outer[..rv];
-                let r_lane = &r_outer[rv..rv + reg.lane_vars];
-                let seg_w = RowSimdBinExtCo::eval_region_weight(
-                    reg,
-                    r_i,
-                    r_lane,
-                    ttb,
-                    &tts_all[..reg.slot_vars],
-                    &ttl_all[..reg.lane_vars],
-                    &rho[..reg.segment_vars()],
-                    gamma,
-                );
-                w_total ^= sc * seg_selector_eq(layout, reg.seg, &rho) * seg_w;
-            }
-        }
-
-        {
-            let rho_lo = &rho[..BIT_VARS];
-            let rho_hi = &rho[BIT_VARS..];
-            let eq_lo = eq_eval(&tau_b, rho_lo);
-            let eq_tp = eq_table(&tau_p);
-            let mut w_link = BinExt::ZERO;
-
-            for (ri, r) in self.spec.link_ranges.iter().enumerate() {
-                let er = eq_tr[ri];
-                if er == BinExt::ZERO || r.count == 0 {
-                    continue;
-                }
-                let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
-                let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
-                for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
-                    let s_w = eval_strided_word_sum(&tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
-                    let d_w = eval_strided_word_sum(&tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);
-                    w_link ^= (er * eq_tp[pi]) * (s_w ^ d_w);
+            if let (Some(gamma), Some((ttb, tts_all, ttl_all))) = (be_gamma, &shared_tail) {
+                for (reg, &sc) in self.spec.binext_regions.iter().zip(&be_scales) {
+                    let rv = reg.row_vars();
+                    let r_i = &r_outer[..rv];
+                    let r_lane = &r_outer[rv..rv + reg.lane_vars];
+                    let seg_w = RowSimdBinExtCo::eval_region_weight(
+                        reg,
+                        r_i,
+                        r_lane,
+                        ttb,
+                        &tts_all[..reg.slot_vars],
+                        &ttl_all[..reg.lane_vars],
+                        &rho[..reg.segment_vars()],
+                        gamma,
+                    );
+                    w_total ^= sc * seg_selector_eq(layout, reg.seg, rho) * seg_w;
                 }
             }
-            for (ti, r) in self.spec.link_triples.iter().enumerate() {
-                let et = beta_t * eq_tr[ti];
-                if et == BinExt::ZERO || r.count == 0 {
-                    continue;
+
+            {
+                let rho_lo = &rho[..BIT_VARS];
+                let rho_hi = &rho[BIT_VARS..];
+                let eq_lo = eq_eval(&tau_b, rho_lo);
+                let eq_tp = eq_table(&tau_p);
+                let mut w_link = BinExt::ZERO;
+
+                for (ri, r) in self.spec.link_ranges.iter().enumerate() {
+                    let er = eq_tr[ri];
+                    if er == BinExt::ZERO || r.count == 0 {
+                        continue;
+                    }
+                    let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
+                    let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
+                    for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
+                        let s_w = eval_strided_word_sum(&tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
+                        let d_w = eval_strided_word_sum(&tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);
+                        w_link ^= (er * eq_tp[pi]) * (s_w ^ d_w);
+                    }
                 }
-                let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
-                let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
-                let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
-                for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
-                    let aw_s = eval_strided_word_sum(&tau_l, rho_hi, a_start + aw, r.a_stride_log, r.count);
-                    let bw_s = eval_strided_word_sum(&tau_l, rho_hi, b_start + bw, r.b_stride_log, r.count);
-                    let cw_s = eval_strided_word_sum(&tau_l, rho_hi, c_start + cw, r.c_stride_log, r.count);
-                    w_link ^= (et * eq_tp[pi]) * (aw_s ^ bw_s ^ cw_s);
+                for (ti, r) in self.spec.link_triples.iter().enumerate() {
+                    let et = beta_t * eq_tr[ti];
+                    if et == BinExt::ZERO || r.count == 0 {
+                        continue;
+                    }
+                    let a_start = layout.word_range(r.a_seg).start + r.a_word_base;
+                    let b_start = layout.word_range(r.b_seg).start + r.b_word_base;
+                    let c_start = layout.word_range(r.c_seg).start + r.c_word_base;
+                    for (pi, &(aw, bw, cw)) in r.word_triples.iter().enumerate() {
+                        let aw_s = eval_strided_word_sum(&tau_l, rho_hi, a_start + aw, r.a_stride_log, r.count);
+                        let bw_s = eval_strided_word_sum(&tau_l, rho_hi, b_start + bw, r.b_stride_log, r.count);
+                        let cw_s = eval_strided_word_sum(&tau_l, rho_hi, c_start + cw, r.c_stride_log, r.count);
+                        w_link ^= (et * eq_tp[pi]) * (aw_s ^ bw_s ^ cw_s);
+                    }
                 }
+                let mut w_dyn = BinExt::ZERO;
+                for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
+                    w_dyn ^= eq_tr[fi] * eq_at_index(rho_hi, wp);
+                }
+                w_total ^= sc_link * ((eq_lo * w_link) ^ (beta_f * tilde_beta_gf64(0, rho_lo) * w_dyn));
             }
-            let mut w_dyn = BinExt::ZERO;
-            for (fi, &wp) in self.spec.dynamic_positions.iter().enumerate() {
-                w_dyn ^= eq_tr[fi] * eq_at_index(rho_hi, wp);
+
+            if let (Some(bs), Some(ob), Some((sc_a, sc_v, sc_i))) = (&self.spec.bshout, &bshout_ob, bshout_scales) {
+                w_total ^= bs.eval_weight(layout, ob, sc_a, sc_v, sc_i, rho);
             }
-            w_total ^= sc_link * ((eq_lo * w_link) ^ (beta_f * tilde_beta_gf64(0, rho_lo) * w_dyn));
-        }
 
-        if let (Some(bs), Some(ob), Some((sc_a, sc_v, sc_i))) = (&self.spec.bshout, &bshout_ob, bshout_scales) {
-            w_total ^= bs.eval_weight(layout, ob, sc_a, sc_v, sc_i, &rho);
-        }
+            if let (Some(rf), Some(ob), Some(sc_rf)) = (&self.spec.ring_frob, &rf_ob, rf_scale) {
+                w_total ^= rf.eval_weight(layout, ob, sc_rf, rho);
+            }
 
-        if let (Some(rf), Some(ob), Some(sc_rf)) = (&self.spec.ring_frob, &rf_ob, rf_scale) {
-            w_total ^= rf.eval_weight(layout, ob, sc_rf, &rho);
-        }
+            if let (Some(fg), Some(ob), Some((sc_cw, sc_coeffs))) = (&self.spec.fft_gkr, &fft_ob, fft_scales) {
+                w_total ^= fg.eval_weight(layout, ob, sc_cw, sc_coeffs, rho);
+            }
 
-        if let (Some(fg), Some(ob), Some((sc_cw, sc_coeffs))) = (&self.spec.fft_gkr, &fft_ob, fft_scales) {
-            w_total ^= fg.eval_weight(layout, ob, sc_cw, sc_coeffs, &rho);
-        }
+            if let (Some(ts), Some((sc_tr, zeta, eta))) = (&self.spec.transcript, tr_params) {
+                w_total ^= ts.eval_weight(layout, sc_tr, zeta, eta, rho);
+            }
 
-        if let (Some(ts), Some((sc_tr, zeta, eta))) = (&self.spec.transcript, tr_params) {
-            w_total ^= ts.eval_weight(layout, sc_tr, zeta, eta, &rho);
-        }
+            if let (Some(sq), Some((sc_sq, zeta_sqz))) = (&self.spec.squeeze, sq_params) {
+                w_total ^= sq.eval_weight(layout, sc_sq, zeta_sqz, rho);
+            }
 
-        if let (Some(sq), Some((sc_sq, zeta_sqz))) = (&self.spec.squeeze, sq_params) {
-            w_total ^= sq.eval_weight(layout, sc_sq, zeta_sqz, &rho);
-        }
-
-        if f_inner != w_total * proof.table_val {
-            return Err(UnifiedError::InnerFinal);
-        }
-        Ok(vec![(rho, proof.table_val)])
+            w_total
+        }))
     }
 }
 

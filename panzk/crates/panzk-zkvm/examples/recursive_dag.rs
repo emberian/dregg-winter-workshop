@@ -78,7 +78,18 @@ fn produce(i: usize, req: &Request, key: &EndpointIvc<'_>, dest: &Path, detached
 }
 
 fn main() {
-    let args: Vec<_> = env::args().collect();
+    let mut args: Vec<_> = env::args().collect();
+    let packed = args.get(1).is_some_and(|v| v == "--packed");
+    if packed {
+        args.remove(1);
+    }
+    let width = if args.get(1).is_some_and(|v| v == "--seals") {
+        args.remove(1);
+        args.remove(1).parse::<usize>().unwrap()
+    } else {
+        4
+    };
+    assert!((2..=4).contains(&width));
     let action = args[1].as_str();
     let program = SemVmProgram::from_lean_book_bytes(BOOK)
         .unwrap()
@@ -96,7 +107,11 @@ fn main() {
             pair(b.final_value.commitment(), c.final_value.commitment()),
         );
         let cases = [&a, &b, &c, &d];
-        let expected = d.final_value.commitment();
+        let expected = match width {
+            2 => b.final_value.commitment(),
+            3 => d.initial.history,
+            _ => d.final_value.commitment(),
+        };
         if action == "pin" {
             let mut bytes = vec![];
             for state in [
@@ -143,8 +158,22 @@ fn main() {
         Node::Pair(Pin(read(3)), Ref(5)),
         seal(Ref(6)),
     ];
+    let nodes = &nodes[..match width {
+        2 => 3,
+        3 => 6,
+        _ => 8,
+    }];
     let relations = keys.map(|k| k.relation());
-    let graph = Graph::with_keys(&relations, &nodes).unwrap();
+    let relations = &relations[..width];
+    fn plan<'a>(
+        packed: bool,
+        rs: &[&'a dsig_sheetpan::transition::Transition],
+        graph: &[Node],
+    ) -> Result<Graph<'a>, dsig_sheetpan::StepError> {
+        let key = Graph::with_keys(rs, graph)?;
+        if packed { key.packed() } else { Ok(key) }
+    }
+    let graph = plan(packed, relations, nodes).unwrap();
     let dest = Path::new(&args[3]);
     match action {
         "join" => {
@@ -172,16 +201,20 @@ fn main() {
             }
             result.unwrap();
             println!("cold decision bytes={} time={:?}", proof.len(), t.elapsed());
-            let mut swapped = nodes;
-            swapped[5] = Node::Pair(Ref(4), Ref(2));
+            let mut swapped = nodes.to_vec();
+            if width == 2 {
+                swapped[1] = Node::Pair(Ref(0), Pin(read(1)));
+            } else {
+                swapped[5] = Node::Pair(Ref(4), Ref(2));
+            }
             assert!(
-                Graph::with_keys(&relations, &swapped)
+                plan(packed, relations, &swapped)
                     .unwrap()
                     .verify(expected, &proof)
                     .is_err()
             );
             assert!(
-                Graph::new(single.relation(), &nodes)
+                plan(packed, &[single.relation(); 4][..width], nodes)
                     .unwrap()
                     .verify(expected, &proof)
                     .is_err()
@@ -193,9 +226,9 @@ fn main() {
             changed[8] ^= 1;
             assert!(graph.verify(expected, &changed).is_err());
             assert!(graph.verify(expected, &proof[..proof.len() - 1]).is_err());
-            let mut cyclic = nodes;
+            let mut cyclic = nodes.to_vec();
             cyclic[1] = Node::Pair(Ref(2), Ref(0));
-            assert!(Graph::with_keys(&relations, &cyclic).is_err());
+            assert!(plan(packed, relations, &cyclic).is_err());
             println!("order, key, expected tip, intermediate, length and cycle controls passed");
         }
         _ => panic!("expected pin, issue, join, verify, detach or reject"),
