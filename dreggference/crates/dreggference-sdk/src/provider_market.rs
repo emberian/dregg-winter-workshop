@@ -23,6 +23,10 @@ use std::{
     fmt,
 };
 
+pub mod pricing;
+mod wire;
+pub use wire::{PreparedAward, ReservationRequest, MAX_BIDDERS, MAX_BIDS};
+
 type Digest = [u8; 32];
 const DOMAIN: &[u8] = b"dreggference/inference/offer/v1";
 const MAGIC: &[u8; 8] = b"DRGASK01";
@@ -37,9 +41,25 @@ pub enum MarketError {
     BadSignature,
     InvalidWire,
     NoEligibleOffer,
+    NoCompleteLot { available: u32 },
     AlreadyAwarded,
     TermsMismatch,
     InvalidReservation,
+    BatchLimit,
+}
+
+impl MarketError {
+    fn for_award(self) -> Self {
+        match self {
+            Self::NoCompleteLot { available: 0 } => Self::NoEligibleOffer,
+            other => other,
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static OFFER_CHECKS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
 
 impl fmt::Display for MarketError {
@@ -208,6 +228,8 @@ impl SignedOffer {
         if self.offer.payee != pin.payee || self.attestation.pk_hash(sha256) != pin.key_hash {
             return Err(MarketError::InvalidPins);
         }
+        #[cfg(test)]
+        OFFER_CHECKS.with(|count| count.set(count.get() + 1));
         if !mldsa44_verify(
             &self.attestation.pk,
             &self.offer.body(),
@@ -368,31 +390,103 @@ impl Plan {
     /// Check the channel terms in award order before committing the spend.
     /// Funding still has to bind asset, scope, amounts, openings and leaves.
     pub fn check_terms(&self, terms: &[Pool5PayWordChannelTerms]) -> Result<(), MarketError> {
-        let mut roots = BTreeSet::new();
-        let mut keys = BTreeSet::new();
-        let mut payees = BTreeSet::new();
-        if !(1..=2).contains(&terms.len())
-            || terms.len() != self.leases.len()
-            || self
+        self.check_schedule()?;
+        if terms.len() != self.leases.len()
+            || !self
                 .leases
                 .iter()
-                .try_fold(0u64, |total, l| total.checked_add(l.reserved))
-                != Some(self.reserved)
-            || !self.leases.iter().zip(terms).all(|(l, t)| {
-                self.matches_terms(l, t)
-                    && roots.insert(t.pay_root)
-                    && keys.insert(l.key_hash)
-                    && payees.insert(l.payee)
-                    && l.key_hash != [0; 32]
-                    && l.unit_price > 0
-                    && (1..=MAX).contains(&l.ticks)
-                    && l.unit_price.checked_mul(u64::from(l.ticks)) == Some(l.reserved)
-            })
+                .zip(terms)
+                .all(|(l, t)| self.matches_terms(l, t))
+            || (terms.len() == 2 && terms[0].pay_root == terms[1].pay_root)
         {
             return Err(MarketError::TermsMismatch);
         }
         Ok(())
     }
+
+    /// Recheck a retained award against the buyer's private spending
+    /// policy before reserving or funding. Partial fills are permitted.
+    /// Callers that require a complete fill must check that separately.
+    /// Switch penalties affect ranking only and are never transferred.
+    pub fn check_budget(&self, policy: &BuyerPolicy) -> Result<(), MarketError> {
+        self.check_schedule()?;
+        let switches = (self.leases.len() - 1) as u32
+            + u32::from(
+                policy
+                    .incumbent
+                    .is_some_and(|key| key != self.leases[0].key_hash),
+            );
+        if self.reserved > policy.cap
+            || self.switches != switches
+            || self.leases.iter().any(|l| l.unit_price > policy.max_price)
+            || self.leases.iter().map(|l| u64::from(l.ticks)).sum::<u64>() > u64::from(policy.ticks)
+        {
+            return Err(MarketError::TermsMismatch);
+        }
+        Ok(())
+    }
+
+    fn check_schedule(&self) -> Result<(), MarketError> {
+        let n = self.leases.len();
+        if !self.request.valid()
+            || !(1..=2).contains(&n)
+            || !(n - 1..=n).contains(&(self.switches as usize))
+        {
+            return Err(MarketError::TermsMismatch);
+        }
+        let mut total = 0u64;
+        let mut previous = 0;
+        for (i, l) in self.leases.iter().enumerate() {
+            if l.key_hash == [0; 32]
+                || l.payee == [0; 32]
+                || l.payee == self.request.buyer
+                || l.unit_price == 0
+                || !(1..=MAX).contains(&l.ticks)
+                || l.unit_price.checked_mul(u64::from(l.ticks)) != Some(l.reserved)
+                || l.finish_by >= self.request.deadline
+                || l.finish_by.saturating_sub(previous) < u64::from(l.ticks)
+                || self.leases[..i]
+                    .iter()
+                    .any(|a| a.key_hash == l.key_hash || a.payee == l.payee)
+            {
+                return Err(MarketError::TermsMismatch);
+            }
+            total = total
+                .checked_add(l.reserved)
+                .ok_or(MarketError::TermsMismatch)?;
+            previous = l.finish_by;
+        }
+        if total != self.reserved {
+            return Err(MarketError::TermsMismatch);
+        }
+        Ok(())
+    }
+}
+
+type ScheduleRank = (Reverse<u32>, u128, u32, u64, usize, usize, Reverse<u32>);
+
+fn schedule_rank(
+    policy: &BuyerPolicy,
+    i: usize,
+    first: Lease,
+    j: usize,
+    tail: Option<Lease>,
+    total: u64,
+) -> ScheduleRank {
+    let count = first.ticks + tail.map_or(0, |l| l.ticks);
+    let switches = u32::from(policy.incumbent.is_some_and(|h| h != first.key_hash))
+        + u32::from(tail.is_some());
+    let cost = u128::from(total) + u128::from(switches) * u128::from(policy.switch_cost);
+    let finish = tail.map_or(first.finish_by, |l| l.finish_by);
+    (
+        Reverse(count),
+        cost,
+        switches,
+        finish,
+        i,
+        j,
+        Reverse(first.ticks),
+    )
 }
 
 #[derive(Default)]
@@ -425,6 +519,25 @@ impl Market {
         offers: &[SignedOffer],
         now: u64,
     ) -> Result<Plan, MarketError> {
+        if pins.len() > MAX_BIDDERS || offers.len() > MAX_BIDS {
+            return Err(MarketError::BatchLimit);
+        }
+        let plan = self
+            .select(request, policy, pins, offers.iter(), now)
+            .map_err(MarketError::for_award)?;
+        self.awarded.insert(request.id);
+        Ok(plan)
+    }
+
+    // Both callers bound input count. Retain only verified terms per pinned key.
+    fn eligible<T: std::borrow::Borrow<SignedOffer>>(
+        &self,
+        request: &Request,
+        policy: &BuyerPolicy,
+        pins: &[WorkerPin],
+        offers: impl Iterator<Item = T>,
+        now: u64,
+    ) -> Result<Vec<(usize, Offer)>, MarketError> {
         if !request.valid()
             || now >= request.deadline
             || policy.ticks == 0
@@ -449,7 +562,8 @@ impl Market {
         }
         let mut eligible = vec![None; pins.len()];
         let mut conflicts = BTreeSet::new();
-        for signed in offers {
+        for frame in offers {
+            let signed = frame.borrow();
             let Some(&i) = priorities.get(&signed.attestation.pk_hash(sha256)) else {
                 continue;
             };
@@ -474,6 +588,20 @@ impl Market {
                     .map(|o| (i, o))
             })
             .collect();
+        if valid.is_empty() {
+            return Err(MarketError::NoEligibleOffer);
+        }
+        Ok(valid)
+    }
+    fn select<T: std::borrow::Borrow<SignedOffer>>(
+        &self,
+        request: &Request,
+        policy: &BuyerPolicy,
+        pins: &[WorkerPin],
+        offers: impl Iterator<Item = T>,
+        now: u64,
+    ) -> Result<Plan, MarketError> {
+        let valid = self.eligible(request, policy, pins, offers, now)?;
         // Necessary conditions for any second lease. Include the first worker
         // in these lower bounds so that using them cannot exclude a feasible pair.
         let min_price = valid
@@ -514,14 +642,9 @@ impl Market {
                 head.reserved = u64::from(ticks) * a.unit_price;
                 head.finish_by = now.max(a.ready_at) + u64::from(ticks) * a.slots_per_tick;
                 let mut consider = |j: usize, tail: Option<Lease>| {
-                    let count = ticks + tail.map_or(0, |l| l.ticks);
                     let reserved = head.reserved + tail.map_or(0, |l| l.reserved);
-                    let switches = u32::from(policy.incumbent.is_some_and(|h| h != head.key_hash))
-                        + u32::from(tail.is_some());
-                    let cost = u128::from(reserved)
-                        + u128::from(switches) * u128::from(policy.switch_cost);
-                    let finish = tail.map_or(head.finish_by, |l| l.finish_by);
-                    let rank = (Reverse(count), cost, switches, finish, i, j, Reverse(ticks));
+                    let rank = schedule_rank(policy, i, head, j, tail, reserved);
+                    let switches = rank.2;
                     if best
                         .as_ref()
                         .is_none_or(|&(prior, _, _, _, _)| rank < prior)
@@ -555,8 +678,8 @@ impl Market {
                 }
             }
         }
-        let (_, head, tail, reserved, switches) = best.ok_or(MarketError::NoEligibleOffer)?;
-        self.awarded.insert(request.id);
+        let (_, head, tail, reserved, switches) =
+            best.ok_or(MarketError::NoCompleteLot { available: 0 })?;
         Ok(Plan {
             request: *request,
             leases: std::iter::once(head).chain(tail).collect(),
@@ -571,6 +694,8 @@ mod tests {
     use super::*;
     use dreggference_node::receipt_pq::ReceiptPqKey;
     use std::sync::OnceLock;
+
+    mod wire_tests;
 
     fn request() -> Request {
         Request {
