@@ -43,6 +43,10 @@ On a balanced depth-seven network of recursively substituted K₄ graphs, there 
 
 The construction fits substitutes and diversity. The squared-minor law gives covariance −Kᵢⱼ² between distinct edge indicators. A nontrivial all-or-nothing pair has positive covariance. One can make a whole kit a single ticket if its other constraints permit, but that does not by itself enforce shared budgets between kits. General matroids, hidden access patterns, selective abort and enrollment after the lottery freezes are open.
 
+## What changes if the caller can preview different choices?
+
+[Branching a history](branch-rights.md) distinguishes inspection of alternatives from the right to commit one outcome. For fair two-outcome offers, the graph of offers determines whether a shared random strategy can remove the advantage of previewing every branch. The criterion depends on which preferences the caller may have.
+
 ## Reproduce
 
     cd docs/notes
