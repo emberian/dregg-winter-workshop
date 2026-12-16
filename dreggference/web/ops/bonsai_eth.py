@@ -190,6 +190,8 @@ class Escrow:
         self.rpc = RPC(config["rpc"], self.chain)
         self.network = NETWORKS[self.chain]
         self.safe = "safe" if self.chain == 11155111 else "latest"
+        self.early_ticks = config.get("early_ticks", 0)
+        require(type(self.early_ticks) is int and self.early_ticks in (0, 4))
         self.worker = unhex(config["worker"], 20).rjust(32, b"\x00")
         self.p12 = unhex(config["p12"], 20).rjust(32, b"\x00")
         self.contract = unhex(config["escrow"], 20).rjust(32, b"\x00")
@@ -223,8 +225,10 @@ class Escrow:
             require(-60 <= time.time() - stamp <= 180)
         return stamp, qty(latest["baseFeePerGas"])
 
-    async def lease(self, channel, block):
+    async def lease(self, channel, block, *, allow_missing=False):
         raw = await self.call("leases(bytes32)", channel, block, 256)
+        if allow_missing and raw == bytes(256):
+            return None
         payer, ticks, expiry, scope, root, paid, closed, refunded = struct.unpack("32s"*8, raw)
         require(payer[:12] == bytes(12) and payer not in (ZERO, self.worker))
         require(scope != ZERO and root != ZERO and digest(scope + root) == channel)
@@ -233,8 +237,56 @@ class Escrow:
         require(cap in bw.TICK_CAPS and until < 2**64 and earned <= cap)
         return Lease(payer, cap, until, scope, root, earned, closed != ZERO, refunded != ZERO)
 
+    async def inclusion(self, txid, channel, nonce):
+        # A wallet may see an inclusion one slot before our own provider.
+        # Never fall back to evidence supplied by the buyer.
+        for attempt in range(7):
+            receipt = await self.rpc("eth_getTransactionReceipt", txid)
+            if receipt is not None:
+                tx = await self.rpc("eth_getTransactionByHash", txid)
+                if tx is not None:
+                    break
+            require(attempt < 6)
+            await asyncio.sleep(2)
+        require(receipt["transactionHash"] == txid and qty(receipt["status"]) == 1)
+        height = receipt["blockNumber"]
+        block_hash = receipt["blockHash"]
+        index = qty(receipt["transactionIndex"])
+        require(qty(height) > 0 and unhex(block_hash, 32) != ZERO)
+        lease = await self.lease(channel, height)
+        # Sepolia can also emit a protocol-level native transfer log.
+        logs = [log for log in receipt["logs"] if unhex(log["address"], 20) == self.contract[12:]]
+        require(lease.ticks == 4 and len(logs) == 1)
+        require(tx and tx["hash"] == txid and qty(tx["chainId"]) == self.chain)
+        for obj in (tx, receipt):
+            require(unhex(obj["from"], 20) == lease.payer[12:] and obj["to"] == self.address)
+        terms = word(lease.ticks) + word(lease.expiry)
+        selector = digest(b"open(bytes32,bytes32,uint64,uint64)")[:4]
+        require(qty(tx["value"]) == self.price * lease.ticks
+                and unhex(tx["input"]) == selector + nonce + lease.root + terms)
+        log = logs[0]
+        topics = [digest(b"Opened(bytes32,address,uint64,uint64)"), channel, lease.payer]
+        require(log["removed"] is False and log["transactionHash"] == txid
+                and log["address"] == self.address and log["topics"] == list(map(encode, topics))
+                and unhex(log["data"]) == terms)
+        for obj in (tx, log):
+            require(obj["blockHash"] == block_hash and obj["blockNumber"] == height
+                    and qty(obj["transactionIndex"]) == index)
+        require(await self.lease(channel, "latest") == lease)
+        block = await self.rpc("eth_getBlockByNumber", height, False)
+        require(block and block["number"] == height and block["hash"] == block_hash
+                and index < len(block["transactions"]) and block["transactions"][index] == txid)
+        # Bound the wait for a safe expiry if a reorg removes the deposit.
+        require(lease.expiry <= qty(block["timestamp"]) + 7200)
+        return lease, dict(tx=txid, height=height, block=block_hash, payer=encode(lease.payer[12:]),
+                           nonce=qty(tx["nonce"]), expiry=lease.expiry)
+
     async def authenticate(self, grant):
         g = json.loads(grant)
+        require(type(g) is dict)
+        txid = None
+        if self.early_ticks and "fundingTx" in g:
+            txid = encode(unhex(g.pop("fundingTx"), 32))
         require(set(g) == {"version", "network", "escrow", "channel", "admissionSecret"})
         require(type(g["version"]) is int and g["version"] == 1 and g["network"] == self.network
                 and unhex(g["escrow"], 20) == self.contract[12:])
@@ -242,19 +294,24 @@ class Escrow:
         channel = unhex(g["channel"], 32)
         require(secret != ZERO and channel != ZERO)
         stamp, base = await self.pin()
-        lease = await self.lease(channel, "latest")
+        early = None
+        nonce = hashlib.sha256(secret).digest()
+        if txid:
+            lease, early = await self.inclusion(txid, channel, nonce)
+        else:
+            lease = await self.lease(channel, "latest")
         require(not (lease.closed or lease.refunded or lease.paid)
                 and lease.expiry >= max(stamp, int(time.time())) + MIN_REMAINING)
         # Never pass the bearer secret to RPC or disk. Authenticate independent
         # of the publicly visible transaction, against the pinned runtime.
         scope = digest(b"DRGFI/ETH/DTIK/v1".ljust(32, b"\x00") + word(self.chain) +
                        self.contract + lease.payer + self.worker + self.owner + self.model +
-                       hashlib.sha256(secret).digest() + word(self.price))
+                       nonce + word(self.price))
         require(hmac.compare_digest(lease.scope, scope))
         # The wallet and operator can use different RPC nodes. After proof
         # of the bearer secret, allow a short bounded catch-up of the safe
         # view. A wallet receipt or a latest-only read cannot admit work.
-        if self.safe != "latest":
+        if not early and self.safe != "latest":
             for attempt in range(6):
                 try:
                     safe = await self.lease(channel, self.safe)
@@ -265,7 +322,33 @@ class Escrow:
                     await asyncio.sleep(4)
             require(safe == lease and await self.lease(channel, "latest") == lease)
             require(lease.expiry >= int(time.time()) + MIN_REMAINING)
-        return channel, lease, base
+        return channel, lease, base, early
+
+    async def confirm_early(self, channel, admitted):
+        # A channel commits to the scope and payment root, but the contract
+        # also accepts different tick counts or deadlines at the same key.
+        head = await self.rpc("eth_getBlockByNumber", self.safe, False)
+        require(qty(head["number"]) >= qty(admitted["height"]))
+        safe = await self.lease(channel, self.safe, allow_missing=True)
+        latest = await self.lease(channel, "latest", allow_missing=True)
+        if safe is not None:
+            require(latest == safe)
+            if (safe.ticks == 4 and safe.expiry == admitted["expiry"]
+                    and encode(safe.payer[12:]) == admitted["payer"]):
+                return latest
+            # A different safe opening has permanently consumed this key.
+        else:
+            require(latest is None)
+            # No receipt or an empty read alone is not evidence of loss.
+            # A pending transaction can still be re-included after a reorg.
+            if qty(head["timestamp"]) < admitted["expiry"]:
+                nonce = await self.rpc("eth_getTransactionCount", admitted["payer"], self.safe)
+                require(qty(nonce) > admitted["nonce"])
+        original = await self.rpc("eth_getBlockByNumber", admitted["height"], False)
+        require(original and original["number"] == admitted["height"]
+                and unhex(original["hash"], 32) != ZERO and original["hash"] != admitted["block"]
+                and admitted["tx"] not in original["transactions"])
+        return None
 
 
 class Operator(bw.Operator):
@@ -308,6 +391,8 @@ class Operator(bw.Operator):
         if not public["available"]:
             return public
         e = self.bank
+        if e.early_ticks:
+            public["early_ticks"] = e.early_ticks
         return dict(**public, checked_unix_s=self.ready_at, **self.pins,
                     model="Ternary-Bonsai-2-2B", model_sha256=bw.MODEL_SHA,
                     network=e.network, chain_id=e.chain, pool=e.address, worker=e.signer,
@@ -356,14 +441,21 @@ class Operator(bw.Operator):
 
     async def stage(self, grant, staging):
         async with asyncio.timeout(45):
-            channel, self.lease, base = await self.bank.authenticate(grant)
+            channel, lease, base, early = await self.bank.authenticate(grant)
             await self.capacity(base)
+        # The supervisor holds its exclusive operator lock and single job
+        # slot. No yield between this durable gate and the directory rename.
+        require(not any((d/"early.json").exists() and not self.finished(d)
+                        for d in self.leases.iterdir() if bw.HEX.fullmatch(d.name)))
         directory = staging/channel.hex()
         require(self.files == self.pinned_files())
+        self.lease = lease
         self.progress = Progress()
         # Even a zero-tick disconnect consumes this admission. Never store
-        # the bearer credential or any buyer input other than earned DTIK.
+        # the bearer credential. Publish the risk record with zero credit.
         directory.mkdir(mode=0o700)
+        if early:
+            record(directory/"early.json", **early)
         persist(directory/"credit", channel + bytes([0]))
         return directory, self.lease.ticks
 
@@ -414,17 +506,33 @@ class Operator(bw.Operator):
         self.ready_at = 0
         bw.LOG.warning("ETH collection expired unpaid")
 
+    @staticmethod
+    def finished(directory):
+        return any((directory/name).exists() for name in
+                   ("settled.json", "expired.json", "orphaned.json", "unearned.json"))
+
     async def collect(self, directory):
-        if (not (directory/"earned").exists() or (directory/"settled.json").exists()
-                or (directory/"expired.json").exists()):
+        early = directory/"early.json"
+        if self.finished(directory) or not (early.exists() or (directory/"earned").exists()):
             return
         e = self.bank
         channel = bytes.fromhex(directory.name)
-        voucher = (directory/"earned").read_bytes()
-        tick = int.from_bytes(voucher[72:76], "little")
         journal = directory/"claim.json"
         stamp, base = await e.pin()
-        lease = await e.lease(channel, "latest")
+        if early.exists():
+            lease = await e.confirm_early(channel, json.loads(early.read_bytes()))
+            if lease is None:
+                require(not journal.exists())
+                record(directory/"orphaned.json", paid=False)
+                bw.LOG.warning("Early ETH funding displaced before safe confirmation")
+                return
+            if not (directory/"earned").exists():
+                record(directory/"unearned.json", paid=False)
+                return
+        else:
+            lease = await e.lease(channel, "latest")
+        voucher = (directory/"earned").read_bytes()
+        tick = int.from_bytes(voucher[72:76], "little")
         lease.verify(voucher, tick, e.owner)
         if not lease.paid and stamp >= lease.expiry:
             await self.expire(directory, channel, lease)

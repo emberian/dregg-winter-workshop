@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from eth_account import Account
 
-from bonsai_eth import (BUDGET, MAX_FEE, MAX_GAS, Operator, Progress, RPC,
+from bonsai_eth import (BUDGET, MAX_FEE, MAX_GAS, Escrow, Operator, Progress, RPC,
                         Refused, bw, digest, encode, record, turbo, unhex, word)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -65,6 +65,54 @@ class UnitTests(unittest.TestCase):
                 self.assertTrue(sol.occupied())
 
 
+class SepoliaReplay(unittest.IsolatedAsyncioTestCase):
+    async def test_public_opening_includes_a_protocol_transfer(self):
+        # Retain only the public fields checked at inclusion. No private
+        # admission secret or network access is needed to replay this step.
+        txid = "0x8a761798d9716d8081c371f8e9e8ad2b49b5229763f4662bce03394cf1cc906d"
+        block = "0x53b818f24425e133d365f50f2ebfa0b2c89fa4ef401b54f44c0cc68084d4fe6d"
+        address = "0xddaae4ac5fc18a6710cd44b6b15d6eb23de051af"
+        payer = "0xcffa81f7541bb9c92eea5074bbb858bbc0fc5500"
+        nonce = bytes.fromhex("c88bb356654b78a6c114a7da0f779de4f07d0b5a913156cda5f585e6867623f4")
+        channel = "0xe18d1621d0cc31076f8a6da759e86a126a60674f3be63d316aefb45487728b02"
+        root = bytes.fromhex("e4d51195c9049361c4e86d6fba74d213e0b94ef3b7bf62d6c33774fb4263d5f7")
+        scope = bytes.fromhex("243d75910af8f73738471062c21039601a2be3c38bf1dd41c0c1f499a6fc6343")
+        terms = word(4) + word(1797405708)
+        sender = word(int(payer, 16))
+        inclusion = dict(blockHash=block, blockNumber="0xbc68a7", transactionIndex="0xc6")
+        shared = {**inclusion, "from": payer, "to": address}
+        transfer = dict(address="0xfffffffffffffffffffffffffffffffffffffffe")
+        opened = dict(**inclusion, address=address, transactionHash=txid, removed=False,
+                      data=encode(terms), topics=[
+                          "0x775e76df3bcbddb437ea19585c557f6fc8c0c6118e060606bb2ff34e7ad16c53",
+                          channel, encode(sender)])
+        receipt = dict(**shared, status="0x1", transactionHash=txid, logs=[transfer, opened])
+        tx = dict(**shared, hash=txid, chainId="0xaa36a7", nonce="0x18", value="0x3a352944000",
+                  input="0xdfdc8a74" + (nonce + root + terms).hex())
+        header = dict(number="0xbc68a7", hash=block, timestamp="0x6b222004", transactions=[None]*198 + [txid])
+        e = Escrow(dict(chain_id=11155111, rpc="http://127.0.0.1:1", worker="0x"+"01"*20,
+                        p12="0x"+"02"*20, worker_owner="03"*32, code_hash="0x"+"04"*32,
+                        escrow=address, unit_price="1000000000000", early_ticks=4))
+
+        async def replay(method, *args):
+            return {"eth_getTransactionReceipt": receipt, "eth_getTransactionByHash": tx,
+                    "eth_getBlockByNumber": header, "eth_call":
+                    encode(sender + terms + scope + root + bytes(96))}[method]
+
+        e.rpc = replay
+        lease, _ = await e.inclusion(txid, unhex(channel), nonce)
+        self.assertEqual(lease.ticks, 4)
+        header["timestamp"] = hex(lease.expiry - 7200)
+        await e.inclusion(txid, unhex(channel), nonce)
+        header["timestamp"] = hex(lease.expiry - 7201)
+        with self.assertRaises(Refused):
+            await e.inclusion(txid, unhex(channel), nonce)
+        header["timestamp"] = "0x6b222004"
+        receipt["logs"].append(opened)
+        with self.assertRaises(Refused):
+            await e.inclusion(txid, unhex(channel), nonce)
+
+
 @unittest.skipUnless(shutil.which("forge") and shutil.which("anvil"), "requires local Foundry")
 class AnvilTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
@@ -111,7 +159,7 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
         s.bank.rpc = self.local
         return s
 
-    def open(self, ticks=8, remaining=7200):
+    def open(self, ticks=8, remaining=7200, *, early=False):
         e = self.e
         secret = os.urandom(32)
         nonce = hashlib.sha256(secret).digest()
@@ -130,7 +178,182 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(receipt["logs"][0]["topics"][1], encode(channel))
         grant = dict(version=1, network=e.network, escrow=e.address, channel=encode(channel),
                      admissionSecret=encode(secret))
+        if early:
+            grant["fundingTx"] = receipt["transactionHash"]
         return channel, frames, json.dumps(grant).encode()
+
+    async def enable_early(self):
+        path = self.root/"deployment.json"
+        record(path, **json.loads(path.read_bytes()), early_ticks=4)
+        self.s = await self.restart()
+        self.e = self.s.bank
+        self.s.ready_at = int(time.time())
+        self.assertEqual(self.s.offer()["early_ticks"], 4)
+
+    async def test_early_is_explicit_one_token_only(self):
+        self.s.ready_at = int(time.time())
+        self.assertNotIn("early_ticks", self.s.offer())
+        channel, _, grant = self.open(4, early=True)
+        with self.assertRaises(Refused):
+            await self.s.admit(grant)
+        await self.enable_early()
+        for cap in (8, 12, 16):
+            _, _, wrong = self.open(cap, early=True)
+            with self.assertRaises(Refused):
+                await self.s.admit(wrong)
+        _, _, too_long = self.open(4, remaining=86400, early=True)
+        with self.assertRaises(Refused):
+            await self.s.admit(too_long)
+        # Older buyers can still use ordinary safe admission.
+        _, _, ordinary = self.open(4)
+        path, _ = await self.s.admit(ordinary)
+        self.assertFalse((path/"early.json").exists())
+        path, ticks = await self.s.admit(grant)
+        self.assertEqual((path.name, ticks), (channel.hex(), 4))
+        self.assertNotIn(json.loads(grant)["admissionSecret"], (path/"early.json").read_text())
+
+    async def test_early_inclusion_rejects_contradictory_rpc(self):
+        await self.enable_early()
+        channel, _, grant = self.open(4, early=True)
+        receipt = "eth_getTransactionReceipt"
+        tx = "eth_getTransactionByHash"
+        block = "eth_getBlockByNumber"
+        for method, key, value in [
+                (receipt, "status", "0x0"), (receipt, "transactionHash", encode(bytes(32))),
+                (receipt, "from", self.e.signer), (receipt, "to", self.e.signer),
+                (receipt, "logs", []), ("log", "address", self.e.signer),
+                ("log", "removed", True), ("log", "topics", []), ("log", "data", "0x"),
+                (tx, "input", "0x"), (tx, "value", "0x0"), (tx, "chainId", "0x1"),
+                (tx, "from", self.e.signer), (tx, "to", self.e.signer),
+                (tx, "transactionIndex", "0x1"), (block, "hash", encode(bytes(32))),
+                (block, "transactions", [])]:
+            async def altered(call, *args):
+                result = await self.local(call, *args)
+                if call == receipt and method == "log":
+                    result["logs"][0][key] = value
+                elif call == method and args[0] != "latest":
+                    result[key] = value
+                return result
+
+            self.e.rpc = altered
+            with self.subTest(method=method, key=key), self.assertRaises(Refused):
+                await self.s.admit(grant)
+            self.assertFalse((self.s.leases/channel.hex()).exists())
+
+    async def test_early_provider_lag_restart_and_no_gas_until_safe(self):
+        await self.enable_early()
+        before = self.rpc("eth_blockNumber")
+        channel, frames, grant = self.open(4, early=True)
+        funding = self.rpc("eth_blockNumber")
+        receipts = []
+
+        async def lagging(method, *args):
+            if method == "eth_getTransactionReceipt":
+                receipts.append(args)
+                if len(receipts) < 3:
+                    return None
+            return await self.local(method, *args)
+
+        self.e.rpc = lagging
+        self.e.safe = before
+        with patch("bonsai_eth.asyncio.sleep"):
+            path, _ = await self.s.admit(grant)
+        self.assertEqual(len(receipts), 3)
+        for tick, frame in enumerate(frames, 1):
+            self.s.progress.answered = tick*24
+            await self.s.deliver(path, frame, tick)
+        restarted = await self.restart()
+        restarted.bank.safe = before
+        _, _, next_grant = self.open(4, early=True)
+        with self.assertRaises(Refused):
+            await restarted.admit(next_grant)
+        with patch.object(restarted, "sign") as signer, self.assertRaises(Refused):
+            await restarted.collect(path)
+        signer.assert_not_called()
+        self.assertEqual(restarted.reserved(), 0)
+        self.assertFalse((path/"claim.json").exists())
+        restarted.bank.safe = funding
+        with self.assertRaises(Refused):
+            await restarted.collect(path)  # payment sent, collection still unsafe
+        self.assertTrue((path/"claim.json").exists())
+        self.assertFalse((path/"settled.json").exists())
+        with self.assertRaises(Refused):
+            await restarted.admit(next_grant)
+        restarted.bank.safe = "latest"
+        await restarted.collect(path)
+        self.assertTrue((path/"settled.json").exists())
+        self.assertEqual((await self.e.lease(channel, "latest")).paid, 4)
+        await restarted.admit(next_grant)
+
+    async def test_early_zero_tick_disconnect_stays_reserved_until_safe(self):
+        await self.enable_early()
+        self.e.safe = self.rpc("eth_blockNumber")
+        _, _, grant = self.open(4, early=True)
+        path, _ = await self.s.admit(grant)
+        _, _, other = self.open(4, early=True)
+        with self.assertRaises(Refused):
+            await self.s.collect(path)
+        with self.assertRaises(Refused):
+            await self.s.admit(other)
+        self.e.safe = "latest"
+        await self.s.collect(path)
+        self.assertTrue((path/"unearned.json").exists())
+        self.assertEqual(self.s.reserved(), 0)
+        await self.s.admit(other)
+
+    async def test_early_reorg_requires_proven_replacement(self):
+        await self.enable_early()
+        snapshot = self.rpc("evm_snapshot")
+        _, frames, grant = self.open(4, early=True)
+        path, _ = await self.s.admit(grant)
+        self.s.progress.answered = 24
+        await self.s.deliver(path, frames[0], 1)
+        self.assertTrue(self.rpc("evm_revert", snapshot))
+        self.rpc("evm_mine")
+        restarted = await self.restart()
+        with self.assertRaises(Refused):
+            await restarted.collect(path)  # original opening can still reappear
+        self.assertFalse((path/"orphaned.json").exists())
+        self.send(b"", self.payer)  # consume the payer nonce in the new chain
+        await restarted.collect(path)
+        self.assertTrue((path/"orphaned.json").exists())
+        self.assertFalse((path/"settled.json").exists())
+        self.assertEqual(restarted.reserved(), 0)
+        self.assertEqual(await restarted.idle_nonce(), 0)
+        _, _, other = self.open(4, early=True)
+        await restarted.admit(other)
+
+    async def test_early_disappearance_without_replacement_expires(self):
+        await self.enable_early()
+        snapshot = self.rpc("evm_snapshot")
+        _, _, grant = self.open(4, early=True)
+        path, _ = await self.s.admit(grant)
+        self.assertTrue(self.rpc("evm_revert", snapshot))
+        self.rpc("evm_setNextBlockTimestamp", self.s.lease.expiry)
+        self.rpc("evm_mine")
+        await self.s.collect(path)
+        self.assertTrue((path/"orphaned.json").exists())
+        self.assertFalse((path/"claim.json").exists())
+
+    async def test_reincluded_channel_must_preserve_expiry(self):
+        await self.enable_early()
+        for change in (1, 0):
+            snapshot = self.rpc("evm_snapshot")
+            channel, frames, grant = self.open(4, early=True)
+            path, _ = await self.s.admit(grant)
+            self.s.progress.answered = 24
+            await self.s.deliver(path, frames[0], 1)
+            tx = self.rpc("eth_getTransactionByHash", json.loads(grant)["fundingTx"])
+            self.assertTrue(self.rpc("evm_revert", snapshot))
+            self.rpc("evm_mine")
+            # The same channel can be opened with a different expiry
+            # following a reorg. These vouchers cannot pay for that lease.
+            data = unhex(tx["input"])[:-32] + word(self.s.lease.expiry + change)
+            self.send(data, self.e.address, value=4*self.e.price)
+            await self.s.collect(path)
+            self.assertEqual((path/"orphaned.json").exists(), bool(change))
+            self.assertEqual((path/"settled.json").exists(), not change)
+            self.assertEqual((await self.e.lease(channel, "latest")).paid, 1-change)
 
     async def test_grant_and_pins(self):
         s, e = self.s, self.e
