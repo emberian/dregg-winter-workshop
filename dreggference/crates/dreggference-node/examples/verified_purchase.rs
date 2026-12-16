@@ -1,13 +1,61 @@
 //! Registered-model purchase funded by a local D12 auction.
 //! No live transactions. Independent replay, signatures and meter are real.
+#[path = "verified_purchase/access.rs"]
+mod access;
+#[path = "verified_purchase/archive.rs"]
+mod archive;
+#[path = "verified_purchase/capacity.rs"]
+mod capacity;
 #[path = "verified_purchase/close.rs"]
 mod close;
+use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
+fn require_market() -> Result<()> {
+    if std::env::var_os("DREGG_MARKET_ROOT").is_none() {
+        return Err("set DREGG_MARKET_ROOT to the shared private ledger directory".into());
+    }
+    Ok(())
+}
+fn shared_market() -> Result<Option<LocalMarket>> {
+    std::env::var_os("DREGG_MARKET_ROOT")
+        .map(|root| LocalMarket::open(std::path::Path::new(&root)).map_err(Into::into))
+        .transpose()
+}
+fn check_head(
+    pin: [u8; 32],
+    original: &dreggference_sdk::dreggfi_router::ChainShieldedPool,
+    index: u64,
+    terms: dreggference_wire::pool5_payword::Pool5PayWordChannelTerms,
+    secret: [u8; 32],
+    salt: [u8; 24],
+) -> Result<()> {
+    if let Some(market) = shared_market()? {
+        if !market.contains(pin)? {
+            return Err("funding checkpoint was never ordered".into());
+        }
+        let pool = market.pool().ok_or("missing common ledger")?;
+        LiveLease::admit_local(
+            pool,
+            original.pool_scope(),
+            QUOTE,
+            index,
+            terms,
+            secret,
+            salt,
+            20,
+        )?;
+    }
+    Ok(())
+}
+
 #[path = "verified_purchase/directory.rs"]
 mod directory;
 
 #[cfg(test)]
 #[path = "verified_purchase/prompt_tests.rs"]
 mod prompt_tests;
+#[cfg(test)]
+#[path = "verified_purchase/renewal_test.rs"]
+mod renewal_test;
 
 #[path = "verified_purchase/resident.rs"]
 mod resident;
@@ -108,14 +156,19 @@ const HELP: &str = r#"Local D12 registered purchases. No live transactions.
   --buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   --prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   --resume-buy MODEL ORDER
+  --recover-result MODEL ORDER
+  --archive-result MODEL ORDER NEW_RESCUE_KEY SHARD_A SHARD_B SHARD_C
+  --recover-archive MODEL RESCUE_KEY SHARD_A SHARD_B
   --local-fixture MODEL ORDER PROMPT_CSV STEPS CAPACITY PRICE BUDGET [ROW_CACHE]
   --reserve-only MODEL ORDER PROMPT_CSV STEPS CAPACITY PRICE BUDGET [ROW_CACHE]
   --collect ORDER CAPACITY PRICE TICK FUNDED_PIN
   --timeout ORDER CAPACITY PRICE SLOT FUNDED_PIN
   --balance ORDER CAPACITY PRICE TICK FUNDED_PIN
+  --encrypted-balance DIR EXIT_AUTHORITY
 
+Set DREGG_MARKET_ROOT to the common private ledger for all network roles.
 For remote orders use a new direct child of LEDGER_ROOT. Directory lines
-pair a trusted socket path with the operator's base58 key hash.
+pair a trusted socket path with the operator key hash and payout root (base58).
 Use DREGG_OPERATOR_DIR for cold worker collection and DREGG_LOCAL_BUYER=44
 for the second buyer. Default buyer 42. Collection and timeout emit binary
 authority or pin bytes. Feed the terminal pin to --balance on stdin.
@@ -126,7 +179,7 @@ fn run() -> Result<()> {
         Ok("Everyday80" | "Standard128") | Err(std::env::VarError::NotPresent) => (),
         _ => return Err("unknown settlement tier".into()),
     }
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let mut args: Vec<_> = std::env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
         println!("{HELP}");
         return Ok(());
@@ -135,9 +188,37 @@ fn run() -> Result<()> {
         args.first().map(String::as_str),
         Some("--operator" | "--resume-operator")
     ) {
+        require_market()?;
         return resident::run(&args);
     }
     escrow::configure_buyer_from_env()?;
+    let export = args[0] == "--archive-result";
+    if export && args.len() != 7 {
+        return Err(
+            "usage: --archive-result MODEL ORDER NEW_RESCUE_KEY SHARD_A SHARD_B SHARD_C".into(),
+        );
+    }
+    let archive_context = if export {
+        Some(archive::context()?)
+    } else {
+        None
+    };
+    let _restored = if args[0] == "--recover-archive" {
+        require_market()?;
+        let restored = archive::restore(&args)?;
+        args = vec![
+            "--recover-result".into(),
+            args[1].clone(),
+            restored
+                .path()
+                .to_str()
+                .ok_or("invalid private directory")?
+                .into(),
+        ];
+        Some(restored)
+    } else {
+        None
+    };
     let network = matches!(
         args.first().map(String::as_str),
         Some("--buy" | "--prepare-buy")
@@ -153,8 +234,18 @@ fn run() -> Result<()> {
     ) {
         return close::run(&args);
     }
-    let restart = args.first().map(String::as_str) == Some("--resume-buy");
-    if restart && args.len() != 3 {
+    if args[0] == "--encrypted-balance" {
+        let [_, dir, authority] = args.as_slice() else {
+            return Err("expected --encrypted-balance DIR EXIT_AUTHORITY".into());
+        };
+        return close::encrypted_balance(
+            std::path::Path::new(dir),
+            std::path::Path::new(authority),
+        );
+    }
+    let read_only = export || args[0] == "--recover-result";
+    let restart = read_only || args[0] == "--resume-buy";
+    if restart && !export && args.len() != 3 {
         return Err("usage: --resume-buy MODEL OUTDIR".into());
     }
     if !restart
@@ -172,6 +263,9 @@ fn run() -> Result<()> {
         Some(parse_order(&args, network)?)
     };
     let dir = PathBuf::from(&args[2]);
+    if network || restart {
+        require_market()?;
+    }
     if !restart {
         if network && recovery::head(&dir).try_exists()? {
             return Err("independent buyer head already exists".into());
@@ -187,7 +281,7 @@ fn run() -> Result<()> {
     let _service_lock = close::lock(&dir)?;
     let model = PaidModel::load(std::path::Path::new(&args[1]))?;
     let verifier = model.verifier()?;
-    let outbox = dir.join("buyer");
+    let outbox;
     let (
         request,
         reservation,
@@ -200,7 +294,11 @@ fn run() -> Result<()> {
         mut records,
         saved,
     ) = if restart {
-        let cold = recovery::reopen(&dir)?;
+        let cold = recovery::reopen(&dir, read_only)?;
+        outbox = dir.join(format!(
+            "buyer-{}",
+            bs58::encode(cold.reservation.operator).into_string()
+        ));
         let (draft, recorded) = match cold.progress {
             recovery::Progress::Approved(approval) => (
                 Some(Purchase::resume_approved(
@@ -229,12 +327,12 @@ fn run() -> Result<()> {
     } else {
         let mut request = proposed.ok_or("missing new order")?;
         let scope = request.scope;
-        let (pool, delivery) = escrow::auction()?;
-        if pool.pool_scope() != scope {
-            return Err("unexpected auction deployment".into());
-        }
         let tender = Request {
-            id: draw_os_bytes().map_err(|e| format!("{e:?}"))?,
+            id: if network {
+                access::create(&dir)?
+            } else {
+                draw_os_bytes().map_err(|e| format!("{e:?}"))?
+            },
             model_plan: verifier.plan_digest(),
             policy: policy_digest(),
             scope: request.scope,
@@ -250,16 +348,11 @@ fn run() -> Result<()> {
             switch_cost: 0,
         };
         let mut local_key = None;
-        let (socket, plan, bid) = if network {
-            let (socket, plan, bid) =
-                directory::select(std::path::Path::new(&args[8]), tender, policy)?;
-            request.unit_price = bid.offer.unit_price;
-            eprintln!(
-                "Selected {} at {} quote per step",
-                socket.display(),
-                request.unit_price
-            );
-            (Some(socket), plan, bid)
+        let bids = if network {
+            directory::ranked(std::path::Path::new(&args[8]), tender, policy)?
+                .into_iter()
+                .map(|(path, plan, bid)| (Some(path), plan, bid))
+                .collect::<Vec<_>>()
         } else {
             let operator = ReceiptPqKey::from_xi(&[61; 32]);
             let bid = Offer {
@@ -282,42 +375,114 @@ fn run() -> Result<()> {
                 20,
             )?;
             local_key = Some(operator);
-            (None, plan, bid)
+            vec![(None, plan, bid)]
         };
-        let reserved = request.reservation()?;
+        let mut selected = None;
+        for (socket, plan, bid) in bids {
+            request.unit_price = bid.offer.unit_price;
+            request.worker = bid.offer.payee;
+            if escrow::worker_descriptor(request.worker).is_err() {
+                continue;
+            }
+            let candidate = if network {
+                dir.join(format!(
+                    "buyer-{}",
+                    bs58::encode(plan.leases[0].key_hash).into_string()
+                ))
+            } else {
+                dir.join("buyer")
+            };
+            let reserved = request.reservation()?;
 
-        let mut purchase = Purchase::new(&verifier, &request, &outbox, &[51; 32])?;
-        let approval = purchase.approval()?;
-        eprintln!("LOCAL FIXTURE ONLY: {approval}");
-        let terms = *purchase.terms();
-        let secret = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
-        let salt = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
-        let leaf = terms
-            .channel_note(QUOTE, reserved, &secret, salt)
-            .commitment();
-        let reservation = ReservationRequest::new(
-            &plan,
-            0,
-            Reservation {
-                operator: plan.leases[0].key_hash,
-                offer: &bid,
-                terms,
+            let mut purchase = Purchase::new(&verifier, &request, &candidate, &[51; 32])?;
+            let approval = purchase.approval()?;
+
+            let terms = *purchase.terms();
+            let secret = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
+            let salt = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
+            let leaf = terms
+                .channel_note(QUOTE, reserved, &secret, salt)
+                .commitment();
+            let reservation = ReservationRequest::new(
+                &plan,
+                0,
+                Reservation {
+                    operator: plan.leases[0].key_hash,
+                    offer: &bid,
+                    terms,
+                    leaf,
+                    activate_before: 21,
+                },
+            )?;
+            let funding_guard = if network {
+                capacity::funding_guard(leaf)?
+            } else {
+                None
+            };
+            let acceptance = if let Some(path) = &socket {
+                match directory::reserve(path, &reservation) {
+                    Ok(sig) => sig,
+                    Err(e) => {
+                        eprintln!(
+                            "Reservation unavailable at {} ({e}), trying next eligible bid",
+                            path.display()
+                        );
+                        continue;
+                    }
+                }
+            } else {
+                let digest = plan.reservation_digest(0, &reservation.reservation(), 20)?;
+                local_key
+                    .as_ref()
+                    .unwrap()
+                    .sign_message(&digest, RESERVATION_DOMAIN)
+                    .ok_or("reservation signature failed")?
+            };
+            plan.verify_reservations(&[reservation.reservation()], &[acceptance], 20)?;
+            selected = Some((
+                candidate,
+                socket,
+                reservation,
+                acceptance,
+                purchase,
+                approval,
                 leaf,
-                activate_before: 21,
-            },
-        )?;
-        let acceptance = if let Some(path) = &socket {
-            directory::reserve(path, &reservation)?
-        } else {
-            let digest = plan.reservation_digest(0, &reservation.reservation(), 20)?;
-            local_key
-                .as_ref()
-                .unwrap()
-                .sign_message(&digest, RESERVATION_DOMAIN)
-                .ok_or("reservation signature failed")?
-        };
-        plan.verify_reservations(&[reservation.reservation()], &[acceptance], 20)?;
+                secret,
+                salt,
+                funding_guard,
+            ));
+            break;
+        }
+        let (
+            path,
+            socket,
+            reservation,
+            acceptance,
+            mut purchase,
+            approval,
+            leaf,
+            secret,
+            salt,
+            funding_guard,
+        ) = selected.ok_or("no provider accepted the reservation")?;
+        outbox = path;
+        let terms = reservation.terms;
+        if let Some(path) = &socket {
+            eprintln!(
+                "Selected {} at {} quote per step",
+                path.display(),
+                request.unit_price
+            );
+            close::retain(&dir, "operator.pin", &reservation.operator)?;
+        }
+        eprintln!("LOCAL FIXTURE ONLY: {approval}");
         purchase.approve(&approval)?;
+        let mut shared = shared_market()?;
+        let (pool, delivery) = escrow::auction_on(shared.as_ref().and_then(|m| m.pool()).cloned())?;
+        if pool.pool_scope() != scope {
+            return Err("unexpected auction deployment".into());
+        }
+
         let bank = escrow::fund_with_opening(pool, delivery, terms, secret, salt)?;
         let opening = bank.opening()?;
         let lease = LiveLease::admit_local(
@@ -359,7 +524,18 @@ fn run() -> Result<()> {
         };
         // The local host exposes the new funding head only after its buyer
         // can recover the approved order without a second funding action.
+        if let Some(host) = &mut shared {
+            close::retain(&dir, "market.pin", &pin)?;
+            if network {
+                capacity::index_order(&dir, &reservation)?;
+            }
+            if host.commit(bank.funded_pool().clone())? != pin {
+                return Err("funded checkpoint differs".into());
+            }
+        }
         close::retain(&dir, "funded.pin", &pin)?;
+        drop(shared);
+        drop(funding_guard);
         eprintln!(
             "Funded local auction lease. Retain ledger pin {}",
             bs58::encode(pin).into_string()
@@ -406,6 +582,36 @@ fn run() -> Result<()> {
         constraint_book: [4; 50],
         publication: None,
     };
+    if read_only {
+        // Use only the originally admitted checkpoint for historical replay.
+        // Never return a service handle or reissue a frame from a closed lease.
+        let (bytes, inner) = saved.ok_or("no recorded service")?;
+        let (client, _) = dreggference_node::paid_service::PaidClient::resume_recorded(
+            &verifier,
+            &request.prompt,
+            request.temperature_q16,
+            &lease,
+            &outbox,
+            &[51; 32],
+            &mut policy,
+            &bytes,
+            inner,
+        )?;
+        if client.awaiting_ack()
+            || client.acknowledged_ticks() != request.steps
+            || client.tokens().len() != request.steps as usize
+        {
+            return Err("purchase has no completely acknowledged result".into());
+        }
+        if let Some(scope) = archive_context {
+            return archive::backup(&args, scope, reservation.operator);
+        }
+        println!(
+            "{}",
+            serde_json::json!({"tokens":client.tokens(),"verified_steps":request.steps,"source":"retained_controller"})
+        );
+        return Ok(());
+    }
     let mut local = None;
     let mut remote = None;
     let open_remote = |path: &std::path::Path, counter| -> Result<_> {

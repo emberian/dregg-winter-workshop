@@ -4,93 +4,105 @@ use dreggference_sdk::dreggfi_router::{ChainDomain, ChainShieldedPool};
 use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
 use std::{io::Read, os::unix::net::UnixListener, time::Duration};
 
+pub(super) fn order(
+    dir: &std::path::Path,
+    buyer: [u8; 32],
+) -> (
+    ReservationRequest,
+    LiveLease,
+    LiveLease,
+    dreggference_sdk::provider_market::Acceptance,
+) {
+    let mut pool = ChainShieldedPool::new(
+        ChainDomain::Solana {
+            cluster_genesis: [1; 32],
+            program_id: [2; 32],
+            pool_id: [3; 32],
+        },
+        12,
+    )
+    .unwrap();
+    let scope = pool.pool_scope();
+    let terms =
+        Pool5PayWordChannelTerms::open_from_seed(&[31; 32], 2, 3, 500, [41; 32], buyer).unwrap();
+    let secret = [43; 32];
+    let salt = [44; 24];
+    // Use the real local ledger deposit and admission checks; the socket
+    // peer cannot manufacture funding by naming an opening.
+    let note = terms.channel_note(QUOTE, 6, &secret, salt);
+    let leaf = note.commitment();
+    let (index, _) = pool.deposit_note(note).unwrap();
+    let lease =
+        LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20).unwrap();
+    let server_lease =
+        LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20).unwrap();
+    let key = ReceiptPqKey::from_xi(&[61; 32]);
+    let request = Request {
+        id: access::create(dir).unwrap(),
+        model_plan: [46; 32],
+        policy: [47; 32],
+        scope,
+        asset: QUOTE,
+        buyer,
+        deadline: 500,
+    };
+    let offer = Offer {
+        request,
+        payee: [41; 32],
+        unit_price: 3,
+        capacity: 2,
+        ready_at: 20,
+        slots_per_tick: 1,
+    }
+    .sign(*key.pk(), |m, c| key.sign_message(m, c))
+    .unwrap();
+    let plan = Market::default()
+        .award(
+            &request,
+            &BuyerPolicy {
+                ticks: 2,
+                cap: 6,
+                max_price: 3,
+                incumbent: None,
+                switch_cost: 0,
+            },
+            &[WorkerPin {
+                key_hash: key.pk_hash(),
+                payee: [41; 32],
+            }],
+            std::slice::from_ref(&offer),
+            20,
+        )
+        .unwrap();
+    let reservation = ReservationRequest::new(
+        &plan,
+        0,
+        Reservation {
+            operator: [48; 32],
+            offer: &offer,
+            terms,
+            leaf,
+            activate_before: 21,
+        },
+    )
+    .unwrap();
+    let digest = plan
+        .reservation_digest(0, &reservation.reservation(), 20)
+        .unwrap();
+    let acceptance = key.sign_message(&digest, RESERVATION_DOMAIN).unwrap();
+    (reservation, lease, server_lease, acceptance)
+}
+
 #[test]
 fn resident_authentication_gates_prompt_bytes() {
     for valid_signature in [false, true] {
-        let mut pool = ChainShieldedPool::new(
-            ChainDomain::Solana {
-                cluster_genesis: [1; 32],
-                program_id: [2; 32],
-                pool_id: [3; 32],
-            },
-            12,
-        )
-        .unwrap();
-        let scope = pool.pool_scope();
-        let terms =
-            Pool5PayWordChannelTerms::open_from_seed(&[31; 32], 2, 3, 500, [41; 32], [42; 32])
-                .unwrap();
-        let secret = [43; 32];
-        let salt = [44; 24];
-        // Use the real local ledger deposit and admission checks; the socket
-        // peer cannot manufacture funding by naming an opening.
-        let note = terms.channel_note(QUOTE, 6, &secret, salt);
-        let leaf = note.commitment();
-        let (index, _) = pool.deposit_note(note).unwrap();
-        let lease =
-            LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20)
-                .unwrap();
-        let server_lease =
-            LiveLease::admit_local(&pool, scope, QUOTE, index.into(), terms, secret, salt, 20)
-                .unwrap();
-        let key = ReceiptPqKey::from_xi(&[61; 32]);
-        let request = Request {
-            id: [45; 32],
-            model_plan: [46; 32],
-            policy: [47; 32],
-            scope,
-            asset: QUOTE,
-            buyer: [42; 32],
-            deadline: 500,
-        };
-        let offer = Offer {
-            request,
-            payee: [41; 32],
-            unit_price: 3,
-            capacity: 2,
-            ready_at: 20,
-            slots_per_tick: 1,
-        }
-        .sign(*key.pk(), |m, c| key.sign_message(m, c))
-        .unwrap();
-        let plan = Market::default()
-            .award(
-                &request,
-                &BuyerPolicy {
-                    ticks: 2,
-                    cap: 6,
-                    max_price: 3,
-                    incumbent: None,
-                    switch_cost: 0,
-                },
-                &[WorkerPin {
-                    key_hash: key.pk_hash(),
-                    payee: [41; 32],
-                }],
-                std::slice::from_ref(&offer),
-                20,
-            )
-            .unwrap();
-        let reservation = ReservationRequest::new(
-            &plan,
-            0,
-            Reservation {
-                operator: [48; 32],
-                offer: &offer,
-                terms,
-                leaf,
-                activate_before: 21,
-            },
-        )
-        .unwrap();
-        let digest = plan
-            .reservation_digest(0, &reservation.reservation(), 20)
-            .unwrap();
-        let acceptance = key.sign_message(&digest, RESERVATION_DOMAIN).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (reservation, lease, server_lease, acceptance) =
+            order(&dir.path().join("job"), [42; 32]);
+        let request = reservation.plan.request;
         let challenge =
             SessionChallenge::for_lease(&reservation, &acceptance, &lease, 20, 20, [49; 32])
                 .unwrap();
-        let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("service.sock");
         let listener = UnixListener::bind(&socket).unwrap();
         let retained = reservation.clone();
@@ -124,6 +136,7 @@ fn resident_authentication_gates_prompt_bytes() {
             }
             transport::send(&mut stream, 3, &signature).unwrap();
             if valid_signature {
+                access::authorize(&mut stream, &retained, reconstructed.digest()).unwrap();
                 let (tag, job) = transport::recv(&mut stream, 64).unwrap();
                 assert_eq!(tag, 4);
                 let expected: Vec<_> = [65536u32, 17, 29, 31]

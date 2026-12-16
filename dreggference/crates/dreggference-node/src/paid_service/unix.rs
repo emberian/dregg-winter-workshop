@@ -223,8 +223,8 @@ pub fn serve(
             }
             match tag {
                 FINISH => {
-                    if !request.is_empty() {
-                        return Err("unexpected finish payload".into());
+                    if !request.is_empty() || worker.voucher().tick == 0 {
+                        return Err("finish requires acknowledged service".into());
                     }
                     Ok(Vec::new())
                 }

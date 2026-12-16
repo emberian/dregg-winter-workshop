@@ -1,0 +1,655 @@
+//! Exclusive admission for a serial, independently pinned Unix operator.
+//! The listener owns the private state directory lock for this object's
+//! lifetime. Publish a signed acceptance only after hold succeeds. A lost
+//! response preserves the hold; a disconnect preserves the active job.
+//!
+//! FullPassTender's discovery queue additionally validates a live chain
+//! roster. Here the buyer pins the key directly. Reuse the signed SDK
+//! reservation statement and the queue's replay bound. The fixture clock
+//! never advances, so no slot or replay tombstone expires by wall time.
+use dreggference_node::worker_discovery::full_pass::queue::RETAINED_PER_SLOT;
+use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
+use dreggference_sdk::provider_market::ReservationRequest;
+use dreggference_wire::pool5::pool5_nullifier;
+use dreggference_wire::receipt::sha256;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+};
+use tempfile::NamedTempFile;
+
+type Word = [u8; 32];
+const SLOT: u64 = 20;
+const DOMAIN: &[u8] = b"dreggference/local-capacity/v1";
+
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone, Copy)]
+struct Ticket {
+    request: Word,
+    leaf: Word,
+    digest: Word,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct State {
+    owner: Word,
+    current: Option<(Ticket, bool)>, // active once the exact funded leaf was admitted
+    retired: Vec<(Word, Word)>,
+}
+
+pub(super) struct Capacity {
+    file: PathBuf,
+    state: State,
+    uncertain: bool,
+}
+
+// Written before the reservation RPC and held until publication. An
+// abandoned attempt is reclaimable only under BOTH this lock and the
+// authoritative market lock. Deleting an order never releases capacity.
+fn guard_path(root: &Path, leaf: Word) -> PathBuf {
+    root.join(format!("funding-{}", bs58::encode(leaf).into_string()))
+}
+
+pub(super) fn funding_guard(leaf: Word) -> Result<Option<File>, String> {
+    std::env::var_os("DREGG_MARKET_ROOT")
+        .map(|root| new_guard(Path::new(&root), leaf).map_err(|e| e.to_string()))
+        .transpose()
+}
+
+fn new_guard(root: &Path, leaf: Word) -> super::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if !root.try_exists()? {
+        drop(LocalMarket::open(root)?);
+    }
+    let guard = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(guard_path(root, leaf))?;
+    guard.try_lock()?;
+    guard.sync_all()?;
+    File::open(root)?.sync_all()?;
+    Ok(guard)
+}
+
+fn locator(leaf: Word) -> String {
+    format!(".funding-order-{}", bs58::encode(leaf).into_string())
+}
+
+// A locator is a hint only. The operator independently checks the opening,
+// the ordered funding pin and the exact spend. It never reads order.json,
+// the user's prompt, a wallet key or the buyer checkpoint.
+pub(super) fn index_order(dir: &Path, reservation: &ReservationRequest) -> super::Result<()> {
+    if std::env::var_os("DREGG_MARKET_ROOT").is_none() {
+        return Ok(());
+    }
+    index(dir, reservation)
+}
+
+fn index(dir: &Path, r: &ReservationRequest) -> super::Result<()> {
+    super::resident::validate_dir(dir)?;
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let key = locator(r.leaf);
+    let name = dir
+        .file_name()
+        .and_then(|p| p.to_str())
+        .ok_or("invalid funding locator")?;
+    let bytes = [
+        r.terms.max_ticks.to_le_bytes().as_slice(),
+        &r.terms.unit_price.to_le_bytes(),
+        &r.terms.expiry_slot.to_le_bytes(),
+        name.as_bytes(),
+    ]
+    .concat();
+    let path = parent.join(&key);
+    if path.try_exists()? {
+        if read_exact_size(&path, bytes.len())? != bytes {
+            return Err("conflicting funding locator".into());
+        }
+        return Ok(());
+    }
+    super::close::retain(parent, &key, &bytes)
+}
+
+fn read_exact_size(path: &Path, size: usize) -> super::Result<Vec<u8>> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_file() || meta.len() != size as u64 {
+        return Err("invalid funding metadata".into());
+    }
+    let mut data = vec![0; size];
+    File::open(path)?.read_exact(&mut data)?;
+    Ok(data)
+}
+
+fn timed_out(market: &LocalMarket, ledger_root: &Path, leaf: Word) -> super::Result<bool> {
+    let path = ledger_root.join(locator(leaf));
+    if !path.try_exists()? {
+        return Ok(false);
+    }
+    let n = usize::try_from(path.symlink_metadata()?.len())?;
+    if !(25..=124).contains(&n) {
+        return Err("invalid funding locator".into());
+    }
+    let data = read_exact_size(&path, n)?;
+    let id = std::str::from_utf8(&data[24..])?;
+    // Validate the entire component before joining the trusted root.
+    if Path::new(id).file_name().and_then(|n| n.to_str()) != Some(id) {
+        return Err("invalid funding component".into());
+    }
+    let dir = ledger_root.join(id);
+    super::resident::validate_dir(&dir)?;
+    // A crash after host.commit can precede publication of funded.pin.
+    // The earlier candidate pin is usable only if ordered by this host.
+    let head = dir.join("market.pin");
+    let head = if head.try_exists()? {
+        head
+    } else {
+        dir.join("funded.pin")
+    };
+    if !head.try_exists()? {
+        return Ok(false);
+    }
+    let pin = read_exact_size(&head, 32)?.as_slice().try_into()?;
+    if !market.contains(pin)? {
+        return Ok(false);
+    }
+    let (o, terms) = super::codec::read_opening(
+        &dir,
+        u64::from_le_bytes(data[0..8].try_into()?),
+        u64::from_le_bytes(data[8..16].try_into()?),
+        u64::from_le_bytes(data[16..24].try_into()?),
+    )?;
+    let amount = terms
+        .registered_amount()
+        .map_err(|_| "invalid reservation amount")?;
+    let channel = terms.channel_note(super::QUOTE, amount, &o.secret, o.salt);
+    let idx = u64::from(o.index);
+    let nf = pool5_nullifier(&terms.channel_key(&o.secret), &leaf, idx, &o.scope);
+    let Some(spent) = market.first_spend(nf)? else {
+        return Ok(false);
+    };
+    let funded = market.snapshot(pin)?;
+    if funded.current_root() != o.root
+        || funded.pool_scope() != o.scope
+        || funded.live_payword_leaf(&terms, &channel, idx, &o.secret) != Some(leaf)
+    {
+        return Err("funding locator differs from held leaf".into());
+    }
+    let prior = market.snapshot(
+        market
+            .predecessor(spent)?
+            .ok_or("missing refund predecessor")?,
+    )?;
+    let after = market.snapshot(spent)?;
+    let first = prior.tree().len();
+    let refund = terms.payer_refund_note(super::QUOTE, amount, o.salt);
+    Ok(after.tree().len() == first + 1
+        && after.leaf_commitment(first.into()) == Some(refund.commitment())
+        && prior.vault_balance(&super::QUOTE) == after.vault_balance(&super::QUOTE))
+}
+
+impl Capacity {
+    /// Run only between connections while the serial operator lock is held.
+    /// An unknown, unspent, or otherwise closed lease is never a timeout.
+    pub(super) fn reconcile(&mut self, ledger_root: &Path) -> Result<bool, String> {
+        let Some(root) = std::env::var_os("DREGG_MARKET_ROOT") else {
+            return Ok(false);
+        };
+        self.reconcile_at(ledger_root, Path::new(&root))
+            .map_err(|e| e.to_string())
+    }
+
+    fn reconcile_at(&mut self, ledger_root: &Path, root: &Path) -> super::Result<bool> {
+        if self.uncertain {
+            return Err("reopen operator after uncertain reservation write".into());
+        }
+        let Some((ticket, active)) = self.state.current else {
+            return Ok(false);
+        };
+        let guard_path = guard_path(root, ticket.leaf);
+        let guard = if !active && guard_path.try_exists()? {
+            let f = File::options().write(true).open(&guard_path)?;
+            match f.try_lock() {
+                Ok(()) => Some(f),
+                Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            None
+        };
+        if guard.is_none() && !ledger_root.join(locator(ticket.leaf)).try_exists()? {
+            return Ok(false);
+        }
+        let market = LocalMarket::open(root)?;
+        let abandoned = guard.is_some()
+            && market.pool().is_none_or(|p| {
+                !(0..p.tree().len()).any(|i| p.leaf_commitment(i.into()) == Some(ticket.leaf))
+            });
+        if !abandoned && !timed_out(&market, ledger_root, ticket.leaf)? {
+            return Ok(false);
+        }
+        self.retire(ticket)?;
+        Ok(true)
+    }
+
+    pub(super) fn open(dir: &Path, operator: Word, restart: bool) -> Result<Self, String> {
+        if operator == [0; 32] {
+            return Err("missing operator key".into());
+        }
+        let file = dir.join("capacity.v1");
+        let state = if restart {
+            let mut bytes = Vec::new();
+            File::open(&file)
+                .and_then(|f| {
+                    f.take((RETAINED_PER_SLOT * 64 + 512) as u64)
+                        .read_to_end(&mut bytes)
+                })
+                .map_err(|e| format!("cannot reopen operator capacity: {e}"))?;
+            // Detect a damaged private snapshot before interpreting a phase or
+            // sequence length. The directory owner remains the rollback authority.
+            let (checksum, body) = bytes.split_at_checked(32).ok_or("short capacity record")?;
+            if sha256(&[DOMAIN, body]).as_slice() != checksum {
+                return Err("damaged capacity record".into());
+            }
+            let state: State = bincode::deserialize(body).map_err(|_| "invalid capacity record")?;
+            if state.owner != operator
+                || state.retired.len() + usize::from(state.current.is_some()) > RETAINED_PER_SLOT
+                || bincode::serialize(&state)
+                    .map_err(|e| e.to_string())?
+                    .as_slice()
+                    != body
+            {
+                return Err("wrong operator or invalid capacity snapshot".into());
+            }
+            state
+        } else {
+            State {
+                owner: operator,
+                current: None,
+                retired: Vec::new(),
+            }
+        };
+        let mut cap = Self {
+            file,
+            state,
+            uncertain: false,
+        };
+        if !restart {
+            cap.commit(cap.state.clone(), true)?;
+        }
+        Ok(cap)
+    }
+
+    fn commit(&mut self, next: State, initial: bool) -> Result<(), String> {
+        let dir = self.file.parent().ok_or("missing capacity directory")?;
+        let mut tmp = NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        let bytes = bincode::serialize(&next).map_err(|e| e.to_string())?;
+        tmp.write_all(&sha256(&[DOMAIN, &bytes]))
+            .and_then(|_| tmp.write_all(&bytes))
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        // A failed directory sync after publication must never re-offer
+        // the slot based on stale in-memory state. Reopen it first.
+        self.uncertain = true;
+        if initial {
+            tmp.persist_noclobber(&self.file)
+                .map_err(|e| e.to_string())?;
+        } else {
+            tmp.persist(&self.file).map_err(|e| e.to_string())?;
+        }
+        File::open(dir)
+            .and_then(|d| d.sync_all())
+            .map_err(|e| e.to_string())?;
+        self.state = next;
+        self.uncertain = false;
+        Ok(())
+    }
+
+    fn ticket(&self, r: &ReservationRequest) -> Result<Ticket, String> {
+        if self.uncertain {
+            return Err("reopen operator after uncertain reservation write".into());
+        }
+        if r.operator != self.state.owner
+            || r.index != 0
+            || r.plan.leases.len() != 1
+            || r.plan.leases[0].key_hash != self.state.owner
+        {
+            return Err("different operator or split allocation".into());
+        }
+        r.plan.check_terms(&[r.terms]).map_err(|e| e.to_string())?;
+        let digest = r
+            .plan
+            .reservation_digest(0, &r.reservation(), SLOT)
+            .map_err(|e| e.to_string())?;
+        Ok(Ticket {
+            request: r.plan.request.id,
+            leaf: r.leaf,
+            digest,
+        })
+    }
+
+    pub(super) fn available(&self) -> bool {
+        !self.uncertain
+            && self.state.current.is_none()
+            && self.state.retired.len() < RETAINED_PER_SLOT
+    }
+
+    pub(super) fn hold(&mut self, r: &ReservationRequest) -> Result<Word, String> {
+        let ticket = self.ticket(r)?;
+        if self.state.current == Some((ticket, false)) {
+            return Ok(ticket.digest);
+        }
+        if !self.available()
+            || self
+                .state
+                .retired
+                .iter()
+                .any(|&(id, leaf)| id == ticket.request || leaf == ticket.leaf)
+        {
+            return Err("provider busy or reservation previously closed".into());
+        }
+        let mut next = self.state.clone();
+        next.current = Some((ticket, false));
+        self.commit(next, false)?;
+        Ok(ticket.digest)
+    }
+
+    /// Call only after funding observation and authentication. The same
+    /// active lease may reconnect to recover its original journal.
+    pub(super) fn activate(&mut self, r: &ReservationRequest) -> Result<(), String> {
+        let ticket = self.ticket(r)?;
+        match self.state.current {
+            Some((current, active)) if current == ticket => {
+                if active {
+                    return Ok(());
+                }
+                let mut next = self.state.clone();
+                next.current = Some((ticket, true));
+                self.commit(next, false)
+            }
+            _ => Err("missing or conflicting operator reservation".into()),
+        }
+    }
+
+    pub(super) fn finish(&mut self, r: &ReservationRequest) -> Result<(), String> {
+        self.release(r, true)
+    }
+
+    /// Local wallet coordination only. The caller must independently
+    /// establish abandonment before funding. A missing socket reply or
+    /// missing file is never a reason to cancel.
+    #[allow(dead_code)]
+    pub(super) fn cancel(&mut self, r: &ReservationRequest) -> Result<(), String> {
+        self.release(r, false)
+    }
+
+    fn release(&mut self, r: &ReservationRequest, active: bool) -> Result<(), String> {
+        let ticket = self.ticket(r)?;
+        if self.state.current != Some((ticket, active)) {
+            return Err("reservation identity or phase differs".into());
+        }
+        self.retire(ticket)
+    }
+
+    fn retire(&mut self, ticket: Ticket) -> Result<(), String> {
+        let mut next = self.state.clone();
+        next.current = None;
+        next.retired.push((ticket.request, ticket.leaf));
+        self.commit(next, false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dreggference_node::receipt_pq::ReceiptPqKey;
+    use dreggference_sdk::provider_market::{
+        BuyerPolicy, Market, Offer, Request, Reservation, WorkerPin, RESERVATION_DOMAIN,
+    };
+    use dreggference_wire::pool5_payword::Pool5PayWordChannelTerms;
+    use std::fs;
+
+    fn order(key: &ReceiptPqKey, id: u8, leaf: u8) -> ReservationRequest {
+        let terms =
+            Pool5PayWordChannelTerms::open_from_seed(&[leaf; 32], 2, 2, 500, [7; 32], [6; 32])
+                .unwrap();
+        proposal(
+            key,
+            id,
+            [4; 32],
+            terms,
+            terms
+                .channel_note(super::super::QUOTE, 4, &[8; 32], [9; 24])
+                .commitment(),
+        )
+    }
+
+    fn proposal(
+        key: &ReceiptPqKey,
+        id: u8,
+        scope: Word,
+        terms: Pool5PayWordChannelTerms,
+        leaf: Word,
+    ) -> ReservationRequest {
+        let request = Request {
+            id: [id; 32],
+            model_plan: [2; 32],
+            policy: [3; 32],
+            scope,
+            asset: super::super::QUOTE,
+            buyer: terms.payer_refund_owner_root,
+            deadline: 500,
+        };
+        let payee = terms.payee_owner_root;
+        let bid = Offer {
+            request,
+            payee,
+            unit_price: 2,
+            capacity: 5,
+            ready_at: SLOT,
+            slots_per_tick: 1,
+        }
+        .sign(*key.pk(), |m, c| key.sign_message(m, c))
+        .unwrap();
+        let policy = BuyerPolicy {
+            ticks: 2,
+            cap: 4,
+            max_price: 2,
+            incumbent: None,
+            switch_cost: 0,
+        };
+        let plan = Market::default()
+            .award(
+                &request,
+                &policy,
+                &[WorkerPin {
+                    key_hash: key.pk_hash(),
+                    payee,
+                }],
+                std::slice::from_ref(&bid),
+                SLOT,
+            )
+            .unwrap();
+        ReservationRequest::new(
+            &plan,
+            0,
+            Reservation {
+                operator: key.pk_hash(),
+                offer: &bid,
+                terms,
+                leaf,
+                activate_before: SLOT + 1,
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn lost_hold_reply_and_active_disconnect_keep_the_original_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ReceiptPqKey::from_xi(&[99; 32]);
+        let open = |resume| Capacity::open(dir.path(), key.pk_hash(), resume).unwrap();
+        let mut first = open(false);
+        let a = order(&key, 11, 12);
+        let b = order(&key, 13, 14);
+        assert!(first.available());
+        assert!(first.activate(&a).is_err());
+        first.hold(&a).unwrap();
+        let receipt = key
+            .sign_message(&first.ticket(&a).unwrap().digest, RESERVATION_DOMAIN)
+            .unwrap();
+        drop(first);
+        // The acceptance was lost before delivery. The same proposal
+        // can recover the original deterministic signature.
+        let mut resumed = open(true);
+        assert!(!resumed.available());
+        assert!(resumed.hold(&b).is_err());
+        assert!(resumed.hold(&order(&key, 11, 14)).is_err());
+        resumed.hold(&a).unwrap();
+        let retry = key
+            .sign_message(&resumed.ticket(&a).unwrap().digest, RESERVATION_DOMAIN)
+            .unwrap();
+        assert_eq!(receipt, retry);
+        a.plan
+            .verify_reservations(&[a.reservation()], &[retry], SLOT)
+            .unwrap();
+        assert!(resumed.finish(&a).is_err());
+        assert!(resumed.activate(&b).is_err());
+        resumed.activate(&a).unwrap();
+        drop(resumed);
+        let mut active = open(true);
+        assert!(active.cancel(&a).is_err());
+        assert!(active.hold(&b).is_err());
+        assert!(active.finish(&b).is_err());
+        active.activate(&a).unwrap();
+        active.finish(&a).unwrap();
+        drop(active);
+        let mut next = open(true);
+        assert!(next.available());
+        assert!(next.hold(&a).is_err());
+        assert!(next.hold(&order(&key, 11, 14)).is_err());
+        assert!(next.hold(&order(&key, 13, 12)).is_err());
+        next.hold(&b).unwrap();
+        next.cancel(&b).unwrap();
+        assert!(next.available());
+        assert!(next.activate(&b).is_err());
+        assert!(next.hold(&b).is_err());
+    }
+
+    #[test]
+    fn restart_refuses_missing_changed_and_wrong_owner_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = [23; 32];
+        assert!(Capacity::open(dir.path(), owner, true).is_err());
+        let cap = Capacity::open(dir.path(), owner, false).unwrap();
+        let path = cap.file.clone();
+        drop(cap);
+        assert!(Capacity::open(dir.path(), owner, false).is_err());
+        assert!(Capacity::open(dir.path(), [24; 32], true).is_err());
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 1;
+        fs::write(&path, &bytes).unwrap();
+        assert!(Capacity::open(dir.path(), owner, true).is_err());
+        bytes[0] ^= 1;
+        bytes.push(0);
+        fs::write(&path, bytes).unwrap();
+        assert!(Capacity::open(dir.path(), owner, true).is_err());
+    }
+
+    #[test]
+    fn missing_or_busy_guard_never_releases_a_hold() -> super::super::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let key = ReceiptPqKey::from_xi(&[35; 32]);
+        let proposal = order(&key, 43, 14);
+        let mut capacity = Capacity::open(tmp.path(), key.pk_hash(), false)?;
+        let market = tmp.path().join("market");
+        capacity.hold(&proposal)?;
+        assert!(!capacity.reconcile_at(tmp.path(), &market)?);
+        let guard = new_guard(&market, proposal.leaf)?;
+        assert!(new_guard(&market, proposal.leaf).is_err());
+        assert!(!capacity.reconcile_at(tmp.path(), &market)?);
+        assert!(!capacity.available());
+        drop(guard);
+        assert!(capacity.reconcile_at(tmp.path(), &market)?);
+        assert!(capacity.available());
+        assert!(capacity.hold(&proposal).is_err());
+        let next = order(&key, 44, 15);
+        let guard = new_guard(&market, next.leaf)?;
+        capacity.hold(&next)?;
+        capacity.activate(&next)?;
+        drop(guard);
+        assert!(!capacity.reconcile_at(tmp.path(), &market)?);
+        assert!(!capacity.available());
+        Ok(())
+    }
+
+    #[test]
+    fn only_committed_full_refund_releases_a_funded_booking() -> super::super::Result<()> {
+        use super::super::{close, codec, escrow, tier, QUOTE};
+        use dreggference_wire::pool5::DrgPool5Note;
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("market");
+        let dir = tmp.path().join("order");
+        fs::create_dir(&dir)?;
+        let key = ReceiptPqKey::from_xi(&[37; 32]);
+        let (pool, delivery) = escrow::auction()?;
+        let scope = pool.pool_scope();
+        let terms = Pool5PayWordChannelTerms::open_from_seed(
+            &[35; 32],
+            2,
+            2,
+            500,
+            escrow::worker_root()?,
+            escrow::buyer_root()?,
+        )
+        .unwrap();
+        let bank = escrow::fund(pool, delivery, terms)?;
+        let r = proposal(&key, 30, scope, terms, bank.leaf);
+        let guard = new_guard(&root, r.leaf)?;
+        let mut cap = Capacity::open(tmp.path(), key.pk_hash(), false)?;
+        cap.hold(&r)?;
+        codec::provision(&dir, bank.opening()?, terms)?;
+        let pin = LocalMarket::open(&root)?.commit(bank.funded_pool().clone())?;
+        // Exercise a lost post-commit publication. Only the candidate and
+        // independently ordered market checkpoint survived.
+        close::retain(&dir, "market.pin", &pin)?;
+        index(&dir, &r)?;
+        index(&dir, &r)?;
+        assert!(index(&tmp.path().join("other"), &r).is_err());
+        drop(guard);
+        // Unlocked marker with a committed funding leaf is not abandonment.
+        assert!(!cap.reconcile_at(tmp.path(), &root)?);
+        let claim = bank.opening()?.prove(terms, 0, terms.pay_root)?;
+        let mut host = bank.into_funded_pool();
+        host.settle_payword(
+            &claim.stmt,
+            &claim.proof,
+            tier(),
+            500,
+            [79; 32],
+            [80; 32],
+            claim.envelopes,
+        )
+        .map_err(|e| format!("{e:?}"))?;
+        // An uncommitted candidate has no authority to reclaim a slot.
+        assert!(!cap.reconcile_at(tmp.path(), &root)?);
+        cap.activate(&r)?;
+        drop(cap);
+        let mut cap = Capacity::open(tmp.path(), key.pk_hash(), true)?;
+        assert!(!cap.reconcile_at(tmp.path(), &root)?);
+        let mut market = LocalMarket::open(&root)?;
+        market.commit(host.clone())?;
+        host.deposit_note(DrgPool5Note::standard(QUOTE, 8, [36; 32], [37; 24]))
+            .map_err(|e| format!("{e:?}"))?;
+        market.commit(host)?;
+        drop(market);
+        assert!(cap.reconcile_at(tmp.path(), &root)?);
+        assert!(cap.available());
+        assert!(cap.hold(&r).is_err());
+        Ok(())
+    }
+}
