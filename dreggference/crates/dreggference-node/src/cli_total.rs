@@ -349,13 +349,29 @@ fn onchain_mldsa44_pin(
     Ok(id.mldsa44_pk_hash)
 }
 
+// Credit admission needs a fresh confirmed observation. The receipt clock
+// deliberately tolerates source outages and therefore cannot authorize a tab.
+fn confirmed_tab_slot(rpc_url: &str, min_slot: u64, expiry: u64) -> Result<u64, String> {
+    use crate::chain::{ChainClient, RpcChainClient};
+    let slot = RpcChainClient::new(rpc_url)
+        .and_then(|rpc| rpc.get_slot())
+        .map_err(|_| "cannot confirm current slot for tab payment".to_string())?;
+    if slot < min_slot {
+        return Err("confirmed slot precedes --min-slot for tab payment".into());
+    }
+    if slot >= expiry {
+        return Err("tab expired before attaching the worker".into());
+    }
+    Ok(slot)
+}
+
 /// The client's live slot for a run: starts at `start` (or the RPC's slot, if later), advances by
 /// wall clock, and re-anchors on `rpc_url`'s `getSlot` every 10 s and on every slot-skew refresh,
 /// so receipts signed at the live chain slot stay inside `max_slot_skew` for the whole run.
-fn live_slot_clock(rpc_url: &str, start: u64) -> SlotClock {
+fn live_slot_clock(rpc_url: &str, start: u64, confirmed: Option<u64>) -> SlotClock {
     use crate::chain::{ChainClient, RpcChainClient};
     let read = |url: &str| RpcChainClient::new(url).ok()?.get_slot().ok();
-    let first = read(rpc_url).unwrap_or(0);
+    let first = confirmed.or_else(|| read(rpc_url)).unwrap_or(0);
     let url = rpc_url.to_string();
     SlotClock::wall_with_source(start.max(first), Duration::from_secs(10), move || read(&url))
 }
@@ -1305,7 +1321,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
             manifest_root,
             packed_gpu_rows,
         } => {
-            let slot_clock = live_slot_clock(rpc_url, opts.dispute.as_ref().map_or(0, |d| d.min_slot));
+            let min_slot = opts.dispute.as_ref().map_or(0, |d| d.min_slot);
+            let confirmed = payment.as_ref()
+                .map(|(session, _)| confirmed_tab_slot(rpc_url, min_slot, session.open_args().expiry_slot))
+                .transpose()?;
+            let slot_clock = live_slot_clock(rpc_url, min_slot, confirmed);
             let worker_auth_cfg = match &opts.dispute {
                 Some(d) => {
                     let client_sk = ed448_signing_key(&d.keypair_path)?;
@@ -1399,7 +1419,11 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                 let mut ticks_at_start = 0u32;
                 if let (Some(tab), Some((session, fee))) = (&opts.tab, payment) {
                     let open = session.open_args();
-                    if slot_clock.maybe_refresh() >= open.expiry_slot {
+                    // Building a cache can take minutes. Recheck immediately
+                    // before attaching, even when the periodic refresh is not due.
+                    let fresh = confirmed_tab_slot(rpc_url, confirmed.unwrap_or(min_slot), open.expiry_slot)?;
+                    slot_clock.observe(fresh);
+                    if slot_clock.now() >= open.expiry_slot {
                         return Err("tab expired before attaching the worker".into());
                     }
                     eprintln!(

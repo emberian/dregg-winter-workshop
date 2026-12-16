@@ -5,6 +5,7 @@ Dreggference supports encrypted projection queries and independently verified Te
 | What you buy | What the worker sees | When payment can move |
 | --- | --- | --- |
 | [Encrypted matrix query](../docs/notes/inference-protocol-paths.md) | Masked activations and public weights | The direct client checks the signed answer, sketch and decryption. Packed mode may advance credit at connection. |
+| [Encrypted 2B continuation on a local auction lease](../docs/notes/compute-log.md) | Public model and encrypted trunk queries. The client keeps the prompt and vocabulary head local. | The private_purchase example releases one cumulative Pool5 tick per 24 checked projections. Test identities and a local ledger. |
 | [Verified token](../docs/notes/paid-inference-cli.md) | The prompt and generation history | Lair accepts whole-pass replay before authorizing each cumulative Pool5 tick. The native command currently runs both roles locally. |
 | [Local multi-provider exercise](../docs/notes/funded-inference.md) | Authorized prompt and continuation | Separate processes earn ticks on two leases funded by auction change. The ledger and identities are fixtures. |
 
@@ -132,21 +133,28 @@ cargo test --release -p dreggference-node --test http_tab_e2e
 
 ### Confidential Ternary Bonsai 2.5 Inference (`bonsai-infer` / `bonsai-reference`)
 
+Use the [local funded exercise](../docs/notes/compute-log.md) to run the pinned encrypted continuation with buyer and worker recovery. The commands below use the independent native DPW1 path. Supply your own GGUF, client Ed448 signing key and authenticated worker identities. Verify the model file separately. An Ed448 key and ML-DSA-44 key hash identify the worker, not the GGUF. For a tab, confirm both pins belong to its payee. A direct `--mldsa44-pin` bypasses the on-chain operator lookup.
+
+The paid example requires a funded `open-tab` session and local slot source. The worker may request advance credit at attachment. Later charges accrue per accepted packed query, even when the token fails. Keep vouchers private. See the [native checks](../docs/notes/compute-cli.md).
+
 ```bash
 # Confidential inference against a pinned remote GPU dark-pouw-worker (with optional warm standby + Dispute58 receipts)
 dreggference-node bonsai-infer \
   --gguf Ternary-Bonsai-2.5-27B-PTQ1_0.gguf \
-  --worker 127.0.0.1:9100 --worker-pubkey <WORKER_ED448_HEX114> \
-  --standby-worker 127.0.0.1:9101 --standby-worker-pubkey <STANDBY_ED448_HEX114> \
-  --dispute-keypair client_ed448.key --channel <CHANNEL_HEX64> --dispute-evidence-out evidence.json \
+  --worker 127.0.0.1:9100 --worker-pubkey "$WORKER_ED448_HEX114" --mldsa44-pin "$WORKER_MLDSA44_HASH" \
+  --standby-worker 127.0.0.1:9101 --standby-worker-pubkey "$STANDBY_ED448_HEX114" \
+  --standby-mldsa44-pin "$STANDBY_MLDSA44_HASH" \
+  --dispute-keypair client_ed448.key --channel "$CHANNEL_HEX64" --dispute-evidence-out evidence.json \
   --security 80 --chunk-w 32 --act-bits 10 --max-new 16
 
 # One pinned Vulkan / Metal llama-dark-pouw-worker, R = 8 rows per packed query, paid from the DRGTAB01
-# escrow of a session file written by open-tab; prints the DVCH0001 voucher for claim-tab --voucher
+# escrow. Save the cumulative voucher for claim-tab --voucher.
 dreggference-node bonsai-infer \
   --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf \
-  --worker 127.0.0.1:9100 --worker-pubkey <WORKER_ED448_HEX114> \
-  --packed-gpu 8 --dsketch-cache bonsai2b.dsketch --tab-session tab.session --tab-voucher-out tab.voucher --max-new 4
+  --worker 127.0.0.1:9100 --worker-pubkey "$WORKER_ED448_HEX114" --mldsa44-pin "$WORKER_MLDSA44_HASH" \
+  --dispute-keypair client_ed448.key --packed-gpu 8 --local-cpu-lm-head \
+  --security 80 --chunk-w 8 --act-bits 10 --verifiable-token --tokens 760,6511,314,9338,369 \
+  --dsketch-cache bonsai2b.dsketch --tab-session tab.session --tab-voucher-out tab.voucher --max-new 2
 
 # Local CPU development & exact FP32 parity check (requires explicit --in-process-dev)
 dreggference-node bonsai-infer --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --in-process-dev --max-new 4 --verify-fp32
@@ -158,9 +166,9 @@ dreggference-node bonsai-reference --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --max-
 ```bash
 # Transcode PTQ1_0 projections from GGUF v3 into per-column .ptq1 tiles + import.json (+ Dispute58 court roots)
 dreggference-node import-gguf --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --out-dir bonsai2b --layers 0..4 --compute-court-roots
-dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80 --out bonsai2b.dsketch
+dreggference-node export-sketch --import-dir bonsai2b --model-id 2 --security 80 --out model.dsketch
 
-# Prebuild the packed cache used by bonsai-infer --packed-gpu 8 --dsketch bonsai2b.dsketch
+# Prebuild the separate packed cache for --packed-gpu 8 --local-cpu-lm-head
 dreggference-node build-dsketch --gguf Ternary-Bonsai-2-2B-PTQ1_0.gguf --security everyday80 --packed-rows 8 --out bonsai2b.dsketch
 
 # Run a bonded worker (DRGBIN01 + HTTP/1.1 Keep-Alive, optional crash-persistent Ed448 journal)
