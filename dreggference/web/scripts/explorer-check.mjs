@@ -14,6 +14,22 @@ try {
   const { replay } = await s.ssrLoadModule("/src/replay-proof.ts");
   const { transaction: tx, pool, path, leaf } = data;
   const fill = inspect(tx, pool, SAMPLE);
+  // The first wSOL delivery creates the destination vault token account.
+  // A missing balance on an already existing account must still fail.
+  const created = structuredClone(tx);
+  created.meta.preTokenBalances = created.meta.preTokenBalances.filter(b => b.accountIndex !== 17);
+  assert.throws(() => inspect(created, pool, SAMPLE));
+  created.meta.preBalances[17] = 0;
+  const dst = created.meta.postTokenBalances.find(b => b.accountIndex === 17);
+  dst.uiTokenAmount.amount = String(fill.buy);
+  assert.equal(inspect(created, pool, SAMPLE).buy, fill.buy);
+  dst.uiTokenAmount.amount = String(fill.buy - 1n);
+  assert.throws(() => inspect(created, pool, SAMPLE));
+  dst.uiTokenAmount.amount = String(fill.buy);
+  created.meta.postTokenBalances.push(structuredClone(dst));
+  assert.throws(() => inspect(created, pool, SAMPLE));
+  created.meta.postTokenBalances = created.meta.postTokenBalances.filter(b => b.accountIndex !== 17);
+  assert.throws(() => inspect(created, pool, SAMPLE));
   const costs = JSON.parse(file("coreceipt-cost.json"));
   const captured = (history, archive, fee = tx.meta.fee) => capturedCosts(history, archive, fee);
   assert.equal(captured(data.history, costs), costs);
