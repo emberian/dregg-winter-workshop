@@ -1,5 +1,4 @@
 import { createMemo, createSignal, createUniqueId, For, type JSX } from "solid-js";
-import css from "./webgpu.css?url";
 
 // Public geometry only. See buyer-wasm/gpu/worker.js and adjoint.wgsl at this revision.
 const source = "https://github.com/emberian/dregg-winter-workshop/blob/fabeab3a029347bab01e2a26c3262733820ab1aa/";
@@ -145,7 +144,6 @@ export function WebGpuPlate(props:Props = {}) {
   const polys = () => 8+Math.ceil(shape().k/N);
   const dispatches = () => 1 + (2 + N/2/steps)*batches().length;
   return <section class="gpu-plate" aria-label="WebGPU private check setup">
-    <link rel="stylesheet" href={css}/>
     <div class="gpu-title">
       <div class="gpu-print">Buyer · Optional WebGPU setup</div>
       <div class="gpu-print">Schematic · R1 / Everyday80</div>

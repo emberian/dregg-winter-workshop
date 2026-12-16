@@ -64,9 +64,10 @@ async function inspectSettlement(page, base, funded) {
   await slider.press("ArrowRight");
   await byte(3709);
   assert.equal(await slider.getAttribute("aria-valuenow"),"2");
-  await chart.locator('[aria-label="Open output 2"]').click();
-  await chart.locator('[aria-label="Level 6 of output path"]').click();
+  await chart.getByRole("button", { name: /^Leaf 2\b/ }).click();
+  await chart.getByRole("button", { name: /^Level 6, input position/ }).click();
   await byte(485);
+  assert.match(decodeURIComponent(page.url()), /\/output\/1\/path\/485$/);
   const links=chart.locator(".im-code a");
   assert(await links.count() >= 3);
   for (const link of await links.all()) {
@@ -81,7 +82,7 @@ async function inspectSettlement(page, base, funded) {
   await chart.locator('[aria-label="Inspect nullifier 3"]').click();
   await byte(0);
   assert.match(decodeURIComponent(page.url()), /\/marker\/3\/0$/);
-  await chart.locator('[aria-label="Switch to the other stage"]').click();
+  await chart.getByRole("button", { name: /^View fill/ }).click();
   assert.equal(await page.textContent('.im-switch button[aria-pressed="true"]'),"Swap fill");
   console.log("Image settlement selected write #2 at 3709 and second output path level 6 at 485.");
 }
@@ -103,19 +104,23 @@ try {
   const files = new Map();
   const controls = ["transfer", "swap", "funded", "payword"];
   const captures = JSON.parse(readFileSync("src/proof-captures.json"));
-  for (const name of [...controls, "send", "return", "payword-1"]) {
+  for (const name of [...controls, "send", "return", "payword-1", "payword-browser"]) {
     if (controls.includes(name)) {
       await page.click("#" + name + "-example");
     } else {
       const [sig] = Object.entries(captures).find(([, pin]) => pin.name === name);
-      await page.fill("#sig",sig);
-      await page.press("#sig","Enter");
+      if (name === "payword-browser") await page.selectOption("#more-captures", sig);
+      else {
+        await page.fill("#sig",sig);
+        await page.press("#sig","Enter");
+      }
     }
     await page.waitForSelector("#explorer-view article:not([hidden]), #notice.bad");
     assert(await page.isVisible("#download"),await page.textContent("#notice"));
     const file = await download(page);
     files.set(name,file);
     const doc = JSON.parse(file);
+    if (name !== "transfer") assert.equal(new URL(page.url()).hash, "#explorer/" + doc.signature);
     const refs = await page.locator("#explorer-view a[href^='#image/']").evaluateAll(anchors =>
       anchors.map(a => decodeURIComponent(a.hash.slice("#image/".length))));
     const root = "tx/" + doc.signature;

@@ -1,5 +1,4 @@
 import { createEffect, createMemo, createSignal, createUniqueId, For, Show } from "solid-js";
-import sheet from "./argument-rack.css?url";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { bytesToHex, concatBytes, u32le } from "../encoding";
 import { proofLayout, type ProofPart } from "../proof-layout";
@@ -386,7 +385,6 @@ function Diagram(props: PlateProps & {model: Model}) {
   const socket = (p:ProofPart,when:number,label:string) =>
     <button type="button" title={span(p)} onClick={()=>pick(p,when)}>{label} ↗</button>;
   return <section class="arg-plate" aria-label="Inside the SLAB proof">
-    <link rel="stylesheet" href={sheet}/>
     <svg width="0" height="0" class="ar-defs" aria-hidden="true">
       <defs><linearGradient id={rim} x1="0" y1=".1" x2=".64" y2="1">
         <stop stop-color="#fff8c8"/><stop offset=".32" stop-color="#b69357"/>

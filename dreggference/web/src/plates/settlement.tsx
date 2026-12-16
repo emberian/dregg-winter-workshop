@@ -5,7 +5,6 @@ import { readStatement, type ProofEvidence } from "../evidence";
 import { pathTrace, statement } from "../coreceipt";
 import { hexToBytes } from "../encoding";
 import { explorerTransactionUrl } from "../api";
-import sheet from "./settlement-rack.css?url";
 
 const n = (x: number) => x.toLocaleString("en-US");
 const short = (x: string) => x.slice(0, 6) + "…" + x.slice(-5);
@@ -257,7 +256,6 @@ export function Settlement(p:PlateProps) {
   }
 
   return <section class="sr im-settlement" aria-label="Proof staging, verification and settlement on Solana Devnet">
-    <link rel="stylesheet" href={sheet}/>
     <Heading number="01" topic="stage" title={names[proof.kind]+" staging"}>
       <Show when={rows.length}>
         <button class="sr-link" onClick={()=>p.select(id.stage)}>{n(rows.length)} transactions · {writes} writes ↗</button>

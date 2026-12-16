@@ -1,4 +1,3 @@
-import css from "./history-rack.css?url";
 import { createMemo, createSignal, For, mergeProps, Show, untrack } from "solid-js";
 import { bytesToHex } from "../encoding";
 import { frames } from "../flows/records";
@@ -426,7 +425,6 @@ export function Recursion(props:Props) {
     get selected(){ return !props.playing && selection().at===props.progress ? selection().id : ""; },
   });
   return <Show when={historyData()} fallback={<p>Reading the SemVM book and SSP1 frame…</p>}>{data=><>
-    <link rel="stylesheet" href={css}/>
     <svg class="im-art history-rack" viewBox="0 0 960 1612" width="100%" role="group" aria-label="Recursive Sheetpan payment history">
       <Hardware/>
       <Calls p={view} data={data()}/>
