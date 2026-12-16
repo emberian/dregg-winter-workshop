@@ -2998,6 +2998,7 @@ pub struct StreamSession {
     noise_seed: Digest,
     secrets: Vec<Vec<i8>>,
     ksks: Vec<KskUpload>,
+    first_ksk_root: OnceLock<Option<Digest>>,
     used: Mutex<HashSet<(usize, u64)>>,
     used_packed: Mutex<HashMap<(u64, usize, usize), Vec<bool>>>,
     sk_reads: AtomicU64,
@@ -3175,6 +3176,7 @@ impl StreamSession {
             noise_seed,
             secrets,
             ksks,
+            first_ksk_root: OnceLock::new(),
             used: Mutex::new(HashSet::new()),
             used_packed: Mutex::new(HashMap::new()),
             sk_reads: AtomicU64::new(0),
@@ -3197,6 +3199,15 @@ impl StreamSession {
     /// The whole session upload: one Galois key per row.
     pub fn upload(&self) -> &[KskUpload] {
         &self.ksks
+    }
+
+    /// Dispute58 commitment to the single Galois key sent by packed DPW1.
+    /// This intentionally commits to row zero only, even for a multi-key
+    /// session. The upload is immutable and the cache dies with the session.
+    pub fn packed_ksk_root(&self) -> Option<Digest> {
+        *self.first_ksk_root.get_or_init(|| {
+            ksk_upload_dispute58_root(std::slice::from_ref(self.ksks.first()?))
+        })
     }
 
     pub fn upload_bytes(&self) -> usize {
@@ -11209,6 +11220,22 @@ mod tests {
                 assert_eq!(dt, d1, "d mismatch for ch={ch} team={team}");
             }
         }
+    }
+
+    #[test]
+    fn packed_ksk_root_follows_the_first_uploaded_key_and_session() {
+        let p = StreamParams::insecure_test(64);
+        let a = StreamSession::new(&p, &CRS, 2, &SeedSource::FixedForBenchmark(b"ksk-a")).unwrap();
+        let b = StreamSession::new_single(&p, &CRS, &SeedSource::FixedForBenchmark(b"ksk-b")).unwrap();
+        let expected = ksk_upload_dispute58_root(&a.upload()[..1]).unwrap();
+        assert_eq!(a.first_ksk_root.get(), None);
+        assert_eq!(a.packed_ksk_root(), Some(expected));
+        assert_eq!(a.first_ksk_root.get(), Some(&Some(expected)));
+        assert_ne!(a.packed_ksk_root(), ksk_upload_dispute58_root(a.upload()));
+        assert_eq!(b.packed_ksk_root(), ksk_upload_dispute58_root(b.upload()));
+        assert_ne!(a.packed_ksk_root(), b.packed_ksk_root());
+        assert_eq!(a.packed_ksk_root(), Some(expected));
+        assert_eq!(a.sk_reads() + b.sk_reads(), 0);
     }
 
     #[test]
