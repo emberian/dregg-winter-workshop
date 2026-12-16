@@ -9,6 +9,7 @@ const indexFile = new URL("../src/code-index.json", import.meta.url);
 const root = new URL("../../../", import.meta.url);
 const workshop = "27354be1925c9ca0c1a270ae70bff58bd407b4f1";
 const payment32 = "963a97265763af1a82f09ca236eb2c02d5cc38cd";
+const sepolia = "a55d1065055fdd82f9ed895d421dc98c1edcfb15";
 
 /** @typedef {{path:string, from:number, to:number, name:string, scope:string,
  *  language:"Rust"|"Lean", revision:string, excerpt:string}} Anchor */
@@ -77,10 +78,49 @@ const binary = dsig + "Spine/BinPcsVerify.lean";
 const evm = wire + "solana_fill/evidence.rs";
 const names = "dreggference/crates/dreggference-sdk/src/oblivious_naming.rs";
 const contracts = "dreggference/lean/Dreggference/Evm/";
+const direct = contracts + "NativePayment.lean";
+const native = "dreggference/scripts/p3_native.rs";
+const evmJoinSplit = wire + "pool5_joinsplit_evm.rs";
 const payments = zk + "tests/sem_payment/PaymentCheckpoint.lean";
 
 /** @type {Record<string, Anchor[]>} */
 const topics = {
+  sepolia: [
+    cite("dreggference/web/scripts/p3-native-custody.rs", "WasmPool5Vault::prove_evm_direct", 4, 42, 22,
+      "The wallet checks the public prefix of its witness and wraps one direct proof.", sepolia),
+    cite(direct, "sepoliaDelivery", 218, 247, 247,
+      "The Sepolia router accepts spendDelivered with one salted proof. Shared-book batching is disabled.", sepolia),
+    cite(direct, "sepoliaDelivery_refines", 317, 323, 321,
+      "For matching compiled code and an empty initial stack, EVM execution agrees with the program on exit. This concerns compilation, not proof privacy.", sepolia),
+  ],
+  ethVault: [
+    cite(evmJoinSplit, "Pool5JoinSplitEvmWitness::build_with_layout", 558, 605, 598,
+      "The witness builder checks ownership and paths for real notes, then balances all three outputs plus the withdrawal.", sepolia),
+    cite(contracts + "DreggFiVault.lean", "vFnCommitRoot", 143, 182, 169,
+      "Permissionless publication folds the four-way tree frontier into a known root.", sepolia),
+    cite(direct, "paymentVault", 252, 271, 264,
+      "The vault gates private spending on the linked verifier and exposes deposit and commitRoot separately.", sepolia),
+  ],
+  ethStatement: [
+    cite(evmJoinSplit, "Pool5JoinSplitEvmPublic::fields", 201, 226, 224,
+      "Each of the eleven ABI fields supplies four little-endian 64-bit circuit words.", sepolia),
+    cite(direct, "delivered", 170, 187, 176,
+      "The router checks the memo hash, two fresh nullifiers and a proof before applying the spend and emitting Delivery.", sepolia),
+    cite(evmJoinSplit, "Pool5JoinSplitEvmPublic::vault_spend_digest", 250, 271, 266,
+      "Keccak binds scope and spend fields, packing withdrawal and recipient without ABI padding.", sepolia),
+    cite(direct, "cashOut", 192, 212, 210,
+      "A full exit proves three canonical empty notes. The vault call and event replace those commitments with zero slots.", sepolia),
+  ],
+  ethProof: [
+    cite(native, "prove", 117, 179, 135,
+      "Commit two shares, bind the program and statement to the root, then reduce gate and wiring claims to one evaluation.", sepolia),
+    cite(direct, "reduce", 62, 74, 68,
+      "The AIR returns the root, point and value. A separate opening check binds them to the salted packet and public fields.", sepolia),
+    cite(native, "prove", 181, 235, 215,
+      "The opening carries folded ring advice, query rows, salts and shared authentication hashes. The local disclosure screen alone cannot establish hiding.", sepolia),
+    cite("dreggference/scripts/p3_native_pcs.rs", "transcribe", 190, 261, 193,
+      "Log inverse rate 8 selects 27, 22 and 17 rows in the three trees.", sepolia),
+  ],
   transfer: [
     cite(wire + "pool5_joinsplit.rs", "Pool5JoinSplitWitness::build_statement_and_trace_in", 830, 872, 870,
       "Checks distinct nullifiers and balances both outputs, public withdrawal and relay fee."),

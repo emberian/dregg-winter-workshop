@@ -1,5 +1,5 @@
 import { render } from "solid-js/web";
-import { For, Show, batch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, batch, createMemo, createSignal, lazy, onCleanup, onMount } from "solid-js";
 import { objects, imageEvents, encodeObjects, offerObject, reachable, readObjects, type Message } from "./image";
 import { decodeEvidence, encodeEvidence, loadEvidence, prepareVerifier, type EvidenceBundle, type ProofEvidence } from "./evidence";
 import { bundleFor, reflectEvidence } from "./image-evidence";
@@ -16,6 +16,7 @@ import { Argument } from "./plates/argument";
 import { Settlement } from "./plates/settlement";
 import { Recursion, counter } from "./plates/recursion";
 import { ids, type PlateProps } from "./plates/types";
+const Sepolia=lazy(()=>import("./plates/sepolia"));
 
 // Only public objects inhabit this space. Drafts and local application
 // credentials remain with their owners. Nothing here can submit a payment.
@@ -23,6 +24,7 @@ const entries = [
   ["tx/"+PAYWORD, "Encrypted inference"],
   ["tx/"+BROWSER_PAYWORD, "Browser settlement"],
   ["tx/"+TRANSFER, "Private payment"],
+  ["sepolia", "Ethereum Sepolia"],
   ["tx/"+FUNDED_SWAP,"Funded swap"],
   ["history/32","Recursive history"],
   ["pool","Live pool"],
@@ -30,7 +32,8 @@ const entries = [
 const marks=new Set<string>();
 const calls:Array<{when:string;name:string;receiver:string;result:string}>=[];
 const viewId=(v:string)=>v.startsWith("tx/")?v.split("/").slice(0,2).join("/"):
-  v.startsWith("history/32")?"history/32":v;
+  v.startsWith("history/32")?"history/32":v.startsWith("sepolia/")?"sepolia":v;
+const sepoliaTime=(id:string)=>Number(/^sepolia\/([0-4])(?:\/|$)/.exec(id)?.[1]??0)*5;
 const labelFor=(v:string)=>entries.find(([id])=>id===v)?.[1]??objects.get(v)?.title??"Object";
 function safeId(value?:string){
   const routes: Record<string,string>={
@@ -48,7 +51,8 @@ async function restore(id:string) {
   }else if(id.startsWith("tx/")){
     const signature=id.split("/")[1]!;
     reflectEvidence(await loadEvidence(signature));
-  }else if(id.startsWith("history/32"))await counter();
+  }else if(viewId(id)==="sepolia")await (await import("./image-sepolia")).restoreSepolia();
+  else if(id.startsWith("history/32"))await counter();
   else if(id.startsWith("research/"))await (await import("./research-evidence")).restoreResearchObject(id);
   return objects.get(id);
 }
@@ -77,6 +81,7 @@ function ImageDesk(props:{initial:string;position:number}){
     if(location.hash!==hash)history[replace?"replaceState":"pushState"](null,"",hash);
   };
   const update=()=>bump(n=>n+1);
+  const objectCount=createMemo(()=>{version();return objects.size;});
   const pinned=createMemo(()=>{version();return Array.from(marks);});
   const evaluations=createMemo(()=>{version();return calls.slice(0,12);});
   const [fit,setFit]=createSignal(false);
@@ -85,12 +90,13 @@ function ImageDesk(props:{initial:string;position:number}){
   const primary=()=>bundle()?.proofs.at(-1);
   const proof=createMemo(()=>bundle()?.proofs.find(p=>p.kind===stage())??primary());
   const isHistory=()=>origin()==="history/32";
+  const isSepolia=()=>origin()==="sepolia";
   const isPool=()=>origin()==="pool";
   const compute=()=>bundle()?.signature===PAYWORD;
-  const stages=()=>isHistory()?["Payment history"]:bundle()?[compute()?"Inference":"Operation","Proof","Settlement"]:["Object"];
+  const stages=()=>isHistory()?["Payment history"]:isSepolia()?["Wallet run"]:bundle()?[compute()?"Inference":"Operation","Proof","Settlement"]:["Object"];
   const duration=()=>isHistory()?24:compute()?31:25;
   const startAt=(index:number)=>index===0?0:index===1?(compute()?12:6):23-(compute()?0:6);
-  const length=(index:number)=>isHistory()?24:index===0?(compute()?12:6):index===1?11:8;
+  const length=(index:number)=>isHistory()||isSepolia()?duration():index===0?(compute()?12:6):index===1?11:8;
   const phase=(n:number)=>Math.max(0,Math.min(1,(clock()-startAt(n))/length(n)));
   const page=()=>Math.max(0,stages().filter((_,i)=>clock()>=startAt(i)).length-1);
   function stop(){setPlaying(false);cancelAnimationFrame(frame);}
@@ -134,7 +140,10 @@ function ImageDesk(props:{initial:string;position:number}){
       if(!owner&&(id==="pool"||id.startsWith("live/"))&&!isPool()){
         setOrigin("pool");setRefresh(true);setRelated(false);
       }
-      if(!owner&&!id.startsWith("history/")&&next.kind!=="Decision"&&!id.startsWith("live/")&&id!=="pool"&&
+      if(viewId(id)==="sepolia"){
+        if(!isSepolia()||fromSearch){setOrigin("sepolia");setRelated(false);}
+        setClock(sepoliaTime(id));
+      }else if(!owner&&!id.startsWith("history/")&&next.kind!=="Decision"&&!id.startsWith("live/")&&id!=="pool"&&
         (fromSearch||id.startsWith("research/")||id.startsWith("file/")))setOrigin(id);
       if(nextStage)setStage(nextStage.kind);
       setFocus(id);setAt(pos??-1);remount(n=>n+1);
@@ -142,7 +151,7 @@ function ImageDesk(props:{initial:string;position:number}){
     put(id,pos,replace);
     queueMicrotask(()=>{
       side?.scrollTo(0,0);
-      if(pos!==undefined&&matchMedia("(max-width:950px)").matches)side?.scrollIntoView({block:"start"});
+      if((pos!==undefined||isSepolia())&&matchMedia("(max-width:950px)").matches)side?.scrollIntoView({block:"start"});
     });
   };
   async function load(id:string,pos?:number,push=true){
@@ -155,7 +164,7 @@ function ImageDesk(props:{initial:string;position:number}){
       batch(()=>{
         setFocus(x.id);setOrigin(viewId(x.id));setAt(pos??-1);setRelated(false);
         setStage(bundleFor(x.id)?.proofs.find(p=>x.id.includes("/"+p.kind+"/"))?.kind??"");
-        remount(n=>n+1);setClock(0);setRefresh(id==="pool");update();
+        remount(n=>n+1);setClock(sepoliaTime(id));setRefresh(id==="pool");update();
       });
       const lane = id.endsWith("/stage") || id.includes("/output/") ? 2 :
         id.endsWith("/proof") || id.endsWith("/key") ? 1 : 0;
@@ -210,7 +219,7 @@ function ImageDesk(props:{initial:string;position:number}){
       .some(s=>s.toLowerCase().includes(term))).slice(0,80);
   });
   onMount(()=>{
-    void prepareVerifier().catch(()=>{ /* show any failure on the actual operation */ });
+    if(!isSepolia())void prepareVerifier().catch(()=>{ /* show any failure on the actual operation */ });
     imageEvents.addEventListener("update",update);
     const follow=(e:Event)=>void load((e as CustomEvent<string>).detail);
     imageEvents.addEventListener("focus",follow);
@@ -276,7 +285,7 @@ function ImageDesk(props:{initial:string;position:number}){
     </Show>
     <Show when={item()}>{_item=><>
       <div class="im-play">
-        <Show when={bundle()||isHistory()}>
+        <Show when={bundle()||isHistory()||isSepolia()}>
           <button aria-label={playing()?"Pause playback":"Play computation"} class="im-transport" onClick={play}>
             <svg viewBox="0 0 18 18" width="16" height="16" fill="currentColor"><path d={playing()?"M3 2h4v14H3zM11 2h4v14h-4z":"M4 2l12 7-12 7Z"}/></svg>
             {playing()?"Pause":"Play"}
@@ -286,19 +295,22 @@ function ImageDesk(props:{initial:string;position:number}){
             <button aria-pressed={!related()&&i()===page()} onClick={()=>{setRelated(false);go(i())}}>{name}</button>
           }</For></div>
           <button aria-pressed={related()} onClick={()=>{stop();setRelated(!related());}}>Relations</button>
-          <button class="im-fit" aria-pressed={fit()} onClick={()=>setFit(v=>!v)}>{fit()?"Detail":"Fit"}</button>
+          <Show when={!isSepolia()}><button class="im-fit" aria-pressed={fit()} onClick={()=>setFit(v=>!v)}>{fit()?"Detail":"Fit"}</button></Show>
         </Show>
         <Show when={isPool()}>
           <button aria-pressed={refresh()} onClick={()=>setRefresh(!refresh())}>{refresh()?"Live · 15 s":"Paused"}</button>
           <a href="#activity">Pool activity</a>
         </Show>
-        <span class="im-count">{version()>=0&&objects.size} objects</span>
+        <span class="im-count">{objectCount()} objects</span>
       </div>
       <div class="im-surface">
         <div class="im-work">
-          <Show when={related()||(!bundle()&&!isHistory())}>
+          <Show when={related()||(!bundle()&&!isHistory()&&!isSepolia())}>
             <div class="im-heading"><span>References</span><strong>{item()!.title}</strong></div>
             <Connections item={item()!} select={select} revision={version()}/>
+          </Show>
+          <Show when={!related()&&isSepolia()}>
+            <Sepolia progress={phase(0)} selected={focus()} offset={at()} select={select}/>
           </Show>
           <Show when={!related()&&isHistory()}>
             <div class="im-heading"><span>Sheetpan / endpoint</span><strong>32 calls · 43 transfers</strong></div>

@@ -136,3 +136,36 @@
 @media(min-width:1120px){
   #desk-page:has(#image-view:not([hidden])){width:min(1536px,100% - 52px)}
 }
+
+#image-view .eth-image {
+  container-type:inline-size;
+  scroll-margin-top:105px;
+  .eth-sources{display:flex;gap:12px;font:600 12px var(--mono);text-transform:none}
+  .eth-story{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(204px,1fr);gap:16px;align-items:center;padding:18px 16px}
+  .eth-story svg{max-width:520px;justify-self:center}
+  .eth-ledger{display:grid;gap:3px}
+  .eth-ledger>div{display:flex;align-items:center;justify-content:space-between;gap:3px;border-left:2px solid var(--im-rule);padding:4px 7px}
+  .eth-ledger .current{border-color:var(--im-cyan);background:var(--im-pane)}
+  .eth-ledger a{font:12px var(--mono);white-space:nowrap}
+  .eth-ledger button,.eth-fields button,.eth-parts button{display:grid;gap:4px;text-align:left;background:none;padding:6px;border:0}
+  .eth-ledger button[aria-pressed=true]{color:var(--im-cyan)}
+  button span{font:12px var(--mono);color:var(--im-muted)}
+  .eth-note{padding:0 18px 16px;color:var(--im-muted);font-size:13px;line-height:1.55}
+  .eth-note strong{color:var(--im-violet)}
+  .eth-fields,.eth-parts{display:grid;grid-template-columns:repeat(auto-fit,minmax(100px,1fr));gap:6px}
+  .eth-fields,.eth-proof{padding:16px}
+  .eth-fields button,.eth-parts button{background:var(--im-pane);border-radius:2px;border-left:2px solid var(--im-rule)}
+  .eth-fields button[aria-pressed=true],.eth-parts button[aria-pressed=true]{background:var(--selected);color:var(--im-cyan)}
+  .eth-fields .eth-memo{color:var(--im-violet)}
+  .eth-scale{display:flex;gap:1px;margin-bottom:12px;position:relative}
+  .eth-scale button{border:0;border-radius:0;padding:0;height:25px;opacity:.75}
+  .eth-scale button:hover{opacity:1}
+  .eth-scale i{position:absolute;top:-4px;bottom:-4px;border-left:2px solid var(--im-fg);pointer-events:none}
+  @container (max-width:615px){
+    .eth-story{grid-template-columns:1fr;padding:12px 6px}
+    .eth-ledger button{display:flex;justify-content:space-between;align-items:center;flex:1}
+    .eth-ledger>div{padding:2px;gap:7px}
+    .eth-ledger a,.eth-ledger span{font-size:11px}
+    .eth-fields,.eth-proof{padding:10px}
+  }
+}

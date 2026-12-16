@@ -17,6 +17,12 @@ export function save(data:string|Uint8Array,name:string) {
 }
 export function topics(item:Inspectable):string[]{
   if(item.id.startsWith("file/"))return [];
+  if(item.id==="sepolia"||item.id.startsWith("sepolia/")){
+    if(item.kind==="Proof")return ["ethProof","sepolia"];
+    if(item.kind==="Statement"||item.kind==="Ciphertext")return ["ethStatement"];
+    if(item.kind==="Vault"||["sepolia/0","sepolia/2"].includes(item.id))return ["ethVault"];
+    return ["sepolia","ethStatement","ethProof"];
+  }
   const kind=item.kind.toLowerCase(), type=item.id.split("/")[2];
   const stage=type&&["funding","fill","transfer","payword"].includes(type)?type:
     (/\/marker\/[23]$/.test(item.id)&&bundleFor(item.id)?.proofs.some(p=>p.kind==="funding"))?"funding":
@@ -53,11 +59,14 @@ export function Fields(props:{item:Inspectable;select:PickObject}){
     <For each={Object.entries(props.item.fields)}>{([name,value])=>{
       const sig=typeof value==="string"&&/^[1-9A-HJ-NP-Za-km-z]{86,88}$/.test(value);
       const pub=typeof value==="string"&&/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(value)&&/address|verifier|solver|marker|account|AMM|mint|signature/i.test(name);
-      const href=sig?"#activity/"+value:pub?"https://explorer.solana.com/address/"+value+"?cluster=devnet":null;
+      const eth=props.item.id.startsWith("sepolia/")&&typeof value==="string"&&
+        ((name==="tx"&&/^0x[\da-f]{64}$/.test(value))||/^0x[\da-f]{40}$/.test(value));
+      const href=eth?"https://sepolia.etherscan.io/"+(name==="tx"?"tx/":"address/")+value:
+        sig?"#activity/"+value:pub?"https://explorer.solana.com/address/"+value+"?cluster=devnet":null;
       const text=display(value);
       return <div classList={{long:text.length>23}}>
         <dt>{name}</dt>
-        <dd>{href?<a href={href} target={pub?"_blank":undefined} rel="noopener">{text}</a>:text}</dd>
+        <dd>{href?<a href={href} target={pub||eth?"_blank":undefined} rel="noopener">{text}</a>:text}</dd>
       </div>;
     }}</For>
   </dl>;
