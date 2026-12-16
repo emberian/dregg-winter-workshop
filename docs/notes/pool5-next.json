@@ -1,0 +1,176 @@
+{
+  "profile": "DWWP3S03 rate 8, Chrome virtual passkeys, local Osaka Anvil",
+  "chainId": 31337,
+  "unitWei": 100000000000000,
+  "note": "Branches restore the same two funded positions after the fourth continuing receipt. Prices exclude deployment. Confirmation time includes local browser and driver work.",
+  "historyCalls": {
+    "mixedCold": 4,
+    "unchangedRefresh": 0,
+    "methods": [
+      "eth_getLogs",
+      "eth_getTransactionByHash"
+    ]
+  },
+  "alternateBranches": {
+    "separateExits": [
+      {
+        "action": "Withdraw",
+        "block": 21,
+        "gas": 11075403,
+        "confirmationMs": 7459
+      },
+      {
+        "action": "Withdraw",
+        "block": 22,
+        "gas": 11069044,
+        "confirmationMs": 7393
+      }
+    ],
+    "combinedExit": {
+      "action": "Withdraw",
+      "block": 21,
+      "gas": 11075310,
+      "confirmationMs": 7430
+    },
+    "twoAndChange": {
+      "recipients": 2,
+      "inputs": [
+        4,
+        1
+      ],
+      "paid": [
+        2,
+        2
+      ],
+      "change": 1,
+      "transactions": [
+        {
+          "action": "Send",
+          "block": 21,
+          "gas": 11261648,
+          "confirmationMs": 7368
+        },
+        {
+          "action": "Publish root",
+          "block": 22,
+          "gas": 71605,
+          "confirmationMs": 137
+        }
+      ],
+      "gasThroughPublication": 11333253,
+      "perRecipientGas": 5666626.5
+    },
+    "three": {
+      "recipients": 3,
+      "inputs": [
+        4,
+        1
+      ],
+      "paid": [
+        2,
+        2,
+        1
+      ],
+      "change": 0,
+      "transactions": [
+        {
+          "action": "Send",
+          "block": 21,
+          "gas": 11259856,
+          "confirmationMs": 7389
+        },
+        {
+          "action": "Publish root",
+          "block": 22,
+          "gas": 71605,
+          "confirmationMs": 132
+        }
+      ],
+      "gasThroughPublication": 11331461,
+      "perRecipientGas": 3777153.6666666665,
+      "thirdPayeeExit": {
+        "action": "Withdraw",
+        "block": 23,
+        "gas": 11056104,
+        "confirmationMs": 7359
+      }
+    }
+  },
+  "continuing": [
+    {
+      "action": "Deposit",
+      "block": 15,
+      "gas": 154498,
+      "confirmationMs": 830
+    },
+    {
+      "action": "Send",
+      "block": 16,
+      "gas": 11295097,
+      "confirmationMs": 6125
+    },
+    {
+      "action": "Publish root",
+      "block": 17,
+      "gas": 69435,
+      "confirmationMs": 201
+    },
+    {
+      "action": "Deposit",
+      "block": 18,
+      "gas": 88250,
+      "confirmationMs": 604
+    },
+    {
+      "action": "Send",
+      "block": 21,
+      "gas": 11259038,
+      "confirmationMs": 7566
+    },
+    {
+      "action": "Publish root",
+      "block": 22,
+      "gas": 71605,
+      "confirmationMs": 135
+    },
+    {
+      "action": "Send",
+      "block": 23,
+      "gas": 11241275,
+      "confirmationMs": 7554
+    },
+    {
+      "action": "Publish root",
+      "block": 24,
+      "gas": 78079,
+      "confirmationMs": 192
+    },
+    {
+      "action": "Withdraw",
+      "block": 25,
+      "gas": 11266339,
+      "confirmationMs": 7762
+    },
+    {
+      "action": "Publish root",
+      "block": 26,
+      "gas": 78079,
+      "confirmationMs": 132
+    },
+    {
+      "action": "Withdraw",
+      "block": 27,
+      "gas": 11070945,
+      "confirmationMs": 7921
+    },
+    {
+      "action": "Withdraw",
+      "block": 28,
+      "gas": 11065254,
+      "confirmationMs": 8103
+    }
+  ],
+  "continuingGas": 67737894,
+  "finalVaultWei": 0,
+  "finalLiabilityWei": 0
+}

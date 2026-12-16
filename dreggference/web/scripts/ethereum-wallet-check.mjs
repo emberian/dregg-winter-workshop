@@ -163,7 +163,7 @@ async function device(origin, deployment, owner) {
   let creations = 0, assertions = 0;
   cdp.on("WebAuthn.credentialAdded", ({authenticatorId:id}) => { if (id === authenticatorId) creations++; });
   cdp.on("WebAuthn.credentialAsserted", ({authenticatorId:id}) => { if (id === authenticatorId) assertions++; });
-  const wallet = {account:owner, authorized:false, sends:[], hashes:[]};
+  const wallet = {account:owner, authorized:false, sends:[], hashes:[], history:[]};
   page.on("pageerror", error => errors.push(error.message));
   await page.route("**/*", route => {
     const request = route.request();
@@ -201,10 +201,13 @@ async function device(origin, deployment, owner) {
       }
       return hash;
     }
+    if (method === "eth_getLogs" || method === "eth_getTransactionByHash") wallet.history.push(method);
     assert.ok(reads.has(method), "Unexpected wallet request " + method);
     return rpc(method, ...params);
   });
   await page.addInitScript(() => {
+    // Keep the copy check entirely inside this test page.
+    Object.defineProperty(navigator, "clipboard", {value:{writeText:async text => { window.copiedCode = text; }}});
     const events = new EventTarget();
     window.ethereum = {
       request: args => window.anvilRequest(args), on: events.addEventListener.bind(events),
@@ -231,7 +234,7 @@ async function device(origin, deployment, owner) {
   async function unlock() {
     const before = assertions;
     await page.click(descriptor ? "#eth-unlock" : "#eth-create");
-    await expect("#eth-descriptor");
+    await expect("#eth-scan-code");
     assert.equal(creations, 1, "Expected a single resident passkey per device");
     assert.equal(assertions, before+1, "Expected a fresh passkey assertion");
   }
@@ -248,12 +251,14 @@ async function device(origin, deployment, owner) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     return descriptor;
   }
-  async function review(action, amount, recipient, {first, second, change} = {}) {
+  async function review(action, amount, recipient, {first, second, change, autoPair, extra = []} = {}) {
     await page.click("#eth-" + action);
     const select = async (id, value) => {
       const option = page.locator(id + " option").filter({hasText:value + " ETH"});
       await page.selectOption(id, await option.getAttribute("value"));
     };
+    if (action === "send") assert.equal(await page.inputValue("#eth-note"), "-1");
+    if (action === "withdraw") assert.notEqual(await page.inputValue("#eth-note"), "-1");
     if (first || action === "withdraw") await select("#eth-note", first ?? amount);
     if (second) {
       assert.equal(await page.inputValue("#eth-note-extra"), "-1");
@@ -263,6 +268,11 @@ async function device(origin, deployment, owner) {
     }
     if (amount && (action !== "withdraw" || first)) await page.fill("#eth-amount", amount);
     if (recipient) await page.fill("#eth-recipient", recipient);
+    for (const [i,[code,value]] of extra.entries()) {
+      await page.click("#eth-add-recipient");
+      await page.fill("#eth-recipient-"+(i+2),code);
+      await page.fill("#eth-amount-"+(i+2),value);
+    }
     if (action === "withdraw" && change && change !== "0")
       assert.equal(await page.inputValue("#eth-change-mode"), "scan");
     if (action !== "publish") await page.click("#eth-review");
@@ -273,7 +283,12 @@ async function device(origin, deployment, owner) {
     if (amount) assert.ok(summary.includes(amount + " ETH"));
     if (recipient) assert.equal(await page.innerText("#eth-delivery-mode"),
       recipient.startsWith("dreggfi5-scan:") ? "Local scan without routing hints" : "Standard routing hints");
-    if (second) assert.match(summary, /Leaf [0-9]+ and leaf [0-9]+/);
+    if (extra.length) {
+      assert.equal(await page.locator(".eth-review-recipient").count(),1+extra.length);
+      for (const [i,value] of [amount,...extra.map(([,v])=>v)].entries())
+        assert.ok((await page.locator(".eth-review-recipient").nth(i).innerText()).includes(value+" ETH"));
+    }
+    if (second || autoPair) assert.match(summary, /Leaf [0-9]+ and leaf [0-9]+/);
     if (change != null) assert.equal(await page.innerText("#eth-reviewed-change"), change + " ETH");
     if (action === "withdraw" && change && change !== "0")
       assert.equal(await page.innerText("#eth-delivery-mode"), "Local scan without routing hints");
@@ -419,7 +434,14 @@ async function checkWallet(origin, manifest, alice, bob) {
   await alice.review("deposit", "0.0001");
   await alice.confirm({loseReply:true});
   await alice.cold();
+  alice.wallet.history.length = 0;
   await alice.open("0.0005");
+  const coldReads = alice.wallet.history.length;
+  assert.equal(alice.wallet.history.filter(m => m === "eth_getTransactionByHash").length, 2);
+  await alice.page.click("#eth-refresh");
+  await alice.checkBalance("0.0005");
+  assert.equal(alice.wallet.history.length, coldReads);
+  console.log("Mixed balance recovery history calls, cold / unchanged refresh:", coldReads, 0);
   await reserves(11n);
   await bob.open("0.0006");
   console.log("Recovered delivered funds and change separately, including mixed deposits.", proofBytes, "proof bytes.");
@@ -473,7 +495,71 @@ async function checkWallet(origin, manifest, alice, bob) {
     await device.review("publish");
     return Number((await device.confirm()).gasUsed);
   };
+  // Same two Alice inputs, separate public histories. No shared prover or relay.
+  const dan = await device(origin, manifest, (await rpc("eth_accounts"))[4]);
+  await dan.open("0");
+  const fourth = await dan.page.inputValue("#eth-scan-code");
+  await dan.page.click("#eth-copy");
+  assert.equal(await dan.page.evaluate(() => window.copiedCode),fourth);
+  await dan.cold();
+  await bob.cold();
   await alice.page.click("#eth-send");
+  const refuse = async text => {
+    await alice.page.click("#eth-review");
+    await alice.page.locator("#eth-error").filter({hasText:text}).waitFor();
+    assert.equal(await alice.page.isVisible("#eth-confirm"), false);
+  };
+  await alice.page.fill("#eth-recipient",secondCode);
+  await alice.page.fill("#eth-amount","0.0001");
+  await alice.page.click("#eth-add-recipient");
+  await alice.page.fill("#eth-recipient-2",descriptor);
+  await alice.page.fill("#eth-amount-2","0.0001");
+  await refuse("scan codes for everyone");
+  await alice.page.fill("#eth-recipient-2",secondCode);
+  await refuse("same recipient");
+  await alice.page.fill("#eth-recipient-2",third);
+  await alice.page.click("#eth-add-recipient");
+  await alice.page.fill("#eth-recipient-3",fourth);
+  await alice.page.fill("#eth-amount-3","0.0001");
+  await refuse("exact total");
+  await alice.page.getByRole("button",{name:"Remove recipient 2"}).click();
+  assert.equal(await alice.page.inputValue("#eth-recipient-2"),fourth);
+  await alice.page.locator(".eth-edit button").filter({hasText:"Cancel"}).click();
+  for (const three of [false,true]) {
+    await branch(async () => {
+      const extra = [[third, "0.0002"]];
+      if (three) extra.push([fourth, "0.0001"]);
+      await alice.review("send", "0.0002", secondCode, {extra, ...(three ? {autoPair:true,change:"0"} : {...mixed,change:"0.0001"})});
+      const tx = await alice.confirm();
+      await checkSpend(tx,0n,0n,false,true);
+      const root = await publish(alice);
+      await alice.cold();
+      for (const [who,amount] of [[bob,"0.0008"],[carol,"0.0002"],[dan,three ? "0.0001" : "0"],
+        [alice,three ? "0" : "0.0001"]]) {
+        await who.open(amount);
+        await who.cold();
+      }
+      await reserves(11n);
+      if (three) {
+        // All other devices offline, including the payer. The third payee
+        // must recover and exit with no assistance before reverting the fork.
+        await dan.open("0.0001");
+        const independentExit = await withdraw(dan,1,"0");
+        await reserves(10n);
+        await dan.cold();
+        console.log("Third payee independent exit gas",independentExit);
+      }
+      console.log(JSON.stringify({recipients:extra.length+1, transfer:Number(tx.gasUsed), root,
+        perRecipient:(Number(tx.gasUsed)+root)/(extra.length+1)}));
+    });
+  }
+  await bob.open("0.0006");
+  await alice.page.click("#eth-send");
+  await alice.page.fill("#eth-amount", "0.0006");
+  await alice.page.fill("#eth-recipient", secondCode);
+  await alice.page.click("#eth-review");
+  await alice.page.locator("#eth-error").filter({hasText:"spendable balance"}).waitFor();
+  assert.equal(await alice.page.isVisible("#eth-confirm"), false);
   await alice.page.fill("#eth-recipient", secondCode.replace(manifest.scope, "0x"+"00".repeat(32)));
   await alice.page.fill("#eth-amount", "0.0001");
   await alice.page.click("#eth-review");
@@ -490,7 +576,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   const topUpRoot = await publish(bob);
   await bob.cold();
   await bob.open("0.0011");
-  await bob.review("send","0.0009",third,{first:"0.0006", second:"0.0005", change:"0.0002"});
+  await bob.review("send","0.0009",third,{change:"0.0002",autoPair:true});
   const onward = await bob.confirm();
   await checkSpend(onward,0n,0n,false,true);
   await reserves(11n);
@@ -521,7 +607,7 @@ async function checkWallet(origin, manifest, alice, bob) {
   await alice.open("0");
   console.log(JSON.stringify({topUp:Number(topUp.gasUsed),topUpRoot,onward:Number(onward.gasUsed),
     onwardRoot,partial,partialRoot,last,changeExit}));
-  console.log("S03 scan and standard delivery, proof and replay checks passed. Three wallets, vault ETH and liability ended at zero.");
+  console.log("S03 scan and standard delivery, proof and replay checks passed. Continuing wallets, vault ETH and liability ended at zero.");
 }
 
 const manifestBytes = () => readFileSync(join(tmp, "deployment", "ethereum-deployment.json"));

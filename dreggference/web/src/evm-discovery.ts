@@ -41,7 +41,7 @@ async function readDeliveries(provider: Provider, router: string, deployment: bi
       throw new Error("Invalid delivery statement");
     const digest=evmSpendDigest(statement);
     if("0x"+bytesToHex(digest)!==statementHash) throw new Error("Delivery statement digest mismatch");
-    const memo=raw.slice(416,6802);
+    const memo=raw.subarray(416,6802);
     const memoHash=bytesToHex(keccak_256(memo));
     if("0x"+memoHash!==rpcHex(log.topics[2],32) || memoHash!==bytesToHex(statement.subarray(320,352)))
       throw new Error("Delivery digest mismatch");
@@ -51,7 +51,8 @@ async function readDeliveries(provider: Provider, router: string, deployment: bi
   return deliveries;
 }
 
-async function openDeliveries(wallet: VaultWasm, scope: Uint8Array, deliveries: Awaited<ReturnType<typeof readDeliveries>>) {
+type Placed = {statement: Uint8Array; memo: Uint8Array; indices: number[]};
+async function openDeliveries(wallet: VaultWasm, scope: Uint8Array, deliveries: Placed[]) {
   const owned=[];
   for (const delivery of deliveries) {
     const {statement,memo}=delivery;
@@ -128,22 +129,71 @@ export async function discoverWalletEvmPayments(provider: Provider, wallet: Vaul
   return scanPayments(provider,wallet,vault,router,deployment,"wallet");
 }
 
+type Header = Awaited<ReturnType<typeof readEvmHeader>>["status"];
+type Checkpoint = {
+  status: Header; router: string; deployment: bigint; ethLiability: bigint;
+  leaves: Uint8Array; nullifiers: Uint8Array;
+  direct: Awaited<ReturnType<typeof readEthDeposits>>;
+  placed: Placed[];
+};
+
+/** One instance per unlocked session. Cache public chain inputs only. Which
+ * payments open, their value and whether they survive never affect the cursor. */
+export function createEvmWalletScanner() {
+  const cursor: { head?: Checkpoint } = {};
+  return (provider: Provider, wallet: VaultWasm, vault: string, router: string, deployment = 0n,
+    expectedEthLiability?: bigint) =>
+    scanPayments(provider,wallet,vault,router,deployment,"wallet",cursor,expectedEthLiability);
+}
+
+async function extendsCheckpoint(provider: Provider, status: Header, router: string,
+  deployment: bigint, saved: Checkpoint) {
+  const prev = saved.status;
+  if (saved.router !== router || saved.deployment !== deployment || prev.to !== status.to ||
+      prev.chainId !== status.chainId || prev.scope !== status.scope ||
+      prev.count > status.count || BigInt(prev.block) > BigInt(status.block)) return false;
+  if (prev.block === status.block) return prev.hash === status.hash;
+  const header = await provider.request({method:"eth_getBlockByNumber", params:[prev.block,false]}) as
+    { hash: unknown } | null;
+  return header !== null && rpcHex(header.hash,32) === prev.hash;
+}
+
 async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string, router: string,
-  deployment: bigint, mode: "history" | "unspent" | "wallet") {
+  deployment: bigint, mode: "history" | "unspent" | "wallet", cursor?: { head?: Checkpoint },
+  expectedEthLiability?: bigint) {
   const includeDeposits=mode==="wallet";
   const {status,checkRoot,stable}=await readEvmHeader(provider,vault,deployment);
   const scope=hexToBytes(status.scope,32);
   if (status.count) await checkRoot();
-  const deliveries=await readDeliveries(provider,rpcHex(router.trim(),20),deployment,status.block,scope);
-  const {positions,leaves,nullifiers,deposits}=await readEvmSpendHistory(provider,status,deployment,deliveries,includeDeposits);
+  router=rpcHex(router.trim(),20);
+  const saved=cursor?.head;
+  const prefix=saved && await extendsCheckpoint(provider,status,router,deployment,saved) ? saved : undefined;
+  const from=prefix ? BigInt(prefix.status.block)+1n : deployment;
+  const deliveries=await readDeliveries(provider,router,from,status.block,scope);
+  const {positions,leaves,nullifiers,deposits}=await readEvmSpendHistory(provider,status,from,deliveries,includeDeposits,prefix);
+  // Only the standalone paymentVault has exactly these ETH liability writers.
+  // Its pinned liability also catches an omitted full exit with no new leaf.
+  let ethLiability=prefix?.ethLiability ?? 0n;
+  for (const deposit of deposits) ethLiability+=deposit.amount;
+  const placed=prefix?.placed.slice() ?? [];
+  for (const d of deliveries) {
+    // A cash-out can burn funds without changing the root or delivering a memo.
+    if (!d.statement.subarray(224,256).some(Boolean))
+      ethLiability-=BigInt("0x"+bytesToHex(d.statement.subarray(272,288)));
+    if (d.memo.length) placed.push({statement:d.statement,memo:d.memo,indices:positions.get(d)!});
+  }
+  if (expectedEthLiability !== undefined && expectedEthLiability !== ethLiability)
+    throw new Error("ETH history disagrees with vault liability. Check the provider and reload.");
+  const direct=prefix?.direct.slice() ?? [];
   const owned=new Map<number,WalletNote>();
   if (includeDeposits) {
-    const direct=await readEthDeposits(provider,wallet,status.to,deposits);
+    for (const d of await readEthDeposits(provider,wallet,status.to,deposits)) direct.push(d);
     const owner=bytesToHex((await wallet.descriptor()).ownerRoot);
-    for (const {index,note} of direct) if (bytesToHex(note.ownerRoot)===owner) owned.set(index,note);
+    for (const {index,note} of direct) if (bytesToHex(note.ownerRoot)===owner)
+      owned.set(index,cursor ? structuredClone(note) : note);
   }
-  for (const {note,delivery} of await openDeliveries(wallet,scope,deliveries)) {
-    const index=positions.get(delivery)?.[note.slot];
+  for (const {note,delivery} of await openDeliveries(wallet,scope,placed)) {
+    const index=delivery.indices[note.slot];
     if (index===undefined || index<0) throw new Error("Missing delivery position");
     owned.set(index,note);
   }
@@ -159,5 +209,13 @@ async function scanPayments(provider: Provider, wallet: VaultWasm, vault: string
   // Verify the root even when no surviving payment needs a membership path.
   if (status.count && !found.length) await verifyEvmPaths(wallet,status,leaves,[0,0]);
   await stable();
+  if (cursor && cursor.head === saved) {
+    // Keep the last complete prefix while a commit is pending or the public
+    // history exceeds the session budget. Replay the entire tail next time.
+    if (!prefix) delete cursor.head;
+    if (status.count === status.total && status.count <= 65536n && nullifiers.length <= 65536*32 &&
+        placed.length <= 2048 && direct.length <= 16384)
+      cursor.head={status,router,deployment,ethLiability,leaves,nullifiers,placed,direct};
+  }
   return found;
 }

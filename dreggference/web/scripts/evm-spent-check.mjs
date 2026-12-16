@@ -4,7 +4,7 @@ import { createServer } from "vite";
 const server = await createServer({ optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, hmr: false, ws: false } });
 try {
-  const { discoverEvmPayments, discoverUnspentEvmPayments, discoverWalletEvmPayments, evmMemoHash } =
+  const { createEvmWalletScanner, discoverEvmPayments, discoverUnspentEvmPayments, discoverWalletEvmPayments, evmMemoHash } =
     await server.ssrLoadModule("/src/evm-discovery.ts");
   const { bytesToHex, concatBytes, hexToBytes, textBytes } = await server.ssrLoadModule("/src/encoding.ts");
   const hex = bytes => "0x" + bytesToHex(bytes);
@@ -41,7 +41,7 @@ try {
       event(tx, [memo, word(a)], digest);
     }
     leaf(9); // A deposit with the same commitment is outside the payment.
-    if (options.direct) event(9, [deposit, word(0), word(0), cm], word(100));
+    if (options.direct) event(9, [deposit, word(0), word(0), cm], word(200));
     payment(10, 20, 21, [cm, word(0), cm]);
     payment(11, 101, 102, [cm, cm, cm]); // Spends both copies, creates three more.
     payment(12, 22, 23, [word(0), word(0), word(0)]); // Unreadable but funded.
@@ -50,15 +50,17 @@ try {
     options.edit?.(logs, deliveries);
     const provider = { async request({ method, params }) {
       requests.push({ method, params });
-      if (method === "eth_blockNumber") return "0x7d1";
+      const head = options.advance ? "0x7d2" : "0x7d1";
+      if (method === "eth_blockNumber") return head;
       if (method === "eth_chainId") return ++chains > 1 && options.switchChain ? "0x2" : "0x1";
       if (method === "eth_getBlockByNumber") {
+        if (options.advance && params[0] === head) return { hash: word(7) };
         assert.equal(params[0], "0x7d1");
         return { hash: word(++headers > 1 && options.reorg ? 5 : 6) };
       }
       if (method === "eth_call") {
         assert.equal(params[0].to, vault);
-        assert.equal(params[1], "0x7d1");
+        assert.equal(params[1], head);
         const views = { "0xccd666bf": scope, "0xfdab463d": root, "0x7861eda1": word(options.count ?? next),
           "0x0be4f422": word(next), ["0x4e73da7d" + root.slice(2)]: word(1) };
         assert.ok(Object.hasOwn(views, params[0].data));
@@ -66,7 +68,7 @@ try {
       }
       if (method === "eth_getTransactionByHash") {
         assert.deepEqual(params, [word(9)]);
-        return { to: vault, hash: word(9), blockHash: word(6), blockNumber: "0x7d1", value:"0x64",
+        return { to: vault, hash: word(9), blockHash: word(6), blockNumber: "0x7d1", value:"0xc8",
           input: topic("depositEth(bytes32,bytes32,bytes24)").slice(0,10) + word(1).slice(2) + "00".repeat(64) };
       }
       assert.equal(method, "eth_getLogs");
@@ -81,9 +83,9 @@ try {
         assert.equal(filter.toBlock, "0x7d0");
         return [];
       }
-      assert.equal(filter.fromBlock, "0x7d1");
-      assert.equal(filter.toBlock, "0x7d1");
-      return filter.address === router ? deliveries : logs;
+      assert.ok(filter.fromBlock === "0x7d1" || filter.fromBlock === head);
+      assert.equal(filter.toBlock, head);
+      return (filter.address === router ? deliveries : logs).filter(l => BigInt(l.blockNumber) >= BigInt(filter.fromBlock));
     } };
     const wallet = {
       async descriptor() { return {ownerRoot:hexToBytes(word(options.stranger ? 2 : 1))}; },
@@ -108,7 +110,7 @@ try {
     };
     const discover = options.history ? discoverEvmPayments :
       options.direct ? discoverWalletEvmPayments : discoverUnspentEvmPayments;
-    return { requests, checks, run: () => discover(provider, wallet, vault, router, 1n) };
+    return { requests, checks, run: (read = discover, liability) => read(provider, wallet, vault, router, 1n, liability) };
   }
   const { encodeDeliveredSpend } = await server.ssrLoadModule("/src/evm-delivered-exit.ts");
   const empty = evmMemoHash(concatBytes(textBytes("DRGPN5K"), new Uint8Array(136)));
@@ -133,6 +135,39 @@ try {
       {...event,address:vault,topics:[memo,word(105)],data:hex(statement.slice(320))});
   };
   assert.deepEqual(await fixture({cash:true, edit:cashHistory}).run(), []);
+  // The next block changes only the burn set. A root-only cursor would still
+  // show the fifth delivery. A failed extension must leave the old data intact.
+  const incremental = createEvmWalletScanner();
+  const start = fixture({direct:true});
+  assert.deepEqual((await start.run(incremental,200n)).map(p => p.snapshot.indices[0]), [0,5]);
+  const next = (edit, stranger=false) => fixture({direct:true, cash:true, advance:true, stranger, edit(logs, deliveries) {
+    cashHistory(logs,deliveries);
+    for (const l of [logs.at(-2),logs.at(-1),deliveries.at(-1)]) {
+      l.blockNumber = "0x7d2";
+      l.blockHash = word(7);
+    }
+    edit?.(logs);
+  }});
+  await assert.rejects(next(logs => logs.pop()).run(incremental), /Incomplete/);
+  await assert.rejects(next(logs => logs.push({...logs.at(-1), topics:[escrow,word(1),word(103),word(2)],
+    data:hex(new Uint8Array(96))})).run(incremental), /repeated/);
+  // A missing complete exit passes all tree and pair checks. The ETH-only
+  // deployment also reconciles the remaining liability at the pinned block.
+  const omitted = fixture({direct:true, advance:true});
+  await assert.rejects(omitted.run(incremental,50n), /liability/);
+  const exit = next();
+  const after = await exit.run(incremental,50n);
+  assert.deepEqual(after, await next().run());
+  assert.deepEqual(after.map(p => p.snapshot.indices[0]), [0]);
+  assert.deepEqual(exit.requests.filter(q => q.method==="eth_getLogs").map(q=>q.params[0].fromBlock), ["0x7d2","0x7d2"]);
+  assert.ok(!exit.requests.some(q => q.method==="eth_getTransactionByHash"));
+  const emptyScanner = createEvmWalletScanner();
+  const initialEmpty = fixture({direct:true,stranger:true});
+  assert.deepEqual(await initialEmpty.run(emptyScanner,200n), []);
+  assert.deepEqual(initialEmpty.requests,start.requests);
+  const afterEmpty = next(undefined,true);
+  assert.deepEqual(await afterEmpty.run(emptyScanner,50n), []);
+  assert.deepEqual(afterEmpty.requests,exit.requests);
   await assert.rejects(fixture({cash:true,edit(logs, deliveries) {
     cashHistory(logs,deliveries);
     logs.at(-2).data=hex(new Uint8Array(64));

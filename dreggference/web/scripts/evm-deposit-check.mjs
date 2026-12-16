@@ -45,7 +45,7 @@ try {
     }
     throw new Error("Anvil receipt timed out");
   };
-  const { discoverWalletEvmPayments, discoverUnspentEvmPayments, evmMemoHash } =
+  const { createEvmWalletScanner, discoverWalletEvmPayments, discoverUnspentEvmPayments, evmMemoHash } =
     await server.ssrLoadModule("/src/evm-discovery.ts");
   const { VaultWasm } = await server.ssrLoadModule("/src/vault.ts");
   const { bytesToHex, textBytes } = await server.ssrLoadModule("/src/encoding.ts");
@@ -149,6 +149,49 @@ try {
     return result;
   }), /Deposit differs from vault leaf/);
   console.log("Anvil ETH recovery passed for lazy and immediate publication, cold reopen, duplicate leaves, local spent filtering, owner-independent RPC and altered history.");
+  await wallet.clear();
+  await open(17);
+  const incremental = createEvmWalletScanner();
+  const published = await transact(vault, selector("commitRoot()"));
+  const compare = async (expected, modify) => {
+    const trace = [];
+    const warm = await scan(modify, trace, incremental);
+    assert.deepEqual(warm, await scan());
+    assert.deepEqual(indices(warm), expected);
+    // No returned mutable array may alias the next scan's public history.
+    warm[0]?.note.ownerRoot.fill(0);
+    warm[0]?.snapshot.commitments[0].fill(0);
+    const ranges = trace.filter(q => q.method === "eth_getLogs").map(q => q.params[0].fromBlock);
+    const txs = trace.filter(q => q.method === "eth_getTransactionByHash").length;
+    return { ranges, txs };
+  };
+  const cold = { ranges:[blockNumber,blockNumber], txs:5 };
+  assert.deepEqual(await compare([0,3,4]), cold);
+  const unchanged = await compare([0,3,4]);
+  assert.deepEqual(unchanged, {ranges:[],txs:0});
+  await wallet.clear();
+  await open(23);
+  assert.deepEqual(await compare([1]), unchanged);
+  await wallet.clear();
+  await open(17);
+  const fork = await rpc("evm_snapshot");
+  const pending = await deposit("depositEth", alice);
+  const delta = {ranges:[pending.blockNumber,pending.blockNumber],txs:1};
+  assert.equal(BigInt(pending.blockNumber), BigInt(published.blockNumber)+1n);
+  await assert.rejects(scan((q,r) => q.method==="eth_getTransactionByHash" ? null : r, [], incremental), /deposit/i);
+  assert.deepEqual(await compare([0,3,4]), delta);
+  await transact(vault, selector("commitRoot()"));
+  let headers = 0;
+  await assert.rejects(scan((q,r) => q.method==="eth_getBlockByNumber" && ++headers===3
+    ? {...r,hash:"0x"+word(5)} : r, [], incremental), /changed/);
+  assert.deepEqual(await compare([0,3,4,5]), delta);
+  assert.deepEqual(await compare([0,3,4,5]), unchanged);
+  // Replace the last two blocks at equal height with a different sixth leaf.
+  assert.equal(await rpc("evm_revert",fork),true);
+  await deposit("depositEth", bob);
+  await transact(vault, selector("commitRoot()"));
+  assert.deepEqual(await compare([0,3,4]), {...cold,txs:6});
+  console.log("Cold / unchanged / one-deposit extension / equal-height reorg history calls: 7 / 0 / 3 / 8. All snapshots matched fresh scans.");
 } finally {
   local.kill();
   await wallet?.clear();

@@ -46,7 +46,8 @@ export async function* evmLogPages(provider: Provider, address: string, topics: 
  * and two vault logs. Flash settlement and origin escrow share its nullifier
  * map. As with delivery, we trust the RPC to supply complete chain history. */
 export async function readEvmSpendHistory(provider: Provider, { to, block, total, count }: Header,
-  deployment: bigint, deliveries: readonly Delivery[], includeDeposits = false) {
+  deployment: bigint, deliveries: readonly Delivery[], includeDeposits = false,
+  prefix?: { leaves: Uint8Array; nullifiers: Uint8Array }) {
   const topics = [inserted, spend, memo, flash, escrow];
   if (includeDeposits) topics.push(deposit);
   const deposits: EthDeposit[] = [];
@@ -65,6 +66,14 @@ export async function readEvmSpendHistory(provider: Provider, { to, block, total
   };
   const leaves = new Uint8Array(Number(count) * 32);
   let next = 0, pending: Delivery | undefined;
+  // A checkpoint ends on a complete block with every insertion published.
+  // Event pairs belong to one transaction, so no partial pair can cross it.
+  if (prefix) {
+    leaves.set(prefix.leaves);
+    next = prefix.leaves.length / 32;
+    for (let i = 0; i < prefix.nullifiers.length; i += 32)
+      burn("0x" + bytesToHex(prefix.nullifiers.subarray(i, i + 32)));
+  }
   const recent: Omit<EthDeposit, "amount">[] = [];
   for await (const logs of evmLogPages(provider, to, [topics], deployment, block)) {
     for (const log of logs) {
