@@ -1,6 +1,9 @@
 //! SDW1 freezes the two-stage PCS input to a future recursive verifier.
 //! The native verifier authenticates both canopies before returning the
 //! public query replay. No existing recursive circuit admits this format.
+#[path = "wrap/transcript.rs"]
+pub mod transcript;
+
 use super::*;
 use crate::circuit_layout::CANOPY_LEAVES;
 use dsig_binfield::{BinDigest, merkle::bin_canopy_root, pcs::BinPcsParams};
