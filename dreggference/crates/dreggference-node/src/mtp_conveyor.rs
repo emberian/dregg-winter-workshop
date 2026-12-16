@@ -11,7 +11,8 @@
 //! `T - 1` candidates via `blk.64` MTP (27B) or a pluggable draft head (2B).
 
 use crate::bonsai_engine::{
-    argmax_f32, forward_mtp, forward_tokens_speculative, BonsaiGgufModel, BonsaiModelState,
+    argmax_f32, forward_mtp, forward_tokens_speculative, forward_tokens_speculative_mode,
+    BonsaiGgufModel, BonsaiModelState, SpeculativeFlush,
     BonsaiProjStats, BonsaiProjectionBackend, BonsaiRunConfig, BonsaiSpecStepCheckpoint,
     BonsaiStepReport,
 };
@@ -1198,26 +1199,33 @@ impl<'a, B: BonsaiProjectionBackend, D: SpeculativeDrafter<B>> MtpSpeculativeCon
         }
 
         let pq_trunk_before = self.backend.stats().packed_queries;
-        let fwd = forward_tokens_speculative(
+        let fwd = forward_tokens_speculative_mode(
             self.model,
             self.backend,
             &mut self.state,
             &candidates,
             self.cfg.run_cfg.stream_lm_head,
             self.cfg.local_lm_quant,
+            SpeculativeFlush::OnDecision,
         )?;
         self.stats.trunk_packed_queries += self.backend.stats().packed_queries - pq_trunk_before;
 
         let vocab = self.model.config.vocab_size;
         let d = self.model.config.hidden_size;
-        let outcome = verify_speculative_batch(
+        let outcome = match verify_speculative_batch(
             &candidates,
             &proposals,
             &fwd.all_logits,
             vocab,
             self.cfg.verify_mode,
             &mut self.rng,
-        )?;
+        ) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.state.rollback_speculative(fwd.checkpoint, 0)?;
+                return Err(err);
+            }
+        };
         let k_acc = outcome.accepted_count;
         let rolled_back = batch_t - k_acc;
 

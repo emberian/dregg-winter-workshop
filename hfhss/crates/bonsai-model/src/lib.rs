@@ -154,7 +154,7 @@ impl ChunkBufSpecTrace {
         self.step_alphas.len()
     }
 
-    /// Number of `W`-step chunk flushes crossed during this speculative batch.
+    /// Number of materialized flush backups, excluding a pending final flush.
     #[inline]
     pub fn flushes_crossed(&self) -> usize {
         self.flush_backups.len()
@@ -221,6 +221,20 @@ impl ChunkBufClear {
         alpha: &[f64],
         beta: &[f64],
     ) -> Vec<f64> {
+        self.step_speculative_inner(trace, q_tilde, k, v, alpha, beta, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_speculative_inner(
+        &mut self,
+        trace: &mut ChunkBufSpecTrace,
+        q_tilde: &[f64],
+        k: &[f64],
+        v: &[f64],
+        alpha: &[f64],
+        beta: &[f64],
+        defer_flush: bool,
+    ) -> Vec<f64> {
         assert_eq!(alpha.len(), self.nv, "alpha len must equal nv");
         assert_eq!(
             self.tokens,
@@ -230,7 +244,7 @@ impl ChunkBufClear {
 
         let step_idx = trace.step_alphas.len();
         let tau = self.k_buf[0].len();
-        if tau + 1 == self.cfg.chunk_size {
+        if tau + 1 == self.cfg.chunk_size && !defer_flush {
             let (chunk_start_step, chunk_base_tau, anchor_gamma_base, anchor_gamma_buf) =
                 match trace.flush_backups.last() {
                     None => (
@@ -262,7 +276,7 @@ impl ChunkBufClear {
 
         let scale_a = (1u64 << CHUNKBUF_F_A) as f64;
         let a_int: Vec<i64> = alpha.iter().map(|&x| (x * scale_a).round() as i64).collect();
-        let out = self.step_layer_f64(q_tilde, k, v, alpha, beta);
+        let out = self.step_layer_with_flush_policy(q_tilde, k, v, alpha, beta, defer_flush);
         trace.step_alphas.push(a_int);
         trace.step_peak_bits.push(self.peak_bits);
         trace.step_wraps.push(self.wraps);
@@ -280,12 +294,30 @@ impl ChunkBufClear {
         alpha: &[f32],
         beta: &[f32],
     ) -> Vec<f32> {
+        self.step_speculative_for_decision(trace, q_tilde, k, v, alpha, beta, false)
+    }
+
+    /// Set `last` only for the final row of a batch that will be resolved
+    /// by `try_rollback_speculative` before the next step, even on full
+    /// acceptance. A flush on that row needs neither a snapshot nor a
+    /// materialized update until the row is accepted.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_speculative_for_decision(
+        &mut self,
+        trace: &mut ChunkBufSpecTrace,
+        q_tilde: &[f32],
+        k: &[f32],
+        v: &[f32],
+        alpha: &[f32],
+        beta: &[f32],
+        last: bool,
+    ) -> Vec<f32> {
         let q64: Vec<f64> = q_tilde.iter().map(|&x| x as f64).collect();
         let k64: Vec<f64> = k.iter().map(|&x| x as f64).collect();
         let v64: Vec<f64> = v.iter().map(|&x| x as f64).collect();
         let a64: Vec<f64> = alpha.iter().map(|&x| x as f64).collect();
         let b64: Vec<f64> = beta.iter().map(|&x| x as f64).collect();
-        self.step_speculative_f64(trace, &q64, &k64, &v64, &a64, &b64)
+        self.step_speculative_inner(trace, &q64, &k64, &v64, &a64, &b64, last)
             .into_iter()
             .map(|x| x as f32)
             .collect()
@@ -305,13 +337,34 @@ impl ChunkBufClear {
         if accepted_steps > executed {
             return Err("accepted_steps exceeds executed speculative steps");
         }
-        if self.tokens != trace.base_tokens + executed {
+        if trace.base_tokens.checked_add(executed) != Some(self.tokens) {
             return Err("ChunkBufClear token cursor diverged from trace");
+        }
+        // Eager and deferred traces can have the same token cursor. A deferred
+        // final chunk still holds W rows and has no corresponding backup.
+        let flushes = trace.flush_backups.len();
+        let rows = trace
+            .base_tau
+            .checked_add(executed)
+            .ok_or("ChunkBufSpecTrace row overflow")?;
+        let accounted = flushes
+            .checked_mul(self.cfg.chunk_size)
+            .and_then(|n| n.checked_add(self.k_buf[0].len()));
+        if trace.base_tau >= self.cfg.chunk_size
+            || trace.base_flushes.checked_add(flushes) != Some(self.flushes)
+            || accounted != Some(rows)
+        {
+            return Err("ChunkBufClear flush position diverged from trace");
         }
         if trace.base_gamma_base.len() != self.nv {
             return Err("ChunkBufSpecTrace head count mismatch");
         }
         if accepted_steps == executed {
+            // A full pending chunk exists only on the deferred final step.
+            // For partial acceptance the normal truncation below undoes it.
+            if self.k_buf[0].len() == self.cfg.chunk_size {
+                self.flush_chunk();
+            }
             return Ok(());
         }
 
@@ -1487,6 +1540,72 @@ mod tests {
                         }
                         assert!(spec.state_bit_eq(&seq));
                         assert_eq!(spec.wraps, 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn same_cursor_different_flush_policy_rejected_before_mutation() {
+        let mut eager = ChunkBufClear::new(1, 1, 4, ChunkBufConfig::with_chunk_size(8));
+        let mut deferred = eager.clone();
+        let mut et = eager.begin_speculative();
+        let mut dt = deferred.begin_speculative();
+        let q = [0.5f32; 4];
+        for i in 0..8 {
+            eager.step_speculative_f32(&mut et, &q, &q, &q, &[0.9], &[0.1]);
+            deferred.step_speculative_for_decision(&mut dt, &q, &q, &q, &[0.9], &[0.1], i == 7);
+        }
+        assert_eq!(eager.tokens, deferred.tokens);
+        let empty = deferred.begin_speculative();
+        assert!(deferred.try_rollback_speculative(empty, 0).is_err());
+        for (state, wrong) in [(&mut eager, &dt), (&mut deferred, &et)] {
+            let before = state.clone();
+            for accepted in [0, 4, 8] {
+                let result = state.try_rollback_speculative(wrong.clone(), accepted);
+                assert_eq!(result, Err("ChunkBufClear flush position diverged from trace"));
+                assert!(state.state_bit_eq(&before));
+            }
+        }
+        eager.try_rollback_speculative(et, 8).unwrap();
+        deferred.try_rollback_speculative(dt, 8).unwrap();
+        assert!(eager.state_bit_eq(&deferred));
+    }
+
+    #[test]
+    fn deferred_terminal_flush_matches_eager_at_every_accepted_prefix() {
+        for w in [8, 16, 32] {
+            for ef in [false, true] {
+                let cfg = ChunkBufConfig::with_chunk_size(w).with_decayed_ef(ef);
+                let mut base = ChunkBufClear::new(1, 2, 4, cfg);
+                let q = [0.5f32; 4];
+                let k = [-0.5, 0.5, -0.5, 0.5];
+                let beta = [0.125, 0.75];
+                let alpha = |i: usize| [if i % 5 == 0 { 0.0 } else { 0.91 }, 0.95];
+                let v = |i: usize| [((i % 17) as f32 - 8.0) * 0.02; 8];
+                for i in 0..2 * w - 4 {
+                    base.step_layer_f32(&q, &k, &v(i), &alpha(i), &beta);
+                }
+                for rows in [3, 4, w + 4] {
+                    let mut speculative = base.clone();
+                    let mut trace = speculative.begin_speculative();
+                    let mut eager = base.clone();
+                    for i in 0..rows {
+                        let got = speculative.step_speculative_for_decision(
+                            &mut trace, &q, &k, &v(i), &alpha(i), &beta, i + 1 == rows,
+                        );
+                        assert_eq!(got, eager.step_layer_f32(&q, &k, &v(i), &alpha(i), &beta));
+                    }
+                    assert_eq!(trace.flushes_crossed(), usize::from(rows > w));
+                    let mut reference = base.clone();
+                    for accepted in 0..=rows {
+                        let mut resolved = speculative.clone();
+                        resolved.try_rollback_speculative(trace.clone(), accepted).unwrap();
+                        assert!(resolved.state_bit_eq(&reference), "w={w} ef={ef} rows={rows} accepted={accepted}");
+                        let next = reference.step_layer_f32(&q, &k, &v(accepted), &alpha(accepted), &beta);
+                        assert_eq!(next, resolved.step_layer_f32(&q, &k, &v(accepted), &alpha(accepted), &beta));
+                        assert!(resolved.state_bit_eq(&reference));
                     }
                 }
             }

@@ -2522,7 +2522,7 @@ impl<'a> BonsaiLayerReplay<'a> {
         backend.begin_step(rows)?;
         let y = run_layer_mode(
             self.model, backend, self.layer, &mut self.state, x, rows, self.pos,
-            TokenMathMode::Portable, None,
+            TokenMathMode::Portable, None, false,
         )?;
         if let BonsaiLayerState::Gdn(g) = &self.state {
             if matches!(&g.mode, GdnStateMode::ChunkBuf(cb) if cb.wraps != 0) {
@@ -6239,7 +6239,7 @@ pub fn run_stapled_bonsai_pass<B: BonsaiProjectionBackend>(
         // transcript, and derives logits from the proved integer output.
         VerifiableTokenMode::ChunkBuf.validate_lm_head(true, None, state.uses_exact_fp32_gdn())?;
         let (hidden, _) = forward_trunk(
-            model, backend, state, token_ids, TokenMathMode::Portable, false, None,
+            model, backend, state, token_ids, TokenMathMode::Portable, None, None,
         )?;
         let d = model.config.hidden_size;
         let last = &hidden[(token_ids.len() - 1) * d..token_ids.len() * d];
@@ -11048,6 +11048,7 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
     pos0: usize,
     math: TokenMathMode,
     spec_trace: Option<&mut Option<LayerSpecTrace>>,
+    defer_final_flush: bool,
 ) -> Result<Vec<f32>, InferenceError> {
     let cfg = &model.config;
     let d = cfg.hidden_size;
@@ -11277,7 +11278,9 @@ fn run_layer_mode<B: BonsaiProjectionBackend>(
                         cb.step_layer_f32(&q_unit, &k_unit, v_slice, &alpha, &beta)
                     }
                     (GdnStateMode::ChunkBuf(cb), Some(GdnSpecTrace::ChunkBuf(tr))) => {
-                        cb.step_speculative_f32(tr, &q_unit, &k_unit, v_slice, &alpha, &beta)
+                        cb.step_speculative_for_decision(
+                            tr, &q_unit, &k_unit, v_slice, &alpha, &beta, defer_final_flush && r + 1 == rows,
+                        )
                     }
                     (GdnStateMode::ExactFp32(fp), None) => {
                         for (dst, &v) in q_scaled.iter_mut().zip(q_unit.iter()) {
@@ -11379,6 +11382,15 @@ struct ForwardTokenOutput {
     checkpoint: Option<BonsaiSpecStepCheckpoint>,
 }
 
+/// Ordinary speculative callers may discard a checkpoint or stack several
+/// before rolling back. Only the conveyor's immediate decision can defer the
+/// final write, and must resolve the checkpoint even for full acceptance.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum SpeculativeFlush {
+    Eager,
+    OnDecision,
+}
+
 /// Shared state transition for live generation and recovery of a paid
 /// prefix. Only live callers consume the hidden outputs and request an
 /// activation transcript or a speculative checkpoint.
@@ -11388,11 +11400,11 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
     state: &mut BonsaiModelState,
     token_ids: &[u32],
     math: TokenMathMode,
-    speculative: bool,
+    speculative: Option<SpeculativeFlush>,
     mut transcript: Option<&mut blake3::Hasher>,
 ) -> Result<(Vec<f32>, Vec<LayerSpecTrace>), InferenceError> {
     if token_ids.is_empty() {
-        let fn_name = if speculative {
+        let fn_name = if speculative.is_some() {
             "forward_tokens_speculative"
         } else {
             "forward_tokens"
@@ -11410,7 +11422,7 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
         hash_f32_row(h, &x);
     }
 
-    let mut layer_traces = if speculative {
+    let mut layer_traces = if speculative.is_some() {
         Vec::with_capacity(model.layers.len())
     } else {
         Vec::new()
@@ -11426,12 +11438,13 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
             rows,
             pos0,
             math,
-            speculative.then_some(&mut trace_slot),
+            speculative.map(|_| &mut trace_slot),
+            speculative == Some(SpeculativeFlush::OnDecision),
         );
         match res {
             Ok(next_x) => {
                 x = next_x;
-                if speculative {
+                if speculative.is_some() {
                     layer_traces.push(trace_slot.expect("layer trace recorded in speculative mode"));
                 }
                 if let Some(h) = transcript.as_deref_mut() {
@@ -11439,7 +11452,7 @@ fn forward_trunk<B: BonsaiProjectionBackend>(
                 }
             }
             Err(err) => {
-                if speculative {
+                if speculative.is_some() {
                     // Roll back all already-executed prefix layers `0..idx` atomically (`k_acc = 0`).
                     for (prev_st, tr) in state.layers[..idx].iter_mut().zip(layer_traces.into_iter()) {
                         match (prev_st, tr) {
@@ -11472,7 +11485,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     stream_lm_head: bool,
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
     math: TokenMathMode,
-    speculative: bool,
+    speculative: Option<SpeculativeFlush>,
 ) -> Result<ForwardTokenOutput, InferenceError> {
     let rows = token_ids.len();
     let d = model.config.hidden_size;
@@ -11492,7 +11505,7 @@ fn forward_tokens_impl<B: BonsaiProjectionBackend>(
     let (x, layer_traces) = forward_trunk(
         model, backend, state, token_ids, math, speculative, transcript.as_mut(),
     )?;
-    if speculative {
+    if speculative.is_some() {
         let checkpoint = BonsaiSpecStepCheckpoint {
             prev_pos: pos0,
             batch_rows: rows,
@@ -11559,6 +11572,20 @@ pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
     stream_lm_head: bool,
     local_lm_quant: Option<(ScaleQuantMode, u8)>,
 ) -> Result<SpeculativeForwardOutput, InferenceError> {
+    forward_tokens_speculative_mode(
+        model, backend, state, token_ids, stream_lm_head, local_lm_quant, SpeculativeFlush::Eager,
+    )
+}
+
+pub(crate) fn forward_tokens_speculative_mode<B: BonsaiProjectionBackend>(
+    model: &BonsaiGgufModel,
+    backend: &mut B,
+    state: &mut BonsaiModelState,
+    token_ids: &[u32],
+    stream_lm_head: bool,
+    local_lm_quant: Option<(ScaleQuantMode, u8)>,
+    flush: SpeculativeFlush,
+) -> Result<SpeculativeForwardOutput, InferenceError> {
     let out = forward_tokens_impl(
         model,
         backend,
@@ -11567,7 +11594,7 @@ pub fn forward_tokens_speculative<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
         TokenMathMode::Platform,
-        true,
+        Some(flush),
     )?;
     Ok(SpeculativeForwardOutput {
         all_hidden: out.hidden,
@@ -11593,7 +11620,7 @@ pub fn forward_tokens<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
         TokenMathMode::Platform,
-        false,
+        None,
     )?;
     Ok((out.hidden, out.logits))
 }
@@ -11617,7 +11644,7 @@ pub fn forward_tokens_verifiable<B: BonsaiProjectionBackend>(
         stream_lm_head,
         local_lm_quant,
         TokenMathMode::Portable,
-        false,
+        None,
     )?;
     Ok((
         out.hidden,

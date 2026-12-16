@@ -1313,6 +1313,22 @@ impl ChunkBufClear {
     /// Returns `nv * hd` unit-norm readouts `o_tilde_t = sqrt(hd) * S_{t+1}^T q_t` ready for `ssm_norm` with
     /// `eps_scaled = hd * eps`.
     pub fn step_layer_f64(&mut self, q_tilde: &[f64], k: &[f64], v: &[f64], alpha: &[f64], beta: &[f64]) -> Vec<f64> {
+        self.step_layer_with_flush_policy(q_tilde, k, v, alpha, beta, false)
+    }
+
+    /// A speculative batch may end exactly on the flush boundary. Its last
+    /// readout precedes the flush, so leave the full buffer intact until the
+    /// caller resolves its checkpoint. No following read may skip the flush.
+    pub(crate) fn step_layer_with_flush_policy(
+        &mut self,
+        q_tilde: &[f64],
+        k: &[f64],
+        v: &[f64],
+        alpha: &[f64],
+        beta: &[f64],
+        defer_flush: bool,
+    ) -> Vec<f64> {
+        assert!(self.k_buf[0].len() < self.cfg.chunk_size, "resolve the pending speculative flush first");
         let (nk, nv, hd) = (self.nk, self.nv, self.hd);
         assert_eq!(q_tilde.len(), nk * hd);
         assert_eq!(k.len(), nk * hd);
@@ -1466,7 +1482,7 @@ impl ChunkBufClear {
         self.tokens += 1;
 
         // 6. Oblivious chunk flush on exact public cadence `W`.
-        if tau_next == self.cfg.chunk_size {
+        if tau_next == self.cfg.chunk_size && !defer_flush {
             self.flush_chunk();
         }
 
@@ -1493,7 +1509,7 @@ impl ChunkBufClear {
         o_tilde.into_iter().map(|x| x / sqrt_hd).collect()
     }
 
-    fn flush_chunk(&mut self) {
+    pub(crate) fn flush_chunk(&mut self) {
         let (nk, nv, hd, w) = (self.nk, self.nv, self.hd, self.k_buf[0].len());
         let had_m0 = self.flushes > 0;
         let use_ef = self.cfg.decayed_ef;

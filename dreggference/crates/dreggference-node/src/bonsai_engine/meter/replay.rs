@@ -232,7 +232,7 @@ fn restore(
             &mut state,
             rows,
             TokenMathMode::Portable,
-            false,
+            None,
             None,
         )?;
         Ok(())
@@ -267,7 +267,7 @@ mod tests {
                 &mut state,
                 pending,
                 TokenMathMode::Portable,
-                false,
+                None,
                 None,
             )
             .unwrap();
