@@ -1,6 +1,6 @@
 # Buy confidential Bonsai tokens on Solana Devnet or Ethereum Sepolia
 
-For a private local purchase with automatic worker recovery, see [buy-local](compute-automatic.md). It uses fixture funds and a fixed encrypted Bonsai continuation.
+For a private local purchase with automatic worker recovery, see [buy-local](compute-automatic.md). It accepts local text or exact token IDs and uses fixture funds.
 
 Choose **1–64 paid tokens**. Your computer runs Ternary Bonsai 2B on
 your prompt and picks the first token locally. For each following token,

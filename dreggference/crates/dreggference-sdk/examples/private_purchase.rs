@@ -92,6 +92,8 @@ fn mailbox(
     lose: bool,
 ) -> std::io::Result<()> {
     let mut r = Command::new(env::current_exe()?)
+        .env_remove("DREGG_BUYER_REQUEST")
+        .env_remove("DREGG_BUYER_TAG")
         .arg(if lose { "deliver-drop" } else { "deliver" })
         .arg(dir)
         .stdin(Stdio::piped())
@@ -483,6 +485,9 @@ fn purchase(
         let mut state = fs::File::create_new("state.tmp")?;
         state.write_all(&[winner, tick as u8])?;
         state.write_all(&leaf)?;
+        if let Some(tag) = handoff::request_tag()? {
+            state.write_all(tag.as_bytes())?;
+        }
         state.sync_all()?;
         fs::rename("state.tmp", "state")?;
         fs::File::open(".")?.sync_all()?;
@@ -604,6 +609,8 @@ fn spawn_worker(
                 "2",
                 "--verbose",
             ])
+            .env_remove("DREGG_BUYER_REQUEST")
+            .env_remove("DREGG_BUYER_TAG")
             .env_remove("PRIVATE_SKETCH_DIR")
             .env_remove("DREGG_PREFIX_JOB")
             .env_remove("DREGG_EXIT_PIN")

@@ -8,6 +8,9 @@
 mod adjoint;
 #[path = "private_step/delivery.rs"]
 mod delivery;
+#[path = "../src/market/private_prompt.rs"]
+#[allow(dead_code)]
+mod private_prompt;
 
 use dregg_id::ed448::Ed448SigningKey;
 use dreggference_node::{
@@ -59,10 +62,6 @@ enum Scope {
 impl Scope {
     fn includes(self, w: &BonsaiPtq1Weight) -> bool {
         self != Self::Gate || w.name == GATE
-    }
-    // Fixed five-token prefill followed by a single autoregressive step.
-    fn remote(self, rows: usize) -> bool {
-        self != Self::Decode || rows == 1
     }
 }
 // The SDK controller passes a live leaf and buyer opening over private stdin.
@@ -181,12 +180,62 @@ impl Purchase {
         Err(std::io::Error::other("missing voucher acknowledgement"))
     }
 }
+#[path = "../src/market/private_decoder.rs"]
+mod private_decoder;
+use private_decoder::Decoder;
+
+// The only backend that sees a prompt here has no worker connection.
+// Start each encrypted pass with a private copy of the local recurrent
+// state. The separate verify process still replays the complete input.
+fn continue_once(
+    model: &BonsaiGgufModel,
+    prompt: &[u32],
+    prefetched: &Decoder,
+    prefill: BonsaiStepReport,
+    run: &mut Run,
+) -> Result<VerifiableGenerationResult, InferenceError> {
+    let start = Instant::now();
+    let mut branch = prefetched.clone();
+    let [first] = branch.transcript.passes.as_slice() else {
+        return Err(InferenceError::Gguf("expected one prefill pass".into()));
+    };
+    let input = [first.token_id];
+    let logits = branch.step(model, run, &input)?;
+    let transcript = branch.transcript;
+    let tokens: Vec<_> = transcript.passes.iter().map(|p| p.token_id).collect();
+    let stats = run.stats();
+    let steps = vec![
+        prefill,
+        BonsaiStepReport {
+            rows: 1,
+            emitted: 1,
+            wall_ms: start.elapsed().as_secs_f64() * 1e3,
+            stats_after: stats,
+        },
+    ];
+    let mut all = prompt.to_vec();
+    all.extend_from_slice(&tokens);
+    Ok(VerifiableGenerationResult {
+        generation: BonsaiGenerationResult {
+            prompt_tokens: prompt.to_vec(),
+            generated_tokens: tokens,
+            final_logits: logits,
+            text: model.decode_tokens_lossy(&all),
+            stats,
+            steps,
+        },
+        token_proofs: transcript.passes.clone(),
+        transcript,
+    })
+}
+
 struct Run {
     purchase: Option<Purchase>,
     client: Option<DpwPackedGpuClient>,
     scope: Scope,
     remote_calls: usize,
     disconnected: bool,
+    staged: bool,
     worker_setup_ms: f64,
     memo_hits: usize,
     memo_dir: Option<PathBuf>,
@@ -211,10 +260,15 @@ impl BonsaiProjectionBackend for Run {
         Ok(())
     }
     fn begin_step(&mut self, rows: usize) -> Result<(), InferenceError> {
-        if !self.scope.remote(rows) {
-            return Ok(());
-        }
         if let Some(c) = &mut self.client {
+            if self.scope == Scope::Decode {
+                if rows != 1 || self.staged {
+                    return Err(InferenceError::Gguf(
+                        "expected one encrypted continuation step".into(),
+                    ));
+                }
+                self.staged = true;
+            }
             let t = Instant::now();
             c.begin_step(rows)?;
             report!("stage rows={rows} {:?}", t.elapsed());
@@ -228,8 +282,11 @@ impl BonsaiProjectionBackend for Run {
         rows: usize,
     ) -> Result<Vec<f32>, InferenceError> {
         let t = Instant::now();
+        if self.scope == Scope::Decode && self.client.is_some() && (!self.staged || rows != 1) {
+            return Err(InferenceError::Gguf("expected one continuation row".into()));
+        }
         if let Some(c) = &mut self.client {
-            if self.scope.includes(w) && self.scope.remote(rows) {
+            if self.scope.includes(w) {
                 if self.purchase.as_ref().is_some_and(|p| p.mode == "cut")
                     && self.remote_calls == 53
                 {
@@ -405,11 +462,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let m = PaidModel::load(&path)?;
     report!("GGUF pin and load {:?}", t.elapsed());
     let model = m.into_weights();
-    let prompt = [760, 6511, 314, 9338, 369];
-    assert_eq!(
-        model.decode_tokens_lossy(&prompt).as_deref(),
-        Some("The capital of France is")
-    );
+    let custom = env::var_os("DREGG_BUYER_REQUEST");
+    let prompt = if let Some(ref file) = custom {
+        let (tokens, tag) = private_prompt::reopen(&model, std::path::Path::new(file))?;
+        if env::var("DREGG_BUYER_TAG")? != tag {
+            return Err("buyer request pin mismatch".into());
+        }
+        tokens
+    } else {
+        if env::var_os("DREGG_BUYER_TAG").is_some() {
+            return Err("missing private request".into());
+        }
+        vec![760, 6511, 314, 9338, 369]
+    };
     let mode = env::args().nth(1);
     if mode.as_deref() == Some("prepare-vulkan") {
         return adjoint::prepare(&model);
@@ -420,9 +485,41 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some("gate") => Scope::Gate,
         _ => return Err("expected gate, decode, all or verify PATH PINFILE".into()),
     };
+    if custom.is_some() && scope != Scope::Decode {
+        return Err("private requests require decode mode".into());
+    }
     let cfg_run = config();
     assert_eq!(cfg_run.act_bits, 10);
+    let mut local = Run {
+        client: None,
+        purchase: None,
+        scope,
+        remote_calls: 0,
+        disconnected: false,
+        staged: false,
+        worker_setup_ms: 0.0,
+        memo_hits: 0,
+        memo_dir: None,
+        audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
+        audit_time: Duration::ZERO,
+    };
+    let prefetched = if mode.as_deref() == Some("decode") {
+        let t = Instant::now();
+        let decoder = Decoder::prefill(&model, &mut local, &prompt)?;
+        let report = BonsaiStepReport {
+            rows: prompt.len(),
+            emitted: 1,
+            wall_ms: t.elapsed().as_secs_f64() * 1e3,
+            stats_after: local.stats(),
+        };
+        Some((decoder, report))
+    } else {
+        None
+    };
     let generate = |run: &mut Run| {
+        if let Some((decoder, report)) = &prefetched {
+            return continue_once(&model, &prompt, decoder, *report, run);
+        }
         generate_sampled_verifiable(
             &model,
             run,
@@ -435,18 +532,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             0,
         )
     };
-    let reference = generate(&mut Run {
-        client: None,
-        purchase: None,
-        scope,
-        remote_calls: 0,
-        disconnected: false,
-        worker_setup_ms: 0.0,
-        memo_hits: 0,
-        memo_dir: None,
-        audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
-        audit_time: Duration::ZERO,
-    })?;
+    let reference = generate(&mut local)?;
+    let decoded = if custom.is_some() {
+        Some(private_prompt::decode(
+            &model,
+            &reference.generation.generated_tokens,
+        )?)
+    } else {
+        None
+    };
     if mode.as_deref() == Some("verify") {
         let mut args = env::args_os().skip(2);
         let path = PathBuf::from(args.next().ok_or("missing result path")?);
@@ -456,6 +550,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         delivery::verify(&path, &PathBuf::from(pin), &reference)?;
         let tokens = &reference.generation.generated_tokens;
+        if let Some(bytes) = decoded {
+            println!("{}", serde_json::to_string(&bytes)?);
+            return Ok(());
+        }
         let text = model
             .decode_tokens_lossy(tokens)
             .ok_or("missing tokenizer")?;
@@ -472,8 +570,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg_run.security
     );
     report!(
-        "local {:?} ms={:?}",
-        reference.generation.generated_tokens,
+        "local {} ms={:?}",
+        if custom.is_some() {
+            "private".to_string()
+        } else {
+            format!("{:?}", reference.generation.generated_tokens)
+        },
         reference
             .generation
             .steps
@@ -686,6 +788,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scope,
         remote_calls: 0,
         disconnected: false,
+        staged: false,
         worker_setup_ms: 0.0,
         memo_hits: 0,
         memo_dir: if cached { cache_dir.clone() } else { None },
@@ -735,6 +838,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         1
     };
     for iteration in 1..=repeats {
+        run.staged = false;
         let result = generate(&mut run);
         let c = run.client.as_mut().unwrap();
         if let Some(p) = &run.purchase {
@@ -853,8 +957,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             report!("private_step verify {:?} {:?}", dir.join("result.bin"), pin);
         }
         report!(
-            "iteration {iteration} matched {:?} ms={:?} tab_confirmed={:?} {:?}",
-            got.generation.generated_tokens,
+            "iteration {iteration} matched {} ms={:?} tab_confirmed={:?} {:?}",
+            if custom.is_some() {
+                "private".to_string()
+            } else {
+                format!("{:?}", got.generation.generated_tokens)
+            },
             got.generation
                 .steps
                 .iter()

@@ -11,16 +11,15 @@ use dark_pouw::xof::SeedSource;
 use dregg_id::ed448::{Ed448SigningKey, Ed448VerifyingKey};
 use dreggference_node::{
     bonsai_engine::{
-        forward_tokens_verifiable, generate_greedy_verifiable, BonsaiGgufModel, BonsaiModelState,
-        BonsaiProjStats, BonsaiProjectionBackend, BonsaiPtq1Weight, VerifiablePassTranscript,
-        VerifiableTokenMode,
+        generate_greedy_verifiable, BonsaiGgufModel, BonsaiProjStats, BonsaiProjectionBackend,
+        BonsaiPtq1Weight, VerifiablePassTranscript, VerifiableTokenMode,
     },
     dpw_packed_gpu::{DpwPackedGpuClient, DpwPackedGpuConfig, DpwPackedQAuthConfig},
     dsketch::{build_dsketch_from_loaded, DsketchBuildSpec, DsketchReader, SketchMacKey},
     gguf_import::ScaleQuantMode,
     inference::InferenceError,
     paid_service::{config, PaidModel},
-    verifiable_math::{sample_verifiable_token, stapled_prompt_digest_for_tokens},
+    verifiable_math::stapled_prompt_digest_for_tokens,
 };
 use dreggference_wire::pool5_payword::ShieldedPayWordPayer;
 use std::{
@@ -40,7 +39,7 @@ const LEASE_TOKENS: usize = 4;
 const MAX_TOKENS: usize = 64;
 const PROJECTIONS: u64 = GROUP * TICKS;
 const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
-const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--tokens N] [--ids] | verify PROMPT OUTBOX [--ids]";
+const USAGE: &str = "confidential_buyer prepare PROMPT [--ids] | buy PROMPT NEW_OUTBOX [--tokens N] [--ids] | verify PROMPT OUTBOX [--ids] | verify-result PROMPT RESULT PIN_HEX [--ids]";
 
 fn read_fixed<const N: usize>(r: &mut impl Read) -> io::Result<[u8; N]> {
     let mut bytes = [0; N];
@@ -129,6 +128,10 @@ impl Lease {
 
 fn pin<const N: usize>(name: &str) -> Result<[u8; N]> {
     let s = env::var(name).map_err(|_| format!("missing {name}"))?;
+    parse_pin(name, &s)
+}
+
+fn parse_pin<const N: usize>(name: &str, s: &str) -> Result<[u8; N]> {
     if s.len() != N * 2 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(format!("invalid {name}").into());
     }
@@ -142,72 +145,12 @@ fn pin<const N: usize>(name: &str) -> Result<[u8; N]> {
     Ok(pin)
 }
 
-// The GGUF uses the GPT-2 byte alphabet. Map bytes before calling its
-// longest-vocabulary matcher so UTF-8 survives byte fallback. Exact
-// tokenizations from another tokenizer can use --ids instead.
-fn alphabet() -> [char; 256] {
-    let mut next = 256;
-    std::array::from_fn(|b| match b {
-        33..=126 | 161..=172 | 174..=255 => b as u8 as char,
-        _ => {
-            next += 1;
-            char::from_u32(next - 1).unwrap()
-        }
-    })
-}
-
-fn decode(model: &BonsaiGgufModel, tokens: &[u32]) -> Result<Vec<u8>> {
-    let table = alphabet();
-    let vocab = model.tokenizer_tokens.as_ref().ok_or("missing tokenizer")?;
-    let mut out = Vec::new();
-    for &id in tokens {
-        for c in vocab.get(id as usize).ok_or("unknown token")?.chars() {
-            out.push(
-                table
-                    .iter()
-                    .position(|&x| x == c)
-                    .ok_or("unknown byte token")? as u8,
-            );
-        }
-    }
-    Ok(out)
-}
-
-fn prompt(model: &BonsaiGgufModel, path: &Path, ids: bool) -> Result<Vec<u32>> {
-    let f = fs::File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !f.metadata()?.is_file() {
-        return Err("expected a local prompt file".into());
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    f.take(16_385).read_to_end(&mut bytes)?;
-    if bytes.is_empty() || bytes.len() > 16_384 {
-        return Err("expected a nonempty prompt file up to 16 KiB".into());
-    }
-    let tokens = if ids {
-        serde_json::from_slice::<Vec<u32>>(&bytes)
-            .map_err(|_| "expected a JSON array of token IDs")?
-    } else {
-        std::str::from_utf8(&bytes).map_err(|_| "expected UTF-8 prompt text")?;
-        let table = alphabet();
-        let text: String = bytes.iter().map(|&b| table[b as usize]).collect();
-        let tokens = model.tokenize_text(&text);
-        if decode(model, &tokens)? != *bytes {
-            return Err("prompt failed tokenizer round trip, supply exact IDs with --ids".into());
-        }
-        tokens
-    };
-    if !(1..=256).contains(&tokens.len())
-        || tokens
-            .iter()
-            .any(|&id| id as usize >= model.config.vocab_size)
-    {
-        return Err("expected 1 to 256 tokens in the pinned vocabulary".into());
-    }
-    Ok(tokens)
-}
+#[path = "../src/market/private_prompt.rs"]
+#[allow(dead_code)]
+mod private_prompt;
+#[cfg(test)]
+use private_prompt::alphabet;
+use private_prompt::{decode, prompt};
 
 struct Sketch {
     dir: PathBuf,
@@ -428,64 +371,9 @@ impl BonsaiProjectionBackend for Generation<'_> {
     }
 }
 
-// State spans all leases. A fresh paid transport never resets the attention
-// caches, recurrent state, position or chain of selected tokens.
-#[derive(Clone)]
-struct Decoder {
-    state: BonsaiModelState,
-    transcript: VerifiablePassTranscript,
-}
-
-impl Decoder {
-    fn prefill(model: &BonsaiGgufModel, prompt: &[u32]) -> Result<Self> {
-        let cfg = config();
-        cfg.validate()?;
-        let chunks = cfg.try_chunk_buf_config()?;
-        let plan = model.verifiable_model_plan_digest(
-            VerifiableTokenMode::ChunkBuf,
-            chunks,
-            10,
-            (MODE, 10),
-        );
-        let mut decoder = Self {
-            state: BonsaiModelState::new_for_model(model, chunks),
-            transcript: VerifiablePassTranscript::new(plan, None, 0),
-        };
-        decoder.step(model, &mut Generation::default(), prompt)?;
-        Ok(decoder)
-    }
-
-    fn step(
-        &mut self,
-        model: &BonsaiGgufModel,
-        backend: &mut Generation<'_>,
-        input: &[u32],
-    ) -> Result<()> {
-        let pos = self.state.pos as u64;
-        let (_, logits, activation, logit) = forward_tokens_verifiable(
-            model,
-            backend,
-            &mut self.state,
-            input,
-            VerifiableTokenMode::ChunkBuf,
-            false,
-            Some((MODE, 10)),
-        )?;
-        if self.state.total_gdn_wraps() != 0 {
-            return Err("recurrent state wrapped".into());
-        }
-        let next =
-            sample_verifiable_token(&logits, &[0; 32], self.transcript.passes.len() as u64, 0);
-        self.transcript.push_pass(
-            pos,
-            *input.last().ok_or("missing input")?,
-            activation,
-            logit,
-            next,
-        );
-        Ok(())
-    }
-}
+#[path = "../src/market/private_decoder.rs"]
+mod private_decoder;
+use private_decoder::Decoder;
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -571,11 +459,18 @@ impl Prefix {
     }
 }
 
-fn verify(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path) -> Result<()> {
+fn verify(
+    model: &BonsaiGgufModel,
+    prompt: &[u32],
+    outbox: &Path,
+    pin: Option<[u8; 32]>,
+) -> Result<()> {
     let mut count = 0;
-    for i in 1..=MAX_TOKENS {
-        if outbox.join(format!("step-{i}")).try_exists()? {
-            count = i;
+    if pin.is_none() {
+        for i in 1..=MAX_TOKENS {
+            if outbox.join(format!("step-{i}")).try_exists()? {
+                count = i;
+            }
         }
     }
     let replay = generate_greedy_verifiable(
@@ -592,6 +487,14 @@ fn verify(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path) -> Result<()> 
     if count == 0 {
         // Keep offline replay of original two-token DRGBUY01 records.
         let bytes = decode(model, tokens)?;
+        if let Some(pin) = pin {
+            delivery::verify_pinned(outbox, pin, &replay)?;
+            println!(
+                "{}",
+                serde_json::json!({"tokens":tokens,"text":std::str::from_utf8(&bytes).ok(),"bytes":bytes})
+            );
+            return Ok(());
+        }
         delivery::verify(
             &outbox.join("result.bin"),
             &outbox.join("result.pin"),
@@ -643,7 +546,7 @@ fn verify(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path) -> Result<()> 
 fn buy(model: &BonsaiGgufModel, prompt: &[u32], outbox: &Path, target: usize) -> Result<()> {
     let sketch = Sketch::open(model, false)?;
     fs::DirBuilder::new().mode(0o700).create(outbox)?;
-    let mut decoder = Decoder::prefill(model, prompt)?;
+    let mut decoder = Decoder::prefill(model, &mut Generation::default(), prompt)?;
     let mut replay = decoder.clone();
     let mut previous = [0; 32];
     let mut sessions = std::collections::HashSet::new();
@@ -713,8 +616,16 @@ fn main() -> Result<()> {
     let file = PathBuf::from(args.next().ok_or(USAGE)?);
     let outbox = match mode.to_str() {
         Some("prepare") => None,
-        Some("buy" | "verify") => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+        Some("buy" | "verify" | "verify-result") => Some(PathBuf::from(args.next().ok_or(USAGE)?)),
         _ => return Err(USAGE.into()),
+    };
+    let pin = if mode == "verify-result" {
+        Some(parse_pin(
+            "result pin",
+            args.next().ok_or(USAGE)?.to_str().ok_or(USAGE)?,
+        )?)
+    } else {
+        None
     };
     let mut ids = false;
     let mut target = None;
@@ -745,7 +656,7 @@ fn main() -> Result<()> {
             eprintln!("Private projection checks ready");
             Ok(())
         }
-        Some(dir) if mode == "verify" => verify(&model, &prompt, &dir),
+        Some(dir) if mode == "verify" || pin.is_some() => verify(&model, &prompt, &dir, pin),
         Some(dir) => buy(&model, &prompt, &dir, target.unwrap_or(1)),
     }
 }
