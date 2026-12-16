@@ -43,6 +43,23 @@ def exercise(policy, v, records, wire, schedule):
     refuses(policy, dict(v, changes=v["changes"][1:]), wire, schedule)
     refuses(policy, dict(v, signatures=v["signatures"]+1), wire, schedule)
     refuses(policy, v, Path(str(wire)+".missing"), schedule)
+    if schedule in ("joined", "packed") and policy["block"] == load(HERE/"fixtures/fill.policy.json")["block"]:
+        # Run2 joined layout. 2,464 bytes cross the only slab boundary.
+        blob = wire.read_bytes()
+        first = 2048 + 2464
+        second = first
+        for _ in range(3):
+            second += 4 + int.from_bytes(blob[second:second+4], "little")
+        assert first < second < len(blob)
+        with tempfile.TemporaryDirectory() as tmp:
+            damaged = Path(tmp)/"substitution"
+            for offset in (2048, first-1):
+                trial = bytearray(blob)
+                trial[offset] ^= 1
+                damaged.write_bytes(trial)
+                refuses(policy, v, damaged, schedule)
+            damaged.write_bytes(blob[:first]+blob[second:]+blob[first:second])
+            refuses(policy, v, damaged, schedule)
     if len(got)>1:
         for i, route in enumerate(policy["routes"]):
             single = receive(dict(policy,routes=[route]), v, wire, schedule)

@@ -14,7 +14,11 @@ import footer
 
 def load(path):
     with (gzip.open if path.suffix == ".gz" else open)(path, "rb") as f:
-        return json.load(f)
+        limit = 32 << 20
+        data = f.read(limit + 1)
+        if len(data) > limit:
+            raise ValueError("workshop file budget")
+        return json.loads(data)
 
 
 def receive(policy, edge, proof, schedule):

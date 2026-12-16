@@ -21,7 +21,7 @@ def run(*args, reject=False):
     t = time.monotonic()
     r = subprocess.run([HERE / "target/release/bank-xof", *args], capture_output=True, text=True)
     if reject:
-        if r.returncode <= 0 or r.stdout:
+        if r.returncode <= 0 or r.stdout or (args[0]=="verify" and "panicked" in r.stderr):
             raise AssertionError((args, r))
         print("refused", *args)
     else:
@@ -52,9 +52,19 @@ def controls():
     v, p = HERE / "marker.json", HERE / "policy.json"
     records = check(v, p, "shared", "good")
     assert check(v, p, "repeat", "repeat") == records
-    for fault in ["counter", "splice", "high"]:
-        run("prove", v, fault, "shared", fault)
-        run("verify", v, fault, "shared", reject=True)
+    for mode in ["shared", "packed"]:
+        for fault in ["counter", "splice", "high"]:
+            run("prove", v, fault, mode, fault)
+            run("verify", v, fault, mode, reject=True)
+    blob = Path("good").read_bytes()
+    for bad in [blob[:2047], blob[:2050], blob[:-1], blob + b"!", blob[:2048]+b"\xff"*4+blob[2052:]]:
+        Path("broken").write_bytes(bad)
+        run("verify", v, "broken", "shared", reject=True)
+    # A full deletion contributes the negative term even with no new image.
+    row=json.loads(v.read_text())["changes"][0]
+    write("delete.json",dict(json.loads(v.read_text()),changes=[dict(row,old=row["new"],new=None)]))
+    run("prove","delete.json","deleted","packed")
+    run("verify","delete.json","deleted","packed")
     # A fully valid proof for the same 197-byte record but a different balance.
     wrong = json.loads(v.read_text())
     wrong["changes"][0]["new"]["lamports"] += 1
@@ -72,6 +82,10 @@ def controls():
     for changes in [[row, row], [dict(row, old=row["new"])],
                     [dict(row, new=dict(row["new"], lamports=0))]]:
         run("replay", write("bad.json", dict(wrong, changes=changes)), "-", "shared", p, reject=True)
+    # The unshared schedule would expand a SlotHistory-sized account
+    # past this experimental prover's call budget.
+    huge = dict(row, new=dict(row["new"], data="00"*131097))
+    run("prove", write("huge.json", dict(wrong, changes=[huge])), "huge", "repeat", reject=True)
     # Force at least one inter-slab cut, multi-chunk parent links and both signs.
     account = row["new"]
     old = dict(account, data="ac" * 16384)

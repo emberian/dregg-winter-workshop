@@ -10,11 +10,15 @@ fn frame(out: &mut Vec<u8>, part: &[u8]) {
     out.extend((part.len() as u32).to_le_bytes());
     out.extend(part);
 }
-fn read<'a>(bytes: &mut &'a [u8]) -> &'a [u8] {
-    let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
-    let (part, tail) = bytes[4..].split_at(n);
-    *bytes = tail;
-    part
+type Checked<T> = Result<T, &'static str>;
+fn take<'a>(bytes: &mut &'a [u8], n: usize) -> Checked<&'a [u8]> {
+    let (head, rest) = bytes.split_at_checked(n).ok_or("truncated proof")?;
+    *bytes = rest;
+    Ok(head)
+}
+fn read<'a>(bytes: &mut &'a [u8]) -> Checked<&'a [u8]> {
+    let n = u32::from_le_bytes(take(bytes, 4)?.try_into().unwrap());
+    take(bytes, n as usize)
 }
 
 // Both sides derive every input source and the last 16,384 output positions.
@@ -26,11 +30,26 @@ pub fn run(
     mode: &str,
     mut proof: Option<&[u8]>,
     fault: &str,
-) -> Vec<u8> {
+) -> Checked<Vec<u8>> {
     use sha2::{Digest, Sha256};
     use std::collections::BTreeMap;
+    // Bound memory before building lane templates, even for repeat mode.
+    // Each chunk contributes ceil(bytes/64) calls and each parent adds
+    // one. Replace the final call with 32 outputs, or repeat every tree.
+    let mut count = 0;
+    for (_, data) in images {
+        let tree = data.len().div_ceil(64) + data.len().div_ceil(1024) - 1;
+        count += if mode == "repeat" {
+            32 * tree
+        } else {
+            tree + 31
+        };
+        if count > 65_536 {
+            return Err("workshop compression budget");
+        }
+    }
     let (calls, ends) = plan(images, parent, mode != "repeat");
-    let (calls, ends) = if matches!(mode, "shared" | "wide" | "joined" | "single") {
+    let (calls, ends) = if matches!(mode, "shared" | "wide" | "joined" | "single" | "packed") {
         intern(calls, ends)
     } else {
         (calls, ends)
@@ -39,7 +58,7 @@ pub fn run(
     // Memory policy belongs to the caller, never the receipt.
     let limit = match mode {
         "wide" => 1024,
-        "joined" => 2048,
+        "joined" | "packed" => 2048,
         "single" => 4096,
         _ => 256,
     };
@@ -83,10 +102,32 @@ pub fn run(
             vec![]
         };
         let mut links = 0;
+        let packed = mode == "packed";
+        // Transpose public input constants into the slab's native lane order.
+        // A hole in the mask belongs to a copy, never silently assert zero.
+        let mut pins = if packed {
+            vec![(0u64, 0u64); (lanes * circuit.inputs()).div_ceil(64)]
+        } else {
+            vec![]
+        };
         for (lane, c) in calls.iter().enumerate() {
             let mut inputs = c.bits.clone();
             let mut bound = vec![false; inputs.len()];
             for &(dst, src, start, len) in &c.links {
+                if packed && src >= base {
+                    // CV outputs are consecutive. Sum pins alternate with carry
+                    // gates inside each u16 and have no carry at the boundary.
+                    let run = if start == 0 { 256 } else { 16 };
+                    assert_eq!(len % run, 0);
+                    for j in (0..len).step_by(run) {
+                        let p = output(src - base, start + j);
+                        let stride = output(src - base, start + j + 1) - p;
+                        assert!(
+                            (0..run).all(|i| output(src - base, start + j + i) == p + i * stride)
+                        );
+                        wiring.equal_strided(p, stride, pos(lane, dst + j), lanes, run, 1);
+                    }
+                }
                 for j in 0..len {
                     if src < base {
                         let bit = exports[&(src, start)][j / 8] >> (j % 8) & 1 != 0;
@@ -94,7 +135,9 @@ pub fn run(
                         continue;
                     }
                     let p = output(src - base, start + j);
-                    wiring.equal(pos(lane, dst + j), p);
+                    if !packed {
+                        wiring.equal(pos(lane, dst + j), p);
+                    }
                     bound[dst + j] = true;
                     links += 1;
                     if proof.is_none() {
@@ -104,7 +147,13 @@ pub fn run(
             }
             for (j, &v) in inputs.iter().enumerate() {
                 if !bound[j] {
-                    wiring.fix(pos(lane, j), v);
+                    let p = pos(lane, j);
+                    if packed {
+                        pins[p / 64].0 |= 1 << (p % 64);
+                        pins[p / 64].1 |= (v as u64) << (p % 64);
+                    } else {
+                        wiring.fix(p, v);
+                    }
                 }
             }
             if proof.is_none() {
@@ -119,6 +168,17 @@ pub fn run(
                 for (x, v) in circuit.eval(&inputs).into_iter().enumerate() {
                     let p = pos(lane, x);
                     words[p / 64] |= (v as u64) << (p % 64);
+                }
+            }
+        }
+        for (word, (mut mask, value)) in pins.into_iter().enumerate() {
+            if mask == u64::MAX {
+                wiring.fix_word(64 * word, value, 64);
+            } else {
+                while mask != 0 {
+                    let j = mask.trailing_zeros() as usize;
+                    wiring.fix(64 * word + j, (value >> j) & 1 != 0);
+                    mask &= mask - 1;
                 }
             }
         }
@@ -158,9 +218,8 @@ pub fn run(
             .filter(|((src, _), _)| *src / limit == idx)
         {
             if let Some(wire) = proof.as_mut() {
-                let (head, tail) = wire.split_at(buf.len());
-                buf.copy_from_slice(head);
-                *wire = tail;
+                let cut = take(wire, buf.len())?;
+                buf.copy_from_slice(cut);
             }
             for j in 0..buf.len() * 8 {
                 let p = output(src - base, start + j);
@@ -181,14 +240,17 @@ pub fn run(
         );
         let mut t = BinTranscript::new(b"workshop/bank-signed-xof/v1");
         if let Some(wire) = proof.as_mut() {
-            let steps = SimdXorAndProof::from_bytes(read(wire)).unwrap();
-            let link = WiringProof::from_bytes(read(wire)).unwrap();
-            let op = SlabOpening::from_bytes(read(wire)).unwrap();
+            let steps =
+                SimdXorAndProof::from_bytes(read(wire)?).ok_or("invalid SimdXorAndProof")?;
+            let link = WiringProof::from_bytes(read(wire)?).ok_or("invalid WiringProof")?;
+            let op = SlabOpening::from_bytes(read(wire)?).ok_or("invalid SlabOpening")?;
 
-            let mut v = SlabVerifier::new(layout, &op.commitment, TARGET, &stmt, &mut t).unwrap();
-            v.run(&co, &steps, &mut t).unwrap();
-            v.run(&wiring, &link, &mut t).unwrap();
-            v.finish(&op, &mut t).unwrap();
+            let mut v = SlabVerifier::new(layout, &op.commitment, TARGET, &stmt, &mut t)
+                .map_err(|_| "invalid commitment")?;
+            v.run(&co, &steps, &mut t).map_err(|_| "invalid XOF rows")?;
+            v.run(&wiring, &link, &mut t)
+                .map_err(|_| "invalid wiring")?;
+            v.finish(&op, &mut t).map_err(|_| "invalid opening")?;
         } else {
             let mut rng = XofRng::from_seed([17; 32]);
             let mut p = SlabProver::commit(layout, words, TARGET, &stmt, &mut t).unwrap();
@@ -207,8 +269,32 @@ pub fn run(
             }
         }
     }
-    if let Some(wire) = proof {
-        assert!(wire.is_empty());
+    if proof.is_some_and(|wire| !wire.is_empty()) {
+        return Err("trailing proof");
     }
-    archive
+    Ok(archive)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_packed_column_and_signed_accumulator_link() {
+        // Two exact one-block messages give 64 lanes. Deliberately use
+        // short primitive inputs here so counter 31 is in a full word.
+        let images = vec![(true, vec![1; 64]), (false, vec![2; 64])];
+        let parent = vec![0u8; 2048];
+        let child = crate::native(&images, parent.clone());
+        let honest = run(&images, &parent, &child, "packed", None, "").unwrap();
+        run(&images, &parent, &child, "packed", Some(&honest), "").unwrap();
+        let mut bad_child = child;
+        let previous = crate::native(&images[..1], parent.clone());
+        crate::wrong_last(&images[1].1, &previous, &mut bad_child, "counter");
+        let bad = run(&images, &parent, &bad_child, "packed", None, "counter").unwrap();
+        assert_eq!(
+            run(&images, &parent, &bad_child, "packed", Some(&bad), ""),
+            Err("invalid wiring")
+        );
+    }
 }
