@@ -33,7 +33,7 @@ export function mountEthService(root: HTMLElement, weights: string) {
         <div class="cp-body">
           <div class="cp-quantity">
             <label><span>Paid tokens <span class="cp-range">1–${orderLimit}</span></span>
-              <input type="number" data-tokens min="1" max="${orderLimit}" step="1" value="${capacity}"
+              <input type="number" data-tokens min="1" max="${orderLimit}" step="1" value="${service.early_ticks === 4 ? 1 : capacity}"
                 inputmode="numeric" autocomplete="off" aria-describedby="eth-quantity-error">
             </label>
             <div>Per token<strong>${cost(1)}</strong></div>
