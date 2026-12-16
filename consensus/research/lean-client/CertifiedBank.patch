@@ -1,0 +1,78 @@
+diff --git a/client/CertifiedBank.lean b/client/CertifiedBank.lean
+new file mode 100644
+index 0000000..b958c04
+--- /dev/null
++++ b/client/CertifiedBank.lean
+@@ -0,0 +1,72 @@
++import Solana.Block
++import Solana.Alpenglow
++import Encoding.Hex
++import Sys
++
++/-! Offline Dregg workshop handoff. One enrolled leader and voter, contiguous
++slots in one epoch. The input directory is local. Only prior.bin is trusted.
++A child carries its parent's certificate. No account execution is asserted. -/
++namespace CertifiedBank
++
++structure Tip where
++  slot : UInt64
++  id : ByteArray
++  tick : ByteArray
++  root : ByteArray
++  bank : ByteArray
++
++def advance (old : Tip) (leader : ByteArray) (version : UInt64)
++    (signers : Alpenglow.Signers) (raw : ByteArray) (checkParent : Bool) : Option Tip := Id.run do
++  let n := raw.size / Shred.dataPayload
++  if n == 0 || n % 32 != 0 || raw.size != n * Shred.dataPayload then return none
++  let mut pieces : Array ByteArray := Array.emptyWithCapacity n
++  let mut last := ByteArray.empty
++  for i in [0:n] do
++    last := raw.extract (i * Shred.dataPayload) ((i + 1) * Shred.dataPayload)
++    let header := Shred.parse last
++    if !header.ok || header.version != version || header.parentOffset != 1 ||
++        header.fecSet != (i / 32 * 32).toUInt64 then return none
++    pieces := pieces.push last
++  let report := Block.verify pieces leader 0 old.tick old.root
++  if report.error != "" || !report.linked || report.slot != old.slot + 1 ||
++      report.parentSlot != old.slot || report.parentId != old.id ||
++      report.bankHash.size != 32 then return none
++  let block := Block.contents pieces
++  if block.error != "" || block.bankHash != report.bankHash then return none
++  if checkParent then
++    let cert := Alpenglow.parse block.certificates
++    if cert.error != "" || cert.finalSlot != old.slot || cert.finalBlock != old.id ||
++        !Alpenglow.finalProven cert signers version then return none
++  return some ⟨report.slot, Block.id pieces old.slot old.id, report.blockhash,
++    Block.rootOf last, report.bankHash⟩
++
++def run : IO Unit := do
++  let (ok, pin) ← Sys.readFileStrict "prior.bin" 194
++  if !ok || pin.size != 194 || Wire.u64 pin 0 != 9 || Wire.u64 pin 186 == 0 then
++    IO.println "invalid prior"
++    return
++  let version := Wire.u16 pin 8
++  let leader := pin.extract 106 138
++  let voter : Snapshot.Voter :=
++    ⟨ByteArray.empty, leader, Wire.u64 pin 186, pin.extract 138 186, ByteArray.empty, 0⟩
++  let signers := Alpenglow.signers 0 #[voter]
++  let mut tip : Tip := ⟨9, pin.extract 10 42, pin.extract 42 74, pin.extract 74 106, ByteArray.empty⟩
++  let mut output := ""
++  for i in [10:14] do
++    let (whole, raw) ← Sys.readFileStrict s!"{i}.shreds" (4096 * Shred.dataPayload)
++    if !whole then
++      IO.println "read failed"
++      return
++    match advance tip leader version signers raw (i != 10) with
++    | none =>
++      IO.println s!"rejected {i}"
++      return
++    | some next =>
++      if i != 10 then
++        output := output ++ s!"{tip.slot} {Hex.encode tip.id} {Hex.encode tip.bank} {Hex.encode tip.tick}\n"
++      tip := next
++  IO.print output
++
++end CertifiedBank
++
++def main : IO Unit := CertifiedBank.run
