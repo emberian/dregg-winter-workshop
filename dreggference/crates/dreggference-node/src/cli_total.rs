@@ -46,6 +46,7 @@ use crate::slot_clock::SlotClock;
 use crate::stream_failover::FailoverConfig;
 
 mod packed_tab;
+pub mod packed_audit;
 
 pub const USAGE: &str = r#"
 CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 MTP):
@@ -126,12 +127,22 @@ CONFIDENTIAL TERNARY BONSAI 2.5 (PTQ1_0 GGUF, ChunkBuf W=32 GDN + GQA + blk.64 M
                          secret --sketch-keyfile (default: auto-created 0600 sketch-mac.key in
                          $DREGG_STATE_DIR, $XDG_STATE_HOME/dreggference or ~/.local/state/dreggference)
                          and refused under any other CRS seed (--cluster-genesis/--crs-epoch).
+  bonsai-audit           --evidence FILE --pins FILE [--gguf TRUSTED_FILE]
+                         Offline check of DRGPKEV1 packed captures against independent purchase pins.
+                         Supply one pins JSON object per record, in order, as an array. Fields
+                         worker_ed448, client_ed448 (57-byte hex), mldsa44_pin, tab (32-byte hex),
+                         seq, model_id, matrix_idx, fee, min_slot, observed_slot, expiry_slot,
+                         max_slot_skew, security (80 or 128), packed_rows, active_rows, k, n_cols.
+                         For model replay also supply crs_seed (32-byte hex), include_mtp and
+                         stream_lm_head (booleans) matching the agreed worker manifest.
+                         Ed448 QAUTH and ML-DSA-44 receipts do not supply Ed25519 court authority.
+                         No RPC, decryption, transfer, fraud verdict or proof of tab funding.
   bonsai-reference       --gguf FILE [--tokens ID1,ID2,...] [--max-new 8] [--mtp T]
                          Run cleartext exact FP32 Bonsai 2.5 reference inference directly on a PTQ1_0 GGUF.
 "#;
 
 pub fn handles(sub: &str) -> bool {
-    matches!(sub, "bonsai-infer" | "bonsai-reference")
+    matches!(sub, "bonsai-infer" | "bonsai-reference" | "bonsai-audit")
 }
 
 struct Flags(std::vec::IntoIter<String>);
@@ -184,6 +195,7 @@ fn ed448_signing_key(path: &std::path::Path) -> Result<Ed448SigningKey, String> 
 pub fn run(sub: &str, rpc_url: &str, program_id: Option<&str>, args: Vec<String>) -> Result<(), String> {
     let args = Flags(args.into_iter());
     match sub {
+        "bonsai-audit" => packed_audit::run(args),
         "bonsai-infer" => bonsai_infer(args, rpc_url, program_id),
         "bonsai-reference" => bonsai_reference(args),
         other => Err(format!("unknown subcommand '{other}'")),
@@ -391,7 +403,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
     let mut dispute_kp: Option<PathBuf> = None;
     let mut dispute_channel: Option<[u8; 32]> = None;
     let mut dispute_model_id = None;
-    let mut dispute_min_slot = 0u64;
+    let mut dispute_min_slot = None;
     let mut dispute_fee = None;
     let mut dispute_evidence_out: Option<PathBuf> = None;
     let mut drive_dispute_court: Option<String> = None;
@@ -486,7 +498,7 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             "--dispute-keypair" => dispute_kp = Some(PathBuf::from(args.value(&f)?)),
             "--channel" => dispute_channel = Some(hex_decode_fixed::<32>(&args.value(&f)?)?),
             "--model-id" => dispute_model_id = Some(args.parsed(&f)?),
-            "--min-slot" => dispute_min_slot = args.parsed(&f)?,
+            "--min-slot" => dispute_min_slot = Some(args.parsed(&f)?),
             "--fee" => dispute_fee = Some(args.parsed(&f)?),
             "--dispute-evidence-out" => dispute_evidence_out = Some(PathBuf::from(args.value(&f)?)),
             "--drive-dispute-court" => drive_dispute_court = Some(args.value(&f)?),
@@ -572,16 +584,22 @@ fn parse_bonsai_infer_args(mut args: Flags) -> Result<BonsaiInferCliOpts, String
             keypair_path,
             channel: dispute_channel,
             model_id: dispute_model_id,
-            min_slot: dispute_min_slot,
+            min_slot: dispute_min_slot.unwrap_or(0),
             fee: dispute_fee,
             evidence_out: dispute_evidence_out,
             drive,
         }),
         None => {
-            if dispute_channel.is_some() || dispute_evidence_out.is_some() {
-                return Err(
-                    "--channel and --dispute-evidence-out require --dispute-keypair to enable Dispute58 QAUTH + SignedStreamReceipt recording".into(),
-                );
+            for (flag, supplied) in [
+                ("--channel", dispute_channel.is_some()),
+                ("--model-id", dispute_model_id.is_some()),
+                ("--min-slot", dispute_min_slot.is_some()),
+                ("--fee", dispute_fee.is_some()),
+                ("--dispute-evidence-out", dispute_evidence_out.is_some()),
+            ] {
+                if supplied {
+                    return Err(format!("{flag} requires --dispute-keypair for signed query authorization"));
+                }
             }
             None
         }
@@ -1409,41 +1427,31 @@ fn bonsai_infer(args: Flags, rpc_url: &str, program_id: Option<&str>) -> Result<
                         attached.max_step_ticks,
                     );
                 }
-                for w in weights {
-                    backend.prepare_weight(w).map_err(|e| e.to_string())?;
-                }
-                let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
-                let generated = run_generation(
-                    &model,
+                let (setup_ms, (res, cs, proofs)) = packed_tab::run_and_close(
                     &mut backend,
-                    &prompt,
-                    opts.max_new,
-                    &opts.run_cfg,
-                    false,
-                    local_lm,
-                    opts.mtp_tokens,
-                    opts.verifiable_token,
-                );
-                // Ticks released before a failure are still owed: deliver the last barrier's
-                // deferred ticks, then settle the report either way.
-                let delivered = backend.settle_pending_ticks().map(|_| ()).map_err(|e| e.to_string());
-                let settled = match (&opts.tab, backend.tab_payer()) {
-                    (Some(tab), Some(payer)) => {
-                        report_tab_settlement(payer, ticks_at_start, tab.voucher_out.as_deref())
-                    }
-                    _ => Ok(()),
-                };
-                // A rejected packed answer is exported before the run's error is reported.
-                if let Some(path) = evidence_out.as_deref() {
-                    export_packed_gpu_slash_evidence(
-                        path,
-                        &opts.run_cfg.stream_params(),
-                        backend.pending_slash_evidence(),
-                    )?;
-                }
-                let (res, cs, proofs) = generated.map_err(|e| e.to_string())?;
-                delivered?;
-                settled?;
+                    ticks_at_start,
+                    opts.tab.as_ref().and_then(|tab| tab.voucher_out.as_deref()),
+                    evidence_out.as_deref(),
+                    &opts.run_cfg.stream_params(),
+                    |backend| {
+                        for w in weights {
+                            backend.prepare_weight(w).map_err(|e| format!("register weight: {e}"))?;
+                        }
+                        let setup_ms = t_setup.elapsed().as_secs_f64() * 1e3;
+                        let generated = run_generation(
+                            &model,
+                            backend,
+                            &prompt,
+                            opts.max_new,
+                            &opts.run_cfg,
+                            false,
+                            local_lm,
+                            opts.mtp_tokens,
+                            opts.verifiable_token,
+                        ).map_err(|e| e.to_string())?;
+                        Ok((setup_ms, generated))
+                    },
+                )?;
                 conveyor_stats = cs;
                 token_proofs = proofs;
                 let st = DpwPackedGpuClient::stats(&backend);
@@ -1879,6 +1887,7 @@ mod tests {
     fn cli_total_handles_only_unified_bonsai_subcommands() {
         assert!(handles("bonsai-infer"));
         assert!(handles("bonsai-reference"));
+        assert!(handles("bonsai-audit"));
         for removed in [
             "shard-serve",
             "quorum-query",
