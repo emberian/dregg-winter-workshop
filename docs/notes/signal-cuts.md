@@ -59,6 +59,8 @@ The [exhaustive example](../../scripts/epoch27/one_seam.py) checked 244 locally 
 
 The market version uses a different bound. [Excursion certificates](epoch-mpc/market_tube.md) compare feasible replacements for a segment of the proposed winning path. A common arc cancels. At 4,096 dense owners, conservative four-tick intervals and two permits, one rule needed 123 of 49,152 exact entries in two batches. The same routine still scanned the 98,274-arc graph repeatedly. The trace of opened addresses can be sensitive.
 
+The [global minimum construction](global-minimum.md) asks what the cheapest different decision would cost. It derives a depth-independent bound for orthogonal GroupSort and an exact threshold for probability flows, then compares rounded computation with the precision needed to certify the result.
+
 ## Reproduce
 
 From the repository root with the workshop Lean toolchain and NumPy:
