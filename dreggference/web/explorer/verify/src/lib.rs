@@ -63,3 +63,9 @@ pub extern "C" fn verify_market_claim(claim_bytes: usize) -> i32 {
         None => -1,
     })
 }
+
+// The SDK's offer codec and verifier are independent of its ledger client.
+#[allow(dead_code, unused_imports)]
+#[path = "../../../../crates/dreggference-sdk/src/provider_market.rs"]
+mod provider_market;
+mod quotes;

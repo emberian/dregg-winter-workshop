@@ -4,9 +4,35 @@ The registered buyer and operator speak typed irpc over an authenticated iroh co
 
 The tested configuration runs separate processes on hbox loopback. It uses direct private UDP addresses, no public relay, no DNS lookup and no public transactions. The observer is a trusted local authority. The buyer and payout wallet still use the workshop identities and clock. Anyone with access to the same Unix account may be able to read its files. The service operator sees the prompt. The encrypted projection service uses its own contract.
 
+## Shop before funding
+
+Given a trusted operator directory, ask for a three-tick lease at up to nine quote per tick and a total ceiling of 30. The optional last argument writes a new private file. Keep the SHA-256 from standard output independently.
+
+```sh
+market-node quotes 3 9 30 DIRECTORY offers.bids > prices.json
+jq '.offers, .sha256' prices.json
+```
+
+The command sends a fresh tender to the listed operators. It needs no model file, prompt, order directory, ledger, or buyer head. Operators learn the workshop buyer root, requested model, policy and tender ID. Treat this as a private interaction. No reservation is made. A provider can reconcile a previous hold while handling a query.
+
+Open **Research → Full inference → Audit report → Open quotes** in the served or portable workbench. Paste the independent digest to authenticate the exact buyer export. Without the digest, the browser can verify each ML-DSA signature against the key carried in the file. It cannot establish who selected the roster, whether offers were omitted, or whether the buyer chose these limits. A file cannot establish that an operator remains available.
+
+To use a selected operator, supply its key hash and the selected price as a ceiling. The buyer queries only the pinned route from its trusted directory, rechecks the price, payee and registered model, and requests a fresh hold. This example asks for one verified token within the three-tick lease. It requires the usual independent buyer head and local funding host.
+
+```sh
+DREGG_OPERATOR_PIN=$(jq -er '.offers[0].operator' prices.json) \
+  market-node buy MODEL.gguf NEW_ORDER 760,314 1 3 "$(jq -er '.offers[0].unit_price' prices.json)" 30 DIRECTORY
+```
+
+The quote file contains buyer limits and complete signed SDK offers. It excludes prompt tokens, routes, secret keys and openings. The SDK's workshop module pins the Bonsai plan fingerprint. Changing the registered model or execution policy requires checking the fingerprint against independently loaded weights and updating this pin. Both operator startup and new network purchases recompute the fingerprint from the SHA-256 checked GGUF. Pricing uses the public pin alone.
+
+On hbox, three fresh processes querying one loopback operator with the full model took 0.99, 1.02 and 0.99 seconds with about 958,000 KiB peak RSS. The pinned lookup took 0.01 seconds each at the timer's resolution and at most 18,488 KiB. These are quotation costs only. Generation, buyer verification and settlement costs are separate.
+
+An empty search leaves no buyer key or order directory. Once a hold is attempted, preserve the existing state. The native buyer caps selection at the expected 140 units and still checks the actual decrypted proceeds before funding. The operator retains at most 256 replay records under the static clock. It refuses job counts it cannot fulfill, including after abandoned holds consume the last slots. This does not establish safe expiry of replay history.
+
 ## Fast check
 
-Build the node and settlement commands on the designated host. Run the admission exercise after changes to RPC, funding observation or scheduling.
+Install `jq` for the integration checks. Build the node and settlement commands on the designated host. Run the admission exercise after changes to RPC, funding observation or scheduling.
 
 ```sh
 export DSIG_THREADS=2 RAYON_NUM_THREADS=2
@@ -19,7 +45,7 @@ scripts/check-market-node admission MODEL.gguf NEW_PRIVATE_DIR
 
 Use the actual target directory if it differs. The check starts the observer, copies its public descriptor to the worker, starts an operator without the market root, and gives the buyer the public operator descriptor. A second wallet must be refused while the first reservation is live. After an accepted timeout the operator independently rechecks the ledger over irpc and can accept the next wallet. This check never asks the model to produce a token.
 
-For a full purchase, use a separate fresh directory and install `jq` for the final comparison. The optional cache contains checked public row preprocessing. This command can take several minutes on CPU.
+For a full purchase, use a separate fresh directory. The optional cache contains checked public row preprocessing. This command can take several minutes on CPU.
 
 ```sh
 scripts/check-market-node paid MODEL.gguf NEW_PRIVATE_DIR ROW_CACHE
@@ -46,7 +72,7 @@ node scripts/pack-workbench.mjs "$NEW_HTML"
 node scripts/local-claim-browser-check.mjs "$PAIRED" "$SINGLE" "$TIMEOUT" "$NEW_HTML"
 ```
 
-For a competing-claim check, supply a fifth file with the same nullifier as the first and a different verified statement. Use an empty fourth argument for the Vite preview. The tests use existing proofs, never submit them and do not print answer data.
+To run the quote checks as well, append the admission run’s `host/preview.bids` and `host/quotes.json` as arguments six and seven. Use empty strings for omitted optional arguments. For a competing-claim check, supply a fifth file with the same nullifier as the first and a different verified statement. Use an empty fourth argument for the Vite preview. The tests use existing proofs, never submit them and do not print answer data.
 
 ## Running separate roles
 
@@ -74,4 +100,13 @@ The peer protocol uses [iroh](https://docs.rs/iroh/1.7.0/iroh/) and [irpc](https
 
 A completed-result read refuses an unfinished admission before repairing any pending meter state or starting a heartbeat. A restarted service can resume that same admission. A cold operator export can reconcile a validated payment intent if the process stopped before publishing the worker snapshot. For shared orders, the accepted transition and current ordered ledger allow a buyer to check a balance even if the per-order receipt is lost. The independently retained funding and terminal pins are still required.
 
+Paid iroh sessions request a two-second transport heartbeat and ten-second silence limit. The application still permits long proof generation. A restarted buyer after the deliberate admission cut recorded 10 interrupted handshakes in this run compared to 17 previously. This is a retry count on one host.
+
 The exposed commands still assume the local auction fixture, independent key provisioning, one active paid job per provider, and the original static slot model. External funding, a genuinely independent payout wallet, multi-host authority and an authenticated advancing clock are open. The local Unix harness still uses its own framing. There is no automatic retry onto an unrelated operator after a funded request.
+
+## Cross-protocol follow-ups
+
+* **Worker exit after buyer departure.** The operator journal now suffices for a signed payment export. Building the D12 claim still needs a funding path and both delivery descriptors. The encrypted buyer already provisions these in `funded_inference/claim.rs`. For a remote worker, retain the provisioned opening at activation and get refreshed paths from the pinned funding host. Move inspection, spend proving and confirmation to the worker wallet together. Test after root eviction with the buyer directory absent and lose the final reply. Demand a single vault debit and an identical terminal pin on retry.
+* **Time and payment authority.** The funding observer signs a fresh challenge but uses a fixed slot. An independent advancing slot must travel with the accepted head and be checked again after a long computation. Exercise two orders, advance one to timeout while the other has pending work, and distinguish a new release from an already acknowledged payment. The SDK's delegated watch can schedule collection. It cannot sign a wallet spend.
+* **Alternative proof profile.** The registered path proves per-projection Akita openings. The four-Russians verifier in `hfhss/crates/bonsai-model/src/four_russians_sumcheck/whir.rs` can instead evaluate a weight opening locally. That would shift work to buyers with authenticated weights. Compare bounded shards, verifier memory, answer equality and whole-job latency under an explicitly distinct tender and transcript. Preserve the existing registered profile.
+* **Other roles.** Keygate already has policy-controlled anonymous tab release. Test whether it can hold the Pool5 payer authority and persist the exact verified Powercall before releasing a frame. Onion's relay gate meters cells separately. Require a proof retry to count actual relay traffic without advancing the inference meter twice. Neither integration is active here.

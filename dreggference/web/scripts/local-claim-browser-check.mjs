@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { preview } from "vite";
 
-const [first, second, timeout, offline, alternative] = process.argv.slice(2);
+const [first, second, timeout, offline, alternative, bids, report] = process.argv.slice(2);
 assert(first && second && timeout, "Supply paired payment, single payment, timeout");
 const { chromium } = createRequire(import.meta.url)("playwright");
 const server = offline ? undefined : await preview({ preview: { host: "127.0.0.1", port: 0, strictPort: false } });
@@ -50,6 +50,51 @@ try {
   await panel.locator("[data-clear]").click();
   await check(timeout, /Timeout refund/);
   assert.equal(wasm, offline ? 0 : 2);
+  if (bids) {
+    const expected = JSON.parse(readFileSync(report, "utf8"));
+    const bytes = readFileSync(bids);
+    const pin = page.locator("[data-quote-pin]");
+    const readout = page.locator("[data-quote-output]");
+    const state = page.locator("[data-quote-status]");
+    async function review(buffer, message) {
+      await page.locator("[data-quote-file]").setInputFiles({
+        name: "selection.bids", mimeType: "application/octet-stream", buffer,
+      });
+      await page.waitForFunction(() => !document.querySelector("[data-quote-status]").textContent.startsWith("Checking"));
+      assert.match(await state.textContent(), message);
+    }
+    await review(bytes, /Origin unconfirmed/);
+    await pin.fill(expected.sha256.toUpperCase());
+    assert.equal(await readout.textContent(), "");
+    await review(bytes, /Buyer pin matched/);
+    const text = await readout.textContent();
+    let last = -1;
+    for (const offer of expected.offers) {
+      assert(text.indexOf(offer.operator) > last);
+      last = text.indexOf(offer.operator);
+      assert(text.includes(offer.payee) && text.includes(offer.reserved + " total"));
+    }
+    assert(await readout.evaluate(e => e.closest("section").scrollWidth <= e.closest("section").clientWidth));
+    await pin.fill("0".repeat(64));
+    await review(bytes, /Rejected.*buyer pin/);
+    await pin.fill("");
+    const corrupt = Buffer.from(bytes);
+    corrupt[corrupt.length - 1] ^= 1;
+    await review(corrupt, /Rejected/);
+    await review(bytes.subarray(0, -1), /Rejected/);
+    // All original signatures can still be valid in a duplicate or
+    // re-ordered packet. The ranked selection itself must be checked.
+    const stride = (bytes.length - 28) / expected.offers.length;
+    const head = bytes.subarray(0, 28);
+    const best = bytes.subarray(28, 28 + stride);
+    await review(Buffer.concat([head, best, best]), /Rejected/);
+    if (expected.offers[1]?.reserved > expected.offers[0].reserved) {
+      const next = bytes.subarray(28 + stride, 28 + 2 * stride);
+      await review(Buffer.concat([head, next, best]), /Rejected/);
+    }
+    assert.equal(await readout.textContent(), "");
+    console.log("Verified live operator signatures, buyer pin, price order and tampering controls");
+  }
   console.log("Verified mobile comparison, refund, duplicate, changed proof, asset reuse and clear");
 } finally {
   await browser?.close();
