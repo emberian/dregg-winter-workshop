@@ -93,11 +93,36 @@ def relation():
     return ir, c, m, hash256(tape)
 
 
+def salted_record(vk, stmt, proof):
+    """Reference S03 ordinary-map inputs. The remaining opening is checked by the router."""
+    if len(stmt) != 352 or len(proof) < 2840:
+        raise ValueError("incomplete S03 statement or outer transcript")
+    state = hash256(b"DWWP3S03\x04" + vk + stmt + proof[:32])
+    pos = 32
+
+    def draw(count=0):
+        nonlocal state, pos
+        end = pos + count * 24
+        state = hash256(b"DWWP3S03\x05" + state + proof[pos:end])
+        pos = end
+        return state[:24]
+
+    for _ in range(22):
+        draw()
+    gate = [draw(5 if i == 0 else 3) for i in range(22)]
+    gamma = draw(3)
+    draw()  # eta
+    selector = draw(1)
+    wiring = [draw(2) for _ in range(22)]
+    assert pos == 2816
+    return b"".join(gate + wiring + [selector, gamma]) + stmt
+
+
 def run(args, tmp):
     root = args.root
     plan = Plan().encode()
     profile = PROFILES[args.rate]
-    vk = key(profile, True)
+    vk = key(profile, True, salted=args.salted)
     (tmp / "plan.bin").write_bytes(plan)
     records = []
     paths = []
@@ -119,6 +144,10 @@ def run(args, tmp):
             stdout=subprocess.DEVNULL,
         )
     for path in paths:
+        if args.salted:
+            records.append(salted_record(vk, (path / "public.bin").read_bytes(),
+                                         (path / "proof.bin").read_bytes()))
+            continue
         draws = data(path, plan, args.rate, True)
         records.append(
             draws[:528]
@@ -236,6 +265,7 @@ def run(args, tmp):
                     {
                         "children": n,
                         "rate": args.rate,
+                        "salted": args.salted,
                         "fullyCheckedOffchain": bool(args.child),
                         "ordinaryStandaloneTotal": sum(fees[:n]),
                         "groupedDirectGas": grouped,
@@ -259,10 +289,13 @@ if __name__ == "__main__":
     cli.add_argument("--rate", type=int, choices=(5, 8), default=5)
     cli.add_argument("--count", type=int, choices=(2, 4, 8, 16), default=8)
     cli.add_argument("--child", type=Path)
+    cli.add_argument("--salted", action="store_true", help="Replay S03 folded public prefixes")
     group = cli.add_mutually_exclusive_group(required=True)
     group.add_argument("--deps", type=Path)
     group.add_argument("--exe", type=Path)
     args = cli.parse_args()
+    if args.salted and args.child:
+        cli.error("the standalone child verifier accepts N01 only")
     if not __debug__:
         cli.error("assertions required")
     with TemporaryDirectory() as tmp:

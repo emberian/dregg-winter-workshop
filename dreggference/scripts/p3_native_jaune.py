@@ -184,6 +184,7 @@ def bundle(
         "P3NativeAir",
         "NativePayment",
     ]
+    registry = 0
     if joint:
         from p3_joint import graph
 
@@ -209,15 +210,15 @@ def bundle(
             f"NativePayment.configured ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()} true"
         )
     if salted:
-        if not delivery or joint or not folded:
-            raise ValueError("S03 is an isolated folded delivery profile")
+        if not delivery or not folded:
+            raise ValueError("S03 requires folded delivery")
         programs.update(
             {
                 "transcript": f"P3NativeTranscript.profile {rate} {ring} {vk}",
                 "merkle": f"P3Merkle.profile true {schedule_text}",
                 "pcs": f"P3NativePCS.profile true ⟨{mode}, {params}⟩ false",
-                "air": f"P3NativeAir.profile true {vk} {regular} {ordinary_addr} 0",
-                "router": f"NativePayment.saltedDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩",
+                "air": f"P3NativeAir.profile true {vk} {regular} {ordinary_addr} {registry}",
+                "router": f"NativePayment.saltedDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()}",
             }
         )
     programs = compile_programs(names, programs)

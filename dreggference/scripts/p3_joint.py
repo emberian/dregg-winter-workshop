@@ -4,6 +4,7 @@ The statements and prefixes suffice to compute a candidate certificate.
 The payment contract independently reconstructs these exact inputs.
 """
 
+import argparse
 import json
 import struct
 import subprocess
@@ -59,7 +60,7 @@ def graph():
     return bytes(code), C, M, digest
 
 
-def prove(packets, vk, exe):
+def prove(packets, vk, exe, *, salted=False):
     ir, c, m, digest = graph()
     n = len(packets)
     if n not in (8, 16):
@@ -76,7 +77,8 @@ def prove(packets, vk, exe):
         struct.pack(">IIII", n, c, m, len(ir) // 4) + ir + basis + digest + vk + raw
     )
     cert = subprocess.run(
-        [exe, "--joint"], input=driver, stdout=subprocess.PIPE, check=True
+        [exe, "--joint-s03" if salted else "--joint"],
+        input=driver, stdout=subprocess.PIPE, check=True
     ).stdout
     if len(cert) != n * 1520 + (n.bit_length() - 1) * 47 * 32:
         raise ValueError(
@@ -86,5 +88,10 @@ def prove(packets, vk, exe):
 
 
 if __name__ == "__main__":
-    vk = key(PROFILES[int(sys.argv[1])], True)
-    print(prove(json.load(sys.stdin), vk, Path(sys.argv[2]).resolve()).hex())
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("rate", type=int, choices=(5, 8))
+    cli.add_argument("prover", type=Path)
+    cli.add_argument("--salted", action="store_true", help="Replay S03 child transcripts")
+    args = cli.parse_args()
+    vk = key(PROFILES[args.rate], True, salted=args.salted)
+    print(prove(json.load(sys.stdin), vk, args.prover.resolve(), salted=args.salted).hex())

@@ -139,6 +139,9 @@ def check_batch(run, target):
     if encrypted and (result.get("invoiceRetained") is not False or result.get("coldScans")!=width
                       or result.get("spentRescans")!=width or result.get("memoBytes")!=6386):
         raise ValueError("missing independent discovery evidence")
+    salted = result.get("salted", False)
+    if salted and not encrypted:
+        raise ValueError("salted batch must include encrypted delivery")
     roots = payment["roots"] + withdrawal["roots"]
     if width not in (8,16) or len(set(roots)) != width//4:
         raise ValueError("wrong number of independent subtrees")
@@ -148,11 +151,21 @@ def check_batch(run, target):
         raise ValueError("incomplete batch settlement")
     fit = True
     for exit_mode, phase in enumerate((payment, withdrawal)):
+        if phase.get("salted", False) is not salted:
+            raise ValueError("mixed batch transcript profiles")
         if (phase["scope"] != "DirectP3Lab" or phase["rate"] != result["rate"]
                 or phase["exit"] is not bool(exit_mode) or phase["batch"]["bytes"] != (16672 if width==8 else 30336)):
             raise ValueError("wrong batch profile or phase")
         if any(len(phase[key]) != width for key in ("spends","control","proofBytes","walletMs")):
             raise ValueError("incomplete row set")
+        if salted:
+            metrics = ("attempts", "walletMemoryBytes", "threads", "workerHighWater")
+            if any(len(phase[key]) != width for key in metrics):
+                raise ValueError("missing S03 wallet measurements")
+            for attempts, memory, threads, peak in zip(*(phase[k] for k in metrics), strict=True):
+                if (attempts not in (1, 2, 3) or memory <= 0 or threads not in (1, 2)
+                        or (threads == 2 and peak < 1)):
+                    raise ValueError("invalid S03 prover measurements")
         calls = [phase["batch"], *phase["spends"]]
         for tx in calls:
             if not (0 <= tx["zeros"] <= tx["bytes"] and
@@ -254,8 +267,8 @@ def main():
     cli.add_argument("--salted",action="store_true",help="isolated S03 salted Merkle delivery profile")
     cli.add_argument("--stream-salts", action="store_true", help="Build S03 with seed-backed salt rows")
     args = cli.parse_args()
-    if args.salted and (not args.delivery or args.batch or args.rfq):
-        cli.error("--salted requires standalone --delivery")
+    if args.salted and (not args.delivery or args.rfq):
+        cli.error("--salted requires --delivery")
     if args.delivery and (args.rfq or args.unfolded or args.export_public):
         cli.error("--delivery requires folded payments")
     if args.batch and (args.unfolded or args.rfq or args.export_public):
@@ -280,11 +293,22 @@ def main():
         return all([check_delivery(r,args.target) for r in records])
     if args.archive and args.batch:
         archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
+        if args.salted:
+            archive="p3-salted-joint.json"
         batch = json.loads((ROOT/"docs/notes"/archive).read_text())
         runs=batch["runs"]
         expected={(5,8),(8,16)} if args.delivery else {(5,8),(8,8),(8,16)}
+        if len(runs) != len(expected) or any(run["result"].get("salted", False) is not args.salted for run in runs):
+            raise ValueError("wrong batch archive profile")
         if any(bool(run["result"].get("encryptedDelivery"))!=args.delivery for run in runs) or {(r["result"]["rate"],r["result"]["width"]) for r in runs}!=expected:
             raise ValueError("incomplete batch archive")
+        if args.salted:
+            solo = json.loads((ROOT / "docs/notes/p3-salted-delivery.json").read_text())
+            keys = {run["rate"]: run["setup"]["program"] for run in solo["runs"]}
+            for run in runs:
+                rate = run["result"]["rate"]
+                if run["setup"]["program"] != keys[rate] or run["rankCheck"] is not (rate == 8):
+                    raise ValueError("inconsistent S03 key or disclosure profile")
         results = [check_batch(run, args.target) for run in runs
                    if args.width is None or args.width == run["result"]["width"]]
         return bool(results) and all(results)
@@ -373,6 +397,8 @@ def main():
         print(output, end="")
         if args.batch:
             record = batch_record(output)
+            if record["result"].get("salted", False) is not args.salted:
+                raise ValueError("wrong batch transcript profile")
             if bool(record["result"].get("encryptedDelivery")) != args.delivery or record["result"]["rate"] != args.rate or record["result"]["width"] != args.width:
                 raise ValueError("inconsistent batch profile")
             return check_batch(record, args.target)

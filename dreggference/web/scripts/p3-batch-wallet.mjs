@@ -10,7 +10,7 @@ const gas = r => Number(BigInt(r.gasUsed));
 const sum = values => values.reduce((a,b)=>a+b,0);
 
 // Browser code. Only the public statement and proof leave each context.
-async function prove({address,router,invoice,i,schedule,exit,delivery}) {
+async function prove({address,router,invoice,i,schedule,exit,delivery,salted}) {
   const { VaultWasm } = await import("/src/vault.ts");
   const { readEvmSnapshot } = await import("/src/evm-snapshot.ts");
   const { randomBytes, bytesToHex, hexToBytes } = await import("/src/encoding.ts");
@@ -48,17 +48,34 @@ async function prove({address,router,invoice,i,schedule,exit,delivery}) {
     memo=await vault.sealEvmMemo(s.poolScope,asset,outputs,[exit?self:recipient,self,self],exit?3:1);
     memoHash=evmMemoHash(memo);
   } else memoHash=randomBytes(32);
-  const started=performance.now();
-  const {statement,proofBytes}=await vault.proveEvm({
+  const spend={
     asset,root:s.root,poolScope:s.poolScope,memoHash,
     inputs:exit ? [{index:s.indices[0],path:s.paths[0],note:paid},
       {index:0,path:s.paths[1],note:note(0n),dummy:true}]
       :s.paths.map((path,k)=>({index:2*i+k,path,note:note(100n,new Uint8Array(24).fill(k+1))})),
     outputs,
     withdrawal:exit?paid.amount:0n,recipient:new Uint8Array(20).fill(exit?0x40+i:0)
-  },schedule,true);
+  };
+  // Keep the note openings, memo and statement fixed. Each call draws new
+  // proof entropy in the direct wallet. Only local rank refusals qualify.
+  const started=performance.now();
+  let attempts=0, result;
+  for(;;) {
+    attempts++;
+    try {
+      result=await vault.proveEvm(spend,schedule,true);
+      break;
+    } catch(error) {
+      if(!salted || attempts>=3 || error.message!=="Local disclosure check declined this proof") throw error;
+    }
+  }
+  const ms=performance.now()-started;
+  const {statement,proofBytes}=result;
+  const stats=await vault.stats();
+  if(vault.prover.mode==="mt" && !stats.threadHighWater) throw new Error("No prover worker ran");
   if (!exit && bytesToHex(statement.slice(128,160))!==bytesToHex(cm)) throw new Error("wrong payout");
-  return {statement:bytesToHex(statement),proof:bytesToHex(proofBytes),ms:performance.now()-started,
+  return {statement:bytesToHex(statement),proof:bytesToHex(proofBytes),ms,attempts,
+    walletMemoryBytes:stats.memoryBytes,threads:vault.prover.threads,workerHighWater:stats.threadHighWater,
     index:s.indices[0],memo:memo?bytesToHex(memo):undefined};
 }
 
@@ -82,7 +99,8 @@ async function recover(rpc,word,transaction,book,indices) {
 }
 
 export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule}) {
-  const {rate,book,encode,wireCost,width}=rows.batch;
+  const {rate,book,encode,wireCost,width,envelope}=rows.batch;
+  const salted=!!rows.salted;
   const indices=Array.from({length:width},(_,i)=>i);
   const totalValue=200n*BigInt(width);
   const router=rows.verifier;
@@ -147,10 +165,10 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     const packets=[];
     for(const i of indices) {
       const wallet=await reopen((exit?100:30)+i);
-      const packet=await wallet.page.evaluate(prove,{address:vault,router,invoice:exit&&delivery?undefined:invoices[i],i,schedule,exit,delivery});
+      const packet=await wallet.page.evaluate(prove,{address:vault,router,invoice:exit&&delivery?undefined:invoices[i],i,schedule,exit,delivery,salted});
       await wallet.page.context().close();
       if(exit) assert.equal(packet.index,width*2+3*i);
-      assert.equal(Buffer.from(packet.proof.slice(0,16),"hex").toString(),"DWWP3N01");
+      assert.equal(Buffer.from(packet.proof.slice(0,16),"hex").toString(),envelope);
       packets.push(packet);
     }
     const solo=packets.map(p=>delivery
@@ -168,7 +186,7 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     assert.equal(await balance(vault),exit?0n:totalValue);
     assert.equal(await rpc("evm_revert",before),true);
     const relayStart=performance.now();
-    const candidate="0x"+execFileSync("python3",["-B",script,String(rate),process.env.P3_AXIS_PROVER],
+    const candidate="0x"+execFileSync("python3",["-B",script,String(rate),process.env.P3_AXIS_PROVER,...(salted?["--salted"]:[])],
       {input:JSON.stringify(packets.map(p=>[p.statement,p.proof.slice(16,5696)])),encoding:"utf8",
        stdio:["pipe","pipe","inherit"]}).trim();
     const relayMs=Math.round(performance.now()-relayStart);
@@ -192,6 +210,17 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
       await refuse(router,encode("spendViaBook(bytes,bytes)",p.statement,p.proof.slice(0,5696)+paths[0]+p.proof.slice(5696)));
     }
     const calls=indices.map(i=>via(i,paths[i]));
+    if(salted) {
+      const {proof}=packets[0];
+      const [a,b,c]=rate===5?[43,31,22]:[27,22,17];
+      const salts=2848+3256+3624+128*a+384*(b+c);
+      // Insert the book path after changing each tree's original salt bytes.
+      for(const offset of [salts,salts+64*a,salts+64*(a+b)]) {
+        await refuse(router,via(0,paths[0],change(proof,2*offset)));
+      }
+      const oldEnvelope=Buffer.from("DWWP3N01").toString("hex")+proof.slice(16);
+      await refuse(router,via(0,paths[0],oldEnvelope));
+    }
     await refuse(router,via(0,paths[1]));
     for (const k of [63,127,191,192,383]) await refuse(router,via(0,change(paths[0],k)));
     for (const k of [17,5689,6100,packets[0].proof.length-1])
@@ -219,7 +248,9 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     assert.equal(await count(),width*(exit?8:5));
     assert.equal(await balance(vault),exit?0n:totalValue);
     const total=gas(receipt)+sum(spends.map(w=>w.gas))+publication;
-    const report={exit,rate,relayMs,scope:"DirectP3Lab",roots,batch:wireCost(candidate,gas(receipt)),
+    const report={exit,rate,salted,relayMs,scope:"DirectP3Lab",roots,batch:wireCost(candidate,gas(receipt)),
+      attempts:packets.map(p=>p.attempts),walletMemoryBytes:packets.map(p=>p.walletMemoryBytes),
+      threads:packets.map(p=>p.threads),workerHighWater:packets.map(p=>p.workerHighWater),
       spends,publication,total,perPayment:total/width,control,ordinaryPublication,
       controlTotal:sum(control)+ordinaryPublication,staleGas:gas(stale),
       proofBytes:packets.map(p=>p.proof.length/2),walletMs:packets.map(p=>Math.round(p.ms))};
@@ -241,7 +272,7 @@ export async function runBatch({rpc,transact,rows,reopen,vault,sig,word,schedule
     }
   }
   const throughExit=sum(reports.map(r=>r.total));
-  console.log(JSON.stringify({batchSettled:true,rate,width,funding,depositRoot,throughExit,
+  console.log(JSON.stringify({batchSettled:true,rate,width,salted,funding,depositRoot,throughExit,
     ...(delivery?{encryptedDelivery:true,caps,invoiceRetained:false,coldScans:width,spentRescans:width,memoBytes:6386}:{}),
     perPaymentThroughExit:throughExit/width,controlThroughExit:sum(reports.map(r=>r.controlTotal)),
     allPaidWei:Number(totalValue),emptyReserves:true}));

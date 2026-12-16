@@ -72,12 +72,16 @@ fn execute(x: &[F], program: &[Gate], c: usize, m: usize) -> [F; 2] {
     [regs[c], regs[m]]
 }
 
-fn public_row(packet: &[u8], vk: &[u8], payload: &mut Vec<u8>) -> Vec<F> {
+fn public_row(packet: &[u8], vk: &[u8], salted: bool, payload: &mut Vec<u8>) -> Vec<F> {
     assert_eq!(packet.len(), 3192);
-    let mut state = hash(&[vk, &packet[..384]].concat());
+    // Only the child transcript changes. The shared certificate commits
+    // to the resulting public points and uses the same wiring polynomial.
+    let init: &[u8] = if salted { b"DWWP3S03\x04" } else { b"" };
+    let next: &[u8] = if salted { b"DWWP3S03\x05" } else { b"" };
+    let mut state = hash(&[init, vk, &packet[..384]].concat());
     let mut pos = 384;
     let mut draw = |len: usize| {
-        state = hash(&[&state[..], &packet[pos..pos + len]].concat());
+        state = hash(&[next, &state[..], &packet[pos..pos + len]].concat());
         pos += len;
         <[u8; 24]>::try_from(&state[..24]).unwrap()
     };
@@ -141,14 +145,21 @@ fn main() {
         .collect();
     let basis = take(192 * 32);
     let start = Instant::now();
-    let joint = std::env::args().nth(1).as_deref() == Some("--joint");
+    let mut args = std::env::args().skip(1);
+    let (joint, salted) = match args.next().as_deref() {
+        None => (false, false),
+        Some("--joint") => (true, false),
+        Some("--joint-s03") => (true, true),
+        _ => panic!("expected --joint or --joint-s03"),
+    };
+    assert!(args.next().is_none());
     let mut outputs = Vec::new();
     let mut state: [u8; 32] = take(32).try_into().unwrap();
     let mut table: Vec<Vec<F>> = Vec::with_capacity(n);
     if joint {
         let vk = take(32);
         for _ in 0..n {
-            let mut row = public_row(take(3192), vk, &mut outputs);
+            let mut row = public_row(take(3192), vk, salted, &mut outputs);
             for answer in execute(&row, &program, c, m) {
                 outputs.extend(packed(answer, basis));
                 row.push(answer);

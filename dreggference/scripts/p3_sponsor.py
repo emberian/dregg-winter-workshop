@@ -29,6 +29,8 @@ class Phase:
     stale: int = 0
     direct: int = 0  # joint archive's same-packet control, whole cohort
 
+    salted: bool = False
+
     def limits(self, tight=False):
         if not tight:
             return (OSAKA,) * len(self.gas)
@@ -40,19 +42,33 @@ class Phase:
         return (cert,) + (row,) * self.width + (150_000,)
 
 
-def phases():
-    for run in json.loads((NOTES / "p3-delivery.json").read_text())["runs"]:
+def phases(salted=False):
+    solo = "p3-salted-delivery.json" if salted else "p3-delivery.json"
+    joint = "p3-salted-joint.json" if salted else "p3-joint.json"
+    for run in json.loads((NOTES / solo).read_text())["runs"]:
         r = run["receipt"]
-        yield Phase("transfer", run["rate"], 1, (r["transfer"]["gas"], r["publication"]))
+        if r.get("salted", False) is not salted:
+            raise ValueError("wrong solo quote profile")
+        yield Phase("transfer", run["rate"], 1, (r["transfer"]["gas"], r["publication"]), salted=salted)
         for name, e in zip(("exit", "change"), r["exits"], strict=True):
-            yield Phase(name, run["rate"], 1, (e["wire"]["gas"], e["publication"]))
-    for run in json.loads((NOTES / "p3-joint.json").read_text())["runs"]:
+            yield Phase(name, run["rate"], 1, (e["wire"]["gas"], e["publication"]), salted=salted)
+    for run in json.loads((NOTES / joint).read_text())["runs"]:
+        result = run["result"]
+        if result.get("salted", False) is not salted or bool(result.get("encryptedDelivery")) != salted:
+            raise ValueError("wrong batch quote profile")
         for p in run["phases"]:
             gas = (p["batch"]["gas"], *(s["gas"] for s in p["spends"]), p["publication"])
             if sum(gas) != p["total"] or sum(p["control"]) + p["ordinaryPublication"] != p["controlTotal"]:
                 raise ValueError("joint archive totals")
-            yield Phase("exit" if p["exit"] else "transfer", p["rate"], len(p["spends"]),
-                        gas, p["staleGas"], p["controlTotal"])
+            phase = Phase("exit" if p["exit"] else "transfer", p["rate"], len(p["spends"]),
+                          gas, p["staleGas"], p["controlTotal"], salted=salted)
+            if salted:
+                caps = result["caps"]
+                recorded = (caps["certificate"],) + (caps["row"],) * result["width"] + (caps["publication"],)
+                if (not p["salted"] or p["rate"] != result["rate"] or recorded != phase.limits(True)
+                        or any(cost > limit for cost, limit in zip(gas, recorded, strict=True))):
+                    raise ValueError("inconsistent S03 signing limits")
+            yield phase
 
 
 class Sponsor:
@@ -141,6 +157,10 @@ def quote(p, price, usd, tight, prepaid, risk):
                   phaseCapWei=cap, seatCapWei=(cap + p.width - 1) // p.width,
                   meanCapUSD=dollars(cap), advanceWei=advance, minRiskWei=cap - advance,
                   admitted=accepted)
+    if p.salted:
+        result.update(profile="S03", route="encrypted batch" if p.width > 1 else "solo delivery")
+        if p.width > 1:
+            result["limitsSource"] = "recorded signing limits" if tight else "Osaka ceiling"
     if p.width > 1:
         result.update(directCohortGas=p.direct, certificateGas=p.gas[0],
                       firstStaleGas=p.stale, certificateAndStaleWei=(p.gas[0] + p.stale) * price)
@@ -165,6 +185,16 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(a.jobs["x"].charged, sum(p.gas) * PRICE)
         self.assertEqual(sum(sum(p.gas) for p in records if p.rate == 8 and p.width == 1), 35_709_574)
         self.assertEqual(sum(sum(p.gas) for p in records if p.width == 16), 253_187_872)
+
+    def test_salted_phase_holds(self):
+        cases = list(phases(salted=True))
+        self.assertEqual(len(cases), 10)
+        for phase in cases:
+            bill = quote(phase, PRICE, USD, True, True, 0)
+            self.assertTrue(bill["admitted"])
+            self.assertEqual(bill["profile"], "S03")
+            self.assertTrue(all(g <= limit for g, limit in zip(phase.gas, bill["gasLimits"], strict=True)))
+            self.assertFalse(quote(phase, PRICE, USD, True, False, bill["phaseCapWei"] - 1)["admitted"])
 
     def test_disappearance_stale_and_global_hold(self):
         p = next(p for p in phases() if p.width == 16)
@@ -219,6 +249,7 @@ class PolicyTests(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--test", action="store_true")
+    parser.add_argument("--salted", action="store_true", help="Price S03 encrypted delivery receipts")
     parser.add_argument("--rate", type=int, choices=(5, 8), default=8)
     parser.add_argument("--width", type=int, choices=(1, 8, 16), default=16)
     parser.add_argument("--phase", choices=("transfer", "exit", "change"), default="transfer")
@@ -230,7 +261,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.test:
         unittest.main(argv=["p3_sponsor"])
-    case = next((p for p in phases() if (p.rate, p.width, p.name) == (args.rate, args.width, args.phase)), None)
+    case = next((p for p in phases(args.salted) if (p.rate, p.width, p.name) == (args.rate, args.width, args.phase)), None)
     if case is None:
         parser.error("no such archived phase")
     if args.max_wei_per_gas <= 0 or not args.usd_per_eth.is_finite() or args.usd_per_eth <= 0 or args.risk_wei < 0:
