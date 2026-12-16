@@ -5,10 +5,13 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createServer, preview } from "vite";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+const split = require("../../../docs/notes/p3-split-delivery.json");
+const salted = require("../../../docs/notes/p3-salted-joint.json");
 const [file, dir] = process.argv.slice(2);
 const offline = !!file && file !== "-";
-const options = { host: "127.0.0.1", port: 0, strictPort: true };
+const options = { host: "127.0.0.1", port: 0, strictPort: false };
 let server, browser;
 try {
   if (!offline) {
@@ -111,6 +114,26 @@ try {
     await pay.last().click();
     assert.equal(await page.locator("#check-body output").getAttribute("data-match"), "true");
     await go("payments");
+    for (const batch of salted.runs) {
+      const {width, throughExit} = batch.result;
+      await run("salted-" + width);
+      assert.ok((await result()).includes(String(throughExit / 1e9)));
+      await page.selectOption("[data-recipient]", String(width - 1));
+      const journey = await text("[data-journey]");
+      const payment = split.runs.find((r) => r.rate === batch.result.rate).receipt;
+      await page.click("[data-split] summary");
+      assert.ok((await text("[data-split-bill]")).includes(payment.throughAllExits.toLocaleString("en-US")));
+      for (const [slot, leg] of payment.exits.entries()) {
+        await page.selectOption("[data-slot]", String(slot));
+        assert.ok((await text("[data-exit-cost]")).includes((leg.wire.gas + leg.publication).toLocaleString("en-US")));
+      }
+      await layout();
+      assert.ok(journey.includes("Recipient " + width + " found 200 test wei"));
+      for (const phase of batch.phases) {
+        assert.ok(journey.includes(phase.spends[width - 1].gas.toLocaleString("en-US")));
+      }
+    }
+    await run("group-16");
     assert.match(await result(), /0.256491841/);
     await run("group-8");
     assert.match(await result(), /0.152945219/);
@@ -179,7 +202,7 @@ try {
     const saved = JSON.parse(await readFile(await (await waiting).path(), "utf8"));
     assert.equal(saved.run.id, "chain");
     assert.equal(links.length, 7);
-    assert.equal(count, 18);
+    assert.equal(count, 20);
     assert.deepEqual(errors, []);
     console.log(width, offline ? "offline" : "served", count, "runs, local checks, recovery and export passed");
     await page.close();

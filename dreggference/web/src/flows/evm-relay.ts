@@ -1,4 +1,4 @@
-import archive from "../../../../docs/notes/p3-joint-delivery.json";
+import { paymentBatch } from "./records";
 
 const format = (n: number | bigint) => n.toLocaleString("en-US", { maximumFractionDigits: 4 });
 
@@ -13,8 +13,7 @@ const proposed = {
 };
 
 export function mountEvmRelay(container: HTMLElement, run: string): void {
-  const batch = archive.runs.find(({ result }) => run === "group-" + result.width);
-  if (!batch) throw Error("Unknown delivery group");
+  const batch = paymentBatch(run);
   const {
     phases,
     result: { width, caps },
@@ -30,10 +29,11 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
       <option value="departure">Relay leaves</option>
       <option value="direct">No certificate</option>
     </select></label>
-    <p data-branch></p>
+    <p data-branch aria-live="polite"></p>
     <button type="button" data-next></button>
     <button type="button" data-finish>Finish phase</button>
     <button type="button" data-loss>Lose next reply</button>
+    <button type="button" data-withdraw hidden>Continue to withdrawal</button>
     <button type="button" class="plain" data-reset>Start over</button>
     <output aria-live="polite" data-progress></output>
     <p data-gas></p>
@@ -56,10 +56,17 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
   const next = get<HTMLButtonElement>("[data-next]");
   const finish = get<HTMLButtonElement>("[data-finish]");
   const loss = get<HTMLButtonElement>("[data-loss]");
+  const withdraw = get<HTMLButtonElement>("[data-withdraw]");
+  withdraw.onclick = () => {
+    phase.value = "exit";
+    start();
+    phase.focus({ preventScroll: true });
+  };
   const progress = get<HTMLOutputElement>("[data-progress]");
   const funding = get<HTMLInputElement>("input");
   const quote = get<HTMLOutputElement>("[data-quote]");
 
+  let manualBudget = false;
   function start() {
     const p = phases.find((x) => x.exit === (phase.value === "exit"))!;
     const direct = event.value === "direct";
@@ -80,6 +87,7 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
 
     get("[data-limits]").textContent =
       `Reserve ${format(wei(full))} wei before signing at the workshop cap of ${format(cap.feeWei)} wei/gas. ` +
+      `Equal share per wallet · ${format((wei(full) + BigInt(width - 1)) / BigInt(width))} wei. ` +
       (caps ? "Local signing limits" : "Proposed limits for this run") +
       ` in gas · ${direct ? "" : format(cap.certificate) + " certificate + "}${width} × ${format(rowLimit)} per row + ${format(cap.publication)} root.`;
 
@@ -111,6 +119,7 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
         : unresolved
           ? "Recover receipt"
           : "Replay " + call;
+      withdraw.hidden = !done || p.exit;
       next.hidden = done;
       loss.hidden = done || missing || unresolved;
       finish.hidden = loss.hidden || rows === width;
@@ -119,6 +128,9 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
         `${unresolved ? "Confirmed so far · " : ""}${rows} of ${width} settled · ${done ? "root published" : "root pending"}. ` +
         (stale ? `1 direct, ${rows - 1} shared, 1 failed attempt. ` : "") +
         `Sponsor total${stale && rows > 1 ? " (modeled)" : ""} · ${format(used)} gas.` +
+        (done ? p.exit
+          ? " All recipients withdrew. The final scan found no spendable notes."
+          : " Recipients can reopen with their credentials and scan the published history." : "") +
         (unresolved
           ? ` No reply for ${call}. Keep ${format(wei(rows < width ? rowLimit : cap.publication))} wei reserved for it. Look up the same transaction before retrying.`
           : "");
@@ -156,18 +168,26 @@ export function mountEvmRelay(container: HTMLElement, run: string): void {
       done = true;
       show();
     };
-    funding.oninput = assess;
+    funding.oninput = () => {
+      manualBudget = true;
+      assess();
+    };
     const budget = (gas: number) => {
+      manualBudget = false;
       funding.value = String(wei(gas));
       assess();
     };
     get("[data-full]").onclick = () => budget(full);
     get("[data-average]").onclick = () => budget(baseline);
-    budget(baseline);
+    if (manualBudget) assess();
+    else budget(baseline);
     show();
   }
 
-  get("[data-reset]").onclick = start;
+  get("[data-reset]").onclick = () => {
+    manualBudget = false;
+    start();
+  };
   phase.onchange = event.onchange = start;
   start();
 }

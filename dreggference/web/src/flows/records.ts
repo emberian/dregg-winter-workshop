@@ -3,6 +3,7 @@ import { authority } from "./authority";
 import { market } from "./market";
 import { inference } from "./inference";
 import { interchain } from "./interchain";
+import saltedPayments from "../../../../docs/notes/p3-salted-joint.json";
 import payments from "../../../../docs/notes/p3-joint-delivery.json";
 import { SAMPLE } from "../coreceipt";
 
@@ -90,8 +91,21 @@ export const swap: Flow = {
   ],
 };
 
-export const batches = [...payments.runs].sort((a, b) => b.result.width - a.result.width);
-function paymentRun({ result: r, phases }: (typeof batches)[number]): Run {
+type PaymentBatch = (typeof saltedPayments.runs)[number] | (typeof payments.runs)[number];
+const batches: PaymentBatch[] = [...saltedPayments.runs, ...payments.runs].sort((a, b) =>
+  Number("rankCheck" in b) - Number("rankCheck" in a) || b.result.width - a.result.width,
+);
+const batchId = (batch: PaymentBatch) =>
+  ("rankCheck" in batch ? "salted-" : "group-") + batch.result.width;
+
+export function paymentBatch(id: string): PaymentBatch {
+  const batch = batches.find((b) => batchId(b) === id);
+  if (!batch) throw Error("Unknown payment group");
+  return batch;
+}
+function paymentRun(batch: PaymentBatch): Run {
+  const { result: r, phases } = batch;
+  const salted = "rankCheck" in batch;
   const [pay, exit] = phases;
   if (
     !pay ||
@@ -109,8 +123,8 @@ function paymentRun({ result: r, phases }: (typeof batches)[number]): Run {
   )
     throw Error("Incomplete recorded batch");
   return {
-    id: "group-" + r.width,
-    name: r.width + " recipients",
+    id: batchId(batch),
+    name: r.width + (salted ? " · Salted" : " · Original"),
     metrics: [
       ["Recipients", String(r.width)],
       ["Total withdrawn", number(r.allPaidWei) + " wei"],
@@ -157,6 +171,7 @@ function paymentRun({ result: r, phases }: (typeof batches)[number]): Run {
         facts: [
           ["Successful scans", String(r.coldScans)],
           ["Proof rate", String(r.rate)],
+          ["Disclosure screen", salted && batch.rankCheck ? "Enabled" : "Off"],
         ],
       },
       {
@@ -185,6 +200,9 @@ const paymentsFlow: Flow = {
   actors: ["Recipient", "Sender", "Relayer", "Vault"],
   runs: batches.map(paymentRun),
   sources: [
+    ["Salted payment measurements", "docs/notes/p3-salted-joint.md"],
+    ["Three-recipient receipts", "docs/notes/p3-split-delivery.json"],
+    ["Salted receipts", "docs/notes/p3-salted-joint.json"],
     ["Encrypted delivery", "docs/notes/p3-joint-delivery.md"],
     ["Gas receipts", "docs/notes/p3-joint-delivery.json"],
     ["Sponsor limits","docs/notes/p3-sponsor.md"],

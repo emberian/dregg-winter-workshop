@@ -210,18 +210,23 @@ def batch_record(output):
     return {"setup":setup,"phases":[s for s in records if "exit" in s],"result":result}
 
 
-def check_delivery(run, target):
+def check_delivery(run, target, split=False):
     check_setup(run["setup"])
     row=run["receipt"]
-    if (not row["deliverySettled"] or row["invoiceRetained"] or not row["emptyReserves"]
-            or row["memoBytes"]!=6386 or len(row["exits"])!=2
-            or [e["amount"] for e in row["exits"]]!=[150,50]):
+    amounts = [80, 70, 50] if split else [150, 50]
+    if (row.get("split", False) is not split or (split and not row["independentGasAccounts"])
+            or not row["deliverySettled"] or row["invoiceRetained"] or not row["emptyReserves"]
+            or row["memoBytes"]!=6386
+            or [e["amount"] for e in row["exits"]]!=amounts):
         raise ValueError("incomplete encrypted delivery")
     wires=[row["transfer"],*[e["wire"] for e in row["exits"]]]
     for wire in wires:
         if (not 0<=wire["zeros"]<=wire["bytes"] or
                 not 21000+40*wire["bytes"]-30*wire["zeros"]==wire["floor"]<=wire["gas"]<=2**24):
             raise ValueError("invalid memo transaction accounting")
+    if split and (row["transfer"]["bytes"] != row["proofBytes"] + 6948
+                  or not all(0 < gas <= 2**24 for gas in [row["publication"], *(e["publication"] for e in row["exits"])])):
+        raise ValueError("invalid three-recipient framing or publication")
     for e in row["exits"]:
         if e["wire"]["bytes"]!=e["proofBytes"]+6948:
             raise ValueError("delivery framing differs")
@@ -229,6 +234,14 @@ def check_delivery(run, target):
     if (row["throughRecipientExit"]!=first+row["exits"][0]["wire"]["gas"]+row["exits"][0]["publication"]
             or row["throughAllExits"]!=first+sum(e["wire"]["gas"]+e["publication"] for e in row["exits"])):
         raise ValueError("invalid recovery total")
+    if split:
+        for i, leg in enumerate(row["exits"]):
+            rapid = leg["rapid"]
+            if (rapid["paidBeforePublication"] is not True or rapid["rootAdvances"] != i
+                    or rapid["payoutMs"] <= 0 or leg["recoveryAndProofMs"] < leg["proofMs"]):
+                raise ValueError("invalid prepared withdrawal evidence")
+        print(f'Three recipients · {first:,} gas published · {first/3:,.0f} per recipient · {row["throughAllExits"]:,} through all exits')
+        return first <= 3*target and all(w["gas"] <= target for w in wires[1:])
     print(f'delivery {row["transfer"]["gas"]:,} gas, recipient exit {row["exits"][0]["wire"]["gas"]:,}, through recipient {row["throughRecipientExit"]:,}, with change {row["throughAllExits"]:,}')
     return all(w["gas"]<=target for w in wires)
 
@@ -266,7 +279,10 @@ def main():
     cli.add_argument("--delivery",action="store_true",help="Encrypted discovery and withdrawal from public logs without a retained invoice")
     cli.add_argument("--salted",action="store_true",help="isolated S03 salted Merkle delivery profile")
     cli.add_argument("--stream-salts", action="store_true", help="Build S03 with seed-backed salt rows")
+    cli.add_argument("--split", action="store_true", help="One exact-value S03 spend to three recipients with independent exits")
     args = cli.parse_args()
+    if args.split and (not args.salted or args.batch):
+        cli.error("--split requires direct --salted delivery")
     if args.salted and (not args.delivery or args.rfq):
         cli.error("--salted requires --delivery")
     if args.delivery and (args.rfq or args.unfolded or args.export_public):
@@ -287,10 +303,15 @@ def main():
         cli.error("run with assertions enabled")
     if args.archive and args.delivery and not args.batch:
         archive="p3-salted-delivery.json" if args.salted else "p3-delivery.json"
+        if args.split:
+            archive="p3-split-delivery.json"
         records=json.loads((ROOT/"docs/notes"/archive).read_text())["runs"]
+        if args.split and (sorted(r["rate"] for r in records) != [5, 8]
+                           or any(r["receipt"]["rate"] != r["rate"] for r in records)):
+            raise ValueError("missing split payment profile")
         if any(bool(r["receipt"].get("salted"))!=args.salted for r in records):
             raise ValueError("wrong encrypted delivery profile")
-        return all([check_delivery(r,args.target) for r in records])
+        return all([check_delivery(r,args.target,args.split) for r in records])
     if args.archive and args.batch:
         archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
         if args.salted:
@@ -389,6 +410,8 @@ def main():
             flags.append("--delivery")
         if args.salted:
             flags.append("--salted")
+        if args.split:
+            flags.append("--split")
         if args.rfq:
             flags.append("--rfq")
         if args.export_public:
@@ -408,7 +431,7 @@ def main():
             (receipt,)=(x for x in entries if "deliverySettled" in x)
             if bool(receipt.get("salted")) != args.salted or receipt.get("rate") != args.rate:
                 raise ValueError("wrong encrypted delivery profile")
-            return check_delivery(dict(setup=setup,receipt=receipt),args.target)
+            return check_delivery(dict(setup=setup,receipt=receipt),args.target,args.split)
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
         (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))
         check_setup(setup)

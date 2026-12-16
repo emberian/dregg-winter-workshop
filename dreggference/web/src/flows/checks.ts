@@ -3,10 +3,11 @@ import { capturedCosts, inspect, SAMPLE, type Capture } from "../coreceipt";
 import { replay } from "../replay-proof";
 import type { Archive } from "../stage";
 import { mountHistoryCheck } from "./history-check";
-import { batches, number } from "./records";
+import { paymentBatch, number } from "./records";
 import { mountComputeCheck } from "./compute-check";
 import { mountMarketCheck } from "./market-check";
 import { mountPermissionCheck } from "./permission-check";
+import splitDelivery from "../../../../docs/notes/p3-split-delivery.json";
 import osaka from "./osaka.json";
 
 declare global {
@@ -219,14 +220,28 @@ function quoteCheck(root: HTMLElement) {
 }
 
 function batchCheck(root: HTMLElement, run: string) {
-  const batch = batches.find((b) => "group-" + b.result.width === run)!;
+  const batch = paymentBatch(run);
   const r = batch.result;
+  const split = "rankCheck" in batch
+    ? splitDelivery.runs.find((entry) => entry.rate === r.rate)?.receipt
+    : undefined;
   root.innerHTML = `<h3>Who pays for verification?</h3>
   <p>Compare actual gas from the same proofs on two local histories, including root publication and independent withdrawals.</p>
   <label>Gas price · gwei<input type="number" value="1" min="0" step="any"></label>
   <label>Share of the bill<select><option value="1">Entire group</option><option value="${r.width}">Mean per wallet</option></select></label>
   <output></output>
   <small>Excludes funding and verifier setup. Average costs do not establish individual fees.</small>
+  <label>Follow a recipient<select data-recipient>${Array.from({length:r.width}, (_, i) =>
+    `<option value="${i}">Recipient ${i+1}</option>`).join("")}</select></label>
+  <div data-journey aria-live="polite"></div>
+  ${split ? `<details data-split><summary>One sender paying three people</summary>
+    <p>The sender used both inputs in full. The three notes paid 80, 70 and 50 test wei. Sending change back would take one of those slots.</p>
+    <p data-split-bill></p>
+    <label>Inspect an independent withdrawal<select data-slot>${split.exits.map((leg, slot) =>
+      `<option value="${slot}">Recipient ${slot + 1} · ${leg.amount} test wei</option>`).join("")}</select></label>
+    <p data-exit-cost aria-live="polite"></p>
+    <small>All three wallets closed after preparing their exits. Anyone holding an exit can trigger its fixed payout. Local receipt times exclude network finality. The sender’s cost is divided equally here.</small>
+  </details>` : ""}
   <details><summary>Inspect gas for every payment</summary><div class="rows"></div></details>`;
   const field = root.querySelector("input")!,
     choice = root.querySelector("select")!,
@@ -247,6 +262,43 @@ function batchCheck(root: HTMLElement, run: string) {
         " ETH saved",
     );
   }
+  const recipient = root.querySelector<HTMLSelectElement>("[data-recipient]")!;
+  const journey = root.querySelector<HTMLElement>("[data-journey]")!;
+  function follow() {
+    const i = Number(recipient.value);
+    const legs = batch.phases.map((phase, index) => {
+      const shared = phase.spends[i]!.gas;
+      const overhead = (phase.batch.gas + phase.publication) / r.width;
+      const direct = phase.control[i]! + phase.ordinaryPublication / r.width;
+      const measured = "rankCheck" in batch ? batch.phases[index] : undefined;
+      const metrics = measured
+        ? ` · ${measured.attempts[i]} proof attempt${measured.attempts[i] === 1 ? "" : "s"} · ${(measured.walletMemoryBytes[i]! / 2 ** 20).toFixed(1)} MiB Wasm`
+        : "";
+      return { shared: shared + overhead, direct,
+        text: `<p><strong>${phase.exit ? "Withdraw" : "Send"}</strong> · ${number(shared)} gas + ${number(overhead)} shared gas<br>${number(phase.proofBytes[i]!)} proof bytes · ${(phase.walletMs[i]! / 1000).toFixed(2)} s${metrics}</p>` };
+    });
+    const [send, exit] = legs;
+    if (!send || !exit) throw Error("Missing payment phase");
+    journey.innerHTML = send.text +
+      `<p><strong>Reopen</strong> · Recipient ${i + 1} found 200 test wei using the wallet credential and public history.</p>` +
+      exit.text + `<p>Through withdrawal · ${number(send.shared + exit.shared)} gas shared · ${number(send.direct + exit.direct)} gas solo</p>
+      <small>Certificate and publication costs are split equally. The last scan found no spendable balance.</small>`;
+  }
+  if (split) {
+    const published = split.transfer.gas + split.publication;
+    const slot = root.querySelector<HTMLSelectElement>("[data-slot]")!;
+    root.querySelector("[data-split-bill]")!.textContent =
+      `One proof and root publication cost ${number(published)} gas, or ${number(published / split.exits.length)} per recipient. Including all three withdrawals, the group spent ${number(split.throughAllExits)} gas.`;
+    const showExit = () => {
+      const leg = split.exits[Number(slot.value)]!;
+      root.querySelector("[data-exit-cost]")!.textContent =
+        `Withdrawal and publication · ${number(leg.wire.gas + leg.publication)} gas. Preparation took ${(leg.recoveryAndProofMs / 1000).toFixed(2)} s. After ${leg.rapid.rootAdvances} root updates, a fee payer submitted the prepared exit. Local payout receipt in ${Math.round(leg.rapid.payoutMs)} ms, before the next root publication.`;
+    };
+    slot.onchange = showExit;
+    showExit();
+  }
+  recipient.onchange = follow;
+  follow();
   field.oninput = choice.onchange = compare;
   compare();
   root.querySelector(".rows")!.innerHTML = batch.phases

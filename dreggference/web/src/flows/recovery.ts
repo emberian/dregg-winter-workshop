@@ -21,7 +21,7 @@ const cases: Case[] = [
   [
     "Recipient",
     "payments",
-    "group-16",
+    "salted-16",
     "I closed the wallet before payment",
     "Rescan encrypted deliveries, then check the spent markers.",
   ],
