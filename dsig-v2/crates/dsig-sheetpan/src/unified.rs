@@ -12,8 +12,8 @@
 //!    `bit_vars`-round degree-2 inner sumcheck on the whole committed table.
 
 use crate::weight_sink::WeightSink;
-use dsig_binfield::ext::{mul_add_slice, pair_products_c02};
-use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table, fold};
+use dsig_binfield::ext::mul_add_slice;
+use dsig_binfield::poly::{eq_at_index, eq_eval, eq_table};
 use dsig_binfield::{BIN_EXT_BYTES, BinExt, BinTranscript, GF2_64};
 use dsig_field::par;
 use dsig_field::rng::XofRng;
@@ -548,146 +548,6 @@ pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinEx
     });
 }
 
-/// Fold into the same allocation. After reducing pair zero, the destination
-/// interval [k,2k) is disjoint from its source [2k,4k), so each doubling
-/// can use the parallel vector kernel without allocating a second table.
-fn fold_prefix_in_place(w: &mut Vec<BinExt>, r: BinExt) {
-    let half = w.len() / 2;
-    w[0] = w[0] ^ (r * (w[0] ^ w[1]));
-    let mut k = 1;
-    while k < half {
-        let (lo, hi) = w.split_at_mut(2 * k);
-        dsig_field::poly::fold_into(&hi[..2 * k], r, &mut lo[k..]);
-        k *= 2;
-    }
-    w.truncate(half);
-}
-
-/// At round j the folded message table M is a weighted subset sum of
-/// B=2^j original bits per entry. The difference M0+M1 selects the XOR
-/// mask of the two halves. Group W0 and W0+W1 by these masks before the
-/// field products. At most 256 buckets are needed through the byte round.
-#[cfg(test)]
-fn packed_quadratic_message<const B: usize>(w: &[BinExt], words: &[u64], point: &[BinExt]) -> [BinExt; 2] {
-    debug_assert_eq!(B, 1 << point.len());
-    let mask = (1u64 << B) - 1;
-    let buckets = par::fold_range(
-        words.len(),
-        1 << 10,
-        || vec![[BinExt::ZERO; 2]; 1 << B],
-        |mut sums, i| {
-            let word = words[i];
-            if word != 0 {
-                let base = i * (64 / B);
-                for j in 0..32 / B {
-                    let bits = word >> (2 * j * B);
-                    let m0 = bits & mask;
-                    let dm = m0 ^ ((bits >> B) & mask);
-                    let k = base + 2 * j;
-                    if m0 != 0 {
-                        sums[m0 as usize][0] ^= w[k];
-                    }
-                    if dm != 0 {
-                        sums[dm as usize][1] ^= w[k] ^ w[k + 1];
-                    }
-                }
-            }
-            sums
-        },
-        |mut a, b| {
-            for (x, y) in a.iter_mut().zip(b) {
-                x[0] ^= y[0];
-                x[1] ^= y[1];
-            }
-            a
-        },
-    );
-    let coefficients = eq_table(point);
-    let mut partial = vec![BinExt::ZERO; 1 << B];
-    let mut msg = [BinExt::ZERO; 2];
-    for bits in 1..1usize << B {
-        let value = partial[bits & (bits - 1)] ^ coefficients[bits.trailing_zeros() as usize];
-        partial[bits] = value;
-        msg[0] ^= value * buckets[bits][0];
-        msg[1] ^= value * buckets[bits][1];
-    }
-    msg
-}
-
-/// The first four inner rounds use packed entries of width 1, 2, 4 and 8 bits.
-/// Start dense field folds only once the message table has shrunk 16-fold.
-#[cfg(test)]
-pub(crate) fn prove_quad_bits_par(
-    mut w: Vec<BinExt>,
-    words: &[u64],
-    label: &[u8],
-    t: &mut BinTranscript,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    let size = w.len();
-    assert!(size >= 64 && size.is_power_of_two() && words.len() == (size >> 6));
-    let vars = size.trailing_zeros() as usize;
-    let mut rounds = Vec::with_capacity(vars);
-    let mut point = Vec::with_capacity(vars);
-
-    for j in 0..4 {
-        let msg = match j {
-            0 => packed_quadratic_message::<1>(&w, words, &point),
-            1 => packed_quadratic_message::<2>(&w, words, &point),
-            2 => packed_quadratic_message::<4>(&w, words, &point),
-            _ => packed_quadratic_message::<8>(&w, words, &point),
-        };
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
-        point.push(r);
-        fold_prefix_in_place(&mut w, r);
-    }
-    finish_quad_bits_par(w, words, label, t, rounds, point)
-}
-
-/// Both the single-table and binary provers switch to dense message
-/// folds after eliminating exactly the low four coordinates.
-fn finish_quad_bits_par(
-    mut w: Vec<BinExt>,
-    words: &[u64],
-    label: &[u8],
-    t: &mut BinTranscript,
-    mut rounds: Vec<[BinExt; 2]>,
-    mut point: Vec<BinExt>,
-) -> (Vec<[BinExt; 2]>, Vec<BinExt>, BinExt) {
-    debug_assert_eq!(rounds.len(), 4);
-    debug_assert_eq!(point.len(), 4);
-    debug_assert_eq!(w.len(), 4 * words.len());
-    let vars = (words.len() * 64).trailing_zeros() as usize;
-    w.shrink_to_fit();
-    let eq = eq_table(&point);
-    let mut lut = [[BinExt::ZERO; 256]; 2];
-    for (side, b) in lut.iter_mut().enumerate() {
-        for mask in 1usize..256 {
-            b[mask] = b[mask & (mask - 1)] ^ eq[side * 8 + mask.trailing_zeros() as usize];
-        }
-    }
-    let mut m: Vec<BinExt> = par::map_range(w.len(), 1 << 13, |i| {
-        let bits = words[i / 4] >> (16 * (i % 4));
-        lut[0][(bits & 255) as usize] ^ lut[1][((bits >> 8) & 255) as usize]
-    });
-
-    for _ in 4..vars {
-        let msg = if w.len() >= 1 << 12 {
-            dsig_field::sumcheck::quadratic_message(&w, &m)
-        } else {
-            pair_products_c02(&w, &m)
-        };
-        t.absorb_ext(label, &msg);
-        let r = t.challenge_ext();
-        rounds.push(msg);
-        point.push(r);
-        w = fold(&w, r);
-        m = fold(&m, r);
-    }
-    (rounds, point, m[0])
-}
-
 /// Segment selector product `eq(rho[seg.vars..], seg.offset >> seg.vars)`.
 #[inline]
 fn seg_selector_eq(layout: &Layout, seg: SegId, rho: &[BinExt]) -> BinExt {
@@ -710,11 +570,12 @@ impl CoProver for UnifiedStepCo<'_> {
         let mut cross = crate::weight_sink::Cross::new(table.words);
         let mut proof = self.prove_prefix_into(table, t, &mut cross)?;
         let (rounds, point) = cross.rounds(LABEL_UNI_INNER, t);
-        let mut bound = crate::weight_sink::Bound::new(&point, table.words.len());
+        let mut weights = vec![BinExt::ZERO; table.words.len()];
+        let mut bound = crate::weight_sink::Bound::new(&point, &mut weights);
         let replayed = self.prove_prefix_into(table, &mut replay, &mut bound)?;
         assert_eq!(proof, replayed, "deterministic prefix replay");
         let (inner, rho, table_val) = crate::weight_sink::finish(
-            bound.weights, table.words, LABEL_UNI_INNER, t, rounds, point,
+            weights, table.words, LABEL_UNI_INNER, t, rounds, point,
         );
         t.absorb_ext(LABEL_UNI_VAL, &[table_val]);
         proof.inner = inner;
@@ -748,13 +609,8 @@ impl CoVerifier for UnifiedStepCo<'_> {
 }
 
 impl<'a> UnifiedStepCo<'a> {
-    /// Stop before the linear table sumcheck, accumulating into one
-    /// caller-owned slice. A joint reduction can concatenate these slices.
-    pub(crate) fn prove_prefix(
-        &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut [BinExt],
-    ) -> Result<UnifiedStepProof, UnifiedError> {
-        self.prove_prefix_into(table, t, w_table)
-    }
+    /// Stop before the linear table sumcheck. Both the projection and
+    /// its replay must emit the same proof and additive weights.
     fn prove_prefix_into(
         &self, table: &Bits<'_>, t: &mut BinTranscript, w_table: &mut (impl WeightSink + ?Sized),
     ) -> Result<UnifiedStepProof, UnifiedError> {
@@ -1515,7 +1371,7 @@ mod tests {
     use super::*;
     use crate::structured::{RowBinExtLin, RowBinExtTerm, StructWordLin, StructWordTerm};
     use crate::transcript_tape::TranscriptRecorder;
-    use dsig_binfield::BinTarget;
+    use dsig_binfield::{BinTarget, ext::pair_products_c02, poly::fold};
     use dsig_field::rng::SplitMix64;
     use dsig_slab::word_ops::ShiftOp;
     use dsig_slab::{KeccakCo, SlabProver, SlabVerifier, keccak::Variant};
@@ -1537,7 +1393,7 @@ mod tests {
                 .map(|i| BinExt::from_bit((words[i / 64] >> (i % 64)) & 1 == 1))
                 .collect();
             let mut reference = t.clone();
-            let (rounds, point, value) = prove_quad_bits_par(weights.clone(), &words, LABEL_UNI_INNER, &mut t);
+            let (rounds, point, value) = crate::structured::prove_quad_bits(weights.clone(), &words, LABEL_UNI_INNER, &mut t);
             assert_eq!(rounds.len(), vars);
             for (msg, r) in rounds.iter().zip(point) {
                 let direct = pair_products_c02(&weights, &values);
@@ -1704,8 +1560,8 @@ mod tests {
             let mut new_t = tp.clone();
             let (new, _) = uni.prove(&bits, &mut xrng, &mut new_t).unwrap();
             let mut weights = vec![BinExt::ZERO; 1 << layout.bit_vars()];
-            let mut old = uni.prove_prefix(&bits, &mut old_t, &mut weights).unwrap();
-            let (rounds, _, value) = prove_quad_bits_par(weights, bits.words, LABEL_UNI_INNER, &mut old_t);
+            let mut old = uni.prove_prefix_into(&bits, &mut old_t, &mut weights).unwrap();
+            let (rounds, _, value) = crate::structured::prove_quad_bits(weights, bits.words, LABEL_UNI_INNER, &mut old_t);
             old_t.absorb_ext(LABEL_UNI_VAL, &[value]);
             old.inner = rounds;
             old.table_val = value;
