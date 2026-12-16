@@ -1,20 +1,222 @@
 #!/usr/bin/env python3
-"""Trusted private workshop transport for a single signed suffix.
+"""Bind a single R1 successor to its signed grant and private stream.
 
-The operator listens on a private Unix socket. The buyer adapter connects
-over a preconfigured private stream, with no public network discovery.
-The operator selects its own paths and model. No shell commands cross.
+DRGACT02 authenticates both directions using the compact grant's dedicated
+activation key. The trusted private transport still supplies confidentiality.
+The controller checks funding inclusion before launch. This program checks
+possession of a matching grant, never ledger finality or payment.
 """
+import hashlib
+import hmac
 import os
 from pathlib import Path
-import select
+import secrets
 import socket
+import stat
+import struct
 import sys
+import threading
+import time
+
+HELLO = struct.Struct("<8s32sB32s")
+LENGTH = struct.Struct("<I")
+MAX_CHUNK = 65536
+DOMAIN = b"dreggference/private-link/v2/"
 
 
 def require(test, reason):
     if not test:
-        raise RuntimeError(reason)
+        raise ValueError(reason)
+
+
+def exact_file(path, size):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as source:
+        meta = os.fstat(fd)
+        require(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1
+                and meta.st_size == size and meta.st_uid == os.geteuid()
+                and not meta.st_mode & 0o077, "invalid private operator record")
+        data = source.read(size + 1)
+        require(len(data) == size, "operator record changed")
+        return data
+
+
+def read(sock, size, deadline):
+    buf = bytearray()
+    while len(buf) < size:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("private stream deadline")
+        sock.settimeout(left)
+        chunk = sock.recv(size - len(buf))
+        if not chunk:
+            raise EOFError("incomplete private stream")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def digest(data):
+    return hashlib.sha256(data).digest()
+
+
+def base58(data):
+    number = int.from_bytes(data, "big")
+    suffix = ""
+    while number:
+        number, digit = divmod(number, 58)
+        suffix = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[digit] + suffix
+    return "1" * (len(data) - len(data.lstrip(b"\0"))) + suffix
+
+
+def match_seat(state, leaf, job):
+    seat = exact_file(state / "seat", 73)
+    held = exact_file(state / ("held-" + base58(job)), 32)
+    require(any(held) and seat == b"DRGSEAT1" + leaf + held + b"\1"
+            and not (state / leaf.hex() / "released").exists(), "inactive operator seat")
+
+
+def context(job_dir, leaf, ticks, *, operator=False):
+    # Fixed one-lease DRGHLD01 format. Both Rust endpoints verified ML-DSA
+    # before provisioning activation.key. It commits to the channel opening,
+    # funding pin, index, reservation and acceptance. Do not open the channel
+    # or the operator signing key in this adapter.
+    require(len(leaf) == 32 and any(leaf) and 1 <= ticks <= 3, "invalid suffix")
+    reservation = exact_file(job_dir / "reservation", 4199)
+    acceptance = exact_file(job_dir / "acceptance", 2420)
+    key = exact_file(job_dir / "activation.key", 32)
+    require(any(key) and reservation[:11] == b"DRGHLD01\1\0\0"
+            and reservation[43:75] == leaf and reservation[115:123] == b"DRGASK01"
+            and int.from_bytes(reservation[-20:-16], "little") == ticks,
+            "inconsistent suffix grant")
+    job = reservation[123:155]
+    if operator:
+        match_seat(job_dir.parent, leaf, job)
+    else:
+        pin = exact_file(job_dir / "operator.pin", 89)
+        require(reservation[11:43] == digest(b"private-suffix-operator/v1" + pin)
+                and reservation[-84:-52] == pin[57:], "different pinned operator")
+    funding = exact_file(job_dir / ("activation.pin" if operator else "claim.pin"), 32)
+    require(any(funding), "missing funding pin")
+    return key, digest(reservation + acceptance + funding), job
+
+
+def mac(key, role, message):
+    return hmac.digest(key, DOMAIN + role + b"\0" + message, "sha256")
+
+
+def directions(key, transcript):
+    return (mac(key, b"requests", transcript), mac(key, b"replies", transcript))
+
+
+def connect(remote, job_dir, leaf, ticks):
+    key, grant, _ = context(job_dir, leaf, ticks)
+    hello = HELLO.pack(b"DRGACT02", leaf, ticks, secrets.token_bytes(32))
+    deadline = time.monotonic() + 10
+    remote.settimeout(10)
+    remote.sendall(hello)
+    reply = read(remote, 64, deadline)
+    transcript = grant + hello + reply[:32]
+    require(hmac.compare_digest(reply[32:], mac(key, b"operator", transcript)),
+            "operator challenge failed")
+    remote.sendall(mac(key, b"buyer", transcript))
+    return directions(key, transcript)
+
+
+def accept(peer, state):
+    deadline = time.monotonic() + 10
+    hello = read(peer, HELLO.size, deadline)
+    version, leaf, ticks, _ = HELLO.unpack(hello)
+    require(version == b"DRGACT02", "expected authenticated activation")
+    held = state / leaf.hex()
+    key, grant, job = context(held, leaf, ticks, operator=True)
+    nonce = secrets.token_bytes(32)
+    transcript = grant + hello + nonce
+    peer.sendall(nonce + mac(key, b"operator", transcript))
+    require(hmac.compare_digest(read(peer, 32, deadline), mac(key, b"buyer", transcript)),
+            "buyer challenge failed")
+    match_seat(state, leaf, job)
+    return held, leaf, ticks, directions(key, transcript)
+
+
+def seal(key, seq, data):
+    header = LENGTH.pack(len(data))
+    return header + data + mac(key, b"data", seq.to_bytes(8, "little") + header + data)
+
+
+def unseal(remote, key, seq):
+    deadline = time.monotonic() + 90
+    header = read(remote, LENGTH.size, deadline)
+    size, = LENGTH.unpack(header)
+    require(0 < size <= MAX_CHUNK, "invalid private record size")
+    data = read(remote, size, deadline)
+    tag = read(remote, 32, deadline)
+    expected = mac(key, b"data", seq.to_bytes(8, "little") + header + data)
+    require(hmac.compare_digest(tag, expected), "private record rejected")
+    return data
+
+
+def relay(local, remote, outgoing, incoming):
+    # A proof of possession alone would let an intermediary substitute bytes
+    # after the handshake. Verify on every record before releasing its bytes.
+    # Separate directional keys and implicit counters prevent reflection and
+    # duplicate delivery. Closing a partial stream can only cause a disconnect.
+    local.settimeout(90)
+    remote.settimeout(90)
+
+    def pump():
+        try:
+            seq = 0
+            while True:
+                data = local.recv(MAX_CHUNK)
+                if not data:
+                    break
+                remote.sendall(seal(outgoing, seq, data))
+                seq += 1
+        except OSError:
+            pass
+        finally:
+            try:
+                remote.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    sender = threading.Thread(target=pump, daemon=True)
+    sender.start()
+    try:
+        seq = 0
+        while True:
+            local.sendall(unseal(remote, incoming, seq))
+            seq += 1
+    except EOFError:
+        pass
+    finally:
+        for sock in (local, remote):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        sender.join(timeout=1)
+
+
+def legacy():
+    value = os.environ.get("DREGG_LINK_LEGACY", "0")
+    require(value in ("0", "1"), "invalid transport profile")
+    if value == "1":
+        require(os.environ.get("DREGG_COMPACT_ORDER", "0") == "0",
+                "compact grants require authenticated activation")
+    return value == "1"
+
+
+def legacy_relay(a, b):
+    import select
+    while True:
+        ready, _, _ = select.select([a, b], [], [], 90)
+        require(ready, "private stream idle")
+        for src in ready:
+            buf = src.recv(MAX_CHUNK)
+            if not buf:
+                return
+            (b if src is a else a).sendall(buf)
 
 
 def serve(endpoint, state, journal):
@@ -24,22 +226,36 @@ def serve(endpoint, state, journal):
         listener.settimeout(180)
         peer, _ = listener.accept()
     with peer:
-        peer.settimeout(10)
-        wire = bytearray()
-        while len(wire) < 41:
-            part = peer.recv(41 - len(wire))
-            require(part, "short activation")
-            wire.extend(part)
-        leaf = bytes(wire[8:40])
-        ticks = wire[40]
-        require(wire[:8] == b"DRGACT01" and 1 <= ticks <= 3, "expected suffix")
-        # Only the operator's signer can create this directory in the
-        # workshop trust model. Credit is advanced by the signer alone.
-        held = state / leaf.hex()
-        require((held / "ticks").read_bytes() == bytes([ticks]), "wrong reservation")
-        require((held / "credit").read_bytes() == leaf + b"\0", "expected fresh credit")
-        peer.setblocking(True)
-        os.dup2(peer.fileno(), 0)
+        if legacy():
+            wire = read(peer, 41, time.monotonic() + 10)
+            leaf, ticks = wire[8:40], wire[40]
+            held = state / leaf.hex()
+            require(wire[:8] == b"DRGACT01" and 1 <= ticks <= 3
+                    and not (held / "activation.key").exists()
+                    and not (held / "acceptance").exists(), "invalid legacy activation")
+            session = None
+        else:
+            held, leaf, ticks, session = accept(peer, state)
+        require(exact_file(held / "ticks", 1) == bytes([ticks]), "wrong reservation")
+        require(exact_file(held / "credit", 33) == leaf + b"\0", "expected fresh credit")
+        # The C++ journal owns the atomic first-registration decision.
+        # This early check merely avoids relaunching a known consumed leaf.
+        require(not (journal / ("dpw1-" + leaf.hex())).exists(), "admission already used")
+        if session is None:
+            peer.setblocking(True)
+            os.dup2(peer.fileno(), 0)
+        else:
+            requests, replies = session
+            worker, adapter = socket.socketpair()
+            if not os.fork():
+                worker.close()
+                try:
+                    relay(adapter, peer, replies, requests)
+                finally:
+                    os._exit(0)
+            adapter.close()
+            os.dup2(worker.fileno(), 0)
+            worker.close()
         exe = os.environ["DPW_REAL_WORKER"]
         os.execv(exe, [exe, "--private-socket", "--mode", "stream", "--model-id", "1",
                        "--threads", "2", "--model", os.environ["DREGG_BONSAI_2B_GGUF"],
@@ -54,9 +270,10 @@ def bridge():
         return sys.argv[sys.argv.index(flag) + 1]
     require(field("--host") == "127.0.0.1" and field("--port") == "0", "loopback only")
     require("--key-file" not in sys.argv, "unexpected key")
-    credit = Path(field("--pool5-window")).read_bytes()
+    window = Path(field("--pool5-window"))
+    credit = exact_file(window, 33)
     ticks = int(field("--pool5-ticks"))
-    require(len(credit) == 33 and credit[-1] == 0 and 1 <= ticks <= 3
+    require(credit[-1] == 0 and 1 <= ticks <= 3
             and int(field("--pool5-base")) == 96 - ticks * 24, "bad suffix")
     endpoint = Path(os.environ["DREGG_TENDER_DIR_REMOTE"])
     port = Path(field("--port-file"))
@@ -64,23 +281,22 @@ def bridge():
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
         listener.settimeout(180)
-        with port.open("x") as f:
+        tmp = port.with_name(port.name + ".publish")
+        with tmp.open("x") as f:
             print(listener.getsockname()[1], file=f)
-        local, _ = listener.accept()
-    with local, socket.socket(socket.AF_UNIX) as remote:
-        local.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        local.settimeout(90)
+        tmp.rename(port)
+        client, _ = listener.accept()
+    with client, socket.socket(socket.AF_UNIX) as remote:
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         remote.settimeout(90)
         remote.connect(str(endpoint))
-        remote.sendall(b"DRGACT01" + credit[:32] + bytes([ticks]))
-        while True:
-            ready, _, _ = select.select([local, remote], [], [], 90)
-            require(ready, "private stream idle")
-            for src in ready:
-                buf = src.recv(65536)
-                if not buf:
-                    return
-                (remote if src is local else local).sendall(buf)
+        if legacy():
+            require(not (window.parent / "acceptance").exists(), "unexpected compact grant")
+            remote.sendall(b"DRGACT01" + credit[:32] + bytes([ticks]))
+            legacy_relay(client, remote)
+            return
+        requests, replies = connect(remote, window.parent, credit[:32], ticks)
+        relay(client, remote, requests, replies)
 
 
 if __name__ == "__main__":
