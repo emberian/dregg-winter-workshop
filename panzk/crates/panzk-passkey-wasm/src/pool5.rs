@@ -166,6 +166,25 @@ pub fn pool5_joinsplit_vk_digest(mode: Pool5DepthMode) -> [u8; 32] {
     pool5_joinsplit_vk(mode).1
 }
 
+/// The host and OP_FREEZE_VK bind oversized D12 keys differently. Select the
+/// transcript before proving, never rewrite a digest on a finished proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JoinSplitTarget {
+    Host,
+    Solana,
+}
+
+impl JoinSplitTarget {
+    pub fn vk_digest(self, mode: Pool5DepthMode) -> [u8; 32] {
+        use dsig_solana_wire::keccak::{HostKeccak256, sbf_vk_digest};
+        let (payload, digest) = pool5_joinsplit_vk(mode);
+        match self {
+            Self::Host => *digest,
+            Self::Solana => sbf_vk_digest(&HostKeccak256, payload),
+        }
+    }
+}
+
 /// Public shareable wallet descriptor derived from [`WasmPool5Vault`] (contains zero secret keys).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pool5WalletDescriptor {
@@ -732,6 +751,34 @@ impl WasmPool5Vault {
         relayer_terms: Pool5JoinSplitRelayerTerms,
         entropy: &[u8; 32],
     ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], ProvedSlab), String> {
+        self.prove_joinsplit_for(
+            JoinSplitTarget::Host, mode, tier, pool_root, pool_scope, tx_asset_id,
+            inputs, bus_salts, out_note0, out_note1, relayer_terms, entropy,
+        )
+    }
+
+    /// As `prove_joinsplit`, using the verification key policy of the destination.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prove_joinsplit_for(
+        &self,
+        target: JoinSplitTarget,
+        mode: Pool5DepthMode,
+        tier: SolanaSecurityTier,
+        pool_root: [u8; 32],
+        pool_scope: [u8; 32],
+        tx_asset_id: [u8; 32],
+        inputs: [Pool5VaultInput; 2],
+        bus_salts: [[u8; 32]; 2],
+        out_note0: DrgPool5Note,
+        out_note1: DrgPool5Note,
+        relayer_terms: Pool5JoinSplitRelayerTerms,
+        entropy: &[u8; 32],
+    ) -> Result<(Pool5JoinSplitPublic, [DrgPool5Note; 2], ProvedSlab), String> {
+        if target == JoinSplitTarget::Solana
+            && !matches!(tier, SolanaSecurityTier::Everyday80 | SolanaSecurityTier::Standard128)
+        {
+            return Err("Unsupported Solana JoinSplit tier".into());
+        }
         let sk = *self.custody.sk_spend();
         let guard = self.guardian_policy_root;
         let js_inputs = [
@@ -769,15 +816,22 @@ impl WasmPool5Vault {
         }
         let (stmt, out_notes, mut trace) =
             synthesize_pool5_joinsplit_witness(&wit).map_err(|e| format!("{e:?}"))?;
-        let (vk_payload, vk_digest) = pool5_joinsplit_vk(mode);
+        let (vk_payload, _) = pool5_joinsplit_vk(mode);
+        let vk_digest = target.vk_digest(mode);
         let pub_raw = stmt.public_words();
         let mut pub_words = [(0u16, 0u64); POOL5_JOINSPLIT_PUB_WORDS];
         for (i, &w) in pub_raw.iter().enumerate() {
             pub_words[i] = (i as u16, w);
         }
-        let proved = prove_solana_slab_with_tier(vk_payload, &trace, &pub_words, tier, entropy);
+        let proved = match target {
+            JoinSplitTarget::Host =>
+                prove_solana_slab_with_tier(vk_payload, &trace, &pub_words, tier, entropy),
+            JoinSplitTarget::Solana => dsig_solana_wire::prover::prove_solana_slab_batch_for_sbf(
+                vk_payload, &[&trace], &[&pub_words], tier, entropy,
+            ),
+        };
         trace.zeroize();
-        if proved.vk_digest != *vk_digest || proved.statements_root != stmt.statements_root() {
+        if proved.vk_digest != vk_digest || proved.statements_root != stmt.statements_root() {
             return Err("JoinSplit VK digest or statements_root mismatch".into());
         }
         verify_solana_slab_host_min_tier(vk_payload, &proved, tier)

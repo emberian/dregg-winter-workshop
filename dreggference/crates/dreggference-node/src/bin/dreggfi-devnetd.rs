@@ -9,7 +9,7 @@
 //!   `GET /v1/receipt/<token>`, `POST /v1/rabe/memo`, `POST /v1/fiat/escrow`,
 //!   `POST /v1/admin/sanction`, and `POST /v1/onion/submit` (`dregg-onion` 3-hop Sphinx + `180 B` SURB).
 //! - Executes real atomic `FLASH_BEGIN_CORECEIPT_FILL (99) -> SPL Token-Swap (wSOL <-> USDC) ->
-//!   FLASH_SETTLE_CORECEIPT_FILL (100)` via Solana `v0` Address Lookup Tables on live Devnet.
+//!   FLASH_SETTLE_CORECEIPT_FILL (100)` in the same v1 transaction as maker funding (98).
 //! - Uploads proof stages and verifying keys with Solana v1 packets. Legacy VK prefixes can resume.
 //!   The daemon uses the pool minimum (Everyday80 on new demo pools). Set
 //!   `DREGGFI_MIN_SECURITY_TIER=Standard128` to require that stronger profile.
@@ -43,6 +43,14 @@ pub mod physics;
 mod flappy_payout;
 #[path = "devnet/inference_status.rs"]
 mod inference_status;
+#[path = "devnet/pool_deployment.rs"]
+mod pool_deployment;
+#[path = "devnet/helius.rs"]
+mod helius;
+#[path = "devnet/native_history.rs"]
+mod native_history;
+use helius::helius_endpoint;
+use pool_deployment::Registration;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use dregg_onion::hornet::{
@@ -53,7 +61,7 @@ use dreggference_node::chain::{
 };
 use dreggference_sdk::coreceipt_flash::{
     build_atomic_flash_fill_instructions, ix_deposit_pool5_note, ix_execute_pool5_joinsplit,
-    ix_init_pool5, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda, pool5_token_vault_pda,
+    ix_init_pool5, ix_spend_pool5_private, pool5_asset_vault_pda, pool5_nullifier_pda, pool5_pda, pool5_token_vault_pda,
     JoinSplitSplAccounts,
 };
 use dreggference_sdk::dreggfi_router::{
@@ -80,15 +88,16 @@ use dreggference_wire::anon_pool::{
 use dreggference_wire::coreceipt_flash::{
     coreceipt_fill_binding, coreceipt_fill_d12_vk, prove_coreceipt_fill, CoReceiptFillWitness,
     DepositPool5NoteArgs, FlashBeginCoReceiptFillArgs, FlashSettleCoReceiptFillArgs, InitPool5Args,
-    ShieldedCoReceiptTerms, CORECEIPT_ACTION_FILL, SCHEMA_PQTLSN_ORACLE_V1,
+    ShieldedCoReceiptTerms, SpendPool5PrivateArgs, CORECEIPT_ACTION_FILL, SCHEMA_PQTLSN_ORACLE_V1,
 };
 use dreggference_wire::pool5::{
-    pool5_nullifier, pool5_owner_root, pool5_pk_prf, pool5_scope, DrgPool5Note, Pool5SpendPublic,
+    pool5_nullifier, pool5_owner_root, pool5_pk_prf, pool5_scope, pool5_spend_binding, DrgPool5Note, Pool5SpendPublic,
     Pool5State, SparsePool5Tree, POOL5_NOTE_PREIMAGE_LEN,
 };
 use dreggference_wire::pool5_discovery::{v3_envelope, TREE_LAYERLESS_SPINE, TREE_POOL5_L1};
 use dreggference_wire::pool5_joinsplit::{
-    pool5_joinsplit_memo_hash, pool5_joinsplit_vk, prove_pool5_joinsplit, verify_pool5_joinsplit,
+    pool5_joinsplit_memo_hash, pool5_joinsplit_vk, pool5_joinsplit_sbf_vk, prove_pool5_joinsplit,
+    verify_pool5_joinsplit, verify_pool5_joinsplit_sbf, Pool5JoinSplitForm,
     ExecutePool5JoinSplitArgs, Pool5JoinSplitInput, Pool5JoinSplitPublic,
     Pool5JoinSplitRelayerTerms, Pool5JoinSplitWitness, POOL5_POI_BUS_SCHEMA_V1,
 };
@@ -229,6 +238,7 @@ struct DevnetConfig {
     coreceipt_fill_vk_pda: Option<String>,
     joinsplit_vk_pda: Option<String>,
     spend_vk_pda: Option<String>,
+    payword_vk_pda: Option<String>,
     wsol: AssetConfig,
     usdc: AssetConfig,
     dregg: AssetConfig,
@@ -1024,7 +1034,7 @@ struct DaemonState {
     fiat_replay_guard: PqTlsnFiatSessionReplayGuard,
     receipt_pickup_cache: BTreeMap<String, Value>,
     faucet_rate_log: BTreeMap<String, Vec<Instant>>,
-    submit_wibe_onchain: bool,
+    submit_deposits_onchain: bool,
     /// Before an off-`DRGPOOL5` settlement spends `DRGPOOL5` notes, refuse it if `DRGPOOL5` already
     /// holds a nullifier PDA for either input (a spend made directly on chain, past the daemon).
     probe_l1_nullifiers_onchain: bool,
@@ -1519,9 +1529,11 @@ fn assert_strictly_devnet(rpc_url: &str) -> Result<(RpcChainClient, String), Str
 }
 
 fn rpc_raw_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, String> {
-    let agent = ureq::AgentBuilder::new()
+    static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = CLIENT.get_or_init(|| ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout(Duration::from_secs(30))
-        .build();
+        .build());
     for attempt in 0..5 {
         let resp = agent
             .post(rpc_url)
@@ -1553,7 +1565,11 @@ fn rpc_raw_call(rpc_url: &str, method: &str, params: Value) -> Result<Value, Str
                     thread::sleep(Duration::from_millis(500 * (attempt + 1)));
                     continue;
                 }
-                return Err(format!("RPC {method} transport error: {e}"));
+                // Never include a private RPC URL in an API error.
+                return Err(match e {
+                    ureq::Error::Status(code, _) => format!("RPC {method}: HTTP {code}"),
+                    ureq::Error::Transport(reason) => format!("RPC {method}: {:?}", reason.kind()),
+                });
             }
         }
     }
@@ -1675,15 +1691,13 @@ fn prepare_v0(
     Ok((wire, tx.signatures[0].to_string(), lifetime))
 }
 
-fn send_v0_and_confirm(
-    rpc_url: &str,
-    ixs: &[Instruction],
-    payer: &Keypair,
-    signers: &[&Keypair],
-    alts: &[AddressLookupTableAccount],
-) -> Result<String, ChainError> {
-    let (wire, sig, _) = prepare_v0(rpc_url, ixs, payer, signers, alts).map_err(ChainError::Signing)?;
-    send_signed_wire(rpc_url, &wire, Some(sig))
+fn prepare_v1(
+    rpc_url: &str, ixs: &[Instruction], writer: &Keypair,
+) -> Result<(Vec<u8>, String, DepositLifetime), String> {
+    let (bh, lifetime) = recent_blockhash(rpc_url)?;
+    let wire = signed_upload_v1(writer, ixs, bh)?;
+    let tx: VersionedTransaction = wincode::deserialize(&wire).map_err(|e| format!("decode signed v1: {e}"))?;
+    Ok((wire, tx.signatures[0].to_string(), lifetime))
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1978,6 +1992,8 @@ fn stream_upload_v1(
     let mut cur_written = upload_range(first, opcode)?.end;
     let total = upload_range(finish, opcode)?.start;
     let mut window = 4usize;
+    // Bound retransmission fees per invocation. A VK can resume at its exact committed prefix.
+    let mut remaining = packets.len() * 3 + 32;
     let ranges = middle.iter().map(|packet| upload_range(packet, opcode)).collect::<Result<Vec<_>, _>>()?;
 
     while cur_written < total {
@@ -1986,7 +2002,8 @@ fn stream_upload_v1(
             .map_err(|_| format!("[{label}] unexpected v1 cursor {cur_written}"))?;
         let mut cursor = cur_written;
         for (packet, range) in middle[start..].iter().zip(&ranges[start..]).take(window) {
-            let wire = signed_upload_v1(writer, packet, bh)?;
+            remaining = remaining.checked_sub(1).ok_or("upload retry cap reached")?;
+            let wire = signed_upload_v1(writer, packet, bh.clone())?;
             let _ = rpc_raw_call(
                 rpc_url,
                 "sendTransaction",
@@ -2008,6 +2025,7 @@ fn stream_upload_v1(
         }
         if cur_written == before {
             // Retry with confirmation to expose any deterministic program error.
+            remaining = remaining.checked_sub(1).ok_or("upload retry cap reached")?;
             if let Err(e) = send(&middle[start]) {
                 let actual = read_pda_u32_at(rpc_url, target_pda, written_off)? as usize;
                 if actual <= before {
@@ -2033,14 +2051,19 @@ fn upload_and_freeze_vk_devnet(
     rpc_url: &str,
     verifier: &Address,
     writer: &Keypair,
-    salt: &[u8; 32],
-    vk_payload: &[u8],
-    label: &str,
+    key: Registration,
 ) -> Result<Address, String> {
+    let (vk_payload, _) = key.key();
+    let salt = &key.salt();
+    let label = key.name();
     let vk_pda = zk_vk_pda(verifier, &writer.pubkey(), salt);
     let mut packets = zk_vk_packets_v1(verifier, &writer.pubkey(), salt, vk_payload)
         .ok_or("invalid VK packet layout")?;
-    if let Some(existing) = rpc.get_account_data(&vk_pda).map_err(|e| e.to_string())? {
+    if let Some(account) = rpc.get_account_info(&vk_pda).map_err(|e| e.to_string())? {
+        if account.owner != *verifier || account.executable {
+            return Err(format!("[{label}] unexpected VK owner"));
+        }
+        let existing = account.data;
         use dsig_solana_wire::wire::{VK_HEADER_BYTES, VK_TOTAL_LEN, VK_WRITTEN};
         let field = |off: usize| existing.get(off..off + 4)
             .map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap()) as usize);
@@ -2051,6 +2074,7 @@ fn upload_and_freeze_vk_devnet(
             return Err(format!("[{label}] existing VK payload mismatch"));
         }
         if zk_vk_frozen(&existing) {
+            key.check_frozen(&existing)?;
             eprintln!("[{label}] VK PDA {vk_pda} already frozen on Devnet!");
             return Ok(vk_pda);
         }
@@ -2063,6 +2087,7 @@ fn upload_and_freeze_vk_devnet(
         // Multi-pass freeze only needs the header, including its phase.
         let data = read_pda_slice::<{ dsig_solana_wire::wire::VK_HEADER_BYTES }>(rpc_url, &vk_pda, 0)?;
         if zk_vk_frozen(&data) {
+            key.check_frozen(&data)?;
             eprintln!("[{label}] VK PDA {vk_pda} frozen in {step} steps!");
             return Ok(vk_pda);
         }
@@ -2425,10 +2450,7 @@ fn cmd_init_devnet(
     let cluster_genesis: [u8; 32] = genesis_bytes
         .try_into()
         .map_err(|_| "genesis_hash not 32 bytes")?;
-    let (spend_vk_payload, spend_vk_digest) = pool5_spend_vk(Pool5DepthMode::ProductionD12);
-    let (fill_vk_payload, fill_vk_digest) = coreceipt_fill_d12_vk();
-    let (_, payword_vk_digest) = pool5_payword_d12_vk();
-    let (js_vk_payload, joinsplit_vk_digest) = pool5_joinsplit_vk(POOL_DEPTH).unwrap();
+
 
     let (pool5_addr, _) = pool5_pda(&program_id, &pool_id);
     let scope = pool5_scope(program_id.as_array(), &cluster_genesis, &pool_id);
@@ -2439,10 +2461,10 @@ fn cmd_init_devnet(
             pool_id,
             cluster_genesis,
             verifier_program: verifier_id.to_bytes(),
-            spend_vk_digest: *spend_vk_digest,
-            coreceipt_fill_vk_digest: *fill_vk_digest,
-            payword_vk_digest: *payword_vk_digest,
-            joinsplit_vk_digest: *joinsplit_vk_digest,
+            spend_vk_digest: Registration::Spend.key().1,
+            coreceipt_fill_vk_digest: Registration::Fill.key().1,
+            payword_vk_digest: Registration::PayWord.key().1,
+            joinsplit_vk_digest: Registration::JoinSplit.key().1,
             depth: POOL_DEPTH as u8,
             min_security_tier: ZK_RECEIPT_TIER,
         },
@@ -2458,24 +2480,7 @@ fn cmd_init_devnet(
     // 6. Initialize canonical ZkSpineVault on Solana Devnet.
     let mut spine_id = [0u8; 32];
     OsRng.fill_bytes(&mut spine_id);
-    let admitted =
-        AdmittedLaneVks::new(&[*joinsplit_vk_digest, *fill_vk_digest, *spend_vk_digest]).unwrap();
-    let genesis_tip_root = keccak256_parts(&[b"DREGGFI/SPINE-GENESIS-TIP/v1", &spine_id]);
-    let genesis_agent_state_root = keccak256_parts(&[b"DREGGFI/SPINE-GENESIS-STATE/v1", &pool_id]);
-    let spine_rules = SpineVaultRules {
-        spine_id,
-        agent_bushel_id: 1,
-        agent_instance_id: 1,
-        verifier_program: verifier_id.to_bytes(),
-        outbox_vk_digest: *joinsplit_vk_digest,
-        challenge_window_slots: MIN_SPINE_WINDOW_SLOTS,
-        asserter_bond_lamports: MIN_ASSERTER_BOND_LAMPORTS,
-        challenger_bond_lamports: MIN_CHALLENGER_RESPONSE_BOND,
-        genesis_tip_root,
-        admitted_lane_vk_root: admitted.root(),
-        genesis_agent_state_root,
-        outbox_rail: outbox_rail::POOL_QUAD,
-    };
+    let spine_rules = pool_deployment::spine_rules(pool_id, spine_id, verifier_id);
     let (spine_vault_addr, _) = zk_spine_vault_pda(&program_id, &spine_rules);
     let init_spine_ix = ix_init_zk_spine_vault(
         &program_id,
@@ -2542,9 +2547,8 @@ fn cmd_init_devnet(
     // 8. Derive deterministic relayer owner_root and persist config.json + ledger.json BEFORE VK uploads.
     let relayer_sk = keccak256_parts(&[b"DREGGFI/RELAYER-VIEW/v1", relayer.pubkey().as_ref()]);
     let relayer_owner_root = pool5_owner_root(&pool5_pk_prf(&relayer_sk), &[0u8; 32]);
-    let _ = spend_vk_payload;
 
-    let mut cfg = DevnetConfig {
+    let cfg = DevnetConfig {
         network: "solana-devnet".to_string(),
         rpc_url: rpc_url.to_string(),
         genesis_hash,
@@ -2565,6 +2569,7 @@ fn cmd_init_devnet(
         coreceipt_fill_vk_pda: None,
         joinsplit_vk_pda: None,
         spend_vk_pda: None,
+        payword_vk_pda: None,
         wsol: AssetConfig {
             mint: wsol_mint.to_string(),
             decimals: 9,
@@ -2625,40 +2630,34 @@ fn cmd_init_devnet(
 
     // 9. Upload & freeze canonical d12 VKs on dsig_solana_sbf (saving config.json after each VK).
     if upload_vks {
-        let f_pda = upload_and_freeze_vk_devnet(
-            &mut rpc,
-            rpc_url,
-            &verifier_id,
-            &relayer,
-            &[0xF1; 32],
-            fill_vk_payload,
-            "coreceipt_fill_d12",
-        )?;
-        cfg.coreceipt_fill_vk_pda = Some(f_pda.to_string());
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
-
-        let j_pda = upload_and_freeze_vk_devnet(
-            &mut rpc,
-            rpc_url,
-            &verifier_id,
-            &relayer,
-            &[0xF2; 32],
-            js_vk_payload,
-            "pool5_joinsplit_d12",
-        )?;
-        cfg.joinsplit_vk_pda = Some(j_pda.to_string());
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+        return cmd_upload_vks(state_dir, relayer_path, None, false);
     }
     println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
     Ok(())
 }
 
-fn cmd_upload_vks(state_dir: &Path, relayer_path: &Path, only: Option<&str>) -> Result<(), String> {
+fn cmd_upload_vks(state_dir: &Path, relayer_path: &Path, only: Option<&str>, dry_run: bool) -> Result<(), String> {
+    let keys = Registration::selected(only)?;
     let cfg_path = state_dir.join("config.json");
     let raw = fs::read_to_string(&cfg_path).map_err(|e| format!("read config.json: {e}"))?;
     let mut cfg: DevnetConfig = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
     let (mut rpc, genesis_hash) = assert_strictly_devnet(&cfg.rpc_url)?;
+    let bytes = load_checked_pool(&rpc, &cfg)?;
+    let pool = Pool5State::load(bytes).ok_or("invalid DRGPOOL5")?;
+    pool_deployment::check_identity(&cfg, &pool)?;
+    let writer = Address::from_str(&cfg.relayer_pubkey).map_err(|e| e.to_string())?;
+    let verifier = Address::from_str(&cfg.dsig_verifier_program_id).map_err(|e| e.to_string())?;
+    for &key in &keys {
+        key.check_pool(&pool)?;
+        pool_deployment::quote_registration(&rpc, key, &writer, &verifier)?;
+    }
+    if dry_run {
+        return Ok(());
+    }
     let relayer = read_keypair_file(relayer_path)?;
+    if relayer.pubkey() != writer {
+        return Err("wrong registration writer".into());
+    }
     let program_id = Address::from_str(&cfg.dreggfi_program_id).unwrap();
     let verifier_id = Address::from_str(&cfg.dsig_verifier_program_id).unwrap();
     let pool_id = hex_decode_fixed::<32>(&cfg.pool_id_hex)?;
@@ -2730,36 +2729,13 @@ fn cmd_upload_vks(state_dir: &Path, relayer_path: &Path, only: Option<&str>) -> 
             explorer_url(&alt_tx.signature)
         );
         cfg.alt_address = alt_addr.to_string();
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+        pool_deployment::save_config(state_dir, &cfg)?;
     }
 
-    let (fill_vk_payload, _) = coreceipt_fill_d12_vk();
-    let (js_vk_payload, _) = pool5_joinsplit_vk(POOL_DEPTH).unwrap();
-    if only.is_none() || only == Some("coreceipt") {
-        let f_pda = upload_and_freeze_vk_devnet(
-            &mut rpc,
-            &cfg.rpc_url,
-            &verifier_id,
-            &relayer,
-            &[0xF1; 32],
-            fill_vk_payload,
-            "coreceipt_fill_d12",
-        )?;
-        cfg.coreceipt_fill_vk_pda = Some(f_pda.to_string());
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
-    }
-    if only.is_none() || only == Some("joinsplit") {
-        let j_pda = upload_and_freeze_vk_devnet(
-            &mut rpc,
-            &cfg.rpc_url,
-            &verifier_id,
-            &relayer,
-            &[0xF2; 32],
-            js_vk_payload,
-            "pool5_joinsplit_d12",
-        )?;
-        cfg.joinsplit_vk_pda = Some(j_pda.to_string());
-        fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg).unwrap()).map_err(|e| e.to_string())?;
+    for key in keys {
+        let pda = upload_and_freeze_vk_devnet(&mut rpc, &cfg.rpc_url, &verifier_id, &relayer, key)?;
+        *key.configured(&mut cfg) = Some(pda.to_string());
+        pool_deployment::save_config(state_dir, &cfg)?;
     }
     println!("{}", serde_json::to_string_pretty(&cfg).unwrap());
     Ok(())
@@ -2830,6 +2806,10 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
         pqtlsn_committee_json,
         cross_layer_count,
         fiat_escrows_json,
+        pool_id,
+        direct_joinsplit,
+        coreceipt_funding,
+        atomic_swap_available,
     ) = {
         let st = state.lock().unwrap();
         (
@@ -2877,6 +2857,10 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
                 "total": st.ledger.fiat_escrows.len(),
                 "pending": st.ledger.fiat_escrows.iter().filter(|e| !e.claimed).count(),
             }),
+            st.cfg.pool_id_hex.clone(),
+            st.cfg.joinsplit_vk_pda.as_ref().map(|_| hex_encode(&Registration::JoinSplit.key().1)),
+            st.cfg.spend_vk_pda.as_ref().map(|_| hex_encode(&Registration::Spend.key().1)),
+            st.cfg.spend_vk_pda.is_some() && st.cfg.coreceipt_fill_vk_pda.is_some(),
         )
     };
     // Perform RPC slot query OUTSIDE the global DaemonState lock (`#12`) and fail honestly on outage (`#18`)!
@@ -2894,12 +2878,17 @@ fn handle_status(state: &Arc<Mutex<DaemonState>>) -> (u16, Value) {
         200,
         json!({
             "network": network,
-            "rpc_url": rpc_url,
+            "rpc_url": DEFAULT_RPC_URL,
             "min_security_tier": min_tier_label,
             "dreggfi_program_id": dreggfi_program_id,
             "dsig_verifier_program_id": dsig_verifier_program_id,
             "col_dispute_program_id": col_dispute_program_id,
             "pool5_pda": pool5_pda,
+            "pool_id": pool_id,
+            "direct_joinsplit_vk_digest": direct_joinsplit,
+            "spine_joinsplit_vk_digest": hex_encode(&pool5_joinsplit_vk(POOL_DEPTH).unwrap().1),
+            "coreceipt_funding_vk_digest": coreceipt_funding,
+            "atomic_swap_available": atomic_swap_available,
             "spine_vault_pda": spine_vault_pda,
             "amm_pool_pda": amm_swap_state,
             "assets": {
@@ -3286,7 +3275,7 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
         return (400, json!({"error": format!("faucet amount exceeds Devnet cap {max_cap}")}));
     }
 
-    let opt_descriptor = match body.get("receive_descriptor").and_then(Value::as_str) {
+    let desc = match body.get("receive_descriptor").and_then(Value::as_str) {
         Some(b64) => match BASE64
             .decode(b64)
             .map_err(|e| e.to_string())
@@ -3296,128 +3285,63 @@ fn handle_faucet(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) 
                 if d.owner_root != owner_root {
                     return (400, json!({"error": "receive_descriptor owner_root does not match ownerRoot5"}));
                 }
-                Some(d)
+                d
             }
             Err(e) => return (400, json!({"error": format!("invalid receive_descriptor: {e}")})),
         },
-        None => None,
+        None => return (400, json!({"error": "missing receive_descriptor"})),
     };
-
-    // Enforce per-owner sliding-window rate limit on `/v1/devnet/faucet` (`#2`)!
-    let (asset, program_id, pool_id, pool_scope, relayer_copy, rpc_url) = {
-        let mut st = state.lock().unwrap();
-        let now = Instant::now();
-        let window = Duration::from_secs(FAUCET_WINDOW_SECS);
-        let entry = st.faucet_rate_log.entry(owner_hex.to_string()).or_default();
-        entry.retain(|&ts| now.duration_since(ts) < window);
-        if entry.len() >= FAUCET_MAX_DRIPS_PER_WINDOW {
-            return (
-                429,
-                json!({"error": format!("Devnet faucet rate limit exceeded ({FAUCET_MAX_DRIPS_PER_WINDOW} drips / {FAUCET_WINDOW_SECS}s)")}),
-            );
-        }
-        entry.push(now);
-        let asset = match st.asset_cfg(asset_key) {
-            Ok(a) => a.clone(),
-            Err(e) => return (400, json!({"error": e})),
-        };
-        (
-            asset,
-            Address::from_str(&st.cfg.dreggfi_program_id).unwrap(),
-            hex_decode_fixed::<32>(&st.cfg.pool_id_hex).unwrap(),
-            hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap(),
-            st.relayer.insecure_clone(),
-            st.cfg.rpc_url.clone(),
-        )
-    };
-    let mint = Address::from_str(&asset.mint).unwrap();
-    let tok_prog = Address::from_str(&asset.token_program).unwrap();
-    let relayer_pk = relayer_copy.pubkey();
-    let relayer_ata = derive_ata(&relayer_pk, &mint, &tok_prog);
-    let mut rpc = match RpcChainClient::new(&rpc_url) {
-        Ok(r) => r,
-        Err(e) => return (502, json!({"error": format!("RPC client init failed: {e}")})),
-    };
-
-    // Ensure relayer has sufficient balance (mint for Devnet USDC, wrap for wSOL) OUTSIDE the global lock (`#12`).
-    let mut ixs = Vec::new();
-    if asset_key.eq_ignore_ascii_case("usdc") {
-        let mint_ix = match spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
-            Ok(ix) => ix,
-            Err(e) => return (500, json!({"error": e.to_string()})),
-        };
-        ixs.push(mint_ix);
-    } else if asset_key.eq_ignore_ascii_case("wsol") || asset_key.eq_ignore_ascii_case("sol") {
-        let bal = rpc.get_token_balance(&relayer_ata).unwrap_or(0);
-        if bal < amount {
-            ixs.push(system_ix::transfer(&relayer_pk, &relayer_ata, amount - bal));
-            if let Ok(sync_ix) = spl_tok_ix::sync_native(&tok_prog, &relayer_ata) {
-                ixs.push(sync_ix);
-            }
-        }
-    }
-
-    let mut salt = [0u8; 24];
-    OsRng.fill_bytes(&mut salt);
-    let note = DrgPool5Note::standard(mint.to_bytes(), amount, owner_root, salt);
-    ixs.push(ix_compute_unit_limit(400_000));
-    ixs.push(ix_deposit_pool5_note(
-        &program_id,
-        &relayer_pk,
-        &pool_id,
-        &DepositPool5NoteArgs {
-            note,
-            decimals: asset.decimals,
-        },
-        Some((&relayer_ata, &tok_prog)),
-    ));
-
-    let receipt = match rpc.send_and_confirm(&ixs, &relayer_copy, &[&relayer_copy]) {
-        Ok(r) => r,
-        Err(e) => return dispatch_error("Devnet DEPOSIT_POOL5_NOTE", e),
-    };
-
+    // Reserve the insertion position through confirmation. Otherwise two concurrent
+    // deposits can seal the opening to the wrong leaf and permanently diverge.
     let mut st = state.lock().unwrap();
-    let cm = note.commitment();
-    let (leaf_idx, pool_root) = match st.record_leaf(cm) {
-        Ok(v) => v,
-        Err(e) => return mirror_error(500, Some(&receipt.signature), e),
-    };
-    let mut memo_b64 = None;
-    if let Some(desc) = opt_descriptor {
-        let mut seed = [0u8; 32];
-        OsRng.fill_bytes(&mut seed);
-        if let Ok(env) = seal_pool5_discovery_memo_scoped(
-            &desc.ek_1024,
-            &desc.dir_id,
-            &pool_scope,
-            &note,
-            u64::from(leaf_idx),
-            b"faucet-shield",
-            &seed,
-        ) {
-            let enc = BASE64.encode(&env);
-            st.ledger.drgdisc2_memos_b64.push(enc.clone());
-            memo_b64 = Some(enc);
+    let pool_scope = hex_decode_fixed::<32>(&st.cfg.pool_scope_hex).unwrap();
+    if let Some(scope) = body.get("pool_scope") {
+        if scope.as_str().and_then(|s| hex_decode_fixed::<32>(s).ok()) != Some(pool_scope) {
+            return (400, json!({"error": "faucet pool_scope mismatch"}));
         }
     }
-    st.record_tx(&receipt.signature, &format!("faucet_{asset_key}"));
-    if let Err(e) = st.save_ledger() {
-        return mirror_error(500, Some(&receipt.signature), format!("failed to persist ledger after faucet: {e}"));
+    let asset = match st.asset_cfg(asset_key) {
+        Ok(a) => a.clone(),
+        Err(e) => return (400, json!({"error": e})),
+    };
+    let now = Instant::now();
+    let window = Duration::from_secs(FAUCET_WINDOW_SECS);
+    let entry = st.faucet_rate_log.entry(hex_encode(&owner_root)).or_default();
+    entry.retain(|&ts| now.duration_since(ts) < window);
+    if entry.len() >= FAUCET_MAX_DRIPS_PER_WINDOW {
+        return (429, json!({"error": "Devnet faucet rate limit exceeded"}));
     }
-
-    (
-        200,
-        json!({
-            "tx_signature": receipt.signature,
-            "explorer_url": explorer_url(&receipt.signature),
-            "leaf_index": leaf_idx.to_string(),
-            "pool_root": hex_encode(&pool_root),
-            "note_cm": hex_encode(&cm),
-            "note_preimage": BASE64.encode(note.preimage()),
-            "drgdisc2_memo": memo_b64,
-        }),
-    )
+    entry.push(now);
+    let mint = Address::from_str(&asset.mint).unwrap();
+    let mut salt = [0u8; 24];
+    let mut seed = [0u8; 32];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut seed);
+    let note = DrgPool5Note::standard(mint.to_bytes(), amount, owner_root, salt);
+    let leaf_idx = st.tree.len();
+    let memo_b64 = match seal_pool5_discovery_memo_scoped(
+        &desc.ek_1024, &desc.dir_id, &pool_scope, &note, u64::from(leaf_idx), b"faucet-shield", &seed,
+    ) {
+        Ok(env) => BASE64.encode(env),
+        Err(e) => return (400, json!({"error": format!("cannot encrypt faucet opening: {e}")})),
+    };
+    let snapshot = st.snapshot_mirror();
+    st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
+    let kind = format!("faucet_{}", asset_key.to_ascii_lowercase());
+    let (tx_sig, pool_root) = match commit_deposit(&mut st, snapshot, note, asset_key, &asset, &kind) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    (200, json!({
+        "tx_signature": tx_sig,
+        "explorer_url": tx_sig.as_deref().map(explorer_url),
+        "leaf_index": leaf_idx.to_string(),
+        "pool_scope": hex_encode(&pool_scope),
+        "pool_root": hex_encode(&pool_root),
+        "note_cm": hex_encode(&note.commitment()),
+        "note_preimage": BASE64.encode(note.preimage()),
+        "drgdisc2_memo": memo_b64,
+    }))
 }
 
 fn parse_security_tier(s: &str) -> Result<SolanaSecurityTier, String> {
@@ -3433,6 +3357,43 @@ fn relay_tier(pool_tag: u8, operator: Option<&str>) -> Result<SolanaSecurityTier
     let pool = parse_security_tier(&pool_tag.to_string())?;
     let requested = parse_security_tier(operator.unwrap_or("Everyday80"))?;
     Ok(if pool.tag() > requested.tag() { pool } else { requested })
+}
+
+/// Opcode 98 creates the order and change together, before opcode 99 reads the root.
+/// The proof, change opening and maker descriptor must all agree before buying stage rent.
+fn swap_change(
+    body: &Value, stmt: &Pool5SpendPublic, owner: [u8; 32], mint: [u8; 32],
+    program: &Address, pool_id: &[u8; 32], relayer: &Address,
+) -> Result<DrgPool5Note, String> {
+    let bytes = BASE64.decode(body["change_note"].as_str().ok_or("missing change_note")?)
+        .map_err(|_| "invalid change_note")?;
+    let change = DrgPool5Note::from_preimage(bytes.as_slice().try_into().map_err(|_| "wrong change_note size")?)
+        .ok_or("invalid change_note preimage")?;
+    if change.owner_root != owner || change.asset_id != mint || change.app_tag != [0; 32]
+        || change.commitment() != stmt.cm_out[1]
+    {
+        return Err("change_note must pay the maker and open funding output 1".into());
+    }
+    if stmt.pub_out != 0 || stmt.pub_asset != [0; 32] || stmt.binding != pool5_spend_binding(
+        program.as_array(), pool_id, relayer.as_array(), &[0; 32], 0, &[0; 32],
+    ) {
+        return Err("funding must be a private spend bound to this pool and relayer".into());
+    }
+    Ok(change)
+}
+
+fn project_order(
+    tree: &SparsePool5Tree, outputs: &[[u8; 32]; 3],
+) -> Result<(u32, Vec<QuadStep>, [u8; 32]), String> {
+    let mut predicted = tree.clone();
+    let index = predicted.len();
+    for cm in outputs {
+        if *cm != [0; 32] {
+            predicted.insert(*cm).ok_or("no space for order")?;
+        }
+    }
+    let (path, root) = predicted.opening(index).ok_or("missing order opening")?;
+    Ok((index, path, root))
 }
 
 fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Value) {
@@ -3686,7 +3647,11 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     let proved = ProvedSlab {
         vk_digest: vk_d,
         statements_root: st_r,
-        batch_count: cp.get("batch_count").and_then(Value::as_u64).unwrap_or(1) as u16,
+        batch_count: match cp.get("batch_count") {
+            None => 1,
+            Some(v) if v.as_u64() == Some(1) => 1,
+            _ => return (400, json!({"error": "CoReceipt funding requires one statement"})),
+        },
         security_tier: claimed_tier.tag(),
         proof_bytes,
     };
@@ -3936,27 +3901,42 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         }
     }
 
-    // Direct live AMM flash-swap requires the maker's order_note to already exist in DRGPOOL5 (`#2`).
-    let order_leaf_idx = match opt_order_leaf_idx {
-        Some(idx) => idx,
-        None => {
-            return (
-                400,
-                json!({"error": "missing order_leaf_idx for atomic_flash_swap (deposit note first)"}),
-            );
+    let program_id = Address::from_str(&cfg_clone.dreggfi_program_id).unwrap();
+    let verifier_id = Address::from_str(&cfg_clone.dsig_verifier_program_id).unwrap();
+    let pool_id = hex_decode_fixed::<32>(&cfg_clone.pool_id_hex).unwrap();
+    let relayer_pk = relayer_copy.pubkey();
+    // When no order leaf exists, predict the root after the three public
+    // funding commitments. If another appender wins, neither spend lands.
+    let change = if opt_order_leaf_idx.is_none() {
+        if terms.owner_root != desc.owner_root {
+            return (400, json!({"error": "funding change requires the maker's receive descriptor"}));
         }
+        match swap_change(body, &sp, desc.owner_root, terms.sell_mint, &program_id, &pool_id, &relayer_pk) {
+            Ok(note) => Some(note),
+            Err(e) => return (400, json!({"error": e})),
+        }
+    } else {
+        None
     };
-    let (order_path, pool_root) = {
+    let (order_leaf_idx, order_path, pool_root, before_root) = {
         let st = state.lock().unwrap();
-        if st.leaf_commitment_at(order_leaf_idx) != Some(expected_order_cm) {
-            return (
-                400,
-                json!({"error": "order_note commitment does not match leaf at order_leaf_idx"}),
-            );
+        if let Some(reason) = &st.reconciliation {
+            return (503, reason.clone());
         }
-        match st.tree.opening(order_leaf_idx) {
-            Some(v) => v,
-            None => return (400, json!({"error": "order_leaf_idx out of range"})),
+        let before = st.tree.root();
+        if let Some(idx) = opt_order_leaf_idx {
+            if st.leaf_commitment_at(idx) != Some(expected_order_cm) {
+                return (400, json!({"error": "order_note commitment does not match leaf at order_leaf_idx"}));
+            }
+            let Some((path, root)) = st.tree.opening(idx) else {
+                return (400, json!({"error": "order_leaf_idx out of range"}));
+            };
+            (idx, path, root, before)
+        } else {
+            match project_order(&st.tree, &sp.cm_out) {
+                Ok((index, path, root)) => (index, path, root, before),
+                Err(e) => return (409, json!({"error": e})),
+            }
         }
     };
 
@@ -3998,6 +3978,11 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     if now_slot > terms.expiry_slot {
         return (400, json!({"error": "CoReceipt order expired"}));
     }
+    if terms.start_min_buy != terms.end_min_buy && terms.auction_start_slot != terms.auction_end_slot
+        && now_slot < terms.auction_end_slot
+    {
+        return (409, json!({"error": "the fill proof requires a stable floor; wait for the final slot or use a fixed minimum"}));
+    }
     let min_buy_required = match terms.min_buy_for_fill(sold_amount, now_slot) {
         Ok(m) => m,
         Err(e) => return (400, json!({"error": format!("min_buy_for_fill: {e:?}")})),
@@ -4013,11 +3998,7 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         );
     }
 
-    let program_id = Address::from_str(&cfg_clone.dreggfi_program_id).unwrap();
-    let verifier_id = Address::from_str(&cfg_clone.dsig_verifier_program_id).unwrap();
-    let pool_id = hex_decode_fixed::<32>(&cfg_clone.pool_id_hex).unwrap();
     let tok_prog = Address::from_str(&sell_cfg.token_program).unwrap();
-    let relayer_pk = relayer_copy.pubkey();
     let solver_sell_tok = derive_ata(&relayer_pk, &sell_mint, &tok_prog);
     let solver_buy_tok = derive_ata(&relayer_pk, &buy_mint, &tok_prog);
 
@@ -4076,11 +4057,18 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
     };
     let fill_vk_pda = Address::from_str(&fill_vk_pda_str).unwrap();
     let (fill_vk_payload, _) = coreceipt_fill_d12_vk();
-    let alt_key = Address::from_str(&cfg_clone.alt_address).unwrap();
-    let alt_account = match load_alt_account(&rpc, &alt_key) {
-        Ok(a) => a,
-        Err(e) => return (502, json!({"error": format!("load ALT: {e}")})),
-    };
+    let funding_vk = if change.is_some() {
+        match cfg_clone.spend_vk_pda.as_deref().and_then(|s| Address::from_str(s).ok()) {
+            Some(key) => Some(key),
+            None => return (503, json!({"error": "missing frozen funding key"})),
+        }
+    } else { None };
+    let alt = if funding_vk.is_none() {
+        match Address::from_str(&cfg_clone.alt_address).ok().and_then(|key| load_alt_account(&rpc, &key).ok()) {
+            Some(value) => Some(value),
+            None => return (503, json!({"error": "missing lookup table for a pre-funded order"})),
+        }
+    } else { None };
     let rpc_url = cfg_clone.rpc_url.clone();
     let stage_pda = match stage_and_crank_proof_devnet(
         &rpc_url,
@@ -4097,8 +4085,8 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         Err(e) => return (502, json!({"error": format!("stage/crank CoReceiptFill failed: {e}")})),
     };
 
-    // Build ONE atomic Solana v0 ALT tx:
-    // [ComputeBudget(1_400_000), FLASH_BEGIN_CORECEIPT_FILL, SPL Token-Swap Swap, FLASH_SETTLE_CORECEIPT_FILL]
+    // The v1 packet carries both stages and all four instructions. No intermediate
+    // funded order or token transfers survive a failed fill.
     let swap_prog = Address::from_str(&cfg_clone.amm.swap_program).unwrap();
     let swap_state = Address::from_str(&cfg_clone.amm.swap_state).unwrap();
     let swap_auth = Address::from_str(&cfg_clone.amm.swap_authority).unwrap();
@@ -4136,7 +4124,6 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
         buy_delivered,
         buy_decimals: buy_cfg.decimals,
     };
-    let mut ixs = vec![ix_compute_unit_limit(1_400_000)];
     let flash_ixs = match build_atomic_flash_fill_instructions(
         &program_id,
         &relayer_pk,
@@ -4158,63 +4145,111 @@ fn handle_intent_swap(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Va
             ).map(|_| ())
         }),
     };
-    ixs.extend(flash_ixs);
-
-    let sig = match send_v0_and_confirm(&rpc_url, &ixs, &relayer_copy, &[&relayer_copy], &[alt_account]) {
-        Ok(s) => s,
-        Err(e) => {
-            let failed = stage_failure("atomic flash-swap v0 tx", e, &stage_pda, || {
-                rpc.send_and_confirm(
-                    &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
-                    &relayer_copy, &[&relayer_copy],
-                ).map(|_| ())
-            });
-            if failed.1["stage_status"] == "retained_for_reconciliation" {
-                state.lock().unwrap().quarantine(failed.1.clone());
+    let mut stages = vec![stage_pda];
+    let mut ixs = Vec::new();
+    if let Some(vk) = funding_vk {
+        let funding_stage = match stage_and_crank_proof_devnet(
+            &rpc_url, &verifier_id, &relayer_copy, &vk, spend_vk_payload,
+            &proved.statements_root, claimed_tier.tag(), &proved.proof_bytes, "pool5_spend_d12",
+        ) {
+            Ok(address) => address,
+            Err(e) => {
+                let _ = rpc.send_and_confirm(
+                    &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)], &relayer_copy, &[&relayer_copy],
+                );
+                return (502, json!({"error": format!("stage/crank order funding failed: {e}")}));
             }
-            return failed;
-        }
-    };
-
-    // Update mirror state with spent nullifiers, BuyProceedsNote leaf, and pool-scope-bound DRGDISC2 memo!
+        };
+        stages.push(funding_stage);
+        let funding = SpendPool5PrivateArgs {
+            pool_root: sp.pool_root, nf0: sp.nf0, nf1: sp.nf1, cm_out: sp.cm_out,
+            pub_asset: sp.pub_asset, pub_out: sp.pub_out, memo_hash: [0; 32], decimals: 0,
+        };
+        ixs.push(ix_spend_pool5_private(
+            &program_id, &relayer_pk, &verifier_id, &funding_stage, &pool_id, &relayer_pk, &funding, None,
+        ));
+    } else {
+        ixs.push(ix_compute_unit_limit(1_400_000));
+    }
+    ixs.extend(flash_ixs);
     let mut st = state.lock().unwrap();
-    for snf in spent_nfs_from_proof {
-        if st.spent_nullifiers.insert(snf) {
-            st.ledger.spent_nullifiers_hex.push(hex_encode(&snf));
+    let mut reject = |status, mut body: Value| {
+        let close: Vec<_> = stages.iter().map(|p| ix_zk_close_stage(&verifier_id, &relayer_pk, p)).collect();
+        if let Err(e) = rpc.send_and_confirm(&close, &relayer_copy, &[&relayer_copy]) {
+            body["cleanup_error"] = json!(e.to_string());
+            body["stages"] = json!(stages.iter().map(ToString::to_string).collect::<Vec<_>>());
         }
-    }
-    if st.spent_nullifiers.insert(nf) {
-        st.ledger.spent_nullifiers_hex.push(hex_encode(&nf));
-    }
-    let (proceeds_idx, _) = match st.record_leaf(buy_proceeds_cm) {
-        Ok(v) => v,
-        Err(e) => return mirror_error(500, Some(&sig), e),
+        (status, body)
     };
-    let mut memo_seed = [0u8; 32];
-    OsRng.fill_bytes(&mut memo_seed);
-    let memo_env = match seal_pool5_discovery_memo_scoped(
-        &desc.ek_1024,
-        &desc.dir_id,
-        &pool_scope,
-        &proceeds_note,
-        u64::from(proceeds_idx),
-        b"flash-swap-proceeds",
-        &memo_seed,
-    ) {
-        Ok(v) => v,
-        Err(e) => return mirror_error(500, Some(&sig), format!("seal DRGDISC2 memo: {e}")),
-    };
-    let memo_b64 = BASE64.encode(&memo_env);
-    st.ledger.drgdisc2_memos_b64.push(memo_b64.clone());
-    st.record_tx(&sig, &format!("flash_swap_{sell_key}_to_{buy_key}"));
-    if let Err(e) = st.save_ledger() {
-        return mirror_error(500, Some(&sig), format!("failed to persist ledger after flash swap: {e}"));
+    if let Some(reason) = &st.reconciliation {
+        return reject(503, reason.clone());
     }
+    if let Err(e) = native_history::refresh(&mut st) {
+        return reject(503, json!({"error": e}));
+    }
+    if st.tree.root() != before_root {
+        return reject(409, json!({"error": "pool changed during proof staging, rebuild the order"}));
+    }
+    if let Err((status, body)) = st.check_local_inputs_unspent(spent_nfs_from_proof) {
+        return reject(status, body);
+    }
+    if st.spent_nullifiers.contains(&nf) {
+        return reject(409, json!({"error": "order already spent"}));
+    }
+    let prepared = match alt {
+        Some(table) => prepare_v0(&rpc_url, &ixs, &relayer_copy, &[&relayer_copy], &[table]),
+        None => prepare_v1(&rpc_url, &ixs, &relayer_copy),
+    };
+    let prepared = match prepared {
+        Ok(value) => value,
+        Err(e) => return reject(502, json!({"error": e})),
+    };
+    let snapshot = st.snapshot_mirror();
+    let candidate = (|| -> Result<(u32, String), String> {
+        let seal = |note: &DrgPool5Note, idx: u32, tag: &[u8]| -> Result<String, String> {
+            let mut seed = [0; 32];
+            OsRng.fill_bytes(&mut seed);
+            seal_pool5_discovery_memo_scoped(
+                &desc.ek_1024, &desc.dir_id, &pool_scope, note, u64::from(idx), tag, &seed,
+            ).map(|env| BASE64.encode(env)).map_err(|e| format!("seal swap discovery: {e}"))
+        };
+        if let Some(note) = change {
+            for (index, cm) in sp.cm_out.iter().enumerate() {
+                if *cm == [0; 32] { continue; }
+                let (idx, _) = st.record_leaf(*cm)?;
+                if index == 1 && note.amount > 0 {
+                    let memo = seal(&note, idx, b"flash-swap-change")?;
+                    st.ledger.drgdisc2_memos_b64.push(memo);
+                }
+            }
+            if st.tree.root() != pool_root { return Err("projected order root mismatch".into()); }
+        }
+        for id in [sp.nf0, sp.nf1, nf] { st.mark_nullifier_spent(id); }
+        let (idx, _) = st.record_leaf(buy_proceeds_cm)?;
+        let memo = seal(&proceeds_note, idx, b"flash-swap-proceeds")?;
+        st.ledger.drgdisc2_memos_b64.push(memo.clone());
+        Ok((idx, memo))
+    })();
+    let (proceeds_idx, memo_b64) = match candidate {
+        Ok(value) => value,
+        Err(e) => {
+            st.restore_mirror(snapshot);
+            return reject(409, json!({"error": e}));
+        }
+    };
+    let kind = if sell_mint == wsol_mint { "flash_swap_wsol_to_usdc" } else { "flash_swap_usdc_to_wsol" };
+    let sig = match commit_pool_transaction(&mut st, snapshot, kind, Some(prepared)) {
+        Ok(Some(sig)) => sig,
+        Ok(None) => unreachable!("signed swap"),
+        Err(response) => return response,
+    };
 
     (
         200,
         json!({
             "settlement_route": "atomic_flash_swap",
+            "order_id": hex_encode(&expected_order_cm),
+            "order_leaf_index": order_leaf_idx.to_string(),
             "tx_signature": sig,
             "explorer_url": explorer_url(&sig),
             "sold_amount": sold_amount.to_string(),
@@ -4392,6 +4427,7 @@ fn parse_relay_request(
 
 /// Copy just the policy and public commitments needed for expensive host verification.
 struct JoinSplitContext {
+    settlement: JoinSplitSettlement,
     input_tree: LeafTree,
     pool_scope: [u8; 32],
     relayer: [u8; 32],
@@ -4437,6 +4473,7 @@ fn joinsplit_context(
         .map_err(|e| (400, json!({"error": e})))?;
     st.check_local_inputs_unspent([stmt.nf0, stmt.nf1])?;
     Ok(JoinSplitContext {
+        settlement,
         input_tree,
         pool_scope,
         relayer: st.relayer.pubkey().to_bytes(),
@@ -4490,7 +4527,20 @@ fn verify_joinsplit_request(
     if relayer_terms.binding() != stmt.relayer_recipient_binding {
         return Err((400, json!({"error": "relayer_recipient_binding mismatch"})));
     }
-    if let Err(e) = verify_pool5_joinsplit(req.depth, stmt, &relayer_terms, ctx.min_tier, &req.proved) {
+    let verified = match ctx.settlement {
+        JoinSplitSettlement::LayerlessSpine => verify_pool5_joinsplit(
+            req.depth, stmt, &relayer_terms, ctx.min_tier, &req.proved,
+        ),
+        JoinSplitSettlement::DirectL1 => {
+            if req.recipient == [0; 32] || relayer_terms.target_chain_scope != ctx.pool_scope {
+                return Err((400, json!({"error": "direct_l1 requires the bound recipient and pool scope"})));
+            }
+            verify_pool5_joinsplit_sbf(
+                req.depth, Pool5JoinSplitForm::Flat, stmt, &relayer_terms, ctx.min_tier, &req.proved,
+            )
+        }
+    };
+    if let Err(e) = verified {
         return Err((400, json!({"error": format!("Pool5JoinSplit host verification failed: {e:?}")})));
     }
 
@@ -4786,7 +4836,28 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             None => return (503, json!({"error": "pool5_joinsplit_d12 VK not uploaded yet"})),
         };
         let js_vk_pda = Address::from_str(&js_vk_pda_str).unwrap();
-        let (js_vk_payload, _) = pool5_joinsplit_vk(POOL_DEPTH).unwrap();
+        let (js_vk_payload, _) = Registration::JoinSplit.key();
+        let Some(outflow) = stmt.public_withdraw_amount.checked_add(stmt.relayer_fee) else {
+            return (400, json!({"error": "JoinSplit outflow overflow"}));
+        };
+        let recip_addr = Address::new_from_array(recipient);
+        let mut execution = vec![ix_compute_unit_limit(500_000)];
+        let (decimals, spl_info) = if outflow > 0 && stmt.pub_asset != [0; 32] {
+            let mint = Address::new_from_array(stmt.pub_asset);
+            let Some(asset) = [&st.cfg.wsol, &st.cfg.usdc, &st.cfg.dregg].into_iter()
+                .find(|a| a.mint == mint.to_string()) else {
+                return (400, json!({"error": "unsupported public payout mint"}));
+            };
+            let tp = Address::from_str(&asset.token_program).unwrap();
+            // Both destination accounts are checked by opcode 103 even for a zero fee.
+            match missing_ata_ixs(&st.rpc, &relayer_pk, &mint, &tp, &[recip_addr, relayer_pk]) {
+                Ok(setup) => execution.extend(setup),
+                Err(e) => return (502, json!({"error": format!("payout account lookup failed: {e}")})),
+            }
+            (asset.decimals, Some((derive_ata(&recip_addr, &mint, &tp), derive_ata(&relayer_pk, &mint, &tp), tp)))
+        } else {
+            (0, None)
+        };
         let rpc_url = st.cfg.rpc_url.clone();
         let verified = match joinsplit_context(&st, &req, settlement) {
             Ok(context) => context,
@@ -4809,7 +4880,10 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             Err(e) => return (502, json!({"error": format!("stage/crank JoinSplit failed: {e}")})),
         };
         st = state.lock().unwrap();
-        if let Err((status, mut reason)) = recheck_joinsplit(&st, &req, settlement, &verified) {
+        let current = native_history::refresh(&mut st)
+            .map_err(|e| (503, json!({"error": e})))
+            .and_then(|_| recheck_joinsplit(&st, &req, settlement, &verified));
+        if let Err((status, mut reason)) = current {
             reason["stage_pda"] = json!(stage_pda.to_string());
             if let Err(e) = st.rpc.send_and_confirm(
                 &[ix_zk_close_stage(&verifier_id, &relayer_pk, &stage_pda)],
@@ -4819,30 +4893,7 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
             }
             return (status, reason);
         }
-        let outflow = stmt.public_withdraw_amount.saturating_add(stmt.relayer_fee);
-        let (decimals, spl_info) = if outflow > 0 && stmt.pub_asset != [0u8; 32] {
-            let asset = if stmt.pub_asset == Address::from_str(&st.cfg.wsol.mint).unwrap().to_bytes() {
-                st.cfg.wsol.clone()
-            } else if stmt.pub_asset == Address::from_str(&st.cfg.usdc.mint).unwrap().to_bytes() {
-                st.cfg.usdc.clone()
-            } else {
-                st.cfg.dregg.clone()
-            };
-            let mint = Address::from_str(&asset.mint).unwrap();
-            let tp = Address::from_str(&asset.token_program).unwrap();
-            let recip_addr = Address::new_from_array(recipient);
-            let r_tok = derive_ata(&recip_addr, &mint, &tp);
-            let rel_tok = derive_ata(&relayer_pk, &mint, &tp);
-            (asset.decimals, Some((r_tok, rel_tok, tp)))
-        } else {
-            (0, None)
-        };
         let args = ExecutePool5JoinSplitArgs::from_public(stmt, memo_hash, decimals);
-        let recip_addr = if recipient == [0u8; 32] {
-            relayer_pk
-        } else {
-            Address::new_from_array(recipient)
-        };
         let js_ix = ix_execute_pool5_joinsplit(
             &program_id,
             &relayer_pk,
@@ -4857,8 +4908,9 @@ fn handle_relay_joinsplit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16
                 token_program: tp,
             }),
         );
+        execution.push(js_ix);
         match st.rpc.send_and_confirm(
-            &[ix_compute_unit_limit(400_000), js_ix],
+            &execution,
             &relayer_copy,
             &[&relayer_copy],
         ) {
@@ -6005,7 +6057,9 @@ fn reconcile_pending_deposit<D: AsRef<[u8]>>(
     let candidate: PersistedLedger = serde_json::from_str(&pending.candidate)
         .map_err(|e| format!("invalid candidate ledger: {e}"))?;
     let receipt = candidate.recent_txs.last().ok_or("missing pending transaction")?;
-    if !matches!(receipt.kind.as_str(), "wibe_escrow_deposit" | "wibe_graduated_drgdisc2") {
+    if !matches!(receipt.kind.as_str(), "wibe_escrow_deposit" | "wibe_graduated_drgdisc2"
+        | "faucet_sol" | "faucet_wsol" | "faucet_usdc" | "faucet_dregg"
+        | "flash_swap_usdc_to_wsol" | "flash_swap_wsol_to_usdc") {
         return Err("unexpected pending transaction kind".into());
     }
     let landed = match observe(&receipt.tx_signature, &pending.lifetime)? {
@@ -6111,7 +6165,7 @@ fn check_deposit_placement(
 /// Stage both deposit variants under one lock. Persist the encrypted candidate
 /// before broadcasting so even a lost RPC response leaves a recoverable opening.
 /// A pending file requires reconciliation, never blind replay.
-fn commit_wibe_deposit(
+fn commit_deposit(
     st: &mut DaemonState,
     snapshot: MirrorSnapshot,
     note: DrgPool5Note,
@@ -6130,8 +6184,7 @@ fn commit_wibe_deposit(
             return Err(mirror_error(500, None, e));
         }
     };
-    let dir = st.state_dir.clone();
-    let (tx_sig, saved) = if st.submit_wibe_onchain {
+    let prepared = if st.submit_deposits_onchain {
         let mint = Address::from_str(&asset.mint).unwrap();
         let amount = note.amount;
         let program_id = Address::from_str(&st.cfg.dreggfi_program_id).unwrap();
@@ -6139,13 +6192,32 @@ fn commit_wibe_deposit(
         let tok_prog = Address::from_str(&asset.token_program).unwrap();
         let relayer_pk = st.relayer.pubkey();
         let relayer_ata = derive_ata(&relayer_pk, &mint, &tok_prog);
-        let mut ixs = Vec::new();
+        let mut ixs = vec![ix_compute_unit_limit(400_000)];
         if asset_key.eq_ignore_ascii_case("usdc") {
-            if let Ok(ix) = spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
-                ixs.push(ix);
+            match spl_tok_ix::mint_to(&tok_prog, &mint, &relayer_ata, &relayer_pk, &[], amount) {
+                Ok(ix) => ixs.push(ix),
+                Err(e) => {
+                    st.restore_mirror(snapshot);
+                    return Err((500, json!({"error": e.to_string()})));
+                }
+            }
+        } else {
+            let balance = match st.rpc.get_token_balance(&relayer_ata) {
+                Ok(value) => value,
+                Err(e) => {
+                    st.restore_mirror(snapshot);
+                    return Err((503, json!({"error": format!("sponsor token inventory unavailable: {e}")})));
+                }
+            };
+            if balance < amount {
+                if !kind.starts_with("faucet_") || asset.mint != WSOL_MINT_STR {
+                    st.restore_mirror(snapshot);
+                    return Err((503, json!({"error": "insufficient Devnet token inventory"})));
+                }
+                ixs.push(system_ix::transfer(&relayer_pk, &relayer_ata, amount - balance));
+                ixs.push(spl_tok_ix::sync_native(&tok_prog, &relayer_ata).unwrap());
             }
         }
-        ixs.push(ix_compute_unit_limit(400_000));
         ixs.push(ix_deposit_pool5_note(
             &program_id,
             &relayer_pk,
@@ -6166,7 +6238,23 @@ fn commit_wibe_deposit(
                 return Err(mirror_error(502, None, e));
             }
         };
-        // The candidate remains private under the state lock until confirmed.
+        Some((wire, sig, lifetime))
+    } else {
+        None
+    };
+    commit_pool_transaction(st, snapshot, kind, prepared).map(|sig| (sig, root))
+}
+
+/// Publish the encrypted candidate atomically with the expected on-chain leaf positions.
+/// On an ambiguous send, retain the signed intent and require a finalized observation.
+fn commit_pool_transaction(
+    st: &mut DaemonState,
+    snapshot: MirrorSnapshot,
+    kind: &str,
+    prepared: Option<(Vec<u8>, String, DepositLifetime)>,
+) -> Result<Option<String>, (u16, Value)> {
+    let dir = st.state_dir.clone();
+    let (tx_sig, saved) = if let Some((wire, sig, lifetime)) = prepared {
         st.record_tx(&sig, kind);
         let candidate = match journal_deposit(st, &snapshot.ledger, lifetime) {
             Ok(bytes) => bytes,
@@ -6215,7 +6303,7 @@ fn commit_wibe_deposit(
             return Err(response);
         }
     }
-    Ok((tx_sig, root))
+    Ok(tx_sig)
 }
 
 /// `POST /v1/wibe/deposit`: pre-onboarding shielded `DRGPOOL5` escrow locked to a `DRGWIBE1`
@@ -6305,7 +6393,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
             if let Some(memo) = &attached_rabe1 {
                 memo.store(&mut st.ledger);
             }
-            let (tx_sig, pool_root) = match commit_wibe_deposit(
+            let (tx_sig, pool_root) = match commit_deposit(
                 &mut st, snapshot, note, asset_key, &asset, "wibe_graduated_drgdisc2",
             ) {
                 Ok(v) => v,
@@ -6397,7 +6485,7 @@ fn handle_wibe_deposit(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, V
     if let Some(memo) = &attached_rabe1 {
         memo.store(&mut st.ledger);
     }
-    let (tx_sig, pool_root) = match commit_wibe_deposit(
+    let (tx_sig, pool_root) = match commit_deposit(
         &mut st, snapshot, escrow_note, asset_key, &asset, "wibe_escrow_deposit",
     ) {
         Ok(v) => v,
@@ -6800,10 +6888,10 @@ fn handle_wibe_claim(state: &Arc<Mutex<DaemonState>>, body: &Value) -> (u16, Val
                 Err(e) => return (409, json!({"error": format!("graduation rejected: {e:?}")})),
             };
 
-            // When `submit_wibe_onchain` is true, confirm the actual Layerless Spine transition
+            // When `submit_deposits_onchain` is true, confirm the actual Layerless Spine transition
             // BEFORE modifying the local mirror (`#4`)!
             let mut onchain_tx_sig: Option<String> = None;
-            if st.submit_wibe_onchain {
+            if st.submit_deposits_onchain {
                 let post_agent = keccak256_parts(&[
                     b"DRGPOOL5/WIBE-SWEEP/v1",
                     &stmt.cm_out0,
@@ -7588,6 +7676,15 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
             return;
         }
     }
+    if matches!((method, path), ("GET", "/v1/status" | "/v1/sync")
+        | ("POST", "/v1/devnet/faucet" | "/v1/intent/swap" | "/v1/relay/joinsplit"
+            | "/v1/wibe/deposit" | "/v1/wibe/claim" | "/v1/fiat/escrow" | "/v1/onion/submit"))
+    {
+        if let Err(e) = native_history::refresh(&mut state.lock().unwrap()) {
+            write_http_json(&mut stream, 503, &allowed_origin, &json!({"error": format!("pool synchronization: {e}")}));
+            return;
+        }
+    }
     let (status, resp) = match (method, path) {
         ("GET", "/health") => (200, json!({"ok": true, "network": "solana-devnet"})),
         ("GET", "/v1/status") => handle_status(&state),
@@ -7643,7 +7740,7 @@ fn handle_connection(mut stream: TcpStream, state: Arc<Mutex<DaemonState>>) {
         _ => (404, json!({"error": format!("unknown route {method} {path}")})),
     };
     if status >= 400 {
-        eprintln!("[dreggfi-devnetd] HTTP {status} {method} {path}: {resp}");
+        eprintln!("[dreggfi-devnetd] HTTP {status} {method}");
     }
     write_http_json(&mut stream, status, &allowed_origin, &resp);
 }
@@ -7829,10 +7926,11 @@ fn cmd_serve(
     }
     // Fail closed if `ledger.json` exists and is corrupt/unreadable (`#11`)!
     let mut ledger = load_persisted_ledger_strict(state_dir)?;
-    let pool5_addr = &cfg.pool5_pda;
+    let pool5_addr = cfg.pool5_pda.clone();
     let onchain_pool = load_checked_pool(&rpc, &cfg)?;
     let ps = Pool5State::load(onchain_pool.as_slice())
         .ok_or_else(|| "fail-closed: on-chain DRGPOOL5 account failed Pool5State::load invariants".to_string())?;
+    pool_deployment::check_configured_keys(&mut cfg, &ps, rpc.rpc_url())?;
     reconcile_pending_deposit(state_dir, &cfg, &relayer, &mut ledger, &ps, |sig, lifetime| {
         let status = rpc_raw_call(&cfg.rpc_url, "getSignatureStatuses", json!([[sig], {"searchTransactionHistory": true}]))?;
         let (slot, result) = if status.pointer("/value/0") == Some(&Value::Null) {
@@ -7853,6 +7951,10 @@ fn cmd_serve(
         Ok(result)
     })?;
     require_reconciled(state_dir)?;
+    if let Some(recovered) = native_history::recover(&cfg, rpc.rpc_url(), &ledger, &ps)? {
+        write_ledger_atomic(state_dir, &recovered)?;
+        ledger = recovered;
+    }
     let mut onion_ingress = OnionBlindRelayerIngress::new(777);
     let rebuilt = rebuild_state_from_ledger(&cfg, &ledger, &mut onion_ingress)?;
     check_pool5_mirror_parity(&ps, &rebuilt.tree)?;
@@ -7915,7 +8017,7 @@ fn cmd_serve(
         fiat_replay_guard,
         receipt_pickup_cache: BTreeMap::new(),
         faucet_rate_log: BTreeMap::new(),
-        submit_wibe_onchain: true,
+        submit_deposits_onchain: true,
         probe_l1_nullifiers_onchain: true,
     }));
 
@@ -8373,6 +8475,7 @@ fn main() {
                 upload_vks,
             )
         }
+        "import-pool" => pool_deployment::import_pool(&args),
         "upload-vks" => {
             let state_dir = PathBuf::from(
                 flag_val(&args, "--state-dir").unwrap_or_else(|| "/tank/dreggfi/devnet".to_string()),
@@ -8382,11 +8485,21 @@ fn main() {
                     .unwrap_or_else(|| "/tank/dreggfi/devnet/relayer.json".to_string()),
             );
             let only = flag_val(&args, "--only");
-            cmd_upload_vks(&state_dir, &relayer, only.as_deref())
+            cmd_upload_vks(&state_dir, &relayer, only.as_deref(), args.iter().any(|arg| arg == "--dry-run"))
         }
         "serve" => {
             let bind = flag_val(&args, "--bind").unwrap_or_else(|| DEFAULT_BIND.to_string());
-            let rpc = flag_val(&args, "--rpc-url");
+            let rpc = if args.iter().any(|arg| arg == "--helius") {
+                match helius_endpoint() {
+                    Ok(value) => Some(value),
+                    Err(e) => {
+                        eprintln!("ERROR: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            } else {
+                flag_val(&args, "--rpc-url")
+            };
             let state_dir = PathBuf::from(
                 flag_val(&args, "--state-dir").unwrap_or_else(|| "/tank/dreggfi/devnet".to_string()),
             );
@@ -8404,8 +8517,9 @@ fn main() {
             eprintln!(
                 "Usage:\n  \
                  dreggfi-devnetd init-devnet --dreggfi-program <ID> --dsig-verifier-program <ID> --col-dispute-program <ID> [--rpc-url ...] [--state-dir ...] [--relayer-keypair ...] [--deployer-keypair ...] [--skip-vk-upload]\n  \
-                 dreggfi-devnetd upload-vks [--state-dir ...] [--relayer-keypair ...] [--only ...]\n  \
-                 dreggfi-devnetd serve [--bind 127.0.0.1:47920] [--state-dir ...] [--relayer-keypair ...] [--rpc-url ...]\n  \
+                 dreggfi-devnetd import-pool --from-dir OLD --state-dir NEW --pool-id HEX [--helius] [--dreggfi-program ID] [--dsig-verifier-program ID] [--apply --relayer-keypair PATH]\n  \
+                 dreggfi-devnetd upload-vks [--state-dir ...] [--relayer-keypair ...] [--only coreceipt|joinsplit|spend|payword] [--dry-run]\n  \
+                 dreggfi-devnetd serve [--bind 127.0.0.1:47920] [--state-dir ...] [--relayer-keypair ...] [--rpc-url ... | --helius]\n  \
                  dreggfi-devnetd smoke [--api http://127.0.0.1:47920]"
             );
             match cmd {
@@ -8441,7 +8555,7 @@ mod tests {
         NoteDiscoveryEnvelope,
     };
 
-    fn test_daemon_state() -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
+    pub(super) fn test_daemon_state() -> (tempfile::TempDir, Arc<Mutex<DaemonState>>) {
         let dir = tempfile::tempdir().unwrap();
         let relayer = Keypair::new();
         let program_id = Keypair::new().pubkey();
@@ -8478,6 +8592,7 @@ mod tests {
             coreceipt_fill_vk_pda: None,
             joinsplit_vk_pda: None,
             spend_vk_pda: None,
+            payword_vk_pda: None,
             wsol: AssetConfig {
                 mint: wsol_mint.to_string(),
                 decimals: 9,
@@ -8544,10 +8659,69 @@ mod tests {
             fiat_replay_guard: PqTlsnFiatSessionReplayGuard::new(),
             receipt_pickup_cache: BTreeMap::new(),
             faucet_rate_log: BTreeMap::new(),
-            submit_wibe_onchain: false,
+            submit_deposits_onchain: false,
             probe_l1_nullifiers_onchain: false,
         }));
         (dir, state)
+    }
+
+    #[test]
+    fn fresh_pool_faucet_requires_encrypted_recovery_and_scope() {
+        let (dir, state) = test_daemon_state();
+        let vault = WasmPool5Vault::open([41; 32], None).unwrap();
+        let desc = vault.descriptor();
+        let scope = hex_decode_fixed::<32>(&state.lock().unwrap().cfg.pool_scope_hex).unwrap();
+        let mut body = json!({"ownerRoot5": hex_encode(&desc.owner_root), "amount": "25", "asset": "usdc"});
+        assert_eq!(handle_faucet(&state, &body).0, 400);
+        body["receive_descriptor"] = json!(BASE64.encode(desc.encode()));
+        body["pool_scope"] = json!(hex_encode(&[22; 32]));
+        assert_eq!(handle_faucet(&state, &body).0, 400);
+        body["pool_scope"] = json!(hex_encode(&scope));
+        let (status, reply) = handle_faucet(&state, &body);
+        assert_eq!(status, 200, "{reply}");
+        let ledger = load_persisted_ledger_strict(dir.path()).unwrap();
+        assert_eq!(ledger.leaves.len(), 1);
+        let memo = BASE64.decode(&ledger.drgdisc2_memos_b64[0]).unwrap();
+        assert!(vault.scan_pool5_discovery_memos(&[22; 32], &[&memo]).is_empty());
+        let notes = vault.scan_pool5_discovery_memos(&scope, &[&memo]);
+        assert_eq!(notes[0].note.amount, 25);
+        assert_eq!(notes[0].leaf_idx, 0);
+        assert_eq!(hex_encode(&notes[0].commitment), ledger.leaves[0].note_cm_hex);
+    }
+
+    #[test]
+    fn fresh_pool_atomic_swap_projects_every_nonzero_funding_commitment() {
+        let mut tree = SparsePool5Tree::new(POOL_DEPTH).unwrap();
+        let mut chain = onchain_pool5_stand_in();
+        for i in 1..6 {
+            tree.insert([i; 32]).unwrap();
+            chain.insert_leaf([i; 32]).unwrap();
+        }
+        let program = Address::new_from_array([1; 32]);
+        let relayer = Address::new_from_array([2; 32]);
+        let pool_id = [3; 32];
+        let owner = [4; 32];
+        let mint = [5; 32];
+        let change = DrgPool5Note::standard(mint, 8, owner, [66; 24]);
+        let mut stmt = Pool5SpendPublic {
+            pool_root: tree.root(), pool_scope: [6; 32], nf0: [7; 32], nf1: [8; 32],
+            cm_out: [[9; 32], change.commitment(), [10; 32]], pub_asset: [0; 32], pub_out: 0,
+            binding: pool5_spend_binding(program.as_array(), &pool_id, relayer.as_array(), &[0; 32], 0, &[0; 32]),
+        };
+        let (idx, path, root) = project_order(&tree, &stmt.cm_out).unwrap();
+        assert_eq!(idx, tree.len());
+        assert_eq!(path.len(), POOL_DEPTH);
+        for cm in stmt.cm_out { chain.insert_leaf(cm).unwrap(); }
+        assert_eq!(root, chain.current_root());
+        assert_ne!(root, tree.root());
+        let body = json!({"change_note": BASE64.encode(change.preimage())});
+        assert_eq!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).unwrap(), change);
+        assert!(swap_change(&body, &stmt, [11; 32], mint, &program, &pool_id, &relayer).is_err());
+        stmt.cm_out[1][0] ^= 1;
+        assert!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).is_err());
+        stmt.cm_out[1][0] ^= 1;
+        stmt.binding[0] ^= 1;
+        assert!(swap_change(&body, &stmt, owner, mint, &program, &pool_id, &relayer).is_err());
     }
 
     #[test]
@@ -10255,7 +10429,7 @@ mod tests {
 
     /// Stand-in for the on-chain `DRGPOOL5` account: a real `Pool5State` that only ever sees the
     /// inserts `DRGPOOL5` itself performs (deposits, `EXECUTE_POOL5_JOINSPLIT` outputs).
-    fn onchain_pool5_stand_in() -> Pool5State<Box<[u8]>> {
+    pub(super) fn onchain_pool5_stand_in() -> Pool5State<Box<[u8]>> {
         use dreggference_wire::anon_pool::ZK_RECEIPT_TIER_STANDARD128;
         use dreggference_wire::pool5::Pool5Params;
         Pool5State::new_boxed(&Pool5Params {
@@ -10878,6 +11052,23 @@ mod tests {
                 let (s, p) = prove_poi_micro_voleith(&w, MicroVoleithProfile::Qrom128).unwrap();
                 poi_proof_json(&s, &p)
             });
+            if i == 0 {
+                let mut direct = witness.clone();
+                direct.relayer_terms.recipient = direct.relayer_terms.relayer;
+                let (public, _, sbf) = dreggference_wire::pool5_joinsplit::prove_pool5_joinsplit_sbf(
+                    &direct, Pool5JoinSplitForm::Flat, SolanaSecurityTier::Standard128, &[0x61; 32],
+                ).unwrap();
+                let body = json!({
+                    "joinsplit": joinsplit_json(&public, &sbf),
+                    "recipient": hex_encode(&direct.relayer_terms.recipient),
+                    "memo_hash": hex_encode(&memo_hash), "poi_mode": "Both", "association_proofs": proofs,
+                });
+                let request = parse_joinsplit_request(&body).unwrap();
+                let mut ctx = joinsplit_context(&st, &request, JoinSplitSettlement::DirectL1).unwrap();
+                verify_joinsplit_request(&ctx, &request, &body).unwrap();
+                ctx.settlement = JoinSplitSettlement::LayerlessSpine;
+                assert!(verify_joinsplit_request(&ctx, &request, &body).is_err());
+            }
             json!({
                 "joinsplit": joinsplit_json(&stmt, &proof),
                 "output_tree": "layerless_spine",

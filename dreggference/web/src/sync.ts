@@ -339,6 +339,7 @@ export type SendPlacement = { tree: LeafTree; firstIndex: bigint };
 export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTree, depth: number, sync: TreeSync,
                                returns?: Map<string, SendPlacement>) {
   const found = await vault.scan(scope, sync.envelopes);
+  const singleCount = found.length;
   for (const pair of sync.placements) {
     if (!sync.poolRoot) throw new Error("JoinSplit discovery requires the tree root.");
     const opened = await vault.scanJoinSplitMemos(scope, tree, sync.poolRoot, depth, pair);
@@ -347,7 +348,7 @@ export async function scanTree(vault: VaultWasm, scope: Uint8Array, tree: LeafTr
     }
     found.push(...opened);
   }
-  return found.map(note => ({ ...note, tree }));
+  return found.map((note, i) => ({ ...note, tree, single: i < singleCount }));
 }
 
 /** Retain one page plus owned witnesses. Pairs include both paths, but
@@ -411,6 +412,19 @@ export async function scanSyncPages(
   if (replayBefore) {
     await collectPages(load, async (page, cursor) => prune(page, cursor, true),
       { into: sync, before: replayBefore });
+  }
+  // Anyone can seal an envelope to a public descriptor. Check its actual
+  // position after the last witness page, before it can affect a balance.
+  // Paired deliveries already verified both paths inside the vault.
+  for (const note of found) {
+    if (!note.single || note.amount === 0n || note.appTag.some(Boolean)) continue;
+    const tree = note.tree === "pool5_l1" ? sync : sync.spine;
+    const path = tree?.paths.get(String(note.leafIndex));
+    const scope = sync.poolScope ?? defaults.poolScope;
+    if (!scope || !path || !tree?.poolRoot || tree.leafCount === undefined || note.leafIndex >= BigInt(tree.leafCount)) {
+      throw new Error("A deposit is missing its position in this snapshot.");
+    }
+    await vault.openDeposit(scope, tree.poolRoot, sync.poolDepth ?? defaults.poolDepth, note.leafIndex, note.preimage, path);
   }
   return { sync, found, envelopeCount, sendPlacements };
 }

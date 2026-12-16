@@ -1,3 +1,4 @@
+import { deployment } from "./pool5-fixture.mjs";
 // Run in web/ with Playwright and Chrome. Mock the local daemon, use the real vault.
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -19,7 +20,7 @@ const fixtureOwner = [...randomBytes(32)];
 const cacheDir = mkdtempSync(join(tmpdir(), "dregg-send-test-"));
 const server = await createServer({
   cacheDir,
-  server: { host: "127.0.0.1", port: 0, strictPort: false },
+  server: { host: "127.0.0.1", port: 0, strictPort: false, hmr: false },
   plugins: [{
     name: "test-reopen-same-demo-wallet",
     enforce: "pre",
@@ -48,7 +49,7 @@ try {
     await page.route("**/v1/**", route => {
       const req = route.request();
       requests.push([req.method(), new URL(req.url()).pathname + new URL(req.url()).search]);
-      return route.fulfill(online ? { json: { network: "devnet", current_slot: String(slot), assets: { wsol: "01".repeat(32), usdc: "03".repeat(32) }, min_security_tier: "Everyday80", pool_scope: "02".repeat(32), pool_depth: 12, ...(req.url().includes("/v1/sync?") ? snapshot : {}) } }
+      return route.fulfill(online ? { json: { ...deployment, current_slot: String(slot), assets: { wsol: "01".repeat(32), usdc: "03".repeat(32) }, min_security_tier: "Everyday80", ...(req.url().includes("/v1/sync?") ? snapshot : {}) } }
         : { status: 503, json: { error: "Unavailable" } });
     });
     return page;
@@ -70,10 +71,10 @@ try {
   assert.equal(await page.textContent("#spend-tier"), "Everyday80");
   // Seal 13 real pairs to this unlocked wallet's public address. Only the
   // second slot belongs to it. Reconstruct the relay tree independently.
-  const pairs = await page.evaluate(async () => {
+  const pairs = await page.evaluate(async scope => {
     const { VaultWasm, descriptorFromBytes, makeStandardNote } = await import("/src/vault.ts");
     const { sealTransfer } = await import("/src/sync.ts");
-    const { base64ToBytes, bytesToHex, concatBytes, packFields, textBytes, u32le } = await import("/src/encoding.ts");
+    const { base64ToBytes, hexToBytes, bytesToHex, concatBytes, packFields, textBytes, u32le } = await import("/src/encoding.ts");
     const vault = await VaultWasm.load({ threads: 1 });
     const word = n => new Uint8Array(32).fill(n);
     const owner = descriptorFromBytes(base64ToBytes(document.querySelector("#receiving-address").textContent.split(":")[1]));
@@ -81,7 +82,7 @@ try {
     const pairs = [];
     for (let i = 0; i < 13; i++) {
       const notes = [makeStandardNote(word(1), 10n, other.ownerRoot), makeStandardNote(word(1), BigInt(13 + i), owner.ownerRoot)];
-      const pair = await sealTransfer(vault, word(2), [other, owner], notes, "pool5_l1");
+      const pair = await sealTransfer(vault, hexToBytes(scope), [other, owner], notes, "pool5_l1");
       const commitments = [];
       for (const note of notes) commitments.push(bytesToHex(await vault.noteCommitment(note)));
       pairs.push({ commitments, memos: pair.relayFields.drgdisc3_memos,
@@ -89,7 +90,7 @@ try {
     }
     await vault.clear();
     return pairs;
-  });
+  }, deployment.pool_scope);
   const node = children => Buffer.from(turboshake256(Buffer.concat([
     Buffer.from("DRGPQN1"), ...children.map(c => Buffer.from(c, "hex")),
   ]), { D: 31, dkLen: 32 })).toString("hex");

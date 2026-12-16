@@ -1,3 +1,4 @@
+import { d2 } from "./pool5-fixture.mjs";
 // Isolated test tab and daemon. Exercise the real memo sealing / opening paths.
 // No network POST. Synthetic funding and stub proofs only reach a lost reply.
 import { turboshake256 } from "@noble/hashes/sha3-addons.js";
@@ -38,11 +39,11 @@ try {
   const errors = [], calls = [];
   const word = n => n.repeat(32);
   const status = {
-    network: "devnet", current_slot: "850", assets: { wsol: word("01"), usdc: word("03") },
-    min_security_tier: "Everyday80", pool_scope: word("02"), pool_depth: 2, pool_root: word("04"),
+    ...d2, current_slot: "850", assets: { wsol: word("01"), usdc: word("03") },
+    min_security_tier: "Everyday80", pool_root: word("04"),
     clean_assoc_root: word("05"), bad_gap_root: word("06"), relayer_pubkey: word("07"),
   };
-  let snapshot = { paths: { 0: [] }, association_witnesses: [{
+  let snapshot = { leaf_count: 1, paths: { 0: [] }, association_witnesses: [{
     deposit_leaf_idx: 0, assoc_leaf_idx: 0, clean_path: [], gap_path: [], bad_gap_lo: 0, bad_gap_hi: 2, gap_slot_idx: 0,
   }] };
   let offline = false;
@@ -74,6 +75,7 @@ try {
     const { keccak_256 } = await import("/node_modules/@noble/hashes/sha3.js");
     const assetId = new Uint8Array(32).fill(1), amount = 100000000n;
     const preimage = makeStandardNote(assetId, amount, hexToBytes(document.querySelector("#owner-root").textContent));
+    VaultWasm.prototype.openDeposit = async () => {}; // synthetic funding only
     VaultWasm.prototype.scan = async () => [{
       assetId, amount, preimage, leafIndex: 0n, appTag: new Uint8Array(32),
       commitment: new Uint8Array(32), nullifier: new Uint8Array(32),
@@ -82,7 +84,7 @@ try {
       window.inputs = bytesToHex(concatBytes(textBytes("DRGJS5/MEMO/v1"), u32le(2), packFields(request.memos)));
       window.outputs = await Promise.all(request.outNotes.map(async note => bytesToHex(await this.noteCommitment(note))));
       return { tier: request.tier, statement: {}, memoHash: keccak_256(hexToBytes(window.inputs)),
-        vkDigest: new Uint8Array(32), statementsRoot: new Uint8Array(32), proofBytes: new Uint8Array(1) };
+        vkDigest: hexToBytes((await this.pool5Keys(request.depth)).direct), statementsRoot: new Uint8Array(32), proofBytes: new Uint8Array(1) };
     };
     VaultWasm.prototype.provePoi = async () => [];
     window.count = 0;
@@ -121,7 +123,7 @@ try {
   assert.equal(await page.textContent("#restore-send"), "");
   // A different wallet or pool must not redisplay either saved operation.
   for (const other of [true, false]) {
-    status.pool_scope = word(other ? "02" : "08");
+    status.pool_scope = other ? d2.pool_scope : word("08");
     await page.reload();
     if (other) await page.evaluate(() => { location.hash = "other"; });
     else await page.evaluate(() => { location.hash = ""; });
@@ -130,7 +132,7 @@ try {
     assert.equal(await page.textContent("#saved-order-id"), "");
     assert.deepEqual(await storage(), records);
   }
-  status.pool_scope = word("02");
+  status.pool_scope = d2.pool_scope;
   offline = true;
   await page.reload();
   await open();

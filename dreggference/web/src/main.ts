@@ -1,7 +1,8 @@
 import { freshAuctionSlot, SWAP_UNCERTAIN } from "./swap-review";
+import { deployment, fundingBinding, routeKey, type PoolKeys, type Route } from "./pool5-deployment";
 import { OperationRecovery } from "./operation-recovery";
 import { normalizeContactName, SessionContacts } from "./contacts";
-import { swapOutcome, refreshAfterReceipt, describeSend, relayFailure } from "./settlement";
+import { swapOutcome, describeSend, relayFailure } from "./settlement";
 import { recoveredSends, type RecoveredSend } from "./recovered-sends";
 import { watchInference } from "./payword";
 import {
@@ -69,6 +70,7 @@ interface ResultContent {
   signature?: string;
   output?: string;
   error?: boolean;
+  pending?: boolean;
 }
 
 function showResult(id: string, content: ResultContent): void {
@@ -76,7 +78,7 @@ function showResult(id: string, content: ResultContent): void {
   const fragment = document.createDocumentFragment();
   const title = document.createElement("div");
   title.className = "result-title";
-  title.textContent = `${content.error ? "×" : "✓"} ${content.title}`;
+  title.textContent = `${content.error ? "×" : content.pending ? "…" : "✓"} ${content.title}`;
   fragment.append(title);
   if (content.fields?.length) {
     const list = document.createElement("dl");
@@ -105,7 +107,7 @@ function showResult(id: string, content: ResultContent): void {
     fragment.append(output);
   }
   container.classList.toggle("error", content.error === true);
-  container.classList.toggle("success", content.error !== true);
+  container.classList.toggle("success", !content.pending && !content.error);
   container.replaceChildren(fragment);
   container.hidden = false;
 }
@@ -128,6 +130,43 @@ modulePromise.then((loaded) => {
 });
 
 let network: NetworkInfo | undefined;
+let keys: PoolKeys | undefined;
+const keysByDepth = new Map<number, Promise<PoolKeys>>();
+let online = false;
+function renderRoutes(): void {
+  const usable = (route: Route) => !!(online && network && keys && routeKey(network.raw, keys, route));
+  const direct = usable("direct_l1"), spine = usable("layerless_spine"), swap = usable("atomic_flash_swap");
+  input("settlement-direct").disabled = !direct;
+  input("settlement-layerless").disabled = !spine;
+  setText("direct-route-status", direct ? "Both notes settle in the Devnet pool." : "The relay has no matching Pool5 registration.");
+  setText("spine-route-status", spine ? "Outputs stay on the Spine. Only Spine sends can spend them." : "No matching Spine key available.");
+  setText("swap-route-status", swap ? "This order uses Pool5 notes. The relay pays the network fee." : "Atomic swaps are unavailable on this relay.");
+  for (const [id, available] of [["faucet-submit", direct || spine], ["send-submit", input("settlement-direct").checked ? direct : spine], ["swap-submit", swap]] as const) {
+    const action = button(id);
+    action.disabled = !available || action.classList.contains("is-busy");
+  }
+  byId("next-swap").hidden = !swap;
+}
+
+function requireRoute(mode: Route) {
+  const expected = online && network && keys && routeKey(network.raw, keys, mode);
+  if (!expected) throw new Error("No matching verification key for this route. Scan again to update relay status.");
+  return expected;
+}
+
+// A relay can be upgraded while an unlocked tab is proving. Refuse to send
+// under changed deployment, registration, relayer or minimum tier.
+async function confirmRoute(mode: Route, scope: Uint8Array, digest: Uint8Array) {
+  const current = readNetworkStatus(await api.status());
+  const expected = requireRoute(mode);
+  if (!network || !keys || !current.relayer || !network.relayer ||
+      deployment(current.raw).scope !== bytesToHex(scope) ||
+      current.poolDepth !== network.poolDepth || current.raw.min_security_tier !== network.raw.min_security_tier ||
+      bytesToHex(network.relayer) !== bytesToHex(current.relayer) ||
+      routeKey(current.raw, keys, mode) !== expected || bytesToHex(digest) !== expected) {
+    throw new Error("The pool or proof route changed. Scan again before submitting.");
+  }
+}
 let syncState: SyncInfo | undefined;
 let vault: VaultWasm | undefined;
 let descriptor: WalletDescriptor | undefined;
@@ -156,6 +195,14 @@ function renderTier(): void {
 function renderNetwork(): void {
   if (!network) return;
   renderTier();
+  renderRoutes();
+  const pool = objectString(network.raw, "pool5_pda");
+  if (pool) {
+    const poolLink = byId<HTMLAnchorElement>("pool-link");
+    poolLink.href = `https://explorer.solana.com/address/${encodeURIComponent(pool)}?cluster=devnet`;
+    poolLink.title = pool;
+    poolLink.textContent = `${pool.slice(0, 9)}…${pool.slice(-7)} ↗`;
+  }
   setText("hero-pool-root", network.poolRoot ? shortHash(network.poolRoot) : "Not initialized");
   byId("hero-pool-root").setAttribute("title", network.poolRoot ? bytesToHex(network.poolRoot) : "");
   setText("hero-leaf-count", network.leafCount.toLocaleString());
@@ -202,16 +249,38 @@ function renderRecentTransactions(): void {
   container.replaceChildren(fragment);
 }
 
+let statusGeneration = 0;
 async function refreshStatus(showError = false): Promise<boolean> {
+  const generation = ++statusGeneration;
   try {
     const status = readNetworkStatus(await api.status());
     walletProofTier(status.raw.min_security_tier, false);
+    deployment(status.raw);
+    if (!keysByDepth.has(status.poolDepth)) {
+      keysByDepth.set(status.poolDepth, modulePromise.then(v => v.pool5Keys(status.poolDepth)));
+    }
+    const localKeys = await keysByDepth.get(status.poolDepth)!;
+    if (generation !== statusGeneration) return false;
+    if (network && (network.raw.pool_scope !== status.raw.pool_scope || network.poolDepth !== status.poolDepth)) {
+      notes.clear();
+      spentNullifiers.clear();
+      syncState = undefined;
+      replaceDeliveries([]);
+      byId("faucet-next").hidden = true;
+      for (const id of ["faucet-result", "swap-result", "send-result"]) byId(id).hidden = true;
+      toast("The Devnet pool changed. Reading its notes now.", true);
+    }
+    keys = localKeys;
     network = status;
+    online = true;
     updateNetworkPresence(true);
     renderNetwork();
     cipherclerk.emit("status", { network: network.network, leafCount: network.leafCount });
     return true;
   } catch (error) {
+    if (generation !== statusGeneration) return false;
+    online = false;
+    renderRoutes();
     updateNetworkPresence(false);
     if (showError) toast(errorMessage(error), true);
     return false;
@@ -259,7 +328,7 @@ function renderBalances(): void {
   }
   const sellKey = select("swap-sell-asset").value as AssetKey;
   const asset = network?.assets[sellKey];
-  const total = asset ? availableNotes(asset).reduce((sum, note) => sum + note.amount, 0n) : 0n;
+  const total = asset ? availableNotes(asset, ["pool5_l1"]).reduce((sum, note) => sum + note.amount, 0n) : 0n;
   setText("swap-sell-available", asset && syncState ? `Available ${formatUnits(total, asset.decimals)} ${asset.symbol}` : "Available —");
 }
 
@@ -348,14 +417,17 @@ async function syncNotes(): Promise<void> {
   const syncButton = button("refresh-sync");
   setBusy(syncButton, true);
   try {
-    if (!network) await refreshStatus();
+    const connected = await refreshStatus();
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
     renderRecovery();
-    if (!network) throw new Error("Connect to the daemon before scanning notes.");
+    if (!network || !connected) throw new Error("Connect to the Devnet relay before scanning notes.");
     const started = performance.now();
     const { sync: next, found, envelopeCount, sendPlacements } = await scanSyncPages(activeVault, async cursor => {
       const page = await api.sync(cursor);
       if (descriptor !== activeDescriptor || scan !== latestScan) throw new Error("Wallet changed during sync.");
+      if (page.pool_scope !== network?.raw.pool_scope || page.pool_depth !== network?.poolDepth) {
+        throw new Error("Pool changed during scan. Scan again before spending.");
+      }
       return page;
     }, network);
     if (descriptor !== activeDescriptor || scan !== latestScan) return;
@@ -514,6 +586,9 @@ function lockWallet(): void {
   setText("scan-status-text", "No scan performed this session");
   byId("scan-status").querySelector(".status-dot")?.classList.remove("online");
   renderBalances();
+  byId("faucet-next").hidden = true;
+  byId("faucet-result").replaceChildren();
+  byId("faucet-result").hidden = true;
   byId("swap-result").replaceChildren();
   byId("swap-result").hidden = true;
   if (closing) toast("Wallet locked. Clearing custody…");
@@ -570,29 +645,55 @@ function selectInputs(asset: AssetInfo, required: bigint, trees: readonly LeafTr
 async function faucet(event: SubmitEvent): Promise<void> {
   event.preventDefault();
   const submit = button("faucet-submit");
+  if (submit.disabled) return;
   setBusy(submit, true);
+  const session = descriptor;
+  let signature: string | undefined;
+  let submitted = false;
+  byId("faucet-next").hidden = true;
   try {
     const { descriptor: activeDescriptor } = requireVault();
     const key = select("faucet-asset").value as AssetKey;
     const asset = requireAsset(key);
     const amount = parseDecimal(input("faucet-amount").value, asset.decimals, "Faucet amount");
-    const response = await api.faucet(bytesToHex(activeDescriptor.ownerRoot), key, amount.toString());
-    const signature = responseSignature(response);
+    const { scope } = requirePool();
+    showResult("faucet-result", { title: "Requesting a shielded Devnet deposit", pending: true });
+    submitted = true;
+    const response = await api.faucet(bytesToHex(activeDescriptor.ownerRoot), bytesToBase64(activeDescriptor.raw),
+      bytesToHex(scope), key, amount.toString());
+    if (session !== descriptor) return;
+    signature = responseSignature(response);
+    const leaf = objectString(response, "leaf_index");
+    const cm = objectString(response, "note_cm");
+    if (response.pool_scope !== bytesToHex(scope) || !signature || !leaf || !/^\d+$/.test(leaf) || !cm || !/^[0-9a-f]{64}$/.test(cm)) {
+      throw new Error("Incomplete deposit receipt. Scan before requesting more funds.");
+    }
+    showResult("faucet-result", { title: "Checking your encrypted delivery and Merkle path", pending: true, signature });
+    await syncNotes();
+    if (session !== descriptor) return;
+    const note = notes.get(`pool5_l1:${leaf}:${cm}`);
+    if (!syncState?.poolRoot || !syncState.poolScope || bytesToHex(scope) !== bytesToHex(syncState.poolScope) ||
+        !note || note.amount !== amount || bytesToHex(note.assetId) !== bytesToHex(asset.id) ||
+        spentNullifiers.has(bytesToHex(note.nullifier))) {
+      throw new Error("The matching deposit is missing from this scan. Save the signature and scan again.");
+    }
     showResult("faucet-result", {
-      title: `${asset.symbol} faucet & shield submitted`,
-      fields: [
-        ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
-        ["Leaf index", objectString(response, "leaf_index", "leaf_idx") ?? "Returned by next sync"],
-        ["Pool root", objectString(response, "pool_root", "current_pool_root") ?? "Returned by next sync"],
-      ],
+      title: `${formatUnits(amount, asset.decimals)} ${asset.symbol} found in your wallet`,
+      fields: [["Pool5 leaf", leaf], ["Delivery", "Decrypted and checked against the relay’s pool root"]],
+      signature,
+    });
+    byId("faucet-next").hidden = false;
+    select("send-asset").value = key;
+    if (amount < 10n ** BigInt(asset.decimals)) input("send-amount").value = formatUnits(amount, asset.decimals);
+  } catch (error) {
+    if (session !== descriptor) return;
+    showResult("faucet-result", {
+      ...relayFailure(error, submitted ? "Deposit unconfirmed · scan before retrying" : "Faucet request failed"),
       ...(signature ? { signature } : {}),
     });
-    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
-      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
-  } catch (error) {
-    showResult("faucet-result", relayFailure(error, "Faucet request failed"));
   } finally {
     setBusy(submit, false);
+    renderRoutes();
   }
 }
 
@@ -602,8 +703,9 @@ async function swap(event: SubmitEvent): Promise<void> {
   if (submit.disabled) return;
   const session = descriptor;
   let orderId: string | undefined;
+  let signature: string | undefined;
   setBusy(submit, true);
-  showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof…" });
+  showResult("swap-result", { title: "Building and self-verifying the CoReceipt proof", pending: true });
   let submitted = false;
   let fillSecret: Uint8Array | undefined;
   await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
@@ -622,18 +724,18 @@ async function swap(event: SubmitEvent): Promise<void> {
     if (sell.key === buy.key) throw new Error("Sell and buy assets must differ.");
     const totalSell = parseDecimal(input("swap-sell-amount").value, sell.decimals, "Sell amount");
     const endMinBuy = parseDecimal(input("swap-min-out").value, buy.decimals, "Final minimum buy");
-    const startMinBuy = parseDecimal(input("swap-start-out").value, buy.decimals, "Opening minimum buy");
-    if (startMinBuy < endMinBuy) throw new Error("A Dutch auction opening floor must be at least its final floor.");
-    const fee = parseDecimal(input("swap-fee").value, sell.decimals, "Relayer fee", true);
-    if (fee > 0n && !network?.relayerOwnerRoot) throw new Error("The daemon must provide relayer_owner_root for a shielded fee note.");
+    // The public fill statement includes the floor at the settlement slot.
+    // Keep it constant while the relay stages and verifies the proofs.
+    const startMinBuy = endMinBuy;
+    requireRoute("atomic_flash_swap");
+    if (!network?.relayer) throw new Error("Missing Devnet relayer.");
+    const binding = fundingBinding(deployment(network.raw), network.relayer);
     // The CoReceipt proof is checked against DRGPOOL5 roots, so only DRGPOOL5 notes can fund it.
-    const { inputs, root } = selectInputs(sell, totalSell + fee, ["pool5_l1"]);
+    const { inputs, root } = selectInputs(sell, totalSell, ["pool5_l1"]);
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
-    const durationSeconds = BigInt(input("swap-duration").value);
-    const netting = input("swap-netting").checked;
     const startSlot = await freshAuctionSlot(api, scope);
     if (descriptor !== session) return;
-    const endSlot = startSlot + durationSeconds * 5n / 2n;
+    const endSlot = startSlot;
     const termsInput = {
       sellMint: sell.id, buyMint: buy.id, totalSell, startMinBuy, endMinBuy,
       auctionStartSlot: startSlot, auctionEndSlot: endSlot, expirySlot: endSlot + 1200n,
@@ -642,13 +744,15 @@ async function swap(event: SubmitEvent): Promise<void> {
     };
     const terms = encodeCoReceiptTerms(termsInput);
     fillSecret = randomBytes(32);
-    const change = makeStandardNote(sell.id, inputTotal - totalSell - fee, activeDescriptor.ownerRoot);
-    const feeNote = makeStandardNote(sell.id, fee, network?.relayerOwnerRoot ?? activeDescriptor.ownerRoot);
+    const change = makeStandardNote(sell.id, inputTotal - totalSell, activeDescriptor.ownerRoot);
+    const feeNote = makeStandardNote(sell.id, 0n, activeDescriptor.ownerRoot);
     const orderSalt = randomBytes(24);
     const proof = await activeVault.proveCoReceipt({
       depth, tier: spendTier(), poolRoot: root, poolScope: scope, inputs, terms, fillSecret,
-      orderSalt, changeNote: change, feeNote, binding: randomBytes(32), entropy: randomBytes(32),
+      orderSalt, changeNote: change, feeNote, binding, entropy: randomBytes(32),
     });
+    if (descriptor !== session) return;
+    await confirmRoute("atomic_flash_swap", scope, proof.vkDigest);
     if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the order.");
     const request = {
@@ -664,7 +768,7 @@ async function swap(event: SubmitEvent): Promise<void> {
       },
       terms_bytes: bytesToBase64(terms), fill_secret: bytesToHex(fillSecret), order_salt: bytesToHex(orderSalt),
       coreceipt_proof: spendProofToJson(proof, depth),
-      allow_dark_cow_netting: netting,
+      change_note: bytesToBase64(change), allow_dark_cow_netting: false,
       settlement_mode: "atomic_flash_swap",
     };
     orderId = proof.statement.cm_out0;
@@ -672,43 +776,54 @@ async function swap(event: SubmitEvent): Promise<void> {
     review.begin(orderId, pending);
     renderRecovery();
     submitted = true;
+    showResult("swap-result", { title: "Waiting for the Devnet fill", pending: true, fields: [["Order ID", orderId]] });
     const response = await api.swap(request);
     if (descriptor !== session) return;
     const outcome = swapOutcome(response);
-    if (outcome.kind === "queued") {
-      if (outcome.id !== orderId) throw new Error("Relay returned a different order reference.");
-      showResult("swap-result", { title: "Order queued · awaiting a match", fields: [["Order ID", outcome.id]], output: SWAP_UNCERTAIN });
-      return;
+    signature = responseSignature(response);
+    if (response.order_id !== orderId || !signature || outcome.kind !== "filled" || outcome.route !== "atomic_flash_swap" ||
+        BigInt(outcome.sold) !== totalSell || BigInt(outcome.delivered) < endMinBuy) {
+      throw new Error("Missing or inconsistent atomic swap receipt.");
     }
-    if (outcome.kind === "unknown") throw new Error("Incomplete swap receipt.");
+    const { sold: soldAmount, delivered, route } = outcome;
+    const proceeds = objectString(response, "buy_proceeds_cm");
+    fillSecret.fill(0);
+    showResult("swap-result", { title: "Checking your proceeds", pending: true, signature });
+    await syncNotes();
+    if (session !== descriptor) return;
+    const changeAmount = inputTotal - totalSell;
+    const contains = (asset: AssetInfo, cm: string | undefined, amount: bigint) =>
+      availableNotes(asset, ["pool5_l1"]).some(n => bytesToHex(n.commitment) === cm && n.amount === amount);
+    if (!contains(buy, proceeds, BigInt(delivered)) ||
+        (changeAmount > 0n && !contains(sell, proof.statement.cm_out1, changeAmount))) {
+      throw new Error("Unable to find the matching proceeds and change. Save the transaction signature and scan again.");
+    }
     review.filled(orderId);
     renderRecovery();
-    const signature = responseSignature(response);
-    const { sold: soldAmount, delivered, route } = outcome;
     const price = Number(formatUnits(BigInt(delivered), buy.decimals)) / Number(formatUnits(BigInt(soldAmount), sell.decimals));
     showResult("swap-result", {
-      title: route === "dark_cow_netted" ? "Relay reports a netted fill" : "Relay reports an atomic swap",
+      title: "Swap proceeds found in your wallet",
       fields: [
         ["Sold", `${formatUnits(BigInt(soldAmount), sell.decimals)} ${sell.symbol}`],
         ["Buy delivered", `${formatUnits(BigInt(delivered), buy.decimals)} ${buy.symbol}`],
+        ["Change", `${formatUnits(changeAmount, sell.decimals)} ${sell.symbol}`],
         ["Execution price", `${Number.isFinite(price) ? price.toFixed(8) : "—"} ${buy.symbol} / ${sell.symbol}`],
         ["BuyProceedsNote", objectString(response, "buy_proceeds_cm") ?? "Pending scan"],
         ["Route", route],
       ],
       ...(signature ? { signature } : {}),
     });
-    fillSecret.fill(0);
-    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
-      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
+
   } catch (error) {
     if (descriptor !== session) return;
-    const failure = relayFailure(error, submitted ? "Swap outcome unknown" : "Swap was not submitted");
+    const failure = { ...relayFailure(error, submitted ? "Swap outcome unknown" : "Swap was not submitted"), ...(signature ? { signature } : {}) };
     showResult("swap-result", submitted && orderId
       ? { ...failure, fields: [["Order ID", orderId]], output: `${failure.output}\n${SWAP_UNCERTAIN}` }
       : failure);
   } finally {
     fillSecret?.fill(0);
     setBusy(submit, false);
+    renderRoutes();
   }
 }
 
@@ -810,7 +925,7 @@ async function send(event: SubmitEvent): Promise<void> {
   }
   setBusy(submit, true);
   setText("poi-status", "PROVING");
-  showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit…" });
+  showResult("send-result", { title: "Sealing memos and proving the 2×2 JoinSplit", pending: true });
   let submitted = false;
   let busSalts: [Uint8Array, Uint8Array] | undefined;
   const session = descriptor;
@@ -833,6 +948,7 @@ async function send(event: SubmitEvent): Promise<void> {
     const amount = parseDecimal(input("send-amount").value, asset.decimals, "Send amount");
     const fee = parseDecimal(input("send-fee").value, asset.decimals, "Relayer fee", true);
     const settlementMode = input('settlement-layerless').checked ? "layerless_spine" : "direct_l1";
+    requireRoute(settlementMode);
     // DRGPOOL5 only knows its own roots; the Layerless Spine can spend notes from either tree.
     const { inputs, real, tree, root } = selectInputs(
       asset, amount + fee, settlementMode === "direct_l1" ? ["pool5_l1"] : ["pool5_l1", "layerless_spine"],
@@ -840,6 +956,10 @@ async function send(event: SubmitEvent): Promise<void> {
     const inputTotal = inputs.reduce((sum, item) => sum + (item.isDummy ? 0n : readNoteAmount(item.note)), 0n);
     const { scope, depth } = requirePool();
     if (!network?.relayer) throw new Error("The daemon status must provide its relayer_pubkey.");
+    const relayer = network.relayer;
+    // The L1 instruction binds the relayer account even when withdrawal is
+    // zero. The shielded recipient remains inside the output note.
+    const publicRecipient = settlementMode === "direct_l1" ? relayer : new Uint8Array(32);
     const out0 = makeStandardNote(asset.id, amount, recipient.ownerRoot);
     const out1 = makeStandardNote(asset.id, inputTotal - amount - fee, activeDescriptor.ownerRoot);
     const { memos, relayFields } = await sealTransfer(
@@ -851,14 +971,17 @@ async function send(event: SubmitEvent): Promise<void> {
     const joinSplitStarted = performance.now();
     const proof = await activeVault.proveJoinSplit({
       depth, tier: spendTier(), poolRoot: root, poolScope: scope, assetId: asset.id, inputs, busSalts,
-      outNotes: [out0, out1], recipient: new Uint8Array(32), relayer: network.relayer,
+      settlement: settlementMode, outNotes: [out0, out1], recipient: publicRecipient, relayer,
       relayerFee: fee, publicWithdrawAmount: 0n, targetChainScope: scope, memos, entropy: randomBytes(32),
     });
     const joinSplitMs = performance.now() - joinSplitStarted;
     const poiStarted = performance.now();
     const poiDepth = syncState?.poiDepth ?? 2;
     const inputTree = treeSync(tree);
-    const { cleanAssociationRoot, badGapRoot } = tree === "pool5_l1" ? network : inputTree;
+    if (!inputTree.poolRoot || bytesToHex(inputTree.poolRoot) !== bytesToHex(root)) {
+      throw new Error("Notes changed during proving. Review your balance and try again.");
+    }
+    const { cleanAssociationRoot, badGapRoot } = inputTree;
     if (!cleanAssociationRoot || !badGapRoot) throw new Error(`The daemon must provide ${tree} clean_assoc_root and bad_gap_root.`);
     const witnesses = await Promise.all(inputs.map(async (item, index): Promise<PoiWitnessInput> => {
       const realNote = real[index];
@@ -868,7 +991,7 @@ async function send(event: SubmitEvent): Promise<void> {
       }
       return associationWitness(inputTree.associationWitnesses, realNote, false, activeBusSalts[index]!, poiDepth);
     })) as [PoiWitnessInput, PoiWitnessInput];
-    const poiMode = select("poi-mode").value as "CleanInclusion" | "BadGapExclusion" | "Both";
+    const poiMode = "Both";
     const poiProofs = await activeVault.provePoi({
       depth: poiDepth, poolScope: scope, cleanAssociationRoot,
       badGapRoot, mode: poiMode, witnesses, entropy: [randomBytes(32), randomBytes(32)],
@@ -878,7 +1001,10 @@ async function send(event: SubmitEvent): Promise<void> {
       if (poi.statement.poi_link_commit !== expected) throw new Error(`PoI link ${index} does not match the JoinSplit statement.`);
     });
     const poiMs = performance.now() - poiStarted;
-    if (poiMs >= 75) toast(`PoI verified locally, but missed the <75 ms target: ${poiMs.toFixed(1)} ms.`, true);
+    await confirmRoute(settlementMode, scope, proof.vkDigest);
+    if (!input(settlementMode === "direct_l1" ? "settlement-direct" : "settlement-layerless").checked) {
+      throw new Error("Settlement route changed. Review the destination and try again.");
+    }
     if (descriptor !== session) return;
     if (proof.tier !== spendTier()) throw new Error("Proof tier changed. Rebuild the send.");
     checkRecipient();
@@ -889,6 +1015,7 @@ async function send(event: SubmitEvent): Promise<void> {
       ...relayFields,
       association_proofs: poiProofs.map(associationProofToJson),
       poi_mode: poiMode, settlement_mode: settlementMode,
+      recipient: bytesToHex(publicRecipient), target_chain_scope: bytesToHex(scope),
       relayer_fee: fee.toString(), public_withdraw_amount: "0",
       input_tree: tree,
     };
@@ -899,15 +1026,25 @@ async function send(event: SubmitEvent): Promise<void> {
     byId<HTMLDetailsElement>("send-lookup").open = true;
     setText("send-placement", "Awaiting the relay. Save the reference before closing this tab.");
     submitted = true;
+    showResult("send-result", { title: "Waiting for Devnet settlement", pending: true, fields: [["Send reference", request.memo_hash]] });
     const response = await api.relayJoinSplit(request);
     if (descriptor !== session) return;
     const signature = responseSignature(response);
     const verified = objectBoolean(response, "poi_verified") === true;
+    showResult("send-result", { title: "Checking output placement", pending: true, ...(signature ? { signature } : {}) });
+    await syncNotes().catch(error => toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
+    if (descriptor !== session) return;
+    const placement = deliveries.find(item => item.reference === request.memo_hash);
+    const consistent = verified && signature && placement && placement.tree === relayFields.output_tree &&
+      objectString(response, "out0_leaf_index") === String(placement.firstIndex) &&
+      objectString(response, "out1_leaf_index") === String(placement.firstIndex + 1n) &&
+      response.settlement_mode === settlementMode &&
+      response.output_tree === relayFields.output_tree && /^[0-9a-f]{64}$/.test(objectString(response, "output_tree_root") ?? "");
     setText("poi-status", verified ? "VERIFIED" : "NOT VERIFIED");
     byId("poi-status").className = `badge ${verified ? "success" : "failure"}`;
     showResult("send-result", {
-      title: signature && objectString(response, "output_tree_root")
-        ? "Relay reports a private send" : "Send outcome unknown · sync before retrying",
+      title: consistent
+        ? "Both outputs found in the relay snapshot" : "Send outcome unknown · sync before retrying",
       fields: [
         ["Recipient", `${contact || "Manual"} · ${shortHash(recipient.ownerRoot)}`],
         ["Amount", `${formatUnits(amount, asset.decimals)} ${asset.symbol}`],
@@ -920,10 +1057,8 @@ async function send(event: SubmitEvent): Promise<void> {
         ["Gas paid by browser", "0 SOL"],
       ],
       ...(signature ? { signature } : {}),
-      error: !verified || !signature || !objectString(response, "output_tree_root"),
+      error: !consistent,
     });
-    await refreshAfterReceipt(refreshStatus, syncNotes, error =>
-      toast(`Receipt received. Wallet refresh failed. ${errorMessage(error)}`, true));
   } catch (error) {
     if (descriptor !== session) return;
     if (submitted) setText("send-placement", "Output placement unknown. Save the reference and check it before sending again.");
@@ -933,6 +1068,7 @@ async function send(event: SubmitEvent): Promise<void> {
   } finally {
     busSalts?.forEach((salt) => salt.fill(0));
     setBusy(submit, false);
+    renderRoutes();
   }
 }
 
@@ -996,6 +1132,8 @@ async function exportAuditKey(event: SubmitEvent): Promise<void> {
 }
 
 input("require-standard").addEventListener("change", renderTier);
+input("settlement-direct").addEventListener("change", renderRoutes);
+input("settlement-layerless").addEventListener("change", renderRoutes);
 button("create-passkey").addEventListener("click", () => void unlock("create"));
 button("unlock-passkey").addEventListener("click", () => void unlock("existing"));
 button("demo-passkey").addEventListener("click", () => void unlock("demo"));
@@ -1077,6 +1215,16 @@ byId("send-form").addEventListener("submit", (event) => void send(event));
 byId("audit-form").addEventListener("submit", (event) => void exportAuditKey(event));
 button("open-audit-export").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").showModal());
 button("close-audit").addEventListener("click", () => byId<HTMLDialogElement>("audit-dialog").close());
+for (const action of ["send", "swap"] as const) {
+  button(action + "-get-funds").addEventListener("click", () => {
+    activateTab("wallet");
+    byId("faucet-form").scrollIntoView({block: "center"});
+  });
+  button("next-" + action).addEventListener("click", () => {
+    activateTab(action);
+    byId("tab-" + action).scrollIntoView({block: "start"});
+  });
+}
 button("swap-direction").addEventListener("click", reverseSwap);
 select("swap-sell-asset").addEventListener("change", () => normalizeSwapAssets("sell"));
 select("swap-buy-asset").addEventListener("change", () => normalizeSwapAssets("buy"));
@@ -1116,6 +1264,7 @@ const cipherclerk = installCipherclerkBridge({
   lockVault: lockWallet,
 });
 // The standalone lab only serves /v1/lab/*, so wallet status errors do not belong over it.
+renderRoutes();
 void refreshStatus(!wantsLab());
 
 // Developer protocol lab: loaded only on request (#lab, #lab/roles, ?lab=1, Ctrl+Shift+L, footer trigger).

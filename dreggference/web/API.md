@@ -14,6 +14,11 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
   "dreggfi_program_id": "base58",
   "dsig_verifier_program_id": "base58",
   "pool5_pda": "base58",
+  "pool_id": "64 hex digits",
+  "direct_joinsplit_vk_digest": "64 hex digits",
+  "spine_joinsplit_vk_digest": "64 hex digits",
+  "coreceipt_funding_vk_digest": "64 hex digits",
+  "atomic_swap_available": true,
   "spine_vault_pda": "base58",
   "assets": {
     "wsol": { "mint": "base58", "asset_id": "64 hex digits", "decimals": 9 },
@@ -44,6 +49,14 @@ The daemon must remain on Solana Devnet, enable CORS for the app origin, and ret
 ```
 
 `pqtlsn_committee` is the daemon's pinned notary committee (from `config.json`, or a `(2, 3)` devnet committee whose seat seeds are `0600` keyfiles in the state directory). `cross_layer_spent_l1_nullifiers` counts `DRGPOOL5` note nullifiers spent by settlements that never reach `DRGPOOL5`.
+
+The browser derives the canonical pool address from `pool_id` and the pinned
+Devnet program. It checks the scope using Devnet genesis and compares the
+announced verification keys with its own Wasm circuits. A missing, null or
+mismatched digest disables that route. Direct JoinSplit uses the segmented
+Solana digest for oversized keys. Spine uses the flat host digest. Atomic
+swaps also require `atomic_swap_available`. The relay checks the on-chain
+registrations. These status fields are its report.
 
 `min_security_tier` is the relay floor for both Pool5 sends and swap funding.
 The demo prefers `Everyday80` and supports explicit `Standard128`. Missing
@@ -139,7 +152,13 @@ Paths must be arrays of the same 4-ary step objects used by `paths`. Both clean 
 Rate-limited Devnet-only faucet route (5 drips / 60s per recipient). Request:
 
 ```json
-{ "ownerRoot5": "64 hex digits", "asset": "usdc", "amount": "25000000" }
+{
+  "ownerRoot5": "64 hex digits",
+  "receive_descriptor": "base64 1728-byte public descriptor",
+  "pool_scope": "64 hex digits",
+  "asset": "usdc",
+  "amount": "25000000"
+}
 ```
 
 Response:
@@ -148,11 +167,17 @@ Response:
 {
   "tx_signature": "base58 signature",
   "leaf_index": "0",
+  "pool_scope": "64 hex digits",
+  "note_cm": "64 hex digits",
+  "drgdisc2_memo": "base64 envelope",
   "pool_root": "64 hex digits"
 }
 ```
 
-The app constructs `https://explorer.solana.com/tx/<signature>?cluster=devnet` locally.
+The relay requires a descriptor matching `ownerRoot5` to encrypt the delivery.
+The deposit itself is public. The browser checks the returned scope, scans
+the public feed, and checks the matching note and inclusion path against the
+relay snapshot. The app constructs `https://explorer.solana.com/tx/<signature>?cluster=devnet` locally.
 
 ## `POST /v1/intent/swap`
 
@@ -168,10 +193,10 @@ The request contains public owner/receive handles, human-readable asset keys, ca
     "sell_mint": "base58",
     "buy_mint": "base58",
     "total_sell": "1",
-    "start_min_buy": "2",
+    "start_min_buy": "1",
     "end_min_buy": "1",
     "auction_start_slot": "100",
-    "auction_end_slot": "200",
+    "auction_end_slot": "100",
     "expiry_slot": "1400",
     "min_lot": "1",
     "receive_precommit": "64 hex digits",
@@ -180,6 +205,8 @@ The request contains public owner/receive handles, human-readable asset keys, ca
   },
   "terms_bytes": "base64 280 bytes",
   "fill_secret": "64 hex digits",
+  "order_salt": "48 hex digits",
+  "change_note": "base64 135-byte note preimage",
   "coreceipt_proof": {
     "depth": 12,
     "security_tier": "Everyday80",
@@ -190,12 +217,19 @@ The request contains public owner/receive handles, human-readable asset keys, ca
     "proof_bytes": "base64",
     "proof_encoding": "base64"
   },
-  "allow_dark_cow_netting": true,
+  "allow_dark_cow_netting": false,
   "settlement_mode": "atomic_flash_swap"
 }
 ```
 
-The daemon checks internal netting first when enabled, then executes the atomic `FlashBegin → Swap → FlashSettle` route. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. Dark CoW netting settles inside the daemon with no on-chain insert, so netted proceeds (`proceeds_leaf_index`, `peer_proceeds_leaf_index`, `output_tree: "layerless_spine"`) and their memos live in the `spine_tree` section of `/v1/sync`.
+The browser requests a fixed minimum and funds a new order in the same
+transaction as its fill. The private spend binds the pool ID and program,
+the relayer as public recipient, zero token account, zero decimals and zero
+memo hash. It has no public withdrawal. The relay receives the preimage of
+the maker’s change, checks it against `cm_out1` and seals it for discovery
+when positive. The browser checks the returned `order_id` against `cm_out0`
+and looks for both proceeds and any change before clearing the saved order.
+The current browser route is `Spend → FlashBegin → Swap → FlashSettle`. Response fields are `tx_signature`, `sold_amount`, `buy_delivered`, `buy_proceeds_cm`, and `drgdisc2_memo`. Atomic flash-swap proceeds are inserted by `FlashSettle` into `DRGPOOL5`. Dark CoW netting settles inside the daemon with no on-chain insert, so netted proceeds (`proceeds_leaf_index`, `peer_proceeds_leaf_index`, `output_tree: "layerless_spine"`) and their memos live in the `spine_tree` section of `/v1/sync`.
 
 ## `POST /v1/relay/joinsplit`
 
@@ -246,6 +280,13 @@ are still required.
   "public_withdraw_amount": "0"
 }
 ```
+
+For a direct browser send, set `settlement_mode` to `direct_l1` and
+`output_tree` to `pool5_l1`. Set `target_chain_scope` to the pool scope.
+Bind the public `recipient` to the relayer public key even for a zero
+withdrawal and include it in hexadecimal. The private recipient is the
+owner of the first output. Use the direct key and transcript to generate
+the proof. The relay requires both association checks.
 
 The WIBE `sweep_and_graduate` action uses this same ordered pair and
 memo hash in the claim body, with `output_tree` set to `layerless_spine`.

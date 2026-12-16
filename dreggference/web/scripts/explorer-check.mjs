@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import { deployment as status } from "./pool5-fixture.mjs";
 import { readFileSync } from "node:fs";
 import { createServer } from "vite";
 const file = (name) => readFileSync(new URL("../public/" + name, import.meta.url));
@@ -73,6 +75,63 @@ try {
     edit(changed.transaction.message.instructions);
     assert.throws(() => inspect(changed, pool, SAMPLE));
   }
+  // Keep the captured fill statement, but exercise the new verifier and
+  // atomic op98 + 99/100 layout with an independently encoded funding receipt.
+  const { deployment, fundingBinding, VERIFIER } = await s.ssrLoadModule("/src/pool5-deployment.ts");
+  const { base58ToBytes } = await s.ssrLoadModule("/src/encoding.ts");
+  const active = deployment(status);
+  for (const edit of [{pool_id:"01".repeat(32)}, {pool_scope:"02".repeat(32)},
+      {pool5_pda:fill.pool.address}, {dsig_verifier_program_id:fill.pool.verifier}]) {
+    assert.throws(() => deployment({...status,...edit}));
+  }
+  assert.throws(() => inspect(tx,pool,SAMPLE,active));
+  const repinned = deployment({...status, pool_id:Buffer.from(fill.pool.id).toString("hex"),
+    pool_scope:Buffer.from(fill.pool.scope).toString("hex"),pool5_pda:fill.pool.address});
+  const updated = structuredClone(pool);
+  const accountBytes = Buffer.from(updated.value.data[0],"base64");
+  accountBytes.set(base58ToBytes(VERIFIER),72);
+  updated.value.data[0] = accountBytes.toString("base64");
+  const funded = structuredClone(tx);
+  funded.meta.loadedAddresses.readonly[4] = VERIFIER;
+  funded.meta.logMessages = funded.meta.logMessages.map(s => s.replace(fill.pool.verifier, VERIFIER));
+  const stageIndex = funded.meta.postBalances.length;
+  funded.meta.loadedAddresses.readonly.push(status.pool5_pda);
+  funded.meta.postBalances.push(0);
+  funded.meta.preBalances.push(1000);
+  const data98 = Buffer.alloc(266);
+  data98[0] = 98;
+  data98.fill(1,1,225);
+  data98[65] = 2;
+  let n98 = BigInt("0x" + data98.toString("hex")), wire = "";
+  while (n98) {
+    wire = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"[Number(n98%58n)] + wire;
+    n98 /= 58n;
+  }
+  funded.transaction.message.instructions.splice(1,0,
+    {programIdIndex:6,accounts:[0,stageIndex,7,8,9,10,0,22,18],data:wire});
+  for (const row of funded.meta.innerInstructions) row.index++;
+  funded.meta.innerInstructions.unshift({index:1,instructions:[{programIdIndex:22,accounts:[0,stageIndex],data:"8"}]});
+  const binding = fundingBinding(repinned,base58ToBytes(fill.solver));
+  const words = Buffer.concat([data98.subarray(1,33),fill.pool.scope,data98.subarray(33,233),binding]);
+  const encoded = Buffer.alloc(372);
+  encoded.writeUInt16LE(37);
+  for (let i=0;i<37;++i) {
+    encoded.writeUInt16LE(i,2+10*i);
+    encoded.writeBigUInt64LE(words.readBigUInt64LE(8*i),4+10*i);
+  }
+  const root98 = keccak_256(Buffer.concat([Buffer.of(1,0),keccak_256(encoded)]));
+  const receipt98 = Buffer.from(fill.receipt,"hex");
+  receipt98.set(accountBytes.subarray(104,136),8);
+  receipt98.set(root98,40);
+  const log98 = () => "Program return: "+VERIFIER+" "+receipt98.toString("base64");
+  funded.meta.logMessages.unshift(log98());
+  assert.equal(inspect(funded,updated,SAMPLE,repinned).fundingRoot,Buffer.from(root98).toString("hex"));
+  receipt98[41] ^= 1;
+  funded.meta.logMessages[0] = log98();
+  assert.throws(()=>inspect(funded,updated,SAMPLE,repinned),/funding statement/);
+  funded.meta.logMessages.shift();
+  assert.throws(()=>inspect(funded,updated,SAMPLE,repinned),/return count/);
+  console.log("Checked PDA, scope, verifier, both receipt statements and missing or altered funding refusal.");
   assert.equal(fill.retained, 721000);
   assert.equal(fill.released, 1765383950);
   assert.equal(fill.marker, "AVcpHSU891BUub1x9Sd5ENb4majydxrMgrTtJjp1aZQ2");

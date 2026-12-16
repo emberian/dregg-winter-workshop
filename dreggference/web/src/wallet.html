@@ -28,10 +28,10 @@
         <p class="hero-description">Open a test wallet to send, receive and exchange shielded notes. Use the workbench without a passkey to check a swap proof or explore recorded recovery cases.</p>
         <div class="hero-actions" id="locked-actions">
           <a class="button ghost large" href="/flows/">← Workbench</a>
-          <button class="button secondary large" id="create-passkey" type="button"><span class="button-icon">◉</span>Create with Face ID / Touch ID</button>
+          <button class="button secondary large" id="create-passkey" type="button"><span class="button-icon">◉</span>Create a passkey wallet</button>
           <button class="button primary large" id="unlock-passkey" type="button">Unlock existing passkey</button>
-          <button class="button demo" id="demo-passkey" type="button" hidden>Use a local test credential</button>
-          <p class="fine-print" id="passkey-help">Hardware passkeys derive the vault in your browser. The Devnet fallback uses a local test credential.</p>
+          <button class="button demo" id="demo-passkey" type="button" hidden>Use a temporary test wallet · lost on lock</button>
+          <p class="fine-print" id="passkey-help">Use a device passkey with PRF support. Keep the same passkey to recover notes after closing your browser. A new passkey opens a different wallet.</p>
         </div>
         <div class="unlocked-identity" id="unlocked-identity" hidden>
           <span class="avatar" aria-hidden="true">D5</span>
@@ -43,6 +43,7 @@
       <aside class="network-card" aria-label="Live Devnet pool status">
         <div class="card-heading"><span class="micro-label">NETWORK STATUS</span><span class="live-tag">DEVNET</span></div>
         <dl class="network-stats">
+          <div><dt>DEVNET POOL</dt><dd><a id="pool-link" target="_blank" rel="noopener noreferrer">Checking deployment…</a></dd></div>
           <div><dt>DRGPOOL5 ROOT</dt><dd class="hash-value" id="hero-pool-root">Awaiting daemon</dd></div>
           <div class="stat-pair"><span><dt>LEAVES</dt><dd id="hero-leaf-count">—</dd></span><span><dt>SPINE TIP</dt><dd id="hero-spine-tip">—</dd></span></div>
           <div class="stat-pair"><span><dt>BONSAI 2B · MODEL</dt><dd id="ai-model">Checking…</dd></span><span><dt>DEMO CLIENT</dt><dd id="ai-phase">Checking…</dd></span></div>
@@ -117,12 +118,13 @@
 
           <article class="panel faucet-panel">
             <div class="panel-title"><div><span class="micro-label">DEVNET ONBOARDING</span><h3>Faucet &amp; Shield</h3></div><span class="badge success">0 SOL</span></div>
-            <p>Mint Devnet funds and shield them directly to your <code>ownerRoot5</code>. Confirmation appears on-chain.</p>
+            <p>Start with 25 test USDC. The faucet publishes the deposit and your owner root on Devnet. Your wallet scans the encrypted delivery before adding it to your balance.</p>
             <form id="faucet-form" class="stack-form">
-              <div class="form-row"><label>Asset<select id="faucet-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option><option value="dregg">DREGG</option></select></label><label>Amount<input id="faucet-amount" inputmode="decimal" value="25" required></label></div>
+              <div class="form-row"><label>Asset<select id="faucet-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select></label><label>Amount<input id="faucet-amount" inputmode="decimal" value="25" required></label></div>
               <button class="button primary full" id="faucet-submit" type="submit">Faucet &amp; Shield <span>↗</span></button>
             </form>
             <div class="operation-result" id="faucet-result" aria-live="polite" hidden></div>
+            <div id="faucet-next" class="inline-actions" hidden><button type="button" id="next-send" class="button secondary">Send privately →</button><button type="button" id="next-swap" class="button ghost">Swap →</button></div>
             <div class="recent-block"><span class="micro-label">RECENT DEVNET ACTIVITY</span><div id="recent-transactions" class="transaction-list"><p class="empty-state">No recent daemon activity.</p></div></div>
           </article>
         </div>
@@ -130,15 +132,13 @@
 
       <section id="panel-swap" class="tab-panel" role="tabpanel" aria-labelledby="tab-swap" hidden>
         <div class="feature-layout">
-          <div class="feature-intro"><p class="eyebrow">SHIELDED CORECEIPT INTENT</p><h2>Set a price.<br><em>Review the fill.</em></h2><p>Choose a minimum return and a route. An order may wait for a match. If the reply is lost, keep the order ID and check with the relay before submitting again.</p><ul class="feature-list"><li><span>01</span>Proceeds go to your wallet</li><li><span>02</span>The proof binds the minimum return</li><li><span>03</span>Your browser checks the spend proof</li></ul></div>
+          <div class="feature-intro"><p class="eyebrow">SHIELDED CORECEIPT INTENT</p><h2>Set a price.<br><em>Review the fill.</em></h2><p>Set the least you’ll accept. The relay sees the order and executes the swap on Devnet. If the reply is lost, check your saved order before trying again.</p><button type="button" id="swap-get-funds" class="button secondary">Open the faucet →</button><ul class="feature-list"><li><span>01</span>Proceeds go to your wallet</li><li><span>02</span>The proof binds the minimum return</li><li><span>03</span>Your browser checks the spend proof</li></ul></div>
           <form class="transaction-card" id="swap-form">
             <div class="transaction-card-head"><div><span class="micro-label">PRIVATE ATOMIC FLASH-SWAP</span><h3>Make an intent</h3></div><span class="badge">CoReceipt</span></div>
-            <div class="asset-box"><label for="swap-sell-asset">YOU SELL</label><div class="asset-input"><select id="swap-sell-asset"><option value="wsol">wSOL</option><option value="usdc">USDC</option></select><input id="swap-sell-amount" inputmode="decimal" value="1" required aria-label="Sell amount"></div><span class="available" id="swap-sell-available">Available —</span></div>
+            <div class="asset-box"><label for="swap-sell-asset">YOU SELL</label><div class="asset-input"><select id="swap-sell-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select><input id="swap-sell-amount" inputmode="decimal" value="10" required aria-label="Sell amount"></div><span class="available" id="swap-sell-available">Available —</span></div>
             <button class="swap-direction" id="swap-direction" type="button" aria-label="Reverse swap direction">↓</button>
-            <div class="asset-box buy"><label for="swap-buy-asset">YOU BUY</label><div class="asset-input"><select id="swap-buy-asset"><option value="usdc">USDC</option><option value="wsol">wSOL</option></select><input id="swap-min-out" inputmode="decimal" value="0.01" required aria-label="Minimum buy amount"></div><span class="available">Minimum received · Dutch-auction floor</span></div>
-            <div class="form-row compact"><label>Opening minimum buy<input id="swap-start-out" inputmode="decimal" value="0.02" required></label><label>Auction duration (seconds)<input id="swap-duration" type="number" min="0" max="3600" value="90" required></label></div>
-            <label>Relayer fee (sell asset)<input id="swap-fee" inputmode="decimal" value="0" required></label>
-            <label class="toggle-row"><input id="swap-netting" type="checkbox" checked><span class="toggle-track"></span><span><strong>Match against other orders first</strong><small>If the order queues, wait for confirmation before trying again.</small></span></label>
+            <div class="asset-box buy"><label for="swap-buy-asset">YOU BUY</label><div class="asset-input"><select id="swap-buy-asset"><option value="wsol">wSOL</option><option value="usdc">USDC</option></select><input id="swap-min-out" inputmode="decimal" value="0.01" required aria-label="Minimum buy amount"></div><span class="available">Minimum received</span></div>
+            <p class="form-note" id="swap-route-status" role="status">Checking the swap route…</p>
             <div class="settlement-line"><span>SETTLEMENT</span><strong>FlashBegin → Swap → FlashSettle</strong><span class="badge success">ATOMIC</span></div>
             <button class="button primary full" id="swap-submit" type="submit">Prove &amp; submit swap intent <span>↗</span></button>
             <p class="form-note">Proving happens locally. Nothing is signed by a browser SOL key.</p>
@@ -164,14 +164,17 @@
             </details>
             <button class="button secondary" type="button" id="restore-contact" hidden>Restore pinned address</button>
             <button class="button secondary" type="button" id="forget-contact" hidden>Remove pin</button>
-            <div class="form-row compact"><label>Relayer fee<input id="send-fee" inputmode="decimal" value="0.0001" required></label><label>Proof-of-Innocence<select id="poi-mode"><option value="Both">Clean + bad-gap</option><option value="CleanInclusion">Clean inclusion</option><option value="BadGapExclusion">Bad-gap exclusion</option></select></label></div>
-            <fieldset class="settlement-options"><legend>SETTLEMENT ROUTE</legend><label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine" checked><span><strong>ZkSpineVault · Layerless Spine</strong><small>One-transaction fast settlement</small></span></label><label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1"><span><strong>Direct L1 · dsig-solana-sbf</strong><small>4 KB v1 · PikkuFold verification</small></span></label></fieldset>
+            <div class="form-row compact"><label>Relayer fee<input id="send-fee" inputmode="decimal" value="0" required></label></div>
+            <fieldset class="settlement-options"><legend>SETTLEMENT ROUTE</legend>
+              <label><input id="settlement-direct" type="radio" name="settlement" value="direct_l1" checked><span><strong>Direct L1 · Solana Devnet</strong><small id="direct-route-status">Checking the registered Pool5 key…</small></span></label>
+              <label><input id="settlement-layerless" type="radio" name="settlement" value="layerless_spine"><span><strong>Layerless Spine</strong><small id="spine-route-status">Checking the Spine key…</small></span></label>
+            </fieldset>
             <div class="poi-strip"><span class="shield-icon">◇</span><span><strong>Association checks</strong><small>CleanInclusion / BadGapExclusion · relay-verified badge</small></span><span class="badge" id="poi-status">NOT SUBMITTED</span></div>
             <button class="button primary full" id="send-submit" type="submit">Prove &amp; relay private send <span>↗</span></button>
-            <p class="form-note">The relayer pays gas and takes its fee from the shielded input. This tab keeps the send reference until a scan finds your change or you forget it.</p>
+            <p class="form-note">The relay pays gas. Keep this tab open until the reply arrives. It saves a send reference until a scan finds your change or you forget it.</p>
             <div class="operation-result" id="send-result" aria-live="polite" hidden></div>
           </form>
-          <div class="feature-intro"><p class="eyebrow">ASSOCIATION PROOFS</p><h2>Check eligibility.<br><em>Send privately.</em></h2><p>Two input notes become two output notes. A proof-bound bus links each input to clean-set inclusion and sorted-gap exclusion without publishing its history.</p><div class="metric-card"><span class="micro-label">PROOF TIME TARGET</span><strong>&lt; 75 ms</strong><span>Actual wall time reported by your browser / relay</span></div><div class="metric-card"><span class="micro-label">RELAYED TRANSACTION</span><strong>0 SOL</strong><span>Relayer fee is constrained inside the circuit</span></div></div>
+          <div class="feature-intro"><p class="eyebrow">ASSOCIATION PROOFS</p><h2>Check eligibility.<br><em>Send privately.</em></h2><p>Ask the recipient for their public descriptor from the Vault tab. They can close their browser, unlock with the same passkey later and scan for the payment.</p><div class="metric-card"><span class="micro-label">NEED TEST FUNDS?</span><button type="button" id="send-get-funds" class="button secondary">Open the faucet →</button></div><div class="metric-card"><span class="micro-label">RELAYED TRANSACTION</span><strong>0 SOL</strong><span>Relayer fee is constrained inside the circuit</span></div></div>
         </div>
       </section>
 
@@ -182,6 +185,7 @@
             <div class="transaction-card-head"><div><span class="micro-label">PUBLIC DEMO STATUS</span><h3>Client status</h3></div></div>
             <div class="tick-status" aria-live="polite"><span id="ai-channel-state">Checking client…</span><span id="ai-tick-state"></span></div>
             <p class="form-note">The model check matches the GGUF file on disk. The native client separately checks proofs and authorizes payments. This view reads its latest report. It cannot open a lease or spend a note.</p>
+            <a href="/#buy" target="_blank" rel="noopener noreferrer">Buy a confidential token ↗</a>
             <button class="button primary full" id="ai-refresh" type="button">Refresh status</button>
           </div>
         </div>

@@ -1,0 +1,156 @@
+// Default: a local relay fixture, real browser vault, proofs and memo scan.
+// --devnet: one faucet request and two actual Devnet transfers. Never retry.
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { createServer } from "vite";
+import { fixture } from "./pool5-fixture.mjs";
+const { chromium } = createRequire(import.meta.url)("playwright");
+const args = process.argv.slice(2);
+const live = args[0] === "--devnet";
+const swap = !live || args[1] === "--swap";
+if (args.length !== (live ? swap ? 2 : 1 : 0)) throw new Error("Usage: node scripts/pool5-wallet-check.mjs [--devnet [--swap]]");
+let server, browser, relay;
+try {
+  let origin = "https://fi-demo.dregg.pro";
+  if (!live) {
+    server = await createServer({optimizeDeps:{include:["@noble/curves/ed25519.js"]},server:{host:"127.0.0.1",port:0,strictPort:false,hmr:false}});
+    await server.listen();
+    origin = new URL(server.resolvedUrls.local[0].replace("127.0.0.1","localhost")).origin;
+    relay = await fixture(server);
+  }
+  const url = new URL("/?task=wallet",origin);
+  if (!live) url.searchParams.set("api",origin);
+  browser = await chromium.launch({channel:process.env.CHROME_CHANNEL || "chrome"});
+  const posts = [], errors = [];
+  async function device() {
+    // Chrome's virtual authenticator is attached to a tab. Keep only that
+    // device across cross-origin navigation, destroying the wallet document,
+    // Wasm workers and storage. No private credential leaves Chrome.
+    const page = await browser.newPage({viewport:{width:390,height:850}});
+    const cdp = await page.context().newCDPSession(page);
+    await cdp.send("WebAuthn.enable");
+    await cdp.send("WebAuthn.addVirtualAuthenticator", {options:{
+      protocol:"ctap2",transport:"internal",hasResidentKey:true,hasUserVerification:true,
+      isUserVerified:true,hasPrf:true,
+    }});
+    page.setDefaultTimeout(30_000);
+    page.on("pageerror", e=>{ errors.push(e.message); console.error(e.message); });
+    await page.route("**/*",async route=>{
+      const req = route.request();
+      const target = new URL(req.url());
+      if (target.origin !== origin) return route.abort();
+      if (req.method() === "POST") {
+        const allowed = ["/v1/devnet/faucet","/v1/relay/joinsplit","/v1/relay/joinsplit"];
+        if (swap) allowed.push("/v1/intent/swap");
+        if (allowed[posts.length] !== target.pathname) return route.abort();
+        posts.push(target.pathname);
+      } else if (req.method() !== "GET") return route.abort();
+      if (!relay || !target.pathname.startsWith("/v1/")) return route.continue();
+      try {
+        const json = await relay.handle(target.pathname,req.postDataJSON());
+        await route.fulfill({json});
+      } catch(e) {
+        errors.push(e.message);
+        console.error(e);
+        await route.fulfill({status:500,json:{error:e.message}});
+      }
+    });
+    let address;
+    async function open() {
+      await page.goto(url.href);
+      await page.waitForSelector("#prover-dot.online", {state:"attached"});
+      await page.click(address ? "#unlock-passkey" : "#create-passkey");
+      await page.waitForFunction(()=> !document.querySelector("#workspace").hidden ||
+        document.querySelector("#toast.error:not([hidden])"));
+      if (!await page.isVisible("#workspace")) throw new Error(await page.textContent("#toast"));
+      await page.waitForSelector("#refresh-sync:not([disabled])");
+      assert.match(await page.textContent("#scan-status-text"), /owned notes/);
+      const observed = await page.textContent("#receiving-address");
+      if (address) assert.equal(address, observed);
+      else address = observed;
+      assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth <= innerWidth));
+      return address;
+    }
+    async function cold() {
+      await page.goto("about:blank");
+      await cdp.send("Storage.clearDataForOrigin",{origin,storageTypes:"all"});
+    }
+    async function balance(expected) {
+      assert.equal(await page.textContent("#balance-usdc"),expected);
+    }
+    async function action(id) {
+      assert.equal(await page.isEnabled("#"+id+"-submit"),true, id+" disabled");
+      await page.click("#"+id+"-submit");
+      await page.waitForSelector("#"+id+"-submit:not(.is-busy)", {timeout:1_000_000,state:"attached"});
+      const result = page.locator("#"+id+"-result");
+      if (!await result.evaluate(el=>el.classList.contains("success"))) throw new Error(await result.innerText());
+      if (live) console.log(id,await result.locator(".explorer-link").getAttribute("href"));
+    }
+    async function send(to, amount) {
+      await page.click("#tab-send");
+      await page.fill("#send-recipient",to);
+      await page.fill("#send-amount",amount);
+      assert.equal(await page.isChecked("#settlement-direct"),true);
+      await action("send");
+      assert.match(await page.textContent("#send-placement"),/Found both outputs.*Pool5/);
+      assert.equal(await page.textContent("#poi-status"),"VERIFIED");
+    }
+    return {page,open,cold,balance,action,send};
+  }
+  const alice = await device(), bob = await device();
+  const destination = await bob.open();
+  await bob.balance("0");
+  await bob.cold();
+  const sender = await alice.open();
+  assert.notEqual(sender,destination);
+  console.log(live ? "Live Devnet" : "Local relay fixture",await alice.page.textContent("#pool-link"),
+    await alice.page.textContent("#prover-label"));
+  await alice.action("faucet");
+  await alice.balance("25");
+  await alice.cold();
+  await alice.open();
+  await alice.balance("25");
+  console.log("Deposit recovered on reopening.");
+  await alice.send(destination,"1");
+  await alice.balance("24");
+  await alice.cold();
+  await bob.open();
+  await bob.balance("1");
+  console.log("The recipient recovered 1 USDC with only the device passkey.");
+  await bob.send(sender,"0.5");
+  await bob.balance("0.5");
+  await bob.cold();
+  await alice.open();
+  await alice.balance("24.5");
+  console.log("Recipient spent 0.5 USDC. Original sender recovered 24.5 USDC.");
+  let swapped = false;
+  if (swap && await alice.page.isEnabled("#swap-submit")) {
+    await alice.page.click("#tab-swap");
+    assert.equal(await alice.page.inputValue("#swap-sell-asset"),"usdc");
+    assert.equal(await alice.page.inputValue("#swap-sell-amount"),"10");
+    assert.equal(await alice.page.inputValue("#swap-min-out"),"0.01");
+    await alice.action("swap");
+    await alice.cold();
+    await alice.open();
+    await alice.balance("14.5");
+    const bought = await alice.page.textContent("#balance-wsol");
+    assert.ok(Number(bought) >= 0.01);
+    console.log("Swap recovered after reopening, 14.5 USDC and",bought,"wSOL.");
+    swapped = true;
+  } else if (swap) {
+    throw new Error("Swap requested but relay registration unavailable.");
+  }
+  if (relay) {
+    relay.status.direct_joinsplit_vk_digest = relay.status.spine_joinsplit_vk_digest;
+    await alice.cold();
+    await alice.open();
+    assert.equal(await alice.page.isEnabled("#settlement-direct"),false);
+    assert.equal(await alice.page.isEnabled("#settlement-layerless"),true);
+  }
+  assert.equal(posts.length,swapped ? 4 : 3);
+  assert.deepEqual(errors,[]);
+  console.log(live ? "Real Devnet relay receipts and wallet snapshots." : "Local fixture only, no RPC or chain submission.");
+} finally {
+  await browser?.close();
+  await server?.close();
+}

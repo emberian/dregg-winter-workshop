@@ -1,3 +1,4 @@
+import { d2 } from "./pool5-fixture.mjs";
 // Local Chrome, a simulated empty pool, the shipped Wasm vault and two valid addresses.
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
@@ -28,7 +29,7 @@ try {
     if (!reqUrl.pathname.startsWith("/v1/")) return route.continue();
     calls.push([req.method(), reqUrl.pathname, reqUrl.search]);
     return route.fulfill({ json: {
-      network: "devnet", min_security_tier: "Everyday80", pool_scope: "02".repeat(32),
+      ...d2, min_security_tier: "Everyday80",
       pool_depth: 2, pool_root: "03".repeat(32), assets: { usdc: "01".repeat(32) },
     } });
   });

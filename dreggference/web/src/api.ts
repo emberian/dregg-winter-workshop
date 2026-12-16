@@ -91,7 +91,7 @@ export class DreggFiApi {
   }
 
   status(): Promise<JsonObject> {
-    return this.request("/v1/status");
+    return this.request("/v1/status", { timeoutMs: 15_000 });
   }
 
   sync(afterLeaf = 0, limit?: number): Promise<JsonObject> {
@@ -100,10 +100,12 @@ export class DreggFiApi {
     return this.request(`/v1/sync?${query.toString()}`, { timeoutMs: 60_000 });
   }
 
-  faucet(ownerRoot5: string, asset: string, amount: string): Promise<JsonObject> {
+  faucet(ownerRoot5: string, receive_descriptor: string, pool_scope: string, asset: string, amount: string): Promise<JsonObject> {
     return this.request("/v1/devnet/faucet", {
       method: "POST",
-      body: { ownerRoot5, asset, amount },
+      // Without the public descriptor, older relays accepted the deposit but
+      // had no ML-KEM key with which to publish a recoverable discovery memo.
+      body: { ownerRoot5, receive_descriptor, pool_scope, asset, amount },
       timeoutMs: 120_000,
     });
   }
@@ -148,11 +150,11 @@ export class DreggFiApi {
   }
 
   swap(body: JsonObject): Promise<JsonObject> {
-    return this.request("/v1/intent/swap", { method: "POST", body, timeoutMs: 180_000 });
+    return this.request("/v1/intent/swap", { method: "POST", body, timeoutMs: 900_000 });
   }
 
   relayJoinSplit(body: JsonObject): Promise<JsonObject> {
-    return this.request("/v1/relay/joinsplit", { method: "POST", body, timeoutMs: 180_000 });
+    return this.request("/v1/relay/joinsplit", { method: "POST", body, timeoutMs: 900_000 });
   }
 
   inferenceStatus(): Promise<JsonObject> {

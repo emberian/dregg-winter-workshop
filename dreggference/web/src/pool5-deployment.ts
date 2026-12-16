@@ -1,0 +1,62 @@
+import { ed25519 } from "@noble/curves/ed25519.js";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import { base58ToBytes, bytesToHex, concatBytes, parseBytes32, textBytes } from "./encoding";
+import type { JsonObject } from "./api";
+import type { VaultWasm } from "./vault";
+
+export const PROGRAM = "4wrNLFWSEBbQPbPRT6rJYJnd7aULW8V62YgtTBh9UW4a";
+export const VERIFIER = "BjY7RhDXchJM1QKXgnzjV3WWU14EgBDBf9j9ubmTZ1PS";
+export const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+const program = base58ToBytes(PROGRAM);
+
+export function poolScope(id: Uint8Array) {
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SCOPE/v1"), program, base58ToBytes(DEVNET_GENESIS), id));
+}
+
+// dreggference-sdk::pool5_pda, with the canonical off-curve bump.
+function poolAddress(id: Uint8Array): Uint8Array {
+  for (let bump = 255; bump >= 0; --bump) {
+    const digest = sha256(concatBytes(
+      textBytes("drgpool5"), id, Uint8Array.of(bump), program, textBytes("ProgramDerivedAddress"),
+    ));
+    try { ed25519.Point.fromBytes(digest, true); }
+    catch { return digest; }
+  }
+  throw new Error("Unable to derive the Pool5 address.");
+}
+
+export function deployment(status: JsonObject) {
+  if ((status.network !== "devnet" && status.network !== "solana-devnet") ||
+      status.dreggfi_program_id !== PROGRAM || status.dsig_verifier_program_id !== VERIFIER ||
+      typeof status.pool_id !== "string" || typeof status.pool5_pda !== "string" ||
+      !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(status.pool5_pda)) {
+    throw new Error("Relay has not identified a supported Devnet Pool5 deployment.");
+  }
+  const id = parseBytes32(status.pool_id, "Pool ID");
+  const scope = bytesToHex(poolScope(id));
+  if (scope !== status.pool_scope || bytesToHex(poolAddress(id)) !== bytesToHex(base58ToBytes(status.pool5_pda))) {
+    throw new Error("The Pool5 address or scope differs from its Devnet deployment.");
+  }
+  return { id, scope, address: status.pool5_pda };
+}
+
+export type Deployment = ReturnType<typeof deployment>;
+export type PoolKeys = Awaited<ReturnType<VaultWasm["pool5Keys"]>>;
+export type Route = "direct_l1" | "layerless_spine" | "atomic_flash_swap";
+
+export function routeKey(status: JsonObject, keys: PoolKeys, route: Route) {
+  switch (route) {
+    case "direct_l1": return status.direct_joinsplit_vk_digest === keys.direct ? keys.direct : undefined;
+    case "layerless_spine": return status.spine_joinsplit_vk_digest === keys.spine ? keys.spine : undefined;
+    case "atomic_flash_swap": return status.atomic_swap_available === true &&
+      status.coreceipt_funding_vk_digest === keys.funding ? keys.funding : undefined;
+  }
+}
+
+// pool5_spend_binding(program, pool_id, relayer, ZERO_TOKEN, 0, ZERO_MEMO)
+// for a shielded order with no public withdrawal (opcode 98).
+export function fundingBinding(pool: Deployment, relayer: Uint8Array) {
+  if (relayer.length !== 32) throw new Error("Invalid relayer.");
+  return keccak_256(concatBytes(textBytes("DRGPOOL5/SPEND/v1"), program, pool.id, relayer, new Uint8Array(65)));
+}
