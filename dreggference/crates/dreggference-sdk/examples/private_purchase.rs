@@ -169,6 +169,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let mut bank = escrow::fund(host, delivery, terms)?;
     let leaf = bank.live_leaf(terms)?;
+    // Optional cold exit. Publish the funding snapshot before work starts,
+    // and hand the expected digest and lease identity to a separate holder.
+    let exit = if let Some(path) = env::var_os("DREGG_EXIT_PIN") {
+        let mut receiver = fs::File::create_new(path)?;
+        let (bytes, pin) = bank.funded_pool().export_ledger()?;
+        let opening = bank.opening()?;
+        let nf = dreggference_wire::pool5::pool5_nullifier(
+            &terms.channel_key(&opening.secret),
+            &leaf,
+            opening.index.into(),
+            &opening.scope,
+        );
+        let mut ledger = fs::File::create_new(dir.join("ledger.bin"))?;
+        ledger.write_all(&bytes)?;
+        ledger.sync_all()?;
+        receiver.write_all(&pin)?;
+        receiver.write_all(&nf)?;
+        receiver.sync_all()?;
+        Some(receiver)
+    } else {
+        None
+    };
     eprintln!(
         "fund D12 Everyday80 {:?} reserve={}",
         t.elapsed(),
@@ -370,6 +392,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut package = fs::File::create_new(dir.join("claim.bin"))?;
     package.write_all(bytes)?;
     package.sync_all()?;
+    if let Some(mut receiver) = exit {
+        // The amount comes from the independently verified delivered frame.
+        // This process must leave the funded ledger untouched for the receiver.
+        receiver.write_all(&paid.to_le_bytes())?;
+        receiver.sync_all()?;
+        fs::File::open(&dir)?.sync_all()?;
+        eprintln!(
+            "Cold exit ready after parent departure: {} earned, claim {} B",
+            paid,
+            bytes.len()
+        );
+        return Ok(());
+    }
     fs::File::open(&dir)?.sync_all()?;
     eprintln!("provider package {}", dir.display());
     eprintln!(

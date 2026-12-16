@@ -183,6 +183,19 @@ pub fn fund(
 }
 
 impl Escrow {
+    /// Public ledger state for independent replay. Channel openings and
+    /// private wallet inputs stay outside the exported history.
+    #[allow(dead_code)]
+    pub(super) fn funded_pool(&self) -> &ChainShieldedPool {
+        &self.host
+    }
+
+    /// Transfer the funded ledger without cloning the tree or encrypted history.
+    #[allow(dead_code)]
+    pub(super) fn into_funded_pool(self) -> ChainShieldedPool {
+        self.host
+    }
+
     pub fn live_leaf(&self, terms: Pool5PayWordChannelTerms) -> Result<[u8; 32], String> {
         let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
         if self.scope != self.host.pool_scope()
