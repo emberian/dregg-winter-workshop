@@ -37,7 +37,7 @@ use dark_pouw::bonsai_ternary_pouw::IntWeight;
 use dark_pouw::proof_freivalds::weight_digest_i8;
 use dark_pouw::stream_reinspire::sketch_io::PackedSketchRecord;
 use dark_pouw::stream_reinspire::{
-    default_packed_block_cols, ksk_upload_dispute58_root, pack_bits, KskUpload,
+    default_packed_block_cols, pack_bits, KskUpload,
     PackedDirectStreamSketch, PackedStreamBatchQuery, PackedStreamLayerParams, PackedStreamPending,
     PackedStreamResponse, PackedStreamServerLayer, StreamMaskPublic, StreamParams,
     StreamReinsPireProfile, StreamReject, StreamSession, WorkerReceipt, STREAM_Q_BITS,
@@ -1903,7 +1903,7 @@ impl DpwPackedGpuClient {
             .upload()
             .first()
             .ok_or_else(|| client_err("stage_packed_ksk requires a non-empty StreamSession"))?;
-        let expected_ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(upload))
+        let expected_ksk_root = session.packed_ksk_root()
             .ok_or_else(|| client_err("non-canonical KskUpload residues"))?;
 
         let sid = self.next_sid;
@@ -2084,13 +2084,8 @@ impl DpwPackedGpuClient {
                 .query
                 .dispute58_query_root()
                 .ok_or_else(|| client_err("non-canonical packed query residues for QAUTH"))?;
-            let upload = req
-                .session
-                .upload()
-                .first()
-                .ok_or_else(|| client_err("missing KskUpload for QAUTH"))?;
-            let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(upload))
-                .ok_or_else(|| client_err("non-canonical KskUpload residues for QAUTH"))?;
+            let ksk_root = req.session.packed_ksk_root()
+                .ok_or_else(|| client_err("missing or non-canonical KskUpload for QAUTH"))?;
             Some(WorkerQueryAuth::sign(
                 qa_cfg.channel,
                 seq,
@@ -3614,7 +3609,9 @@ mod tests {
                         let flat = unpack_bits(&payload[off..], STREAM_Q_BITS, ell * ring_n).unwrap();
                         let b: Vec<Vec<u64>> = flat.chunks_exact(ring_n).map(|c| c.to_vec()).collect();
                         let upload = KskUpload { b };
-                        let ksk_root = ksk_upload_dispute58_root(std::slice::from_ref(&upload)).unwrap();
+                        let ksk_root = dark_pouw::stream_reinspire::ksk_upload_dispute58_root(
+                            std::slice::from_ref(&upload),
+                        ).unwrap();
                         let staged_groups = w.groups.len().max(1) as u32;
                         w.sessions.insert(
                             sid,
