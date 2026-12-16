@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Run in a private checkout. Only the wallet option starts a local validator.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export CARGO_BUILD_JOBS=2 DSIG_THREADS=2 RAYON_NUM_THREADS=2 SOLANA_RAYON_THREADS=2 TOKIO_WORKER_THREADS=2
+export SWARM_MEM_MAX=${SWARM_MEM_MAX:-10G} CARGO_PROFILE_DEV_DEBUG=${CARGO_PROFILE_DEV_DEBUG:-0}
+runner=()
+if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+run() { "${runner[@]}" "$@"; }
+py=${AGAVE_PYTHON:-python3}
+out=$(mktemp -d)
+echo "Consensus records in $out"
+export DEPARTURE_COMPILER="$out" POLICY_LEAN="$out/policy" RETENTION_SELECT="$out/select"
+epoch=consensus/research/epoch
+native=${VOTOR_NATIVE:-$PWD/consensus/research/votor/target/debug/votor-epoch-quorum}
+if [[ $# == 0 ]]; then set -- core; fi
+for mode in "$@"; do
+    case "$mode" in
+        core|history|wallet|routes)
+            if [[ ! -x "$out/dispatch" ]]; then run consensus/compiler/build-wave.sh "$out"; fi ;;
+    esac
+    case "$mode" in
+        core)
+            run "$py" -B -m unittest consensus.policy.test_history consensus.recovery.test_departure \
+                consensus.recovery.test_partition consensus.recovery.test_reserve
+            run "$py" -B -m unittest discover -s dreggference/scripts -p test_agave_rescue.py
+            run "$py" -B consensus/policy/compare.py consensus/policy/fixture \
+                consensus/policy/receiver.json --compiler "$out"
+            run "$py" -B consensus/recovery/departure.py ;;
+        history)
+            for crate in dreggference-col-dispute dreggference-program; do
+                run cargo-build-sbf --arch v3 -j2 --manifest-path "dreggference/crates/$crate/Cargo.toml" \
+                    --sbf-out-dir "$out/sbf" -- --offline --locked
+            done
+            run cargo run --profile test --locked --offline -j2 -p dreggference-node \
+                --features litesvm-harness,fault-injection --example config_history -- \
+                "$out/sbf/dreggference_program.so" "$out/sbf/dreggference_col_dispute.so" "$out/capture"
+            run "$py" -B consensus/policy/compare.py "$out/capture" "$out/receiver.json" --enroll-local
+            HISTORY_WATERMARKS=$(run "$py" -B consensus/policy/compare.py \
+                "$out/capture" "$out/receiver.json" --compiler "$out")
+            export HISTORY_WATERMARKS
+            run cargo test --locked --offline -j2 -p dreggference-node --lib -- \
+                --ignored --exact stream_dispute::tests::meter::signed_opening_after_policy_change --nocapture \
+                2>&1 | tee "$out/meter.log"
+            grep -q 'test result: ok. 1 passed' "$out/meter.log" ;;
+        wallet)
+            : "${ROW_STAGE_TEST_BINARY:?see docs/notes/recovery-compiler.md for wallet prerequisites}"
+            run consensus/compiler/build.sh "$out/recovery-build"
+            export RECOVERY_LEAN="$out/recovery-build/recovery" DEPARTURE_SNAPSHOT="$out/departure.json"
+            run "$py" -u -B dreggference/scripts/agave_departure.py ;;
+        routes)
+            : "${RUN10_NATIVE:?}" "${PUBLIC_AGENT_FIXTURES:?}" "${RUN10_APPROVED:?}"
+            run "$py" -B -m unittest consensus.recovery.test_route_compare ;;
+        quorum|authority)
+            if [[ -z "${VOTOR_NATIVE:-}" ]]; then
+                run cargo build --locked --offline -j2 --manifest-path consensus/research/votor/Cargo.toml \
+                    --bin votor-epoch-quorum
+            fi
+            run python3 -B "$epoch/quorum/check.py" "$native"
+            if [[ -n "${LEAN_SOLANA_FORK:-}" ]]; then
+                run python3 -B "$epoch/lean/check.py" "$LEAN_SOLANA_FORK" --native "$native"
+            fi
+            if [[ "$mode" == authority ]]; then
+                "$epoch/authority/build.sh" "${LEAN_SOLANA_FORK:?}" "$out/client"
+                run python3 -B "$epoch/authority/verify.py" "$out/client/checked" "$out/client/schedule" \
+                    "$native" "${EPOCH_SNAPSHOT:?}" "${EPOCH_BLOCKS:?}" --controls
+            fi ;;
+        *) echo "usage: scripts/check-consensus-wave [core history wallet routes quorum authority]" >&2; exit 2 ;;
+    esac
+done

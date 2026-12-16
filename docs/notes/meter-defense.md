@@ -104,6 +104,11 @@ window in force only between two observations. A decrease must respect
 the lifetime of cases already opened under a longer policy. This
 implementation has no authenticated history of those policies or cases.
 
+The [history exercise](consensus-wave.md) checks the stronger alternative
+on two locally captured configuration logs and two copies of the same
+signed worker journal. It relies on a receiver-pinned update cursor.
+The normal HTTP worker still reads the current configuration only.
+
 The worker already takes an exclusive lock on the journal family before
 opening it. Under that lock the compactor stages a same-directory file,
 preserving the header and surviving frames verbatim in append order. It
