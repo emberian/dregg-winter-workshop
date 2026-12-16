@@ -141,18 +141,24 @@ struct Run {
     scope: Scope,
     remote_calls: usize,
     worker_setup_ms: f64,
+    memo_hits: usize,
+    memo_dir: Option<PathBuf>,
     audit: bool,
     audit_time: Duration,
 }
 impl BonsaiProjectionBackend for Run {
     fn prepare_weight(&mut self, w: &BonsaiPtq1Weight) -> Result<(), InferenceError> {
         if let Some(c) = &mut self.client {
-            if self.scope.includes(w) {
-                if c.registered_group_ids(&w.name).is_none() {
-                    let index = u64::from(c.manifest_idx_for(&w.name));
-                    self.worker_setup_ms +=
-                        c.register_packed_weight(w, index, MODE)?.remote_setup_ms;
-                }
+            if self.scope.includes(w) && c.registered_group_ids(&w.name).is_none() {
+                let index = c.manifest_idx_for(&w.name);
+                let summary = if let Some(dir) = &self.memo_dir {
+                    let (summary, hit) = c.register_cached_ptq1(w, index, dir)?;
+                    self.memo_hits += usize::from(hit);
+                    summary
+                } else {
+                    c.register_packed_weight(w, u64::from(index), MODE)?
+                };
+                self.worker_setup_ms += summary.remote_setup_ms;
             }
         }
         Ok(())
@@ -362,6 +368,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scope,
         remote_calls: 0,
         worker_setup_ms: 0.0,
+        memo_hits: 0,
+        memo_dir: None,
         audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
         audit_time: Duration::ZERO,
     })?;
@@ -576,6 +584,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         scope,
         remote_calls: 0,
         worker_setup_ms: 0.0,
+        memo_hits: 0,
+        memo_dir: if cached { cache_dir.clone() } else { None },
         audit: env::var_os("AUDIT_PROJECTIONS").is_some(),
         audit_time: Duration::ZERO,
     };
@@ -588,9 +598,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         run.prepare_weight(w)?;
     }
     eprintln!(
-        "prepare {:?} worker_setup_ms={:.2}",
+        "prepare {:?} worker_setup_ms={:.2} memo_hits={}",
         t.elapsed(),
-        run.worker_setup_ms
+        run.worker_setup_ms,
+        run.memo_hits
     );
     if cached {
         assert_eq!(
