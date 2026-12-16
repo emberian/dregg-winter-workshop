@@ -39,7 +39,6 @@
 //!    guaranteeing 128-bit post-quantum inductive soundness even after DA shards are pruned!
 
 use super::*;
-use crate::merkle::hash_leaves_gf64_into;
 use dsig_field::keccak::{DOMAIN_LEAF, Sponge};
 
 /// Descriptor version for row-interleaved prefix `BinPcs`.
@@ -418,6 +417,7 @@ impl PrefixProverState {
         commitment: BinCommitment,
         accel: Box<dyn AcceleratedPrefixProverState>,
     ) -> Self {
+        assert!(!plan.params.uses_keccak_merkle(), "accelerated commitment requires P12 Merkle hashing");
         Self {
             plan,
             commitment,
@@ -609,6 +609,7 @@ fn encode_one_row(
 /// Cache-blocked parallel transpose from `L` row codewords (`row_codes[r][q]`) into fiber-major
 /// `code0_fibers[q * L + r]` followed by 8-way SIMD Keccak addressed leaf hashing (`tree_id`).
 pub(super) fn transpose_and_build_tree_simd(
+    mode: BinMerkleHash,
     tree_id: u64,
     row_codes: &[Vec<GF2_64>],
     n_leaves: usize,
@@ -640,8 +641,8 @@ pub(super) fn transpose_and_build_tree_simd(
     // SAFETY: workers partition `0..n_leaves` and write every fiber `[q * l .. (q + 1) * l)`.
     unsafe { fibers.set_len(n_leaves * l) };
     let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * n_leaves];
-    hash_leaves_gf64_into(tree_id, &fibers, l, &mut nodes[n_leaves..]);
-    let tree = BinMerkleTree::from_heap_nodes(tree_id, nodes);
+    mode.hash_leaves_gf64_into(tree_id, &fibers, l, &mut nodes[n_leaves..]);
+    let tree = BinMerkleTree::from_heap_nodes_with_hash(mode, tree_id, nodes);
     (fibers, tree)
 }
 
@@ -662,7 +663,7 @@ pub fn commit_prefix(
         return Err(BinPcsError::Size);
     }
     let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
-    if let Some(accel) = active_accel {
+    if !plan.params.uses_keccak_merkle() && let Some(accel) = active_accel {
         let (commitment, state) = accel.commit_active_rows(plan, live_words)?;
         return Ok((commitment.clone(), PrefixProverState::from_accelerated(plan.clone(), commitment, state)));
     }
@@ -679,7 +680,7 @@ pub fn commit_prefix(
         row_coeffs.push(c);
         row_codes.push(code);
     }
-    let (code0_fibers, tree0) = transpose_and_build_tree_simd(0, &row_codes, 1usize << d_row);
+    let (code0_fibers, tree0) = transpose_and_build_tree_simd(plan.params.merkle_hash(), 0, &row_codes, 1usize << d_row);
     drop(row_codes);
     let commitment = BinCommitment { root: tree0.root() };
     Ok((
@@ -731,7 +732,7 @@ pub fn commit_prefix_hiding(
     debug_assert_eq!(data_cursor, plan.live_data_rows);
 
     let active_accel = ACTIVE_PREFIX_ACCEL.with(|slot| slot.borrow().clone());
-    if let Some(accel) = active_accel {
+    if !plan.params.uses_keccak_merkle() && let Some(accel) = active_accel {
         let mut flat = Vec::with_capacity(l * rw);
         for row in active_words {
             flat.extend_from_slice(&row);
@@ -753,7 +754,7 @@ pub fn commit_prefix_hiding(
         row_coeffs.push(c);
         row_codes.push(code);
     }
-    let (code0_fibers, tree0) = transpose_and_build_tree_simd(0, &row_codes, 1usize << d_row);
+    let (code0_fibers, tree0) = transpose_and_build_tree_simd(plan.params.merkle_hash(), 0, &row_codes, 1usize << d_row);
     drop(row_codes);
     let commitment = BinCommitment { root: tree0.root() };
     Ok((
@@ -836,6 +837,9 @@ fn commit_strips(
     strip_bits: usize,
     mut absorb_row: impl FnMut(usize, usize, &mut [Sponge]) -> Result<(), BinPcsError>,
 ) -> Result<BinCommitment, BinPcsError> {
+    if plan.params.uses_keccak_merkle() {
+        return Err(BinPcsError::Shape);
+    }
     let d_row = plan.row_code_bits();
     let n_leaves = 1usize << d_row;
     let strip_bits = strip_bits.min(d_row).max(1);
@@ -1040,6 +1044,9 @@ pub fn open_prefix_with_words(
 ) -> Result<(PrefixBinPcsProof, PrefixOpeningCoins), BinPcsError> {
     let plan = &state.plan;
     plan.validate()?;
+    if t.is_evm() && state.accel.is_some() {
+        return Err(BinPcsError::Shape);
+    }
     bind_prefix_statement(plan, &state.commitment, claims, words, t)?;
     if let Some(accel) = &state.accel {
         return accel.open_after_bind(plan, claims, words, t);
@@ -1339,7 +1346,7 @@ pub(crate) fn finish_stage1_from_folded(
     // symbols from DRAM while matching `dot_gf64(&eq_r_row_active, &fiber_0(q))` bit-for-bit!
     if let Some(&first_inner_fold) = tail_schedule.first() {
         let code1 = encode_stage1_from_coeffs(&p_cur, d_row, &subs_stage1);
-        let tree1 = crate::merkle::tree_of_ext_fibers(1, &code1, 1usize << first_inner_fold);
+        let tree1 = params.merkle_hash().tree_of_ext_fibers(1, &code1, 1usize << first_inner_fold);
         let root1 = tree1.root();
         t.absorb_digest(b"prfpcs/inner_root", &root1);
         inner_roots.push(root1);
@@ -1386,7 +1393,7 @@ pub(crate) fn finish_stage1_from_folded(
             let code_next = fold_code(Code::Ext(prev_code), stage_first, &stage_coins, &subs_stage1);
             let next_fold = tail_schedule[inner_idx + 1];
             let tree_id = (inner_idx + 2) as u64;
-            let tree = crate::merkle::tree_of_ext_fibers(tree_id, &code_next, 1usize << next_fold);
+            let tree = params.merkle_hash().tree_of_ext_fibers(tree_id, &code_next, 1usize << next_fold);
             let root = tree.root();
             t.absorb_digest(b"prfpcs/inner_root", &root);
             inner_roots.push(root);
@@ -1555,16 +1562,10 @@ pub fn verify_prefix_with_words(
             if op0.base_fibers.len() != queries.len() * l || !op0.ext_fibers.is_empty() {
                 return Err(BinPcsError::Shape);
             }
-            let leaf_digests: Vec<(usize, BinDigest)> = queries
-                .iter()
-                .zip(op0.base_fibers.chunks_exact(l))
-                .map(|(&q, f)| (q, hash_leaf_gf64(0, q as u64, f)))
-                .collect();
-            if bin_root_from_opening(0, d_row, &leaf_digests, &op0.siblings).as_ref()
-                != Some(&commitment.root)
-            {
-                return Err(BinPcsError::Merkle { tree: 0 });
-            }
+            MerkleOpeningCheck {
+                params: &plan.params, tree_id: 0, height: d_row, positions: queries, width: l,
+                siblings: &op0.siblings, root: commitment.root,
+            }.verify_gf64(&op0.base_fibers)?;
             Ok(op0
                 .base_fibers
                 .chunks_exact(l)
@@ -1758,16 +1759,10 @@ pub(crate) fn verify_prefix_core(
                 None => *sent.next().expect("length checked"),
             });
         });
-        let leaf_digests: Vec<(usize, BinDigest)> = next_q
-            .iter()
-            .zip(fibers.chunks_exact(width))
-            .map(|(&q, f)| (q, hash_leaf_ext(stage_idx as u64, q as u64, f)))
-            .collect();
-        if bin_root_from_opening(stage_idx as u64, d_cur - k_fold, &leaf_digests, &op.siblings).as_ref()
-            != Some(&proof.inner_roots[inner_idx])
-        {
-            return Err(BinPcsError::Merkle { tree: stage_idx });
-        }
+        MerkleOpeningCheck {
+            params, tree_id: stage_idx as u64, height: d_cur - k_fold, positions: &next_q, width,
+            siblings: &op.siblings, root: proof.inner_roots[inner_idx],
+        }.verify_ext(&fibers)?;
         folds = next_q
             .iter()
             .zip(fibers.chunks_exact(width))
@@ -2090,7 +2085,7 @@ pub fn commit_prefix_split_da(
         da_coeffs.push(c);
         row_codes.push(code);
     }
-    let (da_fibers, da_tree) = transpose_and_build_tree_simd(0, &row_codes, 1usize << d_row);
+    let (da_fibers, da_tree) = transpose_and_build_tree_simd(plan.params.merkle_hash(), 0, &row_codes, 1usize << d_row);
     let da_root = da_tree.root();
     Ok((
         da_root,
@@ -2131,7 +2126,7 @@ pub fn commit_prefix_split_trace(
         trace_codes.push(code);
     }
     let (trace_fibers, trace_tree) =
-        transpose_and_build_tree_simd(TREE_SPLIT_TRACE, &trace_codes, 1usize << d_row);
+        transpose_and_build_tree_simd(plan.params.merkle_hash(), TREE_SPLIT_TRACE, &trace_codes, 1usize << d_row);
     let commitment = SplitPrefixCommitment {
         da_root: da.da_root,
         trace_root: trace_tree.root(),
@@ -2234,24 +2229,26 @@ pub fn verify_prefix_split(
         if op0.base_fibers.len() != queries.len() * total_l || !op0.ext_fibers.is_empty() {
             return Err(BinPcsError::Shape);
         }
-        let mut da_leaves = Vec::with_capacity(queries.len());
-        let mut tr_leaves = Vec::with_capacity(queries.len());
+        let mut da_fibers = Vec::with_capacity(queries.len() * da_rows);
+        let mut trace_fibers = Vec::with_capacity(queries.len() * (total_l - da_rows));
         let mut folds = Vec::with_capacity(queries.len());
-        for (&q, full_f) in queries.iter().zip(op0.base_fibers.chunks_exact(total_l)) {
-            let (da_f, tr_f) = full_f.split_at(da_rows);
-            da_leaves.push((q, hash_leaf_gf64(0, q as u64, da_f)));
-            tr_leaves.push((q, hash_leaf_gf64(TREE_SPLIT_TRACE, q as u64, tr_f)));
+        for full_f in op0.base_fibers.chunks_exact(total_l) {
+            let (da_f, trace_f) = full_f.split_at(da_rows);
+            da_fibers.extend_from_slice(da_f);
+            trace_fibers.extend_from_slice(trace_f);
             folds.push(dot_gf64(eq_active, full_f));
         }
-        if bin_root_from_opening(0, d_row, &da_leaves, &op0.siblings).as_ref() != Some(&com.da_root)
-        {
-            return Err(BinPcsError::Merkle { tree: 0 });
-        }
-        if bin_root_from_opening(TREE_SPLIT_TRACE, d_row, &tr_leaves, &proof.trace_siblings).as_ref()
-            != Some(&com.trace_root)
-        {
-            return Err(BinPcsError::Merkle { tree: 0 });
-        }
+        MerkleOpeningCheck {
+            params: &plan.params, tree_id: 0, height: d_row, positions: queries, width: da_rows,
+            siblings: &op0.siblings, root: com.da_root,
+        }.verify_gf64(&da_fibers)?;
+        MerkleOpeningCheck {
+            params: &plan.params, tree_id: TREE_SPLIT_TRACE, height: d_row, positions: queries,
+            width: total_l - da_rows, siblings: &proof.trace_siblings, root: com.trace_root,
+        }.verify_gf64(&trace_fibers).map_err(|error| match error {
+            BinPcsError::Merkle { .. } => BinPcsError::Merkle { tree: 0 },
+            other => other,
+        })?;
         Ok(folds)
     })
 }
@@ -2264,6 +2261,27 @@ mod tests {
 
     fn rand_ext(rng: &mut SplitMix64) -> BinExt {
         BinExt([(); 5].map(|_| GF2_64(rng.next_u64())))
+    }
+
+    #[cfg(feature = "row-lab")]
+    #[test]
+    fn keccak_prefix_real_fibers_refuse_native_and_streaming() {
+        let mut rng = SplitMix64::new(0xa66a);
+        let native = PrefixBinPcs::for_target(22, 18, BinTarget::Classical128).unwrap();
+        let plan = PrefixBinPcs::new(native.params().clone().with_keccak_merkle(), 18).unwrap();
+        let n = plan.row_words() * 18;
+        let mut full = vec![0; 1 << plan.params().word_vars];
+        for x in &mut full[..n] { *x = rng.next_u64(); }
+        let (comm, state) = commit_prefix(&plan, &full[..n]).unwrap();
+        let z = (0..22).map(|_| rand_ext(&mut rng)).collect::<Vec<_>>();
+        let claims = [(z.clone(), mle_eval_bits(&full, &z))];
+        let tx = || BinTranscript::new_evm(b"prefix-evm-test");
+        let proof = open_prefix(&state, &claims, &mut tx()).unwrap();
+        let (ok, trees) = with_keccak_merkle_witness(|| verify_prefix(&plan, &comm, &claims, &proof, &mut tx()));
+        ok.unwrap();
+        assert_eq!(trees.len(), plan.params().fold_schedule.len());
+        assert!(verify_prefix(&native, &comm, &claims, &proof, &mut tx()).is_err());
+        assert_eq!(commit_prefix_streaming(&plan, |_| unreachable!()), Err(BinPcsError::Shape));
     }
 
     #[test]

@@ -21,6 +21,9 @@ use dsig_field::par;
 use crate::ext::BinExt;
 use crate::gf64::GF2_64;
 
+mod hash_mode;
+pub use hash_mode::BinMerkleHash;
+
 /// The width in bytes of every digest of the binary proof system's Merkle trees: commitment
 /// roots, siblings, inner roots, the hiding openings' `Standard128` trees, Twist's memory roots
 /// (`notes/wire.md` 4.1, class B). Application digests (`Digest50`) and the prime-field systems
@@ -62,7 +65,7 @@ pub fn bin_hash_leaves(
     out
 }
 
-/// Heap-ordered addressed 48-byte `TurboSHAKE256` Merkle tree of stage `tree`.
+/// Heap-ordered addressed 48-byte Merkle tree of stage `tree`.
 pub struct BinMerkleTree {
     tree: u64,
     nodes: Vec<BinDigest>,
@@ -70,12 +73,6 @@ pub struct BinMerkleTree {
 }
 
 impl BinMerkleTree {
-    fn build_internal(tree: u64, nodes: Vec<BinDigest>, leaves: usize) -> Self {
-        Self::build_with(tree, nodes, leaves, |level, off, children, parents| {
-            hash_addressed_nodes48_batch(tree, level, off, children, parents)
-        })
-    }
-
     pub(crate) fn build_with(
         tree: u64,
         mut nodes: Vec<BinDigest>,
@@ -110,19 +107,36 @@ impl BinMerkleTree {
         assert!(leaves.is_power_of_two() && leaves >= 1);
         let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * leaves];
         nodes[leaves..].copy_from_slice(&leaf_digests);
-        Self::build_internal(tree, nodes, leaves)
+        Self::from_heap_nodes(tree, nodes)
     }
 
     /// Build an addressed Merkle tree for stage `tree` from a pre-allocated `2 * leaves` buffer
     /// whose second half (`nodes[leaves..]`) holds the leaf digests.
     pub fn from_heap_nodes(tree: u64, nodes: Vec<BinDigest>) -> Self {
+        Self::from_heap_nodes_with_hash(BinMerkleHash::TurboShake, tree, nodes)
+    }
+
+    /// Build a tree from a heap buffer whose second half contains prehashed leaves.
+    pub fn from_heap_nodes_with_hash(hash: BinMerkleHash, tree: u64, nodes: Vec<BinDigest>) -> Self {
         assert!(nodes.len() >= 2 && nodes.len().is_power_of_two());
         let leaves = nodes.len() / 2;
-        Self::build_internal(tree, nodes, leaves)
+        Self::build_with(tree, nodes, leaves, |level, offset, children, parents| {
+            hash.hash_nodes_batch(tree, level, offset, children, parents)
+        })
     }
 
     /// Build an addressed Merkle tree for stage `tree` over `count` leaves hashed in parallel.
     pub fn from_leaves(tree: u64, count: usize, leaf: impl Fn(usize) -> BinDigest + Sync) -> Self {
+        Self::from_leaves_with_hash(BinMerkleHash::TurboShake, tree, count, leaf)
+    }
+
+    /// Build a tree from leaves hashed in parallel with the caller's leaf function.
+    pub fn from_leaves_with_hash(
+        hash: BinMerkleHash,
+        tree: u64,
+        count: usize,
+        leaf: impl Fn(usize) -> BinDigest + Sync,
+    ) -> Self {
         assert!(count.is_power_of_two() && count >= 1);
         let mut nodes = vec![[0u8; BIN_DIGEST_BYTES]; 2 * count];
         par::for_each_chunk_mut(&mut nodes[count..], 256, |off, chunk| {
@@ -130,7 +144,7 @@ impl BinMerkleTree {
                 *d = leaf(off + k);
             }
         });
-        Self::build_internal(tree, nodes, count)
+        Self::from_heap_nodes_with_hash(hash, tree, nodes)
     }
 
     #[inline]
@@ -255,6 +269,14 @@ pub(crate) fn root_from_opening_with(
 /// Hash the `2^c` canopy digests (at depth `c <= height` below the root, i.e. height `height - c`
 /// above the leaves) of stage `tree` up to the commitment root at `level = height, index = 0`.
 pub fn bin_canopy_root(tree: u64, height: usize, canopy: &[BinDigest]) -> Option<BinDigest> {
+    BinMerkleHash::TurboShake.canopy_root(tree, height, canopy)
+}
+
+fn canopy_root_with(
+    height: usize,
+    canopy: &[BinDigest],
+    hash: impl Fn(u32, &[BinDigest], &mut [BinDigest]),
+) -> Option<BinDigest> {
     if canopy.is_empty() || !canopy.len().is_power_of_two() {
         return None;
     }
@@ -269,7 +291,7 @@ pub fn bin_canopy_root(tree: u64, height: usize, canopy: &[BinDigest]) -> Option
     let mut lvl = (height - c + 1) as u32;
     while cur.len() > 1 {
         let mut next = vec![[0u8; BIN_DIGEST_BYTES]; cur.len() / 2];
-        hash_addressed_nodes48_batch(tree, lvl, 0, &cur, &mut next);
+        hash(lvl, &cur, &mut next);
         cur = next;
         lvl += 1;
     }

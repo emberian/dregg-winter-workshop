@@ -1397,14 +1397,17 @@ impl Wiring {
     /// Absorb the constraints and draw the challenge weights.
     #[cfg(test)]
     fn weights(&self, layout: &Layout, t: &mut BinTranscript) -> Result<WiringChallenges, WiringError> {
-        self.weights_in(layout, &mut PublicHeader::new(t))
+        self.weights_in(layout, &mut PublicHeader::new(t), None)
     }
 
     /// Absorb the constraints into `h` and draw the challenge weights (shared by transparent and
     /// hiding runs).
-    fn weights_in(&self, layout: &Layout, h: &mut PublicHeader<'_>) -> Result<WiringChallenges, WiringError> {
+    fn weights_in(&self, layout: &Layout, h: &mut PublicHeader<'_>, recipe: Option<&[u8; 32]>) -> Result<WiringChallenges, WiringError> {
         self.validate_bounds(layout)?;
         if self.is_legacy_flat() {
+            if recipe.is_some() {
+                return Err(WiringError::Shape);
+            }
             let mut bytes = Vec::with_capacity(16 + 16 * self.equal.len() + 9 * self.fixed.len());
             bytes.extend_from_slice(&(self.equal.len() as u64).to_le_bytes());
             bytes.extend_from_slice(&(self.fixed.len() as u64).to_le_bytes());
@@ -1425,6 +1428,31 @@ impl Wiring {
         }
 
         let (placed_raw, mu) = self.place_compact_blocks()?;
+        if let Some(key) = recipe {
+            // A full compact header is at least 72 bytes. Labels are documentary,
+            // so the domain tag must be absorbed as data.
+            let mut header = [0u8; 40];
+            header[..8].copy_from_slice(b"WIREGEN1");
+            header[8..].copy_from_slice(key);
+            h.absorb_header(LABEL_COMPACT, &header);
+        } else {
+            self.bind_explicit(h);
+        }
+
+        let r = h.draw_challenges(mu);
+        let blocks = placed_raw
+            .into_iter()
+            .map(|(kind, base, b_vars, _k_vars, vars)| PlacedBlock {
+                kind,
+                b_vars,
+                vars,
+                hi_scale: eq_at_index_safe(&r[vars..], base >> vars),
+            })
+            .collect();
+        Ok(WiringChallenges { r, legacy_e: None, blocks })
+    }
+
+    fn bind_explicit(&self, h: &mut PublicHeader<'_>) {
         let mut bytes = Vec::with_capacity(
             72 + 16 * (self.equal.len() + self.word_copies.len() + self.fixed_words.len())
                 + 9 * self.fixed.len()
@@ -1492,19 +1520,6 @@ impl Wiring {
             }
         }
         h.absorb_header(LABEL_COMPACT, &bytes);
-        drop(bytes);
-
-        let r = h.draw_challenges(mu);
-        let blocks = placed_raw
-            .into_iter()
-            .map(|(kind, base, b_vars, _k_vars, vars)| PlacedBlock {
-                kind,
-                b_vars,
-                vars,
-                hi_scale: eq_at_index_safe(&r[vars..], base >> vars),
-            })
-            .collect();
-        Ok(WiringChallenges { r, legacy_e: None, blocks })
     }
 
     /// `sum_{constants with c_i = 1} e_i`.
@@ -1806,9 +1821,56 @@ impl Coprocessor for Wiring {
         HiddenShape { sends, products: 0 }
     }
 
-    fn prove_in(&self, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+    fn prove_in(&self, table: &Bits<'_>, rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+        self.prove_bound(None, table, rng, tx)
+    }
+
+    fn verify_in<A: Algebra>(
+        &self, layout: &Layout, proof: &WiringProof, a: &mut A, t: &mut BinTranscript,
+    ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
+        self.verify_bound(None, layout, proof, a, t)
+    }
+}
+
+/// Transparent compact wiring derived from a public, versioned statement.
+/// See [`Wiring::generated_by`] for the required binding invariant.
+pub struct GeneratedWiring<'a> {
+    wiring: &'a Wiring,
+    key: [u8; 32],
+}
+
+impl CoProver for GeneratedWiring<'_> {
+    type Proof = WiringProof;
+    type Error = WiringError;
+
+    fn prove(&self, table: &Bits<'_>, rng: &mut XofRng, t: &mut BinTranscript) -> Result<(WiringProof, Vec<Claim>), WiringError> {
+        self.wiring.prove_bound(Some(&self.key), table, rng, &mut Tx::plain(t))
+    }
+}
+
+impl CoVerifier for GeneratedWiring<'_> {
+    type Proof = WiringProof;
+    type Error = WiringError;
+
+    fn verify(&self, layout: &Layout, proof: &WiringProof, t: &mut BinTranscript) -> Result<Vec<Claim>, WiringError> {
+        self.wiring.verify_bound(Some(&self.key), layout, proof, &mut Plain, t)
+    }
+}
+
+impl Wiring {
+    /// Use the 32-byte statement digest as the recipe for the public wiring.
+    /// The verifier MUST derive this wiring deterministically from the same
+    /// statement (including the compiler version) that it hashes to obtain
+    /// `key`. Never take a key or constraint list on trust from a prover.
+    /// This changes only transcript framing. Bounds, challenge placement,
+    /// weights, constants and all arithmetic checks still use the full lists.
+    pub fn generated_by(&self, key: [u8; 32]) -> GeneratedWiring<'_> {
+        GeneratedWiring { wiring: self, key }
+    }
+
+    fn prove_bound(&self, recipe: Option<&[u8; 32]>, table: &Bits<'_>, _rng: &mut XofRng, tx: &mut Tx<'_>) -> Result<(WiringProof, Vec<Claim>), WiringError> {
         let n = table.layout.bit_vars();
-        let ch = tx.bind_public_header(|h| self.weights_in(table.layout, h))?;
+        let ch = tx.bind_public_header(|h| self.weights_in(table.layout, h, recipe))?;
         let cover = cover(table.layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
@@ -1885,15 +1947,16 @@ impl Coprocessor for Wiring {
         Ok((WiringProof { parts }, claims))
     }
 
-    fn verify_in<A: Algebra>(
+    fn verify_bound<A: Algebra>(
         &self,
+        recipe: Option<&[u8; 32]>,
         layout: &Layout,
         proof: &WiringProof,
         a: &mut A,
         t: &mut BinTranscript,
     ) -> Result<Vec<(Vec<BinExt>, A::V)>, WiringError> {
         let n = layout.bit_vars();
-        let ch = self.weights_in(layout, &mut PublicHeader::new(t))?;
+        let ch = self.weights_in(layout, &mut PublicHeader::new(t), recipe)?;
         let cover = cover(layout);
         let touched = self.touched_blocks(&cover);
         let blocks: Vec<usize> = (0..cover.len()).filter(|&i| touched[i]).collect();
