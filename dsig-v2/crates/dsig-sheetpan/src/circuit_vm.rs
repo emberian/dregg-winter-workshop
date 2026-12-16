@@ -2335,6 +2335,8 @@ fn parent_compiler_reports_first_exhausted_resource() {
     check("Fma2", |geom| {
         geom.fma2_banks.clear();
         geom.xor7_banks.clear();
+        // A spare pair can still compute a*b + c*1.
+        geom.dot2_pair_banks.clear();
     });
 }
 
