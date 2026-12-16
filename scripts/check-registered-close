@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Local integration check on a completed registered purchase. Use its one
+# ordered directory. All proofs/checkpoints stay there for inspection.
+set -euo pipefail
+umask 077
+if [[ $# != 5 ]]; then
+    echo "usage: check-registered-close DIR CAPACITY PRICE EXPECTED_TICK FUNDED_PIN" >&2
+    exit 2
+fi
+dir=$1
+buyer=${VERIFIED_PURCHASE:-verified_purchase}
+host=${EARNED_EXIT:-earned_exit}
+export RAYON_NUM_THREADS=2 DSIG_THREADS=2
+# Keep the authority and pins away from the exit host's working directory.
+checks=$(mktemp -d "$dir/check.XXXXXXXX")
+"$buyer" --collect "$@" >"$checks/authority"
+cp "$dir/exit/claim.bin" "$checks/claim.bin"
+"$buyer" --collect "$@" >"$checks/retry"
+cmp "$checks/authority" "$checks/retry"
+cmp "$checks/claim.bin" "$dir/exit/claim.bin"
+if "$host" --cut "$dir/exit" <"$checks/authority" >"$checks/ack"; then
+    echo "withdrawal did not interrupt at confirmation" >&2
+    exit 1
+else
+    status=$?
+    if [[ $status != 75 ]]; then exit "$status"; fi
+fi
+"$host" --withdraw "$dir/exit" <"$checks/authority" >"$checks/terminal"
+cmp "$checks/ack" "$checks/terminal"
+"$host" --withdraw "$dir/exit" <"$checks/authority" >"$checks/repeated"
+cmp "$checks/terminal" "$checks/repeated"
+"$buyer" --balance "$@" <"$checks/terminal" >"$checks/balance"
+"$buyer" --balance "$@" <"$checks/repeated" >"$checks/reopened"
+cmp "$checks/balance" "$checks/reopened"
+cat "$checks/balance"
+echo "Retained comparison records in $checks" >&2

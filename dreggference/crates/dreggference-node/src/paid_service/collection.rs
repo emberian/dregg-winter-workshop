@@ -13,6 +13,43 @@ use dreggference_wire::{
 use panzk_passkey::prf_custody::FaceIdPrfCustody;
 
 impl LiveLease {
+    /// Admit an unexpired channel against the same ordered local D12 ledger
+    /// that will verify collection. The caller authenticates the ledger head,
+    /// deployment and clock. This does not assert external finality.
+    #[allow(clippy::too_many_arguments)]
+    pub fn admit_local(
+        pool: &dreggference_sdk::dreggfi_router::ChainShieldedPool,
+        scope: [u8; 32],
+        asset: [u8; 32],
+        index: u64,
+        terms: super::Pool5PayWordChannelTerms,
+        secret: [u8; 32],
+        salt: [u8; 24],
+        slot: u64,
+    ) -> Result<Self, String> {
+        if pool.pool_scope() != scope || pool.depth() != POOL5_QUAD_DEPTH {
+            return Err("wrong local funding pool".into());
+        }
+        Self::admit_confirmed(
+            scope,
+            asset,
+            index,
+            terms,
+            secret,
+            salt,
+            |leaf, nf, amount| {
+                if pool.leaf_commitment(index) != Some(leaf)
+                    || pool.is_nullifier_spent(&nf)
+                    || pool.vault_balance(&asset) < amount
+                {
+                    return Err("missing, spent or underfunded local lease".into());
+                }
+                Ok(slot)
+            },
+        )
+        .map(|(lease, _)| lease)
+    }
+
     /// Cold timeout recovery never grants a service handle. Slot, membership,
     /// vault backing and nullifier status come from the same bank callback.
     #[allow(clippy::too_many_arguments)]

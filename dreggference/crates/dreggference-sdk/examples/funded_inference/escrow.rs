@@ -25,7 +25,12 @@ mod fixture;
 
 const BUYER: [u8; 32] = [42; 32];
 const WORKER: [u8; 32] = [43; 32];
-const RESERVE: u64 = 10;
+fn reserve(terms: &Pool5PayWordChannelTerms) -> Result<u64, String> {
+    if terms.expiry_slot <= 450 {
+        return Err("lease must cover the local collection slot".into());
+    }
+    terms.registered_amount().map_err(err)
+}
 
 pub struct Escrow {
     pub scope: [u8; 32],
@@ -35,6 +40,8 @@ pub struct Escrow {
     host: ChainShieldedPool,
     index: u32,
     change_memo: usize,
+    #[allow(dead_code)]
+    pub recovered_quote: u64,
     buyer: WalletPublicDescriptor,
     worker: WalletPublicDescriptor,
 }
@@ -49,6 +56,14 @@ fn descriptor(id: [u8; 32]) -> Result<WalletPublicDescriptor, String> {
         .descriptor())
 }
 
+#[allow(dead_code)]
+pub(super) fn worker_root() -> Result<[u8; 32], String> {
+    Ok(descriptor(WORKER)?.owner_root)
+}
+#[allow(dead_code)]
+pub(super) fn buyer_root() -> Result<[u8; 32], String> {
+    Ok(descriptor(BUYER)?.owner_root)
+}
 fn seal_single(
     who: &WalletPublicDescriptor,
     scope: &[u8; 32],
@@ -99,26 +114,46 @@ fn buyer_quote(
 }
 
 pub fn fund(
-    mut host: ChainShieldedPool,
+    host: ChainShieldedPool,
     delivery: AuctionDelivery,
     terms: Pool5PayWordChannelTerms,
 ) -> Result<Escrow, String> {
+    fund_with_opening(
+        host,
+        delivery,
+        terms,
+        draw_os_bytes().map_err(err)?,
+        draw_os_bytes().map_err(err)?,
+    )
+}
+
+/// A selected provider can sign the proposed leaf before the buyer spends.
+pub fn fund_with_opening(
+    mut host: ChainShieldedPool,
+    delivery: AuctionDelivery,
+    terms: Pool5PayWordChannelTerms,
+    secret: [u8; 32],
+    salt: [u8; 24],
+) -> Result<Escrow, String> {
     let buyer = descriptor(BUYER)?;
     let worker = descriptor(WORKER)?;
-    if (terms.max_ticks, terms.unit_price, terms.expiry_slot) != (5, 2, 500)
+    let reserved = reserve(&terms)?;
+    if secret == [0; 32]
         || terms.payer_refund_owner_root != buyer.owner_root
         || terms.payee_owner_root != worker.owner_root
     {
         return Err("unexpected channel terms".into());
     }
-    let secret = draw_os_bytes().map_err(err)?;
-    let salt = draw_os_bytes().map_err(err)?;
     let scope = host.pool_scope();
     let wallet = WasmPool5Vault::open(BUYER, None)?;
     let quote = buyer_quote(&host, delivery, &wallet)?;
     let change = DrgPool5Note::standard(
         QUOTE,
-        quote.note.amount - RESERVE,
+        quote
+            .note
+            .amount
+            .checked_sub(reserved)
+            .ok_or("insufficient auction proceeds")?,
         buyer.owner_root,
         draw_os_bytes().map_err(err)?,
     );
@@ -177,6 +212,7 @@ pub fn fund(
         host,
         index,
         change_memo,
+        recovered_quote: quote.note.amount,
         buyer,
         worker,
     })
@@ -197,7 +233,7 @@ impl Escrow {
     }
 
     pub fn live_leaf(&self, terms: Pool5PayWordChannelTerms) -> Result<[u8; 32], String> {
-        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
+        let channel = terms.channel_note(QUOTE, reserve(&terms)?, &self.secret, self.salt);
         if self.scope != self.host.pool_scope()
             || self
                 .host
@@ -215,7 +251,9 @@ impl Escrow {
         frame: &[u8],
     ) -> Result<(u64, u64), String> {
         // A restarted worker retains only the cumulative DTIK0001.
-        let mut verifier = ShieldedPayWordVerifier::new(terms, self.scope, 5).map_err(err)?;
+        let mut verifier =
+            ShieldedPayWordVerifier::new(terms, self.scope, POOL5_PAYWORD_DEFAULT_MAX_STEPS as u32)
+                .map_err(err)?;
         verifier.verify_wire_tick(frame).map_err(err)?;
         let v = verifier.current_voucher();
         self.settle(terms, v.tick.into(), v.preimage)
@@ -266,7 +304,7 @@ impl Escrow {
         if k > terms.max_ticks {
             return Err("tick beyond lease".into());
         }
-        let channel = terms.channel_note(QUOTE, RESERVE, &self.secret, self.salt);
+        let channel = terms.channel_note(QUOTE, reserve(&terms)?, &self.secret, self.salt);
         let due = k * terms.unit_price;
         let Claim {
             stmt,
@@ -312,13 +350,18 @@ impl Escrow {
                 output,
                 spent: false,
             } if ticks == k => output.note.amount,
-            PayWordStatus::Exhausted if due == RESERVE => 0,
+            PayWordStatus::Exhausted if due == reserve(&terms)? => 0,
             _ => return Err("unexpected buyer refund status".into()),
         };
         let change = WasmPool5Vault::open(BUYER, None)?
             .scan_pool5_discovery_memos(&self.scope, &[&pool.published_memos()[self.change_memo]]);
-        let total = recovered(&pool, &change)? + refund;
-        if paid != due || paid + total != 140 || pool.vault_balance(&QUOTE) != 250 {
+        let total = recovered(&pool, &change)?
+            .checked_add(refund)
+            .ok_or("buyer balance overflow")?;
+        if paid != due
+            || paid.checked_add(total) != Some(self.recovered_quote)
+            || pool.vault_balance(&QUOTE) != 250
+        {
             return Err("reopened balances do not conserve auction proceeds".into());
         }
         self.host = pool;
@@ -352,8 +395,8 @@ impl Opening {
         k: u64,
         preimage: [u8; 32],
     ) -> Result<Claim, String> {
-        if (terms.max_ticks, terms.unit_price, terms.expiry_slot) != (5, 2, 500)
-            || k > terms.max_ticks
+        let reserved = reserve(&terms)?;
+        if k > terms.max_ticks
             || self.worker.owner_root != terms.payee_owner_root
             || self.buyer.owner_root != terms.payer_refund_owner_root
         {
@@ -363,7 +406,7 @@ impl Opening {
         let payee_salt = draw_os_bytes().map_err(err)?;
         let outputs = [
             terms.payee_proceeds_note(QUOTE, due, payee_salt),
-            terms.payer_refund_note(QUOTE, RESERVE - due, self.salt),
+            terms.payer_refund_note(QUOTE, reserved - due, self.salt),
         ];
         // Retain public descriptors at funding. Even an offline buyer can
         // receive a refund, and timeout requires no worker credentials.
@@ -377,7 +420,7 @@ impl Opening {
                 &outputs[1],
                 first.into(),
             )?],
-            RESERVE => vec![seal_single(
+            amount if amount == reserved => vec![seal_single(
                 &self.worker,
                 &self.scope,
                 &outputs[0],
@@ -406,7 +449,7 @@ impl Opening {
             pool_root: self.root,
             pool_scope: self.scope,
             asset_id: QUOTE,
-            deposit_amt: RESERVE,
+            deposit_amt: reserved,
             salt_in: self.salt,
             leaf_idx: self.index.into(),
             chan_secret: self.secret,

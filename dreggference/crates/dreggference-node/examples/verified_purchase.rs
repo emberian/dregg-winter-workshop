@@ -1,7 +1,22 @@
-//! Registered-model purchase with explicitly isolated fixture funding.
+//! Registered-model purchase funded by a local D12 auction.
 //! No live transactions. Independent replay, signatures and meter are real.
-#[path = "verified_purchase/funding.rs"]
-mod funding;
+#[path = "verified_purchase/close.rs"]
+mod close;
+#[path = "../../dreggference-sdk/examples/funded_inference/claim.rs"]
+mod codec;
+#[allow(dead_code)]
+#[path = "../../dreggference-sdk/examples/funded_inference/escrow.rs"]
+mod escrow;
+use dreggference_sdk::dreggfi_router::draw_os_bytes;
+use dsig_solana_wire::pcs::SolanaSecurityTier;
+const QUOTE: [u8; 32] = [9; 32];
+fn tier() -> SolanaSecurityTier {
+    if std::env::var("DREGG_AUCTION_TIER").as_deref() == Ok("Standard128") {
+        SolanaSecurityTier::Standard128
+    } else {
+        SolanaSecurityTier::Everyday80
+    }
+}
 mod observer {
     include!(concat!(
         env!("CARGO_MANIFEST_DIR"),
@@ -10,12 +25,10 @@ mod observer {
 }
 use dreggference_node::{
     bonsai_engine::meter::{InferencePolicy, WorkerJournal},
-    chain::{payword::sbf_key_digest, RpcChainClient},
-    inference_funding::FundingObserver,
     paid_service::{
         purchase::{Purchase, PurchaseRequest},
         session::SessionChallenge,
-        PaidModel, PaidWorker,
+        LiveLease, PaidModel, PaidWorker,
     },
     receipt_pq::ReceiptPqKey,
 };
@@ -29,8 +42,8 @@ use dreggference_sdk::{
 use dreggference_wire::receipt::sha256;
 use panzk_zkvm::{anchor_powercall::AnchorPortalHost, captp_vat::MembraneRegistry};
 #[cfg(unix)]
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::{error::Error, io::Write, path::PathBuf};
+use std::os::unix::fs::DirBuilderExt;
+use std::{error::Error, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn main() {
     if let Err(e) = run() {
@@ -39,12 +52,24 @@ fn main() {
     }
 }
 fn run() -> Result<()> {
+    match std::env::var("DREGG_AUCTION_TIER").as_deref() {
+        Ok("Everyday80" | "Standard128") | Err(std::env::VarError::NotPresent) => (),
+        _ => return Err("unknown settlement tier".into()),
+    }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if !(8..=9).contains(&args.len()) || args[0] != "--local-fixture" {
-        return Err("usage: verified_purchase --local-fixture MODEL OUTDIR PROMPT_CSV STEPS CAPACITY PRICE BUDGET [ROW_CACHE]".into());
+    if matches!(
+        args.first().map(String::as_str),
+        Some("--collect" | "--balance" | "--timeout")
+    ) {
+        return close::run(&args);
+    }
+    if !(8..=9).contains(&args.len())
+        || !matches!(args[0].as_str(), "--local-fixture" | "--reserve-only")
+    {
+        return Err("usage: verified_purchase (--local-fixture | --reserve-only) MODEL OUTDIR PROMPT_CSV STEPS CAPACITY PRICE BUDGET [ROW_CACHE]".into());
     }
     let dir = PathBuf::from(&args[2]);
-    let fixture = funding::fixture(sbf_key_digest());
+    let scope = dreggference_wire::pool5::pool5_scope(&[1; 32], &[2; 32], &[3; 32]);
     let request = PurchaseRequest {
         prompt: args[3]
             .split(",")
@@ -55,49 +80,43 @@ fn run() -> Result<()> {
         max_ticks: args[5].parse()?,
         unit_price: args[6].parse()?,
         budget: args[7].parse()?,
-        expiry_slot: 10000,
-        scope: fixture.pool.scope,
-        asset: fixture.pool.asset,
-        worker: fixture.worker.owner_root(&[0; 32]),
-        buyer: fixture.payer.owner_root(&[0; 32]),
+        expiry_slot: 500,
+        scope,
+        asset: QUOTE,
+        worker: escrow::worker_root()?,
+        buyer: escrow::buyer_root()?,
     };
-    request
-        .reservation()?
-        .checked_add(100)
-        .ok_or("fixture rent balance overflow")?;
+    let reserved = request.reservation()?;
     if request.budget > dreggference_sdk::service_bill::JSON_INTEGER_MAX {
         return Err("budget cannot be represented exactly in the JSON result".into());
+    }
+    let (pool, delivery) = escrow::auction()?;
+    if pool.pool_scope() != scope {
+        return Err("unexpected auction deployment".into());
     }
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
     directory.mode(0o700);
     directory.create(&dir)?;
+    let _service_lock = close::lock(&dir)?;
     let model = PaidModel::load(std::path::Path::new(&args[1]))?;
     let verifier = model.verifier()?;
     let outbox = dir.join("buyer");
     let mut purchase = Purchase::new(&verifier, &request, &outbox, &[51; 32])?;
     let approval = purchase.approval()?;
     eprintln!("LOCAL FIXTURE ONLY: {approval}");
-    purchase.approve(&approval)?;
-    let bank = funding::with_terms(sbf_key_digest(), Some(*purchase.terms()));
     let terms = *purchase.terms();
-    let (lease, _) = funding::at_url(&bank.keys, bank.good.clone(), |url| {
-        bank.pool.admit(
-            &mut RpcChainClient::new(url).map_err(|e| format!("{e:?}"))?,
-            18,
-            1,
-            terms,
-            [7; 32],
-            [8; 24],
-            &bank.path,
-        )
-    })?;
+    let secret = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
+    let salt = draw_os_bytes().map_err(|e| format!("{e:?}"))?;
+    let leaf = terms
+        .channel_note(QUOTE, reserved, &secret, salt)
+        .commitment();
     let operator = ReceiptPqKey::from_xi(&[61; 32]);
     let wrong_operator = ReceiptPqKey::from_xi(&[62; 32]);
     let tender = Request {
         id: sha256(&[outbox.to_string_lossy().as_bytes(), &approval.nonce]),
         model_plan: purchase.plan_digest(),
-        policy: [71; 32],
+        policy: sha256(&[b"registered-sampled-local-auction/v1", &[tier().tag()]]),
         scope: request.scope,
         asset: request.asset,
         buyer: request.buyer,
@@ -135,7 +154,7 @@ fn run() -> Result<()> {
             operator: operator.pk_hash(),
             offer: &bid,
             terms,
-            leaf: bank.leaf,
+            leaf,
             activate_before: 21,
         },
     )?;
@@ -143,6 +162,33 @@ fn run() -> Result<()> {
     let acceptance = operator
         .sign_message(&digest, RESERVATION_DOMAIN)
         .ok_or("reservation signature failed")?;
+    plan.verify_reservations(&[reservation.reservation()], &[acceptance], 20)?;
+    purchase.approve(&approval)?;
+    let bank = escrow::fund_with_opening(pool, delivery, terms, secret, salt)?;
+    let opening = bank.opening()?;
+    let lease = LiveLease::admit_local(
+        bank.funded_pool(),
+        request.scope,
+        QUOTE,
+        opening.index.into(),
+        terms,
+        secret,
+        salt,
+        20,
+    )?;
+    if bank.live_leaf(terms)? != leaf {
+        return Err("funding changed accepted leaf".into());
+    }
+    codec::provision(&dir, opening, terms)?;
+    let (ledger, pin) = bank.funded_pool().export_ledger()?;
+    close::retain(&dir, "funded.bin", &ledger)?;
+    eprintln!(
+        "Funded local auction lease. Retain ledger pin {}",
+        bs58::encode(pin).into_string()
+    );
+    if args[0] == "--reserve-only" {
+        return Ok(());
+    }
     let fresh_challenge = |counter: u64| {
         SessionChallenge::for_lease(
             &reservation,
@@ -233,24 +279,21 @@ fn run() -> Result<()> {
         }
     };
     // Projection, not a claim that settlement or refund already occurred.
-    let remaining = request.budget.checked_sub(paid).ok_or("budget exceeded")?;
+    let remaining = bank
+        .recovered_quote
+        .checked_sub(paid)
+        .ok_or("balance underflow")?;
     let bill = Bill::reconcile(
-        request.budget,
+        bank.recovered_quote,
         0,
         remaining,
         purchase.tokens().len() as u64,
         &[LeaseUsage { terms, paid }],
     )?;
     let accounting: serde_json::Value = serde_json::from_str(&bill.json_accounting()?)?;
-    let result = serde_json::json!({"funding":"local_fixture", "settlement":"not_submitted",
+    let result = serde_json::json!({"funding":"local_auction", "settlement":"awaiting_collection", "budget":request.budget,
         "buyer_resumed":resumed, "prompt":request.prompt, "tokens":purchase.tokens(), "projected_accounting":accounting});
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    let mut output = options.open(dir.join("result.json"))?;
-    output.write_all(&serde_json::to_vec_pretty(&result)?)?;
-    output.sync_all()?;
+    close::retain(&dir, "result.json", &serde_json::to_vec_pretty(&result)?)?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
 }
