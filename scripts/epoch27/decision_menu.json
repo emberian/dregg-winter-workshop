@@ -1,0 +1,121 @@
+{
+  "source": "Fixed portable heads in epoch27-teacher-exact.json record order",
+  "draws": 72,
+  "vocab": 248320,
+  "raw_fp32_bits": 572129280,
+  "ticks_per_logit": 8796093022208,
+  "operation": "Exact integer boost after lossless conversion of binary32. No rerounding or feedback.",
+  "challengers": "Excludes winners. Higher IDs require one extra tick to break the tie.",
+  "encoding": "18-bit winner. If budget is positive, 18-bit count and pairs of 18-bit ID with ceil(log2(budget in ticks)) bits for threshold minus one. Excludes metadata and evidence.",
+  "tiny_queries": 7875,
+  "budgets": [
+    {
+      "budget_logits": 0.0,
+      "challengers": 0,
+      "draws_with_challenger": 0,
+      "median": 0.0,
+      "max": 0,
+      "higher_id_strict_crossings": 0,
+      "sparse_payload_bits": 1296
+    },
+    {
+      "budget_logits": 0.0625,
+      "challengers": 2,
+      "draws_with_challenger": 2,
+      "median": 0.0,
+      "max": 1,
+      "higher_id_strict_crossings": 1,
+      "sparse_payload_bits": 2706
+    },
+    {
+      "budget_logits": 0.125,
+      "challengers": 2,
+      "draws_with_challenger": 2,
+      "median": 0.0,
+      "max": 1,
+      "higher_id_strict_crossings": 1,
+      "sparse_payload_bits": 2708
+    },
+    {
+      "budget_logits": 0.25,
+      "challengers": 4,
+      "draws_with_challenger": 4,
+      "median": 0.0,
+      "max": 1,
+      "higher_id_strict_crossings": 1,
+      "sparse_payload_bits": 2828
+    },
+    {
+      "budget_logits": 0.5,
+      "challengers": 8,
+      "draws_with_challenger": 8,
+      "median": 0.0,
+      "max": 1,
+      "higher_id_strict_crossings": 3,
+      "sparse_payload_bits": 3072
+    },
+    {
+      "budget_logits": 1.0,
+      "challengers": 15,
+      "draws_with_challenger": 13,
+      "median": 0.0,
+      "max": 2,
+      "higher_id_strict_crossings": 7,
+      "sparse_payload_bits": 3507
+    },
+    {
+      "budget_logits": 2.0,
+      "challengers": 34,
+      "draws_with_challenger": 22,
+      "median": 0.0,
+      "max": 4,
+      "higher_id_strict_crossings": 14,
+      "sparse_payload_bits": 4700
+    },
+    {
+      "budget_logits": 4.0,
+      "challengers": 106,
+      "draws_with_challenger": 32,
+      "median": 0.0,
+      "max": 15,
+      "higher_id_strict_crossings": 48,
+      "sparse_payload_bits": 9270
+    },
+    {
+      "budget_logits": 8.0,
+      "challengers": 791,
+      "draws_with_challenger": 43,
+      "median": 2.0,
+      "max": 222,
+      "higher_id_strict_crossings": 282,
+      "sparse_payload_bits": 53216
+    },
+    {
+      "budget_logits": 16.0,
+      "challengers": 120600,
+      "draws_with_challenger": 71,
+      "median": 98.0,
+      "max": 36340,
+      "higher_id_strict_crossings": 46538,
+      "sparse_payload_bits": 7841592
+    },
+    {
+      "budget_logits": 32.0,
+      "challengers": 15897268,
+      "draws_with_challenger": 72,
+      "median": 247774.5,
+      "max": 248319,
+      "higher_id_strict_crossings": 15029518,
+      "sparse_payload_bits": 1049222280
+    },
+    {
+      "budget_logits": 64.0,
+      "challengers": 17878968,
+      "draws_with_challenger": 72,
+      "median": 248319.0,
+      "max": 248319,
+      "higher_id_strict_crossings": 16986379,
+      "sparse_payload_bits": 1197893448
+    }
+  ]
+}
