@@ -95,7 +95,7 @@ async function provision() {
 
 // Decode the transaction independently of the wallet. Re-run it at its
 // pre-state so each refusal has a successful control at the exact same root.
-async function checkSpend(receipt, payout, recipient) {
+async function checkSpend(receipt, payout, recipient, change = false, scan = false) {
   const {from, to, input:data, value} = await rpc("eth_getTransactionByHash", receipt.transactionHash);
   assert.equal(data.slice(0,10), selector("spendDelivered(bytes,bytes,bytes)"));
   const abi = bytes(data).subarray(4);
@@ -106,15 +106,21 @@ async function checkSpend(receipt, payout, recipient) {
   };
   const [statement, memo, proof] = [0,1,2].map(field);
   assert.equal(statement.length, 352);
-  assert.equal(memo.length, payout ? 0 : 6386);
+  assert.equal(memo.length, payout && !change ? 0 : 6386);
   assert.equal(proof.subarray(0,8).toString(), "DWWP3S03");
   assert.equal(BigInt(hex(statement.subarray(256,288))), payout);
   assert.equal(BigInt(hex(statement.subarray(288,320))), BigInt(recipient));
+  if (memo.length) {
+    for (const start of [8,2134,4260]) {
+      assert.equal(memo.subarray(start,start+8).toString(),scan ? "DRGSCAN1" : "DRGDISC2");
+      if (scan) assert.equal(memo.readUInt16BE(start+8),0);
+    }
+  }
   const memoHash = digest(memo);
   assert.equal(hex(statement.subarray(320)), memoHash);
   // Cash-out proves canonical empty preimages but publishes absent outputs.
   const published = Buffer.from(statement);
-  if (payout) published.fill(0, 128, 224);
+  if (payout && !change) published.fill(0, 128, 224);
   const statementHash = digest(Buffer.concat([Buffer.from("DRGPOOL5/EVM/SPEND/v1"),
     published.subarray(0,256), published.subarray(272,288), published.subarray(300)]));
   const events = receipt.logs.filter(log => log.address === to);
@@ -242,19 +248,36 @@ async function device(origin, deployment, owner) {
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     return descriptor;
   }
-  async function review(action, amount, recipient) {
+  async function review(action, amount, recipient, {first, second, change} = {}) {
     await page.click("#eth-" + action);
-    if (action === "withdraw") {
-      const option = page.locator("#eth-note option").filter({hasText:amount + " ETH"});
-      await page.selectOption("#eth-note", await option.getAttribute("value"));
-    } else if (amount) await page.fill("#eth-amount", amount);
+    const select = async (id, value) => {
+      const option = page.locator(id + " option").filter({hasText:value + " ETH"});
+      await page.selectOption(id, await option.getAttribute("value"));
+    };
+    if (first || action === "withdraw") await select("#eth-note", first ?? amount);
+    if (second) {
+      assert.equal(await page.inputValue("#eth-note-extra"), "-1");
+      const main = await page.inputValue("#eth-note");
+      assert.equal(await page.locator('#eth-note-extra option[value="'+main+'"]').count(), 0);
+      await select("#eth-note-extra", second);
+    }
+    if (amount && (action !== "withdraw" || first)) await page.fill("#eth-amount", amount);
     if (recipient) await page.fill("#eth-recipient", recipient);
+    if (action === "withdraw" && change && change !== "0")
+      assert.equal(await page.inputValue("#eth-change-mode"), "scan");
     if (action !== "publish") await page.click("#eth-review");
     await expect("#eth-confirm:enabled");
     const summary = await page.locator(".eth-edit dl").innerText();
     assert.ok(summary.includes(owner));
     assert.ok(summary.includes(action === "withdraw" || action === "send" ? verifier : vault));
     if (amount) assert.ok(summary.includes(amount + " ETH"));
+    if (recipient) assert.equal(await page.innerText("#eth-delivery-mode"),
+      recipient.startsWith("dreggfi5-scan:") ? "Local scan without routing hints" : "Standard routing hints");
+    if (second) assert.match(summary, /Leaf [0-9]+ and leaf [0-9]+/);
+    if (change != null) assert.equal(await page.innerText("#eth-reviewed-change"), change + " ETH");
+    if (action === "withdraw" && change && change !== "0")
+      assert.equal(await page.innerText("#eth-delivery-mode"), "Local scan without routing hints");
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
   }
   async function confirm({pending = false, loseReply = false} = {}) {
     const start = performance.now();
@@ -401,28 +424,104 @@ async function checkWallet(origin, manifest, alice, bob) {
   await bob.open("0.0006");
   console.log("Recovered delivered funds and change separately, including mixed deposits.", proofBytes, "proof bytes.");
 
-  async function withdraw(device, units, left) {
+  async function withdraw(device, units, left, selection) {
     const recipient = device.wallet.account;
-    await device.review("withdraw", "0.000" + units);
+    await device.review("withdraw", "0.000" + units, undefined, selection);
     const before = await balance(recipient);
     const receipt = await device.confirm();
     assert.equal(receipt.to, verifier);
     const fee = BigInt(receipt.gasUsed) * BigInt(receipt.effectiveGasPrice);
     const amount = BigInt(units) * unit;
     assert.equal(await balance(recipient) - before + fee, amount);
-    await checkSpend(receipt, amount, recipient);
+    await checkSpend(receipt, amount, recipient, !!selection?.partial, !!selection?.partial);
     await device.checkBalance(left);
     await device.cold();
     await device.open(left);
+    return Number(receipt.gasUsed);
   }
   await rejectChanges(manifest, bob, alice, "withdraw", "0.0006", "0.0006");
-  await withdraw(bob, 6, "0");
-  await reserves(5n);
-  await withdraw(alice, 4, "0.0001");
-  await reserves(1n);
-  await withdraw(alice, 1, "0");
+  // Same two funded leaves in three histories. First price two separate
+  // exits, then a joint exit, then keep both notes in the private economy.
+  const branch = async run => {
+    const id = await rpc("evm_snapshot");
+    const result = await run();
+    await alice.cold();
+    assert.equal(await rpc("evm_revert", id), true);
+    await alice.open("0.0005");
+    await reserves(11n);
+    return result;
+  };
+  const split = await branch(async () => {
+    const first = await withdraw(alice, 4, "0.0001");
+    await reserves(7n);
+    return first + await withdraw(alice, 1, "0");
+  });
+  const mixed = {first:"0.0004", second:"0.0001", change:"0"};
+  const joined = await branch(() => withdraw(alice, 5, "0", mixed));
+  assert.ok(joined < split);
+  console.log(JSON.stringify({split,joined,saved:split-joined}));
+
+  // A third independent resident credential. The receiver does not have
+  // to withdraw in order to pay a different Dregg address.
+  const carol = await device(origin, manifest, (await rpc("eth_accounts"))[3]);
+  const descriptor = await carol.open("0");
+  const third = await carol.page.inputValue("#eth-scan-code");
+  assert.equal(third, "dreggfi5-scan:" + manifest.scope + ":" + descriptor.slice(9));
+  const secondCode = await bob.page.inputValue("#eth-scan-code");
+  await carol.cold();
+  const publish = async device => {
+    await device.review("publish");
+    return Number((await device.confirm()).gasUsed);
+  };
+  await alice.page.click("#eth-send");
+  await alice.page.fill("#eth-recipient", secondCode.replace(manifest.scope, "0x"+"00".repeat(32)));
+  await alice.page.fill("#eth-amount", "0.0001");
+  await alice.page.click("#eth-review");
+  await alice.page.locator("#eth-error").filter({hasText:"different pool"}).waitFor();
+  assert.equal(await alice.page.isVisible("#eth-confirm"), false);
+  await alice.page.locator(".eth-edit button").filter({hasText:"Cancel"}).click();
+  await alice.review("send","0.0005",secondCode,mixed);
+  const topUp = await alice.confirm();
+  await checkSpend(topUp,0n,0n,false,true);
+  await alice.checkBalance("0");
+  await alice.cold();
+  await bob.cold();
+  await bob.open("0.0006");
+  const topUpRoot = await publish(bob);
+  await bob.cold();
+  await bob.open("0.0011");
+  await bob.review("send","0.0009",third,{first:"0.0006", second:"0.0005", change:"0.0002"});
+  const onward = await bob.confirm();
+  await checkSpend(onward,0n,0n,false,true);
+  await reserves(11n);
+  await bob.cold();
+  await carol.open("0");
+  const onwardRoot = await publish(carol);
+  await carol.cold();
+  await carol.open("0.0009");
+  // Older-wallet recovery is available by explicit choice. Confirming
+  // nothing must leave a later review on the scan preference.
+  await carol.page.click("#eth-withdraw");
+  await carol.page.fill("#eth-amount","0.0003");
+  await carol.page.selectOption("#eth-change-mode","standard");
+  await carol.page.click("#eth-review");
+  await carol.page.waitForSelector("#eth-confirm:enabled");
+  assert.equal(await carol.page.innerText("#eth-delivery-mode"),"Standard routing hints");
+  await carol.page.locator(".eth-edit button").filter({hasText:"Cancel"}).click();
+  const partial = await withdraw(carol,3,"0",{first:"0.0009",change:"0.0006",partial:true});
+  await reserves(8n);
+  const partialRoot = await publish(carol);
+  await carol.cold();
+  await carol.open("0.0006");
+  await bob.open("0.0002");
+  const last = await withdraw(carol,6,"0");
+  await reserves(2n);
+  const changeExit = await withdraw(bob,2,"0");
   await reserves(0n);
-  console.log("S03 memo, proof and replay refusals passed. Both balances, vault ETH and liability ended at zero.");
+  await alice.open("0");
+  console.log(JSON.stringify({topUp:Number(topUp.gasUsed),topUpRoot,onward:Number(onward.gasUsed),
+    onwardRoot,partial,partialRoot,last,changeExit}));
+  console.log("S03 scan and standard delivery, proof and replay checks passed. Three wallets, vault ETH and liability ended at zero.");
 }
 
 const manifestBytes = () => readFileSync(join(tmp, "deployment", "ethereum-deployment.json"));

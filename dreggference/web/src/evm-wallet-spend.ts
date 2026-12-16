@@ -1,10 +1,11 @@
 import { bytesToHex, hexToBytes, randomBytes, textBytes } from "./encoding";
+import { encodeScanMemo } from "./evm-scan-memo";
 import { encodeDeliveredSpend } from "./evm-delivered-exit";
 import { evmMemoHash, evmSpendDigest, type discoverUnspentEvmPayments } from "./evm-discovery";
 import type { EvmJoinSplit, EvmNote, VaultWasm, WalletDescriptor } from "./vault";
 
 type Payment = Awaited<ReturnType<typeof discoverUnspentEvmPayments>>[number];
-type Destination = { descriptor: WalletDescriptor; amount: bigint } | { address: string };
+type Destination = { descriptor: WalletDescriptor; amount: bigint; scan?: boolean } | { address: string; withdrawal?: bigint; scan?: boolean };
 const hex = (bytes: Uint8Array) => "0x" + bytesToHex(bytes);
 const same = (a: Uint8Array, b: Uint8Array) => a.length === b.length && a.every((v, i) => v === b[i]);
 
@@ -25,56 +26,92 @@ function payoutAddress(address: string, snapshot: Payment["snapshot"]) {
   return hexToBytes(address, 20);
 }
 
-/** Build one S03 spend locally from the wallet's verified, unspent leaf.
+// Ordinary transfers and partial exits only. The RFQ protocol fixes its payout
+// slot by agreement. Keep the encryption key and note together in every swap.
+function permuteDelivery(notes: EvmJoinSplit["outputs"], keys: [WalletDescriptor, WalletDescriptor, WalletDescriptor]) {
+  for (let i = 2; i > 0; i--) {
+    const limit = 256 - 256 % (i + 1);
+    let r;
+    do { r = randomBytes(1)[0]!; } while (r >= limit);
+    const j = r % (i + 1);
+    [notes[i], notes[j]] = [notes[j]!, notes[i]!];
+    [keys[i], keys[j]] = [keys[j]!, keys[i]!];
+  }
+  return keys;
+}
+
+/** Build an S03 spend from one or two explicitly selected, verified leaves.
  * The caller pins the deployment before discovery and submits to its router.
  * The digest identifies the resulting Delivery event, including on cash-out. */
 export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescriptor,
-  payment: Payment, destination: Destination, spendVkDigest: string): Promise<{ data: string; digest: string }> {
+  payment: Payment, destination: Destination, spendVkDigest: string, additional?: Payment): Promise<{ data: string; digest: string }> {
   // Capture the entire review before yielding. In particular, a concurrent
   // rescan must not change the note, its membership path or the change amount.
-  const { note, snapshot } = structuredClone(payment);
+  const [first, second] = structuredClone([payment, additional] as const);
+  const { note, snapshot } = first;
   const sender = descriptor.raw.slice();
   destination = structuredClone(destination);
-  if ("address" in destination && ("descriptor" in destination || "amount" in destination))
-    throw new Error("Choose either a private payment or a full withdrawal.");
+  if (("address" in destination && ("descriptor" in destination || "amount" in destination)) ||
+      ("descriptor" in destination && "withdrawal" in destination))
+    throw new Error("Choose either a private payment or a withdrawal.");
   const { poolScope, root, paths, indices, sepoliaPins } = snapshot;
   const key = spendVkDigest.toLowerCase();
   if (!/^0x[0-9a-f]{64}$/.test(key) || BigInt(key) === 0n ||
       (sepoliaPins && (key !== sepoliaPins.spendVkDigest || snapshot.scope !== sepoliaPins.scope)) ||
       hex(await vault.evmProgramKey()) !== key)
     throw new Error("The prover key or pool scope differs from the deployment.");
-  if (snapshot.state !== "verified" || hex(poolScope) !== snapshot.scope || hex(root) !== snapshot.current ||
-      !Number.isInteger(indices[0]) || indices[0] < 0 || indices[0] >= snapshot.count)
-    throw new Error("Refresh the wallet to verify this note's membership.");
-  if (note.asset.length !== 32 || note.asset.some(Boolean))
-    throw new Error("Only native ETH notes can be spent here.");
-  if (typeof note.amount !== "bigint" || note.amount <= 0n || note.amount >= 1n << 128n)
-    throw new Error("Invalid ETH note amount.");
   const self = await vault.descriptor();
-  if (!same(sender, self.raw) || !same(note.ownerRoot, self.ownerRoot))
-    throw new Error("This note does not belong to the open wallet.");
-  if (!same(note.commitment, snapshot.commitments[0]!) ||
-      !same(note.commitment, await vault.evmCommitment(note.asset, note)))
-    throw new Error("The note does not match its published commitment.");
+  if (!same(sender, self.raw)) throw new Error("The open wallet changed.");
+  if (second && second.snapshot.indices[0] === indices[0])
+    throw new Error("Choose two different notes.");
+  for (const { note: input, snapshot: s } of second ? [first, second] : [first]) {
+    if (s.state !== "verified" || hex(s.poolScope) !== snapshot.scope || hex(s.root) !== snapshot.current ||
+        s.scope !== snapshot.scope || s.current !== snapshot.current || s.chainId !== snapshot.chainId ||
+        s.to !== snapshot.to || s.hash !== snapshot.hash || s.block !== snapshot.block || s.count !== snapshot.count ||
+        !Number.isInteger(s.indices[0]) || s.indices[0] < 0 || s.indices[0] >= s.count)
+      throw new Error("Refresh the wallet to verify both paths at the same block.");
+    if (input.asset.length !== 32 || input.asset.some(Boolean) || input.appTag?.some(Boolean))
+      throw new Error("Only standard native ETH notes can be spent here.");
+    if (typeof input.amount !== "bigint" || input.amount <= 0n || input.amount >= 1n << 128n)
+      throw new Error("Invalid ETH note amount.");
+    if (!same(input.ownerRoot, self.ownerRoot))
+      throw new Error("This note does not belong to the open wallet.");
+    if (!same(input.commitment, s.commitments[0]!) ||
+        !same(input.commitment, await vault.evmCommitment(input.asset, input)))
+      throw new Error("The note does not match its published commitment.");
+  }
+  const total = note.amount + (second?.note.amount ?? 0n);
+  if (total >= 1n << 128n) throw new Error("The combined amount exceeds the vault limit.");
 
   const fresh = (amount = 0n, ownerRoot = self.ownerRoot): EvmNote => ({ amount, ownerRoot, salt: randomBytes(24) });
   let outputs: EvmJoinSplit["outputs"], memo: Uint8Array, recipient: Uint8Array, withdrawal: bigint;
   if ("address" in destination) {
     recipient = payoutAddress(destination.address, snapshot);
-    withdrawal = note.amount;
-    // The cash-out router recognizes exactly three canonical empty preimages.
-    const empty = () => ({ amount: 0n, ownerRoot: new Uint8Array(32), salt: new Uint8Array(24) });
-    outputs = [empty(), empty(), empty()];
-    memo = new Uint8Array();
+    withdrawal = destination.withdrawal === undefined ? total : destination.withdrawal;
+    if (typeof withdrawal !== "bigint" || withdrawal <= 0n || withdrawal > total)
+      throw new Error("Withdraw a positive amount within the selected balance.");
+    if (withdrawal === total) {
+      // The cash-out router recognizes exactly three canonical empty preimages.
+      const empty = () => ({ amount: 0n, ownerRoot: new Uint8Array(32), salt: new Uint8Array(24) });
+      outputs = [empty(), empty(), empty()];
+      memo = new Uint8Array();
+    } else {
+      outputs = [fresh(total - withdrawal), fresh(), fresh()];
+      const keys = permuteDelivery(outputs, [self, self, self]);
+      const sealed = await vault.sealEvmMemo(poolScope, note.asset, outputs, keys, 3);
+      memo = destination.scan ? encodeScanMemo(sealed, keys) : sealed;
+    }
   } else {
     const { amount } = destination;
-    if (typeof amount !== "bigint" || amount <= 0n || amount > note.amount)
-      throw new Error("Send a positive amount no larger than the selected ETH note.");
+    if (typeof amount !== "bigint" || amount <= 0n || amount > total)
+      throw new Error("Send a positive amount within the selected balance.");
     const receiver = await vault.validateDescriptor(destination.descriptor.raw);
     if (!same(receiver.ownerRoot, destination.descriptor.ownerRoot))
       throw new Error("The recipient differs from the receiving address.");
-    outputs = [fresh(amount, receiver.ownerRoot), fresh(note.amount - amount), fresh()];
-    memo = await vault.sealEvmMemo(poolScope, note.asset, outputs, [receiver, self, self]);
+    outputs = [fresh(amount, receiver.ownerRoot), fresh(total - amount), fresh()];
+    const keys = permuteDelivery(outputs, [receiver, self, self]);
+    const sealed = await vault.sealEvmMemo(poolScope, note.asset, outputs, keys);
+    memo = destination.scan ? encodeScanMemo(sealed, keys) : sealed;
     withdrawal = 0n;
     recipient = new Uint8Array(20);
   }
@@ -82,7 +119,8 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
     asset: note.asset, poolScope, root, outputs, withdrawal, recipient, memoHash: evmMemoHash(memo),
     inputs: [
       { note, index: indices[0], path: paths[0] },
-      { note: fresh(), index: indices[1], path: paths[1], dummy: true },
+      second ? { note: second.note, index: second.snapshot.indices[0], path: second.snapshot.paths[0] }
+        : { note: fresh(), index: indices[1], path: paths[1], dummy: true },
     ],
   };
   const preview = await vault.previewEvm(spend);
@@ -92,6 +130,6 @@ export async function buildEvmSpend(vault: VaultWasm, descriptor: WalletDescript
   const data = encodeDeliveredSpend(statement, memo, proofBytes);
   // NativePayment.cashOut verifies the above statement but publishes absent
   // slots in place of its three empty-note commitments.
-  const delivery = withdrawal ? evmSpendDigest(statement.slice().fill(0, 128, 224)) : digest;
+  const delivery = memo.length === 0 ? evmSpendDigest(statement.slice().fill(0, 128, 224)) : digest;
   return { data, digest: hex(delivery) };
 }

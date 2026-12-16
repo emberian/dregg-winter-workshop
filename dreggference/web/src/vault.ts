@@ -1,3 +1,5 @@
+import { keccak_256 } from "@noble/hashes/sha3.js";
+import { isScanMemo, scanCandidate } from "./evm-scan-memo";
 import { inlineVault, threadedVault } from "./vault-urls";
 import {
   bytesToBase64,
@@ -566,6 +568,10 @@ export interface VaultLoadOptions {
 }
 
 export class VaultWasm {
+  // Only negative decryptions, scoped to the lifetime of one open vault.
+  // Never cache a balance, path, burn decision or decrypted record here.
+  private scanSession: { directory: Uint8Array; misses: Set<string> } | undefined;
+
   private constructor(private readonly backend: VaultBackend) {}
 
   /**
@@ -598,6 +604,7 @@ export class VaultWasm {
 
   /** Stop the threaded vault's workers. The instance is unusable afterwards. */
   dispose(): void {
+    this.scanSession = undefined;
     this.backend.dispose();
   }
 
@@ -606,15 +613,18 @@ export class VaultWasm {
   }
 
   async open(prf: Uint8Array): Promise<WalletDescriptor> {
+    this.scanSession = undefined;
     expectLength(prf, 32, "WebAuthn PRF output");
     const descriptor = descriptorFromFields(unpackFields(await this.call("dw_vault_open", [prf, new Uint8Array(32)])));
     await this.call("chan_new", [u64le(1), randomBytes(32)], "pz");
     await this.call("session_open", [prf, randomBytes(12)], "pz");
+    this.scanSession = { directory: descriptor.dirId.slice(), misses: new Set() };
     return descriptor;
   }
 
   /** `dw_vault_clear` also zeroizes the module's result buffer. */
   async clear(): Promise<void> {
+    this.scanSession = undefined;
     await this.call("dw_vault_clear", []);
     await this.call("chan_clear", [], "pz");
   }
@@ -706,7 +716,20 @@ export class VaultWasm {
   }
 
   async discoverEvmNotes(scope: Uint8Array, memo: Uint8Array) {
+    const session = this.scanSession;
+    let miss: string | undefined;
+    if (isScanMemo(memo)) {
+      if (!session) throw new Error("Wallet locked. Unlock to scan encrypted notes.");
+      expectLength(scope, 32, "Pool scope");
+      miss = bytesToHex(keccak_256(concatBytes(scope, memo)));
+      if (session.misses.has(miss)) return [];
+      // The verifier and delivery log use the original wire. Only this private
+      // copy enters custody with the three candidate hints reconstructed.
+      memo = scanCandidate(memo, session.directory);
+    }
     const raw=await this.call("dw_evm_discover",[scope,memo]);
+    if (miss && session && this.scanSession === session && raw.length === 0 && session.misses.size < 8192)
+      session.misses.add(miss);
     if (raw.length % 137) throw new Error("Malformed EVM discovery result");
     const result=[];
     for(let at=0;at<raw.length;at+=137) {
