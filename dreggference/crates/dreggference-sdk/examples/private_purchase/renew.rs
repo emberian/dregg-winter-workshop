@@ -1,6 +1,9 @@
 //! Refresh only the path of an already earned encrypted claim. Private
 //! workshop directories, one trusted ordered market, no buyer or inference.
-use super::{cold::codec, escrow, tier, verify, LocalMarket, QUOTE};
+use super::{
+    cold::{codec, opening},
+    escrow, tier, verify, LocalMarket, QUOTE,
+};
 use dreggference_sdk::dreggfi_router::{draw_os_bytes, ChainShieldedPool};
 use dreggference_wire::{pool5::pool5_nullifier, tab_voucher::TabTickFrame};
 use solana_address::Address;
@@ -68,7 +71,8 @@ fn validate(dir: &Path, pool: &ChainShieldedPool, nf: Word, refund: Word) -> Res
         || claim.stmt.payer_refund_cm != refund
         || claim.stmt.pool_root != pool.current_root()
         || claim.stmt.expiry_slot != 500
-        || claim.envelopes.len() != 2
+        || claim.stmt.payee_proceeds_cm == [0; 32]
+        || claim.envelopes.len() != 1 + usize::from(refund != [0; 32])
     {
         return Err("claim binding mismatch".into());
     }
@@ -97,18 +101,19 @@ pub(super) fn run(dir: &Path) -> Result<()> {
         .mode(0o600)
         .open(dir.join("exit.lock"))?;
     lock.try_lock()?;
-    let (mut o, terms) = codec::read_opening(dir, 5, 2, 500)?;
+    let (mut o, terms) = opening(dir)?;
     if o.worker.owner_root != escrow::worker_root()? {
         return Err("wrong fixture participants".into());
     }
     let frame = exact::<108>(File::open(dir.join("earned"))?)?;
     let tick = verify(terms, o.scope, &frame)?;
-    if !(1..=4).contains(&tick) || terms.unit_price != 2 {
+    if !(1..=4).contains(&tick) || u64::from(tick) > terms.max_ticks || terms.unit_price != 2 {
         return Err("invalid earned tick or price".into());
     }
     let amount = terms.unit_price * u64::from(tick);
     let (index, secret) = (o.index, o.secret);
-    let channel = terms.channel_note(QUOTE, 10, &o.secret, o.salt);
+    let reserved = terms.registered_amount().map_err(|_| "invalid reserve")?;
+    let channel = terms.channel_note(QUOTE, reserved, &o.secret, o.salt);
     let leaf = channel.commitment();
     let nf = pool5_nullifier(
         &terms.channel_key(&o.secret),
@@ -121,9 +126,14 @@ pub(super) fn run(dir: &Path) -> Result<()> {
     }
     // A valid older voucher for the same channel has the same nullifier.
     // The deterministic refund commitment also fixes the exact paid amount.
-    let refund = terms
-        .payer_refund_note(QUOTE, 10 - amount, o.salt)
-        .commitment();
+    // An exhausted two-tick suffix has no refund output.
+    let refund = if amount == reserved {
+        [0; 32]
+    } else {
+        terms
+            .payer_refund_note(QUOTE, reserved - amount, o.salt)
+            .commitment()
+    };
     let pointer = dir.join("renewed.pin");
     let selected = match pointer.symlink_metadata() {
         Ok(m) if m.is_file() => Some(exact::<32>(File::open(&pointer)?)?),

@@ -1,5 +1,7 @@
 # What can a disconnected encrypted worker still collect?
 
+**16 December update.** The [two-tick successor](compute-tender.md) also renews. The opening must reproduce exactly one registered schedule. An exhausted successor has one output, a zero refund commitment and the full four units due.
+
 15 December 2026 · hbox · fixed R1 Everyday80 private auction example
 
 A provider can now refresh an earned claim after unrelated transactions

@@ -71,6 +71,7 @@ struct Purchase {
     mode: String,
     prefix: usize,
     replayed: usize,
+    operator: u8,
 }
 impl Purchase {
     fn open(mode: String) -> std::io::Result<Self> {
@@ -80,8 +81,19 @@ impl Purchase {
             std::io::stdin().read_exact(bytes)?;
         }
         let [seed, scope, leaf, worker, buyer, root] = info;
+        let mut operator = [46];
+        if mode == "suffix" {
+            std::io::stdin().read_exact(&mut operator)?;
+            assert!(matches!(operator[0], 46 | 47));
+        }
         let payer = dreggference_wire::pool5_payword::ShieldedPayWordPayer::new(
-            seed, scope, 5, 2, 500, worker, buyer,
+            seed,
+            scope,
+            if mode == "suffix" { 2 } else { 5 },
+            2,
+            500,
+            worker,
+            buyer,
         )
         .unwrap();
         assert_eq!(payer.terms().pay_root, root);
@@ -110,6 +122,7 @@ impl Purchase {
             mode,
             prefix,
             replayed: 0,
+            operator: operator[0],
         })
     }
     fn release(&mut self, completed: usize) -> std::io::Result<()> {
@@ -455,7 +468,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let funded = purchase.is_some();
     let suffix = purchase.as_ref().is_some_and(|p| p.mode == "suffix");
-    let seed = if suffix { [47u8; 57] } else { [46u8; 57] };
+    let seed = [purchase.as_ref().map_or(46, |p| p.operator); 57];
     fs::write(&key, seed)?;
     let sk = Ed448SigningKey::from_seed(seed);
     if funded {
@@ -656,12 +669,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         audit_time: Duration::ZERO,
     };
     let weights = model.trunk_only_weights();
-    for (i, w) in weights.iter().enumerate().skip(prefix) {
-        run.client
-            .as_mut()
-            .unwrap()
-            .register_manifest_index(&w.name, i as u32);
-        run.prepare_weight(w)?;
+    if let Some(dir) = run.memo_dir.as_ref().filter(|_| scope != Scope::Gate) {
+        let window = env::var("DPW_REGISTRATION_WINDOW")
+            .unwrap_or_else(|_| "16".into())
+            .parse()?;
+        let registered = run.client.as_mut().unwrap().register_cached_ptq1_batch(
+            &weights[prefix..],
+            prefix as u32,
+            dir,
+            window,
+        )?;
+        for (summary, hit) in registered {
+            run.worker_setup_ms += summary.remote_setup_ms;
+            run.memo_hits += usize::from(hit);
+        }
+    } else {
+        for (i, w) in weights.iter().enumerate().skip(prefix) {
+            run.client
+                .as_mut()
+                .unwrap()
+                .register_manifest_index(&w.name, i as u32);
+            run.prepare_weight(w)?;
+        }
     }
     report!(
         "prepare {:?} worker_setup_ms={:.2} memo_hits={}",

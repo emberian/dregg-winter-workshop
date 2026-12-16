@@ -10,6 +10,8 @@ mod escrow;
 mod handoff;
 #[path = "private_purchase/renew.rs"]
 mod renew;
+#[path = "private_purchase/tender.rs"]
+mod tender;
 use dreggference_sdk::dreggfi_router::{
     draw_os_bytes, local_market::LocalMarket, DreggFiClientWallet,
 };
@@ -104,6 +106,7 @@ fn mailbox(
     ] {
         pipe.write_all(b)?;
     }
+    pipe.write_all(&terms.max_ticks.to_le_bytes())?;
     pipe.write_all(wire)?;
     drop(pipe);
     let response = r.wait_with_output()?;
@@ -134,7 +137,12 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected renew DIR, resident, full, cut, kill, suffix, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+        .ok_or("expected renew DIR, resident, full, cut, kill, suffix, audit DIR, balance, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+    if arg == "audit" {
+        return handoff::audit(Path::new(
+            &env::args_os().nth(2).ok_or("expected audit DIR")?,
+        ));
+    }
     if arg == "balance" {
         return handoff::balance();
     }
@@ -154,11 +162,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::io::stdin().read_exact(b)?;
         }
         let [pay_root, payee_owner_root, payer_refund_owner_root, scope] = public;
+        let mut capacity = [0; 8];
+        std::io::stdin().read_exact(&mut capacity)?;
         let terms = Terms {
             pay_root,
             payee_owner_root,
             payer_refund_owner_root,
-            max_ticks: 5,
+            max_ticks: u64::from_le_bytes(capacity),
             unit_price: 2,
             expiry_slot: 500,
         };
@@ -176,6 +186,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().write_all(&[tick as u8])?;
         return Ok(());
     }
+    // A bad benchmark option must fail before committing an auction spend.
+    if let Some(raw) = env::var_os("DPW_REGISTRATION_WINDOW") {
+        if !matches!(
+            raw.to_str().and_then(|x| x.parse::<usize>().ok()),
+            Some(1..=16)
+        ) {
+            return Err("expected registration window 1..=16".into());
+        }
+    }
     if arg == "suffix" && env::var_os("DREGG_MARKET_ROOT").is_none() {
         return Err("suffix requires an ordered market".into());
     }
@@ -189,14 +208,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         escrow::configure_buyer_from_env()?;
         if escrow::buyer_prf()? != [42; 32]
-            || escrow::worker_prf()? != [if arg == "suffix" { 45 } else { 43 }; 32]
+            || (arg != "suffix" && escrow::worker_prf()? != [43; 32])
             || !matches!(
                 env::var("DREGG_AUCTION_TIER").as_deref(),
                 Err(env::VarError::NotPresent) | Ok("Everyday80")
             )
         {
             return Err(
-                "shared encrypted purchase requires buyer 42, worker 43 (45 for suffix) and Everyday80".into(),
+                "shared encrypted purchase requires buyer 42, worker 43 (auctioned for suffix) and Everyday80".into(),
             );
         }
         for name in [
@@ -292,30 +311,24 @@ fn purchase(
         .map(|root| LocalMarket::open(Path::new(&root)))
         .transpose()?;
     let mut seed: [u8; 32] = draw_os_bytes().unwrap();
-    let terms = Terms::open_registered(
-        &seed,
-        5,
-        2,
-        500,
-        if arg == "suffix" { root(45) } else { root(43) },
-        root(42),
-    )
-    .unwrap();
-    assert!(
-        terms.max_ticks <= dreggference_wire::pool5_payword::POOL5_PAYWORD_DEFAULT_MAX_STEPS as u64
-    );
     let t;
-    let mut bank = if arg == "suffix" {
+    let (mut bank, terms, award) = if arg == "suffix" {
         t = Instant::now();
-        replacement(market.as_ref().ok_or("missing market")?, terms)?
+        let (bank, terms, award) = replacement(market.as_ref().ok_or("missing market")?, &seed)?;
+        (bank, terms, Some(award))
     } else {
         let (host, delivery) =
             escrow::auction_on(market.as_ref().and_then(LocalMarket::pool).cloned())?;
         eprintln!("auction {:?}", start.elapsed());
         t = Instant::now();
-        escrow::fund(host, delivery, terms)?
+        let terms = Terms::open_registered(&seed, 5, 2, 500, root(43), root(42)).unwrap();
+        (escrow::fund(host, delivery, terms)?, terms, None)
     };
+    let winner = award.as_ref().map_or(43, tender::Tender::worker);
     let leaf = bank.live_leaf(terms)?;
+    if let Some(a) = &award {
+        a.reserve(&dir, terms, leaf)?;
+    }
     // Optional cold exit. Publish the funding snapshot before work starts,
     // and hand the expected digest and lease identity to a separate holder.
     let exit = if let Some(path) = env::var_os("DREGG_EXIT_PIN") {
@@ -388,14 +401,14 @@ fn purchase(
     if !shared {
         cold::provision(&dir, bank.opening()?, terms)?;
     }
+    if let Some(a) = &award {
+        a.check(&dir, terms, leaf)?;
+    }
     if let Some((operator, _)) = resident {
         publish(operator, leaf, 0)?;
     } else {
         publish(&dir, leaf, cursor(arg, 0))?;
-        fs::write(
-            dir.join("key"),
-            [if arg == "suffix" { 47u8 } else { 46 }; 57],
-        )?;
+        fs::write(dir.join("key"), [if winner == 45 { 47u8 } else { 46 }; 57])?;
     }
     let outbox = dir.with_file_name(format!("buyer-{}-{run}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
@@ -449,10 +462,7 @@ fn purchase(
         .arg("prove")
         .arg(&dir)
         .env_clear()
-        .env(
-            "DREGG_LOCAL_WORKER",
-            if arg == "suffix" { "45" } else { "43" },
-        )
+        .env("DREGG_LOCAL_WORKER", winner.to_string())
         .env("RAYON_NUM_THREADS", "2")
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
@@ -675,6 +685,13 @@ fn serve(
         input.write_all(b)?;
     }
 
+    if arg == "suffix" {
+        input.write_all(&[if terms.payee_owner_root == root(45) {
+            47
+        } else {
+            46
+        }])?;
+    }
     let expected = match arg {
         "full" | "resume" => 4,
         "endwithhold" => 3,

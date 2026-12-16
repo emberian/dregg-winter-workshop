@@ -1,0 +1,213 @@
+//! Two fixture operators bid using the same keys pinned for DPW receipts.
+use super::*;
+use dreggference_node::{paid_service::REGISTERED, receipt_pq::ReceiptPqKey};
+use dreggference_sdk::provider_market::{
+    BuyerPolicy, Market, Offer, Plan, Request, Reservation, SignedOffer, WorkerPin,
+    RESERVATION_DOMAIN,
+};
+use dreggference_wire::receipt::sha256;
+
+type Word = [u8; 32];
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+const NOW: u64 = 450;
+
+pub(super) struct Tender {
+    nonce: Word,
+    request: Request,
+    pins: [WorkerPin; 2],
+    bids: [SignedOffer; 2],
+    plan: Plan,
+    winner: usize,
+}
+
+fn key(i: usize) -> ReceiptPqKey {
+    ReceiptPqKey::from_classical_seed(&[46 + i as u8; 57])
+}
+
+fn select(request: &Request, pins: &[WorkerPin; 2], bids: &[SignedOffer; 2]) -> Result<Plan> {
+    // Both signed quotes are mandatory. Omission cannot change the award.
+    for (bid, pin) in bids.iter().zip(pins) {
+        bid.verify(request, *pin, NOW)?;
+    }
+    let policy = BuyerPolicy {
+        ticks: 2,
+        cap: 4,
+        max_price: 2,
+        incumbent: None,
+        switch_cost: 0,
+    };
+    let plan = Market::default().award(request, &policy, pins, bids, NOW)?;
+    if plan.leases.len() != 1 || plan.leases[0].ticks != 2 || plan.reserved != 4 {
+        return Err("expected one complete two-group award".into());
+    }
+    Ok(plan)
+}
+
+impl Tender {
+    fn request(prefix: &handoff::Prefix, nonce: Word) -> Request {
+        Request {
+            // Commit to the one-use generation, funding pin, nullifier,
+            // amount and verified voucher without publishing that preimage.
+            id: sha256(&[
+                b"bonsai/private-successor/v1",
+                &nonce,
+                &prefix.leaf,
+                &prefix.authority,
+                &sha256(&[&prefix.authorized]),
+                b"760,6511,314,9338,369/11751",
+            ]),
+            model_plan: REGISTERED,
+            policy: sha256(&[
+                b"R1/Everyday80/ColMaxNorm7/10/greedy/paid48/remaining48/group24/one-retry/cap4/v1",
+            ]),
+            buyer: root(42),
+            scope: prefix.scope,
+            asset: QUOTE,
+            deadline: 500,
+        }
+    }
+    fn pins() -> [WorkerPin; 2] {
+        [0, 1].map(|i| WorkerPin {
+            key_hash: key(i).pk_hash(),
+            payee: root(43 + 2 * i as u8),
+        })
+    }
+    pub(super) fn run(prefix: &handoff::Prefix) -> Result<Self> {
+        let nonce: Word = draw_os_bytes().map_err(|_| "tender entropy")?;
+        let request = Self::request(prefix, nonce);
+        let pins = Self::pins();
+        let duration = match env::var("DREGG_SUFFIX_SLOTS").as_deref() {
+            Err(env::VarError::NotPresent) | Ok("3,1") => [3, 1],
+            Ok("1,3") => [1, 3],
+            _ => return Err("expected suffix slots 3,1 or 1,3".into()),
+        };
+        let bid = |i: usize| {
+            let signer = key(i);
+            Offer {
+                request,
+                payee: pins[i].payee,
+                unit_price: 2,
+                capacity: 2,
+                ready_at: NOW,
+                slots_per_tick: duration[i],
+            }
+            .sign(*signer.pk(), |m, c| signer.sign_message(m, c))
+        };
+        let bids = [bid(0)?, bid(1)?];
+        Self::from_bids(nonce, request, pins, bids)
+    }
+    fn from_bids(
+        nonce: Word,
+        request: Request,
+        pins: [WorkerPin; 2],
+        bids: [SignedOffer; 2],
+    ) -> Result<Self> {
+        let plan = select(&request, &pins, &bids)?;
+        let winner = pins
+            .iter()
+            .position(|p| p.key_hash == plan.leases[0].key_hash)
+            .ok_or("unpinned winner")?;
+        Ok(Self {
+            nonce,
+            request,
+            pins,
+            bids,
+            plan,
+            winner,
+        })
+    }
+    pub(super) fn worker(&self) -> u8 {
+        43 + 2 * self.winner as u8
+    }
+    pub(super) fn terms(&self, seed: &Word) -> Result<Terms> {
+        Terms::open_registered(
+            seed,
+            2,
+            2,
+            500,
+            self.plan.leases[0].payee,
+            self.request.buyer,
+        )
+        .map_err(|_| "suffix terms".into())
+    }
+    fn hold<'a>(&self, bid: &'a SignedOffer, terms: Terms, leaf: Word) -> Reservation<'a> {
+        Reservation {
+            operator: self.pins[self.winner].key_hash,
+            offer: bid,
+            terms,
+            leaf,
+            activate_before: NOW + 1,
+        }
+    }
+    pub(super) fn reserve(&self, dir: &Path, terms: Terms, leaf: Word) -> Result<()> {
+        let hold = self.hold(&self.bids[self.winner], terms, leaf);
+        let digest = self.plan.reservation_digest(0, &hold, NOW)?;
+        let sig = key(self.winner)
+            .sign_message(&digest, RESERVATION_DOMAIN)
+            .ok_or("reservation signature")?;
+        let mut f = fs::File::create_new(dir.join("award"))?;
+        f.write_all(&self.nonce)?;
+        for bid in &self.bids {
+            f.write_all(&bid.to_bytes())?;
+        }
+        f.write_all(&sig)?;
+        f.sync_all()?;
+        self.check(dir, terms, leaf)?;
+        eprintln!(
+            "suffix winner={} finish={} award_bytes={} reserved={}",
+            self.worker(),
+            self.plan.leases[0].finish_by,
+            f.metadata()?.len(),
+            self.plan.reserved
+        );
+        Ok(())
+    }
+    pub(super) fn check(&self, dir: &Path, terms: Terms, leaf: Word) -> Result<()> {
+        let saved = Self::read(dir, terms, leaf, |_| self.request)?;
+        if self.nonce != saved.nonce || self.bids != saved.bids || self.plan != saved.plan {
+            return Err("changed award".into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn audit(
+        prefix: &handoff::Prefix,
+        dir: &Path,
+        terms: Terms,
+        leaf: Word,
+    ) -> Result<()> {
+        let award = Self::read(dir, terms, leaf, |nonce| Self::request(prefix, nonce))?;
+        eprintln!(
+            "reopened award for worker {} at {} quote",
+            award.worker(),
+            award.plan.reserved
+        );
+        Ok(())
+    }
+
+    fn read(
+        dir: &Path,
+        terms: Terms,
+        leaf: Word,
+        request: impl FnOnce(Word) -> Request,
+    ) -> Result<Self> {
+        let mut f = fs::File::open(dir.join("award"))?;
+        let mut nonce = [0; 32];
+        f.read_exact(&mut nonce)?;
+        let mut read = || -> Result<SignedOffer> {
+            let mut bytes = [0; SignedOffer::LEN];
+            f.read_exact(&mut bytes)?;
+            Ok(SignedOffer::from_bytes(&bytes)?)
+        };
+        let bids = [read()?, read()?];
+        let mut sig = [0; dreggference_wire::mldsa44::MLDSA44_SIG_LEN];
+        f.read_exact(&mut sig)?;
+        if f.read(&mut [0])? != 0 {
+            return Err("trailing award bytes".into());
+        }
+        let saved = Self::from_bids(nonce, request(nonce), Self::pins(), bids)?;
+        let hold = saved.hold(&saved.bids[saved.winner], terms, leaf);
+        saved.plan.verify_reservations(&[hold], &[sig], NOW)?;
+        Ok(saved)
+    }
+}
