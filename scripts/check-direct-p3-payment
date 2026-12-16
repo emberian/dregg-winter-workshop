@@ -251,7 +251,10 @@ def main():
     axis.add_argument("--axis-prover",type=Path,help="warm p3_batch_axis binary")
     axis.add_argument("--axis-deps",type=Path,help="warm native Plonky3 release/deps for the batch prover")
     cli.add_argument("--delivery",action="store_true",help="Encrypted discovery and withdrawal from public logs without a retained invoice")
+    cli.add_argument("--salted",action="store_true",help="isolated S03 salted Merkle delivery profile")
     args = cli.parse_args()
+    if args.salted and (not args.delivery or args.batch or args.rfq):
+        cli.error("--salted requires standalone --delivery")
     if args.delivery and (args.rfq or args.unfolded or args.export_public):
         cli.error("--delivery requires folded payments")
     if args.batch and (args.unfolded or args.rfq or args.export_public):
@@ -267,7 +270,10 @@ def main():
     if not __debug__:
         cli.error("run with assertions enabled")
     if args.archive and args.delivery and not args.batch:
-        records=json.loads((ROOT/"docs/notes/p3-delivery.json").read_text())["runs"]
+        archive="p3-salted-delivery.json" if args.salted else "p3-delivery.json"
+        records=json.loads((ROOT/"docs/notes"/archive).read_text())["runs"]
+        if any(bool(r["receipt"].get("salted"))!=args.salted for r in records):
+            raise ValueError("wrong encrypted delivery profile")
         return all([check_delivery(r,args.target) for r in records])
     if args.archive and args.batch:
         archive="p3-joint-delivery.json" if args.delivery else "p3-joint.json"
@@ -340,6 +346,7 @@ def main():
                 wallet,
                 *flags,
                 *(["--rank-check"] if args.rank_check else []),
+                *(["--salted"] if args.salted else []),
             )
         if args.batch:
             args.width = args.width or 8
@@ -352,6 +359,8 @@ def main():
             flags += ["--batch","--width",str(args.width),"--axis-prover",exe.resolve(strict=True)]
         if args.delivery:
             flags.append("--delivery")
+        if args.salted:
+            flags.append("--salted")
         if args.rfq:
             flags.append("--rfq")
         if args.export_public:
@@ -367,6 +376,8 @@ def main():
             entries=[json.loads(s) for s in output.splitlines() if s.startswith("{")]
             (setup,)=(x for x in entries if "directSetup" in x)
             (receipt,)=(x for x in entries if "deliverySettled" in x)
+            if bool(receipt.get("salted")) != args.salted or receipt.get("rate") != args.rate:
+                raise ValueError("wrong encrypted delivery profile")
             return check_delivery(dict(setup=setup,receipt=receipt),args.target)
         rows = [json.loads(s) for s in output.splitlines() if s.startswith('{"tier":')]
         (setup,) = (json.loads(s) for s in output.splitlines() if s.startswith('{"directSetup":'))

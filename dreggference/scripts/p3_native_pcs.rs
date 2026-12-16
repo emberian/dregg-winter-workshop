@@ -7,8 +7,10 @@ use p3_binary_pcs::whir::{
     BitCommitment, CommitmentParams, WeightedClaim, WeightedOpening, preset::keccak64,
 };
 use p3_challenger::HashChallenger;
+#[cfg(not(p3_salted))]
 use p3_keccak::Keccak256Hash;
 use p3_multilinear_util::point::Point;
+#[cfg(not(p3_salted))]
 use p3_sumcheck::ring_switch::bits::{BitRingSwitch, BitRingSwitchClaims};
 use p3_symmetric::CryptographicHasher;
 use p3_whir::QueryOpenings;
@@ -17,7 +19,11 @@ use std::sync::{Arc, Mutex};
 pub const WORDS: usize = 1 << 17;
 pub const VARIABLES: usize = 23;
 type C = BinaryChallenger<K, HashChallenger<u8, Record, 32>>;
-type Pcs = BitCommitment<K, F, keccak64::Mmcs, C>;
+#[cfg(p3_salted)]
+use super::salted::{Data, Proof, Tree as Backend};
+#[cfg(not(p3_salted))]
+use keccak64::{Mmcs as Backend, OpeningProof as Proof, ProverData as Data};
+type Pcs = BitCommitment<K, F, Backend, C>;
 type Outcome<T> = Result<T, String>;
 fn err(e: impl std::fmt::Debug) -> String {
     format!("{e:?}")
@@ -28,7 +34,10 @@ struct Record(Arc<Mutex<Vec<u8>>>);
 impl CryptographicHasher<u8, [u8; 32]> for Record {
     fn hash_iter<I: IntoIterator<Item = u8>>(&self, i: I) -> [u8; 32] {
         let msg: Vec<_> = i.into_iter().collect();
+        #[cfg(not(p3_salted))]
         let digest = Keccak256Hash.hash_slice(&msg);
+        #[cfg(p3_salted)]
+        let digest = super::salted::digest::<2>(&msg);
         let mut out = self.0.lock().unwrap();
         out.extend_from_slice(&(msg.len() as u32).to_le_bytes());
         out.extend_from_slice(&msg);
@@ -40,6 +49,8 @@ impl CryptographicHasher<u8, [u8; 32]> for Record {
 pub struct Tree {
     pub root: [u8; 32],
     pub rows: Vec<u8>,
+    #[cfg(p3_salted)]
+    pub salts: Vec<u8>,
     pub siblings: Vec<u8>,
 }
 pub struct Opening {
@@ -54,13 +65,15 @@ pub struct Opening {
 
 pub struct Committed {
     pcs: Pcs,
+    rate: usize,
     root: [u8; 32],
-    data: keccak64::ProverData,
+    data: Data,
+    context: Vec<u8>,
     challenger: C,
     record: Record,
 }
 
-fn instance(rate: usize) -> Outcome<Pcs> {
+fn instance(rate: usize, #[cfg(p3_salted)] seed: [u8; 32]) -> Outcome<Pcs> {
     if !matches!(rate, 5 | 8) {
         return Err("expected log inverse rate 5 or 8".into());
     }
@@ -73,6 +86,9 @@ fn instance(rate: usize) -> Outcome<Pcs> {
         folding: 4,
         commitment_ood: true,
     };
+    #[cfg(p3_salted)]
+    return Pcs::new(VARIABLES, &params, 1, super::salted::factory(seed)).map_err(err);
+    #[cfg(not(p3_salted))]
     Pcs::new(VARIABLES, &params, 1, |cap| {
         keccak64::Mmcs::new(
             keccak64::Hash::new(Keccak256Hash),
@@ -99,7 +115,7 @@ fn cap(root: [u8; 32]) -> Outcome<keccak64::Commitment> {
     postcard::from_bytes(&bytes).map_err(err)
 }
 
-fn decode(bytes: &[u8]) -> Outcome<keccak64::OpeningProof> {
+fn decode(bytes: &[u8]) -> Outcome<Proof> {
     let (proof, rest) = postcard::take_from_bytes(bytes).map_err(err)?;
     if !rest.is_empty() || postcard::to_allocvec(&proof).map_err(err)? != bytes {
         return Err("non-canonical opening".into());
@@ -108,19 +124,32 @@ fn decode(bytes: &[u8]) -> Outcome<keccak64::OpeningProof> {
 }
 
 /// The caller binds the root and statement *before* its own gate/wiring rounds.
-pub fn commit(words: &[u64], rate: usize) -> Outcome<Committed> {
+pub fn commit(
+    words: &[u64],
+    rate: usize,
+    #[cfg(p3_salted)] seed: [u8; 32],
+    #[cfg(p3_salted)] context: Vec<u8>,
+) -> Outcome<Committed> {
     if words.len() != WORDS {
         return Err("expected 131072 Poly64 words".into());
     }
-    let pcs = instance(rate)?;
+    #[cfg(not(p3_salted))]
+    let context = Vec::new();
+    let pcs = instance(
+        rate,
+        #[cfg(p3_salted)]
+        seed,
+    )?;
     let record = Record::default();
-    let mut challenger = C::from_hasher(Vec::new(), record.clone());
+    let mut challenger = C::from_hasher(context.clone(), record.clone());
     let (cap, data) = pcs.commit(words.to_vec(), &mut challenger).map_err(err)?;
     let &[root] = cap.roots() else {
         return Err("unexpected Merkle cap".into());
     };
     Ok(Committed {
         pcs,
+        rate,
+        context,
         root,
         data,
         challenger,
@@ -138,7 +167,8 @@ pub fn fields(a: &[F]) -> Vec<u8> {
 fn transcribe(
     root: [u8; 32],
     point: &[F],
-    p: &keccak64::OpeningProof,
+    p: &Proof,
+    rate: usize,
 ) -> Outcome<(Vec<u8>, [Tree; 3])> {
     let mut wire = Vec::with_capacity(3840);
     wire.extend(root);
@@ -157,8 +187,13 @@ fn transcribe(
     if o.rounds.len() != 2 {
         return Err("WHIR rounds".into());
     }
+    let counts = if rate == 5 {
+        [43, 31, 22]
+    } else {
+        [27, 22, 17]
+    };
     let mut previous = root;
-    for i in 0..=2 {
+    for (i, count) in counts.into_iter().enumerate() {
         let (ood, sc) = if i == 0 {
             (&o.initial_ood_answers, &o.initial_sumcheck)
         } else {
@@ -180,22 +215,46 @@ fn transcribe(
         } else {
             &o.rounds[i].openings
         };
-        let (rows, siblings) = match query {
-            QueryOpenings::Base(b) if i == 0 => (
-                b.rows
-                    .iter()
-                    .flatten()
-                    .flat_map(|k| k.to_bits().to_le_bytes())
-                    .collect(),
-                &b.proof.sibling_hashes,
-            ),
-            QueryOpenings::Extension(b) if i > 0 => (
-                b.rows.iter().flat_map(|a| fields(a)).collect(),
-                &b.proof.sibling_hashes,
-            ),
+        let shape = |sizes: &[usize]| sizes.len() == count && sizes.iter().all(|&n| n == 16);
+        let (rows, path) = match query {
+            QueryOpenings::Base(b)
+                if i == 0 && shape(&b.rows.iter().map(Vec::len).collect::<Vec<_>>()) =>
+            {
+                (
+                    b.rows
+                        .iter()
+                        .flatten()
+                        .flat_map(|k| k.to_bits().to_le_bytes())
+                        .collect(),
+                    &b.proof,
+                )
+            }
+            QueryOpenings::Extension(b)
+                if i > 0 && shape(&b.rows.iter().map(Vec::len).collect::<Vec<_>>()) =>
+            {
+                (b.rows.iter().flat_map(|a| fields(a)).collect(), &b.proof)
+            }
             _ => return Err("wrong opening alphabet".into()),
         };
+        #[cfg(p3_salted)]
+        let (salts, path) = path;
+        #[cfg(p3_salted)]
+        if salts.len() != count
+            || salts
+                .iter()
+                .any(|row| row.len() != 1 || row[0].len() != super::salted::SALT)
+        {
+            return Err("salt width".into());
+        }
+        let siblings = &path.sibling_hashes;
         trees.push(Tree {
+            #[cfg(p3_salted)]
+            salts: salts
+                .iter()
+                .flatten()
+                .flatten()
+                .flat_map(|x| x.to_bits().to_le_bytes())
+                .collect(),
             root: previous,
             rows,
             siblings: siblings.as_flattened().to_vec(),
@@ -234,11 +293,11 @@ impl Committed {
             .map_err(err)?;
         let proof = postcard::to_allocvec(&opening).map_err(err)?;
         let decoded = decode(&proof)?;
-        let trace = checked(&self.pcs, self.root, claim, &decoded)?;
+        let trace = checked(&self.pcs, self.root, claim, &decoded, self.context)?;
         if trace != *self.record.0.lock().unwrap() {
             return Err("different verifier transcript".into());
         }
-        let (wire, trees) = transcribe(self.root, point, &decoded)?;
+        let (wire, trees) = transcribe(self.root, point, &decoded, self.rate)?;
         Ok(Opening {
             proof,
             json: serde_json::to_vec(&decoded).map_err(err)?,
@@ -253,29 +312,33 @@ fn checked(
     pcs: &Pcs,
     root: [u8; 32],
     claim: WeightedClaim<F>,
-    proof: &keccak64::OpeningProof,
+    proof: &Proof,
+    context: Vec<u8>,
 ) -> Outcome<Vec<u8>> {
     let root = cap(root)?;
     let transcript = Record::default();
-    let mut ch = C::from_hasher(Vec::new(), transcript.clone());
+    let mut ch = C::from_hasher(context, transcript.clone());
     pcs.observe(&root, &mut ch);
     pcs.verify(&root, &[claim], proof, &mut ch).map_err(err)?;
     let trace = transcript.0.lock().unwrap().clone();
     Ok(trace)
 }
 
+#[cfg(not(p3_salted))]
 pub fn verify(root: [u8; 32], rate: usize, point: &[F], value: F, proof: &[u8]) -> Outcome<()> {
     checked(
         &instance(rate)?,
         root,
         claim(point, value)?,
         &decode(proof)?,
+        Vec::new(),
     )?;
     Ok(())
 }
 
 /// Reference for the EVM deferred check only. Supply the 17 folding
 /// challenges in transcript order. The layout itself binds suffix first.
+#[cfg(not(p3_salted))]
 pub fn ring_reference(
     root: [u8; 32],
     rate: usize,

@@ -31,7 +31,7 @@ impl WasmPool5Vault {
         packet.extend_from_slice(&32u32.to_le_bytes());
         packet.extend_from_slice(&digest);
         packet.extend_from_slice(&((proof.len() + 8) as u32).to_le_bytes());
-        packet.extend_from_slice(b"DWWP3N01");
+        packet.extend_from_slice(crate::p3_native::ENVELOPE);
         packet.extend_from_slice(&proof);
         Ok(packet)
     }

@@ -1,6 +1,15 @@
 //! Local direct Pool5 proof. One Plonky3 commitment, one opening. No
 //! nested payment proof. Experimental blinding, not a proven ZK profile.
 //! Use the test wallet only. No secret trace bytes are returned.
+#[cfg(all(p3_salted, not(p3_folded)))]
+compile_error!("S03 requires folding");
+#[cfg(p3_salted)]
+#[path = "p3_salted.rs"]
+mod salted;
+#[cfg(p3_salted)]
+pub const ENVELOPE: &[u8; 8] = salted::MAGIC;
+#[cfg(not(p3_salted))]
+pub const ENVELOPE: &[u8; 8] = b"DWWP3N01";
 #[path = "p3_native_gate.rs"]
 mod p3_native_gate;
 #[cfg(p3_rank_check)]
@@ -36,6 +45,11 @@ fn decode(bytes: &[u8]) -> F {
     }))
 }
 
+#[cfg(p3_salted)]
+pub fn program() -> [u8; 32] {
+    salted::program(PLAN, RATE)
+}
+#[cfg(not(p3_salted))]
 pub fn program() -> [u8; 32] {
     let mut label = [0u8; 65];
     let tag = b"DREGG/P3/NATIVE/v1";
@@ -48,7 +62,14 @@ pub fn program() -> [u8; 32] {
 fn draw(state: &mut [u8; 32], msg: &[F]) -> F {
     let mut bytes = state.to_vec();
     bytes.extend(fields(msg));
-    *state = hash(&bytes);
+    #[cfg(not(p3_salted))]
+    {
+        *state = hash(&bytes);
+    }
+    #[cfg(p3_salted)]
+    {
+        *state = salted::digest::<5>(&bytes);
+    }
     decode(state)
 }
 
@@ -89,7 +110,11 @@ pub fn prove(words: &[u64], statement: &[u8; 352], entropy: &[u8; 32]) -> Result
     if used[MASK..MASK + 4 * 71].iter().any(|&v| v) {
         return Err("overlapping mask layout".into());
     }
-    blind(&mut trace, &used, entropy);
+    #[cfg(p3_salted)]
+    let mask_seed = salted::digest::<6>(entropy);
+    #[cfg(not(p3_salted))]
+    let mask_seed = *entropy;
+    blind(&mut trace, &used, &mask_seed);
     let mut gates = plan.gates(&trace, &public)?;
     let mut masks: [F; 71] =
         std::array::from_fn(|j| F::new(std::array::from_fn(|l| K::new(trace[MASK + 4 * j + l]))));
@@ -97,10 +122,21 @@ pub fn prove(words: &[u64], statement: &[u8; 352], entropy: &[u8; 32]) -> Result
         trace[i] ^= trace[i + HALF];
     }
     // trace holds shares (X+S, S). Their XOR is the logical witness.
-    let committed = p3_native_pcs::commit(&trace, RATE)?;
+    let committed = p3_native_pcs::commit(
+        &trace,
+        RATE,
+        #[cfg(p3_salted)]
+        salted::digest::<7>(entropy),
+        #[cfg(p3_salted)]
+        [program().as_slice(), statement.as_slice()].concat(),
+    )?;
     let root = committed.root();
     let mut proof = root.to_vec();
-    let mut s = hash(&[program().as_slice(), statement.as_slice(), root.as_slice()].concat());
+    let init = [program().as_slice(), statement.as_slice(), root.as_slice()].concat();
+    #[cfg(not(p3_salted))]
+    let mut s = hash(&init);
+    #[cfg(p3_salted)]
+    let mut s = salted::digest::<4>(&init);
     let r: [F; 22] = std::array::from_fn(|_| draw(&mut s, &[]));
     let mut u = Vec::new();
     let mut claim = ZERO;
@@ -174,6 +210,10 @@ pub fn prove(words: &[u64], statement: &[u8; 352], entropy: &[u8; 32]) -> Result
     for tree in &opening.trees {
         proof.extend_from_slice(&tree.rows);
     }
+    #[cfg(p3_salted)]
+    for tree in &opening.trees {
+        proof.extend_from_slice(&tree.salts);
+    }
     for tree in &opening.trees {
         proof.extend_from_slice(&tree.siblings);
     }
@@ -191,7 +231,7 @@ pub fn prove(words: &[u64], statement: &[u8; 352], entropy: &[u8; 32]) -> Result
             RATE,
             cfg!(p3_folded),
         )
-        .map_err(|_| "mask rank check refused this packet")?;
+        .map_err(|why| format!("mask rank check refused this packet: {why:?}"))?;
     }
     Ok(proof)
 }

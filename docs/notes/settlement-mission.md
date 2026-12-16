@@ -55,6 +55,12 @@ General privacy remains P0. API-compatible salt support is an implementation
 milestone. It has not closed the hash-derived protocol proof. Durable
 wallet state and larger-history recovery remain active questions.
 
+The opt-in [salted delivery profile](p3-salted-delivery.md) also settles
+and withdraws from Chrome on Osaka. Its separate proof key, encrypted
+discovery and local fee-account control are exercised. The work closes
+a commitment-integration milestone. General privacy and full compressed
+verification remain open.
+
 ## Broader direction
 
 A reusable settlement layer can accept application statements backed by

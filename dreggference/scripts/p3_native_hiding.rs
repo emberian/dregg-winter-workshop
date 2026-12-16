@@ -7,7 +7,9 @@
 pub(super) mod p3_native_trace;
 extern crate alloc;
 use alloc::{vec, vec::Vec};
+#[cfg(any(not(p3_salted), p3_privacy_test))]
 use p3_keccak::Keccak256Hash;
+#[cfg(any(not(p3_salted), p3_privacy_test))]
 use p3_symmetric::CryptographicHasher;
 #[path = "p3_native_hiding_tags.rs"]
 mod tags;
@@ -729,6 +731,7 @@ fn field(b: &[u8]) -> F {
     }))
 }
 
+#[cfg(any(not(p3_salted), p3_privacy_test))]
 fn hash(b: &[u8]) -> [u8; 32] {
     Keccak256Hash.hash_slice(b)
 }
@@ -747,7 +750,14 @@ fn squeeze(
     }
     let mut stream = vec![];
     while stream.len() < 8 * n + 24 * count {
-        *h = hash(h).to_vec();
+        #[cfg(not(p3_salted))]
+        {
+            *h = hash(h).to_vec();
+        }
+        #[cfg(p3_salted)]
+        {
+            *h = super::salted::digest::<2>(h).to_vec();
+        }
         stream.extend(h.iter().rev().copied());
     }
     let mut cursor = 0;
@@ -783,8 +793,16 @@ pub(super) fn transcript(
         _ => return Err(Error::Profile),
     };
     let heights = [13 + rate, 11 + rate, 10 + rate];
-    let offset =
-        6096 + if folded { 3624 } else { 0 } + sizes[0] * 128 + (sizes[1] + sizes[2]) * 384;
+    let salt_bytes = if cfg!(p3_salted) {
+        64 * sizes.iter().sum::<usize>()
+    } else {
+        0
+    };
+    let offset = salt_bytes
+        + 6096
+        + if folded { 3624 } else { 0 }
+        + sizes[0] * 128
+        + (sizes[1] + sizes[2]) * 384;
     if statement.len() != 352
         || program.len() != 32
         || proof.len() < offset
@@ -793,19 +811,37 @@ pub(super) fn transcript(
     {
         return Err(Error::Length);
     }
-    let mut key = [0u8; 65];
-    let tag = b"DREGG/P3/NATIVE/v1";
-    key[..tag.len()].copy_from_slice(tag);
-    key[32..64].copy_from_slice(&hash(plan));
-    key[64] = rate as u8 | if folded { 128 } else { 0 };
-    if hash(&key) != program {
+    #[cfg(not(p3_salted))]
+    let expected = {
+        let mut key = [0u8; 65];
+        let tag = b"DREGG/P3/NATIVE/v1";
+        key[..tag.len()].copy_from_slice(tag);
+        key[32..64].copy_from_slice(&hash(plan));
+        key[64] = rate as u8 | if folded { 128 } else { 0 };
+        hash(&key)
+    };
+    #[cfg(p3_salted)]
+    let expected = super::salted::program(plan, rate);
+    if expected != program {
         return Err(Error::Binding);
     }
-    let mut h = hash(&[program, statement, &proof[..32]].concat());
+    let init = [program, statement, &proof[..32]].concat();
+    #[cfg(not(p3_salted))]
+    let mut h = hash(&init);
+    #[cfg(p3_salted)]
+    let mut h = super::salted::digest::<4>(&init);
     let mut at = 32;
     let mut draw = |n: usize| {
         let end = at + n * 24;
-        h = hash(&[&h[..], &proof[at..end]].concat());
+        let bytes = [&h[..], &proof[at..end]].concat();
+        #[cfg(not(p3_salted))]
+        {
+            h = hash(&bytes);
+        }
+        #[cfg(p3_salted)]
+        {
+            h = super::salted::digest::<5>(&bytes);
+        }
         at = end;
         field(&h)
     };
@@ -830,7 +866,10 @@ pub(super) fn transcript(
     let wire = &proof[2840..6096];
     let mut draws = vec![];
     let mut indices = vec![];
+    #[cfg(not(p3_salted))]
     let mut h = vec![];
+    #[cfg(p3_salted)]
+    let mut h = [program, statement].concat();
     let mut sample = |msg: &[&[u8]], count: usize, n: usize, width: usize| {
         squeeze(&mut h, msg, count, n, width, &mut draws, &mut indices)
     };

@@ -1,0 +1,176 @@
+{
+  "chain": "Local Osaka Anvil 31337",
+  "scope": "Experimental S03 folded salted proof, encrypted delivery and independent withdrawal",
+  "runs": [
+    {
+      "rate": 5,
+      "rankCheck": false,
+      "setup": {
+        "directSetup": [
+          3971026,
+          1452926,
+          643162,
+          3254074,
+          4428095,
+          309014,
+          4171642,
+          5239921,
+          2488358,
+          3658724,
+          684477
+        ],
+        "gas": 30301419,
+        "program": "0xd3f3d1eb9c6d506155751b4bfd29ce31472eebf4ee723323ef31a62d85f9777a",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 18206,
+          "transcript": 6534,
+          "merkle": 2757,
+          "fold": 14856,
+          "constraints": 20281,
+          "pcs": 1204,
+          "regular": 19103,
+          "book": 24002,
+          "ordinary": 11318,
+          "air": 16741,
+          "router": 2988
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "rate": 5,
+        "salted": true,
+        "proofBytes": 76256,
+        "independentGasAccounts": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "memoMs": 1.4149999618530273,
+        "proofMs": 1786.9500000476837,
+        "walletMemoryBytes": 111411200,
+        "transfer": {
+          "bytes": 83204,
+          "zeros": 636,
+          "floor": 3330080,
+          "gas": 13205156
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 83140,
+              "zeros": 614,
+              "floor": 3328180,
+              "gas": 13225585
+            },
+            "publication": 71717,
+            "proofBytes": 76192,
+            "proofMs": 1760.7799999713898,
+            "recoveryAndProofMs": 1937.4661250000008,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 83460,
+              "zeros": 621,
+              "floor": 3340770,
+              "gas": 13213631
+            },
+            "publication": 78191,
+            "proofBytes": 76512,
+            "proofMs": 1744,
+            "recoveryAndProofMs": 1929.620541000002,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 26574169,
+        "throughAllExits": 39865991,
+        "emptyReserves": true
+      }
+    },
+    {
+      "rate": 8,
+      "rankCheck": true,
+      "setup": {
+        "directSetup": [
+          3971026,
+          1280531,
+          643162,
+          3303535,
+          4428095,
+          309014,
+          4171642,
+          5239921,
+          2488358,
+          3658724,
+          684477
+        ],
+        "gas": 30178485,
+        "program": "0xa949cc51fc1c0e76ccf0689afffb378e29235c07e49bd3fe7c80e4d1b6028d45",
+        "compiler": "EvmDsl",
+        "runtimes": {
+          "ring": 18206,
+          "transcript": 5736,
+          "merkle": 2757,
+          "fold": 15085,
+          "constraints": 20281,
+          "pcs": 1204,
+          "regular": 19103,
+          "book": 24002,
+          "ordinary": 11318,
+          "air": 16741,
+          "router": 2988
+        }
+      },
+      "receipt": {
+        "deliverySettled": true,
+        "rate": 8,
+        "salted": true,
+        "proofBytes": 63328,
+        "independentGasAccounts": true,
+        "invoiceRetained": false,
+        "memoBytes": 6386,
+        "memoMs": 1.3199999928474426,
+        "proofMs": 17878.775000035763,
+        "walletMemoryBytes": 814088192,
+        "transfer": {
+          "bytes": 70276,
+          "zeros": 596,
+          "floor": 2814160,
+          "gas": 11909423
+        },
+        "publication": 71711,
+        "exits": [
+          {
+            "wire": {
+              "bytes": 70404,
+              "zeros": 558,
+              "floor": 2820420,
+              "gas": 11935470
+            },
+            "publication": 71717,
+            "proofBytes": 63456,
+            "proofMs": 17936.290000021458,
+            "recoveryAndProofMs": 18373.314417,
+            "amount": 150
+          },
+          {
+            "wire": {
+              "bytes": 70788,
+              "zeros": 555,
+              "floor": 2835870,
+              "gas": 11922652
+            },
+            "publication": 78191,
+            "proofBytes": 63840,
+            "proofMs": 17885.50499999523,
+            "recoveryAndProofMs": 18082.017457999995,
+            "amount": 50
+          }
+        ],
+        "throughRecipientExit": 23988321,
+        "throughAllExits": 35989164,
+        "emptyReserves": true
+      }
+    }
+  ]
+}

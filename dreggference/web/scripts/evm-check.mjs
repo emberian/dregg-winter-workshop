@@ -4,6 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { randomInt } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname } from "node:path";
 import { createServer as listen } from "node:net";
 import { setTimeout as wait } from "node:timers/promises";
 import { createServer } from "vite";
@@ -139,7 +140,12 @@ async function browserChecks(send, descriptor, deploy, transact) {
     tier,deploy,transact,rpc,sig,word,tail,pool:to,layers,stream,service
   });
   await send(sig("initialize(bytes32,address,address,bytes32,bytes32,uint64)") + [123,rows.verifier || 456,789,rows.vk || 1,2,3600].map(word).join(""));
-  vite = await createServer({server:{ port: 0, host: "127.0.0.1", strictPort: false }});
+  // These tests load wallet modules lazily. Prevent an unrelated dev
+  // dependency refresh from reloading a context during proof generation.
+  vite = await createServer({
+    ...(native ? {optimizeDeps:{noDiscovery:true},cacheDir:dirname(process.env.P3_NATIVE_INIT)+"/vite-local"} : {}),
+    server:{port:0,host:"127.0.0.1",strictPort:false,hmr:false},
+  });
   await vite.listen();
   browser = await chromium.launch({ channel: process.env.CHROME_CHANNEL || "chrome" });
   // Reproduce a test passkey PRF after closing the entire browser context.

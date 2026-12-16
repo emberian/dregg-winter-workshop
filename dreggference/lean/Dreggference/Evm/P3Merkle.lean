@@ -40,14 +40,22 @@ private def rows := 0x600
 
 -- The sorted frontier stores one (index,digest) per distinct position.
 -- P3 retains repeated draws in the fold. Check identical leaf hashes here.
-private def insertLeaf (width : Nat) : EvmStmt :=
+-- The S03 frame is rows, LE64 salts (eight per row), then indices.
+-- Copy the role label immediately before the preimage, without clobbering it.
+private def saltedHash (salted : Bool) (role len : Nat) :=
+  if salted then seqList [put (buf-32) (c (0x445757503353303300+role)),
+    eKeccakMem (c (buf-9)) (c (9+len))] else eKeccakMem (c buf) (c len)
+private def salts := 0x340
+private def insertLeaf (width : Nat) (salted : Bool) : EvmStmt :=
   let prev := eSub (g writePtr) (c 64)
   let hasPrev := eGt (g writePtr) (c rows)
-  let leaf := eKeccakMem (c buf) (c width)
+  let leaf := saltedHash salted 0 (width + if salted then 64 else 0)
   seqList [
     put idx (eShr (eCalldataLoad (g indexAt)) (c 224)), inc indexAt 4,
     check (eLt (g idx) (eShl (c 1) (g depth))),
     calldataCopy (c buf) (g cur) (c width), inc cur width,
+    if salted then seqList [
+      calldataCopy (c (buf+width)) (g salts) (c 64), inc salts 64] else .skip,
     put writePtr (g stop),
     whileDo (eAnd hasPrev (eGt (eMload prev) (g idx))) (put writePtr prev),
     ifThenElse (eAnd hasPrev (eEq (eMload prev) (g idx)))
@@ -59,8 +67,8 @@ private def insertLeaf (width : Nat) : EvmStmt :=
         inc stop 64])]
 
 -- At each depth one parent consumes either an adjacent pair or one
--- frontier node plus one boundary digest. Parent hashes have no prefix.
-private def parent : EvmStmt :=
+-- frontier node plus one boundary digest. Only S03 prefixes the parent hash.
+private def parent (salted : Bool) : EvmStmt :=
   let side := eShl (eAnd (g idx) (c 1)) (c 5)
   let other := eSub (c (buf+32)) side
   let value := eMload (plus (g readPtr) 32)
@@ -72,31 +80,34 @@ private def parent : EvmStmt :=
       (seqList [mstore other value, inc readPtr 64])
       (seqList [mstore other (eCalldataLoad (g sibling)), inc sibling 32]),
     mstore (g writePtr) (eShr (g idx) (c 1)),
-    mstore (plus (g writePtr) 32) (eKeccakMem (c buf) (c 64)),
+    mstore (plus (g writePtr) 32) (saltedHash salted 1 64),
     inc writePtr 64]
 
-private def tree (height count width : Nat) : EvmStmt := seqList [
+private def tree (salted : Bool) (height count width : Nat) : EvmStmt := seqList [
   put root (eCalldataLoad (g cur)), inc cur 32,
   put depth (c height), put stop (c rows),
-  put endRows (plus (g cur) (count*width)), put indexAt (g endRows),
-  whileDo (eLt (g cur) (g endRows)) (insertLeaf width),
+  put endRows (plus (g cur) (count*width)), put indexAt (if salted then plus (g endRows) (count*64) else g endRows),
+  if salted then put salts (g endRows) else .skip,
+  whileDo (eLt (g cur) (g endRows)) (insertLeaf width salted),
   put cur (g indexAt),
   whileDo (g depth) (seqList [
     put readPtr (c rows), put writePtr (c rows),
-    whileDo (eLt (g readPtr) (g stop)) parent,
+    whileDo (eLt (g readPtr) (g stop)) (parent salted),
     put stop (g writePtr), put depth (eSub (g depth) (c 1))]),
   check (eEq (g stop) (c (rows+64))),
   check (eEq (g (rows+32)) (g root))]
 
 -- The proof profile is fixed at emission, never taken from the packet.
-def scheduled (height n0 n1 n2 : Nat) : EvmProg :=
-  let siblingOffset := 3*32 + n0*(128+4) + (n1+n2)*(384+4)
+def profile (salted : Bool) (height n0 n1 n2 : Nat) : EvmProg :=
+  let siblingOffset := (if salted then 64*(n0+n1+n2) else 0) + 3*32 + n0*(128+4) + (n1+n2)*(384+4)
   { fns := #[]
     main := seqList [
       check (eIsZero eCallvalue), put cur (c 0), put sibling (c siblingOffset),
-      tree height n0 128, tree (height-2) n1 384, tree (height-3) n2 384,
+      tree salted height n0 128, tree salted (height-2) n1 384, tree salted (height-3) n2 384,
       check (eEq (g cur) (c siblingOffset)), check (eEq (g sibling) eCalldataSize),
       put 0 (c 1), c 32, c 0, .halt .returnOp] }
+
+def scheduled := profile false
 
 def prog := scheduled 18 43 31 22
 
@@ -116,4 +127,12 @@ theorem prog_refines (code : ByteArray) (hc : prog.compile = .ok code)
   evmCompile_sound_jaune_exit prog code hc ctx hCode s hEmpty
 
 #assert_std_axioms prog_refines
+
+theorem profile_refines (s : Bool) (h a b d : Nat) (code : ByteArray)
+    (hc : (profile s h a b d).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((profile s h a b d).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms profile_refines
 end Dreggference.Evm.P3Merkle

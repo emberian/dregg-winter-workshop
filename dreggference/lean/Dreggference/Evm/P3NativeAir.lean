@@ -60,9 +60,14 @@ private def readF := P3Wide.readF table
 private def loop (n : Nat) (body : List EvmStmt) := seqList [
   put j (c 0), whileDo (eLt (g j) (c n)) (seqList (body ++ [inc j 1]))]
 
-private def absorb (src len : EvmStmt) := seqList [
+private def pre (tag : Nat) := put (state-32) (c (0x445757503353303300+tag))
+private def digest (salted : Bool) (n : EvmStmt) :=
+  if salted then eKeccakMem (c (state-9)) (eAdd n (c 9))
+  else eKeccakMem (c state) n
+
+private def absorb (salted : Bool) (src len : EvmStmt) := seqList [
   calldataCopy (c (state+32)) src len,
-  put state (eKeccakMem (c state) (eAdd (c 32) len))]
+  put state (digest salted (eAdd (c 32) len))]
 
 private def squeeze (dst : Nat) := put dst (P3Wide.readMem table (c state))
 private def save (offset : Nat) :=
@@ -84,20 +89,20 @@ private def advance (stride : Nat) (load : EvmStmt → EvmStmt) :=
     put sigma (eXor (load (g pos)) (times (g t) (g poly))),
     put pos (eAdd (g pos) (g bytes))]
 
-private def outer := seqList [
+private def outer (salted : Bool) := seqList [
   loop 22 [
-    put state (eKeccakMem (c state) (c 32)),
+    put state (digest salted (c 32)),
     mstore (slot r (g j)) (P3Wide.readMem table (c state))],
   put wt (c 1), put sigma (c 0), put pos (c 384),
   loop 22 [
     put bytes (eAdd (c 72) (eMul (c 48) (eIsZero (g j)))),
-    absorb (g pos) (g bytes), save 0, squeeze t,
+    absorb salted (g pos) (g bytes), save 0, squeeze t,
     whenDo (eIsZero (g j)) (must (eGt (g t) (c 1)) 1),
     mstore (slot u (g j)) (g t),
     put wt (times (g wt) (eXor (c 1) (eXor (entry r (g j)) (g t)))),
     advance 24 readF],
-  absorb (c 2016) (c 72), mcopy (c (raw+1080)) (c state) (c 24), squeeze gamma,
-  put state (eKeccakMem (c state) (c 32)), squeeze eta,
+  absorb salted (c 2016) (c 72), mcopy (c (raw+1080)) (c state) (c 24), squeeze gamma,
+  put state (digest salted (c 32)), squeeze eta,
   put a (readF (c 2016)), put b (readF (c 2040)), put d (readF (c 2064)),
   put tmp (eXor (times (g a) (g b)) (g d)),
   put tmp (eXor (g sigma) (times (g wt) (g tmp))),
@@ -108,13 +113,13 @@ private def outer := seqList [
 -- Both shares have the same wiring weights. Fold their selector first
 -- using a linear packet, then perform 22 quadratic reductions. Delay
 -- the public constant until the final comparison via wt = product(v).
-private def inner := seqList [
-  absorb (c 2088) (c 24), mcopy (c (raw+1056)) (c state) (c 24), squeeze t,
+private def inner (salted : Bool) := seqList [
+  absorb salted (c 2088) (c 24), mcopy (c (raw+1056)) (c state) (c 24), squeeze t,
   put (v+704) (g t), put wt (g t),
   put sigma (eXor (readF (c 2088)) (times (g t) (g sigma))),
   put pos (c 2112), put bytes (c 48),
   loop 22 [
-    absorb (g pos) (g bytes), save 528, squeeze t,
+    absorb salted (g pos) (g bytes), save 528, squeeze t,
     mstore (slot v (g j)) (g t),
     advance 24 readF, put wt (times (g wt) (g t))],
   calldataCopy (c (raw+1104)) (c 0) (c 352)]
@@ -194,18 +199,22 @@ private def reading := seqList [
   calldataCopy (c (aux+584)) (c 3168) (c 24),
   c 608, c aux, .halt .returnOp]
 
-def linked (program regular ordinary book : Nat) : EvmProg :=
+def profile (salted : Bool) (program regular ordinary book : Nat) : EvmProg :=
   { fns := P3Wide.fns
     main := seqList [
       must (eAnd (eIsZero eCallvalue)
         (if book == 0 then eEq eCalldataSize (c 3192) else
           eOr (eEq eCalldataSize (c 3192)) (eEq eCalldataSize (c 3384)))) 7,
       P3Wide.init table,
-      put state (c program), absorb (c 0) (c 384),
-      outer, inner, maskWeight,
+      put state (c program),
+      if salted then pre 4 else .skip, absorb salted (c 0) (c 384),
+      if salted then pre 5 else .skip,
+      outer salted, inner salted, maskWeight,
       if book == 0 then direct regular ordinary else
         ifThenElse (eEq eCalldataSize (c 3384)) (fromBook book) (direct regular ordinary),
       finish, reading] }
+
+def linked := profile false
 
 def prog (program regular ordinary : Nat) := linked program regular ordinary 0
 
@@ -226,4 +235,12 @@ theorem linked_refines (p r o b : Nat) (code : ByteArray)
   evmCompile_sound_jaune_exit _ code hc ctx hCode s hEmpty
 #assert_std_axioms linked_refines
 
+
+theorem profile_refines (s : Bool) (p r o b : Nat) (code : ByteArray)
+    (hc : (profile s p r o b).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((profile s p r o b).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms profile_refines
 end Dreggference.Evm.P3NativeAir
