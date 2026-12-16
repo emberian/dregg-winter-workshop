@@ -2,29 +2,27 @@ import { createMemo, createUniqueId, createSignal, For, Show, type JSX } from "s
 import { ids, type PlateProps } from "./types";
 import { CodeRef } from "./code-ref";
 import { readStatement, type ProofEvidence } from "../evidence";
-import { pathTrace } from "../coreceipt";
+import { pathTrace, statement } from "../coreceipt";
+import { hexToBytes } from "../encoding";
 import { explorerTransactionUrl } from "../api";
+import sheet from "./settlement-rack.css?url";
 
-const cyan = "var(--im-cyan)", violet = "var(--im-violet)", orange = "var(--im-orange)";
-const green = "var(--im-green)", muted = "var(--im-muted)", edge = "var(--im-rule)";
-const pane = "var(--im-pane)", bg = "var(--im-bg)";
 const n = (x: number) => x.toLocaleString("en-US");
-const short = (x: string) => x.slice(0, 7) + "…" + x.slice(-6);
+const short = (x: string) => x.slice(0, 6) + "…" + x.slice(-5);
 const clamp = (x: number) => Math.min(1, Math.max(0, x));
-// Together the upload and verification rows occupy 68% of playback.
-// Reserve time for the single close and all twelve path hashes. The chart
-// uses transaction order, with observed elapsed seconds beside each slot.
-const line = 0.68, closed = 0.8;
-const x0 = 165, span = 504;
+// Transaction order gets 68% of playback, close 12% and the path 20%.
+// The elapsed time display uses the captured block timestamps.
+const line = .68, closed = .8;
+const sky = "#67e3ff", violet = "#c9a4ff", amber = "#ffc25b", green = "#7cf1bd";
+const range = (size: number) => Array.from({length:size}, (_,i)=>i);
+const names = {payword:"PayWord", transfer:"JoinSplit", funding:"Order funding", fill:"Swap fill"};
 
-function target(name: string, run: () => void) {
-  return {
-    tabindex: 0, role: "button", "aria-label": name, class:"im-hot",
-    onClick: run,
-    onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); e.stopPropagation(); run(); }
-    },
-  } as const;
+function Heading(p:{number:string; topic:string; title:string; children:JSX.Element}) {
+  return <div class="sr-head">
+    <h2><span>{p.number}</span>{p.title}</h2>
+    {p.children}
+    <svg class="im-art" width="96" height="24" aria-label="Source code"><CodeRef x={48} y={12} topic={p.topic}/></svg>
+  </div>;
 }
 
 // The same transaction can upload, freeze and verify. Infer writes from
@@ -38,344 +36,369 @@ function history(p: ProofEvidence) {
     if (r.phase === "verify") checks++;
     fees += r.fee;
     units += r.cu;
-    return {...r, begin, checks, writes, fees, units, index:i, tx:p.history![i]!};
+    const phase = r.phase === "verify" ? "Verify" : r.phase === "settle" ? "Close & settle" :
+      r.phase === "upload" ? "Write proof" : r.phase === "init" ? "Allocate" : "Freeze";
+    const label = r.end > begin && r.phase !== "upload" ? "Write + " + phase.toLowerCase() : phase;
+    return {...r, begin, checks, writes, fees, units, index:i, tx:p.history![i]!, label};
   });
-  return { events, checks, writes, units };
+  return {events, checks, writes, units};
 }
 
-export function Settlement(props: PlateProps) {
-  const id = () => ids(props.bundle, props.proof);
-  const fact = createMemo(() => readStatement(props.bundle.data, props.bundle.signature));
-  const log = createMemo(() => history(props.proof));
-  const rows = () => log().events;
-  const last = () => rows().length - 1;
-  const length = () => props.proof.proof?.length ?? 0;
-  const tick = () => clamp(props.progress / line) * last();
-  const index = createMemo(() => Math.max(0, Math.floor(tick()+1e-8)));
-  const now = () => rows()[index()];
-  const close = () => clamp((props.progress-line)/(closed-line));
-  const cursor = () => x0 + (tick()+0.5)*pitch();
-  const pitch = () => span / Math.max(1, rows().length);
-  const x = (i:number) => x0 + i*pitch();
-  const lookup = (i: number) => {
-    const row = rows()[i];
-    if (!row) return;
-    props.seek(last() > 0 ? line*i/last() : line);
-    if (row.end > row.begin) props.select(id().proof, row.begin);
-    else if (row.phase === "settle") props.select(id().receipt, 0);
-    else props.select(id().stage);
-  };
-  const trace = createUniqueId();
-  const peak = createMemo(() => Math.max(1, ...rows().map(r => r.cu)));
-  const bytesCurve = createMemo(() => {
-    let d = "M" + x0 + ",74";
-    for (const r of rows()) d += "V" + (74 - 40*r.end/length()) + "H" + x(r.index+1);
-    return d;
-  });
-  const firstCheck = createMemo(() => rows().find(r => r.phase === "verify"));
-  const byteRow = createMemo(() => props.selected === id().proof
-    ? rows().find(r => r.begin <= props.offset && r.end > props.offset) : undefined);
-  const scrub: JSX.EventHandler<SVGRectElement,PointerEvent> = e => {
-    if (e.type === "pointerdown") e.currentTarget.setPointerCapture(e.pointerId);
-    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-    const matrix = e.currentTarget.getScreenCTM();
-    if (!matrix) return;
-    const at = new DOMPoint(e.clientX, e.clientY).matrixTransform(matrix.inverse()).x;
-    const row = Math.min(last(), Math.max(0, Math.floor((at-x0)/pitch())));
-    // Scrubbing a large upload should not re-open the proof reader for
-    // every pixel. Publish the selected range when the gesture ends.
-    if (e.type === "pointerup") lookup(row);
-    else if (last() > 0) props.seek(line*row/last());
-  };
-  function step(e:KeyboardEvent) {
-    const i = index();
-    const to: Record<string,number> = {Home:0,End:last(),ArrowRight:i+1,ArrowLeft:i-1};
-    if (to[e.key] === undefined) return;
-    e.preventDefault();
-    e.stopPropagation();
-    lookup(to[e.key]!);
-  }
-  const pathData = createMemo(() => {
-    const f = fact(), data = props.bundle.data;
-    const leaves = "outputs" in f ? f.outputs : [f.proceeds];
-    return leaves.map((cm, i) => {
-      const at = "outputs" in f ? f.first+i : data.leaf;
-      const path = (data.paths?.[i] ?? data.path);
-      const trace = at !== undefined && path ? pathTrace(cm, at, path) : undefined;
-      return {cm, index:i, at, path, trace};
-    });
+// A separate, addressable four-way hash for each path level. The brighter
+// input is the previous level's parent, inserted between the three siblings.
+function Membership(p: PlateProps & {fact:ReturnType<typeof readStatement>}) {
+  const id = () => ids(p.bundle,p.proof);
+  const f = p.fact;
+  const data = p.bundle.data;
+  const outputs = ("outputs" in f ? f.outputs : [f.proceeds]).map((cm,i)=>{
+    const at = "outputs" in f ? f.first+i : data.leaf;
+    const path = data.paths?.[i] ?? data.path;
+    const trace = at !== undefined && path ? pathTrace(cm, at, path) : undefined;
+    return {cm, index:i, at, path, trace};
   });
   const [which, choose] = createSignal(0);
-  const leaf = createMemo(() => pathData().find(o => {
+  const leaf = createMemo(() => outputs.find(o => {
     const ref = id().output(o.index);
-    return props.selected === ref || props.selected === ref + "/path";
-  }) ?? pathData()[which()] ?? pathData()[0]!);
+    return p.selected === ref || p.selected === ref + "/path";
+  }) ?? outputs[which()] ?? outputs[0]!);
   const selectedPath = () => id().output(leaf().index)+"/path";
-  const pathProgress = () => 12 * clamp((props.progress-closed)/(1-closed));
-  const level = createMemo(() => Math.min(11, Math.floor(pathProgress())));
-  const activeStep = () => props.selected === selectedPath()
-    && !props.playing ? Math.min(11, Math.floor(props.offset / 97)) : level();
-  const markers = createMemo(() => {
-    const f = fact();
-    if ("outputs" in f) return [f.marker, f.marker1];
-    return [f.marker, ...("fundingMarkers" in f ? f.fundingMarkers.map(m => m.marker) : [])];
-  });
-  const count = () => log().checks;
-  const stageBalance = () => {
-    const f = fact();
-    return props.proof.kind === "funding" && "fundingReleased" in f ? f.fundingReleased : f.released;
+  const progress = () => 12 * clamp((p.progress-closed)/(1-closed));
+  const active = createMemo(() => Math.max(0, Math.min(11, Math.floor(
+    p.selected === selectedPath() && !p.playing && p.offset>=0 ? p.offset/97 : progress()))));
+  const inspect = (i:number, offset=0) => {
+    choose(leaf().index);
+    p.seek(closed + (1-closed)*(i+1)/12);
+    p.select(selectedPath(), i*97+offset);
   };
-  const tx = () => props.bundle.data.transaction;
-  const paired = () => props.bundle.proofs.length === 2;
+  const children = createMemo(()=>{
+    const {path,cm,trace} = leaf(), i = active(), step = path?.[i];
+    if (!step || !trace) return [];
+    const group = step.siblings.map((hash,j)=>({hash, offset:1+32*j}));
+    group.splice(step.position,0,{hash:i===0 ? cm : trace[i-1]!, offset:0});
+    return group;
+  });
 
-  return (
-    <svg class="im-art im-settlement" role="group" viewBox="0 0 960 482" width="100%" aria-label="Solana settlement, from proof upload to pool membership">
-      <title>Proof staging, verification and settlement on Solana Devnet</title>
-      <g class="im-label" fill={cyan}>
-        <text x="18" y="20">01 / STAGE THE PROOF</text>
-      </g>
-      <CodeRef x={611} y={15} topic="stage" />
-      <Show when={now()} fallback={
-        <g>
-          <text x="18" y="79" class="im-title">The receipt identifies the proof. Stage history is unavailable.</text>
-          <a href={"#explorer/" + props.bundle.signature}>
-            <text x="18" y="112" fill={cyan}>Recover stage transactions in Explorer →</text>
-          </a>
-        </g>
-      }>
-        <g {...target("Open proof stage", () => props.select(id().stage))}>
-          <text x="212" y="20" class="im-sub">{n(rows().length)} transactions · {n(log().writes)} writes</text>
-        </g>
-        <g {...target("Inspect uploaded proof", () => props.select(id().proof,0))}>
-          <text x="18" y="50" class="im-sub">Uploaded</text>
-          <text x="18" y="70" class="im-title" fill={cyan}>{n(now()!.end)} B</text>
-        </g>
-        <g {...target("Stage compute and fees", () => props.select(id().stage))}>
-          <text class="im-sub" x="18" y="105">Compute to date</text>
-          <text x="18" y="125" class="im-title" fill={violet}>{n(now()!.units)} CU</text>
-        </g>
-        <defs>
-          <clipPath id={trace}><rect x={x0} y="26" width={cursor()-x0} height="108"/></clipPath>
-        </defs>
-        <g stroke={edge}>
-          <path d="M165 74H669 M165 131H669 M165 82H669 M165 30H669" />
-          <For each={[0, .25, .5, .75, 1]}>{t =>
-            <line x1={x0+t*span} x2={x0+t*span} y1="30" y2="131" stroke-dasharray="2 4"/>
-          }</For>
-        </g>
-        <defs>
-          <g id={trace+"-series"}>
-            <path d={bytesCurve() + "V74Z"} fill={cyan} opacity=".18"/>
-            <path d={bytesCurve()} fill="none" stroke={cyan} stroke-width="1.6"/>
-            <For each={rows()}>{r =>
-              <rect x={x(r.index)} width={pitch()*.83} y={131-Math.max(1.5,46*r.cu/peak())}
-                height={Math.max(1.5,46*r.cu/peak())}
-                fill={r.phase === "verify" ? violet : r.phase === "settle" ? orange : cyan}/>
-            }</For>
-          </g>
-        </defs>
-        <use href={"#"+trace+"-series"} opacity=".42"/>
-        <use href={"#"+trace+"-series"} clip-path={"url(#"+trace+")"}/>
-        <Show when={byteRow()}>{b =>
-          <rect x={x(b().index)} width={pitch()} y="30" height="101" fill={green} opacity=".3"/>
-        }</Show>
-        <path d={"M"+cursor()+" 28V134"} stroke={orange} stroke-width="1.5"/>
-        <circle cx={cursor()} cy={74 - 40*now()!.end/length()} fill={orange} r="3.5"/>
-        <rect x={x0} width={span} y="26" height="110" fill="transparent"
-          cursor="ew-resize" class="im-scrub" role="slider" tabindex="0"
-          aria-label="Staging transaction" aria-valuemin={1} aria-valuemax={rows().length}
-          aria-valuenow={index()+1} onPointerDown={scrub} onPointerMove={scrub} onPointerUp={scrub} onKeyDown={step}/>
-        <text x="18" y="159" class="im-sub">CU per transaction</text>
-        <Show when={firstCheck()}>{first =>
-          <g {...target("Go to first verification transaction", () => lookup(first().index))}>
-            <circle cx="171" cy="154" r="4" fill={violet}/>
-            <text x="182" y="159">Verification starts at {n(first().end)} B</text>
-          </g>
-        }</Show>
-        <g {...target("Last transaction", () => lookup(last()))}>
-          <text x="669" y="159" text-anchor="end" class="im-sub">
-            {n(length())} B · {n(log().units)} CU total →
-          </text>
-        </g>
-
-        <rect x="696" y="4" width="247" height="162" rx="3" fill={pane} stroke={edge}/>
-        <g><a href={explorerTransactionUrl(now()!.tx.signature)} target="_blank" rel="noreferrer">
-          <text x="710" y="25" class="im-label" fill={cyan}>
-            TX {index()+1} / {rows().length} · {now()!.tx.slot} ↗
-          </text>
-        </a></g>
-        <text x="710" y="49" class="im-title">
-          {now()!.phase === "verify" && now()!.end > now()!.begin ? "Write + verify" :
-            now()!.phase === "settle" ? "Close & settle" : now()!.phase === "verify" ? "Verify" :
-            now()!.phase === "upload" ? "Write proof" : now()!.phase === "init" ? "Allocate" : "Freeze"}
-        </text>
-        <text x="928" y="49" text-anchor="end" class="im-sub">+{now()!.tx.blockTime - rows()[0]!.tx.blockTime} s</text>
-        <g {...target("Inspect this transaction’s contribution", () => lookup(index()))}>
-          <text x="710" y="73" class="im-label" fill={now()!.end > now()!.begin ? cyan : violet}>
-            {now()!.end > now()!.begin ? "Bytes " + n(now()!.begin) + "–" + n(now()!.end-1) + " →"
-              : now()!.phase === "settle" ? "80-byte receipt →" : "Stage account →"}
-          </text>
-        </g>
-        <line x1="710" x2="928" y1="85" y2="85" stroke={edge}/>
-        <text x="710" y="106" class="im-sub">Compute</text>
-        <text x="710" y="129" class="im-sub">Fees to date</text>
-        <text x="710" y="151" class="im-sub">Stage</text>
-        <g text-anchor="end" class="im-label">
-          <text x="928" y="106">{n(now()!.cu)} CU</text>
-          <text x="928" y="129">{n(now()!.fees)} lamports</text>
-          <text x="928" y="151">{now()!.stage === undefined ? "—" : n(now()!.stage!) + " lamports"}</text>
-        </g>
-      </Show>
-
-      <path d="M18 181H942M18 337H942" stroke={edge}/>
-      <text x="18" y="205" class="im-label" fill={violet}>02 / VERIFY &amp; CLOSE</text>
-      <CodeRef x={608} y={199} topic="receipt"/>
-      <g {...target("Inspect the frozen verification key", () => props.select(id().key,0))}>
-        <text x="18" y="238">Frozen key →</text>
-        <text x="18" y="257" class="im-label" fill={violet}>{short(props.proof.receipt.slice(16,80))}</text>
-      </g>
-      <g {...target("Inspect the public statement", () => props.select(id().statement,0))}>
-        <text x="18" y="289">Public inputs →</text>
-        <text x="18" y="308" class="im-label" fill={cyan}>{props.proof.words.length/8} words</text>
-      </g>
-      <path d="M134 241 C156 241 151 263 175 263" stroke={violet} fill="none"/>
-      <path d="M134 288 C156 288 151 270 175 270" stroke={cyan} fill="none"/>
-      <g {...target("Verification transactions", () => firstCheck() ? lookup(firstCheck()!.index) : props.select(id().stage))}>
-        <circle cx="217" cy="266" r="42" fill={pane} stroke={edge} stroke-width="6"/>
-        <circle cx="217" cy="266" r="42" fill="none" stroke={violet} stroke-width="6"
-          transform="rotate(-90 217 266)" pathLength="1"
-          stroke-dasharray={((now()?.checks ?? 0) / Math.max(1,count())) + " 1"}/>
-        <text x="217" y="265" class="im-title" text-anchor="middle">
-          {count() ? (now()?.checks ?? 0) + "/" + count() : "—"}
-        </text>
-        <text x="217" y="282" class="im-sub" text-anchor="middle">verify txs</text>
-      </g>
-      <path d="M262 266H308m-6-4 6 4-6 4" stroke={muted} fill="none"/>
-      <circle cx={262+46*close()} cy="266" r="3.3" fill={violet}/>
-      <text x="466" y="230" text-anchor="middle" class="im-title">PQVERF02 · 80 bytes</text>
-      <For each={[
-        [0,8,"Tag",muted], [8,40,"Key digest",violet], [40,72,"Statement root",cyan],
-        [72,80,"Info",orange],
-      ] as const}>{([start,end,label,color]) => {
-        const width = (end-start)*3.8;
-        return (
-          <g {...target(label+" in receipt", () => props.select(id().receipt,start))}>
-            <title>{label} · bytes {start}–{end-1} · {props.proof.receipt.slice(2*start,2*end)}</title>
-            <rect x={315+start*3.8} y="249" width={width-2} height="34"
-              fill={color} fill-opacity={0.08+0.17*close()} stroke={color}
-              stroke-width={props.selected === id().receipt && start <= props.offset && props.offset < end ? 2.7 : 1}/>
-            <text class="im-label" fill={color} font-size={width < 40 ? "11px" : "12px"} x={314+(start+end)*1.9} y="270"
-              text-anchor="middle">{label}</text>
-            <text x={315+start*3.8} y="300" class="im-label">{start}</text>
-          </g>
-        );
-      }}</For>
-      <path d="M623 266H648Q655 266 655 259V237H683M655 260V294H683" fill="none" stroke={muted}/>
-      <circle cx="655" cy="266" r="3" fill={orange}/>
-      <g {...target("Open settlement transaction", () => props.select(id().tx))}>
-        <text x="697" y="205" class="im-label" fill={orange}>CLOSE · SLOT {tx().slot} →</text>
-        <text x="697" y="235" class="im-title">Release stage balance</text>
-        <text x="697" y="255" class="im-label" fill={orange}>
-          {n(stageBalance()) + " → 0 lamports"}
-        </text>
-        <text x="697" y="291" class="im-title">Spent markers</text>
-        <text x="697" y="312" class="im-label">
-          {n(fact().retained)} lamports · {paired() ? "both stages" : "settlement"}
-        </text>
-      </g>
-      <For each={markers()}>{(address,i) => {
-        const marker = () => id().marker(i()+1);
-        const x = 845 + 35*i();
-        return (
-          <g {...target("Inspect nullifier " + (i()+1), () => props.select(marker(),0))}>
-            <title>{address}</title>
-            <circle cx={x} cy="285" r="12" fill={props.selected===marker()?pane:bg} stroke={orange}
-              stroke-width={props.selected===marker()?3:1}/>
-            <text x={x} y="289" text-anchor="middle" class="im-label" fill={orange}>{i()+1}</text>
-          </g>
-        );
-      }}</For>
-      <Show when={paired()}>
-        <g {...target("Switch to the other stage", () => props.stage(props.proof.kind === "funding" ? "fill" : "funding"))}>
-          <text x="231" y="205" fill={orange}>
-            {props.proof.kind === "funding" ? "Also closes the fill →" : "Also closes funding →"}
-          </text>
-        </g>
-      </Show>
-
-      <text x="18" y="360" class="im-label" fill={green}>03 / {paired() ? "FILL PROCEEDS" : "OUTPUTS"}</text>
-      <text x="191" y="360" class="im-sub">Each level hashes four children to one parent</text>
-      <CodeRef x={609} y={355} topic="tree"/>
-      <For each={pathData()}>{item => {
-        const y = () => pathData().length === 1 ? 404 : 384+40*item.index;
-        const active = () => leaf() === item;
-        return (
-          <g {...target("Open output " + (item.index+1), () => {
+  return <>
+    <Heading number="03" topic="tree" title={"outputs" in f?"Output commitments":"Proceeds"}>
+      <span>Each hash combines one input with three siblings.</span>
+    </Heading>
+    <div class="sr-tree">
+      <div class="sr-leaves">
+        <For each={outputs}>{item=>
+          <button aria-pressed={leaf()===item} title={item.cm} onClick={()=>{
             choose(item.index);
-            props.select(id().output(item.index),0);
-          })}>
-            <title>{item.cm}</title>
-            <rect x="18" y={y()-16} width="118" height="32" rx="2" fill={pane} stroke={active()?green:edge}/>
-            <text x="77" y={y()+5} text-anchor="middle" fill={active()?green:muted}>
-              {item.at === undefined ? "Output" : "Leaf " + item.at} →
-            </text>
-            <Show when={active() && item.path}>
-              <path d={"M136 "+y()+"C154 "+y()+" 154 "+(385+item.path![0]!.position*12)+" 176 "+(385+item.path![0]!.position*12)}
-                fill="none" stroke={green}/>
-            </Show>
+            p.select(id().output(item.index),0);
+          }}>
+            {item.at===undefined?"Output":"Leaf "+item.at} ↗
+            <small>{short(item.cm)}</small>
+          </button>
+        }</For>
+      </div>
+      <div class="sr-path sr-glass" role="group" aria-label="Twelve TurboSHAKE256 levels">
+        <For each={leaf().path} fallback={<span>No inclusion path in this snapshot.</span>}>{(step,i)=>{
+          const level = i(), y = 13+step.position*14;
+          const next = leaf().path![level+1];
+          const out = next ? 13+next.position*14 : 34;
+          return <button onClick={()=>inspect(level)} aria-pressed={active()===level}
+            aria-label={`Level ${level+1}, input position ${step.position}. Inspect path bytes`}
+            title={`Level ${level+1} · input ${step.position} · parent ${leaf().trace?.[level]}`}>
+            <svg viewBox="0 0 52 68" aria-hidden="true">
+              <path d={`M0 ${y}H8`} stroke={green} stroke-width="3"/>
+              <For each={[0,1,2,3]}>{j=>{
+                const a = j*14+13;
+                return <>
+                  <path d={`M8 ${a}C22 ${a} 17 34 32 34`} fill="none"
+                    stroke={a===y ? green : "#d5955f"} stroke-width={a===y?3:1.6}/>
+                  <circle cx="8" cy={a} r="4" stroke="#091e30" fill={a===y?green:"#e5b675"}/>
+                  <circle cx="8" cy={a} r="1.8" fill={a===y?"white":"#3a2720"}/>
+                </>;
+              }}</For>
+              <path d={`M32 34C44 34 40 ${out} 52 ${out}`} fill="none" stroke={green} stroke-width="3"/>
+              <circle cx="32" cy="34" r="7" fill="#0b1a26" stroke="#edce8e" stroke-width="1.6"/>
+              <circle cx="32" cy="34" r="4.5" fill={progress()>level ? green : "#28505c"}/>
+              <circle cx="30.5" cy="32.5" r="1.5" fill="#fff" opacity=".7"/>
+            </svg>
+            {String(level+1).padStart(2,"0")}
+          </button>;
+        }}</For>
+      </div>
+      <button class="sr-root" onClick={()=>p.select(id().pool,1392+32*(f.pool.count%208))} title={f.pool.root}>
+        Pool5 root ↗<strong>{short(f.pool.root)}</strong>
+        <small>Slot {n(f.pool.slot)}</small>
+        <Show when={leaf().trace}><span>{leaf().trace!.at(-1)===f.pool.root?"✓ Root matches":"Path mismatch"}</span></Show>
+      </button>
+    </div>
+    <Show when={leaf().trace}>
+      <div class="sr-hash">
+        <span>Level {active()+1} · input {leaf().path![active()]!.position}</span>
+        <div class="sr-children">
+          <For each={children()}>{(input,j)=>
+            <button title={input.hash} aria-label={`Input ${j()}, ${input.offset?"sibling":active()?"previous parent":"output"} ${input.hash}`}
+              classList={{"sr-carried":!input.offset}} onClick={()=>{
+                if(input.offset) inspect(active(),input.offset);
+                else if(active()) inspect(active()-1);
+                else p.select(id().output(leaf().index),0);
+              }}>{input.hash.slice(0,6)}…</button>
+          }</For>
+        </div>
+        <button class="sr-link" title={leaf().trace![active()]} onClick={()=>inspect(active())}>
+          TurboSHAKE256 → {short(leaf().trace![active()]!)}
+        </button>
+      </div>
+    </Show>
+  </>;
+}
+
+function Verifier(p:{checks:number; total:number; close:number; jump:()=>void}) {
+  const uid = createUniqueId();
+  const metal = "url(#"+uid+"rim)";
+  return <button class="sr-dial" title={p.total?"Jump to verification":"Inspect stage"} onClick={p.jump} aria-label={p.total?`${p.checks} of ${p.total} verification transactions. Jump to first verification`:"Inspect stage"}>
+    <svg viewBox="0 0 226 150" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id={uid+"rim"} x2=".36" y2="1">
+          <stop stop-color="#fffbe6"/><stop offset=".22" stop-color="#be9d67"/>
+          <stop offset=".61" stop-color="#f9d996"/><stop offset="1" stop-color="#795035"/>
+        </linearGradient>
+        <radialGradient id={uid+"glass"} cx=".43" cy=".22" r=".81">
+          <stop stop-color="#235787"/><stop offset=".85" stop-color="#081d30"/><stop offset="1" stop-color="#193753"/>
+        </radialGradient>
+      </defs>
+      <For each={["M9 25C62 25 17 59 82 59","M9 75C38 75 47 97 84 80","M9 125C65 125 24 92 82 92","M165 75C198 75 173 109 201 109C226 109 193 75 218 75"]}>{(d,i)=>{
+        const color=[sky,violet,green,amber][i()]!;
+        return <g fill="none" stroke-linecap="round">
+          <path d={d} stroke="#05101a" stroke-width="8" transform="translate(0 2)"/>
+          <path d={d} stroke={color} stroke-width="5"/>
+          <path d={d} stroke="white" stroke-width="1" opacity=".6" transform="translate(0 -1.2)"/>
+          <Show when={i()===3 && p.close>0}>
+            <path d={d} pathLength="100" stroke="#fffad2" stroke-width="5" stroke-dasharray="9 100" stroke-dashoffset={-91*p.close}/>
+          </Show>
+          <g transform={i()===3?"translate(218 75)":`translate(9 ${25+50*i()})`}>
+            <circle r="8" cy="1" fill="#061623"/><circle r="7" fill={metal}/>
+            <circle r="5.3" fill="#101927"/><circle r="3.4" fill={color}/>
+            <circle r="1.3" cx="-1" cy="-1" fill="white"/>
           </g>
-        );
+        </g>;
       }}</For>
-      <For each={leaf().path ?? []} fallback={
-        <text x="192" y="410" class="im-sub">No inclusion path available at this snapshot.</text>
-      }>{(step,i) => {
-        const pos = i(), x = 176+pos*47;
-        const chosen = () => props.selected === selectedPath() && activeStep() === pos;
-        const nextY = leaf().path![pos+1] ? 385+leaf().path![pos+1]!.position*12 : 403;
-        return (
-          <g {...target("Level " + (pos+1) + " of output path", () => {
-            props.seek(closed+(1-closed)*(pos+1)/12);
-            props.select(selectedPath(), pos*97);
-          })}>
-            <title>Level {pos+1} · input {step.position} · {leaf().trace?.[pos]}</title>
-            <rect x={x-7} y="376" width="43" height="75" fill={chosen()?pane:"transparent"}/>
-            <For each={[0,1,2,3]}>{j => {
-              const y = 385 + 12*j, current = j === step.position;
-              return (
-                <>
-                  <path d={"M"+x+" "+y+"c12 0 14 "+(403-y)+" 25 "+(403-y)}
-                    stroke={current ? green : edge} fill="none" stroke-width={current ? 1.6 : 1}/>
-                  <circle cx={x} cy={y} r={current ? 3.8 : 2.1}
-                    fill={current ? green : muted}/>
-                </>
-              );
-            }}</For>
-            <path d={"M"+(x+25)+" 403C"+(x+37)+" 403 "+(x+37)+" "+nextY+" "+(x+47)+" "+nextY}
-              fill="none" stroke={green} opacity={pathProgress() > pos ? 1 : .46}/>
-            <circle cx={x+25} cy="403" r="4.5" fill={pathProgress()>pos ? green : bg}
-              stroke={green} stroke-width={chosen()?3:1.3}/>
-            <text x={x+12} y="445" text-anchor="middle" class="im-label"
-              fill={activeStep() === pos ? green : muted}>{pos+1}</text>
-          </g>
-        );
-      }}</For>
-      <g {...target("Current pool root in the snapshot",
-        () => props.select(id().pool, 1392 + 32*(fact().pool.count%208)))}>
-        <text x="760" y="382" class="im-title">Pool5 root →</text>
-        <text x="760" y="407" class="im-label" fill={green}>{short(fact().pool.root)}</text>
-        <text x="760" y="431" class="im-sub">Slot {n(fact().pool.slot)}</text>
-      </g>
-      <Show when={leaf().trace}>
-        <g {...target("Open authentication path", () => props.select(selectedPath(),activeStep()*97))}>
-          <text x="18" y="473" class="im-label" fill={green}>TURBOSHAKE →</text>
-          <text x="173" y="473" class="im-label">
-            Level {activeStep()+1} · position {leaf().path?.[activeStep()]?.position} · parent {short(leaf().trace![activeStep()]!)}
-          </text>
-          <text x="941" y="473" class="im-sub" text-anchor="end">
-            {leaf().trace?.at(-1) === fact().pool.root ? "All 12 levels match the snapshot" : "Path mismatch"}
-          </text>
-        </g>
-      </Show>
     </svg>
-  );
+    <svg viewBox="44 0 144 150" aria-hidden="true">
+      <circle cx="116" cy="78" r="65" fill="#051a2d"/>
+      <circle cx="116" cy="75" r="64" fill="#061828" stroke={metal} stroke-width="3"/>
+      <circle cx="116" cy="75" r="56" stroke="#506071" fill="none" stroke-width="8"/>
+      <circle cx="116" cy="75" r="56" fill="none" stroke={violet} transform="rotate(-90 116 75)"
+        stroke-width="8" pathLength="1" stroke-dasharray={p.checks/Math.max(1,p.total)+" 1"}/>
+      <circle cx="116" cy="75" r="56" stroke="#061828" fill="none" stroke-width="9" pathLength="48" stroke-dasharray=".23 .77"/>
+      <circle cx="116" cy="75" r="48" fill={"url(#"+uid+"glass)"} stroke="#466880"/>
+      <g text-anchor="middle" font-family="var(--mono)">
+        <text x="116" y="54" font-size="12" fill={violet}>VERIFY</text>
+        <text x="116" y="82" font-size={p.total>99?"17":"22"} fill="#fff6d6">{p.total?p.checks+"/"+p.total:"—"}</text>
+        <text x="116" y="102" font-size="11" fill="#cbdfeb">transactions</text>
+      </g>
+    </svg>
+  </button>;
+}
+
+export function Settlement(p:PlateProps) {
+  // live-image keys each scene to its proof, including the two stages of a swap.
+  const {bundle,proof} = p;
+  const id = ids(bundle,proof);
+  const fact = readStatement(bundle.data,bundle.signature);
+  const paired = bundle.proofs.length===2;
+  const tx = bundle.data.transaction;
+  const balance = proof.kind==="funding" && "fundingReleased" in fact ? fact.fundingReleased : fact.released;
+  const markers = "outputs" in fact ? [fact.marker, fact.marker1] :
+    [fact.marker, ...("fundingMarkers" in fact ? fact.fundingMarkers.map(m=>m.marker) : [])];
+  const receipt = hexToBytes(proof.receipt,80);
+  const size = new DataView(receipt.buffer).getUint32(76,true);
+  const root = statement(proof.words);
+  const fields = [
+    [0,8,"Tag","PQVERF02"],[8,40,"Key",short(proof.receipt.slice(16,80))],
+    [40,72,"Root",short(proof.receipt.slice(80,144))],[72,80,"Info","Tier "+receipt[74]],
+  ] as const;
+
+  const {events:rows,checks,writes,units} = history(proof);
+  const last = rows.length-1;
+  const tick = () => clamp(p.progress/line)*last;
+  const index = createMemo(()=>Math.max(0, Math.floor(tick()+1e-8)));
+  const now = () => rows[index()]!;
+  const close = () => clamp((p.progress-line)/(closed-line));
+  const lookup = (i:number) => {
+    const row=rows[i];
+    if (!row) return;
+    p.seek(last>0 ? line*i/last : line);
+    if (row.end>row.begin) p.select(id.proof,row.begin);
+    else if (row.phase==="settle") p.select(id.receipt,0);
+    else p.select(id.stage);
+  };
+  const uid = createUniqueId();
+  const peak = Math.max(1,...rows.map(r=>r.cu));
+  const pitch = 600 / Math.max(1,rows.length);
+  const cursor = ()=> (tick()+.5)*pitch;
+  const level = (end:number) => 65-48*end/Math.max(1,size);
+  const curve = "M0 65"+rows.map(r=>"V"+level(r.end)+"H"+pitch*(r.index+1)).join("");
+  const first = rows.find(r=>r.phase==="verify");
+  const byteRow = createMemo(()=>p.selected===id.proof ? rows.find(r=>r.begin<=p.offset && r.end>p.offset) : undefined);
+  const scrub:JSX.EventHandler<SVGRectElement,PointerEvent> = e=>{
+    if (e.type==="pointerdown" && e.isPrimary && e.button===0) e.currentTarget.setPointerCapture(e.pointerId);
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const row = Math.min(last,Math.floor(clamp((e.clientX-rect.left)/rect.width)*rows.length));
+    // Publish bytes only when the gesture ends, keeping large proofs responsive.
+    if (e.type==="pointerup") lookup(row);
+    else if (last>0) p.seek(line*row/last);
+  };
+  function step(e:KeyboardEvent) {
+    const i=index();
+    const to = new Map([["Home",0],["End",last],["ArrowRight",i+1],["ArrowLeft",i-1],["ArrowUp",i+1],["ArrowDown",i-1]]);
+    const dest=to.get(e.key);
+    if (dest===undefined) return;
+    e.preventDefault();
+    e.stopPropagation();
+    lookup(dest);
+  }
+
+  return <section class="sr im-settlement" aria-label="Proof staging, verification and settlement on Solana Devnet">
+    <link rel="stylesheet" href={sheet}/>
+    <Heading number="01" topic="stage" title={names[proof.kind]+" staging"}>
+      <Show when={rows.length}>
+        <button class="sr-link" onClick={()=>p.select(id.stage)}>{n(rows.length)} transactions · {writes} writes ↗</button>
+        <span>Drag the trace or use ← →</span>
+      </Show>
+    </Heading>
+    <Show when={rows.length} fallback={<div class="sr-missing">
+      Stage history unavailable. <a href={"#explorer/"+bundle.signature}>Recover transactions in Explorer →</a>
+    </div>}>
+      <div class="sr-module">
+        <div class="sr-recorder sr-glass">
+          <div class="sr-row">
+            <button onClick={()=>p.select(id.proof,0)}>Uploaded <strong>{n(now().end)} / {n(size)} B</strong></button>
+            <button onClick={()=>p.select(id.stage)}>Compute <strong>{n(now().units)} CU</strong></button>
+          </div>
+          <svg viewBox="0 0 600 148" preserveAspectRatio="none" class="sr-scope" role="group" aria-label="Cumulative proof bytes, cyan write marks and compute units per transaction">
+            <defs>
+              <clipPath id={uid}><rect width={cursor()} height="148"/></clipPath>
+              <linearGradient id={uid+"wash"} x2="0" y2="1">
+                <stop stop-color={sky} stop-opacity=".43"/><stop offset="1" stop-color={sky} stop-opacity=".04"/>
+              </linearGradient>
+              <g id={uid+"series"}>
+                <path d={curve+"V65Z"} fill={"url(#"+uid+"wash)"}/>
+                <path d={curve} stroke={sky} stroke-width="2.4" fill="none"/>
+                <For each={rows}>{r=>{
+                  const h=Math.max(2.3,57*r.cu/peak);
+                  return <>
+                    {r.end>r.begin && <rect x={pitch*r.index} y="69" width={pitch*.81} height="4" fill={sky}/>}
+                    <rect x={pitch*r.index} width={pitch*.81} y={134-h} height={h}
+                      fill={r.phase==="verify"?violet:r.phase==="settle"?amber:sky}/>
+                  </>;
+                }}</For>
+              </g>
+            </defs>
+            <path d="M0 17H600M0 41H600M0 65H600M0 77H600M0 106H600M0 135H600" stroke="#89aec54a"/>
+            <For each={range(41)}>{i=>
+              <path d={`M${15*i} 4v${i%4?4:9}M${15*i} 145v${i%4?-4:-9}`} stroke="#89aec5"/>
+            }</For>
+            <For each={range(11)}>{i=>
+              <path d={`M${60*i} 13V136`} stroke="#79b3d058" stroke-dasharray="2 3"/>
+            }</For>
+            <use href={"#"+uid+"series"} opacity=".61"/>
+            <use href={"#"+uid+"series"} clip-path={"url(#"+uid+")"}/>
+            <Show when={byteRow()}>{b=>
+              <rect x={pitch*b().index} width={pitch} y="14" height="121" fill={green} opacity=".45"/>
+            }</Show>
+            <path d={`M${cursor()} 4V145`} stroke={amber} stroke-width="1.7"/>
+            <path d={`M${cursor()-6} 1h12l-6 10Z`} fill={amber}/>
+            <circle cx={cursor()} cy={level(now().end)} r="4.4" fill="#fffce2" stroke={amber} stroke-width="2"/>
+            <rect width="600" height="148" fill="transparent" cursor="ew-resize" class="im-scrub"
+              role="slider" tabindex="0" aria-label="Staging transaction" aria-valuemin={1} aria-valuemax={rows.length}
+              aria-valuenow={index()+1} aria-valuetext={`Transaction ${index()+1}, ${now().label}, ${now().end} bytes staged, ${now().cu} compute units`}
+              onPointerDown={scrub} onPointerMove={scrub} onPointerUp={scrub} onKeyDown={step}/>
+          </svg>
+          <div class="sr-row sr-scale">
+            <span title="Cyan dashes mark transactions that wrote proof bytes">Writes · CU/tx</span>
+            <Show when={first}>{r=>
+              <button onClick={()=>lookup(r().index)}>Verify from {n(r().end)} B</button>
+            }</Show>
+            <button title="Jump to the closing transaction" onClick={()=>lookup(last)}>Total {n(units)} CU →</button>
+          </div>
+        </div>
+        <div class="sr-tx">
+          <div class="sr-row">
+            <span class="sr-counter">TX <b>{String(index()+1).padStart(String(rows.length).length,"0")}</b> / {rows.length}</span>
+            <span>+{now().tx.blockTime-rows[0]!.tx.blockTime} s</span>
+          </div>
+          <div class="sr-row">
+            <strong>{now().label}</strong>
+            <a href={explorerTransactionUrl(now().tx.signature)} target="_blank" rel="noreferrer">Slot {now().tx.slot} ↗</a>
+          </div>
+          <button class="sr-key" onClick={()=>lookup(index())}>{now().end>now().begin?
+            "Bytes "+n(now().begin)+"–"+n(now().end-1)+" ↗":now().phase==="settle"?"80-byte receipt ↗":"Stage account ↗"}</button>
+          <dl>
+            <div><dt>This transaction</dt><dd>{n(now().cu)} CU</dd></div>
+            <div><dt>Fee</dt><dd>{n(now().fee)} lamports</dd></div>
+            <div><dt>Fees to date</dt><dd>{n(now().fees)} lamports</dd></div>
+            <div><dt>In stage</dt><dd>{now().stage===undefined?"—":n(now().stage!)+" lamports"}</dd></div>
+          </dl>
+        </div>
+      </div>
+    </Show>
+    <Heading number="02" topic="receipt" title="Verify & close">
+      <span>{root===proof.receipt.slice(80,144)?"Indexed words match the receipt root.":"Statement root mismatch."}</span>
+      <Show when={paired}>
+        <button class="sr-link" onClick={()=>p.stage(proof.kind==="funding"?"fill":"funding")}>
+          {proof.kind==="funding"?"View fill":"View funding"} ↗
+        </button>
+      </Show>
+    </Heading>
+    <div class="sr-module">
+      <div class="sr-board sr-glass">
+        <div class="sr-inputs">
+          <For each={[
+            [id.proof,"Proof",n(size)+" B"],
+            [id.key,"Frozen key",short(proof.receipt.slice(16,80))],
+            [id.statement,"Public inputs",proof.words.length/8+" words"],
+          ] as const}>{([ref,name,value],i)=>
+            <button aria-pressed={p.selected===ref} onClick={()=>p.select(ref,0)}>
+              <span>{name} ↗<strong>{value}</strong></span>
+              <svg viewBox="0 0 110 50" preserveAspectRatio="none" aria-hidden="true">
+                <g transform={i()===2?"translate(0 50) scale(1 -1)":""}>
+                  <path fill="none" stroke="#c89160" stroke-width="3" d="M8 25C40 25 19 8 50 8H69C97 8 74 25 111 25"/>
+                  <path fill="none" stroke="#edb87f" stroke-width="1.7" d="M8 33C39 33 33 17 53 17H65C80 17 78 33 100 33"/>
+                  <circle cx="8" cy="25" r="4" fill="#ebca8b"/><circle cx="8" cy="25" r="1.8" fill="#0f2330"/>
+                  <circle cx="100" cy="33" r="3.4" fill="#f7daad"/>
+                </g>
+              </svg>
+            </button>
+          }</For>
+        </div>
+        <Verifier checks={now()?.checks??0} total={checks} close={close()}
+          jump={()=>first?lookup(first.index):p.select(id.stage)}/>
+        <div class="sr-tape">
+          <div><i class="sr-lamp" classList={{"sr-lit":close()===1}}/>Receipt · 80 B</div>
+          <For each={fields}>{([start,end,label,value])=>
+            <button title={`${label} · bytes ${start}–${end-1} · ${proof.receipt.slice(2*start,2*end)}`}
+              aria-pressed={p.selected===id.receipt && start<=p.offset && p.offset<end}
+              onClick={()=>p.select(id.receipt,start)}>
+              <span>{String(start).padStart(2,"0")}</span> {label} <b>{value}</b>
+            </button>
+          }</For>
+        </div>
+      </div>
+      <div class="sr-effects">
+        <button class="sr-link" onClick={()=>p.select(id.tx)}>Close · slot {tx.slot} ↗</button>
+        <span>Stage balance at close</span>
+        <strong>{n(balance)} → 0 lamports</strong>
+        <div class="sr-markers">
+          Spent markers
+          <For each={markers}>{(address,i)=>
+            <button aria-label={"Inspect nullifier "+(i()+1)} title={address} aria-pressed={p.selected===id.marker(i()+1)}
+              onClick={()=>p.select(id.marker(i()+1),0)}>{i()+1}</button>
+          }</For>
+        </div>
+        <strong>{n(fact.retained)} lamports retained</strong>
+      </div>
+    </div>
+    <Show when={paired}>
+      <div class="sr-pair">Funding and fill share one close. Each stage total includes the same {n(tx.meta.fee)} lamport fee. Retained funds cover both stages.</div>
+    </Show>
+    <Membership {...p} fact={fact}/>
+  </section>;
 }
