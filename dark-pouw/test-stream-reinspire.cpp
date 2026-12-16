@@ -1807,6 +1807,65 @@ static void q4_0_quantize_known_answers() {
     CHECK(q14.w16.size() == (size_t) (k * n));
 }
 
+static void registration_parity() {
+    std::mt19937_64 rng(721);
+    std::string err;
+    // Exercise two complete tiles plus a tail. One-column calls always
+    // take the scalar scatter, even in an AVX2 build.
+    constexpr int k = 256, n = 137;
+    constexpr size_t stride = k / R * PTQ1_BLOCK_BYTES;
+    std::vector<uint8_t> src(stride * n);
+    for (auto & b : src) b = (uint8_t) rng();
+    for (int j = 0; j < 2*n; ++j) {
+        uint16_t scale = j/2 == 65 ? 0 : (uint16_t) (0x2000u + rng() % 0x1800u);
+        memcpy(&src[j * PTQ1_BLOCK_BYTES + 26], &scale, 2);
+    }
+    ptq1_quantized_weight all, one;
+    for (auto mode : {PTQ1_SCALE_COL_MAX_NORM8, PTQ1_SCALE_COL_SHARED_EXP, PTQ1_SCALE_COL_MAX_NORM7}) {
+        CHECK(ptq1_quantize_columns(src.data(), k, n, mode, 0, all, err));
+        for (int col = 0; col < n; ++col) {
+            CHECK(ptq1_quantize_columns(src.data() + col * stride, k, 1, mode, 0, one, err));
+            CHECK(all.col_scale[col] == one.col_scale[0]);
+            for (int i = 0; i < k; ++i) {
+                CHECK(all.view().at(i,col) == one.view().at(i,0));
+                if (!all.trits2.empty()) {
+                    auto t = all.view();
+                    t.w8 = nullptr;
+                    CHECK(t.at(i,col) == one.w8[i]);
+                }
+            }
+        }
+    }
+    CHECK(all.col_scale[65] == 0.0f);
+    src[13 * stride + 27] = 0x7f;
+    CHECK(!ptq1_quantize_columns(src.data(), k, n, PTQ1_SCALE_COL_MAX_NORM7, 7, all, err));
+
+    for (size_t len : {1, 135, 136, 271, 272, 4095, 65536, 131072}) {
+        std::vector<uint8_t> data(4 * len);
+        for (auto & b : data) b = (uint8_t) rng();
+        ts states[4] = {ts(1), ts(2), ts(3), ts(4)};
+        digest want[4], got[4];
+        for (unsigned j = 0; j < 4; ++j) {
+            states[j].absorb_u64(j);
+            ts ref = states[j];
+            want[j] = ref.absorb(data.data() + j * len, len).digest_out();
+        }
+        digest_four(states, data.data(), len, got);
+        for (int j = 0; j < 4; ++j) CHECK(want[j] == got[j]);
+    }
+
+    auto w = random_weight(k, n, 127, rng);
+    std::vector<int64_t> b(k);
+    for (int i = 0; i < k; ++i) b[i] = i%2 ? -(1ll << 62) : ((1ll << 62) - 1);
+    std::vector<uint64_t> y;
+    stream_scan_cpu(stream_weight(&w), b.data(), 1, y);
+    for (int j = 0; j < n; ++j) {
+        __int128 acc = 0;
+        for (int i = 0; i < k; ++i) acc += (__int128) b[i] * w.w[i * n + j];
+        CHECK(y[j] == (uint64_t) ((acc % STREAM_Q + STREAM_Q) % STREAM_Q));
+    }
+}
+
 int main(int argc, char ** argv) {
     if (argc >= 4 && !strcmp(argv[1], "--interop-respond")) {
         const bool use_gpu = (argc >= 5 && !strcmp(argv[4], "--gpu"));
@@ -1837,6 +1896,7 @@ int main(int argc, char ** argv) {
         printf("llama-dark-pouw-test-stream soak PASS\n");
         return 0;
     }
+    registration_parity();
     wire_roundtrip();
     y_ring_session_isolation();
     parallel_for_concurrent_callers();

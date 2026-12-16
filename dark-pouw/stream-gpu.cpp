@@ -479,6 +479,50 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
                                  std::vector<uint64_t> & out_blocks,
                                  std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
                                  std::string & err) {
+    return pack_range(0, jbs.size(), n, z_bits, ell, a_specs, w, packed_rows, block_cols,
+                      ksk_a_hat, key_slots, jbs, want_masks, out_blocks, a1_blocks, a2_blocks, err);
+}
+
+// A lone projection on a small model exposes only 2-12 independent Horner
+// chains. Place several DFT results side by side before launching the chains.
+// Never cross a KSK, window, or verification boundary.
+bool stream_gpu::pack_window(const stream_params & p, const std::vector<std::vector<uint64_t>> & specs,
+                             const uint64_t * a, const uint64_t * keys, std::vector<stream_packed_job> & jobs) {
+    if (p.n != 2048 || runs != 1 || fault_runs || specs.size() != jobs.size() || jobs.size() < 2) return false;
+    size_t total = 0;
+    for (const auto & j : jobs) {
+        if (j.want_masks || j.packed_rows != 1 || j.out.empty() || j.out.size() % p.n) return false;
+        total += j.out.size() / p.n;
+    }
+    if (total > 16) return false;
+    size_t offset = 0;
+    std::vector<uint64_t> all;
+    std::string err;
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        auto & j = jobs[i];
+        std::vector<int> ids(j.out.size() / p.n);
+        for (size_t b = 0; b < ids.size(); ++b) ids[b] = (int) b;
+        if (!pack_range(offset, total, p.n, p.z_bits, p.ell, specs[i], j.w, 1, (int) j.block_cols,
+                        a, keys, ids, false, all, nullptr, nullptr, err)) return false;
+        offset += ids.size();
+    }
+    if (all.size() != total * p.n) return false;
+    offset = 0;
+    for (auto & j : jobs) {
+        std::copy_n(all.data() + offset, j.out.size(), j.out.data());
+        offset += j.out.size();
+    }
+    return true;
+}
+
+bool stream_gpu::pack_range(size_t offset, size_t total, int n, int z_bits, int ell,
+                                 const std::vector<uint64_t> & a_specs, const stream_weight & w,
+                                 int packed_rows, int block_cols,
+                                 const uint64_t * ksk_a_hat, const uint64_t * key_slots,
+                                 const std::vector<int> & jbs, bool want_masks,
+                                 std::vector<uint64_t> & out_blocks,
+                                 std::vector<uint64_t> * a1_blocks, std::vector<uint64_t> * a2_blocks,
+                                 std::string & err) {
     if (!supports_pack_blocks_gpu(n)) {
         err = "full-GPU Horner chain not supported for this ring degree";
         return false;
@@ -510,7 +554,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
     }
     if (preempt_point) {
         const size_t slice = preempt_slice_blocks;
-        if (slice > 0 && jbs.size() > slice) {
+        if (total == jbs.size() && slice > 0 && jbs.size() > slice) {
             const size_t per = (size_t) n;
             out_blocks.resize(jbs.size() * per);
             if (want_masks) {
@@ -571,10 +615,10 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
 
     const size_t nb = jbs.size();
     const size_t words = (size_t) n * n;
-    if (!ensure(dev, t->o, t->o_bytes, nb * 8 * words, err) ||
-        !ensure(dev, t->chain_tmp, t->chain_tmp_bytes, 2 * nb * 8 * (size_t) n, err) ||
-        !ensure(dev, t->chain_out, t->chain_out_bytes, nb * 8 * (size_t) n, err) ||
-        !ensure(dev, t->chain_masks, t->chain_masks_bytes, want_masks ? (2 * nb * 8 * (size_t) n) : 8, err)) {
+    if (!ensure(dev, t->o, t->o_bytes, total * 8 * words, err) ||
+        !ensure(dev, t->chain_tmp, t->chain_tmp_bytes, 2 * total * 8 * (size_t) n, err) ||
+        !ensure(dev, t->chain_out, t->chain_out_bytes, total * 8 * (size_t) n, err) ||
+        !ensure(dev, t->chain_masks, t->chain_masks_bytes, want_masks ? (2 * total * 8 * (size_t) n) : 8, err)) {
         return false;
     }
 
@@ -681,7 +725,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
             dft.push[0] = (uint32_t) jbs[0];
             dft.push[1] = (uint32_t) w.n;
             dft.push[2] = geometry | 1u | (tiled_grid ? 2u : 0u);
-            dft.push[3] = (uint32_t) nb;
+            dft.push[3] = ((uint32_t) offset << 16) | (uint32_t) nb;
             dft.gx = tiled_grid ? ((uint32_t) nb * 16u) : (uint32_t) n;
             dft.gy = tiled_grid ? ((uint32_t) n / 16u) : (uint32_t) nb;
             steps.push_back(std::move(dft));
@@ -693,7 +737,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
                 dft.push[0] = (uint32_t) jbs[bi];
                 dft.push[1] = (uint32_t) w.n;
                 dft.push[2] = geometry | 1u;
-                dft.push[3] = ((uint32_t) bi << 16) | 1u;
+                dft.push[3] = ((uint32_t) (bi + offset) << 16) | 1u;
                 dft.gx = (uint32_t) n;
                 dft.gy = 1u;
                 steps.push_back(std::move(dft));
@@ -725,7 +769,7 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
             dft.push[0] = (uint32_t) jbs[bi];
             dft.push[1] = (uint32_t) w.n;
             dft.push[2] = geometry;
-            dft.push[3] = ((uint32_t) bi << 16) | 1u;
+            dft.push[3] = ((uint32_t) (bi + offset) << 16) | 1u;
             dft.gx = (uint32_t) n;
             dft.gy = 1u;
             steps.push_back(std::move(col));
@@ -734,30 +778,43 @@ bool stream_gpu::pack_blocks_gpu(int n, int z_bits, int ell,
         }
     }
 
-    // Full-GPU Horner chains across all 2 * nb chains in parallel, then combine + INTT into 16 KB/block output.
+    if (offset + nb < total) {
+        // Synchronous dispatch keeps earlier O ranges alive while weights change.
+        if (!stream_run(dev, n, steps, {}, &kernel_ms, err)) {
+            t->f_valid = false;
+            return false;
+        }
+        if (inserted_cache) {
+            auto it = fcache->entries.find(ckey);
+            if (it != fcache->entries.end()) it->second.valid = true;
+        }
+        return true;
+    }
+
+    // Full-GPU Horner chains across all 2 * total chains in parallel, then combine + INTT into 16 KB/block output.
     {
         stream_step ch_step, fin_step;
         ch_step.k = SK_CHAIN_PACK;
         ch_step.bufs = {t->tab.get(), t->o.get(), t->ksk_buf.get(), t->chain_tmp.get(), t->chain_out.get(), t->chain_masks.get()};
         ch_step.push[0] = want_masks ? 2u : 0u;
-        ch_step.push[1] = (uint32_t) nb;
+        ch_step.push[1] = (uint32_t) total;
         ch_step.push[2] = (uint32_t) z_bits;
         ch_step.push[3] = (uint32_t) ell;
-        ch_step.gx = 2u * (uint32_t) nb;
+        ch_step.gx = 2u * (uint32_t) total;
 
         fin_step.k = SK_CHAIN_PACK;
         fin_step.bufs = ch_step.bufs;
         fin_step.push[0] = 1u;
-        fin_step.push[1] = (uint32_t) nb;
+        fin_step.push[1] = (uint32_t) total;
         fin_step.push[2] = (uint32_t) z_bits;
         fin_step.push[3] = (uint32_t) ell;
-        fin_step.gx = (uint32_t) nb;
+        fin_step.gx = (uint32_t) total;
 
         steps.push_back(std::move(ch_step));
         steps.push_back(std::move(fin_step));
     }
 
-    const size_t out_words = nb * (size_t) n;
+    const size_t out_words = total * (size_t) n;
     std::vector<uint64_t> prev_out, prev_a1, prev_a2;
     int attempt;
     for (attempt = 1;; ++attempt) {

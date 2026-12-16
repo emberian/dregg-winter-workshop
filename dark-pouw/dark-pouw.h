@@ -66,6 +66,10 @@ struct ts {
     void finalize();
 };
 
+// Append four equal-length contiguous suffixes to four equal-position
+// transcripts. Produces exactly the same digests as scalar ts::absorb.
+void digest_four(ts (&h)[4], const uint8_t * src, size_t len, digest * out);
+
 digest node_hash(const digest & l, const digest & r);
 
 // Binary Merkle tree over the leaves padded with zero digests to a power of two. Level l stores only the nodes that
