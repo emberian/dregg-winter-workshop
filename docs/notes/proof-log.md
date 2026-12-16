@@ -8,46 +8,72 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Forelog
 
-The [native sealed diamond](sheetpan-dag.md) joins four SSP1s from
-two independent key registrations under one SDG1 opening. A subsequent
-fold of SDG1 itself requires a new verifier relation for the joint
-transcript, claim batch and opening. Preserve this exact test when
-changing the relation. Require a new prover to work from SDG1 alone
-after removing the constituent SSP1s, and require complete descendants
-of invalid joins to fail a final decision.
+**Ranked work for the proof lane.** The first two fronts can proceed
+together. Keep the shared application tests fixed across approaches so
+a saving in one stage cannot conceal a more expensive total result.
 
-The [direct recursive path](endpoint-recursion.md) now admits the
-latest proof for a registered endpoint book. A Lair consumed eight
-successive four-call blocks without native proofs of the leaves or a
-predecessor verdict. It uses transparent Sheetpan with TurboSHAKE12.
-The [hiding comparison](endpoint-journal.md) still requires native
-leaf verification. Its policy cannot substitute for an inductive proof.
-The market lane uses [shared decisions](successor-publication.md) to
-order worker handoffs across controller restarts.
+| Priority | Work | Decisive experiment |
+|---|---|---|
+| 1 | Compile real SemVM computations | Price and lower Arena reads, calls, carries and return bindings. Start with the HOL memo and step regions, the Lean substitution region and the reflected upgrade. Require a full invocation and altered-reply refusal. |
+| 1 | Close the recursive join | [SDG2](wrap-shapes.md) is terminal. Compare a two-input wrap and direct self-recursion. Supply only two previous join proofs to a fresh prover, remove the original SSP1 files and verify descendants of both valid and invalid joins. |
+| 2 | Let the computation choose the certificate | On the same exported theorem, compare application spines, rewrite endpoints, shared substitutions, a direct bundle and pre-existing sealed imports. Measure producer memory and cold and warm consumer cost. Search must preserve the exact requested theorem and assumptions. |
+| 2 | Prove what actually runs | Derive the local semantics of the emitted entry, heap reads, status and account hashes. Connect the Rust lowering, packed selector equations, proof codec and Fiat–Shamir transcript to the Lean statements. Exercise valid siblings and broken ancestry. |
+| 2 | Establish what may be disclosed | For each issuer, aggregator, Lair and observer list the available witnesses, shapes, salts, repeated openings and public state. Close the [hiding guest](endpoint-journal.md) bank and matrix equations and give a joint argument before treating a private workload as covered. |
+| 3 | Make a proofbody upgrade survive independent controllers | Replace an assumption with a proved export, propagate only affected dependencies, and let two Lairs evaluate an upgrade with different policies. Recover a signed publication across loss of the Lair and portal themselves. |
+| 3 | Connect proof cost to delivery and recovery | Have the original contributor exit. Recover the exact objects needed to link again, verify independently and claim one award. Compare the bill for retransmission, retention and settlement, including the recipient's exit. |
 
-1. Connect the payment proof's remaining extraction premises to the
-   emitted entry, heap reads, status and ordered account hashes. Check
-   the resulting rule against both the connected payments and the
-   valid sibling refused after the first publication.
-2. Recover a signed publication across a restart of the Lair and portal
-   themselves. The current payment test restarts the application receiver.
-   Require independently current roots and reconcile the interval between
-   committing the external effect and replacing the local image.
-3. Independently derive the local child claims inside the book while
-   keeping the native verifier as a differential reference. Start with
-   the [entry WordAnd producer](guest-claim-transfer.md). Bind its
-   challenge locations, transferred weight, value and matrix source to
-   the very transcript and bank the opening consumes. Remove each host
-   input only once the guest can derive it and a changed input fails.
-4. Price those changes together with the induction lane's
-   [tiled bank](guest-bank-tiles.md). Compare the connected 28,727-mask
-   q31 payment parent with the 27,539-mask sibling case, then q32. Charge setup, Arena,
-   peak memory, proof time, cold decision, registration and complete
-   receipt. Keep the existing route as a matched control.
+### What changed the ranking
 
-These are parallel questions. The first two establish what a receipt
-may be used for. The other two establish which parts of its verification
-can afford to run inside another proof.
+The [region census](../../panzk/crates/panzk-zkvm/examples/endpoint_census.rs)
+decodes every tracked SemVM book, measures raw dimensions, compiles a
+one-lane Sheetpan key for each eligible word system, then independently
+tries a complete endpoint registration. A word-only registration uses the
+region's enabled flag, arguments and fuel as inputs and its identifier,
+return, remaining fuel and status as outputs. This is a cost probe. It
+does not authenticate any oracle response.
+
+| Sample | Regions | Raw words and rows fit | Word-only key fits | Carry or effects still to bind |
+|---|---:|---:|---:|---|
+| All 75 files | 604 | 572 | 447 | 569 touch the Arena and 513 have calls |
+| Excluding 36 files named vp_* or tx_* | 181 | 181 | 159 | 146 touch the Arena and 148 have calls |
+| zkLean | 24 | 24 | 15 | 560 read sites and 209 ordinary calls |
+| zkHOL | 12 | 12 | 8 | 260 read sites and 19 ordinary calls |
+| Reflective tactics | 15 | 15 | 15 | Every region uses memory and calls |
+| Fixed-point verifier | 13 | 13 | 12 | The child-plan row overflows the XOR bank |
+
+The 13 failed zkLean and zkHOL regions contain **9,940 of 13,289**
+static rows. A 185-row ChaCha region also overflowed the FMA bank. Raw
+row count misses the cost of irregular wiring and register placement.
+Across the full sample, the first exhausted instruction banks were Fma2
+in 72 cases, Mul2 in 30 and Xor7 in 23. Another 32 exceeded the initial
+geometry. The counts are static sites across artifacts, including related
+variants. They are neither independent workloads nor dynamic frequencies.
+
+Only the [defeasible policy](../../panzk/lean/PanZk/Bushel/DefeasibleReasonsAndIntention.lean)
+registered with the original settings. Its output is a salted bus
+commitment over inputs and a decision. Interpreting its last hash as an
+account change would be wrong. Both payment entries registered with the
+explicit TurboSHAKE12 override. Specialization needs an authenticated
+output interpretation for each family of consumers.
+
+```sh
+DSIG_THREADS=2 cargo build --offline --locked -j2 --profile test -p panzk-zkvm --example endpoint_census
+git ls-files -z '*.sembook' | xargs -0 target/debug/examples/endpoint_census > /tmp/endpoint-census.tsv
+```
+
+### Shared experiments with other windows
+
+* **Compute and market.** A paid generation has many projections of
+  one model, separate activations, payment ticks and retry boundaries.
+  Compare a shared public weight opening against individual checks.
+  Charge replay and recovery of a worker handoff. Preserve the distinction
+  between a checked projection and the complete generated token.
+* **Consensus, PanZK and Solana.** Trace the [bank and account binding](solana-bank-binding.md)
+  from authenticated data to the exact settlement record. Distinguish
+  a common historical prefix from the per-request account lookup.
+* **Personal and settlement.** Take a [Powercall](solana/COMPILATION.md)
+  through revocation, restart and one successful delivery. Price the
+  receiver's evidence separately from [public byte transport](receipt-parts.md).
 
 ## Horizonlog
 
@@ -70,6 +96,11 @@ history-independent verification criterion in the
 We have no basis for claiming superiority over Mina.
 
 ## Aftlog
+
+* **What packed.** [SDG2](wrap-shapes.md) brought the same four-seal
+  diamond down to 590,304 bytes, with little change in decision time.
+  A pair now ends with one 29-round inner reduction and one PCS claim.
+  This does not yet make the resulting proof recursively consumable.
 
 * **What merged.** A fork, shared ancestor, ordered join and consuming
   fourth application went from 2,100,448 to 770,624 bytes. The receiver
