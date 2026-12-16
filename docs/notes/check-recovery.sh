@@ -5,7 +5,7 @@ cd "$(dirname "$0")/../../dsig-v2/lean"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 export LEAN_PATH="$work:.lake/build/lib/lean:../../dreggference/lean/.lake/build/lib/lean"
-for module in OrderRecovery ActionCut MinimalRecovery EscrowWindow MeterRecovery BranchBudget ParticipantRecovery Provenance DurableEffect; do
+for module in OrderRecovery ActionCut MinimalRecovery EscrowWindow MeterRecovery BranchBudget ParticipantRecovery Provenance DurableEffect ShortReceipt HistoryQuery CursorReplay; do
   lake env lean -j2 -R ../../docs/notes -o "$work/$module.olean" "../../docs/notes/$module.lean"
 done
 lake env lean -j2 --run ../../docs/notes/EscrowVectors.lean >"$work/escrow.csv"
