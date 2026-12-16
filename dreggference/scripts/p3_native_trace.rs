@@ -158,10 +158,10 @@ impl Plan {
 
     // Inverse pi chooses source lane i. Theta includes five lanes in
     // each adjacent column, rotating the second column by an extra bit.
-    fn b_terms(&self, pos: usize, j: usize) -> [Term; 11] {
+    pub(crate) fn b_terms(rho: &[u8; 25], pos: usize, j: usize) -> [Term; 11] {
         let x = (j % 5 + 3 * (j / 5)) % 5;
         let i = x + 5 * (j % 5);
-        let r = self.rho[i];
+        let r = rho[i];
         core::array::from_fn(|k| match k {
             0 => Term::rotate(pos + i, r),
             1..=5 => Term::rotate(pos + (x + 4) % 5 + 5 * (k - 1), r),
@@ -196,7 +196,7 @@ impl Plan {
             for t in first(p)..24 {
                 let pos = 1024 * p + 32 * t;
                 let b: [u64; 25] = core::array::from_fn(|j| {
-                    self.b_terms(pos, j)
+                    Self::b_terms(&self.rho, pos, j)
                         .iter()
                         .fold(0, |v, k| v ^ k.eval(&trace))
                 });
@@ -224,7 +224,7 @@ impl Plan {
         for p in 0..48 {
             for t in first(p)..24 {
                 let pos = 1024 * p + 32 * t;
-                let b: [_; 25] = core::array::from_fn(|j| self.b_terms(pos, j));
+                let b: [_; 25] = core::array::from_fn(|j| Self::b_terms(&self.rho, pos, j));
                 for j in 0..25 {
                     let q = 5 * (j / 5);
                     emit(pos + j, 0, u64::MAX, &b[q + (j + 1) % 5]);
