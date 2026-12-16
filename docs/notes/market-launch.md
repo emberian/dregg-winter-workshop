@@ -101,3 +101,8 @@ Open boundaries remain:
 The final integrated node suite passed 30 scoped tests, covering exact proof replay, the registered-cache path, discovery and packed evidence. The example suite passed 18 tests, including delegated grant use, activation, independent purchase pins and private results. SDK market and ledger tests passed 22 cases. Courier tests passed two cases. The independent exit tests passed two cases including rejection of a fabricated spent marker.
 
 Both buyer profiles completed with four verified steps. The last Everyday80 wrapper run published matching bill, independent pin and private result. Receiver verification and exact retry accepted the real encrypted claim for eight units from a separately retained ledger. The browser imported the actual bill offline at multiple widths. Node and Python consumers checked accounting and rejected mismatches. Sixteen example and twenty-two SDK tests also passed before the final result integration. These are local functional checks with warm Rust dependencies. Benchmarks remain qualified by their own notes.
+
+
+## Follow-up: reusable purchases
+
+The current accounting and native purchase work is documented in [market-native.md](market-native.md), with the source audit and outstanding deployment gates in [market-toy-audit.md](market-toy-audit.md). The v2 bill reader supports variable leases and fees. The new registered runtime caller accepts different prompts and economic terms, authenticates its serving actor, and recovers approved or funded buyer state. Its bank remains an explicit local fixture and its financial output a projection. The multi-process service_network scenario above remains a fixed regression with actual local settlement.

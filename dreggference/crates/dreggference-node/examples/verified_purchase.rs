@@ -65,6 +65,9 @@ fn run() -> Result<()> {
         .reservation()?
         .checked_add(100)
         .ok_or("fixture rent balance overflow")?;
+    if request.budget > dreggference_sdk::service_bill::JSON_INTEGER_MAX {
+        return Err("budget cannot be represented exactly in the JSON result".into());
+    }
     let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
     directory.mode(0o700);
@@ -214,13 +217,13 @@ fn run() -> Result<()> {
         }
         if !resumed {
             let prefix = purchase.tokens().to_vec();
-            let frontier = purchase.into_frontier()?;
             let challenge = fresh_challenge(counter)?;
             counter += 1;
             let response = worker.authenticate_session(&challenge)?;
             let session = challenge.verify(&response, policy.portal.current_era())?;
+            let frontier = purchase.into_frontier()?;
             purchase = Purchase::resume(
-                &verifier, &request, &lease, &outbox, &[51; 32], &policy, frontier, &session,
+                &verifier, &request, &lease, &outbox, &[51; 32], &policy, &frontier, &session,
             )?;
             if purchase.tokens() != prefix {
                 return Err("buyer restart changed verified prefix".into());
