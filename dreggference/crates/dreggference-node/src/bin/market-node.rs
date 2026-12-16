@@ -3,6 +3,9 @@
  */
 //! CLI for the registered service, its funding observer and buyer wallets.
 #[cfg(unix)]
+#[path = "../market/encrypted.rs"]
+mod encrypted;
+#[cfg(unix)]
 #[path = "../market/mod.rs"]
 mod market;
 
@@ -37,6 +40,14 @@ Discovery from a trusted directory
   Read signed prices without reserving capacity. Keep the SHA-256 separately
   for the browser. Set DREGG_OPERATOR_PIN to one quoted operator key hash
   to restrict subsequent discovery or purchase to that operator.
+
+Encrypted local buyer (private workshop, fixed Bonsai continuation)
+  buy-encrypted ORDER
+  A private order directory identifies one purchase. Repeat the same command
+  to finish settlement or replay the result. The node owns the local ledger
+  inside ORDER. Set DREGG_BONSAI_2B_GGUF, PRIVATE_SKETCH_DIR,
+  DPW_LIVE_WORKER_BIN, PRIVATE_PURCHASE, PRIVATE_BUYER and EARNED_EXIT.
+  One automatic replacement after a verified paid prefix. Fixture keys only.
 
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
@@ -79,6 +90,13 @@ fn main() {
         || matches!(args.get(1).map(String::as_str), Some("-h" | "--help"))
     {
         println!("{HELP}");
+        return;
+    }
+    if args[0] == "buy-encrypted" {
+        if let Err(e) = encrypted::run(&args[1..]) {
+            eprintln!("market-node: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     // The purchase dispatcher owns command validation for both entry points.

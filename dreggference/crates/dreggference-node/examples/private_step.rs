@@ -39,6 +39,8 @@ macro_rules! report {
     }}
 }
 const MODE: ScaleQuantMode = ScaleQuantMode::ColMaxNorm7;
+const GROUP: usize = 24;
+const DECODE: usize = 4 * GROUP;
 const GATE: &str = "blk.0.ffn_gate.weight+blk.0.ffn_up.weight";
 struct Worker(Child);
 impl Drop for Worker {
@@ -81,15 +83,22 @@ impl Purchase {
             std::io::stdin().read_exact(bytes)?;
         }
         let [seed, scope, leaf, worker, buyer, root] = info;
-        let mut operator = [46];
-        if mode == "suffix" {
-            std::io::stdin().read_exact(&mut operator)?;
-            assert!(matches!(operator[0], 46 | 47));
-        }
+        let [operator, capacity] = if mode == "suffix" {
+            let mut award = [0; 2];
+            std::io::stdin().read_exact(&mut award)?;
+            if !matches!(award, [46 | 47, 1..=3]) {
+                return Err(std::io::Error::other(
+                    "invalid successor or remaining groups",
+                ));
+            }
+            award
+        } else {
+            [46, 5]
+        };
         let payer = dreggference_wire::pool5_payword::ShieldedPayWordPayer::new(
             seed,
             scope,
-            if mode == "suffix" { 2 } else { 5 },
+            u64::from(capacity),
             2,
             500,
             worker,
@@ -110,9 +119,9 @@ impl Purchase {
             assert_eq!(v.current_voucher().tick, 2);
             48
         } else if mode == "suffix" {
-            // The funding controller checked the previous operator's
-            // two earned groups. This channel starts with zero vouchers.
-            48
+            // The controller checked the old checkpoint and reserved only
+            // the remainder. This channel starts with zero vouchers.
+            DECODE - usize::from(capacity) * GROUP
         } else {
             0
         };
@@ -122,18 +131,21 @@ impl Purchase {
             mode,
             prefix,
             replayed: 0,
-            operator: operator[0],
+            operator,
         })
+    }
+    fn pay_after_delivery(&self) -> bool {
+        matches!(self.mode.as_str(), "managed" | "suffix")
     }
     fn release(&mut self, completed: usize) -> std::io::Result<()> {
         use std::io::{Read, Write};
         if self.mode == "withhold"
-            || (self.mode == "endwithhold" && completed == 96)
-            || completed % 24 != 0
+            || (self.mode == "endwithhold" && completed == DECODE)
+            || completed % GROUP != 0
         {
             return Ok(());
         }
-        let tick = (completed / 24) as u32;
+        let tick = (completed / GROUP) as u32;
         assert!((1..=4).contains(&tick));
         let wire = self.payer.issue_tick(tick).unwrap().to_wire_bytes();
         let dir = PathBuf::from(
@@ -174,6 +186,7 @@ struct Run {
     client: Option<DpwPackedGpuClient>,
     scope: Scope,
     remote_calls: usize,
+    disconnected: bool,
     worker_setup_ms: f64,
     memo_hits: usize,
     memo_dir: Option<PathBuf>,
@@ -240,7 +253,15 @@ impl BonsaiProjectionBackend for Run {
                         return w.apply_col_quant_rows(x, rows, MODE, 10);
                     }
                 }
-                let y = c.project_rotated(w, x, rows)?;
+                // Only an interrupted DPW call can trigger automatic recovery.
+                // Voucher pipes, cache files and logging also return I/O errors.
+                self.disconnected = false;
+                let y = c.project_rotated(w, x, rows).inspect_err(|err| {
+                    use std::io::ErrorKind::*;
+                    self.disconnected = matches!(err, InferenceError::Io(e)
+                        if matches!(e.kind(), BrokenPipe | UnexpectedEof | ConnectionReset
+                            | ConnectionAborted | NotConnected));
+                })?;
                 if self.audit {
                     let check = Instant::now();
                     let expected = w.apply_col_quant_rows(x, rows, MODE, 10)?;
@@ -263,14 +284,15 @@ impl BonsaiProjectionBackend for Run {
                     assert_eq!(c.stats().compact_stream_receipts, n);
                     assert_eq!(c.stats().sk_reads, n);
                     assert_eq!(c.stats().rejected_queries, 0);
-                    if p.mode == "suffix" {
-                        // QAUTH follows the model position. The new worker
-                        // earns only its own groups, the last after delivery.
-                        if self.remote_calls > 48 {
-                            return Err(InferenceError::Gguf("excess suffix work".into()));
+                    if p.pay_after_delivery() {
+                        // QAUTH follows the model position. Each channel earns
+                        // only its own groups, the last after publication.
+                        let remaining = DECODE - p.prefix;
+                        if self.remote_calls > remaining {
+                            return Err(InferenceError::Gguf("excess channel work".into()));
                         }
-                        if self.remote_calls == 24 {
-                            p.release(24)
+                        if self.remote_calls < remaining {
+                            p.release(self.remote_calls)
                                 .map_err(|e| InferenceError::Gguf(e.to_string()))?;
                         }
                     } else {
@@ -418,6 +440,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         purchase: None,
         scope,
         remote_calls: 0,
+        disconnected: false,
         worker_setup_ms: 0.0,
         memo_hits: 0,
         memo_dir: None,
@@ -467,7 +490,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(Purchase::open)
         .transpose()?;
     let funded = purchase.is_some();
-    let suffix = purchase.as_ref().is_some_and(|p| p.mode == "suffix");
     let seed = [purchase.as_ref().map_or(46, |p| p.operator); 57];
     fs::write(&key, seed)?;
     let sk = Ed448SigningKey::from_seed(seed);
@@ -475,6 +497,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         assert!(matches!(
             purchase.as_ref().unwrap().mode.as_str(),
             "full"
+                | "managed"
                 | "fault"
                 | "cut"
                 | "lost"
@@ -662,6 +685,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         purchase,
         scope,
         remote_calls: 0,
+        disconnected: false,
         worker_setup_ms: 0.0,
         memo_hits: 0,
         memo_dir: if cached { cache_dir.clone() } else { None },
@@ -715,6 +739,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let c = run.client.as_mut().unwrap();
         if let Some(p) = &run.purchase {
             assert!(c.tab_payer().is_none());
+            if p.mode == "managed" && run.disconnected && result.is_err() {
+                let stats = c.stats();
+                assert_eq!(stats.verified_receipts, run.remote_calls as u64);
+                assert_eq!(stats.packed_queries, stats.verified_receipts + 1);
+                assert_eq!(stats.rejected_queries, 0);
+                assert_eq!(stats.rejected_sk_reads, 0);
+                assert!(c.pending_slash_evidence().is_empty());
+                report!(
+                    "worker disconnected after {} verified projections",
+                    run.remote_calls
+                );
+                drop(run);
+                drop(worker);
+                drop(dir);
+                std::process::exit(74);
+            }
             if p.mode == "withhold" {
                 let err = result.err().ok_or("worker served an unpaid group")?;
                 assert!(err.to_string().contains("Pool5 window refused"), "{err}");
@@ -800,14 +840,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let pin = env::var_os("BUYER_RESULT_PIN")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| dir.join("result.pin"));
-            if suffix {
-                assert_eq!((p.replayed, run.remote_calls), (48, 48));
-                assert_eq!(c.stats().verified_receipts, 48);
-                assert_eq!(c.stats().packed_queries, 48);
+            if p.pay_after_delivery() {
+                assert_eq!(p.replayed + run.remote_calls, DECODE);
+                assert_eq!(c.stats().verified_receipts, run.remote_calls as u64);
+                assert_eq!(c.stats().packed_queries, run.remote_calls as u64);
                 assert_eq!(c.stats().staged_ksks, 1);
             }
             delivery::publish(&dir, &pin, p.leaf, &got)?;
-            if suffix {
+            if p.pay_after_delivery() {
                 p.release(run.remote_calls)?;
             }
             report!("private_step verify {:?} {:?}", dir.join("result.bin"), pin);

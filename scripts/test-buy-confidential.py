@@ -25,6 +25,16 @@ PurchaseError = client["PurchaseError"]
 
 
 class Controller(unittest.TestCase):
+    def test_local_order_dispatches_once_without_remote_services(self):
+        args = client["parser"]().parse_args(["buy-local", "order"])
+        with patch.dict(os.environ, MARKET_NODE="/private/market-node"), \
+                patch("subprocess.run") as run, patch("socket.create_connection") as network:
+            client["run"](args)
+            run.assert_called_once_with(
+                ["/private/market-node", "buy-encrypted", Path("order").absolute()],
+                check=True, stdin=client["subprocess"].DEVNULL)
+            network.assert_not_called()
+
     def test_untrusted_offer_cannot_change_pins_or_terms(self):
         raw = json.dumps(offer).encode()
         self.assertEqual(check(raw, offer["worker_owner"], 559), offer)

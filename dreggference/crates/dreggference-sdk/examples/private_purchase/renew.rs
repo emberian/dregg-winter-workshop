@@ -126,7 +126,7 @@ pub(super) fn run(dir: &Path) -> Result<()> {
     }
     // A valid older voucher for the same channel has the same nullifier.
     // The deterministic refund commitment also fixes the exact paid amount.
-    // An exhausted two-tick suffix has no refund output.
+    // An exhausted successor has no refund output.
     let refund = if amount == reserved {
         [0; 32]
     } else {

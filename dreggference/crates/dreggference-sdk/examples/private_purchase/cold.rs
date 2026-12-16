@@ -12,11 +12,16 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 /// reproduce the stored root from the opening, including the app tag and
 /// amount. The caller still checks the voucher and trusted ledger pin.
 pub(super) fn opening(dir: &Path) -> Result<(escrow::Opening, Terms)> {
-    match (read_opening(dir, 5, 2, 500), read_opening(dir, 2, 2, 500)) {
-        (Ok(job), Err(_)) | (Err(_), Ok(job)) => Ok(job),
-        (Ok(_), Ok(_)) => Err("ambiguous encrypted channel capacity".into()),
-        (Err(e), Err(_)) => Err(e),
+    let mut schedules = [5, 1, 2, 3]
+        .into_iter()
+        .filter_map(|ticks| read_opening(dir, ticks, 2, 500).ok());
+    let job = schedules
+        .next()
+        .ok_or("unknown encrypted channel opening")?;
+    if schedules.next().is_some() {
+        return Err("ambiguous encrypted channel capacity".into());
     }
+    Ok(job)
 }
 
 pub fn prove(dir: &Path) -> Result<()> {
