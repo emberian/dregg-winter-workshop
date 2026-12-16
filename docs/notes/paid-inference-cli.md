@@ -24,9 +24,11 @@ DSIG_THREADS=2 target/debug/paid-inference start /private/purchase.json /control
 DSIG_THREADS=2 target/debug/paid-inference resume /private/purchase.json /controller/job-7.pin
 ```
 
-`start` requires the same approval and wallet funding as `run`. It saves the first controller checkpoint after the wallet opening has been verified and before worker initialization. `resume` uses the original purchase and the same pin path. It reads a fresh confirmed bank, requires an unexpired, unspent and backed lease at the original index, and replays the dedicated controller. The approved step count is the total for the job. Resuming a two-step purchase with one paid token leaves at most one more. A `STOP` file suppresses new work.
+`start` requires the same approval and wallet funding as `run`. It writes a private `wallet.intent` and saves the approved reservation to the controller checkpoint before publishing `request.json`. The wallet reads only `request.json`. After verifying the opening, the controller binds the observed index and bank before worker initialization. `resume` uses the original purchase and the same pin path. It reads a fresh confirmed bank, requires an unexpired, unspent and backed lease at the original index, and replays the dedicated controller. The approved step count is the total for the job. Resuming a two-step purchase with one paid token leaves at most one more. A `STOP` file suppresses new work.
 
-If funding was interrupted before the first pin was published, preserve the request and opening. Check the funding outcome with the wallet. A funded channel with no earned work can use the existing refund procedure at expiry. Never choose a checkpoint by modification time or replace the pin with one computed from session files.
+If the wallet has not replied, keep the original files. With a valid pin, `resume` authenticates the staged or published request and continues waiting for the same opening. The wallet must check whether that commitment is already funded before spending. Never fund again just because a reply was lost. Both versions of the request present at once, missing data or changed bytes stop recovery.
+
+If no pin was published, the staged intent alone cannot authorize a new purchase. Check any externally visible request with the wallet. A funded channel with no earned work can use the existing refund procedure at expiry. Never choose a checkpoint by modification time or replace the pin with one computed from session files.
 
 ## Private configuration
 

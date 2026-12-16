@@ -30,6 +30,10 @@ The browser shows the decoded 2B continuation, token IDs, response digests and b
 
 After building, `python3 scripts/check-funded-inference.py` exercises the browser API on a new private loopback instance. It covers stale requests, changed worker PID, interrupted payment, partial payout, exhaustion and no-service recovery. The [two-worker regression](../../dreggference/crates/dreggference-sdk/tests/funded_pool5.rs) uses the same auction, but reserves 20 quote and also proves withdrawals.
 
+## Test recovery across controllers
+
+Follow [the disruption run](market-disruption.md) to check both history cuts in one command. The synthetic two-provider example now seals the pre-transfer state, verifies exact catch-up from the published decision, drops the initial controller and starts a fresh controller process for B. After B earns one tick a fresh controller must reject both old snapshots and preserve B's progress. The [dedicated native buyer](paid-inference-cli.md) also covers interrupted wallet approval and a lost acknowledgement.
+
 ## What is auctioned
 
 The browser funds one fixed-price lease. The [multi-provider exercise](../../dreggference/crates/dreggference-sdk/examples/service_network.rs) takes three signed offers, funds two leases from the same auction and moves a single generation across providers. Fixture signing keys provide reproducible identities. The test assumes the buyer knows which keys to trust.

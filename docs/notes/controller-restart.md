@@ -44,12 +44,16 @@ The sealed pair occupied 1,618 bytes at admission, 1,740 at resolution and 1,623
 
 This long run began before the review fixes. The post-review build passed the four-process synthetic test, a separate registered-model CLI startup check at a later bank slot, and the new rejection and rollback controls. The full registered proof was not repeated on that build.
 
+## Follow-up
+
+The [disruption exercise](market-disruption.md) extends the controller to a two-provider history in the SDK example. The native CLI retains the dedicated-lease interface. The recorded buyer now publishes admission before committing the pending journal entry. A single missing pending write can be restored when the approved pin and preceding paid state agree.
+
 ## Recovery limits
 
 The [checkpoint store](../../dreggference/crates/dreggference-node/src/paid_service/checkpoint.rs) keeps two bounded slots under an exclusive local lock. A failed replacement of the external pin stops the writer. Reopen using the last independently retained pin. A path outside the session avoids accidental replacement but cannot prevent a rollback of all files together. Protect the latest pin separately. The contents are private and authenticated. Keep the underlying storage confidential.
 
-* Before the first pin exists, a funded session may require wallet recovery at expiry. The CLI never invents an approval from the opening alone.
-* If the client persisted a challenge and the controller never published its pin, the conflicting local files can still block generation. Recover only from consistent state. A pending request earns no payment.
+* A new restartable session saves approval before wallet visibility. Before the pin exists, do not expose the staged request. An old unpinned request still needs direct reconciliation with the wallet.
+* On an ambiguous write, reopen with the independently retained pin. The client refuses a different offer, custody or paid prefix.
 * Losing the worker's only copy of an unacknowledged proof can strand a confirmed callback. The small checkpoint does not contain the proof.
 * The CLI's controller is dedicated to this one lease. An independently operated controller, multi-provider recovery and committee ordering require different authority and storage arrangements. The [published handoff](market-cycle-dec15.md) is a separate experiment.
 

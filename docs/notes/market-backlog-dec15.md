@@ -2,9 +2,9 @@
 
 Each item retains its original review ID. Several items may share one underlying issue. Read the current caller before acting on a proposed check.
 
-After the [second market cycle](market-cycle-dec15.md), 98 checks remain. The proof lane closed R041-2 by separating theorem parents from resource transitions in [63ffc422](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
+The [second market cycle](market-cycle-dec15.md) left 98 checks. The [disruption cycle](market-disruption.md) exercised R096-3 across fresh controllers and R106-2 across the signed sponsor workflow and a scripted bank. The list now holds 96 checks. The proof lane closed R041-2 by separating theorem parents from resource transitions in [63ffc422](theorem-parents.md). F002-1 moved to interruption testing after automated deposit reconciliation landed.
 
-## Test (26)
+## Test (24)
 
 | Lead | File | Remaining work |
 |---|---|---|
@@ -18,8 +18,6 @@ After the [second market cycle](market-cycle-dec15.md), 98 checks remain. The pr
 | R049-3 · engine | dreggference/crates/dreggference-node/src/bonsai_engine.rs | Assign an integration runner with a pinned C++ worker binary, execute the named ignored test explicitly and report missing prerequisites as job failures. |
 | R096-1 · evidence | docs/notes/portal-recursion.md | Feed the oversize case to the consuming host, require unchanged state, then validate an accepted staged effect once. The offline check only prices length. |
 | R096-2 · evidence | docs/notes/portal-recursion.md | Fail after each external write and compare the authorized host balance, nonce, locked amount and watch on retry. |
-| R096-3 · evidence | docs/notes/funded-inference.md | Recover using only durable controller state between authorization, callback persistence and acknowledgement. Require exactly one charge. |
-| R106-2 · evidence | docs/notes/solana-payword-rpc.md | Inject process exits at durable write, send, response, confirm, cancel and close. Compare signature fees and the consumed nullifier. |
 | R107-1 · evidence | docs/notes/native-witness-folds.md | Run differential projected and full execution with disabled fuel, effect-only dependencies and reordered legal partitions. |
 | R127-1 · evidence | docs/notes/p3-wrapper.md | Swap two source wires, recompute all affected products, and require the final host state and certificate check to reject together. |
 | S14-1 · flows | docs/notes/market-grants.md | Connect the private fixture outbox to a durable delegated transport and authenticated live QSAG host clock. Keep the delayed and missed delivery cases. |
