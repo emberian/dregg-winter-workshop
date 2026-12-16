@@ -2,8 +2,8 @@
 # Direct iroh over loopback. No public relay, shared operator journal, or live chain.
 set -euo pipefail
 umask 077
-if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout ) ]]; then
-    echo 'usage: check-market-node admission|paid|payout MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
+if [[ $# -lt 3 || $# -gt 4 || ( $1 != admission && $1 != paid && $1 != payout && $1 != compact ) ]]; then
+    echo 'usage: check-market-node admission|paid|payout|compact MODEL NEW_RUN_DIR [ROW_CACHE]' >&2
     exit 2
 fi
 mode=$1
@@ -11,7 +11,7 @@ model=$(realpath "$2")
 node=$(command -v "${MARKET_NODE:-market-node}")
 node=$(realpath "$node")
 command -v jq >/dev/null || { echo "check-market-node requires jq" >&2; exit 1; }
-if [[ $mode != admission ]]; then
+if [[ $mode == paid || $mode == payout ]]; then
     exit_host=$(command -v "${EARNED_EXIT:-earned_exit}")
     exit_host=$(realpath "$exit_host")
 fi
@@ -26,7 +26,7 @@ export DREGG_MARKET_ROOT="$root/host/ledger" DREGG_BUYER_HEAD="$root/keys/head"
 observer=
 operator=
 other=
-unset DREGG_CUT_PAYOUT_COMMIT DREGG_OPERATOR_PIN
+unset DREGG_CUT_PAYOUT_COMMIT DREGG_CUT_PAYOUT_INTENT DREGG_OPERATOR_PIN
 stop() {
     for pid in "$other" "$operator" "$observer"; do
         if [[ -n $pid ]]; then
@@ -174,23 +174,39 @@ operator=
 cmp before-restart order/funded.bin
 test -s order/result.json
 test ! -e order/worker
-if [[ $mode == payout ]]; then
+if [[ $mode == payout || $mode == compact ]]; then
+    payout=payout
+    if [[ $mode == compact ]]; then payout=compact-payout; fi
     # The host keeps only its ordered ledger and funding grants. The
     # independent wallet gets a pinned descriptor and the actual paid job.
     kill "$observer"
     wait "$observer" 2>/dev/null || true
     observer=
     mv order "$root/keys/offline-order"
-    "$node" payout-host 127.0.0.1:0 payout-state >payout.log 2>&1 &
+    "$node" "${payout}-host" 127.0.0.1:0 payout-state >payout.log 2>&1 &
     other=$!
     ready payout-state/provider "$other"
     cp payout-state/provider "$root/operator/payout-peer"
     (
         unset DREGG_MARKET_ROOT DREGG_BUYER_HEAD
         cd "$root/operator"
-        export EARNED_EXIT="$exit_host"
-        "$node" payout state "$leaf" 1 payout-peer >terminal
-        "$node" payout state "$leaf" 1 payout-peer >retry
+        if [[ $mode == compact ]]; then
+            unset EARNED_EXIT
+            if "$node" payout state "$leaf" 1 payout-peer >full.out 2>full.log; then exit 1; fi
+            test ! -s full.out
+        else
+            export EARNED_EXIT="$exit_host"
+        fi
+        "$node" "$payout" state "$leaf" 1 payout-peer >terminal
+        "$node" "$payout" state "$leaf" 1 payout-peer >retry
+        if [[ $mode == compact ]]; then
+            attempts=(state/jobs/"$leaf"/compact-*/)
+            test -f "${attempts[0]}claim.bin"
+            test -f "${attempts[0]}spend.bin"
+            for f in ledger.bin settled.bin withdrawn.bin; do
+                test ! -e "${attempts[0]}$f"
+            done
+        fi
         cmp terminal retry
     )
     test ! -e order

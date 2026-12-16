@@ -1,0 +1,201 @@
+//! Compact settlement keeps the private ledger on its ordered host. The
+//! wallet checks note-tree effects. Only the host knows the SHA-256 digest
+//! of the complete successor, including private maps and spent sets.
+use super::super::{codec, escrow, tier};
+use super::{
+    close, decode, descriptor, ensure, operator_claim, LocalMarket, Reply, Request, Result, Word,
+    DOMAIN, LIMIT,
+};
+use dreggference_node::paid_service::compact::{Delivery, FundingWitness};
+use dreggference_wire::{
+    mldsa44::{mldsa44_verify, MLDSA44_SIG_LEN},
+    receipt::sha256,
+};
+use panzk_passkey_wasm::pool5::WasmPool5Vault;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Receipt {
+    pub base: Word,
+    pub terminal: Word,
+    pub effect: Word,
+}
+
+// Reconstruct from the ordered transition, so no separate receipt
+// store or worker-supplied ledger is needed after the writer dies.
+pub(super) fn recover(host: &LocalMarket, terminal: Word, nf: Word, due: u64) -> Result<Receipt> {
+    let base = host
+        .predecessor(terminal)?
+        .ok_or("missing payout predecessor")?;
+    let prior = host.snapshot(base)?;
+    let settled = host.snapshot(terminal)?;
+    let effect = settled.payout_effect_since(&prior, base, nf, super::QUOTE, due)?;
+    Ok(Receipt {
+        base,
+        terminal,
+        effect,
+    })
+}
+
+struct Intent<'a> {
+    job: &'a Path,
+    paid: &'a operator_claim::Payment,
+    leaf: Word,
+    expected: u32,
+}
+impl Intent<'_> {
+    fn check(
+        &self,
+        nf: Word,
+        reservation: Word,
+        due: u64,
+        base: Word,
+        id: Word,
+        create: bool,
+    ) -> Result<()> {
+        let key = self.paid.key();
+        let name = format!("compact-intent-{}", bs58::encode(id).into_string());
+        let path = self.job.join(&name);
+        let message = sha256(&[
+            b"market/compact-intent/v1",
+            &self.leaf,
+            &nf,
+            &reservation,
+            &self.expected.to_le_bytes(),
+            &due.to_le_bytes(),
+            &base,
+            &id,
+        ]);
+        if create && !path.try_exists()? {
+            let sig = key
+                .sign_message(&message, DOMAIN)
+                .ok_or("compact intent signing failed")?;
+            close::retain(self.job, &name, &sig)?;
+        }
+        let sig = close::read(&path, MLDSA44_SIG_LEN)?;
+        if !mldsa44_verify(key.pk(), &message, DOMAIN, &sig) {
+            return Err("spent channel differs from operator candidate".into());
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn collect(
+    job: &Path,
+    paid: &operator_claim::Payment,
+    leaf: Word,
+    expected: u32,
+    call: impl Fn(Request<'_>) -> Result<Vec<u8>>,
+) -> Result<Word> {
+    let intent = Intent {
+        job,
+        paid,
+        leaf,
+        expected,
+    };
+    let payment = &paid.wire();
+    for _ in 0..3 {
+        let reply = call(Request::CompactFetch { payment })?;
+        if reply.len() > 4300 {
+            return Err("oversized compact payout reply".into());
+        }
+        let (index, nf, reservation, head, buyer, first, root, witness) = match decode(&reply)? {
+            Reply::Compact {
+                index,
+                nf,
+                reservation,
+                head,
+                buyer,
+                first,
+                root,
+                witness,
+            } => (index, nf, reservation, head, buyer, first, root, witness),
+            Reply::CompactSpent {
+                index,
+                nf,
+                reservation,
+                receipt,
+            } => {
+                let due = paid.check_host(index, nf, reservation)?;
+                intent.check(nf, reservation, due, receipt.base, receipt.effect, false)?;
+                return Ok(receipt.terminal);
+            }
+            _ => return Err("unexpected compact payout reply".into()),
+        };
+        let due = paid.check_host(index, nf, reservation)?;
+        let funding = FundingWitness {
+            bytes: witness,
+            leaf,
+            index,
+            first,
+            root,
+        };
+        let path = funding.path()?;
+        let attempt = job.join(format!(
+            "compact-{}-{expected}",
+            bs58::encode(head).into_string()
+        ));
+        let (authority, claim) = operator_claim::prove_compact(
+            paid,
+            &attempt,
+            head,
+            index,
+            first,
+            root,
+            path,
+            descriptor(buyer)?,
+        )?;
+        if authority[..32] != head
+            || authority[32..64] != nf
+            || authority[64..] != due.to_le_bytes()
+        {
+            return Err("changed worker authority".into());
+        }
+        let opened = codec::parse(&claim)?;
+        let vault = WasmPool5Vault::open(escrow::worker_prf()?, None)?;
+        let delivery = Delivery {
+            reserved: paid.reserved()?,
+            stmt: &opened.stmt,
+            proof: &opened.proof,
+            envelopes: &opened.envelopes,
+            vault: &vault,
+            tier: tier(),
+        };
+        let path = attempt.join("spend.bin");
+        let cached = if path.try_exists()? {
+            Some(close::read(&path, LIMIT)?)
+        } else {
+            None
+        };
+        let (spend, final_root) = funding.withdraw(&delivery, nf, due, cached.as_deref())?;
+        ensure(&attempt, "spend.bin", &spend)?;
+        let id = dreggference_sdk::dreggfi_router::local_market::payout_effect(
+            head,
+            final_root,
+            nf,
+            [spend[..32].try_into()?, spend[32..64].try_into()?],
+            super::QUOTE,
+            due,
+            &opened.envelopes,
+        );
+        intent.check(nf, reservation, due, head, id, true)?;
+        if std::env::var_os("DREGG_CUT_PAYOUT_INTENT").is_some() {
+            std::process::exit(76)
+        }
+        let result = call(Request::CompactSubmit {
+            payment,
+            base: head,
+            effect: id,
+            due,
+            claim: &claim,
+            spend: &spend,
+        })?;
+        match decode(&result)? {
+            Reply::Moved => continue,
+            Reply::CompactAccepted(r) if r.base == head && r.effect == id => return Ok(r.terminal),
+            _ => return Err("wrong compact payout confirmation".into()),
+        }
+    }
+    Err("ledger advanced during three compact attempts, retry payout".into())
+}

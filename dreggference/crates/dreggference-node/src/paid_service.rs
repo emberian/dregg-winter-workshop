@@ -2,6 +2,7 @@
 //! approval stay off the status channel. The caller supplies an authenticated
 //! local pool snapshot and clock. No transport observation confers finality.
 pub mod checkpoint;
+pub mod compact;
 mod client;
 mod collection;
 mod job;

@@ -7,6 +7,7 @@ mod rpc_bids;
 mod rpc_client;
 mod rpc_start;
 
+use dreggference_node::paid_service::compact::tree as compact_tree;
 mod operator_claim;
 mod payout;
 mod payout_apply;
@@ -198,7 +199,10 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         require_market()?;
         return Ok(funding_peer::run(&args)?);
     }
-    if matches!(args[0].as_str(), "--payout-host" | "--payout") {
+    if matches!(
+        args[0].as_str(),
+        "--payout-host" | "--payout" | "--compact-payout-host" | "--compact-payout"
+    ) {
         return payout::run(&args);
     }
     if args[0] == "--export-payment" {

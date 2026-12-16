@@ -138,7 +138,7 @@ pub(super) fn call(
     })
 }
 
-async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>) {
+async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>, compact: bool) {
     let Ok(Ok(Some(PayoutMessage::Submit(request)))) = timeout(
         Duration::from_secs(10),
         read_request::<PayoutProtocol>(&conn),
@@ -157,7 +157,7 @@ async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>)
             // the client has disconnected in the meantime.
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                super::payout::handle(&root, binding, &bytes)
+                super::payout::handle(&root, binding, &bytes, compact)
                     .map_err(|_| PayoutError::Refused)
                     .and_then(|data| {
                         Packet::<RESPONSE>::checked(data).map_err(|_| PayoutError::Unavailable)
@@ -173,7 +173,7 @@ async fn exchange(conn: Connection, root: Arc<PathBuf>, workers: Arc<Semaphore>)
         let _ = timeout(Duration::from_secs(10), conn.closed()).await;
     }
 }
-async fn open(listen: &str, state: &Path) -> super::Result<(File, Endpoint)> {
+async fn open(listen: &str, state: &Path, compact: bool) -> super::Result<(File, Endpoint)> {
     let mut addr: SocketAddr = listen.parse()?;
     if !state.try_exists()? {
         fs::DirBuilder::new().mode(0o700).create(state)?
@@ -185,6 +185,19 @@ async fn open(listen: &str, state: &Path) -> super::Result<(File, Endpoint)> {
     let lock = File::open(state)?;
     lock.try_lock()?;
     let provider = state.join("provider");
+    // Do not silently reopen a compact endpoint with greater disclosure.
+    let mode = if compact { b"paths" } else { b"whole" };
+    let marker = state.join("disclosure");
+    if marker.try_exists()? {
+        if close::read(&marker, mode.len())? != mode {
+            return Err("payout disclosure mode changed".into());
+        }
+    } else {
+        if provider.try_exists()? || state.join("payout.iroh").try_exists()? {
+            return Err("missing payout disclosure mode".into());
+        }
+        close::retain(state, "disclosure", mode)?;
+    }
     let prior = if provider.try_exists()? {
         let (remote, old) = descriptor(&provider)?;
         if old.ip() != addr.ip() || (addr.port() != 0 && addr != old) {
@@ -212,9 +225,9 @@ async fn open(listen: &str, state: &Path) -> super::Result<(File, Endpoint)> {
     Ok((lock, endpoint))
 }
 
-pub(super) fn serve(listen: &str, state: &Path, root: &Path) -> super::Result<()> {
+pub(super) fn serve(listen: &str, state: &Path, root: &Path, compact: bool) -> super::Result<()> {
     let rt = peer::runtime()?;
-    let (_lock, endpoint) = rt.block_on(open(listen, state))?;
+    let (_lock, endpoint) = rt.block_on(open(listen, state, compact))?;
     eprintln!(
         "Payout peer ready on {} (descriptor {})",
         peer::descriptor(&endpoint)?,
@@ -235,7 +248,7 @@ pub(super) fn serve(listen: &str, state: &Path, root: &Path) -> super::Result<()
                 let _slot = slot;
                 if let Ok(Ok(conn)) = timeout(Duration::from_secs(5), incoming).await {
                     if conn.alpn() == ALPN {
-                        exchange(conn, root, workers).await;
+                        exchange(conn, root, workers, compact).await;
                     }
                 }
             });
@@ -256,13 +269,13 @@ mod tests {
         let mut prior = None;
         for (concurrency, error) in [(0, PayoutError::Unavailable), (1, PayoutError::Refused)] {
             let rt = peer::runtime()?;
-            let (_lock, endpoint) = rt.block_on(open("127.0.0.1:0", &state))?;
+            let (_lock, endpoint) = rt.block_on(open("127.0.0.1:0", &state, false))?;
             let remote = peer::descriptor(&endpoint)?;
             let root = Arc::new(dir.path().join("absent-ledger"));
             let server = rt.spawn(async move {
                 let conn = endpoint.accept().await.unwrap().await.unwrap();
                 let binding = peer::binding(&conn).unwrap();
-                exchange(conn, root, Arc::new(Semaphore::new(concurrency))).await;
+                exchange(conn, root, Arc::new(Semaphore::new(concurrency)), false).await;
                 endpoint.close().await;
                 binding
             });
@@ -282,9 +295,12 @@ mod tests {
             prior = Some((remote, binding));
         }
         assert!(!dir.path().join("absent-ledger").exists());
+        assert!(peer::runtime()?
+            .block_on(open("127.0.0.1:0", &state, true))
+            .is_err());
         fs::remove_file(state.join("payout.iroh"))?;
         assert!(peer::runtime()?
-            .block_on(open("127.0.0.1:0", &state))
+            .block_on(open("127.0.0.1:0", &state, false))
             .is_err());
         assert!(!state.join("payout.iroh").exists());
         Ok(())

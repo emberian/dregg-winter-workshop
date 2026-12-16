@@ -122,6 +122,20 @@ impl<'a> Reader<'a> {
 }
 
 impl ChainShieldedPool {
+    /// Check available space for one PayWord settlement immediately
+    /// followed by its verified three-output withdrawal. This is only a
+    /// preflight against this checkpoint, not a reservation.
+    pub fn check_payout_room(&self, refund: bool) -> Result<(), String> {
+        let deliveries = 1 + usize::from(refund);
+        if self.leaf_commitments.len() > LEAVES - (deliveries + 3)
+            || self.published_memos.len() > MEMOS - deliveries
+            || self.spent_nullifiers.len() > MARKERS - 3
+        {
+            return Err("local ledger has no room for payout and withdrawal".into());
+        }
+        Ok(())
+    }
+
     fn check_checkpoint(&self) -> Result<(), String> {
         let leaves = self.leaf_commitments.len();
         let memos = &self.published_memos;
