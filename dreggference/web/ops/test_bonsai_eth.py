@@ -280,6 +280,94 @@ class AnvilTests(unittest.IsolatedAsyncioTestCase):
         send(refund, self.e.address)
         self.assertTrue((await self.e.lease(channel, "latest")).refunded)
 
+    async def test_expiry_before_submission_and_payer_refund(self):
+        s = self.s
+        channel, frames, grant = self.open()
+        path, _ = await s.admit(grant)
+        s.progress.answered = 24
+        await s.deliver(path, frames[0], 1)
+        with patch("bonsai_eth.time.time", return_value=s.lease.expiry + 1):
+            with self.assertRaises(Refused):
+                await s.collect(path)
+        self.assertFalse((path/"claim.json").exists())
+        self.assertFalse((path/"expired.json").exists())
+        self.rpc("evm_increaseTime", 7250)
+        self.rpc("evm_mine")
+        self.send(digest(b"refund(bytes32)")[:4]+channel, self.e.address)
+        restarted = await self.restart()
+        await restarted.collect(path)
+        self.assertFalse(json.loads((path/"expired.json").read_bytes())["nonce_used"])
+        self.assertFalse((path/"settled.json").exists())
+        self.assertEqual(await restarted.capacity(1), 0)
+
+    async def test_lost_claim_at_expiry_waits_for_pending_nonce(self):
+        s, e = self.s, self.e
+        _, frames, grant = self.open()
+        path, _ = await s.admit(grant)
+        s.progress.answered = 24
+        await s.deliver(path, frames[0], 1)
+
+        async def lost(method, *args):
+            if method == "eth_sendRawTransaction":
+                raise TimeoutError
+            return await self.local(method, *args)
+
+        e.rpc = lost
+        with self.assertRaises(TimeoutError):
+            await s.collect(path)
+        held = s.reserved()
+        self.assertGreater(held, 0)
+        self.assertEqual(s.issued(), 1)
+        self.rpc("evm_increaseTime", 7250)
+        self.rpc("evm_mine")
+
+        async def pending(method, *args):
+            if method == "eth_getTransactionCount" and args[-1] == "pending":
+                return "0x1"
+            return await self.local(method, *args)
+
+        restarted = await self.restart()
+        restarted.bank.rpc = pending
+        with self.assertRaises(Refused):
+            await restarted.collect(path)
+        with self.assertRaises(Refused):
+            await restarted.capacity(1)
+        self.assertFalse((path/"expired.json").exists())
+        restarted.bank.rpc = self.local
+        await restarted.collect(path)
+        self.assertFalse(json.loads((path/"expired.json").read_bytes())["nonce_used"])
+        self.assertEqual(restarted.reserved(), held)
+        self.assertEqual(restarted.issued(), 0)
+
+    async def test_signer_history_must_be_present(self):
+        with patch.object(self.e, "chain", 11155111):
+            self.assertEqual(await self.s.capacity(1), 0)
+            self.rpc("anvil_setNonce", self.e.signer, "0x1")
+            with self.assertRaises(Refused):
+                await self.s.capacity(1)
+
+    async def test_reverted_collection_counts_the_consumed_nonce(self):
+        s = self.s
+        _, frames, grant = self.open()
+        path, _ = await s.admit(grant)
+        s.progress.answered = 24
+        await s.deliver(path, frames[0], 1)
+
+        async def late_block(method, *args):
+            if method == "eth_sendRawTransaction":
+                self.rpc("evm_setNextBlockTimestamp", s.lease.expiry)
+            return await self.local(method, *args)
+
+        s.bank.rpc = late_block
+        with self.assertRaises(Refused):
+            await s.collect(path)
+        restarted = await self.restart()
+        await restarted.collect(path)
+        self.assertTrue(json.loads((path/"expired.json").read_bytes())["nonce_used"])
+        self.assertFalse((path/"settled.json").exists())
+        self.assertEqual(restarted.issued(), 1)
+        self.assertEqual(await restarted.capacity(1), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
