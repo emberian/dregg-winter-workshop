@@ -40,22 +40,49 @@ fn job_id(pk_hash: Word, nonce: &Word) -> Word {
     sha256(&[JOB, &pk_hash, nonce])
 }
 
+/// A quote needs a stable tender ID even when the buyer declines every bid.
+/// Only persist the signing material once the buyer commits to an order.
+pub(super) struct PendingKey {
+    seed: Zeroizing<Word>,
+    nonce: Word,
+    id: Word,
+}
+
+impl PendingKey {
+    pub(super) fn new() -> Result<Self> {
+        let seed =
+            Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "buyer key entropy unavailable")?);
+        let nonce = draw_os_bytes::<32>().map_err(|_| "buyer nonce entropy unavailable")?;
+        let id = job_id(ReceiptPqKey::from_xi(&seed).pk_hash(), &nonce);
+        Ok(Self { seed, nonce, id })
+    }
+
+    pub(super) fn id(&self) -> Word {
+        self.id
+    }
+
+    pub(super) fn persist(self, dir: &Path) -> Result<()> {
+        let path = key_path(dir);
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(KEY_MAGIC)?;
+        temp.write_all(&self.seed[..])?;
+        temp.write_all(&self.nonce)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(&path)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 pub(super) fn create(dir: &Path) -> Result<Word> {
-    let path = key_path(dir);
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let seed = Zeroizing::new(draw_os_bytes::<32>().map_err(|_| "buyer key entropy unavailable")?);
-    let nonce = draw_os_bytes::<32>().map_err(|_| "buyer nonce entropy unavailable")?;
-    let id = job_id(ReceiptPqKey::from_xi(&seed).pk_hash(), &nonce);
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    temp.write_all(KEY_MAGIC)?;
-    temp.write_all(&seed[..])?;
-    temp.write_all(&nonce)?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(&path)?;
-    File::open(parent)?.sync_all()?;
+    let pending = PendingKey::new()?;
+    let id = pending.id();
+    pending.persist(dir)?;
     Ok(id)
 }
 
@@ -195,6 +222,25 @@ mod tests {
     use super::super::prompt_tests::order;
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn declined_quote_leaves_no_key_and_committed_tender_keeps_its_id() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("job");
+        let rejected = PendingKey::new().unwrap();
+        let declined_id = rejected.id();
+        drop(rejected);
+        let chosen = PendingKey::new().unwrap();
+        let approved_id = chosen.id();
+        assert_ne!(approved_id, declined_id);
+        assert!(std::fs::read_dir(root.path()).unwrap().next().is_none());
+        assert!(!key_path(&dir).exists());
+        chosen.persist(&dir).unwrap();
+        check(&dir, approved_id).unwrap();
+        assert!(check(&dir, declined_id).is_err());
+        assert!(PendingKey::new().unwrap().persist(&dir).is_err());
+        check(&dir, approved_id).unwrap();
+    }
 
     #[test]
     fn retained_key_opens_only_its_original_job() {

@@ -27,6 +27,12 @@ Operator
   For Unix sockets, omit both network variables, replace - with the orders
   directory and set DREGG_MARKET_ROOT on the same trusted host.
 
+Discovery from a trusted directory
+  quotes CAPACITY MAX_PRICE BUDGET DIRECTORY [OUTPUT.bids]
+  Read signed prices without reserving capacity. Keep the SHA-256 separately
+  for the browser. Set DREGG_OPERATOR_PIN to one quoted operator key hash
+  to restrict subsequent discovery or purchase to that operator.
+
 Buyer on the funding host
   buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY
   prepare-buy MODEL ORDER PROMPT_CSV STEPS CAPACITY MAX_PRICE BUDGET DIRECTORY

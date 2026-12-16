@@ -366,10 +366,28 @@ impl Capacity {
         })
     }
 
+    // Each completion retires one replay identifier pair. A current
+    // reservation can still complete, so count it toward the job target.
+    // Abandonment also consumes a pair without completing a job.
+    pub(super) fn remaining_jobs(&self) -> usize {
+        RETAINED_PER_SLOT - self.state.retired.len()
+    }
+
+    pub(super) fn check_jobs(&self, requested: usize) -> Result<(), String> {
+        if self.uncertain {
+            return Err("reopen operator after uncertain reservation write".into());
+        }
+        let remaining = self.remaining_jobs();
+        if requested > remaining {
+            return Err(format!(
+                "operator replay capacity cannot cover {requested} more jobs, {remaining} remaining of {RETAINED_PER_SLOT}"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn available(&self) -> bool {
-        !self.uncertain
-            && self.state.current.is_none()
-            && self.state.retired.len() < RETAINED_PER_SLOT
+        !self.uncertain && self.state.current.is_none() && self.remaining_jobs() > 0
     }
 
     pub(super) fn hold(&mut self, r: &ReservationRequest) -> Result<Word, String> {
@@ -377,6 +395,7 @@ impl Capacity {
         if self.state.current == Some((ticket, None)) {
             return Ok(ticket.digest);
         }
+        self.check_jobs(1)?;
         if !self.available()
             || self
                 .state
@@ -544,6 +563,46 @@ mod tests {
             nf: [33; 32],
             amount: r.plan.reserved,
         }
+    }
+
+    #[test]
+    fn replay_capacity_survives_restart_and_counts_abandonment() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = ReceiptPqKey::from_xi(&[99; 32]);
+        let open = |resume| Capacity::open(dir.path(), key.pk_hash(), resume).unwrap();
+        let mut cap = open(false);
+        cap.check_jobs(RETAINED_PER_SLOT).unwrap();
+        assert!(cap.check_jobs(RETAINED_PER_SLOT + 1).is_err());
+        // Seed the history without hundreds of unrelated signer and fsync calls.
+        let mut state = cap.state.clone();
+        for i in 1..RETAINED_PER_SLOT {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            let mut leaf = id;
+            leaf[31] = 1;
+            state.retired.push((id, leaf));
+        }
+        cap.commit(state, false).unwrap();
+        let last = order(&key, 11, 12);
+        cap.hold(&last).unwrap();
+        drop(cap);
+        let mut cap = open(true);
+        assert!(!cap.available());
+        cap.check_jobs(1).unwrap();
+        assert!(cap.check_jobs(2).is_err());
+        cap.hold(&last).unwrap();
+        cap.cancel(&last).unwrap();
+        assert!(cap.check_jobs(1).is_err());
+        drop(cap);
+        let mut cap = open(true);
+        assert_eq!(cap.remaining_jobs(), 0);
+        assert!(!cap.available());
+        cap.check_jobs(0).unwrap();
+        assert!(cap.hold(&last).is_err());
+        assert!(cap
+            .hold(&order(&key, 13, 14))
+            .unwrap_err()
+            .contains("replay capacity"));
     }
 
     #[test]

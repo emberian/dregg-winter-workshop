@@ -111,12 +111,13 @@ pub(super) struct Provider {
 }
 
 impl Provider {
-    fn connection(&mut self, stream: &mut UnixStream) -> Result<bool> {
+    fn connection(&mut self, stream: &mut UnixStream, remaining: usize) -> Result<bool> {
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         stream.set_write_timeout(Some(Duration::from_secs(1800)))?;
         let (tag, bytes) = recv(stream, ReservationRequest::MAX_LEN + 141)?;
         if tag == 1 && !self.holds.available() {
             self.holds.reconcile(&self.ledger)?;
+            self.holds.check_jobs(remaining)?;
         }
         if tag == 1 || tag == 2 {
             directory::answer(
@@ -308,6 +309,10 @@ pub fn run(args: &[String]) -> Result<()> {
     if price == 0 || !(1..=16).contains(&capacity) || jobs == 0 {
         return Err("invalid operator limits".into());
     }
+    let limit = dreggference_node::worker_discovery::full_pass::queue::RETAINED_PER_SLOT;
+    if jobs > limit {
+        return Err(format!("operator replay capacity permits at most {limit} jobs").into());
+    }
     let restart = args[0] == "--resume-operator";
     let previous = if restart {
         Some(fs::read_to_string(state.join("provider"))?)
@@ -326,6 +331,9 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let model = PaidModel::load(Path::new(model))?;
     let plan = model.verifier()?.plan_digest();
+    if plan != super::workshop::BONSAI_PLAN {
+        return Err("operator model differs from registered quote plan".into());
+    }
     if !restart {
         fs::DirBuilder::new().mode(0o700).create(&state)?;
     }
@@ -344,6 +352,13 @@ pub fn run(args: &[String]) -> Result<()> {
         super::policy_digest(),
     )?;
     let holds = super::capacity::Capacity::open(&state, key.pk_hash(), restart)?;
+    holds.check_jobs(jobs)?;
+    eprintln!(
+        "operator replay capacity={} requested_jobs={} available_now={}",
+        holds.remaining_jobs(),
+        jobs,
+        holds.available()
+    );
     let mut provider = Provider {
         holds,
         model,
@@ -389,7 +404,7 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut done = 0;
     for connection in listener.incoming() {
         let mut stream = connection?;
-        match provider.connection(&mut stream) {
+        match provider.connection(&mut stream, jobs - done) {
             Ok(true) => {
                 done += 1;
                 if done == jobs {
@@ -403,6 +418,12 @@ pub fn run(args: &[String]) -> Result<()> {
                 let _ = send(&mut stream, 255, &[]);
                 eprintln!("operator session ended: {e}");
             }
+        }
+        // A lost activation or an abandoned hold may consume the last
+        // replay slot without a corresponding FINISH.
+        if let Err(e) = provider.holds.check_jobs(jobs - done) {
+            fs::remove_file(socket)?;
+            return Err(e.into());
         }
     }
     fs::remove_file(socket)?;

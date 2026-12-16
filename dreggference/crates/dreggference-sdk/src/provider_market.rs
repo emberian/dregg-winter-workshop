@@ -23,8 +23,12 @@ use std::{
     fmt,
 };
 
+#[path = "provider_market/pricing.rs"]
 pub mod pricing;
+#[path = "provider_market/wire.rs"]
 mod wire;
+#[path = "provider_market/workshop.rs"]
+pub mod workshop;
 pub use wire::{PreparedAward, ReservationRequest, MAX_BIDDERS, MAX_BIDS};
 
 type Digest = [u8; 32];

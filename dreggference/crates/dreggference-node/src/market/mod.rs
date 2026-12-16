@@ -52,6 +52,8 @@ fn check_head(
 }
 
 mod directory;
+mod quotes;
+use dreggference_sdk::provider_market::workshop;
 
 #[cfg(test)]
 mod prompt_tests;
@@ -108,7 +110,7 @@ use std::os::unix::fs::DirBuilderExt;
 use std::{error::Error, path::PathBuf};
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 fn policy_digest() -> [u8; 32] {
-    sha256(&[b"registered-sampled-local-auction/v1", &[tier().tag()]])
+    workshop::policy_digest(tier().tag())
 }
 fn parse_order(args: &[String], network: bool) -> Result<PurchaseRequest> {
     let scope = dreggference_wire::pool5::pool5_scope(&[1; 32], &[2; 32], &[3; 32]);
@@ -131,11 +133,9 @@ fn parse_order(args: &[String], network: bool) -> Result<PurchaseRequest> {
     if request.prompt.len() > 4096 {
         return Err("prompt exceeds 4096 tokens".into());
     }
-    if network && request.max_ticks != 0 {
-        // A ceiling above the total budget still permits cheaper offers.
-        request.unit_price = request
-            .unit_price
-            .min(request.budget / u64::from(request.max_ticks));
+    if network {
+        request.unit_price =
+            quotes::policy(request.max_ticks, request.unit_price, request.budget)?.max_price;
     }
     request.reservation()?;
     if request.budget > dreggference_sdk::service_bill::JSON_INTEGER_MAX {
@@ -199,6 +199,9 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         return operator_claim::export(&args);
     }
     escrow::configure_buyer_from_env()?;
+    if args[0] == "--quotes" {
+        return quotes::run(&args);
+    }
     let export = args[0] == "--archive-result";
     if export && args.len() != 7 {
         return Err(
@@ -275,13 +278,26 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     if network || restart {
         require_market()?;
     }
-    if !restart {
-        if network && recovery::head(&dir).try_exists()? {
+    // Discovery failure must not consume a private head, a key or an order name.
+    let discovery = if network {
+        if recovery::head(&dir).try_exists()? {
             return Err("independent buyer head already exists".into());
         }
-        if network {
-            resident::validate_dir(&dir)?;
+        resident::validate_dir(&dir)?;
+        let request = proposed.as_ref().ok_or("missing order")?;
+        let key = access::PendingKey::new()?;
+        let plan = verifier.plan_digest();
+        if plan != workshop::BONSAI_PLAN {
+            return Err("buyer model differs from registered quote plan".into());
         }
+        let tender = quotes::request(key.id(), plan, request.buyer);
+        let policy = quotes::policy(request.max_ticks, request.unit_price, request.budget)?;
+        let bids = quotes::discover(std::path::Path::new(&args[8]), tender, policy)?;
+        Some((key, bids))
+    } else {
+        None
+    };
+    if !restart {
         let mut directory = std::fs::DirBuilder::new();
         #[cfg(unix)]
         directory.mode(0o700);
@@ -334,33 +350,25 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
     } else {
         let mut request = proposed.ok_or("missing new order")?;
         let scope = request.scope;
-        let tender = Request {
-            id: if network {
-                access::create(&dir)?
-            } else {
-                draw_os_bytes().map_err(|e| format!("{e:?}"))?
-            },
-            model_plan: verifier.plan_digest(),
-            policy: policy_digest(),
-            scope: request.scope,
-            asset: request.asset,
-            buyer: request.buyer,
-            deadline: request.expiry_slot,
-        };
-        let policy = BuyerPolicy {
-            ticks: request.max_ticks,
-            cap: request.budget,
-            max_price: request.unit_price,
-            incumbent: None,
-            switch_cost: 0,
-        };
         let mut local_key = None;
-        let bids = if network {
-            directory::ranked(std::path::Path::new(&args[8]), tender, policy)?
-                .into_iter()
+        let bids = if let Some((key, bids)) = discovery {
+            key.persist(&dir)?;
+            bids.into_iter()
                 .map(|(path, plan, bid)| (Some(path), plan, bid))
                 .collect::<Vec<_>>()
         } else {
+            let tender = quotes::request(
+                draw_os_bytes().map_err(|e| format!("{e:?}"))?,
+                verifier.plan_digest(),
+                request.buyer,
+            );
+            let policy = BuyerPolicy {
+                ticks: request.max_ticks,
+                cap: request.budget,
+                max_price: request.unit_price,
+                incumbent: None,
+                switch_cost: 0,
+            };
             let operator = ReceiptPqKey::from_xi(&[61; 32]);
             let bid = Offer {
                 request: tender,
@@ -388,9 +396,6 @@ pub(crate) fn run_args(mut args: Vec<String>) -> Result<()> {
         for (socket, plan, bid) in bids {
             request.unit_price = bid.offer.unit_price;
             request.worker = bid.offer.payee;
-            if escrow::worker_descriptor(request.worker).is_err() {
-                continue;
-            }
             let candidate = if network {
                 dir.join(format!(
                     "buyer-{}",
