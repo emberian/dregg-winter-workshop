@@ -2,6 +2,10 @@
 
 15 December 2026 · [Queue](proof-queue.md) · [Converter](../../dsig-v2/crates/dsig-sheetpan/src/transition/join.rs) · [Opening circuit](../../dsig-v2/crates/dsig-sheetpan/src/transition/wrap/opening.rs)
 
+**Later experiment.** The [folded verifier](folded-join.md) also
+proves the prefix and its connection to this opening circuit. This
+page records the earlier split as a comparison.
+
 A converter with just the receiver request and the earlier SDW1 join
 produced **536,896 B** of terminal evidence. A new process checked it
 without the original opening, either child receipt, any leaf witness or

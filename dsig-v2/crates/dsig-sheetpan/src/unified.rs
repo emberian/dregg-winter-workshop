@@ -548,6 +548,44 @@ pub(crate) fn add_prior_claim(weights: &mut [BinExt], z: &[BinExt], scale: BinEx
     });
 }
 
+/// Singleton link ranges address a fixed word directly. Splitting the
+/// equality polynomial keeps lookup setup at O(sqrt(words)), without
+/// divisions at Boolean coordinates.
+struct WordEquality {
+    low: Vec<BinExt>,
+    high: Vec<BinExt>,
+    lane: BinExt,
+}
+impl WordEquality {
+    fn new(lanes: &[BinExt], point: &[BinExt]) -> Self {
+        let (lo, hi) = point.split_at(point.len() / 2);
+        Self { low: eq_table(lo), high: eq_table(hi), lane: eq_at_index(lanes, 0) }
+    }
+    fn get(&self, index: usize) -> BinExt {
+        self.low[index % self.low.len()] * self.high[index / self.low.len()]
+    }
+}
+
+#[test]
+fn fixed_address_queries_match_strided_sums() {
+    let mut t = BinTranscript::new(b"one-link");
+    for bits in [0, 5, 16, 23] {
+        let mut rho = t.challenge_exts(bits);
+        let mut lane = t.challenge_exts(12);
+        for case in 0..3 {
+            if case == 1 { rho.fill(BinExt::ONE); lane.fill(BinExt::ZERO); }
+            if case == 2 { rho.fill(BinExt::ZERO); lane[0] = BinExt::ONE; }
+            let factored = WordEquality::new(&lane, &rho);
+            for idx in [0, (1 << bits) / 2, (1 << bits) - 1] {
+                for stride in [0, bits.min(6)] {
+                    assert_eq!(factored.lane * factored.get(idx),
+                        eval_strided_word_sum(&lane, &rho, idx, stride, 1));
+                }
+            }
+        }
+    }
+}
+
 /// Segment selector product `eq(rho[seg.vars..], seg.offset >> seg.vars)`.
 #[inline]
 fn seg_selector_eq(layout: &Layout, seg: SegId, rho: &[BinExt]) -> BinExt {
@@ -1305,6 +1343,7 @@ impl<'a> UnifiedStepCo<'a> {
                 let eq_lo = eq_eval(&tau_b, rho_lo);
                 let eq_tp = eq_table(&tau_p);
                 let mut w_link = BinExt::ZERO;
+                let mut fixed = None;
 
                 for (ri, r) in self.spec.link_ranges.iter().enumerate() {
                     let er = eq_tr[ri];
@@ -1313,6 +1352,15 @@ impl<'a> UnifiedStepCo<'a> {
                     }
                     let s_start = layout.word_range(r.src_seg).start + r.src_word_base;
                     let d_start = layout.word_range(r.dst_seg).start + r.dst_word_base;
+                    if r.count == 1 && rho_hi.len() <= 26 {
+                        let words = fixed.get_or_insert_with(|| WordEquality::new(&tau_l, rho_hi));
+                        let mut sum = BinExt::ZERO;
+                        for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
+                            sum ^= eq_tp[pi] * (words.get(s_start + sw) ^ words.get(d_start + dw));
+                        }
+                        w_link ^= (er * words.lane) * sum;
+                        continue;
+                    }
                     for (pi, &(sw, dw)) in r.word_pairs.iter().enumerate() {
                         let s_w = eval_strided_word_sum(&tau_l, rho_hi, s_start + sw, r.src_stride_log, r.count);
                         let d_w = eval_strided_word_sum(&tau_l, rho_hi, d_start + dw, r.dst_stride_log, r.count);

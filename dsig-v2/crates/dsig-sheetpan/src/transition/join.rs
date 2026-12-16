@@ -21,6 +21,8 @@ use dsig_slab::{
 mod axis;
 #[path = "pair.rs"]
 mod binary;
+#[path = "prefix.rs"]
+pub mod prefix;
 #[path = "wrap.rs"]
 pub mod wrap;
 

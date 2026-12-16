@@ -24,6 +24,8 @@ pub fn pins(point: &[E], value: E) -> Vec<u64> {
 const TRANSPOSE: usize = 1536;
 const SIGMA: usize = 576;
 const POINT: usize = 650 * 8;
+pub(super) const POINT_WORD: usize = POINT * 8;
+pub(super) const VALUE_WORD: usize = (POINT + 29) * 8;
 const SCRATCH: usize = POINT + 30;
 const MLE: FinalMleLayout = FinalMleLayout {
     coeffs_base: 0,

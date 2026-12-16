@@ -8,11 +8,12 @@ every dependency or delegating the receiver's choice of authority.
 
 ## Current work
 
-[Compact joins](compact-join.md) replace the two-key opening with a
-proof under the native prefix, reducing this receipt from 617,688 to
-536,896 bytes at higher verifier cost. [Binary streaming](inner-stream.md)
-keeps the original transcript and changes prover memory. The unclosed
-boundary is the prefix and recursive consumption of the result.
+The [folded join](folded-join.md) now checks the original two-key
+SDW1 reductions and opening inside one proof. A cold reader accepted
+526,280 bytes and rejected two complete descendants of false histories.
+The earlier [compact join](compact-join.md) still provides a native
+prefix control. **The remaining recursion problem is to consume SFR1
+itself**, with both prior joins and no leaf files.
 
 Use the [proof queue](proof-queue.md) for the current work split and
 acceptance tests. The [public observation runner](observation-replay.md)
@@ -26,8 +27,7 @@ witnesses against what the Rust consumer actually reads.
 separate OpenTheory observations to their interleaved proof, shows
 where physical ordering determines registration, and connects the Lean
 and HOL experiments to Powercall authority and recursion. The two
-[SDW1 folds are linked](wrap-selector.md) on a real opening. A complete
-proof of the surrounding verifier remains the leading recursion task.
+[SDW1 folds are linked](wrap-selector.md) on a real opening. The surrounding verifier now runs in the folded join.
 
 The [swarm integration](proof-swarm.md) measures a two-key SDW1 receipt,
 the two-stage fold on real openings, whole call receipts, the expanded

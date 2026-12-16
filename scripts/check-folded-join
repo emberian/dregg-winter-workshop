@@ -1,0 +1,82 @@
+#!/usr/bin/env python3
+"""Fold a two-key SDW1 join, then check it from a clean receiver process."""
+import argparse
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import tempfile
+
+
+def account(packet):
+    raw = packet.read_bytes()
+    if raw[:8] != b"SFR1" + bytes(4) or raw[72:80] != b"SDF1" + bytes(4):
+        raise ValueError("expected folded three-node graph")
+    pos = 80
+    sizes = {}
+    for name in ("paths", "opening-tape", "prefix-tape", "lookup", "unified", "opening"):
+        size, = struct.unpack_from("<Q", raw, pos)
+        sizes[name] = size
+        pos += 8 + size
+    if pos != len(raw):
+        raise ValueError("trailing or incomplete evidence")
+    print("packet bytes", len(raw), "including framing and graph outputs", len(raw) - sum(sizes.values()), sizes, flush=True)
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument("binary", type=Path, help="compiled recursive_dag example")
+    cli.add_argument("run", type=Path, help="original check-recursive-dag --bridge --seals 2 run directory")
+    cli.add_argument("--negative", action="store_true", help="also issue complete descendants of both invalid joins")
+    cli.add_argument("--reuse", type=Path, help="directory with previously issued folded, sibling.sfr and wrong-child.sfr")
+    args = cli.parse_args()
+    binary = args.binary.resolve(strict=True)
+    output = Path(tempfile.mkdtemp(prefix="sheetpan-folded-"))
+    print("Artifacts in", output, flush=True)
+    env = dict(os.environ, DSIG_THREADS="2", RAYON_NUM_THREADS="2")
+
+    def run(cwd, *command):
+        subprocess.run([binary, "--bridge", "--seals", "2", *command], cwd=cwd, check=True, env=env)
+
+    def exercise(source, dest, last=None):
+        issuer = output / ("issuer-" + source)
+        receiver = output / ("receiver-" + source)
+        issuer.mkdir()
+        receiver.mkdir()
+        for directory in (issuer, receiver):
+            run(directory, "pin", "request")
+            if last is not None:
+                # Keep all starting anchors and the graph. Ask explicitly
+                # about the observed sibling's final endpoint to isolate
+                # the ancestry failure from a mismatched transcript.
+                request = directory / "request"
+                request.write_bytes(request.read_bytes()[:-32] + last)
+        if args.reuse:
+            shutil.copyfile(args.reuse / dest, issuer / dest)
+        else:
+            shutil.copyfile(args.run / "receiver" / source, issuer / "source")
+            if source == "fold":
+                run(issuer, "check-wiring", "request", "source", "statement")
+            run(issuer, "fold-join", "request", dest, "source")
+        shutil.copyfile(issuer / dest, receiver / dest)
+        account(receiver / dest)
+        run(receiver, "check-folded" if source == "fold" else "reject-folded", "request", dest)
+
+    exercise("fold", "folded")
+    if args.negative:
+        exercise("wrong-child", "wrong-child.sfr")
+        # Only the public current state is taken from the test sibling,
+        # never an admission flag or its owner’s copy of the initial state.
+        with (args.run / "folder" / "sibling").open("rb") as f:
+            if f.read(8) != b"SSP1" + bytes(4):
+                raise ValueError("expected sibling SSP1")
+            f.seek(8 + 50 + 32)
+            endpoint = f.read(32)
+            if len(endpoint) != 32:
+                raise ValueError("truncated sibling")
+        exercise("wrong-origin", "sibling.sfr", endpoint)
+
+
+if __name__ == "__main__":
+    main()

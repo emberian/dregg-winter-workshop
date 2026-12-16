@@ -19,9 +19,9 @@ use dsig_slab::{
 /// Fixed wiring shared by every opening under this schedule. Supply the
 /// pins from the enclosing transcript, never from an untrusted assignment.
 pub struct Key {
-    layout: Layout,
-    spec: UnifiedStepSpec,
-    keccak: [KeccakCo; 2],
+    pub(in crate::transition::join) layout: Layout,
+    pub(in crate::transition::join) spec: UnifiedStepSpec,
+    pub(in crate::transition::join) keccak: Vec<KeccakCo>,
     lookup: SelfShoutCo,
 }
 
@@ -35,6 +35,42 @@ pub fn pins(state: &[u64; 25], roots: &[BinDigest; 2], claim: &Claim) -> Vec<u64
     }
     result.extend(sumcheck::pins(&claim.0, claim.1));
     result
+}
+
+/// Offsets of exactly the public opening arguments inside the data
+/// segment. An enclosing circuit replaces these pins with typed links.
+pub(in crate::transition::join) struct Inputs {
+    pub data: dsig_slab::SegId,
+    pub state: usize,
+    pub root: usize,
+    pub inner: usize,
+    pub point: usize,
+    pub value: usize,
+}
+impl Inputs {
+    pub fn internalize(
+        &self,
+        layout: &Layout,
+        spec: &mut UnifiedStepSpec,
+        start: usize,
+    ) -> Result<(), String> {
+        let base = layout.word_range(self.data).start;
+        let expected = (self.state..self.state + 25)
+            .chain(self.root..self.root + 6)
+            .chain(self.inner..self.inner + 6)
+            .chain((0..29).flat_map(|i| self.point + 8 * i..self.point + 8 * i + 5))
+            .chain(self.value..self.value + 5)
+            .map(|offset| base + offset);
+        if !spec
+            .dynamic_positions
+            .get(start..)
+            .is_some_and(|p| p.iter().copied().eq(expected))
+        {
+            return Err("inconsistent opening boundary".into());
+        }
+        spec.dynamic_positions.truncate(start);
+        Ok(())
+    }
 }
 
 /// Compile the merged opening into a single table. All links are static,
@@ -61,6 +97,13 @@ fn build(
     trees: &[Vec<BinDigest>; 2],
     wiring_only: bool,
 ) -> Result<(Key, Vec<u64>), String> {
+    let layout = Layout::new(&segments()).map_err(reason)?;
+    let words = vec![0; layout.words()];
+    build_in(layout, words, empty(), state, claim, op, trees, wiring_only)
+        .map(|(key, words, _)| (key, words))
+}
+
+pub(in crate::transition::join) fn segments() -> Vec<(&'static str, usize)> {
     let mut segments = auth::SEGMENTS.to_vec();
     segments.extend([
         ("sponge", 23),
@@ -70,10 +113,10 @@ fn build(
         ("mle", 23),
         ("reads", 17),
     ]);
-    let layout = Layout::new(&segments).map_err(|e| format!("{e:?}"))?;
-    let id = |s: &str| layout.id(s).unwrap();
-    let mut words = vec![0; layout.words()];
-    let mut spec = UnifiedStepSpec {
+    segments
+}
+pub(in crate::transition::join) fn empty() -> UnifiedStepSpec {
+    UnifiedStepSpec {
         word_regions: vec![],
         binext_regions: vec![],
         link_ranges: vec![],
@@ -85,7 +128,21 @@ fn build(
         fft_gkr: None,
         transcript: None,
         squeeze: None,
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::transition::join) fn build_in(
+    layout: Layout,
+    mut words: Vec<u64>,
+    mut spec: UnifiedStepSpec,
+    state: [u64; 25],
+    claim: &Claim,
+    op: &SlabOpening,
+    trees: &[Vec<BinDigest>; 2],
+    wiring_only: bool,
+) -> Result<(Key, Vec<u64>, Inputs), String> {
+    let id = |s: &str| layout.id(s).unwrap();
     let segs = transcript::Segs {
         keccak: id("sponge"),
         tape: id("tape"),
@@ -238,10 +295,18 @@ fn build(
         Key {
             layout,
             spec,
-            keccak,
+            keccak: keccak.to_vec(),
             lookup,
         },
         words,
+        Inputs {
+            data: t.seg,
+            state: t.state_word,
+            root: t.root_word,
+            inner: t.inner_root_word,
+            point: sumcheck::POINT_WORD,
+            value: sumcheck::VALUE_WORD,
+        },
     ))
 }
 
@@ -266,10 +331,24 @@ fn reason(e: impl std::fmt::Debug) -> String {
 }
 
 impl Key {
+    pub(in crate::transition::join) fn same_registration(&self, other: &Self) -> bool {
+        self.layout.descriptor_words() == other.layout.descriptor_words()
+            && self.keccak == other.keccak
+            && self.lookup == other.lookup
+            && self.spec.spec_digest() == other.spec.spec_digest()
+    }
+
     /// Register without the producer's tables, leaf data, or advice.
     /// The zero assignment determines only dimensions. It is discarded
     /// and need not satisfy the resulting equations.
     pub fn register() -> Result<Self, String> {
+        let (op, trees) = Self::dummy();
+        let zero = dsig_binfield::BinExt::ZERO;
+        let (key, _) = build([0; 25], &(vec![zero; 29], zero), &op, &trees, true)?;
+        Ok(key)
+    }
+
+    pub(in crate::transition::join) fn dummy() -> (SlabOpening, [Vec<BinDigest>; 2]) {
         use dsig_binfield::{BinCommitment, BinExt, BinPcsProof, GF2_64, pcs::TreeOpening};
         let zero = BinExt::ZERO;
         let op = SlabOpening {
@@ -298,14 +377,28 @@ impl Key {
             },
         };
         let trees = core::array::from_fn(|_| vec![[0; 48]; 256]);
-        let (key, _) = build([0; 25], &(vec![zero; 29], zero), &op, &trees, true)?;
-        Ok(key)
+        (op, trees)
+    }
+
+    fn tag(&self) -> &'static [u8; 4] {
+        if self.keccak.len() == 2 {
+            b"SDO1"
+        } else {
+            b"SDF1"
+        }
+    }
+    fn label(&self) -> &'static [u8] {
+        if self.keccak.len() == 2 {
+            LABEL
+        } else {
+            b"dsig-sheetpan/folded-join/v1"
+        }
     }
 
     /// Statement and circuit are fixed before the table commitment.
     fn statement(&self, values: &[u64]) -> Vec<u8> {
         let mut w = Writer::new();
-        w.tag(b"SDO1");
+        w.tag(self.tag());
         w.part(&self.spec.spec_digest());
         for &v in values {
             w.word(v);
@@ -329,19 +422,27 @@ impl Key {
         if claim.0.len() != 29 {
             return Err("invalid joint claim width".into());
         }
-        let values = pins(state, roots, claim);
-        let mut tx = BinTranscript::new(LABEL);
+        self.prove_values(&pins(state, roots, claim), words, seed)
+    }
+
+    pub(in crate::transition::join) fn prove_values(
+        &self,
+        values: &[u64],
+        words: Vec<u64>,
+        seed: [u8; 32],
+    ) -> Result<Vec<u8>, String> {
+        let mut tx = BinTranscript::new(self.label());
         let mut rng = XofRng::from_seed(seed);
         let mut sp = SlabProver::commit(
             self.layout.clone(),
             words,
             BinTarget::Classical128,
-            &self.statement(&values),
+            &self.statement(values),
             &mut tx,
         )
         .map_err(reason)?;
         let mut w = Writer::new();
-        w.tag(b"SDO1");
+        w.tag(self.tag());
         let mut emit = |bytes: Vec<u8>| {
             w.count(bytes.len());
             w.part(&bytes)
@@ -358,7 +459,7 @@ impl Key {
         let uni = UnifiedStepCo {
             spec: &self.spec,
             vk_digest: self.spec.spec_digest(),
-            dynamic_values: &values,
+            dynamic_values: values,
             prior_claims: &prior,
         };
         emit(sp.run(&uni, &mut rng, &mut tx).map_err(reason)?.to_bytes());
@@ -375,23 +476,32 @@ impl Key {
         claim: &Claim,
         packet: &[u8],
     ) -> Result<(), String> {
+        if claim.0.len() != 29 {
+            return Err("invalid joint claim width".into());
+        }
+        self.verify_values(&pins(state, roots, claim), packet)
+    }
+
+    pub(in crate::transition::join) fn verify_values(
+        &self,
+        values: &[u64],
+        packet: &[u8],
+    ) -> Result<(), String> {
         let mut r = Reader::new(packet);
-        r.tag(b"SDO1").ok_or(BAD)?;
-        let kp = [part(&mut r).ok_or(BAD)?, part(&mut r).ok_or(BAD)?];
+        r.tag(self.tag()).ok_or(BAD)?;
+        let kp = (0..self.keccak.len())
+            .map(|_| part(&mut r).ok_or(BAD))
+            .collect::<Result<Vec<_>, _>>()?;
         let queries = SelfShoutProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let u = UnifiedStepProof::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         let opening = SlabOpening::from_bytes(part(&mut r).ok_or(BAD)?).ok_or(BAD)?;
         r.finish().ok_or(BAD)?;
-        if claim.0.len() != 29 {
-            return Err("invalid joint claim width".into());
-        }
-        let values = pins(state, roots, claim);
-        let mut tx = BinTranscript::new(LABEL);
+        let mut tx = BinTranscript::new(self.label());
         let mut sv = SlabVerifier::new(
             self.layout.clone(),
             &opening.commitment,
             BinTarget::Classical128,
-            &self.statement(&values),
+            &self.statement(values),
             &mut tx,
         )
         .map_err(reason)?;
@@ -404,7 +514,7 @@ impl Key {
         let uni = UnifiedStepCo {
             spec: &self.spec,
             vk_digest: self.spec.spec_digest(),
-            dynamic_values: &values,
+            dynamic_values: values,
             prior_claims: &prior,
         };
         sv.run(&uni, &u, &mut tx).map_err(reason)?;
