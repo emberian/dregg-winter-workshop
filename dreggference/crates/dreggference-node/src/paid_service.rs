@@ -5,6 +5,10 @@ pub mod checkpoint;
 mod client;
 mod collection;
 mod job;
+#[cfg(unix)]
+pub mod market_rpc;
+#[cfg(unix)]
+pub mod peer;
 pub mod purchase;
 pub mod session;
 #[cfg(unix)]

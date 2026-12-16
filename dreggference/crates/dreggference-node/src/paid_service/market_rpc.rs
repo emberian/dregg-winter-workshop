@@ -1,0 +1,202 @@
+//! Typed paid inference RPC over an authenticated iroh connection.
+//! The SDK codecs own signed offer, reservation and payment bytes.
+use irpc::{
+    channel::{mpsc, oneshot},
+    rpc_requests,
+};
+use serde::{Deserialize, Serialize};
+
+pub const ALPN: &[u8] = b"/dreggference/market/1";
+pub const PROOF_CHUNK_BYTES: usize = 128 * 1024;
+
+/// Send nonempty chunks, then exactly one End with the full proof length and
+/// SHA-256 digest. The buyer checks both, then EOF, before inference replay.
+#[derive(Serialize, Deserialize)]
+pub enum ProofPart {
+    Chunk(Vec<u8>),
+    End { len: u64, digest: [u8; 32] },
+}
+
+pub fn proof_chunks(proof: &[u8]) -> std::slice::Chunks<'_, u8> {
+    proof.chunks(PROOF_CHUNK_BYTES)
+}
+
+/// Check peer chunks before adding them to a separately bounded response.
+pub fn check_chunk(chunk: &[u8]) -> Result<(), String> {
+    if !(1..=PROOF_CHUNK_BYTES).contains(&chunk.len()) {
+        return Err("invalid proof chunk length".into());
+    }
+    Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Quote {
+    pub request: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Reserve {
+    pub reservation: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Identify {
+    pub reservation: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Activate {
+    pub pin: [u8; 32],
+    pub index: u64,
+    pub secret: [u8; 32],
+    pub salt: [u8; 24],
+    pub challenge: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Activation {
+    pub signature: Vec<u8>,
+    pub nonce: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Begin {
+    pub proof: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Prompt {
+    pub tokens: Vec<u32>,
+    pub temperature: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Authenticate {
+    pub challenge: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Offer {
+    pub slot: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Prove {
+    pub nonce: [u8; 32],
+    pub slot: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct History {}
+
+#[derive(Serialize, Deserialize)]
+pub struct Tip {
+    pub leaf: [u8; 32],
+    pub index: u64,
+    pub voucher: Vec<u8>,
+    pub tokens: Vec<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Pay {
+    pub frame: Vec<u8>,
+    pub tick: u32,
+    pub digest: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Finish {}
+
+// irpc requires Debug even for nested private messages. Log operation names only.
+macro_rules! private_debug {
+    ($($name:ident),+ $(,)?) => {
+        $(impl std::fmt::Debug for $name {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(stringify!($name))
+            }
+        })+
+    };
+}
+private_debug!(
+    ProofPart,
+    Quote,
+    Reserve,
+    Identify,
+    Activate,
+    Activation,
+    Begin,
+    Prompt,
+    Authenticate,
+    Offer,
+    Prove,
+    History,
+    Tip,
+    Pay,
+    Finish
+);
+
+#[rpc_requests(message = MarketMessage)]
+#[derive(Serialize, Deserialize, Debug)]
+pub enum MarketProtocol {
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    Quote(Quote),
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    Reserve(Reserve),
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    Identify(Identify),
+    #[rpc(tx=oneshot::Sender<Result<Activation, String>>)]
+    Activate(Activate),
+    #[rpc(tx=oneshot::Sender<Result<(), String>>)]
+    Begin(Begin),
+    #[rpc(tx=oneshot::Sender<Result<(), String>>)]
+    Prompt(Prompt),
+    #[rpc(tx=oneshot::Sender<Result<Vec<u8>, String>>)]
+    Authenticate(Authenticate),
+    #[rpc(tx=oneshot::Sender<Result<[u8;32], String>>)]
+    Offer(Offer),
+    #[rpc(tx=mpsc::Sender<Result<ProofPart, String>>)]
+    Prove(Prove),
+    #[rpc(tx=oneshot::Sender<Result<Tip, String>>)]
+    History(History),
+    #[rpc(tx=oneshot::Sender<Result<bool, String>>)]
+    Pay(Pay),
+    #[rpc(tx=oneshot::Sender<Result<(), String>>)]
+    Finish(Finish),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proof_chunks_reject_empty_or_oversized_messages() {
+        let proof = vec![77; 2 * PROOF_CHUNK_BYTES + 1];
+        let chunks: Vec<_> = proof_chunks(&proof).collect();
+        assert_eq!(chunks.len(), 3);
+        for chunk in &chunks {
+            check_chunk(chunk).unwrap();
+        }
+        assert_eq!(chunks.concat(), proof);
+        assert!(check_chunk(&[]).is_err());
+        assert!(check_chunk(&proof[..PROOF_CHUNK_BYTES + 1]).is_err());
+    }
+
+    #[test]
+    fn protocol_debug_does_not_disclose_openings_or_tokens() {
+        let a = MarketProtocol::Activate(Activate {
+            pin: [145; 32],
+            index: 145,
+            secret: [145; 32],
+            salt: [145; 24],
+            challenge: vec![145; 40],
+        });
+        let p = MarketProtocol::Prompt(Prompt {
+            tokens: vec![145],
+            temperature: 145,
+        });
+        for request in [a, p] {
+            assert!(!format!("{request:?}").contains("145"));
+        }
+        assert!(!format!("{:?}", ProofPart::Chunk(vec![145])).contains("145"));
+    }
+}

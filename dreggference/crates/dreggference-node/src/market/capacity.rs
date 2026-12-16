@@ -7,6 +7,7 @@
 //! roster. Here the buyer pins the key directly. Reuse the signed SDK
 //! reservation statement and the queue's replay bound. The fixture clock
 //! never advances, so no slot or replay tombstone expires by wall time.
+use dreggference_node::paid_service::unix::funding_peer::{self, Observation};
 use dreggference_node::worker_discovery::full_pass::queue::RETAINED_PER_SLOT;
 use dreggference_sdk::dreggfi_router::local_market::LocalMarket;
 use dreggference_sdk::provider_market::ReservationRequest;
@@ -34,7 +35,7 @@ struct Ticket {
 #[derive(Serialize, Deserialize, Clone)]
 struct State {
     owner: Word,
-    current: Option<(Ticket, bool)>, // active once the exact funded leaf was admitted
+    current: Option<(Ticket, Option<Observation>)>, // funded once admitted
     retired: Vec<(Word, Word)>,
 }
 
@@ -125,7 +126,7 @@ fn read_exact_size(path: &Path, size: usize) -> super::Result<Vec<u8>> {
     Ok(data)
 }
 
-fn timed_out(market: &LocalMarket, ledger_root: &Path, leaf: Word) -> super::Result<bool> {
+fn spent(market: &LocalMarket, ledger_root: &Path, leaf: Word) -> super::Result<bool> {
     let path = ledger_root.join(locator(leaf));
     if !path.try_exists()? {
         return Ok(false);
@@ -169,9 +170,12 @@ fn timed_out(market: &LocalMarket, ledger_root: &Path, leaf: Word) -> super::Res
     let channel = terms.channel_note(super::QUOTE, amount, &o.secret, o.salt);
     let idx = u64::from(o.index);
     let nf = pool5_nullifier(&terms.channel_key(&o.secret), &leaf, idx, &o.scope);
-    let Some(spent) = market.first_spend(nf)? else {
+    if !market
+        .pool()
+        .is_some_and(|pool| pool.is_nullifier_spent(&nf))
+    {
         return Ok(false);
-    };
+    }
     let funded = market.snapshot(pin)?;
     if funded.current_root() != o.root
         || funded.pool_scope() != o.scope
@@ -179,23 +183,36 @@ fn timed_out(market: &LocalMarket, ledger_root: &Path, leaf: Word) -> super::Res
     {
         return Err("funding locator differs from held leaf".into());
     }
-    let prior = market.snapshot(
-        market
-            .predecessor(spent)?
-            .ok_or("missing refund predecessor")?,
-    )?;
-    let after = market.snapshot(spent)?;
-    let first = prior.tree().len();
-    let refund = terms.payer_refund_note(super::QUOTE, amount, o.salt);
-    Ok(after.tree().len() == first + 1
-        && after.leaf_commitment(first.into()) == Some(refund.commitment())
-        && prior.vault_balance(&super::QUOTE) == after.vault_balance(&super::QUOTE))
+    // The authoritative nullifier closes the lease for both timeout
+    // and worker collection, regardless of unrelated later appends.
+    Ok(true)
 }
 
 impl Capacity {
-    /// Run only between connections while the serial operator lock is held.
-    /// An unknown, unspent, or otherwise closed lease is never a timeout.
+    /// Run only between connections under the serial operator lock. A
+    /// missing FINISH does not keep a spent lease active indefinitely.
     pub(super) fn reconcile(&mut self, ledger_root: &Path) -> Result<bool, String> {
+        if self.uncertain {
+            return Err("reopen operator after uncertain reservation write".into());
+        }
+        if let Some(peer) = std::env::var_os("DREGG_FUNDING_PEER") {
+            let Some((ticket, observed)) = self.state.current else {
+                return Ok(false);
+            };
+            let peer = Path::new(&peer);
+            // Before activation the ticket has no verified nullifier. Only
+            // the pinned host can attest that the funding writer has gone
+            // and the proposed leaf never entered its ordered history.
+            let released = match observed {
+                Some(obs) => funding_peer::observe(peer, &obs)?,
+                None => funding_peer::abandoned(peer, ticket.leaf)?,
+            };
+            if !released {
+                return Ok(false);
+            }
+            self.retire(ticket)?;
+            return Ok(true);
+        }
         let Some(root) = std::env::var_os("DREGG_MARKET_ROOT") else {
             return Ok(false);
         };
@@ -211,7 +228,7 @@ impl Capacity {
             return Ok(false);
         };
         let guard_path = guard_path(root, ticket.leaf);
-        let guard = if !active && guard_path.try_exists()? {
+        let guard = if active.is_none() && guard_path.try_exists()? {
             let f = File::options().write(true).open(&guard_path)?;
             match f.try_lock() {
                 Ok(()) => Some(f),
@@ -221,15 +238,32 @@ impl Capacity {
         } else {
             None
         };
-        if guard.is_none() && !ledger_root.join(locator(ticket.leaf)).try_exists()? {
+        if active.is_none()
+            && guard.is_none()
+            && !ledger_root.join(locator(ticket.leaf)).try_exists()?
+        {
             return Ok(false);
         }
         let market = LocalMarket::open(root)?;
+        if let Some(obs) = active {
+            let current = market.pool().ok_or("missing ordered market")?;
+            if !market.contains(obs.pin)?
+                || current.pool_scope() != obs.scope
+                || current.leaf_commitment(obs.index) != Some(ticket.leaf)
+            {
+                return Err("operator admission differs from ordered funding".into());
+            }
+            if !current.is_nullifier_spent(&obs.nf) {
+                return Ok(false);
+            }
+            self.retire(ticket)?;
+            return Ok(true);
+        }
         let abandoned = guard.is_some()
             && market.pool().is_none_or(|p| {
                 !(0..p.tree().len()).any(|i| p.leaf_commitment(i.into()) == Some(ticket.leaf))
             });
-        if !abandoned && !timed_out(&market, ledger_root, ticket.leaf)? {
+        if !abandoned && !spent(&market, ledger_root, ticket.leaf)? {
             return Ok(false);
         }
         self.retire(ticket)?;
@@ -340,7 +374,7 @@ impl Capacity {
 
     pub(super) fn hold(&mut self, r: &ReservationRequest) -> Result<Word, String> {
         let ticket = self.ticket(r)?;
-        if self.state.current == Some((ticket, false)) {
+        if self.state.current == Some((ticket, None)) {
             return Ok(ticket.digest);
         }
         if !self.available()
@@ -353,24 +387,36 @@ impl Capacity {
             return Err("provider busy or reservation previously closed".into());
         }
         let mut next = self.state.clone();
-        next.current = Some((ticket, false));
+        next.current = Some((ticket, None));
         self.commit(next, false)?;
         Ok(ticket.digest)
     }
 
     /// Call only after funding observation and authentication. The same
     /// active lease may reconnect to recover its original journal.
-    pub(super) fn activate(&mut self, r: &ReservationRequest) -> Result<(), String> {
+    pub(super) fn activate_funded(
+        &mut self,
+        r: &ReservationRequest,
+        observed: Observation,
+    ) -> Result<(), String> {
         let ticket = self.ticket(r)?;
+        if observed.leaf != ticket.leaf
+            || observed.scope != r.plan.request.scope
+            || observed.asset != r.plan.request.asset
+            || observed.amount != r.plan.reserved
+            || observed.pin == [0; 32]
+            || observed.nf == [0; 32]
+            || observed.index >= 1 << 24
+        {
+            return Err("funding observation differs from reservation".into());
+        }
         match self.state.current {
-            Some((current, active)) if current == ticket => {
-                if active {
-                    return Ok(());
-                }
+            Some((current, None)) if current == ticket => {
                 let mut next = self.state.clone();
-                next.current = Some((ticket, true));
+                next.current = Some((ticket, Some(observed)));
                 self.commit(next, false)
             }
+            Some((current, Some(old))) if current == ticket && old == observed => Ok(()),
             _ => Err("missing or conflicting operator reservation".into()),
         }
     }
@@ -389,7 +435,7 @@ impl Capacity {
 
     fn release(&mut self, r: &ReservationRequest, active: bool) -> Result<(), String> {
         let ticket = self.ticket(r)?;
-        if self.state.current != Some((ticket, active)) {
+        if self.state.current.map(|(held, obs)| (held, obs.is_some())) != Some((ticket, active)) {
             return Err("reservation identity or phase differs".into());
         }
         self.retire(ticket)
@@ -488,6 +534,18 @@ mod tests {
         .unwrap()
     }
 
+    fn observation(r: &ReservationRequest) -> Observation {
+        Observation {
+            pin: [23; 32],
+            scope: r.plan.request.scope,
+            asset: r.plan.request.asset,
+            leaf: r.leaf,
+            index: 2,
+            nf: [33; 32],
+            amount: r.plan.reserved,
+        }
+    }
+
     #[test]
     fn lost_hold_reply_and_active_disconnect_keep_the_original_reservation() {
         let dir = tempfile::tempdir().unwrap();
@@ -497,7 +555,7 @@ mod tests {
         let a = order(&key, 11, 12);
         let b = order(&key, 13, 14);
         assert!(first.available());
-        assert!(first.activate(&a).is_err());
+        assert!(first.activate_funded(&a, observation(&a)).is_err());
         first.hold(&a).unwrap();
         let receipt = key
             .sign_message(&first.ticket(&a).unwrap().digest, RESERVATION_DOMAIN)
@@ -518,14 +576,17 @@ mod tests {
             .verify_reservations(&[a.reservation()], &[retry], SLOT)
             .unwrap();
         assert!(resumed.finish(&a).is_err());
-        assert!(resumed.activate(&b).is_err());
-        resumed.activate(&a).unwrap();
+        assert!(resumed.activate_funded(&b, observation(&b)).is_err());
+        resumed.activate_funded(&a, observation(&a)).unwrap();
         drop(resumed);
         let mut active = open(true);
         assert!(active.cancel(&a).is_err());
         assert!(active.hold(&b).is_err());
         assert!(active.finish(&b).is_err());
-        active.activate(&a).unwrap();
+        let mut wrong = observation(&a);
+        wrong.nf[0] ^= 1;
+        assert!(active.activate_funded(&a, wrong).is_err());
+        active.activate_funded(&a, observation(&a)).unwrap();
         active.finish(&a).unwrap();
         drop(active);
         let mut next = open(true);
@@ -536,7 +597,7 @@ mod tests {
         next.hold(&b).unwrap();
         next.cancel(&b).unwrap();
         assert!(next.available());
-        assert!(next.activate(&b).is_err());
+        assert!(next.activate_funded(&b, observation(&b)).is_err());
         assert!(next.hold(&b).is_err());
     }
 
@@ -580,15 +641,15 @@ mod tests {
         let next = order(&key, 44, 15);
         let guard = new_guard(&market, next.leaf)?;
         capacity.hold(&next)?;
-        capacity.activate(&next)?;
+        capacity.activate_funded(&next, observation(&next))?;
         drop(guard);
-        assert!(!capacity.reconcile_at(tmp.path(), &market)?);
+        assert!(capacity.reconcile_at(tmp.path(), &market).is_err());
         assert!(!capacity.available());
         Ok(())
     }
 
     #[test]
-    fn only_committed_full_refund_releases_a_funded_booking() -> super::super::Result<()> {
+    fn only_committed_refund_or_collection_releases_a_funded_booking() -> super::super::Result<()> {
         use super::super::{close, codec, escrow, tier, QUOTE};
         use dreggference_wire::pool5::DrgPool5Note;
         let tmp = tempfile::tempdir()?;
@@ -598,8 +659,9 @@ mod tests {
         let key = ReceiptPqKey::from_xi(&[37; 32]);
         let (pool, delivery) = escrow::auction()?;
         let scope = pool.pool_scope();
-        let terms = Pool5PayWordChannelTerms::open_from_seed(
-            &[35; 32],
+        let mut payer = dreggference_wire::pool5_payword::ShieldedPayWordPayer::new(
+            [35; 32],
+            scope,
             2,
             2,
             500,
@@ -607,6 +669,7 @@ mod tests {
             escrow::buyer_root()?,
         )
         .unwrap();
+        let terms = *payer.terms();
         let bank = escrow::fund(pool, delivery, terms)?;
         let r = proposal(&key, 30, scope, terms, bank.leaf);
         let guard = new_guard(&root, r.leaf)?;
@@ -623,7 +686,53 @@ mod tests {
         drop(guard);
         // Unlocked marker with a committed funding leaf is not abandonment.
         assert!(!cap.reconcile_at(tmp.path(), &root)?);
-        let claim = bank.opening()?.prove(terms, 0, terms.pay_root)?;
+        let o = bank.opening()?;
+        let admitted = Observation {
+            pin,
+            scope,
+            asset: super::super::QUOTE,
+            leaf: r.leaf,
+            index: o.index.into(),
+            nf: pool5_nullifier(
+                &terms.channel_key(&o.secret),
+                &r.leaf,
+                o.index.into(),
+                &scope,
+            ),
+            amount: r.plan.reserved,
+        };
+        // Same admission, different terminal path. The worker can collect
+        // after the buyer paid but vanished before sending FINISH. Only the
+        // operator state and ordered host survive; no buyer locator is needed.
+        let paid = tmp.path().join("paid");
+        fs::create_dir(&paid)?;
+        let cold = paid.join("ledger");
+        let mut snapshot = bank.funded_pool().clone();
+        assert_eq!(LocalMarket::open(&cold)?.commit(snapshot.clone())?, pin);
+        let mut worker = Capacity::open(&paid, key.pk_hash(), false)?;
+        worker.hold(&r)?;
+        worker.activate_funded(&r, admitted)?;
+        drop(worker);
+        let mut worker = Capacity::open(&paid, key.pk_hash(), true)?;
+        let frame = payer.issue_tick(1).unwrap();
+        let pay = bank.opening()?.prove(terms, 1, frame.preimage)?;
+        snapshot
+            .settle_payword(
+                &pay.stmt,
+                &pay.proof,
+                tier(),
+                450,
+                [79; 32],
+                [80; 32],
+                pay.envelopes,
+            )
+            .map_err(|e| format!("{e:?}"))?;
+        assert!(!worker.reconcile_at(&paid, &cold)?);
+        LocalMarket::open(&cold)?.commit(snapshot)?;
+        assert!(worker.reconcile_at(&paid, &cold)?);
+        assert!(worker.hold(&r).is_err());
+        assert!(worker.available());
+        let claim = o.prove(terms, 0, terms.pay_root)?;
         let mut host = bank.into_funded_pool();
         host.settle_payword(
             &claim.stmt,
@@ -637,7 +746,7 @@ mod tests {
         .map_err(|e| format!("{e:?}"))?;
         // An uncommitted candidate has no authority to reclaim a slot.
         assert!(!cap.reconcile_at(tmp.path(), &root)?);
-        cap.activate(&r)?;
+        cap.activate_funded(&r, admitted)?;
         drop(cap);
         let mut cap = Capacity::open(tmp.path(), key.pk_hash(), true)?;
         assert!(!cap.reconcile_at(tmp.path(), &root)?);

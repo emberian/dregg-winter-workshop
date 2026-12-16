@@ -531,17 +531,39 @@ impl Order<'_> {
         let leaf = pool
             .leaf_commitment(index)
             .ok_or("missing lease commitment")?;
-        let worker_journal = worker_journal(dir, leaf, terms.payee_owner_root, shared)?;
-        let worker = PaidWorker::recover(
-            &lease,
-            terms.payee_owner_root,
-            terms.unit_price,
-            &worker_journal,
-        )?;
-        let frame = worker.paid_frame().ok_or("worker holds no paid frame")?;
+        let recovered;
+        let frame = if let Some(path) = std::env::var_os("DREGG_OPERATOR_PAYMENT") {
+            if std::env::var_os("DREGG_OPERATOR_DIR").is_some() {
+                return Err("select a journal or a signed operator export".into());
+            }
+            let word = |name: &str| -> Result<Word> {
+                read(&dir.join(name), 32)?
+                    .try_into()
+                    .map_err(|_| "wrong order pin".into())
+            };
+            super::operator_claim::import(
+                Path::new(&path),
+                word("operator.pin")?,
+                pool.pool_scope(),
+                leaf,
+                terms,
+                tick,
+                word("reservation.pin")?,
+            )?
+        } else {
+            let worker_journal = worker_journal(dir, leaf, terms.payee_owner_root, shared)?;
+            recovered = PaidWorker::recover(
+                &lease,
+                terms.payee_owner_root,
+                terms.unit_price,
+                &worker_journal,
+            )?;
+            recovered.paid_frame().ok_or("worker holds no paid frame")?
+        };
         if frame.tick != tick {
             return Err("worker journal differs from retained tick".into());
         }
+        super::operator_claim::bind_claim(&exit, &frame)?;
         if renewing {
             package = exit.join(format!("renewal-{}", bs58::encode(pin).into_string()));
             if !package.try_exists()? {

@@ -151,6 +151,22 @@ pub fn reopen<'a>(
     Ok(WorkerJournal::ResumeAt(file, state.confirmed))
 }
 
+/// Both RPC transports validate the payment, persist the authorization,
+/// update the worker snapshot and confirm the same tick before replying.
+pub fn commit_payment(
+    worker: &mut PaidWorker<'_>,
+    file: &Path,
+    frame: &[u8],
+    tick: u32,
+    digest: [u8; 32],
+) -> Result<bool, String> {
+    let changed = worker.reconcile_recorded(frame, tick, digest, || {
+        before_payment(file, frame, tick, digest)
+    })?;
+    after_payment(file, tick)?;
+    Ok(changed)
+}
+
 pub(super) fn before_payment(
     file: &Path,
     frame: &[u8],
