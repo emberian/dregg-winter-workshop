@@ -3,6 +3,16 @@ import http.server, mimetypes, os, urllib.error, urllib.request
 
 ROOT = "/opt/dreggfi-demo"
 UPSTREAM = "http://100.64.0.2:47920"
+LAB = "http://127.0.0.1:47923"
+LAB_ENDPOINTS = {"/v1/lab/catalog", "/v1/lab/market/run", "/v1/lab/projection/run", "/v1/lab/tab/run"}
+
+
+def upstream(path):
+    # Only these bounded exercises and their catalog use the lab process.
+    # The wallet, all signing and the existing naming state stay on hbox.
+    return LAB if path.partition("?")[0] in LAB_ENDPOINTS else UPSTREAM
+
+
 CHUNK = 64 * 1024
 MAX_BODY = 8 * 1024 * 1024
 mimetypes.add_type("application/wasm", ".wasm")
@@ -49,7 +59,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_error(400, "Incomplete request body")
             return
         req = urllib.request.Request(
-            UPSTREAM + self.path,
+            upstream(self.path) + self.path,
             data=body,
             method=self.command,
             headers={"Content-Type": self.headers.get("Content-Type", "application/json"), "Accept": "application/json"},

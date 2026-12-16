@@ -15,6 +15,9 @@ class StatusTests(unittest.TestCase):
             p.write_text(json.dumps(dict(report, prompt="private")))
             self.assertEqual(heartbeat(p, 160), report)
             self.assertEqual(heartbeat(p, 161), {})
+            waiting = {**report, "phase": "awaiting_ack"}
+            p.write_text(json.dumps(waiting))
+            self.assertEqual(heartbeat(p, 101), waiting)
             self.assertEqual(heartbeat(p, 99), {})
             self.assertFalse(Model(p).present())
             for change in (dict(ready=True), dict(verified_ticks=True), dict(max_ticks=17),

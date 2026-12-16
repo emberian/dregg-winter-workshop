@@ -9,7 +9,7 @@ from pathlib import Path
 GGUF = "36061ad406df8a4903a6db005be350c50fabfaf717f9ef0acf4b76adcd9929fa"
 ROOT = "24b224a6f503d08ba673e5636604edb6c1148588ed0d000e356dd9decfaa1a8e"
 MODEL = "Ternary-Bonsai-2-2B"
-PHASES = {"loading", "approval", "funding", "ready", "proving", "exhausted", "expired", "error", "offline"}
+PHASES = {"loading", "approval", "funding", "ready", "awaiting_ack", "proving", "exhausted", "expired", "error", "offline"}
 
 
 def heartbeat(path, now):
