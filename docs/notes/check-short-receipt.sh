@@ -9,7 +9,7 @@ export LEAN_NUM_THREADS=2 DSIG_THREADS=2 CARGO_BUILD_JOBS=2
   cd dsig-v2/lean
   lake build Dsig.DarkCoord.DirectPayout
   export LEAN_PATH="$work:$PWD/.lake/build/lib/lean"
-  for module in Provenance DurableEffect ShortReceipt; do
+  for module in Provenance DurableEffect ShortReceipt HistoryQuery FinalityCut CursorReplay ResumedSettlement; do
     lean -j2 -R ../../docs/notes -o "$work/$module.olean" "../../docs/notes/$module.lean"
   done
   lean -j2 --run ../../docs/notes/ShortReceipt.lean > "$work/cases"

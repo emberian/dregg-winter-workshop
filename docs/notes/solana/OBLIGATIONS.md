@@ -29,16 +29,37 @@ WIRE_RLIB=/absolute/path/to/libdreggference_wire-HASH.rlib \
   python3 -B docs/notes/check-cursor-replay.py
 ```
 
-The lease check generates **11,968** observations from the executable
+The lease check generates **30,464** observations from the executable
 definitions used by Lean and compares the [actual Rust writer and SDK
 reader](../../../dreggference/crates/dreggference-sdk/tests/short_receipt.rs).
-4,128 were admitted. The rest include early timeout, ticks beyond the
+9,408 were admitted. The rest include early timeout, ticks beyond the
 particular lease and insufficient tree space. The two prices for each
 length are 1,000 and the maximum integral price that fits u64 total.
+Funding indices 0 and 2 test placement before, at and after the input.
+With first output at 3, 6,912 checks compare Lean to actual wallet calls
+on a depth-12 tree with absent, spent and unknown markers. The
+`entitlement` theorem links the observed index to ownership, positive
+amount, conservation and unspentness given the authenticated record,
+owner/path correspondence and a sound negative spent lookup.
 The [cursor comparison](../check-cursor-replay.py) uses a real Osaka V5
 receipt and 64 synthetic descendants, compares every byte of all 64 Rust
 states and checks resumption after each step. These finite comparisons
 are regression tests. The quantified proofs are about the Lean functions.
+
+## Can a restart reverse an economic decision?
+
+[ResumedSettlement.lean](../ResumedSettlement.lean) derives the parent
+path from the decoded resumed cursor. It composes this path with
+[FinalityCut](../FinalityCut.lean) for a fixed order. Folding committed
+transactions over a single fill key establishes persistence even in the
+presence of reverted calls. A timely atomic V5 fill and a strict gap
+after expiry cannot both be accepted under one retained tip and the
+same admitted history. The two control histories differ at the deadline.
+One commits and the other rolls back. The clock, causal bank transition,
+binding lookup and projection of actual EVM receipts into committed
+actions are explicit premises. The theorem does not validate a tip,
+establish a signature's meaning, or convert event bytes into an action.
+Both the cursor and payment lemmas run under the standard axiom gate.
 
 ## Decisions still taken on trust
 

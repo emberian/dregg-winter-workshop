@@ -205,12 +205,37 @@ theorem spendable_iff (l : Lease) (slot : Nat) (b : List Nat) (q : Role)
       · simp [usableIndex,he,hp,h]; exact fun e => e ▸ h
       · simp [usableIndex,he,hp,h]; intro e; subst j; exact h
 
+/-- The caller authenticates the marker against the deployment and
+the fixed funded lease. A separate owner check and authenticated path
+associate the actual note with this role and index in the same bank.
+The oracle only has to be sound when it returns a definite negative. -/
+theorem entitlement {l : Lease} {slot i : Nat} {b : List Nat} {r : Record}
+    {q : Role} {spent : Nat → Option Bool}
+    (owns : Role → Nat → Nat → Prop) (unspent : Nat → Prop)
+    (auth : b = pack r ∧ allowed l slot r)
+    (membership : ∀ j, position l r q = some j → owns q j (amount l r q))
+    (fresh : ∀ j, spent j = some false → unspent j)
+    (use : usableIndex l slot b q spent = some i) :
+    owns q i (amount l r q) ∧ unspent i ∧ 0 < amount l r q ∧
+    amount l r .worker + amount l r .buyer = l.price*l.ticks ∧
+    l.index < i ∧ i < 16777216 := by
+  obtain ⟨t,wire,ok,atPos,status⟩ := (spendable_iff l slot b q spent i).mp use
+  have live := (observe_iff l slot b r).mpr auth
+  have same := (observe_iff l slot b t).mpr ⟨wire,ok⟩
+  have eq : t = r := Option.some.inj (same.symm.trans live)
+  subst t
+  obtain ⟨lo,_,hi⟩ := locate_in_range ok q i atPos
+  refine ⟨membership i atPos, fresh i status, ?_, (conservation ok).1, lo, hi⟩
+  by_cases z : amount l r q = 0
+  · simp [position,z] at atPos
+  · omega
+
 end ShortReceipt
 
 #assert_std_axioms ShortReceipt.roundtrip ShortReceipt.canonical ShortReceipt.observe_iff
 #assert_std_axioms ShortReceipt.conservation ShortReceipt.locations ShortReceipt.locate_in_range
 #assert_std_axioms ShortReceipt.durable ShortReceipt.last_slot ShortReceipt.at_expiry
-#assert_std_axioms ShortReceipt.spendable_iff
+#assert_std_axioms ShortReceipt.spendable_iff ShortReceipt.entitlement
 
 /-- Differential vectors exercise the definitions used by the proofs.
 A zero location denotes a suppressed output since first > funding index. -/
@@ -218,13 +243,19 @@ def main : IO Unit := do
   for k in [1:17] do
     for p in [1000, 18446744073709551615 / k] do
       if h : 0 < p ∧ k > 0 ∧ k ≤ 16 ∧ p*k < 18446744073709551616 then
-        let l : ShortReceipt.Lease := ⟨p,k,0,500,h.1,h.2.1,h.2.2.1,h.2.2.2⟩
-        for t in [0:17] do
-          for i in [1,255,256,65535,65536,1193046,16777214,16777215,16777216,305419896,4294967295] do
-            let b := ShortReceipt.pack ⟨t,i⟩
-            for slot in [499,500] do
-              let out := match ShortReceipt.observe l slot b with
-                | none => [0,0,0,0,0]
-                | some r => [1,ShortReceipt.amount l r .worker, ShortReceipt.amount l r .buyer,
-                     (ShortReceipt.position l r .worker).getD 0, (ShortReceipt.position l r .buyer).getD 0]
-              IO.println (String.intercalate " " (([k,p,t,i,slot] ++ b ++ out).map toString))
+        for index in [0,2] do
+          let l : ShortReceipt.Lease := ⟨p,k,index,500,h.1,h.2.1,h.2.2.1,h.2.2.2⟩
+          for t in [0:17] do
+            for i in [0,1,2,3,255,256,65535,65536,1193046,16777214,16777215,16777216,305419896,4294967295] do
+              let b := ShortReceipt.pack ⟨t,i⟩
+              for slot in [499,500] do
+                let out := match ShortReceipt.observe l slot b with
+                  | none => [0,0,0,0,0]
+                  | some r => [1,ShortReceipt.amount l r .worker, ShortReceipt.amount l r .buyer,
+                       (ShortReceipt.position l r .worker).getD 0, (ShortReceipt.position l r .buyer).getD 0]
+                let gate := if i = 3 then
+                    [DurableEffect.ShortLease.Role.worker, .buyer].flatMap fun q =>
+                    [some false, some true, none].map fun status =>
+                      (ShortReceipt.usableIndex l slot b q (fun _ => status)).getD 0
+                  else []
+                IO.println (String.intercalate " " (([k,p,t,i,slot] ++ b ++ out ++ [index] ++ gate).map toString))
