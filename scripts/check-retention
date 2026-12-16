@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Supply Run10 evidence and a receiver-selected frozen-cert from scripts/check-public-agent.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+evidence=${1:?usage: scripts/check-retention EVIDENCE FROZEN_CERT [NEW_OUTPUT]}
+cert=${2:?missing frozen-cert}
+if [[ $# -ge 3 ]]; then mkdir "$3"; out=$(cd "$3" && pwd); else out=$(mktemp -d); fi
+echo "Retention records in $out"
+export SWARM_MEM_MAX=3G LEAN_PATH=$out DSIG_THREADS=2 RAYON_NUM_THREADS=2
+runner=()
+if command -v swarm-build >/dev/null; then runner=(swarm-build); fi
+v=+leanprover/lean4:v4.37.0-rc2
+build() {
+    local dir=$1 mod=$2
+    (cd "$dir" && "${runner[@]}" lean "$v" -j2 -o "$out/$mod.olean" -c "$out/$mod.c" "$mod.lean")
+}
+build consensus/compiler Retention
+build consensus/retention Select
+"${runner[@]}" leanc "$v" -O1 -o "$out/select" "$out/Retention.c" "$out/Select.c"
+for mod in Core Lease Projection; do build activities "$mod"; done
+build panzk/research/public_agent ReceiptActivity
+"${runner[@]}" lean "$v" -j2 --run panzk/research/public_agent/ReceiptActivity.lean > "$out/receipt.table"
+cmp "$out/receipt.table" panzk/research/public_agent/receipt_activity.table
+build consensus/compiler RetainActivity > "$out/retain.table"
+"${runner[@]}" lean "$v" -j2 consensus/retention/Audit.lean
+"${runner[@]}" python3 -B consensus/retention/run.py "$evidence" "$cert" "$out"
