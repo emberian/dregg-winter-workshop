@@ -118,7 +118,7 @@ fn publish(dir: &Path, leaf: [u8; 32], tick: u8) -> std::io::Result<()> {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = env::args()
         .nth(1)
-        .ok_or("expected full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
+        .ok_or("expected resident, full, cut, fault, lost, predelivery, stranded, withhold, endwithhold, resume or timeout")?;
     if arg == "prove" {
         return cold::prove(Path::new(&env::args().nth(2).ok_or("missing directory")?));
     }
@@ -150,8 +150,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::io::stdout().write_all(&[tick as u8])?;
         return Ok(());
     }
+    if arg == "resident" {
+        if env::var_os("DREGG_EXIT_PIN").is_some() {
+            return Err("resident runs need separate exit pins".into());
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = env::current_dir()?.join(format!("operator-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        fs::write(dir.join("key"), [46u8; 57])?;
+        let (_worker, port) = spawn_worker("resident", &dir, 0)?;
+        for i in 1..=3 {
+            let start = Instant::now();
+            purchase("full", Some((&dir, port)), i)?;
+            eprintln!("resident lease {i} {:?}", start.elapsed());
+        }
+        return Ok(());
+    }
+    purchase(&arg, None, 0)
+}
+
+fn purchase(
+    arg: &str,
+    resident: Option<(&Path, u16)>,
+    run: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     assert!(matches!(
-        arg.as_str(),
+        arg,
         "full"
             | "cut"
             | "fault"
@@ -163,7 +187,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             | "resume"
             | "endwithhold"
     ));
-    let dir = env::current_dir()?.join(format!("private-{}-{}", arg, std::process::id()));
+    let dir = env::current_dir()?.join(format!("private-{arg}-{}-{run}", std::process::id()));
     use std::os::unix::fs::DirBuilderExt;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let start = Instant::now();
@@ -232,14 +256,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let t = Instant::now();
     cold::provision(&dir, bank.opening()?, terms)?;
-    publish(&dir, leaf, 0)?;
-    fs::write(dir.join("key"), [46u8; 57])?;
-    let outbox = dir.with_file_name(format!("buyer-{}", std::process::id()));
+    if let Some((operator, _)) = resident {
+        publish(operator, leaf, 0)?;
+    } else {
+        publish(&dir, leaf, 0)?;
+        fs::write(dir.join("key"), [46u8; 57])?;
+    }
+    let outbox = dir.with_file_name(format!("buyer-{}-{run}", std::process::id()));
     fs::DirBuilder::new().mode(0o700).create(&outbox)?;
     let expected = if arg == "resume" {
         // Kill the connection at tick two before ACK. The controller retains
         // the seed, while the new operator checks only its stored voucher.
-        assert_eq!(serve("lost", &dir, &outbox, &bank, terms, &seed, 0)?, 2);
+        assert_eq!(
+            serve("lost", &dir, &outbox, &bank, terms, &seed, 0, None)?,
+            2
+        );
         let earned = fs::read(dir.join("earned"))?;
         assert!(earned == fs::read(outbox.join("authorized"))?);
         let prior = verify(terms, bank.scope, &earned)?;
@@ -249,9 +280,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "both sessions closed, replaying paid prefix of {} projections",
             prior * 24
         );
-        serve("resume", &dir, &outbox, &bank, terms, &seed, prior)?
+        serve("resume", &dir, &outbox, &bank, terms, &seed, prior, None)?
     } else {
-        serve(&arg, &dir, &outbox, &bank, terms, &seed, 0)?
+        serve(arg, &dir, &outbox, &bank, terms, &seed, 0, resident)?
     };
     zeroize::Zeroize::zeroize(&mut seed);
     if expected == 0 {
@@ -357,18 +388,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn serve(
+fn spawn_worker(
     arg: &str,
     dir: &Path,
-    outbox: &Path,
-    bank: &escrow::Escrow,
-    terms: Terms,
-    seed: &[u8; 32],
     prior: u32,
-) -> Result<u32, Box<dyn std::error::Error>> {
-    let leaf = bank.live_leaf(terms)?;
+) -> Result<(Worker, u16), Box<dyn std::error::Error>> {
     let t = Instant::now();
     let mut cmd = Command::new(env::var_os("DPW_LIVE_WORKER_BIN").ok_or("missing C++ worker")?);
+    if arg == "resident" {
+        cmd.arg("--pool5-resident");
+    }
     if arg == "fault" {
         cmd.args(["--inject-fault-call", "54"]);
     }
@@ -408,6 +437,28 @@ fn serve(
     };
     eprintln!("worker ready {:?}", t.elapsed());
 
+    Ok((worker, port))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn serve(
+    arg: &str,
+    dir: &Path,
+    outbox: &Path,
+    bank: &escrow::Escrow,
+    terms: Terms,
+    seed: &[u8; 32],
+    prior: u32,
+    resident: Option<(&Path, u16)>,
+) -> Result<u32, Box<dyn std::error::Error>> {
+    let leaf = bank.live_leaf(terms)?;
+    let t = Instant::now();
+    let (worker, port) = if let Some((_, port)) = resident {
+        (None, port)
+    } else {
+        let (worker, port) = spawn_worker(arg, dir, prior)?;
+        (Some(worker), port)
+    };
     let mut child = Command::new(env::var_os("PRIVATE_BUYER").ok_or("missing PRIVATE_BUYER")?)
         .arg("decode")
         .env("BUYER_OUTBOX", &outbox)
@@ -483,7 +534,11 @@ fn serve(
         mailbox(dir, terms, bank.scope, &wire, true)?;
         let recorded = fs::read(dir.join("earned"))?;
         assert_eq!(verify(terms, bank.scope, &recorded)?, i);
-        publish(dir, leaf, i as u8)?;
+        publish(
+            resident.map_or(dir, |(operator, _)| operator),
+            leaf,
+            i as u8,
+        )?;
         if i == prior + 1 {
             first = Some(wire);
         }
