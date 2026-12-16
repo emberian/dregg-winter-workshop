@@ -2,6 +2,8 @@
 
 16 December 2026. Thought experiments with schedules, private balances and market clearing. All code here is mathematics or clear reference execution. No deployed venue, cryptographic sampler, distributed availability or UC realization is claimed.
 
+[When can a decision move?](moving-decisions.md) generalizes the switching example to a family of inner products, checks when a lottery can move across a decision, and tests a large structured spanning-tree lottery.
+
 There are at least three ways for a state to be missing.
 
 * **Freedom.** Any completion satisfying the rights will do. A later event can choose among them.
