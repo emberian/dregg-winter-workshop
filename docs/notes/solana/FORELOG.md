@@ -4,6 +4,64 @@
 
 [Current handoff results and prices](HANDOFF.md) supersede the earlier local controls.
 
+## 22:09 · After the Keccak packet reader
+
+The [packet experiment](../solana-bank-keccak.md) closes the hash work on
+both bank orders. The [direct gate](../solana-bank-joint.md) still owns the
+funded control. Keep the two paths side by side until the first can replace
+the second on the same orders with the same payouts and refusal behavior.
+All experiments below use local signers, fixtures and private validators.
+
+### Work to run in parallel
+
+| Question | First discriminating run | What counts as progress |
+|---|---|---|
+| Can the browser order pay through bank evidence? | Take the [fresh 169-byte invoice](../solana-agave-wallet.md) from approval through funded ETH escrow and Agave capture. Remove the local root publisher. Restart after the first confirmed bank page and let a different fee payer finish. | Match all 197 marker bytes, pay the quoted solver exactly once, withdraw and spend onward in a fresh browser. Refuse another order's genuinely certified bank. Repeat on expiry. Identify which bank and validator pins the reader still trusts. |
+| Can Solana accept the Ethereum checkpoint itself? | Feed a verified execution payload into the [retained-tip reader](../solana-history.md). First check a historic header through committee rotation. Separately run a local fill and proven absence under the same adapter. | Replace the administrative checkpoint write with checked succession. Reject an unrelated network, stale or conflicting update and a pre-expiry gap. Withhold the archive and require a visibly pending reservation, then resume without double payment. A historic mainnet header cannot authorize a local payment. |
+| Can a worker recover after unrelated work? | Close a [short lease](../solana-short-close.md), lose the transaction history and both submitting processes, and append unrelated notes. Give each owner just its retained rights and independently authenticated state. | Reconstruct the split and two paths, or identify precisely the missing siblings and price a recovery service. Withdraw independently in both orders. Refuse a stale spent lookup paired with a newer root. Keep public and private lease disclosure distinct. |
+| Can a recipient exit without SOL? | Benchmark a dedicated one-input exit against both exits in the 149-packet split. Reuse [Exit2's](../p3-exit.md) schedule ideas only where Pool5 ownership, nullifiers and commitments agree. Drop the sponsor after it funds the stage. | A replacement finishes without another user signature or debit. Reconcile sponsor principal, earned fee, abandonment, first-use rent and residual accounts. Report 4 KiB v1 signed packets, all cranks, total and peak CU. Keep the individual exit live without a batch. |
+| What can the wallet forget? | Rotate a contact key and revoke a service grant after approval. Reopen the signed request on an independent Lair without the directory cache. Race an unrelated payment and a stale solver. | The old invoice stays payable only as approved, new requests use the new key, and a revoked grant creates no new authority. Compare retained bytes with the evidence a third party can reconstruct. |
+
+### Economics of the missing verifier
+
+The normal packet used 328,580 calldata bytes and 13,115,150 gas. With
+1,309,415 calldata tokens, ordinary transaction overhead and data cost
+21,000 + 4 × 1,309,415 = 5,258,660 gas. The measured body took 3,462,210.
+That leaves **at most 4,394,280** additional execution gas before the data
+floor stops hiding work, and **at most 8,056,346** before the 16,777,216
+cap. These ceilings hold calldata constant and omit unmetered dispatch
+and return costs. The second ceiling is about 739 gas per first-tree pair
+if we spend it all there. The remaining equations need room too.
+
+1. **Fold the actual fibers.** On both retained orders, the 173 first-tree
+   fibers each contain 64 GF64 words. Pair adjacent words and XOR each
+   pair. All 5,536 differences were distinct and nonzero in each run.
+   In [fold_pair](../../../dsig-v2/crates/dsig-binfield/src/pcs.rs), the
+   first round can multiply the challenge coefficient by a base-field
+   scalar. The other 5,363 pairs use extension inputs. Price these
+   separately. Factor the affine twiddle and point into query and lane
+   contributions. Check every one of the 173 omitted symbols against the
+   independent Rust opening under the real transcript, then remove the
+   6,920 bytes of symbol advice. Another 346 bytes encode positions.
+2. **Decide the rest.** Use the same draws for the remaining tree folds,
+   final polynomial, ring switch, batch, wiring and SIMD checks. For each
+   equation, build a false claim with downstream commitments and challenges
+   regenerated. Flipping one byte usually only tests the transcript. Carry
+   the result through one funded decision with replay and rollback checks.
+   The Keccak suite still needs a Fiat–Shamir argument and the generated
+   wiring needs a compiler correspondence theorem.
+3. **Challenge the statement.** The first packet carries 136,056 bytes of
+   fibers and 100,848 bytes of siblings. Compare a direct check, a shared
+   authenticated bank transition with independent per-order paths, and a
+   smaller proof of the necessary account fact. Include certificate cost,
+   cold start, replacement and the last user alone. A membership proof
+   against a publisher-chosen root fails this comparison.
+4. **Prove what the marker means.** Link Clock, PDA creation, invoice
+   deposit, failure rollback and immutable code identity to the executable
+   marker. Keep validator-table succession and the signed LtHash difference
+   assumption separate. Neither faster hashing nor a correct program alone
+   establishes canonical state.
+
 ## 20:41 · After the first EVM bank decisions
 
 [The local gate](../solana-bank-gate.md) replaced the independent root
