@@ -60,6 +60,14 @@ impl Policy {
         Ok(Some((id, proof, era, message)))
     }
 
+    /// For the trusted completion service. Return the original authorization
+    /// and exact immutable draft. Only a digest challenge goes to the holder.
+    pub fn finish_binding(&self, dir: &Path, pin: Pin) -> Result<(Vec<u8>, Id)> {
+        let (_, approved) = self.original(dir)?;
+        let (draft, _, _, _) = self.draft(dir, pin)?.ok_or(WireError::Invalid("no prepared latch"))?;
+        Ok((approved, draft))
+    }
+
     /// Complete an interrupted signature with only the original pin and
     /// executor. A different clock cannot change an already chosen callback.
     pub fn resume<A: CallAuthenticator, F: FloorChecker>(
