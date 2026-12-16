@@ -1,9 +1,9 @@
-import { For, createUniqueId, type JSX } from "solid-js";
+import { For, Show, createUniqueId, type JSX } from "solid-js";
 import { CodeRef } from "./code-ref";
 
 type Matrix = { k: number; n: number; name: string };
 type RackProps = {
-  layer:number; matrix:number; progress:number; shapes:Matrix[];
+  layer:number; matrix:number; progress:number; shapes:Matrix[]; narrow:boolean;
   attention:(index:number)=>boolean;
   choose:(layer:number, matrix:number)=>void;
   model:()=>void; inspect:()=>void;
@@ -76,7 +76,7 @@ function Wheel(p:RackProps) {
             <circle cx="-3" cy="-3.5" r="1.3" fill="white" opacity=".73"/>
           </g>
           <text x={label[0]} y={label[1]!+4.5} text-anchor="middle" fill={active()?"var(--tangerine)":"currentColor"}
-            font-weight={active()?800:500} font-size="12.5">{two(i+1)}</text>
+            font-weight={active()?800:500} font-size="14">{two(i+1)}</text>
         </g>;
       }}</For>
       <circle cx="160" cy="165" r="71" fill="#011729" opacity=".3"/>
@@ -105,11 +105,17 @@ function SignalBoard(p:RackProps) {
     <circle r={sz} fill="#0c3048" stroke={metal} stroke-width="1.5"/>
     <text text-anchor="middle" y="4.5" font-size="13" font-weight="650">{txt}</text>
   </g>;
-  const cells=[{x:90,y:66},{x:349,y:66},{x:90,y:204},{x:349,y:204}];
-  const paths=[
+  const cells=()=>p.narrow
+    ? [66,200,324,454].map(y=>({x:46,y}))
+    : [{x:90,y:66},{x:349,y:66},{x:90,y:204},{x:349,y:204}];
+  const paths=()=>p.narrow ? [
+    "M114 14V66", "M114 130V200", "M114 264V324",
+    "M114 388V399Q114 404 106 404H77Q58 404 58 421T77 438H114V454",
+    "M114 518V566"
+  ] : [
     "M8 98H90", "M225 98H349", "M484 98H530C584 98 592 166 543 166H101C51 166 42 190 42 224Q42 236 54 236H90",
     "M225 236H258C282 236 281 216 302 216Q315 216 315 230V236H349", "M484 236H595"];
-  return <svg viewBox="0 0 608 302" class="lr-signal" role="group" aria-label="Four projections and two residual connections">
+  return <svg viewBox={p.narrow?"0 0 288 580":"0 0 608 302"} class="lr-signal" classList={{"lr-portrait":p.narrow}} role="group" aria-label="Four projections and two residual connections">
     <defs>
       <linearGradient id={id+"chip"} x2="0" y2="1">
         <stop stop-color="#264760"/><stop offset="1" stop-color="#10263a"/>
@@ -122,20 +128,44 @@ function SignalBoard(p:RackProps) {
         <circle cx="6" cy="6" r=".85" fill="#bedbe0" fill-opacity=".12"/>
       </pattern>
     </defs>
-    <rect width="608" height="302" fill={`url(#${id}holes)`}/>
-    <text x="17" y="23" font-size="12" fill={aqua}>HIDDEN STATE · 2,048</text>
-    <text x="593" y="23" font-size="12" text-anchor="end" fill={cream}>N = RMSNorm</text>
+    <rect width="100%" height="100%" fill={`url(#${id}holes)`}/>
     <g fill="none" stroke-linecap="round" stroke-linejoin="round">
-      <path stroke={metal} stroke-width="2.1" d="M18 98 C44 98 16 40 85 40 H484 C531 40 540 61 540 84 M52 189 H32 C0 189 4 284 48 284 H467 C543 284 540 264 540 250"/>
-      <path d="M536 78l4 6 4-6M536 255l4-6 4 6" stroke={metal}/>
-      <path d="M254 236C272 236 279 258 295 258 Q315 258 315 236" stroke={green} stroke-width="2.4"/>
-      <For each={paths}>{(path,i)=><>
+      <For each={paths()}>{(path,i)=><>
         <path d={path} stroke="#01192d" stroke-width="7" transform="translate(0 2)"/>
         <path d={path} stroke={i()<2?aqua:green} stroke-width="3.5"/>
         <path d={path} stroke="#fffff6" stroke-width="1" opacity=".7" transform="translate(0 -1)"/>
         <path d={path} pathLength="100" stroke={amber} stroke-width="5" stroke-dasharray="4 96"
           stroke-dashoffset={-p.progress*100} opacity={i()===p.matrix||i()===p.matrix+1?1:0}/>
       </>}</For>
+    </g>
+    <Show when={!p.narrow} fallback={<>
+      <g stroke={metal} stroke-width="2" fill="none" stroke-linecap="round">
+        <path d="M114 16H42Q20 16 20 38V259Q20 280 42 280H100M114 286H43Q20 286 20 309V516Q20 540 43 540H100"/>
+        <path d="M93 276l7 4-7 4M93 536l7 4-7 4"/>
+        <path d="M114 400H158Q176 400 176 418T158 436H114" stroke={green} stroke-width="3"/>
+        <path d="M108 561l6 7 6-7" stroke={cream}/>
+      </g>
+      {socket(114,39,"N")}{socket(114,280,"+")}{socket(114,305,"N",11)}
+      {socket(114,437,"×",11)}{socket(114,540,"+")}
+      <g font-size="13">
+        <text x="140" y="21" fill={aqua}>h · 2,048</text>
+        <text x="140" y="44">N = RMSNorm</text>
+        <circle cx="114" cy="165" r="23" fill="#081d2b" stroke={aqua} stroke-width="2"/>
+        <text x="114" y="170" fill={aqua} text-anchor="middle" font-weight="700">{gqa()?"GQA":"GDN"}</text>
+        <text x="148" y="170" fill={aqua}>{gqa()?"KV cache":"Local state"}</text>
+        <text x="140" y="285" fill={metal}>Residual</text>
+        <text x="71" y="424" font-size="13">SiLU</text>
+        <text x="189" y="423" fill={green}>SwiGLU</text>
+        <text x="140" y="545" fill={metal}>Residual</text>
+        <text x="140" y="567" fill={green}>h′ · 2,048</text>
+      </g>
+    </>}>
+    <text x="17" y="23" font-size="12" fill={aqua}>HIDDEN STATE · 2,048</text>
+    <text x="593" y="23" font-size="12" text-anchor="end" fill={cream}>N = RMSNorm</text>
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke={metal} stroke-width="2.1" d="M18 98 C44 98 16 40 85 40 H484 C531 40 540 61 540 84 M52 189 H32 C0 189 4 284 48 284 H467 C543 284 540 264 540 250"/>
+      <path d="M536 78l4 6 4-6M536 255l4-6 4 6" stroke={metal}/>
+      <path d="M254 236C272 236 279 258 295 258 Q315 258 315 236" stroke={green} stroke-width="2.4"/>
     </g>
     <For each={[[18,98],[52,189],[254,236]]}>{s=>
       <g transform={`translate(${s.join(" ")})`}>
@@ -154,17 +184,25 @@ function SignalBoard(p:RackProps) {
     <text x="281" y="209" font-size="12" text-anchor="middle">SiLU</text>
     <text x="289" y="276" font-size="12" text-anchor="middle">SwiGLU</text>
     <text x="578" y="219" font-size="14" text-anchor="middle">h′</text>
-    <For each={cells}>{(pos,i)=>{
+    </Show>
+    <For each={cells()}>{(pos,i)=>{
       const cur=()=>p.matrix===i(), m=()=>p.shapes[i()]!;
       return <g transform={`translate(${pos.x} ${pos.y})`} aria-pressed={cur()}
         {...selector("Inspect matrix "+(i()+1),()=>p.choose(p.layer,i()))}>
         <title>{m().name} · {fmt(m().k)} inputs × {fmt(m().n)} outputs</title>
+        <Show when={p.narrow}>
+          <g fill={cur()?amber:cream}>
+            <path d="M135 32h23" stroke={cur()?amber:cream} stroke-dasharray="2 2"/>
+            <text x="167" y="26" font-size="12">MATRIX</text>
+            <text x="167" y="47" font-size="19">{two(p.layer*4+i()+1)}</text>
+          </g>
+        </Show>
         <rect x="9" y="-8" width="115" height="80" fill={`url(#${id}legs)`}/>
         <rect y="3" width="135" height="64" rx="5" fill="#020d1c"/>
         <rect width="135" height="64" rx="5" stroke={cur()?amber:"#547490"} stroke-width={cur()?2:1} fill={`url(#${id}chip)`}/>
         <circle cx="12" cy="12" r="4" fill={cur()?amber:"#081a29"} stroke="#001324" classList={{"lr-glow":cur()}}/>
         <text x="70" y="27" font-size="14" text-anchor="middle" fill={cur()?amber:cream}>{m().name}</text>
-        <text x="68" y="48" font-size="12" text-anchor="middle" fill="#c4dce2">{m().k} × {m().n}</text>
+        <text x="68" y="48" font-size={p.narrow?"14":"12"} text-anchor="middle" fill="#c4dce2">{m().k} × {m().n}</text>
       </g>;
     }}</For>
   </svg>;
@@ -173,7 +211,7 @@ export function LayerRack(p:RackProps) {
   return <section class="lr" aria-label="Encrypted Bonsai inference and the PayWord close">
     <div class="lr-top">
       <button onClick={p.model}>Ternary Bonsai 2B ↗</button>
-      <span>Private prefill</span><b>→</b><span>24 layers</span><b>→</b><span>248,320 logits · local head</span>
+      <span class="lr-stages">Private prefill <b>→</b> 24 layers <span><b>→</b> 248,320 logits · local head</span></span>
       <svg class="im-art" width="97" height="24" aria-label="Model source"><CodeRef topic="compute" x={48} y={12}/></svg>
     </div>
     <div class="lr-modules">
