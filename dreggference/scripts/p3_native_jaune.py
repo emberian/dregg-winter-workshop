@@ -143,7 +143,13 @@ def bundle(
     width=8,
     delivery=False,
     salted=False,
+    chain_id=31337,
+    include_vault=False,
 ):
+    if chain_id != 31337 and not (
+        chain_id == 11155111 and salted and delivery and folded and not joint
+    ):
+        raise ValueError("only standalone S03 delivery is available on Sepolia")
     links = [int(a, 16) for a in [pool, *addresses]]
     if any(not 0 < a < 2**160 for a in links) or len(set(links)) != len(links):
         raise ValueError("invalid local deployment addresses")
@@ -221,6 +227,12 @@ def bundle(
                 "router": f"NativePayment.saltedDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩ {str(joint).lower()}",
             }
         )
+    if chain_id == 11155111:
+        programs["router"] = f"NativePayment.sepoliaDelivery ⟨{pool}, {air}, {pcs}, {vk}⟩"
+    if include_vault:
+        if joint or not salted:
+            raise ValueError("payment vault requires standalone S03 delivery")
+        programs["vault"] = "NativePayment.paymentVault"
     programs = compile_programs(names, programs)
     return [
         {"name": name, "init": "0x" + code.hex(), "runtime": "0x" + runtime.hex()}

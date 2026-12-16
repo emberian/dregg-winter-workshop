@@ -4,7 +4,8 @@ import Dreggference.Evm.CompileSound
 import Dsig.Tactics.StdAxioms
 
 /-!
-DirectP3Lab on local Osaka. The wallet proves the vault statement directly.
+DirectP3Lab on local Osaka and a separate direct S03 route for Sepolia.
+The wallet proves the vault statement directly.
 One static link per deployed vault, AIR, opening decision and payment key.
 The AIR reading carries no payment authority. Only the current vault call can
 use a completed verification. An RFQ authorization is consumable only as a
@@ -214,10 +215,10 @@ private def deliveryRoute (l : Links) (batch salted : Bool) :=
   if salted then ifThenElse (eIsZero (cd 484)) (cashOut l batch) (delivered l batch true)
   else delivered l batch false
 
-private def configuredFor (l : Links) (batch delivery salted : Bool) : EvmProg := {
+private def configuredFor (l : Links) (batch delivery salted : Bool) (chainId : Nat := 31337) : EvmProg := {
   fns := #[]
   main := seqList [
-    need (eEq eChainId (c 31337)), need (eIsZero eCallvalue),
+    need (eEq eChainId (c chainId)), need (eIsZero eCallvalue),
     selectorDispatch ([
       ("verifyReceipt(bytes32,bytes32,bytes)", callback l)] ++
       if delivery then
@@ -240,6 +241,41 @@ def configured (l : Links) (batch delivery : Bool) := configuredFor l batch deli
 
 -- Both direct and shared S03 spends bind the same delivery statement to the PCS.
 def saltedDelivery (l : Links) (batch : Bool := false) := configuredFor l batch true true
+
+-- Only the single-proof, salted, delivered profile is compiled for Sepolia.
+-- The local programs and the shared wiring book keep their Anvil guard.
+def sepoliaDelivery (l : Links) := configuredFor l false true true 11155111
+
+/-- Standalone ETH payments. Reuse the vault's original handler bodies and
+    internal call indices, but omit ERC20, escrow, refund and flash routes.
+    In particular the payment proof is the only writer of nullifiers. -/
+def paymentVault : EvmProg := {
+  fns := #[vFnInsertLeaf, { name := "unusedPull", body := .skip },
+           vFnTransferAssetOut, vFnVerifyProofCall,
+           { name := "unusedIntent", body := .skip }, vFnCommitRoot,
+           { name := "depositEth", body := vaultDepositEth }]
+  main := selectorDispatch ([
+    ("initialize(bytes32,address,address,bytes32,bytes32,uint64)", vaultInitialize),
+    ("depositEth(bytes32,bytes32,bytes24)", .callFn 6),
+    (ethAndCommit, .callFn 6),
+    ("commitRoot()", vaultCommitRoot),
+    ("spendPrivate((bytes32,bytes32,bytes32,bytes32[3],bytes32,uint128,address,bytes32),bytes)",
+      seqList [vRequireInitialized, need (eEq eCaller (eSload (c vSlotProofVerifier))),
+               check 196 0, vaultSpendPrivate])
+    ] ++ vaultViewRoutes.filter (fun route => [
+      "MAX_LEAVES()", "poolId()", "poolScope()", "proofVerifier()", "spineBridge()",
+      "spendVkDigest()", "coreceiptFillVkDigest()", "finalityGracePeriod()",
+      "nextLeafIndex()", "currentRoot()", "committedLeafCount()", "zeroHashes(uint256)",
+      "knownRoots(bytes32)", "rootTimestamp(bytes32)", "nullifiers(bytes32)",
+      "vaultLiability(bytes32)"].contains route.1)) (revertErr "InvalidConfig()")
+}
+
+theorem paymentVault_refines (code : ByteArray) (hc : paymentVault.compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) (paymentVault.eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms paymentVault_refines
 
 def linked (l : Links) (batch : Bool) := configured l batch false
 
@@ -277,4 +313,12 @@ theorem saltedDelivery_refines (l : Links) (batch : Bool) (code : ByteArray)
     ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((saltedDelivery l batch).eval ctx frame) :=
   evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
 #assert_std_axioms saltedDelivery_refines
+
+theorem sepoliaDelivery_refines (l : Links) (code : ByteArray)
+    (hc : (sepoliaDelivery l).compile = .ok code)
+    (ctx : Jaune.CallContext) (hCode : ctx.code = code) (frame : Jaune.Frame.State)
+    (hEmpty : frame.machine.stack = []) :
+    ExitObsEq (Jaune.Frame.run ⟨0,ctx,frame⟩) ((sepoliaDelivery l).eval ctx frame) :=
+  evmCompile_sound_jaune_exit _ code hc ctx hCode frame hEmpty
+#assert_std_axioms sepoliaDelivery_refines
 end Dreggference.Evm.NativePayment

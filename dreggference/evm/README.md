@@ -1,5 +1,71 @@
 # Vault liveness and proof costs
 
+## Deploying the ETH payment wallet
+
+The [payment contract](../lean/Dreggference/Evm/NativePayment.lean) accepts
+the browser's [salted S03 proof](../../docs/notes/p3-salted-delivery.md)
+at rate 8. The user deposits ETH with `depositEthAndCommit`. For a transfer,
+the wallet submits `spendDelivered` to the router and publishes the new
+root on the vault. A [full cash-out](../../docs/notes/p3-cash-out.md)
+uses an empty memo and needs no publication. This is experimental testnet
+software. The proof has no certified privacy tier. Deposits, withdrawals,
+gas payers and transfer timing are public.
+
+The payment vault uses the depth-16 vault handlers with a restricted
+selector table. Only the registered router can invoke the spend handler,
+which checks initialization, the ETH asset, the known root, both nullifiers,
+the transient proof authorization and the liability. ERC20 deposits,
+flash fills and cross-chain actions are absent. The general vault used in
+other experiments below has a larger interface.
+
+From the repository root, use Foundry with solc 0.8.30 available offline,
+the pinned Lean and Jaune toolchain and a fresh directory. The following
+commands run locally with Anvil's first public test address.
+
+```sh
+(cd dreggference/lean && LEAN_NUM_THREADS=1 lake build Dreggference.Evm.NativePayment)
+python3 -B dreggference/scripts/test_evm_payment.py
+work=$(mktemp -d)
+scripts/prepare-evm-payment plan --chain-id 31337 --nonce 0 \
+  --deployer 0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266 --output "$work"
+# With the browser wallet builds, Playwright and Chrome installed
+(cd dreggference/web && node scripts/ethereum-wallet-check.mjs "$work/plan.json")
+```
+
+For a Sepolia build use `--chain-id 11155111`, the real testnet deployer
+address and its pending nonce. The [planner](../scripts/evm_payment.py)
+creates *unsigned* transactions. It runs the exact constructor bytes on a
+new local Osaka Anvil, checks the chain guard and bytecode, exercises
+deposit publication, and checks refusal of a changed router, direct spend
+and repeated initialization. Every transaction is a zero-value CREATE.
+Addresses depend on the sender and nonces. Submit in the listed order
+and verify the preceding receipt before advancing. If resuming, check
+each mined address and runtime against the plan first. The gas limits
+include margins. Set fee caps separately.
+
+Eleven transactions install the linked verifier. The last installs a
+[bootstrap](script/PaymentBootstrap.sol) that checks all eleven code
+hashes, creates the vault, initializes it and checks its configuration
+in the same transaction. The bootstrap then becomes a three-byte reverting
+contract in the unused bridge slot. No separately callable initialization
+step is needed.
+
+After deployment, rebuild the plan and check the final creation transaction,
+all thirteen runtime hashes and the vault configuration at the receipt block.
+The reader rechecks that block's hash. Choose a sufficiently confirmed
+receipt for publication. The verification command itself does not wait for
+finality.
+
+```sh
+scripts/prepare-evm-payment verify "$work" --rpc "$RPC_URL" --tx-hash "$BOOTSTRAP_TX"
+```
+
+Serve the resulting `ethereum-deployment.json` under the site root and pin
+the exact file's SHA-256 digest, lowercase without `0x`, in
+`VITE_ETHEREUM_DEPLOYMENT_SHA256` at build time. The browser checks the
+manifest, spend key and contracts. Previous vault deployments with a
+different tree depth or key cannot supply this wallet's notes.
+
 ## Publishing a note
 
 For a wallet depositing one note, call `depositEthAndCommit` or
