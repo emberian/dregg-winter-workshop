@@ -10,7 +10,9 @@
 //! error and never causes earlier valid records to be discarded.
 //!
 //! The active segment is sealed after a bounded observed-slot span. Sealed segments are deleted
-//! only when their newest receipt is older than the full open-plus-court retention window. Reload
+//! only when their newest receipt is older than the full open-plus-court retention window.
+//! On restart, a segment at least half expired by frame bytes can be replaced with its
+//! surviving frames. The active file can also shrink to just a header after an idle spell. Reload
 //! collapses duplicates and evicts older entries before returning, so the caller's defense cache
 //! does not inherit an unbounded replay allocation.
 //! Every in-budget record stays reachable through [`DefenseJournal::find_by_y_root`]: the journal
@@ -458,7 +460,10 @@ struct Segment {
     sealed: bool,
     records: u64,
     max_issued_slot: Option<u64>,
-    max_observed_slot: u64,
+}
+
+fn receipt_expired(issued: u64, observed: u64) -> bool {
+    observed.saturating_sub(issued) > DEFENSE_RETENTION_SLOTS
 }
 
 impl Segment {
@@ -470,16 +475,11 @@ impl Segment {
             sealed,
             records: 0,
             max_issued_slot: None,
-            max_observed_slot: header.start_slot,
         }
     }
 
     fn expired_at(&self, observed_slot: u64) -> bool {
-        self.sealed
-            && self.max_issued_slot.is_some_and(|issued| {
-                issued.checked_add(DEFENSE_RETENTION_SLOTS)
-                    .is_some_and(|retained_through| retained_through < observed_slot)
-            })
+        self.sealed && self.max_issued_slot.is_some_and(|issued| receipt_expired(issued, observed_slot))
     }
 }
 
@@ -491,6 +491,7 @@ struct FrameLocation {
 
 struct FrameMeta {
     location: FrameLocation,
+    tag: [u8; TAG_BYTES],
     key: ([u8; 32], u64),
     issued_slot: u64,
     observed_slot: u64,
@@ -756,9 +757,9 @@ fn scan_segment(segment: &mut Segment) -> Result<Vec<FrameMeta>, String> {
         segment.max_issued_slot = Some(
             segment.max_issued_slot.map_or(scanned.issued_slot, |slot| slot.max(scanned.issued_slot)),
         );
-        segment.max_observed_slot = segment.max_observed_slot.max(scanned.observed_slot);
         frames.push(FrameMeta {
             location: FrameLocation { segment_id: segment.header.id, offset },
+            tag,
             key: scanned.key,
             issued_slot: scanned.issued_slot,
             observed_slot: scanned.observed_slot,
@@ -768,6 +769,78 @@ fn scan_segment(segment: &mut Segment) -> Result<Vec<FrameMeta>, String> {
         offset += frame_len as u64;
     }
     Ok(frames)
+}
+
+/// Copy only live frames, in their original order, without rebuilding resident trees.
+/// The caller holds the worker journal lock through scan, replacement and replay.
+/// Keep the v2 header verbatim because every frame tag commits to it.
+fn compact_on_reopen(
+    segment: &mut Segment,
+    frames: &mut Vec<FrameMeta>,
+    observed: u64,
+    create: impl FnOnce(&Path) -> std::io::Result<tempfile::NamedTempFile>,
+) -> Result<(), String> {
+    let live = |frame: &FrameMeta| !receipt_expired(frame.issued_slot, observed);
+    if frames.iter().all(live) {
+        return Ok(());
+    }
+    let path = segment.path.clone();
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let len = segment.file.metadata().map_err(|e| format!("stat defense segment: {e}"))?.len();
+    let ranges = || frames.iter().enumerate().filter(|(_, f)| live(f)).map(|(i, f)| {
+        let end = frames.get(i + 1).map_or(len, |next| next.location.offset);
+        (f.location.offset, end - f.location.offset)
+    });
+    let retained = ranges().map(|(_, bytes)| bytes).sum::<u64>();
+    // Bound rewrite amplification. Every rewritten frame byte frees at least one byte.
+    if retained > (len - SEGMENT_HEADER_BYTES as u64) / 2 {
+        return Ok(());
+    }
+    let stage_live = || -> std::io::Result<_> {
+        let mut stage = create(parent)?;
+        let target = stage.as_file_mut();
+        target.write_all(&segment.header.encode())?;
+        for (offset, bytes) in ranges() {
+            segment.file.seek(SeekFrom::Start(offset))?;
+            if std::io::copy(&mut (&mut segment.file).take(bytes), target)? != bytes {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        target.sync_all()?;
+        Ok(stage)
+    };
+    // Running out of scratch space must not prevent replay of the original.
+    // Never suppress source damage, readback mismatches or a post-rename error.
+    let before_publish = |e: std::io::Error| {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        if matches!(e.kind(), StorageFull | QuotaExceeded) {
+            eprintln!("defense compaction deferred for {}: {e}", path.display());
+            Ok(())
+        } else {
+            Err(format!("compact defense segment {}: {e}", path.display()))
+        }
+    };
+    let stage = match stage_live() {
+        Ok(stage) => stage,
+        Err(e) => return before_publish(e),
+    };
+
+    // A scan may repair a torn tail. Require exact, ordered tag equality as well,
+    // including the last live frame, before replacing the only published copy.
+    let mut replacement = open_segment(stage.path(), segment.sealed)?;
+    let scanned = scan_segment(&mut replacement)?;
+    if replacement.header != segment.header
+        || !scanned.iter().map(|f| f.tag).eq(frames.iter().filter(|f| live(f)).map(|f| f.tag))
+    {
+        return Err("compact defense readback differs from original live frames".into());
+    }
+    if let Err(e) = stage.persist(&path) {
+        return before_publish(e.error);
+    }
+    replacement.path = path;
+    *segment = replacement;
+    *frames = scanned;
+    sync_parent_directory(&segment.path)
 }
 
 fn read_segment_frame(
@@ -838,7 +911,6 @@ fn append_segment_record(
     segment.max_issued_slot = Some(
         segment.max_issued_slot.map_or(issued_slot, |slot| slot.max(issued_slot)),
     );
-    segment.max_observed_slot = segment.max_observed_slot.max(observed_slot);
     Ok(len_before)
 }
 
@@ -857,12 +929,15 @@ fn migrate_legacy(base: &Path, id: u64, observed_slot: u64) -> Result<(), String
         _ => {}
     }
     let mut segment = create_segment(&temporary, SegmentHeader { id, start_slot: observed_slot })?;
+    // V1 has no issue time. The policy-adjusted disposal watermark is not
+    // a receipt timestamp. Keep undated frames until independently dated.
+    let retained_from = u64::MAX;
     for offset in offsets {
         let (key, defenses) = legacy.read_frame_at(offset)?;
         append_segment_record(
             &mut segment,
             key,
-            observed_slot,
+            retained_from,
             observed_slot,
             &defenses,
             MAX_REPLAY_BYTES,
@@ -986,10 +1061,10 @@ impl DefenseJournal {
         let base_path = path.as_ref().to_path_buf();
         let (mut segments, current_id) = discover_segments(&base_path, observed_slot)?;
         let mut frames_by_segment = BTreeMap::new();
-        let mut observed_slot = observed_slot;
+        // Older v2 files recorded the serving clock or a receipt timestamp.
+        // They cannot advance the receiver's independently chosen disposal clock.
         for (id, segment) in &mut segments {
             let frames = scan_segment(segment)?;
-            observed_slot = observed_slot.max(segment.max_observed_slot);
             frames_by_segment.insert(*id, frames);
         }
 
@@ -1009,8 +1084,11 @@ impl DefenseJournal {
         }
 
         let mut frames = Vec::new();
-        for id in segments.keys() {
+        for (id, segment) in &mut segments {
             if let Some(mut segment_frames) = frames_by_segment.remove(id) {
+                compact_on_reopen(segment, &mut segment_frames, observed_slot, |dir| {
+                    tempfile::Builder::new().prefix(".defense-compact-").tempfile_in(dir)
+                })?;
                 frames.append(&mut segment_frames);
             }
         }
@@ -1059,7 +1137,7 @@ impl DefenseJournal {
         let expired: Vec<u64> = self
             .segments
             .iter()
-            .filter(|(_, segment)| segment.expired_at(self.observed_slot))
+            .filter(|(_, segment)| segment.expired_at(observed_slot))
             .map(|(id, _)| *id)
             .collect();
         for id in &expired {
@@ -1086,7 +1164,6 @@ impl DefenseJournal {
                 .and_then(|_| current.file.seek(SeekFrom::Start(0)).map(|_| ()))
                 .map_err(|e| format!("reset empty current defense segment: {e}"))?;
             current.header.start_slot = observed_slot;
-            current.max_observed_slot = observed_slot;
             current.file.write_all(&current.header.encode())
                 .and_then(|_| current.file.sync_all())
                 .map_err(|e| format!("rewrite empty current defense segment: {e}"))?;
@@ -1130,7 +1207,8 @@ impl DefenseJournal {
         observed_slot: u64,
         defenses: &[StreamWorkerDefense],
     ) -> Result<(), String> {
-        self.prune_expired(observed_slot)?;
+        let disposal_slot = observed_slot;
+        self.prune_expired(disposal_slot)?;
         let observed_slot = self.observed_slot;
         let current = self
             .segments
@@ -1138,7 +1216,7 @@ impl DefenseJournal {
             .ok_or_else(|| "current defense segment is missing".to_string())?;
         if observed_slot >= current.header.start_slot.saturating_add(DEFENSE_SEGMENT_SPAN_SLOTS) {
             self.seal_current(observed_slot)?;
-            self.prune_expired(observed_slot)?;
+            self.prune_expired(disposal_slot)?;
         }
         let current_id = self.current_id;
         let current = self
@@ -2086,6 +2164,144 @@ mod tests {
         drop(journal);
         let (journal, _) = DefenseJournal::open_at(&path, boundary + 1).unwrap();
         assert_eq!(journal.live_segment_count(), 1);
+    }
+
+    #[test]
+    fn undated_legacy_defense_survives_offline_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.defenses");
+        let old = test_defense(17, 1);
+        let root = old.y_tree.root();
+        let payload = encode_record(test_key(4, 2), &[old]).unwrap();
+        let len = (payload.len() as u32).to_le_bytes();
+        let tag = record_tag(&len, &payload);
+        std::fs::write(&path, [journal_header().as_slice(), &len, &payload, &tag].concat()).unwrap();
+        drop(DefenseJournal::open_at(&path, 0).unwrap());
+        let (mut journal, _) = DefenseJournal::open_at(&path, 1_000_000).unwrap();
+        let (key, kept) = journal.find_by_y_root(&root).unwrap().unwrap();
+        assert_eq!(key, test_key(4, 2));
+        assert_same_defense(&test_defense(17, 1), &kept[0]);
+    }
+
+    #[test]
+    #[ignore = "measures startup over an 8192-frame local journal"]
+    fn measure_defense_compaction() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.defenses");
+        let (mut journal, _) = DefenseJournal::open_at(&path, 100).unwrap();
+        for i in 0..8192 {
+            journal.append_at(test_key(1, i), 100 + i % 2, 101, &[test_defense(i, 2)]).unwrap();
+        }
+        drop(journal);
+        let boundary = 100 + DEFENSE_RETENTION_SLOTS;
+        for (slot, count) in [(boundary, 8192), (boundary + 1, 4096), (boundary + 1, 4096)] {
+            let start = std::time::Instant::now();
+            let (mut journal, _) =
+                DefenseJournal::open_at_with_budget(&path, slot, 1, MAX_REPLAY_BYTES).unwrap();
+            let elapsed = start.elapsed();
+            let bytes = std::fs::metadata(&path).unwrap().len();
+            assert_eq!(journal.by_y_root.len(), count);
+            let root = test_defense(1, 2).y_tree.root();
+            assert!(journal.find_by_y_root(&root).unwrap().is_some());
+            eprintln!("worker reopen: {count} roots, {bytes} bytes, {elapsed:?}");
+        }
+    }
+
+    #[test]
+    fn historical_clock_does_not_authorize_disposal_on_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.defenses");
+        let root = test_defense(3, 1).y_tree.root();
+        let (mut journal, _) = DefenseJournal::open_at(&path, 0).unwrap();
+        // Old files could record a serving observation ahead of finality.
+        let boundary = 10 + DEFENSE_RETENTION_SLOTS;
+        journal.append_at(test_key(1, 1), 10, boundary + 1, &[test_defense(3, 1)]).unwrap();
+        drop(journal);
+        for observed in [0, boundary] {
+            let (mut journal, _) = DefenseJournal::open_at(&path, observed).unwrap();
+            assert!(journal.find_by_y_root(&root).unwrap().is_some());
+        }
+        let (mut journal, _) = DefenseJournal::open_at(&path, boundary + 1).unwrap();
+        assert!(journal.find_by_y_root(&root).unwrap().is_none());
+    }
+
+    #[test]
+    fn compact_interleaved_sealed_frames_and_reindex_evicted_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.defenses");
+        let (mut journal, _) = DefenseJournal::open_at(&path, 100).unwrap();
+        // Signed issue times need not be in append order. The second live
+        // bundle deliberately shares a cache key with the first.
+        for (seed, issued) in [(3, 100), (5, 101), (7, 100), (9, 102)] {
+            journal.append_at(test_key(1, 10), issued, 103, &[test_defense(seed, 1)]).unwrap();
+        }
+        let active = 100 + DEFENSE_SEGMENT_SPAN_SLOTS;
+        journal.append_at(test_key(2, 20), active, active, &[test_defense(11, 1)]).unwrap();
+        drop(journal);
+        let sealed = sealed_segment_path(&path, 0);
+        let before = std::fs::read(&sealed).unwrap();
+        let width = (before.len() - SEGMENT_HEADER_BYTES) / 4;
+        let now = 101 + DEFENSE_RETENTION_SLOTS;
+        let (mut journal, recovered) =
+            DefenseJournal::open_at_with_budget(&path, now, 1, MAX_REPLAY_BYTES).unwrap();
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].0, test_key(2, 20));
+        assert_eq!(std::fs::read(&sealed).unwrap(), [
+            &before[..SEGMENT_HEADER_BYTES],
+            &before[SEGMENT_HEADER_BYTES + width..SEGMENT_HEADER_BYTES + 2 * width],
+            &before[SEGMENT_HEADER_BYTES + 3 * width..],
+        ].concat());
+        for seed in [3, 5, 7, 9] {
+            let expected = test_defense(seed, 1);
+            let found = journal.find_by_y_root(&expected.y_tree.root()).unwrap();
+            if seed == 5 || seed == 9 {
+                assert_same_defense(&expected, &found.unwrap().1[0]);
+            } else {
+                assert!(found.is_none());
+            }
+        }
+        drop(journal);
+        let (mut journal, _) = DefenseJournal::open_at(&path, now + 1).unwrap();
+        assert!(journal.find_by_y_root(&test_defense(5, 1).y_tree.root()).unwrap().is_none());
+        assert!(journal.find_by_y_root(&test_defense(9, 1).y_tree.root()).unwrap().is_some());
+        assert!(!receipt_expired(u64::MAX - 1, u64::MAX));
+        assert!(!receipt_expired(900, 1));
+    }
+
+    #[test]
+    fn failed_compact_readback_preserves_published_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("worker.defenses");
+        let (mut journal, _) = DefenseJournal::open_at(&path, 100).unwrap();
+        for issued in [100, 101] {
+            journal.append_at(test_key(1, issued), issued, issued, &[test_defense(issued, 1)]).unwrap();
+        }
+        drop(journal);
+        let original = std::fs::read(&path).unwrap();
+        let mut segment = open_segment(&path, false).unwrap();
+        let mut frames = scan_segment(&mut segment).unwrap();
+        let now = 101 + DEFENSE_RETENTION_SLOTS;
+        compact_on_reopen(&mut segment, &mut frames, now, |_| {
+            Err(std::io::ErrorKind::StorageFull.into())
+        }).unwrap();
+        assert_eq!(frames.len(), 2);
+        let (_, _, _, kept, _) = read_segment_frame(&mut segment, frames[1].location.offset).unwrap();
+        assert_same_defense(&test_defense(101, 1), &kept[0]);
+        // Simulate a disagreement between the scan and the staged last frame.
+        frames[1].tag[0] ^= 1;
+        let err = compact_on_reopen(&mut segment, &mut frames, now, |dir| {
+            tempfile::NamedTempFile::new_in(dir)
+        }).unwrap_err();
+        assert!(err.contains("readback"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        drop(segment);
+        let (mut journal, _) = DefenseJournal::open_at(&path, now).unwrap();
+        journal.append_at(test_key(3, 3), now, now, &[test_defense(13, 1)]).unwrap();
+        drop(journal);
+        let (_, records) = DefenseJournal::open_at(&path, now).unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].0, test_key(1, 101));
+        assert_eq!(records[1].0, test_key(3, 3));
     }
 
     #[test]

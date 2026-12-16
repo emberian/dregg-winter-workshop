@@ -17014,7 +17014,8 @@ pub(crate) mod tests {
     /// ends in `WorkerTimeoutY`.
     #[test]
     fn court_watcher_defends_dispute58_from_restarted_defense_journal() {
-        use crate::court_watcher::{defend_case, CaseDefenseSource, WorkerCase};
+        use crate::court_watcher::{defend_case, step_case, CaseDefenseSource, WorkerCase};
+        use crate::stream_dispute::DefenseStepOutcome;
         use crate::http_node::{WorkerEd448PersistentConfig, WorkerHttpServer, WorkerServerConfig};
         use crate::stream_dispute::{
             Dispute58CourtProcessor, DisputeTxError, DisputeTxExecutor, StreamModelCommitments,
@@ -17208,16 +17209,21 @@ pub(crate) mod tests {
         let case = WorkerCase::from_account(vm.pda, vm.proc.state()).unwrap();
         let source = server.case_defense_source();
         assert!(source.defense_for_case(vm.proc.state()).unwrap().is_some());
+        // Check OPEN_Y when it lands. The final verdict comes a full
+        // challenger round later, after the worker's original deadline.
+        let step = step_case(&mut vm, &program_id, &court_id, &case, &worker_kp, source.as_ref()).unwrap();
+        assert_eq!(step, DefenseStepOutcome::Progressed);
+        assert_eq!(vm.slot, 70_020);
+        assert!(vm.slot < case.deadline_slot);
+        let case = WorkerCase::from_account(vm.pda, vm.proc.state()).unwrap();
+        assert_eq!(case.status, Dispute58Status::WaitingSelectCase);
         let verdict =
             defend_case(&mut vm, &program_id, &court_id, &case, &worker_kp, source.as_ref()).unwrap();
         assert_eq!(verdict, Verdict::ExonerateWorker);
         let tomb = vm.proc.closed_tombstone().expect("the exonerated case is collected");
         assert_eq!(&tomb[..8], &DISPUTE58_CLOSED_MAGIC);
         assert_eq!(tomb[8], Dispute58Status::ExonerateWorker as u8);
-        assert!(
-            vm.slot < 70_020 + WORKER_ROUND_TIMEOUT_SLOTS,
-            "the worker moved inside its own round"
-        );
+        assert!(vm.slot > case.deadline_slot, "the silent challenger's round expired");
 
         // Fable #2: the batch receipt itself (`m_rows = packed_rows`, `Y` root over every packed
         // row) is what a bond-direct case names. The restarted worker answers it from the batch

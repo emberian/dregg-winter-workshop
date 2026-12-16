@@ -217,6 +217,24 @@ impl ChainSlotCache {
     }
 }
 
+/// Throttle disposal reads independently of serving. A successful observation
+/// belongs to one journal operation. Never replay it during the cooldown.
+#[derive(Default)]
+struct DefenseClock(Mutex<Option<Instant>>);
+
+impl DefenseClock {
+    fn observe(&self, rpc: Option<&RpcChainClient>, program: &Address) -> u64 {
+        let Some(rpc) = rpc else { return 0 };
+        let Ok(mut last) = self.0.try_lock() else { return 0 };
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return 0;
+        }
+        let slot = rpc.defense_retention_slot(program).unwrap_or(0);
+        *last = Some(Instant::now());
+        slot
+    }
+}
+
 fn receipt_slot_at(current: u64, min_slot: u64) -> Result<u64, String> {
     let oldest = current.saturating_sub(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
     let newest = current.saturating_add(MAX_RECEIPT_FUTURE_SKEW_SLOTS);
@@ -2297,6 +2315,7 @@ struct WorkerState {
     /// for every chain read.
     rpc_client: Option<RpcChainClient>,
     chain_slot_cache: ChainSlotCache,
+    defense_clock: DefenseClock,
     /// Serve pool opens that are not submitted on chain ([`WorkerHttpServer::set_offline_pool_open`]).
     #[cfg(any(test, feature = "fault-injection"))]
     offline_pool_open: AtomicBool,
@@ -3438,7 +3457,9 @@ impl WorkerState {
         // Read the clock before taking the journal lock. Recovery and
         // unrelated defense appends must not queue behind a slow RPC.
         if let Some(journal) = &self.defense_journal {
-            let observed_slot = self.chain_slot().unwrap_or(issued_slot);
+            // A missing refresh permits rotation but cannot authorize pruning.
+            // The receipt's issue time can come from an offline client's min_slot.
+            let observed_slot = self.defense_clock.observe(self.rpc_client.as_ref(), &self.program_id);
             journal
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -4218,14 +4239,10 @@ impl WorkerHttpServer {
             .map(RpcChainClient::new)
             .transpose()
             .map_err(|e| NodeError::Http(e.to_string()))?;
-        let defense_observed_slot = match (&defense_journal_path, &rpc_client) {
-            (Some(_), Some(rpc)) => rpc
-                .get_slot()
-                .map_err(|e| NodeError::Http(format!("read chain slot for defense retention: {e}")))?,
-            _ => 0,
-        };
+        let defense_clock = DefenseClock::default();
         let (defense_journal, recovered_defenses) = match defense_journal_path {
             Some(path) => {
+                let defense_observed_slot = defense_clock.observe(rpc_client.as_ref(), &cfg.program_id);
                 let (journal, records) = DefenseJournal::open_at(path, defense_observed_slot)
                     .map_err(NodeError::Http)?;
                 (Some(Mutex::new(journal)), records)
@@ -4329,6 +4346,7 @@ impl WorkerHttpServer {
             rpc_url: cfg.rpc_url,
             rpc_client,
             chain_slot_cache: ChainSlotCache::default(),
+            defense_clock,
             #[cfg(any(test, feature = "fault-injection"))]
             offline_pool_open: AtomicBool::new(false),
             #[cfg(any(test, feature = "fault-injection"))]
@@ -9720,6 +9738,61 @@ mod tests {
     }
 
     #[test]
+    fn defense_expiry_reads_finalized_independently_of_receipt_time() {
+        use dreggference_sdk::config_pda;
+        use dreggference_wire::protocol::ProtocolConfig;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let rpc = RpcChainClient::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let program = Address::new_unique();
+        let (address, bump) = config_pda(&program);
+        let server = thread::spawn(move || {
+            for (commitment, slot, window) in [
+                ("finalized", 89_960, 14_400), ("confirmed", 90_001, 14_400),
+                ("finalized", 150_000, 14_400), ("confirmed", 90_002, 14_400),
+                ("finalized", 90_000, 24_400), ("confirmed", 90_002, 24_400),
+                ("finalized", 90_000, 14_400), ("confirmed", 90_002, 24_400),
+                ("finalized", 90_000, 1_500), ("confirmed", 90_002, 1_500),
+                ("finalized", 90_000, 0),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let request = read_http_request_keepalive(&mut reader).unwrap().unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["method"], "getAccountInfo");
+                assert_eq!(body["params"][0], address.to_string());
+                assert_eq!(body["params"][1]["commitment"], commitment);
+                let config = ProtocolConfig {
+                    authority: [1; 32], dregg_mint: [2; 32], builder_treasury: [3; 32],
+                    col_dispute_program_id: [4; 32], treasury_bps: 100, slash_bps: 500,
+                    unbond_slots: 100_000, challenge_window_slots: if window == 0 { 14_400 } else { window },
+                    max_bond_cap: 100_000_000, min_operator_bond: 1_000_000,
+                    dregg_decimals: 8, bump,
+                };
+                let mut bytes = vec![0; ProtocolConfig::LEN];
+                config.pack(&mut bytes).unwrap();
+                let owner = if window == 0 { Address::new_unique() } else { program };
+                let reply = serde_json::json!({
+                    "jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},"value":{
+                        "owner":owner.to_string(),"lamports":1,"executable":false,
+                        "data":[BASE64.encode(bytes),"base64"]
+                    }}
+                }).to_string();
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}", reply.len()).unwrap();
+            }
+        });
+        let clock = DefenseClock::default();
+        assert_eq!(clock.observe(Some(&rpc), &program), 89_960);
+        assert_eq!(clock.observe(Some(&rpc), &program), 0);
+        // Fresh starts against an inconsistent slot, a longer window, an
+        // in-flight update, a shorter window and a wrong account owner.
+        for expected in [0, 80_000, 0, 90_000, 0] {
+            assert_eq!(DefenseClock::default().observe(Some(&rpc), &program), expected);
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
     fn receipt_slots_follow_the_worker_clock_and_reject_client_future_dating() {
         assert_eq!(receipt_slot_at(50_000, 49_990).unwrap(), 50_000);
         assert_eq!(receipt_slot_at(50_000, 50_010).unwrap(), 50_010);
@@ -10030,6 +10103,35 @@ mod tests {
                 .ok()
             })
             .expect("worker starts on its journals")
+    }
+
+    #[test]
+    fn offline_receipt_time_cannot_age_out_worker_evidence() {
+        let dir = tempfile::tempdir().unwrap();
+        let worker = Keypair::new();
+        let make = |value| {
+            let y = vec![value; 256];
+            StreamWorkerDefense {
+                m_rows: 1,
+                dim_k: 128,
+                dim_n: 256,
+                query_b: vec![1; 128],
+                ksk_rows: vec![vec![2; 16]],
+                y_tree: build_y58_tree(&y).unwrap(),
+                y_row_major: y,
+            }
+        };
+        let tab = [7; 32];
+        let expected = make(3).open_y_args(0, 139).unwrap();
+        {
+            let worker = journaled_test_server(dir.path(), &worker);
+            worker.state.cache_defenses(tab, 1, 10, vec![make(3)]).unwrap();
+            worker.state.cache_defenses(tab, 2, 90_000, vec![make(5)]).unwrap();
+        }
+        let restarted = journaled_test_server(dir.path(), &worker);
+        let old = restarted.packed_defenses(&tab, 1).unwrap();
+        assert_eq!(old[0].open_y_args(0, 139).unwrap(), expected);
+        assert!(restarted.packed_defenses(&tab, 2).is_some());
     }
 
     #[test]
