@@ -4,7 +4,7 @@
 //
 //   llama-dark-pouw-worker --model m.gguf [--host 127.0.0.1] [--port 0] [--port-file path] [--mode any|stream|zc|lpn]
 //                          [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--verify-gpu-twice]
-//                          [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
+//                          [--pool5-window operator-credit-file] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]
 //                          [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]
 //                          [--inject-fault-call n] [--once] [--verbose] [--dead-drop]
 //
@@ -2171,6 +2171,55 @@ std::string serve_packed_multi(client_conn & c, const bytes & payload, const wor
     return {};
 }
 
+// Optional, single-use local operator policy for the private_purchase example.
+// Only the operator may publish this file, after checking the live Pool5 leaf
+// and durably verifying the cumulative voucher. It is not a bank witness.
+// One KSK stages all masks. Limit online answers independently of that cost.
+struct pool5_decode_window {
+    std::string path;
+    digest leaf{};
+    uint64_t registered = 0, answered = 0;
+    bool staged = false;
+
+    bool read_credit(digest & channel, uint8_t & paid) const {
+        FILE * f = std::fopen(path.c_str(), "rb");
+        if (!f) return false;
+        const bool ok = std::fread(channel.data(), 1, channel.size(), f) == channel.size()
+            && std::fread(&paid, 1, 1, f) == 1 && paid <= 4 && std::fgetc(f) == EOF && !std::ferror(f);
+        std::fclose(f);
+        return ok;
+    }
+
+    bool admit(uint32_t type, const bytes & p) const {
+        if (type == MSG_HELLO) return !registered;
+        if (type == MSG_REGISTER_PACKED_GROUP)
+            return registered < 96 && p.size() >= 16 && read_u64_le(p.data()) == registered + 1
+                && read_u64_le(p.data() + 8) == registered;
+        if (type == MSG_STAGE_PACKED_KSK)
+            return registered == 96 && !staged && p.size() >= 61 && read_u32_le(p.data() + 53) == 1;
+        // Exactly one inline-authorized query per barrier, with no DRGTAB01
+        // fee or ticks. serve_packed_multi verifies the signature and roots.
+        constexpr size_t sub = DPW_MULTI_HEADER_BYTES_CONST + 4;
+        if (!staged || answered >= 96 || type != MSG_QUERY_PACKED_MULTI ||
+            p.size() < sub + 20 + QAUTH_WIRE_BYTES || p[0] != 0 || p[1] != 1 ||
+            read_u64_le(p.data() + 4) != 0) return false;
+        const uint8_t * q = p.data() + sub;
+        const uint8_t * auth = q + 20;
+        digest channel{};
+        uint8_t paid = 0;
+        return (q[19] & DPW_PACKED_QFLAG_INLINE_QAUTH_CONST) && read_u64_le(q + 8) == answered + 1
+            && read_u64_le(auth + 32) == answered + 1 && read_u64_le(auth + 112) == 0
+            && std::equal(leaf.begin(), leaf.end(), auth) && read_credit(channel, paid)
+            && channel == leaf && paid == answered / 24;
+    }
+
+    void accepted(uint32_t type) {
+        if (type == MSG_REGISTER_PACKED_GROUP) ++registered;
+        if (type == MSG_STAGE_PACKED_KSK) staged = true;
+        if (type == MSG_QUERY_PACKED_MULTI) ++answered;
+    }
+};
+
 bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
                          const worker_identity & id, y_ring_buffer & y_ring,
                          std::atomic<uint64_t> & seq_counter, tab_verifier_store & tab_store,
@@ -2479,7 +2528,7 @@ bool handle_client_frame(client_conn & c, uint32_t type, const bytes & payload,
     fprintf(stderr, "usage: llama-dark-pouw-worker --model m.gguf [--host h] [--port p] [--port-file f] [--mode any|stream|zc|lpn]\n"
                     "       [--key-file path] [--manifest-root hex64] [--model-id n] [--y-ring-size n] [--y-ring-mb n] [--verify-gpu-twice]\n"
                     "       [--tab-verifier tab64:aid64:chain64:root64:max_ticks:unit_price[:max_step_ticks]] [--tab-attestor-pubkey hex114]\n"
-                    "       [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
+                    "       [--pool5-window operator-credit-file] [--no-prestage] [--no-gpu] [--no-gpu-pack] [--pack-batch-rows n] [--weight-cache-mb n] [--threads n]\n"
                     "       [--packed-cache-mb n] [--max-frame-mb n] [--max-fused-mb n] [--io-timeout-ms n] [--handshake-timeout-ms n] [--max-clients n]\n"
                     "       [--inject-fault-call n] [--zc-expand-mb n] [--once] [--verbose] [--dead-drop] [--min-query-fee n]\n"
                     "       [--max-packed-groups n] [--packed-mask-mb n] [--packed-mask-total-mb n] [--prestage-credit-per-query n]\n");
@@ -2492,6 +2541,7 @@ int main(int argc, char ** argv) {
     std::string model, host = "127.0.0.1", port = "0", port_file, key_file, manifest_root_hex;
     std::vector<std::string> tab_verifier_specs, tab_attestor_hexes;
     miner_options opt;
+    pool5_decode_window window;
     bool use_gpu = true, once = false, drop = false;
     uint64_t model_id = 1;
     uint64_t max_frame_mb = 256;
@@ -2508,6 +2558,7 @@ int main(int argc, char ** argv) {
             return argv[++i];
         };
         if (a == "--model") model = value();
+        else if (a == "--pool5-window") window.path = value();
         else if (a == "--host") host = value();
         else if (a == "--port") port = value();
         else if (a == "--port-file") port_file = value();
@@ -2578,6 +2629,14 @@ int main(int argc, char ** argv) {
         else usage();
     }
     if ((model.empty() && !drop) || (opt.mode != "any" && opt.mode != "stream" && opt.mode != "zc" && opt.mode != "lpn")) usage();
+
+    if (!window.path.empty()) {
+        uint8_t paid = 0;
+        if (host != "127.0.0.1" || opt.mode != "stream" || !window.read_credit(window.leaf, paid)
+            || paid || window.leaf == digest{}) usage();
+        max_clients = 1;
+        once = true;
+    }
 
     std::signal(SIGPIPE, SIG_IGN);
     std::signal(SIGINT, handle_stop_signal);
@@ -2793,7 +2852,10 @@ int main(int argc, char ** argv) {
                     c.in_bytes += payload.size();
                     uint32_t rt = 0;
                     bytes reply;
-                    if (handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
+                    const bool refused = !window.path.empty() && !window.admit(type, payload);
+                    if (refused) write_error_reply("Pool5 window refused: check voucher and projection order", rt, reply);
+                    if (refused || handle_client_frame(c, type, payload, *id, *opt.y_ring, *opt.seq_counter, tab_store, opt, model_id, rt, reply)) {
+                        if (!window.path.empty() && rt == MSG_OK) window.accepted(type);
                         c.out_bytes += reply.size();
                         c.enqueue_frame(rt, reply);
                         if (!c.flush_tx()) {
