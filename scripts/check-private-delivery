@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Check buyer handoff on a local registered-model full purchase and interrupted control.
+
+Run with the private_purchase environment in docs/notes/compute-log.md.
+Pass the path to private_purchase. All purchase directories are temporary.
+Only the result file and a separately captured digest reach the fresh verifier.
+"""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+def require(condition, reason):
+    if not condition:
+        raise SystemExit(reason)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("purchase", type=Path)
+    parser.add_argument("--expect", help="also verify actual execution via check-compute-backends")
+    args = parser.parse_args()
+    env = dict(os.environ)
+    for name in ("PRIVATE_BUYER", "DREGG_BONSAI_2B_GGUF", "DPW_LIVE_WORKER_BIN", "PRIVATE_SKETCH_DIR"):
+        env[name] = str(Path(env[name]).resolve(strict=True))
+    env.pop("DREGG_EXIT_PIN", None)
+    if args.expect:
+        env["AUDIT_PROJECTIONS"] = "1"
+    verifier_env = {key: env[key] for key in ("DREGG_BONSAI_2B_GGUF", "RAYON_NUM_THREADS") if key in env}
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for mode in ("cut", "full"):
+            job = root / mode
+            job.mkdir()
+            run = subprocess.run([args.purchase.resolve(), mode], cwd=job, env=env, capture_output=True)
+            require(run.returncode == 0, f"{mode} purchase failed")
+            pins = list(job.glob("buyer-*/result.pin"))
+            records = list(job.glob("buyer-*/result.bin"))
+            if mode == "cut":
+                require(not records and not pins and b"worker=4 buyer=136" in run.stderr,
+                        "interrupted purchase must settle the prefix without publishing a result")
+                print("Cut after 53 projections, four units settled, no result published", flush=True)
+                continue
+            require(len(records) == len(pins) == 1 and b"worker=8 buyer=132" in run.stderr,
+                    "missing or ambiguous full delivery")
+            if args.expect:
+                log = job / "private.log"
+                log.write_bytes(run.stderr)
+                checker = Path(__file__).resolve().with_name("check-compute-backends")
+                subprocess.run([checker, "--expect", args.expect, "--negative-controls", log], check=True)
+            record = records[0].read_bytes()
+            pin = pins[0].read_bytes()
+            require(len(record) == 144 and hashlib.sha256(record).digest() == pin, "wrong result pin")
+
+        fresh = root / "fresh"
+        fresh.mkdir()
+
+        def replay(data, expected, ok=False):
+            (fresh / "answer").write_bytes(data)
+            (fresh / "pin").write_bytes(expected)
+            run = subprocess.run([env["PRIVATE_BUYER"], "verify", "answer", "pin"],
+                                 cwd=fresh, env=verifier_env, capture_output=True)
+            if ok:
+                require(run.returncode == 0 and b"[11751, 13]" in run.stdout, "cold replay failed")
+                print(run.stdout.decode().strip(), flush=True)
+            else:
+                require(run.returncode != 0 and not run.stdout and b"Error:" in run.stderr,
+                        "altered delivery accepted or leaked an answer")
+
+        replay(record, pin, True)
+        replay(record[:-1], pin)
+        replay(record + b"x", pin)
+        replay(record[:8] + bytes([record[8] ^ 1]) + record[9:], pin)
+        # Changing both bytes and digest must still fail independent numerical replay.
+        for offset in (40, 72, 104, 136, 140):
+            changed = bytearray(record)
+            changed[offset] ^= 1
+            replay(changed, hashlib.sha256(changed).digest())
+        print("Rejected malformed length, relabelled lease and recomputed pins on altered request, plan, tip and tokens")
+
+
+if __name__ == "__main__":
+    main()
