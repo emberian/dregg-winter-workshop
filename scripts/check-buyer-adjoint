@@ -22,17 +22,21 @@ def bridge(mode):
     # Only called by this test with --audit-gate (one complete record).
     source, sink = sys.stdin.buffer, sys.stdout.buffer
     with subprocess.Popen([os.environ["LOCAL_ADJOINT_TEST_HELPER"]],
-                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as child:
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          pass_fds=(int(os.environ["DPW_LOCAL_WEIGHT_FD"]),)) as child:
         hello = child.stdout.read(8)
-        require(hello == b"DRGADJ01", "helper startup")
-        sink.write(hello)
+        require(hello == b"DRGADJ02", "helper startup")
+        sink.write(b"DRGADJ01" if mode == "legacy" else hello)
         sink.flush()
+        if mode == "legacy":
+            child.stdin.close()
+            return
         header = source.read(32)
         magic, _, k, n = struct.unpack("<8sQQQ", header)
         require(magic == hello and (k, n) == (2048, 12288), "gate geometry")
         # Forward a fixed-size record, never retaining the GGUF or probe buffer.
         child.stdin.write(header)
-        left = 32 + k*n + n*16
+        left = 32 + n*16
         while left:
             chunk = source.read(min(left, 65536))
             require(chunk, "short input")
@@ -65,10 +69,20 @@ def main():
             "VK_DRIVER_FILES", "XDG_RUNTIME_DIR", "PATH", "HOME", "LD_LIBRARY_PATH")
            if key in os.environ}
     env["LOCAL_ADJOINT_TEST_HELPER"] = str(args.helper.resolve(strict=True))
+    # A missing, truncated or shrinkable backing must be refused before
+    # the helper emits its greeting or receives private buyer material.
+    with tempfile.TemporaryFile() as fd:
+        sizes = [0, 1 << 26] if sys.platform.startswith("linux") else [0]
+        for size in sizes:
+            fd.truncate(size)
+            result = subprocess.run([env["LOCAL_ADJOINT_TEST_HELPER"]],
+                                    env={**env, "DPW_LOCAL_WEIGHT_FD": str(fd.fileno())},
+                                    pass_fds=(fd.fileno(),), input=b"", capture_output=True, timeout=10)
+            require(result.returncode == 1 and not result.stdout, "invalid shared weight region accepted")
     with tempfile.TemporaryDirectory() as tmp:
         cache = Path(tmp)
         env["PRIVATE_SKETCH_DIR"] = tmp
-        for mode, expected in [("alter", b"Weight"), ("late", b"local helper failed"),
+        for mode, expected in [("legacy", b"unexpected helper"), ("alter", b"Weight"), ("late", b"local helper failed"),
                                ("trailing", b"trailing local adjoint data"), ("good", b"audit=true")]:
             env["LOCAL_ADJOINT_TEST_MODE"] = mode
             p = subprocess.run([os.environ["PRIVATE_BUYER"], "prepare-vulkan",
@@ -76,6 +90,9 @@ def main():
                                env=env, capture_output=True, timeout=120)
             ok = mode == "good"
             require((p.returncode == 0) == ok and expected in p.stderr, f"unexpected {mode} result")
+            if ok:
+                require(b"pipe_bytes=3539040 shared_weight_bytes=25165824 " in p.stderr,
+                        "unexpected gate traffic")
             require((cache / "packed").exists() == ok and (cache / "registration-2").exists() == ok,
                     f"unexpected publication after {mode}")
             print(f"{mode}: {'published checked record' if ok else 'refused before publication'}", flush=True)
