@@ -1,11 +1,11 @@
 # Preparing encrypted Bonsai before the first purchase
 
-15 December 2026 · compute · private workshop hosts only
+15 December 2026 · compute · private workshop hosts only · DRGADJ02
 
 | Host | Prior CPU setup | Local GPU setup | First registration after GPU setup |
 |---|---:|---:|---:|
-| persvati, Radeon 890M | 249.31 s | 24.82–30.15 s | 1.61–1.72 s |
-| hbox, RX 6750 XT | 367.84 s | 26.18 s | 2.50 s |
+| persvati, Radeon 890M | 249.31 s | 19.07 s | 1.62 s |
+| hbox, RX 6750 XT | 367.84 s | 13.97 s | 2.03 s |
 
 Fresh directories on the registered 429183456-byte Ternary Bonsai 2B,
 R1 Everyday80, two logical CPUs per job, optimized C++ and dev Rust.
@@ -34,10 +34,16 @@ Horner recurrence as the server. Instead of multiplying digit spectra
 by the session key, it multiplies by the corresponding rotated probe
 coefficients. Each invocation accumulates its own transposed key slots.
 Rust adds both signs and all blocks modulo the original field, applies
-the transpose transform and constructs the original sketch. The 1.538 GB
-of traffic counted by the buyer goes through **local pipes**, not over the
-service link. The reader decodes one matrix ahead. The bounded channel
-prevents a second copy of the entire expanded model.
+the transpose transform and constructs the original sketch. The buyer
+borrows the pinned GGUF columns directly. The reader decodes one matrix
+ahead, while CPU weight hashing and probe scans overlap the device.
+
+Rebuild **both** binaries together. DRGADJ02 passes 1371537408 public
+weight bytes through a reusable anonymous 64 MiB mapping (sealed size
+on Linux). The child maps it read-only. The parent waits for each
+response before overwriting it. The two private pipes carry 166339584 B
+plus the greeting, down 89% from DRGADJ01. This removes a receiving copy.
+It does not eliminate the parent write or reduce online network traffic.
 
 The default compares one complete matrix to independent CPU preparation.
 It prefers a single-block matrix and uses the last one if all are wider.
@@ -75,7 +81,43 @@ the absolute helper path. Optional `--audit` checks every matrix.
 in a separate directory. A missing device or failed check aborts. Omit
 the setup option to reuse an existing cache or the original CPU path.
 
-## Integrated observations
+## Current measurements
+
+* Persvati `v2-purchase.log` took 36.40 s from an empty directory through
+  independent buyer replay and browser report acceptance, previously
+  46.01 s. Peak process RSS 2339316 KiB. Hbox `adj/v2.log` took 29.46 s
+  through cold withdrawal and recovery, previously 43.40 s. Peak process
+  RSS 2351940 KiB. The 261666 B claim and 263312 B spend took the local
+  vault from 250 to 242. The table excludes the model load. These runs
+  had all 96 registration memo hits, bit-identical outputs, continuation
+  11751 → 13 and four payments totalling eight quote units.
+* The 96-matrix CPU differential on persvati took 16.919 s before and
+  3.914 s after vectorization. All 1371537408 integer bytes, scales,
+  norms, RMS and column roots matched. The loaded-model builder's
+  authenticated provenance, layer parameters, public masks and scale
+  bytes matched the original CPU cache. All 96 private record digests
+  differed as expected with fresh randomness.
+* The [receipt measurements](compute-receipts.md) explain the saved
+  first-key commitment and the directory sync before a duplicate ACK.
+  The integrated interruption run finished with 48 + 48 paid projections.
+  A signed fault at 54 earned only four quote units. One record was
+  refreshed in 1.52 s and the next purchase retained 95 registration
+  hits. Review concerns about missing memos were tested: these entries
+  are hints. The buyer still registers the weights and performs full
+  validation on a miss. Neither an invalid sketch nor a failed helper
+  permits service. Legacy, modified, late-failing and trailing helper
+  replies were refused. 39 focused Rust tests passed, six ignored.
+* On the RX 6750 XT set `DPW_WINDOW_BLOCKS=12` for the fastest observed
+  warm resident trial. At 8 / 12 / 16 / 24 blocks the two warm decode
+  ranges were 3.38 / 3.03–3.04 / 3.06–3.08 / 3.17–3.21 s. The 24-block
+  limit was a private experiment. The shipped cap remains 16 and default
+  8 for the lower scratch budget. At 12, a complete warm purchase took
+  8.51–8.54 s. All four series passed backend checks on 288 responses
+  each, plus nine refusal controls. The [13 shader experiments](compute-horner.md)
+  did not beat the persvati control range reliably. Keep the original
+  modular arithmetic.
+
+## Earlier DRGADJ01 observations
 
 * On hbox the pipeline run (adj/pipeline.log) took 43.40 s from an
   empty cache through a paid purchase, private answer replay, claim and
@@ -118,7 +160,6 @@ same prepared cache. The confirmed purchase still settled 8 / 132.
 Implementation commits 76ab4b9bd (Vulkan) and 2f6af2e87 (buyer). The
 helper and worker built from the CMake targets with a warm GGML library.
 A persvati run with the old, non-atomic controller was excluded from the
-browser result above, not from setup timing. The next measurable costs
-are CPU tensor conversion, court commitments and copying expanded integer
-weights to the helper. Moving this code into the trusted buyer process
-could remove copies but would also change crash isolation.
+browser result above, not from setup timing. The new buyer keeps the helper process isolated.
+See 5e8bffd1b, 8890ceac8, 576f538dc, 33932d61c and f28bdd2a7 for the
+subsequent CPU, transport, receipt, durability and integration changes.

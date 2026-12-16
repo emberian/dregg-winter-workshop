@@ -4,7 +4,7 @@
 
 For a first paid run, see [buyer-local Vulkan preparation](compute-adjoint.md)
 and [the full purchase and exit checks](compute-hbox.md). Fresh 96-matrix
-setup now takes 25–30 seconds on the tested buyer GPUs. The original
+setup now takes 14–19 seconds on the tested buyer GPUs. The original
 CPU timings below remain useful when the buyer lacks a trusted device.
 
 [private_step](../../dreggference/crates/dreggference-node/examples/private_step.rs)
