@@ -106,16 +106,21 @@ function FanOut(p:{lane:number; neg:boolean; slot:number; select:(j:number)=>voi
 
 // One pair of contributions per block to the same output coordinate.
 function Reduction(p:{blocks:number; index:number}) {
-  return <svg viewBox="0 0 240 72" aria-hidden="true">
+  // The browser accepts up to 16 blocks. Route the ninth pair and beyond
+  // into the same sum from below so the individual signs stay readable.
+  return <svg viewBox={p.blocks>8?"0 -5 240 120":"0 -5 240 77"} aria-hidden="true">
     <For each={range(p.blocks)}>{b=>{
-      const x = () => 120+(b-(p.blocks-1)/2)*40;
+      const count = () => b<8 ? Math.min(p.blocks,8) : p.blocks-8;
+      const x = () => 120+(b%8-(count()-1)/2)*Math.min(40,240/count());
       return <g>
-        <path d={`M${x()-8} 19Q${x()-8} 29 ${x()} 29Q${x()+8} 29 ${x()+8} 19M${x()} 29C${x()} 44 120 34 120 48`}
-          stroke="#ffe3a0" fill="none" stroke-width="1.6"/>
-        <circle cx={x()-8} cy="19" r="3" fill="#ffcd70"/>
-        <circle cx={x()+8} cy="19" r="3" fill="#84ffce"/>
-        <text x={x()-8} y="12" fill="#ffcd70" text-anchor="middle">+</text>
-        <text x={x()+8} y="12" fill="#84ffce" text-anchor="middle">−</text>
+        <g transform={b<8?undefined:"translate(0 110) scale(1 -1)"}>
+          <path d={`M${x()-8} 19Q${x()-8} 29 ${x()} 29Q${x()+8} 29 ${x()+8} 19M${x()} 29C${x()} 44 120 34 120 48`}
+            stroke="#ffe3a0" fill="none" stroke-width="1.6"/>
+          <circle cx={x()-8} cy="19" r="3" fill="#ffcd70"/>
+          <circle cx={x()+8} cy="19" r="3" fill="#84ffce"/>
+        </g>
+        <text x={x()-8} y={b<8?12:109} fill="#ffcd70" text-anchor="middle">+</text>
+        <text x={x()+8} y={b<8?12:109} fill="#84ffce" text-anchor="middle">−</text>
       </g>;
     }}</For>
     <path d="M134 55H157" stroke="#f7d391" stroke-width="2"/>
