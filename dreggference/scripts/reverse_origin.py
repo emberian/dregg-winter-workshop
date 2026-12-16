@@ -127,6 +127,9 @@ class Origin:
             path.with_suffix("").with_suffix(".bin").read_bytes())
         return raw(r["contractAddress"])
 
+    def order_entropy(self):
+        return token_bytes(32), token_bytes(32)
+
     def prepare(self, target_scope, invoice_pin, commitment, lamports, expiry, program, genesis, pda_fn):
         assert all(len(x) == 32 for x in (target_scope, invoice_pin, commitment, program, genesis))
         assert 0 < lamports < 2**64 and expiry > 100
@@ -135,7 +138,7 @@ class Origin:
         if not hasattr(self, "wrapper") or start > self.timestamp():
             self.rpc("anvil_setTime", start * 1000)
         bus = self.digest(program + genesis + target_scope) + invoice_pin[:16]
-        nf, nonce = token_bytes(32), token_bytes(32)
+        nf, nonce = self.order_entropy()
         sell = self.principal.to_bytes(16, "big")
         buy = lamports.to_bytes(16, "big")
         prefix = self.scope + target_scope + nf + bytes(32)
@@ -245,6 +248,11 @@ class Origin:
     def collect(self):
         return self.sig(f"collect({TERMS})") + self.abi
 
+    def publish_checkpoint(self, checkpoint, publish):
+        """Direct RPC control. The proof-gated runner installs a contract as authority."""
+        self.send("publish", self.signer, publish, self.wrapper)
+        self.reject("duplicate checkpoint", self.signer, publish, self.wrapper)
+
     def finish(self, checkpoint, others=(), *, split_refund=False, before_collect=None):
         """Publish only the trusted bank read. Anyone can relay its opening."""
         if len(checkpoint) != 197 or checkpoint[:136] != self.account + b"JSP2REV1" + self.id:
@@ -272,8 +280,7 @@ class Origin:
         # following second (explicit expiry). Publish only after that.
         if self.timestamp() <= max(when, self.expiry):
             self.rpc("evm_setNextBlockTimestamp", max(when, self.expiry) + 1)
-        self.send("publish", self.signer, publish, self.wrapper)
-        self.reject("duplicate checkpoint", self.signer, publish, self.wrapper)
+        self.publish_checkpoint(checkpoint, publish)
         assert self.view(self.wrapper, "bank(bytes32)", root) == word(1)
         if not filled and self.timestamp() < self.expiry + self.grace:
             self.rpc("evm_setNextBlockTimestamp", self.expiry + self.grace)
