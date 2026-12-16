@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Run from a private directory with the original readout capture and p.i32.
+# Supply the same ABI-matched node, deps and blake paths as graph_trace.rs.
+set -euo pipefail
+umask 077
+ulimit -c 0
+src=$(cd "$(dirname "$0")" && pwd)
+export SWARM_MEM_MAX=14G RAYON_NUM_THREADS=3
+head_job() { swarm-build taskset -c "${ANCHOR_CPUS:-10-12}" "$@"; }
+head_job rustc +1.99.1 --edition=2021 -O -C target-cpu=native -C strip=debuginfo -C overflow-checks=yes -L dependency="$deps" --extern dreggference_node="$node" --extern blake3="$blake" "$src/head_anchor.rs" -o head_anchor
+echo "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431  $model" | head_job sha256sum --check --status -
+head_job ./head_anchor "$model" "$capture" "$coarse"

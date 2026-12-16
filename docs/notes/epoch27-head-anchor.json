@@ -1,0 +1,25 @@
+{
+  "method": "Trusted local model enrollment and 72 fixed head inputs. Canonical binary Merkle openings. Linux, Ryzen, cores 10\u201312. Four repeated in-process verifier runs on the same honest batch.",
+  "model": "e0fc5f3d47b9c926d52677d303b19df356a2376614b3e1cb9973865fc04ca431",
+  "root": "0a4fd8a4e236c30908d114a6a255ae93c26787ca59cfced41026cedd2362e31e",
+  "decisions": 72,
+  "row_references": 29,
+  "distinct_openings": 24,
+  "sibling_hashes": 217,
+  "separate_proof_bytes": 47444,
+  "joint_proof_bytes": 33924,
+  "score_bytes": 71516160,
+  "retained_setup_bytes": 3082304,
+  "setup_s": 3.93248,
+  "issue_s": 3e-05,
+  "verify_ms": [
+    48.314346,
+    48.443008000000006,
+    49.347043,
+    47.921755000000005
+  ],
+  "wrong_modes_rejected": 144,
+  "same_score_edit_rejected": true,
+  "capture_sha256": "2b0b738282044c501b6a5e9cc6c307af765678e4c5c859724471cf29c594aafb",
+  "coarse_sha256": "d06fa5eef8ac8753cdda79092973b1f083adaf01a73489cf9f2e40dd1e478022"
+}
