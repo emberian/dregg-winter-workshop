@@ -98,6 +98,7 @@ fn run_worker(path: &str) {
         }
         output.flush().unwrap();
     }
+    assert_eq!(count, 256 * (5 + 1) + 1);
     eprintln!("worker calls={count} scan+add={elapsed:.4}");
 }
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
@@ -274,7 +275,7 @@ fn main() {
         assert!(
             input_count[id] * EPOCH_ROWS
                 + input_count[1 - id]
-                + 17408
+                + records[255].layer.k
                 + cfg.num_ksk_polys() * cfg.n
                 <= 1 << 24
         );
