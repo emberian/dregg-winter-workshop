@@ -1,0 +1,146 @@
+mod gate;
+mod plan;
+mod proof;
+use serde_json::Value;
+use std::{env, fs, time::Instant};
+fn bytes(v: &Value) -> Vec<u8> {
+    hex::decode(v.as_str().unwrap()).unwrap()
+}
+fn native(images: &[(bool, Vec<u8>)], mut raw: Vec<u8>) -> Vec<u8> {
+    for (neg, data) in images {
+        let mut xof = [0u8; 2048];
+        blake3::Hasher::new()
+            .update(data)
+            .finalize_xof()
+            .fill(&mut xof);
+        for (a, b) in raw.chunks_exact_mut(2).zip(xof.chunks_exact(2)) {
+            let x = u16::from_le_bytes((&*a).try_into().unwrap());
+            let y = u16::from_le_bytes(b.try_into().unwrap());
+            a.copy_from_slice(
+                &if *neg {
+                    x.wrapping_sub(y)
+                } else {
+                    x.wrapping_add(y)
+                }
+                .to_le_bytes(),
+            );
+        }
+    }
+    raw
+}
+// Differential only. Recompute the entire last signed block under the
+// false input. Thus the compression rows AND public output pins are true.
+// Only the counter constant or CV link should fail.
+fn wrong_last(data: &[u8], parent: &[u8], child: &mut [u8], fault: &str) {
+    use panzk_xorand::blake3::{blake3_hash_trace, compress_words};
+    let mut root = blake3_hash_trace(data).0.pop().unwrap();
+    if fault == "splice" {
+        root.cv[0] ^= 1;
+    }
+    let counter = if fault == "counter" { 30 } else { 31 };
+    let block = compress_words(
+        &root.cv,
+        &root.block_words,
+        counter,
+        root.block_len,
+        root.flags,
+    );
+    for (j, y) in block.into_iter().enumerate() {
+        for half in 0..2 {
+            let i = 31 * 64 + 4 * j + 2 * half;
+            let x = u16::from_le_bytes(parent[i..i + 2].try_into().unwrap());
+            child[i..i + 2]
+                .copy_from_slice(&x.wrapping_add((y >> (16 * half)) as u16).to_le_bytes());
+        }
+    }
+}
+
+fn main() {
+    let args: Vec<_> = env::args().collect();
+    // Hash oracle for the offline Python Origin.bank_proof differential.
+    if args.get(1).map(String::as_str) == Some("keccak") {
+        use sha3::{Digest, Keccak256};
+        println!(
+            "{}",
+            hex::encode(Keccak256::digest(hex::decode(&args[2]).unwrap()))
+        );
+        return;
+    }
+    let started = Instant::now();
+    let v: Value = serde_json::from_slice(&fs::read(&args[2]).unwrap()).unwrap();
+    let parent = bytes(&v["parent_raw"]);
+    assert_eq!(parent.len(), 2048);
+    let mut images = vec![];
+    let mut prev = vec![];
+    assert!(v["changes"].as_array().unwrap().len() <= 65536);
+    for row in v["changes"].as_array().unwrap() {
+        let key = bytes(&row["key"]);
+        assert!(key.len() == 32 && key > prev && row["old"] != row["new"]);
+        assert!(row.get("old").is_some() && row.get("new").is_some());
+        let old = images.len();
+        prev = key.clone();
+        for side in ["old", "new"] {
+            let a = &row[side];
+            if a.is_null() {
+                continue;
+            }
+            let lamports = a["lamports"].as_u64().unwrap();
+            assert!(lamports > 0);
+            let owner = bytes(&a["owner"]);
+            assert_eq!(owner.len(), 32);
+            let mut buf = lamports.to_le_bytes().to_vec();
+            buf.extend(bytes(&a["data"]));
+            buf.push(a["executable"].as_bool().unwrap() as u8);
+            buf.extend(owner);
+            buf.extend(&key);
+
+            images.push((side == "old", buf));
+        }
+        if images.len() == old + 2 {
+            assert_ne!(images[old].1, images[old + 1].1, "cancelled image");
+        }
+    }
+    assert!(!images.is_empty());
+    let shared = args[4].as_str();
+    assert!(matches!(
+        shared,
+        "repeat" | "prefix" | "shared" | "wide" | "joined" | "single"
+    ));
+    let now = Instant::now();
+    if args[1] == "native" || args[1] == "replay" {
+        let child = native(&images, parent.clone());
+        eprintln!("native={:?}", now.elapsed());
+        if args[1] == "replay" {
+            let policy: Value = serde_json::from_slice(&fs::read(&args[5]).unwrap()).unwrap();
+            gate::accept(&v, &policy, &child);
+        } else {
+            println!("{}", hex::encode(gate::bank(&v, &child)));
+        }
+    } else if args[1] == "prove" {
+        let mut child = native(&images, parent.clone());
+        let fault = args.get(5).map(String::as_str).unwrap_or("");
+        assert!(matches!(fault, "" | "high" | "counter" | "splice"));
+        if matches!(fault, "counter" | "splice") {
+            assert!(images.len() == 1 && !images[0].0 && images[0].1.len() == 174);
+            wrong_last(&images[0].1, &parent, &mut child, fault);
+        }
+        if fault == "high" {
+            child[2047] ^= 128;
+        }
+        let proof = proof::run(&images, &parent, &child, shared, None, fault);
+        child.extend(proof);
+        eprintln!("archive={} prove={:?}", child.len(), now.elapsed());
+        fs::write(&args[3], child).unwrap();
+    } else {
+        assert!(matches!(args[1].as_str(), "verify" | "accept"));
+        let archive = fs::read(&args[3]).unwrap();
+        let (child, proof) = archive.split_at(2048);
+        proof::run(&images, &parent, child, shared, Some(proof), "");
+        if args[1] == "accept" {
+            let policy: Value = serde_json::from_slice(&fs::read(&args[5]).unwrap()).unwrap();
+            gate::accept(&v, &policy, child);
+        }
+        eprintln!("verified={:?}", now.elapsed());
+    }
+    eprintln!("including input and gate={:?}", started.elapsed());
+}
