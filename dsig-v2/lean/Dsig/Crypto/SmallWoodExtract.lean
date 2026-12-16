@@ -1,5 +1,4 @@
 import Dsig.Crypto.SmallWoodTeam
-import Dsig.Piop.PiopSoundBus
 
 /-! The degree-test extraction step for an arbitrary subset of openable leaves.
 The root fixes the evaluation and mask tables, the response fixes degree-bounded
@@ -30,13 +29,17 @@ omit [DecidableEq F] in
 private theorem node_eq (xs : List F) (i : Nat) (lt : i < xs.length) :
     nodes xs i = xs[i] := by simp [nodes, List.getD_eq_getElem?_getD, lt]
 
+omit [DecidableEq F] in
 private theorem distinct (xs : List F) (nd : xs.Nodup) (m : Nat) (le : m ≤ xs.length) :
-    NodesDistinct (nodes xs) m :=
-  fun i j hi hj => Verifier.nodup_getD_inj xs nd i j (by omega) (by omega)
+    NodesDistinct (nodes xs) m := by
+  intro i j hi hj eq
+  rw [node_eq xs i (by omega), node_eq xs j (by omega)] at eq
+  exact nd.getElem_inj.mp eq
 
 def Low (d : Nat) (xs : List F) (f : F → F) : Prop :=
   ∃ p : UniPoly F, p.coeffs.length ≤ d+1 ∧ ∀ x ∈ xs, p.eval x = f x
 
+omit [DecidableEq F] in
 private theorem represent (xs : List F) (nd : xs.Nodup) (f : F → F) :
     ∃ p : UniPoly F, p.coeffs.length ≤ xs.length ∧ ∀ x ∈ xs, p.eval x = f x := by
   by_cases ne : 0 < xs.length

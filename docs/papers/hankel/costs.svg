@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE svg
+  PUBLIC '-//W3C//DTD SVG 1.0//EN'
+  'http://www.w3.org/TR/2001/REC-SVG-20010904/DTD/svg10.dtd'>
+<svg width="462" height="128" preserveAspectRatio="xMinYMin meet" viewBox="0 0 462 128" xmlns="http://www.w3.org/2000/svg" version="1.0" fill-rule="evenodd" xmlns:xlink="http://www.w3.org/1999/xlink">
+	<title>...</title>
+	<desc>...</desc>
+	<clipPath id="clip">
+		<rect x="0" y="0" width="462" height="128"/>
+	</clipPath>
+	<g id="group" transform="scale(1,-1) translate(0,-128)" style="clip-path: url(#clip)">
+		<g transform="">
+			<text x="101" y="118" style="font-family: Libertinus Serif; font-size: 10px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,236) scale(1,-1)">Field products</text>
+			<rect x="101" y="96" width="108.03408000000002" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(8%,40%,32%); fill-rule: evenodd;"/>
+			<text x="219" y="97" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,194) scale(1,-1)">1,459,920</text>
+			<text x="0" y="97" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,194) scale(1,-1)">Recursive</text>
+			<text x="51" y="97" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(8%,40%,32%); stroke:none;" transform="translate(0,194) scale(1,-1)">Direct</text>
+			<rect x="101" y="79" width="58.006528" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(70%,27%,14%); fill-rule: evenodd;"/>
+			<text x="219" y="80" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,160) scale(1,-1)">783,872</text>
+			<text x="0" y="80" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,160) scale(1,-1)"></text>
+			<text x="51" y="80" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(70%,27%,14%); stroke:none;" transform="translate(0,160) scale(1,-1)">Helper</text>
+			<rect x="101" y="45" width="36.05694399999999" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(8%,40%,32%); fill-rule: evenodd;"/>
+			<text x="219" y="46" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,92) scale(1,-1)">487,256</text>
+			<text x="0" y="46" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,92) scale(1,-1)">CRT</text>
+			<text x="51" y="46" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(8%,40%,32%); stroke:none;" transform="translate(0,92) scale(1,-1)">Direct</text>
+			<rect x="101" y="28" width="35.536946" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(70%,27%,14%); fill-rule: evenodd;"/>
+			<text x="219" y="29" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,58) scale(1,-1)">480,229</text>
+			<text x="0" y="29" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,58) scale(1,-1)"></text>
+			<text x="51" y="29" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(70%,27%,14%); stroke:none;" transform="translate(0,58) scale(1,-1)">Helper</text>
+			<text x="284" y="118" style="font-family: Libertinus Serif; font-size: 10px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,236) scale(1,-1)">XORs</text>
+			<rect x="284" y="96" width="38.12497266666668" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(8%,40%,32%); fill-rule: evenodd;"/>
+			<text x="402" y="97" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,194) scale(1,-1)">3,091,214</text>
+			<rect x="284" y="79" width="18.147649" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(70%,27%,14%); fill-rule: evenodd;"/>
+			<text x="402" y="80" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,160) scale(1,-1)">1,471,431</text>
+			<rect x="284" y="45" width="110.73245300000002" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(8%,40%,32%); fill-rule: evenodd;"/>
+			<text x="402" y="46" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,92) scale(1,-1)">8,978,307</text>
+			<rect x="284" y="28" width="49.163540333333344" height="9" style="stroke: none; stroke-linecap: butt; stroke-width: 1; fill: rgb(70%,27%,14%); fill-rule: evenodd;"/>
+			<text x="402" y="29" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(7%,18%,25%); stroke:none;" transform="translate(0,58) scale(1,-1)">3,986,233</text>
+			<path d="M 0,65 L 460,65 Z" style="stroke: rgb(66%,75%,76%); stroke-linecap: butt; stroke-width: 0.5;"/>
+			<text x="0" y="5" style="font-family: Libertinus Serif; font-size: 9px;fill: rgb(28%,37%,42%); stroke:none;" transform="translate(0,10) scale(1,-1)">22 tables, 616 columns. CRT strip widths are 219 for the first matrix and 56 for the second.</text>
+		</g>
+	</g>
+</svg>
