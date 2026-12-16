@@ -12,6 +12,9 @@ export default defineConfig({
     host: "127.0.0.1",
     port: 5173,
     strictPort: true,
+    // The workbench names the PDF outside the web root. Share only the
+    // published book in addition to the web project during development.
+    fs: { allow: [".", "../../docs/manual/dregg-manual.pdf"] },
     headers: crossOriginIsolation,
   },
   preview: {

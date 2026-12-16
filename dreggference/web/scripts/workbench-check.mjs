@@ -200,8 +200,26 @@ try {
     assert.match(await result(), /Same balances, different history/);
     const links = await page.locator("#menu a").evaluateAll((a) => a.map((i) => i.dataset.id));
     let count = 0;
+    const destinations = new Set();
+    let manual;
     for (const id of links) {
       await go(id);
+      const reading = page.locator("#more a").filter({ hasText: "DreggOS Manual" });
+      const pdf = new URL(await reading.getAttribute("href"));
+      if (offline) {
+        assert.equal(pdf.href, "https://github.com/emberian/dregg-winter-workshop/blob/main/docs/manual/dregg-manual.pdf");
+      } else {
+        assert.equal(pdf.origin, url.origin);
+        assert.match(pdf.hash, /^#nameddest=(ch|sec)-[a-z-]+$/);
+        destinations.add(pdf.hash);
+        if (!manual) {
+          manual = pdf.pathname;
+          const response = await page.request.get(pdf.href);
+          assert.equal(response.status(), 200);
+          assert.deepEqual(await response.body(), await readFile("../../docs/manual/dregg-manual.pdf"));
+        }
+        assert.equal(pdf.pathname, manual);
+      }
       const runs = await page.locator("#runs a").evaluateAll((a) => a.map((i) => i.hash.split("/")[1]));
       for (const name of runs) {
         if (runs.length > 1) await run(name);
@@ -227,6 +245,7 @@ try {
     const saved = JSON.parse(await readFile(await (await waiting).path(), "utf8"));
     assert.equal(saved.run.id, "chain");
     assert.equal(links.length, 7);
+    if (!offline) assert.equal(destinations.size, links.length);
     assert.equal(count, 20);
     assert.deepEqual(errors, []);
     console.log(width, offline ? "offline" : "served", count, "runs, local checks, recovery and export passed");

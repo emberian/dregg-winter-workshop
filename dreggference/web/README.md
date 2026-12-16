@@ -6,6 +6,11 @@ menu, the [recovery desk](src/flows/recovery.ts) or the optional
 `#network` check. Recorded money and live funds are separate. Local checks
 cannot broadcast transactions.
 
+Each experiment links to its section of the [DreggOS Manual](../../docs/manual/dregg-manual.pdf).
+The production build includes the matching PDF under a content-hashed
+filename. Keep the PDF in the checkout when building. The single-file
+offline copy links to the published book and makes no request on startup.
+
 | Entry | What runs in the browser |
 |---|---|
 | `#inference` | Generate fresh PayWord vouchers, drop a reply, retry or change a bit. [Check published totals](../../docs/notes/fi-inference-evidence.md) or import a sanitized summary. The GPU job ran elsewhere. |
