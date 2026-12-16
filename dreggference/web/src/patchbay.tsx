@@ -98,7 +98,51 @@ function Lead(props:{id:string; trace:Trace}) {
   </svg>;
 }
 
-export function Connections(props:{item:Inspectable;select:PickObject;revision:number}) {
+// The back of the same patch bay. Each trace follows a real object link.
+// Sampling the bends lets the copper widen at a solder pad without gradients
+// or an extra layout pass when the columns resize.
+function Copper(props:{trace:Trace; id:string; index:number}) {
+  const contact = (x:number,y:number,r:number) => <g transform={`translate(${x} ${y})`}>
+    <circle r={r} cy="2" fill="#080b1940"/>
+    <circle r={r} fill="var(--copper)" stroke="var(--pad-edge)" stroke-width=".9"/>
+    <circle r={r*.64} fill={`url(#${props.id}-solder)`}/>
+    <circle r={r*.25} fill="#211f25"/>
+  </g>;
+  const trace=createMemo(()=>{
+    const t=props.trace;
+    const {x,y,end,row,span}=t;
+    const line=(fraction:number,dy:number)=>[x+fraction*span,y+fraction*(row-y)+dy];
+    const bend=Math.min(1,span/195)*((props.index%3)-1)*16;
+    const stations=[line(0,0),line(.22,-bend),line(.43,10+bend),line(.66,-7+bend*.5),line(.87,-10-bend),line(1,0)];
+    const widths=[6,2,2.5,4,1.5,6];
+    const direction=(points:number[][],w:number[])=>points.slice(1).map(([x1,y1],j)=>{
+      const [x0,y0]=points[j]!, dx=(x1!-x0!)*.51;
+      return `C${x0!+dx} ${y0!+w[j]!} ${x1!-dx} ${y1!+w[j+1]!} ${x1} ${y1!+w[j+1]!}`;
+    }).join('');
+    const body=`M${x} ${y+6}`+direction(stations,widths)+`V${row-6}`+
+      direction([...stations].reverse(),widths.map(v=>-v).reverse())+"Z";
+    const mid=`M${x} ${y}`+direction(stations,widths.map(()=>0));
+    return {body,mid,x,y,end,row,span,stations};
+  });
+  return <svg class="pb-lead pb-trace" aria-hidden="true">
+    <path d={trace().body} transform="translate(0 2)" fill="#020e1544"/>
+    <path class="pb-ribbon" d={trace().body} fill="var(--copper)"/>
+    <path class="pb-pulse" d={trace().mid} fill="none" stroke="var(--wire)" stroke-width="3"/>
+    <Show when={trace().span>118}>
+      <Index each={trace().stations.slice(1,-1)}>{(point,j)=>
+        <g transform={`translate(${point()[0]} ${point()[1]})`}>
+          {contact(0,0,j===2?9:5)}
+          <Show when={j===2}><circle r="2.5" fill="var(--wire)"/></Show>
+        </g>}
+      </Index>
+    </Show>
+    <g transform={`translate(${trace().x} ${trace().y})`}>{contact(0,0,12)}</g>
+    <g transform={`translate(${trace().end} ${trace().row})`}>{contact(0,0,12)}</g>
+    <path d={trace().mid} fill="none" stroke="transparent" stroke-width="28" pointer-events="stroke"/>
+  </svg>;
+}
+
+export function Connections(props:{item:Inspectable;select:PickObject;revision:number;copper:boolean;flip:()=>void;onDetach:()=>void}) {
   const id=createUniqueId();
   const links=createMemo(()=>{void props.revision; return neighbors(props.item)});
   const [bank,setBank]=createSignal({id:props.item.id, start:0});
@@ -114,14 +158,18 @@ export function Connections(props:{item:Inspectable;select:PickObject;revision:n
   let heading!:HTMLHeadingElement;
   function follow(next:string){
     props.select(next);
-    queueMicrotask(()=>heading.focus());
+    queueMicrotask(()=>heading.isConnected ? heading.focus() : props.onDetach());
   }
-  return <div class="im-connected pb" role="group" aria-label="Related objects">
+  return <div class="im-connected pb" classList={{"pb-copper":props.copper}} role="group" aria-label="Related objects">
     <link rel="stylesheet" href={sheet}/>
     <div class="pb-head">
       <div>
         <span>Patch bay · {props.item.kind}</span>
         <h2 ref={heading} tabindex="-1">{props.item.title}</h2>
+      </div>
+      <div class="pb-toggle" role="group" aria-label="Wiring view">
+        <button aria-pressed={!props.copper} onClick={()=>{if(props.copper)props.flip()}}>Cables</button>
+        <button aria-pressed={props.copper} onClick={()=>{if(!props.copper)props.flip()}}>Copper</button>
       </div>
       <Show when={links().length>colors.length}>
         <div class="pb-nav">
@@ -164,7 +212,11 @@ export function Connections(props:{item:Inspectable;select:PickObject;revision:n
               aria-label={["Inspect "+title(),...link().out.map(s=>"Linked from "+props.item.title+" via "+s),
                 ...link().back.map(s=>"Links to "+props.item.title+" via "+s)].join(". ")}
               onClick={()=>follow(link().id)}>
-            <Show when={width()}><Lead id={id} trace={traces()[i]!}/></Show>
+            <Show when={width()}>
+              <Show when={props.copper} fallback={<Lead id={id} trace={traces()[i]!}/>}>
+                <Copper id={id} index={i} trace={traces()[i]!}/>
+              </Show>
+            </Show>
             <span class="pb-key">
               <span class="pb-labels">{labels()}</span>
               <strong>{title()}</strong>
