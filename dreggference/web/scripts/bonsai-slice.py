@@ -63,10 +63,18 @@ def tensor_offset(model):
     return (model.tell() + alignment - 1) // alignment * alignment + relative
 
 
+def decode_block(raw):
+    # dark-pouw.cpp::ptq1_0_decode_trits stores each digit plane across
+    # the strip before advancing to the next power of three. Thus byte 0
+    # contributes inputs 0, 16, 32, 48 and 64, while byte 1 starts at 1.
+    return [(((byte * 3**plane) & 255) * 3 >> 8) - 1
+            for strip, planes in ((raw[:16], 5), (raw[16:24], 5), (raw[24:26], 4))
+            for plane in range(planes)
+            for byte in strip]
+
+
 def column(raw, offset):
-    # fast_lm_head.rs::decode_ptq1_trit_block writes the first 16 trits
-    # from the first strip with power 1. Only inputs 0..7 are displayed.
-    trits = [(byte * 3 >> 8) - 1 for byte in raw[:8]]
+    trits = decode_block(raw)[:8]
     scales = [struct.unpack_from("<e", raw, i + 26)[0] for i in range(0, STRIDE, BLOCK)]
     # stream-reinspire.cpp::ptq1_quantize_columns, ColMaxNorm7. Positive
     # ties round up as in std::round. The maximum spans the whole column.
@@ -74,6 +82,23 @@ def column(raw, offset):
     scale = int(127 * scales[0] / peak + 0.5) if peak else 0
     return dict(offset=offset, block=raw[:BLOCK].hex(), scale=scale,
                 trits=trits, weights=[scale * t for t in trits])
+
+
+def check_kernel(columns):
+    # Golden output of the compiled dark-pouw C++ kernels on this tile.
+    # Per column, concatenate ptq1_0_decode_trits(block), the first group
+    # scale and W[0..8, j] from ptq1_quantize_columns(ColMaxNorm7), then
+    # stream_scan_cpu on [1, 2, ..., 8, 0, ..., 0] as a little-endian u64.
+    digest = hashlib.sha256()
+    for j, col in enumerate(columns):
+        decoded = decode_block(bytes.fromhex(col["block"]))
+        if decoded[:8] != col["trits"]:
+            raise ValueError(f"Wrong input order in column {j}")
+        weights = col["weights"]
+        y = sum(i * w for i, w in enumerate(weights, 1)) % 288230373735792641
+        digest.update(struct.pack("<128bB8bQ", *decoded, col["scale"], *weights, y))
+    if digest.hexdigest() != "7d1825575e7293a28b777f3e7e1d7082a19a0e3718cec8a01dd41f00e8a95633":
+        raise ValueError("Decoded tile differs from the C++ CPU scan fixture")
 
 
 def extract(model):
@@ -87,6 +112,7 @@ def extract(model):
     offset = tensor_offset(model)
     model.seek(offset)
     columns = [column(model.read(STRIDE), offset + j * STRIDE) for j in range(64)]
+    check_kernel(columns)
     return dict(modelSha256=pin, tensor=TENSOR, offset=offset, columns=columns)
 
 
