@@ -1040,6 +1040,7 @@ fn cold_check(root: &Path, p: &Policy, pin: Pin, terminal: &[u8]) {
         }
     }
     let draft = departure::lose_and_restore(root, p, pin, "draft", None);
+    departure::pending_current(root,p);
     let mut first = child(root, "settle-a");
     assert_eq!(child(root, "settle-b").wait().unwrap().code(), Some(42));
     assert_eq!(first.wait().unwrap().code(), Some(42));

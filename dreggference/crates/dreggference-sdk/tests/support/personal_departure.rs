@@ -347,6 +347,7 @@ pub(super) fn read_closed(root: &Path, p: &Policy) {
     let winner = book.entries()[&payment(root, &approved)].terminal.unwrap();
     let confirmed = p.recover_at(&archive, pin, home(p), Some(winner)).unwrap();
     book.check_current(&guard, &dir).unwrap();
+    personal_view::coverage::check_at(root,p,&confirmed,true);
     let view = personal_view::read_at(root, p, &confirmed, true);
     book.check_current(&guard, &dir).unwrap();
     println!(
@@ -370,7 +371,18 @@ pub(super) fn inspect(root: &Path, p: &Policy) {
     let outcome = p
         .recover_at(&root.join("authority"), pin, home(p), Some(id))
         .unwrap();
+    personal_view::coverage::check_at(root,p,&outcome,false);
     let view = personal_view::read_at(root, p, &outcome, false);
     verify(root, p, pin, id, &outcome);
     println!("{view}");
+}
+
+// Only at the initial cut. A retained prepared draft alone does not prove
+// either child is unconsumed, especially on an exact finish retry.
+pub(super) fn pending_current(root: &Path, p: &Policy) {
+    let book=read(root,p,"departed");
+    book.check_current(&portal().unwrap(), &root.join("parent")).unwrap();
+    assert_eq!(book.entries().len(),2);
+    assert!(book.entries().values().all(|entry|entry.terminal.is_none()));
+    println!("Current parent pins both children unconsumed before first finish");
 }
