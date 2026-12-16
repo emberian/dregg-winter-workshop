@@ -98,7 +98,7 @@ TypedArray.fill(value, start) clears from start onward, and the existing
 test preserves the statement and ABI header. Both fixtures ran.
 
 The first GLM request did not return a report after approximately fourteen
-minutes. A smaller read-only request was retried with a timeout. Raw
+minutes. A smaller read-only request also returned no report within its 150-second timeout. Both attempts were stopped. Raw
 review packets and output are retained outside Git. No credentials,
 private note openings or user transcripts were sent.
 
