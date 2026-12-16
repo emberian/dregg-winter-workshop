@@ -16,7 +16,7 @@ pub(super) fn prove(dir: &Path) -> Result<()> {
     let pool = reopen(&dir.join("settled.bin"), fixed(&mut input)?)?;
     let delivery = read_delivery(&mut input)?;
     let amount = u64::from_le_bytes(fixed(&mut input)?);
-    let vault = WasmPool5Vault::open([43; 32], None)?;
+    let vault = WasmPool5Vault::open(fund::escrow::worker_prf()?, None)?;
     let note = discover(&pool, &vault, delivery, amount, false, false)?;
     let first = delivery.first_leaf;
     let owner = vault.owner_root();
@@ -86,7 +86,19 @@ fn discover(
     let path = |i| pool.tree().opening(i).ok_or("missing inclusion path");
     let mut notes = match frames {
         [pay] if !refund_side && pool5_joinsplit_memo_hash(&[pay]) == delivery.memo_hash => {
-            vault.scan_pool5_discovery_memos(&pool.pool_scope(), &[pay])
+            // Sealing a single-output memo precedes ledger ordering. A
+            // concurrent deposit may take its suggested position. Only the
+            // exact committed append and wallet-owned note define this exit.
+            let mut found = vault.scan_pool5_discovery_memos(&pool.pool_scope(), &[pay]);
+            if let [note] = found.as_mut_slice() {
+                if note.commitment != cm(first)? || note.note.commitment() != note.commitment {
+                    return Err("delivery differs from ordered worker output".into());
+                }
+                note.leaf_idx = u64::from(first);
+                note.nullifier =
+                    vault.compute_nullifier(&note.commitment, note.leaf_idx, &pool.pool_scope());
+            }
+            found
         }
         [pay, refund] => vault.scan_pool5_joinsplit_memos(
             &pool.pool_scope(),
@@ -191,7 +203,7 @@ pub(super) fn inspect(spent: bool) -> Result<()> {
     let pin = fixed(&mut input)?;
     let delivery = read_delivery(&mut input)?;
     let amount = u64::from_le_bytes(fixed(&mut input)?);
-    let vault = WasmPool5Vault::open([43; 32], None)?;
+    let vault = WasmPool5Vault::open(fund::escrow::worker_prf()?, None)?;
     if !spent {
         let pool = Pool::reopen_ledger(&bounded(input, MAX_LEDGER_BYTES)?, pin)?;
         let note = discover(&pool, &vault, delivery, amount, false, false)?;
@@ -217,6 +229,57 @@ pub(super) fn inspect(spent: bool) -> Result<()> {
     )?;
     std::io::stdout().write_all(&pin)?;
     Ok(())
+}
+
+#[test]
+fn single_receipt_uses_ordered_position_after_an_unrelated_insert() {
+    use dreggference_sdk::dreggfi_router::{seal_dreggfi_discovery_memo, DreggFiClientWallet};
+    let mut pool = Pool::new(
+        ChainDomain::Solana {
+            cluster_genesis: [2; 32],
+            program_id: [1; 32],
+            pool_id: [3; 32],
+        },
+        12,
+    )
+    .unwrap();
+    let vault = WasmPool5Vault::open([45; 32], None).unwrap();
+    let wallet = DreggFiClientWallet::from_webauthn_prf([45; 32], None)
+        .unwrap()
+        .descriptor();
+    let note = DrgPool5Note::standard(QUOTE, 3, wallet.owner_root, [5; 24]);
+    let scope = pool.pool_scope();
+    let memo = seal_dreggfi_discovery_memo(&wallet.ek_1024, &wallet.dir_id, &scope, &note, 0, &[])
+        .unwrap();
+    let delivery = AuctionDelivery {
+        first_leaf: 1,
+        first_memo: 0,
+        memo_hash: pool5_joinsplit_memo_hash(&[&memo]),
+    };
+    pool.deposit_note(DrgPool5Note::standard(QUOTE, 7, [4; 32], [6; 24]))
+        .unwrap();
+    pool.deposit_note(note).unwrap();
+    pool.publish_memo(memo);
+    let found = discover(&pool, &vault, delivery, 3, false, false).unwrap();
+    assert_eq!(found.leaf_idx, 1);
+    assert_eq!(
+        found.nullifier,
+        vault.compute_nullifier(&found.commitment, 1, &scope)
+    );
+    assert!(discover(
+        &pool,
+        &vault,
+        AuctionDelivery {
+            first_leaf: 0,
+            ..delivery
+        },
+        3,
+        false,
+        false
+    )
+    .is_err());
+    let other = WasmPool5Vault::open([43; 32], None).unwrap();
+    assert!(discover(&pool, &other, delivery, 3, false, false).is_err());
 }
 
 #[test]

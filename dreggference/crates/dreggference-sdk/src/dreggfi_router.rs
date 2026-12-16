@@ -28,6 +28,8 @@
 
 pub mod inference_funding;
 pub mod ledger;
+#[cfg(unix)]
+pub mod local_market;
 pub mod rfq;
 
 use std::collections::{BTreeMap, HashSet};

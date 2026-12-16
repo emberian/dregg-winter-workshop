@@ -13,7 +13,7 @@ use std::{fs, io::Write, path::Path, time::Instant};
 mod cold;
 #[allow(dead_code)]
 #[path = "../funded_inference/escrow.rs"]
-mod escrow;
+pub(super) mod escrow;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const EARNED: u32 = 2;
@@ -58,7 +58,7 @@ pub fn produce(worker_dir: &Path) -> Result<(ChainShieldedPool, [u8; 32], u64)> 
         5,
         2,
         500,
-        root(43),
+        escrow::worker_root()?,
         root(42),
     )
     .map_err(|e| format!("channel terms: {e:?}"))?;
