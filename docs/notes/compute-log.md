@@ -129,3 +129,134 @@ generation and the packed payer's pay method. The decode run used the
 driver before adding repeat, fault and CPU controls and the worker before
 transfer instrumentation. The gate controls exercised those additions.
 Missing model and wrong length both exited before worker startup.
+
+## Funded encrypted continuation · 15 December, second cycle
+
+[SDK purchase](../../dreggference/crates/dreggference-sdk/examples/private_purchase.rs)
+→ [buyer](../../dreggference/crates/dreggference-node/examples/private_step.rs)
+→ [GPU operator](../../dark-pouw/dark-pouw-worker.cpp)
+→ [cold claimant](../../dreggference/crates/dreggference-sdk/examples/private_purchase/cold.rs).
+The earlier test tab is absent in this path. The SDK runs a local auction,
+reopens 140 quote units and spends the note into a registered D12 Pool5
+lease for 10 plus change 130. No RPC. Trusted initial reserves, fixture
+wallet identities and a local ledger. Both cryptographic profiles Everyday80.
+
+**Decision.** Pay two units for each consecutive 24 checked projections
+(six complete layers), at most four payments. The fifth tick is unused.
+These are cumulative DTIK0001 frames on the funded PayWord channel.
+No credit for 23 projections or an incomplete group. Credit survives a
+later bad response or failure to finish the local head. This schedule
+prices equal layer counts, not equal seconds. It stays inside the
+registered circuit's small chain limit and avoids claiming token atomicity.
+
+The buyer checks the GGUF and uses the same five-token prefill locally.
+One R1 KSK covers all 96 ordered decode matrices. QAUTH uses the live
+funded leaf as channel and zero **additional** DPW tab fee. The controller
+pins the bank and supplies the buyer opening on a private pipe. Only the
+buyer can advance its release code after receipt and pre-decrypt checks.
+The mailbox checks terms, scope, exact progression and preimage before
+syncing the cumulative frame. The operator publishes a 33-byte local
+permit from that durable result. Each group needs the previous permit.
+The single-session worker refuses other request modes and extra KSKs.
+The operator directory must be private. No payer-supplied credit file
+or restart of the same lease at zero is safe. No hostile same-account
+isolation, proof of honest buyer release or on-chain generation proof.
+
+The separate provider process receives a 4724-byte opening at funding
+and later a 108-byte cumulative frame. It checks the path and descriptors,
+signs with its fixture spend authority and proves the split with no buyer
+key input. A new process can run `private_purchase prove DIR >claim.bin`.
+Only the package (public statement, slab proof and two encrypted discovery
+memos) goes to the ledger. Keep the directory private. The parent checks
+the proof against the pinned VK, applies the nullifier, and separately
+reopens both wallets. A stale root, payer timeout race or loss of the
+ledger is outside this single live host test. Possessing a voucher does
+not reserve settlement priority after expiry.
+
+### Reproduction
+
+Build the C++ Vulkan worker with this revision's `--pool5-window`.
+On persvati, in the private source tree, the binary is `boundedworker`.
+Run from a private writable directory. The sketch directory must be new
+or trusted. It contains verifier secrets. A failed check retires one sketch. The next
+run takes an exclusive cache lock and regenerates retired entries only.
+
+```sh
+export SWARM_MEM_MAX=16G RAYON_NUM_THREADS=2
+export DREGG_BONSAI_2B_GGUF="$HOME/models/Ternary-Bonsai-2-2B-PTQ1_0.gguf"
+export DPW_LIVE_WORKER_BIN="$HOME/mdpool/dww-compute/boundedworker"
+export PRIVATE_SKETCH_DIR="$(mktemp -d)"
+swarm-build cargo build --locked -j2 -p dreggference-node --example private_step
+swarm-build cargo build --locked -j2 -p dreggference-sdk --example private_purchase
+export PRIVATE_BUYER="${CARGO_TARGET_DIR:-target}/debug/examples/private_step"
+purchase="${CARGO_TARGET_DIR:-target}/debug/examples/private_purchase"
+PREPARE_ONLY=1 swarm-build taskset -c 4,5 "$PRIVATE_BUYER" decode
+for mode in timeout full cut lost predelivery withhold fault stranded; do
+  swarm-build taskset -c 6,7 /usr/bin/time -v "$purchase" "$mode" || break
+done
+```
+
+### Measurements and cuts
+
+Persvati private tree, dev opt-level 1, two shared taskset CPUs, optimized
+Vulkan worker. Source 0f84add08 + e4294ca5d. SDK and original
+funded_inference Cargo builds passed. The buyer was linked to the node
+rlib from the same build. Measurements are single observations under
+shared load. `final-full.log` used the registered funding constructor.
+
+| Full purchase | Result |
+|---|---:|
+| Auction / prove and verify funding | 793 / 942 ms |
+| GGUF pin and load / local control decode | 636 / 133 ms |
+| Cold private cache, outside session | 249.31 s, 43786990 B |
+| Worker ready / register 96 cached groups | 101 ms / 40.390 s |
+| Local prefill / encrypted decode | 635 ms / 10.727 s |
+| Pack / scan / post-scan mask wait (overlap) | 10145 / 4547 / 272 ms |
+| KSK / queries / replies | 118784 / 2171424 / 4146432 B |
+| DPW payload in / out, 194 request-reply pairs | 2306079 / 4461473 B |
+| Voucher sends including retries / one-byte replies | 1296 / 12 B |
+| Cold proof / package | 266138 / 270697 B |
+| Cold claimant / verify + apply + reopen | 1140 / 13.6 ms |
+| End-to-end, including controls | 56.71 s |
+| Largest process RSS / sampled sum of three main processes | 2343888 / 3060696 KiB |
+
+DPW counters exclude 16 B per frame in each direction. The separate
+payment pipe also carries 192 B of initial buyer authority. RSS sums
+double count shared pages and omit short mailbox helpers. The full run
+matched 11751 → 13 and the chain tip, with 96 compact receipts and 96
+decryptions. Four acknowledgements succeeded after eight intentionally
+lost replies. Each mailbox process synced before exiting. Exact retries
+left the earned frame unchanged. Wrong scope, changed root, flipped frame,
+stale tick, truncated claim, damaged proof and second close were rejected.
+
+| Trial | Last worker tick | Worker / buyer quote |
+|---|---:|---:|
+| Full continuation | 4 | 8 / 132 |
+| Cut after 53 accepted projections | 2 | 4 / 136 |
+| Signed bit flip at 54, zero key reads for rejected answer | 2 | 4 / 136 |
+| Buyer and outbox unavailable before second delivery | 1 | 2 / 138 |
+| Buyer exits before second delivery, outbox redelivered | 2 | 4 / 136 |
+| Buyer lost after second durable worker write, no ACK | 2 | 4 / 136 |
+| Withhold first voucher, query 25 refused, timeout | 0 | 0 / 140 |
+| No service, timeout | 0 | 0 / 140 |
+
+Cut, lost, predelivery and withholding controls used the earlier compatible
+warm SDK constructor with the same D12 verifier, reserve and explicit cap.
+Full, corruption, stranded and expiry passed on the registered SDK. A bad answer
+at 54 produced 53 accepted decryptions and no third voucher. The worker
+can collect its latest frame even if the buyer refuses to retry. It cannot
+compel payment for a response still held only by the buyer.
+
+The first cutoff refused answer 25 but packed 89 groups. After e4294ca5d,
+the same trial packed exactly 24. This still leaves up-front registration
+and at most one unpaid group. The gate assumes a single trusted supervisor,
+one session for the opening and no rollback of its private files.
+
+
+After the bit flip, one mask/sketch record was renewed with fresh probes
+in 1.785 s, preserving original layer and binding indices. The writer
+rewrites the 43786990-byte container atomically. The next real purchase
+accepted that replacement. In `stranded`, the buyer exited at tick two
+before delivery. Without consulting the outbox, the claimant produced a
+261578-byte proof for tick one, receiving two units. The acknowledgement
+boundary matters more than local counters.
