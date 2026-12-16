@@ -78,24 +78,41 @@ fn nodes(
 
 pub struct Checked {
     ports: HashSet<String>,
+    classical: bool,
 }
 impl Checked {
     pub fn admits(&self, port: &Value) -> bool {
         self.ports.contains(&key(port))
     }
+    fn extend(&mut self, other: Self) {
+        self.ports.extend(other.ports);
+        self.classical |= other.classical;
+    }
     fn from_ports(ports: &Value) -> Self {
         Self {
             ports: ports.as_array().unwrap().iter().map(key).collect(),
+            classical: false,
         }
     }
 }
 
 // This is receiver state, like the independently selected deployment
 // enrollment. Callers must keep it outside sender-controlled packet trees.
-pub fn restore(trusted: &Value) -> Checked {
+pub fn restore_at(trusted: &Value, allow_classical: bool) -> Checked {
     assert_eq!(trusted["version"], 1);
     assert_eq!(trusted["relation"], "PanZK/reusable-subtrees/v1");
-    Checked::from_ports(&trusted["ports"])
+    assert!(
+        trusted.get("security").is_none() || trusted["security"] == "Classical128",
+        "unknown receipt security"
+    );
+    let classical = trusted["security"] == "Classical128";
+    assert!(
+        !classical || allow_classical,
+        "classical recursion not admitted by Qrom policy"
+    );
+    let mut checked = Checked::from_ports(&trusted["ports"]);
+    checked.classical = classical;
+    checked
 }
 fn publish(
     bytes: &[u8],
@@ -162,6 +179,204 @@ pub fn admit(ports: &Value, wire: &[u8], output: &str) -> Result<(), &'static st
     publish(&fragments::canonical(&state), output, || Ok(()))
 }
 
+fn certificate_id(ports: &Value, wire: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(b"PanZK/subtree-bundle/v1");
+    h.update(binding(ports));
+    h.update(Sha256::digest(wire));
+    hex::encode(h.finalize())
+}
+
+type Batch = (Value, Vec<u8>);
+fn read_batches(dir: &std::path::Path) -> Result<Vec<Batch>, &'static str> {
+    let read = |name: &str, limit: usize| -> Result<Vec<u8>, &'static str> {
+        use std::io::Read;
+        let mut bytes = vec![];
+        fs::File::open(dir.join(name))
+            .map_err(|_| "missing batch file")?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "batch read")?;
+        if bytes.len() > limit {
+            return Err("bundle byte budget");
+        }
+        Ok(bytes)
+    };
+    if !dir.join("index.json").exists() {
+        let raw = read("ports.json", 1 << 20)?;
+        let wire = read("proof.bin", (32 << 20) - raw.len())?;
+        return Ok(vec![(
+            serde_json::from_slice(&raw).map_err(|_| "ports json")?,
+            wire,
+        )]);
+    }
+    let index: Vec<String> =
+        serde_json::from_slice(&read("index.json", 8192)?).map_err(|_| "bundle index")?;
+    if index.is_empty() || index.len() > 32 {
+        return Err("bundle count");
+    }
+    let mut ids = HashSet::new();
+    let mut total = 0;
+    let mut batches = vec![];
+    for id in index {
+        if id.len() != 64
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            || !ids.insert(id.clone())
+        {
+            return Err("invalid bundle identifier");
+        }
+        let raw = read(
+            &format!("{id}.ports.json"),
+            (1 << 20).min((32 << 20) - total),
+        )?;
+        let ports: Value = serde_json::from_slice(&raw).map_err(|_| "ports json")?;
+        let wire = read(&format!("{id}.proof.bin"), (32 << 20) - total - raw.len())?;
+        total += raw.len() + wire.len();
+        if total > 32 << 20 {
+            return Err("bundle byte budget");
+        }
+        if certificate_id(&ports, &wire) != id {
+            return Err("bundle digest");
+        }
+        batches.push((ports, wire));
+    }
+    Ok(batches)
+}
+
+fn port_list(desc: &Value) -> &Value {
+    if desc.is_array() {
+        desc
+    } else {
+        &desc["ports"]
+    }
+}
+fn verify_at(desc: &Value, wire: &[u8], allow_classical: bool) -> Result<Checked, &'static str> {
+    if desc.is_array() {
+        return verify(desc, wire);
+    }
+    if !allow_classical || desc["format"] != "recursive-chunk/v1" {
+        return Err("certificate format or security policy");
+    }
+    #[cfg(not(feature = "recursive"))]
+    {
+        let _ = wire;
+        Err("recursive backend not compiled")
+    }
+    #[cfg(feature = "recursive")]
+    {
+        let ports = port_list(desc);
+        let list = ports.as_array().ok_or("ports array")?;
+        if list.len() != 1 || list[0]["length"] != 1024 {
+            return Err("recursive chunk dimensions");
+        }
+        let offset = list[0]["offset"].as_u64().ok_or("recursive chunk offset")?;
+        let cv = bytes(&list[0]["cv"]);
+        if cv.len() != 32 {
+            return Err("recursive chunk CV");
+        }
+        let expected =
+            core::array::from_fn(|i| u32::from_le_bytes(cv[4 * i..4 * i + 4].try_into().unwrap()));
+        crate::chunk_relation::verify_chunk(wire, offset, expected)
+            .map_err(|_| "recursive certificate")?;
+        let mut checked = Checked::from_ports(ports);
+        checked.classical = true;
+        Ok(checked)
+    }
+}
+pub fn verify_bundle_at(
+    dir: &std::path::Path,
+    allow_classical: bool,
+) -> Result<Checked, &'static str> {
+    let mut result = Checked {
+        ports: HashSet::new(),
+        classical: false,
+    };
+    for (ports, wire) in read_batches(dir)? {
+        result.extend(verify_at(&ports, &wire, allow_classical)?);
+    }
+    Ok(result)
+}
+
+// Packaging supplies no authority. The reader verifies every indexed batch.
+pub fn bundle(output: &str, sources: &[String]) -> Result<(), &'static str> {
+    let out = std::path::Path::new(output);
+    let mut batches = BTreeMap::new();
+    for src in sources {
+        for (ports, wire) in read_batches(std::path::Path::new(src))? {
+            batches
+                .entry(certificate_id(&ports, &wire))
+                .or_insert((ports, wire));
+        }
+    }
+    if batches.is_empty() || batches.len() > 32 {
+        return Err("bundle count");
+    }
+    fs::create_dir(out).map_err(|_| "bundle output exists")?;
+    for (id, (ports, wire)) in &batches {
+        fs::write(
+            out.join(format!("{id}.ports.json")),
+            fragments::canonical(ports),
+        )
+        .map_err(|_| "ports write")?;
+        fs::write(out.join(format!("{id}.proof.bin")), wire).map_err(|_| "proof write")?;
+    }
+    fs::write(
+        out.join("index.json"),
+        fragments::canonical(&json!(batches.keys().collect::<Vec<_>>())),
+    )
+    .map_err(|_| "index write")?;
+    Ok(())
+}
+
+pub fn admit_bundle(
+    dir: &std::path::Path,
+    previous: Option<&Value>,
+    output: &str,
+) -> Result<(), &'static str> {
+    admit_bundle_at(dir, previous, output, false)
+}
+pub fn admit_bundle_at(
+    dir: &std::path::Path,
+    previous: Option<&Value>,
+    output: &str,
+    allow_classical: bool,
+) -> Result<(), &'static str> {
+    let mut classical = false;
+
+    let mut union = BTreeMap::new();
+    let mut certificates = std::collections::BTreeSet::new();
+    if let Some(old) = previous {
+        classical |= restore_at(old, allow_classical).classical;
+        for p in old["ports"].as_array().unwrap() {
+            union.insert(key(p), p.clone());
+        }
+        if let Some(id) = old["certificate"].as_str() {
+            certificates.insert(id.to_owned());
+        }
+        if let Some(ids) = old["certificates"].as_array() {
+            for id in ids {
+                certificates.insert(id.as_str().unwrap().to_owned());
+            }
+        }
+    }
+    // All new proofs must pass before the output path can appear.
+    for (ports, wire) in read_batches(dir)? {
+        classical |= verify_at(&ports, &wire, allow_classical)?.classical;
+        certificates.insert(hex::encode(Sha256::digest(&wire)));
+        for p in port_list(&ports).as_array().unwrap() {
+            union.insert(key(p), p.clone());
+        }
+    }
+    let mut state = json!({"version":1,"relation":"PanZK/reusable-subtrees/v1",
+        "ports":union.into_values().collect::<Vec<_>>(),"certificates":certificates});
+    if classical {
+        state["security"] = json!("Classical128");
+    }
+    publish(&fragments::canonical(&state), output, || Ok(()))
+}
+
 pub fn prove(ports: &Value, witness: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
     let (calls, out) = nodes(ports, Some(witness));
     proof::execute_ports(&calls, &out, "fragment", None, "", &binding(ports)).unwrap()
@@ -173,8 +388,8 @@ pub fn verify(ports: &Value, wire: &[u8]) -> Result<Checked, &'static str> {
 }
 
 // Build each port from actual bytes. One batch can serve several independent
-// consumers. This prototype admits one batch per bank proof. A different
-// port set needs a fresh covering batch. Offsets are part of the certificate.
+// consumers. Independent batches can be unioned without changing any proof.
+// Offsets are part of each certified port.
 pub fn collect(
     source: &Value,
     manifest: &mut Value,
@@ -240,12 +455,19 @@ pub fn imports(a: &Value, checked: &Checked) -> Vec<plan::Import> {
         .collect()
 }
 
-pub fn build_batch(source: &Value, reg: &Value, out: &std::path::Path) {
+pub fn build_batch(source: &Value, reg: &Value, out: &std::path::Path, selected: Option<&Value>) {
     let mut manifest = fragments::manifest(source, reg, false);
     let mut witnesses = BTreeMap::new();
     let mut ports = BTreeMap::new();
     collect(source, &mut manifest, &mut witnesses, &mut ports);
-    let list = json!(ports.into_values().collect::<Vec<_>>());
+    let list = if let Some(list) = selected {
+        for p in list.as_array().unwrap() {
+            assert!(ports.contains_key(&key(p)), "unknown requested port");
+        }
+        list.clone()
+    } else {
+        json!(ports.into_values().collect::<Vec<_>>())
+    };
     let wire = prove(&list, &witnesses);
     fs::create_dir(out).unwrap();
     fs::write(out.join("ports.json"), fragments::canonical(&list)).unwrap();

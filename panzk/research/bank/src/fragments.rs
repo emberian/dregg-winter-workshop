@@ -141,7 +141,7 @@ pub fn manifest(edge: &Value, reg: &Value, public: bool) -> Value {
 // Build a canonical representative for the public positions. If both
 // payloads are omitted, they must expose the SAME coordinate. Hence a
 // different representative implies different actual preimages.
-fn prepare(
+pub(crate) fn prepare(
     edge: &Value,
     reg: &Value,
     full: Option<&Value>,
@@ -268,17 +268,16 @@ pub fn dispatch(args: &[String], v: &Value, parent: &[u8]) -> Result<(), &'stati
             }
         }
     }
-    let batch = if args[1] == "cached-export" || (!proving && args[4] == "cached") {
+    let batch = if args[1] == "cached-export"
+        || (!proving && matches!(args[4].as_str(), "cached" | "classical-cached"))
+    {
         let trusted: Value = serde_json::from_slice(&load(&args[6])?).unwrap();
-        Some(reuse::restore(&trusted))
-    } else if args[1] == "reuse-export" || (!proving && args[4] == "reuse") {
+        Some(reuse::restore_at(&trusted, args[4] == "classical-cached"))
+    } else if args[1] == "reuse-export"
+        || (!proving && matches!(args[4].as_str(), "reuse" | "classical-reuse"))
+    {
         let dir = std::path::Path::new(&args[6]);
-        let ports: Value =
-            serde_json::from_slice(&load(dir.join("ports.json").to_str().unwrap())?).unwrap();
-        Some(reuse::verify(
-            &ports,
-            &load(dir.join("proof.bin").to_str().unwrap())?,
-        )?)
+        Some(reuse::verify_bundle_at(dir, args[4] == "classical-reuse")?)
     } else {
         None
     };

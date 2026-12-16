@@ -1,3 +1,5 @@
+#[cfg(feature = "recursive")]
+mod chunk_relation;
 mod fragments;
 mod gate;
 mod plan;
@@ -93,6 +95,19 @@ fn main() -> Result<(), &'static str> {
         );
         return Ok(());
     }
+    if args[1] == "bundle-subtrees" {
+        return reuse::bundle(&args[2], &args[3..]);
+    }
+    if args[1] == "admit-classical-bundle" {
+        return reuse::admit_bundle_at(std::path::Path::new(&args[2]), None, &args[3], true);
+    }
+    if args[1] == "admit-bundle" {
+        return reuse::admit_bundle(std::path::Path::new(&args[2]), None, &args[3]);
+    }
+    if args[1] == "extend-subtrees" {
+        let previous: Value = serde_json::from_slice(&load(&args[2])?).unwrap();
+        return reuse::admit_bundle(std::path::Path::new(&args[3]), Some(&previous), &args[4]);
+    }
     let started = Instant::now();
     let v: Value = serde_json::from_slice(&load(&args[2])?).unwrap();
     if args[1] == "enroll" {
@@ -107,7 +122,10 @@ fn main() -> Result<(), &'static str> {
     }
     if args[1] == "subtrees" {
         let reg: Value = serde_json::from_slice(&load(&args[3])?).unwrap();
-        reuse::build_batch(&v, &reg, std::path::Path::new(&args[4]));
+        let selected = args
+            .get(5)
+            .map(|p| serde_json::from_slice::<Value>(&load(p).unwrap()).unwrap());
+        reuse::build_batch(&v, &reg, std::path::Path::new(&args[4]), selected.as_ref());
         return Ok(());
     }
     if args[1] == "admit-subtrees" {
@@ -119,10 +137,12 @@ fn main() -> Result<(), &'static str> {
     if matches!(
         args[1].as_str(),
         "export" | "public-export" | "reuse-export" | "cached-export"
-    ) || args
-        .get(4)
-        .is_some_and(|a| matches!(a.as_str(), "fragment" | "frontier" | "reuse" | "cached"))
-    {
+    ) || args.get(4).is_some_and(|a| {
+        matches!(
+            a.as_str(),
+            "fragment" | "frontier" | "reuse" | "cached" | "classical-reuse" | "classical-cached"
+        )
+    }) {
         return fragments::dispatch(&args, &v, &parent);
     }
     let images = decode_images(&v);

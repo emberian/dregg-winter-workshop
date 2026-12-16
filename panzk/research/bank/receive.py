@@ -29,7 +29,7 @@ def receive(policy, edge, proof, schedule, fragments=None):
     witness = {k: edge[k] for k in ("genesis", "parent_inner", "parent_raw", "signatures", "changes")}
     witness["last"] = last.hex()
     local = dict(bank=bank.hex(), routes=policy["routes"])
-    if schedule in ("fragment","frontier","reuse","cached"):
+    if schedule in ("fragment","frontier","reuse","cached","classical-reuse","classical-cached"):
         if (proof is None) != (schedule=="frontier"):
             raise ValueError("wrong mode for selected evidence")
         local["registration"] = policy["registration"]
@@ -40,11 +40,13 @@ def receive(policy, edge, proof, schedule, fragments=None):
         p.write_text(json.dumps(local))
         method = "replay" if proof is None else "accept"
         cmd = [HERE/"target/release/bank-xof", method, v, proof or "-", schedule, p]
-        if schedule in ("reuse","cached"):
+        if schedule in ("reuse","cached","classical-reuse","classical-cached"):
             if fragments is None:
                 raise ValueError("missing subtree certificate or receiver state")
             cmd.append(fragments)
         result = json.loads(subprocess.check_output(cmd))
+    if schedule in ("classical-reuse","classical-cached"):
+        result["security"] = "Classical128"
     return dict(result, slot=policy["slot"], block=block.hex(), bank=bank.hex(),
                 genesis=witness["genesis"], method=method)
 

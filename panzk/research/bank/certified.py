@@ -34,7 +34,7 @@ def certified(anchor, orders, edge, archive, schedule, cert, credit=False, regis
         routes.append(dict(program=anchor["program"], genesis=anchor["genesis"],
                            tier=order["tier"], terms=order["terms"], pin=order["pin"]))
     policy = dict(block=edge["block"], slot=slot, version=anchor["version"], routes=routes)
-    if schedule in ("fragment","frontier","reuse","cached"):
+    if schedule in ("fragment","frontier","reuse","cached","classical-reuse","classical-cached"):
         check(registration is not None, "missing local registration")
         for field in ("program","genesis","elf"):
             check(registration[field] == anchor[field], "wrong registration")
