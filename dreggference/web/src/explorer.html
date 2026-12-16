@@ -14,11 +14,14 @@
   </label>
   <button class="primary" type="submit">Inspect</button>
   <div class="captures" role="group" aria-label="Archived transactions">
-    <span>Archive</span>
+    <span>Devnet archive</span>
     <button type="button" id="transfer-example">Private send</button>
     <button type="button" id="swap-example">Swap</button>
     <button type="button" id="funded-example">Funded swap</button>
     <button type="button" id="payword-example">PayWord</button>
+    <select id="more-captures" aria-label="More archived transactions">
+      <option value="" disabled selected>More…</option>
+    </select>
   </div>
 </form>
 <article hidden>
@@ -28,7 +31,6 @@
       <div class="controls">
         <a id="tx" target="_blank" rel="noreferrer"></a>
         <button id="rpc" class="link">Refresh RPC</button>
-        <span id="open-image" hidden></span>
         <button id="recover" hidden>Recover proof bytes</button>
         <a id="download" download>Proof JSON ↓</a>
       </div>
@@ -61,11 +63,23 @@
       <span id="exchange"></span>
       <span><span id="leaf"></span> · <span id="path"></span><span id="path-links"></span></span>
     </div>
+    <nav class="proof-links" aria-label="Related evidence" hidden>
+      <span id="open-image" hidden></span>
+      <a id="activity-link" href="#activity">Pool activity</a>
+      <a id="related-run"></a>
+    </nav>
   </section>
 
+  <div class="jump" role="group" aria-label="Jump to transaction details">
+    <button data-section="receipt">Receipt</button>
+    <button data-section="verify">Verification</button>
+    <button data-section="journey">Staging</button>
+    <button data-section="settlement-costs">Costs</button>
+    <button data-section="identifiers">Identifiers</button>
+  </div>
   <div id="proofs" role="group" aria-label="Verifier stage" hidden></div>
   <section class="analysis">
-    <div class="receipt">
+    <div class="receipt" id="receipt">
       <div class="split">
         <h2 id="receipt-title">Verifier receipt</h2>
         <code>80 B · PQVERF02</code>
@@ -138,7 +152,7 @@
     </details>
   </section>
 
-  <section>
+  <section id="settlement-costs">
     <h2>Settlement costs</h2>
     <div id="capital">
       <div>
@@ -162,7 +176,7 @@
     </details>
   </section>
   <section>
-    <details>
+    <details id="identifiers">
       <summary>Public identifiers and roots</summary>
       <dl id="ids"></dl>
     </details>

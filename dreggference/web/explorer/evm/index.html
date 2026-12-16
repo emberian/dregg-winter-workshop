@@ -3,7 +3,8 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Ethereum execution · DreggFi</title>
+    <meta name="referrer" content="no-referrer" />
+    <title>Ethereum explorer · DreggFi</title>
     <script type="module">
       const run = location.hash.slice(1).replace(/^ethereum\/?/, "");
       location.replace("/#ethereum" + (/^[a-z0-9-]+$/.test(run) ? "/" + run : ""));
@@ -11,24 +12,26 @@
   </head>
   <body>
     <div class="evm-desk">
-      <div class="evm-public">
-        <div><h1>Ethereum Sepolia</h1>
-          <p>Follow a browser payment through the vault. The recipient and sender each recover a note and withdraw independently.</p>
+      <section class="evm-public" aria-label="Public testnet">
+        <div class="evm-row">
+          <h1>Ethereum Sepolia</h1>
+          <nav aria-label="Sepolia">
+            <a href="#image/sepolia">Payment in Image</a>
+            <a href="#activity/ethereum">Recent activity</a>
+            <a href="#sepolia">Open wallet</a>
+          </nav>
         </div>
-        <nav aria-label="Sepolia">
-          <a href="#image/sepolia">Trace the payment</a>
-          <a href="#activity/ethereum">Recent transactions</a>
-          <a href="#sepolia">Open wallet</a>
-        </nav>
-      </div>
+        <p>Archived wallet test · Alice deposits 200 wei. The two test wallets withdraw 150 and 50 wei to the same public address.</p>
+        <nav id="evm-public-calls" aria-label="Inspect a Sepolia call in Image"></nav>
+      </section>
       <div class="evm-title">
         <div>
-          <h2>Verifier benchmarks</h2>
-          <p>Recorded transactions on Osaka Anvil · Local chain 31337 · Synthetic funds</p>
+          <h2>Local verifier benchmarks</h2>
+          <p>Recorded on Osaka Anvil · Chain 31337 · Synthetic funds</p>
         </div>
         <a id="evm-download" class="evm-button" download>
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m-4-4 4 4 4-4M2 10v4h12v-4"/></svg>
-          Download receipts
+          Download local receipts
         </a>
       </div>
 
@@ -42,6 +45,11 @@
             <span>Run</span><span></span><span>Total gas</span><span>Tx</span><span id="evm-time-title">Proving</span><span>Calldata</span>
           </div>
           <div id="evm-comparison" role="group" aria-label="Recorded runs"></div>
+          <div class="evm-baseline">
+            <label for="evm-base">Compare with</label>
+            <select id="evm-base"></select>
+            <output id="evm-delta" for="evm-base"></output>
+          </div>
           <p id="evm-tradeoff"></p>
         </section>
 
@@ -118,6 +126,11 @@
           </div>
         </div>
         <p class="evm-boundary">A match establishes membership at the recorded root. Finality, ownership and unspent status require separate evidence.</p>
+        <nav class="evm-related" aria-label="Related workshop tools and runs">
+          <a href="#lab/vault">Check a note in the vault tool</a>
+          <a href="#protocol/payments/salted-16">Follow a 16-wallet payment</a>
+          <a href="#protocol/recover">Recovery cases</a>
+        </nav>
       </section>
     </div>
   </body>
