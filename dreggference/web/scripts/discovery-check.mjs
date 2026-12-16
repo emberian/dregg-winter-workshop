@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { turboshake256 } from "@noble/hashes/sha3-addons.js";
 import { createServer } from "vite";
 
 const server = await createServer({ server: { middlewareMode: true, hmr: false } });
@@ -10,6 +11,7 @@ try {
   const { recoveredSends } = await server.ssrLoadModule("/src/recovered-sends.ts");
   const { describeSend } = await server.ssrLoadModule("/src/settlement.ts");
   const { VaultWasm, WALLET_PROOF_TIER, makeStandardNote, spendProofToJson } = await server.ssrLoadModule("/src/vault.ts");
+  const { checkSwapMemos, pool5JoinSplitMemoHash } = await server.ssrLoadModule("/src/pool5-discovery.ts");
   const { bytesToBase64, bytesToHex, concatBytes, packFields, textBytes, u32le, u64le } = await server.ssrLoadModule("/src/encoding.ts");
   const { readSync, readSyncPages, scanSyncPages, scanTree, sealTransfer } = await server.ssrLoadModule("/src/sync.ts");
   globalThis.document = { baseURI: "https://test.invalid/" };
@@ -44,14 +46,70 @@ try {
     { position, siblings: cm.filter((_, i) => i !== position) },
     { position: 0, siblings: [empty, empty, empty] },
   ]);
+  function memoHash(memos) {
+    const body = concatBytes(textBytes("DRGJS5/MEMO/v1"), u32le(2), packFields(memos));
+    return execFileSync("cast", ["keccak", "0x" + bytesToHex(body)], { encoding: "utf8" }).trim().slice(2);
+  }
   function pair(send, index) {
-    const body = concatBytes(textBytes("DRGJS5/MEMO/v1"), u32le(2), packFields(send.memos));
     return {
       first_leaf_index: String(index), cm_out0: cm[index], cm_out1: cm[index + 1],
-      memo_hash: execFileSync("cast", ["keccak", "0x" + bytesToHex(body)], { encoding: "utf8" }).trim().slice(2),
+      memo_hash: memoHash(send.memos),
       memos: send.relayFields.drgdisc3_memos,
     };
   }
+
+  // Opcode 98 appends [order, change, zero fee] before settlement adds
+  // proceeds. Only the middle two leaves form the self-encrypted pair.
+  const node = (...children) => turboshake256(concatBytes(textBytes("DRGPQN1"), ...children), { D: 31, dkLen: 32 });
+  const pad = node(word(0), word(0), word(0), word(0));
+  const fee = makeStandardNote(word(1), 0n, owner.ownerRoot);
+  const swap = (amount, change, feeNote = fee) => vault.sealSwapChange(scope, word(1), amount, change, feeNote);
+  const tagged = notes[0].slice();
+  tagged[79] = 1;
+  for (const change of [notes[1], tagged, makeStandardNote(word(1), 10n, word(99)),
+      makeStandardNote(word(2), 10n, owner.ownerRoot)]) {
+    await assert.rejects(swap(10n, change), /funding outputs/);
+  }
+  await assert.rejects(swap(10n, notes[0], notes[1]), /funding outputs/);
+  assert.deepEqual(pool5JoinSplitMemoHash([]), word(0));
+  for (const amount of [10n, 0n]) {
+    const change = makeStandardNote(word(1), amount, owner.ownerRoot);
+    const { memos, memoHash: digest, commitments } = await swap(amount, change);
+    assert.equal(bytesToHex(digest), memoHash(memos));
+    assert.notDeepEqual(digest, (await swap(amount, change)).memoHash);
+    assert.throws(() => checkSwapMemos([...memos].reverse()));
+    assert.throws(() => checkSwapMemos(spine.memos));
+    assert.throws(() => checkSwapMemos(memos.slice(1)));
+    for (const frame of memos) {
+      for (const secret of [owner.dirId, owner.ownerRoot, change.subarray(111), fee.subarray(111)]) {
+        assert.equal(Buffer.from(frame).includes(secret), false);
+      }
+    }
+    const malformed = structuredClone(memos);
+    malformed[1][malformed[1].length - 516] ^= 1;
+    assert.throws(() => checkSwapMemos(malformed));
+    const leaves = [word(81), await vault.noteCommitment(change), await vault.noteCommitment(fee), word(82)];
+    assert.deepEqual(commitments, leaves.slice(1, 3).map(bytesToHex));
+    const append = { firstIndex: 1n, commitments: leaves.slice(1, 3), memoHash: digest, memos,
+      paths: [1, 2].map(position => [{ position, siblings: leaves.filter((_, i) => i !== position) },
+        { position: 0, siblings: [pad, pad, pad] }]) };
+    const scan = (pair = append) => vault.scanJoinSplitMemos(scope, "pool5_l1", node(node(...leaves), pad, pad, pad), 2, pair);
+    await vault.clear();
+    await assert.rejects(swap(amount, change));
+    await vault.open(word(43));
+    assert.deepEqual(await scan(), []);
+    await vault.clear();
+    await vault.open(word(42));
+    const recovered = await scan();
+    assert.deepEqual(recovered.map(x => [x.leafIndex, x.preimage]), [[1n, change], [2n, fee]]);
+    await assert.rejects(scan({ ...append, firstIndex: 0n }), /position/);
+    const corrupt = structuredClone(memos);
+    corrupt[0][99] ^= 1;
+    await assert.rejects(scan({ ...append, memos: corrupt }), /memo hash/);
+    const edited = await scan({ ...append, memos: corrupt, memoHash: pool5JoinSplitMemoHash(corrupt) });
+    assert.deepEqual(edited.map(x => x.leafIndex), [2n]);
+  }
+  console.log("Recovered swap change and zero fee at their actual positions, including exact spends.");
   // Other operations still deliver individual notes, e.g. a deposit with a known position.
   const deposit = await vault.call("pool5_seal_discovery_memo", [
     owner.ek1024, owner.dirId, notes[0], u64le(2n), new Uint8Array(), word(0x51),
